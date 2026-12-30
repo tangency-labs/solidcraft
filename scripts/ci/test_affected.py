@@ -89,7 +89,7 @@ class Synthetic(unittest.TestCase):
                     self.assertEqual(affected.select(meta, ["apps/top/src/main.rs"]), (False, ["top"]))
                     self.assertEqual(affected.select(meta, ["crates/base/src/lib.rs"]), (False, ["base", "mid", "top"]))
                     self.assertEqual(affected.select(meta, ["docs/book/a.md", "README.md"]), (False, []))
-                    for path in ["Cargo.lock", ".github/workflows/ci.yml", "unknown.txt"]:
+                    for path in ["Cargo.lock", ".github/workflows/ci.yml", ".github/workflows/windows-check.yml", "unknown.txt"]:
                         self.assertEqual(affected.select(meta, [path]), (True, []), path)
 
     def test_windows_metadata_rejects_a_manifest_in_a_sibling_workspace(self):
@@ -299,6 +299,87 @@ class RealWorkspace(unittest.TestCase):
         self.assertIn("solidcraft", pk)
         self.assertNotIn("solidcraft-kernel", pk)
         self.assertNotIn("solidcraft-engine", pk)
+
+    # What a pull request tests (--changed): the packages and solidcore crates it changes, nothing that depends on them.
+    def test_a_pull_request_tests_only_what_it_changes(self):
+        for paths, want in [
+            (["crates/render/src/lib.rs", "docs/a.md"], (["solidcraft-render"], [])),
+            (["crates/doc/Cargo.toml", "Cargo.lock"], (["solidcraft-doc"], [])),
+            (["solidcore/crates/solidcore-kernel/src/lib.rs"], ([], ["solidcore-kernel"])),
+            (["solidcore/crates/solidcore-ops/tests/ops/main.rs", "crates/engine/src/lib.rs"], (["solidcraft-engine"], ["solidcore-ops"])),
+            (["solidcore/crates/goldens/src/lib.rs"], ([], [])),
+            (["assets/locales/ja.json"], (["solidcraft-ui-egui", "xtask"], [])),
+        ]:
+            self.assertEqual(affected.changed(self.meta, paths), (*want, []), paths)
+
+    def test_a_pull_request_tests_no_package_for_a_file_that_reaches_all(self):
+        for p in ["Cargo.toml", "Cargo.lock", ".cargo/config.toml", "rust-toolchain.toml", "solidcore/Cargo.toml",
+                  "solidcore/Cargo.lock", "solidcore/README.md", "docs/a.md", "scripts/triage/a.py"]:
+            self.assertEqual(affected.changed(self.meta, [p]), ([], [], []), p)
+        for p in ["scripts/ci/affected.py", ".config/nextest.toml", ".github/workflows/ci.yml"]:
+            self.assertEqual(affected.changed(self.meta, [p]), (["xtask"], [], []), p)
+
+    def test_a_pull_request_tests_the_readers_of_changed_test_data(self):
+        for path, ws, sc in [
+            ("tests/units/length_fields.txt", ["solidcraft-engine"], []),
+            ("tests/ssi-corpus/cases/c1_cone_plane_ellipse.json.gz", ["solidcraft-smlib"], []),
+            ("solidcore/fixtures/topology.brep_p4/island_swap.smb", [], ["diagnostics"]),
+        ]:
+            self.assertEqual(affected.changed(self.meta, [path]), (ws, sc, []), path)
+        for path, reader in [
+            ("assets/fonts/biz-udp-gothic/BIZUDPGothic-Regular.ttf", "solidcraft-ui-egui"),
+            ("assets/sheet-metal/standard-library.json", "solidcraft-doc"),
+            ("examples/regressions/ball_pieces_join_2.json", "solidcraft-engine"),
+            ("vendor/winit/src/lib.rs", "solidcraft-window-gpu"),
+            ("vendor/gerber_parser/src/lib.rs", "solidcraft-io"),
+            ("vendor/gerber-types/src/lib.rs", "solidcraft-io"),
+            ("vendor/occt-capi/src/lib.rs", "solidcraft-kernel-solidcore"),
+        ]:
+            ws, sc, unread = affected.changed(self.meta, [path])
+            self.assertIn(reader, ws, path)
+            self.assertEqual((sc, unread), ([], []), path)
+            self.assertLess(len(ws), 12, path)
+
+    def test_a_file_no_package_reads_is_reported(self):
+        for p in ["examples/no-source-names-this.json", "vendor/new/src/lib.rs", "tests/nobody/no-source-names-this.step", "solidcore/fixtures/nobody/x.smb"]:
+            self.assertEqual(affected.changed(self.meta, [p]), ([], [], [p]), p)
+
+    def test_a_pull_request_never_tests_more_than_its_batch(self):
+        for paths in (["crates/engine/src/lib.rs"], ["solidcore/crates/cad-geom/src/lib.rs", "crates/ui-kit/src/lib.rs"], ["tests/oracle/box/recipe.json"]):
+            full, batch = affected.select(self.meta, paths)
+            self.assertFalse(full)
+            self.assertLessEqual(set(affected.changed(self.meta, paths)[0]), set(batch), paths)
+
+    def test_the_engine_tests_of_a_kernel_change_are_off(self):
+        self.assertEqual(affected.extra_tests(["solidcraft-kernel"], ["solidcore-ops"]), "")
+
+    def test_the_engine_tests_of_a_kernel_change_when_on(self):
+        want = "package(=solidcraft-engine) & test(/^tests::/)"
+        self.assertEqual(affected.extra_tests([], ["solidcore-ops"], on=True), want)
+        self.assertEqual(affected.extra_tests(["solidcraft-kernel-solidcore"], [], on=True), want)
+        self.assertEqual(affected.extra_tests(["solidcraft-engine"], ["solidcore-ops"], on=True), "")
+        self.assertEqual(affected.extra_tests(["solidcraft-ui-egui"], [], on=True), "")
+
+    def test_a_changed_package_whose_tests_are_not_found_is_named(self):
+        with tempfile.TemporaryDirectory() as root:
+            for name, text in [("a", "#[test]\nfn t() {}"), ("b", "#[tokio::test]\nasync fn t() {}"), ("bare", "pub fn f() {}")]:
+                os.makedirs(os.path.join(root, name))
+                with open(os.path.join(root, name, "lib.rs"), "w", encoding="utf-8") as f:
+                    f.write(text)
+            dirs = {n: os.path.join(root, n) for n in ("a", "b", "bare")}
+
+            def listed(ignored=False, **status):
+                return {"rust-suites": {n: {"package-name": n, "status": "listed", "testcases": {"t": {"ignored": ignored, "filter-match": {"status": s}}}}
+                                        for n, s in status.items()}}
+            self.assertEqual(affected.without_tests(dirs, listed(a="matches", b="matches"), ["a", "b", "bare"]), [])
+            self.assertEqual(affected.without_tests(dirs, listed(a="matches", b="mismatch"), ["a", "b"]), ["b"])
+            self.assertEqual(affected.without_tests(dirs, {"rust-suites": {}}, ["a", "bare", "gone"]), ["a", "gone"])
+            # Only ignored tests, or only tests for another system (a listed binary without any): nothing to find.
+            self.assertEqual(affected.without_tests(dirs, listed(ignored=True, a="mismatch"), ["a"]), [])
+            empty = {"package-name": "a", "status": "listed", "testcases": {}}
+            self.assertEqual(affected.without_tests(dirs, {"rust-suites": {"a": empty}}, ["a"]), [])
+            # A binary the filter ruled out unread is a lost package.
+            self.assertEqual(affected.without_tests(dirs, {"rust-suites": {"a": {**empty, "status": "skipped"}}}, ["a"]), ["a"])
 
     def test_vendor_readme_alone_selects_nothing(self):
         self.assertEqual(affected.select(self.meta, ["vendor/README.md"]), (False, []))

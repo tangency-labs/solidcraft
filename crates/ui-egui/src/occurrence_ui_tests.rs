@@ -388,7 +388,7 @@ fn browser_reuses_unchanged_rows_and_refreshes_live_state_and_replaced_documents
         h.app.tree.cache.as_ref().unwrap().occurrences.get([second].as_slice()).unwrap().folders[0].as_ref().unwrap().entries().next().unwrap();
     assert_eq!(entry.row_key.strip_prefix("b:"), Some(second_body.as_str()));
     assert!(entry.is_selected(&h.app));
-    assert!(!entry.is_visible(&h.app));
+    assert!(!entry.is_visible(&h.app, Some(&[second])));
     assert!(h.app.session.body_visible(&first_body));
     assert_eq!(row(&h), before, "selection or visibility rebuilt stable row data");
 
@@ -906,6 +906,81 @@ fn a_folded_folders_menu_items_move_to_the_placements_menu() {
     assert!(!has(&h, "component.from_bodies"), "Always: on the folder's own menu");
 }
 
+/// #42087: Show All Bodies on a component brings back what is hidden in it: a body, one of a component inside it, a
+/// component inside it and a group of bodies. What is hidden in another component, or in the design, stays hidden. With
+/// two components selected it is for both; on the design's row it brings back everything, as before.
+#[test]
+fn show_all_bodies_on_a_component_leaves_the_others_as_they_are() {
+    let mut h = Harness::new();
+    let mut run = |id: &str, p: serde_json::Value| h.app.run(id, p).unwrap();
+    let mut made = |name: &str, parent: u64, x: f64, bodies: [&str; 2]| {
+        run("component.activate", json!({"component": parent}));
+        let out = run("component.create", json!({"name": name}));
+        for (i, body) in bodies.into_iter().enumerate() {
+            run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [x, 10 * i, 0], "body_name": body}));
+        }
+        (out["component"].as_u64().unwrap(), out["occurrence"].as_u64().unwrap())
+    };
+    let (a, a_at) = made("A", 0, 0.0, ["A1", "A2"]);
+    let (inner, inner_at) = made("Inner", a, 20.0, ["I1", "I2"]);
+    let (_, b_at) = made("B", 0, 40.0, ["B1", "B2"]);
+    run("component.activate", json!({"component": 0}));
+    run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0], "body_name": "Own"}));
+    let group = run("browser.group", json!({"component": inner, "folder": "bodies", "items": ["I2"], "name": "Held"}))["group"].as_u64().unwrap();
+    let in_a = h.app.session.occurrence_bodies(&[a_at], true).unwrap();
+    let in_b = h.app.session.occurrence_bodies(&[b_at], true).unwrap();
+    assert_eq!((in_a.len(), in_b.len()), (4, 2));
+    let hide = |h: &mut Harness| {
+        for hidden in [
+            json!({"items": [in_a[0].clone(), "I1", in_b[0].clone(), "Own"], "visible": false}),
+            json!({"paths": [[a_at, inner_at], [b_at]], "visible": false}),
+            json!({"tree_folders": [format!("o:{a_at}/{inner_at}/g{group}"), format!("o:{b_at}/bodies")], "visible": false}),
+        ] {
+            h.app.run("browser.visibility", hidden).unwrap();
+        }
+    };
+    let shown = |h: &Harness, bodies: &[String]| bodies.iter().filter(|b| h.app.session.body_visible(b)).count();
+    let counts = |h: &Harness| (shown(h, &in_a), shown(h, &in_b), shown(h, &["Own".to_string()]));
+    let click = |h: &mut Harness, target: &Target| {
+        let item = context_menu::items(&h.app, target).into_iter().find(|i| i.id == "ui.showAllBodies").expect("something is hidden there");
+        let undo = h.app.session.undo.len();
+        context_menu::run_item(&mut h.app, &item, egui::Pos2::ZERO);
+        assert!(h.app.session.undo.len() <= undo + 1, "one step");
+        item
+    };
+    let offered = |h: &Harness, target: &Target| context_menu::items(&h.app, target).iter().any(|i| i.id == "ui.showAllBodies");
+    let (on_a, on_b) = (Target::Occurrence { path: vec![a_at] }, Target::Occurrence { path: vec![b_at] });
+
+    hide(&mut h);
+    assert_eq!(counts(&h), (1, 0, 0), "A2 alone is left of A, nothing of B");
+    let item = click(&mut h, &on_a);
+    assert_eq!(counts(&h), (4, 0, 0), "all of A and of what is in it, and nothing else");
+    assert!(item.tip.as_deref().is_some_and(|tip| !tip.is_empty()), "the menu says what it is for");
+    assert!(!offered(&h, &on_a) && offered(&h, &on_b), "nothing is hidden in A any more");
+
+    // Both selected: both.
+    hide(&mut h);
+    h.app.session.selection = vec![Sel::Occurrence { path: vec![a_at] }, Sel::Occurrence { path: vec![b_at] }];
+    click(&mut h, &on_b);
+    assert_eq!(counts(&h), (4, 2, 0), "both components, not the design's own body");
+
+    // The design's own row: everything.
+    h.app.session.selection.clear();
+    hide(&mut h);
+    click(&mut h, &Target::Component { id: 0 });
+    assert_eq!(counts(&h), (4, 2, 1));
+
+    // The command refuses what it has no meaning for.
+    for wrong in [
+        json!({"folder": "bodies", "paths": [[a_at]], "visible": false}),
+        json!({"folder": "bodies", "paths": [[a_at]], "visible": true, "isolate": true}),
+        json!({"folder": "sketches", "paths": [[a_at]], "visible": true}),
+    ] {
+        assert!(h.app.session.execute("browser.visibility", &wrong).is_err(), "{wrong}");
+    }
+    assert_eq!(counts(&h), (4, 2, 1), "and changes nothing");
+}
+
 /// #5164: dragging a placement row onto another moves it into that component. The command
 /// underneath is `occurrence.reparent`, which keeps the placement's world position. Dragging it
 /// back onto the design row moves it out to the design.
@@ -1045,14 +1120,28 @@ fn dragging_selected_occurrence_rows_onto_the_top_of_a_sibling_reorders_them_tog
     h.frames(3);
 
     let row = |id: u64| crate::scenario::handle_at(&format!("row:occurrence:{id}")).unwrap();
+    let undo = h.app.session.undo.len();
     let (from, to) = (row(d), row(a));
     assert_eq!(h.call("ui.drag", json!({"x0":from.x,"y0":from.y,"x1":to.x,"y1":to.y - 10.0,"steps":12}))["ok"], true);
     h.frames(3);
 
     let expected = [b, d, a, c].map(|id| solidcraft_engine::doc::BrowserEntry::item(&id.to_string())).to_vec();
     assert_eq!(h.app.session.doc.browser_order.get("0/components"), Some(&expected), "both selected rows move before A");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "flat sibling reorder is a single undo step");
     assert!(row(b).y < row(d).y && row(d).y < row(a).y && row(a).y < row(c).y, "the selected rows keep their relative order");
     assert!(h.app.session.doc.occurrences.iter().all(|o| o.parent == 0), "none moved into another");
+
+    // Reordering siblings displayed in non-ascending id order keeps their displayed order.
+    h.app.run("browser.order", json!({"folder": "components", "order": [b.to_string(), a.to_string(), c.to_string(), d.to_string()]})).unwrap();
+    h.app.run("select.set", json!({"items": [Sel::Occurrence { path: vec![b] }, Sel::Occurrence { path: vec![a] }]})).unwrap();
+    h.frames(3);
+    let undo = h.app.session.undo.len();
+    let (from, to) = (row(a), row(d));
+    assert_eq!(h.call("ui.drag", json!({"x0":from.x,"y0":from.y,"x1":to.x,"y1":to.y - 10.0,"steps":12}))["ok"], true);
+    h.frames(3);
+    let expected = [c, b, a, d].map(|id| solidcraft_engine::doc::BrowserEntry::item(&id.to_string())).to_vec();
+    assert_eq!(h.app.session.doc.browser_order.get("0/components"), Some(&expected), "dragged siblings keep displayed order");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "flat sibling reorder remains a single undo step");
 }
 
 /// #10218: the design's Sketches folder offers Move Sketches to the Part They're On for its
@@ -1276,6 +1365,64 @@ fn save_selection_lists_a_named_selection_whose_select_picks_the_components_agai
     let update = menu.iter().find(|i| i.id == "named_selection.update").unwrap();
     context_menu::run_item(&mut h.app, update, egui::Pos2::ZERO);
     assert_eq!(h.app.session.doc.named_selections[0].items.len(), 1);
+}
+
+/// Select on a named selection whose saved parts are gone says how many it did not select.
+#[test]
+fn select_on_a_named_selection_says_how_many_of_its_items_are_gone() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let mut placed = Vec::new();
+    let mut components = Vec::new();
+    for name in ["LED1", "LED2", "USB"] {
+        let made = h.app.run("component.create", json!({"name": name})).unwrap();
+        placed.push(made["occurrence"].as_u64().unwrap());
+        components.push(made["component"].as_u64().unwrap());
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+    }
+    h.app.session.selection = placed.iter().map(|o| Sel::Occurrence { path: vec![*o] }).collect();
+    h.app.run("named_selection.save", json!({"name": "Electronics"})).unwrap();
+    let select = |h: &mut Harness| {
+        let menu = context_menu::items(&h.app, &Target::NamedSelection { name: "Electronics".into() });
+        let select = menu.iter().find(|i| i.id == "named_selection.apply").unwrap();
+        h.app.status = None;
+        context_menu::run_item(&mut h.app, select, egui::Pos2::ZERO);
+        h.app.status.clone().map(|(text, _, error)| (text, error))
+    };
+    assert_eq!(select(&mut h), None, "everything saved is still there");
+    h.app.run("component.delete", json!({"component": components[0]})).unwrap();
+    h.app.run("component.delete", json!({"component": components[1]})).unwrap();
+    let said = "Electronics: saved items not selected, as they can no longer be found in the design: 2.";
+    assert_eq!(select(&mut h), Some((said.to_string(), false)));
+    assert!(h.app.messages.iter().any(|m| m.text == said), "kept in Messages");
+    assert_eq!(h.app.session.selection, vec![Sel::Occurrence { path: vec![placed[2]] }]);
+}
+
+/// #33830: the Select icon on a named selection picks its parts and leaves the keyboard
+/// free, so Isolate (Ctrl+I) works on that selection.
+#[test]
+fn isolate_works_after_the_select_button_on_a_named_selection() {
+    use crate::test_support::click;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let mut placed = Vec::new();
+    for name in ["LED1", "LED2", "USB"] {
+        placed.push(h.app.run("component.create", json!({"name": name})).unwrap()["occurrence"].as_u64().unwrap());
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+    }
+    let kept = vec![Sel::Occurrence { path: vec![placed[0]] }, Sel::Occurrence { path: vec![placed[1]] }];
+    h.app.session.selection = kept.clone();
+    h.app.run("named_selection.save", json!({})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.settle();
+    click(&mut h, "namedselection:0:select");
+    assert_eq!(h.app.session.selection, kept, "Select picks the saved parts again");
+    assert!(!h.ctx.egui_wants_keyboard_input(), "the Select button does not hold the keyboard");
+    h.call("ui.key", json!({"key": "I", "cmd": true}));
+    h.frames(2);
+    assert!(h.app.session.visibility.before_isolate.is_some(), "Isolate ran");
+    assert!(!h.app.session.occurrence_hidden(&[placed[0]]) && !h.app.session.occurrence_hidden(&[placed[1]]));
+    assert!(h.app.session.occurrence_hidden(&[placed[2]]), "the part that was not in the selection is hidden");
 }
 
 /// A part inside an assembly, active, with a closed sketch of its own on XY: (harness, assembly,
@@ -1532,7 +1679,7 @@ fn a_subassembly_of_parts_defined_elsewhere_can_be_isolated_and_zoomed_to() {
 fn left_goes_out_to_the_assembly_holding_a_part_and_right_goes_back_in() {
     let mut h = Harness::new();
     h.app.preferences.browser_components_open = true;
-    h.app.preferences.look_at_anim = false;
+    h.app.preferences.navigation.look_at_anim = false;
     let outer = h.app.run("component.create", json!({"name":"Assembly"})).unwrap()["occurrence"].as_u64().unwrap();
     let inner = h.app.run("component.create", json!({"name":"Part"})).unwrap()["occurrence"].as_u64().unwrap();
     h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
@@ -1577,7 +1724,7 @@ fn left_goes_out_to_the_assembly_holding_a_part_and_right_goes_back_in() {
 fn left_from_a_body_stops_on_its_folder_and_closes_it() {
     let mut h = Harness::new();
     h.app.preferences.browser_components_open = true;
-    h.app.preferences.look_at_anim = false;
+    h.app.preferences.navigation.look_at_anim = false;
     let part = h.app.run("component.create", json!({"name":"Part"})).unwrap()["occurrence"].as_u64().unwrap();
     h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
     h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[20,0,0]})).unwrap();
@@ -1607,7 +1754,7 @@ fn left_from_a_body_stops_on_its_folder_and_closes_it() {
 fn ctrl_with_an_arrow_key_never_unpicks_the_row_it_lands_on() {
     let mut h = Harness::new();
     h.app.preferences.browser_components_open = true;
-    h.app.preferences.look_at_anim = false;
+    h.app.preferences.navigation.look_at_anim = false;
     let part = h.app.run("component.create", json!({"name":"Part"})).unwrap()["occurrence"].as_u64().unwrap();
     h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
     h.app.run("component.activate", json!({"component":0})).unwrap();

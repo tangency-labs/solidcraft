@@ -105,17 +105,6 @@ fn free_rect_search(view: Rect, obstacles: &[Rect]) -> Rect {
 impl Layout {
     /// Place independent controls within the whole contour. No placement step
     /// changes camera state or reduces the rendering/picking domain.
-    #[cfg(test)]
-    pub fn host(
-        viewport: Rect,
-        usable: &crate::panel_runtime::HostUsableRegion,
-        style: crate::prefs::NavigatorStyle,
-        corner: egui::Vec2,
-        navigation: Rect,
-    ) -> Self {
-        Self::host_with_axis_at(viewport, usable, style, crate::prefs::NavigatorPosition::TopRight, corner, navigation, true)
-    }
-
     pub(crate) fn host_at(
         viewport: Rect,
         usable: &crate::panel_runtime::HostUsableRegion,
@@ -560,9 +549,10 @@ fn host_framing_room(cam: Camera, bounds: &Aabb3, layout: &Layout, usable: &crat
     room.is_positive().then_some(room)
 }
 
-/// Reposition an explicitly selected focus at the current zoom. Perspective
-/// corners are checked after translation; an oversized selection falls back to
-/// centring only its requested focus, never silently changing distance.
+/// Reposition an explicitly selected focus at the current zoom, with the selection in view: with both
+/// where they fit, else with the selection alone. Perspective corners are checked after translation;
+/// an oversized selection falls back to centring only its requested focus, never silently changing
+/// distance.
 pub(crate) fn centre_host_camera(
     mut cam: Camera,
     bounds: Option<&Aabb3>,
@@ -610,27 +600,29 @@ pub(crate) fn centre_host_camera(
                 .then(|| pos2(layout.viewport.left() + x as f32, layout.viewport.top() + y as f32))
         })
     };
+    // The selection's place on screen, moved clear of the panels, when it fits there at this zoom.
+    let landed = |shown: &[Vec3]| {
+        let footprint = |camera: Camera| {
+            let points: Option<Vec<_>> = shown.iter().map(|p| project(camera, *p)).collect();
+            points.map(|points| points.iter().fold(Rect::NOTHING, |rect, p| rect.union(Rect::from_min_max(*p, *p))))
+        };
+        let now = footprint(cam)?;
+        let size = now.size().max(vec2(1.0, 1.0));
+        let landing = region.place_footprint(
+            Size { width: size.x, height: size.y },
+            Point { x: layout.viewport.center().x, y: layout.viewport.center().y },
+            solidcraft_theme::Tokens::get().space_8,
+        )?;
+        let candidate = translate(layout.viewport.center() + (egui_rect(landing).center() - now.center()));
+        let there = footprint(candidate)?;
+        region.contains_rect(logical_rect(there.expand(solidcraft_theme::Tokens::get().space_4))).then_some(candidate)
+    };
     let mut result = translate(room.center());
     if !corners.is_empty() {
-        let projected: Option<Vec<_>> = corners.iter().map(|p| project(cam, *p)).collect();
-        if let Some(points) = projected {
-            let footprint = points.iter().fold(Rect::NOTHING, |rect, p| rect.union(Rect::from_min_max(*p, *p)));
-            let size = footprint.size().max(vec2(1.0, 1.0));
-            if let Some(landing) = region.place_footprint(
-                Size { width: size.x, height: size.y },
-                Point { x: layout.viewport.center().x, y: layout.viewport.center().y },
-                solidcraft_theme::Tokens::get().space_8,
-            ) {
-                let at = layout.viewport.center() + (egui_rect(landing).center() - footprint.center());
-                let candidate = translate(at);
-                let final_points: Option<Vec<_>> = corners.iter().map(|p| project(candidate, *p)).collect();
-                if let Some(points) = final_points {
-                    let footprint = points.iter().fold(Rect::NOTHING, |rect, p| rect.union(Rect::from_min_max(*p, *p)));
-                    if region.contains_rect(logical_rect(footprint.expand(solidcraft_theme::Tokens::get().space_4))) {
-                        result = candidate;
-                    }
-                }
-            }
+        // The focus can lie outside the selection, as the centre of a short arc does.
+        let with_focus: Vec<_> = corners.iter().copied().chain([focus]).collect();
+        if let Some(camera) = landed(&with_focus).or_else(|| landed(&corners)) {
+            result = camera;
         }
     }
     result.fov = original_fov;

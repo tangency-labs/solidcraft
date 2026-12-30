@@ -19,11 +19,11 @@
 
 use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::{
-    Axis2, BoolOp, ChamferSide, DraftCorner, EndChamfer, ExtrudeSides, FilletTurn, HeldBody, HeldKernel, Helix, Modelling, OpKind, Primitive,
-    RailFit, RevolveSides, Taper, TrimKeep,
+    Axis2, BoolOp, ChamferSide, DraftCorner, EndChamfer, ExtrudeSides, FilletTurn, FirstFace, FurtherSide, HeldBody, HeldKernel, Helix, Modelling,
+    OpKind, Primitive, RailFit, RevolveSides, ShortSides, Taper, ThickWall, TrimKeep,
 };
 
-use crate::{Body, PathSeg, PointPath, Result, SplitTool, SweepOptions, Which, which};
+use crate::{Body, FaceSetRefusal, FaceSetTool, PathSeg, PointPath, Result, SplitTool, SweepOptions, Which, which};
 use solidcraft_kernel_solidcore::adopt;
 use solidcraft_kernel_solidcore::backend::Solidcore;
 
@@ -293,6 +293,15 @@ pub fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
     }
 }
 
+/// `body` cut by `tools` one after the other: what each left, up to the first that left nothing
+/// (`None`). The answers are those of a [`boolean`] for each tool on what the one before left.
+///
+/// # Errors
+/// The first cut the kernel refuses.
+pub fn cut_in_turn(body: &Body, tools: &[&Body]) -> Result<Vec<Option<Body>>> {
+    solidcraft_kernel_solidcore::cut_in_turn(body, tools, &|a, b| boolean(a, b, BoolOp::Cut))
+}
+
 /// The union of `bodies` in one operation, its history over `bodies` in order; at least one
 /// body. Made by the registered kernel the route asks first for booleans when it holds (or
 /// imports) every body and takes it, adopted (`adopt::union_all`); else solidcore's
@@ -475,16 +484,25 @@ pub fn chamfer_carrying_face(body: &Body, edges: &[Vec3], distance: f64) -> Resu
     }
 }
 
-/// [`chamfer_sides`], carrying a flat face on as [`chamfer_carrying_face`].
+/// [`chamfer_sides`], carrying a flat face on as [`chamfer_carrying_face`], its first face the
+/// one `first` says.
 ///
 /// # Errors
 /// As [`chamfer`].
-pub fn chamfer_sides_carrying_face(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, flip: bool) -> Result<Body> {
-    if let Some(made) = held_body(body, OpKind::Chamfer, |k, h| k.chamfer_sides_carrying_face(h, edges, d1, side, flip)) {
+pub fn chamfer_sides_carrying_face(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, first: impl Into<FirstFace>) -> Result<Body> {
+    let first = first.into();
+    // Which surface a face was sewn from is in `body`'s history, which a held body need not have.
+    if let Some(made) =
+        held_body(
+            body,
+            OpKind::Chamfer,
+            |k, h| if first.sewn_from.is_some() { None } else { k.chamfer_sides_carrying_face(h, edges, d1, side, first) },
+        )
+    {
         return made;
     }
     match which(OpKind::Chamfer) {
-        Which::Solidcore => crate::held_kernel::reran(OpKind::Chamfer.name(), || Solidcore.chamfer_sides_carrying_face(body, edges, d1, side, flip)),
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Chamfer.name(), || Solidcore.chamfer_sides_carrying_face(body, edges, d1, side, first)),
     }
 }
 
@@ -545,15 +563,37 @@ pub fn chamfer_end(body: &Body, end: &EndChamfer) -> Result<Body> {
 /// # Errors
 /// The kernel's refusal (walls that cannot be offset that far).
 pub fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
+    shell_with_walls(b, open, thickness).map(|(made, _)| made)
+}
+
+/// [`shell`], with each place where a feature it left solid leaves the wall thicker than asked
+/// (solidcore's shell says so; another kernel's gives none).
+///
+/// # Errors
+/// Those of [`shell`].
+pub fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Result<(Body, Vec<ThickWall>)> {
     if let Some(made) = held_body_as(b, OpKind::Shell, |k, h| k.shell(h, open, thickness), |made| adopt::shell(b, open, thickness, made)) {
-        return made;
+        return made.map(|made| (made, Vec::new()));
     }
     #[cfg(feature = "backend-occt")]
     if let Some(made) = crate::foreign::asked(|| solidcraft_kernel_solidcore::occt_exchange::shell(b, open, thickness)) {
-        return made;
+        return made.map(|made| (made, Vec::new()));
     }
     match which(OpKind::Shell) {
-        Which::Solidcore => crate::held_kernel::reran(OpKind::Shell.name(), || Solidcore.shell(b, open, thickness)),
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Shell.name(), || Solidcore.shell_with_walls(b, open, thickness)),
+    }
+}
+
+/// The body hollowed with walls of `thickness` grown out of its faces, open at the faces nearest
+/// `open`. Its history is over the body twice: the walls' outside and what is left of the opened
+/// faces come from the first, the walls' inside from the second. With each place where a feature of
+/// a hollow it left solid leaves the wall thicker than asked. `None` from a kernel without such a shell.
+///
+/// # Errors
+/// The kernel's refusal (walls that cannot be offset that far).
+pub fn shell_outward(b: &Body, open: &[Vec3], thickness: f64) -> Result<Option<(Body, Vec<ThickWall>)>> {
+    match which(OpKind::Shell) {
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Shell.name(), || Solidcore.shell_outward(b, open, thickness)),
     }
 }
 
@@ -584,6 +624,7 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
 /// The kernel's refusal (a gap the neighbours cannot close, a check of the heal that fails or
 /// cannot run).
 pub fn delete_faces(body: &Body, faces: &[usize]) -> Result<Body> {
+    crate::held_kernel::only_solidcore(&[body], OpKind::OffsetFaces.name())?;
     crate::result_versions::mark_family(crate::result_versions::Family::Offset);
     solidcraft_kernel_solidcore::delete_faces(body, faces)
 }
@@ -594,8 +635,33 @@ pub fn delete_faces(body: &Body, faces: &[usize]) -> Result<Body> {
 /// # Errors
 /// The plain pick's refusal, where no grown pick heals either.
 pub fn delete_faces_grown(body: &Body, faces: &[usize]) -> Result<solidcraft_kernel_solidcore::Grown> {
+    crate::held_kernel::only_solidcore(&[body], OpKind::OffsetFaces.name())?;
     crate::result_versions::mark_family(crate::result_versions::Family::Offset);
     solidcraft_kernel_solidcore::delete_faces_grown(body, faces)
+}
+
+/// The solid that the faces `faces` of `body` (indices in its face order) stand for: what differs
+/// between the body and the body with those faces deleted and healed ([`delete_faces_grown`]).
+///
+/// # Errors
+/// A [`FaceSetRefusal`].
+pub fn face_set_tool(body: &Body, faces: &[usize]) -> std::result::Result<FaceSetTool, FaceSetRefusal> {
+    let healed = delete_faces_grown(body, faces).map_err(FaceSetRefusal::Open)?;
+    // Smaller than this is the noise of measuring, not material.
+    let least = crate::measure::measure_mass(body)?.volume.abs() * 1e-9;
+    let difference = |a: &Body, b: &Body| -> Result<Option<Body>> {
+        let Some(rest) = boolean(a, b, BoolOp::Cut)? else { return Ok(None) };
+        let holds = rest.face_count() > 0 && crate::measure::measure_mass(&rest)?.volume.abs() > least;
+        Ok(holds.then_some(rest))
+    };
+    let (space, material) = (difference(&healed.body, body)?, difference(body, &healed.body)?);
+    let (tool, joins) = match (space, material) {
+        (Some(space), None) => (space, false),
+        (None, Some(material)) => (material, true),
+        (None, None) => return Err(FaceSetRefusal::Empty),
+        (Some(_), Some(_)) => return Err(FaceSetRefusal::Mixed),
+    };
+    Ok(FaceSetTool { tool, joins, added: healed.added })
 }
 
 /// The faces nearest `at` moved `distance` along their normals.
@@ -613,6 +679,34 @@ pub fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
     match which(OpKind::OffsetFaces) {
         Which::Solidcore => crate::held_kernel::reran(OpKind::OffsetFaces.name(), || Solidcore.offset_faces(b, at, distance)),
     }
+}
+
+/// [`offset_faces`] of the faces given by their numbers in `b`'s face order, for a body of several
+/// solids that touch (#41893): where two of its faces lie on each other, a point names either. As
+/// with [`draft_faces`], a body another kernel holds is solidcore's here too. `None` where
+/// solidcore's order of the body's faces is not known.
+///
+/// # Errors
+/// A face number past the body's faces; the kernel's refusal (neighbours that cannot follow).
+pub fn offset_faces_numbered(b: &Body, faces: &[usize], distance: f64) -> Result<Option<Body>> {
+    crate::held_kernel::only_solidcore(&[b], OpKind::OffsetFaces.name())?;
+    match which(OpKind::OffsetFaces) {
+        Which::Solidcore => {
+            crate::held_kernel::reran(OpKind::OffsetFaces.name(), || solidcraft_kernel_solidcore::offset_faces_numbered(b, faces, distance))
+        }
+    }
+}
+
+/// The faces of `b` that look like a round resting on a sharp edge and that a move of the faces at
+/// `at` leaves behind (#42589); `motion` is [`transform_face`]'s translation, origin, axis and
+/// angle, none for [`offset_faces`]. An arc somebody drew can look the same. A body another
+/// kernel holds has none. With each the moved face that holds the edge, none where the wall the
+/// round is tangent to moves: a round that a later cut ended at that face looks the same.
+///
+/// # Errors
+/// A point on no face; the kernel's failure.
+pub fn rounds_left_on_edges(b: &Body, at: &[Vec3], motion: Option<(Vec3, Vec3, Vec3, f64)>) -> Result<Vec<(usize, Option<usize>)>> {
+    solidcraft_kernel_solidcore::rounds_left_on_edges(b, at, motion)
 }
 
 /// Rotate one face's support about `axis` through `origin` by `angle` radians, then translate
@@ -657,6 +751,7 @@ pub fn draft(b: &Body, faces: &[Vec3], neutral: &Plane, pull: Vec3, angle: f64) 
 /// # Errors
 /// A face number past the body's faces; the kernel's refusal (a face it cannot tilt).
 pub fn draft_faces(b: &Body, faces: &[usize], neutral: &Plane, pull: Vec3, angle: f64) -> Result<Body> {
+    crate::held_kernel::only_solidcore(&[b], OpKind::Draft.name())?;
     match which(OpKind::Draft) {
         Which::Solidcore => {
             crate::held_kernel::reran(OpKind::Draft.name(), || solidcraft_kernel_solidcore::draft_faces(b, faces, neutral, pull, angle))
@@ -689,6 +784,14 @@ pub(crate) fn held_sheet<'a>(sheet: &'a Body, k: &dyn HeldKernel) -> Option<crat
     crate::held_kernel::operand(sheet, k, OpKind::Split.name()).ok().flatten()
 }
 
+/// The bodies a split of `body` by `tool` reads: `body`, and a face tool's own.
+fn with_tool<'a>(body: &'a Body, tool: &'a SplitTool) -> Vec<&'a Body> {
+    match tool {
+        SplitTool::Face { body: sheet, .. } => vec![body, sheet],
+        _ => vec![body],
+    }
+}
+
 /// The body of a face tool as kernel `k` holds it for a split ([`held_sheet`]); `None` for any
 /// other tool, or a sheet it does not hold and does not import.
 fn tool_sheet<'a>(tool: &'a SplitTool, k: &dyn HeldKernel) -> Option<crate::held_kernel::Operand<'a>> {
@@ -715,6 +818,7 @@ fn held_tool<'a>(
 /// # Errors
 /// The kernel's refusal (a listed face the tool misses, a tool that ends inside the faces).
 pub fn split_faces_with_map(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<(Body, Vec<usize>)> {
+    crate::held_kernel::one_kernel(&with_tool(body, tool), OpKind::Split.name())?;
     let ask = |k: &dyn HeldKernel, h: &dyn HeldBody| {
         let sheet = tool_sheet(tool, k);
         k.split_faces(h, &adopt::face_ids(body, k.backend().0, faces)?, &held_tool(tool, sheet.as_ref(), k)?)
@@ -735,6 +839,7 @@ pub fn split_faces_with_map(body: &Body, faces: &[usize], tool: &SplitTool) -> R
 /// # Errors
 /// As [`split_faces_with_map`], or a tool that misses every face.
 pub fn split_faces_where_crossed(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<(Body, Vec<usize>, Vec<usize>)> {
+    crate::held_kernel::one_kernel(&with_tool(body, tool), OpKind::Split.name())?;
     // The ids of `faces` are the asked kernel's, known once it is asked.
     let ask = |k: &dyn HeldKernel, h: &dyn HeldBody| {
         let ids = adopt::face_ids(body, k.backend().0, faces)?;
@@ -770,6 +875,7 @@ pub fn split_faces(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<Bod
 /// # Errors
 /// The kernel's refusal (a tool it cannot split by).
 pub fn split_body(body: &Body, tool: &SplitTool) -> Result<Vec<Body>> {
+    crate::held_kernel::one_kernel(&with_tool(body, tool), OpKind::Split.name())?;
     let ask = |k: &dyn HeldKernel, h: &dyn HeldBody| {
         let sheet = tool_sheet(tool, k);
         k.split_body(h, &held_tool(tool, sheet.as_ref(), k)?)
@@ -793,6 +899,7 @@ pub fn split_body(body: &Body, tool: &SplitTool) -> Result<Vec<Body>> {
 /// # Errors
 /// The kernel's refusal (faces that do not cut it into closed solids).
 pub fn split_body_by_faces(body: &Body, sheet: &Body, face: usize, faces: &[usize]) -> Result<Vec<Body>> {
+    crate::held_kernel::one_kernel(&[body, sheet], OpKind::Split.name())?;
     let ask = |k: &dyn HeldKernel, h: &dyn HeldBody| {
         let held = held_sheet(sheet, k)?;
         let ids = adopt::face_ids(sheet, k.backend().0, faces)?;
@@ -812,6 +919,7 @@ pub fn split_body_by_faces(body: &Body, sheet: &Body, face: usize, faces: &[usiz
 /// # Errors
 /// The kernel's refusal.
 pub fn split_body_by_sheet_where_it_cuts(body: &Body, sheet: &Body, face: usize) -> Result<Option<Vec<Body>>> {
+    crate::held_kernel::one_kernel(&[body, sheet], OpKind::Split.name())?;
     let ask = |k: &dyn HeldKernel, h: &dyn HeldBody| {
         let tool = held_sheet(sheet, k)?;
         k.split_body_by_sheet_where_it_cuts(h, tool.held(), adopt::face_ids(sheet, k.backend().0, &[face])?.first().copied()?)
@@ -831,6 +939,7 @@ pub fn split_body_by_sheet_where_it_cuts(body: &Body, sheet: &Body, face: usize)
 /// # Errors
 /// The kernel's refusal (a tool that misses the sheet).
 pub fn trim_keep(body: &Body, tool: &SplitTool, keep: TrimKeep) -> Result<Body> {
+    crate::held_kernel::one_kernel(&with_tool(body, tool), OpKind::Split.name())?;
     let ask = |k: &dyn HeldKernel, h: &dyn HeldBody| {
         let sheet = tool_sheet(tool, k);
         k.trim_keep(h, &held_tool(tool, sheet.as_ref(), k)?, keep)
@@ -856,19 +965,119 @@ pub fn trim_keep(body: &Body, tool: &SplitTool, keep: TrimKeep) -> Result<Body> 
 /// # Errors
 /// The kernel's refusal (a solid, surfaces that don't meet, a point to keep on the cut).
 pub fn mutual_trim(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, extend: bool) -> Result<(Body, Body)> {
+    mutual_trim_noted(a, b, keep_a, keep_b, extend, ShortSides::Every).map(|(ta, tb, _)| (ta, tb))
+}
+
+/// [`mutual_trim`] with a surface that stops short extended at `sides`, and what solidcore made of
+/// its sides besides the one nearest the other
+/// (`solidcraft_kernel_solidcore::mutual_trim_noted`): a side it left short the feature shows as
+/// its warning.
+///
+/// # Errors
+/// As [`mutual_trim`].
+pub fn mutual_trim_noted(
+    a: &Body,
+    b: &Body,
+    keep_a: TrimKeep,
+    keep_b: TrimKeep,
+    extend: bool,
+    sides: ShortSides,
+) -> Result<(Body, Body, Vec<FurtherSide>)> {
     if let Some(made) = held_mutual_trim(a, b, keep_a, keep_b, extend) {
-        return made;
+        return made.map(|(ta, tb)| (ta, tb, Vec::new()));
     }
     match which(OpKind::Split) {
         Which::Solidcore => {
-            crate::held_kernel::reran(OpKind::Split.name(), || solidcraft_kernel_solidcore::mutual_trim(a, b, keep_a, keep_b, extend))
+            crate::held_kernel::reran(OpKind::Split.name(), || solidcraft_kernel_solidcore::mutual_trim_noted(a, b, keep_a, keep_b, extend, sides))
         }
+    }
+}
+
+/// `part`, what an earlier cut left of the surface `sheet` (or `sheet` itself), cut by `tool` as
+/// [`mutual_trim_noted`] cuts it: one step of a trim of several surfaces
+/// (`solidcraft_kernel_solidcore::mutual_trim_part`). A part the tool passes by stays as it is where
+/// `sheet` reaches the tool; where it does not, the two are trimmed as two surfaces, and the
+/// `bool` says so. Last, what solidcore made of the further sides of `part` (the first) and of `tool`,
+/// extended at `sides`. The result's history is over `[part]`. A held kernel trims `part` and `tool`
+/// as two surfaces.
+///
+/// # Errors
+/// As [`mutual_trim`].
+pub fn mutual_trim_part(
+    part: &Body,
+    sheet: &Body,
+    tool: &Body,
+    keep: TrimKeep,
+    keep_tool: TrimKeep,
+    extend: bool,
+    sides: ShortSides,
+) -> Result<(Body, bool, Vec<FurtherSide>)> {
+    crate::held_kernel::one_kernel(&[part, sheet, tool], OpKind::Split.name())?;
+    if let Some(made) = held_mutual_trim(part, tool, keep, keep_tool, extend) {
+        return made.map(|(cut, _)| (cut, true, Vec::new()));
+    }
+    match which(OpKind::Split) {
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Split.name(), || {
+            solidcraft_kernel_solidcore::mutual_trim_part(part, sheet, tool, keep, keep_tool, extend, sides)
+        }),
+    }
+}
+
+/// The surfaces `a` and `b`, the one that stops short of the other extended to meet it and neither
+/// cut (`solidcraft_kernel_solidcore::extended_to_meet`): `None` for one that needs no extending, or
+/// can't be extended. Last, what solidcore made of the further sides, extended at `sides`. The
+/// histories are over `[a]` and `[b]`. Solidcore's also where another kernel is asked for splits, as
+/// every trim that may extend a surface is.
+///
+/// # Errors
+/// The kernel's, where it can't tell how the surfaces meet.
+pub fn extended_to_meet(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, sides: ShortSides) -> Result<([Option<Body>; 2], Vec<FurtherSide>)> {
+    crate::held_kernel::only_solidcore(&[a, b], OpKind::Split.name())?;
+    crate::result_versions::mark(OpKind::Split);
+    match which(OpKind::Split) {
+        Which::Solidcore => {
+            crate::held_kernel::reran(OpKind::Split.name(), || solidcraft_kernel_solidcore::extended_to_meet(a, b, keep_a, keep_b, sides))
+        }
+    }
+}
+
+/// `sheet` (`drawn` before it was first extended) extended to `other` at each further end by which it
+/// would come down on it, one at a time, for a sheet of several faces, which cuts only where it
+/// reaches (`solidcraft_kernel_solidcore::further_ends`): one step of a trim of several surfaces.
+/// Solidcore's always, as [`extended_to_meet`]'s.
+///
+/// # Errors
+/// The kernel's, where it can't tell how the surfaces meet.
+pub fn further_ends(sheet: &Body, drawn: &Body, other: &Body) -> Result<Vec<Body>> {
+    crate::held_kernel::only_solidcore(&[sheet, drawn, other], OpKind::Split.name())?;
+    crate::result_versions::mark(OpKind::Split);
+    match which(OpKind::Split) {
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Split.name(), || solidcraft_kernel_solidcore::further_ends(sheet, drawn, other)),
+    }
+}
+
+/// Two surfaces of a trim of several, each given as what the cuts kept of it, the surface that was
+/// cut and the surface as drawn; each part extended at an end of its own by which it stops short of
+/// the other (`solidcraft_kernel_solidcore::kept_ends_to_meet`): `None` for one that needs no
+/// extending, or can't be extended, which is told with why. Where the `bool` is set, the surface as
+/// drawn is extended there instead, for all the cuts to be made in it. The histories are over the
+/// part, or the surface as drawn. Solidcore's always, as [`extended_to_meet`]'s.
+///
+/// # Errors
+/// The kernel's, where it can't tell how the surfaces meet.
+pub fn kept_ends_to_meet(a: [&Body; 3], b: [&Body; 3]) -> Result<([Option<(Body, bool)>; 2], Vec<FurtherSide>)> {
+    crate::held_kernel::only_solidcore(&[a, b].concat(), OpKind::Split.name())?;
+    crate::result_versions::mark(OpKind::Split);
+    match which(OpKind::Split) {
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Split.name(), || solidcraft_kernel_solidcore::kept_ends_to_meet(a, b)),
     }
 }
 
 /// [`mutual_trim`] made by the kernel the route asks for splits, when it holds both surfaces or
 /// imports the other, each result adopted over its own surface; `None` when no kernel is asked,
-/// or it does not take it (solidcore trims them then).
+/// or it does not take it (solidcore trims them then). One that may extend a surface is solidcore's,
+/// counted as one the kernel does not take: the interface has no way to say which sides to extend it
+/// at, nor what came of them ([`mutual_trim_noted`]).
 fn held_mutual_trim(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, extend: bool) -> Option<Result<(Body, Body)>> {
     // Marked whoever makes it: a held kernel's trim is of the family too.
     crate::result_versions::mark(OpKind::Split);
@@ -878,8 +1087,67 @@ fn held_mutual_trim(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, exte
         Err(e) => return Some(Err(e)),
     };
     let [oa, ob] = &operands[..] else { return None };
-    let made = crate::held_kernel::ask(what, |k| k.mutual_trim(oa.held(), ob.held(), keep_a, keep_b, extend))?;
+    let made = crate::held_kernel::ask(what, |k| if extend { None } else { k.mutual_trim(oa.held(), ob.held(), keep_a, keep_b, false) })?;
     Some(made.and_then(|(ta, tb)| Ok((adopt::made_from(ta, a)?, adopt::made_from(tb, b)?))))
+}
+
+/// As [`mutual_trim_noted`], except `b` is extended only when its gap all along its nearest boundary
+/// edge(s) is at most `max_second_gap` mm (`0.0` never extends `b`). Returns
+/// [`crate::SecondTrim::Short`] with the measured gap when `b` stops short past `max_second_gap`.
+/// Routed here so that it is marked a split ([`crate::result_versions`]).
+///
+/// # Errors
+/// The kernel's refusal (a solid, surfaces that don't meet, a point to keep on the cut).
+pub fn mutual_trim_extending_first(
+    a: &Body,
+    b: &Body,
+    keep_a: TrimKeep,
+    keep_b: TrimKeep,
+    extend_a: bool,
+    max_second_gap: f64,
+    sides: ShortSides,
+) -> Result<crate::SecondTrim> {
+    if let Some(made) = held_mutual_trim_extending_first(a, b, keep_a, keep_b, extend_a, max_second_gap) {
+        return made;
+    }
+    match which(OpKind::Split) {
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Split.name(), || {
+            solidcraft_kernel_solidcore::mutual_trim_extending_first(a, b, keep_a, keep_b, extend_a, max_second_gap, sides)
+        }),
+    }
+}
+
+/// [`mutual_trim_extending_first`] made by the kernel the route asks for splits, when it holds
+/// both surfaces or imports the other; `None` when no kernel is asked or it does not take it. One
+/// that may extend a surface is solidcore's, as in [`held_mutual_trim`].
+fn held_mutual_trim_extending_first(
+    a: &Body,
+    b: &Body,
+    keep_a: TrimKeep,
+    keep_b: TrimKeep,
+    extend_a: bool,
+    max_second_gap: f64,
+) -> Option<Result<crate::SecondTrim>> {
+    crate::result_versions::mark(OpKind::Split);
+    let what = OpKind::Split.name();
+    let operands = match crate::held_kernel::holds_all(&[a, b], what)? {
+        Ok(operands) => operands,
+        Err(e) => return Some(Err(e)),
+    };
+    let [oa, ob] = &operands[..] else { return None };
+    let made = crate::held_kernel::ask(what, |k| {
+        if extend_a || max_second_gap > 0.0 {
+            None
+        } else {
+            k.mutual_trim_extending_first(oa.held(), ob.held(), keep_a, keep_b, extend_a, max_second_gap)
+        }
+    })?;
+    Some(made.and_then(|trim| match trim {
+        solidcraft_kernel_api::op_values::SecondTrim::Trimmed { a: ta, b: tb, further, extended_second } => {
+            Ok(crate::SecondTrim::Trimmed { a: adopt::made_from(ta, a)?, b: adopt::made_from(tb, b)?, further, extended_second })
+        }
+        solidcraft_kernel_api::op_values::SecondTrim::Short { gap } => Ok(crate::SecondTrim::Short { gap }),
+    }))
 }
 
 /// Sweep a planar region along a chain of path segments, keeping the profile perpendicular to
@@ -999,8 +1267,45 @@ fn helical(plane: &Plane, region: &Region2, helix: &Helix<'_>) -> Result<Body> {
 /// # Errors
 /// The kernel's refusal (a motion it cannot follow).
 pub fn swept_volume(b: &Body, motion: &solidcraft_kernel_api::sweep::SolidMotion) -> Result<Body> {
+    crate::held_kernel::only_solidcore(&[b], OpKind::Sweep.name())?;
     match which(OpKind::Sweep) {
         Which::Solidcore => crate::held_kernel::reran(OpKind::Sweep.name(), || Solidcore.swept_volume(b, motion)),
+    }
+}
+
+/// [`swept_volume`] where the kernel joins it directly, refused where only a slower way round
+/// would: for asking what the motion meets, with [`swept_parts`] where it is refused.
+///
+/// # Errors
+/// The kernel's refusal (a motion it cannot follow, parts that do not join directly).
+pub fn swept_volume_direct(b: &Body, motion: &solidcraft_kernel_api::sweep::SolidMotion) -> Result<Body> {
+    crate::held_kernel::only_solidcore(&[b], OpKind::Sweep.name())?;
+    match which(OpKind::Sweep) {
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Sweep.name(), || Solidcore.swept_volume_direct(b, motion)),
+    }
+}
+
+/// Bodies that together are [`swept_volume`], not joined: for asking what the motion meets where
+/// they do not join into one solid.
+///
+/// # Errors
+/// The kernel's refusal (a motion it cannot follow).
+pub fn swept_parts(b: &Body, motion: &solidcraft_kernel_api::sweep::SolidMotion) -> Result<Vec<Body>> {
+    crate::held_kernel::only_solidcore(&[b], OpKind::Sweep.name())?;
+    match which(OpKind::Sweep) {
+        Which::Solidcore => Solidcore.swept_parts(b, motion),
+    }
+}
+
+/// Everything `b` passes through as it is carried along `path` without turning (its swept
+/// volume): a ball's canal, a solid of revolution upright along a planar path.
+///
+/// # Errors
+/// The kernel's refusal (a body or a path it cannot sweep, a path that comes back on itself).
+pub fn swept_volume_along(b: &Body, path: &[PathSeg]) -> Result<Body> {
+    crate::held_kernel::only_solidcore(&[b], OpKind::Sweep.name())?;
+    match which(OpKind::Sweep) {
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Sweep.name(), || Solidcore.swept_volume_along(b, path)),
     }
 }
 
@@ -1055,6 +1360,42 @@ pub fn loft_to_point(plane: &Plane, lp: &Loop2, apex: Vec3) -> Result<Body> {
     loft_to_point_with_rails(plane, lp, apex, &[], RailFit::Scale)
 }
 
+/// A loft through two or more closed planar `sections`, in order, closing at `apex` past the
+/// last (#15860): the sections matched as [`loft`] matches them, each wall through its piece of
+/// every section on to the apex; `joins` (empty for none) say which segments go on with the drawn
+/// curve of the one before, as a joined loft's, so each drawn curve is one wall. With guide
+/// `rails` (polylines through every section on to the apex) the walls follow them, `fit` as
+/// [`loft_to_point_with_rails`] takes it. `point_first`: the point was picked first and the
+/// sections run last picked first, so that a rail that misses a section names it by its number as
+/// picked (#36713).
+///
+/// # Errors
+/// As [`loft`] and [`loft_to_point`]: sections it cannot pair, an apex on the first section's
+/// plane, sections and the apex not apart from one another, and rails that miss a section.
+pub fn loft_sections_to_point(
+    sections: &[(Plane, Loop2)],
+    joins: &[bool],
+    apex: Vec3,
+    rails: &[Vec<Vec3>],
+    fit: RailFit,
+    point_first: bool,
+) -> Result<Body> {
+    let op = OpKind::Loft;
+    // Marked whoever makes it: a held kernel's loft is of the family too, so a saved design
+    // records it and a later change of the family's results reaches it (#34991 review).
+    crate::result_versions::mark(op);
+    // the route's kernel is asked first, as for every loft, so a strict route refuses solidcore's
+    // answer and a fallback is counted (#34991 review)
+    if let Some(made) = crate::held_kernel::ask(op.name(), |k| k.loft_sections_to_point(sections, joins, apex, rails, fit)) {
+        return made.and_then(adopt::made_from_nothing);
+    }
+    match which(op) {
+        Which::Solidcore => crate::held_kernel::reran(op.name(), || {
+            solidcraft_kernel_solidcore::loft_sections_to_point(sections, joins, apex, rails, fit, point_first)
+        }),
+    }
+}
+
 /// [`loft_to_point`] with a tangent tip: the solid closes in a dome instead of a point, its walls
 /// reaching the apex tangent to the plane through it parallel to `plane`.
 ///
@@ -1093,6 +1434,33 @@ pub fn loft_to_point_with_rails(plane: &Plane, lp: &Loop2, apex: Vec3, rails: &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pocket's faces stand for the space it takes (800), a boss's for its material (500).
+    #[test]
+    fn a_face_sets_tool_is_the_pocket_or_boss_its_faces_close_in() {
+        let v = Vec3::new;
+        let plate = box_solid(v(0.0, 0.0, 0.0), v(120.0, 120.0, 10.0)).unwrap();
+        let cases = [
+            (box_solid(v(30.0, 30.0, 6.0), v(50.0, 40.0, 10.0)).unwrap(), BoolOp::Cut, false, 800.0),
+            (box_solid(v(30.0, 30.0, 10.0), v(40.0, 40.0, 15.0)).unwrap(), BoolOp::Union, true, 500.0),
+        ];
+        for (other, op, joins, volume) in cases {
+            let body = boolean(&plate, &other, op).unwrap().unwrap();
+            // The faces that lie on none of the plate's own planes: their centres tell.
+            let inner = |face: &usize| {
+                let (_, c) = body.face_centroid(*face).unwrap().unwrap();
+                let side = [c.x, c.y].iter().any(|v| v.abs() < 1e-6 || (v - 120.0).abs() < 1e-6);
+                !side && c.z.abs() > 1e-6 && (c.z - 10.0).abs() > 1e-6
+            };
+            let faces: Vec<usize> = (0..body.face_count()).filter(inner).collect();
+            assert_eq!(faces.len(), 5);
+            let set = face_set_tool(&body, &faces).unwrap();
+            assert_eq!(set.joins, joins);
+            assert!(set.added.is_empty(), "{:?}", set.added);
+            let measured = crate::measure::measure_mass(&set.tool).unwrap().volume;
+            assert!((measured - volume).abs() < 1e-6, "{measured} != {volume}");
+        }
+    }
 
     /// With no kernel registered, every routed primitive is solidcore's own.
     #[test]
@@ -1136,6 +1504,179 @@ mod tests {
         let refused = with_fallback(Fallback::Refuse, || crate::held_kernel::with(probe(), || sphere(o, 4.0)));
         assert_eq!(refused.unwrap_err(), crate::KernelError::Refused { op: "sphere".into(), kernel: NAME.into(), why: "does not take it".into() });
         assert!(!held_by_probe(&box_solid(o, Vec3::new(1.0, 1.0, 1.0)).unwrap()));
+    }
+
+    /// Two pieces of work side by side, each on its own kernel, on their own threads and on the
+    /// worker threads they start: every box is held by the kernel of its work.
+    /// What the probe does not take is refused in its work and never solidcore's.
+    #[test]
+    fn two_pieces_of_work_run_side_by_side_each_on_its_own_kernel() {
+        use crate::held_kernel::WorkKernel;
+        use solidcraft_kernel_probe::{NAME, ProbeKernel};
+        let o = Vec3::new(0.0, 0.0, 0.0);
+        let sizes: Vec<f64> = (1..=24).map(f64::from).collect();
+        let boxes = || -> Vec<Body> {
+            let one = |s: &f64| {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                box_solid(o, Vec3::new(*s, 2.0, 3.0)).unwrap()
+            };
+            let mut made = vec![one(&1.0)];
+            made.extend(crate::map_on_threads(&sizes, 4, one).into_iter().map(Option::unwrap));
+            made
+        };
+        let holders = |made: &[Body]| made.iter().map(|b| b.held_body().map(|h| h.backend().0)).collect::<Vec<_>>();
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                WorkKernel::only(std::sync::Arc::new(ProbeKernel)).run(|| {
+                    assert_eq!(holders(&boxes()), vec![Some(NAME); 25]);
+                    let refused = crate::map_on_threads(&[4.0], 1, |r| sphere(o, *r).unwrap_err());
+                    let want = crate::KernelError::Refused { op: "sphere".into(), kernel: NAME.into(), why: "does not take it".into() };
+                    assert_eq!(refused, [Some(want)]);
+                });
+            });
+            threads.spawn(|| {
+                WorkKernel::solidcore().run(|| {
+                    assert_eq!(holders(&boxes()), vec![None; 25]);
+                    assert!(sphere(o, 4.0).is_ok(), "solidcore makes its own sphere");
+                });
+            });
+        });
+        assert!(box_solid(o, Vec3::new(1.0, 1.0, 1.0)).unwrap().held_body().is_none(), "outside both, the program's kernel");
+    }
+
+    /// In work on one kernel, bodies of two kernels never meet in an operation: a boolean, a join
+    /// of many and a split by the other's face are refused, whichever kernel the work is on, and
+    /// the refusal names whose the body is.
+    #[test]
+    fn work_on_one_kernel_refuses_bodies_of_two() {
+        use crate::held_kernel::WorkKernel;
+        use solidcraft_kernel_probe::{NAME, ProbeKernel};
+        let v = Vec3::new;
+        let probe = WorkKernel::only(std::sync::Arc::new(ProbeKernel));
+        let boxed = probe.run(|| box_solid(v(0.0, 0.0, 0.0), v(10.0, 10.0, 10.0)).unwrap());
+        let ball = sphere(v(0.0, 0.0, 0.0), 4.0).unwrap();
+        let sides = [(&probe, NAME, "solidcore's"), (&WorkKernel::solidcore(), "solidcore", "probe's")];
+        for (work, on, whose) in sides {
+            let tool = SplitTool::Face { body: if on == NAME { &ball } else { &boxed }, face: 0 };
+            let own = if on == NAME { &boxed } else { &ball };
+            let refused = work.run(|| {
+                [
+                    boolean(&boxed, &ball, BoolOp::Union).unwrap_err(),
+                    boolean(&ball, &boxed, BoolOp::Cut).unwrap_err(),
+                    union_all(&[&boxed, &boxed, &ball]).unwrap_err(),
+                    split_body(own, &tool).unwrap_err(),
+                    crate::boundary_join(&boxed, &ball).unwrap_err(),
+                ]
+            });
+            for e in refused {
+                assert!(matches!(&e, crate::KernelError::Refused { kernel, why, .. } if kernel == on && why.contains(whose)), "{on}: {e:?}");
+            }
+        }
+    }
+
+    /// In work on another kernel, a body solidcore holds stays with solidcore, also where no
+    /// kernel is asked for the operation: its rounded edge takes `(1 - pi/4) r^2` along 10 of a
+    /// block of 6000. What no kernel is asked for is refused where it would make a body from
+    /// nothing, or from a body of the work's kernel.
+    #[test]
+    fn a_body_stays_with_the_kernel_that_holds_it() {
+        use crate::held_kernel::WorkKernel;
+        use solidcraft_kernel_probe::{NAME, ProbeKernel};
+        let v = Vec3::new;
+        let probe = WorkKernel::only(std::sync::Arc::new(ProbeKernel));
+        let block = box_solid(v(0.0, 0.0, 0.0), v(10.0, 20.0, 30.0)).unwrap();
+        let tetra = || {
+            let corners = [v(0.0, 0.0, 0.0), v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0), v(0.0, 0.0, 1.0)];
+            crate::mesh_body(&corners, &[[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]])
+        };
+        let does_not_take = |e: crate::KernelError| {
+            assert!(matches!(&e, crate::KernelError::Refused { kernel, why, .. } if kernel == NAME && why == "does not take it"), "{e:?}");
+        };
+        probe.run(|| {
+            let round = fillet(&block, &[v(5.0, 0.0, 0.0)], 2.0).unwrap();
+            assert!(round.held_body().is_none(), "solidcore's body, solidcore's round");
+            let want = 6000.0 - 10.0 * 4.0 * (1.0 - std::f64::consts::FRAC_PI_4);
+            let volume = crate::measure::measure_mass(&round).unwrap().volume;
+            assert!((volume - want).abs() < 1e-6, "{volume} != {want}");
+            assert_eq!(crate::offset_surface(&block, &[0], 1.0, 0.01).unwrap().face_count(), 1);
+            assert!(tetra().unwrap().is_mesh(), "triangles are no kernel's");
+            does_not_take(crate::tspline::sheet(&crate::tspline::flat_cage([10.0; 2], [2; 2], 3).unwrap(), false).unwrap_err());
+            let boxed = box_solid(v(0.0, 0.0, 0.0), v(10.0, 20.0, 30.0)).unwrap();
+            does_not_take(crate::offset_surface(&boxed, &[0], 1.0, 0.01).unwrap_err());
+            does_not_take(fillet(&boxed, &[v(5.0, 0.0, 0.0)], 2.0).unwrap_err());
+        });
+    }
+
+    /// Bodies an operation finds inside its arguments, and bodies cut at a plane, are held to the
+    /// rule too: solidcore's are taken in the probe's work, the probe's are refused in
+    /// solidcore's. A mirrored body does not change hands without a word.
+    #[test]
+    fn bodies_inside_the_arguments_are_held_to_the_rule_too() {
+        use crate::held_kernel::WorkKernel;
+        use crate::{BoundaryCurve, ClosedLoftSection};
+        use solidcraft_kernel_api::op_values::CurveSource;
+        use solidcraft_kernel_probe::ProbeKernel;
+        let v = Vec3::new;
+        let probe = WorkKernel::only(std::sync::Arc::new(ProbeKernel));
+        let make = || box_solid(v(0.0, 0.0, 0.0), v(10.0, 10.0, 10.0)).unwrap();
+        let (own, probes) = (make(), probe.run(make));
+        let refused = |e: &crate::KernelError| matches!(e, crate::KernelError::Refused { .. });
+        let side = |body, y: f64| BoundaryCurve {
+            label: String::new(),
+            source: CurveSource::Edges { body, at: vec![v(5.0, y, 10.0)] },
+            continuity: solidcraft_kernel_api::Continuity::G0,
+            strength: 1.0,
+        };
+        let surface = |body| crate::boundary_surface(&[side(body, 0.0), side(body, 10.0)], &[]);
+        let edge = [v(5.0, 0.0, 10.0)];
+        let loft =
+            |body| crate::closed_loft(&[ClosedLoftSection::Edges { body, edges: &edge }], [solidcraft_kernel_api::Continuity::G0; 2], [1.0; 2], 8);
+        let middle = Plane { origin: v(0.0, 0.0, 5.0), ..Plane::XY };
+        let mirror = [[-1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        probe.run(|| {
+            assert!((crate::measure::measure_mass(&surface(&own).unwrap()).unwrap().area - 100.0).abs() < 1e-6);
+            assert!(!loft(&own).is_err_and(|e| refused(&e)), "solidcore says itself what it thinks of one section");
+            assert!(refused(&surface(&probes).unwrap_err()) && refused(&loft(&probes).unwrap_err()));
+            assert!(refused(&crate::transform_matrix(&probes, mirror).unwrap_err()));
+            // Why a cut failed: solidcore is asked about its own body only.
+            assert_eq!(crate::touch_on_plane(&own, &middle).unwrap(), None);
+            assert!(refused(&crate::touch_on_plane(&probes, &middle).unwrap_err()));
+            assert_eq!(crate::split_body_not_continued(&probes, &probes, 0).unwrap(), None);
+            let rim = crate::OffsetFrom::Edge(v(5.0, 0.0, 10.0));
+            assert!(refused(&crate::offset_on_face(&probes, 0, rim, 1.0, v(5.0, 5.0, 5.0), 1e-3).unwrap_err()));
+            let rim = crate::OffsetFrom::Edge(v(5.0, 0.0, 10.0));
+            assert!(refused(&crate::offset_on_face_to(&probes, 0, rim, 1.0, v(5.0, 5.0, 5.0), 1e-3, false).unwrap_err()));
+        });
+        WorkKernel::solidcore().run(|| {
+            assert!(refused(&surface(&probes).unwrap_err()) && refused(&loft(&probes).unwrap_err()));
+            assert!(refused(&crate::half_space_part(&probes, &middle, true).unwrap_err()));
+            assert!(refused(&delete_faces(&probes, &[0]).unwrap_err()));
+        });
+    }
+
+    /// Where bodies cross by design the work's kernel takes the other's in: named by the caller,
+    /// or the box a cut at a plane makes for itself. The loopback's work: a ball of radius 3
+    /// inside a block of 1000 cut out of it, and the block halved.
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn a_crossing_by_design_takes_the_other_kernels_body_in() {
+        use crate::held_kernel::{WorkKernel, crossing};
+        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME};
+        let v = Vec3::new;
+        let ball = sphere(v(5.0, 5.0, 5.0), 3.0).unwrap();
+        WorkKernel::only(std::sync::Arc::new(LoopbackKernel)).run(|| {
+            let block = box_solid(v(0.0, 0.0, 0.0), v(10.0, 10.0, 10.0)).unwrap();
+            let is_its_own = |b: &Body, want: f64| {
+                assert!(b.held_body().is_some_and(|h| h.backend().0 == NAME), "the loopback holds it");
+                let volume = crate::measure::measure_mass(b).unwrap().volume;
+                assert!((volume - want).abs() < 1e-6, "{volume} != {want}");
+            };
+            assert!(boolean(&block, &ball, BoolOp::Cut).is_err(), "not without saying so");
+            let hollow = crossing(|| boolean(&block, &ball, BoolOp::Cut)).unwrap().unwrap();
+            is_its_own(&hollow, 1000.0 - 4.0 / 3.0 * std::f64::consts::PI * 27.0);
+            let at_the_middle = Plane { origin: v(0.0, 0.0, 5.0), ..Plane::XY };
+            is_its_own(&crate::half_space_part(&block, &at_the_middle, true).unwrap().unwrap(), 500.0);
+        });
     }
 
     /// With the loopback registered, its primitives carry the history and construction sources
@@ -2080,8 +2621,15 @@ mod tests {
     /// trimmed by each other by that kernel: each result is held by it, is solidcore's piece, and
     /// no record of either sheet is made. A kernel that does not take it has solidcore trim them
     /// from their records: the same pieces.
+    ///
+    /// A trim that may extend a surface is solidcore's, since the interface carries neither the sides
+    /// to extend it at nor what came of them (#36215). A half cylinder of radius 5 about z = 1, y 2…8,
+    /// stops short of the floor z = 0 at both its ends, and each runs on to it through asin(1/5) more:
+    /// at every side it keeps 30 (π + 2 asin(1/5)) and the further side is told, at the nearest alone
+    /// 30 (π + asin(1/5)) and none is.
     #[test]
     fn a_registered_kernel_trims_the_surfaces_it_holds_by_each_other() {
+        use cad_geom::det::DetMath;
         use solidcraft_kernel_api::{BackendError, BackendId, HeldBody, HeldKernel};
         use std::sync::{Arc, Mutex};
         type Pair = (Arc<dyn HeldBody>, Arc<dyn HeldBody>);
@@ -2138,6 +2686,24 @@ mod tests {
             assert_eq!((ta.record(), tb.record()), (want_a.record(), want_b.record()), "takes: {takes}");
             let made = |p: &Body| p.held_record_reads().is_some_and(|(made, _)| made);
             assert_eq!((made(&a), made(&b)), (!takes, !takes), "sheets' records made only when solidcore trims them");
+        }
+        let half = Seg2::Arc { center: Vec2::new(0.0, 1.0), radius: 5.0, start: 0.0, sweep: std::f64::consts::PI };
+        // The plane's normal is −y, so −8…−2 along it is y = 8…2.
+        let xz = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+        let arch = solidcraft_kernel_solidcore::extrude_sheet(&xz, &[vec![half]], -8.0, -2.0).unwrap();
+        let (under, top) = (TrimKeep::Side(Vec3::new(0.0, 5.0, 0.0)), TrimKeep::Side(Vec3::new(0.0, 5.0, 6.0)));
+        for (sides, ends) in [(ShortSides::Every, 2.0), (ShortSides::Nearest, 1.0)] {
+            let kernel = Arc::new(Trims { takes: true, asked: Mutex::new(0) });
+            let held = |b: &Body| Body::held(Arc::new(Stubbed("trims", b.clone())));
+            let (a, b) = (held(&floor), held(&arch));
+            let made = crate::held_kernel::with(kernel.clone(), || mutual_trim_noted(&a, &b, under, top, true, sides));
+            let (_, kept, further) = made.unwrap_or_else(|e| panic!("{sides:?}: {e}"));
+            assert_eq!(*kernel.asked.lock().unwrap(), 0, "{sides:?}: a trim that extends is not the kernel's");
+            let want = 30.0 * (std::f64::consts::PI + ends * 0.2_f64.det_asin());
+            let area = solidcraft_kernel_solidcore::measure(&kept).unwrap().area;
+            assert!((area - want).abs() < 1e-6 * want, "{sides:?}: {area} against {want}");
+            let told: Vec<bool> = further.iter().map(|side| side.left_short.is_none()).collect();
+            assert_eq!(told, if sides == ShortSides::Every { vec![true] } else { vec![] }, "{sides:?}: {further:?}");
         }
     }
 

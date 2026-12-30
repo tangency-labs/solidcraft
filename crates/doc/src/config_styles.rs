@@ -38,7 +38,8 @@ pub struct ConfigFaceTarget {
     pub body: String,
     pub origin_feature: u64,
     pub name: String,
-    /// Definition-frame point for diagnostics and rendering, never a resolver fallback.
+    /// Definition-frame point for diagnostics and rendering. It finds a face only where another
+    /// build renamed a converted mesh's faces ([`crate::name_lookup::reconverted_face_on`]).
     /// Anchored planes keep their own pick in PlaneRef::Face.at.
     pub point: Vec3,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -203,9 +204,11 @@ impl Document {
                     sketch == producer_sketch && untapered(extent) && role == format!("side:{curve}")
                         && self.feature(*sketch).is_some_and(|feature| matches!(&feature.kind, FeatureKind::Sketch { sketch, .. } if sketch.curves.iter().any(|candidate| candidate.id == *curve && !candidate.construction && matches!(candidate.kind, solidcraft_sketch::CurveKind::Line { .. } | solidcraft_sketch::CurveKind::Circle { .. } | solidcraft_sketch::CurveKind::Arc { .. }))))
                 }
-                // A linked design's face is named after its name there (`link:…`, see lineage::link_role).
+                // A linked design's face is named after its name there (`link:…`, see lineage::link_role), and
+                // one of a hollow the file lists before the solid round it `within:<k>` (lineage::imported_tool).
                 (super::FaceCertificate::Imported { .. }, FeatureKind::Import { .. }) => {
-                    role.strip_prefix("face:").is_some_and(|index| index.parse::<usize>().is_ok()) || role.starts_with("link:")
+                    ["face:", "within:"].iter().any(|of| role.strip_prefix(of).is_some_and(|index| index.parse::<usize>().is_ok()))
+                        || role.starts_with("link:")
                 }
                 (super::FaceCertificate::Lineage, _) => !role.is_empty(),
                 (super::FaceCertificate::ShellPlanar { source_producer, source, inner }, FeatureKind::Shell { .. }) => {
@@ -535,6 +538,14 @@ impl Document {
         let keep: Vec<bool> = self.configs.columns.iter().map(|c| !matches!(c,Column::ComponentAppearance(id) if ids.contains(id))).collect();
         self.retain_configuration_columns(&keep);
         self.appearances.components.retain(|id, _| !ids.contains(id));
+    }
+
+    /// Removing a placement also removes its suppression column, that column's cells and the
+    /// suppression the active row applied to it.
+    pub fn remove_configuration_occurrences(&mut self, ids: &std::collections::BTreeSet<u64>) {
+        self.configs.suppressed_occurrences.retain(|id| !ids.contains(id));
+        let keep: Vec<bool> = self.configs.columns.iter().map(|c| !matches!(c, Column::SuppressOccurrence(id) if ids.contains(id))).collect();
+        self.retain_configuration_columns(&keep);
     }
 
     fn retain_configuration_columns(&mut self, keep: &[bool]) {

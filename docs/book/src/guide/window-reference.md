@@ -127,6 +127,8 @@ The design as a tree: document settings and units, named views, the
 origin, bodies, sketches, construction planes, canvases, joints and components. A component's
 radio button makes it the active component, and right-clicking any row gives that item's menu.
 Rows drag into groups and other components.
+**Move/Copy** in a body group's menu opens the command with every body in the group already picked,
+the groups inside it included.
 
 ### Showing and hiding
 
@@ -138,10 +140,26 @@ its own eye is on: its row is faded, and the eye's tooltip names the folder to s
 
 Alt-click a group's eye (Option-click on macOS) to show everything in the group, the groups inside
 it included. When all of it already shows, the same click hides it all. **Show Group Contents** and
-**Hide Group Contents** in the group's menu do the same. Alt-click the eye of a Bodies or Sketches
-folder to show every body or sketch in it, or to hide them all when all of them show; **Show All
-Bodies** / **Hide All Bodies** and **Show All Sketches** / **Hide All Sketches** in the folder's menu
-do the same.
+**Hide Group Contents** in the group's menu do the same. Alt-click the eye of a Bodies, Sketches
+or Canvases folder to show every body, sketch or canvas in it, or to hide them all when all of them
+show; **Show All Bodies** / **Hide All Bodies**, **Show All Sketches** / **Hide All Sketches** and
+**Show All Canvases** / **Hide All Canvases** in the folder's menu do the same.
+
+### Visual styles for individual bodies
+
+To see a shaft inside a housing, right-click the housing in the Browser and choose
+**Visual style** → **Wireframe**. The shaft stays shaded and you can pick its faces
+through the housing. To set several bodies at once, select them before opening the menu.
+All placements of the same body share its style.
+
+The design remembers these choices. Choose **Use view style** to clear a body's
+assignment. To compare the whole design in one style, turn off **Use body styles**
+in the navigation bar's **Visual Style** menu. Turn it back on to restore the mix.
+This switch starts on. Bodies without a saved choice always follow the view.
+
+Versions without body styles keep the saved choices by name. Use a version with
+body styles to rename, remove or replace a styled body. Otherwise a choice can
+lose its body or apply to a different body that reuses the name.
 
 ### Opening and closing rows
 
@@ -157,7 +175,7 @@ tree are also in the Browser panel's **⋯** menu and can be rebound in **Prefer
 Shortcuts**. Browser search (`Ctrl+F`) matches group names too.
 
 Components start closed, so a large assembly opens as a
-short list; open one with its fold arrow, or use **Find in Browser** on a body to open the rows
+short list; open one with its fold arrow, or use **Find in › Find in Browser** on a body to open the rows
 down to it (**Preferences › Interface › Components start open** opens every component from the
 start, as before). **Preferences › Layout › Browser rows start closed** (off by default) starts
 folders closed too, and components whatever **Components start open** says: they open with
@@ -196,6 +214,14 @@ with Select Other** in Preferences › Sketch & selection to restore the origina
 list under the pointer. Picking a hidden object leaves its
 visibility unchanged, so an Extrude profile can be chosen through a covering body.
 
+On a drawing sheet, right-click and choose **Select Other…** in the menu for the same list: every
+object under the pointer, by its name in the browser, and the automatic center marks and center
+lines there. The row the pointer is on lights its object on the sheet, and a click selects it in
+place of the topmost. Shift or Ctrl/Cmd, held at the right-click or at the click on the row, adds it
+to the selection or takes it out, as a click on the sheet does; an automatic center mark or center
+line always replaces the selection. While the one you chose stays selected, the next right-click on
+the same things is about it.
+
 Hold over a closed cavity to list the faces the pointer crosses inside the solid, nearest first
 within that body. Hover a face row to see its shape through the wall. With Extrude open, click
 the row for a flat end of the cavity to use it as the profile.
@@ -220,6 +246,16 @@ menu for whatever is under it. Near the window's bottom or right edge a menu ope
 to the left of the cursor, so it stays in view.
 
 ### Edges on shaded views
+
+On the navigation bar, open **Visual style** and choose **Shaded with edges**.
+Open the menu again and use **Tangent edges** to choose how the lines where a
+fillet meets its neighbours appear. **Visible** draws them normally, **Faint**
+draws light continuous lines and **Hidden** leaves them out. Sharp edges, hole
+rims and outlines stay visible. You can still select a hidden tangent edge.
+
+**Show hidden edges** reveals edges behind faces and restores normal tangent
+lines. Choosing **Faint** or **Hidden** switches off hidden edges. The style
+carries over to the next session and leaves drawing views unchanged.
 
 Shaded views omit certified smooth joins between spline spans on extruded
 walls. Real creases, cap outlines and authored face splits remain visible.
@@ -281,8 +317,20 @@ to panning, even during the same gesture. Shift does not snap this gesture to st
 orbit gestures do nothing on flat 2D pages. Other presets keep their existing scroll behaviour.
 Shift+middle orbits freely in **Fusion (Middle pan, Shift orbit)** and **Inventor (Middle pan, Ctrl zoom)**.
 
-With **SolidWorks (Middle orbit, Shift zoom)**, right-click a planar face and choose
-**Normal to Selection** to use Look At (also Ctrl+8); repeat to flip the side, preserving scale and projection.
+Select a straight model edge and press **Ctrl+8** (**Look At**) to look along it at the
+picked point. A circle or arc faces you with its centre in view, or with the arc alone
+where the centre is too far away for your zoom. Other planar edges face you at the pick.
+A finished sketch curve uses its sketch plane, even for an open line. In its right-click menu, **Normal to Selection** keeps your zoom and **Look At**
+frames the whole sketch. A spatial curve without a known plane has no single viewing direction.
+Repeat to flip sides while keeping scale and projection.
+
+To choose which side is at the top of the screen, pick a flat face or a straight edge second:
+click the face to look at, then **Ctrl**-click the one for the top. The second face's outside
+points up, or the edge runs upwards, also after the view flips. A second pick that points
+straight at you or away from you changes nothing, and neither do further picks.
+
+With **SolidWorks (Middle orbit, Shift zoom)**, right-click a planar face, supported
+edge or finished sketch curve and choose **Normal to Selection** to use Look At.
 Picking **SolidWorks (Middle orbit, Shift zoom)** turns **Right drag orbits** off and sets
 Middle double-click to Fit. Both can be changed back afterwards.
 
@@ -290,6 +338,12 @@ Picking **Onshape (Right-drag orbit)** turns **Right drag orbits** on, including
 preset turned it off.
 With this preset, right-drag orbits, middle-drag or Ctrl+right-drag (Cmd also works on macOS)
 pans, and the wheel zooms. **Free orbit** remains a separate preference.
+
+With the **CATIA** mouse preset, you can turn on **Roll at the edge of the view** in
+**Preferences → Navigation**. Start a two-button turn near the edge. Move around the
+center to roll the view like a dial. Moving inside the center circle switches to your
+usual orbit style for the rest of the turn, even if you move outside again. The circle
+spans 80% of the shorter side of the view. Start inside to orbit immediately.
 
 **CATIA (Middle pan, two-button orbit)** navigation holds the middle button for everything: on
 its own it pans; with the left or right button held too it turns the view; letting that button
@@ -307,6 +361,12 @@ Vertical two-finger scrolling zooms in this preset, regardless of the saved two-
 setting; switching presets restores that setting. Release the modifier to stop navigating.
 Shift+click and Shift+left-drag still select. Combined Shift+Alt or Ctrl/Cmd modifiers do not
 start pointer-only navigation.
+
+**FreeCAD Gesture (Left orbit, Right pan)** orbits with a left drag and pans with a right drag.
+Hold both buttons and drag sideways to tilt the view. The wheel and two-finger scroll zoom; a
+middle click sets the point under the pointer as the rotation centre. A left click still selects.
+While editing a sketch or using a tool, hold Alt while left dragging to orbit; an ordinary left
+drag remains available for editing.
 
 Navigation › **Alias** uses Alias's camera keys: Shift+Alt+left drag orbits, Shift+Alt+middle
 drag pans and Shift+Alt+right drag zooms (drag down to move away, up to move closer). Without
@@ -403,7 +463,17 @@ different folders, the sketch keeps a row of its own. The timeline along the bot
 features in creation order, so picking **Under their feature** while the History is only at the
 bottom also turns on **Show History in the Browser**.
 
-Feature Folders can contain joints as well as features; closing a folder hides both behind one tile.
+**Folders** keep the features of a long History together. Right-click a feature, or one of several
+selected features, in the History or in the Browser's Features folder:
+
+- **New Folder** puts them in a new folder and asks for its name. The features must be next to each
+  other in the History.
+- **Move to Folder** lists the design's folders. Features that are not next to the folder move there;
+  SolidCraft refuses the move when a feature would fail in its new place.
+- **Move out of Folder** takes them out again.
+
+The same entries are in a folder's own menu, and **New Folder** and **Move to Folder** are in the
+command search. A folder can hold joints as well as features; closing it hides both.
 
 Click the view button in the History's header, with History placed at the **Bottom**, for a multi-track
 component matrix view that maps features across their owning components, visualizes cross-component actions

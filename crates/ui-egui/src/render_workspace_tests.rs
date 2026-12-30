@@ -340,7 +340,7 @@ fn environment_ring_fixture() -> Harness {
     let mut h = environment_editor_fixture();
     enter(&mut h.app, true).unwrap();
     inspector::select_editor(&mut h.app, inspector::Editor::Environment);
-    h.app.preferences.nav = crate::prefs::OPENSCAD_NAV.into();
+    h.app.preferences.navigation.nav = crate::prefs::OPENSCAD_NAV.into();
     h.app.cam.fit(&solidcraft_engine::render::view_bounds(&solidcraft_engine::product_scene::extract(&h.app.session).unwrap().bounds));
     environment_ring_frame(&mut h, egui::Modifiers::NONE, vec![]);
     h
@@ -2423,10 +2423,10 @@ fn completed_image_is_painted_once_available_and_upload_is_cached() {
     let texture = texture.as_ref().unwrap();
     let id = texture.id();
     assert_eq!(*cached_job, job);
-    assert_eq!(texture.size(), [16, 16]);
+    assert_eq!(texture.resolution(), [16, 16]);
     let uploaded = &output.textures_delta.set.get(&id).unwrap().first().unwrap().image;
     let egui::ImageData::Color(pixels) = uploaded;
-    assert!(pixels.pixels.iter().all(|p| *p == Color32::from_rgb(20, 40, 60)));
+    assert!(pixels.pixels().iter().all(|p| *p == Color32::from_rgb(20, 40, 60)));
     // egui requires frame texture deltas to be applied or cleared.
     output.textures_delta.clear();
     assert!(
@@ -2497,8 +2497,8 @@ fn completed_image_decoder_preserves_alpha_and_rejects_invalid_sizes_and_pngs() 
     let pixels = image::RgbaImage::from_pixel(2, 1, image::Rgba([80, 120, 160, 128]));
     pixels.write_to(&mut png, image::ImageFormat::Png).unwrap();
     let decoded = decode_image(png.get_ref(), 2, 1).unwrap();
-    assert_eq!(decoded.size, [2, 1]);
-    assert_eq!(decoded.pixels, vec![Color32::from_rgba_unmultiplied(80, 120, 160, 128); 2]);
+    assert_eq!(decoded.resolution(), [2, 1]);
+    assert_eq!(decoded.pixels(), vec![Color32::from_rgba_unmultiplied(80, 120, 160, 128); 2]);
     for (width, height) in [(0, 1), (u32::MAX, 1), (4096, 4096), (1, 1), (3, 1)] {
         assert!(decode_image(png.get_ref(), width, height).is_err(), "{width}x{height}");
     }
@@ -2521,10 +2521,10 @@ fn raw_live_preview_image_equals_the_decoded_png_of_the_same_pixels_and_checks_i
         let mut png = std::io::Cursor::new(Vec::new());
         image::RgbaImage::from_raw(5, 3, rgba.clone()).unwrap().write_to(&mut png, image::ImageFormat::Png).unwrap();
         let decoded = decode_render_image(png.get_ref(), 5, 3, limits, 4096).unwrap();
-        assert_eq!(raw_render_image(&rgba, 5, 3, limits, 4096).unwrap().pixels, decoded.pixels, "opaque {opaque}");
+        assert_eq!(raw_render_image(&rgba, 5, 3, limits, 4096).unwrap().pixels(), decoded.pixels(), "opaque {opaque}");
         // A display cache smaller than the image resizes exactly like the PNG route.
         let reduced = decode_render_image(png.get_ref(), 5, 3, limits, 3).unwrap();
-        assert_eq!(raw_render_image(&rgba, 5, 3, limits, 3).unwrap().pixels, reduced.pixels, "reduced, opaque {opaque}");
+        assert_eq!(raw_render_image(&rgba, 5, 3, limits, 3).unwrap().pixels(), reduced.pixels(), "reduced, opaque {opaque}");
     }
     assert!(raw_render_image(&pixels[..pixels.len() - 4], 5, 3, limits, 4096).is_err());
     assert!(raw_render_image(&pixels, 5, 3, limits, 0).is_err());
@@ -2769,8 +2769,8 @@ fn result_navigation_uses_shared_pan_zoom_and_leaves_product_camera_unchanged() 
     enter(&mut h.app, true).unwrap();
     inspector::select_editor(&mut h.app, inspector::Editor::Output);
     h.app.ui.perspective = true;
-    h.app.preferences.smooth_wheel_zoom = false;
-    h.app.preferences.zoom_reverse = false;
+    h.app.preferences.navigation.smooth_wheel_zoom = false;
+    h.app.preferences.navigation.zoom_reverse = false;
     let preview = h.app.cam;
     let draft = serde_json::to_value(&h.app.render_workspace.view.draft).unwrap();
     let dirty = h.app.render_workspace.view.dirty;
@@ -3491,9 +3491,9 @@ fn nav_app(render: bool, preset: &str, around: crate::prefs::OrbitAround) -> cra
         enter(&mut app, true).unwrap();
         assert!(active(&app));
     }
-    app.preferences.nav = preset.into();
-    app.preferences.orbit_around = around;
-    app.preferences.zoom_to_cursor = true;
+    app.preferences.navigation.nav = preset.into();
+    app.preferences.navigation.orbit_around = around;
+    app.preferences.navigation.zoom_to_cursor = true;
     app.ui.perspective = true;
     let mut cam = Camera { fov: 0.6, ..Default::default() };
     cam.set_view(solidcraft_viewport::StandardView::Iso);
@@ -3605,8 +3605,8 @@ fn render_preview_navigates_like_the_modelling_viewport_in_every_preset() {
 fn render_workspace_view_keys_double_middle_click_and_navigators_work() {
     for style in [crate::prefs::NavigatorStyle::Axes, crate::prefs::NavigatorStyle::Custom] {
         let mut h = Harness::new();
-        h.app.preferences.navigator_style = style;
-        h.app.preferences.look_at_anim = false;
+        h.app.preferences.navigation.navigator_style = style;
+        h.app.preferences.navigation.look_at_anim = false;
         h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Product"})).unwrap();
         enter(&mut h.app, true).unwrap();
         inspector::select_editor(&mut h.app, inspector::Editor::Output);
@@ -3816,6 +3816,8 @@ fn render_only_revisions_preserve_model_source_bindings() {
     setups::persist_editor(&mut h.app, &before).unwrap();
     assert_ne!(h.app.session.design_token(), token, "saved Render settings are a committed edit");
     assert!(setups::same_model_source(&h.app, &Arc::downgrade(&source)), "history tracking does not change derived geometry");
+    h.app.run("appearance.identification_color", json!({"body":"Target","color":"#ff0000"})).unwrap();
+    assert!(setups::same_model_source(&h.app, &Arc::downgrade(&source)), "identification colours leave the rendered finish unchanged");
     h.app.run("appearance.assign", json!({"bodies":["Target"],"color":"#123456"})).unwrap();
     assert!(!setups::same_model_source(&h.app, &Arc::downgrade(&source)), "material changes still invalidate the source");
 }
@@ -3870,6 +3872,50 @@ fn creating_parameter_group_preserves_cpu_reflection_bindings() {
     bumped.next_id += 1;
     h.app.session.doc = Arc::new(bumped);
     assert!(!setups::same_model_source(&h.app, &Arc::downgrade(&before_extra)));
+}
+
+/// Keeping a measurement takes an id and changes nothing a picture shows: what was set for the
+/// bodies stays set, also once the measurement is deleted, undone or kept again.
+#[test]
+fn keeping_a_measurement_preserves_cpu_reflection_bindings() {
+    use solidcraft_engine::render::job::ReflectionMode;
+
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":3,"body_name":"Target"})).unwrap();
+    enter(&mut h.app, true).unwrap();
+    select_image_method(&mut h.app, ImageMethod::CpuRaytrace);
+    setups::save(&mut h.app).unwrap();
+    cpu::set_reflection(&mut h.app, "Target", Some(ReflectionMode::Mirror)).unwrap();
+    let baseline = image_request(&h.app).unwrap();
+    let source = h.app.session.doc.clone();
+    let keep = |h: &mut Harness| {
+        let volume = json!({"value":"volume","items":[{"type":"body","body":"Target"}]});
+        h.app.run("measurement.add", volume).unwrap()["id"].as_u64().unwrap()
+    };
+    let same = |h: &Harness| setups::same_model_source(&h.app, &Arc::downgrade(&source));
+
+    let first = keep(&mut h);
+    assert!(h.app.session.doc.next_id > source.next_id, "keeping a measurement allocates an id");
+    assert!(same(&h), "kept");
+    h.app.run("measurement.delete", json!({"measurement":first})).unwrap();
+    assert!(same(&h), "deleted again");
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(same(&h), "undone");
+    assert!(keep(&mut h) > first, "an undone id is not given again");
+    assert!(same(&h), "kept again");
+    setups::sync_revision(&mut h.app);
+    let after = image_request(&h.app).expect("a kept measurement must not make a CPU reflection binding stale");
+    assert_eq!(after["raytrace"]["reflections"], baseline["raytrace"]["reflections"]);
+
+    // An id nothing accounts for still counts, and so does a change of the model beside it.
+    let mut bumped = (*h.app.session.doc).clone();
+    bumped.next_id += 1;
+    let kept = std::mem::replace(&mut h.app.session.doc, Arc::new(bumped));
+    assert!(!same(&h), "an unrelated id");
+    h.app.session.doc = kept;
+    h.app.run("appearance.assign", json!({"bodies":["Target"],"color":"#123456"})).unwrap();
+    assert!(!same(&h), "another material");
 }
 
 #[test]
@@ -5121,7 +5167,7 @@ fn large_image_display_uses_captured_profile_and_keeps_export_pixels_unchanged()
     let before = encoded.clone();
     assert!(decode_image(&encoded, 8200, 2).is_err(), "legacy default remains compact");
     let display = decode_render_image(&encoded, 8200, 2, CpuBudget::Workstation.image_limits(false), 1024).unwrap();
-    assert!(display.size[0] <= 1024 && display.size[1] >= 1);
+    assert!(display.resolution()[0] <= 1024 && display.resolution()[1] >= 1);
     assert_eq!(encoded, before, "the retained image is not rewritten for its display cache");
     assert!(decode_render_image(&encoded, 8199, 2, CpuBudget::Workstation.image_limits(false), 1024).is_err());
 }
@@ -6519,7 +6565,7 @@ fn navigation_bar_render_canvases_filter_slots_and_keep_product_fit() {
     let mut h = Harness::new();
     h.app.run("solid.box", json!({"length":10,"width":20,"height":5})).unwrap();
     enter(&mut h.app, true).unwrap();
-    h.app.preferences.look_at_anim = false;
+    h.app.preferences.navigation.look_at_anim = false;
     h.settle();
     assert_eq!(crate::navigation_bar_view::canvas_caps(&h.app), crate::navigation::NavCaps::RENDER);
     // The product preview picks (#6426), so the slots that need a pick are on the bar there too.
@@ -7121,7 +7167,9 @@ fn render_workspace_shots_thumbnails_bound_invalidate_and_never_replace_results_
         std::thread::sleep(Duration::from_millis(2));
     }
     assert_eq!(h.app.render_workspace.thumbnails.entries.len(), 16);
-    assert!(h.app.render_workspace.thumbnails.entries.values().all(|texture| texture.as_ref().is_some_and(|texture| texture.size() == [104, 60])));
+    assert!(
+        h.app.render_workspace.thumbnails.entries.values().all(|texture| texture.as_ref().is_some_and(|texture| texture.resolution() == [104, 60]))
+    );
     assert_eq!(h.app.render_workspace.image.as_ref().unwrap().1.as_ref().unwrap().id(), retained);
     assert_eq!(h.app.render_workspace.view.completed, Some(id));
     assert_eq!(h.app.session.render_job_handle(id).unwrap().frame().unwrap().unwrap().png(), png);
@@ -7412,13 +7460,13 @@ fn output_viewer_copy_uses_retained_final_pixels_and_refuses_missing_or_oversize
     ribbon::perform_job(&mut h.app, "render.start").unwrap();
     ribbon::perform_job(&mut h.app, "render.result.copy").unwrap();
     let image = h.app.render_workspace.clipboard_image.as_ref().unwrap();
-    assert_eq!(image.size, [16, 16]);
-    assert_eq!(image.pixels[0], egui::Color32::from_rgb(12, 34, 56));
+    assert_eq!(image.resolution(), [16, 16]);
+    assert_eq!(image.pixels()[0], egui::Color32::from_rgb(12, 34, 56));
     let document = h.app.session.doc.clone();
     let undo = h.app.session.undo.len();
     h.frame();
     assert!(h.app.render_workspace.clipboard_image.is_none());
-    assert!(h.output.commands.iter().any(|command| matches!(command, egui::OutputCommand::CopyImage(image) if image.size == [16,16])));
+    assert!(h.output.commands.iter().any(|command| matches!(command, egui::OutputCommand::CopyImage(image) if image.resolution() == [16,16])));
     assert!(Arc::ptr_eq(&document, &h.app.session.doc));
     assert_eq!(undo, h.app.session.undo.len());
 }
@@ -7729,7 +7777,7 @@ fn retained_results_select_discard_copy_export_and_repaint_keep_exact_selected_p
         assert_eq!(h.app.render_workspace.image_info.as_ref().unwrap().job, jobs[2]);
     }
     h.app.run("render.result.copy", json!({})).unwrap();
-    assert!(h.app.render_workspace.clipboard_image.as_ref().unwrap().pixels.iter().all(|pixel| *pixel == Color32::from_rgb(40, 40, 60)));
+    assert!(h.app.render_workspace.clipboard_image.as_ref().unwrap().pixels().iter().all(|pixel| *pixel == Color32::from_rgb(40, 40, 60)));
     let frame = h.app.session.render_job_handle(jobs[2]).unwrap().frame().unwrap().unwrap();
     let path = h.dir.join("selected-result.png");
     h.app.run("render.export", json!({"path":path})).unwrap();
@@ -8470,7 +8518,7 @@ fn render_results_compare_divider_drag_clamps_and_blocks_all_camera_input() {
     let pending = h.app.run("render.start", json!({"settings":{"width":16,"height":16}})).unwrap()["job"].clone();
     assert!(!h.app.render_workspace.view.follow_job, "new job previews must not replace comparison framing");
     h.frames(3);
-    h.app.preferences.nav = "maya".into();
+    h.app.preferences.navigation.nav = "maya".into();
     h.app.render_workspace.view.result_scale = ResultScale::Free;
     let product = h.app.cam;
     let result = h.app.render_workspace.view.result_camera;
@@ -9222,7 +9270,7 @@ fn live_navigation_uses_the_shaded_preview_with_custom_environment_lighting() {
     let mut frame = h.ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| show(&mut h.app, ui));
     frame.textures_delta.clear();
     assert!(frame.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Callback(cb)
-        if cb.callback.downcast_ref::<egui_wgpu::Callback>().and_then(|cb| cb.downcast_ref::<solidcraft_viewport_egui::ViewportCallback>()).is_some())));
+        if solidcraft_viewport_egui::picture(&cb.callback).is_some_and(|p| p.kind == solidcraft_viewport_egui::PictureKind::Viewport))));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -9416,10 +9464,10 @@ fn current_live_pixels_use_only_the_depth_correct_feedback_callback_and_stale_pi
         let mut model = 0;
         for shape in shapes {
             if let egui::Shape::Callback(callback) = &shape.shape
-                && let Some(callback) = callback.callback.downcast_ref::<egui_wgpu::Callback>()
+                && let Some(picture) = solidcraft_viewport_egui::picture(&callback.callback)
             {
-                feedback += usize::from(callback.downcast_ref::<solidcraft_viewport_egui::ProductHighlightCallback>().is_some());
-                model += usize::from(callback.downcast_ref::<solidcraft_viewport_egui::ViewportCallback>().is_some());
+                feedback += usize::from(picture.kind == solidcraft_viewport_egui::PictureKind::ProductHighlight);
+                model += usize::from(picture.kind == solidcraft_viewport_egui::PictureKind::Viewport);
             }
         }
         (feedback, model)
@@ -9436,10 +9484,8 @@ fn current_live_pixels_use_only_the_depth_correct_feedback_callback_and_stale_pi
         .iter()
         .find_map(|shape| {
             if let egui::Shape::Callback(callback) = &shape.shape {
-                callback
-                    .callback
-                    .downcast_ref::<egui_wgpu::Callback>()
-                    .and_then(|callback| callback.downcast_ref::<solidcraft_viewport_egui::ProductHighlightCallback>())
+                solidcraft_viewport_egui::picture(&callback.callback)
+                    .and_then(|picture| picture.get::<solidcraft_viewport_egui::ProductHighlightCallback>())
             } else {
                 None
             }
@@ -12311,8 +12357,8 @@ fn gray_canvas_empty_space_orbit_ignores_cropped_geometry_and_its_hidden_surface
         h.app.render_workspace.view.live_paused = true;
         h.app.render_workspace.view.draft.width = 160;
         h.app.render_workspace.view.draft.height = 120;
-        h.app.preferences.nav = preset.into();
-        h.app.preferences.orbit_around = crate::prefs::OrbitAround::Cursor;
+        h.app.preferences.navigation.nav = preset.into();
+        h.app.preferences.navigation.orbit_around = crate::prefs::OrbitAround::Cursor;
         h.app.viewport.nav = None;
         h.app.cancel_view_animation();
         h.app.cam = Camera { target: Vec3::ZERO, distance: 100.0, fov: 0.0, yaw: 0.0, pitch: std::f64::consts::FRAC_PI_2, ..h.app.cam };
@@ -12353,6 +12399,11 @@ fn gray_canvas_empty_space_orbit_ignores_cropped_geometry_and_its_hidden_surface
         assert!(Arc::ptr_eq(&document, &h.app.session.doc));
         assert_eq!((h.app.session.undo.len(), h.app.session.redo.len()), history);
         assert!(h.app.render_workspace.view.job.is_none());
+        // A section's cut face is no surface of the gray canvas either.
+        h.app.run("inspect.section", json!({"plane": {"origin": [0, 0, 5], "normal": [0, 0, 1]}})).unwrap();
+        h.frames(2);
+        let proj = crate::viewport::projection(&h.app, outer);
+        assert_eq!(crate::prefs::model_point_under(&h.app, &proj, from), None, "{preset}: no cut face beyond the image");
     }
 }
 
@@ -15624,7 +15675,8 @@ fn host_bounded_results_and_comparison_actions_are_visible_and_clickable() {
         click(&mut h, "render:result-copy");
         let mut copied = false;
         for _ in 0..4 {
-            copied |= h.output.commands.iter().any(|command| matches!(command, egui::OutputCommand::CopyImage(image) if image.size == [16, 16]));
+            copied |=
+                h.output.commands.iter().any(|command| matches!(command, egui::OutputCommand::CopyImage(image) if image.resolution() == [16, 16]));
             h.frame();
         }
         assert!(copied, "Copy must receive a real pointer click inside the card");
@@ -15962,7 +16014,7 @@ fn host_result_controls_shield_wheel_and_comparison_divider_keeps_capture() {
     crate::panel_runtime::enable_host_specimen(&mut h.app, "docks").unwrap();
     h.app.run("render.compare", json!({"left":0,"right":1})).unwrap();
     h.frames(4);
-    h.app.preferences.nav = "maya".into();
+    h.app.preferences.navigation.nav = "maya".into();
     h.app.render_workspace.view.result_scale = ResultScale::Free;
     let product = h.app.cam;
     let image = h.app.render_workspace.view.result_camera;
@@ -16024,8 +16076,8 @@ fn host_panel_capture_blocks_result_navigation_through_release() {
             h.frames(4);
             h.app.pending_fit = None;
             h.app.cancel_view_animation();
-            h.app.preferences.nav = "maya".into();
-            h.app.preferences.smooth_wheel_zoom = false;
+            h.app.preferences.navigation.nav = "maya".into();
+            h.app.preferences.navigation.smooth_wheel_zoom = false;
             h.app.render_workspace.view.result_scale = ResultScale::Free;
             let product = h.app.cam;
             let image = h.app.render_workspace.view.result_camera;
@@ -16847,7 +16899,7 @@ fn render_quality_denoise_mask_displays_categorical_receipt_exports_and_returns_
     assert_eq!(inspect_state(&h.app)["displayed_receipt"]["kind"], "denoise_mask");
     assert_eq!(inspect_state(&h.app)["displayed_receipt"]["job"], json!(job));
     let texture = h.app.render_workspace.denoise_mask_image.as_ref().unwrap().1.as_ref().unwrap();
-    assert_eq!(texture.size(), [16, 8]);
+    assert_eq!(texture.resolution(), [16, 8]);
     assert_eq!(output.textures_delta.set.get(&texture.id()).unwrap().first().unwrap().options, egui::TextureOptions::NEAREST);
     output.textures_delta.clear();
     assert_eq!(h.app.render_workspace.denoise_mask_info.as_ref().unwrap().png_sha256, metadata.sha256);
@@ -17168,13 +17220,14 @@ fn a_restored_render_projection_is_selected_before_its_first_card_paint() {
     assert_eq!(h.app.ui.up_axis, camera.up);
 }
 
-/// #28321: the frame size chip sat on the step bar and hid a step.
+/// #28321: the frame size and lens chips covered the step bar and the Shots strip.
 #[test]
-fn the_frame_size_chip_stays_below_the_step_bar() {
+fn the_frame_chips_stay_clear_of_the_step_bar_and_panels() {
     use crate::ui_kit::LayoutMode;
     for mode in [LayoutMode::Floating, LayoutMode::Docked] {
-        for (width, height) in [(1536, 930), (900, 600)] {
+        for (width, height, scale) in [(1536, 930, 2.5), (900, 600, 1.0)] {
             let mut h = frame_editor_fixture();
+            h.screen_scale = Some(scale);
             h.app.ui.layout = mode;
             h.call("ui.resize", json!({"width":width,"height":height}));
             h.app.run("view.render_stage", json!({"stage":"frame"})).unwrap();
@@ -17182,6 +17235,52 @@ fn the_frame_size_chip_stays_below_the_step_bar() {
             let bar = crate::scenario::rect_of("render:stage_bar").unwrap();
             let chip = h.ctx.memory(|m| m.area_rect(egui::Id::unique("render_frame_size_chip"))).unwrap();
             assert!(chip.top() >= bar.bottom(), "{mode:?} {width}x{height}: chip {chip:?} over bar {bar:?}");
+            let shots = crate::scenario::rect_of("render:shots_strip").unwrap();
+            let lens = h.ctx.memory(|m| m.area_rect(egui::Id::unique("render_frame_lens_chip"))).unwrap();
+            assert!(lens.bottom() <= shots.top(), "{mode:?} {width}x{height}: lens {lens:?} over Shots {shots:?}");
+            let navigation = h.app.viewport.layout.as_ref().unwrap().navigation;
+            assert!(!lens.intersects(navigation), "{mode:?} {width}x{height}: lens {lens:?} over navigation {navigation:?}");
+            for panel in crate::shell::left_panels(&h.app) {
+                assert!(!panel.intersects(chip) && !panel.intersects(lens), "{mode:?} {width}x{height}: {panel:?} covers {chip:?} or {lens:?}");
+            }
         }
     }
+}
+
+#[test]
+fn frame_chips_use_smaller_free_regions_and_hide_only_what_does_not_fit() {
+    use crate::panel_runtime::{logical_rect, resolve_usable_region};
+    use egui::{Pos2, Rect, Vec2, pos2, vec2};
+
+    let viewport = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0));
+    let panel = Rect::from_min_max(pos2(200.0, 0.0), pos2(400.0, 600.0));
+    let usable = resolve_usable_region(logical_rect(viewport), &[logical_rect(panel)]).unwrap();
+    let layout =
+        crate::viewport_layout::Layout::host_with_axis(viewport, &usable, crate::prefs::NavigatorStyle::Axes, Vec2::ZERO, Rect::NOTHING, false);
+    let chips = |width, height| {
+        let frame = Rect::from_min_size(Pos2::ZERO, vec2(width, height));
+        assert!(!layout.drawable.intersects(frame));
+        let ctx = crate::fonts::test_context();
+        for _ in 0..3 {
+            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+                shot::frame_chips(ui, Some(&layout), frame, "Custom · 1024 × 768", "35°");
+            });
+        }
+        let rect = |id: &str| ctx.memory(|m| m.area_rect(egui::Id::unique(id)));
+        let size = rect("render_frame_size_chip");
+        let lens = rect("render_frame_lens_chip");
+        for bounds in [size, lens].into_iter().flatten() {
+            assert!(frame.contains_rect(bounds) && !panel.intersects(bounds), "{bounds:?} outside the visible part of {frame:?}");
+        }
+        (size, lens)
+    };
+    let (size, lens) = chips(250.0, 300.0);
+    let (size, lens) = (size.unwrap(), lens.unwrap());
+    assert!(size.bottom() < lens.top());
+    assert!(chips(size.width() + 2.0, 300.0).0.is_some());
+    let narrow = chips(size.width() - 10.0, 300.0);
+    assert!(narrow.0.is_none() && narrow.1.is_some());
+    let short = chips(size.width() + 2.0, size.height() + 2.0);
+    assert!(short.0.is_some() && short.1.is_none());
+    assert_eq!(chips(10.0, 10.0), (None, None));
 }

@@ -671,6 +671,7 @@ fn the_library_write_commands_change_files_and_the_next_command_sees_them() {
     let copied = run(&mut s, "library.entry.copy", json!({"entry": source["id"], "to": "user.shop"}));
     assert!(copied["entry"].as_str().is_some_and(|id| id.starts_with("user.shop/")), "{copied}");
 
+    let mut misses = Vec::new();
     for (id, p, why) in [
         ("library.entry.edit", json!({"entry": added["entry"], "revision": added["revision"], "definition": firmer}), "changed since it was read"),
         ("library.entry.edit", json!({"entry": added["entry"], "revision": "0", "definition": firmer}), "64 hex digits"),
@@ -682,12 +683,29 @@ fn the_library_write_commands_change_files_and_the_next_command_sees_them() {
             "density",
         ),
         ("library.entry.add", json!({"library": "user.shop", "definition": steel, "name": "x"}), "name"),
+        // The wrong field is named, with the value when it is a number.
+        (
+            "library.entry.add",
+            json!({"library": "user.shop", "definition": {"kind": "material", "value": {"name": " Padded", "density_g_cm3": 1}}}),
+            "invalid library material name: it needs 1-128 bytes",
+        ),
+        (
+            "library.entry.add",
+            json!({"library": "user.shop", "definition": {"kind": "material", "value": {"name": "Weightless", "density_g_cm3": 0}}}),
+            "invalid library material density 0: it must be above 0 and at most 1000 g/cm3",
+        ),
+        // An empty id is quoted, so the message does not begin with a bare colon.
+        ("library.entry.copy", json!({"entry": "", "to": "user.shop"}), "`library.entry.copy`: an entry id is <library id>/<entry id>, not \"\""),
+        ("library.entry.copy", json!({"entry": source["id"], "to": ""}), "`library.entry.copy`: no library \"\" is listed"),
         ("library.create", json!({"place": local_folder("sc-library-unlisted"), "name": "Shop"}), "no place is listed"),
         ("library.entry.list", json!({"library": "user.nobody"}), "no library"),
     ] {
         let e = s.execute(id, &p).unwrap_err().to_string();
-        assert!(e.contains(why), "{id} {p}: {e}");
+        if !e.contains(why) {
+            misses.push(format!("{id} {p}: {e}"));
+        }
     }
+    assert!(misses.is_empty(), "refusals that do not say why:\n{}", misses.join("\n"));
 
     let removed = run(&mut s, "library.entry.remove", json!({"entry": edited["entry"], "revision": edited["revision"]}));
     assert_eq!(removed["file"], json!(".removed/materials/Steel.json"));
@@ -1105,6 +1123,20 @@ fn assign_finds_a_kept_library_look_by_name_and_refuses_a_shared_name() {
 }
 
 #[test]
+fn a_material_name_the_library_cannot_carry_is_refused_when_the_material_is_made() {
+    let file = File::new();
+    let mut s = session();
+    // A control character, or more than 128 bytes (100 two-byte letters), would be kept by the
+    // design and then stop `library.export` for the whole design.
+    for name in ["Oak\u{7}wood", "Oak\nwood", &"é".repeat(100)] {
+        assert!(s.execute("material.create", &json!({"name":name,"density_g_cm3":0.7})).is_err(), "{name:?}");
+    }
+    s.execute("material.create", &json!({"name":"Shopwood","density_g_cm3":0.7})).unwrap();
+    assert!(s.execute("material.edit", &json!({"material":"Shopwood","name":"Shop\u{7}wood"})).is_err());
+    s.execute("library.export", &json!({"path":file.0})).unwrap();
+}
+
+#[test]
 fn appearance_assign_refuses_non_string_appearance_without_clearing_existing_look() {
     let mut s = Session::default();
     s.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 10, "height": 10})).unwrap();
@@ -1116,5 +1148,15 @@ fn appearance_assign_refuses_non_string_appearance_without_clearing_existing_loo
         let err = s.execute("appearance.assign", &json!({"bodies": ["Block"], "appearance": bad_appearance})).unwrap_err().to_string();
         assert!(err.contains("preset name string") && err.contains("top-level keys"), "{err}");
         assert_eq!(s.doc.appearances.bodies.get("Block").cloned(), before, "refused call must not clear existing look");
+    }
+}
+
+/// #38826: `pbr` takes all three values or none, and the text of each command that lists them says so.
+#[test]
+fn a_command_that_lists_the_pbr_values_says_all_three_are_required() {
+    let listing: Vec<_> = crate::cmd::command_specs().into_iter().filter(|c| c.params.contains("pbr?: {")).collect();
+    assert!(listing.iter().any(|c| c.id == "appearance.assign") && listing.iter().any(|c| c.id == "material.create"));
+    for c in listing {
+        assert!(c.params.contains("dielectric_ior:1..3} (all three required"), "{}", c.id);
     }
 }

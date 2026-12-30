@@ -22,7 +22,19 @@ multiple-versions = "warn"
 wildcards = "deny"
 allow-wildcard-paths = true
 
+# Build scripts run arbitrary code on every machine that builds SolidCore. Only the crates below
+# may have one; a new crate with a build script fails this check until someone has read its
+# build.rs and added it here.
+[bans.build]
+allow-build-scripts = [
+    "crc32fast", "crossbeam-deque", "crossbeam-epoch", "crossbeam-utils", "libc", "libm",
+    "num-traits", "proc-macro2", "quote", "rayon-core", "serde", "serde_core", "serde_json",
+    "thiserror", "zmij",
+]
+
 [advisories]
+# Unsound notices for every crate in the graph, not only our direct dependencies.
+unsound = "all"
 yanked = "deny"
 
 [sources]

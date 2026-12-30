@@ -17,7 +17,7 @@ use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::sketch::{CurveKind, LinkKind, SPoint};
 
 use crate::dialogs::Kind;
-use crate::scenario::{Harness, rect_of};
+use crate::scenario::Harness;
 use crate::viewport::Hit;
 
 fn personal_preset_harness() -> Harness {
@@ -533,28 +533,213 @@ fn a_single_hole_picked_away_from_sketch_points_stays_where_it_was_clicked() {
 }
 
 #[test]
-fn a_single_hole_picked_near_a_sketch_point_off_the_face_under_it_stays_where_it_was_clicked() {
+fn a_single_hole_picked_near_a_sketch_point_off_the_face_under_it_goes_where_the_point_lands_on_the_face() {
     // The circle 10 mm above the top face (its centre lies on no face), then on the bottom face
     // (hidden behind the top face): either way its centre is under the pick on screen, but not on
-    // the face picked.
+    // the face picked. The pick snaps to where the centre, moved along the face's normal, lands on
+    // the face, and the hole follows the centre (#34771).
     // (The bottom face's sketch looks up through the block: its y runs along the world's −y.)
-    let cases = [(json!({"plane": "XY", "offset": 30}), [12.0, 9.0], 30.0), (json!({"plane": {"face": [20, 15, 0]}}), [12.0, -9.0], 0.0)];
-    for (sketch, at, z) in cases {
+    let cases = [
+        (json!({"plane": "XY", "offset": 30}), [12.0, 9.0], 30.0, [20.0, 9.0]),
+        (json!({"plane": {"face": [20, 15, 0]}}), [12.0, -9.0], 0.0, [20.0, -9.0]),
+    ];
+    for (sketch, at, z, moved_to) in cases {
         let (mut h, centre) = block_and_circle_on(sketch, at);
+        h.app.preferences.hole_off_face_points = true;
         assert!(centre.dist(Vec3::new(12.0, 9.0, z)) < 1e-9, "{centre:?}");
+        let on_face = Vec3::new(12.0, 9.0, 20.0);
         let click = near(&mut h, centre);
         h.step(&json!({"start": "solid.hole"})).unwrap();
         let hits = hits_at(&h, click);
         assert!(matches!(hits.first(), Some(Hit::SketchPoint { .. })), "the click reaches the centre: {hits:?}");
-        let raw = hovered_face_point(&mut h, click);
+        h.step(&json!({"move": click})).unwrap();
+        assert!(matches!(&h.app.viewport.hover, Some(Hit::SketchPoint { .. })), "the centre lights up: {:?}", h.app.viewport.hover);
         h.step(&json!({"click": click})).unwrap();
+        let places = face_places(&h);
+        assert!(matches!(places.as_slice(), [(_, p)] if p.dist(on_face) < 1e-9), "the face is picked under the centre {on_face:?}, not {places:?}");
         h.step(&json!({"key": "Enter"})).unwrap();
-        assert!(h.app.dialog.is_none());
-        let (_, position, at_points) = hole(&h);
-        assert!(!at_points);
-        assert!(position.dist(raw) < 1e-9, "the hole stays where it was clicked {raw:?}, not at {position:?}");
-        assert!((position.z - 20.0).abs() < 1e-9 && position.dist(Vec3::new(centre.x, centre.y, 20.0)) > 0.1, "{position:?}");
+        assert!(h.app.dialog.is_none(), "OK closed the dialog: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+        let (id, position, at_points) = hole(&h);
+        assert!(at_points, "the hole keeps the centre");
+        assert!(position.dist(on_face) < 1e-9, "{position:?}");
+        assert!(h.app.session.model.result(id).is_some_and(|r| r.error.is_none() && r.warning.is_none()));
+        let down = Vec3::new(0.0, 0.0, 5.0);
+        assert!(!solid_at(&h, on_face - down) && solid_at(&h, on_face - down + Vec3::new(2.6, 0.0, 0.0)), "the bore is under the centre");
+        // The centre moves 8 mm along the world's x: the hole goes with it.
+        let (sketch, circle) = {
+            let st = h.app.session.world_state().unwrap();
+            let ss = st.sketches.first().unwrap();
+            (ss.feature, ss.sketch.curves.iter().find(|c| matches!(c.kind, CurveKind::Circle { .. })).unwrap().id.clone())
+        };
+        h.app.run("sketch.edit", json!({ "sketch": sketch })).unwrap();
+        h.app.run("sketch.move_point", json!({"point": format!("{circle}.center"), "to": moved_to})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.settle();
+        let moved = on_face + Vec3::new(8.0, 0.0, 0.0);
+        assert!(h.app.session.model.result(id).is_some_and(|r| r.error.is_none() && r.warning.is_none()));
+        assert!(!solid_at(&h, moved - down) && solid_at(&h, on_face - down), "the hole moved to {moved:?}");
+        // Edit Feature shows it as Single, picked where the centre lands now, and OK keeps it.
+        h.step(&json!({"call": "ui.editFeature", "params": {"feature": id}})).unwrap();
+        h.frames(4);
+        let d = h.app.dialog.as_ref().expect("the hole dialog");
+        assert!(matches!(&d.kind, Kind::Hole { opts, .. } if !opts.multiple), "{:?}", d.kind);
+        let places = face_places(&h);
+        assert!(matches!(places.as_slice(), [(_, p)] if p.dist(moved) < 1e-6), "{places:?}");
+        h.step(&json!({"key": "Enter"})).unwrap();
+        assert!(h.app.dialog.is_none(), "OK closed the dialog: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+        let (again, _, at_points) = hole(&h);
+        assert!(again == id && at_points, "the same feature, still at the point");
+        assert!(!solid_at(&h, moved - down));
     }
+}
+
+#[test]
+fn a_single_hole_picked_near_a_sketch_point_off_the_face_stays_where_it_was_clicked_with_the_snap_off() {
+    // Snap to sketch points off the face is off by default: the click keeps the face point under
+    // the cursor.
+    let (mut h, centre) = block_and_circle_on(json!({"plane": "XY", "offset": 30}), [12.0, 9.0]);
+    let click = near(&mut h, centre);
+    h.step(&json!({"start": "solid.hole"})).unwrap();
+    let raw = hovered_face_point(&mut h, click);
+    h.step(&json!({"click": click})).unwrap();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "OK closed the dialog: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    let (_, position, at_points) = hole(&h);
+    assert!(!at_points, "the hole is not at the point");
+    assert!(
+        position.dist(raw) < 1e-9 && position.dist(Vec3::new(12.0, 9.0, 20.0)) > 0.1,
+        "it stays where it was clicked {raw:?}, not at {position:?}"
+    );
+}
+
+#[test]
+fn the_hole_options_turn_the_snap_to_points_off_the_face_on_and_it_stays_on() {
+    let label = "Snap to sketch points off the face";
+    let (mut h, centre) = block_and_circle_on(json!({"plane": "XY", "offset": 30}), [12.0, 9.0]);
+    assert!(!h.app.preferences.hole_off_face_points, "off by default");
+    let click = near(&mut h, centre);
+    h.step(&json!({"start": "solid.hole"})).unwrap();
+    h.frames(2);
+    assert!(h.widget(label).is_some(), "the Hole dialog's Options have it");
+    // The card may have to scroll to it, below the hole's own rows.
+    h.step(&json!({"widget": label})).unwrap();
+    h.frames(2);
+    assert!(h.app.preferences.hole_off_face_points, "the option is on");
+    h.step(&json!({"click": click})).unwrap();
+    let places = face_places(&h);
+    assert!(matches!(places.as_slice(), [(_, p)] if p.dist(Vec3::new(12.0, 9.0, 20.0)) < 1e-9), "the same dialog snaps: {places:?}");
+    h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
+    // Saved and read back, as after a restart.
+    let saved = serde_json::to_value(&h.app.preferences).unwrap();
+    assert!(crate::prefs::lenient(&saved).hole_off_face_points, "and stays on");
+    // Multiple placement picks the points themselves: no such option there.
+    h.step(&json!({"start": "solid.hole"})).unwrap();
+    if let Some(Kind::Hole { opts, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        opts.multiple = true;
+    }
+    h.frames(2);
+    assert!(h.widget(label).is_none());
+}
+
+#[test]
+fn a_single_hole_keeps_the_picked_one_of_two_sketch_points_over_the_same_place() {
+    // Two circles' centres, 2 mm and 10 mm above the same place of the top face. Seen from an angle
+    // each is clicked on its own, over the face; both land on that place, and the hole keeps the
+    // one that was clicked, whichever sketch comes first (#34771).
+    let (mut h, low) = block_and_circle_on(json!({"plane": "XY", "offset": 22}), [14.0, 14.0]);
+    h.app.preferences.hole_off_face_points = true;
+    h.app.run("sketch.create", json!({"plane": "XY", "offset": 30})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [14, 14], "radius": 4})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.step(&json!({"call": "ui.view", "params": {"view": "iso"}})).unwrap();
+    h.settle();
+    let centres: Vec<(u64, f64)> = h.app.session.world_state().unwrap().sketches.iter().map(|ss| (ss.feature, ss.plane.origin.z)).collect();
+    assert_eq!(centres.iter().map(|(_, z)| *z).collect::<Vec<_>>(), [22.0, 30.0]);
+    let on_face = Vec3::new(14.0, 14.0, 20.0);
+    for (wanted, z) in centres {
+        let click = screen(&mut h, Vec3::new(low.x, low.y, z));
+        h.step(&json!({"start": "solid.hole"})).unwrap();
+        let hits = hits_at(&h, click);
+        assert!(
+            matches!(hits.first(), Some(Hit::SketchPoint { sketch, .. }) if *sketch == wanted),
+            "the click reaches the centre at z {z}: {hits:?}"
+        );
+        h.step(&json!({"click": click})).unwrap();
+        let places = face_places(&h);
+        assert!(matches!(places.as_slice(), [(_, p)] if p.dist(on_face) < 1e-9), "the centre at z {z} lands on {on_face:?}, not {places:?}");
+        h.step(&json!({"key": "Enter"})).unwrap();
+        assert!(h.app.dialog.is_none(), "OK closed the dialog: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+        let f = h.app.session.doc.features.last().unwrap();
+        assert!(
+            matches!(&f.kind, FeatureKind::Hole { points: Some(sp), .. } if sp.sketch.0 == wanted && sp.onto_face),
+            "the hole keeps the centre at z {z} (sketch {wanted}): {:?}",
+            f.kind
+        );
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.settle();
+    }
+}
+
+#[test]
+fn editing_a_hole_drilled_onto_its_face_keeps_it_so() {
+    // Its point lying on the face, or past its edge, when Edit Feature opens: a change of size
+    // keeps the point, the face and the way the point goes onto it (#34771).
+    for (offset, x, lands) in [(20, 12, true), (30, 55, false)] {
+        let (mut h, _) = block_and_circle_on(json!({"plane": "XY", "offset": offset}), [12.0, 9.0]);
+        let (sketch, circle) = {
+            let st = h.app.session.world_state().unwrap();
+            let ss = st.sketches.first().unwrap();
+            (ss.feature, ss.sketch.curves.iter().find(|c| matches!(c.kind, CurveKind::Circle { .. })).unwrap().id.clone())
+        };
+        let point = format!("{circle}.center");
+        h.app
+            .run("solid.hole", json!({"sketch": sketch, "points": [point], "single": true, "position": [12, 9, 20], "diameter": 5, "depth": 10}))
+            .unwrap();
+        let (id, ..) = hole(&h);
+        h.app.run("sketch.edit", json!({ "sketch": sketch })).unwrap();
+        h.app.run("sketch.move_point", json!({"point": point, "to": [x, 9]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.settle();
+        assert_eq!(h.app.session.model.result(id).is_some_and(|r| r.error.is_none()), lands);
+        h.step(&json!({"call": "ui.editFeature", "params": {"feature": id}})).unwrap();
+        h.frames(4);
+        if let Some(Kind::Hole { diameter, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            *diameter = "6 mm".into();
+        }
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.settle();
+        let f = h.app.session.doc.feature(id).unwrap();
+        assert!(matches!(&f.kind, FeatureKind::Hole { points: Some(sp), .. } if sp.single && sp.onto_face), "{:?}", f.kind);
+        // Back over the face, the hole is drilled there again.
+        if h.app.dialog.is_some() {
+            h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
+        }
+        h.app.run("sketch.edit", json!({ "sketch": sketch })).unwrap();
+        h.app.run("sketch.move_point", json!({"point": point, "to": [20, 9]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.settle();
+        assert!(h.app.session.model.result(id).is_some_and(|r| r.error.is_none()), "{:?}", h.app.session.model.result(id).map(|r| &r.error));
+        assert!(!solid_at(&h, Vec3::new(20.0, 9.0, 15.0)));
+    }
+}
+
+#[test]
+fn select_other_offers_the_face_as_clicked_beside_a_sketch_point_off_it() {
+    // The plain face point stays one row away from the snapped one (#34771).
+    let (mut h, centre) = block_and_circle_on(json!({"plane": "XY", "offset": 30}), [12.0, 9.0]);
+    h.app.preferences.hole_off_face_points = true;
+    let click = near(&mut h, centre);
+    h.step(&json!({"start": "solid.hole"})).unwrap();
+    let raw = face_point_at(&h, click);
+    let list = h.call("ui.selectOther", json!({"x": click[0], "y": click[1]}))["result"].clone();
+    let labels: Vec<&str> = list["rows"].as_array().into_iter().flatten().filter_map(|r| r["label"].as_str()).collect();
+    assert!(labels.len() == 2 && labels[1].starts_with("Face"), "the snapped centre, then the face: {labels:?}");
+    h.call("ui.selectOther", json!({ "pick": 1 }));
+    let places = face_places(&h);
+    assert!(matches!(places.as_slice(), [(_, p)] if p.dist(raw) < 1e-9 && p.dist(Vec3::new(12.0, 9.0, 20.0)) > 0.1), "{places:?}");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    let (_, position, at_points) = hole(&h);
+    assert!(!at_points && position.dist(raw) < 1e-9, "{position:?}");
 }
 
 #[test]
@@ -1143,13 +1328,18 @@ fn hole_presets_dirty_invalid_expression_refuses_overwrite_and_cancel_changes_no
     let saved = serde_json::to_value(&h.app.preferences.hole_presets).unwrap();
     let doc = h.app.session.doc.to_json();
     dirty_depth(&mut h, "bad length");
+    // The card glides to the depth's own error at its end, once, and stays where it is scrolled then.
+    h.frames(60);
+    let body = crate::scenario::rect_of("dialog:body:viewport").expect("the dialog's body");
+    h.call("ui.scroll", json!({"x": body.center().x, "y": body.center().y, "delta": 2000}));
+    h.frames(60);
     assert!(preset_dirty_save_enabled(&h));
     dirty_save(&mut h);
     assert_eq!(serde_json::to_value(&h.app.preferences.hole_presets).unwrap(), saved);
-    let body = rect_of("dialog:body:viewport").expect("the dialog's body");
-    h.call("ui.scroll", json!({"x": body.center().x, "y": body.center().y, "delta": -2000}));
-    h.frames(30);
-    h.step(&json!({"expect":{"shown":"Complete the hole parameters using valid expressions of reasonable length."}})).unwrap();
+    // The refusal is right under the preset's buttons, seen without scrolling.
+    h.frames(4);
+    let refusal = "Complete the hole parameters using valid expressions of reasonable length.";
+    h.step(&json!({"expect":{"shown": refusal}})).unwrap();
     assert!(preset_dirty_save_enabled(&h));
     h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
     assert_eq!(serde_json::to_value(&h.app.preferences.hole_presets).unwrap(), saved);
@@ -1203,4 +1393,22 @@ fn hole_presets_dirty_invalid_active_scalars_refuse_overwrite() {
         assert_eq!(serde_json::to_value(&h.app.preferences.hole_presets).unwrap(), saved, "{invalid}");
         assert!(preset_dirty_save_enabled(&h));
     }
+}
+
+/// #36842: a click on an outside curved face lands on the mesh, inside the material.
+#[test]
+fn a_pick_just_inside_a_round_boss_drills_on_its_face() {
+    let mut h = Harness::new();
+    h.app.run("solid.cylinder", json!({"diameter": 36, "height": 10, "base": [0, 0, 0], "body_name": "Boss", "operation": "new"})).unwrap();
+    let side = h.app.session.world_state().unwrap();
+    let body = &side.bodies[0].body;
+    let index = (0..body.face_count())
+        .find(|&f| body.point_lies_on_face(f, Vec3::new(18.0, 0.0, 5.0), 1e-6).ok().flatten().is_some())
+        .expect("the boss has a round wall");
+    h.app.session.selection = vec![Sel::Face { body: "Boss".into(), index, point: Vec3::new(17.95, 0.0, 5.0) }];
+    h.app.start("solid.hole");
+    h.frames(4);
+    h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+    h.frames(4);
+    assert_eq!(h.app.session.doc.features.len(), 2, "the hole is drilled");
 }

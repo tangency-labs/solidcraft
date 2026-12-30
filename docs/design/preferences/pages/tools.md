@@ -24,7 +24,6 @@ Each group is a 120x64 figure at the left of its checkboxes, with a group name u
 
 | Label | Control | Edits | Default | Hover | Figure | Notes |
 |---|---|---|---|---|---|---|
-| Use joint motion handles for Move | Checkbox | `Prefs.assembly_move_handles` | `true` | "Off: the previous Move panel." | `assembly-move` | |
 | Show moved parts' old place as a ghost | Checkbox | `Prefs.drive_joints_ghost` | `true` | none | `assembly-move` | |
 | Highlight what is under the pointer while Move's arrows drag a component | Checkbox | `Prefs.move_drag_highlights` | `false` | "Off: while Move's arrows drag a component, nothing under the pointer is highlighted, which keeps large assemblies smooth. With a section or an analysis shown it is highlighted all the same, and a part dragged along its joints never highlights it." | `assembly-move` | On: the highlight as before #7273, at the cost of a pick and a Browser lookup at each step. |
 | Near-axis step | Number field (64 wide, aria "Degrees") with "deg" | `Prefs.joint_rotation_coarse` (0.001 to 180) | `10` | "Pull outside the dashed guide for the fine step." | `assembly-move` | Confirmed: near-axis uses the coarse step; the existing fine-mode hysteresis and rebasing remain unchanged. |
@@ -39,6 +38,7 @@ Three toggle tiles (208.8 x 140).
 | Axis distances in Measure | Toggle tile (the figure shows "X 46", "Y 28") | `Prefs.measure_axis_distances` | `true` | none | `measure-axis-distances` | Moves from Graphics. |
 | Tool at the cursor | Toggle tile | `app.ui.tool_cursor` (app UI state; in the Snapshot; persisted on Apply) | `false` | none | `tool-cursor` | Moves from Navigation. Cancel restores the Snapshot; unapplied changes are not saved. No Prefs field or profile membership. |
 | Direct interaction | Toggle tile (the figure shows "+18 mm") | `Prefs.direct_interaction` | `false` | none (today: "Work on the model directly in the viewport. Press a flat face or a profile and pull: up extrudes, down into a body cuts, and sideways movement sets the step size") | `direct-interaction` | Moves from Navigation. The board has no hover on the tile; keep the existing help text as the tooltip. |
+| Drag arrow size | Slider, 100% to 200% in 25% steps, under the tiles | `Prefs.drag_arrow_scale` | `1.0` | "How large the arrows that drag a value in the view (Extrude, Fillet, Shell and others) are drawn, and how near a press takes them. 100% is the usual size." | none | Added for #38924. |
 
 ## Mismatches
 

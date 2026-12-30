@@ -95,7 +95,7 @@ pub use overflow::OverflowInput;
 pub use rational::NodalArc;
 pub use rational::SectionShape;
 pub use rational::WeightStep;
-pub use refusal::{BlendRefusal, SetbackTooLongWhy, SetbackTooShortWhy};
+pub use refusal::{BlendRefusal, SetbackTooLongWhy, SetbackTooShortWhy, SetbackUncertifiedWhy};
 pub use removal::removal_class;
 pub use removal::RemovalInput;
 pub use removal::RemovalRefusal;
@@ -1636,7 +1636,7 @@ impl BlendFailure {
             Self::BadIntersections(_) => ErrorKind::Failed,
             Self::BallTriangleNotOnePatch { .. } => ErrorKind::Unsupported,
             Self::BallsNest { .. } => ErrorKind::BallsFold,
-            Self::BandInputMissing(_) => ErrorKind::Missing,
+            Self::BandInputMissing(_) => ErrorKind::InvalidInput,
             Self::BevelVertexNotFilleted => ErrorKind::InvalidInput,
             Self::BlendingRailEndOffFace { .. } => ErrorKind::NotFound,
             Self::BlendingRailOffFace { .. } => ErrorKind::NotFound,
@@ -1644,7 +1644,7 @@ impl BlendFailure {
             Self::BoundSurfaceRemoved => ErrorKind::InvalidInput,
             Self::ChamferFaceNotOfEdge => ErrorKind::InvalidInput,
             Self::ChamferSizeInvalid => ErrorKind::InvalidInput,
-            Self::CliffInputMissing { .. } => ErrorKind::Missing,
+            Self::CliffInputMissing { .. } => ErrorKind::InvalidInput,
             Self::CliffRailEndsReversed { .. } => ErrorKind::Unsupported,
             Self::CliffSurfaceMissesEdge { .. } => ErrorKind::NotFound,
             Self::ClosedCliffWouldNotSplit { .. } => ErrorKind::Failed,
@@ -1663,14 +1663,14 @@ impl BlendFailure {
             Self::CreaseTrimNotBuilt(stop) => stop.class(),
             Self::CrossSectionOnOneGeometry => ErrorKind::Unsupported,
             Self::CrossSectionTypeUnknown => ErrorKind::InvalidInput,
-            Self::CrossingInputMissing(_) => ErrorKind::Missing,
+            Self::CrossingInputMissing(_) => ErrorKind::InvalidInput,
             Self::CrossingNotFinite => ErrorKind::StageFailed,
             Self::CurveKindNotBuilt { .. } => ErrorKind::Unsupported,
             Self::CurveProjectionEmpty { .. } => ErrorKind::NotFound,
             Self::CurveWithoutNet { .. } => ErrorKind::Unsupported,
             Self::Defect { .. } => ErrorKind::StageFailed,
             Self::EaseGeometryNotBSpline(_) => ErrorKind::Unsupported,
-            Self::EaseInputMissing(_) => ErrorKind::Missing,
+            Self::EaseInputMissing(_) => ErrorKind::InvalidInput,
             Self::EaseNotBuilt(stop) => stop.class(),
             Self::EdgeNotFilletable { .. } => ErrorKind::InvalidInput,
             Self::EdgeNotInTarget { .. } => ErrorKind::InvalidInput,
@@ -1729,7 +1729,7 @@ impl BlendFailure {
             Self::NotConverged(_) => ErrorKind::NotConverged,
             Self::NotWithinTolerance(_) => ErrorKind::NotWithinTolerance,
             Self::OutsideDomain(_) => ErrorKind::OutsideDomain,
-            Self::OverflowInputMissing(_) => ErrorKind::Missing,
+            Self::OverflowInputMissing(_) => ErrorKind::InvalidInput,
             Self::OverflowPointDoesNotDrop(_) => ErrorKind::NotFound,
             Self::ParameterListSizes { .. } => ErrorKind::InvalidInput,
             // built by no library site, and deleted with the other phrase causes (#21566)
@@ -1751,7 +1751,7 @@ impl BlendFailure {
             Self::RailNotBlending { .. } => ErrorKind::InvalidInput,
             Self::RationalRoundOutOfTolerance { .. } => ErrorKind::NotWithinTolerance,
             Self::RationalWeightsUnavailable { .. } => ErrorKind::Unsupported,
-            Self::RemovalInputMissing(_) => ErrorKind::Missing,
+            Self::RemovalInputMissing(_) => ErrorKind::InvalidInput,
             Self::RemovalRefused(reason) => removal_class(*reason),
             Self::RemovalStopped(stop) => stop.class(),
             Self::RibFitCap { .. } => ErrorKind::NotWithinTolerance,
@@ -2000,6 +2000,8 @@ impl core::fmt::Display for BlendFailure {
         clippy::match_same_arms,
         reason = "one arm per variant, sorted by name, so causes added in parallel touch disjoint lines"
     )]
+    #[cold]
+    #[inline(never)]
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::ArcLengthNotConverged {
@@ -2806,12 +2808,12 @@ impl core::fmt::Display for BlendFailure {
             ),
             Self::WeldNotBuilt(WeldGap::ConcaveNotProved) => write!(
                 f,
-                "{}: a concave weld bead is built only on planes and on the outside of cylinders, cones and spheres so far; on this face its arc is not proved to stay off the face",
+                "{}: a concave weld bead is built only on planes and on the outside of cylinders, cones and spheres, and on another face where its arc is proved to stay off it; on this face it is not (the face curves towards the bead too tightly for these legs or folds back over it, or the bead's face is in two halves)",
                 self.class()
             ),
             Self::WeldNotBuilt(WeldGap::ConvexNotProved) => write!(
                 f,
-                "{}: a convex weld bead on a joint that is not a straight edge between two planes is built only on planes and on the outside of cylinders, cones and spheres so far; on this face its arc is not proved to stay off the face",
+                "{}: a convex weld bead on a joint that is not a straight edge between two planes is built only on planes and on the outside of cylinders, cones and spheres, and on another face where its arc is proved to stay off it; on this face it is not (the face curves too tightly for these legs or folds back over the bead, or the bead's face is in two halves)",
                 self.class()
             ),
             Self::WeldNotBuilt(WeldGap::CurvedJoint) => write!(
@@ -2847,6 +2849,8 @@ impl crate::SolidError {
     /// [`crate::SolidError::Failed`] for a blend routine that fails with `failure`.
     #[must_use]
     #[track_caller]
+    #[cold]
+    #[inline(never)]
     pub fn blend(operation: &'static str, failure: BlendFailure) -> Self {
         Failure::new(operation, failure).into_error()
     }
@@ -2855,6 +2859,8 @@ impl crate::SolidError {
     /// `entity` (where the bare status it replaces named one).
     #[must_use]
     #[track_caller]
+    #[cold]
+    #[inline(never)]
     pub fn blend_at(operation: &'static str, failure: BlendFailure, entity: EntityRef) -> Self {
         Failure::new(operation, failure).at(entity).into_error()
     }
@@ -2865,6 +2871,8 @@ impl crate::SolidError {
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     #[track_caller]
+    #[cold]
+    #[inline(never)]
     pub fn blend_failed(operation: &'static str, what: &'static str) -> Self {
         Self::blend(operation, BlendFailure::Failed(what))
     }
@@ -2876,6 +2884,8 @@ impl crate::SolidError {
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     #[track_caller]
+    #[cold]
+    #[inline(never)]
     pub fn blend_missing(operation: &'static str, what: &'static str) -> Self {
         Self::blend(operation, BlendFailure::Missing(what))
     }
@@ -2884,6 +2894,8 @@ impl crate::SolidError {
     /// not there ([`BlendFailure::BandInputMissing`]), with status [`SM_ERR_NULL_POINTER`].
     #[must_use]
     #[track_caller]
+    #[cold]
+    #[inline(never)]
     pub fn blend_band_input_missing(operation: &'static str, input: BandInput) -> Self {
         Self::blend(operation, BlendFailure::BandInputMissing(input))
     }
@@ -2892,6 +2904,8 @@ impl crate::SolidError {
     /// there ([`BlendFailure::CrossingInputMissing`]), with status [`SM_ERR_NULL_POINTER`].
     #[must_use]
     #[track_caller]
+    #[cold]
+    #[inline(never)]
     pub fn blend_crossing_input_missing(operation: &'static str, input: CrossingInput) -> Self {
         Self::blend(operation, BlendFailure::CrossingInputMissing(input))
     }
@@ -2902,6 +2916,8 @@ impl crate::SolidError {
     #[cfg(test)]
     #[must_use]
     #[track_caller]
+    #[cold]
+    #[inline(never)]
     pub(crate) fn blend_invalid_value(operation: &'static str, what: &'static str) -> Self {
         Self::blend(operation, BlendFailure::InvalidValue(what))
     }
@@ -2910,6 +2926,8 @@ impl crate::SolidError {
     /// with the cause's status.
     #[must_use]
     #[track_caller]
+    #[cold]
+    #[inline(never)]
     pub fn blend_solver(operation: &'static str, failure: SolverFailure) -> Self {
         Self::blend(operation, BlendFailure::Solver(failure))
     }
@@ -2919,6 +2937,8 @@ impl crate::SolidError {
     /// with `why`, keeping the status [`SM_ERR_NULL_POINTER`].
     #[must_use]
     #[track_caller]
+    #[cold]
+    #[inline(never)]
     pub fn blend_null_defect(operation: &'static str, why: &'static str) -> Self {
         Failure::new(operation, BlendFailure::Defect { why })
             .with_status(SM_ERR_NULL_POINTER)
@@ -4581,6 +4601,13 @@ mod tests {
                 CornerStep::EndFaceMitreSideEdgeOtherConvexity,
                 ErrorKind::Unsupported,
             ),
+            (
+                CornerStep::EndFaceRunIntoMeetsOffEdge,
+                ErrorKind::Unsupported,
+            ),
+            (CornerStep::EndFaceRunIntoNeverMeets, ErrorKind::Unsupported),
+            (CornerStep::EndFaceRunIntoNotPlane, ErrorKind::Unsupported),
+            (CornerStep::EndFaceRunIntoParallel, ErrorKind::Unsupported),
             (CornerStep::OpenSetbackRailsParallel, ErrorKind::Degenerate),
             (CornerStep::RailSquareToEdge, ErrorKind::Degenerate),
             (CornerStep::RoundEndSpanNotBezier, ErrorKind::Unsupported),
@@ -5012,8 +5039,8 @@ mod tests {
     }
 
     /// #19825: each cause the ease of a round before a setback names is no phrase, replaces
-    /// the status it keeps, has its class (a missing input is `Missing`, neither a defect
-    /// nor a refusal; a stop has its stop's kind), and is worded with its class.
+    /// the status it keeps, has its class (a missing input is `InvalidInput`, neither a
+    /// defect nor a refusal; a stop has its stop's kind), and is worded with its class.
     #[test]
     fn the_ease_causes_keep_their_status_and_class() {
         let mut rows = Vec::new();
@@ -5032,7 +5059,7 @@ mod tests {
         ] {
             rows.push((
                 BlendFailure::EaseInputMissing(input),
-                ErrorKind::Missing,
+                ErrorKind::InvalidInput,
                 SM_ERR_NULL_POINTER,
             ));
         }
@@ -5103,9 +5130,8 @@ mod tests {
     }
 
     /// #19826: each cause the fillet removal names is no phrase, replaces the status it
-    /// keeps, has its class (a missing link of the topology it walks is `Missing`; a stop
-    /// has its stop's kind), is neither a defect nor a refusal, and is worded with its
-    /// class.
+    /// keeps, has its class (a missing input is `InvalidInput`; a stop has its stop's
+    /// kind), is neither a defect nor a refusal, and is worded with its class.
     #[test]
     fn the_removal_causes_keep_their_status_and_class() {
         let mut rows = Vec::new();
@@ -5125,7 +5151,7 @@ mod tests {
         ] {
             rows.push((
                 BlendFailure::RemovalInputMissing(input),
-                ErrorKind::Missing,
+                ErrorKind::InvalidInput,
                 SM_ERR_NULL_POINTER,
             ));
         }
@@ -5258,7 +5284,7 @@ mod tests {
             ),
             (
                 RemovalStop::UvTrimNotMade,
-                ErrorKind::Missing,
+                ErrorKind::InvalidInput,
                 SM_ERR_NULL_POINTER,
             ),
             (
@@ -5299,9 +5325,9 @@ mod tests {
     }
 
     /// #19825: each cause the overflows name is no phrase, replaces the status it
-    /// keeps, has its class (a missing input is `Missing`, neither a defect nor a refusal:
-    /// the overflow's helpers read the caller's body and the executive's sheet alike), and
-    /// is worded with its class.
+    /// keeps, has its class (a missing input is `InvalidInput`, neither a defect nor a
+    /// refusal: the overflow's helpers read the caller's body and the executive's sheet
+    /// alike), and is worded with its class.
     #[test]
     fn the_cliff_overflow_causes_keep_their_status_and_class() {
         let mut rows = Vec::new();
@@ -5314,7 +5340,7 @@ mod tests {
         ] {
             rows.push((
                 BlendFailure::OverflowInputMissing(input),
-                ErrorKind::Missing,
+                ErrorKind::InvalidInput,
                 SM_ERR_NULL_POINTER,
             ));
         }
@@ -5353,7 +5379,7 @@ mod tests {
         }
         assert_eq!(
             BlendFailure::OverflowInputMissing(OverflowInput::FaceSurface).to_string(),
-            "missing: a face a blend's overflow reads has no surface"
+            "invalid_input: a face a blend's overflow reads has no surface"
         );
     }
 
@@ -5368,8 +5394,10 @@ mod tests {
             (KeepStop::WallsNotUpright, ErrorKind::Unsupported),
             (KeepStop::WallsNotAllCopied, ErrorKind::Failed),
             (KeepStop::WallMeetsNoRound, ErrorKind::NotFound),
+            (KeepStop::FeatureLost, ErrorKind::NotFound),
             (KeepStop::RoundNotClosed, ErrorKind::NotFound),
             (KeepStop::RoundNotSewn, ErrorKind::Failed),
+            (KeepStop::SheetOpeningInBand, ErrorKind::Unsupported),
         ] {
             rows.push((BlendFailure::KeptFeatureNotBuilt(stop), class));
         }

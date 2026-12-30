@@ -8,7 +8,33 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::types::{AngleExpr, AxisCommon, ConstructionCommon, GeoRefParam, NumberExpr, PlaneCommon, Point3, feature_common, present};
+use super::types::{AngleExpr, AxisCommon, ConstructionCommon, GeoRefParam, LengthExpr, NumberExpr, PlaneCommon, Point3, feature_common, present};
+
+/// Which in-plane axis to align with a direction.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum AttachmentAxis {
+    X,
+    Y,
+}
+
+/// Place the local frame on its support after any offset and flip or reversal.
+#[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AttachmentParams {
+    /// Project this point onto the support for the local origin.
+    pub origin: Option<GeoRefParam>,
+    /// Project a line or axis onto the support for the direction. Excludes toward.
+    pub along: Option<GeoRefParam>,
+    /// Aim from the local origin toward this point projected onto the support. Excludes along.
+    pub toward: Option<GeoRefParam>,
+    /// Which axis follows along or toward. Defaults to x.
+    pub axis: Option<AttachmentAxis>,
+    /// Translate along local X, Y and Z before rotating.
+    pub offset: Option<[LengthExpr; 3]>,
+    /// Rotate about successive local X, Y and Z axes at the translated origin, in that order.
+    pub rotation: Option<[AngleExpr; 3]>,
+}
 
 /// Add a construction axis along the axis of a cylinder, cone or torus face, or of a circular
 /// edge.
@@ -115,7 +141,8 @@ pub struct PointThreePlanesParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PointCenterParams {
-    /// A circular edge, a sketch circle or arc, or a spherical or toroidal face.
+    /// A circular edge, a sketch circle or arc, a spherical or toroidal face, or a flat face whose
+    /// outer edge is one circle (the end of a cylinder).
     pub of: GeoRefParam,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: ConstructionCommon,
@@ -174,7 +201,7 @@ pub struct PointAverageParams {
 }
 
 /// Add a construction plane halfway between two planes: midway between parallel ones, else
-/// through the line where they meet, halving the angle between them.
+/// through the line where they meet, halving the smaller angle between them.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MidplaneParams {
@@ -182,6 +209,10 @@ pub struct MidplaneParams {
     pub a: GeoRefParam,
     /// The second plane or planar face.
     pub b: GeoRefParam,
+    /// Of planes that meet, halve the larger angle, not the smaller: the plane square to the usual
+    /// one (default false). Refused for parallel planes, which have one midplane.
+    #[serde(default)]
+    pub other_bisector: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: PlaneCommon,
 }
@@ -238,7 +269,7 @@ pub struct PlaneTangentParams {
     pub face: GeoRefParam,
     /// Where the plane touches the face, in mm: the point of the face nearest it. Not on the
     /// axis of a round face. Default, for a face picked by a point: that point; required
-    /// otherwise.
+    /// otherwise. With `point`, it only keeps where the face was picked.
     #[serde(default)]
     pub at: Option<Point3>,
     /// A plane or planar face to line the plane up with: it touches where the face turns
@@ -250,6 +281,12 @@ pub struct PlaneTangentParams {
     /// sphere. Default: 0 deg.
     #[serde(default)]
     pub angle: Option<AngleExpr>,
+    /// A point to touch at, found again whenever the design changes, such as a construction
+    /// point along a path: the plane touches where it is, on the face or a face joined smoothly
+    /// to it, so it follows the point round a smooth side. A point off those faces is refused.
+    /// Not with `reference`.
+    #[serde(default)]
+    pub point: Option<GeoRefParam>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: PlaneCommon,
 }

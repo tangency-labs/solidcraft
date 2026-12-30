@@ -16,12 +16,12 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use cad_values::{Plane, Region2, Vec2, Vec3};
+use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 
 use crate::model::{Curve, CurveKind, Sketch};
-use crate::profiles::find_profiles;
-use crate::wire::WireSpace;
+use crate::profiles::{ENDPOINT_JOIN_TOL, find_profiles};
+use crate::wire::{WireArc, WireSpace};
 
 /// A closed loop of sketch curves lying in a plane of its own, with the ids of the curves
 /// bounding it. The region is in the plane's own coordinates (`plane.origin + u·plane.x +
@@ -34,19 +34,49 @@ pub struct Profile3D {
     pub outer_curves: Vec<String>,
     /// Curve ids of each hole loop.
     pub hole_curves: Vec<Vec<String>>,
+    /// Whether the outer loop runs along the whole of each of its curves. It does not where they
+    /// cross each other or themselves (one lobe of a figure eight), run on past the loop or leave
+    /// its plane: the whole curves of `outer_curves`, end to end, are then not this loop.
+    pub outer_whole: bool,
+    /// The same for each hole loop.
+    pub holes_whole: Vec<bool>,
     pub area: f64,
     pub centroid: Vec3,
 }
 
+impl Profile3D {
+    /// The ids of the curves of its outline, each once, sorted: what finds the loop again among a
+    /// sketch's planar 3D loops however they come to be numbered (a solid loft's section, #32026).
+    #[must_use]
+    pub fn outline_ids(&self) -> Vec<String> {
+        sorted_ids(&self.outer_curves)
+    }
+}
+
+/// `curves`, each once, sorted.
+pub(crate) fn sorted_ids(curves: &[String]) -> Vec<String> {
+    let mut ids = curves.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
 /// End points within this (mm) are one node; plane coincidence is tested to it too.
-const MERGE_TOL: f64 = 1e-5;
+pub(crate) const MERGE_TOL: f64 = 1e-5;
 /// Total lifted segments allowed: the most the 2D tracing run on each plane's edges takes, so a
 /// long loop is never cut short here and left with a gap (#19464).
 const MAX_EDGES: usize = crate::profiles::MAX_PROFILE_EDGES;
 /// Distinct planes considered.
 const MAX_PLANES: usize = 256;
+/// An exact arc lies in a plane when its normal is within this (degrees) of the plane's, either
+/// way: 1e-9 rad.
+const ARC_PLANE_DEG: f64 = 5.729_577_951_308_232e-8;
 /// A face smaller than this (mm²) is round-off, not a profile.
 const MIN_AREA: f64 = 1e-9;
+/// How much shorter (mm) than its curves a loop may be for each of them and still run along the
+/// whole of it: the tracing joins ends up to [`ENDPOINT_JOIN_TOL`] apart, and takes a piece that
+/// short beside a tangent joint as a point, at either end of a curve.
+const WHOLE_CURVE_TOL: f64 = 2.0 * ENDPOINT_JOIN_TOL;
 
 /// A lifted segment: node indices and the curve it came from.
 struct Edge3 {
@@ -57,19 +87,19 @@ struct Edge3 {
 }
 
 /// Node set with end points merged within `MERGE_TOL` (a uniform grid, one node per cell).
-struct Nodes {
+pub(crate) struct Nodes {
     pts: Vec<Vec3>,
     cells: HashMap<(i64, i64, i64), Vec<usize>>,
 }
 
 impl Nodes {
-    fn new() -> Nodes {
+    pub(crate) fn new() -> Nodes {
         Nodes { pts: Vec::new(), cells: HashMap::new() }
     }
     fn cell(v: f64) -> i64 {
         (v / MERGE_TOL).floor() as i64
     }
-    fn add(&mut self, p: Vec3) -> usize {
+    pub(crate) fn add(&mut self, p: Vec3) -> usize {
         let key = (Self::cell(p.x), Self::cell(p.y), Self::cell(p.z));
         for dx in [-1, 0, 1] {
             for dy in [-1, 0, 1] {
@@ -133,11 +163,22 @@ pub fn find_planar_3d_profiles(sk: &Sketch, plane: Plane) -> Vec<Profile3D> {
         }
     }
     let mut wire_ids: HashSet<String> = HashSet::new();
+    // The wires drawn as exact arcs, each with the nodes its samples start and end at: a loop
+    // traced in the arc's own plane takes the arc itself, not its samples (#32991).
+    let mut arcs: Vec<(&str, WireArc, usize, usize)> = Vec::new();
     for w in &sk.wires {
         if w.space != WireSpace::Component {
             continue;
         }
         wire_ids.insert(w.id.clone());
+        if let (Some(arc), Some(&first), Some(&last)) = (w.arc, w.pts.first(), w.pts.last())
+            && w.pts.len() >= 2
+            && w.pts.iter().all(|p| p.is_finite())
+            && edges.len() + w.pts.len() <= MAX_EDGES
+            && cad_geom::arc_plane::samples_span_arc(first, last, arc.start, arc.end, MERGE_TOL)
+        {
+            arcs.push((w.id.as_str(), arc, nodes.add(first), nodes.add(last)));
+        }
         for pair in w.pts.windows(2) {
             if pair[0].dist(pair[1]) > MERGE_TOL && edges.len() < MAX_EDGES {
                 let (a, b) = (nodes.add(pair[0]), nodes.add(pair[1]));
@@ -147,6 +188,13 @@ pub fn find_planar_3d_profiles(sk: &Sketch, plane: Plane) -> Vec<Profile3D> {
     }
     if edges.is_empty() {
         return Vec::new();
+    }
+    // How long each curve is as its edges, in whatever planes they lie.
+    let mut drawn: HashMap<&str, f64> = HashMap::new();
+    for e in &edges {
+        if let (Some(a), Some(b)) = (nodes.pts.get(e.a), nodes.pts.get(e.b)) {
+            *drawn.entry(e.id.as_str()).or_default() += a.dist(*b);
+        }
     }
     // The planes the nodes span, deduplicated. A plane needs at least three edges on it, one of
     // them from a wire, to bound anything this module should report. The sketch plane itself is a
@@ -173,14 +221,73 @@ pub fn find_planar_3d_profiles(sk: &Sketch, plane: Plane) -> Vec<Profile3D> {
         let mut temp = Sketch::new();
         let mut at: HashMap<usize, usize> = HashMap::new();
         let mut bad = false;
+        // The exact arcs that lie in this plane (their own plane is it: the centre on it, the
+        // normal along its normal), each as the arc it is; its samples are left out below.
+        // With each, whether its normal points against the plane's.
+        let mut in_plane: HashMap<&str, Option<(WireArc, usize, usize, bool)>> = arcs
+            .iter()
+            .filter(|&&(id, _, a, b)| a != b && edges_on.iter().any(|e| e.id == id))
+            .filter_map(|&(id, arc, a, b)| {
+                let against =
+                    cad_geom::arc_plane::arc_sense_in_plane(arc.center, arc.normal, arc.radius, cand.n, cand.off, MERGE_TOL, ARC_PLANE_DEG)?;
+                Some((id, Some((arc, a, b, against))))
+            })
+            .collect();
+        let project = |p: Vec3| Vec2 { x: (p - basis.origin).dot(basis.x), y: (p - basis.origin).dot(basis.y) };
         for e in &edges_on {
+            // An arc stands where the first of its samples' edges stood: loops are listed in the
+            // order of their first curve, and a saved Patch keeps its loops by that number (#36574).
+            if let Some(slot) = in_plane.get_mut(e.id.as_str()) {
+                if let Some((arc, a, b, against)) = slot.take() {
+                    // Its ends are the nodes its neighbours end at, one sketch point each.
+                    let mut ends = [0usize; 2];
+                    for (slot, end) in ends.iter_mut().zip([a, b]) {
+                        *slot = match at.get(&end) {
+                            Some(&i) => i,
+                            None => match temp.add_point(project(nodes.pts[end]), None) {
+                                Ok(i) => {
+                                    at.insert(end, i);
+                                    i
+                                }
+                                Err(_) => {
+                                    bad = true;
+                                    break;
+                                }
+                            },
+                        };
+                    }
+                    let Ok(c) = temp.add_point(project(arc.center), None) else {
+                        bad = true;
+                        break;
+                    };
+                    if bad {
+                        break;
+                    }
+                    let [a, b] = ends;
+                    // Counter-clockwise about the arc's normal: the other way round seen from the plane's
+                    // other side.
+                    let (a, b) = if against { (b, a) } else { (a, b) };
+                    temp.curves.push(Curve {
+                        id: e.id.clone(),
+                        kind: CurveKind::Arc { c, a, b },
+                        construction: false,
+                        reversed: false,
+                        link: None,
+                        centerline: false,
+                        fixed: false,
+                        infinite: false,
+                        spline_handle_of: None,
+                        spline_control_polygon_of: None,
+                        cut_from: None,
+                    });
+                }
+                continue;
+            }
             for end in [e.a, e.b] {
                 if at.contains_key(&end) {
                     continue;
                 }
-                let p = nodes.pts[end];
-                let q = Vec2 { x: (p - basis.origin).dot(basis.x), y: (p - basis.origin).dot(basis.y) };
-                match temp.add_point(q, None) {
+                match temp.add_point(project(nodes.pts[end]), None) {
                     Ok(i) => {
                         at.insert(end, i);
                     }
@@ -217,6 +324,13 @@ pub fn find_planar_3d_profiles(sk: &Sketch, plane: Plane) -> Vec<Profile3D> {
         if bad {
             continue;
         }
+        // The arcs traced as the arcs they are, by their own length rather than their samples'.
+        let arcs = temp.curves.iter().enumerate().filter(|(_, c)| matches!(c.kind, CurveKind::Arc { .. }));
+        let arc_lengths: HashMap<&str, f64> = arcs.map(|(k, c)| (c.id.as_str(), temp.segs(k).iter().map(Seg2::length).sum())).collect();
+        let whole = |lp: &Loop2, ids: &[String]| {
+            let length = |id: &String| arc_lengths.get(id.as_str()).or_else(|| drawn.get(id.as_str())).copied().unwrap_or(f64::INFINITY);
+            runs_along_whole(lp, ids.iter().map(length))
+        };
         for p in find_profiles(&temp) {
             if p.area < MIN_AREA {
                 continue;
@@ -241,17 +355,30 @@ pub fn find_planar_3d_profiles(sk: &Sketch, plane: Plane) -> Vec<Profile3D> {
             if !seen.insert(key) {
                 continue;
             }
+            let outer_whole = whole(&p.region.outer, &outer);
+            let holes_whole = holes.iter().enumerate().map(|(k, ids)| p.region.holes.get(k).is_some_and(|h| whole(h, ids))).collect();
             out.push(Profile3D {
                 plane: basis,
                 region: p.region,
                 outer_curves: outer,
                 hole_curves: holes,
+                outer_whole,
+                holes_whole,
                 area: p.area,
                 centroid: basis.origin + basis.x * p.centroid.x + basis.y * p.centroid.y,
             });
         }
     }
     out
+}
+
+/// Whether the traced loop `lp` runs along the whole of each of its curves, `lengths` theirs. The
+/// tracing goes along each part of a curve at most once, so the loop is as long as its curves
+/// together when it uses all of each, and shorter by whatever part it leaves out.
+fn runs_along_whole(lp: &Loop2, lengths: impl Iterator<Item = f64>) -> bool {
+    let (all, slack) = lengths.fold((0.0, 0.0), |(all, slack), l| (all + l, slack + WHOLE_CURVE_TOL));
+    let run: f64 = lp.segs.iter().map(Seg2::length).sum();
+    all - run <= slack
 }
 
 /// Union-find root with path halving; an index outside `parent` is its own root.

@@ -10,7 +10,8 @@ To send a report:
 
 1. Review the title, report text and screenshot in SolidCraft, then click **Open GitHub issue form**
    (**Open GitHub** in narrow windows). SolidCraft copies the report text to your clipboard and opens
-   GitHub. Short reports are also filled in through the URL; paste longer reports into the GitHub draft.
+   GitHub. Short reports are also filled in through the URL. For a longer report the GitHub draft holds
+   your own answers and a note; select all of its text and paste the full report over it.
 2. Attach the screenshot if you want to share it: use **Copy screenshot** and paste it into
    GitHub, or use **Save screenshot…** and upload the PNG. Screenshots are not attached automatically.
 3. Click **Submit new issue** on GitHub to publish the report. Opening the draft alone does not send it.
@@ -88,7 +89,7 @@ All of these read the same folder:
 |---|---|---|---|
 | Engine command (MCP `execute`, control channel, scripts) | `diagnostics.crash_reports {limit?}` | `diagnostics.crash_report {id}` | `diagnostics.crash_reports.clear {id?}` |
 | MCP tool | `crash_reports {limit?}` | `crash_reports {id}` | — |
-| CLI | `solidcraft-cli crashes [--json]` | `solidcraft-cli crashes show <id>` | `solidcraft-cli crashes clear [<id>]` |
+| CLI | `solidcraft-cli crashes [list [--json]]` | `solidcraft-cli crashes show <id>` | `solidcraft-cli crashes clear [<id>]` |
 | Control channel (UI) | `ui.help {"item": "crashes"}` opens the window | | |
 
 **Reproduce:** `solidcraft-cli crashes replay <id>` opens the report's design, runs its

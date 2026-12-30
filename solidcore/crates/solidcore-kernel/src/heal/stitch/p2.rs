@@ -34,6 +34,8 @@
 //! - `DoStitching`'s edge gluing skips a lamina pair that crosses another lamina edge on
 //!   the same curve round it, where each face there meets that curve once (`RadialGlue`;
 //!   #2506, not upstream).
+//! - `DoStitching`'s edge gluing glues the pairs the caller asks for first
+//!   ([`Stitch::join_first`], #38412, not upstream): none by default.
 //! - `DoStitching`'s region nesting sets the void flags by nesting
 //!   (`SM_VS_NESTEDSOLID`) where the faces came in loose (no region but the infinite
 //!   one), no lamina edge is left, every shell is closed and there are more than two
@@ -52,14 +54,19 @@
 //!   `MakeVertexSplitEdge` (through [`super::p1::test_and_split_edge`]) defer only where their own
 //!   units still do.
 
-use super::p1::{sort_by_param, AdvancedStitch, DefaultStitchCallback, SplitReason, Stitch};
+use std::collections::BTreeMap;
+
+use super::p1::{
+    sort_by_param, AdvancedStitch, DefaultStitchCallback, EdgeGlues, SplitReason, Stitch,
+};
+use super::parted::{face_pair, parameter_at};
 use crate::curve::curve::Curve;
 use crate::error::heal::HealFailure;
 use crate::error::{ignore_status, ignored, EntityRef, Failure};
 use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::object::NotifyOperation;
-use crate::geom::tol::{update_object_tolerance, zone_tol3d, TopologyToUpdate};
+use crate::geom::tol::{update_object_tolerance, within_contact_tol, zone_tol3d, TopologyToUpdate};
 use crate::geom::tree::{NodeGeomType, Tree};
 use crate::kernel::Kernel;
 use crate::math::det;
@@ -69,6 +76,7 @@ use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::brep::{self as qbrep, BoundingBoxOptions};
 use crate::topology::brep::p1::{self as bp1, SetRegionVoidType};
 use crate::topology::brep::p6::{every_shell_closed, InfiniteHalf};
+use crate::topology::edgeuse::p2::{evaluate_binormal_step_off, StepOffOptions};
 use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, RegionId, ShellId, VertexId};
 use crate::{Result, SolidError};
@@ -151,8 +159,12 @@ fn at<T: Copy>(list: &[T], i: usize) -> Result<T> {
 /// seam, or a sliver whose two sides lie within the tolerance) leaves it in two
 /// directions, and gluing its two edges closes or collapses that face rather than
 /// joining two faces across the line. Where any face there meets it twice, the radial
-/// order says nothing about the pairing, and the gluing is upstream's.
-struct RadialGlue {
+/// order says nothing about the pairing, and the gluing is upstream's. Faces tangent at the
+/// line are put in order where they have parted ([`Self::parted_ways`]).
+///
+/// Where walls that touch along the line are all cut there, two ways to glue them cross nothing,
+/// and [`Self::other_way_is_right`] tells which one is taken.
+pub(super) struct RadialGlue {
     /// The point of the first edge where the pair was compared (its mid point).
     point: crate::math::Point3,
     /// The first edge's tangent there.
@@ -164,8 +176,24 @@ struct RadialGlue {
     fast: bool,
 }
 
+/// The sine up to which [`RadialGlue`] takes two faces as tangent at the line.
+const TANGENT: f64 = 1e-3;
+
 impl RadialGlue {
-    /// Whether gluing `first` to `second` (each with its curve parameter at
+    /// The seam of edge `e`, seen at its curve parameter `t`, for [`Self::coincident`].
+    pub(super) fn at(k: &Kernel, b: &Brep, e: EdgeId, t: f64, tolerance: f64) -> Result<Self> {
+        let pv = curve_of(b, e)?.evaluate(k, t, 1, true, true)?;
+        let point = curve_of(b, e)?.evaluate_point(k, t)?;
+        Ok(Self {
+            point,
+            axis: tangent(&pv)?,
+            tolerance,
+            fast: true,
+        })
+    }
+
+    /// Whether gluing `first` to `second` is the wrong one of two ways
+    /// ([`Self::other_way_is_right`]) or (each edge with its curve parameter at
     /// [`Self::point`]) leaves one of the `others` lamina edges on the same curve
     /// between their faces on each side round the curve. Edges in `others` that are not
     /// coincident with `first` ([`Self::coincident`]) are not on it and are left out;
@@ -201,22 +229,140 @@ impl RadialGlue {
             }
         }
         let axis = self.axis.unitize()?;
-        let start = Self::into_face(k, b, first)?.project_to_plane(axis);
-        let side = axis.cross(start);
-        // the angle round the axis from the first face to a face
-        let angle = |k: &mut Kernel, b: &mut Brep, at: (EdgeId, f64)| -> Result<f64> {
-            let w = Self::into_face(k, b, at)?.project_to_plane(axis);
-            let a = det::atan2(w.dot(side), w.dot(start));
-            Ok(if a < 0.0 { a + 2.0 * PI } else { a })
+        let mut edges = vec![first, second];
+        edges.extend(on_curve);
+        let mut ways = Vec::new();
+        for &at in &edges {
+            ways.push(Self::into_face(k, b, at)?.project_to_plane(axis));
+        }
+        let parted = self.parted_ways(k, b, axis, &edges, &ways)?;
+        if Self::other_way_is_right(axis, &ways, parted.as_deref()) {
+            return Ok(true);
+        }
+        if let Some(parted) = parted {
+            ways = parted;
+        }
+        let Some((&start, others)) = ways.split_first() else {
+            return Ok(false);
         };
-        let to_second = angle(k, b, second)?;
+        let side = axis.cross(start);
+        // the angle round the axis from the first face to each other, the second's first
+        let mut angles = others.iter().map(|w| {
+            let a = det::atan2(w.dot(side), w.dot(start));
+            if a < 0.0 {
+                a + 2.0 * PI
+            } else {
+                a
+            }
+        });
+        let to_second = angles.next().unwrap_or(0.0);
         let (mut inside, mut outside) = (false, false);
-        for at in on_curve {
-            let a = angle(k, b, at)?;
+        for a in angles {
             inside |= a > 0.0 && a < to_second;
             outside |= a > to_second;
         }
         Ok(inside && outside)
+    }
+
+    /// Whether the pair, the first two of `ways` (the directions from the edges into their faces),
+    /// is not to be glued because its faces belong with others there. `parted` are the ways read
+    /// where tangent faces have parted ([`Self::parted_ways`]).
+    ///
+    /// Two round walls that touch along a line, each cut there, leave it in two directions, one of
+    /// each wall in either. Gluing each wall to its own other half crosses nothing, and nor does
+    /// gluing one wall to the other, round the wedge of no angle between them:
+    ///
+    /// - The walls of two holes side by side bend apart. Each goes on as itself: a hole glued to
+    ///   the next one has no wall of its own, and a shell cannot offset the wedge.
+    /// - The walls of a disc and a bore that touches it from inside bend the same way, one inside
+    ///   the other. They are glued to each other, which makes the ring's outline one loop, open
+    ///   there: with each glued to itself its end faces can't be moved.
+    ///
+    /// A flat wall counts as bending apart from a round one.
+    fn other_way_is_right(axis: Vec3, ways: &[Vec3], parted: Option<&[Vec3]>) -> bool {
+        let [first, second, others @ ..] = ways else {
+            return false;
+        };
+        let in_line =
+            |a: &Vec3, c: &Vec3| a.cross(*c).length() <= TANGENT * a.length() * c.length();
+        // how far each face has bent from its direction at the line, to one side of the first's
+        let across = axis.cross(*first);
+        let bent = |i: usize| parted.and_then(|p| p.get(i)).map_or(0.0, |p| p.dot(across));
+        let nested = |i: usize, j: usize| {
+            let (a, c) = (bent(i), bent(j));
+            a * c > 0.0 && a.abs().min(c.abs()) > crate::math::EFF_ZERO_SQRT * a.abs().max(c.abs())
+        };
+        if !in_line(first, second) {
+            return false;
+        }
+        if first.dot(*second) > 0.0 {
+            let goes_on = |w: &Vec3| others.iter().any(|o| w.dot(*o) < 0.0 && in_line(w, o));
+            return !nested(0, 1) && goes_on(first) && goes_on(second);
+        }
+        let has_another_round_it = |i: usize, w: &Vec3| {
+            (2..)
+                .zip(others)
+                .any(|(j, o)| w.dot(*o) > 0.0 && in_line(w, o) && nested(i, j))
+        };
+        has_another_round_it(0, first) && has_another_round_it(1, second)
+    }
+
+    /// The directions from the edges into their faces, read where faces tangent at the edges have
+    /// parted; `None` where none of `ways`, the directions at the edges, are tangent, or no step
+    /// shows the tangent ones apart.
+    ///
+    /// The walls of two round holes that touch leave their common line in one direction, and
+    /// rounding alone puts one before the other there. They bend apart: a step `h` into them they
+    /// are `k h^2 / 2` apart, `k` how much more the one bends than the other, and the points there
+    /// give the order. The step grows from the tolerance until each such pair is further apart
+    /// than the edges may be, and stops where it leaves a face.
+    fn parted_ways(
+        &self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        axis: Vec3,
+        edges: &[(EdgeId, f64)],
+        ways: &[Vec3],
+    ) -> Result<Option<Vec<Vec3>>> {
+        const ROUNDS: u32 = 40;
+        let mut tangent = Vec::new();
+        for (i, a) in ways.iter().enumerate() {
+            for (j, c) in ways.iter().enumerate().skip(i + 1) {
+                if a.dot(*c) > 0.0 && a.cross(*c).length() <= TANGENT * a.length() * c.length() {
+                    tangent.push((i, j));
+                }
+            }
+        }
+        if tangent.is_empty() {
+            return Ok(None);
+        }
+        let mut step = 2.0 * self.tolerance;
+        for _ in 0..ROUNDS {
+            let mut stepped = Vec::new();
+            for &(e, t) in edges {
+                let eu = edge::edgeuses(b, e, None, None)?
+                    .first()
+                    .copied()
+                    .ok_or_else(|| deref("lamina edge without edge use"))?;
+                let from = curve_of(b, e)?.evaluate_point(k, t)?;
+                match evaluate_binormal_step_off(k, b, eu, t, step, &StepOffOptions::default()) {
+                    Ok(at) => stepped.push((at.point - from).project_to_plane(axis)),
+                    Err(err) if err.is_unported_or_cancelled() => return Err(err),
+                    Err(_) => return Ok(None),
+                }
+            }
+            let parted = tangent.iter().all(|&(i, j)| {
+                stepped
+                    .get(i)
+                    .zip(stepped.get(j))
+                    .is_some_and(|(a, c)| (*a - *c).length() > 2.0 * self.tolerance)
+            });
+            if parted {
+                return Ok(Some(stepped));
+            }
+            step *= 2.0;
+        }
+        Ok(None)
     }
 
     /// The parameter of `o`'s curve at [`Self::point`] when `o` is coincident with the
@@ -226,7 +372,7 @@ impl RadialGlue {
     /// and, unless both are lines between the same vertices, stays within it over the
     /// whole edge (five samples, then the precise distance unless [`Self::fast`]). A
     /// curve that only touches `e`'s at the point is not on it.
-    fn coincident(
+    pub(super) fn coincident(
         &self,
         k: &mut Kernel,
         b: &Brep,
@@ -442,7 +588,9 @@ pub struct SplitEdges {
 }
 
 /// Not upstream: whether an edge of the body runs from `v`, or from a vertex standing on it,
-/// to `other` or a vertex standing on it, the edge longer than its own tolerance. `gap` is the
+/// to `other` or a vertex standing on it, the edge as long as its own tolerance or longer; or two edges
+/// meeting at a vertex between the two, at least one of them that long (#32548).
+/// Between them is no farther from either than they are from each other. `gap` is the
 /// distance from `v` to `other`, and `near` the vertices the stitch found within its tolerance
 /// of `v` with their distances from it; a vertex stands on `v` (on `other`) within a quarter of
 /// `gap`. A stitch keeping edge ends ([`Stitch::keep_edge_ends`], the offset executive's) asks
@@ -453,7 +601,13 @@ pub struct SplitEdges {
 /// within the stitch's own tolerance is glued as asked. Glued together, four sides
 /// drafted until the top face is two tolerances wide had a corner across the face glued to the
 /// one on this side, the face's short edges joining their copies as long as the tolerances
-/// added, to rounding (a top face 0.00002 wide).
+/// added, to rounding (a top face 0.00002 wide). A square top's opposite corners are two edges
+/// apart: with its sides past the tolerance and its diagonal within the two corners' added,
+/// they were glued and the sides left open. Where one of the two edges is within its
+/// tolerance, its ends are one vertex and the other edge still parts that one from the third
+/// corner. An edge as long as its tolerance, to rounding ([`within_contact_tol`]), counts as
+/// longer: the offset has already dropped a face whose sides are under it, and one that came
+/// this far has four sides that rounding alone would read differently.
 ///
 /// # Errors
 ///
@@ -474,6 +628,7 @@ fn edge_joins(
     );
     for a in ends {
         let here = vertex::point(b, a)?;
+        let size = here.max_dimension().max(there.max_dimension());
         for e in vertex::edges(b, a, None)? {
             let Some(c) = edge::other_vertex(b, e, Some(a))? else {
                 continue;
@@ -482,8 +637,33 @@ fn edge_joins(
                 continue;
             }
             let p = vertex::point(b, c)?;
-            if p.distance(there) < stands && here.distance(p) > edge::tolerance(b, e)? {
-                return Ok(true);
+            let step = here.distance(p);
+            let parts = within_contact_tol(edge::tolerance(b, e)?, step, size);
+            if p.distance(there) < stands {
+                if parts {
+                    return Ok(true);
+                }
+                continue;
+            }
+            // the second edge of two, from a vertex between `v` and `other`
+            if !within_contact_tol(step, gap, size) {
+                continue;
+            }
+            for next in vertex::edges(b, c, None)? {
+                let Some(d) = edge::other_vertex(b, next, Some(c))? else {
+                    continue;
+                };
+                if next == e || d == c {
+                    continue;
+                }
+                let q = vertex::point(b, d)?;
+                let step = p.distance(q);
+                if q.distance(there) < stands
+                    && within_contact_tol(step, gap, size)
+                    && (parts || within_contact_tol(edge::tolerance(b, next)?, step, size))
+                {
+                    return Ok(true);
+                }
             }
         }
     }
@@ -534,6 +714,42 @@ impl Stitch<'_> {
         k.context.set_doing_boolean(old_doing_boolean);
         b.set_editing_enabled(old_editing);
         r.map(|()| out)
+    }
+
+    /// Not upstream: the infinite region of a B-rep that is the one closed solid whose
+    /// maker named a face use on its outside ([`Stitch::outside`]), read off that face use
+    /// instead of found by a ray. It is the region of the face use's shell where:
+    /// - every shell of the B-rep is a closed face-use shell (the caller has seen two
+    ///   regions and no lamina edge): one closed shell, whose two sides bound the two
+    ///   regions, the inside bounded and the outside the infinite one;
+    /// - the face use is still in the B-rep, in one of the two regions;
+    /// - that region is already the infinite one: the glue that closed the shell made it so
+    ///   from the same face use ([`InfiniteHalf::Of`]), and nothing since has moved it.
+    ///
+    /// `None` otherwise, and the stitch's end searches as upstream's does.
+    fn known_outside_region(&self, b: &Brep) -> Result<Option<RegionId>> {
+        let Some(outside) = self.outside else {
+            return Ok(None);
+        };
+        if !every_shell_closed(b)? {
+            return Ok(None);
+        }
+        let region = b
+            .faceuse(outside)
+            .ok()
+            .and_then(|faceuse| faceuse.shell)
+            .and_then(|shell| b.shell(shell).ok())
+            .and_then(|shell| shell.region);
+        let Some(region) = region else {
+            return Ok(None);
+        };
+        let regions = bp1::regions(b, None)?;
+        Ok(
+            (regions.len() == 2
+                && regions.contains(&region)
+                && b.infinite_region() == Some(region))
+            .then_some(region),
+        )
     }
 
     #[allow(clippy::too_many_lines)] // one upstream routine
@@ -623,7 +839,7 @@ impl Stitch<'_> {
                     };
                     // remove and delete edge from topology graph by squeezing
                     // [vertex-edge-vertex] into [vertex]
-                    self.edit_squeeze_edge(k, b, Some(e), surv_v)?;
+                    self.edit_squeeze_edge(k, b, Some(e), surv_v, None)?;
                     if let Some((pre, gap)) = squeeze_report {
                         let after = vertex::tolerance(b, surv_v)?;
                         self.record_gap(
@@ -701,7 +917,11 @@ impl Stitch<'_> {
                     } else {
                         tol_3d
                     };
-                    vbox.expand_absolute(query_tol);
+                    // (not upstream) and by the rounding of the coordinates: at a tolerance of 0 the
+                    // box is a point, and an edge through it one unit in the last place aside,
+                    // which the test below takes, was not found
+                    let size = brep_bbox.min().length().max(brep_bbox.max().length());
+                    vbox.expand_absolute(query_tol + 16.0 * f64::EPSILON * size);
                     for object in edge_tree.objects_in_box(&vbox)? {
                         let e = object.ok_or_else(|| deref("tree object"))?;
 
@@ -842,210 +1062,271 @@ impl Stitch<'_> {
             // for every vertex - build list of coincident vertices, then stitch (glue
             // or squeeze) them
             let mut coin_vertices: Vec<VertexId> = Vec::new();
-            for ii in 0..sorted.len() {
-                let s_ii = at(&sorted, ii)?;
-                // skip vertices already processed
-                let Some(mut v) = at(&vertices, s_ii)? else {
-                    continue;
-                };
-                // mark this vertex
-                set_none(&mut vertices, s_ii)?;
-
-                let v_param = at(&sort_param, s_ii)?;
-
-                // load sCoinVertices with all vertices coincident with pV
-                coin_vertices.clear();
-                let mut near: Vec<(usize, VertexId, f64)> = Vec::new();
-                for jj in ii + 1..sorted.len() {
-                    let s_jj = at(&sorted, jj)?;
-                    let tv_param = at(&sort_param, s_jj)?;
-                    // skip vertices already tested
-                    let Some(test_v) = at(&vertices, s_jj)? else {
+            // (not upstream) every glue of the pass in one edit scope, where the caller gave no
+            // edit context: a scope takes and gives back every attribute of the B-rep, which a
+            // sew of tagged sheets has on every face and edge.
+            let own_scope = self.edits.is_none() && !k.context.notify_is_lent();
+            let mut glue_vertices = |k: &mut Kernel,
+                                     b: &mut Brep,
+                                     mut env: Option<&mut edge::NotifyEnv<'_>>|
+             -> Result<()> {
+                for ii in 0..sorted.len() {
+                    let s_ii = at(&sorted, ii)?;
+                    // skip vertices already processed
+                    let Some(mut v) = at(&vertices, s_ii)? else {
                         continue;
                     };
+                    // mark this vertex
+                    set_none(&mut vertices, s_ii)?;
 
-                    let test_tol = if self.strict_tolerance {
-                        tol_3d
-                    } else {
-                        smos_max(
-                            tol_3d,
-                            vertex::tolerance(b, test_v)? + vertex::tolerance(b, v)?,
-                        )
-                    };
+                    let v_param = at(&sort_param, s_ii)?;
 
-                    // done looking when pTestV is too far along the vector
-                    if tv_param - v_param > test_tol {
-                        break;
-                    }
+                    // load sCoinVertices with all vertices coincident with pV
+                    coin_vertices.clear();
+                    let mut near: Vec<(usize, VertexId, f64)> = Vec::new();
+                    for jj in ii + 1..sorted.len() {
+                        let s_jj = at(&sorted, jj)?;
+                        let tv_param = at(&sort_param, s_jj)?;
+                        // skip vertices already tested
+                        let Some(test_v) = at(&vertices, s_jj)? else {
+                            continue;
+                        };
 
-                    let dist = vertex::point(b, v)?.distance(vertex::point(b, test_v)?);
+                        let test_tol = if self.strict_tolerance {
+                            tol_3d
+                        } else {
+                            smos_max(
+                                tol_3d,
+                                vertex::tolerance(b, test_v)? + vertex::tolerance(b, v)?,
+                            )
+                        };
 
-                    // when vertices are within tolerance
-                    if dist < test_tol {
-                        near.push((s_jj, test_v, dist));
-                    } else if let Some(min_gap) = out.min_unstitched_vert_gap.as_mut() {
-                        if dist < *min_gap {
-                            *min_gap = dist;
+                        // done looking when pTestV is too far along the vector
+                        if tv_param - v_param > test_tol {
+                            break;
                         }
-                    }
-                }
-                for &(s_jj, test_v, dist) in &near {
-                    // Not upstream: a vertex an edge of the body joins pV to, nearer than the two
-                    // vertices' tolerances added but not within the stitch's own, is not glued to it
-                    // ([`edge_joins`]); it is left for its own turn
-                    if self.keep_edge_ends
-                        && !self.squeeze_small_edges
-                        && dist >= tol_3d
-                        && edge_joins(b, v, test_v, dist, &near)?
-                    {
-                        if let Some(min_gap) = out.min_unstitched_vert_gap.as_mut() {
+
+                        let dist = vertex::point(b, v)?.distance(vertex::point(b, test_v)?);
+
+                        // when vertices are within tolerance
+                        if dist < test_tol {
+                            near.push((s_jj, test_v, dist));
+                        } else if let Some(min_gap) = out.min_unstitched_vert_gap.as_mut() {
                             if dist < *min_gap {
                                 *min_gap = dist;
                             }
                         }
-                        continue;
                     }
-                    coin_vertices.push(test_v);
-                    set_none(&mut vertices, s_jj)?;
-                    if dist > out.max_vertex_gap {
-                        out.max_vertex_gap = dist;
-                    }
-                }
-
-                // when stitching is restricted to a candidate list and pV is not on it,
-                // keep only the coincident vertices on the list
-                if candidate_vertices.is_some()
-                    && !coin_vertices.is_empty()
-                    && !cand_vertices.contains(&v)
-                {
-                    coin_vertices.retain(|cv| cand_vertices.contains(cv));
-                }
-
-                // Now glue (or squeeze) every vertex that is coincident with pV.
-                for jj in 0..coin_vertices.len() {
-                    let cv = at(&coin_vertices, jj)?;
-
-                    // when m_bMakingManifoldSolid - only glue pairs of Lamina vertices or
-                    // wire vertices; else glue all pairs of coincident vertices
-                    if self.making_manifold_solid
-                        && !((vertex::is_lamina_vertex(b, v)? && vertex::is_lamina_vertex(b, cv)?)
-                            || (vertex::is_wire_vertex(b, v)? || vertex::is_wire_vertex(b, cv)?))
-                    {
-                        continue;
-                    }
-
-                    let dist_to_v = vertex::point(b, v)?.distance(vertex::point(b, cv)?);
-
-                    // select the vertex to keep
-                    let choice = self.callback().select_topology_to_keep(
-                        k,
-                        b,
-                        EntityRef::Vertex(v),
-                        EntityRef::Vertex(cv),
-                        dist_to_v,
-                    )?;
-
-                    // skip vertices farther apart than allowed stitching tolerance +
-                    // vertex tolerances
-                    let this_tol = if self.strict_tolerance {
-                        tol_3d
-                    } else {
-                        smos_max(tol_3d, vertex::tolerance(b, v)? + vertex::tolerance(b, cv)?)
-                    };
-                    if choice.max_distance > this_tol {
-                        if let Some(min_gap) = out.min_unstitched_vert_gap.as_mut() {
-                            if dist_to_v < *min_gap {
-                                *min_gap = dist_to_v;
+                    for &(s_jj, test_v, dist) in &near {
+                        // Not upstream: a vertex an edge of the body joins pV to, nearer than the two
+                        // vertices' tolerances added but not within the stitch's own, is not glued to it
+                        // ([`edge_joins`]); it is left for its own turn
+                        if self.keep_edge_ends
+                            && !self.squeeze_small_edges
+                            && dist >= tol_3d
+                            && edge_joins(b, v, test_v, dist, &near)?
+                        {
+                            if let Some(min_gap) = out.min_unstitched_vert_gap.as_mut() {
+                                if dist < *min_gap {
+                                    *min_gap = dist;
+                                }
                             }
+                            continue;
                         }
-                        continue; // Don't stitch it if distance gets too big.
+                        coin_vertices.push(test_v);
+                        set_none(&mut vertices, s_jj)?;
+                        if dist > out.max_vertex_gap {
+                            out.max_vertex_gap = dist;
+                        }
                     }
 
-                    let (do_glue, do_squeeze, squeeze_edge) =
-                        glue_or_squeeze(k, b, v, cv, dist_to_v)?;
-
-                    // skip squeezing vertices when m_bSqueezeSmallEdges is FALSE
-                    if do_squeeze && !self.squeeze_small_edges {
-                        continue;
+                    // when stitching is restricted to a candidate list and pV is not on it,
+                    // keep only the coincident vertices on the list
+                    if candidate_vertices.is_some()
+                        && !coin_vertices.is_empty()
+                        && !cand_vertices.contains(&v)
+                    {
+                        coin_vertices.retain(|cv| cand_vertices.contains(cv));
                     }
 
-                    // (not upstream, #2975) capture the closure record's operands
-                    // before nothing else deflects them, and read the surviving
-                    // entity's tolerance after.
-                    let kept = if choice.keep_first { v } else { cv };
-                    let deleted = if choice.keep_first { cv } else { v };
-                    let pair_report = if self.report_gaps.is_some() && (do_glue || do_squeeze) {
-                        Some((
-                            vertex::tolerance(b, kept)?,
-                            if do_squeeze {
-                                if let Some(e) = squeeze_edge {
-                                    super::bounds::curve_to_point(
-                                        curve_of(b, e)?,
-                                        &edge::interval(b, e)?,
-                                        vertex::point(b, kept)?,
-                                    )?
+                    // Now glue (or squeeze) every vertex that is coincident with pV.
+                    for jj in 0..coin_vertices.len() {
+                        let cv = at(&coin_vertices, jj)?;
+
+                        // when m_bMakingManifoldSolid - only glue pairs of Lamina vertices or
+                        // wire vertices; else glue all pairs of coincident vertices
+                        if self.making_manifold_solid
+                            && !((vertex::is_lamina_vertex(b, v)?
+                                && vertex::is_lamina_vertex(b, cv)?)
+                                || (vertex::is_wire_vertex(b, v)?
+                                    || vertex::is_wire_vertex(b, cv)?))
+                        {
+                            continue;
+                        }
+
+                        let dist_to_v = vertex::point(b, v)?.distance(vertex::point(b, cv)?);
+
+                        // select the vertex to keep
+                        let choice = self.callback().select_topology_to_keep(
+                            k,
+                            b,
+                            EntityRef::Vertex(v),
+                            EntityRef::Vertex(cv),
+                            dist_to_v,
+                        )?;
+
+                        // skip vertices farther apart than allowed stitching tolerance +
+                        // vertex tolerances
+                        let this_tol = if self.strict_tolerance {
+                            tol_3d
+                        } else {
+                            smos_max(tol_3d, vertex::tolerance(b, v)? + vertex::tolerance(b, cv)?)
+                        };
+                        if choice.max_distance > this_tol {
+                            if let Some(min_gap) = out.min_unstitched_vert_gap.as_mut() {
+                                if dist_to_v < *min_gap {
+                                    *min_gap = dist_to_v;
+                                }
+                            }
+                            continue; // Don't stitch it if distance gets too big.
+                        }
+
+                        let (do_glue, do_squeeze, squeeze_edge) =
+                            glue_or_squeeze(k, b, v, cv, dist_to_v)?;
+
+                        // skip squeezing vertices when m_bSqueezeSmallEdges is FALSE
+                        if do_squeeze && !self.squeeze_small_edges {
+                            continue;
+                        }
+
+                        // (not upstream, #2975) capture the closure record's operands
+                        // before nothing else deflects them, and read the surviving
+                        // entity's tolerance after.
+                        let kept = if choice.keep_first { v } else { cv };
+                        let deleted = if choice.keep_first { cv } else { v };
+                        let pair_report = if self.report_gaps.is_some() && (do_glue || do_squeeze) {
+                            Some((
+                                vertex::tolerance(b, kept)?,
+                                if do_squeeze {
+                                    if let Some(e) = squeeze_edge {
+                                        super::bounds::curve_to_point(
+                                            curve_of(b, e)?,
+                                            &edge::interval(b, e)?,
+                                            vertex::point(b, kept)?,
+                                        )?
+                                    } else {
+                                        super::bounds::points(
+                                            vertex::point(b, kept)?,
+                                            vertex::point(b, deleted)?,
+                                        )?
+                                    }
                                 } else {
                                     super::bounds::points(
                                         vertex::point(b, kept)?,
                                         vertex::point(b, deleted)?,
                                     )?
-                                }
-                            } else {
-                                super::bounds::points(
-                                    vertex::point(b, kept)?,
-                                    vertex::point(b, deleted)?,
-                                )?
-                            },
-                            if do_glue {
-                                ClosedGapKind::Vertex { kept, deleted }
-                            } else {
-                                ClosedGapKind::Squeezed { kept, deleted }
-                            },
-                        ))
-                    } else {
-                        None
-                    };
+                                },
+                                if do_glue {
+                                    ClosedGapKind::Vertex { kept, deleted }
+                                } else {
+                                    ClosedGapKind::Squeezed { kept, deleted }
+                                },
+                            ))
+                        } else {
+                            None
+                        };
 
-                    // squeeze or glue vertices together (make pV the retained vertex)
-                    if choice.keep_first {
-                        if do_squeeze {
-                            self.edit_squeeze_edge(k, b, squeeze_edge, v)?;
-                        } else if do_glue {
-                            self.edit_glue_vertices(k, b, v, cv, Some(&wire_edges))?;
+                        // squeeze or glue vertices together (make pV the retained vertex)
+                        if choice.keep_first {
+                            if do_squeeze {
+                                self.edit_squeeze_edge(k, b, squeeze_edge, v, env.as_deref_mut())?;
+                            } else if do_glue {
+                                self.edit_glue_vertices(
+                                    k,
+                                    b,
+                                    v,
+                                    cv,
+                                    Some(&wire_edges),
+                                    env.as_deref_mut(),
+                                )?;
+                            }
+                        } else {
+                            if do_squeeze {
+                                self.edit_squeeze_edge(k, b, squeeze_edge, cv, env.as_deref_mut())?;
+                            } else if do_glue {
+                                self.edit_glue_vertices(
+                                    k,
+                                    b,
+                                    cv,
+                                    v,
+                                    Some(&wire_edges),
+                                    env.as_deref_mut(),
+                                )?;
+                            }
+                            v = cv;
                         }
-                    } else {
-                        if do_squeeze {
-                            self.edit_squeeze_edge(k, b, squeeze_edge, cv)?;
-                        } else if do_glue {
-                            self.edit_glue_vertices(k, b, cv, v, Some(&wire_edges))?;
+                        if let Some((pre, bound, kind)) = pair_report {
+                            let after = vertex::tolerance(b, v)?;
+                            self.record_gap(kind, bound, pre, after)?;
                         }
-                        v = cv;
-                    }
-                    if let Some((pre, bound, kind)) = pair_report {
-                        let after = vertex::tolerance(b, v)?;
-                        self.record_gap(kind, bound, pre, after)?;
-                    }
 
-                    // The surviving vertex (which is pV) should be a candidate.
-                    if candidate_vertices.is_some() {
-                        add_unique(&mut cand_vertices, v);
+                        // The surviving vertex (which is pV) should be a candidate.
+                        if candidate_vertices.is_some() {
+                            add_unique(&mut cand_vertices, v);
+                        }
                     }
                 }
+                Ok(())
+            };
+            if own_scope {
+                crate::topology::brep::p3::with_kernel_callbacks(k, b, |k, b, env| {
+                    glue_vertices(k, b, Some(env))
+                })?;
+            } else {
+                glue_vertices(k, b, None)?;
             }
 
             // next: glue edges; because vertices have been glued, all edge pairs to be
-            // glued are connected to common vertices at both their ends.
-            for v in bp1::vertices(b, None)? {
-                self.glue_edges_at_vertex(
-                    k,
-                    b,
-                    v,
-                    candidate_edges.is_some(),
-                    &mut cand_edges,
-                    &mut modified_faces,
-                    out,
-                )?;
+            // glued are connected to common vertices at both their ends. (not upstream,
+            // #38412) The pairs asked for first go first, at every vertex, so that no
+            // other pair takes one of their edges.
+            let rounds: &[bool] = if self.join_first.is_empty() {
+                &[false]
+            } else {
+                &[true, false]
+            };
+            // (not upstream) all rounds in one run, as the vertices' (`EdgeGlues`): each glue
+            // reads the B-rep as the one before left it, and the run ends whatever they return
+            let mut run = self.edits.is_none().then(|| EdgeGlues::begin(k, b));
+            let mut glued = Ok(());
+            'rounds: for &asked_only in rounds {
+                let vertices = match bp1::vertices(b, None) {
+                    Ok(vertices) => vertices,
+                    Err(err) => {
+                        glued = Err(err);
+                        break;
+                    }
+                };
+                for v in vertices {
+                    glued = self.glue_edges_at_vertex(
+                        k,
+                        b,
+                        v,
+                        asked_only,
+                        candidate_edges.is_some(),
+                        &mut cand_edges,
+                        &mut modified_faces,
+                        out,
+                        run.as_mut(),
+                    );
+                    if glued.is_err() {
+                        break 'rounds;
+                    }
+                }
             }
+            let restored = run.map_or(Ok(()), |run| run.end(k, b));
+            glued?;
+            restored?;
         }
 
         // count the number of lamina edges in modified Brep
@@ -1092,14 +1373,28 @@ impl Stitch<'_> {
             };
             let old = b.editing_enabled();
             b.set_editing_enabled(false);
-            let r = find_and_set_infinite_region_with_identity(
-                k,
-                b,
-                self.query_identity,
-                None,
-                void_setting,
-                None,
-            );
+            // (not upstream) one closed solid whose maker named a face use on its outside
+            // (`outside`): the region that face use bounds is the infinite one, and no ray
+            // is fired to find it again
+            let known = if regions == 2 && out.lamina_edges == 0 {
+                self.known_outside_region(b)
+            } else {
+                Ok(None)
+            };
+            let r = known.and_then(|known| match known {
+                Some(region) => {
+                    bp1::reset_infinite_region(k, b, Some(region), void_setting)?;
+                    seam_trims(k, b)
+                }
+                None => find_and_set_infinite_region_with_identity(
+                    k,
+                    b,
+                    self.query_identity,
+                    None,
+                    void_setting,
+                    None,
+                ),
+            });
             b.set_editing_enabled(old);
             r?;
         }
@@ -1111,20 +1406,24 @@ impl Stitch<'_> {
 
     /// `DoStitching`'s edge gluing at one vertex: while a glue succeeded, rescans the
     /// vertex's edges for pairs sharing the other vertex too, within
-    /// `max(stitch tol, summed edge tolerances)`.
-    #[allow(clippy::too_many_lines)] // one upstream loop
+    /// `max(stitch tol, summed edge tolerances)`. With `asked_only` (not upstream) only
+    /// the pairs of [`Stitch::join_first`], whatever other edge lies between them round
+    /// the curve: the caller asked for them.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)] // one upstream loop
     fn glue_edges_at_vertex(
         &mut self,
         k: &mut Kernel,
         b: &mut Brep,
         v: VertexId,
+        asked_only: bool,
         restricted: bool,
         cand_edges: &mut Vec<EdgeId>,
         modified_faces: &mut Vec<FaceId>,
         out: &mut Stitching,
+        mut run: Option<&mut EdgeGlues>,
     ) -> Result<()> {
         let tol_3d = self.stitch_tol_3d();
-        let bound = bp1::edges(b, None)?.len().saturating_add(2);
+        let bound = b.edge_list().len().saturating_add(2);
         let mut passes = 0usize;
         let mut done_with_vertex = false;
 
@@ -1171,6 +1470,10 @@ impl Stitch<'_> {
                     // skip edges that don't share common vertices on both ends
                     if edge::other_vertex(b, e, Some(v))? != edge::other_vertex(b, test_e, Some(v))?
                     {
+                        continue;
+                    }
+
+                    if asked_only && !self.asks_for(k, b, e, test_e)? {
                         continue;
                     }
 
@@ -1293,7 +1596,7 @@ impl Stitch<'_> {
 
                     // (not upstream) skip a pair that another lamina edge on the same
                     // curve lies between on both sides round it
-                    if edge::is_lamina(b, e)? && edge::is_lamina(b, test_e)? {
+                    if !asked_only && edge::is_lamina(b, e)? && edge::is_lamina(b, test_e)? {
                         let mut others = Vec::new();
                         for o in v_edges.iter().flatten().copied() {
                             if o != e
@@ -1304,6 +1607,18 @@ impl Stitch<'_> {
                             {
                                 others.push(o);
                             }
+                        }
+                        // Two shared edges can run between the same vertices within
+                        // tolerance of one another. If both partners are still loose
+                        // here, don't glue across the pairs. The partners themselves
+                        // still have to pass every geometric and radial check.
+                        if others.len() >= 2
+                            && self.edge_pairs.is_some_and(|pairs| {
+                                pairs.get(&e).is_some_and(|p| others.contains(p))
+                                    && pairs.get(&test_e).is_some_and(|p| others.contains(p))
+                            })
+                        {
+                            continue;
                         }
                         let glue = RadialGlue {
                             point: mid_pnt,
@@ -1381,6 +1696,7 @@ impl Stitch<'_> {
                             .map_or(InfiniteHalf::Searched, InfiniteHalf::Of),
                         delete,
                         None, // header default pInsideFaceuses = NULL
+                        run.as_deref_mut(),
                     ) {
                         Ok(()) => {
                             if !choice.keep_first {
@@ -1439,6 +1755,25 @@ impl Stitch<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Whether [`Stitch::join_first`] asks for the edges `e` and `other` to be glued: each
+    /// bounds one face, the two are a pair of the list, and `e` runs through its point.
+    fn asks_for(&self, k: &mut Kernel, b: &Brep, e: EdgeId, other: EdgeId) -> Result<bool> {
+        let (on_e, on_other) = (edge::faces(b, e, None)?, edge::faces(b, other, None)?);
+        let (&[x], &[y]) = (on_e.as_slice(), on_other.as_slice()) else {
+            return Ok(false);
+        };
+        let pair = face_pair(x, y);
+        for join in &self.join_first {
+            let [a, c] = join.faces;
+            if face_pair(a, c) == pair
+                && parameter_at(k, b, e, join.at, self.stitch_tol_3d())?.is_some()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// `StitchVertexPairs` (one-list overload): glues (or, with
@@ -1614,16 +1949,16 @@ impl Stitch<'_> {
                 // squeeze or glue vertices together (make pV the retained vertex)
                 if choice.keep_first {
                     if do_squeeze {
-                        self.edit_squeeze_edge(k, b, squeeze_edge, v)?;
+                        self.edit_squeeze_edge(k, b, squeeze_edge, v, None)?;
                     } else if do_glue {
-                        self.edit_glue_vertices(k, b, v, cv, None)?;
+                        self.edit_glue_vertices(k, b, v, cv, None, None)?;
                     }
                     out.deleted.push(cv);
                 } else {
                     if do_squeeze {
-                        self.edit_squeeze_edge(k, b, squeeze_edge, cv)?;
+                        self.edit_squeeze_edge(k, b, squeeze_edge, cv, None)?;
                     } else if do_glue {
-                        self.edit_glue_vertices(k, b, cv, v, None)?;
+                        self.edit_glue_vertices(k, b, cv, v, None, None)?;
                     }
                     out.deleted.push(v);
                     v = cv;
@@ -1753,7 +2088,7 @@ impl Stitch<'_> {
                     }
 
                     // (status not checked upstream; passed on here, WR-658)
-                    self.edit_glue_vertices(k, b, v, new_v, None)?;
+                    self.edit_glue_vertices(k, b, v, new_v, None, None)?;
                     out.processed.push(v);
                     set_none(verts, ii)?;
 
@@ -1900,8 +2235,25 @@ pub fn stitch_into_solid(k: &mut Kernel, b: &mut Brep) -> Result<AdvancedStitch>
 pub fn stitch_into_solid_with(
     k: &mut Kernel,
     b: &mut Brep,
+    edits: Option<&mut dyn super::p1::StitchEditContext>,
+    keep_edge_ends: bool,
+) -> Result<AdvancedStitch> {
+    stitch_into_solid_with_pairs(k, b, edits, keep_edge_ends, None)
+}
+
+/// [`stitch_into_solid_with`] with known pairs of loose edges copied from
+/// shared edges. Each pair names both directions in `b`'s edge ids. Where two
+/// pairs share both vertices, one pair's edges cannot stand for the other's.
+///
+/// # Errors
+///
+/// Those of [`stitch_into_solid`].
+pub fn stitch_into_solid_with_pairs(
+    k: &mut Kernel,
+    b: &mut Brep,
     mut edits: Option<&mut dyn super::p1::StitchEditContext>,
     keep_edge_ends: bool,
+    edge_pairs: Option<&BTreeMap<EdgeId, EdgeId>>,
 ) -> Result<AdvancedStitch> {
     let mut out = AdvancedStitch {
         produces_a_solid: false,
@@ -1930,6 +2282,7 @@ pub fn stitch_into_solid_with(
         stitch.split_edges_with_vertices = false;
         stitch.making_manifold_solid = true;
         stitch.keep_edge_ends = keep_edge_ends;
+        stitch.edge_pairs = edge_pairs;
         stitch.edits = edits
             .as_mut()
             .map(|e| &mut **e as &mut dyn super::p1::StitchEditContext);
@@ -2146,6 +2499,52 @@ fn find_and_set_infinite_region_with_identity(
     )
 }
 
+/// Not upstream: the UV trims of the seam edges of `b` (an edge two of whose edge uses,
+/// one of each mated pair, lie on one face), each made where it is missing, as the ray
+/// search for the infinite region makes them when it asks each edge whether it is a seam
+/// (`SmEdge::IsSeam`, which evaluates both uses' trims). A stitch, or the maker of a whole
+/// sphere or torus, that takes its infinite region from a known outside face use fires no
+/// such search, and its seams keep the trims it would have left: a Boolean takes an
+/// operand face's exact trims over whole (tangency-labs/solidcore#488), and a seam check
+/// reads them. A trim that cannot be made stays missing, as the search's own failure
+/// leaves it.
+pub(crate) fn seam_trims(k: &mut Kernel, b: &mut Brep) -> Result<()> {
+    for e in bp1::edges(b, None)? {
+        // (every other edge use, one of each mated pair, as `IsSeam` counts them)
+        let uses: Vec<_> = edge::edgeuses(b, e, None, None)?
+            .into_iter()
+            .step_by(2)
+            .collect();
+        let mut faces = Vec::new();
+        for &eu in &uses {
+            faces.push(crate::topology::edgeuse::p1::face(b, eu)?);
+        }
+        for (i, &eu) in uses.iter().enumerate() {
+            let face = faces.get(i).copied().flatten();
+            let seam = face.is_some()
+                && faces
+                    .iter()
+                    .enumerate()
+                    .any(|(j, other)| j != i && *other == face);
+            if !seam {
+                continue;
+            }
+            let made = crate::topology::edgeuse::p3::get_or_create_uv_trim_curve(
+                k, b, eu, false, false, true,
+            );
+            match made {
+                Ok(fetch) => match fetch.status {
+                    Err(e) if !e.is_failed_routine() => return Err(e),
+                    _ => {}
+                },
+                Err(e) if !e.is_failed_routine() => return Err(e),
+                Err(_) => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `SmFace::IsLamina` (unit `topology.face_p3`).
 fn face_is_lamina(b: &Brep, f: FaceId) -> Result<bool> {
     crate::topology::face::p3::is_lamina(b, f)
@@ -2354,6 +2753,62 @@ mod tests {
             let outside = b.region(infinite).unwrap().shells[0];
             let mated = b.shell(outer).unwrap().mated_shells(&mut k, &b).unwrap();
             assert_eq!(mated, vec![outside], "{case}");
+        }
+    }
+
+    /// A sheet of n x n loose unit squares, every face and edge tagged as an operation's history
+    /// tags them, sews with its attributes gone through once for the vertices and once for the
+    /// edges, however many squares there are, and each face keeps its own tag. Once per glue, as
+    /// before, a sew of 2,086 patches spent 7 of its 9 seconds on it.
+    #[test]
+    fn a_sew_goes_through_the_attributes_once_per_pass() {
+        use crate::geom::attribute::{Attribute, Behavior};
+        use crate::math::Point3;
+
+        const TAG: u64 = 0x7000_0761;
+        for n in [2_i32, 6] {
+            let mut k = Kernel::default();
+            let mut b = crate::topology::brep::p3::new_brep(
+                &mut k,
+                crate::geom::tol::USE_DEFAULT,
+                crate::geom::tol::USE_DEFAULT,
+            )
+            .unwrap();
+            for i in 0..n * n {
+                let (x, y) = (f64::from(i % n), f64::from(i / n));
+                let corners = [
+                    Point3::new(x, y, 0.0),
+                    Point3::new(x + 1.0, y, 0.0),
+                    Point3::new(x + 1.0, y + 1.0, 0.0),
+                    Point3::new(x, y + 1.0, 0.0),
+                ];
+                add_planar_face(&mut k, &mut b, &polygon(&corners));
+            }
+            let faces = b.face_list().to_vec();
+            let edges = b.edge_list().to_vec();
+            let tagged = faces.iter().map(|&f| EntityRef::Face(f));
+            let tagged = tagged.chain(edges.iter().map(|&e| EntityRef::Edge(e)));
+            for (i, e) in (0_i64..).zip(tagged) {
+                b.add_attribute(e, Attribute::long(TAG, i, Behavior::Copy))
+                    .unwrap();
+            }
+            let _ = crate::topology::brep::p2::restored::take();
+            let r =
+                crate::topology::brep::p4::stitch_faces(&mut k, &mut b, 0.01, None, false).unwrap();
+            let times = crate::topology::brep::p2::restored::take();
+
+            let (inner, rim) = (2 * n * (n - 1), 4 * n);
+            assert_eq!(i64::from(inner), i64::from(r.stitched_edges));
+            assert_eq!(i64::from(rim), i64::from(r.lamina_edges));
+            assert_eq!(times, 2, "{n} x {n} squares");
+            for (i, &f) in (0_i64..).zip(&faces) {
+                let tags: Vec<_> = b
+                    .entity_attributes(EntityRef::Face(f))
+                    .into_iter()
+                    .map(|(_, a)| a.long_value())
+                    .collect();
+                assert_eq!(tags, [Some(i)], "{n} x {n} squares, face {i}");
+            }
         }
     }
 

@@ -15,6 +15,8 @@ use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_3, FRAC_PI_4, PI, TAU};
 
 use solidcore::math::det;
 use solidcore_ops::prism::bridge_walls;
+use solidcore_ops::prism::plane_section_regions_within;
+use solidcore_ops::prism::section_measure;
 use solidcore_ops::prism::{
     extrude_planar_regions, fill_channel, fitted_loop, loop_crosses_itself, loop_distance,
     loop_holds, planar_faces_on, planar_regions_boolean, plane_section_regions, prism_equivalent,
@@ -22,8 +24,10 @@ use solidcore_ops::prism::{
     FillFailure, FillOptions, FillSide, PrismSection, RegionPlace,
 };
 use solidcore_ops::{
-    blend, make_box, make_cylinder, session, Blend, Body, BooleanOp, CheckLevel, Corners, Error,
+    blend, make_box, make_cone, make_cylinder, session, Blend, Body, BooleanOp, CheckLevel,
+    Corners, Error,
 };
+use solidcore_ops::{make_sphere, make_torus};
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 
 fn all_fixes() {
@@ -2025,7 +2029,7 @@ fn a_prism_section_refuses_a_wall_displaced_from_its_caps() {
         unreachable!()
     };
     frame.origin[2] += 1000.0;
-    let Some(Surface::RationalSpline { homogeneous, .. }) = &mut wall.nurbs else {
+    let Some(Surface::RationalSpline { homogeneous, .. }) = wall.nurbs.as_deref_mut() else {
         panic!("the cylinder's wall has a rational net")
     };
     for p in homogeneous.iter_mut().flatten() {
@@ -2799,6 +2803,148 @@ fn faces_run_straight_along_a_plane_pair_or_else_a_cylinder_axis() {
     );
 }
 
+/// `body` with its planes `faces` each written as the bilinear B-spline patch of its corners, as
+/// some IGES and STEP writers do, the patch's first corner lifted by `lift` along its normal. The
+/// (u, v) stay the plane's, so the trims stay as they are.
+fn as_nets(body: &Body, faces: &[usize], lift: f64) -> (Body, solidcore_ops::Order) {
+    use solidcore_ops::measure::FaceRun;
+    use solidcore_record::brep::Surface;
+    let (mut record, _) = body.to_record().unwrap();
+    for &f in faces {
+        let face = &mut record.faces[f];
+        let Surface::Plane {
+            origin: o,
+            u_axis: u,
+            v_axis: v,
+        } = face.surface
+        else {
+            panic!("{:?}", face.surface);
+        };
+        let [[u0, u1], [v0, v1]] = face.domain;
+        let n = unit3(cross(u, v));
+        let at =
+            |a: f64, b: f64, up: f64| [0, 1, 2].map(|i| o[i] + a * u[i] + b * v[i] + up * n[i]);
+        face.surface = Surface::Spline {
+            u_knots: vec![u0, u0, u1, u1],
+            v_knots: vec![v0, v0, v1, v1],
+            points: vec![
+                vec![at(u0, v0, lift), at(u0, v1, 0.0)],
+                vec![at(u1, v0, 0.0), at(u1, v1, 0.0)],
+            ],
+        };
+    }
+    let (body, order) = Body::from_record(&record, true).unwrap();
+    let zone = solidcore_ops::sweep::zone_tolerance().unwrap();
+    for &f in faces {
+        // read back as a net, not as the plane it lies along
+        assert_eq!(body.face_run(&order, f, zone).unwrap(), FaceRun::Other);
+    }
+    (body, order)
+}
+
+/// A box whose six planes are written as bilinear B-spline patches: its +x and +y faces run along
+/// z, as the box's planes do, and +x and -x alone give no direction. Along (0, 1, 1), in its plane
+/// but along neither of the net's directions, the +x face is straight too.
+#[test]
+fn flat_faces_written_as_b_splines_give_a_direction_as_planes_do() {
+    use solidcore_ops::measure::{straight_direction, Straight, StraightBy};
+    all_fixes();
+    let plain = make_box([0.0, 0.0, 0.0], [10.0, 20.0, 30.0]).unwrap();
+    let (_, po) = plain.to_record().unwrap();
+    let face = |n: [f64; 3]| faces_facing(&plain, &po, n)[0];
+    let (px, py, nx) = (
+        face([1.0, 0.0, 0.0]),
+        face([0.0, 1.0, 0.0]),
+        face([-1.0, 0.0, 0.0]),
+    );
+    let (body, order) = as_nets(&plain, &[0, 1, 2, 3, 4, 5], 0.0);
+    let got = straight_direction(&[(&body, &order, px), (&body, &order, py)]).unwrap();
+    let Straight::Along { direction, by } = got else {
+        panic!("{got:?}");
+    };
+    assert!(matches!(by, StraightBy::Planes(..)), "{by:?}");
+    assert!((direction[2] - 1.0).abs() < 1e-12, "{direction:?}");
+    assert_eq!(
+        straight_direction(&[(&body, &order, px), (&body, &order, nx)]).unwrap(),
+        Straight::Undetermined
+    );
+    let zone = solidcore_ops::sweep::zone_tolerance().unwrap();
+    let strays = body
+        .face_straying(&order, px, [0.0, 1.0, 1.0])
+        .unwrap()
+        .unwrap();
+    assert!(strays <= zone, "{strays}");
+}
+
+/// The +x face of a box 20 wide as a net with one corner lifted, against the plane opposite it: the
+/// net's normal tilts by the lift over twice each side (3.0e-8, 4.8e-7 and 1.0e-7 in all), far less
+/// than faces 20 wide may tilt within the zone, so they give no direction. The first with the +y
+/// face gives z, within the net's tilt.
+#[test]
+fn a_rounded_net_and_the_plane_opposite_give_no_direction() {
+    use solidcore_ops::measure::{straight_direction, Straight};
+    all_fixes();
+    for (h, lift) in [(30.0, 1e-6), (30.0, 1.6e-5), (1000.0, 4e-6)] {
+        let plain = make_box([0.0, 0.0, 0.0], [10.0, 20.0, h]).unwrap();
+        let (_, po) = plain.to_record().unwrap();
+        let face = |n: [f64; 3]| faces_facing(&plain, &po, n)[0];
+        let (px, py, nx) = (
+            face([1.0, 0.0, 0.0]),
+            face([0.0, 1.0, 0.0]),
+            face([-1.0, 0.0, 0.0]),
+        );
+        let (body, order) = as_nets(&plain, &[px], lift);
+        for pair in [[px, nx], [nx, px]] {
+            assert_eq!(
+                straight_direction(&pair.map(|f| (&body, &order, f))).unwrap(),
+                Straight::Undetermined,
+                "{h} {lift}"
+            );
+        }
+        if lift > 1e-6 {
+            continue;
+        }
+        let got = straight_direction(&[(&body, &order, px), (&body, &order, py)]).unwrap();
+        let Straight::Along { direction, .. } = got else {
+            panic!("{got:?}");
+        };
+        assert!((direction[2] - 1.0).abs() < 1e-12, "{direction:?}");
+    }
+}
+
+/// A net never takes the place of a plane pair that gives a direction. A seam 10 long along z: a
+/// net 100 x 10 facing y with one corner lifted 4e-6, a plane as large facing y, and two planes at
+/// 30 degrees to them. The planes give z, along which the net's rows stray 2 x 4e-6, within the
+/// zone. The net's normal tilts 4e-6 / 20 = 2e-7 along z, and its cross product with a plane leans
+/// as much, by which the plane facing y would stray 2 x 100.5 x 2e-7 = 4e-5.
+#[test]
+fn a_net_does_not_take_the_place_of_a_plane_pair() {
+    use solidcore_ops::measure::{straight_direction, Straight};
+    all_fixes();
+    let wide = make_box([0.0, 0.0, 0.0], [100.0, 5.0, 10.0]).unwrap();
+    let (_, wo) = wide.to_record().unwrap();
+    let top = faces_facing(&wide, &wo, [0.0, 1.0, 0.0])[0];
+    let (net, no) = as_nets(&wide, &[top], 4e-6);
+    let cos = 0.75_f64.sqrt();
+    let left = plate_facing([cos, 0.5, 0.0], [0.0, 0.0, 1.0]);
+    let right = plate_facing([-cos, 0.5, 0.0], [0.0, 0.0, 1.0]);
+    let got = straight_direction(&[
+        (&net, &no, top),
+        (&wide, &wo, top),
+        (&left.0, &left.1, left.2),
+        (&right.0, &right.1, right.2),
+    ])
+    .unwrap();
+    let Straight::Along { direction, .. } = got else {
+        panic!("{got:?}");
+    };
+    // z itself, not the 2e-7 off it that the net's normal gives
+    assert!(
+        direction[0].abs() < 1e-9 && direction[1].abs() < 1e-9,
+        "{direction:?}"
+    );
+}
+
 fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [
         a[1] * b[2] - a[2] * b[1],
@@ -2819,14 +2965,19 @@ fn vec3(a: [f64; 3]) -> Vec3 {
 /// A 10 by 10 plate 1 thick whose top faces `n`, its sides along `x` (square to `n`) and `n × x`,
 /// and the record index of its top face.
 fn plate_facing(n: [f64; 3], x: [f64; 3]) -> (Body, solidcore_ops::Order, usize) {
+    plate_of(n, x, [10.0, 10.0])
+}
+
+/// [`plate_facing`], `size` along its two sides.
+fn plate_of(n: [f64; 3], x: [f64; 3], size: [f64; 2]) -> (Body, solidcore_ops::Order, usize) {
     let (n, x) = (unit3(n), unit3(x));
     let plane = Plane {
         origin: Vec3::new(0.0, 0.0, 0.0),
         x: vec3(x),
         y: vec3(cross(n, x)),
     };
-    let body =
-        extrude_planar_regions(&plane, &[rectangle(v(0.0, 0.0), v(10.0, 10.0))], 0.0, 1.0).unwrap();
+    let outline = rectangle(v(0.0, 0.0), v(size[0], size[1]));
+    let body = extrude_planar_regions(&plane, &[outline], 0.0, 1.0).unwrap();
     let (_, order) = body.to_record().unwrap();
     let top = faces_facing(&body, &order, n);
     assert_eq!(top.len(), 1, "{top:?}");
@@ -2863,6 +3014,53 @@ fn faces_tilted_within_the_zone_run_along_a_direction_inside_every_band() {
         let e = body.face_straying(order, face, direction).unwrap().unwrap();
         assert!(e <= zone, "{e}");
     }
+}
+
+/// Faces 20 wide and `h` long, one facing -x and one +x with its normal tilted as a corner lifted
+/// by `lift` tilts it (the lift over twice each side: 1.0e-7, 4.8e-7 and 3.0e-9 in all): they lie
+/// within the zone of parallel planes, so alone they give no direction, where the cross product of
+/// their normals is a slanted one. A face across them gives z.
+#[test]
+fn opposite_faces_off_parallel_by_rounding_give_no_direction() {
+    use solidcore_ops::measure::{straight_direction, FaceRun, Straight};
+    all_fixes();
+    let zone = solidcore_ops::sweep::zone_tolerance().unwrap();
+    // the width a plane's tilt was taken from
+    let width = |(body, order, face): &(Body, solidcore_ops::Order, usize)| {
+        let FaceRun::Plane { tilt, .. } = body.face_run(order, *face, zone).unwrap() else {
+            panic!("a plane");
+        };
+        2.0 * zone / tilt
+    };
+    for (h, lift) in [(1000.0, 4e-6), (30.0, 1.6e-5), (30.0, 1e-7)] {
+        let facing = |n: [f64; 3]| plate_of(n, cross(n, [0.0, 1.0, 0.0]), [h, 20.0]);
+        let a = facing([1.0, lift / 40.0, lift / (2.0 * h)]);
+        let b = facing([-1.0, 0.0, 0.0]);
+        let c = plate_of([0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [h, 20.0]);
+        // the altitude on the diagonal: 16.64 at 30 long, 19.996 at 1000, never over 20
+        for w in [width(&a), width(&b), width(&c)] {
+            assert!(w > 16.6 && w <= 20.0, "{h} {lift}: {w}");
+        }
+        let [a, b, c] = [(&a.0, &a.1, a.2), (&b.0, &b.1, b.2), (&c.0, &c.1, c.2)];
+        for pair in [[a, b], [b, a]] {
+            assert_eq!(
+                straight_direction(&pair).unwrap(),
+                Straight::Undetermined,
+                "{h} {lift}"
+            );
+        }
+        let got = straight_direction(&[a, b, c]).unwrap();
+        let Straight::Along { direction, .. } = got else {
+            panic!("{h} {lift}: {got:?}");
+        };
+        assert!((direction[2] - 1.0).abs() < 1e-12, "{h} {lift}: {got:?}");
+    }
+    // a disc of radius 5, with one vertex: 5 of its 10 across, from points round its edge
+    let round = make_cylinder([0.0, 0.0, 0.0], 5.0, 20.0).unwrap();
+    let (_, order) = round.to_record().unwrap();
+    let cap = faces_facing(&round, &order, [0.0, 0.0, 1.0])[0];
+    let w = width(&(round, order, cap));
+    assert!(w > 4.9 && w <= 10.0, "{w}");
 }
 
 /// Flipped senses on #22066: the faces +x, +y and -x of a box, and the same with the first and
@@ -3025,7 +3223,7 @@ fn a_direction_on_the_edge_of_a_band_is_within_the_zone() {
         // square to a
         let (a, slope, along) = match run {
             FaceRun::Axis { axis, slope } => ([axis.x, axis.y, axis.z], slope, true),
-            FaceRun::Plane { normal, slope } => ([normal.x, normal.y, normal.z], slope, false),
+            FaceRun::Plane { normal, slope, .. } => ([normal.x, normal.y, normal.z], slope, false),
             FaceRun::Other => panic!("{run:?}"),
         };
         assert!(slope > 0.0, "{run:?}");
@@ -3822,6 +4020,387 @@ fn a_plane_holding_a_face_of_the_body_sections_it_in_that_face() {
         .is_empty());
 }
 
+/// The plane at height `z` across Z.
+fn level(z: f64) -> Plane {
+    Plane {
+        origin: Vec3::new(0.0, 0.0, z),
+        ..Plane::XY
+    }
+}
+
+/// #43825: `tolerance` says how far apart the section's curves may end and still be joined; it
+/// doesn't decide which side of a curve is material. A block's top whose sides are short beside it
+/// is still 3 x 2 = 6, a boss's foot on a plate still leaves 24 x 16 = 384, and a ball of radius 5
+/// cut `tolerance` below its top still has a circle of 5^2 - 4.999^2 = 0.009999 squared radius.
+#[test]
+fn a_section_keeps_its_area_at_a_coarse_tolerance_and_on_a_very_thin_strip() {
+    all_fixes();
+    let bossed = solidcore_ops::boolean::boolean(
+        make_box([0.0; 3], [24.0, 16.0, 6.0]).unwrap(),
+        make_cylinder([9.0, 7.0, 2.0], 3.0, 9.0).unwrap(),
+        BooleanOp::Union,
+    )
+    .unwrap()
+    .unwrap();
+    let cases = [
+        (
+            "a block's top",
+            make_box([0.0; 3], [3.0, 2.0, 1.0]).unwrap(),
+            1.0,
+            0.1,
+            6.0,
+        ),
+        ("a boss's foot", bossed, 6.0, 0.1, 384.0),
+        // each side of its top is nearer to another, or shorter, than 16 micrometers
+        (
+            "a very thin strip's top",
+            make_box([0.0; 3], [0.01, 2.0, 1.0]).unwrap(),
+            1.0,
+            1e-6,
+            0.02,
+        ),
+        (
+            "a ball near its top",
+            make_sphere([0.0; 3], 5.0).unwrap(),
+            4.999,
+            1e-3,
+            PI * 0.009_999,
+        ),
+    ];
+    for (name, body, z, tolerance, expected) in cases {
+        let cut = plane_section_regions(&body, &level(z), tolerance)
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let found = cut.iter().map(area).sum::<f64>();
+        assert!(
+            (found - expected).abs() < 1e-6 * expected,
+            "{name}: {found}"
+        );
+    }
+}
+
+/// #43825: a plane that holds one face of a body crosses the material beside that face too, so
+/// the section is all of the body's points on the plane. A plate 24 x 16 x 6 with one more shape
+/// joined to it or cut from it, sectioned at the height of the step: the plate's rectangle,
+/// 24 x 16 = 384, and what hangs over its edge.
+#[test]
+fn a_plane_holding_a_step_of_the_body_sections_the_material_beside_it_too() {
+    all_fixes();
+    let plate = || make_box([0.0; 3], [24.0, 16.0, 6.0]).unwrap();
+    let peg = |z: f64, h: f64| make_cylinder([9.0, 7.0, z], 3.0, h).unwrap();
+    let block = |at: [f64; 3], size: [f64; 3]| make_box(at, size).unwrap();
+    let cases = [
+        ("a round boss", peg(2.0, 9.0), BooleanOp::Union, 6.0, 384.0),
+        (
+            "a round pocket",
+            peg(4.0, 5.0),
+            BooleanOp::Subtract,
+            4.0,
+            384.0,
+        ),
+        (
+            "a box boss",
+            block([4.0, 4.0, 3.0], [6.0, 5.0, 7.0]),
+            BooleanOp::Union,
+            6.0,
+            384.0,
+        ),
+        (
+            "a box flush with a side of the plate",
+            block([8.0, 0.0, 3.0], [5.0, 7.0, 8.0]),
+            BooleanOp::Union,
+            6.0,
+            384.0,
+        ),
+        // 4 x 5 of it past the plate's end
+        (
+            "a box through the plate's end",
+            block([20.0, 4.0, 3.0], [8.0, 5.0, 7.0]),
+            BooleanOp::Union,
+            6.0,
+            404.0,
+        ),
+        // the plane holds the plate's top and the underside of the overhang
+        (
+            "a box standing over the plate's end",
+            block([20.0, 4.0, 6.0], [8.0, 5.0, 4.0]),
+            BooleanOp::Union,
+            6.0,
+            404.0,
+        ),
+    ];
+    for (name, tool, op, z, expected) in cases {
+        let body = solidcore_ops::boolean::boolean(plate(), tool, op)
+            .unwrap()
+            .unwrap();
+        let cut = plane_section_regions(&body, &level(z), 1e-6)
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let found = cut.iter().map(area).sum::<f64>();
+        assert!((found - expected).abs() < 1e-6, "{name}: {found}");
+    }
+}
+
+/// #43825: the same with a plate bounded by an ellipse of semi-axes 9 and 5 (area 45 pi), whose
+/// edge is no line or arc.
+#[test]
+fn a_plane_holding_a_step_of_an_elliptic_plate_sections_all_of_it() {
+    all_fixes();
+    let outline = Region2 {
+        outer: ellipse(Vec2::ZERO, 9.0, 5.0),
+        holes: vec![],
+    };
+    let plate = extrude_planar_regions(&Plane::XY, &[outline], 0.0, 4.0).unwrap();
+    let boss = make_cylinder([2.0, 0.5, 1.0], 2.5, 6.0).unwrap();
+    let body = solidcore_ops::boolean::boolean(plate, boss, BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let cut = plane_section_regions(&body, &level(4.0), 1e-6).unwrap();
+    let found = cut.iter().map(area).sum::<f64>();
+    assert!((found - 45.0 * PI).abs() < 1e-6, "{found}");
+}
+
+/// #43825: a plane that only touches a body, at a point or along a line, holds none of its area;
+/// where it touches the bottom of a groove, the material is on both sides and the groove takes
+/// nothing away (a block 28 x 28 is 784).
+#[test]
+fn a_plane_touching_a_body_adds_and_takes_no_area() {
+    all_fixes();
+    let side = Plane {
+        origin: Vec3::new(4.0, 0.0, 0.0),
+        ..Plane::YZ
+    };
+    let roof = Region2 {
+        outer: Loop2 {
+            segs: vec![
+                Seg2::Line {
+                    a: v(0.0, 0.0),
+                    b: v(10.0, 0.0),
+                },
+                Seg2::Line {
+                    a: v(10.0, 0.0),
+                    b: v(5.0, 4.0),
+                },
+                Seg2::Line {
+                    a: v(5.0, 4.0),
+                    b: v(0.0, 0.0),
+                },
+            ],
+        },
+        holes: vec![],
+    };
+    let across = Plane {
+        origin: Vec3::ZERO,
+        x: Vec3::X,
+        y: Vec3::Z,
+    };
+    let bodies = [
+        ("a ball", make_sphere([0.0; 3], 3.0).unwrap(), level(3.0)),
+        (
+            "a ring",
+            make_torus([0.0; 3], 8.0, 2.0).unwrap(),
+            level(2.0),
+        ),
+        (
+            "a cylinder's side",
+            make_cylinder([0.0; 3], 4.0, 9.0).unwrap(),
+            side,
+        ),
+        (
+            "a roof's ridge",
+            extrude_planar_regions(&across, &[roof], 0.0, 7.0).unwrap(),
+            level(4.0),
+        ),
+    ];
+    for (name, body, plane) in bodies {
+        let cut =
+            plane_section_regions(&body, &plane, 1e-6).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert!(cut.is_empty(), "{name}: {cut:?}");
+    }
+    let block = make_box([-14.0, -14.0, -6.0], [28.0, 28.0, 6.0]).unwrap();
+    let ring = make_torus([0.0; 3], 8.0, 2.0).unwrap();
+    let grooved = solidcore_ops::boolean::boolean(block, ring, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let cut = plane_section_regions(&grooved, &level(-2.0), 1e-6).unwrap();
+    let found = cut.iter().map(area).sum::<f64>();
+    assert!((found - 784.0).abs() < 1e-6, "{found}");
+}
+
+/// The plane through the Z axis that holds the direction `turn` degrees round from +X.
+fn through_z(turn: f64) -> Plane {
+    let (sin, cos) = turn.to_radians().sin_cos();
+    Plane {
+        origin: Vec3::ZERO,
+        x: Vec3::new(cos, sin, 0.0),
+        y: Vec3::Z,
+    }
+}
+
+/// #41999: a cone or a cylinder about Z of radii r and s, h tall, cut through its axis is a
+/// trapezium of area (r + s) h whichever way the plane is turned. In one direction the plane holds
+/// the seam, and with it the only corner of each end disc: the disc crosses the plane all the
+/// same, so it is neither its own section nor one of the faces on the plane.
+#[test]
+fn a_cone_cut_through_its_axis_is_measured_whichever_way_the_plane_is_turned() {
+    all_fixes();
+    for (r, s, h) in [
+        (10.0, 4.0, 20.0),
+        (10.0, 0.0, 20.0),
+        (4.0, 14.0, 20.0),
+        (0.01, 0.004, 0.02),
+        (1000.0, 400.0, 2000.0),
+        (10.0, 10.0, 20.0),
+    ] {
+        let body = if r == s {
+            make_cylinder([0.0; 3], r, h).unwrap()
+        } else {
+            make_cone([0.0; 3], r, s, h).unwrap()
+        };
+        let order = body.own_order();
+        let expected = (r + s) * h;
+        for step in 0..24 {
+            let turn = 15.0 * f64::from(step);
+            let plane = through_z(turn);
+            let cut = section_measure(&body, &plane, 1e-6)
+                .unwrap_or_else(|e| panic!("{r} {s} {h} at {turn}: {e:?}"));
+            assert_eq!((cut.len(), cut[0].holes), (1, 0), "{r} {s} {h} at {turn}");
+            let area = cut[0].area;
+            assert!(
+                (area - expected).abs() < 1e-9 * expected.max(1.0),
+                "{r} {s} {h} at {turn}: {area}"
+            );
+            assert!(planar_faces_on(&body, &order, &plane, 1e-6)
+                .unwrap()
+                .is_empty());
+        }
+    }
+}
+
+/// Half a cylinder, y >= 0 of radius 10 about Z, 20 tall. Its end faces are half discs whose two
+/// corners lie on y = 0, and they stand square to that plane: the section there is the flat side
+/// alone, 20 x 20 = 400, and it is the one face on the plane.
+#[test]
+fn a_half_cylinder_is_cut_along_its_flat_side_in_that_side() {
+    all_fixes();
+    let rod = make_cylinder([0.0; 3], 10.0, 20.0).unwrap();
+    let half = make_box([-20.0, 0.0, -5.0], [40.0, 20.0, 30.0]).unwrap();
+    let body = solidcore_ops::boolean::boolean(rod, half, BooleanOp::Intersect)
+        .unwrap()
+        .unwrap();
+    let plane = through_z(0.0);
+    let cut = section_measure(&body, &plane, 1e-6).unwrap();
+    assert_eq!((cut.len(), cut[0].holes), (1, 0));
+    assert!((cut[0].area - 400.0).abs() < 1e-9, "{cut:?}");
+    let order = body.own_order();
+    let on = planar_faces_on(&body, &order, &plane, 1e-6).unwrap();
+    assert_eq!(on.len(), 1);
+    assert!((on[0].regions.iter().map(area).sum::<f64>() - 400.0).abs() < 1e-9);
+}
+
+/// #34014: the section of a 60 x 40 x 25 block with a radius 8 hole along Z at (20, 15), by
+/// z = 10, is 2400 - 64π in area and 200 + 16π round, with one hole; its centroid is the block's
+/// less the hole's moment, ((2400·30 - 64π·20) / A, (2400·20 - 64π·15) / A, 10).
+#[test]
+fn a_section_of_a_drilled_block_is_measured_exactly() {
+    all_fixes();
+    let block = make_box([0.0; 3], [60.0, 40.0, 25.0]).unwrap();
+    let drill = make_cylinder([20.0, 15.0, -5.0], 8.0, 40.0).unwrap();
+    let body = solidcore_ops::boolean::boolean(block, drill, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let at = |z: f64| Plane {
+        origin: Vec3::new(0.0, 0.0, z),
+        ..Plane::XY
+    };
+    let cut = section_measure(&body, &at(10.0), 1e-6).unwrap();
+    assert_eq!((cut.len(), cut[0].holes), (1, 1));
+    let hole = 64.0 * PI;
+    let area = 2400.0 - hole;
+    assert!((cut[0].area - area).abs() < 1e-9 && cut[0].area_bound < 1e-9);
+    assert!((cut[0].perimeter - (200.0 + 16.0 * PI)).abs() < 1e-9 && cut[0].perimeter_bound < 1e-9);
+    let c = cut[0].centroid;
+    let (x, y) = (
+        (2400.0 * 30.0 - hole * 20.0) / area,
+        (2400.0 * 20.0 - hole * 15.0) / area,
+    );
+    assert!(cut[0].centroid_bound < 1e-6);
+    assert!((c.x - x).hypot(c.y - y) <= cut[0].centroid_bound + 1e-12);
+    assert_eq!(c.z, 10.0);
+    assert!(section_measure(&body, &at(30.0), 1e-6).unwrap().is_empty());
+    assert!(matches!(
+        section_measure(&body, &at(10.0), 0.0),
+        Err(Error::Argument)
+    ));
+}
+
+/// #6620: the section of a 60 x 40 x 25 block with a radius 8 hole along Z at (30, 20) by y = 20,
+/// through the hole's axis, is two regions of 22 x 25 = 550. Kept to x <= 10 it is one of 10 x 25 =
+/// 250, to z <= 12 as well 10 x 12 = 120; kept to z <= 12 alone two of 22 x 12 = 264. A half-space
+/// whose plane is the section's keeps it whole, one that hides the plane, y <= 15, nothing.
+#[test]
+fn a_section_is_kept_to_half_spaces() {
+    /// A point of its plane and the plane's normal.
+    type HalfSpace = (Vec3, Vec3);
+    all_fixes();
+    let block = make_box([0.0; 3], [60.0, 40.0, 25.0]).unwrap();
+    let drill = make_cylinder([30.0, 20.0, -5.0], 8.0, 40.0).unwrap();
+    let body = solidcore_ops::boolean::boolean(block, drill, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let plane = Plane {
+        origin: Vec3::new(0.0, 20.0, 0.0),
+        x: Vec3::X,
+        y: Vec3::Z,
+    };
+    let x10 = (Vec3::new(10.0, 0.0, 0.0), Vec3::X);
+    let z12 = (Vec3::new(0.0, 0.0, 12.0), Vec3::Z);
+    let y = |y: f64| (Vec3::new(0.0, y, 0.0), Vec3::Y);
+    let cases: [(&[HalfSpace], &[f64]); 6] = [
+        (&[], &[550.0, 550.0]),
+        (&[y(20.0)], &[550.0, 550.0]),
+        (&[y(15.0)], &[]),
+        (&[x10], &[250.0]),
+        (&[x10, z12], &[120.0]),
+        (&[z12], &[264.0, 264.0]),
+    ];
+    for (half_spaces, areas) in cases {
+        let cut = plane_section_regions_within(&body, &plane, half_spaces, 1e-6).unwrap();
+        assert_eq!(cut.len(), areas.len(), "{half_spaces:?}");
+        for (region, expected) in cut.iter().zip(areas) {
+            assert!((area(region) - expected).abs() < 1e-9, "{half_spaces:?}");
+        }
+    }
+    assert!(matches!(
+        plane_section_regions_within(&body, &plane, &[(Vec3::X, Vec3::ZERO)], 1e-6),
+        Err(Error::Argument)
+    ));
+}
+
+/// The cylinder of radius 5 about Z cut by the plane through (0, 0, 20) at 45 degrees is the
+/// ellipse of semi-axes 5√2 and 5: area 25√2 π, perimeter 4 · 5√2 · E(1/2) with the complete
+/// elliptic integral E(m = 1/2) = 1.350643881047675 (Abramowitz & Stegun, table 17.1), centroid
+/// on the axis.
+#[test]
+fn a_slanted_section_of_a_cylinder_is_measured_as_its_ellipse() {
+    all_fixes();
+    let body = make_cylinder([0.0; 3], 5.0, 40.0).unwrap();
+    let plane = Plane {
+        origin: Vec3::new(0.0, 0.0, 20.0),
+        x: Vec3::new(FRAC_1_SQRT_2, 0.0, FRAC_1_SQRT_2),
+        y: Vec3::new(0.0, 1.0, 0.0),
+    };
+    let cut = section_measure(&body, &plane, 1e-6).unwrap();
+    assert_eq!((cut.len(), cut[0].holes), (1, 0));
+    let root2 = 2.0_f64.sqrt();
+    assert!((cut[0].area - 25.0 * root2 * PI).abs() < 1e-6, "{cut:?}");
+    let round = 20.0 * root2 * 1.350_643_881_047_675;
+    assert!((cut[0].perimeter - round).abs() < 1e-6, "{cut:?}");
+    let c = cut[0].centroid;
+    assert!(
+        c.x.abs() < 1e-6 && c.y.abs() < 1e-6 && (c.z - 20.0).abs() < 1e-6,
+        "{c:?}"
+    );
+}
+
 /// #25109: a section curve given twice is kept once. The 10 mm cube with its vertical edge at
 /// x = 0, y = 0 rounded to radius 2 has the round's axis at (2, 2); the round meets the face
 /// y = 0 along the line x = 2, y = 0 (its tangent seam). On the plane x = 2 the round's circle
@@ -3946,6 +4525,171 @@ fn loop_distance_is_the_gap_between_loops_and_zero_where_they_touch() {
     assert_eq!(loop_distance(&square(0.0), &square(3.0), f64::NAN), None);
 }
 
+#[test]
+fn round_planar_offsets_match_parallel_body_area_and_erosion() {
+    use solidcore_ops::prism::offset_planar_regions;
+    all_fixes();
+    let source = rectangle(v(0.0, 0.0), v(1.0, 2.0));
+    let grown = offset_planar_regions(std::slice::from_ref(&source), 0.1).unwrap();
+    // Steiner's formula: A + perimeter*r + pi*r^2 = 2 + 6*0.1 + pi*0.01.
+    let measured: f64 = grown.iter().map(area).sum();
+    assert!(
+        (measured - (2.0 + 0.6 + PI * 0.01)).abs() < 1e-8,
+        "{measured}"
+    );
+    let shrunk = offset_planar_regions(std::slice::from_ref(&source), -0.1).unwrap();
+    // Inward parallel edges leave the 0.8 by 1.8 rectangle.
+    assert!((shrunk.iter().map(area).sum::<f64>() - 1.44).abs() < 1e-8);
+    assert!(offset_planar_regions(std::slice::from_ref(&source), -0.6)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        offset_planar_regions(std::slice::from_ref(&source), 0.0).unwrap(),
+        vec![source]
+    );
+}
+
+#[test]
+fn round_planar_path_buffer_keeps_arc_area_and_round_ends() {
+    use solidcore_ops::prism::buffer_planar_path;
+    all_fixes();
+    let line = [Seg2::Line {
+        a: v(0.0, 0.0),
+        b: v(2.0, 0.0),
+    }];
+    let capsule = buffer_planar_path(&line, 0.1).unwrap();
+    // A 2 by 0.2 strip, with two half-discs of radius 0.1.
+    assert!((capsule.iter().map(area).sum::<f64>() - (0.4 + PI * 0.01)).abs() < 1e-8);
+    let arc = [Seg2::Arc {
+        center: v(0.0, 0.0),
+        radius: 2.0,
+        start: 0.0,
+        sweep: PI,
+    }];
+    let bent = buffer_planar_path(&arc, 0.1).unwrap();
+    // A semicircular band: pi*(2.1^2-1.9^2)/2, plus one complete end disc.
+    assert!((bent.iter().map(area).sum::<f64>() - (0.4 * PI + PI * 0.01)).abs() < 1e-8);
+    let circle = [Seg2::Arc {
+        center: v(0.0, 0.0),
+        radius: 2.0,
+        start: 0.0,
+        sweep: TAU,
+    }];
+    let ring = buffer_planar_path(&circle, 0.1).unwrap();
+    assert!((ring.iter().map(area).sum::<f64>() - 0.8 * PI).abs() < 1e-8);
+    assert!(buffer_planar_path(&line, f64::NAN).is_err());
+    assert!(buffer_planar_path(&line, -0.1).is_err());
+}
+
+#[test]
+fn inward_round_offset_normalizes_overlap_and_expands_holes() {
+    use solidcore_ops::prism::offset_planar_regions;
+    all_fixes();
+    let ring = Region2 {
+        outer: Loop2::circle(v(0.0, 0.0), 3.0),
+        holes: vec![Loop2 {
+            segs: vec![Seg2::Arc {
+                center: v(0.0, 0.0),
+                radius: 1.0,
+                start: 0.0,
+                sweep: -TAU,
+            }],
+        }],
+    };
+    let eroded = offset_planar_regions(&[ring], -0.2).unwrap();
+    // The outer radius becomes 2.8, and the hole radius becomes 1.2.
+    assert!(
+        (eroded.iter().map(area).sum::<f64>() - PI * (2.8_f64.powi(2) - 1.2_f64.powi(2))).abs()
+            < 1e-8
+    );
+    let joined = [
+        rectangle(v(0.0, 0.0), v(2.0, 2.0)),
+        rectangle(v(1.0, 0.0), v(3.0, 2.0)),
+    ];
+    let eroded = offset_planar_regions(&joined, -0.1).unwrap();
+    // Normalize the union first: it is one 3 by 2 rectangle, so erosion leaves 2.8 by 1.8.
+    assert!((eroded.iter().map(area).sum::<f64>() - 2.8 * 1.8).abs() < 1e-8);
+}
+
+#[test]
+fn display_circle_facets_preserve_the_requested_angular_count() {
+    all_fixes();
+    let circle = Loop2::circle(v(0.0, 0.0), 2.0);
+    let faceted = cad_geom::buffer::faceted_loop(&circle, 64).unwrap();
+    assert_eq!(faceted.segs.len(), 64);
+    // Area of the regular 64-gon inscribed in a radius-2 circle: n*r^2*sin(tau/n)/2.
+    let expected = 128.0 * (TAU / 64.0).sin();
+    assert!((loop_area(&faceted) - expected).abs() < 1e-9);
+    assert!(cad_geom::buffer::faceted_loop(&circle, 0).is_err());
+    assert!(cad_geom::buffer::faceted_loop(&circle, 4097).is_err());
+}
+
+#[test]
+fn rounded_rectangle_profiles_keep_exact_corner_and_stadium_areas() {
+    all_fixes();
+    let rounded = cad_geom::buffer::rounded_rectangle(2.0, 3.0, 0.4).unwrap();
+    // Remove four r*r corner squares, replace them with one radius-r circle.
+    assert!((loop_area(&rounded) - (6.0 - (4.0 - PI) * 0.16)).abs() < 1e-9);
+    let oval = cad_geom::buffer::rounded_rectangle(1.0, 2.0, 0.5).unwrap();
+    // The central 1 by 1 strip and two half-discs of radius 0.5.
+    assert!((loop_area(&oval) - (1.0 + PI * 0.25)).abs() < 1e-9);
+    let circle = cad_geom::buffer::rounded_rectangle(1.0, 1.0, 0.5).unwrap();
+    assert!((loop_area(&circle) - PI * 0.25).abs() < 1e-9);
+    assert_eq!(circle.segs.len(), 1);
+    assert!(cad_geom::buffer::rounded_rectangle(1.0, 2.0, 0.6).is_err());
+}
+
+#[test]
+fn grouped_planar_openings_union_only_the_overlapping_row() {
+    all_fixes();
+    let base = rectangle(v(0.0, 0.0), v(10.0, 10.0));
+    let openings = [
+        rectangle(v(1.0, 1.0), v(3.0, 3.0)),
+        rectangle(v(2.0, 1.0), v(4.0, 3.0)),
+        rectangle(v(3.0, 1.0), v(5.0, 3.0)),
+    ];
+    let (result, skipped) =
+        solidcore_ops::prism::subtract_planar_openings(&[base], &openings).unwrap();
+    assert_eq!(skipped, 0);
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0].holes.len(), 1);
+    // Three overlapping 2 by 2 squares make one 4 by 2 opening.
+    assert!((area(&result[0]) - 92.0).abs() < 1e-8);
+}
+
+/// Running out of fuel stops the grouped openings. It is not a refused group, which would be
+/// left closed and counted in `skipped`.
+#[test]
+fn grouped_planar_openings_stop_when_fuel_runs_out() {
+    use solidcore_ops::fuel::{self, Fuel};
+    all_fixes();
+    let base = rectangle(v(0.0, 0.0), v(10.0, 10.0));
+    // The two overlap and reach past the board's left edge, so the group needs a union and a
+    // subtraction.
+    let openings = [
+        rectangle(v(-1.0, 1.0), v(3.0, 3.0)),
+        rectangle(v(2.0, 1.0), v(4.0, 3.0)),
+    ];
+    let cut =
+        || solidcore_ops::prism::subtract_planar_openings(std::slice::from_ref(&base), &openings);
+    let mut stopped = 0;
+    // Double each call's limit until the work fits: every shorter limit must stop.
+    for power in 0..40 {
+        match fuel::within(Fuel::Limit(1 << power), cut) {
+            Err(Error::OutOfFuel { .. }) => stopped += 1,
+            Ok((result, skipped)) => {
+                assert_eq!(skipped, 0, "a stopped group was counted as refused");
+                // The openings remove 4 by 2 from the 10 by 10 board.
+                assert!((result.iter().map(area).sum::<f64>() - 92.0).abs() < 1e-8);
+                assert!(stopped > 0, "the smallest limit never ran out");
+                return;
+            }
+            Err(other) => panic!("limit 2^{power}: {other:?}"),
+        }
+    }
+    panic!("the cut never fit its fuel");
+}
+
 /// tangency-labs/solidcore#3751: a planar union whose second operand contains a gently curving
 /// polyline (as a skewed sheet-metal bend zone's side does) runs `boolean_2d` cleanup before
 /// copying that face into the primary operand. When `Line::join_with` merges `(-2e-5, 3) -> (0, 2)`
@@ -4022,4 +4766,223 @@ fn a_planar_union_keeps_a_gently_curved_polylines_vertices_exact() {
         area(&out[0])
     );
     assert!((area(&out[1]) - 40.0).abs() < 1e-9, "got {}", area(&out[1]));
+}
+
+/// #31849: a sheet metal cut's outline is a curve through points of the hole's rim, up to 1e-4 mm
+/// off the exact rim between them. The region inside the exact arc less the region inside that
+/// curve is a few slivers. The stitch at the end of the planar boolean glues the two sides of the
+/// narrowest one, which left a face with no loops, and reading the result failed with
+/// "solidcore failed (status 1001)". Nothing is left of that sliver now, and what the cut takes
+/// and what it leaves add up to the region.
+#[test]
+fn a_sliver_narrower_than_the_tolerance_leaves_no_face_behind() {
+    // the rim from (60.19, -45.14) to (58.94, -44.5), and the curve through points of it
+    let rim = Seg2::Conic {
+        a: v(60.18776580827, -45.13689158161),
+        apex: v(59.732772694087, -44.5),
+        b: v(58.942038115749, -44.5),
+        w: 0.887526228418,
+    };
+    let through = [
+        [
+            (60.18776580827, -45.13689158161),
+            (60.145844388312, -45.078263261067),
+            (60.100236906532, -45.023184693883),
+            (60.050570307945, -44.971306387697),
+        ],
+        [
+            (60.050570307945, -44.971306387697),
+            (60.000903709359, -44.919428081512),
+            (59.947177993965, -44.870750036324),
+            (59.890512326722, -44.826320729216),
+        ],
+        [
+            (59.890512326722, -44.826320729216),
+            (59.833846659479, -44.781891422108),
+            (59.774241040388, -44.741710853078),
+            (59.712625268954, -44.70612951277),
+        ],
+        [
+            (59.712625268954, -44.70612951277),
+            (59.651009497521, -44.670548172461),
+            (59.587383573745, -44.639566060874),
+            (59.522837785445, -44.613333697237),
+        ],
+        [
+            (59.522837785445, -44.613333697237),
+            (59.458291997145, -44.5871013336),
+            (59.39282634432, -44.565618717913),
+            (59.32735384262, -44.548790623332),
+        ],
+        [
+            (59.32735384262, -44.548790623332),
+            (59.261881340919, -44.531962528751),
+            (59.196401990344, -44.519788955276),
+            (59.132056011367, -44.51171845654),
+        ],
+        [
+            (59.132056011367, -44.51171845654),
+            (59.06771003239, -44.503647957803),
+            (59.004497425012, -44.499680533804),
+            (58.94203811574, -44.5),
+        ],
+    ];
+    let (from, to) = (
+        v(60.18776580827, -45.13689158161),
+        v(58.942038115749, -44.5),
+    );
+    let closed = |segs: Vec<Seg2>, inner: Vec2| Region2 {
+        outer: Loop2 {
+            segs: segs
+                .into_iter()
+                .chain([
+                    Seg2::Line { a: to, b: inner },
+                    Seg2::Line { a: inner, b: from },
+                ])
+                .collect(),
+        },
+        holes: vec![],
+    };
+    let exact = closed(vec![rim], v(59.3, -45.5));
+    let curve = through.map(|[p0, p1, p2, p3]| Seg2::Cubic {
+        p0: v(p0.0, p0.1),
+        p1: v(p1.0, p1.1),
+        p2: v(p2.0, p2.1),
+        p3: v(p3.0, p3.1),
+    });
+    let outline = closed(curve.to_vec(), v(59.0, -46.5));
+    let of = |op| -> f64 {
+        planar_regions_boolean(
+            std::slice::from_ref(&exact),
+            std::slice::from_ref(&outline),
+            op,
+            1.187e-5,
+        )
+        .unwrap()
+        .iter()
+        .map(area)
+        .sum()
+    };
+    let (left, taken) = (of(BooleanOp::Subtract), of(BooleanOp::Intersect));
+    // the slivers: the curve is at most 2e-4 mm off the 1.4 mm rim
+    assert!((0.0..3e-4).contains(&left), "{left}");
+    // what the stitch glues is narrower than the tolerance along at most the rim's length
+    assert!(
+        (left + taken - area(&exact)).abs() < 1.5 * 1.187e-5,
+        "{left} + {taken}"
+    );
+}
+
+/// Two arcs that meet in a corner and, at the other, a step apart. The step can stay open, and the
+/// 2D boolean then loses the whole panel or keeps it whole: such a result is refused, never
+/// returned. The step of 5e-5 is cut right and must stay so. Each circle of radius 5 stands 4 off the chord, which is 6 long.
+#[test]
+fn a_planar_boolean_that_loses_a_face_is_refused() {
+    let panel = rectangle(v(0.0, 0.0), v(100.0, 40.0));
+    let whole = 4000.0;
+    let half = det::atan2(3.0, 4.0);
+    let lens = 25.0 * (2.0 * half - 0.96);
+    for d in [2e-7, 3e-6, 9e-6, 5e-5, 1e-3] {
+        let arc = |x: f64, start: f64| Seg2::Arc {
+            center: v(x, 20.0),
+            radius: 5.0,
+            start,
+            sweep: 2.0 * half,
+        };
+        let hole = Region2 {
+            outer: Loop2 {
+                segs: vec![
+                    arc(46.0, -half),
+                    Seg2::Line {
+                        a: v(50.0, 23.0),
+                        b: v(50.0 + d, 23.0),
+                    },
+                    arc(54.0 + d, PI - half),
+                    Seg2::Line {
+                        a: v(50.0 + d, 17.0),
+                        b: v(50.0, 17.0),
+                    },
+                ],
+            },
+            holes: vec![],
+        };
+        for (op, exact) in [
+            (BooleanOp::Subtract, whole - lens),
+            (BooleanOp::Intersect, lens),
+            (BooleanOp::Union, whole),
+        ] {
+            match planar_regions_boolean(
+                std::slice::from_ref(&panel),
+                std::slice::from_ref(&hole),
+                op,
+                1e-7,
+            ) {
+                Ok(made) => {
+                    let made = made.iter().map(area).sum::<f64>();
+                    assert!(
+                        (made - exact).abs() < 10.0 * d,
+                        "{op:?} step {d}: {made} vs {exact}"
+                    );
+                }
+                Err(e) => assert!(d != 5e-5, "{op:?} step {d}: {e:?}"),
+            }
+        }
+    }
+}
+
+/// #31849: an outline with a step shorter than the tolerance bodies are built to (1e-5 mm) comes
+/// out of the region round it, however long the step is and whatever stands on either side of it.
+/// The step had no edge in the outline's face, so the outline cut into the region came apart at
+/// it: the region was lost whole, or kept whole. The outline is a 3 x 2 rectangle (6 mm^2) whose
+/// right side is stepped by `d`, once from line to line and once between two cubics that run
+/// along the same lines, so both take 6 mm^2 but for under 3 `d`, and the panel is 100 x 4.7.
+#[test]
+fn a_step_shorter_than_the_tolerance_does_not_open_an_outline() {
+    let panel = rectangle(v(0.0, 0.0), v(100.0, 4.7));
+    let whole = 470.0;
+    let straight = |a: Vec2, b: Vec2| Seg2::Cubic {
+        p0: a,
+        p1: v(a.x + (b.x - a.x) / 3.0, a.y + (b.y - a.y) / 3.0),
+        p2: v(b.x + (a.x - b.x) / 3.0, b.y + (a.y - b.y) / 3.0),
+        p3: b,
+    };
+    let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+    for d in [2e-7, 8.7e-7, 3e-6, 9e-6, 2.1e-5, 5e-5] {
+        for curved in [false, true] {
+            let side = |a, b| if curved { straight(a, b) } else { line(a, b) };
+            let hole = Region2 {
+                outer: Loop2 {
+                    segs: vec![
+                        line(v(50.0, 1.0), v(53.0, 1.0)),
+                        side(v(53.0, 1.0), v(53.0, 2.0)),
+                        line(v(53.0, 2.0), v(53.0 + d, 2.0)),
+                        side(v(53.0 + d, 2.0), v(53.0 + d, 3.0)),
+                        line(v(53.0 + d, 3.0), v(50.0, 3.0)),
+                        line(v(50.0, 3.0), v(50.0, 1.0)),
+                    ],
+                },
+                holes: vec![],
+            };
+            for (op, exact) in [
+                (BooleanOp::Subtract, whole - 6.0),
+                (BooleanOp::Intersect, 6.0),
+                (BooleanOp::Union, whole),
+            ] {
+                let made = planar_regions_boolean(
+                    std::slice::from_ref(&panel),
+                    std::slice::from_ref(&hole),
+                    op,
+                    1e-7,
+                )
+                .unwrap_or_else(|e| panic!("{op:?} step {d}, curved {curved}: {e:?}"))
+                .iter()
+                .map(area)
+                .sum::<f64>();
+                assert!(
+                    (made - exact).abs() < 3.0 * d,
+                    "{op:?} step {d}, curved {curved}: {made} vs {exact}"
+                );
+            }
+        }
+    }
 }
