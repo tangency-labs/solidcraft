@@ -1251,8 +1251,11 @@ fn a_design_s_weld_standard_starts_the_panel_over_the_preference() {
 fn the_symbol_window_chooses_the_design_s_weld_limits() {
     use solidcraft_engine::doc::weld_acceptance::Acceptance;
     let mut h = crate::scenario::Harness::new();
-    let id = tee_weld(&mut h.app, 0);
-    h.app.run("weld.edit", json!({"ids": [id], "set": {"size": {"z": 6}, "size_by_leg": true}})).unwrap();
+    let mut d = Dialog::for_command(&h.app, "weld.create").unwrap();
+    d.inputs[0].items = tee(&mut h.app, 0);
+    let mut weld = request(&d).unwrap();
+    (weld["size"], weld["size_by_leg"], weld["symbol"]) = (json!({"z": 6}), json!(true), Value::Null);
+    let id = h.app.run("weld.create", weld).unwrap()["id"].as_u64().unwrap();
     // the web hangs 1.5 mm over the base: past ISO 5817 level C for these legs, within AWS D1.1
     let web = h.app.session.doc.features[1].id;
     h.app.run("timeline.edit", json!({"feature": web.to_string(), "set": {"corner": [-4, -20, 1.5]}})).unwrap();
