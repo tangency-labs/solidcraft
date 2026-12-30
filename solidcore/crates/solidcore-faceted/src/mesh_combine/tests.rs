@@ -260,6 +260,50 @@ fn a_mesh_through_itself_holds_what_its_parts_hold() {
     near(volumes(&shifted, &twice), [1236.5, 806.5, 193.5]);
 }
 
+/// Two shells in one mesh.
+fn both(mut a: Solid, b: Solid) -> Solid {
+    let first = a.0.len() as u32;
+    a.1.extend(b.1.iter().map(|t| t.map(|i| i + first)));
+    a.0.extend(b.0);
+    a
+}
+
+/// A shell within another the same way round adds nothing to what the mesh holds, whether or not
+/// the other mesh comes near it: 20 x 20 x 20 less 10 x 10 x 10. One turned inward is a hollow.
+#[test]
+fn a_shell_within_a_shell_counts_once() {
+    let block = cuboid([0.0; 3], [20.0; 3]);
+    let nested = both(cuboid([5.0; 3], [10.0; 3]), cuboid([7.0; 3], [2.0; 3]));
+    near(volumes(&block, &nested), [8000.0, 7000.0, 1000.0]);
+    let far = both(cuboid([50.0; 3], [10.0; 3]), cuboid([52.0; 3], [2.0; 3]));
+    near(volumes(&block, &far), [9000.0, 8000.0, 0.0]);
+    let crossed = both(cuboid([5.0; 3], [4.0; 3]), cuboid([7.0; 3], [4.0; 3]));
+    near(volumes(&block, &crossed), [8000.0, 7880.0, 120.0]);
+    let (positions, mut inner) = cuboid([7.0; 3], [2.0; 3]);
+    for t in &mut inner {
+        t.swap(1, 2);
+    }
+    let hollow = both(cuboid([5.0; 3], [10.0; 3]), (positions, inner));
+    near(volumes(&block, &hollow), [8000.0, 7008.0, 992.0]);
+}
+
+/// Each triangle of the result names the given one it came from, also after one that is skipped.
+#[test]
+fn sources_are_the_given_triangles() {
+    let (positions, triangles) = cuboid([0.0; 3], [10.0; 3]);
+    let with_point = [&[[0, 0, 0]][..], &triangles].concat();
+    let far = cuboid([50.0; 3], [1.0; 3]);
+    let cut = made(&(positions, with_point), &far, Operation::Cut).unwrap();
+    let mut sources: Vec<_> = cut.sources.iter().map(|s| format!("{s:?}")).collect();
+    sources.sort();
+    sources.dedup();
+    assert_eq!(sources.len(), 12);
+    assert!(
+        !sources.contains(&format!("{:?}", (false, 0u32))),
+        "{sources:?}"
+    );
+}
+
 #[test]
 fn what_cannot_be_combined_is_said() {
     let a = cuboid([0.0; 3], [10.0; 3]);

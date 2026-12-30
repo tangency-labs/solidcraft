@@ -26,6 +26,10 @@ pub fn combine(
         operation,
         &mut crate::cancel::is_cancelled,
     )?;
+    // Stopped while the result was written: no result.
+    if crate::cancel::is_cancelled() {
+        return Err(CombineError::Cancelled);
+    }
     let positions = made.positions.into_iter().map(Vec3::from).collect();
     Ok((positions, made.triangles, made.touching))
 }

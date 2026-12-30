@@ -3938,6 +3938,94 @@ fn mesh_tools_are_combined_where_they_are_shown() {
     assert!((mesh_volume(&s, "A") - 992.).abs() < 1e-9);
 }
 
+/// A tool in a part placed twice is combined where it is picked or not at all: the copy, 40 mm away,
+/// is not swapped for the first placement, and neither placement loses the body. A part whose body a
+/// Combine Meshes used up can be placed again and the cut stays. An inserted mesh is in a part of its own within the
+/// active one: either of the two is placed again.
+#[test]
+fn a_mesh_tool_of_a_part_placed_twice_is_not_taken_from_the_wrong_place() {
+    let mut from = mesh_blocks(&[("B", [5., 2., 2.], [15., 12., 12.])]);
+    let path = std::env::temp_dir().join(format!("solidcraft-mesh-combine-part-{}.stl", std::process::id()));
+    run(&mut from, "file.save_mesh", json!({"path": path}));
+    for outer in [false, true] {
+        let mut s = mesh_blocks(&[("A", [0.; 3], [10.; 3])]);
+        run(&mut s, "component.create", json!({"name": "Part"}));
+        run(&mut s, "file.insert_mesh", json!({"path": path}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let tool = body_names(&s).into_iter().find(|n| n != "A").unwrap();
+        let part = {
+            let state = s.model.state();
+            let own = s.doc.model_body_component(state.body(&tool).unwrap());
+            let own = s.doc.components.iter().find(|c| c.id == own).unwrap().name.clone();
+            assert_ne!(own, "Part");
+            if outer { "Part".to_string() } else { own }
+        };
+        run(&mut s, "occurrence.copy", json!({"component": part, "translate": [40, 0, 0]}));
+        let copy = s.body_frames().iter().find(|(world, own, _)| *own == tool && *world != tool).unwrap().0.clone();
+        let before = s.doc.to_json();
+        for (name, keep, why) in [(&copy, true, "further placement"), (&copy, false, "further placement"), (&tool, false, "placed more than once")] {
+            let error =
+                s.execute("mesh.combine", &json!({"target": "A", "tools": [name], "operation": "cut", "keep_tools": keep})).unwrap_err().to_string();
+            assert!(error.contains(why), "{name}: {error}");
+            assert_eq!(s.doc.to_json(), before);
+        }
+        run(&mut s, "mesh.combine", json!({"target": "A", "tools": [tool], "operation": "cut", "keep_tools": true}));
+        assert!((mesh_volume(&s, "A") - 680.).abs() < 1e-6);
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "mesh.combine", json!({"target": "A", "tools": [tool], "operation": "cut"}));
+        run(&mut s, "occurrence.copy", json!({"component": part, "translate": [40, 0, 0]}));
+        assert_no_errors(&s);
+        assert!((mesh_volume(&s, "A") - 680.).abs() < 1e-6);
+    }
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// Every tool is checked, also after one that already took all of the target: an open mesh is refused
+/// in any order.
+#[test]
+fn an_open_mesh_is_refused_after_a_tool_that_leaves_nothing() {
+    let mut s = mesh_blocks(&[("A", [0.; 3], [10.; 3]), ("Big", [-1.; 3], [11.; 3]), ("Open", [50.; 3], [60.; 3])]);
+    let FeatureKind::MeshImport { meshes, .. } = &mut s.doc_mut().features[2].kind else { panic!("an import") };
+    let mut open = meshes[0].triangles.to_vec();
+    open.truncate(open.len() - 3);
+    meshes[0].triangles = open.into();
+    s.refresh();
+    let before = s.doc.to_json();
+    for tools in [["Big", "Open"], ["Open", "Big"]] {
+        let error = s.execute("mesh.combine", &json!({"target": "A", "tools": tools, "operation": "cut"})).unwrap_err().to_string();
+        assert!(error.contains("`Open` has an open edge at"), "{tools:?}: {error}");
+        assert_eq!(s.doc.to_json(), before);
+    }
+}
+
+/// While an earlier sketch is edited, a mesh that a later Combine Meshes uses up is out of the view,
+/// and one it keeps is not, as with the solid Combine.
+#[test]
+fn a_mesh_used_up_later_is_hidden_while_an_earlier_sketch_is_edited() {
+    for keep in [false, true] {
+        let mut s = mesh_blocks(&[("A", [0.; 3], [10.; 3]), ("B", [5., 2., 2.], [15., 12., 12.])]);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": "30 mm", "name": "Edited"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [5, 5]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "mesh.combine", json!({"target": "A", "tools": ["B"], "operation": "cut", "keep_tools": keep}));
+        run(&mut s, "timeline.roll_to", json!({"feature": "Edited"}));
+        run(&mut s, "sketch.edit", json!({"sketch": "Edited"}));
+        assert_eq!(s.body_removed_later("B"), !keep);
+        assert_eq!(s.body_visible("B"), keep);
+    }
+}
+
+/// A shown mesh joined into a hidden one stays in view, as with the solid Combine.
+#[test]
+fn a_mesh_joined_into_a_hidden_one_is_shown() {
+    let mut s = mesh_blocks(&[("A", [0.; 3], [10.; 3]), ("B", [5., 2., 2.], [15., 12., 12.])]);
+    s.visibility.hidden_bodies.push("A".into());
+    assert!(!s.body_visible("A"));
+    run(&mut s, "mesh.combine", json!({"target": "A", "tools": ["B"]}));
+    assert!(s.body_visible("A"));
+}
+
 /// Side by side the wall between them goes; along an edge they stay two lumps of one body, which
 /// combines again.
 #[test]

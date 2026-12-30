@@ -528,7 +528,8 @@ Walls lying on each other are allowed: two blocks side by side join without a wa
 result has flat shading. A mesh that passes through itself is taken as all that it encloses. A mesh with
 open edges or with more than 200,000 triangles is refused. Scripts call `mesh.combine` with `target`, `tools`,
 `operation` (`join`, `cut` or `intersect`) and an optional `keep_tools`; the reply gives the `body`, its
-`triangles` and `volume_mm3`.
+`triangles` and `volume_mm3`. A cut that leaves nothing succeeds without these three, as there is no body left. Of a part that
+is placed more than once, only the first placement can be picked.
 
 The **Mesh** section also contains **Convert Mesh**, **Insert Mesh**, and **Save As Mesh**.
 Tools such as Extrude or Hole need a solid and refuse a mesh body. Their message has a **Convert Mesh**

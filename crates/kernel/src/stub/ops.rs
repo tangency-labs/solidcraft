@@ -1146,6 +1146,9 @@ pub fn reduce_mesh(_body: &Body, _target: usize) -> Result<(Body, usize)> {
     refused("reduce mesh")
 }
 
+/// The most triangles a mesh can have for [`combine_meshes`].
+pub const MOST_COMBINED_TRIANGLES: usize = 0;
+
 /// Two closed mesh bodies made one; `None` where nothing is left.
 ///
 /// # Errors

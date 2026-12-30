@@ -466,8 +466,7 @@ impl Mesh {
 /// as a whole is turned round first. `cancel` is asked now and then whether to stop.
 ///
 /// A mesh may touch or pass through itself: it holds the space its surface goes round more often
-/// outward than inward. Two meshes that each keep clear of themselves where they meet need less
-/// work, so that is tried first, and [`arrange`] does the rest.
+/// outward than inward. Two meshes that are each [`plain`] need less work; [`arrange`] does the rest.
 pub fn combine(
     first: (&[P], &[Tri]),
     second: (&[P], &[Tri]),
@@ -475,7 +474,7 @@ pub fn combine(
     cancel: &mut dyn FnMut() -> bool,
 ) -> Result<Combined> {
     match clear(first, second, operation, cancel) {
-        Err(CombineError::Internal) => arrange::arrange(
+        Ok(None) | Err(CombineError::Internal) => arrange::arrange(
             &[first, second],
             &|turns| {
                 let (a, b) = (turns.first() > Some(&0), turns.get(1) > Some(&0));
@@ -487,18 +486,115 @@ pub fn combine(
             },
             cancel,
         ),
-        done => done,
+        Ok(Some(done)) => Ok(done),
+        Err(e) => Err(e),
     }
 }
 
-/// [`combine`] for two meshes that do not touch or pass through themselves where they meet;
-/// `Internal` where one does.
+/// Whether `mesh` parts space into an outside it goes round 0 times and an inside it goes round
+/// once: it does not pass through itself, and no shell of it lies the same way round in another.
+fn plain(
+    mesh: &Mesh,
+    tree: Option<&Bvh>,
+    points: &mut Points,
+    cancel: &mut dyn FnMut() -> bool,
+) -> Result<bool> {
+    let pairs = {
+        let points = &*points;
+        let also = |i: u32, s: Tri, j: u32, t: Tri| -> Result<bool> {
+            let (_, axis, _) = mesh.triangle(i)?;
+            Ok(i < j
+                && !arrange::neighbours(points, s, t, axis)?
+                && !round_a_corner(points, s, t, axis)?)
+        };
+        apart(mesh, tree, (mesh, points), cancel, &also)?
+    };
+    for (i, j) in pairs {
+        let ((s, axis_s, _), (t, axis_t, _)) = (mesh.triangle(i)?, mesh.triangle(j)?);
+        let Some(met) = meet(points, (s, axis_s), (t, axis_t))? else {
+            continue;
+        };
+        // Triangles round one corner have only that in common.
+        if met.at.len() > 1 || !met.at.iter().all(|m| s.contains(&m.0) && t.contains(&m.0)) {
+            return Ok(false);
+        }
+    }
+    let whole: Vec<(Tri, u32)> = mesh.triangles.iter().copied().zip(0u32..).collect();
+    let mut group = groups(&whole, &[], |n| n == 2);
+    for (n, &(t, i)) in whole.iter().enumerate() {
+        if root(&mut group, n) != n {
+            continue;
+        }
+        stop(cancel)?;
+        let [p, q, r] = t;
+        let middle = Point::middle([&points.exact(p)?, &points.exact(q)?, &points.exact(r)?]);
+        let (mut turns, mut lost) = (0, false);
+        ray(mesh, tree, points, &middle, cancel, &mut |j, facing| {
+            if j != i {
+                turns += facing;
+                lost |= facing == 0;
+            }
+        })?;
+        // The ray starts outside the shell where the triangle faces that way, else inside.
+        let starts = i32::from(shows(t, points)? < 0);
+        if lost || turns != starts {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether `s`, seen along `axis`, and `t` have one corner in common and are plainly apart but for
+/// it: one is on one side of the other's plane, or, in one plane, of a line of the other through
+/// the corner. False also where that does not tell.
+fn round_a_corner(points: &Points, s: Tri, t: Tri, axis: usize) -> Result<bool> {
+    // The two corners after `c`, in order.
+    let after = |[x, y, z]: Tri, c: u32| match c {
+        _ if c == x => [y, z],
+        _ if c == y => [z, x],
+        _ => [x, y],
+    };
+    let mut shared = s.into_iter().filter(|x| t.contains(x));
+    let (Some(c), None) = (shared.next(), shared.next()) else {
+        return Ok(false);
+    };
+    let ([a, b], [p, q]) = (after(s, c), after(t, c));
+    let of_t = [points.side(s, p)?, points.side(s, q)?];
+    if of_t != [0; 2] {
+        return Ok(of_t == [1; 2]
+            || of_t == [-1; 2]
+            || points.side(t, a)? * points.side(t, b)? > 0);
+    }
+    for ([a, b], [p, q]) in [([a, b], [p, q]), ([p, q], [a, b])] {
+        for (on, off) in [(a, b), (b, a)] {
+            let own = points.turn(c, on, off, axis)?;
+            if points.turn(c, on, p, axis)? * own < 0 && points.turn(c, on, q, axis)? * own < 0 {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// The way `t` faces as a ray that starts a hair along x, then y, then z of it sees: 1 where the
+/// ray starts on the side its normal points to.
+fn shows([a, b, c]: Tri, points: &Points) -> Result<i8> {
+    for axis in 0..3 {
+        let faces = points.turn(a, b, c, axis)?;
+        if faces != 0 {
+            return Ok(faces);
+        }
+    }
+    Ok(0)
+}
+
+/// [`combine`] for two meshes that are each [`plain`]; `None` where one is not.
 fn clear(
     first: (&[P], &[Tri]),
     second: (&[P], &[Tri]),
     operation: Operation,
     cancel: &mut dyn FnMut() -> bool,
-) -> Result<Combined> {
+) -> Result<Option<Combined>> {
     let mut points = Points::default();
     let mut numbers = HashMap::new();
     let mut a = read(first, false, &mut points, &mut numbers)?;
@@ -519,6 +615,11 @@ fn clear(
         tree(mesh, &points, cancel)
     })?;
     let (tree_b, tree_a) = (trees.pop().flatten(), trees.pop().flatten());
+    for (mesh, tree) in [(&a, &tree_a), (&b, &tree_b)] {
+        if !plain(mesh, tree.as_ref(), &mut points, cancel)? {
+            return Ok(None);
+        }
+    }
     for (i, j) in apart(&a, tree_b.as_ref(), (&b, &points), cancel, &|_, _, _, _| {
         Ok(true)
     })? {
@@ -540,6 +641,11 @@ fn clear(
         sort(mesh, pieces, &lines, other, &points, cancel)
     })?;
     let (sides_b, sides_a) = (sides.pop(), sides.pop());
+    // The caller's triangle that the triangle `i` came from.
+    let source = |mesh: &Mesh, i: u32| {
+        let source = mesh.sources.get(i as usize).copied();
+        source.ok_or(CombineError::Internal)
+    };
     let mut kept = Vec::new();
     for (&(t, i), side) in pieces_a.iter().zip(sides_a.into_iter().flatten()) {
         let keep = match operation {
@@ -548,19 +654,21 @@ fn clear(
             Operation::Intersect => matches!(side, Side::Within | Side::With),
         };
         if keep {
-            kept.push((t, (false, i)));
+            kept.push((t, (false, source(&a, i)?)));
         }
     }
     for (&([p, q, r], i), side) in pieces_b.iter().zip(sides_b.into_iter().flatten()) {
         match (operation, side) {
             (Operation::Join, Side::Outside) | (Operation::Intersect, Side::Within) => {
-                kept.push(([p, q, r], (true, i)));
+                kept.push(([p, q, r], (true, source(&b, i)?)));
             }
-            (Operation::Cut, Side::Within) => kept.push(([p, r, q], (true, i))),
+            (Operation::Cut, Side::Within) => {
+                kept.push(([p, r, q], (true, source(&b, i)?)));
+            }
             _ => {}
         }
     }
-    write(&points, &clean::clean(&points, kept, cancel)?)
+    write(&points, &clean::clean(&points, kept, cancel)?).map(Some)
 }
 
 fn stop(cancel: &mut dyn FnMut() -> bool) -> Result<()> {

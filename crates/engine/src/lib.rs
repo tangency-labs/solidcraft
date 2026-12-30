@@ -4816,6 +4816,18 @@ impl Session {
         self.body_frames().iter().find(|(world, ..)| world == name).map(|(_, own, _)| own.clone())
     }
 
+    /// Whether the placed body `world`, by its shown name, is `body` of the model where its
+    /// features read it: at the first placement of its part.
+    pub(crate) fn is_first_placement(&self, world: &str, body: &solidcraft_doc::ModelBody) -> bool {
+        let mut first = self.doc.component_transform(self.doc.model_body_component(body));
+        if let Some(offset) = self.doc.model_body_offset(body) {
+            first = solidcraft_doc::mat_mul(&first, offset);
+        }
+        let frames = self.body_frames();
+        let shown = frames.iter().find(|(name, own, _)| name == world && *own == body.name);
+        shown.is_some_and(|(.., m)| m.iter().flatten().zip(first.iter().flatten()).all(|(a, b)| (a - b).abs() <= 1e-9))
+    }
+
     /// The model's own body ([`Self::own_body_name`]) each of `names` that is only a placed copy's
     /// name means. The others, a body's own name or no body's, are not in the map.
     pub(crate) fn own_bodies_of_copies<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> std::collections::HashMap<String, String> {

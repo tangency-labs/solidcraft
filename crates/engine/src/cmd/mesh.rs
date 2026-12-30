@@ -577,6 +577,13 @@ fn combine(s: &mut Session, p: &Value) -> Result<Value> {
         if !body.body.is_mesh() {
             return Err(bad(cmd, format!("`{given}` is {}, not a mesh body", kind_of(body))));
         }
+        // The feature reads a part at its first placement: another one is refused, not swapped for it.
+        if name != given && !s.is_first_placement(given, body) {
+            return Err(bad(
+                cmd,
+                format!("`{given}` is a further placement of `{name}`, and meshes can only be combined at the first one: pick `{name}` instead"),
+            ));
+        }
         Ok(name.to_string())
     };
     let given = str_(p, "target").ok_or_else(|| bad(cmd, "`target` must be a mesh body name"))?;
@@ -604,6 +611,15 @@ fn combine(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, format!("activate component '{name}' first")));
     }
     let keep_tools = bool_(p, "keep_tools").unwrap_or(false);
+    if !keep_tools {
+        // A tool seen in more places than the target, also by an assembly round its part that is
+        // placed again, would go from all of them.
+        let frames = s.body_frames();
+        let seen = |name: &str| frames.iter().filter(|(_, own, _)| own == name).count();
+        if let Some(tool) = tools.iter().find(|tool| seen(tool) > seen(&target).max(1)) {
+            return Err(bad(cmd, format!("`{tool}` is placed more than once, and combining it would remove all of its placements: keep the tools")));
+        }
+    }
     let kind = FeatureKind::MeshCombine { target: target.clone().into(), tools: tools.into_iter().map(Into::into).collect(), operation, keep_tools };
     let active_component = std::mem::replace(&mut s.active_component, owner);
     let active_occurrence_path = s.active_occurrence_path.take();

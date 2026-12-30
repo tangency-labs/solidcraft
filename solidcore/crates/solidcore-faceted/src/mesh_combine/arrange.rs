@@ -107,7 +107,7 @@ fn gather(meshes: &[(&[P], &[Tri])], points: &mut Points) -> Result<All> {
 }
 
 /// Whether `s` and `t` have an edge in common and nothing else, as two triangles side by side do.
-fn neighbours(points: &Points, s: Tri, t: Tri, axis: usize) -> Result<bool> {
+pub(super) fn neighbours(points: &Points, s: Tri, t: Tri, axis: usize) -> Result<bool> {
     let shared = |x: &u32| t.contains(x);
     if s.iter().filter(|x| shared(x)).count() != 2 {
         return Ok(false);
@@ -253,13 +253,7 @@ fn around(
         let slot = all.of.get(j as usize).and_then(|m| step.get_mut(*m));
         *slot.ok_or(CombineError::Internal)? += if with { 1 } else { -1 };
     }
-    // The ray starts a hair along x, then y, then z: on the side the triangle shows that way.
-    let mut faces = 0;
-    for axis in 0..3 {
-        if faces == 0 {
-            faces = points.turn(own[0], own[1], own[2], axis)?;
-        }
-    }
+    let faces = super::shows(own, points)?;
     let other =
         |sign: i32| -> Vec<i32> { turns.iter().zip(&step).map(|(a, b)| a + sign * b).collect() };
     Ok(if faces > 0 {

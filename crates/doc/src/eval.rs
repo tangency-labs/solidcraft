@@ -12295,6 +12295,12 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         // The tools are moved into the target's frame, as Combine moves them.
         FeatureKind::MeshCombine { target, tools, .. } => {
             frame = st.and_then(|st| st.body(target)).map(|b| body_world(doc, b));
+            // As for a Combine: placing a used-up tool's part again builds this again at once.
+            for used in st.map(|st| combine_used_parts(doc, st, f)).unwrap_or_default() {
+                if used.placements > 1 {
+                    ("tool of a part placed more than once", used.tool.0.as_str()).hash(&mut h);
+                }
+            }
             reads.placed_body(st, target);
             for tool in tools {
                 reads.placed_body(st, tool);
@@ -13333,7 +13339,7 @@ fn copy_paths<'n>(doc: &Document, st: &ModelState, names: &'n [crate::BodyName])
     found
 }
 
-/// A tool a Combine uses up that is a body of another part than its target's
+/// A tool a Combine or Combine Meshes uses up that is a body of another part than its target's
 /// ([`combine_used_parts`]).
 #[derive(Clone, Copy, Debug)]
 pub struct UsedPart<'f> {
@@ -13352,7 +13358,11 @@ pub struct UsedPart<'f> {
 /// placement shows the part's one body, so using up a tool of a part placed more than once would
 /// take it from all of them: the Combine refuses that. `st` is the model just before it.
 pub fn combine_used_parts<'f>(doc: &Document, st: &ModelState, combine: &'f Feature) -> Vec<UsedPart<'f>> {
-    let FeatureKind::Combine { target, tools, keep_tools: false, .. } = &combine.kind else { return Vec::new() };
+    let (FeatureKind::Combine { target, tools, keep_tools: false, .. } | FeatureKind::MeshCombine { target, tools, keep_tools: false, .. }) =
+        &combine.kind
+    else {
+        return Vec::new();
+    };
     let target_component = st.body(target).map(|b| b.component);
     let mut later_copies: Option<std::collections::HashSet<u64>> = None;
     let mut used = Vec::new();
@@ -47792,18 +47802,19 @@ fn combine_meshes(
     if doc.model_body_component(source) != f.component {
         return Err(DocError::Invalid("activate the target mesh body's component before combining".into()));
     }
+    // Using up a part's first placement would take the body from every other one.
+    if let Some(used) = combine_used_parts(doc, st, f).into_iter().find(|used| used.placements > 1) {
+        return Err(DocError::Invalid(format!(
+            "`{}` is placed more than once, and combining it would remove all of its placements: keep the tools",
+            used.tool
+        )));
+    }
     let world = body_world(doc, source);
     let mut result = Some(source.body.clone());
-    let mut used = Vec::with_capacity(tools.len());
+    let mut used: Vec<&crate::BodyName> = Vec::with_capacity(tools.len());
     for name in tools {
         let at = find(name)?;
         let tool = st.bodies.get(at).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
-        // Using up a part's first placement would take the body from every other one.
-        if !keep_tools && tool.component != source.component && doc.occurrences.iter().filter(|o| o.component == tool.component).count() > 1 {
-            return Err(DocError::Invalid(format!(
-                "`{name}` is placed more than once, and combining it would remove all of its placements: keep the tools"
-            )));
-        }
         let from = body_world(doc, tool);
         let placed = if from == world {
             tool.body.clone()
@@ -47811,9 +47822,24 @@ fn combine_meshes(
             let into = crate::mat_inverse(&world).ok_or_else(|| DocError::Invalid(format!("`{target}` is placed where it cannot be combined")))?;
             kernel::transform_matrix(&tool.body, crate::mat_mul(&into, &from))?
         };
-        if let Some(body) = result.take() {
-            result = kernel::combine_meshes((&body, target), (&placed, name), op)?;
-        }
+        result = match result {
+            Some(body) => {
+                // The target grown by the tools before this one, not the target itself.
+                let count = body.triangle_mesh().map_or(0, |(_, t)| t.len());
+                if !used.is_empty() && count > kernel::MOST_COMBINED_TRIANGLES {
+                    return Err(DocError::Invalid(format!(
+                        "`{target}` combined with the tools before `{name}` has {count} triangles, more than the {} that can be combined: reduce the meshes first or use fewer tools",
+                        kernel::MOST_COMBINED_TRIANGLES
+                    )));
+                }
+                kernel::combine_meshes((&body, target), (&placed, name), op)?
+            }
+            // Nothing is left to combine with, but a tool that cannot be used is still refused.
+            None => {
+                kernel::combine_meshes((&source.body, target), (&placed, name), op)?;
+                None
+            }
+        };
         used.push(name);
     }
     match result {

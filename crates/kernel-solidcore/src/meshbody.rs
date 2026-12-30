@@ -128,6 +128,9 @@ pub fn mesh_body(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<Body> {
     mesh_body_with_normals(positions, triangles, &[])
 }
 
+/// The most triangles a mesh can have for [`combine_meshes`].
+pub const MOST_COMBINED_TRIANGLES: usize = solidcore_ops::mesh_combine::MOST_TRIANGLES;
+
 /// Two closed mesh bodies, each with the name its messages call it, made one: joined, the second
 /// cut from the first, or what they share. It has the first one's colour and flat shading: no
 /// corner normals or fan diagonals are kept. `None` where nothing is left.
