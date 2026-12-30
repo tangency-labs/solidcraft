@@ -3,6 +3,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 
 use crate::Session;
@@ -120,7 +121,7 @@ fn a_picked_face_of_a_solid_is_thickened_with_every_operation() {
 /// thick, which is as thick round a post of 12 mm, and on the saved design.
 #[test]
 fn a_thickened_face_follows_its_solid() {
-    let ring = |r: f64| std::f64::consts::PI * ((r + 3.0).powi(2) - r * r) * 20.0;
+    let ring = |r: f64| std::f64::consts::PI * ((r + 3.0).det_powi(2) - r * r) * 20.0;
     let mut s = crate::session();
     let post = json!({"base": [5, 5, 0], "radius": 10, "height": 20, "body_name": "Post"});
     run(&mut s, "solid.cylinder", post.clone());
