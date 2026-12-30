@@ -36,7 +36,7 @@ fn first_plate() -> Session {
 /// meet. The areas between the two, integrated over the height.
 #[test]
 fn a_wall_that_covers_the_flat_corners_beside_a_spline_side_shells() {
-    let mut cases = vec![(first_plate(), [46.0, 4.0, 27.681], 0.4, 4070.457_608)];
+    let mut cases = vec![(first_plate(), [46.0, 4.0, 27.681], 0.4, 4_070.457_608)];
     cases.push((
         plate(
             &[[0.0, 42.144], [0.0, 0.0], [36.147, 0.0], [90.368, 0.0], [90.368, 42.144]],
@@ -46,7 +46,7 @@ fn a_wall_that_covers_the_flat_corners_beside_a_spline_side_shells() {
         ),
         [45.0, 6.0, 18.267],
         0.7465,
-        6877.737_555,
+        6_877.737_555,
     ));
     cases.push((
         plate(
