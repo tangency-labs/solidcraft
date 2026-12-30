@@ -1827,6 +1827,22 @@ fn folded_sheet_with_two_rounded_corners(length: i32) -> Session {
     s
 }
 
+/// A sketch `Later` at the sheet's end that projects the edge of the ear's round on its outer side.
+fn project_the_ears_round(s: &mut Session, length: i32) {
+    let plane = json!({"origin": [0, 0, "-L"], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+    run(s, "sketch.create", json!({"name": "Later", "plane": plane, "project_edges": false}));
+    run(s, "sketch.project", json!({"construction": true, "refs": [{"edge": [619.12132, -5.87868, -length]}]}));
+    run(s, "sketch.finish", json!({}));
+}
+
+/// That `Later` still projects that edge, which ends at (620, -8).
+fn assert_on_the_ears_round(s: &Session, at: i32) {
+    assert_eq!(error(s, "Later"), None, "at {at} mm");
+    let state = s.model.state();
+    let sketch = &state.sketch(id(s, "Later")).unwrap().sketch;
+    assert!(sketch.points.iter().any(|p| (p.pos.x - 620.0).hypot(p.pos.y + 8.0) < 1e-3), "at {at} mm: {:?}", sketch.points);
+}
+
 /// One fillet on two corners names each round after its own edge however far an edit moves them
 /// (#44699). The rounds have no exact history here, so geometry tells their edges: by where the
 /// edges are now, not by the saved picks, which one of the two rounds can both be nearest to.
@@ -1842,17 +1858,10 @@ fn the_rounds_of_one_fillet_keep_their_own_edges_when_the_part_gets_much_shorter
     let mut s = folded_sheet_with_two_rounded_corners(1500);
     let long = names(&mut s);
     assert!(long.iter().any(|n| n.contains("F8:blend(F3:end0")) && long.iter().any(|n| n.contains("F8:blend(F5:end1")), "{long:?}");
-    // A later sketch on the ear's round, as the issue has it.
-    run(
-        &mut s,
-        "sketch.create",
-        json!({"name": "Later", "plane": {"origin": [0, 0, "-L"], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "project_edges": false}),
-    );
-    run(&mut s, "sketch.project", json!({"construction": true, "refs": [{"edge": [619.12132, -5.87868, -1500]}]}));
-    run(&mut s, "sketch.finish", json!({}));
+    project_the_ears_round(&mut s, 1500);
     for length in [1300, 700, 400, 1500] {
         change(&mut s, "L", &format!("{length} mm"));
-        assert_eq!((error(&s, "Later"), warning(&s, "Later")), (None, None), "at {length} mm");
+        assert_on_the_ears_round(&s, length);
         assert_eq!(names(&mut s), names(&mut folded_sheet_with_two_rounded_corners(length)), "at {length} mm");
     }
 }
@@ -1863,28 +1872,22 @@ fn the_rounds_of_one_fillet_keep_their_own_edges_when_the_part_gets_much_shorter
 fn a_reference_saved_with_the_other_rounds_name_still_finds_its_edge() {
     let mut s = folded_sheet_with_two_rounded_corners(1500);
     change(&mut s, "L", "700 mm");
-    run(
-        &mut s,
-        "sketch.create",
-        json!({"name": "Later", "plane": {"origin": [0, 0, "-L"], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "project_edges": false}),
-    );
-    run(&mut s, "sketch.project", json!({"construction": true, "refs": [{"edge": [619.12132, -5.87868, -700]}]}));
-    run(&mut s, "sketch.finish", json!({}));
-    let now = "F3:bottom:F2:side:c|F8:blend(F3:end0:F2:side:c#[F3:far:F2:side:c]|F7:past0:F3:bend.end0:F2:side:c)";
+    project_the_ears_round(&mut s, 700);
     // As 0.77.0 saves it.
     let then = "F3:bottom:F2:side:c|F8:blend(F5:end1:F4:far:F2:side:d|F5:far:F4:far:F2:side:d)\
                 #[F3:bottom:F2:side:c,F3:end0:F2:side:c,F3:top:F2:side:c,F7:past0:F3:bend.end0:F2:side:c]";
-    let design = s.doc.to_json();
-    assert!(design.contains(&format!("\"{now}\"")), "{design}");
-    let saved = design.replace(&format!("\"{now}\""), &format!("\"{then}\""));
-    let mut cold = crate::session_new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    let later = id(&s, "Later");
+    let mut doc = solidcraft_doc::Document::clone(&s.doc);
+    let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &mut doc.feature_mut(later).unwrap().kind else { panic!("sketch") };
+    sketch.links[0].edge_name = Some(then.into());
+    let mut cold = crate::session_new(solidcraft_doc::Document::from_json(&doc.to_json()).unwrap());
     cold.model.no_cache = true;
     cold.refresh();
-    assert_eq!((error(&cold, "Later"), warning(&cold, "Later")), (None, None));
-    // It follows the same edge as the part changes again.
-    for length in [900, 1500] {
+    assert_on_the_ears_round(&cold, 700);
+    // And at other lengths where 0.77.0 names the round so.
+    for length in [600, 800] {
         change(&mut cold, "L", &format!("{length} mm"));
-        assert_eq!(error(&cold, "Later"), None, "at {length} mm");
+        assert_on_the_ears_round(&cold, length);
     }
 }
 

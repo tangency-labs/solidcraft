@@ -3064,7 +3064,7 @@ impl ModelState {
                         b.names.saved_at(depth);
                     }
                     if !saved && !matches!(f.kind, FeatureKind::BodyTransfer { .. }) {
-                        let mut cell = crate::naming::NameCell::traced(Some(origin.clone()), b.lineage());
+                        let mut cell = crate::naming::NameCell::traced(Some(origin.clone()), b.lineage()).blended_at(b.names.blend_picks().cloned());
                         if f.id == b.feature && crate::naming::makes_body_alone(&f.kind) && start.is_none() {
                             cell.cached_construction = Some(f.id);
                         }
@@ -43219,6 +43219,9 @@ fn eval_feature_kind(
                 if let Some(slot) = st.bodies.get_mut(ti) {
                     let (name, feat) = (slot.name.clone(), slot.feature);
                     *slot = ModelBody::traced_new(name, nb, feat);
+                    // Its rounds are named after the edges where they are now (#44699).
+                    let here: Vec<(usize, Vec3)> = found_picks.iter().filter(|(t, ..)| *t == ti).map(|&(_, i, q)| (i, q)).collect();
+                    slot.names = std::mem::take(&mut slot.names).blended_at((!here.is_empty()).then(|| Arc::new(here)));
                 }
             }
             Ok(())

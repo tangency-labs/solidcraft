@@ -159,6 +159,9 @@ pub struct NameCell {
     pub(crate) cached_construction: Option<u64>,
     /// What the body's faces came from, when the feature that made it reports it.
     lineage: Option<Arc<Lineage>>,
+    /// The picked edges of the fillet or chamfer that made the body: each pick's place in the
+    /// feature's `edges`, and a point on the edge it was found on.
+    blend_picks: Option<Arc<Vec<(usize, Vec3)>>>,
     names: Arc<OnceLock<Arc<Names>>>,
     /// Cached edge names paired with the body shape they were computed from (guards in-place `ModelBody.body` replacement).
     edge_names: Arc<OnceLock<(solidcraft_kernel::Body, Arc<EdgeNameIndex>)>>,
@@ -193,6 +196,7 @@ impl NameCell {
             cached_construction: None,
             chain,
             lineage,
+            blend_picks: None,
             names: Arc::new(OnceLock::new()),
             edge_names: Arc::new(OnceLock::new()),
             vertex_names: Arc::new(OnceLock::new()),
@@ -247,6 +251,15 @@ impl NameCell {
     pub(crate) fn lineage(&self) -> Option<&Arc<Lineage>> {
         self.lineage.as_ref()
     }
+    /// The same names, of a body made by a blend that found its picks at `picks`.
+    pub(crate) fn blended_at(mut self, picks: Option<Arc<Vec<(usize, Vec3)>>>) -> Self {
+        self.blend_picks = picks;
+        self
+    }
+    /// See [`NameCell::blended_at`].
+    pub(crate) fn blend_picks(&self) -> Option<&Arc<Vec<(usize, Vec3)>>> {
+        self.blend_picks.as_ref()
+    }
     /// Identity of the names: clones of a cell share them.
     pub(crate) fn id(&self) -> usize {
         Arc::as_ptr(&self.names) as usize
@@ -277,7 +290,7 @@ impl NameCell {
             cell.lineage = self.lineage.clone();
             return cell;
         }
-        let mut cell = Self::traced(self.origin.clone(), self.lineage.clone());
+        let mut cell = Self::traced(self.origin.clone(), self.lineage.clone()).blended_at(self.blend_picks.clone());
         cell.copy_of = self.copy_of.clone();
         cell.saved_depth = self.saved_depth;
         cell.chain = self.chain;
@@ -290,6 +303,7 @@ impl NameCell {
             origin: None,
             cached_construction: None,
             lineage: None,
+            blend_picks: None,
             names: Arc::new(cell),
             edge_names: Arc::new(OnceLock::new()),
             vertex_names: Arc::new(OnceLock::new()),
@@ -1128,6 +1142,7 @@ pub(crate) fn try_detach_for_cache(b: &ModelBody) -> Option<NameCell> {
         origin: None,
         cached_construction,
         lineage: None,
+        blend_picks: None,
         names: b.names.names.clone(),
         edge_names: b.names.edge_names.clone(),
         vertex_names: b.names.vertex_names.clone(),
@@ -1162,7 +1177,9 @@ pub(crate) fn names(b: &ModelBody) -> Arc<Names> {
             let names = match b.names.origin.as_ref() {
                 Some(o) if o.depth < MAX_DEPTH => b.names.lineage.as_ref().and_then(|l| crate::history_names::derive(b, o, l)).unwrap_or_else(|| {
                     let centres = PieceCentres::of(b);
-                    Names::unverified(geometric_names(b, o, face_count(b)), &mesh_adjacency(b), crate::history_names::by_place(&o.feature, &centres))
+                    let (now, before) = names_from_geometry(b, o, face_count(b), &face_names);
+                    let (adjacent, centres) = (mesh_adjacency(b), crate::history_names::by_place(&o.feature, &centres));
+                    crate::history_names::unverified_after(now, before, &adjacent, centres)
                 }),
                 past => past
                     .filter(|o| follows_history(&b.names, o))
@@ -1185,50 +1202,29 @@ pub(crate) fn mesh_adjacency(b: &ModelBody) -> Vec<(usize, usize)> {
 /// geometry: where each face's sample points lie on the input's faces. Faces sharing a name are
 /// pieces of one, told apart afterwards.
 pub(crate) fn geometric_names(b: &ModelBody, o: &NamingOrigin, nf: usize) -> Vec<String> {
-    geometric_names_at(b, o, nf, &face_names, moved_picks(b, o).as_deref())
+    geometric_names_from(b, o, nf, &face_names)
 }
 
-/// [`geometric_names`] with the input bodies' faces named as `named` says, and a blend's edges
-/// taken to be at their saved picks, as builds before #44699 did.
+/// [`geometric_names`] with the input bodies' faces named as `named` says.
 pub(crate) fn geometric_names_from(b: &ModelBody, o: &NamingOrigin, nf: usize, named: &dyn Fn(&ModelBody) -> Arc<Vec<String>>) -> Vec<String> {
-    geometric_names_at(b, o, nf, named, None)
+    names_from_geometry(b, o, nf, named).0
 }
 
-/// Where the edges a fillet or chamfer picked are on the body it was made on, by pick, when an
-/// earlier feature has moved one of them off its saved pick; else `None`. An edge its saved name
-/// does not find stays at its pick.
-pub(crate) fn moved_picks(b: &ModelBody, o: &NamingOrigin) -> Option<Vec<Vec3>> {
-    let (FeatureKind::Fillet { edges, .. } | FeatureKind::Chamfer { edges, .. }) = &o.feature.kind else { return None };
-    let input = o.before.body(&b.name)?;
-    let mut moved = false;
-    let now = edges
-        .iter()
-        .enumerate()
-        .map(|(k, pick)| {
-            let name = crate::eval::trusted_edge_name(&o.feature, k, pick.0);
-            let hit = name.and_then(|name| crate::name_lookup::locate_rounded_edge(input, name, pick.0).ok()).filter(|hit| !hit.on_point);
-            moved |= hit.is_some();
-            hit.map_or(pick.0, |hit| hit.point)
-        })
-        .collect();
-    moved.then_some(now)
-}
-
-/// [`geometric_names`] with the input bodies' faces named as `named` says, and a blend's edges at
-/// `picks` ([`moved_picks`]), or at their saved picks without them.
-pub(crate) fn geometric_names_at(
+/// [`geometric_names_from`], and with them the blend faces builds before #44699 named otherwise,
+/// with that name: those measured to the points a blend's edges were picked at, not to where the
+/// edges are now, so that in a part made much shorter two rounds could be named after one edge.
+pub(crate) fn names_from_geometry(
     b: &ModelBody,
     o: &NamingOrigin,
     nf: usize,
     named: &dyn Fn(&ModelBody) -> Arc<Vec<String>>,
-    picks: Option<&[Vec3]>,
-) -> Vec<String> {
+) -> (Vec<String>, Vec<(usize, String)>) {
     // A rigid Move changes coordinates, not topology or face ownership. Geometric
     // overlap with the unmoved input cannot recover the names at the new position.
     if matches!(o.feature.kind, FeatureKind::Move { .. })
         && let Some(input) = o.before.body(&b.name)
     {
-        return named(input).as_ref().clone();
+        return (named(input).as_ref().clone(), Vec::new());
     }
     let m = b.mesh();
     let size = b.body.size().max(1e-6);
@@ -1332,6 +1328,7 @@ pub(crate) fn geometric_names_at(
     }
     let empty = Vec::new();
     let curves = std::cell::OnceCell::new();
+    let mut before = Vec::new();
     let names: Vec<String> = names
         .into_iter()
         .enumerate()
@@ -1344,11 +1341,33 @@ pub(crate) fn geometric_names_at(
                 {
                     return format!("F{fid}:inner({})", strip_piece(&n));
                 }
-                role_name(&o.feature, &o.before, ps, nn, fi, fid, &curves, picks)
+                let saved = role_name(&o.feature, &o.before, ps, nn, fi, fid, &curves);
+                match blend_name(&o.feature, b.names.blend_picks(), ps) {
+                    Some(now) if now != saved => {
+                        before.push((fi, saved));
+                        now
+                    }
+                    _ => saved,
+                }
             })
         })
         .collect();
-    names
+    (names, before)
+}
+
+/// The name of a face new to the blend `f`: the picked edge nearest to it, of those found at `picks`.
+fn blend_name(f: &Feature, picks: Option<&Arc<Vec<(usize, Vec3)>>>, ps: &[Vec3]) -> Option<String> {
+    let c = ps.iter().fold(Vec3::ZERO, |a, p| a + *p) * (1.0 / ps.len().max(1) as f64);
+    let (k, _) = picks?.iter().min_by(|a, b| a.1.dist(c).total_cmp(&b.1.dist(c)))?;
+    Some(blend_of(f, *k))
+}
+
+/// The name of the round of blend `f`'s picked edge `k`.
+fn blend_of(f: &Feature, k: usize) -> String {
+    match f.edge_names.get(k) {
+        Some(e) => format!("F{}:blend({e})", f.id),
+        None => format!("F{}:blend({k})", f.id),
+    }
 }
 
 /// The input face a face looks back at through the material (along minus its normal): the
@@ -1669,19 +1688,8 @@ fn clear_order(cs: &[(usize, Vec3, f64)]) -> Option<Vec<usize>> {
     apart.then(|| along.into_iter().map(|(i, _)| i).collect())
 }
 
-/// The name of a face new to `f` (a feature that went through `eval::naming_feature`). `picks` are
-/// where a blend's picked edges are now, where that is not where they were picked ([`moved_picks`]).
-#[allow(clippy::too_many_arguments)]
-fn role_name(
-    f: &Feature,
-    before: &ModelState,
-    ps: &[Vec3],
-    ns: &[Vec3],
-    fi: usize,
-    fid: u64,
-    curves: &std::cell::OnceCell<Curves>,
-    picks: Option<&[Vec3]>,
-) -> String {
+/// The name of a face new to `f` (a feature that went through `eval::naming_feature`).
+fn role_name(f: &Feature, before: &ModelState, ps: &[Vec3], ns: &[Vec3], fi: usize, fid: u64, curves: &std::cell::OnceCell<Curves>) -> String {
     let c = ps.iter().fold(Vec3::ZERO, |a, p| a + *p) * (1.0 / ps.len().max(1) as f64);
     match &f.kind {
         FeatureKind::Extrude { sketch, .. } | FeatureKind::SheetBase { sketch, .. } => {
@@ -1800,13 +1808,8 @@ fn role_name(
             format!("F{fid}:{role}")
         }
         FeatureKind::Fillet { edges, .. } | FeatureKind::Chamfer { edges, .. } => {
-            let at = |k: usize, saved: Vec3| picks.and_then(|now| now.get(k)).copied().unwrap_or(saved);
-            let away = edges.iter().enumerate().map(|(k, saved)| at(k, saved.0).dist(c));
-            let k = away.enumerate().min_by(|a, b| a.1.total_cmp(&b.1)).map(|(k, _)| k).unwrap_or(0);
-            match f.edge_names.get(k) {
-                Some(e) => format!("F{fid}:blend({e})"),
-                None => format!("F{fid}:blend({k})"),
-            }
+            let k = edges.iter().enumerate().min_by(|a, b| a.1.dist(c).total_cmp(&b.1.dist(c))).map(|(k, _)| k).unwrap_or(0);
+            blend_of(f, k)
         }
         _ => format!("F{fid}:face:{fi}"),
     }
