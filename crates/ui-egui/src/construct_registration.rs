@@ -60,6 +60,11 @@ fn plane_rows(command: &'static str) -> Result<Registration, String> {
     let boundary = NodeId::new(command).map_err(|e| format!("{command}: {e}"))?;
     let sent: Vec<Vec<String>> = rows.iter().map(|(_, _, key, _)| REFERENCE.iter().map(|form| format!("{key}{form}")).collect()).collect();
     let sent: Vec<Vec<&str>> = sent.iter().map(|forms| forms.iter().map(String::as_str).collect()).collect();
+    // `attachment` places the plane's own origin and axes on it: the references it takes, in every
+    // form, and its scalars. A script gives it; the window has no field for it.
+    let mut attachment: Vec<String> =
+        ["origin", "along", "toward"].iter().flat_map(|key| REFERENCE.iter().map(move |form| format!("attachment.{key}{form}"))).collect();
+    attachment.extend(["axis", "offset[]", "rotation[]"].map(|key| format!("attachment.{key}")));
     let mut visit = Visit::new(boundary.clone());
     let mut inputs = Vec::new();
     for (i, ((label, ..), parameters)) in rows.iter().zip(&sent).enumerate() {
@@ -87,6 +92,10 @@ fn plane_rows(command: &'static str) -> Result<Registration, String> {
         ("participants[]", "a construction plane changes no body"),
         ("reverse", "the Reverse normal switch, and the arrow on the plane, that every construction plane's window has"),
     ] {
+        inputs.push(Input { parameter: Some(parameter), route: Route::System { reason } });
+    }
+    for parameter in &attachment {
+        let reason = "where the plane's own origin and axes lie on it, which scripts give and no plane's window asks for";
         inputs.push(Input { parameter: Some(parameter), route: Route::System { reason } });
     }
     let mode = visit.finish(boundary.child("picks").map_err(|e| format!("{command}: {e}"))?, &inputs, None)?;
