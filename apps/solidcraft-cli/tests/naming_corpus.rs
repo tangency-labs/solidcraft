@@ -509,14 +509,14 @@ fn edge_shape(b: &ModelBody, edge: usize) -> Option<Shape> {
 }
 
 /// Whether two shapes are one: each measure apart by no more than 1e-6 of its own size (of 1 mm at
-/// least), so a large area does not widen what its centre may differ by. A face may differ by what
-/// its body leaves open besides: an edge may lie off the face by its tolerance, so kernels that cut
+/// least), so a large area does not widen what its centre may differ by. With `open`, a face may
+/// differ by what its body leaves open besides: an edge may lie off the face by its tolerance, so kernels that cut
 /// the same face there have areas apart by a strip that wide along the border, and centres apart by
 /// what the strip weighs at most a border's half away.
-fn same_shape(a: &Shape, b: &Shape) -> bool {
-    let near = |x: f64, y: f64, size: f64, open: f64| (x - y).abs() <= 1e-6 * size.max(1.0) + open;
+fn same_shape(a: &Shape, b: &Shape, open: bool) -> bool {
+    let near = |x: f64, y: f64, size: f64, more: f64| (x - y).abs() <= 1e-6 * size.max(1.0) + more;
     let far = a[1..4].iter().chain(&b[1..4]).fold(0.0f64, |s, v| s.max(v.abs()));
-    let strip = a[4] * a[5].max(b[5]);
+    let strip = if open { a[4] * a[5].max(b[5]) } else { 0.0 };
     let centre = if strip > 0.0 { strip / a[0].max(f64::MIN_POSITIVE) * a[4] / 2.0 } else { 0.0 };
     near(a[0], b[0], a[0], strip) && near(a[4], b[4], a[4], 0.0) && (1..4).all(|i| near(a[i], b[i], far.max(a[4]), centre))
 }
@@ -567,6 +567,9 @@ fn look_up(st: &ModelState, edge_names: &[Vec<String>], pick: &Pick) -> Found {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Outcome {
     Same,
+    /// The same only because the edges of its border may lie off it ([`same_shape`]'s `open`):
+    /// counted by itself, so that a growing number is seen.
+    SameWithinTolerance,
     /// It finds nothing: the feature asks for it to be picked again.
     Nothing,
     /// Another face or edge, or one that can't be measured: no message says so. One of another
@@ -580,6 +583,7 @@ impl Outcome {
     fn words(self) -> &'static str {
         match self {
             Outcome::Same => "the same",
+            Outcome::SameWithinTolerance => "the same only within its edges' tolerance",
             Outcome::Nothing => "nothing",
             Outcome::Another => "another one",
             Outcome::NotJudged => "not judged",
@@ -590,12 +594,13 @@ impl Outcome {
 /// What `pick` finds (`here` on solidcore, `there` on the other kernel).
 fn outcome(pick: &Pick, here: &Found, there: &Found) -> Outcome {
     let Some(picked) = &pick.shape else { return Outcome::NotJudged };
-    if !matches!(here, Found::Entity { shape: Some(s), .. } if same_shape(picked, s)) {
+    if !matches!(here, Found::Entity { shape: Some(s), .. } if same_shape(picked, s, true)) {
         return Outcome::NotJudged;
     }
     match there {
         Found::Nothing(_) => Outcome::Nothing,
-        Found::Entity { shape: Some(s), .. } if same_shape(picked, s) => Outcome::Same,
+        Found::Entity { shape: Some(s), .. } if same_shape(picked, s, false) => Outcome::Same,
+        Found::Entity { shape: Some(s), .. } if same_shape(picked, s, true) => Outcome::SameWithinTolerance,
         Found::Entity { .. } => Outcome::Another,
     }
 }
@@ -865,10 +870,16 @@ fn a_pick_that_finds_something_else_on_another_build_is_told() {
 fn a_face_may_differ_by_what_its_edges_leave_open_and_no_more() {
     let face = |area: f64, border: f64, tolerance: f64| [area, 0.0, 0.0, 0.0, border, tolerance];
     let picked = face(100.0, 40.0, 1e-4);
-    assert!(same_shape(&picked, &face(100.003, 40.0, 1e-4)));
-    assert!(!same_shape(&picked, &face(100.005, 40.0, 1e-4)));
-    assert!(!same_shape(&picked, &face(100.0, 40.001, 1e-4)));
-    assert!(!same_shape(&face(100.0, 40.0, 0.0), &face(100.003, 40.0, 0.0)));
+    let how = |picked: Shape, found: Shape| {
+        let pick = Pick { body: "B".into(), face: true, name: "F1:top".into(), at: Vec3::ZERO, shape: Some(picked) };
+        let entity = |shape: Shape| Found::Entity { label: "B face F1:top".into(), shape: Some(shape), on_point: true };
+        outcome(&pick, &entity(picked), &entity(found))
+    };
+    assert_eq!(how(picked, picked), Outcome::Same);
+    assert_eq!(how(picked, face(100.003, 40.0, 1e-4)), Outcome::SameWithinTolerance);
+    assert_eq!(how(picked, face(100.005, 40.0, 1e-4)), Outcome::Another);
+    assert_eq!(how(picked, face(100.0, 40.001, 1e-4)), Outcome::Another);
+    assert_eq!(how(face(100.0, 40.0, 0.0), face(100.003, 40.0, 0.0)), Outcome::Another);
 }
 
 /// With `NAMING_CORPUS_KERNEL=<name>`: the corpus built again with `SOLIDCRAFT_KERNEL=<name>` (a
@@ -876,7 +887,8 @@ fn a_face_may_differ_by_what_its_edges_leave_open_and_no_more() {
 /// and each design's first build there compared with solidcore's here ([`compare`]). The report:
 /// a count of each outcome, then every design that is not identical with its differences, then what
 /// a pick on each face and edge of solidcore's bodies, saved with its name and a point, finds on
-/// the kernel: the same, nothing (the app then asks), or another one (it says nothing).
+/// the kernel: the same (those that are so only within their edges' tolerance counted apart),
+/// nothing (the app then asks), or another one (it says nothing).
 /// Written to `NAMING_CORPUS_KERNEL_REPORT=<file>` when given, else given back to print. `None`
 /// without `NAMING_CORPUS_KERNEL`; with `NAMING_CORPUS_KERNEL_STRICT=1`, an error for any design
 /// that is not identical (the report written or printed first).
@@ -979,7 +991,8 @@ fn kernel_run(results: &[(String, Result<(Build, Build), String>)], kernel: &str
             && how != Compared::FailsToBuild
         {
             let (outcomes, lines) = judge_picks(name, first, found.get(name.as_str()).map(Vec::as_slice).unwrap_or_default());
-            if how == Compared::Identical && outcomes.keys().any(|o| !matches!(o, Outcome::Same | Outcome::NotJudged)) {
+            if how == Compared::Identical && outcomes.keys().any(|o| !matches!(o, Outcome::Same | Outcome::SameWithinTolerance | Outcome::NotJudged))
+            {
                 how = Compared::PicksDiffer;
             }
             for (o, n) in outcomes {
