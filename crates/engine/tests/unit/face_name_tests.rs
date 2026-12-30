@@ -291,6 +291,30 @@ fn replace_face_takes_the_face_by_name() {
     assert!((volume(&mut s, "A") - 1500.0).abs() < 1e-6, "{}", volume(&mut s, "A"));
 }
 
+/// Faces moved onto another face follow it. The plate is 40 x 24 x 10 mm with two 6 x 6 mm
+/// pads, 4 and `high` = 6 mm high: 9600 + 144 + 216 = 9960 mm³. With the low pad as high as the
+/// other: 9600 + 2 x 216 = 10032. With `high` = 8 mm: 9600 + 2 x 288 = 10176. Onto a plane given by
+/// numbers the low pad stays 6 mm high: 9600 + 216 + 288 = 10104.
+#[test]
+fn a_face_moved_onto_another_face_follows_it() {
+    for (target, after) in
+        [(json!({"target_face": [31, 12, 16]}), 10176.0), (json!({"target": {"origin": [0, 0, 16], "normal": [0, 0, 1]}}), 10104.0)]
+    {
+        let mut s = crate::session();
+        run(&mut s, "parameters.add", json!({"name": "high", "expression": "6 mm"}));
+        run(&mut s, "solid.box", json!({"length": 40, "width": 24, "height": 10, "body_name": "Plate"}));
+        run(&mut s, "solid.box", json!({"corner": [6, 9, 10], "length": 6, "width": 6, "height": 4, "operation": "join"}));
+        run(&mut s, "solid.box", json!({"corner": [28, 9, 10], "length": 6, "width": 6, "height": "high", "operation": "join"}));
+        assert!((volume(&mut s, "Plate") - 9960.0).abs() < 1e-6);
+        let mut p = target.clone();
+        p["faces"] = json!([[9, 12, 14]]);
+        run(&mut s, "solid.replace_face", p);
+        assert!((volume(&mut s, "Plate") - 10032.0).abs() < 1e-6, "{target}: {}", volume(&mut s, "Plate"));
+        run(&mut s, "parameters.change", json!({"name": "high", "expression": "8 mm"}));
+        assert!((volume(&mut s, "Plate") - after).abs() < 1e-6, "{target}: {}", volume(&mut s, "Plate"));
+    }
+}
+
 /// A face name on two bodies, each with one such face (two bodies one extrude made, the pieces of
 /// a split body), is not a split face: a hole placed on one of them gives no warning (#10699).
 #[test]

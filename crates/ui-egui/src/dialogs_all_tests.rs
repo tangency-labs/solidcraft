@@ -3234,6 +3234,34 @@ fn editors_keep_a_plane_given_as_origin_and_normal() {
     }
 }
 
+/// A face replaced onto another face follows it, and Edit Feature picks that face where it is
+/// now: the high pad grows from 6 to 8 mm past its pick, OK leaves both pads 8 mm high, and
+/// they still follow. The plate is 40 x 24 x 10 mm, the pads 6 x 6 mm: 9600 + 2 x 36 x height mm³.
+#[test]
+fn replace_face_editor_keeps_following_a_face_that_moved() {
+    let mut h = Harness::new();
+    h.app.run("parameters.add", json!({"name": "high", "expression": "6 mm"})).unwrap();
+    h.app.run("solid.box", json!({"length": 40, "width": 24, "height": 10, "body_name": "Plate"})).unwrap();
+    h.app.run("solid.box", json!({"corner": [6, 9, 10], "length": 6, "width": 6, "height": 4, "operation": "join"})).unwrap();
+    h.app.run("solid.box", json!({"corner": [28, 9, 10], "length": 6, "width": 6, "height": "high", "operation": "join"})).unwrap();
+    let id = h.app.run("solid.replace_face", json!({"faces": [[9, 12, 14]], "target_face": [31, 12, 16]})).unwrap()["feature"].as_u64().unwrap();
+    let volume = |h: &mut Harness| h.app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    let set = |h: &mut Harness, to: &str| h.app.run("parameters.change", json!({"name": "high", "expression": to})).map(drop).unwrap();
+    set(&mut h, "8 mm");
+    assert!((volume(&mut h) - 10176.0).abs() < 1e-6, "{}", volume(&mut h));
+    h.app.edit_feature(id);
+    let picked = &h.app.dialog.as_ref().unwrap().inputs[1].items;
+    assert!(matches!(picked.as_slice(), [Sel::Face { point, .. }] if (point.z - 18.0).abs() < 1e-9), "{picked:?}");
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    crate::dialogs::roll_marker(&mut h.app, None).unwrap();
+    for (name, sent) in commands {
+        h.app.run(&name, sent).unwrap();
+    }
+    assert!((volume(&mut h) - 10176.0).abs() < 1e-6, "{}", volume(&mut h));
+    set(&mut h, "5 mm");
+    assert!((volume(&mut h) - 9960.0).abs() < 1e-6, "{}", volume(&mut h));
+}
+
 /// Edit Feature of a Surface Extend inside a component placed away from the origin keeps its fixed
 /// target plane in the frame `surface.extend` stores, so OK without a change leaves the extension
 /// where it was.

@@ -228,8 +228,8 @@ fn faces_and_target(schema: &mut Schema) {
     schema.insert("anyOf".into(), json!([{"required": ["target"]}, {"required": ["target_face"]}]));
 }
 
-/// Move planar faces onto a plane, or onto the plane of a parallel planar face. `target_face` is
-/// read before `target`. One undo step.
+/// Move planar faces onto a plane, or onto the plane of another planar face, which they then follow
+/// when it moves later. `target_face` is read before `target`. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = faces_and_target)]
 pub struct ReplaceFaceParams {
@@ -240,7 +240,9 @@ pub struct ReplaceFaceParams {
     /// The plane to move the faces onto.
     #[serde(default)]
     pub target: Option<PlaneParam>,
-    /// A point on a planar face, whose plane the faces move onto.
+    /// A point on a planar face, whose plane the faces move onto. When a later change moves that
+    /// face, they follow it. A face that can't be found again later gives its plane as it is now;
+    /// so does `target` with the plane's numbers.
     #[serde(default)]
     pub target_face: Option<Point3>,
     /// The body the faces are on. Default: found from the faces.

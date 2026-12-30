@@ -1,5 +1,6 @@
 //! Rib, Web, Emboss, Dome, Replace Face, Align and Remove.
 
+use cad_geom::plane_geom::{FaceOntoPlane, face_onto_plane};
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_doc::expr::Kind;
@@ -81,7 +82,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<FeatureResult>)
         .at("SOLID", "MODIFY")
         .icon("replace_face")
-        .params(concat!("faces: [[x,y,z] points on planar faces, or face names from model.faces]; target: plane (XY|XZ|YZ|construction plane|{origin, normal}) | target_face: [x,y,z] on a parallel planar face; body?", feature_common_doc!())),
+        .params(concat!("faces: [[x,y,z] points on planar faces, or face names from model.faces]; target: plane (XY|XZ|YZ|construction plane|{origin, normal}) | target_face: [x,y,z] on a planar face, which the faces then follow when it moves later; body?", feature_common_doc!())),
     CommandSpec::new("solid.align", "Align", crate::checked!("solid.align", align)).begins_edit()
         .at("SOLID", "MODIFY")
         .icon("align")
@@ -911,6 +912,22 @@ fn face_points(s: &Session, p: &Value, k: &str, cmd: &str) -> Result<Vec<Vec3>> 
     a.iter().map(|v| super::face::face_ref(s, v, str_(p, "body"), cmd)).collect()
 }
 
+/// How far apart (mm) two readings of one flat face's plane may be.
+const SAME_PLANE: f64 = 1e-6;
+
+/// The flat face at `at` as a plane that is found again on each evaluation, so the faces moved onto
+/// it follow it. `None` where it can't be told apart from other faces later, where another
+/// part's face is seen in this one's frame, or where it is not the plane `now`: then the plane is
+/// kept as it is.
+fn followed_face(s: &Session, at: Vec3, now: &cad_values::Plane) -> Option<solidcraft_doc::PlaneRef> {
+    if crate::frames::picked_world(at, 0).is_some_and(|world| world != at) {
+        return None;
+    }
+    let face = super::sketch::face::capture(s, &serde_json::json!({"face": [at.x, at.y, at.z]}), "solid.replace_face").ok()?;
+    let solidcraft_doc::PlaneRef::Face { plane, .. } = &face else { return None };
+    matches!(face_onto_plane(plane.origin, plane.normal(), now), Some(FaceOntoPlane::Offset(gap)) if gap.abs() < SAME_PLANE).then_some(face)
+}
+
 fn replace_face(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.replace_face";
     let faces = face_points(s, p, "faces", cmd)?;
@@ -932,7 +949,8 @@ fn replace_face(s: &mut Session, p: &Value) -> Result<Value> {
     let target = match p.get("target_face").and_then(vec3) {
         Some(tp) => {
             let n = super::face::target_face_normal(s, tp, picked.lookup()).map_err(|why| bad(cmd, why))?;
-            face_plane(None, Some((tp, n))).ok_or_else(|| bad(cmd, "the target face's plane"))?
+            let plane = cad_values::Plane::from_normal(tp, n).ok_or_else(|| bad(cmd, "the target face's plane"))?;
+            followed_face(s, tp, &plane).unwrap_or(solidcraft_doc::PlaneRef::Custom { plane })
         }
         None => plane_param(s, p.get("target"), cmd)?,
     };
