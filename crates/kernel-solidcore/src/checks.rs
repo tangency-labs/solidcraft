@@ -342,6 +342,25 @@ pub fn extrude_sheet_tapered(
     Ok((base, tapers))
 }
 
+/// A Thicken of the sheet `body` by `from_thickness` at `from`, changing at a constant rate to
+/// `to_thickness` at `to`: the thickness where it is the same all over the sheet (a plain
+/// [`crate::thicken`]'s), `None` where it varies. Refused unless the points are apart, the
+/// thickness stays on one side of zero on the sheet and, where it varies, the sheet is open and its
+/// faces lie on one plane, turned one way. A body another kernel holds answers from that kernel,
+/// but for its reach along a line that is not an axis, which solidcore measures.
+///
+/// # Errors
+/// [`KernelError::Invalid`] naming the input refused, or a mesh body.
+pub fn thicken_tapered(body: &crate::Body, from: Vec3, from_thickness: f64, to: Vec3, to_thickness: f64) -> Result<Option<f64>> {
+    use crate::thicken_taper::{Asked, asked};
+    body.brep_query("thicken", || {
+        Ok(match asked(body, from, from_thickness, to, to_thickness)? {
+            Asked::Even(thickness) => Some(thickness),
+            Asked::Varying { .. } => None,
+        })
+    })
+}
+
 /// A sheet revolution of `chains` on `plane` about the axis through `axis_origin` along
 /// `axis_dir`, from `start` round `sweep` (radians): refused unless the frame and axis are
 /// finite, the angles are a full turn at most and not zero, and the chains run end to end.

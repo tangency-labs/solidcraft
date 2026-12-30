@@ -35,27 +35,10 @@ const NO_THICKNESS: f64 = 1e-9;
 /// where part of the sheet would be missing from the wall, as [`crate::thicken`] has it.
 pub fn thicken_tapered(body: &Body, from: Vec3, from_thickness: f64, to: Vec3, to_thickness: f64, symmetric: bool) -> Result<Body> {
     body.require_brep("thicken")?;
-    let ramp = ThicknessRamp::new(from, from_thickness, to, to_thickness)
-        .ok_or_else(|| KernelError::Invalid("Thicken: a thickness that varies needs two different points and finite thicknesses".into()))?;
-    let reach = match ramp.slope() {
-        Some((dir, _)) => crate::measure::levels_along_direction(body, ramp.from(), dir)?,
-        None => [0.0, 0.0],
+    let (ramp, largest, plane) = match asked(body, from, from_thickness, to, to_thickness)? {
+        Asked::Even(thickness) => return crate::thicken(body, thickness, symmetric),
+        Asked::Varying { ramp, largest, plane } => (ramp, largest, plane),
     };
-    let [low, high] = ramp.range(reach);
-    if !(low > NO_THICKNESS || high < -NO_THICKNESS) {
-        return Err(KernelError::Invalid(format!(
-            "Thicken: the thickness runs from {} to {} mm across the sheet; it must stay on one side of zero everywhere on the sheet: \
-             move the points or change the thicknesses",
-            crate::blend::trimmed_mm(low),
-            crate::blend::trimmed_mm(high)
-        )));
-    }
-    // The thickness of largest magnitude on the sheet, with its sign.
-    let largest = if low > 0.0 { high } else { low };
-    if (high - low).abs() <= NO_THICKNESS {
-        return crate::thicken(body, largest, symmetric);
-    }
-    let plane = flat_sheet_plane(body)?;
     let n = plane.normal();
     // Past the largest thickness by as much again, so that every cut crosses the walls between
     // the near skin and the far one, clear of both.
@@ -76,6 +59,41 @@ pub fn thicken_tapered(body: &Body, from: Vec3, from_thickness: f64, to: Vec3, t
     }
     // The slab has every face of the sheet (`thicken_walls`); so must what the cuts leave of it.
     crate::surfaces::with_every_face(body, &|at| ramp.at(at), symmetric, made)
+}
+
+/// The thickness [`thicken_tapered`]'s inputs ask for, over the sheet they give.
+pub(crate) enum Asked {
+    /// The same all over the sheet: [`crate::thicken`]'s.
+    Even(f64),
+    /// Changing across a sheet that lies on `plane`, `largest` the thickness of largest magnitude
+    /// on it, with its sign.
+    Varying { ramp: ThicknessRamp, largest: f64, plane: Plane },
+}
+
+/// The thickness [`thicken_tapered`] is asked for on the sheet `body`, or its refusal of the
+/// points, of a thickness that doesn't stay on one side of zero, or of a sheet not on one plane.
+pub(crate) fn asked(body: &Body, from: Vec3, from_thickness: f64, to: Vec3, to_thickness: f64) -> Result<Asked> {
+    let ramp = ThicknessRamp::new(from, from_thickness, to, to_thickness)
+        .ok_or_else(|| KernelError::Invalid("Thicken: a thickness that varies needs two different points and finite thicknesses".into()))?;
+    let reach = match ramp.slope() {
+        Some((dir, _)) => crate::measure::levels_along_direction(body, ramp.from(), dir)?,
+        None => [0.0, 0.0],
+    };
+    let [low, high] = ramp.range(reach);
+    if !(low > NO_THICKNESS || high < -NO_THICKNESS) {
+        return Err(KernelError::Invalid(format!(
+            "Thicken: the thickness runs from {} to {} mm across the sheet; it must stay on one side of zero everywhere on the sheet: \
+             move the points or change the thicknesses",
+            crate::blend::trimmed_mm(low),
+            crate::blend::trimmed_mm(high)
+        )));
+    }
+    // The thickness of largest magnitude on the sheet, with its sign.
+    let largest = if low > 0.0 { high } else { low };
+    if (high - low).abs() <= NO_THICKNESS {
+        return Ok(Asked::Even(largest));
+    }
+    Ok(Asked::Varying { ramp, largest, plane: flat_sheet_plane(body)? })
 }
 
 /// The plane of the open sheet `body` when every face lies on one plane (that of face 0, facing
