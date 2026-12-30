@@ -1441,6 +1441,27 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// The flat sheet `body` (a body this kernel holds) thickened into a solid whose thickness is
+    /// `from.1` at the point `from.0` and changes at a constant rate to `to.1` at `to.0` (and on at
+    /// that rate past them), along the faces' normals (negative: against them), or half each way
+    /// when `symmetric`. The router has checked the inputs: the sheet is open, its faces lie on one
+    /// plane and face one way, and the thickness varies and stays on one side of zero on all of it.
+    /// One that is the same all over the sheet is asked of [`HeldKernel::thicken`].
+    ///
+    /// Held by this kernel, with its history over `[body]`: the skin in front is the offset of
+    /// every face of the sheet, and the skin behind it is those faces themselves (moved, when
+    /// `symmetric`). A slab cut back by the skin's plane has to say so itself, since the cut's own
+    /// history names the cutting plane there. `None`: the router runs solidcore's.
+    fn thicken_tapered(
+        &self,
+        _body: &dyn HeldBody,
+        _from: (crate::Vec3, f64),
+        _to: (crate::Vec3, f64),
+        _symmetric: bool,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
     /// A tool grown for a cut's clearance: the faces of the closed solid `body` (every face, or
     /// the faces nearest the points `faces`) moved `distance` along their outward normals
     /// (negative: in), the faces around them extended or trimmed to meet them; with `round`,
