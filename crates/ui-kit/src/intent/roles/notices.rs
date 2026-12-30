@@ -127,6 +127,7 @@ pub fn stack<'a>(
         "wheel_hint",
         "placement",
         "status",
+        "links_postponed",
         "computing",
     ] {
         if only.is_some_and(|one| one != name) {

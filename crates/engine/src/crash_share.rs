@@ -14,10 +14,42 @@ pub struct Shared {
     pub location: String,
     pub thread: String,
     pub environment: String,
+    pub memory: Option<String>,
     pub backtrace: Vec<String>,
     pub command: Value,
     /// Empty when nothing was replaced. Otherwise `Replaced before sharing: 1 path, 2 names`.
     pub replaced: String,
+}
+
+fn format_bytes_gib(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    if bytes >= (1 << 30) { format!("{:.2} GiB", bytes as f64 / GIB) } else { format!("{:.0} MiB", bytes as f64 / MIB) }
+}
+
+/// Purely numeric memory summary from `report["system"]["memory"]` (contains no paths or names).
+pub fn format_memory_line(memory: Option<&Value>) -> Option<String> {
+    let mem = memory?.as_object()?;
+    let get = |k: &str| mem.get(k).and_then(Value::as_u64);
+    let mut parts = Vec::new();
+    match (get("commit_used_bytes"), get("commit_limit_bytes")) {
+        (Some(used), Some(limit)) => {
+            let free = limit.saturating_sub(used);
+            parts.push(format!("commit {} / {} ({} free)", format_bytes_gib(used), format_bytes_gib(limit), format_bytes_gib(free)));
+        }
+        (Some(used), None) => parts.push(format!("commit {}", format_bytes_gib(used))),
+        (None, Some(limit)) => parts.push(format!("commit limit {}", format_bytes_gib(limit))),
+        (None, None) => {}
+    }
+    if let Some(priv_bytes) = get("process_private_bytes") {
+        parts.push(format!("app private {}", format_bytes_gib(priv_bytes)));
+    }
+    if let (Some(used), Some(limit)) = (get("exit_commit_used_bytes"), get("exit_commit_limit_bytes")) {
+        parts.push(format!("at exit {} / {}", format_bytes_gib(used), format_bytes_gib(limit)));
+    } else if let Some(limit) = get("exit_commit_limit_bytes") {
+        parts.push(format!("exit commit limit {}", format_bytes_gib(limit)));
+    }
+    (!parts.is_empty()).then(|| format!("Memory: {}", parts.join(", ")))
 }
 
 /// Redact `report` for a draft. `report` itself is not changed.
@@ -36,12 +68,13 @@ pub fn for_draft(report: &Value) -> Shared {
         if unclean_exit && unknown_command { "?".to_string() } else { share.prose(report.get("location").and_then(Value::as_str).unwrap_or("?")) };
     let thread = share.prose(report.get("thread").and_then(Value::as_str).unwrap_or("?"));
     let environment = share.prose(report.pointer("/system/environment").and_then(Value::as_str).unwrap_or("?"));
+    let memory = format_memory_line(report.pointer("/system/memory"));
     let backtrace = report
         .get("backtrace")
         .and_then(Value::as_array)
         .map(|frames| frames.iter().filter_map(Value::as_str).take(25).map(|frame| share.prose(frame)).collect())
         .unwrap_or_default();
-    Shared { message, location, thread, environment, backtrace, command, replaced: share.summary() }
+    Shared { message, location, thread, environment, memory, backtrace, command, replaced: share.summary() }
 }
 
 struct Share {

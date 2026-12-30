@@ -21,6 +21,13 @@ pub fn available_memory_bytes() -> Option<u64> {
     if let Some(forced) = OVERRIDE.with(Cell::get) {
         return forced;
     }
+    if let Some(forced) = solidcraft_kernel_api::memory::host_memory_override() {
+        return forced.and_then(solidcraft_kernel_api::memory::HostMemory::available_bytes);
+    }
+    // The app's own reader knows what is left of the commit limit, with or without a page file.
+    if let Some(free) = solidcraft_kernel_api::memory::probe_host_memory().and_then(solidcraft_kernel_api::memory::HostMemory::available_bytes) {
+        return Some(free);
+    }
     #[cfg(not(target_arch = "wasm32"))]
     {
         let Ok(mut system) = sysinfo::System::new() else {
@@ -93,6 +100,22 @@ mod tests {
         // Commit exceeds physical RAM: remaining commit headroom caps available RAM.
         assert_eq!(windows_headroom(42 * GB, 15 * GB, 128 * MB), 128 * MB);
         assert_eq!(windows_headroom(2 * GB, GB, 8 * GB), 2 * GB);
+    }
+
+    #[test]
+    fn host_memory_respects_commit_limit_without_pagefile() {
+        const GB: u64 = 1 << 30;
+        const MB: u64 = 1 << 20;
+        // System has 128 GiB RAM and no pagefile (CommitLimit == 128 GiB), plenty of physical
+        // standby/available RAM (16 GiB), yet commit charge leaves only 42 MiB.
+        let sample = solidcraft_kernel_api::memory::HostMemory {
+            ram_available_bytes: Some(16 * GB),
+            ram_total_bytes: Some(128 * GB),
+            commit_used_bytes: Some(128 * GB - 42 * MB),
+            commit_limit_bytes: Some(128 * GB),
+            process_private_bytes: Some(12 * GB),
+        };
+        assert_eq!(solidcraft_kernel_api::memory::with_host_memory_for_test(Some(sample), available_memory_bytes), Some(42 * MB));
     }
 
     #[test]
