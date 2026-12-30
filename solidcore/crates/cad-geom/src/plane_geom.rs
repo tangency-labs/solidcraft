@@ -461,6 +461,29 @@ pub fn swept_through(plane: &Plane, from: &[Vec3], to: &[Vec3], tol: f64) -> boo
     touching.any(|&p| (p - first).len() > tol)
 }
 
+/// Whether a flat wall closes to nothing at one of its corners as it and the flat face `next`, which
+/// it meets there across its width, both move by `along` along their normals. The line from `at` (the
+/// corner of the wall beside the face that stays) to `far` is the edge that staying face goes on
+/// along: the wall is gone there once the moved `next` crosses that line before the moved wall does.
+/// `Some(true)` for a wall with the staying face and `next` both turned back behind it (a ridge),
+/// `Some(false)` with both turned up before it (a trough), `None` where the wall is still there, where
+/// the two turn different ways, or where `next` does not cross between the corner and `far`.
+#[must_use]
+pub fn closes_at_corner(
+    wall: &Plane,
+    next: &Plane,
+    [at, far]: [Vec3; 2],
+    along: f64,
+) -> Option<bool> {
+    // along the line, 0 at the corner and 1 at the far end, the moved next face crosses at `t`
+    let (from, to) = (next.height(at), next.height(far));
+    let t = (along - from) / (to - from);
+    let (side, crossing) = (wall.height(far), wall.height(far) * t);
+    let behind = side < 0.0;
+    let gone = t.is_finite() && t < 1.0 && behind == (from < 0.0) && (crossing <= along) == behind;
+    gone.then_some(behind)
+}
+
 /// Orient a unit normal towards a unit direction and report whether it was flipped.
 /// Within `tol` of perpendicular in dot product, retain the previous orientation.
 #[must_use]
@@ -1680,6 +1703,48 @@ mod tests {
                 [16_000_000, 0, 0, 16_000_000]
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod closes_at_corner_tests {
+    use super::*;
+
+    /// A wall y = 0 from x = 10 to x = 11. The staying face goes on straight up from its corner at
+    /// x = 10, and the next one leans up from x = 11, 4 up for 3 along. Moved by d, that one passes
+    /// x = 10 at (5d - 4) / 3, and the wall is at d: they meet there at d = 2. And the same mirrored
+    /// in y = 0, moved by -d.
+    #[test]
+    fn a_wall_closes_once_the_next_face_passes_its_corner() {
+        let v = Vec3::new;
+        for (up, behind) in [(1.0, false), (-1.0, true)] {
+            let wall = Plane {
+                origin: v(10.0, 0.0, 0.0),
+                x: Vec3::Z,
+                y: Vec3::X,
+            };
+            let next = Plane {
+                origin: v(11.0, 0.0, 0.0),
+                x: Vec3::Z,
+                y: v(0.6, 0.8 * up, 0.0),
+            };
+            assert!((wall.normal() - Vec3::Y).len() < 1e-12);
+            let line = [v(10.0, 0.0, 0.0), v(10.0, 30.0 * up, 0.0)];
+            assert_eq!(closes_at_corner(&wall, &next, line, up * 1.99), None);
+            assert_eq!(
+                closes_at_corner(&wall, &next, line, up * 2.01),
+                Some(behind)
+            );
+            // the other way the wall grows
+            assert_eq!(closes_at_corner(&wall, &next, line, up * -2.01), None);
+            // the staying face ends before the next one crosses it
+            let short = [line[0], v(10.0, up, 0.0)];
+            assert_eq!(closes_at_corner(&wall, &next, short, up * 2.01), None);
+            // the staying face turns the other way
+            let other = [line[0], v(10.0, -30.0 * up, 0.0)];
+            assert_eq!(closes_at_corner(&wall, &next, other, up * 2.01), None);
+            assert_eq!(closes_at_corner(&wall, &next, line, f64::NAN), None);
+        }
     }
 }
 

@@ -315,16 +315,7 @@ fn closing(body: &Body, edges: &[Vec<usize>], own: &[usize], wall: usize, moving
         let on = |e: &usize| edges.get(*e).is_some_and(|f| f.contains(&stays) && f.contains(&cap)) && ends(*e).is_some_and(|e| e.contains(&at));
         let far = ends((0..edges.len()).find(on)?)?.into_iter().find(|&v| v != at)?;
         let point = |v: u32| record.vertices.get(v as usize).map(|v| Vec3::from(v.point));
-        let (at, far) = (point(at)?, point(far)?);
-        // Along that line, 0 at the corner and 1 at the far end, the moved next wall crosses at `t`.
-        let (from, to) = (next_plane.height(at), next_plane.height(far));
-        let t = (along - from) / (to - from);
-        let (side, corner) = (plane.height(far), plane.height(far) * t);
-        let out = side < 0.0;
-        if !t.is_finite() || t >= 1.0 || out != (from < 0.0) || (corner <= along) != out {
-            return None;
-        }
-        turns.insert(out);
+        turns.insert(cad_geom::plane_geom::closes_at_corner(&plane, &next_plane, [point(at)?, point(far)?], along)?);
     }
     (turns.len() == 1).then_some([stays, next])
 }
