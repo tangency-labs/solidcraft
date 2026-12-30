@@ -5862,7 +5862,8 @@ fn plane_on(s: &mut Session, component: u64, face: Value) -> u64 {
 /// The outcomes that the coverage report of `annotation.check` has for the rule turned_part on `plane`.
 fn turned_part_rows(s: &mut Session, plane: u64) -> Vec<Value> {
     let report = run(s, "annotation.check", json!({"coverage": true}))["coverage"].clone();
-    let of = |r: &&Value| r["key"]["rule"] == "turned_part" && r["key"]["id"] == plane.to_string();
+    let id = plane.to_string();
+    let of = |r: &&Value| r["key"]["rule"] == "turned_part" && r["key"]["id"] == id;
     report["rows"].as_array().unwrap().iter().filter(of).map(|r| r["outcome"].clone()).collect()
 }
 
