@@ -9,6 +9,8 @@
 //! pull: its field has no arrow. An arrow that points at the viewer is not drawn, as it could not
 //! be pulled. An arrow whose tip would lie on another one starts further out on its own line, so
 //! each can be taken where many stand close together ([`stands`]).
+//!
+//! The Hole window's sizes are pulled with the same arrows ([`hole`]).
 
 use cad_values::Vec3;
 use egui::{Id, Pos2};
@@ -20,11 +22,13 @@ use crate::dialogs::{Dialog, Kind};
 use crate::place_gizmo::primitive::sizes::{Size, sizes, text_mut};
 use crate::viewport::Proj;
 
+pub(crate) mod hole;
+
 /// An arrow shorter than this on screen (logical points) points at the viewer, or nearly.
-const SHORTEST: f32 = 10.0;
+pub(super) const SHORTEST: f32 = 10.0;
 
 /// How far out an arrow in the way of another moves at a time (logical points), and how many
-/// places it tries.
+/// places it tries, at the arrows' usual size.
 const STEP_OUT: f32 = 20.0;
 const PLACES: u8 = 8;
 
@@ -34,6 +38,8 @@ const PLACES: u8 = 8;
 struct Stand {
     wall: Pos2,
     clear: f32,
+    /// It runs there from `wall`, where the size is zero, instead.
+    runs: bool,
 }
 
 /// The size whose arrow ([`arrow_id`]) was pulled last, in the window opened as `opened`; `held`
@@ -67,6 +73,9 @@ const HANDLES: &[(&str, &str)] = &[
     ("top_z_max", "size:top_z_max"),
     ("pitch", "size:pitch"),
     ("coil_height", "size:height"),
+    ("cb_diameter", "size:cb_diameter"),
+    ("cb_depth", "size:cb_depth"),
+    ("cs_diameter", "size:cs_diameter"),
 ];
 
 fn handle_name(key: &str) -> &'static str {
@@ -85,11 +94,11 @@ fn arrow_id(key: &str) -> Id {
 /// A click on an arrow is the view's (`view` is its response), which picks what lies under it: only
 /// a pull is the arrow's. egui gives no click to what is under a widget that takes drags.
 pub(crate) fn pass_click(app: &SolveApp, view: &mut egui::Response) {
-    if !matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Primitive { .. })) {
+    if !matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Primitive { .. } | Kind::Hole { .. })) {
         return;
     }
     let Some(id) = view.ctx.drag_stopped_id() else { return };
-    let ours = HANDLES.iter().any(|(key, _)| arrow_id(key) == id);
+    let ours = HANDLES.iter().any(|(key, _)| arrow_id(key) == id) || hole::sides_id() == id;
     if ours && view.contains_pointer() && view.ctx.input(|i| i.pointer.primary_clicked()) {
         view.flags.insert(egui::response::Flags::CLICKED);
     }
@@ -104,6 +113,17 @@ fn side(app: &SolveApp, proj: &Proj, at: Vec3, axis: Option<Vec3>) -> Option<Vec
     let toward = right + up * 2.0;
     let arr = |v: Vec3| [v.x, v.y, v.z];
     cad_geom::dimension::outline_side(arr(axis), arr(sight), arr(toward)).map(|[x, y, z]| Vec3::new(x, y, z))
+}
+
+/// Whether the handle `id` is being pulled, which Esc then takes back: only once it moves, as a
+/// press alone is a click, and picks what is under it.
+fn pulling(ctx: &egui::Context, d: &mut Dialog, id: Id) -> bool {
+    let moved = ctx.data(|m| m.get_temp::<bool>(id.with("stem moved"))).unwrap_or(false);
+    let pulls = moved && !d.drag_undo.rests() && crate::motion::primary_dragging(ctx, id);
+    if pulls {
+        d.drag_undo.pulls();
+    }
+    pulls
 }
 
 /// Draw the arrows, take their drags, and show the value of the one pulled last. Returns what they
@@ -122,21 +142,19 @@ pub(super) fn show(
         return covered;
     }
     let ctx = ui.ctx().clone();
+    let scale = super::arrow_scale(&ctx);
     let before = ctx.data(|m| m.get_temp::<Pulled>(pulled_id())).filter(|p| p.opened == d.opened);
     let mut pulled = before.map(|p| Pulled { held: false, ..p });
     // Where the value box of the size pulled last hangs: the arrow's tail and tip.
     let mut hangs = None;
     let stands = stands(app, &ctx, proj, d, &sizes);
     for (size, stand) in sizes.iter().zip(stands) {
-        let drawn = stand.and_then(|stand| pull(app, ui, painter, proj, d, size, stand, grid_ctx));
+        let drawn = stand.and_then(|stand| pull(app, ui, painter, proj, d, size, stand, first_inks(), grid_ctx));
         if let Some(line) = drawn {
-            covered.push(super::arrow_grab(line.0, line.1));
+            covered.push(super::arrow_grab(line.0, line.1, scale));
         }
         let id = arrow_id(size.key);
-        // Only once it moves: a press alone is a click, and picks what is under it.
-        let moved = ctx.data(|m| m.get_temp::<bool>(id.with("stem moved"))).unwrap_or(false);
-        if moved && !d.drag_undo.rests() && crate::motion::primary_dragging(&ctx, id) {
-            d.drag_undo.pulls();
+        if pulling(&ctx, d, id) {
             pulled = Some(Pulled { opened: d.opened, arrow: id, held: true });
             hangs = None;
         }
@@ -162,8 +180,8 @@ pub(super) fn show(
     let label = crate::dialogs::primitive_label(size.key);
     let mut obstacles = crate::place_gizmo::value_box_obstacles(app, d);
     obstacles.extend_from_slice(&covered);
-    let place = BoxPlace { handles: Some(super::arrow_grab(tail, tip)), handle_obstacles: &obstacles, ..super::box_place(app, proj) };
-    let rect = super::keep_in_view(super::past_arrow(tail, tip, super::box_size(ui, area, label, None)), place.view);
+    let place = BoxPlace { handles: Some(super::arrow_grab(tail, tip, scale)), handle_obstacles: &obstacles, ..super::box_place(app, proj) };
+    let rect = super::keep_in_view(super::past_arrow(tail, tip, super::box_size(ui, area, label, None), scale), place.view);
     let at = crate::place_gizmo::yield_box(ui, tip, super::clear_of_dialog(rect, place).min);
     if let Some(text) = text_mut(d, size.key) {
         super::value_box_with(ui, label, text, at, pulled.held, false, BoxPlace { dialog: None, ..place });
@@ -189,7 +207,8 @@ fn stands(app: &SolveApp, ctx: &egui::Context, proj: &Proj, d: &Dialog, sizes: &
     let half_height = app.cam.half_height();
     let held = |size: &Size| crate::motion::primary_dragging(ctx, arrow_id(size.key));
     // As near as a press on one arrow's tip and one on another's stem come.
-    let apart = super::ARROW_TIP * 0.5 + super::ARROW_STEM_REACH;
+    let scale = super::arrow_scale(ctx);
+    let apart = (super::ARROW_TIP * 0.5 + super::ARROW_STEM_REACH) * scale;
     let mut taken: Vec<(Pos2, Pos2)> = Vec::new();
     let mut order: Vec<(usize, &Size)> = sizes.iter().enumerate().collect();
     order.sort_by_key(|(_, size)| !held(size));
@@ -199,7 +218,7 @@ fn stands(app: &SolveApp, ctx: &egui::Context, proj: &Proj, d: &Dialog, sizes: &
         let at = wall(size, Some(l));
         let Some(tail) = proj.to_screen(at) else { continue };
         let line = |clear: f32| {
-            let tip = proj.to_screen(at + size.wall.dir * super::px_length(proj, half_height, super::ARROW_STUB + clear))?;
+            let tip = proj.to_screen(at + size.wall.dir * super::px_length(proj, half_height, super::ARROW_SHORTEST * scale + clear))?;
             Some((super::arrow_start(tail, tip, clear), tip))
         };
         if line(0.0).is_none_or(|(_, tip)| (tip - tail).length() < SHORTEST) && !held(size) {
@@ -215,13 +234,19 @@ fn stands(app: &SolveApp, ctx: &egui::Context, proj: &Proj, d: &Dialog, sizes: &
         let clear = if held(size) {
             ctx.data(|m| m.get_temp::<f32>(kept)).unwrap_or(first)
         } else {
-            (0..PLACES).map(|k| first + STEP_OUT * f32::from(k)).find(|clear| line(*clear).is_some_and(free)).unwrap_or(first)
+            (0..PLACES).map(|k| first + STEP_OUT * scale * f32::from(k)).find(|clear| line(*clear).is_some_and(free)).unwrap_or(first)
         };
         ctx.data_mut(|m| m.insert_temp(kept, clear));
         taken.extend(line(clear));
-        found.push((i, Stand { wall: tail, clear }));
+        found.push((i, Stand { wall: tail, clear, runs: false }));
     }
     (0..sizes.len()).map(|i| found.iter().find(|(k, _)| *k == i).map(|(_, stand)| *stand)).collect()
+}
+
+/// An arrow's colours at rest and while hovered or pulled, as every tool's main arrow has them.
+pub(super) fn first_inks() -> [egui::Color32; 2] {
+    let t = Tokens::get();
+    [t.manipulator, t.accent]
 }
 
 /// One size's arrow: its drag writes the field. Where it starts and its tip on the screen.
@@ -234,6 +259,7 @@ fn pull(
     d: &mut Dialog,
     size: &Size,
     stand: Stand,
+    ink: [egui::Color32; 2],
     grid_ctx: solidcraft_engine::view::GridDrawContext,
 ) -> Option<(Pos2, Pos2)> {
     let l = size.mm?;
@@ -241,7 +267,6 @@ fn pull(
     let half_height = app.cam.half_height();
     let rests = d.drag_undo.rests();
     let text = text_mut(d, size.key)?;
-    let t = Tokens::get();
     let line = ArrowLine {
         base: size.wall.base,
         bs: stand.wall,
@@ -249,16 +274,20 @@ fn pull(
         l,
         signed: false,
         clear_px: stand.clear,
+        keep_clear: false,
         look: ArrowLook::Plain,
         max: None,
         head_on_value: false,
         give_way: None,
         base_dot: false,
-        wall: Some(Wall { share: size.wall.share, range: size.range, handle: handle_name(size.key), rests }),
+        rests,
+        wall: Some(Wall { share: size.wall.share, range: size.range, runs: stand.runs, handle: handle_name(size.key) }),
     };
     let decimals = app.preferences.length_decimals;
-    let ink = [t.manipulator, t.accent];
     let (tip, ..) = super::drag_arrow_to(&app.session.doc, ui, painter, proj, line, id, half_height, grid_ctx, &[], decimals, text, ink)?;
+    if stand.runs {
+        return Some((stand.wall, tip));
+    }
     // The wall as it is now: a pull has just moved it.
     let now = crate::length_input::eval(&app.session.doc, text, solidcraft_engine::doc::expr::Kind::Length).ok();
     Some((super::arrow_start(proj.to_screen(wall(size, now))?, tip, stand.clear), tip))
