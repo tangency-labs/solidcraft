@@ -139,7 +139,7 @@ fn split_all(s: &mut Session, p: &Value) -> Result<Value> {
         if s.doc.links.contains_key(&c.id) {
             continue;
         }
-        if let Some(why) = s.extract_refusal(c.id) {
+        if let Some(why) = s.split_refusal(c.id) {
             kept.push(KeptComponent { component: c.id, name: c.name.clone(), why });
             continue;
         }

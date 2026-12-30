@@ -242,7 +242,7 @@ pub(crate) fn split_refusal(app: &SolveApp) -> Option<String> {
     if app.session.path.is_none() {
         return Some(app.tr_label("ui.split_part_files_save_first").to_string());
     }
-    let any = doc.components.iter().any(|c| c.id != 0 && c.parent == 0 && !doc.links.contains_key(&c.id) && app.session.can_extract(c.id));
+    let any = doc.components.iter().any(|c| c.id != 0 && c.parent == 0 && !doc.links.contains_key(&c.id) && app.session.split_refusal(c.id).is_none());
     (!any).then(|| app.tr_label("ui.split_part_files_none").to_string())
 }
 

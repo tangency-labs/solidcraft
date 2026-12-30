@@ -996,7 +996,7 @@ pub struct ExtractResult {
     pub file: String,
     /// The component's bodies, by name.
     pub bodies: Vec<String>,
-    /// What stays behind in this design.
+    /// What stays behind in this design, and what the component no longer follows there.
     pub notices: Vec<String>,
     /// Joints to check.
     pub warnings: Vec<String>,
