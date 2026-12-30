@@ -1444,7 +1444,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     // The checks of what the script imported end before anything is checked, written or
     // measured, as those of the design it opened did (`load_with`).
     settle_import_checks(&mut s);
-    check_sketch_fonts(&s, args)?;
+    check_sketches(&s, args)?;
     // A feature that fails leaves the bodies as they were before it (a parameter change can
     // break a feature without failing the command that made it): writing them would hand out
     // the wrong part with success, so fail the run unless asked to write it anyway.
@@ -2051,9 +2051,14 @@ fn with_schemas(s: &mut Session, list: Value) -> Result<Value, String> {
     Ok(Value::Array(out))
 }
 
+/// Names on stderr, `--quiet` or not, each sketch whose solve failed in the finished design (#44693).
+/// Such a sketch stays as it was, in part or whole, or turns a side over, and its feature only warns,
+/// so what is built on it can be in the wrong place without any feature failing. A missing font is
+/// said and, when asked, stopped at.
+///
 /// Only recheck fonts on sketches with a warning. The same lookup as the sketch distinguishes
 /// a missing face from a missing glyph or a lost projection without parsing the warning text.
-fn check_sketch_fonts(s: &Session, args: &[String]) -> Result<(), String> {
+fn check_sketches(s: &Session, args: &[String]) -> Result<(), String> {
     use solidcraft_engine::sketch::{LinkSource, font_data_saved};
 
     let state = s.model.state();
@@ -2065,10 +2070,16 @@ fn check_sketch_fonts(s: &Session, args: &[String]) -> Result<(), String> {
             let LinkSource::Text { font, style, .. } = &link.source else { return false };
             matches!(font_data_saved(font.as_deref(), style.bold, style.italic), Ok((_, Some(_))))
         });
-        if missing {
+        let stayed = !sketch.report.keeps_orientation() || !sketch.report.wires_ok();
+        if stayed {
+            solidcraft_engine::note!(
+                "{}: warning: {warning}; the sketch did not follow as its constraints ask, so what is built on it may be in the wrong place",
+                result.name
+            );
+        } else if missing {
             solidcraft_engine::note!("{}: warning: {warning}", result.name);
-            warned = true;
         }
+        warned |= missing;
     }
     if warned && args.iter().any(|a| a == "--fail-on-missing-fonts") {
         return Err("stopping on missing sketch fonts (--fail-on-missing-fonts)".into());
@@ -2121,7 +2132,7 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
     if json_out.is_some() || !args.iter().any(|a| a == "--quiet") {
         print_json(&out, json_out)?;
     }
-    check_sketch_fonts(&s, args)?;
+    check_sketches(&s, args)?;
     // The report shows a failing feature in `timeline[].error` and a body the kernel can't measure
     // in `bodies[].error`; the exit status says so too, as `run`'s does, so a script that checks
     // only the status doesn't take a broken rebuild for a good one. `--allow-errors` keeps status 0
