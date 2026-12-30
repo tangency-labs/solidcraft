@@ -3920,6 +3920,9 @@ fn an_uncapped_cut_leaves_an_outer_loop_and_the_bores() {
     let plane = json!({"origin": [0, 0, 5], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
     let reply = run(&mut s, "mesh.cut", json!({"body": body, "plane": plane}));
     assert_eq!((&reply["loops"], &reply["cap_triangles"]), (&json!(2), &json!(0)));
+    // The way the plane faces is shown in the middle of the plate, not of the bore, whose loop has more points.
+    let report = s.model.state().mesh_cuts[&reply["feature"].as_u64().unwrap()].clone();
+    assert!((report.middle().unwrap() - Vec3::new(20.0, 12.0, 5.0)).length() < 1e-4, "{:?}", report.middle());
     for side in ["positive", "negative"] {
         let half = facets_of(&s, reply[side]["body"].as_str().unwrap());
         let open = open_edges(&half);

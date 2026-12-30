@@ -6077,7 +6077,8 @@ impl Session {
             // bodies by body, past the bodies it left out, and a Cut Mesh by side.
             let has_skip = matches!(&f.kind, solidcraft_doc::FeatureKind::Import { skip, .. } if !skip.is_empty())
                 || matches!(f.kind, solidcraft_doc::FeatureKind::FrameEndPlate { .. } | solidcraft_doc::FeatureKind::FrameJointPlate { .. })
-                || (matches!(f.kind, solidcraft_doc::FeatureKind::Mirror { .. } | solidcraft_doc::FeatureKind::MeshCut { .. }) && !left_out.is_empty());
+                || (matches!(f.kind, solidcraft_doc::FeatureKind::Mirror { .. } | solidcraft_doc::FeatureKind::MeshCut { .. })
+                    && !left_out.is_empty());
             if !has_skip {
                 if made.len() <= f.body_names.len() && f.body_names.iter().zip(&made).all(|(slot, &name)| slot == name) {
                     continue;

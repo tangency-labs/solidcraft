@@ -100,9 +100,7 @@ impl Loop {
                     0 => return None,
                     side => inside ^= (side > 0) == (b[1] > a[1]),
                 }
-            } else if a[1] == p[1] && b[1] == p[1] && (a[0] <= p[0]) != (b[0] < p[0]) {
-                return None;
-            } else if a == p {
+            } else if a == p || a[1] == p[1] && b[1] == p[1] && (a[0] <= p[0]) != (b[0] < p[0]) {
                 return None;
             }
         }

@@ -247,19 +247,15 @@ pub(crate) fn draw(app: &SolveApp, painter: &Painter, proj: &crate::viewport::Pr
         return;
     }
     let t = solidcraft_theme::Tokens::get();
-    let mut fill = egui::Mesh::default();
-    let mut edges = Vec::new();
-    for corners in &found.caps {
-        let [Some(a), Some(b), Some(c)] = corners.map(|p| proj.to_screen(p)) else { continue };
-        let Ok(first) = u32::try_from(fill.vertices.len()) else { break };
-        for p in [a, b, c] {
-            fill.colored_vertex(p, t.sel_edge.gamma_multiply(0.25));
-        }
-        fill.add_triangle(first, first + 1, first + 2);
-        edges.push(Shape::closed_line(vec![a, b, c], Stroke::new(0.75, t.sel_edge.gamma_multiply(0.6))));
-    }
-    painter.add(Shape::mesh(fill));
-    painter.extend(edges);
+    let caps: Vec<_> = found
+        .caps
+        .iter()
+        .filter_map(|corners| match corners.map(|p| proj.to_screen(p)) {
+            [Some(a), Some(b), Some(c)] => Some([a, b, c]),
+            _ => None,
+        })
+        .collect();
+    painter.extend(cap_shapes(&caps, t.sel_edge));
     for rim in &found.rims {
         let stroke = Stroke::new(2.0, if rim.open.is_some() { t.warning } else { t.sel_edge });
         for line in screen_lines(&rim.points, rim.closed, proj) {
@@ -280,6 +276,29 @@ pub(crate) fn draw(app: &SolveApp, painter: &Painter, proj: &crate::viewport::Pr
             painter.arrow(from, along.normalized() * ARROW, Stroke::new(2.0, t.sel_edge));
         }
     }
+}
+
+/// The most triangles of a fill shown with their edges: more would merge into a surface.
+const EDGES_SHOWN: usize = 4000;
+
+/// The triangles that fill a cut, with their edges. Each edge is a line of its own: a fill has
+/// triangles as thin as a hair, and an outline's joined corners would stick out of them far across
+/// the view.
+pub(crate) fn cap_shapes(triangles: &[[egui::Pos2; 3]], color: Color32) -> Vec<Shape> {
+    let mut fill = egui::Mesh::default();
+    for corners in triangles {
+        let Ok(first) = u32::try_from(fill.vertices.len()) else { break };
+        for p in corners {
+            fill.colored_vertex(*p, color.gamma_multiply(0.25));
+        }
+        fill.add_triangle(first, first + 1, first + 2);
+    }
+    let mut shapes = vec![Shape::mesh(fill)];
+    if triangles.len() <= EDGES_SHOWN {
+        let stroke = Stroke::new(0.75, color.gamma_multiply(0.6));
+        shapes.extend(triangles.iter().flat_map(|[a, b, c]| [[*a, *b], [*b, *c], [*c, *a]]).map(|edge| Shape::line_segment(edge, stroke)));
+    }
+    shapes
 }
 
 /// The arrow's length on the screen.

@@ -38,12 +38,15 @@ pub struct MeshCutReport {
 }
 
 impl MeshCutReport {
-    /// The middle of the cut's longest contour, where its direction is shown.
+    /// The middle of the cut's largest contour, where its direction is shown: a plate's outline, not
+    /// a bore in it, whose circle can have more points.
     pub fn middle(&self) -> Option<Vec3> {
-        let points = &self.rims.iter().max_by_key(|rim| rim.points.len())?.points;
-        let mut bounds = cad_geom::Aabb3::EMPTY;
-        points.iter().for_each(|p| bounds.add(*p));
-        (!bounds.is_empty()).then(|| bounds.center())
+        let bounds = self.rims.iter().map(|rim| {
+            let mut bounds = cad_geom::Aabb3::EMPTY;
+            rim.points.iter().for_each(|p| bounds.add(*p));
+            bounds
+        });
+        bounds.filter(|b| !b.is_empty()).max_by(|a, b| a.diagonal().total_cmp(&b.diagonal())).map(|b| b.center())
     }
 }
 

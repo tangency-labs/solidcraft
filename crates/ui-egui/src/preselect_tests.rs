@@ -9147,6 +9147,27 @@ fn cut_mesh_previews_the_cut_and_makes_the_kept_sides() {
     assert!(matches!(saved, FeatureKind::MeshCut { keep: MeshCutKeep::Negative, flip: true, cap: true, .. }), "{saved:?}");
 }
 
+/// The triangles that fill a cut can be thin as a hair: their edges stay on them, where an outline's
+/// sharp corners shot across the view.
+#[test]
+fn cut_mesh_draws_thin_fill_triangles_without_spikes() {
+    let thin = [egui::pos2(100.0, 100.0), egui::pos2(300.0, 100.0), egui::pos2(300.0, 100.05)];
+    let clip_rect = egui::Rect::EVERYTHING;
+    let shapes = crate::dialogs_mesh_cut::cap_shapes(&[thin], egui::Color32::WHITE);
+    let clipped = shapes.into_iter().map(|shape| egui::epaint::ClippedShape::new(clip_rect, shape)).collect();
+    let ctx = egui::Context::default();
+    let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
+    let near = egui::Rect::from_points(&thin).expand(3.0);
+    let mut drawn = 0;
+    for primitive in ctx.tessellate(clipped, 1.0) {
+        if let egui::epaint::Primitive::Mesh(mesh) = primitive.primitive {
+            drawn += mesh.vertices.len();
+            assert!(mesh.vertices.iter().all(|v| near.contains(v.pos)), "{:?}", mesh.vertices.iter().map(|v| v.pos).collect::<Vec<_>>());
+        }
+    }
+    assert!(drawn > 3, "the fill and its edges are drawn");
+}
+
 /// A cut that runs out at an opening of the mesh can't be filled there: the dialog counts such
 /// contours and says why, and so does the status line once the pieces are made.
 #[test]

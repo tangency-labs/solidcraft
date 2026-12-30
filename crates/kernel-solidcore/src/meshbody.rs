@@ -188,7 +188,7 @@ pub fn cut_mesh(body: &Body, origin: Vec3, normal: Vec3, keep: MeshCutKeep, cap:
         MeshCutKeep::Negative => Keep::Negative,
         MeshCutKeep::Both => Keep::Both,
     };
-    let fill = |loops: &[Vec<[f64; 2]>]| solidcore_tess::triangulate_planar(loops).ok();
+    let fill = |loops: &[Vec<[f64; 2]>]| solidcore_tess::triangulate_loops(loops).ok();
     let run = || solidcore_ops::cut_mesh(source, [origin, normal].map(|v| [v.x, v.y, v.z]), keep, MAX_TRIANGLES, cap.then_some(fill));
     let (cut, capped) = match solidcraft_smlib::stop::token() {
         Some(token) => solidcore_ops::cancel::within(&token, run),
@@ -631,6 +631,34 @@ mod cut_tests {
         let (kept, cap) = normals.split_at(normals.len() - cut.cap_triangles);
         assert!(kept.iter().flatten().all(|n| n.dist(shade) < 1e-12));
         assert!(cap.iter().flatten().all(|n| n.dist(Vec3::new(0.0, 0.0, 1.0)) < 1e-12), "a cap is flat");
+    }
+
+    /// A ring of 2 x 12 x 12 facets with radii 40 and 15, cut on the slant: the cut has points in a
+    /// row but for rounding, where a triangle of its fill is thinner than its own middle can say on
+    /// which side of the loop it is.
+    #[test]
+    fn the_cut_of_a_round_mesh_is_filled_where_its_points_lie_in_a_row() {
+        const N: u32 = 12;
+        let angle = |i: u32, shift: f64| std::f64::consts::TAU * (f64::from(i) + shift) / f64::from(N);
+        let (mut points, mut triangles) = (Vec::new(), Vec::new());
+        for i in 0..N {
+            for j in 0..N {
+                let (a, b) = (angle(i, 0.0), angle(j, 0.37));
+                let r = 40.0 + 15.0 * b.cos();
+                points.push(Vec3::from([r * a.cos(), r * a.sin(), 15.0 * b.sin()].map(|x| f64::from(x as f32))));
+                let at = |i: u32, j: u32| (i % N) * N + j % N;
+                triangles.extend([[at(i, j), at(i + 1, j), at(i + 1, j + 1)], [at(i, j), at(i + 1, j + 1), at(i, j + 1)]]);
+            }
+        }
+        let source = mesh_body(&points, &triangles).unwrap();
+        let cut = cut_mesh(&source, Vec3::new(0.0, 0.0, 3.0), Vec3::new(0.3, 0.2, 1.0), MeshCutKeep::Both, true).unwrap();
+        assert_eq!(cut.rims.iter().map(|r| (r.points.len(), r.closed, r.open)).collect::<Vec<_>>(), [(62, true, None)]);
+        // One loop without a hole takes two triangles fewer than it has points.
+        assert_eq!(cut.cap_triangles, 60);
+        let halves = [cut.positive.unwrap(), cut.negative.unwrap()];
+        assert!(halves.iter().all(Body::is_closed_mesh));
+        let sum: f64 = halves.iter().map(volume).sum();
+        assert!((sum - volume(&source)).abs() < 1e-6, "{sum}");
     }
 
     #[test]
