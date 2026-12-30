@@ -238,6 +238,34 @@ fn a_corners_setting_goes_to_the_piece_that_reaches_it() {
     assert_eq!(shown(&mut s).len(), 4);
 }
 
+/// One stroke of Trim cuts both lines of a sharp corner, and the piece that keeps the id of one is the far one: the
+/// corner keeps its setting all the same.
+#[test]
+fn a_stroke_through_both_lines_of_a_corner_keeps_its_setting() {
+    let mut s = Session::default();
+    // `l2` ends at the corner, 45 degrees from `l1`. The short lines cross each at 400 and 600 mm from it.
+    let across = |d: f64| ([d - 20.0, d + 20.0], [d + 20.0, d - 20.0]);
+    let (c, d) = (across(280.0), across(420.0));
+    let on_x = |x: f64| ([x, -30.0], [x, 30.0]);
+    let (a, b) = (on_x(400.0), on_x(600.0));
+    let corner = [("l1", [0.0, 0.0], [1000.0, 0.0]), ("l2", [700.0, 700.0], [0.0, 0.0])];
+    lines(&mut s, "S", &[corner[0], corner[1], ("a", a.0, a.1), ("b", b.0, b.1), ("c", c.0, c.1), ("d", d.0, d.1)]);
+    let tube = json!({"kind": "rect_tube", "width": 40, "height": 40, "wall": 3});
+    let corners = json!([{"members": ["l2", "l1"], "kind": "butt"}]);
+    let frame = json!({"sketch": "S", "profile": tube, "body_name": "Rail", "lines": ["l1", "l2"], "corner": "mitre", "corners": corners});
+    let frame = run(&mut s, "frame.member", frame)["feature"].as_u64().unwrap();
+    let stroke = json!([[500, -20], [500, 20], [370, 340], [340, 370]]);
+    let reply = run(&mut s, "sketch.trim.path", json!({"sketch": "S", "points": stroke}));
+    assert_eq!(reply["trimmed"].as_array().unwrap().len(), 2, "{reply}");
+    assert!(warnings(&reply).is_empty(), "{reply}");
+    all_built(&s);
+    assert_eq!(shown(&mut s).len(), 4);
+    let solidcraft_doc::FeatureKind::FrameMember { corners, .. } = &s.doc.feature(frame).unwrap().kind else { panic!() };
+    let members: Vec<&str> = corners.iter().flat_map(|c| c.lines()).collect();
+    assert_eq!((members.len(), members[1]), (2, "l1"), "{members:?}");
+    assert_ne!(members[0], "l2", "the piece with that id is the far one");
+}
+
 /// A Rotate Member step turns every piece: each new one has a step of its own right after, suppressed with it in the
 /// configurations. The rolled back end of the timeline stays where it was, also for a sketch open for an edit.
 #[test]

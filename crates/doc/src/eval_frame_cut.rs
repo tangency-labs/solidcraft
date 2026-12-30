@@ -150,7 +150,8 @@ impl CutFrames {
 
     /// Where member `id` of frame `f`, which may be a pair of points, runs beside a cut line.
     fn other_line(&self, f: &Feature, [before, after]: &Seen, id: &str) -> Option<(Vec3, Vec3)> {
-        if let Some(line) = line_of(after, id).or_else(|| line_of(before, id)) {
+        // One stroke of Trim can have cut both: as it ran before, else a piece of it that took its place already.
+        if let Some(line) = line_of(before, id).or_else(|| line_of(after, id)) {
             return Some(line);
         }
         let FeatureKind::FrameMember { pairs, .. } = &f.kind else { return None };
