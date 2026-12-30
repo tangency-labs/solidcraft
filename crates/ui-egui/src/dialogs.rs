@@ -3456,7 +3456,7 @@ impl Dialog {
     /// lies on that face (a circle's centre) is taken at the point, as a points input picks it.
     pub(crate) fn candidate_on(&self, s: &Session, h: &Hit, snap: Option<&FaceSnap>) -> Option<Sel> {
         if let Kind::Section { placement, .. } = &self.kind {
-            if !section::takes_picks(s, self) {
+            if !section::offers_picks(s, self) {
                 return None;
             }
             let item = self.active_input()?.accepts(h, s.active_sketch, |_, _| false)?;
@@ -4199,7 +4199,7 @@ impl Dialog {
     pub fn take_box(&mut self, s: &Session, sels: Vec<Sel>, add: bool) {
         self.drag_undo.picked();
         if let Kind::Section { placement, .. } = &self.kind {
-            if placement.target != 0 || !section::takes_picks(s, self) {
+            if placement.target != 0 || !section::offers_picks(s, self) {
                 return;
             }
             let mut items = if add { self.items() } else { Vec::new() };
