@@ -33,6 +33,11 @@ A two-leaf hinge: each leaf is a plate with a barrel along one edge, modelled as
 Components from Bodies**. Each body becomes a component of its own. The first is grounded (the pin
 beside it): it stays where it is while the others move.
 
+Only the bodies move this way: the sketches and features that built them stay where they were. To
+take them along, start **Create Components from Bodies** from the **ASSEMBLE** tab and tick **Move
+history along** (`history`). A sketch or a feature that something else still uses stays, and a
+message says why.
+
 <video src="../media/assemblies/components.mp4" autoplay loop muted playsinline controls width="100%" aria-label="Right-clicking the Bodies folder and choosing Create Components from Bodies: Leaf A and Leaf B become components, Leaf A grounded"></video>
 
 **2. Join them.** On the **ASSEMBLE** tab, click **Joint**. Click the end of Leaf B's barrel, then
@@ -102,7 +107,12 @@ drag: the part follows the pointer, the point you grabbed moving in the plane th
 faces the view, and stays where you let go, with its position captured. The whole drag is one
 step while the mode is open, and Escape during the drag puts the part back. The drag moves the outermost placement
 holding the part that is not grounded, whichever component is active: a part inside a free
-subassembly moves the whole subassembly, and a part inside a grounded one moves inside it. Moving a
+subassembly moves the whole subassembly, and a part inside a grounded one moves inside it. To move
+a subassembly that sits inside another, activate the component around it and set **Drag** (on the
+ribbon and the navigation bar) to **Active component's parts**: what sits directly in the active
+component moves, each subassembly there as one group, and everything outside it stays. Only joints
+inside the active component move a part then, and a free part that joints tie to one outside stays
+too. Moving a
 definition shared by several placements moves it in all of them, as Move does. A grounded part
 does not move, and a part that joints hold to something grounded moves only as far as its joints
 allow (below). Dragging any member of a chain joined to nothing grounded moves the whole chain,
@@ -802,14 +812,20 @@ opens, so there `component.update_links` is the way to bring in changed parts.
 
 To edit the source, right-click a linked component or occurrence in the Browser and choose
 **Open Linked Design**. It opens the part in another tab and reports if its file is missing.
+A component inside a linked subassembly also has **Open This Component's Design**: it opens the
+file that the subassembly links for this component, at any depth. When the component is no link
+there, it opens the design that holds it. It is under **Component** in the component's menu. Both
+rows are also under **Modify** in the menus of its bodies, faces, edges and placements in the 3D
+view.
 **Break Link** (`component.break_link`) brings the linked design's history in: its features,
 sketches, subcomponents, joints, looks and the user parameters they use become the component's
 own (a parameter whose name the assembly already has comes in as `w_2`), and the file is
 forgotten. The component keeps its name, every placement, the joints on it, the looks given in
 the assembly, and the named selections, datums and tolerance frames on its faces; links inside the linked design are broken the same way, so nothing stays linked.
 The dimensions, balloons and other annotations of the assembly's drawings stay on the part's
-edges and faces, with Undo and Redo too; one whose edge or face the history doesn't build reads
-lost, and a warning names its drawing. When the file can't be read, the component keeps its bodies without history and a warning names
+edges and faces, with Undo and Redo too; one whose edge or face the history doesn't build, or
+whose body sits in a subcomponent the part places more than once, reads lost, and a warning names
+its drawing. When the file can't be read, the component keeps its bodies without history and a warning names
 the file. A link that keeps a design's components is the exception: they are already components
 here, so they stay as ordinary components with the bodies the link read and the design's history
 is not brought in (it would add its components a second time; the reply's notices say so, and that
@@ -820,7 +836,8 @@ be carried over (folder, placement and weld suppression columns, for one), or, w
 table already, the rows that stay behind in the linked file. One
 undo step. `component.links` lists the links, whether their files are found, and whether they changed since
 the assembly last read them (`changed`). When a file can't be reached it also gives a
-`state` (`missing`, `unreadable` or `not_allowed`) and a `reason`. A linked component holds
+`state` (`missing`, `unreadable` or `not_allowed`) and a `reason`. With `component` it gives the
+design file of that one component, also of one inside a linked subassembly. A linked component holds
 the part's bodies only: its timeline, parameters and sheet-metal data (flat pattern, bend
 table) stay in the part's own design. What the link does carry are the values it asks the part
 to be built with: the selected configuration row and `parameters`, a map of the part's user
@@ -893,7 +910,8 @@ these things to one of its components:
 - make a component, a sketch or a feature inside it;
 - move a body or a sketch into it or out of it.
 
-To change something, open the linked design (**Open Linked Design** in the component's menu),
+To change something, open the linked design (**Open Linked Design** in the component's menu, or
+**Component › Open This Component's Design** for the component's own file),
 save it, and use **Update Links** here. **Update Links** adds the components that the linked
 design has gained. It removes the components that the linked design has lost. A joint that was
 made to a removed component is removed too, and the reply names it. The other components keep
@@ -1093,6 +1111,10 @@ that has only a free property named `finish` (as parts did before) shows that on
 is shown. Standard parts (`parts.insert`) get a
 part number from their standard and size (`ISO 4762 M6x20`, `GOST 7798-70 M12x60`, or a bearing's
 designation) and a description; **Change Part Size** renumbers them, keeping a field you changed yourself.
+Hex bolts, hex nuts and socket head cap screws from M8 to M30 also come with a fine pitch: pick it in
+the **Pitch** list of **Insert Part** or **Change Part Size** (scripts: `size: "M10x1"`). The pitch is in the name
+and the part number (`ISO 8676 M10x1x40`), so fine and coarse parts are separate rows of the bill of materials.
+A hole does not pick a fine pitch by itself: at a hole tapped M10x1, choose the size and pitch.
 
 **Bill of Materials** (`assembly.bom`, on the **INSPECT** panel) counts the placed components:
 

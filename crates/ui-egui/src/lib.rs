@@ -1137,6 +1137,9 @@ pub struct SolveApp {
     /// The agent's `engine.batch` being run, while it runs, when the save it ends with may be
     /// written on the worker (`control::handle_saving_off_thread`).
     batch_save_caller: Option<save_job::BatchCaller>,
+    /// The tab opened for the batch running now, whose first step starts another design over
+    /// unsaved work (`control::batch_beside`).
+    batch_beside: Option<documents::Beside>,
     /// The files Also save as STL, 3MF and STEP is writing beside designs just saved (see
     /// [`also_export`]).
     also_exports: Vec<also_export::Running>,
@@ -1787,6 +1790,7 @@ impl SolveApp {
             import_report: None,
             saving: None,
             batch_save_caller: None,
+            batch_beside: None,
             also_exports: Vec::new(),
             host_saves: Vec::new(),
             host_save_left_dirty: Default::default(),
@@ -3067,6 +3071,12 @@ impl SolveApp {
                         self.set_status(w.to_string(), false);
                     }
                 }
+                // It gave up with freedom left: the sketch alone doesn't say that more can be had.
+                id if deferred::auto_constrains(id) && v["stopped"] == true => {
+                    let count = v["dof"].as_u64().unwrap_or(0).to_string();
+                    let status = tr!(self, "ui.auto_constrain_stopped", count = &count).to_owned();
+                    self.set_localized_status(status, false);
+                }
                 // Saved items an edit or a delete took away are not selected: say how many.
                 "named_selection.apply" => {
                     if let (Some(name), Some(skipped)) = (v.get("selection").and_then(Value::as_str), v.get("skipped").and_then(Value::as_u64))
@@ -3079,8 +3089,9 @@ impl SolveApp {
                     }
                 }
                 // What a paste left out (a body transfer) or left attached outside the copy: the
-                // features are pasted, so nothing else would say it.
-                "timeline.paste" => {
+                // features are pasted, so nothing else would say it. A body whose history could not
+                // go into its new component with it: the component is made, and says so too (#37135).
+                "timeline.paste" | "component.from_bodies" => {
                     for n in v.get("notices").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
                         self.set_status(n.to_string(), false);
                     }
@@ -4928,6 +4939,13 @@ impl SolveApp {
             let _ = self.run_heavy(id, json!({}));
             return;
         }
+        // Auto Constrain solves the sketch many times over: off the window thread when slow.
+        if deferred::auto_constrains(id) {
+            if self.run_heavy(id, json!({})).is_err() {
+                self.restore_command_tab();
+            }
+            return;
+        }
         // Move Features to Component takes the features selected in the Browser or the History,
         // into the active component; started with none, it says so instead of the command's
         // "`features` must list 1...1000 features" (#18702).
@@ -5460,8 +5478,12 @@ impl SolveApp {
             return;
         }
         self.prepare_sketch_exit();
+        // Finish Sketch waits for an Auto Constrain still computing; Cancel Sketch gives it up.
+        if command == "sketch.cancel" {
+            self.drop_auto_constrain();
+        }
         let serial = operations::serial();
-        let result = if self.session.sketch_restore_marker().is_some() {
+        let result = if self.session.sketch_restore_marker().is_some() || self.auto_constraining() {
             // Finishing now restores the marker in the engine: evaluate the complete
             // command ahead so rebuilding later features stays off the window thread.
             self.run_heavy_as(command, json!({}), serial)
@@ -5518,6 +5540,7 @@ impl SolveApp {
             self.ink_sketches.remove(&self.session.uid);
         }
         self.take_sketch_exit();
+        self.drop_auto_constrain();
         self.tool = None;
         // A dialog whose command works only in a sketch (Offset, Mirror, Project...) has nothing
         // left to work on: it closes instead of staying open with a refused OK (#7424). Its picks
@@ -6794,6 +6817,7 @@ impl SolveApp {
         prefs::level_key::track(self, ctx);
         let fresh_input = take_fresh_pass_input(ctx);
         self.control_click.enabled = ctx.os() == egui::os::OperatingSystem::Mac;
+        self.control_click.keeps = value_step::control_click_steps(ctx);
         pattern_skip::update(self, ctx);
         params_dialog::install_expressions(ctx);
         ui_kit::set_viewport_half_height(ctx, self.cam.half_height());
@@ -7342,6 +7366,7 @@ impl SolveApp {
         render_workspace::displayed::begin(self);
         let _blur_scope = self.blur.begin(ui.ctx());
         value_step::configure(ui.ctx(), self.preferences.step_values, self.preferences.wheel_focused_only);
+        value_step::set_fine_key(ui.ctx(), self.preferences.fine_step_key);
         canvas::set_boxes_shown(ui.ctx(), self.preferences.value_boxes_in_view);
         canvas::share_box_drag(ui.ctx());
         if let Some(dock) = canvas::take_box_dock_change(ui.ctx()) {
