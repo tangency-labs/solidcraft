@@ -875,11 +875,11 @@ fn chain_seam_turns(
 }
 
 /// (solidcraft#41015) The turns of the cylinders standing on a face beside the convex edges
-/// `picked` (their foot there concave: a hole's wall is not turned) whose seam ends on that face within `size` of one of them, in the band a blend of
-/// that size takes: each seam to the middle of the widest gap between its cylinder's vertices
-/// ([`cone_seam_in_vertex_gap`]). For the blend beside a wall that solidcore-ops builds from the
-/// part without the wall, which puts the seams back on what it builds ([`turn_seams`],
-/// [`seams_back`]). None where one of `picked` is concave.
+/// `picked` (their foot there concave: a hole's wall is not turned) whose seam ends on that face
+/// within `size` of one of them, in the band a blend of that size takes: each seam to the middle
+/// of the widest gap between its cylinder's vertices ([`cone_seam_in_vertex_gap`]). For the blend
+/// beside a wall that solidcore-ops builds from the part without the wall, which puts the seams
+/// back on what it builds ([`turn_seams`], [`seams_back`]). None where one of `picked` is concave.
 ///
 /// # Errors
 /// Those of the topology walks, the seam tests, the closest points and the placements.
