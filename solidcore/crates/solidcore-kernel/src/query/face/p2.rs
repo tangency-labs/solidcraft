@@ -1089,6 +1089,7 @@ pub(crate) fn points_on_faces_beside(
                 use_uv_classification: true,
                 ..PointClassifyOptions::default()
             };
+            wk.work_counters.add_split_child_classification();
             point_classify_prepared_by_index(wk, b, face, uv, &mut pc, options, index)?;
             if pc.point_class() == PointClassType::Face {
                 return Ok(side);

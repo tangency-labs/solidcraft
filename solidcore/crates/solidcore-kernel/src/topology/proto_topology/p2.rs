@@ -5262,6 +5262,12 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                     && new_child
                         .loops_beside(&*brep, (new_face, old_face))?
                         .is_empty());
+            if !told_by_loops {
+                // By every loop, too, where the points are not worked out beside each other: a
+                // kernel that works alone does and counts the same.
+                old_child.beside = Some(Vec::new());
+                new_child.beside = Some(Vec::new());
+            }
             // (a single point has nothing beside it: it is classified as in the walk above)
             let sides = if uvs.len() < 2 || told_by_loops {
                 None
