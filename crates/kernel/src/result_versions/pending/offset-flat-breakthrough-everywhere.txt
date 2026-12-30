@@ -1,1 +1,0 @@
-offset: a flat face moved through a flat wall opens it wherever and however flat they cross (#13701)
