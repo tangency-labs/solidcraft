@@ -56,6 +56,8 @@
 //!   `MakeVertexSplitEdge` (through [`super::p1::test_and_split_edge`]) defer only where their own
 //!   units still do.
 
+use std::collections::BTreeMap;
+
 use super::p1::{
     sort_by_param, AdvancedStitch, DefaultStitchCallback, EdgeGlues, SplitReason, Stitch,
 };
@@ -1617,6 +1619,18 @@ impl Stitch<'_> {
                                 others.push(o);
                             }
                         }
+                        // Two shared edges can run between the same vertices within
+                        // tolerance of one another. If both partners are still loose
+                        // here, don't glue across the pairs. The partners themselves
+                        // still have to pass every geometric and radial check.
+                        if others.len() >= 2
+                            && self.edge_pairs.is_some_and(|pairs| {
+                                pairs.get(&e).is_some_and(|p| others.contains(p))
+                                    && pairs.get(&test_e).is_some_and(|p| others.contains(p))
+                            })
+                        {
+                            continue;
+                        }
                         let glue = RadialGlue {
                             point: mid_pnt,
                             axis: tangent(&pv)?,
@@ -2247,8 +2261,25 @@ pub fn stitch_into_solid(k: &mut Kernel, b: &mut Brep) -> Result<AdvancedStitch>
 pub fn stitch_into_solid_with(
     k: &mut Kernel,
     b: &mut Brep,
+    edits: Option<&mut dyn super::p1::StitchEditContext>,
+    keep_edge_ends: bool,
+) -> Result<AdvancedStitch> {
+    stitch_into_solid_with_pairs(k, b, edits, keep_edge_ends, None)
+}
+
+/// [`stitch_into_solid_with`] with known pairs of loose edges copied from
+/// shared edges. Each pair names both directions in `b`'s edge ids. Where two
+/// pairs share both vertices, one pair's edges cannot stand for the other's.
+///
+/// # Errors
+///
+/// Those of [`stitch_into_solid`].
+pub fn stitch_into_solid_with_pairs(
+    k: &mut Kernel,
+    b: &mut Brep,
     mut edits: Option<&mut dyn super::p1::StitchEditContext>,
     keep_edge_ends: bool,
+    edge_pairs: Option<&BTreeMap<EdgeId, EdgeId>>,
 ) -> Result<AdvancedStitch> {
     let mut out = AdvancedStitch {
         produces_a_solid: false,
@@ -2277,6 +2308,7 @@ pub fn stitch_into_solid_with(
         stitch.split_edges_with_vertices = false;
         stitch.making_manifold_solid = true;
         stitch.keep_edge_ends = keep_edge_ends;
+        stitch.edge_pairs = edge_pairs;
         stitch.edits = edits
             .as_mut()
             .map(|e| &mut **e as &mut dyn super::p1::StitchEditContext);

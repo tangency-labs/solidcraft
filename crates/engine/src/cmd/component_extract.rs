@@ -851,7 +851,7 @@ fn shareable(s: &Session, c: u64) -> bool {
 
 /// The bodies `after` has that `before` did not have the same, and those it lost: what a feature
 /// built, changed, moved to another component or used up.
-fn touched(doc: &Document, before: &ModelState, after: &ModelState) -> BTreeSet<String> {
+pub(in crate::cmd) fn touched(doc: &Document, before: &ModelState, after: &ModelState) -> BTreeSet<String> {
     // Each state's bodies by name, the first of a name kept, as `ModelState::body` finds it: a
     // search along the state for every body made each call cost the square of the bodies.
     fn by_name(state: &ModelState) -> std::collections::HashMap<&str, &ModelBody> {
@@ -1744,7 +1744,7 @@ fn sentence(e: EngineError) -> String {
 /// under that path or another name for it. A link the design-path rule refuses (a network
 /// location, a device) is compared by its text alone, so nothing connects to it.
 pub(in crate::cmd) fn file_in_use(s: &Session, file: &Path) -> Option<String> {
-    let own = s.path.as_deref();
+    let own = s.design_path();
     if own.is_some_and(|own| same_file(Path::new(own), file)) {
         return Some("choose another file than this design's own".to_string());
     }
@@ -2022,7 +2022,9 @@ pub(super) fn replace_with_link(s: &mut Session, p: &Value) -> Result<Value> {
             .doc
             .links
             .iter()
-            .filter(|(_, l)| l.configuration.is_none() && same_link_target(&link_target(&resolve(s.path.as_deref(), &l.path)), &target))
+            .filter(|(_, l)| {
+                l.configuration.is_none() && same_link_target(s.path.as_deref(), &link_target(&resolve(s.path.as_deref(), &l.path)), &target)
+            })
             .map(|(c, _)| *c)
             .collect();
         let existing = to_file.iter().copied().min_by_key(|c| kept_refusal(s, *c).is_some());
@@ -3718,6 +3720,39 @@ mod tests {
         run(&mut again, "doc.open", json!({"path": dir.join("asm.sc")}));
         run(&mut again, "drawing.open", json!({"drawing": "Drawing"}));
         assert_eq!(lost(&mut again), 0, "opened again");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #43002: the drawing's own Undo, after Break Link and then a rename of the body, takes back
+    /// a step from before both and keeps the balloon on its edge: Break Link noted the body by the
+    /// name it had then.
+    #[test]
+    fn drawing_undo_after_break_link_and_a_rename_keeps_the_balloon_on_its_edge() {
+        let dir = folder("break-drawing-rename");
+        let file = dir.join("plate.sc");
+        let mut part = Session::default();
+        run(&mut part, "solid.box", json!({"length": 40, "width": 20, "height": 5, "body_name": "Plate"}));
+        run(&mut part, "file.save", json!({"path": file}));
+        let mut s = Session::default();
+        let comp = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
+        let occ = s.doc.occurrences.iter().find(|o| o.component == comp).unwrap().id;
+        run(&mut s, "drawing.create", json!({"name": "Drawing"}));
+        run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1"}));
+        let edge = |at: [f64; 3]| json!({"point": at, "path": [occ]});
+        run(&mut s, "drawing.balloon.add", json!({"view": "Top", "edge": edge([20.0, 20.0, 5.0]), "at": [30, 20]}));
+        run(&mut s, "drawing.dimension.add", json!({"view": "Top", "kind": {"length": {"edge": edge([20.0, 0.0, 5.0])}}}));
+        run(&mut s, "drawing.close", json!({}));
+        let out = run(&mut s, "component.break_link", json!({"component": comp}));
+        assert_eq!(out["warnings"], json!([]), "{out}");
+        run(&mut s, "body.rename", json!({"body": "Plate", "name": "Panel"}));
+        run(&mut s, "drawing.open", json!({"drawing": "Drawing"}));
+        run(&mut s, "edit.undo", json!({}));
+        let d = &s.doc.drawings[0];
+        assert!(d.dimensions.is_empty(), "the drawing's Undo takes the dimension back");
+        let made_by = s.model.state().body("Panel").unwrap().feature;
+        assert_eq!(d.balloons[0].edge.origin_feature, made_by);
+        let lost = check_kinds(&mut s).into_iter().filter(|k| k == "lost").count();
+        assert_eq!(lost, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

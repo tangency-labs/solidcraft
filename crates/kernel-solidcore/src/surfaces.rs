@@ -2568,7 +2568,9 @@ pub(crate) fn thicken_walls(body: &Body, thickness: f64, symmetric: bool, every_
         Ok(None) | Err(_) => None,
     };
     let whole = |wall: Body| with_every_face(body, &|_| thickness, symmetric, wall);
-    let (refused, came_short) = match imp::thicken(body, thickness, symmetric, every_wall) {
+    // (each refusal's code is read at once: what is tried next may fail in the kernel too, with a
+    // code of its own)
+    let (refused, code, came_short) = match imp::thicken(body, thickness, symmetric, every_wall) {
         Ok(wall) => {
             let lost = loses_a_face(body, &wall);
             let missing = match whole(wall) {
@@ -2580,12 +2582,16 @@ pub(crate) fn thicken_walls(body: &Body, thickness: f64, symmetric: bool, every_
                 Err(e @ KernelError::Stopped(_)) => return Err(e),
                 Err(missing) => missing,
             };
+            let code = crate::failure::code_for(&missing);
             if let Some(done) = in_runs() {
                 return done;
             }
-            (missing, true)
+            (missing, code, true)
         }
-        Err(refused) => (refused, false),
+        Err(refused) => {
+            let code = crate::failure::code_for(&refused);
+            (refused, code, false)
+        }
     };
     // SMLib may still build with the proofs what it refused without them (a symmetric wall
     // of 0.005 mm): the certified run that follows tries that first, and only what it refuses
@@ -2601,7 +2607,7 @@ pub(crate) fn thicken_walls(body: &Body, thickness: f64, symmetric: bool, every_
     }
     // (a wall that came out short was tried so already)
     let runs = if came_short { None } else { in_runs() };
-    runs.unwrap_or_else(|| Err(with_ways_out(body, symmetric, refused)))
+    runs.unwrap_or_else(|| Err(with_ways_out(body, symmetric, crate::failure::with_code(refused, code))))
 }
 
 /// Whether `wall`, the thickened `sheet`, has no face left of one of the sheet's faces: neither
@@ -8846,6 +8852,50 @@ mod tests {
             // takes one off at the other
             let solid = thicken(&sheet, 1.0, false).unwrap();
             assert!(rel(measure(&solid).unwrap().volume, 150.0) < 1e-9, "{what}: {}", measure(&solid).unwrap().volume);
+        }
+    }
+
+    /// A loft from a regular outline (corners 20 out) to a circle 40 above it, thickened by 1
+    /// (#41241). Beside a corner the two walls touch at the circle, and there the crossing of their
+    /// offsets turned onto its other branch: from seven sides to a circle of radius 12 or 17 the
+    /// wall was refused for that kink. The fast run still refuses it, for the certified run that
+    /// follows, which takes the rules for touching walls. The issue's own loft, from a hexagon
+    /// inwards, is built by the usual rules.
+    ///
+    /// The volumes are the walls' slabs by Steiner's formula: ended at the mirror planes through
+    /// the edges inwards, and with the wedges d^2 tan(theta / 2) along each edge outwards.
+    #[test]
+    fn a_loft_from_corners_to_a_circle_thickens() {
+        use crate::validation::{Validation, check_kept, validating};
+        for (sides, radius, t, want, fast) in
+            [(6, 15.0, -1.0, 4136.198, true), (7, 12.0, 1.0, 4021.9873 + 76.5068, false), (7, 17.0, 1.0, 4604.4210 + 68.7290, false)]
+        {
+            let what = format!("{sides} sides to {radius}, by {t}");
+            let corner = |i: usize| {
+                let a = std::f64::consts::TAU * (i % sides) as f64 / sides as f64;
+                Vec2::new(20.0 * cad_geom::det::cos(a), 20.0 * cad_geom::det::sin(a))
+            };
+            let outline = (0..sides).map(|i| Seg2::Line { a: corner(i), b: corner(i + 1) }).collect();
+            let circle = Loop2::circle_from(Vec2::ZERO, radius, 0.0).segs;
+            let joins = [vec![false; sides], (0..circle.len()).map(|i| i > 0).collect()];
+            let shape = LoftShape { homogeneous_spacing: true, steady_halves: true, ..LoftShape::default() };
+            let secs = [(Plane::XY, outline), (Plane::XY.offset(40.0), circle)];
+            let sheet = loft_sheet_shaped(&secs, &joins, &[], crate::RailFit::Scale, true, &shape).unwrap();
+            let built = |rigor| {
+                crate::with_rigor(rigor, || {
+                    validating(Validation::EachFeature, || {
+                        let made = thicken(&sheet, t, false)?;
+                        check_kept(&made).map(|()| made)
+                    })
+                    .0
+                })
+            };
+            let quick = built(crate::rigor::Rigor::Fast);
+            assert_eq!(quick.is_ok(), fast, "{what}: {:?}", quick.err());
+            let solid = built(crate::rigor::Rigor::Certified).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!((solid.validity(), solid.face_count()), (vec![], 4 * sides), "{what}");
+            let volume = measure(&solid).unwrap().volume;
+            assert!(rel(volume, want) < 2e-5, "{what}: {volume}");
         }
     }
 

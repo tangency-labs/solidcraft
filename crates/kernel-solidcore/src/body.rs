@@ -5,6 +5,7 @@ use solidcore_record::brep::{self, Brep, Curve, Loop, Shell, Surface};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb3, Mesh};
 use solidcraft_kernel_api::BodyQueries as _;
+use solidcraft_kernel_api::body_values::{UseCurveInfo, UseCurveKind};
 
 use crate::form_cell::FormCell;
 use crate::history::BodyHistory;
@@ -1817,6 +1818,57 @@ impl Body {
         }
     }
 
+    /// A rigid placement leaves the UV curves unchanged. Never export a held body for one.
+    fn native_use_curve(&self, face: usize, loop_index: usize, use_index: usize) -> Option<(&brep::Curve2, [f64; 2])> {
+        let record = match &self.record {
+            RecordCell::Ready(record) => record,
+            RecordCell::Moved(moved) => moved.source(),
+            RecordCell::Held(_) => return None,
+        };
+        let Loop::Edges { edges } = record.faces.get(face)?.loops.get(loop_index)? else { return None };
+        let usage = edges.get(use_index)?;
+        let interval = record.edges.get(usage.edge as usize)?.interval;
+        if !interval[0].is_finite() || !interval[1].is_finite() || interval[0] >= interval[1] {
+            return None;
+        }
+        // A collapsed degree-one trim cannot locate an edge on its face.
+        if let brep::Curve2::Spline { points, .. } = &*usage.pcurve
+            && matches!(points.as_slice(), [a, b] if a == b)
+        {
+            return None;
+        }
+        Some((&usage.pcurve, interval))
+    }
+
+    /// The UV curve's stored kind, size and interval for one use in face topology order.
+    pub fn use_curve_info(&self, face: usize, loop_index: usize, use_index: usize) -> Option<UseCurveInfo> {
+        if let RecordCell::Held(cell) = &self.record {
+            let id = cell.numbering()?.face_id(face)?;
+            return guard("edge use curve", || Ok(cell.body.use_curve_info(id, loop_index, use_index))).ok()?;
+        }
+        let (curve, edge_interval) = self.native_use_curve(face, loop_index, use_index)?;
+        let kind = match curve {
+            brep::Curve2::Spline { knots, points } => UseCurveKind::Spline { knots: knots.len(), controls: points.len(), rational: false },
+            brep::Curve2::RationalSpline { knots, homogeneous } => {
+                UseCurveKind::Spline { knots: knots.len(), controls: homogeneous.len(), rational: true }
+            }
+        };
+        Some(UseCurveInfo { kind, edge_interval, interval: curve.interval() })
+    }
+
+    /// Evaluate just this use at the supplied edge parameter, even on a reversed loop.
+    pub fn use_curve_uv(&self, face: usize, loop_index: usize, use_index: usize, parameter: f64) -> Option<[f64; 2]> {
+        if !parameter.is_finite() {
+            return None;
+        }
+        if let RecordCell::Held(cell) = &self.record {
+            let id = cell.numbering()?.face_id(face)?;
+            return guard("edge use UV", || Ok(cell.body.use_curve_uv(id, loop_index, use_index, parameter))).ok()?;
+        }
+        let (curve, _) = self.native_use_curve(face, loop_index, use_index)?;
+        guard("edge use UV", || Ok(solidcore_ops::pcurve::eval(curve, parameter))).ok()?
+    }
+
     /// Face `face`'s loops (canonical index) with the pcurve of each edge use, in stored order
     /// ([`solidcraft_kernel_api::body_values::UsePcurve`]); a loop of one vertex has no uses.
     /// Read from the record (counted here for a body another kernel holds: no kernel gives
@@ -1841,6 +1893,30 @@ impl Body {
                 Loop::Vertex { .. } => Vec::new(),
             })
             .collect())
+    }
+
+    /// Inspect the same curve, optional parameter form and interval as [`Self::edge_exact`].
+    /// Borrow solidcore's coefficients so callers can bound their work before copying any.
+    /// For a held body, use only its kernel's exact answer.
+    pub fn with_edge_exact<T>(&self, edge: usize, read: impl FnOnce(&Curve, Option<&Curve>, [f64; 2]) -> T) -> Option<T> {
+        if self.held_body().is_some() {
+            let curve = self.held_item_answer("edge curve", edge, crate::topology::Numbering::edge_id, |b, id| b.edge_curve(id)).ok()??;
+            let exact = EdgeCurve(EdgeCurveForm::Held(curve)).exact()?;
+            return Some(read(&exact.curve, exact.form.as_ref(), exact.interval));
+        }
+        let e = self.record.edges.get(edge)?;
+        Some(read(&e.curve, e.nurbs.as_deref(), e.interval))
+    }
+
+    /// Inspect the surface and optional parameter form of [`Self::face_exact`], borrowing
+    /// solidcore's control net. For a held body, use only its kernel's exact answer.
+    pub fn with_face_exact<T>(&self, face: usize, read: impl FnOnce(&Surface, Option<&Surface>) -> T) -> Option<T> {
+        if self.held_body().is_some() {
+            let exact = self.held_item_answer("face exact", face, crate::topology::Numbering::face_id, |b, id| b.face_exact(id)).ok()??;
+            return Some(read(&exact.surface, exact.form.as_ref()));
+        }
+        let f = self.record.faces.get(face)?;
+        Some(read(&f.surface, f.nurbs.as_deref()))
     }
 
     /// Edge `edge`'s curve exactly (canonical index), in the exchange form
@@ -3503,7 +3579,10 @@ impl Body {
         // lose this answer when an unrelated face had no internal point.
         let form = self.exact_form("face internal point")?;
         let (body, order) = &*form;
-        guard("face internal point", || body.face_internal_point(order, face).map(v3).map_err(|e| ops_failure("face internal point", e)))
+        // (under the job's stop token: a direct ops call has none of its own)
+        guard("face internal point", || {
+            crate::watch::under_stop(|| body.face_internal_point(order, face)).map(v3).map_err(|e| ops_failure("face internal point", e))
+        })
     }
 
     /// Certify the two caps of a body built by [`crate::cylinder`]. Its wall stays uncertified.
@@ -7336,25 +7415,50 @@ impl EdgeCurve {
         }
     }
 
+    /// The curve to read exactly and the interval the edge takes on it, its ends in ascending
+    /// order: the record's, or both read from the exact form the holding kernel gives, whose
+    /// parameter need not be the one of [`EdgeCurve::interval`]. `None` when it gives none.
+    fn exact_curve(&self) -> Option<(std::borrow::Cow<'_, solidcore_ops::eval_curve::ExactCurve>, [f64; 2])> {
+        let (curve, [a, b]) = match &self.0 {
+            EdgeCurveForm::Record { curve, interval, .. } => (std::borrow::Cow::Borrowed(curve), *interval),
+            EdgeCurveForm::Held(_) => {
+                let exact = self.exact()?;
+                let interval = exact.interval;
+                (std::borrow::Cow::Owned(solidcore_ops::eval_curve::ExactCurve::read(edge_of_exact(exact).parameters()).ok()?), interval)
+            }
+        };
+        Some((curve, [a.min(b), a.max(b)]))
+    }
+
     /// Points of the edge that its exact box touches, and its least and greatest reach along `way`:
     /// its two ends, and where it turns back along x, y, z or `way`
     /// ([`solidcore_ops::eval_curve::ExactCurve::turns_along`]). `None` where they are not known.
     pub(crate) fn extremes(&self, way: Vec3) -> Option<Vec<Vec3>> {
-        let interval = self.interval();
-        let [a, b] = [interval[0].min(interval[1]), interval[0].max(interval[1])];
-        let read;
-        let curve = match &self.0 {
-            EdgeCurveForm::Record { curve, .. } => curve,
-            EdgeCurveForm::Held(_) => {
-                read = solidcore_ops::eval_curve::ExactCurve::read(edge_of_exact(self.exact()?).parameters()).ok()?;
-                &read
-            }
-        };
+        let (curve, [a, b]) = self.exact_curve()?;
         let mut at = vec![a, b];
         for d in [Vec3::X, Vec3::Y, Vec3::Z, way] {
             at.extend(curve.turns_along([a, b], d)?);
         }
         at.into_iter().map(|t| curve.point(t).filter(|p| p.is_finite())).collect()
+    }
+
+    /// The point of a curved edge that lies farthest along `way`, where the curve turns back along
+    /// it: a round pipe's mitred end reaches farthest at such a point of its ellipse. `None` for a
+    /// straight edge, for a curve that is only cut off at its farthest point (it would run on past
+    /// it), for one square to `way` all along (every point is as far), and where its turns are not
+    /// known ([`solidcore_ops::eval_curve::ExactCurve::farthest_turn`]).
+    pub fn farthest_turn(&self, way: Vec3) -> Option<Vec3> {
+        let (curve, range) = self.exact_curve()?;
+        curve.farthest_turn(range, way)
+    }
+
+    /// Which of the curve's two turns, the one farthest along `way` (`Greater`) or against it
+    /// (`Less`), is the one that was farthest along `picked`; `Equal` when it is as near to both. A
+    /// flat curve's are told apart also where the edge no longer reaches them. `None`
+    /// when that is not known ([`solidcore_ops::eval_curve::ExactCurve::turn_side`]).
+    pub fn turn_side(&self, way: Vec3, picked: Vec3) -> Option<std::cmp::Ordering> {
+        let (curve, range) = self.exact_curve()?;
+        curve.turn_side(range, way, picked)
     }
 
     /// What kind of curve it is ([`EdgeCurveKind`]): the record's label for the edge's curve, or

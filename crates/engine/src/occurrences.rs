@@ -574,6 +574,7 @@ impl Session {
         let visibility = &mut self.visibility;
         visibility.hidden_bodies.retain(|n| !gone.contains(n));
         visibility.locked_bodies.retain(|n| !gone.contains(n));
+        self.bodies_hidden_together.retain(|n| !gone.contains(n));
         if let Some(before) = visibility.before_isolate.as_mut() {
             before.hidden_bodies.retain(|n| !gone.contains(n));
             before.shown_bodies.retain(|n| !gone.contains(n));
@@ -725,6 +726,7 @@ impl Session {
             .chain(self.visibility.opacity.bodies().keys())
             .chain(self.opacity_base.bodies().keys())
             .chain(self.visibility.locked_bodies.iter())
+            .chain(&self.bodies_hidden_together)
             .chain(self.control_nets.iter().map(|k| &k.body))
             .map(String::as_str)
             .collect();
@@ -754,6 +756,9 @@ impl Session {
             shown.retain_mut(remap);
             before.shown_bodies = shown.into_iter().collect();
         }
+        let mut together: Vec<String> = std::mem::take(&mut self.bodies_hidden_together).into_iter().collect();
+        together.retain_mut(remap);
+        self.bodies_hidden_together = together.into_iter().collect();
         for set in [&mut self.visibility.opacity, &mut self.opacity_base] {
             let mut opacity = (**set).clone();
             opacity.rename_bodies(&names, &destinations);
@@ -936,7 +941,8 @@ impl Session {
         }
         let mut moves = self.pending_moves.clone();
         moves.extend(drag.iter().map(|(o, m)| (*o, *m)));
-        self.occurrence_placement_with(path, &moves)
+        // A motion preview can move the parent and pose its inner part in the same frame.
+        self.occurrence_placement_among(path, &moves, &self.shown_poses())
     }
 
     /// Document with uncaptured occurrence positions applied, without changing saved geometry.

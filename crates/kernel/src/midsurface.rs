@@ -122,6 +122,9 @@ pub struct FacingCylinders {
     pub axis_point: [f64; 3],
     /// The shared unit axis.
     pub axis: [f64; 3],
+    /// How far apart the two axes are (0 when they are one): the wall is `thickness` thick to
+    /// within this everywhere.
+    pub apart: f64,
 }
 
 /// An ellipse in space: its centre and its two semi-axes.
@@ -600,10 +603,26 @@ pub fn inset(p: &OutwardPlane, by: f64) -> Result<OutwardPlane> {
 /// # Errors
 /// [`MidRefused`]: faces the kernel refuses; always in the stub build.
 pub fn facing_cylinders(a: &CylinderFace, b: &CylinderFace) -> Result<Option<FacingCylinders>> {
+    facing_cylinders_within(a, b, 0.0)
+}
+
+/// [`facing_cylinders`], with the two axes parallel and up to `apart` from each other.
+///
+/// # Errors
+/// As [`facing_cylinders`], and for an `apart` that is negative or not finite.
+pub fn facing_cylinders_within(a: &CylinderFace, b: &CylinderFace, apart: f64) -> Result<Option<FacingCylinders>> {
     match which(OpKind::Query) {
         #[cfg(feature = "solidcore")]
-        Which::Solidcore => fp::facing_cylinders(&cylinder(a), &cylinder(b))
-            .map(|f| f.map(|f| FacingCylinders { thickness: f.thickness, mid_radius: f.mid_radius, axis_point: f.axis_point, axis: f.axis }))
+        Which::Solidcore => fp::facing_cylinders_within(&cylinder(a), &cylinder(b), apart)
+            .map(|f| {
+                f.map(|f| FacingCylinders {
+                    thickness: f.thickness,
+                    mid_radius: f.mid_radius,
+                    axis_point: f.axis_point,
+                    axis: f.axis,
+                    apart: f.apart,
+                })
+            })
             .map_err(refused),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => no_kernel("facing_cylinders"),
