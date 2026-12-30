@@ -59,6 +59,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "engine.formats",
+            reason: "lists the file formats; started by a person, About shows the same list",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "inspect.undercuts",
             reason: "it only reads a body and returns a report, called with its parameters",
         })

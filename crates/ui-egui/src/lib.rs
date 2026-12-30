@@ -4989,6 +4989,11 @@ impl SolveApp {
             }
             return;
         }
+        // File Formats answers with a list, which About shows (#36653).
+        if id == "engine.formats" {
+            help::show_formats(self);
+            return;
+        }
         // Installed Slicers only answers with what it found: started from command search or a
         // key the user bound, it says so in the status line instead of doing nothing visible
         // (#29524).

@@ -363,6 +363,7 @@ pub use file::{save_all_failure, save_all_skip_reason};
 mod file_library;
 pub(crate) use file_library::uses_file as file_library_uses_file;
 mod file_locks;
+pub mod formats;
 mod forms_prototype;
 pub mod frame;
 mod frame_end_cap;
@@ -1186,6 +1187,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(print_face::COMMANDS.iter());
     v.extend(metadata::COMMANDS.iter());
     v.extend(inspect::COMMANDS.iter());
+    v.extend(formats::COMMANDS.iter());
     v.extend(model_select::COMMANDS.iter());
     v.extend(hole_callout::COMMANDS.iter());
     v.extend(compare::COMMANDS.iter());

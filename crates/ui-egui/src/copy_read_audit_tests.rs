@@ -83,6 +83,7 @@ const ON_THE_WINDOW: &[(&str, &str)] = &[
     ("document.revision", "reads a counter"),
     ("engine.commands", "lists the commands"),
     ("engine.describe", "describes one command and its schemas"),
+    ("engine.formats", "lists the file formats, and the installed importers' names"),
     ("explode.list", "lists records"),
     ("file.apps", "asks the system, not the design"),
     ("file.slicers", "asks the system, not the design"),

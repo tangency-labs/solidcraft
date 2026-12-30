@@ -3460,7 +3460,7 @@ fn unreadable_design(path: &str, error: &solidcraft_io::IoError) -> EngineError 
     let reason = if matches!(error, solidcraft_io::IoError::NotADesign(_)) { String::new() } else { format!(" ({error})") };
     let kind = if extension.is_empty() { "this file".to_string() } else { format!(".{extension} files") };
     EngineError::Other(format!(
-        "{path}: SolidCraft can't open {kind}; export STEP (or another format it opens) from the program that made it, or an importer plugin can add this format (Preferences › Plugins){reason}"
+        "{path}: SolidCraft can't open {kind}; export STEP (or another format it opens: see Help › About SolidCraft, or engine.formats) from the program that made it, or an importer plugin can add this format (Preferences › Plugins){reason}"
     ))
 }
 
