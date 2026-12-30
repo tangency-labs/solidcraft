@@ -17,6 +17,8 @@ as OK.
 
 **1. Extrude.** Click **Extrude**, then the sketch's profile: a preview appears with an arrow.
 Drag the arrow, or type the distance (12) and press Enter.
+Tick **Follow Sketch** to take everything drawn in the sketch, also what you draw later; without it
+the feature keeps the profiles you picked. Revolve has it too.
 
 <video src="../media/features/extrude.mp4" autoplay loop muted playsinline controls width="100%" aria-label="Extruding the sketch's profile: clicking it, dragging the arrow, then typing 12 and pressing Enter"></video>
 
@@ -65,7 +67,8 @@ does the same.
 **Move/Copy** (M) can move several parts in succession. Select a body or component, position it
 and click **Apply**. The window stays open with the selection cleared, ready for the next part.
 To move the same part again, select it again. **Done** applies the last move and closes the
-window. **Cancel** discards the current preview and keeps moves and copies already applied.
+window. **Cancel** discards the current preview and keeps moves and copies already applied. In the
+History, a step made with **Create Copy** is named Copy/Move1, one without it Move1.
 
 **Identification Color** lets you mark machining steps. Right-click the stock body in the
 Browser and choose **Identification Color** to make it grey. On the timeline or in the Browser,
@@ -115,6 +118,11 @@ The Measure tool (**I**) does more. With its **Spacing of several holes** option
 holes measure together: the gap between each neighbouring pair in order along the row, the span,
 whether the spacing is even (and the gap that differs when a hole is left out), and for a bolt
 circle its pitch-circle diameter and the angle between holes.
+
+Press **Keep** next to a result in Measure to keep it with the design. **Kept** below the results
+lists what the design keeps and measures it again after every change, so you need not pick the same
+faces twice. Click a row to see what it measures, rename it or pick something else. A value that
+can't be measured any more says why and shows no number.
 
 With Quick measurement on, Shift-click two or more edges or sketch curves to see their count
 and combined length, including arc lengths. The curves need not be connected. Two edges also
@@ -265,6 +273,55 @@ stops at neither. **Extrude arrow stops at faces** (Preferences › Tools, on by
 the face stops off; the arrow then moves in round steps only, as before. The distance stays a number; to follow the face when the model changes, use
 **To Object** or **Through All**.
 
+While the window of a **Box**, **Cylinder**, **Sphere**, **Torus**, **Cone**, **Wedge** or **Coil**
+is open, for a new shape or in Edit Feature, an arrow stands on each wall a size moves. Pull it and
+the wall follows the pointer in the same round steps. Hold Ctrl (Cmd on a Mac) to pull freely, or
+Alt while **Alt / Option also frees manipulator arrows** (Preferences › Sketch) is on, as it is by
+default.
+
+| Shape | Arrows | What stays |
+| --- | --- | --- |
+| Box | Length, Width, Height | The corner, or the center when that places the box |
+| Cylinder | Diameter or Radius, Height | The axis and the bottom |
+| Sphere | Diameter or Radius | The center |
+| Cone | Both diameters or radii, Height | The axis and the bottom |
+| Torus | Major radius, Minor radius | The center |
+| Wedge | Length, Width, Height, and the four sides of the small face | The corner |
+| Coil | Diameter, and Pitch or Height, as **Size by** says | The axis, the start and the revolutions |
+
+A coil sized by height and pitch keeps its pitch and changes its revolutions. A coil with a sketch
+profile has only the arrow for its pitch or height. Revolutions and Section size are typed.
+
+The value shows beside the arrow, where you can type it too, and Esc during a pull puts it back. A
+size that holds a parameter's name or a formula has no arrow, so a pull never replaces it. An arrow
+that would lie on another one stands a little further out.
+
+**Shell**, **Dome** and **Bounding Solid** have one such arrow, with its value beside it from the
+start:
+
+| Feature | Arrow | Where it stands |
+| --- | --- | --- |
+| Shell | Thickness | Across the wall at the rim of the opening: inward for Inside, outward for Outside, both ways for Both. For a closed hollow, or when the first face picked is curved, on the largest flat face that stays |
+| Dome | Height | On the middle of the picked face, the way the dome rises |
+| Bounding Solid | Margin | On the middle of the top of the box; all six sides move together, down to 0 for a tight box |
+
+When one of these three holds just a parameter's name, a pull changes the parameter: the field shows
+`wall = 3 mm` until OK, then `wall` again, and one Undo takes back the feature and the parameter
+together. A formula has no arrow.
+
+**Circular Pattern** and **Pattern on Path** have a handle too, for a new pattern and in Edit Feature:
+
+| Pattern | Handle | What a drag sets |
+| --- | --- | --- |
+| Circular Pattern | A grip at the end of the arc the copies cover | Total angle, in 5° steps up to 360° |
+| Pattern on Path | A mark on the path, at the second copy for Spacing and at the last copy for Distance | Spacing or Distance, in round steps |
+
+Ctrl (Cmd on a Mac) or Alt drags freely, and Esc during a drag puts the value back. With many
+copies the handle and the value follow at once, and the copies as soon as they are ready. If the
+field holds only a parameter's name, the drag changes that parameter when you click OK. A formula
+has no handle, and neither has a pattern spread evenly along its path. While **Instances to skip** is
+on, its markers take the handle's place. Quantity is typed.
+
 A positive extrude taper slopes the side walls outward, so the profile grows along the
 extrusion direction and the far end is larger; a negative taper slopes them inward, making
 the far end smaller. For example, a 10 × 10 mm square extruded 10 mm with `taper: "5 deg"`
@@ -290,6 +347,17 @@ start plane outward; on two sides it drafts the first side, and `taper2` (Taper 
 second, which takes the taper when `taper2` is left out. A taper of 6 deg with `taper2: "-6 deg"`
 makes one slope through the profile. A thin wall on two sides or symmetric, and a symmetric
 extrude with Symmetric Offset, are not tapered yet and say so.
+
+**Profile Offset** (`profile_offset` on `solid.extrude`, under Advanced in the Extrude dialog)
+moves every side of the profile by a distance before it is extruded: outward when positive, into
+the material when negative, and the holes of the profile the other way. The sketch, the start and
+the depth stay as they are, so one sketch makes a part and the pocket it goes into: draw a Ø10 mm
+circle, extrude it as the pin, and cut with a Profile Offset of `0.2 mm` for a Ø10.4 mm hole. The
+distance is per side; for a clearance given on the diameter, type `fitGap / 2`. Corners stay sharp
+(a very acute one is cut off square). A hole that closes is filled, and the feature says so. An
+offset that leaves nothing of a profile is refused with the most it can shrink by, and so is one
+larger than the radius a spline of the profile bends with on the side it moves to. It is not for a
+thin wall, whose thickness and side already say where its faces lie, or for a surface extrude.
 
 **Thin Extrude** (`thin: true` on `solid.extrude`, the Thin Extrude box in its dialog) builds a
 wall of constant thickness along sketch curves instead of filling profiles: open chains (a single
@@ -405,6 +473,28 @@ Type a distance in either place and the hole moves so its centre is that far fro
 measured in the face's plane. Moving the hole measures the distances again. The hole keeps its
 distances when the part changes: it follows its edges, and the distances are parameters like its
 diameter.
+
+While the **Hole** window is open, for a new hole or in Edit Feature, its sizes have handles in the
+model beside the arrow of its depth. Pull one and the wall follows the pointer in round steps. Hold
+Ctrl (Cmd on a Mac) to pull freely, or Alt while **Alt / Option also frees manipulator arrows**
+(Preferences › Sketch) is on, as it is by default.
+
+| Hole Type | Handles | What stays |
+| --- | --- | --- |
+| Simple | Diameter, Depth | The centre |
+| Counterbore | Also its diameter, at its edge, and its depth, at its floor, in a second colour | The hole |
+| Countersink | Also its diameter, at its edge, and its angle, on an arc between the two sides, in a second colour | The hole; the angle also keeps the diameter |
+
+A pull stops where the hole could no longer be made: a counterbore stays wider than its hole and
+above its bottom. The diameter of a tapped hole or a clearance hole comes from its list and has no
+arrow. With several holes the handles are at the first one, and a pull changes them all.
+
+A size that is a parameter's name keeps the name: the pull gives the parameter a new value, with
+everything else that reads it, once you click OK. The field shows both until then, such as
+`bore = 10 mm`. A formula has no handle, so a pull never replaces it.
+
+Seen from so far away that two grips would lie on each other, only the size whose box has the
+keyboard shows its grip, or else Diameter and Depth. Zoom in and all are back.
 
 A **Cylinder** placed on a planar face takes reference edges the same way. Select the face, then
 start **Cylinder**: it stands where you clicked, and the window has **Reference 1** and
@@ -823,11 +913,22 @@ turned a quarter round where needed, so bodies whose cuts touch never look alike
   and **Distance** move the cut. A positive distance cuts more away: into the part from a face,
   against the normal of a plane (below XY, for instance). A negative one moves the cut the other
   way. **Flip** hides the other side of the plane being edited and leaves it where it is.
+  While you type in **Distance** or use another field, the view offers no other plane or points,
+  and a click there leaves the plane as it is. Click **Plane** to pick again.
   With a section on show, the toolbar button turns the section off instead (unless
   Preferences › Interface › **Show viewport section status** is off).
+- **Cut with: Box** hides everything outside a box instead. Pick the parts to put it **Around**
+  (none picked means the whole design) and the **Space** left between; the box takes the parts'
+  exact size. Then move single sides, in their X, Y and Z fields or by the arrow on each side in
+  the view: only that side changes, and it stops before the opposite one. A box uses all six
+  planes, so the section can have no others beside it. Save keeps it as one saved section, which
+  opens as a box again. The box stays where it is when a part moves.
+- **Face the View**, under Options, is off by default. With it on, picking a plane for a new cut
+  hides the side towards you, so the cut face is in sight, whichever way the plane points. **Keep**
+  still changes the side, and turning the view afterwards doesn't. The choice is remembered.
 - While a plane is on show, the view's status shows the section: the first plane on show and
   whether it is hatched. Click it to edit that plane; its × removes every plane.
-- Right-click a planar face and choose **Section View**: the dialog starts on the face's plane,
+- Right-click a planar face and choose **Inspect › Section View**: the dialog starts on the face's plane,
   so dragging the arrow inward cuts into the part. With a section on, the face's plane joins it
   as another plane, cutting the same way: at distance 0 it hides nothing more, so the cut on show
   stays as it is, and dragged in it cuts its own side away as well.
@@ -859,17 +960,36 @@ plane ids, `folder: false` and `folder: true` hide and show the Analysis folder,
 removes them all. `offset` moves the cut against the plane's normal,
 so a positive offset cuts more away; `at` is a world coordinate on a named plane's axis.
 
+`box` hides everything outside a box in one step: `{"box": {"around": ["Bearing seat"], "space": 5}}`
+puts it around the named bodies or components, by their exact size, with 5 mm between on every
+side, and `{"box": {"min": [20, 15, 10], "max": [40, 25, 20]}}` gives its corners in mm. Without
+`around` it goes around everything visible, and `space` is 5 mm unless given. A box is three
+slices, one square to each axis, so it uses all six planes: it takes the place of the section on
+show, and with `add: true` it is refused while the section has other planes. The reply's `box` has
+its corners and size, and a `note` when no visible part reaches into it. `save` keeps it as a saved
+section.
+
 `inspect.section.measure` takes a `plane` (with `offset` or `at`) and gives the area of the cut
 from the exact faces, without showing a section or changing the one on show. For each body it
 lists the area, the perimeter and the number of separate regions, and each region's area,
-perimeter, centroid and holes. `bodies` names the bodies to measure; without it, every visible
+perimeter, centroid and holes. Each region and each body's whole cut also give their second
+moments of area, for bending: `ixx_mm4`, `iyy_mm4` and `ixy_mm4`, about axes through the centroid
+along `x_axis` and `y_axis`. `x_axis` is the world's X as seen on the plane (its Y on a plane square
+to X). `bodies` names the bodies to measure; without it, every visible
 body the plane cuts is measured. Mesh bodies, open bodies and sections that can't be read exactly
 are listed in `unmeasured` with the reason, and are not part of the total.
 
-A design can keep several named sections and switch between them. In the Section Analysis
-dialog, **Saved sections** lists them: click one to show it in place of the section on show,
-type a name and press **Save as…** to keep the section on show, **Rename** or **×** to rename or
-delete one. They are saved with the design. Scripts use `inspect.section.save` (`name`),
+To keep two cuts together, pick the first plane in **Section Analysis** and press **Apply**.
+Pick the second plane and press **Apply** again. Under **Saved sections**, enter a name and
+press **Save as…**. Save the design to keep the named section for the next time you open it.
+
+In the browser's **Analysis** folder, click the eye beside the name to restore the cuts that
+were visible when you saved the section. If only some are visible, the eye brings back the
+missing cuts alongside the others. Click again to hide the group. To replace the current cuts
+instead, click the name under **Saved sections** in the dialog. Use **Rename** or **×** there
+to rename or delete a section.
+
+Scripts use `inspect.section.save` (`name`),
 `inspect.section.show` and `inspect.section.delete` (each by `section`),
 `inspect.section.rename` (`section` and the new `name`) and `inspect.section.list`.
 
@@ -913,31 +1033,40 @@ worst.
 
 Without `a` and `b` it compares the two selected bodies, or the design's only two. Both bodies
 are measured (volume, area, centre of mass and box, and `difference`: b − a of each). Each
-surface is sampled at the corners of its triangles and at points at most `spacing` (0.5 mm)
-apart on larger faces, and every sample measures its distance to the other surface: `deviation`
-gives the largest and the mean distance each way. Samples further than `tolerance` (0.01 mm) form
+surface is sampled at points of its exact faces about `spacing` (0.5 mm) apart, each standing
+for the area around it, and every sample measures its exact distance to the other body's faces:
+`deviation` gives the largest and the mean distance each way. (A mesh body's own triangles are its
+surface: they are sampled at their corners and at points at most `spacing` apart.) Samples further than `tolerance` (0.01 mm) form
 the **regions**: `only_in_a` where `a` has material and `b` has none, `only_in_b` the other way
-round. Each region gives its volume, the deviating surface area, the largest deviation and where
+round. (An open surface body encloses nothing, so what deviates from it is material only the other
+body has.) Each region gives its volume, the deviating surface area (estimated from its samples, so
+less certain on a narrow face), the largest deviation and where
 it is, its centre and box, and the faces of each body it lies on (`faces_a`, `faces_b`, numbered
 as `model.faces` lists them), largest volume first. The volume, centre and box are exact
 (`measured_by: "boolean"`): the pieces of the cut a − b (or b − a) that lie in the region,
-measured as `inspect.measure` measures a body. When the cut cannot be made, the region's volume
-and centre are not measured (`measured_by: "not measured"`, null values, `not_measured` gives the
-cut's error), and never estimated; its deviation, area, faces and box are still given, and the
-side's total is null. `identical` is true when no region is found, and `verdict` says it in one
-line. `warnings` lists what makes the result less certain: a body with faces that do not mesh
-(the comparison reads its surface without them), and a cut that could not be made. With
+measured as `inspect.measure` measures a body. When the cut cannot be made, runs out of time or
+of its work budget, the region's volume and centre are estimated along lines through it, from
+where they cross the two bodies' faces (`measured_by: "sampled"`, with `resolution` naming the
+lines), for at most 30 s for each of `only_in_a` and `only_in_b`. A mesh body cannot be cut, so
+volumes against one are always estimated. Where no estimate can be made either (a cancelled cut, a
+body that encloses no volume), they are not measured (`measured_by: "not measured"`, null values,
+`not_measured` says why), and the side's total is null. `identical` is true when nothing further
+apart than the tolerance is found, every face could be read and every point measured, and
+`verdict` says it in one line. `warnings` lists what makes
+the result less certain: a body with faces that could not be read (the comparison reads its surface
+without them), points that could not be measured or whose side the kernel could not tell, and a cut
+that could not be made. With
 `color`, the faces that hold a region turn
 red where only `a` has material and green where only `b` has, on both bodies: the faces mostly
 beyond the tolerance (a small change on a large face leaves the face alone), or, for a region
 with none, the face with the largest share.
 That is one undo step; without `color` the command changes nothing.
 
-The bodies are meshed within a quarter of the tolerance. The kernel meshes no finer than a
-millionth of a body's size, so keep the tolerance at least twice that (0.02 mm for a part 10 m
-across). Large bodies are sampled more coarsely, at about `max_points` (eight million) points
-each; `sampling.spacing_mm` says what was used, and a larger `max_points` (up to 50 million)
-samples them finer, at the cost of time.
+Large bodies are sampled more coarsely, at about `max_points` (two million, or eight million for a
+mesh body) points each, not counting the points on the edges of the faces, which come on top;
+`sampling.spacing_mm` says what was used and `sampling.points_a` and `points_b` how many points
+each surface was read at, and a larger `max_points` (up to 50 million) samples them finer, at the
+cost of time.
 
 When editing an Extrude in the UI, the Browser's bodies, sketches, construction objects and
 feature rows follow the history marker before that feature. Later objects return when editing
@@ -992,12 +1121,16 @@ edited with the sketch commands. Expressions are text (`"30"`, `"30 mm"`, `"widt
 
 ```json
 {"command": "timeline.inspect", "params": {"feature": "Slab"}}
-→ {"type": "extrude", "type_name": "ExtrudeFeature",
+→ {"type": "extrude", "type_name": "ExtrudeFeature", "design_units": "mm",
    "definition": {"sketch": 1, "profiles": {"type": "all"}, "operation": "new_body",
                   "extent": {"distance": "10", "direction": "positive"}},
    "inputs": [{"label": "Distance", "param": "d1", "expression": "10", "unit": "mm"}], …}
 {"command": "timeline.edit", "params": {"feature": "Slab", "set": {"extent": {"distance": "12"}}}}
 ```
+
+`design_units` is the unit of the design. A length typed as arithmetic without a unit, such as
+`1/4`, is read in it. `timeline.add` reads `design_units` too, so a feature copied into a design
+with other units keeps its size.
 
 `inputs` lists the feature's named inputs. `parameters.change {name: "d1", expression}` sets one
 of those directly. Optional fields that are not set do not appear in the definition; they can
@@ -1005,7 +1138,7 @@ still be added through `set`. The fields of the common features:
 
 | Feature | Fields |
 |---|---|
-| Extrude | `extent`: {`distance`, `direction`: positive\|negative\|symmetric, `distance2`, `start_offset`, `through_all`, `taper`, `taper2`, `to`, `to_offset`, `from`}; `operation`: new_body\|join\|cut\|intersect; `targets`; `profiles`; `sketch`; `thin`: {`curves`, `thickness`, `side`: center\|inside\|outside\|two_sides, `thickness2`} |
+| Extrude | `extent`: {`distance`, `direction`: positive\|negative\|symmetric, `distance2`, `start_offset`, `through_all`, `taper`, `taper2`, `profile_offset`, `to`, `to_offset`, `from`}; `operation`: new_body\|join\|cut\|intersect; `targets`; `profiles`; `sketch`; `thin`: {`curves`, `thickness`, `side`: center\|inside\|outside\|two_sides, `thickness2`} |
 | Revolve | `angle`, `angle2`, `symmetric`, `axis`, `to`, `operation`, `targets`, `profiles`, `sketch` |
 | Fillet | `radius`, `edges` (a point on each edge), `body`, `style`, `edge_radii` (one radius per edge) |
 | Chamfer | `distance`, `distance2` or `angle`, `flip`, `edges`, `body`, `corner` (mitre\|chamfer) |

@@ -5,7 +5,7 @@
 //!                    [--param-check off|warn|strict] [--quality standard|fine|finest | --chord MM] [--flat-faces shaped|compact] [--curved-faces shaped|chord]
 //!                    [--purpose interchange|distribution] [--script-relative]
 //!                    [--param NAME=EXPR]... [--params-file FILE.json]
-//! solidcraft-cli eval <script.json|design.sc|part.step> [--in design.sc|part.step] [--json-out FILE] [--allow-errors] [--fail-on-import-warnings] [--fail-on-missing-fonts] (alias: inspect) measurements as JSON
+//! solidcraft-cli eval <script.json|design.sc|part.step> [--in design.sc|part.step] [--json-out FILE] [--allow-errors] [--fail-on-import-warnings] [--fail-on-missing-fonts] [--fail-on-warnings] (alias: inspect) measurements as JSON
 //! solidcraft-cli check <design.sc|script.json> [--drawing ID|NAME] [--sheet ID|NAME] [--json-out FILE] Check Drawing on its drawings; exit 1 on findings
 //! solidcraft-cli script <design.sc> [--out script.json]     the design's history as a command script
 //! solidcraft-cli textconv <design.sc|design.json|drawing.scdwg|template.scdwgt> a design, drawing or template file as text, for git diff
@@ -46,6 +46,7 @@
 mod bench_agent;
 mod bench_assistant;
 mod check;
+mod compare;
 mod crashes;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[allow(dead_code)]
@@ -95,7 +96,7 @@ const USAGE_RUN: &str = "  solidcraft-cli run <script.json|-|design.sc|part.step
 /// `eval`'s lines in the usage.
 const USAGE_SKILL: &str = "  solidcraft-cli skill [NAME [FILE]]\n      (the guides for AI agents that ship in this build, the ones the MCP server's skill_reference serves. An agent that\n       writes command scripts for run reads the solidcraft-modeling guide and its reference.md before its first command.\n       Alone: each guide, when to use it and its files. NAME prints that guide's SKILL.md; FILE names another of its\n       files, such as reference.md)\n";
 
-const USAGE_EVAL: &str = "  solidcraft-cli eval <script.json|design.sc|part.step> [--in design.sc|part.step] [--json-out FILE] [--allow-errors] [--fail-on-import-warnings] [--fail-on-missing-fonts] [--quiet] [--profile] [--profile-out trace.json] [--validation each_step|each_feature|off]     (alias: inspect)\n  solidcraft-cli eval --in <script.json|design.sc|part.step> [--json-out FILE]\n      (missing sketch fonts warn on stderr; --fail-on-missing-fonts exits 1 after the report, even with --allow-errors)\n      (--fail-on-import-warnings as for run, before running a script or writing a report)\n      (with both inputs, runs the positional script on --in before measuring; does not automatically save the modified design)\n      (--json-out FILE writes the JSON that run (with --results, else the measurement) and eval print to FILE instead of stdout,\n       as plain UTF-8: a shell's > can re-encode it, e.g. Windows PowerShell adds a byte-order mark)\n      (--profile, --profile-out and --validation as for run; --quiet prints no report to stdout, as for run: the exit status\n       still says whether a feature failed or a body could not be measured, and a --json-out file is still written)\n      (a body the kernel cannot measure is left out of the totals, so they are not the whole part: eval names it on stderr\n       and exits 1, as a failed feature does; --allow-errors exits 0 anyway)\n";
+const USAGE_EVAL: &str = "  solidcraft-cli eval <script.json|design.sc|part.step> [--in design.sc|part.step] [--json-out FILE] [--allow-errors] [--fail-on-import-warnings] [--fail-on-missing-fonts] [--fail-on-warnings] [--quiet] [--profile] [--profile-out trace.json] [--validation each_step|each_feature|off]     (alias: inspect)\n  solidcraft-cli eval --in <script.json|design.sc|part.step> [--json-out FILE]\n      (missing sketch fonts warn on stderr; --fail-on-missing-fonts exits 1 after the report, even with --allow-errors)\n      (--fail-on-warnings lists every timeline feature that has a warning on stderr and exits 1 after the report, even with\n       --allow-errors; without it a warning is only in the report, as the feature's warning in timeline)\n      (--fail-on-import-warnings as for run, before running a script or writing a report)\n      (with both inputs, runs the positional script on --in before measuring; does not automatically save the modified design)\n      (--json-out FILE writes the JSON that run (with --results, else the measurement) and eval print to FILE instead of stdout,\n       as plain UTF-8: a shell's > can re-encode it, e.g. Windows PowerShell adds a byte-order mark)\n      (--profile, --profile-out and --validation as for run; --quiet prints no report to stdout, as for run: the exit status\n       still says whether a feature failed or a body could not be measured, and a --json-out file is still written)\n      (a body the kernel cannot measure is left out of the totals, so they are not the whole part: eval names it on stderr\n       and exits 1, as a failed feature does; --allow-errors exits 0 anyway)\n";
 /// `check`'s lines in the usage.
 const USAGE_CHECK: &str = "  solidcraft-cli check <design.sc|script.json> [--drawing ID|NAME] [--sheet ID|NAME] [--json-out FILE]\n      (Check Drawing, drawing.check, on each drawing of the design, or the one --drawing names, by id or name: prints\n       {drawings: [{id, name, check: drawing.check's reply}], findings: the total}, or writes it to --json-out FILE;\n       --sheet checks that sheet only; exits with 1 when anything is found, after the report, and on an error, with none)\n";
 /// `script`'s lines in the usage.
@@ -152,6 +153,8 @@ define_plugin_usage!(
     "  solidcraft-cli plugin precompile <plugin>    compile an installed plugin into the disk cache\n      (precompile: compiles an installed plugin with the optimizing compiler into the plugin compile cache and returns, so\n       later command-line and headless runs load it from the cache; exits non-zero when the plugin is unknown or there is\n       no cache folder)\n"
 );
 
+/// `compare`'s lines in the usage.
+const USAGE_COMPARE: &str = "  solidcraft-cli compare <a.sc> <b.sc> [--json] [--tolerance MM] [--time-limit SECONDS]\n      (what changed in the shape from design a to design b: each body added, removed or changed, matched by name, then by\n       shape for a renamed body; unchanged bodies are counted. Both designs are evaluated here; nothing is opened for\n       editing. --tolerance: how far a surface may move and still be the same\n       (default 0.1% of the designs' size, kept within 0.001 to 1 mm); --time-limit: stop with an error this long after both files are read (default 300 s);\n       --json prints the bodies, the tolerance and any warnings as JSON)\n";
 /// `crashes`'s lines in the usage.
 const USAGE_CRASHES: &str = "  solidcraft-cli crashes [list [--json] | show <id> | replay <id> | dir | clear [<id>]]\n";
 /// `licences`'s lines in the usage.
@@ -183,6 +186,7 @@ const COMMANDS: &[Command] = &[
     Command { name: "check", usage: USAGE_CHECK, listed: true },
     Command { name: "script", usage: USAGE_SCRIPT, listed: true },
     Command { name: "textconv", usage: USAGE_TEXTCONV, listed: true },
+    Command { name: "compare", usage: USAGE_COMPARE, listed: true },
     Command { name: "export-snapshot", usage: USAGE_EXPORT_SNAPSHOT, listed: true },
     Command { name: "bench-open", usage: USAGE_BENCH_OPEN, listed: true },
     Command { name: "bench-agent", usage: USAGE_BENCH_AGENT, listed: true },
@@ -300,15 +304,19 @@ pub fn register_kernel(kernel: Kernel) -> Result<(), String> {
 /// The kernels besides solidcore this binary is built with, for `SOLIDCRAFT_KERNEL` to choose
 /// from: the composition root's list (`docs/design/kernel-layer.md` §3, "Only the composition root
 /// names a kernel"), for the window and the CLI alike. None in the builds we ship; the probe
-/// kernel with the `kernel-probe` feature, for testing the seam; and any kernel a binary wrapping
-/// this crate registered ([`register_kernel`]).
+/// kernel with the `kernel-probe` feature, for testing the seam; scx with the `kernel-scx` feature,
+/// work in progress; and any kernel a binary wrapping this crate registered ([`register_kernel`]).
 pub fn compiled_kernels() -> Vec<Kernel> {
     #[cfg(feature = "kernel-probe")]
     let probe: Option<Kernel> = Some(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel));
     #[cfg(not(feature = "kernel-probe"))]
     let probe: Option<Kernel> = None;
+    #[cfg(feature = "kernel-scx")]
+    let scx: Option<Kernel> = Some(std::sync::Arc::new(solidcraft_kernel_scx::ScxKernel));
+    #[cfg(not(feature = "kernel-scx"))]
+    let scx: Option<Kernel> = None;
     let registered = REGISTERED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-    probe.into_iter().chain(registered).collect()
+    probe.into_iter().chain(scx).chain(registered).collect()
 }
 
 /// [`compiled_kernels`], for the router to take: after this no kernel can be registered.
@@ -551,6 +559,7 @@ fn run_command(args: &[String]) -> Result<(), String> {
         Some("check") => check::run(&args[1..]),
         Some("script") => cmd_script(&args[1..]),
         Some("textconv") => textconv::run(&args[1..]),
+        Some("compare") => compare::run(&args[1..]),
         Some("export-snapshot") => cmd_export_snapshot(&args[1..]),
         Some("snapshot") => cmd_snapshot(&args[1..]),
         Some("thumbnail") => thumbnail::run(&args[1..]),
@@ -1139,6 +1148,27 @@ fn parse_param_check(cmd: &str, args: &[String]) -> Result<solidcraft_engine::sc
     }
 }
 
+/// Refuse an `--out` name nothing writes before anything is loaded or run, so no other output of
+/// the same run is left behind. A script (`--in` or the positional one) that may install an exporter
+/// plugin, or one read from stdin, is left to the export itself. JSON can spell a command's name
+/// with `\u` escapes, so a script holding one may install too.
+fn check_out_names(args: &[String], base: Option<&str>, script: Option<&String>) -> Result<(), String> {
+    let limit = solidcraft_engine::io::limits::max_design_bytes();
+    let may_install = [base, script.map(String::as_str)].into_iter().flatten().any(|p| {
+        p == "-"
+            || script_path(p).is_ok()
+                && solidcraft_engine::io::vfs::read_to_string(p, limit).is_ok_and(|text| text.contains("plugin.install") || text.contains("\\u"))
+    });
+    if may_install {
+        return Ok(());
+    }
+    let session = Session::default();
+    for out in flags(args, "--out") {
+        solidcraft_engine::cmd::check_export_path(&session, out).map_err(|e| format!("run: --out {out}: {e}"))?;
+    }
+    Ok(())
+}
+
 fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(String::as_str)
 }
@@ -1165,6 +1195,7 @@ fn positional_index(args: &[String]) -> Option<usize> {
                     | "--allow-errors"
                     | "--fail-on-import-warnings"
                     | "--fail-on-missing-fonts"
+                    | "--fail-on-warnings"
                     | "--no-grid"
                     | "--no-axes"
                     | "--threads"
@@ -1291,6 +1322,18 @@ fn json_out(args: &[String]) -> Result<Option<&str>, String> {
     }
 }
 
+/// Refuse `file`, the value of an option that writes a report, a script or a picture, when it is
+/// named as a design, drawing or drawing template: writing there would replace the user's work,
+/// often the very file the command reads.
+pub(crate) fn not_a_design(option: &str, file: &str) -> Result<(), String> {
+    let ext = std::path::Path::new(file).extension().and_then(|e| e.to_str()).unwrap_or_default();
+    use solidcraft_engine::io::{DRAWING_EXT, TEMPLATE_EXT, is_design_ext};
+    if is_design_ext(ext) || [DRAWING_EXT, TEMPLATE_EXT].iter().any(|drawing| ext.eq_ignore_ascii_case(drawing)) {
+        return Err(format!("{option} {file}: a .{ext} file is a SolidCraft design or drawing, which this would replace; give another name"));
+    }
+    Ok(())
+}
+
 /// `v` as indented JSON with a final newline: on stdout, or in `file`. The file is plain UTF-8
 /// with no byte-order mark, whatever the platform's shell does to redirected output (Windows
 /// PowerShell's `>` writes UTF-16, or UTF-8 with a BOM), so strict JSON readers take it.
@@ -1365,6 +1408,9 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         ],
         true,
     )?;
+    if let Some(file) = json_out {
+        not_a_design("--json-out", file)?;
+    }
     let validation = validation_flag("run", args)?;
     let input = InputOptions { check, validation, fail_on_import_warnings: args.iter().any(|a| a == "--fail-on-import-warnings") };
     let quality = export_quality("run", args)?;
@@ -1385,6 +1431,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     if path.is_none() && base.is_none() {
         return Err(usage());
     }
+    check_out_names(args, base, path)?;
     let want_results = args.iter().any(|a| a == "--results");
     let allow_errors = args.iter().any(|a| a == "--allow-errors");
     // `--profile` records the profiler's spans (the table goes to stderr, `profiling.rs`); for a
@@ -1924,6 +1971,24 @@ fn timeline_ok(s: &Session, skip_newer_features: bool, lost: &[String], what_now
     Err(format!("{} timeline feature(s) failed, {what_now}:\n{}", failed.len(), failed.join("\n")))
 }
 
+/// Every warning in the report's `timeline`, one feature per line, as the error `eval`'s
+/// `--fail-on-warnings` ends with; Ok when there is none (#34669).
+fn warnings_ok(timeline: &Value) -> Result<(), String> {
+    let warned: Vec<String> = timeline
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|f| {
+            let warning = f.get("warning").and_then(Value::as_str)?;
+            Some(format!("  {}: {warning}", f.get("name").and_then(Value::as_str).unwrap_or_default()))
+        })
+        .collect();
+    if warned.is_empty() {
+        return Ok(());
+    }
+    Err(format!("{} timeline feature(s) have a warning, so eval exits with status 1 (--fail-on-warnings):\n{}", warned.len(), warned.join("\n")))
+}
+
 /// Every body `inspect.measure` left out of its totals because the kernel could not measure it, one
 /// per line, as an error that says `what_now`; Ok when every body measures. `run` and `eval` fail
 /// on this as they do on a failed timeline feature (#25680): the measurement itself is reported as
@@ -2093,9 +2158,12 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
         "eval",
         args,
         &["--in", "--json-out", "--profile-out", "--validation", "--param", "--params-file"],
-        &["--profile", "--allow-errors", "--fail-on-import-warnings", "--fail-on-missing-fonts", "--quiet"],
+        &["--profile", "--allow-errors", "--fail-on-import-warnings", "--fail-on-missing-fonts", "--fail-on-warnings", "--quiet"],
         true,
     )?;
+    if let Some(file) = json_out {
+        not_a_design("--json-out", file)?;
+    }
     let validation = validation_flag("eval", args)?;
     let path = one_positional("eval", "one script or design", SCRIPT_ON_A_DESIGN, args)?;
     let overrides = param_overrides("eval", args)?;
@@ -2131,7 +2199,12 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
     if json_out.is_some() || !args.iter().any(|a| a == "--quiet") {
         print_json(&out, json_out)?;
     }
-    check_sketch_fonts(&s, args)?;
+    // Asked to list the warnings too, a missing font doesn't end it before they are listed.
+    let list_warnings = args.iter().any(|a| a == "--fail-on-warnings");
+    let fonts = match check_sketch_fonts(&s, args) {
+        Err(e) if !list_warnings => return Err(e),
+        fonts => fonts.err(),
+    };
     // The report shows a failing feature in `timeline[].error` and a body the kernel can't measure
     // in `bodies[].error`; the exit status says so too, as `run`'s does, so a script that checks
     // only the status doesn't take a broken rebuild for a good one. `--allow-errors` keeps status 0
@@ -2139,13 +2212,12 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
     // not counted as failures. Both checks are made on the report that was just printed, so a
     // design with both a failing feature and an unmeasurable body names both: neither one is
     // hidden behind the other (#25833 review).
-    if !args.iter().any(|a| a == "--allow-errors") {
-        let problems = eval_problems(&s, &m);
-        if !problems.is_empty() {
-            return Err(problems.join("\n"));
-        }
+    let mut problems = if args.iter().any(|a| a == "--allow-errors") { Vec::new() } else { eval_problems(&s, &m) };
+    if list_warnings {
+        problems.extend(warnings_ok(&out["timeline"]).err());
+        problems.extend(fonts);
     }
-    Ok(())
+    if problems.is_empty() { Ok(()) } else { Err(problems.join("\n")) }
 }
 
 /// What `eval` owes its caller about a design: one block per kind of problem it has, so a design
@@ -2174,8 +2246,11 @@ fn cmd_recipe(args: &[String]) -> Result<(), String> {
 fn cmd_script(args: &[String]) -> Result<(), String> {
     known_args("script", args, &["--out"], &[], true)?;
     let path = one_positional("script", "one design or script", "", args)?.ok_or_else(usage)?;
-    let s = &mut load(path)?;
     let out = flag(args, "--out");
+    if let Some(out) = out {
+        not_a_design("--out", out)?;
+    }
+    let s = &mut load(path)?;
     let r = s.execute("timeline.export_script", &json!({"path": out})).map_err(|e| e.to_string())?;
     for what in r["omitted"].as_array().into_iter().flatten().filter_map(Value::as_str) {
         solidcraft_engine::note!("note: the script leaves out {what}");
@@ -2200,6 +2275,7 @@ fn cmd_export_snapshot(args: &[String]) -> Result<(), String> {
     )?;
     let path = one_positional("export-snapshot", "one design", "", args)?.ok_or_else(|| command_usage("export-snapshot", &[]))?;
     let out = flag(args, "--out").ok_or("export-snapshot: --out FILE is required")?;
+    not_a_design("--out", out)?;
     let bytes = solidcraft_engine::io::vfs::read(path, solidcraft_engine::io::limits::max_design_bytes())
         .map_err(|e| format!("{path}: {}", solidcraft_engine::io::limits::explain(solidcraft_engine::io::limits::Kind::Design, e)))?;
     let design = solidcraft_exchange::open(&bytes).map_err(|e| format!("{path}: {e}"))?;
@@ -2487,6 +2563,7 @@ const ICON_MAX_SIZE: usize = 2048;
 fn cmd_icon(args: &[String]) -> Result<(), String> {
     known_args("icon", args, &["--out", "--size"], &[], false)?;
     let out = flag(args, "--out").ok_or("icon needs --out FILE.png or FILE.ico")?;
+    not_a_design("--out", out)?;
     let size: usize = match flag(args, "--size") {
         Some(raw) => raw
             .parse::<usize>()
@@ -3780,6 +3857,14 @@ mod dispatch_tests {
         fn backend(&self) -> solidcraft_engine::kernel::api::BackendId {
             solidcraft_engine::kernel::api::BackendId(self.0)
         }
+    }
+
+    /// scx is among the kernels to choose from, once, in a build with its feature, and in no
+    /// other build.
+    #[test]
+    fn scx_is_offered_only_in_a_build_with_its_feature() {
+        let scx = super::compiled_kernels().iter().filter(|k| k.backend().0 == "scx").count();
+        assert_eq!(scx, usize::from(cfg!(feature = "kernel-scx")));
     }
 
     /// A kernel registered from outside the tree ([`super::register_kernel`]) joins the kernels
