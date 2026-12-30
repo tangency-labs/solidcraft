@@ -145,13 +145,13 @@ use crate::math::{Point3, Vec3, PI};
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::edge::closest_point;
-use crate::surface::sphere::Sphere;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::surface::torus::Torus;
 use crate::topology::brep::p1 as bp1;
 use crate::topology::brep::seam_turn::{
     angle_about, control_points, covering_arc, edges_arc, edges_arc_off_axis, join_across_seam,
-    join_split_ends, ruling_split, seam_split, turn_seam, turned_by, widest_gap, SeamSplit,
+    join_split_ends, ruling_split, seam_split, sphere_placed, turn_seam, turned_by, widest_gap,
+    SeamSplit,
 };
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::face::p2 as face2;
@@ -1089,18 +1089,6 @@ fn join_slanted_rims(k: &mut Kernel, b: &mut Brep, out: &mut SeamsCleared) -> Re
         }
     }
     Ok(joined)
-}
-
-/// `sphere` with its x and y axes along `x` and `y` (unit, square to each other), about the
-/// same centre and facing the same way: the same point set.
-fn sphere_placed(k: &Kernel, sphere: &Sphere, x: Vec3, y: Vec3) -> Result<Surface> {
-    // its normal points out exactly when the flags agree (`Sphere::evaluate_normal`), and the
-    // canonical sphere does not swap
-    let inside_out = sphere.base.swap_uv() != sphere.inside_out();
-    let radius = sphere.radius();
-    let signed = if inside_out { -radius } else { radius };
-    let at = Axis2Placement::new(sphere.base.position().origin(), x, y);
-    Ok(Surface::from(Sphere::create_canonical(k, &at, signed)?))
 }
 
 /// The surface of `face`, a sphere, placed about the axis through its centre along `axis`;

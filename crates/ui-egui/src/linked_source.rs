@@ -475,6 +475,9 @@ fn begin_read(app: &mut SolveApp, components: Vec<u64>, scope: Option<solidcraft
     // A linked design saved without the bodies of its own links reads them no further than this
     // design's folder and its own: the user allowed those two, not what the design names.
     request.options.insert("linked_bodies".into(), json!("folder"));
+    // Nobody asked for this read: a part an older version read at the wrong size, which may be
+    // scaled to correct it since, is resized by Update Links alone (#33773).
+    request.options.insert("keep_units".into(), json!(true));
     request.design.clone_from(&app.session.path);
     let _ = crate::file_load::begin_request(app, request);
 }
@@ -798,6 +801,40 @@ mod tests {
         let open = items.iter().find(|i| i.id == "ui.openLinkedDesign").unwrap();
         assert_eq!(open.params, Some(json!({"component": linked})));
         assert!(items.iter().all(|i| i.id != "ui.editInPlace" && i.id != "component.link_mode"));
+        // The plate has a file of its own, which the unit links: a second row opens that one,
+        // also in the menus of the plate's body, its face and its edge in the 3D view (#26482, #33740).
+        let own_file = |app: &SolveApp, target: Target| context_menu::entries(app, &target).into_iter().find(|i| i.id == "ui.openComponentDesign");
+        let row = own_file(&app, Target::Component { id: kept }).unwrap();
+        assert_eq!((row.label.as_str(), &row.params), ("Open This Component's Design", &Some(json!({"component": kept}))));
+        assert!(own_file(&app, Target::Component { id: linked }).is_none(), "Open Linked Design opens that one");
+        let world = app.session.world_state().unwrap();
+        let body = world.bodies.iter().find(|b| app.session.doc.model_body_component(b) == kept).map(|b| b.name.clone()).unwrap();
+        let in_view = [
+            solidcraft_engine::Sel::Body { name: body.clone() },
+            solidcraft_engine::Sel::Face { body: body.clone(), index: 0, point: Default::default() },
+            solidcraft_engine::Sel::Edge { body: body.clone(), index: 0, point: Default::default() },
+        ];
+        // The rows inside the submenu `label` of a menu as it is shown.
+        let inside = |app: &SolveApp, target: &Target, label: &str| -> Vec<String> {
+            let menu = context_menu::shown(app, target);
+            menu.into_iter().find(|i| i.label == label).map(|i| i.children.into_iter().map(|row| row.id).collect()).unwrap_or_default()
+        };
+        let both = ["ui.openLinkedDesign", "ui.openComponentDesign"];
+        for picked in in_view {
+            app.session.selection = vec![picked.clone()];
+            assert_eq!(own_file(&app, Target::Viewport).map(|i| i.params), Some(row.params.clone()), "{picked:?}");
+            let modify = inside(&app, &Target::Viewport, "Modify");
+            assert!(both.iter().all(|id| modify.iter().any(|row| row == id)), "{picked:?}: {modify:?}");
+        }
+        // A placement picked in the 3D view has the two alone in its Modify submenu.
+        let path = app.session.doc.first_path(kept);
+        app.session.selection = vec![solidcraft_engine::Sel::Occurrence { path }];
+        assert_eq!(inside(&app, &Target::Viewport, "Modify"), both);
+        app.session.selection.clear();
+        // The component's own menu keeps Open Linked Design in the list, the other in Component.
+        let menu = context_menu::shown(&app, &Target::Component { id: kept });
+        assert!(menu.iter().any(|i| i.id == both[0]) && menu.iter().all(|i| i.id != both[1]));
+        assert!(inside(&app, &Target::Component { id: kept }, "Component").iter().any(|row| row == both[1]));
         assert!(!items.iter().find(|i| i.id == "ui.moveOccurrence").unwrap().enabled, "held where the unit's design has it");
         // A link that keeps the design in one component offers to keep its components.
         app.run("component.link_mode", json!({"component": linked, "structure": false})).unwrap();
@@ -1879,6 +1916,41 @@ mod tests {
         assert!(app.docs.link_scope.is_none());
         assert!((volume(&app) - 6250.0).abs() < 1e-6, "{}", volume(&app));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The same for a design such a model recovers behind the one in front ("follow tabs" off, over
+    /// unsaved work): shown later, it reads its links within the model's folders.
+    #[cfg(unix)]
+    #[test]
+    fn links_of_a_design_recovered_behind_stay_within_the_models_folders() {
+        for app_only in [true, false] {
+            let (root, case, scope) = design_whose_link_moved_outside(&format!("behind-{app_only}"));
+            let recovery = root.join("a").join("recovery");
+            let mut lost = solidcraft_engine_app::session();
+            solidcraft_engine::io::vfs::scoped(Some(scope.clone()), || lost.execute("doc.open", &json!({"path": case}))).unwrap();
+            lost.execute("parameters.change", &json!({"name": "changed", "expression": "1", "unit": ""})).unwrap();
+            let mut saver = solidcraft_engine::recovery::Autosaver::new(&recovery, std::time::Duration::ZERO).unwrap();
+            assert!(saver.save(&lost).unwrap());
+            drop(saver);
+            let id = solidcraft_engine::recovery::orphans(&recovery).pop().unwrap().id;
+            let mut app = SolveApp::new(solidcraft_engine_app::session(), Default::default());
+            app.run("solid.box", json!({"length": 1, "width": 1, "height": 1})).unwrap();
+            app.preferences.agent_follow_opened_tabs = false;
+            app.agent_chat.following_document = true;
+            app.docs.app_only_caller = app_only;
+            let recover = json!({"dir": recovery, "id": id});
+            let reply = solidcraft_engine::io::vfs::scoped(Some(scope), || crate::documents::run_beside(&mut app, "doc.recover", recover));
+            app.agent_chat.following_document = false;
+            app.docs.app_only_caller = false;
+            assert!(reply.as_ref().is_ok_and(|r| r["kept_open"].is_object()), "{reply:?}");
+            assert_eq!((app.docs.count(), app.docs.active), (2, 0), "it opened behind");
+            crate::documents::switch(&mut app, 1);
+            settle(&mut app);
+            assert_eq!(app.docs.link_scope.is_some(), app_only, "only such a model's folders stay with it");
+            let read = if app_only { 6000.0 } else { 6250.0 };
+            assert!((volume(&app) - read).abs() < 1e-6, "app only: {app_only}: {}", volume(&app));
+            let _ = std::fs::remove_dir_all(root);
+        }
     }
 
     /// A link a plugin inserted is read by itself later within the folders that plugin could read:

@@ -34,6 +34,7 @@ pub use design::DesignStampFacts;
 pub use design::FileKind;
 pub use design::ImportCache;
 pub use design::KeptLink;
+pub use design::LinkedComponent;
 pub use design::MAX_FORM_DRAFT_BYTES;
 pub use design::OpenPgpSignature;
 pub use design::OpenPgpSigner;
@@ -73,6 +74,7 @@ pub use design::read_design_kept_links_bytes;
 pub use design::read_design_link_paths;
 pub use design::read_design_link_paths_bytes;
 pub use design::read_design_link_paths_file;
+pub use design::read_design_linked_components_file;
 pub use design::read_design_preview;
 pub use design::read_design_provenance;
 pub use design::read_design_provenance_chain;
@@ -146,6 +148,7 @@ pub use native_cad::is_native_cad_path;
 pub use native_cad::is_usd_path;
 pub use native_cad::named_origin;
 pub use native_cad::native_cad_design;
+pub use native_cad::native_cad_history;
 pub use native_cad::native_cad_records;
 pub use native_cad::native_cad_shapeless_sketches;
 pub use native_cad::native_cad_sketches;
@@ -153,6 +156,7 @@ pub use native_cad::native_cad_to_step;
 pub use native_cad::read_usd;
 pub use native_cad::usd_from_design;
 pub use native_cad::usd_records;
+pub use native_cad::{NativeHistory, NativeSketches};
 pub use native_cad::{dialog_extensions, dialog_last_extensions, dialog_patterns};
 pub mod paper;
 mod pat;
@@ -196,6 +200,7 @@ pub use airfoil::AirfoilFormat;
 pub use airfoil::MAX_AIRFOIL_BYTES;
 pub use airfoil::MAX_AIRFOIL_POINTS;
 pub use airfoil::read_airfoil;
+pub use dxf::DxfLabel;
 pub use dxf::DxfReadProfile;
 pub use dxf::DxfWriteOptions;
 pub use dxf::dxf_text_from_bytes;
@@ -204,6 +209,7 @@ pub use dxf::read_dxf;
 pub use dxf::read_dxf_counting;
 pub use dxf::read_dxf_file;
 pub use dxf::read_dxf_file_with_profile;
+pub use dxf::read_dxf_labels;
 pub use dxf::read_dxf_sketch_file;
 pub use dxf::read_dxf_thinned;
 pub use dxf::write_dxf;
@@ -363,7 +369,7 @@ use cad_values::Vec3;
 use solidcraft_doc::{Document, Metadata, ModelState};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{MassProperties, Mesh, weld_distance};
-use solidcraft_kernel::{Ap242Edition, CurveSet};
+use solidcraft_kernel::{Ap242Edition, CurveSet, StepReadMode};
 
 static SOURCE_COMMIT: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 
@@ -423,6 +429,21 @@ pub const DESIGN_EXTS: [&str; 4] = [DESIGN_EXT, PART_EXT, ASSEMBLY_EXT, LEGACY_D
 /// Is this extension (without the dot) one a design file may have (`sc` or a legacy one), any case?
 pub fn is_design_ext(ext: &str) -> bool {
     DESIGN_EXTS.iter().any(|x| ext.eq_ignore_ascii_case(x))
+}
+
+/// Whether writing something else at `path` would destroy a SolidCraft file: a design, drawing
+/// or drawing template name, or a `.json` file that holds a design or a drawing, or that is there
+/// but cannot be read to tell (too large, no permission).
+pub fn holds_solidcraft_file(path: &str) -> bool {
+    let Some(ext) = std::path::Path::new(path).extension().and_then(|e| e.to_str()) else { return false };
+    if is_design_ext(ext) || [DRAWING_EXT, TEMPLATE_EXT].iter().any(|d| ext.eq_ignore_ascii_case(d)) {
+        return true;
+    }
+    ext.eq_ignore_ascii_case("json")
+        && match vfs::read(path, limits::max_design_bytes()) {
+            Ok(bytes) => read_design(&bytes).is_ok() || read_drawing(&bytes).is_ok(),
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        }
 }
 
 /// Is this a design file name (`.sc`, a legacy extension, or plain `.json`), any case?
@@ -915,18 +936,20 @@ pub fn step_import_feature_named(bytes: &[u8], file: &str, names: StepNames) -> 
 
 /// [`step_import_feature_named`], a STEP, IGES, FreeCAD or Rhino file read by `reader`.
 pub fn step_import_feature_read(bytes: &[u8], file: &str, names: StepNames, reader: StepReader) -> Result<StepFeature> {
-    step_import_feature_selection(bytes, file, names, reader, None)
+    step_import_feature_selection(bytes, file, names, reader, None, StepReadMode::default())
 }
 
 /// [`step_import_feature_read`] reading only the body occurrence `body_index` names, when one is
 /// given (see [`solidcraft_kernel::step_import_selection_shared`]). Only a STEP file read by
-/// SolidCraft's own reader can be selected from.
+/// SolidCraft's own reader can be selected from. `mode`: how STEP text is read, as a new import or as
+/// one an older design holds.
 pub fn step_import_feature_selection(
     bytes: &[u8],
     file: &str,
     names: StepNames,
     reader: StepReader,
     body_index: Option<usize>,
+    mode: StepReadMode,
 ) -> Result<StepFeature> {
     if body_index.is_some() && !reader.supports_body_selection(file) {
         return Err(IoError::Invalid("`body_index` requires a STEP file and the SolidCraft reader".into()));
@@ -935,16 +958,22 @@ pub fn step_import_feature_selection(
     // A name of no CAD format holds STEP text (a link keeps the name of the file it came from).
     if !is_step_path(file) {
         limits::check(limits::Kind::Step, bytes.len() as u64).map_err(IoError::Invalid)?;
-        return step_text_import_feature(bytes, file, names, body_index);
+        return step_text_import_feature(bytes, file, names, body_index, mode);
     }
-    let options = formats::ReadOptions { names, reader, body_index, ..Default::default() };
+    let options = formats::ReadOptions { names, reader, body_index, step_mode: mode, ..Default::default() };
     formats::read_brep(bytes, file, &options).map(|read| read.feature)
 }
 
 /// STEP bytes read by SolidCraft's own reader. STEP is 7-bit text with escapes; stray 8-bit bytes
 /// are tolerated.
-pub(crate) fn step_text_import_feature(bytes: &[u8], file: &str, names: StepNames, body_index: Option<usize>) -> Result<StepFeature> {
-    restated_import_feature(step_text(bytes), Vec::new(), bytes, file, names, body_index)
+pub(crate) fn step_text_import_feature(
+    bytes: &[u8],
+    file: &str,
+    names: StepNames,
+    body_index: Option<usize>,
+    mode: StepReadMode,
+) -> Result<StepFeature> {
+    restated_import_feature(step_text(bytes), Vec::new(), bytes, file, names, body_index, mode)
 }
 
 /// An Import feature that keeps `text`: a STEP file's own, or the STEP that `file` (`bytes`) was
@@ -956,12 +985,13 @@ pub(crate) fn restated_import_feature(
     file: &str,
     names: StepNames,
     body_index: Option<usize>,
+    mode: StepReadMode,
 ) -> Result<StepFeature> {
     // The limit of a file being imported is the limit of its format, not the design file's
     // (#2721): the restated text is checked against the import limit, and the design file
     // limit applies to the design that is saved, which refuses it there.
     design::check_step_importable(&text)?;
-    let imp = solidcraft_kernel::step_import_selection_shared(&text, body_index)?;
+    let imp = solidcraft_kernel::step_import_selection_shared_mode(&text, body_index, mode)?;
     let stem = std::path::Path::new(file)
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
@@ -2596,7 +2626,7 @@ fn shared_placements(sel: &[&solidcraft_doc::ModelBody]) -> Vec<Placed> {
             } else {
                 return own;
             };
-            if b.body.is_mesh() || b.body.try_record().map_or(true, |r| r.vertices.is_empty()) {
+            if b.body.is_mesh() || b.body.topology().vertex_count() == 0 {
                 return own;
             }
             match leaders.get(&group) {
@@ -2626,51 +2656,42 @@ fn shared_placements(sel: &[&solidcraft_doc::ModelBody]) -> Vec<Placed> {
 /// distance ([`weld_distance`]), and every face surface and edge curve matching its twin after
 /// `m` ([`same_face_surface`], [`same_curve`]): a solid with the same corners and a bowed or
 /// reshaped side is not the leader moved. Unverified procedural kinds (`PlacedRevolution`, or
-/// `Blend`/`Sweep` without a NURBS net) fail closed. A body with no record to compare (the stub
-/// build's) is no match: it is exported on its own.
+/// `Blend`/`Sweep` without a NURBS net) fail closed, and so does a body whose kernel does not give
+/// one of these: it is exported on its own.
 fn placed_vertices_match(original: &solidcraft_kernel::Body, copy: &solidcraft_kernel::Body, m: &solidcraft_doc::Mat) -> bool {
-    use solidcraft_kernel::api::record::brep::Loop as L;
-    let (Ok(a), Ok(b)) = (original.try_record(), copy.try_record()) else {
+    let (a, b) = (original.topology(), copy.topology());
+    let (faces, edges, vertices) = (b.face_count(), b.edge_count(), b.vertex_count());
+    if vertices == 0 || a.face_count() != faces || a.edge_count() != edges || a.vertex_count() != vertices {
         return false;
-    };
+    }
+    if a.regions() != b.regions() || a.shells() != b.shells() {
+        return false;
+    }
     let eps = weld_distance(copy.size());
     let near_range = |x: [f64; 2], y: [f64; 2]| (x[0] - y[0]).abs() <= 1e-9 && (x[1] - y[1]).abs() <= 1e-9;
-    let at = |q: &solidcraft_kernel::api::record::brep::Vertex| Vec3::new(q.point[0], q.point[1], q.point[2]);
-    let moved: Vec<Vec3> = a.vertices.iter().map(|p| solidcraft_doc::apply_point(m, at(p))).collect();
-    let boxed = |ps: &mut dyn Iterator<Item = Vec3>| {
-        ps.fold(solidcraft_geom::Aabb3::EMPTY, |mut x, p| {
-            x.add(p);
-            x
-        })
-    };
-    let (ba, bb) = (boxed(&mut moved.iter().copied()), boxed(&mut b.vertices.iter().map(at)));
-    !b.vertices.is_empty()
-        && a.regions == b.regions
-        && a.shells == b.shells
-        && a.faces.len() == b.faces.len()
-        && a.edges.len() == b.edges.len()
-        && a.vertices.len() == b.vertices.len()
-        && moved.iter().zip(&b.vertices).all(|(p, q)| p.dist(at(q)) <= eps)
-        && ba.min.dist(bb.min) <= eps
+    let (mut ba, mut bb) = (solidcraft_geom::Aabb3::EMPTY, solidcraft_geom::Aabb3::EMPTY);
+    for v in 0..vertices {
+        let (Some(p), Some(q)) = (original.vertex_point(v), copy.vertex_point(v)) else { return false };
+        let p = solidcraft_doc::apply_point(m, p);
+        if !(p.dist(q) <= eps) {
+            return false;
+        }
+        ba.add(p);
+        bb.add(q);
+    }
+    ba.min.dist(bb.min) <= eps
         && ba.max.dist(bb.max) <= eps
-        && a.faces.iter().zip(&b.faces).all(|(f, g)| {
-            near_range(f.domain[0], g.domain[0])
-                && near_range(f.domain[1], g.domain[1])
-                && f.loops.len() == g.loops.len()
-                && f.loops.iter().zip(&g.loops).all(|(la, lb)| match (la, lb) {
-                    (L::Vertex { vertex: va }, L::Vertex { vertex: vb }) => va == vb,
-                    (L::Edges { edges: ea }, L::Edges { edges: eb }) => {
-                        ea.len() == eb.len() && ea.iter().zip(eb).all(|(ua, ub)| ua.edge == ub.edge && ua.forward == ub.forward)
-                    }
-                    _ => false,
-                })
-                && same_face_surface(f, g, m, eps)
+        && (0..faces).all(|f| {
+            a.face_loops(f) == b.face_loops(f)
+                && matches!((original.face_domain(f), copy.face_domain(f)), (Some(x), Some(y)) if near_range(x[0], y[0]) && near_range(x[1], y[1]))
+                && matches!((original.face_exact(f), copy.face_exact(f)), (Some(x), Some(y)) if same_face_surface(&x, &y, m, eps))
         })
-        && a.edges.iter().zip(&b.edges).all(|(e, g)| {
-            e.vertices == g.vertices
-                && near_range(e.interval, g.interval)
-                && same_curve(&e.curve, &g.curve, m, eps)
-                && match (&e.nurbs, &g.nurbs) {
+        && (0..edges).all(|e| {
+            let (Some(x), Some(y)) = (original.edge_exact(e), copy.edge_exact(e)) else { return false };
+            a.edge_vertices(e) == b.edge_vertices(e)
+                && near_range(x.interval, y.interval)
+                && same_curve(&x.curve, &y.curve, m, eps)
+                && match (&x.form, &y.form) {
                     (Some(x), Some(y)) => same_curve(x, y, m, eps),
                     (None, None) => true,
                     _ => false,
@@ -2713,20 +2734,15 @@ fn same_knots(a: &[f64], b: &[f64]) -> bool {
 
 /// `f` and `g` carry the same surface geometry after `m`, within `eps`. Procedural `Blend` and
 /// `Sweep` faces are checked through their required NURBS nets (and fail closed when absent).
-fn same_face_surface(
-    f: &solidcraft_kernel::api::record::brep::Face,
-    g: &solidcraft_kernel::api::record::brep::Face,
-    m: &solidcraft_doc::Mat,
-    eps: f64,
-) -> bool {
+fn same_face_surface(f: &solidcraft_kernel::api::FaceExact, g: &solidcraft_kernel::api::FaceExact, m: &solidcraft_doc::Mat, eps: f64) -> bool {
     use solidcraft_kernel::api::record::brep::Surface as S;
     match (&f.surface, &g.surface) {
         (S::Blend { .. }, S::Blend { .. }) | (S::Sweep { .. }, S::Sweep { .. }) => {
-            matches!((&f.nurbs, &g.nurbs), (Some(x), Some(y)) if same_surface(x, y, m, eps))
+            matches!((&f.form, &g.form), (Some(x), Some(y)) if same_surface(x, y, m, eps))
         }
         _ => {
             same_surface(&f.surface, &g.surface, m, eps)
-                && match (&f.nurbs, &g.nurbs) {
+                && match (&f.form, &g.form) {
                     (Some(x), Some(y)) => same_surface(x, y, m, eps),
                     (None, None) => true,
                     _ => false,
@@ -3278,6 +3294,9 @@ pub enum StepAssemblyRoot {
     Design,
     /// Use the design's only child, when the design adds neither geometry nor a placement.
     Component,
+    /// This component, in its own frame, wherever and however often it is placed: with everything
+    /// placed inside it (`contents`), or its own bodies alone.
+    Part { component: u64, contents: bool },
 }
 
 /// Options for writing a STEP assembly ([`step_assembly_with_options`]).
@@ -3412,9 +3431,27 @@ pub fn step_assembly_from(
             Some([(child, _, _)]) => *child,
             _ => return Err(IoError::Invalid("`structure: component` needs exactly one top-level occurrence".into())),
         },
+        StepAssemblyRoot::Part { component, contents } => {
+            let at = *index.get(&component).ok_or_else(|| IoError::Invalid(format!("the design has no component {component}")))?;
+            if let Some(own) = products.get_mut(at).filter(|_| !contents) {
+                own.children.clear();
+            }
+            at
+        }
     };
     notes.extend(tiny_edges_in_products(&products, start));
-    let header = solidcraft_kernel::StepHeader { edition: options.edition, ..step_header(format!("{name}.step"), &doc.metadata) };
+    let mut header = solidcraft_kernel::StepHeader { edition: options.edition, ..step_header(format!("{name}.step"), &doc.metadata) };
+    // A part's file says which part it is, and has the design's author.
+    if let StepAssemblyRoot::Part { component, .. } = root
+        && let Some(part) = doc.components.iter().find(|c| c.id == component)
+    {
+        header = solidcraft_kernel::StepHeader {
+            author: header.author,
+            organization: header.organization,
+            edition: options.edition,
+            ..step_header(header.file_name, &part.metadata)
+        };
+    }
     let mut sets = vec![Vec::new(); products.len()];
     let shared = index.iter().map(|(component, at)| (*component, *at));
     // A component's own arrangement of a posed occurrence holds what the component does.
@@ -5433,6 +5470,12 @@ ENDSEC;END-ISO-10303-21;";
         selected.save(&destination).unwrap();
         assert_eq!(std::fs::read(destination.join("parts/pin.P21")).unwrap(), bytes);
         assert_eq!(std::fs::read(destination.join("assembly.step")).unwrap(), parent.as_bytes());
+        let manifest = std::fs::read(destination.join("selection.json")).unwrap();
+        let restored = assembly.reopen_selection(destination.to_str().unwrap(), &manifest).unwrap();
+        assert!(matches!(restored.geometry(1, 7), Some(Geometry::Loaded(_))));
+        assert_eq!(restored.usage().member_reads, 1);
+        std::fs::write(destination.join("parts/pin.P21"), step.as_bytes()).unwrap();
+        assert!(assembly.reopen_selection(destination.to_str().unwrap(), &manifest).is_err());
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -5610,6 +5653,120 @@ ENDSEC;END-ISO",
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn linked_step_reopens_only_the_saved_occurrence_of_the_original_delivery() {
+        use crate::linked_step_fixture::{member, parent};
+        use solidcraft_kernel::api::record::step::product::{Frame, Transformation};
+        use step_links::{Assembly, Geometry, inspect};
+
+        fn position(assembly: &Assembly<'_>, row: usize) -> f64 {
+            let tree = assembly.structure();
+            let occurrence = &tree.occurrences[assembly.instances()[row].occurrence.unwrap()];
+            let link = &tree.links[occurrence.placements[0]];
+            let Some(Transformation::Items { item_2: Frame::Placement(at), .. }) = &link.transformation else { panic!("missing placement") };
+            at.origin[0]
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        let part = "parts/pin-000.step";
+        std::fs::create_dir(dir.path().join("parts")).unwrap();
+        std::fs::write(dir.path().join(part), member(0, 64 * 1024).unwrap()).unwrap();
+        let original = parent(1, 2, None).unwrap().replace("(10.,0.,0.)", "(80.,0.,0.)");
+        let destination = dir.path().join("selection");
+        let folder = destination.to_str().unwrap();
+        inspect(original.as_bytes(), Default::default()).unwrap().load_branch(root, 2).unwrap().save(&destination).unwrap();
+
+        let bytes = std::fs::read(destination.join("assembly.step")).unwrap();
+        let manifest = std::fs::read(destination.join("selection.json")).unwrap();
+        let inventory = inspect(&bytes, Default::default()).unwrap();
+        let restored = inventory.reopen_selection(folder, &manifest).unwrap();
+        assert_eq!([position(&inventory, 1), position(&inventory, 2)], [0., 80.]);
+        assert_eq!(restored.excluded_paths().collect::<Vec<_>>(), [0]);
+        assert!(matches!(restored.geometry(1, 1003), Some(Geometry::Pending)));
+        assert!(matches!(restored.geometry(2, 1003), Some(Geometry::Loaded(_))));
+        assert_eq!(restored.usage().member_reads, 1);
+
+        // Swap occurrence ids and their references together. The same two
+        // placements now occur in reverse order, with identical row counts.
+        let reversed = original.replace("#10002", "#99999").replace("#10012", "#10002").replace("#99999", "#10012");
+        let revised = inspect(reversed.as_bytes(), Default::default()).unwrap();
+        assert_eq!(revised.instances().len(), inventory.instances().len());
+        assert!(matches!(revised.reopen_selection(folder, &manifest), Err(e) if e.to_string().contains("stale")));
+        assert_eq!([position(&revised, 1), position(&revised, 2)], [80., 0.]);
+
+        // Another delivery has the same parent and filenames but different
+        // part bytes. Copying its manifest alone must not select the first pin.
+        let other = dir.path().join("other");
+        let replacement = member(1, 64 * 1024).unwrap();
+        std::fs::write(dir.path().join(part), &replacement).unwrap();
+        inventory.load_branch(root, 1).unwrap().save(&other).unwrap();
+        let foreign = std::fs::read(other.join("selection.json")).unwrap();
+        assert!(matches!(inventory.reopen_selection(folder, &foreign), Err(e) if e.to_string().contains("stale")));
+        std::fs::write(destination.join(part), replacement).unwrap();
+        assert!(matches!(inventory.reopen_selection(folder, &manifest), Err(e) if e.to_string().contains("stale")));
+        assert_eq!(inventory.branch(0).unwrap(), 0..3);
+        assert_eq!(position(&inventory, 2), 80.);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn linked_step_rejects_unverifiable_selections_before_loading_members() {
+        use serde_json::json;
+        use step_links::{Limits, inspect};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        std::fs::create_dir(dir.path().join("parts")).unwrap();
+        std::fs::write(dir.path().join("parts/pin.step"), frame_step()).unwrap();
+        let destination = dir.path().join("selection");
+        inspect(LINKED_STEP, Limits::default()).unwrap().load_branch(root, 2).unwrap().save(&destination).unwrap();
+        let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(destination.join("selection.json")).unwrap()).unwrap();
+        // Any member read would hit the byte limit before checking its digest.
+        let inventory = inspect(LINKED_STEP, Limits { bytes: LINKED_STEP.len(), ..Default::default() }).unwrap();
+        let reject = |value: &serde_json::Value| {
+            let result = inventory.reopen_selection(destination.to_str().unwrap(), &serde_json::to_vec(value).unwrap());
+            assert!(matches!(result, Err(e) if e.to_string().contains("stale")), "{value}");
+        };
+        let mut legacy = manifest.clone();
+        legacy.as_object_mut().unwrap().remove("version");
+        legacy.as_object_mut().unwrap().remove("parent_sha256");
+        legacy["documents"][0].as_object_mut().unwrap().remove("sha256");
+        reject(&legacy);
+        for (field, value) in [
+            ("version", json!(2)),
+            ("parent", json!("../assembly.step")),
+            ("parent_sha256", json!("0".repeat(64))),
+            ("excluded_rows", json!([1, 0])),
+            ("excluded_rows", json!([0, 1, 3])),
+            ("excluded_rows", json!([0, 1, 1])),
+            ("excluded_rows", json!([1])),
+            ("excluded_paths", json!([1])),
+            ("documents", json!([])),
+        ] {
+            let mut bad = manifest.clone();
+            bad[field] = value;
+            reject(&bad);
+        }
+        for (field, value) in [("document", json!(8)), ("definition", json!(3)), ("sha256", json!(null)), ("path", json!("../pin.step"))] {
+            let mut bad = manifest.clone();
+            bad["documents"][0][field] = value;
+            reject(&bad);
+        }
+        assert_eq!(inventory.branch(0).unwrap(), 0..3);
+
+        // Even a matching fingerprint cannot authorize following a symlink.
+        #[cfg(unix)]
+        {
+            std::fs::rename(destination.join("parts"), destination.join("saved-parts")).unwrap();
+            std::os::unix::fs::symlink(dir.path().join("parts"), destination.join("parts")).unwrap();
+            let fresh = inspect(LINKED_STEP, Limits::default()).unwrap();
+            let result = fresh.reopen_selection(destination.to_str().unwrap(), &serde_json::to_vec(&manifest).unwrap());
+            assert!(matches!(result, Err(e) if e.to_string().contains("stale")));
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn linked_step_multi_selection_keeps_missing_references_on_save() {
         use step_links::{Geometry, Limits, inspect};
         let dir = tempfile::tempdir().unwrap();
@@ -5638,7 +5795,8 @@ ENDSEC;END-ISO",
         assert_eq!(saved, parent.as_bytes());
         assert_eq!(std::fs::read(destination.join("parts/pin.step")).unwrap(), pin.as_bytes());
         assert!(!destination.join("parts/missing.step").exists());
-        let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(destination.join("selection.json")).unwrap()).unwrap();
+        let bytes = std::fs::read(destination.join("selection.json")).unwrap();
+        let manifest: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(manifest["excluded_rows"], serde_json::json!([0, 2]));
         assert_eq!(manifest["excluded_paths"], serde_json::json!([1]));
         assert_eq!(manifest["documents"][1]["state"], "missing");
@@ -5649,6 +5807,13 @@ ENDSEC;END-ISO",
         assert_eq!(complete.usage().definitions_loaded, 1);
         assert_eq!(complete.excluded().count(), 0);
         assert!(matches!(complete.geometry(3, 12), Some(Geometry::Missing)));
+        std::fs::write(destination.join("parts/missing.step"), &pin).unwrap();
+        let restored = reopened.reopen_selection(destination.to_str().unwrap(), &bytes).unwrap();
+        assert_eq!(restored.excluded_paths().collect::<Vec<_>>(), [1]);
+        assert!(matches!(restored.geometry(1, 7), Some(Geometry::Loaded(_))));
+        assert!(matches!(restored.geometry(2, 7), Some(Geometry::Pending)));
+        assert!(matches!(restored.geometry(3, 12), Some(Geometry::Missing)));
+        assert_eq!(restored.usage().member_reads, 1);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -5689,6 +5854,13 @@ ENDSEC;END-ISO",
         assert!(std::sync::Arc::ptr_eq(&left, &feature(2, 7)));
         assert!(!std::sync::Arc::ptr_eq(&left, &feature(3, 7)));
         assert!(!std::sync::Arc::ptr_eq(&left, &feature(4, 14)));
+        let destination = dir.path().join("selection");
+        selected.save(&destination).unwrap();
+        let manifest = std::fs::read(destination.join("selection.json")).unwrap();
+        let restored = assembly.reopen_selection(destination.to_str().unwrap(), &manifest).unwrap();
+        assert_eq!(restored.usage().member_reads, 1);
+        assert_eq!(restored.usage().definitions_loaded, 3);
+        assert!(matches!(restored.geometry(4, 15), Some(Geometry::Pending)));
     }
 
     #[test]
@@ -7183,6 +7355,104 @@ ENDSEC;END-ISO",
         let copy_max_y =
             read_stl(&flipped_stl).unwrap().into_iter().flatten().filter(|p| p[0] > 40.0).map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max);
         assert!(copy_max_y > 24.0, "the outward arc copy exports its outward side (max_y = {copy_max_y})");
+    }
+
+    /// A body whose kernel gives its topology and exact geometry and never its record, for
+    /// [`copies_are_compared_without_their_records`]: `body`'s own answers, with or without its
+    /// faces' parameter boxes.
+    #[cfg(feature = "solidcore")]
+    #[derive(Debug)]
+    struct NoRecord {
+        body: solidcraft_kernel::Body,
+        boxes: bool,
+    }
+
+    #[cfg(feature = "solidcore")]
+    #[derive(Debug)]
+    struct ExactCurve(solidcraft_kernel::api::EdgeExact);
+
+    #[cfg(feature = "solidcore")]
+    impl solidcraft_kernel::api::HeldCurve for ExactCurve {
+        fn interval(&self) -> [f64; 2] {
+            self.0.interval
+        }
+        fn point(&self, _: f64) -> Option<[f64; 3]> {
+            None
+        }
+        fn tangent(&self, _: f64) -> Option<[f64; 3]> {
+            None
+        }
+        fn exact(&self) -> Option<solidcraft_kernel::api::EdgeExact> {
+            Some(self.0.clone())
+        }
+    }
+
+    #[cfg(feature = "solidcore")]
+    impl solidcraft_kernel::api::HeldBody for NoRecord {
+        fn backend(&self) -> solidcraft_kernel::api::BackendId {
+            solidcraft_kernel::api::BackendId("no record")
+        }
+        fn export(&self) -> std::result::Result<solidcraft_kernel::api::Exported, solidcraft_kernel::api::BackendError> {
+            Err(solidcraft_kernel::api::BackendError::Unsupported("no record".into()))
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn topology(&self) -> Option<std::result::Result<solidcraft_kernel::api::HeldTopology, solidcraft_kernel::api::BackendError>> {
+            Some(Ok(solidcraft_kernel::api::topology::of_record(self.body.record())))
+        }
+        fn vertex_point(&self, vertex: u64) -> Option<std::result::Result<[f64; 3], solidcraft_kernel::api::BackendError>> {
+            self.body.vertex_point(vertex as usize).map(|p| Ok([p.x, p.y, p.z]))
+        }
+        fn edge_curve(
+            &self,
+            edge: u64,
+        ) -> Option<std::result::Result<Box<dyn solidcraft_kernel::api::HeldCurve>, solidcraft_kernel::api::BackendError>> {
+            self.body.edge_exact(edge as usize).map(|e| Ok(Box::new(ExactCurve(e)) as Box<dyn solidcraft_kernel::api::HeldCurve>))
+        }
+        fn face_exact(&self, face: u64) -> Option<std::result::Result<solidcraft_kernel::api::FaceExact, solidcraft_kernel::api::BackendError>> {
+            self.body.face_exact(face as usize).map(Ok)
+        }
+        fn face_domain(&self, face: u64) -> Option<std::result::Result<[[f64; 2]; 2], solidcraft_kernel::api::BackendError>> {
+            if !self.boxes {
+                return Some(Err(solidcraft_kernel::api::BackendError::Unsupported("no boxes".into())));
+            }
+            self.body.face_domain(face as usize).map(Ok)
+        }
+    }
+
+    /// Whether a body is another one moved is told from what their kernel gives, with no record: a
+    /// 30 x 20 x 10 plate with a bore and a round that grows from 2 to 3 mm, turned 0.4 rad and
+    /// moved, matches with that move and no other, held as solid alike; the same plate with the
+    /// round grown the other way does not, and nor does a body whose kernel gives no parameter
+    /// boxes.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn copies_are_compared_without_their_records() {
+        let plate = |from: f64, to: f64| {
+            let block = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(30.0, 20.0, 10.0)).unwrap();
+            let rod = solidcraft_kernel::cylinder(Vec3::new(15.0, 10.0, -1.0), Vec3::Z, 3.0, 12.0).unwrap();
+            let bored = solidcraft_kernel::boolean(&block, &rod, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap();
+            solidcraft_kernel::fillet_variable(&bored, Vec3::new(0.0, 0.0, 10.0), Vec3::new(30.0, 0.0, 10.0), from, to).unwrap()
+        };
+        let (by, turn) = (Vec3::new(100.0, 50.0, 7.0), 0.4);
+        let moved = |b: &solidcraft_kernel::Body| solidcraft_kernel::transform(b, by, Vec3::ZERO, Vec3::Z, turn).unwrap();
+        let m = solidcraft_doc::rigid(by, Vec3::ZERO, Vec3::Z, turn);
+        let hold =
+            |body: &solidcraft_kernel::Body, boxes: bool| solidcraft_kernel::Body::held(std::sync::Arc::new(NoRecord { body: body.clone(), boxes }));
+        let (original, other) = (plate(2.0, 3.0), plate(3.0, 2.0));
+        let copy = moved(&original);
+        assert!(placed_vertices_match(&original, &copy, &m), "solid");
+        assert!(!placed_vertices_match(&original, &moved(&other), &m), "solid, the round the other way");
+        let (held, held_copy) = (hold(&original, true), hold(&copy, true));
+        assert!(placed_vertices_match(&held, &held_copy, &m), "held");
+        assert!(!placed_vertices_match(&held, &held_copy, &solidcraft_doc::IDENTITY), "held, another move");
+        assert!(!placed_vertices_match(&held, &hold(&moved(&other), true), &m), "held, the round the other way");
+        assert!(!placed_vertices_match(&held, &hold(&original, true), &m), "held, not moved");
+        for b in [&held, &held_copy] {
+            assert_eq!(b.held_record_reads(), Some((false, 0)), "no record is made");
+        }
+        assert!(!placed_vertices_match(&hold(&original, false), &hold(&copy, false), &m), "no parameter boxes");
     }
 
     /// #29829: Edited, moved, joined, mirror, scale, stale-body, mesh, and sheet cases stay
