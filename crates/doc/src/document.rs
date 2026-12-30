@@ -3156,6 +3156,15 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(length = "Root fillet")]
         fillet: Option<Expr>,
+        /// Radius along the free top edges of each wall, apart from the root. Zero or omitted
+        /// keeps the top sharp.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Top radius")]
+        top_radius: Option<Expr>,
+        /// Round the top of each wall from side to side, whatever its width there. Goes without
+        /// `top_radius`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        top_full_round: bool,
         /// Draft both wall faces. A positive angle narrows the wall along the pull.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(angle = "Draft angle")]

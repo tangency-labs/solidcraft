@@ -52,6 +52,8 @@ pub(crate) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             thickness,
             depth,
             fillet,
+            top,
+            top_radius,
             flip,
             direction,
             vector,
@@ -110,6 +112,13 @@ pub(crate) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
                 Field::expr("fillet", "ui.rib_root_fillet", fillet, solidcraft_ui_text::tr_label("none"))
                     .with_quantity(Quantity::Length)
                     .enabled(joined),
+            ]);
+            let by_radius = *top == 1;
+            fields.push(Field::choice("top", "ui.rib_top", top, &["ui.rib_top_sharp", "Radius", "ui.fillet_full_round"]));
+            if by_radius {
+                fields.push(Field::expr("top_radius", "ui.rib_top_radius", top_radius, "").with_quantity(Quantity::Length));
+            }
+            fields.extend([
                 Field::expr("draft", "ui.rib.draft_angle", draft, solidcraft_ui_text::tr_label("none")).with_quantity(Quantity::Angle),
                 Field::text("pull", "ui.pull_direction", pull, tr!("ui.rib.auto_pull")).enabled(has_draft),
                 Field::section("feature_options", "Options", true, options),

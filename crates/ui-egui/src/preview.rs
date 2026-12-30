@@ -1250,7 +1250,7 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
             "solid.thread" => &["length", "offset", "clearance", "chamfer_depth", "chamfer_angle"],
             "solid.pipe" => &["diameter", "wall"],
             "solid.sweep" => &["twist", "scale"],
-            "solid.rib" | "solid.web" => &["thickness", "depth", "draft"],
+            "solid.rib" | "solid.web" => &["thickness", "depth", "draft", "top_radius"],
             "surface.offset" => &["distance"],
             // A primitive's sizes dragged (a coil's pitch slider, #34540): each body shows while
             // the next computes. Its placement, axis, section shape, ends and operation are its

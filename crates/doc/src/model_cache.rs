@@ -1209,6 +1209,9 @@ impl Model {
             if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { draft: Some(_), .. })) {
                 records["rib_draft_records"] = json!(1);
             }
+            if has_round_wall_tops(doc) {
+                records["rib_top_records"] = json!(1);
+            }
             let own_distances = crate::pick_distances::kinds(&doc.features);
             if !own_distances.is_empty() {
                 records["own_distances"] = json!(own_distances);
@@ -1293,6 +1296,11 @@ struct SavedFaceInfo(
 /// record's whole JSON first.
 fn decode<'a, T: serde::Deserialize<'a>>(v: &'a Json) -> serde_json::Result<T> {
     T::deserialize(v)
+}
+
+fn has_round_wall_tops(doc: &Document) -> bool {
+    let round = |f: &Feature| matches!(f.kind, FeatureKind::Rib { top_radius: Some(_), .. } | FeatureKind::Rib { top_full_round: true, .. });
+    doc.features.iter().any(round)
 }
 
 fn has_inclined_walls(doc: &Document) -> bool {
@@ -1969,6 +1977,12 @@ impl SavedModel {
             || !doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { draft: Some(_), .. }))
     }
 
+    /// Whether the build that computed this model rounds the tops of `doc`'s ribs and webs: an
+    /// older one keeps the option in the file and leaves them sharp.
+    pub fn supports_rib_top(&self, doc: &Document) -> bool {
+        self.records.get("rib_top_records").and_then(Json::as_u64) == Some(1) || !has_round_wall_tops(doc)
+    }
+
     /// Whether the build that computed this model reads the distances `doc`'s features have beside
     /// their one ([`crate::SavedWith`]) as this one does: it lists the kinds of features it read them
     /// of. An older build keeps them in the file and builds by the one distance: its bodies are not
@@ -2349,6 +2363,9 @@ impl SavedModel {
         if let Some(version) = self.records.get("rib_draft_records") {
             records["rib_draft_records"] = version.clone();
         }
+        if let Some(version) = self.records.get("rib_top_records") {
+            records["rib_top_records"] = version.clone();
+        }
         if let Some(kinds) = self.records.get("own_distances") {
             records["own_distances"] = kinds.clone();
         }
@@ -2482,6 +2499,9 @@ impl Model {
         }
         if !saved.supports_rib_draft(doc) {
             return Err(bad("saved model: drafted walls need reevaluation"));
+        }
+        if !saved.supports_rib_top(doc) {
+            return Err(bad("saved model: round wall tops need reevaluation"));
         }
         if !saved.reads_own_distances(doc) {
             return Err(bad("saved model: distances of their own need reevaluation"));

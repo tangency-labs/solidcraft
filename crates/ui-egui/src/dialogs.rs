@@ -574,6 +574,9 @@ crate::dialog_descriptor::dialog_descriptors! {
                 thickness: String,
                 depth: String,
                 fillet: String,
+                /// Sharp, Radius, Full round.
+                top: usize,
+                top_radius: String,
                 draft: String,
                 pull: String,
                 flip: bool,
@@ -1912,6 +1915,8 @@ impl Dialog {
                     web: id == "solid.web",
                     thickness: length_default(s, "2"),
                     fillet: String::new(),
+                    top: 0,
+                    top_radius: length_default(s, "0.5"),
                     depth: String::new(),
                     draft: String::new(),
                     pull: String::new(),
@@ -13719,6 +13724,8 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             thickness,
             depth,
             fillet,
+            top,
+            top_radius,
             flip,
             direction,
             vector,
@@ -13782,6 +13789,17 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             // A wall kept as a body of its own has no root on the part.
             if !*new_body {
                 put(&mut p, &[("fillet", fillet)]);
+            }
+            match top {
+                1 => {
+                    let radius = top_radius.trim();
+                    if radius.is_empty() {
+                        return Err(tr!("ui.rib_top_radius_needed").to_string());
+                    }
+                    p["top_radius"] = json!(radius);
+                }
+                2 => p["top_full_round"] = json!(true),
+                _ => {}
             }
             if !draft.trim().is_empty() && !pull.trim().is_empty() {
                 p["pull"] = serde_json::from_str::<Value>(pull).ok().filter(|v| v.is_array() || v.is_object()).unwrap_or_else(|| json!(pull.trim()));
@@ -18605,6 +18623,8 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             thickness,
             depth,
             fillet,
+            top_radius,
+            top_full_round,
             flip,
             web,
             normal,
@@ -18643,6 +18663,8 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 web: *web,
                 thickness: shown_expr(thickness, ValueKind::Length),
                 fillet: fillet.as_deref().map(|e| shown_expr(e, ValueKind::Length)).unwrap_or_default(),
+                top: if *top_full_round { 2 } else { usize::from(top_radius.is_some()) },
+                top_radius: top_radius.as_deref().map_or_else(|| length_default(s, "0.5"), |e| shown_expr(e, ValueKind::Length)),
                 depth: depth.as_deref().map(|e| shown_expr(e, ValueKind::Length)).unwrap_or_default(),
                 draft: draft.as_deref().map(|e| shown_expr(e, ValueKind::Angle)).unwrap_or_default(),
                 pull: pull.map(|d| pt3(solidcraft_engine::doc::apply_vector(&feature_frame(s, f.component), d.0)).to_string()).unwrap_or_default(),

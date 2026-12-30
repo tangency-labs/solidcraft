@@ -38090,8 +38090,8 @@ fn replay_planned(
                 tools_per_placement = 1;
             }
             // The sides its walls took are the rib's own, as it was built.
-            let own = if more::rib_copies_keep_sides(src) {
-                more::rib_sides(doc, vals, &*targets_as_shown(inputs.before(sources, src)?, src, &["*".to_string()])?, src)?
+            let own = if more::rib_copies_keep(src) {
+                more::rib_kept(doc, vals, &*targets_as_shown(inputs.before(sources, src)?, src, &["*".to_string()])?, src, direction)?
             } else {
                 Vec::new()
             };

@@ -15,7 +15,7 @@ use std::sync::{Arc, OnceLock};
 use cad_values::{Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_feature_mesh_fit::ops::mesh::{FACE_ORDER_VERSION, ReconstructionKind};
 use solidcraft_kernel::Body;
-use solidcraft_kernel::history::{BodyHistory, Change, EdgeProv, FaceOrigin, FaceProv, History};
+use solidcraft_kernel::history::{BodyHistory, Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History, Side};
 
 use crate::SolvedSketch;
 
@@ -690,6 +690,50 @@ impl Traced {
             Some(Lineage { history, operands: vec![stage], cap_pieces: Vec::new(), pieces: None, placed: Vec::new() })
         });
         Traced { body: result, lineage: staged.or(step.lineage), recipe: None }
+    }
+
+    /// `result`, this tool with some of its own edges rounded: the round of edge `e` is a face the
+    /// feature built, named `role(e)`. Unlike [`then`](Self::then), which would make the tool before
+    /// the rounds a stage of the feature, the other faces stay the tool's own, so a copy of it and
+    /// what the feature does after joining it find them under their roles.
+    pub fn rounded(&self, result: Body, role: impl Fn(usize) -> Option<String>) -> Traced {
+        let lineage = self.lineage.as_ref().and_then(|own| {
+            let mut history = result.history()?.clone();
+            if history.operands != 1 {
+                return None;
+            }
+            // The rounds become the faces of a second operand, one for each edge rounded.
+            let edges: std::collections::BTreeSet<usize> = history
+                .faces
+                .iter()
+                .flat_map(|f| &f.origins)
+                .filter_map(|o| if let FaceOrigin::Edge { edge, .. } = *o { Some(edge) } else { None })
+                .collect();
+            let built = |o: FaceOrigin| match o {
+                FaceOrigin::Edge { edge, .. } => FaceOrigin::Face { operand: 1, face: edges.range(..edge).count() },
+                other => other,
+            };
+            for origin in history.faces.iter_mut().flat_map(|f| &mut f.origins) {
+                *origin = built(*origin);
+            }
+            for origin in history.edges.iter_mut().flat_map(|e| &mut e.origins) {
+                if let EdgeOrigin::Meet { a, b } = origin {
+                    let side = |s: &Side| Side::new(s.origins().iter().map(|o| built(*o)));
+                    *origin = EdgeOrigin::meet(side(a)?, side(b)?);
+                }
+            }
+            history.operands = 2;
+            let kept = |face| FaceProv { origins: vec![FaceOrigin::Face { operand: 0, face }], change: Change::Kept };
+            let rounds = Lineage {
+                history: History { operands: 1, faces: (0..edges.len()).map(kept).collect(), edges: Vec::new() },
+                operands: vec![Arc::new(Operand::Made(edges.iter().map(|e| role(*e).into_iter().collect()).collect()))],
+                cap_pieces: Vec::new(),
+                pieces: None,
+                placed: Vec::new(),
+            };
+            Lineage::from_history(history, &[own, &rounds])
+        });
+        Traced { body: result, lineage, recipe: None }
     }
 }
 

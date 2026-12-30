@@ -614,7 +614,15 @@ pub(super) fn rib_source_tools(doc: &Document, vals: &BTreeMap<String, Value>, s
     if matches!(src.kind, FeatureKind::Rib { new_body: true, .. }) && shown.bodies.iter().any(|b| b.feature == src.id) {
         shown.to_mut().bodies.retain(|b| b.feature != src.id);
     }
-    rib_tools(doc, vals, &shown, src)
+    // A joined wall lies in the part by now, with no free top. The round takes nothing off its bounds.
+    let mut sharp = std::borrow::Cow::Borrowed(src);
+    if matches!(src.kind, FeatureKind::Rib { new_body: false, .. })
+        && rib_copies_keep(src)
+        && let FeatureKind::Rib { top_radius, top_full_round, .. } = &mut sharp.to_mut().kind
+    {
+        (*top_radius, *top_full_round) = (None, false);
+    }
+    rib_tools(doc, vals, &shown, &sharp)
 }
 
 /// The walls of rib `f` where it is drawn ([`rib_walls`]).
@@ -623,8 +631,16 @@ pub(super) fn rib_tools(doc: &Document, vals: &BTreeMap<String, Value>, st: &Mod
 }
 
 /// What a copy keeps of one wall of a rib, whichever way the bodies lie at the copy.
+#[derive(Clone, Copy, Default)]
+pub(super) struct WallKept {
+    side: Option<WallSide>,
+    /// The ends of the wall that are rounded ([`RibTop`]): the one at its curves, then the far one.
+    rounded: Option<[bool; 2]>,
+}
+
+/// Which way a wall grew, or narrows, where that hangs on the bodies beside it.
 #[derive(Clone, Copy)]
-pub(super) enum WallSide {
+enum WallSide {
     /// A drafted wall that reaches both sides of its curves in the sketch plane: the direction
     /// in the sketch it narrows in by default (away from the nearer body).
     Narrows(Vec2),
@@ -633,17 +649,31 @@ pub(super) enum WallSide {
     Grows(f64),
 }
 
-/// [`WallSide`] of each wall of rib `f`, built against `st` where it is drawn, for a copy to keep
-/// ([`rib_walls`]).
-pub(super) fn rib_sides(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<Vec<WallSide>> {
-    Ok(walls_before_fitting(doc, vals, st, f, None, &[], None)?.into_iter().filter_map(|(_, side)| side).collect())
+/// [`WallKept`] of each wall of rib `f`, built against `st` where it is drawn, for a copy to keep
+/// ([`rib_walls`]), where [`rib_copies_keep`] says so. `direction` is the one its walls grow in,
+/// where it is already resolved.
+pub(super) fn rib_kept(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    f: &Feature,
+    direction: Option<Vec3>,
+) -> Result<Vec<WallKept>> {
+    let walls = walls_before_fitting(doc, vals, st, f, None, &[], direction)?;
+    Ok(walls.into_iter().map(|wall| WallKept { side: wall.side.filter(|_| rib_copies_keep_sides(f)), rounded: wall.rounded }).collect())
 }
 
-/// Whether a copy of rib `f` keeps a side of the rib's own ([`rib_sides`]): the taper of a
+/// Whether a copy of rib `f` keeps anything of the rib's own walls ([`rib_kept`]): a side, or
+/// which of their ends are rounded.
+pub(super) fn rib_copies_keep(f: &Feature) -> bool {
+    rib_copies_keep_sides(f) || matches!(f.kind, FeatureKind::Rib { top_radius: Some(_), .. } | FeatureKind::Rib { top_full_round: true, .. })
+}
+
+/// Whether a copy of rib `f` keeps a side of the rib's own ([`rib_kept`]): the taper of a
 /// drafted wall on both sides of its curves in the sketch plane, without a pull direction; or the
 /// side of the sketch a one-sided wall along the normal grows to, on ribs saved with
 /// `copies_keep_side`.
-pub(super) fn rib_copies_keep_sides(f: &Feature) -> bool {
+fn rib_copies_keep_sides(f: &Feature) -> bool {
     matches!(
         f.kind,
         FeatureKind::Rib { draft: Some(_), pull: None, symmetric: true, normal: false, .. }
@@ -654,7 +684,7 @@ pub(super) fn rib_copies_keep_sides(f: &Feature) -> bool {
 /// The walls of rib `f` (one per curve for a web), each run until it meets the bodies. `at`
 /// moves the rib's sketch first: a pattern's or mirror's copy of the rib is built again where
 /// the copy is, against the bodies there (#4593), as a hole is drilled again at each copy.
-/// `own` is what a copy keeps of the rib's own walls ([`rib_sides`]). A separate rib or web is one
+/// `own` is what a copy keeps of the rib's own walls ([`rib_kept`]). A separate rib or web is one
 /// fitted tool, with no side of its own. `seed_direction` is the direction the rib's own walls grew
 /// in, already resolved, for a copy of a rib along a selected direction ([`rib_direction`]).
 ///
@@ -667,11 +697,11 @@ pub(super) fn rib_walls(
     st: &ModelState,
     f: &Feature,
     at: Option<&crate::Mat>,
-    own: &[WallSide],
+    own: &[WallKept],
     seed_direction: Option<Vec3>,
 ) -> Result<std::result::Result<Vec<Traced>, DocError>> {
     let walls = walls_before_fitting(doc, vals, st, f, at, own, seed_direction)?;
-    let walls: Vec<Traced> = walls.into_iter().map(|(wall, _)| wall).collect();
+    let walls: Vec<Traced> = walls.into_iter().map(|wall| wall.tool).collect();
     // Join deliberately runs a wall a little way into its supports. A removable
     // divider must end on those faces without losing any of its walls.
     let FeatureKind::Rib { new_body: true, curves, .. } = &f.kind else { return Ok(Ok(walls)) };
@@ -712,6 +742,13 @@ pub(super) fn rib_copy_beside(copy: Traced, bounds: &Option<Aabb3>, earlier: &[(
     Ok(rest)
 }
 
+/// A wall as it runs into the bodies, with what a copy of it keeps ([`WallKept`]).
+struct RibWall {
+    tool: Traced,
+    side: Option<WallSide>,
+    rounded: Option<[bool; 2]>,
+}
+
 /// The walls of [`rib_walls`] as they run into the bodies, a separate rib's not yet fitted.
 fn walls_before_fitting(
     doc: &Document,
@@ -719,9 +756,9 @@ fn walls_before_fitting(
     st: &ModelState,
     f: &Feature,
     at: Option<&crate::Mat>,
-    own: &[WallSide],
+    own: &[WallKept],
     seed_direction: Option<Vec3>,
-) -> Result<Vec<(Traced, Option<WallSide>)>> {
+) -> Result<Vec<RibWall>> {
     let FeatureKind::Rib {
         start_mode,
         start_offset,
@@ -733,6 +770,8 @@ fn walls_before_fitting(
         thickness,
         depth,
         draft,
+        top_radius,
+        top_full_round,
         pull,
         flip,
         web,
@@ -763,7 +802,23 @@ fn walls_before_fitting(
     if !angle.is_finite() || angle.abs() >= std::f64::consts::FRAC_PI_2 {
         return Err(DocError::Invalid("the rib draft angle must be between −90° and 90°".into()));
     }
-    let draft = RibDraft { angle, pull: pull.map(|d| at.map_or(d.0, |m| crate::apply_vector(m, d.0))), both_sides: None };
+    let round = match (top_radius.as_ref().map(|e| val(vals, e, Kind::Length)).transpose()?, *top_full_round) {
+        (Some(_), true) => {
+            return Err(DocError::Invalid("a full round takes its radius from the width of the wall: leave out the top radius".into()));
+        }
+        (None, true) => Some(TopRound::Full),
+        (Some(r), false) if !r.is_finite() || r < 0.0 => {
+            return Err(DocError::Invalid("the top radius must be zero or positive".into()));
+        }
+        (Some(r), false) if r > 0.0 => Some(TopRound::Radius(r)),
+        _ => None,
+    };
+    // What can lie against a wall's top: the bodies the walls meet.
+    let participants = effective_participants(st, f);
+    let meets = |b: &&ModelBody| participants.is_empty() || participants.iter().any(|name| name == "*" || name == &b.name);
+    let solids: Vec<&Body> = st.bodies.iter().filter(meets).map(|b| &b.body).collect();
+    let top = RibTop { round, thickness: t, drafted: angle != 0.0, solids: &solids, copy: at.is_some(), kept: None };
+    let draft = RibDraft { angle, pull: pull.map(|d| at.map_or(d.0, |m| crate::apply_vector(m, d.0))), both_sides: None, top };
     let depth = match depth {
         Some(e) => Some(val(vals, e, Kind::Length)?)
             .filter(|d| *d > 0.0)
@@ -800,15 +855,11 @@ fn walls_before_fitting(
         // A pattern or mirror copies the direction as well as the run. Resolve the
         // original reference once, before applying the placement to that vector.
         let direction = at.map_or(direction, |m| crate::apply_vector(m, direction));
-        let participants = effective_participants(st, f);
-        let supports: Vec<_> = to_next_bodies(st)
-            .into_iter()
-            .filter_map(|i| st.bodies.get(i))
-            .filter(|b| participants.is_empty() || participants.iter().any(|name| name == "*" || name == &b.name))
-            .collect();
+        let supports: Vec<_> = to_next_bodies(st).into_iter().filter_map(|i| st.bodies.get(i)).filter(meets).collect();
         return curves
             .iter()
-            .map(|id| {
+            .enumerate()
+            .map(|(i, id)| {
                 let ci = ss.sketch.curve_index(id).ok_or_else(|| DocError::Unknown(format!("curve `{id}`")))?;
                 let Some(CurveKind::Line { a, b }) = ss.sketch.curves.get(ci).map(|c| &c.kind) else {
                     return Err(DocError::Invalid(format!("a custom rib direction needs a straight line, but `{id}` is not straight")));
@@ -824,7 +875,8 @@ fn walls_before_fitting(
                 };
                 let wall = cad_geom::plane_geom::DirectedWall::new(run, direction, *flip)
                     .ok_or_else(|| DocError::Invalid(format!("the rib direction must be nonzero and cannot run parallel to `{id}`")))?;
-                directed_rib(st, &supports, &wall, id, t, depth, draft).map(|wall| (wall, None))
+                let draft = RibDraft { top: RibTop { kept: own.get(i).and_then(|kept| kept.rounded), ..top }, ..draft };
+                directed_rib(st, &supports, &wall, id, t, depth, draft).map(|(tool, rounded)| RibWall { tool, side: None, rounded })
             })
             .collect();
     }
@@ -840,24 +892,26 @@ fn walls_before_fitting(
     let mut tools = Vec::new();
     for (i, g) in groups.iter().enumerate() {
         let path = rib_path(st, &ss, g, ends, *extend, *normal && draft.angle != 0.0)?;
+        let kept = own.get(i).copied().unwrap_or_default();
+        let draft = RibDraft { top: RibTop { kept: kept.rounded, ..top }, ..draft };
         tools.push(if *normal {
             let draft = RibDraft { both_sides: normal_there, ..draft };
             // The side the rib's own wall took, seen from the copy's sketch plane: a mirrored
             // plane's normal points against the mirrored normal.
-            let kept = match (own.get(i), normal_there) {
-                (Some(WallSide::Grows(side)), Some(n)) => Some(if cad_geom::facing::opposed(n, ss.plane.normal()) { -side } else { *side }),
+            let grows = match (kept.side, normal_there) {
+                (Some(WallSide::Grows(side)), Some(n)) => Some(if cad_geom::facing::opposed(n, ss.plane.normal()) { -side } else { side }),
                 _ => None,
             };
-            let (wall, grew) = rib_tool_normal(st, &ss, g, t, depth, *flip, path, *whole_curves, *symmetric, draft, kept)?;
-            (wall, grew.map(WallSide::Grows))
+            let ((tool, rounded), grew) = rib_tool_normal(st, &ss, g, t, depth, *flip, path, *whole_curves, *symmetric, draft, grows)?;
+            RibWall { tool, side: grew.map(WallSide::Grows), rounded }
         } else {
-            let narrows = match own.get(i) {
-                Some(WallSide::Narrows(n)) => Some(ss.plane.dir_to_world(*n)),
+            let narrows = match kept.side {
+                Some(WallSide::Narrows(n)) => Some(ss.plane.dir_to_world(n)),
                 _ => None,
             };
             let draft = RibDraft { both_sides: narrows, ..draft };
-            let (wall, narrows) = rib_tool(st, &ss, g, t, depth, *flip, path, *whole_curves, *symmetric, draft)?;
-            (wall, Some(WallSide::Narrows(narrows)))
+            let ((tool, rounded), narrows) = rib_tool(st, &ss, g, t, depth, *flip, path, *whole_curves, *symmetric, draft)?;
+            RibWall { tool, side: Some(WallSide::Narrows(narrows)), rounded }
         });
     }
     Ok(tools)
@@ -904,19 +958,39 @@ fn directed_rib(
     id: &str,
     thickness: f64,
     depth: Option<f64>,
-    draft: RibDraft,
-) -> Result<Traced> {
+    draft: RibDraft<'_>,
+) -> Result<(Traced, Option<[bool; 2]>)> {
     let Some(travel) = depth else { return directed_rib_to_next(st, supports, wall, id, thickness, draft) };
     extrude_within_reach([0.0, travel])?;
     let half = thickness / 2.0;
     let region = wall.region(travel);
     let none = || DocError::Invalid("the rib made no solid".into());
     if draft.angle == 0.0 {
-        return centered_extrude(&wall.plane, &region, -half, half, None, None, CapRoles::ByHeight, None)?.into_iter().next().ok_or_else(none);
+        let tool = centered_extrude(&wall.plane, &region, -half, half, None, None, CapRoles::ByHeight, None)?.into_iter().next().ok_or_else(none)?;
+        let faces = if draft.top.round.is_some() { directed_wall_faces(&tool.body, &wall.planes(travel, thickness))? } else { WallFaces::default() };
+        return draft.top.round(tool, &faces, false);
     }
     let body = kernel::extrude(&wall.plane, std::slice::from_ref(&region), -half, half)?.into_iter().next().ok_or_else(none)?;
     let profile = crate::lineage::ProfileRoles::swept(None, Some(&region));
-    draft.wall(body, &profile, &wall.plane, wall.draft_section(), false)
+    // The region runs along the sketch line, then back along the end of the travel.
+    let ends = [0, 2].map(|segment| vec![FaceOrigin::Profile { segment }]);
+    draft.wall(body, &profile, &wall.plane, wall.draft_section(), false, ends)
+}
+
+/// The faces of `body`, a wall between `planes` ([`WallFaces`]), told by the way they face.
+fn directed_wall_faces(body: &Body, planes: &cad_geom::plane_geom::WallPlanes) -> Result<WallFaces> {
+    use cad_geom::plane_geom::WallFace;
+    let mut faces = WallFaces::default();
+    for face in 0..body.face_count() {
+        let Some(out) = body.face_plane_normal(face)? else { continue };
+        match planes.facing(out.value.into()) {
+            Some(WallFace::Below | WallFace::Above) => faces.sides.push(face),
+            Some(WallFace::Start) => faces.ends[0].push(face),
+            Some(WallFace::Far) => faces.ends[1].push(face),
+            Some(WallFace::End) | None => {}
+        }
+    }
+    Ok(faces)
 }
 
 /// [`directed_rib`] with no depth: the wall from the sketch to the first face of `supports`.
@@ -926,8 +1000,8 @@ fn directed_rib_to_next(
     wall: &cad_geom::plane_geom::DirectedWall,
     id: &str,
     thickness: f64,
-    draft: RibDraft,
-) -> Result<Traced> {
+    draft: RibDraft<'_>,
+) -> Result<(Traced, Option<[bool; 2]>)> {
     use cad_geom::plane_geom::WallFace;
     let missed = || DocError::Invalid(format!("the rib direction does not reach a support across `{id}`. Flip the direction or choose another one"));
     if supports.is_empty() {
@@ -957,12 +1031,14 @@ fn directed_rib_to_next(
             WallFace::Start | WallFace::Far | WallFace::End => Vec::new(),
         })
         .collect();
+    let which = |of: &[WallFace]| faces.iter().enumerate().filter(|(_, face)| of.contains(face)).map(|(i, _)| i).collect();
+    let wall = WallFaces { sides: which(&[WallFace::Below, WallFace::Above]), ends: [which(&[WallFace::Start]), Vec::new()] };
     let tool = Traced::made(body, Some(roles));
     match end {
         kernel::ToNextEnd::Stopped { body, .. } => {
             let operands: Vec<_> = supports.iter().map(|b| b.traced()).collect();
             let inputs: Vec<_> = std::iter::once(&tool).chain(&operands).collect();
-            Ok(Traced::step(*body, &inputs))
+            draft.top.round(Traced::step(*body, &inputs), &wall, false)
         }
         kernel::ToNextEnd::NoBody | kernel::ToNextEnd::Missed { .. } if !faces.contains(&WallFace::Far) => Err(DocError::Invalid(format!(
             "the rib direction does not reach a support across `{id}` before the draft closes the rib. Reduce the draft angle, flip the direction or choose another one"
@@ -1363,19 +1439,170 @@ fn rib_inside(probes: &[RibBodyProbe<'_>], q: Vec3) -> Result<bool> {
     Ok(false)
 }
 
+/// How the top of each wall is rounded.
+#[derive(Clone, Copy)]
+enum TopRound {
+    Radius(f64),
+    /// From side to side, by the width of the wall there.
+    Full,
+}
+
+/// Round the free end of each wall along its two long edges, before it is trimmed to the part and
+/// joined with the other walls. A crossing is then two round walls united, the ends across the run
+/// stay flat, and the root is left to [`round_rib_roots`].
+///
+/// The free end is the one at the curves, or the far one where the curves lie on the part. A wall
+/// on both sides of its curves has every free end rounded.
+#[derive(Clone, Copy)]
+struct RibTop<'a> {
+    round: Option<TopRound>,
+    /// The wall's thickness, which is its width at both ends unless it is `drafted`.
+    thickness: f64,
+    drafted: bool,
+    /// The bodies the wall meets.
+    solids: &'a [&'a Body],
+    /// This wall is a copy, with the ends the rib's own wall was rounded at, as [`WallKept`].
+    copy: bool,
+    kept: Option<[bool; 2]>,
+}
+
+/// Which faces of a wall, by their number as it was built ([`Traced::made`]), are its two broad
+/// sides, and which its ends: at the curves it is drawn on, then the far one.
+#[derive(Clone, Debug, Default)]
+struct WallFaces {
+    sides: Vec<usize>,
+    ends: [Vec<usize>; 2],
+}
+
+impl RibTop<'_> {
+    /// `tool`, a wall with the faces `wall` that runs to `both` sides of its curves or to one, its
+    /// free ends rounded, and which they are (`None`: no round is asked for).
+    fn round(self, tool: Traced, wall: &WallFaces, both: bool) -> Result<(Traced, Option<[bool; 2]>)> {
+        let Some(round) = self.round else { return Ok((tool, None)) };
+        let mut tool = tool;
+        let mut rounded = [false; 2];
+        // The ends the rib's own wall was rounded at come first at its copies.
+        let kept = (0..2).filter(|&i| self.kept.is_some_and(|kept| kept.get(i) == Some(&true))).collect();
+        for ends in [kept, vec![0, 1]] {
+            for i in ends {
+                let (Some(faces), Some(done)) = (wall.ends.get(i), rounded.get_mut(i)) else { continue };
+                if let Some(next) = self.round_end(&tool, &wall.sides, faces, i == 0, round)? {
+                    (tool, *done) = (next, true);
+                    if !both {
+                        break;
+                    }
+                }
+            }
+            if rounded.contains(&true) {
+                break;
+            }
+        }
+        // A copy can land where nothing of its top is free, as one can land away from the part.
+        if !rounded.contains(&true) && !self.copy {
+            return Err(DocError::Invalid("the wall has no free top to round: both its ends lie on the part or run into it".into()));
+        }
+        Ok((tool, Some(rounded)))
+    }
+
+    /// `tool` with the long edges of its end `end` rounded, or `None` where none of them is free.
+    /// Its sides and its end are named by their faces as the wall was built.
+    fn round_end(self, tool: &Traced, sides: &[usize], end: &[usize], near: bool, round: TopRound) -> Result<Option<Traced>> {
+        use kernel::TopEdgeLie;
+        let unknown = || DocError::Invalid("could not identify the top edges of the rib".into());
+        let lineage = tool.lineage.as_ref().ok_or_else(unknown)?;
+        // The faces of the wall now that come from `faces` as it was built, and their roles. The
+        // wall is the first operand made; the rounds of its other end are another.
+        let first = lineage.operands.iter().position(|o| matches!(o.as_ref(), crate::lineage::Operand::Made(_)));
+        let built = |face: usize| {
+            lineage.history.faces.get(face).into_iter().flat_map(|f| &f.origins).filter_map(|o| match *o {
+                FaceOrigin::Face { operand, face } if Some(operand) == first => match lineage.operands.get(operand).map(AsRef::as_ref) {
+                    Some(crate::lineage::Operand::Made(roles)) => Some((face, roles.get(face))),
+                    _ => None,
+                },
+                _ => None,
+            })
+        };
+        let now =
+            |faces: &[usize]| -> Vec<usize> { (0..tool.body.face_count()).filter(|&f| built(f).any(|(face, _)| faces.contains(&face))).collect() };
+        let edges = kernel::wall_top_edges(&tool.body, &now(sides), &now(end), self.solids, self.thickness * 1e-3)?;
+        if !edges.iter().any(|e| matches!(e.lie, TopEdgeLie::Free | TopEdgeLie::PartlyCovered)) {
+            return Ok(None);
+        }
+        if edges.iter().any(|e| e.lie == TopEdgeLie::PartlyCovered) {
+            return Err(DocError::Invalid("part of the wall's top edges lies against the part, so they cannot be rounded".into()));
+        }
+        // The largest radius for both edges, where the wall's width at the top says it.
+        let paired = !edges.iter().any(|e| e.lie == TopEdgeLie::Covered);
+        let full: Vec<Option<f64>> = match (paired, self.drafted) {
+            (true, false) => vec![Some(self.thickness / 2.0); edges.len()],
+            (true, true) => kernel::wall_full_round_radii(&tool.body, &edges)?,
+            (false, _) => vec![None; edges.len()],
+        };
+        let edges: Vec<_> = edges.into_iter().filter(|e| e.lie != TopEdgeLie::Covered).collect();
+        let points: Vec<Vec3> = edges.iter().map(|e| e.middle).collect();
+        let fits = |e: kernel::KernelError| match e {
+            kernel::KernelError::Stopped(_) => DocError::Kernel(e),
+            e => DocError::Invalid(format!("the round does not fit the top of the wall: {e}")),
+        };
+        let body = match round {
+            TopRound::Radius(radius) => {
+                let most = full.iter().flatten().copied().fold(f64::INFINITY, f64::min);
+                if radius > most * (1.0 + 1e-9) {
+                    return Err(DocError::Invalid(format!(
+                        "the top radius of {} mm does not fit the wall, which takes {} mm at most there, a full round",
+                        show_mm(radius),
+                        show_mm(most)
+                    )));
+                }
+                kernel::fillet(&tool.body, &points, radius).map_err(fits)?
+            }
+            TopRound::Full if !paired => {
+                return Err(DocError::Invalid("a full round needs both top edges of the wall free, but one lies against the part".into()));
+            }
+            TopRound::Full => {
+                let radii: Vec<f64> = full.into_iter().collect::<Option<_>>().ok_or_else(|| {
+                    DocError::Invalid("a full round of a drafted wall needs straight top edges at one distance along the wall".into())
+                })?;
+                let body = match radii.split_first() {
+                    Some((first, rest)) if rest.iter().all(|r| (r - first).abs() <= first * 1e-9) => kernel::fillet(&tool.body, &points, *first),
+                    _ => kernel::fillet_each(&tool.body, &points, &radii, kernel::FilletTurn::Mitre),
+                };
+                let body = body.map_err(fits)?;
+                // The two rounds must have met, with no strip of the top left between them.
+                let history = body.history().ok_or_else(unknown)?;
+                let left = history.faces.iter().flat_map(|f| &f.origins);
+                if left.into_iter().any(|o| matches!(*o, FaceOrigin::Face { face, .. } if edges.iter().any(|e| e.top == face))) {
+                    return Err(DocError::Invalid("the round does not close over the top of the wall. Give a top radius instead".into()));
+                }
+                body
+            }
+        };
+        // Each round is named by the end of the wall it is at, the curve along that end where the
+        // end is drawn, and the side it runs into.
+        let role = |face: usize, wanted: &dyn Fn(&&String) -> bool| built(face).filter_map(|(_, roles)| roles).flatten().find(wanted);
+        Ok(Some(tool.rounded(body, |edge| {
+            let e = edges.iter().find(|e| e.edge == edge)?;
+            let side = role(e.side, &|_| true)?;
+            let along = role(e.top, &|r| r.starts_with("side:")).map(|r| format!("{r}:")).unwrap_or_default();
+            Some(format!("round:{}:{along}{side}", if near { "near" } else { "far" }))
+        })))
+    }
+}
+
 /// Draft the sides of each wall before trimming it to the part and joining the other walls.
 /// Use the extrusion's face roles so neither its ends nor the supporting part can taper.
 #[derive(Clone, Copy)]
-struct RibDraft {
+struct RibDraft<'a> {
     angle: f64,
     pull: Option<Vec3>,
     /// A copy's default pull for a wall on both sides of its curves: the rib's own, carried to the
     /// copy. Such a wall grows two ways, so what is there doesn't say which way it narrows; one on
     /// one side narrows against its growth, at a copy too.
     both_sides: Option<Vec3>,
+    top: RibTop<'a>,
 }
 
-impl RibDraft {
+impl RibDraft<'_> {
     /// The neutral plane and the pull the sides of a wall lean about.
     fn turn(self, plane: &Plane, section: WallSection, both: bool) -> Result<(Plane, Vec3)> {
         section
@@ -1383,11 +1610,21 @@ impl RibDraft {
             .ok_or_else(|| DocError::Invalid("the rib draft needs a pull direction".into()))
     }
 
-    fn wall(self, body: Body, profile: &crate::lineage::ProfileRoles<'_>, plane: &Plane, section: WallSection, both: bool) -> Result<Traced> {
-        if self.angle == 0.0 {
-            return Ok(profile.tool(body, None));
+    /// The wall `body`, an extrusion of `profile` whose two ends ([`WallFaces`]) come from `ends`,
+    /// with its sides drafted and its top rounded, and the ends rounded.
+    fn wall(
+        self,
+        body: Body,
+        profile: &crate::lineage::ProfileRoles<'_>,
+        plane: &Plane,
+        section: WallSection,
+        both: bool,
+        ends: [Vec<FaceOrigin>; 2],
+    ) -> Result<(Traced, Option<[bool; 2]>)> {
+        if self.angle == 0.0 && self.top.round.is_none() {
+            return Ok((profile.tool(body, None), None));
         }
-        let unknown = || DocError::Invalid("could not identify both sides of the rib for draft".into());
+        let unknown = || DocError::Invalid("could not identify both sides of the rib".into());
         let roles = body.history().and_then(|h| profile.of(h)).filter(|roles| roles.len() == body.face_count()).ok_or_else(unknown)?;
         // In plane the two caps carry the thickness. Along the normal each curve has an
         // offset on either side. An open end also has a wall role, but is not an offset.
@@ -1406,9 +1643,19 @@ impl RibDraft {
         if faces.len() < 2 || !wanted.iter().all(|role| found.contains(role)) {
             return Err(unknown());
         }
-        let (neutral, pull) = self.turn(plane, section, both)?;
-        let drafted = kernel::draft_faces(&body, &faces, &neutral, pull, self.angle)?;
-        Ok(Traced::made(body, Some(roles)).then(drafted))
+        let from = |ends: &Vec<FaceOrigin>| -> Vec<usize> {
+            let built = body.history().map(|h| h.faces.as_slice()).unwrap_or_default();
+            built.iter().enumerate().filter(|(_, f)| f.origins.iter().any(|o| ends.contains(o))).map(|(i, _)| i).collect()
+        };
+        let wall = WallFaces { ends: [from(&ends[0]), from(&ends[1])], sides: faces };
+        let tool = if self.angle == 0.0 {
+            Traced::made(body, Some(roles))
+        } else {
+            let (neutral, pull) = self.turn(plane, section, both)?;
+            let drafted = kernel::draft_faces(&body, &wall.sides, &neutral, pull, self.angle)?;
+            Traced::made(body, Some(roles)).then(drafted)
+        };
+        self.top.round(tool, &wall, both)
     }
 }
 
@@ -1425,8 +1672,8 @@ fn rib_tool(
     path: RibPath,
     whole_curves: bool,
     symmetric: bool,
-    draft: RibDraft,
-) -> Result<(Traced, Vec2)> {
+    draft: RibDraft<'_>,
+) -> Result<((Traced, Option<[bool; 2]>), Vec2)> {
     let RibPath { points: mut pts, adjusted, extend, fill, .. } = path;
     // The curves as drawn, from where `pts` starts, before its ends are run on.
     let drawn = pts.first().copied().zip(pts.last().copied());
@@ -1480,10 +1727,10 @@ fn rib_tool(
     }
     let reverse = !(symmetric && flip);
     let narrows = if reverse { n * -1.0 } else { n };
-    let finish = |body: Body, region: &Region2, both: bool| {
+    let finish = |body: Body, region: &Region2, both: bool, along: [Vec<FaceOrigin>; 2]| {
         let profile = crate::lineage::ProfileRoles::swept(Some(ss), Some(region));
         let ends = drawn.ok_or_else(|| DocError::Invalid("empty rib curve".into()))?;
-        Ok((draft.wall(body, &profile, &ss.plane, WallSection::Path { ends, direction: n, reverse }, both)?, narrows))
+        Ok((draft.wall(body, &profile, &ss.plane, WallSection::Path { ends, direction: n, reverse }, both, along)?, narrows))
     };
     // From each point of the curves, across the plane until the body begins (or `depth`);
     // walls that reach the body go a little into it so they merge with it, never more than
@@ -1720,20 +1967,12 @@ fn rib_tool(
         };
         let last = run_on(ahead.last(), behind.last(), dir1, runs[1])?;
         let first = run_on(behind.first(), ahead.first(), dir0, runs[0])?;
-        let mut poly = ahead;
-        poly.extend(last);
-        poly.extend(behind.into_iter().rev());
-        poly.extend(first);
-        let mut lp = Loop2::polygon(&poly);
+        let behind: Vec<Vec2> = behind.into_iter().rev().collect();
         // Where both sides end on the same corner there is no end edge.
-        lp.segs.retain(|s| s.start() != s.end());
-        if lp.signed_area() < 0.0 {
-            lp = lp.reversed();
-        }
-        let region = Region2 { outer: lp, holes: Vec::new() };
+        let (region, along) = rib_outline([(&ahead, Some(1)), (&last, None), (&behind, Some(0)), (&first, None)]);
         let tools = kernel::extrude(&ss.plane, std::slice::from_ref(&region), -t / 2.0, t / 2.0)?;
         let body = tools.into_iter().next().ok_or_else(|| DocError::Invalid("the rib made no solid".into()))?;
-        return finish(body, &region, true);
+        return finish(body, &region, true, along);
     }
     let wall = wall?;
     let mut along: Vec<Vec2> = wall.iter().map(|(q, _)| *q).collect();
@@ -1751,23 +1990,41 @@ fn rib_tool(
         };
         let tools = kernel::extrude_whole_sides(&ss.plane, std::slice::from_ref(&region), -t / 2.0, t / 2.0, &one_curve)?;
         let body = tools.into_iter().next().ok_or_else(|| DocError::Invalid("the rib made no solid".into()))?;
-        return finish(body, &region, false);
+        // Its pieces are along the curves, across the ends or along the far side.
+        let across = ids.len() + 2;
+        let on = |side: std::cmp::Ordering| -> Vec<FaceOrigin> {
+            let pieces = owners.iter().enumerate().filter(|(_, (_, k))| k.cmp(&across) == side);
+            pieces.map(|(segment, _)| FaceOrigin::Profile { segment }).collect()
+        };
+        return finish(body, &region, false, [on(std::cmp::Ordering::Less), on(std::cmp::Ordering::Greater)]);
     }
-    let mut poly = along.clone();
-    poly.extend(fills.1.iter().copied());
-    poly.extend(far.into_iter().rev());
-    poly.extend(fills.0.iter().rev().copied());
-    let mut lp = Loop2::polygon(&poly);
-    lp.segs.retain(|s| s.start() != s.end());
-    if lp.signed_area() < 0.0 {
-        lp = lp.reversed();
-    }
-    let region = Region2 { outer: lp, holes: Vec::new() };
+    let (far, before): (Vec<Vec2>, Vec<Vec2>) = (far.into_iter().rev().collect(), fills.0.iter().rev().copied().collect());
+    let (region, along) = rib_outline([(&along, Some(0)), (&fills.1, None), (&far, Some(1)), (&before, None)]);
     let tools = kernel::extrude(&ss.plane, std::slice::from_ref(&region), -t / 2.0, t / 2.0)?;
     let body = tools.into_iter().next().ok_or_else(|| DocError::Invalid("the rib made no solid".into()))?;
     // Its two walls are the extrude's caps, `start` and `end`; its top, along the curve, the
     // curve's `side:<curve>` (#20622).
-    finish(body, &region, false)
+    finish(body, &region, false, along)
+}
+
+/// A rib wall's outline through the points of `runs` in turn and closed, counter-clockwise, with
+/// its segments along each end of the wall: those of the runs marked with it.
+fn rib_outline(runs: [(&[Vec2], Option<usize>); 4]) -> (Region2, [Vec<FaceOrigin>; 2]) {
+    let points: Vec<Vec2> = runs.iter().flat_map(|(run, _)| run.iter().copied()).collect();
+    // The segment on from the last point of a run lies across the wall.
+    let marks = runs.iter().flat_map(|(run, end)| (1..=run.len()).map(move |i| end.filter(|_| i < run.len())));
+    let mut pieces: Vec<(Seg2, Option<usize>)> = Loop2::polygon(&points).segs.into_iter().zip(marks).collect();
+    pieces.retain(|(seg, _)| seg.start() != seg.end());
+    let mut outer = Loop2 { segs: pieces.iter().map(|(seg, _)| *seg).collect() };
+    if outer.signed_area() < 0.0 {
+        outer = outer.reversed();
+        pieces.reverse();
+    }
+    let along = |end: usize| {
+        let on = pieces.iter().enumerate().filter(|(_, (_, mark))| *mark == Some(end));
+        on.map(|(segment, _)| FaceOrigin::Profile { segment }).collect()
+    };
+    (Region2 { outer, holes: Vec::new() }, [along(0), along(1)])
 }
 
 /// A rib wall's outline with its side along the curves exact (#28220 audit, item 3): the
@@ -1777,7 +2034,8 @@ fn rib_tool(
 /// every sample reached the same distance (a depth the body did not cut short, a flat floor)
 /// the far side is the curves' pieces moved by it; otherwise it is the reached points joined by
 /// lines, as before. With each piece the index of the curve it comes from, so the spans of one
-/// curve are swept as one wall. None when the pieces do not run from `drawn`'s start to its end
+/// curve are swept as one wall: the run-ons of the ends after `ids`, then `ids.len() + 2` for the
+/// pieces across the ends and more for those of the far side. None when the pieces do not run from `drawn`'s start to its end
 /// (the sampled outline is kept then).
 fn exact_rib_outline(
     ss: &SolvedSketch,
@@ -1841,7 +2099,7 @@ fn exact_rib_outline(
     } else {
         let mut back: Vec<Vec2> = wall.iter().rev().map(|(q, h)| *q + n * *h).collect();
         back.dedup_by(|b, a| b.dist(*a) <= tol);
-        outline.extend(back.windows(2).map(|w| (Seg2::Line { a: w[0], b: w[1] }, spare)));
+        outline.extend(back.windows(2).map(|w| (Seg2::Line { a: w[0], b: w[1] }, spare + 1)));
     }
     let edge0: Vec<Vec2> = std::iter::once(far0).chain(fills.0.iter().rev().copied()).chain(std::iter::once(near0)).collect();
     outline.extend(edge0.windows(2).map(|w| (Seg2::Line { a: w[0], b: w[1] }, spare)));
@@ -1983,9 +2241,9 @@ fn rib_tool_normal(
     path: RibPath,
     whole_curves: bool,
     symmetric: bool,
-    draft: RibDraft,
+    draft: RibDraft<'_>,
     kept: Option<f64>,
-) -> Result<(Traced, Option<f64>)> {
+) -> Result<((Traced, Option<[bool; 2]>), Option<f64>)> {
     let RibPath { points: pts, sources, adjusted, .. } = path;
     let (len, along) = wall_samples(&pts, t, true);
     if !(len > 1e-9) {
@@ -2067,9 +2325,11 @@ fn rib_tool_normal(
         let (a, b) = if sign > 0.0 { (0.0, h) } else { (-h, 0.0) };
         (a, b, probes, Some(grew))
     };
-    let finish = |body, profile: &crate::lineage::ProfileRoles<'_>| -> Result<Traced> {
-        let traced = draft.wall(body, profile, &ss.plane, WallSection::Profile { reverse: a == 0.0 }, a < 0.0 && b > 0.0)?;
-        Ok(if depth.is_none() { trim_rib_to_next_face(st, traced, &probes) } else { traced })
+    let finish = |body, profile: &crate::lineage::ProfileRoles<'_>| -> Result<(Traced, Option<[bool; 2]>)> {
+        // The caps at the sketch plane and away from it.
+        let caps = [a < 0.0 && b == 0.0, !(a < 0.0 && b == 0.0)].map(|end| vec![FaceOrigin::Cap { end }]);
+        let (traced, rounded) = draft.wall(body, profile, &ss.plane, WallSection::Profile { reverse: a == 0.0 }, a < 0.0 && b > 0.0, caps)?;
+        Ok((if depth.is_none() { trim_rib_to_next_face(st, traced, &probes) } else { traced }, rounded))
     };
     let half = t / 2.0;
     // Its walls lie half the thickness beside its curves: named as a thin extrude's are, by the
