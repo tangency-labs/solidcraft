@@ -659,7 +659,7 @@ impl JsonSchema for JointOriginArg {
                         "circle": {"description": "The centre of a round end: a point [x, y, z] on its wall, rim or centre, or the round face's name. The usual form for a screw, pin or shaft in a hole: it follows the hole when the part changes.", "anyOf": [point, {"type": "string"}]},
                         "faces": {"description": "Two distinct parallel planar faces of one occurrence, a world point on each. Defines the midplane, independent of their order. Do not also give another reference, x or z.", "allOf": [faces]},
                         "snap": {"description": "With `faces`: an optional snap reference on the same occurrence whose resolved point is projected onto the midplane.", "allOf": [snap]},
-                        "edge": at("A point [x, y, z] on an edge of a planar face: the edge's middle. On a round edge it is a point on the rim, not the centre: use circle for a hole."),
+                        "edge": at("A point [x, y, z] on an edge of a planar face: the edge's middle. On a whole circle it is the point picked on the rim, and on an arc its middle, not the centre: use circle for a hole."),
                         "point": {"description": "A point [x, y, z], fixed in the part: it does not follow a hole or a face that moves (use circle for a hole). Or with sketch a sketch point id (e.g. \"c1.center\", \"p1\", \"origin\"), which follows the sketch.", "anyOf": [point, {"type": "string", "minLength": 1}]},
                         "sketch": {"description": "A sketch on the component, by id or name, paired with point or curve.", "type": ["number", "string"]},
                         "curve": {"description": "With sketch: a circle, arc or ellipse curve id whose centre the origin snaps to.", "type": "string", "minLength": 1},
@@ -2771,7 +2771,8 @@ pub struct MakeJointOriginParams {
     #[schemars(with = "OriginFace")]
     pub circle: Option<Value>,
     /// A point on an edge of a planar face: the edge's middle, z out of the face, y into it. On a
-    /// round edge that is a point on the rim, not the centre: use `circle` for a hole.
+    /// whole circle that is the point picked on the rim, y toward the centre, and on an arc its middle:
+    /// use `circle` for the centre of a hole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "WorldPoint")]
     pub edge: Option<Value>,
