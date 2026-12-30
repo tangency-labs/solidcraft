@@ -3705,7 +3705,7 @@ pub(crate) fn find_and_classify_loop_bisector_cached<O: LoopObject + PartialEq>(
         let half1 = ends[1].distance(sp[0]);
         let this_length = max2(half0, half1);
         // (IsSeam may attach missing UV trim curves: on the classifications' snapshot)
-        let edge_is_seam = topo_edge::is_seam(k, cache.snapshot(b), e)?;
+        let edge_is_seam = topo_edge::is_seam(k, cache.snapshot(k, b), e)?;
         if longest_eu.is_none()
             || (this_length > max_edge_length && (!longest_is_seam || edge_is_seam))
         {

@@ -2296,8 +2296,8 @@ impl WorkCounters {
     }
 
     /// Copies of a whole B-rep that curve-on-face classifications run on
-    /// ([`crate::query::face::p2::curve_on_classify`]'s snapshot): one per classification
-    /// that starts without a shared snapshot. Each copy walks every entity of the B-rep.
+    /// ([`crate::query::face::p2::curve_on_classify`]'s snapshot), and that the seam checks
+    /// and loop bisectors before them run on: one for each start without a shared snapshot. Each copy walks every entity of the B-rep.
     /// Not the fork's.
     #[must_use]
     pub fn classification_snapshots(&self) -> u64 {
