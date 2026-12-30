@@ -8943,6 +8943,7 @@ fn areas_a_rounding_apart_are_of_one_size() {
     };
     // 0.8e-9 of the area between neighbours: the first and the third are 1.6e-9 apart.
     let step = 8.0 * 0.8e-9;
-    assert_eq!(rooms([9.0, 8.0 + 2.0 * step, 8.0 + step, 8.0, 7.0]), [1..4]);
-    assert_eq!(rooms([9.0, 8.0 + 1e-6, 8.0, 8.0, 7.0]), [2..4], "a millionth wider is another size");
+    let (middle_three, two) = (1..4, 2..4);
+    assert_eq!(rooms([9.0, 8.0 + 2.0 * step, 8.0 + step, 8.0, 7.0]), [middle_three]);
+    assert_eq!(rooms([9.0, 8.0 + 1e-6, 8.0, 8.0, 7.0]), [two], "a millionth wider is another size");
 }
