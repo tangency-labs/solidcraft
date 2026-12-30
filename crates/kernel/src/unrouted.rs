@@ -1344,14 +1344,45 @@ mod tests {
     #[test]
     fn offset_fair_and_match_ask_a_kernel_only_for_inputs_solidcore_takes() {
         use crate::held_kernel::{Fallback, WorkKernel, fallback};
-        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME, hold};
+        use solidcraft_kernel_api::op_values::FairReport as Report;
+        use solidcraft_kernel_solidcore::loopback::{NAME, hold};
         use std::sync::Arc;
-        /// The loopback for reading its bodies, taking no operation.
-        #[derive(Debug)]
-        struct TakesNothing;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        type Made<T> = Option<std::result::Result<T, BackendError>>;
+        type Held = Arc<dyn HeldBody>;
+        /// Holds the loopback's bodies, counts what it is asked of these operations and takes none.
+        #[derive(Debug, Default)]
+        struct TakesNothing(AtomicUsize);
+        impl TakesNothing {
+            fn decline<T>(&self) -> Option<T> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
         impl HeldKernel for TakesNothing {
             fn backend(&self) -> solidcraft_kernel_api::BackendId {
                 solidcraft_kernel_api::BackendId(NAME)
+            }
+            fn offset_surface(&self, _: &dyn HeldBody, _: &[u64], _: f64, _: f64) -> Made<Held> {
+                self.decline()
+            }
+            fn offset_surface_joined(&self, _: &dyn HeldBody, _: &[(u64, f64)], _: f64) -> Made<(Held, Vec<solidcraft_kernel_api::HeldKeptApart>)> {
+                self.decline()
+            }
+            fn fair_faces(&self, _: &dyn HeldBody, _: &[u64], _: &FairOptions) -> Made<(Held, Report)> {
+                self.decline()
+            }
+            fn match_surface(
+                &self,
+                _: &dyn HeldBody,
+                _: &[Vec3],
+                _: &dyn HeldBody,
+                _: &[Vec3],
+                _: Continuity,
+                _: bool,
+                _: bool,
+            ) -> Made<(Held, Option<String>)> {
+                self.decline()
             }
         }
         let v = solidcraft_kernel_api::record::Vec3::new;
@@ -1360,24 +1391,22 @@ mod tests {
         let held = bodies.clone().map(hold);
         let want = refused_inputs(&bodies);
         assert!(want.iter().all(|w| w.starts_with("invalid input")), "{want:#?}");
-        let asked = || {
-            let counts = solidcraft_kernel_api::asked::counts();
-            counts.iter().filter(|((_, by), _)| by == NAME).map(|(_, c)| c.made + c.declined + c.failed).sum::<u64>()
-        };
-        let before = asked();
-        assert_eq!(crate::held_kernel::with(Arc::new(LoopbackKernel), || refused_inputs(&held)), want);
-        assert_eq!(asked(), before, "the kernel was asked for an input solidcore refuses");
+        let kernel = Arc::new(TakesNothing::default());
+        let asked = || kernel.0.load(Ordering::Relaxed);
+        assert_eq!(crate::held_kernel::with(kernel.clone(), || refused_inputs(&held)), want);
+        assert_eq!(asked(), 0, "the kernel was asked for an input solidcore refuses");
 
         assert!(fallback() == Fallback::Solidcore, "the default");
         let ours = offset_fair_match(|b| b);
-        let left = crate::held_kernel::with(Arc::new(TakesNothing), || offset_fair_match(hold));
+        let left = crate::held_kernel::with(kernel.clone(), || offset_fair_match(hold));
+        assert_eq!(asked(), ours.len(), "asked once for each shape");
         for ((what, .., left), (.., ours)) in left.iter().zip(&ours) {
             assert_eq!((left.record(), left.history()), (ours.record(), ours.history()), "{what}: solidcore makes it");
         }
 
         let [_, sheet, target] = &held;
         let refused = |e: Option<crate::KernelError>| matches!(e, Some(crate::KernelError::Refused { .. }));
-        WorkKernel::only(Arc::new(TakesNothing)).run(|| {
+        WorkKernel::only(kernel).run(|| {
             for corners in [OffsetCorners::Apart, OffsetCorners::Extended] {
                 assert!(refused(offset_surface_with(sheet, &[0], 1.0, 0.01, corners).err()), "{corners:?}");
             }
@@ -1385,6 +1414,55 @@ mod tests {
             let (on, edge) = ([v(7.0, 5.0, 0.0)], [v(0.0, 5.0, 0.0)]);
             assert!(refused(match_surface(sheet, &on, target, &edge, Continuity::G1, true, true).err()));
         });
+    }
+
+    /// A face whose every control point is on its boundary has nothing to smooth: the body stays as
+    /// it is, and another kernel says of each face that it is the one it was. An arch, a curve run
+    /// straight along y, so of two rows of points, sewn to a flat sheet beside it.
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn fair_with_nothing_to_move_keeps_the_body() {
+        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME, hold};
+        let v = solidcraft_kernel_api::record::Vec3::new;
+        let row = |y: f64| [v(0.0, y, 0.0), v(3.0, y, 4.0), v(7.0, y, 4.0), v(10.0, y, 0.0)];
+        let knots = [[vec![0.0; 4], vec![1.0; 4]].concat(), vec![0.0, 0.0, 1.0, 1.0]];
+        let arch = TensorSurface::new([3, 1], knots, &[row(0.0), row(10.0)].concat(), &[1.0; 8]).expect("a net");
+        let arch = nurbs_sheet(&arch).expect("an arch");
+        let sewn = crate::stitch(&[&arch, &flat([10.0, 0.0], [15.0, 10.0], 0.0)], 1e-6).expect("sewn");
+        let curved = (0..2).find(|&f| sewn.planar_face(f).is_none()).expect("the arch");
+        let fair = |body: &Body| fair_faces(body, &[curved], &FairOptions::default()).expect("nothing to move is no error");
+        let (ours, report) = fair(&sewn);
+        assert_eq!((report.steps, report.movement), (0, 0.0));
+        assert_eq!((ours.record(), ours.history()), (sewn.record(), sewn.history()));
+        let held = hold(sewn.clone());
+        let (made, same) = crate::held_kernel::WorkKernel::only(std::sync::Arc::new(LoopbackKernel)).run(|| fair(&held));
+        assert_eq!((made.record(), &same), (sewn.record(), &report));
+        assert!(made.held_body().is_some_and(|b| b.backend().0 == NAME));
+        let history = made.history().expect("a history over the body");
+        assert_eq!((history.operands, history.faces.len(), history.edges.len()), (1, 2, sewn.edge_count()));
+        assert!(history.faces.iter().all(|f| f.origins.len() == 1), "{history:?}");
+    }
+
+    /// The top and bottom of a 100 x 60 x 20 block moved apart onto the plane half way between them:
+    /// solidcore puts them side by side (#34218). A kernel may refuse that instead; its refusal
+    /// stands in work on it, and solidcore's answer doesn't take its place.
+    #[test]
+    fn faces_moved_apart_onto_each_other_are_left_so_or_refused() {
+        let v = solidcraft_kernel_api::record::Vec3::new;
+        let block = crate::box_solid(Vec3::ZERO, v(100.0, 60.0, 20.0)).expect("a block");
+        let both = [facing(&block, v(0.0, 0.0, 1.0)), facing(&block, v(0.0, 0.0, -1.0))];
+        let offset = |body: &Body| offset_surface_with(body, &both, -10.0, 0.01, OffsetCorners::Apart);
+        let (made, notes) = offset(&block).expect("side by side");
+        assert_eq!((made.face_count(), made.shell_count(), notes.len()), (2, 2, 0));
+        let area = crate::measure::measure_mass(&made).expect("measured").area;
+        assert!((area - 12000.0).abs() < 1e-6, "{area}");
+        #[cfg(feature = "backend-loopback")]
+        {
+            use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, hold};
+            let held = hold(block.clone());
+            let refused = crate::held_kernel::WorkKernel::only(std::sync::Arc::new(LoopbackKernel)).run(|| offset(&held));
+            assert!(matches!(refused, Err(crate::KernelError::Refused { .. })), "{refused:?}");
+        }
     }
 
     /// Curves offset along a face of a body `of` gives, each with its name, its length by hand and

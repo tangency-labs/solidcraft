@@ -2809,6 +2809,71 @@ mod tests {
         }
     }
 
+    /// Surface Offset with joined corners and Fair ask the kernel with its own ids of the picked
+    /// faces, which are not the record's indices ([`Shifted`]), and a note on faces kept apart comes
+    /// back in the body's own face and edge order. A note naming an edge the body doesn't have is an
+    /// error, never a wrong number.
+    #[test]
+    fn a_registered_kernel_joins_and_fairs_faces_by_its_own_ids() {
+        use solidcraft_kernel_api::op_values::{FairOptions, FairReport};
+        use solidcraft_kernel_api::{BackendError, BackendId, HeldBody, HeldKeptApart, HeldKernel, OffsetCorners, OffsetKeptApart};
+        use std::sync::{Arc, Mutex};
+        type Made<T> = Option<std::result::Result<(Arc<dyn HeldBody>, T), BackendError>>;
+        /// Gives each body back as it is, and says of an offset that it kept the faces apart at `edge`.
+        #[derive(Debug)]
+        struct Names {
+            edge: u64,
+            asked: Mutex<Vec<u64>>,
+        }
+        impl Names {
+            fn same(&self, body: &dyn HeldBody, faces: Vec<u64>) -> Arc<dyn HeldBody> {
+                *self.asked.lock().unwrap() = faces;
+                Arc::new(Stubbed("names", body.as_any().downcast_ref::<Shifted>().expect("its own body").1.clone()))
+            }
+        }
+        impl HeldKernel for Names {
+            fn backend(&self) -> BackendId {
+                BackendId("names")
+            }
+            fn offset_surface_joined(&self, body: &dyn HeldBody, faces: &[(u64, f64)], _: f64) -> Made<Vec<HeldKeptApart>> {
+                assert!(faces.iter().all(|(_, distance)| *distance == 2.0), "{faces:?}");
+                let faces: Vec<u64> = faces.iter().map(|(id, _)| *id).collect();
+                let note = OffsetKeptApart {
+                    faces: faces.clone(),
+                    defect: OffsetKeptApart::JOIN_FAILED.to_owned(),
+                    stage: None,
+                    cause: Some("its own words".to_owned()),
+                    unextended: None,
+                    face: faces.last().copied(),
+                    edge: Some(self.edge),
+                };
+                Some(Ok((self.same(body, faces), vec![note])))
+            }
+            fn fair_faces(&self, body: &dyn HeldBody, faces: &[u64], _: &FairOptions) -> Made<FairReport> {
+                let report = FairReport { energy_before: 2.0, energy_after: 1.0, steps: 1, movement: 0.5, energy_trace: vec![1.0] };
+                Some(Ok((self.same(body, faces.to_vec()), report)))
+            }
+        }
+        let solid = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let held = Body::held(Arc::new(Shifted("names", solid)));
+        let run = |edge: u64| {
+            let kernel = Arc::new(Names { edge, asked: Mutex::new(Vec::new()) });
+            crate::held_kernel::with(kernel.clone(), || {
+                let offset = crate::offset_surface_with(&held, &[4, 1, 4], 2.0, 1e-3, OffsetCorners::Extended);
+                assert_eq!(*kernel.asked.lock().unwrap(), [4 + SHIFT, 1 + SHIFT], "each face once, in the kernel's own ids");
+                let (_, report) = crate::fair_faces(&held, &[5, 0], &FairOptions::default()).unwrap();
+                assert_eq!(*kernel.asked.lock().unwrap(), [5 + SHIFT, SHIFT]);
+                assert_eq!(report.movement, 0.5, "the kernel's own report");
+                offset
+            })
+        };
+        let (_, notes) = run(7 + SHIFT).unwrap();
+        assert_eq!((notes.len(), &notes[0].faces, notes[0].face, notes[0].edge), (1, &vec![4, 1], Some(1), Some(7)));
+        assert_eq!(notes[0].to_string(), "faces 4, 1 kept apart: the joined offset could not be made (its own words)");
+        let unknown = run(7).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(unknown.contains("the kernel names names a face or an edge of an offset that its body doesn't have"), "{unknown:?}");
+    }
+
     /// A clearance tool grown from a body a kernel holds (a stub with no solidcore form, not the
     /// loopback) is that kernel's, asked with the picks and numbers as given: held by it, the
     /// same record as solidcore's, and no record of the body made. A kernel that does not take
