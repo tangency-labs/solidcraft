@@ -447,3 +447,5 @@ The groups are those of section 1. The figures above don't count these rows.
 | Faces | A spline wall goes on past its end by its own curve when it is moved, not straight, and an end moved in cuts off a crest of the wall beside it. | C | 255 |
 | Drawings | The hole callout's look at four sides round the rim (topic 83) goes in favour of main's at the next merge, once #44454 is in main. | A | – |
 | Fillet, Chamfer | `off_the_ends`, a pick at the end of its edge, goes in favour of main's (from the exact edge) at the next merge, once #44456 is in main. | A | – |
+| Faces | Delete Face never takes a chamfer, round or wall along that keeps a closed rim; the refusal names the face. | C | 245 |
+| Saved designs | A saved step's number is scx's results epoch plus a number of our own, raised when our code makes a step otherwise; from round 55 on the digest of the modelling sources takes its place. Open for main, whose numbers per kind of step are raised by hand: with the digest every saved step is rebuilt after each release that touches a modelling crate. Not part of any pull request until bherbruck has decided. | C | 245 |
