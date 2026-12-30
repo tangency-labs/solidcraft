@@ -1336,7 +1336,7 @@ pub(crate) mod tests {
     #[test]
     fn a_plate_kept_for_one_kernel_is_not_given_to_another() {
         use solidcraft_kernel_probe::{NAME, ProbeKernel};
-        let plain = PlateNums { ch: [0.0; 5], hole: 0.0, ..nums(0.0) };
+        let plain = PlateNums { ch: [0.0; 5], ..nums(0.0) };
         let holder = || plate_solid(&plain, &[]).unwrap().held_body().map(|h| h.backend().0);
         let probe = kernel::held_kernel::WorkKernel::only(std::sync::Arc::new(ProbeKernel));
         assert_eq!([probe.run(holder), holder(), probe.run(holder)], [Some(NAME), None, Some(NAME)]);
