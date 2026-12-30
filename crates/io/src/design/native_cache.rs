@@ -821,7 +821,8 @@ impl Encoded {
         let needed: std::collections::BTreeSet<usize> =
             self.bodies.iter().flat_map(|(s, placed)| std::iter::once(*s).chain(placed.and_then(|(part, _)| shown(part)))).collect();
         for (_, unneeded) in self.slices.iter_mut().enumerate().filter(|(s, _)| !needed.contains(s)) {
-            unneeded.clear();
+            // (a new empty slice: the bytes may be shared with the last save, which keeps them)
+            *unneeded = std::sync::Arc::default();
         }
     }
 
