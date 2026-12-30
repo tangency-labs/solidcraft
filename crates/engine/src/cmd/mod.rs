@@ -409,6 +409,7 @@ mod open_kept_tests;
 pub(crate) mod open_saved_model;
 #[cfg(test)]
 mod open_saved_model_pass_tests;
+mod open_sheet_sides;
 mod parting_draft;
 mod parts;
 pub(crate) mod piece_names;

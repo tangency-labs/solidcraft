@@ -828,7 +828,7 @@ pub(super) fn settle_built_again(s: &mut Session, saved: &solidcraft_doc::SavedM
 /// the assembly gets the body once, as the design has it when it is opened itself. The file is not
 /// changed. Returns what to say.
 pub(super) fn settle_linked(part: &mut Session, bytes: &[u8]) -> Vec<String> {
-    if !find_kept(&part.doc, true).iter().any(|k| rebuilt_not_removed(&part.doc, k)) {
+    if !find_kept(&part.doc, true).iter().any(|k| rebuilt_not_removed(&part.doc, k)) && !super::open_sheet_sides::any_unsaid(&part.doc) {
         return Vec::new();
     }
     let saved = solidcraft_io::read_stale_model(bytes).filter(|model| !model.is_unchecked());

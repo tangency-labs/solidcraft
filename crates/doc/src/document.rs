@@ -4713,7 +4713,8 @@ pub enum FeatureKind {
         /// Which face of its pair each sheet faces, one a pair, in the order of `faces`: a rebuild
         /// turns the sheets to it, however the kernel numbers the solid's faces and sews the
         /// sheets. Written for every Midsurface made since. Missing in older designs, whose sheets
-        /// face as the kernel makes them.
+        /// face as the kernel makes them, until an open finds that it makes them face another way
+        /// than the saved model shows, and writes the saved sides here.
         #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::midsurface::read_sides")]
         sheet_sides: Vec<crate::midsurface::SheetSide>,
     },

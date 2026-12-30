@@ -7218,6 +7218,57 @@ pub fn sides_of_same_walls(body: &Body, points: &[[[f64; 3]; 2]], sides: &[Sheet
         .collect()
 }
 
+/// The faces of `now` that lie where `was` has a face turned the other way: a point inside each.
+///
+/// # Errors
+/// Stopped work.
+pub fn turned_over(was: &Body, now: &Body) -> Result<Vec<Vec3>> {
+    let mut over = Vec::new();
+    for f in 0..now.face_count() {
+        let Some(at) = known(now.point_inside_face(f).map(Some))? else { continue };
+        let Some(there) = known(was.face_at_point(at))? else { continue };
+        if let (Some(a), Some(b)) = (known(now.face_normal_at(f, at))?, known(was.face_normal_at(there, at))?)
+            && direction_cosine(a.into(), b.into()).is_some_and(|cosine| cosine < -0.999)
+        {
+            over.push(at);
+        }
+    }
+    Ok(over)
+}
+
+/// The sides a Midsurface of `body` has to save, built as [`build_from`] builds it, for its sheets to face the
+/// other way at the points `over`, and how many of its pairs that turns.
+///
+/// # Errors
+/// As [`build_from`].
+#[allow(clippy::too_many_arguments)]
+pub fn sides_turned_at(
+    body: &Body,
+    opts: &Options,
+    analysis: &Analysis,
+    points: &[[[f64; 3]; 2]],
+    build: &Build,
+    sew: bool,
+    one_way: bool,
+    over: &[Vec3],
+) -> Result<(Vec<SheetSide>, usize)> {
+    let (built, made) = build_from(body, opts, analysis, points, build, sew, one_way)?;
+    let open = vec![SheetSide::Unknown; made.asked.len()];
+    let (built, mut sides) = facing_as_saved(body, &open, built, &made)?;
+    let mut pairs: HashSet<usize> = HashSet::new();
+    for (place, sheets) in built.bodies.iter().enumerate() {
+        let faces = made.faces(body, &built.bodies, place)?.unwrap_or_default();
+        for at in over {
+            let Some(face) = known(sheets.face_at_point(*at))? else { continue };
+            pairs.extend(faces.get(face).and_then(SheetFace::of).map(|(pair, _)| pair));
+        }
+    }
+    for (_, side) in sides.iter_mut().enumerate().filter(|(pair, _)| pairs.contains(pair)) {
+        *side = side.other();
+    }
+    Ok((sides, pairs.len()))
+}
+
 /// `built`, the sheets of `solid` made as `made` says, facing as the design saved them (`sides`, one a
 /// pair). Sheets joined two to an edge face one way and are turned together, the way most of them were
 /// saved, or the first of them where as many were saved each way. A sheet nothing was saved of goes with

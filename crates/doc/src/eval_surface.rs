@@ -330,6 +330,50 @@ pub fn midsurface_kept_sides(doc: &Document, before: &ModelState, was: &Feature,
     crate::midsurface::sides_of_same_walls(&solid.body, &pairs(&was), sheet_sides, &pairs(&f))
 }
 
+/// The sides the Midsurface `feature` of `doc`, saved without any, has to save for its sheets to face as `was`
+/// shows them, a state another build saved, and how many of its pairs that turns. `now` is the same state of
+/// `model`, this build's. A body is compared where `same` says it has the shape it was saved with. `None`
+/// where every sheet compared faces as it was saved.
+///
+/// # Errors
+/// As the feature's evaluation.
+pub fn midsurface_sides_as_saved(
+    doc: &Document,
+    model: &crate::Model,
+    feature: u64,
+    (was, now): (&ModelState, &ModelState),
+    same: impl Fn(&ModelBody, &ModelBody) -> bool,
+) -> Result<Option<(Vec<crate::midsurface::SheetSide>, usize)>> {
+    let Some(f) = doc.feature(feature) else { return Ok(None) };
+    let FeatureKind::SurfaceMidsurface { stitch, bridge_root_fillets, faces_one_way, .. } = &f.kind else { return Ok(None) };
+    if model.result(feature).is_none_or(|r| r.error.is_some() || r.skipped) {
+        return Ok(None);
+    }
+    let mut over: Vec<(&ModelBody, Vec<Vec3>)> = Vec::new();
+    for body in now.bodies.iter().filter(|b| b.feature == feature && b.body.is_surface()) {
+        let Some(saved) = was.body(&body.name).filter(|b| b.feature == feature) else { continue };
+        let points = crate::midsurface::turned_over(&saved.body, &body.body)?;
+        if !points.is_empty() && same(saved, body) {
+            over.push((body, points));
+        }
+    }
+    if over.is_empty() {
+        return Ok(None);
+    }
+    let (solid, f, vals) = midsurface_solid(doc, &model.state_before(feature), f)?;
+    let (opts, build, points) = midsurface_asked(&vals, &f.kind)?;
+    // The sheets lie where the solid is placed, unless they have a place of their own.
+    let back = doc.model_body_offset(&solid).and_then(crate::mat_inverse);
+    let in_solid = |(body, points): (&ModelBody, Vec<Vec3>)| {
+        let back = back.filter(|_| !doc.body_offsets.contains_key(&body.name));
+        points.into_iter().map(move |at| back.map_or(at, |back| crate::apply_point(&back, at)))
+    };
+    let over: Vec<Vec3> = over.into_iter().flat_map(in_solid).collect();
+    let analysis = crate::midsurface::analyze_with(&solid.body, &opts, *bridge_root_fillets)?;
+    let (sides, pairs) = crate::midsurface::sides_turned_at(&solid.body, &opts, &analysis, &points, &build, *stitch, *faces_one_way, &over)?;
+    Ok((pairs > 0).then_some((sides, pairs)))
+}
+
 pub(super) fn eval(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
