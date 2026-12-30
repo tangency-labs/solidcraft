@@ -59,6 +59,7 @@ pub mod also_export;
 pub(crate) mod annotation;
 pub(crate) mod annotation_check;
 pub(crate) mod annotation_mode;
+mod annotation_review;
 pub(crate) mod annotation_rules;
 mod annotation_sketch;
 mod annotation_zone;
@@ -422,6 +423,7 @@ mod pulleys;
 #[cfg(test)]
 mod pulleys_tests;
 mod scale_parameters;
+pub mod scale_size;
 pub(crate) mod scan_align;
 mod script;
 mod section;
@@ -1134,6 +1136,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(annotation::COMMANDS.iter());
     v.extend(annotation_check::COMMANDS.iter());
     v.extend(annotation_mode::COMMANDS.iter());
+    v.extend(annotation_review::COMMANDS.iter());
     v.extend(annotation_zone::COMMANDS.iter());
     v.extend(annotation_zone_check::COMMANDS.iter());
     v.extend(assemble_mode::COMMANDS.iter());

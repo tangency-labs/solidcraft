@@ -5510,6 +5510,61 @@ fn clear_incompatible_study_keys(doc: &mut Document, id: u64, was_kind: JointKin
     }
 }
 
+/// A change of joint `id`'s type from `was` to `k` in what else keeps the joint's plain values: the
+/// positions of drawing views and the kept motion traces. Each value goes on as the one of the new
+/// type that means the same ([`JointKind::value_in`]): kept as it was, a slide's 20 mm was drawn as
+/// a turn of 20 radians (#44105). Returns a line for each value the new type has no place for.
+fn follow_joint_type(doc: &mut Document, id: u64, was: JointKind, k: JointKind) -> Vec<String> {
+    if k == was {
+        return Vec::new();
+    }
+    let joint = doc.joint(id).map_or_else(|| id.to_string(), |j| j.name.clone());
+    let kind = filter::kind_name(k);
+    let lost = doc.drawings_follow_joint_type(id, was, k);
+    let mut lines: Vec<String> = lost
+        .iter()
+        .filter_map(|(drawing, lost)| {
+            let d = doc.drawing(*drawing)?;
+            let view = d.views.iter().find(|v| v.id == lost.view)?;
+            let name = view.saved_name().map_or_else(|| super::drawing::view_label(d, view), str::to_string);
+            let (place, left) = match (lost.overlay, lost.emptied) {
+                (None, false) => ("position", ""),
+                (None, true) => ("position", "; the view now draws the design's position"),
+                (Some(_), false) => ("overlay", ""),
+                (Some(_), true) => ("overlay", "; the overlay is gone"),
+            };
+            Some(format!(
+                "drawing {}, view {name}: the {} of {joint} in its {place} is dropped, as the joint is now {kind}{left}",
+                d.name, lost.value
+            ))
+        })
+        .collect();
+    let mut detached = Vec::new();
+    doc.assembly.traces.retain_mut(|trace| {
+        // Where the trace starts from, also when another joint drives it.
+        for (_, start) in trace.seeds.iter_mut().filter(|(joint, _)| *joint == id) {
+            *start = was.values_in(k, start).unwrap_or_else(|| vec![0.0; k.dofs().len()]);
+        }
+        let solidcraft_doc::motion::TraceMotion::Joint { joint, index, .. } = &mut trace.motion else { return true };
+        if *joint != id {
+            return true;
+        }
+        let Some(at) = was.value_in(k, *index) else {
+            detached.push((trace.sketch, was.dofs().get(*index).copied().unwrap_or("value")));
+            return false;
+        };
+        *index = at;
+        true
+    });
+    for (sketch, value) in detached {
+        let name = doc.feature(sketch).map_or_else(|| sketch.to_string(), |f| f.name.clone());
+        lines.push(format!(
+            "motion trace {name}: the {value} of {joint} is dropped, as the joint is now {kind}; its curve stays and no longer updates"
+        ));
+    }
+    lines
+}
+
 /// Refuses changing joint `id` to type `k` while a motion link ties a value the new type does not
 /// have, or has in other units (an angle that would become a distance). The link would go on
 /// with its ratio read in the new units: a gear driving a slider, a link of 0.5 mm per degree
@@ -5739,6 +5794,7 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
         if let Some(k) = kind {
             clear_incompatible_study_keys(s.doc_mut(), id, was_kind, k);
             reset_session_captures(s, id, was_kind, k);
+            warnings.extend(follow_joint_type(s.doc_mut(), id, was_kind, k));
         }
         s.pending_joint_bases.remove(&id);
         let sol = resolve(s);
@@ -5828,6 +5884,7 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
     if let Some(k) = kind {
         clear_incompatible_study_keys(s.doc_mut(), id, was_kind, k);
         reset_session_captures(s, id, was_kind, k);
+        warnings.extend(follow_joint_type(s.doc_mut(), id, was_kind, k));
     }
     // A side moved without an angle turns B as joint.create would: the least turn from where it
     // is now, keeping the turn the joint was given within a half turn (#22215). A relation's

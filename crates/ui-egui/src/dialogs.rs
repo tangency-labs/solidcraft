@@ -329,10 +329,21 @@ crate::dialog_descriptor::dialog_descriptors! {
             FeatureKind::Scale { factor, factors, .. }) {
             factor: String = "2".into() => factor.to_string(),
             factor_x: String = "2".into() => factors.as_ref().map_or_else(|| factor.to_string(), |f| f[0].to_string()),
-            per_axis: bool = false => factors.is_some(),
+            // Uniform, Per axis or To size, in the order of `SCALE_TYPES`; `seed_scale_sizes` finds To size.
+            by: usize = 0 => match factors {
+                Some(_) => SCALE_PER_AXIS,
+                None => 0,
+            },
             factor_y: String = "2".into() => factors.as_ref().map_or_else(|| factor.to_string(), |f| f[1].to_string()),
             factor_z: String = "2".into() => factors.as_ref().map_or_else(|| factor.to_string(), |f| f[2].to_string()),
-        } => if *per_axis { json!({"factors": [factor_x, factor_y, factor_z]}) } else { json!({"factor": factor}) };
+            // The sizes typed; one left at what the bodies have now (`present`) keeps it exactly.
+            size: [String; 3] = Default::default() => Default::default(),
+            present: [String; 3] = Default::default() => Default::default(),
+        } => match *by {
+            SCALE_TO_SIZE => json!({"size": typed_scale_sizes(size, present)}),
+            SCALE_PER_AXIS => json!({"factors": [factor_x, factor_y, factor_z]}),
+            _ => json!({"factor": factor}),
+        };
         // `distance2` and `distance3` empty: the same as `distance` (#25827).
         VertexChamfer("solid.vertex_chamfer", "VERTEX CHAMFER", [("Vertices", selection::VERTICES, true)],
             FeatureKind::VertexChamfer { distance, distance2, distance3, .. }) {
@@ -2996,8 +3007,7 @@ impl Dialog {
             Kind::Pipe { diameter, .. } => ("Diameter", ValueKind::Length, diameter),
             Kind::Stock { margin } => ("Margin", ValueKind::Length, margin),
             Kind::AnglePlane { angle, .. } => ("Angle", ValueKind::Angle, angle),
-            Kind::Scale { per_axis: true, .. } => return None,
-            Kind::Scale { factor, .. } => ("Scale", ValueKind::Unitless, factor),
+            Kind::Scale { by: 0, factor, .. } => ("Scale", ValueKind::Unitless, factor),
             Kind::OffsetFaces { distance } => ("Distance", ValueKind::Length, distance),
             Kind::Sheet(k) => return k.primary(&self.inputs),
             Kind::Surface(k) => return k.primary(),
@@ -10613,6 +10623,10 @@ pub(crate) struct ModeDrafts {
     start_offset: String,
     /// Path Pattern: the length of the Distance Type not shown (a pitch or an extent).
     path_length_other: Option<String>,
+    /// Scale To size: the picks `present` was measured for.
+    scale_picks: Option<Vec<Sel>>,
+    /// The axes of Scale's To size whose size was typed: they keep it whatever is picked next.
+    scale_typed: [bool; 3],
     /// Coil: the height of the measure not shown (centre line or overall).
     coil_height_other: Option<String>,
     pub(crate) surface_directions: [Option<usize>; 2],
@@ -11018,6 +11032,29 @@ fn fillet_kind(size: &str, chamfer: bool) -> Kind {
     Kind::Fillet { radius: size.into(), chamfer, chain: true, ctype: 0, distance2: size.into(), angle: "45 deg".into(), flip: false, setback: None }
 }
 
+/// Scale's types, in the order its Type row lists them.
+pub(crate) const SCALE_TYPES: [&str; 3] = ["scale.uniform", "scale.per_axis", "scale.to_size"];
+pub(crate) const SCALE_PER_AXIS: usize = 1;
+pub(crate) const SCALE_TO_SIZE: usize = 2;
+
+/// A saved Scale opens as To size, an axis that keeps its size left empty, where OK would make the
+/// same factors again; any other keeps its factors.
+fn seed_scale_sizes(s: &Session, d: &mut Dialog, id: u64) {
+    if let Kind::Scale { by, size, .. } = &mut d.kind
+        && let Some(sizes) = solidcraft_engine::cmd::scale_size::saved_sizes(s, id)
+    {
+        *by = SCALE_TO_SIZE;
+        *size = sizes.map(Option::unwrap_or_default);
+    }
+}
+
+/// What Scale's To size sends: null for a size left empty or at the one the bodies have, so that
+/// axis is not scaled by the rounding of the number shown.
+fn typed_scale_sizes(size: &[String; 3], present: &[String; 3]) -> Vec<Value> {
+    let kept = |(size, now): (&String, &String)| size.trim().is_empty() || size.trim() == now.trim();
+    size.iter().zip(present).map(|both| if kept(both) { Value::Null } else { json!(both.0) }).collect()
+}
+
 /// A length field's first text: `number` in the design's units, with the unit written out so the
 /// field shows it as the other dialogs show theirs ("20 mm", "20 in"). OK makes the size the bare
 /// number would.
@@ -11169,6 +11206,22 @@ fn hole_defaults(s: &Session) -> Kind {
 /// Start a sketch on a picked plane or planar face and turn the view to face it.
 pub fn start_sketch(app: &mut SolveApp, sel: &Sel) -> Result<(), String> {
     start_sketch_in_view(app, sel, None)
+}
+
+/// Origin plane `name` double-clicked, in the view or on its Browser row: in a design that holds
+/// nothing yet, the first sketch starts on it (#37113), as its menu's Create Sketch does. In any
+/// other design a double-click on it stays two clicks. Whether it started one.
+pub(crate) fn sketch_on_double_click(app: &mut SolveApp, name: &str) -> bool {
+    let doc = &app.session.doc;
+    let empty = doc.features.is_empty() && doc.components.is_empty() && doc.canvases.is_empty() && doc.point_clouds.is_empty();
+    if !empty || app.tool.is_some() || app.dialog.is_some() || app.session.active_sketch.is_some() {
+        return false;
+    }
+    if app.run("select.set", json!({ "items": [{"type": "plane", "name": name}] })).is_err() {
+        return false;
+    }
+    app.start("sketch.create");
+    app.session.active_sketch.is_some()
 }
 
 /// A pen stroke belongs to the view it was pressed in, even before that view takes focus.
@@ -18661,6 +18714,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
         }
     };
     note_missing_bodies(s, &mut d, &f);
+    seed_scale_sizes(s, &mut d, id);
     // Join, Cut and Intersect show their stored target bodies so the picks can be edited.
     targets::seed_edit(&mut d, &f);
     crate::dialogs_new_component::seed_edit(app, &mut d, id);

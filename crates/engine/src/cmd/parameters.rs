@@ -8,7 +8,9 @@ use serde_json::{Value, json};
 use solidcraft_doc::FeatureKind;
 use solidcraft_doc::expr::{self, Kind};
 use solidcraft_geom::prelude::*;
-use solidcraft_sketch::{Analysis, ConstraintKind, CurveKind, Hold, Sketch, joints_doubled_back, keep_point_order, keep_sides_at_zero, solve_with};
+use solidcraft_sketch::{
+    Analysis, ConstraintKind, CurveKind, Hold, Sketch, joints_doubled_back, keep_point_order, keep_sides_at_zero, solve_with, turns_a_corner,
+};
 
 use super::{CommandSpec, sketch_store};
 use crate::params::{bad, bool_, str_};
@@ -754,6 +756,23 @@ fn keep_dimension_start(s: &mut Session, name: &str) {
         }
         if !solved {
             continue;
+        }
+        // One jump can turn a corner over (a bevel beside the line, #41635): solved as an evaluation
+        // does, which walks to the new value, with the same points held.
+        if turns_a_corner(&trial, &reference) {
+            let mut walked = stored.clone();
+            for &i in &hold.points {
+                if let Some(p) = walked.points.get_mut(i) {
+                    p.fixed = true;
+                }
+            }
+            let keeps = s
+                .doc
+                .solve_sketch_with_analysis(&vals, &mut walked, &stored.driving_values(), Some(stored), Analysis::StatusOnly)
+                .is_ok_and(|report| report.keeps_orientation());
+            if keeps && !turns_a_corner(&walked, &reference) {
+                trial = walked;
+            }
         }
         if stored.points.len() == trial.points.len() {
             // Only the points move: the stored dimensions keep their own values, and the order of
