@@ -350,6 +350,48 @@ impl TraceEnds {
     }
 }
 
+/// Where an offset's edges and corners come from (not upstream, tangency-labs/solidcraft#34749):
+/// whether a start point on a boundary is taken by the boundary's own parameter, whether a piece the
+/// intersection returns twice is taken once, whether of two curves beside an edge the one nearer to
+/// the edge's two offset copies is its offset, and whether a corner is grown over a short gap in
+/// place of a bridge; and whether any of it gave another edge or corner than without. Close to
+/// what a corner may leave open, a wall may build with
+/// them and not without, or the other way round, so an operation that is refused with them, and got
+/// something else by them, is done again without. A clone notes into the same record.
+#[derive(Clone, Debug, Default)]
+pub struct OffsetEdges {
+    as_traced: bool,
+    changed: Arc<AtomicBool>,
+}
+
+impl OffsetEdges {
+    /// Start points and curves are taken as the intersection gives them, and every gap is bridged.
+    #[must_use]
+    pub fn as_traced() -> Self {
+        Self {
+            as_traced: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether these are [`Self::as_traced`].
+    #[must_use]
+    pub const fn are_as_traced(&self) -> bool {
+        self.as_traced
+    }
+
+    /// Notes that an edge or a corner is not the one that [`Self::as_traced`] gives.
+    pub fn note_changed(&self) {
+        self.changed.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether one was.
+    #[must_use]
+    pub fn changed(&self) -> bool {
+        self.changed.load(Ordering::Relaxed)
+    }
+}
+
 /// How an intersection leaves the pieces a domain side, such as a seam, cuts the crossing of two
 /// nearly touching surfaces into (not upstream, tangency-labs/solidcraft#39711): as they were
 /// traced, or joined where they meet at the side. A boolean asks for the second only after the
@@ -483,6 +525,7 @@ pub struct ContactReadings {
     meetings: Meetings,
     /// ([`Self::without_lines_beside`])
     drops_lines_beside: bool,
+    offset_edges: OffsetEdges,
     /// ([`Self::tracing_turned_walls`])
     traces_turned_walls: bool,
     /// Whether the pieces of a thin band are left to the radial sectors ([`Self::by_sectors`]).
@@ -823,6 +866,21 @@ impl ContactReadings {
             grazes: grazes.clone(),
             ..self
         }
+    }
+
+    /// These readings, with an offset's edges taken as `offset_edges` says and noted there.
+    #[must_use]
+    pub fn with_offset_edges(self, offset_edges: OffsetEdges) -> Self {
+        Self {
+            offset_edges,
+            ..self
+        }
+    }
+
+    /// Where an offset's edges come from.
+    #[must_use]
+    pub const fn offset_edges(&self) -> &OffsetEdges {
+        &self.offset_edges
     }
 
     /// How an edge's two crossings of a face it grazes are held.
@@ -4429,6 +4487,7 @@ pub struct MemoKeyText(
 ///
 /// A `Kernel` is `Send` (it can move between threads) and holds no global state, so
 /// independent kernels never interfere.
+#[allow(clippy::struct_excessive_bools)] // independent options a caller sets per call
 #[derive(Debug)]
 pub struct Kernel {
     /// Geometric tolerances.
@@ -4471,6 +4530,13 @@ pub struct Kernel {
     pub trying_size: bool,
     /// Opt-in fixes of upstream defects (all off: upstream behaviour).
     pub fixes: UpstreamFixes,
+    /// Not upstream (#34749): an offset mates a tangent edge whose two offset copies part by
+    /// more than half the B-rep's tolerance (faces tangent only within the tangency tolerance)
+    /// as an edge whose faces meet at an angle, instead of extending and trimming the copies
+    /// apart for the stitch to bridge. `false` by default: upstream's construction. A caller
+    /// sets it per call, for a second try of a result whose edges the stitch left wider than
+    /// the B-rep allows; the kernel never changes it.
+    pub mate_parted_tangent_edges: bool,
     /// Optional cooperative cancellation token polled at outer solver, trace, cache,
     /// stitch, heal, integration, fillet, and boolean loops (`None` by default).
     ///
@@ -4790,6 +4856,7 @@ impl Kernel {
             certify_geometry: k.certify_geometry,
             trying_size: k.trying_size,
             fixes: k.fixes,
+            mate_parted_tangent_edges: k.mate_parted_tangent_edges,
             cancel: k.cancel.clone(),
             notify_records: crate::topology::topology::NotifyRecords::new(),
             blend_net_tolerance: Cell::new(k.blend_net_tolerance.get()),
@@ -5009,6 +5076,7 @@ impl Kernel {
             certify_geometry: true,
             trying_size: false,
             fixes: UpstreamFixes::default(),
+            mate_parted_tangent_edges: false,
             cancel: None,
             notify_records: crate::topology::topology::NotifyRecords::new(),
             blend_net_tolerance: Cell::new(0.0),

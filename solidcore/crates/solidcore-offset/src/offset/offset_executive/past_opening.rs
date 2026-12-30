@@ -401,7 +401,8 @@ pub(super) fn side_cavity(k: &mut Kernel, side: Side, options: ShellOptions) -> 
         seams_clear_of_loops(k, &mut part, &open, Clearance::Features)
     })?;
     as_it_came(k, |k| {
-        isolated::private_cavity(k, &mut part, options, &open, false, LoopGaps::default())
+        let gaps = LoopGaps::default();
+        isolated::private_cavity(k, &mut part, options, &open, false, gaps, &mut false)
     })
 }
 

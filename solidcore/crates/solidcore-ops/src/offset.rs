@@ -854,6 +854,10 @@ pub fn shell(body: &Body, order: &Order, open: &[usize], thickness: f64) -> Resu
 /// caller that checks the result itself (SolidCraft checks every wall it tries once): the proof
 /// is not made a second time.
 ///
+/// A refused shell with an edge or a corner made by the rules of solidcraft#34749 for them is made
+/// once more without those rules ([`crate::session::settling_offset_edges`]). Pinned by
+/// `shell_keeps_the_wall_of_a_hole_at_the_rim_beside_a_second_hole`.
+///
 /// A shell the validity check refuses that left a hair of an offset closing to a point is made once
 /// more with it carried on ([`ShellRules::ClosingHairs`], solidcraft#40953): the pole there is found
 /// by that check alone, so a caller under [`Contract::Closed`] asks for it itself. A
@@ -878,7 +882,7 @@ pub fn shell_with(
     let stands = |r: &Result<()>| matches!(r, Ok(()) | Err(Error::Cancelled));
     let (first, turned_aside) = crate::session::noting_meetings(|| {
         let left = shells_leaving_a_closing_hair();
-        let mut first = by(ShellRules::Usual);
+        let mut first = crate::session::settling_offset_edges(|| by(ShellRules::Usual), stands);
         let invalid = matches!(
             first,
             Err(Error::NotSolidBecause(crate::SolidTest::Invalid))
