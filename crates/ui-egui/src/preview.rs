@@ -362,6 +362,7 @@ pub struct JointInteraction {
 
 #[derive(Default)]
 struct PreviewWork {
+    line_corner: Option<Arc<crate::sketch_line_arc::LineCorner>>,
     progress: Arc<Progress>,
     /// The design's revision the commands run on ([`Evaluation::revision`]).
     revision: u64,
@@ -1427,6 +1428,12 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
     // The File Open placement previews the SVG in a new XY sketch, even when another sketch is
     // active. An Insert SVG preview of the same file belongs to the active design instead.
     let opens_drawing = app.dialog.as_ref().is_some_and(|d| matches!(&d.kind, crate::dialogs::Kind::InsertDrawing(p) if p.opens_design()));
+    let line_corner = app.dialog.as_ref().and_then(|d| d.line_corner.clone());
+    if line_corner.is_some() {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (key, "round last corner").hash(&mut h);
+        key = h.finish();
+    }
     if opens_drawing {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (key, "open drawing").hash(&mut h);
@@ -1525,7 +1532,15 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
             scratch.prime(evaluated);
         }
         let revision = app.session.revision;
-        spawn(&mut app.preview, key, scratch, cmds, colors, tool, PreviewWork { revision, fallback, joined: lit, certify, ..PreviewWork::default() });
+        spawn(
+            &mut app.preview,
+            key,
+            scratch,
+            cmds,
+            colors,
+            tool,
+            PreviewWork { revision, fallback, joined: lit, certify, line_corner, ..PreviewWork::default() },
+        );
         app.preview.running_plugin = plugin.is_some() && app.preview.running.is_some();
     }
     let waiting_certify_timer = app.preview.certify_retry == Some(key) && app.preview.typing;
@@ -1699,16 +1714,13 @@ fn job_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> u64 {
 /// Start computing the preview of `cmds`: for a tool feature (`tool`), only its tool.
 #[cfg(not(target_arch = "wasm32"))]
 fn spawn(pv: &mut PreviewState, key: u64, scratch: Session, cmds: Vec<(String, Value)>, colors: Colors, tool: bool, work: PreviewWork) {
-    let PreviewWork { progress, revision, fallback, joined, certify } = work;
+    let (progress, revision, certify) = (work.progress.clone(), work.revision, work.certify);
     let (tx, rx) = std::sync::mpsc::channel();
     // Watched by `progress`, so a job left behind for other inputs skips its remaining features.
-    let watched = progress.clone();
     let spawned = std::thread::Builder::new().name("preview".into()).spawn(move || {
-        let outcome = scratch.stop_token().within(|| {
-            solidcraft_engine::doc::progress::watch(watched, || {
-                compute_candidate(&scratch, &cmds, colors, tool, joined.as_deref(), fallback.as_deref())
-            })
-        });
+        let outcome = scratch
+            .stop_token()
+            .within(|| solidcraft_engine::doc::progress::watch(work.progress.clone(), || compute_candidate(&scratch, &cmds, colors, tool, &work)));
         let _ = tx.send(with_revision(outcome, revision));
     });
     match spawned {
@@ -1725,8 +1737,8 @@ fn spawn(pv: &mut PreviewState, key: u64, scratch: Session, cmds: Vec<(String, V
 /// No threads on the web: compute right away.
 #[cfg(target_arch = "wasm32")]
 fn spawn(pv: &mut PreviewState, key: u64, scratch: Session, cmds: Vec<(String, Value)>, colors: Colors, tool: bool, work: PreviewWork) {
-    let PreviewWork { progress: _progress, revision, fallback, joined, certify } = work;
-    let outcome = with_revision(compute_candidate(&scratch, &cmds, colors, tool, joined.as_deref(), fallback.as_deref()), revision);
+    let (revision, certify) = (work.revision, work.certify);
+    let outcome = with_revision(compute_candidate(&scratch, &cmds, colors, tool, &work), revision);
     if outcome.unretried && !certify {
         pv.certify_retry = Some(key);
     } else {
@@ -1744,14 +1756,11 @@ fn with_revision(mut outcome: WorkerResult, revision: u64) -> WorkerResult {
     outcome
 }
 
-fn compute_candidate(
-    scratch: &Session,
-    cmds: &[(String, Value)],
-    colors: Colors,
-    tool: bool,
-    joined: Option<&[String]>,
-    fallback: Option<&[(String, Value)]>,
-) -> WorkerResult {
+fn compute_candidate(scratch: &Session, cmds: &[(String, Value)], colors: Colors, tool: bool, work: &PreviewWork) -> WorkerResult {
+    let (joined, fallback) = (work.joined.as_deref(), work.fallback.as_deref());
+    if let Some(corner) = &work.line_corner {
+        return compute_visible(scratch, cmds, colors, Some(corner));
+    }
     let result = if tool {
         compute_tool_outcome(scratch, cmds, colors)
     } else if let Some(lit) = joined {
@@ -1810,6 +1819,26 @@ fn offers_trim_pieces(command: &str, params: &Value) -> bool {
     split.is_some_and(|p| p.get("trim_planes").is_some() && p.get("trim_piece").is_none())
 }
 
+fn compute_visible(s: &Session, cmds: &[(String, Value)], colors: Colors, corner: Option<&crate::sketch_line_arc::LineCorner>) -> WorkerResult {
+    let preview = match s.preview_visible_world(cmds) {
+        Ok(preview) => preview,
+        Err(error) => return WorkerResult::err(error),
+    };
+    if let Some(corner) = corner
+        && let Err(error) = corner.check(&preview)
+    {
+        return WorkerResult::settled(Err(error));
+    }
+    WorkerResult::settled(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut built = build(&preview.before, &preview.after, colors);
+            built.bounds = state_bounds(&preview.after);
+            built
+        }))
+        .map_err(|_| "the preview failed".to_string()),
+    )
+}
+
 /// Evaluate the commands on the scratch session and build the preview scene.
 /// Features that add or remove a tool body (extrude, revolve, primitives with join, cut or
 /// intersect) show the tool itself: tinted for join, see-through red for cut. Other features
@@ -1843,18 +1872,7 @@ fn compute_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Wor
             Some("construct.plane.along_path" | "solid.transform_face")
         ) || places_components(command, params)
     }) {
-        let preview = match s.preview_visible_world(cmds) {
-            Ok(preview) => preview,
-            Err(error) => return WorkerResult::err(error),
-        };
-        return WorkerResult::settled(
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut built = build(&preview.before, &preview.after, colors);
-                built.bounds = state_bounds(&preview.after);
-                built
-            }))
-            .map_err(|_| "the preview failed".to_string()),
-        );
+        return compute_visible(s, cmds, colors, None);
     }
     // Joints and drives move occurrences: shown on the placed model. A Mirror of bodies in a
     // design with components placed away from their frames is shown here too, and still says
@@ -3278,6 +3296,9 @@ pub fn paint_sketches(app: &SolveApp, painter: &egui::Painter, proj: &crate::vie
         _ => None,
     };
     let mut budget = solidcraft_engine::render::SamplingBudget::new(32_768, 65_536);
+    if let Some(corner) = app.dialog.as_ref().and_then(|d| d.line_corner.as_ref()) {
+        corner.paint_trim(app, painter, proj);
+    }
     let curves: usize = app.preview.sketches.iter().map(|preview| paint_sketch(preview, painter, proj, &mut budget, place)).sum();
     crate::scenario::publish_count("sketch_preview_curves", curves as f64);
 }
