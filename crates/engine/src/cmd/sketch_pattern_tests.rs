@@ -1171,6 +1171,47 @@ fn a_pattern_length_that_defines_a_parameter_does_so_once_in_an_inch_design() {
     assert!(close(gap(&s), 6.35));
 }
 
+/// #44117: `gap = 0.25 in` typed again names the `gap` that is there, also one an older version saved
+/// with the unit in for the same length. A text that is another length in the two units is refused.
+#[test]
+fn a_definition_typed_again_reuses_a_parameter_of_the_same_length_in_another_unit() {
+    let again = |saved: &str, typed: &str, key: &str| {
+        let mut s = Session::default();
+        run(&mut s, "document.units", json!({"units":"in"}));
+        run(&mut s, "parameters.add", json!({"name":"w","expression":"2 mm"}));
+        run(&mut s, "parameters.add", json!({"name":"gap","expression":saved,"unit":"in"}));
+        run(&mut s, "sketch.create", json!({"plane":"XY"}));
+        run(&mut s, "sketch.circle.center", json!({"id":"seed","center":[0,0],"radius":1}));
+        let mut p = json!({"entities":["seed"],"count":2});
+        match key {
+            "extent1" => (p["distance1"], p[key]) = (json!("count_extent"), json!(typed)),
+            "spacing_list1" => (p["distance1"], p[key]) = (json!("count_list"), json!([typed])),
+            _ => p[key] = json!(typed),
+        }
+        let out = s.execute("sketch.pattern.rectangular", &p).map_err(|e| e.to_string());
+        (s, out)
+    };
+    for key in ["spacing", "extent1", "spacing_list1"] {
+        for (text, mm) in [("0.25 in", 6.35), ("w + 1 mm", 3.0), ("2 * w", 4.0)] {
+            let (mut s, out) = again(text, &format!("gap = {text}"), key);
+            let out = out.unwrap_or_else(|e| panic!("{key} {text}: {e}"));
+            assert!(out.get("defined").is_none(), "{key} {text}: nothing new is defined: {out}");
+            let gap = s.doc.param("gap").unwrap();
+            assert_eq!((gap.expr.as_str(), gap.unit.as_str()), (text, "in"), "{key}: the parameter stays as it was");
+            assert_centres(&sketch(&s), &[[mm, 0.0]]);
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "parameters.change", json!({"name":"gap","expression":"0.5 in"}));
+            assert_centres(&s.world_state().unwrap().sketch(1).unwrap().sketch, &[[12.7, 0.0]]);
+        }
+        for (saved, typed) in [("5", "gap = 5"), ("w + 1", "gap = w + 1"), ("0.25 in", "gap = 0.5 in")] {
+            let (s, out) = again(saved, typed, key);
+            let e = out.unwrap_err();
+            assert!(e.contains("already a parameter `gap`"), "{key} {saved}: {e}");
+            assert!(sketch(&s).patterns.is_empty(), "{key} {saved}");
+        }
+    }
+}
+
 /// A fixed circle of radius 2 round (0, `y`) patterned 4 times along x, `spacing` apart, and a
 /// construction line from its centre to the first copy's; the pattern's spacing dimension.
 fn row_of_circles(s: &mut Session, y: f64, spacing: f64) -> String {

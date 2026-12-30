@@ -102,9 +102,21 @@ fn with_unit(rhs: &str, units: &str) -> String {
 impl Document {
     /// `name = expression` typed again exactly as an existing user parameter was defined (each
     /// of several holes made one at a time, or one command per hole, given `ScrewDepth = 5`):
-    /// the same value in the same unit, so it uses that parameter instead of being refused.
+    /// the same value in the same unit, or the same length in another, so it uses that parameter
+    /// instead of being refused.
     fn defines_again(&self, d: &Pending) -> bool {
-        self.param(&d.name).is_some_and(|p| !p.model && p.expr.trim() == d.expression.trim() && d.unit.as_ref().is_none_or(|u| *u == p.unit))
+        self.param(&d.name).is_some_and(|p| {
+            !p.model && p.expr.trim() == d.expression.trim() && d.unit.as_ref().is_none_or(|u| *u == p.unit || self.same_length(&p.expr, &p.unit, u))
+        })
+    }
+
+    /// Whether `e` is the same length in a parameter of unit `a` as in one of unit `b`: every number in
+    /// it that is a length has a unit of its own (`0.25 in`; not `5`).
+    fn same_length(&self, e: &str, a: &str, b: &str) -> bool {
+        let length = |unit: &str| expr::unit_info(unit).is_some_and(|(kind, _)| kind == Kind::Length);
+        let values = self.param_values().0;
+        let look = |name: &str| values.get(name).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{name}`")));
+        length(a) && length(b) && expr::eval_with_units_given(e, &look).is_some_and(|v| v.kind() == Some(Kind::Length))
     }
 
     /// Store every value typed as `name = expression`: the user parameter `name` with that
