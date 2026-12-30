@@ -9338,6 +9338,8 @@ pub enum DesignPart {
     Browser,
     /// [`Document::drawings`].
     Drawings,
+    /// The notes and annotations on the model, and [`Document::next_id`], which a new one takes its id from.
+    Callouts,
 }
 
 /// Every field, by [`Document::same_apart_from`] with nothing left out.
@@ -10544,8 +10546,8 @@ impl Document {
         (leave(DesignPart::Drawings) || same_drawings())
             && (leave(DesignPart::Render) || std::sync::Arc::ptr_eq(render, &other.render) || *render == other.render)
             && (leave(DesignPart::Appearances) || (*appearances == other.appearances && *identification == other.identification))
-            && (leave(DesignPart::Browser)
-                || (*browser_groups == other.browser_groups && *browser_order == other.browser_order && *next_id == other.next_id))
+            && (leave(DesignPart::Browser) || (*browser_groups == other.browser_groups && *browser_order == other.browser_order))
+            && (leave(DesignPart::Browser) || leave(DesignPart::Callouts) || *next_id == other.next_id)
             && *visibility == other.visibility
             && *hidden_sketch_copies == other.hidden_sketch_copies
             && *view_frame == other.view_frame
@@ -10554,8 +10556,7 @@ impl Document {
             && *named_selections == other.named_selections
             && *saved_sections == other.saved_sections
             && *plane_extents == other.plane_extents
-            && *notes == other.notes
-            && *annotations == other.annotations
+            && (leave(DesignPart::Callouts) || (*notes == other.notes && *annotations == other.annotations))
             && *welds == other.welds
             && *weld_standard == other.weld_standard
             && *weld_bodies == other.weld_bodies
@@ -10677,6 +10678,24 @@ impl Document {
             return false;
         }
         self.same_apart_from(previous, &[DesignPart::Appearances])
+    }
+
+    /// Only what is written on the model changed (a note, an annotation plane, a frame or a datum
+    /// added, edited, hidden or removed): evaluation never reads it, so the model and its placed
+    /// world stay valid. The sketches of the annotation planes are not among it: a plane whose
+    /// sketch changed, or one added or removed with a sketch, answers no. The same whole-Document
+    /// proof as [`Document::differs_only_in_render`].
+    pub fn differs_only_in_callouts(&self, previous: &Document) -> bool {
+        if self.notes == previous.notes && self.annotations == previous.annotations {
+            return false;
+        }
+        let same_sketch = |a: &Document, b: &Document| {
+            a.annotations.planes.iter().all(|p| match b.annotations.plane(p.id) {
+                Some(other) => p.sketch == other.sketch,
+                None => p.sketch == solidcraft_sketch::Sketch::new(),
+            })
+        };
+        same_sketch(self, previous) && same_sketch(previous, self) && self.same_apart_from(previous, &[DesignPart::Callouts])
     }
 
     /// Only sketches' own colours (#18115) changed: evaluation leaves them out of the sketch's

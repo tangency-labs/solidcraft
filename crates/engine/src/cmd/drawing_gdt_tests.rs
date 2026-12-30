@@ -6171,3 +6171,46 @@ fn drawn_pmi_reports_conflicting_text_on_a_complex_occurrence() {
     assert_eq!(literal["record"], 202);
     assert_eq!(literal["text"], "10");
 }
+
+/// An edit of only what is written on the model evaluates nothing and leaves the placed world as it is, and
+/// a view can tell it from an edit of the design by `only_callouts_changed_since` (#36651).
+#[test]
+fn an_edit_of_what_is_written_on_the_model_keeps_the_model_and_says_so() {
+    use std::sync::Arc;
+    let mut s = model_fixture();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"plane": "XZ"}, "name": "Front"}))["plane"].as_u64().unwrap();
+    let start = Arc::downgrade(&s.doc);
+    let world = s.world_state().unwrap();
+    let (evaluations, recomputed) = (s.evaluations, s.model.recomputed);
+    let edits = [
+        ("annotation.datum.add", json!({"plane": plane, "controls": {"face": [40, 20, 0]}, "at": [0, -10]})),
+        (
+            "annotation.frame.add",
+            json!({"plane": plane, "controls": {"face": [46, 20, 15]}, "at": [50, 20], "characteristic": "surface_profile", "tolerance_mm": 0.1,
+                   "datums": [{"letters": "A"}]}),
+        ),
+        ("annotation.plane.edit", json!({"plane": plane, "set": {"hidden": true}})),
+        ("edit.undo", json!({})),
+        ("edit.redo", json!({})),
+        ("note.add", json!({"anchor": [0, 0, 30], "text": "Deburr"})),
+    ];
+    for (command, params) in edits {
+        run(&mut s, command, params);
+        assert!(s.only_callouts_changed_since(&start), "{command}");
+        assert_eq!((s.evaluations, s.model.recomputed), (evaluations, recomputed), "{command} evaluated the design");
+        assert!(Arc::ptr_eq(&s.world_state().unwrap(), &world), "{command} placed the bodies again");
+    }
+    // Another design is not one of these edits away, and neither is this one once its shape or a colour changed.
+    assert!(!s.only_callouts_changed_since(&Arc::downgrade(&model_fixture().doc)));
+    let before = Arc::downgrade(&s.doc);
+    run(&mut s, "appearance.assign", json!({"bodies": ["Box"], "color": "#20a080"}));
+    assert!(!s.only_callouts_changed_since(&before) && !s.only_callouts_changed_since(&start), "a colour is drawn");
+    let before = Arc::downgrade(&s.doc);
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 60, 0]}));
+    assert!(!s.only_callouts_changed_since(&before), "a new body");
+    // Nor when a dimension on the plane changed: its sketch is projected from the model.
+    let before = s.doc.clone();
+    let mut after = (*before).clone();
+    after.annotations.planes[0].sketch.add_point(Vec2::new(1.0, 2.0), None).unwrap();
+    assert!(!after.differs_only_in_callouts(&before));
+}
