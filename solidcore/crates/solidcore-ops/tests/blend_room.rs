@@ -329,6 +329,142 @@ fn a_round_whose_end_rail_stops_short_of_its_face_cuts_the_rising_round() {
     }
 }
 
+/// tangency-labs/solidcraft#44195's kind of part, in sizes of its own: a floor (x -12 to 38,
+/// y -25 to 25, z -6 to 0) and a wall on it (x -12 to 0, to z = 18), their foot rounded 3, so
+/// the flat floor runs on smoothly into the foot's round at x = 3; and a block against the wall
+/// (x to 5, y 0 to 14, z 0 to 12) whose side y = 0 leans `degrees` in about its foot. With
+/// `far_side` it is the side y = 14 that leans: the part's mirror image in y = 7.
+fn block_against_a_wall_with_a_round_foot(degrees: f64, far_side: bool) -> Body {
+    let floor = make_box([-12.0, -25.0, -6.0], [50.0, 50.0, 6.0]).unwrap();
+    let wall = make_box([-12.0, -25.0, 0.0], [12.0, 50.0, 18.0]).unwrap();
+    let b = boolean::boolean(floor, wall, BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let foot = edge_at(&b, [0.0, 1.0, 0.0]);
+    blend(&b, Blend::Round, &[foot], &[3.0], &[], Corners::Filled).unwrap();
+    let block = make_box([-6.0, 0.0, 0.0], [11.0, 14.0, 12.0]).unwrap();
+    let b = boolean::boolean(b, block, BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    if degrees != 0.0 {
+        let order = b.own_order();
+        let on_side = [4.0, if far_side { 14.0 } else { 0.0 }, 6.0];
+        let side = (0..order.faces.len())
+            .find(|&i| {
+                b.face_distances(&order, i, &[on_side]).unwrap()[0].is_some_and(|d| d < 1e-8)
+            })
+            .unwrap();
+        let up = [0.0, 0.0, 1.0];
+        let lean = degrees.to_radians();
+        offset::draft(&b, &order, &[side], [0.0; 3], up, up, lean).unwrap();
+    }
+    b
+}
+
+/// The volume of [`block_against_a_wall_with_a_round_foot`] with the leaning side's free edge
+/// rounded `r`, by an integral over x that needs no kernel. The floor, the wall and the foot's
+/// round (3^2 (1 - pi/4) of section) are 50 long. The block stands from the foot round's height
+/// h = 3 - sqrt(9 - (3 - x)^2) (0 past x = 3) to z = 12, and at (x, z) it is
+/// 14 - z tan(lean) - g / cos(lean) deep, g = r - sqrt(r^2 - (x - 5 + r)^2) the round's depth
+/// square to the side, past x = 5 - r. The integral over z is taken in closed form. Each
+/// span of x between the places where a formula changes is run over by
+/// x = lo + (hi - lo) s^2 (3 - 2 s), in which the square roots at its ends are smooth, so the
+/// midpoint sum is exact to far below what is asked.
+fn rounded_block_against_a_wall(degrees: f64, r: f64) -> f64 {
+    let lean = degrees.to_radians();
+    let (tan, cos) = (det::tan(lean), det::cos(lean));
+    let area = |x: f64| {
+        let t = (3.0 - x).max(0.0);
+        let h = 3.0 - (9.0 - t * t).max(0.0).sqrt();
+        let u = (x - 5.0 + r).max(0.0);
+        let g = r - (r * r - u * u).max(0.0).sqrt();
+        (14.0 - g / cos) * (12.0 - h) - tan * (144.0 - h * h) / 2.0
+    };
+    let (near, far) = ((5.0 - r).min(3.0), (5.0 - r).max(3.0));
+    let n = 20_000;
+    let block: f64 = [(0.0, near), (near, far), (far, 5.0)]
+        .into_iter()
+        .map(|(lo, hi)| {
+            (0..n)
+                .map(|i| {
+                    let s = (f64::from(i) + 0.5) / f64::from(n);
+                    let x = lo + (hi - lo) * s * s * (3.0 - 2.0 * s);
+                    area(x) * 6.0 * s * (1.0 - s) * (hi - lo) / f64::from(n)
+                })
+                .sum::<f64>()
+        })
+        .sum();
+    let foot = 9.0 * (1.0 - std::f64::consts::FRAC_PI_4);
+    50.0 * (50.0 * 6.0 + 12.0 * 18.0 + foot) + block
+}
+
+/// Rounds the leaning side's free edge of [`block_against_a_wall_with_a_round_foot`] and holds
+/// the body to 15 faces and to [`rounded_block_against_a_wall`].
+fn assert_the_round_ends_on_the_floor_and_the_foot(degrees: f64, r: f64, far_side: bool) {
+    let at = format!("lean {degrees} r {r} far side {far_side}");
+    let b = block_against_a_wall_with_a_round_foot(degrees, far_side);
+    let in_from_side = 6.0 * det::tan(degrees.to_radians());
+    let y = if far_side {
+        14.0 - in_from_side
+    } else {
+        in_from_side
+    };
+    let edge = edge_at(&b, [5.0, y, 6.0]);
+    blend(&b, Blend::Round, &[edge], &[r], &[], Corners::Filled)
+        .unwrap_or_else(|e| panic!("{at}: {e:?}"));
+    assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{at}");
+    assert_eq!(b.solid_count().unwrap(), 1, "{at}");
+    assert_eq!(b.counts().unwrap()[0], 15, "{at}: faces");
+    let got = b.volume(1e-9).unwrap();
+    let want = rounded_block_against_a_wall(degrees, r);
+    // the strip an end on the floor alone left standing is only 0.001 at r = 3
+    assert!((got - want).abs() < 1e-4, "{at}: {got} against {want}");
+}
+
+/// tangency-labs/solidcraft#44195: the round of an upright edge that reaches past the flat floor
+/// (r over 2) ends partly on the floor and partly on the foot's round the floor runs on into.
+/// With the side upright it was refused; with it leaning it could be built on the floor's plane
+/// alone, a strip of the side left standing as a 16th face. Rounds of 1 and 2 end on the flat.
+#[test]
+fn a_round_past_the_flat_floor_ends_on_the_floor_and_on_the_foot_s_round() {
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    for (degrees, r, volume) in [
+        (0.0, 1.0, 26_706.955_8),
+        (0.0, 2.0, 26_699.230_1),
+        (0.0, 3.0, 26_686.354_9),
+        (0.0, 4.0, 26_668.350_9),
+        (3.0, 1.0, 26_688.153_3),
+        (3.0, 2.0, 26_680.417_0),
+        (3.0, 3.0, 26_667.524_2),
+        (3.0, 4.0, 26_649.495_4),
+        (-3.0, 1.0, 26_725.751_2),
+        (-3.0, 2.0, 26_718.014_9),
+        (-3.0, 3.0, 26_705.122_1),
+        (-3.0, 4.0, 26_687.093_3),
+        (8.0, 1.0, 26_656.517_7),
+        (8.0, 2.0, 26_648.716_1),
+        (8.0, 3.0, 26_635.714_4),
+        (8.0, 4.0, 26_617.533_4),
+    ] {
+        let integral = rounded_block_against_a_wall(degrees, r);
+        assert!(
+            (integral - volume).abs() < 1e-3,
+            "lean {degrees} r {r}: the integral is {integral}, not {volume}"
+        );
+        assert_the_round_ends_on_the_floor_and_the_foot(degrees, r, false);
+    }
+}
+
+/// The same with the part mirrored, so the contact line that passes the flat floor is the
+/// corner's other one.
+#[test]
+fn a_round_past_the_flat_floor_on_the_block_s_other_side_ends_on_both_faces_too() {
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    for (degrees, r) in [(0.0, 3.0), (3.0, 3.0), (-3.0, 4.0), (8.0, 4.0)] {
+        assert_the_round_ends_on_the_floor_and_the_foot(degrees, r, true);
+    }
+}
+
 /// #18506's design, the body as the app hands it to the kernel (`tests/data`): a body revolved
 /// about z from an arc through (0, 0), (t, 12.5) and (0, 25) in xz (t = 13.312991699359163),
 /// so its circle is centred at (m, 12.5) with m = (t^2 - 12.5^2) / (2 t) and radius R = t - m,

@@ -94,8 +94,8 @@ fn round_faces(target: &Brep, solver: &SolverObject) -> Result<Option<([FaceId; 
         crate::blend::fillet_solver::p1::FilletSurfaceGenerator::fillet_surface_generator_type,
     ) == Some(FilletSurfaceGeneratorType::Circular);
     let one_radius = cr.fillet_radius(0)?.to_bits() == cr.fillet_radius(1)?.to_bits();
-    let rolled = fs.rolled_faces.iter().any(Option::is_some)
-        || fs.rolled_edges.iter().any(Option::is_some);
+    let rolled =
+        fs.rolled_faces.iter().any(Option::is_some) || fs.rolled_edges.iter().any(Option::is_some);
     if !circular || !one_radius || rolled || fs.chamfer.is_some() {
         return Ok(None);
     }
