@@ -16335,3 +16335,54 @@ fn members_renamed_in_their_feature_keep_their_own_material() {
     run(&mut s, "timeline.redefine", json!({"feature": fid, "command": "frame.member", "params": p}));
     assert_eq!(materials(&s), want(&[("Beam", "Steel"), ("Beam (2)", "Brass"), ("Post", "Aluminum"), ("Post (2)", "Default")]));
 }
+
+/// #43075: a line taken out of the frame gives its member's name to another line's member. That one keeps its
+/// own material, colour, visibility and selection, and the step that moves it, not what the gone member had.
+#[test]
+fn a_member_given_the_name_of_one_taken_out_stays_what_it_is() {
+    for gone_is_set in [true, false] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Frame"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [400, 0]], "ids": ["a"]}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 200], [600, 200]], "ids": ["b"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let params = |more: Value| {
+            let mut p = json!({"sketch": "Frame", "profile": tube(), "corner": "none"});
+            p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            p
+        };
+        let fid = run(&mut s, "frame.member", params(json!({"names": {"a": "A", "b": "B"}})))["feature"].clone();
+        // What is set is set on one of the two: on the member taken out, or on the one that stays.
+        let set = if gone_is_set { "A" } else { "B" };
+        run(&mut s, "material.assign", json!({"bodies": [set], "material": "Steel"}));
+        run(&mut s, "appearance.assign", json!({"bodies": [set], "color": "#d01c1c"}));
+        run(&mut s, "browser.visibility", json!({"items": [set], "visible": false}));
+        run(&mut s, "browser.opacity", json!({"bodies": [set], "percent": 40}));
+        run(&mut s, "solid.move", json!({"bodies": ["B"], "translate": [0, 0, 50]}));
+        run(&mut s, "select.set", json!({"items": [{"type": "body", "name": set}]}));
+        let look = s.doc.appearances.bodies.get(set).cloned();
+        let undo = s.undo.len();
+        let edit = json!({"feature": fid, "command": "frame.member", "params": params(json!({"lines": ["b"], "names": {"b": "A"}}))});
+        let reply = run(&mut s, "timeline.redefine", edit);
+        assert!(reply.get("note").is_none(), "{reply}");
+        let check = |s: &Session| {
+            let state = s.model.state();
+            let [body] = state.bodies.as_slice() else { panic!("one member") };
+            let low = body.body.exact_bounds().unwrap().min;
+            assert_eq!(body.name, "A");
+            assert!(near3([low.x, low.y, low.z], [0.0, 180.0, 30.0]), "{low:?}");
+            assert_eq!(s.doc.body_material("A"), if gone_is_set { "Default" } else { "Steel" });
+            assert_eq!(s.doc.appearances.bodies.get("A"), look.as_ref().filter(|_| !gone_is_set));
+        };
+        check(&s);
+        assert_eq!(s.visibility.hidden_bodies.iter().any(|n| n == "A"), !gone_is_set);
+        assert_eq!(s.visibility.opacity.bodies().contains_key("A"), !gone_is_set);
+        assert_eq!(s.selection.iter().filter_map(crate::Sel::body_name).collect::<Vec<_>>(), if gone_is_set { vec![] } else { vec!["A"] });
+        check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()));
+        assert_eq!(s.undo.len(), undo + 1, "one undo step");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!((s.doc.body_material(set).as_str(), s.doc.appearances.bodies.get(set)), ("Steel", look.as_ref()));
+        assert_eq!(s.model.state().bodies.len(), 2);
+        assert_eq!(s.visibility.hidden_bodies, [set]);
+    }
+}

@@ -1,1 +1,0 @@
-blend: a chamfer beside an arched top that runs on into a rounded end keeps its size, where it came out up to 12 % too large (#41158)

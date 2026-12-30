@@ -393,23 +393,10 @@ pub fn label_lines(painter: &egui::Painter, label: &str, width: f32) -> Vec<Stri
     let normalized = label.split_whitespace().collect::<Vec<_>>().join(" ");
     let label = normalized.as_str();
     if solidcraft_ui_text::bidi::has_rtl(label) {
-        // Display-order right-to-left text reads from its end: the first line takes the words
-        // at the end of the string, the second line the words before them.
-        let breaks = label.char_indices().filter(|(_, c)| c.is_whitespace() || *c == '/').map(|(at, c)| at + c.len_utf8());
-        let mut start = label.len();
-        for cut in std::iter::once(0).chain(breaks).collect::<Vec<_>>().into_iter().rev() {
-            if cut >= start {
-                continue;
-            }
-            if start < label.len() && measure(label.get(cut..).unwrap_or_default().trim()) > width {
-                break;
-            }
-            start = cut;
-        }
-        let (rest, first) = label.split_at(start);
-        let mut lines = vec![first.trim().to_owned()];
-        if !rest.trim().is_empty() {
-            lines.push(rest.trim().to_owned());
+        let (first, rest) = solidcraft_ui_text::bidi::first_line(label, |line| measure(line) <= width);
+        let mut lines = vec![first.to_owned()];
+        if !rest.is_empty() {
+            lines.push(rest.to_owned());
         }
         return lines;
     }
