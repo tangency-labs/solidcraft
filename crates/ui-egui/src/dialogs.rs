@@ -1207,9 +1207,9 @@ pub struct Dialog {
     /// (#26900). UI state only, never saved or sent.
     pub(crate) path_plane_grip: Option<egui::Rect>,
     pub(crate) path_plane_box: Option<egui::Pos2>,
-    /// The parameter whose value a blend's handle set last (#41264): its fields then read
-    /// `name = value`, which OK and the preview run as a change of that parameter.
-    pub(crate) pulled_parameter: Option<String>,
+    /// The parameters whose values a blend's handles set (#41264): their fields then read
+    /// `name = value`, which OK and the preview run as changes of those parameters.
+    pub(crate) pulled_parameters: std::collections::BTreeSet<String>,
     /// Which opening of a dialog this is, new each time one opens: where it and its value box
     /// were dragged belongs to this opening only, so the next opens docked even on the very
     /// next frame (#22388).
@@ -1363,8 +1363,8 @@ fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCom
     {
         // One command for each To point (#36933), one Undo for all the copies.
         prepared.coalesce_undo("Move/Copy Sketch Entities");
-    } else if crate::canvas::blend_handles::parameter_change(app, d).is_some() {
-        // The parameter a blend's handle pulled, and the blend (#41264).
+    } else if crate::canvas::blend_handles::parameter_changes(app, d).is_some() {
+        // The parameters a blend's handles pulled, and the blend (#41264).
         prepared.coalesce_undo(d.command().and_then(solidcraft_engine::find_command).map_or("Edit", |spec| spec.label));
     }
     let revision = app.session.revision;
@@ -1704,7 +1704,7 @@ impl Dialog {
             loft_shape: Default::default(),
             path_plane_grip: None,
             path_plane_box: None,
-            pulled_parameter: None,
+            pulled_parameters: Default::default(),
             opened: next_opened(),
         }
     }
@@ -11942,11 +11942,10 @@ pub fn apply_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>
 }
 
 fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(String, Value)>, String> {
-    // A blend's handle pulled a parameter: its new value goes first, and the blend keeps the
-    // parameter's name (#41264).
-    if let Some((named, change)) = crate::canvas::blend_handles::parameter_change(app, d) {
-        let mut commands = commands_for_apply(app, &named, preview)?;
-        commands.insert(0, change);
+    // A blend's handles pulled parameters: their new values go first, and the blend keeps the
+    // parameters' names (#41264).
+    if let Some((named, mut commands)) = crate::canvas::blend_handles::parameter_changes(app, d) {
+        commands.extend(commands_for_apply(app, &named, preview)?);
         return Ok(commands);
     }
     if let Some(matches) = &d.align_matches {

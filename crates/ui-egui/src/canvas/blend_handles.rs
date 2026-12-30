@@ -13,6 +13,7 @@
 //! reads `name = value`, and OK and the preview set the parameter first ([`parameter_change`]). A
 //! formula is never replaced by a pull: its field has no handle, only its value.
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Weak};
 
 use cad_geom::blend_handle::{AngleFrame, BlendLine, angle_frame, behind, halfway, slide_range, stands_apart, towards};
@@ -21,7 +22,7 @@ use egui::{Id, Pos2, Stroke, vec2};
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::expr::{Kind as ValueKind, definition, is_literal};
-use solidcraft_engine::doc::{Document, ModelState, SurfaceFilletType};
+use solidcraft_engine::doc::{Document, IDENTITY, Mat, ModelBody, ModelState, ParamUser, SurfaceFilletType, apply_point, mat_inverse};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_theme::Tokens;
 
@@ -209,8 +210,9 @@ enum Rule {
 
 impl Rule {
     /// How a pull writes the field that reads `text`; `None` for one it must leave alone, a formula
-    /// or the name of a parameter that is itself worked out from others.
-    fn of(doc: &Document, text: &str, kind: ValueKind, pulled: Option<&str>) -> Option<Rule> {
+    /// or the name of a parameter that is itself worked out from others. `pulled` are the parameters
+    /// the window's handles have set.
+    fn of(doc: &Document, text: &str, kind: ValueKind, pulled: &BTreeSet<String>) -> Option<Rule> {
         let text = text.trim();
         if is_literal(text) {
             return Some(Rule::Number);
@@ -221,9 +223,9 @@ impl Rule {
         };
         let param = doc.param(name);
         let own = match (param, value) {
-            // A parameter this field makes, or one the handle pulled before.
+            // A parameter this field makes, or one a handle pulled before.
             (None, Some(value)) => value,
-            (Some(_), Some(value)) if pulled == Some(name) => value,
+            (Some(_), Some(value)) if pulled.contains(name) => value,
             (Some(param), None) if !param.model => param.expr.trim(),
             _ => return None,
         };
@@ -251,7 +253,7 @@ impl Rule {
         let number = value.split_once(' ').map_or(value.as_str(), |(number, _)| number);
         let text = format!("{name} = {}", if *bare { number } else { &value });
         if doc.param(name).is_some() {
-            d.pulled_parameter = Some(name.clone());
+            d.pulled_parameters.insert(name.clone());
         }
         for other in fields(d) {
             if other == field || self::text(d, other).is_some_and(|text| named(&text) == Some(name)) {
@@ -277,26 +279,36 @@ fn value(doc: &Document, text: &str, kind: ValueKind) -> Option<f64> {
     crate::length_input::eval(doc, own, kind).ok().filter(|v| v.is_finite())
 }
 
-/// A pull that set a parameter, as commands: the dialog with the parameter's name in its fields, and
-/// the command that gives the parameter its value, to run first.
-pub(crate) fn parameter_change(app: &SolveApp, d: &Dialog) -> Option<(Dialog, (String, Value))> {
-    let name = d.pulled_parameter.as_deref()?;
-    let param = app.session.doc.param(name).filter(|param| !param.model)?;
-    let mut change: Option<String> = None;
-    let mut plain = d.clone();
-    plain.pulled_parameter = None;
+/// The pulls that set parameters, as commands: the dialog with the parameters' names in its fields,
+/// and the commands that give each its value, to run first. `None` where no field sets one, and
+/// where two fields give one parameter different values, which the blend's own command refuses with
+/// the reason.
+pub(crate) fn parameter_changes(app: &SolveApp, d: &Dialog) -> Option<(Dialog, Vec<(String, Value)>)> {
+    if d.pulled_parameters.is_empty() {
+        return None;
+    }
+    let mut values: Vec<(String, String)> = Vec::new();
+    let mut named = d.clone();
+    named.pulled_parameters.clear();
     for field in fields(d) {
         let text = text(d, field)?;
-        let Some((_, value)) = definition(&text).filter(|(named, value)| *named == name && !value.is_empty()) else { continue };
-        // Two values typed for one parameter: the command refuses them, with the reason.
-        if change.as_deref().is_some_and(|change| change != value) {
-            return None;
+        let Some((name, value)) = definition(&text).filter(|(name, value)| d.pulled_parameters.contains(*name) && !value.is_empty()) else {
+            continue;
+        };
+        match values.iter().find(|(set, _)| set == name) {
+            Some((_, set)) if set != value => return None,
+            Some(_) => {}
+            None => values.push((name.to_owned(), value.to_owned())),
         }
-        change = Some(value.to_owned());
-        set_text(&mut plain, field, name.to_owned());
+        set_text(&mut named, field, name.to_owned());
     }
-    let expression = crate::dim_view::window::in_unit(&change?, &param.unit);
-    Some((plain, ("parameters.change".into(), json!({"name": name, "expression": expression}))))
+    let change = |(name, value): (String, String)| {
+        let param = app.session.doc.param(&name).filter(|param| !param.model)?;
+        let expression = crate::dim_view::window::in_unit(&value, &param.unit);
+        Some(("parameters.change".to_owned(), json!({"name": name, "expression": expression})))
+    };
+    let changes = values.into_iter().map(change).collect::<Option<Vec<_>>>()?;
+    (!changes.is_empty()).then_some((named, changes))
 }
 
 /// Where a handle stands and how it is pulled.
@@ -415,7 +427,7 @@ fn set(app: &SolveApp, d: &Dialog) -> Option<Set> {
     let blend = blend(d)?;
     let st = crate::open_meshing::session_world(&app.session);
     if blend == Blend::Vertex {
-        return Some(Set { handles: vertex_handles(&st, d)?, line: None });
+        return Some(Set { handles: vertex_handles(app, &st, d)?, line: None });
     }
     let most = largest_fit(app);
     if let Blend::SurfaceFillet | Blend::SurfaceChamfer { .. } = blend {
@@ -465,10 +477,25 @@ fn across_handles(app: &SolveApp, d: &Dialog, base: Vec3, (first, second): (Vec3
     Some(handles)
 }
 
+/// Whether parameter `name` is read by anything the window's blend is made on, not by the blend
+/// alone or by what comes after it.
+fn moves_surfaces(app: &SolveApp, d: &Dialog, name: &str) -> bool {
+    let doc = &app.session.doc;
+    let place = |id: u64| doc.features.iter().position(|f| f.id == id);
+    let blend = d.editing.as_ref().and_then(|(id, _)| place(*id));
+    doc.param_readers(name).iter().any(|reader| match reader {
+        ParamUser::Feature { feature, .. } | ParamUser::Dimension { feature, .. } => {
+            blend.is_none_or(|blend| place(*feature).is_none_or(|at| at < blend))
+        }
+        _ => true,
+    })
+}
+
 /// A Surface Fillet's or Surface Chamfer's handles, at the middle of the seam its two surfaces are
 /// blended along. It is known once a preview built.
 fn surface_handles(app: &SolveApp, d: &Dialog, most: Option<f64>) -> Option<Vec<Handle>> {
-    let seam = app.preview.blended_seam()?;
+    // The handle pulled stays where it is until it is let go: the pull is measured from there.
+    let seam = app.preview.blended_seam(|name| !d.drag_undo.pulling() && moves_surfaces(app, d, name))?;
     let [first, second] = seam.into;
     match &d.kind {
         Kind::Surface(Surf::Fillet { ftype, .. }) => {
@@ -488,10 +515,46 @@ fn surface_handles(app: &SolveApp, d: &Dialog, most: Option<f64>) -> Option<Vec<
     }
 }
 
+struct KeptFrame {
+    world: Weak<ModelState>,
+    body: String,
+    frame: Mat,
+}
+
+thread_local! {
+    static FRAME: std::cell::RefCell<Option<KeptFrame>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Where the design places the body that `world` shows as `body`. It goes over every body, so the
+/// last is kept until the model or a placement changes.
+fn placed_at(app: &SolveApp, world: &Arc<ModelState>, body: &str) -> Option<Mat> {
+    if app.session.doc.occurrences.is_empty() {
+        return Some(IDENTITY);
+    }
+    let of = Arc::downgrade(world);
+    let kept = FRAME.with(|kept| kept.borrow().as_ref().filter(|k| k.body == body && Weak::ptr_eq(&k.world, &of)).map(|k| k.frame));
+    kept.or_else(|| {
+        let frame = crate::preview::world_frame(&app.session.placed_document(), &app.session.model.state(), body)?;
+        FRAME.with(|kept| *kept.borrow_mut() = Some(KeptFrame { world: of, body: body.to_owned(), frame }));
+        Some(frame)
+    })
+}
+
+/// The corner of `body`, one of `world`'s, nearest `point`, and the far ends of its three edges in the
+/// order the cut takes them: the cut is made in the body's own coordinates, which a placed component
+/// turns, so they are read there.
+fn corner_edges(app: &SolveApp, world: &Arc<ModelState>, body: &ModelBody, point: Vec3) -> Option<(Vec3, [Vec3; 3])> {
+    let frame = placed_at(app, world, &body.name)?;
+    let own = app.session.model.state();
+    let own = own.body(body.definition_name())?;
+    let (at, ends) = solidcraft_engine::doc::kernel::vertex_edges(&own.body, apply_point(&mat_inverse(&frame)?, point)).ok()?;
+    Some((apply_point(&frame, at), ends.map(|end| apply_point(&frame, end))))
+}
+
 /// A vertex chamfer's arrows, along the first picked corner's edges in the order the cut takes its
 /// distances ([`solidcraft_engine::doc::kernel::vertex_edges`]). A distance left empty has none:
 /// the first one's arrow moves it too. No arrow goes past the end of an edge its distance is on.
-fn vertex_handles(st: &ModelState, d: &Dialog) -> Option<Vec<Handle>> {
+fn vertex_handles(app: &SolveApp, st: &Arc<ModelState>, d: &Dialog) -> Option<Vec<Handle>> {
     let corners: Vec<(Vec3, [Vec3; 3])> = d
         .inputs
         .first()?
@@ -503,7 +566,7 @@ fn vertex_handles(st: &ModelState, d: &Dialog) -> Option<Vec<Handle>> {
             st.bodies
                 .iter()
                 .filter(|b| body.is_empty() || b.name == *body || b.definition_name() == body)
-                .filter_map(|b| solidcraft_engine::doc::kernel::vertex_edges(&b.body, *point).ok())
+                .filter_map(|b| corner_edges(app, st, b, *point))
                 .min_by(|(a, _), (b, _)| a.dist(*point).total_cmp(&b.dist(*point)))
         })
         .collect();
@@ -544,7 +607,10 @@ pub(super) fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
         return false;
     }
     let stop = stop_at_fit(app, ui.ctx(), d);
-    let Some(set) = set(app, d) else { return false };
+    let Some(set) = set(app, d) else {
+        settle_unseen(app, ui.ctx(), d);
+        return false;
+    };
     let doc = &app.session.doc;
     let mut obstacles = crate::place_gizmo::value_box_obstacles(app, d);
     let editing: Option<Field> = ui.ctx().data(|m| m.get_temp(editing_id(d.opened)));
@@ -561,7 +627,7 @@ pub(super) fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
             drawn.extend(place_of(proj, &handle.shape).map(|at| Drawn { field, label: handle.label, at }));
             continue;
         };
-        let rule = Rule::of(doc, &text, field.kind(), d.pulled_parameter.as_deref());
+        let rule = Rule::of(doc, &text, field.kind(), &d.pulled_parameters);
         let mut written = text.clone();
         let look = match editing {
             None => ArrowLook::Plain,
@@ -625,10 +691,21 @@ struct Fit {
     left: f64,
     built: Option<f64>,
     refused: Option<f64>,
+    /// The window the arrow was pulled in, whose preview answers. Another window that shows the
+    /// design draws the arrow too, but has a preview of its own.
+    window: egui::ViewportId,
 }
 
 /// The preview's setup, and the other sizes and the middle radii's places.
 type Around = (u64, Vec<Option<String>>, Vec<f64>);
+
+/// The sizes of a window's blend as its fields read, and the middle radii's places.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Sizes(Vec<Option<String>>, Vec<f64>);
+
+pub(crate) fn sizes(d: &Dialog) -> Sizes {
+    Sizes(fields(d).into_iter().map(|field| text(d, field)).collect(), mid_points(&d.extra).into_iter().map(|(place, _)| place).collect())
+}
 
 impl Fit {
     /// Note what the preview of `size` came to.
@@ -669,20 +746,33 @@ fn pulled_arrow(ctx: &egui::Context, d: &Dialog) -> Option<Field> {
 fn stop_at_fit(app: &SolveApp, ctx: &egui::Context, d: &mut Dialog) -> Option<(Field, f64)> {
     let doc = &app.session.doc;
     let id = fit_id(d.opened);
+    if d.drag_undo.rests() {
+        // Esc gave the pull's value back: nothing is left to look for.
+        ctx.data_mut(|m| m.remove::<Fit>(id));
+        return None;
+    }
     let held = pulled_arrow(ctx, d);
     let kept: Option<Fit> = ctx.data(|m| m.get_temp(id));
+    if held.is_none() && kept.as_ref().is_some_and(|kept| kept.window != ctx.viewport_id()) {
+        // The other window's preview answers, and this one's knows nothing of the pull.
+        return None;
+    }
     let kept = kept.filter(|kept| held.is_none_or(|field| field == kept.field) && around(app, d, kept.field).as_ref() == Some(&kept.around));
     let fit = kept.or_else(|| {
         let field = held?;
-        Some(Fit { field, around: around(app, d, field)?, left: f64::NAN, built: None, refused: None })
+        Some(Fit { field, around: around(app, d, field)?, left: f64::NAN, built: None, refused: None, window: ctx.viewport_id() })
     });
     let Some(mut fit) = fit else {
         ctx.data_mut(|m| m.remove::<Fit>(id));
         return None;
     };
+    fit.window = ctx.viewport_id();
     let read = text(d, fit.field)?;
     let now = value(doc, &read, ValueKind::Length)?;
-    let answer = app.preview.answer().map(|built| built.is_ok());
+    // A value pulled or typed since the preview looked (in another view, drawn before this one in the same
+    // frame) has no answer yet.
+    let asked = app.preview.asked_sizes() == Some(&sizes(d));
+    let answer = app.preview.answer().filter(|_| asked).map(|built| built.is_ok());
     if let Some(builds) = answer {
         fit.note(now, builds);
     }
@@ -693,7 +783,7 @@ fn stop_at_fit(app: &SolveApp, ctx: &egui::Context, d: &mut Dialog) -> Option<(F
         && stop.is_none_or(|(_, most)| most != now)
         && largest_fit(app).is_none()
         && let Some((built, refused)) = fit.built.zip(fit.refused)
-        && let Some(rule) = Rule::of(doc, &read, ValueKind::Length, d.pulled_parameter.as_deref())
+        && let Some(rule) = Rule::of(doc, &read, ValueKind::Length, &d.pulled_parameters)
     {
         let read_back = |d: &Dialog| text(d, fit.field).and_then(|text| value(doc, &text, ValueKind::Length));
         let next = stop.map_or(0.5 * (built + refused), |(_, most)| most);
@@ -751,6 +841,27 @@ fn stations_shown(ctx: &egui::Context, proj: &Proj, handles: &[Handle], editing:
     shown
 }
 
+/// A pull let go past the largest size that fits comes back to it ([`super::settle_dragged_blend`])
+/// also where the refusal took the arrow away ([`surface_handles`]).
+fn settle_unseen(app: &SolveApp, ctx: &egui::Context, d: &mut Dialog) {
+    let doc = &app.session.doc;
+    let Some(most) = largest_fit(app) else { return };
+    for field in fields(d).into_iter().filter(|field| *field != Field::Angle) {
+        let Some(before) = text(d, field) else { continue };
+        let Some(rule) = Rule::of(doc, &before, field.kind(), &d.pulled_parameters) else { continue };
+        let mut now = before.clone();
+        super::settle_dragged_blend(ctx, doc, left_by_drag(d, field), field.id(), d.drag_undo.rests(), Some(most), &mut now);
+        if now != before {
+            rule.write(doc, d, field, now);
+        }
+    }
+}
+
+/// Where the arrow of `field` notes the value a pull leaves ([`super::settle_dragged_blend`]).
+fn left_by_drag(d: &Dialog, field: Field) -> Id {
+    field.id().with(("left by drag", d.opened))
+}
+
 /// One arrow, its head at the value. Where its value goes beside.
 #[allow(clippy::too_many_arguments)]
 fn arrow(
@@ -788,9 +899,7 @@ fn arrow(
     let ink = [t.manipulator, t.accent];
     let grid = super::grid_draw_context(app, proj);
     let (tip, ..) = super::drag_arrow_to(doc, ui, painter, proj, line, id, half_height, grid, &[], app.preferences.length_decimals, text, ink)?;
-    if !d.drag_undo.rests() {
-        super::settle_dragged_blend(ui.ctx(), doc, id.with(("left by drag", d.opened)), id, max, text);
-    }
+    super::settle_dragged_blend(ui.ctx(), doc, left_by_drag(d, field), id, d.drag_undo.rests(), max, text);
     obstacles.push(super::arrow_grab(bs, tip));
     Some(tip)
 }

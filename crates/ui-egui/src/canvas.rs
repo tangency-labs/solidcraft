@@ -2029,7 +2029,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         }
     }
     if one_size {
-        settle_dragged_blend(ui.ctx(), &app.session.doc, left_by_drag, arrow_id, blend_cap, value);
+        settle_dragged_blend(ui.ctx(), &app.session.doc, left_by_drag, arrow_id, rests, blend_cap, value);
     }
     // Drag ownership also matters within a snap interval, where the text stays identical.
     let dragged1 = two_distances && crate::motion::primary_dragging(ui.ctx(), arrow_id);
@@ -3697,15 +3697,21 @@ fn blend_drag_cap(app: &SolveApp, d: &Dialog) -> Option<f64> {
 /// While the arrow `arrow` is dragged, notes the value it writes (under `left`). Afterwards, a
 /// value the drag left past `cap` comes back to `cap`: a fling off the window ends before the
 /// preview can name the largest size that fits, and the drag stops there once it does (#18722).
-/// A value typed since differs from the noted one and is not limited.
+/// A value typed since differs from the noted one and is not limited, and neither is the one Esc gave
+/// back: the arrow then `rests` until the button comes up, and what it noted goes (#41264).
 fn settle_dragged_blend(
     ctx: &egui::Context,
     doc: &solidcraft_engine::doc::Document,
     left: egui::Id,
     arrow: egui::Id,
+    rests: bool,
     cap: Option<f64>,
     value: &mut String,
 ) {
+    if rests {
+        ctx.data_mut(|d| d.remove::<String>(left));
+        return;
+    }
     if crate::motion::primary_dragging(ctx, arrow) {
         ctx.data_mut(|d| d.insert_temp(left, value.clone()));
         return;

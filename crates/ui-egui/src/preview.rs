@@ -186,8 +186,9 @@ pub struct Built {
     pub applied: Option<(f64, f64)>,
     /// The radius spline of each edge a fillet tapered (`fit: taper`), with a point on the edge.
     pub tapered: Vec<(Vec3, solidcraft_engine::kernel::Taper)>,
-    /// Where a previewed Surface Fillet or Surface Chamfer blends its surfaces, in the world.
-    pub blended_seam: Option<solidcraft_engine::doc::BlendedSeam>,
+    /// Where a previewed Surface Fillet or Surface Chamfer blends its surfaces, in the world, and the
+    /// parameters the preview changed before it.
+    pub blended_seam: Option<(solidcraft_engine::doc::BlendedSeam, SetParameters)>,
     /// The faces a previewed Delete Face deletes beyond its pick: `scene` marks them on the body
     /// as it was, and the dialog says so.
     pub grown: Option<solidcraft_engine::doc::GrownFaces>,
@@ -481,7 +482,11 @@ pub struct PreviewState {
     /// The radius splines the previewed fillet tapered its edges with.
     pub tapered: Vec<(Vec3, solidcraft_engine::kernel::Taper)>,
     /// The last [`Built::blended_seam`], with the setup it is of ([`PreviewState::blended_seam`]).
-    seam: Option<(u64, solidcraft_engine::doc::BlendedSeam)>,
+    seam: Option<(u64, solidcraft_engine::doc::BlendedSeam, SetParameters)>,
+    /// The parameters the inputs last polled change before their feature.
+    set_parameters: SetParameters,
+    /// The sizes of the open blend's window that the inputs last polled were made from.
+    asked_sizes: Option<crate::canvas::blend_handles::Sizes>,
     /// The faces the previewed Delete Face deletes beyond its pick (see [`Built::grown`]).
     pub grown: Option<solidcraft_engine::doc::GrownFaces>,
     /// Whether the previewed Mirror's copy meets its body (see [`Built::mirror_meets`]).
@@ -752,6 +757,8 @@ impl PreviewState {
         self.stream_now = None;
         self.fit = None;
         self.seam = None;
+        self.set_parameters.clear();
+        self.asked_sizes = None;
         self.inputs_since = None;
         self.certify_retry = None;
         self.plugin_inputs = None;
@@ -997,16 +1004,26 @@ impl PreviewState {
         if let (Some(setup), Some(fit)) = (setup, error.and_then(solidcraft_engine::kernel::named_blend_fit)) {
             self.fit = Some((setup, fit));
         }
-        if let (Some(setup), Ok(Some(seam))) = (setup, job.as_ref().map(|b| b.blended_seam)) {
-            self.seam = Some((setup, seam));
+        if let (Some(setup), Ok(Some((seam, set)))) = (setup, job.as_ref().map(|b| b.blended_seam.as_ref())) {
+            self.seam = Some((setup, *seam, set.clone()));
         }
     }
 
     /// Where the Surface Fillet or Surface Chamfer of the current inputs blends its surfaces, once a
     /// preview in their setup built. It does not depend on the sizes, so it stays while one that
-    /// does not fit is refused (#41264).
-    pub(crate) fn blended_seam(&self) -> Option<solidcraft_engine::doc::BlendedSeam> {
-        self.seam.filter(|(setup, _)| self.stream_now == Some(*setup)).map(|(_, seam)| seam)
+    /// does not fit is refused (#41264), but for a parameter that has another value now and that also
+    /// `moves` the surfaces: where they meet with it is then not known.
+    pub(crate) fn blended_seam(&self, moves: impl Fn(&str) -> bool) -> Option<solidcraft_engine::doc::BlendedSeam> {
+        let (_, seam, set) = self.seam.as_ref().filter(|(setup, ..)| self.stream_now == Some(*setup))?;
+        let differs = |name: &String| set.get(name) != self.set_parameters.get(name);
+        let refused = matches!(self.answer(), Some(Err(_)));
+        let moved = refused && set.keys().chain(self.set_parameters.keys()).any(|name| differs(name) && moves(name));
+        (!moved).then_some(*seam)
+    }
+
+    /// The sizes of the open blend's window that [`PreviewState::answer`] is about.
+    pub(crate) fn asked_sizes(&self) -> Option<&crate::canvas::blend_handles::Sizes> {
+        self.asked_sizes.as_ref()
     }
 
     /// The largest size that fits the blend of the current inputs, when a preview in their setup
@@ -1475,6 +1492,8 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
     pv.set_source(source, revision);
     pv.typing = !ctx.input(|i| i.pointer.any_down());
     pv.note_inputs(key, now);
+    pv.set_parameters = set_parameters(&cmds);
+    pv.asked_sizes = app.dialog.as_ref().map(crate::canvas::blend_handles::sizes);
     pv.poll(key, stream_key);
     // The Join is in: a tool still building for these inputs (the window's operation turned to
     // Join as the check came in) is not waited for, the joined body being ready to show.
@@ -1973,7 +1992,7 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
     // Read from the result, as a timeline edit's reply carries no warning.
     let past: Vec<&str> = features().filter_map(|id| p.model.result(id)?.hole_past_body_note()).collect();
     b.hole_past_body = (!past.is_empty()).then(|| past.join(" "));
-    b.blended_seam = blended_seam(&p, &shown);
+    b.blended_seam = blended_seam(&p, &shown).map(|seam| (seam, set_parameters(cmds)));
     b.tapered = features()
         .find_map(|id| Some((id, result(id)?.tapered(id)?)))
         .map(|(id, tapers)| {
@@ -2971,11 +2990,22 @@ pub(crate) fn world_frame(doc: &solidcraft_engine::doc::Document, st: &ModelStat
     doc.body_frames(st).into_iter().find(|(name, ..)| name == body).map(|(.., frame)| frame)
 }
 
+/// The parameters a preview's commands change, by name, with their new expressions.
+pub(crate) type SetParameters = std::collections::BTreeMap<String, String>;
+
+pub(crate) fn set_parameters(cmds: &[(String, Value)]) -> SetParameters {
+    let text = |params: &Value, key: &str| params.get(key).and_then(Value::as_str).map(str::to_owned);
+    cmds.iter()
+        .filter(|(command, _)| command == "parameters.change")
+        .filter_map(|(_, params)| Some((text(params, "name")?, text(params, "expression")?)))
+        .collect()
+}
+
 /// Where the Surface Fillet or Surface Chamfer that `p` previews blends its surfaces, in the world
 /// as `shown` places its component.
 pub(crate) fn blended_seam(p: &solidcraft_engine::Preview, shown: &solidcraft_engine::doc::Document) -> Option<solidcraft_engine::doc::BlendedSeam> {
     p.replies.iter().filter_map(|r| r.get("feature").and_then(Value::as_u64)).find_map(|id| {
-        let seam = p.model.result(id)?.state.blended_seam(id)?;
+        let seam = p.model.blended_seam(&p.doc, id)?;
         Some(feature_frame(shown, &p.doc, id).map_or(seam, |m| seam.placed(&m)))
     })
 }

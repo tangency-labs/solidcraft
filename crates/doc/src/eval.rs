@@ -13855,6 +13855,35 @@ impl Model {
         self.results.iter().find(|r| r.id == id)
     }
 
+    /// Where Surface Fillet or Surface Chamfer `id` blends its two surfaces: as its evaluation noted
+    /// it ([`ModelState::blended_seam`]), and for a result read back with its saved design, which
+    /// keeps none, as it is built again on the bodies it started from.
+    pub fn blended_seam(&self, doc: &Document, id: u64) -> Option<BlendedSeam> {
+        let result = self.result(id).filter(|r| r.error.is_none() && !r.skipped)?;
+        if let Some(seam) = result.state.blended_seam(id) {
+            return Some(seam);
+        }
+        let at = doc.features.iter().position(|f| f.id == id)?;
+        let f = doc.features.get(at)?;
+        // A round along a hold line has no size, and notes no seam.
+        if !matches!(f.kind, FeatureKind::SurfaceFillet { hold: None, .. } | FeatureKind::SurfaceChamfer { .. }) {
+            return None;
+        }
+        let mut st = (*self.state_before(id)).clone();
+        let driven = doc.driven_params();
+        let (vals, _) =
+            if driven.is_empty() { evaluation_values(doc) } else { evaluation_values_for_state(doc, at, &st, &doc.param_defs(), &driven) };
+        let history = ReplayHistory { doc, results: &self.results, empty: &self.empty };
+        let built = kernel::with_rigor(feature_rigor(doc, f), || {
+            kernel::guard(&f.name, || {
+                let made = eval_feature(doc, &vals, f, &mut st, &mut None, &mut None, &mut None, false, None, None, None, &history, None);
+                made.map_err(|e| kernel::KernelError::Failed(e.to_string()))
+            })
+        });
+        built.ok()?;
+        st.blended_seam(id)
+    }
+
     /// Where Combine `id`'s placement puts its tool, and how free the tool is left (#23542): solved
     /// again on the bodies as they are just before the Combine. `None` when `id` is not a Combine
     /// with a placement, or its target is not in the model.

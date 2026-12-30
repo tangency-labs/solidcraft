@@ -908,3 +908,65 @@ fn the_search_key_opens_the_box_in_its_own_window_only() {
     frame(&mut h, Vec::new());
     assert!(!h.app.ui.palette_open, "it closes with its window: {:?} of {:?}", h.app.sbox.window, crate::documents::view_window_ids(&h.app));
 }
+
+/// #41264: a fillet of two distances pulled past what fits comes back to the largest that builds
+/// also with the design in a second window, which draws the arrows after the pull of the frame: the
+/// size pulled is not one that has built yet.
+#[test]
+fn a_blends_arrow_stops_at_what_builds_with_a_second_window_open() {
+    use solidcraft_engine::geom::prelude::*;
+    let (mut h, _) = windows(1);
+    h.call("ui.view", json!({"view": "iso"}));
+    h.call("ui.camera", json!({"target": [10, 0, 10], "distance": 90}));
+    let at = Vec3::new(10.0, 0.0, 20.0);
+    let index = {
+        let st = h.app.session.world_state().unwrap();
+        let mesh = st.body("Body1").unwrap().mesh();
+        mesh.edges.iter().position(|e| e.windows(2).any(|w| at.dist_to_segment(w[0], w[1]) < 1e-9)).expect("the top front edge")
+    };
+    h.app.session.selection = vec![Sel::Edge { body: "Body1".into(), index, point: at }];
+    h.app.start("solid.fillet");
+    let d = h.app.dialog.as_mut().unwrap();
+    d.extra.insert("type".into(), json!("two_distance"));
+    let Kind::Fillet { radius, distance2, flip, .. } = &mut d.kind else { panic!("the Fillet window") };
+    (*radius, *distance2, *flip) = ("3 mm".into(), "3 mm".into(), false);
+    let settle = |h: &mut Harness| {
+        for _ in 0..400 {
+            frame(h, Vec::new());
+            frame(h, Vec::new());
+            if !h.app.preview.busy {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("the preview did not settle");
+    };
+    settle(&mut h);
+    let on_screen = |h: &mut Harness, down: f64| {
+        let [x, y] = h.at(&json!({"world": [10.0, 0.0, 20.0 - down]})).unwrap();
+        egui::pos2(x as f32, y as f32)
+    };
+    let (from, to) = (on_screen(&mut h, 3.0), on_screen(&mut h, 32.0));
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let sizes = |h: &Harness| {
+        let Some(Kind::Fillet { radius, distance2, .. }) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("the Fillet window") };
+        let mm = |text: &str| h.app.session.doc.eval(text, solidcraft_engine::doc::expr::Kind::Length).unwrap();
+        (mm(radius), mm(distance2))
+    };
+    frame(&mut h, vec![egui::Event::PointerMoved(from)]);
+    frame(&mut h, vec![button(from, true)]);
+    for k in 1..=8 {
+        frame(&mut h, vec![egui::Event::PointerMoved(from + (to - from) * (k as f32 / 8.0))]);
+    }
+    let pulled = sizes(&h);
+    assert!(pulled.0 == 3.0 && pulled.1 > 25.0, "pulled past the 20 mm face: {pulled:?}");
+    settle(&mut h);
+    assert_eq!(sizes(&h), pulled, "it stays under the pointer while the button is down");
+    frame(&mut h, vec![button(to, false)]);
+    for _ in 0..30 {
+        settle(&mut h);
+    }
+    let left = sizes(&h);
+    assert!(h.app.preview.error.is_none(), "{left:?} {:?}", h.app.preview.error);
+    assert!(left.0 == 3.0 && left.1 > 19.0 && left.1 <= 20.0, "{left:?}");
+}

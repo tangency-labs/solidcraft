@@ -2728,7 +2728,7 @@ impl SeamSides {
     /// edge of the first, with the side a chamfer of `first` takes its first distance along.
     fn blends(&self, sewn: &kernel::Body, seams: &[Vec<Vec3>], first: kernel::FirstFace) {
         let at = seams.first().and_then(|seam| seam.get(seam.len() / 2)).copied();
-        self.seam.set(at.and_then(|at| kernel::seam_sides(sewn, at, first).map(|into| super::BlendedSeam { at, into })));
+        self.seam.set(at.and_then(|at| kernel::seam_sides(sewn, &seams.concat(), at, first).map(|into| super::BlendedSeam { at, into })));
     }
 
     /// Forgets the sides a step of a trim of several surfaces left short that are not in what it

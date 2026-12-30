@@ -3198,7 +3198,7 @@ pub fn sewn_seams(_sewn: &Body) -> Result<Vec<Vec<usize>>> {
 
 /// The directions from the middle of a seam's edge of `sewn` (`at`) into its two faces, first into
 /// the face a two-sided chamfer takes its first distance along. The stub build has no seams.
-pub fn seam_sides(_sewn: &Body, _at: Vec3, _first: impl Into<FirstFace>) -> Option<[Vec3; 2]> {
+pub fn seam_sides(_sewn: &Body, _edges: &[Vec3], _at: Vec3, _first: impl Into<FirstFace>) -> Option<[Vec3; 2]> {
     None
 }
 

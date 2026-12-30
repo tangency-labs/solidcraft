@@ -10971,11 +10971,39 @@ mod tests {
         let at = Vec3::new(10.0, 5.0, 10.0);
         let (top, right) = (Vec3::new(-1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, -1.0));
         for (surface, flip) in [(0, false), (0, true), (1, false), (1, true)] {
-            let [first, second] = crate::seam_sides(&sewn, at, FirstFace { along: None, flip, sewn_from: Some(surface) }).unwrap();
+            let [first, second] = crate::seam_sides(&sewn, &[at], at, FirstFace { along: None, flip, sewn_from: Some(surface) }).unwrap();
             let want = if (surface == 0) != flip { [top, right] } else { [right, top] };
             assert!(first.dist(want[0]) < 1e-9 && second.dist(want[1]) < 1e-9, "{surface} {flip}: {first:?} {second:?}");
         }
-        assert!(crate::seam_sides(&sewn, Vec3::new(f64::NAN, 0.0, 0.0), FirstFace::default()).is_none());
+        let nowhere = Vec3::new(f64::NAN, 0.0, 0.0);
+        assert!(crate::seam_sides(&sewn, &[nowhere], nowhere, FirstFace::default()).is_none());
+        assert!(crate::seam_sides(&sewn, &[at], Vec3::ZERO, FirstFace::default()).is_none());
+    }
+
+    /// The handles stand along the surfaces the whole seam's chamfer takes its distances along
+    /// (#41264): the box's top and front, one surface, sewn to its right face along the edges through
+    /// (10, 5, 10) and (10, 0, 5). Along (1, 0, 1) the top and the right face lean alike, which alone
+    /// goes to the first surface, but the right face leans most at the front, so the seam has its
+    /// first distance along it at both: 2 down it at (10, 2, 8) and 1 back along the others, at
+    /// (9, 0, 10).
+    #[test]
+    fn a_seams_sides_are_the_whole_seams_chamfers() {
+        use solidcraft_kernel_api::FirstFace;
+        let b = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let (top, front, right) = (Vec3::new(5.0, 5.0, 10.0), Vec3::new(5.0, 0.0, 5.0), Vec3::new(10.0, 5.0, 5.0));
+        let sewn = stitch(&[&sewn_box_faces(&b, &[top, front]), &sewn_box_faces(&b, &[right])], 0.0).unwrap();
+        let seam = [Vec3::new(10.0, 5.0, 10.0), Vec3::new(10.0, 0.0, 5.0)];
+        let first = FirstFace { along: Some(Vec3::new(1.0, 0.0, 1.0)), flip: false, sewn_from: None };
+        let made = crate::chamfer_sides_carrying_face(&sewn, &seam, 2.0, crate::ChamferSide::Distance(1.0), first).unwrap();
+        for p in [Vec3::new(9.0, 0.0, 10.0), Vec3::new(10.0, 2.0, 8.0)] {
+            assert!(made.record().vertices.iter().any(|v| Vec3::new(v.point[0], v.point[1], v.point[2]).dist(p) < 1e-6), "no corner at {p:?}");
+        }
+        let (along_top, down_right) = (Vec3::new(-1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, -1.0));
+        for flip in [false, true] {
+            let [one, two] = crate::seam_sides(&sewn, &seam, seam[0], FirstFace { flip, ..first }).unwrap();
+            let want = if flip { [along_top, down_right] } else { [down_right, along_top] };
+            assert!(one.dist(want[0]) < 1e-9 && two.dist(want[1]) < 1e-9, "flip {flip}: {one:?} {two:?}");
+        }
     }
 
     /// A chamfer's first distance along the surface it names (#32436): the box's top and front, one

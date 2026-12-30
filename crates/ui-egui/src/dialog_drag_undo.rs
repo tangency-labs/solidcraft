@@ -39,6 +39,9 @@ pub(crate) struct Values {
     auto: Option<crate::dialogs::Auto>,
     /// Align's Cumulative snap: the matches kept so far, and the pending pair's flip and axis.
     align_matches: Option<Box<crate::dialogs_align::cumulative::Draft>>,
+    /// The parameters a blend's handles set, without which its fields' `name = value` would make new
+    /// ones (#41264).
+    pulled_parameters: std::collections::BTreeSet<String>,
 }
 
 impl Values {
@@ -54,6 +57,7 @@ impl Values {
             profiles_picked_in: d.profiles_picked_in.clone(),
             auto: d.auto.clone(),
             align_matches: d.align_matches.clone(),
+            pulled_parameters: d.pulled_parameters.clone(),
         }
     }
 
@@ -70,6 +74,7 @@ impl Values {
             profiles_picked_in: std::mem::replace(&mut d.profiles_picked_in, self.profiles_picked_in),
             auto: std::mem::replace(&mut d.auto, self.auto),
             align_matches: std::mem::replace(&mut d.align_matches, self.align_matches),
+            pulled_parameters: std::mem::replace(&mut d.pulled_parameters, self.pulled_parameters),
         }
     }
 }
@@ -151,6 +156,11 @@ impl DragUndo {
         if self.pressed.is_some() && self.pull == Pull::None {
             self.pull = Pull::Held;
         }
+    }
+
+    /// A handle whose pull Esc takes back is being pulled.
+    pub(crate) fn pulling(&self) -> bool {
+        self.pull == Pull::Held
     }
 
     /// Esc took back the pull under the press that still lasts: no handle moves until it ends.

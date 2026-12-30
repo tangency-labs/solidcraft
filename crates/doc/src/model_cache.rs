@@ -1803,7 +1803,8 @@ impl SavedModel {
                 },
                 // A join's notice is for the evaluation that made it, not kept with the cache.
                 kept_separate: BTreeMap::new(),
-                // Nor where a Surface Fillet or Chamfer blends: its window's preview works it out.
+                // Nor where a Surface Fillet or Chamfer blends: its window works it out again
+                // (`Model::blended_seam`).
                 blended_seams: BTreeMap::new(),
                 // Nor a living hinge's report: its result is read from the evaluation that cut it.
                 living_hinges: BTreeMap::new(),

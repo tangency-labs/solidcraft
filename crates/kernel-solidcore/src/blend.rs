@@ -2800,23 +2800,35 @@ pub fn sewn_seam_changing_chamfer_side(sewn: &Body, seams: &[Vec<Vec3>], first: 
     Ok(None)
 }
 
-/// The directions from the middle of a seam's edge of `sewn` (`at`, as [`sewn_seams`](crate::sewn_seams)
-/// and [`edge_middle`](crate::edge_middle) give it) into its two faces, square to the edge: first
-/// into the face a two-sided chamfer takes its first distance along with `first`, as
-/// [`chamfer_sides`] builds it. `None` where the edge or its faces cannot be told.
-pub fn seam_sides(sewn: &Body, at: Vec3, first: impl Into<FirstFace>) -> Option<[Vec3; 2]> {
+/// The directions from the middle of a seam's edge of `sewn` (`at`, one of `edges`, which are all that
+/// are blended together, as [`sewn_seams`](crate::sewn_seams) and [`edge_middle`](crate::edge_middle)
+/// give them) into its two faces, square to the edge: first into the face a two-sided chamfer of
+/// `edges` takes its first distance along there with `first`, as [`chamfer_sides`] builds it. The
+/// other edges count: they decide for one whose two faces lean alike ([`first_faces`]). `None` where
+/// the edges or their faces cannot be told.
+pub fn seam_sides(sewn: &Body, edges: &[Vec3], at: Vec3, first: impl Into<FirstFace>) -> Option<[Vec3; 2]> {
     let first = first.into();
-    let (picked, _) = crate::blend_smlib::picked_edges(sewn, &[at]).ok()?;
+    let (picked, _) = crate::blend_smlib::picked_edges(sewn, edges).ok()?;
+    if picked.len() != edges.len() {
+        return None;
+    }
+    let edge = *picked.get(edges.iter().position(|p| *p == at)?)?;
+    let mut once: Vec<usize> = Vec::with_capacity(picked.len());
+    for &e in &picked {
+        if !once.contains(&e) {
+            once.push(e);
+        }
+    }
     let form = sewn.ops_body()?;
     let (ops, order) = &*form;
-    let mut chosen = first_faces(sewn, ops, order, &picked, FirstFace { flip: false, ..first })?;
+    let mut chosen = first_faces(sewn, ops, order, &once, FirstFace { flip: false, ..first })?;
     if first.flip {
-        chosen = flipped_first_faces(sewn, ops, order, &picked, &chosen, first)?;
+        chosen = flipped_first_faces(sewn, ops, order, &once, &chosen, first)?;
     }
-    let ([edge], [(face, _)]) = (picked.as_slice(), chosen.as_slice()) else { return None };
-    let [(f0, _), (f1, _)] = solidcore_ops::edge_faces_along_ordered(ops, order, *edge, [0.0, 0.0, 1.0]).ok()?;
-    let into = |face: usize| sewn.edge_inward(*edge, face).ok().map(Vec3::from);
-    Some([into(*face)?, into(if *face == f0 { f1 } else { f0 })?])
+    let &(face, _) = chosen.get(once.iter().position(|e| *e == edge)?)?;
+    let [(f0, _), (f1, _)] = solidcore_ops::edge_faces_along_ordered(ops, order, edge, [0.0, 0.0, 1.0]).ok()?;
+    let into = |face: usize| sewn.edge_inward(edge, face).ok().map(Vec3::from);
+    Some([into(face)?, into(if face == f0 { f1 } else { f0 })?])
 }
 
 /// A thread's end chamfered ([`solidcraft_kernel_api::EndChamfer`]): the cut by its cone, the
