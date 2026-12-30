@@ -99,7 +99,15 @@ S1 of the construction (`offset/construction/sheets.rs`, `certified_offset`) app
 O = S + d n of a rational B-spline S by a bicubic B-spline G. G interpolates exact points of O at
 the Greville abscissae of its knots [11]: S's breakpoints, each interior one taken as many times
 as keeps G as smooth as n (a joint at multiplicity p is a crease unless `joint_meets` proves it
-tangent continuous), plus knots inserted where the bound is too large. A seam is a joint too:
+tangent continuous, or `joint_meeting` proves that the offsets of its two sides end within the
+tolerance ε of each other), plus knots inserted where the bound is too large. The gap at a joint
+whose normals differ by θ is 2 |d| sin(θ/2), and G cannot fit it away: one net is certified
+against both sides. `joint_meets` asks sin θ ≤ ε / (2√2 |d|), and G takes one side's point there.
+A fitted face can turn a little more than that at one of its own knots (solidcraft#41656); up to a
+gap of ε, G takes the point half way between the two, so neither side is farther than ε/2 from it.
+Past that the joint is a crease and the offset is refused. Where such a joint crosses another, G
+takes the mean of the four offsets that meet there, and the face is refused unless each is within
+ε/√2 of it (`crossings_meet`): what two joints proved by `joint_meets` can leave. A seam is a joint too:
 where S closes on itself (its last row of control points is its first, as a closed outline's
 sweep is) and `seam_meets` proves the joint between its last patches and its first tangent
 continuous, O is closed and tangent continuous across it, and G is made so (`close_seam`: its

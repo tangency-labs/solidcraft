@@ -18473,6 +18473,71 @@ mod tests {
         }
     }
 
+    /// #41656: a curvature-continuous patch over one large round hole in a cylindrical sheet,
+    /// thickened. The fitted patch turned very slightly across one of its own knot lines, and
+    /// Thicken refused it as creased.
+    ///
+    /// The sheet is the arc through (-100, -4), (0, 0), (100, -4) in XZ, of radius
+    /// R = (100^2 + 4^2) / 8 = 1252, 120 long; the hole, of radius 26 round (-13, 3), goes through
+    /// it along Z.
+    ///
+    /// A sheet of area `A`, with the integrals `M` of its mean and `G` of its Gaussian curvature,
+    /// thickened by `t` on one side holds `A t + M t^2 + G t^3 / 3`, on the other
+    /// `A t - M t^2 + G t^3 / 3`: both together `2 A t + 2 G t^3 / 3`.
+    ///
+    /// `G`: by Gauss and Bonnet it is 2 pi less the turn of the rim in the patch. The patch and the
+    /// cylinder share the rim and, along it, the tangent plane to 0.05 degrees (what the fill is
+    /// held to), so the turn differs from the one in the cylinder, whose own `G` is 0, by at most
+    /// the rim's whole curvature times that angle: under 2.1 pi * 8.8e-4 < 6e-3 (a circle of
+    /// slope up to 39 / 1251 turns through less than 2.1 pi). At t = 1.2 that is 0.007 mm^3.
+    ///
+    /// `M`: the cylinder's is `A / (2 R)`. The patch bends as the cylinder does where they meet and
+    /// is fair in between; twice the cylinder's is left for it, `A t^2 / R` for one wall.
+    ///
+    /// The fit: a skin lies within the sheet's tolerance of the exact offset, 1e-6 of its size
+    /// (under 234, its corners' diagonal), so each wall is within `A * 2.34e-4` of that.
+    #[test]
+    fn a_curvature_continuous_patch_over_a_round_hole_thickens_to_either_side() {
+        let (radius, hole, [cx, cy]): (f64, f64, [f64; 2]) = (1252.0, 26.0, [-13.0, 3.0]);
+        let height = |x: f64| (radius * radius - x * x).sqrt() - radius;
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Arc"}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": [-100, -4], "through": [0, 0], "end": [100, -4]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "Arc", "curves": ["a1"], "distance": 120, "direction": "symmetric", "body_name": "Sheet"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Hole"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [cx, cy], "radius": hole}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.trim", json!({"body": "Sheet", "curves": {"sketch": "Hole"}, "keep": [50, 50, height(50.0)]}));
+        // a point on the rim in each quarter
+        let rim: Vec<Value> = (0..4)
+            .map(|k| std::f64::consts::FRAC_PI_4 * f64::from(2 * k + 1))
+            .map(|a| (cx + hole * a.det_cos(), cy + hole * a.det_sin()))
+            .map(|(x, y)| json!([x, y, height(x)]))
+            .collect();
+        run(&mut s, "surface.patch", json!({"body": "Sheet", "edges": rim, "continuity": "g2", "body_name": "Cover"}));
+        let a = area(&s, "Cover");
+        // the disc under it, and at most the disc over the cosine of the rim's steepest slope
+        let disc = std::f64::consts::PI * hole * hole;
+        assert!(a > disc && a < 1.02 * disc, "the patch follows the sheet: {a} over a disc of {disc}");
+        let t = 1.2;
+        let [front, back] = [t, -t].map(|t| {
+            run(&mut s, "surface.thicken", json!({"bodies": ["Cover"], "thickness": t, "operation": "new", "body_name": "Wall"}));
+            let st = s.world_state().unwrap();
+            let body = &st.body("Wall").unwrap().body;
+            assert!(!body.is_surface() && body.shell_count() == 1, "thickness {t}");
+            assert!(matches!(solidcraft_kernel::validity(body).smlib, Some(solidcraft_kernel::SmlibCheck::Valid)), "thickness {t}");
+            let v = volume(&s, "Wall");
+            run(&mut s, "edit.undo", json!({}));
+            v
+        });
+        let fit = a * 2.34e-4;
+        for v in [front, back] {
+            assert!((v - a * t).abs() < a * t * t / radius + fit, "{v} for an area of {a}");
+        }
+        assert!((front + back - 2.0 * a * t).abs() < 0.007 + 2.0 * fit, "{front} + {back} for an area of {a}");
+    }
+
     /// #38961: a typed tolerance of 0.0000155 mm, about what Stitch picks by itself at this size,
     /// joins one seam and leaves the other open: 3 * 4 - 1 = 11 edges, all but the joined one open.
     /// SolidCraft 0.71.0 kept walls that enclose no volume, or refused. The two pieces are now
