@@ -2294,6 +2294,8 @@ pub fn run() -> eframe::Result {
             startup::BackendLaunch::default()
         }
     };
+    // The choice before the one on trial can be the software renderer too.
+    cpu_renderer |= startup::cpu_renderer_env(backend_launch.backend.as_deref());
     let backend_path_for_safe = backend_path.clone();
     let backend_attempt = backend_path.zip(backend_launch.attempt);
     let backend_note = backend_launch.note;

@@ -121,6 +121,9 @@ const LAUNCH_LOCK: &str = "starting.lock";
 /// How long another launch that still runs counts as starting. After it that launch is taken for
 /// one that hangs, and starting again is how to get the software renderer.
 const STILL_STARTING: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long a launch that finds the lock held waits before it reads the other launch's time and
+/// marker, which that one writes right after it takes the lock.
+const LOCK_SETTLES: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// What a launch finds of the launches before it ([`begin_launch`]).
 #[derive(Debug, Default)]
@@ -137,12 +140,17 @@ pub struct Launch {
 /// failed, so it is not counted, and this launch leaves no marker. `again`: this launch follows one
 /// that crashed, which may not be quite gone yet.
 pub fn begin_launch(dir: &Path, again: bool) -> Launch {
+    begin_launch_after(dir, again, || std::thread::sleep(LOCK_SETTLES))
+}
+
+/// [`begin_launch`], which waits with `settle` for the launch that holds the lock.
+fn begin_launch_after(dir: &Path, again: bool, settle: impl FnOnce()) -> Launch {
     let path = dir.join(LAUNCH_LOCK);
     let _ = std::fs::create_dir_all(dir);
     let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).ok();
     let lock = match file.as_ref().map(std::fs::File::try_lock) {
         Some(Ok(())) => file,
-        Some(Err(std::fs::TryLockError::WouldBlock)) if !again && began_within(&path, STILL_STARTING) => {
+        Some(Err(std::fs::TryLockError::WouldBlock)) if !again && held_by_a_start(&path, settle) => {
             let marker = std::fs::read_to_string(dir.join(MARKER)).ok().and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(0);
             // The launch still starting counted itself.
             return Launch { failed_starts: marker.saturating_sub(1).min(1000), beside: true, lock: None };
@@ -154,6 +162,13 @@ pub fn begin_launch(dir: &Path, again: bool) -> Launch {
         let _ = lock.set_modified(std::time::SystemTime::now());
     }
     Launch { failed_starts: begin(dir), beside: false, lock }
+}
+
+/// Whether the launch holding the lock at `path` is still starting ([`STILL_STARTING`]), once it has
+/// written its time and its marker.
+fn held_by_a_start(path: &Path, settle: impl FnOnce()) -> bool {
+    settle();
+    began_within(path, STILL_STARTING)
 }
 
 /// Whether the launch holding the lock at `path` began less than `limit` ago. A time ahead of the
@@ -1647,6 +1662,24 @@ mod tests {
         // One started again after a crash judges the launch before it, gone or not.
         let again = begin_launch(&d, true);
         assert!(!again.beside && again.failed_starts == 2, "{again:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A start that comes between the first one's lock and its marker reads neither too early: the
+    /// launch that did fail before both of them still counts.
+    #[test]
+    fn a_launch_beside_one_that_just_took_the_lock_waits_for_its_marker() {
+        let d = scratch("just-locked");
+        assert_eq!(begin(&d), 0, "this one dies");
+        let lock = std::fs::File::create(d.join(LAUNCH_LOCK)).unwrap();
+        lock.try_lock().unwrap();
+        lock.set_modified(std::time::SystemTime::now() - STILL_STARTING).unwrap();
+        let next = begin_launch_after(&d, false, || {
+            lock.set_modified(std::time::SystemTime::now()).unwrap();
+            assert_eq!(begin(&d), 1);
+        });
+        assert!(next.beside && next.failed_starts == 1, "{next:?}");
+        drop(lock);
         let _ = std::fs::remove_dir_all(&d);
     }
 
