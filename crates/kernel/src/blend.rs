@@ -849,6 +849,9 @@ fn concave_rolling_round(body: &Body, pick: Vec3, radius: f64, blend: impl Fn(&B
 /// level with it), the ball may roll on there with the wall itself gone. Then the round has to meet the wall's
 /// surface at an angle as well ([`rolled_off_other_face`]).
 ///
+/// Where the ball touches `c` exactly at its far end, `c` is used up and holds the ball all the same
+/// ([`touches_carried_face`]).
+///
 /// `from`: `joined`'s history. A face that cannot be followed counts as left.
 fn rolls_on_neither(
     body: &Body,
@@ -867,8 +870,42 @@ fn rolls_on_neither(
             return Ok(false);
         }
     }
+    if touches_carried_face(body, e, c, rounded)? {
+        return Ok(false);
+    }
     let runs_on = brep.edges().any(|x| x.fins().any(|f| f.face == other) && !crate::smooth_edges::sharp_join(brep, x.id()));
     if runs_on { rolled_off_other_face(body, e, other, c, rounded) } else { Ok(true) }
+}
+
+/// Whether the ball of `rounded`, the round of edge `e` of `body` with the flat face `c` carried on, touches
+/// `c` itself and not only its plane past its outline: whether an edge of the round that runs along `c`'s edge
+/// comes within `LINEAR_TOL` of `c`. The round's other edges there lie on the other face or its end. `false`
+/// where the round has no history to tell its faces by.
+fn touches_carried_face(body: &Body, e: usize, c: &scx_blend::CarriedFace, rounded: &Traced) -> Result<bool> {
+    use crate::history::FaceOrigin;
+    let Some(from) = &rounded.from else { return Ok(false) };
+    let Some(face) = body.scx_held()?.ids().face_index(c.face) else { return Ok(false) };
+    let along = of_scx(c.along);
+    let made = rounded.body.scx()?;
+    for (i, f) in from.faces.iter().enumerate() {
+        if !f.origins.contains(&FaceOrigin::Edge { operand: 0, edge: e }) {
+            continue;
+        }
+        for u in made.face(rounded.body.face_id(i)?).into_iter().flat_map(|face| face.uses()) {
+            let edge = u.edge();
+            let run = of_point(edge.end().point()) - of_point(edge.start().point());
+            // Not the arcs at the round's two ends: each comes down to the contact from the other face.
+            if run.dot(along).abs() <= 0.99 * run.length() {
+                continue;
+            }
+            let Some(at) = rounded.body.edge_index(edge.id()) else { continue };
+            let met = body.closest_to_edge_of(&[face], &[], &rounded.body, at)?;
+            if met.is_some_and(|met| met.distance <= solidcraft_geom::LINEAR_TOL) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Whether anything of face `leg` of `body` is left in `joined`, by `joined`'s history `from`: another face
@@ -4643,6 +4680,24 @@ mod tests {
                 let (v, cut) = (volume_of(&carried), before + 20.0 * round_cut_at(r, &[35.0]));
                 assert!((v - over).abs() < 1e-3 || (v - cut).abs() < 1e-3, "{floor} x {wall}, r {r}: {v}, by hand {over} or {cut}");
             }
+        }
+    }
+
+    /// The ball over the short leg's end that touches the long one exactly at its own end uses both legs up, and
+    /// is right (scx's own case). With the long leg 0.001 shorter it touches neither; 0.1 longer, some is left.
+    #[test]
+    fn a_round_that_uses_the_long_leg_up_exactly_builds() {
+        let (r, short) = (36.0, 35.0);
+        let long = 1295.0_f64.sqrt();
+        for more in [0.0, 0.1] {
+            for (floor, wall) in [(short, long + more), (long + more, short)] {
+                let v = volume_of(&ell_rounded(floor, wall, r).unwrap_or_else(|e| panic!("{floor} x {wall}: {e}")));
+                let by_hand = ell_volume(floor, wall) + 20.0 * round_over_an_end(r, short);
+                assert!((v - by_hand).abs() < 1e-3, "{floor} x {wall}: {v}, by hand {by_hand}");
+            }
+        }
+        for (floor, wall) in [(short, long - 1e-3), (long - 1e-3, short)] {
+            assert!(ell_rounded(floor, wall, r).is_err(), "{floor} x {wall} built");
         }
     }
 

@@ -2138,10 +2138,12 @@ these ends only, where Run on was refused.
   - Chamfers, and rounds given by their chord width, keep their section and are cut off at both ends alike: a chamfer of 36 gives 20440.000, the round with the chord of radius 36 gives 13062.294.
 - **The rule:** the round is refused where nothing of either face is left, however little the radius is too large: 35.001 on legs of 35 too. Each face is followed by the steps' own history, so another face level with it elsewhere on the part doesn't count.
 - **Except:** where the other face runs on smoothly into the next, for instance a wall into the round of its top edge, the ball may roll on there and the round is right. It is refused only if it also meets the wall at more than 0.25°.
+- **Also right:** a ball that touches the longer leg exactly at its own end (to 1e-6 mm) uses that leg up too, and is built: legs of 35 and √1295 = 35.986 with radius 36 give 13151.274 mm³. With the longer leg 0.001 mm shorter the round is refused.
+- **Not covered:** a leg wider than the edge. Some of it is left beside the round, so a round past its end can still be built there.
 - **Not asked:** a round scx builds itself (35 on legs of 35 uses both up exactly), and outside edges, where a round past both far edges can be right.
 - **Existing designs:** the same rule: rebuilt, such a round is refused with that message.
 - **Decided:** the port coordinator and scx, 2026-12-30.
-- **Tests:** kernel `a_round_longer_than_both_legs_is_refused_and_names_the_one_that_fits`, `a_round_longer_than_one_leg_builds`, `a_face_level_with_a_leg_elsewhere_does_not_let_a_round_past_both_legs_through`, `a_round_that_rolls_on_from_the_wall_onto_its_rounded_top_builds`, `an_outside_round_past_both_far_edges_still_builds`, `a_chamfer_and_a_chord_round_longer_than_both_legs_are_cut_off_at_both_ends`.
+- **Tests:** kernel `a_round_longer_than_both_legs_is_refused_and_names_the_one_that_fits`, `a_round_longer_than_one_leg_builds`, `a_round_that_uses_the_long_leg_up_exactly_builds`, `a_face_level_with_a_leg_elsewhere_does_not_let_a_round_past_both_legs_through`, `a_round_that_rolls_on_from_the_wall_onto_its_rounded_top_builds`, `an_outside_round_past_both_far_edges_still_builds`, `a_chamfer_and_a_chord_round_longer_than_both_legs_are_cut_off_at_both_ends`.
 
 ### 257. A reduced round keeps its saved size though solidcore rounded its edge in pieces (APP-197)
 - **The case:** a round with "reduce" keeps the size it was saved with, while its edge and the faces near it are the same. solidcore ends an edge where a cylinder's seam meets it and rounds the pieces one by one; scx has one edge there.
