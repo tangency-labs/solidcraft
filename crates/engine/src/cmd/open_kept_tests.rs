@@ -412,7 +412,13 @@ fn block_saved_taller_with(dir: &std::path::Path, edit: impl Fn(&mut Vec<Value>)
 fn saved_with_bodies_of(dir: &std::path::Path, this_build: &Session, older: &Session, edit: impl Fn(&mut Vec<Value>)) -> std::path::PathBuf {
     let mut saved = this_build.model.saved(&this_build.doc).unwrap();
     saved.bodies = older.model.saved(&older.doc).unwrap().bodies;
-    // A build that makes other bodies of the same features numbers its results otherwise.
+    number_results_otherwise(&mut saved);
+    edit(saved.records["features"].as_array_mut().unwrap());
+    with_stale_model(dir, "taller.sc", &this_build.doc, &saved)
+}
+
+/// A build that makes other bodies of the same features numbers its results otherwise.
+fn number_results_otherwise(saved: &mut solidcraft_doc::SavedModel) {
     for feature in saved.records["features"].as_array_mut().unwrap() {
         if let Some(tag) = feature.get_mut("results").and_then(Value::as_object_mut) {
             for number in tag.values_mut() {
@@ -420,8 +426,45 @@ fn saved_with_bodies_of(dir: &std::path::Path, this_build: &Session, older: &Ses
             }
         }
     }
-    edit(saved.records["features"].as_array_mut().unwrap());
-    with_stale_model(dir, "taller.sc", &this_build.doc, &saved)
+}
+
+/// A body the rebuild makes in two pieces is told with both: the piece that has its name alone would
+/// read as if half of the part were gone.
+#[test]
+fn a_body_rebuilt_in_two_pieces_is_told_with_both() {
+    // A block of 10 x 20 x 30 with a slot of 2 mm along it, 20 mm deep or through.
+    let design = |depth: u32| {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 20, "height": 30, "corner": [0, 0, 0]})).unwrap();
+        s.execute(
+            "solid.box",
+            &json!({"length": 10, "width": 2, "height": depth, "corner": [0, 9, 30 - depth], "operation": "cut", "targets": ["Block"]}),
+        )
+        .unwrap();
+        s
+    };
+    let (whole, halves) = (design(20), design(30));
+    assert_eq!((whole.model.state().bodies.len(), halves.model.state().bodies.len()), (1, 2));
+    // The U has 8 sides and 2 ends, so 24 edges and 16 corners, as many as two boxes with 12 faces.
+    // 10 x 20 x 30 - 10 x 2 x 20 = 5600, and 2 x 10 x 9 x 30 = 5400.
+    let said = "Block came out differently when this version of SolidCraft rebuilt the design \
+                (1 body saved, 2 rebuilt, 10 faces saved, 12 rebuilt; volume 5600.000 mm³ saved, 5400.000 mm³ rebuilt)";
+    // The model another build saved for the design of the halves: that build left the body whole.
+    let mut saved = whole.model.saved(&whole.doc).unwrap();
+    let own = halves.model.saved(&halves.doc).unwrap();
+    for (feature, own) in saved.records["features"].as_array_mut().unwrap().iter_mut().zip(own.records["features"].as_array().unwrap()) {
+        feature["fingerprint"] = own["fingerprint"].clone();
+    }
+    number_results_otherwise(&mut saved);
+    let dir = tempfile::tempdir().unwrap();
+    let path = with_stale_model(dir.path(), "slot.sc", &halves.doc, &saved);
+    let mut s = Session::default();
+    let reply = s.execute("doc.open", &json!({"path": path})).unwrap();
+    assert!(warnings(&reply).contains(&format!("{said}. The body as it was saved is kept")), "{reply}");
+    assert!((volume(&s, "Block") - 5600.0).abs() < 1e-6, "{:?}", volumes(&s));
+    // The command line's `--in`, which goes on with the rebuild, tells the same.
+    let lines = halves.rebuilt_differently(&saved);
+    assert!(lines.contains(&format!("{said}: the rebuilt body is used")), "{lines:?}");
 }
 
 fn volume(s: &Session, body: &str) -> f64 {
