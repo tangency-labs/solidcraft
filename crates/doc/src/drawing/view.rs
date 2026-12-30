@@ -43,6 +43,7 @@ use std::sync::Arc;
 
 use cad_values::{Plane, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
+use solidcraft_geom::PlaneGeom;
 use solidcraft_geom::cell::{PaperText, Projection, check_label};
 use solidcraft_geom::drawing_break::{Band, BreakMap, MAX_BREAKS};
 use solidcraft_geom::drawing_detail::Boundary;
@@ -50,7 +51,6 @@ use solidcraft_geom::drawing_sheet::view_letter;
 use solidcraft_geom::drawing_view::{NamedView, ProjectedSide, Scale, is_paper_coordinate, projected_basis};
 use solidcraft_geom::paper::MAX_SIDE_MM;
 use solidcraft_geom::paper::line::{LineGroup, LineWeights, Pens};
-use solidcraft_geom::{PlaneGeom, Vec3Geom};
 use solidcraft_render::VisualStyle;
 
 use super::cutting_line::{CuttingLine, PARALLEL, SectionKind};
@@ -1069,10 +1069,10 @@ impl Drawing {
         // Turned about its own line of sight by another angle than half round, the view `id` is only set
         // another way on the paper: an upright dimension on it, and on what is made from it, stays upright
         // there (#28319).
-        let set_another_way = pictures.iter().find(|(view, _)| *view == id).is_some_and(|(_, was)| {
-            let (was, now) = (was.basis, self.resolve_view(id).ok().map(|now| now.basis));
-            now.is_some_and(|now| was.shown_turned_round(&now, PARALLEL) && was.normal().dot(now.normal()) > 0.0 && was.x.dot(now.x) > PARALLEL - 1.0)
-        });
+        let set_another_way = pictures
+            .iter()
+            .find(|(view, _)| *view == id)
+            .is_some_and(|(_, was)| self.resolve_view(id).is_ok_and(|now| was.basis.shown_turned_part_way(&now.basis, PARALLEL)));
         for (view, was) in pictures {
             let now = self.resolve_view(view).ok().filter(|now| was.basis.shown_turned_round(&now.basis, PARALLEL));
             if let Some(now) = now {
@@ -1084,9 +1084,9 @@ impl Drawing {
 
     /// Keeps what is placed on view `id` on the same part of its picture, once the view, resolved as `was`
     /// before, is `now`, parallel to it: a dimension reads the same way across the model, from the same
-    /// side of it, where `dimensions` go with it ([`Dimension::carry`]), what has a place on paper from the view's centre goes with the
-    /// picture ([`Drawing::move_placed_on`]), a leader's end and a balloon's tip with it, and a centre mark's
-    /// arms keep their lengths where they point ([`CentreMark::carry_arms`]).
+    /// side of it, where `dimensions` go with it ([`Dimension::carry`]), what has a place on paper from the
+    /// view's centre goes with the picture ([`Drawing::move_placed_on`]), a leader's end and a balloon's tip
+    /// with it, and a centre mark's arms keep their lengths where they point ([`CentreMark::carry_arms`]).
     fn carry_placed(&mut self, id: u64, was: ResolvedView, now: &ResolvedView, dimensions: bool) {
         let to = |p: Vec2| now.basis.dir_to_local(was.basis.dir_to_world(p));
         for dimension in self.dimensions.iter_mut().filter(|dimension| dimensions && dimension.view == id) {
