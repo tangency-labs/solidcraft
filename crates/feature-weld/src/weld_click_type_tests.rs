@@ -157,7 +157,8 @@ fn each_joint_and_click_means_its_weld_type() {
     let a = plate(&[[-20.0, -20.0], [60.0, -20.0], [60.0, 20.0], [20.0, 20.0]], 5.0);
     let b = plate(&[[-20.0, -20.0], [20.0, 20.0], [20.0, 60.0], [-20.0, 60.0]], 5.0);
     let frame = [("a", &a), ("b", &b)];
-    told("mitred bars, the top seam", &frame, &[("a", [0.0, 0.0, 5.0], true)], Some("edge"));
+    // (level plates that meet end to end: the butt weld it is with the bars cut square, B4-U3)
+    told("mitred bars, the top seam", &frame, &[("a", [0.0, 0.0, 5.0], true)], Some("butt"));
     told("mitred bars, the outside corner", &frame, &[("a", [-20.0, -20.0, 2.5], true)], Some("edge"));
     told("mitred bars, the inside corner", &frame, &[("a", [20.0, 20.0, 2.5], true)], Some("fillet"));
 
