@@ -24,7 +24,8 @@ use crate::{Body, Result, Which, which};
 use solidcraft_kernel_solidcore::backend::Solidcore;
 
 /// The body's outer radius along an axis, laid into the sketch plane.
-pub fn spun_profile(body: &Body, origin: Vec3, direction: Vec3, plane: &Plane, intervals: u16) -> Result<Vec<Vec<Vec2>>> {
+/// `None` if a tilted body exceeds the exact section budget.
+pub fn spun_profile(body: &Body, origin: Vec3, direction: Vec3, plane: &Plane, intervals: u16) -> Result<Option<Vec<Vec<Vec2>>>> {
     match which(OpKind::Query) {
         #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.spun_profile(body, origin, direction, plane, intervals),

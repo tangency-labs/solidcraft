@@ -35,7 +35,7 @@ fn pieces(found: Result<Option<Vec<ops::AxialPiece>>>) -> Result<Option<Vec<Axia
 }
 
 impl SurfaceAxes for Solidcore {
-    fn spun_profile(&self, body: &Body, origin: Vec3, direction: Vec3, plane: &Plane, intervals: u16) -> Result<Vec<Vec<Vec2>>> {
+    fn spun_profile(&self, body: &Body, origin: Vec3, direction: Vec3, plane: &Plane, intervals: u16) -> Result<Option<Vec<Vec<Vec2>>>> {
         body.spun_profile(origin, direction, plane, intervals)
     }
 

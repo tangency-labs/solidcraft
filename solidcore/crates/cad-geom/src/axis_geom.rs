@@ -53,7 +53,7 @@ pub fn spun_in_plane(plane: &Plane, origin: Vec3, axis: Vec3) -> Option<impl Fn(
     Some(move |[height, radius]: [f64; 2]| plane.to_local(origin + axis * height + radial * radius))
 }
 
-/// Sample the radial envelope of an imported mesh body. The facets are the body's geometry.
+/// Sample the radial envelope of a triangle mesh.
 /// The norm is convex on each triangle's section segment, so an endpoint has the greatest radius.
 pub fn spun_mesh_samples(mesh: &Mesh, origin: Vec3, axis: Vec3, intervals: u16) -> Vec<[f64; 2]> {
     let Some([lo, hi]) = span_along_axis(&mesh.positions, origin, axis) else {

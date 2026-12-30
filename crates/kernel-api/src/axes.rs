@@ -85,8 +85,16 @@ pub struct AxisSpread {
 pub trait SurfaceAxes: Backend {
     /// The body's outer radius at stations along `origin + t * direction`, laid into
     /// `plane`. B-rep bodies use trimmed sections and keep shoulders in their own
-    /// two-point runs. Mesh bodies use their own facets.
-    fn spun_profile(&self, body: &Self::Form, origin: Vec3, direction: Vec3, plane: &Plane, intervals: u16) -> Result<Vec<Vec<Vec2>>, Self::Error>;
+    /// two-point runs. Mesh bodies use their own facets. `None` asks the caller for
+    /// the display-mesh outline of a tilted body beyond the exact section budget.
+    fn spun_profile(
+        &self,
+        body: &Self::Form,
+        origin: Vec3,
+        direction: Vec3,
+        plane: &Plane,
+        intervals: u16,
+    ) -> Result<Option<Vec<Vec<Vec2>>>, Self::Error>;
 
     /// The section of face `face` by `plane` when its surface is one of revolution the record
     /// holds and the plane holds its axis; `None` for any other face or plane, a plane face, a

@@ -3239,19 +3239,20 @@ impl Body {
         })
     }
 
-    /// The radial outline in the sketch plane, using a mesh only for a mesh body.
-    pub(crate) fn spun_profile(&self, origin: Vec3, direction: Vec3, plane: &Plane, intervals: u16) -> Result<Vec<Vec<Vec2>>> {
-        let Some(place) = cad_geom::axis_geom::spun_in_plane(plane, origin, direction) else { return Ok(Vec::new()) };
+    /// The radial outline in the sketch plane. `None` asks the caller to use the
+    /// display mesh for a tilted body that exceeds the exact section budget.
+    pub(crate) fn spun_profile(&self, origin: Vec3, direction: Vec3, plane: &Plane, intervals: u16) -> Result<Option<Vec<Vec<Vec2>>>> {
+        let Some(place) = cad_geom::axis_geom::spun_in_plane(plane, origin, direction) else { return Ok(Some(Vec::new())) };
         if let Some(mesh) = &self.mesh {
             let points = cad_geom::axis_geom::spun_mesh_samples(&mesh.to_mesh(), origin, direction, intervals);
-            return Ok(vec![points.into_iter().map(place).collect()]);
+            return Ok(Some(vec![points.into_iter().map(place).collect()]));
         }
         let form = self.exact_form("Spun Profile")?;
         guard("Spun Profile", || {
             let (body, _) = &*form;
             let profile = crate::watch::under_stop(|| body.radial_profile(origin.into(), direction.into(), intervals, self.tolerance()))
                 .map_err(|e| ops_failure("Spun Profile", e))?;
-            Ok(profile.unwrap_or_default().into_iter().map(|run| run.into_iter().map(&place).collect()).collect())
+            Ok(profile.map(|runs| runs.into_iter().map(|run| run.into_iter().map(&place).collect()).collect()))
         })
     }
 
@@ -8063,7 +8064,7 @@ mod section_tests {
         let body = crate::box_solid(Vec3::ZERO, Vec3::new(2.0, 3.0, 4.0)).unwrap();
         let stop = solidcraft_smlib::stop::Stop::new();
         let ask = || body.spun_profile(Vec3::ZERO, Vec3::Z, &Plane::XZ, 240);
-        assert!(!ask().unwrap().is_empty());
+        assert!(!ask().unwrap().unwrap().is_empty());
         stop.stop();
         let made = stop.within(ask);
         assert!(matches!(made, Err(KernelError::Stopped(_))), "{made:?}");

@@ -68,7 +68,7 @@ use crate::geom::vector3d::{Point3, Vec3};
 use crate::intersect::point_class::PointClassType;
 use crate::intersect::surface_drop_lib::p3::DropSolveContext;
 use crate::kernel::Kernel;
-use crate::math::{max2, max4, EFF_ZERO, EFF_ZERO_SQRT};
+use crate::math::{det, max2, max4, EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::offset::construction::bernstein::Binomials;
 use crate::query::brep::BrepFaceServices;
@@ -400,8 +400,9 @@ struct ProfilePatch {
 /// interval contribute to that interval's endpoint.
 ///
 /// Returns runs of `[height, radius]` separated by empty sections. A jump in radius at
-/// one height has its own two-point run. The body's frame may change, so the caller
-/// supplies a disposable copy.
+/// one height has its own two-point run. Returns `None` if a tilted body exceeds the
+/// section budget for Spun Profile. The body's frame may change, so the caller supplies
+/// a disposable copy.
 ///
 /// # Errors
 /// A bad axis, or a failure of the transform, bounds, section or distance query.
@@ -432,10 +433,15 @@ pub fn radial_profile(
         super::mirror::transform_matrix(k, b, &into_frame.m, true)?;
     }
 
+    let faces = brep1::faces(b, None)?;
+    if profile_exceeds_section_budget(k, b, &faces, tolerance)? {
+        return Ok(None);
+    }
+
     let mut spans = Vec::new();
     let mut flats = Vec::new();
     let mut levels = Vec::new();
-    for face in brep1::faces(b, None)? {
+    for face in faces {
         k.check_cancelled(OP)?;
         let bounds = crate::query::api_queries::face_bounding_box(k, b, face, true)?;
         let (lo, hi) = (bounds.min().z, bounds.max().z);
@@ -452,7 +458,7 @@ pub fn radial_profile(
     }
     levels.sort_by(f64::total_cmp);
     let (Some(&first), Some(&last)) = (levels.first(), levels.last()) else {
-        return Ok(None);
+        return Ok(Some(Vec::new()));
     };
     // A cap, the outside wall and the holes can write slightly different heights
     // for the same rim. Compare with the first height of each group so a chain of
@@ -629,6 +635,71 @@ pub fn radial_profile(
         }
     }
     Ok(Some(runs))
+}
+
+/// Estimate the work from the faces in the spin frame before boxing or cutting them.
+fn profile_exceeds_section_budget(
+    k: &Kernel,
+    b: &Brep,
+    faces: &[FaceId],
+    tolerance: f64,
+) -> Result<bool> {
+    // At 20° and 65°, the review measured up to 2.0 s for a 242-face wheel,
+    // 7.9 s for a 406-face plate and 25.4 s for an 802-face wheel. The 12-turn
+    // spring took 4.5 s, the 40-turn spring 10.2 s, and the 30-turn thread 10.8 s.
+    const MAX_VARYING_FACES: usize = 350;
+    const MAX_TURNS: f64 = 15.0;
+
+    let along_z = |v: Vec3| det::hypot(v.x, v.y) <= EFF_ZERO;
+    let on_z = |p: Point3| det::hypot(p.x, p.y) <= tolerance;
+    let mut varying_faces = 0;
+    for &face in faces {
+        k.check_cancelled(OP_SECTION)?;
+        let Some(surface) = face2::surface(b, face)? else {
+            continue;
+        };
+        let screw = surface
+            .kept_sweep()
+            .and_then(|sweep| sweep.screw().map(|screw| (sweep, screw)));
+        if let Some((sweep, screw)) = screw {
+            if !along_z(screw.axis()) {
+                let domain = face2::uv_domain(b, face)?;
+                let [start, end] = [domain.min(), domain.max()]
+                    .map(|uv| sweep.turn_at(sweep.definition_parameters(uv).y).0);
+                if (end - start).abs() > MAX_TURNS * std::f64::consts::TAU {
+                    return Ok(true);
+                }
+            } else if on_z(screw.origin()) && screw.has_zero_radial_displacement() {
+                continue;
+            }
+        }
+        let varies = match surface.kind() {
+            SurfaceKind::Plane(plane) => {
+                let normal = plane.position().z_axis();
+                !along_z(normal) && normal.z.abs() > EFF_ZERO
+            }
+            SurfaceKind::Cone(cone) => {
+                let frame = &cone.rev.position;
+                !along_z(frame.z_axis()) || (cone.semi_angle_deg != 0.0 && !on_z(frame.origin()))
+            }
+            SurfaceKind::SurfOfExtrusion(extrusion) => !along_z(extrusion.extrusion_vec),
+            SurfaceKind::SurfOfRevolution(round) => {
+                let frame = round.position();
+                !along_z(frame.z_axis()) || !on_z(frame.origin())
+            }
+            SurfaceKind::Torus(torus) => {
+                let frame = torus.base().position();
+                !along_z(frame.z_axis()) || !on_z(frame.origin())
+            }
+            SurfaceKind::Sphere(sphere) => !on_z(sphere.base().position().origin()),
+            _ => true,
+        };
+        varying_faces += usize::from(varies);
+        if varying_faces > MAX_VARYING_FACES {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// A ruled surface with trim at the two ends and along its rulings can reuse

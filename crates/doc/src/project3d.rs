@@ -588,8 +588,22 @@ pub(crate) fn onto_face(m: &Mesh, f: u32, pts: &[Vec3], dir: Vec3) -> Vec<Vec<Ve
 
 /// Fit the body's outer radii about `origin + t·dir` into sketch curves.
 pub(crate) fn spun_outline(body: &crate::ModelBody, origin: Vec3, dir: Vec3, plane: &Plane) -> crate::Result<Vec<solidcraft_sketch::LinkGeom>> {
-    let runs = crate::kernel::axes::spun_profile(&body.body, origin, dir, plane, 240)?;
+    use cad_geom::axis_geom::{spun_in_plane, spun_mesh_samples};
+
+    const INTERVALS: u16 = 240;
     let mut out = Vec::new();
+    let Some(runs) = crate::kernel::axes::spun_profile(&body.body, origin, dir, plane, INTERVALS)? else {
+        if let Some(place) = spun_in_plane(plane, origin, dir) {
+            let mesh = body.mesh();
+            let points: Vec<_> = spun_mesh_samples(&mesh, origin, dir, INTERVALS).into_iter().map(place).collect();
+            if crate::kernel::stop_token().is_some_and(|stop| stop.is_cancelled()) {
+                return Err(crate::kernel::KernelError::Stopped("Spun Profile: cancelled".into()).into());
+            }
+            let tolerance = mesh.bounds().diagonal().max(1e-9) * 2e-3;
+            crate::project::fit_chain(&points, Some(tolerance), &mut out);
+        }
+        return Ok(out);
+    };
     if !runs.is_empty() {
         // Keep the sketch fitting tolerance, scaled by the body's own size.
         let tolerance = body.body.exact_bounds()?.diagonal().max(1e-9) * 2e-3;
@@ -752,8 +766,7 @@ mod tests {
                     })
                 })
                 .collect();
-            let sides: Vec<_> =
-                points.iter().zip(points.iter().cycle().skip(1)).map(|(&start, &end)| ProfileCurve::Line { start, end }).collect();
+            let sides: Vec<_> = points.iter().zip(points.iter().cycle().skip(1)).map(|(&start, &end)| ProfileCurve::Line { start, end }).collect();
             let wheel = extrude_curves(&sides, [0.0, 0.0, 1.0], 15.0, true).unwrap();
             let angle = f64::to_radians(tilt);
             let (sin, cos) = cad_geom::det::sin_cos(angle);

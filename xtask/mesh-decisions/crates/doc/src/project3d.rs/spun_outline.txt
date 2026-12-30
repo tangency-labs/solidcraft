@@ -1,0 +1,1 @@
+spins the outline of tilted bodies from display triangles when they exceed the exact section budget

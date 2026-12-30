@@ -1539,6 +1539,7 @@ impl Body {
     }
 
     /// Outer radii of exact sections normal to the axis, in runs of `[height, radius]`.
+    /// `None` if a tilted body exceeds the exact section budget.
     ///
     /// # Errors
     /// An invalid axis or a failed section or distance query.
