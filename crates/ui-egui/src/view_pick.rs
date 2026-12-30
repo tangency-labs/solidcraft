@@ -452,6 +452,14 @@ pub(crate) fn section_entry(planes: &[SectionPlane], o: Vec3, d: Vec3) -> Option
     (lo > 0.0 && lo < hi).then_some((lo, i))
 }
 
+/// The part of the segment from `a` to `b` the section keeps.
+pub(crate) fn section_kept_part(planes: &[SectionPlane], a: Vec3, b: Vec3) -> Option<(Vec3, Vec3)> {
+    let end = |p: Vec3, q: Vec3| {
+        if section_keeps(planes, p) { Some(p) } else { section_entry(planes, p, q - p).filter(|(t, _)| *t < 1.0).map(|(t, _)| p + (q - p) * t) }
+    };
+    Some((end(a, b)?, end(b, a)?))
+}
+
 /// A cut cap under a pick: where, in which body, and the plane it is a cut face of.
 pub(crate) struct CapHit {
     pub t: f64,

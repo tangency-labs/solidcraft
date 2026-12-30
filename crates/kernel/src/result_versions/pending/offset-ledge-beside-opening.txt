@@ -1,1 +1,0 @@
-offset: a shell opened beside a ledge narrower than its wall keeps the wall at the ledge's other side, and is no longer refused or too thin there (#41714)

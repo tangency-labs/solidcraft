@@ -9640,8 +9640,7 @@ pub fn active_view(app: &SolveApp) -> solidcraft_engine::sketch::SketchView {
 /// session's (or a sketch's Slice).
 pub fn section_planes(app: &SolveApp) -> Vec<SectionPlane> {
     if let Some(d) = app.dialog.as_ref().filter(|d| matches!(d.kind, crate::dialogs::Kind::Section { .. })) {
-        let state = section_preview_state(app, d);
-        return solidcraft_engine::section_cuts(&state.planes, &state.slices);
+        return section_preview_cuts(app, d);
     }
     match slice_plane(app) {
         Some((origin, normal)) => vec![SectionPlane { id: 0, origin, normal }],
@@ -9652,6 +9651,13 @@ pub fn section_planes(app: &SolveApp) -> Vec<SectionPlane> {
 /// The planes a Section Analysis dialog `d` would cut with if OK were pressed now.
 pub fn section_preview(app: &SolveApp, d: &crate::dialogs::Dialog) -> Vec<SectionPlane> {
     section_preview_state(app, d).planes
+}
+
+/// The half-spaces that preview hides, as [`section_planes`] gives them for the open dialog: for the
+/// canvas, which holds the dialog itself while it draws.
+pub(crate) fn section_preview_cuts(app: &SolveApp, d: &crate::dialogs::Dialog) -> Vec<SectionPlane> {
+    let state = section_preview_state(app, d);
+    solidcraft_engine::section_cuts(&state.planes, &state.slices)
 }
 
 /// The section a Section Analysis dialog `d` would leave if OK were pressed now.
@@ -14042,8 +14048,11 @@ pub fn sketch_point_at(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<(Vec2, 
     };
     // The drawn grid's crossing takes the whole cell. A click the point pick did not take
     // (outside the usual reach, and not a woken centre) must not land on that point, or
-    // `connect` joins it (#16346). The cursor's own place stays.
-    if snapped.1.is_none() && on_existing_sketch_point(&ss.sketch, snapped.0) { Some((lp, None)) } else { Some(snapped) }
+    // `connect` joins it (#16346). The cursor's own place stays. A snap to a point of the model does
+    // land there: its place on the plane can lie far from the cursor, as the axis of a round part
+    // on the sketch's origin does when the plane is above the part (#9678).
+    let model_point = crate::sketch_tools::projected_snap_at(snapped.0);
+    if snapped.1.is_none() && !model_point && on_existing_sketch_point(&ss.sketch, snapped.0) { Some((lp, None)) } else { Some(snapped) }
 }
 
 /// Whether `at` is an existing sketch point close enough for `connect` to join a new point to it.
@@ -14289,7 +14298,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     let form = crate::forms_prototype::open(app).then(|| crate::forms_prototype::view_pre(app, ui, rect));
     // In Form mode the view takes clicks but no drags: a drag on the cage or its gizmo is the Form's.
     let sense = if form.is_some() { Sense::click() } else { Sense::click_and_drag() };
-    let resp = ui.interact(rect, ui.scope_id().with("viewport"), sense);
+    let mut resp = ui.interact(rect, ui.scope_id().with("viewport"), sense);
+    crate::canvas::size_arrows::pass_click(app, &mut resp);
     // Where the primary button went down, from its own press event: egui forgets the press origin
     // with the release (a quick click can press and let go in one frame), and its origin is that
     // of whichever button went down last.

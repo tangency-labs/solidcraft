@@ -42,7 +42,6 @@ mod tool_definitions;
 pub(crate) use auto::Auto;
 pub(crate) use dense::angle_step;
 pub(crate) use dense::name_row;
-#[cfg(test)]
 pub(crate) use dense::primitive_label;
 pub(crate) use dense::{AXIS_OFFSETS, axis_offsets};
 pub(crate) use targets::AutoTargets;
@@ -936,7 +935,8 @@ pub struct HoleOpts {
     /// the hole keeps following it.
     pub clearance_follows: Option<(String, String)>,
     pub(crate) clearance_drafts: std::collections::BTreeMap<(String, usize), String>,
-    pub(crate) recess_drafts: crate::dialogs_hole::RecessDrafts,
+    /// Boxed: it would make the Hole window by far the largest of the dialogs.
+    pub(crate) recess_drafts: Box<crate::dialogs_hole::RecessDrafts>,
     /// A clearance counterbore's cap screw head, an index into
     /// [`crate::dialogs_hole::SCREW_HEADS`] (the command's `head`); 0: none, typed by hand.
     pub head: usize,
@@ -985,6 +985,11 @@ pub struct HoleOpts {
     pub far_depth: String,
     /// The far countersink's angle.
     pub far_angle: String,
+    /// The parameters whose value a pull in the model has changed (`hole_params`, #41261).
+    pub(crate) pulled: std::collections::BTreeSet<String>,
+    /// The commands made from the window run after those parameters have changed: its picks go by
+    /// name, as the parameters can move what they lie on.
+    pub(crate) picks_by_name: bool,
     /// A print allowance on the diameter, as typed (the command's `allowance`, #36051; empty:
     /// none).
     pub allowance: String,
@@ -1030,6 +1035,8 @@ impl Default for HoleOpts {
             far_diameter: "10 mm".into(),
             far_depth: "3 mm".into(),
             far_angle: "90 deg".into(),
+            pulled: Default::default(),
+            picks_by_name: false,
             allowance: String::new(),
         }
     }
@@ -1095,6 +1102,10 @@ pub struct Dialog {
     pub(crate) had_keyboard_focus: bool,
     /// A viewport press or click returns the keyboard after selection and canvas updates.
     pub(crate) restore_value_focus: bool,
+    /// Another control than the pick fields held the keyboard when the pick rows were last drawn
+    /// ([`keyboard_elsewhere`]), so none of them looks active. A click in the view that only
+    /// borrows the keyboard (`restore_value_focus`) leaves it as it is.
+    pub(crate) picks_idle: bool,
     /// A pick field was clicked into and waits for its pick: a click in the view that picks
     /// nothing leaves the keyboard with it instead of giving it to the first value (#10428).
     pub(crate) awaiting_pick: bool,
@@ -1232,11 +1243,14 @@ pub struct Dialog {
     /// Loft and Surface Loft: the shape handles the engine last gave and the one being dragged
     /// (#16528). UI state only, never saved or sent with a command.
     pub(crate) loft_shape: crate::loft_handles::LoftShape,
-    /// Plane Along Path: the handle's grip as this frame draws it, so a press there drags the
-    /// handle rather than navigating or picking, and where its position box last stood
-    /// (#26900). UI state only, never saved or sent.
-    pub(crate) path_plane_grip: Option<egui::Rect>,
-    pub(crate) path_plane_box: Option<egui::Pos2>,
+    /// Plane Along Path, Circular Pattern and Pattern on Path: the handle's grip as this frame
+    /// draws it, so a press there drags the handle rather than navigating or picking, and where
+    /// its value box last stood (#26900, #41262). UI state only, never saved or sent.
+    pub(crate) handle_grip: Option<egui::Rect>,
+    pub(crate) handle_box: Option<egui::Pos2>,
+    /// The parameter whose value a pattern's handle set last (#41262): the field then reads
+    /// `name = value`, which OK and the preview run as a change of that parameter.
+    pub(crate) pulled_parameter: Option<String>,
     /// Which opening of a dialog this is, new each time one opens: where it and its value box
     /// were dragged belongs to this opening only, so the next opens docked even on the very
     /// next frame (#22388).
@@ -1382,6 +1396,7 @@ fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCom
     if app.file_load_holds() || app.file_picker_busy() {
         return Err("a file operation is in progress".into());
     }
+    let last = app.session.undo.last().map(|step| step.id);
     // Move/Copy with Capture All Positions runs `occurrence.move(..., capture: false)` followed by
     // `component.capture_position`: coalesce into one Undo step so one Undo restores the pre-move state.
     if matches!(d.kind, Kind::Move { .. }) {
@@ -1396,9 +1411,25 @@ fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCom
     {
         // One command for each To point (#36933), one Undo for all the copies.
         prepared.coalesce_undo("Move/Copy Sketch Entities");
+    } else if crate::canvas::pattern_handles::parameter_change(app, d).is_some() {
+        // The parameter a pattern's handle pulled, and the pattern (#41262).
+        prepared.one_undo_step();
     }
+    let before = (app.session.doc.clone(), crate::undo_merge::UndoMark::of(&app.session.undo));
     let revision = app.session.revision;
     let replies = app.session.accept_commands(prepared).map_err(|e| e.to_string())?;
+    let command = if d.editing.is_some() { Some("timeline.redefine") } else { d.command() };
+    if crate::dialog_pulled_parameter::changes(d)
+        && let Some(command) = command.and_then(solidcraft_engine::find_command)
+    {
+        // The parameter pulled and the feature that uses it are one step (#41260). In Edit Feature
+        // the first of them goes back to the whole design, not to the editor's rolled back one.
+        crate::undo_merge::merge_undo(&mut app.session.undo, &before.0, &before.1, command.label);
+    }
+    // A parameter changed with the hole that is named by it (#41261) goes back with it.
+    if crate::hole_params::any(&d.kind) {
+        crate::hole_params::one_step(&mut app.session.undo, last);
+    }
     // Before the replies, so a notice one of them raises keeps its own Undo.
     app.drop_stale_undo(revision);
     app.big_operation = true;
@@ -1677,6 +1708,7 @@ impl Dialog {
             value_focus: None,
             had_keyboard_focus: false,
             restore_value_focus: false,
+            picks_idle: false,
             awaiting_pick: false,
             pick_refused: None,
             confirm: false,
@@ -1739,8 +1771,9 @@ impl Dialog {
             legacy_closed_sheet: false,
             drag_undo: Default::default(),
             loft_shape: Default::default(),
-            path_plane_grip: None,
-            path_plane_box: None,
+            handle_grip: None,
+            handle_box: None,
+            pulled_parameter: None,
             opened: next_opened(),
         }
     }
@@ -3270,7 +3303,7 @@ impl Dialog {
 
     /// Faces Shell will open, including the tangent chain. Keep the input itself as the
     /// user's picks so switching the option off, clearing, and editing all remain reversible.
-    fn shell_faces(&self, s: &Session) -> Option<std::sync::Arc<[Sel]>> {
+    pub(crate) fn shell_faces(&self, s: &Session) -> Option<std::sync::Arc<[Sel]>> {
         if !matches!(self.kind, Kind::Shell { .. }) || self.extra.get("tangent_chain").and_then(Value::as_bool) != Some(true) {
             return None;
         }
@@ -3451,6 +3484,9 @@ impl Dialog {
     /// lies on that face (a circle's centre) is taken at the point, as a points input picks it.
     pub(crate) fn candidate_on(&self, s: &Session, h: &Hit, snap: Option<&FaceSnap>) -> Option<Sel> {
         if let Kind::Section { placement, .. } = &self.kind {
+            if !section::takes_picks(s, self) {
+                return None;
+            }
             let item = self.active_input()?.accepts(h, s.active_sketch, |_, _| false)?;
             let r = section::reference(s, &item)?;
             return (placement.target == 0 || matches!(r, section::Reference::Point(_))).then_some(item);
@@ -4191,7 +4227,7 @@ impl Dialog {
     pub fn take_box(&mut self, s: &Session, sels: Vec<Sel>, add: bool) {
         self.drag_undo.picked();
         if let Kind::Section { placement, .. } = &self.kind {
-            if placement.target != 0 {
+            if placement.target != 0 || !section::takes_picks(s, self) {
                 return;
             }
             let mut items = if add { self.items() } else { Vec::new() };
@@ -4996,7 +5032,7 @@ pub(crate) fn sketch_path_curves(s: &Session, id: u64) -> Vec<Sel> {
 }
 
 /// The Profiles picks a whole sketch `id` stands for (`drawn_profiles`); none when it is no sketch.
-fn sketch_profiles(s: &Session, id: u64) -> Vec<Sel> {
+pub(crate) fn sketch_profiles(s: &Session, id: u64) -> Vec<Sel> {
     if !s.doc.feature(id).is_some_and(|f| matches!(f.kind, FeatureKind::Sketch { .. })) {
         return Vec::new();
     }
@@ -7326,6 +7362,9 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
     }
     if surrender {
         surrender_keyboard_focus(ui);
+    }
+    if !d.restore_value_focus {
+        d.picks_idle = keyboard_focus && !surrender;
     }
     if apply_pick_events(d, s, events) {
         ui.ctx().request_repaint();
@@ -9686,7 +9725,13 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                         apply_again = false;
                     }
                     crate::ui_kit::Action::Cancel => {
-                        if (!app.esc_handled && escape_routed_here) || !ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        let by_key = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+                        let ours = !app.esc_handled && escape_routed_here;
+                        // A size arrow being pulled goes back to where it was pressed first; its
+                        // value box has the keyboard meanwhile (#41195).
+                        if by_key && ours && app.applying.is_none() && crate::dialog_drag_undo::cancel_pull(&mut d) {
+                            app.esc_handled = true;
+                        } else if ours || !by_key {
                             cancel = true;
                         }
                     }
@@ -9764,6 +9809,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         ctx.request_repaint();
     }
     value_fields.extend(crate::ui_kit::canvas_value_fields(ctx));
+    crate::canvas::size_arrows::hole::note_field(ctx, &d);
     // Without value boxes in the view (#9479), the keyboard the window's opening or a pick gives
     // the box goes to the form's value field, once the form has drawn one.
     if d.focus && !crate::canvas::boxes_shown(ctx) && !value_fields.is_empty() {
@@ -9772,7 +9818,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     // A required pick still missing: neither a pick nor a click in the view (which asks for the
     // field the click took the keyboard from) gives it to a value field yet (#25925).
-    if d.awaits_required_pick() {
+    if d.awaits_required_pick() || (d.restore_value_focus && section::awaits_plane(&app.session, &d)) {
         d.restore_value_focus = false;
     }
     // The editor loses the keyboard while the click is still being handled, possibly in a later
@@ -9860,7 +9906,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         // Places the user just accumulated are cancelled first; the dialog closes on the next Esc.
         // While an apply computes, Escape belongs to that operation: this branch must not swallow
         // the press that ends it (#14205).
-        let cleared = app.applying.is_none() && d.cancel_pending_places();
+        // A size arrow being pulled goes back to where it was pressed, likewise (#41195).
+        let cleared = app.applying.is_none() && (d.cancel_pending_places() || crate::dialog_drag_undo::cancel_pull(&mut d));
         if !cleared {
             cancel = true;
         }
@@ -10022,6 +10069,10 @@ fn complete_dialog(app: &mut SolveApp, ctx: &egui::Context, mut d: Dialog, compl
             };
             crate::operations::ended(app, "apply", outcome);
         }
+    }
+    if applied {
+        crate::dialog_pulled_parameter::settle(&mut d);
+        crate::hole_params::settle(&mut d.kind);
     }
     if applied && apply_again {
         d.preselection = None;
@@ -11623,6 +11674,13 @@ fn fillet_face_params(s: &Session, p: &mut Value, picks: &[Sel], owner: Option<&
 /// An edited bounding solid's margin for each side, as `for_feature` keeps it in the dialog.
 const KEPT_MARGINS: &str = "kept_margins";
 
+/// Whether an edited bounding solid still has a margin of its own for each side: its Margin field
+/// is as it was, so none of them is what the field says.
+pub(crate) fn keeps_side_margins(d: &Dialog) -> bool {
+    let Kind::Stock { margin } = &d.kind else { return false };
+    d.extra.get(KEPT_MARGINS).and_then(|kept| kept.get("margin")).and_then(Value::as_str) == Some(margin.trim())
+}
+
 /// An edited fillet's own radius per edge, as `for_feature` keeps it in the dialog.
 const KEPT_EDGE_RADII: &str = "kept_edge_radii";
 
@@ -12384,6 +12442,25 @@ fn with_lengths_in_unit(app: &SolveApp, mut d: Dialog) -> Dialog {
 }
 
 fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(String, Value)>, String> {
+    // A pattern's handle pulled a parameter: its new value goes first, and the pattern keeps the
+    // parameter's name (#41262).
+    if let Some((named, change)) = crate::canvas::pattern_handles::parameter_change(app, d) {
+        let mut commands = commands_for_apply(app, &named, preview)?;
+        commands.insert(0, change);
+        return Ok(commands);
+    }
+    // A parameter an arrow was pulled on is set first: the feature is made with its new value.
+    let Some((own, parameter)) = crate::dialog_pulled_parameter::split(&app.session.doc, d) else {
+        return commands_without_parameter(app, d, preview);
+    };
+    let mut cmds = commands_without_parameter(app, &own, preview)?;
+    crate::dialog_pulled_parameter::follow_faces(&crate::open_meshing::session_world(&app.session), &own, &mut cmds);
+    cmds.insert(0, parameter);
+    Ok(cmds)
+}
+
+/// [`commands_for_apply`] for the dialog's own feature.
+fn commands_without_parameter(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(String, Value)>, String> {
     if let Some(matches) = &d.align_matches {
         return matches.commands(app, d, preview);
     }
@@ -12395,6 +12472,11 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
         && sels(d, 0).is_empty()
     {
         return Ok(vec![("timeline.delete".into(), json!({ "feature": id }))]);
+    }
+    // A parameter pulled in the Hole window is changed first (#41261), then the hole made with it.
+    if let Some((mut cmds, hole)) = crate::hole_params::split(&app.session.doc, d) {
+        cmds.extend(commands_for_apply(app, &hole, preview)?);
+        return Ok(cmds);
     }
     let mut normalized = d.clone();
     // The Name row (#18668): left blank it is the default name when making a feature and the name
@@ -12410,6 +12492,7 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
         crate::sketch_tools::projection_policy(app, command, params);
         crate::sketch_palette::construction_policy(app, command, params);
     }
+    crate::follow_sketch::apply(d, &mut cmds);
     exact_regions(d, &mut cmds);
     crate::op_auto::scope_targets(app, d, &mut cmds)?;
     if crate::hole_folder::active(d) {
@@ -12480,6 +12563,7 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
             if let Some((sketch, original)) = original_default
                 && !along_curves
                 && !d.profile_selection_changed
+                && !crate::follow_sketch::unticked(d)
                 && let Some(ss) = crate::open_meshing::session_world(&app.session).sketch(sketch.0)
             {
                 let mut ss = ss.clone();
@@ -12694,8 +12778,16 @@ pub fn preview_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value
 
 /// The unwrapped pattern command, with every member enabled for viewport picking.
 pub(crate) fn pattern_skip_params(app: &SolveApp, d: &Dialog) -> Option<(&'static str, Value)> {
-    let pattern = d.pattern_skip_command()?;
-    let (cmd, mut params) = apply_commands(app, d).ok()?.into_iter().next()?;
+    d.pattern_skip_command()?;
+    pattern_params(app, d)
+}
+
+/// The unwrapped command of a pattern's window, of whatever it copies, with no copy left out.
+pub(crate) fn pattern_params(app: &SolveApp, d: &Dialog) -> Option<(&'static str, Value)> {
+    let pattern = dense::command(&d.kind).filter(|_| is_pattern(&d.kind))?;
+    // The copies stand where a pulled parameter's new value puts them (#41262).
+    let valued = crate::canvas::pattern_handles::with_pulled_value(app, d);
+    let (cmd, mut params) = apply_commands(app, valued.as_ref().unwrap_or(d)).ok()?.into_iter().next()?;
     if cmd == "timeline.redefine" && params.get("command")?.as_str() == Some(pattern) {
         params = params.get_mut("params")?.take();
     } else if cmd != pattern {
@@ -12715,8 +12807,10 @@ fn clear_pattern_exclusions(params: &mut Value) {
 
 /// Preview all the editable copies, keeping the original command for OK and for a fallback
 /// when a skipped copy would make the full pattern fail.
-pub(crate) fn pattern_edit_all_copies(commands: &[(String, Value)]) -> Option<[(String, Value); 1]> {
-    let [(command, params)] = commands else { return None };
+pub(crate) fn pattern_edit_all_copies(commands: &[(String, Value)]) -> Option<Vec<(String, Value)>> {
+    // A parameter its handle pulled changes first (#41262).
+    let edit = usize::from(commands.first().is_some_and(|(command, _)| command == "parameters.change"));
+    let (change, [(command, params)]) = commands.split_at_checked(edit)? else { return None };
     if command != "timeline.redefine"
         || !matches!(
             params.get("command").and_then(Value::as_str),
@@ -12731,7 +12825,7 @@ pub(crate) fn pattern_edit_all_copies(commands: &[(String, Value)]) -> Option<[(
     }
     let mut all = params.clone();
     clear_pattern_exclusions(all.get_mut("params")?);
-    Some([(command.clone(), all)])
+    Some(change.iter().cloned().chain([(command.clone(), all)]).collect())
 }
 
 /// A wrapped Emboss edit keeps its profile guide in the saved author occurrence.
@@ -14262,20 +14356,22 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                     let kept = d.extra.get("position_exprs").filter(|k| face_point(x).is_some_and(|p| p == k["point"])).map(|k| k["at"].clone());
                     // A place snapped to a sketch point keeps the point, so the hole follows it (#2110).
                     let snapped = if kept.is_none() && !keep_position { single_hole_point(app, d, x) } else { None };
+                    let picked = |p| crate::hole_params::picked(s, opts, x, curved_face_point(s, x).unwrap_or(p));
                     places.extend(face_point(x).map(|p| match snapped {
-                        // A point off the face picks the face too, where the point lands on it.
+                        // A point off the face picks the face too, where the point lands on it: by its name
+                        // once a pulled parameter can have moved the face (#41261).
                         Some((sk, id)) if matches!(x, Sel::Face { point, .. } if opened_onto_face(d, sk, &id, *point) || point_off_place(s, sk, &id, *point)) => {
-                            json!({"sketch": sk, "points": [id], "single": true, "position": p})
+                            json!({"sketch": sk, "points": [id], "single": true, "position": crate::hole_params::picked(s, opts, x, p)})
                         }
                         Some((sk, id)) => json!({"sketch": sk, "points": [id], "single": true}),
-                        None => json!({ "position": kept.or_else(|| curved_face_point(s, x)).unwrap_or(p) }),
+                        None => json!({ "position": kept.unwrap_or_else(|| picked(p)) }),
                     }));
                 }
                 // Reference edges (#37) place the one hole by its distances from them, from where
                 // it was picked.
-                let references = crate::hole_refs::params(d);
+                let references = crate::hole_params::references(s, opts, d, crate::hole_refs::params(d));
                 if !references.is_empty() {
-                    let at = sels(d, 0).iter().find_map(face_point);
+                    let at = sels(d, 0).iter().find_map(|x| Some(crate::hole_params::picked(s, opts, x, face_point(x)?)));
                     match (places.as_mut_slice(), at) {
                         ([place], Some(at)) => *place = json!({"position": at, "references": references}),
                         _ => return Err("reference edges place one hole: pick one place on the face".into()),
@@ -14327,7 +14423,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                     params["direction"] = direction.clone();
                 }
                 if to_object_on(&d.inputs) {
-                    params["to"] = object_point(&d.inputs, TO_OBJECT).ok_or("select the object to drill to")?;
+                    let object = object_point(&d.inputs, TO_OBJECT).ok_or("select the object to drill to")?;
+                    let pick = d.inputs.iter().find(|i| i.label == TO_OBJECT).and_then(|i| i.items.first());
+                    params["to"] = pick.map_or(object.clone(), |pick| crate::hole_params::picked(s, opts, pick, object));
                 } else if !opts.all {
                     params["depth"] = json!(depth);
                 }
@@ -14843,6 +14941,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             if matches!(d.kind, Kind::Fillet { .. }) && (k == KEPT_EDGE_RADII || k == KEPT_START) {
                 continue;
             }
+            // What an arrow pulled: `commands_for_apply` sets the parameter.
+            if k == crate::dialog_pulled_parameter::PULLED {
+                continue;
+            }
             if k == KEPT_MARGINS {
                 if v.get("margin") == m.get("margin")
                     && let Some(sides) = v.get("margins")
@@ -14896,20 +14998,27 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
     Ok(vec![(cmd.to_string(), params)])
 }
 
+/// How much of a box's size along `axis` lies behind the point it is placed at on a face with
+/// this normal: none (or all) along the normal, half across it.
+pub(crate) fn box_behind(normal: Option<Vec3>, axis: Vec3) -> f64 {
+    match normal.map(|n| n.dot(axis)).filter(|d| d.abs() > 1.0 - 1e-9) {
+        Some(d) if d > 0.0 => 0.0,
+        Some(_) => 1.0,
+        None => 0.5,
+    }
+}
+
 /// The corner of a box placed at `p`: standing on a face whose normal is along an axis (centred
 /// on `p` across the face), otherwise centred on `p`. Sizes that are expressions stay
 /// expressions, so the box keeps standing on the face when they change.
 fn box_corner(s: &Session, fields: &[(&'static str, String)], p: Vec3, normal: Option<Vec3>) -> Value {
     let size =
         |k: &str| fields.iter().find(|f| f.0 == k).map(|f| crate::length_input::expression(&s.doc, &f.1, ValueKind::Length)).unwrap_or_default();
-    let along = |axis: Vec3| normal.map(|n| n.dot(axis)).filter(|d| d.abs() > 1.0 - 1e-9);
     let coord = |c: f64, size: String, axis: Vec3| {
-        // How much of the size lies behind `p`: none (or all) along the face normal, half across it.
-        let back = match along(axis) {
-            Some(d) if d > 0.0 => return json!(c),
-            Some(_) => 1.0,
-            None => 0.5,
-        };
+        let back = box_behind(normal, axis);
+        if back == 0.0 {
+            return json!(c);
+        }
         // A plain length ("20 mm", "2 in"; a bare number has the design's unit by now) gives a
         // plain number (mm).
         // A size typed as `l = 20` is placed by its value: `l` exists only once the box does.
@@ -15335,10 +15444,8 @@ fn coil_end_face(s: &Session, sel: &Sel) -> Option<(Vec3, Vec3, Option<f64>)> {
         .flatten()
 }
 
-/// A circular edge, a cylinder face or a round end face picked as a Coil's axis sets its Diameter
-/// field to the circle's, which can be typed over afterwards.
-fn coil_diameter_from_pick(s: &Session, kind: &mut Kind, sel: &Sel) {
-    let Kind::Primitive { cmd: "solid.coil", fields, .. } = kind else { return };
+/// The diameter of a circular edge, a cylinder face or a round end face picked as a Coil's axis.
+pub(crate) fn coil_picked_diameter(s: &Session, sel: &Sel) -> Option<f64> {
     let diameter = match sel {
         Sel::Edge { body, index, .. } => edge_circle(s, body, *index).map(|(_, _, r)| 2.0 * r),
         Sel::Face { body, index, .. } => coil_end_face(s, sel).and_then(|(_, _, d)| d).or_else(|| {
@@ -15354,7 +15461,14 @@ fn coil_diameter_from_pick(s: &Session, kind: &mut Kind, sel: &Sel) {
         }),
         _ => None,
     };
-    if let Some(d) = diameter.filter(|d| d.is_finite() && *d > 0.0)
+    diameter.filter(|d| d.is_finite() && *d > 0.0)
+}
+
+/// A pick with a diameter ([`coil_picked_diameter`]) sets the Coil's Diameter field to it, which can
+/// be typed over afterwards.
+fn coil_diameter_from_pick(s: &Session, kind: &mut Kind, sel: &Sel) {
+    let Kind::Primitive { cmd: "solid.coil", fields, .. } = kind else { return };
+    if let Some(d) = coil_picked_diameter(s, sel)
         && let Some(field) = fields.iter_mut().find(|(key, _)| *key == "diameter")
     {
         field.1 = crate::length_input::model(&s.doc, d);

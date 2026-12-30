@@ -3733,3 +3733,79 @@ fn an_unchanged_edit_keeps_the_default_profile_rule() {
     let commands = crate::dialogs::apply_commands(&h.app, &d).unwrap();
     assert!(commands[0].1["params"]["profiles"].is_array(), "{:?}", commands[0]);
 }
+
+/// Follow Sketch (#8200): off, an Extrude of every profile of its sketch keeps those profiles; on, a
+/// profile drawn later is part of it. Its editor shows it ticked, unticking it saves the profiles
+/// the sketch has then, and picking a profile by hand unticks it.
+#[test]
+fn an_extrude_can_follow_what_is_drawn_in_its_sketch_later() {
+    let draw = |h: &mut Harness, x: i32| {
+        h.app.run("sketch.edit", json!({"sketch":"Base"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[x,0],"p1":[x + 10,10]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.frames(4);
+    };
+    let volume = |h: &Harness| -> f64 {
+        let state = h.app.session.world_state().unwrap();
+        state.bodies.iter().map(|b| solidcraft_engine::doc::kernel::measure(&b.body).unwrap().volume).sum()
+    };
+    let follows = |h: &Harness| {
+        let FeatureKind::Extrude { profiles, .. } = &h.app.session.doc.find_feature("Depth").unwrap().kind else { panic!("extrude") };
+        profiles.is_drawn_material()
+    };
+    let ticked = |h: &Harness| crate::follow_sketch::on(&h.app.session, h.app.dialog.as_ref().unwrap());
+    let tick = |h: &mut Harness| h.step(&json!({"click":{"handle":"dialog:ui.follow_sketch"}})).unwrap();
+    for follow in [false, true] {
+        let mut h = Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY","name":"Base"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[10,10]})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[20,0],"p1":[30,10]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let sketch = h.app.session.doc.find_feature("Base").unwrap().id;
+        h.app.session.selection = vec![solidcraft_engine::Sel::Profile { sketch, index: 0 }];
+        h.app.start("solid.extrude");
+        let dialog = h.app.dialog.as_mut().unwrap();
+        if let crate::dialogs::Kind::Extrude { distance, .. } = &mut dialog.kind {
+            *distance = "10 mm".into();
+        }
+        dialog.extra.insert("name".into(), json!("Depth"));
+        h.frames(8);
+        assert!(!ticked(&h), "off at the start");
+        if follow {
+            tick(&mut h);
+            assert!(ticked(&h));
+            assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items.len(), 2, "both profiles are taken");
+        }
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+        assert_eq!(follows(&h), follow);
+        assert!((volume(&h) - if follow { 2000.0 } else { 1000.0 }).abs() < 1e-7, "{}", volume(&h));
+        draw(&mut h, 40);
+        assert!((volume(&h) - if follow { 3000.0 } else { 1000.0 }).abs() < 1e-7, "{}", volume(&h));
+        if !follow {
+            continue;
+        }
+        // An edit that leaves it alone keeps it.
+        open(&mut h);
+        assert!(ticked(&h), "the editor shows it");
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(follows(&h));
+        // Picking a profile by hand unticks it.
+        open(&mut h);
+        let mut dialog = h.app.dialog.take().unwrap();
+        let first = dialog.inputs[0].items[0].clone();
+        dialog.active = 0;
+        dialog.pick(&h.app.session, first);
+        h.app.dialog = Some(dialog);
+        assert!(!ticked(&h));
+        h.step(&json!({"widget":"Cancel"})).unwrap();
+        // Unticked, it stays with what is drawn now.
+        open(&mut h);
+        tick(&mut h);
+        assert!(!ticked(&h));
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(!follows(&h));
+        draw(&mut h, 60);
+        assert!((volume(&h) - 3000.0).abs() < 1e-7, "{}", volume(&h));
+    }
+}
