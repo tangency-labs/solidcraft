@@ -59,6 +59,7 @@ assembly.drag_scope               the window's choice of what a drag moves: no g
 assembly.intended_contact.add     saved intended contacts: no geometry, tested in crates/engine/src/cmd/interference_tests.rs
 assembly.intended_contact.list    saved intended contacts: no geometry, tested in crates/engine/src/cmd/interference_tests.rs
 assembly.intended_contact.remove  saved intended contacts: no geometry, tested in crates/engine/src/cmd/interference_tests.rs
+assembly.placements               read-only placement paths and transforms, tested in crates/engine/tests/unit/schema/component_tests.rs
 assembly.propagate                updates linked designs on disk, no geometry of its own: crates/engine/src/cmd/where_used_tests.rs
 assembly.stability                 read-only statics over the mass properties; closed-form chassis, payload and study cases in crates/engine/tests/unit/cmd/assembly_stability_tests.rs
 bend_note.delete                  bend notes: no geometry, tested in crates/engine/src/cmd/sheet_tests.rs

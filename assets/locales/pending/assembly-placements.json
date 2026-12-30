@@ -4,5 +4,17 @@
   },
   "ja": {
     "cmd.assembly.placements": "アセンブリの配置を一覧表示"
+  },
+  "ar": {
+    "cmd.assembly.placements": "عرض مواضع المكونات في التجميع"
+  },
+  "he": {
+    "cmd.assembly.placements": "הצגת מיקומי הרכיבים במכלול"
+  },
+  "vi": {
+    "cmd.assembly.placements": "Liệt kê vị trí các thành phần trong cụm lắp ráp"
+  },
+  "zh": {
+    "cmd.assembly.placements": "列出装配中各零部件的位置"
   }
 }
