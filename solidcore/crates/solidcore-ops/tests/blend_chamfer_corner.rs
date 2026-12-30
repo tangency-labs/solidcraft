@@ -4994,10 +4994,16 @@ fn a_slot_in_the_other_wall_does_not_let_a_round_past_a_duct_between_its_foot_ch
     let e = [edge_at(&b, [0.0, 0.0, 11.0])];
     let refused = blend(&b, Blend::Round, &e, &[3.0], &[], Corners::Filled).unwrap_err();
     assert!(
-        refused.to_string().contains("then cut the opening"),
+        refused
+            .to_string()
+            .contains("it builds at a Radius of 1.499"),
         "{refused}"
     );
     assert_eq!(b.to_record().unwrap().0, before);
+    // short of the duct at 1.5 the round builds, as the refusal says
+    blend(&b, Blend::Round, &e, &[1.499], &[], Corners::Filled).unwrap();
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
 }
 
 /// Requesting `ChamferCorner::Facet` on a 6x6x6 cube's 12 edges at `d = 3.0` (the limit that

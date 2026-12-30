@@ -780,10 +780,7 @@ pub fn in_opening(
         }
         if matches!(surface.kind(), SurfaceKind::Plane(_)) {
             // Extrema of a linear functional over a bounded planar face lie on its boundary.
-            if crate::query::api_queries::face_get_boundary_loops(missing, f)?
-                .edges
-                .is_empty()
-            {
+            if face_get_boundary_loops(missing, f)?.edges.is_empty() {
                 return Ok(false);
             }
         } else {
