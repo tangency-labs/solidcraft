@@ -1253,7 +1253,7 @@ Where the currently shown distance runs between two definite points (two picked 
 or a point and a centre), or between two faces with **Part axes** on (handle `measure:part_axes`), the
 viewport also shows an X/Y/Z-aligned dimension chain between them, with each world-axis distance
 labelled separately as an absolute value (including zero).
-It uses the design's units, independently of the view or sketch plane.
+It uses the design's units and length precision, independently of the view or sketch plane.
 Preferences → Graphics → **Show X/Y/Z distances** controls these extra lines and
 labels (default on, saved between runs). Set `ui.prefs {"measure_axis_distances": false}`
 to hide them while keeping the total distance and the dialog's ΔX/ΔY/ΔZ values. These

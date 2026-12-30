@@ -4175,10 +4175,12 @@ impl MeasureLabels {
     }
 }
 
-/// Label `i`, drawn at `rect`, follows a drag of the pointer; a double-click puts it back.
-fn drag_label(ui: &mut egui::Ui, labels: &mut MeasureLabels, i: usize, rect: egui::Rect) {
+/// Label `i`, drawn at `rect`, follows a drag of the pointer; a double-click puts it back. Over it, a
+/// tooltip has the measured value as the panel's Copy gives it.
+fn drag_label(ui: &mut egui::Ui, labels: &mut MeasureLabels, i: usize, rect: egui::Rect, value: &Measured) {
     labels.set_drawn(i, rect);
     let r = crate::motion::handle(ui, rect, egui::Id::unique(("sc_measure_label", i)), egui::Sense::click_and_drag());
+    let r = if r.dragged() { r } else { r.backing_on_hover_text(&value.copied) };
     if r.dragged() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
     } else if r.hovered() {
@@ -4250,11 +4252,8 @@ fn measure_line(
         measure_end(painter, s);
     }
     let mid = sa + (sb - sa) * 0.5;
-    let galley = painter.layout_no_wrap(
-        Measured::mm_dual(app, d, 1, dual).shown,
-        egui::FontId::proportional(solidcraft_theme::Tokens::get().font_label),
-        t.text,
-    );
+    let value = Measured::mm_dual(app, d, 1, dual);
+    let galley = painter.layout_no_wrap(value.shown.clone(), egui::FontId::proportional(solidcraft_theme::Tokens::get().font_label), t.text);
     let own = egui::Rect::from_min_size(mid + vec2(10.0, -14.0), galley.size() + vec2(10.0, 6.0));
     let rect = moved_label(proj, own, labels.offset(0));
     let numbers = pick_numbers(painter, sa, sb, rect);
@@ -4267,7 +4266,7 @@ fn measure_line(
     }
     painter.rect(rect, t.radius_sm.saturating_sub(1), t.overlay, t.control_border_stroke(t.border), egui::StrokeKind::Inside);
     painter.galley(rect.min + vec2(5.0, 3.0), galley, t.text);
-    drag_label(ui, labels, 0, rect);
+    drag_label(ui, labels, 0, rect, &value);
 }
 
 /// The dot at an end of a measured line, and on the edge under a fillet's or chamfer's arrow.
@@ -4316,7 +4315,8 @@ fn measure_spacing(
             number(g + 1, sb);
         }
         let mid = sa + (sb - sa) * 0.5;
-        let galley = painter.layout_no_wrap(Measured::mm_dual(app, d, 1, dual).shown, font.clone(), t.text);
+        let value = Measured::mm_dual(app, d, 1, dual);
+        let galley = painter.layout_no_wrap(value.shown.clone(), font.clone(), t.text);
         let own = egui::Rect::from_center_size(mid + vec2(0.0, -16.0), galley.size() + vec2(10.0, 6.0));
         let rect = moved_label(proj, own, labels.offset(PAIR_LABELS + g));
         crate::scenario::publish_target(&format!("measure:gap:{}", g + 1), rect);
@@ -4331,7 +4331,7 @@ fn measure_spacing(
             egui::StrokeKind::Inside,
         );
         painter.galley(rect.min + vec2(5.0, 3.0), galley, t.text);
-        drag_label(ui, labels, PAIR_LABELS + g, rect);
+        drag_label(ui, labels, PAIR_LABELS + g, rect, &value);
     }
 }
 
@@ -4425,7 +4425,8 @@ fn measure_components(
             (total.center(), vec2(20.0, 20.0))
         };
         // Named as the panel's rows name them.
-        let text = format!("Δ{}: {}", axis.to_uppercase(), Measured::mm_dual(app, distance, 1, dual).shown);
+        let value = Measured::mm_dual(app, distance, 1, dual);
+        let text = format!("Δ{}: {}", axis.to_uppercase(), value.shown);
         let galley = painter.layout_no_wrap(text, egui::FontId::proportional(solidcraft_theme::Tokens::get().font_label), t.text);
         let size = galley.size() + vec2(10.0, 6.0);
         let bounds = proj.rect.shrink(4.0);
@@ -4460,7 +4461,7 @@ fn measure_components(
         painter.galley(rect.min + vec2(5.0, 3.0), galley, t.text);
         let handle = format!("measure:label:{axis}");
         crate::scenario::publish_target(&handle, rect);
-        drag_label(ui, labels, i + 1, rect);
+        drag_label(ui, labels, i + 1, rect, &value);
     }
 }
 

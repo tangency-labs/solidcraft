@@ -6,10 +6,14 @@
 //! (#37717).
 //! Computed off the window thread from a copy of the session ([`measurement_rows::measure`]) whenever
 //! the selection or the design changes; nothing shows while it computes, or for a selection with
-//! nothing to measure. A click copies the readout; on the distance between two points or centres it
+//! nothing to measure. With the Measure tool open it shows what the panel measured, and asks for a pick
+//! while there is none. A click copies the readout; on the distance between two points or centres it
 //! also opens or closes their X, Y and Z distances (#24308), the Measure tool's ΔX, ΔY and ΔZ, drawn in the view as the
 //! Measure tool draws them.
 
+use std::borrow::Cow;
+
+use crate::dialogs::{Dialog, Kind};
 use crate::ui_kit::BackingTooltipExt as _;
 use serde_json::Value;
 use solidcraft_engine::Sel;
@@ -50,8 +54,18 @@ impl QuickMeasure {
 
     /// The readout's lines: each a label and its value.
     fn rows(&self, app: &SolveApp) -> Vec<(String, Measured)> {
-        let Some(r) = &self.result else { return Vec::new() };
-        rows(app, r, self.details)
+        self.measured(app).map(|r| rows(app, &r, self.details)).unwrap_or_default()
+    }
+
+    /// The measurement on show: the open Measure tool's, else the selection's.
+    fn measured<'a>(&'a self, app: &'a SolveApp) -> Option<Cow<'a, Value>> {
+        if !wanted(app) {
+            return None;
+        }
+        match measure_tool(app) {
+            Some(tool) => in_panel(tool),
+            None => self.result.as_ref().map(Cow::Borrowed),
+        }
     }
 
     /// The measurement whose X, Y and Z distances are open, for the view to draw them.
@@ -65,12 +79,33 @@ fn has_offsets(r: &Value) -> bool {
     measurement_rows::quick(r, true).iter().any(Row::is_offset)
 }
 
-/// Is the readout wanted at all: the preference, a design shown, no Measure tool saying the same.
+/// Is the readout wanted at all: the preference, and a design shown.
 fn wanted(app: &SolveApp) -> bool {
-    app.preferences.quick_measure
-        && !app.home.open
-        && !crate::render_workspace::active(app)
-        && !app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Measure { .. }))
+    app.preferences.quick_measure && !app.home.open && !crate::render_workspace::active(app)
+}
+
+/// The open Measure tool.
+fn measure_tool(app: &SolveApp) -> Option<&Dialog> {
+    app.dialog.as_ref().filter(|d| matches!(d.kind, Kind::Measure { .. }))
+}
+
+/// What the Measure tool's panel shows the rows of: its Loop area mode leaves out how round edges are
+/// spaced.
+fn in_panel(tool: &Dialog) -> Option<Cow<'_, Value>> {
+    let Kind::Measure { result: Some(result), enclosed, .. } = &tool.kind else { return None };
+    let mut result = Cow::Borrowed(result);
+    if *enclosed
+        && result["spacing"].is_object()
+        && let Some(r) = result.to_mut().as_object_mut()
+    {
+        r.remove("spacing");
+    }
+    Some(result)
+}
+
+/// Is the Measure tool waiting for its first pick?
+fn nothing_picked(app: &SolveApp) -> bool {
+    measure_tool(app).is_some_and(|tool| tool.inputs.first().is_none_or(|input| input.items.is_empty()))
 }
 
 /// Can `sel` be measured here? A sketch's curves, points and regions are, open or only shown, and
@@ -96,10 +131,11 @@ fn measurable(sel: &Sel) -> bool {
     )
 }
 
-/// Each frame: start measuring a selection that changed, take a measurement that is in.
+/// Each frame: start measuring a selection that changed, take a measurement that is in. The Measure tool
+/// measures its own picks.
 pub(crate) fn poll(app: &mut SolveApp, ctx: &egui::Context) {
     let selection: Vec<Sel> = app.session.selection.iter().filter(|s| measurable(s)).cloned().collect();
-    if !wanted(app) || selection.is_empty() || selection.len() != app.session.selection.len() {
+    if !wanted(app) || measure_tool(app).is_some() || selection.is_empty() || selection.len() != app.session.selection.len() {
         app.quick_measure = QuickMeasure::default();
         return;
     }
@@ -169,11 +205,21 @@ fn rows(app: &SolveApp, r: &Value, offsets: bool) -> Vec<(String, Measured)> {
     measurement_rows::quick(r, offsets).into_iter().map(shown).collect()
 }
 
+/// The text a click on the readout copies: a line for each row, with its value in full.
+fn copied(rows: &[(String, Measured)]) -> String {
+    rows.iter().map(|(label, value)| format!("{label} {}", value.copied).trim_end().to_owned()).collect::<Vec<_>>().join("\n")
+}
+
 /// The readout in the bottom right corner of the view, above History, kept clear of `taken` (the
 /// panels and cards over the view, the navigation bar): left of one standing along the right edge,
 /// above any other. Returns where it is.
 pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, view: egui::Rect, taken: &[egui::Rect]) -> Option<egui::Rect> {
-    let rows = app.quick_measure.rows(app);
+    let mut rows = app.quick_measure.rows(app);
+    // Ticked in the panel before anything is picked, the readout still comes up where it will be.
+    let waiting = wanted(app) && nothing_picked(app);
+    if waiting {
+        rows = vec![(tr!("measure.quick_nothing").to_owned(), Measured::default())];
+    }
     if rows.is_empty() || !view.is_finite() || !view.is_positive() {
         return None;
     }
@@ -181,7 +227,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, view: egui::Rect, taken: &
     let painter = ui.painter().clone();
     let font = egui::FontId::proportional(t.font_label);
     let pad = egui::vec2(t.space_8, t.space_4);
-    let gap = t.space_8;
+    let gap = if waiting { 0.0 } else { t.space_8 };
     // The X, Y and Z rows in the colours of their paths in the view.
     let axes = [t.axis_x, t.axis_y, t.axis_z];
     let label_color = |label: &str| {
@@ -211,32 +257,30 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, view: egui::Rect, taken: &
     if !view.contains_rect(r) {
         return None;
     }
-    let pair = app.quick_measure.result.as_ref().is_some_and(has_offsets);
-    let tip = if pair { tr!("measure.quick_copy_xyz") } else { tr!("measure.quick_copy") };
-    let note = app.quick_measure.result.as_ref().and_then(measurement_rows::approximate_note);
-    let tip = note.map_or_else(|| tip.to_string(), |note| format!("{note}\n{tip}"));
-    let response = ui.interact(r, egui::Id::unique("sc_quick_measure"), egui::Sense::click()).backing_on_hover_text(tip);
+    // The Measure tool draws the X, Y and Z distances itself.
+    let pair = measure_tool(app).is_none() && app.quick_measure.result.as_ref().is_some_and(has_offsets);
+    let response = ui.interact(r, egui::Id::unique("sc_quick_measure"), egui::Sense::click());
+    let response = if waiting {
+        response
+    } else {
+        let tip = if pair { tr!("measure.quick_copy_xyz") } else { tr!("measure.quick_copy") };
+        let note = app.quick_measure.measured(app).and_then(|r| measurement_rows::approximate_note(&r));
+        response.backing_on_hover_text(note.into_iter().chain([copied(&rows), tip.to_string()]).collect::<Vec<_>>().join("\n"))
+    };
     crate::scenario::publish_rect("measure:quick", r);
-    painter.rect_filled(r, t.radius_sm, if response.hovered() { t.hover } else { t.overlay });
+    painter.rect_filled(r, t.radius_sm, if response.hovered() && !waiting { t.hover } else { t.overlay });
     painter.rect_stroke(r, t.radius_sm, egui::Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
     for (i, (label, value)) in galleys.into_iter().enumerate() {
         let y = r.top() + pad.y + row_h * i as f32;
         painter.galley(egui::pos2(r.left() + pad.x, y), label, t.text_dim);
         painter.galley(egui::pos2(r.right() - pad.x - value.size().x, y), value, t.text);
     }
-    if response.clicked() {
+    if response.clicked() && !waiting {
         if pair {
             app.quick_measure.details = !app.quick_measure.details;
             app.quick_measure.labels = Default::default();
         }
-        let text = app
-            .quick_measure
-            .rows(app)
-            .iter()
-            .map(|(label, value)| format!("{label} {}", value.copied).trim_end().to_owned())
-            .collect::<Vec<_>>()
-            .join("\n");
-        ui.ctx().copy_text(text);
+        ui.ctx().copy_text(copied(&app.quick_measure.rows(app)));
         app.set_status(tr!("measure.quick_copied"), false);
     }
     Some(r)

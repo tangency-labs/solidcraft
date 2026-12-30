@@ -103,10 +103,10 @@ its own setting, as with Component Colors. Scripts and agents use `inspect.surfa
 it on or off and `inspect.face_kernel_info` for the same data.
 
 **Quick measurement** shows the size of your selection in the bottom right corner of the view,
-above History. It is off by default. To turn it on, open Measure (**I**), tick
-**Quick measurement on selection** and close Measure. You can also use **Display › Show › Quick measurement**
-on the navigation bar, press **S** and search for **Quick Measurement**, or use
-**Preferences › Graphics › In the view › Quick measurement**. All four controls change the same setting.
+above History. It is off by default. To turn it on, open Measure (**I**) and tick
+**Show Quick Measurement** at the top of the panel. You can also use
+**Display › Show › Quick measurement** on the navigation bar, press **S** and search for
+**Quick Measurement**, or use **Preferences › Graphics › In the view › Quick measurement**. All four controls change the same setting.
 
 Select an edge for its length, a circle for its diameter and radius, a face for its area and
 perimeter, or a point for its position. Select two items for their distance or angle. Select three or
@@ -130,12 +130,11 @@ The Measure tool (**I**) does more, in three modes:
   loop; they must belong to one body and lie in one plane.
 
 **Dual units** adds inches to every measurement, or millimetres in a design in inches or feet.
-**Quick measurement on selection** turns the readout in the view on or off.
 
-Measure and Quick measurement show a length to a millionth of a millimetre, whatever **Length
-decimals** in Preferences is set to, with no zeros added: `10 mm`, `1.2 mm`. A value that goes on is
-rounded and ends in "…", such as `1.414214… mm`. The copy button beside each value in Measure copies it
-as shown, or with more of its digits where it ends in "…": `1.4142135624 mm`.
+Measure and Quick measurement show their values rounded to **Length decimals** and **Angle decimals**
+in Preferences, such as `1.41 mm`. Rest the pointer on a value to see it in full: `1.4142135624 mm`.
+The copy button beside each value in Measure copies the same text, and so does a click on the quick
+measurement.
 
 With Quick measurement on, Shift-click two or more edges or sketch curves to see their total
 length and count, including arc lengths. The curves need not be connected. Two edges also
@@ -144,7 +143,8 @@ and the perimeter. Selecting three or more faces or sketch regions shows their t
 
 Quick measurement is a short form of Measure: whatever it shows, Measure shows too for the same
 selection, by the same name. Select first and then press **I** to see the rest: the greatest distance,
-the size of each item, each gap between holes and a face's outer and inner perimeter.
+the size of each item, each gap between holes and a face's outer and inner perimeter. While Measure
+is open, the readout shows what you picked there.
 
 **Scale bar** (off by default; turn it on in the View menu at the right end of the navigation bar): the view's
 bottom left corner shows a bar and the length it stands for, such as `20 mm`. The length is a round

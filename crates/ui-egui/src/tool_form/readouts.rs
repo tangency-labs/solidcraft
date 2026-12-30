@@ -1,6 +1,6 @@
 //! Named values that can be copied: rows whose names, values and Copy buttons line up, or names that
 //! wrap to the width.
-use crate::ui_kit;
+use crate::ui_kit::{self, BackingTooltipExt as _};
 use egui::{Align, Layout, Rect, pos2, vec2};
 use solidcraft_theme::Tokens;
 use solidcraft_ui_intent::form::Readout;
@@ -48,8 +48,8 @@ pub(super) fn wrapped(ui: &mut egui::Ui, namespace: &str, rows: &[Readout], hove
 
 /// Rows of a name, its value and its Copy button, each in line with the other rows' and with those of
 /// the readouts above and below: names from the left after the room for a mark, values up to the
-/// buttons at the right edge. A row to choose has its mark filled when it is the one shown. A value
-/// that does not fit beside its name goes under it, and the second unit's always does.
+/// buttons at the right edge. A row to choose has its mark filled when it is the one shown. Over a row
+/// that can be copied, a tooltip has the text that Copy gives. A value that does not fit beside its name goes under it, and the second unit's always does.
 pub(super) fn lined_up(ui: &mut egui::Ui, namespace: &str, rows: &[Readout], chosen: &mut Option<usize>, hovered: &mut Option<usize>) {
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
@@ -119,6 +119,10 @@ fn lined_up_row(ui: &mut egui::Ui, namespace: &str, entry: &Readout) -> (Rect, b
         crate::scenario::publish_rect(&format!("dialog:report:{key}:secondary"), rect);
     }
     if *copy {
+        // Up to the button, whose own tooltip says what it does, and beside the list, whose other rows
+        // stay readable.
+        let words = Rect::from_min_max(row.min, pos2(right, row.bottom()));
+        ui.interact(words, response.id.with("whole"), egui::Sense::hover()).backing_on_hover_text_beside(row, &entry.copy_text);
         let middle = pos2(row.right() - button / 2.0, row.top() + line / 2.0);
         copy_button(ui, namespace, entry, Rect::from_center_size(middle, vec2(button, button)));
     }

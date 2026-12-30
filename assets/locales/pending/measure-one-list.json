@@ -1,5 +1,6 @@
 {
   "en": {
+    "measure.quick_nothing": "Select something to measure",
     "measure.mode": "Mode",
     "measure.mode_items": "One or two",
     "measure.mode_spacing": "Hole spacing",
@@ -15,6 +16,7 @@
     "measure.plane_to_centre": "Plane to center"
   },
   "de": {
+    "measure.quick_nothing": "Etwas zum Messen auswählen",
     "measure.mode": "Modus",
     "measure.mode_items": "Eins oder zwei",
     "measure.mode_spacing": "Lochabstand",
@@ -30,6 +32,7 @@
     "measure.plane_to_centre": "Ebene zum Mittelpunkt"
   },
   "ja": {
+    "measure.quick_nothing": "測定する要素を選択してください",
     "measure.mode": "モード",
     "measure.mode_items": "1つか2つ",
     "measure.mode_spacing": "穴の間隔",
@@ -45,6 +48,7 @@
     "measure.plane_to_centre": "平面から中心まで"
   },
   "ko": {
+    "measure.quick_nothing": "측정할 항목을 선택하세요",
     "measure.mode": "모드",
     "measure.mode_items": "하나 또는 둘",
     "measure.mode_spacing": "구멍 간격",
@@ -60,6 +64,7 @@
     "measure.plane_to_centre": "평면에서 중심까지"
   },
   "zh": {
+    "measure.quick_nothing": "选择要测量的对象",
     "measure.mode": "模式",
     "measure.mode_items": "一个或两个",
     "measure.mode_spacing": "孔间距",
@@ -75,6 +80,7 @@
     "measure.plane_to_centre": "平面到圆心"
   },
   "vi": {
+    "measure.quick_nothing": "Chọn đối tượng để đo",
     "measure.mode": "Chế độ",
     "measure.mode_items": "Một hoặc hai",
     "measure.mode_spacing": "Khoảng cách lỗ",
@@ -90,6 +96,7 @@
     "measure.plane_to_centre": "Từ mặt phẳng đến tâm"
   },
   "he": {
+    "measure.quick_nothing": "בחר משהו למדידה",
     "measure.mode": "מצב",
     "measure.mode_items": "אחד או שניים",
     "measure.mode_spacing": "מרווח חורים",
@@ -105,6 +112,7 @@
     "measure.plane_to_centre": "מהמישור למרכז"
   },
   "ar": {
+    "measure.quick_nothing": "حدد شيئًا لقياسه",
     "measure.mode": "الوضع",
     "measure.mode_items": "واحد أو اثنان",
     "measure.mode_spacing": "تباعد الثقوب",

@@ -9158,7 +9158,7 @@ pub(crate) fn card_width(d: &Dialog) -> f32 {
     } else if matches!(d.kind, Kind::Weld(_)) {
         t.form_card_width + 2.0 * (t.space_24 + t.space_16)
     } else if matches!(d.kind, Kind::Measure { .. }) {
-        // Room for a name such as "Center to center" beside a value with all its decimals.
+        // Room for the three modes on one row.
         t.form_card_width + t.space_24
     } else if matches!(d.kind, Kind::Frame(_)) {
         // Room for a corner override's type, Flip and bin on one row.

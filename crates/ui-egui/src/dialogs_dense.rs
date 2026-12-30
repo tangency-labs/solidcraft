@@ -1081,6 +1081,9 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     }
     placement_row(d, host, app);
     delete_mode_row(app, d, host);
+    if matches!(d.kind, Kind::Measure { .. }) {
+        quick_measure_row(app, host);
+    }
     split_trim::mode(host, d);
     crate::dialogs_sweep::grow_loft_rails(d);
     if crate::hole_refs::takes(d) {
@@ -2968,16 +2971,13 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::Measure { result, show, dual_units, part_axes, spacing, enclosed, labels, at, .. } => {
             let drawn = labels.hovered_axis;
             let names = measured_names(app, d.inputs.first().map_or(&[], |input| &input.items));
-            let (mode, mut quick) = ((*spacing, *enclosed), app.preferences.quick_measure);
-            let options = MeasureOptions { dual: dual_units, part_axes, quick: &mut quick, spacing, enclosed };
+            let mode = (*spacing, *enclosed);
+            let options = MeasureOptions { dual: dual_units, part_axes, spacing, enclosed };
             measure_rows(app, host, result.as_ref(), &names, show, options, &mut labels.hovered_axis);
             // The same open chain gives a length or a refusal, depending on the request.
             if mode != (*spacing, *enclosed) {
                 *at = None;
                 host.request_repaint();
-            }
-            if quick != app.preferences.quick_measure {
-                let _ = app.run("view.quick_measure", json!({"on":quick}));
             }
             // The view was painted before these rows: paint it again for the new hover.
             if labels.hovered_axis != drawn {
@@ -3277,11 +3277,28 @@ fn area_moment_rows(app: &SolveApp, moments: &Value, dual: bool) -> Vec<Readout>
         .collect()
 }
 
+/// Quick measurement, a preference about the view and not about what is picked here: it is over the
+/// panel's picks and not among the options that change how they are measured.
+fn quick_measure_row(app: &mut SolveApp, host: &mut impl ToolBody) {
+    let mut on = app.preferences.quick_measure;
+    render(
+        host,
+        [
+            Field::toggle("quick_measure", tr!("measure.quick_on_selection"), &mut on)
+                .with_help(tr!("help.view.quick_measure"))
+                .target("measure:quick_measure"),
+            Field::content("quick_measure_divider", crate::tool_form::Content::Divider),
+        ],
+    );
+    if on != app.preferences.quick_measure {
+        let _ = app.run("view.quick_measure", json!({"on": on}));
+    }
+}
+
 /// What the Measure panel's options are set to.
 struct MeasureOptions<'a> {
     dual: &'a mut bool,
     part_axes: &'a mut bool,
-    quick: &'a mut bool,
     spacing: &'a mut bool,
     enclosed: &'a mut bool,
 }
@@ -3298,7 +3315,7 @@ fn measure_rows(
     options: MeasureOptions<'_>,
     hovered_axis: &mut Option<usize>,
 ) {
-    let MeasureOptions { dual, part_axes, quick, spacing, enclosed } = options;
+    let MeasureOptions { dual, part_axes, spacing, enclosed } = options;
     *hovered_axis = None;
     let mode = |label, target, help| crate::tool_form::ModeOption { label, target, help };
     let mut selected = if *spacing { 1 } else { usize::from(*enclosed) * 2 };
@@ -3323,12 +3340,6 @@ fn measure_rows(
     if r.is_some_and(|r| crate::measurement_rows::part_offsets(r, *show).is_some()) {
         render(host, [Field::toggle("part_axes", tr!("measure.part_axes"), part_axes).target("measure:part_axes")]);
     }
-    render(
-        host,
-        [Field::toggle("quick_measure", tr!("measure.quick_on_selection"), quick)
-            .with_help(tr!("help.view.quick_measure"))
-            .target("measure:quick_measure")],
-    );
     (*spacing, *enclosed) = (selected == 1, selected == 2);
     let hint = match selected {
         1 => tr!("measure.spacing_hint"),
@@ -3473,8 +3484,8 @@ mod tests {
         assert!(matches!(&d.kind,Kind::PatternRect{count,spacing,..} if count=="17"&&spacing=="33 mm"), "{:?}", d.kind);
     }
 
-    fn options([dual, part_axes, quick, spacing, enclosed]: &mut [bool; 5]) -> MeasureOptions<'_> {
-        MeasureOptions { dual, part_axes, quick, spacing, enclosed }
+    fn options([dual, part_axes, spacing, enclosed]: &mut [bool; 4]) -> MeasureOptions<'_> {
+        MeasureOptions { dual, part_axes, spacing, enclosed }
     }
 
     #[test]
@@ -3505,7 +3516,7 @@ mod tests {
                         },
                         |ui| {
                             crate::ui_kit::scope(ui, |ui| {
-                                measure_rows(&h.app, ui, Some(&r), &[], &mut None, options(&mut [true, false, false, false, false]), &mut None)
+                                measure_rows(&h.app, ui, Some(&r), &[], &mut None, options(&mut [true, false, false, false]), &mut None)
                             })
                         },
                     );
@@ -3514,7 +3525,7 @@ mod tests {
                     if frame != 2 {
                         continue;
                     }
-                    for text in ["13 mm", "0.51181102… in", "3 mm", "0.11811024… in", "4 mm", "0.15748031… in", "12 mm", "0.47244094… in"] {
+                    for text in ["13.00 mm", "0.5118 in", "3.00 mm", "0.1181 in", "4.00 mm", "0.1575 in", "12.00 mm", "0.4724 in"] {
                         let values: Vec<_> = output
                             .shapes
                             .iter()
@@ -3559,7 +3570,7 @@ mod tests {
                     |ui| {
                         ui.set_width(520.0);
                         crate::ui_kit::scope(ui, |ui| {
-                            measure_rows(app, ui, Some(result), &[], shown, options(&mut [dual, false, false, false, false]), &mut None)
+                            measure_rows(app, ui, Some(result), &[], shown, options(&mut [dual, false, false, false]), &mut None)
                         });
                     },
                 )

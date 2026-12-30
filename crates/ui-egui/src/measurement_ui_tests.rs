@@ -158,7 +158,6 @@ fn painted_text(h: &mut Harness) -> Vec<String> {
 #[test]
 fn point_coordinates_are_not_truncated_in_the_measure_panel() {
     for layout in ["floating", "compact"] {
-        // Preferences' Length decimals neither cuts nor pads a measured value.
         for decimals in [2, 8] {
             let mut h = Harness::new();
             h.app.home.open = false;
@@ -194,7 +193,7 @@ fn point_coordinates_are_not_truncated_in_the_measure_panel() {
                 std::fs::create_dir_all(&dir).unwrap();
                 image.save(std::path::Path::new(&dir).join(format!("coordinates-{layout}-{decimals}.png"))).unwrap();
             }
-            for value in ["-99.56 mm", "-75 mm", "12.345678 mm"] {
+            for value in point.map(|v| crate::prefs::show_mm(&h.app, v, 1)) {
                 let painted = output.shapes.iter().find_map(|s| match &s.shape {
                     egui::Shape::Text(t) if t.galley.text() == value => Some((s.clip_rect, t)),
                     _ => None,
@@ -222,7 +221,7 @@ fn measure_dialog_shows_the_obtuse_corner_of_selected_lines() {
     for layout in ["floating", "compact"] {
         h.call("ui.set", json!({"layout": layout}));
         let texts = painted_text(&mut h);
-        assert!(texts.contains(&"126.86990…°".into()), "{layout}: {texts:?}");
+        assert!(texts.contains(&"126.9°".into()), "{layout}: {texts:?}");
         assert!(!texts.iter().any(|t| t.starts_with("53.1")), "the supplementary angle must not replace the corner: {texts:?}");
     }
 }
@@ -276,11 +275,11 @@ fn measurement_axis_distances_follow_the_upstream_centre_min_and_max_choices() {
         // farthest points of two circles are wherever they fall, so there are none.
         for (axis, index) in [("X", 0), ("Y", 1), ("Z", 2)] {
             let delta = measured[to][index].as_f64().unwrap() - measured[from][index].as_f64().unwrap();
-            let expected = format!("Δ{axis}: {}", crate::measured::Measured::mm(&h.app, delta.abs(), 1).shown);
+            let expected = format!("Δ{axis}: {}", crate::prefs::show_mm(&h.app, delta.abs(), 1));
             assert_eq!(texts.contains(&expected), distance == "center_distance", "{label}, in the view: {texts:?}");
             assert_eq!(texts.contains(&format!("Δ{axis}")), distance == "center_distance", "{label}, in the panel: {texts:?}");
         }
-        assert!(texts.contains(&crate::measured::Measured::mm(&h.app, measured[distance].as_f64().unwrap(), 1).shown));
+        assert!(texts.contains(&crate::prefs::show_mm(&h.app, measured[distance].as_f64().unwrap(), 1)));
         assert_eq!(*result(&h), measured, "changing the displayed distance must retain upstream measurement results");
     }
 }
@@ -345,12 +344,12 @@ fn check_plate_readout(h: &mut Harness, name: &str, local: bool) {
         h.frames(3);
     };
     for (key, label, value, suffix) in [
-        ("distance", "Distance", "4 mm", "-distance"),
-        ("ΔX", "World ΔX", "2 mm", "-world"),
-        ("ΔZ", "World ΔZ", "3.464102… mm", "-world-z"),
-        ("part_x", "Part ΔX", "0 mm", "-part"),
-        ("part_y", "Part ΔY", "0 mm", "-part-y"),
-        ("part_z", "Part ΔZ", "-4 mm", "-part-z"),
+        ("distance", "Distance", "4.000 mm", "-distance"),
+        ("ΔX", "World ΔX", "2.000 mm", "-world"),
+        ("ΔZ", "World ΔZ", "3.464 mm", "-world-z"),
+        ("part_x", "Part ΔX", "0.000 mm", "-part"),
+        ("part_y", "Part ΔY", "0.000 mm", "-part-y"),
+        ("part_z", "Part ΔZ", "-4.000 mm", "-part-z"),
     ] {
         let at = rect_of(&format!("dialog:report:{key}")).unwrap();
         scroll(h, list().center().y - at.center().y);
@@ -365,7 +364,7 @@ fn check_plate_readout(h: &mut Harness, name: &str, local: bool) {
         for text in [label, value] {
             assert!(visible(text), "{name} {suffix}: {text} in {:?}", list());
         }
-        assert!(!visible("-0 mm"));
+        assert!(!visible("-0.000 mm"));
     }
     scroll(h, 1000.);
 }
@@ -379,7 +378,7 @@ fn measurement_axis_distances_show_absolute_world_components_in_every_view() {
         for view in ["iso", "top", "front", "right"] {
             h.call("ui.view", json!({"view":view}));
             let texts = painted_text(&mut h);
-            for text in ["13 mm", "ΔX: 3 mm", "ΔY: 4 mm", "ΔZ: 12 mm"] {
+            for text in ["13.00 mm", "ΔX: 3.00 mm", "ΔY: 4.00 mm", "ΔZ: 12.00 mm"] {
                 assert!(texts.iter().any(|t| t == text), "{view}, reverse={reverse}: {texts:?}");
             }
             let rects = component_rects();
@@ -390,7 +389,7 @@ fn measurement_axis_distances_show_absolute_world_components_in_every_view() {
         h.call("ui.set", json!({"perspective":true}));
         h.call("ui.prefs", json!({"up_axis":"y"}));
         let texts = painted_text(&mut h);
-        assert!(texts.contains(&"ΔZ: 12 mm".to_string()), "view orientation does not change world-axis distances");
+        assert!(texts.contains(&"ΔZ: 12.00 mm".to_string()), "view orientation does not change world-axis distances");
         h.call("ui.key", json!({"key":"Escape"}));
         assert!(crate::scenario::handles("measure:label").is_empty(), "all temporary dimensions disappear on close");
     }
@@ -401,7 +400,7 @@ fn measurement_axis_distances_keep_zero_components_readable_and_follow_units() {
     let mut h = vertex_measurement([0., 0., 0.], [-3., 0., 0.]);
     h.call("ui.view", json!({"view":"top"}));
     let texts = painted_text(&mut h);
-    assert!(texts.contains(&"ΔY: 0 mm".into()) && texts.contains(&"ΔZ: 0 mm".into()));
+    assert!(texts.contains(&"ΔY: 0.00 mm".into()) && texts.contains(&"ΔZ: 0.00 mm".into()));
     let rects = component_rects();
     for (i, a) in rects.iter().enumerate() {
         assert!(rects.iter().skip(i + 1).all(|b| !a.intersects(*b)), "zero-component labels must remain readable: {rects:?}");
@@ -409,8 +408,8 @@ fn measurement_axis_distances_keep_zero_components_readable_and_follow_units() {
     h.app.run("document.units", json!({"units":"in"})).unwrap();
     h.call("ui.prefs", json!({"length_decimals":3}));
     let texts = painted_text(&mut h);
-    assert!(texts.contains(&"ΔX: 0.11811024… in".into()), "{texts:?}");
-    assert!(texts.contains(&"ΔY: 0 in".into()) && texts.contains(&"ΔZ: 0 in".into()));
+    assert!(texts.contains(&"ΔX: 0.1181 in".into()), "inch dimensions retain a meaningful fourth digit: {texts:?}");
+    assert!(texts.contains(&"ΔY: 0.000 in".into()) && texts.contains(&"ΔZ: 0.000 in".into()));
 }
 
 #[test]
@@ -545,10 +544,29 @@ fn the_measure_labels_drag_away_from_the_part_and_back() {
     assert!(offsets(&h).iter().all(|o| *o == egui::Vec2::ZERO), "{:?}", offsets(&h));
 }
 
-/// Every value in the panel has a Copy button, which copies the value as it is shown, or, where
-/// it is shown rounded with "…", with more of its digits.
+/// The text of the tooltip that rests over `at`, a line each; none where there is no tooltip.
+pub(crate) fn tooltip(h: &mut Harness, at: egui::Pos2) -> Vec<String> {
+    h.step(&json!({"move":[at.x, at.y]})).unwrap();
+    // Longer than the pointer has to rest.
+    h.frames(45);
+    let over: Vec<egui::Rect> = h.ctx.memory(|m| {
+        let tips = m.areas().visible_layer_ids().into_iter().filter(|layer| layer.order == egui::Order::Tooltip);
+        tips.filter_map(|layer| m.area_rect(layer.id)).collect()
+    });
+    assert!(over.len() <= 1, "one tooltip at a time: {over:?}");
+    let Some(area) = over.first() else { return Vec::new() };
+    let inside = h.shapes.iter().filter_map(|s| match &s.shape {
+        egui::Shape::Text(t) if area.contains(t.pos + t.galley.size() * 0.5) => Some(t.galley.text().to_owned()),
+        _ => None,
+    });
+    // What the tooltip covers is painted before it.
+    inside.collect::<Vec<_>>().pop().map(|text| text.lines().map(str::to_owned).collect()).unwrap_or_default()
+}
+
+/// Every value in the panel is shown to the preference's decimals. Its Copy button copies the value
+/// itself, and its tooltip shows the same text.
 #[test]
-fn every_measured_value_has_a_copy_button() {
+fn every_measured_value_has_a_copy_button_and_a_tooltip_with_what_it_copies() {
     // A right triangle's hypotenuse, √2, and its corner.
     let mut h = Harness::new();
     h.app.home.open = false;
@@ -559,22 +577,22 @@ fn every_measured_value_has_a_copy_button() {
     let point = |x: f64, y: f64| Sel::Vertex { body: "none".into(), point: [x, y, 0.0].into() };
     let curve = |id: &str| Sel::SketchCurve { id: id.into(), sketch: None };
     for (picks, shown, copies) in [
-        (vec![curve("l1")], ("Length", "1.414214… mm"), vec![("measure_item_0_0", "1.4142135624 mm")]),
-        (vec![curve("l2")], ("Length", "1 mm"), vec![("measure_item_0_0", "1 mm")]),
+        (vec![curve("l1")], ("Length", "1.41 mm"), vec![("measure_item_0_0", "1.4142135624 mm")]),
+        (vec![curve("l2")], ("Length", "1.00 mm"), vec![("measure_item_0_0", "1 mm")]),
         (
             vec![point(1.0 / 3.0, 2.5)],
-            ("X", "0.333333… mm"),
+            ("X", "0.33 mm"),
             vec![("measure_item_0_0_X", "0.3333333333 mm"), ("measure_item_0_0_Y", "2.5 mm"), ("measure_item_0_0_Z", "0 mm")],
         ),
         (
             vec![curve("l1"), curve("l2")],
-            ("Angle", "45°"),
+            ("Angle", "45.0°"),
             vec![("measure_item_0_0", "1.4142135624 mm"), ("measure_item_1_0", "1 mm"), ("distance", "0 mm"), ("angle", "45°")],
         ),
         // A line and a circle: the line to the centre, and the two ends of the range beside it.
         (
             vec![curve("l2"), curve(&circle)],
-            ("Diameter", "2.4 mm"),
+            ("Diameter", "2.40 mm"),
             vec![
                 ("measure_item_1_0", "2.4 mm"),
                 ("measure_item_1_1", "1.2 mm"),
@@ -596,6 +614,8 @@ fn every_measured_value_has_a_copy_button() {
         }
         for (key, want) in copies {
             assert_eq!(copied(&mut h, key), [want], "{key}");
+            let at = crate::scenario::rect_of(&format!("dialog:report:{key}")).unwrap().center();
+            assert_eq!(tooltip(&mut h, at), [want], "{key}");
         }
         h.call("ui.key", json!({"key": "Escape"}));
         h.app.session.selection.clear();
@@ -645,7 +665,7 @@ fn a_long_measurement_scrolls_under_the_options() {
     assert_eq!(kind(&h), (false, false));
 }
 
-/// The panel has room for the name of a distance beside its value with every decimal.
+/// The panel has room for the name of a distance beside its value.
 #[test]
 fn the_name_of_a_distance_is_not_cut_short_by_its_value() {
     let mut h = Harness::new();
@@ -671,7 +691,7 @@ fn the_name_of_a_distance_is_not_cut_short_by_its_value() {
             output.textures_delta.clear();
             shapes = output.shapes;
         }
-        for want in ["Line to center", "0.707107… mm"] {
+        for want in ["Line to center", "0.71 mm"] {
             let whole = |s: &egui::epaint::ClippedShape| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == want && !t.galley.elided);
             assert!(shapes.iter().any(whole), "{want} is shown whole, dual units: {dual}");
         }
@@ -679,10 +699,23 @@ fn the_name_of_a_distance_is_not_cut_short_by_its_value() {
 }
 
 #[test]
-fn the_distance_row_has_a_copy_button_that_copies_the_shown_value() {
+fn the_distance_row_has_a_copy_button_that_copies_the_measured_value() {
     let mut h = vertex_measurement([0., 0., 0.], [3., 4., 0.]);
     h.frames(4);
     assert_eq!(copied(&mut h, "distance"), ["5 mm"]);
+}
+
+/// The labels in the view are as short as the panel's values, and their tooltips as whole.
+#[test]
+fn a_label_in_the_view_has_a_tooltip_with_the_measured_value() {
+    let mut h = vertex_measurement([0., 0., 0.], [-1.0 / 3.0, 4., -12.]);
+    h.frames(4);
+    let whole = copied(&mut h, "distance");
+    assert!(whole[0].starts_with("12.6535"), "{whole:?}");
+    for (label, want) in [("measure:label", whole[0].as_str()), ("measure:label:x", "0.3333333333 mm"), ("measure:label:y", "4 mm")] {
+        let at = crate::scenario::rect_of(label).unwrap_or_else(|| panic!("{label} is drawn")).center();
+        assert_eq!(tooltip(&mut h, at), [want], "{label}");
+    }
 }
 
 /// With the pointer on an offset's row, the view draws that offset alone.
@@ -737,7 +770,7 @@ fn measure_imported_stl_edges_and_vertices_from_viewport_clicks() {
         assert_eq!(result(&h)["items"][0]["type"], "edge");
         assert!((result(&h)["items"][0]["length_mm"].as_f64().unwrap() - 10.).abs() < 1e-6);
         let texts = painted_text(&mut h);
-        assert!(texts.iter().any(|text| text == "10 mm"), "{texts:?}");
+        assert!(texts.iter().any(|text| text == "10.00 mm"), "{texts:?}");
         h.step(&json!({"click":{"world":[offset,0,3]}})).unwrap();
         assert!(h.app.dialog.as_ref().unwrap().inputs[0].items.iter().all(|s| matches!(s, Sel::Edge { .. })));
         assert!((result(&h)["distance_mm"].as_f64().unwrap() - 20.).abs() < 1e-6);
@@ -769,9 +802,9 @@ fn measure_lists_a_faces_perimeter_after_its_area() {
         lines(h, &r["items"][0], false)
     };
     let holed = rows(&mut h, [5., 5., 10.]);
-    let circle = crate::measured::Measured::mm(&h.app, std::f64::consts::TAU * 5.0, 1).shown;
-    let total = crate::measured::Measured::mm(&h.app, 200.0 + std::f64::consts::TAU * 5.0, 1).shown;
-    let outer = crate::measured::Measured::mm(&h.app, 200.0, 1).shown;
+    let circle = crate::prefs::show_mm(&h.app, std::f64::consts::TAU * 5.0, 1);
+    let total = crate::prefs::show_mm(&h.app, 200.0 + std::f64::consts::TAU * 5.0, 1);
+    let outer = crate::prefs::show_mm(&h.app, 200.0, 1);
     assert!(holed[0].starts_with("Area  "), "{holed:?}");
     assert_eq!(holed[1..], [format!("Perimeter  {total}"), format!("Outer perimeter  {outer}"), format!("Inner perimeter  {circle}")], "{holed:?}");
     let plain = rows(&mut h, [5., 0., 5.]);
@@ -803,7 +836,7 @@ fn measure_folds_a_flat_faces_second_moments_of_area() {
     h.step(&json!({"click": {"handle": HEADER}})).unwrap();
     h.frames(3);
     let text = painted_text(&mut h);
-    for want in ["1654.1 mm⁴", "6654.1 mm⁴", "0 mm⁴", "Centroid X", "10 mm", "1, 0, 0"] {
+    for want in ["1654.10 mm⁴", "6654.10 mm⁴", "0.00 mm⁴", "Centroid X", "10.00 mm", "1.000, 0.000, 0.000"] {
         assert!(text.iter().any(|s| s == want), "{want}: {text:?}");
     }
     let wall = face(&h, 12.0, 5.0, 2.5);
@@ -911,11 +944,11 @@ fn dual_measure_converts_original_lengths_and_area_without_changing_document_uni
     let mut h = Harness::new();
     let measured = |h: &Harness, v: f64, power: i32, dual: bool| crate::measured::Measured::mm_dual(&h.app, v, power, dual).shown;
     for (unit, primary, dual) in [
-        ("mm", "6.5 mm", "6.5 mm [0.25590551… in]"),
-        ("in", "0.25590551… in", "0.25590551… in [6.5 mm]"),
-        ("cm", "0.65 cm", "0.65 cm [0.25590551… in]"),
-        ("m", "0.0065 m", "0.0065 m [0.25590551… in]"),
-        ("ft", "0.021325459… ft", "0.021325459… ft [6.5 mm]"),
+        ("mm", "6.50 mm", "6.50 mm [0.2559 in]"),
+        ("in", "0.2559 in", "0.2559 in [6.50 mm]"),
+        ("cm", "0.65 cm", "0.65 cm [0.2559 in]"),
+        ("m", "0.01 m", "0.01 m [0.2559 in]"),
+        ("ft", "0.02 ft", "0.02 ft [6.50 mm]"),
     ] {
         h.app.run("document.units", json!({"units":unit})).unwrap();
         assert_eq!(measured(&h, 6.5, 1, false), primary);
@@ -923,12 +956,12 @@ fn dual_measure_converts_original_lengths_and_area_without_changing_document_uni
         assert_eq!(h.app.session.doc.units, unit);
     }
     h.app.run("document.units", json!({"units":"mm"})).unwrap();
-    assert_eq!(measured(&h, 645.16, 2, true), "645.16 mm² [1 in²]");
-    assert_eq!(measured(&h, 16387.064, 3, true), "16387.064 mm³ [1 in³]");
+    assert_eq!(measured(&h, 645.16, 2, true), "645.16 mm² [1.000 in²]");
+    assert_eq!(measured(&h, 16387.064, 3, true), "16387.06 mm³ [1.000 in³]");
     let face = lines(&h, &json!({"type":"face", "area_mm2":645.16, "perimeter_mm":101.6}), true);
-    assert_eq!(face, ["Area  645.16 mm² [1 in²]", "Perimeter  101.6 mm [4 in]"]);
+    assert_eq!(face, ["Area  645.16 mm² [1.000 in²]", "Perimeter  101.60 mm [4.000 in]"]);
     let round = lines(&h, &json!({"type":"edge", "diameter":6.5, "radius":3.25, "circumference":20.42}), true);
-    assert_eq!(round[0], "Diameter  6.5 mm [0.25590551… in]");
+    assert_eq!(round[0], "Diameter  6.50 mm [0.2559 in]");
 }
 
 #[test]
@@ -941,9 +974,9 @@ fn dual_measure_toggle_updates_panel_and_viewport_and_can_be_turned_off() {
     h.step(&json!({"click":{"handle":"measure:dual_units"}})).unwrap();
     h.frames(3);
     let text = painted_text(&mut h);
-    assert!(text.iter().any(|s| s.contains("13 mm [0.51181102… in]")), "viewport: {text:?}");
-    assert!(text.iter().any(|s| s == "13 mm"), "panel primary column: {text:?}");
-    assert!(text.iter().any(|s| s == "0.51181102… in"), "panel secondary column: {text:?}");
+    assert!(text.iter().any(|s| s.contains("13.00 mm [0.5118 in]")), "viewport: {text:?}");
+    assert!(text.iter().any(|s| s == "13.00 mm"), "panel primary column: {text:?}");
+    assert!(text.iter().any(|s| s == "0.5118 in"), "panel secondary column: {text:?}");
     assert!(crate::scenario::rect_of("dialog:report:distance:secondary").is_some(), "the second unit has its place under the first");
     assert_eq!(h.app.session.doc.units, units);
     assert_eq!(*result(&h), before);
@@ -994,7 +1027,7 @@ fn dual_measure_shows_a_selected_edges_length_in_both_units() {
     h.step(&json!({"click":{"handle":"measure:dual_units"}})).unwrap();
     h.frames(3);
     let text = painted_text(&mut h);
-    assert!(has_row(&text, "Length", "6.5 mm") && text.iter().any(|s| s == "0.25590551… in"), "{text:?}");
+    assert!(has_row(&text, "Length", "6.50 mm") && text.iter().any(|s| s == "0.2559 in"), "{text:?}");
     dual_measure_evidence(&mut h, "dual-measure-edge.png");
 }
 
@@ -1103,7 +1136,7 @@ fn measure_shift_click_extends_an_open_path_but_a_plain_third_click_starts_over(
     h.frames(3);
     assert_eq!(measure_picks(&h), 3);
     let text = painted_text(&mut h);
-    for want in ["Total length (3 edges)", "65.707963… mm"] {
+    for want in ["Total length (3 edges)", "65.71 mm"] {
         assert!(text.iter().any(|s| s == want), "{want}: {text:?}");
     }
     assert!(crate::scenario::handle_at("measure:copy:total_length").is_some());
@@ -1195,7 +1228,7 @@ fn measure_connected_semicircles_give_length_and_separate_arcs_keep_spacing() {
         // Three semicircles of radius 10 mm, although their centres also form a row.
         assert!((result(&h)["total_length_mm"].as_f64().unwrap() - 30.0 * std::f64::consts::PI).abs() < 1e-6);
         let text = painted_text(&mut h);
-        assert!(text.iter().any(|s| s == "94.247780… mm"), "{text:?}");
+        assert!(text.iter().any(|s| s == "94.25 mm"), "{text:?}");
         assert!(!text.iter().any(|s| s == "ROW OF 3"), "{text:?}");
         assert!(crate::scenario::handle_at("measure:copy:total_length").is_some());
         h.step(&json!({"click":{"handle":"measure:spacing"}})).unwrap();
@@ -1265,10 +1298,10 @@ fn measure_spacing_option_lists_the_gaps_of_a_row_of_holes() {
     assert_eq!((&sp["pattern"], &sp["even"]), (&json!("line"), &json!(true)), "{sp}");
     // Picked 200, 22.5, 111.25: items 1, 2, 3. The row runs from the end picked first: 1, 3, 2.
     assert!(text.iter().any(|s| s == "ROW OF 3"), "{text:?}");
-    for (name, value) in [("Spacing 1–3", "88.75 mm"), ("Spacing 3–2", "88.75 mm"), ("Span", "177.5 mm"), ("Even spacing", "88.75 mm")] {
+    for (name, value) in [("Spacing 1–3", "88.75 mm"), ("Spacing 3–2", "88.75 mm"), ("Span", "177.50 mm"), ("Even spacing", "88.75 mm")] {
         assert!(has_row(&text, name, value), "{name} {value}: {text:?}");
     }
-    assert!(text.windows(2).any(|row| row[0].starts_with("3  ") && row[1] == "⌀ 3 mm"), "the third pick by its number: {text:?}");
+    assert!(text.windows(2).any(|row| row[0].starts_with("3  ") && row[1] == "⌀ 3.00 mm"), "the third pick by its number: {text:?}");
     assert_eq!(text.iter().filter(|s| *s == "88.75 mm").count(), 5, "three rows, and each gap labelled in the view: {text:?}");
     for handle in ["measure:gap:1", "measure:gap:2", "measure:item:1", "measure:item:2", "measure:item:3"] {
         assert!(crate::scenario::handle_at(handle).is_some(), "{handle}");
@@ -1281,10 +1314,10 @@ fn measure_spacing_option_lists_the_gaps_of_a_row_of_holes() {
     h.frames(2);
     let text = painted_text(&mut h);
     assert!(text.iter().any(|s| s == "ROW OF 4"), "{text:?}");
-    for (name, value) in [("Spacing 1–4 (differs)", "177.5 mm"), ("Span", "355 mm"), ("Uneven spacing, mostly", "88.75 mm")] {
+    for (name, value) in [("Spacing 1–4 (differs)", "177.50 mm"), ("Span", "355.00 mm"), ("Uneven spacing, mostly", "88.75 mm")] {
         assert!(has_row(&text, name, value), "{name} {value}: {text:?}");
     }
-    assert!(text.iter().any(|s| s == "177.5 mm") && crate::scenario::handle_at("measure:gap:3").is_some(), "{text:?}");
+    assert!(text.iter().any(|s| s == "177.50 mm") && crate::scenario::handle_at("measure:gap:3").is_some(), "{text:?}");
     spacing_evidence(&mut h, "measure-spacing-hole-left-out.png");
 
     // A gap's label drags away from the part, as a distance's does.
@@ -1386,7 +1419,7 @@ fn measure_area_option_gives_the_area_inside_an_opening() {
     pick(&mut h, sides[3]);
     h.frames(2);
     let text = painted_text(&mut h);
-    for want in ["LOOP", "Loop area", "60 mm²", "Perimeter", "32 mm"] {
+    for want in ["LOOP", "Loop area", "60.00 mm²", "Perimeter", "32.00 mm"] {
         assert!(text.iter().any(|s| s == want), "{want}: {text:?}");
     }
     let place = |of: &str| text.iter().position(|s| s.starts_with(of)).unwrap();
