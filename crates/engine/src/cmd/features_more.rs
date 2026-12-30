@@ -931,7 +931,7 @@ fn replace_face(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let target = match p.get("target_face").and_then(vec3) {
         Some(tp) => {
-            let n = super::face::face_normal(s, tp).ok_or_else(|| bad(cmd, "the target face must be planar"))?;
+            let n = super::face::target_face_normal(s, tp, picked.lookup()).map_err(|why| bad(cmd, why))?;
             face_plane(None, Some((tp, n))).ok_or_else(|| bad(cmd, "the target face's plane"))?
         }
         None => plane_param(s, p.get("target"), cmd)?,
@@ -1015,7 +1015,7 @@ pub(crate) fn side_point(v: Option<&Value>, pk: &str, fk: &str) -> std::result::
 /// away from its weld.
 fn align(s: &mut Session, p: &Value) -> Result<Value> {
     let Some((with, note)) = super::features::with_welded(s, p, "aligned") else { return align_as_given(s, p) };
-    let bodies: Vec<String> = p.get("bodies").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+    let bodies = super::features::moved_body_names(s, p).unwrap_or_default();
     let target = p.get("to_face").and_then(vec3).or_else(|| p.get("to").and_then(|v| vec3(v).or_else(|| v.get("at").and_then(vec3))));
     if let Some(at) = target {
         let world = s.world_state()?;
