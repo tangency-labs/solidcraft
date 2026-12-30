@@ -1748,7 +1748,7 @@ fn a_foot_round_past_its_low_boss_rolls_onto_the_round_above_it() {
     let boss_volume = pi * radius * radius * height;
     let rounds_volume = pi * low_boss_rounds_change(radius, height, top_round, foot_round);
     let want = disc_volume + boss_volume + rounds_volume;
-    assert!((want - 6452.482_551).abs() < 1e-5, "{want}");
+    assert!((want - 6_452.482_551).abs() < 1e-5, "{want}");
     let got = volume(&part);
     assert!(rel(got, want) < 1e-7, "{got} {want}");
 }
