@@ -2125,6 +2125,62 @@ pub fn successor_edge(b: &ModelBody, name: &str, near: Vec3, dir: Vec3, taken: &
     Some(EdgeHit { edge: i, point, verified: false, on_point: false })
 }
 
+/// The round or chamfer face that took the whole of a stored edge name's edge (solidcraft#41815: a
+/// round that runs up a steep end face takes a short side's edge from end to end). Both faces of
+/// the name are still on the body, flat, and meet nowhere; the blend's face borders both, and where
+/// their planes cross beside it, it is the face of the body nearest. `None` where that is not so,
+/// for a name saved before format 14 and for a mesh body.
+pub(crate) fn blend_over_the_edge(b: &ModelBody, name: &str) -> Option<(usize, Vec3)> {
+    use solidcraft_kernel::{FaceSurface, Members, face_surface, point_closest};
+    if legacy_name(name).is_some() || b.body.is_mesh() {
+        return None;
+    }
+    let topology = b.body.topology();
+    let faces = naming::names(b);
+    let answers = |f: u32, x: &str| crate::history_names::matches(&faces, f as usize, x).is_some_and(exactly);
+    let is_blend = |f: u32| {
+        let read = |n: &String| crate::persistent_name::FaceName::parse(n).is_ok_and(|n| n.is_blend());
+        faces.faces.get(f as usize).is_some_and(read)
+    };
+    let edges: Vec<(usize, [u32; 2])> = (0..topology.edge_count()).filter_map(|i| Some((i, topology.edge_face_pair(i)?))).collect();
+    // The edges of each blend face with a face that answers to `x`: (edge, blend face, that face).
+    let beside = |x: &str| -> Vec<(usize, u32, u32)> {
+        let turned = edges.iter().flat_map(|&(i, [f, g])| [(i, f, g), (i, g, f)]);
+        turned.filter(|&(_, round, side)| is_blend(round) && answers(side, x)).collect()
+    };
+    let plane = |f: u32| match face_surface(&b.body, f as usize) {
+        Some(FaceSurface::Plane { normal, point }) => Some((Vec3::from(normal), point)),
+        _ => None,
+    };
+    let tight = (b.body.size() * 1e-6).max(1e-6);
+    for (x, y) in face_splits(strip_edge_number(name)) {
+        if edges.iter().any(|&(_, [f, g])| (answers(f, x) && answers(g, y)) || (answers(f, y) && answers(g, x))) {
+            return None;
+        }
+        let others = beside(y);
+        for (edge, round, first) in beside(x) {
+            for &(_, _, second) in others.iter().filter(|o| o.1 == round) {
+                let (Some((n0, p0)), Some((n1, p1))) = (plane(first), plane(second)) else { continue };
+                let Some(at) = solidcraft_kernel::edge_middle(&b.body, edge).ok().flatten() else { continue };
+                // the point of the planes' common line nearest `at`
+                let (cos, off0, off1) = (n0.dot(n1), n0.dot(at - p0), n1.dot(at - p1));
+                let sin2 = 1.0 - cos * cos;
+                if sin2 < 1e-6 {
+                    continue;
+                }
+                let was = at - n0 * ((off0 - cos * off1) / sin2) - n1 * ((off1 - cos * off0) / sin2);
+                let away = |to: Members<'_>| Some(point_closest(was, &b.body, to).ok()??.distance);
+                let all: Vec<usize> = (0..faces.faces.len()).collect();
+                let (Some(own), Some(least)) = (away(Members::Faces(&[round as usize])), away(Members::Faces(&all))) else { continue };
+                if own > tight && own <= least + tight {
+                    return Some((round as usize, was));
+                }
+            }
+        }
+    }
+    None
+}
+
 /// The faces sharing an edge with a wall that a later feature made and that the qualifier of face
 /// name `x` leads to: a listed face and the faces of its feature joined to it (a slot's other wall,
 /// through its floor, but not another slot of the same feature).

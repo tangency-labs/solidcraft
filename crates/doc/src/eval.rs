@@ -21959,6 +21959,16 @@ fn lost_blend_edge(doc: &Document, name: &str) -> DocError {
     DocError::reselect_described(name, lost.to_string())
 }
 
+/// The warning for a pick whose edge an earlier round or chamfer took whole
+/// ([`crate::name_lookup::blend_over_the_edge`]); `None` where none did.
+fn taken_by_a_blend(doc: &Document, mb: &ModelBody, name: &str) -> Option<String> {
+    let (face, at) = crate::name_lookup::blend_over_the_edge(mb, name)?;
+    let names = crate::naming::names(mb);
+    let by = names.faces.get(face).and_then(|n| crate::persistent_name::made_by(n)).and_then(|id| doc.feature(id));
+    let by = by.map_or_else(|| "an earlier round".to_string(), |g| format!("`{}`", g.name));
+    Some(format!("the edge at ({}, {}, {}) was removed whole by {by}, so it is not blended", show_mm(at.x), show_mm(at.y), show_mm(at.z)))
+}
+
 /// The upstream feature ids that directly made the faces of edge name `name`: each face's base
 /// maker, nested blend/inner makers, and copy feature (`@F<n>.<k>`), excluding piece qualifiers
 /// (`#[...]`) which only name neighbouring splitters rather than the face's own makers.
@@ -22265,6 +22275,8 @@ fn blend_bodies(
             };
             if let Some(ti) = named_body(st, name, p, &names) {
                 out.push(BlendPickTarget::Body(ti));
+            } else if let Some(ti) = st.bodies.iter().position(|b| crate::name_lookup::blend_over_the_edge(b, name).is_some()) {
+                out.push(BlendPickTarget::Body(ti));
             } else {
                 let makers = suppressed_edge_makers(doc, f, name);
                 if !makers.is_empty() {
@@ -22295,6 +22307,9 @@ pub(crate) struct ResolvedBlendEdges {
     pub(crate) suppressed_makers: Vec<String>,
     pub(crate) suppressed_count: usize,
     pub(crate) unnamed_lost: usize,
+    /// How many picks an earlier round or chamfer took the whole edge of: there is nothing left to
+    /// blend, and `warning` says so.
+    pub(crate) taken: usize,
     /// With `collect_lost`: every pick (index in `edges`) that finds no edge, named or not.
     pub(crate) lost: Vec<usize>,
     /// The picks (index in `edges`) that lie on no edge and took the nearest one by distance alone.
@@ -22334,12 +22349,22 @@ pub(crate) fn blend_edges_on(
         let by_proximity = near.iter().filter_map(|k| idx.get(*k).copied()).collect();
         let unnamed_lost = idx.len().saturating_sub(points.len());
         let lost = if collect_lost { idx.iter().copied().filter(|i| !points.iter().any(|(k, _)| k == i)).collect() } else { Vec::new() };
-        return Ok(ResolvedBlendEdges { points, warning, suppressed_makers: Vec::new(), suppressed_count: 0, unnamed_lost, lost, by_proximity });
+        return Ok(ResolvedBlendEdges {
+            points,
+            warning,
+            suppressed_makers: Vec::new(),
+            suppressed_count: 0,
+            unnamed_lost,
+            taken: 0,
+            lost,
+            by_proximity,
+        });
     }
     let (mut out, mut notes) = (Vec::new(), Vec::new());
     let mut suppressed_makers = Vec::new();
     let mut suppressed_count = 0usize;
     let mut unnamed_lost = 0usize;
+    let mut taken = 0usize;
     let mut lost = Vec::new();
     let mut by_proximity = Vec::new();
     // The edges lost names were moved to (see `replaced_blend_edge`), and what each name finds,
@@ -22421,6 +22446,17 @@ pub(crate) fn blend_edges_on(
                         continue;
                     }
                 }
+                // A round between both faces took the edge whole. The editor still lists the pick as
+                // gone, to be removed by hand.
+                if let Some(note) = named.and_then(|n| taken_by_a_blend(doc, mb, n)) {
+                    if collect_lost {
+                        lost.push(i);
+                    } else {
+                        taken += 1;
+                        notes.push(note);
+                    }
+                    continue;
+                }
                 // Both faces are still there but no longer meet: the edge that took its place.
                 if let Some(hit) = replaced_blend_edge(mb, f, edges, idx, i, &replaced, &mut found_by_name) {
                     replaced.push(hit.edge);
@@ -22454,13 +22490,13 @@ pub(crate) fn blend_edges_on(
         // at the end of its edge, where the edges that meet there are as near.
         out.push((i, off_the_ends(mb, hit.edge, hit.point)));
     }
-    if out.is_empty() && suppressed_count == 0 && !collect_lost {
+    if out.is_empty() && suppressed_count == 0 && taken == 0 && !collect_lost {
         let why = if notes.is_empty() { String::new() } else { format!(" ({})", notes.join("; ")) };
         return Err(DocError::Invalid(format!("none of the selected edges exist any more{why}")));
     }
     let warning = (!notes.is_empty()).then(|| notes.join("; "));
     let lost = if collect_lost { lost } else { Vec::new() };
-    Ok(ResolvedBlendEdges { points: out, warning, suppressed_makers, suppressed_count, unnamed_lost, lost, by_proximity })
+    Ok(ResolvedBlendEdges { points: out, warning, suppressed_makers, suppressed_count, unnamed_lost, taken, lost, by_proximity })
 }
 
 /// The picks of blend `f` (indices into its saved `edges`) that no longer find an edge on the
@@ -45670,12 +45706,14 @@ fn eval_feature_kind(
             let mut by_pick: Vec<(usize, Vec3, f64)> = Vec::new();
             let single_solid = st.bodies.iter().filter(|b| !b.body.is_mesh()).count() == 1;
             let mut unnamed_lost = lost_at_body;
+            let mut taken = 0usize;
             for (ti, idx) in &groups {
                 let Some(mb) = st.bodies.get(*ti) else { return Err(DocError::Invalid("body".into())) };
                 let placed = bodies_placed_before(doc, f, mb);
                 let res = blend_edges_on(doc, mb, f, edges, idx, placed, single_solid && !mb.body.is_mesh(), false)?;
                 suppressed_count += res.suppressed_count;
                 unnamed_lost += res.unnamed_lost;
+                taken += res.taken;
                 for m in res.suppressed_makers {
                     if !suppressed_makers.contains(&m) {
                         suppressed_makers.push(m);
@@ -45689,7 +45727,7 @@ fn eval_feature_kind(
                 }
                 if let Some(all) = &each_r {
                     let mut seen_picks = std::collections::BTreeSet::new();
-                    if res.points.len() + res.suppressed_count != idx.len() || res.points.iter().any(|(i, _)| !seen_picks.insert(*i)) {
+                    if res.points.len() + res.suppressed_count + res.taken != idx.len() || res.points.iter().any(|(i, _)| !seen_picks.insert(*i)) {
                         return Err(DocError::Invalid(
                             "an edge given its own radius (`edge_radii`) no longer resolves to one edge: each radius needs its edge".into(),
                         ));
@@ -45752,7 +45790,8 @@ fn eval_feature_kind(
                     let verb = if suppressed_makers.len() == 1 { "is" } else { "are" };
                     return Err(DocError::Invalid(format!("nothing to blend: {list} {verb} suppressed")));
                 }
-                if !edges.is_empty() {
+                // (every pick's edge taken whole by an earlier round: the body stays as it is)
+                if !edges.is_empty() && (taken == 0 || suppressed_count > 0 || unnamed_lost > 0) {
                     let why = if notes.is_empty() { String::new() } else { format!(" ({})", notes.join("; ")) };
                     return Err(DocError::Invalid(format!("none of the selected edges exist any more{why}")));
                 }
