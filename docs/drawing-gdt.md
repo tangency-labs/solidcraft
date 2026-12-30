@@ -79,14 +79,16 @@ that cited datums exist, are unique within the part, are size features when a
 material modifier requires that, or constrain the intended degrees of freedom.
 Those checks need a document/model context absent from this foundation slice.
 
-## Which tolerances fit a model pick
+## Which tolerances fit a pick
 
-The grammar above doesn't know what a frame is on. For model annotations, five rules
-do: they read the picked face, edge or dimension and the datum features off the exact
-model (`crates/engine/src/cmd/annotation_rules.rs`). `annotation.choices` with `plane`
-and `controls` gives a type that doesn't fit its `rule` and `why_not`, and
-`annotation.check` lists a frame that doesn't by the same name and reason. Nothing is
-refused: `annotation.frame.add` still takes every frame the grammar allows.
+The grammar above doesn't know what a frame is on. Five rules do, for the model's
+annotations and for a drawing's alike: they read the picked face, edge or dimension and
+the datum features off the exact model (`crates/engine/src/cmd/annotation_rules.rs`).
+`annotation.choices` with `plane` and `controls`, and `drawing.gdt.choices` with `view`
+and `controls` or with a placed `frame`, give a type that doesn't fit its `rule` and
+`why_not`. `annotation.check` and `drawing.check` list a frame that doesn't by the same
+name and reason. Nothing is refused: `annotation.frame.add` and `drawing.gdt.frame.add`
+still take every frame the grammar allows, and a saved frame is only listed.
 
 | Rule | A frame breaks it when |
 |---|---|
@@ -102,6 +104,24 @@ cone has no one direction, a ball's outline has a diameter and no one axis, a da
 not be found. Each rule also names the standards it is used for, today ISO and ASME. In a
 standard it doesn't name, it answers `unchecked` too, so another family can be added rule
 by rule. The five follow from the shapes alone and quote no clause of a standard.
+
+### On a drawing
+
+A pick in a view is read on the design as that view draws it: its configuration, its
+position and its exploded state (`crates/engine/src/cmd/drawing_gdt_rules.rs`). A
+drawing shows a face that lies along the line of sight as a line, so a picked edge
+stands for the one face beside it that the view sees edge-on: the top front edge of a
+box is its top in a front view and its front in a top view, and a hole's rim seen from
+above is the hole's wall. Where the view sees neither face edge-on, or both, as in an
+isometric view, `drawing.gdt.choices` says so in `unclear`, with what the faces are.
+That is no mismatch: every type stays open, the ones that depend on the face are
+`unchecked`, and `drawing.check` lists the frame under `unchecked`, not as a finding.
+
+A frame of the model keeps its component's standard. `drawing.gdt.choices` lists the
+model's frames on the picked feature in `model_frames`, each with its own `standard` and
+text, and `other_standard` when the drawing uses another one. `drawing.check` lists a
+drawing's frame of the same characteristic there as `other_standard`. Neither frame is
+rewritten or read as the other's standard.
 
 Not covered yet: a datum on a hole's wall and a frame on the same hole's diameter
 dimension are told apart by what was picked, so `self_datum` doesn't list that pair.

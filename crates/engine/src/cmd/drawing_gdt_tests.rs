@@ -1,4 +1,5 @@
 use super::*;
+use crate::schema::drawing_gdt::CHARACTERISTICS;
 use cad_geom::det::DetMath;
 use solidcraft_derive::json;
 use solidcraft_doc::drawing::view::{View, ViewKind, ViewPlace};
@@ -5624,4 +5625,345 @@ fn drawn_pmi_reports_conflicting_text_on_a_complex_occurrence() {
     assert_eq!(literal["owner"], 201);
     assert_eq!(literal["record"], 202);
     assert_eq!(literal["text"], "10");
+}
+
+/// Characteristic `name` of a `choices` reply.
+fn choice_of<'a>(reply: &'a Value, name: &str) -> &'a Value {
+    reply["characteristics"].as_array().unwrap().iter().find(|c| c["name"] == name).unwrap_or_else(|| panic!("{name}: {reply}"))
+}
+
+/// The kinds and frames of a `drawing.check` reply's findings on feature control frames.
+fn frame_findings(reply: &Value) -> Vec<(String, Value)> {
+    let of_frames = reply["findings"].as_array().unwrap().iter().filter(|f| f["object"]["kind"] == "feature_frame");
+    of_frames.map(|f| (f["kind"].as_str().unwrap().to_owned(), f["object"]["id"].clone())).collect()
+}
+
+/// [`model_fixture`]'s box and hole with a drawing of it: a front view, which looks along the hole, and
+/// a top view, both 1:1. Datum A is the bottom on the model (annotation plane, the first value) and in
+/// the front view (the second).
+fn model_and_views() -> (Session, u64, Value, Value) {
+    let mut s = model_fixture();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": [60, 20, 0]}, "at": [0, -10]}));
+    run(&mut s, "drawing.create", json!({}));
+    let mut view = |view: &str, at: Value| {
+        run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": view, "scale": "1:1", "position_mm": at}))["view"].clone()
+    };
+    let (front, top) = (view("front", json!([100, 80])), view("top", json!([100, 180])));
+    run(&mut s, DATUM_ADD, json!({"view": front, "controls": {"edge": [20, 0, 0]}, "at": [-20, -30]}));
+    (s, plane, front, top)
+}
+
+/// #36558: one face gets one answer. The box's top and its hole's wall, each picked on the model and in
+/// the views, in the same standard: every type of tolerance that controls a surface is open, closed by
+/// the same rule for the same reason, or untold alike. Flatness is open on the top and `shape_mismatch`
+/// on the wall. The front view shows the top edge-on as a line and the wall as its rim, the top view
+/// shows the wall as its outline.
+#[test]
+fn a_face_picked_in_a_view_and_on_the_model_is_judged_alike() {
+    let (mut s, plane, front, top) = model_and_views();
+    let (line, rim) = (json!({"edge": [20, 0, 30]}), json!({"edge": [46, 0, 15]}));
+    let outline = json!({"face": {"face": [46, 20, 15], "end": [6, 0]}});
+    // A drawing's rim or wall stands for its axis for the other two.
+    let on_a_surface = |c: &&&str| !["position", "concentricity"].contains(*c);
+    for standard in ["iso", "asme"] {
+        run(&mut s, "annotation.standard", json!({"component": 0, "standard": standard}));
+        run(&mut s, STANDARD, json!({"standard": standard}));
+        for (face, view, controls, shape) in [
+            (json!([60, 20, 30]), &front, &line, "flat_face"),
+            (json!([46, 20, 15]), &front, &rim, "cylinder_face"),
+            (json!([46, 20, 15]), &top, &outline, "cylinder_face"),
+        ] {
+            for characteristic in CHARACTERISTICS.iter().filter(on_a_surface) {
+                let row = format!("{standard}, {controls}, {characteristic}");
+                let on_model = json!({"plane": plane, "controls": {"face": face}, "characteristic": characteristic});
+                let on_model = run(&mut s, "annotation.choices", on_model);
+                let in_view = run(&mut s, CHOICES, json!({"view": view, "controls": controls, "characteristic": characteristic}));
+                assert_eq!((&on_model["shape"], &in_view["shape"]), (&json!(shape), &json!(shape)), "{row}");
+                for field in ["standard", "options", "needs_datum"] {
+                    assert_eq!(on_model[field], in_view[field], "{row}: {field}");
+                }
+                for c in CHARACTERISTICS.iter().filter(on_a_surface) {
+                    assert_eq!(choice_of(&on_model, c), choice_of(&in_view, c), "{row}: {c}");
+                }
+                assert!(in_view.get("unclear").is_none() && in_view.get("model_frames").is_none(), "{row}: {in_view}");
+            }
+            let flatness = run(&mut s, CHOICES, json!({"view": view, "controls": controls, "characteristic": "flatness"}));
+            let flatness = choice_of(&flatness, "flatness");
+            if shape == "flat_face" {
+                assert_eq!(flatness, &json!({"name": "flatness"}), "{standard}");
+            } else {
+                assert_eq!(flatness["rule"], "shape_mismatch", "{standard}: {flatness}");
+                assert!(flatness["why_not"].as_str().unwrap().contains("a cylinder's face"), "{flatness}");
+            }
+        }
+        // The rim of a whole hole stands for its axis for position, as adding a frame there reads it.
+        let position = run(&mut s, CHOICES, json!({"view": front, "controls": rim, "characteristic": "position"}));
+        assert_eq!((&position["shape"], choice_of(&position, "position")), (&json!("diameter"), &json!({"name": "position"})), "{standard}");
+    }
+}
+
+/// The request with only a kind of pick, as scripts send it, answers with what it always had, and no
+/// word about a pick that wasn't given.
+#[test]
+fn choices_for_a_kind_of_pick_alone_say_nothing_of_a_face() {
+    let (mut s, _, front, _) = model_and_views();
+    let fields = ["characteristics", "letters", "needs_datum", "next_letter", "options", "standard"];
+    for pick in ["surface", "diameter", "size"] {
+        let reply = run(&mut s, CHOICES, json!({"pick": pick, "characteristic": "flatness"}));
+        let mut named: Vec<&str> = reply.as_object().unwrap().keys().map(String::as_str).collect();
+        named.sort_unstable();
+        assert_eq!(named, fields, "{pick}");
+        let choices = [&reply["characteristics"], &reply["options"]].into_iter().flat_map(|list| list.as_array().unwrap());
+        for choice in choices {
+            assert!(choice.as_object().unwrap().keys().all(|k| k == "name" || k == "why_not"), "{pick}: {choice}");
+        }
+    }
+    let edge = json!({"edge": [20, 0, 30]});
+    for (request, says) in [
+        (json!({"characteristic": "flatness"}), "give `pick`"),
+        (json!({"characteristic": "flatness", "view": front}), "together"),
+        (json!({"characteristic": "flatness", "controls": edge}), "together"),
+        (json!({"characteristic": "flatness", "pick": "surface", "datums": [{"letters": "A"}]}), "together"),
+        (json!({"characteristic": "flatness", "pick": "size", "view": front, "controls": edge}), "isn't what is picked"),
+        (json!({"characteristic": "flatness", "view": front, "controls": edge, "datums": [{"letters": "Z"}]}), "lettered Z"),
+        (json!({"characteristic": "flatness", "view": front, "controls": {"edge": [20, 0, 99]}}), "edge"),
+        (json!({"characteristic": "flatness", "frame": "0000000000000"}), "no feature control frame"),
+    ] {
+        let why = refused(&mut s, CHOICES, request.clone());
+        assert!(why.contains(says), "{request}: {why}");
+    }
+}
+
+/// A line that two faces could be is said apart from a shape that doesn't fit (#36558). The box's top
+/// front edge is the top in a front view and the front in a top view; an isometric view sees neither
+/// edge-on, so which one a frame there is on can't be told, and no type has a rule against it.
+#[test]
+fn a_line_two_faces_could_be_is_unclear_and_no_mismatch() {
+    let (mut s, _, front, top) = model_and_views();
+    let iso = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "iso", "scale": "1:1", "position_mm": [230, 180]}))["view"].clone();
+    let line = json!({"edge": [20, 0, 30]});
+    // Datum A is the bottom: the top is parallel to it, the front square to it.
+    for (view, parallelism, perpendicularity) in [(&front, None, Some("angle_mismatch")), (&top, Some("angle_mismatch"), None)] {
+        let reply = run(&mut s, CHOICES, json!({"view": view, "controls": line, "characteristic": "parallelism"}));
+        assert!(reply["shape"] == "flat_face" && reply.get("unclear").is_none(), "{reply}");
+        let rule = |name: &str| choice_of(&reply, name)["rule"].as_str();
+        assert_eq!((rule("parallelism"), rule("perpendicularity")), (parallelism, perpendicularity), "{reply}");
+    }
+    let reply = run(&mut s, CHOICES, json!({"view": iso, "controls": line, "characteristic": "flatness"}));
+    assert_eq!((&reply["shape"], &reply["unclear"]["shapes"]), (&json!("unknown"), &json!(["flat_face", "flat_face"])), "{reply}");
+    let why = reply["unclear"]["why"].clone();
+    assert!(why.as_str().unwrap().contains("doesn't say which"), "{why}");
+    let judged = reply["characteristics"].as_array().unwrap();
+    assert!(judged.iter().all(|c| c.get("rule").is_none()), "{reply}");
+    for name in ["flatness", "parallelism", "perpendicularity"] {
+        assert_eq!((choice_of(&reply, name).get("why_not"), &choice_of(&reply, name)["unchecked"]), (None, &why), "{name}");
+    }
+    // A hole's rim there is between a flat face and the wall, and its axis is as sure as before.
+    let rim = json!({"edge": [46, 0, 15]});
+    let reply = run(&mut s, CHOICES, json!({"view": iso, "controls": rim, "characteristic": "cylindricity"}));
+    let mut shapes: Vec<&str> = reply["unclear"]["shapes"].as_array().unwrap().iter().map(|shape| shape.as_str().unwrap()).collect();
+    shapes.sort_unstable();
+    assert_eq!((shapes, &choice_of(&reply, "cylindricity")["unchecked"]), (vec!["cylinder_face", "flat_face"], &reply["unclear"]["why"]));
+    assert_eq!(choice_of(&reply, "position"), &json!({"name": "position"}));
+    // A saved frame there is no finding: the check says what it couldn't judge.
+    let frame = json!({"view": iso, "controls": rim, "at": [40, 40], "characteristic": "flatness", "tolerance_mm": 0.05});
+    let frame = run(&mut s, FRAME_ADD, frame)["frame"].clone();
+    let checked = run(&mut s, "drawing.check", json!({}));
+    assert_eq!(frame_findings(&checked), vec![], "{checked}");
+    let unchecked = checked["unchecked"].as_array().unwrap();
+    assert_eq!(unchecked.len(), 1, "{checked}");
+    assert_eq!((&unchecked[0]["rule"], &unchecked[0]["object"]["id"]), (&json!("shape_mismatch"), &frame), "{checked}");
+    assert!(unchecked[0]["why"].as_str().unwrap().contains("doesn't say which"), "{checked}");
+}
+
+/// A pick is judged on the design as its view draws it (#36558): here in the view's own configuration,
+/// which has a hole that the design suppresses. The hole's wall is found and is no flat face, a pick by
+/// its index is the view's own edge, not the design's of that number, and asking changes nothing. A
+/// frame goes on it as it does in any view.
+#[test]
+fn a_pick_is_judged_in_the_configuration_its_view_draws() {
+    let mut s = model_fixture();
+    run(&mut s, "config.configure", json!({"params": [], "features": ["Hole"]}));
+    run(&mut s, "config.row", json!({"name": "Bored"}));
+    run(&mut s, "config.row", json!({"name": "Plain", "values": {"suppress:Hole": true}}));
+    run(&mut s, "config.activate", json!({"row": "Bored"}));
+    // The rim as the view's own model numbers it, read while the design has the hole.
+    let index = front_rims(&s)[0];
+    run(&mut s, "config.activate", json!({"row": "Plain"}));
+    run(&mut s, "drawing.create", json!({}));
+    let view = json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [100, 80], "configuration": "Bored"});
+    let bored = run(&mut s, "drawing.view.base", view)["view"].clone();
+    let before = (s.drawing("test").unwrap().to_json().unwrap(), s.doc.features.clone(), s.doc.configs.clone(), s.undo.len(), s.revision);
+    for controls in [json!({"edge": [46, 0, 15]}), edge(index)] {
+        let reply = run(&mut s, CHOICES, json!({"view": bored, "controls": controls, "characteristic": "flatness"}));
+        assert_eq!(
+            (&reply["shape"], &choice_of(&reply, "flatness")["rule"]),
+            (&json!("cylinder_face"), &json!("shape_mismatch")),
+            "{controls}: {reply}"
+        );
+    }
+    let after = (s.drawing("test").unwrap().to_json().unwrap(), s.doc.features.clone(), s.doc.configs.clone(), s.undo.len(), s.revision);
+    assert!(after == before, "asking changes neither the design nor its undo steps");
+    let frame = json!({"view": bored, "controls": edge(index), "at": [40, 30], "characteristic": "cylindricity", "tolerance_mm": 0.05});
+    let frame = run(&mut s, FRAME_ADD, frame);
+    assert_eq!((&frame["status"], &frame["attention"]), (&json!("ok"), &json!([])), "{frame}");
+    let checked = run(&mut s, "drawing.check", json!({}));
+    assert_eq!(frame_findings(&checked), vec![], "{checked}");
+}
+
+/// The same leaf of a hinge, on views from the side that show it at 0°, 30° and 90° (#36558): the line
+/// along its top stands for its top face, which is parallel to the plate's top (datum A), at 30° to it,
+/// and square to it. The design stays at 0°.
+#[test]
+fn a_pick_is_judged_in_the_position_its_view_draws() {
+    let (mut s, _, _) = crate::drawing_scene::tests::hinge_pair();
+    let leaf = s.doc.occurrences.iter().find(|o| o.name.starts_with("Leaf")).map(|o| o.id).unwrap();
+    let mut side = |angle: f64, at: Value| {
+        let pose = json!([{"joint": "Hinge", "values": [angle]}]);
+        let view = json!({"sheet": "Sheet 1", "view": "right", "scale": "1:1", "position_mm": at, "pose": pose});
+        run(&mut s, "drawing.view.base", view)["view"].clone()
+    };
+    let views = [side(0.0, json!([60, 60])), side(30.0, json!([60, 120])), side(90.0, json!([60, 200]))];
+    run(&mut s, DATUM_ADD, json!({"view": views[0], "controls": {"edge": [40, 10, 2]}, "at": [-20, 10]}));
+    let line = json!({"edge": {"point": [40, 30, 2], "path": [leaf]}});
+    let before = (s.drawing("test").unwrap().to_json().unwrap(), s.doc.occurrences.clone(), s.undo.len());
+    for (view, angle) in views.iter().zip([0, 30, 90]) {
+        let reply = run(&mut s, CHOICES, json!({"view": view, "controls": line, "characteristic": "parallelism", "datums": [{"letters": "A"}]}));
+        assert_eq!(reply["shape"], "flat_face", "{angle}: {reply}");
+        for (name, nominal) in [("parallelism", 0), ("perpendicularity", 90)] {
+            let choice = choice_of(&reply, name);
+            if angle == nominal {
+                assert_eq!(choice, &json!({"name": name}), "{angle}");
+            } else {
+                assert_eq!(choice["rule"], "angle_mismatch", "{angle}: {choice}");
+                assert!(choice["why_not"].as_str().unwrap().contains(&format!("A is at {angle}°")), "{angle}: {choice}");
+            }
+        }
+    }
+    let after = (s.drawing("test").unwrap().to_json().unwrap(), s.doc.occurrences.clone(), s.undo.len());
+    assert!(after == before, "asking changes neither the design nor its undo steps");
+}
+
+/// A requirement of the model keeps its standard on a drawing in another one (#36558). A flatness frame
+/// in ISO on the box's top is given with a pick of that face in an ASME drawing, both standards named and
+/// the difference said; the drawing's own flatness frame there is listed by the check and kept. Neither
+/// record changes, and in one standard there is nothing to say.
+#[test]
+fn a_model_frame_keeps_its_standard_on_a_drawing_in_another() {
+    let (mut s, plane, front, _) = model_and_views();
+    run(&mut s, "annotation.standard", json!({"component": 0, "standard": "iso"}));
+    run(&mut s, STANDARD, json!({"standard": "asme"}));
+    let on_top = json!({"plane": plane, "controls": {"face": [60, 20, 30]}, "at": [0, 40], "characteristic": "flatness", "tolerance_mm": 0.05});
+    let of_model = run(&mut s, "annotation.frame.add", on_top)["id"].clone();
+    let line = json!({"edge": [20, 0, 30]});
+    let ask = json!({"view": front, "controls": line, "characteristic": "flatness"});
+    let reply = run(&mut s, CHOICES, ask.clone());
+    assert_eq!(reply["standard"], "asme");
+    let listed = reply["model_frames"].as_array().unwrap();
+    assert_eq!(listed.len(), 1, "{reply}");
+    let text = s.doc.annotations.planes[0].frames[0].frame(Standard::Iso1101_2017Iso5459_2024).text().unwrap();
+    let expected = json!({"frame": of_model, "plane": plane, "component": 0, "characteristic": "flatness", "standard": "iso", "text": text, "other_standard": true});
+    assert_eq!(listed[0], expected);
+    // On another face there is none.
+    let bottom = run(&mut s, CHOICES, json!({"view": front, "controls": {"edge": [20, 0, 0]}, "characteristic": "flatness"}));
+    assert!(bottom.get("model_frames").is_none(), "{bottom}");
+    let add = |s: &mut Session, characteristic: &str, y: f64| {
+        let frame = json!({"view": front, "controls": line, "at": [20, y], "characteristic": characteristic, "tolerance_mm": 0.05});
+        run(s, FRAME_ADD, frame)["frame"].clone()
+    };
+    let (flat, _straight) = (add(&mut s, "flatness", 40.0), add(&mut s, "straightness", 55.0));
+    let records = |s: &Session| (s.doc.annotations.clone(), s.drawing("test").unwrap().to_json().unwrap());
+    let before = records(&s);
+    let checked = run(&mut s, "drawing.check", json!({}));
+    assert_eq!(frame_findings(&checked), vec![("other_standard".to_owned(), flat)], "{checked}");
+    let why = checked["findings"].as_array().unwrap().iter().find(|f| f["kind"] == "other_standard").unwrap()["why"].as_str().unwrap();
+    assert!(why.contains("in asme") && why.contains("is in iso") && why.contains(&text), "{why}");
+    assert!(records(&s) == before, "the check changes neither");
+    run(&mut s, STANDARD, json!({"standard": "iso"}));
+    assert_eq!(run(&mut s, CHOICES, ask)["model_frames"][0]["other_standard"], false);
+    assert_eq!(frame_findings(&run(&mut s, "drawing.check", json!({}))), vec![]);
+    assert_eq!(s.doc.annotations, before.0, "the model's standard is its own");
+}
+
+/// `drawing.check` lists a frame that doesn't fit what it is on by the same rules, names and reasons as
+/// `drawing.gdt.choices` gives for it (#36558), and refuses none: each is added, stays through saving and
+/// opening, and can be moved.
+#[test]
+fn drawing_check_names_the_rule_that_choices_names_and_keeps_every_frame() {
+    let (mut s, _, front, top) = model_and_views();
+    run(&mut s, STANDARD, json!({"standard": "iso"}));
+    // Datum B is the hole's wall, whose axis lies along the box's top.
+    run(&mut s, DATUM_ADD, json!({"view": top, "controls": {"face": {"face": [46, 20, 15], "end": [6, 0]}}, "at": [30, 0]}));
+    let height = json!({"linear": {"a": {"point": [0, 0, 0]}, "b": {"point": [0, 0, 30]}, "direction": "vertical"}});
+    let faces = json!({"faces": {"a": [60, 20, 0], "b": [60, 20, 30], "direction": "vertical"}});
+    let mut dimension = |kind: Value, offset: f64| {
+        run(&mut s, "drawing.dimension.add", json!({"view": front, "kind": kind, "offset_mm": offset}))["dimension"].clone()
+    };
+    let (height, faces) = (dimension(height, -20.0), dimension(faces, 20.0));
+    let line = json!({"edge": [20, 0, 30]});
+    let rim = json!({"edge": [46, 0, 15]});
+    let bottom = json!({"edge": [20, 0, 0]});
+    let table: &[(Value, &str, bool, &[&str], &str)] = &[
+        (line.clone(), "flatness", false, &[], ""),
+        (line.clone(), "parallelism", false, &["A"], ""),
+        (rim.clone(), "flatness", false, &[], "shape_mismatch"),
+        (line.clone(), "cylindricity", false, &[], "shape_mismatch"),
+        (bottom, "parallelism", false, &["A"], "self_datum"),
+        (rim.clone(), "parallelism", false, &["B"], "self_datum"),
+        (line.clone(), "perpendicularity", false, &["A"], "angle_mismatch"),
+        (rim.clone(), "perpendicularity", false, &["A"], "angle_mismatch"),
+        (line.clone(), "circular_runout", false, &["A"], "no_datum_axis"),
+        (line, "circular_runout", false, &["B"], ""),
+        (rim, "position", true, &["A"], ""),
+        (json!({"dimension": faces}), "position", true, &["A"], "zone_shape"),
+        (json!({"dimension": height}), "position", true, &["A"], "unchecked"),
+    ];
+    let mut frames = Vec::new();
+    for (i, (controls, characteristic, diameter, datums, rule)) in table.iter().enumerate() {
+        let row = format!("{controls} {characteristic} {datums:?}");
+        let datums: Vec<Value> = datums.iter().map(|letters| json!({"letters": letters})).collect();
+        let mut frame = json!({"view": front, "controls": controls, "characteristic": characteristic, "datums": datums});
+        let choices = run(&mut s, CHOICES, frame.clone());
+        let found = if *diameter { &choices["options"][0] } else { choice_of(&choices, characteristic) };
+        let said = found["rule"].as_str().unwrap_or(if found.get("unchecked").is_some() { "unchecked" } else { "" });
+        assert_eq!(said, *rule, "{row}: {found}");
+        for (key, value) in [("at", json!([80, 10 * i])), ("tolerance_mm", json!(0.05)), ("diameter", json!(diameter))] {
+            frame[key] = value;
+        }
+        let added = run(&mut s, FRAME_ADD, frame);
+        assert_eq!((&added["status"], &added["attention"]), (&json!("ok"), &json!([])), "{row}: {added}");
+        // The placed frame, asked for by its id, gets the same answer.
+        let again = json!({"frame": added["frame"], "characteristic": characteristic, "datums": datums});
+        assert_eq!(run(&mut s, CHOICES, again), choices, "{row}");
+        frames.push((added["frame"].clone(), *rule, found["why_not"].clone(), row));
+    }
+    let check = |s: &mut Session| {
+        let checked = run(s, "drawing.check", json!({}));
+        for (frame, rule, why, row) in &frames {
+            let of = |list: &str| -> Vec<Value> {
+                checked[list].as_array().map(|all| all.iter().filter(|f| f["object"]["id"] == *frame).cloned().collect()).unwrap_or_default()
+            };
+            let (findings, unchecked) = (of("findings"), of("unchecked"));
+            match *rule {
+                "" => assert!(findings.is_empty() && unchecked.is_empty(), "{row}: {findings:?} {unchecked:?}"),
+                "unchecked" => assert!(findings.is_empty() && unchecked.iter().any(|u| u["rule"] == "zone_shape"), "{row}: {unchecked:?}"),
+                rule => {
+                    assert_eq!(findings.len(), 1, "{row}: {findings:?}");
+                    assert_eq!((&findings[0]["kind"], &findings[0]["why"]), (&json!(rule), why), "{row}");
+                }
+            }
+        }
+    };
+    check(&mut s);
+    let drawing = ids::encode(s.drawing("test").unwrap().id);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("frames.sc");
+    run(&mut s, "file.save", json!({"path": path}));
+    let mut reopened = Session::default();
+    run(&mut reopened, "doc.open", json!({"path": path}));
+    run(&mut reopened, "drawing.open", json!({"drawing": drawing}));
+    check(&mut reopened);
+    let mismatched = &frames[2].0;
+    assert_eq!(run(&mut reopened, FRAME_EDIT, json!({"frame": mismatched, "set": {"at": [85, 25]}}))["changed"], json!(["at"]));
 }
