@@ -528,7 +528,10 @@ fn unstitch(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let edges = picks_on_body(s, &body, edges, CMD, false)?;
     let (faces, edges) = (faces.into_iter().map(Position).collect(), edges.into_iter().map(Position).collect());
-    add_feature(s, p, FeatureKind::Unstitch { body: BodyName(body), faces, edges })
+    let reply = add_feature(s, p, FeatureKind::Unstitch { body: BodyName(body.clone()), faces, edges })?;
+    // The faces taken off are pieces of the body: made of what it was, as Split Body's are.
+    super::features::carry_looks_to_created(s, &reply, &body);
+    Ok(reply)
 }
 
 fn reverse_normal(s: &mut Session, p: &Value) -> Result<Value> {
