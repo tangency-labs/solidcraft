@@ -1988,6 +1988,39 @@ pub struct GroundResult {
     pub param_warnings: Vec<String>,
 }
 
+fn occurrence_and_name_required(schema: &mut Schema) {
+    require(schema, "occurrence");
+    require(schema, "name");
+}
+
+/// Rename one placement of a component. The component and its other placements keep their names.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = occurrence_and_name_required)]
+pub struct RenameOccurrenceParams {
+    // Optional in the type and required in the schema (`occurrence_and_name_required`).
+    /// The occurrence, by id or name.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "OccurrenceRef")]
+    pub occurrence: Option<OccurrenceRef>,
+    /// The new name. One another placement or component has takes the next free number:
+    /// `Left (2)`. A bare number or `root` is refused, as commands read those as ids.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "ComponentName")]
+    pub name: Option<ComponentName>,
+}
+
+/// What `occurrence.rename` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RenameOccurrenceResult {
+    /// The occurrence, by id.
+    pub occurrence: u64,
+    /// Its name now, trimmed, with the number it took when the name was another's.
+    pub name: String,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 /// Place a component again (Paste as an instance): a new occurrence of the same component, which
 /// shares its contents, at the selected placement's transform (pending moves included) moved by
 /// `translate`. Give the `occurrence` to copy, or the `component`.

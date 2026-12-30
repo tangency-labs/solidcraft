@@ -23002,6 +23002,7 @@ fn repeating_a_setting_command_with_the_same_values_adds_no_undo_step() {
         ("body.print_face", json!({"body": "Block", "point": [5, 5, 10]})),
         ("contact.enable_sets", json!({"enabled": false})),
         ("component.rename", json!({"component": "Part", "name": "Part"})),
+        ("occurrence.rename", json!({"occurrence": "Part:1", "name": "Part:1"})),
         ("joint.drive", json!({"joint": "Hinge", "value": 90})),
         ("joint.limits", json!({"joint": "Hinge", "min": 10, "max": 200})),
         ("joint.edit", json!({"joint": "Hinge", "flip": false})),
