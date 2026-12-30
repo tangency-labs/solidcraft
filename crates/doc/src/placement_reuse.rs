@@ -976,6 +976,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             curves: _,
             extend: _,
             whole_curves: _,
+            passed_by_once: _,
         } => {
             let tool_ok = if let Some(trim) = plane_trim {
                 trim.planes.iter().all(|plane| local_plane(plane, 0))
@@ -1351,6 +1352,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         name,
         units,
         certify_geometry,
+        runs_on,
         metadata,
         params,
         features,
@@ -1410,6 +1412,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         named_views,
         // What is selected again never feeds geometry (#18716).
         named_selections: _,
+        // Measured from the geometry, never an input to it.
+        measurements: _,
         home_view,
         saved_sections,
         visibility,
@@ -1452,15 +1456,16 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         && *name == b.name
         && *units == b.units
         && *certify_geometry == b.certify_geometry
+        && *runs_on == b.runs_on
         && *metadata == b.metadata
         && *params == b.params
-        && features.len() == b.features.len()
-        && features.iter().zip(&b.features).all(|(a, b)| same_feature(a, b))
+        && (features.shared_with(&b.features)
+            || (features.len() == b.features.len() && features.iter().zip(&b.features).all(|(a, b)| same_feature(a, b))))
         && *marker == b.marker
         && *reserved_body_names == b.reserved_body_names
         && *first_box_picks == b.first_box_picks
-        && components.len() == b.components.len()
-        && components.iter().zip(&b.components).all(|(a, b)| same_eval_component(a, b))
+        && (components.shared_with(&b.components)
+            || (components.len() == b.components.len() && components.iter().zip(&b.components).all(|(a, b)| same_eval_component(a, b))))
         && *sheet == b.sheet
         && *plastic == b.plastic
         && *parts == b.parts

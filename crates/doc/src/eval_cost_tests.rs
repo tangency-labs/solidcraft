@@ -4184,6 +4184,7 @@ fn an_extension_finds_the_sheets_beside_it_without_searching_the_timeline() {
             stays_surface: true,
             extend_target: false,
             picks_on_bodies: true,
+            numbered_edges: false,
         };
         let id = doc.add_feature(kind, None).unwrap();
         let digest = |doc: &Document| placement_digest(doc, doc.feature(id).unwrap(), Some(&st), &super::FeatureComponents::new(doc));
@@ -15559,6 +15560,33 @@ fn an_edge_flange_on_a_sheet_with_a_cut_across_a_bend_is_salted_and_one_before_t
     assert!(Model::adopt(&doc, &saved).is_err(), "an edge flange saved under the old fingerprint is evaluated again");
 }
 
+/// A Mirror of an edge flange is salted, and the flange itself is not. A design saved by a build of
+/// the same kernel result numbers, whose Mirror kept set-backs and segments at their own length on an
+/// edge that leans, has the old fingerprint: its Mirror is evaluated again.
+#[test]
+fn a_saved_mirror_of_an_edge_flange_rebuilds_once_and_the_flange_keeps_its_result() {
+    let mut doc = Document::new("mirrored flange");
+    flat_sheet(&mut doc, Vec2::new(-50.0, -30.0), 100.0, 60.0);
+    let flange = doc.add_feature(edge_flange(Vec3::new(50.0, 0.0, 2.5), "20 mm"), None).unwrap();
+    let mirror = FeatureKind::Mirror {
+        features: vec![crate::FeatureId(flange)],
+        plane: PlaneRef::Origin { name: "YZ".into() },
+        bodies: Vec::new(),
+        combine: false,
+        placements: Vec::new(),
+    };
+    let copy = doc.add_feature(mirror, None).unwrap();
+    let model = built(&doc);
+    assert_eq!(model.result(flange).unwrap().fingerprint, fingerprint_before_salts(&doc, flange, &model), "the flange keeps its key");
+    let old = fingerprint_before_salts(&doc, copy, &model);
+
+    let mut saved = model.saved(&doc).unwrap();
+    assert!(Model::adopt(&doc, &saved).is_ok(), "a copy saved with the salt is kept");
+    saved.records["features"].as_array_mut().unwrap().last_mut().unwrap()["fingerprint"] = serde_json::json!(format!("{old:016x}"));
+    assert!(Model::adopt(&doc, &saved).is_err(), "a copy saved under the old fingerprint is evaluated again");
+    assert_eq!(model.result(copy).unwrap().fingerprint, old ^ super::copy_flange_ends_salt());
+}
+
 /// The rectangle removes a corner of the base and crosses its bend. Only its bottom
 /// and left sides (l1 and l4) meet sheet material; the other two lie beyond the sheet.
 fn refolded_notch_curve_names(zero_taper: bool, other_component: bool) {
@@ -23461,7 +23489,7 @@ fn a_drive_keeps_a_modelled_thread_on_a_screw_standing_in_a_plate() {
     block(&mut crowded, fixed, Vec3::new(318.0, -2.0, 6.0), [6.0, 4.0, 2.0], "Washer");
     // Before the thread, so that the thread has it to read.
     let at = crowded.features.iter().position(|f| f.id == screw).unwrap() + 1;
-    let moved = crowded.features.remove(crowded.features.len() - 1);
+    let moved = crowded.features.pop().unwrap();
     crowded.features.insert(at, moved);
     let work = counted(|| model.evaluate(&crowded));
     assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
@@ -24323,6 +24351,75 @@ fn many_cosmetic_threads_edited_many_times_hold_no_body_once_the_model_is_droppe
     assert_eq!(held, 0, "{held} of {} bodies are still held after the model and the design are dropped", seen.len());
 }
 
+/// The ends of annotation leaders on one body are asked for in one call, the known ones left out, and each
+/// answer is its own face's and point's: on a rod of radius 20 round z from z = 0 to 50, the wall's straight
+/// out from the axis and the ends' straight above or below, or on their rim.
+#[test]
+fn the_ends_of_annotation_leaders_on_one_body_are_asked_for_in_one_call() {
+    use annotations::{LeaderEnd, leader_end_calls};
+    let rod = kernel::cylinder(Vec3::ZERO, Vec3::Z, 20.0, 50.0).unwrap();
+    let face = |at: [f64; 3]| rod.faces_within(at.into(), 1e-6).unwrap()[0].0;
+    let (wall, top, bottom) = (face([20.0, 0.0, 10.0]), face([0.0, 0.0, 50.0]), face([0.0, 0.0, 0.0]));
+    // The face, the point asked for, the end and the normal there.
+    let asked: [(usize, [f64; 3], [f64; 3], [f64; 3]); 6] = [
+        (wall, [30.0, 0.0, 10.0], [20.0, 0.0, 10.0], [1.0, 0.0, 0.0]),
+        (top, [3.0, 4.0, 70.0], [3.0, 4.0, 50.0], [0.0, 0.0, 1.0]),
+        (wall, [0.0, -5.0, 40.0], [0.0, -20.0, 40.0], [0.0, -1.0, 0.0]),
+        (bottom, [3.0, 4.0, 70.0], [3.0, 4.0, 0.0], [0.0, 0.0, -1.0]),
+        (top, [30.0, 0.0, 60.0], [20.0, 0.0, 50.0], [0.0, 0.0, 1.0]),
+        (wall, [30.0, 0.0, 10.0], [20.0, 0.0, 10.0], [1.0, 0.0, 0.0]),
+    ];
+    let check = |which: &[(usize, [f64; 3], [f64; 3], [f64; 3])], calls: usize| {
+        let before = leader_end_calls();
+        let pairs: Vec<_> = which.iter().map(|(face, near, ..)| (*face, Vec3::from(*near))).collect();
+        let ends = LeaderEnd::on_faces(&rod, &pairs);
+        assert_eq!((ends.len(), leader_end_calls() - before), (which.len(), calls));
+        for (end, (face, near, at, normal)) in ends.into_iter().zip(which) {
+            let end = end.unwrap();
+            assert!(end.face == Some(*face) && end.at.dist(Vec3::from(*at)) < 1e-6, "{near:?} on face {face}: {end:?}, not {at:?}");
+            assert!(end.normal.unwrap().dist(Vec3::from(*normal)) < 1e-9, "{near:?} on face {face}: {end:?}, not {normal:?}");
+        }
+    };
+    check(&asked[2..3], 1);
+    check(&asked, 1);
+    check(&asked, 0);
+    check(&[], 0);
+}
+
+/// The ends of annotation leaders are kept for a bounded number of questions, the ones used last, and no
+/// body is held for them.
+#[test]
+fn the_kept_ends_of_annotation_leaders_are_bounded_and_hold_no_body() {
+    use annotations::{KEPT_ENDS, LeaderEnd, leader_end_calls};
+    let asked = |f: &dyn Fn()| {
+        let before = leader_end_calls();
+        f();
+        leader_end_calls() - before
+    };
+    let plate = kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let held = plate.weak_identity();
+    assert_eq!(asked(&|| assert!(LeaderEnd::on_face(&plate, 0, Vec3::new(5.0, 5.0, 5.0)).is_some())), 1);
+    assert_eq!(asked(&|| assert!(LeaderEnd::on_face(&plate, 0, Vec3::new(5.0, 5.0, 5.0)).is_some())), 0);
+    drop(plate);
+    assert!(!held.is_alive(), "the kept end holds the body");
+    // The kernel has no exact point on a mesh body, and that answer is kept as any other is.
+    let mesh = kernel::mesh_body(&[Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z], &[[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]]).unwrap();
+    let ask = |i: usize| assert_eq!(LeaderEnd::on_face(&mesh, 0, Vec3::new(i as f64, 0.0, 0.0)), None);
+    assert_eq!(asked(&|| (0..KEPT_ENDS).for_each(ask)), KEPT_ENDS);
+    assert_eq!(asked(&|| (0..KEPT_ENDS).for_each(ask)), 0, "as many as are taken in are all kept");
+    // The first is used all along, so it stays; the second is not, and goes.
+    let more = 3 * KEPT_ENDS;
+    let once_each = asked(&|| {
+        for i in KEPT_ENDS..more {
+            ask(i);
+            ask(0);
+        }
+    });
+    assert_eq!(once_each, more - KEPT_ENDS);
+    assert_eq!(asked(&|| [0, more - 1].into_iter().for_each(ask)), 0);
+    assert_eq!(asked(&|| ask(1)), 1);
+}
+
 /// Saved mesh-picked holes must not be adopted under the new exact face lookup key.
 #[test]
 fn exact_face_lookup_salt_rejects_saved_hole_results_once() {
@@ -24516,4 +24613,24 @@ fn circular_hole_chamfer_replay_work_and_result() {
         assert_eq!(joint.0, sequential.0);
         assert!((joint.1 - sequential.1).abs() <= 1e-9 * sequential.1);
     }
+}
+
+/// The check of a feature's bodies in a design on one kernel copies only the bodies another
+/// kernel holds: none of three of its own, and all three where they are the other kernel's.
+#[test]
+fn the_check_of_a_designs_kernel_copies_none_of_its_own_bodies() {
+    use crate::kernel::held_kernel::WorkKernel;
+    let mut doc = Document::new("own");
+    for i in 0..3 {
+        let corner = [f64::from(i) * 20.0, 0.0, 0.0];
+        let kind = serde_json::json!({"type": "box", "corner": corner, "length": "10", "width": "10", "height": "10", "operation": "new_body"});
+        doc.add_feature(serde_json::from_value(kind).unwrap(), None).unwrap();
+    }
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let bodies = model.state().bodies.clone();
+    assert_eq!(bodies.len(), 3);
+    let copies = |kernel: WorkKernel| kernel.run(|| body_clones(|| crate::kernel_stamp::BodiesBefore::of(&bodies)).1);
+    assert_eq!(copies(WorkKernel::solidcore()), 0);
+    assert_eq!(copies(WorkKernel::only(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel))), 3);
 }

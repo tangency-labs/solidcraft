@@ -3039,6 +3039,10 @@ impl FilletCorner {
             }
         }
 
+        // (tangency-labs/solidcraft#43530) past a slight bend the End lies farther along the face
+        // than any multiple of the blend's size
+        ext_dist = ext_dist.max(2.0 * self.bend_reach);
+
         // When a surface extension is needed to define the endFace shape,
         // build and save it.
         let mut new_extend_face = None;
