@@ -23,7 +23,7 @@ use solidcraft_geom::Ring;
 use solidcraft_geom::prelude::*;
 
 use crate::fonts::fallback::{self, Han, Query};
-use crate::fonts::{DEFAULT_FONT_FAMILY, FontData, SavedFontNote, face_at, face_family, font_data_saved, font_data_styled, font_dirs, variable_bold};
+use crate::fonts::{DEFAULT_FONT_FAMILY, FontData, SavedFontNote, face_at, face_family, font_data_saved, font_data_styled, font_dirs};
 use crate::link::{LinkGeom, LinkKind, LinkSource, MAX_LINK_ENTITIES};
 use crate::model::{Result, Sketch, SketchError};
 use crate::text_corners;
@@ -67,7 +67,17 @@ struct Outline {
     cur: Vec2,
     map: Box<dyn Fn(f32, f32) -> Vec2>,
     noise: f64,
-    replacements: Vec<(usize, usize, [Vec2; 4])>,
+    /// The curves a line stands in for: loop, place in the loop, and the curve itself.
+    replacements: Vec<(usize, usize, Seg2)>,
+}
+
+/// Whether a glyph's curve is a hook small enough to draw as its chord, clear of the glyph's `others` contours.
+fn is_noise(seg: &Seg2, noise: f64, others: &[Vec<Seg2>]) -> bool {
+    match *seg {
+        Seg2::Cubic { p0, p1, p2, p3 } => solidcraft_geom::cubic_cleanup_chord([p0, p1, p2, p3], noise, others),
+        Seg2::Conic { a, apex, b, w: 1.0 } => solidcraft_geom::quadratic_cleanup_chord([a, apex, b], noise, others),
+        _ => false,
+    }
 }
 
 impl Outline {
@@ -91,8 +101,24 @@ impl Outline {
             self.line(to);
             return;
         }
-        self.push(Seg2::Conic { a, apex, b, w: 1.0 });
+        let seg = Seg2::Conic { a, apex, b, w: 1.0 };
+        if self.straighten(seg) {
+            return;
+        }
+        self.push(seg);
         self.cur = to;
+    }
+    /// Draws `seg`, from the current point, as a line if it is a hook small enough to be glyph noise. [`Self::finish`]
+    /// puts the curve back if another contour lies too near it.
+    fn straighten(&mut self, seg: Seg2) -> bool {
+        if !is_noise(&seg, self.noise, &[]) {
+            return false;
+        }
+        let loop_index = self.loops.len().saturating_sub(1);
+        let index = self.loops.last().map_or(0, Vec::len);
+        self.line(seg.end());
+        self.replacements.push((loop_index, index, seg));
+        true
     }
     /// Closes the last loop if the font left it open. ttf-parser calls `close` before each new contour
     /// but not after a CFF2 glyph's last one (CFF2 has no `endchar`), so that loop would miss its
@@ -104,18 +130,17 @@ impl Outline {
         }
         if !self.replacements.is_empty() {
             let mut original = self.loops.clone();
-            for &(loop_index, index, [p0, p1, p2, p3]) in &self.replacements {
+            for &(loop_index, index, curve) in &self.replacements {
                 if let Some(seg) = original.get_mut(loop_index).and_then(|l| l.get_mut(index)) {
-                    *seg = Seg2::Cubic { p0, p1, p2, p3 };
+                    *seg = curve;
                 }
             }
-            for &(loop_index, index, points) in &self.replacements {
+            for &(loop_index, index, curve) in &self.replacements {
                 let others: Vec<_> = original.iter().enumerate().filter(|(i, _)| *i != loop_index).map(|(_, l)| l.clone()).collect();
-                if !solidcraft_geom::cubic_cleanup_chord(points, self.noise, &others)
+                if !is_noise(&curve, self.noise, &others)
                     && let Some(seg) = self.loops.get_mut(loop_index).and_then(|l| l.get_mut(index))
                 {
-                    let [p0, p1, p2, p3] = points;
-                    *seg = Seg2::Cubic { p0, p1, p2, p3 };
+                    *seg = curve;
                 }
             }
             self.replacements.clear();
@@ -126,11 +151,7 @@ impl Outline {
         let chord = b - a;
         let l = chord.len().max(1e-12);
         let off = (chord.cross(c1 - a).abs() / l).max(chord.cross(c2 - a).abs() / l);
-        if solidcraft_geom::cubic_cleanup_chord([a, c1, c2, b], self.noise, &[]) {
-            let loop_index = self.loops.len().saturating_sub(1);
-            let index = self.loops.last().map_or(0, Vec::len);
-            self.line(to);
-            self.replacements.push((loop_index, index, [a, c1, c2, b]));
+        if self.straighten(Seg2::Cubic { p0: a, p1: c1, p2: c2, p3: b }) {
             return;
         }
         // Straight (controls on the chord, between its ends): a line.
@@ -296,6 +317,9 @@ fn is_one(x: &f64) -> bool {
     *x == 1.0
 }
 
+/// How far every side of a letter moves outwards where bold is made up, as a part of the capital
+/// height: its strokes get a sixteenth of that height heavier, about what a bold face adds.
+const HEAVIER: f64 = 1.0 / 32.0;
 /// How far a slanted (made-up italic) glyph leans: 12 degrees.
 pub(crate) const SLANT_DEG: f64 = 12.0;
 /// Largest letter spacing (mm either way) and line spacing factor accepted.
@@ -335,6 +359,8 @@ pub struct TextMetrics<'a> {
     fallback: Option<ttf_parser::GlyphId>,
     letter_spacing: f64,
     line_spacing: f64,
+    /// How far each side of a glyph moves outwards, in font units, where bold is made up; else 0.
+    heavier: f64,
     /// The font's bytes, face index, and optional variable weight (`wght`), for shaping.
     bytes: &'a [u8],
     index: u32,
@@ -400,8 +426,10 @@ impl<'a> TextMetrics<'a> {
         if let Some(weight) = font.weight {
             face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), weight);
         }
+        let cap = cap_height(&face);
         Ok(TextMetrics {
-            cap: cap_height(&face),
+            cap,
+            heavier: if font.heavier { cap * HEAVIER } else { 0.0 },
             pitch: f64::from(face.ascender()) - f64::from(face.descender()) + f64::from(face.line_gap()),
             fallback: face.glyph_index('?'),
             letter_spacing: style.letter_spacing,
@@ -413,6 +441,17 @@ impl<'a> TextMetrics<'a> {
             face,
             on_paper: false,
         })
+    }
+
+    /// The advance (mm) of a glyph the font moves on by `advance` font units, at `k` mm per unit: a letter made
+    /// heavier needs as much more room as it gets wider, a mark needs none.
+    fn room(&self, advance: f64, k: f64) -> f64 {
+        if advance == 0.0 { 0.0 } else { (advance + 2.0 * self.heavier) * k }
+    }
+
+    /// Whether `text` has a diameter sign the font lacks, which is drawn from the bundled symbols.
+    fn borrows_diameter(&self, text: &str) -> bool {
+        text.contains('⌀') && self.is_missing('⌀')
     }
 
     /// The capital height text is scaled by, in font units ([`cap_height`]).
@@ -465,7 +504,7 @@ impl<'a> TextMetrics<'a> {
         let mut pen = 0.0f64;
         line.char_indices().filter_map(move |(cluster, ch)| {
             let id = self.face.glyph_index(ch).or(self.fallback)?;
-            let advance = f64::from(self.face.glyph_hor_advance(id).unwrap_or(0)) * k;
+            let advance = self.room(f64::from(self.face.glyph_hor_advance(id).unwrap_or(0)), k);
             let x = pen;
             pen += advance + self.letter_spacing;
             Some(Glyph { id, x, advance, rise: 0.0, cluster })
@@ -580,7 +619,7 @@ impl<'a> TextMetrics<'a> {
         buffer.guess_segment_properties();
         let shaped = shaper.shape(buffer, ShapeOptions::new().features(&kerning_off));
         for (glyph, place) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()) {
-            let advance = f64::from(place.x_advance) * k;
+            let advance = self.room(f64::from(place.x_advance), k);
             laying.glyphs.push(Glyph {
                 id: ttf_parser::GlyphId(u16::try_from(glyph.glyph_id).ok()?),
                 x: laying.pen + f64::from(place.x_offset) * k,
@@ -695,6 +734,10 @@ fn font_spans(
     let has = |face: usize, ch: char| faces.get(face).is_some_and(|metrics| metrics.missing(ch.encode_utf8(&mut [0; 4])).is_empty());
     let own = |ch: char| if has(0, ch) { Some(0) } else { found.get(&ch).copied() };
     let (mut spans, mut missing): (Vec<(Range<usize>, usize)>, Vec<char>) = (Vec::new(), Vec::new());
+    // On paper, a space, a digit or a mark stays in another font only after a letter in it, not
+    // after a lone symbol the text's font lacks (`⌴`, `↧`, #42133). A sketch's text keeps the
+    // outlines it had.
+    let mut after_letter = !require_all;
     for (at, ch) in line.char_indices() {
         let current = spans.last().map(|(_, face)| *face);
         let face = match unicode_bidi::bidi_class(ch) {
@@ -732,7 +775,7 @@ fn font_spans(
                 Some(_) => None,
             },
             BN => current.filter(|face| *face != 0 || has(0, ch)).or_else(|| own(ch)),
-            _ => current.filter(|face| has(*face, ch)).or_else(|| own(ch)),
+            _ => current.filter(|face| (*face == 0 || after_letter) && has(*face, ch)).or_else(|| own(ch)),
         };
         let face = match face {
             Some(face) => face,
@@ -742,6 +785,9 @@ fn font_spans(
                 continue;
             }
         };
+        if require_all {
+            after_letter = matches!(unicode_bidi::bidi_class(ch), L | R | AL) || after_letter && current == Some(face);
+        }
         match spans.last_mut() {
             Some((span, last)) if *last == face && span.end == at => span.end = at + ch.len_utf8(),
             _ => spans.push((at..at + ch.len_utf8(), face)),
@@ -824,12 +870,15 @@ pub struct SavedTextGeometry {
     pub note: Option<SavedFontNote>,
     pub missing: Vec<char>,
     /// True when `font_data_saved` fell back to the built-in font (`data.path().is_none()`),
-    /// false when the requested font's own face (requested style or regular fallback) was used.
+    /// false when the requested font's own face was used.
     pub used_builtin: bool,
+    /// Whether bold was made up for the font, or for a sign it borrows: another computer, or an
+    /// earlier version, may have set the saved outlines in a bold face or in a regular one.
+    pub heavier: bool,
 }
 
-/// [`text_geometry_styled`] for a text saved in a design: when this computer lacks its font or
-/// its bold face, it is set in what is here instead, with a note saying so ([`font_data_saved`],
+/// [`text_geometry_styled`] for a text saved in a design: when this computer lacks its font,
+/// it is set in what is here instead, with a note saying so ([`font_data_saved`],
 /// #19230).
 pub fn saved_text_geometry(
     font: Option<&str>,
@@ -885,6 +934,7 @@ pub(crate) fn saved_text_geometry_with_missing_in(
     check_text(text, at, height, angle, style)?;
     let ((data, slant), mut note) = font_data_saved(font, style.bold, style.italic)?;
     let used_builtin = data.path().is_none();
+    let heavier = data.heavier || (style.bold && TextMetrics::new(&data, style)?.borrows_diameter(text));
     let (geom, unresolved_complex, used_fallback, missing) = lay_text_with_missing_in(dirs, &data, slant, text, at, height, angle, style, path)?;
     if note.is_none() && (unresolved_complex || used_fallback) {
         note = Some(if unresolved_complex {
@@ -899,7 +949,7 @@ pub(crate) fn saved_text_geometry_with_missing_in(
             }
         });
     }
-    Ok(SavedTextGeometry { geom, note, missing, used_builtin })
+    Ok(SavedTextGeometry { geom, note, missing, used_builtin, heavier })
 }
 
 /// Formats a warning for characters missing from `font` (or [`DEFAULT_FONT_FAMILY`] when `font` is
@@ -994,11 +1044,8 @@ fn sketch_fallback_faces(dirs: &[PathBuf], lacking: &BTreeSet<char>, style: &Tex
             Some(place) => *place,
             None => {
                 let Some(mut face_data) = face_at(&key.0, key.1) else { continue };
-                if style.bold
-                    && ttf_parser::Face::parse(face_data.bytes(), face_data.index).is_ok_and(|f| !f.is_bold())
-                    && let Some(weight) = variable_bold(&face_data)
-                {
-                    face_data.weight = Some(weight);
+                if style.bold && ttf_parser::Face::parse(face_data.bytes(), face_data.index).is_ok_and(|f| !f.is_bold()) {
+                    face_data.embolden();
                 }
                 if TextMetrics::new(&face_data, style).is_err() {
                     continue;
@@ -1060,8 +1107,10 @@ pub(crate) fn lay_text_with_missing_in(
     // A diameter copied from a dimension or imported from DXF needs the same outline offline.
     // Only installed fallbacks can vary between computers and trigger a saved-font warning.
     let system_faces = other_data.len();
-    if text.contains('⌀') && metrics.is_missing('⌀') {
-        other_data.push(crate::fonts::drawing_symbols());
+    if metrics.borrows_diameter(text) {
+        let mut symbols = crate::fonts::drawing_symbols();
+        symbols.heavier = style.bold;
+        other_data.push(symbols);
         found.insert('⌀', other_data.len());
     }
     let mut unresolved_complex = lacking.iter().any(|ch| !found.contains_key(ch));
@@ -1086,6 +1135,8 @@ pub(crate) fn lay_text_with_missing_in(
         std::iter::once(shear).chain(other_metrics.iter().map(|f| if style.italic && !f.is_italic() { lean } else { 0.0 })).collect();
 
     let mut out = Vec::new();
+    // The heavier glyphs worked out so far, by face, glyph and whether they stand on a letter: the same letters come again.
+    let mut heavy: HashMap<(usize, u16, bool), Vec<Vec<Seg2>>> = HashMap::new();
     let mut used_fallback = false;
     let mut missing = Vec::new();
     let mut seen_missing = HashSet::new();
@@ -1159,17 +1210,25 @@ pub(crate) fn lay_text_with_missing_in(
                     ob.finish();
                     ob.loops
                 };
-                let mut loops = outline(origin, dir, up, rise);
                 // Asked of the glyph upright at the sketch's origin and cut there, then set in its
                 // place, so every copy of a letter is cut alike, whatever way it faces, and the
                 // answer is worked out once.
-                let upright = outline(Vec2::ZERO, Vec2::X, Vec2::new(0.0, 1.0), 0.0);
-                if let Some(how) = text_corners::corner_for(&upright, noise, height)?
-                    && let Some(cut) = text_corners::cut(&upright, noise, how)
-                {
-                    let place = Rigid2::along_unit(dir, origin + up * rise);
-                    loops = cut.iter().map(|contour| contour.iter().map(|s| place.seg(s)).collect()).collect();
+                let mut upright = outline(Vec2::ZERO, Vec2::X, Vec2::new(0.0, 1.0), 0.0);
+                let by = face_metrics.heavier * face_scale;
+                if by > 0.0 {
+                    // The pen moved on past the wider letter before a mark that stands on it.
+                    let after_letter = advance == 0.0 && !run.rtl;
+                    let made = heavy.entry((run.face, gid.0, after_letter));
+                    upright = made.or_insert_with(|| heavier_letter(&upright, by, face_metrics.cap * face_scale, after_letter)).clone();
                 }
+                let place = Rigid2::along_unit(dir, origin + up * rise);
+                let placed = |loops: &[Vec<Seg2>]| loops.iter().map(|contour| contour.iter().map(|s| place.seg(s)).collect()).collect();
+                let cut = text_corners::corner_for(&upright, noise, height)?.and_then(|how| text_corners::cut(&upright, noise, how));
+                let loops: Vec<Vec<Seg2>> = match cut {
+                    Some(cut) => placed(&cut),
+                    None if by > 0.0 => placed(&upright),
+                    None => outline(origin, dir, up, rise),
+                };
                 out.extend(loops.iter().flatten().filter_map(LinkGeom::from_seg));
                 // A font can give a glyph any number of points: stop where the link would be refused anyway.
                 if out.len() > MAX_LINK_ENTITIES {
@@ -1188,6 +1247,14 @@ pub(crate) fn lay_text_with_missing_in(
         return Err(SketchError::Invalid("the text does not fit its path".into()));
     }
     Ok((out, unresolved_complex, used_fallback, missing))
+}
+
+/// The outline `loops` of a glyph standing on y = 0 with every side moved out `by`, its capitals still `cap` high and
+/// its left edge where it was; a mark set `after_letter` stays over that letter's middle instead. A glyph too fine to
+/// be made heavier stays as it is.
+fn heavier_letter(loops: &[Vec<Seg2>], by: f64, cap: f64, after_letter: bool) -> Vec<Vec<Seg2>> {
+    let shift = if after_letter { -by } else { by };
+    cad_geom::heavier_glyph::heavier_glyph(loops, by, cap, shift).unwrap_or_else(|| loops.to_vec())
 }
 
 /// Default-ignorable codepoints hidden by HarfRust during shaping (`ot_shape::hide_default_ignorables`).
@@ -1965,6 +2032,70 @@ mod tests {
         let check = solidcraft_kernel::failing_check(&body).unwrap();
         assert!(check.passed(), "{check:?}");
     }
+
+    /// #37338: the stem of Constantia's capital L at 8 mm. A TrueType curve's control point lies 0.01 mm past the
+    /// curve's end, so the curve runs past that end and turns back over the straight stem after it.
+    #[test]
+    fn a_glyph_with_a_quadratic_past_its_end_extrudes() {
+        let v = Vec2::new;
+        let new = || Outline {
+            replacements: Vec::new(),
+            loops: vec![vec![]],
+            start: Vec2::ZERO,
+            cur: v(2.5405, 6.7539),
+            noise: 8.0 * GLYPH_NOISE_FRACTION,
+            map: Box::new(|x, y| Vec2::new(f64::from(x), f64::from(y))),
+        };
+        let mut ob = new();
+        ob.start = ob.cur;
+        ob.quad(v(2.5377, 6.3727), v(2.5377, 6.3841));
+        for p in [v(2.5377, 0.0), v(0.0, 0.0), v(0.0, 6.7539), v(2.5405, 6.7539)] {
+            ob.line(p);
+        }
+        ob.finish();
+        let first = ob.loops[0][0];
+        let region =
+            solidcraft_kernel::api::record::Region2 { outer: solidcraft_kernel::api::record::Loop2 { segs: ob.loops.remove(0) }, holes: vec![] };
+        let body = solidcraft_kernel::extrude_planar_regions(&solidcraft_kernel::api::record::Plane::XY, &[region], 0.0, 2.0).unwrap();
+        let check = solidcraft_kernel::failing_check(&body).unwrap();
+        assert!(check.passed(), "{check:?}");
+        assert_eq!(first, Seg2::Line { a: v(2.5405, 6.7539), b: v(2.5377, 6.3841) });
+        // Exact otherwise: a curve that does not turn back, however short or flat, and one that turns back by more
+        // than the noise.
+        for (apex, to) in [(v(2.5377, 6.5), v(2.5377, 6.3841)), (v(2.5405, 6.7530), v(2.5377, 6.3841)), (v(2.5377, 6.0), v(2.5377, 6.3841))] {
+            let mut ob = new();
+            ob.quad(apex, to);
+            assert_eq!(ob.loops[0][0], Seg2::Conic { a: v(2.5405, 6.7539), apex, b: to, w: 1.0 }, "{apex:?}");
+        }
+    }
+
+    /// The straightened curve goes back to the conic it was when another contour of the glyph lies too near it.
+    #[test]
+    fn a_quadratic_past_its_end_stays_exact_beside_another_contour() {
+        let v = Vec2::new;
+        let mut ob = Outline {
+            replacements: Vec::new(),
+            loops: Vec::new(),
+            start: Vec2::ZERO,
+            cur: Vec2::ZERO,
+            noise: 0.06,
+            map: Box::new(|x, y| Vec2::new(f64::from(x), f64::from(y))),
+        };
+        use ttf_parser::OutlineBuilder as _;
+        ob.move_to(0.0, 0.0);
+        ob.quad(v(12.02, 0.01), v(12.0, 0.0));
+        ob.line(v(12.0, 30.0));
+        ob.line(v(0.0, 30.0));
+        ob.close();
+        ob.move_to(5.0, 0.03);
+        ob.line(v(7.0, 0.03));
+        ob.line(v(7.0, 1.0));
+        ob.close();
+        assert!(matches!(ob.loops[0][0], Seg2::Line { .. }));
+        ob.finish();
+        assert_eq!(ob.loops[0][0], Seg2::Conic { a: Vec2::ZERO, apex: v(12.02, 0.01), b: v(12.0, 0.0), w: 1.0 });
+    }
+
     /// #26442: a cubic whose handle on an end lies on that end (as some fonts draw the point
     /// where two curves of a letter meet) stays the cubic it is, its handles as given: no
     /// polynomial or rational curve traces the same points with a non-zero speed there, and the
