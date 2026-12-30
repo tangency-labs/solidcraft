@@ -9,7 +9,6 @@ use crate::geom::{Aabb3, Mesh};
 use crate::render::{FaceAppearance, ProductMesh, ProductScene};
 use crate::{EngineError, Result, Session};
 use solidcraft_geom::MeshGeom;
-use std::sync::Arc;
 
 pub const MAX_PRODUCT_BODIES: usize = solidcraft_render::job::MAX_CPU_BODIES;
 

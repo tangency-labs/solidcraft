@@ -417,7 +417,7 @@ pub(super) fn drag(s: &mut Session, p: &Value) -> Result<Value> {
         // it still build with the parts where they stood. A run of drags adds to one marker.
         // Elsewhere the drag moves the part's timeline start with it, as before.
         let assembling = s.assembling();
-        let independent = path.len() == 1 && moves.len() == 1 && s.independent_drag(dragged.occurrence);
+        let independent = moves.len() == 1 && matches!(path.as_slice(), [only] if s.independent_drag(*only));
         let mut moved = Vec::with_capacity(moves.len());
         for (id, next) in moves {
             s.clear_pending_move(id);
