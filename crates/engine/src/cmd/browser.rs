@@ -5807,7 +5807,10 @@ mod tests {
         // Both closed: no warning is left, until the marker is put before the repairs.
         run(&mut s, "body.repair", json!({"body": "Right", "patch_holes": true}));
         assert_eq!(named(&mut s), Vec::<&str>::new());
-        assert!(s.model.result(id).is_some_and(|r| r.warning.is_none() && r.import_report.is_none()));
+        // The report that stays says what came of the file's check values: here that it states none.
+        let result = s.model.result(id).unwrap();
+        assert_eq!(result.warning, None);
+        assert!(result.import_report.as_ref().is_none_or(|report| report.issues.is_empty()), "{:?}", result.import_report);
         assert_eq!(named(&mut reopen(&s)), Vec::<&str>::new(), "opened again");
         run(&mut s, "timeline.roll_to", json!({"position": 1}));
         assert_eq!(named(&mut s), ["Left", "Right"], "rolled back before the repairs");
