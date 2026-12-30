@@ -41,6 +41,34 @@
   <link data-trunk rel="copy-file" href="../../assets/fonts/noto-sans-sc/OFL.txt" data-target-path="fonts/noto-sans-sc" />
   <link data-trunk rel="copy-file" href="../../assets/fonts/noto-sans-tc/NotoSansTC-Regular.otf" data-target-path="fonts/noto-sans-tc" />
   <link data-trunk rel="copy-file" href="../../assets/fonts/noto-sans-tc/OFL.txt" data-target-path="fonts/noto-sans-tc" />
+  <script>
+    // A script of this page that doesn't arrive (a dropped connection, or an old copy of the
+    // page just after an update) gives no error that `fail` below sees, and the loading screen would
+    // stand still. Reload once in this tab, which also asks for a newer page; then say so.
+    // Only for the app's own script, which is written into the page and so has no `src`: another
+    // one, such as a browser extension's, says nothing about the app.
+    (() => {
+      const key = "solidcraft.reloaded-for-files";
+      let reloading = false;
+      addEventListener("error", (e) => {
+        if (reloading || window.wasmBindings || !(e.target instanceof HTMLScriptElement) || e.target.src) return;
+        try {
+          if (!sessionStorage.getItem(key)) {
+            sessionStorage.setItem(key, "1");
+            reloading = true;
+            setTimeout(() => { if (!window.wasmBindings) location.reload(); }, 1000);
+            return;
+          }
+        } catch {}
+        const [bar, text, retry] = ["progress", "progress_text", "retry"].map((id) => document.getElementById(`solidcraft_${id}`));
+        if (!text) return;
+        if (bar) bar.hidden = true;
+        text.textContent = "Some files didn\u2019t arrive. Check your connection, then try again.";
+        if (retry) retry.hidden = false;
+      }, true);
+      addEventListener("TrunkApplicationStarted", () => { try { sessionStorage.removeItem(key); } catch {} });
+    })();
+  </script>
   <link data-trunk rel="css" href="../../assets/styles/web/loading.css" />
   <link data-trunk rel="copy-file" href="../../assets/branding/logo/solidcraft-mark.svg" />
   <!-- Installable as an app (manifest.webmanifest); the icons are the Linux exports of the app mark. -->
@@ -66,29 +94,66 @@
     <img src="solidcraft-mark.svg" alt="SolidCraft" width="160" height="183">
     <div id="solidcraft_progress" role="progressbar" aria-label="Loading SolidCraft" aria-valuemin="0" aria-valuemax="100"><div></div></div>
     <p id="solidcraft_progress_text" role="status">Loading&hellip;</p>
+    <!-- Reloads this page alone, so it also works where another site's page embeds the app. -->
+    <button id="solidcraft_retry" type="button" hidden onclick="location.reload()">Try again</button>
   </div>
   <script>
     // Offline use and updates (sw.js; written into release builds by `cargo xtask web-offline`).
     if ("serviceWorker" in navigator) {
       // A first visit keeps its own download of the app's wasm for the worker, which keeps what its
       // build's cache already holds (sw.js `keep()`), so the app isn't downloaded twice when the
-      // browser's HTTP cache can't hold it. Only bytes with the SHA-256 that build.json lists go into
-      // that build's cache; on any error the worker downloads them itself.
+      // browser's HTTP cache can't hold it. It goes into that build's cache part by part, as in sw.js
+      // `keepParts()`, and each part before the browser compiles more of it: a phone hasn't the memory
+      // for a second copy of the file, nor for one that waits to be kept. Only parts with the SHA-256
+      // that build.json lists are kept; on any error the worker downloads the file itself.
       const fetchFirst = window.fetch, keeping = [];
-      const keepForWorker = async (response) => {
-        const base = new URL("./", location.href), file = response.url.slice(base.href.length);
-        const [build, body] = await Promise.all([fetchFirst("build.json", { cache: "no-store" }).then((r) => r.json()), response.arrayBuffer()]);
-        const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", body));
-        const sha256 = Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
-        if (!response.url.startsWith(base.href) || !build.files.some((f) => f.file === file && f.sha256 === sha256)) return;
-        const cache = await caches.open(`solidcraft-app ${base.pathname} ${build.version}`);
-        await cache.put(response.url, new Response(body, { headers: response.headers }));
+      const keepForWorker = (response) => {
+        const base = new URL("./", location.href), at = response.url, file = at.slice(base.href.length);
+        const headers = { "Content-Type": response.headers.get("Content-Type") || "" };
+        let cache, listed, parts, buffer, filled = 0, i = 0, failed = false;
+        const put = async () => {
+          const bytes = buffer.subarray(0, filled), digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+          if (Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("") !== parts[i]) throw new Error("not this build's");
+          await cache.put(listed.parts ? `${at}~part/${i}` : at, new Response(bytes, { headers }));
+          i += 1;
+          filled = 0;
+        };
+        // What fails here ends the keeping, never the app's own download (which waits for each step, so
+        // build.json has a time limit).
+        const attempt = async (step) => {
+          if (!failed) await step().catch(() => { failed = true; buffer = null; });
+        };
+        const { readable, writable } = new TransformStream({
+          start: () => attempt(async () => {
+            const build = await fetchFirst("build.json", { cache: "no-store", signal: AbortSignal.timeout(4000) }).then((r) => r.json());
+            listed = build.files.find((f) => f.file === file);
+            // A small file is kept whole, as sw.js does.
+            parts = listed.parts || [listed.sha256];
+            buffer = new Uint8Array(listed.parts ? listed.part_size : listed.size);
+            cache = await caches.open(`solidcraft-app ${base.pathname} ${build.version}`);
+          }),
+          transform: async (chunk, controller) => {
+            await attempt(async () => {
+              for (let rest = chunk; rest.length; ) {
+                const some = rest.subarray(0, buffer.length - filled);
+                buffer.set(some, filled);
+                filled += some.length;
+                rest = rest.subarray(some.length);
+                if (filled === buffer.length) await put();
+              }
+            });
+            controller.enqueue(chunk);
+          },
+          flush: () => attempt(async () => { if (filled) await put(); }),
+        });
+        const { status, statusText } = response;
+        return { kept: response.body.pipeTo(writable), response: new Response(readable, { status, statusText, headers: response.headers }) };
       };
-      if (!navigator.serviceWorker.controller) {
+      if (!navigator.serviceWorker.controller && typeof TransformStream === "function") {
         window.fetch = (...args) => {
-          const response = fetchFirst(...args);
-          keeping.push(response.then((r) => r.ok && r.url.endsWith(".wasm") && keepForWorker(r.clone())).catch(() => {}));
-          return response;
+          const asked = fetchFirst(...args).then((r) => (r.ok && r.body && r.url.endsWith(".wasm") ? keepForWorker(r) : { response: r }));
+          keeping.push(asked.then(({ kept }) => kept).catch(() => {}));
+          return asked.then(({ response }) => response);
         };
       }
       addEventListener("load", () => {
@@ -107,19 +172,30 @@
     // size is build.json's: Content-Length is the compressed size when the server compresses, and
     // the kept copy in the browser's storage keeps those headers. Without either, it shows MB only.
     // This script comes after the worker registration's, so its fetch sees the network's response.
+    // A download that breaks off is asked for again after a pause, a few times. The app goes on
+    // compiling meanwhile: what it already has is left out of the new download (the file is named
+    // after its contents, so both are the same).
     (() => {
       const bar = document.getElementById("solidcraft_progress"), text = document.getElementById("solidcraft_progress_text");
-      if (!bar || !text || typeof TransformStream !== "function") return;
-      const inner = window.fetch, mb = (n) => (n / 1e6).toFixed(1);
-      let size = 0, total = 0, done = false, drawn = false, failed = false;
+      const retry = document.getElementById("solidcraft_retry");
+      if (!bar || !text || !retry || typeof ReadableStream !== "function") return;
+      const inner = window.fetch, mb = (n) => (n / 1e6).toFixed(1), pauses = [1000, 3000, 8000];
+      // `size`: the bytes the app has; `got`: those of the download now running.
+      let size = 0, got = 0, total = 0, done = false, drawn = false, failed = false, broken = false, waiting = false;
+      // Why the last download ended, for the message when no pause is left: the network's own errors
+      // read differently in each browser, so only `told` ones are shown as they are.
+      let why = "";
+      const told = (message) => Object.assign(new Error(message), { told: true });
       const draw = () => {
         drawn = false;
         if (!text.isConnected || failed) return;
-        const known = total > 0 && size <= total, percent = done ? 100 : known ? Math.floor((size / total) * 100) : 0;
+        const known = total > 0 && got <= total, percent = done ? 100 : known ? Math.floor((got / total) * 100) : 0;
+        const what = broken ? "Trying again:" : "Loading";
         bar.classList.toggle("unknown", !known && !done);
         bar.firstElementChild.style.width = `${percent}%`;
         bar.setAttribute("aria-valuenow", String(percent));
-        text.textContent = done ? "Starting\u2026" : known ? `Loading ${mb(size)} / ${mb(total)} MB (${percent}%)` : `Loading ${mb(size)} MB`;
+        text.textContent = done ? "Starting\u2026" : waiting ? "The download broke off. Trying again\u2026"
+          : known ? `${what} ${mb(got)} / ${mb(total)} MB (${percent}%)` : `${what} ${mb(got)} MB`;
       };
       const show = () => { if (!drawn) { drawn = true; requestAnimationFrame(draw); } };
       window.fetch = (...args) => {
@@ -131,20 +207,60 @@
           const listed = build && Array.isArray(build.files) && build.files.find((f) => f.file === file);
           if (listed && listed.size > 0) { total = listed.size; show(); }
         }).catch(() => {});
-        return inner(...args).then((response) => {
+        // The download once more, after the next pause; without one left, the error it ended with.
+        const again = async (error) => {
+          for (;;) {
+            broken = true;
+            why = error && error.told ? error.message : "the download broke off. Check your connection";
+            const pause = pauses.shift();
+            if (pause === undefined) throw error;
+            waiting = true;
+            show();
+            await new Promise((resolve) => setTimeout(resolve, pause));
+            try {
+              const response = await inner(...args);
+              if (!response.ok || !response.body) throw told(`the server answered ${response.status}`);
+              waiting = false;
+              got = 0;
+              show();
+              return response;
+            } catch (e) { error = e; }
+          }
+        };
+        return inner(...args).catch(again).then((response) => {
           if (!response.ok || !response.body) return response;
           const length = Number(response.headers.get("Content-Length"));
           if (!total && !response.headers.get("Content-Encoding") && length > 0) total = length;
-          const count = new TransformStream({
-            transform(chunk, controller) { size += chunk.byteLength; show(); controller.enqueue(chunk); },
-            flush() { done = true; show(); },
+          let reader = response.body.getReader();
+          const body = new ReadableStream({
+            async pull(controller) {
+              for (;;) {
+                let part;
+                try {
+                  part = await reader.read();
+                  if (part.done && got < size) throw told("the file on the server changed");
+                } catch (e) {
+                  reader = (await again(e)).body.getReader();
+                  continue;
+                }
+                if (part.done) { done = true; broken = false; show(); return controller.close(); }
+                const had = size - got;
+                got += part.value.byteLength;
+                show();
+                if (got <= size) continue;
+                size = got;
+                broken = false;
+                return controller.enqueue(had > 0 ? part.value.subarray(had) : part.value);
+              }
+            },
+            cancel(reason) { return reader.cancel(reason); },
           });
           show();
           const headers = new Headers(response.headers);
           headers.delete("Content-Length");
           headers.delete("Content-Encoding");
           const { status, statusText } = response;
-          return new Response(response.body.pipeThrough(count), { status, statusText, headers });
+          return new Response(body, { status, statusText, headers });
         });
       };
       // A download or start that fails before the app runs says so (the app reports its own).
@@ -152,8 +268,9 @@
         if (window.wasmBindings || !text.isConnected || failed) return;
         failed = true;
         bar.hidden = true;
-        const why = String(error && error.message ? error.message : error).replace(/\.+$/, "");
-        text.textContent = `SolidCraft failed to start: ${why}. Reload the page to try again.`;
+        const said = broken ? why : String(error && error.message ? error.message : error).replace(/\.+$/, "");
+        text.textContent = `SolidCraft failed to start: ${said}.`;
+        retry.hidden = false;
       };
       addEventListener("error", (e) => fail(e.error || e.message));
       addEventListener("unhandledrejection", (e) => fail(e.reason));

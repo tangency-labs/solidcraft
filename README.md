@@ -43,7 +43,7 @@ Every other package (ARM64, Snap, Flatpak, .deb, .rpm, portable) is on the [down
 - **Weldments:** frame members from a profile library, gussets, end caps, copes and welds.
 - **Assemblies:** joints, gears and cams, motion studies, interference checks, exploded views and a bill of materials.
 - **Drawings:** views, sections, dimensions, balloons and title blocks, out to PDF, SVG, PNG or DXF.
-- **Files:** STEP, IGES, 3MF, STL, OBJ, glTF and OpenUSD in and out; FreeCAD and Rhino files in; URDF out for robotics.
+- **Files:** STEP, IGES, 3MF, STL, OBJ, SprutCAM OSD, glTF and OpenUSD in and out; FreeCAD and Rhino files in; URDF out for robotics.
 - **3D printing:** Send to Slicer in one click.
 - **Rendering:** product images with materials, studio lights and HDR environments.
 - **AI agents:** a built-in MCP server and an Agent chat panel for the agent or model you choose.

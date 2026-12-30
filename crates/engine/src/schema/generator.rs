@@ -110,6 +110,9 @@ pub struct GeneratorProvenance {
 /// One installed generator.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct GeneratorSummary {
+    /// Originating Parts Library id, absent for standalone packages.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub library: Option<String>,
     pub id: String,
     pub name: String,
     pub description: String,

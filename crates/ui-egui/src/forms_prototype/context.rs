@@ -88,26 +88,54 @@ const BROWSER_LIMIT: &str = "forms.context.browser_limit";
 
 #[cfg(any(target_arch = "wasm32", test))]
 fn browser_simple_body(body: &doc::kernel::Body) -> bool {
-    use solidcraft_kernel::api::record::brep::{Curve, Curve2, Loop, Surface};
+    use solidcraft_kernel::api::{body_values::UseCurveKind, curves::Curve, exchange::Surface, topology::TopoLoop};
 
-    // A body whose kernel gives no record (the stub kernel's) is not one the browser can take.
-    let Ok(record) = body.try_record() else {
+    if body.is_mesh() {
         return false;
-    };
-    !body.is_mesh()
-        && record.faces.len() <= 12
-        && record.edges.len() <= 32
-        && record.vertices.len() <= 32
-        && record.shells.len() <= 2
-        && record.regions.len() <= 2
-        && record.faces.iter().all(|face| {
-            face.nurbs.is_none()
-                && matches!(face.surface, Surface::Plane { .. } | Surface::PlaneThrough { .. })
-                && matches!(face.loops.as_slice(), [Loop::Edges { edges }] if edges.len() <= 8 && edges.iter().all(|edge| {
-                    matches!(&edge.pcurve, Curve2::Spline { knots, points } if knots.len() == 4 && points.len() == 2)
-                }))
-        })
-        && record.edges.iter().all(|edge| edge.nurbs.is_none() && matches!(edge.curve, Curve::Line { .. }))
+    }
+    let topology = body.topology();
+    // Count the infinite region and any bounded voids too. No topology is not a simple body.
+    if !(1..=12).contains(&topology.face_count())
+        || topology.edge_count() > 32
+        || topology.vertex_count() > 32
+        || topology.shell_count() > 2
+        || topology.region_count() > 2
+    {
+        return false;
+    }
+    for face in 0..topology.face_count() {
+        if body.with_face_exact(face, |surface, form| form.is_none() && matches!(surface, Surface::Plane { .. } | Surface::PlaneThrough { .. }))
+            != Some(true)
+        {
+            return false;
+        }
+        let Some(loops) = topology.face_loops_bounded(face, 1, 8) else { return false };
+        let [TopoLoop::Edges(edges)] = loops.as_slice() else { return false };
+        if edges.is_empty() {
+            return false;
+        }
+        for (i, &(edge, _)) in edges.iter().enumerate() {
+            if edge as usize >= topology.edge_count() || edges[..i].iter().any(|&(id, _)| id == edge) {
+                return false;
+            }
+            let Some(info) = body.use_curve_info(face, 0, i) else { return false };
+            if !matches!(info.kind, UseCurveKind::Line | UseCurveKind::Spline { knots: 4, controls: 2, rational: false })
+                || !info.interval.is_some_and(|[a, b]| a.is_finite() && b.is_finite() && a < b)
+            {
+                return false;
+            }
+        }
+    }
+    // A line label alone is insufficient: the edge may run on a separate NURBS form.
+    (0..topology.edge_count()).all(|edge| {
+        body.with_edge_exact(edge, |curve, form, [a, b]| {
+            form.is_none()
+                && a.is_finite()
+                && b.is_finite()
+                && a < b
+                && matches!(curve, Curve::Line { start, end } if start != end && start.iter().chain(end).all(|x| x.is_finite()))
+        }) == Some(true)
+    })
 }
 
 /// Ghosts: when later features changed what the edited Form made (a join, a fillet), its bodies
@@ -372,8 +400,11 @@ pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
         let wake = ctx.clone();
         match std::thread::Builder::new().name("form-context-preview".into()).spawn(move || {
             // A ghost that can't be built is left out: the context still shows.
-            let _ = ghost_tx.send(ghosts(&session).unwrap_or_default());
-            let _ = tx.send(build(session, other, tolerance, matching));
+            let runs_on = session.doc.runs_on.clone();
+            runs_on.run(|| {
+                let _ = ghost_tx.send(ghosts(&session).unwrap_or_default());
+                let _ = tx.send(build(session, other, tolerance, matching));
+            });
             wake.request_repaint();
         }) {
             Ok(_) => state.pending = Some(Pending { key: requested, done: rx }),
@@ -383,7 +414,8 @@ pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     #[cfg(target_arch = "wasm32")]
     {
         let _ = ctx;
-        match build(session, other, tolerance, matching) {
+        let runs_on = session.doc.runs_on.clone();
+        match runs_on.run(|| build(session, other, tolerance, matching)) {
             Ok(entries) => {
                 state.entries = entries;
                 state.ready = Some(requested);
@@ -402,6 +434,14 @@ pub(super) fn retained_entries(app: &SolveApp) -> impl Iterator<Item = &Entry> {
         .iter()
         .filter(move |entry| !entry.name.as_ref().is_some_and(|name| combined.is_some_and(|preview| preview.replaced.contains(name))))
 }
+/// The context the main view does not draw itself, so Form mode draws it with the cage: the
+/// staged parts (pieces split off by Unweld, the other objects of an import as New Body) and the
+/// other Form previewed beside this one. The named entries are the design's bodies, which the
+/// main view draws.
+pub(super) fn drawn_with_form(app: &SolveApp) -> impl Iterator<Item = &Entry> {
+    retained_entries(app).filter(|entry| entry.name.is_none())
+}
+#[cfg(test)]
 pub(super) fn render_entries(app: &SolveApp) -> impl Iterator<Item = &Entry> {
     retained_entries(app).chain(
         combine_preview::ready(app)
@@ -414,46 +454,17 @@ pub(super) fn render_entries(app: &SolveApp) -> impl Iterator<Item = &Entry> {
 /// Boolean replacement meshes include the authored Form/cutter itself: its editing
 /// handles retain their existing overlay semantics, rather than guessing triangle ownership.
 pub(super) fn occludes(app: &SolveApp, origin: Vec3, direction: Vec3, depth: f64) -> bool {
+    let section = crate::viewport::section_planes(app);
     retained_entries(app).any(|entry| {
-        let Some((hit, _)) = entry.index.as_ref().and_then(|index| index.face_hit(&entry.mesh, origin, direction)) else { return false };
+        let Some((hit, _)) = entry.index.as_ref().and_then(|index| super::surface::kept_hit(&section, index, &entry.mesh, origin, direction)) else {
+            return false;
+        };
         // Only arithmetic roundoff at a coincident hit is allowed, independent of fit
         // tolerance, camera pixel size or a world-space geometry/display lift.
         solidcraft_kernel::form_maths::occludes(origin, depth, hit)
     })
 }
 
-pub(super) fn append(app: &SolveApp, scene: &mut GpuScene) {
-    let tokens = Tokens::get();
-    let ghost = scene.color(tokens.text_dim.to_array());
-    for mesh in &app.forms_prototype.context.ghosts {
-        for (i, curve) in mesh.edges.iter().enumerate() {
-            if mesh.edge_visible(i) {
-                for pair in curve.windows(2) {
-                    scene.line(pair[0].to_f32(), pair[1].to_f32(), ghost, 1.0, false);
-                }
-            }
-        }
-    }
-    let edge = scene.color(tokens.body_edge.to_array());
-    for entry in render_entries(app) {
-        let color = scene.color(entry.display_color(&tokens).to_array());
-        for triangle in entry.mesh.triangle_indices() {
-            for &id in triangle {
-                if let (Some(p), Some(n)) = (entry.mesh.positions.get(id as usize), entry.mesh.normals.get(id as usize)) {
-                    scene.tri(p.to_f32(), n.to_f32(), color);
-                }
-            }
-        }
-        for (i, curve) in entry.mesh.edges.iter().enumerate() {
-            if !entry.mesh.edge_visible(i) {
-                continue;
-            }
-            for pair in curve.windows(2) {
-                scene.line(pair[0].to_f32(), pair[1].to_f32(), edge, 1.0, false);
-            }
-        }
-    }
-}
 pub(super) fn inspect(app: &SolveApp) -> serde_json::Value {
     let mut ghost_bounds = solidcraft_engine::geom::Aabb3::EMPTY;
     for p in app.forms_prototype.context.ghosts.iter().flat_map(|mesh| mesh.positions.iter()) {
@@ -475,40 +486,13 @@ pub(super) fn wait_for_worker(app: &mut SolveApp) {
         super::wait_for_answer(&mut pending.done);
     }
 }
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn in_flight(app: &SolveApp) -> bool {
     app.forms_prototype.context.pending.is_some() || app.forms_prototype.context.ghost_job.is_some()
 }
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn context_draws_protected_sharp_seams_and_hides_unprotected_seams() {
-        let mut app = SolveApp::new(Default::default(), Default::default());
-        let mesh = Mesh {
-            edges: vec![vec![Vec3::ZERO, Vec3::X], vec![Vec3::ZERO, Vec3::Y]],
-            seams: vec![true, true],
-            sharp_edges: vec![true, false],
-            ..Default::default()
-        };
-        app.forms_prototype.context.entries.push(Entry {
-            name: None,
-            index: None,
-            mesh: Arc::new(mesh),
-            color: None,
-            exact: None,
-            detached_companion: false,
-        });
-        let mut protected = GpuScene::default();
-        append(&app, &mut protected);
-        assert!(!protected.lines.is_empty());
-        let entry = &mut app.forms_prototype.context.entries[0];
-        Arc::make_mut(&mut entry.mesh).sharp_edges[0] = false;
-        let mut unprotected = GpuScene::default();
-        append(&app, &mut unprotected);
-        assert!(unprotected.lines.is_empty());
-    }
 
     #[test]
     fn browser_context_admits_small_planar_sources_and_bounds_index_inputs() {
@@ -523,6 +507,35 @@ mod tests {
         assert!(browser_mesh_fits(&mesh, 0, 0));
         assert!(!browser_mesh_fits(&mesh, 16_384, 0));
         assert!(!browser_mesh_fits(&mesh, 0, 32_768));
+    }
+
+    #[test]
+    fn browser_context_rejects_a_line_with_a_separate_parameter_form() {
+        use solidcraft_kernel::{Body, api::curves::Curve, box_solid};
+
+        let body = box_solid(Vec3::ZERO, Vec3::new(1.0, 2.0, 3.0)).unwrap();
+        assert!(browser_simple_body(&body));
+        let mut record = body.try_record().unwrap().clone();
+        let edge = &mut record.edges[0];
+        let Curve::Line { start, end } = edge.curve else { panic!("box line") };
+        let [a, b] = edge.interval;
+        edge.nurbs = Some(Curve::Spline { knots: vec![a, a, b, b], points: vec![start, end] }.into());
+        let labelled = Body::from_record(record).unwrap();
+        assert!(matches!(labelled.edge_exact(0).unwrap().curve, Curve::Line { .. }));
+        assert!(!browser_simple_body(&labelled));
+    }
+
+    #[test]
+    fn browser_context_counts_a_closed_void_as_a_third_region() {
+        use solidcraft_kernel::{api::BoolOp, boolean, box_solid};
+
+        let outer = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let inner = box_solid(Vec3::new(3.0, 3.0, 3.0), Vec3::new(7.0, 7.0, 7.0)).unwrap();
+        let hollow = boolean(&outer, &inner, BoolOp::Cut).unwrap().unwrap();
+        let t = hollow.topology();
+        assert_eq!((t.face_count(), t.edge_count(), t.vertex_count(), t.shell_count()), (12, 24, 16, 2));
+        assert_eq!((t.material_region_count(), t.void_faces().len()), (1, 1));
+        assert!(!browser_simple_body(&hollow));
     }
 
     #[test]
@@ -708,6 +721,23 @@ mod tests {
                 assert!(surface::visible(&app, &above, point));
                 assert_eq!(surface::nearest_with(&app, &above, above.to_screen(point).unwrap(), Pick::Vertex), Some(Element::Vertex(id)));
             }
+            // #43453: a section between the two points hides one of them from the view and from picks.
+            let x = (points[0].x + points[1].x) / 2.0;
+            app.session.execute("inspect.section", &json!({"plane": {"origin": [x, 0, 0], "normal": [1, 0, 0]}})).unwrap();
+            let section = crate::viewport::section_planes(&app);
+            let kept = points.map(|p| crate::view_pick::section_keeps(&section, p));
+            assert_ne!(kept[0], kept[1]);
+            for ((id, point), kept) in [5, 6].into_iter().zip(points).zip(kept) {
+                assert_eq!(surface::visible(&app, &above, point), kept);
+                let picked = surface::nearest_with(&app, &above, above.to_screen(point).unwrap(), Pick::Vertex);
+                assert_eq!(picked == Some(Element::Vertex(id)), kept);
+            }
+            // What a box or a lasso asks takes only the kept one too.
+            let mesh = app.session.forms_prototype.as_ref().unwrap().surface.mesh.clone();
+            super::super::live_cad::install_occlusion_for_test(&mut app, mesh);
+            let seen = super::super::region_geometry::snapshot_visible_for_test(&app, &above, &points);
+            assert_eq!(seen, kept);
+            app.session.execute("inspect.section", &json!({"clear": true})).unwrap();
             // The edit-only switch removes the same occluder for drawing and picking
             // without changing the support's visibility in the document.
             app.session.execute("form.prototype.isolate", &json!({"isolated":true})).unwrap();
@@ -789,6 +819,43 @@ mod tests {
         assert!(app.forms_prototype.context.pending.is_some());
         assert!(!complete(&app));
         assert_eq!(build(app.session.scratch(), None, 0.05, false).unwrap().len(), 1);
+    }
+    /// The main view draws the design's bodies; a part Unweld stages (or a multi-object import
+    /// as New Body) is in no body of the design, so Form mode's scene draws it with the cage, all
+    /// of its triangles, and none of the named bodies the main view already draws.
+    #[test]
+    fn staged_parts_are_drawn_with_the_form_in_the_main_view() {
+        let mut app = fixture();
+        preview_split(&mut app);
+        app.forms_prototype.context.entries = build(app.session.scratch(), None, 0.05, false).unwrap();
+        assert!(app.forms_prototype.context.entries.iter().any(|entry| entry.name.is_some()), "the design's box is context too");
+        let staged: usize = drawn_with_form(&app).map(|entry| entry.mesh.triangle_indices().len()).sum();
+        assert!(staged > 0, "Unweld stages a part");
+        app.viewport.gpu = Some(crate::gpu::GpuTarget {
+            format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+            depth: Some(egui_wgpu::wgpu::TextureFormat::Depth32Float),
+            samples: 1,
+            tess: false,
+            oit: false,
+            edges: false,
+        });
+        let proj = crate::viewport::projection(&app, egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0)));
+        // `GpuScene::tri` adds one corner: a triangle is three of them.
+        let corner_bytes = {
+            let mut one = GpuScene::default();
+            let color = one.color(Tokens::get().body.to_array());
+            one.tri([0.0; 3], [0.0, 0.0, 1.0], color);
+            one.tris.len()
+        };
+        let drawn = |app: &mut SolveApp| {
+            super::super::view_scene(app, &proj);
+            app.preview.slot.lock().unwrap().clone().unwrap().tris.len() / corner_bytes / 3
+        };
+        let with_parts = drawn(&mut app);
+        app.forms_prototype.context.entries.clear();
+        app.forms_prototype.context.version += 1;
+        let without = drawn(&mut app);
+        assert_eq!(with_parts - without, staged, "the staged part's triangles are in the Form's scene");
     }
     #[test]
     fn a_late_companion_preview_cannot_return_after_cancel() {

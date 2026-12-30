@@ -221,6 +221,7 @@ fn a_newer_files_reply_matches_the_output_schema() {
         cache_not_saved: None,
         warnings: Some(vec!["Not kept: x. The previous file is `a.sc.bak`.".into()]),
         link_warning: None,
+        drawings_moved_in: Vec::new(),
         print_faces_left_out: Vec::new(),
         not_kept: Some(vec!["x".into()]),
         param_warnings: Vec::new(),
@@ -233,6 +234,28 @@ fn a_newer_files_reply_matches_the_output_schema() {
         json!({"path": "a.sc", "bytes": 3, "name": "a", "kept_format": "solidcraft/99", "warnings": ["Not kept: x. The previous file is `a.sc.bak`."], "print_faces_left_out": [], "not_kept": ["x"]})
     );
     matches("file.save", &lost);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Save As of a design with a drawing file: the reply names the drawing the new file holds, and
+/// matches the output schema. The drawing file still draws the original (#39388).
+#[test]
+fn a_save_as_with_a_drawing_file_matches_the_output_schema() {
+    let dir = folder("save-as-drawing-file");
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
+    let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+    run("solid.box", json!({"length": 10, "width": 20, "height": 5}));
+    run("file.save_as", json!({"path": dir.join("part.scprt")}));
+    run("drawing.create", json!({"name": "Sheet"}));
+    let drawing = dir.join("part.scdwg");
+    run("drawing.save_file", json!({"path": drawing}));
+    let kept = run("file.save", json!({}));
+    assert!(kept.get("drawings_moved_in").is_none(), "{kept}");
+    let before = std::fs::read(&drawing).unwrap_or_else(|e| panic!("{e}"));
+    let saved = run("file.save_as", json!({"path": dir.join("copy.scprt")}));
+    assert_eq!(saved["drawings_moved_in"], json!(["Sheet"]), "{saved}");
+    matches("file.save_as", &saved);
+    assert!(std::fs::read(&drawing).unwrap_or_else(|e| panic!("{e}")) == before, "the drawing file is as it was");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

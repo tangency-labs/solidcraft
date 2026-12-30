@@ -21,7 +21,10 @@
 //!   (`f64::sqrt`, `det::sin`), or the kernel's `DetMath` method of that name (`t.det_sin()`), when its receiver or an argument reads a coordinate or a vector op;
 //! - solves: `.solve(..)`;
 //! - mesh queries: `.raycast(..)`, `.tangent_chain(..)`, the `.triangles` field and
-//!   `closest_on_triangle(..)`.
+//!   `closest_on_triangle(..)`. Handing the whole triangle array on is no query and does not count:
+//!   `Arc::ptr_eq(&a.triangles, &b.triangles)`, `a.triangles = ..`, and `a.triangles.clone()` stored
+//!   as it is in a field (`b.triangles = a.triangles.clone()`, `Mesh { triangles: a.triangles.clone() }`).
+//!   A clone put anywhere else can be walked, and counts.
 //!
 //! It is by name, not by type: a method with one of those names counts whoever defines it, and a
 //! coordinate is any field named `x`, `y` or `z`. Index and tuple components (`p[0]`, `p.0`) are
@@ -54,13 +57,15 @@
 //! `--print` writes the current sites in the list's format, to regenerate the list or see what a
 //! change did.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use syn::visit::{self, Visit};
 
-use crate::mesh_decisions::{module_files, relative, test_only, type_name};
+use crate::mesh_decisions::{modules_of, relative, test_only, type_name};
 
 pub const LIST: &str = "xtask/app-geometry.txt";
 
@@ -215,6 +220,30 @@ fn reads_coordinates(e: &syn::Expr) -> bool {
 const USAGE: &str = "usage: cargo xtask app-geometry [--print] [--base REF]";
 
 /// `--print`, and the `--base` given.
+/// The `x` of `x.triangles`, when `e` is that field itself, borrowed or not.
+fn triangles_of(e: &syn::Expr) -> Option<&syn::Expr> {
+    match e {
+        syn::Expr::Reference(r) => triangles_of(&r.expr),
+        syn::Expr::Paren(p) => triangles_of(&p.expr),
+        syn::Expr::Field(f) if matches!(&f.member, syn::Member::Named(name) if name == "triangles") => Some(&f.base),
+        _ => None,
+    }
+}
+
+/// The `x` of `x.triangles.clone()`, when `e` is that call itself.
+fn triangles_clone_of(e: &syn::Expr) -> Option<&syn::Expr> {
+    match e {
+        syn::Expr::MethodCall(m) if m.method == "clone" && m.args.is_empty() => triangles_of(&m.receiver),
+        _ => None,
+    }
+}
+
+/// Whether `path` is `Arc::ptr_eq` or `Rc::ptr_eq`, however it is reached.
+fn is_ptr_eq(path: &syn::Path) -> bool {
+    let mut last = path.segments.iter().rev();
+    last.next().is_some_and(|s| s.ident == "ptr_eq") && last.next().is_some_and(|s| s.ident == "Arc" || s.ident == "Rc")
+}
+
 fn parse(args: &[&str]) -> Result<(bool, Option<String>), String> {
     let (mut print, mut base) = (false, None);
     let mut it = args.iter();
@@ -236,20 +265,27 @@ fn format_ops(ops: &Ops) -> String {
 pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     let (print, base_ref) = parse(args)?;
     let crates = app_crates(root)?;
-    let found = scan(root, &crates, false)?;
     if print {
+        let found = scan(root, &crates, false, &Parsed::read(&[(root, false)], &crates))?;
         for (site, ops) in &found {
             println!("{site} {}", format_ops(ops));
         }
         return Ok(());
     }
+    // Both trees are parsed together: most files are the same in both. What the base has to say
+    // waits until this tree and its lists are read, so a failure is reported in that order.
+    let extracted = extract_base(root, base_ref.as_deref(), &crates);
+    let mut trees = vec![(root, false)];
+    trees.extend(extracted.iter().map(|b| (b.dir.0.as_path(), true)));
+    let parsed = Parsed::read(&trees, &crates);
+    let found = scan(root, &crates, false, &parsed)?;
     let text = std::fs::read_to_string(root.join(LIST)).map_err(|e| format!("{LIST}: {e}"))?;
     let ceilings = match std::fs::read_to_string(root.join(EXCEPTIONS)) {
         Ok(t) => parse_exceptions(&t)?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ceilings::new(),
         Err(e) => return Err(format!("{EXCEPTIONS}: {e}")),
     };
-    let base = match base(root, base_ref.as_deref(), &crates) {
+    let base = match extracted.and_then(|b| b.scan(&crates, &parsed)) {
         Ok(b) => {
             println!("app-geometry: judging what this tree adds to {}", b.rev);
             Some(b)
@@ -283,10 +319,33 @@ struct Base<'a> {
     list: Option<&'a str>,
 }
 
-/// The base this tree started from, its sites and its ledger: `git merge-base HEAD <base_ref>`
-/// when a base is given, else the first of `git merge-base HEAD origin/main` and `HEAD~1` that git
-/// has, its crates read with `git archive`.
-fn base(root: &Path, base_ref: Option<&str>, crates: &[AppCrate]) -> Result<BaseTree, String> {
+/// The base's Rust, extracted and not scanned yet.
+struct ExtractedBase {
+    rev: String,
+    list: Option<String>,
+    dir: TempDir,
+}
+
+impl ExtractedBase {
+    fn scan(self, crates: &[AppCrate], parsed: &Parsed) -> Result<BaseTree, String> {
+        let sites = scan(&self.dir.0, crates, true, parsed)?.into_keys().collect();
+        Ok(BaseTree { rev: self.rev, sites, list: self.list })
+    }
+}
+
+/// A directory removed when it goes out of scope.
+struct TempDir(PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The base this tree started from and its ledger: `git merge-base HEAD <base_ref>` when a base is
+/// given, else the first of `git merge-base HEAD origin/main` and `HEAD~1` that git has, its crates
+/// read with `git archive`.
+fn extract_base(root: &Path, base_ref: Option<&str>, crates: &[AppCrate]) -> Result<ExtractedBase, String> {
     let git = |args: &[&str]| -> Option<String> {
         let out = Command::new("git").arg("-C").arg(root).args(args).stderr(Stdio::null()).output().ok()?;
         out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned()).filter(|s| !s.is_empty())
@@ -302,18 +361,17 @@ fn base(root: &Path, base_ref: Option<&str>, crates: &[AppCrate]) -> Result<Base
     };
     // One directory per call: tests in one process call this side by side, and a shared directory
     // would be emptied under the other call.
-    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("xtask-app-geometry-{}-{call}", std::process::id()));
-    let sites = sites_at(root, &rev, &dir, crates);
-    let _ = std::fs::remove_dir_all(&dir);
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    let call = CALLS.fetch_add(1, Ordering::Relaxed);
+    let dir = TempDir(std::env::temp_dir().join(format!("xtask-app-geometry-{}-{call}", std::process::id())));
+    extract(root, &rev, &dir.0, crates)?;
     let list = git(&["show", &format!("{rev}:{LIST}")]);
-    Ok(BaseTree { rev: format!("{} ({how})", &rev[..rev.len().min(10)]), sites: sites?, list })
+    Ok(ExtractedBase { rev: format!("{} ({how})", &rev[..rev.len().min(10)]), list, dir })
 }
 
-/// The sites of revision `rev`, its Rust extracted into `dir`. The crates are today's: a crate the
-/// revision does not have yet is skipped.
-fn sites_at(root: &Path, rev: &str, dir: &Path, crates: &[AppCrate]) -> Result<BTreeSet<String>, String> {
+/// Extracts the Rust of revision `rev` into `dir`. The crates are today's: a crate the revision does
+/// not have yet is skipped.
+fn extract(root: &Path, rev: &str, dir: &Path, crates: &[AppCrate]) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut tops: Vec<&str> = crates.iter().filter_map(|c| c.dir.split('/').next()).collect();
     // The assets' Rust that `#[path]` modules include.
@@ -345,43 +403,133 @@ fn sites_at(root: &Path, rev: &str, dir: &Path, crates: &[AppCrate]) -> Result<B
     if !archived.success() || !tar.success() {
         return Err(format!("cannot read the crates at {rev}"));
     }
-    Ok(scan(dir, crates, true)?.into_keys().collect())
+    Ok(())
+}
+
+/// How many threads parse: several pushes check at once on one machine.
+const PARSE_THREADS: usize = 4;
+
+/// The out-of-line modules a file declares, each with whether it owns its directory.
+type Modules = Vec<ModuleFile>;
+
+/// The geometry sites of one source text.
+type Sites = BTreeMap<String, Ops>;
+
+/// A module file and whether it owns its directory.
+type ModuleFile = (PathBuf, bool);
+
+/// What one file holds, or why it cannot be read or parsed.
+type FileResult = Result<(Modules, Arc<Sites>), String>;
+
+/// Every module file of the trees given, each distinct text parsed once. An error is kept for its
+/// file and reported when [`scan`] comes to it, so what is reported does not depend on the threads.
+#[derive(Default)]
+struct Parsed {
+    files: HashMap<ModuleFile, FileResult>,
+}
+
+impl Parsed {
+    /// Reads the module trees of `crates` under each `(root, missing_ok)`, as [`scan`] walks them.
+    fn read(trees: &[(&Path, bool)], crates: &[AppCrate]) -> Parsed {
+        let mut out = Parsed::default();
+        let mut seen = HashSet::new();
+        let mut next: Modules = trees
+            .iter()
+            .flat_map(|&(root, missing_ok)| crates.iter().flat_map(move |c| root_files(root, c, missing_ok)))
+            .map(|file| (file, true))
+            .collect();
+        // One round per depth of the module trees: a round's files name the next round's.
+        while !next.is_empty() {
+            let mut by_text: BTreeMap<String, Modules> = BTreeMap::new();
+            for (file, owns) in next.drain(..) {
+                if !seen.insert((file.clone(), owns)) {
+                    continue;
+                }
+                match std::fs::read_to_string(&file) {
+                    Ok(text) => by_text.entry(text).or_default().push((file, owns)),
+                    Err(e) => {
+                        let e = format!("{}: {e}", file.display());
+                        out.files.insert((file, owns), Err(e));
+                    }
+                }
+            }
+            for (key, result) in parse_all(&by_text.into_iter().collect::<Vec<_>>()) {
+                if let Ok((modules, _)) = &result {
+                    next.extend(modules.iter().cloned());
+                }
+                out.files.insert(key, result);
+            }
+        }
+        out
+    }
+
+    /// The files of `file`'s module tree, `file` first, or the first error on the way.
+    fn module_files(&self, file: &Path, owns_dir: bool, out: &mut Modules) -> Result<(), String> {
+        let key = (file.to_path_buf(), owns_dir);
+        let (modules, _) = self.files.get(&key).ok_or_else(|| format!("{}: not read", file.display()))?.as_ref().map_err(Clone::clone)?;
+        out.push(key);
+        for (child, owns) in modules {
+            self.module_files(child, *owns, out)?;
+        }
+        Ok(())
+    }
+}
+
+/// Parses each text once, on up to [`PARSE_THREADS`] threads, for every file that holds it.
+fn parse_all(texts: &[(String, Modules)]) -> Vec<(ModuleFile, FileResult)> {
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut out = Vec::new();
+        while let Some((text, files)) = texts.get(next.fetch_add(1, Ordering::Relaxed)) {
+            match syn::parse_file(text) {
+                Ok(ast) => {
+                    let sites = Arc::new(sites_in(&ast));
+                    out.extend(files.iter().map(|(f, owns)| ((f.clone(), *owns), Ok((modules_of(&ast, f, *owns), sites.clone())))));
+                }
+                Err(e) => {
+                    out.extend(files.iter().map(|(f, owns)| ((f.clone(), *owns), Err(format!("{}: cannot parse Rust source: {e}", f.display())))))
+                }
+            }
+        }
+        out
+    };
+    let threads = std::thread::available_parallelism().map_or(1, usize::from).min(PARSE_THREADS).min(texts.len());
+    std::thread::scope(|s| {
+        let workers: Vec<_> = (0..threads).map(|_| s.spawn(work)).collect();
+        workers.into_iter().flat_map(|w| w.join().unwrap_or_else(|p| std::panic::resume_unwind(p))).collect()
+    })
+}
+
+/// The root files of `krate` under `root`. With `missing_ok`, those that do not exist are left out.
+fn root_files(root: &Path, krate: &AppCrate, missing_ok: bool) -> Vec<PathBuf> {
+    krate.roots.iter().map(|r| root.join(r)).filter(|f| !missing_ok || f.exists()).collect()
 }
 
 /// Every site under `root`: `<path>:<function>` with the operations it uses. With `missing_ok` (an
 /// older revision), a crate root that did not exist yet is skipped.
-fn scan(root: &Path, crates: &[AppCrate], missing_ok: bool) -> Result<BTreeMap<String, Ops>, String> {
-    let mut found = BTreeMap::new();
+fn scan(root: &Path, crates: &[AppCrate], missing_ok: bool, parsed: &Parsed) -> Result<BTreeMap<String, Ops>, String> {
     let mut files = Vec::new();
-    for krate in crates {
-        for r in &krate.roots {
-            let file = root.join(r);
-            if missing_ok && !file.exists() {
-                continue;
-            }
-            // A crate root's submodules sit beside it.
-            module_files(&file, true, &mut files)?;
-        }
+    for file in crates.iter().flat_map(|c| root_files(root, c, missing_ok)) {
+        // A crate root's submodules sit beside it.
+        parsed.module_files(&file, true, &mut files)?;
     }
     files.sort();
     files.dedup();
-    for path in files {
-        let rel = relative(root, &path);
-        let source = std::fs::read_to_string(&path).map_err(|e| format!("{rel}: {e}"))?;
-        for (function, ops) in sites(&source).map_err(|e| format!("{rel}: {e}"))? {
-            found.insert(format!("{rel}:{function}"), ops);
+    let mut found = BTreeMap::new();
+    for key in files {
+        let rel = relative(root, &key.0);
+        if let Some(Ok((_, sites))) = parsed.files.get(&key) {
+            found.extend(sites.iter().map(|(function, ops)| (format!("{rel}:{function}"), ops.clone())));
         }
     }
     Ok(found)
 }
 
-/// The functions of `source` that compute geometry, with the operations each uses (outside test
-/// code).
-pub fn sites(source: &str) -> Result<BTreeMap<String, Ops>, String> {
-    let ast = syn::parse_file(source).map_err(|e| format!("cannot parse Rust source: {e}"))?;
+/// The functions of a file that compute geometry, with the operations each uses (outside test code).
+fn sites_in(ast: &syn::File) -> Sites {
     let mut finder = Finder { scope: Vec::new(), fns: 0, found: BTreeMap::new() };
-    finder.visit_file(&ast);
-    Ok(finder.found)
+    finder.visit_file(ast);
+    finder.found
 }
 
 struct Finder {
@@ -511,7 +659,22 @@ impl<'ast> Visit<'ast> for Finder {
         visit::visit_expr_method_call(self, e);
     }
 
+    fn visit_expr_assign(&mut self, e: &'ast syn::ExprAssign) {
+        self.visit_expr(triangles_of(&e.left).unwrap_or(&e.left));
+        self.visit_expr(triangles_clone_of(&e.right).unwrap_or(&e.right));
+    }
+
+    fn visit_field_value(&mut self, v: &'ast syn::FieldValue) {
+        self.visit_expr(triangles_clone_of(&v.expr).unwrap_or(&v.expr));
+    }
+
     fn visit_expr_call(&mut self, e: &'ast syn::ExprCall) {
+        if matches!(e.func.as_ref(), syn::Expr::Path(p) if is_ptr_eq(&p.path)) {
+            for arg in &e.args {
+                self.visit_expr(triangles_of(arg).unwrap_or(arg));
+            }
+            return;
+        }
         if let syn::Expr::Path(p) = e.func.as_ref()
             && let Some(last) = p.path.segments.last()
         {
@@ -724,6 +887,67 @@ fn grade(list: &str, found: &BTreeMap<String, Ops>, base: Base<'_>, dirs: &[&str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mesh_decisions::module_files;
+
+    fn sites(source: &str) -> Result<Sites, String> {
+        Ok(sites_in(&syn::parse_file(source).map_err(|e| e.to_string())?))
+    }
+
+    /// Two trees of one crate: `a.rs` the same in both, `deep/b.rs` changed, `new.rs` only in the
+    /// second, and a module kept to tests that has no file.
+    #[test]
+    fn two_trees_parsed_together_read_as_each_alone() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        let call = CALLS.fetch_add(1, Ordering::Relaxed);
+        let top = TempDir(std::env::temp_dir().join(format!("xtask-app-geometry-trees-{}-{call}", std::process::id())));
+        let write = |tree: &str, file: &str, text: &str| {
+            let path = top.0.join(tree).join("crates/doc/src").join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let tilt = "fn tilt(n: V, u: V) -> f64 { n.dot(u) }";
+        write("old", "lib.rs", "mod a; mod deep; #[cfg(test)] mod only_tests;");
+        write("new", "lib.rs", "mod a; mod deep; mod new; #[cfg(test)] mod only_tests;");
+        for tree in ["old", "new"] {
+            write(tree, "a.rs", tilt);
+            write(tree, "deep/mod.rs", "mod b;");
+        }
+        write("old", "deep/b.rs", "fn near(p: V, q: V) -> f64 { p.distance(q) }");
+        write("new", "deep/b.rs", "fn near(p: V, q: V) -> f64 { p.distance(q); p.dot(q) }");
+        write("new", "new.rs", tilt);
+        let crates = [
+            AppCrate { dir: "crates/doc".into(), roots: vec!["crates/doc/src/lib.rs".into()] },
+            AppCrate { dir: "crates/later".into(), roots: vec!["crates/later/src/lib.rs".into()] },
+        ];
+        let (old, new) = (top.0.join("old"), top.0.join("new"));
+        let parsed = Parsed::read(&[(&new, true), (&old, true)], &crates);
+        for tree in [&old, &new] {
+            let mut files = Vec::new();
+            module_files(&tree.join("crates/doc/src/lib.rs"), true, &mut files).unwrap();
+            let mut want = BTreeMap::new();
+            for f in &files {
+                let rel = relative(tree, f);
+                want.extend(sites(&std::fs::read_to_string(f).unwrap()).unwrap().into_iter().map(|(s, o)| (format!("{rel}:{s}"), o)));
+            }
+            assert_eq!(scan(tree, &crates, true, &parsed).unwrap(), want);
+        }
+        assert_eq!(scan(&old, &crates, true, &parsed).unwrap().len(), 2);
+        let now = scan(&new, &crates, true, &parsed).unwrap();
+        assert_eq!(now["crates/doc/src/new.rs:tilt"], ops(&[("dot", 1)]), "a text both trees hold counts for each file");
+        assert_eq!(now["crates/doc/src/deep/b.rs:near"], ops(&[("distance", 1), ("dot", 1)]));
+
+        // A tree that cannot be read fails with the first bad file on the way, whatever the other holds.
+        let e = scan(&new, &crates, false, &Parsed::read(&[(&new, false)], &crates)).unwrap_err();
+        assert!(e.contains("crates/later/src/lib.rs"), "{e}");
+        write("new", "deep/b.rs", "fn near( {");
+        std::fs::remove_file(new.join("crates/doc/src/new.rs")).unwrap();
+        let parsed = Parsed::read(&[(&new, true), (&old, true)], &crates);
+        let e = scan(&new, &crates, true, &parsed).unwrap_err();
+        let bad_file = new.join("crates/doc/src/deep/b.rs");
+        let expected = format!("{}: cannot parse Rust source", bad_file.display()).replace('\\', "/");
+        assert!(e.replace('\\', "/").contains(&expected), "{e}");
+        assert!(scan(&old, &crates, true, &parsed).is_ok());
+    }
 
     fn ops(pairs: &[(&'static str, usize)]) -> Ops {
         pairs.iter().copied().collect()
@@ -755,6 +979,38 @@ mod tests {
         assert_eq!(s["Rig::nested"], ops(&[("magnitude", 1)]), "a nested fn counts toward its parent");
         assert_eq!(s["tilt"], ops(&[("acos", 1), ("dot", 1)]), "acos of a dot is on coordinates");
         assert!(sites("invalid Rust {{").is_err(), "unparseable source fails closed");
+    }
+
+    /// Comparing, sharing and setting the whole triangle array is no mesh query; reading it is.
+    #[test]
+    fn a_triangle_array_handed_on_whole_does_not_count() {
+        let s = sites(
+            r#"
+            fn same(a: &Mesh, b: &Mesh) -> bool { Arc::ptr_eq(&a.triangles, &b.triangles) && std::sync::Arc::ptr_eq(&(a.triangles), &b.triangles) }
+            fn share(a: &mut Mesh, b: &Mesh) { a.triangles = b.triangles.clone(); }
+            fn built(m: &Mesh) -> Mesh { Mesh { triangles: m.triangles.clone(), ..Mesh::default() } }
+            fn set(m: &mut Mesh, t: Arc<[u32]>) { m.triangles = t; }
+            fn counted(m: &Mesh) -> usize { m.triangles.len() }
+            fn walked(m: &Mesh) -> u32 { m.triangles.clone().iter().sum() }
+            fn cut(all: &[T], r: &Region) -> usize { all[r.triangles.clone()].len() }
+            fn local(m: &Mesh) -> u32 { let t = m.triangles.clone(); t[0] }
+            fn one(m: &mut Mesh) { m.triangles[0] = 1; }
+            fn grown(m: &mut Mesh, n: usize) { m.triangles = m.triangles.repeat(n); }
+            fn equal(a: &Mesh, b: &Mesh) -> bool { a.triangles == b.triangles }
+            fn near(a: &Mesh, b: &Mesh) -> bool { Arc::ptr_eq(&pick(a.triangles.len()), &b.triangles) }
+            fn other(a: &Mesh, b: &Mesh) -> bool { mine::ptr_eq(&a.triangles, &b.triangles) }
+            fn based(a: &mut Mesh, p: V, q: V) { at(p.dot(q)).triangles = a.held(p.distance(q)).triangles.clone(); }
+            "#,
+        )
+        .unwrap();
+        for free in ["same", "share", "built", "set"] {
+            assert!(!s.contains_key(free), "{free}: {:?}", s[free]);
+        }
+        for (reads, n) in [("counted", 1), ("walked", 1), ("cut", 1), ("local", 1), ("one", 1), ("grown", 1), ("equal", 2), ("near", 1), ("other", 2)]
+        {
+            assert_eq!(s.get(reads), Some(&ops(&[("triangles", n)])), "{reads}");
+        }
+        assert_eq!(s["based"], ops(&[("distance", 1), ("dot", 1)]), "what the array is taken from still counts");
     }
 
     #[test]
@@ -980,12 +1236,12 @@ mod tests {
         assert!(parse(&["--bse", "x"]).unwrap_err().contains("unknown argument `--bse`"));
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let crates = app_crates(root).unwrap();
-        let e = super::base(root, Some("no-such-ref-22688"), &crates).map(|_| ()).unwrap_err();
+        let e = extract_base(root, Some("no-such-ref-22688"), &crates).map(|_| ()).unwrap_err();
         assert!(e.contains("no-such-ref-22688") && e.contains("no merge base"), "{e}");
         let e = run(root, &["--base", "no-such-ref-22688"]).unwrap_err();
         assert!(e.contains("no-such-ref-22688"), "{e}");
         // HEAD itself is a base git always has: its merge base with HEAD is HEAD.
-        if let Ok(b) = super::base(root, Some("HEAD"), &crates) {
+        if let Ok(b) = extract_base(root, Some("HEAD"), &crates) {
             assert!(b.rev.contains("merge base with HEAD"), "{}", b.rev);
         }
     }

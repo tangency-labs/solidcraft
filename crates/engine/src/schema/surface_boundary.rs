@@ -37,14 +37,16 @@ pub struct BoundaryParams {
     pub sketch: Option<IdOrName>,
     /// The loop: 2 to 4 sketch curve ids in loop order, each ending where the next begins and the
     /// last where the first does. Two: the patch spans between them, leaving each along the
-    /// tangent across it. Three or four: the flat patch of the loop, three collapsing the side
-    /// opposite the first curve to the corner there.
+    /// tangent across it. Three or four: the patch of the loop, flat unless crowned, three
+    /// collapsing the side opposite the first curve to the corner there.
     #[serde(default, deserialize_with = "curves")]
     #[schemars(schema_with = "curves_schema")]
     pub curves: Option<Vec<String>>,
     #[serde(default)]
     pub continuity: Option<BoundaryContinuity>,
-    /// With two curves: how full the middle is, without touching a boundary, -0.9 to 3 (default 0).
+    /// How full the middle is, without touching a boundary, -0.9 to 3 (default 0). With three or
+    /// four curves it makes a smooth dome, its highest point the crown times the loop's size along
+    /// the loop plane's normal (its largest component positive).
     #[serde(default, deserialize_with = "crown")]
     #[schemars(schema_with = "crown_schema")]
     pub crown: Option<f64>,
@@ -52,6 +54,10 @@ pub struct BoundaryParams {
     #[serde(default, deserialize_with = "samples")]
     #[schemars(schema_with = "samples_schema")]
     pub samples: Option<f64>,
+    /// Default true: a construction curve is not a side of the patch. False keeps one as a side,
+    /// as boundaries saved before it keep.
+    #[serde(default)]
+    pub omit_construction: Option<bool>,
     #[serde(default)]
     pub u: Option<UCurves>,
     #[serde(default)]
@@ -265,7 +271,7 @@ network_direction!(
 fn network_schema(generator: &mut SchemaGenerator) -> Schema {
     let point = generator.subschema_for::<Point3>();
     let continuity = json!({"description": "g0 (the default), or on a body's edges g1 (tangent to the face beside a surface's open edge) or g2 (its curvature too).", "type": "string", "pattern": "^[gG][0-2]$"});
-    let strength = json!({"description": format!("With g1 or g2: the tangent strength, a factor on the length of the surface's tangent across the curve (default 1, the step to the next curve; less turns sooner after the edge, more follows the face further). A number from {MIN_TANGENT_STRENGTH} to {MAX_TANGENT_STRENGTH} or an expression."), "anyOf": [{"type": "number", "minimum": MIN_TANGENT_STRENGTH, "maximum": MAX_TANGENT_STRENGTH}, {"type": "string"}, {"type": "null"}]});
+    let strength = json!({"description": format!("With g1 or g2: the tangent strength, a factor on the length of the surface's tangent across the curve (default 1, the step to the next curve; less turns sooner after the edge, more follows the face further; left at 1, it is shortened where the surface would turn back over itself beside the edge, with a warning). A number from {MIN_TANGENT_STRENGTH} to {MAX_TANGENT_STRENGTH} or an expression."), "anyOf": [{"type": "number", "minimum": MIN_TANGENT_STRENGTH, "maximum": MAX_TANGENT_STRENGTH}, {"type": "string"}, {"type": "null"}]});
     // The handler takes a strength only on a body's edges with g1 or g2 (`network`): null or
     // absent elsewhere, and on the edges with a continuity of g1 or g2 beside it.
     let no_strength = json!({"description": "`strength` applies only to a body's edges with g1 or g2.", "type": "null"});

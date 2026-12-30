@@ -1,1 +1,0 @@
-compares pasted bodies by mesh triangles
