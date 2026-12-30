@@ -452,23 +452,21 @@ fn letters(app: &SolveApp, painter: &egui::Painter, proj: &Proj, lights: &Lights
         let Some((_, record)) = app.session.doc.annotations.datum(*datum) else { continue };
         let Some(end) = model_annotations::end_of(app, *datum).and_then(|p| proj.to_screen(p)) else { continue };
         // Past the leader's triangle, so neither covers the other; right on the point when the datum isn't drawn.
-        let along = model_annotations::drawn_box(*datum, painter.clip_rect().center()).map_or(egui::Vec2::ZERO, |b| (end - b.center()).normalized());
-        let at = end + along * (radius + 3.0 * scale);
+        let sheet = |p: egui::Pos2| cad_values::Vec2::new(f64::from(p.x), f64::from(p.y));
+        let at = model_annotations::drawn_box(*datum, painter.clip_rect().center())
+            .and_then(|b| cad_geom::circle_points::moved_along(sheet(b.center()), sheet(end), f64::from(radius + 3.0 * scale)))
+            .map_or(end, |p| egui::pos2(p.x as f32, p.y as f32));
         let fill = datum_colour(&t, *place);
-        let font = FontId::proportional(11.0 * scale);
-        let text = painter.layout_no_wrap(record.letters.clone(), font, ink_on(fill));
+        let font = FontId::proportional(t.font_small * scale);
+        // Black or white, whichever reads better on it.
+        let (_, ink) = solidcraft_theme::tinted(fill, fill);
+        let text = painter.layout_no_wrap(record.letters.clone(), font, ink);
         let half = vec2((text.size().x / 2.0 + 4.0 * scale).max(radius), radius);
         let tag = egui::Rect::from_center_size(at, half * 2.0);
         painter.rect(tag, radius, fill, Stroke::new(1.5, t.panel), egui::StrokeKind::Outside);
-        painter.galley(Align2::CENTER_CENTER.align_size_within_rect(text.size(), tag).min, text, ink_on(fill));
+        painter.galley(Align2::CENTER_CENTER.align_size_within_rect(text.size(), tag).min, text, ink);
         crate::scenario::publish_target(&format!("annotation:letter:{}", record.letters), tag);
     }
-}
-
-/// Black or white, whichever reads better on `fill`.
-fn ink_on(fill: Color32) -> Color32 {
-    let reads = |ink| solidcraft_theme::contrast_ratio(ink, fill);
-    if reads(Color32::WHITE) >= reads(Color32::BLACK) { Color32::WHITE } else { Color32::BLACK }
 }
 
 /// What hides an annotation: its plane, or the Browser folders' eyes.

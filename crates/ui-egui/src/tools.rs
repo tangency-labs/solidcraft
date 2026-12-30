@@ -20,6 +20,7 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
             reason: "searches the text of an imported STEP file and returns the evidence",
         })
     },
+    || Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive { command: "annotation.query", reason: "lists annotations" }),
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "annotation.zone.check",
