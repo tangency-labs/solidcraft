@@ -26,6 +26,8 @@ use solidcraft_engine::{
 };
 
 use crate::SolveApp;
+
+mod submenus;
 pub use crate::context_menu_selection::delete;
 
 /// What a menu is about.
@@ -649,7 +651,8 @@ fn show_all_item(app: &SolveApp) -> Item {
         || !vis.hidden_weld_symbols.is_empty()
         || !vis.hidden_routes.is_empty();
     let key = crate::keymap::display_for(app, "browser.show_all").unwrap_or_default();
-    act("ui.showAll", "Show All", "eye").key(&key).on(anything_hidden)
+    // Even if the last item has been shown by hand, Show All still ends the swap.
+    act("ui.showAll", "Show All", "eye").key(&key).on(anything_hidden || vis.swapped)
 }
 
 /// The empty-space menus' Exit Isolation: the same Unisolate as the toggled Isolate entry on the
@@ -835,7 +838,25 @@ pub fn radial_items(app: &SolveApp) -> Vec<Item> {
     app.preferences.radial_tools.tools(app.session.active_sketch.is_some()).iter().filter_map(|id| crate::radial_context::item(app, id)).collect()
 }
 
-/// The list of a menu (under the ring for the viewport).
+/// The rows of a menu as it is shown (under the ring for the viewport): [`items`], with the less
+/// common rows of a face, an edge or a body in submenus.
+pub(crate) fn shown(app: &SolveApp, target: &Target) -> Vec<Item> {
+    let rows = items(app, target);
+    let solid = match target {
+        // The Render workspace's body menu is a few rows already.
+        Target::Body { .. } => !crate::render_workspace::active(app),
+        Target::Viewport => {
+            !crate::drawing_workspace::active(app)
+                && app.session.active_sketch.is_none()
+                && (app.session.all_bodies_selected()
+                    || app.session.selection.iter().any(|s| matches!(s, Sel::Face { .. } | Sel::Edge { .. } | Sel::Body { .. })))
+        }
+        _ => false,
+    };
+    if solid { submenus::arrange(rows) } else { rows }
+}
+
+/// Every row a menu offers, in one list; [`shown`] puts some of them in submenus.
 pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
     let mut v = match target {
         Target::Viewport => viewport_items(app),
@@ -1511,10 +1532,11 @@ fn to_sheet_rows(app: &SolveApp, view: u64, copy: bool) -> Vec<Item> {
         .iter()
         .map(|sheet| {
             let (view, to) = (encode(view), encode(sheet.id));
+            let name = crate::i18n::tr_sheet_name(&sheet.name);
             let mut row = if copy {
-                cmd(app, COPY_TO_SHEET, &sheet.name).with(json!({"view": view, "sheet": to, "with_linked": true}))
+                cmd(app, COPY_TO_SHEET, &name).with(json!({"view": view, "sheet": to, "with_linked": true}))
             } else {
-                cmd(app, MOVE_TO_SHEET, &sheet.name).with(json!({"view": view, "sheet": to, "break_alignment": true}))
+                cmd(app, MOVE_TO_SHEET, &name).with(json!({"view": view, "sheet": to, "break_alignment": true}))
             };
             row.icon = "".into();
             row.off_because((!copy && sheet.id == on).then(|| here.clone()))
@@ -1534,7 +1556,7 @@ pub(crate) fn to_sheet(app: &mut SolveApp, id: &str, p: Value) {
         .session
         .drawing("drawing.inspect")
         .ok()
-        .and_then(|drawing| drawing.sheets.iter().find(|record| Some(record.id) == sheet).map(|record| record.name.clone()))
+        .and_then(|drawing| drawing.sheets.iter().find(|record| Some(record.id) == sheet).map(|record| crate::i18n::tr_sheet_name(&record.name)))
         .unwrap_or_default();
     let outside = out["outside"].as_array().map_or(0, Vec::len);
     let message = if outside > 0 {
@@ -4499,7 +4521,7 @@ pub fn describe(app: &SolveApp) -> Value {
     };
     let mut radial = if radial_active(app) { radial_items(app) } else { Vec::new() };
     show_current_keys(app, &mut radial);
-    let mut rows = items(app, &app.menu.target);
+    let mut rows = shown(app, &app.menu.target);
     show_current_keys(app, &mut rows);
     /// A row with its `placeholder` flag, and a flyout's rows likewise.
     fn describe_items(items: Vec<Item>) -> Vec<Value> {
@@ -4606,7 +4628,7 @@ fn extract_refusal(app: &SolveApp, id: u64) -> Option<String> {
 /// level.
 pub fn entries(app: &SolveApp, target: &Target) -> Vec<Item> {
     let mut all = Vec::new();
-    let mut level = items(app, target);
+    let mut level = shown(app, target);
     while !level.is_empty() {
         let next = level.iter().flat_map(|item| item.children.iter().cloned()).collect();
         all.append(&mut level);
@@ -4698,11 +4720,11 @@ fn show_menu(app: &mut SolveApp, ctx: &egui::Context) {
         app.menu.radial = false;
     }
     let target = app.menu.target.clone();
-    let mut list = items(app, &target);
+    // The pen wheel is learned by direction: its wedges come from the one list, whatever stands in
+    // a submenu.
+    let mut list = if app.menu.wheel.is_some() { items(app, &target) } else { shown(app, &target) };
     show_current_keys(app, &mut list);
-    for item in &mut list {
-        item.submenu_action = item.id == "ui.appearance";
-    }
+    each_item(&mut list, &mut |item: &mut Item| item.submenu_action = item.id == "ui.appearance" && !item.children.is_empty());
     if target == Target::Workspace {
         list = workspace_rows(list);
     }
@@ -4907,10 +4929,12 @@ mod tests {
         let swap = menu.iter().find(|i| i.id == "browser.swap_visibility").expect("Swap Shown and Hidden").clone();
         assert_eq!(swap.shortcut, crate::ui_kit::chord_label("Ctrl+Shift+B"));
         run_item(&mut h.app, &swap, Pos2::ZERO);
+        assert!(h.app.session.visibility.swapped);
         assert!(h.app.session.body_visible("A") && !h.app.session.body_visible("B"));
         assert!(h.app.origin_shown(), "the Origin the preference hid shows");
         // The key starts the same command: swapped back, exactly as before.
         h.app.start("browser.swap_visibility");
+        assert!(!h.app.session.visibility.swapped);
         assert!(!h.app.session.body_visible("A") && h.app.session.body_visible("B"));
         assert!(!h.app.origin_shown());
         h.app.start("browser.show_all");
@@ -6154,6 +6178,40 @@ mod tests {
         h.frame_with_input(vec![egui::Event::PointerMoved(at)], input(Source::Mouse, Phase::Move, at, 0));
         h.step(&json!({"click":point,"button":"right"})).unwrap();
         assert!(h.app.viewport.context_menu.is_some() && h.app.menu.wheel.is_none(), "a mouse keeps the list");
+    }
+
+    /// The wheel's wedges are the first rows of the one list, not of the list with submenus (#32469):
+    /// a direction learned by hand keeps its command, and a body has no Delete on it.
+    #[test]
+    fn the_pen_wheel_keeps_its_directions_whatever_is_in_a_submenu() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":20,"width":10,"height":5,"body_name":"Body1"})).unwrap();
+        for (what, picked, delete) in [
+            ("face", json!({"type":"face","body":"Body1","point":[10,5,5]}), false),
+            ("edge", json!({"type":"edge","body":"Body1","point":[10,0,5]}), true),
+            ("body", json!({"type":"body","name":"Body1"}), false),
+        ] {
+            h.app.run("select.set", json!({"items":[picked]})).unwrap();
+            h.settle();
+            let at = h.ctx.content_rect().center();
+            crate::pen_wheel::open(&mut h.app, at, Default::default(), false);
+            h.app.menu.over_geometry = true;
+            h.app.menu.note_at = Some([10.0, 5.0, 5.0]);
+            h.frame();
+            h.frame();
+            let wedges = crate::pen_wheel::wedges(&items(&h.app, &Target::Viewport), "More");
+            assert_eq!(wedges.len(), 8, "{what}");
+            assert_eq!(wedges.iter().any(|wedge| wedge.id == "ui.delete"), delete, "{what}");
+            let center = Menu::marking_center(at, h.ctx.content_rect());
+            for (slot, wedge) in wedges.iter().enumerate() {
+                let on = h.at(&json!({"handle":format!("radial:{}", wedge.id)})).unwrap();
+                let on = pos2(on[0] as f32, on[1] as f32);
+                assert_eq!(Menu::marking_sector(on - center), Some(slot), "{what}: {}", wedge.id);
+            }
+            close(&mut h.app);
+            h.frame();
+        }
     }
 
     #[test]

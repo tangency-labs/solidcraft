@@ -54,8 +54,7 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_feature_holes::ops::bore_copies;
-use solidcraft_feature_sheet_metal::{Cut, Development, EdgeFrom, Fold, Joint, JointKind, Query, Rigid2, Rigid3, Rip, Surface, curve_through};
-use solidcraft_kernel::api::record::brep::Loop as Bounds;
+use solidcraft_feature_sheet_metal::{Cut, Development, EdgeFrom, Fold, Joint, JointKind, Query, Rigid2, Rigid3, Rip, Surface, Trim, curve_through};
 use solidcraft_kernel::{Body, BoolOp, FaceSurface, face_surface, planar_regions_boolean};
 
 use crate::sheet::FlatWork;
@@ -63,7 +62,7 @@ use crate::sheet_surface::{Piece, holds_clear};
 use crate::sheet_surface_convert::{COUNTERSINK_IN_BEND, reaches_bend};
 use crate::sheet_surface_fold::face_to_face;
 use crate::sheet_surface_shadow::{
-    Carrier, Fibers, Folded, Slab, Unread, around, components, opens, reached, read_shadow, same_surface, shadow, walls as made, within,
+    Carrier, Fibers, Folded, Slab, Unread, around, components, opens, reached, read_shadow, shadow, walls as made, within,
 };
 use crate::sheet_surface_sides::MovedSides;
 use crate::{DocError, Feature, FeatureKind, ModelState, Result, SurfaceSheet};
@@ -562,32 +561,32 @@ fn coplanar_flat_panel_wall(
     let region_bounds = bounds(was).union(&bounds(now));
     let (near, accept) = (tol * 100.0, tol * 10.0);
     let old_tol = sag.max(accept);
-    let edges_of = |loops: &[Bounds]| -> Vec<usize> {
+    let edges_of = |loops: &[TopoLoop]| -> Vec<usize> {
         loops
             .iter()
             .filter_map(|l| match l {
-                Bounds::Edges { edges } => Some(edges),
-                _ => None,
+                TopoLoop::Edges(edges) => Some(edges),
+                TopoLoop::Vertex(_) => None,
             })
             .flatten()
-            .map(|oe| oe.edge as usize)
+            .map(|&(e, _)| e as usize)
             .collect()
     };
-    let was_faces: Vec<(usize, _, Vec<usize>)> =
-        qa.record().faces.iter().enumerate().map(|(o, face)| (o, (face_surface(was, o), face), edges_of(&face.loops))).collect();
+    let was_faces: Vec<(usize, Option<FaceSurface>, Vec<usize>)> =
+        (0..qa.face_count()).map(|o| (o, face_surface(was, o), edges_of(&qa.face_loops(o).unwrap_or_default()))).collect();
 
     let mut wall_info = Vec::with_capacity(group.len());
     for &wall in group {
-        let Some(face) = qb.record().faces.get(wall) else {
+        let Some(loops) = qb.face_loops(wall) else {
             return false;
         };
         let mut pts = Vec::new();
-        for bound in &face.loops {
-            let Bounds::Edges { edges } = bound else {
+        for bound in &loops {
+            let TopoLoop::Edges(edges) = bound else {
                 return false;
             };
-            for oe in edges {
-                let e = oe.edge as usize;
+            for &(e, _) in edges {
+                let e = e as usize;
                 let Some(edge_pts) = qb.edge_points(e, sag) else {
                     return false;
                 };
@@ -602,13 +601,14 @@ fn coplanar_flat_panel_wall(
         if pts.is_empty() {
             return false;
         }
-        let under: Vec<(usize, Vec<usize>)> = if let Some(FaceSurface::Plane { normal: wall_n, .. }) = face_surface(now, wall) {
-            let here = (face_surface(now, wall), face);
+        let under: Vec<(usize, Vec<usize>)> = if let Some(here @ FaceSurface::Plane { normal: wall_n, .. }) = face_surface(now, wall) {
             was_faces
                 .iter()
                 .filter(|(_, old, _)| {
-                    same_surface(here, *old, accept, &region_bounds)
-                        && matches!(old.0, Some(FaceSurface::Plane { normal: old_n, .. }) if wall_n.dot(old_n) > 0.5)
+                    old.as_ref().is_some_and(|old| {
+                        solidcraft_kernel::same_surface(&here, old, accept, &region_bounds)
+                            && matches!(*old, FaceSurface::Plane { normal: old_n, .. } if wall_n.dot(old_n) > 0.5)
+                    })
                 })
                 .map(|(o, _, edges)| (*o, edges.clone()))
                 .collect()
@@ -3770,7 +3770,7 @@ fn onto_panels(
     }
     out.sheet.cuts = cuts_with_slots(&out.sheet.cuts, known, &slots, &from_panels, &dev, tol)?;
     if strict {
-        keep_overhangs(sk, &mut out).map_err(|e| e.to_string())?;
+        keep_overhangs(sk, &mut out, tol).map_err(|e| e.to_string())?;
     }
     Ok((out, taken))
 }
@@ -3798,6 +3798,29 @@ struct Slots {
     sides: Vec<Seg2>,
 }
 
+/// What a relief's slot `trim` takes of its panel's outline `own`, in the flat `dev`. It is cut into
+/// the panel alone: where it runs on into another bend, that has its material.
+fn slot_of(dev: &Development, trim: &Trim, own: &[Region2], tol: f64) -> std::result::Result<Vec<Region2>, String> {
+    slot_clear_of(dev, trim, own, |_| true, tol)
+}
+
+/// What a relief's slot `trim` covers of its panel's outline `own`, in the flat `dev`, without what
+/// lies in the bands of the panel's bends that `clear` picks by their joints.
+fn slot_clear_of(
+    dev: &Development,
+    trim: &Trim,
+    own: &[Region2],
+    clear: impl Fn(usize) -> bool,
+    tol: f64,
+) -> std::result::Result<Vec<Region2>, String> {
+    let slot = planar_regions_boolean(own, std::slice::from_ref(&trim.region), BoolOp::Intersect, tol).map_err(|e| e.to_string())?;
+    let bends: Vec<Region2> = dev.zones.iter().filter(|z| z.panels.contains(&trim.panel) && clear(z.joint)).map(|z| z.region.clone()).collect();
+    if bends.is_empty() {
+        return Ok(slot);
+    }
+    planar_regions_boolean(&slot, &bends, BoolOp::Cut, tol).map_err(|e| e.to_string())
+}
+
 /// What the slots of the bends' reliefs take from the panels' outlines, in the flat `dev`. The
 /// outlines run on across them, and the slots are cut when the sheet is built.
 fn slots(sk: &SurfaceSheet, dev: &Development, tol: f64) -> std::result::Result<Slots, String> {
@@ -3806,20 +3829,11 @@ fn slots(sk: &SurfaceSheet, dev: &Development, tol: f64) -> std::result::Result<
         let Some(beyond) = &trim.slot else { continue };
         let (Some(panel), Some(place)) = (sk.sheet.panels.get(trim.panel), dev.placements.get(trim.panel).copied().flatten()) else { continue };
         let own = [place.region(&panel.region)];
-        let slot = planar_regions_boolean(&own, std::slice::from_ref(&trim.region), BoolOp::Intersect, tol).map_err(|e| e.to_string())?;
+        let slot = slot_of(dev, trim, &own, tol)?;
         let past = planar_regions_boolean(&own, std::slice::from_ref(beyond), BoolOp::Intersect, tol).map_err(|e| e.to_string())?;
-        // The slot is cut into the panel alone: where it runs on into another bend, that has its
-        // material. So has its own bend, where that leans out over the slot, but the panel has none
-        // under it.
-        let clear_of = |slot: Vec<Region2>, own_bend: bool| {
-            let bends = dev.zones.iter().filter(|z| z.panels.contains(&trim.panel) && (z.joint == trim.joint) == own_bend);
-            match bends.map(|z| z.region.clone()).collect::<Vec<_>>() {
-                bends if bends.is_empty() || slot.is_empty() => Ok(slot),
-                bends => planar_regions_boolean(&slot, &bends, BoolOp::Cut, tol).map_err(|e| e.to_string()),
-            }
-        };
-        let outline = clear_of(slot, false)?;
-        let slot = clear_of(outline.clone(), true)?;
+        // Its own bend, where that leans out over the slot, has its material there too, but the panel
+        // has none under it.
+        let outline = slot_clear_of(dev, trim, &own, |joint| joint != trim.joint, tol)?;
         let along = trim.line[1] - trim.line[0];
         out.slots.extend(slot.into_iter().map(|region| Slot { panel: trim.panel, region, outline: outline.clone(), past: past.clone(), along }));
     }
@@ -3840,7 +3854,7 @@ impl Slots {
     /// One the panel still runs on past stays as it is, however the cut runs into it: the bend cuts
     /// it, and in the outline too it would be there twice once a later flange moves that outline.
     ///
-    /// A cut that runs at a slant to the bend is left without the slot. A flange on such an end takes
+    /// A cut that reaches the slot and runs at a slant to the bend is left without it. A flange on such an end takes
     /// its set-back from the bend beside it, not from the sheet's corner (#42768), so with nothing
     /// past the cut in its way it would be built too short.
     fn gone_with(&self, gone: &[Region2], of: Option<usize>, tol: f64) -> std::result::Result<Vec<&Slot>, String> {
@@ -3848,15 +3862,28 @@ impl Slots {
             let on = |side: &Seg2, p: Vec2| solidcraft_kernel::affine::segment_distance(side, p).is_some_and(|d| d <= tol * 10.0);
             self.sides.iter().any(|side| on(side, a) && on(side, b))
         };
-        let own: Vec<(Vec2, Vec2)> = (gone.iter().flat_map(|g| g.loops().flat_map(|l| l.segs.clone()).collect::<Vec<_>>()))
-            .filter_map(|s| if let Seg2::Line { a, b } = s { Some((a, b)) } else { None })
-            .filter(|(a, b)| a.dist(*b) > tol * 100.0 && !old(*a, *b))
+        let own: Vec<Vec<(Vec2, Vec2)>> = gone
+            .iter()
+            .map(|g| {
+                (g.loops().flat_map(|l| l.segs.clone()))
+                    .filter_map(|s| if let Seg2::Line { a, b } = s { Some((a, b)) } else { None })
+                    .filter(|(a, b)| a.dist(*b) > tol * 100.0 && !old(*a, *b))
+                    .collect()
+            })
             .collect();
         let flat = |v: Vec2| [v.x, v.y, 0.0];
-        let slanted = |along: Vec2| own.iter().any(|(a, b)| !cad_geom::vector::square_or_parallel_to_any(flat(*b - *a), &[flat(along)], 1e-6));
+        let slanted = |slot: &Slot| {
+            let around: Vec<Seg2> = slot.past.iter().chain([&slot.region]).flat_map(|r| r.outer.segs.clone()).collect();
+            // What the cut took elsewhere has no say, whichever way its edges run. Where it can't be
+            // told, it has.
+            gone.iter().zip(&own).any(|(g, own)| {
+                own.iter().any(|(a, b)| !cad_geom::vector::square_or_parallel_to_any(flat(*b - *a), &[flat(slot.along)], 1e-6))
+                    && reaches(g, &around, tol * 10.0).unwrap_or(true)
+            })
+        };
         let mut out = Vec::new();
         for slot in self.slots.iter().filter(|slot| of.is_none_or(|p| p == slot.panel) && !slot.past.is_empty()) {
-            if slanted(slot.along) {
+            if slanted(slot) {
                 continue;
             }
             let mut past = slot.past.clone();
@@ -3928,26 +3955,65 @@ fn cuts_with_slots(
 /// end with nothing of the panel beyond the bend's band: the panel keeps it, where the layout
 /// would trim it as a corner the bend itself parts from the panel (#37295). An end whose overhang
 /// was already trimmed before the cut stays trimmed.
-pub(crate) fn keep_overhangs(sk: &SurfaceSheet, out: &mut SurfaceSheet) -> std::result::Result<(), solidcraft_feature_sheet_metal::DevelopError> {
+///
+/// So are the slivers beside an obround relief's half round, where the cut took what the panel ran
+/// on past the relief and the outline lost the relief with it: they are narrower than the relief,
+/// which the layout would trim. Where the outline still has the relief's material, keeping what runs
+/// on there would fill the relief, so it is trimmed.
+pub(crate) fn keep_overhangs(
+    sk: &SurfaceSheet,
+    out: &mut SurfaceSheet,
+    tol: f64,
+) -> std::result::Result<(), solidcraft_feature_sheet_metal::DevelopError> {
     let bends = out.sheet.joints.iter().any(|j| matches!(j.kind, JointKind::Bend(_)));
     if !bends || out.sheet.panels.iter().map(|p| &p.region.outer).eq(sk.sheet.panels.iter().map(|p| &p.region.outer)) {
         return Ok(());
     }
-    let left = out.develop()?.overhangs;
-    if left.is_empty() {
+    let left = out.develop()?;
+    if left.overhangs.is_empty() && left.narrow.is_empty() {
         return Ok(());
     }
-    let before = sk.develop()?.overhangs;
-    for (joint, side, end) in left {
-        if before.contains(&(joint, side, end)) {
-            continue;
-        }
+    let before = sk.develop()?;
+    let mut marks: Vec<((usize, usize, usize), bool)> =
+        left.overhangs.into_iter().filter(|end| !before.overhangs.contains(end)).map(|end| (end, true)).collect();
+    // An end with no slot before the cut stays as it was: trimmed, or its slivers kept already.
+    marks.extend(left.narrow.into_iter().filter_map(|end| Some((end, lost_slot(sk, &before, out, end, tol)?))));
+    for ((joint, side, end), keep) in marks {
         let Some(JointKind::Bend(bend)) = out.sheet.joints.get_mut(joint).map(|j| &mut j.kind) else { continue };
         if let Some(keeps) = bend.keeps_overhang.get_mut(side).and_then(|ends| ends.get_mut(end)) {
-            *keeps = true;
+            *keeps = keep;
         }
     }
     Ok(())
+}
+
+/// Whether the outline of `out`'s panel on `side` of `joint` has nothing left of the relief's slot
+/// that `sk`, laid out as `dev`, has at that `end` of the bend. None where `sk` has no slot there.
+fn lost_slot(sk: &SurfaceSheet, dev: &Development, out: &SurfaceSheet, (joint, side, end): (usize, usize, usize), tol: f64) -> Option<bool> {
+    let j = sk.sheet.joints.get(joint)?;
+    let JointKind::Bend(bend) = &j.kind else { return None };
+    let p = if side == 0 { j.a.panel } else { j.b.panel };
+    let (from, place) = (dev.placements.get(j.a.panel).copied().flatten()?, dev.placements.get(p).copied().flatten()?);
+    let (start, stop) = (from.point(j.a.origin + j.a.dir * bend.ends.near.0), from.point(j.a.origin + j.a.dir * bend.ends.near.1));
+    let at_end = |trim: &&Trim| {
+        let [a, b] = trim.line;
+        let at = (a + b) * 0.5;
+        trim.slot.is_some() && trim.joint == joint && trim.panel == p && usize::from(at.dist(start) > at.dist(stop)) == end
+    };
+    let trims: Vec<&Trim> = dev.trims.iter().filter(at_end).collect();
+    if trims.is_empty() {
+        return None;
+    }
+    let was = [place.region(&sk.sheet.panels.get(p)?.region)];
+    let now = [place.region(&out.sheet.panels.get(p)?.region)];
+    // A slot the booleans can't read is taken as still there, so what runs on is trimmed.
+    let gone = |trim: &&Trim| {
+        slot_of(dev, trim, &was, tol).is_ok_and(|slot| {
+            // A sliver as wide as the rounding of the cut's edge is nothing left.
+            planar_regions_boolean(&now, &slot, BoolOp::Intersect, tol).is_ok_and(|rest| area(&rest) <= perimeter(&rest) * tol * 10.0)
+        })
+    };
+    Some(trims.iter().all(gone))
 }
 
 /// What a feature gave back to a panel (see [`given_back`]): the panel's region grown by it, where
@@ -4488,6 +4554,51 @@ mod tests {
             let want: Vec<f64> = old.into_iter().chain([108.0]).collect();
             assert!(areas.len() == want.len() && areas.iter().zip(&want).all(|(a, w)| (a - w).abs() < 1e-6), "{areas:?} against {want:?}");
         }
+    }
+
+    /// A panel 20 x 10 x 2 cut back to x = 16, beside a neighbour (y 10 to 20) of the same body. Where
+    /// the neighbour ended at x = 16 already, the new wall and its end are one face, and that face is
+    /// the panel's cut wall. Where it ended at x = 18, it was cut too, and the wall is not the panel's.
+    #[test]
+    fn a_cut_wall_that_merges_with_a_neighbours_end_is_the_panels() {
+        use solidcraft_feature_sheet_metal::{Development, Query, Rigid2, Rigid3};
+        use solidcraft_kernel::{BoolOp, FaceSurface, boolean, box_solid, face_surface};
+        let rule = crate::ConvertRule {
+            thickness: 2.0,
+            k_factor: 0.5,
+            bend_radius: 1.0,
+            gap: 0.1,
+            corner_relief: crate::sheet::ReliefShape::Notch,
+            corner_relief_size: 0.0,
+            relief_width: 0.0,
+            relief_depth: 0.0,
+            bend_relief: crate::sheet::BendReliefShape::Rectangular,
+        };
+        let region = polygon(&[(0.0, 0.0), (20.0, 0.0), (20.0, 10.0), (0.0, 10.0)]);
+        let sheet = crate::SurfaceSheet::base("Plate", "Rule", &rule, cad_values::Plane::XY, region.clone(), &[], 1).unwrap().0;
+        assert_eq!(sheet.sheet.panels.len(), 1);
+        let flat = Development { placements: vec![Some(Rigid2::IDENTITY)], ..Development::default() };
+        let block = |y0: f64, x1: f64, y1: f64| box_solid(Vec3::new(0.0, y0, 0.0), Vec3::new(x1, y1, 2.0)).unwrap();
+        let now = block(0.0, 16.0, 20.0);
+        let wall = (0..now.face_count()).find(|f| matches!(face_surface(&now, *f), Some(FaceSurface::Plane { normal, .. }) if normal.vec().x > 0.5));
+        let is_panels = |neighbour: f64| {
+            let was = boolean(&block(0.0, 20.0, 10.0), &block(10.0, neighbour, 20.0), BoolOp::Union).unwrap().unwrap();
+            super::coplanar_flat_panel_wall(
+                &sheet,
+                &flat,
+                &[Some(Rigid3::IDENTITY)],
+                &[(super::Piece::Panel(0), region.clone())],
+                (&was, &Query::of(&was)),
+                (&now, &Query::of(&now)),
+                &[wall.unwrap()],
+                &std::collections::BTreeSet::from([0]),
+                2.0,
+                1e-6,
+                1e-3,
+            )
+        };
+        assert!(is_panels(16.0));
+        assert!(!is_panels(18.0));
     }
 
     /// Lines: along the edge, across it, touching it at a corner, or round it whole, a region
