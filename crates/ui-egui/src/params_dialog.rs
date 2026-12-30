@@ -1406,6 +1406,17 @@ fn band_at(
 fn apply_grid(app: &mut SolveApp, ctx: &egui::Context, d: &mut ParamsDialog, rows: &[&Row], salt: &str, out: ui_kit::GridOutput) {
     let find = |name: &str| rows.iter().copied().find(|r| r.name == name);
     let typing_here = d.typing.as_ref().is_some_and(|(s, ..)| s == salt);
+    // A draft refused before and typed again is no new edit: a save asks about it all the same.
+    if out.editing.is_none()
+        && ui_kit::typed_left(ctx)
+        && let Some(r) = d.typing.as_ref().filter(|(s, _, col, _)| s == salt && *col == EXPRESSION).and_then(|(_, name, ..)| find(name))
+        && let Some(draft) = d.editing.get(&r.name).cloned()
+        && !draft.trim().is_empty()
+        && !is_text_param(r)
+        && let Err(error) = check_cached(app, d, &draft, &r.unit)
+    {
+        ui_kit::refuse_typed(ctx, &error);
+    }
     match &out.editing {
         Some((name, col, _)) if matches!(*col, EXPRESSION | COMMENT) => {
             let same = d.typing.as_ref().is_some_and(|(s, n, c, _)| s == salt && n == name && c == col);

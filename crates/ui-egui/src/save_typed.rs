@@ -156,5 +156,9 @@ fn say_not_saved(app: &mut SolveApp, why: &str) {
     } else {
         tr!(app, "ui.save_typed_refused", reason = &crate::i18n::tr_diagnostic(why))
     };
+    // In a small window Parameters lies over the messages: its own error line says it too.
+    if let Some(params) = app.params.as_mut() {
+        params.error = Some(text.clone());
+    }
     app.set_localized_status(text, true);
 }

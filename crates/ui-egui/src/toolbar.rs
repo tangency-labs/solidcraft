@@ -5941,16 +5941,23 @@ mod header_report_tests {
     /// instead of being written with the old one.
     #[test]
     fn ctrl_s_with_an_unreadable_value_says_so_and_saves_nothing() {
-        for save_as in [false, true] {
+        for (save_as, live) in [(false, true), (true, true), (false, false)] {
             let (mut h, path) = saved_with_parameters();
+            h.app.preferences.parameters_apply_live = live;
             h.app.run("parameters.add", json!({"name":"other","expression":"1 mm"})).unwrap();
             h.app.session.doc_mut().name = "Copy".into();
             h.frames(3);
             let bytes = std::fs::read(&path).unwrap();
-            type_over(&mut h, "param:width", "12 +");
-            save_key(&mut h, save_as);
-            assert!(status_error(&h).starts_with("The design was not saved"), "{:?}", h.app.status);
-            assert_eq!(std::fs::read(&path).unwrap(), bytes, "the file is as it was");
+            // Typed a second time over the refused draft, it is refused again.
+            for time in ["first", "second"] {
+                h.app.status = None;
+                type_over(&mut h, "param:width", "12 +");
+                save_key(&mut h, save_as);
+                assert!(status_error(&h).starts_with("The design was not saved"), "{time}, live {live}: {:?}", h.app.status);
+                let banner = h.app.params.as_ref().unwrap().banner().unwrap_or_default();
+                assert!(banner.starts_with("The design was not saved"), "the window over the message says it too: {banner}");
+                assert_eq!(std::fs::read(&path).unwrap(), bytes, "{time}, live {live}: the file is as it was");
+            }
             assert_eq!(h.app.session.path.as_deref(), path.to_str(), "Save As did not go on");
             assert!(h.app.session.is_dirty());
             assert_eq!(h.app.session.doc.param("width").unwrap().expr, "10 mm");
