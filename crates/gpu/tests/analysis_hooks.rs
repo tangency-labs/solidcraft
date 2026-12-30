@@ -1,7 +1,8 @@
 //! The surface analysis hooks a surface modeller drives, drawn headless with the viewport's
 //! pipelines: the zebra's bars along a direction of the caller's (+Z stands them upright, as the
 //! picture always was; +X lays them down, turning the stripes a quarter turn) and its white
-//! share; and a mesh coloured by its vertices' values. Skipped, with the reason printed, on a
+//! share; the isophotes, which follow the light and not the view; and a mesh coloured by its
+//! vertices' values. Skipped, with the reason printed, on a
 //! machine without a GPU adapter (`SOLIDCRAFT_REQUIRE_GPU=1` makes that a failure).
 // Display only: drawing, colour and interaction maths that never reaches a design, so the
 // platform's libm is fine here (the workspace bans it elsewhere, #13866).
@@ -13,6 +14,7 @@
 use solidcraft_color::AnalysisColors;
 use solidcraft_engine::geom::Mesh;
 use solidcraft_kernel_api::Vec3;
+use solidcraft_viewport::vec::Vec3Ops;
 use solidcraft_viewport::{AnalysisMode, Camera, Rgb, Scene, SceneAnalysis, SceneMesh, StandardView};
 use solidcraft_viewport_gpu::GpuError;
 use solidcraft_viewport_gpu::capture::{self, Capturer};
@@ -108,6 +110,43 @@ fn shade(p: [u8; 4]) -> Option<u8> {
     }
 }
 
+/// The shade of an isophote pattern where the surface's normal is `n`: 1 white, 0 black, None too
+/// near the edge between two bands to tell in a picture of [`SIDE`] pixels. Written from the
+/// definition (equal bands of `n · light`, white about each whole number), not from the shader.
+fn isophote_shade(n: Vec3, light: Vec3, stripes: f64) -> Option<u8> {
+    let bands = n.dot(light) * stripes / 2.0;
+    let off = (bands - bands.round()).abs();
+    ((off - 0.25).abs() > 0.08).then_some(u8::from(off < 0.25))
+}
+
+/// Unit normals spread evenly over a sphere, 3° and more apart.
+fn normals() -> Vec<Vec3> {
+    let mut out = Vec::new();
+    for i in 1..30 {
+        let lat = (f64::from(i) * 6.0 - 90.0).to_radians();
+        for j in 0..60 {
+            let lon = (f64::from(j) * 6.0).to_radians();
+            out.push(Vec3::new(lat.cos() * lon.cos(), lat.cos() * lon.sin(), lat.sin()));
+        }
+    }
+    out
+}
+
+/// `scene` seen by `cam`, and the shade it shows at world point `p`.
+fn view_of(c: &Capturer, mesh: Mesh, mode: AnalysisMode, cam: Camera) -> impl Fn(Vec3) -> Option<u8> {
+    let scene = Scene {
+        meshes: vec![SceneMesh::solid(Arc::new(mesh), Rgb(160, 165, 175))],
+        radius: RADIUS,
+        analysis: Some(SceneAnalysis { mode, colors: AnalysisColors::DEFAULT }),
+        ..Default::default()
+    };
+    let img = c.rgba(&scene, &cam, SIDE, SIDE).unwrap();
+    move |p| {
+        let (x, y, _) = cam.to_screen(p, f64::from(SIDE), f64::from(SIDE), RADIUS)?;
+        shade(pixel(&img, x as u32, y as u32))
+    }
+}
+
 /// How often the stripes change along the sphere's middle row (`across`) or column, within it.
 fn changes(img: &[u8], across: bool) -> usize {
     let (cx, cy, r) = disc();
@@ -167,6 +206,104 @@ fn the_white_share_widens_the_white_stripes() {
     };
     let (narrow, wide) = (white(0.2), white(0.8));
     assert!(wide > 2 * narrow, "white pixels: {narrow} at 0.2, {wide} at 0.8");
+}
+
+/// Isophotes with the light along Z ring a sphere at equal heights: every point shows the shade
+/// its height gives, whatever its longitude.
+#[test]
+fn isophotes_ring_a_sphere_at_equal_heights() {
+    let Some(c) = capturer() else { return };
+    let (light, stripes) = (Vec3::Z, 6.0);
+    let shown = view_of(c, sphere(), AnalysisMode::Isophotes { stripes, light }, camera());
+    let (mut black, mut white) = (0, 0);
+    for n in normals().into_iter().filter(|n| n.dot(camera().back()) > 0.6) {
+        let Some(want) = isophote_shade(n, light, stripes) else { continue };
+        assert_eq!(shown(n * 15.0), Some(want), "at height {} on the sphere, normal {n:?}", 15.0 * n.z);
+        if want == 1 { white += 1 } else { black += 1 }
+    }
+    assert!(black > 50 && white > 50, "{black} black, {white} white points");
+}
+
+/// The same place on the model shows the same shade from two views 35° and more apart, where the
+/// reflection's stripes have moved.
+#[test]
+fn isophotes_stay_on_the_model_as_the_view_turns() {
+    let Some(c) = capturer() else { return };
+    let front = camera();
+    let turned = Camera { yaw: front.yaw + 0.6, pitch: front.pitch + 0.3, ..front };
+    assert!(front.back().dot(turned.back()) < 35.0_f64.to_radians().cos());
+    let (light, stripes) = (Vec3::new(1.0, -2.0, 3.0).normalized().unwrap(), 6.0);
+    let places: Vec<Vec3> = normals().into_iter().filter(|n| [front, turned].iter().all(|cam| n.dot(cam.back()) > 0.6)).collect();
+    let isophotes = AnalysisMode::Isophotes { stripes, light };
+    let (first, second) = (view_of(c, sphere(), isophotes, front), view_of(c, sphere(), isophotes, turned));
+    let mut seen = [0, 0];
+    for &n in &places {
+        let Some(want) = isophote_shade(n, light, stripes) else { continue };
+        assert_eq!((first(n * 15.0), second(n * 15.0)), (Some(want), Some(want)), "normal {n:?}");
+        seen[usize::from(want)] += 1;
+    }
+    assert!(seen.iter().all(|&count| count > 30), "{seen:?} black and white places");
+
+    let reflection = zebra(Vec3::Z, 0.5);
+    let (first, second) = (view_of(c, sphere(), reflection, front), view_of(c, sphere(), reflection, turned));
+    let moved = places.iter().filter(|&&n| first(n * 15.0).zip(second(n * 15.0)).is_some_and(|(a, b)| a != b)).count();
+    assert!(moved * 5 > places.len(), "the reflection moved at {moved} of {} places", places.len());
+}
+
+/// A ⌀20 rod with a round end: the two meet tangentially with different curvature, so the lines
+/// run on across the join (the shade beside it is the same on both sides) but bend there: they
+/// run straight along the rod and turn away on the round end.
+#[test]
+fn isophotes_bend_but_do_not_break_where_a_rod_meets_its_round_end() {
+    let Some(c) = capturer() else { return };
+    let around = 96u32;
+    // Each ring's height, radius and the slope of its normal, from the rod's foot to the tip.
+    let foot = std::iter::once((-15.0, 10.0, 0.0));
+    let cap = (0..=24).map(|k| (f64::from(k) * 3.75).to_radians()).map(|lat| (10.0 * lat.sin(), 10.0 * lat.cos(), lat));
+    let mut mesh = Mesh::default();
+    for (z, r, lat) in foot.chain(cap) {
+        for j in 0..=around {
+            let lon = std::f64::consts::TAU * f64::from(j) / f64::from(around);
+            mesh.positions.push(Vec3::new(r * lon.cos(), r * lon.sin(), z));
+            mesh.normals.push(Vec3::new(lat.cos() * lon.cos(), lat.cos() * lon.sin(), lat.sin()));
+        }
+    }
+    for i in 0..25 {
+        for j in 0..around {
+            let at = |i: u32, j: u32| i * (around + 1) + j;
+            mesh.triangles.push([at(i, j), at(i, j + 1), at(i + 1, j + 1)]);
+            mesh.triangles.push([at(i, j), at(i + 1, j + 1), at(i + 1, j)]);
+        }
+    }
+    mesh.tri_face = vec![0; mesh.triangles.len()];
+
+    let (light, stripes) = (Vec3::new(2.0, -1.0, 2.0).normalized().unwrap(), 6.0);
+    let shown = view_of(c, mesh, AnalysisMode::Isophotes { stripes, light }, camera());
+    let (mut black, mut white, mut bent) = (0, 0, 0);
+    for step in -26..=26 {
+        // Across the side the front view sees.
+        let lon = (f64::from(step) * 2.0 - 90.0).to_radians();
+        let side = Vec3::new(lon.cos(), lon.sin(), 0.0);
+        let on_cap = |lat: f64| side * lat.cos() + Vec3::Z * lat.sin();
+        let Some(want) = isophote_shade(side, light, stripes) else { continue };
+        if want == 1 {
+            white += 1
+        } else {
+            black += 1
+        }
+        for z in [-14.0, -7.0, -0.4] {
+            assert_eq!(shown(side * 10.0 + Vec3::Z * z), Some(want), "straight along the rod, {step} at {z}");
+        }
+        assert_eq!(shown(on_cap(0.04) * 10.0), Some(want), "just past the join, {step}");
+        // Here the light's height adds 0.59 bands, about half the way to the same shade again.
+        let high = on_cap(0.3);
+        if let Some(turned) = isophote_shade(high, light, stripes) {
+            assert_eq!(shown(high * 10.0), Some(turned), "on the round end, {step}");
+            bent += usize::from(turned != want);
+        }
+    }
+    assert!(black > 5 && white > 5, "{black} black, {white} white");
+    assert!(bent > 25, "the lines turn away on the round end: {bent} places changed");
 }
 
 /// A 30 mm square facing the view, its values -1 at the left, 1 at the right (0 down the
