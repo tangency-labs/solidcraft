@@ -125,7 +125,7 @@ that already shared both vertices are glued. A cut or an intersect glues a copy 
 both of its sides too: the tip of a notch that ends inside the bottom face it touches (#38620). A
 union leaves such a copy apart. The seam of a closed surface has its face on both sides as well, but
 is no line inside it: where the seam of a hole's wall lies on the line where the hole touches
-another, its copy is glued for every operation (`a_tool_through_the_line_where_two_holes_touch_cuts_intersects_and_joins` in `solidcore-ops/tests/boolean.rs`). The edge's middle point tells
+another, its copy is glued for every operation (`a_tool_through_the_line_where_two_holes_touch_cuts_intersects_and_joins` in `solidcore-ops/tests/boolean.rs`), if every line either operand touches itself along runs from rim to rim of its walls. Where one hole ends inside the plate, the line starts inside the other's wall, and a union leaves every such seam of both operands apart: glued in one operand only, a face held one point in two loops (`a_slab_joins_a_plate_whose_through_hole_touches_a_blind_one`). The edge's middle point tells
 the two apart (`is_seam`). Left as copies, the other operand's edge along the line is related
 to one copy only, the face sets flood across the other, and a union filling a notch beside the line
 lost a solid to the outside (refused by the leak check of §8).

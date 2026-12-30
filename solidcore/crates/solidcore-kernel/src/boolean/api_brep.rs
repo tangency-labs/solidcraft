@@ -240,13 +240,20 @@ impl TouchingEdge {
 
 /// What the gluing does with a copy of a line inside a face, which has that face on both of its
 /// sides (a crack edge), as the tip of a notch has that runs along a face and ends inside it
-/// (#38620). The seam of a closed surface is no such line ([`is_seam`]) and is glued either way.
+/// (#38620). The seam of a closed surface has its face on both sides too, but is no such line
+/// ([`is_seam`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Cracks {
     /// Glued like any other, at the seam of a closed surface too: for a cut, an intersect and a
     /// split ([`glue_touching_edges`]), which can part the solid at the line.
     Glued,
-    /// Left apart, for a union and every other operation. A union can close the notch's open end,
+    /// Left apart, but for a seam that runs from rim to rim of its face ([`ends_on_rims`]): for a
+    /// union and every other operation, where no line either operand touches itself along ends
+    /// inside a face ([`touches_inside_a_face`]).
+    SeamsGlued,
+    /// Left apart, a seam too: for a union and every other operation where such a line does. The
+    /// two operands are glued alike: where a slab is joined to a plate and only the slab's line was
+    /// glued, the plate's face held one point in two loops. A union can close the notch's open end,
     /// and the line then ends inside the face at both ends. Of a glued line the merge keeps the
     /// notch's walls only, not the face it lies in, and the next cut across it is refused.
     Left,
@@ -486,8 +493,9 @@ fn about_circle(
 /// is then the seam, and glues the same: its two uses keep their own trim curves, which lie a
 /// period apart in the face's parameters, as in the body a boolean makes before its record is
 /// written. A seam no other copy runs along is never a pair, and stays as it is. A union glues
-/// that copy too (#40877): left apart, the tool's edge along the line was related to one of the
-/// copies only, and the result was open between the two walls.
+/// that copy too (#40877), if it runs from rim to rim ([`Cracks::SeamsGlued`]): left apart, the
+/// tool's edge along the line was related to one of the copies only, and the result was open
+/// between the two walls.
 ///
 /// The edges are bucketed by their vertex pair; only a bucket of two or more edges has its
 /// pairs compared, so a body without self-touch costs one pass over its edges.
@@ -988,7 +996,8 @@ fn join_root(
 
 /// The shell of an edge's first face use, its faces (each once) and whether it is kept apart, as
 /// [`glue_copies_sharing_ends`] and [`split_end_joins`] both judge a copy. An edge with a face on
-/// both of its sides is, where `cracks` leaves them, unless it is that face's seam ([`is_seam`]).
+/// both of its sides is, where `cracks` leaves them; with [`Cracks::SeamsGlued`] not where it is
+/// that face's seam ([`is_seam`]) from rim to rim ([`ends_on_rims`]).
 fn edge_faces(
     k: &Kernel,
     b: &Brep,
@@ -1017,15 +1026,142 @@ fn edge_faces(
     faces.sort_unstable();
     // each side of the edge a face lies on holds two of its uses (an edge use and its mate)
     let mut apart = false;
-    if cracks == Cracks::Left {
+    if cracks != Cracks::Glued {
         for uses in faces.chunk_by(|x, y| x == y) {
             if let (Some(&f), true) = (uses.first(), uses.len() > 2) {
-                apart = apart || !is_seam(k, b, f, e)?;
+                apart = apart
+                    || cracks == Cracks::Left
+                    || !(ends_on_rims(b, f, e)? && is_seam(k, b, f, e)?);
             }
         }
     }
     faces.dedup();
     Ok((shell, faces, apart))
+}
+
+/// Whether the edge `e`, with the face `f` on both of its sides, runs from rim to rim of `f`: at
+/// each of its ends another edge has `f` on one side only. A line that starts inside `f`, as the
+/// line where a hole through a plate touches one that ends inside the plate, has at that end only
+/// the rest of `f`'s seam, or nothing.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id.
+fn ends_on_rims(b: &Brep, f: crate::topology::FaceId, e: EdgeId) -> Result<bool> {
+    use crate::topology::edgeuse::p1 as eu1;
+    use crate::topology::{edge, vertex};
+
+    let Some(start) = edge::start_vertex(b, e)? else {
+        return Ok(false);
+    };
+    let Some(end) = edge::other_vertex(b, e, Some(start))? else {
+        return Ok(false);
+    };
+    for v in [start, end] {
+        let mut rim = false;
+        for g in vertex::edges(b, v, None)? {
+            let mut uses = 0;
+            for &eu in &b.edge(g)?.edgeuses {
+                if let Some(fu) = eu1::faceuse(b, eu)? {
+                    uses += usize::from(b.faceuse(fu)?.face == Some(f));
+                }
+            }
+            // (one side of an edge is two uses, an edge use and its mate)
+            rim = rim || (g != e && (1..=2).contains(&uses));
+        }
+        if !rim {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether `b` touches itself along a line that ends inside a face: an edge with one face on both
+/// of its sides that does not run from rim to rim of it ([`ends_on_rims`]), and a copy of that edge
+/// on other faces. A seam that ends inside its face with no copy, as a ball's at its poles, is
+/// none.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id.
+fn touches_inside_a_face(b: &Brep) -> Result<bool> {
+    use crate::topology::edge;
+
+    let mut inside = Vec::new();
+    for &e in b.edge_list() {
+        let faces = side_faces(b, e)?;
+        for uses in faces.chunk_by(|x, y| x == y) {
+            if let (Some(&f), true) = (uses.first(), uses.len() > 2) {
+                if !ends_on_rims(b, f, e)? {
+                    inside.push((e, faces.clone()));
+                    break;
+                }
+            }
+        }
+    }
+    if inside.is_empty() {
+        return Ok(false);
+    }
+    // every edge by the lower x of its ends, for a copy's ends lie within the tolerance of its own
+    let tol = b.tolerance();
+    let low = |e: EdgeId| -> Result<Option<f64>> {
+        let Some(start) = edge::start_vertex(b, e)? else {
+            return Ok(None);
+        };
+        let Some(end) = edge::other_vertex(b, e, Some(start))? else {
+            return Ok(None);
+        };
+        let (p, q) = (b.vertex(start)?.point, b.vertex(end)?.point);
+        Ok(Some(if q.x < p.x { q.x } else { p.x }))
+    };
+    let mut by_low = Vec::new();
+    for &e in b.edge_list() {
+        if let Some(x) = low(e)? {
+            by_low.push((x, e));
+        }
+    }
+    by_low.sort_by(|x, y| x.0.total_cmp(&y.0));
+    for (e, faces) in inside {
+        let (Some(x), data) = (low(e)?, b.edge(e)?) else {
+            continue;
+        };
+        let Some(curve) = data.curve.as_ref() else {
+            continue;
+        };
+        // (an end lies within its vertex' tolerance of the curve, at each of the two copies)
+        let from = by_low.partition_point(|&(low, _)| low < x - 4.0 * tol);
+        for &(low, g) in by_low.iter().skip(from) {
+            if low > x + 4.0 * tol {
+                break;
+            }
+            let other = b.edge(g)?;
+            let Some(copy) = other.curve.as_ref() else {
+                continue;
+            };
+            if g == e || side_faces(b, g)?.iter().any(|f| faces.contains(f)) {
+                continue;
+            }
+            if coincidence_bound(curve, &data.interval, copy, &other.interval)
+                .is_some_and(|d| d <= tol)
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// The face of each use of the edge `e`, sorted: a side of the edge a face lies on is two of them,
+/// an edge use and its mate.
+fn side_faces(b: &Brep, e: EdgeId) -> Result<Vec<crate::topology::FaceId>> {
+    let mut faces = Vec::new();
+    for &eu in &b.edge(e)?.edgeuses {
+        if let Some(fu) = crate::topology::edgeuse::p1::faceuse(b, eu)? {
+            faces.extend(b.faceuse(fu)?.face);
+        }
+    }
+    faces.sort_unstable();
+    Ok(faces)
 }
 
 /// Whether the edge `e`, with the face `f` on both of its sides, is the seam of `f`'s closed
@@ -1656,7 +1792,8 @@ fn merge_boolean_with_driver_in(
     // (not upstream: WR-754) the operands' self-touch edge copies glued first
     let cracks = match operation {
         BooleanOperation::Difference | BooleanOperation::Intersection => Cracks::Glued,
-        _ => Cracks::Left,
+        _ if touches_inside_a_face(&brep1)? || touches_inside_a_face(&brep2)? => Cracks::Left,
+        _ => Cracks::SeamsGlued,
     };
     glue_self_touching_edges(k, &mut brep1, cracks)?;
     glue_self_touching_edges(k, &mut brep2, cracks)?;

@@ -2941,6 +2941,54 @@ fn a_tool_through_the_line_where_two_holes_touch_cuts_intersects_and_joins() {
     }
 }
 
+/// A plate with a hole right through and one that ends inside the plate, the two touching along a
+/// line that starts at the second one's floor, inside the first one's wall. Its top is raised, which
+/// joins a slab with both holes, where they touch from face to face: a union glues the seams on such
+/// a line in both operands or in neither (tangency-labs/solidcraft#40877), for with the slab's glued
+/// alone the plate's wall held one point in two loops.
+#[test]
+fn a_slab_joins_a_plate_whose_through_hole_touches_a_blind_one() {
+    all_fixes();
+    let first = [45.0, 40.0, 5.0];
+    for (x, y, towards) in [
+        (1.0, 0.0, 0.0),
+        (0.0, 1.0, 90.0),
+        (-1.0, 0.0, 180.0),
+        (0.0, -1.0, 270.0),
+    ] {
+        let second = [45.0 + 10.0 * x, 40.0 + 10.0 * y, 5.0];
+        // the walls' seams: on the line in the first, in the second, in both
+        for seams in [
+            [towards, towards + 71.0],
+            [towards + 33.0, towards + 180.0],
+            [towards, towards + 180.0],
+        ] {
+            // a plate from `z` to `top`, the second hole from `floor` up
+            let plate = |z: f64, top: f64, floor: f64| {
+                let mut body = make_box([0.0, 0.0, z], [100.0, 80.0, top - z]).unwrap();
+                for ([x, y, r], from, seam) in
+                    [(first, z - 1.0, seams[0]), (second, floor, seams[1])]
+                {
+                    let hole = cylinder_with_seam([x, y, from], r, top + 1.0 - from, seam);
+                    let cut = boolean(body, hole, BooleanOp::Subtract).unwrap();
+                    body = round_tripped(&cut.unwrap());
+                }
+                body
+            };
+            let at = format!("second hole at {towards}, seams {seams:?}");
+            let slab = plate(12.0, 22.0, 11.0);
+            let result = boolean(plate(0.0, 12.0, 4.0), slab, BooleanOp::Union)
+                .unwrap_or_else(|e| panic!("{at}: {e}"))
+                .unwrap();
+            let report = result.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{at}: {}", report.text);
+            let got = volume(&result);
+            let want = 8000.0 * 22.0 - PI * 25.0 * (22.0 + 18.0);
+            assert!(near(got, want), "{at}: {got}, closed form {want}");
+        }
+    }
+}
+
 // ---- #15049: a cut whose profile has a cusp, swept onto a face its line sweeps onto -------
 
 /// The arc of radius `radius` about the x-parallel axis through `center`, from angle `start`
