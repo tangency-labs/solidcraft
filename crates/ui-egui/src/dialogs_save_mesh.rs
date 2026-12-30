@@ -34,7 +34,9 @@ use solidcraft_engine::slicers::{self, Slicer};
 
 use crate::SolveApp;
 use crate::dialogs::Kind;
-use crate::selection::{BODIES, PLANAR_FACES, SelInput};
+#[cfg(test)]
+use crate::selection::BODIES;
+use crate::selection::{PLANAR_FACES, SelInput};
 use solidcraft_engine::Sel;
 
 /// The formats, as shown and as `file.save_mesh` names them.
@@ -229,8 +231,14 @@ impl SlicerMenu {
         // when it is exactly one: with several, nothing says which was meant, and another is not
         // picked in its place (the choice then starts from the first, as when nothing was remembered).
         // Every found install counts, the one listed as the user's own included.
+        // A slicer remembered by its desktop entry's id from before SolidCraft knew it
+        // (`desktop-snapmakerorca`) is that slicer now, on the same terms.
         let base = key.split('#').next().unwrap_or(key);
-        let mut same = self.detected.iter().filter(|s| s.base_id() == base);
+        let known_as = |s: &slicers::Slicer| {
+            let t = s.target();
+            s.base_id() == base || (!t.id.is_empty() && slicers::desktop_id(t.name) == key)
+        };
+        let mut same = self.detected.iter().filter(|s| known_as(s));
         match (same.next(), same.next()) {
             (Some(only), None) => {
                 let twin = self.custom.iter().find(|(_, c)| c.command == only.command);
@@ -306,7 +314,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         separate: p.slicer_separate_objects,
         app: AppMode { on: apps_on, ..AppMode::default() },
     });
-    let mut inputs = vec![SelInput::new("Bodies", BODIES, true)];
+    let mut inputs = vec![SelInput::new("Bodies", crate::selection::BODY_OR_FEATURE, true)];
     // The design's only body is the one to export (#13098); with more, nothing says which.
     let only = body_picks(app, false);
     if app.preferences.export_selects_only_body
@@ -375,10 +383,19 @@ fn send_to_slicer(app: &mut SolveApp, params: Value) {
         params["name"] = json!(name);
     }
     let Ok(result) = app.run("file.send_to_slicer", params.clone()) else { return };
-    if result.get("starting").is_none() {
-        return report(app, &result);
+    // Waiting for the rebuild: the status line says so, and the file is sent when it runs.
+    if crate::file_load::waits_for_rebuild(&result) {
+        return;
     }
-    begin_wait(app, params, &result);
+    after_send(app, params, &result);
+}
+
+/// What follows `file.send_to_slicer` once it has run, at once or after the rebuild it waited for.
+pub(crate) fn after_send(app: &mut SolveApp, params: Value, result: &Value) {
+    if result.get("starting").is_none() {
+        return report(app, result);
+    }
+    begin_wait(app, params, result);
 }
 
 /// The command started the slicer on its own (`result.starting`): wait for it in the background.
@@ -496,7 +513,11 @@ pub(crate) fn body_picks(app: &SolveApp, visible: bool) -> Vec<Sel> {
 /// sent. A face picked into it becomes the print face of its body, in place of the one it had; a
 /// face taken out of it clears its body's. When the bodies change, it shows their print faces.
 fn sync_print_face(app: &mut SolveApp, k: &mut SaveMesh, inputs: &mut [SelInput]) {
-    let bodies = crate::selection::items(inputs, 0).body_names();
+    let bodies = crate::dialogs::resolve_sel_body_names(
+        &app.session.doc,
+        &crate::open_meshing::session_world(&app.session),
+        crate::selection::items(inputs, 0),
+    );
     let Some(input) = inputs.get_mut(1) else { return };
     match k.shown.take() {
         Some((shown_bodies, shown)) if shown_bodies == bodies && shown != input.items => {
@@ -557,7 +578,11 @@ fn preselect_format(k: &mut SaveMesh, entries: &[Entry], remembered: &BTreeMap<S
         return;
     }
     let target = entries.iter().find(|e| e.key == k.slicer).map(|e| e.slicer.target());
-    let last = remembered.get(&k.slicer).map(String::as_str);
+    // Else the one remembered under its desktop entry's id from before SolidCraft knew it.
+    let last = remembered
+        .get(&k.slicer)
+        .or_else(|| target.filter(|t| !t.id.is_empty()).and_then(|t| remembered.get(&slicers::desktop_id(t.name))))
+        .map(String::as_str);
     k.send_format = first_format(last, target.map_or("3mf", |t| t.default_format), &offered_formats(target));
 }
 
@@ -850,6 +875,21 @@ fn add_custom(app: &mut SolveApp, path: &str) -> Result<(), String> {
 /// What the Save (or Send) button asks `file.save_mesh` or `file.send_to_slicer` to do; Save is
 /// without the file name.
 pub fn commands(k: &SaveMesh, inputs: &[SelInput]) -> Result<Vec<(String, Value)>, String> {
+    let names = crate::selection::items(inputs, 0).body_names();
+    commands_for_names(k, names)
+}
+
+/// [`commands`] resolving any upstream feature picks in `inputs[0]` against the active design.
+pub fn commands_in(app: &SolveApp, k: &SaveMesh, inputs: &[SelInput]) -> Result<Vec<(String, Value)>, String> {
+    let names = crate::dialogs::resolve_sel_body_names(
+        &app.session.doc,
+        &crate::open_meshing::session_world(&app.session),
+        crate::selection::items(inputs, 0),
+    );
+    commands_for_names(k, names)
+}
+
+fn commands_for_names(k: &SaveMesh, names: Vec<String>) -> Result<Vec<(String, Value)>, String> {
     let format = FORMATS.get(k.format).map_or("stl", |f| f.1);
     let mut p = json!({ "format": format });
     // Standard is the command's own default, so it is left out. Sending has no quality row.
@@ -860,7 +900,6 @@ pub fn commands(k: &SaveMesh, inputs: &[SelInput]) -> Result<Vec<(String, Value)
     if let Some((_, flat)) = FLAT_FACES.get(k.flat_faces).filter(|_| k.flat_faces > 0 && !k.open) {
         p["flat_faces"] = json!(flat);
     }
-    let names = crate::selection::items(inputs, 0).body_names();
     // A copy of the design file takes the whole design, so it needs no bodies.
     let design_copy = k.app.on && k.app.format == "sc";
     if names.is_empty() && !design_copy {
@@ -922,7 +961,8 @@ pub fn commands(k: &SaveMesh, inputs: &[SelInput]) -> Result<Vec<(String, Value)
 
 /// Save and Send need at least one body.
 pub fn ready(inputs: &[SelInput]) -> bool {
-    !crate::selection::items(inputs, 0).body_names().is_empty()
+    let items = crate::selection::items(inputs, 0);
+    !items.body_names().is_empty() || !crate::dialogs::sel_feature_ids(items).is_empty()
 }
 
 /// [`ready`] for the dialog as it is: a copy of the design file sent to an app needs no body.
@@ -994,7 +1034,7 @@ pub(crate) fn remember_choices(app: &mut SolveApp, k: &SaveMesh) {
 /// Save: ask for a file name and write the file. Send: write it to the slicer folder and start the
 /// slicer with it, with no file dialog.
 pub fn run(app: &mut SolveApp, k: &SaveMesh, inputs: &[SelInput]) -> Result<(), String> {
-    let (_, params) = commands(k, inputs)?.into_iter().next().ok_or("nothing to save")?;
+    let (_, params) = commands_in(app, k, inputs)?.into_iter().next().ok_or("nothing to save")?;
     if k.open {
         // Before the send is tried: what was picked here is kept for the next Send window also
         // when this send is refused (a slicer still starting) or fails, as it always was. It was
@@ -1011,7 +1051,11 @@ pub fn run(app: &mut SolveApp, k: &SaveMesh, inputs: &[SelInput]) -> Result<(), 
         return Ok(());
     }
     let (format, ext) = FORMATS.get(k.format).map_or(("stl", "stl"), |f| (f.1, f.2));
-    let bodies = crate::selection::items(inputs, 0).body_names();
+    let bodies = crate::dialogs::resolve_sel_body_names(
+        &app.session.doc,
+        &crate::open_meshing::session_world(&app.session),
+        crate::selection::items(inputs, 0),
+    );
     let default_name = crate::export_name::default_for_bodies(app, &bodies);
     let name = crate::export_name::offered(app, bodies.first().map(String::as_str), &default_name);
     if !app.policy.locks("save_mesh_format") {
@@ -1351,7 +1395,7 @@ pub fn tick_app_exit(app: &mut SolveApp, ctx: &egui::Context) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use solidcraft_engine::Sel;
 
@@ -1477,6 +1521,27 @@ mod tests {
         assert!(available(&app));
     }
 
+    /// This test's turn with the programs a command may start. They are one list for the whole test
+    /// process, and running Save Mesh or Send to Slicer in an app sets it from that app's own
+    /// preferences: without a turn, another test's run could empty it between this one's setting
+    /// and its use. Empties the list at the end.
+    pub(crate) struct SlicerTurn {
+        _held: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl SlicerTurn {
+        pub(crate) fn take() -> Self {
+            static CHOSEN_PROGRAMS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            Self { _held: CHOSEN_PROGRAMS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) }
+        }
+    }
+
+    impl Drop for SlicerTurn {
+        fn drop(&mut self) {
+            solidcraft_engine::slicers::set_chosen_programs(&[]);
+        }
+    }
+
     /// An app with a box in it, `fake-slicer` (a script that writes its arguments to `seen`) among the
     /// user's programs, and the parameters Send to Slicer would send.
     #[cfg(unix)]
@@ -1509,6 +1574,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_menu_entries_always_ask_and_a_script_with_a_slicer_does_not() {
+        let _turn = SlicerTurn::take();
         let (mut app, seen, mut params) = app_with_fake_slicer("ask");
         app.services.pick_program = Some(Box::new(|_| Box::pin(async { None })));
         app.run("select.set", json!({"items": [{"type": "body", "name": "Part"}]})).unwrap();
@@ -1527,12 +1593,12 @@ mod tests {
         assert!(app.dialog.is_none());
         assert_eq!(sent(&seen), 1);
         let _ = std::fs::remove_dir_all(seen.parent().unwrap());
-        solidcraft_engine::slicers::set_chosen_programs(&[]);
     }
 
     #[cfg(unix)]
     #[test]
     fn a_folder_for_the_file_is_asked_kept_per_design_and_forgotten_when_turned_off() {
+        let _turn = SlicerTurn::take();
         let (mut app, seen, _) = app_with_fake_slicer("folder");
         let keep = seen.parent().unwrap().join("kept");
         // Only a saved design remembers its folder.
@@ -1575,12 +1641,12 @@ mod tests {
         let (Kind::SaveMesh(off), _) = start(&app, "file.send_to_slicer").unwrap() else { panic!("not the mesh dialog") };
         assert!(!off.copy && off.copy_folder.is_empty());
         let _ = std::fs::remove_dir_all(seen.parent().unwrap());
-        solidcraft_engine::slicers::set_chosen_programs(&[]);
     }
 
     #[cfg(unix)]
     #[test]
     fn a_started_slicer_is_waited_for_and_then_sent_the_file_once() {
+        let _turn = SlicerTurn::take();
         let ctx = egui::Context::default();
         let (mut app, seen, params) = app_with_fake_slicer("ready");
         // Ready on the third look; a second click while it waits starts and sends nothing.
@@ -1612,7 +1678,6 @@ mod tests {
         assert_eq!(sent(&seen), 1, "one send");
         assert!(app.status.as_ref().is_some_and(|(_, _, error)| !*error), "{:?}", app.status);
         let _ = std::fs::remove_dir_all(seen.parent().unwrap());
-        solidcraft_engine::slicers::set_chosen_programs(&[]);
     }
 
     #[test]
@@ -1628,6 +1693,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_file_that_was_written_is_sent_whatever_happens_to_the_design_meanwhile() {
+        let _turn = SlicerTurn::take();
         let ctx = egui::Context::default();
         let (mut app, seen, params) = app_with_fake_slicer("same-file");
         let dir = seen.parent().unwrap().to_path_buf();
@@ -1657,12 +1723,12 @@ mod tests {
         assert_eq!(names, ["fake-slicer", "part.3mf", "seen"], "no second file");
         assert!(app.status.as_ref().is_some_and(|(m, _, error)| !*error && m.contains("Sent")), "{:?}", app.status);
         let _ = std::fs::remove_dir_all(dir);
-        solidcraft_engine::slicers::set_chosen_programs(&[]);
     }
 
     #[cfg(unix)]
     #[test]
     fn the_launcher_gets_the_flag_on_a_send_and_after_a_start_even_when_the_preference_is_off() {
+        let _turn = SlicerTurn::take();
         use std::os::unix::fs::PermissionsExt;
         let ctx = egui::Context::default();
         let dir = std::env::temp_dir().join(format!("solidcraft-slicer-flag-{}", std::process::id()));
@@ -1704,12 +1770,12 @@ mod tests {
         let second = std::fs::read_to_string(&seen).unwrap().lines().nth(1).unwrap().to_string();
         assert_eq!(second, "--single-instance /tmp/part.3mf");
         let _ = std::fs::remove_dir_all(dir);
-        solidcraft_engine::slicers::set_chosen_programs(&[]);
     }
 
     #[cfg(unix)]
     #[test]
     fn a_ready_slicer_with_no_file_to_send_is_reported_and_nothing_is_started() {
+        let _turn = SlicerTurn::take();
         let ctx = egui::Context::default();
         let (mut app, seen, params) = app_with_fake_slicer("nofile");
         let slicer = slicers::custom(params["slicer"].as_str().unwrap()).unwrap();
@@ -1728,7 +1794,6 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(100));
         assert!(!seen.exists(), "the slicer was not started with an empty path");
         let _ = std::fs::remove_dir_all(seen.parent().unwrap());
-        solidcraft_engine::slicers::set_chosen_programs(&[]);
     }
 
     #[cfg(unix)]
@@ -1794,7 +1859,17 @@ mod tests {
         // And after an upgrade, the id is the same and is found.
         assert_eq!(menu(vec![prusa("prusa#appimage-1f")]).key_for("prusa#appimage-1f").as_deref(), Some("prusa#appimage-1f"));
         // A different slicer is never picked for it.
-        assert_eq!(menu(vec![orca]).key_for("prusa#x"), None);
+        assert_eq!(menu(vec![orca.clone()]).key_for("prusa#x"), None);
+        // Remembered by its desktop entry's id before SolidCraft knew it: that slicer now.
+        let snapmaker = slicers::Slicer {
+            id: "snapmaker".into(),
+            name: "Snapmaker Orca".into(),
+            command: vec!["snapmaker-orca".into()],
+            icon: None,
+            prusa_major: None,
+        };
+        assert_eq!(menu(vec![orca.clone(), snapmaker]).key_for("desktop-snapmakerorca").as_deref(), Some("snapmaker"));
+        assert_eq!(menu(vec![orca]).key_for("desktop-snapmakerorca"), None);
     }
 
     /// A program added by hand beside found installs that detection labelled (Linux and Windows
@@ -1957,6 +2032,7 @@ mod tests {
     /// Confirms the Send window `k` for a body the design does not have: [`run`] stores the
     /// choices, as for every send, and the command then refuses, so no program is started.
     fn confirm_send(app: &mut SolveApp, k: &SaveMesh) {
+        let _turn = SlicerTurn::take();
         let mut input = SelInput::new("Bodies", BODIES, true);
         input.items = vec![Sel::Body { name: "No such body".into() }];
         run(app, k, std::slice::from_ref(&input)).unwrap();
@@ -2286,6 +2362,7 @@ mod tests {
     /// no longer takes is not used, and EasyPrint keeps 3MF.
     #[test]
     fn preselect_format_takes_the_format_each_slicer_was_last_sent() {
+        let snapmaker_entries = entries(&["snapmaker"]);
         let entries = entries(&["orca", "bambu", "cura"]);
         let remembered: BTreeMap<String, String> =
             [("orca", "step"), ("cura", "step"), (EASYPRINT, "stl")].map(|(a, b)| (a.to_string(), b.to_string())).into();
@@ -2301,6 +2378,11 @@ mod tests {
         k.slicer = EASYPRINT.into();
         preselect_format(&mut k, &entries, &remembered);
         assert_eq!(k.send_format, "3mf");
+        // Sent to while it was a desktop entry SolidCraft did not know: that format still.
+        let remembered: BTreeMap<String, String> = [("desktop-snapmakerorca".to_string(), "stl".to_string())].into();
+        let mut k = sending("snapmaker");
+        preselect_format(&mut k, &snapmaker_entries, &remembered);
+        assert_eq!(k.send_format, "stl");
     }
 
     /// An organization's MeshExportFormat is the format sent to each slicer that takes it, over the
@@ -2324,7 +2406,7 @@ mod tests {
             let e = entries(&[id]);
             offered_formats(e.first().map(|e| e.slicer.target())).into_iter().map(|f| f.1).collect::<Vec<_>>()
         };
-        for id in ["orca", "bambu", "prusa", "superslicer", "qidi"] {
+        for id in ["orca", "bambu", "prusa", "superslicer", "qidi", "snapmaker"] {
             assert_eq!(names(id), ["stl", "3mf", "3mf-tagged", "step"], "{id}");
         }
         assert_eq!(names("cura"), ["stl", "3mf", "3mf-tagged"]);
@@ -2466,6 +2548,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn send_writes_the_file_under_the_name_the_preference_makes() {
+        let _turn = SlicerTurn::take();
         let (mut app, seen, params) = app_with_fake_slicer("name");
         app.session.doc_mut().name = "Bracket".into();
         app.preferences.slicer_file_name = "{design}-{body}".into();
@@ -2476,7 +2559,6 @@ mod tests {
         assert!(std::fs::read(&file).unwrap().starts_with(b"PK"), "the file is written");
         let _ = std::fs::remove_file(&file);
         let _ = std::fs::remove_dir_all(seen.parent().unwrap());
-        solidcraft_engine::slicers::set_chosen_programs(&[]);
     }
 
     /// A picked body of a multi-body design keeps its own name; selecting every body uses
