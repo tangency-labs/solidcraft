@@ -15325,3 +15325,30 @@ fn repainting_the_other_side_of_a_seam_replaces_the_whole_quarters_colour() {
     let quarter = std::f64::consts::PI * 3.0 * 11.5;
     assert!((painted - quarter).abs() < 1e-3, "expected full painted quarter {quarter:.6} mm^2, got {painted:.6} mm^2");
 }
+
+/// #43948: an ellipse with a circle inside that touches it, extruded whole, is as big as the ellipse. The
+/// area beside the circle took it in instead of leaving it out, without a message.
+#[test]
+fn an_ellipse_with_a_circle_touching_it_inside_is_never_built_too_big() {
+    for (major, minor, center, radius, tangent) in [
+        (25.0, 15.0, [20.0, 0.0], 5.0, false),
+        (36.674, 15.0, [11.14, 8.94], 4.527, true),
+        (10.307, 6.57, [8.48, -0.19], 1.901, true),
+        (13.9, 8.0, [10.47, 2.21], 3.058, true),
+        (49.0, 20.286, [6.445648797319904, -15.218032135105434], 4.884, false),
+        (17.0, 12.801, [10.219171803114314, 3.1877263349839287], 5.526, false),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [major, 0], "minor_radius": minor}));
+        run(&mut s, "sketch.circle.center", json!({"center": center, "radius": radius}));
+        if tangent {
+            run(&mut s, "sketch.constraint.tangent", json!({"a": "e1", "b": "c1"}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "profiles": "all", "distance": 1, "operation": "new", "body_name": "P"}));
+        let volume = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        let whole = std::f64::consts::PI * major * minor;
+        assert!((volume - whole).abs() < 1e-3, "ellipse {major} by {minor}: {volume} for {whole}");
+    }
+}
