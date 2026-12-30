@@ -1939,21 +1939,22 @@ mod tests {
             ProceduralSweep::create(&label_profile, motion, &[0.0, 0.5], &[0.25]).unwrap();
         label.make_label();
 
-        let rows: Vec<_> = [(4.0, 0.0), (6.0, 1.0)]
-            .into_iter()
-            .map(|(r, z)| {
-                [0.0, 0.25, 0.5]
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, a)| {
-                        let (sin, cos) = det::sin_cos(a);
-                        let weight = if i == 1 { cos } else { 1.0 };
-                        let height = z + 1.5 * a / std::f64::consts::TAU;
-                        CPoint::new(r * cos, r * sin, weight * height, weight)
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect();
+        let make_rows = |ends: [(f64, f64); 2]| {
+            ends.into_iter()
+                .map(|(r, z)| {
+                    [0.0, 0.25, 0.5]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, a)| {
+                            let (sin, cos) = det::sin_cos(a);
+                            let weight = if i == 1 { cos } else { 1.0 };
+                            let height = z + 1.5 * a / std::f64::consts::TAU;
+                            CPoint::new(r * cos, r * sin, weight * height, weight)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
         let make_net = |points| {
             BSplineSurface::from_nurb(
                 NurbSurface::new(
@@ -1967,6 +1968,7 @@ mod tests {
                 false,
             )
         };
+        let mut rows = make_rows([(4.0, 0.0), (6.0, 1.0)]);
         let net = make_net(rows.clone());
         let mut domain = net.natural_uv_domain();
         domain.set_u_interval(&Extent1d::from_min_max(0.25, 0.75));
@@ -1977,11 +1979,24 @@ mod tests {
             .unwrap();
         assert!((5.5..5.5 + 1e-8).contains(&upper), "{upper}");
 
-        let mut altered = rows;
-        altered[0][1].x += 0.1;
-        assert!(net_radius_upper(&k, &make_net(altered), &label, &domain)
+        rows[0][1].x += 0.1;
+        assert!(net_radius_upper(&k, &make_net(rows), &label, &domain)
             .unwrap()
             .is_none());
+
+        // The ideal generating row crosses the axis at u=0.5. Both middle
+        // control points can move by this much without exceeding the row
+        // check's allowance. At (0.5, 0.25), these moves add rather than cancel.
+        let mut crossing = make_rows([(1e8, 0.0), (-1e8, 1.0)]);
+        for row in &mut crossing {
+            row[1].x += 5e-4;
+        }
+        domain.set_u_interval(&Extent1d::from_min_max(0.5 - 1e-15, 0.5 + 1e-15));
+        let upper = net_radius_upper(&k, &make_net(crossing), &label, &domain)
+            .unwrap()
+            .unwrap();
+        let at_center = 5e-4 / (1.0 + det::cos(0.25));
+        assert!(upper >= at_center, "{upper} should enclose {at_center}");
     }
 
     /// Where a round profile of radius 1 about `(x, 0, 0)`, two half circles, touches the radius 11
