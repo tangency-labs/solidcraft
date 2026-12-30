@@ -24,7 +24,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use solidcraft_kernel_api::body_values::Penetration;
+use solidcraft_kernel_api::body_values::{Penetration, UseCurveInfo};
 use solidcraft_kernel_api::{BackendError, BackendId, ClassifiedPoint, Exported, FaceHit, HeldBody, HeldCurve, HeldMesh, HeldPlane, HeldSurface};
 
 use crate::body::Body;
@@ -708,6 +708,28 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Some(made.map(|(ta, tb)| (Self::hold_made(ta), Self::hold_made(tb))).map_err(BackendError::from))
     }
 
+    fn mutual_trim_extending_first(
+        &self,
+        a: &dyn HeldBody,
+        b: &dyn HeldBody,
+        keep_a: solidcraft_kernel_api::TrimKeep<'_>,
+        keep_b: solidcraft_kernel_api::TrimKeep<'_>,
+        extend_a: bool,
+        max_second_gap: f64,
+    ) -> Option<Result<solidcraft_kernel_api::op_values::SecondTrim<Arc<dyn HeldBody>>, BackendError>> {
+        let made =
+            crate::mutual_trim_extending_first(Self::own(a)?, Self::own(b)?, keep_a, keep_b, extend_a, max_second_gap, crate::ShortSides::Nearest);
+        Some(
+            made.map(|trim| match trim {
+                crate::SecondTrim::Trimmed { a, b, further, extended_second } => {
+                    solidcraft_kernel_api::op_values::SecondTrim::Trimmed { a: Self::hold_made(a), b: Self::hold_made(b), further, extended_second }
+                }
+                crate::SecondTrim::Short { gap } => solidcraft_kernel_api::op_values::SecondTrim::Short { gap },
+            })
+            .map_err(BackendError::from),
+        )
+    }
+
     fn revolve_curves(
         &self,
         profile: &[solidcraft_kernel_api::ProfileCurve],
@@ -1016,6 +1038,11 @@ impl solidcraft_kernel_api::HeldQueries for LoopbackQueries<'_> {
         (hits.into_iter().map(|(t, f, p)| (t, f as u64, arr3(p))).collect(), untested.map(|f| f as u64))
     }
 
+    fn ray_known_in_segment(&self, origin: [f64; 3], direction: [f64; 3], accept: f64, reach: f64) -> (Vec<(f64, u64, [f64; 3])>, Option<u64>) {
+        let (hits, untested) = self.0.ray_known_in_segment(v3(origin), v3(direction), accept, reach);
+        (hits.into_iter().map(|(t, f, p)| (t, f as u64, arr3(p))).collect(), untested.map(|f| f as u64))
+    }
+
     fn cylinder_angle_in_v(&self, face: u64) -> Option<bool> {
         self.0.cylinder_angle_in_v(usize::try_from(face).ok()?)
     }
@@ -1177,6 +1204,14 @@ impl HeldBody for Loopback {
         )
     }
 
+    fn use_curve_info(&self, face: u64, loop_index: usize, use_index: usize) -> Option<UseCurveInfo> {
+        self.body.use_curve_info(usize::try_from(face).ok()?, loop_index, use_index)
+    }
+
+    fn use_curve_uv(&self, face: u64, loop_index: usize, use_index: usize, parameter: f64) -> Option<[f64; 2]> {
+        self.body.use_curve_uv(usize::try_from(face).ok()?, loop_index, use_index, parameter)
+    }
+
     fn store(&self) -> Option<Result<solidcraft_kernel_api::StoredBody, BackendError>> {
         // Only the kernel's part: the shape. What the app keeps on a body (colour, paint, face
         // splits and sources, history, measured size) the router stores beside it from the body
@@ -1204,6 +1239,11 @@ impl HeldBody for Loopback {
     fn face_exact(&self, face: u64) -> Option<Result<solidcraft_kernel_api::FaceExact, BackendError>> {
         let exact = usize::try_from(face).ok().and_then(|f| self.body.face_exact(f));
         Some(exact.ok_or_else(|| BackendError::Invalid(format!("no face {face}"))))
+    }
+
+    fn face_domain(&self, face: u64) -> Option<Result<[[f64; 2]; 2], BackendError>> {
+        let domain = usize::try_from(face).ok().and_then(|f| self.body.face_domain(f));
+        Some(domain.ok_or_else(|| BackendError::Invalid(format!("no face {face}"))))
     }
 
     fn face_sense(&self, face: u64) -> Option<Result<bool, BackendError>> {
@@ -1707,6 +1747,26 @@ mod tests {
             for (a, b) in all(&held).iter().zip(&all(&solid)) {
                 assert!(crate::same_exact_surface(a, b, 1e-9), "{what}");
             }
+            assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{what}: {:?}", crate::record_reads().sites);
+        }
+    }
+
+    /// A face's box on its surface's parameters comes from its kernel: the record's, unchanged, with
+    /// no record made.
+    #[test]
+    fn a_held_face_gives_its_parameter_box_with_no_record() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let round = crate::fillet_variable(&boxed(), Vec3::new(5.0, 0.0, 30.0), Vec3::new(0.0, 0.0, 30.0), 3.0, 2.9).unwrap();
+        for (what, solid) in [("box", boxed()), ("drilled box", drilled), ("variable round", round)] {
+            let held = hold(solid.clone());
+            for f in 0..=solid.face_count() {
+                let domain = solid.face_domain(f);
+                assert_eq!(held.face_domain(f), domain, "{what}: face {f}");
+                assert_eq!(domain, solid.record().faces.get(f).map(|f| f.domain), "{what}: face {f}");
+                assert!(domain.is_none_or(|d| d.iter().all(|[a, b]| a < b)), "{what}: face {f}: {domain:?}");
+            }
+            assert_eq!(held.face_domain(solid.face_count()), None, "{what}");
             assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{what}: {:?}", crate::record_reads().sites);
         }
     }
