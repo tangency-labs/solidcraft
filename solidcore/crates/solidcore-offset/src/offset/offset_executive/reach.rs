@@ -5336,12 +5336,6 @@ const MAX_INTERVAL_HALVINGS: usize = 40;
 /// The most parameter intervals of one edge [`edge_interval_maximum`] looks at.
 const MAX_INTERVALS: usize = 1 << 14;
 
-/// How many times its own size a moved net is extended at most to meet the face beside it. Past
-/// its sides the net's end spans are continued, and a thread's flank moved past its crest met the
-/// crest's cylinder 5,000 times its own length away: no extension is built that far, and the
-/// halving took minutes to bound it.
-const FARTHEST_MEETING: f64 = 1000.0;
-
 /// The edge's curve as NURBS data for [`curve_derivs_over`]: a B-spline, line or conic;
 /// `None` for any other kind or one whose data do not agree (or a weight not positive).
 fn edge_nurbs(b: &Brep, e: crate::topology::EdgeId) -> Result<Option<NurbsCurve>> {
@@ -5525,6 +5519,9 @@ pub struct EdgeBounds {
     covered_vertices: BTreeSet<crate::topology::VertexId>,
     /// The one edge to bound, where the bounds are found ahead ([`Self::of_edge`]).
     only: Option<crate::topology::EdgeId>,
+    /// Whether a moved net's meeting farther away than the net is large is given up
+    /// ([`Self::keep_near`]).
+    near: bool,
 }
 
 impl EdgeBounds {
@@ -5533,6 +5530,13 @@ impl EdgeBounds {
         self.held.clear();
         self.covered_edges.clear();
         self.covered_vertices.clear();
+    }
+
+    /// Gives up a moved net's reach once it is longer than the net is large. Past its sides a
+    /// net's end spans are continued: a thread's flank carried past the thread's end met the
+    /// end's plane 137 m away, and the reach took minutes to bound.
+    pub(crate) fn keep_near(&mut self) {
+        self.near = true;
     }
 
     /// (solidcraft#18252) Notes `edges` and `vertices` as covered by the move: they have no
@@ -5571,6 +5575,7 @@ impl EdgeBounds {
             covered_edges: self.covered_edges.clone(),
             covered_vertices: self.covered_vertices.clone(),
             only: Some(e),
+            near: self.near,
         };
         let _ = local_extension_reach_across(
             k,
@@ -7031,11 +7036,11 @@ pub fn local_extension_reach_across(
                     },
                 })
             };
-            // a moved net's meeting past [`FARTHEST_MEETING`] is given up, not bounded
+            // how far a moved net may reach ([`EdgeBounds::keep_near`])
+            let near = bounds.near && net_moved;
+            let farthest = |net: &net::Net| if near { net.size() } else { f64::INFINITY };
             let near_enough = |found: PieceBound, farthest: f64| match found {
-                PieceBound::Value { lower, .. } if net_moved && lower > farthest => {
-                    Err(uncertified())
-                }
+                PieceBound::Value { lower, .. } if lower > farthest => Err(uncertified()),
                 found => Ok(found),
             };
             let (reach, apart, crosses) = match (&own, &other) {
@@ -7243,7 +7248,7 @@ pub fn local_extension_reach_across(
                     } else {
                         (c, a)
                     };
-                    let farthest = FARTHEST_MEETING * first.size().max(second.size());
+                    let farthest = farthest(first).max(farthest(second));
                     let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
                         let found = net_pair_piece(over, mid, dt, first, second, &guess)?;
                         // offset nets share no stored row (a helical wall in half-turn
@@ -7277,7 +7282,7 @@ pub fn local_extension_reach_across(
                 (&Exact::Plane(plane), Exact::Net(n)) | (Exact::Net(n), &Exact::Plane(plane)) => {
                     let guess = std::cell::Cell::new(None);
                     let followed = n.is_closed() || !not_followed.contains(&e);
-                    let farthest = FARTHEST_MEETING * n.size();
+                    let farthest = farthest(n);
                     let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
                         let found = plane_net_piece(over, mid, dt, plane, n, &guess, followed);
                         near_enough(found, farthest)
@@ -7313,7 +7318,7 @@ pub fn local_extension_reach_across(
                 (Exact::Quadric(q), Exact::Net(n)) | (Exact::Net(n), Exact::Quadric(q)) => {
                     let guess = std::cell::Cell::new(None);
                     let boundary_sides = std::cell::Cell::new(None);
-                    let farthest = FARTHEST_MEETING * n.size();
+                    let farthest = farthest(n);
                     let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
                         k.work_counters.add_reach_net_section();
                         let found =

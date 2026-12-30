@@ -2486,6 +2486,7 @@ fn local_operation_on(
         // reach every other face takes: an exact offset is continued only with a thread's own
         // reach.
         if only_carries_flanks(b, &all_faces, &new_list, &moved)? {
+            executive.set_carried_flanks();
             for (&face, new) in all_faces.iter().zip(&mut new_list) {
                 let own = b.face_mut(face)?.surface.as_mut();
                 for surface in own.into_iter().chain([new]) {
