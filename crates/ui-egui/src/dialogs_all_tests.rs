@@ -2002,6 +2002,11 @@ fn a_web_keeps_the_sketch_of_each_of_its_curves() {
     let web = h.app.run("solid.web", p).unwrap()["feature"].as_u64().unwrap();
     let d = for_feature(&h.app, web, None).unwrap();
     assert_eq!(d.inputs[0].items, picks);
+    let labels = |d: &Dialog| {
+        let input = &d.inputs[0];
+        input.items.iter().map(|item| selection_label(&h.app.session, h.app.preferences.origin_plane_names, d, input, item)).collect::<Vec<_>>()
+    };
+    assert_eq!(labels(&d), ["l1 · Long", "l1 · Cross"]);
     let edited = apply_commands(&h.app, &d).unwrap()[0].1["params"].clone();
     assert_eq!((&edited["sketch"], &edited["curves"]), (&json!(long), &curves));
 

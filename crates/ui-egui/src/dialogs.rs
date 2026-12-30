@@ -6571,6 +6571,14 @@ pub(crate) fn selection_label(s: &Session, names: crate::prefs::OriginPlaneNames
         tr!("dialog.selection_external_point", point = &point, sketch = &sketch_name(sketch))
     };
     match item {
+        // A Web's curves of several sketches (#36495) are named with their sketch: two of them can
+        // both have an `l1`.
+        Sel::SketchCurve { id, sketch: Some(sketch) }
+            if matches!(d.kind, Kind::Rib { web: true, .. })
+                && inp.items.iter().any(|other| matches!(other, Sel::SketchCurve { sketch: Some(other), .. } if other != sketch)) =>
+        {
+            tr!("dialog.selection_external_point", point = id, sketch = &sketch_name(*sketch))
+        }
         Sel::SketchCurve { id, .. } => id.clone(),
         Sel::SketchPoint { id } => match crate::sketch_modify_ui::point_id(s, item) {
             Some(point) => point.to_string(),
