@@ -9002,11 +9002,16 @@ impl OffsetGeometryCreation {
                 // length, and which arc the edge runs is left to its middle below. The
                 // test is on the base edge, so it holds at any offset distance.
                 let other_len = nat_ivl.length() - trim_ivl.length();
-                // The part of its own closed curve the base edge takes; the whole of one not closed.
+                // The base edge's length, as a part of the whole closed curve. Its own curve does not
+                // tell the part: it can be an arc no longer than the edge.
                 let own_share = match brep.edge_curve(base_edge)? {
                     Some(base) => {
-                        let whole = curve_of(brep, base)?.natural_interval().length();
-                        brep.edge_interval(base_edge)?.length() / whole
+                        let span = brep.edge_interval(base_edge)?;
+                        let (own, _) =
+                            curve_of(brep, base)?.approximate_length(k, &span, 64, false)?;
+                        let (whole, _) =
+                            curve_of(brep, curve_3d)?.approximate_length(k, &nat_ivl, 64, false)?;
+                        own / whole
                     }
                     None => 1.0,
                 };
