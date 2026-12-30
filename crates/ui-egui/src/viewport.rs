@@ -15513,6 +15513,17 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         {
             app.edit_construction(id);
         }
+        // Double-click an origin plane of an empty design: start the first sketch on it.
+        if resp.double_clicked()
+            && hover_glyph.is_none()
+            && !pen_select
+            && !held
+            && !dim_edit
+            && mods.is_none()
+            && let Some(Hit::Plane { name, feature: None, .. }) = app.viewport.hover.clone()
+        {
+            crate::dialogs::sketch_on_double_click(app, &name);
+        }
         // Double-click empty space with a component active: go back to its parent, as the
         // ribbon's Activate Parent does. The same preference as a double-click on a face.
         if resp.double_clicked()

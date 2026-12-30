@@ -3880,6 +3880,8 @@ struct CachedEval<S> {
     repair: Option<Arc<kernel::RepairReport>>,
     lost_projections: Option<Arc<Vec<crate::LostProjection>>>,
     refused_faces: Option<Arc<crate::RefusedFaces>>,
+    /// [`FeatureResult::tries_cut`].
+    tries_cut: bool,
     ms: f64,
     state: S,
     /// Built under `Validation::Off` with its steps recorded ([`UncheckedBuild`]).
@@ -4726,6 +4728,7 @@ impl<S> CachedEval<S> {
             repair: self.repair.clone(),
             lost_projections: self.lost_projections.clone(),
             refused_faces: self.refused_faces.clone(),
+            tries_cut: self.tries_cut,
             ms: self.ms,
             state,
             unchecked: self.unchecked.clone(),
@@ -5532,6 +5535,11 @@ pub struct FeatureResult {
     /// one that reuses any other row does not (#34422 review).
     #[serde(skip)]
     pub(crate) charged: bool,
+    /// A refusal worded without some of the tries its words come from, as the time for them ran
+    /// out ([`surface::Wording`]). Kept like any other while the inputs are the same, but not
+    /// saved with the design.
+    #[serde(skip)]
+    pub(crate) tries_cut: bool,
 }
 
 impl FeatureResult {
@@ -15224,6 +15232,7 @@ impl Model {
                         repair: None,
                         lost_projections: None,
                         refused_faces: None,
+                        tries_cut: false,
                         ms: 0.0,
                         skipped: true,
                         // Not stale after a Cancel either: the next pass builds the row
@@ -15263,6 +15272,7 @@ impl Model {
                         repair: None,
                         lost_projections: None,
                         refused_faces: None,
+                        tries_cut: false,
                         ms: 0.0,
                         skipped: false,
                         stale: false,
@@ -15332,6 +15342,7 @@ impl Model {
                                 repair: r.repair.clone(),
                                 lost_projections: r.lost_projections.clone(),
                                 refused_faces: r.refused_faces.clone(),
+                                tries_cut: r.tries_cut,
                                 ms: r.ms,
                                 state: r.state.clone(),
                                 unchecked: r.unchecked.clone(),
@@ -15428,6 +15439,7 @@ impl Model {
                         repair: c.repair,
                         lost_projections: c.lost_projections,
                         refused_faces: c.refused_faces,
+                        tries_cut: c.tries_cut,
                         ms: c.ms,
                         skipped: false,
                         stale: false,
@@ -15531,6 +15543,7 @@ impl Model {
                                 repair: r.repair.clone(),
                                 lost_projections: None,
                                 refused_faces: None,
+                                tries_cut: false,
                                 ms: r.ms,
                                 state: next.clone(),
                                 unchecked: None,
@@ -15567,6 +15580,7 @@ impl Model {
                             repair: r.repair.clone(),
                             lost_projections: None,
                             refused_faces: None,
+                            tries_cut: false,
                             ms: r.ms,
                             skipped: false,
                             stale: false,
@@ -15760,8 +15774,10 @@ impl Model {
                 // Capture the code only if the returned error matches the failed call.
                 // A recovered failure earlier in this feature is not the feature's error.
                 let mut kernel_error_code = None;
-                // A fast run's refusal a preview did not run again certified: not cached.
+                // A fast run's refusal a preview did not run again certified, or one worded without
+                // the tries it leaves to a later run (`surface::Wording`): not cached.
                 let mut unretried = false;
+                let mut tries_cut = cached.as_ref().is_some_and(|c| c.tries_cut);
                 // A live preview recorded for an `each_feature` evaluation
                 // to take and only check ([`UncheckedBuild`]), and what its steps left.
                 let records = validation == kernel::Validation::Off && self.records_unchecked && takes_unchecked_build(f);
@@ -15811,6 +15827,7 @@ impl Model {
                             // A fast run's refusal is dropped for the certified run: it need not be
                             // worded beyond its cause (kernel::rigor::CertifiedRetry).
                             let retried = kernel::rigor::CertifiedRetry::follows(retry.is_some());
+                            let wording = surface::Wording::left_to_a_later_run(self.preview == PreviewRigor::FastOnly);
                             // The run failed in a way its certified run gives again word for word.
                             let mut settled = false;
                             // The kernel stopped the run before it answered (`Stopped`: cancelled,
@@ -15953,6 +15970,9 @@ impl Model {
                             // hint) is not the certified run's, whatever its kind.
                             let settled = settled && !retried.worded_by_rigor();
                             drop(retried);
+                            let left_out = r.is_err() && wording.left_out();
+                            tries_cut |= r.is_err() && wording.cut_short();
+                            drop(wording);
                             let again = r.is_err()
                                 && !settled
                                 && at == kernel::rigor::Rigor::Fast
@@ -15983,7 +16003,7 @@ impl Model {
                                 None => {
                                     // A preview's refusal that the certified run would give again
                                     // is the feature's result: cached as any other.
-                                    unretried &= !settled;
+                                    unretried = (unretried && !settled) || left_out;
                                     // A certified run that fails without listing faces says less
                                     // than the fast run's refusal that listed them (a facts query
                                     // the proofs can't finish, C30): that refusal is the result.
@@ -16205,6 +16225,7 @@ impl Model {
                         repair: repair.clone(),
                         lost_projections: lost_projections.clone(),
                         refused_faces: refused_faces.clone(),
+                        tries_cut,
                         ms,
                         state: state.clone(),
                         unchecked: unchecked.clone(),
@@ -16248,6 +16269,7 @@ impl Model {
                 }
                 component_keys.insert(f.id, key.reached);
                 let unretried = unretried && error.is_some();
+                let tries_cut = tries_cut && error.is_some();
                 out.push(FeatureResult {
                     id: f.id,
                     name: f.name.clone(),
@@ -16260,6 +16282,7 @@ impl Model {
                     repair,
                     lost_projections,
                     refused_faces,
+                    tries_cut,
                     ms,
                     skipped: false,
                     stale: cut_short,
@@ -40518,8 +40541,8 @@ pub use step_ledger::StepEvaluationLedger;
 #[path = "eval_surface.rs"]
 mod surface;
 pub use surface::boundary_notice;
-pub use surface::refined_symmetric_uses_half_walls;
 pub use surface::{patch_picks_kept, surface_edge_picks};
+pub use surface::{refined_symmetric_uses_half_walls, trying_faces_for};
 #[path = "eval_tab_slot.rs"]
 pub(crate) mod tab_slot;
 

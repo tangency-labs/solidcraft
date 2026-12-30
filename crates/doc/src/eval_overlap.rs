@@ -773,6 +773,7 @@ mod tests {
             repair: None,
             lost_projections: None,
             refused_faces: None,
+            tries_cut: false,
             ms: 0.0,
             state: Arc::new(ModelState::default()),
             unchecked: None,

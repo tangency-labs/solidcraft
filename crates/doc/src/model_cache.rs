@@ -965,9 +965,10 @@ impl FeatureResult {
     /// the state it left, and a sketch's lost projections), so opening the design takes the
     /// failure as it was instead of running the feature again. A kernel panic is no outcome to
     /// keep (the kernel was replaced after it), and neither a repair's report nor a refusal's list
-    /// of faces is recorded: opening runs those features again, so the list is back.
+    /// of faces is recorded: opening runs those features again, so the list is back. Nor is one
+    /// whose tries ran out of time ([`FeatureResult::tries_cut`]): opening may find time for them.
     pub fn failure_saved(&self) -> bool {
-        self.error.is_some() && !self.internal && self.repair.is_none() && self.refused_faces.is_none()
+        self.error.is_some() && !self.internal && !self.tries_cut && self.repair.is_none() && self.refused_faces.is_none()
     }
 }
 
@@ -2379,6 +2380,7 @@ impl Model {
                 repair: None,
                 lost_projections: None,
                 refused_faces: None,
+                tries_cut: false,
                 ms: 0.0,
                 skipped: false,
                 stale: false,
@@ -2700,6 +2702,7 @@ impl Model {
                     None => None,
                 },
                 refused_faces: None,
+                tries_cut: false,
                 ms,
                 skipped,
                 stale: false,
@@ -3265,6 +3268,7 @@ fn cache_adopted_result(
         repair: r.repair.clone(),
         lost_projections: None,
         refused_faces: None,
+        tries_cut: false,
         ms: r.ms,
         state: r.state.clone(),
         unchecked: None,
