@@ -400,9 +400,9 @@ mod tests {
     #[test]
     fn automatic_body_color_visits_every_muted_palette_color_and_wraps() {
         let mut seen = std::collections::BTreeSet::new();
-        for index in 0..BODY_PALETTE.len() {
+        for (index, &expected) in BODY_PALETTE.iter().enumerate() {
             let color = automatic_body_color(index);
-            assert_eq!(color, BODY_PALETTE[index]);
+            assert_eq!(color, expected);
             assert!(seen.insert(color));
         }
         assert_eq!(automatic_body_color(BODY_PALETTE.len()), BODY_PALETTE[0]);
