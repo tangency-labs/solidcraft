@@ -55,7 +55,6 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_feature_holes::ops::bore_copies;
 use solidcraft_feature_sheet_metal::{Cut, Development, EdgeFrom, Fold, Joint, JointKind, Query, Rigid2, Rigid3, Rip, Surface, curve_through};
-use solidcraft_kernel::api::record::brep::Loop as Bounds;
 use solidcraft_kernel::{Body, BoolOp, FaceSurface, face_surface, planar_regions_boolean};
 
 use crate::sheet::FlatWork;
@@ -63,7 +62,7 @@ use crate::sheet_surface::{Piece, holds_clear};
 use crate::sheet_surface_convert::{COUNTERSINK_IN_BEND, reaches_bend};
 use crate::sheet_surface_fold::face_to_face;
 use crate::sheet_surface_shadow::{
-    Carrier, Fibers, Folded, Slab, Unread, around, components, opens, reached, read_shadow, same_surface, shadow, walls as made, within,
+    Carrier, Fibers, Folded, Slab, Unread, around, components, opens, reached, read_shadow, shadow, walls as made, within,
 };
 use crate::sheet_surface_sides::MovedSides;
 use crate::{DocError, Feature, FeatureKind, ModelState, Result, SurfaceSheet};
@@ -562,32 +561,32 @@ fn coplanar_flat_panel_wall(
     let region_bounds = bounds(was).union(&bounds(now));
     let (near, accept) = (tol * 100.0, tol * 10.0);
     let old_tol = sag.max(accept);
-    let edges_of = |loops: &[Bounds]| -> Vec<usize> {
+    let edges_of = |loops: &[TopoLoop]| -> Vec<usize> {
         loops
             .iter()
             .filter_map(|l| match l {
-                Bounds::Edges { edges } => Some(edges),
-                _ => None,
+                TopoLoop::Edges(edges) => Some(edges),
+                TopoLoop::Vertex(_) => None,
             })
             .flatten()
-            .map(|oe| oe.edge as usize)
+            .map(|&(e, _)| e as usize)
             .collect()
     };
-    let was_faces: Vec<(usize, _, Vec<usize>)> =
-        qa.record().faces.iter().enumerate().map(|(o, face)| (o, (face_surface(was, o), face), edges_of(&face.loops))).collect();
+    let was_faces: Vec<(usize, Option<FaceSurface>, Vec<usize>)> =
+        (0..qa.face_count()).map(|o| (o, face_surface(was, o), edges_of(&qa.face_loops(o).unwrap_or_default()))).collect();
 
     let mut wall_info = Vec::with_capacity(group.len());
     for &wall in group {
-        let Some(face) = qb.record().faces.get(wall) else {
+        let Some(loops) = qb.face_loops(wall) else {
             return false;
         };
         let mut pts = Vec::new();
-        for bound in &face.loops {
-            let Bounds::Edges { edges } = bound else {
+        for bound in &loops {
+            let TopoLoop::Edges(edges) = bound else {
                 return false;
             };
-            for oe in edges {
-                let e = oe.edge as usize;
+            for &(e, _) in edges {
+                let e = e as usize;
                 let Some(edge_pts) = qb.edge_points(e, sag) else {
                     return false;
                 };
@@ -602,13 +601,14 @@ fn coplanar_flat_panel_wall(
         if pts.is_empty() {
             return false;
         }
-        let under: Vec<(usize, Vec<usize>)> = if let Some(FaceSurface::Plane { normal: wall_n, .. }) = face_surface(now, wall) {
-            let here = (face_surface(now, wall), face);
+        let under: Vec<(usize, Vec<usize>)> = if let Some(here @ FaceSurface::Plane { normal: wall_n, .. }) = face_surface(now, wall) {
             was_faces
                 .iter()
                 .filter(|(_, old, _)| {
-                    same_surface(here, *old, accept, &region_bounds)
-                        && matches!(old.0, Some(FaceSurface::Plane { normal: old_n, .. }) if wall_n.dot(old_n) > 0.5)
+                    old.as_ref().is_some_and(|old| {
+                        solidcraft_kernel::same_surface(&here, old, accept, &region_bounds)
+                            && matches!(*old, FaceSurface::Plane { normal: old_n, .. } if wall_n.dot(old_n) > 0.5)
+                    })
                 })
                 .map(|(o, _, edges)| (*o, edges.clone()))
                 .collect()
@@ -2105,7 +2105,7 @@ pub(crate) fn absorb(
         let mapped = named
             .map(|named| {
                 let sketch = crate::eval::sketch_in_feature_frame(doc, &named.sketch, now.component)?;
-                Ok::<_, crate::DocError>(CutSketch { feature: named.feature, plane: sketch.plane, sketch, regions: named.regions.clone() })
+                Ok::<_, crate::DocError>(CutSketch { feature: named.feature, plane: sketch.plane, sketch, sides: named.sides.clone() })
             })
             .transpose()?;
         match cut(sk, &was.body, &now.body, weigh, drawn, mapped.as_ref()) {
@@ -2246,12 +2246,13 @@ impl Noted {
 }
 
 /// The sketch of the extrude (the feature's id) that made a cut, for naming the walls the cut leaves: the sketch, its
-/// plane, and the regions the extrude cut along, in the sketch's coordinates.
+/// plane, and the sides the extrude cut along, in the sketch's coordinates: each where the cut has
+/// it and as it was drawn, which a Profile Offset moves it off.
 pub(crate) struct CutSketch {
     pub feature: u64,
     pub sketch: crate::SolvedSketch,
     pub plane: Plane,
-    pub regions: Vec<Region2>,
+    pub sides: Vec<(Seg2, Seg2)>,
 }
 
 /// Keeps what names the walls of each cut of the sheet `out` that its reading of the cut added to
@@ -2281,7 +2282,7 @@ fn name_cuts(sk: &SurfaceSheet, out: &mut SurfaceSheet, named: &CutSketch) -> st
         };
         let kept = out.holes.len();
         for l in std::iter::once(&cut.region.outer).chain(&cut.region.holes) {
-            out.name_hole(&key, l, named.feature, &named.sketch, &named.regions, &chart);
+            out.name_hole_sides(&key, l, named.feature, &named.sketch, named.sides.iter().copied(), &chart);
         }
         out.holes.iter_mut().skip(kept).for_each(|h| h.unnamed_before = true);
     }
@@ -4442,6 +4443,51 @@ mod tests {
             let want: Vec<f64> = old.into_iter().chain([108.0]).collect();
             assert!(areas.len() == want.len() && areas.iter().zip(&want).all(|(a, w)| (a - w).abs() < 1e-6), "{areas:?} against {want:?}");
         }
+    }
+
+    /// A panel 20 x 10 x 2 cut back to x = 16, beside a neighbour (y 10 to 20) of the same body. Where
+    /// the neighbour ended at x = 16 already, the new wall and its end are one face, and that face is
+    /// the panel's cut wall. Where it ended at x = 18, it was cut too, and the wall is not the panel's.
+    #[test]
+    fn a_cut_wall_that_merges_with_a_neighbours_end_is_the_panels() {
+        use solidcraft_feature_sheet_metal::{Development, Query, Rigid2, Rigid3};
+        use solidcraft_kernel::{BoolOp, FaceSurface, boolean, box_solid, face_surface};
+        let rule = crate::ConvertRule {
+            thickness: 2.0,
+            k_factor: 0.5,
+            bend_radius: 1.0,
+            gap: 0.1,
+            corner_relief: crate::sheet::ReliefShape::Notch,
+            corner_relief_size: 0.0,
+            relief_width: 0.0,
+            relief_depth: 0.0,
+            bend_relief: crate::sheet::BendReliefShape::Rectangular,
+        };
+        let region = polygon(&[(0.0, 0.0), (20.0, 0.0), (20.0, 10.0), (0.0, 10.0)]);
+        let sheet = crate::SurfaceSheet::base("Plate", "Rule", &rule, cad_values::Plane::XY, region.clone(), &[], 1).unwrap().0;
+        assert_eq!(sheet.sheet.panels.len(), 1);
+        let flat = Development { placements: vec![Some(Rigid2::IDENTITY)], ..Development::default() };
+        let block = |y0: f64, x1: f64, y1: f64| box_solid(Vec3::new(0.0, y0, 0.0), Vec3::new(x1, y1, 2.0)).unwrap();
+        let now = block(0.0, 16.0, 20.0);
+        let wall = (0..now.face_count()).find(|f| matches!(face_surface(&now, *f), Some(FaceSurface::Plane { normal, .. }) if normal.vec().x > 0.5));
+        let is_panels = |neighbour: f64| {
+            let was = boolean(&block(0.0, 20.0, 10.0), &block(10.0, neighbour, 20.0), BoolOp::Union).unwrap().unwrap();
+            super::coplanar_flat_panel_wall(
+                &sheet,
+                &flat,
+                &[Some(Rigid3::IDENTITY)],
+                &[(super::Piece::Panel(0), region.clone())],
+                (&was, &Query::of(&was)),
+                (&now, &Query::of(&now)),
+                &[wall.unwrap()],
+                &std::collections::BTreeSet::from([0]),
+                2.0,
+                1e-6,
+                1e-3,
+            )
+        };
+        assert!(is_panels(16.0));
+        assert!(!is_panels(18.0));
     }
 
     /// Lines: along the edge, across it, touching it at a corner, or round it whole, a region

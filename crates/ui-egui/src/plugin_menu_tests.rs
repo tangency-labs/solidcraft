@@ -4486,6 +4486,27 @@ fn ungranted_command_groups_keep_run_off_and_are_named() {
     assert!(app.plugin_menu.dialog().unwrap().ready(&app).is_ok());
 }
 
+/// #43673: the floating form was only as wide as its labels need, which left a folder field's box
+/// about four letters of the path.
+#[test]
+fn a_folder_field_keeps_room_to_read_its_path() {
+    let schema = json!({"type":"object","properties":{
+        "folder":{"type":"string","title":"Folder (over 1 MB)","format":"directory"}
+    }});
+    let mut h = crate::scenario::Harness::new();
+    h.app.services.pick_folder = Some(Box::new(|_: &str| Box::pin(std::future::ready(None))));
+    let mut command = entry("export", "edit", json!([]));
+    command.input_schema = schema;
+    h.app.plugin_menu.listed = vec![listed("files", vec![command])];
+    open_entry(&mut h.app, 0, 0);
+    h.frames(3);
+    let browse = tr!(h.app, "ui.plugin_dialog_browse").to_owned();
+    let button = h.widgets(&browse)[0];
+    // The row's label and its box answer to the same name, on one line: Browse comes under them.
+    let row = h.widgets("Folder (over 1 MB)")[0];
+    assert!(button[1] > row[1] + 10.0, "Browse takes room from the box: {row:?} {button:?}");
+}
+
 /// A directory field gets Browse when the host has a folder picker, and no button otherwise.
 /// The picked folder is the value sent to the plugin. A plain string field stays a text box.
 /// Run refuses a folder outside the install grant, and the grant is unchanged. Paste still
@@ -4545,7 +4566,7 @@ fn a_directory_field_browses_a_folder_and_an_outside_folder_stays_ungranted() {
     h.frames(2);
     assert_eq!(h.widgets(&browse).len(), 1, "only the directory field has Browse");
     let y = |label: &str| h.widgets(label)[0][1];
-    assert!((y(&browse) - y("Folder")).abs() < (y(&browse) - y("Note")).abs(), "Browse sits on the folder row, not the plain string");
+    assert!(y("Folder") < y(&browse) && y(&browse) < y("Note"), "Browse sits under the folder box, before the plain string");
     let grants = h.app.session.plugin_state.grants["files"].folders.clone();
     h.step(&json!({"widget": browse})).unwrap();
     h.frames(2);

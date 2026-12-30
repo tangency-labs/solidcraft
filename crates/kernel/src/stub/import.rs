@@ -408,6 +408,14 @@ pub fn step_check_memory(len: usize) -> std::result::Result<(), solidcraft_kerne
     Ok(())
 }
 
+/// Check an emitted AP242 exchange for duplicate uncertainty names.
+///
+/// # Errors
+/// The stub has no STEP reader.
+pub fn step_check_uncertainty(text: &str, expected: crate::Ap242Edition) -> Result<()> {
+    unread("STEP uncertainty check")
+}
+
 /// Keep this process's converted imports in `store`: the stub converts none, so none are kept or
 /// found.
 pub fn set_import_store(store: Option<Arc<dyn solidcraft_kernel_api::import::ImportStore>>) {}
@@ -424,6 +432,11 @@ pub fn wait_for_kept_imports() {}
 
 /// [`wait_for_kept_imports`] for a program about to end: nothing to wait for in the stub build.
 pub fn finish_kept_imports() {}
+
+/// Text of drawn annotations. The stub build reads no STEP.
+pub fn step_read_callout_text(text: &str) -> Result<Vec<solidcraft_kernel_api::step_export::CalloutEvidence>> {
+    Err(KernelError::Failed(format!("STEP PMI: {NO_KERNEL}")))
+}
 
 /// The semantic PMI of `text`, the STEP file `bodies` were imported from.
 ///
