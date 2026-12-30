@@ -28,9 +28,8 @@ fn painted(s: &Session, name: &str) -> Vec<[u8; 3]> {
 ///
 /// Two later steps pick Joint's face: Grown, its offset by 0.02 (`2π · 8.02 · 10`), and a colour.
 /// Opened, the design is shown as saved, and the rebuild says both came out differently. The
-/// folded sheet does not come back the same from a saved copy, so Joint is shown as rebuilt at
-/// once; Grown is kept as saved, and Undo shows it rebuilt. The offset and the colour are still
-/// on the blend's face.
+/// folded sheet changes through STEP, so Joint keeps its own native records, as does Grown.
+/// Undo shows both rebuilt. The offset and the colour are still on the blend's face.
 #[test]
 fn a_blend_folded_at_an_imported_rims_seam_saved_by_0_69_0_says_it_came_out_differently() {
     let (joint, grown) = (2.0 * PI * 8.0 * 10.0, 2.0 * PI * 8.02 * 10.0);
@@ -48,10 +47,10 @@ fn a_blend_folded_at_an_imported_rims_seam_saved_by_0_69_0_says_it_came_out_diff
     let said = opened.settle_recheck(true);
     let about =
         |body: &str| said.iter().find(|line| line.starts_with(&format!("{body} came out differently"))).unwrap_or_else(|| panic!("{body}: {said:?}"));
-    assert!(about("Joint").contains("it is shown as rebuilt"), "{said:?}");
+    assert!(about("Joint").contains("Undo shows the rebuilt one"), "{said:?}");
     assert!(about("Grown").contains("Undo shows the rebuilt one"), "{said:?}");
     assert_eq!(said.len(), 2, "nothing about the imported tube or the cylinder: {said:?}");
-    areas(&mut opened, "the blend rebuilt, its offset kept as saved", [joint, grown_saved]);
+    areas(&mut opened, "both kept as saved", [joint_saved, grown_saved]);
     run(&mut opened, "edit.undo", json!({}));
     // (the blend's surface runs through 41 stations: its area is right to 1e-6 of itself)
     areas(&mut opened, "both rebuilt", [joint, grown]);

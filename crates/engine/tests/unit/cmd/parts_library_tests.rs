@@ -393,6 +393,81 @@ fn inch_screws_take_the_size_of_their_hole_and_the_nut_of_their_size() {
     assert!(r.get("warnings").is_none(), "{r}");
 }
 
+/// #42887: screws inserted while a sub-assembly that was moved and turned after it was built is the
+/// active component (an aligned one, in the report) stood away from their holes by that placement
+/// once more: the seat took the screw to stand at the design's origin, while a new part stands where
+/// the component it is made in does. The holes' rims are at (110, 30, 2) and (110, 50, -38), facing
+/// +X; an M5 x 16 cap screw reaches 16 mm into the hole and its head stands 5 mm out, 8.5 mm wide.
+/// The screw is where it is when it is inserted at the root, whichever component it goes into, by
+/// `parent` too, with its head on either side, on a flat face and in the hole, and goes with the
+/// sub-assembly from then on.
+#[test]
+fn a_screw_inserted_into_a_moved_and_turned_sub_assembly_seats_in_its_hole() {
+    let near = |a: ([f64; 3], [f64; 3]), b: ([f64; 3], [f64; 3]), within: f64| {
+        a.0.iter().chain(&a.1).zip(b.0.iter().chain(&b.1)).all(|(x, y)| (x - y).abs() < within)
+    };
+    let mut s = crate::session();
+    let mut made = Vec::new();
+    for name in ["Axis", "Sub", "Plate"] {
+        let r = run(&mut s, "component.create", json!({"name": name, "grounded": false}));
+        made.push((r["component"].clone(), r["occurrence"].clone()));
+    }
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 10, "body_name": "Block"}));
+    for at in [[10, 10, 10], [50, 30, 10]] {
+        run(&mut s, "solid.hole", json!({"position": at, "direction": [0, 0, -1], "diameter": 5.5}));
+    }
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let (axis, sub) = (made[0].1.clone(), made[1].1.clone());
+    run(&mut s, "occurrence.move", json!({"occurrence": axis, "translate": [0, 0, 7], "space": "world"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": sub, "axis": [0, 1, 0], "angle": "90 deg", "origin": [0, 0, 7], "space": "world"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": sub, "translate": [100, 20, 5], "space": "world"}));
+
+    let holes = json!([[110, 30, 2], [110, 50, -38]]);
+    let cap = json!({"family": "socket_head_cap_screw", "size": "M5", "length": 16, "at": holes});
+    let seated = ([94.0, 25.75, -42.25], [115.0, 54.25, 6.25]);
+    let kinds = [
+        ("Cap", cap.clone()),
+        ("Flipped", json!({"family": "socket_head_cap_screw", "size": "M5", "length": 16, "at": holes, "flip": true})),
+        ("Countersunk", json!({"family": "countersunk_socket_screw", "size": "M5", "length": 16, "at": holes})),
+        ("On the face", json!({"family": "socket_head_cap_screw", "size": "M5", "length": 16, "at": [110, 40, -18]})),
+    ];
+    for (kind, params) in kinds {
+        let mut at_root = None;
+        for (into, active, parent) in [
+            ("the root", json!(0), None),
+            ("the axis", made[0].0.clone(), None),
+            ("the sub-assembly", made[1].0.clone(), None),
+            ("the sub-assembly by name", json!(0), Some("Sub")),
+        ] {
+            run(&mut s, "component.activate", json!({"component": active}));
+            let name = format!("{kind} in {into}");
+            let mut params = params.clone();
+            params["name"] = json!(name);
+            if let Some(parent) = parent {
+                params["parent"] = json!(parent);
+            }
+            run(&mut s, "parts.insert", params);
+            let got = bounds(&s, &name);
+            let want = *at_root.get_or_insert(got);
+            assert!(near(got, want, 0.05), "{name}: {got:?}, at the root {want:?}");
+            if kind == "Cap" {
+                assert!(near(got, seated, 0.1), "{name}: {got:?}, by hand {seated:?}");
+            }
+            // The next screw finds the holes empty: at a hole's centre, one would seat on the last.
+            run(&mut s, "edit.undo", json!({}));
+        }
+    }
+    run(&mut s, "component.activate", json!({"component": made[1].0}));
+    let mut kept = cap;
+    kept["name"] = json!("Kept");
+    run(&mut s, "parts.insert", kept);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": sub, "translate": [0, 0, 100], "space": "world"}));
+    let moved = bounds(&s, "Kept");
+    let want = ([94.0, 25.75, 57.75], [115.0, 54.25, 106.25]);
+    assert!(near(moved, want, 0.1), "moved with the sub-assembly: {moved:?}, by hand {want:?}");
+}
+
 /// ISO 7093-1 and ISO 7094 washers and DIN 6334 coupling nuts stand beside their neighbours, are
 /// found by their standards' names, and hold the standards' figures, those of the large sizes too
 /// (GOST 6958-78 has smaller holes there, and tables on the web give M33 another thickness).
