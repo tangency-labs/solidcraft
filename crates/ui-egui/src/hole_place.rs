@@ -180,30 +180,29 @@ pub(crate) fn snap_hits(app: &SolveApp, proj: &Proj, pos: Pos2, hits: &mut Vec<H
     }
 }
 
-/// Take a pick on a planar face, inside a circle drawn on it or on the circle's line, at the
-/// circle's centre: the smallest such circle whose centre is on the face. Construction and
-/// projected circles don't count (a bolt circle, or the outline of the face itself, says nothing
-/// about a hole in its middle), nor do circles whose centre their sketch doesn't show.
-fn snap_to_circle(app: &SolveApp, proj: &Proj, pos: Pos2, hits: &mut [Hit]) {
-    let Some(Hit::Face { body, index, point }) = hits.iter_mut().find(|h| matches!(h, Hit::Face { .. })) else { return };
-    let at = *point;
+/// A pick on a planar face, inside a circle drawn on it or on the circle's line, reaches the
+/// circle's centre first: the smallest such circle whose centre is on the face. The centre comes as
+/// the sketch point it is, as under a pick near it, so the hole keeps that very point, also where
+/// two circles share a centre. Construction and projected circles don't count (a bolt circle, or
+/// the outline of the face itself, says nothing about a hole in its middle), nor do circles whose
+/// centre their sketch doesn't show.
+fn snap_to_circle(app: &SolveApp, proj: &Proj, pos: Pos2, hits: &mut Vec<Hit>) {
+    let Some(i) = hits.iter().position(|h| matches!(h, Hit::Face { .. })) else { return };
+    let Some(Hit::Face { body, index, point }) = hits.get(i) else { return };
     let st = crate::open_meshing::session_world(&app.session);
-    // (radius, centre, the sketch's normal) of every circle the pick is in.
-    let mut around: Vec<(f64, Vec3, Vec3)> = Vec::new();
-    for ss in crate::viewport::visible_sketches(app).into_iter().filter_map(|id| st.sketch(id)) {
-        let normal = ss.plane.normal();
+    // Every circle the pick is in: its radius, its centre in the world and as a pick, and its
+    // sketch's normal.
+    let mut around: Vec<(f64, Vec3, Hit, Vec3)> = Vec::new();
+    for (sketch, ss) in crate::viewport::visible_sketches(app).into_iter().filter_map(|id| Some((id, st.sketch(id)?))) {
+        let at = ss.plane.to_local(*point);
         let shown = crate::dialogs::SnapPoints::of(&ss.sketch);
         for curve in ss.sketch.curves.iter().filter(|c| !c.construction && !c.centerline && c.link.is_none()) {
             let CurveKind::Circle { c, r } = curve.kind else { continue };
             let Some(p) = ss.sketch.points.get(c).filter(|p| shown.takes(p)) else { continue };
-            let centre = ss.plane.to_world(p.pos);
-            let out = at - centre;
-            let on_line = || {
-                let rim = out.normalized().and_then(|u| proj.to_screen(centre + u * r));
-                rim.is_some_and(|s| s.distance(pos) <= RIM_REACH)
-            };
-            if out.len() <= r || on_line() {
-                around.push((r, centre, normal));
+            let within = cad_geom::sketch::apart_along(p.pos, at, None).0 <= r;
+            let (line, _) = cad_geom::sketch::circle_edge_from_point(p.pos, r, at, false, None);
+            if within || proj.to_screen(ss.plane.to_world(line)).is_some_and(|s| s.distance_sq(pos) <= RIM_REACH * RIM_REACH) {
+                around.push((r, ss.plane.to_world(p.pos), Hit::SketchPoint { sketch, id: p.id.clone(), at: p.pos }, ss.plane.normal()));
             }
         }
     }
@@ -211,10 +210,11 @@ fn snap_to_circle(app: &SolveApp, proj: &Proj, pos: Pos2, hits: &mut [Hit]) {
         return;
     }
     around.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let centres: Vec<Vec3> = around.iter().map(|(_, c, _)| *c).collect();
+    let centres: Vec<Vec3> = around.iter().map(|(_, c, ..)| *c).collect();
     let face = crate::dialogs::FaceSnap::new(&app.session, body, *index, &centres, false);
-    if let Some((_, centre, _)) = around.iter().find(|(_, c, n)| face.parallel(*n) && face.place_at(*c).is_some()) {
-        *point = *centre;
+    let Some((_, _, centre, _)) = around.into_iter().find(|(_, c, _, n)| face.parallel(*n) && face.place_at(*c).is_some()) else { return };
+    if !hits.iter().any(|h| crate::viewport::same_target(h, &centre)) {
+        hits.insert(i, centre);
     }
 }
 
@@ -495,17 +495,19 @@ pub(crate) fn marks(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     if !snapping(app) {
         return;
     }
-    let Some(Hit::Face { body, index, point }) = &app.viewport.hover else { return };
     let t = Tokens::get();
-    // A pick inside a drawn circle: the centre it takes. (A face is hovered exactly at a sketch's
-    // point only when the pick was taken there.)
+    // The centre of a drawn circle, which a pick anywhere inside the circle takes.
     if app.preferences.hole_in_circle
-        && crate::dialogs::single_point_at(app, &serde_json::Map::new(), *point).is_some()
-        && let Some(c) = proj.to_screen(*point)
+        && let Some(Hit::SketchPoint { sketch, id, .. }) = &app.viewport.hover
+        && let Some(ss) = crate::open_meshing::session_world(&app.session).sketch(*sketch)
+        && let Some(at) = ss.sketch.points.iter().position(|p| p.id == *id)
+        && ss.sketch.curves.iter().any(|c| !c.construction && matches!(c.kind, CurveKind::Circle { c, .. } if c == at))
+        && let Some(c) = ss.sketch.points.get(at).and_then(|p| proj.to_screen(ss.plane.to_world(p.pos)))
     {
         let name = solidcraft_ui_text::tr_label(crate::dialogs_assembly::snap_name(SnapKind::CircleCenter));
         crate::icons::markers::snap(painter, c, None, SnapKind::CircleCenter, t.hover_profile_edge, Some(name));
     }
+    let Some(Hit::Face { body, index, point }) = &app.viewport.hover else { return };
     if !app.preferences.hole_snaps {
         return;
     }

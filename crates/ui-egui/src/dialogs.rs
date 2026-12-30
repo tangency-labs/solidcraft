@@ -5199,7 +5199,7 @@ impl FaceSnap {
 
     /// Does the face lie along a plane of unit normal `normal` (whichever way each looks)?
     pub(crate) fn parallel(&self, normal: Vec3) -> bool {
-        self.plane.is_some_and(|(_, n, _)| n.dot(normal).abs() >= 1.0 - 1e-6)
+        self.plane.is_some_and(|(_, n, _)| cad_geom::affine::directions_parallel(n.into(), normal.into(), 1e-3))
     }
 
     /// The face place at `p` (one of the points the snap was made for), when `p` lies on the face.

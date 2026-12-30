@@ -376,7 +376,9 @@ fn hovered_face_point(h: &mut Harness, at: [f64; 2]) -> Vec3 {
     h.step(&json!({ "move": at })).unwrap();
     match &h.app.viewport.hover {
         Some(Hit::Face { point, .. }) => *point,
-        other => panic!("the face lights up, not {other:?}"),
+        // The centre of a drawn circle the pick is in.
+        Some(Hit::SketchPoint { sketch, at, .. }) => h.app.session.world_state().unwrap().sketch(*sketch).unwrap().plane.to_world(*at),
+        other => panic!("the face or a sketch point lights up, not {other:?}"),
     }
 }
 
@@ -551,10 +553,12 @@ fn a_single_hole_picked_inside_a_drawn_circle_goes_to_its_centre() {
     assert!(hovered_face_point(&mut h, [line[0] + 3.0, line[1]]).dist(centre) < 1e-9);
     assert!(hovered_face_point(&mut h, outside).dist(centre) > 4.9);
     // Ctrl or Alt held: no snap.
+    let offers_centre = |hits: &[Hit]| hits.iter().any(|x| matches!(x, Hit::SketchPoint { .. }));
+    assert!(offers_centre(&hits_at(&h, inside)));
     crate::drag_snap::set_suppressed(true);
     let free = hits_at(&h, inside);
     crate::drag_snap::set_suppressed(false);
-    assert!(free.iter().any(|x| matches!(x, Hit::Face { point, .. } if point.dist(centre) > 3.5)), "{free:?}");
+    assert!(!offers_centre(&free) && free.iter().any(|x| matches!(x, Hit::Face { point, .. } if point.dist(centre) > 3.5)), "{free:?}");
     h.step(&json!({"click": inside})).unwrap();
     h.step(&json!({"key": "Enter"})).unwrap();
     assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
@@ -563,6 +567,38 @@ fn a_single_hole_picked_inside_a_drawn_circle_goes_to_its_centre() {
     assert!(h.app.session.model.result(id).is_some_and(|r| r.error.is_none() && r.warning.is_none()));
     let below = |p: Vec3| p - Vec3::new(0.0, 0.0, 5.0);
     assert!(!solid_at(&h, below(centre)) && solid_at(&h, below(centre + Vec3::new(3.0, 2.0, 0.0))));
+}
+
+/// Two circles about one point, each in its own sketch: the hole keeps the centre of the smallest
+/// one the pick is in, not of the sketch that comes first, so it follows that circle (#17222).
+#[test]
+fn a_single_hole_picked_inside_one_of_two_concentric_circles_keeps_that_ones_centre() {
+    for (offset, taken) in [(3.0, 0), (6.0, 1)] {
+        for turned in [false, true] {
+            let mut h = Harness::new();
+            h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+            // The small circle, then the large one, drawn in either order.
+            let mut drawn = [4, 8].map(|radius| (radius, String::new()));
+            let order = if turned { [1, 0] } else { [0, 1] };
+            for i in order {
+                h.app.run("sketch.create", json!({"plane": {"face": [30, 25, 20]}})).unwrap();
+                h.app.run("sketch.circle.center", json!({"center": [12, 11], "radius": drawn[i].0})).unwrap();
+                h.app.run("sketch.finish", json!({})).unwrap();
+                drawn[i].1 = h.app.session.doc.features.last().unwrap().name.clone();
+            }
+            h.settle();
+            h.step(&json!({"start": "solid.hole"})).unwrap();
+            let inside = screen(&mut h, Vec3::new(12.0 + offset, 11.0, 20.0));
+            h.step(&json!({"click": inside})).unwrap();
+            h.step(&json!({"key": "Enter"})).unwrap();
+            assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+            let (_, position, at_points) = hole(&h);
+            assert!(at_points && position.dist(Vec3::new(12.0, 11.0, 20.0)) < 1e-9, "{position:?}");
+            let FeatureKind::Hole { points: Some(points), .. } = &h.app.session.doc.features.last().unwrap().kind else { panic!("a hole") };
+            let of = &h.app.session.doc.feature(points.sketch.0).unwrap().name;
+            assert_eq!(*of, drawn[taken].1, "{offset} from the centre, turned {turned}");
+        }
+    }
 }
 
 /// Which circle a pick takes: the smallest it is in, never one off the face (its plane or its
@@ -920,10 +956,8 @@ fn select_other_offers_the_centre_and_the_face_as_picked() {
     let (mut h, centre) = block_with_circle();
     let click = near(&mut h, centre);
     h.step(&json!({"start": "solid.hole"})).unwrap();
-    // Where the click's ray meets the top face (without the snap to the circle the click is in).
-    crate::drag_snap::set_suppressed(true);
+    // Where the click's ray meets the top face.
     let ray = hits_at(&h, click);
-    crate::drag_snap::set_suppressed(false);
     let Some(Hit::Face { point: raw, .. }) = ray.iter().find(|x| matches!(x, Hit::Face { .. })) else { panic!("{ray:?}") };
     let raw = *raw;
     assert!(raw.dist(centre) > 0.1);
