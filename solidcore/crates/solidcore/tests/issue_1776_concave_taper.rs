@@ -296,7 +296,7 @@ fn a_tip_drafted_in_runs_back_along_its_seam() {
                         let (d, down) = (q.z * top / height, y + 7.5 - q.y);
                         (q.x - x - 5.0 + d).abs() < 1e-7
                             && down > -1e-7
-                            && (down.powi(2) - 10.0 * d).abs() < 1e-6
+                            && (down * down - 10.0 * d).abs() < 1e-6
                     };
                     edge.iter().all(on) && (edge[8].z - edge[0].z).abs() > 0.5 * height
                 });
