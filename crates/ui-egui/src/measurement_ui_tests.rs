@@ -1447,6 +1447,30 @@ fn press(h: &mut Harness, handle: &str) {
     h.frames(30);
 }
 
+/// Turn the wheel over the panel's list until `handle` is in the part that shows.
+#[track_caller]
+fn scroll_to(h: &mut Harness, handle: &str) {
+    let list = crate::scenario::rect_of("dialog:scroll:measured").unwrap();
+    h.step(&json!({"move": [list.center().x, list.center().y]})).unwrap();
+    let inside = list.shrink(24.0).y_range();
+    for _ in 0..40 {
+        let y = crate::scenario::handle_at(handle).unwrap_or_else(|| panic!("{handle} is in the list")).y;
+        if inside.contains(y) {
+            return;
+        }
+        let delta = egui::vec2(0.0, if y > inside.max { -1.0 } else { 1.0 });
+        h.frame_with(vec![egui::Event::MouseWheel {
+            source: egui::MouseWheelSource::Unknown,
+            unit: egui::MouseWheelUnit::Line,
+            delta,
+            phase: egui::TouchPhase::Move,
+            modifiers: Default::default(),
+        }]);
+        h.frames(15);
+    }
+    panic!("{handle} does not come into view");
+}
+
 /// The kept measurements as the design has them: each one's name and what it measures.
 fn kept_in_design(h: &Harness) -> Vec<(String, String)> {
     h.app.session.doc.measurements.iter().map(|m| (m.name.clone(), m.value.clone())).collect()
@@ -1481,7 +1505,9 @@ fn keep_saves_the_value_of_its_row_with_the_design() {
         ("max", "max_distance", "Farthest distance 1", &r["max"]),
     ];
     for (i, (row, value, name, number)) in rows.into_iter().enumerate() {
-        press(&mut h, &format!("measure:keep:{row}"));
+        let handle = format!("measure:keep:{row}");
+        scroll_to(&mut h, &handle);
+        press(&mut h, &handle);
         assert_eq!(kept_in_design(&h).last(), Some(&(name.to_owned(), value.to_owned())), "{row}: {:?}", h.app.status);
         assert_eq!(h.app.session.undo.len(), undo + i + 1, "one undo step each");
         let list = h.app.run("measurement.list", json!({})).unwrap();
@@ -1495,6 +1521,8 @@ fn keep_saves_the_value_of_its_row_with_the_design() {
         assert!(crate::scenario::handle_at(&format!("measure:keep:{row}")).is_none(), "{row}");
     }
     crate::kept_measurements::settle(&mut h);
+    let distance = h.app.session.doc.measurements.iter().find(|m| m.name == "Distance 1").unwrap().id;
+    scroll_to(&mut h, &format!("dialog:list:kept_{distance}"));
     assert_painted(&mut h, &["KEPT (7)", "Distance 1", "0.100 mm"], &["Updating"]);
     h.app.run("edit.undo", json!({})).unwrap();
     assert_eq!(h.app.session.doc.measurements.len(), 6);
@@ -1502,6 +1530,7 @@ fn keep_saves_the_value_of_its_row_with_the_design() {
     // An angle between flat faces, and an edge's length.
     pick_face(&mut h, "Plate", [50.0, 30.0, 10.0]);
     pick_face(&mut h, "Plate", [60.0, 20.0, 5.0]);
+    scroll_to(&mut h, "measure:keep:angle");
     press(&mut h, "measure:keep:angle");
     assert_eq!(kept_in_design(&h).last(), Some(&("Angle 1".to_owned(), "angle".to_owned())));
     let point = cad_values::Vec3::new(30.0, 0.0, 10.0);
@@ -1511,6 +1540,7 @@ fn keep_saves_the_value_of_its_row_with_the_design() {
         mesh.edges.iter().position(|e| e.windows(2).any(|w| point.dist_to_segment(w[0], w[1]) < 1e-6)).unwrap()
     };
     pick(&mut h, Sel::Edge { body: "Plate".into(), index, point });
+    scroll_to(&mut h, "measure:keep:measure_item_0_0");
     press(&mut h, "measure:keep:measure_item_0_0");
     assert_eq!(kept_in_design(&h).last(), Some(&("Length 1".to_owned(), "length".to_owned())));
     crate::kept_measurements::settle(&mut h);

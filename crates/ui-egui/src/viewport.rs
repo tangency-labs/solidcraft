@@ -390,6 +390,9 @@ pub struct ViewportState {
     /// The shown view's picture runs over this rectangle, larger than its own: the view is framed
     /// in its rectangle and fills the rest behind everything ([`crate::view_tiles`]). One frame only.
     pub(crate) bleed: Option<Rect>,
+    /// What the shown view may draw over its picture on: up to the other views, which lie over the
+    /// picture but were drawn before it (#41118). One frame only.
+    pub(crate) over_picture: Option<Rect>,
     /// The view being drawn is a card of a tiled window: what belongs to the whole window (the
     /// notices, the legends) is the focused view's to draw, once.
     pub(crate) card: bool,
@@ -8631,6 +8634,14 @@ impl<'a, T: PartialOrd + Copy> Near<'a, T> {
     }
 }
 
+/// How near a corner is to the pointer, for [`Near`]: its distance `on_screen` in steps, then its
+/// `depth` along the pointer's ray, then the distance itself. Seen along an edge, both its ends are
+/// drawn in one place, and the one nearer the eye is meant. Two such ends differ by rounding on the
+/// screen, so distances in the same sixteenth of a point count as equal.
+fn corner_nearness(on_screen: f32, depth: f64) -> (f32, f64, f32) {
+    ((on_screen * 16.0).floor() / 16.0, depth, on_screen)
+}
+
 fn interaction_state(app: &SolveApp) -> std::sync::Arc<solidcraft_engine::doc::ModelState> {
     if app.preview.active
         && !app.preview.rolled_back
@@ -9330,6 +9341,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     #[cfg(test)]
     EDGE_SEARCHES.with(|n| n.set(n.get() + 1));
     let mut bestv = Near::new(all);
+    let along_ray = |p: Vec3| solidcraft_kernel::affine::distance_along(o.into(), d.into(), p.into());
     let mut beste = Near::new(all);
     // Conservative 8.01 px margin on the BVH screen-box query avoids f32 projection rounding
     // misses on ancestor boxes; the exact 8.0 px check still runs per body below.
@@ -9383,8 +9395,9 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
                     let Some(v) = p.map(|p| at(*p)) else { continue };
                     if let Some(sp) = proj.to_screen(v) {
                         let dd = sp.distance(pos);
-                        if dd < 7.0 && visible(v, body_slack) && bestv.wants(dd) && !running_on.get_or_init(|| b.running_on()).at(ei, end) {
-                            bestv.offer(dd, Hit::Vertex { body: b.name.clone(), point: v });
+                        let key = corner_nearness(dd, along_ray(v));
+                        if dd < 7.0 && visible(v, body_slack) && bestv.wants(key) && !running_on.get_or_init(|| b.running_on()).at(ei, end) {
+                            bestv.offer(key, Hit::Vertex { body: b.name.clone(), point: v });
                         }
                     }
                 }
@@ -9416,8 +9429,9 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         for corner in corners {
             let Some(at) = proj.to_screen(corner) else { continue };
             let dd = cad_geom::dimension::screen_distance([at.x.into(), at.y.into()], [pos.x.into(), pos.y.into()]) as f32;
-            if dd < 7.0 && visible(corner, slack) && bestv.wants(dd) {
-                bestv.offer(dd, Hit::Vertex { body: body.clone(), point: corner });
+            let key = corner_nearness(dd, along_ray(corner));
+            if dd < 7.0 && visible(corner, slack) && bestv.wants(key) {
+                bestv.offer(key, Hit::Vertex { body: body.clone(), point: corner });
             }
         }
     }
@@ -9425,7 +9439,13 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     if options.cut_faces {
         for (dd, hit) in crate::cut_face::borders(app, proj, pos, edge_reach) {
             match hit {
-                Hit::CutVertex { point, .. } if dd < 7.0 && bestv.wants(dd) && visible(point, slack) => bestv.offer(dd, hit),
+                Hit::CutVertex { point, .. } if dd < 7.0 && visible(point, slack) => {
+                    // By `slack` the model's own corner in the same place comes first.
+                    let key = corner_nearness(dd, along_ray(point) + slack);
+                    if bestv.wants(key) {
+                        bestv.offer(key, hit);
+                    }
+                }
                 Hit::CutEdge { point, .. } if beste.wants((dd, false)) && visible(point, slack) => beste.offer((dd, false), hit),
                 _ => {}
             }
@@ -9437,8 +9457,10 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         && let Some(sp) = proj.to_screen(Vec3::ZERO)
     {
         let dd = sp.distance(pos);
-        if dd < 7.0 && bestv.wants(dd) {
-            bestv.offer(dd, Hit::Vertex { body: String::new(), point: Vec3::ZERO });
+        // By `slack` a body's own corner in the same place comes first.
+        let key = corner_nearness(dd, along_ray(Vec3::ZERO) + slack);
+        if dd < 7.0 && bestv.wants(key) {
+            bestv.offer(key, Hit::Vertex { body: String::new(), point: Vec3::ZERO });
         }
     }
     // Woken snap points (a hole's centre, a line's middle) come first: right under the
@@ -9462,7 +9484,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         .v
         .iter()
         .filter(|(_, h)| matches!(h, Hit::Vertex { body, .. } if !body.is_empty() && woken_body.is_some_and(|w| w != body)))
-        .map(|x| x.0)
+        .map(|x| x.0.2)
         .fold(f32::INFINITY, f32::min);
     let (woken, behind_points): (Vec<_>, Vec<_>) = crate::snap_wake::hits(app, proj, pos)
         .into_iter()
@@ -14429,6 +14451,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         app.viewport.invalidate_view_uploads();
         app.viewport.scene_target = scene_slot;
     }
+    crate::dim_view::read_model_view(ui.ctx().viewport_id(), app.viewport.tile);
     crate::joint_handles::sync(app);
     crate::selection_mode::prepare(app);
     // A weld stays selected only while nothing else is, however that came to be selected.
@@ -14937,6 +14960,11 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         crate::ui_kit::present::viewport_overlay::note(&painter, rect, &node);
     }
     app.viewport.backdrop = app.viewport.tile.map(|_| backdrop_from..ui.ctx().graphics_mut(|g| g.entry(layer).next_idx().0));
+    // The picture goes under the other views. What follows lies over them, so what this view draws on
+    // its model stops at them; only the window's own notes run across.
+    let window_painter = painter;
+    let own = app.viewport.over_picture.take().unwrap_or(paint);
+    let painter = window_painter.with_clip_rect(window_painter.clip_rect().intersect(own));
     // The notices and legends belong to the window, not to a view: a card leaves them to the focused one.
     let card = app.viewport.card;
     let notice = app.viewport.window.unwrap_or(rect);
@@ -14951,9 +14979,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         paint_thickness_balls(app, &painter, &proj, &t);
         legends.extend(crate::viewport_details::legacy_legends(app, ui, overlay_rect));
         if let Some(node) = crate::modules::viewport_overlay::placement_note(app) {
-            crate::ui_kit::present::viewport_overlay::note(&painter, overlay_rect, &node);
+            crate::ui_kit::present::viewport_overlay::note(&window_painter, overlay_rect, &node);
         }
-        crate::frame_rate::paint(app, ui, &painter, overlay_rect);
+        crate::frame_rate::paint(app, ui, &window_painter, overlay_rect);
     }
 
     // The model above is painted where the parts stand now, and the pointer may move a dragged part

@@ -89,7 +89,9 @@ fn note(ui: &mut egui::Ui, entry: &Readout) {
     let Some(text) = &entry.note else { return };
     let key = format!("{}_note", entry.key);
     let kind = if entry.flagged { ui_kit::Text::Report(&key, true) } else { ui_kit::Text::Note(&key) };
-    ui_kit::Table::row_note(ui, |ui| ui_kit::text(ui, text, kind));
+    ui_kit::Table::row_note(ui, |ui| {
+        ui_kit::text(ui, text, kind);
+    });
 }
 
 /// Rows of a name, its value and its buttons, each in line with the other rows' and with those of the
