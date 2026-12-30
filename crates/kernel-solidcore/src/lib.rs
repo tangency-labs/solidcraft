@@ -898,6 +898,7 @@ pub use surface_kind::face_surface;
 pub use surface_kind::face_surface_kind;
 pub use surface_kind::face_surface_kind_of_found;
 pub use surface_kind::faces_about_axis;
+pub use surface_kind::farthest_turn_about;
 pub use surface_kind::like_features;
 pub use surface_kind::meeting_levels;
 pub use surface_kind::meeting_levels_on_axis;

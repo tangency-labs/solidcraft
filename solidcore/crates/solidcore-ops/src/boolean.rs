@@ -20,8 +20,8 @@ use solidcore::boolean::apart::{same_volume, union_if_apart, Apart};
 use solidcore::boolean::api_brep::{self as sm, Boolean2dOutcome};
 use solidcore::boolean::merge::MergeOptions;
 use solidcore::boolean::operand_tolerances::{
-    matched_tolerances, matched_tolerances_or_without_planes, sized_tolerances, CoarserTolerance,
-    WithoutPlanes,
+    matched_tolerances, matched_tolerances_or_without_gap, sized_tolerances, CoarserTolerance,
+    WithoutGap,
 };
 use solidcore::error::boolean::BooleanFailure;
 use solidcore::error::topology::TopologyFailure;
@@ -538,7 +538,7 @@ fn boolean_as_one(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Result
             read_balls(&mut cb, balls)?;
         }
         sized_tolerances(k, &mut ca, &mut cb)?;
-        let mut without_planes = matched_tolerances_or_without_planes(k, &mut ca, &mut cb)?;
+        let mut without_gap = matched_tolerances_or_without_gap(k, &mut ca, &mut cb)?;
         let done = pair_past_leaning_walls(k, ca, cb, |k, ca, cb| {
             // (#39711) The operands for a second try, where the user combines a ball or a ring. Not
             // inside a later try of another kind, or the tries would multiply; nor where the call's
@@ -559,10 +559,11 @@ fn boolean_as_one(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Result
             } else {
                 (matched_pair(k, ca, cb, op, expect, contract), None)
             };
-            // (#37439) The planes' gap tightened both bodies and that boolean is refused, or its
-            // body is not sound: once more without it. Only a sound body with every piece is taken.
-            // Not inside a later try of another kind, or the tries would multiply.
-            if let Some(without) = without_planes.take() {
+            // (#37439, #7549) The gap of two planes or two rims tightened both bodies and that
+            // boolean is refused, or its body is not sound: once more without it. Only a sound body
+            // with every piece is taken. Not inside a later try of another kind, or the tries would
+            // multiply.
+            if let Some(without) = without_gap.take() {
                 if expect.solid() && !later_try() && refused_or_unsound(k, &mut done)? {
                     match without_the_gap(k, without, op, expect) {
                         Ok(Some(body)) => (done, again) = (Ok(body), None),
@@ -664,7 +665,7 @@ fn refused_or_unsound(k: &mut Kernel, done: &mut KernelResult<Done>) -> KernelRe
 }
 
 /// The boolean of [`boolean_with`] on its operands as they were before a gap between two planes
-/// tightened them, where that gives a body that is proved and passes the check
+/// or two rims tightened them, where that gives a body that is proved and passes the check
 /// [`refused_or_unsound`] makes of the first one, and that has every piece of the operands
 /// ([`has_every_piece`]); else `None`. The refusal before it says the bodies meet, and at the wider
 /// tolerance the boolean can miss a wedge that starts a hair inside the tool.
@@ -673,7 +674,7 @@ fn refused_or_unsound(k: &mut Kernel, done: &mut KernelResult<Done>) -> KernelRe
 /// The kernel's, from the matching, the boolean and the checks.
 fn without_the_gap(
     k: &mut Kernel,
-    operands: WithoutPlanes,
+    operands: WithoutGap,
     op: BooleanOp,
     expect: Expect,
 ) -> KernelResult<Option<Done>> {
