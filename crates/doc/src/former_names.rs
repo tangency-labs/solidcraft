@@ -875,7 +875,10 @@ fn under_point(states: &States<'_>, r: &Follow<'_>, places: &Places, along_piece
     if owners.iter().any(|b| b.body.is_mesh()) {
         return Now::Kept;
     }
-    let Some(on) = names_at(&owners, r, at, edge, piece_of_a_blend(r.name)).filter(|_| !states.spoilt(r)) else { return Now::Wait };
+    let Some(mut on) = names_at(&owners, r, at, edge, piece_of_a_blend(r.name)).filter(|_| !states.spoilt(r)) else { return Now::Wait };
+    if edge && on.len() > 1 {
+        without_seams(&mut on, r.name);
+    }
     let mut on = on.into_iter();
     let (Some(now), None) = (on.next(), on.next()) else { return Now::PickAgain };
     // An end of a coil is one face in both kernels, so its edges are whole in both.
@@ -952,6 +955,26 @@ fn sibling_at_point(states: &States<'_>, r: &Follow<'_>, now: &Now) -> Option<St
     (at_point != given && same()).then_some(at_point)
 }
 
+/// Leaves the edges `on` a point without the seams among them, where the edge `name` tells of lies
+/// between two faces: a closed edge's saved point is its start, and the seams of the round faces it
+/// lies between can end there (two crossing tori). A seam has one face on both its sides, so it is not
+/// that edge. Only where what is left is one edge between faces that the same features made;
+/// otherwise all stay, and the point tells nothing.
+fn without_seams(on: &mut BTreeSet<String>, name: &str) {
+    let makers = |name: &str| {
+        let mut makers: Vec<BTreeSet<u64>> = EdgeName::parse(name).ok()?.faces.iter().map(own_makers).collect();
+        makers.sort();
+        Some(makers)
+    };
+    let Some(wanted) = makers(name).filter(|faces| faces.len() == 2) else { return };
+    let mut between = on.iter().filter(|now| makers(now).is_none_or(|faces| faces.len() != 1));
+    if let (Some(only), None) = (between.next().cloned(), between.next())
+        && makers(&only).as_ref() == Some(&wanted)
+    {
+        *on = BTreeSet::from([only]);
+    }
+}
+
 /// Whether the edge or face called `now`, that the point of `r` is on, may be what the last of the
 /// features `wanted` made: no later one made it, and that one did, or it was not there before (a
 /// dome's faces are pieces of the wall it stands on here, and its own on solidcore). Or that one made
@@ -1001,12 +1024,13 @@ fn told_of(name: &str) -> Option<BTreeSet<u64>> {
 /// The features that made what `name` names: [`told_of`] without the faces around a piece, which only
 /// say which piece it is, as made by any feature since.
 fn makers_of(name: &str) -> Option<BTreeSet<u64>> {
-    let read = EdgeName::parse(name).ok()?;
-    let own = |f: &FaceName| {
-        let copies = f.suffixes.iter().filter(|s| matches!(s, Suffix::Copy { .. })).cloned().collect();
-        FaceName { base: f.base.clone(), suffixes: copies }.features()
-    };
-    Some(read.faces.iter().flat_map(own).map(|f| f.0).collect())
+    Some(EdgeName::parse(name).ok()?.faces.iter().flat_map(own_makers).collect())
+}
+
+/// The features that made the face `f`, without those of the faces around it that say which piece it is.
+fn own_makers(f: &FaceName) -> BTreeSet<u64> {
+    let copies = f.suffixes.iter().filter(|s| matches!(s, Suffix::Copy { .. })).cloned().collect();
+    FaceName { base: f.base.clone(), suffixes: copies }.features().into_iter().map(|f| f.0).collect()
 }
 
 /// A name no numbering has, looked for by its faces and its point, as a lookup finds a name whose

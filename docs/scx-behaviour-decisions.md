@@ -2017,6 +2017,12 @@ Each entry says:
 - **To come:** 1e-5 where the rails touch the sections that closely, 1e-4 where they don't.
 - **Decided:** the port coordinator, 2026-12-29.
 
+### 241. A closed edge is found where the seams of the faces beside it end
+- **The case:** where two tori cross, the saved point of the circle between them is its start. The seams of both tori can end there too, so three edges are at the point, and the pick of a round was lost.
+- **Now:** a seam has the same face on both its sides, so it is never the edge between two faces. The seams are left out where exactly one edge remains and the same two features made its faces. In every other case the point tells nothing, and the pick stays lost with its message.
+- **Decided:** the port coordinator, 2026-12-29.
+- **Tests:** doc `the_edge_where_two_tori_cross_is_found_where_their_seams_end`.
+
 ### 245. Delete Face never takes a chamfer, round or wall that keeps a closed rim (APP-172)
 - **SolidCraft's main:** where the picked faces alone can't go, Delete Face may take more faces along. One rule adds each face that borders the pick and meets at most one other face. It was made for the last side of a wall whose top, ends and other side are picked (#23699). For a chamfered hole main seldom gets there, as it carries the chamfer's cone on to its point.
 - **Before (the port, up to scx 0.4.0):** scx didn't carry that cone on to its point, so this rule took the chamfer, the countersink or the hole's rounded mouth along and filled the whole hole, unasked. The same with a pin: with only its top picked, the whole pin went.

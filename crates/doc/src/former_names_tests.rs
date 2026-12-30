@@ -2163,3 +2163,35 @@ fn a_round_saved_under_another_walls_number_is_on_the_edge_it_was_picked_on() {
         }
     }
 }
+
+/// Two tori about one axis: a ring of radius 5 at 20 from it, and one of radius 4 at 14 from it and
+/// 3 higher. They cross in two circles, whose radii and heights are where the two sections meet. A
+/// circle's saved point is its start, where the seams of both tori end too, so three edges are
+/// there; only the circle lies between the two. An edge between the two bands solidcore made of one
+/// torus is none of them, and asks.
+#[test]
+fn the_edge_where_two_tori_cross_is_found_where_their_seams_end() {
+    let torus = |z: f64, major: &str, minor: &str, operation: &str| json!({"type": "torus", "center": [0.0, 0.0, z], "major": major, "minor": minor, "operation": operation});
+    let tori = || vec![torus(0.0, "20", "5", "new_body"), torus(3.0, "14", "4", "join")];
+    // The sections are circles about (20, 0) and (14, 3) in the plane of the axis.
+    let apart = 45.0_f64.sqrt();
+    let along = (25.0 - 16.0 + 45.0) / (2.0 * apart);
+    let across = (25.0 - along * along).sqrt();
+    let (to, side) = ([-6.0 / apart, 3.0 / apart], [3.0 / apart, 6.0 / apart]);
+    for turn in [-1.0, 1.0] {
+        let [r, z] = [0, 1].map(|i| [20.0, 0.0][i] + to[i] * along + side[i] * across * turn);
+        let named = |name: &str| {
+            let mut doc = design(tori());
+            round(&mut doc, name, [r, 0.0, z]);
+            let opened = open(&saved(&doc, By::Release));
+            (last_name(&opened), opened)
+        };
+        let (name, opened) = named("F1:face:0|F2:face:1");
+        assert!(opened.load_warnings.is_empty(), "{:?}", opened.load_warnings);
+        assert!(name.starts_with("F1:face:0|F2:side"), "{name}");
+        assert!((height(&design(tori()), &name, Vec3::new(r, 0.0, z)) - z).abs() < 1e-9, "the circle at that height");
+        let (band, _) = named("F2:face:1|F2:face:2");
+        assert!(band.starts_with(LEGACY_MARK), "no edge here is between two faces of one torus: {band}");
+    }
+}
+
