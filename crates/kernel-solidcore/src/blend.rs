@@ -956,7 +956,7 @@ fn straight_over_mouths_of(
         let on_carried = |carried: &Body| straight_over_mouths_of(carried, blend(carried)?, picks, (contact, beside), blend, left);
         let traced = |carried: &Traced| carried.blended(&[*pick], &[e], on_carried);
         for c in &found {
-            if let Some(b) = carried_on_found(body, (&[*c], &rec, e), (contact.reach(), PastTurn::SameSection, beside), traced)?
+            if let Some(b) = carried_on_found(body, (&[*c], &rec, e), (contact.reach(), PastTurn::SameSection, beside, false), traced)?
                 && mouths_run_on(body, *pick, contact, &b)?.is_none()
             {
                 return Ok(Some(b));
@@ -995,7 +995,7 @@ fn mouths_run_on(body: &Body, pick: Vec3, contact: Reaches, made: &Body) -> Resu
         return Ok(None);
     }
     let rec = Faces::of(body)?;
-    let steps = CarryOn { body, faces: Some((&rec, e)), beside: None };
+    let steps = CarryOn { body, faces: Some((&rec, e)), beside: None, rolls: false };
     let mut whole = Vec::new();
     for c in found {
         if !solidcore_ops::CarryOnOps::raised(&steps, &c)?.short {
@@ -1036,7 +1036,7 @@ fn carried_on_round(
     if rolls {
         let lost = std::cell::Cell::new(None);
         let bosses = (beside != Beside::Unread).then_some(BossesBeside { edge: e, reach, lost: &lost });
-        let steps = CarryOn { body, faces: Some((&rec, e)), beside: bosses };
+        let steps = CarryOn { body, faces: Some((&rec, e)), beside: bosses, rolls: true };
         match solidcore_ops::blend_over_holes(&steps, &Traced::asked(body), &keep_found, body.size(), &blend) {
             Ok(solidcore_ops::OverHoles::Built(c)) => {
                 return Ok(Some(carried_over_body(c, body, e)));
@@ -1046,29 +1046,22 @@ fn carried_on_round(
             Err(f) => return Err(carried_on_failure(failed_step(f))),
         }
         // Try faces that hold the round without cutting it off square into a flat ledge first (so
-        // carrying a split floor lets the round roll over a low wall). When a face ends wholly
-        // past the ledge level along straight sharp falling edge(s) spanning the picked edge's
-        // band (such as a slot beside a rib or a flat low wall's top), skip carrying that face so
-        // carry-on never bridges the slot and clips a vertical ridge over it (#41569); keep
-        // non-straight `wholly_past_ledge` faces (e.g. a wall with a curved/notched top, #39163)
-        // as the fallback.
+        // carrying a split floor lets the round roll over a low wall), and fall back to
+        // `wholly_past_ledge` faces (e.g. a low rib on a split floor where the rolled round stops
+        // before the slot, or a curved/notched top #39163); `carry_on` rejects any straight-ledge
+        // face whose outline actually clips the built round (#41569).
         let (mut no_ledge, mut past_ledge) = (Vec::with_capacity(keep_found.len()), Vec::new());
         for c in keep_found {
-            if c.other.is_some() && c.turn.is_none() && c.other_turns.is_none() {
-                let r = solidcore_ops::CarryOnOps::raised(&steps, &c)?;
-                if r.wholly_past_ledge {
-                    if !r.straight_ledge_edge {
-                        past_ledge.push(c);
-                    }
-                    continue;
-                }
+            if c.other.is_some() && c.turn.is_none() && c.other_turns.is_none() && solidcore_ops::CarryOnOps::raised(&steps, &c)?.wholly_past_ledge {
+                past_ledge.push(c);
+                continue;
             }
             no_ledge.push(c);
         }
         no_ledge.extend(past_ledge);
         keep_found = no_ledge;
     }
-    carried_on_found(body, (&keep_found, &rec, e), (reach, past_turn, beside), blend)
+    carried_on_found(body, (&keep_found, &rec, e), (reach, past_turn, beside, rolls), blend)
 }
 
 thread_local! {
@@ -1163,13 +1156,13 @@ fn builds_without<T>(body: &Body, holes: &[solidcore_ops::OpenHole], blend: impl
 fn carried_on_found(
     body: &Body,
     (found, rec, e): (&[solidcore_ops::CarriedFace], &Faces, usize),
-    (reach, past_turn, beside): (f64, PastTurn, Beside),
+    (reach, past_turn, beside, rolls): (f64, PastTurn, Beside, bool),
     blend: impl Fn(&Traced) -> Result<Traced>,
 ) -> Result<Option<Body>> {
     let asked = Traced::asked(body);
     let lost = std::cell::Cell::new(None);
     let bosses = (beside != Beside::Unread).then_some(BossesBeside { edge: e, reach, lost: &lost });
-    let steps = CarryOn { body, faces: Some((rec, e)), beside: bosses };
+    let steps = CarryOn { body, faces: Some((rec, e)), beside: bosses, rolls };
     let refused = std::cell::RefCell::new(None);
     let keeping = std::cell::Cell::new(beside == Beside::Unread);
     // whether a face was passed over because the round on it would remove a boss or a hole
@@ -1254,7 +1247,7 @@ fn carried_on_loop(body: &Body, picks: &[Vec3], reach: f64, blend: impl Fn(&Body
     let (ops, order) = &*form;
     let Ok(Some(plan)) = solidcore_ops::carried_loop_ordered(ops, order, &picked, reach) else { return Ok(None) };
     let rec = Faces::of(body)?;
-    let steps = CarryOn { body, faces: Some((&rec, first)), beside: None };
+    let steps = CarryOn { body, faces: Some((&rec, first)), beside: None, rolls: false };
     let blend = |carried: &Traced| carried.blended(picks, &at, &blend);
     match solidcore_ops::carry_on_loop(&steps, &Traced::asked(body), &plan, body.size(), blend) {
         Ok(Some(b)) => Ok(Some(over_body_alone(b.body, b.from, body, &picked))),
@@ -1331,6 +1324,7 @@ struct CarryOn<'a> {
     body: &'a Body,
     faces: Option<(&'a Faces, usize)>,
     beside: Option<BossesBeside<'a>>,
+    rolls: bool,
 }
 
 /// The picked edge, how far its round reaches, and the first hole or boss the result lost.
@@ -1405,7 +1399,12 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
             None => Ok(solidcore_ops::Raised::default()),
         };
         match raised {
-            Ok(raised) => Ok(raised),
+            Ok(mut raised) => {
+                if !self.rolls {
+                    raised.straight_ledge_edge = false;
+                }
+                Ok(raised)
+            }
             Err(solidcore_ops::Error::Cancelled) => Err(crate::watch::cancelled_error("blend")),
             Err(e @ (solidcore_ops::Error::Reentered | solidcore_ops::Error::OutOfFuel { .. })) => {
                 Err(crate::body::ops_failure("taking the flat face's sheet", e))
@@ -1571,7 +1570,7 @@ fn filled_past_rim_steps(body: &Body, picks: &[Vec3], reach: f64, blend: impl Fn
     let (ops, order) = &*form;
     let plan = solidcore_ops::fill_past_rim_ordered(ops, order, &picked, reach);
     let Ok(Some(plan)) = plan else { return Ok(None) };
-    let steps = CarryOn { body, faces: None, beside: None };
+    let steps = CarryOn { body, faces: None, beside: None, rolls: false };
     let blend = |carried: &Traced| carried.blended(picks, &picked, &blend);
     solidcore_ops::fill_past_rim(&steps, &Traced::asked(body), &plan, blend)
         .map(|joined| joined.map(|b| over_body_alone(b.body, b.from, body, &picked)))
@@ -5388,6 +5387,76 @@ mod tests {
             let (_, _, area) = boss_chamfer_section(d);
             assert!(v > last && (24.0 * area - (v - before)).abs() < 0.01, "{d}: {v}");
             last = v;
+        }
+    }
+
+    /// tangency-labs/solidcraft#42206: a block 12 high whose upright edge at `e` lies in an inside
+    /// corner of 138.53° between a wall 20.224 long, from `w`, and a side 1.5 long, to `c`, where
+    /// the next side, to the origin, turns from it by 5° towards the material. A chamfer wider
+    /// than the side is the flat through its points along the wall and along the side carried on
+    /// past `c`, run on until it meets the next side, which bends into the material. It adds the
+    /// quadrilateral of `e`, its point on the wall, the flat's point on the next side and `c`, over
+    /// the height: 16.0639 at 2 (0.74.0, rolled over the crease as a round is, added 12.1153) and
+    /// 25.5159 at 2.5. The kernel builds it so, and SolidCraft's chamfer is the kernel's. The same
+    /// by two distances and by a distance and an angle from the wall, which `flip` makes the first
+    /// face.
+    #[test]
+    fn an_inside_corner_chamfer_wider_than_a_short_side_runs_on_to_the_next_side() {
+        let (w, e, c) =
+            ((-21.954130908190976, 5.139016158339634), (-1.9541309081909755, 2.1390161583396337), (-0.9899494936611664, 0.9899494936611666));
+        let outline = [(0.0, 0.0), (20.0, 0.0), (20.0, 30.0), (w.0, 30.0), w, e, c];
+        let segs = (0..outline.len())
+            .map(|i| {
+                let (a, b) = (outline[i], outline[(i + 1) % outline.len()]);
+                Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) }
+            })
+            .collect();
+        let body = crate::build::extrude(&Plane::XY, &[Region2 { outer: Loop2 { segs }, holes: vec![] }], 0.0, 12.0).unwrap().pop().unwrap();
+        let before = crate::measure(&body).unwrap().volume;
+        let pick = Vec3::new(e.0, e.1, 6.0);
+        let unit = |to: (f64, f64)| {
+            let (x, y) = (to.0 - e.0, to.1 - e.1);
+            let l = (x * x + y * y).sqrt();
+            (x / l, y / l)
+        };
+        let (wall, side) = (unit(w), unit(c));
+        // `a` along the wall and `b` along the side carried on: the flat p + t (q - p) meets the
+        // next side, the line from `c` to the origin (the points `c` times 1 - u), at `t`
+        let added = |a: f64, b: f64| {
+            let p = (e.0 + wall.0 * a, e.1 + wall.1 * a);
+            let q = (e.0 + side.0 * b, e.1 + side.1 * b);
+            let (dx, dy) = (q.0 - p.0, q.1 - p.1);
+            let den = dx * -c.1 + dy * c.0;
+            let t = ((c.0 - p.0) * -c.1 + (c.1 - p.1) * c.0) / den;
+            let m = (p.0 + dx * t, p.1 + dy * t);
+            let quad = [e, p, m, c];
+            let twice: f64 = (0..4)
+                .map(|i| {
+                    let (u, v) = (quad[i], quad[(i + 1) % 4]);
+                    u.0 * v.1 - v.0 * u.1
+                })
+                .sum();
+            6.0 * twice.abs()
+        };
+        assert!((added(2.0, 2.0) - 16.063_905_45).abs() < 1e-6, "{}", added(2.0, 2.0));
+        assert!((added(2.5, 2.5) - 25.515_880_92).abs() < 1e-6, "{}", added(2.5, 2.5));
+        for d in [2.0, 2.5] {
+            let plain = chamfer(&body, &[pick], d).unwrap_or_else(|err| panic!("{d}: SMLib: {err}"));
+            let out = chamfer_carrying_face(&body, &[pick], d).unwrap_or_else(|err| panic!("{d}: {err}"));
+            assert_eq!(crate::encode_native_body(&out).unwrap(), crate::encode_native_body(&plain).unwrap(), "{d}");
+            let got = crate::measure(&out).unwrap().volume - before;
+            assert!((got - added(d, d)).abs() < 1e-6, "{d}: {got} against {}", added(d, d));
+        }
+        // with `flip` the first face is the wall: its normal is square to the wall's direction
+        let first = first_face_normal(&body, pick, true).expect("the first face");
+        assert!((first.x * wall.0 + first.y * wall.1).abs() < 1e-9 && first.z.abs() < 1e-9, "{first:?}");
+        let twenty = 20_f64.to_radians();
+        let corner = (wall.0 * side.0 + wall.1 * side.1).det_acos();
+        // by the triangle's sines, the angle's point on the side is 2 sin 20 / sin(138.53 + 20) along
+        for (second, b) in [(ChamferSide::Distance(2.5), 2.5), (ChamferSide::Angle(twenty), 2.0 * twenty.det_sin() / (corner + twenty).det_sin())] {
+            let out = chamfer_sides_carrying_face(&body, &[pick], 2.0, second, true).unwrap_or_else(|err| panic!("{second:?}: {err}"));
+            let got = crate::measure(&out).unwrap().volume - before;
+            assert!((got - added(2.0, b)).abs() < 1e-6, "{second:?}: {got} against {}", added(2.0, b));
         }
     }
 

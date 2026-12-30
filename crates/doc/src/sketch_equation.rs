@@ -531,6 +531,24 @@ pub fn sample(vals: &BTreeMap<String, Value>, eq: &EquationCurve, count: usize, 
     Ok(EquationFit { points, closed, deviation })
 }
 
+/// Whether `eq` was another curve while its plain numbers were in `units`, not in the unit the design has now: its
+/// points are compared, so one made of lengths with a unit is not. One marked with a unit of its own never is.
+pub fn differs_in(vals: &BTreeMap<String, Value>, eq: &EquationCurve, units: &str) -> bool {
+    let points = |eq: &EquationCurve| -> Option<Vec<Vec3>> {
+        let d = curve_defaults(vals, eq);
+        let span = range(vals, eq, d).ok()?;
+        if eq.is_3d() {
+            return samples3(vals, eq, span, FIRST_COUNT, d).ok();
+        }
+        Some(samples(vals, eq, span, FIRST_COUNT, d).ok()?.into_iter().map(|p| Vec3::new(p.x, p.y, 0.0)).collect())
+    };
+    let was = EquationCurve { units: eq.units.clone().or_else(|| Some(units.to_string())), ..eq.clone() };
+    match (points(&was), points(eq)) {
+        (Some(was), Some(now)) => was.iter().zip(&now).any(|(a, b)| a.dist(*b) > 1e-9 * extent3(&was).max(1.0)),
+        (was, now) => was.is_some() != now.is_some(),
+    }
+}
+
 /// [`stray`] of a plane curve's spline.
 fn stray_from(vals: &BTreeMap<String, Value>, eq: &EquationCurve, fit: &EquationFit) -> Result<f64> {
     let d = curve_defaults(vals, eq);

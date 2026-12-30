@@ -40,6 +40,34 @@ pub fn parse(text: &str) -> Result<Exchange, String> {
     solidcore_step::p21::parse_with_max_bytes(text, watch, max_bytes()).map_err(String::from)
 }
 
+/// Check AP242 uncertainty names on the final export, under the same memory,
+/// size and cancellation limits as an import. No topology needs rebuilding.
+///
+/// # Errors
+/// The exchange cannot be checked, declares another edition or fails WR1.
+pub fn check_uncertainty(text: &str, expected: crate::Ap242Edition) -> crate::Result<()> {
+    use crate::KernelError;
+    use solidcore_record::step::{protocol, uncertainty};
+
+    let watch = crate::watch::current().map(Watched);
+    let watch = watch.as_ref().map(|w| w as &dyn solidcore_step::p21::Progress);
+    let ex = solidcore_step::p21::parse_with_budget(text, watch, max_bytes(), memory_to_spare())
+        .map_err(|e| KernelError::Failed(format!("STEP uncertainty check: {}", String::from(e))))?;
+    let actual = protocol::declared(&ex.schemas).protocol;
+    if actual != protocol::Protocol::Ap242(Some(expected)) {
+        return Err(KernelError::Failed(format!("STEP uncertainty check expected AP242 edition {}, found {actual}", expected.number())));
+    }
+    let notes = uncertainty::check(&ex);
+    if !notes.is_empty() {
+        return Err(KernelError::Failed(notes.into_iter().map(|note| note.detail).collect::<Vec<_>>().join("\n")));
+    }
+    // The last reading callback can cancel after the parser's last poll.
+    if watch.is_some_and(|w| w.cancelled()) {
+        return Err(crate::watch::cancelled_error("STEP uncertainty check"));
+    }
+    Ok(())
+}
+
 /// Whether reading a STEP text of `len` bytes fits in [`memory_to_spare`]: the memory it would
 /// need and what there is when it doesn't (#15588).
 pub fn check_memory(len: usize) -> Result<(), solidcore_step::p21::Error> {

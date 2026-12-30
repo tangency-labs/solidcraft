@@ -267,13 +267,58 @@ pub fn keep_room(fill_min: [f64; 3], fill_max: [f64; 3], size: f64) -> KeepRoom 
     }
 }
 
-/// Whether `joined_vol - before_vol` (what was kept inside the carried face's outline) is
+/// Whether `kept_vol` (the volume of the material kept inside the carried face's outline) is
 /// noticeably smaller than `fill_vol` (the full material added on the carried-on body), showing
 /// that clipping to the carried face's outline chopped off part of the blend.
 #[must_use]
-pub fn fill_clipped(fill_vol: f64, before_vol: f64, joined_vol: f64) -> bool {
-    let kept = joined_vol - before_vol;
-    !(fill_vol.is_finite() && kept.is_finite()) || fill_vol - kept > 1e-6 * fill_vol
+pub fn fill_clipped_kept(fill_vol: f64, kept_vol: f64) -> bool {
+    !(fill_vol.is_finite() && kept_vol.is_finite()) || fill_vol - kept_vol > 1e-6 * fill_vol
+}
+
+/// Conservative 2D bounding box `[min, max]` of a circular arc centered at `center` with radius
+/// `radius`.
+#[must_use]
+pub fn arc_bounds_2d(center: [f64; 2], radius: f64) -> ([f64; 2], [f64; 2]) {
+    let r = radius.abs();
+    (
+        [center[0] - r, center[1] - r],
+        [center[0] + r, center[1] + r],
+    )
+}
+
+/// Whether a 2D region with bounding box `[reg_min, reg_max]` in the carried face's `(along,
+/// across)` frame overlaps the projection of 3D box `[fill_min, fill_max]` into that frame.
+#[must_use]
+pub fn bounds_overlap_2d_frame(
+    origin: Point3,
+    along: Vec3,
+    across: Vec3,
+    fill_min: [f64; 3],
+    fill_max: [f64; 3],
+    reg_min: [f64; 2],
+    reg_max: [f64; 2],
+) -> bool {
+    let (mut u_min, mut u_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut v_min, mut v_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    for xi in 0..2 {
+        for yi in 0..2 {
+            for zi in 0..2 {
+                let p = Point3::new(
+                    if xi == 0 { fill_min[0] } else { fill_max[0] },
+                    if yi == 0 { fill_min[1] } else { fill_max[1] },
+                    if zi == 0 { fill_min[2] } else { fill_max[2] },
+                );
+                let rel = p - origin;
+                let u = rel.dot(along);
+                let v = rel.dot(across);
+                u_min = u_min.min(u);
+                u_max = u_max.max(u);
+                v_min = v_min.min(v);
+                v_max = v_max.max(v);
+            }
+        }
+    }
+    !(reg_max[0] < u_min || reg_min[0] > u_max || reg_max[1] < v_min || reg_min[1] > v_max)
 }
 
 /// The space behind the other face of a carried-on edge ([`behind_other`]): `outline` in the
@@ -877,9 +922,10 @@ pub struct Raised {
     /// boundary (not merely clipped at a rounded end): a low wall whose far edge runs short of the
     /// round along its whole length.
     pub wholly_past_ledge: bool,
-    /// When [`Self::wholly_past_ledge`] holds, whether the outer boundary stops along straight,
-    /// sharp, falling (convex) edge(s) inside the ledge level spanning the picked edge's band
-    /// (such as a slot's near rim or a flat low wall's top, unlike a curved or notched top).
+    /// Whether the outer boundary has straight, sharp, falling (convex) edge(s) strictly inside
+    /// the [`LEDGE`] level spanning the picked edge's band (such as a slot's near rim or a flat
+    /// low wall's top, including slots whose far side still lies inside the plate beyond the round,
+    /// unlike a curved or notched top).
     pub straight_ledge_edge: bool,
 }
 
@@ -1332,7 +1378,7 @@ fn outer_short_and_ledge(
     let ledge = level > 0.0 && ends_short(c, &outline, level);
     let wholly_past_ledge = level > 0.0 && wholly_short(c, &outline, level);
     let straight_ledge_edge =
-        wholly_past_ledge && straight_far_edge_covers_band(k, b, c, rim, picked, level)?;
+        level > 0.0 && straight_far_edge_covers_band(k, b, c, rim, picked, level)?;
     Ok((short, ledge, wholly_past_ledge, straight_ledge_edge))
 }
 

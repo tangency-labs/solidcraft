@@ -8064,7 +8064,7 @@ fn capture_position_walk_and_parameter_references_cover_moves_and_joints() {
     }
     doc.params.push(Param { name: "model_keep".into(), expr: "1 mm".into(), unit: "mm".into(), comment: String::new(), model: true });
 
-    let origin = crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None });
+    let origin = crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None });
     doc.assembly.joints.push(crate::joints::Joint {
         id: 77,
         name: "Rev1".into(),
@@ -8447,7 +8447,7 @@ fn capture_position_world_space_nested_path_rotation_and_adjust_base() {
     let ob = rot_doc.occurrences.iter().find(|o| o.component == cb).unwrap().id;
     rot_doc.occurrences.iter_mut().find(|o| o.id == ob).unwrap().base_transform = Some(IDENTITY);
     rot_doc.add_user_param("j_theta", "30 deg", Some("deg"), None).unwrap();
-    let origin = crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None });
+    let origin = crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None });
     rot_doc.assembly.joints.push(crate::joints::Joint {
         id: 11,
         name: "Rev".into(),
@@ -8779,7 +8779,7 @@ fn capture_position_is_current_saved_adopt_and_adopt_solved_sketches() {
     doc.add_user_param("dx", "25 mm", Some("mm"), None).unwrap();
     doc.add_user_param("j_ang", "30 deg", Some("deg"), None).unwrap();
 
-    let origin = crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None });
+    let origin = crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None });
     doc.assembly.joints.push(crate::joints::Joint {
         id: 1,
         name: "Rev".into(),
@@ -9401,19 +9401,19 @@ fn capture_position_20644_isolation_for_to_object_mirror_pattern_plane_and_joint
     doc.feature_mut(box_j).unwrap().component = comp_j;
     doc.feature_mut(box_j).unwrap().body_names = vec!["BodyJ".into()];
 
-    let j_origin = crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None });
+    let j_origin = crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None });
     doc.assembly.joints.push(crate::joints::Joint {
         id: 88,
         name: "SlideJ".into(),
         kind: crate::joints::JointKind::Slider,
         a: crate::joints::JointOrigin {
             occurrence: occ_a,
-            snap: crate::joints::Snap::Point { point: Vec3::new(0.0, 40.0, 0.0), z: None, x: None },
+            snap: crate::joints::Snap::Point { point: Vec3::new(0.0, 40.0, 0.0), z: None, x: None, slot_faces: None },
             ..j_origin.clone()
         },
         b: crate::joints::JointOrigin {
             occurrence: occ_j,
-            snap: crate::joints::Snap::Point { point: Vec3::new(0.0, 40.0, 0.0), z: None, x: None },
+            snap: crate::joints::Snap::Point { point: Vec3::new(0.0, 40.0, 0.0), z: None, x: None, slot_faces: None },
             ..j_origin
         },
         values: vec![20.0],
@@ -9503,8 +9503,8 @@ fn capture_position_hostile_format_decode_bounds_rejected() {
         id: 1,
         name: "J1".into(),
         kind: crate::joints::JointKind::Slider,
-        a: crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None }),
-        b: crate::joints::JointOrigin::new(occ, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None }),
+        a: crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None }),
+        b: crate::joints::JointOrigin::new(occ, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None }),
         values: vec![0.0],
         limits: vec![None],
         dynamics: Vec::new(),
@@ -11202,6 +11202,51 @@ pub(crate) mod copy_lineage {
             let (before, after) = paint(&doc, &bodies);
             let after = after.compared + after.indexed;
             println!("| {name}, painted | {before} | {after} | {:.0}x |", before as f64 / after.max(1) as f64);
+        }
+    }
+}
+
+/// #42154: a Both shell opens the face that was picked, wherever on it the pick lies, on a drawn
+/// block and on an imported one. The inside half's face ends half a wall short of the body's
+/// edges, so a pick nearer an edge found no face there, or the wall beside it, which was then left
+/// out without a message.
+#[test]
+fn a_both_shell_opens_the_face_picked_near_its_edge() {
+    let block = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(112.0, 85.6, 34.0)).unwrap();
+    let step = solidcraft_kernel::step_export(&[&block], "block").unwrap();
+    let drawn = FeatureKind::Box {
+        corner: crate::point_expr(Vec3::ZERO),
+        length: "112 mm".into(),
+        width: "85.6 mm".into(),
+        height: "34 mm".into(),
+        operation: Operation::NewBody,
+        centred: false,
+        turn: None,
+    };
+    let imported =
+        FeatureKind::Import { file: "p.step".into(), step: step.into(), components: Vec::new(), skip: Vec::new(), records: None, body_index: None };
+    // the block 2 mm larger but at its open front, less its space 2 mm inside the other faces
+    let want = 116.0 * 87.6 * 38.0 - 108.0 * 83.6 * 30.0;
+    for kind in [drawn, imported] {
+        for pick in
+            [[43.07, 0.0, 0.01], [43.07, 0.0, 1.6], [43.07, 0.0, 1.9], [43.07, 0.0, 32.1], [1.9, 0.0, 17.0], [111.9, 0.0, 33.9], [56.0, 0.0, 17.0]]
+        {
+            let mut doc = Document::new("both");
+            let part = doc.add_feature(kind.clone(), Some("P")).unwrap();
+            doc.feature_mut(part).unwrap().body_names = vec!["P".into()];
+            let shell = FeatureKind::Shell {
+                faces: vec![crate::FacePick(Vec3::from(pick))],
+                thickness: "4 mm".into(),
+                body: Some("P".into()),
+                direction: "both".into(),
+                tangent_chain: false,
+            };
+            doc.add_feature(shell, Some("Walls")).unwrap();
+            let mut m = Model::new();
+            m.evaluate(&doc);
+            no_errors(&m);
+            let volume = solidcraft_kernel::measure(&m.state().bodies[0].body).unwrap().volume;
+            assert!((volume - want).abs() < want * 1e-9, "picked at {pick:?}: {volume}, want {want}");
         }
     }
 }

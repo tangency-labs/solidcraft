@@ -2281,4 +2281,78 @@ fn a_foot_round_beside_a_slot_with_split_wall_stops_at_the_slot_or_refuses() {
             }
         }
     }
+
+    // #41569 review case 1 (256 low-rib split-floor cases): rib 1 mm high, 4 mm long, slot 3 mm
+    // away, floor split at 0.5 mm, round of 4 mm. The round rolls onto the rib's top and ends on
+    // the floor at sqrt(4^2 - 3^2) = 2.646 mm < 3 mm, never reaching the slot (by hand 3.330 mm³).
+    {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "A"}));
+        run(&mut s, "sketch.line", json!({"points": [[-20, 0], [20, 0], [20, 10], [-20, 10]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "A", "distance": 12, "operation": "new", "body_name": "P"}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 3, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "S0"}));
+        run(&mut s, "sketch.line", json!({"points": [[3, -1], [6, -1], [6, 6.2], [3, 6.2]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S0", "distance": 8, "operation": "cut", "targets": ["P"]}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 3, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "S1"}));
+        run(&mut s, "sketch.line", json!({"points": [[-10, -1], [-7, -1], [-7, 6.2], [-10, 6.2]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S1", "distance": 8, "operation": "cut", "targets": ["P"]}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 1, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "R"}));
+        run(&mut s, "sketch.line", json!({"points": [[-4, 2], [0, 2], [0, 6], [-4, 6]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "R", "distance": 1.5, "operation": "join", "targets": ["P"]}));
+        run(&mut s, "solid.split_face", json!({"faces": [[0.25, 0, 4.0]], "body": "P", "plane": {"origin": [0.5, 0, 0], "normal": [1, 0, 0]}}));
+        let before = volume(&mut s);
+        run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 4.0]], "radius": 4}));
+        let added = volume(&mut s) - before;
+        let (h, r_low) = (1.0_f64, 4.0_f64);
+        let p = r_low - h;
+        let u = (r_low * r_low - p * p).sqrt();
+        let d = 0.5 * (r_low * r_low * (PI / 2.0 - (p / r_low).det_asin()) - p * u);
+        let want_low = 4.0 * (h * u - d);
+        assert!((added - want_low).abs() < 1e-3, "low rib split floor: added={added:.4} want={want_low:.4}");
+    }
+
+    // #41569 review case 2: rib 11 mm high and 5 mm long, wall split at 1 mm, slot 12 mm away,
+    // round of 16 mm (reaches both the rib's top and the slot at once; by hand 207.479 mm³).
+    // Must either build exact or refuse cleanly (never the 222.294 mm³ ridge).
+    {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "A"}));
+        run(&mut s, "sketch.line", json!({"points": [[-20, 0], [20, 0], [20, 11], [-20, 11]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "A", "distance": 12, "operation": "new", "body_name": "P"}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 3, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "S0"}));
+        run(&mut s, "sketch.line", json!({"points": [[12, -1], [15, -1], [15, 8], [12, 8]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S0", "distance": 8, "operation": "cut", "targets": ["P"]}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 3, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "S1"}));
+        run(&mut s, "sketch.line", json!({"points": [[-19, -1], [-16, -1], [-16, 8], [-19, 8]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S1", "distance": 8, "operation": "cut", "targets": ["P"]}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 11, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "R"}));
+        run(&mut s, "sketch.line", json!({"points": [[-4, 2], [0, 2], [0, 7], [-4, 7]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "R", "distance": 11.5, "operation": "join", "targets": ["P"]}));
+        run(&mut s, "solid.split_face", json!({"faces": [[0, 0.5, 4.5]], "body": "P", "plane": {"origin": [0, 1, 0], "normal": [0, 1, 0]}}));
+        let before = volume(&mut s);
+        // Closed-form area of a ball of radius 16 resting on both (0, 11) and (12, 0):
+        // chord = sqrt(11^2 + 12^2) = sqrt(265), half-angle = asin(sqrt(265) / 32),
+        // area = 0.5 * 11 * 12 - (16^2 * half_angle - 0.5 * sqrt(265) * sqrt(16^2 - 265/4)) = 41.4958 mm^2 -> * 5 = 207.479 mm^3.
+        let chord = (11.0_f64 * 11.0 + 12.0 * 12.0).sqrt();
+        let half_angle = (chord / 32.0).det_asin();
+        let seg = 256.0 * half_angle - 0.5 * chord * (256.0 - 0.25 * chord * chord).sqrt();
+        let want_both = 5.0 * (0.5 * 11.0 * 12.0 - seg);
+        match s.execute("solid.fillet", &json!({"edges": [[0, 0, 4.5]], "radius": 16})) {
+            Ok(_) => {
+                let added = volume(&mut s) - before;
+                assert!((added - want_both).abs() < 1e-2, "rib11 split1 slot12 r16: added={added:.4} want={want_both:.4}");
+            }
+            Err(_) => {
+                assert!((volume(&mut s) - before).abs() < 1e-9, "rib11 split1 slot12 r16: body changed on refusal");
+            }
+        }
+    }
 }
