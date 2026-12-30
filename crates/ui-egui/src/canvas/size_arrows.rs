@@ -267,6 +267,7 @@ fn pull(
     let half_height = app.cam.half_height();
     let rests = d.drag_undo.rests();
     let text = text_mut(d, size.key)?;
+    let before = text.clone();
     let line = ArrowLine {
         base: size.wall.base,
         bs: stand.wall,
@@ -288,7 +289,9 @@ fn pull(
     if stand.runs {
         return Some((stand.wall, tip));
     }
-    // The wall as it is now: a pull has just moved it.
-    let now = crate::length_input::eval(&app.session.doc, text, solidcraft_engine::doc::expr::Kind::Length).ok();
+    // The wall as it is now: a pull may just have moved it. Before that it can stand further out than
+    // the field says, by a hole's print allowance.
+    let now =
+        if *text == before { size.mm } else { crate::length_input::eval(&app.session.doc, text, solidcraft_engine::doc::expr::Kind::Length).ok() };
     Some((super::arrow_start(proj.to_screen(wall(size, now))?, tip, stand.clear), tip))
 }
