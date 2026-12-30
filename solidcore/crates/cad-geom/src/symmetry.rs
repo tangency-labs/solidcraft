@@ -1,14 +1,73 @@
 //! The symmetries a shape can have: a mirror about a plane, and equal turns about an axis.
 use std::f64::consts::TAU;
 
-use cad_values::Vec3;
+use cad_values::{Vec2, Vec3};
 
 use crate::det;
 use crate::path::rotate_about;
-use crate::vec_geom::Vec3Geom;
+use crate::vec_geom::{Vec2Geom, Vec3Geom};
 
 /// Largest number of sectors of a [`CircularAxis`].
 pub const MAX_SECTORS: usize = 64;
+
+/// How a copy of a plane figure lies against its original, wherever it is: turned, or mirrored and
+/// turned. It takes a direction of the original to the copy's.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CopyTurn {
+    /// What the x and the y direction become, at right angles and of length one.
+    x: Vec2,
+    y: Vec2,
+}
+
+impl CopyTurn {
+    /// The copy lies as its original does.
+    pub const NONE: CopyTurn = CopyTurn {
+        x: Vec2::X,
+        y: Vec2::Y,
+    };
+
+    /// A copy turned by `angle` radians.
+    #[must_use]
+    pub fn turned(angle: f64) -> CopyTurn {
+        let x = Vec2::from_angle(angle);
+        CopyTurn { x, y: x.perp() }
+    }
+
+    /// A copy mirrored in the line through `a` and `b`; `None` where they are one point.
+    #[must_use]
+    pub fn mirrored(a: Vec2, b: Vec2) -> Option<CopyTurn> {
+        let along = (b - a).normalized()?;
+        let of = |v: Vec2| along * (2.0 * v.dot(along)) - v;
+        Some(CopyTurn {
+            x: of(Vec2::X),
+            y: of(Vec2::Y),
+        })
+    }
+
+    /// A copy that lies as `next` says against this one, against this one's original.
+    #[must_use]
+    pub fn then(self, next: CopyTurn) -> CopyTurn {
+        CopyTurn {
+            x: next.of(self.x),
+            y: next.of(self.y),
+        }
+    }
+
+    /// How the original lies against the copy.
+    #[must_use]
+    pub fn back(self) -> CopyTurn {
+        CopyTurn {
+            x: Vec2::new(self.x.x, self.y.x),
+            y: Vec2::new(self.x.y, self.y.y),
+        }
+    }
+
+    /// The direction `v` of the original as the copy has it, of the same length.
+    #[must_use]
+    pub fn of(self, v: Vec2) -> Vec2 {
+        self.x * v.x + self.y * v.y
+    }
+}
 
 /// The plane of the points `p` with `normal · p = offset`, `normal` of unit length.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -241,6 +300,27 @@ impl SymmetryMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A quarter turn takes x to y. Across the line at 45 degrees x and y change places, and one
+    /// after the other they mirror in the y axis. Back again, everything is as it was.
+    #[test]
+    fn a_copy_is_turned_and_mirrored() {
+        let near = |a: Vec2, b: Vec2| assert!(a.dist(b) < 1e-14, "{a:?} {b:?}");
+        let v = Vec2::new(3.0, 5.0);
+        let quarter = CopyTurn::turned(std::f64::consts::FRAC_PI_2);
+        near(quarter.of(v), Vec2::new(-5.0, 3.0));
+        let across = CopyTurn::mirrored(Vec2::new(2.0, 1.0), Vec2::new(4.0, 3.0)).unwrap();
+        near(across.of(v), Vec2::new(5.0, 3.0));
+        let both = across.then(quarter);
+        near(both.of(v), Vec2::new(-3.0, 5.0));
+        near(both.of(v), quarter.of(across.of(v)));
+        for copy in [CopyTurn::NONE, quarter, across, both] {
+            near(copy.back().of(copy.of(v)), v);
+            near(copy.then(copy.back()).of(v), v);
+        }
+        assert_eq!(CopyTurn::NONE.of(v), v);
+        assert_eq!(CopyTurn::mirrored(v, v), None);
+    }
 
     /// About z = 2, looked at from below: heights change sides, images do not.
     #[test]

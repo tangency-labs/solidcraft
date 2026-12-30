@@ -2050,3 +2050,60 @@ fn undo_after_another_tool_finishes_a_patterned_seed_keeps_the_copies() {
     }
     assert_eq!(s.doc.sketch(1).unwrap().groups[0].curves, ["original"]);
 }
+
+/// #44754: a slot free to turn round the origin kept no freedom once it was patterned four times
+/// round it. A copy's points are where the pattern puts them, so a pattern takes no freedom: one
+/// before and one after. An angle takes it, as a reference gives it back, and a drag turns the
+/// four slots as one.
+#[test]
+fn a_slot_patterned_round_the_origin_still_turns_round_it() {
+    let dof = |s: &Session| {
+        let state = s.model.state();
+        let report = &state.sketch(s.active_sketch.unwrap()).unwrap().report;
+        assert!(report.ok() && report.redundant.is_empty(), "{report:?}");
+        report.dof
+    };
+    // The slot's middle, as an angle, with each copy's a quarter turn on from the one before.
+    let turn = |s: &Session, copies: &[String]| {
+        let sk = sketch(s);
+        let axes = ["l3"].into_iter().chain(copies.chunks(5).filter_map(|c| c.last()).map(String::as_str));
+        let middles: Vec<Vec2> = axes.map(|l| (point(&sk, &format!("{l}.start")) + point(&sk, &format!("{l}.end"))) * 0.5).collect();
+        assert_eq!(middles.len(), 4);
+        for pair in middles.windows(2) {
+            assert!(pair[1].dist(pair[0].perp()) < 1e-6, "{middles:?}");
+        }
+        assert!((middles[0].len() - 30.0).abs() < 1e-6, "{middles:?}");
+        middles[0].angle().to_degrees()
+    };
+    let mut s = new_sketch();
+    for (name, expression) in [("slotWidth", "8 mm"), ("orbitR", "30 mm")] {
+        run(&mut s, "parameters.add", json!({"name": name, "expression": expression}));
+    }
+    run(&mut s, "sketch.circle.center", json!({"center": "origin", "radius": "orbitR", "construction": true}));
+    let middle = Vec2::from_angle(30.0_f64.to_radians()) * 30.0;
+    let end = middle + middle.perp() * (12.0 / 30.0);
+    run(&mut s, "sketch.slot.center_point", json!({"center": [middle.x, middle.y], "end": [end.x, end.y], "width": "slotWidth", "connect": false}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l3"], "value": 24}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "p5", "b": "c1"}));
+    run(&mut s, "sketch.line", json!({"points": ["origin", "p5"], "infer": false, "construction": true}));
+    run(&mut s, "sketch.constraint.perpendicular", json!({"a": "l3", "b": "l4"}));
+    assert_eq!(dof(&s), 1);
+    let out =
+        run(&mut s, "sketch.pattern.circular", json!({"entities": ["l1", "a1", "l2", "a2", "l3"], "center": "origin", "count": 4, "angle": 360}));
+    let copies = ids(&out["curves"]);
+    assert_eq!((dof(&s), copies.len()), (1, 15));
+    assert!((turn(&s, &copies) - 30.0).abs() < 1e-6);
+
+    let from = point(&sketch(&s), "a1.center");
+    let (sin, cos) = 10.0_f64.to_radians().det_sin_cos();
+    let to = from * cos + from.perp() * sin;
+    run(&mut s, "sketch.drag", json!({"entity": "a1.center", "from": [from.x, from.y], "to": [to.x, to.y]}));
+    run(&mut s, "sketch.drag_end", json!({}));
+    assert!((turn(&s, &copies) - 40.0).abs() < 1e-3, "{}", turn(&s, &copies));
+
+    let angle = run(&mut s, "sketch.dimension", json!({"entities": ["l4"], "type": "angle", "value": "35 deg"}));
+    assert_eq!(dof(&s), 0);
+    assert!((turn(&s, &copies) - 35.0).abs() < 1e-6);
+    run(&mut s, "sketch.toggle_driven", json!({"constraint": angle["created"]["dimensions"][0], "driven": true}));
+    assert_eq!(dof(&s), 1);
+}

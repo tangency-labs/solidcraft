@@ -7609,6 +7609,157 @@ fn a_thin_region_touching_an_outline_at_one_corner_stays_a_region() {
     assert!((areas[1] - (100.0 - thin)).abs() < 1e-9, "{areas:?}");
 }
 
+/// A slot 32 × 8 whose middle lies on a circle of radius 30 about the origin, `at` radians
+/// round it, its axis square to the line from the origin (#44754). Its curves, the line across
+/// it last, and the points they use.
+///
+/// Its freedoms, by hand: four ends, two arc centres and a middle make 14 unknowns, the circle's
+/// radius one more. The two arcs' ends lie equally far from their centre (2), four tangents, one
+/// equal radius, the middle (2), width, length, the middle on the circle, the square corner and
+/// the circle's radius are 14 equations. One freedom stays: round the origin.
+fn slot_on_a_circle(at: f64) -> (Sketch, [usize; 5], Vec<usize>) {
+    let mut sk = Sketch::new();
+    let circle = sk.add_circle(v(0.0, 0.0), 30.0, Some(0), None).unwrap();
+    let out = v(at.det_cos(), at.det_sin());
+    let (middle, along) = (out * 30.0, out.perp());
+    let ends = [along * -12.0 + out * 4.0, along * 12.0 + out * 4.0, along * 12.0 - out * 4.0, along * -12.0 - out * 4.0];
+    let mut points: Vec<usize> = ends.iter().map(|q| sk.add_point(middle + *q, None).unwrap()).collect();
+    let (c0, c1) = (middle - along * 12.0, middle + along * 12.0);
+    let (k0, k1, m) = (sk.add_point(c0, None).unwrap(), sk.add_point(c1, None).unwrap(), sk.add_point(middle, None).unwrap());
+    let l1 = sk.add_line_pts(points[0], points[1], None).unwrap();
+    let a1 = sk.add_arc(c1, middle + ends[1], middle + ends[2], [Some(k1), Some(points[1]), Some(points[2])], None).unwrap();
+    let l2 = sk.add_line_pts(points[2], points[3], None).unwrap();
+    let a0 = sk.add_arc(c0, middle + ends[3], middle + ends[0], [Some(k0), Some(points[3]), Some(points[0])], None).unwrap();
+    let axis = sk.add_line_pts(k0, k1, None).unwrap();
+    let arm = sk.add_line_pts(0, m, None).unwrap();
+    points.extend([k0, k1]);
+    for kind in [
+        ConstraintKind::Radius { c: circle, value: 30.0 },
+        ConstraintKind::Tangent { a: l1, b: a1 },
+        ConstraintKind::Tangent { a: l2, b: a1 },
+        ConstraintKind::Tangent { a: l2, b: a0 },
+        ConstraintKind::Tangent { a: l1, b: a0 },
+        ConstraintKind::Equal { a: a0, b: a1 },
+        ConstraintKind::Midpoint { p: m, l: axis },
+        ConstraintKind::Diameter { c: a1, value: 8.0 },
+        ConstraintKind::Length { l: axis, value: 24.0 },
+        ConstraintKind::PointOnCurve { p: m, c: circle },
+        ConstraintKind::Perpendicular { a: axis, b: arm },
+    ] {
+        sk.add_constraint(kind, None).unwrap();
+    }
+    (sk, [l1, a1, l2, a0, axis], points)
+}
+
+/// #44754: a slot's end is an exact half circle, and its width is read at a pose where the
+/// centre is a little off the chord. The centres of the copies stayed on theirs, were no copies
+/// at that pose, and a pattern took the seed's last freedom.
+///
+/// A copy adds six points, so 12 unknowns, and 12 rows that put them where the pattern does. Its
+/// two arcs' ends lie equally far from their centre because the seed's do: no new rows. So the
+/// one freedom of the seed stays, whatever the count, and nothing is redundant.
+#[test]
+fn a_circular_pattern_of_slots_keeps_the_freedom_of_its_seed() {
+    for at in [0.0, 30.0, 35.0, 77.0_f64] {
+        for count in [1, 2, 3, 4, 6] {
+            let (mut sk, seed, _) = slot_on_a_circle(at.to_radians());
+            if count > 1 {
+                let kind = SketchPatternKind::Circular {
+                    center: sk.points[0].id.clone(),
+                    count,
+                    angle: 360.0,
+                    alignment: PatternAlignment::Right,
+                    reversed: false,
+                };
+                let id = sk.fresh("pat").unwrap();
+                let entities = seed.iter().map(|c| sk.curves[*c].id.clone()).collect();
+                sk.patterns.push(SketchPattern {
+                    id,
+                    entities,
+                    kind: kind.clone(),
+                    count_expression: None,
+                    instances: vec![],
+                    expressions: Default::default(),
+                    groups: vec![],
+                });
+                sk.update_pattern(0, kind).unwrap();
+            }
+            let rep = solve(&mut sk);
+            assert_eq!((rep.status, rep.dof, &rep.redundant), (SolveStatus::Solved, 1, &vec![]), "{count} slots from {at} degrees");
+        }
+    }
+}
+
+/// #44754: a dimensioned half circle patterned round its own free centre. Its three points and
+/// the two equations of its ends and its diameter leave 4 freedoms. A copy adds as many rows as
+/// unknowns.
+#[test]
+fn a_half_circle_patterned_round_its_own_centre_keeps_its_freedom() {
+    for count in [1, 2, 3, 4] {
+        let mut sk = Sketch::new();
+        let c = sk.add_point(v(5.0, 3.0), None).unwrap();
+        let arc = sk.add_arc(v(5.0, 3.0), v(9.0, 3.0), v(1.0, 3.0), [Some(c), None, None], None).unwrap();
+        sk.add_constraint(ConstraintKind::Diameter { c: arc, value: 8.0 }, None).unwrap();
+        if count > 1 {
+            let kind = SketchPatternKind::Circular {
+                center: sk.points[c].id.clone(),
+                count,
+                angle: 360.0,
+                alignment: PatternAlignment::Right,
+                reversed: false,
+            };
+            let id = sk.fresh("pat").unwrap();
+            sk.patterns.push(SketchPattern {
+                id,
+                entities: vec![sk.curves[arc].id.clone()],
+                kind: kind.clone(),
+                count_expression: None,
+                instances: vec![],
+                expressions: Default::default(),
+                groups: vec![],
+            });
+            sk.update_pattern(0, kind).unwrap();
+        }
+        let rep = solve(&mut sk);
+        assert_eq!((rep.status, rep.dof, &rep.redundant), (SolveStatus::Solved, 4, &vec![]), "{count} arcs");
+    }
+}
+
+/// #44754: the same slot mirrored in a line from the origin to a free point. The point adds two
+/// freedoms, the mirrored slot adds 12 unknowns and 12 rows, so 1 + 2 freedoms stay.
+#[test]
+fn a_mirrored_slot_keeps_the_freedom_of_its_original() {
+    let (mut sk, seed, points) = slot_on_a_circle(0.5);
+    let far = sk.add_point(v(0.0, 70.0), None).unwrap();
+    let mirror = sk.add_line_pts(0, far, None).unwrap();
+    let copy: std::collections::HashMap<usize, usize> = points
+        .iter()
+        .map(|&p| {
+            let at = sk.points[p].pos;
+            let q = sk.add_point(v(-at.x, at.y), None).unwrap();
+            sk.add_constraint(ConstraintKind::Symmetric { p, q, l: mirror }, None).unwrap();
+            (p, q)
+        })
+        .collect();
+    for c in seed {
+        let of = |p: usize| (copy[&p], v(-sk.points[p].pos.x, sk.points[p].pos.y));
+        match sk.curves[c].kind {
+            CurveKind::Line { a, b } => {
+                let (a, b) = (of(a).0, of(b).0);
+                sk.add_line_pts(a, b, None).unwrap();
+            }
+            // A mirrored arc runs the other way round.
+            CurveKind::Arc { c, a, b } => {
+                let (c, a, b) = (of(c), of(b), of(a));
+                sk.add_arc(c.1, a.1, b.1, [Some(c.0), Some(a.0), Some(b.0)], None).unwrap();
+            }
+            ref other => panic!("{other:?} is in no slot"),
+        }
+    }
+    let rep = solve(&mut sk);
+    assert_eq!((rep.status, rep.dof, &rep.redundant), (SolveStatus::Solved, 3, &vec![]));
+}
+
 /// #21119: the radius of an arc that lies on the chord of its ends is at a turning point: it
 /// does not change, to first order, when the centre moves off the chord. A radius dimension on
 /// such an arc drives the sketch all the same: it takes the centre's last freedom, and the

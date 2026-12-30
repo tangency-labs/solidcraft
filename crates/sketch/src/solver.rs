@@ -14,6 +14,7 @@
 //! analysis runs only on what remains.
 
 use cad_geom::det::DetMath;
+use cad_geom::symmetry::CopyTurn;
 use cad_geom::touch::{Partner, piece_reach, turning_gap};
 use cad_values::{Seg2, Vec2};
 use serde::{Deserialize, Serialize};
@@ -4303,8 +4304,49 @@ fn chord_arcs(sk: &Sketch, lay: &Layout, x: &[f64]) -> Vec<ChordArc> {
 /// analysis' tolerance (a millionth of the row) is clear of it.
 const LIFT_MIN: f64 = 1e-2;
 
+/// By point, the points that a pattern or a symmetry holds as its copies, or it as theirs, and how
+/// they lie against it.
+type Copies = std::collections::HashMap<usize, Vec<(usize, CopyTurn)>>;
+
+/// The copies in the sketch. A row of copies lies as the original does.
+fn copies(sk: &Sketch, lay: &Layout, x: &[f64]) -> Copies {
+    let state = State { sk, lay, x };
+    let mut out = Copies::new();
+    for k in sk.constraints.iter().filter(|k| !k.driven) {
+        let (p, q, turn) = match k.kind {
+            ConstraintKind::PatternPoint { p, q, angle, .. } => (p, q, CopyTurn::turned(angle)),
+            ConstraintKind::Symmetric { p, q, l } => {
+                let (a, b) = state.line(l);
+                let Some(turn) = CopyTurn::mirrored(a, b) else { continue };
+                (p, q, turn)
+            }
+            _ => continue,
+        };
+        out.entry(p).or_default().push((q, turn));
+        out.entry(q).or_default().push((p, turn.back()));
+    }
+    out
+}
+
+/// The point `centre`, first, and all its copies, copies of copies among them, each with how it
+/// lies against `centre`.
+fn with_copies(centre: usize, copies: &Copies) -> Vec<(usize, CopyTurn)> {
+    let mut out = vec![(centre, CopyTurn::NONE)];
+    let mut seen = std::collections::HashSet::from([centre]);
+    let mut next = 0;
+    while let Some(&(p, turn)) = out.get(next) {
+        next += 1;
+        for &(q, on) in copies.get(&p).into_iter().flatten() {
+            if seen.insert(q) {
+                out.push((q, turn.then(on)));
+            }
+        }
+    }
+    out
+}
+
 /// A centre that several arcs use: their lifts add up, and the centre has to leave every chord
-/// they lie on.
+/// they lie on. The arcs about its copies use it too: a copy moves as its original does.
 ///
 /// The sum of the lifts can be parallel to one of the chords: the lifts of two arcs whose
 /// normals are opposite cancel along their chords, and the centre would stay on one of them,
@@ -4314,8 +4356,10 @@ struct SharedCentre {
     v: usize,
     /// Where the centre is now.
     at: Vec2,
-    /// The arcs that use it, in the order they were found: the unit normal of their chord and the
-    /// size of their lift.
+    /// Its copies' variables, each with how it lies against the centre.
+    copies: Vec<(usize, CopyTurn)>,
+    /// The arcs that use it, in the order they were found: the unit normal of their chord, as it
+    /// is at the centre, and the size of their lift.
     arcs: Vec<(Vec2, f64)>,
 }
 
@@ -4415,23 +4459,42 @@ fn best_direction(arcs: &[(Vec2, f64)]) -> Vec2 {
 /// one of the chords, and the centre would stay on it, where the radius of the arc over it is at
 /// a turning point again; the lift that leaves every chord best is used then.
 fn lift_arc_centres(lay: &Layout, x: &mut [f64], arcs: &[ChordArc]) {
-    // The centres that share a lift, in the order they were found, and the index of each of them
-    // in that vector: the lookup is a map, so the scan stays linear in the number of arcs.
+    lift_with_copies(lay, x, arcs, &Copies::new());
+}
+
+/// [`lift_arc_centres`], and the `copies` of a centre move with it, turned or mirrored as they
+/// are, so that they stay its copies. A centre with a copy that is a constant of the solve cannot
+/// move so, and stays.
+fn lift_with_copies(lay: &Layout, x: &mut [f64], arcs: &[ChordArc], copies: &Copies) {
+    let var = |p: usize| lay.pvar.get(p).copied().flatten();
+    // The centres that share a lift, in the order they were found, and for each point that moves
+    // with one the index of that one in the vector and how the point lies against it: the lookup
+    // is a map, so the scan stays linear in the number of arcs.
     let mut lifts: Vec<SharedCentre> = Vec::new();
-    let mut index: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    let mut index: std::collections::HashMap<usize, (Option<usize>, CopyTurn)> = std::collections::HashMap::new();
     for a in arcs {
-        let Some(v) = lay.pvar.get(a.centre).copied().flatten() else { continue };
-        let m = a.radius * ARC_LIFT;
-        match index.get(&v) {
-            Some(&i) => lifts[i].arcs.push((a.off, m)),
-            None => {
-                index.insert(v, lifts.len());
-                lifts.push(SharedCentre { v, at: a.at, arcs: vec![(a.off, m)] });
-            }
+        let Some(v) = var(a.centre) else { continue };
+        if !index.contains_key(&a.centre) {
+            let points = with_copies(a.centre, copies);
+            let moving: Option<Vec<(usize, CopyTurn)>> = points.iter().skip(1).map(|(p, turn)| Some((var(*p)?, *turn))).collect();
+            let shared = moving.is_some().then_some(lifts.len());
+            index.extend(points.iter().map(|(p, turn)| (*p, (shared, *turn))));
+            lifts.extend(moving.map(|copies| SharedCentre { v, at: a.at, copies, arcs: Vec::new() }));
+        }
+        if let Some((Some(shared), turn)) = index.get(&a.centre)
+            && let Some(shared) = lifts.get_mut(*shared)
+        {
+            shared.arcs.push((turn.back().of(a.off), a.radius * ARC_LIFT));
         }
     }
     for c in lifts {
-        set_point(x, c.v, c.at + c.lift());
+        let lift = c.lift();
+        set_point(x, c.v, c.at + lift);
+        for (v, turn) in c.copies {
+            if let (Some(&at_x), Some(&at_y)) = (x.get(v), x.get(v + 1)) {
+                set_point(x, v, Vec2::new(at_x, at_y) + turn.of(lift));
+            }
+        }
     }
 }
 
@@ -4441,13 +4504,18 @@ fn lift_arc_centres(lay: &Layout, x: &mut [f64], arcs: &[ChordArc]) {
 /// The radius of an arc that lies on its chord is at a turning point, so a dimension on it adds
 /// no rank there. The pose is the one the analysis reads; the geometry the sketch keeps is the
 /// one the solve left.
+///
+/// The copies that a pattern or a symmetry holds of a lifted centre are lifted with it. Left
+/// where they are they would be no copies at this pose, and what an arc's own relation says of
+/// its copy, which its original's says already, would count as a constraint more: a pattern of
+/// slots would lose a freedom it has (#44754).
 fn lifted_pose(sk: &Sketch, lay: &Layout, x: &[f64]) -> Option<Vec<f64>> {
     let arcs = chord_arcs(sk, lay, x);
     if arcs.is_empty() {
         return None;
     }
     let mut y = x.to_vec();
-    lift_arc_centres(lay, &mut y, &arcs);
+    lift_with_copies(lay, &mut y, &arcs, &copies(sk, lay, x));
     Some(y)
 }
 
