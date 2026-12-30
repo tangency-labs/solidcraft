@@ -101,6 +101,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "route.guide",
+            reason: "takes the cable, the edge and the radius as parameters",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "select.click_adds",
             reason: "turns Add mode on or off, as its parameter says",
         })

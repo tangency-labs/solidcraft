@@ -1,1 +1,0 @@
-exchange: a B-spline face of a STEP file that is proved flat is read as the plane it is, not as a spline (#42927)
