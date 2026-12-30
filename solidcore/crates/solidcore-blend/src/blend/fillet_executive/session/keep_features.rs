@@ -1178,7 +1178,7 @@ fn sweep_walls(
 }
 
 /// `DeleteFace(face, TRUE)`.
-fn delete(k: &mut Kernel, b: &mut Brep, f: FaceId) -> Result<()> {
+pub(super) fn delete(k: &mut Kernel, b: &mut Brep, f: FaceId) -> Result<()> {
     with_kernel_callbacks(k, b, |k, b, env| {
         let mut marks = Marks::default();
         delete_face(

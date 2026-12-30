@@ -380,6 +380,11 @@ pub struct FilletCorner {
     /// has no length. Each side may be one face or several the blends' faces run on into
     /// smoothly (a periodic face's seam, one surface split in pieces). Set at classification.
     pub(crate) pinch: bool,
+    /// Not upstream (#16196): an End at a smooth vertex of an open sheet, where one of the
+    /// blended edge's faces runs on past the edge's end and its rim there leaves along the
+    /// edge's line. The End's plane cuts the round and the faces, and the face made on it goes
+    /// once the round is merged: the sheet's rim runs along the round's end.
+    pub(crate) open_cap: bool,
     /// Not upstream (#14073): the angle (degrees) within which this two-blend corner's
     /// classification took a side edge's faces as tangent at the vertex (`classify`'s
     /// `join_tol_deg`: their sections stand within the B-rep's intersection tolerance).
@@ -769,6 +774,7 @@ impl FilletCorner {
             end_extension: None,
             end_face_mitre: None,
             pinch: false,
+            open_cap: false,
             join_tol_deg: 0.0,
         }
     }
@@ -1179,11 +1185,31 @@ impl FilletCorner {
                             BlendEnd::RunsOut,
                         ))
                     } else if is_open_end_corner {
-                        Some(blend_corner(
-                            FilletCornerKind::Open,
-                            BlendCornerEvent::End,
-                            BlendEnd::Open,
-                        ))
+                        // Not upstream (#16196): the open corner ends each rail on the rim
+                        // beside the blended edge. A rim that runs on along the edge's line is
+                        // met by no rail, so the round is cut square to the edge there.
+                        if crate::blend::blend_corner::end::rim_runs_on(
+                            k,
+                            b,
+                            vertex,
+                            eu0,
+                            &all_eus,
+                            tan_tol_deg,
+                        )? {
+                            let mut c = blend_corner(
+                                FilletCornerKind::NByTwo,
+                                BlendCornerEvent::End,
+                                BlendEnd::AtSmooth,
+                            );
+                            c.open_cap = true;
+                            Some(c)
+                        } else {
+                            Some(blend_corner(
+                                FilletCornerKind::Open,
+                                BlendCornerEvent::End,
+                                BlendEnd::Open,
+                            ))
+                        }
                     } else if crate::blend::blend_corner::end::end_at_smooth_vertex(
                         k,
                         b,

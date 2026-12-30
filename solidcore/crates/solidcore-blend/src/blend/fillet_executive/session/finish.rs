@@ -1728,7 +1728,8 @@ impl FilletSession<'_> {
             &tags,
         );
         let cleanup = super::original_merge::destroy_tags(&mut self.objects, &tags);
-        result.and(cleanup)
+        result.and(cleanup)?;
+        self.open_end_caps(k)
     }
 }
 

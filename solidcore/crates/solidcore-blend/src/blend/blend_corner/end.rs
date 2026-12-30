@@ -321,6 +321,39 @@ pub fn end_at_smooth_vertex(
     )
 }
 
+/// Not the fork's (#16196): whether an open sheet's rim leaves `vertex` along the line of the
+/// blended edge (of `fil_eu`), which ends there: one of its two faces runs on past the edge's
+/// end. `all_eus` are the edge uses round the vertex.
+///
+/// # Errors
+/// Those of the edge queries.
+pub fn rim_runs_on(
+    k: &Kernel,
+    target: &Brep,
+    vertex: VertexId,
+    fil_eu: EdgeuseId,
+    all_eus: &[EdgeuseId],
+    tan_tol_deg: f64,
+) -> Result<bool> {
+    let blended = edge_of(target, fil_eu)?;
+    let Some(onto) = leaving_vertex(k, target, blended, vertex)? else {
+        return Ok(false);
+    };
+    let cos_tol = det::cos(tan_tol_deg * (PI / 180.0));
+    for &eu in all_eus {
+        let rim = edge_of(target, eu)?;
+        if rim == blended || !eu1::edge_is_lamina(target, rim)? {
+            continue;
+        }
+        if let Some(on) = leaving_vertex(k, target, rim, vertex)? {
+            if on.dot(onto) < -cos_tol {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Not the fork's: whether a face C of the blended edge (of `fil_eu`) closes to a point at
 /// `vertex` before an end face E: another of C's edges, sharp and of the blend's
 /// convexity, leaves `vertex` along the blended edge, within `tan_tol_deg`, and its face

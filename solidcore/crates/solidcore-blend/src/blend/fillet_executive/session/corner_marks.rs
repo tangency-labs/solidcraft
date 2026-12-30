@@ -22,6 +22,7 @@ use super::{invalid, FilletObject, FilletSession};
 use crate::error::blend::BlendFailure;
 use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::attribute::{ids, Attribute, AttributeValue, Behavior, TagData};
+use crate::kernel::Kernel;
 use crate::topology::brep::p1;
 use crate::topology::FaceId;
 
@@ -72,11 +73,13 @@ impl FilletSession<'_> {
         Ok(out)
     }
 
-    /// The `m_bMarkCornerPatches` loop of the fork's `DoFilleting`, after the fillet
+    /// The `m_bMarkCornerPatches` loop of the fork's `DoFilleting`, which also marks the caps that
+    /// [`Self::open_end_caps`] deletes, after the fillet
     /// faces are shrunk and before the merge: each face of a set-back corner's patch
     /// gets its own `SmTagAttribute(SM_AI_FILLET_CORNER_FACE, i)` (`SM_AB_COPY`).
     pub(super) fn mark_corner_patches(&mut self) -> Result<()> {
-        if !self.executive.mark_corner_patches {
+        let opens = self.objects.corners.iter().any(|corner| corner.open_cap);
+        if !(self.executive.mark_corner_patches || opens) {
             return Ok(());
         }
         for (i, corner) in self.executive.corners.iter().enumerate() {
@@ -88,8 +91,9 @@ impl FilletSession<'_> {
                 .corners
                 .get(id.0 as usize)
                 .ok_or_else(|| invalid("corner is not live in this session"))?;
-            #[allow(clippy::neg_cmp_op_on_partial_ord)] // upstream `!(d > 0.0)`: NaN skips
-            if !(record.set_back_dist > 0.0) {
+            // (not the fork's, #16196) an open sheet's cap is marked too, to be opened again
+            let set_back = self.executive.mark_corner_patches && record.set_back_dist > 0.0;
+            if !(set_back || record.open_cap) {
                 continue;
             }
             let patch = self.patch_faces(id.0 as usize)?;
@@ -110,6 +114,34 @@ impl FilletSession<'_> {
                     .intermediate_identity(EntityRef::Face(face))?
                     .key;
                 self.objects.attributes.add_attribute(key, handle)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Not the fork's (#16196): deletes from the target the faces that stand on the End planes of
+    /// an open sheet's rounds ([`FilletCorner::open_cap`]), which cut the round and its two faces
+    /// there and close nothing: the round's end is part of the sheet's rim.
+    ///
+    /// [`FilletCorner::open_cap`]: crate::blend::fillet_corner::p3::FilletCorner::open_cap
+    ///
+    /// # Errors
+    /// Those of [`Self::corner_patch_faces`] and of the deletion.
+    pub(super) fn open_end_caps(&mut self, k: &mut Kernel) -> Result<()> {
+        if !self.objects.corners.iter().any(|corner| corner.open_cap) {
+            return Ok(());
+        }
+        for (index, face) in self.corner_patch_faces()? {
+            let Some(FilletObject::Corner(id)) = self.executive.corners.get(index).copied() else {
+                return Err(invalid("corner mark names no session corner"));
+            };
+            if self
+                .objects
+                .corners
+                .get(id.0 as usize)
+                .is_some_and(|corner| corner.open_cap)
+            {
+                super::keep_features::delete(k, self.objects.target, face)?;
             }
         }
         Ok(())

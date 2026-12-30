@@ -9084,6 +9084,36 @@ mod tests {
             }
         }
     }
+
+    /// #16196: two flat sheets sewn along an edge that ends short of the first sheet's side, at
+    /// one end or at both. The round ends square to the edge there, and the first sheet keeps
+    /// what runs on past it. By hand the round takes a strip `r` wide off each sheet and gives a
+    /// quarter of a cylinder, `(π/2 - 2) r` of area for each millimetre of the edge.
+    #[test]
+    fn a_sheets_edge_is_rounded_where_one_face_runs_on_past_its_end() {
+        let face = |a: [f64; 3], b: [f64; 3], at: [f64; 3]| {
+            let solid = crate::box_solid(a.into(), b.into()).unwrap();
+            crate::unstitch(&solid, &[at.into()]).unwrap().0.remove(0)
+        };
+        let plate = face([0.0, 0.0, -1.0], [20.0, 30.0, 0.0], [10.0, 15.0, 0.0]);
+        let area = |b: &Body| b.faces(1e-3).unwrap().iter().map(|f| f.area).sum::<f64>();
+        for (from, to) in [(0.0, 30.0), (0.0, 20.0), (5.0, 30.0), (5.0, 20.0)] {
+            let mid = (from + to) / 2.0;
+            let down = face([0.0, from, -15.0], [20.0, to, 0.0], [20.0, mid, -7.0]);
+            let sewn = crate::stitch(&[&plate, &down], 1e-6).unwrap();
+            for r in [0.5, 2.0] {
+                let what = format!("{from} to {to}, radius {r}");
+                let made = fillet(&sewn, &[Vec3::new(20.0, mid, 0.0)], r).unwrap_or_else(|e| panic!("{what}: {e}"));
+                let want = 600.0 + 15.0 * (to - from) + (PI / 2.0 - 2.0) * r * (to - from);
+                assert!((area(&made) - want).abs() < 1e-6, "{what}: {} against {want}", area(&made));
+                assert_eq!(made.faces(1e-3).unwrap().len(), 3, "{what}");
+                assert!(made.is_surface() && open_loops(&made).unwrap() == 1, "{what}");
+                // An open sheet is always listed as open and without a volume.
+                let faults: Vec<String> = made.validity().into_iter().filter(|f| !f.contains("is open") && f != "volume 0").collect();
+                assert!(faults.is_empty(), "{what}: {faults:?}");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
