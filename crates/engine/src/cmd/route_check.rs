@@ -234,6 +234,15 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
         (Some(route), None) => route.lengths.clone(),
         (None, given) => given,
     };
+    // A saved route carrying its own rounded guide is checked against it: a `guide` or
+    // `wall` argument alongside is the same support asked twice, or a different one — both
+    // refused, as with the other ambiguous pairs.
+    if let Some(route) = &saved
+        && route.support.is_some()
+        && (params.guide.is_some() || params.wall.is_some())
+    {
+        return Err(bad(cmd, format!("route `{}` carries its own rounded guide: leave `guide` and `wall` out to check it", route.name)));
+    }
     let flags: Vec<(bool, bool)> = match saved {
         Some(route) => route.anchors.iter().map(|a| (a.round, a.slides)).collect(),
         None => anchors.iter().map(|a| (a.round, a.slides)).collect(),
@@ -317,7 +326,34 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
         (None, Some(g)) => Some(("guide", &g.occurrence, &g.point, g.normal, g.radius)),
         (None, None) => None,
     };
-    let support = if let Some((key, occurrence, point, normal, round)) = pick {
+    let support = if let (Some(route), false) = (&saved, pick.is_some())
+        && let Some(support) = &route.support
+    {
+        // The saved route's own rounded guide, kept in its part's frame: the same support
+        // `route.check` would take, read off the route instead of the call.
+        if lengths.is_none() {
+            return Err(bad(cmd, "the route's own `guide` needs the route's `lengths`"));
+        }
+        if model_keys {
+            return Err(bad(
+                cmd,
+                "the route's own `guide` does not follow a study that rebuilds parts: give a study without model keys or drive a `joint`",
+            ));
+        }
+        // The same identity guard listing, acceptance and the body read: a part replaced or
+        // a linked source re-read under the guide breaks it by name, and the check refuses
+        // to measure geometry the installed route refuses to build.
+        super::routes::saved_support_at(&t, route, support, cmd)?;
+        let od = explicit_od.or(route.od);
+        let Some(od) = radius(od, cmd, "`od`")? else {
+            return Err(bad(cmd, "the route's own `guide` needs the route's `od` to hold the centreline a cable radius off the surface"));
+        };
+        let surface = Support::Guide(
+            GuideProfile::over_edge(support.point, support.along, support.normal, support.radius, od / 2.0)
+                .ok_or_else(|| bad(cmd, "the route's `guide`'s `along` must be perpendicular to its `normal`"))?,
+        );
+        Some((support.occurrence.clone(), surface))
+    } else if let Some((key, occurrence, point, normal, round)) = pick {
         if lengths.is_none() {
             return Err(bad(cmd, format!("a `{key}` needs `lengths` or a saved route that holds them")));
         }
