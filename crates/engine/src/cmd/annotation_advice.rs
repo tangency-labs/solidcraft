@@ -78,7 +78,7 @@ impl Requirement<'_> {
 }
 
 /// Each of `frames` that has no effect beside another one, by its id, and why: of those that ask the same
-/// ([`Requirement::asks_as`]) the smallest zone decides, and of equal ones the first.
+/// ([`Requirement::asks_as`]) the smallest zone decides, and of equal ones the first in `frames`.
 pub(super) fn repeated(frames: &[Requirement]) -> BTreeMap<u64, String> {
     let decides = |at: usize, frame: &Requirement| {
         let others = frames.iter().enumerate().filter(|(other, peer)| *other != at && frame.asks_as(peer));

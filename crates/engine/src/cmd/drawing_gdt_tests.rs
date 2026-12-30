@@ -1336,11 +1336,14 @@ fn drawing_check_advises_of_what_the_tolerances_say_twice_or_for_nothing() {
     let mark = run(&mut s, "drawing.center_mark.add", json!({"view": front, "edge": [46, 0, 15], "overshoot_mm": 2}));
     let mark = mark["mark"].clone();
     let rim = json!({"centre": [46, 0, 15]});
-    let mut dimension = |kind: Value, tolerance: Value| {
-        let params = json!({"view": front, "kind": kind, "offset_mm": 20, "tolerance": tolerance});
+    let mut dimension = |kind: Value, tolerance: Option<Value>| {
+        let mut params = json!({"view": front, "kind": kind, "offset_mm": 20});
+        if let Some(tolerance) = tolerance {
+            params["tolerance"] = tolerance;
+        }
         run(&mut s, "drawing.dimension.add", params)["dimension"].clone()
     };
-    let wide = json!({"plus": 0.1, "minus": 0.1});
+    let wide = Some(json!({"plus": 0.1, "minus": 0.1}));
     let linear = |to: Value, direction: &str| json!({"linear": {"a": rim, "b": to, "direction": direction}});
     let corner = json!({"point": [0, 0, 0]});
     let up = dimension(linear(corner.clone(), "vertical"), wide.clone());
@@ -1349,7 +1352,7 @@ fn drawing_check_advises_of_what_the_tolerances_say_twice_or_for_nothing() {
     // From the top, which is no datum; at a slant to both datums; and with no tolerance.
     dimension(linear(json!({"point": [0, 0, 30]}), "vertical"), wide.clone());
     dimension(linear(corner.clone(), "aligned"), wide);
-    dimension(linear(corner, "vertical"), Value::Null);
+    dimension(linear(corner, "vertical"), None);
     let a = s.drawing("test").unwrap().datum_features.iter().find(|datum| datum.letters == "A").map(|datum| json!(ids::encode(datum.id))).unwrap();
     assert_eq!(advice(&mut s), sorted("unused_datum", &[&a, &b]), "no position holds the hole");
 
@@ -1382,14 +1385,16 @@ fn frames_of_two_configurations_are_not_advised_of_as_one_said_twice() {
     run(&mut s, "config.row", json!({"name": "Bored"}));
     run(&mut s, "config.row", json!({"name": "Plain", "values": {"suppress:Hole": true}}));
     run(&mut s, "drawing.create", json!({}));
-    let frames = ["Bored", "Plain", "Plain"].map(|row| {
+    let frames = [("Bored", 0.02), ("Plain", 0.1), ("Plain", 0.2)].map(|(row, mm)| {
         let view = json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [100, 80], "configuration": row});
         let view = run(&mut s, "drawing.view.base", view)["view"].clone();
-        let flat = json!({"view": view, "controls": {"edge": [20, 0, 30]}, "at": [20, 45], "characteristic": "flatness", "tolerance_mm": 0.1});
+        let flat = json!({"view": view, "controls": {"edge": [20, 0, 30]}, "at": [20, 45], "characteristic": "flatness", "tolerance_mm": mm});
         run(&mut s, FRAME_ADD, flat)["frame"].clone()
     });
     let checked = run(&mut s, "drawing.check", json!({}));
     assert_eq!(advised(&checked), vec![("repeated_control".to_owned(), frames[2].clone())], "{checked}");
+    let why = checked["advisories"][0]["why"].as_str().unwrap();
+    assert!(why.starts_with(&format!("frame {} (", frames[1].as_str().unwrap())), "the tighter one of its own configuration: {why}");
 }
 
 /// #36558: a line drawn between two projected corners is no edge of the model, so the step between them
