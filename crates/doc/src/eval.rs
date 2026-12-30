@@ -9503,10 +9503,27 @@ struct Reads {
 /// reads are envelopes or meshes, are in [`Reads::extra`]. A body it does not read and its cut would change makes no reusable change
 /// anyway ([`ModelState::change_from`] refuses it).
 fn hole_reads(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &ModelState) -> Option<Reads> {
-    let FeatureKind::Hole { position, at, direction: d, diameter, hole, points: None, to: None, references, position_in_component, .. } = &f.kind
+    let FeatureKind::Hole {
+        position,
+        at,
+        direction: d,
+        diameter,
+        hole,
+        far,
+        measure_from,
+        points: None,
+        to: None,
+        references,
+        position_in_component,
+        ..
+    } = &f.kind
     else {
         return None;
     };
+    // How wide the leaning wall of such a counterbore opens is not told by its sizes alone (#37694).
+    if hole_leans_from_position(hole, *measure_from) || matches!(far, Some(crate::HoleSeat::Counterbore { cb_angle: Some(_), .. })) {
+        return None;
+    }
     if !references.is_empty() || !f.edge_refs.is_empty() || f.edge_names.iter().any(|n| !n.is_empty()) || !st.surface_sheets.is_empty() {
         return None;
     }
@@ -9531,6 +9548,11 @@ fn hole_reads(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &
     let r = match hole_mouth(vals, hole).ok()? {
         Some(mouth) => bore.max(half(mouth)?),
         None => bore,
+    };
+    // A far seat is cut as wide as it opens where the hole comes out (#17908).
+    let r = match far {
+        Some(seat) => r.max(half(seat_mouth(vals, seat).ok()?)?),
+        None => r,
     };
     let size = st.bodies.iter().map(|b| b.body.size()).fold(1.0, f64::max);
     let reach = st.bodies.iter().map(ModelBody::display_tol).fold(0.0, f64::max);
@@ -24113,6 +24135,13 @@ pub(crate) fn hole_measure_shifts(
     Ok(spots.iter().zip(&given).map(|(spot, from)| hole_axis_shift(from.at, spot.at, dir)).collect())
 }
 
+/// Whether a hole has a counterbore whose wall leans out (#37694) from a depth measured from the
+/// hole's position (#21556): its mouth is as wide as its depth below the face it enters makes it,
+/// which its sizes alone do not tell.
+fn hole_leans_from_position(hole: &HoleKind, from: crate::HoleMeasure) -> bool {
+    matches!(hole, HoleKind::Counterbore { cb_angle: Some(_), .. }) && matches!(from, crate::HoleMeasure::Position)
+}
+
 /// A depth measured from the hole's position as counted from its entry face: `shift` less. The
 /// material it would reach must lie past the entry face.
 pub(crate) fn hole_depth_shifted(vals: &BTreeMap<String, Value>, depth: &crate::Expr, shift: f64, what: &str) -> Result<crate::Expr> {
@@ -24932,9 +24961,12 @@ fn hole_axis_size(st: &ModelState, position: &Vec3, dir: Vec3) -> f64 {
 /// every body whose box is not known, is read. `None` when an axis meets no body (the tools are
 /// then sized by the largest body of the model), or when a diameter does not evaluate. The bodies
 /// it cuts decide where along an axis each spot starts, so only where along it a column stands is
-/// theirs.
+/// theirs. `None` too for a mouth its sizes do not tell ([`hole_leans_from_position`]).
 fn hole_axis_reads(f: &Feature, vals: &BTreeMap<String, Value>, st: &ModelState) -> Option<Vec<usize>> {
-    let FeatureKind::Hole { diameter, hole, far, points: Some(sp), .. } = &f.kind else { return None };
+    let FeatureKind::Hole { diameter, hole, far, measure_from, points: Some(sp), .. } = &f.kind else { return None };
+    if hole_leans_from_position(hole, *measure_from) {
+        return None;
+    }
     let ss = st.sketch(sp.sketch.0)?;
     let spots: Vec<Vec3> = sketch_hole_spots(sp, ss, 10_001).into_iter().map(|spot| spot.at).collect();
     let n = ss.plane.normal();

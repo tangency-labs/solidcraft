@@ -574,3 +574,26 @@ fn the_dragged_footprint_is_the_holes_mouth() {
     }
     assert!((radius(&h) - 2.1).abs() < 1e-9, "a tapped M5: its 4.2 mm tap drill, got {}", radius(&h));
 }
+
+/// A bare number in an inch design is in inches here too, as the hole reads it (#37694): each type's
+/// mouth is 0.3 in across, and a counterbore whose wall leans out 45° over 0.1 in is 0.2 in wider.
+#[test]
+fn the_dragged_footprint_reads_a_bare_number_in_the_designs_unit() {
+    let mut h = blocks();
+    std::sync::Arc::make_mut(&mut h.app.session.doc).units = "in".into();
+    h.step(&json!({"start": "solid.hole"})).unwrap();
+    let base = Vec3::new(10.0, 10.0, 20.0);
+    for (k, lean, inches) in [(0, "", 0.3), (1, "", 0.3), (1, "45 deg", 0.5), (2, "", 0.3)] {
+        if let Some(crate::dialogs::Kind::Hole { diameter, kind, cb_diameter, cb_depth, cs_diameter, opts, .. }) =
+            h.app.dialog.as_mut().map(|d| &mut d.kind)
+        {
+            (*kind, opts.cb_angle, *cb_depth) = (k, lean.into(), "0.1".into());
+            for size in [diameter, cb_diameter, cs_diameter] {
+                *size = "0.3".into();
+            }
+        }
+        let pts = super::footprint(&h.app, h.app.dialog.as_ref().expect("a dialog is open"), base, Vec3::new(0.0, 0.0, 1.0));
+        let across = 2.0 * pts.iter().map(|p| p.dist(base)).fold(0.0, f64::max);
+        assert!((across - inches * 25.4).abs() < 1e-9, "Hole Type {k}, {lean}: {across} mm for {inches} in");
+    }
+}

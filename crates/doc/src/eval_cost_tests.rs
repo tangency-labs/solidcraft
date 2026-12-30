@@ -17445,6 +17445,42 @@ fn a_hole_is_not_drilled_again_for_an_edit_of_a_body_off_its_axis() {
     }
 }
 
+/// A body is read by a hole wherever the hole cuts, though its saved sizes say less (#37694). A
+/// counterbore's wall leaning out 45° opens over the depth from the face it enters: here 1 mm from a
+/// position 8 mm under the plate's top, so 9 mm, 4 + 9 = 13 mm out. A far seat is wider than the hole
+/// it ends, by its diameter or by its wall. A block that comes within any of them is cut, as a cold
+/// evaluation cuts it.
+#[test]
+fn a_hole_reads_every_body_its_mouth_reaches() {
+    let leaning = serde_json::json!({"position": [15.0, 15.0, 12.0], "measure_from": "position", "depth": "10",
+        "hole": {"type": "counterbore", "cb_diameter": "8", "cb_depth": "1", "cb_angle": "45 deg"}});
+    let far = |seat: serde_json::Value| serde_json::json!({"far": seat});
+    let wide = far(serde_json::json!({"type": "counterbore", "cb_diameter": "26", "cb_depth": "4"}));
+    let far_leaning = far(serde_json::json!({"type": "counterbore", "cb_diameter": "8", "cb_depth": "9", "cb_angle": "45 deg"}));
+    for (what, set) in [("leaning wall", leaning), ("far seat", wide), ("leaning far seat", far_leaning)] {
+        let mut doc = Document::new("a wide mouth");
+        doc.set_param("bx", "100 mm", None, None).unwrap();
+        block(&mut doc, "Plate", Vec3::ZERO, [27.0, 40.0, 20.0]);
+        block(&mut doc, "Other", Vec3::ZERO, [10.0, 40.0, 20.0]);
+        if let FeatureKind::Box { corner, .. } = &mut doc.features[1].kind {
+            corner[0] = "bx".into();
+        }
+        let mut kind = serde_json::to_value(hole(Vec3::new(15.0, 15.0, 20.0), -Vec3::Z, 2.0)).unwrap();
+        kind.as_object_mut().unwrap().extend(set.as_object().unwrap().clone());
+        doc.add_feature(serde_json::from_value(kind).unwrap(), Some("Hole1")).unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{what}: {:?}", model.results);
+        // Beside the plate, its near side 12 mm from the axis: inside each mouth, 13 mm out.
+        doc.set_param("bx", "27 mm", None, None).unwrap();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{what}: {:?}", model.results);
+        let left = kernel::measure(&model.state().body("Other").unwrap().body).unwrap().volume;
+        assert!(left < 10.0 * 40.0 * 20.0 - 0.1, "{what}: the block beside the plate is cut too, {left}");
+        assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold_model(&doc)), "{what}");
+    }
+}
+
 /// A hole placed at a position in a design of several components reads the bodies about its axis,
 /// whichever component they are of, as in a design of one: the holes of one part stand when an
 /// unused construction point of another part goes, or another part's body away from their axes

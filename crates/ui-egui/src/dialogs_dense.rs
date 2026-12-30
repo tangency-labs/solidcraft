@@ -1557,7 +1557,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         Kind::Hole { kind, opts, cb_diameter, cb_depth, cs_diameter, cs_angle, .. } => {
             let was_kind = *kind;
             let doc = &app.session.doc;
-            let eval = |e: &str, k| doc.eval(e, k).ok();
+            let eval = crate::dialogs_hole::as_cut(doc);
             use crate::dialogs_hole::Choice;
             let preview = |choice| {
                 let (form, to_object) = hole_form.as_ref()?;

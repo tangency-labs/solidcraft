@@ -343,6 +343,12 @@ fn length_as_cut(doc: &solidcraft_engine::doc::Document, text: &str) -> Option<f
     solidcraft_engine::doc::Document::eval_as_features(&doc.evaluation_values(), &text, ValueKind::Length).ok().filter(|v| v.is_finite())
 }
 
+/// What a size or an angle typed in the window comes to, in mm or radians, as the hole made from it
+/// reads it: a length by [`length_as_cut`], so `0.3` is 0.3 in in an inch design.
+pub(crate) fn as_cut(doc: &solidcraft_engine::doc::Document) -> impl Fn(&str, ValueKind) -> Option<f64> + '_ {
+    move |text, kind| if kind == ValueKind::Length { length_as_cut(doc, text) } else { doc.eval(text, kind).ok() }
+}
+
 /// The counterbore's or countersink's diameter of Hole Type `kind` as it is cut, `top` as typed:
 /// one the screw head sized grows by the allowance with the hole (#36051), one typed does not.
 /// Edit Hole knows that from the hole's record while bolt, head and recess are as it opened
@@ -391,7 +397,6 @@ pub(crate) fn rim_diameter(
 pub(crate) fn wall_rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Kind, to_object: bool) -> bool {
     let Kind::Hole { kind, cb_diameter, cb_depth, opts, .. } = k else { return false };
     let doc = &app.session.doc;
-    let eval = |e: &str, k| doc.eval(e, k).ok();
     let mut entered = false;
     let mut row = |[id, label, mouth_id, mouth_label]: [&str; 4], angle: &mut String, seat: Option<f64>, depth: &str| {
         let field = Field::expr(id, label, angle, tr!("None")).with_quantity(Quantity::Angle).with_help(tr!("ui.hole_cb_angle_tip"));
@@ -402,7 +407,7 @@ pub(crate) fn wall_rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Kind, 
         }
     };
     if *kind == 1 {
-        let seat = recess_diameter(doc, opts, 1, cb_diameter, &eval);
+        let seat = recess_diameter(doc, opts, 1, cb_diameter, &as_cut(doc));
         row(["cb_angle", "ui.hole_cb_angle", "cb_mouth", "ui.hole_cb_mouth"], &mut opts.cb_angle, seat, cb_depth);
     }
     if far_side_offered(opts, to_object) && opts.far == 1 {

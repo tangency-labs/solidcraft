@@ -104,7 +104,7 @@ fn move_to(app: &SolveApp, d: &mut Dialog, hits: &[Hit], key: usize) -> bool {
 /// (a tapped hole's tap drill), each as it is cut with the print allowance (#36051).
 fn footprint(app: &SolveApp, d: &Dialog, base: Vec3, n: Vec3) -> Vec<Vec3> {
     let Kind::Hole { diameter, kind, cb_diameter, cb_depth, cs_diameter, opts, .. } = &d.kind else { return Vec::new() };
-    let eval = |e: &str, k| app.session.doc.eval(e, k).ok();
+    let eval = crate::dialogs_hole::as_cut(&app.session.doc);
     let mouth = match kind {
         1 => crate::dialogs_hole::rim_diameter(&app.session.doc, opts, 1, [cb_diameter, cb_depth], &eval).unwrap_or(0.0),
         2 => crate::dialogs_hole::recess_diameter(&app.session.doc, opts, 2, cs_diameter, &eval).unwrap_or(0.0),
