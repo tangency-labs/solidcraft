@@ -63,7 +63,6 @@ use solidcraft_feature_sheet_metal::{
     Surface, Tail, ZoneEnds, anchor_past_outer_sharp, curve_through, develop, fold, tear_slit,
 };
 use solidcraft_feature_sheet_metal::{DevelopError, JointRefusal, joint_words};
-use solidcraft_kernel::api::record::brep::Loop as Bounds;
 use solidcraft_kernel::api::record::brep::history::FaceOrigin;
 use solidcraft_kernel::{Body, FaceSurface, face_surface};
 
@@ -1552,7 +1551,7 @@ fn read_surfaces(
     let (tol, near) = ((size * 1e-6).max(1e-6), (size * 2e-3).max(1e-3));
     // How far an edge's curve may stray from the chord between two of the points it is read at.
     let sag = (size * 1e-4).max(1e-4);
-    let (count, edge_count) = (q.record().faces.len(), q.record().edges.len());
+    let (count, edge_count) = (b.face_count(), b.edge_count());
     let middle_of = |e: usize| q.edge_interval(e).and_then(|[t0, t1]| q.edge_at(e, 0.5 * (t0 + t1))).map(|d| d.0);
     let on_edge = |p: Vec3, e: usize| q.edge_distance(e, p, sag).is_some_and(|d| d <= near);
     let picked = |picks: &[Vec3], e: usize| picks.iter().any(|p| on_edge(*p, e));
@@ -2101,16 +2100,16 @@ fn read_surfaces(
     // and what they open onto, for a shell's or a plate's faces. Its outer loop is the panel's
     // outline: the faces round it are the sheet's rims or its other panels.
     let loops_of = |f: usize| -> Vec<(Vec<usize>, Opening)> {
-        let (Some(face), Some(Some((region, uses)))) = (q.record().faces.get(f), charts.get(f)) else { return Vec::new() };
+        let (Some(loops), Some(Some((region, uses)))) = (q.face_loops(f), charts.get(f)) else { return Vec::new() };
         let outer = |edges: &[usize]| {
             let first = edges.first().and_then(|e| uses.iter().find(|u| u.edge == *e)).and_then(|u| u.chart.first().copied());
             first.is_some_and(|c| region.outer.segs.iter().any(|s| s.point_at(s.closest_param(c).clamp(0.0, 1.0)).dist(c) <= tol * 100.0))
         };
-        face.loops
-            .iter()
+        loops
+            .into_iter()
             .filter_map(|l| match l {
-                Bounds::Edges { edges } => Some(edges.iter().map(|oe| oe.edge as usize).collect::<Vec<usize>>()),
-                Bounds::Vertex { .. } => None,
+                TopoLoop::Edges(edges) => Some(edges.into_iter().map(|(e, _)| e as usize).collect::<Vec<usize>>()),
+                TopoLoop::Vertex(_) => None,
             })
             .filter(|edges| !outer(edges))
             .map(|edges| {
@@ -2551,11 +2550,11 @@ fn read_surfaces(
     let mut engravings: BTreeMap<usize, Vec<Engraving>> = BTreeMap::new();
     let mut reached: BTreeSet<usize> = BTreeSet::new();
     for (&f, sf) in shaped.iter().filter(|_| !engraved.is_empty()) {
-        let (Some(face), Some(Some((region, uses)))) = (q.record().faces.get(f), charts.get(f)) else { continue };
+        let (Some(loops), Some(Some((region, uses)))) = (q.face_loops(f), charts.get(f)) else { continue };
         let point = at(face_point(&q, f).unwrap_or_default());
-        for l in &face.loops {
-            let Bounds::Edges { edges } = l else { continue };
-            let edges: Vec<usize> = edges.iter().map(|oe| oe.edge as usize).collect();
+        for l in loops {
+            let TopoLoop::Edges(edges) = l else { continue };
+            let edges: Vec<usize> = edges.into_iter().map(|(e, _)| e as usize).collect();
             let beside: Vec<usize> = edges.iter().filter_map(|e| pair(*e)).flat_map(|(x, y)| [x, y]).filter(|g| *g != f).collect();
             if !beside.iter().any(|g| engraved.contains(g)) {
                 continue;
@@ -4484,7 +4483,7 @@ pub fn bend_edge_names(st: &crate::ModelState, body: &str, pts: &[Vec3]) -> Vec<
     let q = Query::of(&b.body);
     let size = b.body.size();
     let (near, sag) = ((size * 2e-3).max(1e-3), (size * 1e-4).max(1e-4));
-    let edges = q.record().edges.len();
+    let edges = b.body.edge_count();
     let on = |p: &Vec3| (0..edges).any(|e| q.edge_distance(e, *p, sag).is_some_and(|d| d <= near));
     pts.iter().zip(crate::naming::edge_names_at(b, pts)).map(|(p, name)| if on(p) { name } else { String::new() }).collect()
 }
@@ -6949,6 +6948,150 @@ mod tests {
         let one = super::refused_joint_words(None, &["`F3`".to_string()], JointRefusal::RipOffOutline);
         assert!(one.starts_with("the edge on `F3` can't be cut open"), "{one}");
         assert!(nowhere.starts_with("an edge of the sheet can't be cut open"), "{nowhere}");
+    }
+
+    /// A plate 100 x 60 x 2 is measured as sheet and a bend point on each of its 12 edges gets that edge's name.
+    /// The same plate as a mesh body has no exact faces or edges: it is refused by name, has no
+    /// threaded hole to make plain, and none of its bend points gets a name.
+    #[test]
+    fn a_mesh_body_is_refused_as_sheet_and_its_bend_points_name_no_edge() {
+        let solid = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(100.0, 60.0, 2.0)).unwrap();
+        let shown = solid.mesh(&solidcraft_kernel::MeshTolerance::chord(0.01)).unwrap();
+        let mesh = solidcraft_kernel::mesh_body(&shown.positions, &shown.triangles).unwrap();
+        assert!(mesh.is_mesh());
+        let mut state = crate::ModelState::default();
+        for (name, body) in [("Plate", solid), ("Mesh", mesh)] {
+            state.bodies.push(crate::ModelBody::new(name.into(), body, 1));
+        }
+        let here = crate::assembly::IDENTITY;
+        let measured = |name: &str| super::measure_sheet_body(state.body(name).unwrap(), None, &[], &here);
+        assert!((measured("Plate").unwrap().thickness - 2.0).abs() < 1e-9);
+        let refused = measured("Mesh").unwrap_err().to_string();
+        assert!(refused.contains("a mesh body has no faces to convert"), "{refused}");
+        assert!(crate::plain_threaded_holes(&state.body("Mesh").unwrap().body).is_none());
+        // The middles of the plate's 12 edges, then the middle of its top, 30 mm from the nearest.
+        let mut points = Vec::new();
+        for z in [0.0, 2.0] {
+            points.extend([(50.0, 0.0), (50.0, 60.0), (0.0, 30.0), (100.0, 30.0)].map(|(x, y)| Vec3::new(x, y, z)));
+        }
+        points.extend([(0.0, 0.0), (100.0, 0.0), (0.0, 60.0), (100.0, 60.0)].map(|(x, y)| Vec3::new(x, y, 1.0)));
+        points.push(Vec3::new(50.0, 30.0, 2.0));
+        let mut names = super::bend_edge_names(&state, "Plate", &points);
+        assert_eq!(names.pop().as_deref(), Some(""));
+        let own: std::collections::BTreeSet<&String> = names.iter().filter(|n| !n.is_empty()).collect();
+        assert!(names.len() == 12 && own.len() == 12, "each edge its own name: {names:?}");
+        assert_eq!(super::bend_edge_names(&state, "Mesh", &points), vec![""; 13]);
+        assert!(super::bend_edge_names(&state, "Gone", &points).is_empty());
+    }
+
+    /// The search for modelled threads goes round a plate's wavy side, a freeform face, from its
+    /// edges. A body another kernel holds is asked for them, never for its record (#42580).
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_plate_without_a_record_is_searched_for_threads() {
+        use crate::midsurface::tests::no_record;
+        let wave = [(100.0, 0.0), (104.0, 15.0), (97.0, 30.0), (103.0, 45.0), (100.0, 60.0)].map(|(x, y)| Vec2::new(x, y));
+        let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
+        let mut segs = vec![line((0.0, 0.0), (100.0, 0.0))];
+        segs.extend(super::curve_through(&wave));
+        segs.extend([line((100.0, 60.0), (0.0, 60.0)), line((0.0, 60.0), (0.0, 0.0))]);
+        let outline = Region2 { outer: Loop2 { segs }, holes: Vec::new() };
+        let plate = solidcraft_kernel::extrude(&cad_values::Plane::XY, &[outline], 0.0, 2.0).unwrap().remove(0);
+        assert!((0..plate.face_count()).any(|f| super::face_surface(&plate, f).is_none()), "no freeform side");
+        let held = no_record::hold(&plate);
+        assert!(crate::plain_threaded_holes(&plate).is_none() && crate::plain_threaded_holes(&held).is_none());
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", solidcraft_kernel::record_reads().sites);
+
+        // A plate 60 x 25 x 3 with an M4 thread cut in a hole through it. The thread is found from
+        // the edges its faces share, and its faces are the same for a body another kernel holds.
+        use crate::{Document, FeatureKind, Model, Operation, dir_expr, point_expr};
+        let mut doc = Document::new("threaded plate");
+        let plate = FeatureKind::Box {
+            corner: point_expr(Vec3::ZERO),
+            length: "60".into(),
+            width: "25".into(),
+            height: "3".into(),
+            operation: Operation::NewBody,
+            centred: false,
+            turn: None,
+        };
+        let drill = FeatureKind::Cylinder {
+            base: point_expr(Vec3::new(30.0, 12.5, -1.0)),
+            axis: dir_expr(Vec3::Z),
+            radius: "1.65".into(),
+            height: "5".into(),
+            operation: Operation::Cut,
+            references: Vec::new(),
+        };
+        let mut thread = crate::eval::cost_tests::marking(Vec3::new(31.65, 12.5, 1.5));
+        if let FeatureKind::Thread { designation, modeled, .. } = &mut thread {
+            (*designation, *modeled) = (Some("M4".into()), true);
+        }
+        for kind in [plate, drill, thread] {
+            doc.add_feature(kind, None).unwrap();
+        }
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+        let threaded = model.state().bodies[0].body.clone();
+        let held = crate::sheet_surface_shadow::tests::sampled_once::hold(&threaded, true);
+        let (own, other) = (crate::plain_threaded_holes(&threaded).unwrap(), crate::plain_threaded_holes(&held).unwrap());
+        // Six sides and one plain hole.
+        assert_eq!((own.0.face_count(), other.0.face_count()), (7, 7));
+        assert_eq!(own.1, other.1);
+    }
+
+    /// A plate 100 x 60 x 2 with a pocket 20 x 10, 0.5 deep, in its top. Recognize reads it as one
+    /// panel with a recess, and Convert keeps the pocket as an engraving where its floor and walls
+    /// are picked: both find it from the loops of the top. A body another kernel holds that has no
+    /// record to give reads the same (#42580).
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_pocket_is_read_in_a_plate_without_a_record() {
+        use solidcraft_geom::Region2Geom;
+
+        use super::{ConvertRule, ReliefShape, SheetFaces};
+        use crate::midsurface::tests::no_record;
+        let solid = |lo: [f64; 3], hi: [f64; 3]| solidcraft_kernel::box_solid(lo.into(), hi.into()).unwrap();
+        let plate = solid([0.0; 3], [100.0, 60.0, 2.0]);
+        let pocket = solid([40.0, 25.0, 1.5], [60.0, 35.0, 3.0]);
+        let part = solidcraft_kernel::boolean(&plate, &pocket, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap();
+        assert_eq!(part.face_count(), 11);
+        let own = crate::ModelBody::new("Plate".into(), part, 1);
+        let mut held = crate::ModelBody::new("Plate".into(), no_record::hold(&own.body), 1);
+        held.names = crate::naming::NameCell::known(crate::naming::face_names(&own));
+        let rule = ConvertRule {
+            thickness: 2.0,
+            k_factor: 0.5,
+            bend_radius: 2.0,
+            gap: 0.1,
+            corner_relief: ReliefShape::Notch,
+            corner_relief_size: 1.0,
+            relief_width: 1.0,
+            relief_depth: 1.0,
+            bend_relief: crate::sheet::BendReliefShape::Rectangular,
+        };
+        let top = [Vec3::new(10.0, 10.0, 2.0)];
+        let floor_and_walls = [(50.0, 30.0, 1.5), (40.0, 30.0, 1.75), (60.0, 30.0, 1.75), (50.0, 25.0, 1.75), (50.0, 35.0, 1.75)];
+        let engrave = floor_and_walls.map(|(x, y, z)| Vec3::new(x, y, z));
+        let here = crate::assembly::IDENTITY;
+        let read = |mb: &crate::ModelBody, faces: SheetFaces, engrave: &[Vec3]| {
+            let c = super::convert_surfaces(mb, &|_| Ok(rule), &[], faces, engrave, false, &here).unwrap();
+            (c.faces, c.sheet, c.recesses, c.thickness, c.own_thickness, c.notes)
+        };
+        let recognize = |mb: &crate::ModelBody| read(mb, SheetFaces::Sheet { face: Some(top[0]), skip: &[], keep_radii: false }, &[]);
+        let convert = |mb: &crate::ModelBody| read(mb, SheetFaces::Picked(&top), &engrave);
+
+        let (faces, _, _, _, thickness, _) = recognize(&own);
+        assert_eq!((faces.len(), thickness), (1, Some(2.0)));
+        assert_eq!(format!("{:?}", recognize(&held)), format!("{:?}", recognize(&own)));
+        assert_eq!(held.body.held_record_reads(), Some((false, 0)), "recognized: {:?}", solidcraft_kernel::record_reads().sites);
+
+        let (faces, _, recesses, ..) = convert(&own);
+        assert_eq!((faces.len(), recesses.len()), (1, 1));
+        assert!((recesses[0].depth - 0.5).abs() < 1e-9 && (recesses[0].region.area() - 200.0).abs() < 1e-6, "{recesses:?}");
+        assert_eq!(format!("{:?}", convert(&held)), format!("{:?}", convert(&own)));
+        assert_eq!(held.body.held_record_reads(), Some((false, 0)), "converted: {:?}", solidcraft_kernel::record_reads().sites);
     }
 
     #[test]
