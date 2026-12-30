@@ -4565,6 +4565,29 @@ fn placed_names(s: &Session) -> Vec<String> {
     names
 }
 
+#[test]
+fn update_links_keeps_each_step_copy_when_two_repeated_products_exchange_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let step = dir.path().join("board.step");
+    export_step_parts(&step, STEP_V1);
+    let mut s = Session::default();
+    let top = run(&mut s, "file.insert_step", json!({"path": step, "flatten": false}))["component"].as_u64().unwrap();
+    let tp = component(&s, "TP");
+    let c = component(&s, "C");
+    let pins = placements(&s, tp, top);
+    let capacitors = placements(&s, c, top);
+    assert_eq!((pins.len(), capacitors.len()), (2, 2));
+    let mut reversed = STEP_V1.to_vec();
+    reversed.reverse();
+    for order in [reversed.as_slice(), STEP_V1] {
+        export_step_parts(&step, order);
+        run(&mut s, "component.update_links", json!({}));
+        assert_eq!(boxes(&s), step_v1_boxes());
+        assert_eq!(placements(&s, tp, top), pins);
+        assert_eq!(placements(&s, c, top), capacitors);
+    }
+}
+
 /// Update Links on a STEP file in which a part placed twice is now placed once, beside a new
 /// part, gives what a new insert of the file gives (#37184).
 #[test]
