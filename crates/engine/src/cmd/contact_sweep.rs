@@ -35,6 +35,11 @@ const SWEEP_SOLID_GAP_POLLS: usize = 256 * 1024;
 /// Most exact intersections one joint drive works out: one per pair of bodies whose exact boxes
 /// meet, at each sample and bisection step.
 pub(super) const MAX_INTERSECTIONS: usize = 2048;
+/// Work (kernel polls) the first depth search of a pair may take in [`ContactGeometry::hits`], before the
+/// volume the bodies share is asked. Where no face or axis of the two tells them apart at once (a part
+/// turned a little off the one it lies on), the search halves their faces until the depth is enclosed, up
+/// to the kernel's own cap, though most such pairs share no volume at all (#45062).
+const QUICK_DEPTH_WORK: usize = 1_024;
 /// Most pairs of outline segments one joint drive compares; flat parts past it are intersected as the
 /// others are.
 const MAX_COMPARED: usize = 500_000_000;
@@ -451,10 +456,19 @@ pub(super) struct ContactGeometry {
     cleared: Cleared,
 }
 
-/// How deep two bodies (by index) were last measured passing into each other, with the frames
-/// that placed them then. A geometry's bodies never change, so the same frames, to the bit, place
-/// the same solids and give the same answer again.
-type Measured = RefCell<HashMap<(usize, usize), (Mat, Mat, ContactDepth, usize)>>;
+/// What was last found of each pair of bodies (by index), with the frames that placed them then. A
+/// geometry's bodies never change, so the same frames, to the bit, place the same solids and give the
+/// same answer again.
+#[derive(Clone, Default)]
+struct Measured {
+    /// How deep they pass into each other, and the work it took.
+    depths: RefCell<HashMap<(usize, usize), (Mat, Mat, ContactDepth, usize)>>,
+    /// Where a short search left their depth open ([`ContactGeometry::depth_unless_clear`]).
+    open: RefCell<HashMap<(usize, usize), (Mat, Mat)>>,
+    /// The volume they share, or why it was not worked out: a pair that a short search leaves open is asked
+    /// for it before the full search, and again where the volume of a collision is reported.
+    volumes: RefCell<HashMap<(usize, usize), (Mat, Mat, std::result::Result<f64, String>)>>,
+}
 
 /// For pairs of bodies (by index) decided and found clear, where they were last.
 type Cleared = RefCell<HashMap<(usize, usize), ClearAt>>;
@@ -1732,6 +1746,9 @@ impl ContactGeometry {
         let mut found: BTreeSet<(MemberKey, MemberKey)> = BTreeSet::new();
         let mut undecided = BTreeSet::new();
         let mut booleans = MAX_INTERSECTIONS;
+        // Counted apart, so that the volumes asked after a short search leave the pairs a full one does not
+        // decide as many as they had. Past it a pair is searched in full.
+        let mut quick_booleans = MAX_INTERSECTIONS;
         let frames = self.frames(s)?;
         for (i, (_, _, oa, ob)) in self.pairs.iter().enumerate() {
             // Members already found colliding need no more of their bodies tested.
@@ -1739,7 +1756,9 @@ impl ContactGeometry {
             if found.contains(&key) {
                 continue;
             }
-            let depth = self.depth(i, &frames, work, budget, None)?;
+            let Some(depth) = self.depth_unless_clear(i, &s.doc, &frames, work, budget, &mut quick_booleans)? else {
+                continue;
+            };
             // A bracket that does not decide (a face without a depth enclosure, or a depth at the
             // tolerance) leaves the pair to the exact test the drive uses: shared volume.
             let hit = if depth.lower > depth.tolerance {
@@ -1878,20 +1897,80 @@ impl ContactGeometry {
             return Ok(0.0);
         }
         *booleans = booleans.checked_sub(1).ok_or_else(|| format!("the check's {max_booleans} body intersections ran out"))?;
-        intersection_volume((&ba.body, fa), (&bb.body, fb))
-            .map_err(|e| format!("the intersection of {} and {} could not be made ({e})", ba.name, bb.name))
+        let known = |v: &(Mat, Mat, _)| same_bits(&v.0, &fa) && same_bits(&v.1, &fb);
+        if let Some((_, _, volume)) = self.measured.volumes.borrow().get(&(ia, ib)).filter(|v| known(v)) {
+            return volume.clone();
+        }
+        #[cfg(test)]
+        counts::intersected();
+        let volume = intersection_volume((&ba.body, fa), (&bb.body, fb))
+            .map_err(|e| format!("the intersection of {} and {} could not be made ({e})", ba.name, bb.name));
+        self.measured.volumes.borrow_mut().insert((ia, ib), (fa, fb, volume.clone()));
+        volume
     }
 
     /// Bracket the depth of the bodies of pair `i` in the given placement. A
     /// pair whose bodies stand where they stood when it was last measured, to the bit, is answered
     /// as it was then (a part held still while another moves): its work is counted all the same.
     fn depth(&self, i: usize, frames: &[Mat], work: &mut usize, budget: usize, tolerance: Option<f64>) -> Result<ContactDepth> {
+        self.depth_within(i, frames, work, budget, tolerance, usize::MAX)?.ok_or_else(|| limit(OUT_OF_COLLISION_WORK))
+    }
+
+    /// The depth of the bodies of pair `i`, placed by `frames` as `doc` places them, or `None` where a
+    /// short search ([`QUICK_DEPTH_WORK`]) leaves it open and they share no volume: they do not pass into
+    /// each other. Any other pair is searched in full, and counts the work of that search alone: one that
+    /// shares volume (its depth is reported, and one within the tolerance is no collision), and one whose
+    /// intersection fails or is past `booleans`.
+    fn depth_unless_clear(
+        &self,
+        i: usize,
+        doc: &Document,
+        frames: &[Mat],
+        work: &mut usize,
+        budget: usize,
+        booleans: &mut usize,
+    ) -> Result<Option<ContactDepth>> {
+        // With less left than the short search takes, the budget ends the check as a full one does.
+        if budget.saturating_sub(*work) <= QUICK_DEPTH_WORK {
+            return self.depth(i, frames, work, budget, None).map(Some);
+        }
+        let here = self.pair_bodies(i).and_then(|(a, b)| Some(((a, b), (*frames.get(a)?, *frames.get(b)?))));
+        let still = here
+            .is_some_and(|(pair, (fa, fb))| self.measured.open.borrow().get(&pair).is_some_and(|(xa, xb)| same_bits(xa, &fa) && same_bits(xb, &fb)));
+        if !still {
+            if let Some(depth) = self.depth_within(i, frames, work, budget, None, QUICK_DEPTH_WORK)? {
+                return Ok(Some(depth));
+            }
+            if let Some((pair, at)) = here {
+                self.measured.open.borrow_mut().insert(pair, at);
+            }
+        }
+        // Counted against `booleans` for a still pair too: what is found does not depend on the positions
+        // asked before.
+        if self.pair_volume(i, doc, booleans) != Ok(0.0) {
+            return self.depth(i, frames, work, budget, None).map(Some);
+        }
+        *work += QUICK_DEPTH_WORK;
+        Ok(None)
+    }
+
+    /// [`ContactGeometry::depth`], or `None` when the search is still open after `most` work, which is then
+    /// not counted.
+    fn depth_within(
+        &self,
+        i: usize,
+        frames: &[Mat],
+        work: &mut usize,
+        budget: usize,
+        tolerance: Option<f64>,
+        most: usize,
+    ) -> Result<Option<ContactDepth>> {
         let Some((a, b, _, _)) = self.pairs.get(i) else { return Err(limit("invalid contact geometry pair")) };
         let (Some(ba), Some(bb), Some(fa), Some(fb)) = (self.bodies.get(*a), self.bodies.get(*b), frames.get(*a), frames.get(*b)) else {
             return Err(limit("invalid contact geometry pair"));
         };
         let tol = tolerance.unwrap_or(1e-4 * ba.size.max(bb.size).max(1.0));
-        if let Some((depth, cost)) = self.measured.try_borrow().ok().and_then(|m| {
+        if let Some((depth, cost)) = self.measured.depths.try_borrow().ok().and_then(|m| {
             m.get(&(*a, *b))
                 .filter(|(xa, xb, depth, _)| same_bits(xa, fa) && same_bits(xb, fb) && depth.tolerance.to_bits() == tol.to_bits())
                 .map(|k| (k.2, k.3))
@@ -1901,16 +1980,23 @@ impl ContactGeometry {
                 return Err(limit(OUT_OF_COLLISION_WORK));
             }
             *work += cost;
-            return Ok(depth);
+            return Ok(Some(depth));
         }
-        let allowed = budget.saturating_sub(*work);
+        let left = budget.saturating_sub(*work);
+        let allowed = left.min(most);
         let mut remaining = allowed;
         let depth = solidcraft_kernel::penetration_at(&ba.body, fa, &bb.body, fb, tol, &mut remaining);
         let cost = allowed.saturating_sub(remaining);
         #[cfg(test)]
+        counts::depth_work(cost);
+        let depth = depth?;
+        if allowed < left && matches!(depth, Penetration::WorkLimit) {
+            return Ok(None);
+        }
+        #[cfg(test)]
         MEASURED.with(|c| c.set(c.get() + usize::from(cost > 0)));
         *work += cost;
-        let depth = match depth? {
+        let depth = match depth {
             Penetration::Bracket([lower, upper]) => ContactDepth { lower, upper, tolerance: tol },
             // No depth can be ruled in or out from this pair's geometry.
             Penetration::Undecided => ContactDepth { lower: 0.0, upper: f64::INFINITY, tolerance: tol },
@@ -1920,10 +2006,10 @@ impl ContactGeometry {
             }
             _ => return Err(limit("unsupported contact depth result")),
         };
-        if let Ok(mut m) = self.measured.try_borrow_mut() {
+        if let Ok(mut m) = self.measured.depths.try_borrow_mut() {
             m.insert((*a, *b), (*fa, *fb, depth, cost));
         }
-        Ok(depth)
+        Ok(Some(depth))
     }
 }
 
@@ -2565,8 +2651,30 @@ pub(crate) mod counts {
         static RESTS: Cell<usize> = const { Cell::new(0) };
         /// Solid gap searches that used up their allowance and left the pair to its triangles.
         static SOLID_RUN_OUTS: Cell<usize> = const { Cell::new(0) };
+        /// Work spent searching for the depth of pairs.
+        static DEPTH_WORK: Cell<usize> = const { Cell::new(0) };
+        /// Intersections made for the volume two bodies share.
+        static INTERSECTED: Cell<usize> = const { Cell::new(0) };
         /// Pairs of bodies whose gap was measured, on their solids or their triangles.
         static GAPS_MEASURED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn intersected() {
+        INTERSECTED.with(|c| c.set(c.get() + 1));
+    }
+
+    /// Intersections made for the volume two bodies share since the last call.
+    pub(crate) fn take_intersected() -> usize {
+        INTERSECTED.with(|c| c.replace(0))
+    }
+
+    pub(crate) fn depth_work(cost: usize) {
+        DEPTH_WORK.with(|c| c.set(c.get().saturating_add(cost)));
+    }
+
+    /// Work spent searching for the depth of pairs since the last call.
+    pub(crate) fn take_depth_work() -> usize {
+        DEPTH_WORK.with(|c| c.replace(0))
     }
 
     /// Has every direction of a body read with the first, or each when a pair first needs it.
