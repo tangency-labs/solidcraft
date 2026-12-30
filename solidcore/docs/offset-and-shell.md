@@ -103,8 +103,8 @@ tangent continuous, or `joint_meeting` proves that the offsets of its two sides 
 tolerance ε of each other), plus knots inserted where the bound is too large. The gap at a joint
 whose normals differ by θ is 2 |d| sin(θ/2), and G cannot fit it away: one net is certified
 against both sides. `joint_meets` asks sin θ ≤ ε / (2√2 |d|), and G takes one side's point there.
-A fitted face can turn a little more than that at one of its own knots (solidcraft#41656); up to a
-gap of ε, G takes the point half way between the two, so neither side is farther than ε/2 from it.
+A fitted face can turn a little more than that at one of its own knots; up to a gap of ε, G takes
+the point half way between the two, so neither side is farther than ε/2 from it.
 Past that the joint is a crease and the offset is refused. Where such a joint crosses another, G
 takes the mean of the four offsets that meet there, and the face is refused unless each is within
 ε/√2 of it (`crossings_meet`): what two joints proved by `joint_meets` can leave. A seam is a joint too:
