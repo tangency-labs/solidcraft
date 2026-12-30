@@ -1548,11 +1548,10 @@ fn flatten<'a>(
     }
     // A body has one look, so it is see-through only as far as its least see-through mesh, and
     // opaque with a mesh that names no colour.
-    if !o.triangles.is_empty() {
+    if !used.is_empty() {
         let through = look.map_or(0.0, |[.., a]| 1.0 - fraction(a));
-        // Only this object's triangles so far: it is the body's first mesh.
-        let first = out.triangles.len() == o.triangles.len();
-        out.transparency = if first { through } else { out.transparency.min(through) };
+        // No vertices before this object's: it is the body's first mesh.
+        out.transparency = if base == 0 { through } else { out.transparency.min(through) };
     }
     stack.push((part, id));
     for c in &o.components {
