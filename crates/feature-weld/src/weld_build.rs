@@ -5784,9 +5784,12 @@ const BLEND_NOT_BUILT: WeldBuildRefusal = WeldBuildRefusal::NotBuiltYet(
 const HALVES_APART: WeldBuildRefusal = WeldBuildRefusal::NotBuiltYet("a face set on each half, across a gap between two parts");
 
 /// How many picks of the fillet `s` are of a kind it does not read (a gap face in `groove`, a hole in
-/// `hole`: SY26).
+/// `hole`: SY26). A pick it also has in `line` is read: the other side's own fillet behind a groove
+/// weld has the groove's faces in `groove` and in `line` ([`WeldSettings::other_settings`]).
 fn other_kinds(s: &WeldSettings) -> usize {
-    s.picks.iter().filter(|(kind, _)| !["line", "start"].contains(&kind.as_str())).map(|(_, picks)| picks.len()).sum()
+    let line = s.picks.get("line").map_or(&[][..], Vec::as_slice);
+    let others = s.picks.iter().filter(|(kind, _)| !["line", "start"].contains(&kind.as_str()));
+    others.flat_map(|(_, picks)| picks).filter(|pick| !line.contains(pick)).count()
 }
 /// One side of a fillet, and the `start` pick its intermittent lengths chose afresh; its lengths
 /// `shift` mm on, the other side's row when `second` ([`row_of`]). `around`: the joints all

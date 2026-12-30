@@ -364,6 +364,34 @@ fn a_fillet_tells_a_pick_it_does_not_read_weldpicksunread() {
     assert!(got.notices.contains(&WeldNotice::PicksSkipped { count: 1 }), "{:?}", got.notices);
 }
 
+/// A bevel groove weld on both sides whose other side is a fillet of its own, legs 4: the fillet
+/// reads its joint from the groove's two faces, the bevel and the base, so neither is left out; a
+/// pick that neither side reads (the base's underside in `hole`) is the one pick told. The fillet
+/// lies behind the stem, in the corner of its plain side (y 0) and the base: 4 x 4 / 2 x 120 = 960 mm3.
+#[test]
+fn a_groove_with_its_own_fillet_behind_tells_only_a_pick_neither_side_reads() {
+    let (base, stem) = bevelled_t();
+    let bevel = stem.face_hits_by_ray([60.0, 20.0, 6.0], [0.0, -1.0, 0.0]).unwrap()[0];
+    let (top, under) = ([60.0, 30.0, 0.0], [60.0, 30.0, -12.0]);
+    let groove = vec![face("stem", bevel.face, bevel.point), face("base", face_at(&base, UP, top), top)];
+    let hole = vec![face("base", face_at(&base, [0.0, 0.0, -1.0], under), under)];
+    for (picks, left_out) in [(vec![("groove", groove.clone())], None), (vec![("groove", groove), ("hole", hole)], Some(1))] {
+        let s = saved("butt", &[("h", 1.0)], picks, |s| {
+            (s.groove, s.face, s.both_sides) = ("bevel".into(), "flat".into(), true);
+            let size = [("z".to_owned(), 4.0)].into_iter().collect();
+            s.other_side = Some(WeldOtherSide { weld_type: "fillet".into(), size, ..WeldOtherSide::of(s) });
+        });
+        let got = build_weld(&s, &[("stem", &stem), ("base", &base)]).unwrap_or_else(|e| panic!("{e}"));
+        let told = got.notices.iter().find_map(|n| if let WeldNotice::PicksSkipped { count } = n { Some(*count) } else { None });
+        assert_eq!(told, left_out, "{:?}", got.notices);
+        assert!(!got.notices.iter().any(|n| matches!(n, WeldNotice::OtherSideNotBuilt { .. })), "{:?}", got.notices);
+        let behind: Vec<&Body> = got.bodies.iter().filter(|b| b.exact_bounds().unwrap().max.y <= 1e-6).collect();
+        let [fillet] = behind[..] else { panic!("{} beads behind the stem", behind.len()) };
+        let v = fillet.volume_at(1e-9).unwrap();
+        assert!((v - 960.0).abs() <= 1e-6 * 960.0, "{v}");
+    }
+}
+
 /// Blended toes on a fillet (ISO 2553:2019 Table 3 No. 4, his go of 18 Dec): legs 5 on a T,
 /// flat, each toe run out 2 over its part by the circle tangent to the part and to the face
 /// (`prism::fill`'s run-out): the section's area in closed form, all along the 40 of the T. A
