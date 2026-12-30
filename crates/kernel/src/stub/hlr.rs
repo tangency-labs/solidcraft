@@ -53,6 +53,12 @@ impl Prepared {
         match self.never {}
     }
 
+    /// Whether `face` is made ready for its silhouettes.
+    #[must_use]
+    pub fn prepared_face(&self, face: usize) -> bool {
+        match self.never {}
+    }
+
     /// Leave the named record edges out of the drawing.
     pub fn omit_edges(&mut self, edges: impl IntoIterator<Item = usize>) {
         let _ = edges.into_iter();
