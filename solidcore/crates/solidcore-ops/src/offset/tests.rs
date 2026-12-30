@@ -34893,42 +34893,69 @@ fn turned_wall(b: &Body, points: [[f64; 2]; 4]) -> usize {
 /// the end, and the wall out to radius 17 at height 10.
 const GROOVED_44991: [[f64; 2]; 4] = [[10.0, 0.0], [12.0, 0.3], [13.0, -6.0], [17.0, 10.0]];
 
+/// What holds for a turned wall of [`turned_under_a_groove`] moved out by `d`, however the meeting
+/// at the flat end's own edge comes out: the move is refused (the surfaces meet nowhere near
+/// their edge) and the body is left as it was, or it is built, valid, and larger than it was by
+/// `d` times the wall's area to within 0.2 (a crest cut away is 146 below that).
+fn refused_or_grown_by_its_wall(points: [[f64; 2]; 4], d: f64) {
+    let b = turned_under_a_groove(points);
+    let before = b.to_record().unwrap().0;
+    let base = volume(&b);
+    let counts = b.counts().unwrap();
+    let o = order(&b);
+    let wall = turned_wall(&b, points);
+    let area = b.face_area(&o, wall, 1e-8).unwrap();
+    match offset_faces(&b, &o, &[wall], d) {
+        Err(error) => {
+            assert!(
+                matches!(
+                    error,
+                    Error::OffsetRefused {
+                        why: crate::OffsetRefusal::FacesApart,
+                        ..
+                    }
+                ),
+                "by {d}: {error:?}"
+            );
+            let text = error.to_string();
+            assert!(
+                text.contains("its new surface and a neighbour's meet nowhere near their edge"),
+                "by {d}: {text}"
+            );
+            assert_eq!(b.to_record().unwrap().0, before, "by {d}");
+        }
+        Ok(()) => {
+            let got = volume(&b);
+            assert!(got > base, "by {d}: {got} from {base}");
+            let want = base + d * area;
+            assert!((got - want).abs() < 0.2, "by {d}: {got} vs {want}");
+            assert_eq!(b.counts().unwrap(), counts, "by {d}");
+            assert!(b.is_manifold_solid().unwrap(), "by {d}");
+            let report = b.check(crate::CheckLevel::All).unwrap();
+            assert_eq!(report.failures, 0, "by {d}: {}", report.text);
+        }
+    }
+    b.check_solid().unwrap();
+}
+
 /// solidcraft#44991: the wall moved out by less than the groove is deep. The moved wall meets
 /// the flat end's plane three times: at the end's own edge moved (radius 10.030 at 0.004), where
-/// the groove comes up again (10.256, crossed the other way) and past the crest (13.638). The
-/// intersection gives the first without length between about 0.001 and 0.005, the second is
-/// no candidate, and the third was taken: the crest was cut away without a message (7623.610 at
-/// 0.004, where pi times the integral of the moved wall's radius squared from the first meeting
-/// gives 7770.067). The move is refused there at the end's face and the part is left as it was.
+/// the groove comes up again (10.256, crossed the other way) and past the crest (13.638). In
+/// SolidCraft the intersection gives the first without length between about 0.001 and 0.005, the
+/// second is no candidate, and the third was taken: the crest was cut away without a message
+/// (7623.610 at 0.004, where pi times the integral of the moved wall's radius squared from the
+/// first meeting gives 7770.067). The move is refused there at the end's face and the part is
+/// left as it was. The body built here is not SolidCraft's where that matters (the first meeting
+/// comes out with its length, and the move is built), so this holds what is true of both; the
+/// refusal on SolidCraft's own part is pinned by its engine test
+/// `a_turned_wall_moved_out_less_than_its_groove_is_deep_is_refused_and_the_part_kept`.
 #[test]
 fn a_turned_wall_moved_less_than_its_groove_is_deep_keeps_its_crest_or_is_refused() {
     all_fixes();
+    let b = turned_under_a_groove(GROOVED_44991);
+    assert!((volume(&b) - 7764.659).abs() < 1e-3, "{}", volume(&b));
     for d in [0.001, 0.004, 0.005] {
-        let b = turned_under_a_groove(GROOVED_44991);
-        let before = b.to_record().unwrap().0;
-        let o = order(&b);
-        let wall = turned_wall(&b, GROOVED_44991);
-        let error = offset_faces(&b, &o, &[wall], d).unwrap_err();
-        assert!(
-            matches!(
-                error,
-                Error::OffsetRefused {
-                    face: Some(_),
-                    why: crate::OffsetRefusal::FacesApart,
-                }
-            ),
-            "by {d}: {error:?}"
-        );
-        let text = error.to_string();
-        assert!(
-            text.contains("its new surface and a neighbour's meet nowhere near their edge"),
-            "by {d}: {text}"
-        );
-        // (never the part without its crest, 146 below)
-        let left = volume(&b);
-        assert!((left - 7764.659).abs() < 1e-3, "by {d}: {left}");
-        assert_eq!(b.to_record().unwrap().0, before, "by {d}");
-        b.check_solid().unwrap();
+        refused_or_grown_by_its_wall(GROOVED_44991, d);
     }
 }
 
@@ -34962,25 +34989,13 @@ fn a_turned_wall_moved_past_or_short_of_that_range_is_built_as_before() {
 }
 
 /// solidcraft#44991: the part of #40062 (a little smaller, its crest and groove alike) shows the
-/// same from 0.001 to 0.0045, and is refused the same way.
+/// same in SolidCraft from 0.001 to 0.0045. Here, as above: refused and left as it was, or built
+/// with its crest.
 #[test]
-fn another_turned_wall_moved_less_than_its_groove_is_deep_is_refused() {
+fn another_turned_wall_moved_less_than_its_groove_is_deep_keeps_its_crest_or_is_refused() {
     all_fixes();
-    let points = [[9.81, 0.0], [11.91, 0.27], [13.35, -6.42], [16.9, 10.0]];
-    let b = turned_under_a_groove(points);
-    let before = b.to_record().unwrap().0;
-    let o = order(&b);
-    let wall = turned_wall(&b, points);
-    let error = offset_faces(&b, &o, &[wall], 0.004).unwrap_err();
-    assert!(
-        matches!(
-            error,
-            Error::OffsetRefused {
-                why: crate::OffsetRefusal::FacesApart,
-                ..
-            }
-        ),
-        "{error:?}"
+    refused_or_grown_by_its_wall(
+        [[9.81, 0.0], [11.91, 0.27], [13.35, -6.42], [16.9, 10.0]],
+        0.004,
     );
-    assert_eq!(b.to_record().unwrap().0, before);
 }
