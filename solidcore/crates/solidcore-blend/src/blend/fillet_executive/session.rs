@@ -125,7 +125,7 @@ mod tangent_rollover;
 mod touching_rails;
 mod trace_reach;
 mod trim_at_creases;
-pub(in crate::blend) use trim_at_creases::straight_seam;
+pub(in crate::blend) use trim_at_creases::{planar_openings, straight_seam};
 mod two_offsets;
 pub(in crate::blend) use two_offsets::edge_section;
 
@@ -145,6 +145,9 @@ thread_local! {
     static OPEN_CHAINS_ONE_OFFSET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// How far this thread's traces go past the edge's end.
     static EDGE_TRACES: std::cell::Cell<EdgeTraces> = const { std::cell::Cell::new(EdgeTraces::RunOn) };
+    /// Whether [`watching_ends_elsewhere`] is running on this thread, and then whether the
+    /// blend built last has an end on another edge's ball.
+    static ENDS_ELSEWHERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// How many chains (or single edges) this thread has chamfered station by station that
     /// may be tried again with one offset ([`open_chains_held_stationwise`]).
     static OPEN_CHAINS_STATIONWISE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -180,7 +183,9 @@ pub(super) fn features_kept_in_fills() -> bool {
 /// along a face anywhere round the rim, taken at an enclosed upper bound of the wedge between
 /// the faces, so no station of an edge so enclosed is narrower; on an edge that cannot be
 /// enclosed it is the least at points along it. It reads the faces as flat across the edge, so
-/// it is approximate where a face bends there.
+/// it is approximate where a face bends there. A chamfer that rolls across a smooth edge
+/// also notes the least distance between its trimmed rails and its original edge, rather
+/// than inferring its width from the original faces' wedge.
 #[must_use]
 pub fn take_narrow_rim_chamfer() -> Option<[f64; 2]> {
     NARROW_RIM_CHAMFER.with(std::cell::Cell::take)
@@ -305,6 +310,49 @@ pub(crate) fn note_trace_past_the_edge() {
     if traces_watched() {
         EDGE_TRACES.with(|c| c.set(EdgeTraces::Watching(true)));
     }
+}
+
+/// `f`, noting on this thread where `watch` whether a blend it builds ends on the ball of another
+/// edge that the same two faces meet along ([`ends_elsewhere`]). Nothing is built differently.
+/// Without `watch`, nothing is noted in `f`.
+pub fn watching_ends_elsewhere<T>(watch: bool, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            ENDS_ELSEWHERE.with(|c| c.set(before));
+        }
+    }
+    let _restore = Restore(ENDS_ELSEWHERE.with(|c| c.replace(watch.then_some(false))));
+    f()
+}
+
+/// Whether the blend built last under [`watching_ends_elsewhere`] has a rail that ends on another
+/// edge's ball: a chamfer of one size held along a lone edge, whose edge does not lie between the
+/// two contacts at that end. False where nothing is watched.
+#[must_use]
+pub fn ends_elsewhere() -> bool {
+    ENDS_ELSEWHERE.with(std::cell::Cell::get) == Some(true)
+}
+
+/// Whether [`watching_ends_elsewhere`] is watching on this thread.
+pub(crate) fn ends_watched() -> bool {
+    ENDS_ELSEWHERE.with(std::cell::Cell::get).is_some()
+}
+
+/// The blend built last was given up: [`ends_elsewhere`] answers false until another has such an end.
+pub fn forget_ends_elsewhere() {
+    note_ends_elsewhere(false);
+}
+
+/// What [`ends_elsewhere`] answers from here on, where it is watched: a blend begun or given up
+/// has no such end, one with a rail's end on another edge's ball has.
+pub(crate) fn note_ends_elsewhere(met: bool) {
+    ENDS_ELSEWHERE.with(|c| {
+        if c.get().is_some() {
+            c.set(Some(met));
+        }
+    });
 }
 
 /// Count one chain taken station by station ([`open_chains_held_stationwise`]).
@@ -4169,7 +4217,8 @@ impl<'target> FilletSession<'target> {
             .executive
             .create_fillet_brep(k, &mut self.objects, error_info);
         self.objects.band_cut_cache = None;
-        res
+        res?;
+        self.note_rolled_chamfer_widths(k)
     }
 
     /// `GetPreviewFilletSurfaces`: `CreateFilletCorners` (its default null error info),
@@ -8613,9 +8662,11 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
         }
         Ok(true)
     }
-    fn geometry_mitred_corner_edges(
+    fn geometry_coupled_corner_edges(
         &self,
+        k: &Kernel,
         corner: FilletObject,
+        fitting: &[FilletObject],
     ) -> Result<Option<(FilletObject, FilletObject)>> {
         let FilletObject::Corner(id) = corner else {
             return Err(invalid("object is not a corner"));
@@ -8623,11 +8674,13 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
         let Some(corner) = self.corners.get(id.0 as usize) else {
             return Ok(None);
         };
-        // Couple two-edge mitred corners and TightCorner joins so `overflow_first` never splits
-        // a TightCorner bridge away from its flanking straight rounds on sharp acute noses.
+        // Mitres and tight bridges require a shared construction in both tries.
+        // With no fitting edges, report only those mandatory pairs. Fitting
+        // tangent joins with tilted side seams are additional retry candidates:
+        // their untrimmed rails do not prove the joined construction will build.
         let coupled = corner.tight_corner.is_some()
             || (corner.corner_type() == FilletCornerType::NByTwo && corner.is_mitre());
-        if !coupled {
+        if !coupled && (fitting.is_empty() || !corner.is_tangent_corner()) {
             return Ok(None);
         }
         let (first, second) = corner.filleted_edgeuses()?;
@@ -8639,7 +8692,14 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
                 EntityRef::Edge(edge),
             ))
         };
-        Ok(Some((edge(first)?, edge(second)?)))
+        let pair = (edge(first)?, edge(second)?);
+        if coupled {
+            return Ok(Some(pair));
+        }
+        if !fitting.contains(&pair.0) || !fitting.contains(&pair.1) {
+            return Ok(None);
+        }
+        Ok((!corner.join_has_square_side_seams(k, self.target)?).then_some(pair))
     }
     fn geometry_corner_blended_edges(&self, corner: FilletObject) -> Result<Vec<FilletObject>> {
         let FilletObject::Corner(id) = corner else {

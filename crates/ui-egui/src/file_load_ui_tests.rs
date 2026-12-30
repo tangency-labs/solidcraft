@@ -2850,7 +2850,7 @@ fn german_open_linked_design_statuses_keep_a_stitch_diagnostic_file_name() {
     let file = format!("{sentence}sc");
     let said = |app: &SolveApp| app.status.as_ref().map(|status| status.0.clone()).unwrap_or_default();
     crate::network_prompt::open_linked(&mut app, &json!({"file": file, "found": false}));
-    assert_eq!(said(&app), format!("Linked design not found: {file}"));
+    assert_eq!(said(&app), format!("Verknüpftes Design nicht gefunden: {file}"));
     assert!(!said(&app).contains(&stitch), "{}", said(&app));
     crate::network_prompt::open_linked(&mut app, &json!({"file": file, "found": null, "reason": "not allowed"}));
     assert_eq!(said(&app), format!("{file}: {}", crate::i18n::tr_diagnostic("not allowed")));
