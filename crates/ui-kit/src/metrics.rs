@@ -8,6 +8,38 @@ pub fn row_height() -> f32 {
     Tokens::get().control_height
 }
 
+/// The size of the icons in the ribbon and the Browser, on top of the interface scale: 100 % is the
+/// design's own size, the default. What holds the icons, and so their click areas, grows with them;
+/// text keeps its size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IconScale(u16);
+
+impl Default for IconScale {
+    fn default() -> Self {
+        Self(100)
+    }
+}
+
+impl IconScale {
+    /// The scales offered (1 = 100 %).
+    pub const RANGE: std::ops::RangeInclusive<f32> = 1.0..=2.0;
+
+    /// `scale` to the nearest percent, within [`Self::RANGE`]; the default when it is no number.
+    pub fn new(scale: f32) -> Self {
+        if scale.is_finite() { Self((scale.clamp(*Self::RANGE.start(), *Self::RANGE.end()) * 100.0).round() as u16) } else { Self::default() }
+    }
+
+    /// `points` at this scale.
+    pub fn of(self, points: f32) -> f32 {
+        points * f32::from(self.0) / 100.0
+    }
+
+    /// How many points larger than at 100 % something `points` large is.
+    pub fn more(self, points: f32) -> f32 {
+        points * f32::from(self.0.saturating_sub(100)) / 100.0
+    }
+}
+
 /// Feature heading height. Tokens: `form_header_height`.
 pub fn header_height() -> f32 {
     Tokens::get().form_header_height

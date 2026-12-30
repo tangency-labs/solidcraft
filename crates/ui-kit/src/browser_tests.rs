@@ -1465,3 +1465,72 @@ fn nested_rows_paint_indent_guides_under_ancestor_chevrons() {
         "component colour bar is preserved when the colour tab does not fit"
     );
 }
+
+/// #38925: the row, the eye and the area that takes its click grow with the icons, and the whole
+/// area shows while the pointer is over it.
+#[test]
+fn the_eye_grows_with_the_icons_and_shows_its_area() {
+    for (scale, eye_left) in [1.0, 1.5, 2.0].into_iter().flat_map(|s| [(s, false), (s, true)]) {
+        let ctx = context();
+        let icon_scale = crate::IconScale::new(scale);
+        let at = format!("scale {scale}, eye left {eye_left}");
+        let frame = |time: f64, events: Vec<Input>| {
+            solidcraft_ui_registry::clear_handles();
+            let mut out = crate::RowResp::default();
+            let input =
+                RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(300.0, 100.0))), time: Some(time), events, ..Default::default() };
+            raw_frame(&ctx, input, |ui| {
+                let row = Row {
+                    label: "Body",
+                    icon: "body",
+                    fold: Some(true),
+                    eye: Some(true),
+                    radio: Some(false),
+                    status: Some(Status::Warning),
+                    badges: &["lock"],
+                    eye_left,
+                    icon_scale,
+                    ..Default::default()
+                };
+                assert_eq!(tree_row_rect(ui, &row).height(), crate::TREE_ROW_HEIGHT + 16.0 * (scale - 1.0), "{at}: the row holds its icon");
+                out = tree_row(ui, ui.scope_id().with("row"), &row);
+            });
+            out
+        };
+        let eye = frame(0.0, Vec::new()).eye_rect.unwrap();
+        let area = || solidcraft_ui_registry::rect_of("eye_area:Body");
+        assert_eq!(eye.width(), 19.0 * scale, "{at}");
+        assert!(area().is_none(), "{at}: shown only under the pointer");
+        for (n, spot) in [eye.right_top() + vec2(-1.0, 2.0), eye.right_bottom() - vec2(1.0, 2.0)].into_iter().enumerate() {
+            let time = 1.0 + n as f64;
+            let press = |pressed| Input::PointerButton { pos: spot, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            frame(time, vec![Input::PointerMoved(spot)]);
+            frame(time + 0.02, Vec::new());
+            assert_eq!(area().unwrap().width(), eye.width(), "{at}: what shows is what takes the click");
+            frame(time + 0.04, vec![press(true)]);
+            let out = frame(time + 0.06, vec![press(false)]);
+            assert!(out.eye && !out.clicked && !out.radio, "{at}: a click at {spot:?} in {eye:?} is the eye's");
+        }
+    }
+}
+
+/// #38925: the buttons at a row's right end (Select and Update of a named selection) grow with the
+/// icons and stay inside the row. A compact row keeps its size.
+#[test]
+fn a_rows_buttons_grow_with_the_icons() {
+    for (scale, compact) in [(1.0, false), (1.5, false), (2.0, false), (2.0, true)] {
+        let ctx = context();
+        let at = format!("scale {scale}, compact {compact}");
+        let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(300.0, 100.0))), ..Default::default() };
+        let mut whole = Rect::NOTHING;
+        raw_frame(&ctx, input, |ui| {
+            let actions = [crate::TreeAction { icon: "select", hover_only: false, label: "Select", reason: None, target: "test:select" }];
+            let row = Row { label: "Set", actions: &actions, compact, icon_scale: crate::IconScale::new(scale), ..Default::default() };
+            whole = tree_row(ui, ui.scope_id().with("row"), &row).rect.unwrap();
+        });
+        let button = solidcraft_ui_registry::rect_of("test:select").unwrap();
+        let scale = if compact { 1.0 } else { scale };
+        assert_eq!(button.height(), 24.0 + 16.0 * (scale - 1.0), "{at}");
+        assert!(whole.expand(0.01).contains_rect(button), "{at}: {button:?} in {whole:?}");
+    }
+}

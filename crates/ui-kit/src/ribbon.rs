@@ -8,6 +8,7 @@
 //! gives ([`Handles`]).
 
 use crate::BackingTooltipExt as _;
+use crate::IconScale;
 use crate::type_face::RichTextExt as _;
 use egui::{Color32, FontId, Pos2, Rect, Sense, Stroke, pos2, vec2};
 use solidcraft_theme::{TabAccent, Tokens};
@@ -106,6 +107,9 @@ pub const GROUP_HEIGHT: f32 = 86.0;
 pub const BUTTON_HEIGHT: f32 = 60.0;
 pub const ICON_BUTTON_HEIGHT: f32 = 36.0;
 pub const ICON_GROUP_HEIGHT: f32 = 62.0;
+
+/// The side of a gallery cell's icon.
+const CELL_ICON: f32 = 15.0;
 
 pub const BUTTON_GAP: f32 = 3.0;
 pub const BUTTON_MIN_WIDTH: f32 = 54.0;
@@ -234,20 +238,28 @@ pub fn pressed(resp: &egui::Response) -> bool {
 
 /// The width of a gallery of `cells` cells. The standard ribbon's has two rows of at least three
 /// with labels (one row of at least six without); `small_icons` galleries are three rows high
-/// (one without labels) and only as wide as their cells.
-pub fn gallery_width(cells: usize, labels: bool, small_icons: bool) -> f32 {
-    if small_icons {
-        let rows = if labels { SMALL_ICON_ROWS } else { 1 };
-        cells.div_ceil(rows).max(1) as f32 * 26.0 - 2.0
-    } else if labels {
-        GALLERY_WIDTH + gallery_columns(true, cells).saturating_sub(3) as f32 * 27.0
-    } else {
-        gallery_columns(false, cells) as f32 * 27.0
-    }
+/// (one without labels) and only as wide as their cells. Larger icons widen every column.
+pub fn gallery_width(cells: usize, labels: bool, small_icons: bool, icons: IconScale) -> f32 {
+    let columns = match (small_icons, labels) {
+        (true, true) => cells.div_ceil(SMALL_ICON_ROWS).max(1),
+        (true, false) => cells.max(1),
+        (false, _) => gallery_columns(labels, cells),
+    };
+    let wider = columns as f32 * cell_growth(labels, small_icons, icons);
+    wider
+        + if small_icons {
+            let rows = if labels { SMALL_ICON_ROWS } else { 1 };
+            cells.div_ceil(rows).max(1) as f32 * 26.0 - 2.0
+        } else if labels {
+            GALLERY_WIDTH + gallery_columns(true, cells).saturating_sub(3) as f32 * 27.0
+        } else {
+            gallery_columns(false, cells) as f32 * 27.0
+        }
 }
 
 /// Cell `index` of a gallery whose top left corner is `at` (the group's top).
-pub fn gallery_cell(at: Pos2, index: usize, labels: bool, small_icons: bool) -> Rect {
+pub fn gallery_cell(at: Pos2, index: usize, labels: bool, small_icons: bool, icons: IconScale) -> Rect {
+    let grown = cell_growth(labels, small_icons, icons);
     let (column, line, offset, step) = if small_icons {
         let rows = if labels { SMALL_ICON_ROWS } else { 1 };
         (index / rows, index % rows, if labels { 3.0 } else { 10.0 }, vec2(26.0, 21.0))
@@ -259,7 +271,35 @@ pub fn gallery_cell(at: Pos2, index: usize, labels: bool, small_icons: bool) -> 
     } else {
         (3 + (index - 6) / 2, (index - 6) % 2, 6.0, vec2(27.0, 23.0))
     };
-    Rect::from_min_size(at + vec2(column as f32 * step.x, offset + line as f32 * step.y), vec2(24.0, 20.0))
+    // What the cells leave of the taller group is shared above and below them.
+    let rows = if labels { if small_icons { SMALL_ICON_ROWS } else { 2 } } else { 1 };
+    let offset = offset + (icons.more(button_icon_side(labels)) - rows as f32 * grown) / 2.0;
+    Rect::from_min_size(
+        at + vec2(column as f32 * (step.x + grown), offset + line as f32 * (step.y + grown)),
+        vec2(24.0, 20.0) + egui::Vec2::splat(grown),
+    )
+}
+
+/// How much larger a gallery's cells are drawn with larger icons: as much as their icons, as far as
+/// the rows of cells fit in the taller group.
+fn cell_growth(labels: bool, small_icons: bool, icons: IconScale) -> f32 {
+    let rows = match (labels, small_icons) {
+        (false, _) => 1.0,
+        (true, false) => 2.0,
+        (true, true) => SMALL_ICON_ROWS as f32,
+    };
+    icons.more(CELL_ICON).min(icons.more(button_icon_side(labels)) / rows)
+}
+
+/// The height of a group with its label row, and of the buttons in it: both are taller by what
+/// their icons are larger.
+pub fn group_height(labels: bool, icons: IconScale) -> f32 {
+    icons.more(button_icon_side(labels)) + if labels { GROUP_HEIGHT } else { ICON_GROUP_HEIGHT }
+}
+
+/// The height of a group's buttons ([`group_height`]).
+pub fn button_height(labels: bool, icons: IconScale) -> f32 {
+    icons.more(button_icon_side(labels)) + if labels { BUTTON_HEIGHT } else { ICON_BUTTON_HEIGHT }
 }
 
 /// The label row under a group's buttons; the small-icon ribbon's is lower, leaving room for
@@ -446,10 +486,11 @@ pub fn button_galley_weight(painter: &egui::Painter, label: &str, width: f32, co
     painter.layout_job(job)
 }
 
-/// The top of a button's label, `height` tall, in the button `whole`: below the icon, raised
-/// when it would otherwise run past the button's bottom edge (#8391).
+/// The top of a button's label, `height` tall, in the button `whole`: below the icon (a button with
+/// a larger icon is taller by as much), raised when it would otherwise run past the button's bottom
+/// edge (#8391).
 pub fn label_top(whole: Rect, height: f32) -> f32 {
-    (whole.top() + BUTTON_LABEL_TOP).min(whole.bottom() - BUTTON_LABEL_BOTTOM - height)
+    (whole.bottom() - (BUTTON_HEIGHT - BUTTON_LABEL_TOP)).min(whole.bottom() - BUTTON_LABEL_BOTTOM - height)
 }
 
 /// A group label's inset from the group's edges: the ribbon card's own inset, so their corners
@@ -500,6 +541,9 @@ pub struct Row<'a> {
     pub labels: bool,
     /// Galleries are three rows of small icons, filled column by column, over a lower label row.
     pub small_icons: bool,
+    /// The size of the icons: buttons and cells grow with them. The row's height is the caller's,
+    /// from [`group_height`].
+    pub icon_scale: IconScale,
     /// The active tab's accent: pressed buttons, open and running labels.
     pub accent: TabAccent,
     /// The last group leaves the mode (Finish): room is always kept for it, it never collapses,
@@ -721,7 +765,8 @@ fn handle(prefix: &str, key: &str) -> String {
 /// The side of a button's icon: the room around it, so the icon reads at a glance (#22061). 28
 /// points above a label, where the icon, centred 16 points down, ends where a two-line label
 /// (raised to fit the button, [`label_top`]) starts, and 32 points in an icon-only button, which
-/// fits its 36 points of height. The exit button takes the same room as the others.
+/// fits its 36 points of height. The exit button takes the same room as the others. This is the
+/// side at 100 % of [`Row::icon_scale`].
 pub fn button_icon_side(labels: bool) -> f32 {
     if labels { 28.0 } else { 32.0 }
 }
@@ -733,18 +778,26 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
     let painter = ui.painter().clone();
     let labels = row.labels;
     let h = &row.handles;
-    let button_height = if labels { BUTTON_HEIGHT } else { ICON_BUTTON_HEIGHT };
-    let group_height = if labels { GROUP_HEIGHT } else { ICON_GROUP_HEIGHT };
+    let icons = row.icon_scale;
+    let (button_height, group_height) = (button_height(labels, icons), group_height(labels, icons));
+    let side = icons.of(button_icon_side(labels));
+    // What the icons are larger by, which every button is taller by.
+    let taller = icons.more(button_icon_side(labels));
     let (top, right) = (rect.top(), rect.right());
     let mut px = rect.left();
     let sizes: Vec<PanelSize> = row
         .groups
         .iter()
         .map(|g| {
-            let mut buttons: Vec<ButtonSize> = g.buttons.iter().map(|b| b.size).collect();
+            // A button is never narrower than its icon; without labels that is all it holds.
+            let sized = |size: ButtonSize| match labels {
+                true => ButtonSize { width: size.width.max(side + 8.0), min_width: size.min_width.max(side + 8.0) },
+                false => ButtonSize { width: size.width + taller, min_width: size.min_width + taller },
+            };
+            let mut buttons: Vec<ButtonSize> = g.buttons.iter().map(|b| sized(b.size)).collect();
             if !g.cells.is_empty() {
                 // Pinned constraints join the gallery, which widens a column at a time.
-                let width = gallery_width(g.cells.len(), labels, row.small_icons);
+                let width = gallery_width(g.cells.len(), labels, row.small_icons, icons);
                 buttons.push(ButtonSize { width, min_width: width });
             }
             PanelSize { buttons, gallery: row.small_icons && !g.cells.is_empty() }
@@ -815,7 +868,7 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
                 painter.rect_filled(br, t.radius_sm, t.hover);
             }
             if let Some(icon) = group.icon {
-                let icon_rect = Rect::from_center_size(br.center() - vec2(0.0, 3.0), vec2(26.0, 26.0));
+                let icon_rect = Rect::from_center_size(br.center() - vec2(0.0, 3.0), egui::Vec2::splat(icons.of(26.0)));
                 crate::tint::button(&painter, br, t.radius_sm, t.toolbar, group.enabled);
                 crate::tint::icon(&painter, icon_rect, icon, f32::from(t.icon.a()) / 255.0);
             }
@@ -831,7 +884,7 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
             let mut br = whole;
             if b.split.is_some() {
                 if labels {
-                    br.max.y = whole.top() + 32.0;
+                    br.max.y = whole.top() + 32.0 + taller;
                 } else {
                     br.max.x -= 14.0;
                 }
@@ -875,9 +928,10 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
                 paint_reveal(&painter, whole, &accent, r.strength, true);
                 solidcraft_ui_registry::publish_rect(h.reveal, whole);
             }
-            let side = button_icon_side(labels);
-            let icon_rect =
-                Rect::from_center_size(pos2(br.center().x, whole.top() + if labels { 16.0 } else { button_height / 2.0 }), vec2(side, side));
+            let icon_rect = Rect::from_center_size(
+                pos2(br.center().x, whole.top() + if labels { 2.0 + side / 2.0 } else { button_height / 2.0 }),
+                vec2(side, side),
+            );
             crate::tint::button(&painter, whole, t.radius_sm, t.toolbar, b.enabled);
             crate::tint::icon(&painter, icon_rect, b.icon, if b.enabled && !b.planned { 1.0 } else { 0.35 });
             if !b.app_paints {
@@ -899,7 +953,7 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
                 });
             } else if let (Some(s), Some(split_id)) = (b.split, split_id) {
                 let ar = if labels {
-                    Rect::from_min_max(pos2(whole.left(), br.bottom() + 1.0), pos2(whole.right(), whole.top() + 49.0))
+                    Rect::from_min_max(pos2(whole.left(), br.bottom() + 1.0), pos2(whole.right(), whole.top() + 49.0 + taller))
                 } else {
                     Rect::from_min_max(pos2(br.right() + 1.0, whole.top()), whole.right_bottom())
                 };
@@ -947,11 +1001,11 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
             // A quiet rule sets the gallery apart from the large button before it.
             t.secondary_line(
                 &painter,
-                [pos2(button_x - 1.5, top + 8.0), pos2(button_x - 1.5, top + button_height.min(46.0))],
+                [pos2(button_x - 1.5, top + 8.0), pos2(button_x - 1.5, top + button_height.min(46.0 + taller))],
                 t.toolbar.lerp_to_gamma(t.border, 0.5),
             );
             for (index, c) in group.cells.iter().enumerate() {
-                let cell = gallery_cell(pos2(button_x, top), index, labels, row.small_icons);
+                let cell = gallery_cell(pos2(button_x, top), index, labels, row.small_icons, icons);
                 let resp = ui.interact(cell, ui.scope_id().with(("cmd", c.id)), Sense::click_and_drag());
                 let (fill, stroke) = if c.pressed {
                     if accent.color == t.accent {
@@ -970,7 +1024,8 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
                     solidcraft_ui_registry::publish_rect(h.reveal, cell);
                 }
                 crate::tint::button(&painter, cell, t.radius_sm, fill, c.enabled);
-                crate::tint::icon(&painter, Rect::from_center_size(cell.center(), vec2(15.0, 15.0)), c.icon, if c.enabled { 1.0 } else { 0.35 });
+                let icon_rect = Rect::from_center_size(cell.center(), egui::Vec2::splat(CELL_ICON + cell_growth(labels, row.small_icons, icons)));
+                crate::tint::icon(&painter, icon_rect, c.icon, if c.enabled { 1.0 } else { 0.35 });
                 for prefix in h.cell {
                     solidcraft_ui_registry::publish_target(&handle(prefix, c.id), cell);
                 }
@@ -1037,7 +1092,7 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
         // current layer counts, so a menu covering the group is no drop target.
         let over_button = ui.input(|input| input.pointer.hover_pos()).is_some_and(|p| slots.iter().any(|slot| slot.contains(p)));
         if !over_button && ui.rect_contains_pointer(group_rect) && egui::DragAndDrop::payload::<DragPayload>(ui.ctx()).is_some() {
-            crate::insertion_marker(&painter, group_rect.right() - 4.0, top + 4.0, top + 38.0);
+            crate::insertion_marker(&painter, group_rect.right() - 4.0, top + 4.0, top + 38.0 + taller);
             if ui.input(|input| input.pointer.any_released())
                 && let Some(d) = egui::DragAndDrop::take_payload::<DragPayload>(ui.ctx())
             {

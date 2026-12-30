@@ -204,6 +204,7 @@ pub use menu::MenuNumber;
 pub use menu::MenuOutput;
 pub use menu::rename_menu;
 pub use metrics::ContentWidth;
+pub use metrics::IconScale;
 pub use metrics::TableDensity;
 pub use metrics::compact_table_row_height;
 pub use metrics::dimension;

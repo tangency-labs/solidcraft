@@ -184,7 +184,7 @@ pub fn filter_button_at<R>(ui: &mut Ui, rect: egui::Rect, icon: &str, label: &st
 
 /// Quiet secondary action: a small, muted glyph with the normal full-size hit target.
 pub fn quiet_icon_button_at(ui: &mut Ui, rect: egui::Rect, icon: &str, label: &str) -> Response {
-    icon_button_presentation(ui, rect, icon, label, None, IconPresentation::Quiet)
+    icon_button_presentation(ui, rect, icon, label, None, IconPresentation::Quiet(crate::IconScale::default()))
 }
 
 /// A 22-point glyph that brightens without painting a hover background.
@@ -202,11 +202,24 @@ pub fn icon_button_colored(ui: &mut Ui, rect: egui::Rect, icon: &str, label: &st
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum IconPresentation {
+pub(crate) enum IconPresentation {
     Normal,
     Mirrored,
-    Quiet,
+    /// A 12-point glyph at this scale.
+    Quiet(crate::IconScale),
     Bare,
+}
+
+impl IconPresentation {
+    /// Where the glyph of a button at `rect` is drawn.
+    pub(crate) fn glyph(self, rect: egui::Rect) -> egui::Rect {
+        let t = Tokens::get();
+        match self {
+            Self::Bare => egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(22.0_f32.min(rect.width()).min(rect.height()))),
+            Self::Quiet(scale) => egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(scale.of(t.space_12))),
+            _ => rect.shrink(t.form_icon_inset),
+        }
+    }
 }
 
 fn icon_button_presentation(
@@ -221,8 +234,20 @@ fn icon_button_presentation(
     icon_button_with_id(ui, id, rect, icon, label, ink, presentation)
 }
 
-pub(super) fn quiet_icon_button_with_id(ui: &mut Ui, id: egui::Id, rect: egui::Rect, icon: &str, label: &str) -> Response {
-    icon_button_with_id(ui, id, rect, icon, label, None, IconPresentation::Quiet)
+/// [`quiet_icon_button_at`] with its glyph at `scale`, and its own `id` where the caller keeps one.
+pub(super) fn quiet_icon_button_scaled(
+    ui: &mut Ui,
+    id: Option<egui::Id>,
+    rect: egui::Rect,
+    icon: &str,
+    label: &str,
+    scale: crate::IconScale,
+) -> Response {
+    let presentation = IconPresentation::Quiet(scale);
+    match id {
+        Some(id) => icon_button_with_id(ui, id, rect, icon, label, None, presentation),
+        None => icon_button_presentation(ui, rect, icon, label, None, presentation),
+    }
 }
 
 fn icon_button_with_id(
@@ -271,17 +296,13 @@ fn icon_button_with_state(
     let paint = if presentation == IconPresentation::Mirrored { crate::icons::paint_ink_mirrored } else { crate::icons::paint_ink };
     paint(
         ui.painter(),
-        match presentation {
-            IconPresentation::Bare => egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(22.0_f32.min(rect.width()).min(rect.height()))),
-            IconPresentation::Quiet => egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(t.space_12)),
-            _ => rect.shrink(t.form_icon_inset),
-        },
+        presentation.glyph(rect),
         icon,
         ink.unwrap_or(if lit {
             t.selected_ink
         } else if response.hovered() || response.has_focus() {
             t.form_ink
-        } else if presentation == IconPresentation::Quiet {
+        } else if matches!(presentation, IconPresentation::Quiet(_)) {
             t.form_dim.lerp_to_gamma(t.control_fill, 0.35)
         } else {
             t.form_dim

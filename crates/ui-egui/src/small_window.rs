@@ -190,11 +190,11 @@ impl Fit {
 }
 
 /// The bands' heights in the ribbon's three forms, with the History's `history` band and `gap`.
-fn band_heights(history: Option<f32>, gap: f32) -> BandHeights {
+fn band_heights(icons: crate::ui_kit::IconScale, history: Option<f32>, gap: f32) -> BandHeights {
     BandHeights {
         bar: crate::ui_kit::app_bar::HEIGHT,
-        labelled: crate::toolbar::ribbon_height(true),
-        icons: crate::toolbar::ribbon_height(false),
+        labelled: crate::toolbar::ribbon_height(true, icons),
+        icons: crate::toolbar::ribbon_height(false, icons),
         tabs: crate::toolbar::TAB_ROW_HEIGHT + 1.0,
         history,
         gap,
@@ -210,10 +210,11 @@ pub(crate) fn update(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let window = ctx.content_rect().size();
     let panels = sized_panels(app);
-    let share = band_share(&band_heights(Some(crate::panel_runtime::strip_height()), SHELL_GAP));
+    let icons = crate::toolbar::icon_scale(app);
+    let share = band_share(&band_heights(icons, Some(crate::panel_runtime::strip_height()), SHELL_GAP));
     let gap = Container::for_layout(app.ui.layout, Surface::Chrome).gap();
     let history = panels.as_ref().and_then(|panels| panels.history);
-    let bands = bands(window.y, &band_heights(history.map(|(_, height)| height), gap), share);
+    let bands = bands(window.y, &band_heights(icons, history.map(|(_, height)| height), gap), share);
     let mut hidden: Vec<SizedPanel> = Vec::new();
     if let Some(panels) = &panels {
         let widths: Vec<f32> = panels.columns.iter().map(|(_, width)| *width).collect();

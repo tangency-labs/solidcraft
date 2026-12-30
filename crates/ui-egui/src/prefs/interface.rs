@@ -114,6 +114,19 @@ impl AppearanceHost for SolveApp {
     fn scale_preview(&mut self, ui: &mut egui::Ui, scale: f32) {
         super::figures::scale_specimen(ui, scale);
     }
+    /// The size of the ribbon's and the Browser's icons (#38925).
+    fn size_rows(&mut self, ui: &mut egui::Ui) {
+        let label = tr!("prefs.icon_scale");
+        let label_width = crate::ui_kit::ContentWidth::label(ui, label) + Tokens::get().space_24;
+        crate::ui_kit::settings_form(ui, label_width, |ui| {
+            crate::ui_kit::settings_row_help(ui, label, tr!("prefs.icon_scale_note"), |ui| {
+                let options = crate::ui_kit::Slider { step: Some(0.05), format: |v| format!("{:.0} %", v * 100.0), ..Default::default() };
+                // A size between two steps, set through `ui.prefs`, stays until the slider is moved.
+                let response = crate::ui_kit::slider_preserving(ui, &mut self.preferences.icon_scale, crate::ui_kit::IconScale::RANGE, options);
+                crate::scenario::publish_target("prefs:icon_scale", response.rect);
+            });
+        });
+    }
     fn font_family_row(&mut self, ui: &mut egui::Ui) {
         ui_font_row(self, ui);
     }

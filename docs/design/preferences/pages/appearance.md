@@ -52,6 +52,7 @@ Source: `Settings_Interface.dc.html` (section "Scale and text").
 | Label | Control | Edits | Default | Hover | Figure | Notes |
 |---|---|---|---|---|---|---|
 | Interface scale | Slider with "110 %" readout and six chips 75%, 100%, 110%, 125%, 150%, 200% | `Prefs.ui_scale` (accepted 0.5 to 2.5) | `1.0` | none | none | aria-label "Interface scale". Chip row selects a preset; the selected chip is accent. |
+| Icon size | Slider with "100 %" readout | `Prefs.icon_scale` (accepted 1 to 2) | `1.0` | "How large the icons in the ribbon and the Browser are. Their buttons and rows grow with them; text keeps its size." | none | SolidCraft's own row, under the interface scale (#38925). |
 | Live preview | A framed sample: "Distance" field ("OK"), a command row "Extrude 112.5 mm" with a 16 px icon | none (sample) | n/a | none | none | The preview rescales as the slider moves. Placeholder content. |
 | Font | Dropdown "IBM Plex Sans (built in)" (aria "Interface font"), "Choose font file..." button, "Reset" | `Prefs.ui_font` (path; empty = built-in) | empty | none | none | |
 | The quick brown fox . O12.50 mm . 45.0 deg . 0123456789 | Sample line | none | n/a | none | none | Placeholder sample text. |

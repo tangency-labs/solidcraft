@@ -157,9 +157,9 @@ fn standard_gallery_goes_before_the_large_buttons() {
 #[test]
 fn galleries_stay_while_large_buttons_go_to_the_drop_down() {
     let large = ButtonSize { width: BUTTON_MIN_WIDTH, min_width: BUTTON_MIN_WIDTH };
-    let width = gallery_width(12, true, true);
+    let width = gallery_width(12, true, true, IconScale::default());
     assert_eq!(width, 102.0);
-    assert_eq!(gallery_width(6, true, false), GALLERY_WIDTH);
+    assert_eq!(gallery_width(6, true, false, IconScale::default()), GALLERY_WIDTH);
     let gallery = ButtonSize { width, min_width: width };
     let panels =
         vec![PanelSize { buttons: vec![large, large, large, gallery], gallery: true }, PanelSize { buttons: vec![large, large], gallery: false }];
@@ -187,10 +187,10 @@ fn galleries_stay_while_large_buttons_go_to_the_drop_down() {
 #[test]
 fn small_icon_galleries_fill_column_by_column() {
     let at = pos2(0.0, 0.0);
-    let cell = |i| gallery_cell(at, i, true, true).min;
+    let cell = |i| gallery_cell(at, i, true, true, IconScale::default()).min;
     assert_eq!([cell(0), cell(1), cell(2), cell(3)], [pos2(0.0, 3.0), pos2(0.0, 24.0), pos2(0.0, 45.0), pos2(26.0, 3.0)]);
     // The standard gallery keeps its rows: the default six 3 x 2, read row by row.
-    assert_eq!(gallery_cell(at, 3, true, false).min, pos2(0.0, 29.0));
+    assert_eq!(gallery_cell(at, 3, true, false, IconScale::default()).min, pos2(0.0, 29.0));
     assert!(section_height(true) < section_height(false));
 }
 
@@ -295,6 +295,7 @@ impl RowRig {
             ],
             labels: true,
             small_icons: false,
+            icon_scale: Default::default(),
             accent: solidcraft_theme::TabAccent::for_ramp(&t, solidcraft_theme::AccentRamp::Main),
             exit: false,
             reveal: None,
@@ -595,6 +596,7 @@ fn a_deferred_button_is_painted_as_the_app_resolves_it() {
         groups: vec![group("A", vec![on, button("a.off", true)])],
         labels: true,
         small_icons: false,
+        icon_scale: Default::default(),
         accent: solidcraft_theme::TabAccent::for_ramp(&t, solidcraft_theme::AccentRamp::Main),
         exit: false,
         reveal: None,
@@ -637,6 +639,7 @@ fn split_button_parts_are_separated_without_overlap() {
             groups: vec![group("Create", vec![split_btn])],
             labels,
             small_icons: false,
+            icon_scale: Default::default(),
             accent: solidcraft_theme::TabAccent::for_ramp(&t, solidcraft_theme::AccentRamp::Main),
             exit: false,
             reveal: None,
@@ -677,6 +680,7 @@ fn a_group_name_wider_than_its_group_is_shortened_inside_the_group() {
             groups: vec![one, group("B", vec![button("b.on", true)])],
             labels: true,
             small_icons: false,
+            icon_scale: Default::default(),
             accent: solidcraft_theme::TabAccent::for_ramp(&t, solidcraft_theme::AccentRamp::Main),
             exit: false,
             reveal: None,
@@ -732,5 +736,77 @@ fn only_a_one_word_label_may_grow_past_the_wrap_width() {
     }
     for label in ["Finish Sketch", "Move/Copy", "Two\nLines", " Rectangular Pattern "] {
         assert_eq!(button_max_width(label), BUTTON_MAX_WIDTH, "{label}");
+    }
+}
+
+/// #38925: with larger icons the buttons, cells and the row grow by as much, so an icon never
+/// reaches a label, a neighbour or the group's name; at 100 % every size is the design's.
+#[test]
+fn larger_icons_grow_their_buttons_cells_and_row() {
+    let plain = IconScale::default();
+    assert_eq!((group_height(true, plain), group_height(false, plain)), (GROUP_HEIGHT, ICON_GROUP_HEIGHT));
+    assert_eq!((button_height(true, plain), button_height(false, plain)), (BUTTON_HEIGHT, ICON_BUTTON_HEIGHT));
+    for (scale, labels, small) in
+        [1.0, 1.05, 1.5, 2.0].into_iter().flat_map(|s| [(s, true, false), (s, true, true), (s, false, false), (s, false, true)])
+    {
+        let icons = IconScale::new(scale);
+        let label_row = group_height(labels, icons) - section_height(small) - (CARD_INSET - 1.0);
+        assert!(button_height(labels, icons) >= icons.of(button_icon_side(labels)) + 4.0, "{scale}: the icon fits its button");
+        assert!(2.0 + button_height(labels, icons) <= label_row + 2.0, "{scale}: the buttons end above the group's name");
+        let cells: Vec<Rect> = (0..12).map(|i| gallery_cell(pos2(0.0, 0.0), i, labels, small, icons)).collect();
+        let width = gallery_width(cells.len(), labels, small, icons);
+        for (i, cell) in cells.iter().enumerate() {
+            let at = format!("scale {scale}, labels {labels}, small {small}, cell {i} {cell:?}");
+            assert!(cell.top() >= 0.0 && cell.bottom() <= label_row + 0.01, "{at} stays above the group's name at {label_row}");
+            assert!(cell.right() <= width + 0.01, "{at} stays in its gallery, {width} wide");
+            assert!(cell.height() >= CELL_ICON + cell_growth(labels, small, icons), "{at} holds its icon");
+            assert!(cells.iter().skip(i + 1).all(|other| !cell.shrink(0.01).intersects(*other)), "{at} overlaps none");
+        }
+    }
+}
+
+/// A click just inside the grown button's edges runs it, and its label stays under the icon.
+#[test]
+fn a_ribbon_with_larger_icons_takes_clicks_over_the_whole_button() {
+    let ctx = crate::test_support::context();
+    let t = Tokens::get();
+    let icons = IconScale::new(2.0);
+    let draw = |time: f64, events: Vec<egui::Event>| {
+        solidcraft_ui_registry::clear_handles();
+        let row = Row {
+            groups: vec![group("A", vec![button("a.one", true), button("a.two", true)])],
+            labels: true,
+            small_icons: false,
+            icon_scale: icons,
+            accent: solidcraft_theme::TabAccent::for_ramp(&t, solidcraft_theme::AccentRamp::Main),
+            exit: false,
+            reveal: None,
+            more_tip: "More",
+            handles: HANDLES,
+        };
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 400.0))),
+            time: Some(time),
+            events,
+            focused: true,
+            ..Default::default()
+        };
+        let mut out = None;
+        crate::test_support::raw_frame(&ctx, input, |ui| {
+            out = Some(show(ui, &row, Rect::from_min_size(pos2(0.0, 30.0), vec2(1000.0, group_height(true, icons) + 1.0)), &mut |_| None));
+        });
+        out.unwrap()
+    };
+    let whole = draw(0.0, Vec::new()).buttons[0].whole;
+    assert_eq!(whole.height(), BUTTON_HEIGHT + 28.0);
+    assert!(whole.width() >= 56.0, "as wide as its icon: {whole:?}");
+    assert_eq!(label_top(whole, 10.0), whole.top() + BUTTON_LABEL_TOP + 28.0);
+    for (n, at) in [whole.left_top() + vec2(2.0, 2.0), whole.right_bottom() - vec2(2.0, 2.0)].into_iter().enumerate() {
+        let time = 1.0 + n as f64;
+        let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        draw(time, vec![egui::Event::PointerMoved(at)]);
+        draw(time + 0.02, vec![press(true)]);
+        let out = draw(time + 0.04, vec![press(false)]);
+        assert!(matches!(&out.actions[..], [Action::Run { id, .. }] if id == "a.one"), "{at:?}: {:?}", out.actions);
     }
 }

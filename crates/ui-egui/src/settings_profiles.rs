@@ -75,6 +75,7 @@ const PROFILE_KEYS: &[&str] = &[
     "history_play_button",
     "history_sketches",
     "home_fit_size",
+    "icon_scale",
     "invert_navigator_arrows",
     "keep_hover_while_navigating",
     "keep_work_on_tab_switch",

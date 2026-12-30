@@ -1070,7 +1070,7 @@ fn drag_rows(
         crate::ui_kit::held_drag_scroll(ui, p, true);
     }
     // Only over the History's rows: let go anywhere else, nothing moves.
-    let reach = crate::ui_kit::TREE_ROW_HEIGHT;
+    let reach = super::row_rect(ui).height();
     let (top, bottom) = drops.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(top, bottom), drop| (top.min(drop.y), bottom.max(drop.y)));
     let slot = ui
         .ctx()

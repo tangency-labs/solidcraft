@@ -4937,6 +4937,9 @@ pub fn migrate(mut p: Prefs) -> Prefs {
     if !accepted::dimension_text_scale(&p) {
         p.dimension_text_scale = Prefs::default().dimension_text_scale;
     }
+    if !accepted::icon_scale(&p) {
+        p.icon_scale = Prefs::default().icon_scale;
+    }
     if !accepted::hover_edge_width(&p) {
         p.hover_edge_width = Prefs::default().hover_edge_width;
     }
@@ -5376,6 +5379,9 @@ fn prepare_preferences(
     }
     if !accepted::dimension_text_scale(&new) {
         return Err("`dimension_text_scale` must be 0.5…2.5".into());
+    }
+    if !accepted::icon_scale(&new) {
+        return Err("`icon_scale` must be 1…2".into());
     }
     if !accepted::hover_edge_width(&new) {
         return Err("`hover_edge_width` must be 1…6".into());
@@ -8813,6 +8819,7 @@ mod tests {
             ("construct_menu_groups", json!(false), PAGE_LAYOUT),
             ("ribbon_menus_follow_hover", json!(true), PAGE_LAYOUT),
             ("ribbon_menus_skip_pinned", json!(true), PAGE_LAYOUT),
+            ("icon_scale", json!(1.5), PAGE_APPEARANCE),
             ("ribbon_small_icons", json!(true), PAGE_LAYOUT),
             ("ribbon_help", json!(false), PAGE_LAYOUT),
             ("history_sketches", json!("under_feature"), PAGE_LAYOUT),
@@ -16470,6 +16477,48 @@ mod ui_scale_regression_tests {
         h.call("ui.prefs", json!({"button":"cancel"}));
         assert_eq!(h.app.preferences.ui_scale, 1.0, "Cancel restores the original scale");
         assert_eq!(h.ctx.zoom_factor(), 1.0);
+    }
+
+    /// #38925: the icon size enlarges the ribbon and the Browser's rows with their icons and leaves
+    /// the interface scale alone; it is saved, and out of its range it is refused or read as 100 %.
+    #[test]
+    fn the_icon_size_grows_the_ribbon_and_the_browser_only() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Plate"})).unwrap();
+        h.app.tree.expanded.insert("c0/bodies".into());
+        h.frames(5);
+        let sizes = |h: &crate::scenario::Harness| {
+            let row = crate::scenario::rect_of("row_label:Plate").expect("the body's row");
+            (crate::toolbar::reserved_height(&h.app), row.height(), crate::scenario::rect_of("eye_area:Plate").map(|r| r.size()))
+        };
+        h.step(&json!({"move": {"handle": "eye:Plate"}})).unwrap();
+        h.frames(3);
+        let (ribbon, text, eye) = sizes(&h);
+        let eye = eye.expect("the eye's area shows under the pointer");
+        assert_eq!(ribbon, crate::toolbar::RIBBON_HEIGHT, "today's size to start with");
+        h.call("ui.prefs", json!({"icon_scale": 1.5}));
+        h.frames(5);
+        h.step(&json!({"move": {"handle": "eye:Plate"}})).unwrap();
+        h.frames(3);
+        let (larger_ribbon, larger_text, larger_eye) = sizes(&h);
+        assert_eq!(larger_ribbon, ribbon + 14.0, "half of the ribbon's 28-point icons");
+        assert_eq!(larger_eye.unwrap(), egui::vec2(eye.x * 1.5, eye.y + 8.0), "and of the Browser's 16-point ones");
+        assert_eq!((larger_text, h.ctx.zoom_factor()), (text, 1.0), "text keeps its size");
+
+        let saved = h.app.prefs();
+        h.app.load_prefs(&saved);
+        assert_eq!(h.app.preferences.icon_scale, 1.5);
+        assert!(crate::prefs::control(&mut h.app, &json!({"icon_scale": 3.0})).unwrap_err().contains("icon_scale"));
+        assert_eq!(super::lenient(&json!({"icon_scale": 9.0})).icon_scale, 1.0);
+
+        h.call("ui.prefs", json!({"open": "Interface"}));
+        super::reveal_preference(&mut h, "prefs:icon_scale");
+        assert!(crate::scenario::rect_of("prefs:icon_scale").is_some(), "under the interface scale");
+        h.call("ui.prefs", json!({"icon_scale": 1.23}));
+        h.frames(3);
+        assert_eq!(h.app.preferences.icon_scale, 1.23, "showing the slider changes nothing");
+        h.call("ui.prefs", json!({"button": "defaults"}));
+        assert_eq!(h.app.preferences.icon_scale, 1.0);
     }
 }
 

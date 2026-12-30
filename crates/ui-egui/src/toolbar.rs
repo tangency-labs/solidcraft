@@ -10,7 +10,7 @@ use solidcraft_engine::cmd::state::{self, COMPONENT_COLORS, SURFACE_TYPES, State
 #[cfg(test)]
 use solidcraft_engine::cmd::state::{PERSISTENT_COMMANDS, persistent_command};
 
-use crate::ribbon::{self, BUTTON_MIN_WIDTH, ButtonSize, GROUP_HEIGHT, ICON_GROUP_HEIGHT};
+use crate::ribbon::{self, BUTTON_MIN_WIDTH, ButtonSize, GROUP_HEIGHT};
 use crate::{SolveApp, app_bar};
 use solidcraft_theme::Tokens;
 
@@ -64,8 +64,8 @@ pub const RIBBON_HEIGHT: f32 = TAB_ROW_HEIGHT + GROUP_HEIGHT + 1.0;
 pub(crate) const WORKSPACE_WIDTH: f32 = 88.0;
 
 /// The same height drives shell reservations and ribbon painting in either layout.
-pub(crate) fn ribbon_height(labels: bool) -> f32 {
-    if labels { RIBBON_HEIGHT } else { TAB_ROW_HEIGHT + ICON_GROUP_HEIGHT + 1.0 }
+pub(crate) fn ribbon_height(labels: bool, icons: ui_kit::IconScale) -> f32 {
+    TAB_ROW_HEIGHT + ribbon::group_height(labels, icons) + 1.0
 }
 
 /// The commands a panel's drop-down (or its » submenu) lists: its own, then any button moved
@@ -1782,10 +1782,15 @@ pub(crate) fn labels(app: &SolveApp) -> bool {
     app.preferences.ribbon_labels && app.shell.small_window.bands.labels
 }
 
+/// The size of the ribbon's icons (`icon_scale`, #38925).
+pub(crate) fn icon_scale(app: &SolveApp) -> ui_kit::IconScale {
+    ui_kit::IconScale::new(app.preferences.icon_scale)
+}
+
 /// The height the ribbon keeps from the view: the tab row alone while it is folded, whose panels
 /// then open over the view.
 pub(crate) fn reserved_height(app: &SolveApp) -> f32 {
-    if tabs_only(app) { TAB_ROW_HEIGHT + 1.0 } else { ribbon_height(labels(app)) }
+    if tabs_only(app) { TAB_ROW_HEIGHT + 1.0 } else { ribbon_height(labels(app), icon_scale(app)) }
 }
 
 /// Where one pass of the ribbon draws: the folded tab row, the whole ribbon, or the whole ribbon
@@ -1829,7 +1834,7 @@ pub(crate) fn pop_out_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, content: Rec
     let (height, margin) = if render {
         (crate::ui_kit::StageBar::HEIGHT, crate::ui_kit::StageBar::gap(layout))
     } else {
-        (ribbon_height(labels(app)), Container::for_layout(layout, Surface::Chrome).gap())
+        (ribbon_height(labels(app), icon_scale(app)), Container::for_layout(layout, Surface::Chrome).gap())
     };
     let top = reveal_top.unwrap_or(content.top());
     let slide = (height + 2.0 * margin) * (1.0 - fraction);
@@ -1920,7 +1925,7 @@ fn open_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, available: Rect, folded: R
     let t = Tokens::get();
     let layout = app.ui.layout;
     let floating = Container::for_layout(layout, Surface::Panel).floating();
-    let full = ribbon_height(labels(app));
+    let full = ribbon_height(labels(app), icon_scale(app));
     let cards = crate::ui_kit::Cards::new(available, layout, full, WORKSPACE_WIDTH);
     let r = if floating {
         Rect::from_min_max(cards.workspace.min, cards.ribbon.max)
@@ -2073,6 +2078,7 @@ struct RibbonPanels<'a> {
     running: Option<String>,
     /// Galleries of small icons (the `ribbon_small_icons` preference).
     small_icons: bool,
+    icon_scale: ui_kit::IconScale,
 }
 
 pub(crate) fn children(node: &Node) -> &[Node] {
@@ -2239,6 +2245,7 @@ impl<'n> RibbonPanels<'n> {
             exit,
             running: if app.preferences.ribbon_reveal { running_command(app) } else { None },
             small_icons: app.preferences.ribbon_small_icons,
+            icon_scale: icon_scale(app),
         }
     }
 
@@ -2315,6 +2322,7 @@ impl<'n> RibbonPanels<'n> {
                 .collect(),
             labels,
             small_icons: self.small_icons,
+            icon_scale: self.icon_scale,
             accent,
             exit: self.exit,
             reveal,
@@ -2436,7 +2444,7 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
     let layout = app.ui.layout;
     let host = Container::for_layout(layout, Surface::Chrome);
     let labels = labels(app);
-    let group_height = if labels { GROUP_HEIGHT } else { ICON_GROUP_HEIGHT };
+    let group_height = ribbon::group_height(labels, icon_scale(app));
     let RibbonShape { floating, cards, r, ws, folded } = shape;
     {
         let ribbon_left = if floating { cards.ribbon.left() } else { ws.right() };

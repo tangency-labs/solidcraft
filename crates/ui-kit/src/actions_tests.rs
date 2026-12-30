@@ -498,3 +498,13 @@ fn buttons_that_paint_their_own_frame_show_the_keyboard_focus() {
     }
     solidcraft_theme::set_dark(previous);
 }
+
+/// #38925: a quiet button's glyph follows the icon size, about the middle of its button.
+#[test]
+fn a_quiet_buttons_glyph_follows_the_icon_size() {
+    let rect = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(52.0, 40.0));
+    for (scale, side) in [(1.0, 12.0), (1.5, 18.0), (2.0, 24.0)] {
+        let glyph = crate::actions::IconPresentation::Quiet(crate::IconScale::new(scale)).glyph(rect);
+        assert_eq!((glyph.center(), glyph.size()), (rect.center(), egui::Vec2::splat(side)), "{scale}");
+    }
+}
