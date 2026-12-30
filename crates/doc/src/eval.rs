@@ -40082,6 +40082,8 @@ pub use shaft_spline::{shaft_radius_at, spline_start_at};
 #[path = "eval_edge_picks.rs"]
 mod edge_picks;
 pub use edge_picks::{extend_picks_now, picks_to_keep};
+#[path = "openscad.rs"]
+pub mod openscad;
 #[path = "eval_surface.rs"]
 mod surface;
 pub use surface::boundary_notice;
