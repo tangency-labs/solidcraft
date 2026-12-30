@@ -713,6 +713,13 @@ impl Body {
         true
     }
 
+    /// Whether a cylindrical wall of the body may lie within `reach` of `p`: always `true`, as
+    /// [`Body::edges_may_reach`].
+    #[must_use]
+    pub fn cylinder_walls_may_reach(&self, _p: Vec3, _reach: f64) -> bool {
+        true
+    }
+
     /// Whether this body is `source` where the rigid motion `m` puts it. The stub reads no record
     /// to compare, so `false` (counted), the answer for a shape that was changed.
     #[must_use]

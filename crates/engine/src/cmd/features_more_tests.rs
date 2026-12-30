@@ -15017,6 +15017,54 @@ fn circle_pick_finds_the_circle_asking_every_body_found() {
     }
 }
 
+/// A cylinder of radius 3 and height 5 as an import may leave it: its top rim and the end of its
+/// seam lie 0.1 below the end of its wall, which their tolerance says.
+#[cfg(feature = "solidcore")]
+fn loose_rimmed_pin() -> Body {
+    use cad_values::brep::Curve;
+    let mut record = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 3.0, 5.0).unwrap().record().clone();
+    let mut lowered = 0;
+    for e in &mut record.edges {
+        match &mut e.curve {
+            Curve::Circle { frame, .. } if frame.origin[2] > 4.0 => {
+                frame.origin[2] = 4.9;
+                let Some(Curve::RationalSpline { knots, homogeneous }) = e.nurbs.as_deref() else { panic!("a rim has a form") };
+                let homogeneous = homogeneous.iter().map(|&[x, y, _, w]| [x, y, 4.9 * w, w]).collect();
+                e.nurbs = Some(Curve::RationalSpline { knots: knots.clone(), homogeneous }.into());
+            }
+            Curve::Line { start, end } => {
+                assert_eq!((start[2], end[2], e.interval), (0.0, 1.0, [0.0, 5.0]));
+                end[2] = 4.9 / 5.0;
+            }
+            _ => continue,
+        }
+        e.tolerance = 0.11;
+        lowered += 1;
+    }
+    assert_eq!(lowered, 2);
+    for v in record.vertices.iter_mut().filter(|v| v.point[2] > 4.0) {
+        v.point[2] = 4.9;
+        v.tolerance = 0.11;
+    }
+    Body::from_record(record).unwrap()
+}
+
+#[cfg(feature = "solidcore")]
+#[test]
+fn circle_pick_on_a_wall_past_its_loose_rim_finds_the_rim() {
+    let far = placement(0.0, 0.0, [40.0, 7.0, 1.0]);
+    for st in [state(vec![loose_rimmed_pin()]), state(vec![block([-30.0; 3], [-20.0; 3]), placed(&loose_rimmed_pin(), far)])] {
+        for turn in 0..16 {
+            let (s, c) = (std::f64::consts::TAU * f64::from(turn) / 16.0).det_sin_cos();
+            let on_wall = [3.0 * c, 3.0 * s, 4.97];
+            let at = if st.bodies.len() == 1 { Vec3::from(on_wall) } else { at_place(&far, on_wall) };
+            let pin = st.bodies.last().unwrap();
+            assert!(!pin.body.edges_may_reach(at, 2.0 * solidcraft_doc::pick_reach(pin)), "the wall runs on past the reach of its edges");
+            assert!(same_circle_as_before(&st, at).is_some(), "no rim at turn {turn} of 16");
+        }
+    }
+}
+
 // Refs #8842: the annular end of a revolved tube must accept a sketch.
 #[test]
 fn revolved_tube_end_accepts_an_exact_face_sketch() {

@@ -1639,10 +1639,7 @@ fn circle_pick(
     }
     let mut found = on_edge.map(|(_, b, e)| (b, e));
     if found.is_none() {
-        // A cylindrical wall lies between its edges: each straight line of it ends on them, so it is
-        // in the box that holds them. Twice the reach, as an imported part's edges may lie a little
-        // off its walls.
-        for &b in bodies.iter().filter(|b| b.body.edges_may_reach(at, 2.0 * solidcraft_doc::pick_reach(b))) {
+        for &b in bodies.iter().filter(|b| b.body.cylinder_walls_may_reach(at, solidcraft_doc::pick_reach(b))) {
             let walls = solidcraft_doc::appearance::faces_within(b, at, solidcraft_doc::pick_reach(b));
             let walls: Vec<usize> = walls.into_iter().filter(|&f| matches!(face_surface(&b.body, f), Some(FaceSurface::Cylinder { .. }))).collect();
             let rims: Vec<usize> = walls.iter().flat_map(|&f| face_edge_indices(&b.body, f)).collect();

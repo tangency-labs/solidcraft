@@ -4507,12 +4507,9 @@ fn edges_may_reach_never_rules_out_an_edge_within_reach() {
     assert!(ruled_out > checked / 4, "{ruled_out} of {checked} ruled out");
 }
 
-/// `Body::circle_edges_may_reach` never rules out a pick `circle_edge_at` takes, and rules out far
-/// ones: on a cylinder, and on a plate and a ring's eighth whose arcs are held as rational splines,
-/// their centre well outside the box of their control points.
-#[test]
-fn circle_edges_may_reach_the_centre_of_an_arc_held_as_a_spline() {
-    // A plate whose one side is an eighth of the circle of radius 10 about the origin.
+/// A plate 2 thick whose one side is an eighth of the circle of radius 10 about the z axis, held as
+/// a rational spline.
+fn eighth_plate() -> Body {
     let c = std::f64::consts::FRAC_1_SQRT_2 * 10.0;
     let (half_sin, half_cos) = (PI / 8.0).det_sin_cos();
     let (a, b) = (Vec2::new(10.0, 0.0), Vec2::new(c, c));
@@ -4520,7 +4517,15 @@ fn circle_edges_may_reach_the_centre_of_an_arc_held_as_a_spline() {
     let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
     let (p, q) = (Vec2::new(12.0, c), Vec2::new(12.0, 0.0));
     let region = Region2 { outer: Loop2 { segs: vec![arc, line(b, p), line(p, q), line(q, a)] }, holes: vec![] };
-    let plate = extrude(&Plane::XY, &[region], 0.0, 2.0).unwrap().pop().unwrap();
+    extrude(&Plane::XY, &[region], 0.0, 2.0).unwrap().pop().unwrap()
+}
+
+/// `Body::circle_edges_may_reach` never rules out a pick `circle_edge_at` takes, and rules out far
+/// ones: on a cylinder, and on a plate and a ring's eighth whose arcs are held as rational splines,
+/// their centre well outside the box of their control points.
+#[test]
+fn circle_edges_may_reach_the_centre_of_an_arc_held_as_a_spline() {
+    let plate = eighth_plate();
     let profile = Loop2::polygon(&[Vec2::new(10.0, 0.0), Vec2::new(12.0, 0.0), Vec2::new(12.0, 2.0), Vec2::new(10.0, 2.0)]);
     let ring = revolve(&Plane::XY, &[Region2 { outer: profile, holes: vec![] }], Vec2::ZERO, Vec2::Y, PI / 4.0).unwrap().pop().unwrap();
     let splines = |b: &Body| b.record().edges.iter().filter(|e| matches!(e.parameters(), Curve::RationalSpline { .. })).count();
@@ -4548,6 +4553,73 @@ fn circle_edges_may_reach_the_centre_of_an_arc_held_as_a_spline() {
             }
         }
     }
+}
+
+/// `Body::circle_edges_may_reach` holds the centre of an arc the kernel reads from more than its
+/// record's spline of degree 2 over its trim: one labelled a circle on a form of degree 3, one
+/// trimmed so short that its points in binary64 lie on one line, and one that short in all, on a
+/// copy not moved yet whose part is near the pick.
+#[test]
+fn circle_edges_may_reach_the_centre_of_a_labelled_and_of_a_short_arc() {
+    let with_arcs = |change: &dyn Fn(&mut brep::Edge, f64)| {
+        let mut record = eighth_plate().record().clone();
+        let mut arcs = 0;
+        for e in &mut record.edges {
+            let Curve::RationalSpline { homogeneous, .. } = e.parameters() else { continue };
+            assert_eq!((homogeneous.len(), e.interval[0]), (3, 0.0));
+            assert!((homogeneous[0][0] - 10.0).abs() < 1e-12, "the arc runs anticlockwise from (10, 0)");
+            let z = homogeneous[0][2];
+            change(e, z);
+            arcs += 1;
+        }
+        assert_eq!(arcs, 2);
+        Body::from_record(record).unwrap()
+    };
+    let raised = with_arcs(&|e, z| {
+        let Curve::RationalSpline { homogeneous: h, .. } = e.parameters() else { panic!("an arc is on a spline") };
+        let mid = |a: [f64; 4], b: [f64; 4]| std::array::from_fn(|i| (a[i] + 2.0 * b[i]) / 3.0);
+        let homogeneous = vec![h[0], mid(h[0], h[1]), mid(h[2], h[1]), h[2]];
+        e.nurbs = Some(Curve::RationalSpline { knots: [[0.0; 4], [e.interval[1]; 4]].concat(), homogeneous }.into());
+        e.curve = Curve::Circle { frame: brep::Frame { origin: [0.0, 0.0, z], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: 10.0 };
+    });
+    // These two without a label: the spline alone says what they are.
+    let trimmed = with_arcs(&|e, _| {
+        let Curve::RationalSpline { homogeneous, .. } = e.parameters() else { panic!("an arc is on a spline") };
+        // The spline runs on a billion times past the edge's end.
+        e.curve = Curve::RationalSpline { knots: [[0.0; 3], [1e9 * e.interval[1]; 3]].concat(), homogeneous: homogeneous.clone() };
+        e.nurbs = None;
+    });
+    let short = with_arcs(&|e, z| {
+        let turn: f64 = 5e-5;
+        let (s, w) = (0.5 * turn).det_sin_cos();
+        let (end_y, end_x) = turn.det_sin_cos();
+        let homogeneous = vec![[10.0, 0.0, z, 1.0], [10.0 * w, 10.0 * s, z * w, w], [10.0 * end_x, 10.0 * end_y, z, 1.0]];
+        e.curve = Curve::RationalSpline { knots: [[0.0; 3], [e.interval[1]; 3]].concat(), homogeneous };
+        e.nurbs = None;
+    });
+    let reach = 0.05;
+    let (mut ruled_out, mut far_kept) = (Vec::new(), Vec::new());
+    for (name, body) in [("raised", raised), ("trimmed", trimmed), ("short", short)] {
+        // Placed 14 along x, the centre is 4 from the part's arc and 2 from the part.
+        for x in [0.0, 14.0] {
+            let shift = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, 0.0, 0.0, 1.0]];
+            let copy = if x > 0.0 { transform_matrix(&body, shift).unwrap() } else { body.clone() };
+            assert_eq!(copy.has_pending_lazy_record(), x > 0.0);
+            let centre = Vec3::new(x, 0.0, 0.0);
+            assert!(!copy.edges_may_reach(centre, reach), "{name} at {x}: the edges' own box is off the centre");
+            let asked = copy.circle_edges_may_reach(centre, reach);
+            assert_eq!(copy.has_pending_lazy_record(), x > 0.0, "asking moves no record");
+            assert!(circle_edge_at(&copy, centre, reach, &[]).unwrap().is_some(), "{name} at {x}: the kernel takes the pick");
+            if !asked {
+                ruled_out.push(format!("{name} at {x}"));
+            }
+            if copy.circle_edges_may_reach(Vec3::new(x, 0.0, -30.0), reach) {
+                far_kept.push(format!("{name} at {x}"));
+            }
+        }
+    }
+    assert!(ruled_out.is_empty(), "picks the kernel takes are ruled out: {ruled_out:?}");
+    assert!(far_kept.is_empty(), "far picks are not ruled out: {far_kept:?}");
 }
 
 /// #42580: `Body::edges_within` finds an edge by any point on its own curve, that edge alone away

@@ -5523,52 +5523,46 @@ impl Body {
     ///
     /// The boxes of [`Body::edges_may_reach`] take a circle or an arc of one by its whole circle,
     /// so they hold its centre too. The centre of an arc held as a rational spline may lie outside
-    /// its control points, so it is worked out and asked for on its own.
+    /// its control points, so it is asked for on its own
+    /// ([`solidcore_ops::pick::circle_centres_may_reach`]).
     #[must_use]
     pub fn circle_edges_may_reach(&self, p: Vec3, reach: f64) -> bool {
-        self.edges_may_reach(p, reach) || self.spline_circles_may_reach(p, reach)
+        if self.edges_may_reach(p, reach) {
+            return true;
+        }
+        let p = [p.x, p.y, p.z];
+        let (record, placed) = self.record_as_held();
+        let Some(matrix) = placed else {
+            return solidcore_ops::pick::circle_centres_may_reach(record, &[p], reach);
+        };
+        // Where the copy is placed or, should the move fail, where its part is.
+        let Ok(back) = solidcore_ops::affine::inverse(matrix) else { return true };
+        solidcore_ops::pick::circle_centres_may_reach(record, &[solidcore_ops::affine::apply_point(&back, p), p], reach)
     }
 
-    /// Whether the centre of an edge's circle held as a rational spline of degree 2, the only
-    /// spline the kernel takes for one, may lie within `reach` of `p`. The kernel centres such a
-    /// circle by three of the spline's points, so the centre three points give is asked for, whether
-    /// or not the spline is a circle: within twice the reach, as the two are worked out apart. An
-    /// arc so short that its points place its centre badly is asked for by how far off it must be.
-    fn spline_circles_may_reach(&self, p: Vec3, reach: f64) -> bool {
-        /// The longest radius, in chords, whose centre three points place well.
-        const WELL_PLACED: f64 = 1e4;
-        // A placed copy not moved yet answers from its part, as in `edge_point_bounds`.
-        let (record, placed): (&Brep, _) = match &self.record {
+    /// Whether a cylindrical wall of the body may lie within `reach` of `p`: `false` only when none
+    /// does. Read from the record, as [`Body::circle_edges_may_reach`].
+    ///
+    /// Each straight line of such a wall ends on its face's edges, so the wall is in the box that
+    /// holds them, but for how far they lie off it: an edge or a vertex of an imported part may lie
+    /// its own tolerance off its faces.
+    #[must_use]
+    pub fn cylinder_walls_may_reach(&self, p: Vec3, reach: f64) -> bool {
+        if self.edges_may_reach(p, reach) {
+            return true;
+        }
+        let (record, _) = self.record_as_held();
+        let loosest = record.edges.iter().map(|e| e.tolerance).chain(record.vertices.iter().map(|v| v.tolerance)).fold(record.tolerance, f64::max);
+        self.edges_may_reach(p, reach + loosest)
+    }
+
+    /// The record without moving a copy placed lazily: for one not moved yet its part's, and the
+    /// rigid move that places it.
+    fn record_as_held(&self) -> (&Brep, Option<&[[f64; 4]; 4]>) {
+        match &self.record {
             RecordCell::Moved(lazy) if lazy.made.get().is_none() => (lazy.source(), Some(&lazy.matrix)),
             _ => (self.record(), None),
-        };
-        // How far a point of the record is from `p`, where the copy is placed or, should the move
-        // fail, where its part is: the nearer.
-        let from_p = |q: Vec3| {
-            let own = [q.x, q.y, q.z];
-            let there = placed.and_then(|m| solidcore_ops::affine::transformed_box(m, own, own).ok()).map(|(at, _)| v3(at));
-            [there, Some(q)].into_iter().flatten().map(|q| q.dist(p)).fold(f64::INFINITY, f64::min)
-        };
-        record.edges.iter().any(|e| {
-            let curve = e.parameters();
-            let Curve::RationalSpline { knots, homogeneous } = curve else { return false };
-            if knots.len().checked_sub(homogeneous.len() + 1) != Some(2) {
-                return false;
-            }
-            let Ok(exact) = solidcore_ops::eval_curve::ExactCurve::read(curve) else { return true };
-            let [t0, t1] = e.interval;
-            // Short of the end, where a closed spline is back at its start.
-            let [Some(a), Some(b), Some(c)] = [0.0, 0.45, 0.9].map(|f| exact.point(t0 + (t1 - t0) * f)) else { return true };
-            let [u, v, w] = [a, b, c].map(|q| cad_geom::constraint::V { x: q.x, y: q.y, z: q.z });
-            let centre = cad_geom::constraint::circumcenter(u, v, w);
-            let centre = Vec3::new(centre.x, centre.y, centre.z);
-            // Three points on one line: no circle, to the kernel too.
-            if !centre.is_finite() {
-                return false;
-            }
-            let radius = a.dist(centre);
-            if radius > WELL_PLACED * a.dist(c) { from_p(a) > 0.5 * radius } else { from_p(centre) <= 2.0 * reach }
-        })
+        }
     }
 
     /// Where `p` lies against the body, decided exactly on its faces' surfaces and edges' curves
