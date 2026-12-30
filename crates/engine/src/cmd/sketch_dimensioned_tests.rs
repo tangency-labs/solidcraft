@@ -564,6 +564,40 @@ fn driving(s: &Session, kind: fn(&ConstraintKind) -> bool) -> String {
     s.doc.param(c.param.as_deref().unwrap()).unwrap().expr.clone()
 }
 
+/// In an inch design the commands read a formula that names no parameter in mm, where a number alone is
+/// in inches, and a fillet's radius in mm in both cases (#43711). Scripts rely on it, so that waits for
+/// the versioned rule (#23215): each is what it was.
+#[test]
+fn a_scripts_sketch_size_without_a_unit_reads_as_before_in_an_inch_design() {
+    let radius =
+        |s: &Session| sketch(s).constraints.iter().find_map(|c| if let ConstraintKind::Radius { value, .. } = c.kind { Some(value) } else { None });
+    for (text, number, formula) in [("0.25", 6.35, 0.25), ("1/4", 0.25, 0.25), ("1/4 in", 6.35, 6.35)] {
+        let inch = || {
+            let mut s = session();
+            run(&mut s, "document.units", json!({"units":"in"}));
+            s
+        };
+        let mut s = inch();
+        let out = run(&mut s, "sketch.circle.center", json!({"center":[text, 0],"radius":text}));
+        let sk = sketch(&s);
+        let circle = sk.curve_index(out["curves"][0].as_str().unwrap()).unwrap();
+        let solidcraft_sketch::CurveKind::Circle { c, r } = sk.curves[circle].kind else { panic!("a circle") };
+        close(r, number);
+        close(sk.points[c].pos.x, number);
+        for command in [
+            ("sketch.rectangle.rounded", json!({"p0":[0,0],"p1":[90,90],"radius":text})),
+            ("sketch.fillet", json!({"points":["l1.end"],"radius":text})),
+        ] {
+            let mut s = inch();
+            if command.0 == "sketch.fillet" {
+                run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[90,90]}));
+            }
+            run(&mut s, command.0, command.1);
+            close(radius(&s).unwrap(), formula);
+        }
+    }
+}
+
 /// A typed box value `name = expression` defines the user parameter `name`, which drives the
 /// dimension, as the Dimension tool's value does (#7567).
 #[test]
@@ -611,40 +645,6 @@ fn a_typed_definition_defines_the_parameter_that_drives_the_dimension() {
     assert_eq!(lengths.len(), 2);
     close(lengths[0], 10.0);
     close(lengths[1], 30.0);
-}
-
-/// In an inch design the commands read a formula that names no parameter in mm, where a number alone is
-/// in inches, and a fillet's radius in mm in both cases (#43711). Scripts rely on it, so that waits for
-/// the versioned rule (#23215): each is what it was.
-#[test]
-fn a_scripts_sketch_size_without_a_unit_reads_as_before_in_an_inch_design() {
-    let radius =
-        |s: &Session| sketch(s).constraints.iter().find_map(|c| if let ConstraintKind::Radius { value, .. } = c.kind { Some(value) } else { None });
-    for (text, number, formula) in [("0.25", 6.35, 0.25), ("1/4", 0.25, 0.25), ("1/4 in", 6.35, 6.35)] {
-        let inch = || {
-            let mut s = session();
-            run(&mut s, "document.units", json!({"units":"in"}));
-            s
-        };
-        let mut s = inch();
-        let out = run(&mut s, "sketch.circle.center", json!({"center":[text, 0],"radius":text}));
-        let sk = sketch(&s);
-        let circle = sk.curve_index(out["curves"][0].as_str().unwrap()).unwrap();
-        let solidcraft_sketch::CurveKind::Circle { c, r } = sk.curves[circle].kind else { panic!("a circle") };
-        close(r, number);
-        close(sk.points[c].pos.x, number);
-        for command in [
-            ("sketch.rectangle.rounded", json!({"p0":[0,0],"p1":[90,90],"radius":text})),
-            ("sketch.fillet", json!({"points":["l1.end"],"radius":text})),
-        ] {
-            let mut s = inch();
-            if command.0 == "sketch.fillet" {
-                run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[90,90]}));
-            }
-            run(&mut s, command.0, command.1);
-            close(radius(&s).unwrap(), formula);
-        }
-    }
 }
 
 #[test]
