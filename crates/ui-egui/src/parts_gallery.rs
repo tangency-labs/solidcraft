@@ -186,13 +186,15 @@ fn match_family(family: &Family, query: &str) -> Option<Option<String>> {
     // An inch size is named in several words (`1/2-13 UNC`), so the longest run of the query's
     // words that names one of the family's sizes is the size, and the words it used are done with.
     let words: Vec<String> = query.split_whitespace().map(folded).filter(|word| !word.is_empty()).collect();
+    let sizes: Vec<_> =
+        if words.is_empty() { Vec::new() } else { dialogs_parts::pitched_sizes(family).map(|(.., name)| (folded(&name), name)).collect() };
     let mut size = None;
     let mut used = vec![false; words.len()];
     let mut run = words.len();
     while run > 1 && size.is_none() {
         for start in 0..=words.len() - run {
             let joined = words[start..start + run].concat();
-            if let Some((name, _)) = family.sizes.iter().find(|(name, _)| folded(name) == joined) {
+            if let Some((_, name)) = sizes.iter().find(|(folded, _)| *folded == joined) {
                 size = Some(name.clone());
                 used[start..start + run].iter_mut().for_each(|word| *word = true);
                 break;
@@ -204,7 +206,7 @@ fn match_family(family: &Family, query: &str) -> Option<Option<String>> {
         if used[index] {
             continue;
         }
-        if let Some((name, _)) = family.sizes.iter().find(|(name, _)| folded(name) == *word) {
+        if let Some((_, name)) = sizes.iter().find(|(folded, _)| folded == word) {
             size = Some(name.clone());
             continue;
         }
@@ -213,8 +215,9 @@ fn match_family(family: &Family, query: &str) -> Option<Option<String>> {
         if family.materials.iter().any(|material| folded(material) == *word) {
             continue;
         }
-        let text =
-            format!("{} {} {} {}", folded(&family.id), folded(&family.name), folded(&dialogs_parts::family_name(family)), folded(&family.standard));
+        let shown = dialogs_parts::family_name(family);
+        let fine = dialogs_parts::fine_standards(&family.id);
+        let text = [family.id.as_str(), &family.name, &shown, &family.standard, fine].map(folded).join(" ");
         if !text.contains(word.as_str()) {
             return None;
         }
@@ -515,6 +518,35 @@ mod tests {
         assert_eq!(match_family(nut, "1/2-13 UNC m2"), None, "a metric size is not in an inch nut");
         assert_eq!(size_range(nut), "1/4-20 UNC – 1/2-13 UNC");
         assert_eq!(size_range(&lib[1]), "1/2-13 UNC");
+    }
+
+    /// #42212: a fine size is found as the parts list writes it, alone or with its series' standard, and the dialog
+    /// opens on its size and pitch. A pitch the family lacks is no match.
+    #[test]
+    fn the_search_names_a_fine_pitch() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let lib = dialogs_parts::library_read(&h.app);
+        let of = |id: &str| lib.iter().find(|f| f.id == id).unwrap();
+        for (family, query, size) in [
+            ("hex_bolt", "M10x1", Some("M10x1")),
+            ("hex_bolt", "m10x1.25 iso 8676", Some("M10x1.25")),
+            ("hex_bolt", "ISO 8765", None),
+            ("hex_bolt", "M10 iso4017", Some("M10")),
+            ("hex_nut", "iso8673 M8x1", Some("M8x1")),
+            ("socket_head_cap_screw", "ISO 12474 M20x1.5", Some("M20x1.5")),
+        ] {
+            assert_eq!(match_family(of(family), query), Some(size.map(str::to_string)), "{family}: {query}");
+        }
+        for (family, query) in [("socket_head_cap_screw", "M20x2"), ("hex_nut", "M10x0.75"), ("washer", "M10x1"), ("hex_nut", "ISO 12474")] {
+            assert_eq!(match_family(of(family), query), None, "{family}: {query}");
+        }
+        h.app.parts_pick = Some(Pick { family: "hex_bolt".into(), size: Some("M10x1".into()), grade: None });
+        h.app.start("parts.insert");
+        h.frames(2);
+        let crate::dialogs::Kind::Part(k) = &h.app.dialog.as_ref().unwrap().kind else { panic!("not Insert Part") };
+        let f = &k.lib.as_ref().unwrap()[k.family];
+        assert_eq!(dialogs_parts::pitched_size(f, k.size, k.pitch).as_deref(), Some("M10x1"));
     }
 
     /// A search names the size to open on, and every word of it must be in the part it finds:

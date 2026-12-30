@@ -81,6 +81,20 @@ or writes `--save`, `--out` or `--json-out`, even with `--allow-errors`.
 This applies to a positional input file or `--in`. Imports inside scripts keep
 their normal behavior.
 
+## Stop on a warning in the timeline
+
+A feature can compute and still carry a warning, for example an extrude whose joined piece doesn't
+touch the body it joins. The app shows a yellow sign on it. `eval` has it in its report, as the
+feature's `warning` in `timeline`, and exits with status 0. To keep a design free of warnings in CI, use
+
+```sh
+solidcraft-cli eval design.sc --fail-on-warnings --quiet
+```
+
+With this option, `eval` and its alias `inspect` list every feature that has a warning on stderr, one
+per line, and exit with status 1 after the report, even with `--allow-errors`. A linked design's own
+warnings are not listed: check each file by itself.
+
 ## A design another build saved
 
 A design file usually keeps the model it was saved with. When another build of SolidCraft computed that

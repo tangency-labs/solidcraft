@@ -14,17 +14,20 @@
 //! turn the points towards each other in a round, so the rounds run out first. Where both features
 //! are known in closed form, such a pair is also measured from the [`Core`] of one (a cylinder's
 //! axis), where the gap is no longer small, and by a search along an edge (a pin's rim in a
-//! countersink) or along a face's axis ([`along_spine`]). Every pair kept is of two points on the
-//! bodies, so a pair found this way can only bring the answer closer to the minimum. The answer is
-//! exact where no two features tried may come nearer: not where the rounds between two ran out while
-//! the gap was closing towards less, and nothing else found where those come nearest.
+//! countersink) or along a face's axis ([`along_spine`]). Where the features also run side by side
+//! along a curve (a rod along the top of a ring), the rounds from the core slow down as well, and go
+//! on in growing steps ([`stride`]), which also find how deep the two reach into each other there.
+//! Every pair kept is of two points on the bodies, so a pair found this way can only bring the
+//! answer closer to the minimum. The answer is exact where no two features tried may come nearer:
+//! not where the rounds between two ran out while the gap was closing towards less, and nothing else
+//! found where those come nearest.
 
 use solidcraft_geom::prelude::*;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use cad_geom::det::DetMath;
-use cad_geom::facing::{Core, Spine, nearest_to_balls, same_way_round};
+use cad_geom::facing::{Core, Spine, nearest_to_balls, same_way_round, stride};
 use cad_geom::least::{left_to_fall, nearest_on_curve};
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::ExactSurface;
@@ -445,13 +448,17 @@ fn from_cores_of_b(a: &DistanceShape, fa: Feature, b: &DistanceShape, fb: Featur
                 break;
             }
         }
+        let rested = moved <= 1e-10 * size;
+        let nearest_on = |p: Vec3, mut hint: Hint| a.project(fa, p, &mut hint).map(|q| (q, hint));
+        let further = if rested { None } else { stride(&core, (p, hint), size, CORE_ROUNDS, nearest_on) };
+        let further = further.and_then(|p| Pair::new(p, b.project(fb, p, &mut Hint::default())?, false));
         let q = b.project(fb, p, &mut Hint::default())?;
         // The point nearest a core need not be the one nearest the feature (a countersink's, from the
         // centre of a rim in it): it is where the one nearest the feature's point is the same.
         let stays = a.project(fa, q, &mut hint)?.dist(p) <= SAME_GAP * size;
-        Pair::new(p, q, moved <= 1e-10 * size && stays)
+        Some([Pair::new(p, q, rested && stays), further])
     };
-    cores_of(b, fb, size).into_iter().flatten().filter_map(from).collect()
+    cores_of(b, fb, size).into_iter().flatten().filter_map(from).flatten().flatten().collect()
 }
 
 /// Where the features cross between the pairs `outside` and `inside`, when the bodies lie the

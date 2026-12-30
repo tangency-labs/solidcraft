@@ -25,5 +25,8 @@
   },
   "ko": {
     "cmd.drawing.center_style.set": "중심 마크 스타일 설정"
+  },
+  "hi": {
+    "cmd.drawing.center_style.set": "केंद्र चिह्न शैली सेट करें"
   }
 }
