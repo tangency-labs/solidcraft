@@ -130,10 +130,11 @@ body's colour and each face's own colour, but without the bodies' names, and IGE
 named and in its colour, as cadmpeg's IGES writer writes no assemblies. The reply's warnings say what
 the file leaves out.
 
-A STEP file says which edition of AP242 it follows, and SolidCraft writes Edition 1 (2014). When the
-receiver asks for a later one, choose Edition 3 (2022) or 4 (2025) under File › Export › CAD & 2D ›
-STEP options, or pass `"ap242_edition": 3` or `4` to `file.export_step`. SolidCraft's own writer then
-writes the file, with the same model and PMI: only the schema identifier and year it declares change.
+SolidCraft writes AP242 Edition 1 (2014) by default. If the receiver asks for Edition 2 (2020),
+3 (2022) or 4 (2025), choose it under File › Export › CAD & 2D › STEP options. In a script, pass
+`"ap242_edition": 2`, `3` or `4` to `file.export_step`. The reply includes the edition you requested.
+SolidCraft's STEP writer changes only the schema identifier and protocol year. The model and PMI
+records stay the same.
 
 A STEP export by SolidCraft's own writer warns about each body with edges shorter than 0.001 mm. The file
 holds the exact shape, but a slicer that meshes it may leave gaps beside edges that short. For 3D

@@ -1193,7 +1193,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             };
             fields.push(Field::toggle("pmi", tr!(app, "step_export.pmi"), pmi).enabled(has).target("dialog:step:pmi"));
             fields.push(Field::content("step_pmi_help", crate::tool_form::Content::Note(help)));
-            let editions = ["step_export.edition_1", "step_export.edition_3", "step_export.edition_4"];
+            let editions = ["step_export.edition_1", "step_export.edition_2", "step_export.edition_3", "step_export.edition_4"];
             fields.push(Field::choice("step_edition", tr!(app, "step_export.edition"), edition, &editions).target("dialog:step:edition"));
             fields.push(Field::content("step_edition_help", crate::tool_form::Content::Note(tr!(app, "step_export.edition_help"))));
             fields.extend(sketch_curves_fields(app, sketch_curves));

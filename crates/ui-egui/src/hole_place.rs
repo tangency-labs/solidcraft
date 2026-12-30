@@ -125,6 +125,12 @@ pub(crate) fn placing(app: &SolveApp) -> bool {
     })
 }
 
+/// Does a Single hole's pick near a sketch point off the picked face take the point, where it lands
+/// on the face (the option `hole_off_face_points` of the Hole dialog is on, #34771)?
+pub(crate) fn drops_off_face(app: &SolveApp) -> bool {
+    app.preferences.hole_off_face_points
+}
+
 /// Do picks snap while a Single hole is placed (either setting is on)?
 pub(crate) fn snapping(app: &SolveApp) -> bool {
     (app.preferences.hole_snaps || app.preferences.hole_in_circle) && placing(app)
@@ -206,7 +212,7 @@ fn snap_to_circle(app: &SolveApp, proj: &Proj, pos: Pos2, hits: &mut [Hit]) {
     }
     around.sort_by(|a, b| a.0.total_cmp(&b.0));
     let centres: Vec<Vec3> = around.iter().map(|(_, c, _)| *c).collect();
-    let face = crate::dialogs::FaceSnap::new(&app.session, body, *index, &centres);
+    let face = crate::dialogs::FaceSnap::new(&app.session, body, *index, &centres, false);
     if let Some((_, centre, _)) = around.iter().find(|(_, c, n)| face.parallel(*n) && face.place_at(*c).is_some()) {
         *point = *centre;
     }

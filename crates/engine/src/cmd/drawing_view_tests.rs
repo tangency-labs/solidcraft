@@ -869,6 +869,86 @@ fn a_base_view_fits_its_sheet_and_saves_the_scale() {
     assert_box(&placeholder, [200.0, 138.5], [220.0, 158.5]);
 }
 
+/// A base view of a named view looks the way that view does, its roll included, and the snapshot
+/// draws the same. The camera is yaw 30°, pitch 20°, roll 10°, looking from the front turned right and
+/// up: worked out by hand from the orbit camera's definition, not read back from it.
+#[test]
+fn a_base_view_looks_along_a_named_view() {
+    let mut s = block_drawing();
+    let (yaw, pitch, roll) = (30.0_f64.to_radians(), 20.0_f64.to_radians(), 10.0_f64.to_radians());
+    let camera = json!({"target": [7, 8, 9], "yaw": yaw, "pitch": pitch, "roll": roll, "distance": 300, "fov": 0.6});
+    run(&mut s, "view.save", json!({"name": "Detail", "camera": camera}));
+    let right = Vec3::new(yaw.det_cos(), -yaw.det_sin(), 0.0);
+    let back = Vec3::new(-yaw.det_sin() * pitch.det_cos(), -yaw.det_cos() * pitch.det_cos(), pitch.det_sin());
+    let level = back.cross(right);
+    let x = right * roll.det_cos() + level * roll.det_sin();
+    let y = level * roll.det_cos() - right * roll.det_sin();
+    let looks = |s: &Session, id: u64| s.drawing("test").unwrap().resolve_view(id).unwrap().basis;
+    let (_, view) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "view": {"saved": "Detail"}, "scale": "1:1"}));
+    let basis = looks(&s, view);
+    assert!((basis.x - x).len() < EPS && (basis.y - y).len() < EPS, "{basis:?} is not {x:?}, {y:?}");
+    let snapped = snap(&mut s, json!({"view": {"saved": "Detail"}, "scale": "1:1"}));
+    let across = 100.0 * x.x.abs() + 50.0 * x.y.abs() + 20.0 * x.z.abs();
+    let up = 100.0 * y.x.abs() + 50.0 * y.y.abs() + 20.0 * y.z.abs();
+    assert!((boundary(&snapped).0 - Vec2::new(across, up)).len() < EPS, "the block's box seen that way: {snapped}");
+
+    // An edit turns another base view to it, and standard views start from it.
+    let (_, other) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "scale": "1:1"}));
+    let edited = edit_view(&mut s, other, json!({"view": {"saved": "Detail"}}));
+    assert_eq!(edited["changed"], json!(["view"]));
+    assert_eq!(looks(&s, other), basis);
+    let standard = run(&mut s, "drawing.view.standard", json!({"sheet": "Sheet 1", "view": {"saved": "Detail"}, "scale": "1:5"}));
+    assert_eq!(looks(&s, ids::decode(standard["view"].as_str().unwrap()).unwrap()), basis);
+
+    // The drawing keeps the direction: deleting the named view leaves it as it is.
+    run(&mut s, "view.delete", json!({"view": "Detail"}));
+    assert_eq!(looks(&s, view), basis);
+}
+
+/// A named view saved from a standard view is that standard view exactly, so its lines lie on exact
+/// axes; one saved a hundredth of a degree off keeps its own direction.
+#[test]
+fn a_named_view_saved_from_a_standard_view_draws_as_it() {
+    let mut s = block_drawing();
+    let iso = NamedView::IsoFrontRight;
+    for (from, named) in
+        [("front", NamedView::Front), ("top", NamedView::Top), ("right", NamedView::Right), ("bottom", NamedView::Bottom), ("iso", iso)]
+    {
+        let camera = run(&mut s, "view.apply", json!({"view": from}))["camera"].clone();
+        run(&mut s, "view.save", json!({"name": from.to_uppercase() + " saved", "camera": camera}));
+        let p = json!({"sheet": "Sheet 1", "view": {"saved": from.to_uppercase() + " saved"}, "scale": "1:5"});
+        let (_, id) = create(&mut s, BASE, p);
+        let ViewKind::Base { view, .. } = saved(&s, id).kind else { panic!("a base view") };
+        assert_eq!(view, ViewDirection::Named(named), "{from}");
+    }
+    let camera = json!({"target": [0, 0, 0], "yaw": 0.01_f64.to_radians(), "pitch": 0, "distance": 100});
+    run(&mut s, "view.save", json!({"name": "Nearly front", "camera": camera}));
+    let (_, id) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "view": {"saved": "Nearly front"}, "scale": "1:5"}));
+    let ViewKind::Base { view: ViewDirection::Looking(near), .. } = saved(&s, id).kind else { panic!("its own direction") };
+    assert!((near.direction[0] - 0.01_f64.to_radians().det_sin()).abs() < EPS, "{near:?}");
+}
+
+/// A name the design has no view of, or anything that isn't a name alone, is refused by every
+/// command that takes a direction, and changes nothing.
+#[test]
+fn a_named_view_the_design_lacks_is_refused() {
+    let mut s = block_drawing();
+    let (_, id) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "scale": "1:1"}));
+    let gone = json!({"saved": "Gone"});
+    for (cmd, p) in [
+        (CMD, json!({"view": gone})),
+        (BASE, json!({"sheet": "Sheet 1", "view": gone})),
+        ("drawing.view.standard", json!({"sheet": "Sheet 1", "view": gone})),
+        (EDIT, json!({"view": ids::encode(id), "set": {"view": gone}})),
+    ] {
+        let why = create_refused(&mut s, cmd, p);
+        assert!(why.contains("no named view `Gone`"), "{cmd}: {why}");
+    }
+    for bad in [json!({"saved": 5}), json!({"saved": null}), json!({"saved": "Gone", "up": [0, 0, 1]}), json!({})] {
+        create_refused(&mut s, BASE, json!({"sheet": "Sheet 1", "view": bad}));
+    }
+}
+
 /// On a sheet with a scale, a base view given none follows it, saved without one of its own, and
 /// changes with it; a scale of its own holds until it is taken away again, which a sheet with no
 /// scale refuses.

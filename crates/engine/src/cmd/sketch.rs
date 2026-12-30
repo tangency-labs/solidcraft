@@ -911,7 +911,7 @@ fn settle(strict: Strict, mut rep: SolveReport, sk: &mut Sketch, unsolved: Sketc
             let probed = if new.is_empty() { Vec::new() } else { conflict_probe(sk, &new) };
             let had: Vec<String> =
                 if probed.is_empty() { rep.failing.iter().filter(|id| pre.iter().any(|p| p == *id)).cloned().collect() } else { probed };
-            held = fixed_in_conflict(sk, &new.into_iter().chain(had.iter().cloned()).collect::<Vec<_>>());
+            held = held_in_conflict(sk, &new.into_iter().chain(had.iter().cloned()).collect::<Vec<_>>());
             if had.is_empty() {
                 return Err(EngineError::Other(format!(
                     "that would over-constrain the sketch (it conflicts with what the other constraints already determine){held}"
@@ -4635,6 +4635,55 @@ pub(crate) fn conflict_probe(sk: &Sketch, new: &[String]) -> Vec<String> {
     sk.constraints.iter().filter(|c| keep.contains(&c.id)).map(|c| c.id.clone()).collect()
 }
 
+/// What keeps the geometry of the conflict of the constraints `conflict` (ids) in its place, in
+/// words to put after a refusal's list of them: [`joined_in_conflict`], then [`fixed_in_conflict`].
+pub(crate) fn held_in_conflict(sk: &Sketch, conflict: &[String]) -> String {
+    format!("{}{}", joined_in_conflict(sk, conflict), fixed_in_conflict(sk, conflict))
+}
+
+/// The constraints among `conflict` (ids) that join a point to the sketch origin or to projected
+/// geometry, neither of which can move, in words to put after a refusal's list. A corner snapped
+/// there while drawing is held by a Coincident the person never asked for by name, and the ids
+/// alone do not say which of them that is (#17289). Empty when there is none, or too many
+/// constraints to be a set worth reading.
+fn joined_in_conflict(sk: &Sketch, conflict: &[String]) -> String {
+    if conflict.len() > CONFLICT_PROBE_MAX {
+        return String::new();
+    }
+    let still = sk.fixed_points();
+    let origin = sk.point_index("origin");
+    // A point that cannot move, as the sentence calls it: a point fixed some other way is no join.
+    let anchor = |i: usize| {
+        let p = sk.points.get(i).filter(|_| still.get(i) == Some(&true))?;
+        if origin == Some(i) { Some("the sketch origin".to_string()) } else { p.link.as_ref().map(|_| format!("projected `{}`", p.id)) }
+    };
+    let id = |i: usize| sk.points.get(i).map(|p| format!("`{}`", p.id));
+    let joins: Vec<String> = sk
+        .constraints
+        .iter()
+        .filter(|c| conflict.contains(&c.id))
+        .filter_map(|c| {
+            let (point, to) = match c.kind {
+                ConstraintKind::Coincident { p, q } => match (anchor(p), anchor(q)) {
+                    (None, Some(to)) => (id(p)?, to),
+                    (Some(to), None) => (id(q)?, to),
+                    _ => return None,
+                },
+                ConstraintKind::PointOnCurve { p, c } if anchor(p).is_none() && sk.is_linked_curve(c) => {
+                    (id(p)?, format!("projected `{}`", sk.curves.get(c)?.id))
+                }
+                _ => return None,
+            };
+            Some(format!("{} joins {point} to {to}", c.id))
+        })
+        .collect();
+    match joins.split_last() {
+        None => String::new(),
+        Some((one, [])) => format!("; {one}, which cannot move: delete it to free the point"),
+        Some((last, rest)) => format!("; {} and {last}, which cannot move: delete one of them to free its point", rest.join(", ")),
+    }
+}
+
 /// For a value change that the sketch refuses: when the conflicting constraints `conflict`
 /// hold other driving dimensions than the changed ones (`changed`), a sentence that names their
 /// parameters and says what to do (#34270). Two lengths joined by vertical lines hold one size:
@@ -4728,7 +4777,7 @@ pub(crate) fn dimensions_holding(
 /// to put after a refusal's list of constraints: Fix on a curve is a flag, not a constraint, so
 /// that list cannot name it (#36177). A fixed curve the conflict does not need is dropped, as
 /// [`conflict_probe`] drops constraints. Empty when none takes part or there are too many to probe.
-pub(crate) fn fixed_in_conflict(sk: &Sketch, conflict: &[String]) -> String {
+fn fixed_in_conflict(sk: &Sketch, conflict: &[String]) -> String {
     // Projected geometry stays with its source: Fix/Unfix does not release it.
     let fixed: Vec<usize> = sk.curves.iter().enumerate().filter(|(_, c)| c.fixed && c.link.is_none()).map(|(i, _)| i).collect();
     if fixed.is_empty() || fixed.len() > CONFLICT_PROBE_MAX || conflict.len() > CONFLICT_PROBE_MAX {
