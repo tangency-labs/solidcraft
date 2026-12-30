@@ -527,6 +527,9 @@ fn names_of(f: &fs::File) -> std::io::Result<u64> {
 /// crash or a failed write.
 const TORN: [u8; 8] = [0; 8];
 
+/// The first bytes of a zip file.
+const ZIP_START: &[u8] = b"PK\x03\x04";
+
 /// The length of a zip file's closing record without its comment.
 const ZIP_END: usize = 22;
 
@@ -538,10 +541,11 @@ fn is_damaged(mut file: impl Read + Seek) -> std::io::Result<bool> {
     file.rewind()?;
     let mut head = Vec::new();
     file.by_ref().take(TORN.len() as u64).read_to_end(&mut head)?;
-    if head.is_empty() || head == TORN {
+    // Nothing at all, or a container cut off within its first four bytes.
+    if ZIP_START.starts_with(&head) || head == TORN {
         return Ok(true);
     }
-    if !head.starts_with(b"PK\x03\x04") {
+    if !head.starts_with(ZIP_START) {
         return Ok(false);
     }
     // The record and the longest comment it takes.
@@ -2623,6 +2627,9 @@ mod tests {
                 ("zeroed", vec![0; good.len()]),
                 ("cut", cut.clone()),
                 ("cut by one", cut_by_one.clone()),
+                ("cut to 1 byte", good[..1].to_vec()),
+                ("cut to 2 bytes", good[..2].to_vec()),
+                ("cut to 3 bytes", good[..3].to_vec()),
                 ("zeros after", zeros_after.clone()),
             ] {
                 let what = format!("{what}, links refused {links_refused}, deleting refused {delete_refused}");
