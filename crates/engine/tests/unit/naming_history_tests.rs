@@ -4189,6 +4189,48 @@ fn a_rim_saved_as_arcs_is_found_whole_only_with_all_of_them() {
     assert!(reselect(&with_rim_saved_on(&s, &astray), "Rim").is_some());
 }
 
+/// #5553: a disc cut into pieces by slots through its middle, with only some of the pieces rounded.
+/// Two opposite quarters, or every other one of six, have the middles two halves or three thirds
+/// have. With the slots suppressed the rim is one edge again, and the round asks for its edge.
+#[test]
+fn a_round_on_some_pieces_of_a_disc_asks_once_the_slots_between_them_are_gone() {
+    let (radius, height) = (17.64, 10.96);
+    for slots in [2, 3] {
+        for first in [0, 1] {
+            let mut s = crate::session();
+            run(&mut s, "solid.cylinder", json!({"radius": radius, "height": height, "axis": "Z", "operation": "new", "body_name": "P"}));
+            let step = std::f64::consts::PI / slots as f64;
+            for k in 0..slots {
+                let (y, x) = (step * k as f64).det_sin_cos();
+                let corners = [(-53.0, -1.34), (53.0, -1.34), (53.0, 1.34), (-53.0, 1.34)].map(|(u, v)| [u * x - v * y, u * y + v * x]);
+                run(&mut s, "sketch.create", json!({"plane": "XY", "name": format!("K{k}")}));
+                run(&mut s, "sketch.line", json!({"points": corners, "closed": true}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(
+                    &mut s,
+                    "solid.extrude",
+                    json!({"sketch": format!("K{k}"), "distance": 16, "operation": "cut", "targets": ["P"], "profiles": "all", "name": format!("Slot{k}")}),
+                );
+            }
+            let every_other: Vec<[f64; 3]> = (first..2 * slots)
+                .step_by(2)
+                .map(|k| {
+                    let (y, x) = (step * (k as f64 + 0.5)).det_sin_cos();
+                    [radius * x, radius * y, height]
+                })
+                .collect();
+            run(&mut s, "solid.fillet", json!({"edges": every_other, "radius": 1.28, "name": "Round"}));
+            assert_eq!(error(&s, "Round"), None);
+            for k in 0..slots {
+                run(&mut s, "timeline.suppress", json!({"feature": format!("Slot{k}"), "suppressed": true}));
+            }
+            assert!(error(&s, "Round").is_some(), "{slots} slots, pieces from {first}");
+            let whole = std::f64::consts::PI * radius * radius * height;
+            assert!(has_volume(&s, "P", whole), "{}", volume_of(&s, "P"));
+        }
+    }
+}
+
 /// #4361: a boss made taller after its top rim was rounded. The rim was saved as the two halves of
 /// an old round wall, at points where it no longer lies. The two names together still say which
 /// rim it is; one half alone asks again, and so do picks that lie on another edge now.

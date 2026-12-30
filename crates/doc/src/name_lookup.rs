@@ -1226,7 +1226,8 @@ impl ArcName {
 
 /// Whether the pieces the arcs of one edge name follow each other: on each side every piece has a
 /// number and no number between two of them is missing (`#2`, `#3`, `#4`), and on one side at least
-/// there are two. Pieces told apart by their neighbours may share a number.
+/// there are two. Older builds numbered the pieces of a wall they split so. Pieces that a cut left
+/// are told apart by the faces around them, which says nothing of the arcs between them.
 fn in_a_row(arcs: impl Iterator<Item = [Named; 2]>) -> bool {
     let mut numbers = [std::collections::BTreeSet::new(), std::collections::BTreeSet::new()];
     for named in arcs {
@@ -1258,9 +1259,10 @@ fn arc_name(b: &ModelBody, faces: &Names, name: &str) -> Option<ArcName> {
         let mut whole = FaceName::parse(numbered.as_deref().unwrap_or(part)).ok()?;
         let suffixes = whole.suffixes.len();
         let number = whole.suffixes.iter().rev().find_map(|s| match s {
-            Suffix::Copy { .. } => None,
-            Suffix::Piece(piece) => piece.tie,
             Suffix::Numbered(number) => Some(*number),
+            // Told apart by the faces around it, as a cut leaves it: the number it may have with
+            // that counts the pieces of the same neighbours alone, wherever the others lie.
+            Suffix::Copy { .. } | Suffix::Piece(_) => None,
         });
         whole.suffixes.retain(|s| matches!(s, Suffix::Copy { .. }));
         if whole.suffixes.len() == suffixes {
