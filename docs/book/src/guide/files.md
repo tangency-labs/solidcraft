@@ -38,6 +38,9 @@ look. A look's glow becomes the material's emission. A body with no colour gets 
 requires, through one root node. A transparent body or face, and a body that a render setup gives an
 image texture or optics, are refused with a message that names the body, since the file would show it
 wrongly; leave such a body out with `bodies`. A refused export leaves a file already at the path as it was.
+For a program that treats each face apart, `file.export` with `face_ids: true` also gives every vertex the
+number of the face it is on, as the vertex attribute `_FACE_ID`: a decimal number, counted from 0 in the
+order `3mf-tagged` uses.
 
 **File → Export OpenUSD…** (`file.export` with a `.usd`, `.usda`, `.usdc` or `.usdz` path) writes an
 OpenUSD stage for NVIDIA Omniverse and Isaac Sim, Blender, Apple's tools and other USD viewers. The
@@ -528,6 +531,8 @@ exactly one of `percentage` or `triangle_count`, an optional `replace_source`, a
 mesh keeps the source's name.
 
 The **Mesh** section also contains **Convert Mesh**, **Insert Mesh**, and **Save As Mesh**.
+Tools such as Extrude or Hole need a solid and refuse a mesh body. Their message has a **Convert Mesh**
+button, which opens Convert Mesh with that body picked.
 To restore the previous Surface toolbar, enable **Use legacy Surface toolbar** in Layout preferences.
 Mesh panel customizations are kept but hidden while the legacy toolbar is enabled.
 

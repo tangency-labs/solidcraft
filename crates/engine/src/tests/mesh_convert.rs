@@ -2462,6 +2462,31 @@ fn open_names_the_design_a_lock_file_belongs_to() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// #36432: opening or inserting an elevation map (.tif) says that a mesh of the terrain can be
+/// inserted instead, not to export STEP from the program that made it.
+#[test]
+fn a_tiff_points_at_a_mesh_of_the_terrain() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-open-tiff-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["hill.tif", "hill.TIFF"] {
+        let file = dir.join(name);
+        std::fs::write(&file, b"II*\0\x08\0\0\0\0\0").unwrap();
+        for command in ["doc.open", "file.insert_step"] {
+            let error = Session::default().execute(command, &json!({"path": file.to_string_lossy()})).unwrap_err().to_string();
+            assert!(error.contains(name) && error.contains("GeoTIFF") && error.contains("Insert Mesh"), "{command}: {error}");
+            assert!(!error.contains("export STEP"), "{command}: {error}");
+        }
+    }
+    let error = Session::default().execute("doc.open", &json!({"path": dir.join("gone.tif").to_string_lossy()})).unwrap_err().to_string();
+    assert!(error.contains("file not found"), "{error}");
+    // Outside the folders the caller may use, the scope's refusal stands.
+    let refused = solidcraft_io::vfs::scoped(Some(Default::default()), || {
+        Session::default().execute("doc.open", &json!({"path": dir.join("hill.tif").to_string_lossy()})).unwrap_err().to_string()
+    });
+    assert!(refused.contains("outside the folders this agent may use") && !refused.contains("GeoTIFF"), "{refused}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// #34300: opening the material library an OBJ export writes beside the mesh says what it is and
 /// that the `.obj` is the file to open, naming the one beside it, not to export STEP elsewhere.
 #[test]
