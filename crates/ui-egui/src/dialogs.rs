@@ -9205,10 +9205,18 @@ pub(crate) fn bar_drop(
     ctx.request_repaint();
     match crate::canvas::BarDock::beside(bar, dropped, crate::canvas::DIALOG_DOCK_SNAP) {
         Some(side) => {
-            app.preferences.dialog_dock.insert(key.to_owned(), crate::canvas::BarDock::pref(Some(side)).to_owned());
+            let side = crate::canvas::BarDock::pref(Some(side));
+            crate::prefs::remember_send_choice(app, |p| {
+                p.dialog_dock.insert(key.to_owned(), side.to_owned());
+            });
             crate::frame::set_dock_offset(ctx, drag_key, egui::Vec2::ZERO);
         }
-        None if app.preferences.dialog_dock.remove(key).is_some() => crate::frame::set_dock_offset(ctx, drag_key, offset + shift),
+        None if app.preferences.dialog_dock.contains_key(key) => {
+            crate::prefs::remember_send_choice(app, |p| {
+                p.dialog_dock.remove(key);
+            });
+            crate::frame::set_dock_offset(ctx, drag_key, offset + shift);
+        }
         None => {}
     }
 }
@@ -10029,7 +10037,7 @@ fn complete_dialog(app: &mut SolveApp, ctx: &egui::Context, mut d: Dialog, compl
         remember(app, &d);
         crate::hole_presets::remember_last(app, &d);
         if let Some(distance) = remembered_extrude_distance(app, &d) {
-            app.preferences.extrude_last_distance = distance;
+            crate::prefs::remember_send_choice(app, |p| p.extrude_last_distance.clone_from(&distance));
         }
         if let Some(radius) = remembered_fillet_radius(app, &d) {
             app.last_fillet_radius = radius;

@@ -543,7 +543,7 @@ pub(crate) fn remember_last(app: &mut crate::SolveApp, d: &Dialog) {
     if let Ok(preset) = Preset::capture(d, LAST_HOLE, &app.session.doc)
         && preset.validate_active(&app.session.doc).is_ok()
     {
-        app.preferences.hole_last = LastHole(Some(preset));
+        crate::prefs::remember_send_choice(app, |p| p.hole_last = LastHole(Some(preset.clone())));
     }
 }
 
@@ -554,20 +554,22 @@ pub(crate) fn remember_last(app: &mut crate::SolveApp, d: &Dialog) {
 pub(crate) fn options(app: &mut crate::SolveApp, host: &mut impl crate::dialogs::tool_body::ToolBody, d: &Dialog) {
     let Kind::Hole { opts, .. } = &d.kind else { return };
     use crate::tool_form::Field;
+    let (mut off_face, mut remember) = (app.preferences.hole_off_face_points, app.preferences.hole_remember);
     let mut rows = Vec::new();
     if !opts.multiple && !crate::hole_folder::active(d) {
-        rows.push(
-            Field::toggle("hole_off_face_points", tr!("hole.off_face_points"), &mut app.preferences.hole_off_face_points)
-                .with_help(tr!("hole.off_face_points_tip")),
-        );
+        rows.push(Field::toggle("hole_off_face_points", tr!("hole.off_face_points"), &mut off_face).with_help(tr!("hole.off_face_points_tip")));
     }
     if d.editing.is_none() {
-        rows.push(
-            Field::toggle("remember_hole", tr!("hole.remember_last"), &mut app.preferences.hole_remember).with_help(tr!("hole.remember_last_tip")),
-        );
+        rows.push(Field::toggle("remember_hole", tr!("hole.remember_last"), &mut remember).with_help(tr!("hole.remember_last_tip")));
     }
     if !rows.is_empty() {
         host.show([Field::section("hole_options", "Options", true, rows)]);
+    }
+    if off_face != app.preferences.hole_off_face_points {
+        crate::prefs::remember_send_choice(app, |p| p.hole_off_face_points = off_face);
+    }
+    if remember != app.preferences.hole_remember {
+        crate::prefs::remember_send_choice(app, |p| p.hole_remember = remember);
     }
 }
 

@@ -1792,6 +1792,12 @@ impl Snapshot {
         let own_finishes = std::mem::take(&mut app.preferences.own_finishes);
         let library_favorites = std::mem::take(&mut app.preferences.library_favorites);
         let library_recent = std::mem::take(&mut app.preferences.library_recent);
+        // So are saved Hole presets and sheet rules (in their dialogs) and the Render library's
+        // favorites and recent items: Cancel keeps them.
+        let hole_presets = std::mem::take(&mut app.preferences.hole_presets);
+        let personal_sheet_rules = std::mem::take(&mut app.preferences.personal_sheet_rules);
+        let render_library_favorites = std::mem::take(&mut app.preferences.render_library_favorites);
+        let render_library_recent = std::mem::take(&mut app.preferences.render_library_recent);
         app.preferences = self.prefs;
         app.policy.chosen = self.policy_chosen;
         app.policy.untouched = self.policy_untouched;
@@ -1812,6 +1818,10 @@ impl Snapshot {
         app.preferences.own_finishes = own_finishes;
         app.preferences.library_favorites = library_favorites;
         app.preferences.library_recent = library_recent;
+        app.preferences.hole_presets = hole_presets;
+        app.preferences.personal_sheet_rules = personal_sheet_rules;
+        app.preferences.render_library_favorites = render_library_favorites;
+        app.preferences.render_library_recent = render_library_recent;
         app.plugin_themes.signature = None;
         crate::plugins::sync_policy(app);
         self.panel_visibility.restore(app);
@@ -1910,6 +1920,10 @@ impl Snapshot {
             held.own_finishes.clone_from(&app.preferences.own_finishes);
             held.library_favorites.clone_from(&app.preferences.library_favorites);
             held.library_recent.clone_from(&app.preferences.library_recent);
+            held.hole_presets.clone_from(&app.preferences.hole_presets);
+            held.personal_sheet_rules.clone_from(&app.preferences.personal_sheet_rules);
+            held.render_library_favorites.clone_from(&app.preferences.render_library_favorites);
+            held.render_library_recent.clone_from(&app.preferences.render_library_recent);
             held == app.preferences
         };
         same_prefs
@@ -6319,6 +6333,27 @@ mod tests {
         assert_eq!(held["preferences"]["revision_drawn_last"], json!("R. Brown"), "a save while it is open writes the name");
         h.call("ui.prefs", json!({"button": "cancel"}));
         assert_eq!(h.app.preferences.revision_drawn_last, "R. Brown");
+    }
+
+    /// Choices and saved lists that other windows write while Preferences is open are not its
+    /// edits: its Cancel keeps them.
+    #[test]
+    fn cancel_keeps_what_other_windows_remembered_while_preferences_is_open() {
+        use serde_json::json;
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.prefs", json!({"open": "Layout"}));
+        h.frames(2);
+        crate::parts_library::control(&mut h.app, &json!({"size": "large", "sort": "modified_descending"})).unwrap();
+        let folder = std::env::temp_dir();
+        crate::parts_library::set_folder(&mut h.app, &folder.to_string_lossy());
+        h.app.preferences.hole_presets = serde_json::from_value(json!([hole_preset_row("M6")])).unwrap();
+        h.app.preferences.render_library_recent.push_front(("appearance".into(), "steel".into()));
+        let stored = |p: &crate::prefs::Prefs| json!([p.library_sort, p.library_size, p.library_folder, p.hole_presets, p.render_library_recent]);
+        let chosen = stored(&h.app.preferences);
+        assert_ne!(chosen, stored(&crate::prefs::Prefs::default()));
+        h.call("ui.prefs", json!({"button": "cancel"}));
+        assert!(!h.app.prefs_window.shell.open, "Cancel closed Preferences");
+        assert_eq!(stored(&h.app.preferences), chosen);
     }
 
     #[test]

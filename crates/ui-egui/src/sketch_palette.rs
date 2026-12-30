@@ -388,7 +388,7 @@ fn image_tool_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let offered = crate::sketch_tools::fixed_plane_offered(app);
     let (use_fixed, clicked) = crate::ui_kit::scope(ui, |ui| (offered && fixed_plane_rows(ui), frame_mode_row(ui, framing)));
     if clicked {
-        app.preferences.frame_images_in_sketch = !framing;
+        crate::prefs::remember_send_choice(app, |p| p.frame_images_in_sketch = !framing);
     }
     if use_fixed {
         crate::sketch_tools::place_on_fixed_plane(app);
@@ -1117,7 +1117,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         set = Some(("slice".into(), !opts.slice));
     }
     if cloud_snap_clicked {
-        app.preferences.sketch_snap_to_point_clouds = !cloud_snap;
+        crate::prefs::remember_send_choice(app, |p| p.sketch_snap_to_point_clouds = !cloud_snap);
     }
     if toggle_hide_design_unit {
         // A view-only palette choice; never modify the sketch or its undo history.
@@ -1147,7 +1147,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         params.insert(key, Value::Bool(on));
         match app.run("sketch.options", Value::Object(params)) {
             // Kept for the next new sketch (#28838).
-            Ok(_) if grid => app.preferences.sketch_grid_hidden = !on,
+            Ok(_) if grid => crate::prefs::remember_send_choice(app, |p| p.sketch_grid_hidden = !on),
             Ok(_) => {}
             Err(error) => app.set_status(error, true),
         }
@@ -1179,22 +1179,22 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         toggle_construction(app);
     }
     if frame_image {
-        app.preferences.frame_images_in_sketch = !framing;
+        crate::prefs::remember_send_choice(app, |p| p.frame_images_in_sketch = !framing);
     }
     if use_fixed {
         crate::sketch_tools::place_on_fixed_plane(app);
     }
     if infer_clicked {
-        app.preferences.sketch_infer_constraints = !infer;
+        crate::prefs::remember_send_choice(app, |p| p.sketch_infer_constraints = !infer);
     }
     if arc_snap_clicked {
-        app.preferences.sketch_arc_tangent_snap = !arc_snap;
+        crate::prefs::remember_send_choice(app, |p| p.sketch_arc_tangent_snap = !arc_snap);
     }
     if round_last {
         crate::sketch_line_arc::round_last(app);
     }
     if line_arcs_clicked {
-        app.preferences.line_arc_by_direction = !line_arcs;
+        crate::prefs::remember_send_choice(app, |p| p.line_arc_by_direction = !line_arcs);
         crate::sketch_dims::restore_box_focus(app, &ctx);
     }
     if let Some(kind) = chosen_next.filter(|kind| (*kind == "arc") != next_is_arc) {
@@ -1204,10 +1204,10 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         crate::sketch_dims::restore_box_focus(app, &ctx);
     }
     if picks_inside_clicked {
-        app.preferences.sketch_picks_inside_only = !picks_inside;
+        crate::prefs::remember_send_choice(app, |p| p.sketch_picks_inside_only = !picks_inside);
     }
     if listed_clicked {
-        app.preferences.shortcut_starts_listed_tool = !listed;
+        crate::prefs::remember_send_choice(app, |p| p.shortcut_starts_listed_tool = !listed);
     }
     app.ui.blend_curve_continuity = blend_level;
     if degree_text != app.ui.spline_degree {

@@ -682,7 +682,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         resize = SIZE.edges(ui, side, panel.last_body_scrollbar(ui.ctx()));
     });
     if live_choice != live {
-        app.preferences.parameters_apply_live = live_choice;
+        crate::prefs::remember_send_choice(app, |p| p.parameters_apply_live = live_choice);
         if live_choice {
             apply_held(app, &mut d, &all);
         }
@@ -1849,7 +1849,11 @@ fn apply_live_checkbox(ui: &mut egui::Ui, live: &mut bool, status: Option<&str>)
 /// "Group model parameters by component" (#20648), remembered across sessions; off lists the model
 /// parameters flat, in listing order.
 fn group_checkbox(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let response = ui_kit::checkbox(ui, tr!("parameters.group_by_component"), &mut app.preferences.params_group_by_component);
+    let mut grouped = app.preferences.params_group_by_component;
+    let response = ui_kit::checkbox(ui, tr!("parameters.group_by_component"), &mut grouped);
+    if grouped != app.preferences.params_group_by_component {
+        crate::prefs::remember_send_choice(app, |p| p.params_group_by_component = grouped);
+    }
     crate::scenario::publish_handle("params:group_by_component", response.rect.center());
 }
 
