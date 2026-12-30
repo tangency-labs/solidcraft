@@ -2,6 +2,7 @@
 use super::{DetailEvent, DetailValue, Details, Sel, SolveApp, StatusItem, StatusSetting, Vec3, direction_of, direction_params, field};
 use crate::viewport::Hit;
 use crate::viewport_status::identity;
+use solidcraft_engine::geom::{PlaneGeom, Vec3Geom};
 
 #[derive(Clone, Copy)]
 enum Candidate {
