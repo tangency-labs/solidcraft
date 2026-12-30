@@ -6,7 +6,7 @@
 
 use crate::SolveApp;
 use crate::dialogs::tool_body::{ToolBody, render};
-use crate::dialogs::{HoleOpts, Kind};
+use crate::dialogs::{Dialog, HoleOpts, Kind};
 use crate::tool_form::{Accessory, Field};
 #[cfg(test)]
 use crate::ui_kit::hole_figure::paint;
@@ -361,58 +361,97 @@ pub(crate) fn recess_diameter(
     eval: &dyn Fn(&str, ValueKind) -> Option<f64>,
 ) -> Option<f64> {
     let d = eval(top, ValueKind::Length).filter(|v| v.is_finite() && *v > 0.0)?;
+    Some(if head_sized(opts, kind, top) { d + allowance_mm(doc, opts) } else { d })
+}
+
+/// Whether the screw head sizes the near recess of Hole Type `kind`, `top` across as typed
+/// ([`recess_diameter`]).
+fn head_sized(opts: &HoleOpts, kind: usize, top: &str) -> bool {
     let recorded = opts.recess_record.as_ref().filter(|r| (r.0.as_str(), r.1, r.2.as_str()) == (opts.clearance_size.trim(), opts.head, top.trim()));
-    let head_sized = opts.clearance && recorded.map_or_else(|| head_texts(opts, kind).is_some_and(|(head, _)| head == top.trim()), |r| r.3);
-    Some(if head_sized { d + allowance_mm(doc, opts) } else { d })
+    opts.clearance && recorded.map_or_else(|| head_texts(opts, kind).is_some_and(|(head, _)| head == top.trim()), |r| r.3)
+}
+
+/// The far counterbore's diameter as it is cut: one the screw head sized grows by the allowance as
+/// the near one does ([`recess_diameter`]). The window sends a far seat as its sizes, so only Edit
+/// Hole has one, while bolt, head and diameter are as it opened ([`HoleOpts::far_record`]). `near`:
+/// whether the hole has a near counterbore, and its diameter as typed.
+fn far_diameter_as_cut(doc: &solidcraft_engine::doc::Document, opts: &HoleOpts, near: (bool, &str)) -> Option<f64> {
+    let d = length_as_cut(doc, &opts.far_diameter).filter(|d| *d > 0.0)?;
+    let far = opts.far_diameter.trim();
+    let recorded = opts.far_record.as_ref().filter(|r| (r.0.as_str(), r.1, r.2.as_str()) == (opts.clearance_size.trim(), opts.head, far));
+    let as_near = || near.0 && near.1.trim() == far && head_sized(opts, 1, near.1);
+    let grows = opts.clearance && recorded.is_some_and(|r| r.3.unwrap_or_else(as_near));
+    Some(if grows { d + allowance_mm(doc, opts) } else { d })
+}
+
+/// How much less deep than typed the hole's own depths go below the face it enters, in mm: 0 but
+/// for an edited hole measured from its position (#21556), and for that one too once it is placed
+/// on a face elsewhere. None while that can't be told, as for other sketch points than it opened with.
+pub(crate) fn entry_shift(d: &Dialog) -> Option<f64> {
+    let Kind::Hole { opts, .. } = &d.kind else { return Some(0.0) };
+    let Some((opened, shift)) = &opts.measured else { return Some(0.0) };
+    match d.inputs.first().map(|i| &i.items) {
+        Some(picks) if picks == opened => *shift,
+        Some(picks) if !opts.multiple && !picks.is_empty() => Some(0.0),
+        _ => None,
+    }
 }
 
 /// The diameter, in mm, at the mouth of a counterbore whose wall leans out from the hole's axis
-/// (#37694), `seat` its diameter at its floor as it is cut. None for a straight wall, and for a
-/// depth or an angle that does not evaluate or that the hole refuses.
-fn mouth_diameter(doc: &solidcraft_engine::doc::Document, seat: Option<f64>, depth: &str, angle: &str) -> Option<f64> {
+/// (#37694), `seat` its diameter at its floor as it is cut, and `shift` how much less deep than
+/// `depth` it goes below the face ([`entry_shift`]). None for a straight wall, and for a depth or an
+/// angle that does not evaluate or that the hole refuses.
+fn mouth_diameter(doc: &solidcraft_engine::doc::Document, seat: Option<f64>, depth: &str, shift: Option<f64>, angle: &str) -> Option<f64> {
     let values = doc.evaluation_values();
     let angle = solidcraft_engine::doc::Document::eval_as_features(&values, angle, ValueKind::Angle).ok()?;
-    let depth = length_as_cut(doc, depth).filter(|d| *d > 0.0)?;
+    let depth = Some(length_as_cut(doc, depth)? - shift?).filter(|d| *d > 0.0)?;
     let leans = angle > 0.0 && solidcraft_engine::doc::counterbore_angle_problem(angle).is_none();
     leans.then(|| 2.0 * cad_geom::axis_geom::leaning_wall_radius(seat.unwrap_or(f64::NAN) / 2.0, depth, angle)).filter(|d| d.is_finite())
 }
 
 /// The diameter, in mm, of the counterbore's or countersink's rim on the face for Hole Type `kind`,
 /// `top` and `second` its two sizes as typed: [`recess_diameter`], and a counterbore's mouth
-/// ([`mouth_diameter`]) where its wall leans out.
+/// ([`mouth_diameter`]) where its wall leans out, its depth `shift` less below the face than typed.
 pub(crate) fn rim_diameter(
     doc: &solidcraft_engine::doc::Document,
     opts: &HoleOpts,
     kind: usize,
     [top, second]: [&str; 2],
+    shift: Option<f64>,
     eval: &dyn Fn(&str, ValueKind) -> Option<f64>,
 ) -> Option<f64> {
     let seat = recess_diameter(doc, opts, kind, top, eval);
-    let mouth = if kind == 1 { mouth_diameter(doc, seat, second, &opts.cb_angle) } else { None };
+    let mouth = if kind == 1 { mouth_diameter(doc, seat, second, shift, &opts.cb_angle) } else { None };
     mouth.or(seat)
 }
 
 /// The wall angle of the near and the far counterbore (#37694), empty for a straight wall, each
 /// with the diameter its mouth then has on the face. Returns whether Enter was accepted in one.
-pub(crate) fn wall_rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Kind, to_object: bool) -> bool {
-    let Kind::Hole { kind, cb_diameter, cb_depth, opts, .. } = k else { return false };
+pub(crate) fn wall_rows(app: &SolveApp, host: &mut impl ToolBody, d: &mut Dialog, to_object: bool) -> bool {
+    let shift = entry_shift(d);
+    let Kind::Hole { kind, cb_diameter, cb_depth, opts, .. } = &mut d.kind else { return false };
     let doc = &app.session.doc;
     let mut entered = false;
-    let mut row = |[id, label, mouth_id, mouth_label]: [&str; 4], angle: &mut String, seat: Option<f64>, depth: &str| {
+    let mut row = |[id, label, mouth_id, mouth_label]: [&str; 4], angle: &mut String, seat: Option<f64>, depth: (&str, Option<f64>)| {
         let field = Field::expr(id, label, angle, tr!("None")).with_quantity(Quantity::Angle).with_help(tr!("ui.hole_cb_angle_tip"));
         entered |= render(host, [field]);
-        if let Some(mouth) = mouth_diameter(doc, seat, depth, angle) {
+        if let Some(mouth) = mouth_diameter(doc, seat, depth.0, depth.1, angle) {
             let shown = crate::prefs::format_length(mouth, &doc.units, app.preferences.length_decimals);
             render(host, [Field::value(mouth_id, mouth_label, &shown)]);
         }
     };
     if *kind == 1 {
         let seat = recess_diameter(doc, opts, 1, cb_diameter, &as_cut(doc));
-        row(["cb_angle", "ui.hole_cb_angle", "cb_mouth", "ui.hole_cb_mouth"], &mut opts.cb_angle, seat, cb_depth);
+        row(["cb_angle", "ui.hole_cb_angle", "cb_mouth", "ui.hole_cb_mouth"], &mut opts.cb_angle, seat, (cb_depth, shift));
     }
     if far_side_offered(opts, to_object) && opts.far == 1 {
-        let seat = length_as_cut(doc, &opts.far_diameter).filter(|d| *d > 0.0);
-        row(["far_cb_angle", "ui.hole_far_cb_angle", "far_cb_mouth", "ui.hole_far_cb_mouth"], &mut opts.far_cb_angle, seat, &opts.far_depth);
+        let seat = far_diameter_as_cut(doc, opts, (*kind == 1, cb_diameter));
+        row(
+            ["far_cb_angle", "ui.hole_far_cb_angle", "far_cb_mouth", "ui.hole_far_cb_mouth"],
+            &mut opts.far_cb_angle,
+            seat,
+            (&opts.far_depth, Some(0.0)),
+        );
     }
     entered
 }

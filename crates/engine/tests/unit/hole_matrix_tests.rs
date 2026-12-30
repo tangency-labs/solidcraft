@@ -1869,3 +1869,33 @@ fn a_leaning_counterbore_beside_a_wall_leaves_the_wall_whole() {
     assert!((before - after - want).abs() < 1e-6 * before, "{} mm³ taken, want {want}", before - after);
     assert!(solid_at(&s, Vec3::new(16.5, 10.0, 12.5)), "the wall over the rim");
 }
+
+/// #37694: measured from its position, a counterbore's depth counts from there (#21556), and its
+/// leaning wall opens over the depth below the face it enters. At 45° a ⌀8 seat 2 deep from 2 under
+/// the face opens over 4, to 16 mm, and one 4 deep from 2 above it over 2, to 12 mm: as cut, and as
+/// the hole's sizes say on the model before it. Without that model they name no mouth, where a
+/// straight wall's is its seat's.
+#[test]
+fn a_leaning_counterbore_measured_from_its_position_opens_at_the_face_it_enters() {
+    for (z, cb_depth, depth) in [(10.0, 2.0, 4.0), (14.0, 4.0, 2.0)] {
+        let drilled = |angle: Value| {
+            seat_block(json!({"position": [10, 10, z], "direction": [0, 0, -1], "measure_from": "position", "name": "H",
+                "type": "counterbore", "cb_diameter": 8, "cb_depth": cb_depth, "cb_angle": angle}))
+        };
+        let mut s = drilled(json!("45 deg"));
+        let left = 4800.0 - cyl(2.0, 12.0 - depth) - frustum(4.0, 4.0 + depth, depth);
+        let (v, _) = measure(&mut s).unwrap();
+        assert!((v - left).abs() < 1e-6 * left, "position at {z}: {v} mm³ left, want {left}");
+        let sizes = |s: &Session| {
+            let f = s.doc.find_feature("H").unwrap();
+            let vals = s.doc.param_values().0;
+            let before = s.model.state_before(f.id);
+            assert!((s.doc.hole_entry_shift(f, &before).unwrap() - (cb_depth - depth)).abs() < 1e-9, "position at {z}");
+            [s.doc.hole_drilled_in(f, &vals, &before), s.doc.hole_drilled_with(f, &vals)].map(|d| d.expect("a drilled hole").recess)
+        };
+        let [cut, unplaced] = sizes(&s);
+        assert!((cut.unwrap() - (8.0 + 2.0 * depth)).abs() < 1e-9, "position at {z}: {cut:?}");
+        assert_eq!(unplaced, None, "position at {z}");
+        assert_eq!(sizes(&drilled(Value::Null)), [Some(8.0); 2], "a straight wall, position at {z}");
+    }
+}

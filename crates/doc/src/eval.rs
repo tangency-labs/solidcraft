@@ -24135,6 +24135,20 @@ pub(crate) fn hole_measure_shifts(
     Ok(spots.iter().zip(&given).map(|(spot, from)| hole_axis_shift(from.at, spot.at, dir)).collect())
 }
 
+/// What the depths of hole `f`, measured from its position (#21556), are shortened by to count from
+/// the face it enters on the model `st` before it ([`hole_axis_shift`]): 0 for a hole measured from
+/// its entry face. Of several spots the least, where the counterbore goes deepest below the face.
+fn hole_entry_shift(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<f64> {
+    if !matches!(&f.kind, FeatureKind::Hole { measure_from: crate::HoleMeasure::Position, .. }) {
+        return Ok(0.0);
+    }
+    // On the bodies where the hole's tools meet them ([`hole_feature_tools`]).
+    let shown = targets_as_shown(st, f, &[])?;
+    let (spots, dir, _) = hole_spots(doc, vals, &shown, f)?;
+    let least = hole_measure_shifts(doc, vals, &shown, f, &spots, dir)?.into_iter().fold(f64::INFINITY, f64::min);
+    Ok(if least.is_finite() { least } else { 0.0 })
+}
+
 /// Whether a hole has a counterbore whose wall leans out (#37694) from a depth measured from the
 /// hole's position (#21556): its mouth is as wide as its depth below the face it enters makes it,
 /// which its sizes alone do not tell.
@@ -24651,7 +24665,9 @@ pub struct HoleDrilled {
     pub diameter: f64,
     /// The diameter without the allowance (mm): the size the hole stands for.
     pub nominal: f64,
-    /// The counterbore's or countersink's diameter at the face (mm), for a hole that has one.
+    /// The counterbore's or countersink's diameter at the face (mm), for a hole that has one. A
+    /// counterbore's that leans out from a depth measured from the hole's position is as wide as the
+    /// face it enters makes it: told by [`Document::hole_drilled_in`] only.
     pub recess: Option<f64>,
     /// The far seat's diameter (mm), for a hole that has one.
     pub far_recess: Option<f64>,
@@ -24686,7 +24702,25 @@ impl Document {
     /// number in its sizes is in the design's length unit, as the feature reads it, also with
     /// [`Document::param_values`] given.
     pub fn hole_drilled_with(&self, f: &Feature, vals: &BTreeMap<String, Value>) -> Option<HoleDrilled> {
-        let FeatureKind::Hole { diameter, hole, far, .. } = &f.kind else { return None };
+        self.hole_drilled_on(f, vals, None)
+    }
+
+    /// [`Document::hole_drilled_with`] of a hole drilled in the model `before` it, whose faces say how
+    /// deep below its mouth a counterbore measured from the hole's position goes (#21556). Of several
+    /// spots the widest mouth.
+    pub fn hole_drilled_in(&self, f: &Feature, vals: &BTreeMap<String, Value>, before: &ModelState) -> Option<HoleDrilled> {
+        self.hole_drilled_on(f, vals, Some(before))
+    }
+
+    /// How much less deep than saved the depths of hole `f`, measured from its position (#21556), go
+    /// below the face it enters in the model `before` it, in mm: negative for a position inside the
+    /// part, 0 for a hole measured from its entry face. `None` when that face can't be told.
+    pub fn hole_entry_shift(&self, f: &Feature, before: &ModelState) -> Option<f64> {
+        hole_entry_shift(self, &self.evaluation_values(), before, f).ok()
+    }
+
+    fn hole_drilled_on(&self, f: &Feature, vals: &BTreeMap<String, Value>, before: Option<&ModelState>) -> Option<HoleDrilled> {
+        let FeatureKind::Hole { diameter, hole, far, measure_from, .. } = &f.kind else { return None };
         let with_unit;
         let mm = !matches!(expr::unit_info(self.units.trim()), Some((Kind::Length, scale)) if scale != 1.0);
         let vals = if mm || vals.contains_key(DESIGN_LEN) {
@@ -24699,10 +24733,18 @@ impl Document {
         let drill = hole_diameter(self, vals, f, diameter).ok()?;
         let d = length(&drill)?;
         let nominal = length(&hole_size(self, vals, f, diameter).ok()?)?;
-        let recess = hole_mouth(vals, &hole_recess(vals, f, hole).ok()?).ok()?;
+        let hole = hole_recess(vals, f, hole).ok()?;
+        let recess = hole_mouth(vals, &hole).ok()?;
         if recess.is_some_and(|w| !w.is_finite()) {
             return None;
         }
+        let recess = if hole_leans_from_position(&hole, *measure_from) {
+            // Its depth below the face it enters is read off the model there.
+            let cut = |st: &ModelState| hole_mouth(vals, &hole_kind_shifted(vals, &hole, hole_entry_shift(self, vals, st, f)?)?);
+            before.and_then(|st| cut(st).ok().flatten()).filter(|w| w.is_finite())
+        } else {
+            recess
+        };
         let far_recess = hole_far_seat(vals, f, far.as_ref()).ok()?.and_then(|seat| seat_mouth(vals, &seat).ok()).filter(|w| w.is_finite());
         let bore = modelled_crest(self, vals, f, &drill).map(|r| 2.0 * r);
         Some(HoleDrilled { diameter: d, nominal, recess, far_recess, bore })

@@ -2776,7 +2776,7 @@ fn face_screw(s: &Session, body: &str, face: usize, wall: f64) -> Option<(thread
     // allowance included, and a face whose name doesn't say its part as any of them. One resized
     // later (a Scale) is sized by its wall, as any plain hole is.
     let as_cut = |wall: f64| {
-        let Some(drilled) = s.doc.hole_drilled_with(feature, &vals) else { return false };
+        let Some(drilled) = s.doc.hole_drilled_in(feature, &vals, &s.model.state_before(feature.id)) else { return false };
         match hole_face_part(&raw, feature.id) {
             Some(HoleFacePart::Bore) => drilled.is_bore(wall),
             Some(HoleFacePart::Recess { far }) => drilled.is_recess(wall, far),
