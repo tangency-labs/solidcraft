@@ -41457,59 +41457,64 @@ fn face_samples(b: &ModelBody) -> Vec<Vec3> {
     out.into_iter().flatten().collect()
 }
 
-/// The picked faces and every face joined to them smoothly (across tangent edges).
+/// The picked faces and every face joined to them smoothly (across tangent edges): the two faces of
+/// an edge whose normals at the middle of its curve are within [`solidcraft_geom::TANGENT_CHAIN`].
 /// Each face appears once, with a point on it. Shell evaluation and selection feedback use
 /// the same expansion; callers keep the original picks when saving the feature.
 pub fn tangent_face_chain(b: &ModelBody, picks: &[Vec3]) -> Vec<(usize, Vec3)> {
-    let m = b.mesh();
-    let samples = face_samples(b);
     let face_of = |p: Vec3| crate::appearance::face_index_at(b, p);
-    // The surface normal of face f at its mesh vertex nearest q (vertex normals are the
-    // surface's, so a tangent edge reads the same from both sides).
-    let normal_near = |f: u32, q: Vec3| -> Option<Vec3> {
-        m.triangles
-            .iter()
-            .zip(&m.tri_face)
-            .filter(|(_, tf)| **tf == f)
-            .flat_map(|(t, _)| t.iter().copied())
-            .filter_map(|i| Some((m.positions.get(i as usize)?.dist(q), *m.normals.get(i as usize)?)))
-            .min_by(|a, b| a.0.total_cmp(&b.0))
-            .and_then(|(_, n)| n.normalized())
-    };
-    let mut chosen: Vec<u32> = picks.iter().filter_map(|p| face_of(*p).map(|f| f as u32)).collect();
+    let picked: Vec<Option<usize>> = picks.iter().map(|p| face_of(*p)).collect();
+    let mut chosen: Vec<usize> = picked.iter().flatten().copied().collect();
     chosen.sort_unstable();
     chosen.dedup();
+    if chosen.is_empty() {
+        return Vec::new();
+    }
+    let joined = smooth_neighbours(b);
     let mut k = 0;
-    while k < chosen.len() && chosen.len() < 10_000 {
-        let f = chosen[k];
+    while let Some(&f) = chosen.get(k).filter(|_| chosen.len() < 10_000) {
         k += 1;
-        for (e, fs) in m.edges.iter().zip(&m.edge_faces) {
-            let (Some(&a), Some(&bb)) = (fs.first(), fs.get(1)) else { continue };
+        for &[a, c] in &joined {
             let other = if a == f {
-                bb
-            } else if bb == f {
+                c
+            } else if c == f {
                 a
             } else {
                 continue;
             };
-            if chosen.contains(&other) {
-                continue;
-            }
-            let Some(mid) = e.get(e.len() / 2).copied() else { continue };
-            if let (Some(n1), Some(n2)) = (normal_near(f, mid), normal_near(other, mid))
-                && n1.dot(n2) > solidcraft_geom::TANGENT_CHAIN.det_cos()
-            {
+            if !chosen.contains(&other) {
                 chosen.push(other);
             }
         }
     }
-    let mut out = Vec::new();
-    for f in chosen {
-        if let Some(p) = picks.iter().chain(&samples).find(|p| face_of(**p) == Some(f as usize)) {
-            out.push((f as usize, *p));
+    let on = |f: usize| match picks.iter().zip(&picked).find(|(_, face)| **face == Some(f)) {
+        Some((p, _)) => Some(*p),
+        None => b.body.point_inside_face(f).ok(),
+    };
+    chosen.into_iter().filter_map(|f| Some((f, on(f)?))).collect()
+}
+
+/// The pairs of faces of `b` that an edge joins smoothly, in edge order: their outward normals at the
+/// middle of the edge's own curve are within [`solidcraft_geom::TANGENT_CHAIN`].
+fn smooth_neighbours(b: &ModelBody) -> Vec<[usize; 2]> {
+    let topology = b.body.topology();
+    let mut pairs = Vec::new();
+    let mut asked = Vec::new();
+    for edge in 0..b.body.edge_count() {
+        let &[f, g] = topology.edge_faces(edge).as_slice() else { continue };
+        if f == g {
+            continue;
         }
+        let Some(middle) = kernel::edge_middle(&b.body, edge).ok().flatten() else { continue };
+        pairs.push([f, g]);
+        asked.extend([(f, middle), (g, middle)]);
     }
-    out
+    let normals = b.body.face_normals_at(&asked).unwrap_or_default();
+    let (normals, _) = normals.as_chunks::<2>();
+    // The cosine of the angle between two unit normals: how far one reaches along the other.
+    let cosine = |m: Vec3, n: Vec3| kernel::affine::distance_along([0.0; 3], m.into(), n.into());
+    let smooth = |[m, n]: &[Option<Vec3>; 2]| m.zip(*n).is_some_and(|(m, n)| cosine(m, n) > solidcraft_geom::TANGENT_CHAIN.det_cos());
+    pairs.into_iter().zip(normals).filter(|(_, n)| smooth(n)).map(|(pair, _)| pair).collect()
 }
 
 fn smooth_chain(b: &ModelBody, picks: &[Vec3]) -> Vec<Vec3> {
@@ -48934,6 +48939,43 @@ mod chain_tests {
             assert_eq!(crate::appearance::face_index_at(b, *point), Some(*index));
         }
         assert_eq!(tangent_face_chain(b, &[Vec3::new(20.0, 15.0, 20.0); 2]), pts);
+        // Each point is on its face itself: the top at z = 20 (the pick), the front at y = 0, and the
+        // round 4 from its axis y = 4, z = 16. A triangle's centre lies inside the round (#42580).
+        let on = |test: &dyn Fn(Vec3) -> f64| pts.iter().filter(|(_, p)| test(*p).abs() < 1e-9).count();
+        assert_eq!(on(&|p| p.z - 20.0), 1, "{pts:?}");
+        assert_eq!(on(&|p| p.y), 1, "{pts:?}");
+        assert_eq!(on(&|p| (p.y - 4.0).det_hypot(p.z - 16.0) - 4.0), 1, "{pts:?}");
+    }
+
+    /// Faces are joined where they meet within 2°: a prism whose sides turn by 1.9°, 1.9° and 2.1° chains
+    /// the first three from any of them, and neither the fourth nor the ends.
+    #[test]
+    #[cfg(feature = "solidcore")]
+    fn a_face_chain_stops_where_the_faces_turn_by_more_than_two_degrees() {
+        let mut at = Vec2::ZERO;
+        let mut section = vec![at];
+        let mut middles = Vec::new();
+        for heading in [0.0_f64, 1.9, 3.8, 5.9] {
+            let a = heading.to_radians();
+            let next = at + Vec2::new(10.0 * a.det_cos(), 10.0 * a.det_sin());
+            let middle = (at + next) * 0.5;
+            middles.push(Vec3::new(middle.x, middle.y, 5.0));
+            section.push(next);
+            at = next;
+        }
+        section.extend([Vec2::new(at.x, 30.0), Vec2::new(0.0, 30.0)]);
+        let region = Region2 { outer: cad_values::Loop2::polygon(&section), holes: Vec::new() };
+        let prism = kernel::extrude(&Plane::XY, &[region], 0.0, 10.0).unwrap().pop().unwrap();
+        let b = ModelBody::new("Prism".into(), prism, 1);
+        let side = |p: Vec3| crate::appearance::face_index_at(&b, p).unwrap();
+        let sides: Vec<usize> = middles.iter().map(|p| side(*p)).collect();
+        for (picked, chained) in [(0, &sides[..3]), (1, &sides[..3]), (2, &sides[..3]), (3, &sides[3..])] {
+            let mut faces: Vec<usize> = tangent_face_chain(&b, &[middles[picked]]).into_iter().map(|(face, _)| face).collect();
+            faces.sort_unstable();
+            let mut chained = chained.to_vec();
+            chained.sort_unstable();
+            assert_eq!(faces, chained, "side {picked}");
+        }
     }
 
     /// A boss on a stepped plate: the boss's concave side edge at x 20 (z 20…40) runs on in a

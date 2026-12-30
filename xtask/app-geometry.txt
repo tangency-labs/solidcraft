@@ -147,7 +147,6 @@ crates/doc/src/eval.rs:seg_at cross=1,normalized=4
 crates/doc/src/eval.rs:sketch_line_plane normalized=1
 crates/doc/src/eval.rs:slanted_plane dot=1
 crates/doc/src/eval.rs:source_pattern_transforms cross=1,dot=2,normalized=1
-crates/doc/src/eval.rs:tangent_face_chain dot=1,normalized=1,triangles=1
 crates/doc/src/eval.rs:trim_to_curved_face dot=1
 crates/doc/src/eval.rs:trim_to_face dot=1
 crates/doc/src/eval.rs:trim_to_plane dot=1
