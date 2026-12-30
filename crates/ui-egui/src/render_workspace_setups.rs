@@ -600,6 +600,7 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
         annotations,
         welds,
         weld_standard,
+        weld_acceptance,
         weld_bodies,
         weld_execution_class,
         bend_notes,

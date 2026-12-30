@@ -1586,6 +1586,8 @@ fn size_notices(weld: &FilletWeld, size: Size, face: BeadFace, sides: &[JointSid
             }
             // The 3 mm least throat is EN 1993-1-8's, a steel rule: aluminium welds get no throat notice.
             Family::IsoAluminium => {}
+            // no limits chosen: not judged
+            Family::NoLimits => {}
             Family::Aws => {
                 let [Some(a), Some(b)] = plates() else { continue };
                 let thicker = a.thickness.max(b.thickness);
@@ -2019,6 +2021,8 @@ fn convexity_limit(family: Family, level: Level, width: f64) -> (f64, &'static s
             };
             (limit, "AWS D1.1:2025 7.23.1, Table 7.9 Schedule C (fillet weld convexity)")
         }
+        // no limits chosen: no height is past them
+        Family::NoLimits => (f64::INFINITY, "no limits chosen"),
     }
 }
 

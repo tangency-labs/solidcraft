@@ -1113,7 +1113,7 @@ fn edge_weld_laid(
     let base = if step <= silent(Deviation::Misalignment) {
         top
     } else if step < fills {
-        let outside = band(Deviation::Misalignment).filter(|b| b.outside.is_some_and(|o| step > o)).map(|b| b.source);
+        let outside = band(Deviation::Misalignment).filter(|b| b.outside.is_some_and(|o| step > o)).map(|b| b.last);
         notices.push(EdgeNotice::Step { by: step, outside });
         low
     } else {

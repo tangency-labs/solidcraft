@@ -1334,6 +1334,15 @@ pub struct MassChoice {
 }
 
 impl Document {
+    /// Accept the design's welds by `acceptance`'s limits, each weld carrying the choice for its
+    /// builder ([`crate::weld::WeldSettings::acceptance`]).
+    pub fn accept_welds_by(&mut self, acceptance: crate::weld_acceptance::Acceptance) {
+        self.weld_acceptance = acceptance;
+        for weld in &mut self.welds {
+            weld.settings.acceptance = acceptance;
+        }
+    }
+
     /// The world frame of one exact placement, without expanding every occurrence: the frame
     /// every origin datum of the placement resolves in ([`crate::construct::resolve_datum`]).
     /// The empty path is the root design frame. The shared walk of an exact placement (the
@@ -9194,6 +9203,15 @@ pub struct Document {
     /// what a new weld takes when it names none. None: the app's preference, as before.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::weld::deserialize_design_standard")]
     pub weld_standard: Option<String>,
+    /// Whose limits the design's welds are accepted by (#40780), a choice beside the symbols'
+    /// standard. Set by [`Document::accept_welds_by`], which gives each weld its copy. Left out of
+    /// the file while the symbols' standard decides.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::weld_acceptance::Acceptance::is_from_symbols",
+        deserialize_with = "crate::weld_acceptance::deserialize"
+    )]
+    pub weld_acceptance: crate::weld_acceptance::Acceptance,
     /// The welds converted to bodies (#24180 W78), each with a base feature holding a copy of one
     /// of its beads. Left out of the file when none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -9904,6 +9922,7 @@ impl Document {
             annotations: Default::default(),
             welds: Vec::new(),
             weld_standard: None,
+            weld_acceptance: Default::default(),
             weld_bodies: Vec::new(),
             weld_symbol_look: None,
             weld_execution_class: None,
@@ -10444,6 +10463,7 @@ impl Document {
             annotations,
             welds,
             weld_standard,
+            weld_acceptance,
             weld_bodies,
             weld_execution_class,
             weld_symbol_look,
@@ -10479,6 +10499,7 @@ impl Document {
             && *annotations == other.annotations
             && *welds == other.welds
             && *weld_standard == other.weld_standard
+            && *weld_acceptance == other.weld_acceptance
             && *weld_bodies == other.weld_bodies
             && *weld_execution_class == other.weld_execution_class
             && *weld_symbol_look == other.weld_symbol_look

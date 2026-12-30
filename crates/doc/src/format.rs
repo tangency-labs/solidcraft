@@ -1353,6 +1353,8 @@ fn finish_decode(
 ) -> Result<Document> {
     check_typed_numbers(&d)?;
     settle_links(&mut d);
+    // (each weld carries the choice of limits, which only the design saves)
+    d.accept_welds_by(d.weld_acceptance);
     let mut legacy_by_feature = std::collections::BTreeMap::<usize, Vec<usize>>::new();
     for (feature, wire) in legacy_wires {
         legacy_by_feature.entry(feature).or_default().push(wire);

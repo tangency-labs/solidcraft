@@ -1967,17 +1967,40 @@ pub struct WeldDesignStandardParams {
     /// iso2553_2019_a, iso2553_2019_b or aws_a2_4_2020: the standard to set.
     #[serde(default)]
     pub standard: Option<String>,
-    /// True: remove the design's standard. Without standard or clear it is only read.
+    /// True: remove the design's standard. Without standard, clear or limits it is only read.
     #[serde(default)]
     pub clear: Option<bool>,
+    /// from_symbols, iso5817 or aws_d1_1: whose limits the design's welds are accepted by.
+    /// from_symbols, the default, takes the symbol standard's own: none where it has none.
+    #[serde(default)]
+    pub limits: Option<String>,
 }
-/// The design's weld symbol standard after the command.
+/// The design's weld symbol standard, and the limits its welds are accepted by, after the command.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct WeldDesignStandard {
     /// The standard, or null when the design has none.
     pub standard: Option<String>,
+    /// from_symbols, iso5817 or aws_d1_1.
+    pub limits: String,
+    /// The welds the change judges otherwise than before, in the design's order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed: Vec<WeldJudged>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+/// How a weld is judged by the limits it is accepted by now.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WeldJudged {
+    pub id: u64,
+    /// Its number, `W3`.
+    pub number: String,
+    /// The document and level that judge it, or null with no limits chosen.
+    pub limits: Option<String>,
+    /// It is past a limit, or does not build by it.
+    pub out_of_tolerance: bool,
+    /// The limits it is past, in words, each with its document; or that it has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub why: Vec<String>,
 }
 /// Copy a weld moved by an offset or mirrored about a plane, onto the same or other parts
 /// (#24180 W59): each of its picks found again where its point lands.

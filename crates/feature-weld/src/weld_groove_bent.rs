@@ -44,6 +44,7 @@ use solidcraft_kernel::{
 
 use crate::weld_groove::{ALLOWANCE, GrooveRefusal, JointPart, WeldNote, ends, near, reversed, same_walls, weld_note, zone_tolerance};
 use crate::weld_groove_revolved::seg;
+use crate::weld_tolerance::Family;
 
 /// One part's side of a joint of lines and arcs.
 #[derive(Debug, Clone, Copy)]
@@ -133,7 +134,13 @@ impl BentGrooveWeld {
     /// The fill's notes in weld words, as [`crate::weld_groove::GrooveWeld::notes`] says them.
     #[must_use]
     pub fn notes(&self) -> Vec<WeldNote> {
-        self.fill.notes.iter().map(|note| weld_note(note, self.zone)).collect()
+        self.notes_by(Family::Iso)
+    }
+
+    /// [`Self::notes`], judged by the limits of `family`.
+    #[must_use]
+    pub fn notes_by(&self, family: Family) -> Vec<WeldNote> {
+        self.fill.notes.iter().map(|note| weld_note(note, self.zone, family)).collect()
     }
 }
 
