@@ -1275,6 +1275,22 @@ pub(super) fn offset(
     Ok(ignored(done)?.unwrap_or(false))
 }
 
+/// Carries the thread flank `face` of `b`, which an earlier offset moved, onto its own `surface`
+/// moved along the axis, in place as [`offset`]. `false`, and the body as it came in, for any
+/// other face or move: the caller then moves it the general way.
+///
+/// # Errors
+/// Those of [`offset`].
+pub(super) fn carry(k: &mut Kernel, b: &mut Brep, face: FaceId, surface: &Surface) -> Result<bool> {
+    if surface
+        .kept_sweep()
+        .is_none_or(|definition| definition.normal_offset_source().is_none())
+    {
+        return Ok(false);
+    }
+    offset(k, b, &[(face, surface.clone())], &[face])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

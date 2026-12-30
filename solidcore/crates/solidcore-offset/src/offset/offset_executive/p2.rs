@@ -6349,6 +6349,10 @@ pub fn local_operation_moved(
         turned_over,
         as_asked,
     } = onto;
+    // (a thread's flank that keeps its faces, edges and vertices gets new geometry on them)
+    if !turned_over && crate::offset::thread_in_place::carry(kernel, b, face, &surface)? {
+        return Ok(());
+    }
     let mut onto = |surface, turned_over| {
         let how = Moves {
             turned_over,

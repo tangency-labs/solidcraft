@@ -58,6 +58,9 @@ pub struct Flank {
     pub radius: Affine,
     /// The signed normal distance through the operation.
     pub distance: Affine,
+    /// How far the operation moves the wall along the axis, where it does. The section stays
+    /// the wall's before the move; a move along the axis changes its heights alone.
+    pub slide: Option<Affine>,
     /// The shared radial reference direction.
     pub radial: Vec3,
     /// The operation's cancel token, checked in each budgeted search.
@@ -291,9 +294,16 @@ impl Flank {
         let dx = (radius.rate - value.radius_distance * self.distance.rate) / root_derivative;
         let height_rate =
             value.height_distance * self.distance.rate + value.section.height_rate * dx;
+        let (height, height_rate) = match self.slide {
+            Some(slide) => (
+                value.section.height + slide.at(family),
+                height_rate + slide.rate,
+            ),
+            None => (value.section.height, height_rate),
+        };
         Ok(Some(Inverse {
             source: x,
-            height: value.section.height,
+            height,
             height_rate,
             height_by_radius: value.section.height_rate / root_derivative,
         }))
@@ -363,12 +373,19 @@ impl State {
 
 impl Band {
     /// The operation's displacement per unit family: the largest rate of either
-    /// flank's offset and of either land's radius.
+    /// flank's offset and move along the axis and of either land's radius.
     #[must_use]
     pub fn displacement(&self) -> f64 {
         self.flanks
             .iter()
-            .map(|flank| flank.distance.rate.mag())
+            .flat_map(|flank| {
+                [
+                    Some(flank.distance.rate),
+                    flank.slide.map(|slide| slide.rate),
+                ]
+            })
+            .flatten()
+            .map(Ivl::mag)
             .chain(self.radii.iter().map(|r| r.rate.mag()))
             .fold(0.0, f64::max)
     }
@@ -880,6 +897,38 @@ pub fn unit_screw_axis(axis: Vec3) -> Result<Box3> {
     Ok(scale_box(v, Ivl::from(1.0) / length))
 }
 
+/// How far `to - from` runs along `axis`, and the most it leaves the axis by.
+///
+/// # Errors
+/// A finite nonzero axis is not proved.
+pub fn along_and_across(from: Vec3, to: Vec3, axis: Vec3) -> Result<(Ivl, f64)> {
+    if from == to {
+        return Ok((Ivl::from(0.0), 0.0));
+    }
+    let unit = unit_screw_axis(axis)?;
+    let step = subtract(boxed(to.to_array()), boxed(from.to_array()));
+    let along = dot(step, unit);
+    Ok((along, norm(subtract(step, scale_box(unit, along))).hi))
+}
+
+/// How far apart at most the axes of two screw motions are that are otherwise the same: turning
+/// about the same direction with the same pitch, from an origin anywhere along the axis. A motion
+/// does not depend on where along its axis the origin stands. `None` for motions that differ.
+///
+/// # Errors
+/// A finite nonzero axis is not proved.
+pub fn coaxial_drift(a: &super::ScrewMotion, b: &super::ScrewMotion) -> Result<Option<f64>> {
+    if a.axis() != b.axis()
+        || a.pitch() != b.pitch()
+        || !a.has_zero_radial_displacement()
+        || !b.has_zero_radial_displacement()
+    {
+        return Ok(None);
+    }
+    let (_, across) = along_and_across(a.origin(), b.origin(), a.axis())?;
+    Ok(across.is_finite().then_some(across))
+}
+
 /// Axial motion of a helix/plane endpoint. Unlike an interior fixed-azimuth
 /// point, the endpoint also changes azimuth to stay on the tilted plane.
 ///
@@ -1150,6 +1199,7 @@ pub fn thread_cap_corner_at(
             rate: dot(subtract(boxed(end.to_array()), boxed(start.to_array())), e),
         },
         distance: fixed(Ivl::from(source.distance)),
+        slide: None,
         radial,
         cancel: k.cancel.clone(),
     };
@@ -1530,6 +1580,7 @@ mod tests {
                 origin: Ivl::from(0.0),
                 rate: Ivl::from(0.02),
             },
+            slide: None,
             radial: Vec3::X,
             cancel: None,
         });
@@ -1557,6 +1608,52 @@ mod tests {
         let [left, right] = band.surviving_section(1.0).unwrap();
         assert!(matches!(left, SectionBoundary::Cylinder { index: 0, .. }));
         assert!(matches!(right, SectionBoundary::Cylinder { index: 1, .. }));
+    }
+
+    /// A flank moved along the axis closes the gap ahead of it by as much. At the land of radius r
+    /// the flanks of [`band`] stand 2 (0.2 + 0.35 (r - 4)) apart: 0.47 at 4.1 and 1.1 at 5, which
+    /// leaves 0.4 of the pitch between the turns there. So the upper flank moved up by 0.3 keeps
+    /// the band open and moved up by 0.5 closes it at 0.4 / 0.5 of the way; the lower one moved up
+    /// by 0.5 meets the upper at 0.47 / 0.5.
+    #[test]
+    fn a_flank_moved_along_the_axis_closes_the_gap_ahead_of_it() {
+        let moved = |index: usize, by: f64| {
+            let mut band = band();
+            band.flanks[index].slide = Some(Affine {
+                origin: Ivl::from(0.0),
+                rate: Ivl::from(by),
+            });
+            band
+        };
+        let open = moved(1, 0.3);
+        assert!(open.first_event(1.0).unwrap().is_none());
+        assert!(open.certify().is_ok());
+        for (index, at) in [(1, 0.4 / 0.5), (0, 0.47 / 0.5)] {
+            let event = moved(index, 0.5).first_event(1.0).unwrap().unwrap();
+            assert!(
+                event.lo - 1e-9 <= at && at <= event.hi + 1e-9 && event.hi - event.lo < 1e-6,
+                "{index}: {event:?} for {at}"
+            );
+        }
+    }
+
+    /// Where its origin stands along the axis does not change a motion; anything else does.
+    #[test]
+    fn motions_about_one_axis_are_the_same_wherever_their_origins_stand_on_it() {
+        let motion = |origin, axis, pitch| ScrewMotion::new(origin, axis, pitch, None).unwrap();
+        let base = motion(Vec3::new(1.0, 2.0, 3.0), Vec3::Z, 1.5);
+        assert_eq!(coaxial_drift(&base, &base).unwrap(), Some(0.0));
+        let along = motion(Vec3::new(1.0, 2.0, 3.25), Vec3::Z, 1.5);
+        assert!(coaxial_drift(&base, &along).unwrap().unwrap() < 1e-15);
+        let beside = motion(Vec3::new(1.5, 2.0, 3.0), Vec3::Z, 1.5);
+        let drift = coaxial_drift(&base, &beside).unwrap().unwrap();
+        assert!((drift - 0.5).abs() < 1e-12, "{drift}");
+        for other in [
+            motion(Vec3::new(1.0, 2.0, 3.0), Vec3::Z, 1.75),
+            motion(Vec3::new(1.0, 2.0, 3.0), Vec3::X, 1.5),
+        ] {
+            assert!(coaxial_drift(&base, &other).unwrap().is_none());
+        }
     }
 
     /// A 60 degree ridge of pitch 1.75 on a land of radius 5, 1.3 wide there, inset by `t`
@@ -1590,6 +1687,7 @@ mod tests {
                     origin: Ivl::from(0.0),
                     rate: Ivl::from(distance),
                 },
+                slide: None,
                 radial: Vec3::X,
                 cancel: None,
             });

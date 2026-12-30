@@ -219,6 +219,7 @@ pub fn build_meridian_separator(
             rate: dot(end) - dot(start),
         },
         distance: fixed(Ivl::from(distance)),
+        slide: None,
         radial,
         cancel: k.cancel.clone(),
     };

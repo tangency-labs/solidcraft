@@ -205,6 +205,16 @@ fn certified_thread(
             .and_then(crate::surface::procedural_sweep::ProceduralSweep::screw)
             .and_then(crate::surface::procedural_sweep::ScrewMotion::invariant_motion))
     };
+    // (the same wherever along the axis the origin stands, as `screw_reach` takes them)
+    let slack = original.tolerance() * 1e-3;
+    let same = |a: &crate::surface::procedural_sweep::ScrewMotion,
+                b: &crate::surface::procedural_sweep::ScrewMotion|
+     -> Result<bool> {
+        Ok(
+            crate::surface::procedural_sweep::section_order::coaxial_drift(a, b)?
+                .is_some_and(|drift| drift <= slack),
+        )
+    };
     // the certificate is of the one motion of the moved flanks
     let mut edited = None;
     let mut lands = BTreeSet::new();
@@ -212,7 +222,7 @@ fn certified_thread(
         let Some(screw) = motion(face)? else {
             continue;
         };
-        if edited.get_or_insert_with(|| screw.clone()) != &screw {
+        if !same(edited.get_or_insert_with(|| screw.clone()), &screw)? {
             return Ok(thread);
         }
         for &f in beside {
@@ -231,7 +241,11 @@ fn certified_thread(
     for (&face, sources) in orig_of {
         let mut of_thread = !sources.is_empty();
         for &f in sources {
-            of_thread &= lands.contains(&f) || motion(f)?.as_ref() == Some(&edited);
+            of_thread &= lands.contains(&f)
+                || match motion(f)? {
+                    Some(screw) => same(&edited, &screw)?,
+                    None => false,
+                };
         }
         if of_thread {
             thread.insert(face);

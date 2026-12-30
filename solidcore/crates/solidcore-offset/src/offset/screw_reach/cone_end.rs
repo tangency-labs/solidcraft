@@ -503,6 +503,7 @@ mod tests {
                 origin: still,
                 rate: still,
             },
+            slide: None,
             radial: Vec3::X,
             cancel: None,
         };

@@ -1,22 +1,34 @@
 //! Compatible retained affine screw supports and their connected turn covers.
 //!
 //! Zero radial coefficients and no radial law define the same motion. All other
-//! coefficients, signed offsets and charts are compared literally. A shared
+//! coefficients, signed offsets and charts are compared literally, but for a move along
+//! the axis, which is carried apart ([`Shift`]). A shared
 //! station is an exact chart endpoint, not a snapped trim coordinate.
 //! Deviations: new construction; iteration is bounded by the input members.
 
 use super::{bad, Result, Surface, Vec3};
 use crate::kernel::Kernel;
+use crate::surface::procedural_sweep::section_order::{along_and_across, coaxial_drift};
 use crate::surface::procedural_sweep::{ProceduralSweep, ScrewMotion};
 use crate::sweep::screw::verified_screw_definition;
 use crate::topology::{Brep, FaceId};
+use solidcore_kernel::blend::fillet_section::interval::Ivl;
 
 type Source = ([Vec3; 2], [f64; 2], f64);
 pub(super) type Member<'a> = (FaceId, &'a ProceduralSweep, Source, Source);
 
+/// How far a family's flanks move along the axis, and how far off it at most they and their
+/// motions' axes are for rounding.
+#[derive(Clone, Copy)]
+pub(super) struct Shift {
+    pub along: Ivl,
+    pub across: f64,
+}
+
 pub(super) struct Family<'a> {
     pub members: Vec<Member<'a>>,
     pub turns: [f64; 2],
+    pub shift: Shift,
 }
 
 impl<'a> Family<'a> {
@@ -68,6 +80,20 @@ pub(super) fn same_motion(a: Option<&ScrewMotion>, b: Option<&ScrewMotion>) -> b
         if a.invariant_motion().is_some_and(|a| Some(a) == b.invariant_motion()))
 }
 
+/// Whether two motions are the same wherever along the axis their origins stand, their axes no
+/// more than `slack` apart: how far apart at most. A flank moved along the axis has its motion's
+/// origin moved with it, and the other flank's stays where it was.
+pub(super) fn coaxial(
+    a: Option<&ScrewMotion>,
+    b: Option<&ScrewMotion>,
+    slack: f64,
+) -> Result<Option<f64>> {
+    let (Some(a), Some(b)) = (a, b) else {
+        return Ok(None);
+    };
+    Ok(coaxial_drift(a, b)?.filter(|&drift| drift <= slack))
+}
+
 /// Pick the motion from a moved flank. A second edited motion needs its own
 /// envelope and is not included in this single-thread certificate.
 pub(super) fn edited_motion<'a>(
@@ -102,15 +128,14 @@ pub(super) fn collect<'a>(
     faces: &[FaceId],
     replacements: &'a [Surface],
     motion: &ScrewMotion,
+    slack: f64,
 ) -> Result<Option<Vec<Family<'a>>>> {
     let mut families: Vec<Family<'a>> = Vec::new();
     for (&id, new) in faces.iter().zip(replacements) {
-        if !same_motion(
-            new.kept_sweep().and_then(ProceduralSweep::screw),
-            Some(motion),
-        ) {
+        let screw = new.kept_sweep().and_then(ProceduralSweep::screw);
+        let Some(off_new) = coaxial(screw, Some(motion), slack)? else {
             continue;
-        }
+        };
         let Some(new) = verified_screw_definition(k, new)? else {
             return Ok(None);
         };
@@ -126,9 +151,26 @@ pub(super) fn collect<'a>(
         };
         let source = (source.points, source.parameters, source.distance);
         let target = (target.points, target.parameters, target.distance);
-        if source.0 != target.0 || source.1 != target.1 || !same_motion(old.screw(), new.screw()) {
+        let Some(off_old) = coaxial(old.screw(), Some(motion), slack)? else {
+            return Ok(None);
+        };
+        if source.1 != target.1 {
             return Ok(None);
         }
+        let ([a, b], [c, d]) = (source.0, target.0);
+        let (first, off_first) = along_and_across(a, c, motion.axis())?;
+        let (second, off_second) = along_and_across(b, d, motion.axis())?;
+        let across = [off_new, off_old, off_first, off_second]
+            .into_iter()
+            .fold(0.0, f64::max);
+        // (a flank moved any other way is not this operation's)
+        if !(across <= slack) || !first.is_finite() || !second.is_finite() {
+            return Ok(None);
+        }
+        let shift = Shift {
+            along: first.hull(second),
+            across,
+        };
         if old.definition_map() != new.definition_map() || old.stations() != new.stations() {
             return Err(bad("thread replacement changes its retained chart"));
         }
@@ -164,6 +206,7 @@ pub(super) fn collect<'a>(
             families.push(Family {
                 members: vec![member],
                 turns: [0.0, 0.0],
+                shift,
             });
         }
     }
