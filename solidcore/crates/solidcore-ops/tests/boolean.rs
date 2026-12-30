@@ -8363,6 +8363,82 @@ fn cylinders_crossing_by_a_hair_beside_a_seam_build() {
     assert_eq!(refused.len(), 19, "{refused:?}");
 }
 
+/// tangency-labs/solidcraft#42578: a rod through a ring's bore of its own radius, their axes 0.0001
+/// to 0.005 mm apart, so the walls cross twice, a hair beside a seam. Refused were:
+/// - `x` 0.00002: the bore's seam vertex lies the tolerance off the rod's wall, and was put on the
+///   wrong half when that wall was split;
+/// - `x` 0: the walls cross midway between the two seams, 0.00005 mm from each, and the crossing
+///   was made one with the rod's seam vertex, within reach of the bore's.
+///
+/// Each builds in the second run. The last was right before, and is to stay the first run's.
+///
+/// By hand: of two circles of radius `r`, `d` apart, each holds a crescent of
+/// `2 r² asin(d / 2r) + d / 2 √(4r² - d²)` the other does not. The rod goes through the ring, so
+/// what they share is the rod's crescent in the ring, `h` high: the join is both less that, the cut
+/// the ring less that.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own operands and measure, not ops geometry
+fn a_rod_through_a_ring_of_its_own_radius_builds_beside_the_seams() {
+    use BooleanOp::{Intersect, Subtract, Union};
+    all_fixes();
+    let circle = |center: [f64; 3], radius: f64, way: f64| Curve::Arc {
+        center,
+        axis: [0.0, 0.0, way],
+        reference: [1.0, 0.0, 0.0],
+        radius,
+        start: 0.0,
+        end: TAU,
+    };
+    let up = |circles: &[Curve], height: f64| {
+        let z = [0.0, 0.0, 1.0];
+        extrude(circles, z, height, 0.0, DraftCorner::Curvature, true).unwrap()
+    };
+    let valid = |body: &Body| body.check(CheckLevel::All).unwrap().is_valid();
+    let mut failed = Vec::new();
+    for (r, x, y, op, runs) in [
+        (12.7_f64, 0.00002_f64, 0.001_f64, Union, 2),
+        (12.7, 0.00002, 0.001, Subtract, 2),
+        (12.7, 0.00002, 0.001, Intersect, 2),
+        (12.7, 0.00002, 0.0005, Union, 2),
+        (12.7, 0.00002, 0.0005, Subtract, 2),
+        (12.7, 0.00002, 0.0005, Intersect, 2),
+        (12.7, 0.0, 0.0001, Union, 2),
+        (5.0, -0.000_008, 0.005, Intersect, 1),
+    ] {
+        let (outer, h, long) = (2.5 * r, r, 12.0 * r);
+        let made = std::cell::Cell::new(0);
+        let once = || {
+            made.set(made.get() + 1);
+            let ring = up(
+                &[circle([0.0; 3], outer, 1.0), circle([0.0; 3], r, -1.0)],
+                h,
+            );
+            let rod = up(&[circle([x, y, -0.75 * r], r, 1.0)], long);
+            boolean(ring, rod, op)
+        };
+        let body =
+            session::settling_splits(once, |b| matches!(b, Ok(Some(b)) if valid(b)), |_| true);
+        let d = x.hypot(y);
+        let crescent =
+            (2.0 * r * r * (d / (2.0 * r)).asin() + d / 2.0 * (4.0 * r * r - d * d).sqrt()) * h;
+        let ring = PI * (outer * outer - r * r) * h;
+        let want = match op {
+            Union => ring + PI * r * r * long - crescent,
+            Subtract => ring - crescent,
+            Intersect => crescent,
+        };
+        let got = body.map(|b| b.map(|b| (volume(&b), valid(&b))));
+        let right = matches!(&got, Ok(Some((v, true))) if (v - want).abs() <= 1e-6 * crescent);
+        if !right || made.get() != runs {
+            failed.push(format!(
+                "{op:?} r {r} at {x}, {y}: {got:?} in {} runs, expected {want} in {runs}",
+                made.get()
+            ));
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
 /// The record's vertex nearest `corner`, its distance from the seam (`off_seam` of its
 /// point) and the record's tolerance.
 #[allow(clippy::disallowed_methods)] // the test's own measure, not ops geometry
