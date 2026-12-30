@@ -4153,9 +4153,12 @@ fn edit_face_features_in_a_moved_component_refill_on_their_own_body() {
         ("solid.offset_face", json!({"faces": [[3, 43, 10]], "distance": 1, "body": "Inner"}), Vec3::new(3.0, 43.0, 10.0)),
         ("solid.replace_face", json!({"faces": [[3, 43, 10]], "target": "Lid", "body": "Inner"}), Vec3::new(3.0, 43.0, 10.0)),
         ("face.delete", json!({"faces": [[11.8, 52.4, 5]], "body": "Inner"}), Vec3::new(11.8, 52.4, 5.0)),
+        // Flat, so the point is exactly as near to both bodies' faces and the first body made won.
+        ("face.delete", json!({"faces": [[18, 58, 2.5]], "body": "Inner"}), Vec3::new(18.0, 58.0, 2.5)),
     ];
     for (command, params, picked) in cases {
-        // The same holed box in the root and in component Part, which then moves 40 mm along Y.
+        // The same box, with a hole and a chamfer, in the root and in component Part, which then
+        // moves 40 mm along Y.
         let mut h = crate::scenario::Harness::new();
         for (component, body) in [("root", "Outer"), ("Part", "Inner")] {
             if component != "root" {
@@ -4164,6 +4167,7 @@ fn edit_face_features_in_a_moved_component_refill_on_their_own_body() {
             h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": body})).unwrap();
             h.app.run("solid.cylinder", json!({"base": [10, 10, -1], "radius": 3, "height": 12, "body_name": "Drill"})).unwrap();
             h.app.run("solid.combine", json!({"target": body, "tools": ["Drill"], "operation": "cut"})).unwrap();
+            h.app.run("solid.chamfer", json!({"edges": [[20, 20, 5]], "distance": 4, "body": body})).unwrap();
         }
         h.app.run("component.activate", json!({"component": "root"})).unwrap();
         let part = occ(&h.app, "Part");
