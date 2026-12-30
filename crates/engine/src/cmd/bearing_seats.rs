@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use cad_geom::cylinder::seats::{self, Axes, Seat};
-use cad_geom::plane_geom::PlaneGeom;
+use cad_geom::plane_geom::{PlaneGeom, normal_towards};
 use cad_values::{Plane, Vec3};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -63,7 +63,7 @@ pub static COMMANDS: &[CommandSpec] = &[
 
 fn preview(s: &mut Session, p: &Value) -> Result<Value> {
     let fit = read(FIT, p)?;
-    Ok(serde_json::to_value(compare(s, fit, FIT, None)?)?)
+    Ok(serde_json::to_value(compare(s, fit, FIT, None, None)?)?)
 }
 
 fn check_cancel(cmd: &str) -> Result<()> {
@@ -141,7 +141,7 @@ fn totals<'a>(datum: &Errors, seats: impl Iterator<Item = &'a Errors>) -> Total 
     total
 }
 
-fn compare(s: &Session, fit: Fit, cmd: &str, expected: Option<&str>) -> Result<Report> {
+fn compare(s: &Session, fit: Fit, cmd: &str, expected: Option<&str>, previous_normal: Option<[f64; 3]>) -> Result<Report> {
     let tol = fit.tolerance_mm;
     if !(0.0001..=1000.).contains(&tol) || fit.nominal_diameter_mm.is_some_and(|d| !(0.000001..=1e9).contains(&d)) {
         return Err(bad(cmd, "tolerance_mm must be 0.0001 to 1000 and a diameter 0.000001 to 1000000000 mm"));
@@ -173,10 +173,20 @@ fn compare(s: &Session, fit: Fit, cmd: &str, expected: Option<&str>) -> Result<R
         return Err(bad(cmd, "exclude each omitted sample once, from a selected region"));
     }
     let fitted = fit_plane(&datum.points, 1e-6).map_err(|why| bad(cmd, format!("datum needs three noncollinear points: {why}")))?;
-    let plane = Plane::from_normal(fitted.origin, fitted.normal).ok_or_else(|| bad(cmd, "datum has no normal"))?;
+    // Either sign fits the same plane. On refit keep the accepted side for dependent
+    // features, signed sample errors and every axis constrained to the datum.
+    let normal = previous_normal.map_or(fitted.normal, |old| normal_towards(fitted.normal, old.into(), 0.0, false).0);
+    let plane = Plane::from_normal(fitted.origin, normal).ok_or_else(|| bad(cmd, "datum has no normal"))?;
     let datum_errors = datum.errors(seats::offsets(&datum.points, &plane), tol, cmd)?;
+    let width = seats::transverse_rms(&datum.points, &plane).ok_or_else(|| bad(cmd, "cannot measure datum support"))?;
     let mut warnings = Vec::new();
     let mut weak = datum_errors.max_abs_mm > tol;
+    // With equal noise in each direction, subtracting its variance leaves at
+    // most one noise variance of support across the strip at this threshold.
+    if width <= std::f64::consts::SQRT_2 * datum_errors.rms_mm {
+        weak = true;
+        warnings.push("The datum strip is too narrow relative to the residual noise to establish its normal. Select a wider region.".into());
+    }
     if datum.points.len() == 3 {
         weak = true;
         warnings.push("Only three samples determine the datum. There is no redundancy.".into());

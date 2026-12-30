@@ -165,7 +165,7 @@ pub(super) fn accept(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(APPLY, "refit needs the same cloud and seat count. Keep the sections in their original order"));
         }
     }
-    let next = compare(s, fit, APPLY, Some(&preview))?;
+    let next = compare(s, fit, APPLY, Some(&preview), previous.as_ref().map(|old| old.report.datum_normal))?;
     if next.weak && !accept_weak {
         return Err(bad(APPLY, "weak fit. Review the report and pass accept_weak only to accept its limitations"));
     }

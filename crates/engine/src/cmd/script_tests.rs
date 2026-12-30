@@ -474,6 +474,7 @@ fn what_no_step_makes_is_listed_as_left_out() {
     run(&mut s, "view.frame", json!({"set": "front", "camera": camera}));
     run(&mut s, "gear.insert", json!({"module": 2, "teeth": 20}));
     // Stored data that no command here makes.
+    s.doc_mut().scan_fits.insert(1, solidcraft_doc::SavedScanFit { geometry: String::new(), accepted: Value::Null }.into());
     s.doc_mut().named_selections.push(solidcraft_doc::NamedSelection { name: "Top".into(), items: Vec::new(), generated: false });
     s.doc_mut().plane_extents.insert(1, [0.0, 0.0, 10.0, 10.0]);
     s.doc_mut().plugin_data.insert("acme.tool/state.json".into(), Vec::from(*b"{}").into());
@@ -499,6 +500,7 @@ fn what_no_step_makes_is_listed_as_left_out() {
     let r = run(&mut s, "timeline.export_script", json!({}));
     let omitted = r["omitted"].as_array().unwrap().iter().filter_map(Value::as_str).collect::<Vec<_>>();
     for what in [
+        "scan fit reports (scan.fit_report)",
         "drawings",
         "notes (note.add)",
         "model annotations",

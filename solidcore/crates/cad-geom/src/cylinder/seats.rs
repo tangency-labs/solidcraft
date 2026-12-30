@@ -92,6 +92,27 @@ pub fn rms(errors: &[f64]) -> Option<f64> {
     v.is_finite().then_some(v)
 }
 
+/// RMS distance across the narrowest in-plane direction of the samples.
+/// The fitted datum's origin is their centroid. Measure perpendicular to the
+/// major principal direction directly, so a long strip retains its small width.
+#[must_use]
+pub fn transverse_rms(points: &[Vec3], datum: &Plane) -> Option<f64> {
+    if points.is_empty() {
+        return None;
+    }
+    let local = || points.iter().map(|&p| datum.to_local(p));
+    let (mut xx, mut xy, mut yy) = (0.0, 0.0, 0.0);
+    for p in local() {
+        xx += p.x * p.x;
+        xy += p.x * p.y;
+        yy += p.y * p.y;
+    }
+    let (s, c) = det::sin_cos(0.5 * det::atan2(2.0 * xy, xx - yy));
+    let sum = local().map(|p| (c * p.y - s * p.x).powi(2)).sum::<f64>();
+    let width = (sum / points.len() as f64).sqrt();
+    width.is_finite().then_some(width)
+}
+
 /// Signed offsets from a locked datum.
 pub fn offsets(points: &[Vec3], datum: &Plane) -> Vec<f64> {
     points
@@ -321,6 +342,25 @@ mod tests {
     fn datum() -> Plane {
         Plane::from_normal(Vec3::new(0.0, 0.0, 10.0), [0.0, 0.0, 1.0]).unwrap()
     }
+
+    #[test]
+    fn narrow_support_is_measured_across_the_strip_even_on_a_diagonal() {
+        let p = datum();
+        let along = Vec3::new(0.6, 0.8, 0.0);
+        let across = Vec3::new(-0.8, 0.6, 0.0);
+        let mut points = Vec::new();
+        for x in [-20.0, 0.0, 20.0] {
+            for offset in [across, -across, Vec3::Z, -Vec3::Z] {
+                points.push(p.origin + along * x + offset * 0.01);
+            }
+        }
+        // Half of the samples are displaced across the strip and half out of plane.
+        let expected = 0.01 / 2.0_f64.sqrt();
+        assert!((transverse_rms(&points, &p).unwrap() - expected).abs() < 1e-12);
+        assert!((rms(&offsets(&points, &p)).unwrap() - expected).abs() < 1e-12);
+        assert_eq!(transverse_rms(&[], &p), None);
+    }
+
     #[test]
     fn nominal_size_changes_only_the_radius_and_loses_the_upper_ring() {
         let a = ring(Vec3::new(12.0, 12.0, 2.0), 3.02, 24, 15.0, 0.0);

@@ -136,6 +136,86 @@ fn same_row_count_after_reload_requires_a_new_preview_and_explicit_refit() {
     assert_eq!(session.execute("scan.fit_report", &key).unwrap()["stale_source"], true);
 }
 
+// Twelve datum points followed by a full radius-3 ring in the XZ plane
+// (strip) or on the 45 degree face y = z (refit).
+fn one_seat(noise: Option<f64>) -> String {
+    let mut xyz = String::new();
+    for x in [-20, 0, 20] {
+        if let Some(delta) = noise {
+            for y in [-8.0_f64, -4.0, 4.0, 8.0] {
+                writeln!(xyz, "{x} {y} {}", y + delta * y.signum()).unwrap();
+            }
+        } else {
+            for (y, z) in [(0.01, 0.), (-0.01, 0.), (0., 0.01), (0., -0.01)] {
+                writeln!(xyz, "{x} {y} {z}").unwrap();
+            }
+        }
+    }
+    for j in 0..24 {
+        let (s, c) = cad_geom::det::sin_cos((15.0 * j as f64).to_radians());
+        let a = 3.0 * s * std::f64::consts::FRAC_1_SQRT_2;
+        let (y, z) = if noise.is_some() { (a, a) } else { (0., 3.0 * s) };
+        writeln!(xyz, "{} {y} {z}", 3.0 * c).unwrap();
+    }
+    xyz
+}
+
+fn insert_one_seat(session: &mut Session, path: &std::path::Path, noise: Option<f64>) -> Value {
+    std::fs::write(path, one_seat(noise)).unwrap();
+    let cloud = session.execute("pointcloud.insert", &json!({"path":path,"units":"mm"})).unwrap();
+    json!({"cloud":cloud["cloud"],"plane":(0..12).collect::<Vec<_>>(),
+        "seats":[(12..36).collect::<Vec<_>>()],"tolerance_mm":0.03})
+}
+
+#[test]
+fn narrow_datum_requires_acknowledgment_even_with_a_complete_ring() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = session_at(ParamCheck::Warn);
+    let fit = insert_one_seat(&mut session, &dir.path().join("strip.xyz"), None);
+    let report = session.execute("scan.fit", &fit).unwrap();
+    assert_eq!(report["datum_errors"]["within_tolerance"], 12);
+    assert_eq!(report["seats"][0]["weak"], false);
+    assert_eq!(report["weak"], true);
+    assert!(report["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("datum strip")));
+    let mut request = json!({"fit":fit,"preview":report["preview"]});
+    assert!(session.execute("scan.fit_apply", &request).unwrap_err().to_string().contains("accept_weak"));
+    assert!(session.doc.features.is_empty() && session.doc.scan_fits.is_empty());
+    request["accept_weak"] = json!(true);
+    let saved = session.execute("scan.fit_apply", &request).unwrap();
+    assert_eq!(saved["report"]["weak"], true);
+}
+
+#[test]
+fn refitting_a_noisy_angled_face_keeps_the_accepted_side() {
+    use cad_geom::vec_geom::Vec3Geom;
+    use cad_values::Vec3;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tilted.xyz");
+    let mut session = session_at(ParamCheck::Warn);
+    let fit = insert_one_seat(&mut session, &path, Some(-0.01));
+    let preview = session.execute("scan.fit", &fit).unwrap();
+    let first = session.execute("scan.fit_apply", &json!({"fit":fit,"preview":preview["preview"]})).unwrap();
+    let old: Applied = serde_json::from_value(first).unwrap();
+    let original = session.model.state().sketch(old.sketch).unwrap().plane.normal();
+
+    std::fs::write(path, one_seat(Some(0.01))).unwrap();
+    session.execute("pointcloud.reload", &json!({"cloud":fit["cloud"]})).unwrap();
+    let next = session.execute("scan.fit", &fit).unwrap();
+    let result = session.execute("scan.fit_apply", &json!({"fit":fit,"preview":next["preview"],"refit":old.sketch})).unwrap();
+    let new: Applied = serde_json::from_value(result).unwrap();
+    assert_eq!((new.datum, new.sketch, new.axes), (old.datum, old.sketch, old.axes));
+    let plane = session.model.state().sketch(new.sketch).unwrap().plane;
+    let normal = plane.normal();
+    assert!(original.dot(normal) > 0.99999);
+    assert!(original.dot(normal) < 1.0 - 1e-8, "the refit must follow the changed slope");
+    assert!(normal.dot(new.report.datum_normal) > 1.0 - 1e-12);
+    assert!(normal.dot(new.report.seats[0].constrained.axis) > 1.0 - 1e-12);
+    for sample in new.report.datum_errors.worst {
+        assert!((plane.height(Vec3::from(sample.point_mm)) - sample.error_mm).abs() < 1e-10);
+    }
+}
+
 #[test]
 fn short_arcs_stay_weak_and_exclusions_are_explicit() {
     let (_dir, mut session, mut fit) = plate(30.);

@@ -74,6 +74,11 @@ and warnings. A short arc can give a small error but an uncertain radius.
 An arc no deeper than its radial RMS is refused. No outliers are discarded
 automatically. The fit does not infer a bore's length or a clocking angle.
 
+A narrow strip of datum samples can have small residuals while leaving the
+normal uncertain. The fit is marked weak if the RMS spread across the strip
+is at most √2 times the RMS distance from the plane. Select a wider region
+to better establish the direction.
+
 ## Apply, edit and refit
 
 Pass the returned `fit` and `preview` fields together to `scan.fit_apply`.
@@ -98,5 +103,7 @@ Review the regions again after a reload, even if the point count is unchanged.
 To replace a fit, call `scan.fit` on the current cloud, then pass the fresh
 `fit` and `preview` to `scan.fit_apply` with `refit` set to the old sketch
 id. Keep the same cloud, seat order and number of axes and driving sizes.
+Refitting orients the new normal toward the accepted normal. Signed datum
+errors and the constrained axes follow that orientation.
 A change to the original geometry or its dimensions sets `geometry_changed`
 and blocks replacement. Undo that edit or create a separate fit to keep it.
