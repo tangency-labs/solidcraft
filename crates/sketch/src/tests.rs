@@ -7758,6 +7758,24 @@ fn curvature_continuity_without_a_tangent_at_the_joint_still_compares_the_curvat
     assert!(r > CONSISTENT, "opposite curvatures at a joint without a tangent read as continuous: {r}");
 }
 
+/// #43035: Curvature between a line and a cubic control point spline leaves the spline without
+/// curvature at the joint: its third control point on the line.
+#[test]
+fn curvature_with_a_line_leaves_the_splines_third_control_point_on_the_line() {
+    let mut sk = Sketch::new();
+    let pts: Vec<usize> = [[0.0, 0.0], [10.0, 6.0], [22.0, 5.0], [30.0, -4.0]].iter().map(|p| sk.add_point(v(p[0], p[1]), None).unwrap()).collect();
+    let spline = CurveKind::Spline { pts: pts.clone(), control: true, degree: 3, periodic: false, nurbs: None, handles: Vec::new() };
+    let b = sk.add_curve(spline, None).unwrap();
+    let end = sk.add_point(v(-14.0, -9.0), None).unwrap();
+    let a = sk.add_line_pts(pts[0], end, None).unwrap();
+    sk.add_constraint(ConstraintKind::Smooth { a, b }, None).unwrap();
+    solve(&mut sk);
+    let at = |i: usize| sk.points[i].pos;
+    let u = (at(end) - at(pts[0])).normalized().unwrap();
+    let off = u.cross(at(pts[2]) - at(pts[0])).abs();
+    assert!(off < 1e-8, "{off:e}");
+}
+
 #[test]
 fn unchanged_sketch_clones_share_point_and_curve_storage() {
     let mut sketch = Sketch::new();

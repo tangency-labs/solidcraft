@@ -5,10 +5,12 @@
 //! command has its geometry, so typing a number sets the value at once; Enter applies, Tab
 //! moves on, Esc cancels.
 
+mod rib;
+
 use crate::ui_kit::BackingTooltipExt as _;
 use crate::ui_kit::{Container, Surface};
 use cad_geom::det::DetMath;
-use cad_values::{Vec2, Vec3};
+use cad_values::Vec3;
 use egui::{Color32, Pos2, Stroke, vec2};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
@@ -145,7 +147,7 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
                 None => st.sketches.iter().rev().find(|ss| ss.sketch.curve_index(id).is_some())?,
             };
             let pts = ss.sketch.polyline(ss.sketch.curve_index(id)?);
-            let (mid, tangent) = poly_mid(&pts)?;
+            let (mid, tangent) = cad_geom::extrude::poly_mid(&pts)?;
             // An offset's drag arrow: the in-plane direction the distance grows along. The
             // command offsets a picked curve to its left, and the window's Flip row reverses it.
             // Symmetric hides Flip and offsets both ways, so the arrow keeps the left side.
@@ -241,6 +243,11 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
             (at, along_face.or_else(|| st.body(body).and_then(|b| blend_grow_dir(&b.mesh(), *index, at))))
         }
         Kind::Fillet { .. } | Kind::Shell { .. } => (at, normal.map(|n| -n)),
+        // A thread's length runs along its axis from where it starts, beside the pick (#41268).
+        Kind::Thread { .. } => match crate::dialogs_thread::start(app, d) {
+            Some((start, into)) => (start, Some(into)),
+            None => (at, None),
+        },
         // A hem's handle starts on the centre line of its layer and runs to its tip (#5828).
         Kind::Sheet(crate::dialogs_sheet::Sm::Hem { .. }) => match crate::dialogs_sheet::hem_handle(app, d) {
             Some((start, dir)) => (start, Some(dir)),
@@ -295,30 +302,6 @@ fn pattern_dir2(app: &SolveApp, d: &Dialog) -> Option<Vec3> {
         _ => None,
     }
     .and_then(Vec3::normalized)
-}
-
-/// The point halfway along a polyline, with the unit tangent there. Indexing the middle sample
-/// instead would land on a two-point line's far end, putting the value box and its arrow on a
-/// corner. None for a polyline with no length.
-fn poly_mid(poly: &[Vec2]) -> Option<(Vec2, Vec2)> {
-    let total: f64 = poly.windows(2).map(|w| w[0].dist(w[1])).sum();
-    if !total.is_finite() || total <= 0.0 {
-        return None;
-    }
-    let half = total / 2.0;
-    let mut walked = 0.0;
-    let mut last = None;
-    for w in poly.windows(2) {
-        let (a, b) = (w[0], w[1]);
-        let Some(dir) = (b - a).normalized() else { continue };
-        let len = a.dist(b);
-        if walked + len >= half {
-            return Some((a + dir * (half - walked), dir));
-        }
-        walked += len;
-        last = Some((b, dir));
-    }
-    last
 }
 
 pub(crate) fn profile_plane(app: &SolveApp, sketch: u64) -> Option<cad_values::Plane> {
@@ -993,6 +976,13 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
             painter.galley(rect.min + vec2(4.0, 4.0), galley, tk.text);
         }
     }
+    if matches!(d.kind, Kind::Rib { .. }) {
+        crate::place_gizmo::clear_drawn();
+        if rib::show(app, ui, painter, proj, &mut d).is_some() {
+            app.dialog = Some(d);
+            return;
+        }
+    }
     weld_extent_arrows(app, ui, painter, proj, &mut d);
     weld_sections_view(app, ui, painter, proj, &mut d);
     weld_corners_view(ui, painter, proj, &mut d);
@@ -1635,7 +1625,8 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         }
     }
     // An offset plane shows where it will be: at the distance, or through the picked point.
-    if let Some((at, n)) = offset_plane_shown(app, d, base, dir)
+    if !d.previews()
+        && let Some((at, n)) = offset_plane_shown(app, d, base, dir)
         && let Some(q) = offset_plane_quad(proj, at, n, half_height * 0.25)
     {
         painter.extend(projected_polygon(&q, t.construction_plane, Stroke::new(1.2, t.origin_plane_edge)));
@@ -5270,11 +5261,11 @@ pub(crate) fn normal_arrows(app: &SolveApp, d: &Dialog) -> Vec<(Vec3, Vec3)> {
     // A construction plane's or axis's dialog: the way each plane it makes or moves faces, or
     // each axis points, so Reverse normal or Reverse direction shows what it turns (#30164).
     if d.command().is_some_and(crate::dialogs::reversible) {
-        // Offset Plane has no preview of the model: its new plane is drawn from the window's
+        // A plain Offset Plane has no model preview. Its new plane is drawn from the window's
         // values (`draw`), and its arrow from the same.
         // Its arrow stands beside the Distance arrow, inside the outline, toward the left of the
         // screen: the Distance box sits right of the plane's point, so the two never overlap.
-        if matches!(d.kind, Kind::OffsetPlane { .. }) {
+        if matches!(d.kind, Kind::OffsetPlane { .. }) && !d.previews() {
             let shown = anchor(app, d).and_then(|(base, dir)| offset_plane_shown(app, d, base, dir));
             return shown
                 .and_then(|(at, n)| {
