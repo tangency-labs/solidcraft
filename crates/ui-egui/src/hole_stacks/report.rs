@@ -2,6 +2,7 @@
 //! Keep the command's grouping. Two holes of the same diameter need not be the same bore.
 
 use crate::ui_kit::parse_number;
+use cad_geom::{affine::translated_point, vector::scaled};
 use serde_json::{Value, json};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -63,13 +64,12 @@ fn point(value: &Value) -> Option<Point> {
 }
 
 fn bore(v: &Value, origin: Point, axis: Point, from: f64, to: f64) -> Option<Bore> {
-    let at = |t| std::array::from_fn(|i| origin[i] + t * axis[i]);
     Some(Bore {
         body: v.get("body")?.as_str()?.to_owned(),
         diameter: v.get("d_mm")?.as_f64()?,
         depth: (to - from).abs(),
         slot: v.get("slot").is_some_and(|s| !s.is_null()),
-        span: [at(from), at(to)],
+        span: [from, to].map(|t| translated_point(origin, scaled(axis, t))),
     })
 }
 
@@ -146,6 +146,21 @@ mod tests {
         assert_eq!(r.groups[1].layers[0].diameter, 12.);
         assert_eq!(r.groups[1].layers[0].span, [[8., 0., 9.], [8., 40., 9.]]);
         assert_eq!(r.unchecked, [("Scan".into(), "mesh".into())]);
+    }
+
+    #[test]
+    fn tilted_layers_take_both_offsets_from_the_stack_start() {
+        // Each 25 mm along this unit axis moves 9 mm in X, −12 in Y and 20 in Z.
+        let r = report(&json!({
+            "stacks":[{"start":[10,20,-30], "axis":[0.36,-0.48,0.8], "grip_mm":50,
+                "layers":[{"body":"Top", "d_mm":6, "t":[0,25]},
+                          {"body":"Base", "d_mm":6, "t":[25,50]}]}],
+            "lone":[], "unchecked":[]
+        }))
+        .unwrap();
+        let layers = &r.groups[0].layers;
+        assert_eq!(layers[0].span, [[10., 20., -30.], [19., 8., -10.]]);
+        assert_eq!(layers[1].span, [[19., 8., -10.], [28., -4., 10.]]);
     }
 
     #[test]
