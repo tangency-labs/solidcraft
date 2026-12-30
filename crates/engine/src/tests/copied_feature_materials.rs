@@ -410,6 +410,43 @@ fn copies_of_a_grid_whose_count_changed_are_what_the_grids_copies_are() {
     }
 }
 
+/// What a pattern or mirror made from a feature takes the body's new colour while it is switched off, as what
+/// it makes from a body does (#43214), and the new material. With the features of two bodies, one of them off
+/// too, no copy takes the other body's colour.
+#[test]
+fn copies_of_a_feature_that_are_switched_off_come_back_as_its_body_is() {
+    for (command, params) in copiers(&["Other"]) {
+        let mut s = Session::default();
+        other(&mut s);
+        run(&mut s, command, params);
+        let made = weighed(&mut s).len();
+        run(&mut s, "timeline.suppress", json!({"feature": "Copies", "suppressed": true}));
+        run(&mut s, "appearance.assign", json!({"bodies": ["Extra"], "color": "#d01c1c"}));
+        run(&mut s, "material.assign", json!({"bodies": ["Extra"], "material": "Brass"}));
+        run(&mut s, "timeline.suppress", json!({"feature": "Copies", "suppressed": false}));
+        let found = weighed(&mut s);
+        assert_eq!(found.len(), made, "{command}");
+        for (name, _, material, _) in &found {
+            assert_eq!(material, "Brass", "{command} {name}: {found:?}");
+            assert!(s.doc.appearances.bodies.contains_key(name), "{command} {name}");
+        }
+    }
+    for (command, params) in copiers(&["Bar", "Other"]) {
+        let mut s = Session::default();
+        bar(&mut s);
+        other(&mut s);
+        run(&mut s, command, params);
+        run(&mut s, "timeline.suppress", json!({"features": ["Bar", "Copies"], "suppressed": true}));
+        run(&mut s, "appearance.assign", json!({"bodies": ["Extra"], "color": "#d01c1c"}));
+        run(&mut s, "timeline.suppress", json!({"features": ["Bar", "Copies"], "suppressed": false}));
+        let found = weighed(&mut s);
+        only_extra_is_steel(&mut s, found.len(), command);
+        for (name, volume, ..) in &found {
+            assert!(*volume == 125.0 || !s.doc.appearances.bodies.contains_key(name), "{command} {name}");
+        }
+    }
+}
+
 /// A copy that was given the default material and no colour, beside a Steel and red first body, is pasted so.
 #[test]
 fn a_pasted_copy_keeps_the_default_material_of_its_original() {

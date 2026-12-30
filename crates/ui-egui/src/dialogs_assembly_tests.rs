@@ -2464,6 +2464,48 @@ fn as_built_animation_drives_the_new_shared_id_and_handles_exhaustion() {
     assert!(result.is_err() && !matches!(result, Err(solidcraft_engine::EngineError::Internal(..))), "{result:?}");
 }
 
+/// #41247: a joint plays while a minimum above the maximum is typed. The refusal stays on screen
+/// instead of coming and going with every step of the motion, and the joint plays on once the
+/// limits are right.
+#[test]
+fn a_playing_joint_stands_still_while_its_limits_are_refused() {
+    fn form(h: &mut crate::scenario::Harness) -> &mut JointForm {
+        match &mut h.app.dialog.as_mut().unwrap().kind {
+            Kind::Assembly(Asm::Joint(f)) => f,
+            other => panic!("expected a joint dialog, not {other:?}"),
+        }
+    }
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.session = std::mem::take(&mut two_boxes().session);
+    h.app.session.selection = vec![Sel::Body { name: "Body1".into() }, Sel::Body { name: "Body2".into() }];
+    h.app.start("joint.as_built");
+    form(&mut h).kind = 1;
+    h.frames(2);
+    form(&mut h).animate = true;
+    // The steps of a second of frames, and in how many of them a refusal shows.
+    let watch = |h: &mut crate::scenario::Harness| {
+        let (mut steps, mut refused) = (std::collections::BTreeSet::new(), 0);
+        for _ in 0..60 {
+            h.frames_after_preview(1);
+            steps.insert((form(h).phase * 48.0).round() as i64);
+            refused += usize::from(h.app.preview.error.is_some());
+        }
+        (steps.len(), refused)
+    };
+    let (steps, refused) = watch(&mut h);
+    assert!(steps > 10 && refused == 0, "it plays: {steps} steps, refused in {refused} frames");
+    form(&mut h).limits[0] = (true, "180 deg".into(), "90 deg".into());
+    h.frames_after_preview(4);
+    let error = h.app.preview.error.clone().expect("a minimum above the maximum is refused");
+    assert!(error.contains("minimum"), "{error}");
+    assert_eq!(watch(&mut h), (1, 60), "one step, its refusal shown in every frame");
+    form(&mut h).limits[0].2 = "270 deg".into();
+    h.frames_after_preview(4);
+    let (steps, refused) = watch(&mut h);
+    assert!(steps > 10 && refused == 0, "it plays on: {steps} steps, refused in {refused} frames");
+}
+
 /// Two boxes as separate bodies of the design (Body1, Body2), no component, and the New Component
 /// window opened on `picked` with the Name `name` and Activate `activate`.
 fn new_component_window(picked: &[&str], name: &str, activate: bool) -> (SolveApp, crate::dialogs::Dialog) {
@@ -7780,6 +7822,65 @@ mod motion_trace_preview {
         o.to("90 deg");
         o.settle();
         assert!(matches!(&o.f.shown, Some((_, Err(_)))), "{:?}", o.f.shown);
+    }
+}
+
+/// #39277: Interference with one body selected, which makes no pair, says that nothing was checked
+/// and not "no interference", though the body overlaps another. With both selected it lists the
+/// overlap, which can be marked intended, and with two bodies apart it says there is none.
+#[test]
+fn interference_with_one_body_selected_says_nothing_was_checked() {
+    let nothing = "Nothing was checked: this takes two solid bodies. Select another one, or none to check them all.";
+    for (picked, shown) in [(&["Plate"][..], nothing), (&["Plate", "Clash"][..], "Mark intended"), (&["Plate", "Apart"][..], "no interference")] {
+        let mut h = crate::scenario::Harness::new();
+        for (name, x) in [("Plate", 0), ("Clash", 5), ("Apart", 40)] {
+            h.app
+                .run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "operation": "new", "body_name": name}))
+                .unwrap();
+        }
+        h.app.session.selection = picked.iter().map(|body| Sel::Body { name: body.to_string() }).collect();
+        h.app.start("inspect.interference");
+        h.settle();
+        h.step(&json!({"widget": "Compute"})).unwrap();
+        h.settle();
+        for text in [nothing, "Mark intended", "no interference"] {
+            assert_eq!(h.widget(text).is_some(), text == shown, "{picked:?}: {text}");
+        }
+    }
+}
+
+/// #39277 review: with a box and a mesh body, selected or not, no pair is left to check either. The
+/// window says so and still lists the mesh as a body it could not check.
+#[test]
+fn interference_lists_a_mesh_it_could_not_check_when_nothing_was_checked() {
+    use solidcraft_engine::doc::{Document, FeatureKind, MeshData};
+    let cube = solidcraft_engine::kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let mesh = cube.mesh(&solidcraft_engine::kernel::MeshTolerance::chord(0.01)).unwrap();
+    let data = MeshData {
+        name: "Scan".into(),
+        positions: mesh.positions.iter().flat_map(|p| [p.x, p.y, p.z]).collect(),
+        triangles: mesh.triangles.iter().flatten().copied().collect(),
+        color: None,
+        corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
+    };
+    for picked in [&["Plate", "Scan"][..], &[]] {
+        let mut doc = Document::default();
+        doc.add_feature(FeatureKind::MeshImport { file: "scan.stl".into(), meshes: vec![data.clone()] }, None).unwrap();
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.session = solidcraft_engine::Session::new(doc);
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "operation": "new", "body_name": "Plate"})).unwrap();
+        h.app.session.selection = picked.iter().map(|body| Sel::Body { name: body.to_string() }).collect();
+        h.app.start("inspect.interference");
+        h.settle();
+        h.step(&json!({"widget": "Compute"})).unwrap();
+        h.settle();
+        let nothing = "Nothing was checked: this takes two solid bodies. Select another one, or none to check them all.";
+        assert!(h.widget(nothing).is_some() && h.widget("no interference").is_none(), "{picked:?}");
+        let Some(Kind::Assembly(Asm::Interference { result: Some(r), .. })) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!() };
+        assert_eq!((r["unchecked"][0]["a"].as_str(), r["unchecked"][0]["reason"].as_str()), (Some("Scan"), Some("mesh body: not checked")), "{r}");
+        assert!(crate::scenario::rect_of("dialog:row:Scan").is_some(), "{picked:?}: the mesh is listed");
     }
 }
 
