@@ -1868,6 +1868,13 @@ fn compute_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Wor
     }
 }
 
+/// Why the feature `cmds` make or edit no longer builds after the parameters they change next.
+fn broken_later(cmds: &[(String, Value)], p: &solidcraft_engine::Preview) -> Option<String> {
+    let [.., (last, _)] = cmds else { return None };
+    let made = p.replies.first()?.get("feature").and_then(Value::as_u64)?;
+    (last == "parameters.change").then(|| p.model.result(made)?.error.clone()).flatten()
+}
+
 /// The whole result of `cmds`, drawn in place of the bodies it changes (a Join as the joined body,
 /// not only its tool). A body the view lights (`lit`) is drawn lit where it is drawn changed, as
 /// the view draws it unchanged. It is drawn where the view shows it, placed through its
@@ -1903,6 +1910,10 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
         }
         Err(e) => return WorkerResult::err(e),
     };
+    // A feature that a parameter changed after it breaks is refused, as OK refuses it (#41263).
+    if let Some(why) = broken_later(cmds, &p) {
+        return WorkerResult::settled(Err(why));
+    }
     let mut combine = combine_of(s, &p.before, cmds);
     // A placed tool's ghost is drawn where the placement puts its copy, not where the
     // tool body is (#23542).

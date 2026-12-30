@@ -29,6 +29,8 @@ pub(crate) struct Values {
     active: usize,
     picked_edges: Vec<Sel>,
     chain_applied: bool,
+    /// The parameters whose value a pull has changed ([`crate::pulled_params`]).
+    pulled: std::collections::BTreeSet<String>,
     /// Profiles picked by hand: an edited Extrude on all of a sketch's profiles keeps "all" until
     /// they are, so taking that pick back takes this back too.
     profile_selection_changed: bool,
@@ -50,6 +52,7 @@ impl Values {
             active: d.active,
             picked_edges: d.picked_edges.clone(),
             chain_applied: d.chain_applied,
+            pulled: d.pulled.clone(),
             profile_selection_changed: d.profile_selection_changed,
             profiles_picked_in: d.profiles_picked_in.clone(),
             auto: d.auto.clone(),
@@ -66,12 +69,24 @@ impl Values {
             active: std::mem::replace(&mut d.active, self.active),
             picked_edges: std::mem::replace(&mut d.picked_edges, self.picked_edges),
             chain_applied: std::mem::replace(&mut d.chain_applied, self.chain_applied),
+            pulled: std::mem::replace(&mut d.pulled, self.pulled),
             profile_selection_changed: std::mem::replace(&mut d.profile_selection_changed, self.profile_selection_changed),
             profiles_picked_in: std::mem::replace(&mut d.profiles_picked_in, self.profiles_picked_in),
             auto: std::mem::replace(&mut d.auto, self.auto),
             align_matches: std::mem::replace(&mut d.align_matches, self.align_matches),
         }
     }
+}
+
+/// The pull of a surface tool's handle under the press that lasts (#41263): Esc takes it back and
+/// the window stays open, where Esc during another handle's drag closes the window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Pull {
+    #[default]
+    None,
+    Held,
+    /// Esc took it back: the handle rests until the button comes up.
+    TakenBack,
 }
 
 /// A dialog's handle drags and picks: its values on the far side of each. UI state only, never
@@ -85,6 +100,8 @@ pub(crate) struct DragUndo {
     pressed: Option<Values>,
     /// A handle was dragged since that press.
     dragged: bool,
+    /// Whether a handle Esc takes back was pulled since that press.
+    pull: Pull,
     /// The values before a press that ended without a handle drag, until it is known whether the
     /// click picked something (the pick lands later in the frame the button comes up in).
     clicked: Option<Values>,
@@ -128,8 +145,26 @@ impl DragUndo {
         self.redo.clear();
         self.pressed = None;
         self.dragged = false;
+        self.pull = Pull::None;
         self.clicked = None;
         self.picked = false;
+    }
+
+    /// A handle is being pulled: Esc takes the pull back ([`cancel_pull`]).
+    pub(crate) fn pulls(&mut self) {
+        if self.pressed.is_some() {
+            self.pull = Pull::Held;
+        }
+    }
+
+    /// A handle is held after a pull, or rests after Esc took that back.
+    pub(crate) fn pulled(&self) -> bool {
+        self.pull != Pull::None
+    }
+
+    /// Esc took back the pull under the press that still lasts: no handle moves until it ends.
+    pub(crate) fn rests(&self) -> bool {
+        self.pull == Pull::TakenBack
     }
 
     /// Something is picked into the dialog's inputs (a click in the view, the Browser or the
@@ -197,7 +232,13 @@ pub(crate) fn track(app: &mut SolveApp, ctx: &egui::Context, pressed: bool, down
         })
     });
     if typed && !keeps_matches(d) {
-        d.drag_undo.forget();
+        let track = &mut d.drag_undo;
+        let (pressed, pull) = (track.pressed.take(), track.pull);
+        track.forget();
+        // A pull still held goes back to where it was pressed, whatever is typed meanwhile.
+        if pull != Pull::None {
+            (track.pressed, track.pull) = (pressed, pull);
+        }
     }
     settle(d);
     if pressed {
@@ -205,11 +246,15 @@ pub(crate) fn track(app: &mut SolveApp, ctx: &egui::Context, pressed: bool, down
         let track = &mut d.drag_undo;
         track.pressed = Some(before);
         track.dragged = false;
+        track.pull = Pull::None;
         track.picked = false;
         return;
     }
     let track = &mut d.drag_undo;
     track.dragged |= dragging;
+    if !down {
+        track.pull = Pull::None;
+    }
     if down || dragging {
         return;
     }
@@ -245,6 +290,24 @@ fn keep_now(d: &mut Dialog, before: Values) {
     track.clicked = None;
     track.picked = false;
     track.keep(before);
+}
+
+/// Esc while a handle is pulled: the dialog's values from before the press come back, with no step
+/// for Undo, and the handle rests until the button comes up. False when none is pulled. While it
+/// rests Esc does nothing more: egui may lay out the frame of the press twice, and the second time
+/// must not close the window.
+pub(crate) fn cancel_pull(d: &mut Dialog) -> bool {
+    let track = &mut d.drag_undo;
+    match track.pull {
+        Pull::None => return false,
+        Pull::TakenBack => return true,
+        Pull::Held => {}
+    }
+    let Some(before) = track.pressed.take() else { return false };
+    track.pull = Pull::TakenBack;
+    track.dragged = false;
+    before.swap(d);
+    true
 }
 
 /// The last drag went back by itself (a loft handle dropped where the loft is refused, #16528):

@@ -423,6 +423,7 @@ mod primitive_placement;
 #[cfg(test)]
 mod primitive_units_tests;
 mod print_face_ui;
+pub(crate) mod pulled_params;
 pub(crate) mod quick_measure;
 #[cfg(test)]
 mod quick_measure_tests;
@@ -1490,7 +1491,8 @@ pub struct SolveApp {
     pub(crate) scripted_input: bool,
     /// The modifiers of the synthetic press in progress (a Ctrl-drag keeps Ctrl while it moves).
     pub synthetic_mods: egui::Modifiers,
-    /// A click that came in the same frame as typing before it, held for the next frame.
+    /// A click that came in the same frame as typing before it, or what came after Esc or the end of
+    /// a handle's pull there, held for the next frame.
     held_click: Vec<egui::Event>,
     control_click: control_click::ControlClick,
     /// The platform's pointers with their source kept (mouse, pen, eraser, touch), followed from
@@ -7098,6 +7100,7 @@ impl SolveApp {
         finite_input(raw);
         self.hold_click_after_typing(raw);
         self.hold_second_primary_gesture(raw);
+        self.hold_after_pull_or_escape(raw);
         self.held_click.extend(later);
         issue_report::hold_input(self, raw);
         self.pointers.hold_tool_tap(!self.held_click.is_empty() || raw.events.iter().any(issue_report::typing));
@@ -7158,6 +7161,21 @@ impl SolveApp {
         });
         if let Some(i) = second {
             self.held_click = raw.events.split_off(i);
+        }
+    }
+
+    /// While a handle Esc takes back is held, letting go of it and Esc in one frame (a slow frame)
+    /// are taken one a frame, in their order. The keys are read before the view and a window's own
+    /// after it, so in one frame Esc would take back a pull that had ended, or close the window over
+    /// one that had not.
+    fn hold_after_pull_or_escape(&mut self, raw: &mut egui::RawInput) {
+        if !self.held_click.is_empty() || !self.dialog.as_ref().is_some_and(|d| d.drag_undo.pulled()) {
+            return;
+        }
+        let let_go = |e: &egui::Event| matches!(e, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. });
+        let escape = |e: &egui::Event| matches!(e, egui::Event::Key { key: egui::Key::Escape, pressed: true, .. });
+        if let (Some(let_go), Some(escape)) = (raw.events.iter().position(let_go), raw.events.iter().position(escape)) {
+            self.held_click = raw.events.split_off(let_go.max(escape));
         }
     }
 

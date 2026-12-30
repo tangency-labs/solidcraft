@@ -765,6 +765,28 @@ when you make one. An arrow in the view shows which way the plane faces or the a
 The plane or axis stays the same feature, so you don't need to fix what is built on it one by
 one. From a script, give `reverse: true` to any `construct.plane.*` or `construct.axis.*` command.
 
+## Dragging the surface tools in the view
+
+The surface tools of the **SURFACE** tab have handles in the view, in a new surface and in Edit
+Feature. The number in the window changes with them, and the preview follows.
+
+| Tool | Handles |
+|---|---|
+| Extend | An arrow for **Distance** at the middle of the first picked edge. With an angle, a round handle past the arrow turns the new strip about the edge. To Object and Each Other have no arrow. |
+| Ruled Surface | An arrow for **Distance** at the middle of the first edge. With the type **Angle**, a round handle turns the strip; **Flip** turns the arrow round. |
+| Offset Curve | An arrow across the curve, on the face, towards the side the offset goes to. |
+| Surface Revolve | Revolve's round handle at the end of the turn. Symmetric and Two Sides have one at each end. |
+| Surface Extrude | Extrude's round handle beside the arrow leans the walls (**Taper angle**). |
+
+The distances of Extend and Offset Curve stop above zero. Esc while a handle is held brings the
+value back that it had, and keeps the window open.
+
+A handle also works where the field holds the name of a parameter: the field then shows both,
+such as `reach = 15 mm`, and OK gives the parameter that value. One Undo takes back the parameter
+and the surface. A field with a formula has no handle, so a formula is never replaced.
+
+On a curved face the arrow points along the face at the one point where it stands.
+
 ## Cell Grid
 
 `solid.cell_grid` fills the closed profiles of a sketch with cells and cuts them out of the bodies

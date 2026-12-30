@@ -310,3 +310,137 @@ fn a_new_offset_curve_after_an_edit_adds_a_curve_and_keeps_the_edited_one() {
     let pts = wire_points(&h, &now[1].2[0]);
     assert!(pts.iter().all(|q| (q.x - 8.0).abs() < 1e-9 && q.z.abs() < 1e-9), "{pts:?}");
 }
+
+/// The arrow across the curve on its face (#41263): it stands at the middle of the edge and goes to
+/// the side the offset lies on, 5 mm more is 5 mm further in, it stops above zero, and Esc brings
+/// the distance back. New and in Edit Offset Curve, and with Flip on the other side.
+#[test]
+fn the_arrow_across_the_curve_pulls_the_offset() {
+    let (mut h, mark, line) = plate();
+    let run = |h: &mut Harness, view: &str| h.step(&json!({"call": "ui.view", "params": {"view": view}})).unwrap();
+    for view in ["top", "fit"] {
+        run(&mut h, view);
+    }
+    h.settle();
+    // The line x = 20 across the plate, with the face picked at x = 10: the offset is at x < 20.
+    let middle = Vec3::new(20.0, 15.0, 0.0);
+    let distance = |h: &Harness| crate::length_input::eval(&h.app.session.doc, &opts(h).distance, ValueKind::Length).unwrap();
+    let at = |h: &mut Harness, x: f64| h.at(&json!({"world": [x, 15.0, 0.0]})).unwrap();
+    let grip = |h: &mut Harness| {
+        h.frames(1);
+        h.at(&json!({"handle": "arrow"})).expect("the arrow")
+    };
+    let pull = |h: &mut Harness, by: f64| {
+        let (tip, from, to) = (grip(h), at(h, middle.x), at(h, middle.x + by));
+        h.step(&json!({"drag": [tip, [tip[0] + to[0] - from[0], tip[1] + to[1] - from[1]]], "steps": 12})).unwrap();
+        settle_preview(h);
+    };
+    let xs = |h: &Harness| {
+        let made = links(h);
+        wire_points(h, &made.last().unwrap().2[0]).iter().map(|q| q.x).collect::<Vec<_>>()
+    };
+    for (flip, side) in [(false, -1.0), (true, 1.0)] {
+        h.app.start("surface.offset_curve");
+        h.settle();
+        let sels = picks(&h, (10.0, 15.0), Sel::ExternalSketchCurve { sketch: mark, id: line.clone() });
+        set_picks(&mut h, sels);
+        (opts_mut(&mut h).distance, opts_mut(&mut h).flip) = ("5 mm".into(), flip);
+        settle_preview(&mut h);
+        let (tip, from, to) = (grip(&mut h), at(&mut h, middle.x), at(&mut h, middle.x + side * 5.0));
+        assert!((tip[1] - from[1]).abs() < 1.0 && (tip[0] - from[0]) * (to[0] - from[0]) > 0.0, "{tip:?} from {from:?} to {to:?}");
+        pull(&mut h, side * 5.0);
+        assert_eq!(distance(&h), 10.0);
+        assert_eq!(h.app.preview.error, None);
+        let steps = h.app.session.undo.len();
+        h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
+        assert!(xs(&h).iter().all(|x| (x - 20.0 - side * 10.0).abs() < 1e-9), "{:?}", xs(&h));
+        assert_eq!(h.app.session.undo.len(), steps + 1);
+        // Edit: the arrow is on the same side, 5 mm back in.
+        let link = links(&h).last().unwrap().0.clone();
+        assert!(edit(&mut h.app, &link));
+        settle_preview(&mut h);
+        pull(&mut h, side * -5.0);
+        assert_eq!(distance(&h), 5.0);
+        // Esc takes the next pull back, and the one after it stops above zero.
+        let (tip, from, to) = (grip(&mut h), at(&mut h, middle.x), at(&mut h, middle.x + side * 8.0));
+        let to = [tip[0] + to[0] - from[0], tip[1] + to[1] - from[1]];
+        let pointer = |h: &mut Harness, at: [f64; 2], press: Option<bool>| {
+            let pos = egui::pos2(at[0] as f32, at[1] as f32);
+            let mut events = vec![egui::Event::PointerMoved(pos)];
+            if let Some(pressed) = press {
+                events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+            }
+            h.frame_with(events);
+            h.frame();
+        };
+        pointer(&mut h, tip, None);
+        pointer(&mut h, tip, Some(true));
+        pointer(&mut h, [(tip[0] + to[0]) / 2.0, to[1]], None);
+        pointer(&mut h, to, None);
+        assert!(distance(&h) > 5.0);
+        let key = |pressed| egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        h.frame_with(vec![key(true)]);
+        h.frame_with(vec![key(false)]);
+        assert_eq!(distance(&h), 5.0);
+        pointer(&mut h, to, Some(false));
+        settle_preview(&mut h);
+        assert_eq!(distance(&h), 5.0, "the window is still open");
+        pull(&mut h, side * -20.0);
+        let least = distance(&h);
+        assert!(least > 0.0 && least <= 1.0, "{least}");
+        h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
+        assert!(xs(&h).iter().all(|x| (x - 20.0 - side * least).abs() < 1e-9), "{:?}", xs(&h));
+        // One Undo takes the edit back, the next the curve.
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!(xs(&h).iter().all(|x| (x - 20.0 - side * 10.0).abs() < 1e-9), "{:?}", xs(&h));
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!(links(&h).is_empty());
+        h.settle();
+    }
+}
+
+/// A distance that is a parameter's name (#41263): the pull changes the parameter and the curve, in
+/// one step of Undo. The curve's own distance is a number. A formula has no arrow.
+#[test]
+fn an_offset_by_a_parameters_name_pulls_the_parameter() {
+    let (mut h, mark, line) = plate();
+    h.app.run("parameters.add", json!({"name": "inset", "expression": "5 mm"})).unwrap();
+    for view in ["top", "fit"] {
+        h.step(&json!({"call": "ui.view", "params": {"view": view}})).unwrap();
+    }
+    h.app.start("surface.offset_curve");
+    h.settle();
+    let sels = picks(&h, (10.0, 15.0), Sel::ExternalSketchCurve { sketch: mark, id: line });
+    set_picks(&mut h, sels);
+    for (text, arrow) in [("inset + 1 mm", false), ("inset", true)] {
+        opts_mut(&mut h).distance = text.into();
+        settle_preview(&mut h);
+        assert_eq!(scenario::handle_at("arrow").is_some(), arrow, "{text}");
+    }
+    let steps = h.app.session.undo.len();
+    let (tip, from, to) =
+        (h.at(&json!({"handle": "arrow"})).unwrap(), h.at(&json!({"world": [20, 15, 0]})).unwrap(), h.at(&json!({"world": [15, 15, 0]})).unwrap());
+    h.step(&json!({"drag": [tip, [tip[0] + to[0] - from[0], tip[1] + to[1] - from[1]]], "steps": 12})).unwrap();
+    settle_preview(&mut h);
+    assert!(opts(&h).distance.starts_with("inset = 10"), "{}", opts(&h).distance);
+    assert_eq!(h.app.preview.error, None);
+    let inset = |h: &Harness| {
+        let doc = &h.app.session.doc;
+        crate::length_input::eval(doc, "inset", ValueKind::Length).unwrap()
+    };
+    assert_eq!(inset(&h), 5.0, "not before OK");
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
+    assert_eq!(inset(&h), 10.0);
+    let wire = links(&h)[0].2[0].clone();
+    assert!(wire_points(&h, &wire).iter().all(|q| (q.x - 10.0).abs() < 1e-9));
+    assert_eq!(h.app.session.undo.len(), steps + 1);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(inset(&h), 5.0);
+    assert!(links(&h).is_empty());
+}

@@ -21,6 +21,10 @@ use crate::dialogs::{Dialog, Kind};
 use crate::viewport::{Proj, projected_polygon};
 use solidcraft_theme::Tokens;
 
+mod surface_handles;
+#[cfg(test)]
+mod surface_handles_tests;
+
 /// The offset handle's exact normal, kept for the one face and model currently drawn.
 struct OffsetHandleNormal {
     model: std::sync::Weak<solidcraft_engine::doc::ModelState>,
@@ -74,6 +78,9 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
         return Some((cut.intersect_ray(centre, n)?, Some(-n)));
     }
     let Some(first) = &item else { return stored_plane(d) };
+    if let Some(stand) = surface_handles::anchor(app, d) {
+        return Some(stand);
+    }
     // Placed only for a dialog with a pick to sit on: a dialog without one (a motion study playing
     // over a drag's frames) would place the whole world again at every frame.
     let st = crate::open_meshing::session_world(&app.session);
@@ -1441,10 +1448,10 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     let grid_ctx = grid_draw_context(app, proj);
     let decimals = app.preferences.length_decimals;
     let axis = revolve_axis(app, d);
-    if matches!(d.kind, Kind::Revolve { .. }) {
-        if let Some(axis) = axis {
-            draw_revolve(app, ui, painter, proj, d, base, bs, axis, focus);
-        }
+    if let Some(axis) = axis {
+        draw_revolve(app, ui, painter, proj, d, base, bs, axis, focus);
+    }
+    if axis.is_some() || matches!(d.kind, Kind::Revolve { .. }) {
         return;
     }
     // Plane at Angle: a handle on the preview square's edge turns the plane about its axis,
@@ -1741,13 +1748,17 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
                 .collect();
             let limits = taper_limits(taper_radii_kept(&mut smart.taper_radii, &regions), l.abs());
             taper_grabbed = taper_handle(ui, painter, proj, base - e * (40.0 * px), n * l, -e, ang, limits, taper, &mut handles);
-            if taper_grabbed {
-                ui.ctx().data_mut(|m| m.insert_temp(taper_box_id(d.opened), true));
-            }
             if *taper != before {
                 *taper_present = true;
             }
         }
+    }
+    if let Some(n) = dir {
+        taper_grabbed |= surface_handles::taper(app, ui, painter, proj, d, (base, n * sign), half_height, &mut handles);
+    }
+    taper_grabbed |= surface_handles::turn(app, ui, painter, proj, d, half_height, &mut handles);
+    if taper_grabbed {
+        ui.ctx().data_mut(|m| m.insert_temp(taper_box_id(d.opened), true));
     }
     if let (Kind::Hole { depth, opts, .. }, Some(n)) = (&mut d.kind, dir) {
         let l = if opts.all {
@@ -1908,13 +1919,23 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     // Read before `primary` borrows the dialog. Extrude, and Section which already did this, put
     // the box past the arrow. Other tools keep the old step up and to the right (#25902).
     let along_arrow = matches!(d.kind, Kind::Extrude { .. } | Kind::Surface(crate::dialogs_surface::Surf::Extrude { .. }) | Kind::Section { .. });
-    // The taper handle grabbed after the distance arrow: the box shows and edits Taper Angle (a
-    // copy, written back below) until the arrow is grabbed again (#31135).
+    // The taper handle, or the one that turns a strip, grabbed after the distance arrow: the box
+    // shows and edits its angle (a copy, written back below) until the arrow is grabbed again
+    // (#31135).
     let taper_box = taper_box_id(d.opened);
-    let taper_before = match &d.kind {
-        Kind::Extrude { direction: 0 | 1, taper, .. } if ui.ctx().data(|m| m.get_temp::<bool>(taper_box)) == Some(true) => Some(taper.clone()),
-        _ => None,
+    let angle_shown = ui.ctx().data(|m| m.get_temp::<bool>(taper_box)) == Some(true);
+    let (angle_label, taper_before) = match handle_angle(&mut d.kind).filter(|_| angle_shown) {
+        Some((label, angle)) => (label, Some(angle.clone())),
+        None => ("", None),
     };
+    // A surface tool's arrow changes the parameter its field names, and rests once Esc took its
+    // pull back (#41263).
+    let owned = surface_handles::owns_arrow(d);
+    let parameter = crate::pulled_params::parameter(&app.session.doc, d, crate::pulled_params::Field::Distance).map(str::to_owned);
+    if owned {
+        surface_handles::held(ui.ctx(), d, arrow_id);
+    }
+    let rests = owned && d.drag_undo.rests();
     let keep_clear = matches!(d.kind, Kind::SketchModify(crate::sketch_modify_ui::Mod::Corner { .. }));
     let Some((label, kind, value)) = d.primary() else {
         draw_secondary_boxes(ui, d, secondary_boxes, BoxPlace { handle_obstacles: &handles, ..box_place(app, proj) });
@@ -1950,7 +1971,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         let half = if all_span.is_some() { l } else { l * symmetric_scale };
         let mut shown_value = format_len(&app.session.doc, half + baseline);
         let original_shown = shown_value.clone();
-        let dragged = if to_span.is_some() || symmetric_scale != 1.0 { &mut shown_value } else { &mut *value };
+        let dragged = if rests || to_span.is_some() || symmetric_scale != 1.0 { &mut shown_value } else { &mut *value };
         let drawn = drag_arrow_to(
             &app.session.doc,
             ui,
@@ -1985,6 +2006,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         reverse = matches!(drawn, Some((_, _, true)));
         if let Some((ts, _, _)) = drawn {
             if (to_span.is_some() || symmetric_scale != 1.0)
+                && !rests
                 && shown_value != original_shown
                 && let Ok(v) = crate::length_input::eval(&app.session.doc, &shown_value, ValueKind::Length)
             {
@@ -2017,6 +2039,10 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     if one_size {
         settle_dragged_blend(ui.ctx(), &app.session.doc, left_by_drag, arrow_id, blend_cap, value);
     }
+    let pulled = parameter.filter(|_| *value != before);
+    if let Some(name) = &pulled {
+        *value = format!("{name} = {value}");
+    }
     // Drag ownership also matters within a snap interval, where the text stays identical.
     let dragged1 = two_distances && crate::motion::primary_dragging(ui.ctx(), arrow_id);
     // A primary drag may have replaced a previously active Distance 2. Select the primary
@@ -2034,7 +2060,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     let taper_before = taper_before.filter(|_| !arrow_moved);
     let mut taper_shown = taper_before.clone();
     if taper_shown.is_some() {
-        label = "Taper Angle";
+        label = angle_label;
     }
     if on_second && let Some(t2) = tip2 {
         box_at = t2 + vec2(14.0, -12.0);
@@ -2071,6 +2097,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
             _ => false,
         };
     let select_all = focus || changed;
+    d.pulled.extend(pulled);
     let Some((_, _, value)) = d.primary() else { return };
     let mut typed = String::new();
     let shown = match (taper_shown.as_mut(), second.as_mut()) {
@@ -2109,10 +2136,12 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     }
     if let (Some(text), Some(was)) = (taper_shown, taper_before)
         && text != was
-        && let Kind::Extrude { taper, taper_present, .. } = &mut d.kind
+        && let Some((_, angle)) = handle_angle(&mut d.kind)
     {
-        *taper = text;
-        *taper_present = true;
+        *angle = text;
+        if let Kind::Extrude { taper_present, .. } | Kind::Surface(crate::dialogs_surface::Surf::Extrude { taper_present, .. }) = &mut d.kind {
+            *taper_present = true;
+        }
     }
     if let Some(k) = editing_now {
         set_chamfer_editing(d, k);
@@ -4517,23 +4546,37 @@ fn taper_handle(
     (r.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down())) || r.dragged()
 }
 
-/// Whether the extrude window opened as `opened` ([`Dialog::opened`]) shows Taper Angle in the
-/// view's box: its taper handle was grabbed after its distance arrow (#31135).
+/// The angle the window's second handle sets, beside the value's arrow, with its label.
+fn handle_angle(kind: &mut Kind) -> Option<(&'static str, &mut String)> {
+    match kind {
+        Kind::Extrude { direction: 0 | 1, taper, .. } => Some(("Taper Angle", taper)),
+        Kind::Surface(k) => k.handle_angle(),
+        _ => None,
+    }
+}
+
+/// Whether the window opened as `opened` ([`Dialog::opened`]) shows its [`handle_angle`] in the
+/// view's box: the handle of that angle was grabbed after the distance arrow (#31135).
 fn taper_box_id(opened: u64) -> egui::Id {
     egui::Id::unique("sc_taper_in_box").with(opened)
 }
 
 /// The revolve axis (a point on it and its unit direction).
 pub(crate) fn revolve_axis(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
-    if !matches!(d.kind, Kind::Revolve { .. }) {
-        return None;
-    }
+    let stored = match &d.kind {
+        Kind::Revolve { axis, .. } | Kind::Surface(crate::dialogs_surface::Surf::Revolve { axis, .. }) => axis,
+        _ => return None,
+    };
+    let picks = &d.inputs.first()?.items;
     if let Some(selected) = d.inputs.get(1)?.items.first() {
         if let Sel::Axis { name, .. } = selected
             && matches!(name.as_str(), "x" | "y")
-            && let Sel::Profile { sketch, .. } = d.inputs.first()?.items.first()?
+            && let Some(sketch) = match picks.first()? {
+                Sel::Profile { sketch, .. } => Some(*sketch),
+                _ => crate::dialogs::picks_sketch(app, picks, None),
+            }
         {
-            let plane = profile_plane(app, *sketch)?;
+            let plane = profile_plane(app, sketch)?;
             return Some((plane.origin, if name == "x" { plane.x } else { plane.y }));
         }
         // A revolve takes a construction axis the way its definition points it, before its
@@ -4546,7 +4589,7 @@ pub(crate) fn revolve_axis(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
         let reversed = feature.is_some_and(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::ConstructionAxis { reverse: true, .. }));
         return crate::dialogs::axis_of(app, selected).map(|(o, dir)| if reversed { (o, -dir) } else { (o, dir) });
     }
-    let Kind::Revolve { axis: Some(axis), .. } = &d.kind else { return None };
+    let axis = stored.as_ref()?;
     let vector = |key: &str| -> Option<Vec3> {
         let p = axis.get(key)?.as_array()?;
         Some(Vec3::new(p.first()?.as_f64()?, p.get(1)?.as_f64()?, p.get(2)?.as_f64()?))
@@ -4577,7 +4620,7 @@ fn draw_revolve(
     });
     let mut box_at = bs + vec2(16.0, -30.0);
     let mut handles = Vec::new();
-    let angle_before = if let Kind::Revolve { angle, .. } = &d.kind { angle.clone() } else { String::new() };
+    let angle_before = revolve_angle(&mut d.kind).map(|angle| angle.clone()).unwrap_or_default();
     if !extent.curved_to && extent.sweep.is_finite() {
         let (origin, direction) = axis;
         let centre = origin + direction * (base - origin).dot(direction);
@@ -4596,7 +4639,7 @@ fn draw_revolve(
                 box_at = end + vec2(14.0, -12.0);
             }
             if !to_mode {
-                let symmetric = !d.extra.contains_key("angle2") && d.extra.get("direction").and_then(serde_json::Value::as_str) == Some("symmetric");
+                let symmetric = !d.extra.contains_key("angle2") && revolve_symmetric(d);
                 let other_angle = d
                     .extra
                     .get("angle2")
@@ -4604,7 +4647,10 @@ fn draw_revolve(
                     .and_then(|value| crate::length_input::eval(&app.session.doc, value, ValueKind::Angle).ok())
                     .unwrap_or(0.0);
                 let range = if extent.sweep < 0.0 { (-std::f64::consts::TAU, 0.0) } else { (0.0, std::f64::consts::TAU) };
-                if let Kind::Revolve { angle, .. } = &mut d.kind {
+                if matches!(d.kind, Kind::Surface(_)) {
+                    let circle = (centre, cad_geom::strip_frame::StripTurn { zero: e1, quarter: e2 }, radius);
+                    surface_handles::revolve(app, ui, painter, proj, d, circle, &extent, other_angle, range, &mut handles);
+                } else if let Kind::Revolve { angle, .. } = &mut d.kind {
                     let boundary = extent.display_start + extent.sweep;
                     if let Some(end) = rotation_handle(
                         ui,
@@ -4648,7 +4694,9 @@ fn draw_revolve(
                         handles.push(egui::Rect::from_center_size(end, vec2(20.0, 20.0)));
                     }
                 }
-                if let Some(other) = d.extra.get_mut("angle2") {
+                if matches!(d.kind, Kind::Revolve { .. })
+                    && let Some(other) = d.extra.get_mut("angle2")
+                {
                     let mut value = other.as_str().map(str::to_owned).unwrap_or_else(|| other.to_string());
                     let before = value.clone();
                     let first_angle = extent.sweep - other_angle;
@@ -4700,7 +4748,7 @@ fn draw_revolve(
                     .backing_on_hover_text(solidcraft_ui_text::tr_label("Determined by To Object. Choose Angle to edit the angular extent."));
             });
         });
-    } else if let Kind::Revolve { angle, .. } = &mut d.kind {
+    } else if let Some(angle) = revolve_angle(&mut d.kind) {
         let dragging = *angle != angle_before;
         let place = BoxPlace { handle_obstacles: &handles, ..box_place(app, proj) };
         value_box(ui, solidcraft_ui_text::tr_label("Angle"), angle, box_at, focus || dragging, place);
@@ -5054,7 +5102,26 @@ fn revolve_convention(d: &Dialog) -> solidcraft_engine::doc::RevolveConvention {
         .unwrap_or(solidcraft_engine::doc::RevolveConvention::SketchNormal)
 }
 
+/// The angle of a Revolve or Surface Revolve window.
+fn revolve_angle(kind: &mut Kind) -> Option<&mut String> {
+    match kind {
+        Kind::Revolve { angle, .. } | Kind::Surface(crate::dialogs_surface::Surf::Revolve { angle, .. }) => Some(angle),
+        _ => None,
+    }
+}
+
+/// Whether it turns half its angle to each side.
+fn revolve_symmetric(d: &Dialog) -> bool {
+    match &d.kind {
+        Kind::Surface(crate::dialogs_surface::Surf::Revolve { symmetric, .. }) => *symmetric,
+        _ => d.extra.get("direction").and_then(serde_json::Value::as_str) == Some("symmetric"),
+    }
+}
+
 fn revolve_display_extent(app: &SolveApp, d: &Dialog, axis: (Vec3, Vec3)) -> Option<solidcraft_engine::doc::RevolveExtent> {
+    if matches!(d.kind, Kind::Surface(_)) {
+        return surface_handles::revolve_extent(app, d, axis);
+    }
     let Sel::Profile { sketch, .. } = d.inputs.first()?.items.first()? else { return None };
     let state = crate::open_meshing::session_world(&app.session);
     let ss = state.sketch(*sketch)?;
@@ -5095,17 +5162,7 @@ fn revolve_display_extent(app: &SolveApp, d: &Dialog, axis: (Vec3, Vec3)) -> Opt
     };
     // The solid refuses 0° and a sweep past a full turn, and the dialog says so. The handle
     // still uses that boundary, so the grab point stays and the angle can be dragged back.
-    solidcraft_engine::doc::revolve_extent_for_handle(
-        &state,
-        &plane,
-        &regions,
-        axis,
-        angles,
-        d.extra.get("direction").and_then(serde_json::Value::as_str) == Some("symmetric"),
-        to,
-        revolve_convention(d),
-    )
-    .ok()
+    solidcraft_engine::doc::revolve_extent_for_handle(&state, &plane, &regions, axis, angles, revolve_symmetric(d), to, revolve_convention(d)).ok()
 }
 
 #[allow(clippy::too_many_arguments)]

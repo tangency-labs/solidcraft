@@ -313,6 +313,19 @@ impl Surf {
     }
 }
 
+impl Surf {
+    /// The angle a handle beside the value's arrow sets (#41263), with its label: the angle a strip
+    /// leaves its edge at, or the taper of the walls.
+    pub(crate) fn handle_angle(&mut self) -> Option<(&'static str, &mut String)> {
+        match self {
+            Surf::Extend { mode: EXTEND_LAW, each_other: false, bounds: false, angle, .. } => Some(("Angle", angle)),
+            Surf::Ruled { mode, angle, .. } if RULED_MODES.get(*mode).is_some_and(|(_, m)| *m == "angle") => Some(("Angle", angle)),
+            Surf::Extrude { to_object: false, to_next: false, direction, taper, .. } if extrude_tapers(*direction) => Some(("Taper Angle", taper)),
+            _ => None,
+        }
+    }
+}
+
 /// The levels `allowed` offers, for the shared continuity picker (`allowed` is a construction's
 /// run of orders, `Construction::offered`).
 pub(crate) fn levels(allowed: &[Continuity]) -> Levels {
@@ -695,6 +708,71 @@ fn extend_sent_mode(mode: usize, level: usize, each_other: bool, bounds: bool) -
     } else {
         mode
     }
+}
+
+/// The strip a handle of the Extend and Ruled Surface windows stands on (#41263): a body, the points
+/// its edges are picked at, and how the strip leaves them. The strip of an angle is the one at none.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Strip {
+    pub(crate) body: String,
+    pub(crate) edges: Vec<Vec3>,
+    pub(crate) by: StripBy,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum StripBy {
+    /// An extension, at an angle to its face (radians) for a strip.
+    Extend(Option<f64>),
+    Ruled(solidcraft_engine::kernel::Ruled),
+}
+
+/// The [`Strip`] of the window's picks. None for a tool without one, and while its picks make none:
+/// two faces extended to each other and a surface taken back to its bounds have no length to set.
+pub(crate) fn strip(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<String, Value>) -> Option<Strip> {
+    use solidcraft_engine::kernel::{Ruled, RuledCorners, RuledMode};
+    let by = match k {
+        Surf::Extend { mode, level, each_other: false, bounds: false, flip, .. } => {
+            StripBy::Extend(match extend_sent_mode(*mode, *level, false, false) {
+                EXTEND_LAW => Some(0.0),
+                EXTEND_PERPENDICULAR => Some(if *flip { -std::f64::consts::FRAC_PI_2 } else { std::f64::consts::FRAC_PI_2 }),
+                _ => None,
+            })
+        }
+        Surf::Ruled { mode, flip, .. } => {
+            let direction = ruled_direction(app, inputs, extra).ok()?;
+            let mode = match RULED_MODES.get(*mode).map_or("normal", |(_, m)| *m) {
+                "tangent" => RuledMode::Tangent,
+                "angle" => RuledMode::Angle { angle: 0.0, reference: direction },
+                "direction" => RuledMode::Direction(direction?),
+                _ => RuledMode::Normal,
+            };
+            let face = items(inputs, 1).first().and_then(|x| if let Sel::Face { point, .. } = x { Some(*point) } else { None });
+            StripBy::Ruled(Ruled { distance: 1.0, mode, flip: *flip, corners: RuledCorners::Mitre, face })
+        }
+        _ => return None,
+    };
+    let picks = items(inputs, 0);
+    let (body, _) = body_and_edges(picks).ok()?;
+    let edges = picks.iter().filter_map(|x| if let Sel::Edge { point, .. } = x { Some(*point) } else { None }).collect();
+    Some(Strip { body, edges, by })
+}
+
+/// Ruled Surface's direction: the picked one, else the one the feature was made with (Edit Feature).
+fn ruled_direction(app: &SolveApp, inputs: &[SelInput], extra: &Map<String, Value>) -> Result<Option<Vec3>, String> {
+    match items(inputs, 2).first() {
+        Some(x) => {
+            let axis = crate::dialogs::picked_axis(app, x);
+            Ok(Some(axis.ok_or("the direction must be an axis, a sketch line or a straight edge")?.1))
+        }
+        None => Ok(extra.get("direction").and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok()).map(|a| Vec3::new(a[0], a[1], a[2]))),
+    }
+}
+
+/// The profiles and curves a surface builder's handle turns or leans: the sketch, the profiles'
+/// places in it and the curves' ids. None while the picks are not of one sketch.
+pub(crate) fn sheet_sources(app: &SolveApp, picks: &[Sel]) -> Option<(u64, Vec<usize>, Vec<String>)> {
+    let sketch = sheet_picks(app, picks).ok()?.get("sketch")?.as_u64()?;
+    Some((sketch, picks.profiles().into_iter().map(|(_, index)| index).collect(), picks.curve_ids()))
 }
 
 /// Extend's Options, the last of its rows. Extend the target too shows with a whole surface body in
@@ -1972,13 +2050,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                 }
                 p["face"] = pt(*point);
             }
-            // A picked direction, else the one the feature was made with (Edit Feature).
-            let kept = extra.get("direction").and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok()).map(|a| Vec3::new(a[0], a[1], a[2]));
-            let dir = match items(inputs, 2).first() {
-                Some(x) => Some(crate::dialogs::picked_axis(app, x).ok_or("the direction must be an axis, a sketch line or a straight edge")?.1),
-                None => kept,
-            };
-            match (mode, dir) {
+            match (mode, ruled_direction(app, inputs, extra)?) {
                 ("angle" | "direction", Some(d)) => p["direction"] = pt(d),
                 ("direction", None) => return Err("select a direction (an axis, a sketch line or a straight edge) first".into()),
                 _ => {}

@@ -1199,6 +1199,8 @@ pub struct Dialog {
     pub(crate) legacy_closed_sheet: bool,
     /// Its handle drags, for Undo and Redo while it is open (#22838).
     pub(crate) drag_undo: crate::dialog_drag_undo::DragUndo,
+    /// The parameters whose value a pull of a handle has changed ([`crate::pulled_params`]).
+    pub(crate) pulled: std::collections::BTreeSet<String>,
     /// Loft and Surface Loft: the shape handles the engine last gave and the one being dragged
     /// (#16528). UI state only, never saved or sent with a command.
     pub(crate) loft_shape: crate::loft_handles::LoftShape,
@@ -1288,6 +1290,8 @@ pub(crate) struct EditingState {
 struct DialogComputation {
     session: Session,
     cmds: Vec<(String, Value)>,
+    /// A feature a parameter changed after it breaks is refused, as one that never built is.
+    refuse_broken: bool,
     marker: Option<Option<usize>>,
     editing: Option<EditingState>,
 }
@@ -1314,6 +1318,7 @@ impl DialogComputation {
         Ok(Self {
             session,
             cmds,
+            refuse_broken: crate::pulled_params::any(d) && !app.preferences.accept_failed_features,
             marker: d.editing.map(|(_, marker)| marker),
             // The editor's pinned original is for a dialog that previews (as `open_feature_edit`
             // keeps it); one that no longer does (Modeled unticked) edits the design as it is.
@@ -1326,7 +1331,7 @@ impl DialogComputation {
     }
 
     fn compute(mut self) -> Result<solidcraft_engine::ComputedCommands, String> {
-        match self.editing {
+        let computed = match self.editing {
             Some(state) => {
                 let revolves = |p: &Value| matches!(p.get("command").and_then(Value::as_str), Some("solid.revolve" | "surface.revolve"));
                 for (_, params) in self.cmds.iter_mut().filter(|(command, params)| command == "timeline.redefine" && revolves(params)) {
@@ -1338,7 +1343,11 @@ impl DialogComputation {
             }
             None => self.session.compute_commands(&self.cmds, self.marker),
         }
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+        match computed.broken_later().filter(|_| self.refuse_broken) {
+            Some(why) => Err(why),
+            None => Ok(computed),
+        }
     }
 }
 
@@ -1360,6 +1369,9 @@ fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCom
     {
         // One command for each To point (#36933), one Undo for all the copies.
         prepared.coalesce_undo("Move/Copy Sketch Entities");
+    } else if crate::pulled_params::any(d) {
+        // The parameter a handle changed goes back with the feature named by it.
+        prepared.coalesce_undo(crate::pulled_params::step_label(d));
     }
     let revision = app.session.revision;
     let replies = app.session.accept_commands(prepared).map_err(|e| e.to_string())?;
@@ -1695,6 +1707,7 @@ impl Dialog {
             new_sketch: false,
             legacy_closed_sheet: false,
             drag_undo: Default::default(),
+            pulled: Default::default(),
             loft_shape: Default::default(),
             path_plane_grip: None,
             path_plane_box: None,
@@ -9344,7 +9357,13 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                         apply_again = false;
                     }
                     crate::ui_kit::Action::Cancel => {
-                        if (!app.esc_handled && escape_routed_here) || !ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        let by_key = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+                        let ours = !app.esc_handled && escape_routed_here;
+                        // A handle being pulled goes back to where it was pressed first; its value
+                        // box has the keyboard meanwhile (#41263).
+                        if by_key && ours && app.applying.is_none() && crate::dialog_drag_undo::cancel_pull(&mut d) {
+                            app.esc_handled = true;
+                        } else if ours || !by_key {
                             cancel = true;
                         }
                     }
@@ -9518,7 +9537,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         // Places the user just accumulated are cancelled first; the dialog closes on the next Esc.
         // While an apply computes, Escape belongs to that operation: this branch must not swallow
         // the press that ends it (#14205).
-        let cleared = app.applying.is_none() && d.cancel_pending_places();
+        // A handle being pulled goes back to where it was pressed, likewise (#41263).
+        let cleared = app.applying.is_none() && (d.cancel_pending_places() || crate::dialog_drag_undo::cancel_pull(&mut d));
         if !cleared {
             cancel = true;
         }
@@ -9687,6 +9707,7 @@ fn complete_dialog(app: &mut SolveApp, ctx: &egui::Context, mut d: Dialog, compl
         }
     }
     if applied && apply_again {
+        crate::pulled_params::settle(&mut d);
         d.preselection = None;
         d.other_hole_placement = None;
         if matches!(d.kind, Kind::Move { .. }) {
@@ -11939,6 +11960,13 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
         && sels(d, 0).is_empty()
     {
         return Ok(vec![("timeline.delete".into(), json!({ "feature": id }))]);
+    }
+    // A parameter pulled in the model changes with the feature that is named by it (#41263).
+    if let Some((mut changes, window, first)) = crate::pulled_params::split(&app.session.doc, d) {
+        let mut made = commands_for_apply(app, &window, preview)?;
+        let (before, after) = if first { (&mut changes, &mut made) } else { (&mut made, &mut changes) };
+        before.append(after);
+        return Ok(std::mem::take(before));
     }
     let mut normalized = d.clone();
     // The Name row (#18668): left blank it is the default name when making a feature and the name
