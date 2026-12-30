@@ -1402,7 +1402,7 @@ mod weld_tests {
             _: &[solidcraft_kernel::api::Region2],
             _: f64,
             _: f64,
-        ) -> Option<Result<std::sync::Arc<dyn solidcraft_kernel::api::HeldBody>, solidcraft_kernel::api::BackendError>> {
+        ) -> Option<std::result::Result<std::sync::Arc<dyn solidcraft_kernel::api::HeldBody>, solidcraft_kernel::api::BackendError>> {
             self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             None
         }
