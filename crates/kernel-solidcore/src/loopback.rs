@@ -1026,6 +1026,77 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Some(made.map(|(body, corners)| (Self::hold_made(body), corners)).map_err(BackendError::from))
     }
 
+    fn prism_to_next(
+        &self,
+        prism: &dyn HeldBody,
+        ends: Option<&solidcraft_kernel_api::HeldPrismEnds>,
+        bodies: &[&dyn HeldBody],
+        along: solidcore_record::Vec3,
+        keep_inside: bool,
+    ) -> Option<Result<solidcraft_kernel_api::HeldToNextEnd, BackendError>> {
+        use crate::ToNextEnd;
+        use solidcraft_kernel_api::HeldToNextEnd as Found;
+        let bodies = bodies.iter().map(|b| Self::own(*b)).collect::<Option<Vec<_>>>()?;
+        // The loopback's ids are its record's indices.
+        let ends = match ends {
+            Some(e) => {
+                Some(solidcore_ops::stop::PrismEnds { start: Self::indices(&e.start)?, far: Self::indices(&e.far)?, tip: Self::indices(&e.tip)? })
+            }
+            None => None,
+        };
+        let found = crate::surface_trim::prism_to_next(Self::own(prism)?, ends.as_ref(), &bodies, along, keep_inside);
+        let held = |end| match end {
+            ToNextEnd::Stopped { body, hit, inside } => Found::Stopped { body: Self::hold_made(*body), hit, inside },
+            ToNextEnd::Missed { near } => Found::Missed { near },
+            ToNextEnd::RunsOnPast { body, face } => Found::RunsOnPast { body, face: face as u64 },
+            ToNextEnd::Unproved { body, face } => Found::Unproved { body, face: face as u64 },
+            ToNextEnd::Mixed => Found::Mixed,
+            ToNextEnd::NoBody => Found::NoBody,
+        };
+        Some(found.map(held).map_err(BackendError::from))
+    }
+
+    fn straight_wall(
+        &self,
+        wall: &cad_geom::plane_geom::DirectedWall,
+        travel: f64,
+        thickness: f64,
+        draft: Option<(solidcore_record::Vec3, f64)>,
+    ) -> Option<Result<solidcraft_kernel_api::HeldWall, BackendError>> {
+        let made = crate::surface_trim::straight_wall(wall, travel, thickness, draft).map(|made| solidcraft_kernel_api::HeldWall {
+            wall: Self::hold_made(made.body),
+            faces: (0..).zip(made.faces).collect(),
+            tip: made.ends.tip.into_iter().map(|e| e as u64).collect(),
+        });
+        Some(made.map_err(BackendError::from))
+    }
+
+    fn stop_at_bodies(
+        &self,
+        walls: &dyn HeldBody,
+        bodies: &[&dyn HeldBody],
+        starts: &[solidcore_record::Vec3],
+        along: solidcore_record::Vec3,
+    ) -> Option<Result<Option<Arc<dyn HeldBody>>, BackendError>> {
+        let bodies = bodies.iter().map(|b| Self::own(*b)).collect::<Option<Vec<_>>>()?;
+        let made = crate::stop_at_bodies(Self::own(walls)?, &bodies, starts, along);
+        Some(made.map(|(kept, met)| met.then(|| Self::hold_made(kept))).map_err(BackendError::from))
+    }
+
+    fn face_split_if_on_face(
+        &self,
+        tool: &dyn HeldBody,
+        target: &dyn HeldBody,
+        face: u64,
+        near: solidcore_record::Vec3,
+        plane: &solidcraft_kernel_api::Plane,
+        start: f64,
+        far: f64,
+    ) -> Option<Result<Option<Vec<Arc<dyn HeldBody>>>, BackendError>> {
+        let made = crate::face_split_if_on_face(Self::own(tool)?, Self::own(target)?, usize::try_from(face).ok()?, near, plane, start, far);
+        Some(made.map(|parts| parts.map(|p| p.into_iter().map(Self::hold_made).collect())).map_err(BackendError::from))
+    }
+
     fn loft_sheet_relimited(
         &self,
         body: &dyn HeldBody,
