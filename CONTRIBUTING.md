@@ -311,8 +311,9 @@ at a time in a batch of their own, as under nextest, unless you choose tests or 
 (test arguments after `--`, or `RUST_TEST_THREADS`).
 Tests run beside each other on a busy machine, so a test must not depend on wall-clock timing.
 
-**Ready pull requests test what they touch.** CI maps changed files to workspace packages and
-runs Clippy, the test build and tests for those and their dependents. The
+**Ready pull requests test what they change.** CI maps changed files to workspace packages, runs
+Clippy and the test build for those and their dependents, and runs the tests of the changed ones
+only. The merge batch runs the dependents' tests too, once for all its pull requests. The
 [package selector](scripts/ci/affected.py) and [CI workflow](.github/workflows/ci.yml) define
 which changes require native checks; documentation, packaging, other-workflow and bot-script-only
 changes run the repository checks only, on pull requests and on `main`. Workspace-wide changes,

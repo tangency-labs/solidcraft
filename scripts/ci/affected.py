@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Select the workspace packages a pull request affects.
 
-Usage: affected.py --paths FILE [--metadata FILE] [--github-output FILE] [--owners]
+Usage: affected.py --paths FILE [--metadata FILE] [--github-output FILE] [--owners | --changed]
        affected.py --test-targets [PACKAGE ...] [--metadata FILE]
 
 FILE holds the changed paths relative to the repository root, separated by NUL (git diff -z);
@@ -14,6 +14,14 @@ Prints and optionally appends to $GITHUB_OUTPUT:
                     with --owners only the packages the paths themselves change, without the
                     packages that depend on them, listed even when full (what `cargo xtask
                     fast` tests)
+
+With --changed it prints what a pull request tests, instead:
+  tests=a b c            the workspace packages the paths themselves change
+  solidcore_tests=a b c  the crates of solidcore/ the paths change
+The packages that depend on those are compiled on the pull request (Clippy, the test build) and tested
+once, in its merge batch, which takes the selection above. So do the files that can change every
+package: a lockfile, a workspace manifest, the toolchain or .cargo/ picks no package here, and
+scripts/, .config/ and the CI workflow pick xtask, whose tests read them. See changed().
 
 A changed file maps to the package whose directory holds it. The packages that depend on those
 (directly or not, dev-dependencies included) are added. Test data under tests/ maps to the
@@ -171,6 +179,57 @@ def solidcore_crates(root):
             if u in by_dir:
                 dependents[by_dir[u]].add(by_dir[d])
     return dirs, dependents
+
+
+def naming(base, dirs, wanted):
+    """The packages of {name: its directory under base} whose Rust sources name one of the files `wanted`."""
+    found = set()
+    if not wanted:
+        return found
+    for name, rel in dirs.items():
+        for d, subdirs, files in os.walk(os.path.join(base, rel)):
+            subdirs[:] = [x for x in subdirs if x != "target"]
+            for f in files:
+                if name in found or not f.endswith(".rs"):
+                    continue
+                with open(os.path.join(d, f), encoding="utf-8", errors="replace") as fh:
+                    text = fh.read()
+                if any(w in text for w in wanted):
+                    found.add(name)
+    return found
+
+
+def changed(meta, paths):
+    """(workspace packages, solidcore crates) whose own files the paths change: what a pull request
+    tests. Nothing here selects a package because it depends on another one; the merge batch does.
+
+    - a file of a package or of a solidcore crate: that one (the goldens crate never: it runs nightly);
+    - test data, vendored code and embedded files: the packages owners() maps them to, and for a data
+      file no mapping names, the packages whose sources name that file;
+    - scripts/, .config/ and the CI workflows: xtask, whose tests read them (their own self-tests run in
+      the repository checks);
+    - lockfiles, workspace manifests, the toolchain and .cargo/: none. Everything is compiled."""
+    root, pkgs = package_dirs(meta)
+    dirs, _ = solidcore_crates(root) or ({}, {})
+    ws, sc, rest, data, sc_data = set(), set(), [], set(), set()
+    for path in paths:
+        if path.startswith("solidcore/crates/"):
+            sc.update(n for d, n in dirs.items() if path[len("solidcore/crates/"):].startswith(d))
+        elif path.startswith("solidcore/fixtures/"):
+            sc_data.add(path.rsplit("/", 1)[1])
+        elif path.startswith(SOLIDCORE) or path in ("Cargo.toml", "Cargo.lock") or path.startswith((".cargo/", "rust-toolchain")):
+            continue
+        elif path in FULL_FILES or (path.startswith(FULL_PREFIXES) and not path.startswith(IGNORED_PREFIXES)):
+            if "xtask" in pkgs:
+                ws.add("xtask")
+        elif path.startswith("tests/") and not path.startswith(tuple(TEST_DATA)):
+            data.add(path.rsplit("/", 1)[1])
+        else:
+            rest.append(path)
+    ws |= owners(meta, rest)[1]
+    ws |= naming(root, pkgs, data)
+    sc |= naming(os.path.join(root, "solidcore", "crates"), {n: d for d, n in dirs.items()}, sc_data)
+    return sorted(ws), sorted(sc - {"goldens"})
 
 
 def solidcore_users(meta, root, pkgs, reached):
@@ -356,6 +415,7 @@ def main():
     ap.add_argument("--metadata")
     ap.add_argument("--github-output")
     ap.add_argument("--owners", action="store_true", help="only the packages the paths change, not their dependents")
+    ap.add_argument("--changed", action="store_true", help="what a pull request tests: the packages and solidcore crates the paths change")
     ap.add_argument("--test-targets", nargs="*", metavar="PACKAGE",
                     help="print the cargo target flags for these packages' tests")
     a = ap.parse_args()
@@ -365,12 +425,16 @@ def main():
     if not a.paths:
         ap.error("--paths is required")
     meta, paths = load_metadata(a.metadata), read_paths(a.paths)
-    if a.owners:
-        full, hit = owners(meta, paths)
-        packages = sorted(hit)
+    if a.changed:
+        tests, solidcore_tests = changed(meta, paths)
+        lines = [f"tests={' '.join(tests)}", f"solidcore_tests={' '.join(solidcore_tests)}"]
     else:
-        full, packages = select(meta, paths)
-    lines = [f"full={'true' if full else 'false'}", f"packages={' '.join(packages)}"]
+        if a.owners:
+            full, hit = owners(meta, paths)
+            packages = sorted(hit)
+        else:
+            full, packages = select(meta, paths)
+        lines = [f"full={'true' if full else 'false'}", f"packages={' '.join(packages)}"]
     print("\n".join(lines))
     if a.github_output:
         with open(a.github_output, "a", encoding="utf-8") as f:

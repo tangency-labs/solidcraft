@@ -300,6 +300,37 @@ class RealWorkspace(unittest.TestCase):
         self.assertNotIn("solidcraft-kernel", pk)
         self.assertNotIn("solidcraft-engine", pk)
 
+    # What a pull request tests (--changed): the packages and solidcore crates it changes, nothing that depends on them.
+    def test_a_pull_request_tests_only_what_it_changes(self):
+        for paths, want in [
+            (["crates/render/src/lib.rs", "docs/a.md"], (["solidcraft-render"], [])),
+            (["crates/doc/Cargo.toml", "Cargo.lock"], (["solidcraft-doc"], [])),
+            (["solidcore/crates/solidcore-kernel/src/lib.rs"], ([], ["solidcore-kernel"])),
+            (["solidcore/crates/solidcore-ops/tests/ops/main.rs", "crates/engine/src/lib.rs"], (["solidcraft-engine"], ["solidcore-ops"])),
+            (["solidcore/crates/goldens/src/lib.rs"], ([], [])),
+            (["assets/locales/ja.json"], (["solidcraft-ui-egui", "xtask"], [])),
+        ]:
+            self.assertEqual(affected.changed(self.meta, paths), want, paths)
+
+    def test_a_pull_request_tests_no_package_for_a_file_that_reaches_all(self):
+        for p in ["Cargo.toml", "Cargo.lock", ".cargo/config.toml", "rust-toolchain.toml", "solidcore/Cargo.toml",
+                  "solidcore/Cargo.lock", "solidcore/README.md", "docs/a.md", "scripts/triage/a.py", "examples/a.json"]:
+            self.assertEqual(affected.changed(self.meta, [p]), ([], []), p)
+        for p in ["scripts/ci/affected.py", ".config/nextest.toml", ".github/workflows/ci.yml"]:
+            self.assertEqual(affected.changed(self.meta, [p]), (["xtask"], []), p)
+
+    def test_a_pull_request_tests_the_readers_of_changed_test_data(self):
+        self.assertEqual(affected.changed(self.meta, ["tests/units/length_fields.txt"]), (["solidcraft-engine"], []))
+        # No mapping names these: the packages whose sources name the file.
+        self.assertEqual(affected.changed(self.meta, ["solidcore/fixtures/topology.brep_p4/island_swap.smb"]), ([], ["diagnostics"]))
+        self.assertEqual(affected.changed(self.meta, ["tests/fixtures/no-source-names-this.step"]), ([], []))
+
+    def test_a_pull_request_never_tests_more_than_its_batch(self):
+        for paths in (["crates/engine/src/lib.rs"], ["solidcore/crates/cad-geom/src/lib.rs", "crates/ui-kit/src/lib.rs"], ["tests/oracle/box/recipe.json"]):
+            full, batch = affected.select(self.meta, paths)
+            self.assertFalse(full)
+            self.assertLessEqual(set(affected.changed(self.meta, paths)[0]), set(batch), paths)
+
     def test_vendor_readme_alone_selects_nothing(self):
         self.assertEqual(affected.select(self.meta, ["vendor/README.md"]), (False, []))
 
