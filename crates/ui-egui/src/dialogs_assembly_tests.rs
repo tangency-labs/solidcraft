@@ -7846,11 +7846,11 @@ mod motion_trace_preview {
 
 /// #39277: Interference with one body selected, which makes no pair, says that nothing was checked
 /// and not "no interference", though the body overlaps another. With both selected it lists the
-/// overlap, which can be marked intended, and with two bodies apart it says there is none.
+/// overlap, which can be accepted, and with two bodies apart it says there is none.
 #[test]
 fn interference_with_one_body_selected_says_nothing_was_checked() {
     let nothing = "Nothing was checked: this takes two solid bodies. Select another one, or none to check them all.";
-    for (picked, shown) in [(&["Plate"][..], nothing), (&["Plate", "Clash"][..], "Mark intended"), (&["Plate", "Apart"][..], "no interference")] {
+    for (picked, shown) in [(&["Plate"][..], nothing), (&["Plate", "Clash"][..], "Accept"), (&["Plate", "Apart"][..], "no interference")] {
         let mut h = crate::scenario::Harness::new();
         for (name, x) in [("Plate", 0), ("Clash", 5), ("Apart", 40)] {
             h.app
@@ -7862,7 +7862,7 @@ fn interference_with_one_body_selected_says_nothing_was_checked() {
         h.settle();
         h.step(&json!({"widget": "Compute"})).unwrap();
         h.settle();
-        for text in [nothing, "Mark intended", "no interference"] {
+        for text in [nothing, "Accept", "no interference"] {
             assert_eq!(h.widget(text).is_some(), text == shown, "{picked:?}: {text}");
         }
     }
