@@ -1388,7 +1388,7 @@ fn compute(app: &mut SolveApp, ctx: &egui::Context, state: &mut State, given: se
         let wake = ctx.clone();
         let params = given.clone();
         let (tx, rx) = std::sync::mpsc::channel();
-        match std::thread::Builder::new().name("form-tool-preview".into()).spawn(move || {
+        match solidcraft_engine::kernel::kernel_thread("form-tool-preview").spawn(move || {
             let _permit = permit;
             let result = copy.compute_commands(&[("form.prototype.tool.preview".into(), params)], None).map_err(|e| e.to_string());
             let _ = tx.send(result);

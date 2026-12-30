@@ -671,7 +671,7 @@ fn start_repair_entry(app: &mut SolveApp, ctx: &egui::Context, feature: u64) {
         let copy = app.session.scratch();
         let wake = ctx.clone();
         let (tx, rx) = std::sync::mpsc::channel();
-        match std::thread::Builder::new().name("form-support-repair".into()).spawn(move || {
+        match solidcraft_engine::kernel::kernel_thread("form-support-repair").spawn(move || {
             let result = copy.compute_commands(&[("form.repair".into(), json!({"feature":feature}))], None).map_err(|e| e.to_string());
             let _ = tx.send(result);
             wake.request_repaint();

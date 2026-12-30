@@ -968,8 +968,7 @@ pub(crate) fn spawn<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
 ) -> Option<Receiver<T>> {
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::Builder::new()
-        .name("agent".into())
+    solidcraft_engine::kernel::kernel_thread("agent")
         .spawn(move || {
             let r = solidcraft_engine::io::vfs::scoped(scope, || solidcraft_engine::doc::progress::watch(progress, f));
             let _ = tx.send(r);

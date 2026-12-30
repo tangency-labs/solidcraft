@@ -919,8 +919,7 @@ impl Drop for Building {
 fn start_building(shared: &Arc<Mutex<WeldBeads>>, world: &Arc<ModelState>, model: &Arc<ModelState>, stale: &[Stale]) -> bool {
     let (shared, world, model) = (shared.clone(), world.clone(), model.clone());
     let stale = stale.to_vec();
-    std::thread::Builder::new()
-        .name("weld-beads".into())
+    solidcraft_kernel::kernel_thread("weld-beads")
         .spawn(move || {
             let done = Building(shared);
             for weld in stale {
@@ -1020,7 +1019,7 @@ impl Session {
         let Some((settings, beads)) = long else { return };
         // (with no thread to be had, the guard dropped with the closure says it is over)
         let (done, world) = (Measuring(self.weld_beads.clone(), of), world.clone());
-        let _ = std::thread::Builder::new().name("weld-reach".into()).spawn(move || {
+        let _ = solidcraft_kernel::kernel_thread("weld-reach").spawn(move || {
             let beads = Ok(named("", &settings, beads));
             let reach = (region(&settings, &world, &beads), touched(&settings, &world, &beads));
             if let Ok(mut held) = done.0.lock()

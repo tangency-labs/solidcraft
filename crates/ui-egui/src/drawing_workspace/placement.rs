@@ -402,8 +402,7 @@ impl Placement {
                 let request = key.1.clone();
                 let (tx, rx) = std::sync::mpsc::channel();
                 let repaint = ctx.clone();
-                if std::thread::Builder::new()
-                    .name("drawing placement preview".into())
+                if solidcraft_engine::kernel::kernel_thread("drawing placement preview")
                     .spawn(move || {
                         let preview = snapshot_marks(session, &request);
                         let _ = tx.send(preview);

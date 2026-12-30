@@ -85,7 +85,7 @@ fn start_command(app: &mut SolveApp, import: bool, params: serde_json::Value) {
         };
         let mut copy = app.session.scratch();
         let (tx, rx) = std::sync::mpsc::channel();
-        let spawned = std::thread::Builder::new().name("forms-interchange".into()).spawn(move || {
+        let spawned = solidcraft_engine::kernel::kernel_thread("forms-interchange").spawn(move || {
             let result = if import {
                 Outcome::Imported(copy.compute_commands(&[(id.into(), params)], None).map(Box::new).map_err(|e| e.to_string()))
             } else {

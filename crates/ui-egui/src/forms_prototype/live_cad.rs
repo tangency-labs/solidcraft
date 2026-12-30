@@ -844,7 +844,7 @@ pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let (tx, rx) = std::sync::mpsc::channel();
-        match std::thread::Builder::new().name("form-cad-preview".into()).spawn(move || {
+        match solidcraft_engine::kernel::kernel_thread("form-cad-preview").spawn(move || {
             let _permit = permit;
             let result = compute_context(definition, tolerance, context);
             let _ = tx.send(result);

@@ -2894,7 +2894,7 @@ fn find_limits(app: &SolveApp, f: &mut JointForm, id: u64, inputs: &[SelInput]) 
     if app.apply_off_thread.is_some() {
         let search = Search { reply: Default::default(), searched: searched.clone() };
         let (ahead, out, list) = (app.session.ahead(), search.reply.clone(), commands.clone());
-        let spawned = std::thread::Builder::new().name("find limits".into()).spawn(move || {
+        let spawned = solidcraft_engine::kernel::kernel_thread("find limits").spawn(move || {
             let r = reply(ahead.replies(&list));
             if let Ok(mut slot) = out.lock() {
                 *slot = Some(r);

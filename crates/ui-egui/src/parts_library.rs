@@ -565,7 +565,7 @@ fn spawn_pictures(l: &LibraryState, keys: Vec<String>) -> Option<std::sync::mpsc
         })
         .collect();
     let (tx, rx) = std::sync::mpsc::channel();
-    let spawned = std::thread::Builder::new().name("library pictures".into()).spawn(move || {
+    let spawned = solidcraft_engine::kernel::kernel_thread("library pictures").spawn(move || {
         for (key, stamp) in keys {
             let img = std::panic::catch_unwind(|| crate::home::part_picture(&key)).ok().flatten();
             if tx.send((key, stamp, img)).is_err() {

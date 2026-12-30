@@ -132,7 +132,7 @@ impl Meshing {
             let worker_parts = parts.clone();
             let spawn = if todo.len() <= 64 {
                 let bodies: Vec<(usize, ModelBody)> = todo.iter().filter_map(|&i| world.bodies.get(i).cloned().map(|b| (i, b))).collect();
-                std::thread::Builder::new().name("open-meshing".into()).spawn(move || {
+                solidcraft_engine::kernel::kernel_thread("open-meshing").spawn(move || {
                     solidcraft_engine::kernel::for_each_on_threads(&bodies, 16, |(i, b)| {
                         if worker_stop.load(Ordering::Acquire) {
                             return;
@@ -142,7 +142,7 @@ impl Meshing {
                 })
             } else {
                 let weak_world = Arc::downgrade(&world);
-                std::thread::Builder::new().name("open-meshing".into()).spawn(move || {
+                solidcraft_engine::kernel::kernel_thread("open-meshing").spawn(move || {
                     solidcraft_engine::kernel::for_each_on_threads(&todo, 16, |&i| {
                         if worker_stop.load(Ordering::Acquire) {
                             return;

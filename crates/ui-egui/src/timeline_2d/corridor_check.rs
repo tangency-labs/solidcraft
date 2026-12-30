@@ -145,7 +145,7 @@ impl Checks {
         for side in [Side::Low, Side::High] {
             let base = session.scratch();
             let (stopped, send, wake) = (cancel.clone(), send.clone(), wake.clone());
-            let job = std::thread::Builder::new().name("corridor check".into()).spawn(move || {
+            let job = solidcraft_engine::kernel::kernel_thread("corridor check").spawn(move || {
                 let try_move = |step: usize| {
                     if stopped.load(Ordering::Relaxed) {
                         return None;

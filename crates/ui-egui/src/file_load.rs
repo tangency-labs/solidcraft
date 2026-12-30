@@ -1717,7 +1717,7 @@ fn start(app: &mut SolveApp) {
         progress.want_partial();
         let (partial_tx, partial_rx) = std::sync::mpsc::channel();
         let (watch, finished) = (progress.clone(), finished.clone());
-        let _ = std::thread::Builder::new().name("file-load-picture".into()).spawn(move || {
+        let _ = solidcraft_engine::kernel::kernel_thread("file-load-picture").spawn(move || {
             let stop = || finished.load(Ordering::Relaxed) || watch.is_cancelled();
             while !stop() {
                 std::thread::sleep(std::time::Duration::from_millis(250));
@@ -1749,7 +1749,7 @@ fn start(app: &mut SolveApp) {
     let worker_gate = app.file_load.worker_gate.take();
     // A plugin's failure is worded on the worker, in the window's language.
     let language = app.preferences.language.clone();
-    let spawned = std::thread::Builder::new().name("file-load".into()).spawn(move || {
+    let spawned = solidcraft_engine::kernel::kernel_thread("file-load").spawn(move || {
         let _language = solidcraft_ui_text::scope(&language);
         #[cfg(test)]
         if let Some((started, release)) = worker_gate {

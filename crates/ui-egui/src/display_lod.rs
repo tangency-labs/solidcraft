@@ -410,7 +410,7 @@ impl Lod {
                 continue;
             }
             let (tx, rx) = std::sync::mpsc::channel();
-            let spawned = std::thread::Builder::new().name("display-refine".into()).spawn(move || {
+            let spawned = solidcraft_engine::kernel::kernel_thread("display-refine").spawn(move || {
                 let t0 = std::time::Instant::now();
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body.refined_source(q, k))).ok().flatten();
                 log::debug!("refined {} {k} steps in {:.1} ms", body.name, t0.elapsed().as_secs_f64() * 1e3);

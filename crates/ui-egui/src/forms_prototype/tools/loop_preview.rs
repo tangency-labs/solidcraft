@@ -297,7 +297,7 @@ fn start(app: &mut SolveApp, ctx: &egui::Context, key: Key) {
     let (geometry_tx, geometry) = std::sync::mpsc::channel();
     let (command_tx, command) = std::sync::mpsc::channel();
     let wake = ctx.clone();
-    match std::thread::Builder::new().name("form-loop-preview".into()).spawn(move || {
+    match solidcraft_engine::kernel::kernel_thread("form-loop-preview").spawn(move || {
         let _permit = permit;
         let (curves, prepared) = compute(copy, parameters, &stopped);
         let _ = geometry_tx.send((curves, measure(&prepared, seed)));

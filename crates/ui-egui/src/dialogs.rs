@@ -1494,7 +1494,7 @@ pub(crate) fn begin_applying(app: &SolveApp, d: &Dialog) -> Option<Applying> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn start_applying(
+pub(crate) fn start_applying(
     cmds: Vec<(String, Value)>,
     quality: solidcraft_engine::doc::display_quality::DisplayQuality,
     started: f64,
@@ -1504,12 +1504,9 @@ fn start_applying(
     let progress = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
     let watching = progress.clone();
     let (tx, rx) = std::sync::mpsc::channel();
-    let worker = std::thread::Builder::new().name("apply".into());
-    // Editor replay and display warm-up share this worker. A rectangular pattern with cut
-    // copies can exhaust the default Windows stack during OK.
-    #[cfg(target_os = "windows")]
-    let worker = worker.stack_size(8 * 1024 * 1024);
-    let worker = worker.spawn(move || {
+    // Editor replay and display warm-up share this worker. They outgrow the 2 MiB a thread gets by
+    // default: a rectangular pattern with cut copies did on Windows, an edited web on Linux.
+    let worker = solidcraft_engine::kernel::kernel_thread("apply").spawn(move || {
         let result = solidcraft_engine::doc::progress::watch(watching.clone(), || {
             let prepared = compute()?;
             if watching.is_cancelled() {

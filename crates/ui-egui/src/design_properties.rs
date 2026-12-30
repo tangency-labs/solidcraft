@@ -493,8 +493,7 @@ fn measure_beside(
 ) -> Option<std::sync::mpsc::Receiver<Result<Value, String>>> {
     let (tx, rx) = std::sync::mpsc::channel();
     let (command, params) = (command.to_string(), params.clone());
-    std::thread::Builder::new()
-        .name("properties".into())
+    solidcraft_engine::kernel::kernel_thread("properties")
         .spawn(move || {
             let reply = solidcraft_engine::doc::progress::watch(progress, || copy.execute(&command, &params));
             hold();

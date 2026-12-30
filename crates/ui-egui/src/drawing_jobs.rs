@@ -95,7 +95,7 @@ fn start(job: drawing_scene::Job) -> Option<Drawing> {
         let done = job.run();
         let _ = tx.send((done, began.elapsed()));
     };
-    std::thread::Builder::new().name("drawing view".into()).spawn(work).ok()?;
+    solidcraft_engine::kernel::kernel_thread("drawing view").spawn(work).ok()?;
     Some(Drawing { done, view, asked })
 }
 

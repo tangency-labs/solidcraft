@@ -143,7 +143,7 @@ impl Jobs {
             let (send, result) = std::sync::mpsc::channel();
             let worker_key = key.clone();
             let repaint = ctx.clone();
-            match std::thread::Builder::new().name("pattern-markers".into()).spawn(move || {
+            match solidcraft_engine::kernel::kernel_thread("pattern-markers").spawn(move || {
                 let _ = send.send(compute(worker_key, session));
                 repaint.request_repaint();
             }) {

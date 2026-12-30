@@ -1056,7 +1056,7 @@ fn start_jobs(h: &mut HomeState) {
     let keys = std::mem::take(&mut h.queued);
     let (tx, rx) = std::sync::mpsc::channel();
     let (stop, budget) = (h.stop.clone(), h.cold.clone());
-    let spawned = std::thread::Builder::new().name("thumbnails".into()).spawn(move || {
+    let spawned = solidcraft_engine::kernel::kernel_thread("thumbnails").spawn(move || {
         let Some(cold) = read_then_sweep(keys, &tx, clean_old_pictures) else { return };
         build_cold(cold, &tx, &stop, &budget);
     });
@@ -1150,8 +1150,7 @@ fn start_sample(h: &mut HomeState) {
     }
     let (tx, rx) = std::sync::mpsc::channel();
     let stop = h.sample_stop.clone();
-    if std::thread::Builder::new()
-        .name("selected-sample".into())
+    if solidcraft_engine::kernel::kernel_thread("selected-sample")
         .spawn(move || {
             let made = make_watched(&format!("sample:{i}"), &stop);
             let _ = tx.send(made);

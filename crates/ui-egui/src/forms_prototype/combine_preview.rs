@@ -403,7 +403,7 @@ pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
         let scratch = app.session.scratch();
         let (tx, done) = std::sync::mpsc::channel();
         let wake = ctx.clone();
-        match std::thread::Builder::new().name("form-combined-preview".into()).spawn(move || {
+        match solidcraft_engine::kernel::kernel_thread("form-combined-preview").spawn(move || {
             let _ = tx.send(compute(scratch, &params, NATIVE_DISPLAY_BUDGET));
             wake.request_repaint();
         }) {

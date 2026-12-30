@@ -237,7 +237,7 @@ pub fn start(app: &mut SolveApp, command: &'static str, mut params: Value) -> bo
         let watching = progress.clone();
         // The save's notices are in the window's language, as an open's are.
         let language = app.preferences.language.clone();
-        let job = std::thread::Builder::new().name("save".into()).spawn(move || {
+        let job = solidcraft_engine::kernel::kernel_thread("save").spawn(move || {
             let _language = solidcraft_ui_text::scope(&language);
             let result = solidcraft_engine::doc::progress::watch(watching, || copy.execute(command, &given));
             let _ = tx.send((copy, result));
@@ -351,7 +351,7 @@ fn start_worker(app: &mut SolveApp, command: &'static str, params: &Value, check
     let watching = progress.clone();
     let language = solidcraft_ui_text::language();
     let files = solidcraft_engine::io::vfs::ThreadContext::current();
-    let job = std::thread::Builder::new().name("save".into()).spawn(move || {
+    let job = solidcraft_engine::kernel::kernel_thread("save").spawn(move || {
         #[cfg(feature = "usage-stats")]
         let _source = solidcraft_engine::usage::from(solidcraft_engine::usage::Source::Agent);
         let _language = solidcraft_ui_text::scope(language);
@@ -1013,7 +1013,7 @@ pub fn start_all(app: &mut SolveApp) -> bool {
         let progress = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
         let watching = progress.clone();
         let given = params.clone();
-        let job = std::thread::Builder::new().name("save".into()).spawn(move || {
+        let job = solidcraft_engine::kernel::kernel_thread("save").spawn(move || {
             let mut outcomes = Vec::with_capacity(targets.len());
             for mut target in targets {
                 watching.next_save();

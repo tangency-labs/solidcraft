@@ -370,7 +370,7 @@ pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
         let (ghost_tx, ghost_rx) = std::sync::mpsc::channel();
         state.ghost_job = Some((requested, ghost_rx));
         let wake = ctx.clone();
-        match std::thread::Builder::new().name("form-context-preview".into()).spawn(move || {
+        match solidcraft_engine::kernel::kernel_thread("form-context-preview").spawn(move || {
             // A ghost that can't be built is left out: the context still shows.
             let _ = ghost_tx.send(ghosts(&session).unwrap_or_default());
             let _ = tx.send(build(session, other, tolerance, matching));

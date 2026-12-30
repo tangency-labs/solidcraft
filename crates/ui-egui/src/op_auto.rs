@@ -278,7 +278,7 @@ impl OpCheck {
         let watching = progress.clone();
         #[cfg(test)]
         let held = self.held.take();
-        let spawned = std::thread::Builder::new().name("operation check".into()).spawn(move || {
+        let spawned = solidcraft_engine::kernel::kernel_thread("operation check").spawn(move || {
             #[cfg(test)]
             if let Some(latch) = &held {
                 latch.wait();

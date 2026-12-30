@@ -2054,3 +2054,76 @@ fn ok_that_adopts_a_computed_result_drops_an_earlier_notices_undo() {
         assert!(!h.app.status.as_ref().is_some_and(|(text, ..)| text.contains("an earlier move")), "{wait:?}: {:?}", h.app.status);
     }
 }
+
+/// #44490: OK on an edited web ended the app on Linux. Its worker had the 2 MiB a thread gets by
+/// default, and took more. A stack overflow ends the whole process, and `cargo xtask test` gives
+/// every thread 8 MiB by `RUST_MIN_STACK`, so this runs in a child process without that variable.
+/// The build without solidcore makes no webs, and its threads ask for no stack.
+#[cfg(feature = "solidcore")]
+#[test]
+fn ok_on_an_edited_web_has_the_stack_it_needs() {
+    /// `depth` frames that each hold 64 KiB of stack, twice that unoptimised.
+    #[inline(never)]
+    #[allow(clippy::large_stack_arrays)]
+    fn hold(depth: usize) -> usize {
+        let frame = std::hint::black_box([1u8; 64 << 10]);
+        let below = if depth > 1 { hold(depth - 1) } else { 0 };
+        std::hint::black_box(&frame);
+        below + 1
+    }
+
+    const TEST: &str = "apply_off_thread_tests::ok_on_an_edited_web_has_the_stack_it_needs";
+    const CHILD: &str = "SOLIDCRAFT_APPLY_STACK_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .env_remove("RUST_MIN_STACK")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{}\n{stdout}\n{stderr}", output.status);
+        assert!(stdout.contains("test result: ok. 1 passed; 0 failed;"), "the child must run the test: {stdout}");
+        return;
+    }
+
+    // The window's part, on a stack like the app's main thread has: only its workers are tested.
+    let window = solidcraft_engine::kernel::kernel_thread("window").spawn(|| {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.apply_off_thread = Some(Duration::ZERO);
+        h.app.run("solid.box", json!({"length": 40, "width": 50, "height": 3})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY", "offset": 15, "name": "Walls"})).unwrap();
+        for (id, y) in [("a", 5), ("b", 35)] {
+            h.app.run("sketch.line", json!({"points": [[5, y], [35, y]], "ids": [id]})).unwrap();
+        }
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let web = json!({"sketch": "Walls", "curves": ["a", "b"], "direction": "normal", "thickness": 2, "operation": "new"});
+        let feature = h.app.run("solid.web", web).unwrap()["feature"].as_u64().unwrap();
+        // The plate, and two walls of 30 × 2 × (15 - 3) mm.
+        h.step(&json!({"expect": {"bodies": 2, "volume": 6000 + 2 * 720}})).unwrap();
+
+        h.call("ui.editFeature", json!({"feature": feature}));
+        let dialog = h.app.dialog.as_mut().unwrap();
+        let crate::dialogs::Kind::Rib { thickness, .. } = &mut dialog.kind else { panic!("the web's dialog") };
+        *thickness = "3".into();
+        let dialog = dialog.clone();
+        h.app.applying = crate::dialogs::begin_applying(&h.app, &dialog);
+        assert!(h.app.applying.is_some(), "OK computes on its worker");
+        until_applied(&mut h);
+        assert!(h.app.dialog.is_none(), "OK did not apply: {:?}", h.app.dialog);
+        // The walls are 3 mm thick now.
+        h.step(&json!({"expect": {"bodies": 2, "volume": 6000 + 2 * 1080}})).unwrap();
+    });
+    window.unwrap().join().unwrap();
+
+    // How much the web takes depends on the build, so the size is checked too: 2.5 MiB, more
+    // than the default, fit on the worker (5 MiB unoptimised).
+    let (tx, held) = std::sync::mpsc::channel();
+    let _applying = crate::dialogs::start_applying(Vec::new(), Default::default(), 0.0, Duration::ZERO, move || {
+        let _ = tx.send(hold(40));
+        Err("only the stack is tested".into())
+    });
+    assert_eq!(held.recv_timeout(Duration::from_secs(60)), Ok(40));
+}
