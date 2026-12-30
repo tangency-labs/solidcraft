@@ -845,9 +845,8 @@ fn concave_rolling_round(body: &Body, pick: Vec3, radius: f64, blend: impl Fn(&B
 /// its outline leaves the part of it past the contact. Asked only of a round scx refused as too large: one that
 /// uses both faces up exactly is right, and scx builds it itself.
 ///
-/// Where the other face runs on smoothly into the next (a wall into the round of its top edge, or into a face
-/// level with it), the ball may roll on there with the wall itself gone. Then the round has to meet the wall's
-/// surface at an angle as well ([`rolled_off_other_face`]).
+/// Where the ball rolls on from the other face onto the next (a wall into the round of its top edge, or into a
+/// face level with it), it rests there with the wall itself gone ([`rests_on_a_next_face`]).
 ///
 /// Where the ball touches `c` exactly at its far end, `c` is used up and holds the ball all the same
 /// ([`touches_carried_face`]).
@@ -870,11 +869,7 @@ fn rolls_on_neither(
             return Ok(false);
         }
     }
-    if touches_carried_face(body, e, c, rounded)? {
-        return Ok(false);
-    }
-    let runs_on = brep.edges().any(|x| x.fins().any(|f| f.face == other) && !crate::smooth_edges::sharp_join(brep, x.id()));
-    if runs_on { rolled_off_other_face(body, e, other, c, rounded) } else { Ok(true) }
+    Ok(!touches_carried_face(body, e, c, rounded)? && !rests_on_a_next_face(body, e, c, other, rounded)?)
 }
 
 /// Whether the ball of `rounded`, the round of edge `e` of `body` with the flat face `c` carried on, touches
@@ -927,26 +922,40 @@ fn leg_left(
     .map_err(|err| KernelError::Failed(err.to_string()))
 }
 
-/// Whether `rounded`, the round of edge `e` of `body` with the flat face `c` carried on, meets the far edge of
-/// the edge's other face `other` at an angle to it (`scx_blend::rolled_off_other_face`, past 0.25 degrees).
-/// `false` where the round has no history to tell its faces by.
-fn rolled_off_other_face(body: &Body, e: usize, other: scx_brep::FaceId, c: &scx_blend::CarriedFace, rounded: &Traced) -> Result<bool> {
+/// Whether the ball of `rounded`, the round of edge `e` of `body` with the flat face `c` carried on, rests on a
+/// face of `body` past the edge's two (`c` and `other`): whether the round runs into one without a corner. Where
+/// the ball rolls over a sharp end of `other` instead, the round meets the face past that end at a corner, as
+/// it meets the faces at its own two ends. `false` where the round has no history to tell its faces by.
+///
+/// Not `scx_blend::rolled_off_other_face`: it measures the round against `other`'s surface carried on, up to
+/// 0.01 off it, so just past a wall's end on the round of its top edge it reads the turn of that round as
+/// rolled off.
+fn rests_on_a_next_face(body: &Body, e: usize, c: &scx_blend::CarriedFace, other: scx_brep::FaceId, rounded: &Traced) -> Result<bool> {
     use crate::history::FaceOrigin;
     let Some(from) = &rounded.from else { return Ok(false) };
-    let brep = body.scx()?;
+    let legs = [c.face, other].map(|leg| body.scx_held().ok()?.ids().face_index(leg));
+    let [Some(carried), Some(other)] = legs else { return Ok(false) };
+    let legs = [carried, other];
     let made = rounded.body.scx()?;
-    let mut candidates = Vec::new();
+    let ids = rounded.body.scx_held()?.ids();
+    let next_face = |f: scx_brep::FaceId| {
+        ids.face_index(f).and_then(|i| from.faces.get(i)).is_some_and(|f| {
+            let next = |o: &FaceOrigin| matches!(o, FaceOrigin::Face { operand: 0, face } if !legs.contains(face));
+            !f.origins.is_empty() && f.origins.iter().all(next)
+        })
+    };
     for (i, f) in from.faces.iter().enumerate() {
-        if f.origins.contains(&FaceOrigin::Edge { operand: 0, edge: e }) {
-            let id = rounded.body.face_id(i)?;
-            candidates.extend(made.face(id).into_iter().flat_map(|face| face.uses()).map(|u| (id, u.edge().id())));
+        if !f.origins.contains(&FaceOrigin::Edge { operand: 0, edge: e }) {
+            continue;
+        }
+        for u in made.face(rounded.body.face_id(i)?).into_iter().flat_map(|face| face.uses()) {
+            let edge = u.edge();
+            if edge.fins().any(|f| next_face(f.face)) && !crate::smooth_edges::sharp_join(made, edge.id()) {
+                return Ok(true);
+            }
         }
     }
-    crate::scx::with_cx(|cx| {
-        let mut budget = cx.budget();
-        scx_blend::rolled_off_other_face(brep, other, made, &candidates, c.along, &mut budget, cx.stop)
-    })
-    .map_err(|err| KernelError::Failed(err.to_string()))
+    Ok(false)
 }
 
 /// `rounded` (the blend of `body` with `slab` joined to it) less what lies outside `body`, `slab`
@@ -4729,7 +4738,7 @@ mod tests {
         let body = crate::fillet(&ell(floor, flat + top), &[Vec3::new(5.0, 5.0 + flat + top, 10.0)], top).unwrap();
         let before = ell_volume(floor, flat + top) - 20.0 * (1.0 - PI / 4.0) * top * top;
         assert!((volume_of(&body) - before).abs() < 1e-3);
-        for r in [33.0_f64, 34.0] {
+        for r in [33.0_f64, 34.0, 36.0] {
             // The ball's centre from the wall's plane, and its contact on the top's round, just behind that plane.
             let centre = ((r + top) * (r + top) - (r - flat) * (r - flat)).sqrt() - top;
             let contact = (centre + top) * top / (r + top) - top;

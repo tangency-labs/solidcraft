@@ -2137,7 +2137,7 @@ these ends only, where Run on was refused.
   - A round longer than one leg only: the ball rolls over the short leg's end. With legs of 35 and 60, radius 36 gives 15552.663.
   - Chamfers, and rounds given by their chord width, keep their section and are cut off at both ends alike: a chamfer of 36 gives 20440.000, the round with the chord of radius 36 gives 13062.294.
 - **The rule:** the round is refused where nothing of either face is left, however little the radius is too large: 35.001 on legs of 35 too. Each face is followed by the steps' own history, so another face level with it elsewhere on the part doesn't count.
-- **Except:** where the other face runs on smoothly into the next, for instance a wall into the round of its top edge, the ball may roll on there and the round is right. It is refused only if it also meets the wall at more than 0.25°.
+- **Except:** where the ball rolls on from the other face onto the next without a corner, for instance from a wall onto the round of its top edge, it rests there and the round is right.
 - **Also right:** a ball that touches the longer leg exactly at its own end (to 1e-6 mm) uses that leg up too, and is built: legs of 35 and √1295 = 35.986 with radius 36 give 13151.274 mm³. With the longer leg 0.001 mm shorter the round is refused.
 - **Not covered:** a leg wider than the edge. Some of it is left beside the round, so a round past its end can still be built there.
 - **Not asked:** a round scx builds itself (35 on legs of 35 uses both up exactly), and outside edges, where a round past both far edges can be right.
