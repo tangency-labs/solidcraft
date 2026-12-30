@@ -80,8 +80,9 @@ fn blends_past_their_edges_ends_saved_by_0_69_0_reopen_as_saved() {
 
 /// #34106: 0.69.0 refused that plate's front edge at 1.2 ("it builds at a radius of 1.099"), and
 /// saved `round-past-plate-refused-0.69.0.sc` with the round failed and the plate's edge sharp.
-/// This build makes the round, so opened, the plate is shown as saved, the rebuild says it came
-/// out differently and keeps it, and Undo shows it rounded.
+/// This build makes the round, so opened, the plate is shown as saved first; once rebuilt it says
+/// Front failed when saved and Plate is shown as rebuilt (rounded), and Undo brings back the sharp
+/// saved plate.
 #[test]
 fn a_round_past_a_plate_refused_by_0_69_0_builds_when_opened() {
     let sharp = 1.1 * (2400.0 - (4.0 - PI) * 64.0);
@@ -91,11 +92,14 @@ fn a_round_past_a_plate_refused_by_0_69_0_builds_when_opened() {
     let saved = body_volume(&mut opened, "Plate");
     assert!((saved - sharp).abs() < 1e-8, "as 0.69.0 saved it: {saved} against {sharp}");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Plate came out differently") && said.contains("Undo"), "{said}");
-    let kept = body_volume(&mut opened, "Plate");
-    assert!((kept - sharp).abs() < 1e-8, "kept as saved: {kept} against {sharp}");
-    run(&mut opened, "edit.undo", json!({}));
-    let (got, want) = (body_volume(&mut opened, "Plate"), plate_left(1.2));
-    assert!((got - want).abs() < 1e-8, "rounded: {got} against {want}");
+    assert!(
+        said.contains("Front failed when this design was saved") && said.contains("Plate is shown as rebuilt") && said.contains("Undo"),
+        "{said}"
+    );
+    let (rebuilt, want) = (body_volume(&mut opened, "Plate"), plate_left(1.2));
+    assert!((rebuilt - want).abs() < 1e-8, "shown as rebuilt: {rebuilt} against {want}");
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    run(&mut opened, "edit.undo", json!({}));
+    let kept = body_volume(&mut opened, "Plate");
+    assert!((kept - sharp).abs() < 1e-8, "Undo back to saved: {kept} against {sharp}");
 }

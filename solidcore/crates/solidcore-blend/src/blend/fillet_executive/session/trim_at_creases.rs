@@ -117,7 +117,7 @@ use crate::surface::procedural_blend::NetScope;
 use crate::surface::recognise::analytic_of;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
-use crate::surface::surface::Surface;
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p3::{self, delete_face, with_kernel_callbacks, DeleteFaceOptions};
 use crate::topology::brep::trim_extend::is_straight;
 use crate::topology::brep_cache::CacheObject;
