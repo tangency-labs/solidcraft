@@ -6679,6 +6679,7 @@ fn fields_of_one_purpose_take_the_same_picks() {
         [
             "construct.plane.at_angle, axis direction only: Pivot",
             "construct.plane.offset: Through point",
+            "construct.plane.tangent: Through point",
             "solid.cell_grid: Anchor",
             "solid.living_hinge: Anchor"
         ],
