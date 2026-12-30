@@ -134,6 +134,9 @@ pub const OCCURRENCES: Accept = 131072;
 pub const CLOUD_POINTS: Accept = 262144;
 /// The place on a sketch curve where it is clicked, picked as a point of no body (#37017).
 pub const CURVE_PLACES: Accept = 524288;
+/// Dimensions of annotation planes, picked by their value text in the view: a `SketchConstraint`
+/// named `"<plane id>:<dimension id>"`, as a constraint's id is its own sketch's.
+pub const DIMENSIONS: Accept = 2_097_152;
 /// Cut faces of the section on show, their edges and corners (#6620): not a body's own, so only
 /// what measures takes them.
 pub const CUT_FACES: Accept = 1_048_576;
@@ -146,6 +149,11 @@ pub const CUT_VERTICES: Accept = 8_388_608;
 /// has an axis (a straight or circular edge, a cylinder, cone or torus face; the dialog takes
 /// only those, `Dialog::candidate_on`).
 pub const AXIS_PICKS: Accept = AXES | EDGES | FACES;
+/// What a field for one point of the model takes (Offset Plane's Through point, Plane at Angle's
+/// Pivot, Cell Grid's Anchor): a vertex, a sketch point, a construction point, a snap point (the
+/// middle of an edge, a circle's centre) and the origin. A round edge stands for its centre
+/// (`Dialog::circle_centre_pick`), so edges are not among the kinds.
+pub const POINT_PICKS: Accept = VERTICES | POINTS | CONSTRUCTION_POINTS | SNAP_POINTS | ORIGIN;
 
 /// What a pick field is for. The purpose decides the field's filter, its hint, what it draws in
 /// the view and how its chips read, so every field of one purpose behaves the same (#39314).
@@ -157,6 +165,10 @@ pub enum Purpose {
     Other,
     /// One axis in space ([`SelInput::axis`]).
     Axis,
+    /// One direction in space ([`SelInput::direction`]).
+    Direction,
+    /// One point of the model ([`SelInput::point`]).
+    Point,
 }
 
 /// One selection input of a command dialog ("Profiles", "Edges", "Plane", ...).
@@ -244,9 +256,21 @@ impl SelInput {
         SelInput { purpose: Purpose::Axis, ..SelInput::new(label, AXIS_PICKS, false) }
     }
 
-    /// Is this a field for an axis ([`SelInput::axis`])?
+    /// A field for one direction: an axis field ([`SelInput::axis`]) that also takes a flat face,
+    /// for the direction square to it, out of the material.
+    pub fn direction(label: &'static str) -> SelInput {
+        SelInput { purpose: Purpose::Direction, ..SelInput::axis(label) }
+    }
+
+    /// A field for one point of the model: it takes [`POINT_PICKS`]. Only for a command that keeps
+    /// what was picked, or that says it keeps the place alone.
+    pub fn point(label: &'static str) -> SelInput {
+        SelInput { purpose: Purpose::Point, ..SelInput::new(label, POINT_PICKS, false) }
+    }
+
+    /// Is this a field for an axis ([`SelInput::axis`]), or for a direction, which takes every axis?
     pub fn is_axis(&self) -> bool {
-        self.purpose == Purpose::Axis
+        matches!(self.purpose, Purpose::Axis | Purpose::Direction)
     }
 
     /// This input drawn by the control that shows it (see [`SelInput::follows_control`]).
@@ -310,8 +334,13 @@ impl SelInput {
     /// here so every path into a `SNAPS` input shares one definition. Only an input that takes
     /// exactly the joint-origin kinds: one that takes more besides them (Measure's items take
     /// sketch curves too) handles them itself.
+    ///
+    /// A field for one point of the model ([`SelInput::point`]) has no reference to a sketch point
+    /// on another copy of its part, which `fits` lets through with the snap points: OK would fail
+    /// on it.
     pub fn rejects(&self, sel: &Sel) -> bool {
         (self.accept == crate::dialogs_assembly::SNAPS && matches!(sel, Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. }))
+            || (self.purpose == Purpose::Point && matches!(sel, Sel::PlacedSketchPoint { .. }))
             // A curve or point of the open sketch itself, as a pre-selection or a marquee has it.
             || (self.other_sketches
                 && matches!(sel, Sel::SketchCurve { sketch: None, .. } | Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. }))
@@ -755,6 +784,7 @@ mod shared_geometry_baseline_tests {
             CONSTRUCTION_POINTS,
             SNAP_POINTS,
             CURVE_PLACES,
+            DIMENSIONS,
             CUT_FACES,
             CUT_EDGES,
             CUT_VERTICES,

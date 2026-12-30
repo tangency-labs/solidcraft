@@ -283,11 +283,13 @@ enum Note {
     /// The section of a wall turned off level was taken as the wall's own curve
     /// ([`ContactReadings::tracing_turned_walls`]).
     WallsOwnCurve = 1 << 25,
+    /// A piece of a thin band was read by its proof ([`ContactReadings::by_sectors`]).
+    BandPiece = 1 << 26,
 }
 
 impl Note {
     /// Every note, for the check below: a new one is listed here too.
-    const ALL: [Self; 26] = [
+    const ALL: [Self; 27] = [
         Self::Coincident,
         Self::Touching,
         Self::Exact,
@@ -314,6 +316,7 @@ impl Note {
         Self::ThinStrip,
         Self::LineBeside,
         Self::WallsOwnCurve,
+        Self::BandPiece,
     ];
 }
 
@@ -453,6 +456,11 @@ pub struct ContactReadings {
     /// Whether an edge is split only at a vertex strictly within the tolerance of it
     /// ([`Self::strict`]).
     strict: bool,
+    /// Where a blend's stations take a spline face's derivatives from the differences of its
+    /// control points ([`DifferencedSpans`]); `None` where no blend has said so.
+    differenced: Option<DifferencedSpans>,
+    /// Whether one of them was on a sliver span.
+    on_sliver: Arc<AtomicBool>,
     /// Whether an offset keeps its edges whole where two faces touch
     /// ([`Self::keeping_edges_whole`]).
     edges_whole: bool,
@@ -477,6 +485,8 @@ pub struct ContactReadings {
     drops_lines_beside: bool,
     /// ([`Self::tracing_turned_walls`])
     traces_turned_walls: bool,
+    /// Whether the pieces of a thin band are left to the radial sectors ([`Self::by_sectors`]).
+    by_sectors: bool,
 }
 
 /// Whether an edge's two crossings of a face it grazes share a vertex wherever one vertex can hold
@@ -913,6 +923,36 @@ impl ContactReadings {
         self.keep(Note::PairTurned);
     }
 
+    /// These readings, with the pieces of a thin band between two walls left to the radial sectors
+    /// at their edges (not upstream, tangency-labs/solidcraft#31836), and none given yet. Without
+    /// this they are read by their proof (`boolean::band_pieces`), which can meet other faces that
+    /// the sectors read another way.
+    #[must_use]
+    pub fn by_sectors(self) -> Self {
+        Self {
+            by_sectors: true,
+            given: Arc::default(),
+            ..self
+        }
+    }
+
+    /// Whether the pieces of a thin band are left to the radial sectors ([`Self::by_sectors`]).
+    pub(crate) const fn reads_by_sectors(&self) -> bool {
+        self.by_sectors
+    }
+
+    /// Notes that a piece of a thin band was read by its proof.
+    pub(crate) fn note_band_piece(&self) {
+        self.keep(Note::BandPiece);
+    }
+
+    /// Whether some piece of a thin band was read by its proof, so an operation that failed with
+    /// these may succeed with [`Self::by_sectors`].
+    #[must_use]
+    pub fn proved_a_band_piece(&self) -> bool {
+        self.has(Note::BandPiece)
+    }
+
     /// Keeps `note`.
     fn keep(&self, note: Note) {
         self.given.fetch_or(note as u32, Ordering::Relaxed);
@@ -1312,6 +1352,58 @@ impl ContactReadings {
     }
 }
 
+/// On which knot spans a blend's stations take a spline face's derivatives from the differences
+/// of its control points, and not from the basis functions' derivatives (not upstream,
+/// tangency-labs/solidcraft#40024). The two differ in their last digits, and some blends build
+/// only with the one or the other.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DifferencedSpans {
+    /// On a sliver span alone, where the basis functions' derivatives lose the difference of
+    /// nearly equal control points.
+    #[default]
+    Slivers,
+    /// On every span.
+    Every,
+    /// On none.
+    None,
+}
+
+impl ContactReadings {
+    /// These readings with those derivatives from differences on the spans `spans`, noting into a
+    /// record of their own whether a station was on a sliver span ([`Self::met_sliver`]).
+    #[must_use]
+    pub fn differencing(&self, spans: DifferencedSpans) -> Self {
+        Self {
+            differenced: Some(spans),
+            on_sliver: Arc::default(),
+            ..self.clone()
+        }
+    }
+
+    /// The spans those derivatives are from differences on.
+    #[must_use]
+    pub fn differenced(&self) -> DifferencedSpans {
+        self.differenced.unwrap_or_default()
+    }
+
+    /// Whether these are from [`Self::differencing`]: a blend tried so, or one it is made of.
+    #[must_use]
+    pub const fn says_differenced(&self) -> bool {
+        self.differenced.is_some()
+    }
+
+    /// Notes that a station was on a sliver span.
+    pub fn note_sliver(&self) {
+        self.on_sliver.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether a station was on a sliver span.
+    #[must_use]
+    pub fn met_sliver(&self) -> bool {
+        self.on_sliver.load(Ordering::Relaxed)
+    }
+}
+
 /// A memo a higher layer keeps through the kernel, typed by that layer: this one cannot name it.
 type LayerMemo = Arc<Mutex<Option<Box<dyn std::any::Any + Send>>>>;
 
@@ -1389,6 +1481,12 @@ pub struct Caches {
     /// quantization rounding proportional to `S`; parallel-cylinder tangent membership
     /// accounts for that rounding rather than testing solely against shifted magnitude.
     pub(crate) origin_shift_scale: Cell<f64>,
+    /// Not upstream (tangency-labs/solidcraft#40674): where the origin of the frame a boolean
+    /// has moved its operands to lies in the model (the centre they were moved from;
+    /// `TemporaryBrepTransform::inverse_placement`), zero when they were not moved. What is
+    /// decided inside the boolean by a point's size is decided by its size in the model
+    /// ([`Kernel::size_in_model`]), as the check of the result reads it.
+    pub(crate) origin_shift_back: Cell<[f64; 3]>,
     /// Not upstream (tangency-labs/solidcore#3399): whether a UV trim built now that would
     /// raise its edge's tolerance is fitted again, tighter, before it does
     /// (`topology::edgeuse::p3::refit_raising_trim`). Set only while a boolean's cleanup tests
@@ -1509,6 +1607,7 @@ impl Default for Caches {
             sample_long_trim_raise: false,
             hold_trim_raise: Cell::new(false),
             origin_shift_scale: Cell::new(0.0),
+            origin_shift_back: Cell::new([0.0; 3]),
             refit_raising_trims: Cell::new(false),
             refit_loose_trims: Cell::new(false),
             trims_meet_at_vertex: false,
@@ -1540,6 +1639,7 @@ impl Caches {
             sample_long_trim_raise: self.sample_long_trim_raise,
             hold_trim_raise: Cell::new(self.hold_trim_raise.get()),
             origin_shift_scale: Cell::new(self.origin_shift_scale.get()),
+            origin_shift_back: Cell::new(self.origin_shift_back.get()),
             refit_raising_trims: Cell::new(self.refit_raising_trims.get()),
             refit_loose_trims: Cell::new(self.refit_loose_trims.get()),
             trims_meet_at_vertex: self.trims_meet_at_vertex,
@@ -1957,6 +2057,7 @@ pub struct WorkCounters {
     heal_candidate_checks: Cell<u64>,
     trim_pole_cut_plans: Cell<u64>,
     inner_shell_ray_solves: Cell<u64>,
+    reach_net_sections: Cell<u64>,
     cap_enclosure_collapsed: Cell<u64>,
     cap_enclosure_proved_crossing: Cell<u64>,
     cap_enclosure_undecided: Cell<u64>,
@@ -2851,6 +2952,14 @@ impl WorkCounters {
         self.inner_shell_ray_solves.get()
     }
 
+    /// Edge pieces a local operation's reach proof bounded where a quadric meets a net
+    /// (`offset_executive::reach::quadric_net_piece`): each one a section proof against the
+    /// net, so a test can check how finely such an edge was halved (#34959). Not the fork's.
+    #[must_use]
+    pub fn reach_net_sections(&self) -> u64 {
+        self.reach_net_sections.get()
+    }
+
     /// Crossing curves collapsed to a touch by the proved `#2412` cap enclosure
     /// (`topology::face::cap_enclosure`).
     #[must_use]
@@ -2983,6 +3092,7 @@ impl WorkCounters {
         self.heal_candidate_checks.set(0);
         self.trim_pole_cut_plans.set(0);
         self.inner_shell_ray_solves.set(0);
+        self.reach_net_sections.set(0);
         self.cap_enclosure_collapsed.set(0);
         self.cap_enclosure_proved_crossing.set(0);
         self.cap_enclosure_undecided.set(0);
@@ -3456,6 +3566,12 @@ impl WorkCounters {
             .set(self.inner_shell_ray_solves.get().saturating_add(1));
     }
 
+    /// Counts one edge piece of a local operation's reach proved where a quadric meets a net.
+    pub fn add_reach_net_section(&self) {
+        self.reach_net_sections
+            .set(self.reach_net_sections.get().saturating_add(1));
+    }
+
     /// Counts one evaluation of a mass-property iso-curve integrand.
     pub(crate) fn add_mass_iso_evaluation(&self) {
         self.mass_iso_evaluations
@@ -3592,6 +3708,7 @@ impl WorkCounters {
             heal_candidate_checks,
             trim_pole_cut_plans,
             inner_shell_ray_solves,
+            reach_net_sections,
             cap_enclosure_collapsed,
             cap_enclosure_proved_crossing,
             cap_enclosure_undecided,
@@ -3705,6 +3822,7 @@ impl WorkCounters {
             heal_candidate_checks,
             trim_pole_cut_plans,
             inner_shell_ray_solves,
+            reach_net_sections,
             cap_enclosure_collapsed,
             cap_enclosure_proved_crossing,
             cap_enclosure_undecided,
@@ -5271,6 +5389,15 @@ impl Kernel {
     #[must_use]
     pub(crate) fn origin_shift_scale(&self) -> f64 {
         self.caches.origin_shift_scale.get()
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#40674): the size (largest coordinate) of
+    /// `point` where it lies in the model: `point` itself, or, while a boolean has its
+    /// operands moved to the origin, the point moved back.
+    #[must_use]
+    pub(crate) fn size_in_model(&self, point: crate::geom::vector3d::Vec3) -> f64 {
+        let [x, y, z] = self.caches.origin_shift_back.get();
+        (point + crate::geom::vector3d::Vec3::new(x, y, z)).max_dimension()
     }
 
     /// What the profiler recorded since the last call (feature `profile`;

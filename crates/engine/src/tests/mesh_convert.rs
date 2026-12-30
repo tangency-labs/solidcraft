@@ -1277,6 +1277,23 @@ fn reconstructed(facets: &[[[f64; 3]; 3]], case: &str) -> (usize, usize, usize, 
     (of("plane"), of("cylinder"), faces.values().sum(), volume(&mut s))
 }
 
+/// #28876: a plate with a boss lower than the tolerance was refused ("an edge is used by one face only"): the
+/// plate's top and the boss's end came on one plane. The solid has both, and the volume of the boss, round or square.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn reconstruct_keeps_a_boss_lower_than_the_tolerance() {
+    for (n, height) in [(64, 0.01), (64, 0.025), (64, 0.04), (4, 0.025), (4, 0.04)] {
+        let (low, high) = (ring(4, 14.0, 0.0), ring(4, 14.0, 3.0));
+        let (foot, end) = (ring(n, 4.0, 3.0), ring(n, 4.0, 3.0 + height));
+        let facets = [flat(&low, &[], false), side(&low, &high, false), flat(&high, &foot, true), side(&foot, &end, false), flat(&end, &[], true)];
+        let (planes, cylinders, faces, volume) = reconstructed(&facets.concat(), &format!("boss {n} {height}"));
+        let (made, base) = if n == 4 { ((11, 0, 11), 32.0) } else { ((7, 1, 8), std::f64::consts::PI * 16.0) };
+        assert_eq!((planes, cylinders, faces), made, "boss {n} {height}");
+        let want = 2.0 * 14.0 * 14.0 * 3.0 + base * height;
+        assert!((volume - want).abs() < 1e-3, "boss {n} {height}: {volume}, not {want}");
+    }
+}
+
 /// #39246: the corners of a nut's flats are on a cylinder about its bore, which was made of them: a washer. The same
 /// of a square plate under a round shaft, and of a hexagon socket in a round body.
 ///
@@ -2363,6 +2380,31 @@ fn open_names_the_design_a_lock_file_belongs_to() {
     std::fs::write(&other, b"someone").unwrap();
     let error = Session::default().execute("doc.open", &json!({"path": other.to_string_lossy()})).unwrap_err().to_string();
     assert!(error.contains("can't open .lock files"), "{error}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// #36432: opening or inserting an elevation map (.tif) says that a mesh of the terrain can be
+/// inserted instead, not to export STEP from the program that made it.
+#[test]
+fn a_tiff_points_at_a_mesh_of_the_terrain() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-open-tiff-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["hill.tif", "hill.TIFF"] {
+        let file = dir.join(name);
+        std::fs::write(&file, b"II*\0\x08\0\0\0\0\0").unwrap();
+        for command in ["doc.open", "file.insert_step"] {
+            let error = Session::default().execute(command, &json!({"path": file.to_string_lossy()})).unwrap_err().to_string();
+            assert!(error.contains(name) && error.contains("GeoTIFF") && error.contains("Insert Mesh"), "{command}: {error}");
+            assert!(!error.contains("export STEP"), "{command}: {error}");
+        }
+    }
+    let error = Session::default().execute("doc.open", &json!({"path": dir.join("gone.tif").to_string_lossy()})).unwrap_err().to_string();
+    assert!(error.contains("file not found"), "{error}");
+    // Outside the folders the caller may use, the scope's refusal stands.
+    let refused = solidcraft_io::vfs::scoped(Some(Default::default()), || {
+        Session::default().execute("doc.open", &json!({"path": dir.join("hill.tif").to_string_lossy()})).unwrap_err().to_string()
+    });
+    assert!(refused.contains("outside the folders this agent may use") && !refused.contains("GeoTIFF"), "{refused}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
