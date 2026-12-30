@@ -1173,6 +1173,13 @@ pub(crate) fn joint_window_open(app: &SolveApp) -> bool {
     matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Assembly(Asm::Joint(_))))
 }
 
+/// A loose part can move while a new Joint still needs an origin.
+pub(crate) fn can_drag_part(app: &SolveApp, d: &Dialog) -> bool {
+    app.session.assembling()
+        && crate::drag_scope::moves_parts(app)
+        && matches!(&d.kind, Kind::Assembly(Asm::Joint(f)) if f.editing.is_none() && f.awaits_required_pick(&d.inputs))
+}
+
 /// A right-click in the 3D view while the Joint window is open: a menu to hide or isolate the part
 /// under the pointer, or beside the parts to show everything again (#40808). False when no such
 /// window is open, or when a right-click confirms the dialog's input instead (Preferences).

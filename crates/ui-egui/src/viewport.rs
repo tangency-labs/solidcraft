@@ -16395,13 +16395,14 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     if crate::sketch_text_handles::dragging(app) && !crate::ui_kit::input_blocked() && !ui.input(|i| i.pointer.primary_down()) {
         crate::sketch_text_handles::drag_end(app);
     }
+    let picking_joint = app.applying.is_none() && !hold_box && app.dialog.as_ref().is_some_and(|d| crate::dialogs_assembly::can_drag_part(app, d));
     // Dragging a part moves its free chain (outside sketches), or reaches within its joints
     // when the chain is anchored. Shift, Ctrl/Cmd or Alt held as the drag starts
     // draws a selection box instead, as a drag from empty space does.
     if app.viewport.pen_sketch_stroke.is_none()
         && app.tool.is_none()
         && !ink_drag
-        && app.dialog.is_none()
+        && (app.dialog.is_none() || picking_joint)
         && primary_nav.is_none()
         && mode.is_none()
         && crate::sketch_view::active_sketch(app).is_none()
@@ -16412,6 +16413,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // step (#6642), not a selection box: the key that drags geometry without snapping.
         // Assemble keeps Alt to turn a part.
         if resp.drag_started_by(egui::PointerButton::Primary)
+            && !picking_joint
             && (mods.command || mods.ctrl)
             && !(mods.shift || mods.alt)
             && !crate::dim_view::dragging()
@@ -16427,6 +16429,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // that starts on a part draws no selection box. With Drag set to Nothing no part turns:
         // the drag is a selection box, as from empty space.
         if resp.drag_started_by(egui::PointerButton::Primary)
+            && !picking_joint
             && app.session.assembling()
             && crate::drag_scope::moves_parts(app)
             && let Some(about_face) = crate::occurrence_rotate::keys(mods)
@@ -16451,19 +16454,26 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && rect.contains(a)
             && !crate::shell::covered(app, a)
             && !axes.contains(a)
-            && !crate::joint_drag::refuse(app, &proj, a)
-            && !crate::joint_handles::start_drag(app, &proj, a)
-            && !crate::feature_dims::drag_start(app, &proj, a)
-            && !crate::plane_resize::drag_start(app, &proj, a)
-            && !crate::occurrence_drag::start(app, &proj, a)
-            && !crate::joint_drag::start(app, &proj, a)
-            && !crate::occurrence_drag::refuse(app, &proj, a)
-            // Assemble mode drags parts; a face is not pulled.
-            && !app.session.assembling()
-            // Drag set to Nothing: a drag on a part is a selection box, not a face pull.
-            && !crate::occurrence_drag::left_to_the_box(app, &proj, a)
         {
-            crate::drag_extrude::press(app, &proj, a);
+            if picking_joint {
+                // Keep the press out of box selection even if Escape ends the drag early.
+                if crate::occurrence_drag::start(app, &proj, a) {
+                    app.viewport.refused_press = true;
+                }
+            } else if !crate::joint_drag::refuse(app, &proj, a)
+                && !crate::joint_handles::start_drag(app, &proj, a)
+                && !crate::feature_dims::drag_start(app, &proj, a)
+                && !crate::plane_resize::drag_start(app, &proj, a)
+                && !crate::occurrence_drag::start(app, &proj, a)
+                && !crate::joint_drag::start(app, &proj, a)
+                && !crate::occurrence_drag::refuse(app, &proj, a)
+                // Assemble mode drags parts; a face is not pulled.
+                && !app.session.assembling()
+                // Drag set to Nothing: a drag on a part is a selection box, not a face pull.
+                && !crate::occurrence_drag::left_to_the_box(app, &proj, a)
+            {
+                crate::drag_extrude::press(app, &proj, a);
+            }
         }
         if crate::plane_resize::dragging()
             && resp.dragged_by(egui::PointerButton::Primary)

@@ -258,6 +258,15 @@ pub fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     let Some(local) = app.session.occurrence_placement(&path).ok().and_then(|x| mat_inverse(&x.world)).map(|inv| apply_point(&inv, at)) else {
         return false;
     };
+    // In Joint, move only the grabbed placement (the first member of the group).
+    // A picked point must stay put even in another copy that shares this placement.
+    if let Some(d) = &app.dialog {
+        let Some(id) = path.last() else { return false };
+        let mut picked = d.inputs.iter().flat_map(|i| &i.items).filter_map(crate::dialogs_assembly::body_of);
+        if group.len() != 1 || picked.any(|name| body_path(app, name).contains(id)) {
+            return false;
+        }
+    }
     // In Assemble mode the grabbed face's points snap to the other parts' (`assemble_snap`).
     let snap = Some(Arc::new(crate::assemble_snap::gather(app, &path, &group, &body, face, at)));
     let ghost = Arc::new(moving_bodies(app, &path, &group));

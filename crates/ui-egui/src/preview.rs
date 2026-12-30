@@ -1364,7 +1364,11 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
     }
     crate::dialogs_assembly::update_alignment_order(app);
     app.preview.frame_picks = crate::dialogs_align::frames::preview_picks(app);
-    app.preview.retain_joint_pose = app.dialog.as_ref().is_some_and(|d| d.preview_enabled && crate::dialogs_assembly::alignment_dialog(d));
+    // Clearing an origin lets the user drag again. Show the parts where the drag will pick them up.
+    app.preview.retain_joint_pose = app
+        .dialog
+        .as_ref()
+        .is_some_and(|d| d.preview_enabled && crate::dialogs_assembly::alignment_dialog(d) && !crate::dialogs_assembly::can_drag_part(app, d));
     // A Mirror's operation follows whether a copy meets the body it was made from: Join when one
     // overlaps or touches its body, New Body when none does. It is set once for each pick of
     // bodies and plane, so an operation picked by hand afterwards stays until they change. The
