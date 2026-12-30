@@ -46,6 +46,7 @@ use solidcore::offset::offset_executive::by_shell::{
 use solidcore::offset::offset_executive::closed_thicken::{
     orient_closed_sheet_outward, thicken_closed_symmetric,
 };
+use solidcore::offset::offset_executive::flat_ends::has_flat_ends;
 use solidcore::offset::offset_executive::p1::{
     certified_offset_surface_with_joints, seam_passes_on_net, seamed_implicit_offset_faces,
 };
@@ -200,6 +201,16 @@ impl Body {
         })??;
         let index = |f: &FaceId| order.faces.iter().position(|o| o == f);
         Ok((rest.faces.iter().filter_map(index).collect(), rest.no_lid))
+    }
+
+    /// Whether a curved wall of this body runs smoothly on into a flat triangle, as a tapered
+    /// extrude's can at a corner: only then can [`ShellRules::FlatEnds`] shell it otherwise than
+    /// [`ShellRules::Usual`].
+    ///
+    /// # Errors
+    /// The kernel's error; [`Error::Internal`] for a body a panic left unfinished.
+    pub fn flat_ends(&self) -> Result<bool> {
+        read_body("flat_ends", self, |k, b| has_flat_ends(k, b, &[]))
     }
 }
 
@@ -863,8 +874,9 @@ pub fn shell(body: &Body, order: &Order, open: &[usize], thickness: f64) -> Resu
 /// rules for such a wall ([`ShellRules::TouchingWalls`], solidcore#3776). Where those are refused
 /// too, and a march along a crossing curve turned aside where two branches meet, the shell is made
 /// once more by the usual rules with the marches going on there
-/// ([`crate::session::stepping_over_meetings`], solidcraft#41868). Where that is refused as well,
-/// the first refusal is the answer.
+/// ([`crate::session::stepping_over_meetings`], solidcraft#41868). One refused every way so far is
+/// made last with its flat ends joined ([`ShellRules::FlatEnds`], solidcraft#42395). Where that is
+/// refused as well, the first refusal is the answer.
 ///
 /// # Errors
 /// Those of [`shell`], the result's under `contract`; under [`Contract::Closed`] a closed
@@ -878,7 +890,7 @@ pub fn shell_with(
 ) -> Result<()> {
     let by = |rules| shell_with_walls(body, order, open, thickness, contract, rules).map(|_| ());
     let stands = |r: &Result<()>| matches!(r, Ok(()) | Err(Error::Cancelled));
-    let (first, turned_aside) = crate::session::noting_meetings(|| {
+    let (mut first, turned_aside) = crate::session::noting_meetings(|| {
         let left = shells_leaving_a_closing_hair();
         let mut first = by(ShellRules::Usual);
         let invalid = matches!(
@@ -890,11 +902,11 @@ pub fn shell_with(
         }
         crate::session::settling_by(first, || by(ShellRules::TouchingWalls), stands)
     });
-    if !turned_aside {
-        return first;
+    if turned_aside {
+        let over = || crate::session::stepping_over_meetings(|| by(ShellRules::Usual));
+        first = crate::session::settling_by(first, over, stands);
     }
-    let over = || crate::session::stepping_over_meetings(|| by(ShellRules::Usual));
-    crate::session::settling_by(first, over, stands)
+    crate::session::settling_by(first, || by(ShellRules::FlatEnds), stands)
 }
 
 std::thread_local! {
@@ -924,6 +936,10 @@ pub enum ShellRules {
     /// [`Self::Usual`] refused, and only one that left such a hair
     /// ([`shells_leaving_a_closing_hair`]).
     ClosingHairs,
+    /// With each flat triangle and the curved wall it runs smoothly on from as one face of the
+    /// hollow ([`Kernel::with_flat_ends_joined`], solidcraft#42395). The hollow has fewer faces
+    /// then than the usual rules give it, so it is for a shell refused every other way.
+    FlatEnds,
 }
 
 /// [`shell_with`] by one set of `rules`, with each place where a feature it left solid leaves the
@@ -931,7 +947,8 @@ pub enum ShellRules {
 ///
 /// # Errors
 /// Those of [`shell_with`]; [`Error::Unsupported`] by [`ShellRules::TouchingWalls`] for a body
-/// they shell as the usual rules do ([`Body::curved_wall_at_four_face_corner`]).
+/// they shell as the usual rules do ([`Body::curved_wall_at_four_face_corner`]), and by
+/// [`ShellRules::FlatEnds`] for one with nothing to join ([`Body::flat_ends`]).
 pub fn shell_with_walls(
     body: &Body,
     order: &Order,
@@ -956,6 +973,12 @@ pub fn shell_with_walls(
             Ok(f) => f,
             Err(e) => return Ok(Err(e)),
         };
+        let flat = rules == ShellRules::FlatEnds;
+        if flat && !(thickness < 0.0 && has_flat_ends(k, b, &open)?) {
+            return Ok(Err(Error::Unsupported(
+                "the rules for a flat end of a curved wall, on a shell with none",
+            )));
+        }
         // (the input's proof taken where the body holds one that stands)
         let expect = Expect::under(k, b, proof, contract)?;
         // a closed manifold body that is no solid (facing in, or invalid) has no inside the
@@ -997,6 +1020,8 @@ pub fn shell_with_walls(
         k.narrow_gaps.close(crate::session::gap_closing());
         let made = if touching {
             k.with_touching_wall_rules(|k| shell_brep_full_with_walls(k, b, thickness, &open))
+        } else if flat {
+            k.with_flat_ends_joined(|k| shell_brep_full_with_walls(k, b, thickness, &open))
         } else {
             let (made, hair_left) = k.with_closing_hairs(rules == ShellRules::ClosingHairs, |k| {
                 shell_brep_full_with_walls(k, b, thickness, &open)
@@ -2097,7 +2122,8 @@ pub fn thicken_lifting_exactly(body: &Body, thickness: f64, symmetric: bool) -> 
 /// # Errors
 /// Those of [`thicken`] and [`thicken_by_joints`]; [`Error::Unsupported`] by
 /// [`ShellRules::TouchingWalls`] for a sheet they thicken as the usual rules do
-/// ([`Body::faces_touch_at_edge_end`]), and by [`ShellRules::ClosingHairs`], which are a shell's.
+/// ([`Body::faces_touch_at_edge_end`]), and by [`ShellRules::ClosingHairs`] and
+/// [`ShellRules::FlatEnds`], which are a shell's.
 pub fn thicken_with(
     body: &Body,
     thickness: f64,
@@ -2135,6 +2161,9 @@ fn thicken_sheet(
         ))),
         ShellRules::ClosingHairs => Ok(Err(Error::Unsupported(
             "the rules for closing hairs, on a sheet: they are a shell's",
+        ))),
+        ShellRules::FlatEnds => Ok(Err(Error::Unsupported(
+            "the rules for a flat end of a curved wall, on a sheet: they are a shell's",
         ))),
     })?;
     if in_halves.get() {

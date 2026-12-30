@@ -1563,6 +1563,11 @@ pub struct Caches {
     /// ([`Kernel::with_touching_wall_rules`]); every shell that builds without them keeps its
     /// result. A [`Cell`] as [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
     pub(crate) touching_wall_rules: Cell<bool>,
+    /// Not upstream (tangency-labs/solidcraft#42395): whether a shell makes its hollow with each
+    /// flat triangle and the curved wall it runs smoothly on from as one face
+    /// ([`Kernel::with_flat_ends_joined`]). A [`Cell`] as [`Self::refit_raising_trims`].
+    /// Crate-private: not a kernel option.
+    pub(crate) flat_ends_joined: Cell<bool>,
     /// Not upstream (tangency-labs/solidcraft#38310): whether a round is run on past an end
     /// where a curved side comes back, and whether one was ([`Kernel::with_rim_reach`]).
     /// [`Cell`]s as [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
@@ -1618,6 +1623,7 @@ impl Default for Caches {
             loose_vertex_reach: Cell::new(false),
             leaning_walls_apart: Cell::new(false),
             touching_wall_rules: Cell::new(false),
+            flat_ends_joined: Cell::new(false),
             no_rim_reach: Cell::new(false),
             took_rim_reach: Cell::new(false),
             loft_walls_remade: Cell::new(false),
@@ -1652,6 +1658,7 @@ impl Caches {
             loose_vertex_reach: Cell::new(self.loose_vertex_reach.get()),
             leaning_walls_apart: Cell::new(self.leaning_walls_apart.get()),
             touching_wall_rules: Cell::new(self.touching_wall_rules.get()),
+            flat_ends_joined: Cell::new(self.flat_ends_joined.get()),
             no_rim_reach: Cell::new(self.no_rim_reach.get()),
             trace_ends: self.trace_ends.clone(),
             side_pieces: self.side_pieces.clone(),
@@ -5153,6 +5160,23 @@ impl Kernel {
         let r = f(self);
         self.caches.touching_wall_rules.set(held);
         r
+    }
+
+    /// Runs `f` with shells making their hollow with each flat triangle and the curved wall it
+    /// runs smoothly on from as one face ([`Caches::flat_ends_joined`]), then restores the previous
+    /// mode, whether `f` returns a result or an error. The hollow has fewer faces then than one made
+    /// without it, so it is for a shell refused every other way.
+    pub fn with_flat_ends_joined<T>(&mut self, f: impl FnOnce(&mut Kernel) -> T) -> T {
+        let held = self.caches.flat_ends_joined.replace(true);
+        let r = f(self);
+        self.caches.flat_ends_joined.set(held);
+        r
+    }
+
+    /// Whether a shell joins its flat ends ([`Kernel::with_flat_ends_joined`]).
+    #[must_use]
+    pub fn joins_flat_ends(&self) -> bool {
+        self.caches.flat_ends_joined.get()
     }
 
     /// Whether an offset takes the rules of [`Kernel::with_touching_wall_rules`].

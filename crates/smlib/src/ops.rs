@@ -1037,7 +1037,9 @@ impl Brep {
     /// [`Brep::shell_faces`], with each place where a feature the shell left solid leaves the
     /// wall thicker than asked (its faces cannot be offset by the wall): none for most shells. The
     /// offset is made by `rules`; [`crate::ShellRules::TouchingWalls`] is for a shell the usual
-    /// rules refused on a body with [`Brep::curved_wall_at_four_face_corner`].
+    /// rules refused on a body with [`Brep::curved_wall_at_four_face_corner`], and
+    /// [`crate::ShellRules::FlatEnds`] for one refused by those too on a body with
+    /// [`Brep::flat_ends`].
     pub fn shell_faces_with_walls(&self, open: &[usize], thickness: f64, rules: crate::ShellRules) -> Result<(Brep, Vec<crate::ThickWall>)> {
         let mut walls = Vec::new();
         let r = core::offset::shell_faces(self.core(), open, thickness, rules).map(|(made, thick)| {
@@ -1059,6 +1061,13 @@ impl Brep {
     /// inward wall of `wall` can hold no lid over those parts, whatever way the shell is made.
     pub fn rest_of_flat_ends(&self, open: &[usize], wall: f64) -> Result<(Vec<usize>, bool)> {
         core::offset::rest_of_flat_ends(self.core(), open, wall)
+    }
+
+    /// Whether a curved wall of this body runs smoothly on into a flat triangle, as a tapered
+    /// extrude's can at a corner: only then can [`crate::ShellRules::FlatEnds`] shell it otherwise
+    /// than the usual rules.
+    pub fn flat_ends(&self) -> Result<bool> {
+        core::offset::flat_ends(self.core())
     }
 
     /// The solid with the faces nearest to `faces` (each within `tolerance`) moved `distance`

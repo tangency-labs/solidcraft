@@ -22698,8 +22698,11 @@ fn a_tapered_spline_extrusion_shells_closed_to_its_offset_family() {
 /// The twelve upper and four lower vertices give the extrusion 14 faces and 28 edges.
 /// Opening the top leaves the outside walls and a rim, and adds a four-sided cavity
 /// with a floor. At 2 mm the cavity adds five faces, twelve edges, and eight vertices.
-/// At both wall thicknesses the distance from the bottom at z = 0 to the cavity floor
+/// At every wall thickness the distance from the bottom at z = 0 to the cavity floor
 /// is the requested wall.
+/// At 0.5 and 1.2 mm the rim's two short edges beside the spline wall stay, and each keeps its
+/// triangle in the cavity: a face, three edges and two vertices more, so seven faces, eighteen
+/// edges and twelve vertices.
 #[test]
 fn a_tapered_extrusion_with_one_spline_wall_shells_open() {
     use crate::fit_projection::fit_beziers;
@@ -22728,7 +22731,11 @@ fn a_tapered_extrusion_with_one_spline_wall_shells_open() {
         line([20.0, 0.0, 0.0], [0.0; 3]),
         line([0.0; 3], [0.0, 20.0, 0.0]),
     ];
-    for wall in [2.0, 0.5] {
+    for (wall, shelled) in [
+        (2.0, [19, 40, 24]),
+        (0.5, [21, 46, 28]),
+        (1.2, [21, 46, 28]),
+    ] {
         let body = extrude(
             &profile,
             [0.0, 0.0, 1.0],
@@ -22743,9 +22750,7 @@ fn a_tapered_extrusion_with_one_spline_wall_shells_open() {
         let order = body.own_order();
         let top = face(&body, &order, |bounds| (bounds.min.z - 30.0).abs() < 1e-6);
         shell(&body, &order, &[top], -wall).unwrap_or_else(|e| panic!("{label}: {e:?}"));
-        if wall == 2.0 {
-            assert_eq!(body.counts().unwrap(), [19, 40, 24], "{label}");
-        }
+        assert_eq!(body.counts().unwrap(), shelled, "{label}");
         let (record, result_order) = body.to_record().unwrap();
         assert_eq!(record.shells.len(), 1, "{label}");
         assert_offset_plane(

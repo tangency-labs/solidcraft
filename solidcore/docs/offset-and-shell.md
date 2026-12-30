@@ -1817,6 +1817,22 @@ on there. Where that is refused too, the first refusal is the answer. The thinne
 SolidCraft tries for its message are not made again so, and its fast run leaves this try to the
 certified run.
 
+**A flat end of a curved wall** (`Kernel::with_flat_ends_joined`, `offset_executive/flat_ends.rs`,
+solidcraft#42395). A tapered extrude can run a curved wall on along its end tangents to the next
+wall: a flat triangle with its tip at the profile's corner, tangent to the curved wall. A shell
+whose wall is thicker than the triangle is wide leaves nothing of the triangle's inset, the insets
+of the triangle and of the curved wall run on into each other there, and the corners that are left
+lie a few tolerances apart, so the merge can lose the cavity with them. Both walls are one surface,
+the curved wall's ruled net run on straight, C1 where the wall ended. On the private copy the
+cavity is made from, the two become one face on that surface, with one rim curve and the wall's
+attributes, only where the edge between them is the net's end, the triangle's far corner lies on
+an end tangent within the body's tolerance, the two end tangents and the triangle share a plane
+within it, and the joined face passes `check_face`. The body itself keeps both faces. A cavity made
+so has fewer faces than one made without it, so it is for a shell refused every other way:
+`shell_with` makes it last (`ShellRules::FlatEnds`), after the marches going on where branches meet,
+and so does SolidCraft, also for two faces measured apart at a corner, in a certified run alone and
+not for the thinner walls it tries for its message. A shell that builds without it keeps its result.
+
 On a closed spline extrusion, a blind bore parallel to the rulings can break through the wall
 at its seam. The edge above the bore floor belongs to the spline and the bore; both uses of
 the edge below the floor belong to the spline alone. When the inward parallel of the old ruling
