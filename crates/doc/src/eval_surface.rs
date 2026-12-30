@@ -5958,7 +5958,7 @@ mod tests {
         let mirrored = [[-1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [4.0, 0.0, 0.0, 1.0]];
         for m in [turned, mirrored, crate::mat_mul(&turned, &mirrored)] {
             let placed = ModelBody::new("Sheet".into(), kernel::transform_matrix(&sheet.body, m).unwrap(), 7);
-            let framed = super::super::in_frame(&sheet, &m, &placed);
+            let framed = super::super::in_frame(&sheet, &m, &super::super::PlacedGeometry::of(&placed));
             let moved = super::super::moved_in_place(&sheet, placed.body.clone(), &m);
             for there in [&framed, &moved] {
                 for edge in 0..5 {

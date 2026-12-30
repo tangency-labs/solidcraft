@@ -1573,7 +1573,7 @@ mod tests {
         for delta in [Vec3::X, Vec3::Y] {
             let matrix = crate::rigid(delta, Vec3::ZERO, Vec3::Z, 0.);
             let mut copy = PlacedMesh::new(&source, &matrix).unwrap();
-            let old = copy.mesh();
+            let old = copy.mesh().unwrap();
             copy.consider_reference(prior.clone(), old.clone());
             assert!(copy.has_ready_copy());
             let mut body = ModelBody::new("placed".into(), kernel::place_matrix(&source.body, matrix).unwrap(), 1);

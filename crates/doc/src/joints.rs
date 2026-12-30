@@ -5281,7 +5281,8 @@ impl DeadPoint<'_> {
             let to = self.t + whole * part;
             for share in [1.0, -1.0, 0.5, -0.5, 2.0, -2.0] {
                 let mut x = self.boxed(self.at.iter().zip(&slack).map(|(v, s)| v + share * part * s));
-                if !least_squares_by(&mut |y, jac| gaps(y, to, jac), &mut x, self.free, self.tol, self.sloped) || apart(self.at, self.t, &x, to) > 2.0
+                if !least_squares_by(&mut |y, jac| gaps(y, to, jac), &mut x, self.free, self.tol, self.sloped, None)
+                    || apart(self.at, self.t, &x, to) > 2.0
                 {
                     continue;
                 }
