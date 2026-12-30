@@ -3539,6 +3539,12 @@ impl SolveApp {
                 if v.get("continuous").and_then(Value::as_bool) != Some(true) {
                     self.session.echo(tr!(language, "ui.command_done", command = label));
                 }
+                // A reload is its own undo step, whether it ran here or on the file worker.
+                if id == "pointcloud.reload"
+                    && let Some(panel) = self.tree.cloud_panel.as_mut()
+                {
+                    panel.start = undo_merge::GestureStart::of(&self.session.undo);
+                }
                 if id == "sketch.move" {
                     released_status(self, language, v);
                 }

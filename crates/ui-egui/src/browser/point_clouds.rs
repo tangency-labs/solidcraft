@@ -279,6 +279,9 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
         app.tree.cloud_panel = None;
         return;
     };
+    // A filter gone from under it (a reload, an agent's edit, an undo) ends the play, unwritten,
+    // or its range would land on the filter that took its place.
+    m.play.take_if(|p| c.filters.get(p.filter).is_none_or(|f| f.property != p.property));
     if let Some(mut settings) = m.revision.take() {
         let (pivot, at) = crate::shell::floating_editor_anchor(app, ctx);
         let (closed, action) = ui_kit::Window::new(egui::Id::unique("sc_cloud_reload"), "import", tr!("cmd.pointcloud_reload"))
@@ -293,10 +296,12 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
         match action {
             ui_kit::Action::Ok => {
                 if let Some(params) = settings.params() {
+                    // On the web the command can update the card's undo mark before it returns.
+                    app.tree.cloud_panel = Some(m);
                     crate::network_prompt::reload_cloud(app, c.id, &c.source, params);
-                } else {
-                    m.revision = Some(settings);
+                    return;
                 }
+                m.revision = Some(settings);
             }
             ui_kit::Action::None if !closed => m.revision = Some(settings),
             _ => {}
@@ -312,9 +317,6 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
     let now = ctx.input(|i| i.time);
     // A playing filter moves on; at the end of its span it stops, and is written once.
     let mut stop_play = false;
-    // A filter gone from under it (a reload, an agent's edit, an undo) ends the play, unwritten,
-    // or its range would land on the filter that took its place.
-    m.play.take_if(|p| c.filters.get(p.filter).is_none_or(|f| f.property != p.property));
     if let Some(p) = m.play.as_mut()
         && let Some(span) = c.filters.get(p.filter).and_then(|f| c.span(&f.property))
     {
@@ -618,9 +620,6 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
             edit = Some(e);
         }
     }
-    if reload {
-        crate::network_prompt::reload_cloud(app, c.id, &c.source, Default::default());
-    }
     if let Some(p) = edit {
         m.start.follow_undo(&app.session.undo);
         if app.run("pointcloud.edit", p).is_ok() {
@@ -629,6 +628,9 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
         }
     }
     app.tree.cloud_panel = if closed || action == ui_kit::Action::Cancel { None } else { Some(m) };
+    if reload {
+        crate::network_prompt::reload_cloud(app, c.id, &c.source, Default::default());
+    }
 }
 
 #[cfg(test)]
@@ -734,6 +736,41 @@ mod tests {
         path
     }
 
+    /// On the web both reload buttons run the command synchronously, including after network consent.
+    #[test]
+    fn a_synchronous_reload_is_separate_from_the_next_card_edit() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-browser-cloud-reload-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scan.xyz");
+        for revised in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            std::fs::write(&path, "0 0 0\n1 0 0\n").unwrap();
+            let id = super::ObjectId::from_json(&h.app.run("pointcloud.insert", json!({"path": path, "units": "mm"})).unwrap()["cloud"]).unwrap();
+            h.app.run("pointcloud.edit", json!({"cloud": id, "filters": [{"property": "x", "range": [0.0, 1.0]}]})).unwrap();
+            h.app.tree.cloud_panel = Some(super::CloudPanel::new(&h.app, id));
+            let start = h.app.tree.cloud_panel.as_ref().unwrap().start.clone();
+            assert!(h.app.run("pointcloud.reload", json!({"cloud": id, "max_points": 0})).is_err());
+            assert_eq!(h.app.tree.cloud_panel.as_ref().unwrap().start, start);
+
+            std::fs::write(&path, "0 0 0\n1 0 0\n2 0 0\n").unwrap();
+            let params = if revised { json!({"cloud": id, "max_points": 3, "units": "mm", "up": "z"}) } else { json!({"cloud": id}) };
+            h.app.run("pointcloud.reload", params).unwrap();
+            let card = h.app.tree.cloud_panel.as_mut().unwrap();
+            assert!(card.start.is_at(&h.app.session.undo));
+            // Finish a play on the next frame so the card writes and folds a real edit.
+            card.play = Some(super::Play::new(0, "x".into(), super::Part::High, [0.0, 1.0], [0.0, 2.0], -super::PLAY_SECONDS));
+            h.frames(2);
+            assert_eq!(h.app.session.doc.point_clouds[0].filters[0].range(), Some([0.0, 2.0]));
+            h.app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(h.app.session.doc.point_clouds[0].len(), 3);
+            assert_eq!(h.app.session.doc.point_clouds[0].filters[0].range(), Some([0.0, 1.0]));
+            h.app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(h.app.session.doc.point_clouds[0].len(), 2);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Filters are told by place: one gone from under a play moves the next into its place, which
     /// must not take the play's range, on screen or written when the play ends.
     #[test]
@@ -745,18 +782,24 @@ mod tests {
         let path = layered_segments(&dir);
         let id = super::ObjectId::from_json(&h.app.run("pointcloud.insert", json!({"path": path.to_string_lossy()})).unwrap()["cloud"]).unwrap();
         let layer = json!({"property": "layer", "range": [0.0, 2.0]});
-        h.app.run("pointcloud.edit", json!({"cloud": id, "filters": [{"property": "t", "range": [2.0, 5.0]}, layer]})).unwrap();
-        let mut card = super::CloudPanel::new(&h.app, id);
-        card.play = Some(super::Play::new(0, "t".into(), super::Part::High, [2.0, 5.0], [0.0, 10.0], 0.0));
-        h.app.tree.cloud_panel = Some(card);
-        h.frames(2);
-        assert!(h.app.tree.cloud_panel.as_ref().unwrap().play.is_some(), "it plays while its filter is there");
+        for revising in [false, true] {
+            h.app.run("pointcloud.edit", json!({"cloud": id, "filters": [{"property": "t", "range": [2.0, 5.0]}, layer]})).unwrap();
+            let mut card = super::CloudPanel::new(&h.app, id);
+            card.play = Some(super::Play::new(0, "t".into(), super::Part::High, [2.0, 5.0], [0.0, 10.0], 0.0));
+            if revising {
+                card.revision = Some(super::CloudOptions::saved(&h.app.session.doc.point_clouds[0]));
+            }
+            h.app.tree.cloud_panel = Some(card);
+            h.frames(2);
+            assert!(h.app.tree.cloud_panel.as_ref().unwrap().play.is_some(), "it plays while its filter is there");
 
-        h.app.run("pointcloud.edit", json!({"cloud": id, "filters": [layer]})).unwrap();
-        h.frames(2);
-        let card = h.app.tree.cloud_panel.as_ref().unwrap();
-        assert!(card.play.is_none() && card.playing(id, 0).is_none(), "the layer filter took its place");
-        assert_eq!(h.app.session.doc.point_clouds[0].filters[0].range(), Some([0.0, 2.0]));
+            h.app.run("pointcloud.edit", json!({"cloud": id, "filters": [layer]})).unwrap();
+            h.frames(2);
+            let card = h.app.tree.cloud_panel.as_ref().unwrap();
+            assert_eq!(card.revision.is_some(), revising);
+            assert!(card.play.is_none() && card.playing(id, 0).is_none(), "the layer filter took its place");
+            assert_eq!(h.app.session.doc.point_clouds[0].filters[0].range(), Some([0.0, 2.0]));
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

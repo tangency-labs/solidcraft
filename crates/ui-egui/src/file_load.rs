@@ -3261,12 +3261,6 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                     let r = Ok(made.result);
                     app.finish_command(id, &r);
                     crate::open_meshing::resume_if_cold(app, true);
-                    // The reload is its own undo step: the open card folds only what comes after it.
-                    if request.kind == Kind::ReloadCloud
-                        && let Some(panel) = app.tree.cloud_panel.as_mut()
-                    {
-                        panel.start = crate::undo_merge::GestureStart::of(&app.session.undo);
-                    }
                     if request.kind == Kind::ChangeConfiguration {
                         if let Ok(result) = &r {
                             crate::linked_source::report_configuration_changed(app, result);
