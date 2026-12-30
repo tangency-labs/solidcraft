@@ -1969,6 +1969,36 @@ fn a_reduced_foot_round_saved_by_0_69_0_keeps_its_size_though_a_new_one_is_reduc
     stays_as_saved_until_its_size_changes("boss-foot-round-reduce-0.69.0.sc", "Foot round", 0.999, saved, now);
 }
 
+/// A new round on the part of `boss-foot-round-reduce-0.69.0.sc` is made as asked, whatever became of the saved
+/// one of 0.999: 1.5 once the saved size is taken out of the design, and 1.6 where the radius parameter is
+/// changed. Neither is reduced.
+#[test]
+fn a_new_round_at_the_foot_of_a_saved_reduced_one_is_whole() {
+    // Where the rebuild differs, two features after the round keep the saved body: the design is taken up to it.
+    let up_to_the_round = |file: &str| {
+        let (s, _) = opened_as_saved(file);
+        let mut doc = (*s.doc).clone();
+        let round = doc.features.iter().position(|f| f.name == "Foot round").expect("the foot round");
+        doc.features.truncate(round + 1);
+        doc.marker = None;
+        doc
+    };
+    let mut doc = up_to_the_round("boss-foot-round-reduce-0.69.0.sc");
+    for f in &mut doc.features {
+        if let solidcraft_doc::FeatureKind::Fillet { saved_radii, .. } = &mut f.kind {
+            saved_radii.clear();
+        }
+    }
+    let mut fresh = Session::new(doc);
+    has_volume(&mut fresh, 131214.783408, "a new round of 1.5");
+    assert_eq!((radii(&fresh, "Foot round"), warning(&fresh, "Foot round").as_str()), (None, ""), "nothing reduced");
+
+    let mut edited = Session::new(up_to_the_round("boss-foot-round-reduce-radius-parameter-0.69.0.sc"));
+    run(&mut edited, "parameters.change", json!({"name": "rr", "expression": "1.6"}));
+    has_volume(&mut edited, 131218.901882, "1.6 asked for");
+    assert!(!warning(&edited, "Foot round").contains("the radius is reduced to"), "{}", warning(&edited, "Foot round"));
+}
+
 /// `narrow-strip-round-reduce-0.70.0.sc`, saved by SolidCraft 0.70.0 (`solidcraft-cli run --save`): a
 /// strip 32 x 7 x 5, a long top edge asked for 40 with fit reduce (#38866). 0.70.0 took the largest
 /// radius that builds, 20.36, which cuts across the strip and leaves 0.0002 mm³ of it. A new one is
