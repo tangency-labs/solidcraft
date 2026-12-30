@@ -685,6 +685,9 @@ local segment. Preview does not change the design; OK creates one editable timel
 The plane follows later path edits. Curved paths use their sampled polyline; absolute distance,
 reference-object placement and multi-curve chains are not yet available in this dialog.
 
+**Point Along Path** puts a construction point on the path the same way. In both, you can also drag
+the dot on the path: the position follows in steps of 0.01.
+
 ## Splitting a body with another body
 
 **Split Body** (Model › Modify, or Surface › Edit) can cut a body with a surface body of any shape,
