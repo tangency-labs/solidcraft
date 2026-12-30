@@ -873,8 +873,10 @@ The answer is one line:
 - **Usable, 8 notes**: nothing is wrong, but there are things worth knowing.
 - **2 errors**: the body has faults that operations can fail on.
 - **Not fully checked**: no error was found, but something could not be checked, and the line or
-  the list says what and why. Mesh bodies are not checked, and a check you cancel is never called
-  sound.
+  the list says what and why. On a mesh body, **Check Body** looks only for open edges (used by
+  one triangle) and crowded edges (shared by more than two triangles). Even if it finds neither,
+  the check is incomplete because the other checks do not run. Cancelling discards any unfinished
+  mesh edge count. A cancelled check never reports the body as sound.
 
 The list below it has the errors first, then open edges, edges shared by more than two faces, tiny
 edges and faces, and edges that lie off their faces. **Tiny is below** sets what counts as tiny:
