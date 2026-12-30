@@ -1104,6 +1104,55 @@ fn a_model_frame_whose_face_is_lost_is_kept_and_marked_lost_and_a_deleted_datum_
     assert_eq!(s.doc.annotations.planes.len(), 1);
 }
 
+/// #44672: renaming a body takes its datums, frames, dimensions and annotation planes with it, a
+/// saved flatness check still counts for its frame, and a later body given the old name takes none
+/// of them. Undo and Redo take the names back and forth.
+#[test]
+fn renaming_a_body_keeps_its_annotations_and_a_new_body_of_the_old_name_takes_none() {
+    let mut s = model_fixture();
+    let front = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}, "name": "Front"}))["plane"].as_u64().unwrap();
+    run(&mut s, "annotation.plane.add", json!({"on": {"face": [20, 20, 30]}, "name": "Top"}));
+    run(&mut s, "annotation.datum.add", json!({"plane": front, "controls": {"face": [20, 20, 0]}, "at": [20, -10], "letters": "A"}));
+    let frame = tolerance_on(&mut s, front, json!({"face": [20, 20, 30]}), "flatness", 0.05, &[]);
+    let points = grid(3, |x, y| [5.0 + 70.0 * x, 5.0 + 30.0 * y, 30.0]);
+    assert_width(&run(&mut s, "annotation.zone.save_check", json!({"frame": frame, "points": points})), "fits", 0.0);
+    run(
+        &mut s,
+        "sketch.dimension",
+        json!({"sketch": front, "entities": [{"vertex": [0, 0, 0], "body": "Box"}, {"vertex": [0, 0, 30], "body": "Box"}], "type": "vertical", "text_at": [-20, 15]}),
+    );
+    let on = |s: &mut Session, body: &str, when: &str| {
+        let list = read_only(s, "annotation.list", json!({}));
+        let items = list["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3, "{when}: {list}");
+        for item in items {
+            assert_eq!(item["status"], "ok", "{when}: {list}");
+            if item["kind"] != "dimension" {
+                assert_eq!(item["references"][0]["body"], body, "{when}: {list}");
+            }
+        }
+        let planes = read_only(s, "annotation.plane.list", json!({}));
+        assert!(planes["planes"].as_array().unwrap().iter().all(|p| p["status"] == "ok"), "{when}: {planes}");
+        let inspected = read_only(s, "annotation.frame.inspect", json!({"frame": frame}));
+        assert_eq!(inspected["inspection"]["checks"], json!(["matches_requirement"]), "{when}: {inspected}");
+        assert_eq!(inspected["record"]["checks"][0]["face"]["body"], body, "{when}: {inspected}");
+        let links = &s.doc.annotations.plane(front).unwrap().sketch.links;
+        assert!(links.iter().all(|l| matches!(&l.source, solidcraft_sketch::LinkSource::Vertex { body: b, .. } if b == body)), "{when}: {links:?}");
+        let checked = read_only(s, "annotation.check", json!({}));
+        assert!(!checked.to_string().contains("lost"), "{when}: {checked}");
+    };
+    on(&mut s, "Box", "as made");
+    run(&mut s, "body.rename", json!({"body": "Box", "name": "Base"}));
+    on(&mut s, "Base", "renamed");
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 30, "corner": [0, 300, 0], "operation": "new", "body_name": "Box"}));
+    on(&mut s, "Base", "another body has the old name");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    on(&mut s, "Box", "rename undone");
+    run(&mut s, "edit.redo", json!({}));
+    on(&mut s, "Base", "rename redone");
+}
+
 const AUDIT: &str = "annotation.check.audit";
 
 /// A shop checklist, independent of the installed checker. Two identical Ø12 ±0.05

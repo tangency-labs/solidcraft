@@ -287,6 +287,38 @@ fn annotations_past_the_limit_of_a_design_stay_and_the_part_is_pasted() {
     assert_eq!((s.doc.annotations.planes.len(), s.doc.notes.len()), (1000, 1000));
 }
 
+/// #44672: Break Link brings in a linked part's datum, frame and the plane on its top on the part's body, also when the
+/// body was renamed in this design first.
+#[test]
+fn break_link_keeps_the_annotations_of_a_part_whose_body_was_renamed_here() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-annotation-rename-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("bracket.sc");
+    let mut part = Session::default();
+    let (inner, _) = plate(&mut part, "Bracket", "Plate", 0);
+    let front = plane(&mut part, inner, "Front", json!({"view": "front"}));
+    plane(&mut part, inner, "Top", json!({"face": [30, 20, 8]}));
+    datum(&mut part, front, "A", json!({"face": [30, 20, 0]}));
+    frame(&mut part, front, "flatness", [30, 20, 8], &[]);
+    run(&mut part, "file.save", json!({"path": path}));
+    for renamed in [None, Some("Base")] {
+        let mut s = Session::default();
+        let linked = run(&mut s, "component.insert_design", json!({"path": path, "name": "Linked"}))["component"].as_u64().unwrap();
+        if let Some(name) = renamed {
+            run(&mut s, "body.rename", json!({"body": "Plate", "name": name}));
+        }
+        let reply = run(&mut s, "component.break_link", json!({"component": linked}));
+        assert_eq!(reply["history"], true, "{renamed:?}: {reply}");
+        all_found(&mut s, 2);
+        let listed = run(&mut s, "annotation.plane.list", json!({}));
+        assert!(listed["planes"].as_array().unwrap().iter().all(|p| p["status"] == "ok"), "{renamed:?}: {listed}");
+        let body = renamed.unwrap_or("Plate");
+        let on: Vec<String> = s.doc.annotations.planes.iter().flat_map(|p| picks(p).into_iter().map(|(b, _)| b)).collect();
+        assert_eq!(on, [body, body], "{renamed:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Break Link into a design with no room for the note of a part inside the linked one: the history comes in, the note
 /// stays, and the reply says so.
 #[test]
