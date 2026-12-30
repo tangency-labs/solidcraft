@@ -5363,6 +5363,76 @@ mod tests {
         }
     }
 
+    /// tangency-labs/solidcraft#42206: a block 12 high whose upright edge at `e` lies in an inside
+    /// corner of 138.53° between a wall 20.224 long, from `w`, and a side 1.5 long, to `c`, where
+    /// the next side, to the origin, turns from it by 5° towards the material. A chamfer wider
+    /// than the side is the flat through its points along the wall and along the side carried on
+    /// past `c`, run on until it meets the next side, which bends into the material. It adds the
+    /// quadrilateral of `e`, its point on the wall, the flat's point on the next side and `c`, over
+    /// the height: 16.0639 at 2 (0.74.0, rolled over the crease as a round is, added 12.1153) and
+    /// 25.5159 at 2.5. The kernel builds it so, and SolidCraft's chamfer is the kernel's. The same
+    /// by two distances and by a distance and an angle from the wall, which `flip` makes the first
+    /// face.
+    #[test]
+    fn an_inside_corner_chamfer_wider_than_a_short_side_runs_on_to_the_next_side() {
+        let (w, e, c) =
+            ((-21.954130908190976, 5.139016158339634), (-1.9541309081909755, 2.1390161583396337), (-0.9899494936611664, 0.9899494936611666));
+        let outline = [(0.0, 0.0), (20.0, 0.0), (20.0, 30.0), (w.0, 30.0), w, e, c];
+        let segs = (0..outline.len())
+            .map(|i| {
+                let (a, b) = (outline[i], outline[(i + 1) % outline.len()]);
+                Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) }
+            })
+            .collect();
+        let body = crate::build::extrude(&Plane::XY, &[Region2 { outer: Loop2 { segs }, holes: vec![] }], 0.0, 12.0).unwrap().pop().unwrap();
+        let before = crate::measure(&body).unwrap().volume;
+        let pick = Vec3::new(e.0, e.1, 6.0);
+        let unit = |to: (f64, f64)| {
+            let (x, y) = (to.0 - e.0, to.1 - e.1);
+            let l = (x * x + y * y).sqrt();
+            (x / l, y / l)
+        };
+        let (wall, side) = (unit(w), unit(c));
+        // `a` along the wall and `b` along the side carried on: the flat p + t (q - p) meets the
+        // next side, the line from `c` to the origin (the points `c` times 1 - u), at `t`
+        let added = |a: f64, b: f64| {
+            let p = (e.0 + wall.0 * a, e.1 + wall.1 * a);
+            let q = (e.0 + side.0 * b, e.1 + side.1 * b);
+            let (dx, dy) = (q.0 - p.0, q.1 - p.1);
+            let den = dx * -c.1 + dy * c.0;
+            let t = ((c.0 - p.0) * -c.1 + (c.1 - p.1) * c.0) / den;
+            let m = (p.0 + dx * t, p.1 + dy * t);
+            let quad = [e, p, m, c];
+            let twice: f64 = (0..4)
+                .map(|i| {
+                    let (u, v) = (quad[i], quad[(i + 1) % 4]);
+                    u.0 * v.1 - v.0 * u.1
+                })
+                .sum();
+            6.0 * twice.abs()
+        };
+        assert!((added(2.0, 2.0) - 16.063_905_45).abs() < 1e-6, "{}", added(2.0, 2.0));
+        assert!((added(2.5, 2.5) - 25.515_880_92).abs() < 1e-6, "{}", added(2.5, 2.5));
+        for d in [2.0, 2.5] {
+            let plain = chamfer(&body, &[pick], d).unwrap_or_else(|err| panic!("{d}: SMLib: {err}"));
+            let out = chamfer_carrying_face(&body, &[pick], d).unwrap_or_else(|err| panic!("{d}: {err}"));
+            assert_eq!(crate::encode_native_body(&out).unwrap(), crate::encode_native_body(&plain).unwrap(), "{d}");
+            let got = crate::measure(&out).unwrap().volume - before;
+            assert!((got - added(d, d)).abs() < 1e-6, "{d}: {got} against {}", added(d, d));
+        }
+        // with `flip` the first face is the wall: its normal is square to the wall's direction
+        let first = first_face_normal(&body, pick, true).expect("the first face");
+        assert!((first.x * wall.0 + first.y * wall.1).abs() < 1e-9 && first.z.abs() < 1e-9, "{first:?}");
+        let twenty = 20_f64.to_radians();
+        let corner = (wall.0 * side.0 + wall.1 * side.1).det_acos();
+        // by the triangle's sines, the angle's point on the side is 2 sin 20 / sin(138.53 + 20) along
+        for (second, b) in [(ChamferSide::Distance(2.5), 2.5), (ChamferSide::Angle(twenty), 2.0 * twenty.det_sin() / (corner + twenty).det_sin())] {
+            let out = chamfer_sides_carrying_face(&body, &[pick], 2.0, second, true).unwrap_or_else(|err| panic!("{second:?}: {err}"));
+            let got = crate::measure(&out).unwrap().volume - before;
+            assert!((got - added(2.0, b)).abs() < 1e-6, "{second:?}: {got} against {}", added(2.0, b));
+        }
+    }
+
     /// tangency-labs/solidcraft#20515: a 40 x 30 x 6 block with a pocket 20 x 10 x 2 in its top
     /// (x 10 to 30, y 10 to 20) and a slot through the pocket's floor from y = 11 to 11 + w, so
     /// that the floor left along the wall y = 10 is a strip 1 wide. A chamfer of that wall's foot

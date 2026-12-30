@@ -6920,6 +6920,19 @@ mod opt_point_expr {
 }
 
 impl FeatureKind {
+    /// Whether this is a Pattern or Mirror of features, as bodies of their own or as changes to
+    /// others: only an evaluation tells which body each new body is a copy of
+    /// ([`crate::ModelBody::copied_from`]).
+    pub fn repeats_features(&self) -> bool {
+        match self {
+            FeatureKind::Pattern { features, bodies, components, occurrences, faces, .. } => {
+                !features.is_empty() && bodies.is_empty() && components.is_empty() && occurrences.is_empty() && faces.is_empty()
+            }
+            FeatureKind::Mirror { features, bodies, .. } => !features.is_empty() && bodies.is_empty(),
+            _ => false,
+        }
+    }
+
     /// A plastic part feature: a boss, lip, snap fit or rest (its result depends on the plastic
     /// rules).
     pub fn is_plastic(&self) -> bool {
@@ -8124,6 +8137,11 @@ impl Feature {
         matches!(&self.kind, FeatureKind::Move { copy: true, body_features, .. } if !body_features.is_empty())
     }
 
+    /// [`FeatureKind::repeats_features`].
+    pub fn repeats_features(&self) -> bool {
+        self.kind.repeats_features()
+    }
+
     /// Upstream features whose live bodies are dynamically targeted by this feature's boolean or
     /// hole operation (`FeatureKind::target_features` plus `Feature::participant_features`).
     pub fn all_target_features(&self) -> Vec<FeatureId> {
@@ -8966,10 +8984,12 @@ pub struct Document {
     /// saved; shared by this design's copies (a cache of the built beads, not an input).
     #[serde(skip)]
     pub weld_touches: crate::joints::WeldTouches,
-    /// Per Move with Copy that picks features, the bodies it copied, in the order of its copies, as
-    /// the last evaluation found them (#41327): the timeline alone cannot tell which bodies a feature
-    /// changed, nor the pieces a join left apart. A copy has its source's material by it. Never saved:
-    /// the session notes it after each evaluation, on opening too.
+    /// Per Move with Copy, Pattern or Mirror that picks features, the bodies it copied, in the order
+    /// of its copies, as the last evaluation found them (#41327, #41598): the timeline alone cannot
+    /// tell which bodies a feature changed, nor the pieces a join left apart. A copy has its source's
+    /// material by it. A Pattern's or Mirror's list goes by the places of its `body_names`, empty for
+    /// a body that is a copy of no one body. Never saved: the session notes it after each
+    /// evaluation, on opening too.
     #[serde(skip)]
     pub copied_bodies: std::sync::Arc<std::collections::BTreeMap<u64, Vec<String>>>,
     /// Named image intent and immutable embedded HDR sources. Active jobs and device state are not saved.
@@ -10833,13 +10853,13 @@ impl Document {
         if initial.is_empty() {
             return Vec::new();
         }
-        let is_copy = |f: &Feature| match &f.kind {
-            FeatureKind::Pattern { bodies, components, occurrences, .. } => !bodies.is_empty() && components.is_empty() && occurrences.is_empty(),
-            FeatureKind::Mirror { bodies, .. } => !bodies.is_empty(),
+        let makes_copies = |f: &Feature| match &f.kind {
+            FeatureKind::Pattern { bodies, components, occurrences, .. } if !bodies.is_empty() => components.is_empty() && occurrences.is_empty(),
+            FeatureKind::Mirror { bodies, .. } if !bodies.is_empty() => true,
             FeatureKind::Move { bodies, body_features, copy: true, .. } => !bodies.is_empty() || !body_features.is_empty(),
-            _ => false,
+            _ => f.repeats_features(),
         };
-        if !self.features.iter().any(is_copy) {
+        if !self.features.iter().any(makes_copies) {
             return Vec::new();
         }
 
@@ -10847,7 +10867,7 @@ impl Document {
             let creators = BodyCreators::with_inactive(self);
             let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
             let mut links = Vec::new();
-            for f in self.features.iter().filter(|f| is_copy(f)) {
+            for f in self.features.iter().filter(|f| makes_copies(f)) {
                 for name in &f.body_names {
                     // Two features can hold one name while one of them is off: the name is the one's
                     // that `creators` finds.
@@ -12955,9 +12975,29 @@ impl<'a> BodyCreators<'a> {
                     seed.filter(|s| *s != body).map(CopyMaterialSources::Single)
                 }
             }
+            FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. } if f.repeats_features() => {
+                let seed = match self.copied_bodies.get(&f.id) {
+                    Some(copied) => copied.get(idx).map(String::as_str).filter(|s| !s.is_empty()),
+                    None => self.only_body_of(features),
+                };
+                seed.filter(|s| *s != body).map(CopyMaterialSources::Single)
+            }
             _ => None,
         };
         sources.unwrap_or(CopyMaterialSources::None)
+    }
+
+    /// The body `features` made, when the timeline has one body for all of them: what each body a
+    /// Pattern or Mirror made from them is a copy of, for a design no evaluation has told it for
+    /// ([`Document::copied_bodies`]). With more than one, the timeline does not tell which copy is of
+    /// which, so none is given rather than another's.
+    fn only_body_of(&self, features: &[FeatureId]) -> Option<&'a str> {
+        // A copier that is off made its copies when what is off now may have been on.
+        let counts = |g: &Feature| self.inactive_from.is_some() || !g.suppressed;
+        let listed = self.features.iter().filter(|g| counts(g) && features.iter().any(|id| id.0 == g.id));
+        let mut made = listed.flat_map(|g| g.body_names.iter().chain(&g.kept_names)).map(String::as_str).filter(|name| !name.is_empty());
+        let first = made.next()?;
+        made.next().is_none().then_some(first)
     }
 
     /// What the timeline tells of the bodies a `Move` copy that references `body_features` copied, for a

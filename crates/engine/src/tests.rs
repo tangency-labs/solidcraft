@@ -1526,6 +1526,25 @@ fn run(s: &mut Session, id: &str, p: Value) -> Value {
     }
 }
 
+/// [`run`] for a Move or Scale whose `p` names each body once, with `bodies` then put in its
+/// feature's list. The commands refuse a body listed twice (#41338), but a design saved before they
+/// did can hold such a list, and is built by it.
+pub(crate) fn run_as_saved(s: &mut Session, id: &str, p: Value, bodies: &[&str]) -> Value {
+    use solidcraft_doc::{BodyName, FeatureKind};
+    let reply = run(s, id, p);
+    let feature = reply["feature"].as_u64().unwrap();
+    match s.doc_mut().feature_mut(feature).map(|f| &mut f.kind) {
+        Some(FeatureKind::Move { bodies: listed, .. } | FeatureKind::Scale { bodies: listed, .. }) => {
+            *listed = bodies.iter().map(|b| BodyName((*b).to_string())).collect();
+        }
+        other => panic!("{id} made {other:?}"),
+    }
+    s.refresh();
+    let error = s.model.result(feature).and_then(|r| r.error.clone());
+    assert!(error.is_none(), "{id} with {bodies:?}: {error:?}");
+    reply
+}
+
 fn volume(s: &mut Session) -> f64 {
     let m = run(s, "inspect.measure", json!({}));
     m["total"]["volume_mm3"].as_f64().unwrap()
@@ -3373,6 +3392,7 @@ mod chamfer_groove_chain_saved;
 mod chamfer_hair_past_step_saved;
 mod chamfer_on_a_shelled_rings_open_end;
 mod chamfer_open_rim_saved;
+mod chamfer_post_seam_saved;
 mod chamfer_round_rim_saved;
 mod chamfer_seam_slid_saved;
 mod chamfer_slanted_rim_width_saved;
@@ -3390,6 +3410,7 @@ mod copied_feature_materials;
 mod copied_hole_wall_piece_saved;
 mod counterbore_on_bore_saved;
 mod countersink_seat_saved;
+mod cove_round_past_strip_saved;
 mod crossing_cylinders_touching_saved;
 mod crowned_patch_walls;
 mod cube_hair_notch_saved;
@@ -3434,6 +3455,7 @@ mod groove_a_hair_beside_a_disc;
 mod grown_dome_flat_cap_saved;
 mod hole_across_two_breaks_saved;
 mod hole_touches_bore_saved;
+mod hole_wider_than_pocket_saved;
 mod hollow_ball_trimmed_block_saved;
 mod hopper_corner_one_fillet_saved;
 mod import_component;
@@ -3539,6 +3561,7 @@ mod round_end_at_square_crease_saved;
 mod round_just_past_a_wall;
 mod round_names_settled;
 mod round_over_two_holes_saved;
+mod round_past_plate_saved;
 mod round_past_slanted_wall_saved;
 mod round_under_taller_wall_saved;
 mod rounded_boxes_join;
@@ -4645,6 +4668,7 @@ fn hostile_params_never_panic() {
         "delete",
         "density",
         "depth",
+        "design_units",
         "detail",
         "diameter",
         "dir",

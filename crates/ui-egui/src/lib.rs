@@ -1137,6 +1137,9 @@ pub struct SolveApp {
     /// The agent's `engine.batch` being run, while it runs, when the save it ends with may be
     /// written on the worker (`control::handle_saving_off_thread`).
     batch_save_caller: Option<save_job::BatchCaller>,
+    /// The tab opened for the batch running now, whose first step starts another design over
+    /// unsaved work (`control::batch_beside`).
+    batch_beside: Option<documents::Beside>,
     /// The files Also save as STL, 3MF and STEP is writing beside designs just saved (see
     /// [`also_export`]).
     also_exports: Vec<also_export::Running>,
@@ -1787,6 +1790,7 @@ impl SolveApp {
             import_report: None,
             saving: None,
             batch_save_caller: None,
+            batch_beside: None,
             also_exports: Vec::new(),
             host_saves: Vec::new(),
             host_save_left_dirty: Default::default(),

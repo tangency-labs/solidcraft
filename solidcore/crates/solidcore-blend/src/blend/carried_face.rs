@@ -275,17 +275,6 @@ pub fn fill_clipped_kept(fill_vol: f64, kept_vol: f64) -> bool {
     !(fill_vol.is_finite() && kept_vol.is_finite()) || fill_vol - kept_vol > 1e-6 * fill_vol
 }
 
-/// Fallback for [`fill_clipped_kept`] when only the whole-body volumes `before_vol` and
-/// `joined_vol` are available: adds a body-scaled rounding margin so distant bulk cannot trigger
-/// a false positive on a small blend.
-#[must_use]
-pub fn fill_clipped(fill_vol: f64, before_vol: f64, joined_vol: f64) -> bool {
-    let kept = joined_vol - before_vol;
-    let body_scale = before_vol.abs().max(joined_vol.abs());
-    !(fill_vol.is_finite() && kept.is_finite() && body_scale.is_finite())
-        || fill_vol - kept > (1e-6 * fill_vol).max(1e-13 * body_scale)
-}
-
 /// Conservative 2D bounding box `[min, max]` of a circular arc centered at `center` with radius
 /// `radius`.
 #[must_use]
@@ -3066,14 +3055,12 @@ mod tests {
     }
 
     #[test]
-    fn fill_clipped_ignores_body_volume_rounding_and_catches_real_clips() {
+    fn fill_clipped_kept_and_region_overlap_checks() {
         let fill = 0.006_647_72;
         assert!(!fill_clipped_kept(fill, fill));
+        assert!(!fill_clipped_kept(fill, fill * (1.0 - 5e-7)));
         assert!(fill_clipped_kept(fill, fill * 0.99));
-        // 1e9 mm^3 body with 1.4e-8 whole-body subtraction noise must not false-positive.
-        let big = 1.0e9_f64;
-        assert!(!fill_clipped(fill, big, big + fill - 1.4e-8));
-        assert!(fill_clipped(fill, big, big + fill * 0.9));
+        assert!(fill_clipped_kept(f64::NAN, fill));
         // Remote 2D region does not overlap fill box; nearby region does.
         assert!(!bounds_overlap_2d_frame(
             Point3::new(0.0, 0.0, 20.0),

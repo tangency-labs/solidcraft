@@ -1,0 +1,1 @@
+boolean: two stacked cylinders of one radius, one turned so that its seam lies a hair beside the other one's, join into a cylinder whose rim starts on the seam, not that hair beside it (#40674)
