@@ -48,6 +48,7 @@ pub mod kernel_case;
 pub mod licences;
 mod mesh_lines;
 pub mod occurrences;
+pub mod old_certificates;
 pub mod origins;
 mod packed_text;
 pub mod panels;
