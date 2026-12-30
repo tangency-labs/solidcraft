@@ -9161,6 +9161,11 @@ pub struct Document {
     /// what a new weld takes when it names none. None: the app's preference, as before.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::weld::deserialize_design_standard")]
     pub weld_standard: Option<String>,
+    /// The standard chosen for the whole design (#40777), which fills every area where nothing nearer
+    /// was chosen ([`crate::design_standard`]). None: Automatic, by the design's units and each
+    /// drawing's first sheet. Set it with [`Document::share_design_standard`] after.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub design_standard: Option<crate::design_standard::DesignStandard>,
     /// The welds converted to bodies (#24180 W78), each with a base feature holding a copy of one
     /// of its beads. Left out of the file when none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -9867,6 +9872,7 @@ impl Document {
             annotations: Default::default(),
             welds: Vec::new(),
             weld_standard: None,
+            design_standard: None,
             weld_bodies: Vec::new(),
             weld_symbol_look: None,
             weld_execution_class: None,
@@ -10407,6 +10413,7 @@ impl Document {
             annotations,
             welds,
             weld_standard,
+            design_standard,
             weld_bodies,
             weld_execution_class,
             weld_symbol_look,
@@ -10442,6 +10449,7 @@ impl Document {
             && *annotations == other.annotations
             && *welds == other.welds
             && *weld_standard == other.weld_standard
+            && *design_standard == other.design_standard
             && *weld_bodies == other.weld_bodies
             && *weld_execution_class == other.weld_execution_class
             && *weld_symbol_look == other.weld_symbol_look
@@ -10604,6 +10612,7 @@ impl Document {
         self.drawings.retain(|d| d.id != drawing.id);
         self.drawings.push(drawing);
         crate::drawing::sort(&mut self.drawings);
+        self.share_design_standard();
     }
 
     /// The colour a body is shown and exported in (sRGB as 0–1 fractions): its appearance,

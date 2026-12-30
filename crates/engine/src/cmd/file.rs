@@ -6726,7 +6726,7 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
             edition,
             &now,
             &sketches,
-            &s.doc.units,
+            s.doc.model_standard(),
         )?;
         warnings.extend(said);
         report.not_written.extend(gone);

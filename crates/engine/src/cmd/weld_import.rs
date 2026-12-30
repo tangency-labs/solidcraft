@@ -62,9 +62,9 @@ fn import_points(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // Imported welds take the design's standard when it names one (W42), like weld.create: the
     // drawing never mixes standards (#29347).
-    if let Some(standard) = &s.doc.weld_standard {
+    if let Some(standard) = s.doc.weld_standard_in_use() {
         for placed in &mut placement.placed {
-            placed.settings.symbol_standard = standard.clone();
+            placed.settings.symbol_standard = standard.to_owned();
         }
     }
     // Every number and identity is found before the design is touched, so a refusal leaves it as it was.

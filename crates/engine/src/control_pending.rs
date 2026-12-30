@@ -91,6 +91,11 @@ pub fn command_effect(id: &str, params: &Value) -> Effect {
     if id == "inspect.compare" && params.get("color").is_some_and(|c| !matches!(c, Value::Null | Value::Bool(false))) {
         return Effect::Changes;
     }
+    // Asked for a standard it sets the design's, but for a preview.
+    if id == "document.standards" && params.get("standard").is_some_and(|s| !s.is_null()) && params.get("dry_run").and_then(Value::as_bool) != Some(true)
+    {
+        return Effect::Changes;
+    }
     let exports = id.split('.').skip(1).any(|part| part.starts_with("export"));
     let given = |key: &str| params.get(key).is_some_and(|p| !p.is_null());
     if FILE_COMMANDS.contains(&id) || (exports && given("path")) || (OUTPUT_PATH_COMMANDS.contains(&id) && given("output_path")) {

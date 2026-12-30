@@ -220,14 +220,10 @@ impl Annotations {
         self.planes.iter().any(AnnotationPlane::has_pmi)
     }
 
-    /// The standard component `component`'s annotations read in: the one chosen, else ASME for a
-    /// design in inches or feet and ISO for any other, as a drawing reads its paper size.
-    pub fn standard_in_use(&self, component: u64, units: &str) -> Standard {
-        self.standards.get(&component).copied().unwrap_or(if matches!(units, "in" | "ft") {
-            Standard::AsmeY14_5_2018
-        } else {
-            Standard::Iso1101_2017Iso5459_2024
-        })
+    /// The standard component `component`'s annotations read in: the one chosen for it, else the
+    /// design's ([`crate::Document::model_standard`]).
+    pub fn standard_in_use(&self, component: u64, design: Standard) -> Standard {
+        self.standards.get(&component).copied().unwrap_or(design)
     }
 
     /// Every id the annotations use: planes, frames and datums.
@@ -281,11 +277,12 @@ impl Annotations {
     /// What needs attention apart from lost references, in plane then id order: frames naming a
     /// letter no datum of their component has, frames whose grammar the standard or pick refuses,
     /// and datums repeating a letter in their component. The same findings a drawing's GD&T gives.
-    pub fn findings(&self, units: &str) -> Vec<Attention> {
+    /// `design` is the standard of the components that chose none.
+    pub fn findings(&self, design: Standard) -> Vec<Attention> {
         let mut out = Vec::new();
         let mut seen: BTreeSet<(u64, &str)> = BTreeSet::new();
         for plane in &self.planes {
-            let standard = self.standard_in_use(plane.component, units);
+            let standard = self.standard_in_use(plane.component, design);
             for frame in &plane.frames {
                 if let Err(why) = frame.frame(standard).validate() {
                     out.push(Attention::InvalidFrame { frame: frame.id, why: why.0.into() });

@@ -143,10 +143,10 @@ pub(super) fn copy(scratch: &mut Session, maps: &CopyMaps<'_>) -> Result<Vec<Str
     }
     let places = source.placements();
     for (old, new) in maps.components.iter().filter(|(old, _)| copied(**old)) {
-        // Without a choice of its own a component reads its design's units, which can be others here.
-        let used = source.annotations.standard_in_use(*old, &source.units);
+        // Without a choice of its own a component reads its design's, which can be another here.
+        let used = source.annotation_standard(*old);
         let read = source.annotations.planes.iter().any(|p| p.component == *old);
-        if source.annotations.standards.contains_key(old) || read && scratch.doc.annotations.standard_in_use(*new, &scratch.doc.units) != used {
+        if source.annotations.standards.contains_key(old) || read && scratch.doc.annotation_standard(*new) != used {
             scratch.doc_mut().annotations.standards.insert(*new, used);
         }
     }

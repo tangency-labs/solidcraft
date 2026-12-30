@@ -252,7 +252,7 @@ fn plane_delete(s: &mut Session, p: &Value) -> Result<Value> {
     let plane = s.doc.annotations.plane(id).ok_or_else(|| bad(PLANE_DELETE, format!("no annotation plane {id}")))?.clone();
     let mut after = s.doc.annotations.clone();
     after.planes.retain(|other| other.id != id);
-    let needs_attention = missing_after(&s.doc.annotations, &after, plane.component, &s.doc.units);
+    let needs_attention = missing_after(&s.doc.annotations, &after, plane.component, s.doc.model_standard());
     let doc = s.doc_mut();
     doc.annotations = after;
     // The notes on it go with it, as its frames and datums do.
@@ -265,10 +265,10 @@ fn missing_after(
     before: &solidcraft_doc::annotations::Annotations,
     after: &solidcraft_doc::annotations::Annotations,
     component: u64,
-    units: &str,
+    design: Standard,
 ) -> Vec<u64> {
     let missing = |a: &solidcraft_doc::annotations::Annotations| -> Vec<u64> {
-        a.findings(units)
+        a.findings(design)
             .into_iter()
             .filter_map(|f| match f {
                 Attention::MissingDatum { frame, .. } if a.frame(frame).is_some_and(|(p, _)| p.component == component) => Some(frame),
@@ -350,7 +350,7 @@ fn datums(s: &Session, component: u64, given: &[DatumRefParam], cmd: &str) -> Re
 }
 
 pub(super) fn standard_of(s: &Session, component: u64) -> Standard {
-    s.doc.annotations.standard_in_use(component, &s.doc.units)
+    s.doc.annotation_standard(component)
 }
 
 fn plane_of(s: &Session, id: u64, cmd: &str) -> Result<AnnotationPlane> {
@@ -495,7 +495,7 @@ fn attention<'n>(
     if lost {
         out.push(why.unwrap_or_else(|| format!("its reference is {word}")));
     }
-    for finding in annotations.findings(&s.doc.units) {
+    for finding in annotations.findings(s.doc.model_standard()) {
         match finding {
             Attention::MissingDatum { frame, letters } if frame == id => out.push(format!("no datum feature of the component is lettered {letters}")),
             Attention::InvalidFrame { frame, why } if frame == id => out.push(why),
@@ -522,7 +522,7 @@ fn frame_item<'n>(
     now: impl FnOnce() -> &'n PlaneNow,
     frame: &ModelFrame,
 ) -> Result<ItemResult> {
-    let standard = annotations.standard_in_use(plane.component, &s.doc.units);
+    let standard = annotations.standard_in_use(plane.component, s.doc.model_standard());
     let (status, attention) = attention(s, annotations, plane, now, &frame.controls, frame.id);
     Ok(ItemResult {
         kind: "frame".into(),
@@ -600,7 +600,7 @@ fn datum_edit(s: &mut Session, p: &Value) -> Result<Value> {
         *slot = new;
     }
     probe.validate().map_err(|e| bad(DATUM_EDIT, e.to_string()))?;
-    let needs_attention = missing_after(&s.doc.annotations, &probe, plane.component, &s.doc.units);
+    let needs_attention = missing_after(&s.doc.annotations, &probe, plane.component, s.doc.model_standard());
     let reply = ChangeResult { id, changed: changed.clone(), needs_attention, dry_run: request.dry_run };
     if !request.dry_run && !changed.is_empty() {
         s.doc_mut().annotations = probe;
@@ -615,7 +615,7 @@ fn datum_delete(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(p) = after.plane_mut(plane.id) {
         p.datums.retain(|d| d.id != id);
     }
-    let needs_attention = missing_after(&s.doc.annotations, &after, plane.component, &s.doc.units);
+    let needs_attention = missing_after(&s.doc.annotations, &after, plane.component, s.doc.model_standard());
     s.doc_mut().annotations = after;
     json(ChangeResult { id, changed: vec!["removed".into()], needs_attention, dry_run: false })
 }
@@ -663,8 +663,9 @@ fn standard(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(STANDARD, format!("no component {component}")));
     }
     let changed = s.doc.annotations.standards.get(&component) != Some(&wanted);
-    let refused = |a: &solidcraft_doc::annotations::Annotations, units: &str| -> Vec<u64> {
-        a.findings(units)
+    let design = s.doc.model_standard();
+    let refused = |a: &solidcraft_doc::annotations::Annotations| -> Vec<u64> {
+        a.findings(design)
             .into_iter()
             .filter_map(|f| match f {
                 Attention::InvalidFrame { frame, .. } => Some(frame),
@@ -672,11 +673,11 @@ fn standard(s: &mut Session, p: &Value) -> Result<Value> {
             })
             .collect()
     };
-    let before = refused(&s.doc.annotations, &s.doc.units);
+    let before = refused(&s.doc.annotations);
     if changed {
         s.doc_mut().annotations.standards.insert(component, wanted);
     }
-    let after = refused(&s.doc.annotations, &s.doc.units);
+    let after = refused(&s.doc.annotations);
     let needs_attention = after.into_iter().filter(|id| !before.contains(id)).collect();
     json(StandardResult { component, standard: standard_word(wanted).into(), changed, needs_attention })
 }

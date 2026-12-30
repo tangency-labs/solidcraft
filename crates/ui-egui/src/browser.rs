@@ -6680,7 +6680,7 @@ pub(crate) fn sketch_dims(
         return;
     }
     let doc = &app.session.doc;
-    let asme = doc.annotations.standard_in_use(doc.sketch_component(id), units) == solidcraft_engine::geom::gdt::Standard::AsmeY14_5_2018;
+    let asme = doc.annotation_standard(doc.sketch_component(id)) == solidcraft_engine::geom::gdt::Standard::AsmeY14_5_2018;
     for c in sk.constraints.iter().filter(|c| !hidden.contains(c.id.as_str())) {
         let expr = c.param.as_ref().and_then(|p| app.session.doc.param(p)).map(|p| p.expr.as_str());
         let ratio = crate::dim_view::taper_ratio(doc, sk, &c.id, expr);

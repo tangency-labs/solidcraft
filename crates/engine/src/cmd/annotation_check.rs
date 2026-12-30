@@ -38,7 +38,7 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
     let request: CheckParams = crate::schema::read(CHECK, p)?;
     let wanted = |component: u64| request.component.is_none_or(|c| c == component);
     let annotations = &s.doc.annotations;
-    let gdt = annotations.findings(&s.doc.units);
+    let gdt = annotations.findings(s.doc.model_standard());
     let mut findings = Vec::new();
     let mut unchecked = Vec::new();
     // Each component's datum features on the model, read once.

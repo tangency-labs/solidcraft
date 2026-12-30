@@ -179,7 +179,7 @@ impl<'a> Place<'a> {
     /// The face and the datums of `frame` here, and what the datums hold of its zone.
     pub(super) fn parts<'f>(&self, frame: &'f ModelFrame) -> std::result::Result<ZoneParts<'f>, NoZone> {
         use Characteristic::*;
-        let standard = self.doc.annotations.standard_in_use(self.component, &self.doc.units);
+        let standard = self.doc.annotation_standard(self.component);
         frame.frame(standard).validate().map_err(|e| NoZone::invalid(e.0))?;
         if !matches!(frame.characteristic, Flatness | Parallelism | Perpendicularity | Angularity) {
             return Err(NoZone::not_yet(

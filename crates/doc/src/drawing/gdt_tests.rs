@@ -383,9 +383,10 @@ fn model_annotations_keep_the_gdt_rules_and_list_what_needs_attention_per_compon
     use crate::annotations::Annotations;
     let mut a = Annotations { planes: vec![model_plane()], ..Annotations::default() };
     a.validate().unwrap();
-    assert!(a.findings("mm").is_empty(), "{:?}", a.findings("mm"));
-    assert_eq!(a.standard_in_use(0, "mm"), Standard::Iso1101_2017Iso5459_2024);
-    assert_eq!(a.standard_in_use(0, "in"), Standard::AsmeY14_5_2018);
+    let iso = Standard::Iso1101_2017Iso5459_2024;
+    assert!(a.findings(iso).is_empty(), "{:?}", a.findings(iso));
+    assert_eq!(a.standard_in_use(0, iso), iso);
+    assert_eq!(a.standard_in_use(0, Standard::AsmeY14_5_2018), Standard::AsmeY14_5_2018);
     assert_eq!(a.next_datum_letter(0).as_deref(), Some("B"));
     assert_eq!(a.frames_naming(0, "A"), vec![12]);
     // Another component has its own letters: its frame naming A finds no datum.
@@ -393,14 +394,14 @@ fn model_annotations_keep_the_gdt_rules_and_list_what_needs_attention_per_compon
     (other.id, other.component, other.frames[0].id, other.datums[0].id) = (20, 7, 22, 21);
     other.datums.clear();
     a.planes.push(other);
-    assert_eq!(a.findings("mm"), vec![Attention::MissingDatum { frame: 22, letters: "A".into() }]);
+    assert_eq!(a.findings(iso), vec![Attention::MissingDatum { frame: 22, letters: "A".into() }]);
     // A repeated letter in one component, and a grammar the standard refuses.
     let mut twice = model_plane();
     (twice.id, twice.frames[0].id, twice.datums[0].id) = (30, 32, 31);
     twice.frames[0].characteristic = Characteristic::Concentricity;
     a.planes.push(twice);
     a.standards.insert(0, Standard::AsmeY14_5_2018);
-    let findings = a.findings("mm");
+    let findings = a.findings(iso);
     assert!(findings.contains(&Attention::DuplicateDatum { datum: 31, letters: "A".into() }), "{findings:?}");
     assert!(findings.iter().any(|f| matches!(f, Attention::InvalidFrame { frame: 32, .. })), "{findings:?}");
     // The records' own rules.

@@ -328,7 +328,7 @@ fn create_parsed(s: &mut Session, mut settings: WeldSettings, symbol: Option<Sym
     }
     let (built, notes) = built_to_place(s, CMD, &mut settings, replace)?;
     // a throat still here in an AWS design has no leg that keeps it, so no callout either (W42)
-    if s.doc.weld_standard.as_deref() == Some(AWS) {
+    if s.doc.weld_standard_in_use() == Some(AWS) {
         by_leg(s, &mut settings)
             .map_err(|why| bad(CMD, format!("the design's weld standard {AWS} sizes a fillet by its leg, and {why}: give its leg z")))?;
     }
@@ -679,10 +679,10 @@ fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Opt
     let mut expressions = serde_json::Map::new();
     // A weld that names no standard takes the design's; one that names another is refused: a
     // design has one weld standard and every weld follows it (W42, AlexanderMech's review).
-    if let Some(standard) = &s.doc.weld_standard {
+    if let Some(standard) = s.doc.weld_standard_in_use() {
         match raw.get("symbol_standard").and_then(Value::as_str) {
             None => {
-                raw.insert("symbol_standard".into(), Value::String(standard.clone()));
+                raw.insert("symbol_standard".into(), Value::String(standard.to_owned()));
             }
             Some(given) if given != standard => {
                 return Err(bad(
@@ -765,7 +765,7 @@ fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Opt
     // AWS A2.4 calls a fillet out by its leg: in an AWS design a throat given (or the default one)
     // is saved as the leg that keeps it, and a symbol built from the settings follows (W42). One
     // that cannot be is refused as it is placed ([`create_parsed`]), with its picks complete.
-    if s.doc.weld_standard.as_deref() == Some(AWS) {
+    if s.doc.weld_standard_in_use() == Some(AWS) {
         let built = symbol.is_none() || symbol == settings.symbol().ok();
         if by_leg(s, &mut settings).is_ok() && built {
             symbol = settings.symbol().ok();
@@ -1117,42 +1117,51 @@ fn standard(s: &mut Session, p: &Value) -> Result<Value> {
         (Some(name), false) if SYMBOL_STANDARDS.contains(&name.as_str()) => Some(name),
         (Some(_), false) => return Err(bad(CMD, "standard must be iso2553_2019_a, iso2553_2019_b or aws_a2_4_2020")),
         (None, true) => None,
-        (None, false) => s.doc.weld_standard.clone(),
+        (None, false) => s.doc.weld_standard_in_use().map(str::to_owned),
     };
-    if s.doc.weld_standard != standard {
+    if s.doc.weld_standard_in_use() != standard.as_deref() {
         // Cleared with welds in it, new welds would take the preference while the old ones keep
         // theirs: the standards would mix.
         if standard.is_none() && !s.doc.welds.is_empty() {
             return Err(bad(CMD, "the weld standard is cleared only in a design with no welds: every weld follows it"));
         }
-        // Every weld updates or none does, in this one undo step: under AWS a fillet sized by its
-        // throat takes the equal leg of that throat (AWS calls a fillet out by its leg), and one
-        // whose symbol still has no form under the new standard refuses the switch, named.
-        if let Some(name) = &standard {
-            let mut welds = s.doc.welds.clone();
-            // (the legs are worked out on each weld's own joint, with its own face)
-            for weld in &mut welds {
-                weld.settings.symbol_standard = name.clone();
-                if name == AWS {
-                    // a symbol built from the settings follows them, as weld.edit's does; one the
-                    // weld was given stays
-                    let built = weld.symbol.is_some() && weld.symbol == weld.settings.symbol().ok();
-                    by_leg(s, &mut weld.settings).map_err(|why| {
-                        bad(CMD, format!("{} cannot be sized by its leg for {AWS}: {why}. Give it a leg z, then switch", weld.name()))
-                    })?;
-                    if built {
-                        weld.symbol = weld.settings.symbol().ok();
-                    }
-                }
-            }
-            if let Some(why) = no_form_under(&welds, name) {
-                return Err(bad(CMD, why));
-            }
-            s.doc_mut().welds = welds;
+        // Every weld updates or none does, in this one undo step.
+        let welds = standard.as_deref().map(|name| in_standard(s, name)).transpose().map_err(|(_, why)| bad(CMD, why))?;
+        let doc = s.doc_mut();
+        if let Some(welds) = welds {
+            doc.welds = welds;
         }
-        s.doc_mut().weld_standard = standard.clone();
+        doc.weld_standard = standard.clone();
+        // The welds' own choice comes before what the design's one standard gives new ones.
+        if let Some(chosen) = &mut doc.design_standard {
+            chosen.areas.weld_symbols = None;
+        }
     }
     serde_json::to_value(WeldDesignStandard { standard, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
+}
+/// The design's welds under the symbol standard `name`: under AWS a fillet sized by its throat takes
+/// the equal leg of that throat (AWS calls a fillet out by its leg). The weld that can't be, and why:
+/// one with no such leg, or one whose symbol still has no form under the new standard.
+pub(super) fn in_standard(s: &Session, name: &str) -> std::result::Result<Vec<solidcraft_doc::weld::WeldRecord>, (u64, String)> {
+    let mut welds = s.doc.welds.clone();
+    // (the legs are worked out on each weld's own joint, with its own face)
+    for weld in &mut welds {
+        weld.settings.symbol_standard = name.into();
+        if name == AWS {
+            // a symbol built from the settings follows them, as weld.edit's does; one the
+            // weld was given stays
+            let built = weld.symbol.is_some() && weld.symbol == weld.settings.symbol().ok();
+            by_leg(s, &mut weld.settings)
+                .map_err(|why| (weld.id, format!("{} cannot be sized by its leg for {AWS}: {why}. Give it a leg z, then switch", weld.name())))?;
+            if built {
+                weld.symbol = weld.settings.symbol().ok();
+            }
+        }
+    }
+    match no_form_under(&welds, name) {
+        Some(refused) => Err(refused),
+        None => Ok(welds),
+    }
 }
 /// A fillet sized by its throat `a` sized instead by the equal leg that keeps that throat on the
 /// model as it is now ([`solidcraft_doc::weld_build::size_by_leg`]), so its bead stays the same.
@@ -1190,8 +1199,8 @@ fn leg_expression(
     }
 }
 /// The first weld of `welds` whose symbol has no callout under the standard `name`, in words:
-/// its number and the drawing's reason. `None` when every weld can be drawn under it.
-fn no_form_under(welds: &[solidcraft_doc::weld::WeldRecord], name: &str) -> Option<String> {
+/// its id, and its number and the drawing's reason. `None` when every weld can be drawn under it.
+fn no_form_under(welds: &[solidcraft_doc::weld::WeldRecord], name: &str) -> Option<(u64, String)> {
     use solidcraft_feature_weld::symbol_drawing::{Convention, IdentificationLine, Style};
     let convention = match name {
         "aws_a2_4_2020" => Convention::AwsA2_4_2020,
@@ -1203,7 +1212,7 @@ fn no_form_under(welds: &[solidcraft_doc::weld::WeldRecord], name: &str) -> Opti
         let drawn = symbol.draw(convention, Style::default(), |v| Ok((format!("{v}"), v)), |text, h| text.chars().count() as f64 * h * 0.6);
         drawn.err().map(|why| {
             let label = w.label.clone().unwrap_or_else(|| format!("W{}", w.number));
-            format!("{label} has no symbol under {name} ({why}): give it a size that standard draws, then switch")
+            (w.id, format!("{label} has no symbol under {name} ({why}): give it a size that standard draws, then switch"))
         })
     })
 }

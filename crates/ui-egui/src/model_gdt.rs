@@ -283,7 +283,7 @@ fn next_letter(app: &SolveApp, component: u64) -> Option<String> {
 
 /// The GD&T standard component `component`'s annotations read in.
 fn standard(app: &SolveApp, component: u64) -> Standard {
-    app.session.doc.annotations.standard_in_use(component, &app.session.doc.units)
+    app.session.doc.annotation_standard(component)
 }
 
 /// The component body `body` belongs to now.
@@ -1211,7 +1211,7 @@ mod tests {
         let DialogKind::ModelGdt(k) = &d.kind else { panic!("the tool opens on it") };
         assert_eq!((k.component, component(&h.app, k, &d.inputs)), (plate, plate));
         h.frames(2);
-        assert_eq!(h.app.session.doc.annotations.standard_in_use(0, "mm"), Standard::AsmeY14_5_2018, "the root's standard is untouched");
+        assert_eq!(h.app.session.doc.annotation_standard(0), Standard::AsmeY14_5_2018, "the root's standard is untouched");
     }
     /// Annotation Plane: a view's plane chosen is made and annotated on, one undo step; a plane the
     /// component has is made active again, never doubled; a planar face picked makes a plane that

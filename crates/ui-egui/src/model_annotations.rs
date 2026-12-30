@@ -154,7 +154,7 @@ fn worked(app: &SolveApp) -> Arc<Worked> {
         // The links are found again only on a plane that has some.
         let now = (!plane.sketch.links.is_empty()).then(|| Arc::new(solidcraft_engine::annotation_plane_now(&app.session, plane)));
         let sketch = now.as_ref().map_or(&plane.sketch, |n| &n.sketch);
-        let standard = doc.annotations.standard_in_use(plane.component, &doc.units);
+        let standard = doc.annotation_standard(plane.component);
         let plane_component = plane.component;
         let to_world = |p: Vec2| frame.map_or(Vec3::new(p.x, p.y, 0.0), |f| f.to_world(p));
         let mut add = |id: u64, kind: Kind, layout: gdt::Result<gdt::Layout>, at: [f64; 2], controls: &ModelControls| {
@@ -521,7 +521,7 @@ pub(crate) fn browser_rows(
     let worked = worked(app);
     let lost = |id: u64| worked.all.iter().any(|p| p.id == id && p.lost);
     let plane_lost = |id: u64| worked.planes.iter().any(|p| p.id == id && p.lost);
-    let standard = app.session.doc.annotations.standard_in_use(component, &app.session.doc.units);
+    let standard = app.session.doc.annotation_standard(component);
     for plane in planes {
         let plane_key = format!("annotation_plane:{}", plane.id);
         let plane_open = is_open(app, &plane_key, true);

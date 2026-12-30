@@ -453,8 +453,12 @@ fn applies_sweep(id: &str, params: &Value) -> bool {
     id == "joint.sweep" && params.get("apply").and_then(Value::as_bool) == Some(true)
 }
 
+fn sets_standard(id: &str, params: &Value) -> bool {
+    id == "document.standards" && solidcraft_engine::control_pending::command_effect(id, params) == solidcraft_control::Effect::Changes
+}
+
 fn changes_copy_read(id: &str, params: &Value) -> bool {
-    colours_faces(id, params) || applies_sweep(id, params)
+    colours_faces(id, params) || applies_sweep(id, params) || sets_standard(id, params)
 }
 
 /// A read-only command that can run on a copy right now for `session` (`drawing.scene` on an

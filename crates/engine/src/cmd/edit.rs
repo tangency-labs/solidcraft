@@ -647,6 +647,10 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
         s.set_section_state(section);
     }
     s.doc = snap.doc;
+    // The drawings stay as they are in the model's step, and the design's standard goes back with it.
+    if !s.doc.shares_design_standard() {
+        Arc::make_mut(&mut s.doc).share_design_standard();
+    }
     // A step that switched components (making one activates it) takes the session back to the
     // component it was made in, and Redo on to the new one, unless it has moved on since.
     if let Some(switch) = snap.active_switch.as_ref().filter(|_| snap.part.is_none()) {

@@ -20,6 +20,7 @@
 use std::collections::HashMap;
 
 use serde_json::Value;
+use solidcraft_engine::doc::design_standard::FirstChoice;
 
 use crate::dialogs_parts::{self, Family};
 use crate::{SolveApp, ui_kit};
@@ -51,9 +52,9 @@ pub struct Gallery {
     pub search: String,
     /// Which families the grid lists: 0 all of them, 1 the metric ones, 2 the inch ones.
     pub system: usize,
-    /// The design's units the filter was last set from, so it opens on the design's own system
-    /// until the design changes or the user picks another.
-    units: String,
+    /// The design's first choice that the filter was last set from, so it opens on the design's own
+    /// system until the design changes or the user picks another.
+    first: Option<FirstChoice>,
     /// The library, read once.
     lib: Option<Vec<Family>>,
     /// Each family's picture, once drawn (a family with no picture is not queued again), shared
@@ -77,18 +78,13 @@ pub fn open(app: &mut SolveApp) {
     if app.parts_gallery.lib.as_ref().is_none_or(Vec::is_empty) {
         app.parts_gallery.lib = Some(dialogs_parts::library_read(app));
     }
-    let units = app.session.doc.units.clone();
-    if app.parts_gallery.units != units {
-        app.parts_gallery.units = units.clone();
-        app.parts_gallery.system = system_of(&units);
+    let first = app.session.doc.first_choice();
+    if app.parts_gallery.first != Some(first) {
+        app.parts_gallery.first = Some(first);
+        app.parts_gallery.system = if first == FirstChoice::Inch { 2 } else { 1 };
     }
     app.parts_gallery.queue();
     app.parts_gallery.open = true;
-}
-
-/// The filter position a design's units ask for: the system `document.standards` names too.
-fn system_of(units: &str) -> usize {
-    if solidcraft_engine::cmd::first_part_system(units) == "inch" { 2 } else { 1 }
 }
 
 impl Gallery {

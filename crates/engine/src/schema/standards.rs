@@ -4,11 +4,60 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// List which standard each part of the design reads by, and where that comes from. It takes no
-/// parameters.
+/// List which standard each part of the design reads by, and where that comes from. With `standard`
+/// it sets the one the whole design follows instead, in one undo step, or with `dry_run` says what
+/// that would change.
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
-pub struct StandardsParams {}
+pub struct StandardsParams {
+    /// The standard for the whole design. A component or a drawing with one of its own keeps it, and
+    /// no tolerance value is converted. Units, language, paper and projection stay as they are.
+    #[serde(default)]
+    pub standard: Option<DesignStandardName>,
+    /// The areas that stay as they are.
+    #[serde(default)]
+    pub keep: Vec<DesignArea>,
+    /// Say what the switch would do, and change nothing.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// A standard for the whole design.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DesignStandardName {
+    /// By the design's units, and each drawing by its first sheet. The design saves nothing for it.
+    Automatic,
+    Iso,
+    Asme,
+}
+
+impl DesignStandardName {
+    /// The id a design saves it by.
+    pub fn id(self) -> &'static str {
+        use solidcraft_doc::design_standard::{ASME, AUTOMATIC, ISO};
+        match self {
+            DesignStandardName::Automatic => AUTOMATIC,
+            DesignStandardName::Iso => ISO,
+            DesignStandardName::Asme => ASME,
+        }
+    }
+}
+
+/// What follows the design's standard together, and can stay behind together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DesignArea {
+    /// Feature control frames, datum features and dimensions on the model.
+    ModelTolerances,
+    /// The drawings' tolerances and how they write their numbers.
+    Drawings,
+    /// The welds' symbols and with them their limits, as `weld.standard` sets them.
+    WeldSymbols,
+    /// The system that standard parts and sheet thicknesses are offered in first.
+    FirstChoice,
+}
 
 /// What a standard is used for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -45,6 +94,8 @@ pub enum StandardArea {
 pub enum StandardSource {
     /// Saved with the design, the weld or the drawing: it follows nothing else.
     Chosen,
+    /// It follows the standard chosen for the whole design (`design_standard`).
+    Design,
     /// Nobody chose one: it follows the design's units.
     Units,
     /// Nobody chose one: it follows the size of the drawing's first sheet.
@@ -124,11 +175,100 @@ pub struct StandardFinding {
     pub fix: String,
 }
 
+/// The standard the whole design follows.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DesignStandardInUse {
+    /// automatic, iso, asme, or the name that a newer SolidCraft saved.
+    pub id: String,
+    /// Whether this SolidCraft has it.
+    pub known: bool,
+    /// What a newer SolidCraft saved in it that this one can't read, by its field in the design.
+    /// Those areas read as with automatic, and saving keeps them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreadable: Vec<String>,
+}
+
+/// What a switch of the design's standard does to one area.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AreaOutcome {
+    /// It follows the new standard.
+    Changed,
+    /// It reads as before: it had that standard, or everything in it has one of its own.
+    Unchanged,
+    /// It is named in `keep`.
+    Kept,
+    /// It can't follow and stays as it is, for the reason in `refused`. The other areas switch.
+    Refused,
+}
+
+/// One thing that the new standard has no form for. It stays in the design as it is.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StandardAttention {
+    /// A feature control frame on the model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame: Option<u64>,
+    /// The drawing that `drawing_frame` is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawing: Option<String>,
+    /// A feature control frame on that drawing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawing_frame: Option<String>,
+    pub why: String,
+}
+
+/// Why an area can't follow.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StandardRefusal {
+    /// The weld that has no symbol or no size in the new standard.
+    pub weld: u64,
+    pub why: String,
+}
+
+/// One area in a switch of the design's standard.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StandardChange {
+    pub area: DesignArea,
+    pub outcome: AreaOutcome,
+    /// The standard and edition before and after, as a row's `edition`, or metric or inch for
+    /// `first_choice`. Null when it is not one for the whole area: drawings can differ, and new welds
+    /// take the person's preference in a design with none.
+    pub before: Option<String>,
+    pub after: Option<String>,
+    /// How many feature control frames and datum features read by another standard than before.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub tolerances: usize,
+    /// The drawings that are drawn differently.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drawings: Vec<String>,
+    /// The welds whose symbols change.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub welds: Vec<u64>,
+    /// What the new standard refuses and the one before did not.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub needs_attention: Vec<StandardAttention>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<StandardRefusal>,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
 /// What `document.standards` returns.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct StandardsResult {
+    /// The standard the whole design follows, after the switch when there was one.
+    pub design_standard: DesignStandardInUse,
+    /// What a switch did to each area, or would do (`dry_run`). Left out without `standard`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<StandardChange>,
+    /// Whether `changes` is only what the switch would do.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dry_run: bool,
     /// The design's areas first, then each drawing's, in the drawings' order, then what is offered
-    /// first for new parts (`new_fasteners`, `new_threads`, `new_sheet_thickness`).
+    /// first for new parts (`new_fasteners`, `new_threads`, `new_sheet_thickness`). Empty in the
+    /// reply to a switch, and `findings` too: ask again without `standard` for them.
     pub standards: Vec<StandardInUse>,
     /// What doesn't match, in the drawings' order.
     pub findings: Vec<StandardFinding>,

@@ -92,6 +92,7 @@ mod construct_auto;
 mod control_net;
 pub(crate) mod delete;
 mod design_notes;
+mod design_standard;
 pub(crate) mod diagnostics;
 mod dogbone;
 mod drag_scope;
@@ -298,7 +299,7 @@ pub use joints::reach_preview;
 #[doc(hidden)]
 pub use motion::drives_solved;
 pub use parameters::{completion_catalog, completion_rank, completion_word, is_taper_dimension, parameter_completions};
-pub use parts::{first_part_system, part_diameter_mm, part_length_label};
+pub use parts::{part_diameter_mm, part_length_label};
 pub use shaft_spline::SplineArc;
 pub use shaft_spline::SplineCircle;
 pub use shaft_spline::SplineMaster;

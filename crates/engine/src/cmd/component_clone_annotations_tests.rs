@@ -212,7 +212,7 @@ fn a_part_pasted_into_another_design_keeps_its_annotations() {
     let copy = &target.doc.annotations.planes[0];
     near(picks(copy)[0].1, [130.0, 20.0, 0.0]);
     near(target.doc.notes[0].anchor, [130.0, 20.0, 8.0]);
-    let standard = |s: &Session, component: u64| s.doc.annotations.standard_in_use(component, &s.doc.units);
+    let standard = |s: &Session, component: u64| s.doc.annotation_standard(component);
     assert_eq!(standard(&target, copy.component), standard(&s, part));
 }
 

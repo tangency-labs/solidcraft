@@ -263,10 +263,11 @@ pub fn check_letters(letters: &str) -> Result<()> {
 }
 
 impl Drawing {
-    /// The standard its GD&T reads in: the one chosen, else ISO on an ISO 216 A-size first sheet and
-    /// ASME on any other.
+    /// The standard its GD&T reads in: the one chosen for it, else its design's, else ISO on an ISO 216
+    /// A-size first sheet and ASME on any other.
     pub fn gdt_standard_in_use(&self) -> Standard {
-        self.gdt_standard.unwrap_or_else(|| {
+        let design = self.design_standard.as_ref().and_then(|design| design.tolerances);
+        self.gdt_standard.or(design).unwrap_or_else(|| {
             let iso = self.sheets.first().is_some_and(|sheet| {
                 matches!(
                     sheet.sheet.size,

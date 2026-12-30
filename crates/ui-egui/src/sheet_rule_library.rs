@@ -200,8 +200,8 @@ pub(crate) fn rows(host: &mut impl crate::dialogs::tool_body::ToolBody, d: &mut 
             state.material = material.to_owned();
         }
         if !state.material.is_empty() {
-            // Gauges or metric thicknesses: an inch design lists gauges first, any other metric.
-            let inches = matches!(doc.units.trim(), "in" | "inch" | "ft");
+            // Gauges or metric thicknesses: an inch design, or one set to ASME, lists gauges first.
+            let inches = doc.first_choice() == solidcraft_engine::doc::design_standard::FirstChoice::Inch;
             let series = state.series.unwrap_or(if inches { 0 } else { 1 });
             let names = SERIES_KEYS.map(tr_by_id);
             let chosen_series = crate::tool_form::presets::pick(

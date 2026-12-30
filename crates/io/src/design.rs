@@ -2543,6 +2543,7 @@ fn read_document_within<R: Read + Seek>(reader: &mut PackageReader<R>, record_bo
     doc.container_generator = generator;
     let (drawings, kept) = drawing::read(reader)?;
     doc.drawings = drawings;
+    doc.share_design_standard();
     // A drawing a newer build saved that this build can't read is kept as it came: the rest of the
     // design opens, the notice names it, and saving writes it and its parts back.
     if !kept.is_empty() {

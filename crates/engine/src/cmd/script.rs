@@ -675,7 +675,7 @@ script_fields! {
     reported: [
         appearances, identification, canvases, point_clouds, print_faces, named_views, home_view, saved_sections, cable_routes,
         browser_groups, browser_order, timeline_groups, visibility, hidden_sketch_copies, drawings, notes, design_notes, annotations,
-        welds, weld_execution_class, weld_standard, weld_symbol_look, named_selections, gears, collision_shapes, material_contacts,
+        welds, weld_execution_class, weld_standard, design_standard, weld_symbol_look, named_selections, gears, collision_shapes, material_contacts,
         edgeless_bodies, triangle_edge_bodies, massless_bodies, body_masses, plane_extents, view_frame, plugin_data, render,
         bend_notes, plugin_screens, file_materials,
     ],
@@ -749,6 +749,7 @@ fn timeline_steps(
         (doc.annotations.is_empty(), "model annotations"),
         (doc.welds.is_empty() && doc.weld_execution_class.is_none(), "welds"),
         (doc.weld_standard.is_none(), "weld standard (weld.standard)"),
+        (doc.design_standard.is_none(), "the design's standard (document.standards)"),
         (doc.weld_symbol_look.is_none(), "weld symbol appearance (weld.symbol.look)"),
         (doc.massless_bodies.is_empty(), "bodies excluded from mass (body.mass)"),
         (doc.body_masses.is_empty(), "masses given to bodies (body.mass)"),

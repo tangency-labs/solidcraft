@@ -1630,6 +1630,7 @@ fn finish_decode(
         d.load_warnings.extend(drawing.load_warnings.iter().cloned());
     }
     d.drawings = crate::drawing::in_design(drawings).map_err(|e| DocError::Invalid(format!("damaged design: {e}")))?;
+    d.share_design_standard();
     // A drawing's sketch with a group saved open opens with it closed, as the design's do.
     for drawing in &mut d.drawings {
         if drawing.sketches.iter().any(|r| r.sketch.open_group_now().is_some()) {

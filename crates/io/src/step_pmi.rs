@@ -30,7 +30,7 @@ use solidcraft_doc::ModelBody;
 use solidcraft_doc::annotations::{AnnotationPlane, Annotations, ModelControls, annotated_face, annotated_face_match};
 use solidcraft_doc::model_ref::{ModelEdge, ModelFace, Status};
 use solidcraft_doc::sketch_pmi::{End, On, SketchPmi};
-use solidcraft_geom::gdt::{Characteristic, MaterialModifier, ZoneShape};
+use solidcraft_geom::gdt::{Characteristic, MaterialModifier, Standard, ZoneShape};
 use solidcraft_kernel::{
     FaceSurface, PmiDatum, PmiDatumRef, PmiDimension, PmiEdge, PmiFace, PmiFit, PmiItem, PmiMaterial, PmiMeasured, PmiQualifier, PmiSize,
     PmiTolerance, PmiToleranceKind, PmiVertex, PmiZone, StepPmi,
@@ -405,8 +405,9 @@ fn items(bodies: &[&ModelBody], plane: &AnnotationPlane, controls: &ModelControl
 }
 
 /// The PMI for `annotations` and the sketch dimensions `sketches` on the export's `bodies` (in
-/// export order), and the report of what it leaves out.
-pub(crate) fn step_pmi(annotations: &Annotations, sketches: &[SketchPmi], units: &str, bodies: &[&ModelBody]) -> (StepPmi, PmiReport) {
+/// export order), and the report of what it leaves out. `design` is the standard of the components
+/// that chose none.
+pub(crate) fn step_pmi(annotations: &Annotations, sketches: &[SketchPmi], design: Standard, bodies: &[&ModelBody]) -> (StepPmi, PmiReport) {
     let mut pmi = StepPmi::default();
     let mut report = PmiReport::default();
     // Datums on a Ø or R dimension that is written: (plane, dimension id, letters). The dimension
@@ -450,7 +451,7 @@ pub(crate) fn step_pmi(annotations: &Annotations, sketches: &[SketchPmi], units:
         }
     }
     for plane in &annotations.planes {
-        let standard = annotations.standard_in_use(plane.component, units);
+        let standard = annotations.standard_in_use(plane.component, design);
         for f in &plane.frames {
             let what = format!("{} frame {} on {}", f.characteristic.text(), f.id, plane.name);
             let written = (|| {

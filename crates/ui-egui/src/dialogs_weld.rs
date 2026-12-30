@@ -907,8 +907,8 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<crate::selection::Se
         let doc = &app.session.doc;
         let unit = crate::length_input::unit(doc).to_owned();
         state.panel.in_unit(unit_of(doc), |mm| crate::length_input::default(doc, mm).trim_end_matches(unit.as_str()).trim().to_owned());
-        state.panel.symbol_standard = if let Some(standard) = &app.session.doc.weld_standard {
-            standard.clone()
+        state.panel.symbol_standard = if let Some(standard) = app.session.doc.weld_standard_in_use() {
+            standard.to_owned()
         } else if solidcraft_engine::doc::weld::SYMBOL_STANDARDS.contains(&app.preferences.weld_symbol_standard.as_str()) {
             app.preferences.weld_symbol_standard.clone()
         } else {

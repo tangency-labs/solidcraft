@@ -333,6 +333,10 @@ pub struct Drawing {
     /// Imported or original pattern snapshots; names need not be unique.
     #[serde(default, skip_serializing_if = "Vec::is_empty", serialize_with = "fill::serialize_patterns")]
     pub patterns: Vec<Arc<PatternSnapshot>>,
+    /// What its design's one standard gives it ([`crate::Document::share_design_standard`]): the
+    /// design saves it.
+    #[serde(skip)]
+    pub design_standard: Option<Arc<crate::design_standard::ForDrawings>>,
     /// Set when a newer SolidCraft saved the file this came from.
     #[serde(skip)]
     pub newer_file: Option<Arc<NewerDrawing>>,
@@ -718,6 +722,7 @@ impl Drawing {
             datum_features: ById::default(),
             weld_annotations: ById::default(),
             revisions: Arc::default(),
+            design_standard: None,
             newer_file: None,
             load_warnings: Vec::new(),
             sketches: Vec::new(),
@@ -728,9 +733,15 @@ impl Drawing {
         Ok(drawing)
     }
 
-    /// The saved profile, or the built-in for a drawing's standard when it has no profile.
+    /// Its design's profile, when neither a profile nor a standard was chosen for the drawing.
+    fn design_profile(&self) -> Option<&DraftingProfile> {
+        self.design_standard.as_ref().filter(|_| self.gdt_standard.is_none())?.numbers.as_ref()
+    }
+
+    /// The saved profile, or the built-in for a drawing's standard when it has no profile, or its
+    /// design's when it has no standard either.
     pub fn drafting_profile(&self) -> &DraftingProfile {
-        self.drafting_profile.as_ref().unwrap_or_else(|| {
+        self.drafting_profile.as_ref().or_else(|| self.design_profile()).unwrap_or_else(|| {
             use solidcraft_geom::gdt::Standard;
             let [default, _, asme] = DraftingProfile::built_ins();
             match self.gdt_standard_in_use() {
@@ -1310,9 +1321,10 @@ impl Drawing {
         use solidcraft_geom::gdt::Standard;
 
         // A saved profile (even one with no zone override) takes precedence. Without it,
-        // use only an explicitly set standard. Paper size must not move existing borders.
+        // use only an explicitly set standard, the drawing's or its design's. Paper size must not
+        // move existing borders.
         let [default, _, asme] = DraftingProfile::built_ins();
-        let profile = self.drafting_profile.as_ref().unwrap_or(match self.gdt_standard {
+        let profile = self.drafting_profile.as_ref().or_else(|| self.design_profile()).unwrap_or(match self.gdt_standard {
             Some(Standard::AsmeY14_5_2018) => asme,
             Some(Standard::Iso1101_2017Iso5459_2024) => default,
             None => default,
@@ -1788,6 +1800,7 @@ impl DrawingWire<'_> {
             sketches: self.sketches,
             fills: self.fills,
             patterns: self.patterns,
+            design_standard: None,
             newer_file: None,
             load_warnings: Vec::new(),
         };

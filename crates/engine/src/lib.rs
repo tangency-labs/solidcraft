@@ -10446,6 +10446,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         annotations,
         welds,
         weld_standard,
+        design_standard,
         weld_bodies,
         weld_symbol_look,
         weld_execution_class,
@@ -10528,6 +10529,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *annotations == b.annotations
         && *welds == b.welds
         && *weld_standard == b.weld_standard
+        && *design_standard == b.design_standard
         && *weld_bodies == b.weld_bodies
         && *weld_symbol_look == b.weld_symbol_look
         && *weld_execution_class == b.weld_execution_class
