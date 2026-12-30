@@ -87,6 +87,9 @@ pub struct WeldLibraryChanged {
     pub procedures: usize,
     /// How many fillers it holds now.
     pub fillers: usize,
+    /// Told once, where the library held welders' certificates: they are kept no more, and which file has them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
@@ -129,6 +132,9 @@ pub struct WeldLibraryImported {
     pub skipped: Vec<String>,
     /// The same in both.
     pub unchanged: Vec<String>,
+    /// Told once, where the library held welders' certificates: they are kept no more, and which file has them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }

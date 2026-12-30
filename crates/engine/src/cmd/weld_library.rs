@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use solidcraft_doc::weld_procedure::{Filler, MAX_PROCEDURES, WeldProcedure, origin_valid};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read;
+use std::io::{Read, Write as _};
 use std::path::{Path, PathBuf};
 
 const FILE: &str = "weld-library.json";
@@ -31,6 +31,10 @@ const FORMAT: &str = "solidcraft-weld-library";
 const VERSION: u32 = 3;
 /// The version that has everything but origins, which a library without procedures is still written as.
 const VERSION_WITHOUT_ORIGINS: u32 = 1;
+/// Beside the library: the file as it was, before the first change to one that holds welders' certificates.
+const KEPT: &str = "weld-library-with-certificates";
+/// The names tried for that copy, for none that is there is written over.
+const KEPT_NAMES: usize = 20;
 /// The largest file read or written, as a sheet metal rule pack's.
 const MAX_FILE_BYTES: usize = 1 << 20;
 
@@ -63,7 +67,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<WeldLibraryChanged>)
         .params(concat!(
             "procedure?: as weld.procedure.set's; filler?: {designation, form?, product?, diameter_mm?, handling?, density?}; one or both ",
-            "→ procedures, fillers: how many the library holds. In place of the one of its number or designation; no design is changed"
+            "→ procedures, fillers: how many the library holds, warning?. In place of the one of its number or designation; no design is changed"
         )),
     CommandSpec::new("weld.library.delete", "Delete from Weld Library", crate::checked!("weld.library.delete", delete))
         .icon("delete")
@@ -71,7 +75,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&DELETE)
         .output(output_schema_for::<WeldLibraryChanged>)
-        .params("procedure?: number; filler?: designation; one or both → procedures, fillers: how many are left. Designs keep their copies"),
+        .params(
+            "procedure?: number; filler?: designation; one or both → procedures, fillers: how many are left, warning?. Designs keep their copies",
+        ),
     CommandSpec::new("weld.library.apply", "Apply from Weld Library", crate::checked!("weld.library.apply", apply))
         .icon("weld")
         .contract(&APPLY)
@@ -98,7 +104,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<WeldLibraryImported>)
         .params(concat!(
             "path?|text?: a weld library file (JSON); replace?: true takes the file's where yours of that name says something else → ",
-            "added, replaced, skipped, unchanged: numbers and designations. All of the file or, where it is not valid, nothing"
+            "added, replaced, skipped, unchanged: numbers and designations, warning?. All of the file or, where it is not valid, nothing"
         )),
     CommandSpec::new("weld.library.export", "Export Weld Library", crate::checked!("weld.library.export", export))
         .icon("weld")
@@ -222,8 +228,13 @@ impl Library {
 
     /// The library in the file at `path`; an empty one where there is none.
     pub(super) fn load(path: &Path) -> std::result::Result<Self, String> {
+        Self::bytes(path)?.map_or_else(|| Ok(Self::default()), |bytes| Self::parse(&bytes))
+    }
+
+    /// The file at `path` as it is, up to a little over the most a library may have; none where there is none.
+    fn bytes(path: &Path) -> std::result::Result<Option<Vec<u8>>, String> {
         match std::fs::symlink_metadata(path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.to_string()),
             // (a link neither: it is not followed on writing)
             Ok(meta) if !meta.is_file() => return Err("it is not a regular file".into()),
@@ -232,11 +243,11 @@ impl Library {
         let mut bytes = Vec::new();
         let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
         file.take(MAX_FILE_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-        Self::parse(&bytes)
+        Ok(Some(bytes))
     }
 
     fn counts(&self) -> WeldLibraryChanged {
-        WeldLibraryChanged { procedures: self.procedures.len(), fillers: self.fillers.len(), param_warnings: Vec::new() }
+        WeldLibraryChanged { procedures: self.procedures.len(), fillers: self.fillers.len(), warning: None, param_warnings: Vec::new() }
     }
 }
 
@@ -293,8 +304,52 @@ pub(super) fn opened(s: &Session) -> Result<Library> {
     Library::load(&path).map_err(|why| trouble(&path, why))
 }
 
-/// `edit` made to the library and written, whole or not at all, while no other SolidCraft changes it.
-pub(super) fn change<T>(s: &Session, edit: impl FnOnce(&mut Library) -> Result<T>) -> Result<T> {
+/// Whether the library file `bytes` holds welders' certificates, which this SolidCraft does not write again.
+fn holds_certificates(bytes: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Old {
+        #[serde(default)]
+        certificates: Value,
+    }
+    let bytes = bytes.strip_prefix("\u{feff}".as_bytes()).unwrap_or(bytes);
+    let old = serde_json::from_slice::<Old>(bytes).map(|old| old.certificates).unwrap_or_default();
+    !old.is_null() && old.as_array().is_none_or(|own| !own.is_empty())
+}
+
+/// The library's file at `path`, whose content is `bytes`, kept as it is in a file beside it, and that file's name. None
+/// that is there is written over; one with the same content, from a change that failed after it, is taken for the copy.
+fn keep_as_it_was(path: &Path, bytes: &[u8]) -> std::result::Result<String, String> {
+    for n in 1..=KEPT_NAMES {
+        let name = if n == 1 { format!("{KEPT}.json") } else { format!("{KEPT}-{n}.json") };
+        let copy = path.with_file_name(&name);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&copy) {
+            Ok(mut file) => {
+                let written = std::fs::metadata(path)
+                    .and_then(|own| file.set_permissions(own.permissions()))
+                    .and_then(|()| file.write_all(bytes))
+                    .and_then(|()| file.sync_all());
+                if let Err(e) = written {
+                    // (half a copy is none; it is this call's own file)
+                    drop(file);
+                    let _ = std::fs::remove_file(&copy);
+                    return Err(e.to_string());
+                }
+                return Ok(name);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if Library::bytes(&copy).is_ok_and(|there| there.as_deref() == Some(bytes)) {
+                    return Ok(name);
+                }
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err("there are too many such files already".into())
+}
+
+/// `edit` made to the library and written, whole or not at all, while no other SolidCraft changes it. The second is what
+/// to tell the user: once, where the file held welders' certificates, that they are kept no more and where the old file is.
+pub(super) fn change<T>(s: &Session, edit: impl FnOnce(&mut Library) -> Result<T>) -> Result<(T, Option<String>)> {
     if s.plugin_state.preview {
         return Err(EngineError::Other("a plugin's preview cannot change your weld library".into()));
     }
@@ -315,8 +370,10 @@ pub(super) fn change<T>(s: &Session, edit: impl FnOnce(&mut Library) -> Result<T
         std::fs::TryLockError::WouldBlock => trouble(&path, "another SolidCraft is changing it now; try again"),
         std::fs::TryLockError::Error(e) => trouble(&path, e),
     })?;
-    let mut library = Library::load(&path).map_err(|why| trouble(&path, why))?;
+    let held = Library::bytes(&path).map_err(|why| trouble(&path, why))?;
+    let mut library = held.as_deref().map_or_else(|| Ok(Library::default()), Library::parse).map_err(|why| trouble(&path, why))?;
     let before = library.clone();
+    let mut told = None;
     let made = edit(&mut library)?;
     if library != before {
         library.mark();
@@ -325,9 +382,17 @@ pub(super) fn change<T>(s: &Session, edit: impl FnOnce(&mut Library) -> Result<T
         if text.len() > MAX_FILE_BYTES {
             return Err(trouble(&path, "it would be over 1 MiB"));
         }
+        if let Some(held) = held.filter(|held| holds_certificates(held)) {
+            let kept = keep_as_it_was(&path, &held);
+            let kept =
+                kept.map_err(|why| trouble(&path, format!("nothing was changed, for the file with its certificates could not be copied: {why}")))?;
+            told = Some(format!(
+                "Welders' certificates are no longer kept in your weld library. The file as it was, with them, is {kept} in the same folder"
+            ));
+        }
         solidcraft_io::safe_write::write_atomic_no_follow(&path, text.as_bytes()).map_err(|e| trouble(&path, e))?;
     }
-    Ok(made)
+    Ok((made, told))
 }
 
 /// `new` in `list`, in place of the one `same` as it.
@@ -378,7 +443,7 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(filler) = &filler {
         filler.validate().map_err(|why| bad(CMD, why))?;
     }
-    let counts = change(s, |library| {
+    let (counts, warning) = change(s, |library| {
         if let Some(procedure) = procedure {
             put(&mut library.procedures, procedure, same_number);
         }
@@ -387,7 +452,7 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Ok(library.counts())
     })?;
-    reply(CMD, &counts)
+    reply(CMD, &WeldLibraryChanged { warning, ..counts })
 }
 
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
@@ -409,8 +474,8 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // looked for first: a refusal leaves no folder and no lock file behind
     remove(&mut opened(s)?)?;
-    let counts = change(s, remove)?;
-    reply(CMD, &counts)
+    let (counts, warning) = change(s, remove)?;
+    reply(CMD, &WeldLibraryChanged { warning, ..counts })
 }
 
 fn check(s: &mut Session, p: &Value) -> Result<Value> {
@@ -469,7 +534,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         // nothing to take, nothing written
         return reply(CMD, &WeldLibraryImported::default());
     }
-    let told = change(s, |library| {
+    let (told, warning) = change(s, |library| {
         let mut told = WeldLibraryImported::default();
         merge(&mut library.procedures, theirs.procedures, same_number, |procedure| procedure.number.clone(), params.replace, &mut told);
         // (a procedure that was here keeps the mark it has)
@@ -479,7 +544,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         merge(&mut library.fillers, theirs.fillers, same_designation, |filler| filler.designation.clone(), params.replace, &mut told);
         Ok(told)
     })?;
-    reply(CMD, &told)
+    reply(CMD, &WeldLibraryImported { warning, ..told })
 }
 
 fn export(s: &mut Session, p: &Value) -> Result<Value> {

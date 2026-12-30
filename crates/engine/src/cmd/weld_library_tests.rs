@@ -216,7 +216,7 @@ fn a_change_says_in_its_schema_that_it_needs_values() {
 }
 
 /// A library from a build that kept welders' certificates still opens, with its procedures and fillers. Of a certificate
-/// nothing is read, told or written again: SolidCraft keeps no data about people.
+/// nothing is read or told, and none is in the library again: SolidCraft keeps no data about people.
 #[test]
 fn a_library_that_holds_certificates_opens_without_them() {
     let profile = Profile::new("certificates");
@@ -239,7 +239,8 @@ fn a_library_that_holds_certificates_opens_without_them() {
     assert_eq!((&exported["procedures"], &exported["fillers"]), (&json!(1), &json!(1)));
     assert!(!people(&held.to_string()) && !people(&exported.to_string()), "{held} {exported}");
     // gone from the file with the next change to it, and what else it held stays
-    s.execute("weld.library.set", &json!({"filler": {"designation": "ISO 636-A W 3Si1"}})).unwrap();
+    let changed = s.execute("weld.library.set", &json!({"filler": {"designation": "ISO 636-A W 3Si1"}})).unwrap();
+    assert!(changed["warning"].is_string() && !["W-07", "C-1", "Example Welder"].iter().any(|word| changed.to_string().contains(word)), "{changed}");
     let kept = std::fs::read_to_string(profile.file()).unwrap();
     assert!(!people(&kept) && kept.contains("0123456789abcdef0123456789abcdef"), "{kept}");
     assert_eq!(listed(&mut s)["fillers"].as_array().map(Vec::len), Some(2));
@@ -253,6 +254,71 @@ fn a_library_that_holds_certificates_opens_without_them() {
     }
     assert_eq!(listed(&mut b)["procedures"][0]["procedure"], wps("135"));
     assert!(!people(&std::fs::read_to_string(theirs.file()).unwrap()));
+}
+
+/// A library file of a build that kept welders' certificates.
+fn with_certificates() -> String {
+    // (spaced as no writer here does it: a copy written anew would show)
+    let own = r#"{"welder_id":   "W-07", "certificate_no": "C-1"}"#;
+    format!(r#"{{"format": "solidcraft-weld-library", "version": 2,  "fillers": [{{"designation": "Made Up 70"}}], "certificates": [{own}]}}"#)
+}
+
+/// The certificates are the user's records: before the first change to such a library its file is kept as it was under
+/// another name, over no other file, and that is told once.
+#[test]
+fn a_library_that_held_certificates_is_kept_as_it_was_before_its_first_change() {
+    let profile = Profile::new("certificates-kept");
+    let mut s = profile.session();
+    let (first, second) = (profile.0.join("weld-library-with-certificates.json"), profile.0.join("weld-library-with-certificates-2.json"));
+    std::fs::create_dir_all(&profile.0).unwrap();
+    std::fs::write(profile.file(), with_certificates()).unwrap();
+    std::fs::write(&first, "an older copy").unwrap();
+
+    // looking, and a change that changes nothing, leave all as it is
+    listed(&mut s);
+    let set = |s: &mut Session, filler: &str| {
+        run(s, "weld.library.set", json!({"filler": {"designation": filler}}), output_schema_for::<WeldLibraryChanged>())["warning"].clone()
+    };
+    assert_eq!(set(&mut s, "Made Up 70"), Value::Null);
+    assert!(!second.exists() && std::fs::read_to_string(profile.file()).unwrap() == with_certificates());
+
+    let told = set(&mut s, "Made Up 80");
+    let told = told.as_str().expect("the first change tells it");
+    assert!(told.contains("no longer kept") && told.contains("weld-library-with-certificates-2.json"), "{told}");
+    assert!(!told.contains(&*profile.0.to_string_lossy()), "the folder has the user's name in it: {told}");
+    assert_eq!(std::fs::read_to_string(&second).unwrap(), with_certificates());
+    assert_eq!(std::fs::read_to_string(&first).unwrap(), "an older copy");
+    assert!(!std::fs::read_to_string(profile.file()).unwrap().contains("W-07"));
+
+    // once: there are none in it any more
+    assert_eq!(set(&mut s, "Made Up 90"), Value::Null);
+    assert_eq!(listed(&mut s)["fillers"].as_array().map(Vec::len), Some(3));
+    assert!(!profile.0.join("weld-library-with-certificates-3.json").exists());
+}
+
+/// Where that copy cannot be written the library is not changed either, and why is told: here every name for it is taken.
+#[test]
+fn a_library_whose_certificates_cannot_be_kept_is_not_changed() {
+    let profile = Profile::new("certificates-not-kept");
+    let mut s = profile.session();
+    std::fs::create_dir_all(&profile.0).unwrap();
+    std::fs::write(profile.file(), with_certificates()).unwrap();
+    for n in 1..=super::KEPT_NAMES {
+        let name = if n == 1 { "weld-library-with-certificates.json".to_owned() } else { format!("weld-library-with-certificates-{n}.json") };
+        std::fs::write(profile.0.join(name), "another").unwrap();
+    }
+    for (id, p) in [
+        ("weld.library.set", json!({"filler": {"designation": "Made Up 80"}})),
+        ("weld.library.delete", json!({"filler": "Made Up 70"})),
+        (
+            "weld.library.import",
+            json!({"text": r#"{"format": "solidcraft-weld-library", "version": 1, "fillers": [{"designation": "Made Up 80"}]}"#}),
+        ),
+    ] {
+        let refused = s.execute(id, &p).unwrap_err().to_string();
+        assert!(refused.contains("nothing was changed") && refused.contains("too many such files"), "{id}: {refused}");
+        assert_eq!(std::fs::read_to_string(profile.file()).unwrap(), with_certificates(), "{id}");
+    }
 }
 
 /// The library is the user's, not the design's: a plugin reaches it only with the `app` permission.

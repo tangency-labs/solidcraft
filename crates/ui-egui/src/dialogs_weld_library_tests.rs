@@ -158,3 +158,26 @@ fn the_welds_folder_s_menu_has_a_form_once_the_library_holds_something_w72() {
     run_item(&mut app, &form, egui::Pos2::ZERO);
     assert!(app.dialog.as_ref().is_some_and(|d| matches!(&d.kind, Kind::WeldLibrary(_))));
 }
+
+/// A library from a build that kept welders' certificates: at the first change the window says, until dismissed and in the
+/// user's language, that they are kept no more and which file has them.
+#[test]
+fn the_window_says_once_where_a_library_s_certificates_are() {
+    let (mut app, folder) = app("certificates");
+    std::fs::create_dir_all(&folder.0).unwrap();
+    let old = r#"{"format": "solidcraft-weld-library", "version": 2, "certificates": [{"welder_id": "W-07", "certificate_no": "C-1"}]}"#;
+    std::fs::write(folder.0.join("weld-library.json"), old).unwrap();
+    app.preferences.language = "de".into();
+    let enter = |app: &mut SolveApp, number: &str| {
+        app.status = None;
+        let mut d = Dialog::for_command(app, SET).unwrap();
+        drawn(app, &mut d, Hand { types: &[("number", number)], ..Hand::default() });
+        run_dialog(app, &d).unwrap();
+        app.status.clone().map(|(text, ..)| text).unwrap_or_default()
+    };
+    let told = enter(&mut app, "WPS-1");
+    assert!(told.contains("nicht mehr") && told.contains("weld-library-with-certificates.json"), "{told}");
+    assert!(app.status_sticky_at.is_some());
+    assert_eq!(std::fs::read_to_string(folder.0.join("weld-library-with-certificates.json")).unwrap(), old);
+    assert!(!enter(&mut app, "WPS-2").contains("weld-library-with-certificates"));
+}

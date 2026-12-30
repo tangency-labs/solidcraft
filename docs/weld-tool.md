@@ -320,7 +320,8 @@ that is not listed by its name and may be of the group covered. A part's materia
 Nothing is changed, and a weld outside its procedure is never refused.
 
 Once your library holds a procedure or filler, the Welds folder's right-click menu has **Weld Procedures and
-Fillers**. The library keeps no certificates of welders, for they are data about people.
+Fillers**. The library keeps no certificates of welders, for they are data about people. If yours holds some, from a
+test build, the first change to it leaves the old file beside it as `weld-library-with-certificates.json` and says so.
 
 A procedure's note, manufacturer and WPQR number and a weld's label or tail
 go with the design, so name nobody there.

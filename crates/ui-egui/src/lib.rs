@@ -3314,6 +3314,13 @@ impl SolveApp {
             if !over.is_empty() {
                 self.set_localized_status(over.join(" "), false);
             }
+            // (once, at the first change to a library that held welders' certificates: it stays until dismissed)
+            if id.starts_with("weld.library.")
+                && let Some(kept) = v.get("warning").and_then(Value::as_str)
+            {
+                let kept = words(kept);
+                self.set_localized_status_sticky(kept);
+            }
             if id == "view.render_inspector" {
                 if v.get("visible").and_then(Value::as_bool).unwrap_or(true) {
                     render_workspace::reveal_inspector(self);

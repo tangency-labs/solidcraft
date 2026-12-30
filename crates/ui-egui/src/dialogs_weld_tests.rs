@@ -1921,7 +1921,7 @@ fn a_weld_command_s_refusals_are_told_in_the_user_s_language_h117() {
             texts.push((id.to_owned(), text.to_owned()));
         }
     });
-    assert_eq!(texts.len(), 100);
+    assert_eq!(texts.len(), 103);
     for (id, text) in &texts {
         let names = text.split('{').skip(1).filter_map(|part| part.split_once('}').map(|(name, _)| name));
         let values: Vec<(&str, &str)> = names.map(|name| (name, "1.5 mm")).collect();

@@ -49,7 +49,11 @@ The procedure below is made up.
 ### Welders' certificates
 
 SolidCraft keeps no data about people. A file that holds `certificates`, as test builds wrote them in
-version 2 or 3, still opens: they are not read, and are gone from your library with the next change to it.
+version 2 or 3, still opens with its procedures and fillers: the certificates are not read. Before the first
+change to such a library SolidCraft keeps the file as it was beside it, as
+`weld-library-with-certificates.json` (with `-2`, `-3`, … where that name is taken: no file is written
+over), and says so once. If that copy cannot be written, the library is not changed either, and the message
+says why. A shared file with certificates is not changed by importing it; they are not taken in.
 
 ### Origins (version 3)
 
