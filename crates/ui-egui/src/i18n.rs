@@ -249,6 +249,40 @@ fn tessellation_hint(locale: Locale, text: &str) -> Option<String> {
     Some(format!("{} — {}{reason}", locale.given_name(body), locale.text(id)))
 }
 
+/// What Create Components from Bodies says of a history that stays, wholly or in part (#37135). The
+/// names in it are shown as they are.
+fn history_stays(locale: Locale, text: &str) -> Option<String> {
+    const MARK: &str = "\u{1}";
+    // The names `text` has where the English message `id` has `args`, in the order they stand there.
+    let names = |id: &str, args: &[&str]| -> Option<Vec<&str>> {
+        let marks: Vec<(&str, &str)> = args.iter().map(|arg| (*arg, MARK)).collect();
+        let english = Locale::new(&ENGLISH).format(id, &marks);
+        let mut fixed = english.split(MARK);
+        let mut rest = text.strip_prefix(fixed.next()?)?;
+        let fixed: Vec<&str> = fixed.collect();
+        let (last, middle) = fixed.split_last()?;
+        let mut found = Vec::new();
+        for part in middle {
+            let (name, after) = rest.split_once(part)?;
+            found.push(name);
+            rest = after;
+        }
+        found.push(rest.strip_suffix(last)?);
+        Some(found)
+    };
+    if let Some(&[feature, by]) = names("diagnostic.history_stays_used", &["feature", "by"]).as_deref() {
+        return Some(tr!(locale, "diagnostic.history_stays_used", feature = feature, by = by));
+    }
+    if let Some(&[feature]) = names("diagnostic.history_stays_suppressed", &["feature"]).as_deref() {
+        return Some(tr!(locale, "diagnostic.history_stays_suppressed", feature = feature));
+    }
+    if let Some(&[body, feature, other]) = names("diagnostic.history_left_shared", &["body", "feature", "other"]).as_deref() {
+        return Some(tr!(locale, "diagnostic.history_left_shared", body = body, feature = feature, other = other));
+    }
+    let [body, why] = names("diagnostic.history_left", &["body", "why"])?.try_into().ok()?;
+    Some(tr!(locale, "diagnostic.history_left", body = body, why = why))
+}
+
 /// An airfoil error ends in the hint. The filename may itself contain the same words.
 fn airfoil_binary_hint(locale: Locale, text: &str) -> Option<String> {
     let id = "diagnostic.airfoil_binary_file";
@@ -789,6 +823,9 @@ impl LocaleNames for Locale {
             return tr!(self, "diagnostic.bom_missing_suppressions", design = design);
         }
         if let Some(message) = save_warning(self, text) {
+            return message;
+        }
+        if let Some(message) = history_stays(self, text) {
             return message;
         }
         if let Some(message) = translated_detail(self, text, "error.emboss_plane_orientation") {
@@ -1420,6 +1457,25 @@ mod tests {
         assert_eq!(Locale::for_language("de").diagnostic(english), german);
         let prefix = "Turn: ";
         assert_eq!(Locale::for_language("de").diagnostic(&format!("{prefix}{english}")), format!("{prefix}{german}"));
+    }
+
+    /// Create Components from Bodies says in the app's language what stays of a history, with the
+    /// names as they are and a reason it doesn't know in English (#37135).
+    #[test]
+    fn what_stays_of_a_history_is_said_in_the_interface_language() {
+        install();
+        for (english, german) in [
+            ("Shared stays where it is: Up uses it too", "Shared bleibt, wo es ist: Up verwendet es auch"),
+            ("Slot is suppressed and stays where it is", "Slot ist unterdrückt und bleibt, wo es ist"),
+            (
+                "Seed (1) moved without its history: Row also builds or changes Seed",
+                "Seed (1) kam ohne seinen Verlauf mit: Row erzeugt oder ändert auch Seed",
+            ),
+            ("Rod moved without its history: no such part", "Rod kam ohne seinen Verlauf mit: no such part"),
+        ] {
+            assert_eq!(Locale::for_language("en").diagnostic(english), english);
+            assert_eq!(Locale::for_language("de").diagnostic(english), german);
+        }
     }
 
     #[test]

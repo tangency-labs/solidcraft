@@ -2540,8 +2540,9 @@ fn from_bodies_leaves_history_that_something_else_needs() {
     assert_eq!(owners_of(&s, &["Shared", "Down", "Up", "Cube", "Row"]), [0, of(0), of(1), 0, 0], "{made}");
     assert_eq!(made["components"][2]["feature"], json!(s.doc.features.last().unwrap().id), "the copy is transferred: {made}");
     let notices = made["notices"].as_array().unwrap();
-    assert_eq!(notices.len(), 1, "{made}");
-    let why = notices[0].as_str().unwrap();
+    assert_eq!(notices.len(), 2, "{made}");
+    assert_eq!(notices[0], "Shared stays where it is: Up uses it too", "said once: {made}");
+    let why = notices[1].as_str().unwrap();
     assert!(why.starts_with(&format!("{copy} moved without its history: Row also builds or changes ")), "{why}");
     assert_eq!(placed(&s), corners, "each body is where it was");
     assert!(s.doc.features.iter().all(|f| s.model.result(f.id).is_some_and(|r| r.error.is_none())));
@@ -2577,4 +2578,34 @@ fn from_bodies_with_history_inside_a_turned_component() {
     run(&mut s, "timeline.edit", json!({"feature": "Slab", "set": {"height": "9"}}));
     assert!(s.model.result(s.doc.find_feature("Rise").unwrap().id).is_some_and(|r| r.error.is_none()));
     assert_ne!(placed(&s)["Pole"], at["Pole"]);
+}
+
+/// With `history`, a body that took the name of one used up before is told from it, so neither
+/// one's features count as the other's, and a suppressed cut that stays is named (#37135).
+#[test]
+fn from_bodies_with_history_tells_a_reused_name_apart() {
+    let mut s = Session::default();
+    let post = |s: &mut Session, x: f64, body: &str, name: &str| {
+        run(s, "solid.box", json!({"length": 4, "width": 4, "height": 20, "corner": [x, 2, -5], "body_name": body, "name": name}));
+    };
+    run(&mut s, "solid.box", json!({"length": 40, "width": 10, "height": 6, "body_name": "Plate", "name": "Slab"}));
+    post(&mut s, 2.0, "Tool", "Drill");
+    run(&mut s, "solid.combine", json!({"target": "Plate", "tools": ["Tool"], "operation": "cut", "name": "Window"}));
+    post(&mut s, 60.0, "Tool", "Upright");
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [20, 2], "p1": [24, 6]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Outline", "distance": 9, "operation": "cut", "name": "Slot"}));
+    run(&mut s, "timeline.suppress", json!({"feature": "Slot", "suppressed": true}));
+    let corners = placed(&s);
+
+    let made = run(&mut s, "component.from_bodies", json!({"bodies": ["Plate", "Tool"], "history": true}));
+    assert_eq!(made["components"][0]["history"], json!(["Slab", "Drill", "Window"]), "{made}");
+    assert_eq!(made["components"][1]["history"], json!(["Upright"]), "{made}");
+    assert_eq!(made["notices"], json!(["Slot is suppressed and stays where it is"]), "{made}");
+    assert_eq!(placed(&s), corners, "each body is where it was");
+    // Switched on again outside the new component, the cut finds nothing there, so it is named.
+    run(&mut s, "timeline.suppress", json!({"feature": "Slot", "suppressed": false}));
+    let slot = s.doc.find_feature("Slot").unwrap().id;
+    assert!(s.model.result(slot).unwrap().error.as_ref().is_some_and(|e| e.contains("no body to cut")));
 }

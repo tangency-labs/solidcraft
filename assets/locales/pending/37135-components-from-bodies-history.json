@@ -1,33 +1,65 @@
 {
   "en": {
+    "diagnostic.history_left": "{body} moved without its history: {why}",
+    "diagnostic.history_left_shared": "{body} moved without its history: {feature} also builds or changes {other}",
+    "diagnostic.history_stays_suppressed": "{feature} is suppressed and stays where it is",
+    "diagnostic.history_stays_used": "{feature} stays where it is: {by} uses it too",
     "ui.components_from_bodies_history": "Move history along",
     "ui.components_from_bodies_history_hint": "The features and sketches that built each body go into its component too. History that something else depends on stays where it is, and a message says why."
   },
   "ar": {
+    "diagnostic.history_left": "نُقل {body} من دون سجله: {why}",
+    "diagnostic.history_left_shared": "نُقل {body} من دون سجله: {feature} ينشئ أو يغيّر {other} أيضًا",
+    "diagnostic.history_stays_suppressed": "{feature} معطّل ويبقى في مكانه",
+    "diagnostic.history_stays_used": "يبقى {feature} في مكانه: يستخدمه {by} أيضًا",
     "ui.components_from_bodies_history": "نقل السجل معه",
     "ui.components_from_bodies_history_hint": "تنتقل الميزات والرسومات التي أنشأت كل جسم إلى مكوّنه أيضًا. يبقى السجل الذي يعتمد عليه شيء آخر في مكانه، وتوضح رسالة السبب."
   },
   "de": {
+    "diagnostic.history_left": "{body} kam ohne seinen Verlauf mit: {why}",
+    "diagnostic.history_left_shared": "{body} kam ohne seinen Verlauf mit: {feature} erzeugt oder ändert auch {other}",
+    "diagnostic.history_stays_suppressed": "{feature} ist unterdrückt und bleibt, wo es ist",
+    "diagnostic.history_stays_used": "{feature} bleibt, wo es ist: {by} verwendet es auch",
     "ui.components_from_bodies_history": "Verlauf mitnehmen",
     "ui.components_from_bodies_history_hint": "Die Merkmale und Skizzen, aus denen jeder Körper entstand, kommen mit in seine Komponente. Ein Verlauf, von dem etwas anderes abhängt, bleibt, wo er ist, und eine Meldung nennt den Grund."
   },
   "he": {
+    "diagnostic.history_left": "{body} הועבר ללא ההיסטוריה שלו: {why}",
+    "diagnostic.history_left_shared": "{body} הועבר ללא ההיסטוריה שלו: {feature} גם בונה או משנה את {other}",
+    "diagnostic.history_stays_suppressed": "{feature} מושבת ונשאר במקומו",
+    "diagnostic.history_stays_used": "{feature} נשאר במקומו: גם {by} משתמש בו",
     "ui.components_from_bodies_history": "העברת ההיסטוריה יחד",
     "ui.components_from_bodies_history_hint": "הפיצ'רים והסקיצות שבנו כל גוף עוברות גם הן לרכיב שלו. היסטוריה שמשהו אחר תלוי בה נשארת במקומה, והודעה מסבירה מדוע."
   },
   "ja": {
+    "diagnostic.history_left": "{body} は履歴なしで移動しました: {why}",
+    "diagnostic.history_left_shared": "{body} は履歴なしで移動しました: {feature} は {other} も作成または変更します",
+    "diagnostic.history_stays_suppressed": "{feature} は抑制されているため元の場所に残ります",
+    "diagnostic.history_stays_used": "{feature} は元の場所に残ります: {by} も使用しています",
     "ui.components_from_bodies_history": "履歴も移動",
     "ui.components_from_bodies_history_hint": "各ボディを作成したフィーチャーとスケッチも、そのコンポーネントに移動します。他のものが依存している履歴は元の場所に残り、理由がメッセージで表示されます。"
   },
   "ko": {
+    "diagnostic.history_left": "{body}이(가) 기록 없이 이동했습니다: {why}",
+    "diagnostic.history_left_shared": "{body}이(가) 기록 없이 이동했습니다: {feature}이(가) {other}도 만들거나 변경합니다",
+    "diagnostic.history_stays_suppressed": "{feature}은(는) 비활성화되어 있어 그대로 남습니다",
+    "diagnostic.history_stays_used": "{feature}은(는) 그대로 남습니다: {by}에서도 사용합니다",
     "ui.components_from_bodies_history": "기록도 함께 이동",
     "ui.components_from_bodies_history_hint": "각 바디를 만든 피처와 스케치도 해당 구성 요소로 이동합니다. 다른 항목이 의존하는 기록은 그대로 남고, 그 이유가 메시지로 표시됩니다."
   },
   "vi": {
+    "diagnostic.history_left": "{body} đã được chuyển mà không kèm lịch sử: {why}",
+    "diagnostic.history_left_shared": "{body} đã được chuyển mà không kèm lịch sử: {feature} cũng tạo hoặc thay đổi {other}",
+    "diagnostic.history_stays_suppressed": "{feature} đang tạm nén và ở nguyên chỗ cũ",
+    "diagnostic.history_stays_used": "{feature} ở nguyên chỗ cũ: {by} cũng dùng nó",
     "ui.components_from_bodies_history": "Chuyển cả lịch sử",
     "ui.components_from_bodies_history_hint": "Các tính năng và bản phác thảo tạo nên mỗi vật thể cũng được chuyển vào thành phần của nó. Lịch sử mà thứ khác phụ thuộc vào sẽ ở nguyên chỗ cũ, và một thông báo cho biết lý do."
   },
   "zh": {
+    "diagnostic.history_left": "{body} 已移动，但不含其历史记录：{why}",
+    "diagnostic.history_left_shared": "{body} 已移动，但不含其历史记录：{feature} 还会创建或更改 {other}",
+    "diagnostic.history_stays_suppressed": "{feature} 已被抑制，保持原位",
+    "diagnostic.history_stays_used": "{feature} 保持原位：{by} 也在使用它",
     "ui.components_from_bodies_history": "同时移动历史记录",
     "ui.components_from_bodies_history_hint": "创建每个实体的特征和草图也会移入其组件。其他内容所依赖的历史记录保持原位，并会显示消息说明原因。"
   }
