@@ -40,6 +40,26 @@ pub(in crate::cmd) fn capture_centred(s: &Session, value: &Value, cmd: &str) -> 
     capture_attempt(s, value, cmd, false, IndexMode::Exact, true, None)
 }
 
+/// [`capture`] for a tool that takes a face as a plane of its own (a draft's plane, the plane a
+/// revolve turns to) and took any flat face before it followed one (#39321): a face that cannot
+/// keep an attachment still gives its plane, fixed where the face is now, with a note that says so.
+pub(in crate::cmd) fn capture_or_fixed(s: &Session, value: &Value, cmd: &str) -> Result<(PlaneRef, Option<&'static str>)> {
+    // An edit picks on the design before the feature, where the face can have another index.
+    let index = if s.redefining.is_some() { IndexMode::MayBeStale } else { IndexMode::Exact };
+    let refused = match capture_with(s, value, cmd, index) {
+        Ok(plane) => return Ok((plane, None)),
+        Err(refused) => refused,
+    };
+    let mut fixed = value.clone();
+    if let Some(pick) = fixed.as_object_mut() {
+        pick.insert("fixed".into(), Value::Bool(true));
+    }
+    match capture_with(s, &fixed, cmd, index) {
+        Ok(plane) => Ok((plane, Some("the picked face can't be found again when the model changes, so its plane stays where the face is now"))),
+        Err(_) => Err(refused),
+    }
+}
+
 /// Internal face-profile compatibility only; never exposed as a command parameter. `clicked` is
 /// where the user picked the face, in its body's own coordinates, when `value` has another point of it.
 pub(in crate::cmd) fn capture_internal(s: &Session, value: &Value, cmd: &str, clicked: Option<cad_values::Vec3>) -> Result<PlaneRef> {

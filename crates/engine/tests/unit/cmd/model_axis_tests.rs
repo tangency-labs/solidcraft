@@ -903,3 +903,51 @@ fn a_plane_at_angle_with_a_plane_follows_the_straight_edge_it_turns_about() {
         assert!((now.normal().z.abs() - 0.5_f64.sqrt()).abs() < 1e-9, "still 45°: {now:?}");
     }
 }
+
+/// A 10 × 5 section at x = 0, y 70 to 80, turned about Z towards +X until it meets the plane
+/// x = `a`: a point at radius r turns asin(a / r), and r · asin(a / r) has the antiderivative
+/// r² / 2 · asin(a / r) + a / 2 · sqrt(r² − a²).
+fn turned_to_plane(a: f64) -> f64 {
+    let part = |r: f64| r * r / 2.0 * (a / r).det_asin() + a / 2.0 * (r * r - a * a).sqrt();
+    5.0 * (part(80.0) - part(70.0))
+}
+
+#[test]
+fn a_revolve_to_a_flat_face_follows_the_face() {
+    let mut s = growing_block();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Section"}));
+    run(&mut s, "sketch.line", json!({"points": [[70, 0], [80, 0], [80, 5], [70, 5]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    // As the window sends the face it was picked on.
+    let index = {
+        let st = s.world_state().unwrap();
+        let body = &st.body("Block").unwrap().body;
+        let end = |i: &usize| {
+            matches!(solidcraft_kernel::face_surface(body, *i), Some(solidcraft_kernel::FaceSurface::Plane { point, normal })
+                if normal.x.abs() > 0.5 && (point.x - 40.0).abs() < 1e-9)
+        };
+        (0..6).find(end)
+    };
+    let to = json!({"face": [40, 15, 10], "body": "Block", "index": index.unwrap(), "path": []});
+    let axis = json!({"origin": [0, 0, 0], "dir": [0, 0, -1]});
+    let turn = |s: &mut Session, to: &Value, body: &str| {
+        run(s, "solid.revolve", json!({"sketch": "Section", "axis": axis, "to": to, "operation": "new", "name": body, "body_name": body}))
+    };
+    let made = turn(&mut s, &to, "Followed");
+    assert!(made["note"].is_null() && made["warning"].is_null(), "the face is kept: {made}");
+    // The point alone, as the window sent it before: a turn to the point, atan2(x, 15) from the
+    // section, which has always moved with the face it was picked on.
+    turn(&mut s, &json!([40, 15, 10]), "Older");
+    let to_point = |x: f64| 5.0 * (6400.0 - 4900.0) / 2.0 * x.det_atan2(15.0);
+    let check = |s: &Session, x: f64| {
+        for (body, want) in [("Followed", turned_to_plane(x)), ("Older", to_point(x))] {
+            assert!(rel(body_volume(s, body), want) < 1e-6, "{body} at {x}: {} against {want}", body_volume(s, body));
+        }
+    };
+    check(&s, 40.0);
+    let mut again = reopened(&s);
+    for s in [&mut s, &mut again] {
+        make_60_long(s);
+        check(s, 60.0);
+    }
+}

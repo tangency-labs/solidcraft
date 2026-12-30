@@ -297,6 +297,17 @@ pub fn face_plane(app: &SolveApp, selection: &Sel) -> Option<Value> {
     }
 }
 
+/// A flat face of an exact body as a tool that follows it takes it ([`face_plane`]); `None` for a
+/// curved face, and for a facet of a mesh body, which keeps no attachment.
+pub(crate) fn followed_face(app: &SolveApp, selection: &Sel) -> Option<Value> {
+    let Sel::Face { body, index, .. } = selection else { return None };
+    if crate::open_meshing::session_world(&app.session).body(body)?.body.is_mesh() {
+        return None;
+    }
+    crate::dialogs::planar_face(&app.session, body, *index)?;
+    face_plane(app, selection)
+}
+
 /// What a sketch's plane is, for the Redefine Sketch Plane panel: `XY`, a construction plane's
 /// name, or the plane it's offset from, turned from or flipped from (#5103).
 pub(crate) fn plane_description(doc: &solidcraft_engine::doc::Document, plane: &PlaneRef) -> String {

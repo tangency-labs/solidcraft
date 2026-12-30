@@ -12997,6 +12997,15 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 // keeps its reference when the pick is unchanged.
                 if let Some(kept) = d.extra.get(REVOLVE_TO_FACE).filter(|k| k.get("shown") == Some(&p["to"])).and_then(|k| k.get("send")) {
                     p["to"] = kept.clone();
+                } else if let Some(face) = d
+                    .inputs
+                    .iter()
+                    .find(|i| i.label == TO_OBJECT)
+                    .and_then(|i| i.items.first())
+                    .and_then(|x| crate::sketch_attachment_ui::followed_face(app, x))
+                {
+                    // A flat face picked: the revolve ends in its plane and follows it (#39321).
+                    p["to"] = face;
                 }
             }
             ("solid.revolve", p)

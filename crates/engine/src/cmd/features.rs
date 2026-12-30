@@ -3622,9 +3622,11 @@ fn revolve_body(s: &mut Session, p: &Value) -> Result<Value> {
     // ({face: [x, y, z]}), whose plane it ends in.
     // A face's plane is already in the active component's frame, as captured or as saved: it is
     // put in, with the point on it, after the rest of the feature is mapped there.
+    let mut fixed_note = None;
     let (to, to_ref, face_plane) = match p.get("to") {
         Some(v) if v.get("face").is_some() && vec3(v).is_none() => {
-            let plane = super::sketch::face::capture(s, v, cmd)?;
+            let (plane, note) = super::sketch::face::capture_or_fixed(s, v, cmd)?;
+            fixed_note = note;
             super::sketch::face::capture_positions(s, &plane)?;
             let at = match &plane {
                 PlaneRef::Face { at, .. } => *at,
@@ -3712,7 +3714,11 @@ fn revolve_body(s: &mut Session, p: &Value) -> Result<Value> {
         *to = Some(at);
         *to_ref = Some(plane);
     }
-    add_feature_in(s, &p, kind, false)
+    let mut reply = add_feature_in(s, &p, kind, false)?;
+    if let Some(note) = fixed_note {
+        append_reply_warning(&mut reply, note);
+    }
+    Ok(reply)
 }
 
 /// A revolve axis of `sketch` from its parameter: a sketch line id, the sketch's x or y axis (also
