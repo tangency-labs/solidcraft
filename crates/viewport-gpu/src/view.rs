@@ -5380,7 +5380,9 @@ const GHOST_BIAS: wgpu::DepthBiasState = wgpu::DepthBiasState { constant: 2 * FA
 
 /// What is drawn on the ground (its shadow and its contact shading): the ground lies just under
 /// the lowest body, closer than [`FACE_BIAS`] pushes that body's faces back, so it goes back
-/// twice as far and stays behind them (#44977).
+/// twice as far. That keeps it behind faces that lie along it, such as a sheet or the bottom of a
+/// bowl (#44977). A face much steeper to the view than the ground can still be covered along the
+/// edge where the two meet, for about a pixel: the face itself goes back by a pixel of its slope.
 const GROUND_BIAS: wgpu::DepthBiasState = wgpu::DepthBiasState { constant: 2 * FACE_STEPS, slope_scale: 2.0 * FACE_SLOPE, clamp: 0.0 };
 
 /// A pipeline that sets the depth of the viewport in a pass of `t`'s kind back to the far plane,
@@ -8918,13 +8920,14 @@ mod glass_tests {
         assert_shadow_stays_under_the_sheet(sc);
     }
 
-    /// A wall standing on the sheet just behind its middle darkens the sheet at its foot once, not
-    /// again for the ground under the sheet (#44977).
+    /// A wall standing on the sheet just behind its middle, and reaching past it, darkens the sheet
+    /// at its foot once, not again for the ground under the sheet (#44977). Beside the sheet it
+    /// darkens the ground.
     #[test]
     fn the_grounds_contact_shading_stays_under_a_sheet_lying_on_the_ground() {
         let mut walled = sheet_on_the_ground();
         let grey = walled.color([128, 128, 128, 255]);
-        for [x, z] in [[-4.0, 0.0], [4.0, 0.0], [4.0, 3.0], [-4.0, 0.0], [4.0, 3.0], [-4.0, 3.0]] {
+        for [x, z] in [[-8.0, 0.0], [8.0, 0.0], [8.0, 3.0], [-8.0, 0.0], [8.0, 3.0], [-8.0, 3.0]] {
             walled.tri([x, 0.3, z], [0.0, -1.0, 0.0], grey);
         }
         let mut grounded = walled.clone();
@@ -8932,9 +8935,11 @@ mod glass_tests {
         grounded.ground_ao = GroundAo::new(ground_bounds(4.0), f64::from(GROUND), up, 2.0);
         assert!(grounded.ground_ao.is_some(), "the ground the shading falls on");
         for (format, pixels) in over_the_ground(&[(walled.clone(), 0.0), (walled, 2.0), (grounded, 2.0)]) {
-            let [[unshaded, _], [shaded, _], [over_ground, _]] = pixels[..] else { panic!("three pictures") };
+            let [[unshaded, _], [shaded, background], [over_ground, beside]] = pixels[..] else { panic!("three pictures") };
             assert!(shaded[1] < unshaded[1], "{format:?}: the wall's foot is shaded: {shaded:?} against {unshaded:?}");
             assert_eq!(over_ground, shaded, "{format:?}: the ground's shading is not drawn over the sheet");
+            assert_eq!(background, [255; 4], "{format:?}: nothing beside the sheet without the ground");
+            assert!(beside[0] < 250, "{format:?}: the wall's foot is shaded on the ground beside the sheet: {beside:?}");
         }
     }
 
