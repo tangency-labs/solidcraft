@@ -56,7 +56,7 @@ use solidcore::blend::blend_corner::separate_ends::{
 };
 use solidcore::blend::blend_corner::{BlendCornerEvent, TurnChoice};
 use solidcore::blend::blend_refusal::{
-    chain_continuation, chains_among, chord_round_at_tangent_end, corner_touches,
+    chain_continuation, chains_among, chord_round_at_tangent_end, corner_touches, creases_first,
     law_corner_where_it_closes, swallowed_tangent_bridges, BlendRefusal, CornerTouches,
     NotBlendable, SetbackTooShortWhy,
 };
@@ -8800,6 +8800,49 @@ fn blend_routes(
         other => other,
     };
     let blended = match blended {
+        // (not upstream, tangency-labs/solidcraft#20516) an edge that runs on almost straight past a
+        // shallow crease, picked with the crease and without what it runs on into: it cannot end at
+        // the corner of the two, but on the crease's own blend it can, so the crease goes first
+        // ([`crease_before_edge`]). The refusal is named ([`Error::ContinuesInto`]) only by the
+        // caller, where no way builds the blend
+        Err(refused)
+            if (refused.is_generic_kernel_failure()
+                || matches!(
+                    refused,
+                    Error::BlendFailed { .. } | Error::ContinuesInto { .. }
+                ))
+                && in_turn == InTurn::No
+                && matches!(kind, Blend::Round | Blend::Chamfer)
+                && corners == Corners::Filled
+                && setbacks.is_empty()
+                && edges.len() > 1
+                && !estimated_sizes() =>
+        {
+            let asked = Asked {
+                order,
+                edges,
+                each: &each,
+                edge_turns,
+                split,
+            };
+            // the refusal's note, code and words, put back where this gives up
+            let note = crate::session::note();
+            let failed = crate::session::failed_so_far();
+            match crate::attempts::run_opt("ops.blend.crease_before_edge", || {
+                crease_before_edge(body, asked, kind, options)
+            }) {
+                Ok(Some(made)) => Ok(made),
+                Err(e) if stops_the_work(&e) => Err(e),
+                Ok(None) | Err(_) => {
+                    crate::session::note_back(note);
+                    crate::session::failure_back(failed);
+                    Err(refused)
+                }
+            }
+        }
+        other => other,
+    };
+    let blended = match blended {
         // (not upstream, tangency-labs/solidcraft#41982) blends that take a polygon face whole at
         // its limit, or nearly, though some of its sides stay sharp (a rib's long top edges and the
         // one at its end, at half its width): each blend alone, the bodies intersected
@@ -9170,6 +9213,78 @@ fn crossing_in_turns(
     let Some((out, made)) = held else {
         return Ok(None);
     };
+    if !body.take_from_unchanged(&out, seen) {
+        return Err(Error::ChangedMeanwhile);
+    }
+    Ok(Some(Blended {
+        dropped: vec![false; edges.len()],
+        holes: Vec::new(),
+        made,
+    }))
+}
+
+/// (tangency-labs/solidcraft#20516) The rounds or chamfers of `asked` where one of the edges bends
+/// so little at a crease it meets that it counts as running straight on, into an edge that is not
+/// asked: the blends of such creases first ([`creases_first`]), on a copy of `body`, then all the
+/// others, each ending on its crease's blend as it does where the crease was blended before.
+/// `body` takes the result. `None`, `body` untouched, where there is no such crease, a turn is
+/// refused or the turns leave some of an asked edge sharp ([`left_sharp`]).
+///
+/// # Errors
+/// The kernel's errors from reading the body; a turn's cancellation.
+fn crease_before_edge(
+    body: &Body,
+    asked: Asked<'_>,
+    kind: Blend,
+    options: BlendOptions,
+) -> Result<Option<Blended>> {
+    let Asked {
+        order,
+        edges,
+        each,
+        edge_turns,
+        split,
+    } = asked;
+    let Some(places) = native_places(body, order, edges)? else {
+        return Ok(None);
+    };
+    let first = measure_body("blend_crease_before_edge", body, |k, b| {
+        let native = b.edge_list();
+        let picked: Option<Vec<EdgeId>> = places.iter().map(|&p| native.get(p).copied()).collect();
+        let Some(picked) = picked else {
+            return Ok(Ok::<_, Error>(None));
+        };
+        Ok(Ok(creases_first(k, b, &picked, BAND_CHAIN_TANGENCY)?))
+    })??;
+    let Some(first) = first else {
+        return Ok(None);
+    };
+    let turn_of: Vec<Option<usize>> = first.iter().map(|&f| Some(usize::from(!f))).collect();
+    let turned = Turned {
+        places: &places,
+        turn_of: &turn_of,
+        build: TurnBuild::Blend {
+            kind,
+            each,
+            edge_turns,
+            options,
+            split,
+        },
+        caps: None,
+        whole: false,
+        strips: 0,
+        measured: false,
+        tag: SIDE_PICKED_ID,
+        alone: false,
+        later_contact: LaterContact::Allow,
+        feet: TurnFeet::AsMade,
+    };
+    let Some((out, made, seen)) = in_turns(body, turned, &[0, 1])? else {
+        return Ok(None);
+    };
+    if left_sharp(body, &places, &out)? {
+        return Ok(None);
+    }
     if !body.take_from_unchanged(&out, seen) {
         return Err(Error::ChangedMeanwhile);
     }

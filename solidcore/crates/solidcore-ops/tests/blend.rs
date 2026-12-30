@@ -13020,6 +13020,110 @@ fn a_round_whose_edge_runs_on_into_an_unpicked_one_is_refused_naming_both() {
     }
 }
 
+/// A plate 12 thick whose side at y = 0 bends out by `drop` over 50 at x = 40, in a crease; with
+/// `pocket`, a block with that plate taken out of its top.
+fn plate_with_a_shallow_crease(drop: f64, pocket: bool) -> Body {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    let outline = [
+        [0.0, 0.0, -6.0],
+        [40.0, 0.0, -6.0],
+        [90.0, -drop, -6.0],
+        [90.0, 20.0, -6.0],
+        [0.0, 20.0, -6.0],
+    ];
+    let sides: Vec<Curve> = (0..outline.len())
+        .map(|i| Curve::Line {
+            start: outline[i],
+            end: outline[(i + 1) % outline.len()],
+        })
+        .collect();
+    let up = [0.0, 0.0, 1.0];
+    let plate = extrude(&sides, up, 12.0, 0.0, DraftCorner::default(), true).unwrap();
+    if !pocket {
+        return plate;
+    }
+    let block = make_box([-20.0, -40.0, -20.0], [140.0, 80.0, 26.0]).unwrap();
+    boolean(block, plate, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// (tangency-labs/solidcraft#20516) An edge of the plate that runs on almost straight past the
+/// crease at its end, picked with the crease and without what it runs on into: the crease is
+/// blended first and the edge ends square on its blend, as in two steps. Refused before
+/// (`Error::ContinuesInto`). In the pocket the edge is the inside one and the crease the outside
+/// one, and every volume below changes its sign.
+///
+/// By hand, `t = atan(drop / 50)` the crease's turn:
+/// - the crease's round adds `r^2 (tan(t / 2) - t / 2)` over its length of 12, its chamfer
+///   `r^2 sin(t) / 2`;
+/// - each edge's round takes `r^2 (1 - pi / 4)` over its length less `r tan(t / 2)`, where the
+///   crease's round starts; its chamfer `r^2 / 2` over its length less `r`;
+/// - past the crease the plate's end is not square to the edge: `d` in from its side it comes
+///   `d tan(t)` sooner, which takes the section's moment about the side, `r^3 (5 / 6 - pi / 4)` of
+///   the round and `r^3 / 6` of the chamfer, `tan(t)` times off what is taken.
+#[test]
+fn an_edge_and_the_shallow_crease_at_its_end_are_blended_together() {
+    rig_fixes();
+    let r = 1.5;
+    for (drop, pocket) in [
+        (1.0, false),
+        (2.0, false),
+        (5.0, false),
+        (2.0, true),
+        (5.0, true),
+    ] {
+        let turn = det::atan2(drop, 50.0);
+        let start = plate_with_a_shallow_crease(drop, pocket)
+            .volume(1e-12)
+            .unwrap();
+        let half = det::tan(turn / 2.0);
+        let past = 50.0_f64.hypot(drop);
+        let crease = [40.0, 0.0, 0.0];
+        let (near, near_top) = ([20.0, 0.0, -6.0], [20.0, 0.0, 6.0]);
+        let far = [65.0, -drop / 2.0, -6.0];
+        // the edges picked, how many beside the crease, how long each of those is, and `tan(t)` past
+        // the crease
+        let picks: [(&[[f64; 3]], f64, f64, f64); 4] = [
+            (&[near, crease], 1.0, 40.0, 0.0),
+            (&[crease, near], 1.0, 40.0, 0.0),
+            (&[crease, far], 1.0, past, drop / 50.0),
+            (&[near, near_top, crease], 2.0, 40.0, 0.0),
+        ];
+        for (kind, added, taken, back, moment) in [
+            (
+                Blend::Round,
+                r * r * (half - turn / 2.0),
+                r * r * (1.0 - PI / 4.0),
+                r * half,
+                r * r * r * (5.0 / 6.0 - PI / 4.0),
+            ),
+            (
+                Blend::Chamfer,
+                r * r * det::sin(turn) / 2.0,
+                r * r / 2.0,
+                r,
+                r * r * r / 6.0,
+            ),
+        ] {
+            for (points, count, length, slant) in picks {
+                // the pocket's rim at its top is an outside edge, as the crease is there
+                if pocket && count > 1.0 {
+                    continue;
+                }
+                let b = plate_with_a_shallow_crease(drop, pocket);
+                let e: Vec<usize> = points.iter().map(|&p| nearest_edge(&b, p)).collect();
+                let what = format!("{kind:?}, drop {drop}, pocket {pocket}, {points:?}");
+                blend(&b, kind, &e, &[r], &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+                let change = 12.0 * added - count * (taken * (length - back) - moment * slant);
+                let want = start + if pocket { -change } else { change };
+                let v = b.volume(1e-12).unwrap();
+                assert!(rel(v, want) < 1e-10, "{what}: {v}, by hand {want}");
+            }
+        }
+    }
+}
+
 /// `int_a^b sqrt(r^2 - x^2) dx`, in closed form.
 fn disc_strip(a: f64, b: f64, r: f64) -> f64 {
     let f = |x: f64| 0.5 * x * (r * r - x * x).sqrt() + 0.5 * r * r * det::asin(x / r);

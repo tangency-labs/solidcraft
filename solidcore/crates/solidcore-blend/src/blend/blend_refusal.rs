@@ -1,7 +1,7 @@
 //! A blend refused on its edges or corners, as data ([`BlendRefusal`], carried by
 //! [`crate::SolidError::BlendRefused`]), and the queries the refusals rest on: the tangent
 //! chain of edges ([`tangent_chain`], [`chains_among`]), the edge a blended edge runs on into
-//! ([`continuation`]), a round too small to change the part or to build ([`round_too_small`]),
+//! ([`continuation`]), the creases to blend before it ([`creases_first`]), a round too small to change the part or to build ([`round_too_small`]),
 //! an end where a chord round flattens out ([`chord_round_at_tangent_end`]),
 //! a variable round of a closed edge whose law ends at another radius ([`law_ends_apart`])
 //! or has a corner where the edge closes ([`law_corner_where_it_closes`])
@@ -17,6 +17,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::blend::blend_corner::end::continuing_edges;
 use crate::blend::fillet_executive::p1::{is_radius_supported, SUPPORTED_TOLERANCES};
+use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::blend::fillet_standard_solver::p1::{FilletLaw, FilletLawKind};
 use crate::error::blend::BlendFailure;
 use crate::math::det;
@@ -354,6 +355,51 @@ pub fn continuation_at(
         }
     }
     Ok(None)
+}
+
+/// Which of `edges` have to be blended before the others because another of `edges`, `e`, runs on
+/// tangentially at a vertex into an edge that is not blended ([`chain_continuation`]), and cannot
+/// end there: the creases, edges of `edges` at that vertex on a face of `e` and of the other convexity.
+/// Once a crease is blended, `e` ends on that blend. The whole chain of a crease goes with it
+/// ([`chains_among`], within `tangency` radians). `None` where no edge ends so, or where one that
+/// does would itself go first.
+///
+/// # Errors
+/// Those of [`chains_among`]; the kernel's, reading the edges' ends, faces and convexity.
+pub fn creases_first(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    tangency: f64,
+) -> Result<Option<Vec<bool>>> {
+    let (mut ends, mut faces, mut inside) = (Vec::new(), Vec::new(), Vec::new());
+    for &e in edges {
+        ends.push([edge::start_vertex(b, e)?, edge::end_vertex(b, e)?]);
+        faces.push(edge::faces(b, e, None)?);
+        inside.push(is_concave_edge(k, b, e)?);
+    }
+    let chains = chains_among(k, b, edges, tangency)?;
+    let (mut before, mut after) = (HashSet::<usize>::new(), HashSet::<usize>::new());
+    for (i, &e) in edges.iter().enumerate() {
+        for (v, f) in runs_on_into(k, b, e, tangency, false)? {
+            if edges.contains(&f) || edge::blend_edgeuse(k, b, f)?.is_none() {
+                continue;
+            }
+            let crease = |j: usize| {
+                ends.get(j).is_some_and(|at| at.contains(&Some(v)))
+                    && inside.get(j) != inside.get(i)
+                    && matches!((faces.get(i), faces.get(j)), (Some(own), Some(other)) if own.iter().any(|x| other.contains(x)))
+            };
+            for j in (0..edges.len()).filter(|&j| crease(j)) {
+                before.extend(chains.get(j));
+                after.extend(chains.get(i));
+            }
+        }
+    }
+    if before.is_empty() || !before.is_disjoint(&after) {
+        return Ok(None);
+    }
+    Ok(Some(chains.iter().map(|c| before.contains(c)).collect()))
 }
 
 /// Not upstream: [`continuation`] as [`tangent_chain`] takes the next edge, a run-on that would

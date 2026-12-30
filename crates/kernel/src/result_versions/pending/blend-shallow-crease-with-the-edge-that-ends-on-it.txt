@@ -1,0 +1,1 @@
+blend: rounds or chamfers of an edge and of the shallow crease (up to about 7 degrees) at its end, picked together, are built, the crease's first, where they were refused because the edge runs on past the crease (#20516)
