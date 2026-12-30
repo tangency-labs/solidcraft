@@ -1,0 +1,66 @@
+{
+  "en": {
+    "cmd.construct.point.on_face": "Point Projected To Face",
+    "help.construct.point.on_face": "Creates a construction point where another point projects onto a flat or curved face: at the nearest place, or along the normal of its sketch. It stays on that face as the point or the face moves. Use it to place a hole, an axis or a tangent plane from a layout sketch.",
+    "ui.construct_place": "Place",
+    "ui.construct_place.direction": "Project",
+    "ui.construct_place.nearest": "Nearest place",
+    "ui.construct_place.sketch_normal": "Along the sketch normal"
+  },
+  "ar": {
+    "cmd.construct.point.on_face": "نقطة مُسقَطة على وجه",
+    "help.construct.point.on_face": "ينشئ نقطة إنشائية حيث تسقط نقطة أخرى على وجه مسطح أو منحنٍ: عند أقرب موضع، أو على امتداد عمودي الرسم التخطيطي الخاص بها. تبقى على ذلك الوجه عندما تتحرك النقطة أو الوجه. استخدمها لوضع ثقب أو محور أو مستوى مماس انطلاقًا من رسم تخطيطي للتوزيع.",
+    "ui.construct_place": "الموضع",
+    "ui.construct_place.direction": "الإسقاط",
+    "ui.construct_place.nearest": "أقرب موضع",
+    "ui.construct_place.sketch_normal": "على امتداد عمودي الرسم التخطيطي"
+  },
+  "de": {
+    "cmd.construct.point.on_face": "Punkt auf Fläche projiziert",
+    "help.construct.point.on_face": "Erzeugt einen Konstruktionspunkt, wo ein anderer Punkt auf eine ebene oder gekrümmte Fläche projiziert wird: an der nächsten Stelle oder entlang der Normalen seiner Skizze. Er bleibt auf dieser Fläche, wenn sich der Punkt oder die Fläche bewegt. Damit setzen Sie eine Bohrung, eine Achse oder eine Tangentialebene nach einer Layoutskizze.",
+    "ui.construct_place": "Stelle",
+    "ui.construct_place.direction": "Projektion",
+    "ui.construct_place.nearest": "Nächste Stelle",
+    "ui.construct_place.sketch_normal": "Entlang der Skizzennormalen"
+  },
+  "he": {
+    "cmd.construct.point.on_face": "נקודה מוטלת על פאה",
+    "help.construct.point.on_face": "יצירת נקודת עזר במקום שבו נקודה אחרת מוטלת על פאה שטוחה או עקומה: במקום הקרוב ביותר, או לאורך הנורמל של הסקיצה שלה. היא נשארת על אותה פאה כאשר הנקודה או הפאה זזות. משמשת למיקום קדח, ציר או מישור משיק לפי סקיצת פריסה.",
+    "ui.construct_place": "מקום",
+    "ui.construct_place.direction": "הטלה",
+    "ui.construct_place.nearest": "המקום הקרוב ביותר",
+    "ui.construct_place.sketch_normal": "לאורך הנורמל של הסקיצה"
+  },
+  "ja": {
+    "cmd.construct.point.on_face": "面に投影した点",
+    "help.construct.point.on_face": "別の点を平らな面または曲面に投影した位置に構築点を作ります。最も近い位置、またはその点のスケッチの法線方向に投影します。点や面が動いても、その面上にとどまります。レイアウトスケッチから穴、軸、接平面を配置するときに使います。",
+    "ui.construct_place": "位置",
+    "ui.construct_place.direction": "投影",
+    "ui.construct_place.nearest": "最も近い位置",
+    "ui.construct_place.sketch_normal": "スケッチの法線方向"
+  },
+  "ko": {
+    "cmd.construct.point.on_face": "면에 투영한 점",
+    "help.construct.point.on_face": "다른 점을 평평한 면이나 곡면에 투영한 위치에 구성점을 만듭니다. 가장 가까운 위치로, 또는 그 점이 있는 스케치의 법선 방향으로 투영합니다. 점이나 면이 움직여도 그 면 위에 머뭅니다. 배치 스케치에서 구멍, 축, 접평면을 배치할 때 사용합니다.",
+    "ui.construct_place": "위치",
+    "ui.construct_place.direction": "투영",
+    "ui.construct_place.nearest": "가장 가까운 위치",
+    "ui.construct_place.sketch_normal": "스케치 법선 방향"
+  },
+  "vi": {
+    "cmd.construct.point.on_face": "Điểm chiếu lên mặt",
+    "help.construct.point.on_face": "Tạo điểm dựng hình tại nơi một điểm khác chiếu lên một mặt phẳng hoặc mặt cong: tại vị trí gần nhất, hoặc theo pháp tuyến của bản phác thảo chứa nó. Điểm vẫn nằm trên mặt đó khi điểm gốc hoặc mặt di chuyển. Dùng để đặt lỗ, trục hoặc mặt phẳng tiếp tuyến từ một bản phác thảo bố trí.",
+    "ui.construct_place": "Vị trí",
+    "ui.construct_place.direction": "Chiếu",
+    "ui.construct_place.nearest": "Vị trí gần nhất",
+    "ui.construct_place.sketch_normal": "Theo pháp tuyến của bản phác thảo"
+  },
+  "zh": {
+    "cmd.construct.point.on_face": "投影到面的点",
+    "help.construct.point.on_face": "在另一个点投影到平面或曲面上的位置创建构造点：投影到最近的位置，或沿该点所在草图的法线投影。点或面移动时，它始终留在该面上。用于根据布局草图放置孔、轴或相切平面。",
+    "ui.construct_place": "位置",
+    "ui.construct_place.direction": "投影",
+    "ui.construct_place.nearest": "最近的位置",
+    "ui.construct_place.sketch_normal": "沿草图法线"
+  }
+}

@@ -137,12 +137,13 @@ const PICKED_AXES: [&str; 5] = [
 
 /// The construction points (`cmd::picked_point`): an Edit Feature of a point maps its references
 /// as a whole, as the picked planes and axes do.
-const PICKED_POINTS: [&str; 7] = [
+const PICKED_POINTS: [&str; 8] = [
     "construct.point.vertex",
     "construct.point.two_edges",
     "construct.point.three_planes",
     "construct.point.center",
     "construct.point.edge_plane",
+    "construct.point.on_face",
     "construct.point.along_path",
     "construct.point.average",
 ];
@@ -2419,9 +2420,7 @@ fn map_local_with_input(
                 }
                 // A crossing given back as saved lies in the world with the picks. One given by its
                 // number is found by the command.
-                if let solidcraft_doc::construct::PointDef::TwoEdges { crossing: Some(kept), .. }
-                | solidcraft_doc::construct::PointDef::EdgeAndPlane { crossing: Some(kept), .. } = def
-                {
+                if let Some(kept) = def.crossing() {
                     out["crossing"] = serde_json::to_value(kept).ok()?;
                 }
             }

@@ -178,6 +178,7 @@ pub(crate) use construct::picked_point_in;
 pub use construct::picked_point_refs;
 pub use construct::point_crossings;
 pub use construct::point_has_other_side;
+pub use construct::point_is_in_sketch;
 pub(crate) use construct::stored_axis_key;
 pub use construct_auto::construct_method;
 pub use construct_auto::construct_methods;

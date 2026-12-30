@@ -18,8 +18,8 @@ use crate::params::{bad, opt_vec3, req_expr, str_, vec3};
 use crate::schema::construct::{
     AxisEdgeParams, AxisNormalToFaceParams, AxisThroughCylinderParams, AxisTwoPlanesParams, AxisTwoPointsParams, MidplaneParams,
     PlaneAlongPathParams, PlaneAxisPointParams, PlanePerpendicularParams, PlaneSquareToLineParams, PlaneTangentParams, PlaneThreePointsParams,
-    PlaneTwoEdgesParams, PointAlongPathParams, PointAverageParams, PointCenterParams, PointEdgePlaneParams, PointThreePlanesParams,
-    PointTwoEdgesParams, PointVertexParams,
+    PlaneTwoEdgesParams, PointAlongPathParams, PointAverageParams, PointCenterParams, PointEdgePlaneParams, PointOnFaceParams,
+    PointThreePlanesParams, PointTwoEdgesParams, PointVertexParams,
 };
 use crate::schema::features::FeatureResult;
 use crate::schema::{TypedContract, output_schema_for};
@@ -38,6 +38,7 @@ const POINT_TWO_EDGES_CONTRACT: TypedContract<PointTwoEdgesParams> = TypedContra
 const POINT_THREE_PLANES_CONTRACT: TypedContract<PointThreePlanesParams> = TypedContract::new();
 const POINT_CENTER_CONTRACT: TypedContract<PointCenterParams> = TypedContract::new();
 const POINT_EDGE_PLANE_CONTRACT: TypedContract<PointEdgePlaneParams> = TypedContract::new();
+const POINT_ON_FACE_CONTRACT: TypedContract<PointOnFaceParams> = TypedContract::new();
 const POINT_ALONG_PATH_CONTRACT: TypedContract<PointAlongPathParams> = TypedContract::new();
 const POINT_AVERAGE_CONTRACT: TypedContract<PointAverageParams> = TypedContract::new();
 const PLANE_MIDPLANE_CONTRACT: TypedContract<MidplaneParams> = TypedContract::new();
@@ -110,6 +111,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&POINT_EDGE_PLANE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params("edge: edge, curve or line ref; plane: plane or face ref (a curved face is crossed within its bounds); other_side?: bool (the other of two crossings of a plane, as of a round edge); crossing?: which crossing, counted from 1 along the edge; name?"),
+    CommandSpec::new("construct.point.on_face", "Point Projected To Face", crate::checked!("construct.point.on_face", point_on_face)).begins_edit()
+        .at("SOLID", "CONSTRUCT")
+        .icon("point_on_face")
+        .contract(&POINT_ON_FACE_CONTRACT)
+        .output(output_schema_for::<FeatureResult>)
+        .params("point: point ref to project; face: face ref, projected onto within its bounds; along_normal?: bool (along the normal of the sketch the point is in, in place of to the nearest place); crossing?: which place, counted from 1; name?"),
     CommandSpec::new("construct.point.along_path", "Point Along Path", crate::checked!("construct.point.along_path", point_along)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("point_along_path")
@@ -559,7 +566,7 @@ fn choose_crossing(s: &Session, cmd: &str, p: &Value, def: &mut PointDef) -> Res
             Some(place.ok_or_else(|| bad(cmd, "`crossing` must be a whole number from 1"))?)
         }
     };
-    if !matches!(def, PointDef::TwoEdges { .. } | PointDef::EdgeAndPlane { .. }) {
+    if def.crossing_mut().is_none() {
         return Ok(());
     }
     let component = s.active_component;
@@ -571,12 +578,8 @@ fn choose_crossing(s: &Session, cmd: &str, p: &Value, def: &mut PointDef) -> Res
     let back = solidcraft_doc::mat_inverse(&frame).ok_or_else(|| bad(cmd, "the component's placement cannot be undone"))?;
     let mut own = in_frame(def.clone(), &back);
     solidcraft_doc::construct::keep_crossing(&doc, &seen, component, &mut own, choice)?;
-    if let (
-        PointDef::TwoEdges { crossing, .. } | PointDef::EdgeAndPlane { crossing, .. },
-        PointDef::TwoEdges { crossing: kept, .. } | PointDef::EdgeAndPlane { crossing: kept, .. },
-    ) = (def, in_frame(own, &frame))
-    {
-        *crossing = kept;
+    if let Some(crossing) = def.crossing_mut() {
+        *crossing = in_frame(own, &frame).crossing().copied();
     }
     Ok(())
 }
@@ -623,6 +626,10 @@ fn point_planes(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn point_center(s: &mut Session, p: &Value) -> Result<Value> {
     point_of_picks(s, p, "construct.point.center")
+}
+
+fn point_on_face(s: &mut Session, p: &Value) -> Result<Value> {
+    point_of_picks(s, p, "construct.point.on_face")
 }
 
 fn point_edge_plane(s: &mut Session, p: &Value) -> Result<Value> {
@@ -677,6 +684,13 @@ pub(crate) fn picked_point_in(s: &Session, cmd: &str, p: &Value, st: &solidcraft
             let other_side = flag_param(p, "other_side", cmd)?;
             PointDef::EdgeAndPlane { edge: pick("edge")?, plane: pick("plane")?, other_side, crossing: kept_crossing(p, cmd)? }
         }
+        "construct.point.on_face" => {
+            let (point, face) = (pick("point")?, pick("face")?);
+            if !matches!(face, GeoRef::Face { .. }) {
+                return Err(bad(cmd, "`face` must be a face of a body"));
+            }
+            PointDef::OnFace { point, face, along_normal: flag_param(p, "along_normal", cmd)?, crossing: kept_crossing(p, cmd)? }
+        }
         "construct.point.along_path" => PointDef::AlongPath { path: pick("path")?, t: t_param(s, p, cmd)?, chain: chain_param(p, cmd)? },
         "construct.point.average" => PointDef::Average { points: average_points(s, cmd, p, st)? },
         _ => return Ok(None),
@@ -707,6 +721,14 @@ pub fn point_crossings(s: &Session, cmd: &str, p: &Value, component: u64) -> Opt
     Some(found)
 }
 
+/// Whether the point pick `point`, given in the world, is one of a sketch, whose normal it can be
+/// projected along (#36619).
+pub fn point_is_in_sketch(s: &Session, point: &Value) -> bool {
+    let cmd = "construct.point.on_face";
+    let picked = s.world_state().ok().and_then(|world| geo_in(s, Some(point), cmd, "point", &world).ok());
+    picked.is_some_and(|point| solidcraft_doc::construct::sketch_of(&point).is_some())
+}
+
 /// The point `cmd` makes of `p`'s picks, given in the world, in the frame of its own `component`,
 /// and the model as that sees it.
 fn own_point(s: &Session, cmd: &str, p: &Value, component: u64) -> Option<(PointDef, std::sync::Arc<solidcraft_doc::ModelState>)> {
@@ -730,6 +752,7 @@ pub fn picked_point_refs(def: &PointDef) -> Option<(&'static str, Vec<(&'static 
         PointDef::ThreePlanes { a, b, c } => ("construct.point.three_planes", vec![("a", a), ("b", b), ("c", c)]),
         PointDef::Center { of } => ("construct.point.center", vec![("of", of)]),
         PointDef::EdgeAndPlane { edge, plane, .. } => ("construct.point.edge_plane", vec![("edge", edge), ("plane", plane)]),
+        PointDef::OnFace { point, face, .. } => ("construct.point.on_face", vec![("point", point), ("face", face)]),
         PointDef::Average { points } => ("construct.point.average", points.iter().map(|p| ("points", p)).collect()),
         PointDef::AlongPath { .. } => return None,
     })

@@ -519,6 +519,9 @@ crate::dialog_descriptor::dialog_descriptors! {
                 /// Point At Edge And Plane's Other side (#33741), shown while the edge crosses the
                 /// plane at two points; `None` for the other methods.
                 other_side: Option<bool>,
+                /// Point On Face's way along the normal of the point's sketch, in place of to the
+                /// nearest place (#36619); `None` for the other methods.
+                along_normal: Option<bool>,
             },
             /// Plane, Axis or Point (`construct.plane|axis|point`) while no method takes its picks;
             /// once one does, the dialog is that method's own (`dialogs_auto`).
@@ -1253,7 +1256,7 @@ struct TwoCrossings {
 const CROSSING: &str = "crossing";
 
 /// The commands that take a [`CROSSING`].
-const CROSSING_POINTS: [&str; 2] = ["construct.point.two_edges", "construct.point.edge_plane"];
+const CROSSING_POINTS: [&str; 3] = ["construct.point.two_edges", "construct.point.edge_plane", "construct.point.on_face"];
 
 /// [`Dialog::crossing_choice`] for the picks of one model.
 #[derive(Clone, Debug)]
@@ -1266,8 +1269,17 @@ struct CrossingChoice {
     found: Option<solidcraft_engine::doc::construct::Crossings>,
 }
 
-/// The crossings a point through two edges, or at an edge and a plane or face, can be chosen at,
-/// for its Crossing row (#36620). New picks let the choice go; a reopened point keeps its saved one
+/// Whether Point On Face offers the way along the normal of its point's sketch (#36619): the point is
+/// one of a sketch, or that way is saved.
+pub(crate) fn offers_sketch_normal(app: &SolveApp, d: &Dialog) -> bool {
+    let Kind::Construct { keys, along_normal: Some(along), .. } = &d.kind else { return false };
+    let Some(row) = keys.iter().position(|key| *key == "point") else { return false };
+    let picked = d.extra.get("point").cloned().or_else(|| sels(d, row).first().and_then(|sel| construct_ref(app, sel).ok()));
+    *along || picked.is_some_and(|point| solidcraft_engine::cmd::point_is_in_sketch(&app.session, &point))
+}
+
+/// The crossings a point through two edges, or at an edge and a plane or face, can be chosen at, and
+/// the places for a point on a face, for its Crossing row (#36620). New picks let the choice go; a reopened point keeps its saved one
 /// while its picks stay.
 pub(crate) fn crossing_choices(app: &SolveApp, d: &mut Dialog) -> Option<solidcraft_engine::doc::construct::Crossings> {
     if !matches!(d.kind, Kind::Construct { command, .. } if CROSSING_POINTS.contains(&command)) {
@@ -2030,7 +2042,8 @@ impl Dialog {
                 let t = along.then(|| "0.5".to_string());
                 let chain = along.then_some(false);
                 let other_side = (command == "construct.point.edge_plane").then_some(false);
-                Dialog::new(Kind::Construct { command, title, keys, t, chain, other_side }, inputs)
+                let along_normal = (command == "construct.point.on_face").then_some(false);
+                Dialog::new(Kind::Construct { command, title, keys, t, chain, other_side, along_normal }, inputs)
             }
             "construct.plane.along_path" => Dialog::new(
                 Kind::PathPlane { t: "0.5".into(), sketch: None, chain: false, lie_along: false },
@@ -6553,6 +6566,7 @@ fn stored_input_reference_key(d: &Dialog, index: usize) -> Option<&'static str> 
             | "construct.point.three_planes"
             | "construct.point.center"
             | "construct.point.edge_plane"
+            | "construct.point.on_face"
             | "construct.point.along_path"
             | "construct.point.average"
             | "construct.axis.through_cylinder"
@@ -13245,7 +13259,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             ("construct.plane.midplane", p)
         }
-        Kind::Construct { command, keys, t, chain, other_side, .. } => {
+        Kind::Construct { command, keys, t, chain, other_side, along_normal, .. } => {
             let mut p = serde_json::Map::new();
             for (i, key) in keys.iter().enumerate() {
                 let input = d.inputs.get(i).map_or("", |inp| inp.label);
@@ -13290,6 +13304,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             if *other_side == Some(true) {
                 p.insert("other_side".into(), json!(true));
+            }
+            if *along_normal == Some(true) {
+                p.insert("along_normal".into(), json!(true));
             }
             (*command, Value::Object(p))
         }
@@ -15434,6 +15451,9 @@ fn construct_picks(id: &str) -> Option<(&'static str, &'static str, &'static [(&
                 "POINT AT EDGE AND PLANE",
                 &[("Edge", CURVE | AXES, "edge", false), ("Face or plane", SURFACE, "plane", false)],
             )
+        }
+        "construct.point.on_face" => {
+            ("construct.point.on_face", "cmd.construct.point.on_face", &[("Point", POINT, "point", false), ("Face", FACES, "face", false)])
         }
         "construct.point.along_path" => ("construct.point.along_path", "POINT ALONG PATH", &[("Path", CURVE, "path", false)]),
         "construct.point.average" => ("construct.point.average", "POINT AT AVERAGE OF POINTS", &[("Points", POINT, "points", true)]),
@@ -17872,10 +17892,13 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             {
                 *other_side = Some(*saved);
             }
-            // The crossing as saved, in the world like the picks, until another is chosen.
-            if let solidcraft_engine::doc::construct::PointDef::TwoEdges { crossing: Some(kept), .. }
-            | solidcraft_engine::doc::construct::PointDef::EdgeAndPlane { crossing: Some(kept), .. } = def
+            if let (Kind::Construct { along_normal, .. }, solidcraft_engine::doc::construct::PointDef::OnFace { along_normal: saved, .. }) =
+                (&mut d.kind, def)
             {
+                *along_normal = Some(*saved);
+            }
+            // The crossing as saved, in the world like the picks, until another is chosen.
+            if let Some(kept) = def.crossing() {
                 d.extra.insert(CROSSING.into(), serde_json::to_value(kept).ok()?);
             }
             for input in &mut d.inputs {
@@ -20814,6 +20837,7 @@ mod construct_ask_tests {
         "construct.point.three_planes",
         "construct.point.center",
         "construct.point.edge_plane",
+        "construct.point.on_face",
         "construct.point.along_path",
         "construct.point.average",
         "construct.plane.axis_point",

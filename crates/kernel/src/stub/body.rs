@@ -1043,6 +1043,14 @@ impl Body {
         refused("curve through a face")
     }
 
+    /// Where `p` is straight over face `face_index`.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn face_feet(&self, _face_index: usize, _p: Vec3) -> Result<solidcraft_kernel_api::record::curve_query::Feet> {
+        refused("point over a face")
+    }
+
     /// Outward normals of faces at points, in `queries`'s order.
     ///
     /// # Errors

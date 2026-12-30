@@ -527,6 +527,7 @@ fn every_point_kind_reports_its_command_and_reference_parameters() {
         ("construct.point.three_planes", json!({"a": {"face": [40, 15, 10]}, "b": {"face": [20, 30, 10]}, "c": {"face": [20, 15, 20]}})),
         ("construct.point.center", json!({"of": {"edge": [65, 0, 10]}})),
         ("construct.point.edge_plane", json!({"edge": {"edge": [20, 0, 0]}, "plane": {"plane": "YZ"}})),
+        ("construct.point.on_face", json!({"point": {"point": [70, 0, 5]}, "face": {"face": [65, 0, 5]}})),
         ("construct.point.average", json!({"points": [{"vertex": [0.5, 0.5, 0.5]}, {"point": [30, 30, 30]}, {"vertex": [39, 29, 19]}]})),
     ] {
         let id = run(&mut s, command, params)["feature"].as_u64().unwrap();
@@ -541,6 +542,7 @@ fn every_point_kind_reports_its_command_and_reference_parameters() {
             PointDef::ThreePlanes { a, b, c } => (vec!["a", "b", "c"], vec![a, b, c]),
             PointDef::Center { of } => (vec!["of"], vec![of]),
             PointDef::EdgeAndPlane { edge, plane, .. } => (vec!["edge", "plane"], vec![edge, plane]),
+            PointDef::OnFace { point, face, .. } => (vec!["point", "face"], vec![point, face]),
             PointDef::Average { points } => (vec!["points"; 3], points.iter().collect()),
             PointDef::AlongPath { .. } => panic!("{command}: a point along a path"),
         };
@@ -4068,4 +4070,264 @@ fn a_saved_crossing_out_of_range_is_refused() {
     assert_eq!(s.doc.features.len(), features);
     run(&mut s, "construct.point.edge_plane", picks(kept));
     crate::io::write_design_container(&s.doc).unwrap();
+}
+
+/// #36619: the cylinder x² + y² = r² from z = 0 to 20, and a sketch 13 along x that faces along x,
+/// its point `p` at (13, y, z).
+fn point_beside_a_cylinder() -> Session {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "r", "expression": "10 mm"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": "r", "height": 20, "body_name": "Cyl"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [13, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Layout"}));
+    run(&mut s, "sketch.point", json!({"point": [0, 8], "id": "p"}));
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+fn move_layout(s: &mut Session, to: [f64; 2]) {
+    run(s, "sketch.edit", json!({"sketch": "Layout"}));
+    run(s, "sketch.move_point", json!({"point": "p", "to": to}));
+    run(s, "sketch.finish", json!({}));
+}
+
+fn reopened(s: &Session) -> Session {
+    crate::session_new(crate::io::read_design(&crate::io::write_design_container(&s.doc).unwrap()).unwrap())
+}
+
+/// The far side is chosen for the point (13, 0, 8) projected along x, and stays: at (-10, 0, 8), at
+/// (-12, 0, 8) once the radius is 12, and with y = 6 at x = -sqrt(100 - 36). The axis and the tangent
+/// plane through it face away from the cylinder's axis. At z = 21 the point misses the side, though
+/// the cylinder run on for ever has two crossings there.
+#[test]
+fn point_projected_on_a_cylinder_keeps_the_side_chosen() {
+    let mut s = point_beside_a_cylinder();
+    let picks = json!({"point": {"sketch": "Layout", "point": "p"}, "face": {"face": [0, -10, 4]}, "along_normal": true});
+    // Counted along +x: -10, then 10, the nearer one.
+    let choices = |s: &Session| crate::cmd::point_crossings(s, "construct.point.on_face", &picks, 0).map(|c| (c.count, c.chosen));
+    assert_eq!(choices(&s), Some((2, Some(1))));
+    let with = |more: Value| {
+        let mut p = picks.clone();
+        p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        p
+    };
+    run(&mut s, "construct.point.on_face", with(json!({"name": "Near"})));
+    run(&mut s, "construct.point.on_face", with(json!({"crossing": 1, "name": "Far"})));
+    run(&mut s, "construct.point.on_face", json!({"point": picks["point"], "face": picks["face"], "name": "Nearest"}));
+    let third = s.execute("construct.point.on_face", &with(json!({"crossing": 3}))).unwrap_err().to_string();
+    assert!(third.contains("projects to 2"), "{third}");
+    let far = json!({"construct_point": "Far"});
+    run(&mut s, "construct.axis.normal_to_face", json!({"face": picks["face"], "point": far, "name": "Out"}));
+    run(&mut s, "construct.plane.tangent", json!({"face": picks["face"], "point": far, "name": "Touch"}));
+    // `x` and `y` of the far place, whose outward normal is (x, y, 0).
+    let at = |s: &Session, x: f64, y: f64, z: f64| {
+        let far = Vec3::new(x, y, z);
+        for (name, want) in [("Far", far), ("Near", Vec3::new(-x, y, z))] {
+            assert!(near(point(s, name), want), "{name}: {:?}, not {want:?}", point(s, name));
+        }
+        let ((o, d), t) = (axis(s, "Out"), plane(s, "Touch"));
+        let out = Vec3::new(x, y, 0.0);
+        assert!(parallel(d, out) && d.dot(out) > 0.0 && on_line(o, d, far), "{o:?} {d:?}");
+        assert!(parallel(t.normal(), out) && t.normal().dot(out) > 0.0 && near(t.origin, far), "{t:?}");
+    };
+    let radius = |s: &mut Session, r: f64| run(s, "parameters.change", json!({"name": "r", "expression": format!("{r} mm")}));
+    at(&s, -10.0, 0.0, 8.0);
+    assert!(near(point(&s, "Nearest"), Vec3::new(10.0, 0.0, 8.0)));
+    let mut opened = reopened(&s);
+    for s in [&mut s, &mut opened] {
+        radius(s, 12.0);
+        at(s, -12.0, 0.0, 8.0);
+        assert!(near(point(s, "Nearest"), Vec3::new(12.0, 0.0, 8.0)));
+    }
+    at(&reopened(&s), -12.0, 0.0, 8.0);
+    radius(&mut s, 10.0);
+    move_layout(&mut s, [6.0, 11.0]);
+    at(&s, -8.0, 6.0, 11.0);
+    // (13, 6) is sqrt(205) from the axis.
+    let k = 10.0 / 205.0_f64.sqrt();
+    assert!(near(point(&s, "Nearest"), Vec3::new(13.0 * k, 6.0 * k, 11.0)));
+
+    move_layout(&mut s, [0.0, 21.0]);
+    for name in ["Near", "Far", "Nearest", "Out", "Touch"] {
+        assert!(!error_of(&s, name).is_empty(), "{name}");
+    }
+    assert!(error_of(&s, "Nearest").contains("not over the face"), "{}", error_of(&s, "Nearest"));
+    assert!(error_of(&s, "Far").contains("misses the face"), "{}", error_of(&s, "Far"));
+    assert_eq!(choices(&s), None);
+    let off = s.execute("construct.point.on_face", &with(json!({}))).unwrap_err().to_string();
+    assert!(off.contains("misses the face"), "{off}");
+    run(&mut s, "edit.undo", json!({}));
+    at(&s, -8.0, 6.0, 11.0);
+    // An edit moves it to the other side.
+    run(&mut s, "timeline.redefine", json!({"feature": "Far", "command": "construct.point.on_face", "params": with(json!({"crossing": 2}))}));
+    assert!(near(point(&s, "Far"), Vec3::new(8.0, 6.0, 11.0)));
+}
+
+/// #36619 with #39319: a sphere of radius 1 takes numbers for its centre, so one made at the point stays
+/// where it was made as the point goes to x = -12.
+#[test]
+fn a_sphere_made_at_a_projected_point_keeps_a_fixed_centre() {
+    let mut s = point_beside_a_cylinder();
+    run(
+        &mut s,
+        "construct.point.on_face",
+        json!({"point": {"sketch": "Layout", "point": "p"}, "face": {"face": [0, -10, 4]}, "along_normal": true, "crossing": 1, "name": "Far"}),
+    );
+    run(&mut s, "solid.sphere", json!({"center": [-10, 0, 8], "radius": 1, "body_name": "Mark"}));
+    run(&mut s, "parameters.change", json!({"name": "r", "expression": "12 mm"}));
+    assert!(near(point(&s, "Far"), Vec3::new(-12.0, 0.0, 8.0)));
+    let state = s.model.state();
+    let centre = state.body("Mark").unwrap().measure().unwrap().centroid;
+    assert!(near(centre, Vec3::new(-10.0, 0.0, 8.0)), "{centre:?}");
+}
+
+/// The loft between the line (0, 0, 0)…(10, 0, 0) and the line (0, 0, 10)…(10, 10, 10) is the saddle
+/// y = xz/10 with normal (z/10, -1, x/10), as in `plane_tangent_to_a_loft_face`. With the upper line's
+/// end at y = 20 it is y = xz/5 with normal (z/5, -1, x/5).
+#[test]
+fn point_axis_and_plane_follow_a_layout_point_on_a_loft() {
+    let mut s = crate::session();
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Upper"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "A"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["a"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "Upper", "name": "B"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 10]], "ids": ["b"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.loft", json!({"sections": [{"sketch": "A", "curves": ["a"]}, {"sketch": "B", "curves": ["b"]}], "body_name": "Saddle"}));
+    // The layout sketch lies at y = -3; its point is given by x and z.
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, -3, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Layout"}));
+    run(&mut s, "sketch.point", json!({"point": [5, 5], "id": "p"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let face = json!({"face": [5, 2.5, 5]});
+    let through = |name: &str| json!({"construct_point": name});
+    run(&mut s, "construct.point.on_face", json!({"point": {"sketch": "Layout", "point": "p"}, "face": face, "along_normal": true, "name": "Skin"}));
+    run(&mut s, "construct.axis.normal_to_face", json!({"face": face, "point": through("Skin"), "name": "Drill"}));
+    run(&mut s, "construct.plane.tangent", json!({"face": face, "point": through("Skin"), "name": "Seat"}));
+    // (5, 2.5, 5) and as far along its normal (1, -2, 1) as that is long.
+    run(&mut s, "construct.point.vertex", json!({"point": {"point": [6, 0.5, 6]}, "name": "Off"}));
+    run(&mut s, "construct.point.on_face", json!({"point": through("Off"), "face": face, "name": "Square"}));
+    assert!(near(point(&s, "Square"), Vec3::new(5.0, 2.5, 5.0)), "{:?}", point(&s, "Square"));
+    // An axis takes a point off the face too, and meets the face square at the nearest place.
+    run(&mut s, "construct.axis.normal_to_face", json!({"face": face, "point": through("Off"), "name": "FromOff"}));
+    let (o, d) = axis(&s, "FromOff");
+    assert!(parallel(d, Vec3::new(1.0, -2.0, 1.0)) && on_line(o, d, Vec3::new(5.0, 2.5, 5.0)), "{o:?} {d:?}");
+    let at = |s: &Session, x: f64, z: f64, over: f64| {
+        let (want, normal) = (Vec3::new(x, x * z / over, z), Vec3::new(z / over, -1.0, x / over));
+        assert!(near(point(s, "Skin"), want), "{:?}, not {want:?}", point(s, "Skin"));
+        let ((o, d), t) = (axis(s, "Drill"), plane(s, "Seat"));
+        assert!(parallel(d, normal) && on_line(o, d, want), "{o:?} {d:?}");
+        assert!(parallel(t.normal(), normal) && near(t.origin, want), "{t:?}");
+    };
+    at(&s, 5.0, 5.0, 10.0);
+    move_layout(&mut s, [8.0, 5.0]);
+    at(&s, 8.0, 5.0, 10.0);
+    run(&mut s, "sketch.edit", json!({"sketch": "B"}));
+    run(&mut s, "sketch.move_point", json!({"point": "b.end", "to": [10, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    at(&s, 8.0, 5.0, 5.0);
+    let mut opened = reopened(&s);
+    at(&opened, 8.0, 5.0, 5.0);
+    move_layout(&mut opened, [4.0, 6.0]);
+    at(&opened, 4.0, 6.0, 5.0);
+    // Past the end of the lines there is no face.
+    move_layout(&mut opened, [12.0, 5.0]);
+    assert!(error_of(&opened, "Skin").contains("misses the face"), "{}", error_of(&opened, "Skin"));
+}
+
+/// The middle of the elliptic wall x²/400 + y²/100 = 1 is 10 from the wall at (0, 10) and at (0, -10),
+/// and the ends of the long axis are farthest from it. One of the two is taken and kept: from (0, 1)
+/// the place at -10 is the farther one and stays chosen. The nearest, left open, goes to 10.
+#[test]
+fn a_point_equally_near_to_two_places_keeps_the_one_chosen() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Oval"}));
+    run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [20, 0], "minor_radius": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Oval", "distance": 10, "body_name": "Post"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [5, 5, 5], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Layout"}));
+    // Its origin is at (5, 5), so the point is free to move and starts at (0, 0).
+    run(&mut s, "sketch.point", json!({"point": [-5, -5], "id": "p"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let picks = json!({"point": {"sketch": "Layout", "point": "p"}, "face": {"face": [12, 8, 5]}});
+    let found = crate::cmd::point_crossings(&s, "construct.point.on_face", &picks, 0).unwrap();
+    assert_eq!((found.count, found.chosen, found.lines), (2, Some(0), false));
+    for (name, crossing) in [("First", json!(null)), ("One", json!(1)), ("Two", json!(2))] {
+        let mut p = picks.clone();
+        p["name"] = json!(name);
+        if !crossing.is_null() {
+            p["crossing"] = crossing;
+        }
+        run(&mut s, "construct.point.on_face", p);
+    }
+    let y = |s: &Session, name: &str| {
+        let p = point(s, name);
+        assert!(p.x.abs() < 1e-3 && (p.y.abs() - 10.0).abs() < 1e-3 && (p.z - 5.0).abs() < 1e-3, "{name}: {p:?}");
+        p.y.signum()
+    };
+    let (one, two) = (y(&s, "One"), y(&s, "Two"));
+    assert_eq!((y(&s, "First"), two), (one, -one));
+    for to in [1.0, -1.0] {
+        move_layout(&mut s, [-5.0, to - 5.0]);
+        assert_eq!((y(&s, "First"), y(&s, "One"), y(&s, "Two")), (one, one, two), "from y = {to}");
+        let nearest = crate::cmd::point_crossings(&s, "construct.point.on_face", &picks, 0).unwrap();
+        assert_eq!((nearest.count, nearest.chosen, nearest.lines), (2, None, true));
+    }
+    let mut p = picks.clone();
+    p["name"] = json!("Nearest");
+    run(&mut s, "construct.point.on_face", p);
+    assert_eq!(y(&s, "Nearest"), -1.0);
+    move_layout(&mut s, [-5.0, -4.0]);
+    assert_eq!(y(&s, "Nearest"), 1.0);
+    let opened = reopened(&s);
+    assert_eq!((y(&opened, "One"), y(&opened, "Two"), y(&opened, "Nearest")), (one, two, 1.0));
+    // Back in the middle the open one has no nearest place any more, and says so.
+    move_layout(&mut s, [-5.0, -5.0]);
+    assert!(error_of(&s, "Nearest").contains("2 places"), "{}", error_of(&s, "Nearest"));
+    assert_eq!((y(&s, "One"), y(&s, "Two")), (one, two));
+}
+
+/// What can't be projected is refused with the reason, and leaves the design as it was.
+#[test]
+fn point_on_a_face_says_why_it_cannot_be() {
+    let mut s = point_beside_a_cylinder();
+    let side = json!({"face": [0, -10, 4]});
+    let before = (*s.doc).clone();
+    for (params, why) in [
+        (json!({"point": {"point": [0, 0, 8]}, "face": side}), "bends round the point"),
+        (json!({"point": {"point": [13, 0, 25]}, "face": side}), "not over the face"),
+        (json!({"point": {"point": [13, 0, 8]}, "face": side, "along_normal": true}), "sketch"),
+        (json!({"point": {"point": [13, 0, 8]}, "face": {"plane": "XY"}}), "must be a face of a body"),
+    ] {
+        let error = s.execute("construct.point.on_face", &params).unwrap_err().to_string();
+        assert!(error.contains(why), "{params}: {error}");
+        assert_eq!(*s.doc, before);
+    }
+}
+
+/// A moved component's point is projected in its frame: from (113, 0, 0) to the far side of a cylinder
+/// of radius 10 about x = 100, and 50 along y with the component. An edit from the root finds the same.
+#[test]
+fn point_on_a_face_of_a_moved_component_keeps_its_place() {
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 0, 0]}));
+    run(&mut s, "solid.cylinder", json!({"base": [100, 0, -4], "radius": 10, "height": 8}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [113, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Layout"}));
+    run(&mut s, "sketch.point", json!({"point": [0, 0], "id": "p"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let mut params = json!({"point": {"sketch": "Layout", "point": "p"}, "face": {"face": [100, -10, 0]}, "along_normal": true, "crossing": 1});
+    let mut named = params.clone();
+    named["name"] = json!("P");
+    run(&mut s, "construct.point.on_face", named);
+    let world = |s: &Session| point(s, "P");
+    assert!(near(world(&s), Vec3::new(90.0, 0.0, 0.0)), "{:?}", world(&s));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [0, 50, 0]}));
+    assert!(near(world(&s), Vec3::new(90.0, 50.0, 0.0)), "{:?}", world(&s));
+    params["face"] = json!({"face": [100, 40, 0]});
+    for (crossing, x) in [(2, 110.0), (1, 90.0)] {
+        params["crossing"] = json!(crossing);
+        run(&mut s, "timeline.redefine", json!({"feature": "P", "command": "construct.point.on_face", "params": params}));
+        assert!(near(world(&s), Vec3::new(x, 50.0, 0.0)), "{:?}", world(&s));
+    }
 }

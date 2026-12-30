@@ -594,6 +594,7 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
             PointDef::ThreePlanes { .. } => "point_three_planes",
             PointDef::Center { .. } => "point_center",
             PointDef::EdgeAndPlane { .. } => "point_edge_plane",
+            PointDef::OnFace { .. } => "point_on_face",
             PointDef::AlongPath { .. } => "point_along_path",
             PointDef::Average { .. } => "c_midpoint",
         },
@@ -2723,6 +2724,7 @@ mod tests {
             ("three_planes", PointDef::ThreePlanes { a: point(), b: point(), c: point() }),
             ("center", PointDef::Center { of: point() }),
             ("edge_plane", PointDef::EdgeAndPlane { edge: point(), plane: point(), other_side: false, crossing: None }),
+            ("on_face", PointDef::OnFace { point: point(), face: point(), along_normal: false, crossing: None }),
             ("along_path", PointDef::AlongPath { path: point(), t: "0.5".into(), chain: false }),
             ("average", PointDef::Average { points: vec![point(), point()] }),
         ] {

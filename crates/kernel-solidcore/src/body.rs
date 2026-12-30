@@ -5639,6 +5639,25 @@ impl Body {
         })
     }
 
+    /// Where `p` is straight over face `face_index` (canonical index) as it is trimmed, exactly, the
+    /// nearest place first ([`solidcore_ops::Body::face_feet`]), with the face's normal there, out of
+    /// the body.
+    ///
+    /// # Errors
+    ///
+    /// [`KernelError::Invalid`] for a mesh body, a face past the body's faces or a point that is not
+    /// finite; [`KernelError::Failed`] for the kernel's failure.
+    pub fn face_feet(&self, face_index: usize, p: Vec3) -> Result<solidcore_record::curve_query::Feet> {
+        let Some(form) = self.ops_body() else { return Err(KernelError::Invalid("the body has no exact faces".into())) };
+        let (body, order) = &*form;
+        crate::guard("point over a face", || {
+            crate::watch::under_stop(|| body.face_feet(order, face_index, p.into())).map_err(|e| match e {
+                solidcore_ops::Error::Argument => KernelError::Invalid("the point or the face cannot be read".into()),
+                e => KernelError::Failed(format!("point over a face: {e}")),
+            })
+        })
+    }
+
     /// Outward unit normals of faces at points, in `queries`'s order, under one lock and one
     /// rollback snapshot of the body ([`solidcore_ops::Body::face_normals_at_points`]).
     ///

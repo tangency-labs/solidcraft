@@ -997,7 +997,9 @@ impl Walk for PointDef {
     /// A chosen crossing is where the picks were and how they ran there: it moves with them.
     fn walk_geometry<'a>(&'a self, f: &mut dyn FnMut(GeoItem<'a>)) {
         match self {
-            PointDef::TwoEdges { a, b, crossing: Some(c) } | PointDef::EdgeAndPlane { edge: a, plane: b, crossing: Some(c), .. } => {
+            PointDef::TwoEdges { a, b, crossing: Some(c) }
+            | PointDef::EdgeAndPlane { edge: a, plane: b, crossing: Some(c), .. }
+            | PointDef::OnFace { point: a, face: b, crossing: Some(c), .. } => {
                 f(Geo::Construct(a));
                 f(Geo::Construct(b));
                 f(Geo::Pos(&c.at));
@@ -1010,7 +1012,9 @@ impl Walk for PointDef {
     }
     fn walk_geometry_mut<'a>(&'a mut self, f: &mut dyn FnMut(GeoItemMut<'a>)) {
         match self {
-            PointDef::TwoEdges { a, b, crossing: Some(c) } | PointDef::EdgeAndPlane { edge: a, plane: b, crossing: Some(c), .. } => {
+            PointDef::TwoEdges { a, b, crossing: Some(c) }
+            | PointDef::EdgeAndPlane { edge: a, plane: b, crossing: Some(c), .. }
+            | PointDef::OnFace { point: a, face: b, crossing: Some(c), .. } => {
                 f(Geo::Construct(a));
                 f(Geo::Construct(b));
                 f(Geo::Pos(&mut c.at));

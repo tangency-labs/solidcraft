@@ -152,6 +152,17 @@ pub enum PointDef {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         crossing: Option<KeptMeet>,
     },
+    /// Where a point projects onto a face, inside the face's bounds (#36619): to the place nearest to
+    /// it, or, with `along_normal`, along the normal of the sketch the point is in, both ways.
+    /// `crossing` is the place chosen where there are several.
+    OnFace {
+        point: GeoRef,
+        face: GeoRef,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        along_normal: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        crossing: Option<KeptMeet>,
+    },
     /// At a fraction `t` (0…1) of the way along an edge or sketch curve. With `chain`, an edge
     /// brings the edges that continue it tangentially and `t` runs along all of them (#26900).
     AlongPath {
@@ -2371,9 +2382,16 @@ pub(crate) fn resolve_axis(ctx: &Ctx, d: &AxisDef) -> Result<(Vec3, Vec3)> {
             _ => line(ctx, edge),
         },
         AxisDef::NormalToFace { face, point: p } => {
-            let s = face_surface_at(ctx, face)?;
-            let q = point(ctx, p)?;
-            kernel::datum::surface_foot_and_normal(s, q).map_err(|e| worded(Asked::NormalToFace, e))
+            let (s, q) = (touched(ctx, face)?, point(ctx, p)?);
+            match s {
+                Touched::Surface(s) => kernel::datum::surface_foot_and_normal(s, q).map_err(|e| worded(Asked::NormalToFace, e)),
+                // A freeform face has its bounds alone, no surface that goes on past them (#36619).
+                Touched::Face(b, face) => {
+                    let (meets, at) = nearest_places(b, face, q)?;
+                    let foot = meets.points.get(at?).ok_or(NoNearest::Beside)?;
+                    Ok((foot.at, foot.across))
+                }
+            }
         }
         AxisDef::TwoPlanes { a, b } => kernel::datum::planes_meet(&plane(ctx, a)?, &plane(ctx, b)?).map_err(|e| worded(Asked::TwoPlanes, e)),
         AxisDef::TwoPoints { a, b } => {
@@ -2405,6 +2423,14 @@ pub(crate) fn resolve_point(ctx: &Ctx, d: &PointDef) -> Result<Vec3> {
             [first, second] => Ok(if *other_side { *second } else { *first }),
             _ => Err(bad("the curve crosses the plane more than twice: choose a crossing")),
         },
+        PointDef::OnFace { .. } => {
+            let (meets, first) = on_face(ctx, d)?;
+            let at = match d.crossing() {
+                Some(kept) => cad_geom::curve_meet::follow(&meets, kept).ok_or_else(|| bad(GONE))?,
+                None => first?,
+            };
+            meets.points.get(at).map(|m| m.at).ok_or_else(|| bad(GONE))
+        }
         PointDef::AlongPath { path, t, chain } => {
             let t = Document::eval_in(ctx.vals, t, Kind::Unitless)?;
             along(ctx, path, t, *chain).map(|(p, _)| p)
@@ -2568,14 +2594,101 @@ fn places(ctx: &Ctx, def: &PointDef) -> Result<Meets> {
     Ok(meets)
 }
 
+/// What a point says whose chosen place its picks no longer have.
+const GONE: &str = "the chosen crossing is gone: choose another";
+
+/// Why no place on a face is the nearest one to a point.
+#[derive(Clone, Copy)]
+enum NoNearest {
+    Around,
+    Beside,
+    /// How many are equally near.
+    Tied(usize),
+}
+
+impl From<NoNearest> for DocError {
+    fn from(why: NoNearest) -> Self {
+        match why {
+            NoNearest::Around => bad("the face bends round the point, so no one place on it is nearest: move the point off the centre of the bend"),
+            NoNearest::Beside => bad("the point is not over the face: the place on it nearest to the point is on its edge"),
+            NoNearest::Tied(count) => bad(format!("{count} places on the face are equally near to the point: choose one")),
+        }
+    }
+}
+
+/// The places on a face to choose from, and which one is taken while none is chosen.
+type FacePlaces = (Meets, std::result::Result<usize, NoNearest>);
+
+/// The places of face `face` of `b` that `p` is straight over, and which is the nearest. Where there
+/// is no place at all, the reason is the error.
+fn nearest_places(b: &ModelBody, face: usize, p: Vec3) -> Result<FacePlaces> {
+    let feet = b.body.face_feet(face, p)?;
+    let first = if feet.around {
+        Err(NoNearest::Around)
+    } else if feet.beside {
+        Err(NoNearest::Beside)
+    } else if feet.tied > 1 {
+        Err(NoNearest::Tied(feet.tied))
+    } else {
+        Ok(0)
+    };
+    match first {
+        Err(why) if feet.meets.points.is_empty() => Err(why.into()),
+        first => Ok((feet.meets, first)),
+    }
+}
+
+/// The sketch a picked point is in, by feature: a point of it, or the centre or middle of a curve.
+pub fn sketch_of(g: &GeoRef) -> Option<u64> {
+    match g {
+        GeoRef::SketchPoint { sketch, .. } => Some(*sketch),
+        GeoRef::Snap { of, .. } => match **of {
+            GeoRef::SketchCurve { sketch, .. } => Some(sketch),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The normal of the sketch a picked point is in.
+fn sketch_normal(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
+    let sketch = sketch_of(g).ok_or_else(|| bad("the point is in no sketch, so it has no sketch normal to project along: use the nearest place"))?;
+    let ss = ctx.st.sketch(sketch).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?;
+    Ok(ss.plane.normal())
+}
+
+/// Every place a point projects to on a face, and which one is taken while none is chosen: the one
+/// nearest to the point.
+fn on_face(ctx: &Ctx, def: &PointDef) -> Result<FacePlaces> {
+    let PointDef::OnFace { point: from, face, along_normal, crossing } = def else {
+        return Err(bad("the point is not projected onto a face"));
+    };
+    let (b, face) = face_pick(ctx.st, face)?;
+    let p = point(ctx, from)?;
+    if !along_normal {
+        return nearest_places(b, face, p);
+    }
+    let normal = sketch_normal(ctx, from)?;
+    // The sketch turned over is projected along the same line, which runs the way it did.
+    let normal = crossing.map_or(normal, |c| cad_geom::curve_meet::towards(normal, c.along));
+    let line = Curve::Line { start: p.into(), end: (p + normal).into() };
+    let meets = b.body.curve_meets_face(face, &[(&line, [f64::NEG_INFINITY, f64::INFINITY])])?;
+    if !meets.shared.is_empty() {
+        return Err(bad("the face runs along the sketch's normal there: there is no single point"));
+    }
+    let nearest = cad_geom::vec_geom::nearest_point(meets.points.iter().enumerate().map(|(i, m)| (i, m.at)), p);
+    let nearest = nearest.ok_or_else(|| bad("the point misses the face along the normal of its sketch: no part of the face is in line with it"))?;
+    Ok((meets, Ok(nearest)))
+}
+
 /// The place chosen among those where the picks cross, or the first one where none is.
 fn crossing_point(ctx: &Ctx, def: &PointDef) -> Result<Vec3> {
     let meets = places(ctx, def)?;
-    let at = match crossing_of(def) {
-        Some(kept) => cad_geom::curve_meet::follow(&meets, kept).ok_or_else(|| bad("the chosen crossing is gone: choose another"))?,
+    let at = match def.crossing() {
+        Some(kept) => cad_geom::curve_meet::follow(&meets, kept).ok_or_else(|| bad(GONE))?,
         None => 0,
     };
-    meets.points.get(at).map(|m| m.at).ok_or_else(|| bad("the chosen crossing is gone: choose another"))
+    meets.points.get(at).map(|m| m.at).ok_or_else(|| bad(GONE))
 }
 
 /// Why two picks that are not both lines have no curves to cross: a pick that is no curve at all
@@ -2585,36 +2698,40 @@ fn no_curve(ctx: &Ctx, a: &GeoRef, b: &GeoRef, e: DocError) -> DocError {
     [a, b].into_iter().filter(|g| !curve(g)).find_map(|g| line(ctx, g).err()).unwrap_or(e)
 }
 
-/// The crossing a point keeps.
-fn crossing_of(def: &PointDef) -> Option<&KeptMeet> {
-    match def {
-        PointDef::TwoEdges { crossing, .. } | PointDef::EdgeAndPlane { crossing, .. } => crossing.as_ref(),
-        _ => None,
-    }
-}
-
 /// The crossings a point can be chosen at ([`crossings`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Crossings {
     /// How many there are, in order along the first pick.
     pub count: usize,
     /// The one the point is at, from 0; `None` where the kept one is gone, and where the point is
-    /// where the picks' lines meet or come closest.
+    /// where the picks' lines meet or come closest, or at the nearest place of a face.
     pub chosen: Option<usize>,
-    /// Whether the picks have lines as well, which the point takes while no crossing is chosen.
+    /// Whether the picks have lines as well, which the point takes while no crossing is chosen, or
+    /// the point takes whichever place of a face is nearest.
     pub lines: bool,
 }
 
-/// The crossings to choose from for a point through two edges, or at an edge and a plane or face;
-/// `None` for another point, for one whose picks do not cross, and for one on a plane that needs no
+/// The crossings to choose from for a point through two edges, or at an edge and a plane or face, and
+/// the places for a point projected onto a face; `None` for another point, for one whose picks do not cross, and for one on a plane that needs no
 /// choice or has Other side ([`has_other_side`]). `def` and `st` are in the frame of `component`,
 /// the point's own.
 pub fn crossings(doc: &Document, st: &ModelState, component: u64, def: &PointDef) -> Option<Crossings> {
     let (vals, _) = doc.param_values();
     let ctx = Ctx { doc, vals: &vals, st, depth: 0, component };
+    let kept = def.crossing();
+    if let PointDef::OnFace { along_normal, .. } = def {
+        let (meets, first) = on_face(&ctx, def).ok()?;
+        let count = meets.points.len();
+        // Of equally near places the point keeps the first until another is chosen.
+        let lines = !along_normal && !matches!(first, Err(NoNearest::Tied(_)));
+        let chosen = match kept {
+            Some(kept) => cad_geom::curve_meet::follow(&meets, kept),
+            None => (!lines).then(|| first.unwrap_or(0)),
+        };
+        return (count > 1 || kept.is_some()).then_some(Crossings { count, chosen, lines });
+    }
     let meets = places(&ctx, def).ok()?;
     let count = meets.points.len();
-    let kept = crossing_of(def);
     let lines = match def {
         PointDef::TwoEdges { a, b, .. } => match (line(&ctx, a), line(&ctx, b)) {
             (Ok(a), Ok(b)) => {
@@ -2645,14 +2762,18 @@ pub fn crossings(doc: &Document, st: &ModelState, component: u64, def: &PointDef
 /// Has a point through two edges, or at an edge and a plane or face, keep the crossing `choice`
 /// (from 0, in order along the first pick). Without a choice it keeps the first where it is made of
 /// a crossing or the plane is crossed more than twice, and nothing where it takes the picks' lines
-/// or, by Other side, one of two places on a plane, as it always did. `def` and `st` as for
-/// [`crossings`].
+/// or, by Other side, one of two places on a plane, as it always did. A point projected onto a face
+/// keeps the place nearest to it, but for one at the nearest place of all, which needs none. `def`
+/// and `st` as for [`crossings`].
 ///
 /// # Errors
 /// Picks that do not cross or that overlap, and a `choice` past the crossings.
 pub fn keep_crossing(doc: &Document, st: &ModelState, component: u64, def: &mut PointDef, choice: Option<usize>) -> Result<()> {
     let (vals, _) = doc.param_values();
     let ctx = Ctx { doc, vals: &vals, st, depth: 0, component };
+    if matches!(def, PointDef::OnFace { .. }) {
+        return keep_place(&ctx, def, choice);
+    }
     let by_default = match &*def {
         PointDef::TwoEdges { .. } => two_lines(&ctx, def).is_none(),
         PointDef::EdgeAndPlane { plane, .. } => curved_face(&ctx, plane).is_some() || places(&ctx, def).is_ok_and(|m| m.points.len() > 2),
@@ -2668,7 +2789,27 @@ pub fn keep_crossing(doc: &Document, st: &ModelState, component: u64, def: &mut 
     };
     let kept = cad_geom::curve_meet::keep(&meets, choice.unwrap_or(0));
     let kept = kept.ok_or_else(|| bad(format!("there is no such crossing: the picks cross or touch at {} place(s)", meets.points.len())))?;
-    if let PointDef::TwoEdges { crossing, .. } | PointDef::EdgeAndPlane { crossing, .. } = def {
+    if let Some(crossing) = def.crossing_mut() {
+        *crossing = Some(kept);
+    }
+    Ok(())
+}
+
+/// [`keep_crossing`] for a point projected onto a face.
+fn keep_place(ctx: &Ctx, def: &mut PointDef, choice: Option<usize>) -> Result<()> {
+    let (meets, first) = on_face(ctx, def)?;
+    let along_normal = matches!(def, PointDef::OnFace { along_normal: true, .. });
+    let at = match (choice, first) {
+        (Some(at), _) => at,
+        (None, Ok(at)) if along_normal => at,
+        (None, Ok(_)) => return Ok(()),
+        // Of equally near places the first is taken and kept.
+        (None, Err(NoNearest::Tied(_))) => 0,
+        (None, Err(why)) => return Err(why.into()),
+    };
+    let kept = cad_geom::curve_meet::keep(&meets, at)
+        .ok_or_else(|| bad(format!("there is no such place: the point projects to {} on the face", meets.points.len())))?;
+    if let Some(crossing) = def.crossing_mut() {
         *crossing = Some(kept);
     }
     Ok(())
@@ -3050,6 +3191,22 @@ impl AxisDef {
 }
 
 impl PointDef {
+    /// The crossing or place chosen among several.
+    pub fn crossing(&self) -> Option<&KeptMeet> {
+        match self {
+            PointDef::TwoEdges { crossing, .. } | PointDef::EdgeAndPlane { crossing, .. } | PointDef::OnFace { crossing, .. } => crossing.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Where a point keeps its [`PointDef::crossing`]; `None` for a point that has no choice.
+    pub fn crossing_mut(&mut self) -> Option<&mut Option<KeptMeet>> {
+        match self {
+            PointDef::TwoEdges { crossing, .. } | PointDef::EdgeAndPlane { crossing, .. } | PointDef::OnFace { crossing, .. } => Some(crossing),
+            _ => None,
+        }
+    }
+
     pub fn refs(&self) -> Vec<&GeoRef> {
         match self {
             PointDef::At { point } => vec![point],
@@ -3058,6 +3215,7 @@ impl PointDef {
             PointDef::Average { points } => points.iter().collect(),
             PointDef::ThreePlanes { a, b, c } => vec![a, b, c],
             PointDef::EdgeAndPlane { edge, plane, .. } => vec![edge, plane],
+            PointDef::OnFace { point, face, .. } => vec![point, face],
             PointDef::AlongPath { path, .. } => vec![path],
         }
     }
@@ -3070,6 +3228,7 @@ impl PointDef {
             PointDef::Average { points } => points.iter_mut().collect(),
             PointDef::ThreePlanes { a, b, c } => vec![a, b, c],
             PointDef::EdgeAndPlane { edge, plane, .. } => vec![edge, plane],
+            PointDef::OnFace { point, face, .. } => vec![point, face],
             PointDef::AlongPath { path, .. } => vec![path],
         }
     }

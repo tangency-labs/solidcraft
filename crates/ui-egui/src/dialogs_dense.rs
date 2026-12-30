@@ -2210,13 +2210,14 @@ fn reverse_row(d: &mut Dialog, host: &mut impl ToolBody) {
 /// places where the picks cross, or for two lines where those come closest.
 fn crossing_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> bool {
     let Some(found) = super::crossing_choices(app, d) else { return false };
+    let on_face = matches!(d.kind, Kind::Construct { along_normal: Some(_), .. });
     let mut labels = Vec::with_capacity(found.count + 1);
     let gone = d.extra.contains_key(super::CROSSING) && found.chosen.is_none();
     if gone {
         labels.push(tr!("ui.construct_crossing.gone").to_owned());
     }
     if found.lines {
-        labels.push(tr!("ui.construct_crossing.lines").to_owned());
+        labels.push(if on_face { tr!("ui.construct_place.nearest") } else { tr!("ui.construct_crossing.lines") }.to_owned());
     }
     let first = labels.len();
     labels.extend((1..=found.count).map(|place| tr!("ui.construct_crossing.place", place = &place.to_string(), count = &found.count.to_string())));
@@ -2226,7 +2227,8 @@ fn crossing_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> boo
     let shown = found.chosen.map_or(0, |place| first + place);
     let mut picked = shown;
     let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
-    let enter = render(host, [Field::choice("construct_crossing", tr!("ui.construct_crossing"), &mut picked, &labels)]);
+    let label = if on_face { tr!("ui.construct_place") } else { tr!("ui.construct_crossing") };
+    let enter = render(host, [Field::choice("construct_crossing", label, &mut picked, &labels)]);
     if picked != shown {
         match (picked + 1).checked_sub(first).filter(|place| *place > 0) {
             Some(place) => {
@@ -2240,12 +2242,27 @@ fn crossing_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> boo
     enter
 }
 
+/// The Direction row of Point On Face, where its point is one of a sketch (#36619): to the nearest
+/// place, or along the sketch's normal.
+fn project_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> bool {
+    if !super::offers_sketch_normal(app, d) {
+        return false;
+    }
+    let Kind::Construct { along_normal: Some(along), .. } = &mut d.kind else { return false };
+    let mut picked = usize::from(*along);
+    let ways = [tr!("ui.construct_place.nearest"), tr!("ui.construct_place.sketch_normal")];
+    let enter = render(host, [Field::choice("construct_project", tr!("ui.construct_place.direction"), &mut picked, &ways)]);
+    *along = picked == 1;
+    enter
+}
+
 fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> bool {
     if matches!(d.kind, Kind::ScanAlign(_)) {
         crate::dialogs_scan_align::fields(host, app, d);
         return false;
     }
     let mut enter = false;
+    enter |= project_row(app, d, host);
     enter |= crossing_row(app, d, host);
     if super::shows_other_side(app, d)
         && let Kind::Construct { other_side: Some(other_side), .. } = &mut d.kind

@@ -14,7 +14,7 @@ use solidcraft_kernel_api::record::{Plane, Seg2, Vec2};
 
 pub use solidcraft_kernel_api::curves::{BezierChain, CurveAt, CurveOrder, CurveRefused, CurveSample, EllipseArc, RimError};
 pub use solidcraft_kernel_api::record::curve_query::{
-    Crossing, CubicPiece, CubicStanding, CurvePoint, CurveRayPoint, EllipseClosest, EllipseTarget, FitSplineBounds, KeptMeet, Meet, Meets,
+    Crossing, CubicPiece, CubicStanding, CurvePoint, CurveRayPoint, EllipseClosest, EllipseTarget, Feet, FitSplineBounds, KeptMeet, Meet, Meets,
     PlanarBsplineClosest, PlanePart, PlaneSection,
 };
 

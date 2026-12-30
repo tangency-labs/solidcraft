@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Point projected to face</title>
+  <path d="M7.84 47.5Q14 27 29.66 27.4Q45 28 56.16 42.6L34.34 55.2Q24 41.5 7.84 47.5Z" fill="#e2e8ef" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 31L32 34" fill="none" stroke="#ffffff" stroke-width="5.4" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 10L32 34" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="4.2 5.4"/>
+  <circle cx="32" cy="9.5" r="4.5" fill="#ffffff" stroke="currentColor" stroke-width="2.55"/>
+  <circle cx="32" cy="37" r="6.2" fill="#ffffff"/>
+  <circle cx="32" cy="37" r="4.5" fill="#236ead"/>
+</svg>

@@ -272,6 +272,10 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
             json!({"type": "construction_point", "def": {"type": "edge_and_plane", "edge": {"type": "edge", "at": o}, "plane": {"type": "face", "at": o}, "crossing": {"at": o, "along": [1, 0, 0], "across": [0, 0, 1], "place": 1, "of": 2, "facing": [[0, 0, 0], [0, 0, 1]]}}}),
         ),
         (
+            "construction_point_on_face",
+            json!({"type": "construction_point", "def": {"type": "on_face", "point": {"type": "sketch_point", "sketch": 6, "point": "p1"}, "face": {"type": "face", "at": o}, "along_normal": true, "crossing": {"at": o, "along": [1, 0, 0], "across": [0, 0, 1], "place": 1, "of": 2, "facing": [[0, 0, 0], [0, 0, 0]]}}}),
+        ),
+        (
             "construction_point_along",
             json!({"type": "construction_point", "def": {"type": "along_path", "path": {"type": "edge", "at": o}, "t": "pt.t"}}),
         ),

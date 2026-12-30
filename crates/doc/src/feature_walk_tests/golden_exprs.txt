@@ -416,6 +416,7 @@ construction_point_planes
     Offset = pt_c.offset (Length)
   expressions: pt_a.angle, pt_a.offset, pt_b.angle, pt_b.offset, pt_c.angle, pt_c.offset, 0, 0, 0, 0, 0, 0, 0, 0, 0
 construction_point_crossing
+construction_point_on_face
 construction_point_along
   inputs:
     Distance (0 to 1) = pt.t (Unitless)

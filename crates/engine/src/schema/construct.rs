@@ -26,7 +26,8 @@ pub struct AxisThroughCylinderParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct AxisNormalToFaceParams {
-    /// The face: a plane, or a planar, cylindrical, conical, spherical or toroidal face.
+    /// The face: a plane, or a planar, cylindrical, conical, spherical, toroidal or freeform face. A
+    /// freeform face has to be nearest the point inside its bounds.
     pub face: GeoRefParam,
     /// The point the axis goes through, square to the face where the face is nearest it: a
     /// vertex, a construction point, a sketch point, a fixed point, or the centre of a circular
@@ -128,6 +129,30 @@ pub struct PointCenterParams {
     /// A circular edge, a sketch circle or arc, a spherical or toroidal face, or a flat face whose
     /// outer edge is one circle (the end of a cylinder).
     pub of: GeoRefParam,
+    #[serde(flatten, deserialize_with = "feature_common")]
+    pub common: ConstructionCommon,
+}
+
+/// Add a construction point where a point projects onto a face, inside the face's bounds. It stays on
+/// that face as the point or the face changes, and is refused where the point misses the face.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct PointOnFaceParams {
+    /// The point to project: a sketch point, a vertex, a construction point or a fixed point.
+    pub point: GeoRefParam,
+    /// The face of a body, flat, round or freeform.
+    pub face: GeoRefParam,
+    /// Project along the normal of the sketch the point is in, both ways, in place of to the nearest
+    /// place, where the point is square over the face. Default: false.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub along_normal: Option<bool>,
+    /// Which of the places the point projects to: counted from 1 along the sketch's normal, or from
+    /// the nearest one on. The point stays at the place chosen as the model changes, and is refused
+    /// while that one is gone. Default: the nearest.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "CrossingParam")]
+    pub crossing: Option<CrossingParam>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: ConstructionCommon,
 }

@@ -290,6 +290,7 @@ point	false
 point_along_path	false
 point_center	false
 point_edge_plane	false
+point_on_face	false
 point_three_planes	false
 point_two_edges	false
 point_vertex	false

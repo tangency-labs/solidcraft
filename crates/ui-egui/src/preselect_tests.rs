@@ -8661,6 +8661,74 @@ fn point_at_edge_and_face_offers_every_crossing() {
     assert!(at(&h).dist(Vec3::new(-10.0, 0.0, 4.0)) < 1e-5, "{:?}", at(&h));
 }
 
+/// #36619: a sketch point projected to the side of a cylinder: to the nearest place, or along the
+/// sketch's normal, where the window offers both crossings. OK saves the choice, Edit Feature brings it
+/// back, an unchanged OK leaves the design as it was, and the other way lets the choice go. A point of
+/// no sketch has no normal to go along.
+#[test]
+fn point_projected_to_a_face_offers_both_ways_and_every_crossing() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.cylinder", json!({"base": [0, 0, 0], "radius": 10, "height": 20})).unwrap();
+    h.app.run("sketch.create", json!({"plane": {"origin": [13, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Layout"})).unwrap();
+    h.app.run("sketch.point", json!({"point": [0, 8], "id": "p"})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("construct.point.vertex", json!({"point": {"point": [0, -14, 4]}, "name": "Free"})).unwrap();
+    h.app.set_origin_shown(false);
+    h.settle();
+    let sketch = h.app.session.doc.find_feature("Layout").unwrap().id;
+    let free = h.app.session.doc.find_feature("Free").unwrap().id;
+    let world = h.app.session.world_state().unwrap();
+    let side = Vec3::new(0.0, -10.0, 4.0);
+    let index = solidcraft_engine::doc::appearance::face_index_at(&world.bodies[0], side).unwrap();
+    let face = Sel::Face { body: world.bodies[0].name.clone(), index, point: side };
+    let shown = |row: &str| crate::scenario::handle_at(&format!("dialog:{row}")).is_some();
+    let along = |h: &mut crate::scenario::Harness, on: bool| {
+        let Kind::Construct { along_normal, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!() };
+        *along_normal = Some(on);
+        wait_feature_preview(h);
+    };
+    let made = |h: &crate::scenario::Harness, want: Vec3| {
+        let id = h.app.session.doc.features.last().unwrap().id;
+        let at = solidcraft_engine::view::construction_points(&h.app.session).into_iter().find(|p| p.0 == id).map(|p| p.2).unwrap();
+        assert!(at.dist(want) < 1e-5, "{at:?}, not {want:?}");
+        id
+    };
+    h.app.start("construct.point.on_face");
+    h.frames(2);
+    assert!(!shown("Project") && !shown("Place"), "nothing picked yet");
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![Sel::ConstructionPoint { feature: free }];
+    d.inputs[1].items = vec![face.clone()];
+    wait_feature_preview(&mut h);
+    assert!(!shown("Project") && !shown("Place"), "one nearest place, and no sketch");
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::ExternalSketchPoint { sketch, id: "p".into() }];
+    wait_feature_preview(&mut h);
+    assert!(shown("Project") && !shown("Place"), "a point of a sketch can go along its normal");
+    let nearest = format!("{:?}", h.app.preview.points);
+    along(&mut h, true);
+    assert!(shown("Place"), "in and out of the cylinder");
+    assert_eq!(format!("{:?}", h.app.preview.points), nearest, "the nearer crossing is the first choice");
+    h.app.dialog.as_mut().unwrap().extra.insert("crossing".into(), json!(1));
+    wait_feature_preview(&mut h);
+    assert_ne!(format!("{:?}", h.app.preview.points), nearest);
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog);
+    let id = made(&h, Vec3::new(-10.0, 0.0, 8.0));
+    let before = h.app.session.doc.to_json();
+    h.app.edit_feature(id);
+    h.frames(3);
+    assert!(shown("Project") && shown("Place"));
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog);
+    assert_eq!(h.app.session.doc.to_json(), before, "OK unchanged keeps it");
+    h.app.edit_feature(id);
+    h.frames(3);
+    along(&mut h, false);
+    assert!(!h.app.dialog.as_ref().unwrap().extra.contains_key("crossing"), "the choice went with its way");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    made(&h, Vec3::new(10.0, 0.0, 8.0));
+}
+
 /// #36620: a plane met at three points offers them, and without a choice the point is made at the
 /// first, as the window shows it.
 #[test]
