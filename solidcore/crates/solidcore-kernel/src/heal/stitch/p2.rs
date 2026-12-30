@@ -247,7 +247,7 @@ fn at<T: Copy>(list: &[T], i: usize) -> Result<T> {
 /// and [`Self::other_way_is_right`] tells which one is taken.
 pub(super) struct RadialGlue {
     /// The point of the first edge where the pair was compared (its mid point).
-    point: crate::math::Point3,
+    point: Point3,
     /// The first edge's tangent there.
     axis: Vec3,
     /// The stitch tolerance (`Stitch::stitch_tol_3d`), the floor of every pair's gluing
@@ -2679,12 +2679,8 @@ mod tests {
         let k = &Kernel::default();
         // no common edge: glue
         let mut b = Brep::new();
-        let v1 = b
-            .add_vertex(crate::math::Point3::new(0.0, 0.0, 0.0))
-            .unwrap();
-        let v2 = b
-            .add_vertex(crate::math::Point3::new(1.0, 0.0, 0.0))
-            .unwrap();
+        let v1 = b.add_vertex(Point3::new(0.0, 0.0, 0.0)).unwrap();
+        let v2 = b.add_vertex(Point3::new(1.0, 0.0, 0.0)).unwrap();
         let (glue, squeeze, e) = glue_or_squeeze(k, &b, v1, v2, 1.0).unwrap();
         assert!(glue && !squeeze && e.is_none());
     }
@@ -2724,7 +2720,7 @@ mod tests {
     }
 
     /// The line segments from each of `corners` to the next, round to the first.
-    fn polygon(corners: &[crate::math::Point3]) -> Vec<Curve> {
+    fn polygon(corners: &[Point3]) -> Vec<Curve> {
         use crate::primitive::api_curves::create_line_segment;
         (0..corners.len())
             .map(|i| {
