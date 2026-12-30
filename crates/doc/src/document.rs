@@ -9342,9 +9342,10 @@ pub struct Visibility {
     /// stay pickable, so other parts can be sketched and built against them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub disabled_occurrences: Vec<Vec<u64>>,
-    /// Mark the viewport while shown and hidden items are swapped. Only the session and its
-    /// undo steps remember this, even if the user moves individual items between the two sets.
-    #[serde(skip)]
+    /// Shown and hidden items are swapped (`browser.swap_visibility`), even if the user moves
+    /// individual items between the two sets since. Saved with what is hidden, so that the next
+    /// swap in the opened design is the one back.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub swapped: bool,
     /// What Isolate changed, as it was before the first Isolate, for Unisolate. Never saved with
     /// the design: it lives in the session and its undo steps only.
@@ -9400,6 +9401,7 @@ impl Visibility {
             && self.hidden_folders.is_empty()
             && self.opacity.is_empty()
             && self.disabled_occurrences.is_empty()
+            && !self.swapped
     }
 }
 

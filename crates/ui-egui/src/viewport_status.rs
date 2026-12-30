@@ -20,6 +20,9 @@ fn allowed(app: &SolveApp) -> Vec<StatusId> {
     if isolate_pill(app) {
         ids.push(StatusId::Isolate);
     }
+    if app.session.visibility.swapped {
+        ids.push(StatusId::SwappedVisibility);
+    }
     if app.preferences.viewport_analysis_status {
         ids.extend([StatusId::SurfaceAnalysis, StatusId::Continuity, StatusId::ControlNet]);
     }
@@ -29,12 +32,18 @@ fn allowed(app: &SolveApp) -> Vec<StatusId> {
     ids
 }
 
-/// The effects Escape may end: an Isolate never ends by Escape.
+/// Whether a pill shows whatever the analysis and section preferences say: it tells why parts of
+/// the design are not on screen.
+fn visibility_pill(app: &SolveApp) -> bool {
+    isolate_pill(app) || app.session.visibility.swapped
+}
+
+/// The effects Escape may end: what an Isolate or a swap hides never comes back by Escape.
 fn eligible(app: &SolveApp) -> Vec<StatusId> {
     app.session
         .status_items()
         .iter()
-        .filter(|effect| effect.id != StatusId::Isolate && presentation(app, effect).is_some())
+        .filter(|effect| !matches!(effect.id, StatusId::Isolate | StatusId::SwappedVisibility) && presentation(app, effect).is_some())
         .map(|effect| effect.id)
         .collect()
 }
@@ -159,7 +168,7 @@ fn description(app: &SolveApp, effect: &Effect) -> Option<(Node, StatusControls)
         StatusSetting::Draft { pull, angle_deg } | StatusSetting::Overhang { direction: pull, angle_deg, .. } => {
             Text::User(format!("{} · {angle_deg}°", direction(pull)))
         }
-        StatusSetting::Environment => Text::User(String::new()),
+        StatusSetting::Environment | StatusSetting::SwappedVisibility => Text::User(String::new()),
         StatusSetting::Accessibility { direction: from } => formatted("ui.viewport_status_from", "direction", direction(from)),
         StatusSetting::Curvature { radius_mm } => Text::User(format!("R {}", crate::prefs::show_mm(app, radius_mm, 1))),
         StatusSetting::Thickness { min_mm, max_mm, .. } => Text::User(match max_mm {
@@ -185,8 +194,12 @@ fn description(app: &SolveApp, effect: &Effect) -> Option<(Node, StatusControls)
             kind: StatusKind::Mode,
             has_key: if app.preferences.viewport_status_details { effect.has_details() } else { effect.has_key },
             editable: if app.preferences.viewport_status_details { effect.has_details() } else { effect.id == StatusId::Section },
-            // Escape never ends an isolation; its own key does (#8120).
-            clear_key: (effect.id == StatusId::Isolate).then(|| crate::keymap::display_for(app, "browser.unisolate")).flatten(),
+            // Escape never ends an isolation or a swap; their own keys do (#8120).
+            clear_key: match effect.id {
+                StatusId::Isolate => crate::keymap::display_for(app, "browser.unisolate"),
+                StatusId::SwappedVisibility => crate::keymap::display_for(app, "browser.swap_visibility"),
+                _ => None,
+            },
         },
     ))
 }
@@ -196,6 +209,9 @@ fn clear(app: &mut SolveApp, effect: &Effect) {
     // browser to show or edit again; the folder's menu turns the section off for good.
     let (command, params) = if effect.id == StatusId::Section {
         ("inspect.section", serde_json::json!({"folder": false}))
+    } else if effect.id == StatusId::SwappedVisibility {
+        // It judges the Origin by what the view shows, as its key and menu item do.
+        (&*effect.clear.command, serde_json::json!({"clear": effect.clear.params.clear, "origin_shown": app.origin_shown()}))
     } else {
         (&*effect.clear.command, serde_json::json!({"clear": effect.clear.params.clear}))
     };
@@ -311,16 +327,12 @@ pub(crate) fn described(app: &SolveApp) -> Vec<crate::ui_intent::Node> {
 
 pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, viewport: egui::Rect) {
     reconcile(app, ctx);
-    // The Isolate pill shows with the analysis and section statuses off too; only it then.
-    if !enabled(app) && !isolate_pill(app) {
+    // The Isolate and swap pills show with the analysis and section statuses off too; only they then.
+    if !enabled(app) && !visibility_pill(app) {
         app.viewport_status.open_key = None;
         return;
     }
     let effects = app.session.status_items();
-    // With the analysis and section statuses off only the Isolation pill shows: its card may stay open.
-    if !app.preferences.viewport_analysis_status && !app.preferences.viewport_section_status && !isolate_pill(app) {
-        app.viewport_status.open_key = None;
-    }
     let items: Vec<_> = effects.iter().filter_map(|effect| description(app, effect)).collect();
     if items.is_empty() {
         app.viewport_status = Default::default();

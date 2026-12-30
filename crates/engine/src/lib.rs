@@ -3844,17 +3844,9 @@ impl Session {
         }
     }
 
-    /// The viewport cue participates in undo and swap snapshots but has no file contents.
+    /// What shows, and whether it is swapped, is not as in the design's file.
     fn visibility_differs(&self) -> bool {
-        let saved = &self.saved_visibility;
-        if self.visibility.swapped == saved.swapped {
-            return self.visibility != *saved;
-        }
-        // A swap normally changed the bodies or placements. Compare those before copying
-        // a potentially large saved view just to disregard the cue.
-        self.visibility.hidden_bodies != saved.hidden_bodies
-            || self.visibility.hidden_occurrences != saved.hidden_occurrences
-            || self.visibility != Visibility { swapped: self.visibility.swapped, ..saved.clone() }
+        self.visibility != self.saved_visibility
     }
 
     /// The design has changes not in its file: in the document, in what is hidden, or a

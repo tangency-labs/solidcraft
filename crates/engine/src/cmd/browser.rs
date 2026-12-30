@@ -262,7 +262,8 @@ pub static COMMANDS: &[CommandSpec] = &[
          preference; default true). Everything Show All would show (bodies, placements, sketches and their copies on other placements, \
          construction geometry, origin items, joints, cable routes) is hidden if it shows now and shown if it is hidden, in one undo step; what \
          shows is judged with its folders and placements. Ends any Isolate. Run again with nothing changed in between, it puts \
-         back the view exactly as it was",
+         back the view exactly as it was. While it is on, the viewport shows a status pill, saved with the design. \
+         clear?: bool: true only swaps back, and does nothing while nothing is swapped (the status pill's close)",
     ),
     CommandSpec::new("browser.toggle_planes", "Show/Hide Planes", crate::checked!("browser.toggle_planes", toggle_planes))
         .icon("eye")
@@ -1128,6 +1129,21 @@ enum Swapped {
     Construction(String),
 }
 
+/// The view as it is now, with no count of what changed.
+fn view_reply(s: &Session, cmd: &str) -> Result<Value> {
+    reply(
+        cmd,
+        BrowserVisibilityResult {
+            visible: true,
+            changed: None,
+            isolated: None,
+            hidden_by_folder: Vec::new(),
+            visibility: VisibilityState::from(&s.visibility),
+            param_warnings: Vec::new(),
+        },
+    )
+}
+
 /// `browser.swap_visibility`: Swap Shown and Hidden. Everything Show All covers ends in the
 /// other state from the one it is seen in now: a body in a hidden placement or folder counts as
 /// hidden, so it is shown. The new view hides a placement whole where everything drawn in it is
@@ -1140,6 +1156,9 @@ fn swap_visibility(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::Bool(shown)) => *shown,
         Some(_) => return Err(bad(cmd, "`origin_shown` must be true or false")),
     };
+    if flag(p, "clear", cmd)? && !s.visibility.swapped {
+        return view_reply(s, cmd);
+    }
     if let Some(memory) = s.swap_memory.take()
         && memory.after == s.visibility
         && memory.open == [s.active_sketch, s.feature_edit_sketch]
@@ -1148,18 +1167,7 @@ fn swap_visibility(s: &mut Session, p: &Value) -> Result<Value> {
         let SwapMemory { before, .. } = *memory;
         s.visibility = before;
         s.refresh_display();
-        let visibility = VisibilityState::from(&s.visibility);
-        return reply(
-            cmd,
-            BrowserVisibilityResult {
-                visible: true,
-                changed: None,
-                isolated: None,
-                hidden_by_folder: Vec::new(),
-                visibility,
-                param_warnings: Vec::new(),
-            },
-        );
+        return view_reply(s, cmd);
     }
     let before = s.visibility.clone();
 
@@ -10955,22 +10963,72 @@ mod tests {
         shown
     }
 
+    /// The file says whether the view is swapped (#44276), so ending the swap is a change to save
+    /// even where it moves nothing: here everything shows, before and after.
     #[test]
-    fn swap_visibility_clearing_only_the_cue_does_not_dirty_the_file() {
+    fn swap_visibility_ended_with_everything_shown_is_a_change_to_save() {
         let mut s = Session::default();
         two_boxes(&mut s);
         run(&mut s, "browser.visibility", json!({"folder":"all","visible":false}));
         run(&mut s, "browser.swap_visibility", json!({}));
         assert!(s.visibility.swapped);
+        assert!(reopen(&s).visibility.swapped, "saved with nothing hidden, too");
         s.mark_saved();
         run(&mut s, "browser.show_all", json!({}));
-        assert!(!s.visibility.swapped && !s.is_dirty());
+        assert!(!s.visibility.swapped && s.is_dirty());
         run(&mut s, "edit.undo", json!({}));
         assert!(s.visibility.swapped && !s.is_dirty());
         run(&mut s, "edit.redo", json!({}));
-        assert!(!s.visibility.swapped && !s.is_dirty());
+        assert!(!s.visibility.swapped && s.is_dirty());
+        s.mark_saved();
         run(&mut s, "browser.visibility", json!({"items":["A"],"visible":false}));
         assert!(s.is_dirty());
+    }
+
+    /// A design saved while swapped opens swapped, and the next swap goes back to the normal view
+    /// and says so (#44276).
+    #[test]
+    fn swap_visibility_is_saved_so_the_next_swap_goes_back() {
+        let mut s = Session::default();
+        two_boxes(&mut s);
+        run(&mut s, "browser.visibility", json!({"items": ["A"], "visible": false}));
+        assert!(!s.design().to_json().contains("\"swapped\""), "nothing is said of a normal view");
+        run(&mut s, "browser.swap_visibility", json!({}));
+        for back in [json!({}), json!({"clear": true})] {
+            let mut opened = reopen(&s);
+            assert!(opened.visibility.swapped && !opened.is_dirty());
+            assert_eq!(shown_bodies(&opened), ["A"]);
+            run(&mut opened, "browser.swap_visibility", back);
+            assert!(!opened.visibility.swapped);
+            assert_eq!(shown_bodies(&opened), ["B"], "the normal view");
+            assert!(!reopen(&opened).visibility.swapped);
+        }
+    }
+
+    /// While shown and hidden are swapped the viewport has a status, whose clear swaps back and
+    /// never swaps (#44276).
+    #[test]
+    fn swap_visibility_is_a_viewport_status_that_only_swaps_back() {
+        use crate::status_items::{StatusId, StatusSetting};
+        let mut s = Session::default();
+        two_boxes(&mut s);
+        run(&mut s, "browser.visibility", json!({"items": ["A"], "visible": false}));
+        let status = |s: &Session| s.status_items().into_iter().find(|item| item.id == StatusId::SwappedVisibility);
+        assert!(status(&s).is_none());
+        run(&mut s, "browser.swap_visibility", json!({}));
+        let on = status(&s).expect("a status");
+        assert_eq!((&*on.command, &on.setting, on.has_key), ("browser.swap_visibility", &StatusSetting::SwappedVisibility, false));
+        let clear = json!(on.clear.params);
+        run(&mut s, &on.clear.command, clear.clone());
+        assert!(status(&s).is_none());
+        assert_eq!(shown_bodies(&s), ["B"]);
+        let (undo, view) = (s.undo.len(), s.visibility.clone());
+        run(&mut s, &on.clear.command, clear);
+        assert_eq!((s.undo.len(), &s.visibility), (undo, &view), "nothing swapped: nothing to end");
+        for wrong in [json!("true"), json!(1)] {
+            let error = s.execute("browser.swap_visibility", &json!({"clear": wrong})).unwrap_err().to_string();
+            assert!(error.contains("`clear` must be true or false"), "{error}");
+        }
     }
 
     #[test]
@@ -10997,7 +11055,7 @@ mod tests {
         run(&mut s, "browser.swap_visibility", json!({}));
         assert!(s.visibility.swapped);
         let saved = serde_json::to_value(&s.visibility).unwrap();
-        assert!(!serde_json::from_value::<solidcraft_doc::Visibility>(saved).unwrap().swapped);
+        assert!(serde_json::from_value::<solidcraft_doc::Visibility>(saved).unwrap().swapped);
         run(&mut s, "browser.visibility", json!({"items": ["A"], "visible": true}));
         assert!(s.visibility.swapped);
         run(&mut s, "browser.swap_visibility", json!({}));
@@ -11233,9 +11291,9 @@ mod tests {
         let kept = Session::new(solidcraft_doc::Document::from_json(&file.to_string()).unwrap());
         assert_eq!(shown(&kept, rect), [false, true]);
         let mut opened = reopen(&s);
-        // The border's mark is not saved with the design; everything else is.
-        assert!(swapped.swapped && !opened.visibility.swapped);
-        assert_eq!(opened.visibility, solidcraft_doc::Visibility { swapped: false, ..swapped.clone() });
+        // That the view is swapped is saved with the design, as everything else is.
+        assert!(swapped.swapped);
+        assert_eq!(opened.visibility, swapped);
         assert_eq!(shown(&opened, rect), [false, true]);
         run(&mut opened, "browser.swap_visibility", json!({}));
         assert_eq!(shown(&opened, rect), [true, false]);

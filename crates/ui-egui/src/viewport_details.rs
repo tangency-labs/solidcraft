@@ -79,7 +79,7 @@ pub(crate) fn primary(effect: &StatusItem) -> &'static str {
         StatusSetting::Section { .. } => "offset",
         StatusSetting::Continuity { .. } => "record",
         StatusSetting::Isolate { .. } => "show",
-        StatusSetting::Environment | StatusSetting::ControlNet { .. } => "",
+        StatusSetting::Environment | StatusSetting::ControlNet { .. } | StatusSetting::SwappedVisibility => "",
     }
 }
 
@@ -223,7 +223,7 @@ pub(crate) fn description(app: &SolveApp, effect: &StatusItem) -> Details {
                 details.settings.push(DetailSetting { stacked: true, ..field("pick", "ui.isolate_pick", DetailValue::Choice { selected, options }) });
             }
         }
-        StatusSetting::Environment | StatusSetting::ControlNet { .. } => {}
+        StatusSetting::Environment | StatusSetting::ControlNet { .. } | StatusSetting::SwappedVisibility => {}
     }
     // The direction taken from the model, or turned round (#38920).
     if direction_params(effect, Vec3::Z).is_some() {
@@ -483,7 +483,7 @@ pub(crate) fn edit_params(app: &SolveApp, effect: &StatusItem, id: &str, value: 
                 "angle_tolerance_deg":if id=="angle"{scalar(value)?}else{row.angle_tolerance_deg},
                 "curvature_tolerance_per_mm":if id=="curvature"{scalar(value)?*scale}else{row.curvature_tolerance_per_mm}}))
         }
-        StatusSetting::Environment | StatusSetting::Isolate { .. } | StatusSetting::ControlNet { .. } => None,
+        StatusSetting::Environment | StatusSetting::Isolate { .. } | StatusSetting::ControlNet { .. } | StatusSetting::SwappedVisibility => None,
     }
 }
 fn scalar(value: &DetailValue) -> Option<f64> {

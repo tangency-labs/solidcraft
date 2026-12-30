@@ -938,27 +938,6 @@ fn draw(ctx: &egui::Context, paint: impl FnMut(&mut egui::Ui)) -> egui::FullOutp
     output
 }
 
-#[test]
-fn swap_visibility_hatches_only_the_edges_of_each_view() {
-    let ctx = egui::Context::default();
-    let rect = egui::Rect::from_min_max(egui::pos2(32.0, 40.0), egui::pos2(512.0, 360.0));
-    let inside = rect.shrink(solidcraft_theme::Tokens::view().space_6 + 1.0);
-    let output = draw(&ctx, |ui| crate::ui_kit::present::viewport_overlay::swapped_visibility(ui.painter(), rect));
-    let mut edges = [false; 4];
-    for clipped in &output.shapes {
-        if let Shape::LineSegment { points: [a, b], .. } = &clipped.shape {
-            assert!(rect.contains(*a) && rect.contains(*b));
-            let bounds = egui::Rect::from_two_pos(*a, *b);
-            assert!(!inside.intersects(bounds));
-            edges[0] |= bounds.right() < inside.left();
-            edges[1] |= bounds.left() > inside.right();
-            edges[2] |= bounds.bottom() < inside.top();
-            edges[3] |= bounds.top() > inside.bottom();
-        }
-    }
-    assert_eq!(edges, [true; 4]);
-}
-
 fn sketch_stroke(shape: &Shape, color: Color32) -> bool {
     match shape {
         Shape::LineSegment { stroke, .. } => stroke.color == color,
@@ -3967,6 +3946,44 @@ fn the_isolation_pill_shows_off_the_bar_and_its_close_exits_isolation() {
     h.step(&json!({"click": {"handle": close}})).unwrap();
     assert!(h.app.session.visibility.before_isolate.is_none() && h.app.session.visibility.hidden_bodies.is_empty(), "isolation exited");
     assert!(isolate(&h).is_none());
+}
+
+/// #44276: while Swap Shown and Hidden is on, a status pill says so whatever the preferences for
+/// the other pills are. Its close swaps back, and Escape never does.
+#[test]
+fn the_swap_pill_shows_while_swapped_and_its_close_swaps_back() {
+    use solidcraft_engine::status_items::StatusId;
+    for others in [true, false] {
+        let mut h = Harness::new();
+        (h.app.preferences.viewport_analysis_status, h.app.preferences.viewport_section_status) = (others, others);
+        for (corner, name) in [([0, 0, 0], "A"), ([20, 0, 0], "B")] {
+            h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": corner, "body_name": name})).unwrap();
+        }
+        h.app.run("browser.visibility", json!({"items": ["A"], "visible": false})).unwrap();
+        h.settle();
+        let shown = |h: &Harness| ["A", "B"].map(|name| h.app.session.body_visible(name));
+        let swap = |h: &Harness| h.app.session.status_items().into_iter().find(|e| e.id == StatusId::SwappedVisibility);
+        assert!(swap(&h).is_none());
+        for _again in 0..2 {
+            h.app.start("browser.swap_visibility");
+            h.settle();
+            assert_eq!(shown(&h), [true, false]);
+            let effect = swap(&h).expect("a swap status");
+            let item = crate::viewport_status::presentation(&h.app, &effect).expect("a pill");
+            assert_eq!((item.name.as_str(), item.setting.as_str(), item.has_key, item.editable), ("Swap Shown and Hidden", "", false, false));
+            assert_eq!(item.clear_key.as_deref(), Some(crate::ui_kit::chord_label("Ctrl+Shift+B").as_str()), "its close names its own key");
+            let close = format!("viewport_status:{}:close", item.id);
+            assert!(solidcraft_ui_registry::handle_at(&close).is_some(), "drawn with its close");
+            h.app.preferences.escape_closes_analyses = true;
+            h.step(&json!({"key": "Escape"})).unwrap();
+            assert!(h.app.session.visibility.swapped, "Escape never swaps back");
+            h.step(&json!({"click": {"handle": close}})).unwrap();
+            h.settle();
+            assert!(!h.app.session.visibility.swapped && swap(&h).is_none(), "swapped back");
+            assert_eq!(shown(&h), [false, true]);
+            assert!(solidcraft_ui_registry::handle_at(&close).is_none(), "the pill is gone");
+        }
+    }
 }
 
 /// #8120: with the view showing what an Isolate hid see-through or as edges, the bodies Isolate
