@@ -6854,6 +6854,39 @@ fn a_free_form_span_that_bows_out_of_plane_between_samples_has_no_plane() {
     assert_eq!(crate::build::path_plane_normal(&path(1e-3), 1e-6), None);
 }
 
+/// #17042: a refused move of a face names a distance that was built, the way it was asked. A 40 mm
+/// block, 20 high, has a slot from x = 4 to 10 and 10 deep: the slot's wall at x = 4 can move out to
+/// x = 0, less than 4 mm. A pick that finds no face, a distance that is no number and a refusal that
+/// names its limit stay as they were.
+#[test]
+fn a_refused_face_move_names_a_distance_that_builds() {
+    let block = crate::build::box_solid(Vec3::ZERO, Vec3::new(40.0, 40.0, 20.0)).unwrap();
+    let slot = crate::build::box_solid(Vec3::new(4.0, 4.0, 10.0), Vec3::new(10.0, 36.0, 20.0)).unwrap();
+    let part = crate::ops::boolean(&block, &slot, crate::BoolOp::Cut).unwrap().unwrap();
+    let wall = [Vec3::new(4.0, 20.0, 15.0)];
+    let plain = crate::offset_faces(&part, &wall, -8.0).unwrap_err().to_string();
+    assert!(!plain.contains("mm works"), "{plain}");
+    let told = crate::offset_faces_saying_fit(&part, &wall, -8.0).unwrap_err().to_string();
+    let named = told.split("; a distance of ").nth(1).and_then(|s| s.strip_suffix(" mm works")).unwrap_or_else(|| panic!("{told}"));
+    let named: f64 = named.parse().unwrap();
+    assert!(-4.0 < named && named < -3.9, "{told}");
+    assert!(!told.contains("smaller distance") && !told.contains("another distance"), "{told}");
+    let moved = crate::offset_faces(&part, &wall, named).unwrap();
+    let want = 32_000.0 - 10.0 * 32.0 * (6.0 - named);
+    assert!((moved.measured_volume().unwrap() - want).abs() < 1e-6 * want);
+    for (at, distance) in [(Vec3::new(200.0, 0.0, 0.0), -8.0), (wall[0], f64::NAN), (wall[0], 2e6)] {
+        let plain = crate::offset_faces(&part, &[at], distance).unwrap_err().to_string();
+        assert_eq!(crate::offset_faces_saying_fit(&part, &[at], distance).unwrap_err().to_string(), plain);
+    }
+    // A quarter of a round taken off the block's corner: the side beside it has 5 mm to go.
+    let round = crate::build::cylinder(-Vec3::Z, Vec3::Z, 5.0, 22.0).unwrap();
+    let part = crate::ops::boolean(&block, &round, crate::BoolOp::Cut).unwrap().unwrap();
+    let side = [Vec3::new(0.0, 20.0, 10.0)];
+    let plain = crate::offset_faces(&part, &side, -16.0).unwrap_err().to_string();
+    assert!(plain.ends_with("keep the distance below 5 mm in magnitude"), "{plain}");
+    assert_eq!(crate::offset_faces_saying_fit(&part, &side, -16.0).unwrap_err().to_string(), plain);
+}
+
 #[test]
 fn offset_face_refusal_names_known_limits_and_smaller_distance_advice() {
     use solidcore_ops::{Error, OffsetRefusal};
@@ -6870,6 +6903,9 @@ fn offset_face_refusal_names_known_limits_and_smaller_distance_advice() {
         let error = crate::offset_backend::refused("offset faces", None, refusal(why));
         assert!(error.to_string().contains(expected), "{error}");
     }
+    let into_a_hole = refusal(OffsetRefusal::LoopsCross { crossing: solidcore_ops::LoopCrossing::Unmerged });
+    let into_a_hole = crate::offset_backend::refused("offset faces", None, into_a_hole).to_string();
+    assert!(into_a_hole.ends_with("would run into another face of the body, such as a hole's wall; a smaller distance may work"), "{into_a_hole}");
     let diagnostic = |why| SmError::RefusedWithDiagnostic { refusal: Error::OffsetRefused { face: Some(2), why }, diagnostic: "offset::test".into() };
     for (why, expected) in [
         (OffsetRefusal::Collapses { distance: -5.0, radius: 4.0 }, "less than 4 mm"),
@@ -6883,6 +6919,8 @@ fn offset_face_refusal_names_known_limits_and_smaller_distance_advice() {
         let shell = crate::offset_backend::refused("shell", Some(2.0), diagnostic(why));
         assert!(!shell.to_string().contains(expected), "{shell}");
     }
+    let touching = crate::offset_backend::refused("offset faces", None, SmError::WallsTouch).to_string();
+    assert!(touching.contains("would touch another face along a line") && touching.ends_with("; another distance may work"), "{touching}");
     let unresolved =
         crate::offset_backend::refused("offset faces", None, refusal(OffsetRefusal::DistanceUnresolved { distance: 1e-10, resolution: 1e-6 }));
     assert!(!unresolved.to_string().contains("smaller distance"), "{unresolved}");

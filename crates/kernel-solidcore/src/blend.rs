@@ -2385,6 +2385,12 @@ fn largest_that_serves_within(
     searched(blend, |candidate, refusal| solidcore_ops::largest_that_serves(size, hint, budget, candidate, refusal, serves))
 }
 
+/// The search of [`largest_that_fits`] for another operation of one size, `build`, over at most
+/// `budget` of them.
+pub(crate) fn largest_that_builds(size: f64, budget: usize, build: impl Fn(f64) -> Result<Body>) -> Result<FitSearch> {
+    solidcore_ops::with_estimated_sizes(|| largest_that_fits_within(size, None, build, budget))
+}
+
 /// One size built and checked, as [`searched`] gives it to the kernel's search.
 type Candidate<'a> = &'a dyn Fn(f64) -> Result<Body>;
 

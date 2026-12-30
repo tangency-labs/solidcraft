@@ -2024,6 +2024,14 @@ pub fn offset_faces(_b: &Body, _at: &[Vec3], _distance: f64) -> Result<Body> {
     refused("offset faces")
 }
 
+/// [`offset_faces`], with a distance that works in its refusal.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn offset_faces_saying_fit(_b: &Body, _at: &[Vec3], _distance: f64) -> Result<Body> {
+    refused("offset faces")
+}
+
 /// The faces of `b` at indices `faces` moved `distance` along their normals.
 ///
 /// # Errors

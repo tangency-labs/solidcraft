@@ -63,7 +63,7 @@ pub use offset_backend::transform_face;
 pub use ops::boolean;
 pub use ops::cut_in_turn;
 pub use point_path::sweep_point_path_with;
-pub use polyhedron::{draft, draft_faces, offset_faces, offset_faces_numbered, shell};
+pub use polyhedron::{draft, draft_faces, offset_faces, offset_faces_numbered, offset_faces_saying_fit, shell};
 pub use prism::extrude_planar_regions;
 /// solidcore's splits and trims, made by solidcore: the router's (`crates/kernel`) ask a
 /// registered kernel first.

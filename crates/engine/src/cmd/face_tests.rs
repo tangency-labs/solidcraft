@@ -1263,6 +1263,49 @@ fn offset_face_distance_parameter_can_pass_through_zero() {
     }
 }
 
+/// #17042: Offset Face and Press Pull say which distance works where the one asked does not, and the
+/// design stays as it was. Entered as it is named, the distance builds. A slot 4 mm from the side of
+/// a block: its wall can move out by less than 4 mm. Two 4 mm holes 5 mm apart in a 6 mm plate: the
+/// wall of one can move out by less than 1 mm.
+#[test]
+fn a_refused_offset_face_names_a_distance_that_works() {
+    let named = |s: &mut Session, command: &str, params: Value| -> f64 {
+        let before = s.doc.to_json();
+        let refusal = s.execute(command, &params).unwrap_err().to_string();
+        assert_eq!(s.doc.to_json(), before, "{command}");
+        let words = refusal.split("; a distance of ").nth(1).and_then(|s| s.strip_suffix(" mm works"));
+        words.unwrap_or_else(|| panic!("{command}: {refusal}")).parse().unwrap()
+    };
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":40,"width":40,"height":20}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","offset":20}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[4,4],"p1":[10,36]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"Sketch1","distance":-10,"operation":"cut"}));
+    let fits = named(&mut s, "solid.offset_face", json!({"faces":[[4,20,15]],"distance":-8}));
+    assert!(-4.0 < fits && fits < -3.9, "{fits}");
+    // A live preview, whose refusal the dialog shows, is built with validation off.
+    let checked = s.validation();
+    s.set_validation(solidcraft_kernel::Validation::Off);
+    assert_eq!(named(&mut s, "solid.offset_face", json!({"faces":[[4,20,15]],"distance":-8})), fits);
+    s.set_validation(checked);
+    run(&mut s, "solid.offset_face", json!({"faces":[[4,20,15]],"distance":fits}));
+    let (v, _) = volume_and_top(&mut s);
+    assert!((v - (32000.0 - 320.0 * (6.0 - fits))).abs() < 1e-3, "{v}");
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":30,"width":20,"height":6}));
+    for x in [10, 15] {
+        run(&mut s, "solid.cylinder", json!({"base":[x,10,-1],"radius":2,"height":8,"operation":"cut"}));
+    }
+    let fits = named(&mut s, "solid.press_pull", json!({"face":[8,10,3],"distance":-3}));
+    assert!(-1.0 < fits && fits < -0.95, "{fits}");
+    run(&mut s, "solid.press_pull", json!({"face":[8,10,3],"distance":fits}));
+    let (v, _) = volume_and_top(&mut s);
+    let want = 3600.0 - 6.0 * PI * (4.0 + (2.0 - fits) * (2.0 - fits));
+    assert!((v - want).abs() < 1e-3, "{v}, not {want}");
+}
+
 /// #22806: moving the top of a hollowed periodic-spline extrusion (2 shells: outer body and
 /// closed internal void) succeeds both outward (+2) and inward (-0.5) without touching or
 /// re-dropping the tightly-shrunk faces of the unmoved inner void shell.

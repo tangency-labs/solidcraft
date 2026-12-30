@@ -365,6 +365,8 @@ pub use offset::shell;
 pub use offset::thicken;
 pub use offset::thicken_closed;
 pub use order::Order;
+/// How the loops of [`OffsetRefusal::LoopsCross`] cross.
+pub use solidcore::error::offset::LoopCrossing;
 pub use solidcore::mesh_reduce::ReducedMesh;
 pub use step_assembly::placed_bodies;
 pub use step_assembly::PlacedBody;

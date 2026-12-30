@@ -2249,7 +2249,9 @@ fn offset_faces_noting(
 ) -> Result<Body> {
     let body = &mb.body;
     refuse_round_left_on_edge(by, before.unwrap_or(mb), before.map(|_| mb.traced()).as_ref(), faces, None)?;
-    let moved = kernel::offset_faces(body, faces, d)?;
+    // A live preview (validation off) looks for a distance that works too: its refusal is the one
+    // the dialog shows, and OK is off until it is gone. New inputs cancel the search.
+    let moved = if REFUSAL_UNREAD.get() { kernel::offset_faces(body, faces, d) } else { kernel::offset_faces_saying_fit(body, faces, d) }?;
     if kernel::sweep_face_count(&moved) < kernel::sweep_face_count(body) && !warning.as_deref().is_some_and(|w| w.contains(APPROXIMATE_FLANK)) {
         append_warning(
             warning,

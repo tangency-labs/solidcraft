@@ -344,6 +344,11 @@ pub fn offset_faces_numbered(b: &Body, faces: &[usize], distance: f64) -> Result
 /// the body), SMLib's offset of faces: the faces around them are extended or trimmed to meet them.
 /// The lines `b`'s faces were split along on purpose stay on the result, as a shell's do.
 pub fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
+    offset_faces_sized(b, at, distance, &mut false)
+}
+
+/// [`offset_faces`]; `sized` as [`crate::offset_backend::offset_faces_sized`] sets it.
+fn offset_faces_sized(b: &Body, at: &[Vec3], distance: f64, sized: &mut bool) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "offset_faces");
     b.require_brep("offset faces")?;
     if !distance.is_finite() {
@@ -353,8 +358,71 @@ pub fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
         return Err(KernelError::Invalid("the offset distance must be at most 1000000 mm either way".into()));
     }
     let healed = crate::boolean_record::healed(b)?.with_split_lines(b.splits.clone());
-    let moved = crate::offset_backend::offset_faces(&healed, at, distance)?;
+    let moved = crate::offset_backend::offset_faces_sized(&healed, at, distance, sized)?;
     Ok(offset_carried(b, &healed, moved, distance))
+}
+
+/// The most distances [`offset_faces_saying_fit`] tries: each is a whole move, and the dialog
+/// previews every edit. Halving a distance eight times over leaves less than a hundredth of it.
+const OFFSET_FIT_CANDIDATES: usize = 8;
+
+/// The most faces of a body whose refused move is tried at other distances.
+const OFFSET_FIT_FACES: usize = 100;
+
+/// What the refusals of a move of faces say of another distance, before one was looked for.
+const OFFSET_ADVICE: [&str; 6] = [
+    "; try a smaller distance",
+    "; try a smaller distance or angle",
+    "; try another distance or angle",
+    "; a smaller distance may work",
+    "; another distance may work",
+    "; another distance may work, or one move in place of several",
+];
+
+/// [`offset_faces`], with a distance that works in its refusal (#17042): where the faces can't move
+/// by `distance` and the refusal names no limit, smaller moves the same way are built and checked,
+/// and the largest that builds is named, as a distance to enter (negative: into the body). Where
+/// none of them builds, the refusal says so. A body of many faces keeps the refusal as it is.
+///
+/// # Errors
+/// As [`offset_faces`].
+pub fn offset_faces_saying_fit(b: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
+    let mut sized = false;
+    match offset_faces_sized(b, at, distance, &mut sized) {
+        Err(e) if sized && b.face_count() <= OFFSET_FIT_FACES && !matches!(e, KernelError::Stopped(_)) => {
+            let a = solidcore_ops::attempts::begin("app.fit.offset_faces");
+            let search = crate::blend::largest_that_builds(distance.abs(), OFFSET_FIT_CANDIDATES, |d| {
+                offset_faces(b, at, d.copysign(distance)).map_err(|e| match e {
+                    KernelError::Invalid(why) => KernelError::Failed(why),
+                    e => e,
+                })
+            });
+            a.end(&search);
+            Err(match search {
+                Ok(search) => saying_offset_fit(e, search.found.map(|(d, _)| d.copysign(distance)), search.tried),
+                // Stopped, or the kernel's own fault at another distance: nothing was found out.
+                Err(_) => e,
+            })
+        }
+        made => made,
+    }
+}
+
+/// The refusal `e` of a move of faces with the distance `fits` that was built in place of its
+/// advice to try another, or that none of the `tried` was.
+fn saying_offset_fit(e: KernelError, fits: Option<f64>, tried: usize) -> KernelError {
+    let words = match fits {
+        Some(fits) => format!("; a distance of {} mm works", crate::blend::trimmed_mm(fits)),
+        None if tried > 0 => format!("; none of the {tried} smaller distances tried works either"),
+        None => return e,
+    };
+    match e {
+        KernelError::Invalid(why) => {
+            let cause = OFFSET_ADVICE.iter().find_map(|advice| why.strip_suffix(advice)).unwrap_or(&why);
+            KernelError::Invalid(format!("{cause}{words}"))
+        }
+        e => e.failed_and(&words),
+    }
 }
 
 /// `moved`, made from `healed`, `b` healed, by moving its faces `picked` by `distance`, with what `b`

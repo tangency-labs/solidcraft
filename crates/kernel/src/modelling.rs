@@ -666,6 +666,27 @@ pub fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
     }
 }
 
+/// [`offset_faces`] for the user's own move, whose refusal is read: where it names no limit, it
+/// names a smaller distance that was built, up to eight moves later. Another kernel's refusal is
+/// its own.
+///
+/// # Errors
+/// As [`offset_faces`].
+pub fn offset_faces_saying_fit(b: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
+    if let Some(made) = held_body(b, OpKind::OffsetFaces, |k, h| k.offset_faces(h, at, distance)) {
+        return made;
+    }
+    #[cfg(feature = "backend-occt")]
+    if let Some(made) = crate::foreign::asked(|| solidcraft_kernel_solidcore::occt_exchange::offset_faces(b, at, distance)) {
+        return made;
+    }
+    match which(OpKind::OffsetFaces) {
+        Which::Solidcore => {
+            crate::held_kernel::reran(OpKind::OffsetFaces.name(), || solidcraft_kernel_solidcore::offset_faces_saying_fit(b, at, distance))
+        }
+    }
+}
+
 /// [`offset_faces`] of the faces given by their numbers in `b`'s face order, for a body of several
 /// solids that touch (#41893): where two of its faces lie on each other, a point names either. As
 /// with [`draft_faces`], a body another kernel holds is solidcore's here too. `None` where
