@@ -26629,7 +26629,7 @@ fn thin_regions_closed(
     }
     let (inside, outside) = thin_distances(vals, thin)?;
     let curves = thin_wall_paths(ss, thin, profiles)?;
-    solidcraft_sketch::thin_wall_regions_closed(&curves, inside, outside).map_err(|e| DocError::Invalid(format!("thin wall: {e}")))
+    solidcraft_sketch::thin_wall_regions_closed(&curves, inside, outside, thin.corners()).map_err(|e| DocError::Invalid(format!("thin wall: {e}")))
 }
 
 /// The body one side of an extrude To Object from `sketch`, authored in `component`, runs to:

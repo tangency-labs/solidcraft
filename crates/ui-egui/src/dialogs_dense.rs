@@ -1414,6 +1414,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 wall,
                 wall_side,
                 wall2,
+                sharp_corners,
                 ..
             } = &mut d.kind
             else {
@@ -1431,6 +1432,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             let location_tip = extrude_tip("Wall Location", tr!("ui.extrude_location_tip"));
             let wall_tip = extrude_tip("Wall Thickness", tr!("ui.extrude_wall_tip"));
             let outside_tip = extrude_tip("Thickness Outside", tr!("ui.extrude_outside_tip"));
+            let sharp_tip = extrude_tip("ui.extrude_sharp_corners", tr!("ui.extrude_sharp_corners_tip"));
             let mut options = vec![Field::toggle("thin", "Thin Extrude", thin).with_help(&thin_tip)];
             if *direction != 2 {
                 options.push(Field::toggle("reverse", "Reverse Direction", &mut reverse).with_help(&reverse_tip));
@@ -1443,6 +1445,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 if second_wall {
                     options.push(Field::positive("wall2", "Thickness Outside", wall2, "").with_help(&outside_tip));
                 }
+                options.push(Field::toggle("sharp_corners", "ui.extrude_sharp_corners", sharp_corners).with_help(&sharp_tip));
             }
             if cuts {
                 options.push(keep_removed_field(&mut keep));

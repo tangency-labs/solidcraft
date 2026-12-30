@@ -110,7 +110,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "targets?: [body] (Join from a face, or from a sketch on a body's face, defaults to that face's body and, To Object, the body `to` lies on; explicit targets or participants override)",
             feature_common_doc!(all_bodies_touched),
             "; with all_bodies_touched, a Cut or Intersect from a profile on the face of a body in a component inside the active one still changes only the bodies of that component",
-            "; thin?: true (Thin: a wall along sketch curves instead of the profiles) with curves?: [curve ids] (open chains and closed loops, joined where they meet end to end; default: every drawn curve of the sketch) or profiles (the wall follows their outline, outer and holes, only the pieces of the curves that bound them; not with curves), thickness: expr, side?: center|inside|outside|two_sides (a closed loop's inside is the area it encloses, an open chain's the side it bends toward, a straight line's the left of its first curve as drawn; default center), thickness2?: expr (two_sides: the thickness outside), whole_curves?: bool (default true: the wall's offsets of one spline or ellipse on one side are one face; false: a face per fitted piece, as thin extrudes saved before it keep); ",
+            "; thin?: true (Thin: a wall along sketch curves instead of the profiles) with curves?: [curve ids] (open chains and closed loops, joined where they meet end to end; default: every drawn curve of the sketch) or profiles (the wall follows their outline, outer and holes, only the pieces of the curves that bound them; not with curves), thickness: expr, side?: center|inside|outside|two_sides (a closed loop's inside is the area it encloses, an open chain's the side it bends toward, a straight line's the left of its first curve as drawn; default center), thickness2?: expr (two_sides: the thickness outside), whole_curves?: bool (default true: the wall's offsets of one spline or ellipse on one side are one face; false: a face per fitted piece, as thin extrudes saved before it keep), sharp_corners?: bool (default false: where the curves meet at less than about 29°, the outer corner is cut off flat; true: it runs on to a point, down to about 2°); ",
             "corners are mitred, crossing walls are one",
         )),
     CommandSpec::new("solid.revolve", "Revolve", crate::checked!("solid.revolve", revolve)).begins_edit()
@@ -3356,7 +3356,11 @@ fn thin_param(s: &Session, p: &Value, sketch: u64, cmd: &str, outline: Option<&P
         None => true,
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`whole_curves` must be true or false"))?,
     };
-    let thin = ThinWall { curves, thickness, side, thickness2, whole_curves, outline: outline.is_some() };
+    let sharp_corners = match p.get("sharp_corners").filter(|v| !v.is_null()) {
+        None => false,
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`sharp_corners` must be true or false"))?,
+    };
+    let thin = ThinWall { curves, thickness, side, thickness2, whole_curves, outline: outline.is_some(), sharp_corners };
     // Refuse a wall that can't be built now, with the reason, rather than a failed feature.
     thin_regions(s, ss, &thin, outline.unwrap_or(&ProfileSel::All)).map_err(|e| bad(cmd, e))?;
     Ok(thin)
@@ -3379,7 +3383,8 @@ fn thin_regions(
         ThinSide::TwoSides => (t, length(thin.thickness2.as_deref().unwrap_or("0"))?),
     };
     let curves = solidcraft_doc::thin_wall_paths(ss, thin, profiles).map_err(|e| e.to_string())?;
-    solidcraft_sketch::thin_wall_regions(&curves, inside, outside).map_err(|e| format!("thin wall: {e}"))
+    let regions = solidcraft_sketch::thin_wall_regions_closed(&curves, inside, outside, thin.corners()).map_err(|e| format!("thin wall: {e}"))?;
+    Ok(regions.into_iter().map(|(region, _)| region).collect())
 }
 
 /// An extrude's extent from its parameters: distance (or through all, or to an object), the

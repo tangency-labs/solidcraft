@@ -1044,6 +1044,18 @@ pub struct ThinWall {
     /// the wall's sides. False for a wall along picked curves, and for walls saved before.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub outline: bool,
+    /// The wall's outer sides run on to a point at every corner, also where the curves meet at
+    /// less than about 29° (#15474). Without it such a corner is cut off flat, as walls saved
+    /// before are.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sharp_corners: bool,
+}
+
+impl ThinWall {
+    /// What the wall does at corners too narrow for a short mitre.
+    pub fn corners(&self) -> solidcraft_sketch::WallCorners {
+        if self.sharp_corners { solidcraft_sketch::WallCorners::Sharp } else { solidcraft_sketch::WallCorners::CutOff }
+    }
 }
 
 /// One curve of a sweep's path: a curve of the feature's `path_sketch`, saved as its id alone,

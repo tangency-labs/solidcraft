@@ -250,3 +250,45 @@ fn an_outline_wall_of_every_area_stays_every_area_when_edited() {
     assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
     assert_eq!(h.app.session.doc.find_feature("Wall").unwrap().kind, before);
 }
+
+#[test]
+fn the_sharp_corners_box_runs_a_narrow_corner_on_to_a_point_and_edits_back() {
+    // #15474: a triangle whose corner of 20.3° a wall cuts off flat unless the box is ticked.
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Triangle"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,0],[135,0],[0,50]],"closed":true})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let sketch = h.app.session.doc.find_feature("Triangle").unwrap().id;
+    h.step(&json!({"call":"ui.start","params":{"command":"solid.extrude"}})).unwrap();
+    h.frames(3);
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Profile { sketch, index: 0 }];
+    assert!(h.widget("Sharp Corners").is_none(), "only a thin wall has them");
+    h.step(&json!({"widget":"Thin extrude"})).unwrap();
+    h.frames(3);
+    h.step(&json!({"widget":"Sharp Corners"})).unwrap();
+    h.frames(3);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    let sharp = |h: &Harness| match &h.app.session.doc.features.last().unwrap().kind {
+        FeatureKind::Extrude { thin: Some(thin), .. } => thin.sharp_corners,
+        kind => panic!("a thin extrude: {kind:?}"),
+    };
+    assert!(sharp(&h));
+    // Every corner a mitre: a 2 mm wall centred on the outline, 10 mm high.
+    let whole = (185.0 + 20725.0f64.sqrt()) * 2.0 * 10.0;
+    assert!((volume(&h) - whole).abs() < 1e-6, "{}", volume(&h));
+    // Edit Feature opens with the box ticked and keeps the corner; unticked, it is cut off.
+    let name = h.app.session.doc.features.last().unwrap().name.clone();
+    for untick in [false, true] {
+        h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
+        h.frames(8);
+        if untick {
+            h.step(&json!({"widget":"Sharp Corners"})).unwrap();
+            h.frames(3);
+        }
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+        assert_eq!(sharp(&h), !untick);
+        assert_eq!((volume(&h) - whole).abs() < 1e-6, !untick, "{}", volume(&h));
+    }
+}

@@ -412,6 +412,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 wall_side: usize,
                 /// The thickness outside, with Two Sides.
                 wall2: String,
+                /// The wall's outer sides meet in a point at narrow corners too (#15474).
+                sharp_corners: bool,
             },
             Revolve {
                 angle: String,
@@ -1849,6 +1851,7 @@ impl Dialog {
                     wall: length_default(s, "2"),
                     wall_side: 0,
                     wall2: length_default(s, "1"),
+                    sharp_corners: false,
                 },
                 vec![SelInput::new("Profiles", EXTRUDE_ACCEPT, true)],
             )
@@ -12581,6 +12584,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             wall,
             wall_side,
             wall2,
+            sharp_corners,
             ..
         } => {
             need(0, if *thin { "curves or profiles" } else { "profiles or a planar face" })?;
@@ -12663,6 +12667,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 if *wall_side == 3 {
                     wall_params["thickness2"] = json!(wall2);
                 }
+                if *sharp_corners {
+                    wall_params["sharp_corners"] = json!(true);
+                }
                 return Ok(vec![("solid.extrude".to_string(), with(wall_params))]);
             }
             if *thin {
@@ -12693,6 +12700,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 let mut wall_params = json!({"sketch": sketch, "thin": true, "curves": curves, "thickness": wall, "side": WALL_SIDES.get(*wall_side).copied().unwrap_or("center")});
                 if *wall_side == 3 {
                     wall_params["thickness2"] = json!(wall2);
+                }
+                if *sharp_corners {
+                    wall_params["sharp_corners"] = json!(true);
                 }
                 return Ok(vec![("solid.extrude".to_string(), with(wall_params))]);
             }
@@ -16424,6 +16434,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 wall: thin.as_ref().map_or_else(|| length_default(s, "2"), |t| t.thickness.to_string()),
                 wall_side: thin.as_ref().map_or(0, |t| WALL_SIDES.iter().position(|w| ThinSide::parse(w) == Some(t.side)).unwrap_or(0)),
                 wall2: thin.as_ref().and_then(|t| t.thickness2.as_deref().map(str::to_string)).unwrap_or_else(|| length_default(s, "1")),
+                sharp_corners: thin.as_ref().is_some_and(|t| t.sharp_corners),
             };
             d.extra.insert("convention".into(), json!(extent.convention));
             if extent.extend_to_face {

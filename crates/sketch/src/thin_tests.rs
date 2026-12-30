@@ -7,7 +7,7 @@ use std::f64::consts::PI;
 
 use cad_values::{Loop2, Region2, Seg2, Vec2};
 
-use crate::thin_wall_regions;
+use crate::{WallCorners, thin_wall_regions, thin_wall_regions_closed};
 
 fn line(a: [f64; 2], b: [f64; 2]) -> Vec<Seg2> {
     vec![Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(b[0], b[1]) }]
@@ -1083,7 +1083,11 @@ fn walls_come_in_the_order_the_union_alone_gives_them() {
 #[test]
 fn only_a_closed_chain_alone_is_told_as_a_closed_wall() {
     let flags = |curves: &[Vec<Seg2>]| -> Vec<bool> {
-        crate::thin_wall_regions_closed(curves, 1.0, 1.0).unwrap_or_else(|e| panic!("wall: {e}")).into_iter().map(|(_, closed)| closed).collect()
+        thin_wall_regions_closed(curves, 1.0, 1.0, WallCorners::CutOff)
+            .unwrap_or_else(|e| panic!("wall: {e}"))
+            .into_iter()
+            .map(|(_, closed)| closed)
+            .collect()
     };
     let circle = [0.0, PI].map(|start| vec![Seg2::Arc { center: Vec2::ZERO, radius: 20.0, start, sweep: PI }]);
     assert_eq!(flags(&circle), [true]);
@@ -1097,9 +1101,76 @@ fn only_a_closed_chain_alone_is_told_as_a_closed_wall() {
     two.extend([0.0, PI].map(|start| vec![Seg2::Arc { center: Vec2::new(100.0, 0.0), radius: 20.0, start, sweep: PI }]));
     assert_eq!(flags(&two), [true, true]);
     let plain = thin_wall_regions(&two, 1.0, 1.0).unwrap();
-    let marked = crate::thin_wall_regions_closed(&two, 1.0, 1.0).unwrap();
+    let marked = thin_wall_regions_closed(&two, 1.0, 1.0, WallCorners::CutOff).unwrap();
     assert_eq!(plain.len(), marked.len());
     for (a, (b, _)) in plain.iter().zip(&marked) {
         close(a.area(), b.area());
     }
+}
+
+/// The regions of a wall whose narrow corners run on to a point.
+fn sharp(curves: &[Vec<Seg2>], inside: f64, outside: f64) -> Vec<(Region2, bool)> {
+    thin_wall_regions_closed(curves, inside, outside, WallCorners::Sharp).unwrap_or_else(|e| panic!("wall: {e}"))
+}
+
+/// Two 50 mm lines from the origin, `degrees` apart and either side of the x axis.
+fn vee(degrees: f64) -> [Vec<Seg2>; 2] {
+    let half = (degrees / 2.0).to_radians();
+    let (x, y) = (50.0 * half.det_cos(), 50.0 * half.det_sin());
+    [line([x, y], [0.0, 0.0]), line([0.0, 0.0], [x, -y])]
+}
+
+#[test]
+fn sharp_corners_run_on_to_a_point() {
+    // #15474: a triangle of 135 × 50 mm has a corner of 20.3°, whose mitre is 5.7 wall
+    // thicknesses long. It is cut off flat, unless sharp corners are asked for.
+    let (a, b, c) = ([0.0, 0.0], [135.0, 0.0], [0.0, 50.0]);
+    let triangle = [line(a, b), line(b, c), line(c, a)];
+    let round = 185.0 + 20725.0f64.sqrt();
+    // Going round, the outline turns by a right angle and by the two narrow corners' outer angles.
+    let narrow = (50.0f64 / 135.0).det_atan();
+    let turns = [PI / 2.0, PI - narrow, PI / 2.0 + narrow];
+    let mitres: f64 = turns.iter().map(|turn| (turn / 2.0).det_tan()).sum();
+    for (inside, outside) in [(2.0, 2.0), (0.0, 4.0), (1.0, 3.0)] {
+        let cut = thin_wall_regions(&triangle, inside, outside).unwrap();
+        assert_eq!((cut.len(), cut[0].outer.segs.len(), cut[0].holes[0].segs.len()), (1, 4, 3));
+        let walls = sharp(&triangle, inside, outside);
+        assert_eq!(walls.len(), 1);
+        let (wall, closed) = &walls[0];
+        assert!(*closed);
+        assert_eq!((wall.outer.segs.len(), wall.holes[0].segs.len()), (3, 3));
+        // A side moved out by d adds its length times d, and a mitre d² tan(turn / 2).
+        close(wall.area(), round * (inside + outside) + (outside * outside - inside * inside) * mitres);
+    }
+    // Moved inwards alone, no corner has a mitre: nothing changes.
+    let (cut, walls) = (thin_wall_regions(&triangle, 4.0, 0.0).unwrap(), sharp(&triangle, 4.0, 0.0));
+    assert_eq!((cut.len(), walls.len()), (1, 1));
+    close(walls[0].0.area(), cut[0].area());
+}
+
+#[test]
+fn sharp_corners_reach_as_far_as_their_angle_asks() {
+    for degrees in [2.0f64, 10.0, 28.0, 40.0, 120.0] {
+        // An open chain: its walls cover length × thickness when they run on to a point.
+        let alone = sharp(&vee(degrees), 0.25, 0.25);
+        assert_eq!(alone.len(), 1, "{degrees}°");
+        close(alone[0].0.area(), 100.0 * 0.5);
+        // With a line across its open end the union builds it, with the same point.
+        let mut met = vee(degrees).to_vec();
+        met.push(line([45.0, -60.0], [45.0, 60.0]));
+        let reach = 0.25 / (degrees / 2.0).to_radians().det_sin();
+        let holds = |regions: &[Region2], x: f64| regions.iter().any(|r| r.contains(Vec2::new(x, 0.0)));
+        let wall: Vec<Region2> = sharp(&met, 0.25, 0.25).into_iter().map(|(region, _)| region).collect();
+        assert!(holds(&wall, -0.999 * reach) && !holds(&wall, -1.001 * reach), "{degrees}°");
+        assert_eq!(holds(&thin_wall_regions(&met, 0.25, 0.25).unwrap(), -0.999 * reach), degrees > 29.0, "{degrees}°");
+    }
+    // A corner of 1° would run on for 115 wall thicknesses: it is still cut off.
+    let cut = sharp(&vee(1.0), 0.25, 0.25);
+    assert!(cut[0].0.outer.polyline(1e-3).iter().all(|p| p.x > -0.3));
+    // The point of one wall runs into another wall that stands clear of its curves by more than
+    // the shorter mitre: the two are one region.
+    let mut near = vee(10.0).to_vec();
+    near.push(line([-2.0, -5.0], [-2.0, 5.0]));
+    assert_eq!(thin_wall_regions(&near, 0.25, 0.25).unwrap().len(), 2);
+    assert_eq!(sharp(&near, 0.25, 0.25).len(), 1);
 }

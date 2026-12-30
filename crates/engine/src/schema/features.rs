@@ -318,6 +318,10 @@ pub struct ExtrudeParams {
     /// face. False: a face per fitted piece, as thin extrudes saved before it keep.
     #[serde(default)]
     pub whole_curves: Option<bool>,
+    /// With `thin`. True: the wall's outer sides run on to a point where the curves meet at less
+    /// than about 29° (down to about 2°). Default false: such a corner is cut off flat.
+    #[serde(default)]
+    pub sharp_corners: Option<bool>,
 }
 
 /// Revolve sketch profiles (or a planar body face) about an axis into a solid.

@@ -90,6 +90,7 @@ fn schemas_and_the_key_check_agree() {
             "operation",
             "participants",
             "profiles",
+            "sharp_corners",
             "side",
             "sketch",
             "start_offset",

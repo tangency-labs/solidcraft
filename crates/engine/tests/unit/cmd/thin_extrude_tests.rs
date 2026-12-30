@@ -893,3 +893,50 @@ fn a_pattern_quantity_a_parameter_lowers_leaves_the_thin_extrude_building() {
     assert_eq!(errors(&s), Vec::<String>::new());
     close(volume(&mut s), 4.0 * 20.0 * 2.0 * 10.0);
 }
+
+#[test]
+fn sharp_corners_run_a_walls_narrow_corner_on_to_a_point() {
+    // #15474: a triangle of 135 × 50 mm, walled 4 mm thick and 14 mm high. Its corner of 20.3° is
+    // cut off flat, unless the wall is asked for sharp corners.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Triangle"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [135, 0], [0, 50]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    let wall = json!({"sketch": "Triangle", "thin": true, "thickness": 4, "distance": 14, "name": "Wall"});
+    let with = |sharp: Value| {
+        let mut p = wall.clone();
+        p["sharp_corners"] = sharp;
+        p
+    };
+    let faces = |s: &Session| s.world_state().unwrap().bodies.first().map(|b| b.body.face_count());
+    let kept = |s: &Session| {
+        let Some(solidcraft_doc::FeatureKind::Extrude { thin: Some(thin), .. }) = s.doc.find_feature("Wall").map(|f| &f.kind) else {
+            panic!("a thin extrude");
+        };
+        (thin.sharp_corners, serde_json::to_value(thin).is_ok_and(|v| v.get("sharp_corners").is_some()))
+    };
+    run(&mut s, "solid.extrude", wall.clone());
+    assert_eq!(kept(&s), (false, false), "nothing is saved for a wall as it was");
+    let round = 185.0 + 20725.0f64.sqrt();
+    // The mitre reaches 2 mm / sin(half the angle) from the corner; the flat goes through the ends
+    // of the two sides' offsets and leaves out the kite's outer triangle.
+    let half = 0.5 * (50.0f64 / 135.0).det_atan();
+    let (reach, flat) = (2.0 / half.det_sin(), 2.0 * half.det_sin());
+    let tip = (reach - flat) * 2.0 * half.det_cos();
+    close(volume(&mut s), (round * 4.0 - tip) * 14.0);
+    let cut = faces(&s);
+    // Edit Feature: both sides moved 2 mm out and in with every corner a mitre is length × 4 mm.
+    run(&mut s, "timeline.redefine", json!({"feature": "Wall", "command": "solid.extrude", "params": with(json!(true))}));
+    assert_eq!(kept(&s), (true, true));
+    close(volume(&mut s), round * 4.0 * 14.0);
+    assert_eq!(faces(&s).map(|n| n + 1), cut, "without the flat");
+    run(&mut s, "timeline.redefine", json!({"feature": "Wall", "command": "solid.extrude", "params": with(json!(false))}));
+    assert_eq!((kept(&s), faces(&s)), ((false, false), cut));
+    let mut tapered = with(json!(true));
+    tapered["taper"] = json!("3 deg");
+    run(&mut s, "timeline.redefine", json!({"feature": "Wall", "command": "solid.extrude", "params": tapered}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()));
+    assert_eq!(faces(&s).map(|n| n + 1), cut);
+    let refused = s.execute("solid.extrude", &with(json!("yes"))).map_err(|e| e.to_string());
+    assert!(refused.as_ref().is_err_and(|e| e.contains("sharp_corners")), "{refused:?}");
+}

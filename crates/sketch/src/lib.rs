@@ -342,6 +342,7 @@ pub use text::text_geometry_in;
 pub use text::text_geometry_styled;
 pub use text::{MAX_TEXT_CHARS, clean_text};
 pub use thin::MAX_THIN_SEGMENTS;
+pub use thin::WallCorners;
 pub use thin::offset_owners;
 pub use thin::thin_wall_regions;
 pub use thin::thin_wall_regions_closed;
