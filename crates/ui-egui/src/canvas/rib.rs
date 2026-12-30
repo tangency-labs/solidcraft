@@ -134,6 +134,7 @@ pub(super) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
     let t = Tokens::get();
     let active_id = egui::Id::unique("sc_rib_field").with(d.opened);
     let mut active = ui.data(|m| m.get_temp::<&'static str>(active_id)).unwrap_or("thickness");
+    let scale = arrow_scale(ui.ctx());
     let mut handles = Vec::new();
     let mut handled = false;
     let mut released = false;
@@ -172,7 +173,7 @@ pub(super) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
             ink,
         )?;
         crate::scenario::publish_handle(key, tip);
-        handles.push(arrow_grab(bs, tip));
+        handles.push(arrow_grab(bs, tip, scale));
         let done = ui.ctx().drag_stopped_id() == Some(id);
         if ui.ctx().is_being_dragged(id) || done || double {
             active = key;
