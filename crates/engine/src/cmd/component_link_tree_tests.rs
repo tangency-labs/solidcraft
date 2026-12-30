@@ -2956,6 +2956,129 @@ fn insert_design_carries_body_groups_through_save_collisions_updates_and_structu
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #43918: with `structure`, the folders the linked design keeps placements in come at every
+/// level, and Update Links applies what the design has changed while what was changed here stays.
+#[test]
+fn a_linked_assembly_keeps_its_component_folders() {
+    let dir = scratch("component-folders");
+    let (wing_path, child_path, asm_path) = (dir.join("wing.sc"), dir.join("child.sc"), dir.join("asm.sc"));
+    fn part(s: &mut Session, name: &str, x: f64) -> String {
+        run(
+            s,
+            "solid.box",
+            json!({"length": 10, "width": 10, "height": 10, "center": [x, 0, 5], "operation": "new_component", "component_name": name}),
+        );
+        placement(s, name)
+    }
+    fn placement(s: &Session, name: &str) -> String {
+        let c = component(s, name);
+        s.doc.occurrences.iter().find(|o| o.component == c).unwrap().id.to_string()
+    }
+    fn group(s: &mut Session, component: u64, name: &str, parent: Option<u64>, items: &[&String]) -> u64 {
+        let p = json!({"component": component, "folder": "components", "name": name, "parent": parent, "items": items});
+        run(s, "browser.group", p)["group"].as_u64().unwrap()
+    }
+    /// Each folder of `c`: its name, the name of the folder that holds it, and what it lists.
+    fn folders(s: &Session, c: u64) -> Vec<(String, String, Vec<String>)> {
+        let name_of = |id| s.doc.browser_group(id).map(|g| g.name.clone()).unwrap_or_default();
+        let mut out: Vec<_> = s
+            .doc
+            .browser_groups
+            .iter()
+            .filter(|g| g.component == c && g.folder == "components")
+            .map(|g| {
+                let items = g.item_keys().map(|key| s.doc.occurrences.iter().find(|o| o.id.to_string() == key).unwrap().name.clone()).collect();
+                (g.name.clone(), g.parent.map(name_of).unwrap_or_default(), items)
+            })
+            .collect();
+        out.sort();
+        out
+    }
+    let folder = |name: &str, parent: &str, items: &[&str]| (name.to_string(), parent.to_string(), items.iter().map(|i| i.to_string()).collect());
+
+    let mut wing = Session::default();
+    wing.doc_mut().name = "wing".into();
+    let (c, d) = (part(&mut wing, "C", 40.0), part(&mut wing, "D", 60.0));
+    group(&mut wing, 0, "Inner", None, &[&c, &d]);
+    run(&mut wing, "file.save_as", json!({"path": wing_path}));
+
+    let mut child = Session::default();
+    child.doc_mut().name = "child".into();
+    run(&mut child, "component.insert_design", json!({"path": wing_path, "name": "Wing", "structure": true}));
+    let (a, b, e) = (part(&mut child, "A", 0.0), part(&mut child, "B", 20.0), part(&mut child, "E", 80.0));
+    let pair = group(&mut child, 0, "Pair", None, &[&b, &a]);
+    let deep = group(&mut child, 0, "Deep", Some(pair), &[&e]);
+    part(&mut child, "H", 120.0);
+    run(&mut child, "file.save_as", json!({"path": child_path}));
+
+    let mut asm = Session::default();
+    let top = run(&mut asm, "component.insert_design", json!({"path": child_path, "structure": true}))["component"].as_u64().unwrap();
+    let wing_here = component(&asm, "Wing");
+    assert_eq!(folders(&asm, top), [folder("Deep", "Pair", &["E:1"]), folder("Pair", "", &["B:1", "A:1"])]);
+    assert_eq!(folders(&asm, wing_here), [folder("Inner", "", &["C:1", "D:1"])]);
+
+    // Nothing changed in the source: nothing changes here.
+    let groups = asm.doc.browser_groups.clone();
+    let unchanged = run(&mut asm, "component.update_links", json!({}));
+    assert!(unchanged["updated"].as_array().unwrap().is_empty(), "{unchanged}");
+    assert_eq!(asm.doc.browser_groups, groups);
+
+    // What is changed here stays through an update that brings the source's changes.
+    let here_b = placement(&asm, "B");
+    run(&mut asm, "browser.move", json!({"component": top, "folder": "components", "items": [here_b], "group": null}));
+    let deep_here = asm.doc.browser_groups.iter().find(|g| g.name == "Deep").unwrap().id.number().unwrap();
+    let here_h = placement(&asm, "H");
+    run(&mut asm, "browser.move", json!({"component": top, "folder": "components", "items": [here_h], "group": deep_here}));
+    run(&mut asm, "file.save_as", json!({"path": asm_path}));
+    let mut asm = Session::default();
+    run(&mut asm, "doc.open", json!({"path": asm_path}));
+
+    let f = part(&mut child, "F", 100.0);
+    run(&mut child, "browser.rename_group", json!({"group": pair, "name": "Couple"}));
+    run(&mut child, "browser.ungroup", json!({"group": deep}));
+    run(&mut child, "browser.move", json!({"folder": "components", "items": [f], "group": pair}));
+    group(&mut child, 0, "Late", None, &[]);
+    run(&mut child, "file.save_as", json!({"path": child_path}));
+    run(&mut asm, "component.update_links", json!({}));
+    // H, put into Deep here, moves up a level with the folder the source dissolved.
+    assert_eq!(folders(&asm, top), [folder("Couple", "", &["A:1", "E:1", "F:1", "H:1"]), folder("Late", "", &[])]);
+    assert_eq!(folders(&asm, wing_here), [folder("Inner", "", &["C:1", "D:1"])]);
+
+    // A folder dissolved here stays dissolved while the source keeps it.
+    let inner = asm.doc.browser_groups.iter().find(|g| g.name == "Inner").unwrap().id.number().unwrap();
+    run(&mut asm, "browser.ungroup", json!({"group": inner}));
+    run(&mut child, "browser.rename_group", json!({"group": pair, "name": "Pair"}));
+    run(&mut child, "file.save_as", json!({"path": child_path}));
+    run(&mut asm, "component.update_links", json!({}));
+    assert_eq!(folders(&asm, wing_here), []);
+
+    // A link made before folders were carried has no record: the next update makes them from
+    // the unchanged source, and takes a folder of the same name made here by hand.
+    let mut older = Session::default();
+    let top = run(&mut older, "component.insert_design", json!({"path": child_path, "structure": true}))["component"].as_u64().unwrap();
+    older.doc_mut().browser_groups.clear();
+    older.doc_mut().links.get_mut(&top).unwrap().tree.as_mut().unwrap().folders = None;
+    let here_a = placement(&older, "A");
+    let by_hand = group(&mut older, top, "Pair", None, &[&here_a]);
+    run(&mut older, "component.update_links", json!({}));
+    assert_eq!(folders(&older, top), [folder("Late", "", &[]), folder("Pair", "", &["A:1", "E:1", "B:1", "F:1"])]);
+    assert!(older.doc.browser_group(solidcraft_doc::ids::ObjectId::numbered(by_hand)).is_some(), "the folder made by hand is kept");
+
+    // A placement the source makes again, by replacing its part with a link, stays in its folder.
+    let unit_path = dir.join("unit.sc");
+    let mut unit = Session::default();
+    unit.doc_mut().name = "unit".into();
+    part(&mut unit, "U", 0.0);
+    run(&mut unit, "file.save_as", json!({"path": unit_path}));
+    let listed = |s: &Session, c: u64| folders(s, c).into_iter().map(|(name, _, items)| (name, items.len())).collect::<Vec<_>>();
+    run(&mut child, "component.replace_with_link", json!({"component": "A", "path": unit_path}));
+    run(&mut child, "file.save_as", json!({"path": child_path}));
+    run(&mut older, "component.update_links", json!({}));
+    assert_eq!(listed(&older, top), [("Late".to_string(), 0), ("Pair".to_string(), 4)], "{:?}", folders(&older, top));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #29358: with `structure`, a linked assembly shows each placement as it saved it. A hidden copy
 /// of its part stays hidden, a hidden first placement hides that one only, and either comes as
 /// a hidden placement, which its own eye shows again.

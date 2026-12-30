@@ -8648,12 +8648,40 @@ pub struct LinkTree {
     /// link is flexible.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub nested: std::collections::BTreeSet<u64>,
+    /// The linked design's folders of placements, each with the folder kept for it here
+    /// ([`LinkFolder`]). An empty list records that it had none. Older links have no record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folders: Option<Vec<LinkFolder>>,
+}
+
+/// A folder of placements in the linked design, as it was at the last read, and the browser
+/// group kept for it here. Update Links applies only what the design has changed since, so
+/// what was changed here stays.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LinkFolder {
+    /// The group's id in the linked design.
+    pub source: ObjectId,
+    /// The group here.
+    pub group: ObjectId,
+    /// Its name in the linked design.
+    pub name: String,
+    /// The group that holds it in the linked design.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<ObjectId>,
+    /// The placements directly in it, in its order, by their ids in the linked design.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<u64>,
 }
 
 impl LinkTree {
     /// Update Links must read the source to learn which of these parts were switched off.
     pub fn missing_suppressions(&self) -> bool {
         !self.components.is_empty() && self.suppressing.is_none()
+    }
+
+    /// Update Links must read the source to learn which folders it keeps its parts in.
+    pub fn missing_folders(&self) -> bool {
+        !self.components.is_empty() && self.folders.is_none()
     }
 }
 
