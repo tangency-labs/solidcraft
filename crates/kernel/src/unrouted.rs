@@ -936,6 +936,7 @@ mod tests {
 
     /// What the operations made of routed ones refuse or leave alone, `of` handing the bodies over:
     /// the words of each.
+    #[cfg(feature = "backend-loopback")]
     fn refused_of_routed(of: impl Fn(Body) -> Body) -> Vec<String> {
         let v = |x: f64, y: f64, z: f64| solidcraft_kernel_api::record::Vec3::new(x, y, z);
         let given = |make: &dyn Fn() -> Body| of(crate::held_kernel::WorkKernel::solidcore().run(make));
