@@ -3945,16 +3945,85 @@ fn gusset_with_picked_supports() -> SolveApp {
         ("solid.box", json!({"corner":[20,-20,0],"length":300,"width":40,"height":40,"body_name":"Rail"})),
     ]);
     for (name, point, normal) in [("Post", [20., 0., 100.], [1., 0., 0.]), ("Rail", [100., 0., 40.], [0., 0., 1.])] {
-        let st = app.session.model.state();
-        let body = st.body(name).unwrap();
-        let point = cad_values::Vec3::new(point[0], point[1], point[2]);
-        let normal = cad_values::Vec3::new(normal[0], normal[1], normal[2]);
-        let index = (0..body.body.face_count())
-            .find(|i| body.body.planar_face(*i).is_some_and(|p| p.normal().dot(normal) > 0.999 && (p.origin - point).dot(normal).abs() < 1e-6))
-            .unwrap();
-        app.session.selection.push(Sel::Face { body: name.into(), index, point });
+        let face = flat_face(&app, name, point, normal);
+        app.session.selection.push(face);
     }
     app
+}
+
+/// The flat face of `name` through `point` with this normal, as a click on it picks it.
+fn flat_face(app: &SolveApp, name: &str, point: [f64; 3], normal: [f64; 3]) -> Sel {
+    let st = app.session.model.state();
+    let body = st.body(name).unwrap();
+    let point = cad_values::Vec3::new(point[0], point[1], point[2]);
+    let normal = cad_values::Vec3::new(normal[0], normal[1], normal[2]);
+    let index = (0..body.body.face_count())
+        .find(|i| body.body.planar_face(*i).is_some_and(|p| p.normal().dot(normal) > 0.999 && (p.origin - point).dot(normal).abs() < 1e-6))
+        .unwrap();
+    Sel::Face { body: name.into(), index, point }
+}
+
+/// #36486: the legs and the thickness follow the picked faces until the user types their own.
+#[test]
+fn gusset_suggests_sizes_that_fit_the_picked_faces_until_one_is_typed() {
+    let mut h = crate::scenario::Harness::new();
+    // The large joint, and two bars of 10 mm where a gusset has room for legs of 30 and 20 mm.
+    *h.app = gusset_with_picked_supports();
+    h.app.session.selection.clear();
+    for (name, corner, length, width) in [("Side", [500, 0, 0], 10, 40), ("Foot", [510, 0, 0], 20, 10)] {
+        h.app.session.execute("solid.box", &json!({"corner":corner,"length":length,"width":width,"height":10,"body_name":name})).unwrap();
+    }
+    h.app.session.selection.clear();
+    h.app.home.open = false;
+    let small = [flat_face(&h.app, "Side", [510., 20., 5.], [1., 0., 0.]), flat_face(&h.app, "Foot", [520., 10., 5.], [0., 1., 0.])];
+    let large = [flat_face(&h.app, "Post", [20., 0., 100.], [1., 0., 0.]), flat_face(&h.app, "Rail", [100., 0., 40.], [0., 0., 1.])];
+    let pick = |h: &mut crate::scenario::Harness, faces: &[Sel]| {
+        for (input, face) in h.app.dialog.as_mut().unwrap().inputs.iter_mut().zip(faces) {
+            input.items = vec![face.clone()];
+        }
+        h.frames(2);
+    };
+    let sizes = |h: &crate::scenario::Harness| {
+        let Kind::Gusset(g) = &h.app.dialog.as_ref().unwrap().kind else { panic!("wrong dialog") };
+        [g.leg1.clone(), g.leg2.clone(), g.thickness.clone()]
+    };
+    h.app.start("frame.gusset");
+    h.frames(2);
+    assert_eq!(sizes(&h), ["75 mm", "75 mm", "6 mm"]);
+    pick(&mut h, &small[..1]);
+    assert_eq!(sizes(&h), ["75 mm", "75 mm", "6 mm"], "one face says nothing yet");
+    pick(&mut h, &small);
+    assert_eq!(sizes(&h), ["30 mm", "20 mm", "6 mm"]);
+    pick(&mut h, &large);
+    assert_eq!(sizes(&h), ["75 mm", "75 mm", "6 mm"], "room for the sizes it opens with");
+
+    // A typed leg stays, whatever fits; the others still follow the faces.
+    let Kind::Gusset(g) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("wrong dialog") };
+    g.leg1 = "15 mm".into();
+    pick(&mut h, &small);
+    assert_eq!(sizes(&h), ["15 mm", "20 mm", "6 mm"]);
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    run_all(&mut h.app, commands);
+    let fid = h.app.session.doc.features.last().unwrap().id;
+    let state = h.app.session.model.state();
+    let body = state.bodies.iter().find(|b| b.feature == fid).unwrap();
+    assert!((body.mesh().measure().volume - 15. * 20. / 2. * 6.).abs() < 1e-5);
+
+    // Edit Feature shows the sizes it has.
+    h.app.dialog = edit_dialog(&h.app, fid, None);
+    h.frames(2);
+    assert_eq!(sizes(&h), ["15 mm", "20 mm", "6 mm"]);
+    pick(&mut h, &large);
+    assert_eq!(sizes(&h), ["15 mm", "20 mm", "6 mm"]);
+}
+
+/// Sizes suggested for other faces aren't remembered as the user's own (#36486).
+#[test]
+fn gusset_remembers_typed_sizes_only() {
+    let mut g = crate::dialogs_gusset::Gusset::default();
+    g.leg2 = "20 mm".into();
+    g.start_over();
+    assert_eq!([g.leg1.as_str(), g.leg2.as_str(), g.thickness.as_str()], ["75 mm", "20 mm", "6 mm"]);
 }
 
 #[test]

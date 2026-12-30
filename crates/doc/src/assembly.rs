@@ -349,9 +349,11 @@ pub fn capture_sketch_plane_placement(doc: &Document, plane: &mut PlaneRef, auth
                 *placement = Some(captured);
                 return Ok(());
             }
-            PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::ThroughPoint { base, .. } => {
-                current = base
-            }
+            PlaneRef::Offset { base, .. }
+            | PlaneRef::Flipped { base, .. }
+            | PlaneRef::AtAngle { base, .. }
+            | PlaneRef::Attached { base, .. }
+            | PlaneRef::ThroughPoint { base, .. } => current = base,
             _ => return Ok(()),
         }
     }
@@ -379,9 +381,11 @@ pub fn reframe_plane_placements(plane: &mut PlaneRef, author: &Mat, source: impl
                 }
                 return Ok(());
             }
-            PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::ThroughPoint { base, .. } => {
-                current = base
-            }
+            PlaneRef::Offset { base, .. }
+            | PlaneRef::Flipped { base, .. }
+            | PlaneRef::AtAngle { base, .. }
+            | PlaneRef::Attached { base, .. }
+            | PlaneRef::ThroughPoint { base, .. } => current = base,
             _ => return Ok(()),
         }
     }
@@ -640,6 +644,7 @@ impl PlaneRef {
     pub fn make_origin_explicit(&mut self) {
         let mut base = self;
         while let PlaneRef::Offset { base: inner, .. }
+        | PlaneRef::Attached { base: inner, .. }
         | PlaneRef::ThroughPoint { base: inner, .. }
         | PlaneRef::AtAngle { base: inner, .. }
         | PlaneRef::Flipped { base: inner, .. } = base
@@ -684,6 +689,10 @@ pub fn map_plane_ref(m: &Mat, p: &mut PlaneRef) {
             *at = apply_point(m, *at);
         }
         PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } => map_plane_ref(m, base),
+        PlaneRef::Attached { base, attachment } => {
+            map_plane_ref(m, base);
+            attachment.transform_geometry(m);
+        }
         PlaneRef::ThroughPoint { base, point } => {
             map_plane_ref(m, base);
             map_geo_ref(m, point);
@@ -719,6 +728,15 @@ pub fn map_plane_ref(m: &Mat, p: &mut PlaneRef) {
             for r in p.refs_mut() {
                 map_geo_ref(m, r);
             }
+        }
+    }
+}
+
+impl crate::construct::PlaneAttachment {
+    /// Reframe the picks independently of a support already expressed in the author's component.
+    pub fn transform_geometry(&mut self, m: &Mat) {
+        for g in self.refs_mut() {
+            map_geo_ref(m, g);
         }
     }
 }
@@ -2649,6 +2667,19 @@ impl crate::CapturedOccurrenceMove {
     }
 }
 
+/// The value of `e`, which the timeline keeps for degree of freedom `i` of a joint. The joint holds
+/// the same expression, so it is read as the joint reads it ([`crate::joints::expressed`]): a bare
+/// number is a millimetre, even when `vals` carries the design's unit (#43120).
+pub(crate) fn recorded_joint_value(
+    vals: &std::collections::BTreeMap<String, crate::expr::Value>,
+    joint: crate::joints::JointKind,
+    i: usize,
+    e: &str,
+) -> Result<f64> {
+    let kind = if joint.is_angle(i) { crate::expr::Kind::Angle } else { crate::expr::Kind::Length };
+    crate::expr::eval_with(e, &|n| vals.get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`"))))?.to_kind(kind)
+}
+
 /// Evaluate any parameter expressions on a [`crate::CapturedJoint`] against `vals`, updating its
 /// resolved DOF values while leaving non-expressed DOFs unchanged.
 pub fn eval_captured_joint(
@@ -2663,8 +2694,7 @@ pub fn eval_captured_joint(
         let dofs = joint.kind.dofs();
         for (i, expr) in out.exprs.iter_mut().enumerate().take(dofs.len()) {
             let Some(e) = expr.as_deref() else { continue };
-            let kind = if joint.kind.is_angle(i) { crate::expr::Kind::Angle } else { crate::expr::Kind::Length };
-            let v = crate::eval::val(vals, e, kind)?;
+            let v = recorded_joint_value(vals, joint.kind, i, e)?;
             if !v.is_finite() || v.abs() >= 1e9 {
                 return Err(DocError::Invalid(format!("captured joint {} expression `{e}` is out of range", joint.name)));
             }
