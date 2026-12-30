@@ -6,6 +6,8 @@
 //! edge (face) nearest to it, which must lie within `tolerance` of it and be nearer than any other
 //! by more than the body's modelling tolerance ([`Error::NoMatch`], [`Error::Ambiguous`]).
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use serde_json::json;
 
 use crate::trace::{self, PickKind};
@@ -86,37 +88,69 @@ thread_local! {
 #[derive(Debug)]
 pub struct OverflowScope {
     before: Overflow,
+    overflow: Overflow,
+    worker_kept: AtomicBool,
+    worker_left_ride: AtomicBool,
+    worker_cut_past: AtomicBool,
+    worker_rolled_past: AtomicBool,
     /// [`solidcore_ops::edges_kept`] when the scope was made.
     kept_at: u64,
     /// [`solidcore_ops::edge_rides_left`] when the scope was made.
     rides_at: u64,
     /// [`solidcore_ops::chamfers_cut_past`] when the scope was made.
     cut_at: u64,
+    /// [`solidcore_ops::rounds_rolled_past`] when the scope was made.
+    rolled_at: u64,
 }
 
 impl OverflowScope {
-    /// Whether a blend made on this thread since the scope was made kept edges
+    /// What `build` gives on a worker thread, whose blends take this scope's overflow meanwhile.
+    /// What they did counts as done in this scope, also where one of them was refused.
+    pub fn on_worker<T>(&self, build: impl FnOnce() -> T) -> T {
+        let scope = overflow_scope(self.overflow);
+        let result = build();
+        for (seen, noted) in [
+            (scope.kept_edges(), &self.worker_kept),
+            (scope.left_a_ride(), &self.worker_left_ride),
+            (scope.cut_past(), &self.worker_cut_past),
+            (scope.rolled_past(), &self.worker_rolled_past),
+        ] {
+            if seen {
+                noted.store(true, Ordering::Relaxed);
+            }
+        }
+        result
+    }
+
+    /// Whether a blend made on this thread or on a worker ([`Self::on_worker`]) since the scope was made kept edges
     /// ([`solidcore_ops::edges_kept`]). Where none did, every blend made meanwhile ran as it runs
     /// with [`Overflow::RollPast`]: [`Overflow::KeepEdges`] changed nothing.
     #[must_use]
     pub fn kept_edges(&self) -> bool {
-        solidcore_ops::edges_kept() != self.kept_at
+        self.worker_kept.load(Ordering::Relaxed) || solidcore_ops::edges_kept() != self.kept_at
     }
 
-    /// Whether a round made on this thread since the scope was made was judged as running off
+    /// Whether a round made here or on a worker since the scope was made was judged as running off
     /// its face where [`Overflow::RideEdges`] may roll it on an edge
     /// ([`solidcore_ops::edge_rides_left`]). Where none was, asking for it changes nothing.
     #[must_use]
     pub fn left_a_ride(&self) -> bool {
-        solidcore_ops::edge_rides_left() != self.rides_at
+        self.worker_left_ride.load(Ordering::Relaxed) || solidcore_ops::edge_rides_left() != self.rides_at
     }
 
-    /// Whether a chamfer made on this thread since the scope was made was to keep edges, was
+    /// Whether a chamfer made here or on a worker since the scope was made was to keep edges, was
     /// wider than a face beside its edge and cut past that face's far edge all the same
     /// ([`solidcore_ops::chamfers_cut_past`]).
     #[must_use]
     pub fn cut_past(&self) -> bool {
-        solidcore_ops::chamfers_cut_past() != self.cut_at
+        self.worker_cut_past.load(Ordering::Relaxed) || solidcore_ops::chamfers_cut_past() != self.cut_at
+    }
+
+    /// Whether a lone round made here or on a worker since the scope was made was to keep edges and
+    /// rolled past a far edge of its faces all the same ([`solidcore_ops::rounds_rolled_past`]).
+    #[must_use]
+    pub fn rolled_past(&self) -> bool {
+        self.worker_rolled_past.load(Ordering::Relaxed) || solidcore_ops::rounds_rolled_past() != self.rolled_at
     }
 }
 
@@ -130,9 +164,15 @@ impl Drop for OverflowScope {
 pub fn overflow_scope(overflow: Overflow) -> OverflowScope {
     OverflowScope {
         before: OVERFLOW.with(|o| o.replace(overflow)),
+        overflow,
+        worker_kept: AtomicBool::new(false),
+        worker_left_ride: AtomicBool::new(false),
+        worker_cut_past: AtomicBool::new(false),
+        worker_rolled_past: AtomicBool::new(false),
         kept_at: solidcore_ops::edges_kept(),
         rides_at: solidcore_ops::edge_rides_left(),
         cut_at: solidcore_ops::chamfers_cut_past(),
+        rolled_at: solidcore_ops::rounds_rolled_past(),
     }
 }
 
@@ -795,6 +835,38 @@ impl Brep {
         r
     }
 
+    /// Several tangent chains, each the edges nearest one of `chains` (each point within
+    /// `tolerance`), rounded in one blend, each with the whole radius law along it as
+    /// [`Brep::fillet_variable_chain`] runs it along one: chains that meet at a corner have their
+    /// rounds joined there, which one blend after another cannot always do.
+    pub fn fillet_variable_chains(
+        &self,
+        chains: &[Vec<[f64; 3]>],
+        tolerance: f64,
+        start: [f64; 3],
+        degree: usize,
+        knots: &[f64],
+        radii: &[f64],
+    ) -> Result<Brep> {
+        let r = core::blend::fillet_variable_chains(self.core(), chains, tolerance, start, degree, knots, radii).map(Brep::made_core);
+        trace::made("fillet_variable_chains", &[self], &r, || {
+            let chains: Vec<_> = chains.iter().map(|edges| trace::picks(self, PickKind::Edge, edges, tolerance)).collect();
+            json!({"chains": chains, "start": start, "degree": degree, "knots": knots, "radii": radii})
+        });
+        r
+    }
+
+    /// [`Brep::fillet_variable_chains`] taking edge indices directly in SMLib's edge order instead
+    /// of picking by 3D proximity.
+    pub fn fillet_variable_chains_edges(&self, chains: &[Vec<usize>], start: [f64; 3], degree: usize, knots: &[f64], radii: &[f64]) -> Result<Brep> {
+        let r = core::blend::fillet_variable_chains_edges(self.core(), chains, start, degree, knots, radii).map(Brep::made_core);
+        trace::made("fillet_variable_chains", &[self], &r, || {
+            let chains: Vec<_> = chains.iter().map(|edges| traced_edge_indices(edges)).collect();
+            json!({"chains": chains, "start": start, "degree": degree, "knots": knots, "radii": radii})
+        });
+        r
+    }
+
     /// [`Brep::fillet_variable_chain`] with a law through the points of [`Brep::hold_line_radii`]:
     /// each radius belongs to the edges' own parameter.
     pub fn fillet_measured_chain(
@@ -980,6 +1052,13 @@ impl Brep {
     /// [`crate::ShellRules::TouchingWalls`] shell it otherwise than the usual rules.
     pub fn curved_wall_at_four_face_corner(&self) -> Result<bool> {
         core::offset::curved_wall_at_four_face_corner(self.core())
+    }
+
+    /// The flat faces that are parts of the ends opened by the faces at the given indices in this
+    /// body's face order, but are not among them, meeting them at corners only; and whether an
+    /// inward wall of `wall` can hold no lid over those parts, whatever way the shell is made.
+    pub fn rest_of_flat_ends(&self, open: &[usize], wall: f64) -> Result<(Vec<usize>, bool)> {
+        core::offset::rest_of_flat_ends(self.core(), open, wall)
     }
 
     /// The solid with the faces nearest to `faces` (each within `tolerance`) moved `distance`

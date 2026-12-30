@@ -228,7 +228,16 @@ fn a_variable_round_whose_balls_fold_is_refused_by_each_call() {
     let before = wedge().to_record().unwrap().0;
     let steep = [0.0, 0.0, 0.0, 0.0, 0.02, 0.04, 1.0, 1.0, 1.0, 1.0];
     for (call, b, refused) in each_call(3, &steep, &[1.0, 1.0, 4.0, 4.0, 4.0, 4.0]) {
-        assert_eq!(refused, Err(Error::NoRoom), "{call}");
+        assert!(
+            matches!(
+                refused,
+                Err(Error::NoRoomBecause {
+                    why: RoomReason::BallsFold,
+                    ..
+                })
+            ),
+            "{call}: {refused:?}"
+        );
         assert_eq!(b.to_record().unwrap().0, before, "{call}");
     }
 }
@@ -4978,7 +4987,16 @@ fn a_strip_with_opposite_spans_picked_is_refused_whole() {
     let mut edges = [edge_at(&b, [0.2, 20., 5.]), edge_at(&b, [0., 19.8, 15.])];
     for _ in 0..2 {
         let refused = blend(&b, Blend::Round, &edges, &[1., 1.], &[], Corners::Filled);
-        assert!(matches!(refused, Err(Error::NoRoom)), "{refused:?}");
+        assert!(
+            matches!(
+                refused,
+                Err(Error::NoRoomBecause {
+                    why: RoomReason::RunsIntoMaterial,
+                    ..
+                })
+            ),
+            "{refused:?}"
+        );
         assert!(b.check(CheckLevel::All).unwrap().is_valid());
         assert_eq!(b.volume(1e-12).unwrap(), before);
         edges.reverse();
@@ -6660,5 +6678,36 @@ fn a_round_along_a_leaning_slab_s_foot_ends_on_an_end_plate() {
             (got - want).abs() < 2e-7,
             "plate {plate}, r {r}: {got} vs {want}"
         );
+    }
+}
+
+/// tangency-labs/solidcraft#44176: a leaning rib on a plate, its top edge over the leaning side
+/// rounded wider than that side. The circle of radius `r` touches the top at `t = r (sqrt(104) + 2) / 10`
+/// from the edge and comes down on the plate past the side's foot. With `F` the integral of
+/// `sqrt(r^2 - x^2)` it takes `40 (10 (t - 2) + 10 - F(r) + F(r - 10))`.
+#[test]
+fn a_round_wider_than_a_leaning_rib_s_side_ends_on_the_plate_at_its_foot() {
+    all_fixes();
+    let across: Plane = [[0.0; 3], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let rib = [(0.0, 0.0), (20.0, 0.0), (18.0, 10.0), (-2.0, 10.0)];
+    let plate = [(-60.0, -20.0), (60.0, -20.0), (60.0, 0.0), (-60.0, 0.0)];
+    for (r, want) in [
+        (9.0, 1_087.346_118_947),
+        (10.0, 1_337.622_957_284),
+        (11.0, 1_605.203_246_971),
+        (12.0, 1_886.702_162_680),
+    ] {
+        let b = with_tool(
+            prism_in(across, &plate, -60.0, 120.0),
+            prism_in(across, &rib, -20.0, 40.0),
+            BooleanOp::Union,
+        );
+        let sharp = b.volume(1e-12).unwrap();
+        let top = edge_at(&b, [0.0, -2.0, 10.0]);
+        blend(&b, Blend::Round, &[top], &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("r {r}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
+        let got = sharp - b.volume(1e-12).unwrap();
+        assert!((got - want).abs() < 1e-6, "r {r}: {got} vs {want}");
     }
 }
