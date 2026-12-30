@@ -6247,6 +6247,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "scx-forms-clearance"
+version = "0.4.0"
+dependencies = [
+ "scx-bodyq",
+ "scx-brep",
+ "scx-forms-model",
+ "scx-num",
+ "scx-nurbs",
+ "scx-nurbs-surface",
+ "scx-surface",
+]
+
+[[package]]
 name = "scx-forms-model"
 version = "0.4.0"
 dependencies = [
@@ -7924,6 +7937,7 @@ dependencies = [
  "scx-dxf",
  "scx-epoch",
  "scx-forms",
+ "scx-forms-clearance",
  "scx-frames",
  "scx-hlr",
  "scx-iges",
@@ -7996,6 +8010,7 @@ version = "0.77.0"
 dependencies = [
  "scx-brep",
  "scx-forms",
+ "scx-forms-model",
  "scx-mesh",
  "scx-num",
  "scx-nurbs",

@@ -155,6 +155,8 @@ scx-record = { path = "../scx/crates/scx-record" }
 scx-epoch = { path = "../scx/crates/scx-epoch" }
 scx-nurbs = { path = "../scx/crates/scx-nurbs" }
 scx-forms = { path = "../scx/crates/scx-forms" }
+scx-forms-clearance = { path = "../scx/crates/scx-forms-clearance" }
+scx-forms-model = { path = "../scx/crates/scx-forms-model" }
 scx-mesh = { path = "../scx/crates/scx-mesh" }
 # test tooling: a dev-dependency only (xtask/src/layers.rs)
 solidcraft-testkit = { path = "crates/testkit" }
@@ -495,6 +497,10 @@ opt-level = 3
 [profile.web-release.package.scx-epoch]
 opt-level = 3
 [profile.web-release.package.scx-forms]
+opt-level = 3
+[profile.web-release.package.scx-forms-clearance]
+opt-level = 3
+[profile.web-release.package.scx-forms-model]
 opt-level = 3
 [profile.web-release.package.scx-frames]
 opt-level = 3

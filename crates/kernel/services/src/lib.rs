@@ -24,7 +24,7 @@ pub use scx_forms::view_queries as forms_view_queries;
 pub mod form_fit;
 /// A Form sheet's controls offset so that its limit surface is (main's #40710; scx has none).
 pub mod form_offset;
-/// Forms Pull's landing and offset proof: main's interface, unported (scx has no Pull maths).
+/// Forms Pull's landing, and the values of its offset proof (scx-forms `cage::pull`).
 pub mod form_pull;
 /// Display levels of detail for triangle meshes (scx-mesh `levels`).
 pub mod mesh_levels;

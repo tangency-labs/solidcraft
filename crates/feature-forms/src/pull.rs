@@ -1,15 +1,10 @@
 //! Pull: Form points land on a target body at an offset, and the offset is proved over the whole
 //! evaluated Form. The landing, the proof and the raise search are the kernel's
-//! (`solidcore-forms`: `form_cage::pull`, `form_clearance`; on the port, unported: scx has no Pull
-//! maths, [`unported`]); here is which controls move with a pulled point.
+//! (`scx_forms::cage::pull`, `scx_forms_clearance`); here is which controls move with a pulled point.
 use super::symmetry::Symmetry;
 use super::{Cage, Result};
 use solidcraft_values::Vec3;
 use std::collections::BTreeMap;
-
-/// Pull refuses at its entry on the port: scx has no Pull maths (main's solidcore-forms
-/// `form_cage::pull` and `form_clearance`).
-pub use solidcraft_geom::form_services::unported;
 
 pub use solidcraft_geom::form_services::form_clearance::{Answer, Clearance, FormCage, MAX_LOOKS, Raises, Want, Why};
 pub use solidcraft_geom::form_services::form_pull::{
