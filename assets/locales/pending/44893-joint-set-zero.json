@@ -1,10 +1,90 @@
 {
-  "ar": { "cmd.joint.set_zero": "تعيين صفر المفصل" },
-  "de": { "cmd.joint.set_zero": "Gelenk-Nullpunkt setzen" },
-  "en": { "cmd.joint.set_zero": "Set Joint Zero" },
-  "he": { "cmd.joint.set_zero": "הגדרת אפס המפרק" },
-  "ja": { "cmd.joint.set_zero": "ジョイントのゼロ点を設定" },
-  "ko": { "cmd.joint.set_zero": "조인트 영점 설정" },
-  "vi": { "cmd.joint.set_zero": "Đặt điểm không của khớp" },
-  "zh": { "cmd.joint.set_zero": "设置关节零点" }
+  "en": {
+    "cmd.joint.set_zero": "Set Joint Zero",
+    "joint.zero_gone": "The joint is no longer in the design. Close this window and open it again on another joint.",
+    "joint.zero_hint": "The number this position gets. No part moves: the joint's value and its limits shift together, so it reaches as far as before.",
+    "joint.zero_rebuilds": "These features read the value and will rebuild with the new number, which can change their shape: {features}.",
+    "joint.zero_rebuilds_more": "These features read the value and will rebuild with the new number, which can change their shape: {features} and {count} more.",
+    "joint.zero_to": "This position is",
+    "joint.zero_unapplied": "This window holds changes that are not applied yet. Press OK to apply them first, then set the zero.",
+    "joint.zero_value": "Value",
+    "ui.set_zero_here": "Set Zero Here"
+  },
+  "ar": {
+    "cmd.joint.set_zero": "تعيين صفر المفصل",
+    "joint.zero_gone": "لم يعد المفصل موجوداً في التصميم. أغلق هذه النافذة وافتحها من جديد على مفصل آخر.",
+    "joint.zero_hint": "الرقم الذي يأخذه هذا الموضع. لا يتحرك أي جزء: تنزاح قيمة المفصل وحدوده معاً، فيبقى مداه كما كان.",
+    "joint.zero_rebuilds": "تقرأ هذه الميزات القيمة وسيُعاد بناؤها بالرقم الجديد، وقد يتغير شكلها: {features}.",
+    "joint.zero_rebuilds_more": "تقرأ هذه الميزات القيمة وسيُعاد بناؤها بالرقم الجديد، وقد يتغير شكلها: {features} و{count} أخرى.",
+    "joint.zero_to": "هذا الموضع هو",
+    "joint.zero_unapplied": "تحتوي هذه النافذة على تغييرات لم تُطبَّق بعد. اضغط موافق لتطبيقها أولاً، ثم عيّن الصفر.",
+    "joint.zero_value": "القيمة",
+    "ui.set_zero_here": "تعيين الصفر هنا"
+  },
+  "de": {
+    "cmd.joint.set_zero": "Gelenk-Nullpunkt setzen",
+    "joint.zero_gone": "Das Gelenk ist nicht mehr in der Konstruktion. Schließen Sie dieses Fenster und öffnen Sie es an einem anderen Gelenk.",
+    "joint.zero_hint": "Die Zahl, die diese Position bekommt. Kein Teil bewegt sich: Der Wert des Gelenks und seine Grenzen verschieben sich gemeinsam, es reicht also so weit wie vorher.",
+    "joint.zero_rebuilds": "Diese Features lesen den Wert und werden mit der neuen Zahl neu berechnet, dabei kann sich ihre Form ändern: {features}.",
+    "joint.zero_rebuilds_more": "Diese Features lesen den Wert und werden mit der neuen Zahl neu berechnet, dabei kann sich ihre Form ändern: {features} und {count} weitere.",
+    "joint.zero_to": "Diese Position ist",
+    "joint.zero_unapplied": "Dieses Fenster enthält Änderungen, die noch nicht angewendet sind. Wenden Sie sie zuerst mit OK an und setzen Sie danach den Nullpunkt.",
+    "joint.zero_value": "Wert",
+    "ui.set_zero_here": "Nullpunkt hier setzen"
+  },
+  "he": {
+    "cmd.joint.set_zero": "הגדרת אפס המפרק",
+    "joint.zero_gone": "המפרק כבר אינו בתכנון. סגרו את החלון ופתחו אותו שוב על מפרק אחר.",
+    "joint.zero_hint": "המספר שהמיקום הזה מקבל. אף חלק לא זז: ערך המפרק והגבולות שלו זזים יחד, ולכן הטווח נשאר כשהיה.",
+    "joint.zero_rebuilds": "התכונות האלה קוראות את הערך וייבנו מחדש עם המספר החדש, וצורתן עשויה להשתנות: {features}.",
+    "joint.zero_rebuilds_more": "התכונות האלה קוראות את הערך וייבנו מחדש עם המספר החדש, וצורתן עשויה להשתנות: {features} ועוד {count}.",
+    "joint.zero_to": "המיקום הזה הוא",
+    "joint.zero_unapplied": "בחלון זה יש שינויים שעדיין לא הוחלו. לחצו אישור כדי להחיל אותם קודם, ואז קבעו את האפס.",
+    "joint.zero_value": "ערך",
+    "ui.set_zero_here": "קביעת אפס כאן"
+  },
+  "ja": {
+    "cmd.joint.set_zero": "ジョイントのゼロ点を設定",
+    "joint.zero_gone": "このジョイントはデザインにもうありません。このウィンドウを閉じて、別のジョイントで開き直してください。",
+    "joint.zero_hint": "この位置に付ける数値です。部品は動きません。ジョイントの値と制限が一緒にずれるため、動く範囲は変わりません。",
+    "joint.zero_rebuilds": "次のフィーチャはこの値を参照しており、新しい数値で再構築されるため、形状が変わることがあります: {features}。",
+    "joint.zero_rebuilds_more": "次のフィーチャはこの値を参照しており、新しい数値で再構築されるため、形状が変わることがあります: {features}、ほか {count} 個。",
+    "joint.zero_to": "この位置の値",
+    "joint.zero_unapplied": "このウィンドウにはまだ適用されていない変更があります。先にOKで適用してから、ゼロを設定してください。",
+    "joint.zero_value": "値",
+    "ui.set_zero_here": "ここをゼロに設定"
+  },
+  "ko": {
+    "cmd.joint.set_zero": "조인트 영점 설정",
+    "joint.zero_gone": "이 조인트는 더 이상 디자인에 없습니다. 이 창을 닫고 다른 조인트에서 다시 여세요.",
+    "joint.zero_hint": "이 위치에 붙일 숫자입니다. 부품은 움직이지 않습니다. 조인트 값과 한계가 함께 옮겨지므로 움직이는 범위는 그대로입니다.",
+    "joint.zero_rebuilds": "다음 피처는 이 값을 읽으므로 새 숫자로 다시 생성되며 형상이 바뀔 수 있습니다: {features}.",
+    "joint.zero_rebuilds_more": "다음 피처는 이 값을 읽으므로 새 숫자로 다시 생성되며 형상이 바뀔 수 있습니다: {features} 외 {count}개.",
+    "joint.zero_to": "이 위치의 값",
+    "joint.zero_unapplied": "이 창에 아직 적용되지 않은 변경이 있습니다. 먼저 확인을 눌러 적용한 다음 영점을 설정하세요.",
+    "joint.zero_value": "값",
+    "ui.set_zero_here": "여기를 영점으로 설정"
+  },
+  "vi": {
+    "cmd.joint.set_zero": "Đặt điểm không của khớp",
+    "joint.zero_gone": "Khớp này không còn trong thiết kế. Hãy đóng cửa sổ này và mở lại trên một khớp khác.",
+    "joint.zero_hint": "Con số mà vị trí này nhận. Không chi tiết nào di chuyển: giá trị của khớp và các giới hạn dịch cùng nhau, nên tầm với vẫn như cũ.",
+    "joint.zero_rebuilds": "Các tính năng này đọc giá trị và sẽ được dựng lại với con số mới, nên hình dạng có thể thay đổi: {features}.",
+    "joint.zero_rebuilds_more": "Các tính năng này đọc giá trị và sẽ được dựng lại với con số mới, nên hình dạng có thể thay đổi: {features} và {count} tính năng khác.",
+    "joint.zero_to": "Vị trí này là",
+    "joint.zero_unapplied": "Cửa sổ này có thay đổi chưa được áp dụng. Hãy nhấn OK để áp dụng trước, rồi đặt điểm không.",
+    "joint.zero_value": "Giá trị",
+    "ui.set_zero_here": "Đặt điểm không tại đây"
+  },
+  "zh": {
+    "cmd.joint.set_zero": "设置关节零点",
+    "joint.zero_gone": "该关节已不在设计中。请关闭此窗口，然后在另一个关节上重新打开。",
+    "joint.zero_hint": "此位置得到的数值。零件不会移动：关节的值和限制一起平移，因此可达范围不变。",
+    "joint.zero_rebuilds": "以下特征读取该值，将按新数值重建，形状可能改变：{features}。",
+    "joint.zero_rebuilds_more": "以下特征读取该值，将按新数值重建，形状可能改变：{features}，另有 {count} 个。",
+    "joint.zero_to": "此位置为",
+    "joint.zero_unapplied": "此窗口中有尚未应用的更改。请先点击确定应用，然后再设置零点。",
+    "joint.zero_value": "值",
+    "ui.set_zero_here": "将此处设为零点"
+  }
 }

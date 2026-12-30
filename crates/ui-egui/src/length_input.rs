@@ -430,6 +430,7 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
                 }
                 fields
             }
+            Asm::Zero(f) => f.length_fields(doc),
             Asm::Coupling(f) => f.sizes.iter_mut().collect(),
             Asm::Cam(f) => vec![&mut f.radius],
             Asm::Interference { clearance, .. } => vec![clearance],

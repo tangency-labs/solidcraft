@@ -2662,6 +2662,7 @@ const SETS_A_VALUE: &[&str] = &[
     "joint.drive",
     "joint.edit",
     "joint.limits",
+    "joint.set_zero",
     "parameters.comment",
     "parameters.rename",
     "timeline.edit",

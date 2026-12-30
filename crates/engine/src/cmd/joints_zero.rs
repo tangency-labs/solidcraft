@@ -15,12 +15,49 @@ use crate::{Result, Session};
 
 pub(super) const SET_ZERO_CONTRACT: TypedContract<SetJointZeroParams> = TypedContract::new();
 
+/// Why value `index` of joint `id` can't be given another zero now, with what to do instead;
+/// `None` when it can. `joint.set_zero` refuses with it, and the window shows it before OK.
+pub fn zero_problem(s: &Session, id: u64, index: usize) -> Option<String> {
+    use crate::cmd::component_link::{LinkedJointAsk, linked_joint_refusal};
+    if let Some(why) = linked_joint_refusal(s, id, LinkedJointAsk::Change) {
+        return Some(why);
+    }
+    let j = s.doc.assembly.joints.iter().find(|j| j.id == id)?;
+    if let Some(why) = joints::zero_refusal(j, index) {
+        return Some(why);
+    }
+    if j.uses_any_occurrence(&s.doc.inactive_pattern_occurrences()) {
+        return Some(format!(
+            "joint `{}` refers to an occurrence that is not placed now (a suppressed or rolled-back pattern's copy, or one the active configuration suppresses): bring it back first, or set the zero in a configuration that has it",
+            j.name
+        ));
+    }
+    let name = j.value_param(index)?;
+    let mut users = s.doc.param_places_parts(name);
+    users.extend(crate::cmd::parameters::pending_move_users(s, name));
+    if users.is_empty() {
+        return None;
+    }
+    let list: Vec<String> = users.iter().map(solidcraft_doc::ParamUser::describe).collect();
+    Some(format!(
+        "`{name}`, the {} of joint `{}`, places other parts, which would move with its number: it is read by {}. Take `{name}` out of those expressions first; a motion link (joint.motion_link) follows this joint and keeps its part in place when the zero is set",
+        j.kind.dofs().get(index).copied().unwrap_or("value"),
+        j.name,
+        list.join(", ")
+    ))
+}
+
+/// The features that read value `index` of joint `id` under its name, by id and name: another zero
+/// gives them another number, so they rebuild and may change shape.
+pub fn zero_rebuilds(s: &Session, id: u64, index: usize) -> Vec<(u64, String)> {
+    let name = s.doc.assembly.joints.iter().find(|j| j.id == id).and_then(|j| j.value_param(index));
+    let features = name.map(|name| s.doc.features_using_param(name)).unwrap_or_default();
+    features.into_iter().filter_map(|f| s.doc.feature(f)).map(|f| (f.id, f.name.clone())).collect()
+}
+
 pub(super) fn set_zero(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "joint.set_zero";
     let id = joint_id(s, p.get("joint"), cmd)?;
-    if let Some(why) = crate::cmd::component_link::linked_joint_refusal(s, id, crate::cmd::component_link::LinkedJointAsk::Change) {
-        return Err(bad(cmd, why));
-    }
     let j = s.doc.assembly.joints.iter().find(|j| j.id == id).ok_or_else(|| bad(cmd, "joint"))?;
     let dofs = j.kind.dofs();
     let index = match p.get("value").filter(|v| !v.is_null()) {
@@ -30,34 +67,10 @@ pub(super) fn set_zero(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => 0,
     };
-    if let Some(why) = joints::zero_refusal(j, index) {
-        return Err(bad(cmd, why));
-    }
-    if j.uses_any_occurrence(&s.doc.inactive_pattern_occurrences()) {
-        return Err(bad(
-            cmd,
-            format!(
-                "joint `{}` refers to an occurrence that is not placed now (a suppressed or rolled-back pattern's copy, or one the active configuration suppresses): bring it back first, or set the zero in a configuration that has it",
-                j.name
-            ),
-        ));
-    }
     let (joint_name, angle) = (j.name.clone(), j.kind.is_angle(index));
     let dof = dofs.get(index).copied().unwrap_or("value");
-    let named = j.value_param(index).map(str::to_string);
-    if let Some(name) = &named {
-        let mut users = s.doc.param_places_parts(name);
-        users.extend(crate::cmd::parameters::pending_move_users(s, name));
-        if !users.is_empty() {
-            let list: Vec<String> = users.iter().map(solidcraft_doc::ParamUser::describe).collect();
-            return Err(bad(
-                cmd,
-                format!(
-                    "`{name}`, the {dof} of joint `{joint_name}`, places other parts, which would move with its number: it is read by {}. Take `{name}` out of those expressions first; a motion link (joint.motion_link) follows this joint and keeps its part in place when the zero is set",
-                    list.join(", ")
-                ),
-            ));
-        }
+    if let Some(why) = zero_problem(s, id, index) {
+        return Err(bad(cmd, why));
     }
     let to = p.get("to").filter(|v| !v.is_null()).map_or(Ok(0.0), |v| value(s, v, angle, cmd))?;
 
@@ -71,12 +84,7 @@ pub(super) fn set_zero(s: &mut Session, p: &Value) -> Result<Value> {
     // Without a solve's rounding, so the expressions it is written into can be read.
     let shift = (shown(now - to) * 1e10).round() / 1e10;
     let by = if angle { shift.to_radians() } else { shift };
-    let rebuilds: Vec<DrivenFeature> = named
-        .iter()
-        .flat_map(|name| s.doc.features_using_param(name))
-        .filter_map(|f| s.doc.feature(f))
-        .map(|f| DrivenFeature { id: f.id, name: f.name.clone() })
-        .collect();
+    let rebuilds = zero_rebuilds(s, id, index).into_iter().map(|(id, name)| DrivenFeature { id, name }).collect();
 
     let before = crate::cmd::motion::positions(s);
     let st = s.model.state();

@@ -39,6 +39,9 @@ pub(crate) const ALIGNMENTS: crate::selection::Accept = FACES | EDGES | AXES | P
 mod markers;
 mod value_names;
 pub use value_names::ValueNames;
+mod zero;
+pub(crate) use zero::offered as offers_zero;
+pub use zero::{ZeroForm, set_zero};
 #[path = "dialogs_trace.rs"]
 mod trace;
 pub use markers::{joint_frames_world, origins_world};
@@ -184,6 +187,8 @@ pub enum Asm {
         names: ValueNames,
         focus: bool,
     },
+    /// Set Zero Here: another number for the position a joint stands at.
+    Zero(Box<ZeroForm>),
     MotionLink {
         a: usize,
         b: usize,
@@ -583,6 +588,7 @@ impl Asm {
             Asm::JointOrigin { .. } => "JOINT ORIGIN",
             Asm::RigidGroup { .. } => "RIGID GROUP",
             Asm::Drive { .. } => "DRIVE JOINTS",
+            Asm::Zero(_) => "ui.set_zero_here",
             Asm::MotionLink { .. } => "MOTION LINK",
             Asm::Coupling(f) => match f.command {
                 "joint.gear" => "GEAR",
@@ -598,7 +604,8 @@ impl Asm {
     }
 
     pub fn previews(&self) -> bool {
-        matches!(self, Asm::Joint(_) | Asm::Drive { .. } | Asm::RigidGroup { .. } | Asm::Coupling(_) | Asm::Cam(_) | Asm::Constrain(_))
+        matches!(self, Asm::Zero(f) if f.previews())
+            || matches!(self, Asm::Joint(_) | Asm::Drive { .. } | Asm::RigidGroup { .. } | Asm::Coupling(_) | Asm::Cam(_) | Asm::Constrain(_))
     }
 }
 
@@ -1249,10 +1256,10 @@ pub fn edit_joint_value_names(app: &SolveApp, id: u64) -> Option<Dialog> {
     Some(d)
 }
 
-/// A dialog's preview leaves out the commands that name joint values: it shows where parts go,
-/// and a name changes nothing there.
+/// A dialog's preview leaves out the commands that name joint values or set their zero: it shows
+/// where parts go, and neither changes anything there.
 pub(crate) fn drop_value_names(cmds: &mut Vec<(String, Value)>) {
-    cmds.retain(|(id, _)| !value_names::is_command(id));
+    cmds.retain(|(id, _)| !value_names::is_command(id) && id != "joint.set_zero");
 }
 
 /// Whether Edit Joint and Drive Joints can name a value of joint `id`: it has values of its own.
@@ -2237,6 +2244,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
     // Use the form itself, just as the preview does when the dialog is present.
     let offset_draft = matches!(&*k, Asm::Joint(f) if unfinished_offset(app, f, |id| host.editing_value(id)));
     let problem = joint_problem(app, k, inputs, offset_draft);
+    let mut zero_asked: Option<zero::Asked> = None;
     match k {
         Asm::FromBodies => {
             let mut select_all = false;
@@ -2434,6 +2442,13 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                     {
                         enter |= value_names::show(host, &app.session.doc, app.session.revision, j, kind, &mut f.value_names, Some(reveal));
                     }
+                    if let Some(id) = f.editing.filter(|id| zero::offered(app, *id)) {
+                        let mut clicked = false;
+                        host.show([zero::button("set_zero", "joint:set_zero", &mut clicked)]);
+                        if clicked {
+                            zero_asked = Some((id, 0, None));
+                        }
+                    }
                 }
             } else {
                 f.show_limits = false;
@@ -2551,6 +2566,17 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                 };
                 let range_text = format!("{} … {}{}", fmt(lo), fmt(hi), if limited { "  (limits)" } else { "  (no limits)" });
                 host.show([Field::hint(&format!("{key}_range"), &range_text)]);
+                if zero::offered(app, j.id) {
+                    let mut clicked = false;
+                    host.show([zero::button(&format!("{key}_zero"), &format!("drive:set_zero:{i}"), &mut clicked)]);
+                    if clicked {
+                        zero_asked = Some((j.id, i, None));
+                    }
+                }
+            }
+            // "Here" is where this window shows the part: values typed but not yet driven go along.
+            if let Some((_, _, drive)) = &mut zero_asked {
+                *drive = (*values != current_values(&app.session, *joint)).then(|| values.clone());
             }
             // Each value can be named, so features follow it as it is driven.
             enter |= value_names::show(host, &app.session.doc, app.session.revision, &j, j.kind, names, None);
@@ -2726,8 +2752,35 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
             }
         }
         Asm::Trace(f) => enter |= trace::rows(app, host, f, inputs),
+        Asm::Zero(f) => enter |= zero::rows(app, host, f),
+    }
+    if let Some((id, index, drive)) = zero_asked {
+        if unapplied(app, k, inputs, id) {
+            app.set_status(tr!("joint.zero_unapplied"), true);
+        } else if let Some(dialog) = set_zero(app, id, index, drive)
+            && let Kind::Assembly(zero) = dialog.kind
+        {
+            *k = zero;
+            *inputs = dialog.inputs;
+            *active = dialog.active;
+            return false;
+        }
     }
     enter
+}
+
+/// Whether the window holds changes Set Zero Here would drop: anything Edit Joint would apply that
+/// the joint doesn't have yet, or a name typed in Drive Joints (its values go along).
+fn unapplied(app: &SolveApp, k: &Asm, inputs: &[SelInput], id: u64) -> bool {
+    match k {
+        Asm::Drive { names, .. } => !value_names::commands(&app.session.doc, names).is_empty(),
+        Asm::Joint(_) => {
+            let now = Dialog::new(Kind::Assembly(k.clone()), inputs.to_vec());
+            let saved = edit_joint(app, id).and_then(|d| crate::dialogs::apply_commands(app, &d).ok());
+            crate::dialogs::apply_commands(app, &now).ok() != saved
+        }
+        _ => false,
+    }
 }
 
 /// Socket Reach's check for the picked edge, off the window thread as Interference's.
@@ -4426,6 +4479,7 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
             out.extend(value_names::commands(&s.doc, names));
             out
         }
+        Asm::Zero(f) => return zero::commands(app, f),
         Asm::MotionLink { a, b, ia, ib, ratio, offset, editing, .. } => {
             let js = &s.doc.assembly.joints;
             let (Some(ja), Some(jb)) = (js.get(*a), js.get(*b)) else { return Err("needs two joints".into()) };
@@ -5140,6 +5194,9 @@ pub(crate) fn joint_menu_items(app: &SolveApp, (id, kind, suppressed): (u64, Joi
     if kind != JointKind::Rigid {
         items.push(Item::action("joint_menu.drive", solidcraft_ui_text::tr_label("Drive Joint"), "joint"));
     }
+    if zero::offered(app, id) {
+        items.push(Item::action("joint_menu.set_zero", tr!("ui.set_zero_here"), "joint"));
+    }
     items.extend([
         Item::action("joint_menu.suppress", solidcraft_ui_text::tr_label(if suppressed { "Unsuppress" } else { "Suppress" }), "suppress"),
         Item::sep(),
@@ -5158,6 +5215,7 @@ pub(crate) fn run_joint_menu_item(
     match picked.id.as_str() {
         "joint_menu.edit" => *open = open_joint(app, id),
         "joint_menu.drive" => *open = drive_joint(app, id),
+        "joint_menu.set_zero" => *open = set_zero(app, id, 0, None),
         "joint_menu.suppress" => *run = Some(("joint.edit", json!({"joint": id, "suppressed": !suppressed}))),
         "joint_menu.delete" => *run = Some(("selection.delete", json!({"joints": [id]}))),
         _ => {}

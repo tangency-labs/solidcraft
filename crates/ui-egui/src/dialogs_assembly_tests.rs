@@ -8134,3 +8134,141 @@ fn snap_of_torus_face_gives_circle_center_at_torus_centre_and_axis() {
     assert!(snap.z.dist(Vec3::Z) < 1e-6, "z={:?}", snap.z);
     assert!(snap.param.get("circle").is_some(), "param={:?}", snap.param);
 }
+
+/// The text drawn in the open dialog's card.
+fn text_in_dialog(h: &crate::scenario::Harness) -> Vec<String> {
+    let card = crate::scenario::rect_of("dialog:card").expect("the dialog");
+    let mut text = Vec::new();
+    for c in &h.shapes {
+        crate::test_support::each_shape(&c.shape, &mut |s| {
+            if let egui::Shape::Text(t) = s
+                && card.contains(t.pos)
+            {
+                text.push(t.galley.text().to_string());
+            }
+        });
+    }
+    text
+}
+
+/// The Set Zero Here window with a number typed.
+fn zero_dialog(app: &SolveApp, id: u64, index: usize, drive: Option<Vec<String>>, to: &str) -> Dialog {
+    let mut d = set_zero(app, id, index, drive).expect("the joint has a value");
+    let Kind::Assembly(Asm::Zero(f)) = &mut d.kind else { panic!("Set Zero Here") };
+    f.to = to.into();
+    d
+}
+
+/// Set Zero Here from Drive Joints: the part is driven to where the window showed it and that
+/// place gets the number, as one undo step. The preview only drives: a zero moves nothing.
+#[test]
+fn set_zero_from_drive_joints_drives_and_sets_the_zero_in_one_undo_step() {
+    let mut app = two_boxes();
+    let id = slider_rail(&mut app);
+    app.run("joint.limits", json!({"joint": id, "min": 0, "max": 50})).unwrap();
+    let place = |app: &SolveApp| {
+        let j = &app.session.doc.assembly.joints[0];
+        (j.offset, j.values[0], j.limits[0])
+    };
+    let before = app.session.doc.to_json();
+    let steps = app.session.undo.len();
+    let d = zero_dialog(&app, id, 0, Some(vec!["30 mm".into()]), "5");
+    assert!(d.previews(), "the part is shown where Drive Joints had it");
+    let shown: Vec<String> = preview_commands(&app, &d).unwrap().into_iter().map(|(c, _)| c).collect();
+    assert_eq!(shown, ["joint.drive"]);
+    crate::dialogs::run_dialog(&mut app, &d).unwrap();
+    let (offset, value, limits) = place(&app);
+    assert!((value - 5.0).abs() < 1e-9 && (offset - 25.0).abs() < 1e-9, "{offset} + {value}");
+    let (lo, hi) = limits.expect("the limits stay");
+    assert!((lo + 25.0).abs() < 1e-9 && (hi - 25.0).abs() < 1e-9, "the reach is the same: {lo} to {hi}");
+    assert_eq!(app.session.undo.len(), steps + 1, "one undo step");
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(app.session.doc.to_json(), before, "one Undo takes both back");
+    // At the position the design has, there is nothing to drive or to preview.
+    let d = zero_dialog(&app, id, 0, None, "");
+    assert!(!d.previews());
+    assert_eq!(apply_commands(&app, &d).unwrap(), [("joint.set_zero".to_string(), json!({"joint": id, "value": 0, "to": 0}))]);
+}
+
+/// A zero that is refused leaves the part where it was, also when Drive Joints had it elsewhere,
+/// and the window shows why, with what to do instead, in place of the number.
+#[test]
+fn set_zero_shows_why_a_value_cannot_have_another_zero() {
+    let mut h = crate::scenario::Harness::new();
+    *h.app = two_boxes();
+    h.app.home.open = false;
+    let id = slider_rail(&mut h.app);
+    h.app.run("parameters.name_joint_value", json!({"joint": id, "name": "travel"})).unwrap();
+    h.app.run("joint.edit", json!({"joint": id, "suppressed": true})).unwrap();
+    let why = solidcraft_engine::cmd::zero_problem(&h.app.session, id, 0).expect("a suppressed joint is refused");
+    assert!(why.contains("unsuppress it first"), "{why}");
+    let before = h.app.session.doc.to_json();
+    let d = zero_dialog(&h.app, id, 0, Some(vec!["30 mm".into()]), "5");
+    assert_eq!(crate::dialogs::run_dialog(&mut h.app, &d).unwrap_err(), why);
+    assert_eq!(h.app.session.doc.to_json(), before);
+    h.app.dialog = set_zero(&h.app, id, 0, None);
+    h.settle();
+    let text = text_in_dialog(&h).join(" ").replace('\n', " ");
+    assert!(text.contains("unsuppress it first"), "{text}");
+    assert!(!text.contains("This position is"), "no number to type: {text}");
+}
+
+/// The window names the features that will rebuild with the new number before OK, and none when
+/// nothing reads the value.
+#[test]
+fn set_zero_names_the_features_that_will_rebuild_before_ok() {
+    let mut h = crate::scenario::Harness::new();
+    *h.app = two_boxes();
+    h.app.home.open = false;
+    let id = slider_rail(&mut h.app);
+    h.app.dialog = set_zero(&h.app, id, 0, None);
+    h.settle();
+    let text = text_in_dialog(&h).join(" ");
+    assert!(text.contains("This position is") && !text.contains("will rebuild"), "{text}");
+    h.app.dialog = None;
+
+    h.app.run("parameters.name_joint_value", json!({"joint": id, "name": "travel"})).unwrap();
+    let belt = json!({"length": 4, "width": 4, "height": "travel + 10 mm", "corner": [100, 0, 0], "body_name": "Belt"});
+    h.app.run("solid.box", belt).unwrap();
+    let feature = h.app.session.doc.features.last().unwrap().name.clone();
+    h.app.dialog = set_zero(&h.app, id, 0, None);
+    h.settle();
+    let text = text_in_dialog(&h).join(" ").replace('\n', " ");
+    assert!(text.contains("will rebuild") && text.contains(&feature), "{feature}: {text}");
+}
+
+/// Drive Joints and Edit Joint open the window from a button. Drive Joints takes the value it
+/// shows along; Edit Joint with a change not applied yet stays open and says to press OK first.
+#[test]
+fn set_zero_opens_from_drive_joints_and_edit_joint() {
+    let mut h = crate::scenario::Harness::new();
+    *h.app = two_boxes();
+    h.app.home.open = false;
+    let id = slider_rail(&mut h.app);
+    let zero = |h: &crate::scenario::Harness| matches!(&h.app.dialog, Some(Dialog { kind: Kind::Assembly(Asm::Zero(_)), .. }));
+
+    h.app.dialog = drive_joint(&h.app, id);
+    let Some(Dialog { kind: Kind::Assembly(Asm::Drive { values, .. }), .. }) = h.app.dialog.as_mut() else { panic!("Drive Joints") };
+    values[0] = "12 mm".into();
+    h.settle();
+    h.step(&json!({"click": {"handle": "drive:set_zero:0"}})).unwrap();
+    h.settle();
+    assert!(zero(&h), "Set Zero Here is open");
+    let sent = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(sent[0], ("joint.drive".to_string(), json!({"joint": id, "values": ["12 mm"]})));
+    assert_eq!(sent[1].0, "joint.set_zero");
+
+    h.app.dialog = edit_joint(&h.app, id);
+    h.settle();
+    h.step(&json!({"click": {"handle": "joint:set_zero"}})).unwrap();
+    h.settle();
+    assert!(zero(&h), "an untouched Edit Joint opens it");
+
+    h.app.dialog = edit_joint(&h.app, id);
+    let Some(Dialog { kind: Kind::Assembly(Asm::Joint(f)), .. }) = h.app.dialog.as_mut() else { panic!("Edit Joint") };
+    f.offset[2] = "7 mm".into();
+    h.settle();
+    h.step(&json!({"click": {"handle": "joint:set_zero"}})).unwrap();
+    h.settle();
+    assert!(!zero(&h), "a change would be lost");
+}

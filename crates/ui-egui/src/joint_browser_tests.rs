@@ -2821,3 +2821,29 @@ fn ok_after_name_value_as_parameter_creates_the_parameter_that_is_shown() {
     assert_eq!(named(false, &[]), None, "a plain edit names nothing");
     assert_eq!(named(false, &[field, json!({"text": "turn"})]).as_deref(), Some("turn"), "typed in a plain edit");
 }
+
+/// Set Zero Here is on the joint's context menu and on the History joint's; it opens its window,
+/// and a rigid joint, which has no value, does not offer it.
+#[test]
+fn set_zero_here_is_on_the_joint_menus() {
+    let mut h = harness();
+    let (hinge, glue) = (id(&h, "Hinge"), id(&h, "Glue"));
+    let entry = |h: &Harness, joint: u64| {
+        context_menu::items(&h.app, &Target::Joint { id: joint }).into_iter().find(|i| i.id == "ui.setJointZero").expect("the joint menu has it")
+    };
+    assert!(entry(&h, hinge).enabled);
+    assert!(!entry(&h, glue).enabled, "a rigid joint has no value");
+    let history = |h: &Harness, joint: u64| {
+        let kind = h.app.session.doc.assembly.joints.iter().find(|j| j.id == joint).unwrap().kind;
+        crate::dialogs_assembly::joint_menu_items(&h.app, (joint, kind, false)).iter().any(|i| i.id == "joint_menu.set_zero")
+    };
+    assert!(history(&h, hinge) && !history(&h, glue));
+
+    h.call("ui.menu", json!({"x": 150, "y": 400, "target": {"type": "joint", "id": hinge}}));
+    assert_eq!(h.call("ui.menuPick", json!({"item": "ui.setJointZero"}))["ok"], true);
+    h.frames(3);
+    assert!(
+        matches!(&h.app.dialog, Some(crate::dialogs::Dialog { kind: crate::dialogs::Kind::Assembly(crate::dialogs_assembly::Asm::Zero(_)), .. })),
+        "it opens Set Zero Here"
+    );
+}

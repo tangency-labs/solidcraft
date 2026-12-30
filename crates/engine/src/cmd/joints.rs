@@ -57,6 +57,7 @@ mod filter;
 mod inspect;
 #[path = "joints_zero.rs"]
 mod zero;
+pub use zero::{zero_problem, zero_rebuilds};
 
 #[path = "assembly_constraint.rs"]
 pub(crate) mod constraint;

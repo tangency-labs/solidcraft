@@ -317,12 +317,13 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 app.dialog = Some(dialog);
             }
         }
-        "ui.editJoint" | "ui.editJointLimits" | "ui.nameJointValue" | "ui.driveJoint" | "ui.animateJoint" => {
+        "ui.editJoint" | "ui.editJointLimits" | "ui.nameJointValue" | "ui.setJointZero" | "ui.driveJoint" | "ui.animateJoint" => {
             if let Some(id) = id_of(p, "joint") {
                 let d = match item.id.as_str() {
                     "ui.editJoint" => crate::dialogs_assembly::open_joint(app, id),
                     "ui.editJointLimits" => crate::dialogs_assembly::edit_joint_limits(app, id),
                     "ui.nameJointValue" => crate::dialogs_assembly::edit_joint_value_names(app, id),
+                    "ui.setJointZero" => crate::dialogs_assembly::set_zero(app, id, 0, None),
                     "ui.animateJoint" => crate::dialogs_assembly::animate_joint(app, id),
                     _ => crate::dialogs_assembly::drive_joint(app, id),
                 };

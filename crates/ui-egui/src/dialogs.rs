@@ -1345,6 +1345,9 @@ fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCom
     } else if d.align_matches.is_some() {
         // Each selected occurrence gets its own placement in the same Align transaction.
         prepared.coalesce_undo("Align");
+    } else if matches!(d.kind, Kind::Assembly(crate::dialogs_assembly::Asm::Zero(_))) {
+        // From Drive Joints: the drive to where the window showed the part, then the zero there.
+        prepared.coalesce_undo(solidcraft_ui_text::tr_by_id("ui.set_zero_here"));
     } else if d.editing.is_none() && matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace { .. })) {
         prepared.coalesce_undo("Split Face");
     } else if matches!(d.kind, Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { .. }))
@@ -1457,7 +1460,9 @@ fn display_quality(app: &SolveApp) -> solidcraft_engine::doc::display_quality::D
 /// a dialog with a live preview, several modelled threads at once, and a Section Stack, which
 /// fits a sketch for every plane of the stack (seconds on a large scan) and has no preview.
 fn computes_on_ok(d: &Dialog) -> bool {
-    d.previews() || (matches!(d.kind, Kind::Thread { .. }) && sels(d, 0).len() > 1) || matches!(d.kind, Kind::MeshSectionStack { .. })
+    d.previews()
+        || (matches!(d.kind, Kind::Thread { .. }) && sels(d, 0).len() > 1)
+        || matches!(d.kind, Kind::MeshSectionStack { .. } | Kind::Assembly(crate::dialogs_assembly::Asm::Zero(_)))
 }
 
 /// Desktop feature dialogs evaluate the entire command and its dependent suffix once; so does

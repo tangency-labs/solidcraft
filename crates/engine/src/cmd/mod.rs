@@ -292,6 +292,8 @@ pub use joints::kept_by_expressions;
 pub use joints::posed_joints;
 pub use joints::reach_from;
 pub use joints::reach_preview;
+pub use joints::zero_problem;
+pub use joints::zero_rebuilds;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use motion::drives_solved;

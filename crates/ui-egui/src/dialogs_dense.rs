@@ -150,6 +150,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
             crate::dialogs_assembly::Asm::Constrain(_) => Some("assembly.constraint.create"),
             crate::dialogs_assembly::Asm::Trace(_) => Some("motion.trace"),
             crate::dialogs_assembly::Asm::Drive { .. } => Some("joint.drive"),
+            crate::dialogs_assembly::Asm::Zero(_) => Some("joint.set_zero"),
             crate::dialogs_assembly::Asm::Interference { .. } => Some("inspect.interference"),
             crate::dialogs_assembly::Asm::SocketReach { .. } => Some("inspect.socket_reach"),
         },
