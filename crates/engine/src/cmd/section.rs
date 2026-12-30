@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use solidcraft_geom::prelude::*;
 
 use super::CommandSpec;
+use crate::cut_face::SECTION_JOIN;
 use crate::params::{bad, bool_, expr, expr_problem, str_, string_list};
 use crate::schema::{TypedContract, output_schema_for, section as contract};
 use crate::view::MAX_SECTION_PLANES;
@@ -62,8 +63,9 @@ pub static COMMANDS: &[CommandSpec] = &[
             "plane: XY|XZ|YZ | construction plane name or id | {origin, normal}; offset?: expr or at?: expr, which move it as in inspect.section; \
              bodies?: [world body names] (default: the visible bodies the plane cuts; a named body is measured hidden or not, and listed with area 0 when \
              the plane misses it) → the area of the cut, from the exact faces: area_mm2 (every body's summed), bodies: [{body, area_mm2, perimeter_mm \
-             (outer loops and holes), region_count, regions: [{area_mm2, perimeter_mm, centroid: [x,y,z] in the world, holes}]}], unmeasured: [{body, \
-             reason}] (mesh bodies, open bodies and sections that can't be read exactly: they are left out of area_mm2). A plane within 1e-6 mm of a \
+             (outer loops and holes), region_count, centroid?, second_moments?: {ixx_mm4, iyy_mm4, ixy_mm4} (its regions together, about axes through that \
+             centroid along the reply's x_axis and y_axis), regions: [{area_mm2, perimeter_mm, centroid: [x,y,z] in the world, holes, second_moments \
+             (about its own centroid)}]}], unmeasured: [{body, reason}] (mesh bodies, open bodies and sections that can't be read exactly: they are left out of area_mm2). A plane within 1e-6 mm of a \
              flat face, on either side, measures that face. Shows nothing and changes nothing: the section on show stays",
         ),
     CommandSpec::new("inspect.section", "Section Analysis", crate::checked!("inspect.section", section))
@@ -485,9 +487,6 @@ fn moved_plane(s: &Session, p: &Value, cmd: &str) -> Result<(Vec3, Vec3, Option<
     Ok((origin - normal * offset, normal, axis))
 }
 
-/// How closely a section's curves must meet to close a loop (mm).
-const SECTION_JOIN: f64 = 1e-6;
-
 /// `inspect.section.measure`: the area, perimeter and centroid of each region where a plane cuts
 /// each body, on the exact faces. Reads only: the section on show stays as it is.
 fn measure(s: &mut Session, p: &Value) -> Result<Value> {
@@ -499,7 +498,9 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let (origin, normal, _) = moved_plane(s, p, cmd)?;
-    let cut = Plane::from_normal(origin, normal)
+    // The plane's own axes are the ones the second moments are about.
+    let cut = super::measure_moments::axes_on(normal.into(), None)
+        .map(|[x, y]| Plane { origin, x: x.into(), y: y.into() })
         .filter(|c| c.origin.is_finite() && c.x.is_finite() && c.y.is_finite())
         .ok_or_else(|| bad(cmd, "the plane must be finite"))?;
     let named = string_list(cmd, p, "bodies")?;
@@ -526,14 +527,27 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
             // A body the plane misses is listed only when asked for by name.
             Ok(regions) if regions.is_empty() && named.is_empty() => {}
             Ok(regions) => {
+                let Some((moments, whole)) = super::measure_moments::of_regions(regions.iter().map(|r| &r.region)) else {
+                    unmeasured.push(left_out("the second moments of area of its section are not finite".into()));
+                    continue;
+                };
                 let body = contract::SectionBody {
                     body: b.name.clone(),
                     area_mm2: regions.iter().map(|r| r.area).sum(),
                     perimeter_mm: regions.iter().map(|r| r.perimeter).sum(),
                     region_count: regions.len(),
+                    centroid: whole.map(|(c, _)| arr(cut.to_world(c.into()))),
+                    second_moments: whole.map(|(_, m)| m),
                     regions: regions
                         .iter()
-                        .map(|r| contract::SectionRegion { area_mm2: r.area, perimeter_mm: r.perimeter, centroid: arr(r.centroid), holes: r.holes })
+                        .zip(moments)
+                        .map(|(r, second_moments)| contract::SectionRegion {
+                            area_mm2: r.area,
+                            perimeter_mm: r.perimeter,
+                            centroid: arr(r.centroid),
+                            holes: r.holes,
+                            second_moments,
+                        })
                         .collect(),
                 };
                 area += body.area_mm2;
@@ -548,6 +562,8 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
     let reply = contract::SectionMeasured {
         origin: arr(origin).map(|v| v + 0.0),
         normal: arr(normal).map(|v| v + 0.0),
+        x_axis: arr(cut.x),
+        y_axis: arr(cut.y),
         area_mm2: area,
         bodies,
         unmeasured,
@@ -632,6 +648,19 @@ fn state_of(saved: &SavedSection) -> std::result::Result<crate::SectionState, St
     state.planes.sort_by_key(|c| c.id);
     state.hidden.sort_by_key(|c| c.id);
     Ok(state)
+}
+
+/// The plane Look At faces for `view.normal_to`'s `section`: a plane of the section by its id,
+/// hidden or not, or a saved section's first plane by the section's name.
+pub(super) fn faced_plane(s: &Session, section: &Value, cmd: &str) -> Result<SectionPlane> {
+    if let Some(id) = section.as_u64() {
+        let plane = s.section.iter().chain(&s.section_hidden).find(|c| c.id == id).copied();
+        return plane.ok_or_else(|| bad(cmd, format!("the section has no plane {id}")));
+    }
+    let name = section.as_str().ok_or_else(|| bad(cmd, "`section` must be the id of one of the section's planes or the name of a saved section"))?;
+    let saved = s.doc.saved_sections.iter().find(|x| x.name == name).ok_or_else(|| bad(cmd, format!("no saved section `{name}`")))?;
+    let state = state_of(saved).map_err(|why| bad(cmd, why))?;
+    state.planes.first().or(state.hidden.first()).copied().ok_or_else(|| bad(cmd, format!("the saved section `{name}` has no plane")))
 }
 
 /// Saved planes are copies of the planes shown, so equal means the stored values are the same.

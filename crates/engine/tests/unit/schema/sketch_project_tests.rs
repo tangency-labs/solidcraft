@@ -44,7 +44,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<ProjectParams>(), &["construction", "projection_link", "ref", "refs", "sketch", "strict_occurrence_references"]);
     assert_keys(input_schema_for::<IntersectParams>(), &["construction", "projection_link", "ref", "refs", "strict_occurrence_references"]);
     assert_keys(input_schema_for::<Include3dParams>(), &["construction", "ref", "refs", "strict_occurrence_references"]);
-    assert_keys(input_schema_for::<ProjectToSurfaceParams>(), &["body", "curves", "direction", "face", "past_edge"]);
+    assert_keys(input_schema_for::<ProjectToSurfaceParams>(), &["body", "curves", "direction", "face", "faces", "past_edge"]);
     assert_keys(input_schema_for::<IntersectionCurveParams>(), &["a", "b"]);
     assert_keys(input_schema_for::<SpunProfileParams>(), &["axis", "body"]);
     assert_keys(input_schema_for::<IsoCurveParams>(), &["body", "direction", "face"]);
@@ -116,6 +116,9 @@ fn strict_keeps_todays_errors_in_a_sketch() {
         ("sketch.include_3d", json!({"refs": {"colour": "red"}})),
         ("sketch.include_3d", json!({"refs": null})),
         ("sketch.project_to_surface", json!({"face": [1, 2, 3], "curves": 5})),
+        ("sketch.project_to_surface", json!({"faces": [], "curves": [{"sketch": "Src", "curve": "source"}]})),
+        ("sketch.project_to_surface", json!({"faces": [[1, 2, 3]], "curves": [{"sketch": "Src", "curve": "source"}]})),
+        ("sketch.project_to_surface", json!({"faces": null, "curves": [{"sketch": "Src", "curve": "source"}]})),
         ("sketch.project_to_surface", json!({"face": [1, 2, 3], "curves": null})),
         ("sketch.project_to_surface", json!({"face": [1, 2, 3], "curves": {"sketch": "Src", "curve": "source"}})),
         ("sketch.project_to_surface", json!({"face": [1, 2, 3], "curves": []})),
