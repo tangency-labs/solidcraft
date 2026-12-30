@@ -329,6 +329,11 @@ impl SolveApp {
                 if unsavable {
                     message = format!("{message} {}", tr!(self, "file.picker_kept_copy"));
                 }
+                // A new version put over the running one is the usual cause: say so, and offer the restart.
+                if let Some(version) = crate::update::look_for_replaced(self).map(str::to_string) {
+                    self.updater.open = true;
+                    message = format!("{message} {}", tr!(self, "update.installed", version = &version));
+                }
                 format!("{message} {}", tr!(self, "file.picker_restart"))
             }
         };
@@ -745,6 +750,85 @@ mod tests {
         let status = h.app.status.as_ref().map(|(text, _, _)| text.clone()).unwrap_or_default();
         assert!(status.contains("File > Save") && status.contains("Quit and reopen SolidCraft"), "{status}");
         assert!(!status.contains("Don't Save"), "{status}");
+    }
+
+    /// #37497: a new version put over the running app is named, with a restart to it: when a dialog
+    /// fails, and once when the user comes back to the window. (Not in the store build, see
+    /// `update::store_tests`.)
+    #[cfg(not(feature = "mas"))]
+    #[test]
+    fn an_app_replaced_while_it_runs_is_named_and_offers_a_restart() {
+        use crate::update::{InstallKind, current_version, take_launch};
+        let running = crate::update::parse_version(current_version()).unwrap();
+        let running = format!("{}.{}.{}", running.major, running.minor, running.patch);
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.check_updates = false;
+        let bundle = h.dir.join("SolidCraft.app");
+        std::fs::create_dir_all(bundle.join("Contents")).unwrap();
+        let put = |version: &str| {
+            let plist = format!("<plist><dict><key>CFBundleShortVersionString</key><string>{version}</string></dict></plist>");
+            std::fs::write(bundle.join("Contents/Info.plist"), plist).unwrap();
+        };
+        h.app.updater.kind = Some(InstallKind::MacApp(bundle.clone()));
+        let fail = |h: &mut crate::scenario::Harness| {
+            h.app.services.pick_open = Some(Box::new(|_| panic!("unexpected NULL returned from +[NSOpenPanel openPanel]")));
+            h.app.pick_open(|_, _| {});
+            h.frames(2);
+            h.app.status.as_ref().map(|(text, _, _)| text.clone()).unwrap_or_default()
+        };
+        let back = |h: &mut crate::scenario::Harness| {
+            h.frame_with(vec![egui::Event::WindowFocused(true)]);
+            h.frames(2);
+        };
+        let click = |h: &mut crate::scenario::Harness, label: &str| {
+            let at = h.widget(label).unwrap();
+            h.step(&json!({"click": at})).unwrap();
+        };
+
+        // The same version on disk, or none: only the advice to quit and reopen.
+        for same in [None, Some(&running)] {
+            if let Some(version) = same {
+                put(version);
+            }
+            back(&mut h);
+            let status = fail(&mut h);
+            assert!(status.contains("Quit and reopen SolidCraft") && !status.contains("is installed"), "{status}");
+            assert!(!h.app.updater.open && h.widget("Restart now").is_none());
+        }
+
+        // Another version, seen on the way back to the window: offered once.
+        put("999.1.0");
+        back(&mut h);
+        assert!(h.widget("SolidCraft 999.1.0 is installed. Restart to use it.").is_some());
+        assert!(h.widget("Restart now").is_some());
+        // Enter and Space were meant for the tool, the sketch or the field in use.
+        for typing in [false, true] {
+            for key in ["Enter", "Space"] {
+                let field = egui::Id::unique("a_field_in_use");
+                h.ctx.memory_mut(|m| if typing { m.request_focus(field) } else { m.surrender_focus(field) });
+                h.step(&json!({"key": key})).unwrap();
+                h.frames(2);
+                assert!(h.app.updater.open && !h.app.quit_requested, "{key}, typing: {typing}");
+            }
+        }
+        click(&mut h, "Later");
+        back(&mut h);
+        assert!(!h.app.updater.open, "Later is kept");
+
+        // A dialog that fails offers it again and says why.
+        let status = fail(&mut h);
+        assert!(status.contains("SolidCraft 999.1.0 is installed.") && status.contains("Quit and reopen SolidCraft"), "{status}");
+        assert!(h.app.updater.open);
+        assert!(!h.app.quit_requested);
+        // Taken away again before the click: nothing to open, so SolidCraft stays.
+        std::fs::remove_file(bundle.join("Contents/Info.plist")).unwrap();
+        click(&mut h, "Restart now");
+        assert!(!h.app.quit_requested && !h.app.updater.open);
+        put("999.1.0");
+        back(&mut h);
+        click(&mut h, "Restart now");
+        assert!(h.app.quit_requested);
+        assert_eq!(take_launch(&mut h.app), Some(("/usr/bin/open".into(), vec!["-n".to_string(), bundle.display().to_string()])));
     }
 
     #[test]

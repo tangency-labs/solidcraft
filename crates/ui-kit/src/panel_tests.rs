@@ -1866,6 +1866,33 @@ fn a_wrapping_footer_keeps_the_native_actions_at_wide_and_narrow_widths() {
     }
 }
 
+/// A window without a default action: Enter gives nothing and is still there for the view behind
+/// it, unless the keyboard is on the button. A click and Esc work as in every window.
+#[test]
+fn a_window_without_a_default_action_leaves_enter_to_the_view() {
+    let ctx = crate::test_support::context();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(620.0, 250.0));
+    let run = |events| {
+        registry::clear_handles();
+        let mut got = (Action::None, false);
+        raw_frame(&ctx, egui::RawInput { screen_rect: Some(screen), events, focused: true, ..Default::default() }, |ui| {
+            let window = Window::new(egui::Id::unique("no_default"), "update", "Update").actions("Restart now", "Later", None);
+            got.0 = window.leave_keys_to_view().no_default().show(ui.ctx(), true, |ui| _ = ui.label("Installed")).1;
+            got.1 = ui.input(|i| i.key_pressed(egui::Key::Enter));
+        });
+        got
+    };
+    for _ in 0..3 {
+        run(Vec::new());
+    }
+    assert!(!Window::holds_keyboard(&ctx));
+    assert_eq!(run(key(egui::Key::Enter)), (Action::None, true));
+    assert_eq!(run(key(egui::Key::Escape)).0, Action::Cancel);
+    let ok = registry::rect_of("dialog:ok").unwrap().center();
+    run(pointer(ok, true));
+    assert_eq!(run(pointer(ok, false)).0, Action::Ok);
+}
+
 /// A tool card whose translated Cancel, Apply and Done are wider than the card asks its host for
 /// the width their one row needs, and at that width none starts outside the card (#29323);
 /// labels that fit leave the card at its design width. The busy spinner keeps its place beside them.

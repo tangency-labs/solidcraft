@@ -43,3 +43,25 @@ fn the_store_build_never_checks_offers_or_installs() {
     assert!(h.app.updater.rx.is_none() && h.app.updater.release.is_none());
     assert!(install_method(&mut h.app).is_none());
 }
+
+/// #37497: another version put over the running store copy opens no Update window, on the way back
+/// to the window or after a dialog that fails, which keeps its advice to quit and reopen.
+#[cfg(feature = "mas")]
+#[test]
+fn the_store_build_offers_no_restart_when_its_app_is_replaced() {
+    let mut h = crate::scenario::Harness::new();
+    let bundle = h.dir.join("SolidCraft.app");
+    std::fs::create_dir_all(bundle.join("Contents")).unwrap();
+    let plist = "<plist><dict><key>CFBundleShortVersionString</key><string>999.1.0</string></dict></plist>";
+    std::fs::write(bundle.join("Contents/Info.plist"), plist).unwrap();
+    h.app.updater.kind = Some(InstallKind::MacApp(bundle));
+    h.frame_with(vec![egui::Event::WindowFocused(true)]);
+    h.frames(2);
+    assert!(!h.app.updater.open, "no update window");
+    h.app.services.pick_open = Some(Box::new(|_| panic!("unexpected NULL returned from +[NSOpenPanel openPanel]")));
+    h.app.pick_open(|_, _| {});
+    h.frames(2);
+    let status = h.app.status.as_ref().map(|(text, _, _)| text.clone()).unwrap_or_default();
+    assert!(status.contains("Quit and reopen SolidCraft") && !status.contains("is installed"), "{status}");
+    assert!(!h.app.updater.open, "no update window after a failed dialog");
+}
