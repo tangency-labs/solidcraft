@@ -20,6 +20,7 @@ use core::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_4};
 use cad_values::{Seg2, Vec2};
 
 use crate::lead_in::{self, LeadIn};
+use crate::sketch::line_direction;
 use crate::vec_geom::Vec2Geom;
 
 /// How many polynomial pieces [`CircleLeadIn::pieces`] cuts it in.
@@ -128,6 +129,25 @@ impl CircleLeadIn {
         [right(first), right(last), left(last), left(first)]
     }
 
+    /// How far apart the `centres` of a slot's round ends are, and how far they have to be at least
+    /// for its sides, `half` from its middle, to keep a length between the lead-ins.
+    #[must_use]
+    pub fn slot_room(&self, [from, to]: [Vec2; 2], half: f64) -> SlotRoom {
+        SlotRoom {
+            apart: from.dist(to),
+            needs: 2.0 * self.back() * half,
+        }
+    }
+
+    /// The centres of the round ends of a slot that is from `ends` to `ends` long as a whole, its
+    /// sides `half` from its middle; `None` where the arcs alone are as long as that.
+    #[must_use]
+    pub fn overall_centres(&self, [from, to]: [Vec2; 2], half: f64) -> Option<[Vec2; 2]> {
+        let inset = self.radius * half;
+        let along = line_direction(from, to)? * inset;
+        (from.dist(to) > 2.0 * inset).then_some([from + along, to - along])
+    }
+
     /// Where `p` of its own frame is for the lead-in from `start` on the side to `end` on the circle,
     /// turning anticlockwise if `left`.
     fn place(&self, p: Vec2, start: Vec2, end: Vec2, left: bool) -> Vec2 {
@@ -193,6 +213,15 @@ impl CircleLeadIn {
 /// Point `i` of a control polygon.
 fn at(points: &[Vec2; POINTS], i: usize) -> Vec2 {
     points.get(i).copied().unwrap_or(Vec2::ZERO)
+}
+
+/// What [`CircleLeadIn::slot_room`] says of a slot.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SlotRoom {
+    /// How far apart the centres of its round ends are.
+    pub apart: f64,
+    /// How far apart they have to be at least.
+    pub needs: f64,
 }
 
 /// The longest lead-in (its length, 1 the usual) that leaves its side no more than `back` behind the

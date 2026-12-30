@@ -439,6 +439,33 @@ fn redefining_a_fillet_as_g2_on_sloped_ends_survives_undo_and_reopen() {
     redefined_as_g2_on_sloped_ends(json!({"profile": "lead_in", "lead_in": "0.6 / 2"}), 0.220487441498, 0.050353740451);
 }
 
+/// A fillet edited to the usual lead-in keeps the input it had for it, and what uses that follows: a
+/// box as high as ten lead-ins, by a fillet on a block of 20 x 30 x 20.
+#[test]
+fn a_g2_fillet_edited_to_the_usual_lead_in_keeps_its_input() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 30, "height": 20, "name": "Base"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[20, 15, 20]], "radius": 4, "type": "curvature", "lead_in": 0.5, "name": "Round"}));
+    let input = |s: &mut Session| {
+        let list = run(s, "parameters.list", json!({"filter": "feature"}));
+        let rows = list["parameters"].as_array().unwrap().clone();
+        let row = rows.into_iter().find(|r| r["feature"] == "Round" && r["input"] == "Lead-in").unwrap_or_else(|| panic!("no input: {list}"));
+        (row["name"].as_str().unwrap().to_string(), row["expression"].as_str().unwrap().to_string())
+    };
+    let (name, _) = input(&mut s);
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": format!("{name} * 10 mm"), "corner": [100, 0, 0], "name": "Post"}));
+    for (lead_in, height) in [(json!(1), 10.0), (json!("1"), 10.0), (json!(0.8), 8.0)] {
+        run(
+            &mut s,
+            "timeline.redefine",
+            json!({"feature": "Round", "command": "solid.fillet", "params": {"edges": [[20, 15, 20]], "radius": 4, "type": "curvature", "lead_in": lead_in.clone()}}),
+        );
+        assert_eq!(input(&mut s).0, name, "{lead_in}");
+        let tall = s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).fold(f64::MAX, f64::min);
+        assert!((tall - 25.0 * height).abs() < 1e-9 * 250.0, "{lead_in}: {tall}");
+    }
+}
+
 /// `lead_in` follows a parameter, and one out of its range is refused where it is typed and fails the
 /// fillet where a parameter takes it there. A block of 20 x 30 x 20 loses 30 A r^2 along its edge.
 #[test]

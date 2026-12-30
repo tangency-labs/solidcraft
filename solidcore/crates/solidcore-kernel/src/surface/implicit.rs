@@ -2016,7 +2016,11 @@ pub fn off_surface_range(
                         ) else {
                             return Ok(None);
                         };
-                        let most = Ivl::from(r_lo.hi.max(r_hi.hi));
+                        // the largest `|R|`: past the apex the radius is negative
+                        let most = [r_lo.lo, r_lo.hi, r_hi.lo, r_hi.hi]
+                            .into_iter()
+                            .fold(0.0_f64, |m, r| m.max(r.abs()));
+                        let most = Ivl::from(most);
                         let root = (most * most + size).sqrt();
                         let lean = Ivl::from(1.0) + Ivl::from(tan_angle) * Ivl::from(tan_angle);
                         size / ((root + most) * lean.sqrt())
@@ -7822,6 +7826,33 @@ mod tests {
         let [least, most] = range(inside, &cone(1.0, 0.0));
         assert!(least > 0.0 && least <= 1.0 - 0.82_f64.sqrt(), "{least:e}");
         assert!(most >= 0.1 && near(most, 0.1), "{most:e}");
+        // past a cone's apex, where its radius `1 - z` is negative: the patch x 2 to 3, y 0 to 0.1
+        // at z = 2 is `|2 - 1| / sqrt 2` from that nappe at (2, 0, 2)
+        let level = |x: f64, y: f64| Point3::new(x, y, 2.0);
+        let patch = BSplineSurface::create_canonical(&CanonicalSurfaceData {
+            u_degree: 1,
+            v_degree: 1,
+            control_points: &[
+                level(2.0, 0.0),
+                level(3.0, 0.0),
+                level(2.0, 0.1),
+                level(3.0, 0.1),
+            ],
+            form: BSplineSurfaceForm::Unspecified,
+            u_multiplicities: &[2, 2],
+            v_multiplicities: &[2, 2],
+            u_knots: &[0.0, 1.0],
+            v_knots: &[0.0, 1.0],
+            knot_type: KnotType::Unspecified,
+            weights: Some(&[1.0; 4]),
+            uv_domain: None,
+        })
+        .unwrap();
+        let [least, most] = off_surface_range(&patch, &cone(1.0, -1.0), &patch)
+            .unwrap()
+            .unwrap();
+        assert!(least > 0.0 && least <= 0.5_f64.sqrt(), "{least:e}");
+        assert!(most >= 0.5_f64.sqrt(), "{most:e}");
     }
 
     /// [`off_surface_bound`] of a cylinder r 50, z 0 to 100, as the kernel stores it (a

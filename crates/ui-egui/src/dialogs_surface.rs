@@ -116,6 +116,9 @@ crate::dialog_descriptor::dialog_descriptors! {
             // [`crate::dialogs::FILLET_PROFILES`]; `None` for the section a new one gets.
             profile: Option<usize> = None => crate::dialogs::older_fillet_profile(*section == SurfaceFilletType::Curvature, *profile),
             lead_in: String = "1".into() => lead_in.as_ref().map_or_else(|| "1".into(), |l| l.to_string()),
+            // Whether the round it was opened with was given one: then it keeps it, also as the usual
+            // length, for what else uses that input.
+            sized: bool = false => lead_in.is_some(),
         } => {
             let mut p = json!({"radius": radius, "extend": extend});
             if let Some((_, t)) = SURFACE_FILLET_TYPES.get(*ftype).filter(|_| *ftype > 0) {
@@ -125,7 +128,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                     if let Some(word) = word {
                         p["profile"] = json!(word);
                     }
-                    if let Some(lead_in) = crate::dialogs::unusual_lead_in(lead_in).filter(|_| word != Some("equal_area")) {
+                    let sent = if *sized { Some(lead_in.trim()).filter(|text| !text.is_empty()) } else { crate::dialogs::unusual_lead_in(lead_in) };
+                    if let Some(lead_in) = sent.filter(|_| word != Some("equal_area")) {
                         p["lead_in"] = json!(lead_in);
                     }
                 }
@@ -875,7 +879,7 @@ pub(crate) fn rows(
         Surf::Match { order } => {
             continuity_row(host, "Continuity", "match_order", order, &Construction::Match.offered());
         }
-        Surf::Fillet { radius, trim, extend, ftype, profile, lead_in } => {
+        Surf::Fillet { radius, trim, extend, ftype, profile, lead_in, .. } => {
             // A hold line sets the radius along the seam, and its round is circular: nothing to choose.
             if items(inputs, FILLET_HOLD).is_empty() {
                 let labels = SURFACE_FILLET_TYPES.map(|(label, _)| label);

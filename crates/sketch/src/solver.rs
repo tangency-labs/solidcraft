@@ -734,7 +734,8 @@ impl State<'_> {
             return turning_gap(segs.len(), &at, &|i| segs.get(i).map_or(f64::INFINITY, piece_reach), other);
         }
         // A general weighted spline has no exact pieces: its record, from knot to knot.
-        let CurveKind::Spline { pts, control, periodic, degree, nurbs: Some(nurbs), .. } = &self.sk.curves.get(f)?.kind else { return None };
+        let CurveKind::Spline { pts, control, periodic, degree, .. } = &self.sk.curves.get(f)?.kind else { return None };
+        let nurbs = self.nurbs(f)?;
         let p = self.spline_points(pts, *periodic && !*control);
         let record = self.memoized(f, |m| &mut m.records, spline_memo::record_size, || nurbs.rational_record(&p, *degree))?;
         let solidcraft_kernel::api::record::brep::Curve::RationalSpline { knots, .. } = &record else { return None };
@@ -749,9 +750,19 @@ impl State<'_> {
         };
         turning_gap(breaks.len().saturating_sub(1), &at, &|_| f64::INFINITY, other)
     }
+    /// [`State::segs`], and for a lead-in, which has none, the polynomial pieces that stand for it,
+    /// a few billionths of its size from it: for what measures along a curve.
+    fn pieces(&self, c: usize) -> Vec<Seg2> {
+        let at = |i: usize| self.p(i);
+        let lead_in = self.sk.curves.get(c).and_then(|curve| match curve.kind.lead_in() {
+            Some(points) => crate::lead_in::segs_at(&points, &at),
+            None => curve.kind.circle_lead_in()?.segs(&at),
+        });
+        lead_in.unwrap_or_else(|| self.segs(c))
+    }
     /// Where a point at share `at` of curve `c`'s length lies, with trial values.
     fn along(&self, c: usize, at: f64) -> Vec2 {
-        crate::curves::point_along(&self.segs(c), at).unwrap_or_default()
+        crate::curves::point_along(&self.pieces(c), at).unwrap_or_default()
     }
     /// Radius of a circle or arc; an ellipse's minor radius.
     fn radius_of(&self, c: usize) -> f64 {
@@ -835,13 +846,16 @@ impl State<'_> {
             }
             // A lead-in into an arc has the circle's own curvature at the end that runs into it, and
             // none where it leaves its side.
-            CurveKind::Spline { pts, .. } if let Some(lead) = kind.circle_lead_in() => {
-                if pts.last() != Some(&p) {
+            CurveKind::Spline { .. } if let Some(lead) = kind.circle_lead_in() => {
+                let [_, on_arc] = lead.ends();
+                if on_arc != p {
                     return Vec2::ZERO;
                 }
                 let (centre, r) = lead.circle(&|i| self.p(i));
                 (centre - self.p(p)) / (r * r).max(1e-24)
             }
+            // A lead-in round has none where it leaves its lines.
+            CurveKind::Spline { .. } if kind.lead_in().is_some_and(|round| round.ends().contains(&p)) => Vec2::ZERO,
             CurveKind::Spline { pts, control, degree, periodic, handles, .. } => {
                 let q = self.spline_points(pts, *periodic && !*control);
                 let at_end = pts.last() == Some(&p) && pts.first() != Some(&p);
@@ -1344,7 +1358,7 @@ pub fn point_along(sk: &Sketch, c: usize, at: f64) -> Option<Vec2> {
         return None;
     }
     let lay = Layout { pvar: vec![None; sk.points.len()], rvar: vec![None; sk.curves.len()], n: 0, points: 0, slide: Vec::new(), heavy: Vec::new() };
-    crate::curves::point_along(&State { sk, lay: &lay, x: &[] }.segs(c), at).filter(|p| p.x.is_finite() && p.y.is_finite())
+    crate::curves::point_along(&State { sk, lay: &lay, x: &[] }.pieces(c), at).filter(|p| p.x.is_finite() && p.y.is_finite())
 }
 
 /// One residual block: implicit arc radius equality, a user constraint, or a tangency at a known

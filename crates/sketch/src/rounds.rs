@@ -483,6 +483,10 @@ impl Sketch {
             self.add_constraint(ConstraintKind::Tangent { a: line, b: round }, None)?;
         }
         let mut gone = points.inner().to_vec();
+        // Removing a point takes the curves on it along: none of another curve's may go.
+        if let Some(&p) = gone.iter().find(|&&p| self.curves.iter().any(|curve| curve.kind.uses(p))) {
+            return Err(RoundRefusal::Shared(self.points.get(p).map(|point| point.id.clone()).unwrap_or_default()));
+        }
         gone.extend(own.contains(&points.corner).then_some(points.corner));
         Ok(self.remove_round_points(&gone))
     }

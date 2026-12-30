@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use cad_geom::circle_lead_in::CircleLeadIn;
+use cad_geom::circle_lead_in::{CircleLeadIn, SlotRoom};
 use cad_geom::sketch::line_direction;
 use cad_values::Vec2;
 use solidcraft_geom::prelude::*;
@@ -197,7 +197,8 @@ impl Sketch {
 
     /// Gives the round ends of the straight slot `curve` is part of another shape. The slot keeps its
     /// place, its width and its curves, and what dimensions it has keep their values: one on a round
-    /// end's size, which was the slot's, is on its width from then on. Slots that symmetry ties its
+    /// end's size, which was the slot's, is on its width from then on, and one on its overall length
+    /// moves the centres, as the arcs are of another size. Slots that symmetry ties its
     /// outline to change with it. The answer is the ids of the constraints that went with points only
     /// the old shape had.
     ///
@@ -262,11 +263,12 @@ impl Sketch {
         let (mut gone, mut gone_points) = (BTreeSet::new(), BTreeSet::new());
         for slot in slots.iter().filter(|slot| slot.shape != shape) {
             self.slot_is_free(slot)?;
+            self.keep_overall_length(slot, slot.half * lead_in.as_ref().map_or(1.0, CircleLeadIn::radius), &locked)?;
             if let (Some(lead_in), [from, to]) = (&lead_in, slot.ends.map(|end| self.point(end.centre))) {
-                let room = from.zip(to).map(|(from, to)| from.dist(to)).ok_or(RoundRefusal::NoCorner)?;
-                let needs = 2.0 * lead_in.back() * slot.half;
-                if room <= needs + crate::ENDPOINT_JOIN_TOL {
-                    return Err(RoundRefusal::NoRoom { needs, room });
+                let centres = from.zip(to).ok_or(RoundRefusal::NoCorner)?;
+                let SlotRoom { apart, needs } = lead_in.slot_room(centres.into(), slot.half);
+                if apart <= needs + crate::ENDPOINT_JOIN_TOL {
+                    return Err(RoundRefusal::NoRoom { needs, room: apart });
                 }
             }
             if lead_in.is_some() && slot.shape == RoundShape::Arc {
@@ -347,6 +349,37 @@ impl Sketch {
         }
         self.hold_joints(joints)?;
         self.drop_lead_ins(&gone, &gone_points)
+    }
+
+    /// Moves the centres of `slot`'s round ends to where they are for the overall length that a driving
+    /// dimension gives it, once the arcs about them have `radius`: both as far, or the one that is free.
+    fn keep_overall_length(&mut self, slot: &StraightSlot, radius: f64, locked: &[bool]) -> Result<(), RoundRefusal> {
+        let arcs = slot.ends.map(|end| end.arc);
+        let overall = self.constraints.iter().filter(|k| !k.driven).find_map(|k| match k.kind {
+            ConstraintKind::SlotOverallLength { a, b, value } if arcs == [a, b] || arcs == [b, a] => Some((k.id.clone(), value - 2.0 * radius)),
+            _ => None,
+        });
+        let Some((id, apart)) = overall else { return Ok(()) };
+        let centres = slot.ends.map(|end| end.centre);
+        let [Some(from), Some(to)] = centres.map(|c| self.point(c)) else { return Err(RoundRefusal::NoCorner) };
+        let along = line_direction(from, to).ok_or(RoundRefusal::NoCorner)?;
+        let more = apart - from.dist(to);
+        let free = centres.map(|c| locked.get(c) == Some(&false) && self.points.get(c).is_some_and(|p| p.exprs.is_none()));
+        let shares = match free {
+            [true, true] => [0.5, 0.5],
+            [true, false] => [1.0, 0.0],
+            [false, true] => [0.0, 1.0],
+            [false, false] => return Err(RoundRefusal::Constraint(id)),
+        };
+        if apart <= crate::ENDPOINT_JOIN_TOL {
+            return Err(RoundRefusal::Constraint(id));
+        }
+        for ((c, at), by) in centres.into_iter().zip([from, to]).zip([-shares[0], shares[1]]) {
+            if let Some(point) = self.points.get_mut(c) {
+                point.pos = at + along * (more * by);
+            }
+        }
+        Ok(())
     }
 
     /// Whether `slot` can change on its own: none of its curves is one a pattern or an offset copies.
@@ -590,6 +623,55 @@ mod tests {
                 let measured = crate::measure_dimension(&sk, &kept.kind).unwrap();
                 assert!((measured - value).abs() < 1e-7, "{what} measures {measured}");
             }
+        }
+    }
+
+    /// A slot of a given overall length keeps that: its arcs are of another size, so the centres move,
+    /// both as far or the one that is free. With both fixed the refusal names the dimension.
+    #[test]
+    fn a_slot_keeps_its_overall_length() {
+        let radius = |shape: RoundShape| match shape {
+            RoundShape::Arc => HALF,
+            RoundShape::LeadIn { reach } => HALF * CircleLeadIn::new(reach).unwrap().radius(),
+        };
+        for fixed in [None, Some(0), Some(1)] {
+            let (mut sk, _, arcs) = plain(40.0);
+            let overall = ConstraintKind::SlotOverallLength { a: arcs[0], b: arcs[1], value: 50.0 };
+            let id = sk.add_constraint(overall, Some("d1".into())).unwrap();
+            if let Some(k) = fixed {
+                let slot = sk.slot_of(arcs[0]).unwrap();
+                sk.points[slot.ends[k].centre].fixed = true;
+            }
+            let free = solve(&mut sk).dof;
+            for shape in [lead_in(1.0), lead_in(0.3), RoundShape::Arc, lead_in(2.0), RoundShape::Arc] {
+                assert_eq!(sk.set_slot_shape(arcs[0], shape), Ok(Vec::new()), "{fixed:?} {shape:?}");
+                for solved in [false, true] {
+                    if solved {
+                        let rep = solve(&mut sk);
+                        assert!(rep.ok() && rep.redundant.is_empty() && rep.dof == free, "{fixed:?} {shape:?}: {rep:?}");
+                    }
+                    let slot = check(&sk, arcs[0], shape, HALF, &format!("{fixed:?} {shape:?} {solved}"));
+                    let mut now = centres(&sk, &slot);
+                    now.sort_by(|p, q| p.x.total_cmp(&q.x));
+                    // 50 from end to end, as far in from each of those as the arcs' radius
+                    let apart = 50.0 - 2.0 * radius(shape);
+                    let first = match fixed.map(|k| centres(&sk, &slot)[k].x) {
+                        None => 20.0 - 0.5 * apart,
+                        Some(x) if x < 20.0 => 0.0,
+                        Some(_) => 40.0 - apart,
+                    };
+                    let want = [first, first + apart].map(|x| Vec2::new(x, 0.0));
+                    assert!(now.iter().zip(want).all(|(p, q)| p.dist(q) < 1e-7), "{fixed:?} {shape:?} {solved}: {now:?} for {want:?}");
+                    let kept = sk.constraints.iter().find(|c| c.id == id).unwrap();
+                    assert_eq!((kept.kind.value(), kept.param.as_deref()), (Some(50.0), Some("d1")));
+                    assert!((crate::measure_dimension(&sk, &kept.kind).unwrap() - 50.0).abs() < 1e-7);
+                }
+            }
+            let slot = sk.slot_of(arcs[0]).unwrap();
+            slot.ends.iter().for_each(|end| sk.points[end.centre].fixed = true);
+            let before = sk.clone();
+            assert_eq!(sk.set_slot_shape(arcs[0], lead_in(1.0)), Err(RoundRefusal::Constraint(id)));
+            assert_eq!(sk, before);
         }
     }
 

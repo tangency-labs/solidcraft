@@ -171,8 +171,9 @@ would stop the sketch from solving or move its geometry. The message names the k
 that were removed with the line.
 
 Set **Continuity** to **Curvature (G2)** in the Fillet window for a corner that flows out of its
-lines instead of an arc that starts at once. The curvature climbs gradually from each line to one
-peak in the middle, where the round touches the arc of the same **Radius**. It is the section a
+lines instead of an arc that starts at once. The curvature climbs gradually from each line to the
+middle, where the round touches the arc of the same **Radius**. In a square or sharper corner that is
+its one peak; in a more open corner the curvature dips a little in the middle. It is the section a
 [curvature-continuous fillet](features.md) has on a solid's edge, and it needs the same room: it
 starts 1.91 times as far along the lines as the arc would, so a 10 mm radius reaches 19.1 mm along
 each side of a square corner. The radius is an ordinary dimension: change it, or the angle of the

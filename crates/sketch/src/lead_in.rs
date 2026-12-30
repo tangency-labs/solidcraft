@@ -54,6 +54,12 @@ impl CurveKind {
         let reach = lead_in::reach_of_weights(&nurbs.weights)?;
         Some(LeadInPoints { corner, sides: [a, near_a, far_a, far_b, near_b, b], reach })
     }
+
+    /// Whether the curve has one radius, which a radius or a diameter dimension gives: a circle, an
+    /// arc or a lead-in round, not the lead-in of a slot's round end.
+    pub fn is_round(&self) -> bool {
+        matches!(self, CurveKind::Circle { .. } | CurveKind::Arc { .. }) || self.lead_in().is_some()
+    }
 }
 
 impl Nurbs {
@@ -435,7 +441,7 @@ mod tests {
         assert!(radius > 6.0, "it grew with the drag: {radius}");
     }
 
-    /// Only a lead-in round reads as one, and only it takes a radius among splines.
+    /// Only a lead-in round reads as one, and only it takes a radius or a diameter among splines.
     #[test]
     fn no_other_spline_is_a_round() {
         let (mut sk, round, ..) = rounded(90.0, 5.0);
@@ -445,7 +451,7 @@ mod tests {
         assert_eq!(sk.curves[other].kind.lead_in(), None);
         assert_eq!(sk.lead_in_round(other), None);
         assert!(sk.add_constraint(ConstraintKind::Radius { c: other, value: 5.0 }, None).is_err());
-        assert!(sk.add_constraint(ConstraintKind::Diameter { c: round, value: 5.0 }, None).is_err());
+        assert!(sk.add_constraint(ConstraintKind::Diameter { c: other, value: 5.0 }, None).is_err());
         // sides that run straight on have no corner to round
         let ends = [Vec2::X * 5.0, Vec2::X * -5.0].map(|p| sk.add_point(p, None).unwrap());
         let corner = sk.add_point(Vec2::ZERO, None).unwrap();
@@ -586,6 +592,144 @@ mod tests {
         let before = sk.clone();
         assert_eq!(sk.set_round_shape(round, RoundShape::LeadIn { reach: 1.2 }), Err(RoundRefusal::Constraint(held)));
         assert_eq!(sk, before);
+    }
+
+    /// A diameter sizes it as a radius of half that does.
+    #[test]
+    fn its_diameter_dimension_sizes_it() {
+        let (mut sk, round, _, size) = rounded(75.0, 5.0);
+        let free = solve(&mut sk).dof;
+        sk.constraints.retain(|c| c.id != size);
+        let size = sk.add_constraint(ConstraintKind::Diameter { c: round, value: 10.0 }, None).unwrap();
+        for diameter in [10.0, 13.0, 4.0] {
+            let old = sk.driving_values();
+            set(&mut sk, &size, diameter);
+            assert_eq!(sk.fit_rounds_to_radii(), diameter != 10.0, "{diameter}: it is 10 across already");
+            let rep = crate::solve_after_value_edit(&mut sk, &old);
+            assert!(rep.ok() && rep.redundant.is_empty() && rep.dof == free, "{diameter}: {rep:?}");
+            check(&sk, round, 0.5 * diameter);
+        }
+    }
+
+    /// An inner point that another curve uses keeps the round a lead-in: removed, it would take that
+    /// curve along. The refusal names the point and nothing goes.
+    #[test]
+    fn a_round_whose_inner_point_a_line_uses_stays() {
+        let (sk, round, ..) = rounded(90.0, 5.0);
+        for inner in sk.curves[round].kind.lead_in().unwrap().inner() {
+            let mut sk = sk.clone();
+            let far = sk.add_point(Vec2::new(30.0, 30.0), None).unwrap();
+            sk.add_line_pts(inner, far, None).unwrap();
+            let before = sk.clone();
+            assert_eq!(sk.set_round_shape(round, RoundShape::Arc), Err(RoundRefusal::Shared(sk.points[inner].id.clone())));
+            assert_eq!(sk, before);
+        }
+    }
+
+    /// Where it leaves a line its curvature is none, exactly: a Smooth constraint there asks nothing
+    /// more of a round that cannot move.
+    #[test]
+    fn it_leaves_its_lines_without_curvature() {
+        for (degrees, radius) in [(90.0, 1.0), (60.0, 0.5), (130.0, 5.0)] {
+            let (mut sk, round, lines, _) = rounded(degrees, radius);
+            for line in lines {
+                sk.add_constraint(ConstraintKind::Smooth { a: round, b: line }, None).unwrap();
+            }
+            sk.points.iter_mut().for_each(|p| p.fixed = true);
+            let rep = solve(&mut sk);
+            assert!(rep.ok() && rep.max_residual < 1e-9, "{degrees}: {rep:?}");
+        }
+    }
+
+    /// A point at a share of its length lies there: halfway is where it touches the arc of its radius,
+    /// and stays that when the radius changes.
+    #[test]
+    fn it_is_divided_by_its_length() {
+        for degrees in [60.0_f64, 90.0, 120.0] {
+            let (mut sk, round, lines, size) = rounded(degrees, 5.0);
+            let half = 0.5 * degrees.to_radians();
+            let halfway = |radius: f64| Vec2::from_angle(half) * (radius / half.det_sin() - radius);
+            let at = crate::point_along(&sk, round, 0.5).expect("it has a length");
+            assert!(at.dist(halfway(5.0)) < 1e-7, "{degrees}: {at:?}");
+            let p = sk.add_point(at, None).unwrap();
+            sk.add_constraint(ConstraintKind::PointAlong { p, c: round, at: 0.5 }, None).unwrap();
+            let far = [sk.curves[lines[0]].kind.ends().unwrap().0, sk.curves[lines[1]].kind.ends().unwrap().1];
+            let corner = sk.curves[round].kind.lead_in().unwrap().corner;
+            for held in far.into_iter().chain([corner]) {
+                sk.points[held].fixed = true;
+            }
+            let old = sk.driving_values();
+            set(&mut sk, &size, 8.0);
+            assert!(sk.fit_rounds_to_radii());
+            let rep = crate::solve_after_value_edit(&mut sk, &old);
+            assert!(rep.ok(), "{degrees}: {rep:?}");
+            check(&sk, round, 8.0);
+            assert!(sk.points[p].pos.dist(halfway(8.0)) < 1e-6, "{degrees}: {:?}", sk.points[p].pos);
+        }
+    }
+
+    /// A line held to touch it touches the round that the solve leaves, also when that changes the
+    /// angle of its corner and with it its weights.
+    #[test]
+    fn a_line_touching_it_follows_its_corner_s_angle() {
+        let (mut sk, round, lines, _) = rounded(90.0, 10.0);
+        let middle = crate::point_along(&sk, round, 0.3).unwrap();
+        // about as it runs there; one end is fixed, so the line turns about that until it touches
+        let touching = sk.add_line(middle + Vec2::new(-14.0, 12.0), middle + Vec2::new(14.0, -20.0), None, None, None).unwrap();
+        let (pivot, _) = sk.curves[touching].kind.ends().unwrap();
+        sk.points[pivot].fixed = true;
+        for p in [sk.curves[lines[0]].kind.ends().unwrap().0, sk.curves[round].kind.lead_in().unwrap().corner] {
+            sk.points[p].fixed = true;
+        }
+        sk.add_constraint(ConstraintKind::Tangent { a: touching, b: round }, None).unwrap();
+        let far = sk.curves[lines[1]].kind.ends().unwrap().1;
+        for degrees in [90.0_f64, 80.0, 70.0, 100.0] {
+            // the other line turned about the corner, held there
+            sk.points[far].pos = Vec2::from_angle(degrees.to_radians()) * 40.0;
+            sk.points[far].fixed = true;
+            let rep = solve(&mut sk);
+            assert!(rep.ok(), "{degrees}: {rep:?}");
+            check(&sk, round, 10.0);
+            let CurveKind::Spline { pts, nurbs: Some(nurbs), .. } = &sk.curves[round].kind else { panic!("not a spline") };
+            let pts: Vec<Vec2> = pts.iter().map(|p| sk.points[*p].pos).collect();
+            let (a, b) = sk.curves[touching].kind.ends().unwrap();
+            let (a, b) = (sk.points[a].pos, sk.points[b].pos);
+            let across = (b - a).perp().normalized().unwrap();
+            let off: Vec<f64> = (0..=40_000).map(|i| (nurbs.point(&pts, 6, f64::from(i) / 40_000.0).unwrap() - a).dot(across)).collect();
+            let (low, high) = off.iter().fold((f64::MAX, f64::MIN), |(l, h), x| (l.min(*x), h.max(*x)));
+            // the whole curve on one side of the line, and at it: samples 0.001 apart miss where it
+            // touches by under 1e-7
+            assert!(low.abs().min(high.abs()) < 1e-6, "{degrees}: from {low:e} to {high:e}");
+        }
+    }
+
+    /// Its radius dimension is drawn over the round anticlockwise, whichever way it runs, so text
+    /// within it needs no arc drawn on to it; and as a diameter where it is one.
+    #[test]
+    fn its_dimension_lies_over_the_round() {
+        for degrees in [90.0_f64, 50.0, 130.0] {
+            for backwards in [false, true] {
+                let (mut sk, round, ..) = rounded(degrees, 5.0);
+                if backwards {
+                    sk.reverse_spline(round).unwrap();
+                }
+                for diameter in [false, true] {
+                    let kind =
+                        if diameter { ConstraintKind::Diameter { c: round, value: 10.0 } } else { ConstraintKind::Radius { c: round, value: 5.0 } };
+                    let Some(crate::dims::DimFrame::Radial { center, diameter: drawn, arc: Some((start, sweep)), .. }) =
+                        crate::dims::dim_frame(&sk, &kind)
+                    else {
+                        panic!("{degrees}: no frame")
+                    };
+                    assert_eq!(drawn, diameter);
+                    let wide = std::f64::consts::PI - degrees.to_radians();
+                    assert!((sweep - wide).abs() < 1e-9, "{degrees} {backwards}: {sweep} for {wide}");
+                    let middle = Vec2::from_angle(start + 0.5 * sweep);
+                    let toward = (Vec2::ZERO - center).normalized().unwrap();
+                    assert!(middle.dist(toward) < 1e-9, "{degrees} {backwards}: {middle:?} for {toward:?}");
+                }
+            }
+        }
     }
 
     /// A lead-in of any length solves, is sized by its radius and keeps its length through both.

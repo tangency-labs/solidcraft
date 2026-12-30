@@ -1121,7 +1121,7 @@ fn call_with_copy(
                     .and_then(|a| a.iter().map(Value::as_f64).collect::<Option<Vec<_>>>())
                     .ok_or_else(|| bad(key))
             };
-            let sizes = sizes_for(kind, numbers("sizes")?);
+            let sizes = numbers("sizes")?;
             let distances = numbers("setbacks")?;
             if edges.is_empty()
                 || vertices.is_empty()
@@ -1158,7 +1158,7 @@ fn call_with_copy(
                 order,
                 kind,
                 &unique,
-                &each,
+                &sizes_for(kind, each),
                 &setbacks,
                 Corners::Filled,
                 BlendOptions {
@@ -1186,7 +1186,6 @@ fn call_with_copy(
                 .map(Value::as_f64)
                 .collect::<Option<_>>()
                 .ok_or_else(|| bad("sizes"))?;
-            let sizes = sizes_for(kind, sizes);
             let mut s = copy_for_edit(&first()?)?;
             let (edges, order) = faces(&mut s, &p["edges"])?;
             let one_size = sizes.len() == 1;
@@ -1217,7 +1216,7 @@ fn call_with_copy(
                 &order,
                 kind,
                 &unique,
-                &each,
+                &sizes_for(kind, each),
                 &[],
                 Corners::Filled,
                 BlendOptions {

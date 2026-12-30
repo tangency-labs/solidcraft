@@ -3853,7 +3853,7 @@ pub(super) fn slot_parts(
     // The arcs' radius: half the width, or what the lead-ins leave of it.
     let r = shape.map_or(h, |shape| shape.radius() * h);
     if let Some(shape) = &shape {
-        sketch_slot_ends::check_room(&s.doc, cmd, shape, c0.dist(c1), h)?;
+        sketch_slot_ends::check_room(&s.doc, cmd, shape, [c0, c1], h)?;
     }
     let mut extra = (None, None);
     let mut lead_ins = Vec::new();

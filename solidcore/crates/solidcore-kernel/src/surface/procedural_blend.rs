@@ -780,12 +780,8 @@ fn evenly_along_a_line(curve: &BSplineCurve) -> Result<bool> {
     if !polynomial || degree == 0 {
         return Ok(false);
     }
-    let at: Vec<f64> = nurb
-        .knots()
-        .get(1..)
-        .unwrap_or(&[])
-        .windows(degree)
-        .take(points.len())
+    let at: Vec<f64> = (1..=points.len())
+        .map_while(|i| nurb.knots().get(i..i + degree))
         .map(|w| w.iter().sum::<f64>() / degree as f64)
         .collect();
     let (Some(&first), Some(&last), Some(&t0), Some(&t1)) =
@@ -1415,11 +1411,13 @@ impl ProceduralBlend {
     /// points carried along a line at the leader's own even pace, is the swept section exactly,
     /// up to the rounding of its stored points. Read from the definition's parts: no law and no
     /// chamfer, both supports' nets on planes ([`plane_of_net`]) and the leader's control points
-    /// at their Greville abscissae along one line, each to rounding.
+    /// at their Greville abscissae along one line, each to rounding; and from the net, which has
+    /// to be that sweep ([`ProceduralBlend::net_is_the_sweep`]).
     ///
     /// # Errors
     ///
-    /// Those of reading the supports' nets and the leader's control points.
+    /// Those of reading the supports' nets, the leader's control points and the net's knots;
+    /// cancellation.
     pub fn net_is_the_definition(&self, k: &Kernel) -> Result<bool> {
         if self.def.law.is_some() || self.def.chamfer.is_some() || self.def.order == 0 {
             return Ok(false);
@@ -1435,7 +1433,78 @@ impl ProceduralBlend {
                 return Ok(false);
             }
         }
-        evenly_along_a_line(&self.def.leader)
+        Ok(evenly_along_a_line(&self.def.leader)? && self.net_is_the_sweep(k)?)
+    }
+
+    /// Whether the net is one section of the definition moved evenly along its straight leader,
+    /// to rounding. Their difference is a rational function: in s of the net's degree and one more,
+    /// in t of its degree and the section's. It is 0 where it is 0 at as many places of each span as
+    /// that polynomial has coefficients, so the net is compared there, at Chebyshev's places, where
+    /// a rounding at each stays one between them. (A net the section's builder makes is within 2e-15
+    /// of its size there, a net is not the sweep past `gamma(4096)`, 4.5e-13 of it.)
+    fn net_is_the_sweep(&self, k: &Kernel) -> Result<bool> {
+        let (along, across) = if self.def.swapped {
+            (SurfParamType::V, SurfParamType::U)
+        } else {
+            (SurfParamType::U, SurfParamType::V)
+        };
+        let order = self.def.order as usize;
+        let section = if order == 1 {
+            2
+        } else {
+            crate::blend::fillet_section::form::Crossing::Soft(1.0).degree(order)
+        };
+        let places = |param, more: usize| -> Result<Vec<f64>> {
+            let count = self.net.degree(param) + more + 1;
+            let (knots, _) = self.net.knots(param, None)?;
+            let share = |i: usize| {
+                let angle = crate::math::PI * (i as f64 + 0.5) / count as f64;
+                0.5 * (1.0 - det::cos(angle))
+            };
+            Ok(knots
+                .iter()
+                .zip(knots.iter().skip(1))
+                .flat_map(|(a, b)| (0..count).map(move |i| a + (b - a) * share(i)))
+                .collect())
+        };
+        let (rows, columns) = (places(along, 1)?, places(across, section)?);
+        let at = |s: f64, t: f64| {
+            if self.def.swapped {
+                Point2::new(t, s)
+            } else {
+                Point2::new(s, t)
+            }
+        };
+        let Some(&first) = rows.first() else {
+            return Ok(false);
+        };
+        let leader = |s: f64| {
+            let st = self.definition_parameters(at(s, 0.0));
+            self.def.leader.evaluate_point(st.x)
+        };
+        let start = leader(first)?;
+        let moves = rows
+            .iter()
+            .map(|&s| Ok(leader(s)? - start))
+            .collect::<Result<Vec<_>>>()?;
+        for &t in &columns {
+            let st = self.definition_parameters(at(first, t));
+            // (a station that does not solve is no section)
+            let Some(d) = crate::error::ignored(self.evaluate_definition(k, st.x, st.y, 0, 0))?
+            else {
+                return Ok(false);
+            };
+            let own = entry(&d, 0, 0);
+            for (&s, &moved) in rows.iter().zip(&moves) {
+                let want = own + moved;
+                let off = (self.net.evaluate_point(at(s, t))? - want).length();
+                let size = want.max_dimension().max(own.max_dimension());
+                if off > gamma(4096) * size {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// The supports (for walks over the owned geometry).

@@ -143,15 +143,15 @@ pub(super) fn drop_runs_on_own_support<O: ClassObject + PartialEq>(
                 continue;
             }
             // the points found alone
-            let mut at = 0;
-            while let Some(&p) = points.get(at) {
+            let mut kept = Vec::new();
+            for p in core::mem::take(points) {
                 if in_face(k, brep, round, p)? && on_boundary_with(k, brep, side, support, p)? {
-                    points.remove(at);
                     dropped += 1;
                 } else {
-                    at += 1;
+                    kept.push(p);
                 }
             }
+            *points = kept;
             for ci in 0..fi.cc1.len().min(fi.cc2.len()) {
                 let mut runs = Vec::new();
                 if let (Some(c1), Some(c2)) = (fi.cc1.get(ci), fi.cc2.get(ci)) {

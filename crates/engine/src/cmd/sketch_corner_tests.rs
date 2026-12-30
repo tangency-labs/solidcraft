@@ -696,6 +696,27 @@ fn copies_and_dimensions_take_a_curvature_continuous_fillet_as_a_round() {
     let d = run(&mut s, "sketch.dimension", json!({"entities": [round], "value": 4}));
     assert!(solved(&s), "{d}");
     assert!((lead_ins(&s)[0].0 - 4.0).abs() < 1e-6);
+    // Shown as a diameter and back, it keeps its size, and the diameter sizes it.
+    let of = |s: &Session| {
+        let k = sk(s);
+        let c = k.curve_index(&round).unwrap();
+        let sized = |x: &&solidcraft_sketch::Constraint| matches!(x.kind, solidcraft_sketch::ConstraintKind::Radius { c: on, .. } | solidcraft_sketch::ConstraintKind::Diameter { c: on, .. } if on == c);
+        let found = k.constraints.iter().find(sized).unwrap();
+        (
+            found.id.clone(),
+            found.param.clone().unwrap(),
+            matches!(found.kind, solidcraft_sketch::ConstraintKind::Diameter { .. }),
+            found.kind.value().unwrap(),
+        )
+    };
+    let (id, param, ..) = of(&s);
+    for (diameter, value) in [(true, 8.0), (false, 4.0), (true, 8.0)] {
+        run(&mut s, "sketch.toggle_diameter", json!({"constraint": id}));
+        assert_eq!(of(&s), (id.clone(), param.clone(), diameter, value));
+        assert!(solved(&s) && (lead_ins(&s)[0].0 - 4.0).abs() < 1e-6, "{diameter}");
+    }
+    run(&mut s, "parameters.change", json!({"name": param, "expression": "6 mm"}));
+    assert!(solved(&s) && (lead_ins(&s)[0].0 - 3.0).abs() < 1e-6, "{:?}", lead_ins(&s));
 }
 
 /// What it does not round is refused with the reason, and the sketch stays as it was.

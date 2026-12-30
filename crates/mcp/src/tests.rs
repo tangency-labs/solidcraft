@@ -795,8 +795,11 @@ fn handshake_and_tools_list() {
 
     let cmds = tool(&mut s, "list_commands", json!({"filter": "fillet"}));
     assert!(cmds.as_array().unwrap().iter().any(|c| c["id"] == "solid.fillet"), "{cmds}");
-    // Five have it in their id or label: Fillet on solids, surfaces and in sketches, Edit Fillet and Convert Fillet.
-    assert!(cmds.as_array().unwrap().len() < 10);
+    // Each has the word where the filter reads, not only in the words about its parameters.
+    for c in cmds.as_array().unwrap() {
+        let named = |key: &str| c[key].as_str().is_some_and(|text| text.to_lowercase().contains("fillet"));
+        assert!(["id", "label", "panel", "tab"].into_iter().any(named), "{c}");
+    }
     // Headless, calls run one at a time: none is running while `running` is asked (#3654).
     assert_eq!(tool(&mut s, "running", json!({})), json!({"running": []}));
 

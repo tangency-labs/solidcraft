@@ -4342,7 +4342,10 @@ fn surface_fillet_and_chamfer_dialogs_pick_a_face_on_each_side() {
     );
     // A curvature continuous one keeps its lead-in, which the usual one does not say and the older
     // section does not have.
-    for (profile, lead_in, sent) in [("lead_in", None, None), ("lead_in", Some("0.4"), Some("0.4")), ("equal_area", None, None)] {
+    // One given as the usual length is sent as that: the feature's input stays for what uses it.
+    for (profile, lead_in, sent) in
+        [("lead_in", None, None), ("lead_in", Some("0.4"), Some("0.4")), ("lead_in", Some("1"), Some("1")), ("equal_area", None, None)]
+    {
         let mut fillet = fillet.clone();
         if let FeatureKind::SurfaceFillet { section, profile: p, lead_in: l, .. } = &mut fillet {
             *section = solidcraft_engine::doc::SurfaceFilletType::Curvature;

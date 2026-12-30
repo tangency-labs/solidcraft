@@ -525,6 +525,43 @@ fn a_short_slot_takes_the_lead_in_its_refusal_names() {
     assert_eq!(clean_solve(&s).dof, 5, "{out}");
 }
 
+/// The lead-in a refusal names has the room that is needed over the length a side has to keep: a slot
+/// whose lead-ins of 0.8 would leave its sides less than that is told a shorter one, which it takes.
+/// So is a corner, whose round leaves as much of its lines.
+#[test]
+fn the_lead_in_a_refusal_names_leaves_a_length_that_is_one() {
+    let named = |error: String| error.split("`lead_in` ").nth(1).and_then(|rest| rest.split([' ', ')']).next()).unwrap().to_string();
+    let shape = |lead_in: f64| cad_geom::circle_lead_in::CircleLeadIn::new(cad_geom::lead_in::reach_of(lead_in)).unwrap();
+    let mut s = session();
+    let apart = 10.0 * shape(0.8).back() + 0.5 * solidcraft_sketch::ENDPOINT_JOIN_TOL;
+    let slot = |lead_in: Value| json!({"p0":[0,0],"p1":[apart,0],"width":10,"continuity":"g2","lead_in":lead_in,"connect":false});
+    let fits = named(s.execute("sketch.slot.center_to_center", &slot(json!(1))).unwrap_err().to_string());
+    assert_eq!(fits, "0.79");
+    run(&mut s, "sketch.slot.center_to_center", slot(json!(fits)));
+    // 5 (1 + 0.91 x 0.8) = 8.64 of each line at a square corner
+    let mut s = session();
+    let long = 5.0 * cad_geom::lead_in::reach_of(0.8) + 0.5 * solidcraft_sketch::ENDPOINT_JOIN_TOL;
+    let lines = run(&mut s, "sketch.line", json!({"points": [[0, 0], [long, 0], [long, 40]]}));
+    let fillet = |lead_in: Value| json!({"a": lines["curves"][0], "b": lines["curves"][1], "radius": 5, "type": "curvature", "lead_in": lead_in});
+    let fits = named(s.execute("sketch.fillet", &fillet(json!(1))).unwrap_err().to_string());
+    assert_eq!(fits, "0.79");
+    run(&mut s, "sketch.fillet", fillet(json!(fits)));
+}
+
+/// The preview of a slot is what its command draws: none at a width no slot has, and none where the
+/// arcs alone are longer than the whole slot.
+#[test]
+fn a_slots_curvature_ends_are_previewed_at_widths_a_slot_has() {
+    let ends = [Vec2::ZERO, Vec2::new(40.0, 0.0)];
+    let preview = |overall: bool, width: f64| crate::cmd::curvature_slot_outline(ends, overall, width, 1.0);
+    for overall in [false, true] {
+        assert!(preview(overall, 10.0).is_some());
+        for width in [0.0, -10.0, 1e-10, f64::NAN, f64::INFINITY, 60.0, 1e9] {
+            assert!(preview(overall, width).is_none(), "{overall} {width}");
+        }
+    }
+}
+
 /// Every slot makes its middle point, held in the middle when the slot changes, and the
 /// middle takes no freedom away nor adds any (#7908).
 #[test]

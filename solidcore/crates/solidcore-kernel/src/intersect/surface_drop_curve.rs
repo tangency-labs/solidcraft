@@ -2216,6 +2216,7 @@ impl<'s> SurfaceDropCurve<'s> {
         let &[.., before, short, end] = self.base.curve_points.as_slice() else {
             return Ok(());
         };
+        let remnant = short;
         let (before, short) = (*self.base.point(before)?, *self.base.point(short)?);
         let end = *self.base.point(end)?;
         let left = end.curve_parameter - short.curve_parameter;
@@ -2224,8 +2225,7 @@ impl<'s> SurfaceDropCurve<'s> {
         }
         let span = end.curve_parameter - before.curve_parameter;
         if let Some((_, true)) = ignored(self.span_deviation(k, &before, &end, span))? {
-            let at = self.base.curve_points.len() - 2;
-            self.base.curve_points.remove(at);
+            self.base.curve_points.retain(|&p| p != remnant);
         }
         Ok(())
     }

@@ -550,7 +550,15 @@ fn blend_call(
             // A corner SMLib does not set back: the first of the caller's points that picked it.
             Error::CornerRefused { corner } => at.first.get(corner).map_or(Error::Unsupported, |&corner| Error::CornerRefused { corner }),
             e => match kind {
-                solidcore_ops::Blend::LeadIn(reach) => sized_by_its_round(e, reach),
+                solidcore_ops::Blend::LeadIn(reach) => {
+                    // The failure's code goes with the words of its error, which these are now.
+                    let code = crate::failure::code_in(&e.to_string());
+                    let e = sized_by_its_round(e, reach);
+                    if let Some(code) = code {
+                        crate::failure::failed(code, &e);
+                    }
+                    e
+                }
                 _ => e,
             },
         })?;

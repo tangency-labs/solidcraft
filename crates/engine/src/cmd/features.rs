@@ -4872,9 +4872,8 @@ pub(super) fn curvature_section(s: &Session, p: &Value, curvature: bool, cmd: &s
     if profile.is_equal_area() && lead_in.is_some() {
         return Err(bad(cmd, "a fillet with `profile: equal_area` has no lead-in to size: leave `lead_in` out, or give `profile: lead_in`"));
     }
-    // The usual length is what a fillet without the field has.
-    let usual = |e: &Expr| e.trim().parse::<f64>().is_ok_and(|x| x == 1.0);
-    Ok((profile, lead_in.filter(|e| !usual(e))))
+    // One given as the usual length is kept too: it is the feature's input, which others may use.
+    Ok((profile, lead_in))
 }
 
 /// `lead_in`: how long a curvature-continuous round's lead-in is, over the usual one's length.

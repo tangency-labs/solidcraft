@@ -4,12 +4,11 @@
 //! `sketch.slot.edit`, which gives slots already in a sketch such ends or takes them away.
 use std::collections::BTreeMap;
 
-use cad_geom::circle_lead_in::{CircleLeadIn, longest_within};
+use cad_geom::circle_lead_in::{CircleLeadIn, SlotRoom, longest_within};
 use cad_geom::lead_in::reach_of;
 use cad_geom::sketch::line_direction;
 use cad_values::Vec2;
 use serde_json::{Value, json};
-use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{ConstraintKind, CurveKind, RoundRefusal, RoundShape, Sketch};
 
 use super::sketch::{add_c, edit, ids_of};
@@ -31,21 +30,26 @@ pub(super) fn asked(s: &Session, p: &Value, cmd: &str) -> Result<Option<CircleLe
     reach.map(|reach| CircleLeadIn::new(reach).ok_or_else(|| bad(cmd, "`lead_in` is no lead-in a round has"))).transpose()
 }
 
-/// Refuse a slot whose sides would have no length left between the lead-ins: its arc centres are
-/// `apart` and its sides `half` from the middle.
-pub(super) fn check_room(doc: &solidcraft_doc::Document, cmd: &str, shape: &CircleLeadIn, apart: f64, half: f64) -> Result<()> {
-    let needs = 2.0 * shape.back() * half;
-    if apart > needs + solidcraft_sketch::ENDPOINT_JOIN_TOL {
+/// Refuse a slot whose sides would have no length left between the lead-ins: its arcs are about
+/// `centres` and its sides `half` from the middle.
+pub(super) fn check_room(doc: &solidcraft_doc::Document, cmd: &str, shape: &CircleLeadIn, centres: [Vec2; 2], half: f64) -> Result<()> {
+    let room = shape.slot_room(centres, half);
+    if has_room(room) {
         return Ok(());
     }
-    Err(bad(cmd, format!("the slot is {}", too_short(doc, shape, apart, needs))))
+    Err(bad(cmd, format!("the slot is {}", too_short(doc, shape, room))))
 }
 
-/// How a slot is too short for lead-ins of `shape`: its arc centres are `apart` and have to be more
-/// than `needs`.
-fn too_short(doc: &solidcraft_doc::Document, shape: &CircleLeadIn, apart: f64, needs: f64) -> String {
+/// Whether the sides of a slot with that `room` keep a length that is one.
+fn has_room(room: SlotRoom) -> bool {
+    room.apart > room.needs + solidcraft_sketch::ENDPOINT_JOIN_TOL
+}
+
+/// How a slot with that room is too short for lead-ins of `shape`, and the longest that would do.
+fn too_short(doc: &solidcraft_doc::Document, shape: &CircleLeadIn, SlotRoom { apart, needs }: SlotRoom) -> String {
     let shown = |v: f64| length_shown(doc, v, || format!("{} mm", plain_millimetres(v)));
-    let instead = match longest_within(shape.back() * apart / needs).and_then(shown_lead_in) {
+    let usable = apart - solidcraft_sketch::ENDPOINT_JOIN_TOL;
+    let instead = match longest_within(shape.back() * usable / needs).and_then(shown_lead_in) {
         Some(lead_in) => format!("give it `lead_in` {lead_in} or less, or make it longer or narrower"),
         None => "make it longer or narrower, or give it tangent ends (`continuity` g1)".to_string(),
     };
@@ -113,13 +117,10 @@ impl Outline {
 pub fn curvature_slot_outline(ends: [Vec2; 2], overall: bool, width: f64, length: f64) -> Option<Sketch> {
     let [lowest, highest] = cad_geom::lead_in::LENGTHS;
     let shape = CircleLeadIn::new(reach_of(length)).filter(|_| (lowest..=highest).contains(&length))?;
-    let ([a, b], half) = (ends, 0.5 * width);
-    let along = line_direction(a, b)?;
-    let inset = if overall { shape.radius() * half } else { 0.0 };
-    if a.dist(b) - 2.0 * inset <= 2.0 * shape.back() * half + solidcraft_sketch::ENDPOINT_JOIN_TOL {
-        return None;
-    }
-    let (c0, c1) = (a + along * inset, b - along * inset);
+    // A width a slot can have ([`super::sketch::slot_width`]).
+    let half = Some(0.5 * width).filter(|_| width > 1e-9 && width < 1e9)?;
+    let [c0, c1] = if overall { shape.overall_centres(ends, half)? } else { ends };
+    let along = line_direction(c0, c1).filter(|_| has_room(shape.slot_room([c0, c1], half)))?;
     let mut sk = Sketch::new();
     outline(&mut sk, &shape, c0, c1, along * half).ok()?;
     let axis = sk.add_line(c0, c1, None, None, None).ok()?;
@@ -250,8 +251,9 @@ fn refusal(doc: &solidcraft_doc::Document, curve: &str, shape: Option<RoundShape
             format!("`{curve}` is not part of a straight slot: two parallel lines joined at both ends by a round end that runs on from them")
         }
         RoundRefusal::NoRoom { needs, room } => match shape {
-            Some(RoundShape::LeadIn { reach }) => CircleLeadIn::new(reach)
-                .map_or_else(String::new, |shape| format!("the slot of `{curve}` is {}", too_short(doc, &shape, *room, *needs))),
+            Some(RoundShape::LeadIn { reach }) => CircleLeadIn::new(reach).map_or_else(String::new, |shape| {
+                format!("the slot of `{curve}` is {}", too_short(doc, &shape, SlotRoom { apart: *room, needs: *needs }))
+            }),
             _ => cannot("it is too short".into()),
         },
         RoundRefusal::Held(point) => cannot(format!("its point `{point}` is fixed, projected or set by an expression")),

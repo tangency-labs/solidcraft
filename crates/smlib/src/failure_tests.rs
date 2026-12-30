@@ -27,6 +27,18 @@ fn a_refused_round_leaves_its_kernel_code_in_its_error() {
     assert_eq!(last(), None);
 }
 
+/// A refused round with a lead-in keeps its code though its sizes are said as its round's radius, not
+/// as its ball's: 1.7 on the 2 wide wall, whose ball is 1.91 times that.
+#[test]
+fn a_refused_lead_in_round_keeps_its_code_at_the_size_asked() {
+    clear();
+    let b = Brep::make_box([0.0; 3], [30.0, 2.0, 10.0]).unwrap();
+    let e = b.blend(crate::Blend::LeadIn(1.91), &[[15.0, 0.0, 10.0]], &[1.7], 1e-3).unwrap_err();
+    let (code, message) = last().unwrap();
+    assert_eq!(message, e.to_string());
+    assert_eq!(code_in(&format!("feature `Fillet1`: {e}")), Some(code));
+}
+
 /// A failure on another thread is that thread's: this one's stays as it was.
 #[test]
 fn a_failure_is_its_own_threads() {

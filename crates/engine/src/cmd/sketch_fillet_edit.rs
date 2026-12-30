@@ -38,10 +38,12 @@ pub(in crate::cmd) fn reach_asked(
     }
 }
 
-/// The longest lead-in that leaves a part of a line with `room` up to the corner, where one of
-/// `reach` needs `needs`: as text, rounded down. `None` when none that a round takes does.
+/// The longest lead-in that leaves a part of a line with `room` up to the corner, one the sketch does
+/// not take for a point, where one of `reach` needs `needs`: as text, rounded down. `None` when none
+/// that a round takes does.
 pub(super) fn lead_in_that_fits(reach: f64, needs: f64, room: f64) -> Option<String> {
-    shown_lead_in(cad_geom::lead_in::length_of(reach * room / needs))
+    let usable = room - solidcraft_sketch::ENDPOINT_JOIN_TOL;
+    shown_lead_in(cad_geom::lead_in::length_of(reach * usable / needs))
 }
 
 /// The longest lead-in that has room, `longest`, as text, rounded down; `None` for one no round takes.

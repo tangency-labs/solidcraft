@@ -8,6 +8,7 @@
 //! arc are held to it by ordinary constraints, `Tangent` and `Smooth`.
 
 use cad_geom::circle_lead_in::{self, CircleLeadIn};
+use cad_geom::profile::Seg2Geom;
 use cad_values::{Seg2, Vec2};
 
 use crate::model::{Result, SketchError};
@@ -16,10 +17,12 @@ use crate::{CurveKind, Nurbs, Sketch};
 /// The points of a lead-in into an arc, by their places in the sketch.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CircleLeadInPoints {
-    /// In order along the curve: its start on the side, its inner points, and its end on the arc.
+    /// From the side to the arc: its start on the side, its inner points, and its end on the arc.
     pub points: [usize; 7],
     /// Its shape.
     pub shape: CircleLeadIn,
+    /// Whether the spline runs the other way, from the arc to the side (`sketch.spline.reverse`).
+    pub backwards: bool,
 }
 
 impl CircleLeadInPoints {
@@ -46,10 +49,11 @@ impl CircleLeadInPoints {
         self.shape.circle(start, end, self.turns_left(at))
     }
 
-    /// It as a profile's segments, with its points where `at` has them.
+    /// It as a profile's segments in the spline's own direction, with its points where `at` has them.
     pub(crate) fn segs(&self, at: &dyn Fn(usize) -> Vec2) -> Option<Vec<Seg2>> {
         let [start, end] = self.ends().map(at);
-        self.shape.pieces(start, end, self.turns_left(at)).map(|pieces| pieces.to_vec())
+        let pieces = self.shape.pieces(start, end, self.turns_left(at))?;
+        Some(if self.backwards { pieces.iter().rev().map(Seg2::reversed).collect() } else { pieces.to_vec() })
     }
 }
 
@@ -59,8 +63,14 @@ impl CurveKind {
         let CurveKind::Spline { pts, control: true, degree: cad_geom::lead_in::DEGREE, periodic: false, nurbs: Some(nurbs), .. } = self else {
             return None;
         };
-        let points = <[usize; 7]>::try_from(pts.as_slice()).ok()?;
-        Some(CircleLeadInPoints { points, shape: circle_lead_in::of_weights(&nurbs.weights)? })
+        let mut points = <[usize; 7]>::try_from(pts.as_slice()).ok()?;
+        if let Some(shape) = circle_lead_in::of_weights(&nurbs.weights) {
+            return Some(CircleLeadInPoints { points, shape, backwards: false });
+        }
+        let turned: Vec<f64> = nurbs.weights.iter().rev().copied().collect();
+        let shape = circle_lead_in::of_weights(&turned)?;
+        points.reverse();
+        Some(CircleLeadInPoints { points, shape, backwards: true })
     }
 }
 
@@ -95,6 +105,9 @@ impl Sketch {
         }
         if let Some(CurveKind::Spline { nurbs: Some(nurbs), .. }) = self.curves.get_mut(ci).map(|c| &mut c.kind) {
             nurbs.weights = shape.weights().to_vec();
+            if points.backwards {
+                nurbs.weights.reverse();
+            }
         }
         Ok(())
     }
@@ -227,6 +240,35 @@ mod tests {
                 set(&mut sk, id, back);
             }
         }
+    }
+
+    /// Reversed, a lead-in is the same curve run the other way: a lead-in still, whose slot is one, is
+    /// solved and takes other ends. Its pieces run as it does.
+    #[test]
+    fn a_reversed_lead_in_is_still_one() {
+        let (mut sk, sides, arcs, leads) = slot(60.0, 8.0, 1.0);
+        let free = solve(&mut sk).dof;
+        let before = sk.curves[leads[0]].kind.circle_lead_in().unwrap();
+        let middle = |sk: &Sketch| crate::point_along(sk, leads[0], 0.5).unwrap();
+        let halfway = middle(&sk);
+        sk.reverse_spline(leads[0]).unwrap();
+        let turned = sk.curves[leads[0]].kind.circle_lead_in().expect("still a lead-in");
+        assert_eq!(turned, CircleLeadInPoints { backwards: true, ..before });
+        let segs = sk.exact_segs(leads[0]).unwrap();
+        let [side, on] = before.ends().map(|i| sk.points[i].pos);
+        assert_eq!((segs[0].start(), segs[segs.len() - 1].end()), (on, side));
+        assert!(middle(&sk).dist(halfway) < 1e-9);
+        let rep = solve(&mut sk);
+        assert!(rep.ok() && rep.redundant.is_empty() && rep.dof == free, "{rep:?}");
+        check(&sk, sides, arcs, &leads, 8.0);
+        assert_eq!(sk.slot_of(leads[0]).map(|slot| slot.lead_ins().count()), Some(4));
+        let shape = crate::RoundShape::LeadIn { reach: reach_of(0.5) };
+        assert_eq!(sk.set_slot_shape(leads[0], shape), Ok(Vec::new()));
+        assert!(sk.curves[leads[0]].kind.circle_lead_in().is_some_and(|l| l.backwards));
+        assert!(solve(&mut sk).ok());
+        check(&sk, sides, arcs, &leads, 8.0);
+        sk.reverse_spline(leads[0]).unwrap();
+        assert!(sk.curves[leads[0]].kind.circle_lead_in().is_some_and(|l| !l.backwards));
     }
 
     /// Its inner points are nothing to show or pick, its pieces run from end to end, and saved and

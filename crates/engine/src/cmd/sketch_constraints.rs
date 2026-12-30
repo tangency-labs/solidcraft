@@ -755,8 +755,8 @@ fn toggle_diameter(s: &mut Session, p: &Value) -> Result<Value> {
     let sketch = sketch_store::target(s, p, cmd)?;
     let (diameter, info) = edit(s, p, cmd, true, |sk, doc| {
         let c = sk.constraints.iter().find(|c| c.id == cid).cloned().ok_or_else(|| bad(cmd, format!("no constraint `{cid}`")))?;
-        let round = |curve: usize| matches!(sk.curves.get(curve).map(|c| &c.kind), Some(CurveKind::Circle { .. } | CurveKind::Arc { .. }));
-        // A circle or arc (radius / diameter), or a point measured from a reference line (a
+        let round = |curve: usize| sk.curves.get(curve).is_some_and(|c| c.kind.is_round());
+        // A circle, an arc or a curvature-continuous round (radius / diameter), or a point measured from a reference line (a
         // construction line, a centreline or an axis): the distance, or twice it (#20660).
         let (curve, value, now) = match c.kind {
             ConstraintKind::Radius { c, value } if round(c) => (Target::Round(c), value, false),

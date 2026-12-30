@@ -1897,9 +1897,10 @@ impl Sketch {
                     return Err(SketchError::Invalid("a curve's own point cannot be placed along it".into()));
                 }
             }
-            // On an ellipse, a radius dimension holds its minor radius; on a lead-in round, the
-            // radius of the circular round it touches.
-            Radius { c, .. } if self.curves.get(c).is_some_and(|x| matches!(x.kind, CurveKind::Ellipse { .. }) || x.kind.lead_in().is_some()) => {}
+            // On an ellipse, a radius dimension holds its minor radius; on a lead-in round, it and a
+            // diameter hold the size of the circular round it touches.
+            Radius { c, .. } if self.curves.get(c).is_some_and(|x| matches!(x.kind, CurveKind::Ellipse { .. })) => {}
+            Radius { c, .. } | Diameter { c, .. } if self.curves.get(c).is_some_and(|x| x.kind.lead_in().is_some()) => {}
             Radius { c, .. } | Diameter { c, .. } => need_round(c)?,
             Concentric { a, b } => {
                 need_round(a)?;

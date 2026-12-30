@@ -51008,9 +51008,61 @@ fn lead_in_corner_of(size: [f64; 3], asked: Option<f64>, reach: f64) -> Body {
     b
 }
 
-/// The least and the greatest normal curvature of `b`'s faces, seen from outside a convex corner
-/// (a ball's are positive), sampled 41 x 41 over each face's net.
-fn curvatures(b: &Body) -> [f64; 2] {
+/// The principal curvatures of a surface with the partials `d` where the material is behind it as
+/// seen from `outside`: a ball's are positive, those of a hollow negative. `None` where it has no
+/// normal.
+fn curvatures_seen(d: &[Vec<Vec3>], outside: Vec3) -> Option<[f64; 2]> {
+    let n = d[1][0].cross(d[0][1]);
+    let area = n.length();
+    if area < 1e-9 {
+        return None;
+    }
+    // toward the material, which a convex surface bends to
+    let n = n * (-n.dot(outside).signum() / area);
+    // the forms' mean and Gauss curvatures, and the principal ones from them
+    let [e, g, h] =
+        [(1, 0, 1, 0), (1, 0, 0, 1), (0, 1, 0, 1)].map(|(a, b, c, e)| d[a][b].dot(d[c][e]));
+    let [l, m, q] = [(2, 0), (1, 1), (0, 2)].map(|(a, b)| d[a][b].dot(n));
+    let det = e * h - g * g;
+    let mean = (e * q - 2.0 * g * m + h * l) / (2.0 * det);
+    let gauss = (l * q - m * m) / det;
+    let apart = (mean * mean - gauss).max(0.0).sqrt();
+    Some([mean - apart, mean + apart])
+}
+
+/// [`curvatures_seen`] tells a saddle that is mostly round from one that is mostly hollow: over the
+/// origin, `z = -(a x^2 + b y^2) / 2` has the curvatures a and b seen from above and their negatives
+/// from below, whichever way its parameters run.
+#[test]
+fn a_hollow_saddle_is_not_taken_for_a_round_one() {
+    let near = |got: Option<[f64; 2]>, want: [f64; 2]| {
+        got.unwrap()
+            .iter()
+            .zip(want)
+            .all(|(g, w)| (g - w).abs() < 1e-15)
+    };
+    let (a, b) = (0.01, -0.001);
+    let o = Vec3::ZERO;
+    let bends = |c: f64| Vec3::new(0.0, 0.0, -c);
+    let one = [
+        vec![o, Vec3::Y, bends(b)],
+        vec![Vec3::X, o, o],
+        vec![bends(a), o, o],
+    ];
+    let other = [
+        vec![o, Vec3::X, bends(a)],
+        vec![Vec3::Y, o, o],
+        vec![bends(b), o, o],
+    ];
+    for d in [one, other] {
+        assert!(near(curvatures_seen(&d, Vec3::Z), [b, a]));
+        assert!(near(curvatures_seen(&d, -Vec3::Z), [-a, -b]));
+    }
+}
+
+/// The least and the greatest normal curvature of the faces of `b`, a box with rounded corners about
+/// `middle`, seen from outside (a ball's are positive), sampled 41 x 41 over each face's net.
+fn curvatures(b: &Body, middle: Vec3) -> [f64; 2] {
     use solidcore::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
     let (k, brep) = kernel_copy(b);
     let (mut least, mut most) = (f64::MAX, f64::MIN);
@@ -51028,26 +51080,94 @@ fn curvatures(b: &Body) -> [f64; 2] {
                 uv.x += (hi.x - lo.x) * f64::from(i) / 40.0;
                 uv.y += (hi.y - lo.y) * f64::from(j) / 40.0;
                 let d = s.evaluate(&k, uv, 2, 2, EvaluateFlags::default()).unwrap();
-                let n = d[1][0].cross(d[0][1]);
-                let area = n.length();
-                if area < 1e-9 {
+                let Some([lower, upper]) = curvatures_seen(&d, d[0][0] - middle) else {
                     continue;
-                }
-                // the forms' mean and Gauss curvatures, and the principal ones from them
-                let [e, g, h] = [(1, 0, 1, 0), (1, 0, 0, 1), (0, 1, 0, 1)]
-                    .map(|(a, b, c, e)| d[a][b].dot(d[c][e]));
-                let [l, m, q] = [(2, 0), (1, 1), (0, 2)].map(|(a, b)| d[a][b].dot(n) / area);
-                let det = e * h - g * g;
-                let mean = (e * q - 2.0 * g * m + h * l) / (2.0 * det);
-                let gauss = (l * q - m * m) / det;
-                let apart = (mean * mean - gauss).max(0.0).sqrt();
-                let mean = mean.abs();
-                least = least.min(mean - apart);
-                most = most.max(mean + apart);
+                };
+                least = least.min(lower);
+                most = most.max(upper);
             }
         }
     }
     [least, most]
+}
+
+/// A round of a straight edge between planes is its net
+/// ([`ProceduralBlend::net_is_the_definition`]), however its parameters run, for both
+/// curvature-continuous rounds (the circular one is a cylinder there), at a square and at a slanted edge. With one control point or
+/// one weight off, or the whole net aside, it is not.
+#[test]
+fn a_straight_rounds_net_is_its_definition_only_while_it_is_that_sweep() {
+    use solidcore::nurbs::b_spline_curve::ControlPointForm::EuclideanRational;
+    use solidcore::nurbs::b_spline_surface::SurfParamType::{U, V};
+    all_fixes();
+    let block = |points: &[[f64; 2]], high: f64| {
+        let n = points.len();
+        let lines: Vec<Curve> = (0..n)
+            .map(|i| Curve::Line {
+                start: [points[i][0], points[i][1], 0.0],
+                end: [points[(i + 1) % n][0], points[(i + 1) % n][1], 0.0],
+            })
+            .collect();
+        extrude(
+            &lines,
+            [0.0, 0.0, 1.0],
+            high,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap()
+    };
+    let square = [[0.0, 0.0], [40.0, 0.0], [40.0, 30.0], [0.0, 30.0]];
+    let slanted = [[100.0, 70.0], [140.0, 70.0], [160.0, 100.0], [120.0, 100.0]];
+    for kind in [Blend::Curvature, Blend::LeadIn(1.91), Blend::LeadIn(1.182)] {
+        for (at, base) in [([20.0, 0.0, 20.0], square), ([150.0, 85.0, 20.0], slanted)] {
+            let b = block(&base, 20.0);
+            let edge = edge_at(&b, at);
+            blend(&b, kind, &[edge], &[3.0], &[], Corners::Filled).unwrap();
+            let (k, brep) = kernel_copy(&b);
+            let rounds: Vec<&ProceduralBlend> = brep
+                .face_list()
+                .iter()
+                .filter_map(|&f| {
+                    match solidcore::topology::face::p2::surface(&brep, f)
+                        .unwrap()?
+                        .kind()
+                    {
+                        SurfaceKind::ProceduralBlend(pb) => Some(pb.as_ref()),
+                        _ => None,
+                    }
+                })
+                .collect();
+            let [round] = rounds[..] else {
+                panic!("{kind:?}: {} rounds", rounds.len())
+            };
+            let is = |pb: &ProceduralBlend| pb.net_is_the_definition(&k).unwrap();
+            assert!(is(round), "{kind:?} at {at:?}");
+            for param in [U, V] {
+                let mut turned = round.copy(&k);
+                turned.reverse(param).unwrap();
+                assert!(is(&turned), "{kind:?} at {at:?}: reversed");
+            }
+            let net = round.net();
+            let (rows, columns) = (net.number_control_points(U), net.number_control_points(V));
+            for (i, j) in [(0, 0), (rows / 2, columns / 2), (rows - 1, columns - 2)] {
+                let (p, w) = net.control_point(EuclideanRational, i, j).unwrap();
+                for (by, times) in [(1e-7, 1.0), (0.0, 1.0 + 1e-7)] {
+                    let mut edited = round.copy(&k);
+                    let p = p + Vec3::new(by, by, by);
+                    edited
+                        .net_mut()
+                        .set_control_point(EuclideanRational, i, j, p, w * times)
+                        .unwrap();
+                    assert!(
+                        !is(&edited),
+                        "{kind:?} at {at:?}: [{i}][{j}] off by {by} {times}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// A corner between rounds with a lead-in goes back 1.95 times the ball's radius (37.245 for a
@@ -51061,7 +51181,7 @@ fn a_lead_in_corner_goes_back_further_where_it_has_room() {
     let asked = lead_in_corner([45.0; 3], Some(1.95 * 19.1));
     let (got, want) = (volume(&chosen), volume(&asked));
     assert!((got - want).abs() < 1e-9 * want, "{got} for {want}");
-    let [least, most] = curvatures(&chosen);
+    let [least, most] = curvatures(&chosen, Vec3::new(22.5, 22.5, 22.5));
     assert!(
         least > -0.03 / 10.0 && most < 1.0 / 8.3,
         "{least} to {most}"

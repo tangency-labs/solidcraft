@@ -267,8 +267,10 @@ pub fn dim_frame(sk: &Sketch, k: &ConstraintKind) -> Option<DimFrame> {
                     let (center, radius) = sk.lead_in_round(c)?;
                     let points = sk.curves.get(c)?.kind.lead_in()?;
                     let [from, to] = points.ends();
-                    let arc = cad_geom::lead_in::round_arc(sk.point(points.corner)?, center, sk.point(from)?, sk.point(to)?);
-                    return Some(DimFrame::Radial { center, radius, diameter: false, arc: Some(arc) });
+                    let (start, sweep) = cad_geom::lead_in::round_arc(sk.point(points.corner)?, center, sk.point(from)?, sk.point(to)?);
+                    // Anticlockwise, as an arc's.
+                    let arc = if sweep < 0.0 { (start + sweep, -sweep) } else { (start, sweep) };
+                    return Some(DimFrame::Radial { center, radius, diameter: matches!(k, Diameter { .. }), arc: Some(arc) });
                 }
                 _ => (sk.radius(c)?, None),
             };
