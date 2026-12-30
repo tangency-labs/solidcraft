@@ -12,20 +12,22 @@ Worse, as https://github.com/tangency-labs/solidcraft/issues/42580#issuecomment-
   or it isn't closed;
 - refused: a message, a crash or a time-out where the old build makes it right, or makes a shape that
   only fails another check;
+- sharp edge along a round: a blend that should meet its faces smoothly has an edge with a measured angle there,
+  which the old build has not, and nothing says so;
 - fell back: the new build handed work back to the old kernel, so neither its shape nor its time is its own;
 - slower: more than twice the time and at least 0.25 s more, the fastest of three runs on each.
 A different number of faces, edges or points, or another kind of surface, is not a fault. Neither is
 another wording of a refusal the case expects, if the same step refuses on both builds. Counted apart, to
-be looked at one by one: a part that builds but fails another check (a round that doesn't meet its faces
-smoothly, a reading, an exported file), one the kernel's own check could not decide, one that builds where
+be looked at one by one: a part that builds but fails another check (a round that can't be shown to meet
+its faces smoothly, a reading, an exported file), one the kernel's own check could not decide, one that builds where
 a refusal is expected, one refused at another step or as not supported where a refusal is expected, and one
 that passes on both builds with a volume, area, number of bodies or centre of mass that differs by more than
 a millionth. That last list is also where a feature in the wrong place shows, if the case gives no place.
 Some older cases expect a refusal, or a smaller radius, where a round or chamfer on outside edges runs
 over its neighbours. That builds now, so these are graded by the volume worked out for the whole round
 (OVERFLOW). Two more ask to reduce the radius until it fits: there the smaller round and the whole one are both
-accepted (ALSO_RIGHT). Where only the new build makes the whole round, that is changed behaviour, not a gain. A round in an inside corner that runs past its faces is still to be refused. Where two rules are as
-good, such as a chamfer's distance measured straight or along a curved face, both volumes are accepted
+accepted (ALSO_RIGHT). Where only the new build makes the whole round, that is changed behaviour, not a gain. A
+round in an inside corner that runs past its faces is still to be refused. Where two rules are as good, such as a chamfer's distance measured straight or along a curved face, both volumes are accepted
 (ALSO_RIGHT). Where we have chosen one of the two, the other is listed apart, as differing from the rule
 we chose (CHOSEN). Three cases mean a setting that they don't name, and get it by name on both builds (STATED);
 they also run as they are, and the report shows where that gives another result. Slower is counted beside whatever
@@ -112,6 +114,21 @@ RIGHT, WRONG, REFUSED, CRASHED, LATE, NOT_RUN = "right", "wrong", "refused", "cr
 OPENS_DIFFERENTLY = "saved design comes out differently"
 CHANGED = "changed behaviour"
 NOT_CHOSEN = "differs from the rule we chose"
+SHARP = "sharp edge along a round"
+# The smoothness reading gives no angle where a round runs out to a point, at the very end of its seam. These parts' seams were
+# measured along their whole length on the exported STEP files of the new build, with another reader (12/2026).
+SMOOTH_INSIDE = {
+    "1207-fillet-bar-top-edge-and-boss-arc-together", "1207-fillet-bar-top-edge-and-boss-arc-together-curvature-corners", "1207-fillet-bar-top-edge-and-boss-arc-together-reduce-fit",
+    "1207-fillet-bar-top-edge-and-boss-arc-together-taper-fit", "cov-fillet-turn-swept-boss-base-r1", "cov-junction-tee-equal-round", "cov-junction-y-junction-120-round",
+    "report-drafted-peg-front-and-concave-rounds-together-r2", "report-peg-concave-round-r3-then-front-round-r1-5", "report-peg-concave-round-then-front-round-r2",
+    "report-peg-front-and-concave-rounds-together-r2", "report-peg-front-round-r1-5-then-concave-round-r3", "report-peg-front-round-then-concave-round-r2",
+    "report-peg-step-front-and-concave-rounds-together-r2",
+}
+# Parts whose reading names a real sharp edge that is no fault.
+SHARP_ELSEWHERE = {
+    "4174-fillet-cylinder-base-arc-ending-at-block-edge": "the sharp edges it reads are the block's own and those of its front face, where the round ends: the other build has the same ones, and the same volume, area and centre",
+    "1207-fillet-bar-top-edge-after-boss-arc-round-partial-chain": "the round of the picked edge alone stops with a flat end, whose edge is sharp; the command warns that the edge it runs on into stays sharp. The case allows a refusal, which the other build gives",
+}
 OTHER, UNDECIDED, BUILT, DIFFERS = "another check fails", "not decided", "built, not refused", "measures differ"
 REWORDED, FELL_BACK, LOST, CRASHES = "refused for another reason", "fell back", "refused, another check failed before", "crashes, not right before"
 COMMON = {"solid." + c for c in ("box cylinder sphere cone torus extrude revolve hole fillet chamfer shell draft split_body press_pull combine "
@@ -256,9 +273,30 @@ def graded(r, name):
     m = r.get("measured") or {}
     said = r.get("refused_with") or (r.get("error") or "" if v == REFUSED else "")
     step = re.match(r"step (\d+) ", said)
-    return {"verdict": v, "why": why, "seconds": r.get("seconds"), **{k: m.get(k) for k in ("volume_mm3", "area_mm2", "body_count")}, "centre": centre, "other_rule": along, "reduces": name in REDUCES, "not_chosen": name in CHOSEN and (along or v == BUILT),
+    return {"verdict": v, "why": why, "sharp": sharp_edge({"raw": r}) is not None and name not in SHARP_ELSEWHERE, "seconds": r.get("seconds"), **{k: m.get(k) for k in ("volume_mm3", "area_mm2", "body_count")}, "centre": centre, "other_rule": along, "reduces": name in REDUCES, "not_chosen": name in CHOSEN and (along or v == BUILT),
             "refuses": bool(r.get("refused_with")), "step": int(step[1]) if step else None, "unsupported": "not supported yet" in said or "unported" in said,
             "mesh": r.get("mesh"), "kernel": r.get("kernel"), "fallbacks": r.get("fallbacks") or {}, "raw": r}
+
+
+def sharp_edge(side):
+    """The angle in degrees that the smoothness check read at an edge of a round, or None: it failed otherwise or gave no angle."""
+    for c in (side.get("raw") or {}).get("checks") or []:
+        if c.get("check") == "continuity_order" and not c.get("ok") and isinstance(c.get("got"), dict):
+            worst = (c["got"].get("worst_edge") or {}).get("next_order_metric") or {}
+            if worst.get("metric") == "normal_angle_deg" and worst.get("value") is not None:
+                return worst["value"]
+    return None
+
+
+def smoothness(row):
+    """What is known about a part whose smoothness check fails, in words, or an empty text."""
+    name = row["case"].rsplit("/", 1)[-1]
+    if not any(c.get("check") == "continuity_order" and not c.get("ok") for c in (row["new"].get("raw") or {}).get("checks") or []):
+        return ""
+    angle = sharp_edge(row["new"])
+    if angle is not None:
+        return SHARP_ELSEWHERE.get(name) or f"an edge of the round is {angle:.3g} degrees sharp"
+    return "smooth along the seam, not readable at its end" if name in SMOOTH_INSIDE else "smoothness not readable at the seam's end, and not measured along it"
 
 
 def short(v):
@@ -467,6 +505,8 @@ def finding_by_shape(old, new):
         same = old.get("refuses") and old.get("step") is not None and old.get("step") == new.get("step")
         return "as good" if same and (old.get("unsupported") or not new.get("unsupported")) else REWORDED
     if now in (OTHER, UNDECIDED, BUILT):
+        if now == OTHER and new.get("sharp") and not old.get("sharp"):
+            return SHARP
         if was != now:
             return now
         new["moved"] = moved(old, new)
@@ -531,7 +571,7 @@ def one_as_given(case, clis, timeout):
             "worked_out_mm3": want.get("worked_out_mm3", want.get("volume_mm3")), "path": str(case)}
 
 
-WORSE = ("wrong shape", OPENS_DIFFERENTLY, "refused", LOST, CRASHES, FELL_BACK, "slower")
+WORSE = ("wrong shape", SHARP, OPENS_DIFFERENTLY, "refused", LOST, CRASHES, FELL_BACK, "slower")
 
 
 def regrade(row):
@@ -549,10 +589,13 @@ def report(rows, names):
     n, worse = collections.Counter(r["finding"] for r in rows), [r for r in rows if r["finding"] in WORSE or is_slower(r)]
     ran = len(rows) - n["not run"]
     out = [f"# {new} beside {old}: {ran:,} parts", ""]
-    out.append(f"**{len(worse):,} of {ran:,} are worse on {new}:** {n['wrong shape']} wrong without a message, {n[OPENS_DIFFERENTLY]} saved designs that come out differently, {n['refused'] + n[LOST] + n[CRASHES]} refused, {n[FELL_BACK]} that fell back to the old kernel, {sum(map(is_slower, rows))} slower. A part can be in more than one of these.")
-    apart = [f"{n[k]} {what}" for k, what in ((OTHER, "where a check fails that isn't about the shape"), (UNDECIDED, "that the kernel's own check can't decide"), (DIFFERS, "whose measures differ"), (NOT_CHOSEN, "that differ from the rule we chose")) if n[k]]
+    out.append(f"**{len(worse):,} of {ran:,} are worse on {new}:** {n['wrong shape']} wrong without a message, {n[SHARP]} with a sharp edge along a round, {n[OPENS_DIFFERENTLY]} saved designs that come out differently, {n['refused'] + n[LOST] + n[CRASHES]} refused, {n[FELL_BACK]} that fell back to the old kernel, {sum(map(is_slower, rows))} slower. A part can be in more than one of these.")
+    apart = [f"{n[k]} {what}" for k, what in ((OTHER, "where another check fails (smoothness, a reading, the proved mesh)"), (UNDECIDED, "that the kernel's own check can't decide"), (DIFFERS, "whose measures differ"), (NOT_CHOSEN, "that differ from the rule we chose")) if n[k]]
     if apart:
         out.append(f"Not counted as worse for that, and listed by name below: {', '.join(apart)}.")
+    unmeshed = [r["case"] for r in rows if (r["new"].get("mesh") or {}).get("unmeshed") and not (r["old"].get("mesh") or {}).get("unmeshed")]
+    if unmeshed:
+        out.append(f"No proved mesh on {new} only: {', '.join(f'`{c}`' for c in unmeshed)}. With \"Certify geometry\" on, their GLB and STL export is refused there.")
     beside = [r for r in worse if is_slower(r) and r["finding"] != "slower"]
     out += ["", "| What | Parts | Common ones |", "|---|---|---|"]
     words = {"as good": "right on both, and not slower", "better": f"right only on {new}", "wrong shape": f"wrong on {new} without a message, not on {old}",
@@ -562,7 +605,7 @@ def report(rows, names):
              LOST: f"refused on {new}, built on {old} but for another check", CRASHES: f"crashes on {new}, not right on {old} either",
              FELL_BACK: f"{new} handed work back to the old kernel", REWORDED: f"a refusal was expected, but {new} refuses at another step or doesn't support it",
              NOT_CHOSEN: f"{new} doesn't follow the rule we chose",
-             OTHER: f"built on {new}, but a check fails that isn't about the shape: smoothness, a reading, the proved mesh", UNDECIDED: f"no measure is off, but {new}'s own check can't decide",
+             OTHER: f"built on {new}, but another check fails (smoothness, a reading, the proved mesh)", SHARP: f"built on {new} without a message, with a sharp edge along a round", UNDECIDED: f"no measure is off, but {new}'s own check can't decide",
              BUILT: f"{new} builds it, a refusal was expected", DIFFERS: "passes the same checks on both, but volume, area, bodies or centre differ", "wrong on both": "not the expected shape on either: check the expected value first", "refused on both": "refused on both",
              "refused, wrong before": f"refused on {new}, wrong on {old}", "not run": "the case itself could not be read"}
     usual = collections.Counter(r["finding"] for r in rows if r["common"])
@@ -600,10 +643,12 @@ def report(rows, names):
             setting = ", ".join(f"{k}: {v}" for k, v in r["left_out"]["setting"].items())
             line = f"- `{r['case']}` (without `{setting}`): volume " + ", ".join(f"{v:.9g} on {n}" if v is not None else f"none on {n}" for v, n in zip(r["left_out"]["volumes"], names))
             right, what = LEFT_OUT[r["case"].rsplit("/", 1)[-1]]
-            if right:
-                line += f"; worked out by hand {right:.9g}"
-            out.append(f"{line}. {old} {what}." if differ(r["left_out"]["volumes"]) else line)
-    for k, title in (("wrong shape", "Wrong without a message"), (OPENS_DIFFERENTLY, "Saved designs that come out differently"), ("refused", f"Refused, right on {old}"), (LOST, f"Refused, built on {old} but for another check"), (CRASHES, f"Crashes, not right on {old} either"), (FELL_BACK, "Fell back to the old kernel"),
+            line += f"; worked out by hand {right:.9g}" if right else "; not worked out by hand"
+            volumes = r["left_out"]["volumes"]
+            # Blame the old build only where the new one is shown to be right, or where the old one says itself what it left out.
+            faulty = differ((volumes[0], right)) and not differ((volumes[1], right)) if right else differ(volumes)
+            out.append(f"{line}. {old} {what}." if faulty else line)
+    for k, title in (("wrong shape", "Wrong without a message"), (SHARP, "A sharp edge along a round"), (OPENS_DIFFERENTLY, "Saved designs that come out differently"), ("refused", f"Refused, right on {old}"), (LOST, f"Refused, built on {old} but for another check"), (CRASHES, f"Crashes, not right on {old} either"), (FELL_BACK, "Fell back to the old kernel"),
                      ("slower", "Slower"), (NOT_CHOSEN, "Differs from the rule we chose"), (CHANGED, "Changed behaviour"), (OTHER, "Built, but another check fails"), (REWORDED, "Refused as expected, but at another step or as not supported"), (UNDECIDED, "The kernel's check can't decide"), (BUILT, "Built where a refusal was expected"), (DIFFERS, "Measures differ, same checks passed on both"), ("wrong on both", "Not as expected on both")):
         some = [r for r in rows if r["finding"] == k]
         if some:
@@ -619,7 +664,7 @@ def report(rows, names):
             elif k == DIFFERS:
                 what = f"{b['moved']}, expected volume {short(r['worked_out_mm3'])}"
             else:
-                what = b["why"].replace("\n", " ")[:260]
+                what = smoothness(r) or b["why"].replace("\n", " ")[:260]
             out.append(f"- `{r['case']}`{' (common)' if r['common'] else ''}: {what}")
         if len(some) > 200:
             out.append(f"- and {len(some) - 200} more, in results.jsonl")

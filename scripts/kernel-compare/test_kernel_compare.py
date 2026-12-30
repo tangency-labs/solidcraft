@@ -266,8 +266,33 @@ class Grading(unittest.TestCase):
         row = {"case": "fillets/3435-fillet-larger-than-top-ring", "group": "fillets", "common": True, "mesh_opened": False, "old": side, "new": dict(side), "finding": "as good", "worked_out_mm3": 7120.78894, "path": "c",
                "left_out": {"setting": {"overflow": "roll_past"}, "volumes": [7120.78894, 7187.4337]}}
         self.assertIn("worked out by hand 7187.4337. a rolls past the far edge without saying so", compare.report([row], ("a", "b"))[0])
-        row["left_out"]["volumes"] = [7187.4337, 7187.4337]
-        self.assertNotIn("without saying so", compare.report([row], ("a", "b"))[0])
+        for volumes in ([7187.4337, 7187.4337], [7187.4337, 7120.78894], [7120.78894, 7000.0]):
+            row["left_out"]["volumes"] = volumes
+            self.assertNotIn("without saying so", compare.report([row], ("a", "b"))[0])
+        row["case"], row["left_out"]["volumes"] = "07-fillets/012-variable-into-rounded-corner", [47755.1259, 47678.8345]
+        self.assertIn("not worked out by hand. a can't follow", compare.report([row], ("a", "b"))[0])
+
+    def test_a_sharp_edge_along_a_round_is_worse_and_an_unreadable_end_is_not(self):
+        def answer(value, name="556-fillet-edge-ending-on-curved-boss"):
+            got = {"order": "g0", "worst_edge": {"next_order_metric": {"metric": "normal_angle_deg", "value": value, "edge_fraction": 0.0}}}
+            return compare.graded({"status": "fail", "checks": [{"check": "continuity_order", "got": got, "want": ">= g1", "ok": False}], "measured": {"volume_mm3": 1.0}, "seconds": 0.1}, name)
+
+        fine = compare.graded({"status": "pass", "checks": [], "measured": {"volume_mm3": 1.0}, "seconds": 0.1}, "any")
+        self.assertEqual(compare.finding(fine, answer(90.0)), compare.SHARP)
+        self.assertIn(compare.SHARP, compare.WORSE)
+        self.assertEqual(compare.finding(answer(90.0), answer(90.0)), "as good")
+        self.assertEqual(compare.finding(fine, answer(None)), compare.OTHER)
+        for name in compare.SHARP_ELSEWHERE:
+            self.assertEqual(compare.finding(fine, answer(90.0, name)), compare.OTHER)
+        row = {"case": "g/part", "new": answer(None)}
+        self.assertIn("not measured along it", compare.smoothness(row))
+        self.assertEqual(compare.smoothness({**row, "case": "fillets/cov-junction-tee-equal-round"}), "smooth along the seam, not readable at its end")
+        self.assertEqual(compare.smoothness({"case": "g/part", "new": fine}), "")
+
+    def test_parts_without_a_proved_mesh_are_named_at_the_top(self):
+        side = {"verdict": compare.RIGHT, "seconds": 0.1, "volume_mm3": 1.0, "why": ""}
+        row = {"case": "g/tube", "group": "g", "common": True, "mesh_opened": True, "old": {**side, "mesh": {}}, "new": {**side, "mesh": {"unmeshed": True}}, "finding": compare.OTHER, "worked_out_mm3": 1.0, "path": "c"}
+        self.assertIn("No proved mesh on b only: `g/tube`. With \"Certify geometry\" on, their GLB and STL export is refused there.", compare.report([row], ("a", "b"))[0])
 
     def test_a_whole_round_where_the_case_reduces_is_changed_behaviour(self):
         name, whole = "4782-fillet-two-end-verticals-past-a-full-round-reduce-fit", 24000 - compare._R10
