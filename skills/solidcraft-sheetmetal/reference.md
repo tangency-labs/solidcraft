@@ -310,7 +310,10 @@ this: a deduction at each angle is another K (BA = 2·(R + T)·tan(θ/2) − BD)
   neither keeps the earlier one's).
 - Two bends of one split edge never close toward each other at a junction.
 - `start_setback`/`end_setback` keep a flange off a corner: it stops that far short of the corner,
-  and the flange already there keeps its end.
+  and the flange already there keeps its end. Not at a corner between two edges of the same
+  feature, which closes as without them: give each edge a feature of its own there,
+  and check that the two flanges' bend reliefs don't cross: crossing, they part the corner from
+  the base (a longer set-back keeps them clear).
 - A bend that ends beside more of the base gets the rule's bend relief there; a bend narrower than
   the relief width gets none, with a warning.
 - A flange on a hole's edge (an internal flange, or tongue) is laid out in the hole, narrower than
