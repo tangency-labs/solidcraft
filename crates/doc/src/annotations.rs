@@ -841,7 +841,8 @@ impl Document {
         };
         match &controls {
             ModelControls::Group { id, of: GroupOf::Axis, at } if !axis_takes(characteristic) => match member(annotations, *id).as_deref() {
-                Some([face]) => ModelControls::Face { face: face.clone(), at: *at },
+                // A wall cut into several faces since it was picked is one name for all of them: the group holds it whole.
+                Some([face]) if self.finds_one(model, Reference::Face(face)) => ModelControls::Face { face: face.clone(), at: *at },
                 Some(_) => ModelControls::Group { id: *id, of: GroupOf::Surface, at: *at },
                 None => controls,
             },
@@ -857,7 +858,11 @@ impl Document {
                     _ => None,
                 };
                 let Some(at) = at else { return controls };
-                annotations.axis_of((component, id), faces, at)
+                let known = annotations.group_of(component, &faces).or_else(|| self.group_on_wall(model, annotations, component, &faces));
+                match known.map(|g| g.id) {
+                    Some(id) => ModelControls::Group { id, of: GroupOf::Axis, at },
+                    None => annotations.axis_of((component, id), faces, at),
+                }
             }
             _ => controls,
         }

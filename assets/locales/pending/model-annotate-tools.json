@@ -5,7 +5,7 @@
     "help.annotation.frame.add": "Puts a feature control frame on a face or an edge of the model, on an annotation plane. It says how far that feature may stray from its true form or place.",
     "ui.model_gdt.feature": "Feature",
     "ui.model_gdt.feature_datum_tip": "The face, edge or size dimension the datum feature is.",
-    "ui.model_gdt.feature_frame_tip": "The face, edge or size dimension the frame controls. Position and concentricity control the axis of a whole round hole or boss, picked by its wall or rim. Symmetry needs a size dimension.",
+    "ui.model_gdt.feature_frame_tip": "The face, edge or size dimension the frame controls. On a picked wall or rim, position and concentricity control the axis of the whole round hole or boss. Position also takes a size dimension between flat faces, and symmetry needs one.",
     "ui.model_gdt.letter_taken": "Already on the model",
     "ui.model_gdt.new_plane": "{name} (new plane)",
     "ui.model_gdt.no_datums": "No datum features on the model yet: add one with Datum Feature.",

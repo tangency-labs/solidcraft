@@ -12,7 +12,7 @@
     "ui.model_gdt.edit": "Editar",
     "ui.model_gdt.feature": "Elemento",
     "ui.model_gdt.feature_datum_tip": "La cara, la arista o la cota de tamaño que es la referencia.",
-    "ui.model_gdt.feature_frame_tip": "La cara, la arista o la cota de tamaño que controla el marco. La posición y la concentricidad controlan el eje de un agujero o saliente redondo completo, elegido por su pared o su borde. La simetría necesita una cota de tamaño.",
+    "ui.model_gdt.feature_frame_tip": "La cara, la arista o la cota de tamaño que controla el marco. Sobre una pared o un borde elegidos, la posición y la concentricidad controlan el eje del agujero o saliente redondo completo. La posición admite también una cota de tamaño entre caras planas, y la simetría necesita una.",
     "ui.model_gdt.letter_taken": "Ya está en el modelo",
     "ui.model_gdt.measure": "Medir",
     "ui.model_gdt.measure_tip": "Una o dos aristas o vértices que mide la cota.",

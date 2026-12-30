@@ -5953,6 +5953,100 @@ fn a_model_position_takes_a_boss_a_blind_hole_and_a_wall_of_several_faces() {
     run(&mut s, "solid.split_face", json!({"faces": [[13, 10, 3.5]], "plane": {"origin": [10, 10, 0], "normal": [0, 1, 0]}}));
     let listed = run(&mut s, "annotation.list", json!({"kind": "frame"}));
     assert!(listed["items"].as_array().unwrap().iter().all(|i| i["status"] == "ok"), "{listed}");
+    // A new tolerance on either face shares the hole the first one saved, though the wall has other names now.
+    let hole = s.doc.annotations.groups[0].id;
+    let first = s.doc.annotations.planes[0].frames.iter().find(|f| f.controls.group() == Some(hole)).unwrap().id;
+    for half in [[10, 13], [10, 7]] {
+        let more = run(&mut s, "annotation.frame.add", on_model(plane, &json!({"face": [half[0], half[1], 3.5]}), "position", true));
+        assert_eq!((group_of(&more).0, group_of(&more).1.as_str(), more["status"].as_str()), (hole, "axis", Some("ok")), "{more}");
+    }
+    assert_eq!(s.doc.annotations.groups.len(), 3);
+    // Its one saved name finds both faces, so on the surface it stays the group, and comes back to the axis.
+    run(&mut s, "annotation.frame.edit", json!({"frame": first, "set": set}));
+    let shown = run(&mut s, "annotation.frame.inspect", json!({"frame": first}));
+    assert_eq!((shown["status"].as_str(), group_of(&shown).0, group_of(&shown).1.as_str()), (Some("ok"), hole, "surface"), "{shown}");
+    let back = json!({"characteristic": "position", "diameter": true, "datums": [{"letters": "A"}]});
+    run(&mut s, "annotation.frame.edit", json!({"frame": first, "set": back}));
+    let back = run(&mut s, "annotation.frame.inspect", json!({"frame": first}));
+    assert_eq!((back["status"].as_str(), group_of(&back).0, group_of(&back).1.as_str()), (Some("ok"), hole, "axis"), "{back}");
+}
+
+/// A hole's axis is the hole: a datum on its rim, on one face of a wall cut in two or on its diameter is
+/// the same feature. A position naming one is its own datum; with none named, `annotation.choices` offers none
+/// of them and finds nothing wrong.
+#[test]
+fn a_datum_on_a_holes_rim_wall_or_diameter_is_the_hole_a_position_controls() {
+    for (what, cut) in [("rim", false), ("wall", false), ("diameter", false), ("front part", true), ("back part", true)] {
+        let mut s = model_fixture();
+        let plane = front_plane(&mut s);
+        if cut {
+            run(&mut s, "solid.split_face", json!({"faces": [[46, 10, 15]], "plane": {"origin": [40, 20, 15], "normal": [0, 1, 0]}}));
+        }
+        let on = match what {
+            "rim" => json!({"edge": {"edge": [46, 0, 15]}}),
+            "wall" => json!({"face": [46, 20, 15]}),
+            "front part" => json!({"face": [46, 10, 15]}),
+            "back part" => json!({"face": [46, 30, 15]}),
+            _ => {
+                run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": [{"edge": [46, 0, 15], "body": "Box"}], "text_at": [60, 40]}));
+                let sketch = &s.doc.annotations.planes[0].sketch;
+                json!({"dimension": sketch.constraints.iter().find(|c| c.kind.is_dimension()).unwrap().id})
+            }
+        };
+        run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": on, "at": [0, -10]}));
+        let picks = if cut {
+            vec![json!({"face": [46, 10, 15]}), json!({"face": [46, 30, 15]})]
+        } else {
+            vec![json!({"face": [46, 20, 15]}), json!({"edge": {"edge": [46, 0, 15]}}), json!({"edge": {"edge": [40, 40, 21]}})]
+        };
+        for pick in picks {
+            for (datums, rule) in [(json!([]), Value::Null), (json!([{"letters": "A"}]), json!("self_datum"))] {
+                let ask = json!({"plane": plane, "controls": pick, "characteristic": "position", "datums": datums});
+                let choices = read_only(&mut s, "annotation.choices", ask);
+                let row = choices["characteristics"].as_array().unwrap().iter().find(|c| c["name"] == "position").unwrap();
+                assert_eq!((&row["rule"], row.get("why_not").is_some()), (&rule, !rule.is_null()), "{what} {pick} {datums}: {row}");
+            }
+            let frame = run(&mut s, "annotation.frame.add", on_model(plane, &pick, "position", true))["id"].clone();
+            let checked = run(&mut s, "annotation.check", json!({}));
+            let own = |f: &&Value| f["kind"] == "self_datum" && f["object"]["id"] == frame;
+            assert_eq!(checked["findings"].as_array().unwrap().iter().filter(own).count(), 1, "{what} {pick}: {checked}");
+        }
+    }
+}
+
+/// A datum on a hole one of whose saved faces is gone, as a file can hold it, is lost: the angle to it
+/// isn't judged by the face that is left.
+#[test]
+fn a_datum_on_a_hole_with_a_lost_face_judges_no_tolerance() {
+    let mut s = model_fixture();
+    let plane = front_plane(&mut s);
+    datum_on(&mut s, plane, [46.0, 20.0, 15.0]);
+    datum_on(&mut s, plane, [60.0, 20.0, 0.0]);
+    let position = json!({"plane": plane, "controls": {"face": [46, 20, 15]}, "at": [60, 30], "characteristic": "position", "tolerance_mm": 0.1, "diameter": true, "datums": [{"letters": "B"}]});
+    run(&mut s, "annotation.frame.add", position);
+    // The top runs along the hole, so it can't be square to its axis.
+    let top = tolerance_on(&mut s, plane, json!({"face": [10, 20, 30]}), "perpendicularity", 0.1, &["A"]);
+    let mut design = serde_json::to_value(&*s.doc).unwrap();
+    let on_axis = design["annotations"]["planes"][0]["frames"][0]["controls"].clone();
+    design["annotations"]["planes"][0]["datums"][0]["controls"] = on_axis;
+    let check = |design: &Value| {
+        let mut s = Session::new(serde_json::from_value(design.clone()).unwrap());
+        s.refresh();
+        let checked = run(&mut s, "annotation.check", json!({}));
+        let of = |list: &str, word: &str| {
+            let on_top = |f: &&Value| f["object"]["id"] == top;
+            checked[list].as_array().into_iter().flatten().filter(on_top).map(|f| f[word].as_str().unwrap().to_owned()).collect::<Vec<_>>()
+        };
+        (of("findings", "kind"), of("unchecked", "rule"))
+    };
+    assert_eq!(check(&design), (vec!["angle_mismatch".to_owned()], Vec::new()));
+    let faces = design["annotations"]["groups"][0]["members"][0]["faces"].as_array_mut().unwrap();
+    let mut gone = faces[0].clone();
+    gone["name"] = json!("gone");
+    faces.push(gone);
+    let (found, unchecked) = check(&design);
+    assert!(found.is_empty(), "{found:?}");
+    assert!(unchecked.contains(&"angle_mismatch".to_owned()), "{unchecked:?}");
 }
 
 /// Changing the type changes what is controlled, there and back; a new pick is read for the type; any

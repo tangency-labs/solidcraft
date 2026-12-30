@@ -17,8 +17,8 @@ use cad_geom::affine::{PARALLEL_ANGLE, directions_parallel, distance_along, line
 use cad_geom::axis_geom::direction_in_plane;
 use cad_geom::loop_lines::{foot, parallel};
 use cad_geom::vector::direction_between;
-use solidcraft_doc::annotations::{AnnotationPlane, Annotations, GroupOf, ModelControls};
-use solidcraft_doc::drawing::dimension::{EdgePick, EdgePoints, ModelEdge, ModelFace, Reference, ReferencePart, ReferenceShape};
+use solidcraft_doc::annotations::{AnnotationPlane, Annotations, GroupOf, ModelControls, ModelGroup};
+use solidcraft_doc::drawing::dimension::{EdgePick, EdgePoints, ModelEdge, ModelFace, Reference, ReferencePart, ReferenceShape, Status};
 use solidcraft_doc::{Document, Mat};
 use solidcraft_geom::gdt::{Characteristic, Standard, ZoneShape};
 use solidcraft_geom::{PlaneGeom, Vec2Geom};
@@ -69,6 +69,9 @@ enum Answer {
 pub(crate) struct Element {
     pub shape: Shape,
     place: Option<Place>,
+    /// The face that stands for the whole round hole or boss it is the axis, the diameter, a wall or a
+    /// rim of, the same for each of them ([`solidcraft_doc::Document::round_wall_part`]).
+    round: Option<ReferencePart>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -87,8 +90,8 @@ pub(crate) enum Shape {
 #[derive(Clone, Debug, PartialEq)]
 enum Place {
     Model(ReferencePart),
-    /// The axis of the hole or boss this is a wall of.
-    Axis(ReferencePart),
+    /// The axis of the hole or boss [`Element::round`] is a wall of.
+    Axis,
     Dimension {
         plane: u64,
         constraint: String,
@@ -185,16 +188,17 @@ pub(super) fn fix(kind: CheckKind) -> String {
 }
 
 impl Element {
-    const UNKNOWN: Element = Element { shape: Shape::Unknown, place: None };
+    const UNKNOWN: Element = Element { shape: Shape::Unknown, place: None, round: None };
 
     /// The same face, edge or dimension as `other`, another dimension of the same wall, round edge
-    /// or pair of flat faces, on this plane or another, or the axis of that wall.
+    /// or pair of flat faces, on this plane or another. A hole's or boss's axis is the same as each of
+    /// its walls, rims and diameters.
     fn is(&self, other: &Element) -> bool {
+        let one_hole = || self.round.is_some() && self.round == other.round;
         match (&self.place, &other.place) {
             (Some(Place::Dimension { measured: a, .. }), Some(Place::Dimension { measured: b, .. })) if !a.is_empty() && a == b => true,
-            (Some(Place::Axis(wall)), Some(Place::Dimension { measured, .. }))
-            | (Some(Place::Dimension { measured, .. }), Some(Place::Axis(wall))) => measured.as_slice() == std::slice::from_ref(wall),
-            (Some(Place::Axis(wall)), Some(Place::Model(part))) | (Some(Place::Model(part)), Some(Place::Axis(wall))) => wall == part,
+            (Some(Place::Dimension { .. }), Some(Place::Dimension { .. })) if one_hole() => true,
+            (Some(Place::Axis), Some(_)) | (Some(_), Some(Place::Axis)) => one_hole(),
             (Some(a), Some(b)) => a == b,
             _ => false,
         }
@@ -418,20 +422,25 @@ fn listed(items: &[String]) -> String {
 pub(crate) fn element(s: &Session, annotations: &Annotations, plane: &AnnotationPlane, now: &PlaneNow, controls: &ModelControls) -> Element {
     let found = |reference| {
         let (part, shape) = s.doc.reference_shape(&s.model, reference)?;
-        Some(Element { shape: Shape::Model(shape), place: Some(Place::Model(part)) })
+        // Only these can be a wall or a rim.
+        let may_be_round = matches!(shape, ReferenceShape::CylinderFace(_) | ReferenceShape::RoundEdge(_));
+        let round = may_be_round.then(|| s.doc.round_wall_part(&s.model, &part)).flatten();
+        Some(Element { shape: Shape::Model(shape), place: Some(Place::Model(part)), round })
     };
     match controls {
         ModelControls::Face { face, .. } => found(Reference::Face(face)).unwrap_or(Element::UNKNOWN),
         ModelControls::Edge { edge, .. } => found(Reference::Edge(edge)).unwrap_or(Element::UNKNOWN),
         // Several holes or faces have no one shape: only a group's single member is read, by its first
-        // face, as every face of a wall is the same cylinder.
+        // face, as every face of a wall is the same cylinder. With a face of it lost it has none.
         ModelControls::Group { id, of, .. } => {
-            let member = annotations.group(*id).and_then(|g| if let [only] = g.members.as_slice() { only.faces.first() } else { None });
+            let whole = |g: &&ModelGroup| s.doc.group_members(&s.model, g, *of).iter().all(|status| matches!(status, Status::Ok));
+            let group = annotations.group(*id).filter(whole);
+            let member = group.and_then(|g| if let [only] = g.members.as_slice() { only.faces.first() } else { None });
             let on = member.and_then(|face| match of {
                 GroupOf::Axis => axis_element(s, Reference::Face(face)),
                 GroupOf::Surface => found(Reference::Face(face)).or_else(|| {
                     let (part, shape) = s.doc.round_wall_shape(&s.model, Reference::Face(face))?;
-                    Some(Element { shape: Shape::Model(shape), place: Some(Place::Model(part)) })
+                    Some(Element { shape: Shape::Model(shape), place: Some(Place::Model(part.clone())), round: Some(part) })
                 }),
             });
             on.unwrap_or(Element::UNKNOWN)
@@ -439,8 +448,10 @@ pub(crate) fn element(s: &Session, annotations: &Annotations, plane: &Annotation
         ModelControls::Dimension { constraint } => {
             let shape = size(s, plane, now, constraint);
             let measured = shape.and_then(|_| measured(s, plane, now, constraint)).unwrap_or_default();
+            // One wall or round edge has a diameter; a width has a flat face at each end.
+            let round = if let [one] = measured.as_slice() { s.doc.round_wall_part(&s.model, one) } else { None };
             let place = Place::Dimension { plane: plane.id, constraint: constraint.clone(), measured };
-            Element { shape: shape.unwrap_or(Shape::Unknown), place: Some(place) }
+            Element { shape: shape.unwrap_or(Shape::Unknown), place: Some(place), round }
         }
     }
 }
@@ -449,7 +460,7 @@ pub(crate) fn element(s: &Session, annotations: &Annotations, plane: &Annotation
 pub(crate) fn axis_element(s: &Session, reference: Reference<'_>) -> Option<Element> {
     let (part, shape) = s.doc.round_wall_shape(&s.model, reference)?;
     let ReferenceShape::CylinderFace(axis) = shape else { return None };
-    Some(Element { shape: Shape::Diameter(Some(axis)), place: Some(Place::Axis(part)) })
+    Some(Element { shape: Shape::Diameter(Some(axis)), place: Some(Place::Axis), round: Some(part) })
 }
 
 /// Every datum feature of `component`. Letters two of them share name neither: the second and

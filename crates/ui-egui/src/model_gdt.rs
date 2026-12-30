@@ -105,9 +105,9 @@ pub struct Tool {
     pub(crate) moving: bool,
     /// The point clicked for Feature's pick, with that pick: a face's leader ends there.
     pub(crate) clicked: Option<(Sel, [f64; 3])>,
-    /// Feature's pick, and whether it is the wall or a rim of a whole round hole or boss: worked out
-    /// once for each pick.
-    round: Option<(Sel, bool)>,
+    /// Feature's pick (none: what a placed frame is saved on) and the model's revision that whether it is
+    /// the wall or a rim of a whole round hole or boss was last worked out for.
+    round: Option<(Option<Sel>, u64)>,
     /// The component its fields were last set for ([`component`]): a new pick on another
     /// component's face gives a new datum that component's next free letter.
     pub(crate) component: u64,
@@ -631,19 +631,18 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Tool, inputs: 
         Some(sel) => plane_dimension(sel).is_some(),
         None => k.editing.is_some_and(|id| on_size(app, id)),
     });
-    match selection::items(inputs, 0).first() {
-        Some(sel) if k.round.as_ref().is_none_or(|(of, _)| of != sel) => {
-            let round = is_round(app, sel);
-            k.round = Some((sel.clone(), round));
-            k.fields.set_round(round, None, false);
-        }
-        // Feature emptied: what a placed frame is saved on again.
-        None if k.round.take().is_some() => {
-            let saved = k.editing.and_then(|id| app.session.doc.annotations.frame(id)).map(|(_, f)| (f.controls.clone(), f.characteristic));
-            let (round, surface_for, lost) = saved.map(|(controls, of)| saved_round(app, &controls, of)).unwrap_or_default();
-            k.fields.set_round(round, surface_for, lost);
-        }
-        _ => {}
+    // An edit or an undo with the tool open can open a hole or make it whole again.
+    let now = (selection::items(inputs, 0).first().cloned(), app.session.model_revision());
+    if k.round.as_ref() != Some(&now) {
+        let (round, surface_for, lost) = match &now.0 {
+            Some(sel) => (is_round(app, sel), None, false),
+            None => {
+                let saved = k.editing.and_then(|id| app.session.doc.annotations.frame(id));
+                saved.map(|(_, f)| saved_round(app, &f.controls, f.characteristic)).unwrap_or_default()
+            }
+        };
+        k.fields.set_round(round, surface_for, lost);
+        k.round = Some(now);
     }
     // Under the pick: what of the hole it controls, for the types that mean its axis.
     if let Some(axis) = k.fields.axis_line().filter(|_| k.what == What::Gdt) {
@@ -1372,10 +1371,12 @@ mod tests {
         h.app.start(FRAME);
         h.frames(3);
         let rim = |h: &Harness| {
+            let point = Vec3::new(24.0, 15.0, 30.0);
             let state = h.app.session.model.state();
-            let on = |l: &Vec<Vec3>| l.len() >= 2 && l.iter().all(|p| (p.dist(Vec3::new(20.0, 15.0, 30.0)) - 4.0).abs() < 1e-6);
-            let index = state.body("Box").unwrap().mesh().edges.iter().position(on).unwrap();
-            Sel::Edge { body: "Box".into(), index, point: Vec3::new(24.0, 15.0, 30.0) }
+            let body = &state.body("Box").unwrap().body;
+            let top = |e: &usize| matches!(body.edge_curve_kind(*e), solidcraft_kernel::EdgeCurveKind::Circle { center, .. } if (center.z - 30.0).abs() < 1e-9);
+            let index = (0..body.edge_count()).find(top).unwrap();
+            Sel::Edge { body: "Box".into(), index, point }
         };
         let zone = |shape| rules::Zone { value_mm: 0.1, shape, material: None, projected_height_mm: None };
         let datum = [rules::DatumReference { identifier: "A".into(), material: None }];
@@ -1436,6 +1437,23 @@ mod tests {
         h.frames(3);
         assert!(line(&h).is_some_and(|l| l.starts_with(lost)), "{:?}", line(&h));
         assert_eq!(shown(line(&h)), Some(true));
+        // Undone with the tool open, it is whole again.
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.frames(3);
+        assert_eq!(line(&h), Some(axis));
+        h.app.dialog = None;
+        // The same for a pick on the wall that is left: a surface while the hole is open, its axis once that is undone.
+        h.app.run("edit.redo", json!({})).unwrap();
+        h.app.start(FRAME);
+        h.frames(3);
+        on_tool(&mut h, |k, inputs| {
+            inputs[0].items = vec![face(24.0, 15.0, 15.0)];
+            k.fields.set_frame(Position, &zone(rules::ZoneShape::Diameter), &datum);
+        });
+        assert_eq!(line(&h), None);
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.frames(3);
+        assert_eq!(line(&h), Some(axis));
     }
 
     /// A box with a hole, its diameter on the Top view's annotation plane: the plane and the

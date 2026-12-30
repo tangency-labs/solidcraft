@@ -840,7 +840,9 @@ fn choices_of(s: &mut Session, p: &Value) -> Result<Value> {
     let fits = |characteristic: Characteristic, zone: ZoneShape| {
         picked.as_ref().map_or_else(Verdict::default, |p| {
             let on = axis_for(characteristic).unwrap_or(&p.on);
-            judge(RULES, standard, &Asked { characteristic, zone, on, datums: &p.datums, named: p.named })
+            // With no datum named, those it could name: the feature itself is what this type controls.
+            let could = if p.named { None } else { Some(rules::nameable(&p.datums, on)) };
+            judge(RULES, standard, &Asked { characteristic, zone, on, datums: could.as_ref().unwrap_or(&p.datums), named: p.named })
         })
     };
     let round = fits(request.characteristic.0, ZoneShape::Diameter).only(CheckKind::ZoneShape);
@@ -875,7 +877,7 @@ fn choice(name: String, refused: Option<String>, verdict: Verdict) -> ModelChoic
 }
 
 /// The face, edge or dimension `annotation.choices` is asked about, with the datums a frame on it
-/// names (`named`), or could name.
+/// names (`named`), or all of its component's.
 struct Picked {
     component: u64,
     pick: ModelPickKind,
@@ -912,7 +914,7 @@ fn picked(s: &Session, request: &ChoicesParams) -> Result<Option<Picked>> {
     let known = rules::datums_of(s, component);
     let asked = datums(s, component, &request.datums, CHOICES)?;
     let named = !asked.is_empty();
-    let datums = if named { rules::named(&known, asked.iter().map(|d| d.identifier.as_str())) } else { rules::nameable(&known, &on) };
+    let datums = if named { rules::named(&known, asked.iter().map(|d| d.identifier.as_str())) } else { known };
     Ok(Some(Picked { component, pick, on, axis, datums, named }))
 }
 

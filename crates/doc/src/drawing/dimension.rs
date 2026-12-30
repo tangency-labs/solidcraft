@@ -112,7 +112,7 @@ use super::flat_ref::{self, FlatFeatures, FlatPlace, FlatRef};
 use super::length_format::{LengthFormat, fractional_inches, rounded_to_fraction};
 use super::view::{MAX_BODY_BYTES, ResolvedView, ViewKind};
 use super::{Drawing, Units, add_by_id, in_id_order, require};
-use crate::annotations::{GroupOf, ModelGroup};
+use crate::annotations::{Annotations, GroupOf, ModelGroup};
 use crate::config::MAX_REFERENCE_NAME_BYTES;
 use crate::construct::{MAX_VERTEX_EDGES, point_tolerance, shared_ends};
 use crate::display_units::{
@@ -2443,6 +2443,27 @@ impl Document {
         let frame = self.body_frame_at(b, path).ok()?;
         let part = ReferencePart { body, path: self.own_path(b, path), edge: false, index };
         Some((part, ReferenceShape::CylinderFace(apply_vector(&frame, axis.vec()))))
+    }
+
+    /// The face that stands for the whole round hole or boss `part` is a wall or a rim of, the one
+    /// [`Document::round_wall_shape`] gives for each of them. `None` where it is on no such hole or boss.
+    pub fn round_wall_part(&self, model: &Model, part: &ReferencePart) -> Option<ReferencePart> {
+        let features = Lookup::new(self, model).round_features(part.body).ok()?.ok()?;
+        let one = features.iter().find(|f| if part.edge { &f.rims } else { &f.faces }.contains(&part.index))?;
+        Some(ReferencePart { edge: false, index: *one.faces.first()?, ..part.clone() })
+    }
+
+    /// The group of `annotations` in component `component` that has only the hole or boss whose wall is
+    /// `faces`, whatever names it was saved with: a wall cut into more faces since then has others now.
+    pub fn group_on_wall<'a>(&self, model: &Model, annotations: &'a Annotations, component: u64, faces: &[ModelFace]) -> Option<&'a ModelGroup> {
+        let mut lookup = Lookup::new(self, model);
+        let picked = faces.first()?;
+        let wall = lookup.whole_round(Reference::Face(picked)).ok()?;
+        let mut on = |face: &ModelFace| face.path == picked.path && lookup.whole_round(Reference::Face(face)).is_ok_and(|found| found == wall);
+        annotations.groups.iter().filter(|g| g.component == component).find(|g| match g.members.as_slice() {
+            [only] => !only.faces.is_empty() && only.faces.iter().all(&mut on),
+            _ => false,
+        })
     }
 
     /// Whether `faces` are walls of one whole round hole or boss, as [`Document::whole_round`] asks of
