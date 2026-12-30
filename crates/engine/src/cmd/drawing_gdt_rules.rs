@@ -76,10 +76,13 @@ fn of_edge(on: &Session, edge: &ModelEdge, look: Option<Vec3>) -> Subject {
         [(None, shape)] => Subject::Unnamed(*shape),
         _ => {
             let shapes: Vec<ReferenceShape> = faces.iter().map(|(_, shape)| *shape).collect();
-            let nouns: Vec<&str> = shapes.iter().map(|shape| Element::unplaced(Shape::Model(*shape)).noun()).collect();
+            let noun = |shape: &ReferenceShape| Element::unplaced(Shape::Model(*shape)).noun();
+            let (first, others) = shapes.split_first().map_or(("a face", Vec::new()), |(first, others)| {
+                (noun(first), others.iter().map(|other| if noun(other) == noun(first) { "another" } else { noun(other) }).collect())
+            });
             let why = format!(
-                "{} meet in this line, and the view doesn't say which of them it stands for: pick it in a view that looks along that face",
-                nouns.join(" and ")
+                "{first} meets {} in this line, and the view doesn't say which of them it stands for: pick it in a view that looks along that face",
+                others.join(" and ")
             );
             Subject::Unclear(Unclear { why, shapes })
         }

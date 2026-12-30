@@ -79,7 +79,7 @@ that cited datums exist, are unique within the part, are size features when a
 material modifier requires that, or constrain the intended degrees of freedom.
 Those checks need a document/model context absent from this foundation slice.
 
-## Which tolerances fit a pick
+## Which tolerances fit a model pick
 
 The grammar above doesn't know what a frame is on. Five rules do, for the model's
 annotations and for a drawing's alike: they read the picked face, edge or dimension and
@@ -105,6 +105,9 @@ not be found. Each rule also names the standards it is used for, today ISO and A
 standard it doesn't name, it answers `unchecked` too, so another family can be added rule
 by rule. The five follow from the shapes alone and quote no clause of a standard.
 
+Not covered yet: a datum on a hole's wall and a frame on the same hole's diameter
+dimension are told apart by what was picked, so `self_datum` doesn't list that pair.
+
 ### On a drawing
 
 A pick in a view is read on the design as that view draws it: its configuration, its
@@ -122,9 +125,6 @@ model's frames on the picked feature in `model_frames`, each with its own `stand
 text, and `other_standard` when the drawing uses another one. `drawing.check` lists a
 drawing's frame of the same characteristic there as `other_standard`. Neither frame is
 rewritten or read as the other's standard.
-
-Not covered yet: a datum on a hole's wall and a frame on the same hole's diameter
-dimension are told apart by what was picked, so `self_datum` doesn't list that pair.
 
 ## Flatness checks on the model
 

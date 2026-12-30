@@ -128,6 +128,28 @@ impl Draft {
         }
     }
 
+    /// What it picked, not saved yet: the view, and the `controls` the commands take.
+    pub(super) fn pick(&self) -> Option<(u64, &Value)> {
+        self.picked.as_ref().map(|picked| (picked.view, &picked.controls))
+    }
+
+    /// The placed one it edits.
+    pub(super) fn edited(&self) -> Option<u64> {
+        self.editing
+    }
+
+    pub(super) fn view(&self) -> Option<u64> {
+        self.view
+    }
+
+    pub(super) fn named_datums(&self) -> impl Iterator<Item = &str> {
+        self.datums.iter().map(String::as_str).filter(|letters| !letters.is_empty())
+    }
+
+    pub(super) fn diameter_zone(&self) -> bool {
+        self.diameter
+    }
+
     /// Whether the next click on the sheet picks what it controls.
     fn picking(&self) -> bool {
         self.repick || (self.editing.is_none() && self.picked.is_none())
@@ -233,7 +255,7 @@ fn reason(why: &str) -> String {
     solidcraft_ui_text::tr_by_id(key).to_owned()
 }
 
-fn word(c: Characteristic) -> &'static str {
+pub(super) fn word(c: Characteristic) -> &'static str {
     match c {
         Characteristic::Straightness => "straightness",
         Characteristic::Flatness => "flatness",
@@ -581,6 +603,7 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
     let naming = own.as_ref().map_or(0, |old| app.session.drawing("drawing.inspect").map(|d| d.frames_naming(old).len()).unwrap_or(0));
     let old_zones = app.session.drawing("drawing.inspect").is_ok_and(|d| d.keeps_saved_zones());
     let given = Given { standard, letters: &letters, own, naming, on_model: false, old_zones };
+    let fit = super::gdt_fit::reasons(app, ui.ctx(), &draft);
     let mut action = None;
     let mut chosen = None;
     super::inset(ui, |ui| {
@@ -613,6 +636,9 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         ui.separator();
         chosen = fields(ui, &mut draft, &given);
+        if !fit.is_empty() {
+            ui_kit::text(ui, &fit.join("\n"), ui_kit::Text::Note("drawing_gdt_fit"));
+        }
         let ready = draft.problem(standard).is_none() && !draft.picking() && !draft.placing();
         ui.separator();
         action = footer(ui, draft.editing.is_some(), ready);

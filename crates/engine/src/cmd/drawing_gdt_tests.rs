@@ -4,7 +4,7 @@ use cad_geom::det::DetMath;
 use solidcraft_derive::json;
 use solidcraft_doc::drawing::view::{View, ViewKind, ViewPlace};
 use solidcraft_doc::drawing_view::{ViewDirection, ViewOverrides};
-use solidcraft_geom::{drawing_view::NamedView, prelude::*};
+use solidcraft_geom::{drawing_view::NamedView, gdt::Feature, prelude::*};
 use solidcraft_kernel::api::record::{Vec2, Vec3};
 
 fn run(s: &mut Session, command: &str, params: Value) -> Value {
@@ -5728,7 +5728,7 @@ fn choices_for_a_kind_of_pick_alone_say_nothing_of_a_face() {
         (json!({"characteristic": "flatness", "pick": "size", "view": front, "controls": edge}), "isn't what is picked"),
         (json!({"characteristic": "flatness", "view": front, "controls": edge, "datums": [{"letters": "Z"}]}), "lettered Z"),
         (json!({"characteristic": "flatness", "view": front, "controls": {"edge": [20, 0, 99]}}), "edge"),
-        (json!({"characteristic": "flatness", "frame": "0000000000000"}), "no feature control frame"),
+        (json!({"characteristic": "flatness", "frame": front}), "no feature control frame"),
     ] {
         let why = refused(&mut s, CHOICES, request.clone());
         assert!(why.contains(says), "{request}: {why}");
@@ -5737,7 +5737,7 @@ fn choices_for_a_kind_of_pick_alone_say_nothing_of_a_face() {
 
 /// A line that two faces could be is said apart from a shape that doesn't fit (#36558). The box's top
 /// front edge is the top in a front view and the front in a top view; an isometric view sees neither
-/// edge-on, so which one a frame there is on can't be told, and no type has a rule against it.
+/// edge-on, so which one a frame there is on can't be told, and no type is said not to fit it.
 #[test]
 fn a_line_two_faces_could_be_is_unclear_and_no_mismatch() {
     let (mut s, _, front, top) = model_and_views();
@@ -5754,8 +5754,10 @@ fn a_line_two_faces_could_be_is_unclear_and_no_mismatch() {
     assert_eq!((&reply["shape"], &reply["unclear"]["shapes"]), (&json!("unknown"), &json!(["flat_face", "flat_face"])), "{reply}");
     let why = reply["unclear"]["why"].clone();
     assert!(why.as_str().unwrap().contains("doesn't say which"), "{why}");
-    let judged = reply["characteristics"].as_array().unwrap();
-    assert!(judged.iter().all(|c| c.get("rule").is_none()), "{reply}");
+    // Only what the datum alone rules out is closed: a flat A has no axis to run out about.
+    let judged = reply["characteristics"].as_array().unwrap().iter().filter(|c| c.get("rule").is_some());
+    let closed: Vec<_> = judged.map(|c| (c["name"].as_str().unwrap(), c["rule"].as_str().unwrap())).collect();
+    assert_eq!(closed, [("circular_runout", "no_datum_axis"), ("total_runout", "no_datum_axis")], "{reply}");
     for name in ["flatness", "parallelism", "perpendicularity"] {
         assert_eq!((choice_of(&reply, name).get("why_not"), &choice_of(&reply, name)["unchecked"]), (None, &why), "{name}");
     }
@@ -5807,7 +5809,7 @@ fn a_pick_is_judged_in_the_configuration_its_view_draws() {
     assert!(after == before, "asking changes neither the design nor its undo steps");
     let frame = json!({"view": bored, "controls": edge(index), "at": [40, 30], "characteristic": "cylindricity", "tolerance_mm": 0.05});
     let frame = run(&mut s, FRAME_ADD, frame);
-    assert_eq!((&frame["status"], &frame["attention"]), (&json!("ok"), &json!([])), "{frame}");
+    assert_eq!((&frame["status"], frame.get("attention")), (&json!("ok"), None), "{frame}");
     let checked = run(&mut s, "drawing.check", json!({}));
     assert_eq!(frame_findings(&checked), vec![], "{checked}");
 }
@@ -5932,7 +5934,7 @@ fn drawing_check_names_the_rule_that_choices_names_and_keeps_every_frame() {
             frame[key] = value;
         }
         let added = run(&mut s, FRAME_ADD, frame);
-        assert_eq!((&added["status"], &added["attention"]), (&json!("ok"), &json!([])), "{row}: {added}");
+        assert_eq!((&added["status"], added.get("attention")), (&json!("ok"), None), "{row}: {added}");
         // The placed frame, asked for by its id, gets the same answer.
         let again = json!({"frame": added["frame"], "characteristic": characteristic, "datums": datums});
         assert_eq!(run(&mut s, CHOICES, again), choices, "{row}");
