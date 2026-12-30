@@ -4242,6 +4242,7 @@ fn an_opened_design_says_what_its_features_said_when_it_was_saved() {
     opened.execute("timeline.compute_all", &json!({})).unwrap();
     assert_eq!(said_by_features(&mut opened), said);
     let mut thinned = Session::opened((*s.doc).clone(), Some(&final_state_only(&saved)));
+    assert_eq!(thinned.model.last_recomputed, s.doc.features.len() - 1, "the last feature's state is taken from the file");
     assert_eq!(said_by_features(&mut thinned), said);
 
     // As a model saved before.
@@ -4260,6 +4261,25 @@ fn an_opened_design_says_what_its_features_said_when_it_was_saved() {
     let first = twice.records["feature_notes"][0].clone();
     twice.records["feature_notes"][1] = first;
     assert!(solidcraft_doc::Model::adopt(&s.doc, &twice).is_err());
+}
+
+/// A cut that splits a piece of an earlier cut says so of that piece alone, not of the body the piece came
+/// from, whose name its new piece's name starts with too.
+#[test]
+fn a_cut_of_a_piece_says_nothing_of_the_body_the_piece_came_from() {
+    let mut s = Session::default();
+    let slot = |x: i32, of: &str, name: &str| json!({"length": 5, "width": 60, "height": 40, "corner": [x, -5, -5], "operation": "cut", "targets": [of], "name": name});
+    for params in [
+        json!({"length": 60, "width": 40, "height": 20, "operation": "new", "body_name": "Part0", "name": "Part"}),
+        slot(20, "Part0", "First"),
+        slot(8, "Part0 (1)", "Second"),
+    ] {
+        s.execute("solid.box", &params).unwrap();
+    }
+    let said = said_by_features(&mut s);
+    assert_eq!(said.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["First", "Second"], "{said:?}");
+    assert!(said[0].1.contains("split `Part0` into 2 bodies"), "{said:?}");
+    assert!(said[1].1.contains("split `Part0 (1)` into 2 bodies") && !said[1].1.contains("split `Part0` into"), "{said:?}");
 }
 
 /// #44107: a piece of a cut that was renamed stays one in the cut's note, by its new name and with its

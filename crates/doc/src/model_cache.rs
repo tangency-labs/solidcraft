@@ -363,6 +363,12 @@ fn keys_list<'a>(set: &'a Json, key: &str) -> Result<&'a Vec<Json>> {
     set.get(key).and_then(Json::as_array).filter(|l| l.len() <= MAX_ITEMS).ok_or_else(|| bad("saved model: sketch keys"))
 }
 
+/// What a record of `names` costs each state that holds it: itself, its names and their text.
+fn names_weight<'a>(names: impl IntoIterator<Item = &'a String>) -> usize {
+    let (count, text) = names.into_iter().fold((1usize, 0usize), |(n, text), name| (n.saturating_add(1), text.saturating_add(name.len())));
+    count.saturating_add(text / 64)
+}
+
 fn bad(what: &str) -> DocError {
     DocError::Invalid(what.into())
 }
@@ -1627,10 +1633,7 @@ impl SavedModel {
         if records.get("feature_bodies").is_some() {
             for r in list("feature_bodies")? {
                 let (feature, names): (u64, Vec<String>) = decode(r).map_err(|_| bad("saved model: feature bodies"))?;
-                // What each entry costs to clone: itself, its names and their text.
-                let text = names.iter().fold(0usize, |n, name| n.saturating_add(name.len())) / 64;
-                let weight = names.len().saturating_add(text).saturating_add(1);
-                feature_body_weight.push(feature_body_weight.last().copied().unwrap_or(0).saturating_add(weight));
+                feature_body_weight.push(feature_body_weight.last().copied().unwrap_or(0).saturating_add(names_weight(&names)));
                 feature_bodies.push((feature, names));
             }
         }
@@ -1643,8 +1646,9 @@ impl SavedModel {
                 if notes.hole_start_moved.is_some_and(|moved| !moved.is_finite()) {
                     return Err(bad("saved model: feature notes"));
                 }
-                // The pieces are shared by the states that hold them, not cloned.
-                feature_note_weight.push(feature_note_weight.last().copied().unwrap_or(0).saturating_add(1));
+                // The states share the pieces' names until a rename, which gives each state its own.
+                let weight = names_weight(notes.cut_split.iter().flat_map(CutSplit::names));
+                feature_note_weight.push(feature_note_weight.last().copied().unwrap_or(0).saturating_add(weight));
                 feature_notes.push((feature, notes));
             }
         }

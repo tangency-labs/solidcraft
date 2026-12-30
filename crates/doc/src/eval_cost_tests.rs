@@ -4019,6 +4019,22 @@ fn a_saved_bodys_text_counts_toward_the_state_budget() {
     assert!(matches!(saved.final_state(), Err(DocError::Invalid(message)) if message == "saved model: states"));
 }
 
+/// A cut's note names its pieces: a short list of runs can't hold one long list of names over and over.
+#[test]
+fn a_saved_cuts_piece_names_count_toward_the_state_budget() {
+    use serde_json::json;
+    let doc = plate_run_through(Operation::Cut, [-5.0, 35.0]);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let mut saved = model.saved(&doc).unwrap();
+    let last = saved.records["states"].as_array().unwrap().len() - 1;
+    assert_eq!(saved.records["feature_notes"][0][1]["cut_split"], json!([["Plate", ["Plate", "Plate (1)"]]]));
+    saved.records["feature_notes"][0][1]["cut_split"][0][1] = json!(vec!["Plate"; 10_000]);
+    assert!(saved.final_state().is_ok());
+    saved.records["states"][last]["feature_notes"] = json!(vec![[0, 1]; 6_000]);
+    assert!(matches!(saved.final_state(), Err(DocError::Invalid(message)) if message == "saved model: states"));
+}
+
 /// The dirty check and autosave compare the whole document after every edit; a scanned
 /// part's shared triangles must not be read for that. A coordinate that equals nothing (not a
 /// number) shows whether the shared arrays were read: only reading them makes a mesh differ
@@ -17447,7 +17463,10 @@ fn a_cut_split_measures_its_pieces_only_when_its_note_is_read() {
         model.state().bodies.iter().filter(|b| b.name.starts_with("Plate")).map(|b| b.body.cached_measure_bits().0.is_some()).collect()
     };
     assert_eq!(integrated(&model), [false, false], "a piece was integrated while the cut was evaluated");
-    let note = model.results[3].cut_split_note().expect("the cut split the plate");
+    let mut note = None;
+    let read = counted(|| note = model.results[3].cut_split_note());
+    assert_eq!((read.measures, read.body_searches), (2, 0), "each piece is measured, and none is looked for through all bodies");
+    let note = note.expect("the cut split the plate");
     assert!(note.starts_with("the cut split `Plate` into 2 bodies: `Plate` ("), "{note}");
     assert!(note.contains("`Plate (1)` (") && note.contains("(3000 mm³)") && note.contains("(6000 mm³)"), "{note}");
     assert_eq!(integrated(&model), [true, true], "the note measured bodies other than the model's");
