@@ -134,6 +134,7 @@ pub(crate) fn refuse(what: &str) -> KernelError {
 }
 
 mod imp {
+    use cad_geom::about_line::lean;
     use cad_geom::det::DetMath;
     use cad_geom::path_corner::{CollapsedMitre, CornerSide, MitreAdjustment, MitreCut, PathCorner, SectionReach};
     use std::collections::BTreeSet;
@@ -2645,7 +2646,7 @@ mod imp {
         // A closed path ends where it starts, with no caps; at a corner there the last run and the
         // first meet in a mitre too.
         let closed = end.dist(start) <= 1e-6;
-        let closing = (closed && last_t.dot(first_t) < (1e-3f64).det_cos()).then_some(first_t);
+        let closing = (closed && lean(last_t, first_t) < (1e-3f64).det_cos()).then_some(first_t);
         let mut pose = *plane;
         let mut parts: Vec<Brep> = Vec::with_capacity(runs.len());
         let mut inside = Vec::new();
@@ -2822,7 +2823,7 @@ mod imp {
                 let origin = a0 - t0 * pre;
                 inside.extend(pieces.iter().enumerate().map(|(piece, x)| {
                     let q = from.to_world(x.seg.point_at(0.5));
-                    let ahead = (q - origin).dot(t0);
+                    let ahead = lean(q - origin, t0);
                     let at = carried_along(&route, pre + 0.5 * run_length - ahead).map_or_else(|| apply(&middle, q), |m| apply(&m, q));
                     Seed { at, piece, exact: false }
                 }));
