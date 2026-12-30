@@ -635,7 +635,11 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     let active_occurrence_path = s.active_occurrence_path.take();
     let repair = bool_(p, "repair").unwrap_or(false);
     let keep_mesh = !bool_(p, "replace_source").unwrap_or(true);
-    let result = add_feature(s, p, FeatureKind::MeshConvert { body: body.into(), tolerance, method, repair, keep_mesh, parts_apart: false });
+    let result = add_feature(
+        s,
+        p,
+        FeatureKind::MeshConvert { body: body.into(), tolerance, method, repair, keep_mesh, named_by_inputs: true, parts_apart: false },
+    );
     s.active_component = active_component;
     s.active_occurrence_path = active_occurrence_path;
     result
@@ -749,6 +753,12 @@ pub(crate) fn facet_edges(b: &solidcraft_doc::ModelBody, facet: u32) -> Vec<Vec<
         return Vec::new();
     }
     cad_geom::retained_triangle::mesh_facet_edges(&b.mesh(), facet)
+}
+
+/// A mesh body's own triangles, which are its surface, for comparing it with another body
+/// (`inspect.compare`). `None` for a B-rep body, which the comparison reads on its exact faces.
+pub(crate) fn own_triangles(b: &solidcraft_doc::ModelBody) -> Option<std::sync::Arc<solidcraft_geom::Mesh>> {
+    b.body.is_mesh().then(|| b.mesh())
 }
 
 /// The distance from `p` to the triangle abc (to its nearest side for a degenerate one: infinite).

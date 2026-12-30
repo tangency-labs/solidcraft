@@ -30,6 +30,7 @@ impl<'de> Deserialize<'de> for JointOriginParam {
         match Value::deserialize(d)? {
             v @ (Value::String(_) | Value::Object(_)) => {
                 check_secondary_axis_request(&v).map_err(D::Error::custom)?;
+                check_past_chamfer(&v).map_err(D::Error::custom)?;
                 Ok(JointOriginParam(v))
             }
             _ => Err(D::Error::custom("must be a joint origin's name or an object")),
@@ -45,10 +46,10 @@ impl JsonSchema for JointOriginParam {
         let faces = generator.subschema_for::<[WorldPoint; 2]>();
         let snap = generator.subschema_for::<Option<BetweenFacesSnap>>();
         json_schema!({
-            "description": "A joint origin, as joint.create takes a side: a joint origin's name, or an object with occurrence and face, circle, edge or point (world coordinates, or a face's name), with path?, z?, x?, end?, on?, corner?, with `faces` (two world points on one occurrence, plus optional `snap` projected onto their midplane), or with a frame {origin, z, x?}.",
+            "description": "A joint origin, as joint.create takes a side: a joint origin's name, or an object with occurrence and face, circle, edge or point (world coordinates, or a face's name), with path?, z?, x?, end?, past_chamfer?, on?, corner?, with `faces` (two world points on one occurrence, plus optional `snap` projected onto their midplane), or with a frame {origin, z, x?}.",
             "anyOf": [
                 {"type": "string", "minLength": 1},
-                {"type": "object", "allOf": [secondary_axis_origin_schema(), between_faces_origin_schema()], "properties": {"faces": faces, "snap": snap}}
+                {"type": "object", "allOf": [secondary_axis_origin_schema(), between_faces_origin_schema()], "properties": {"faces": faces, "snap": snap, "past_chamfer": {"type": "boolean", "default": false}}}
             ]
         })
     }
@@ -296,7 +297,8 @@ pub struct OccurrenceDof {
 
 /// What `joint.edit` returns: the edited joint, the joints that disagree with the solved
 /// placement, and those the solve could not apply. Unless `quiet`, also each occurrence's degrees
-/// of freedom and the occurrences fixed in place.
+/// of freedom and the occurrences fixed in place. Its `warnings` also name each value that a
+/// drawing view's position or a kept motion trace had and the joint's new type has not.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct EditJointResult {
     /// The edited joint, by id.
@@ -311,8 +313,9 @@ pub struct EditJointResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fixed: Option<Vec<u64>>,
     /// Both sides moved to other faces with `flip` left out while the joint has `flip: true`: that
-    /// flip was set for the old faces and may turn b over on the new ones. Left out when there is
-    /// none.
+    /// flip was set for the old faces and may turn b over on the new ones. Also each motion study
+    /// key that a changed type moved to another value of the joint, or dropped. Left out when there
+    /// is none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
@@ -597,6 +600,7 @@ fn check_sketch_origin(m: &Map<String, Value>) -> Result<(), String> {
 
 impl JointOriginArg {
     fn read(v: &Value) -> Result<Self, String> {
+        check_past_chamfer(v)?;
         if v.is_string() {
             return Ok(JointOriginArg(v.clone()));
         }
@@ -666,6 +670,7 @@ impl JsonSchema for JointOriginArg {
                         "z": {"description": "The frame's z axis, a direction [x, y, z], where it is not the face's normal. Null is omitted.", "anyOf": [point, {"type": "null"}]},
                         "x": {"description": "The frame's turn about z: a direction [x, y, z], a face's name or {face: [x, y, z]}. Null is omitted.", "anyOf": [point, {"type": "string"}, {"type": "object"}, {"type": "null"}]},
                         "end": {"description": "A circle's end: the name of the face across its rim there.", "type": "string"},
+                        "past_chamfer": {"description": "For a circle on a hole's cylindrical wall: reach the flat end over widening internal cones. Default false.", "type": "boolean", "default": false},
                         "on": at("An edge origin: a point on the face to use."),
                         "corner": at("An edge origin: a point near one end of the edge, for the corner there."),
                         "body": {"description": "The body the origin is on, by its name as model.bodies lists it: the origin goes on that body's placement, even where another part is as near the point (a copy's name says which copy; the body's own name, its placement nearest the point). With occurrence or path: a body of that placement. Also the body a face name is on.", "type": "string"}
@@ -1352,8 +1357,10 @@ pub struct JointAddedResult {
     pub marker: Option<u64>,
     /// A value that starts inside its limits, not where it was given: the part moved there as it
     /// was joined; or a joint between two grounded parts that don't meet where it puts them, which
-    /// moves neither (#12867); or a `face` point on the border between faces: which one was taken,
-    /// and the others there. Left out when there is none.
+    /// moves neither (#12867); or a joint between two parts that an import's rigid group holds
+    /// together, which moves neither until `component.unlock` releases them (#40329); or a `face`
+    /// point on the border between faces: which one was taken, and the others there. Left out when
+    /// there is none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
@@ -1468,6 +1475,7 @@ impl JsonSchema for SnapShape {
                 "sketch": {"type": "integer", "minimum": 0},
                 "x": {"description": "A direction [x, y, z], or {face, pick?}: a face the turn is taken from."},
                 "face": {"type": "string"}, "end": {"type": "string"}, "edge": {"type": "string"}, "corner": {"type": "string"},
+                "past_chamfer": {"description": "Reach the flat end over widening internal cones from the cylindrical wall.", "type": "boolean", "default": false},
                 "axis": {"type": "object"}
             },
             "required": ["type"]
@@ -2190,9 +2198,10 @@ pub struct DriveJointResult {
     /// How many more there are than `followed` lists. Left out when it lists them all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub followed_omitted: Option<usize>,
-    /// Why the joint can move nothing: it is suppressed, its origins are lost, its chain joins
-    /// nothing grounded, the position marker it is held from is rolled back, or, when nothing
-    /// moved, the first held value's reason.
+    /// Why the joint can move nothing: it is suppressed, its origins are lost, an import's rigid
+    /// group holds both its parts (`component.unlock` releases them), its chain joins nothing
+    /// grounded, the position marker it is held from is rolled back, or, when nothing moved, the
+    /// first held value's reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// The occurrence joined to nothing grounded, when that is the reason.
@@ -2826,6 +2835,10 @@ pub struct MakeJointOriginParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub end: Option<Value>,
+    /// With `circle` on a hole's cylindrical wall: reach the flat end over widening internal
+    /// cones. Default false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub past_chamfer: Option<bool>,
     /// The body the origin is on, by its name as `model.bodies` lists it: the origin goes on that
     /// body's placement, even where another part is as near the point (a copy's name says which
     /// copy; the body's own name, its placement nearest the point). With `occurrence` or `path`:
@@ -2905,6 +2918,13 @@ fn origin_z(m: &Map<String, Value>) -> Result<bool, String> {
     }
 }
 
+fn check_past_chamfer(v: &Value) -> Result<(), String> {
+    if v.get("past_chamfer").is_some_and(|value| !value.is_boolean()) {
+        return Err("`past_chamfer` must be true or false".into());
+    }
+    Ok(())
+}
+
 /// `end`, as `settle` reads it: the name of a face, and only for a round origin. (`null` is not
 /// left out: it is not a name.)
 fn origin_end(m: &Map<String, Value>, round: bool) -> Result<(), String> {
@@ -2951,6 +2971,9 @@ fn check_between_faces_origin(m: &Map<String, Value>) -> Result<(), String> {
 impl MakeJointOriginParams {
     /// The keys `origin_param` reads, in the cases it reads them, in the order it reads them.
     fn check(m: &Map<String, Value>) -> Result<(), String> {
+        if m.get("past_chamfer").is_some_and(|value| !value.is_boolean()) {
+            return Err("`past_chamfer` must be true or false".into());
+        }
         if !matches!(m.get("export_frame"), None | Some(Value::Null | Value::Bool(_))) {
             return Err("`export_frame` must be true or false".into());
         }
@@ -3076,6 +3099,7 @@ impl<'de> Deserialize<'de> for MakeJointOriginParams {
             z: raw("z"),
             x: raw("x"),
             end: raw("end"),
+            past_chamfer: m.get("past_chamfer").and_then(Value::as_bool),
             body: m.get("body").and_then(Value::as_str).map(str::to_string),
         })
     }
@@ -3289,6 +3313,17 @@ pub struct LimitStop {
     pub limit: LimitSide,
 }
 
+/// A value a reach would have moved, which an expression keeps where it is.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+pub struct ExpressionStop {
+    /// The joint, by name.
+    pub joint: String,
+    /// The coordinate the expression sets (angle, distance, …), by name.
+    pub value: Option<String>,
+    /// The expression, as it was typed.
+    pub expression: String,
+}
+
 /// The closed loop that stopped a reach.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ReachLoopStop {
@@ -3331,6 +3366,10 @@ pub struct ReachResult {
     pub stopped_by_limit: Option<Vec<LimitStop>>,
     /// The closed loop that stopped it (its chain alone gets closer); `null` when none.
     pub stopped_by_loop: Option<ReachLoopStop>,
+    /// The values on its way that expressions set, short of the point: a reach doesn't move them
+    /// (`joint.drive` does, and drops the expression). Left out when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stopped_by_expression: Vec<ExpressionStop>,
     /// With contact sets on: the pair of a set that stopped it where they touch, as `joint.drive`
     /// says (joints that leave both where they are went on from there); `null` when none.
     pub stopped_by_contact: Option<ContactStop>,

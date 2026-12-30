@@ -25,9 +25,9 @@ fn an_arc_and_rim_chamfer_refused_by_0_70_0_builds_when_opened() {
     run(&mut opened, "doc.open", json!({"path": path}));
     shell_with(&mut opened, 0.0);
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently") && said.contains("Undo"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut opened, &said, "Body1");
     shell_with(&mut opened, 0.0);
-    run(&mut opened, "edit.undo", json!({}));
+    run(&mut opened, "edit.redo", json!({}));
     shell_with(&mut opened, 1.965130854659);
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
 }

@@ -17,6 +17,7 @@ use solidcraft_doc::drawing::measure::{LinearDirection, Reading, SilhouetteSide}
 use solidcraft_geom::paper::annotate::EndStyle;
 
 use super::Point2;
+use super::drawing::SecondUnitChoice;
 use super::drawing_view::{EndStyleParam, ViewIdParam};
 use super::sketch_dimension::RoleParam;
 use crate::drawing_dimension_paper::LineEnd;
@@ -31,7 +32,7 @@ const LINE: &str = "a line is {edge: an edge} or {axis: a cylinder or cone face}
 const INTERSECTION: &str = "an intersection is {a: line, b: line}, each line {edge} or {axis}";
 const ARM: &str = "an angle's line is an edge (a point on it [x, y, z], or {point} or {body, index}, with path?; also as {edge: an edge}) or {axis: a cylinder or cone face}";
 const CORNER: &str = "a corner is a point [x, y, z], or {point}, {edges: [edges]}, {centre: a circle or an arc}, {midpoint: a straight edge}, \
-                      {slot_centre: a round end of a slot}, {extreme: a circle or an arc, side: low or high} or {intersection: {a, b}}, with path?";
+                      {slot_centre: a round end of a slot}, {extreme: a circle, an arc or another curved edge, side: low or high} or {intersection: {a, b}}, with path?";
 const PICK: &str = "a pick is {edge: an edge}, {corner: a corner}, {face: a face} or {centre: a centre annotation}; a candidate of the slot's kind passes as it stands";
 const CENTRE_PICK: &str =
     "a centre annotation is {mark}, {line_end: {line, end: a or b}}, {line}, {circle} or {radius: {circle, hole}}, each by its id";
@@ -415,7 +416,7 @@ impl JsonSchema for CornerParam {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "A corner: a point [x, y, z] in the design's frame, or {point} (on a dimension measured horizontally, vertically or along a direction, a point where no corner is can be the outermost point of a circle or an arc that way, or the other way, saved as that edge), {edges: [2 to 16 edges that meet there, or one edge: its end that no other edge reaches, as a dome's tip on its axis]}, {centre: an edge that is a circle or an arc} for its centre (a hole's), {midpoint: a straight edge} for its middle, {extreme: an edge that is a circle or an arc, side: \"low\" or \"high\"} for its point least far or farthest along a dimension's direction (horizontally, vertically or along a direction; only drawing.dimension.add and a set's new targets, and not on a section view), or {intersection: {a, b}} for the virtual sharp where two lines meet (each line {edge: an edge} or {axis: a cylinder or cone face}, with its own path?), with path? as an edge's.",
+            "description": "A corner: a point [x, y, z] in the design's frame, or {point} (on a dimension measured horizontally, vertically or along a direction, a point where no corner is can be the outermost point of a circle, an arc or another curved edge that way, or the other way, saved as that edge), {edges: [2 to 16 edges that meet there, or one edge: its end that no other edge reaches, as a dome's tip on its axis]}, {centre: an edge that is a circle or an arc} for its centre (a hole's), {midpoint: a straight edge} for its middle, {extreme: an edge that is a circle, an arc or another curve, side: \"low\" or \"high\"} for its point least far or farthest along a dimension's direction (horizontally, vertically or along a direction; only drawing.dimension.add and a set's new targets, and not on a section view), or {intersection: {a, b}} for the virtual sharp where two lines meet (each line {edge: an edge} or {axis: a cylinder or cone face}, with its own path?), with path? as an edge's.",
             "anyOf": [{"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}, {"type": "object"}]
         })
     }
@@ -844,6 +845,9 @@ pub struct AddParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "u8")]
     pub fraction_denominator: Option<u8>,
+    /// Its second unit (#22084): `drawing` (the default), `none`, or `{unit, decimals, place}`.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    pub alternate_unit: Option<SecondUnitChoice>,
     /// Shown instead of the number, which is still worked out.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
@@ -988,12 +992,17 @@ pub struct DimensionSet {
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "u8")]
     pub fraction_denominator: Option<u8>,
+    /// Its second unit (#22084): `drawing` to show the drawing's again, `none`, or
+    /// `{unit, decimals, place}`.
+    #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    pub alternate_unit: Option<SecondUnitChoice>,
     /// Tolerance or ISO 286 fit code (`{plus, minus}`, `{upper, lower}`, or `{fit: "H7"}`), or
-    /// `null` to remove it.
+    /// `null` to remove it. Refused while it shows that of the sketch dimension it was brought in
+    /// from: `sketch.dimension_tolerance` changes it there.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     pub tolerance: Option<Option<ToleranceParam>>,
     /// `normal`, `auxiliary` (a reference dimension, in parentheses) or `exact` (a basic dimension,
-    /// boxed); an auxiliary or exact one takes no tolerance.
+    /// boxed); an auxiliary or exact one takes no tolerance. Refused as `tolerance` is.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "RoleParam")]
     pub role: Option<RoleParam>,
@@ -1106,6 +1115,10 @@ pub struct EditResult {
     pub dimension: String,
     /// The fields the edit changed.
     pub changed: Vec<String>,
+    /// What to know about it: a sketch dimension's tolerance it no longer shows, as it measures
+    /// another way.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
@@ -1129,6 +1142,16 @@ pub struct MemberResult {
     /// Model millimetres: an ordinate set's negative for a target before its origin.
     pub value: f64,
     pub text: String,
+}
+
+/// What the sketch dimension a dimension follows says beside its value.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct FollowedResult {
+    /// The tolerance beside the value this reads: deviations and limits in mm, or radians for an angle.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tolerance: Option<Value>,
+    /// `normal`, `auxiliary` or `exact`.
+    pub role: RoleParam,
 }
 
 /// An arrowhead of a dimension on its sheet.
@@ -1193,6 +1216,10 @@ pub struct DimensionResult {
     /// dimension whose text hides it would show again.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub measured_text: Option<String>,
+    /// The tolerance and role of the sketch dimension it was brought in from (`record.tolerance_from`),
+    /// when that one has any and this still reads its value: shown unless the record has its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub followed: Option<FollowedResult>,
     /// A chain's members, from its first point to its last, or a set's, one for each target in its order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub members: Vec<MemberResult>,

@@ -1752,7 +1752,12 @@ fn a_batch_save_preserves_design_also_export_and_error_as_on_window_thread() {
             j[1..j.len() - 1].to_string()
         };
         let s = v.to_string().replace(&unquote(dir.join("Plate.sc")), "<sc>").replace(&unquote(dir.join("Plate.stl")), "<stl>");
-        serde_json::from_str(&s).unwrap()
+        let mut v: serde_json::Value = serde_json::from_str(&s).unwrap();
+        // The design file's own size: its picture is drawn by the renderer of the whole process,
+        // which another test may have swapped between the two saves (#41382).
+        let bytes = v.as_object_mut().and_then(|v| v.remove("bytes"));
+        assert!(bytes.is_some_and(|bytes| bytes.as_u64() > Some(0)), "{s}");
+        v
     };
     let w_save = &worker["result"]["results"][1];
     let h_save = &here["result"]["results"][1];

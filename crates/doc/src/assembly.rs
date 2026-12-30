@@ -636,6 +636,23 @@ pub const MAX_PLACEMENT_DEPTH: usize = 64;
 pub const MAX_PLACEMENTS: usize = 100_000;
 
 impl PlaneRef {
+    /// Keep an origin plane's current geometry explicitly, so a frame change can map it.
+    pub fn make_origin_explicit(&mut self) {
+        let mut base = self;
+        while let PlaneRef::Offset { base: inner, .. }
+        | PlaneRef::ThroughPoint { base: inner, .. }
+        | PlaneRef::AtAngle { base: inner, .. }
+        | PlaneRef::Flipped { base: inner, .. } = base
+        {
+            base = inner;
+        }
+        if let PlaneRef::Origin { name } = base
+            && let Some(plane) = Plane::named(name)
+        {
+            *base = PlaneRef::Custom { plane };
+        }
+    }
+
     /// Whether the plane is found again each time in its feature's component (#32918): a plane
     /// the design names (an origin plane, a construction plane, a datum), one found on model
     /// geometry, or one offset, turned about a fixed axis or flipped from such a plane. A plane
@@ -807,6 +824,41 @@ pub fn is_direction(v: [f64; 3]) -> bool {
     v.iter().all(|x| x.is_finite()) && v.iter().any(|x| *x != 0.0)
 }
 
+/// One piece of a feature's world geometry moved by `m`.
+fn map_geometry(m: &Mat, g: crate::walk::GeoItemMut<'_>) {
+    use crate::feature_geometry::Geo;
+    match g {
+        Geo::Pick(p) | Geo::Pos(p) => *p = apply_point(m, *p),
+        Geo::Dir(v) => *v = apply_vector(m, *v),
+        Geo::Plane(p) => map_plane_ref(m, p),
+        Geo::Construct(r) => map_geo_ref(m, r),
+        Geo::Placement(e) => map_point_expr(m, e),
+        Geo::DirExpr(d) => map_dir_expr(m, d),
+        // An Emboss cylinder is picked in its component's frame (`EmbossFace`).
+        Geo::Pinned(_) | Geo::Profiles(..) => {}
+    }
+}
+
+impl crate::AxisRef {
+    /// Map the axis's world geometry by `m`, as [`FeatureKind::transform_geometry`] maps that of
+    /// a Revolve which has it: the pick of an edge or face, the origin and direction of a stated
+    /// line. A sketch's line or axis, a construction axis and X, Y or Z are the component's own.
+    pub fn transform_geometry(&mut self, m: &Mat) {
+        use crate::walk::Walk;
+        self.walk_geometry_mut(&mut |g| map_geometry(m, g));
+    }
+}
+
+impl crate::forms::Pipe {
+    /// Map the record's world geometry by `m`, as [`FeatureKind::transform_geometry`] maps that
+    /// of the Form which has it: the picks of its source's edges and its revolve axis's
+    /// geometry.
+    pub fn transform_geometry(&mut self, m: &Mat) {
+        use crate::walk::Walk;
+        self.walk_geometry_mut(&mut |g| map_geometry(m, g));
+    }
+}
+
 impl FeatureKind {
     /// Whether this is a Surface Chamfer by two sizes that chooses their surfaces by its "up".
     pub fn chamfers_by_up(&self) -> bool {
@@ -837,6 +889,21 @@ impl FeatureKind {
                 | FeatureKind::SurfaceOffset { picks_on_bodies: true, .. }
                 | FeatureKind::SurfaceRuled { picks_on_bodies: true, .. }
                 | FeatureKind::SurfaceUntrim { picks_on_bodies: true, .. }
+                | FeatureKind::Thicken { varying: Some(_), .. }
+                | FeatureKind::SurfaceMatch { .. }
+        ) || self.edits_in_body_frame()
+    }
+
+    /// Whether the feature changes one body by numbers in that body's frame, not in the frame of the
+    /// feature's own component (#42539).
+    pub fn edits_in_body_frame(&self) -> bool {
+        matches!(
+            self,
+            FeatureKind::EditFace { .. }
+                | FeatureKind::TransformFace { .. }
+                | FeatureKind::Draft { .. }
+                | FeatureKind::OffsetFace { .. }
+                | FeatureKind::Split { .. }
         )
     }
 
@@ -850,12 +917,18 @@ impl FeatureKind {
             FeatureKind::SurfaceExtend { body, up_to: Some(crate::ExtendTo::Face(face)), .. } => vec![body.as_ref(), face.body.as_ref()],
             FeatureKind::SurfaceExtend { body, .. }
             | FeatureKind::SurfaceOffset { body: Some(body), .. }
-            | FeatureKind::SurfaceRuled { body, .. } => {
+            | FeatureKind::SurfaceRuled { body, .. }
+            | FeatureKind::EditFace { body, .. }
+            | FeatureKind::TransformFace { body, .. }
+            | FeatureKind::Draft { body: Some(body), .. }
+            | FeatureKind::OffsetFace { body: Some(body), .. } => {
                 vec![body.as_ref()]
             }
+            FeatureKind::Split { body, tool, .. } => std::iter::once(body.as_ref()).chain(tool.iter().map(|t| t.body.as_ref())).collect(),
             FeatureKind::SurfaceFillet { a, b, .. } | FeatureKind::SurfaceChamfer { a, b, .. } => vec![a.body.as_ref(), b.body.as_ref()],
             FeatureKind::SurfaceUntrim { face, .. } => vec![face.body.as_ref()],
-            _ => Vec::new(),
+            FeatureKind::SurfaceMatch { body, target, .. } => vec![body.as_ref(), target.as_ref()],
+            kind => crate::sheet_of_places(kind).into_iter().map(|sheet| &**sheet).collect(),
         }
     }
 
@@ -888,13 +961,85 @@ impl FeatureKind {
 
     /// The feature moved into another component by `m`, as [`Self::transform_geometry`] moves it,
     /// except where its points are kept on the bodies they lie on (a Surface Extend saved since
-    /// #32918): each of those moves only with its body, by `moved(body)` for a body that moves
-    /// to the new component (re-expressed there), and stays as it is kept for one that does not.
+    /// #32918, or a Surface Match since #36313): each of those moves only with its body, by
+    /// `moved(body)` for a body that moves to the new component (re-expressed there), and stays as
+    /// it is kept for one that does not.
     /// A plane given by its place is kept in the sheet's frame, so it moves with the sheet; one
     /// found in the feature's component ([`PlaneRef::found_in_component`]) moves by `m`. The two
     /// points of a Surface Fillet or Chamfer saved since #37978 are kept so too, and the picks of an
-    /// Offset Surface, Ruled or Untrim since #41126 (a Ruled's direction moves by `m`).
+    /// Offset Surface, Ruled or Untrim since #41126 (a Ruled's direction moves by `m`). So are the
+    /// places of a Thicken's varying thickness (#34045), all on one sheet; a Thicken has no other
+    /// point.
+    /// Edit Face and Transform Face keep all their geometry in their body's frame. Draft's
+    /// pull and literal neutral plane, and Split's literal plane, are in the target body's frame;
+    /// Split's tool picks are on the tool, while its trim planes remain in the feature's frame.
     pub fn transform_geometry_with_bodies(&mut self, m: &Mat, moved: &dyn Fn(&str) -> Option<Mat>) {
+        if crate::pick_distances::move_places(self, moved) {
+            return;
+        }
+        if let FeatureKind::EditFace { body, .. } | FeatureKind::TransformFace { body, .. } = self {
+            if let Some(delta) = moved(body) {
+                self.transform_geometry(&delta);
+            }
+            return;
+        }
+        if let FeatureKind::Draft { body: Some(body), faces, pull, neutral, .. } = self {
+            let delta = moved(body);
+            if delta.as_ref().is_some_and(|d| !is_identity(d)) {
+                neutral.make_origin_explicit();
+            }
+            if let Some(d) = delta {
+                for face in faces {
+                    face.0 = apply_point(&d, face.0);
+                }
+                pull.0 = apply_vector(&d, pull.0);
+            }
+            if neutral.found_in_component() {
+                map_plane_ref(m, neutral);
+            } else if let Some(d) = delta {
+                map_plane_ref(&d, neutral);
+            }
+            return;
+        }
+        if let FeatureKind::OffsetFace { body: Some(body), faces, .. } = self {
+            if let Some(d) = moved(body) {
+                for face in faces {
+                    face.0 = apply_point(&d, face.0);
+                }
+            }
+            return;
+        }
+        if let FeatureKind::Split { body, plane, tool, tool_faces, .. } = self {
+            // Keep only the body-relative geometry here; generic mapping below still carries
+            // the feature-relative trim planes. The command handles its name-preserving points.
+            let delta = moved(body);
+            if delta.as_ref().is_some_and(|d| !is_identity(d)) {
+                plane.make_origin_explicit();
+            }
+            let plane = (!plane.found_in_component()).then(|| (plane.clone(), delta));
+            let tool = tool.as_ref().map(|t| (t.point, tool_faces.clone(), moved(&t.body)));
+            self.transform_geometry(m);
+            if let FeatureKind::Split { plane: slot, tool: target, tool_faces, .. } = self {
+                if let Some((mut saved, delta)) = plane {
+                    if let Some(d) = delta {
+                        map_plane_ref(&d, &mut saved);
+                    }
+                    *slot = saved;
+                }
+                if let Some((point, faces, delta)) = tool {
+                    if let Some(target) = target {
+                        target.point.0 = delta.as_ref().map_or(point.0, |d| apply_point(d, point.0));
+                    }
+                    *tool_faces = faces;
+                    if let Some(d) = delta {
+                        for face in tool_faces {
+                            face.0 = apply_point(&d, face.0);
+                        }
+                    }
+                }
+            }
+            return;
+        }
         if let Some((body, kept)) = self.picks_on_source() {
             let delta = moved(&body);
             self.transform_geometry(m);
@@ -904,37 +1049,49 @@ impl FeatureKind {
             }
             return;
         }
-        if let FeatureKind::SurfaceFillet { a, b, picks_on_bodies: true, .. } | FeatureKind::SurfaceChamfer { a, b, picks_on_bodies: true, .. } = self
-        {
-            for face in [a, b] {
-                if let Some(d) = moved(&face.body) {
-                    face.point.0 = apply_point(&d, face.point.0);
+        match self {
+            FeatureKind::SurfaceFillet { a, b, picks_on_bodies: true, .. } | FeatureKind::SurfaceChamfer { a, b, picks_on_bodies: true, .. } => {
+                for face in [a, b] {
+                    if let Some(d) = moved(&face.body) {
+                        face.point.0 = apply_point(&d, face.point.0);
+                    }
                 }
             }
-            return;
-        }
-        let FeatureKind::SurfaceExtend { body, edges, up_to, picks_on_bodies: true, .. } = self else {
-            return self.transform_geometry(m);
-        };
-        let sheet = moved(body);
-        if let Some(d) = sheet {
-            for e in edges.iter_mut() {
-                e.0 = apply_point(&d, e.0);
-            }
-        }
-        match up_to {
-            Some(crate::ExtendTo::Face(t)) => {
-                if let Some(d) = moved(&t.body) {
-                    t.point.0 = apply_point(&d, t.point.0);
-                }
-            }
-            Some(crate::ExtendTo::Plane(p)) if p.found_in_component() => map_plane_ref(m, p),
-            Some(crate::ExtendTo::Plane(p)) => {
+            FeatureKind::SurfaceExtend { body, edges, up_to, picks_on_bodies: true, .. } => {
+                let sheet = moved(body);
                 if let Some(d) = sheet {
-                    map_plane_ref(&d, p);
+                    for e in edges.iter_mut() {
+                        e.0 = apply_point(&d, e.0);
+                    }
+                }
+                match up_to {
+                    Some(crate::ExtendTo::Face(t)) => {
+                        if let Some(d) = moved(&t.body) {
+                            t.point.0 = apply_point(&d, t.point.0);
+                        }
+                    }
+                    Some(crate::ExtendTo::Plane(p)) if p.found_in_component() => map_plane_ref(m, p),
+                    Some(crate::ExtendTo::Plane(p)) => {
+                        if let Some(d) = sheet {
+                            map_plane_ref(&d, p);
+                        }
+                    }
+                    Some(crate::ExtendTo::Body(_) | crate::ExtendTo::Bounds | crate::ExtendTo::EachOther) | None => {}
                 }
             }
-            Some(crate::ExtendTo::Body(_) | crate::ExtendTo::Bounds | crate::ExtendTo::EachOther) | None => {}
+            FeatureKind::SurfaceMatch { body, faces, target, edges, .. } => {
+                if let Some(d) = moved(body) {
+                    for p in faces.iter_mut() {
+                        p.0 = apply_point(&d, p.0);
+                    }
+                }
+                if let Some(d) = moved(target) {
+                    for e in edges.iter_mut() {
+                        e.0 = apply_point(&d, e.0);
+                    }
+                }
+            }
+            _ => self.transform_geometry(m),
         }
     }
 
@@ -960,18 +1117,8 @@ impl FeatureKind {
         if matches!(self, FeatureKind::CapturePosition { .. }) {
             return;
         }
-        use crate::feature_geometry::Geo;
         use crate::walk::Walk;
-        self.walk_geometry_mut(&mut |g| match g {
-            Geo::Pick(p) | Geo::Pos(p) => *p = apply_point(m, *p),
-            Geo::Dir(v) => *v = apply_vector(m, *v),
-            Geo::Plane(p) => map_plane_ref(m, p),
-            Geo::Construct(r) => map_geo_ref(m, r),
-            Geo::Placement(e) => map_point_expr(m, e),
-            Geo::DirExpr(d) => map_dir_expr(m, d),
-            // An Emboss cylinder is picked in its component's frame (`EmbossFace`).
-            Geo::Pinned(_) | Geo::Profiles(..) => {}
-        });
+        self.walk_geometry_mut(&mut |g| map_geometry(m, g));
         // A given net's control points move with the frame, its weights stay: a B-spline surface
         // is invariant under an affine map of its points, so the face is the net's surface moved.
         if let FeatureKind::SurfaceFromNet { net } = self
@@ -1297,6 +1444,53 @@ impl Document {
         picked.nth(before).or_else(|| if before == 0 { self.occurrence_of(component) } else { None })
     }
 
+    /// The pattern of components that placed each copy, by the copy's id.
+    pub(crate) fn pattern_copy_owners(&self) -> std::collections::HashMap<u64, u64> {
+        self.features
+            .iter()
+            .filter_map(|f| match &f.kind {
+                crate::FeatureKind::Pattern { occurrences, .. } => Some(occurrences.iter().map(move |copy| (*copy, f.id))),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+
+    /// For each component the pattern `feature` lists, whether the placement it copied it from is gone
+    /// (#41887). [`Document::pattern_seed_at`] then gives a copy: the component's first placement is
+    /// one a pattern made, or the pattern's `seeds` name one of its own copies or a copy made from
+    /// those. Copying that would move the copies on at every rebuild. A copy another pattern made can
+    /// be named, as by an edit of `seeds`. `owners`: [`Document::pattern_copy_owners`]. Empty for a
+    /// pattern that lists no component.
+    pub(crate) fn pattern_seeds_lost(&self, feature: &crate::Feature, owners: &std::collections::HashMap<u64, u64>) -> Vec<bool> {
+        let crate::FeatureKind::Pattern { components, seeds, .. } = &feature.kind else { return Vec::new() };
+        (0..components.len())
+            .map(|listing| {
+                let Some(seed) = self.pattern_seed_at(components, seeds, listing) else { return false };
+                let Some(maker) = owners.get(&seed.id) else { return false };
+                !seeds.contains(&seed.id) || self.pattern_copies_from(*maker, feature.id, owners)
+            })
+            .collect()
+    }
+
+    /// Whether the pattern `id` is `from` or copies, directly or through other patterns, what it placed.
+    fn pattern_copies_from(&self, id: u64, from: u64, owners: &std::collections::HashMap<u64, u64>) -> bool {
+        let mut stack = vec![id];
+        let mut visited = std::collections::HashSet::new();
+        while let Some(id) = stack.pop() {
+            if id == from {
+                return true;
+            }
+            if visited.insert(id)
+                && let Some(crate::FeatureKind::Pattern { features, seeds, .. }) = self.feature(id).map(|f| &f.kind)
+            {
+                stack.extend(features.iter().map(|f| f.0));
+                stack.extend(seeds.iter().filter_map(|seed| owners.get(seed)));
+            }
+        }
+        false
+    }
+
     /// Whether a pattern of `components` lists one of them more than once (#34451): its copies are
     /// then told apart by their block, not by their component.
     pub fn lists_a_component_twice(components: &[u64]) -> bool {
@@ -1335,7 +1529,8 @@ impl Document {
     /// its seed (`reconcile_component_patterns`): the placement its `seeds` name for its
     /// component; for a chained pattern (no `components`, so no `seeds`), the one the placement it
     /// copies follows (else the one the component pattern it copies names); else the first
-    /// placement of its component.
+    /// placement of its component. Copies whose seed is gone, and those a chained pattern
+    /// made of them, follow nothing and are left out.
     pub fn pattern_occurrence_seeds(&self) -> std::collections::BTreeMap<u64, u64> {
         if self.occurrences.is_empty() {
             return std::collections::BTreeMap::new();
@@ -1347,17 +1542,27 @@ impl Document {
             by_id.insert(o.id, o.component);
             first_of.entry(o.component).or_insert(o.id);
         }
+        let owners = self.pattern_copy_owners();
+        if owners.is_empty() {
+            return std::collections::BTreeMap::new();
+        }
+        // The patterns that lost a seed, and the ones that copy them.
+        let mut stopped = std::collections::HashSet::new();
         let mut out = std::collections::BTreeMap::new();
         // Each component pattern's placements, its seeds and its copies, in the order
         // `reconcile_component_patterns` gathers them: a chained pattern copies them in this order.
         let mut placed_by: std::collections::HashMap<u64, Vec<u64>> = std::collections::HashMap::new();
         for (index, feature) in self.features.iter().enumerate() {
-            if index >= marker || feature.suppressed {
-                continue;
-            }
             let crate::FeatureKind::Pattern { occurrences, seeds, components, features, .. } = &feature.kind else {
                 continue;
             };
+            let lost = self.pattern_seeds_lost(feature, &owners);
+            if lost.contains(&true) || features.iter().any(|f| stopped.contains(&f.0)) {
+                stopped.insert(feature.id);
+            }
+            if index >= marker || feature.suppressed || (components.is_empty() && stopped.contains(&feature.id)) {
+                continue;
+            }
             if !self.is_component_pattern(feature.id) {
                 continue;
             }
@@ -1427,6 +1632,9 @@ impl Document {
                     (0..components.len()).map(|l| self.pattern_seed_at(components, seeds, l).map(|o| (o.id, o.component))).collect();
                 for (i, &copy_id) in occurrences.iter().enumerate() {
                     let Some(&Some((seed_id, component))) = i.checked_div(per).and_then(|listing| listed.get(listing)) else { continue };
+                    if i.checked_div(per).and_then(|listing| lost.get(listing)) == Some(&true) {
+                        continue;
+                    }
                     if seed_id != copy_id && by_id.get(&copy_id) == Some(&component) {
                         out.entry(copy_id).or_insert(seed_id);
                     }
@@ -1435,7 +1643,10 @@ impl Document {
             }
             // A chained pattern's lineage is walked once per component, not once per copy.
             let mut chained = std::collections::HashMap::new();
-            for &copy_id in occurrences {
+            for (i, &copy_id) in occurrences.iter().enumerate() {
+                if i.checked_div(per).and_then(|listing| lost.get(listing)) == Some(&true) {
+                    continue;
+                }
                 let Some(&comp) = by_id.get(&copy_id) else { continue };
                 let named = seeds.iter().copied().find(|seed| by_id.get(seed) == Some(&comp));
                 // A chained pattern's copies follow the placement its source pattern copies.
@@ -1780,6 +1991,30 @@ impl Document {
             c = o.parent;
         }
         path
+    }
+
+    /// Whether the world's name `name` for the body `source` of `component` ([`Self::world_body_name`]) can
+    /// have meant another placement before. A placement that is deleted passes its name on: the next one gets
+    /// the part's own names (`Pin`) from the first, and the next one made can get its number (`Pin (Part:2)`).
+    ///
+    /// Ids are given in order and none twice, so the deleted placement's id was between its component's and
+    /// that of the placement with the name now. While the design has an item for every id between, on each
+    /// level of the path, none was deleted. For an id that is missing there it doesn't keep what the item was,
+    /// so that can have been a placement.
+    pub(crate) fn world_name_may_have_passed(&self, name: &str, source: &str, component: u64) -> bool {
+        let by_id: std::collections::HashMap<u64, &Occurrence> = self.occurrences.iter().map(|o| (o.id, o)).collect();
+        let path = if name == source {
+            Some(self.first_path(component))
+        } else {
+            self.placements().into_iter().filter(|(c, ..)| *c == component).map(|(_, path, _)| path).find(|path| {
+                let names: Vec<&str> = path.iter().filter_map(|id| by_id.get(id)).map(|o| o.name.as_str()).collect();
+                labelled_name(source, &names) == name
+            })
+        };
+        // Any other name has the ids of its placement in it, so it is never another's.
+        let Some(path) = path else { return false };
+        let kept: std::collections::HashSet<u64> = self.item_ids().collect();
+        !path.iter().all(|id| by_id.get(id).is_some_and(|o| o.component < o.id && (o.component..o.id).all(|id| kept.contains(&id))))
     }
 
     /// The occurrence path of the first placement of a component that is placed now: the one
@@ -2401,6 +2636,19 @@ impl crate::CapturedOccurrenceMove {
     }
 }
 
+/// The value of `e`, which the timeline keeps for degree of freedom `i` of a joint. The joint holds
+/// the same expression, so it is read as the joint reads it ([`crate::joints::expressed`]): a bare
+/// number is a millimetre, even when `vals` carries the design's unit (#43120).
+pub(crate) fn recorded_joint_value(
+    vals: &std::collections::BTreeMap<String, crate::expr::Value>,
+    joint: crate::joints::JointKind,
+    i: usize,
+    e: &str,
+) -> Result<f64> {
+    let kind = if joint.is_angle(i) { crate::expr::Kind::Angle } else { crate::expr::Kind::Length };
+    crate::expr::eval_with(e, &|n| vals.get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`"))))?.to_kind(kind)
+}
+
 /// Evaluate any parameter expressions on a [`crate::CapturedJoint`] against `vals`, updating its
 /// resolved DOF values while leaving non-expressed DOFs unchanged.
 pub fn eval_captured_joint(
@@ -2415,8 +2663,7 @@ pub fn eval_captured_joint(
         let dofs = joint.kind.dofs();
         for (i, expr) in out.exprs.iter_mut().enumerate().take(dofs.len()) {
             let Some(e) = expr.as_deref() else { continue };
-            let kind = if joint.kind.is_angle(i) { crate::expr::Kind::Angle } else { crate::expr::Kind::Length };
-            let v = crate::eval::val(vals, e, kind)?;
+            let v = recorded_joint_value(vals, joint.kind, i, e)?;
             if !v.is_finite() || v.abs() >= 1e9 {
                 return Err(DocError::Invalid(format!("captured joint {} expression `{e}` is out of range", joint.name)));
             }
@@ -2598,6 +2845,11 @@ impl NameLookup for WorldNames<'_> {
     }
 }
 
+/// `Pin (Part:2)`: the body `source` with the names of the occurrences it is placed through.
+fn labelled_name(source: &str, names: &[&str]) -> String {
+    format!("{source} ({})", names.join("/"))
+}
+
 /// The world name of the body `source` of `component` placed through `path` (see
 /// [`Document::world_body_name`]).
 fn placed_name(l: &impl NameLookup, source: &str, component: u64, path: &[u64]) -> String {
@@ -2616,8 +2868,7 @@ fn placed_name(l: &impl NameLookup, source: &str, component: u64, path: &[u64]) 
         return source.to_string();
     }
     let names: Vec<&str> = path.iter().filter_map(|id| l.occurrence(*id)).map(|o| o.name.as_str()).collect();
-    let label = names.join("/");
-    let candidate = format!("{source} ({label})");
+    let candidate = labelled_name(source, &names);
     let mut counts = std::collections::BTreeMap::from([(0, 1usize)]);
     for name in &names {
         let mut next = std::collections::BTreeMap::<u64, usize>::new();
