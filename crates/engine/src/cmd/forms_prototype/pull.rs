@@ -9,7 +9,7 @@
 //! points.
 //!
 //! Then the kernel proves that the evaluated Form keeps the offset over all the pull moves, or
-//! measures a place where it does not (`form_clearance` in solidcore-forms). Where it does not, the
+//! measures a place where it does not (`Body::form_clearance`). Where it does not, the
 //! kernel looks for the smallest raises of the pulled points that bring it there. The Form with
 //! them is judged again, and they are dropped only if it is then still measured to miss the
 //! offset: raises that leave it unproved stay, and the reply says `unproven`, never `kept`. The

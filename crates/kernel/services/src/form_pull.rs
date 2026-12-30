@@ -316,20 +316,24 @@ pub mod form_clearance {
     }
 
     impl FormCage {
-        /// scx's cage in the body's space, and how far each of its coordinates may be from its
-        /// exact value: what placing it rounds, which the proof adds to what it asks. scx refuses
-        /// an edge or a vertex creased twice where the cage is used.
-        #[must_use]
-        pub fn placed(&self) -> (Cage, f64) {
-            let (origin, axes) = self.placement;
-            let cage = Cage {
+        /// scx's cage in the Form's own space. scx refuses an edge or a vertex creased twice where
+        /// the cage is used.
+        fn cage(&self) -> Cage {
+            Cage {
                 points: points(&self.points),
                 faces: self.faces.clone(),
                 creases: self.edges.iter().map(|&(edge, sharpness)| Crease { edge, sharpness }).collect(),
                 corners: self.vertices.iter().map(|&(vertex, sharpness)| Corner { vertex, sharpness }).collect(),
                 ..Cage::default()
-            };
-            cage.placed(0.0, super::point(origin), axes.map(vector))
+            }
+        }
+
+        /// scx's cage in the body's space, and how far each of its coordinates may be from its
+        /// exact value: what placing it rounds, which the proof adds to what it asks.
+        #[must_use]
+        pub fn placed(&self) -> (Cage, f64) {
+            let (origin, axes) = self.placement;
+            self.cage().placed(0.0, super::point(origin), axes.map(vector))
         }
 
         /// The faces whose surface moves when any of `points` does: those around them and the next
@@ -338,7 +342,7 @@ pub mod form_clearance {
         /// # Errors
         /// scx's refusal of a cage that is not one.
         pub fn moved_faces(&self, points: &[usize]) -> Result<Vec<usize>, FormsError> {
-            let (cage, _) = self.placed();
+            let cage = self.cage();
             Ok(cage.incidence()?.moved_faces(&cage, &points.iter().copied().collect()))
         }
     }
