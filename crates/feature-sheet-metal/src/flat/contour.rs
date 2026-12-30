@@ -45,8 +45,9 @@ pub enum ContourRefusal {
 /// than `smooth` radians the shifted pieces meet on the common normal; at a sharper corner they
 /// meet where the shifted curves cross (two lines: `corner + depth·(n1+n2)/(1+n1·n2)`; a line or
 /// an arc beside an arc: the crossing of the shifted line and circle, or of the two circles,
-/// nearest the corner), and an arc there ends at that crossing. A depth of zero gives the profile
-/// back. A free-form piece is given back as it is: a contour flange refuses one before this.
+/// nearest the corner), and an arc there ends at that crossing. At zero depth the profile stays
+/// as drawn if each arc leaves room for the sheet. A free-form piece is given back as it is:
+/// a contour flange refuses one before this.
 ///
 /// # Errors
 /// A [`ContourRefusal`] naming why the shifted profile does not hold together.
@@ -69,7 +70,18 @@ pub fn offset_closed_contour(segs: &[Seg2], depth: f64, thickness: f64, flip: bo
 
 /// [`offset_contour`] for an open profile, [`offset_closed_contour`] for a `closed` one.
 fn offset_profile(segs: &[Seg2], depth: f64, thickness: f64, flip: bool, smooth: f64, closed: bool) -> Result<Vec<Seg2>, ContourRefusal> {
+    let checked_radius = |radius, sweep| {
+        let (inward, radius) = shifted_radius(radius, sweep, depth, flip);
+        let inner = if inward { radius - thickness } else { radius };
+        if radius.is_finite() && inner > 1e-9 { Ok(radius) } else { Err(ContourRefusal::RadiusTooSmall) }
+    };
     if depth == 0.0 {
+        // The drawn face stays put, but the other face can still reach or cross the axis.
+        for seg in segs {
+            if let Seg2::Arc { radius, sweep, .. } = *seg {
+                checked_radius(radius, sweep)?;
+            }
+        }
         return Ok(segs.to_vec());
     }
     let side = if flip { -1.0 } else { 1.0 };
@@ -138,10 +150,7 @@ fn offset_profile(segs: &[Seg2], depth: f64, thickness: f64, flip: bool, smooth:
                 Seg2::Line { a: from, b: to }
             }
             Seg2::Arc { center, radius, start, sweep } => {
-                let (inward, radius) = shifted_radius(radius, sweep, depth, flip);
-                if !(radius.is_finite() && radius - if inward { thickness } else { 0.0 } > 1e-9) {
-                    return Err(ContourRefusal::RadiusTooSmall);
-                }
+                let radius = checked_radius(radius, sweep)?;
                 // An arc beside a sharp corner now ends where the shifted curves cross there.
                 let angle = |p: Vec2| (p - center).angle();
                 let begin = if sharp.contains(&i) { angle(from) } else { start };
@@ -301,6 +310,31 @@ mod tests {
         let thin = [Seg2::Arc { center: Vec2::ZERO, radius: 1.5, start: 0.0, sweep: -PI / 2.0 }];
         assert_eq!(offset_contour(&thin, 0.4, 2.0, false, SMOOTH), Err(ContourRefusal::RadiusTooSmall));
         assert_eq!(offset_contour(&[], 1.0, 2.0, false, SMOOTH), Err(ContourRefusal::ZeroLength));
+    }
+
+    /// With the sheet inside a drawn R2 arc, its other face reaches the axis at thickness 2
+    /// and passes it at 2.5. Even 5e-10 of clearance is within the 1e-9 limit.
+    #[test]
+    fn a_zero_depth_contour_still_needs_a_positive_inner_radius() {
+        for (sweep, flip) in [(PI / 2.0, true), (-PI / 2.0, false)] {
+            let arc = [Seg2::Arc { center: Vec2::ZERO, radius: 2.0, start: 0.0, sweep }];
+            for thickness in [2.5, 2.0, 2.0 - 5e-10] {
+                assert_eq!(offset_contour(&arc, 0.0, thickness, flip, SMOOTH), Err(ContourRefusal::RadiusTooSmall));
+            }
+        }
+    }
+
+    #[test]
+    fn zero_depth_keeps_arcs_that_fit_as_drawn() {
+        for (sweep, flip) in [(PI / 2.0, true), (-PI / 2.0, false)] {
+            let arc = [Seg2::Arc { center: Vec2::ZERO, radius: 2.0, start: 0.0, sweep }];
+            // On the outside even 2.5 fits. On the inside 1.5 leaves a radius of 0.5.
+            assert_eq!(offset_contour(&arc, 0.0, 2.5, !flip, SMOOTH), Ok(arc.to_vec()));
+            assert_eq!(offset_contour(&arc, 0.0, 1.5, flip, SMOOTH), Ok(arc.to_vec()));
+        }
+        // A lip's closed rim has no sheet thickness.
+        let circle = [Seg2::Arc { center: Vec2::ZERO, radius: 2.0, start: 0.0, sweep: TAU }];
+        assert_eq!(offset_closed_contour(&circle, 0.0, 0.0, false, SMOOTH), Ok(circle.to_vec()));
     }
 
     /// A quarter disc of radius 10 run counter-clockwise, its arc first: from (10, 0) round the

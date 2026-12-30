@@ -258,6 +258,10 @@ pub struct SelectionDeleteResult {
     /// origin they hold would go or went). They stay in the design. Left out when none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub would_fail_joints: Vec<String>,
+    /// The names of the canvases that take their size and place from a sketch that would go or
+    /// went. They stay in the design, at the size and place set by hand. Left out when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lost_canvases: Vec<String>,
     /// Why some items were not deleted (an origin plane, an edge or vertex, …), each reason once.
     pub skipped: Vec<String>,
     /// A drawing's delete: the ids of the views that went, asked for or with them.
