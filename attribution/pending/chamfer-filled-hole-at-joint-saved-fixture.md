@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/chamfer-filled-hole-at-joint-0.77.0.sc` | SolidCraft | made for the test, not from anyone's model: a plate with round ends, whose chamfer filled a small hole where a side runs on into an end, saved by SolidCraft 0.77.0 | MIT OR Apache-2.0 |

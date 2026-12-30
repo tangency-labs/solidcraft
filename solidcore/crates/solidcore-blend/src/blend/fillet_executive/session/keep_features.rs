@@ -64,6 +64,10 @@
 //!   of a boss on a cylinder's side is the wall of an inner loop of that side, and the round of
 //!   the cylinder's rim rolls onto it. Left out, the traced tangency beside the rail was
 //!   taken for a crease at some radii, and the sheet split there did not sew in.
+//! - **A feature across two sheet faces.** Its pieces of the sheet are bounded by the edge between
+//!   those faces as well as by its creases, so the fork leaves them, over a hole or under a boss.
+//!   Such a piece goes where it lies in the hole's void or under the boss's footprint
+//!   ([`Feature::stands_across`]).
 //! - **A boss on a curved face, reached exactly (#26006).** Its walls can't be continued down
 //!   along a plane's normal, so it is refused where a round reaches it. It was refused
 //!   wherever a sheet face's box met its footprint's rim's; the boxes are now only the first
@@ -517,6 +521,47 @@ impl Feature {
         }
         // a hole that ends inside the boss it opens in: the ground under it is solid
         Ok(self.mouth && over_loop(k, &self.rim_curves, up, p)?)
+    }
+
+    /// Not the fork's: whether the piece `piece` of a convex round's sheet, which an edge between
+    /// two of the sheet's faces bounds beside this feature's creases, lies where the feature
+    /// stands: in the hole's void, or under the boss's footprint. A hole or pin across that edge
+    /// is cut out of each of the two faces, and neither piece is bounded by the creases alone.
+    /// One that a rail bounds too is not asked. Read at a point inside the piece.
+    fn stands_across(
+        &self,
+        k: &Kernel,
+        target: &Brep,
+        sheet: &mut Brep,
+        piece: FaceId,
+        on_tol: f64,
+    ) -> Result<bool> {
+        let (mut cut, mut shared) = (false, false);
+        for e in face::p4::edges(sheet, piece, None, false, None)? {
+            if edge_along(k, sheet, e, &self.creases, on_tol)? {
+                cut = true;
+            } else if eu1::edge_is_lamina(sheet, e)? {
+                return Ok(false);
+            } else {
+                shared = true;
+            }
+        }
+        if !(cut && shared) {
+            return Ok(false);
+        }
+        let p = face_internal_point(k, sheet, piece)?;
+        if !self.continued {
+            let read = crate::blend::band_islands::in_material(k, target, &[p])?;
+            return Ok(read.first() == Some(&Some(false)));
+        }
+        let plane = face::p2::surface(target, self.support)?
+            .map(|s| plane_of(k, s))
+            .transpose()?
+            .flatten();
+        match plane {
+            Some(plane) => over_loop(k, &self.rim_curves, plane.z, p),
+            None => Ok(false),
+        }
     }
 }
 
@@ -2420,6 +2465,9 @@ impl FilletSession<'_> {
 
         // 3: each sheet face split along its creases; the pieces over a footprint, bounded by
         // its feature's creases alone, go
+        // (not the fork's: those of a feature across an edge between two sheet faces after the
+        // loop, so that the edge is still the two faces' while each is asked)
+        let mut across = Vec::new();
         for &sheet_face in &sheet_faces {
             let Some(curves) = sheet_creases.get(&sheet_face) else {
                 continue;
@@ -2451,8 +2499,18 @@ impl FilletSession<'_> {
                 }
                 if over {
                     delete(k, sheet, piece)?;
+                    continue;
+                }
+                for feature in kept.iter().filter(|f| !f.fills) {
+                    if feature.stands_across(k, self.objects.target, sheet, piece, on_tol)? {
+                        across.push(piece);
+                        break;
+                    }
                 }
             }
+        }
+        for piece in across {
+            delete(k, sheet, piece)?;
         }
         // a boss's continued walls split along their creases, each keeping its piece up to the
         // footprint
