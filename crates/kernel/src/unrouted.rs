@@ -779,8 +779,14 @@ pub fn bridge(a: &[Frame], b: &[Frame], orders: [Continuity; 2], crown: [f64; 2]
     solidcraft_kernel_solidcore::bridge(a, b, orders, crown)
 }
 
-/// [`solidcraft_kernel_solidcore::fillet_max_each_removing`], refused on a body another kernel
-/// holds: the search builds solidcore's rounds.
+/// The most rounds a search for the radius that fits builds on another kernel, those that ask
+/// which groups of edges fit as they are and the one it ends on included: twice what solidcore's
+/// search spends on one radius. A refusal that names the size settles it in a few.
+const MOST_ROUNDS: usize = 44;
+
+/// [`solidcraft_kernel_solidcore::fillet_max_each_removing`]. On a body another kernel holds the same
+/// search builds that kernel's rounds ([`crate::fillet_removing`]), at most [`MOST_ROUNDS`] of them,
+/// and stops before the next one on a cancel.
 #[allow(clippy::type_complexity)]
 pub fn fillet_max_each_removing(
     body: &Body,
@@ -789,8 +795,13 @@ pub fn fillet_max_each_removing(
     turn: FilletTurn,
     hint: Option<f64>,
 ) -> Result<Option<(Vec<f64>, Body, Vec<Vec3>)>> {
-    crate::held_kernel::only_solidcore(&[body], "reduced fillet")?;
-    solidcraft_kernel_solidcore::fillet_max_each_removing(body, edges, radius, turn, hint)
+    if !crate::held_kernel::on_another(&[body], "reduced fillet")? {
+        return solidcraft_kernel_solidcore::fillet_max_each_removing(body, edges, radius, turn, hint);
+    }
+    let at = |picks: &[Vec3], r: f64| crate::fillet_removing(body, picks, r, turn);
+    // The interface's rounds at a radius per edge don't say which edges are gone.
+    let each = |radii: &[f64]| crate::fillet_each(body, edges, radii, turn).map(|b| (b, None));
+    solidcraft_kernel_solidcore::fillet_max_each_by(body, edges, radius, hint, MOST_ROUNDS, &at, &each).map_err(crate::held_kernel::or_a_stop)
 }
 
 /// [`solidcraft_kernel_solidcore::chamfer_max_why`], refused on a body another kernel holds: the

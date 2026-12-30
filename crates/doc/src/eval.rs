@@ -1649,10 +1649,6 @@ pub struct SketchCopy {
     pub delta: Mat,
 }
 
-/// What a fillet with [`FilletFit::Reduce`](crate::FilletFit::Reduce) that does not build says first
-/// in a design whose kernel has no search for the radius that fits.
-const NO_REDUCE_YET: &str = "Reduce isn't available in this design yet";
-
 /// A constant fillet of `edges`; with [`FilletFit::Reduce`](crate::FilletFit::Reduce), a radius too
 /// large for the geometry around them is reduced where it doesn't fit, to the largest that works
 /// for each group of edges sharing a face; the radius per edge is returned. With
@@ -1714,7 +1710,6 @@ fn fillet_as_fitted(
                 // Built at the radius asked for after all (the groups apart): nothing reduced.
                 Ok(Some((used, b, gone))) => Ok((b, used.iter().any(|u| *u < r).then_some(used), gone)),
                 Ok(None) => Err(kernel::KernelError::TooLarge(why)),
-                Err(kernel::KernelError::Refused { .. }) => Err(kernel::KernelError::TooLarge(format!("{NO_REDUCE_YET}: {why}"))),
                 Err(e) => Err(e),
             }
         }
@@ -1724,9 +1719,6 @@ fn fillet_as_fitted(
             match kernel::fillet_max_each_removing(body, edges, r, turn, None) {
                 Ok(Some((used, b, gone))) => Ok((b, used.iter().any(|u| *u < r).then_some(used), gone)),
                 Err(stopped) if kernel::watch::cancelled() || crate::progress::cancelled() => Err(stopped),
-                Err(kernel::KernelError::Refused { .. }) => {
-                    Err(kernel::KernelError::Failed(format!("{NO_REDUCE_YET}: {}", e.failed_words().unwrap_or_default())))
-                }
                 Ok(None) | Err(_) => Err(e),
             }
         }

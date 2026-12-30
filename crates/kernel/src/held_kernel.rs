@@ -282,6 +282,12 @@ fn as_a_stop(e: crate::KernelError) -> crate::KernelError {
     }
 }
 
+/// The failure `e` of work on a kernel, as a stop where the user stopped it ([`stopped`]).
+#[cfg(feature = "solidcore")]
+pub(crate) fn or_a_stop(e: crate::KernelError) -> crate::KernelError {
+    if stopped(&e) { as_a_stop(e) } else { e }
+}
+
 /// An operand of an operation the route sends to a kernel, as that kernel holds it: its own
 /// body, or a body it imported for the operation, solidcore's or another kernel's ([`operand`]).
 #[cfg(feature = "solidcore")]
@@ -344,6 +350,16 @@ fn runner(bodies: &[&crate::Body], what: &str) -> crate::Result<Runner> {
 #[cfg(feature = "solidcore")]
 pub(crate) fn one_kernel(bodies: &[&crate::Body], what: &str) -> crate::Result<()> {
     runner(bodies, what).map(drop)
+}
+
+/// Whether operation `what` on `bodies` is work of a kernel other than solidcore, which holds them.
+///
+/// # Errors
+/// As [`runner`].
+#[cfg(feature = "solidcore")]
+pub(crate) fn on_another(bodies: &[&crate::Body], what: &str) -> crate::Result<bool> {
+    use solidcraft_kernel_api::{asked::held_to, route::SOLIDCORE};
+    Ok(runner(bodies, what)? == Runner::Asked && held_to().is_some_and(|w| w.name() != SOLIDCORE))
 }
 
 /// Operation `what` on `bodies` (none: it makes a body from nothing) is about to run on solidcore,

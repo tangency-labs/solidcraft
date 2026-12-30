@@ -1952,38 +1952,81 @@ pub fn fillet_max(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) ->
 /// the radius is the largest whose rounds stay on
 /// the faces on both sides of their edges, if one builds.
 pub fn fillet_max_why(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn, hint: Option<f64>) -> Result<FitSearch> {
-    fillet_max_why_removing(body, edges, radius, turn, hint).map(|(search, _)| search)
+    let at = |picks: &[Vec3], r: f64| fillet_turning_removing(body, picks, r, turn);
+    fillet_max_why_removing(body, edges, radius, hint, &Tried::new(&at, None)).map(|(search, _)| search)
+}
+
+/// Rounds the picks given at one radius: the body, and the picks whose edges a larger, overflowing
+/// round removed whole.
+pub type RoundAt<'a> = &'a dyn Fn(&[Vec3], f64) -> Result<(Body, Vec<Vec3>)>;
+
+/// Rounds each edge of a reduced fillet at its own radius: the body, and the picks whose edges are
+/// gone, `None` from a kernel that does not say.
+pub type RoundEach<'a> = &'a dyn Fn(&[f64]) -> Result<(Body, Option<Vec<Vec3>>)>;
+
+/// The kernel's rounds a search builds its candidates with, and how many it may still build.
+struct Tried<'a> {
+    at: RoundAt<'a>,
+    /// `None`: each search has its own budget ([`FIT_CANDIDATES`]) and nothing else.
+    left: Option<std::cell::Cell<usize>>,
+}
+
+impl<'a> Tried<'a> {
+    fn new(at: RoundAt<'a>, most: Option<usize>) -> Self {
+        Self { at, left: most.map(std::cell::Cell::new) }
+    }
+
+    /// `picks` rounded at `radius`, counted.
+    fn round(&self, picks: &[Vec3], radius: f64) -> Result<(Body, Vec<Vec3>)> {
+        self.count();
+        (self.at)(picks, radius)
+    }
+
+    fn count(&self) {
+        if let Some(left) = &self.left {
+            left.set(left.get().saturating_sub(1));
+        }
+    }
+
+    /// The most candidates the next search builds.
+    fn budget(&self) -> usize {
+        self.left.as_ref().map_or(FIT_CANDIDATES, |left| left.get().min(FIT_CANDIDATES))
+    }
 }
 
 /// [`fillet_max_why`], with the picks whose edges a larger, overflowing round removed whole at the
-/// radius found.
-fn fillet_max_why_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn, hint: Option<f64>) -> Result<(FitSearch, Vec<Vec3>)> {
+/// radius found, each size rounded by `rounds`.
+fn fillet_max_why_removing(body: &Body, edges: &[Vec3], radius: f64, hint: Option<f64>, rounds: &Tried<'_>) -> Result<(FitSearch, Vec<Vec3>)> {
     let _span = solidcraft_profile::span("kernel", "fillet_max");
     // What each size that built removed, where it did: the search keeps the body alone.
     let removed = std::cell::RefCell::new(Vec::new());
     let blend = |r: f64| -> Result<Body> {
-        let (rounded, gone) = fillet_turning_removing(body, edges, r, turn)?;
+        let (rounded, gone) = rounds.round(edges, r)?;
         if !gone.is_empty() {
             removed.borrow_mut().push((r, gone));
         }
         Ok(rounded)
     };
     let search = attempts::run("app.fit.fillet_max", || -> Result<FitSearch> {
-        let widest = largest_that_measures(body, radius, hint, blend)?;
+        let widest = largest_that_measures_within(body, radius, hint, blend, rounds.budget())?;
         let off = match &widest.found {
-            Some((r, rounded)) => leaves_a_sliver(body, rounded)? && cuts_across(body, edges, rounded, *r, solidcore_ops::fit_step(radius), blend)?,
+            Some((r, rounded)) => {
+                leaves_a_sliver(body, rounded)?
+                    && (rounds.budget() == 0 || cuts_across(body, edges, rounded, *r, solidcore_ops::fit_step(radius), blend)?)
+            }
             None => false,
         };
         if !off {
             return Ok(widest);
         }
-        let beside = largest_that_measures(body, radius, hint, |r| {
+        let on_both_sides = |r: f64| {
             let rounded = blend(r)?;
             match contact(body, edges, &rounded)? {
                 Some(Contact::BothSides) => Ok(rounded),
                 _ => Err(too_large("the round runs off the faces beside its edge")),
             }
-        })?;
+        };
+        let beside = largest_that_measures_within(body, radius, hint, on_both_sides, rounds.budget())?;
         let tried = widest.tried + beside.tried;
         let kept = if beside.found.is_some() { beside } else { widest };
         Ok(FitSearch { tried, ..kept })
@@ -2327,7 +2370,12 @@ pub type FitSearch = solidcraft_kernel_api::op_values::FitSearch<Body, KernelErr
 /// Where no smaller size measures either, or `body` itself can't be measured, so that no blend of
 /// it says anything of its size, the largest that builds is the one found.
 fn largest_that_measures(body: &Body, size: f64, hint: Option<f64>, blend: impl Fn(f64) -> Result<Body>) -> Result<FitSearch> {
-    solidcore_ops::with_estimated_sizes(|| largest_that_serves_within(size, hint, blend, FIT_CANDIDATES, |made| measures(body, made)))
+    largest_that_measures_within(body, size, hint, blend, FIT_CANDIDATES)
+}
+
+/// [`largest_that_measures`] with a budget of `budget` candidates.
+fn largest_that_measures_within(body: &Body, size: f64, hint: Option<f64>, blend: impl Fn(f64) -> Result<Body>, budget: usize) -> Result<FitSearch> {
+    solidcore_ops::with_estimated_sizes(|| largest_that_serves_within(size, hint, blend, budget, |made| measures(body, made)))
 }
 
 /// Whether `made`, a blend of `body`, can be measured, or `body` itself can't be, so that the
@@ -2450,32 +2498,76 @@ pub fn fillet_max_each(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
 /// As [`fillet_max_each`].
 pub fn fillet_max_each_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn, hint: Option<f64>) -> Result<Option<Reduced>> {
     let _span = solidcraft_profile::span("kernel", "fillet_max_each");
+    let at = |picks: &[Vec3], r: f64| fillet_turning_removing(body, picks, r, turn);
+    let each = |radii: &[f64]| fillet_each_removing(body, edges, radii, turn).map(|(b, gone)| (b, Some(gone)));
     // A search of sizes: its refusals name solidcore's estimates ([`largest_that_measures`]).
-    attempts::run("app.fit.fillet_max_each", || solidcore_ops::with_estimated_sizes(|| fillet_max_each_estimated(body, edges, radius, turn, hint)))
+    attempts::run("app.fit.fillet_max_each", || {
+        solidcore_ops::with_estimated_sizes(|| fillet_max_each_estimated(body, edges, radius, hint, &Tried::new(&at, None), &each))
+    })
+}
+
+/// [`fillet_max_each_removing`] with another kernel's rounds: the same search, each size rounded by
+/// `at` and the radii it ends on by `each`, with at most `most` rounds built or refused in all (one
+/// of them kept for `each`). Where
+/// they are spent it ends on the largest radius built so far, or finds none. A cancel ends it before
+/// the next round, with the stop as its error.
+///
+/// # Errors
+/// As [`fillet_max_each`].
+pub fn fillet_max_each_by(
+    body: &Body,
+    edges: &[Vec3],
+    radius: f64,
+    hint: Option<f64>,
+    most: usize,
+    at: RoundAt<'_>,
+    each: RoundEach<'_>,
+) -> Result<Option<Reduced>> {
+    let _span = solidcraft_profile::span("kernel", "fillet_max_each");
+    fillet_max_each_estimated(body, edges, radius, hint, &Tried::new(at, Some(most.saturating_sub(1))), each)
 }
 
 /// A reduced fillet: the radius per edge, the body and the picks whose edges are gone.
-type Reduced = (Vec<f64>, Body, Vec<Vec3>);
+pub type Reduced = (Vec<f64>, Body, Vec<Vec3>);
 
 /// [`fillet_max_each_removing`], under [`solidcore_ops::with_estimated_sizes`].
-fn fillet_max_each_estimated(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn, hint: Option<f64>) -> Result<Option<Reduced>> {
+fn fillet_max_each_estimated(
+    body: &Body,
+    edges: &[Vec3],
+    radius: f64,
+    hint: Option<f64>,
+    rounds: &Tried<'_>,
+    each: RoundEach<'_>,
+) -> Result<Option<Reduced>> {
     const MAX_GROUPS: usize = 8;
     const MAX_SEARCHES: usize = 2;
     let one = || -> Result<Option<Reduced>> {
-        let (search, gone) = fillet_max_why_removing(body, edges, radius, turn, hint)?;
+        let (search, gone) = fillet_max_why_removing(body, edges, radius, hint, rounds)?;
         Ok(search.found.map(|(r, b)| (vec![r; edges.len()], b, gone)))
     };
     let Some(groups) = interacting_groups(body, edges).filter(|g| g.len() > 1 && g.len() <= MAX_GROUPS) else { return one() };
     let mut radii = vec![radius; edges.len()];
     let mut searches = 0;
+    let mut removed = Vec::new();
     for g in &groups {
+        if crate::watch::cancelled() {
+            return Err(search_cancelled());
+        }
+        if rounds.budget() == 0 {
+            return one();
+        }
         let pts: Vec<Vec3> = g.iter().filter_map(|i| edges.get(*i).copied()).collect();
-        let r = match attempts::run("app.fit.group_probe", || fillet_turning(body, &pts, radius, turn)) {
-            Ok(_) => continue,
+        let r = match attempts::run("app.fit.group_probe", || rounds.round(&pts, radius)) {
+            Ok((_, gone)) => {
+                removed.extend(gone);
+                continue;
+            }
             Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) if searches < MAX_SEARCHES => {
                 searches += 1;
                 let named = if let KernelError::TooLarge(why) = &e { named_fit(why) } else { None };
-                match fillet_max_why(body, &pts, radius, turn, named)?.found {
+                let (search, gone) = fillet_max_why_removing(body, &pts, radius, named, rounds)?;
+                removed.extend(gone);
+                match search.found {
                     Some((r, _)) => r,
                     None => return one(),
                 }
@@ -2489,9 +2581,15 @@ fn fillet_max_each_estimated(body: &Body, edges: &[Vec3], radius: f64, turn: Fil
             }
         }
     }
-    match fillet_each_removing(body, edges, &radii, turn) {
-        Ok((b, gone)) => Ok(Some((radii, b, gone))),
-        Err(KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. }) => one(),
+    if crate::watch::cancelled() {
+        return Err(search_cancelled());
+    }
+    rounds.count();
+    match each(&radii) {
+        // The groups share no face, so each one's own rounds removed what the rounds of all do.
+        Ok((b, gone)) => Ok(Some((radii, b, gone.unwrap_or(removed)))),
+        // Refused by a kernel that rounds no edges at radii of their own.
+        Err(KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. } | KernelError::Refused { .. }) => one(),
         Err(e) => Err(e),
     }
 }

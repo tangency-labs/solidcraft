@@ -134,25 +134,25 @@ fn a_shell_that_would_leave_a_wall_thin_is_refused_on_another_kernel() {
     assert!(over.contains("can't build it whole yet"), "{over}");
 }
 
-/// A round that does not fit with the fit Reduce, on a kernel whose rounds nothing searches a smaller
-/// radius for yet: refused saying so before the kernel's own reason, and the design stays as it was.
-/// In a design on solidcore the same round is reduced. One round is refused as too large: 10 along
-/// both upright edges of an end 15 wide, where 7.5 is the full round. The other fails, as it would
-/// swallow a boss 2.5 from the step's foot it runs along (`fillet_reduce_failed.rs`). The loopback
-/// stands in for the other kernel, so this runs only in a build with it.
+/// A round that does not fit with the fit Reduce is reduced on the design's own kernel as in a design
+/// on solidcore. One is refused as too large: 10 along both upright edges of an end 15 wide, where 7.5
+/// is the full round. The other fails, as it would swallow a boss 2.5 from the step's foot it runs
+/// along (`fillet_reduce_failed.rs`). The loopback, which builds solidcore's rounds, stands in for the
+/// other kernel, so both designs come to one radius; this runs only in a build with it.
 #[cfg(feature = "kernel-loopback")]
 #[test]
-fn a_reduced_fillet_says_that_another_kernel_has_none_yet() {
+fn a_fillet_is_reduced_on_the_designs_own_kernel() {
     let rounded = |runs_on: RunsOn, commands: &[(&str, Value)], round: &Value| {
         let mut s = Session::default();
         std::sync::Arc::make_mut(&mut s.doc).runs_on = runs_on;
         for (id, params) in commands {
             run(&mut s, id, params.clone());
         }
-        let before = s.doc.to_json();
-        let made = s.execute("solid.fillet", round);
-        assert_eq!(s.doc.to_json() == before, made.is_err(), "a refused round leaves the design as it was");
-        made.map(|out| out["radius_applied"].as_f64()).map_err(|e| e.to_string())
+        let out = run(&mut s, "solid.fillet", round.clone());
+        let bodies = &s.model.state().bodies;
+        assert_eq!(bodies.len(), 1);
+        let kernel = bodies[0].body.held_body().map(|held| held.backend().0);
+        (out["radius_applied"].as_f64(), kernel)
     };
     let end = [("solid.box", json!({"length": 80, "width": 15, "height": 20}))];
     let boss = [
@@ -165,11 +165,10 @@ fn a_reduced_fillet_says_that_another_kernel_has_none_yet() {
         (&boss[..], json!({"edges": [[5, 10, 20]], "radius": 3, "fit": "reduce"}), 2.49..2.5),
     ];
     for (commands, round, fits) in cases {
-        let reduced = rounded(RunsOn::default(), commands, &round);
-        assert!(matches!(reduced, Ok(Some(r)) if fits.contains(&r)), "{reduced:?}");
+        let (own, _) = rounded(RunsOn::default(), commands, &round);
+        assert!(own.is_some_and(|r| fits.contains(&r)), "{own:?}");
         let loopback = WorkKernel::only(std::sync::Arc::new(solidcraft_kernel::loopback::LoopbackKernel));
-        let Err(refused) = rounded(RunsOn::only(loopback), commands, &round) else { panic!("built on another kernel: {round}") };
-        let (_, own) = refused.split_once("Reduce isn't available in this design yet: ").unwrap_or_else(|| panic!("{refused}"));
-        assert!(!own.is_empty(), "the kernel's own reason follows: {refused}");
+        let name = loopback.name();
+        assert_eq!(rounded(RunsOn::only(loopback), commands, &round), (own, Some(name)));
     }
 }

@@ -793,6 +793,69 @@ fn fillet_max_each_reduces_only_where_the_radius_does_not_fit() {
     assert_eq!(fillet_max_each(&post, &mids, 3.5, FilletTurn::Mitre, None).unwrap().map(|x| x.0), Some(vec![3.0; 4]));
 }
 
+/// [`fillet_max_each_by`] with solidcore's own rounds, counted, and refusals that name no size. The
+/// two upright edges of an end 15 wide, asked 10, take 7.5, the full round, as in solidcore's search,
+/// within the rounds allowed. With two rounds allowed one builds a candidate, half of 10. A cancel
+/// after two rounds is the search's error, and no third is built. A post's four edges 6 apart, asked 3.5, take 3
+/// while a corner of the block it stands on keeps 3.5, in the body solidcore's search gives; the
+/// same edges take 3 all where the kernel rounds no edges at radii of their own.
+#[test]
+fn a_reduced_fillet_with_another_kernels_rounds_keeps_to_its_tries_and_its_cancel() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct After(usize, Arc<AtomicUsize>);
+    impl crate::watch::Watch for After {
+        fn cancelled(&self) -> bool {
+            self.1.load(Ordering::Relaxed) >= self.0
+        }
+        fn progress(&self, _: &'static str, _: usize, _: usize) {}
+    }
+    let built = Arc::new(AtomicUsize::new(0));
+    let unnamed = |e: KernelError| if matches!(e, KernelError::TooLarge(_)) { KernelError::TooLarge("too wide".into()) } else { e };
+    let search = |body: &Body, edges: &[Vec3], radius: f64, most: usize, each_too: bool| {
+        built.store(0, Ordering::Relaxed);
+        let at = |picks: &[Vec3], r: f64| {
+            built.fetch_add(1, Ordering::Relaxed);
+            fillet_removing(body, picks, r, FilletTurn::Mitre).map_err(unnamed)
+        };
+        let each = |radii: &[f64]| {
+            built.fetch_add(1, Ordering::Relaxed);
+            if !each_too {
+                return Err(KernelError::Refused { op: "fillet".into(), kernel: "another".into(), why: "does not take it".into() });
+            }
+            fillet_each(body, edges, radii, FilletTurn::Mitre).map(|b| (b, None))
+        };
+        let found = fillet_max_each_by(body, edges, radius, None, most, &at, &each);
+        (found, built.load(Ordering::Relaxed))
+    };
+    let radii = |found: Result<Option<(Vec<f64>, Body, Vec<Vec3>)>>| found.unwrap().map(|(radii, ..)| radii);
+
+    let end = box_solid(Vec3::ZERO, Vec3::new(80.0, 15.0, 20.0)).unwrap();
+    let uprights = [Vec3::new(80.0, 0.0, 10.0), Vec3::new(80.0, 15.0, 10.0)];
+    let (found, rounds) = search(&end, &uprights, 10.0, 44, true);
+    assert_eq!(radii(found), Some(vec![7.5; 2]));
+    assert!((2..=44).contains(&rounds), "{rounds}");
+    let (found, rounds) = search(&end, &uprights, 10.0, 2, true);
+    assert_eq!((radii(found), rounds), (Some(vec![5.0; 2]), 1));
+    let (found, rounds) = crate::watch::watching(Arc::new(After(2, built.clone())), || search(&end, &uprights, 10.0, 44, true));
+    assert!(matches!(&found, Err(e) if e.to_string().contains("cancelled")), "a cancelled search ends in its stop");
+    assert_eq!(rounds, 2);
+
+    let block = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)).unwrap();
+    let post = box_solid(Vec3::new(2.0, 2.0, 20.0), Vec3::new(16.0, 8.0, 30.0)).unwrap();
+    let body = boolean(&block, &post, BoolOp::Union).unwrap().unwrap();
+    let edges = [[2.0, 2.0, 25.0], [16.0, 2.0, 25.0], [2.0, 8.0, 25.0], [16.0, 8.0, 25.0], [40.0, 0.0, 10.0]].map(Vec3::from);
+    let (found, rounds) = search(&body, &edges, 3.5, 44, true);
+    let (used, made, gone) = found.unwrap().unwrap();
+    assert_eq!((used, gone), (vec![3.0, 3.0, 3.0, 3.0, 3.5], vec![]));
+    assert!(rounds <= 44, "{rounds}");
+    let own = fillet_max_each(&body, &edges, 3.5, FilletTurn::Mitre, None).unwrap().unwrap().1;
+    assert!(rel(measure(&made).unwrap().volume, measure(&own).unwrap().volume) < 1e-9);
+    let (found, rounds) = search(&body, &edges, 3.5, 44, false);
+    assert_eq!(radii(found), Some(vec![3.0; 5]));
+    assert!(rounds <= 44, "{rounds}");
+}
+
 /// A stepped ring, 22 high with a top 4 wide, turned 200 degrees. A round wider than 4 on the top's
 /// inner edge takes the ring's whole top off, and the edge at its end with it: a reduced fillet gives
 /// that pick back, where one edge alone is reduced (the slanted edge at the far end, asked 6) and
