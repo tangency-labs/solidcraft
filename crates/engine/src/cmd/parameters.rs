@@ -20,8 +20,8 @@ use crate::schema::parameters::{
     ParamCommentParams, ParamCommented, ParamDeleted, ParamDrivenNamed, ParamExportParams, ParamExportResult, ParamFavoriteParams, ParamFavorited,
     ParamGraphParams, ParamGraphResult, ParamGroupAssign, ParamGroupAssigned, ParamGroupCreate, ParamGroupDelete, ParamGroupDeleted,
     ParamGroupRename, ParamGroupSaved, ParamImportParams, ParamImportResult, ParamListParams, ParamListResult, ParamMoveParams, ParamMoved,
-    ParamNameDrivenParams, ParamNameParams, ParamRename, ParamRenameParams, ParamRenamed, ParamUsersParams, ParamUsersResult, ParameterGroup,
-    ParameterRow, ParameterUser, SwitchedFeature, WarnedFeature,
+    ParamNameDrivenParams, ParamNameParams, ParamRename, ParamRenameParams, ParamRenamed, ParamScaleParams, ParamScaleReply, ParamUsersParams,
+    ParamUsersResult, ParameterGroup, ParameterRow, ParameterUser, SwitchedFeature, WarnedFeature,
 };
 use crate::schema::sketch_modify::LostWithCopy;
 use crate::schema::{TypedContract, output_schema_for};
@@ -33,6 +33,7 @@ const NAME_CONTRACT: TypedContract<ParamNameParams> = TypedContract::new();
 const COMMENT_CONTRACT: TypedContract<ParamCommentParams> = TypedContract::new();
 const NAME_DRIVEN_CONTRACT: TypedContract<ParamNameDrivenParams> = TypedContract::new();
 const FAVORITE_CONTRACT: TypedContract<ParamFavoriteParams> = TypedContract::new();
+const SCALE_CONTRACT: TypedContract<ParamScaleParams> = TypedContract::new();
 const MOVE_CONTRACT: TypedContract<ParamMoveParams> = TypedContract::new();
 const CHANGE_CONTRACT: TypedContract<ParamChangeParams> = TypedContract::new();
 const LIST_CONTRACT: TypedContract<ParamListParams> = TypedContract::new();
@@ -104,6 +105,16 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&MOVE_CONTRACT)
         .output(output_schema_for::<ParamMoved>)
         .params("name, before | after: another user parameter; the user parameter is listed just before or after it"),
+    CommandSpec::new("parameters.scale", "Scale Parameters", crate::checked!("parameters.scale", super::scale_parameters::scale))
+        .icon("scale")
+        .contract(&SCALE_CONTRACT)
+        .output(output_schema_for::<ParamScaleReply>)
+        .params(
+            "factor: a number more than 0, or an expression without a unit (one that reads a parameter is written into each expression, which \
+             then follows it), names?: the user parameters to multiply by it (default: every one that is a length) → expressions: {name: new \
+             expression}, following?: those whose expression scales as it is (width / 2), left?: [{name, why}] those that can't be scaled, and \
+             what parameters.change returns for several",
+        ),
     CommandSpec::new("parameters.comment", "Comment Parameter", crate::checked!("parameters.comment", comment))
         .icon("text")
         .contract(&COMMENT_CONTRACT)
@@ -419,7 +430,7 @@ pub fn is_taper_dimension(doc: &solidcraft_doc::Document, name: &str) -> bool {
     })
 }
 
-fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
+pub(super) fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parameters.change";
     let solved = s.solved_sketches();
     let issues_before = s.joint_issues().clone();

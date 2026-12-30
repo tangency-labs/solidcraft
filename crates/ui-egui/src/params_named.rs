@@ -31,6 +31,8 @@ pub(super) struct State {
     pub unused_only: bool,
     nudge_dismissed: bool,
     prefix: String,
+    /// Scale Parameters, while its prompt is open.
+    pub scale: Option<ScaleDraft>,
     /// Original key expressions while the compact editor is open.
     pub compact: Option<BTreeMap<String, String>>,
     toast: Option<(u64, String)>,
@@ -334,6 +336,12 @@ fn header(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, all: &[Ro
                 }
                 group_checkbox(app, ui);
                 only_unused(app, ui, d, all);
+                let scale = ui_kit::button(ui, tr!("parameters.scale.open"), ui_kit::Button::Enabled(all.iter().any(|r| r.source == "user")));
+                crate::scenario::publish_target("params:scale", scale.rect);
+                if scale.clicked() {
+                    open_scale(d, all);
+                    ui.close();
+                }
                 if d.redesign.selected.len() >= 2 {
                     ui_kit::divider(ui, "bulk_naming");
                     let selected: Vec<_> = all.iter().filter(|r| d.redesign.selected.contains(&r.name)).collect();
@@ -938,6 +946,12 @@ pub(super) fn run_group_action(app: &mut SolveApp, d: &mut ParamsDialog, all: &[
         }
     };
     d.error = None;
+    if command == "parameters.scale" {
+        d.redesign.scale = None;
+        let left: Vec<&str> = result["left"].as_array().into_iter().flatten().filter_map(|l| l["name"].as_str()).collect();
+        d.notice = (!left.is_empty()).then(|| tr!("parameters.scale.left", names = &left.join(", ")));
+        return;
+    }
     if command == "parameters.rename" {
         if let (Some(old), Some(new)) = (result["from"].as_str(), result["to"].as_str()) {
             renamed(app, d, old, new);
@@ -1024,6 +1038,61 @@ pub(super) fn edit_group_name(ctx: &egui::Context, d: &mut ParamsDialog) {
     } else if closed || action == ui_kit::Action::Cancel {
         d.group_name = None;
         d.error = None;
+    }
+}
+
+/// What Scale Parameters multiplies, and by what, as typed so far (#12028).
+pub(super) struct ScaleDraft {
+    /// The user parameters selected in the table; none: every one that is a length.
+    names: Vec<String>,
+    factor: String,
+    focus: bool,
+}
+
+fn open_scale(d: &mut ParamsDialog, all: &[Row]) {
+    let names = all.iter().filter(|r| r.source == "user" && d.redesign.selected.contains(&r.name)).map(|r| r.name.clone()).collect();
+    d.error = None;
+    d.redesign.scale = Some(ScaleDraft { names, factor: String::new(), focus: true });
+}
+
+pub(super) fn edit_scale(ctx: &egui::Context, d: &mut ParamsDialog) {
+    let Some(draft) = d.redesign.scale.as_mut() else { return };
+    let id = egui::Id::unique("sc_parameter_scale");
+    let (closed, action) = ui_kit::Confirm::new(id, "scale", tr!("cmd.parameters_scale"))
+        .actions(tr!("parameters.scale.apply"), tr!("ui.cancel"), None)
+        .show(ctx, !draft.factor.trim().is_empty(), |ui| {
+            let what = match draft.names.as_slice() {
+                [] => tr!("parameters.scale.every_length").to_owned(),
+                names => tr!("parameters.scale.selected", names = &names.join(", ")),
+            };
+            ui_kit::text(ui, &what, ui_kit::Text::Hint("scale_what"));
+            let response = ui_kit::cell_editor(ui, id.with("factor"), &mut draft.factor, tr!("parameters.scale.factor"), false);
+            if std::mem::take(&mut draft.focus) {
+                response.request_focus();
+            }
+            crate::scenario::publish_target("params:scale:factor", response.rect);
+            ui_kit::text(ui, tr!("parameters.scale.formulas"), ui_kit::Text::Hint("scale_formulas"));
+            if let Some(error) = &d.error {
+                ui_kit::text(ui, error, ui_kit::Text::Error("parameter_scale_error"));
+            }
+        });
+    if action == ui_kit::Action::Ok {
+        let mut params = json!({"factor": draft.factor.trim()});
+        if !draft.names.is_empty() {
+            params["names"] = json!(draft.names);
+        }
+        d.group_action = Some(("parameters.scale", params));
+    } else if closed || action == ui_kit::Action::Cancel {
+        cancel_scale(d);
+        d.error = None;
+    }
+}
+
+/// Close the Scale prompt. Its command may still wait for a running computation: that goes too.
+pub(super) fn cancel_scale(d: &mut ParamsDialog) {
+    d.redesign.scale = None;
+    if d.group_action.as_ref().is_some_and(|(command, _)| *command == "parameters.scale") {
+        d.group_action = None;
     }
 }
 
@@ -1138,6 +1207,7 @@ pub(super) fn bulk(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, 
             ui_kit::SelectionAction { label: tr!("parameters.redesign.pin"), icon: "star", enabled: named },
             ui_kit::SelectionAction { label: tr!("parameters.redesign.unpin"), icon: "star", enabled: named },
             ui_kit::SelectionAction { label: tr!("parameters.redesign.copy"), icon: "copy", enabled: true },
+            ui_kit::SelectionAction { label: tr!("parameters.scale.open"), icon: "scale", enabled: selected.iter().any(|r| r.source == "user") },
             ui_kit::SelectionAction {
                 label: solidcraft_ui_text::tr_label("Delete"),
                 icon: "delete",
@@ -1156,6 +1226,9 @@ pub(super) fn bulk(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, 
         ui.ctx().copy_text(ui_kit::write_tsv(&rows));
     }
     if bar.actions.get(3).is_some_and(|r| r.clicked()) {
+        open_scale(d, all);
+    }
+    if bar.actions.get(4).is_some_and(|r| r.clicked()) {
         let steps: Vec<_> = selected.iter().rev().map(|r| ("parameters.delete", json!({"name":r.name}))).collect();
         d.error = app.run_as_one(&steps).err();
     }

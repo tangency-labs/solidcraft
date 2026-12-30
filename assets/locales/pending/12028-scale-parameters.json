@@ -1,0 +1,92 @@
+{
+  "en": {
+    "cmd.parameters_scale": "Scale Parameters",
+    "parameters.scale.apply": "Scale",
+    "parameters.scale.every_length": "Multiplies every user parameter that is a length. To scale only some, select their rows first.",
+    "parameters.scale.factor": "Factor",
+    "parameters.scale.formulas": "Formulas that follow the others already stay as they are. A factor that uses a parameter, such as size, stays linked to it.",
+    "parameters.scale.left": "Not scaled: {names}",
+    "parameters.scale.open": "Scale Parameters…",
+    "parameters.scale.selected": "Multiplies {names}."
+  },
+  "de": {
+    "cmd.parameters_scale": "Parameter skalieren",
+    "parameters.scale.apply": "Skalieren",
+    "parameters.scale.every_length": "Multipliziert jeden Benutzerparameter, der eine Länge ist. Um nur einige zu skalieren, zuerst deren Zeilen auswählen.",
+    "parameters.scale.factor": "Faktor",
+    "parameters.scale.formulas": "Formeln, die den anderen schon folgen, bleiben unverändert. Ein Faktor, der einen Parameter verwendet, etwa size, bleibt mit ihm verknüpft.",
+    "parameters.scale.left": "Nicht skaliert: {names}",
+    "parameters.scale.open": "Parameter skalieren…",
+    "parameters.scale.selected": "Multipliziert {names}."
+  },
+  "fr": {
+    "cmd.parameters_scale": "Mettre les paramètres à l’échelle",
+    "parameters.scale.apply": "Mettre à l’échelle",
+    "parameters.scale.every_length": "Multiplie chaque paramètre utilisateur qui est une longueur. Pour n’en modifier que certains, sélectionnez d’abord leurs lignes.",
+    "parameters.scale.factor": "Facteur",
+    "parameters.scale.formulas": "Les formules qui suivent déjà les autres restent telles quelles. Un facteur qui utilise un paramètre, comme size, y reste lié.",
+    "parameters.scale.left": "Non mis à l’échelle : {names}",
+    "parameters.scale.open": "Mettre les paramètres à l’échelle…",
+    "parameters.scale.selected": "Multiplie {names}."
+  },
+  "ar": {
+    "cmd.parameters_scale": "تغيير مقياس المعلمات",
+    "parameters.scale.apply": "تغيير المقياس",
+    "parameters.scale.every_length": "يضرب كل معلمة مستخدم تمثل طولًا. لتغيير بعضها فقط، حدد صفوفها أولًا.",
+    "parameters.scale.factor": "المعامل",
+    "parameters.scale.formulas": "تبقى الصيغ التي تتبع غيرها كما هي. ويبقى المعامل الذي يستخدم معلمة، مثل size، مرتبطًا بها.",
+    "parameters.scale.left": "لم يتغير مقياسها: {names}",
+    "parameters.scale.open": "تغيير مقياس المعلمات…",
+    "parameters.scale.selected": "يضرب {names}."
+  },
+  "he": {
+    "cmd.parameters_scale": "שינוי קנה מידה של פרמטרים",
+    "parameters.scale.apply": "שינוי קנה מידה",
+    "parameters.scale.every_length": "מכפיל כל פרמטר משתמש שהוא אורך. כדי לשנות רק חלק מהם, בחרו קודם את השורות שלהם.",
+    "parameters.scale.factor": "מקדם",
+    "parameters.scale.formulas": "נוסחאות שכבר עוקבות אחרי האחרים נשארות כפי שהן. מקדם שמשתמש בפרמטר, למשל size, נשאר מקושר אליו.",
+    "parameters.scale.left": "לא שונה קנה המידה: {names}",
+    "parameters.scale.open": "שינוי קנה מידה של פרמטרים…",
+    "parameters.scale.selected": "מכפיל את {names}."
+  },
+  "ja": {
+    "cmd.parameters_scale": "パラメータを拡大縮小",
+    "parameters.scale.apply": "拡大縮小",
+    "parameters.scale.every_length": "長さのユーザーパラメータすべてに倍率を掛けます。一部だけにするには、先にその行を選択してください。",
+    "parameters.scale.factor": "倍率",
+    "parameters.scale.formulas": "他のパラメータにすでに従う式はそのまま残ります。size のようなパラメータを使った倍率は、そのパラメータに連動し続けます。",
+    "parameters.scale.left": "拡大縮小されなかったもの: {names}",
+    "parameters.scale.open": "パラメータを拡大縮小…",
+    "parameters.scale.selected": "{names} に倍率を掛けます。"
+  },
+  "ko": {
+    "cmd.parameters_scale": "매개변수 배율 조정",
+    "parameters.scale.apply": "배율 조정",
+    "parameters.scale.every_length": "길이인 사용자 매개변수를 모두 곱합니다. 일부만 조정하려면 먼저 해당 행을 선택하세요.",
+    "parameters.scale.factor": "배율",
+    "parameters.scale.formulas": "이미 다른 매개변수를 따르는 수식은 그대로 둡니다. size처럼 매개변수를 사용한 배율은 그 매개변수와 계속 연결됩니다.",
+    "parameters.scale.left": "배율이 조정되지 않음: {names}",
+    "parameters.scale.open": "매개변수 배율 조정…",
+    "parameters.scale.selected": "{names}에 곱합니다."
+  },
+  "vi": {
+    "cmd.parameters_scale": "Co giãn tham số",
+    "parameters.scale.apply": "Co giãn",
+    "parameters.scale.every_length": "Nhân mọi tham số người dùng là chiều dài. Để chỉ co giãn một số tham số, hãy chọn hàng của chúng trước.",
+    "parameters.scale.factor": "Hệ số",
+    "parameters.scale.formulas": "Các công thức đã đi theo tham số khác được giữ nguyên. Hệ số dùng một tham số, chẳng hạn size, vẫn liên kết với tham số đó.",
+    "parameters.scale.left": "Không co giãn: {names}",
+    "parameters.scale.open": "Co giãn tham số…",
+    "parameters.scale.selected": "Nhân {names}."
+  },
+  "zh": {
+    "cmd.parameters_scale": "缩放参数",
+    "parameters.scale.apply": "缩放",
+    "parameters.scale.every_length": "将所有长度类用户参数乘以该系数。如只需缩放其中一部分，请先选择对应的行。",
+    "parameters.scale.factor": "系数",
+    "parameters.scale.formulas": "已跟随其他参数的公式保持不变。使用参数（例如 size）的系数会与该参数保持关联。",
+    "parameters.scale.left": "未缩放：{names}",
+    "parameters.scale.open": "缩放参数…",
+    "parameters.scale.selected": "将 {names} 乘以该系数。"
+  }
+}
