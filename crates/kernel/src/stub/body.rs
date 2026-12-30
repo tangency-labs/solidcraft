@@ -51,6 +51,9 @@ use super::{NO_KERNEL, unanswered};
 use crate::{KernelError, Result};
 use solidcraft_kernel_api::continuity::{ContinuityReport, ContinuityTolerances, EdgePick};
 
+/// Each edge's faces and polyline.
+type EdgeSamples = Vec<(Vec<u32>, Vec<Vec3>)>;
+
 /// The stub's refusal of `what`: the operation's failure, in the stub's words.
 pub(crate) fn refused<T>(what: &str) -> Result<T> {
     Err(KernelError::Failed(format!("{what}: {NO_KERNEL}")))
@@ -514,6 +517,12 @@ impl Body {
     #[must_use]
     pub fn edge_faces_and_points(&self) -> Vec<(Vec<u32>, Vec<Vec3>)> {
         unanswered("Body::edge_faces_and_points", Vec::new())
+    }
+
+    /// As [`Body::edge_faces_and_points`], within a limit of points; none (counted) in the stub build.
+    #[must_use]
+    pub fn bounded_edge_faces_and_points(&self, _left: usize, _cancelled: impl Fn() -> bool) -> Option<Arc<EdgeSamples>> {
+        unanswered("Body::bounded_edge_faces_and_points", None)
     }
 
     /// The edge nearest `p` and how far it is.
