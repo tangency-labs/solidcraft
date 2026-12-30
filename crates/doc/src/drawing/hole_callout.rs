@@ -86,7 +86,7 @@ use solidcraft_kernel::affine;
 use crate::display_units::{DecimalMarker, NumberFormat};
 use crate::expr::{Kind, Value};
 use crate::thread_forms::ThreadHand;
-use crate::tolerance::DIAMETER_SIGN;
+use crate::tolerance::{DIAMETER_SIGN, DimensionStyle, DimensionValue, Repeat, Role, Tolerance, TolerancePresentation, format_dimension};
 use crate::{DocError, Document, Feature, FeatureKind, HoleKind, Mat, Model, ModelState, Operation, Result, display_units};
 
 /// The decimals a callout's numbers get unless asked for others: the one default dimensions take
@@ -223,6 +223,58 @@ pub struct TextStyle {
     /// The word a through hole's line ends with, in the content language (`THRU`, `DURCH`): the
     /// drawing message the engine reads in `language`, as a drawing's other printed words.
     pub through: String,
+}
+
+/// One length in a callout (#43555). Deviations are in millimetres, as on a dimension. Only the
+/// feature supplies the nominal. Without a decimals setting the callout's own precision applies.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MeasurementStyle {
+    pub decimals: Option<u8>,
+    pub tolerance: Option<super::dimension::DimensionTolerance>,
+}
+
+/// Styles follow named measurements, even when a thread adds a line or a recess changes shape.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Measurements {
+    pub pilot_diameter: Option<MeasurementStyle>,
+    pub counterbore_diameter: Option<MeasurementStyle>,
+    pub counterbore_depth: Option<MeasurementStyle>,
+}
+
+impl Measurements {
+    /// Check even a setting for a measurement absent from the current hole.
+    pub fn validate(&self) -> Result<()> {
+        for (name, setting) in self.settings() {
+            let Some(setting) = setting else { continue };
+            if setting.decimals.is_some_and(|n| n > MAX_DECIMALS) {
+                return Err(DocError::Invalid(format!("{name} decimals are 0 to {MAX_DECIMALS}")));
+            }
+            if let Some(tolerance) = &setting.tolerance {
+                tolerance.validate(false).map_err(|why| DocError::Invalid(format!("{name}: {why}")))?;
+                if matches!(tolerance, super::dimension::DimensionTolerance::Limits { .. }) {
+                    return Err(DocError::Invalid(format!("{name} needs deviations from the hole's nominal, not fixed limits")));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn settings(&self) -> [(&'static str, Option<&MeasurementStyle>); 3] {
+        [
+            ("pilot_diameter", self.pilot_diameter.as_ref()),
+            ("counterbore_diameter", self.counterbore_diameter.as_ref()),
+            ("counterbore_depth", self.counterbore_depth.as_ref()),
+        ]
+    }
+
+    /// What is left after the lengths the callout actually shows have taken their settings.
+    pub fn unused_warnings(&self) -> Vec<String> {
+        self.settings()
+            .into_iter()
+            .filter(|(_, setting)| setting.is_some_and(|s| s.decimals.is_some() || s.tolerance.is_some()))
+            .map(|(name, _)| format!("{name} is absent from the callout. Its settings were not applied."))
+            .collect()
+    }
 }
 
 /// Where a callout writes how many holes it describes, when more than one.
@@ -2277,9 +2329,21 @@ fn count_copies(st: &ModelState, id: u64, at: Vec3, dir: Vec3, r: f64) -> std::r
 /// then the counterbore or countersink. Both depths read from the face the hole starts on. A
 /// tapped hole whose thread runs its length is one line, the thread in place of the drill.
 pub fn text(c: &HoleCallout, style: &TextStyle) -> Result<Vec<String>> {
+    Ok(text_with_measurements(c, style, Measurements::default())?.lines)
+}
+
+/// Warnings belong to the settings, never to the printed note.
+pub struct CalloutText {
+    pub lines: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+/// As [`text`], with the requested precision and tolerance on each named length (#43555).
+pub fn text_with_measurements(c: &HoleCallout, style: &TextStyle, mut measurements: Measurements) -> Result<CalloutText> {
     style.validate()?;
-    let len = |mm: f64| length(mm, style).map(|shown| style.marker.written(&shown).into_owned());
-    let diameter = len(c.diameter)?;
+    measurements.validate()?;
+    let mut warnings = Vec::new();
+    let len = |mm: f64| length(mm, style, style.decimals).map(|shown| style.marker.written(&shown).into_owned());
     let (count, after) = match (c.count > 1, style.count) {
         (false, _) => (String::new(), String::new()),
         (true, CountPlace::Before) => (format!("{}× ", c.count), String::new()),
@@ -2290,6 +2354,12 @@ pub fn text(c: &HoleCallout, style: &TextStyle) -> Result<Vec<String>> {
     let thread_depth = match (c.thread_depth, &c.extent) {
         (Some(t), Extent::Blind { depth }) if t >= depth - 1e-9 * depth.max(1.0) => None,
         (t, _) => t,
+    };
+    let diameter = if c.thread.is_some() && thread_depth.is_none() {
+        // A full-depth thread replaces the drill. Keep checking the length as before.
+        len(c.diameter)?
+    } else {
+        measured_length("pilot_diameter", c.diameter, measurements.pilot_diameter.take(), style, &mut warnings)?
     };
     let extent = match c.extent {
         Extent::Through => format!(" {}", style.through),
@@ -2303,7 +2373,11 @@ pub fn text(c: &HoleCallout, style: &TextStyle) -> Result<Vec<String>> {
     };
     match c.form {
         Form::Simple | Form::Drilled { .. } => {}
-        Form::Counterbore { diameter, depth } => lines.push(format!("⌴ {DIAMETER_SIGN}{} ↧ {}", len(diameter)?, len(depth)?)),
+        Form::Counterbore { diameter, depth } => {
+            let bore = measured_length("counterbore_diameter", diameter, measurements.counterbore_diameter.take(), style, &mut warnings)?;
+            let depth = measured_length("counterbore_depth", depth, measurements.counterbore_depth.take(), style, &mut warnings)?;
+            lines.push(format!("⌴ {DIAMETER_SIGN}{bore} ↧ {depth}"));
+        }
         Form::Countersink { diameter, angle } => {
             lines.push(format!("⌵ {DIAMETER_SIGN}{} × {}°", len(diameter)?, style.marker.written(&degrees(angle)?)))
         }
@@ -2311,7 +2385,62 @@ pub fn text(c: &HoleCallout, style: &TextStyle) -> Result<Vec<String>> {
     if let Some(first) = lines.first_mut() {
         first.push_str(&after);
     }
-    Ok(lines)
+    warnings.extend(measurements.unused_warnings());
+    Ok(CalloutText { lines, warnings })
+}
+
+fn measured_length(name: &str, mm: f64, setting: Option<MeasurementStyle>, style: &TextStyle, warnings: &mut Vec<String>) -> Result<String> {
+    use super::dimension::{DimensionTolerance, is_symmetric, shown_leaves_tolerance, tolerance_places};
+    let setting = setting.unwrap_or_default();
+    let nominal = length(mm, style, setting.decimals.unwrap_or(style.decimals))?;
+    let Some(tolerance) = setting.tolerance else {
+        return Ok(style.marker.written(&nominal).into_owned());
+    };
+    // Use the precision the callout actually needed, including a fourth inch digit or the
+    // first significant digit of a small hole. The decimal mark is applied only on output.
+    let decimals = nominal.split_once('.').map_or(0, |(_, digits)| digits.len() as u8);
+    let scale = display_units::unit_scale(&style.units).0;
+    let (tolerance, tolerance_decimals) = match tolerance {
+        DimensionTolerance::PlusMinus { plus, minus } => {
+            let places = tolerance_places(decimals, [plus, minus], scale);
+            let shown = |v| display_units::format_value(v, Kind::Length, &style.units, places, &NumberFormat::default()).map(|n| n.value);
+            let (upper, lower) = (shown(plus)?, shown(-minus)?);
+            if upper <= lower || (plus != 0.0 && upper == 0.0) || (minus != 0.0 && lower == 0.0) {
+                return Err(DocError::Invalid(format!("{name} tolerance is too small to show with {MAX_DECIMALS} decimals")));
+            }
+            let tolerance = if is_symmetric(plus, minus) {
+                Tolerance::Symmetric { deviation: plus }
+            } else {
+                Tolerance::Deviations { upper: plus, lower: -minus }
+            };
+            (tolerance, places)
+        }
+        DimensionTolerance::Fit { fit } => (Tolerance::Fit { class: fit }, decimals),
+        DimensionTolerance::Limits { .. } => return Err(DocError::Invalid(format!("{name} cannot have fixed limits"))),
+    };
+    let value = DimensionValue {
+        nominal: mm,
+        kind: Kind::Length,
+        tolerance,
+        presentation: TolerancePresentation::Deviations,
+        role: Role::Normal,
+        indicator: None,
+        count: 1,
+        not_to_scale: false,
+    };
+    let number = NumberFormat { marker: style.marker, ..Default::default() };
+    let format = DimensionStyle { unit: style.units.clone(), number, decimals, tolerance_decimals, repeat: Repeat::Times };
+    let mut formatted = format_dimension(&value, &format)?;
+    // At a decimal tie the callout's length formatter can keep a different final digit
+    // from a dimension's. Adding a tolerance must never change that nominal (even to zero).
+    let shown = nominal.parse::<f64>().map_err(|_| DocError::Invalid(format!("cannot read the displayed {name}")))? / scale;
+    if let Some((upper, lower)) = value.tolerance.deviations()
+        && shown_leaves_tolerance(mm, shown, upper, lower)
+    {
+        warnings.push(format!("Rounding {name} puts its unrounded value outside the displayed tolerance."));
+    }
+    formatted.nominal = style.marker.written(&nominal).into_owned();
+    Ok(formatted.plain())
 }
 
 /// A thread's designation with its tolerance class and hand: the class after the size, then `LH`
@@ -2336,9 +2465,9 @@ fn designation(thread: &str, class: Option<&str>, hand: Option<ThreadHand>) -> S
 /// that would read 0 at the style's decimals takes the decimals that show its first significant
 /// digit instead (`⌀0.05`, never `⌀0`), as inch lengths already keep a meaningful fourth digit; one
 /// too small to show even with [`MAX_DECIMALS`] is refused.
-fn length(mm: f64, style: &TextStyle) -> Result<String> {
+fn length(mm: f64, style: &TextStyle, decimals: u8) -> Result<String> {
     let nonzero = |s: &str| s.bytes().any(|b| (b'1'..=b'9').contains(&b));
-    let shown = display_units::length_number(mm, &style.units, style.decimals);
+    let shown = display_units::length_number(mm, &style.units, decimals);
     if mm.is_nan() || mm <= 0.0 || nonzero(&shown) {
         return Ok(shown);
     }
@@ -2347,7 +2476,7 @@ fn length(mm: f64, style: &TextStyle) -> Result<String> {
     let value = mm * display_units::unit_scale(&style.units).0;
     let first = (-value.det_log10()).ceil();
     if first.is_finite() && first <= f64::from(MAX_DECIMALS) {
-        let first = (first.max(0.0) as u8).max(style.decimals);
+        let first = (first.max(0.0) as u8).max(decimals);
         for decimals in [first, first.saturating_add(1).min(MAX_DECIMALS)] {
             let shown = display_units::length_number(mm, &style.units, decimals);
             if nonzero(&shown) {
@@ -2404,6 +2533,24 @@ mod tests {
             start_face: String::new(),
             direction: [0.0, 0.0, -1.0],
         }
+    }
+
+    /// A tolerance never changes the digit a small hole kept at a rounding tie (#43555).
+    #[test]
+    fn callout_measurements_keep_the_nominal_at_a_decimal_tie() {
+        use super::super::dimension::DimensionTolerance;
+        let mut hole = callout(1, Extent::Through, Form::Simple);
+        hole.diameter = 0.005;
+        let style = style("mm", 2, "en");
+        let measurements = Measurements {
+            pilot_diameter: Some(MeasurementStyle { decimals: None, tolerance: Some(DimensionTolerance::PlusMinus { plus: 0.001, minus: 0.001 }) }),
+            ..Default::default()
+        };
+        let plain = text(&hole, &style).unwrap();
+        let toleranced = text_with_measurements(&hole, &style, measurements).unwrap();
+        assert_eq!(plain, ["⌀0.01 THRU"]);
+        assert_eq!(toleranced.lines, ["⌀0.01 ±0.001 THRU"]);
+        assert_eq!(toleranced.warnings.len(), 1);
     }
 
     /// With the count after, it closes the first line, `(xN)`, and the other lines have none.

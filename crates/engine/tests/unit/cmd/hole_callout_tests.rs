@@ -166,6 +166,135 @@ fn counterbore_and_countersink_callouts_keep_their_hole() {
     assert_eq!(lines(&callout_with(&mut s, "CB", None, json!({"units": "in", "decimals": 2}))), ["⌀0.2598 THRU", "⌴ ⌀0.4331 ↧ 0.2677"]);
 }
 
+fn bore_measurements() -> Value {
+    json!({"measurements": {
+        "pilot_diameter": {"decimals": 1, "tolerance": {"plus": 0.05, "minus": 0.05}},
+        "counterbore_diameter": {"decimals": 3, "tolerance": {"plus": 0.025, "minus": 0.015}},
+        "counterbore_depth": {"decimals": 0, "tolerance": {"plus": 0.1, "minus": 0}}
+    }})
+}
+
+#[test]
+fn callout_measurements_follow_the_hole_and_undo_without_changing_its_values() {
+    let mut s = crate::session();
+    counterbore_block(&mut s);
+    let plain = callout(&mut s, "MB");
+    let read = |s: &mut Session| callout_with(s, "MB", None, bore_measurements());
+    let first = read(&mut s);
+    assert_eq!(lines(&first), ["⌀8.5 ±0.05 ↧ 20.00", "⌴ ⌀16.000 +0.025/−0.015 ↧ 4 +0.1/0"]);
+    assert_eq!(first["callout"], plain["callout"]);
+    assert!(first.get("measurement_warnings").is_none());
+    assert_eq!(callout(&mut s, "MB"), plain);
+    run(&mut s, "timeline.edit", json!({"feature": "MB", "set": {"diameter": 9, "hole.cb_diameter": 17.25, "hole.cb_depth": 5}}));
+    let changed = read(&mut s);
+    assert_eq!(lines(&changed), ["⌀9.0 ±0.05 ↧ 20.00", "⌴ ⌀17.250 +0.025/−0.015 ↧ 5 +0.1/0"]);
+    assert_eq!(changed["callout"], callout(&mut s, "MB")["callout"]);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(read(&mut s), first);
+}
+
+#[test]
+fn callout_measurements_do_not_move_to_the_countersink_or_drill_depth() {
+    let mut s = crate::session();
+    counterbore_block(&mut s);
+    let read = |s: &mut Session| callout_with(s, "MB", None, bore_measurements());
+    let first = read(&mut s);
+    // The same feature id, and two lines with two numbers each just as before.
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": "MB", "command": "solid.hole", "params": {
+            "position": [15, 15, 30], "diameter": 8.5, "depth": 20, "type": "countersink", "cs_diameter": 16, "cs_angle": "90 deg"
+        }}),
+    );
+    let sunk = read(&mut s);
+    assert_eq!(sunk["hole"], first["hole"]);
+    assert_eq!(lines(&sunk), ["⌀8.5 ±0.05 ↧ 20.00", "⌵ ⌀16.00 × 90°"]);
+    let warnings = sunk["measurement_warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 2);
+    assert!(warnings[0].as_str().unwrap().contains("counterbore_diameter"));
+    assert!(warnings[1].as_str().unwrap().contains("counterbore_depth"));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(read(&mut s), first);
+    run(&mut s, "timeline.suppress", json!({"feature": "MB", "suppressed": true}));
+    let suppressed = read(&mut s);
+    assert_eq!(suppressed["status"], "suppressed");
+    assert_eq!(suppressed["measurement_warnings"].as_array().unwrap().len(), 3);
+    assert!(suppressed.get("text").is_none());
+}
+
+#[test]
+fn callout_measurements_leave_the_thread_and_count_alone() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 30}));
+    run(&mut s, "solid.hole", json!({"position": [15, 15, 30], "thread": "M8", "thread_class": "6H", "hand": "left", "depth": 20, "name": "T"}));
+    let setting = json!({"measurements": {"pilot_diameter": {"decimals": 1, "tolerance": {"fit": "H7"}}}});
+    let tapped = callout_with(&mut s, "T", None, setting.clone());
+    assert_eq!(lines(&tapped), ["M8-6H-LH ↧ 20.00"]);
+    assert!(tapped["measurement_warnings"][0].as_str().unwrap().contains("pilot_diameter"));
+    run(&mut s, "timeline.edit", json!({"feature": "T", "set": {"thread_depth": 10}}));
+    let short = callout_with(&mut s, "T", None, setting.clone());
+    assert_eq!(lines(&short), ["M8-6H-LH ↧ 10.00", "⌀6.8 H7 ↧ 20.00"]);
+    assert!(short.get("measurement_warnings").is_none());
+
+    let mut s = crate::session();
+    let ids = flange_with_points(&mut s);
+    let mut after = setting;
+    after["count"] = json!("after");
+    let six = callout_with(&mut s, "Holes", Some(&ids[0]), after);
+    assert_eq!(six["callout"]["count"], 6);
+    assert_eq!(lines(&six), ["⌀9.0 H7 THRU (x6)"]);
+}
+
+#[test]
+fn callout_measurements_take_the_mark_and_unit_and_warn_about_rounding() {
+    let mut s = crate::session();
+    counterbore_block(&mut s);
+    run(&mut s, "drawing.create", json!({"language": "de", "units": "mm"}));
+    run(&mut s, "drawing.set", json!({"profile": "iso_129_1"}));
+    let comma = callout_with(&mut s, "MB", None, bore_measurements());
+    assert_eq!(lines(&comma), ["⌀8,5 ±0,05 ↧ 20,00", "⌴ ⌀16,000 +0,025/−0,015 ↧ 4 +0,1/0"]);
+    let inch = callout_with(
+        &mut s,
+        "MB",
+        None,
+        json!({"units": "in", "measurements": {
+            "counterbore_depth": {"decimals": 1, "tolerance": {"plus": 0.001, "minus": 0.001}}
+        }}),
+    );
+    assert!(lines(&inch)[1].ends_with("↧ 0,1575 ±0,0010"), "{inch}");
+    let rounded = callout_with(
+        &mut s,
+        "MB",
+        None,
+        json!({"measurements": {
+            "pilot_diameter": {"decimals": 0, "tolerance": {"plus": 0.01, "minus": 0.01}}
+        }}),
+    );
+    assert!(rounded["measurement_warnings"][0].as_str().unwrap().contains("pilot_diameter"));
+    assert!(near(&rounded["callout"]["diameter"], 8.5));
+}
+
+#[test]
+fn callout_measurements_reject_unknown_lengths_invalid_tolerances_and_nominal_overrides() {
+    let mut s = crate::session();
+    counterbore_block(&mut s);
+    let feature = id_of(&s, "MB");
+    for settings in [
+        json!({"bore": {"decimals": 2}}),
+        json!({"pilot_diameter": {"nominal": 42}}),
+        json!({"counterbore_depth": {"decimals": 7}}),
+        json!({"counterbore_depth": {"tolerance": {"plus": 1}}}),
+        json!({"counterbore_diameter": {"tolerance": {"upper": 20, "lower": 18}}}),
+        json!({"counterbore_diameter": {"tolerance": {"plus": -1, "minus": 0}}}),
+        json!({"pilot_diameter": {"tolerance": {"fit": "not a fit"}}}),
+        json!({"pilot_diameter": {"tolerance": {"plus": 0.0000001, "minus": 0.0000001}}}),
+    ] {
+        let reply = s.execute("drawing.hole_callout", &json!({"feature": feature, "measurements": settings}));
+        assert!(reply.is_err(), "{settings} gave {reply:?}");
+    }
+}
+
 /// The flange's 6 points, 60° apart on a Ø95 circle from (47.5, 0): 47.5 · √3/2 = 41.13620667976083.
 const POINTS: [(f64, f64); 6] =
     [(47.5, 0.0), (23.75, 41.13620667976083), (-23.75, 41.13620667976083), (-47.5, 0.0), (-23.75, -41.13620667976083), (23.75, -41.13620667976083)];
