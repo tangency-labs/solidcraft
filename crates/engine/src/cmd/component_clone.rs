@@ -1614,6 +1614,14 @@ fn build_to(
             pending_anchor_rebinds.push((f.id, feat_index));
         }
         transfer_into_copy(&mut f.kind, &components, &occurrences)?;
+        if let FeatureKind::Pattern { pattern: solidcraft_doc::PatternKind::Follow { placement, .. }, .. } = &mut f.kind
+            && let FeatureKind::Pattern { pattern: solidcraft_doc::PatternKind::Follow { placement: old_placement, .. }, .. } = &old.kind
+            // One that does not lead through the copied component is of holes that stay where they are.
+            && (component == 0 || old_placement.iter().any(|id| source.occurrences.iter().any(|o| o.id == *id && o.component == component)))
+            && !old_placement.is_empty()
+        {
+            *placement = cloned_path(source, old_placement, component, &clone_path, &occurrences)?;
+        }
         if let FeatureKind::Emboss { face: Some(face), .. } = &mut f.kind
             && !face.path.is_empty()
             && let FeatureKind::Emboss { face: Some(old_face), .. } = &old.kind
@@ -2708,8 +2716,9 @@ fn transfer_into_copy(kind: &mut FeatureKind, components: &BTreeMap<u64, u64>, o
         for seed in seeds.iter_mut() {
             *seed = *occurrences.get(seed).ok_or_else(|| bad(CMD, "a patterned placement is outside the copied graph"))?;
         }
-        if let solidcraft_doc::PatternKind::Follow { placement, holes, .. } = pattern {
+        if let solidcraft_doc::PatternKind::Follow { placement, holes, stood, .. } = pattern {
             holes.clear();
+            *stood = None;
             // The holes come along with the placement they are in, or stay where they are.
             for id in placement.iter_mut() {
                 *id = occurrences.get(id).copied().unwrap_or(*id);

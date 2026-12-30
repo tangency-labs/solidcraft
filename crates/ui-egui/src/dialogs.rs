@@ -6093,8 +6093,13 @@ fn switch_pattern_type(d: &mut Dialog, session: &Session, cur: usize, ty: usize)
         ),
     };
     let mut next = d.pattern_drafts.remove(&ty).unwrap_or_else(|| PatternDraft { kind, inputs, extra: Map::new() });
+    let edits_components = edits_components(d, session);
     if let (Some(slot), Some(objects)) = (next.inputs.first_mut(), objects) {
         *slot = objects;
+        // The Components field of an edited pattern takes what it does when the step is opened ([`for_feature`]).
+        if edits_components {
+            slot.accept = if ty == FOLLOW_PATTERN_TYPE { selection::OCCURRENCES } else { BODIES };
+        }
     }
     // The Quantity typed, and the pitch a rectangular and a path pattern share, stay as typed
     // when the pattern type changes (owner, 2026-12-17). A path pattern's `spacing` is its pitch
@@ -17612,8 +17617,11 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     inp.label = objects_label(inp.accept);
                     inp.items = ids.iter().map(|id| Sel::Feature { id: *id }).collect();
                 } else if !component_sels.is_empty() {
-                    // Same accept as Align of components: bodies/occurrences resolve to placements.
-                    inp.accept = BODIES;
+                    // Same accept as Align of components: bodies/occurrences resolve to placements. Follow
+                    // Pattern takes components only, as in a new one.
+                    if !matches!(pattern, PatternKind::Follow { .. }) {
+                        inp.accept = BODIES;
+                    }
                     inp.label = "Components";
                     inp.items = component_sels;
                 } else {

@@ -1866,7 +1866,7 @@ pub struct Session {
     /// ([`solidcraft_doc::bom::renumbered_views`]). Cleared as each outermost command starts.
     pub(crate) numbered_views: Vec<(u64, solidcraft_doc::bom::View)>,
     /// What to say of the joints on copies a component pattern took away, in the reply of the command
-    /// that made it do so ([`Session::note_joints_of_removed_copies`]). Cleared as each outermost command starts.
+    /// that made it do so ([`Session::note_joints_of_removed_copies`]), or of the next one when none was running.
     pub(crate) joints_of_removed_copies: Vec<String>,
     sketch_finish_sequence: u64,
     sketch_finish_pending: bool,
@@ -5332,9 +5332,17 @@ impl Session {
         false
     }
 
+    /// Remove `copies`, which a component pattern no longer makes, and keep their joints for the command's reply.
+    pub(crate) fn remove_pattern_copies(&mut self, copies: &std::collections::BTreeSet<u64>) {
+        let mut doc = (*self.doc).clone();
+        doc.remove_occurrences(copies);
+        self.note_joints_of_removed_copies(&doc);
+        *self.doc_mut() = doc;
+    }
+
     /// Keep, for the command's reply, the joints that `placed`, the design with its component patterns
     /// placed again, no longer has: each was on a copy that went away (#39271).
-    fn note_joints_of_removed_copies(&mut self, placed: &Document) {
+    pub(crate) fn note_joints_of_removed_copies(&mut self, placed: &Document) {
         if placed.assembly.joints.len() == self.doc.assembly.joints.len() {
             return;
         }
@@ -7175,9 +7183,8 @@ impl Session {
         if outermost && live.is_none() {
             self.watch_kept_bodies(false);
         }
-        if outermost {
-            self.joints_of_removed_copies.clear();
-        }
+        // Those an evaluation put off until this command took away are told with its reply.
+        let told_before = self.joints_of_removed_copies.len();
         let world_picks = frames::take_host_world_picks() || outermost;
         let mut mapped = if world_picks { frames::prepare_world_picks(self, spec.id, params)? } else { None };
         let _copy_context = world_picks.then(|| frames::copy_context(spec.id, mapped.as_mut()));
@@ -7556,6 +7563,7 @@ impl Session {
                 Ok(v)
             }
             Err(e) => {
+                self.joints_of_removed_copies.truncate(told_before);
                 if let Some(form) = form_before {
                     self.forms_prototype = form;
                     self.active_component = active_before.0;

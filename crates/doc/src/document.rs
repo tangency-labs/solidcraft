@@ -6786,10 +6786,24 @@ pub enum PatternKind {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         holes: Vec<PatternAddress>,
         /// Set while the pattern leaves out `seat`: the components are not shown then, and every hole
-        /// has a copy. The frame of the pattern they were last placed in.
+        /// has a copy.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        waiting: bool,
+        /// Where the hole and the components were when the copies were last placed: components no joint holds
+        /// go with their hole by what it moved since. `None` until the copies are placed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        waiting: Option<Box<crate::Mat>>,
+        stood: Option<Box<StoodInHole>>,
     },
+}
+
+/// Where the components of a [`PatternKind::Follow`] and the hole they sit in were, in the frame of the
+/// component the pattern belongs to.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct StoodInHole {
+    /// Takes the hole the pattern copies to the one the components sit in.
+    pub(crate) hole: crate::Mat,
+    /// The placement copied for each listed component; `None` for one that had none.
+    pub(crate) parts: Vec<Option<crate::Mat>>,
 }
 
 pub use solidcraft_sketch::PatternDistance;

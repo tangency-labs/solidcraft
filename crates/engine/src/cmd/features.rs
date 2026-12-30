@@ -361,7 +361,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(concat!(
             "components: [names] | occurrences: [occurrence paths] (the parts in one hole: a screw, its washer); ",
             "pattern: name or id of the Rectangular or Circular Pattern of features that made the holes, in this design; ",
-            "every hole that pattern makes gets a copy, wherever the first one sits: count, spacing, direction and left out copies are that pattern's, now and after it changes",
+            "each copy that pattern makes of the hole they sit in gets one, wherever the first one sits: count, spacing, direction and left out copies are that pattern's, now and after it changes",
             feature_common_doc!(),
         )),
     CommandSpec::new("solid.pattern.path", "Pattern on Path", crate::checked!("solid.pattern.path", pattern_path)).begins_edit()
@@ -7042,7 +7042,13 @@ fn pattern_follow(s: &mut Session, p: &Value) -> Result<Value> {
             .map_err(|e| bad(cmd, e.to_string()))?,
     };
     let mats = solidcraft_doc::pattern_matrices(&s.doc, &s.model.state(), &pattern).map_err(|e| bad(cmd, e.to_string()))?;
-    if previous.is_none() && s.doc.occurrences.len().saturating_add(components.len().saturating_mul(mats.len())) > solidcraft_doc::MAX_OCCURRENCES {
+    // An edit takes the room of the copies it had.
+    let had = match previous {
+        Some(FeatureKind::Pattern { occurrences, .. }) => occurrences.len(),
+        _ => 0,
+    };
+    let others = s.doc.occurrences.len().saturating_sub(had);
+    if others.saturating_add(components.len().saturating_mul(mats.len())) > solidcraft_doc::MAX_OCCURRENCES {
         return Err(solidcraft_doc::DocError::Invalid("too many occurrences".into()).into());
     }
     let mut reply = add_feature(

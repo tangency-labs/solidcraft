@@ -2322,10 +2322,11 @@ fn path_required(schema: &mut Schema) {
     require(schema, "count");
 }
 
-/// Place components in every hole of a Rectangular or Circular Pattern of features (#39271): put one
-/// screw in a hole, and the other holes get theirs. The pattern keeps no count or spacing of its own:
-/// more holes get their screws, fewer leave none behind, and a hole left out has none. Give `components`
-/// or `occurrences`. One undo step.
+/// Place components in each copy that a Rectangular or Circular Pattern of features makes of the hole they
+/// sit in (#39271): put one screw in a hole, and its copies get theirs. The pattern keeps no count or spacing
+/// of its own: more copies get their screws, fewer leave none behind, and one left out has none. Where the
+/// pattern copies several holes, each needs a screw and a pattern of its own. Give `components` or
+/// `occurrences`. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PatternFollowParams {
