@@ -791,10 +791,14 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   on the plane along the mated edge, so it crosses the plane a second time away from it (the
   far side of a cylinder lying through the plane), and the merge finds that cut
   (`opening_cuts_again`, `p1.rs`). When it leaves two or more finite regions,
-  an inset solid offset keeps those `cavity::is_cavity_region` finds cavity: a region with a face
+  an inset solid offset keeps those `cavity::region_sides` finds cavity: a region with a face
   that has the input's face one wall behind it and none with it one wall ahead (a point solve
   along the normal). If all or none are cavity, every region is kept. This is a local test, not
-  S4's winding number.
+  S4's winding number. The inset of a whole solid (no open face) also drops every region turned
+  inside out, a lone one too: past half the body's thickness its two sides' offsets pass through
+  each other and close one. A face of such a region has the input's face one wall ahead, so the
+  points of the region beside it are nearer the input than the wall, which no point of an inset
+  is. With no other region the inset is empty.
 - **A wall carried on past its floor** (`crossing_loops.rs`, `extend_walls_across`). Two pockets
   with floors at different heights overlap, and a corner c of the deeper one stands on the higher
   one's floor just short of that pocket's wall W. The insets of the two walls at c meet at a mitre,
@@ -863,6 +867,19 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   are asked only until one lies in the hollow), and one so narrow beside the wall that some wall
   run on holds every point in it
   (`a_shell_never_comes_out_without_its_main_hollow`, `solidcore-ops/src/offset/tests.rs`).
+- **A ledge narrower than the wall, beside an opening** (`offset_executive/narrow_ledge.rs`).
+  Where an open face stands on a flat ledge and a side turns down from the
+  ledge's other end, nearer than the wall, the side's inset passes the opening, and the piece of the
+  ledge's inset between them winds round the other way. It is under the opening, so it was kept
+  as a floor of the hollow, and left the hollow nearer to the side than the wall. The hollow
+  ends at the ledge's own level there: the piece is moved back to it, and the side's inset is
+  carried on up to it. Where two such ledges meet, as at a rib flush with the side, both move,
+  with the line they share. Only planes square on the ledge are read, and only where the side's
+  wall runs straight on: a rib whose front stands elsewhere than the side makes a corner no
+  straight piece closes, and is left as it was. `wall_room::wall_kept` lets the hollow be as near to
+  the side as the ledge is wide, at the edge the two share and nowhere else
+  (`a_lid_opened_beside_a_window_keeps_its_wall_over_the_ledge_between_them`,
+  `solidcore-ops/tests/shell_leg_beside_slot.rs`).
 - **The loop gaps** (`offset_executive/step_gaps.rs`, `close_loop_gaps`): where an input vertex's
   faces' offsets do not meet in one point, a face's loop has a gap between its two edges at the
   vertex. Where the gap's end lies on the other edge, that edge is trimmed to it and the vertex
@@ -1683,6 +1700,15 @@ Under a feature taken off, the wall may not come out thicker than asked (`thicke
 That is measured to the faces that stay closed only: an open face is no outside of the wall
 (solidcraft#43217).
 
+Round bosses that overlap keep their hollows joined only while the wall leaves their insets
+crossing. Past that each boss holds a column of its own, and a shared top would need a disc for
+each, which the offset cannot make: it keeps every face's loops. For bosses in a row or a tree,
+`shell_with_parted_columns` takes them off, shells the rest, joins them back on solid and cuts the
+columns out. `parted_row` first proves that every point of a column is at least the wall from every
+face. It leaves alone a ring of bosses, insets that just touch, and a body that is no manifold
+solid because two bosses only touch along a line (`bosses_whose_insets_part_get_a_hollow_each`,
+`solidcore-ops/src/offset/tests.rs`).
+
 **The parts of an opened flat end** (`offset/flat_ends.rs`, `Body::rest_of_flat_ends`). Two bars
 from one point that still overlap at their far ends each pass through the other's flat end, so each
 end is two flat faces on one plane that meet at two corners only. Opened at the large faces alone,
@@ -1877,7 +1903,7 @@ local operation.
   one that only touches its side, is the cause. A local operation uses its fixed bound instead.
 - **Check the side and the regions.** A face use opposite its surface negates the distance
   (`faceuse_offset_with_backend`). An inset that keeps a sliver region: check
-  `cavity::is_cavity_region`'s verdict for each finite region of the merge (asked only with two
+  `cavity::region_sides`' verdict for each finite region of the merge (a shell asks only with two
   or more finite regions, §5.2).
 - **Look at the tolerances.** Edge tolerances far above the body's after an offset mean a face
   was built across a collapse or a fold; run `cargo run --release -p diagnostics -- FILE.smb --out

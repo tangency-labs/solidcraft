@@ -6537,7 +6537,7 @@ fn fields_of_one_purpose_take_the_same_picks() {
     const EXCEPTIONS: [&str; 2] = ["construct.plane.axis_point: Axis", "solid.living_hinge: Anchor"];
     let kinds = |purpose| match purpose {
         Purpose::Other => None,
-        Purpose::Axis => Some(selection::AXIS_PICKS),
+        Purpose::Axis | Purpose::Direction => Some(selection::AXIS_PICKS),
         Purpose::Point => Some(selection::POINT_PICKS),
     };
     let h = fixture();
