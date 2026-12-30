@@ -1701,6 +1701,7 @@ mod tests {
                     region: Some(Arc::new(vec![corners.map(|[x, y, z]| [x, y, z, 0.5, 0.5])])),
                     moved_by: vec![picture_slot],
                     tiled: true,
+                    vanishes: false,
                 });
             }
             scene

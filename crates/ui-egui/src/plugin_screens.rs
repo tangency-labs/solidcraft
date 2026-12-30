@@ -689,6 +689,7 @@ pub(crate) fn gpu_images(app: &mut SolveApp) -> Vec<GpuImage> {
                         region: None,
                         moved_by: Vec::new(),
                         tiled: false,
+                        vanishes: false,
                     });
                     continue;
                 }
@@ -709,6 +710,7 @@ pub(crate) fn gpu_images(app: &mut SolveApp) -> Vec<GpuImage> {
                             region: None,
                             moved_by: Vec::new(),
                             tiled: false,
+                            vanishes: false,
                         });
                     }
                 }

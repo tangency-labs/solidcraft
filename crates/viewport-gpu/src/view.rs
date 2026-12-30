@@ -1715,6 +1715,9 @@ pub struct GpuImage {
     /// [`bead_texture`]), drawn with mip levels so it fades, not shimmers, as it gets smaller.
     /// Off: a reference image, clamped to its edges.
     pub tiled: bool,
+    /// A tiled picture that goes clear as it gets smaller, instead of leaving its mean colour on the
+    /// face (a thread's grooves, [`thread_texture`]).
+    pub vanishes: bool,
 }
 
 /// Texture dimensions are adapter limits, independently of the source image's tracing grid.
@@ -4243,7 +4246,10 @@ impl ImageBinding {
         if !canvas_image_bytes_fit(img.size, img.rgba.len(), device.limits().max_texture_dimension_2d) {
             return None;
         }
-        let levels = if img.tiled { bead_texture::mip_levels(img.size, &img.rgba) } else { Vec::new() };
+        let mut levels = if img.tiled { bead_texture::mip_levels(img.size, &img.rgba) } else { Vec::new() };
+        if img.vanishes {
+            thread_texture::vanish(&mut levels);
+        }
         let tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("sc_image"),
             size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
@@ -8499,6 +8505,7 @@ mod tests {
             region: None,
             moved_by: Vec::new(),
             tiled: false,
+            vanishes: false,
         }
     }
 
@@ -9481,6 +9488,7 @@ mod glass_tests {
                 region: Some(Arc::new(vec![tri])),
                 moved_by: Vec::new(),
                 tiled: true,
+                vanishes: false,
             }
         };
         let scene = |numbers: Option<[f32; 12]>, rgba: [u8; 4], class: TriClass| {

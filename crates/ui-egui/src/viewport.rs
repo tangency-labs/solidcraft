@@ -5716,6 +5716,7 @@ fn bead_images(
             region: None,
             moved_by: Vec::new(),
             tiled: true,
+            vanishes: false,
         });
     }
     for (key, mut more) in tris {

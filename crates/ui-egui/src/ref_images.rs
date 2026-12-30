@@ -283,6 +283,7 @@ pub fn gpu_images(app: &SolveApp) -> Vec<GpuImage> {
                 region: region.clone(),
                 moved_by: Vec::new(),
                 tiled: false,
+                vanishes: false,
             };
             // Keep the mask next to its reference image so later images retain their draw order;
             // it covers the same part of the picture.
@@ -473,6 +474,7 @@ mod codec_tests {
             region: None,
             moved_by: Vec::new(),
             tiled: false,
+            vanishes: false,
         };
         let first = super::trace_texture(&h.ctx, &image);
         image.version += 1;
