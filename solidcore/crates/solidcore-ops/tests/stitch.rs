@@ -1188,6 +1188,68 @@ fn sheets_kept_two_sided_leave_the_joint_that_would_turn_them_over_open() {
     }
 }
 
+/// The plate's halves with a slot 10 long in the near one and one 20 long in the other, sewn to each
+/// other, and the wall on their line with an S-shaped edge over the longer slot: it has the ends of the
+/// near half's edge there and crosses it at its middle, and is up to 0.87 off it elsewhere, so the two
+/// are never glued. It holds nothing free: the wall is joined to the far half over the shorter slot. Of the
+/// near half's 10 edges and the far one's 10 they share 3, and the wall's 8 share 1: 24. An S of `1e-9`,
+/// within the tolerance, is the longer joint, and the shorter slot's is left open: 24 again.
+#[test]
+fn an_edge_that_only_crosses_another_at_its_middle_holds_no_joint_free() {
+    all_fixes();
+    let wall = |rise: f64| {
+        let line = |start: [f64; 3], end: [f64; 3]| Curve::Line { start, end };
+        let at = |x: f64, z: f64| [x, 30.0, z];
+        let third = 20.0 / 3.0;
+        let bent = Curve::Nurbs {
+            degree: 3,
+            points: vec![
+                [50.0, 30.0, 0.0, 1.0],
+                [50.0 + third, 30.0, rise, 1.0],
+                [50.0 + 2.0 * third, 30.0, -rise, 1.0],
+                [70.0, 30.0, 0.0, 1.0],
+            ],
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        };
+        planar_faces(&[
+            line(at(0.0, 0.0), at(50.0, 0.0)),
+            bent,
+            line(at(70.0, 0.0), at(90.0, 0.0)),
+            line(at(90.0, 0.0), at(90.0, 20.0)),
+            line(at(90.0, 20.0), at(0.0, 20.0)),
+            line(at(0.0, 20.0), at(0.0, 0.0)),
+        ])
+        .unwrap()
+    };
+    // Where along the line each edge two faces share runs, to 1e-6.
+    let sewn = |b: &Body| -> Vec<[f64; 2]> {
+        let (record, _) = b.to_record().unwrap();
+        let mut along: Vec<[f64; 2]> = Vec::new();
+        let open = open_edges(b).unwrap();
+        for (i, e) in record.edges.iter().enumerate() {
+            if !open.contains(&i) {
+                let x = |v: u32| record.vertices[v as usize].point[0];
+                let mut x = e.vertices.map(|v| (x(v) * 1e6).round() / 1e6);
+                x.sort_by(f64::total_cmp);
+                along.push(x);
+            }
+        }
+        along.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        along
+    };
+    let (halves, _) = slotted([10.0, 20.0], [50.0, 70.0]);
+    for (rise, joined) in [(3.0, [10.0, 20.0]), (1e-9, [50.0, 70.0])] {
+        let wall = wall(rise);
+        for sheets in [[&halves, &wall], [&wall, &halves]] {
+            let (b, _) = stitch_two_sided(gather(&sheets).unwrap(), 1e-6, false).unwrap();
+            assert_eq!(b.counts().unwrap(), [3, 24, 16], "{rise}");
+            let mut want = vec![[0.0, 10.0], [20.0, 50.0], [70.0, 90.0], joined];
+            want.sort_by(|a, b| a[0].total_cmp(&b[0]));
+            assert_eq!(sewn(&b), want, "{rise}");
+        }
+    }
+}
+
 /// Both rules at once: the four sheets of #38412 and a solid box in each of the five places, kept
 /// two-sided. No ring of the four turns over (A, W1 and W2 meet at a corner), so no joint is held
 /// back, and the floors are joined to each other and face up as [`stitch_sheets`] makes them

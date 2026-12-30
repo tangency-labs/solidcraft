@@ -31,7 +31,7 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use super::p2::RadialGlue;
+use super::p2::{along_each_other, RadialGlue};
 use crate::curve::curve::Curve;
 use crate::error::EntityRef;
 use crate::geom::global_solver::SolverOperation;
@@ -177,12 +177,22 @@ impl Hanging {
     /// before any edge is glued: of the joints that cannot all be made the longest are kept, whatever
     /// order the faces and edges come in. A joint is all the edges at which two faces meet the same way
     /// up; of two as long the one that comes first in space goes first.
-    pub(super) fn join_longest(&mut self, k: &mut Kernel, b: &Brep, tolerance: f64) -> Result<()> {
+    ///
+    /// Two edges lie on each other where `stitch` would glue them
+    /// ([`Stitch::lie_together`](super::p1::Stitch::lie_together), the check it makes itself), so that no
+    /// joint is held free for a pair it then passes over.
+    pub(super) fn join_longest(
+        &mut self,
+        k: &mut Kernel,
+        b: &Brep,
+        stitch: &super::p1::Stitch<'_>,
+    ) -> Result<()> {
         struct Joint {
             hinge: Hinge,
             length: f64,
             first: [f64; 3],
         }
+        let tolerance = stitch.stitch_tol_3d();
         // in steps of the tolerance, so that rounding does not decide
         let steps = |x: f64| (x / tolerance).round();
         let before = |a: &[f64; 3], b: &[f64; 3]| {
@@ -190,18 +200,9 @@ impl Hanging {
             order.fold(Ordering::Equal, Ordering::then)
         };
         let mut joints: BTreeMap<([FaceId; 2], bool), Joint> = BTreeMap::new();
-        for (e, other, at) in lone_pairs(k, b, tolerance)? {
+        for (e, other, orientation) in lone_pairs(k, b, stitch)? {
             let interval = edge::interval(b, e)?;
-            let here = curve_of(b, e)?.evaluate(k, interval.mid(), 1, true, true)?;
-            let there = curve_of(b, other)?.evaluate(k, at, 1, true, true)?;
-            let (Some(p), Some(d), Some(o)) = (here.first(), here.get(1), there.get(1)) else {
-                continue;
-            };
-            let orientation = if d.dot(*o) < 0.0 {
-                OrientType::Opposite
-            } else {
-                OrientType::Same
-            };
+            let p = curve_of(b, e)?.evaluate_point(k, interval.mid())?;
             let Some(hinge) = Self::hinge(b, e, other, orientation)? else {
                 continue;
             };
@@ -248,10 +249,14 @@ impl Hanging {
     }
 }
 
-/// Every two lamina edges of `b` between the same vertices that lie on each other at `e`'s middle, to
-/// `tolerance` or their own tolerances, with no third there: the first, the second, and the
-/// parameter of the second at that middle.
-fn lone_pairs(k: &mut Kernel, b: &Brep, tolerance: f64) -> Result<Vec<(EdgeId, EdgeId, f64)>> {
+/// Every two lamina edges of `b` between the same vertices that `stitch` takes for one, whichever of
+/// them it comes to first ([`Stitch::lie_together`](super::p1::Stitch::lie_together)), with no third
+/// there: the first, the second, and whether the second runs the way of the first.
+fn lone_pairs(
+    k: &mut Kernel,
+    b: &Brep,
+    stitch: &super::p1::Stitch<'_>,
+) -> Result<Vec<(EdgeId, EdgeId, OrientType)>> {
     let mut between: BTreeMap<[VertexId; 2], Vec<EdgeId>> = BTreeMap::new();
     for e in bp1::edges(b, None)? {
         if !edge::is_lamina(b, e)? {
@@ -264,20 +269,26 @@ fn lone_pairs(k: &mut Kernel, b: &Brep, tolerance: f64) -> Result<Vec<(EdgeId, E
     }
     let mut pairs = Vec::new();
     for edges in between.into_values() {
+        // The edges lying on each one, by their places in the list.
+        let mut on: Vec<Vec<(usize, OrientType)>> = Vec::with_capacity(edges.len());
         for (i, &e) in edges.iter().enumerate() {
-            let middle = curve_of(b, e)?.evaluate_point(k, edge::interval(b, e)?.mid())?;
-            let mut on = Vec::new();
-            for (j, &other) in edges.iter().enumerate() {
-                if j != i {
-                    if let Some(t) = parameter_at(k, b, other, middle, tolerance)? {
-                        on.push((j, other, t));
-                    }
+            let mut there = Vec::new();
+            for (j, &other) in edges.iter().enumerate().filter(|(j, _)| *j != i) {
+                if let Some(lying) = stitch.lie_together(k, b, [e, other], &mut None)? {
+                    there.push((j, lying.orientation));
                 }
             }
+            on.push(there);
+        }
+        for (i, (&e, there)) in edges.iter().zip(&on).enumerate() {
+            let &[(j, orientation)] = there.as_slice() else {
+                continue;
+            };
+            let back = on.get(j).map(Vec::as_slice);
             // each pair is met from both its edges
-            if let [(j, other, t)] = on[..] {
-                if i < j {
-                    pairs.push((e, other, t));
+            if let (true, Some(&[(back, _)]), Some(&other)) = (i < j, back, edges.get(j)) {
+                if back == i {
+                    pairs.push((e, other, orientation));
                 }
             }
         }
@@ -312,9 +323,10 @@ impl OpenEdge {
 /// and are not sewn. In each pair the one earlier in the list comes first; the pairs are in order.
 ///
 /// It is the measure the sewing itself pairs edges by where it keeps sheets two-sided: the same ends, and
-/// the middle of each on the other, to `tolerance`. Unlike there the ends need not be shared vertices,
-/// and every pair is listed where more than two edges lie on each other. An edge without a curve, or
-/// whose curve has no point at its ends or middle, is in no pair.
+/// the middle of each on the other, and no more than `tolerance` (or their own tolerances) apart along
+/// their length. Unlike there the ends need not be shared vertices, and every pair is listed where more
+/// than two edges lie on each other. An edge without a curve, or whose curve has no point at its ends or
+/// middle, is in no pair.
 ///
 /// # Errors
 /// A dangling id, a cancellation, or a curve the kernel can't drop a point on yet.
@@ -359,10 +371,25 @@ pub fn open_edges_on_each_other(
         k.check_cancelled(OP)?;
         let beside = open.iter().skip(i + 1);
         for o in beside.take_while(|o| o.from() - e.from() <= tolerance) {
-            if e.same_ends(o, tolerance)
-                && parameter_at(k, b, o.id, e.middle, tolerance)?.is_some()
-                && parameter_at(k, b, e.id, o.middle, tolerance)?.is_some()
+            if !e.same_ends(o, tolerance)
+                || parameter_at(k, b, e.id, o.middle, tolerance)?.is_none()
             {
+                continue;
+            }
+            let Some(at) = parameter_at(k, b, o.id, e.middle, tolerance)? else {
+                continue;
+            };
+            let own = edge::tolerance(b, e.id)? + edge::tolerance(b, o.id)?;
+            let within = if own > tolerance { own } else { tolerance };
+            let along = along_each_other(
+                k,
+                (curve_of(b, e.id)?, &edge::interval(b, e.id)?),
+                (curve_of(b, o.id)?, &edge::interval(b, o.id)?),
+                at,
+                within,
+                false,
+            )?;
+            if along.distance <= within {
                 pairs.push([e.index.min(o.index), e.index.max(o.index)]);
             }
         }

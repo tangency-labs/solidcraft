@@ -1045,7 +1045,8 @@ type Stretch = (f64, f64, Vec3);
 /// line can have several such pairs: two plates in line under one long wall, or a plate that another
 /// wall parts.
 ///
-/// The kernel's cancel token is polled before each side of a sheet marked.
+/// The kernel's cancel token is polled before each side of a sheet marked, and as the stretches along
+/// it are held against each other ([`shared`]).
 ///
 /// # Errors
 /// [`SolidError::InvalidInput`] for a sheet of fewer than three or more than [`MAX_CORNERS`]
@@ -1082,7 +1083,7 @@ pub fn sewn_first(kernel: &Kernel, sheets: &[(Vec<Point3>, bool)]) -> Result<Vec
             // Each other sheet's sides along this one's.
             let mut beside: Vec<(usize, Vec<Stretch>)> = Vec::new();
             for (s, (corners, _)) in sheets.iter().enumerate().filter(|(s, _)| *s != w) {
-                let theirs = shared(&mine, &on_the_line(corners, (a, u), zone), zone);
+                let theirs = shared(kernel, &mine, &on_the_line(corners, (a, u), zone), zone)?;
                 if !theirs.is_empty() {
                     beside.push((s, theirs));
                 }
@@ -1091,7 +1092,7 @@ pub fn sewn_first(kernel: &Kernel, sheets: &[(Vec<Point3>, bool)]) -> Result<Vec
             let along = |on: &[Stretch]| on.iter().map(|(from, to, _)| to - from).sum::<f64>();
             for (at, (x, on_x)) in beside.iter().enumerate() {
                 for (y, on_y) in beside.iter().skip(at + 1) {
-                    let pieces = shared(on_x, on_y, zone);
+                    let pieces = shared(kernel, on_x, on_y, zone)?;
                     // Each runs along the wall somewhere the other does not: one piece is enough.
                     let both = along(&pieces);
                     let least = if along(on_x).min(along(on_y)) - both > zone {
@@ -1109,10 +1110,15 @@ pub fn sewn_first(kernel: &Kernel, sheets: &[(Vec<Point3>, bool)]) -> Result<Vec
             pairs.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
             // The pieces two sheets are to be sewn along already.
             let mut taken: Vec<Stretch> = Vec::new();
-            for (_, pair, mut pieces, least) in pairs {
-                pieces.retain(|p| shared(std::slice::from_ref(p), &taken, zone).is_empty());
-                if pieces.len() >= least {
-                    taken.extend(pieces);
+            for (_, pair, pieces, least) in pairs {
+                let mut left = Vec::with_capacity(pieces.len());
+                for piece in pieces {
+                    if shared(kernel, &[piece], &taken, zone)?.is_empty() {
+                        left.push(piece);
+                    }
+                }
+                if left.len() >= least {
+                    taken.extend(left);
                     if !out.contains(&pair) {
                         out.push(pair);
                     }
@@ -1137,18 +1143,34 @@ fn on_the_line(corners: &[Point3], (on, u): (Point3, Vec3), zone: f64) -> Vec<St
         .collect()
 }
 
-/// The stretches of `theirs` that lie along those of `mine`, longer than `zone`.
-fn shared(mine: &[Stretch], theirs: &[Stretch], zone: f64) -> Vec<Stretch> {
+/// How many stretches [`shared`] holds one against between two polls of the cancel token.
+const HELD_AT_ONCE: usize = 256;
+
+/// The stretches of `theirs` that lie along those of `mine`, longer than `zone`. Each of the one is
+/// held against each of the other, up to [`MAX_CORNERS`] of both, so the kernel's cancel token is polled
+/// before every [`HELD_AT_ONCE`].
+///
+/// # Errors
+/// [`SolidError::Cancelled`] when the token is set.
+fn shared(
+    kernel: &Kernel,
+    mine: &[Stretch],
+    theirs: &[Stretch],
+    zone: f64,
+) -> Result<Vec<Stretch>> {
     let mut out = Vec::new();
     for (from, to, _) in mine {
-        for (x, y, inward) in theirs {
-            let (lo, hi) = (from.max(*x), to.min(*y));
-            if hi - lo > zone {
-                out.push((lo, hi, *inward));
+        for some in theirs.chunks(HELD_AT_ONCE) {
+            kernel.check_cancelled(FIRST)?;
+            for (x, y, inward) in some {
+                let (lo, hi) = (from.max(*x), to.min(*y));
+                if hi - lo > zone {
+                    out.push((lo, hi, *inward));
+                }
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// The first side of `polygon` (a planar outline, its plane spanned by the unit vectors `u` and
@@ -3684,6 +3706,27 @@ mod tests {
         let mut pairs = sewn_first(&k, &sheets).unwrap();
         pairs.sort_unstable();
         assert_eq!(pairs, [[0, 4], [1, 3]]);
+        // Polled before each of the wall's 8 sides, and as its two feet on the line and then those the
+        // halves share are held against each half's: 2 for each half and 2 for the two, 14 in all.
+        let slotted = [(low.clone(), false), (high.clone(), false), (over, true)];
+        let polled = |n: u64| {
+            let mut k = kernel();
+            k.set_cancel_token(CancelToken::after_polls(n));
+            k
+        };
+        for n in [1, 2, 9, 14] {
+            let stopped = sewn_first(&polled(n), &slotted);
+            assert!(matches!(stopped, Err(SolidError::Cancelled { .. })), "{n}");
+        }
+        assert_eq!(sewn_first(&polled(15), &slotted).unwrap(), [[0, 1]]);
+        // One stretch along 1000 others is held against them 256 at a time: 4 polls.
+        let others: Vec<Stretch> = (0..1000_u32)
+            .map(|i| (f64::from(i), f64::from(i) + 0.5, v(0.0, 1.0, 0.0)))
+            .collect();
+        let long_one = [(0.0, 1000.0, v(0.0, -1.0, 0.0))];
+        let held = |n: u64| shared(&polled(n), &long_one, &others, 1e-6);
+        assert!(matches!(held(4), Err(SolidError::Cancelled { .. })));
+        assert_eq!(held(5).unwrap(), others);
         // Stopped before each side of the wall, and of the outline searched for a slit.
         let mut k = kernel();
         k.set_cancel_token(CancelToken::after_polls(3));

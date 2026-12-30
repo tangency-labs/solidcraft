@@ -7526,8 +7526,10 @@ pub fn build_at(body: &Body, opts: &Options, points: &[[[f64; 3]; 2]], build: &B
     if fillets.is_empty() {
         return Ok(made(&analysis)?.0);
     }
-    // The kernel's check of the sewn sheets is what refuses such a joint. An evaluation leaves it to
-    // the end of the feature, past the choice made here, so it runs with the sewing.
+    // Bridged sheets are refused where one can't be made, where they can't be sewn, or by the kernel's
+    // check of the sewn body (where a wall stands on others in parts, a joint that would turn them over
+    // is left open instead, and said so: [`left_open`]). An evaluation leaves that check to the end of
+    // the feature, past the choice made here, so it runs with the sewing.
     let bridged = solidcraft_kernel::validating(solidcraft_kernel::Validation::EachStep, || made(&analysis)).0;
     let (built, patches) = or_unbridged(bridged, &fillets, || made(&analyze_with(body, opts, false)?))?;
     by_wall(built, &patches)
@@ -7558,6 +7560,8 @@ fn or_unbridged<T>(bridged: Result<(Built, T)>, fillets: &[usize], without: impl
 struct Patch {
     /// The number of the sheet, of those asked for.
     sheet: usize,
+    /// The corners of its outline, an arc's its ends; none for a sheet that came as a body.
+    corners: Vec<[f64; 3]>,
     body: Body,
 }
 
@@ -7699,7 +7703,12 @@ fn sheet_patches(number: usize, sheet: &Sheet, corners: &[[f64; 3]], more: Vec<L
     // were put in after them: its holes stay where the pair put them.
     let regions = if (sheet.curved && !sheet.rounded) || region.holes.is_empty() { vec![region] } else { holes_within(region, sheet.faces)? };
     let patch = |r| patch_region(&plane, r).map_err(|e| stop_or(e, |e| bad(format!("sheet of faces {:?}: {e}", sheet.faces))));
-    regions.iter().map(|r| Ok(Patch { sheet: number, body: patch(r)? })).collect()
+    let corner = |s: &Seg2| ms::from_frame(&frame, [s.start().x, s.start().y]).map_err(ops_err("a sheet's corner"));
+    let made = |r: &Region2| {
+        let corners = r.outer.segs.iter().map(corner).collect::<Result<_>>()?;
+        Ok(Patch { sheet: number, corners, body: patch(r)? })
+    };
+    regions.iter().map(made).collect()
 }
 
 /// Where each sheet comes in the body sewn from `patches`: the place of its
@@ -7769,8 +7778,8 @@ fn sewn_into_one(pieces: &[&Piece], ranked: bool, sew: Sew, stood: bool) -> std:
 /// side of a wall over a slot), those two, so that they are joined at every piece and the wall at none
 /// ([`ms::sewn_first`]). Left to one sewing, each piece joins the two it comes to first, and three
 /// sheets joined two and two in turn face no one way. The two made one take the place of the first,
-/// each face with its own rank. `outlines` holds the corners of each sheet that is one flat patch, by
-/// the patch's place.
+/// each face with its own rank. `outlines` holds the corners of each flat patch, by its place, and
+/// whether its sheet stands on others in parts.
 fn joined_first(pieces: Vec<Piece>, outlines: &[(usize, Vec<[f64; 3]>, bool)], ranked: bool) -> Result<Vec<Piece>> {
     if !outlines.iter().any(|(_, _, stood)| *stood) {
         return Ok(pieces);
@@ -7856,14 +7865,14 @@ fn bodies_and_patches(sheets: &[Sheet], sew: Option<Sew>) -> Result<Sewn> {
     // and no side moved in parts ([`Sheet::earlier`]).
     let mut earlier: Option<Vec<Patch>> = Some(Vec::new());
     let mut differs = false;
-    // The corners of each sheet that is one flat patch, a rounded one's from arc end to arc end
-    // ([`joined_first`]).
+    // The corners of each flat patch, a rounded one's from arc end to arc end ([`joined_first`]): the
+    // sheet's own, or each piece's where its holes cut it into several.
     let mut outlines: Vec<(usize, Vec<[f64; 3]>, bool)> = Vec::new();
     for (k, sheet) in sheets.iter().enumerate().filter(|(_, s)| !s.collapsed) {
         if let Some(made) = &sheet.body {
-            patches.push(Patch { sheet: k, body: made.clone() });
+            patches.push(Patch { sheet: k, corners: Vec::new(), body: made.clone() });
             if let Some(earlier) = &mut earlier {
-                earlier.push(Patch { sheet: k, body: made.clone() });
+                earlier.push(Patch { sheet: k, corners: Vec::new(), body: made.clone() });
             }
             continue;
         }
@@ -7878,8 +7887,13 @@ fn bodies_and_patches(sheets: &[Sheet], sew: Option<Sew>) -> Result<Sewn> {
         let corners = whole.as_ref().map_or(&sheet.corners, |whole| &whole.outline);
         let (slots, _) = slot_holes(sheet, whole.as_ref().map_or(&[][..], |whole| whole.holes.as_slice()))?;
         let made = sheet_patches(k, sheet, corners, slots)?;
-        if (!sheet.curved || (sheet.rounded && corners.len() >= 3)) && made.len() == 1 {
-            outlines.push((patches.len(), corners.clone(), sheet.stood));
+        if !sheet.curved || sheet.rounded {
+            let read = match made.as_slice() {
+                [_] => vec![corners],
+                several => several.iter().map(|p| &p.corners).collect(),
+            };
+            let read = read.into_iter().enumerate().filter(|(_, corners)| corners.len() >= 3);
+            outlines.extend(read.map(|(at, corners)| (patches.len() + at, corners.clone(), sheet.stood)));
         }
         let same = whole.is_none() && sheet.earlier.is_none();
         differs |= !same;
@@ -7908,13 +7922,13 @@ fn bodies_and_patches(sheets: &[Sheet], sew: Option<Sew>) -> Result<Sewn> {
                 _ => None,
             };
             let place = |k: usize| places.as_ref().and_then(|places| places.get(k)).copied().unwrap_or(usize::MAX);
-            let pieces = patches.iter().map(|Patch { sheet, body }| {
+            let pieces = patches.iter().map(|Patch { sheet, body, .. }| {
                 let faces = body.face_count();
                 Piece { of: vec![*sheet; faces], rank: vec![place(*sheet); faces], body: body.clone() }
             });
             let many = joined_first(pieces.collect(), &outlines, places.is_some())?;
             let refs: Vec<&Piece> = many.iter().collect();
-            let stood = outlines.iter().any(|(_, _, stood)| *stood);
+            let stood = patches.iter().any(|p| sheets.get(p.sheet).is_some_and(|s| s.stood));
             let sewn = sewn_into_one(&refs, places.is_some(), sew, stood).map_err(|e| stop_or(e, |e| bad(format!("sewing the sheets: {e}"))))?;
             let distance = stitch_distance(&refs.iter().map(|p| &p.body).collect::<Vec<_>>(), 0.0);
             let open = if stood { left_open(&sewn, sheets, distance)? } else { Vec::new() };
@@ -13355,6 +13369,48 @@ pub(crate) mod tests {
         }
     }
 
+    /// The plate's halves with a slot in each, and the wall over both cut in two by a hole across its whole
+    /// height: `90 x 30` less `10 x 10` and `5 x 10`, `90 x 60` less `6 x 10`, and the wall's `90 x 20` less
+    /// `5 x 20`. The wall's longer part ends with the one half alone at x 10 to 20 and with the other alone
+    /// at x 30 to 36: joined at both, the three would turn over. The halves are sewn to each other and the
+    /// wall at the longer of the two, and the other is said to be open, in every order they come in.
+    #[test]
+    fn a_wall_its_hole_cuts_in_two_is_joined_in_part_and_says_so() {
+        let level = Plane { origin: Vec3::new(0.0, 0.0, 2.0), ..Plane::XY };
+        let upright = Plane { origin: Vec3::new(0.0, 30.0, 0.0), x: Vec3::X, y: Vec3::new(0.0, 0.0, 1.0) };
+        let flat = |c: &[[f64; 2]]| c.iter().map(|[x, y]| [*x, *y, 2.0]).collect::<Vec<_>>();
+        let slot = |x0: f64, x1: f64, to: f64| [[x0, 30.0], [x0, to], [x1, to], [x1, 30.0]];
+        let near = [&[[0.0, 0.0], [0.0, 30.0]][..], &slot(10.0, 20.0, 20.0), &slot(75.0, 80.0, 20.0), &[[90.0, 30.0], [90.0, 0.0]]].concat();
+        let far = [&[[0.0, 90.0], [0.0, 30.0]][..], &slot(30.0, 36.0, 40.0), &[[90.0, 30.0], [90.0, 90.0]]].concat();
+        let near = Sheet { faces: [0, 1], ..sheet_through(flat(&near), level) };
+        let far = Sheet { faces: [2, 3], ..sheet_through(flat(&far), level) };
+        let wall = sheet_through(vec![[0.0, 30.0, 2.0], [90.0, 30.0, 2.0], [90.0, 30.0, 22.0], [0.0, 30.0, 22.0]], upright);
+        let across = Loop2::polygon(&[[60.0, 0.0], [60.0, 24.0], [65.0, 24.0], [65.0, 0.0]].map(|[x, z]| Vec2::new(x, z)));
+        let wall = Sheet { faces: [4, 5], stood: true, holes: vec![across], ..wall };
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let three = order.map(|i| [&near, &far, &wall][i].clone());
+            for sew in [Sew::InOrder, Sew::OneWay] {
+                let Sewn { bodies, patches, open } = bodies_and_patches(&three, Some(sew)).unwrap();
+                let [body] = bodies.as_slice() else { panic!("{order:?}: {} bodies", bodies.len()) };
+                assert_eq!((patches.len(), body.face_count(), body.shell_count()), (4, 4, 1), "{order:?}");
+                let area = solidcraft_kernel::measure(body).unwrap().area;
+                assert!((area - (2550.0 + 5340.0 + 1700.0)).abs() < 1e-6, "{order:?}: {area}");
+                let [(on, note)] = open.as_slice() else { panic!("{order:?}: {open:?}") };
+                assert_eq!(three[*on].faces, wall.faces, "{order:?}: {note}");
+                assert_eq!(*note, format!("a joint with the sheet of faces {:?} {MADE_IN_PART}", near.faces), "{order:?}");
+                let q = &Query::of(body);
+                let shared = |e: &usize| q.edge_faces(*e).len() == 2;
+                let long = |e: usize| {
+                    let [t0, t1] = q.edge_interval(e).unwrap();
+                    q.edge_at(e, t0).unwrap().0.dist(q.edge_at(e, t1).unwrap().0)
+                };
+                // The halves at 0..10, 20..30, 36..75 and 80..90, the wall at 10..20 and at 75..80.
+                let sewn: f64 = (0..body.edge_count()).filter(shared).map(long).sum();
+                assert!((sewn - (69.0 + 10.0 + 5.0)).abs() < 1e-6, "{order:?}: {sewn}");
+            }
+        }
+    }
+
     #[test]
     fn pieces_with_a_side_a_joint_closed_are_merged() {
         // Two 2 x 2 squares side by side, one with a corner stored twice and the other with its
@@ -13597,6 +13653,7 @@ pub(crate) mod tests {
         assert!((area(&bodies) - (6000.0 - 200.0 + 22.0 * 40.0)).abs() < 1e-6, "{notes:?}");
         assert!(notes.iter().any(|n| n.starts_with("2 root fillet faces") && n.contains("were bridged")), "{notes:?}");
         assert!(!notes.iter().any(|n| n.contains("were not bridged")), "{notes:?}");
+        assert!(notes.iter().any(|n| n.contains("runs on under a wall") && n.contains("are not sewn")), "{notes:?}");
 
         let mut spent = 0;
         for polls in [1, 10, 100, 1000, 10_000, 100_000] {
