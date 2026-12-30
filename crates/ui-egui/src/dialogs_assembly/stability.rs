@@ -343,7 +343,9 @@ fn results(host: &mut impl ToolBody, a: &Answer) -> Option<usize> {
         let span = format!("({x:.2}, {y:.2}) – ({u:.2}, {v:.2})");
         host.show([Field::hint("stability_edge", &tr!("ui.stability_edge", edge = &span))]);
     }
-    if let Some(tip) = r.tip {
+    if !a.incomplete
+        && let Some(tip) = r.tip
+    {
         let angle = format!("{:.3}", tip.angle_deg);
         host.show([Field::hint("stability_tip", &tr!("ui.stability_tip", angle = &angle))]);
     }
@@ -355,10 +357,7 @@ fn results(host: &mut impl ToolBody, a: &Answer) -> Option<usize> {
     }
     let index = a.sample?;
     host.show([Field::hint("stability_static", tr!("ui.stability_static"))]);
-    if a.incomplete {
-        return None;
-    }
-    plot(host, &r.samples, index)
+    plot(host, &r.samples, index, a.incomplete)
 }
 
 fn extrema(samples: &[StabilitySample]) -> Option<(usize, Option<usize>)> {
@@ -366,21 +365,42 @@ fn extrema(samples: &[StabilitySample]) -> Option<(usize, Option<usize>)> {
     Some((minimum, samples.iter().position(|row| row.margin_mm < 0.0)))
 }
 
-fn plot(host: &mut impl ToolBody, samples: &[StabilitySample], index: usize) -> Option<usize> {
-    let (min, first) = extrema(samples)?;
-    let interval = format!("{:.6}", samples.get(1)?.step - samples.first()?.step);
-    let step = format!("{:.3}", samples.get(index)?.step);
+fn plot(host: &mut impl ToolBody, samples: &[StabilitySample], index: usize, diagnostic: bool) -> Option<usize> {
+    let selected = samples.get(index)?;
+    // The engine withholds unusable series. Only a complete, evenly spaced
+    // series can use sample numbers as the horizontal axis.
+    let spacing = samples.get(1)?.step - samples.first()?.step;
+    if samples.len() < 3
+        || !spacing.is_finite()
+        || spacing <= 0.0
+        || samples.iter().enumerate().any(|(i, row)| {
+            !row.step.is_finite()
+                || !row.margin_mm.is_finite()
+                || row.com.iter().any(|x| !x.is_finite())
+                || (row.step - i as f64 * spacing).abs() > 1e-9 * row.step.abs().max(1.0)
+        })
+    {
+        return None;
+    }
+    if diagnostic {
+        host.show([Field::warning("stability_diagnostic", tr!("ui.stability_diagnostic"))]);
+    }
+    let jumps = if diagnostic { None } else { extrema(samples) };
+    let interval = format!("{spacing:.6}");
+    let step = format!("{:.3}", selected.step);
     host.show([Field::hint("stability_interval", &tr!("ui.stability_interval", step = &step, interval = &interval))]);
     // Use sample numbers on the chart, even when the study step interval is fractional.
     let xs: Vec<_> = (0..samples.len()).map(|i| i as f64).collect();
     let ys: Vec<_> = samples.iter().map(|row| row.margin_mm).collect();
-    let bands: Vec<_> = first.into_iter().map(|i| [i as f64; 2]).collect();
+    let bands: Vec<_> = jumps.and_then(|(_, first)| first).into_iter().map(|i| [i as f64; 2]).collect();
     let last = u32::try_from(samples.len().checked_sub(1)?).ok()?;
     let mut seek = None;
     host.show([Field::control(
         "stability_plot",
         Control::Plot { xs: &xs, ys: &ys, unit: "mm", last, now: index as f64, bands: &bands, seek: &mut seek },
     )]);
+    let seek = seek.filter(|at| at.is_finite() && *at >= 0.0 && *at <= f64::from(last)).map(|at| at.round() as usize);
+    let Some((min, first)) = jumps else { return seek };
     let mut jump = false;
     let label = tr!("ui.stability_minimum", value = &format!("{:+.3}", samples.get(min)?.margin_mm));
     host.show([Field::action("stability_min", &label, min != index, &mut jump)]);
@@ -394,7 +414,7 @@ fn plot(host: &mut impl ToolBody, samples: &[StabilitySample], index: usize) -> 
             return Some(i);
         }
     }
-    seek.filter(|at| at.is_finite() && *at >= 0.0 && *at <= f64::from(last)).map(|at| at.round() as usize)
+    seek
 }
 
 pub(super) fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj, f: &Stability, inputs: &[SelInput]) {
@@ -431,7 +451,7 @@ pub(super) fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj, f: &
     for (&p, &q) in poly.iter().zip(poly.iter().cycle().skip(1)) {
         segment(p, q, Stroke::new(2.0, t.accent));
     }
-    let colour = if a.report.margin_mm < 0.0 { t.interference } else { t.warning };
+    let colour = if !a.incomplete && a.report.margin_mm < 0.0 { t.interference } else { t.warning };
     if let Some([p, q]) = a.edge {
         segment(p, q, Stroke::new(4.0, colour));
     }
@@ -554,12 +574,60 @@ mod tests {
     }
 
     #[test]
+    fn stability_diagnostic_plot_allows_seeking_without_a_verdict_or_crossing_marker() {
+        #[derive(Default)]
+        struct Recorder(Vec<String>);
+        impl ToolBody for Recorder {
+            fn picks(&mut self, _: Picks<'_>) {}
+            fn fields(&mut self, fields: Vec<Field<'_>>) {
+                for f in fields {
+                    self.0.push(f.id.to_owned());
+                    if let Element::Control(Control::Plot { ys, bands, seek, .. }) = f.element {
+                        assert!(bands.is_empty());
+                        assert_eq!(ys, &[1., 0., -1.]);
+                        *seek = Some(2.);
+                    }
+                }
+            }
+        }
+        let samples =
+            (0..3).map(|k| StabilitySample { step: f64::from(k) * 0.5, com: [0.; 3], margin_mm: 1. - f64::from(k), stable: k <= 1 }).collect();
+        let mut a = Answer {
+            report: StabilityResult { samples, mass_kg: 1., margin_mm: 1., polygon: vec![[0., 0.], [1., 0.], [0., 1.]], ..Default::default() },
+            contacts: Vec::new(),
+            ground: 0.,
+            edge: None,
+            foot: None,
+            incomplete: true,
+            frame: None,
+            sample: Some(0),
+        };
+        let mut host = Recorder::default();
+        assert_eq!(results(&mut host, &a), Some(2));
+        for id in ["stability_partial", "stability_diagnostic", "stability_interval", "stability_plot"] {
+            assert!(host.0.iter().any(|key| key == id), "{id}");
+        }
+        for id in ["stability_inside", "stability_outside", "stability_boundary", "stability_first", "stability_min", "stability_tip"] {
+            assert!(!host.0.iter().any(|key| key == id), "{id}");
+        }
+        for step in [f64::NAN, 0., 0.75] {
+            a.report.samples[1].step = step;
+            host.0.clear();
+            assert_eq!(results(&mut host, &a), None);
+            assert!(!host.0.iter().any(|key| key == "stability_interval" || key == "stability_plot"));
+        }
+        a.report.samples.clear();
+        assert_eq!(results(&mut host, &a), None);
+        assert!(!host.0.iter().any(|key| key == "stability_plot"));
+    }
+
+    #[test]
     fn stability_minimum_and_first_outside_are_sample_indices() {
         let row = |step, margin_mm| StabilitySample { step, margin_mm, com: [0.0; 3], stable: margin_mm >= 0.0 };
         let data = [row(0.0, 3.0), row(1.5, 0.0), row(3.0, -0.5), row(4.5, -2.0)];
         assert_eq!(extrema(&[]), None);
         assert_eq!(extrema(&data[..2]), Some((1, None)));
-        assert_eq!(plot(&mut Host("stability_first"), &data, 0), Some(2));
-        assert_eq!(plot(&mut Host("stability_min"), &data, 0), Some(3));
+        assert_eq!(plot(&mut Host("stability_first"), &data, 0, false), Some(2));
+        assert_eq!(plot(&mut Host("stability_min"), &data, 0, false), Some(3));
     }
 }

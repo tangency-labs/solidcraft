@@ -14,7 +14,7 @@ use serde_json::Value;
 use super::CommandSpec;
 use super::joints::occurrence_id;
 use super::mass_properties::assembly;
-use super::motion::analysis::{play, samples};
+use super::motion::analysis::{play_rebuilding, samples};
 use super::motion::{resolve_study, study_index};
 use crate::params::bad;
 use crate::schema::assembly_stability::{StabilityParams, StabilityResult, StabilitySample, TipInfo};
@@ -88,24 +88,7 @@ pub fn inspect(s: &Session, p: &Value, sample: Option<usize>) -> Result<Inspecti
         return Err(bad(CMD, "finish the pending move or rebuild before checking stability"));
     }
     let mut view = Inspection::default();
-    let mut report = evaluate(s, p, Some((&mut view, sample)))?;
-    if sample.is_some() {
-        let frame = view.frame.take().ok_or_else(|| bad(CMD, "the study did not reach this sample"))?;
-        let mut pose = p.clone();
-        if let Some(fields) = pose.as_object_mut() {
-            fields.remove("study");
-            fields.remove("samples");
-        }
-        let mut shown = evaluate(&frame, &pose, Some((&mut view, None)))?;
-        shown.samples = report.samples;
-        for warning in report.warnings {
-            if !shown.warnings.contains(&warning) {
-                shown.warnings.push(warning);
-            }
-        }
-        report = shown;
-        view.frame = Some(frame);
-    }
+    let report = evaluate(s, p, Some((&mut view, sample)))?;
     view.report = report;
     Ok(view)
 }
@@ -157,32 +140,14 @@ fn evaluate(s: &Session, p: &Value, mut display: Option<(&mut Inspection, Option
         payload = Some((mass, Anchored { occurrence, local }));
     }
 
-    // The answer at the pose now.
-    let (com, mass_kg, contact_points, mut warnings) = at_pose(s, &contacts, payload.as_ref())?;
-    let mut flat: Vec<[f64; 2]> = contact_points.iter().map(|p| [p[0], p[1]]).collect();
-    flat.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    flat.dedup();
-    if flat.len() < 2 {
-        return Err(bad(CMD, "the contacts must be two different points on the ground"));
-    }
-    let (polygon, margin, stable, nearest) = polygon_and_margin(&contact_points, com);
-    append_contact_warnings(&contact_points, &polygon, &mut warnings);
-    if let Some((view, _)) = &mut display {
-        view.incomplete |= stale_model(s) || !warnings.is_empty() || polygon.len() < 3 || payload.as_ref().is_some_and(|(kg, _)| mass_kg <= *kg);
-        view.edge = None;
-        view.foot = None;
-        view.contacts.clone_from(&contact_points);
-        view.ground = ground_height(&contact_points);
-        if let Some(i) = nearest {
-            let a = polygon[i];
-            let b = polygon[(i + 1) % polygon.len()];
-            view.edge = Some([a, b]);
-            view.foot = Some(distance_to_segment([com[0], com[1]], a, b).1);
-        }
-    }
-    let tip = tip_about(com, &contact_points, &polygon, margin, stable, nearest, &mut warnings);
-    let mut out = StabilityResult { mass_kg, com, polygon, margin_mm: margin, stable, tip, ..StabilityResult::default() };
-    out.warnings = warnings;
+    // A selected sample replaces the current pose. Even trying to measure the
+    // latter can fail (e.g. coincident feet) before the study gets to run.
+    let selected = display.as_ref().and_then(|(_, sample)| *sample);
+    let mut out = if selected.is_some() {
+        StabilityResult::default()
+    } else {
+        pose_report(s, &contacts, payload.as_ref(), display.as_mut().map(|(view, _)| &mut **view))?
+    };
 
     // With a study: the margin at every sample.
     if params.samples.is_some() && params.study.is_none() {
@@ -196,16 +161,27 @@ fn evaluate(s: &Session, p: &Value, mut display: Option<(&mut Inspection, Option
         let m = if raw.has_model_keys() { raw } else { resolve_study(s, &raw, CMD)? };
         let n = samples(p, &m, 3, CMD)?;
         let mut sample_rows: Vec<StabilitySample> = Vec::with_capacity(n);
-        let stopped = play(s, &m, n, false, CMD, |t, k, rebuilt| {
+        // As in motion.interference, a cable follows its anchors after every
+        // drive, even in a joint-only study. Rebuild on the scratch session.
+        let follows = s.doc.features.iter().any(|f| matches!(f.kind, solidcraft_doc::FeatureKind::CableBody { .. }));
+        let mut usable = true;
+        let stopped = play_rebuilding(s, &m, n, false, follows, CMD, |t, k, _| {
             if display.is_some() && t.stop_token().is_stopped() {
                 return Err(bad(CMD, "stability check cancelled"));
             }
-            let (com, mass, points, mut notes) = at_pose(t, &contacts, payload.as_ref())?;
+            // The command has no per-sample validity field. A failed cable
+            // rebuild must not silently return the remaining bodies' masses.
+            if follows && display.is_none() && stale_model(t) {
+                return Err(bad(CMD, format!("the rebuilt model is incomplete at sample {k}")));
+            }
+            let Pose { com, points, warnings: mut notes, missing_mass, .. } = at_pose(t, &contacts, payload.as_ref())?;
             let (polygon, margin, stable, _) = polygon_and_margin(&points, com);
             if let Some((view, selected)) = &mut display {
                 append_contact_warnings(&points, &polygon, &mut notes);
-                let missing_mass = payload.as_ref().is_some_and(|(kg, _)| mass <= *kg);
-                view.incomplete |= polygon.len() < 3 || !notes.is_empty() || missing_mass || (rebuilt && stale_model(t));
+                // A line or uneven ground still gives measured distances. One
+                // point has no edge: its zero is only a command placeholder.
+                usable &= polygon.len() >= 2 && !missing_mass && !stale_model(t);
+                view.incomplete |= !usable || polygon.len() < 3 || !notes.is_empty();
                 if !notes.is_empty() && out.warnings.is_empty() {
                     out.warnings.push(format!("sample {k}: {}", notes.join(", ")));
                 }
@@ -225,7 +201,13 @@ fn evaluate(s: &Session, p: &Value, mut display: Option<(&mut Inspection, Option
             if !stopped.unmoved.is_empty() {
                 out.warnings.push("one or more keyed joints could not move".into());
             }
-            view.incomplete |= stopped.stop.stopped_at.is_some() || !stopped.unmoved.is_empty() || sample_rows.len() != n;
+            usable &= stopped.stop.stopped_at.is_none() && stopped.unmoved.is_empty() && sample_rows.len() == n;
+            if !usable {
+                view.incomplete = true;
+                // Keep the selected frame for diagnosis, but never offer a
+                // partial or invalid series as a uniformly sampled plot.
+                sample_rows.clear();
+            }
         }
         if let Some(at) = stopped.stop.stopped_at {
             out.warnings.push(format!("the study stopped at sample {at}: a loop could not close"));
@@ -233,12 +215,54 @@ fn evaluate(s: &Session, p: &Value, mut display: Option<(&mut Inspection, Option
         out.samples = sample_rows;
     }
 
+    if let Some((view, Some(_))) = display {
+        let frame = view.frame.take().ok_or_else(|| bad(CMD, "the study did not reach this sample"))?;
+        let mut shown = pose_report(&frame, &contacts, payload.as_ref(), Some(view))?;
+        shown.samples = out.samples;
+        for warning in out.warnings {
+            if !shown.warnings.contains(&warning) {
+                shown.warnings.push(warning);
+            }
+        }
+        view.frame = Some(frame);
+        return Ok(shown);
+    }
     Ok(out)
+}
+
+fn pose_report(s: &Session, contacts: &[Anchored], payload: Option<&(f64, Anchored)>, display: Option<&mut Inspection>) -> Result<StabilityResult> {
+    let Pose { com, mass_kg, points: contact_points, mut warnings, missing_mass } = at_pose(s, contacts, payload)?;
+    let (polygon, margin, stable, nearest) = polygon_and_margin(&contact_points, com);
+    if polygon.len() < 2 {
+        return Err(bad(CMD, "the contacts must be two different points on the ground"));
+    }
+    append_contact_warnings(&contact_points, &polygon, &mut warnings);
+    let tip = tip_about(com, &contact_points, &polygon, margin, stable, nearest, &mut warnings);
+    if let Some(view) = display {
+        view.incomplete |= stale_model(s) || !warnings.is_empty() || polygon.len() < 3 || missing_mass;
+        view.contacts.clone_from(&contact_points);
+        view.ground = ground_height(&contact_points);
+        if let Some(i) = nearest {
+            let a = polygon[i];
+            let b = polygon[(i + 1) % polygon.len()];
+            view.edge = Some([a, b]);
+            view.foot = Some(distance_to_segment([com[0], com[1]], a, b).1);
+        }
+    }
+    Ok(StabilityResult { mass_kg, com, polygon, margin_mm: margin, stable, tip, warnings, ..StabilityResult::default() })
+}
+
+struct Pose {
+    com: [f64; 3],
+    mass_kg: f64,
+    points: Vec<[f64; 3]>,
+    warnings: Vec<String>,
+    missing_mass: bool,
 }
 
 /// The assembly's centre of mass and mass (payload included) and the contacts in the world, at
 /// the pose `s` is in, with the mass-properties walk's warnings.
-fn at_pose(s: &Session, contacts: &[Anchored], payload: Option<&(f64, Anchored)>) -> Result<([f64; 3], f64, Vec<[f64; 3]>, Vec<String>)> {
+fn at_pose(s: &Session, contacts: &[Anchored], payload: Option<&(f64, Anchored)>) -> Result<Pose> {
     let doc = s.doc.active_assembly();
     let state = s.model.state();
     let mass = assembly(&doc, &state, false)?;
@@ -289,7 +313,9 @@ fn at_pose(s: &Session, contacts: &[Anchored], payload: Option<&(f64, Anchored)>
     }
     let mut warnings = mass.warnings.clone();
     warnings.extend(mass.param_warnings.iter().cloned());
-    Ok((com, total, points, warnings))
+    let missing_mass =
+        !total.is_finite() || payload.is_some_and(|(kg, _)| total <= *kg) || mass.occurrences.iter().any(|o| o.open_bodies_skipped != 0);
+    Ok(Pose { com, mass_kg: total, points, warnings, missing_mass })
 }
 
 /// The contacts' convex hull, the signed margin of the centre of mass against it, whether it

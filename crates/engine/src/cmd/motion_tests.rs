@@ -7500,6 +7500,67 @@ fn cable_measure(s: &Session) -> (f64, Vec3) {
 }
 
 #[test]
+fn stability_uses_the_study_contacts_not_the_open_lid_at_rest() {
+    use crate::cmd::assembly_stability::inspect;
+    let mut s = lid();
+    run(&mut s, "motion.study", json!({"name":"Shut","steps":2,"keys":[{"joint":"Hinge","points":[[0,0],[2,0]]}]}));
+    run(&mut s, "joint.drive", json!({"joint":"Hinge","value":90}));
+    // The third foot is level with the others only when the lid is shut.
+    let contacts = json!([{"point":[-60,-80,-20]}, {"point":[60,-80,-20]}, {"occurrence":occ(&s,"Lid"),"point":[0,60,-20]}]);
+    let now = inspect(&s, &json!({"contacts":contacts}), None).unwrap();
+    assert!(now.incomplete && !now.report.warnings.is_empty());
+    let mut params = json!({"study":"Shut","contacts":contacts});
+    let shut = inspect(&s, &params, Some(1)).unwrap();
+    assert!(!shut.incomplete && shut.report.warnings.is_empty(), "{:?}", shut.report.warnings);
+    assert_eq!(shut.report.samples.len(), 3);
+    assert!((shut.contacts[2][2] + 20.0).abs() < 1e-6);
+    // A real warning at the study pose still permits a diagnostic curve.
+    params["contacts"][1]["point"][2] = json!(-19);
+    let uneven = inspect(&s, &params, Some(1)).unwrap();
+    assert!(uneven.incomplete && !uneven.report.warnings.is_empty());
+    assert_eq!(uneven.report.samples.len(), 3);
+}
+
+#[test]
+fn stability_rebuilds_the_cable_at_each_joint_only_sample() {
+    use crate::cmd::assembly_stability::inspect;
+    let mut s = lid();
+    let route = run(&mut s, "route.create", json!({"name":"Lid cable","anchors":lid_cable(false),"cut_length":62.2,"od":4}));
+    run(&mut s, "route.body", json!({"route":route["route"],"body_name":"Cable"}));
+    run(&mut s, "motion.study", json!({"name":"Open","steps":2,"keys":[{"joint":"Hinge","points":[[0,0],[2,90]]}]}));
+    let contacts = json!([{"point":[-80,-80,-20]},{"point":[80,-80,-20]},{"point":[80,80,-20]},{"point":[-80,80,-20]}]);
+    let before = cable_measure(&s).1;
+    let opened = inspect(&s, &json!({"study":"Open","contacts":contacts}), Some(2)).unwrap();
+    assert_eq!(opened.report.samples.len(), 3);
+    let tip = cable_measure(opened.frame.as_ref().unwrap()).1;
+    assert!((tip - before).len() > 5.0);
+    assert_eq!(cable_measure(&s).1, before);
+    // Independently drive the real joint to the same angle and read a single pose.
+    run(&mut s, "joint.drive", json!({"joint":"Hinge","value":90}));
+    let direct = inspect(&s, &json!({"contacts":contacts}), None).unwrap();
+    assert!((opened.report.mass_kg - direct.report.mass_kg).abs() < 1e-7);
+    let sample = opened.report.samples[2];
+    assert!((Vec3::from(sample.com) - Vec3::from(direct.report.com)).len() < 1e-5);
+    assert!((sample.margin_mm - direct.report.margin_mm).abs() < 1e-5);
+}
+
+#[test]
+fn stability_withholds_the_series_if_the_cable_cannot_reach_a_later_pose() {
+    let mut s = lid();
+    let route = run(&mut s, "route.create", json!({"name":"Short","anchors":lid_cable(false)}));
+    run(&mut s, "joint.drive", json!({"joint":"Hinge","value":120}));
+    run(&mut s, "route.edit", json!({"route":route["route"],"od":3,"lengths":[45]}));
+    run(&mut s, "route.body", json!({"route":route["route"],"body_name":"Cable"}));
+    run(&mut s, "motion.study", json!({"name":"Close","steps":2,"keys":[{"joint":"Hinge","points":[[0,120],[2,0]]}]}));
+    let params = json!({"study":"Close","contacts":[{"point":[-80,-80,-20]},{"point":[80,-80,-20]},{"point":[0,80,-20]}]});
+    let start = crate::cmd::assembly_stability::inspect(&s, &params, Some(0)).unwrap();
+    assert!(start.incomplete && start.report.samples.is_empty());
+    assert!(start.frame.unwrap().model.state().body("Cable").is_some());
+    let error = s.execute("assembly.stability", &params).unwrap_err().to_string();
+    assert!(error.contains("incomplete at sample"), "{error}");
+}
+
+#[test]
 fn a_cable_body_follows_its_route_as_the_hinge_turns_and_keeps_its_length() {
     let mut s = lid();
     // The ties are 57.2 mm apart with the lid shut, the furthest they get: 5 mm spare there.
