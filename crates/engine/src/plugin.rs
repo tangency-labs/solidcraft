@@ -1773,5 +1773,5 @@ pub(crate) fn undo_own(session: &mut Session, plugin: &str) -> Result<Value> {
     if session.undo.last().and_then(|step| step.plugin_owner.as_deref()) != Some(plugin) {
         return Err(error("Cannot undo: the latest step does not belong to this plugin."));
     }
-    session.execute("edit.undo", &serde_json::json!({}))
+    session.execute("edit.undo", &json!({}))
 }
