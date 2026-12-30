@@ -145,8 +145,6 @@ thread_local! {
     static OPEN_CHAINS_ONE_OFFSET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// [`with_corner_stations`] is running on this thread.
     static CORNER_STATIONS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// [`with_corners_sought_from_setbacks`] is running on this thread.
-    static CORNERS_FROM_SETBACKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// How far this thread's traces go past the edge's end.
     static EDGE_TRACES: std::cell::Cell<EdgeTraces> = const { std::cell::Cell::new(EdgeTraces::RunOn) };
     /// Whether [`watching_ends_elsewhere`] is running on this thread, and then whether the
@@ -256,7 +254,7 @@ pub fn with_open_chains_one_offset<T>(f: impl FnOnce() -> T) -> T {
 }
 
 /// Whether [`with_open_chains_one_offset`] is running on this thread.
-fn open_chains_one_offset() -> bool {
+pub(in crate::blend) fn open_chains_one_offset() -> bool {
     OPEN_CHAINS_ONE_OFFSET.with(std::cell::Cell::get)
 }
 
@@ -280,27 +278,6 @@ pub fn with_corner_stations<T>(f: impl FnOnce() -> T) -> T {
 /// Whether [`with_corner_stations`] is running on this thread.
 pub(in crate::blend) fn corner_stations() -> bool {
     CORNER_STATIONS.with(std::cell::Cell::get)
-}
-
-/// `f`, with the crossing of two chamfers' lines by a corner sought from where their setbacks put
-/// it. A chamfer held at every station has no offset until it is solved, or its last corner's, so
-/// the search otherwise starts from the vertex itself or beside the crossing (solidcraft#43029).
-/// For a blend refused without: neither start leads to every crossing the other does.
-pub fn with_corners_sought_from_setbacks<T>(f: impl FnOnce() -> T) -> T {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            let before = self.0;
-            CORNERS_FROM_SETBACKS.with(|c| c.set(before));
-        }
-    }
-    let _restore = Restore(CORNERS_FROM_SETBACKS.with(|c| c.replace(true)));
-    f()
-}
-
-/// Whether [`with_corners_sought_from_setbacks`] is running on this thread.
-pub(in crate::blend) fn corners_sought_from_setbacks() -> bool {
-    CORNERS_FROM_SETBACKS.with(std::cell::Cell::get)
 }
 
 /// `f`, with each ball's trace that runs on past its edge's end stopped at its first step past the

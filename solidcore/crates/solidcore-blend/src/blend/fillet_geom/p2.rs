@@ -209,7 +209,6 @@ use std::borrow::Cow;
 use super::p1::SplitHints;
 use crate::blend::fillet_corner::p3::FilletCorner;
 use crate::blend::fillet_custom_solver::ConstantRadiusAssistedFs;
-use crate::blend::fillet_executive::session::corners_sought_from_setbacks;
 use crate::blend::fillet_solver::edge_section::edge_section;
 use crate::blend::fillet_solver::p1::{
     FilletSolver, FilletSolverOps, FilletSolverType, FilletSurfaceGeneratorType, SeamDomain,
@@ -4265,15 +4264,16 @@ fn second_order_rail_guess(
     const OP: &str = OP_RAIL_RAIL;
     let common = face_surface(target, face, OP)?;
     let rails = rails_at_vertex(k, target, common, pairs, ends, OP)?;
-    let along =
-        if corners_sought_from_setbacks() && closing.is_none() && osculating_rails_miss(rails) {
-            ignored(rails_crossing_along_edges(
-                k, target, pairs, ends, rails, OP,
-            ))?
-            .flatten()
-        } else {
-            None
-        };
+    let [one, two] = rails;
+    let angled = closing.is_none() && meet_at_an_angle(one.leaving, two.leaving);
+    let along = if angled && osculating_rails_miss(rails) {
+        ignored(rails_crossing_along_edges(
+            k, target, pairs, ends, rails, OP,
+        ))?
+        .flatten()
+    } else {
+        None
+    };
     let guess = along.unwrap_or_else(|| rails_crossing(rails, closing));
     foot_uv(k, common, guess, OP)
 }
@@ -4321,14 +4321,14 @@ fn rails_crossing_along_edges(
         let far = if from_min { ivl.max() } else { ivl.min() };
         let curve =
             edge::curve(target, e)?.ok_or_else(|| edge_without_curve_status(op, e, SM_ERR))?;
-        let held = sought_setback(fs, index);
+        let held = held_setback(fs, index);
         for i in 0..=RAIL_GUESS_STATIONS {
             k.check_cancelled(op)?;
             let part = f64::from(i) / f64::from(RAIL_GUESS_STATIONS);
             let at = curve.evaluate_point(k, vertex_param + (far - vertex_param) * part)?;
             // the ball's centre over the edge's point, off each face
-            let own_off = ball_side(k, fs, index, at, op)?;
-            let side_off = ball_side(k, fs, usize::from(index == 0), at, op)?;
+            let own_off = ball_side(k, fs, index, at, true, op)?;
+            let side_off = ball_side(k, fs, usize::from(index == 0), at, true, op)?;
             let (n, m) = (own_off.unitize()?, side_off.unitize()?);
             let q = n.dot(m);
             let across = m - n * q;
@@ -4450,21 +4450,27 @@ fn foot_uv(k: &Kernel, srf: &Surface, p: Point3, op: &'static str) -> Result<Poi
     Ok(dropped.result_uv)
 }
 
+/// Whether two edges that leave one vertex along the unit directions `a` and `b` meet there at an
+/// angle, by the angle within which a corner's search calls them tangent (about 5 degrees): they
+/// do not run on into each other, nor fold back.
+pub(in crate::blend) fn meet_at_an_angle(a: Vec3, b: Vec3) -> bool {
+    a.dot(b).abs() < NEARLY_ONE_LINE
+}
+
+/// The cosine of the angle within which two edges at a vertex are nearly on one line.
+const NEARLY_ONE_LINE: f64 = 0.996;
+
 /// How far from its edge the chamfer of `fs` stands on side `index`, where it is held at every
-/// station and corners are sought from that ([`with_corners_sought_from_setbacks`]).
-///
-/// [`with_corners_sought_from_setbacks`]: crate::blend::fillet_executive::session::with_corners_sought_from_setbacks
-fn sought_setback(fs: &FilletSolver, index: usize) -> Option<f64> {
-    if !corners_sought_from_setbacks() {
-        return None;
-    }
+/// station.
+fn held_setback(fs: &FilletSolver, index: usize) -> Option<f64> {
     fs.station_setbacks()?.get(index).copied()
 }
 
 /// How far off `at`, a point of the edge, the ball's centre lies on side `index` of `fs`: that
 /// side's normal at `at`, as long as its offset. A chamfer held at every station sets its offsets
-/// only once it is solved: before, where its corners are sought from its setbacks
-/// ([`sought_setback`]), the normal alone, a unit long, towards the ball.
+/// only once it is solved: before, where the corner's edges meet at an angle (`angled`,
+/// [`meet_at_an_angle`]), the normal alone, a unit long, towards the ball. Where they are nearly on
+/// one line the rails touch and run on in each other, and the search is led by the offsets alone.
 ///
 /// # Errors
 /// Those of the drop and the evaluations.
@@ -4473,12 +4479,13 @@ fn ball_side(
     fs: &FilletSolver,
     index: usize,
     at: Point3,
+    angled: bool,
     op: &'static str,
 ) -> Result<Vec3> {
     let side = solver_surface(fs, index, op)?;
     let base = side.base_surface();
     let uv = foot_uv(k, base, at, op)?;
-    if side.offset_distance() == 0.0 && sought_setback(fs, index).is_some() {
+    if angled && side.offset_distance() == 0.0 && held_setback(fs, index).is_some() {
         let normal = base.evaluate_normal(k, uv, Side::Left, Side::Left)?;
         return Ok(normal * fs.orientation(index)?);
     }
@@ -4511,6 +4518,14 @@ fn rails_at_vertex(
         offset: 0.0,
         tolerance: 0.0,
     }; 2];
+    let mut ways = [None; 2];
+    for (way, end) in ways.iter_mut().zip(ends) {
+        let (e, vertex_param, from_min) = end.ok_or_else(|| defect(op, NO_RAIL_END))?;
+        let curve =
+            edge::curve(target, e)?.ok_or_else(|| edge_without_curve_status(op, e, SM_ERR))?;
+        *way = leaving_direction(k, curve, vertex_param, from_min)?;
+    }
+    let angled = matches!(ways, [Some(a), Some(b)] if meet_at_an_angle(a, b));
     for ((slot, (fs, index)), end) in rails.iter_mut().zip(pairs).zip(ends) {
         let (e, vertex_param, from_min) = end.ok_or_else(|| defect(op, NO_RAIL_END))?;
         let ivl = edge::interval(target, e)?;
@@ -4532,13 +4547,13 @@ fn rails_at_vertex(
         };
         // the round's centre lies on the side face's offset surface: its point over the
         // vertex is the vertex moved by the offset, taken within the common face
-        let side_offset = ball_side(k, fs, usize::from(index == 0), at, op)?;
+        let side_offset = ball_side(k, fs, usize::from(index == 0), at, angled, op)?;
         let common_normal =
             common.evaluate_normal(k, uv_at(common, at)?, Side::Left, Side::Left)?;
         let in_face = side_offset - common_normal * side_offset.dot(common_normal);
         let binormal = in_face.unitize()?;
         // a chamfer held at every station stands its setback off the edge
-        let held = sought_setback(fs, index);
+        let held = held_setback(fs, index).filter(|_| angled);
         // the edge's curvature towards the rail side (either direction of travel)
         let curvature = (d2 - unit * d2.dot(unit)).dot(binormal) / d1.dot(d1);
         *slot = RailAtVertex {
@@ -4743,16 +4758,21 @@ impl FilletBrep {
         let mut leavings: [Option<Vec3>; 2] = [None, None];
         let mut past_end = false;
         let pairs = [(fs1, rail_index1), (fs2, rail_index2)];
-        for (((slot, end), leaving), (fs, index)) in uv
-            .iter_mut()
-            .zip(ends.iter_mut())
-            .zip(leavings.iter_mut())
-            .zip(pairs)
-        {
+        for (leaving, (fs, index)) in leavings.iter_mut().zip(pairs) {
+            let eu = solver_edgeuse(fs, index, OP)?;
+            let e = eu1::edge(target, eu)?.ok_or_else(|| edge_use_without_edge(OP, eu))?;
+            let ivl = edge::interval(target, e)?;
+            let curve = edge::curve(target, e)?.ok_or_else(|| edge_without_curve(OP, e))?;
+            let (_, param, from_min) = rail_end_at_vertex(target, eu, e, &ivl, cp_vertex, OP)?;
+            *leaving = leaving_direction(k, curve, param, from_min)?;
+        }
+        let angled = matches!(leavings, [Some(a), Some(b)] if meet_at_an_angle(a, b));
+        for ((slot, end), (fs, index)) in uv.iter_mut().zip(ends.iter_mut()).zip(pairs) {
             let mut offset_distance = solver_surface(fs, index, OP)?.offset_distance().abs();
-            if offset_distance == 0.0 {
-                // twice nothing along the edge is the vertex itself
-                offset_distance = sought_setback(fs, index).unwrap_or(0.0);
+            if angled && offset_distance == 0.0 {
+                // a chamfer held at every station has no offset until it is solved
+                // (solidcraft#43029), and twice nothing along the edge is the vertex itself
+                offset_distance = held_setback(fs, index).unwrap_or(0.0);
             }
             let eu = solver_edgeuse(fs, index, OP)?;
             let e = eu1::edge(target, eu)?.ok_or_else(|| edge_use_without_edge(OP, eu))?;
@@ -4761,7 +4781,7 @@ impl FilletBrep {
             let owner_zone_tol_3d = Some(edge::tolerance(target, e)?);
 
             let at_vertex = rail_end_at_vertex(target, eu, e, &ivl, cp_vertex, OP)?;
-            let (_, vertex_param, from_min) = at_vertex;
+            let (_, _, from_min) = at_vertex;
             let offset_param = if from_min {
                 arc_length_param(
                     k,
@@ -4784,7 +4804,6 @@ impl FilletBrep {
             // Not upstream (#17511): whether twice the radius runs past the edge's far end
             past_end |= offset_param < ivl.min() || offset_param > ivl.max();
             *end = Some(at_vertex);
-            *leaving = leaving_direction(k, curve, vertex_param, from_min)?;
             let fetch = get_or_create_uv_trim_curve(k, target, eu, false, false, true)?;
             fetch.status?;
             let trim_curve = eu1::uv_trim_curve(target, eu)?
@@ -4803,7 +4822,7 @@ impl FilletBrep {
         // ~5 degrees of straight): the two 2*offset steps nearly cancel, leaving curvature
         // asymmetry to bias the midpoint onto the spurious second branch of a line-circle
         // rail crossing rather than the true corner branch.
-        let near_tangent = matches!(leavings, [Some(a), Some(b)] if a.dot(b) <= -0.996);
+        let near_tangent = matches!(leavings, [Some(a), Some(b)] if a.dot(b) <= -NEARLY_ONE_LINE);
         let closing = {
             let the_corner = corners.corner(corner)?;
             let side = match (

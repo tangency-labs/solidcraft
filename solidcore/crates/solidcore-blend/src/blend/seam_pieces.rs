@@ -92,10 +92,7 @@
 //! **A chamfer that does not hold its setback across a seam.** Where a chamfer held at every
 //! station is refused as it stands, it is built once more with the seams cleared
 //! ([`with_seams_cleared`]) before anything else takes its place (solidcraft#38020). Then two
-//! picked pieces that a cylinder's or cone's seam alone splits are joined whatever their length
-//! (a seam that parts two faces too where the corners are sought from the chamfer's setbacks,
-//! [`corners_sought_from_setbacks`]: on a half shaft's slanted end the round edge's corner with the
-//! straight one runs on past the seam's vertex, solidcraft#43029),
+//! picked pieces that a cylinder's or cone's seam alone splits are joined whatever their length,
 //! and a face whose seam lies where a chamfer's end can run over it is turned too
 //! ([`seams_under_end`]): a hole's rim on a slanted flat face, picked up to the face's edge, with
 //! the hole's seam on the rim of the face past it. How far the end runs there is not asked: past
@@ -104,6 +101,16 @@
 //! seam where it is. A chamfer that builds as it stands is not touched, and one with no such
 //! seam is not built a second time ([`watching_seams_to_clear`]): the proof of its surface,
 //! which can take seconds, would only be refused again (solidcraft#41144).
+//!
+//! **A corner past the seam.** How far a blend reaches along a piece from a corner of the chain is
+//! read from the angle there, as between two straight edges. Where the piece bends, the corner can
+//! lie farther on: a half shaft's slanted end is half an ellipse closed by its long axis, and for a
+//! radius of 10 at 45 degrees a chamfer of 2.8 already runs past the seam at 35 degrees, on a piece
+//! 6.5 long (solidcraft#43029). So a piece on a cylinder or cone is also short where the blends of
+//! the corner's two edges still reach each other at the seam's vertex
+//! ([`corner_past_seam`]): the corner's blend can then run on past the seam. Not for a chamfer made
+//! with one offset for the whole edge, which stands in for one that holds its setback and is
+//! refused there.
 //!
 //! **A piece that is not picked.** Where a picked edge ends at a seam split's vertex and its
 //! curve runs on into a piece that is not picked ([`across_seam_split`]), the split is joined
@@ -185,8 +192,8 @@ use crate::blend::carried_face::face_normal_at;
 use crate::blend::chain_seams::{analytic_seam_in_gap, spline_seam_in_gap};
 use crate::blend::fillet_corner::g1::ignored;
 use crate::blend::fillet_executive::p2::RunOn;
-use crate::blend::fillet_executive::session::corners_sought_from_setbacks;
-use crate::blend::fillet_executive::session::runs_on_across_seams;
+use crate::blend::fillet_executive::session::{open_chains_one_offset, runs_on_across_seams};
+use crate::blend::fillet_geom::p2::meet_at_an_angle;
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::curve::curve::Curve;
 use crate::error::{Result, SolidError};
@@ -869,23 +876,27 @@ fn pieces(
                 cones &= matches!(kind, Some(SurfaceKind::Cone(_)));
             }
             // a split between two faces of one cylinder or cone is its seam too
-            if let Some(split) = split.as_ref().filter(|_| corners_sought_from_setbacks()) {
-                cones = true;
+            let mut round = cones;
+            if let Some(split) = &split {
+                round = true;
                 for f in split.faces {
                     let kind = b.face(f)?.surface.as_ref().map(Surface::kind);
-                    cones &= matches!(kind, Some(SurfaceKind::Cone(_)));
+                    round &= matches!(kind, Some(SurfaceKind::Cone(_)));
                 }
             }
-            let clears = cones && (split.is_none() || corners_sought_from_setbacks());
-            if !ball && clears {
+            if !ball && split.is_none() && cones {
                 note_seam_to_clear();
             }
             let short = if ball {
                 section_cut(k, b, e, at, edges, reach)?
             } else {
-                (cleared && clears)
+                (cleared && split.is_none() && cones)
                     || within_corner_reach(k, b, e, at, edges, reach)?
                     || within_corner_reach(k, b, n, at, edges, reach)?
+                    || (round
+                        && !open_chains_one_offset()
+                        && (corner_past_seam(k, b, e, at, edges, reach)?
+                            || corner_past_seam(k, b, n, at, edges, reach)?))
                     || (length == PieceLength::AnyConcave
                         && is_concave_edge(k, b, e)?
                         && is_concave_edge(k, b, n)?)
@@ -2263,6 +2274,76 @@ fn within_corner_reach(
         _ => 1.0,
     };
     no_longer_than(k, b, piece, reach * factor)
+}
+
+/// Whether the corner of the chain `edges` at the far end of its piece `piece` can lie past the
+/// seam's vertex `at` at the piece's near end (module docs, "A corner past the seam"): for another
+/// edge X of the chain at the far end that shares a face with `piece` and meets it at an angle, the
+/// rail of `piece` on that face, `reach` off it at `at`, lies there within twice `reach` of X. One
+/// `reach` is how far X's own rail runs from X: nearer, the two rails cross past the seam. The other
+/// is for a chamfer whose two feet are not across from each other: on a slanted end the foot on
+/// the wall is ahead of the one on the end along the edge, and the corner takes the farther one.
+/// A piece joined that need not be costs nothing: a seam is only the surface's parameterisation.
+///
+/// Edges that run on into each other, or fold back, within the angle the corner's own search calls
+/// tangent ([`meet_at_an_angle`]) have no such corner.
+///
+/// # Errors
+/// Those of the topology walks and the evaluations.
+fn corner_past_seam(
+    k: &Kernel,
+    b: &Brep,
+    piece: EdgeId,
+    at: VertexId,
+    edges: &[EdgeId],
+    reach: f64,
+) -> Result<bool> {
+    let (s, z) = edge::start_end_vertices(b, piece)?;
+    let Some(far) = (if s == Some(at) { z } else { s }).filter(|&far| far != at) else {
+        return Ok(false);
+    };
+    let (Some(from_corner), Some(from_seam)) =
+        (leaving(k, b, piece, far)?, leaving(k, b, piece, at)?)
+    else {
+        return Ok(false);
+    };
+    let p = vertex::point(b, at)?;
+    let on_piece = edge::faces(b, piece, None)?;
+    for x in vertex::edges(b, far, None)? {
+        if x == piece || !edges.contains(&x) {
+            continue;
+        }
+        let Some(along_x) = leaving(k, b, x, far)? else {
+            continue;
+        };
+        if !meet_at_an_angle(from_corner, along_x) {
+            continue;
+        }
+        let Some(curve) = edge::curve(b, x)? else {
+            continue;
+        };
+        let ivl = edge::interval(b, x)?;
+        for f in edge::faces(b, x, None)? {
+            if !on_piece.contains(&f) {
+                continue;
+            }
+            let Some(normal) = face_normal_at(k, b, f, p, b.tolerance())? else {
+                continue;
+            };
+            let Some(square) = ignored(normal.cross(from_seam).unitize().map(Some), None)? else {
+                continue;
+            };
+            // the side of the piece X lies on is the face's
+            for q in [p + square * reach, p - square * reach] {
+                let foot =
+                    curve.drop_point(k, &ivl, q, None, 0.0, None, SolverOperation::Minimize)?;
+                if foot.success && foot.distance < 2.0 * reach {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// How far, in sizes, a blend reaches along edge `e` of the chain `edges` from its end `v`: the

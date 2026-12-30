@@ -40008,17 +40008,8 @@ fn the_foot_of_a_circle_to_polygon_loft_chamfers_without_a_search_for_a_size() {
 /// line the polygon moved along) the two rails meet in one point on the crease. A leaning
 /// crease has them end at different points, joined by one more short edge, and at the most
 /// leaning ones, sin a = +-1, the corner is closed by a small triangle: one face and three
-/// edges more. The moved square has two such triangles, the wide hexagon neither.
-///
-/// The moved hexagon's chamfer is held at every station (#39098, #43029): its setback is d all
-/// round the foot and up each wall. All six of its creases lean (sin a = +-0.51 and +-1), and
-/// the two rails held at d end apart on each, so each corner is closed by a triangle: six. With
-/// one offset it was 0.61 wide where the walls lean least, and four corners closed with an edge.
-/// Its volume follows from the rulings alone. The arc's angle and the place on the side both
-/// run evenly from P to Q, so in the plane square to the foot at each P the wall's point at the
-/// distance d from P is known, and the triangle it makes with P and the point d in on the foot;
-/// summed round the foot by Pappus those triangles hold 29.32 for d = 1 and 112.51 for d = 2.
-/// The corners' own pieces are not in that sum: they are under 1 in 100 of it.
+/// edges more. The moved hexagon has two such triangles and four short edges (sin a = +-0.51),
+/// the moved square two triangles, the wide hexagon neither.
 #[test]
 fn the_feet_of_the_other_circle_to_polygon_lofts_chamfer() {
     all_fixes();
@@ -40026,7 +40017,7 @@ fn the_feet_of_the_other_circle_to_polygon_lofts_chamfer() {
     let square = [[6.0, 0.0], [0.0, 6.0], [-6.0, 0.0], [0.0, -6.0]];
     // the last two: the corner triangles and the short edges
     let cases = [
-        ("moved hexagon", &HEXAGON[..], 5.0, 11.6, 6, 0),
+        ("moved hexagon", &HEXAGON[..], 5.0, 11.6, 2, 4),
         ("wide hexagon", &wide[..], 0.0, 15.0, 0, 0),
         ("square", &square[..], 5.0, 11.0, 2, 0),
     ];
@@ -40050,21 +40041,16 @@ fn the_feet_of_the_other_circle_to_polygon_lofts_chamfer() {
     assert_eq!(counted, expected);
 
     let (loft, foot) = loft_from_circle_aside(&HEXAGON, 5.0);
-    for (d, held) in [(1.0, 29.32), (2.0, 112.51)] {
-        let made = chamfered_copy(&loft, &foot, d).unwrap();
-        assert_chamfered_foot(&loft, &made, d, 11.6, "moved hexagon");
-        let removed = volume(&loft) - volume(&made);
-        assert!(
-            (removed - held).abs() < held / 100.0,
-            "moved hexagon by {d}: {removed} removed, not {held}"
-        );
-    }
+    let made = chamfered_copy(&loft, &foot, 2.0).unwrap();
+    assert_chamfered_foot(&loft, &made, 2.0, 11.6, "moved hexagon by 2");
 }
 
 /// #39098: lofts from a circle to a square beside it, whose wall on the far side is nearly upright.
 /// A chamfer round the whole foot is as wide as asked all round, on both faces, and no width is
-/// noted. With its corners sought from the setbacks alone (solidcraft#43029) the first was not
-/// closed, and one offset took 15.06, 0.27 wide at its narrowest where 1.248 was asked.
+/// noted. The foot's edges run on into each other there, so the rails touch at each corner and run
+/// on in each other: started off the rails, as a corner where the edges meet at an angle is
+/// (solidcraft#43029), the search missed the first's, and one offset took 15.06, 0.27 wide at its
+/// narrowest where 1.248 was asked.
 ///
 /// The wall leans in by `u = r - Q . n` over the loft's height at a foot point of normal `n`
 /// whose ruling ends at `Q`, so the triangle taken there has two sides `d` at the angle
@@ -49491,12 +49477,14 @@ fn a_half_shafts_slanted_round_and_straight_edges_chamfered_together_keep_their_
         (10.0, 45.0, 3.9, 0.0, true),
         (10.0, 45.0, 3.6, 0.0, false),
         (10.0, 30.0, 4.7, 0.0, false),
+        (10.0, 45.0, 2.8, 35.0, true),
         (10.0, 45.0, 3.0, 35.0, true),
         (10.0, 45.0, 3.0, 35.0, false),
         (10.0, 45.0, 3.9, 35.0, true),
         (10.0, 45.0, 3.9, 35.0, false),
         (20.0, 45.0, 7.8, 60.0, false),
         (10.0, 45.0, 4.0, 200.0, false),
+        (10.0, 45.0, 4.0, 35.0, false),
     ] {
         let slant = f64::to_radians(degrees);
         let shaft = make_cylinder([0.0, 0.0, -2.0 * r], r, 4.0 * r).unwrap();

@@ -16424,11 +16424,8 @@ fn chamfer_sides_impl_in(
 /// with one offset can so keep its setback; what the runs before build is built as it was. It is
 /// left out for a size only tried and where this is not `first_asked`, as those before it, but not
 /// where no trace was led astray: a corner is no trace. It is refused where it ends on another edge
-/// that the same two faces meet along. Last, left out and refused as that one, once with the corners
-/// sought from where the setbacks put them ([`with_corners_sought_from_setbacks`],
-/// solidcraft#43029), and then so with the seams cleared, where one was met, one that parts two
-/// faces too; not where one offset is refused as well, a size too large. Where they are
-/// refused, the rest goes as if none of these had run. [`with_rim_chamfers`] leaves out `round_the_rim` or
+/// that the same two faces meet along. Where they are refused,
+/// the rest goes as if none of these had run. [`with_rim_chamfers`] leaves out `round_the_rim` or
 /// all the others.
 ///
 /// These two come first where `attempt` itself, or with the seams cleared, builds a chamfer that
@@ -16437,7 +16434,6 @@ fn chamfer_sides_impl_in(
 /// stands at once: the size named builds, and asked for itself it is built as here.
 ///
 /// [`with_corner_stations`]: solidcore::blend::fillet_executive::session::with_corner_stations
-/// [`with_corners_sought_from_setbacks`]: solidcore::blend::fillet_executive::session::with_corners_sought_from_setbacks
 /// [`watching_traces_past_the_edge`]: solidcore::blend::fillet_executive::session::watching_traces_past_the_edge
 fn held_or_one_offset<T>(
     body: &Body,
@@ -16447,8 +16443,7 @@ fn held_or_one_offset<T>(
 ) -> Result<T> {
     use solidcore::blend::fillet_executive::session::{
         noting_narrow_rims, open_chains_held_stationwise, watching_traces_past_the_edge,
-        with_corner_stations, with_corners_sought_from_setbacks, with_open_chains_one_offset,
-        with_traces_ending_at_the_edge,
+        with_corner_stations, with_open_chains_one_offset, with_traces_ending_at_the_edge,
     };
     // a refused attempt's narrow widths are not the result's: each attempt keeps its own only
     // where it builds
@@ -16591,46 +16586,6 @@ fn held_or_one_offset<T>(
             Err(_) => {
                 crate::session::note_back(note);
                 crate::session::code_back(code);
-            }
-        }
-    }
-    // (solidcraft#43029) the setback held, with the corners sought from where it puts them; then so
-    // with the seams cleared, where one was met. Refused as the one before. Only in place of one
-    // offset: a size that is refused with that too is too large, and the setback's refusal near the
-    // largest that fits comes only after seconds of proof
-    let one_offset_builds = || match crate::body::would_change(body, edits, again) {
-        (Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })), _) => Err(e),
-        (_, builds) => {
-            crate::session::note_back(note);
-            crate::session::code_back(code);
-            Ok(builds)
-        }
-    };
-    if first_asked && !estimated_sizes() && one_offset_builds()? {
-        let mut seams = false;
-        let held: [&dyn Fn() -> Result<T>; 2] = [&attempt, &cleared];
-        for (held, clears) in held.into_iter().zip([false, true]) {
-            if clears && !seams {
-                break;
-            }
-            let ((made, elsewhere), met) = watching_seams_to_clear(|| {
-                crate::body::refusing_ends_elsewhere(body, edits, || {
-                    crate::attempts::run("ops.blend.chamfer_corners_from_setbacks", || {
-                        crate::body::expecting_unchanged(body, edits, || {
-                            with_corners_sought_from_setbacks(held)
-                        })
-                    })
-                })
-            });
-            seams |= met;
-            match made {
-                Ok(built) => return Ok(built),
-                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
-                Err(e @ Error::ChangedMeanwhile) if !elsewhere => return Err(e),
-                Err(_) => {
-                    crate::session::note_back(note);
-                    crate::session::code_back(code);
-                }
             }
         }
     }
