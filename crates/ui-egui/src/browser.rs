@@ -3879,7 +3879,7 @@ fn origin_rows_at(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &
         if r.hovered && app.preferences.browser_hover_shows_origin {
             acts.hover_origin = Some(name.clone());
         }
-        if r.clicked && !crate::viewport_details::pick::browser_click(app, sel.as_ref()) {
+        if r.clicked && !crate::viewport_details::pick::browser_click(app, sel.as_ref(), None) {
             if app.dialog.is_some() {
                 if let Some(x) = sel {
                     pick_from_browser(app, x, r.how.as_ref());
@@ -6315,7 +6315,7 @@ fn entry_row(
     if r.clicked && !(r.double && folder == "sketches") {
         // A body row with a dialog open is a pick, as Combine does (#4452), unless Shift is
         // asking for the rows between this one and the anchor.
-        if crate::viewport_details::pick::browser_click(app, e.sel.as_ref()) {
+        if crate::viewport_details::pick::browser_click(app, e.sel.as_ref(), path) {
             dialog_pick = true;
         } else if folder == "construction" || (folder == "bodies" && !shift && app.dialog.is_some()) {
             if let Some(s) = e.sel.clone() {

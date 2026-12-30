@@ -1080,6 +1080,9 @@ pub fn choose(app: &mut SolveApp, i: usize, add: bool, toggle: bool) -> Result<R
         app.viewport.select_other.forced = None;
         return Ok(row);
     }
+    if inspect_choice(app, at, Some(&row)) {
+        return Ok(row);
+    }
     apply(app, &row, add, toggle);
     remember(app, at, if add { None } else { Some(row.sel.clone()) });
     Ok(row)
@@ -1107,8 +1110,27 @@ fn choose_occurrence(app: &mut SolveApp, path: Vec<u64>, add: bool, toggle: bool
     let (add, toggle) = (add || opened_add, toggle || opened_toggle);
     let sel = Sel::Occurrence { path };
     close(app);
+    if inspect_choice(app, at, None) {
+        return;
+    }
     crate::viewport::select(app, Some(sel.clone()), add, toggle);
     remember(app, at, if add { None } else { Some(sel) });
+}
+
+/// The popup opens at the model point. The pointer is over a menu row by
+/// the time it is chosen. A whole body or occurrence is not its backing face.
+fn inspect_choice(app: &mut SolveApp, at: Pos2, row: Option<&Row>) -> bool {
+    use crate::viewport_details::pick;
+    if !pick::active(app) {
+        return false;
+    }
+    let hit = row.filter(|r| !matches!(r.sel, Sel::Body { .. } | Sel::Occurrence { .. })).map(|r| &r.hit);
+    if let Some(proj) = projection_now(app) {
+        pick::viewport_click(app, hit, proj.ray(at))
+    } else {
+        pick::invalidate(app);
+        true
+    }
 }
 
 /// Select a row's entity: into the dialog's active input, or as a click does.
@@ -1518,6 +1540,9 @@ pub fn cycle_click(app: &mut SolveApp, proj: &Proj, at: Pos2) -> bool {
     }
     let next = rows.iter().position(|r| crate::selection::same_item(&r.sel, &c.chosen)).map_or(0, |k| (k + 1) % rows.len());
     let Some(row) = rows.get(next).cloned() else { return false };
+    if inspect_choice(app, at, Some(&row)) {
+        return true;
+    }
     apply(app, &row, false, false);
     app.set_status(format!("{} ({} of {})", row.label, next + 1, rows.len()), false);
     remember(app, c.at, Some(row.sel));

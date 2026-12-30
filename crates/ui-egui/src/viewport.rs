@@ -16384,7 +16384,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     // Box selection also follows a pen or finger moved on after a hold, including in a tool.
     // Placing the anchor never adds or removes entity picks.
-    if app.viewport.pen_sketch_stroke.is_none()
+    if !crate::viewport_details::pick::active(app)
+        && app.viewport.pen_sketch_stroke.is_none()
         && (hold_box || (app.tool.is_none() || crate::tools::takes_box(app)) && !ink_drag && !held)
         && !app.dialog.as_ref().is_some_and(crate::sketch_move_ui::placing_anchor)
         && primary_nav.is_none()

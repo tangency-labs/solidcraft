@@ -70,19 +70,32 @@ pub(crate) fn preview(app: &SolveApp) -> Option<(Vec3, Vec3)> {
 
 /// The viewport supplies the clicked face and its ray. A browser row or a saved
 /// selection cannot stand in for a point. Use the exact hit on that same world face,
-/// never a triangle normal, the face centre or the far side of the part.
-fn face(app: &SolveApp, body: &str, index: usize, ray: (Vec3, Vec3)) -> Option<Candidate> {
+/// never a triangle normal or the face centre. A section can expose a later
+/// crossing of the same face. Use the displayed hit only to identify the crossing.
+fn face(app: &SolveApp, body: &str, index: usize, displayed: Vec3, ray: (Vec3, Vec3)) -> Option<Candidate> {
     let world = crate::open_meshing::session_world(&app.session);
     let shape = &world.body(body)?.body;
     if shape.is_mesh() {
         return None;
     }
     let (o, d) = ray;
-    let hit = shape.face_hits_by_ray([o.x, o.y, o.z], [d.x, d.y, d.z]).ok()?.into_iter().next()?;
-    if hit.face != index {
+    let cuts = crate::viewport::section_planes(app);
+    if !displayed.is_finite() || !crate::view_pick::section_keeps(&cuts, displayed) {
         return None;
     }
-    let point = Vec3::from(hit.point);
+    let point = shape
+        .face_hits_by_ray(o.into(), d.into())
+        .ok()?
+        .into_iter()
+        .filter(|hit| hit.face == index)
+        .map(|hit| Vec3::from(hit.point))
+        .filter(|p| p.is_finite())
+        .min_by(|a, b| a.dist(displayed).total_cmp(&b.dist(displayed)))?;
+    // At a cut rim the mesh can still be visible while the exact point is
+    // clipped. Reject it instead of switching to the opposite wall.
+    if !crate::view_pick::section_keeps(&cuts, point) {
+        return None;
+    }
     if let Some((_, n)) = crate::dialogs::planar_face(&app.session, body, index) {
         return Some(Candidate::Single(point, n));
     }
@@ -102,7 +115,7 @@ pub(crate) fn viewport_click(app: &mut SolveApp, hit: Option<&Hit>, ray: (Vec3, 
         return false;
     }
     let candidate = hit.and_then(|hit| match hit {
-        Hit::Face { body, index, .. } => face(app, body, *index, ray),
+        Hit::Face { body, index, point } => face(app, body, *index, *point, ray),
         Hit::SketchCurve { sketch, id, point, ink_frame, .. } => {
             let (_, dir) = super::reference_direction(app, &Sel::SketchCurve { sketch: Some(*sketch), id: id.clone() })?;
             let shown = ink_frame.as_ref().map_or(dir, |placement| solidcraft_engine::doc::apply_vector(&placement.frame, dir));
@@ -118,14 +131,36 @@ pub(crate) fn viewport_click(app: &mut SolveApp, hit: Option<&Hit>, ray: (Vec3, 
     true
 }
 
-pub(crate) fn browser_click(app: &mut SolveApp, item: Option<&Sel>) -> bool {
+// Origin rows already encode their occurrence in their name. Construction rows
+// share a feature id, so place the definition once at the row's full path.
+fn browser_reference(app: &SolveApp, item: &Sel, path: Option<&[u64]>) -> Option<Candidate> {
+    use solidcraft_engine::doc::construct::ConstructGeom;
+    let feature = match item {
+        Sel::Axis { feature, .. } | Sel::Plane { feature, .. } => *feature,
+        _ => return None,
+    };
+    let (Some(id), Some(path)) = (feature, path.filter(|p| !p.is_empty())) else {
+        return reference(app, item);
+    };
+    let placement = app.session.shown_occurrence_placement(path).ok()?;
+    let f = app.session.doc.feature(id)?;
+    if f.suppressed || f.component != placement.component {
+        return None;
+    }
+    let state = app.session.model.state();
+    let local = state.construct.iter().find(|c| c.feature == id)?;
+    match local.geom.placed(&placement.world) {
+        ConstructGeom::Axis { origin, dir } => Some(Candidate::Single(origin, dir)),
+        ConstructGeom::Plane(plane) => Some(Candidate::Single(plane.origin, plane.normal())),
+        ConstructGeom::Point(_) => None,
+    }
+}
+
+pub(crate) fn browser_click(app: &mut SolveApp, item: Option<&Sel>, path: Option<&[u64]>) -> bool {
     if !active(app) {
         return false;
     }
-    let candidate = item.and_then(|item| match item {
-        Sel::Axis { .. } | Sel::Plane { .. } => reference(app, item),
-        _ => None,
-    });
+    let candidate = item.and_then(|item| browser_reference(app, item, path));
     replace(app, candidate);
     true
 }
@@ -133,6 +168,10 @@ pub(crate) fn browser_click(app: &mut SolveApp, item: Option<&Sel>) -> bool {
 fn reference(app: &SolveApp, item: &Sel) -> Option<Candidate> {
     let (point, vector) = super::reference_direction(app, item)?;
     Some(Candidate::Single(point, vector))
+}
+
+pub(crate) fn invalidate(app: &mut SolveApp) {
+    replace(app, None);
 }
 
 fn replace(app: &mut SolveApp, candidate: Option<Candidate>) {
