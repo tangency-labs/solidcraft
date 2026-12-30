@@ -879,10 +879,11 @@ fn a_shell_only_the_certified_run_builds_keeps_the_body_0_70_0_made() {
     });
 }
 
-/// The live preview's fast pass has no certified run behind it. It refuses that shell, and the
-/// closed 2 mm shell of [`block_lofted_to_a_cylinder`] that only the rules for a touching wall
-/// build, and marks both refusals for the preview's certified pass (#29568). That pass shows the
-/// body OK makes: never the other one, and no refusal where OK builds.
+/// The live preview's fast pass has no certified run behind it. solidcore's refuses that shell, and
+/// the closed 2 mm shell of [`block_lofted_to_a_cylinder`] that only the rules for a touching wall
+/// build: both refusals are marked for the preview's certified pass (#29568). A kernel that needs
+/// no such rules shows the body at once. Either pass shows the body OK makes: never the other
+/// one, and no refusal where OK builds.
 #[cfg(feature = "solidcore")]
 #[test]
 fn a_preview_leaves_the_rules_for_a_touching_wall_to_its_certified_pass() {
@@ -893,14 +894,23 @@ fn a_preview_leaves_the_rules_for_a_touching_wall_to_its_certified_pass() {
             let mut s = script(steps);
             assert!(!s.doc.certify_geometry);
             let cmds = vec![("solid.shell".to_string(), shell.clone())];
-            let Err(fast) = s.preview_world_evaluated(&cmds) else { panic!("{shell}: the fast preview made a body") };
-            assert!(fast.is_unretried(), "{shell}: {fast}");
+            let fast = match s.preview_world_evaluated(&cmds) {
+                Ok((_, evaluated)) => Some(volume_and_counts(&evaluated.0.state())),
+                Err(refused) => {
+                    assert!(refused.is_unretried(), "{shell}: {refused}");
+                    None
+                }
+            };
             let mut certified = s.scratch();
             certified.model.set_preview_certified(true);
             certified.execute("solid.shell", &shell).unwrap();
             run(&mut s, "solid.shell", shell.clone());
             let (shown, made) = (volume_and_counts(&certified.model.state()), volume_and_counts(&s.model.state()));
             assert_eq!(shown, made, "{shell}: the preview shows what OK makes");
+            assert!(
+                fast.is_none_or(|fast| fast.1 == made.1 && (fast.0 - want).abs() < within),
+                "{shell}: the fast preview shows what OK makes: {fast:?}, {made:?}"
+            );
             assert!((made.0 - want).abs() < within, "{shell}: {}, want {want}", made.0);
         }
     });
