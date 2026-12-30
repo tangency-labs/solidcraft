@@ -25,6 +25,8 @@
 //!   text, OK: `sketch.dimension` with the plane as the sketch, as a sketch dimension is made. Its
 //!   value is then edited, dragged and toleranced as any shown sketch dimension is.
 
+mod zone;
+
 use cad_values::{Plane, Vec2, Vec3};
 use egui::Pos2;
 use serde_json::{Value, json};
@@ -94,6 +96,7 @@ pub struct Tool {
     pub(crate) fields: Draft,
     /// The placed one being edited.
     pub(crate) editing: Option<u64>,
+    zone: zone::Preview,
     /// Its plane: None follows the screen until it is placed.
     pub(crate) on: Option<On>,
     /// Where it goes, in mm on its plane: a frame's lower-left corner, a datum box's lower middle.
@@ -109,7 +112,17 @@ pub struct Tool {
 
 impl Tool {
     fn new(kind: Kind) -> Tool {
-        Tool { what: What::Gdt, fields: Draft::new(kind), editing: None, on: None, at: None, moving: false, clicked: None, component: 0 }
+        Tool {
+            what: What::Gdt,
+            fields: Draft::new(kind),
+            editing: None,
+            zone: Default::default(),
+            on: None,
+            at: None,
+            moving: false,
+            clicked: None,
+            component: 0,
+        }
     }
 
     /// The command a new one runs, and the ribbon button that starts the tool.
@@ -649,6 +662,14 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Tool, inputs: 
     if k.what == What::Dimension {
         return false;
     }
+    if let Some(frame) = k.editing
+        && k.fields.kind == Kind::Frame
+        && selection::items(inputs, 0).is_empty()
+    {
+        k.zone.rows(app, host, frame);
+    } else {
+        k.zone = Default::default();
+    }
     // The fields: the drawing's own editor.
     let letters = letters(app, component);
     let own = match (k.fields.kind, k.editing) {
@@ -882,6 +903,25 @@ pub(crate) fn click(app: &mut SolveApp, window: egui::ViewportId, proj: &Proj, p
     }
 }
 
+/// The open tool, while it may show the saved zone of the frame it edits.
+fn zone_tool(app: &SolveApp) -> Option<&Tool> {
+    let d = app.dialog.as_ref()?;
+    let DialogKind::ModelGdt(k) = &d.kind else { return None };
+    (k.what == What::Gdt && selection::items(&d.inputs, 0).is_empty()).then_some(k)
+}
+
+/// The saved zone's part of the highlight scene's key ([`light_zone`]).
+pub(crate) fn zone_key(app: &SolveApp) -> Option<(u64, u64, u32)> {
+    zone_tool(app).and_then(|k| k.zone.key(app, k.editing))
+}
+
+/// The saved zone's two boundaries, in the highlight scene.
+pub(crate) fn light_zone(app: &SolveApp, scene: &mut crate::gpu::GpuScene) {
+    if let Some(k) = zone_tool(app) {
+        k.zone.light(app, scene, k.editing);
+    }
+}
+
 /// Each frame: the open tool's frame or datum as it will stand, on its plane at the pointer while it
 /// waits for its place, else at its place, with its leader to what it controls.
 pub(crate) fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj, pointer: Option<Pos2>) {
@@ -898,6 +938,9 @@ pub(crate) fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj, pointer
             paint_plane(painter, proj, &plane);
         }
         return;
+    }
+    if let Some(k) = zone_tool(app) {
+        k.zone.paint(app, painter, proj, k.editing);
     }
     let Some((_, plane)) = on(app, k, &d.inputs) else { return };
     let local = match (k.placing(&d.inputs), pointer, k.at) {
@@ -1186,6 +1229,188 @@ mod tests {
         assert!(run(&mut h.app, &k, &inputs).is_err(), "no face there");
         assert!(h.app.session.doc.annotations.planes.is_empty());
         assert_eq!(h.app.session.undo.len(), steps);
+    }
+
+    #[test]
+    fn the_saved_zone_only_widens_in_the_view() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width": 1280, "height": 720}));
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":10,"body_name":"Plate"})).unwrap();
+        let plane = h.app.run("annotation.plane.add", json!({"on":{"view":"front"}})).unwrap()["plane"].as_u64().unwrap();
+        let datum =
+            h.app.run("annotation.datum.add", json!({"plane":plane,"controls":{"face":[20,10,0]},"at":[0,-10]})).unwrap()["id"].as_u64().unwrap();
+        let id = h
+            .app
+            .run(
+                "annotation.frame.add",
+                json!({"plane":plane,"controls":{"face":[40,10,5]},"at":[42,15],
+            "characteristic":"perpendicularity","tolerance_mm":0.1,"datums":[{"letters":"A"}]}),
+            )
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let command = |h: &mut Harness| h.app.run("annotation.zone", json!({"frame":id})).unwrap();
+        let before = command(&mut h);
+        let saved = |h: &Harness| (serde_json::to_vec(&*h.app.session.doc).unwrap(), h.app.session.undo.len());
+        let original = saved(&h);
+        let picture = zone::Picture::read(&h.app, id).unwrap();
+        assert_eq!(picture.zone.width_mm, 0.1);
+        assert_eq!(picture.offsets(1.0), [Vec3::new(-0.05, 0., 0.), Vec3::new(0.05, 0., 0.)]);
+        assert_eq!(picture.offsets(50.0), [Vec3::new(-2.5, 0., 0.), Vec3::new(2.5, 0., 0.)]);
+        assert!(picture.rims.iter().flatten().all(|p| (p.x - 40.).abs() < 1e-8));
+        h.app.fit_view();
+        h.frames(3);
+        edit(&mut h.app, id);
+        h.frames(4);
+        let bounds = || crate::scenario::rect_of("viewport:model_zone");
+        assert!(bounds().is_none());
+        h.step(&json!({"widget":"Show saved zone"})).unwrap();
+        h.frames(4);
+        let wide = bounds().expect("two boundaries in the view");
+        let enlarged = |h: &Harness| {
+            let mut found = false;
+            for clipped in &h.shapes {
+                crate::test_support::each_shape(&clipped.shape, &mut |shape| {
+                    found |= matches!(shape, egui::Shape::Text(t) if t.galley.text() == "Zone shown 50× wider");
+                });
+            }
+            found
+        };
+        assert!(enlarged(&h));
+        let Some(DialogKind::ModelGdt(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("editor closed") };
+        k.zone.scale = 0;
+        h.frames(3);
+        let real = bounds().unwrap();
+        assert!(wide.width() > real.width() || wide.height() > real.height());
+        assert!(!enlarged(&h));
+        h.step(&json!({"key":"Escape"})).unwrap();
+        h.frames(3);
+        assert!(bounds().is_none());
+        assert_eq!(command(&mut h), before);
+        assert_eq!(saved(&h), original);
+        h.app.run("annotation.datum.delete", json!({"datum":datum})).unwrap();
+        let lost = command(&mut h);
+        assert_eq!(lost["status"], "lost");
+        assert_eq!(zone::Picture::read(&h.app, id).unwrap_err(), lost["why"].as_str().unwrap());
+    }
+
+    /// A face with many holes has many triangles and rims. They are built into the highlight scene
+    /// once: later frames and a turned view build and paint none of them again.
+    #[test]
+    fn the_zone_of_a_perforated_plate_is_built_once() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[70,60]})).unwrap();
+        for i in 0..30 {
+            h.app.run("sketch.circle.center", json!({"center":[10 + 10 * (i % 6),10 + 10 * (i / 6)],"radius":3})).unwrap();
+        }
+        let sketch = h.app.session.active_sketch.unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("solid.extrude", json!({"sketch":sketch,"distance":5,"operation":"new_body"})).unwrap();
+        let plane = h.app.run("annotation.plane.add", json!({"on":{"view":"front"}})).unwrap()["plane"].as_u64().unwrap();
+        let id = h
+            .app
+            .run(
+                "annotation.frame.add",
+                json!({"plane":plane,"controls":{"face":[2,2,5]},"at":[75,15],"characteristic":"flatness","tolerance_mm":0.1}),
+            )
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        // In perspective the origin's planes are sized anew as the view turns.
+        h.app.set_origin_shown(false);
+        let segments = zone::Picture::read(&h.app, id).unwrap().rims.iter().map(|rim| rim.len() - 1).sum::<usize>();
+        assert!(segments > 30 * 8, "{segments}");
+        h.app.fit_view();
+        edit(&mut h.app, id);
+        h.frames(4);
+        let built = |h: &Harness| {
+            let scene = crate::viewport::build_highlight(&h.app);
+            (scene.overlay.len() / crate::gpu::LINE_SIZE, scene.xray.len() / crate::gpu::TRI_SIZE)
+        };
+        let painted = |h: &Harness| {
+            let mut lines = 0;
+            for clipped in &h.shapes {
+                crate::test_support::each_shape(&clipped.shape, &mut |shape| lines += usize::from(matches!(shape, egui::Shape::LineSegment { .. })));
+            }
+            lines
+        };
+        let (without, plain) = (built(&h), painted(&h));
+        h.step(&json!({"widget":"Show saved zone"})).unwrap();
+        h.frames(4);
+        assert!(crate::scenario::rect_of("viewport:model_zone").is_some());
+        let with = built(&h);
+        assert_eq!(with.0 - without.0, 2 * segments, "every rim, once for each boundary");
+        assert!(with.1 > without.1);
+        assert!(painted(&h) < plain + segments, "the rims are not painted a frame at a time");
+        // In its own see-through colours, though the pointer has not moved since it was off.
+        let t = Tokens::get();
+        let scene = crate::viewport::build_highlight(&h.app);
+        for ink in [t.preview_cut, t.accent] {
+            let fill = crate::viewport::c4(ink.gamma_multiply(0.13));
+            let used = scene.xray.as_chunks::<{ crate::gpu::TRI_SIZE }>().0.iter().filter(|corner| {
+                let index = corner.get(24..28).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes);
+                index.and_then(|i| scene.palette.get(crate::gpu::PaletteIndex(i))) == Some(fill)
+            });
+            assert_eq!(used.count(), (with.1 - without.1) / 2, "one boundary's fill in {fill:?}");
+        }
+        let key = crate::viewport::highlight_key(&h.app);
+        h.frames(2);
+        assert_eq!(crate::viewport::highlight_key(&h.app), key, "nothing new on a later frame");
+        h.app.cam.orbit(25.0, 10.0);
+        assert_eq!(crate::viewport::highlight_key(&h.app), key, "nor when the view turns");
+        let Some(DialogKind::ModelGdt(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("editor closed") };
+        k.zone.scale = 0;
+        assert_ne!(crate::viewport::highlight_key(&h.app), key, "another width is another picture");
+        let filled = |triangles: usize| zone::kept_fill(vec![[Vec3::ZERO; 3]; triangles]).len();
+        assert_eq!([filled(zone::MAX_FILL), filled(zone::MAX_FILL + 1)], [zone::MAX_FILL, 0], "a larger face shows its outline only");
+    }
+
+    #[test]
+    fn the_zone_outline_and_normal_follow_the_picked_occurrence() {
+        let mut h = Harness::new();
+        let part = h.app.run("component.create", json!({"name":"Plate"})).unwrap()["component"].as_u64().unwrap();
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":10,"body_name":"Plate"})).unwrap();
+        let plane = h.app.run("annotation.plane.add", json!({"component":part,"on":{"view":"front"}})).unwrap()["plane"].as_u64().unwrap();
+        h.app.run("component.activate", json!({"component":0})).unwrap();
+        let copy = h.app.run("occurrence.copy", json!({"component":part})).unwrap()["occurrence"].as_u64().unwrap();
+        let to = json!({"position":[100,200,30],"axis":[1,1,1],"angle":"120 deg"});
+        h.app.run("occurrence.move", json!({"occurrence":copy,"to":to,"capture":true})).unwrap();
+        // (x,y,z) becomes (100+z,200+x,30+y). The right face is now at y=240.
+        let id = h
+            .app
+            .run(
+                "annotation.frame.add",
+                json!({"plane":plane,"at":[42,15],"characteristic":"flatness","tolerance_mm":0.1,
+            "controls":{"face":{"point":[105,240,40],"path":[copy]}}}),
+            )
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let picture = zone::Picture::read(&h.app, id).unwrap();
+        assert_eq!(picture.zone.covers.path, vec![copy]);
+        let apart = solidcraft_engine::doc::IDENTITY;
+        h.app.session.exploded.insert(copy, apart);
+        assert!(!picture.displaced(&h.app));
+        let previous = h.app.session.pending_moves.insert(copy, apart);
+        assert!(picture.displaced(&h.app));
+        h.app.session.exploded.remove(&copy);
+        h.app.session.pending_moves.remove(&copy);
+        if let Some(placement) = previous {
+            h.app.session.pending_moves.insert(copy, placement);
+        }
+        assert!(!picture.displaced(&h.app));
+        let middle = Vec3::from(picture.zone.middle.point);
+        assert!(middle.dist(Vec3::new(105., 240., 40.)) < 1e-8);
+        for (shift, y) in picture.offsets(1.).into_iter().zip([239.95, 240.05]) {
+            assert!((middle + shift).dist(Vec3::new(105., y, 40.)) < 1e-8);
+            for p in picture.rims.iter().flatten() {
+                assert!(((p.y + shift.y) - y).abs() < 1e-8);
+                assert!((p.x - 100.).abs() < 1e-8 || (p.x - 110.).abs() < 1e-8 || (p.z - 30.).abs() < 1e-8 || (p.z - 50.).abs() < 1e-8);
+            }
+        }
     }
 
     /// A frame on a plane the design has, then edited: OK edits it in place.

@@ -12102,6 +12102,8 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     app.viewport.gpu.map(|g| g.tess).hash(&mut h);
     app.session.active_component.hash(&mut h);
     app.session.active_occurrence_path.hash(&mut h);
+    // The saved tolerance zone adds its colours to the palette kept with the feedback.
+    crate::model_gdt::zone_key(app).hash(&mut h);
     app.ui.visual_style.hash(&mut h);
     app.ui.use_body_styles.hash(&mut h);
     // A surface analysis colours the faces itself: a whole hovered body is then drawn again,
@@ -13046,6 +13048,8 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 sc.line(span[0].to_f32(), span[1].to_f32(), col, 1.6, true);
             }
         }
+        // The tolerance zone of the frame being edited.
+        crate::model_gdt::light_zone(app, &mut sc);
         // Where the open dialog's construction point will land: the same star, drawn bolder so it
         // stands out on the picked path. It follows the dialog's values, a Position along a path
         // too (#17154).
