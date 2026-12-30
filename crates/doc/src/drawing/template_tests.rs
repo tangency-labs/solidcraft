@@ -411,6 +411,7 @@ fn a_template_drops_gdt_and_symbols_with_their_views() {
         at: [10.0, 30.0],
         characteristic: Characteristic::Parallelism,
         zone,
+        tolerance_text: String::new(),
         datums,
     })]);
     let mark = d.allocate_id(&mut ids).unwrap();

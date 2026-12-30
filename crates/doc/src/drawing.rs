@@ -200,6 +200,10 @@ pub struct Drawing {
     /// inch. Saved only when it isn't the decimal.
     #[serde(default, skip_serializing_if = "LengthFormat::is_default")]
     pub length_format: LengthFormat,
+    /// Whether a dimension writes the unit after its length, as `80 mm`. An angle keeps its degree
+    /// sign. Saved only when it does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub show_units: bool,
     /// The second unit its dimensions' lengths show after or under the first (#22084), unless a
     /// dimension chooses its own; none by default. Saved only when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -359,6 +363,7 @@ const RECORD_FIELDS: &[&str] = &[
     "units",
     "drafting_profile",
     "length_format",
+    "show_units",
     "alternate_unit",
     "dates",
     "prints_as_saved",
@@ -710,6 +715,7 @@ impl Drawing {
             units: Units::default(),
             drafting_profile: None,
             length_format: LengthFormat::default(),
+            show_units: false,
             alternate_unit: None,
             dates: DateFormat::default(),
             prints_as_saved: false,
@@ -1685,6 +1691,8 @@ struct DrawingWire<'a> {
     #[serde(default)]
     length_format: LengthFormat,
     #[serde(default)]
+    show_units: bool,
+    #[serde(default)]
     alternate_unit: Option<AlternateUnit>,
     #[serde(default)]
     dates: DateFormat,
@@ -1781,6 +1789,7 @@ impl DrawingWire<'_> {
             units: self.units,
             drafting_profile: self.drafting_profile,
             length_format: self.length_format,
+            show_units: self.show_units,
             alternate_unit: self.alternate_unit,
             dates: self.dates,
             prints_as_saved: self.prints_as_saved,

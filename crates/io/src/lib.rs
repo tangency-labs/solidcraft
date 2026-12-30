@@ -34,6 +34,7 @@ pub use design::DesignStampFacts;
 pub use design::FileKind;
 pub use design::ImportCache;
 pub use design::KeptLink;
+pub use design::LinkedComponent;
 pub use design::MAX_FORM_DRAFT_BYTES;
 pub use design::OpenPgpSignature;
 pub use design::OpenPgpSigner;
@@ -73,6 +74,7 @@ pub use design::read_design_kept_links_bytes;
 pub use design::read_design_link_paths;
 pub use design::read_design_link_paths_bytes;
 pub use design::read_design_link_paths_file;
+pub use design::read_design_linked_components_file;
 pub use design::read_design_preview;
 pub use design::read_design_provenance;
 pub use design::read_design_provenance_chain;
@@ -146,6 +148,7 @@ pub use native_cad::is_native_cad_path;
 pub use native_cad::is_usd_path;
 pub use native_cad::named_origin;
 pub use native_cad::native_cad_design;
+pub use native_cad::native_cad_history;
 pub use native_cad::native_cad_records;
 pub use native_cad::native_cad_shapeless_sketches;
 pub use native_cad::native_cad_sketches;
@@ -153,6 +156,7 @@ pub use native_cad::native_cad_to_step;
 pub use native_cad::read_usd;
 pub use native_cad::usd_from_design;
 pub use native_cad::usd_records;
+pub use native_cad::{NativeHistory, NativeSketches};
 pub use native_cad::{dialog_extensions, dialog_last_extensions, dialog_patterns};
 pub mod paper;
 mod pat;
@@ -425,6 +429,21 @@ pub const DESIGN_EXTS: [&str; 4] = [DESIGN_EXT, PART_EXT, ASSEMBLY_EXT, LEGACY_D
 /// Is this extension (without the dot) one a design file may have (`sc` or a legacy one), any case?
 pub fn is_design_ext(ext: &str) -> bool {
     DESIGN_EXTS.iter().any(|x| ext.eq_ignore_ascii_case(x))
+}
+
+/// Whether writing something else at `path` would destroy a SolidCraft file: a design, drawing
+/// or drawing template name, or a `.json` file that holds a design or a drawing, or that is there
+/// but cannot be read to tell (too large, no permission).
+pub fn holds_solidcraft_file(path: &str) -> bool {
+    let Some(ext) = std::path::Path::new(path).extension().and_then(|e| e.to_str()) else { return false };
+    if is_design_ext(ext) || [DRAWING_EXT, TEMPLATE_EXT].iter().any(|d| ext.eq_ignore_ascii_case(d)) {
+        return true;
+    }
+    ext.eq_ignore_ascii_case("json")
+        && match vfs::read(path, limits::max_design_bytes()) {
+            Ok(bytes) => read_design(&bytes).is_ok() || read_drawing(&bytes).is_ok(),
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        }
 }
 
 /// Is this a design file name (`.sc`, a legacy extension, or plain `.json`), any case?
