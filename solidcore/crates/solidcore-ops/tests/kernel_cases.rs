@@ -700,6 +700,7 @@ fn call_with_copy(
                 None => Measure::AllAlong,
                 Some("middle") => Measure::AtMiddle,
                 Some("target") => Measure::ToTarget,
+                Some("target past walls") => Measure::ToTargetPastWalls,
                 Some(m) => {
                     return Err(Stop::Unsupported(format!(
                         "extend_sheet: measure {m} not ported"

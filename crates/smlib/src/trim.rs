@@ -187,6 +187,7 @@ impl Brep {
                 Measure::AllAlong => json!({"edge": edge, "distance": distance, "how": how}),
                 Measure::AtMiddle => json!({"edge": edge, "distance": distance, "how": how, "measure": "middle"}),
                 Measure::ToTarget => json!({"edge": edge, "distance": distance, "how": how, "measure": "target"}),
+                Measure::ToTargetPastWalls => json!({"edge": edge, "distance": distance, "how": how, "measure": "target past walls"}),
             }
         });
         r.map(|b| (b, note))

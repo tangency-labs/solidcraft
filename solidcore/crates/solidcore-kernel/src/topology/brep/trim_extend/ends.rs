@@ -13,9 +13,16 @@
 //!   outward: where the moved edge or its continuation meets the neighbour, which is cut back to
 //!   there, and left out when they meet at its other end.
 //!
+//! Past that other end the moved edge goes as far as it is asked to ([`InsideCorner`]). The edges
+//! that run on smoothly from the neighbour are one wall with it: a rounded corner and the wall after
+//! it, or a wall drawn in two. The moved edge ends on the first of them it meets, those before it
+//! left out. So a corner's round is filled whether the edge moves less than its radius or more. And
+//! past the last of them, for a face a target cuts back afterwards, the wall is carried on straight
+//! from its end to the moved edge, as a neighbour that leaves outward is from the corner.
+//!
 //! Each meeting point is held to the tolerance on both curves. An offset that folds ([`folds`]), a
-//! moved edge past a neighbour's other end and an outline that crosses itself are refused as
-//! distances too long ([`ExtendRefusal`]).
+//! moved edge farther than it may go past a neighbour and an outline that crosses itself are refused
+//! as distances too long ([`ExtendRefusal`]).
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
@@ -35,7 +42,7 @@ use crate::surface::extend::ExtendRefusal;
 
 use super::{
     crossings, is_straight, meet, meet_past, never, passes_through, segment, too_far, unsupported,
-    Meeting, Moved, NewCurve, Outline, Use, REACH,
+    InsideCorner, Meeting, Moved, NewCurve, Outline, Use, REACH,
 };
 
 /// Points an edge is tested at for being an arc ([`Curve::is_arc`]).
@@ -53,6 +60,8 @@ pub(super) struct Asked<'a> {
     /// Whether the edge before, and the edge after, carried on, meets the moved edge: neither when
     /// they meet it the wrong way round.
     pub(super) met: [bool; 2],
+    /// How far the moved edge may go past a neighbour that heads outward.
+    pub(super) inside: InsideCorner,
     /// The face's normal: the loop runs round it counter-clockwise.
     pub(super) normal: Vec3,
     /// How far the edge moves.
@@ -64,14 +73,18 @@ pub(super) struct Asked<'a> {
 }
 
 /// A corner of the picked edge.
+#[derive(Clone, Copy)]
 struct Corner<'a> {
-    /// The corner's point.
+    /// The corner's point; the end of the wall, where the moved edge ran past it ([`Side::Past`]).
     at: Point3,
     /// The unit direction the moved edge moves in there.
     out: Vec3,
     /// The unit direction the neighbour runs on in past the corner.
     carried: Vec3,
     neighbour: &'a Use,
+    /// How many edges of the wall between the corner and the neighbour the moved edge ran along to
+    /// their other ends ([`Corner::next`]).
+    gone: usize,
     /// Whether the neighbour is the edge before the picked one, not the one after.
     before: bool,
     /// Whether the neighbour carried on meets the moved edge.
@@ -88,6 +101,8 @@ enum Side {
     Cut(f64),
     /// Left out: the new end is its other end.
     Gone,
+    /// Left out: the new end is past its other end, a straight side joining the two.
+    Past,
 }
 
 /// Where the moved edge ends at a corner.
@@ -96,7 +111,44 @@ struct End {
     side: Side,
 }
 
-impl Corner<'_> {
+impl<'a> Corner<'a> {
+    /// This corner with the edge of the loop that runs on from the neighbour's other end as its
+    /// neighbour, where it runs on smoothly, within the kernel's angle tolerance; `None` where the
+    /// two meet at a corner, or no edge is left.
+    fn next(&self, k: &Kernel, asked: &Asked<'a>) -> Result<Option<Self>> {
+        let gone = self.gone + 1;
+        let on = if self.before {
+            asked.round.iter().rev().nth(gone)
+        } else {
+            asked.round.get(gone)
+        };
+        let Some(neighbour) = on else {
+            return Ok(None);
+        };
+        let (first, second) = if self.before {
+            (neighbour, self.neighbour)
+        } else {
+            (self.neighbour, neighbour)
+        };
+        let (ends, starts) = (first.direction(k, true)?, second.direction(k, false)?);
+        let turn = ends.cross(starts).length();
+        let smooth = ends.dot(starts) > 0.0 && turn <= det::sin(k.tolerances.ang_tol_rad());
+        Ok(smooth.then_some(Self {
+            neighbour,
+            gone,
+            ..*self
+        }))
+    }
+
+    /// The unit direction the neighbour runs on in past its other end.
+    fn onward(&self, k: &Kernel) -> Result<Vec3> {
+        Ok(if self.before {
+            -self.neighbour.direction(k, false)?
+        } else {
+            self.neighbour.direction(k, true)?
+        })
+    }
+
     /// The neighbour's other end.
     fn far(&self, k: &Kernel) -> Result<Point3> {
         if self.before {
@@ -217,8 +269,8 @@ fn meets(k: &Kernel, asked: &Asked<'_>, c: &Corner<'_>) -> Result<Option<Meeting
     Ok(met)
 }
 
-/// Where the moved edge ends at corner `c` (module docs).
-fn ended(k: &Kernel, asked: &Asked<'_>, c: &Corner<'_>) -> Result<End> {
+/// Where the moved edge ends at corner `c` (module docs), and the corner with the edge it ends on.
+fn ended<'a>(k: &Kernel, asked: &Asked<'a>, c: Corner<'a>) -> Result<(Corner<'a>, End)> {
     let tol = asked.tol;
     let flat = det::sin(k.tolerances.ang_tol_rad());
     let lean = c.carried.dot(c.out);
@@ -232,28 +284,50 @@ fn ended(k: &Kernel, asked: &Asked<'_>, c: &Corner<'_>) -> Result<End> {
                 passed()
             }
         };
-        return Ok(End {
-            met: meets(k, asked, c)?.ok_or_else(missed)?,
-            side: Side::Carried,
-        });
+        let met = meets(k, asked, &c)?.ok_or_else(missed)?;
+        let side = Side::Carried;
+        return Ok((c, End { met, side }));
     }
     let straight = is_straight(&c.neighbour.curve, tol)?;
-    let far = c.far(k)?;
-    if lean >= -flat && (straight || !rises(k, asked, c)?) {
-        return Ok(End {
-            met: own_end(k, asked, c)?.0,
-            side: Side::Square,
-        });
+    if lean >= -flat && (straight || !rises(k, asked, &c)?) {
+        let met = own_end(k, asked, &c)?.0;
+        let side = Side::Square;
+        return Ok((c, End { met, side }));
     }
-    // the neighbour heads outward: the moved edge ends on it, or has passed its other end
-    let (mut met, t) = on_neighbour(k, asked, c)?.ok_or_else(passed)?;
-    let side = if (met.point - far).length() <= tol {
-        met.point = far;
-        Side::Gone
-    } else {
-        Side::Cut(t)
-    };
-    Ok(End { met, side })
+    // the neighbour heads outward: the moved edge ends on it, or has passed its other end and ends
+    // on an edge that runs on smoothly from there
+    let mut wall = c;
+    loop {
+        let far = wall.far(k)?;
+        if let Some((mut met, t)) = on_neighbour(k, asked, &wall)? {
+            let side = if (met.point - far).length() <= tol {
+                met.point = far;
+                Side::Gone
+            } else {
+                Side::Cut(t)
+            };
+            return Ok((wall, End { met, side }));
+        }
+        if asked.inside == InsideCorner::OneEdge {
+            return Err(passed());
+        }
+        if let Some(next) = wall.next(k, asked)? {
+            wall = next;
+            continue;
+        }
+        // past the whole wall, which is carried on from its end where it still heads outward
+        let past = Corner {
+            at: far,
+            carried: wall.onward(k)?,
+            ..wall
+        };
+        if asked.inside == InsideCorner::SmoothRun || past.carried.dot(past.out) <= flat {
+            return Err(passed());
+        }
+        let met = meets(k, asked, &past)?.ok_or_else(passed)?;
+        let side = Side::Past;
+        return Ok((past, End { met, side }));
+    }
 }
 
 /// Whether the curved neighbour of corner `c`, which runs along the picked edge there, leaves it
@@ -363,6 +437,7 @@ fn joined(k: &Kernel, c: &Corner<'_>, end: &End, tol: f64) -> Result<Vec<(NewCur
             vec![(kept(curve), false)]
         }
         Side::Gone => Vec::new(),
+        Side::Past => vec![(piece(c.at, end.met.point)?, true)],
     };
     if !c.before {
         curves.reverse();
@@ -513,9 +588,9 @@ fn meet_again(k: &Kernel, a: &Curve, b: &Curve, on_a: f64, on_b: f64, tol: f64) 
 /// # Errors
 ///
 /// - `ExtendRefused`, naming no distance: the moved edge's offset folds
-///   ([`ExtendRefusal::Folds`]); it runs past a neighbour's other end, its ends pass each other, a
-///   neighbour carried on runs into the outline, or the outline crosses itself
-///   ([`ExtendRefusal::CrossesOutline`]);
+///   ([`ExtendRefusal::Folds`]); it runs farther past a neighbour's other end than it may
+///   ([`InsideCorner`]), its ends pass each other, a neighbour carried on runs into the outline, or
+///   the outline crosses itself ([`ExtendRefusal::CrossesOutline`]);
 /// - `Unsupported`: a neighbour carried on that never meets a straight moved edge;
 /// - those of the curve and intersection routines.
 pub(super) fn outline(k: &Kernel, asked: &Asked<'_>) -> Result<Outline> {
@@ -533,6 +608,7 @@ pub(super) fn outline(k: &Kernel, asked: &Asked<'_>) -> Result<Outline> {
         out: out_at(k, picked, false, asked.normal)?,
         carried: before.direction(k, true)?,
         neighbour: before,
+        gone: 0,
         before: true,
         met: met0,
     };
@@ -541,11 +617,18 @@ pub(super) fn outline(k: &Kernel, asked: &Asked<'_>) -> Result<Outline> {
         out: out_at(k, picked, true, asked.normal)?,
         carried: -after.direction(k, false)?,
         neighbour: after,
+        gone: 0,
         before: false,
         met: met1,
     };
-    let e0 = ended(k, asked, &c0)?;
-    let e1 = ended(k, asked, &c1)?;
+    let (c0, e0) = ended(k, asked, c0)?;
+    let (c1, e1) = ended(k, asked, c1)?;
+    // the edges left between the two it ends on: none where the walls beside it are one run, round
+    // which its two ends have passed each other
+    let ended_on = c0.gone + c1.gone + 2;
+    if asked.round.len() < ended_on {
+        return Err(too_far(ExtendRefusal::CrossesOutline));
+    }
     let (w0, w1) = (e0.met.point, e1.met.point);
 
     let mut moved = if asked.moved.straight {
@@ -570,13 +653,13 @@ pub(super) fn outline(k: &Kernel, asked: &Asked<'_>) -> Result<Outline> {
     };
     moved.from = Some(picked.edge);
 
-    // from the edge after the neighbour after the picked one, round
+    // from the edge after the one it ends on after the picked one, round
     let mut curves = Vec::new();
     for u in asked
         .round
         .iter()
-        .skip(1)
-        .take(asked.round.len().saturating_sub(2))
+        .skip(c1.gone + 1)
+        .take(asked.round.len() - ended_on)
     {
         let kept = NewCurve {
             from: Some(u.edge),

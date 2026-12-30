@@ -1,7 +1,7 @@
 //! Tests of a moved edge that ends square to itself or on its neighbour. Every sheet lies in z = 0;
 //! where a corner should be is worked out in each test's comment.
 
-use super::super::{extend_trim, extend_trim_through, TrimExtension};
+use super::super::{extend_trim, extend_trim_at_corners, extend_trim_through, TrimExtension};
 use super::*;
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
@@ -404,9 +404,81 @@ fn a_side_at_an_inside_corner_ends_on_its_neighbour() {
     ));
 }
 
+/// The L's step moved up past the wall beside it, for a target to cut back: the wall's line goes on
+/// from its top, (20, 25). Moved up 20 the sheet is 40 by 30 with the corner over the wall's left
+/// side out, 1100. The top, moved up 20 after that, ends on that line and passes its end: 40 by 30 and
+/// 20 by 15, 1500, as moved first. Where the wall is a wall of a pocket whose ceiling the
+/// moved step would cross, it is refused. A wall drawn in two, (20, 10)-(20, 17)-(20, 25), is one: a
+/// step moved up 12 ends on its second part.
+#[test]
+fn a_side_goes_on_past_its_neighbour_where_it_may() {
+    let mut k = Kernel::default();
+    let ell = [
+        [0.0, 0.0],
+        [40.0, 0.0],
+        [40.0, 10.0],
+        [20.0, 10.0],
+        [20.0, 25.0],
+        [0.0, 25.0],
+        [0.0, 0.0],
+    ];
+    let (b, f) = planar(&mut k, &sides(&ell));
+    let past = InsideCorner::PastTheRun;
+    let step = edge_between(&b, [40.0, 10.0], [20.0, 10.0]);
+    let one = extend_trim_at_corners(&mut k, &b, f, step, 20.0, past).expect("past the wall");
+    let left = [[0.0, 0.0], [40.0, 0.0], [0.0, 25.0], [20.0, 25.0]];
+    assert_corners(
+        &one.brep,
+        &[&left[..], &[[40.0, 30.0], [20.0, 30.0]]].concat(),
+    );
+    assert_eq!((one.edges.len(), one.added.len()), (5, 1));
+    assert!(one.run_on.is_empty());
+    assert_area(&k, &one, 1100.0);
+    let top = edge_between(&one.brep, [20.0, 25.0], [0.0, 25.0]);
+    let two = extend_trim_at_corners(&mut k, &one.brep, one.face, top, 20.0, past).expect("top");
+    let corners = [
+        [0.0, 0.0],
+        [40.0, 0.0],
+        [40.0, 30.0],
+        [20.0, 30.0],
+        [20.0, 45.0],
+        [0.0, 45.0],
+    ];
+    assert_corners(&two.brep, &corners);
+    assert_area(&k, &two, 1500.0);
+
+    let pocket = [
+        [0.0, 0.0],
+        [40.0, 0.0],
+        [40.0, 10.0],
+        [20.0, 10.0],
+        [20.0, 25.0],
+        [35.0, 25.0],
+        [35.0, 35.0],
+        [0.0, 35.0],
+        [0.0, 0.0],
+    ];
+    let (b, f) = planar(&mut k, &sides(&pocket));
+    let step = edge_between(&b, [40.0, 10.0], [20.0, 10.0]);
+    for d in [20.0, 30.0] {
+        let out = extend_trim_at_corners(&mut k, &b, f, step, d, past);
+        assert_eq!(refusal(out), ExtendRefusal::CrossesOutline, "{d}");
+    }
+
+    let halves = [&ell[..4], &[[20.0, 17.0]], &ell[4..]].concat();
+    let (b, f) = planar(&mut k, &sides(&halves));
+    let step = edge_between(&b, [40.0, 10.0], [20.0, 10.0]);
+    let out = extend_trim(&mut k, &b, f, step, 12.0).expect("on the second part");
+    let ends = [[40.0, 22.0], [20.0, 22.0]];
+    assert_corners(&out.brep, &[&left[..], &ends].concat());
+    assert_area(&k, &out, 940.0);
+}
+
 /// The L with its inside corner filled at radius 5 about (25, 15): the step's top, from
 /// (40, 10) to (25, 10), runs into the fill, which curves up out of the face. Moved up 3 it ends
-/// on the fill at x = 25 - sqrt(5^2 - 2^2); at 5 the fill is gone.
+/// on the fill at x = 25 - sqrt(5^2 - 2^2); at 5 the fill is gone. Moved up 6 it ends on the wall
+/// x = 20 the fill runs on into, as an L's step without a fill does: the sheet is 40 by 16 and 20 by
+/// 9, 820. At 16 the wall is passed too.
 #[test]
 fn a_side_ends_on_a_neighbour_that_curves_away_from_the_face() {
     let mut k = Kernel::default();
@@ -433,10 +505,20 @@ fn a_side_ends_on_a_neighbour_that_curves_away_from_the_face() {
     let x = 25.0 - det::sqrt(21.0);
     assert_corners(&out.brep, &[&base[..], &[[40.0, 13.0], [x, 13.0]]].concat());
     assert_eq!((out.edges.len(), out.added.len()), (7, 0));
+    let out = extend_trim(&mut k, &b, f, e, 6.0).expect("on the wall");
+    assert_corners(
+        &out.brep,
+        &[&base[1..], &[[40.0, 16.0], [20.0, 16.0]]].concat(),
+    );
+    assert_eq!((out.edges.len(), out.added.len()), (6, 0));
+    assert_area(&k, &out, 820.0);
     assert_eq!(
-        refusal(extend_trim(&mut k, &b, f, e, 6.0)),
+        refusal(extend_trim(&mut k, &b, f, e, 16.0)),
         ExtendRefusal::CrossesOutline
     );
+    // one that may only follow the fill itself has passed it
+    let one = extend_trim_at_corners(&mut k, &b, f, e, 6.0, InsideCorner::OneEdge);
+    assert_eq!(refusal(one), ExtendRefusal::CrossesOutline);
     // the fill itself moved out 2: radius 3 about the same centre, square to both its ends
     let fill = edge_between(&b, [20.0, 15.0], [25.0, 10.0]);
     let out = extend_trim(&mut k, &b, f, fill, 2.0).expect("the fill");
