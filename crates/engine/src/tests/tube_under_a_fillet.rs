@@ -2088,8 +2088,19 @@ fn a_foot_round_beside_a_slot_with_split_floor_or_wall_never_bridges_the_slot() 
         let want = on_slot(25.0, r);
         assert!((added - want).abs() < 1e-4 * want, "{label}: added {added:.4}, want {want:.4}");
     }
-    for (label, sf, sw) in [("unsplit rib_h=20 r=35", None, None), ("split rib_h=20 wall 10 floor 15 r=35", Some(15.0), Some(10.0))] {
+    for (label, sf, sw, remote_hole) in [
+        ("unsplit rib_h=20 r=35", None, None, false),
+        ("split rib_h=20 wall 10 floor 15 r=35", Some(15.0), Some(10.0), false),
+        ("split rib_h=20 wall 10 floor 15 with remote hole r=35", Some(15.0), Some(10.0), true),
+    ] {
         let mut s = build(20.0, sf, sw);
+        if remote_hole {
+            run(
+                &mut s,
+                "solid.cylinder",
+                json!({"base": [120.0, 10.0, 75.0], "axis": [0, -1, 0], "radius": 5.0, "height": 140.0, "operation": "cut", "targets": ["P"]}),
+            );
+        }
         let before = volume(&mut s);
         let err = s.execute("solid.fillet", &json!({"edges": [[0.0, 0.0, 35.0]], "radius": 35.0})).expect_err(label);
         assert!(!err.to_string().is_empty(), "{label}: empty error");

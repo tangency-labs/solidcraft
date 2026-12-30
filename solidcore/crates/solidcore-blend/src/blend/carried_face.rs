@@ -267,13 +267,73 @@ pub fn keep_room(fill_min: [f64; 3], fill_max: [f64; 3], size: f64) -> KeepRoom 
     }
 }
 
-/// Whether `joined_vol - before_vol` (what was kept inside the carried face's outline) is
+/// Whether `kept_vol` (the volume of the material kept inside the carried face's outline) is
 /// noticeably smaller than `fill_vol` (the full material added on the carried-on body), showing
 /// that clipping to the carried face's outline chopped off part of the blend.
 #[must_use]
+pub fn fill_clipped_kept(fill_vol: f64, kept_vol: f64) -> bool {
+    !(fill_vol.is_finite() && kept_vol.is_finite()) || fill_vol - kept_vol > 1e-6 * fill_vol
+}
+
+/// Fallback for [`fill_clipped_kept`] when only the whole-body volumes `before_vol` and
+/// `joined_vol` are available: adds a body-scaled rounding margin so distant bulk cannot trigger
+/// a false positive on a small blend.
+#[must_use]
 pub fn fill_clipped(fill_vol: f64, before_vol: f64, joined_vol: f64) -> bool {
     let kept = joined_vol - before_vol;
-    !(fill_vol.is_finite() && kept.is_finite()) || fill_vol - kept > 1e-6 * fill_vol
+    let body_scale = before_vol.abs().max(joined_vol.abs());
+    !(fill_vol.is_finite() && kept.is_finite() && body_scale.is_finite())
+        || fill_vol - kept > (1e-6 * fill_vol).max(1e-13 * body_scale)
+}
+
+/// Conservative 2D bounding box `[min, max]` of a circular arc centered at `center` with radius
+/// `radius`.
+#[must_use]
+pub fn arc_bounds_2d(center: [f64; 2], radius: f64) -> ([f64; 2], [f64; 2]) {
+    let r = radius.abs();
+    (
+        [center[0] - r, center[1] - r],
+        [center[0] + r, center[1] + r],
+    )
+}
+
+/// Whether a 2D region with bounding box `[reg_min, reg_max]` in the carried face's `(along,
+/// across)` frame overlaps the projection of 3D box `[fill_min, fill_max]` into that frame.
+#[must_use]
+pub fn bounds_overlap_2d_frame(
+    origin: Point3,
+    along: Vec3,
+    across: Vec3,
+    fill_min: [f64; 3],
+    fill_max: [f64; 3],
+    reg_min: [f64; 2],
+    reg_max: [f64; 2],
+) -> bool {
+    let all_finite = fill_min
+        .iter()
+        .chain(&fill_max)
+        .chain(&reg_min)
+        .chain(&reg_max)
+        .all(|v| v.is_finite());
+    if !all_finite {
+        return true;
+    }
+    let (mut u_min, mut u_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut v_min, mut v_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &x in &[fill_min[0], fill_max[0]] {
+        for &y in &[fill_min[1], fill_max[1]] {
+            for &z in &[fill_min[2], fill_max[2]] {
+                let rel = Point3::new(x, y, z) - origin;
+                let u = rel.dot(along);
+                let v = rel.dot(across);
+                u_min = u_min.min(u);
+                u_max = u_max.max(u);
+                v_min = v_min.min(v);
+                v_max = v_max.max(v);
+            }
+        }
+    }
+    reg_max[0] >= u_min && reg_min[0] <= u_max && reg_max[1] >= v_min && reg_min[1] <= v_max
 }
 
 /// The space behind the other face of a carried-on edge ([`behind_other`]): `outline` in the
@@ -3003,5 +3063,35 @@ mod tests {
         for e in leaning {
             assert!(carried_faces(&k, &mut tapered, e, 6.0).unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn fill_clipped_ignores_body_volume_rounding_and_catches_real_clips() {
+        let fill = 0.006_647_72;
+        assert!(!fill_clipped_kept(fill, fill));
+        assert!(fill_clipped_kept(fill, fill * 0.99));
+        // 1e9 mm^3 body with 1.4e-8 whole-body subtraction noise must not false-positive.
+        let big = 1.0e9_f64;
+        assert!(!fill_clipped(fill, big, big + fill - 1.4e-8));
+        assert!(fill_clipped(fill, big, big + fill * 0.9));
+        // Remote 2D region does not overlap fill box; nearby region does.
+        assert!(!bounds_overlap_2d_frame(
+            Point3::new(0.0, 0.0, 20.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            [0.0, 0.0, 20.0],
+            [35.0, 20.0, 50.0],
+            [50.0, 115.0],
+            [60.0, 125.0],
+        ));
+        assert!(bounds_overlap_2d_frame(
+            Point3::new(0.0, 0.0, 20.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            [0.0, 0.0, 20.0],
+            [35.0, 20.0, 50.0],
+            [10.0, 10.0],
+            [20.0, 20.0],
+        ));
     }
 }

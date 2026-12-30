@@ -13,7 +13,7 @@ use std::cell::RefCell;
 
 use cad_geom::Aabb3;
 use solidcore::blend::carried_face::BehindOther;
-use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
+use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 
 use super::{CarriedFace, FillPastRim, Raised, RimBound};
 
@@ -238,6 +238,71 @@ fn polygon(outline: &[[f64; 2]]) -> Loop2 {
 
 fn v(a: [f64; 3]) -> Vec3 {
     Vec3::new(a[0], a[1], a[2])
+}
+
+/// Conservative 2D bounding box `[min, max]` of `region.outer`, or `None` when a segment cannot
+/// be bounded conservatively (e.g. a non-positive-weight conic or an empty loop).
+fn region_bounds_2d(region: &Region2) -> Option<([f64; 2], [f64; 2])> {
+    let (mut min, mut max) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+    let mut include = |p: Vec2| {
+        min[0] = min[0].min(p.x);
+        min[1] = min[1].min(p.y);
+        max[0] = max[0].max(p.x);
+        max[1] = max[1].max(p.y);
+    };
+    let mut any = false;
+    for seg in &region.outer.segs {
+        any = true;
+        match *seg {
+            Seg2::Line { a, b } => {
+                include(a);
+                include(b);
+            }
+            Seg2::Arc { center, radius, .. } => {
+                let (lo, hi) =
+                    solidcore::blend::carried_face::arc_bounds_2d([center.x, center.y], radius);
+                include(Vec2::new(lo[0], lo[1]));
+                include(Vec2::new(hi[0], hi[1]));
+            }
+            Seg2::Cubic { p0, p1, p2, p3 } => {
+                include(p0);
+                include(p1);
+                include(p2);
+                include(p3);
+            }
+            Seg2::Conic { a, apex, b, w } => {
+                if !(w.is_finite() && w > 0.0) {
+                    return None;
+                }
+                include(a);
+                include(apex);
+                include(b);
+            }
+            Seg2::Bezier { n, p } => {
+                let count = usize::from(n) + 1;
+                for &pt in p.get(..count)? {
+                    include(pt);
+                }
+            }
+        }
+    }
+    any.then_some((min, max))
+}
+
+/// Whether `region` (in `c`'s `(along, across)` frame) may overlap `bounds` (the fill's 3D box).
+fn region_overlaps_fill(c: &CarriedFace, bounds: &Aabb3, region: &Region2) -> bool {
+    let Some((reg_min, reg_max)) = region_bounds_2d(region) else {
+        return true;
+    };
+    solidcore::blend::carried_face::bounds_overlap_2d_frame(
+        solidcore::Point3::new(c.origin[0], c.origin[1], c.origin[2]),
+        solidcore::Vec3::new(c.along[0], c.along[1], c.along[2]),
+        solidcore::Vec3::new(c.across[0], c.across[1], c.across[2]),
+        [bounds.min.x, bounds.min.y, bounds.min.z],
+        [bounds.max.x, bounds.max.y, bounds.max.z],
+        reg_min,
+        reg_max,
+    )
 }
 
 /// A body with a blend's material joined to it, that material where it was taken on its own, and
@@ -980,12 +1045,17 @@ pub fn carry_on<O: CarryOnOps>(
         {
             return Err(None);
         }
-        if let Some(added) = added.filter(|added| fills_behind_other(ops, c, added, room.room)) {
-            filled.borrow_mut().get_or_insert(FilledBehind {
-                face: *c,
-                added,
-                room: room.room,
-            });
+        if added
+            .as_ref()
+            .is_some_and(|added| fills_behind_other(ops, c, added, room.room))
+        {
+            if let Some(added) = added {
+                filled.borrow_mut().get_or_insert(FilledBehind {
+                    face: *c,
+                    added,
+                    room: room.room,
+                });
+            }
             return Err(None);
         }
         if let Some(before) = filled.borrow().as_ref() {
@@ -1012,17 +1082,28 @@ pub fn carry_on<O: CarryOnOps>(
             // When the other face has no smooth turn (`c.other_turns.is_none()`, so the roll off it
             // was onto a sharp edge such as a rib's top or a slot's rim) and the carried face itself
             // ends before the round's level (either single-face `raised.ledge` or a split face with
-            // no holes/pins), clipping `fill` to `keep` leaves a vertical ridge over the slot or
-            // past the rib's top instead of fitting on both edges (tangency-labs/solidcraft#44096).
+            // no holes/pins overlapping the fill), clipping `fill` to `keep` leaves a vertical
+            // ridge over the slot or past the rib's top instead of fitting on both edges
+            // (tangency-labs/solidcraft#44096).
+            let has_overlapping_feature = raised
+                .lids
+                .iter()
+                .chain(&raised.feet)
+                .any(|r| region_overlaps_fill(c, &bounds, r));
             if c.other_turns.is_none()
-                && (raised.ledge
-                    || (raised.faces.len() > 1 && raised.lids.is_empty() && raised.feet.is_empty()))
+                && (raised.ledge || (raised.faces.len() > 1 && !has_overlapping_feature))
             {
                 let what = "measuring the kept material";
                 let fill_vol = ops.volume(&fill).map_err(failed(what))?;
-                let before_vol = ops.volume(body).map_err(failed(what))?;
-                let joined_vol = ops.volume(&joined).map_err(failed(what))?;
-                if solidcore::blend::carried_face::fill_clipped(fill_vol, before_vol, joined_vol) {
+                let clipped = if let Some(kept_body) = added.as_ref() {
+                    let kept_vol = ops.volume(kept_body).map_err(failed(what))?;
+                    solidcore::blend::carried_face::fill_clipped_kept(fill_vol, kept_vol)
+                } else {
+                    let before_vol = ops.volume(body).map_err(failed(what))?;
+                    let joined_vol = ops.volume(&joined).map_err(failed(what))?;
+                    solidcore::blend::carried_face::fill_clipped(fill_vol, before_vol, joined_vol)
+                };
+                if clipped {
                     return Err(None);
                 }
             }
