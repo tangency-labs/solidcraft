@@ -22,6 +22,7 @@ annotation.frame.add              model annotations: no geometry, tested in crat
 annotation.frame.delete           model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.frame.edit             model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.frame.inspect          model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.graphics.read          drawn annotation text: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.list                   model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.plane.add              model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.plane.delete           model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
@@ -303,6 +304,7 @@ expr.evaluate                     expression evaluation
 file.apps                         a listing of user-added apps: tested in crates/engine/src/apps.rs
 file.copy                        file operations: tested in crates/engine/src/cmd/file_library.rs tests
 file.export_mjcf                 writes a MuJoCo model and its STL meshes: tested in crates/engine/src/cmd/mjcf_tests.rs
+file.export_parts                 writes the parts as they are, one STEP file each: tested in crates/engine/src/cmd/export_parts_tests.rs
 file.export_sdf                  writes a robot model folder from the meshes: tested in crates/io/src/sdf.rs and crates/engine/src/tests.rs
 file.export_urdf_options          the URDF export with its options dialog first: tested in crates/engine/src/cmd/urdf_tests.rs
 file.gerber_files                 a listing of a board's files: crates/engine/src/cmd/board_import_tests.rs

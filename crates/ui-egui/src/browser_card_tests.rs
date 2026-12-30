@@ -3559,6 +3559,29 @@ fn origin_rows_pick_hidden_planes_for_create_sketch() {
     }
 }
 
+/// A double-click on an origin plane's Browser row starts the first sketch of an empty design on
+/// it, also while the Origin is hidden. In a design with a body it selects the plane (#37113).
+#[test]
+fn double_clicking_an_origin_plane_row_starts_the_first_sketch() {
+    for empty in [true, false] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        if !empty {
+            h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+        }
+        h.app.set_origin_shown(false);
+        h.app.tree.expanded.insert("origin".into());
+        h.frames(4);
+        h.step(&json!({"click":{"handle":"row:XZ"},"double":true})).unwrap();
+        h.settle();
+        assert_eq!(h.app.session.active_sketch.is_some(), empty);
+        assert!(h.app.dialog.is_none());
+        if !empty {
+            assert_eq!(h.app.session.selection, [solidcraft_engine::Sel::Plane { name: "XZ".into(), feature: None }]);
+        }
+    }
+}
+
 /// A pointer of `source` pressed at `at`, held still for `frames` frames, then lifted.
 fn hold(h: &mut Harness, source: crate::input_sources::Source, at: Pos2, frames: usize) {
     use crate::input_sources::{Phase, PointerEvent, PointerFrame};

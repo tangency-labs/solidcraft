@@ -1,8 +1,9 @@
 //! A face moved until the fillet that follows it rolls over a pin or a hole on the face beside
 //! it: the fillet is put back round the pin or hole, which stays. Each result is compared with
 //! the same shape made the other way round: moved first, filleted, and the pin joined or the
-//! hole cut last. A flat side moved along the round wall it ends on, as far as that wall goes. And
-//! every side of an extruded outline moved at once, where its curves run on into each other.
+//! hole cut last. So is a face moved away from the chamfer of a hole's slanted rim that ends on it.
+//! A flat side moved along the round wall it ends on, as far as that wall goes. And every side of
+//! an extruded outline moved at once, where its curves run on into each other.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -536,6 +537,129 @@ fn a_round_that_grazes_a_hole_in_a_low_boss_does_not_run_down_into_it() {
     let b = walled_boss(WALL + d, WALL + d + off, boss, &holes);
     let e = round_foot(&b, WALL + d, r).unwrap_err().to_string();
     assert!(e.contains("would remove the hole"), "the fillet: {e}");
+}
+
+/// A block 45 by 30 whose top, at `top`, falls off at 45 degrees below x = `line`, with holes
+/// through it: each `[x, y, radius, chamfer]`, the chamfer on its rim in the slope (0: none).
+fn sloped_block(line: f64, top: f64, holes: &[[f64; 4]]) -> Body {
+    let mut b = make_box([0.0; 3], [45.0, 30.0, top]).unwrap();
+    let chamfered = |b: Body, at: [f64; 3], size: f64| {
+        let edge = solidcore_ops::pick::edges(&b, &[at], 1e-3)
+            .unwrap()
+            .unwrap()[0];
+        blend(&b, Blend::Chamfer, &[edge], &[size], &[], Corners::Filled).unwrap();
+        b
+    };
+    b = chamfered(b, [0.0, 15.0, top], line);
+    for &[x, y, r, _] in holes {
+        let tool = make_cylinder([x, y, -1.0], r, top + 2.0).unwrap();
+        b = joined(b, tool, BooleanOp::Subtract);
+    }
+    for &[x, y, r, size] in holes {
+        if size > 0.0 {
+            b = chamfered(b, [x - r, y, x - r + top - line], size);
+        }
+    }
+    b
+}
+
+/// The top moved up beside a hole that opens in it and in the slope, its rim in the slope
+/// chamfered: the slope grows up past the hole, and the chamfer with it, at the size it has. The
+/// chamfer's surface was carried on in straight lines instead: the chamfer came out a little off,
+/// and once the slope's upper edge passed the hole's widest place the move was refused. So were many
+/// moves down, which trim the chamfer.
+#[test]
+fn a_top_moved_beside_a_chamfered_slanted_rim_takes_the_chamfer_along() {
+    // (name, where the slope starts, holes, moves)
+    type Case<'a> = (&'a str, f64, &'a [[f64; 4]], &'a [f64]);
+    let hole = [12.0, 14.0, 3.3, 1.3];
+    let small = [12.0, 24.0, 2.6, 0.6];
+    let plain = [35.0, 15.0, 4.0, 0.0];
+    // (up: the slope's upper edge short of the holes' widest places, and past them)
+    let up: &[f64] = &[0.4, 1.0, 3.0, 3.5];
+    // (down: that edge still past the hole's widest place, then short of it)
+    let down: &[f64] = &[-0.5, -1.5, -2.5];
+    let cases: [Case; 4] = [
+        ("one hole", 10.0, &[hole], up),
+        ("two sizes", 10.0, &[hole, small], up),
+        ("a plain hole in the top", 10.0, &[hole, plain], up),
+        ("mostly in the slope", 12.6, &[[11.75, 9.3, 3.0, 0.5]], down),
+    ];
+    let mut failed = Vec::new();
+    for (what, line, holes, moves) in cases {
+        for &d in moves {
+            let what = format!("{what}, by {d}");
+            // (a chamfer that is only trimmed keeps its fitted net)
+            let near = if d > 0.0 { 1e-6 } else { 2e-5 };
+            match moved(sloped_block(line, 15.0, holes), [43.0, 28.0, 15.0], d) {
+                Ok(got) => {
+                    let want = sloped_block(line + d, 15.0 + d, holes);
+                    let [got, want] = [got, want].map(|b| b.volume(1e-10).unwrap());
+                    let off = (got - want).abs();
+                    if off.is_nan() || off > near {
+                        failed.push(format!("{what}: {got} against {want}"));
+                    }
+                }
+                Err(e) => failed.push(format!("{what}: {e}")),
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// A block 45 by 30 and `top` high whose top slopes down (30 degrees) from x = `line` to its side at
+/// x = 0, with a round hole through it near that line, the hole's rim in the slope chamfered by
+/// `size` (0: not at all).
+fn gently_sloped_block(line: f64, top: f64, size: f64) -> Body {
+    let [run, drop] = [10.840_205, 6.258_595];
+    let [x, y, r] = [12.380_524, 11.720_824, 2.205_354];
+    let corners = [
+        [0.0, 0.0],
+        [45.0, 0.0],
+        [45.0, top],
+        [line, top],
+        [0.0, top - line * drop / run],
+    ];
+    let outline: Vec<Curve> = (0..5)
+        .map(|i| {
+            let at = |i: usize| [corners[i % 5][0], 0.0, corners[i % 5][1]];
+            Curve::Line {
+                start: at(i),
+                end: at(i + 1),
+            }
+        })
+        .collect();
+    let along = [0.0, 1.0, 0.0];
+    let block = extrude(&outline, along, 30.0, 0.0, DraftCorner::default(), true).unwrap();
+    let tool = make_cylinder([x, y, -1.0], r, top + 2.0).unwrap();
+    let b = joined(stored(&block), tool, BooleanOp::Subtract);
+    if size > 0.0 {
+        let rim = [x - r, y, top - (line - x + r) * drop / run];
+        let edge = solidcore_ops::pick::edges(&b, &[rim], 1e-3)
+            .unwrap()
+            .unwrap()[0];
+        blend(&b, Blend::Chamfer, &[edge], &[size], &[], Corners::Filled).unwrap();
+    }
+    b
+}
+
+/// The top moved until the slope's upper edge has passed the whole hole, up or down: the hole then
+/// lies wholly in the slope or wholly in the top, and the move is refused or gives that block. Down,
+/// it left a fin of the old slope standing in front of the hole, between two new upright walls, and
+/// a volume above that of the block with a plain hole.
+#[test]
+fn a_top_moved_past_a_whole_chamfered_hole_leaves_no_fin() {
+    let (line, top) = (10.840_205, 16.906_641);
+    let slope = 6.258_595 / line;
+    for (d, chamfer_left) in [(-2.725_763, 0.0), (3.5, 0.327_981), (5.0, 0.327_981)] {
+        let b = gently_sloped_block(line, top, 0.327_981);
+        let Ok(got) = moved(b, [44.3, 29.3, top], d) else {
+            continue;
+        };
+        let want = gently_sloped_block(line + d / slope, top + d, chamfer_left);
+        let [got, want] = [got, want].map(|b| b.volume(1e-10).unwrap());
+        assert!((got - want).abs() < 2e-5, "by {d}: {got} against {want}");
+    }
 }
 
 /// How deep the plates below are.
