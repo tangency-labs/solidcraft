@@ -396,7 +396,8 @@ mod tests {
         assert!(why.contains("gap 3.00 mm is past ISO 5817:2023") && why.contains("level D (2.27)"), "{why}");
         assert_eq!(told(&mut s)[0].0, "failed");
         s.execute("edit.undo", &json!({})).unwrap();
-        assert_eq!((&s.doc.welds, told(&mut s)), (&doc.welds, by_aws), "one undo brings the judgement back");
+        assert_eq!(told(&mut s), by_aws, "one undo brings the judgement back");
+        assert_eq!(s.doc.welds, doc.welds);
 
         for weld in &mut s.doc_mut().welds {
             weld.settings.symbol_standard = "jis_z_3021".into();
@@ -404,7 +405,9 @@ mod tests {
         let none = told(&mut s);
         for (status, notices) in &none {
             assert!(status == "built" && notices.iter().any(|n| n.contains("No limits chosen")), "{none:?}");
-            assert!(notices.iter().all(|n| !n.contains("5817") && !n.contains("D1.1")), "{none:?}");
+            // (how long a leg an edge takes is read by one rule for every design)
+            let mut others = notices.iter().filter(|n| !n.starts_with("Legs of"));
+            assert!(others.all(|n| !n.contains("5817") && !n.contains("D1.1")), "{none:?}");
         }
         s.execute("weld.standard", &json!({"limits":"iso5817"})).unwrap();
         let r = s.execute("weld.standard", &json!({"limits":"from_symbols"})).unwrap();

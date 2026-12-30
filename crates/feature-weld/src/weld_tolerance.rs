@@ -385,16 +385,14 @@ pub fn tolerance(family: Family, joint: Joint, deviation: Deviation, sizes: Size
             // the opening is part of the groove and filled as modelled: no notice up to the most
             // that AWS lets be corrected by welding before joining, outside and refused past it
             let past = butt_gap_past(t);
-            Band {
-                refused_past: Some(past),
-                ..band(
-                    past,
-                    (family != Family::NoLimits).then_some(past),
-                    "proposed: filled as modelled; outside past AWS D1.1:2025 7.21.4.2's correction limit (2000: 5.22.4.3), also for \
-                     ISO documents",
-                    true,
-                )
-            }
+            let (outside, source) = if family == Family::NoLimits {
+                (None, "proposed: filled as modelled, up to what SolidCraft bridges; no limits chosen")
+            } else {
+                let source = "proposed: filled as modelled; outside past AWS D1.1:2025 7.21.4.2's correction limit (2000: 5.22.4.3), also for \
+                              ISO documents";
+                (Some(past), source)
+            };
+            Band { refused_past: Some(past), ..band(past, outside, source, true) }
         }
         (J::Butt | J::Edge | J::Plug, D::Tilt) => angle(l),
         (J::Butt, D::Drift) => {

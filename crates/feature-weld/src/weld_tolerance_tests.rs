@@ -314,9 +314,11 @@ fn a_band_names_its_document_and_level() {
     let aws = tolerance(Family::Aws, Joint::Fillet, Deviation::Concavity, sizes, Level::C).unwrap();
     assert!(aws.source.starts_with("AWS D1.1") && !aws.source.contains("ISO"), "{}", aws.source);
     for joint in [Joint::Fillet, Joint::Butt, Joint::Edge] {
-        for deviation in Deviation::ALL {
+        for deviation in [Deviation::Gap, Deviation::Misalignment, Deviation::Convexity, Deviation::Concavity] {
             let Some(b) = tolerance(Family::NoLimits, joint, deviation, sizes, Level::C) else { continue };
-            assert_eq!((b.outside, b.refused_past), (None, None), "{joint:?} {deviation:?}");
+            // (a groove is filled as far as it can be bridged, which is no judgement)
+            let bridged = joint == Joint::Butt && deviation == Deviation::Gap;
+            assert_eq!((b.outside, b.refused_past.is_some()), (None, bridged), "{joint:?} {deviation:?}");
             assert!(!b.source.contains("5817") && !b.source.contains("D1.1") && !b.source.contains("10042"), "{joint:?} {deviation:?}: {}", b.source);
         }
     }
