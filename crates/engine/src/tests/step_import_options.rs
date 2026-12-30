@@ -1337,13 +1337,15 @@ impl HollowLink {
         link
     }
 
-    /// A round on an outer edge, and a block of 1 x 1 x 2 mm on the floor of the hollow.
+    /// A round on an outer edge, a block of 1 x 1 x 2 mm on the floor of the hollow, and a round on an
+    /// upright edge of the hollow, which is saved by the names of both its faces.
     fn pick_outside_and_inside(&mut self) {
         run(&mut self.s, "solid.fillet", json!({"edges": [[20, 20, 10]], "radius": 2}));
         run(&mut self.s, "sketch.create", json!({"plane": {"face": [4.5, 4.5, 3]}, "name": "InHollow"}));
         run(&mut self.s, "sketch.rectangle.two_point", json!({"p0": [4, 4], "p1": [5, 5]}));
         run(&mut self.s, "sketch.finish", json!({}));
         run(&mut self.s, "solid.extrude", json!({"sketch": "InHollow", "distance": 2, "operation": "new"}));
+        run(&mut self.s, "solid.fillet", json!({"edges": [[6, 6, 5.5]], "radius": 0.5}));
     }
 
     fn update(&mut self, version: (bool, bool)) -> Value {
@@ -1351,8 +1353,14 @@ impl HollowLink {
         run(&mut self.s, "component.update_links", json!({}))
     }
 
-    /// The round and the block are where they were picked: the cube less the hollow and the round,
-    /// and the block.
+    /// The volume of the cube less its hollow and the outer round, the block in the hollow, and what the
+    /// round fills in the hollow's corner.
+    fn volume() -> f64 {
+        let corner = 1.0 - std::f64::consts::FRAC_PI_4;
+        8000.0 - 45.0 - 20.0 * 4.0 * corner + 2.0 + 5.0 * 0.25 * corner
+    }
+
+    /// The rounds and the block are where they were picked.
     fn check(&mut self, what: &str) {
         assert!(self.s.model.results.iter().all(|r| r.error.is_none()), "{what}: {:?}", self.s.model.results);
         let state = self.s.model.state();
@@ -1360,8 +1368,9 @@ impl HollowLink {
         assert!(!inside([19.8, 19.8, 10.0]), "{what}: the round");
         assert!(inside([19.8, 0.2, 10.0]) && inside([0.2, 19.8, 10.0]), "{what}: the sharp edges");
         let volume = run(&mut self.s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
-        let want = 8000.0 - 45.0 - 20.0 * (4.0 - std::f64::consts::PI) + 2.0;
-        assert!((volume - want).abs() < 1e-6, "{what}: {volume} against {want}");
+        assert!((volume - Self::volume()).abs() < 1e-6, "{what}: {volume} against {}", Self::volume());
+        assert!(inside([5.95, 5.95, 5.5]), "{what}: the round in the hollow");
+        assert!(!inside([3.05, 3.05, 5.5]) && !inside([5.95, 3.05, 5.5]) && !inside([3.05, 5.95, 5.5]), "{what}: the hollow's sharp edges");
         let block: Vec<_> = state.bodies.iter().map(|b| b.body.exact_bounds().unwrap()).filter(|b| b.max.x - b.min.x < 2.0).collect();
         assert!(block.len() == 1 && (block[0].min.z - 3.0).abs() < 1e-6 && (block[0].max.z - 5.0).abs() < 1e-6, "{what}: {block:?}");
     }
@@ -1450,7 +1459,7 @@ fn a_copy_of_an_updated_linked_part_keeps_its_face_numbers() {
     assert_eq!(copy.link_face_numbers, numbers);
     assert!(link.s.model.results.iter().all(|r| r.error.is_none()), "{:?}", link.s.model.results);
     let volume = run(&mut link.s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
-    let want = 2.0 * (8000.0 - 45.0 - 20.0 * (4.0 - std::f64::consts::PI) + 2.0);
+    let want = 2.0 * HollowLink::volume();
     assert!((volume - want).abs() < 1e-6, "{volume} against {want}");
 }
 
