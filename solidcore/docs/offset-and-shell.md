@@ -1261,6 +1261,19 @@ a face that stays (a step's lower top raised with the floor reaches the upper to
 closes): moved there first, the two tops would merge and the next pass would carry the upper top
 on.
 
+**A chamfer that ends on the moved face** (`chamfers_ending_on`, `offset_faces.rs`). A chamfer that
+holds its setback along an edge whose angle changes (the rim of a hole in a slope) lies on a net
+fitted between its two ends. Its definition holds at each station of its edge, and past its end there
+is no edge to go by: carried on, the net runs on straight and leaves the size it was made to. So
+where a flat face it ends on, and does not roll on, moves away from it, and no other blend follows
+the face, the chamfer is taken off, the sharp edge grows with the faces beside it, and the chamfer
+is put back at the setback its definition states, not one measured off its face. Its supports are
+told by its edges' distance to the definition's supports. Each face put back must hold that setback
+again (`held_setback`); where it does not, or the chamfer does not come off or go back, the move is
+made with the net carried on, as before. A move towards the chamfer trims it, which needs none of
+this, and takes it off only where the trim is refused. Two setbacks that differ, or a distance and
+an angle, are not taken off yet.
+
 **A hole the moved face's wall passes through** (#24675). A cone's top raised with a hole in it
 or in its round: the narrowing wall reaches inside the hole on the way, so the hole's rim and the
 top's outer rim cross (`LoopCrossing::Unmerged`), or the put-back round no longer finds its edge.
@@ -1749,7 +1762,17 @@ refusal can build the shell without them
 (`a_shell_only_the_certified_run_builds_keeps_the_body_0_70_0_made`,
 `crates/engine/src/tests/robustness.rs`). Two faces measured apart at a corner
 (`OffsetFailure::LoopGapOpen`) are refused at once there, without the rules. A shell that builds
-without the rules therefore keeps its result. No other operation takes them.
+without the rules therefore keeps its result.
+
+Thicken takes them the same way, for a sheet with two faces that touch at an end of the sharp edge
+between them (`Body::faces_touch_at_edge_end`, `thicken_with`), as the walls of a loft from a
+polygon to a circle do at the circle: only in the certified run, and only after the usual rules
+gave no wall that passes its checks. No other operation takes them.
+
+The trace can also come to such a point more than once along one branch. An end that two others
+continue is joined to neither. Where the join leaves such ends over, one is kept of the curves that
+repeat one another (the same ends, the same direction at the point, and middles that agree), and
+they are joined once more.
 
 **The try over meeting branches** (`session::stepping_over_meetings`). The insides of two
 neighbouring walls of a loft can cross in two curves that meet. The march along one of them takes
