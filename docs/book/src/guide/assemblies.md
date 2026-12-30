@@ -1304,7 +1304,7 @@ a table, and `why` says so). `lost` names what held it before the step.
 **The way in and out** is a list of straight `moves` in world mm. An installed part moves along
 them to its place in the design, a removed one from there. Add a `grip` to check what carries
 it, given as boxes (`min`, `max`) or as parts of the design, where they hold the part at its
-place:
+place. A gripper that holds a part from an earlier step takes it out with `remove`:
 
 ```json
 {"action": "install", "parts": ["Bar"], "moves": [[0, 0, -60]], "grip": {

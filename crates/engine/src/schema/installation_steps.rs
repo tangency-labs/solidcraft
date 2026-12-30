@@ -22,7 +22,8 @@ pub enum PartAt {
 pub enum StepAction {
     /// Bring `parts` to where the design has them and let go (unless `keep_hold`).
     Install,
-    /// Take hold of `parts`, take them out and away.
+    /// Take hold of `parts`, take them out and away. A gripper that holds them from an earlier
+    /// step goes with them.
     Remove,
     /// Hold `parts` that stand in place.
     Hold,
