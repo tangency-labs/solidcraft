@@ -101,6 +101,56 @@ fn a_new_paper_keeps_the_standard_of_what_is_written_in_it() {
     assert_eq!(renamed.gdt_standard, None);
 }
 
+/// A drawing's centre lines are drawn in its standard on every sheet (#40775). As a drawing of format 37 opens,
+/// the sheets whose paper says otherwise than its standard are marked, and only they; with none chosen
+/// and sheets on both papers all are, so that each keeps its look in any order. The marks go when a
+/// standard is set, are saved until then, and a new drawing from it as a template has none.
+#[test]
+fn only_an_older_drawings_sheets_on_the_other_paper_draw_their_lines_by_it() {
+    let (iso, asme) = (Standard::Iso1101_2017Iso5459_2024, Standard::AsmeY14_5_2018);
+    for (papers, chosen, marked) in [
+        ([PaperSize::A3, PaperSize::AnsiB], None, [true, true]),
+        ([PaperSize::AnsiB, PaperSize::A3], None, [true, true]),
+        ([PaperSize::A3, PaperSize::Letter], Some(iso), [false, true]),
+        ([PaperSize::A3, PaperSize::ArchC], Some(asme), [true, false]),
+        ([PaperSize::AnsiB, PaperSize::A5], Some(iso), [true, false]),
+        ([PaperSize::A0, PaperSize::A4], Some(iso), [false, false]),
+        ([PaperSize::A0, PaperSize::A4], None, [false, false]),
+        ([PaperSize::AnsiB, PaperSize::Letter], None, [false, false]),
+    ] {
+        let (mut d, _, mut ids) = drawing(papers[0]);
+        let mut second = (*d.sheets[0]).clone();
+        second.id = d.allocate_id(&mut ids).unwrap();
+        second.name = "Second".into();
+        second.sheet.size = SheetSize::Standard(papers[1]);
+        d.sheets.push(Arc::new(second));
+        d.gdt_standard = chosen;
+        let by_standard = d.gdt_standard_in_use() == iso;
+        let look = |d: &Drawing| [0, 1].map(|at| d.draws_iso_lines(&d.sheets[at]));
+        let marks = |d: &Drawing| [0, 1].map(|at| d.sheets[at].lines_by_paper);
+        assert_eq!((look(&d), marks(&d)), ([by_standard; 2], [false; 2]), "{papers:?} {chosen:?}: a new drawing");
+        assert_eq!(marks(&Drawing::from_json(&d.to_json().unwrap()).unwrap()), [false; 2], "{papers:?} {chosen:?}: saved now");
+
+        let mut older: serde_json::Value = serde_json::from_str(&d.to_json().unwrap()).unwrap();
+        older["format"] = "solidcraft-drawing/37".into();
+        older.as_object_mut().unwrap().remove("format_pending");
+        let mut opened = Drawing::from_json(&older.to_string()).unwrap();
+        assert_eq!(marks(&opened), marked, "{papers:?} {chosen:?}");
+        let on_iso = papers.map(|paper| matches!(paper, PaperSize::A0 | PaperSize::A3 | PaperSize::A4 | PaperSize::A5));
+        assert_eq!(look(&opened), on_iso, "{papers:?} {chosen:?}: each sheet by its paper, as saved");
+        assert_eq!(Drawing::from_json(&opened.to_json().unwrap()).unwrap(), opened, "saved again");
+        let mut turned = opened.clone();
+        turned.sheets.reverse();
+        assert_eq!(look(&turned), [on_iso[1], on_iso[0]], "{papers:?} {chosen:?}: in the other order");
+        let mut template = opened.clone();
+        (template.views, template.sources) = Default::default();
+        let made = crate::drawing::template::instantiate(&template, "New", &Default::default(), &mut ids).unwrap();
+        assert_eq!(marks(&made), [false; 2], "a new drawing from it");
+        opened.use_standard_lines();
+        assert_eq!((look(&opened), marks(&opened)), ([by_standard; 2], [false; 2]), "{papers:?} {chosen:?}: once set");
+    }
+}
+
 #[test]
 fn frames_and_datums_save_and_read_back_and_an_old_drawing_saves_none() {
     let (mut d, view, mut ids) = drawing(PaperSize::A3);

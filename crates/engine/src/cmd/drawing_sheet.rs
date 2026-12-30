@@ -251,7 +251,8 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         let after = if p.get("after").is_some() { sheet_at(cmd, d, p, "after")? } else { d.sheets.len().saturating_sub(1) };
         let model = d.sheets.get(after).ok_or_else(|| bad(cmd, "the drawing has no sheet to follow"))?;
         let free = (d.sheets.len() + 1..).map(|n| format!("Sheet {n}")).find(|name| d.sheets.iter().all(|s| s.name != *name)).unwrap_or_default();
-        // A new sheet has the profile's border zones, also after one that keeps those it was saved with.
+        // A new sheet has the profile's border zones and the standard's centre lines, also after one that
+        // keeps those it was saved with.
         let mut sheet = Sheet {
             id,
             name: free,
@@ -259,6 +260,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
             excluded: Excluded::default(),
             title_block_overrides: BTreeMap::new(),
             saved_zones: false,
+            lines_by_paper: false,
             ..(**model).clone()
         };
         apply(cmd, &mut sheet, p)?;

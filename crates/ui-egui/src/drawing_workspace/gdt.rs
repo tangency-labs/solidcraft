@@ -579,7 +579,7 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
         Kind::Frame => None,
     };
     let naming = own.as_ref().map_or(0, |old| app.session.drawing("drawing.inspect").map(|d| d.frames_naming(old).len()).unwrap_or(0));
-    let old_zones = app.session.drawing("drawing.inspect").is_ok_and(|d| d.keeps_saved_zones());
+    let old_zones = app.session.drawing("drawing.inspect").is_ok_and(|d| d.keeps_saved_zones() || d.keeps_lines_by_paper());
     let given = Given { standard, letters: &letters, own, naming, on_model: false, old_zones };
     let mut action = None;
     let mut chosen = None;
@@ -645,8 +645,8 @@ pub struct Given<'a> {
     pub(crate) naming: usize,
     /// On the model, not on a drawing: the words say so.
     pub(crate) on_model: bool,
-    /// A sheet keeps the border it was saved with before the standard's zones: choosing the same
-    /// standard again gives it the zones.
+    /// A sheet keeps the border it was saved with before the standard's zones, or its centre lines from
+    /// before they followed the standard: choosing the same standard again gives it both.
     pub(crate) old_zones: bool,
 }
 

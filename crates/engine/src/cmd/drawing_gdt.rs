@@ -531,7 +531,7 @@ fn datum_reply(s: &Session, d: &Drawing, id: u64) -> Result<DatumResult> {
 fn standard(s: &mut Session, p: &Value) -> Result<Value> {
     let wanted = crate::schema::read::<StandardParams>(STANDARD, p)?.standard.0;
     let record = s.drawing(STANDARD)?;
-    let changed = record.gdt_standard != Some(wanted) || record.keeps_saved_zones();
+    let changed = record.gdt_standard != Some(wanted) || record.keeps_saved_zones() || record.keeps_lines_by_paper();
     let refused = |d: &Drawing| -> Vec<u64> {
         d.gdt_findings().into_iter().filter_map(|f| if let Attention::InvalidFrame { frame, .. } = f { Some(frame) } else { None }).collect()
     };
@@ -540,6 +540,7 @@ fn standard(s: &mut Session, p: &Value) -> Result<Value> {
         s.edit_drawing(STANDARD, |d| {
             d.gdt_standard = Some(wanted);
             d.use_profile_zones();
+            d.use_standard_lines();
             Ok(())
         })?;
     }

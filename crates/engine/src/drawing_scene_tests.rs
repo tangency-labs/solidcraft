@@ -36,7 +36,7 @@ fn assemble_for_test<D: Borrow<Drawn>>(
     logos: &[Item],
     views: impl Iterator<Item = (u64, Vec2, D)>,
 ) -> Result<Assembly> {
-    assemble(record, projection, projection_symbol_line_group(record, LineGroup::DEFAULT), text, images, logos, views)
+    assemble(record, projection, Some(LineGroup::DEFAULT), text, images, logos, views)
 }
 
 /// A block 100 x 50 x 20 mm along X, Y and Z from the origin, and a drawing of it on A3 with the
@@ -7000,6 +7000,160 @@ fn centre_annotations_coexist_with_dimensions_and_title_block() {
     assert_eq!(bytes(&edited_line.scene), bytes(&built(&s, sheet).scene));
 }
 
+/// A drawing with a sheet of each of `papers` with the built-in title block,
+/// and on each a front view of the block at 1:1 with an automatic centre mark, a centre mark and a
+/// centre line, and a sheet sketch of one centre line. The session and the two sheets.
+fn centre_lines_on_two_papers(papers: [&str; 2]) -> (Session, [u64; 2]) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
+    let hole = json!({"radius": 6, "height": 52, "base": [50, -1, 10], "axis": "Y", "operation": "cut", "targets": ["Block"], "name": "Hole"});
+    run(&mut s, "solid.cylinder", hole);
+    run(&mut s, "drawing.create", json!({"first_sheet_paper": {"size": {"standard": papers[0]}}}));
+    run(&mut s, "drawing.sheet.add", json!({"size": {"standard": papers[1]}, "title_block": "built-in"}));
+    let d = s.drawing("test").unwrap();
+    let sheets = [d.sheets[0].id, d.sheets[1].id];
+    let source = d.sources[0].id;
+    let mut ids_of = solidcraft_doc::ids::IdSource::seeded(40775);
+    for sheet in sheets {
+        let mut d = (**s.drawing("test").unwrap()).clone();
+        let front = d.allocate_id(&mut ids_of).unwrap();
+        d.add_views([Arc::new(View {
+            id: front,
+            sheet,
+            kind: ViewKind::Base { source, view: ViewDirection::Named(NamedView::Front) },
+            place: ViewPlace::At([150.0, 180.0]),
+            settings: ViewOverrides { scale: Some("1:1".parse().unwrap()), ..ViewOverrides::default() },
+            reference_shown_percent: 0.0,
+            centre_marks: None,
+            label: None,
+            rotation: 0.0,
+            breaks: None,
+            name: String::new(),
+        })]);
+        s.doc_mut().put_drawing(Arc::new(d));
+        let front = ids::encode(front);
+        run(&mut s, "drawing.auto_center_mark.set", json!({"view": front, "enabled": true}));
+        run(&mut s, "drawing.center_mark.add", json!({"view": front, "edge": [56, 0, 10], "overshoot_mm": 2.0}));
+        run(&mut s, "drawing.center_line.add", json!({"view": front, "a": [0, 0, 0], "b": [100, 0, 0], "overshoot_mm": 2.0}));
+        run(&mut s, "drawing.sketch.create", json!({"owner": ids::encode(sheet)}));
+        let line = run(&mut s, "sketch.line", json!({"points": [[50, 100], [150, 100]], "infer": false}))["curves"][0].clone();
+        run(&mut s, "sketch.centerline", json!({"curves": [line], "value": true}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    (s, sheets)
+}
+
+/// Whether sheet `sheet`'s centre lines are ISO's: a long dash of 24 line widths in each centre mark,
+/// centre line and sketched centre line, with the projection symbol's in the line group's narrow width,
+/// 0.25 mm. Otherwise the long dash is 20 widths, and the symbol's lines are half as wide as its
+/// outlines: 0.175 mm for the built-in block's 3.5 mm symbol. All of a sheet's are one or the other,
+/// and the window's scene is the one built at once.
+fn draws_iso(s: &mut Session, sheet: u64) -> bool {
+    let shown = settled(s, sheet);
+    assert!(shown.stale.is_empty() && shown.annotation_failures.is_empty(), "{:?}", shown.annotation_failures);
+    assert_eq!(bytes(&shown.scene), bytes(&built(s, sheet).scene));
+    let mut found = Vec::new();
+    for group in &shown.scene.groups {
+        let strokes = group.items.iter().filter_map(|item| match item {
+            Item::Stroke { width_mm, pattern, .. } => Some((*width_mm, pattern.as_ref())),
+            _ => None,
+        });
+        match group.kind {
+            ObjectKind::CentreMark | ObjectKind::CentreLine | ObjectKind::Sketch => {
+                for (width, pattern) in strokes {
+                    let widths = pattern.unwrap().lengths_mm[0] / width;
+                    assert!((widths - 24.0).abs() < 1e-9 || (widths - 20.0).abs() < 1e-9, "{:?}: a dash of {widths} widths", group.kind);
+                    found.push((group.kind, widths > 22.0));
+                }
+            }
+            ObjectKind::TitleBlock => {
+                let of_symbol: Vec<f64> = strokes.filter(|(_, pattern)| pattern.is_some()).map(|(width, _)| width).collect();
+                assert!(of_symbol == [0.25; 2] || of_symbol == [0.175; 2], "{of_symbol:?}");
+                found.push((group.kind, of_symbol[0] == 0.25));
+            }
+            _ => {}
+        }
+    }
+    for kind in [ObjectKind::CentreMark, ObjectKind::CentreLine, ObjectKind::Sketch, ObjectKind::TitleBlock] {
+        assert!(found.iter().any(|(of, _)| *of == kind), "no {kind:?} on the sheet");
+    }
+    let iso = found[0].1;
+    assert!(found.iter().all(|(_, one)| *one == iso), "one sheet, two looks: {found:?}");
+    iso
+}
+
+/// Centre marks, centre lines, sketched centre lines and the projection symbol follow the drawing's
+/// standard on every sheet, whatever paper each is on (#40775). With none chosen, the first sheet's
+/// paper decides for all of them, as it does for the tolerances. One undo step takes a choice back.
+#[test]
+fn centre_lines_follow_the_drawings_standard_on_every_paper() {
+    for (papers, by_first) in [(["a3", "ansi_b"], true), (["ansi_b", "a3"], false)] {
+        let (mut s, sheets) = centre_lines_on_two_papers(papers);
+        let look = |s: &mut Session| sheets.map(|sheet| draws_iso(s, sheet));
+        assert_eq!(look(&mut s), [by_first; 2], "{papers:?}: no standard chosen");
+        for (standard, iso) in [("iso", true), ("asme", false), ("iso", true)] {
+            run(&mut s, "drawing.gdt.standard", json!({"standard": standard}));
+            assert_eq!(look(&mut s), [iso; 2], "{papers:?}: {standard}");
+        }
+        for (iso, step) in [(false, "asme"), (true, "iso"), (by_first, "none")] {
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(look(&mut s), [iso; 2], "{papers:?}: undone to {step}");
+        }
+    }
+}
+
+/// A drawing saved by 0.77.0 (drawing format 37) looks the same when opened, on both papers and with
+/// ISO, ASME or no standard chosen: 0.77.0 drew each sheet's centre lines by its own paper, ISO's on A3
+/// and the others' on ANSI B. Saved again it still does, and in another order of its sheets, whichever
+/// is the first whose paper decides with none chosen. A sheet added to it follows the standard, and
+/// so does every sheet once a standard is set, the same one included. An undo brings the saved look back.
+#[test]
+fn an_older_drawing_keeps_its_centre_lines_until_a_standard_is_set() {
+    let folder = crate::tests::Folder::new("centre-lines-by-paper");
+    for (at, (papers, chosen)) in
+        [(["a3", "ansi_b"], None), (["ansi_b", "a3"], None), (["a3", "ansi_b"], Some("iso")), (["a3", "ansi_b"], Some("asme"))]
+            .into_iter()
+            .enumerate()
+    {
+        let (mut s, sheets) = centre_lines_on_two_papers(papers);
+        if let Some(standard) = chosen {
+            run(&mut s, "drawing.gdt.standard", json!({"standard": standard}));
+        }
+        let mut saved: Value = serde_json::from_str(&s.drawing("test").unwrap().to_json().unwrap()).unwrap();
+        saved["format"] = json!("solidcraft-drawing/37");
+        saved.as_object_mut().unwrap().remove("format_pending");
+        s.doc_mut().put_drawing(Arc::new(Drawing::from_json(&saved.to_string()).unwrap()));
+        let drawing = ids::encode(s.drawing("test").unwrap().id);
+        let path = folder.path(&format!("older-{at}.sc"));
+        run(&mut s, "file.save", json!({"path": path}));
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": path}));
+        run(&mut s, "drawing.open", json!({"drawing": drawing}));
+
+        let look = |s: &mut Session| sheets.map(|sheet| draws_iso(s, sheet));
+        let by_paper = papers.map(|paper| paper == "a3");
+        assert_eq!(look(&mut s), by_paper, "{papers:?} {chosen:?}: opened");
+        let standard = chosen.unwrap_or(if by_paper[0] { "iso" } else { "asme" });
+        let iso = standard == "iso";
+
+        run(&mut s, "drawing.sheet.reorder", json!({"sheets": [ids::encode(sheets[1]), ids::encode(sheets[0])]}));
+        assert_eq!(look(&mut s), by_paper, "{papers:?} {chosen:?}: in the other order");
+        run(&mut s, "edit.undo", json!({}));
+
+        // A new sheet's title block, on the paper of the sheet it follows, whose look is the saved one.
+        run(&mut s, "drawing.sheet.add", json!({"after": ids::encode(sheets[1]), "title_block": "built-in"}));
+        let added = s.drawing("test").unwrap().sheets[2].clone();
+        assert!(!added.lines_by_paper && s.drawing("test").unwrap().draws_iso_lines(&added) == iso, "{papers:?} {chosen:?}: a new sheet");
+        run(&mut s, "edit.undo", json!({}));
+
+        let set = run(&mut s, "drawing.gdt.standard", json!({"standard": standard}));
+        assert_eq!(set["changed"], true, "{set}");
+        assert_eq!(look(&mut s), [iso; 2], "{papers:?} {chosen:?}: {standard} set again");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(look(&mut s), by_paper, "{papers:?} {chosen:?}: undone");
+    }
+}
+
 /// Manual centre marks, manual centre lines and automatic centre marks take their stroke width and
 /// dash proportions from their view's resolved `LineGroup` (`LineKind::Centre.width_mm`, ASME
 /// Y14.2-2014 §3.1 Table 2 and ISO 128-20), matching thin dimension lines across drawing, sheet
@@ -10343,7 +10497,7 @@ fn centre_marks_draw_on_a_sheet_with_six_hundred_holes() {
         for row in 0..20 {
             for column in 0..30 {
                 let centre = Vec2::new(35.0 + 10.0 * f64::from(column), 35.0 + 10.0 * f64::from(row));
-                let group = marks::group(view, centre, 2.0, 0.5, drawing.line_group, is_iso_a_sheet(sheet)).unwrap();
+                let group = marks::group(view, centre, 2.0, 0.5, drawing.line_group, drawing.draws_iso_lines(sheet)).unwrap();
                 annotations.push(Mark {
                     object: view,
                     view,

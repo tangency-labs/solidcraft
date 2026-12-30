@@ -152,9 +152,52 @@ fn iso_projection_symbol_centre_lines_use_the_sheets_narrow_width() {
     check(&mut s, iso, 0.13);
     run(&mut s, "drawing.sheet.set", json!({"sheet": ids::encode(iso), "line_group": "0.35"}));
     check(&mut s, iso, 0.18);
-    let asme = run(&mut s, "drawing.sheet.add", json!({"size": {"standard": "ansi_b"}, "title_block": "built-in", "line_group": "0.35"}));
-    let asme = ids::decode(asme["sheet"].as_str().unwrap()).unwrap();
-    check(&mut s, asme, 0.175);
+    let ansi = run(&mut s, "drawing.sheet.add", json!({"size": {"standard": "ansi_b"}, "title_block": "built-in", "line_group": "0.35"}));
+    let ansi = ids::decode(ansi["sheet"].as_str().unwrap()).unwrap();
+    // Its first sheet is A3, so it reads in ISO, and so does its ANSI sheet (#40775).
+    check(&mut s, ansi, 0.18);
+    // Half the width of the outlines of a symbol 3.5 mm high, on both papers.
+    run(&mut s, "drawing.gdt.standard", json!({"standard": "asme"}));
+    check(&mut s, ansi, 0.175);
+    check(&mut s, iso, 0.175);
+}
+
+/// The SVG and the PDF have the dashes the sheet shows (#40775): a centre line of an ISO drawing on
+/// ANSI B has ISO's long dash of 24 widths of its 0.25 mm line, 6 mm, and the same line set to ASME one
+/// of 20 widths, 5 mm. The PNG changes with them. A DXF has the line itself, whole, on the layer whose
+/// line type is dashed, at its own weight of 0.25 mm.
+#[test]
+fn a_centre_lines_exported_dashes_follow_the_drawings_standard() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5}));
+    run(&mut s, "drawing.create", json!({"first_sheet_paper": {"size": {"standard": "ansi_b"}}, "omit_first_sheet_title_block": true}));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    run(&mut s, "drawing.sketch.create", json!({"owner": ids::encode(sheet)}));
+    let line = run(&mut s, "sketch.line", json!({"points": [[50, 100], [150, 100]], "infer": false}))["curves"][0].clone();
+    run(&mut s, "sketch.centerline", json!({"curves": [line], "value": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    // Round caps lengthen each dash by the line's width, so each is written that much shorter.
+    let mut pngs = Vec::new();
+    for (standard, long_mm) in [("iso", 5.75), ("asme", 4.75)] {
+        run(&mut s, "drawing.gdt.standard", json!({"standard": standard}));
+        let svg = String::from_utf8(exported(&mut s, json!({"sheet": ids::encode(sheet)}))).unwrap();
+        let sketch = svg.split_once("data-kind=\"sketch\"").unwrap().1.split_once("</g>").unwrap().0;
+        assert!(sketch.contains(&format!("stroke-dasharray=\"{long_mm} ")), "{standard}: {sketch}");
+        let pdf = pdf_pages(&exported(&mut s, json!({"sheet": ids::encode(sheet), "format": "pdf"}))).remove(0).1;
+        let dashes: Vec<&str> = pdf.lines().filter(|line| line.starts_with('[') && line.ends_with(" d") && !line.starts_with("[]")).collect();
+        assert!(!dashes.is_empty() && dashes.iter().all(|line| line.starts_with(&format!("[{long_mm} "))), "{standard}: {dashes:?}");
+        pngs.push(exported(&mut s, json!({"sheet": ids::encode(sheet), "format": "png", "dpi": 150})));
+        let dxf = run(&mut s, CMD, json!({"sheet": ids::encode(sheet), "format": "dxf"}))["dxf"].as_str().unwrap().to_string();
+        let (entities, layers) = dxf_entities(&dxf);
+        let dashed: Vec<_> = entities.iter().filter(|(_, layer, _)| layer == "DASHED").cloned().collect();
+        assert_eq!(dashed, [("LWPOLYLINE".to_string(), "DASHED".to_string(), Some(25))], "{standard}: {entities:?}");
+        assert_eq!(
+            layers.iter().find(|(name, ..)| name == "DASHED").map(|(_, linetype, _)| linetype.as_str()),
+            Some("DASHED"),
+            "{standard}: {layers:?}"
+        );
+    }
+    assert_ne!(pngs[0], pngs[1]);
 }
 
 /// A sheet with the built-in title block exports its labels and values as text: in SVG one path of

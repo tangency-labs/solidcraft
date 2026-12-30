@@ -6,7 +6,7 @@
 //! - The symbol is a truncated cone and the cone seen end on, `h` apart, with their outlines `h / 10`
 //!   wide: the end view on the right in first angle, on the left in third.
 //! - Its two centre lines are chain lines (ISO 128-20's long-dashed dotted line) in the sheet line
-//!   group's narrow width on ISO sheets, or half the outline width otherwise. A long dash of 24
+//!   group's narrow width in an ISO drawing, or half the outline width otherwise. A long dash of 24
 //!   line widths is followed by a gap of 3, a dot and a gap of 3. They run `h / 4` past the outlines
 //!   and cross on a long dash. Its dot is one line width long: under the round caps
 //!   ([`solidcraft_geom::paper::Dashes::under_round_caps`]) a round dot one width across.
