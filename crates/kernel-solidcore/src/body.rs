@@ -1250,13 +1250,23 @@ pub(crate) fn surface_kind(surface: &solidcore_record::brep::Surface) -> Surface
     }
 }
 
-/// A record prepared for hidden lines with [`OUTLINE_TRIM_SAMPLES`], or why it could not be.
+/// A record prepared for hidden lines with [`OUTLINE_TRIM_SAMPLES`].
 #[derive(Default)]
-pub(crate) struct OutlinePrep(std::sync::OnceLock<Option<crate::hlr::Prepared>>);
+pub(crate) struct OutlinePrep {
+    /// All of it, or `None` when it could not be ([`Body::outline_prepared`]).
+    whole: std::sync::OnceLock<Option<std::sync::Arc<crate::hlr::Prepared>>>,
+    /// The faces asked for one by one so far ([`Body::outline_prepared_for`]).
+    faces: std::sync::Mutex<Option<std::sync::Arc<crate::hlr::Prepared>>>,
+}
+
+/// How a record is prepared for its outline: with [`OUTLINE_TRIM_SAMPLES`] on one thread.
+fn outline_options() -> crate::hlr::Options {
+    crate::hlr::Options { trim_samples: OUTLINE_TRIM_SAMPLES, threads: 1, ..crate::hlr::Options::default() }
+}
 
 impl std::fmt::Debug for OutlinePrep {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(if self.0.get().is_some() { "OutlinePrep(made)" } else { "OutlinePrep" })
+        f.write_str(if self.whole.get().is_some() { "OutlinePrep(made)" } else { "OutlinePrep" })
     }
 }
 
@@ -1323,15 +1333,36 @@ impl Body {
     /// for a mesh body and when the record cannot be prepared.
     pub fn outline_prepared(&self) -> Option<&crate::hlr::Prepared> {
         self.outline
-            .0
+            .whole
             .get_or_init(|| {
                 if self.is_mesh() {
                     return None;
                 }
-                let opts = crate::hlr::Options { trim_samples: OUTLINE_TRIM_SAMPLES, threads: 1, ..crate::hlr::Options::default() };
-                crate::hlr::prepare(self.record(), &opts).ok()
+                crate::hlr::prepare(self.record(), &outline_options()).ok().map(std::sync::Arc::new)
             })
-            .as_ref()
+            .as_deref()
+    }
+
+    /// The record prepared for the silhouettes of `face` ([`crate::hlr::prepare_face`]), for a
+    /// sketch that follows one face: the whole record when that is made already
+    /// ([`Body::outline_prepared`]), else this face with those asked for before, which are not made
+    /// ready again. Shared by clones as the whole is. `face` is one of the body's. None for a mesh
+    /// body and when the record cannot be prepared.
+    pub fn outline_prepared_for(&self, face: usize) -> Option<std::sync::Arc<crate::hlr::Prepared>> {
+        if let Some(whole) = self.outline.whole.get() {
+            return whole.clone();
+        }
+        if self.is_mesh() {
+            return None;
+        }
+        let record = self.record();
+        let mut faces = self.outline.faces.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(made) = faces.as_ref().filter(|p| p.prepared_face(face)) {
+            return Some(made.clone());
+        }
+        let made = std::sync::Arc::new(crate::hlr::prepare_face(record, face, faces.as_deref(), &outline_options()).ok()?);
+        *faces = Some(made.clone());
+        Some(made)
     }
 
     /// A body with `record` and nothing else set.
