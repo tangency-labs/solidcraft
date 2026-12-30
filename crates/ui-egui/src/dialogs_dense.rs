@@ -2569,7 +2569,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             }
             keep_circle_starts_row(host, &mut d.extra);
         }
-        Kind::Sweep { operation, opts } => {
+        Kind::Sweep { operation, opts, .. } => {
             crate::dialogs_sweep::orientation_row(host, opts, "sw");
             crate::op_auto::component_op_row(host, "sw_op", operation, &mut d.op_auto);
             let operation = *operation;

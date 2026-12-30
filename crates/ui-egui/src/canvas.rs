@@ -185,13 +185,13 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
         _ => return None,
     };
     Some(match &d.kind {
-        Kind::Extrude { start, all, taper, taper2, direction, thin, offset_start, symmetric_offset, .. } => {
+        Kind::Extrude { start, all, taper, taper2, direction, wall, offset_start, symmetric_offset, .. } => {
             let n = normal?;
             let plane = cad_values::Plane::from_normal(at, n)?;
             let two_sided = crate::dialogs::two_sided(*direction);
             // The tapers the window sends, as the build gets them: none where it offers none,
             // the second only with two sides.
-            let shown = crate::dialogs::extrude_taper_shown(*direction, *thin, *offset_start && *symmetric_offset);
+            let shown = crate::dialogs::extrude_taper_shown(*direction, wall.on, *offset_start && *symmetric_offset);
             let tapers = match (shown, two_sided) {
                 (false, _) => ["", ""],
                 (true, false) => [taper.as_str(), ""],
@@ -4531,7 +4531,7 @@ pub(crate) fn revolve_axis(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
     if let Some(selected) = d.inputs.get(1)?.items.first() {
         if let Sel::Axis { name, .. } = selected
             && matches!(name.as_str(), "x" | "y")
-            && let Sel::Profile { sketch, .. } = d.inputs.first()?.items.first()?
+            && let Sel::Profile { sketch, .. } | Sel::SketchCurve { sketch: Some(sketch), .. } = d.inputs.first()?.items.first()?
         {
             let plane = profile_plane(app, *sketch)?;
             return Some((plane.origin, if name == "x" { plane.x } else { plane.y }));
@@ -5055,21 +5055,29 @@ fn revolve_convention(d: &Dialog) -> solidcraft_engine::doc::RevolveConvention {
 }
 
 fn revolve_display_extent(app: &SolveApp, d: &Dialog, axis: (Vec3, Vec3)) -> Option<solidcraft_engine::doc::RevolveExtent> {
-    let Sel::Profile { sketch, .. } = d.inputs.first()?.items.first()? else { return None };
     let state = crate::open_meshing::session_world(&app.session);
-    let ss = state.sketch(*sketch)?;
-    let regions: Vec<_> = d
-        .inputs
-        .first()?
-        .items
-        .iter()
-        .filter_map(|item| match item {
-            Sel::Profile { sketch: id, index } if id == sketch => ss.profiles.get(*index).map(|profile| profile.region.clone()),
-            _ => None,
-        })
-        .collect();
+    let (sketch, regions) = match d.inputs.first()?.items.first()? {
+        Sel::Profile { sketch, .. } => {
+            let ss = state.sketch(*sketch)?;
+            let picked = d.inputs.first()?.items.iter().filter_map(|item| match item {
+                Sel::Profile { sketch: id, index } if id == sketch => ss.profiles.get(*index).map(|profile| profile.region.clone()),
+                _ => None,
+            });
+            (*sketch, picked.collect::<Vec<_>>())
+        }
+        // A thin wall's curve. The extent asks its profile only on which side of the axis it lies,
+        // so a sliver of the wall about the curve's middle answers for it, whatever the thickness.
+        Sel::SketchCurve { id, sketch } => {
+            let sketch = sketch.or(app.session.active_sketch)?;
+            let ss = state.sketch(sketch)?;
+            let (mid, along) = poly_mid(&ss.sketch.polyline(ss.sketch.curve_index(id)?))?;
+            let sliver = cad_values::Seg2::Line { a: mid - along * 1e-2, b: mid + along * 1e-2 };
+            (sketch, solidcraft_engine::sketch::thin_wall_regions(&[vec![sliver]], 1e-2, 1e-2).ok()?)
+        }
+        _ => return None,
+    };
     let regions = solidcraft_engine::sketch::merge_regions(&regions);
-    let plane = profile_plane(app, *sketch)?;
+    let plane = profile_plane(app, sketch)?;
     let to_mode = d.inputs.iter().any(|input| input.label == "To Object");
     let to = if to_mode {
         // A construction point is where it is; a plane gives no one point to show the sweep to.

@@ -1217,31 +1217,37 @@ fn a_wall_across_the_axis_says_which_thickness_is_too_large() {
     }
 }
 
-/// An offset that folds onto itself is refused as Thin Extrude refuses it: a wall 6 thick inside an
-/// arc of radius 5.
+/// An offset that folds onto itself is refused as Thin Extrude refuses it: an ellipse of 10 by 4
+/// bends to a radius of 4^2 / 10 = 1.6 at its tips, less than a wall 2 thick inside it.
 #[test]
 fn a_wall_that_collapses_is_refused_by_every_command() {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
-    run(&mut s, "sketch.arc.three_point", json!({"start": [25, 0], "through": [20, 5], "end": [15, 0]}));
+    run(&mut s, "sketch.ellipse", json!({"center": [30, 0], "major": [40, 0], "minor_radius": 4}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Along"}));
-    run(&mut s, "sketch.line", json!({"points": [[20, 0], [20, -10]], "ids": ["up"]}));
+    run(&mut s, "sketch.line", json!({"points": [[30, 0], [30, -10]], "ids": ["up"]}));
     run(&mut s, "sketch.finish", json!({}));
-    let wall = json!({"sketch": "Path", "thin": true, "thickness": 6, "side": "inside"});
-    let refusal = |s: &mut Session, id: &str, more: Value| s.execute(id, &with(wall.clone(), &more)).err().map(|e| e.to_string()).unwrap_or_default();
-    let extrude = refusal(&mut s, "solid.extrude", json!({"distance": 10}));
-    let says = extrude.split_once("thin wall").map(|(_, says)| says.to_string()).unwrap_or_else(|| panic!("{extrude}"));
-    for (id, more) in [("solid.revolve", json!({"axis": "y"})), ("solid.sweep", json!({"path_sketch": "Along", "path": ["up"]}))] {
-        let e = refusal(&mut s, id, more);
-        assert!(e.contains(&says), "{id}: {e}, not {says}");
+    let before = s.doc.to_json();
+    for (id, own) in [
+        ("solid.extrude", json!({"distance": 10})),
+        ("solid.revolve", json!({"axis": "y"})),
+        ("solid.sweep", json!({"path_sketch": "Along", "path": ["up"]})),
+    ] {
+        let wall = |thickness: f64| with(json!({"sketch": "Path", "thin": true, "thickness": thickness, "side": "inside"}), &own);
+        let e = s.execute(id, &wall(2.0)).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains("the wall is thicker than the radius of a curve it follows"), "{id}: {e}");
+        assert_eq!(s.doc.to_json(), before, "{id}");
+        let mut thinner = s.scratch();
+        run(&mut thinner, id, wall(1.0));
+        no_errors(&thinner, id);
     }
 }
 
 /// Every face a body's sides have, by name, the caps of a partial turn or of a path too.
 fn side_names(s: &Session) -> Vec<String> {
     let world = s.world_state().unwrap();
-    let mut names = solidcraft_doc::naming::face_names(world.bodies.first().unwrap());
+    let mut names = solidcraft_doc::naming::face_names(world.bodies.first().unwrap()).to_vec();
     names.sort();
     names
 }

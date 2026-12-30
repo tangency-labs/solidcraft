@@ -180,8 +180,8 @@ fn without_profiles_a_face_is_a_profile() {
 #[test]
 fn thin_extrude_keeps_its_picks() {
     let mut h = scene();
-    if let Some(Kind::Extrude { thin, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
-        *thin = true;
+    if let Some(Kind::Extrude { wall, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        wall.on = true;
     }
     click(&mut h, |h| face_hit(h, Vec3::new(40.0, 10.0, 20.0)));
     assert!(to_object(dialog(&h)).is_none());

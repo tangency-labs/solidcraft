@@ -70,6 +70,26 @@ fn actual_positive_negative_axis_and_negative_sweep_drags_follow_geometry() {
     }
 }
 
+/// #36497: a thin wall along a line 12.5 from the axis, 5 thick, is the ring the fixture's profile
+/// makes: its angle handle stands at the same place and drags the same way.
+#[test]
+fn the_angle_handle_of_a_thin_wall_follows_its_curve() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Profile"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[12.5,0],[12.5,5]]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let wall =
+        json!({"sketch":"Profile","axis":"Y","angle":"90 deg","operation":"new","name":"Turn","body_name":"Main","thin":true,"thickness":"5 mm"});
+    h.app.run("solid.revolve", wall).unwrap();
+    h.frames(4);
+    open(&mut h);
+    handle_at(&mut h, "revolve", at_angle(90.0));
+    h.step(&json!({"drag":[{"handle":"revolve"},{"world":at_angle(60.0)}]})).unwrap();
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert_eq!(angle(&h), "60 deg");
+    assert!((volume(&h) - expected_volume(60.0)).abs() < 0.03, "{}", volume(&h));
+}
+
 #[test]
 fn symmetric_boundary_drags_edit_included_angle_and_cancel_is_lossless() {
     for (handle, sign) in [("revolve", 1.0), ("revolve2", -1.0)] {
