@@ -2,6 +2,7 @@
 //! about z. Its volume is π(36−4)·10 + π(16−4)·8 = 416π.
 
 use super::*;
+use crate::vec_geom::Vec2Geom;
 
 const TOL: Tolerance = Tolerance {
     length: 1e-6,
@@ -482,4 +483,34 @@ fn a_cylinders_side_is_read_from_its_normal() {
         _ => panic!("a cylinder"),
     };
     assert!(side(Vec3::new(1.0, 0.0, 0.0)) && !side(Vec3::new(-1.0, 0.0, 0.0)));
+}
+
+/// The ⌀8 land at ⌀10: only it has moved, though the shoulder beside it is narrower.
+#[test]
+fn only_the_land_with_another_radius_has_moved() {
+    let about = Axis::new(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0)).unwrap();
+    let turned = |r: f64| {
+        let mut s = half_section(&shaft(), about, &TOL).unwrap();
+        for l in s.lands.iter_mut().filter(|l| l.radius == 4.0) {
+            l.radius = r;
+        }
+        for x in s.shoulders.iter_mut().flat_map(|s| &mut s.radii) {
+            if *x == 4.0 {
+                *x = r;
+            }
+        }
+        s
+    };
+    let (before, after) = (turned(4.0), turned(5.0));
+    let moved = before.moved(&after, 1e-6);
+    let [Edge::Land(k)] = moved.as_slice() else {
+        panic!("{moved:?}")
+    };
+    assert!((before.lands[*k].radius - 4.0).abs() < 1e-9);
+    assert_eq!(before.moved(&before, 1e-6), []);
+    for d in before.dimensions(1e-6) {
+        let [a, b] = before.mark(&d);
+        let whole = if d.size == Size::Diameter { 2.0 } else { 1.0 };
+        assert!(((b - a).len() * whole - d.measured).abs() < 1e-9, "{d:?}");
+    }
 }

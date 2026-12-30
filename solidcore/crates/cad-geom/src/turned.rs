@@ -323,6 +323,56 @@ impl HalfSection {
     }
 }
 
+impl HalfSection {
+    /// The lands and shoulders that lie elsewhere in `after`, about the same axis: at another
+    /// radius or place. One that only ends elsewhere has not moved.
+    #[must_use]
+    pub fn moved(&self, after: &HalfSection, tol: f64) -> Vec<Edge> {
+        let land = |a: &Land| {
+            !after.lands.iter().any(|b| {
+                a.outward == b.outward
+                    && (a.radius - b.radius).abs() <= tol
+                    && a.span[0].max(b.span[0]) < a.span[1].min(b.span[1])
+            })
+        };
+        let shoulder = |a: &Shoulder| {
+            !after
+                .shoulders
+                .iter()
+                .any(|b| a.up == b.up && (a.at - b.at).abs() <= tol)
+        };
+        let lands = self.lands.iter().enumerate().filter(|(_, l)| land(l));
+        let shoulders = self.shoulders.iter().enumerate();
+        lands
+            .map(|(k, _)| Edge::Land(k))
+            .chain(
+                shoulders
+                    .filter(|(_, s)| shoulder(s))
+                    .map(|(k, _)| Edge::Shoulder(k)),
+            )
+            .collect()
+    }
+
+    /// Where to draw a dimension on the drawn section: a radius out from the axis across the middle
+    /// of its land, a length beside the section from the first end on.
+    #[must_use]
+    pub fn mark(&self, of: &Dimension) -> [Vec2; 2] {
+        let drawn = self.drawn();
+        let at = self.edges.iter().position(|e| *e == of.edge).unwrap_or(0);
+        let ends = [at, at + 1].map(|k| drawn.iter().cycle().nth(k).copied());
+        let [a, b] = ends.map(|p| p.unwrap_or(Vec2::new(0.0, 0.0)));
+        if of.size == Size::Diameter {
+            let y = 0.5 * (a.y + b.y);
+            return [Vec2::new(0.0, y), Vec2::new(a.x, y)];
+        }
+        let far = drawn.iter().map(|p| p.x).fold(0.0, f64::max);
+        // The whole length outside the others.
+        let gap = if of.size == Size::Length { 0.4 } else { 0.2 };
+        let x = far * (1.0 + gap);
+        [Vec2::new(x, 0.0), Vec2::new(x, a.y)]
+    }
+}
+
 /// Why no section could be made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refused {
@@ -455,7 +505,7 @@ pub fn stretch(faces: &[Face], candidate: &Suggested) -> Option<[Vec3; 2]> {
 }
 
 /// The least and the most of `values`; `None` for none, or one that is not finite.
-fn reach(values: impl Iterator<Item = f64>) -> Option<[f64; 2]> {
+pub(crate) fn reach(values: impl Iterator<Item = f64>) -> Option<[f64; 2]> {
     let [lo, hi] = values.fold([f64::INFINITY, f64::NEG_INFINITY], |[lo, hi], v| {
         if v.is_nan() {
             [f64::NAN; 2]
@@ -466,7 +516,7 @@ fn reach(values: impl Iterator<Item = f64>) -> Option<[f64; 2]> {
     (lo.is_finite() && hi.is_finite()).then_some([lo, hi])
 }
 
-fn share(area: f64, whole: f64) -> f64 {
+pub(crate) fn share(area: f64, whole: f64) -> f64 {
     if whole > 0.0 { area / whole } else { 0.0 }
 }
 
@@ -690,7 +740,7 @@ impl HalfSection {
     }
 }
 
-fn to_segment(p: Vec2, a: Vec2, b: Vec2) -> f64 {
+pub(crate) fn to_segment(p: Vec2, a: Vec2, b: Vec2) -> f64 {
     let (d, v) = (b - a, p - a);
     let long = d.x * d.x + d.y * d.y;
     let t = if long > 0.0 {
@@ -897,7 +947,7 @@ pub fn angular_cuts(section: &HalfSection, mesh: &Triangles, count: usize) -> Ve
     (0..count).map(|i| cut(angle(i))).collect()
 }
 
-fn corner_points(corners: &[Vec3], t: [u32; 3]) -> Option<[Vec3; 3]> {
+pub(crate) fn corner_points(corners: &[Vec3], t: [u32; 3]) -> Option<[Vec3; 3]> {
     let at = |i: u32| {
         usize::try_from(i)
             .ok()

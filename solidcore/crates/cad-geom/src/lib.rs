@@ -112,6 +112,8 @@ pub mod plane_geom;
 pub mod plate_layout;
 pub mod plate_samples;
 pub mod polyline;
+pub mod prism;
+pub mod prism_rules;
 pub mod process_spread;
 pub mod profile;
 pub mod random_shapes;
