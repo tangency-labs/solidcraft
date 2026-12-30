@@ -688,14 +688,14 @@ pub fn named(doc: &crate::Document, st: &crate::ModelState, component: u64, atta
         // Named as a fillet names its edges: the edge the kernel finds at each pick.
         let body = Some(name.clone());
         if edge_names.len() != edges.len() || edge_names.iter().any(String::is_empty) {
-            *edge_names = crate::edge_names_for(&shown, &body, &crate::plain(edges.as_slice()));
+            *edge_names = crate::eval::own_edge_names_for(&shown, &body, &crate::plain(edges.as_slice()));
         }
         if edge_names.len() != edges.len() || edge_names.iter().any(String::is_empty) {
             return Err(invalid(format!("{side}: a point of `edges` is on no edge of body `{name}`")));
         }
         for pin in &mut a.pins {
             if pin.edge_name.is_empty() {
-                pin.edge_name = crate::edge_names_for(&shown, &body, &[pin.edge.0]).into_iter().next().unwrap_or_default();
+                pin.edge_name = crate::eval::own_edge_names_for(&shown, &body, &[pin.edge.0]).into_iter().next().unwrap_or_default();
             }
             if pin.edge_name.is_empty() {
                 return Err(invalid(format!("{side}: a pinned edge is on no edge of body `{name}`")));
@@ -1073,6 +1073,41 @@ fn check_start(feature: &str, definition: &Definition, start: &Start, sewn: Opti
     Ok(())
 }
 
+/// How to pick again a reference a T-spline Surface lost: its form shows no field for its edges or
+/// its face.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LostTip {
+    Side,
+    Fill,
+    Replace,
+}
+
+impl LostTip {
+    /// The tip for a lost reference, as this module names it in `DocError::reselect`. `None` for
+    /// any other feature's.
+    pub fn of(reference: &str) -> Option<Self> {
+        if reference.starts_with(RIM) {
+            return Some(Self::Fill);
+        }
+        if reference.starts_with(FACE) {
+            return Some(Self::Replace);
+        }
+        let side = reference.strip_prefix("side ")?;
+        ["s0", "s1", "t0", "t1"]
+            .iter()
+            .any(|name| side.strip_prefix(name).is_some_and(|rest| rest.starts_with("'s ") || rest.starts_with(" of chart ")))
+            .then_some(Self::Side)
+    }
+
+    pub(crate) fn text(self) -> &'static str {
+        match self {
+            Self::Side => "edit the T-spline, right-click the side, choose Detach Side, then Attach Side and pick again",
+            Self::Fill => "delete this fill and fill the opening again",
+            Self::Replace => "delete this feature and replace the face again",
+        }
+    }
+}
+
 /// How far apart, in mm, a mark and an edge are one place: the kernel's working tolerance.
 const SAME_POINT: f64 = 1e-5;
 
@@ -1084,7 +1119,7 @@ fn named_rim(shown: &crate::ModelState, rim: &Rim) -> Result<Rim> {
     let b = shown.body(&rim.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", rim.body)))?;
     let mut out = rim.clone();
     if out.edge_names.len() != out.edges.len() || out.edge_names.iter().any(String::is_empty) {
-        out.edge_names = crate::edge_names_for(shown, &Some(rim.body.clone()), &crate::plain(out.edges.as_slice()));
+        out.edge_names = crate::eval::own_edge_names_for(shown, &Some(rim.body.clone()), &crate::plain(out.edges.as_slice()));
     }
     if out.edge_names.len() != out.edges.len() || out.edge_names.iter().any(String::is_empty) {
         return Err(invalid(format!("a point of {RIM} is on no edge of body `{}`", rim.body)));
@@ -1112,7 +1147,7 @@ fn named_rim(shown: &crate::ModelState, rim: &Rim) -> Result<Rim> {
             c.edge_name = out.edge_names.iter().find(through).cloned().unwrap_or_default();
         }
         if c.edge_name.is_empty() {
-            c.edge_name = crate::edge_names_for(shown, &Some(rim.body.clone()), &[c.at.0]).into_iter().next().unwrap_or_default();
+            c.edge_name = crate::eval::own_edge_names_for(shown, &Some(rim.body.clone()), &[c.at.0]).into_iter().next().unwrap_or_default();
         }
         if c.edge_name.is_empty() {
             return Err(invalid(format!("a mark of {RIM} is on no edge of body `{}`", rim.body)));
@@ -1310,7 +1345,7 @@ pub fn replace_new(
         .ok_or_else(|| invalid(format!("the point is on no face of body `{body}` with a name to keep it by: pick the face to replace")))?;
     let mut named: Vec<EdgeOrder> = Vec::with_capacity(edge_orders.len());
     for own in edge_orders {
-        let edge_name = crate::edge_names_for(&shown, &Some(body.clone()), &[own.edge.0]).into_iter().next().unwrap_or_default();
+        let edge_name = crate::eval::own_edge_names_for(&shown, &Some(body.clone()), &[own.edge.0]).into_iter().next().unwrap_or_default();
         if edge_name.is_empty() {
             return Err(invalid(format!("a point of `orders` is on no edge of body `{body}`")));
         }
@@ -1474,7 +1509,7 @@ pub fn with_fill_order(
         return Err(face_not_before(body));
     }
     for at in edges {
-        let name = crate::edge_names_for(&shown, &Some(body.clone()), &[*at]).into_iter().next().unwrap_or_default();
+        let name = crate::eval::own_edge_names_for(&shown, &Some(body.clone()), &[*at]).into_iter().next().unwrap_or_default();
         if name.is_empty() {
             return Err(invalid("The point is on no edge of the replaced face. Tip: pick an edge round it."));
         }
@@ -2470,6 +2505,23 @@ impl crate::walk::Walk for Definition {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lost_reference_message_reads_back_with_what_is_gone_and_its_tip() {
+        for reference in ["side t0's edge F1:+y|F1:+z", "F1:+y|F1:+z"] {
+            for lost in [None, Some("edge made by \"Cut2\"")] {
+                let error = match lost {
+                    Some(lost) => DocError::reselect_described(reference, lost),
+                    None => DocError::reselect(reference),
+                };
+                let message = error.in_feature("Sheet").to_string();
+                assert_eq!(message.contains(". Tip: "), LostTip::of(reference).is_some(), "{message}");
+                assert_eq!(crate::reselect_parts(&message), Some(("Sheet", reference)), "{message}");
+                assert_eq!(crate::reselect_lost(&message), lost, "{message}");
+                assert_eq!(crate::reselect_parts(&format!("{message} later")), None);
+            }
+        }
+    }
 
     fn flat(spans: [usize; 2]) -> Definition {
         Definition::flat(Placement::default(), [100.0, 60.0], spans, 3).unwrap()
