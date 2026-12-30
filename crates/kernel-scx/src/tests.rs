@@ -4,10 +4,12 @@ use std::f64::consts::FRAC_1_SQRT_2;
 use std::sync::Arc;
 
 use cad_geom::det::DetMath as _;
-use solidcraft_kernel_api::history::{Change, FaceOrigin};
-use solidcraft_kernel_api::neutral::{EdgeCarrier, Model, SurfaceCarrier};
+use solidcraft_kernel_api::history::{Change, EdgeOrigin, FaceOrigin};
+use solidcraft_kernel_api::neutral::{BodyKind, EdgeCarrier, Model, SurfaceCarrier};
 use solidcraft_kernel_api::op_values::SEAM_ANGLE;
-use solidcraft_kernel_api::{BackendError, HeldBody, HeldKernel, HeldLoop, HeldShell, Primitive, StoredBody, Vec3, watch};
+use solidcraft_kernel_api::{
+    BackendError, BoolOp, HandedOver, HeldBody, HeldKernel, HeldLoop, HeldShell, NeutralBody, Primitive, StoredBody, Vec3, watch,
+};
 
 use crate::{NAME, RELEASE, ScxBody, ScxKernel, store};
 
@@ -314,6 +316,155 @@ fn sizes_without_a_solid_are_refused() {
     }
     let wedge = Primitive::Wedge { corner: o, size: v(1.0, 1.0, 1.0), top_x: [0.0, 1.0], top_z: [0.0, 1.0] };
     assert!(ScxKernel.primitive(&wedge).is_none());
+}
+
+fn read(given: &NeutralBody) -> Result<HandedOver, BackendError> {
+    ScxKernel.from_neutral(given).expect("scx reads the model")
+}
+
+/// scx's own body through the model and back: every face and edge is one of the body read, and the
+/// body is the same one.
+#[test]
+fn a_body_in_the_neutral_model_is_read_face_for_face() {
+    for p in [BOX, CYLINDER, SPHERE, TORUS] {
+        let b = made(p);
+        let given = b.to_neutral().unwrap().unwrap();
+        let back = read(&given).unwrap_or_else(|e| panic!("{p:?}: {e}"));
+        let t = back.body.topology().unwrap().unwrap();
+        let sorted = |mut ids: Vec<u64>| {
+            ids.sort_unstable();
+            ids
+        };
+        for (from, to, own, now) in [
+            (back.faces.iter().map(|f| f.0).collect(), back.faces.iter().map(|f| f.1).collect(), given.faces.len(), t.faces.len()),
+            (back.edges.iter().map(|e| e.0).collect(), back.edges.iter().map(|e| e.1).collect(), given.edges.len(), t.edges.len()),
+        ] {
+            assert_eq!(sorted(from), (0..own as u64).collect::<Vec<_>>(), "{p:?}");
+            assert_eq!(sorted(to), (0..now as u64).collect::<Vec<_>>(), "{p:?}");
+        }
+        assert!(back.made_faces.is_empty() && back.made_edges.is_empty() && back.not_kept.is_empty(), "{p:?}: {back:?}");
+        assert_eq!(t.regions.len(), 2, "{p:?}: the infinite region and the solid");
+        for (was, is) in corners(&*b).into_iter().zip(corners(&*back.body)) {
+            near("a corner read", is, was);
+        }
+        // A face lies on the surface its original lay on.
+        let again = back.body.to_neutral().unwrap().unwrap();
+        for (own, now) in &back.faces {
+            let kind = |n: &NeutralBody, id: u64| {
+                let name = &n.faces.iter().find(|f| f.0 == id).unwrap().1;
+                let surface = &n.model.faces.iter().find(|f| f.id == *name).unwrap().surface;
+                std::mem::discriminant(&n.model.surfaces.iter().find(|s| s.id == *surface).unwrap().carrier)
+            };
+            assert_eq!(kind(&given, *own), kind(&again, *now), "{p:?}");
+        }
+    }
+}
+
+/// The box without its last face, as the sheet it then is.
+fn open_box() -> NeutralBody {
+    let mut given = made(BOX).to_neutral().unwrap().unwrap();
+    let (_, gone) = given.faces.pop().unwrap();
+    given.model.faces.retain(|f| f.id != gone);
+    given.model.shells.iter_mut().for_each(|s| s.faces.retain(|f| *f != gone));
+    given.model.bodies[0].kind = BodyKind::Sheet;
+    given
+}
+
+/// What scx would change or leave out is refused with its reason; an open shell is read as a sheet
+/// only where a sheet is given.
+#[test]
+fn a_body_that_would_not_be_read_as_given_is_refused() {
+    let sheet = read(&open_box()).unwrap();
+    let t = sheet.body.topology().unwrap().unwrap();
+    assert_eq!((t.faces.len(), t.regions.len()), (5, 1), "no solid");
+
+    let said = |given: &NeutralBody| read(given).unwrap_err().to_string();
+    let whole = made(BOX).to_neutral().unwrap().unwrap();
+    let mut open = open_box();
+    open.model.bodies[0].kind = BodyKind::Solid;
+    assert!(read(&open).is_err(), "a solid with a hole in its shell");
+    let mut two = whole.clone();
+    two.model.bodies.push(two.model.bodies[0].clone());
+    assert!(said(&two).contains("2 bodies"), "{}", said(&two));
+    let mut wired = whole.clone();
+    wired.model.shells[0].wire_edges.push(wired.model.edges[0].id.clone());
+    assert!(said(&wired).contains("wire edge"), "{}", said(&wired));
+    let mut stray = whole;
+    stray.faces[0].1 = "no such face".into();
+    assert!(said(&stray).contains("no such face"), "{}", said(&stray));
+}
+
+fn combined(a: Primitive, b: Primitive, op: BoolOp) -> Result<Option<Arc<dyn HeldBody>>, BackendError> {
+    ScxKernel.boolean(&*made(a), &*made(b), op).expect("scx takes it")
+}
+
+/// A hole of radius 2 up through a box 10 by 20 by 30: the four sides are the box's own, its two
+/// ends are its own cut by the hole, and the wall is the cylinder's; the box's edges stay, and the
+/// two rims are where the wall meets the ends.
+#[test]
+fn a_cut_says_where_each_face_and_edge_came_from() {
+    let slab = Primitive::Box { a: Vec3::ZERO, b: v(10.0, 20.0, 30.0) };
+    let drill = Primitive::Cylinder { base: v(5.0, 10.0, -5.0), axis: Vec3::Z, radius: 2.0, height: 40.0 };
+    let (slab_faces, drill_faces) = (made(slab).history().unwrap().unwrap().faces, made(drill).history().unwrap().unwrap().faces);
+    let role = |origin: &FaceOrigin| match *origin {
+        FaceOrigin::Face { operand, face } => (operand, [&slab_faces, &drill_faces][operand][face].1.origins[0]),
+        _ => panic!("{origin:?}"),
+    };
+    let cut = combined(slab, drill, BoolOp::Cut).unwrap().unwrap();
+    let history = cut.history().unwrap().unwrap();
+    assert_eq!((history.operands, history.faces.len(), history.edges.len()), (2, 7, 15));
+    for (face, prov) in &history.faces {
+        let [origin] = prov.origins.as_slice() else { panic!("face {face}: {prov:?}") };
+        let want = match role(origin) {
+            (0, FaceOrigin::Profile { .. }) => Change::Kept,
+            (0, FaceOrigin::Cap { .. }) => Change::Modified,
+            (1, FaceOrigin::Profile { segment: 0 }) => Change::Modified,
+            other => panic!("face {face}: {other:?}"),
+        };
+        assert_eq!(prov.change, want, "face {face}: {origin:?}");
+    }
+    let mut own: Vec<usize> = Vec::new();
+    let mut rims = 0;
+    let mut seams = 0;
+    for (edge, from) in &history.edges {
+        match from.as_slice() {
+            [EdgeOrigin::Edge { operand: 0, edge }] => own.push(*edge),
+            [EdgeOrigin::Edge { operand: 1, .. }] => seams += 1,
+            [EdgeOrigin::Meet { .. }] => rims += 1,
+            other => panic!("edge {edge}: {other:?}"),
+        }
+    }
+    own.sort_unstable();
+    assert_eq!((own, rims, seams), ((0..12).collect(), 2, 1));
+}
+
+#[test]
+fn a_boolean_that_leaves_nothing_says_so() {
+    let small = Primitive::Box { a: v(2.0, 3.0, 4.0), b: v(3.0, 4.0, 5.0) };
+    let round = Primitive::Box { a: Vec3::ZERO, b: v(20.0, 20.0, 20.0) };
+    assert!(combined(small, round, BoolOp::Cut).unwrap().is_none());
+    let far = Primitive::Box { a: v(50.0, 0.0, 0.0), b: v(60.0, 10.0, 10.0) };
+    assert!(combined(small, far, BoolOp::Intersect).unwrap().is_none());
+}
+
+/// Two boxes that share one corner and nothing else: scx joins them and warns that they hold
+/// together by a point, which can't be passed on yet.
+#[test]
+fn a_result_with_a_warning_is_refused_by_the_warnings_name() {
+    let one = Primitive::Box { a: Vec3::ZERO, b: v(10.0, 10.0, 10.0) };
+    let next = Primitive::Box { a: v(10.0, 10.0, 10.0), b: v(20.0, 20.0, 20.0) };
+    let e = combined(one, next, BoolOp::Union).unwrap_err();
+    assert!(matches!(&e, BackendError::Unsupported(why) if why.contains("Pinched")), "{e}");
+}
+
+#[test]
+fn a_sheet_is_no_operand_yet() {
+    let sheet = read(&open_box()).unwrap().body;
+    let solid = made(SPHERE);
+    for (a, b) in [(&sheet, &solid), (&solid, &sheet)] {
+        let e = ScxKernel.boolean(&**a, &**b, BoolOp::Union).unwrap().unwrap_err();
+        assert!(matches!(&e, BackendError::Unsupported(why) if why.contains("sheet")), "{e}");
+    }
 }
 
 #[test]

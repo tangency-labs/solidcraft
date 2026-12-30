@@ -7748,11 +7748,14 @@ name = "solidcraft-kernel-scx"
 version = "0.78.0"
 dependencies = [
  "cad-geom",
+ "scx-bodyq",
+ "scx-boolean",
  "scx-brep",
  "scx-cadir",
  "scx-make",
  "scx-num",
  "scx-record",
+ "scx-repair",
  "solidcraft-kernel-api",
 ]
 

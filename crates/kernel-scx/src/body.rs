@@ -33,9 +33,9 @@ pub struct ScxBody {
 /// pole. That is how scx holds the loop and no edge of the shape, so it is left out here, and with it
 /// from everything the interface is told of the body.
 #[derive(Debug, PartialEq, Eq)]
-struct Ids {
-    faces: Vec<FaceId>,
-    edges: Vec<EdgeId>,
+pub(crate) struct Ids {
+    pub(crate) faces: Vec<FaceId>,
+    pub(crate) edges: Vec<EdgeId>,
     vertices: Vec<VertexId>,
 }
 
@@ -48,11 +48,11 @@ impl Ids {
         }
     }
 
-    fn face(&self, id: FaceId) -> Result<u64, BackendError> {
+    pub(crate) fn face(&self, id: FaceId) -> Result<u64, BackendError> {
         place(&self.faces, id, "face")
     }
 
-    fn edge(&self, id: EdgeId) -> Result<u64, BackendError> {
+    pub(crate) fn edge(&self, id: EdgeId) -> Result<u64, BackendError> {
         place(&self.edges, id, "edge")
     }
 
@@ -85,6 +85,18 @@ impl ScxBody {
         let edges = (0..).zip(&made.ids.edges).map(|(place, _)| (place, Vec::new())).collect();
         made.history = Some(HeldHistory { operands: 0, faces, edges });
         Ok(made)
+    }
+
+    /// `body` made from others: `of` reads its history over them.
+    pub(crate) fn from_operands(body: Brep, of: impl FnOnce(&ScxBody) -> Result<HeldHistory, BackendError>) -> Result<ScxBody, BackendError> {
+        let mut made = ScxBody::hold(body);
+        made.history = Some(of(&made)?);
+        Ok(made)
+    }
+
+    /// Where the body's faces and edges are in scx's id order.
+    pub(crate) fn ids(&self) -> &Ids {
+        &self.ids
     }
 
     /// The body as scx has it.

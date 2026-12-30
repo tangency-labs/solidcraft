@@ -6,9 +6,10 @@ use std::f64::consts::PI;
 use std::sync::Arc;
 
 use cad_values::Vec3;
+use solidcraft_kernel::api::asked::{self, Fallback};
 use solidcraft_kernel::api::record::brep::{Brep, Surface};
 use solidcraft_kernel::held_kernel::WorkKernel;
-use solidcraft_kernel::{Body, KernelError, box_solid, cylinder, measure_mass, sphere, torus, wedge};
+use solidcraft_kernel::{Body, BoolOp, KernelError, boolean, box_solid, cylinder, measure_mass, sphere, torus, wedge};
 use solidcraft_kernel_scx::{NAME, ScxKernel};
 
 /// The product's linear tolerance, mm.
@@ -200,4 +201,115 @@ fn faces_are_named_and_seams_placed_as_solidcore_has_them() {
 fn what_scx_does_not_make_is_refused_by_its_name() {
     let refused = by_scx(|| wedge(Vec3::ZERO, v(4.0, 4.0, 4.0), [1.0, 3.0], [1.0, 3.0])).unwrap_err();
     assert!(matches!(&refused, KernelError::Refused { kernel, .. } if kernel == NAME), "{refused:?}");
+}
+
+struct Pair {
+    what: &'static str,
+    a: Build,
+    b: Build,
+    op: BoolOp,
+    volume: f64,
+    area: f64,
+    faces: usize,
+    edges: usize,
+}
+
+fn pairs() -> [Pair; 5] {
+    let cube = || box_solid(Vec3::ZERO, v(10.0, 10.0, 10.0));
+    [
+        Pair {
+            what: "a hole of radius 2 through a box 10 by 20 by 30",
+            a: || box_solid(Vec3::ZERO, v(10.0, 20.0, 30.0)),
+            b: || cylinder(v(5.0, 10.0, -5.0), Vec3::Z, 2.0, 40.0),
+            op: BoolOp::Cut,
+            volume: 6000.0 - 120.0 * PI,
+            area: 2200.0 + 112.0 * PI,
+            faces: 7,
+            edges: 15,
+        },
+        Pair {
+            what: "two cubes that overlap in a corner 5 wide",
+            a: cube,
+            b: || box_solid(v(5.0, 5.0, 5.0), v(15.0, 15.0, 15.0)),
+            op: BoolOp::Union,
+            volume: 1875.0,
+            area: 1050.0,
+            faces: 12,
+            edges: 30,
+        },
+        Pair {
+            what: "the upper half of a ball of radius 4",
+            a: || sphere(Vec3::ZERO, 4.0),
+            b: || box_solid(v(-10.0, -10.0, 0.0), v(10.0, 10.0, 10.0)),
+            op: BoolOp::Intersect,
+            volume: 128.0 * PI / 3.0,
+            area: 48.0 * PI,
+            faces: 2,
+            edges: 2,
+        },
+        Pair {
+            what: "two cubes side by side",
+            a: cube,
+            b: || box_solid(v(10.0, 0.0, 0.0), v(20.0, 10.0, 10.0)),
+            op: BoolOp::Union,
+            volume: 2000.0,
+            area: 1000.0,
+            faces: 6,
+            edges: 12,
+        },
+        Pair {
+            what: "a slot 10 wide and 5 deep across a bar 30 by 10 by 10",
+            a: || box_solid(Vec3::ZERO, v(30.0, 10.0, 10.0)),
+            b: || box_solid(v(10.0, -1.0, 5.0), v(20.0, 11.0, 11.0)),
+            op: BoolOp::Cut,
+            volume: 2500.0,
+            area: 1400.0,
+            faces: 10,
+            edges: 24,
+        },
+    ]
+}
+
+fn measured(what: &str, body: &Body, pair: &Pair) {
+    assert_eq!(body.held_body().map(|h| h.backend().0), Some(NAME), "{what}");
+    assert_eq!((body.face_count(), body.edge_count()), (pair.faces, pair.edges), "{what}");
+    assert!(body.validity().is_empty(), "{what}: {:?}", body.validity());
+    let mass = measure_mass(body).unwrap();
+    assert!((mass.volume - pair.volume).abs() <= LINEAR * pair.area, "{what}: volume {} for {}", mass.volume, pair.volume);
+    assert!((mass.area - pair.area).abs() <= LINEAR * pair.area, "{what}: area {} for {}", mass.area, pair.area);
+}
+
+/// Booleans of scx's own bodies, measured by solidcore against the volume and area worked out by
+/// hand.
+#[test]
+fn solidcore_reads_the_booleans_scx_makes() {
+    for pair in pairs() {
+        let what = pair.what;
+        let made = by_scx(|| boolean(&(pair.a)()?, &(pair.b)()?, pair.op)).unwrap_or_else(|e| panic!("{what}: {e}")).unwrap();
+        measured(what, &made, &pair);
+    }
+}
+
+/// What each edge of `b` came from, in no order.
+fn edges_came_from(b: &Body) -> Vec<String> {
+    let mut all: Vec<String> = b.history().unwrap().edges.iter().map(|e| format!("{:?}", e.origins)).collect();
+    all.sort();
+    all
+}
+
+/// solidcore's own two bodies, taken over by scx through the neutral model for the boolean: the
+/// result measures the same, and each face and edge is traced to the same faces and edges of the two
+/// as in solidcore's boolean of them.
+#[test]
+fn a_boolean_on_scx_traces_solidcores_bodies_as_solidcore_does() {
+    for pair in pairs() {
+        let what = pair.what;
+        let (a, b) = WorkKernel::solidcore().run(|| ((pair.a)().unwrap(), (pair.b)().unwrap()));
+        let own = WorkKernel::solidcore().run(|| boolean(&a, &b, pair.op)).unwrap().unwrap();
+        let made = asked::with_fallback(Fallback::Refuse, || asked::with(Arc::new(ScxKernel), || boolean(&a, &b, pair.op)));
+        let made = made.unwrap_or_else(|e| panic!("{what}: {e}")).unwrap();
+        measured(what, &made, &pair);
+        assert_eq!(names(&made), names(&own), "{what}");
+        assert_eq!(edges_came_from(&made), edges_came_from(&own), "{what}");
+    }
 }
