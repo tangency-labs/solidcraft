@@ -194,7 +194,9 @@ mod tests {
         let source = Source::new(&fine.0, &fine.1);
         let d = source.strays((&flat.0, &flat.1)).unwrap();
         assert!((d - 1.0).abs() < 1e-9, "{d}");
-        assert_eq!(source.strays((&fine.0, &fine.1)), Some(0.0));
+        // A sheet is nowhere off itself, to the rounding of the nearest points.
+        let same = source.strays((&fine.0, &fine.1)).unwrap();
+        assert!(same.abs() < 1e-9, "{same}");
         // The other way round it is the same.
         let back = Source::new(&flat.0, &flat.1).strays((&fine.0, &fine.1)).unwrap();
         assert!((back - d).abs() < 1e-9, "{back}");
