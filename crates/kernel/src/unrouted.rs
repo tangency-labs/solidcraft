@@ -1539,6 +1539,129 @@ mod tests {
         lengths(&offsets_on_faces(|b| b));
     }
 
+    /// In work on another kernel the offsets along a face are that kernel's: solidcore's curves to the
+    /// bit, with the same side and edge point, and as long as worked out by hand. No record of the
+    /// bodies' own kernel is asked in solidcore's place.
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn offsets_on_a_face_run_on_the_kernel_that_holds_the_body() {
+        use crate::held_kernel::WorkKernel;
+        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, hold};
+        let want = offsets_on_faces(|b| b);
+        let got = WorkKernel::only(std::sync::Arc::new(LoopbackKernel)).run(|| offsets_on_faces(hold));
+        lengths(&got);
+        for ((what, _, got), (.., want)) in got.iter().zip(&want) {
+            assert_eq!(got, want, "{what}");
+        }
+    }
+
+    /// A kernel is asked for a side as the face's front shows it: on a sheet turned over (Reverse
+    /// Normal), where the front looks against the surface, for the other one than on the sheet as it
+    /// was. The curve is the same. On the 20 x 10 sheet, the line x = 10 up y, 4 to its right is
+    /// x = 14; seen from below that is the line's left.
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn a_kernel_is_asked_for_the_side_the_faces_front_shows() {
+        use solidcraft_kernel_api::op_values::{CurveSide, OffsetToward};
+        use solidcraft_kernel_api::record::brep::Curve;
+        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME, hold};
+        use std::sync::{Arc, Mutex};
+        /// The loopback, noting the side it is asked for and the one it answers.
+        #[derive(Debug, Default)]
+        struct Notes(Mutex<Vec<(OffsetToward, Option<CurveSide>)>>);
+        impl HeldKernel for Notes {
+            fn backend(&self) -> solidcraft_kernel_api::BackendId {
+                solidcraft_kernel_api::BackendId(NAME)
+            }
+            fn offset_on_face(
+                &self,
+                body: &dyn HeldBody,
+                face: u64,
+                from: OffsetFrom<'_>,
+                distance: f64,
+                toward: OffsetToward,
+                tolerance: f64,
+                flip: bool,
+            ) -> Option<std::result::Result<FaceOffset, BackendError>> {
+                let made = LoopbackKernel.offset_on_face(body, face, from, distance, toward, tolerance, flip)?;
+                self.0.lock().unwrap().push((toward, made.as_ref().ok().and_then(|made| made.side)));
+                Some(made)
+            }
+        }
+        let v = solidcraft_kernel_api::record::Vec3::new;
+        let line = [(Curve::Line { start: [10.0, 0.0, 0.0], end: [10.0, 10.0, 0.0] }, [0.0, 1.0])];
+        let sheet = flat([0.0, 0.0], [20.0, 10.0], 0.0);
+        let below = crate::reverse_faces(&sheet, &[]).expect("turned over");
+        let up = |body: &Body| body.face_normal_at(0, v(5.0, 5.0, 0.0)).expect("asked").expect("a normal").z;
+        assert_eq!((up(&sheet), up(&below)), (1.0, -1.0));
+        let kernel = Arc::new(Notes::default());
+        for (body, front) in [(&sheet, CurveSide::Right), (&below, CurveSide::Left)] {
+            let held = hold(body.clone());
+            for toward in [OffsetToward::Side(CurveSide::Right), OffsetToward::Point(v(19.0, 5.0, 0.0))] {
+                let run = |body: &Body| offset_on_face_to(body, 0, OffsetFrom::Curves(&line), 4.0, toward, 1e-5, false).expect("offset");
+                let (want, got) = (run(body), crate::held_kernel::with(kernel.clone(), || run(&held)));
+                assert_eq!(got, want);
+                assert_eq!(got.side, Some(CurveSide::Right), "saved as the surface shows it, on either sheet");
+                let [(curve, [from, to])] = &got.curves[..] else { panic!("{got:?}") };
+                for t in [*from, *to] {
+                    let p = crate::curves::curve_point(curve, t).expect("a point");
+                    assert!((p.x - 14.0).abs() < 1e-9, "{p}");
+                }
+                let (asked, answered) = kernel.0.lock().unwrap().pop().expect("the kernel was asked");
+                assert_eq!(answered, Some(front));
+                assert_eq!(asked, if matches!(toward, OffsetToward::Side(_)) { OffsetToward::Side(front) } else { toward });
+            }
+        }
+    }
+
+    /// Inputs solidcore refuses are refused in its words before another kernel is asked for an offset
+    /// along a face.
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn a_kernel_is_asked_only_for_offsets_on_a_face_solidcore_takes() {
+        use solidcraft_kernel_solidcore::loopback::{NAME, hold};
+        /// Holds the loopback's bodies, and fails the test when asked.
+        #[derive(Debug)]
+        struct NeverAsked;
+        impl HeldKernel for NeverAsked {
+            fn backend(&self) -> solidcraft_kernel_api::BackendId {
+                solidcraft_kernel_api::BackendId(NAME)
+            }
+            fn offset_on_face(
+                &self,
+                _: &dyn HeldBody,
+                _: u64,
+                _: OffsetFrom<'_>,
+                _: f64,
+                _: solidcraft_kernel_api::op_values::OffsetToward,
+                _: f64,
+                _: bool,
+            ) -> Option<std::result::Result<FaceOffset, BackendError>> {
+                Some(Err(BackendError::Failed("asked".to_owned())))
+            }
+        }
+        let edge = OffsetFrom::Edge(Vec3::ZERO);
+        let sheet = flat([0.0, 0.0], [20.0, 10.0], 0.0);
+        let held = hold(sheet.clone());
+        for (words, face, from, distance, tolerance, flip) in [
+            ("Flip is for a curve", 0, edge, 1.0, 1e-3, true),
+            ("the distance must be a positive number", 0, edge, 0.0, 1e-3, false),
+            ("the distance must be a positive number", 0, edge, f64::NAN, 1e-3, false),
+            ("the tolerance must be a positive number", 0, edge, 1.0, -1.0, false),
+            ("the body has no face 1", 1, edge, 1.0, 1e-3, false),
+            ("no curve to offset", 0, OffsetFrom::Curves(&[]), 1.0, 1e-3, false),
+        ] {
+            let run = |body: &Body| offset_on_face_to(body, face, from, distance, Vec3::ZERO, tolerance, flip).map_err(|e| e.to_string());
+            let ours = run(&sheet);
+            assert!(ours.as_ref().is_err_and(|e| e.contains(words)), "{words}: {ours:?}");
+            assert_eq!(crate::held_kernel::WorkKernel::only(std::sync::Arc::new(NeverAsked)).run(|| run(&held)), ours);
+        }
+        let asked = crate::held_kernel::WorkKernel::only(std::sync::Arc::new(NeverAsked))
+            .run(|| offset_on_face(&held, 0, edge, 1.0, Vec3::ZERO, 1e-3))
+            .map_err(|e| e.to_string());
+        assert!(asked.as_ref().is_err_and(|e| e.contains("asked")), "a good input is the kernel's: {asked:?}");
+    }
+
     /// The segments of a `side` mm square from `at`, in order round it.
     fn square_at(at: f64, side: f64) -> Loop2 {
         let p = |x: f64, y: f64| solidcraft_kernel_api::Vec2::new(at + x * side, at + y * side);
