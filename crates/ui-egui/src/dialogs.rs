@@ -11642,6 +11642,22 @@ fn kept_edge_radii(d: &Dialog, radius: &str, lone_edges: bool, edges: &Value) ->
     Some(Value::Array(radii.collect()))
 }
 
+/// The middle of a Fillet window's one picked edge, where its Tangent Chain brought other edges
+/// and all are straight: a smooth run of straight edges is one line.
+fn line_pick(s: &Session, d: &Dialog) -> Option<Vec3> {
+    let [Sel::Edge { body, index, .. }] = d.picked_edges.as_slice() else { return None };
+    let items = &d.inputs.first()?.items;
+    let st = crate::open_meshing::session_world(s);
+    let straight = |x: &Sel| {
+        matches!(x, Sel::Edge { body, index, .. }
+            if st.body(body).is_some_and(|b| solidcraft_engine::kernel::datum::edge_line(&b.body, *index).is_ok()))
+    };
+    if items.len() < 2 || !items.iter().all(straight) {
+        return None;
+    }
+    solidcraft_engine::kernel::edge_middle(&st.body(body)?.body, *index).ok().flatten()
+}
+
 fn edges_by_body(s: &Session, picks: &[Sel]) -> Vec<(String, Vec<Vec3>)> {
     let st = crate::open_meshing::session_world(s);
     let mut groups: Vec<(String, Vec<Vec3>)> = Vec::new();
@@ -13103,6 +13119,12 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 ("solid.chamfer", p)
             } else {
                 let style = d.extra.get("type").and_then(Value::as_str);
+                // One edge picked on a straight line goes to the command alone: it rounds the line
+                // in one piece, or takes the same chain itself.
+                let edges = match line_pick(s, d) {
+                    Some(at) if *chain && !between && style.is_none_or(|t| t == "constant") => vec![pt(at)],
+                    _ => edges,
+                };
                 let sizes = if style == Some("two_distance") {
                     json!({"edges": edges, "distance": radius, "distance2": distance2, "flip": flip})
                 } else {

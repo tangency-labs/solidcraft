@@ -76,6 +76,9 @@ pub enum Overflow {
     /// across a sharp edge and comes back across it rolls on that edge between the two
     /// ([`solidcore_ops::EdgeOverflow::RideEdges`], #16948).
     RideEdges,
+    /// The round of one straight edge is one cylinder along the edge's whole line, over the edges
+    /// that carry the line on, or refused ([`solidcore_ops::EdgeOverflow::AlongLine`]).
+    AlongLine,
 }
 
 thread_local! {

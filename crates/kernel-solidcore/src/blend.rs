@@ -483,6 +483,37 @@ pub fn paired_riser_rounds(refused: KernelError, body: &Body, edges: &[Vec3], ra
     })
 }
 
+/// The round of the one straight edge nearest `edge` as one cylinder along the edge's whole line,
+/// tangent to the edge's two faces, where the line goes on over edges whose own rounds, each
+/// tangent to its own faces, would leave steps ([`solidcore_ops::EdgeOverflow::AlongLine`]). `None`
+/// where no edge beside it leaves a step, or where that round is not defined, does not build or fails
+/// the check of the body a feature keeps ([`crate::validation::would_keep`], made here): the
+/// edge's own round ([`fillet_removing`]) is the caller's to make. `None` too for a mesh, a sheet, and
+/// a body another kernel holds.
+///
+/// # Errors
+/// Work that was stopped. Any other failure is no such round.
+pub fn fillet_along_line(body: &Body, edge: Vec3, radius: f64) -> Result<Option<Body>> {
+    if cancelled() {
+        return Err(crate::watch::cancelled_error("fillet"));
+    }
+    if body.is_mesh() || body.is_surface() || (body.held_body().is_some() && body.own().is_none()) {
+        return Ok(None);
+    }
+    // Not traced, as [`paired_riser_rounds`]: a replay has no setting for it.
+    let made = solidcraft_smlib::trace::scoped(None, || {
+        let _along = solidcraft_smlib::overflow_scope(solidcraft_smlib::Overflow::AlongLine);
+        crate::blend_smlib::fillet_along_line(body, edge, radius)
+    });
+    let kept = made.and_then(|b| closed(body, b)).and_then(|b| Ok(crate::validation::would_keep("SMLib fillet", &b, &[body])?.then_some(b)));
+    match kept {
+        _ if cancelled() => Err(crate::watch::cancelled_error("fillet")),
+        Err(e @ KernelError::Stopped(_)) => Err(e),
+        Err(_) => Ok(None),
+        kept => kept,
+    }
+}
+
 /// A caller's last try at a refused blend (the blend cut off by an open run of walls square to
 /// its face, [`crate::blend_smlib::fillet_removing_into_square_walls`]) as an answer: `None`
 /// where that is refused too, the refusal before it standing; a stop or a cancel is passed on.

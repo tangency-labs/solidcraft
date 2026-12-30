@@ -1141,9 +1141,9 @@ keyword_param!(
     /// `solid.fillet`'s `overflow`.
     FilletOverflowParam,
     "overflow",
-    &["keep_edges", "roll_past"],
-    "keep_edges or roll_past",
-    "What a round bigger than a face beside its edge does at that face's far edge: keep_edges (the default for a new fillet) ends the round on that edge, so the edge and the face beyond it stay where they are; roll_past rolls the round past the edge on the face continued and swallows it, as fillets were built before the option (and as a fillet in a design saved without it rebuilds). Applies to a lone constant round; other fillets roll past. Matching ignores case."
+    &["keep_edges", "roll_past", "along_line"],
+    "keep_edges, roll_past or along_line",
+    "What a round bigger than a face beside its edge does at that face's far edge: keep_edges (the default for a new fillet) ends the round on that edge, so the edge and the face beyond it stay where they are; roll_past rolls the round past the edge on the face continued and swallows it, as fillets were built before the option (and as a fillet in a design saved without it rebuilds). Applies to a lone constant round; other fillets roll past. Left out, a plain constant fillet of one picked straight edge whose line goes on over edges with faces at other angles (the foot of a wedge narrower than its block) is one cylinder along the whole line, tangent to the picked edge's two faces, while tangent_chain is on (off, only the picked edge is rounded), and saves along_line; where that round isn't needed or doesn't build, it is as keep_edges. Pick every edge of the line, or ask for keep_edges, to round each to its own faces, which leaves steps. Matching ignores case."
 );
 keyword_param!(
     /// `solid.fillet`'s `turn`.

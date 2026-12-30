@@ -192,6 +192,8 @@ pub(super) fn refused(call: &'static str, e: solidcore_ops::Error, detail: Optio
         | Ops::SetbackUncertified { .. }
         | Ops::RoundsCross { .. }
         | Ops::NoRoomBecause { .. }
+        // a stop, which the adapter tells from a failure by its type
+        | Ops::OutOfFuel { .. }
         // a generic failure named by ops (`generic_status` keeps its 1001 for the status readers)
         | Ops::NoSectorForNewEdgeuse) => Error::Refused(e),
         e => super::call::error(call, e, detail),
@@ -529,6 +531,7 @@ fn blend_call(
             crate::Overflow::KeepEdges => solidcore_ops::EdgeOverflow::KeepEdges,
             crate::Overflow::RollPast => solidcore_ops::EdgeOverflow::RollPast,
             crate::Overflow::RideEdges => solidcore_ops::EdgeOverflow::RideEdges,
+            crate::Overflow::AlongLine => solidcore_ops::EdgeOverflow::AlongLine,
         },
         paired_riser: crate::paired_riser(),
         // How chamfers close a corner where every edge is chamfered (#14244); a round takes the

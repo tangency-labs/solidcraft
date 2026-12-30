@@ -1774,7 +1774,8 @@ pub enum FeatureKind {
         /// it (`keep_edges`, what a new fillet gets) or roll past it and swallow it
         /// (`roll_past`). Always written, so every saved design states its own choice; a
         /// fillet saved before the option has none and reads as `roll_past`
-        /// ([`FilletOverflow::MISSING`], `format/v89/fillet-overflow.rs`).
+        /// ([`FilletOverflow::MISSING`], `format/v89/fillet-overflow.rs`). `along_line`: one edge's
+        /// round made along its whole line ([`FilletOverflow::AlongLine`]).
         #[serde(default = "FilletOverflow::missing")]
         overflow: FilletOverflow,
         /// The radii a fillet with `fit: reduce` was saved with by another version, each with what
@@ -5403,6 +5404,12 @@ pub enum FilletOverflow {
     /// The round rolls past the far edge on the face continued and is trimmed where it meets the
     /// face beyond, swallowing the edge: how fillets were built before the option.
     RollPast,
+    /// A fillet of one picked edge whose line goes on over edges with faces at other angles: one
+    /// cylinder along the whole line, tangent to the picked edge's two faces, where each edge's own
+    /// round would leave steps. Where that round isn't needed or doesn't build, as
+    /// [`FilletOverflow::KeepEdges`]. What a new fillet saves where it is built so
+    /// (`format/pending/fillet-along-line.rs`); never a chamfer's.
+    AlongLine,
 }
 
 impl FilletOverflow {
@@ -5440,13 +5447,14 @@ impl FilletOverflow {
         match self {
             FilletOverflow::KeepEdges => "keep_edges",
             FilletOverflow::RollPast => "roll_past",
+            FilletOverflow::AlongLine => "along_line",
         }
     }
 
-    /// The kernel's overflow.
+    /// The kernel's overflow of each edge's own round.
     pub fn kernel(self) -> solidcraft_kernel::FilletOverflow {
         match self {
-            FilletOverflow::KeepEdges => solidcraft_kernel::FilletOverflow::KeepEdges,
+            FilletOverflow::KeepEdges | FilletOverflow::AlongLine => solidcraft_kernel::FilletOverflow::KeepEdges,
             FilletOverflow::RollPast => solidcraft_kernel::FilletOverflow::RollPast,
         }
     }

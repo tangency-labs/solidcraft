@@ -44,6 +44,9 @@
 //! [`plan_to_square_ends`] plans a convex round that stops at the planes its edge ends on, where a
 //! face in such a plane covers only part of the round's end: a slab on part of a block's top.
 //!
+//! [`plan_along_line`] plans the round of one convex edge whose cylinder is asked to run on over the
+//! edges that carry on its line, tangent to its own two faces alone.
+//!
 //! A concave edge's fill ends where the faces at the edge's ends, carried on, close it. Where
 //! those faces are extrusions along one of the edge's faces' normals (a section extruded, its
 //! coves split between a block and an upright on it among them), the part within a slab just
@@ -4846,6 +4849,195 @@ fn convex_within(k: &Kernel, b: &mut Brep, p: &RunOut, tolerance: f64) -> Result
         }
     }
     Ok(true)
+}
+
+/// Why [`plan_along_line`] plans no run-out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlongLineRefusal {
+    /// The edges on the line are not ones a single round runs along: why.
+    Unsupported(&'static str),
+    /// A face beside the line is too narrow for the round.
+    NoRoom,
+}
+
+/// The run-out of the round of radius `radius` on the one convex edge `e`, its cylinder carried on
+/// along the edge's line over the edges that go on there, to where that run of edges ends. It is
+/// tangent to the two faces of `e`. Every edge of the run shares one flat face with it, the side
+/// the cylinder is tangent to all along; each other flat face beside the run is met in a crease
+/// where the cylinder runs out through it.
+///
+/// With `t` the round's reach along the faces of `e` and `C` its centre seen from the line, the
+/// ray into a face at the angle `phi` from the shared one meets the cylinder at
+/// `C·u - √((C·u)² - t²)`: between the two faces of `e` always, past the other one never. So an
+/// edge whose faces open wider than those of `e` is refused: the cylinder does not reach its other
+/// face. Where no edge beside it opens at another angle the edges' own rounds are one cylinder
+/// already, and there is nothing to plan.
+///
+/// What the round takes is then known in closed form ([`Takes`]) where every other face at the
+/// run's vertices is flat and square to the line: between those faces each section is one of the
+/// run's. The caller holds the part's material in the prism to that, so whatever else stands in the
+/// section, or opens into it, is refused and not cut.
+///
+/// # Errors
+/// The kernel's errors from the wedges, the topology walks and the bounding box.
+pub fn plan_along_line(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    radius: f64,
+) -> Result<std::result::Result<RunOut, AlongLineRefusal>> {
+    use AlongLineRefusal::{NoRoom, Unsupported};
+    const PICKED: AlongLineRefusal = Unsupported(
+        "a round along its edge's line: the edge has to be a straight outside edge between flat faces",
+    );
+    const BESIDE: AlongLineRefusal = Unsupported(
+        "a round along its edge's line: every edge it runs over has to be a straight outside edge between flat faces, on the same line",
+    );
+    const NO_SIDE: AlongLineRefusal = Unsupported(
+        "a round along its edge's line: the edges on the line do not all share one flat face",
+    );
+    const PAST: AlongLineRefusal = Unsupported(
+        "a round along its edge's line: the faces of an edge beside it open wider than its own, so the round would not reach them",
+    );
+    const NO_STEP: AlongLineRefusal = Unsupported(
+        "a round along its edge's line: no edge beside it has faces at another angle, so its own round leaves no step",
+    );
+    const NOT_SQUARE: AlongLineRefusal = Unsupported(
+        "a round along its edge's line: a face across the line is not flat and square to it",
+    );
+    let size = calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?
+        .size()
+        .length();
+    if !(size > 0.0 && size.is_finite()) {
+        return Ok(Err(PICKED));
+    }
+    let tolerance = (size * 1e-9).max(1e-9);
+    let Some(w) = flat_wedge(k, b, e, tolerance)?.filter(|w| !w.concave) else {
+        return Ok(Err(PICKED));
+    };
+    let Some(mut p) = one(&w, RunOutKind::Round, radius, size, tolerance) else {
+        return Ok(Err(PICKED));
+    };
+    let RunOutSection::Round { centre, .. } = p.section else {
+        return Ok(Err(PICKED));
+    };
+    // the run of edges on the line, from each end of the picked one as far as they go on
+    let mut run = vec![w];
+    let mut vertices = w.vertices.to_vec();
+    let mut ends = [(w.start, -w.along), (w.end, w.along)];
+    for (end, from) in ends.iter_mut().zip(w.vertices) {
+        let mut v = from;
+        loop {
+            let mut next = None;
+            for other in vertex::edges(b, v, None)? {
+                if run.iter().any(|q| q.edge == other) {
+                    continue;
+                }
+                let goes_on =
+                    leaving_tangent(k, b, other, v)?.is_some_and(|t| t.dot(end.1) >= TANGENT);
+                if goes_on && next.replace(other).is_some() {
+                    return Ok(Err(BESIDE));
+                }
+            }
+            let Some(next) = next else { break };
+            let on_line = |q: Point3| (q - w.start).cross(w.along).length() <= tolerance;
+            let Some(q) = flat_wedge(k, b, next, tolerance)?
+                .filter(|q| !q.concave && on_line(q.start) && on_line(q.end))
+            else {
+                return Ok(Err(BESIDE));
+            };
+            let [first, last] = q.vertices;
+            (v, end.0) = if first == v {
+                (last, q.end)
+            } else {
+                (first, q.start)
+            };
+            vertices.push(v);
+            run.push(q);
+        }
+    }
+    let shared = w
+        .faces
+        .into_iter()
+        .zip(w.into)
+        .zip([w.into[1], w.into[0]])
+        .find(|((f, _), _)| run.iter().all(|q| q.faces.contains(f)));
+    let Some(((side, into_side), into_own)) = shared else {
+        return Ok(Err(NO_SIDE));
+    };
+    for v in vertices {
+        for f in vertex::faces(b, v)? {
+            if run.iter().any(|q| q.faces.contains(&f)) {
+                continue;
+            }
+            let square = plane_normal(k, b, f, tolerance)?
+                .is_some_and(|n| n.cross(w.along).length() <= ONE_PRISM_ANGLE);
+            if !square {
+                return Ok(Err(NOT_SQUARE));
+            }
+        }
+    }
+    let reach = p.reach;
+    let centre = p.x * centre[0] + p.y * centre[1];
+    let contact = into_side * reach;
+    let turn = |u: Vec3, v: Vec3| u.cross(v).dot(w.along);
+    let way = if turn(into_side, into_own) < 0.0 {
+        -1.0
+    } else {
+        1.0
+    };
+    let [(first, _), (last, _)] = ends;
+    let longest = (last - first).length();
+    let mut steps = false;
+    let mut taken = Taken::default();
+    for q in &run {
+        let of_side = q.faces.iter().zip(q.into).find(|&(&f, _)| f == side);
+        let of_other = q.faces.iter().zip(q.into).find(|&(&f, _)| f != side);
+        let (Some((_, on_side)), Some((&other, into))) = (of_side, of_other) else {
+            return Ok(Err(NO_SIDE));
+        };
+        if (on_side - into_side).length() > ONE_PRISM_ANGLE {
+            return Ok(Err(NO_SIDE));
+        }
+        // a wider corner than the picked edge's (its cosine less): the cylinder passes under its face
+        if into.dot(into_side) < into_own.dot(into_side) - ONE_PRISM_ANGLE {
+            return Ok(Err(PAST));
+        }
+        steps |= (into - into_own).length() > CORNER;
+        let along_ray = centre.dot(into);
+        let far = along_ray - det::sqrt((along_ray * along_ray - reach * reach).max(0.0));
+        let length = (q.end - q.start).length();
+        for (face, into, reach) in [(side, into_side, reach), (other, into, far)] {
+            let inset = reach.min(length * 0.5);
+            let along = [inset, length - inset];
+            if !holds_contact_line(k, b, q, face, into, along, reach, tolerance)? {
+                return Ok(Err(NoRoom));
+            }
+        }
+        // the section from the shared face to this one, less the sector of the cylinder in it
+        let crease = into * far;
+        let (from, to) = (contact - centre, crease - centre);
+        let sector = det::atan2(from.cross(to).length(), from.dot(to));
+        let area = 0.5 * way * (turn(contact, centre) + turn(centre, crease))
+            - 0.5 * radius * radius * sector;
+        let outline = reach + far + radius * sector;
+        let Some(part) = Taken::of(area, length, [outline, longest], tolerance) else {
+            return Ok(Err(NoRoom));
+        };
+        taken.volume += part.volume;
+        taken.error += part.error;
+    }
+    if !steps {
+        return Ok(Err(NO_STEP));
+    }
+    p.takes = Some(Takes {
+        volume: taken.volume,
+        error: taken.error,
+        plain: true,
+        ends,
+        on_end: brep_zone_tol_3d(k, b, SmallTopoType::default()).max(tolerance),
+    });
+    Ok(Ok(p))
 }
 
 /// Whether the part's material within `p`'s prism ends only once on every way square out from the

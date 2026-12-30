@@ -32929,6 +32929,205 @@ fn adjacent_rounds_at_four_edge_step_corner_build_independent_ends() {
     }
 }
 
+/// A 50 mm cube with a wedge on its top from `x` = `from` to `to`, rising from the top's front edge
+/// (y = 0, z = 50) at `slope` degrees back to y = 25.
+fn cube_with_wedge([from, to]: [f64; 2], slope: f64) -> Body {
+    let rise = 25.0 * slope.to_radians().tan();
+    let points = [
+        [from, 0.0, 50.0],
+        [from, 25.0, 50.0],
+        [from, 25.0, 50.0 + rise],
+    ];
+    let profile: Vec<Curve> = (0..points.len())
+        .map(|i| Curve::Line {
+            start: points[i],
+            end: points[(i + 1) % points.len()],
+        })
+        .collect();
+    let wedge = extrude(
+        &profile,
+        [1.0, 0.0, 0.0],
+        to - from,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let cube = make_box([0.0; 3], [50.0; 3]).unwrap();
+    solidcore_ops::boolean::boolean(cube, wedge, solidcore_ops::BooleanOp::Union)
+        .unwrap()
+        .unwrap()
+}
+
+fn round_along_line(
+    body: &Body,
+    edges: &[usize],
+    radius: f64,
+) -> Result<solidcore_ops::Blended, Error> {
+    let options = BlendOptions {
+        edge_overflow: EdgeOverflow::AlongLine,
+        ..BlendOptions::default()
+    };
+    blend_with(
+        body,
+        Blend::Round,
+        edges,
+        &[radius],
+        &[],
+        Corners::Filled,
+        options,
+    )
+}
+
+/// The radii of `body`'s cylinders.
+fn cylinder_radii(body: &Body) -> Vec<f64> {
+    let (record, _) = body.to_record().unwrap();
+    record
+        .faces
+        .iter()
+        .filter_map(|f| match f.surface {
+            solidcore_record::brep::Surface::Cylinder { radius, .. } => Some(radius),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The round of a wedge's foot along the cube's whole top
+/// edge ([`EdgeOverflow::AlongLine`]): one cylinder of radius r, tangent to the cube's front and to the
+/// wedge's slope, that runs out through the flat top beside the wedge.
+///
+/// With the faces' exterior turn `phi` (90 degrees less the slope) the section between them is
+/// `r² (tan(phi/2) - phi/2)`. The cylinder touches the front `t = r tan(phi/2)` below the edge, at its
+/// centre's height, so beside the wedge, up to z = 50, it takes `∫₀^t (r - √(r² - h²)) dh`. The part's
+/// faces are all kept and the cylinder is one more.
+#[test]
+fn a_round_along_its_edges_line_is_one_cylinder() {
+    all_fixes();
+    let r = 10.0_f64;
+    for (span, slope, want) in [
+        ([17.5, 32.5], 30.0_f64, 127_507.023_605_83),
+        ([15.0, 35.0], 45.0, 131_170.461_408_15),
+        // the wedge at one end of the cube: the round runs on to one side only
+        ([0.0, 20.0], 45.0, 131_170.461_408_15),
+    ] {
+        let wide = span[1] - span[0];
+        let phi = (90.0 - slope).to_radians();
+        let own = r * r * ((phi / 2.0).tan() - phi / 2.0);
+        let t = r * (phi / 2.0).tan();
+        let beside = r * t - 0.5 * (t * (r * r - t * t).sqrt() + r * r * (t / r).asin());
+        let part = 125_000.0 + 0.5 * 25.0 * 25.0 * slope.to_radians().tan() * wide;
+        let closed = part - own * wide - beside * (50.0 - wide);
+        assert!((closed - want).abs() < 1e-7, "{closed} != {want}");
+
+        let body = cube_with_wedge(span, slope);
+        assert!((volume(&body) - part).abs() < 1e-6);
+        let faces = body.counts().unwrap()[0];
+        let edge = edge_at(&body, [(span[0] + span[1]) / 2.0, 0.0, 50.0]);
+        let made = round_along_line(&body, &[edge], r).unwrap();
+        assert_eq!(made.dropped, [false]);
+        assert_eq!(made.made.len(), 1, "one face made: {:?}", made.made);
+        assert_eq!(body.solid_count().unwrap(), 1);
+        body.check_solid().unwrap();
+        assert!(body.check(CheckLevel::All).unwrap().is_valid());
+        assert!(
+            (volume(&body) - want).abs() < 1e-5,
+            "{} != {want}",
+            volume(&body)
+        );
+        assert_eq!(body.counts().unwrap()[0], faces + 1);
+        let radii = cylinder_radii(&body);
+        assert!(
+            matches!(radii.as_slice(), &[one] if (one - r).abs() < 1e-9),
+            "{radii:?}"
+        );
+        assert_no_crossed_planar_face_loops(&body);
+    }
+}
+
+/// The ticket's round where the wedge stands in the middle: eleven faces, and beside the wedge the
+/// cylinder (axis y = 10, z = 50 - 10 tan 30°) leaves the flat top at y = 10 - √(100 - 100/3).
+#[test]
+fn a_round_along_its_edges_line_leaves_the_flat_face_beside_it_in_a_crease() {
+    all_fixes();
+    let body = cube_with_wedge([17.5, 32.5], 30.0);
+    let edge = edge_at(&body, [25.0, 0.0, 50.0]);
+    round_along_line(&body, &[edge], 10.0).unwrap();
+    assert_eq!(body.counts().unwrap()[0], 11);
+    let y = 10.0 - (200.0_f64 / 3.0).sqrt();
+    let side = 50.0 - 10.0 / 3.0_f64.sqrt();
+    for x in [0.0, 50.0] {
+        assert!(vertex_lies_at(&body, [x, y, 50.0]), "the crease at x = {x}");
+        assert!(
+            vertex_lies_at(&body, [x, 0.0, side]),
+            "the contact at x = {x}"
+        );
+    }
+}
+
+/// What a round along its edge's line is not defined for is refused with the body as it was: an edge whose
+/// neighbour opens wider than it (the cylinder never reaches the wedge's slope from the flat top's
+/// edge), a post or a wall in the way, an inside edge, two edges, a radius the wedge's slope is too
+/// short for.
+#[test]
+fn a_round_along_its_edges_line_is_refused_where_it_is_not_defined() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    all_fixes();
+    let plain = || cube_with_wedge([17.5, 32.5], 30.0);
+    let with = |corner: [f64; 3], size: [f64; 3]| {
+        boolean(plain(), make_box(corner, size).unwrap(), BooleanOp::Union)
+            .unwrap()
+            .unwrap()
+    };
+    let foot = [25.0, 0.0, 50.0];
+    let beside = [8.0, 0.0, 50.0];
+    let inside = [17.5, 12.5, 50.0];
+    for (what, body, at, radius) in [
+        ("a wider neighbour", plain(), vec![beside], 10.0),
+        (
+            "a post",
+            with([5.0, 0.5, 50.0], [3.0, 1.0, 5.0]),
+            vec![foot],
+            10.0,
+        ),
+        (
+            "a wall",
+            with([50.0, 0.0, 0.0], [10.0, 50.0, 60.0]),
+            vec![foot],
+            10.0,
+        ),
+        ("an inside edge", plain(), vec![inside], 2.0),
+        ("two edges", plain(), vec![foot, beside], 10.0),
+        (
+            "no step",
+            make_box([0.0; 3], [50.0; 3]).unwrap(),
+            vec![foot],
+            10.0,
+        ),
+    ] {
+        let edges: Vec<usize> = at.iter().map(|&p| edge_at(&body, p)).collect();
+        let (before, counts) = (volume(&body), body.counts().unwrap());
+        let made = round_along_line(&body, &edges, radius);
+        assert!(
+            matches!(made, Err(Error::Unsupported(_))),
+            "{what}: {made:?}"
+        );
+        assert_eq!(body.counts().unwrap(), counts, "{what}");
+        assert!((volume(&body) - before).abs() < 1e-9, "{what}");
+    }
+    // its contact line would lie 60 tan 30° = 34.6 up a slope 28.9 long
+    let body = plain();
+    let edge = edge_at(&body, foot);
+    let made = round_along_line(&body, &[edge], 60.0);
+    assert!(matches!(made, Err(Error::NoRoom)), "{made:?}");
+    let made = round_along_line(&body, &[usize::MAX], 10.0);
+    assert!(matches!(made, Err(Error::Argument)), "{made:?}");
+    // a stop is no refusal
+    let token = solidcore_ops::cancel::CancelToken::new();
+    token.cancel();
+    let made = solidcore_ops::cancel::within(&token, || round_along_line(&body, &[edge], 10.0));
+    assert!(matches!(made, Err(Error::Cancelled)), "{made:?}");
+}
+
 /// The step's combined solid is held to the blend's validity contract as each End is: the
 /// caller's judge ([`BlendOptions::judge`]) is asked of it, after the Ends', and the body
 /// kept is that solid.

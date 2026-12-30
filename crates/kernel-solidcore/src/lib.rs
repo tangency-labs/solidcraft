@@ -321,6 +321,7 @@ pub use blend::chamfer_angle_builds;
 pub use blend::chamfer_max;
 pub use blend::chamfer_max_why;
 pub use blend::chamfer_sides_max_why;
+pub use blend::fillet_along_line;
 pub use blend::fillet_g2;
 pub use blend::fillet_g2_corners;
 pub use blend::fillet_g2_corners_removing;

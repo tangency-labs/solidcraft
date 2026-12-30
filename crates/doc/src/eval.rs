@@ -23003,6 +23003,43 @@ fn blend_body(
     Ok((Traced::step(nb.with_preserved_planar_sources(&mb.body)?, &[&from]), used, tapered))
 }
 
+/// The round of fillet `f`'s one picked edge along the edge's whole line
+/// ([`crate::FilletOverflow::AlongLine`]), `edges` that edge on `body` or on a copy of it. `None` where
+/// `f` asks for none (with Tangent Chain off it is exactly the picked edge's), or where the round
+/// isn't needed or doesn't build: the edge's own round is made then, as for any fillet.
+fn round_along_line(f: &Feature, body: &Body, edges: &[Vec3], r: f64) -> Result<Option<Body>> {
+    let FeatureKind::Fillet {
+        edges: picked,
+        overflow: crate::FilletOverflow::AlongLine,
+        tangent_chain: true,
+        style,
+        fit,
+        corner,
+        setbacks,
+        edge_radii,
+        ..
+    } = &f.kind
+    else {
+        return Ok(None);
+    };
+    let plain = style.is_constant() && fit.is_exact() && corner.is_rolling() && setbacks.is_empty() && edge_radii.is_empty();
+    match edges {
+        [edge] if plain && picked.len() == 1 => Ok(kernel::fillet_along_line(body, *edge, r)?),
+        _ => Ok(None),
+    }
+}
+
+/// Whether a new constant fillet `r` of the one edge picked at `pick` is made along the edge's whole
+/// line ([`crate::FilletOverflow::AlongLine`]), on the state before it: what the fillet then saves.
+///
+/// # Errors
+/// The kernel's: work that was stopped.
+pub fn rounds_along_line(st: &ModelState, body: &Option<crate::BodyName>, pick: Vec3, r: f64) -> Result<bool> {
+    let on = picked_bodies(st, body, &[pick]).and_then(|on| on.first().copied());
+    let Some(mb) = on.and_then(|i| st.bodies.get(i)) else { return Ok(false) };
+    Ok(kernel::fillet_along_line(&mb.body, pick, r)?.is_some())
+}
+
 /// The blended body of [`blend_body`], with the stage its last blend started from (the input,
 /// or the body after the edges before the last for a blend made one edge at a time), the radii a
 /// fitted fillet used and the edges it tapered. Every type, fit, corner and setback of `f` is
@@ -23027,11 +23064,32 @@ fn blend_raw(
         FeatureKind::Chamfer { overflow, .. } => Some(kernel::fillet_overflow_scope(overflow.kernel())),
         _ => None,
     };
+    // A copy of a round along its line does at that edge what the fillet itself does, also where
+    // the round isn't made along the line. Its own scope: `overflow_scope` reports a chamfer's cut.
+    let _along_scope = match &f.kind {
+        FeatureKind::Fillet { overflow: overflow @ crate::FilletOverflow::AlongLine, fit, style, .. } if fit.is_exact() && style.is_constant() => {
+            Some(kernel::fillet_overflow_scope(overflow.kernel()))
+        }
+        _ => None,
+    };
     #[cfg(test)]
     if mb.name.starts_with(KEEP_EDGES_FAIL_BODY) && matches!(&f.kind, FeatureKind::Chamfer { overflow: crate::FilletOverflow::KeepEdges, .. }) {
         return Err(DocError::Invalid("keeping the edge failed (forced by a test)".into()));
     }
     let input = mb.traced();
+    if let Some(b) = round_along_line(f, &mb.body, edges, r)? {
+        return Ok((b, input, None, Vec::new()));
+    }
+    // A copy of one edge whose round along the line isn't made there: with the edge's tangent chain,
+    // as the fillet itself is then.
+    let chained;
+    let edges = match (&f.kind, edges) {
+        (FeatureKind::Fillet { overflow: crate::FilletOverflow::AlongLine, tangent_chain: true, style, .. }, [_]) if style.is_constant() => {
+            chained = kernel::tangent_chain(&mb.body, edges)?;
+            chained.as_slice()
+        }
+        _ => edges,
+    };
     let (mut used, mut tapered) = (None, Vec::new());
     // The picks whose edges a larger round removed whole, whatever the section.
     let mut gone = Vec::new();
@@ -36761,9 +36819,11 @@ fn fillet_copies_together_min() -> usize {
 }
 
 /// Whether every copy of the blend `src` is `src` itself at other edges: [`moved_blend`] moves
-/// nothing (no radius law start, no corner setbacks).
+/// nothing (no radius law start, no corner setbacks), and one call may take several of them: a round
+/// along its edge's whole line ([`round_along_line`]) is made one edge at a time.
 fn copy_blend_is_the_source(src: &Feature) -> bool {
     match &src.kind {
+        FeatureKind::Fillet { overflow: crate::FilletOverflow::AlongLine, .. } => false,
         FeatureKind::Fillet { style, setbacks, .. } => {
             setbacks.is_empty() && !matches!(style, crate::FilletStyle::Variable { .. } | crate::FilletStyle::Spline { .. })
         }
@@ -42775,7 +42835,7 @@ fn eval_feature(
     };
     // A fillet keeping the edges past its faces that fails where rolling past them builds rolls
     // past, saying so: keeping the edge never refuses a fillet that built before (#30466).
-    let keeping_edges = matches!(&f.kind, FeatureKind::Fillet { overflow: crate::FilletOverflow::KeepEdges, fit, style, .. } if fit.is_exact() && style.is_constant())
+    let keeping_edges = matches!(&f.kind, FeatureKind::Fillet { overflow: crate::FilletOverflow::KeepEdges | crate::FilletOverflow::AlongLine, fit, style, .. } if fit.is_exact() && style.is_constant())
         || matches!(&f.kind, FeatureKind::Chamfer { overflow: crate::FilletOverflow::KeepEdges, .. });
     let pieces_before = matches!(&f.kind, FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. }).then(|| pieces_of_bodies(st));
     // The snapshot is shallow: every body's geometry, mesh and caches are shared (`Arc`), so it
@@ -45373,7 +45433,10 @@ fn eval_feature_kind(
                     .iter()
                     .all(|closed| *closed);
                 let beyond = if chain { Ok(Vec::new()) } else { chain_beyond_picks(&mb.body, picked_edges) };
-                let edges = if chain { kernel::tangent_chain(&mb.body, picked_edges)? } else { picked_edges.to_vec() };
+                // One edge's round along its whole line takes the edges on the line with it: no
+                // chain of them is blended.
+                let along = round_along_line(f, &mb.body, picked_edges, r)?;
+                let edges = if chain && along.is_none() { kernel::tangent_chain(&mb.body, picked_edges)? } else { picked_edges.to_vec() };
                 let mut note = None;
                 let propagated = edges.len() > picked;
                 // This body's edges' own radii, found by their resolved points.
@@ -45384,7 +45447,11 @@ fn eval_feature_kind(
                 // Each corner setback stays on its corner as the edge picks do.
                 let on_body: Vec<(usize, Vec3)> = found_picks.iter().filter(|(t, ..)| *t == ti).map(|&(_, i, q)| (i, q)).collect();
                 let at_corners = with_setbacks_at(f, &setback_corners(&mb.body, f, &on_body));
-                let (nb, used, tapered) = blend_body(vals, &at_corners, mb, &edges, r, each.as_deref(), own.as_mut(), &mut note).map_err(|e| {
+                let made = match along {
+                    Some(b) => Ok((Traced::step(b.with_preserved_planar_sources(&mb.body)?, &[&mb.traced()]), None, Vec::new())),
+                    None => blend_body(vals, &at_corners, mb, &edges, r, each.as_deref(), own.as_mut(), &mut note),
+                };
+                let (nb, used, tapered) = made.map_err(|e| {
                     let e = with_failing_edge_hint(e, vals, f, &mb.body, picked_edges, chain, r, each.is_some(), started.elapsed());
                     let here: Vec<(Vec3, Vec3)> = resolved_picks.iter().filter(|(t, ..)| *t == ti).map(|&(_, p, q)| (p, q)).collect();
                     let e = with_moved_picks_hint(e, &here);

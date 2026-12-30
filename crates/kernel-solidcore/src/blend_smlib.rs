@@ -30,6 +30,12 @@ pub(crate) fn fillet(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn)
     imp::blend(body, "fillet", Kind::Round(turn), edges, &vec![radius; edges.len()])
 }
 
+/// The round of the one edge nearest `edge` along the edge's whole line
+/// ([`crate::fillet_along_line`]), for a caller that holds [`solidcraft_smlib::Overflow::AlongLine`].
+pub(crate) fn fillet_along_line(body: &Body, edge: Vec3, radius: f64) -> Result<Body> {
+    imp::along_line(body, edge, radius)
+}
+
 /// [`fillet`], with the picks whose edges a larger, overflowing round removed whole.
 pub(crate) fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
     let (b, dropped) = imp::blend_dropping(body, "fillet", Kind::Round(turn), edges, &vec![radius; edges.len()], false)?;
@@ -511,6 +517,24 @@ mod imp {
             (_, out) => out,
         };
         out.map_err(|e| crate::blend::noting_causes(e, body, &picked.edges, &picked.hidden, sizes))
+    }
+
+    /// The one blend [`super::fillet_along_line`] asks for. The body keeps no
+    /// [`crate::blend_corner::Rounds`]: a later round at a corner of it would blend the picked edge
+    /// again with it, as an ordinary round.
+    pub(super) fn along_line(body: &Body, edge: Vec3, radius: f64) -> Result<Body> {
+        const WHAT: &str = "fillet";
+        body.require_brep(WHAT)?;
+        sizes_ok(WHAT, &[radius])?;
+        let picked = resolve(body, &[edge])?;
+        let tol = pick_tolerance(body);
+        run(body, WHAT, &picked.edges, |b, edge_ids| {
+            match edge_ids {
+                Some(edge_ids) => b.blend_dropping_edges(Blend::Round, Turn::Mitre, edge_ids, &[radius]),
+                None => b.blend_dropping(Blend::Round, Turn::Mitre, &picked.points, &[radius], tol),
+            }
+            .map(|(made, _)| made)
+        })
     }
 
     /// What `own` builds after a later round failed with `e` on a copy whose carried rounds are

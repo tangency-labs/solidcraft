@@ -1630,6 +1630,25 @@ pub(super) fn in_design_units(s: &Session, kind: &mut FeatureKind) {
     }
 }
 
+/// A new fillet of one edge, `kind` in the active frame, saves
+/// [`solidcraft_doc::FilletOverflow::AlongLine`] only where it is made so, so that every other fillet is
+/// saved, and rebuilt, as before.
+fn settle_along_line(s: &Session, kind: &mut FeatureKind) -> Result<()> {
+    use solidcraft_doc::FilletOverflow;
+    if let FeatureKind::Fillet { edges, body, radius, overflow, .. } = kind
+        && *overflow == FilletOverflow::AlongLine
+    {
+        let along = match (edges.as_slice(), built_length(s, radius)) {
+            ([pick], Ok(r)) => solidcraft_doc::rounds_along_line(&s.model.state(), body, pick.0, r)?,
+            _ => false,
+        };
+        if !along {
+            *overflow = FilletOverflow::NEW;
+        }
+    }
+    Ok(())
+}
+
 /// A constructor whose persistent attachment is already authored in the active frame.
 pub(super) fn add_feature_local(s: &mut Session, p: &Value, kind: FeatureKind) -> Result<Value> {
     add_feature_in(s, p, kind, false)
@@ -1721,6 +1740,9 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     }
     super::component::pin_picked_placements(s, &mut kind);
     in_design_units(s, &mut kind);
+    if str_(p, "overflow").is_none() {
+        settle_along_line(s, &mut kind)?;
+    }
     // Profiles picked by index are kept by the curves around them: a recompute can renumber a
     // sketch's profiles (a face sketch's projected outline rebuilt), never the curves.
     check_drawn_material(&kind, "profiles")?;
@@ -5282,8 +5304,23 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         Some(o) => return Err(bad(cmd, format!("unknown turn `{o}` (auto, mitre or swept)"))),
     };
     // What a round bigger than a face beside its edge does at that face's far edge: a new
-    // fillet keeps it (#30466); `roll_past` rolls past it and swallows it, as before.
-    let overflow = overflow_param(p, cmd)?.unwrap_or(solidcraft_doc::FilletOverflow::NEW);
+    // fillet keeps it (#30466); `roll_past` rolls past it and swallows it, as before. A plain
+    // constant fillet of one picked edge is made along the edge's whole line where the edges' own
+    // rounds would leave steps on it (`settle_along_line`); asked by its word, as an edit of such a
+    // fillet does, it stays so whatever its radius. With Tangent Chain off it saves the word too, for
+    // when the chain is on again, and is exactly the picked edge's round until then.
+    let one_edge = matches!(picks.points.as_slice(), [_])
+        && !between
+        && style.is_constant()
+        && fit.is_exact()
+        && corner.is_rolling()
+        && setbacks.is_empty()
+        && edge_radii.is_empty();
+    let overflow = match overflow_param(p, cmd)? {
+        None | Some(solidcraft_doc::FilletOverflow::AlongLine) if one_edge => solidcraft_doc::FilletOverflow::AlongLine,
+        None | Some(solidcraft_doc::FilletOverflow::AlongLine) => solidcraft_doc::FilletOverflow::NEW,
+        Some(asked) => asked,
+    };
     let tangent_chain = bool_(p, "tangent_chain").unwrap_or(!full_round && !between);
     if !edge_radii.is_empty()
         && (!style.is_constant() || !fit.is_exact() || !corner.is_rolling() || !setbacks.is_empty() || !turn.takes_edge_radii() || tangent_chain)
@@ -5338,6 +5375,8 @@ fn overflow_param(p: &Value, cmd: &str) -> Result<Option<solidcraft_doc::FilletO
         None => Ok(None),
         Some("keep_edges") => Ok(Some(solidcraft_doc::FilletOverflow::KeepEdges)),
         Some("roll_past") => Ok(Some(solidcraft_doc::FilletOverflow::RollPast)),
+        Some("along_line") if cmd == "solid.fillet" => Ok(Some(solidcraft_doc::FilletOverflow::AlongLine)),
+        Some(o) if cmd == "solid.fillet" => Err(bad(cmd, format!("unknown overflow `{o}` (keep_edges, roll_past or along_line)"))),
         Some(o) => Err(bad(cmd, format!("unknown overflow `{o}` (keep_edges or roll_past)"))),
     }
 }
@@ -12439,7 +12478,221 @@ mod corner_tests {
         assert_eq!(legacy_body.record(), past_body.record());
         assert!(reopened.doc.to_json().contains("\"overflow\": \"roll_past\""), "saved again, it states its choice");
         let e = filleted(None).execute("solid.fillet", &json!({"edges": [[0, 15, 10]], "radius": 2, "overflow": "keep"})).unwrap_err().to_string();
-        assert!(e.contains("unknown overflow `keep` (keep_edges or roll_past)"), "{e}");
+        assert!(e.contains("unknown overflow `keep` (keep_edges, roll_past or along_line)"), "{e}");
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// A 50 mm cube with a 15 mm wide wedge on top, rising at 30 degrees
+    /// from the top's front edge back to y = 25. The wedge's foot carries on in the cube's own top
+    /// front edges, whose faces meet at another angle.
+    fn stepped_line_part() -> Session {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", &json!({"length": 50, "width": 50, "height": 50, "body_name": "Block"}));
+        run(&mut s, "sketch.create", &json!({"plane": "YZ", "name": "Side"}));
+        run(&mut s, "sketch.line", &json!({"points": [[0, 50], [25, 50], [25, "50 mm + 25 mm * tan(30 deg)"]], "closed": true}));
+        run(&mut s, "sketch.finish", &json!({}));
+        run(&mut s, "solid.extrude", &json!({"distance": 15, "start_offset": 17.5, "operation": "join"}));
+        s
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// The volume left of [`stepped_line_part`] by the round `r` of its line as one cylinder, and by
+    /// each edge's own round. Between faces that turn by `phi` a round takes `r² (tan(phi/2) - phi/2)`:
+    /// phi is 60 degrees at the wedge, 90 beside it. The cylinder touches the front t = r tan 30° down,
+    /// at its centre's height, so beside the wedge it takes `r t - (t √(r² - t²) + r² asin(t/r)) / 2`.
+    fn stepped_line_volumes(r: f64) -> (f64, f64) {
+        let turn = |phi: f64| r * r * ((phi / 2.0).det_tan() - phi / 2.0);
+        let part = 125_000.0 + 0.5 * 25.0 * 25.0 / 3.0_f64.sqrt() * 15.0 - 15.0 * turn(std::f64::consts::FRAC_PI_3);
+        let t = r / 3.0_f64.sqrt();
+        let beside = r * t - (t * (r * r - t * t).sqrt() + r * r * (t / r).det_asin()) / 2.0;
+        (part - 35.0 * beside, part - 35.0 * turn(std::f64::consts::FRAC_PI_2))
+    }
+
+    #[cfg(feature = "solidcore")]
+    fn block_measure(s: &Session) -> solidcraft_kernel::BodyMeasure {
+        let body = s.world_state().unwrap().body("Block").unwrap().body.clone();
+        assert!(body.validity().is_empty(), "{:?}", body.validity());
+        solidcraft_kernel::measure(&body).unwrap()
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// One edge picked on a stepped line is rounded as one cylinder along the whole line and saves it
+    /// (`along_line`), so that it rebuilds and follows its radius so; all three edges picked are each
+    /// rounded to their own faces, as one picked with `overflow: keep_edges` is. With Tangent Chain
+    /// off only the picked edge is rounded, as before.
+    #[test]
+    fn one_edge_of_a_stepped_line_is_rounded_along_the_line() {
+        let near = |v: f64, want: f64| (v - want).abs() < 1e-9 * want;
+        let (along, each) = stepped_line_volumes(10.0);
+        assert!((along - 127_507.023_605_83).abs() < 1e-7 && (each - 126_874.595_718_33).abs() < 1e-7, "{along} {each}");
+        let mut s = stepped_line_part();
+        run(&mut s, "solid.fillet", &json!({"edges": [[25, 0, 50]], "radius": 10, "name": "Round"}));
+        let made = block_measure(&s);
+        assert!(near(made.volume, along), "{} vs {along}", made.volume);
+        assert_eq!(made.faces, 11);
+        assert!(s.model.results.iter().all(|r| r.warning.is_none()), "{:?}", s.model.results);
+        let saved = s.doc.to_json();
+        assert!(saved.contains("\"overflow\": \"along_line\""), "{saved}");
+        let reopened = block_measure(&Session::new(solidcraft_doc::Document::from_json(&saved).unwrap()));
+        assert_eq!((reopened.volume.to_bits(), reopened.faces), (made.volume.to_bits(), made.faces));
+        run(&mut s, "timeline.edit", &json!({"feature": "Round", "set": {"radius": "8"}}));
+        let (smaller, _) = stepped_line_volumes(8.0);
+        assert!(near(block_measure(&s).volume, smaller), "{} vs {smaller}", block_measure(&s).volume);
+        // Tangent Chain off: 15 mm of the wedge's own round, the edges beside it left as they are.
+        let mut s = stepped_line_part();
+        run(&mut s, "solid.fillet", &json!({"edges": [[25, 0, 50]], "radius": 10, "tangent_chain": false, "name": "Round"}));
+        let alone = 125_000.0 + 0.5 * 25.0 * 25.0 / 3.0_f64.sqrt() * 15.0 - 1500.0 * (1.0 / 3.0_f64.sqrt() - std::f64::consts::FRAC_PI_6);
+        assert!(near(block_measure(&s).volume, alone), "{} vs {alone}", block_measure(&s).volume);
+        // On again, as an edit sends it: the round along the line.
+        assert!(s.doc.to_json().contains("\"overflow\": \"along_line\""));
+        let on = json!({"edges": [[25, 0, 50]], "radius": 10, "tangent_chain": true, "overflow": "along_line"});
+        run(&mut s, "timeline.redefine", &json!({"feature": "Round", "command": "solid.fillet", "params": on}));
+        assert!(near(block_measure(&s).volume, along), "{} vs {along}", block_measure(&s).volume);
+        for params in [
+            json!({"edges": [[25, 0, 50], [8, 0, 50], [42, 0, 50]], "radius": 10}),
+            json!({"edges": [[25, 0, 50]], "radius": 10, "overflow": "keep_edges"}),
+        ] {
+            let mut s = stepped_line_part();
+            run(&mut s, "solid.fillet", &params);
+            let made = block_measure(&s);
+            assert!(near(made.volume, each), "{params}: {} vs {each}", made.volume);
+            assert_eq!(made.faces, 13, "{params}");
+            let saved = s.doc.to_json();
+            assert!(saved.contains("\"overflow\": \"keep_edges\""), "{saved}");
+            // A design saved so, as every one was before, keeps its shape.
+            let reopened = block_measure(&Session::new(solidcraft_doc::Document::from_json(&saved).unwrap()));
+            assert_eq!((reopened.volume.to_bits(), reopened.faces), (made.volume.to_bits(), made.faces), "{params}");
+        }
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// Four copies of a pillar on a plate, each with a wedge narrower than it on its top and the wedge's
+    /// foot rounded along the pillar's whole front: every copy has the one cylinder of the first, though
+    /// a pattern blends the later copies of a plain fillet in one call. The sections taken are those of
+    /// [`stepped_line_volumes`], over the wedge's 10 mm and the 20 mm beside it.
+    #[test]
+    fn copies_of_a_round_along_a_stepped_line_are_all_made_so() {
+        let part = |copies: usize| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", &json!({"length": 210, "width": 50, "height": 10, "body_name": "Block"}));
+            let pillar =
+                json!({"corner": [5, 5, 10], "length": 30, "width": 40, "height": 40, "operation": "join", "targets": ["Block"], "name": "Pillar"});
+            run(&mut s, "solid.box", &pillar);
+            run(&mut s, "sketch.create", &json!({"plane": "YZ", "name": "Side"}));
+            run(&mut s, "sketch.line", &json!({"points": [[5, 50], [25, 50], [25, "50 mm + 20 mm * tan(30 deg)"]], "closed": true}));
+            run(&mut s, "sketch.finish", &json!({}));
+            let wedge = json!({"sketch": "Side", "distance": 10, "start_offset": 15, "operation": "join", "targets": ["Block"], "name": "Wedge"});
+            run(&mut s, "solid.extrude", &wedge);
+            run(&mut s, "solid.fillet", &json!({"edges": [[20, 5, 50]], "radius": 5, "name": "Round"}));
+            if copies > 1 {
+                let pattern = json!({"features": ["Pillar", "Wedge", "Round"], "dir1": [1, 0, 0], "count1": copies, "spacing1": 50});
+                run(&mut s, "solid.pattern.rectangular", &pattern);
+            }
+            block_measure(&s)
+        };
+        let r: f64 = 5.0;
+        let t = r / 3.0_f64.sqrt();
+        let own = r * r * (1.0 / 3.0_f64.sqrt() - std::f64::consts::FRAC_PI_6);
+        let beside = r * t - (t * (r * r - t * t).sqrt() + r * r * (t / r).det_asin()) / 2.0;
+        let pillar = 48_000.0 + 0.5 * 20.0 * 20.0 / 3.0_f64.sqrt() * 10.0 - 10.0 * own - 20.0 * beside;
+        let one = part(1);
+        for copies in [1, 3, 4, 2] {
+            let made = part(copies);
+            let n = copies as f64;
+            let want = 105_000.0 + n * pillar;
+            assert!((made.volume - want).abs() < 1e-9 * want, "{copies} copies: {} vs {want}", made.volume);
+            // the plate's six faces, and each pillar's as the first's
+            assert_eq!(made.faces, 6 + copies * (one.faces - 6), "{copies} copies");
+        }
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// A pillar 6 mm deep whose top front edge is rounded r 8, saved as `along_line` though the round
+    /// isn't made along the line there: the copies keep the top's far edge as the first one does. With
+    /// `roll_past` the round goes on past that edge, another shape.
+    #[test]
+    fn copies_of_a_round_saved_along_a_line_keep_the_far_edge() {
+        let part = |copies: usize, overflow: &str| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", &json!({"length": 210, "width": 50, "height": 10, "body_name": "Block"}));
+            let pillar =
+                json!({"corner": [5, 5, 10], "length": 30, "width": 6, "height": 40, "operation": "join", "targets": ["Block"], "name": "Pillar"});
+            run(&mut s, "solid.box", &pillar);
+            run(&mut s, "solid.fillet", &json!({"edges": [[20, 5, 50]], "radius": 8, "overflow": "keep_edges", "name": "Round"}));
+            if copies > 1 {
+                let pattern = json!({"features": ["Pillar", "Round"], "dir1": [1, 0, 0], "count1": copies, "spacing1": 50});
+                run(&mut s, "solid.pattern.rectangular", &pattern);
+            }
+            let saved = s.doc.to_json();
+            assert!(saved.contains("\"overflow\": \"keep_edges\""), "{saved}");
+            let saved = saved.replace("\"overflow\": \"keep_edges\"", &format!("\"overflow\": \"{overflow}\""));
+            block_measure(&Session::new(solidcraft_doc::Document::from_json(&saved).unwrap()))
+        };
+        let plate = 105_000.0;
+        let one = part(1, "along_line").volume - plate;
+        let past = part(1, "roll_past").volume - plate;
+        assert!((one - past).abs() > 1.0, "keeping the edge and rolling past it are two shapes: {one} vs {past}");
+        for copies in [2, 4] {
+            let made = part(copies, "along_line").volume;
+            let want = plate + copies as f64 * one;
+            assert!((made - want).abs() < 1e-9 * want, "{copies} copies: {made} vs {want}");
+        }
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// In an inch design the bare `1` of `delta + 1` is 1 in when the fillet is built, so the round
+    /// along the line is looked for at that radius too, 10 mm, and not at `delta` plus 1 mm.
+    #[test]
+    fn a_formula_radius_is_rounded_along_the_line_in_the_design_s_units() {
+        let mut s = stepped_line_part();
+        run(&mut s, "document.units", &json!({"units": "in"}));
+        run(&mut s, "parameters.add", &json!({"name": "delta", "expression": "-15.4 mm", "unit": "mm"}));
+        run(&mut s, "solid.fillet", &json!({"edges": [[25, 0, 50]], "radius": "delta + 1", "name": "Round"}));
+        assert!(s.doc.to_json().contains("\"overflow\": \"along_line\""), "{}", s.doc.to_json());
+        let (along, _) = stepped_line_volumes(10.0);
+        let made = block_measure(&s).volume;
+        assert!((made - along).abs() < 1e-9 * along, "{made} vs {along}");
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// Where one edge's round along its line isn't needed (a box's edge) or isn't defined (the flat
+    /// edge beside the wedge, whose cylinder never reaches the wedge's slope), the fillet is the one of
+    /// `overflow: keep_edges` asked, the same body bit for bit, and saves that. The word asked for on
+    /// such an edge is no error either; a chamfer has no such word.
+    #[test]
+    fn one_edge_without_a_round_along_its_line_is_rounded_as_before() {
+        let boxed = || {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", &json!({"length": 40, "width": 30, "height": 10, "body_name": "Block"}));
+            s
+        };
+        let parts: [(fn() -> Session, _, f64); 2] = [(boxed, json!([[20, 0, 10]]), 3.0), (stepped_line_part, json!([[8, 0, 50]]), 10.0)];
+        for (part, edge, r) in parts {
+            let filleted = |overflow: Option<&str>| {
+                let mut s = part();
+                let mut p = json!({"edges": edge, "radius": r});
+                if let Some(o) = overflow {
+                    p["overflow"] = json!(o);
+                }
+                run(&mut s, "solid.fillet", &p);
+                s
+            };
+            let body = |s: &Session| s.world_state().unwrap().body("Block").unwrap().body.clone();
+            let (new, before) = (filleted(None), filleted(Some("keep_edges")));
+            assert_eq!(body(&new).record(), body(&before).record(), "{edge}");
+            assert!(new.doc.to_json().contains("\"overflow\": \"keep_edges\""), "{edge}");
+            assert_eq!(body(&filleted(Some("along_line"))).record(), body(&before).record(), "{edge}");
+        }
+        let beside = {
+            let mut s = stepped_line_part();
+            run(&mut s, "solid.fillet", &json!({"edges": [[8, 0, 50]], "radius": 10}));
+            block_measure(&s)
+        };
+        let (_, each) = stepped_line_volumes(10.0);
+        assert!((beside.volume - each).abs() < 1e-9 * each, "{} vs {each}", beside.volume);
+        assert_eq!(beside.faces, 13);
+        let e = boxed().execute("solid.chamfer", &json!({"edges": [[20, 0, 10]], "distance": 1, "overflow": "along_line"})).unwrap_err().to_string();
+        assert!(e.contains("overflow"), "{e}");
     }
 
     /// A design saved before `overflow` (no field) whose fillet is moved by an Offset Face: the

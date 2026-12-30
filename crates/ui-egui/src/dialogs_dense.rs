@@ -1638,7 +1638,17 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             );
             render(host, [Field::section("fillet_options", "Options", true, options)]);
             if keep_edges != kept_edges {
-                d.extra.insert("overflow".into(), json!(if keep_edges { "keep_edges" } else { "roll_past" }));
+                // On again, an edited fillet has its own choice back; a new one, and one saved
+                // with this off, which kept no other choice, the command's for a new fillet.
+                let own = d.editing.and_then(|(id, _)| app.session.doc.feature(id)).and_then(|f| match &f.kind {
+                    solidcraft_engine::doc::FeatureKind::Fillet { overflow, .. } => Some(overflow.word()),
+                    _ => None,
+                });
+                match (keep_edges, own) {
+                    (false, _) => d.extra.insert("overflow".into(), json!("roll_past")),
+                    (true, None | Some("roll_past")) => d.extra.remove("overflow"),
+                    (true, Some(word)) => d.extra.insert("overflow".into(), json!(word)),
+                };
             }
             if !*chamfer && matches!(rtype, 2 | 4) {
                 enter |= variable_fillet_rows(host, &app.session, &mut d.extra, rtype, radius, &mut d.mode_drafts.fillet_stations);
@@ -5083,6 +5093,61 @@ mod tests {
             h.frames(2);
             h.app.run("timeline.delete", json!({"features": [saved]})).unwrap();
         }
+    }
+
+    /// One edge picked on a line that goes on over edges with faces at other angles (a
+    /// wedge on a cube): the dialog has the options it always had, none for the round along the line,
+    /// and its preview and OK ask the command for the same fillet, which decides. Editing the fillet
+    /// made sends its choice back with Keep Edges on, also after Keep Edges was turned off and on.
+    #[test]
+    fn a_fillet_along_a_stepped_line_has_no_control_of_its_own() {
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width":1400,"height":1000}));
+        for (cmd, p) in [
+            ("solid.box", json!({"length": 50, "width": 50, "height": 50, "body_name": "Block"})),
+            ("sketch.create", json!({"plane": "YZ", "name": "Side"})),
+            ("sketch.line", json!({"points": [[0, 50], [25, 50], [25, 64.433_756_729_740_65]], "closed": true})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"distance": 15, "start_offset": 17.5, "operation": "join"})),
+        ] {
+            h.app.run(cmd, p).unwrap();
+        }
+        let foot = edge_sel(&h.app.session, Vec3::new(25.0, 0.0, 50.0)).unwrap();
+        h.app.session.selection = vec![foot];
+        h.step(&json!({"start":"solid.fillet"})).unwrap();
+        h.frames(4);
+        let ok = parameters(&h);
+        assert_eq!(ok["edges"].as_array().map(Vec::len), Some(1), "{ok}");
+        assert!(ok.get("overflow").is_none(), "{ok}");
+        let preview = preview_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        let (cmd, preview) = preview.first().unwrap();
+        assert_eq!(cmd, "solid.fillet");
+        for key in ["edges", "radius", "overflow", "tangent_chain"] {
+            assert_eq!(preview.get(key), ok.get(key), "{key}: {preview} against {ok}");
+        }
+        h.app.run("solid.fillet", ok).unwrap();
+        let saved = h.app.session.doc.features.last().unwrap().id;
+        h.step(&json!({"widget":"Cancel"})).unwrap();
+        h.frames(2);
+        h.app.edit_feature(saved);
+        h.frames(4);
+        assert_eq!(redefined(&h)["overflow"], json!("along_line"));
+        for want in ["roll_past", "along_line"] {
+            h.step(&json!({"click":{"handle":"dialog:Keep Edges"}})).unwrap();
+            h.frames(2);
+            assert_eq!(redefined(&h)["overflow"], json!(want));
+        }
+        // Saved with Keep Edges off and turned on later, the command decides as for a new fillet.
+        h.step(&json!({"widget":"Cancel"})).unwrap();
+        h.frames(2);
+        let params = json!({"edges": [[25, 0, 50]], "radius": 1, "overflow": "roll_past"});
+        h.app.run("timeline.redefine", json!({"feature": saved, "command": "solid.fillet", "params": params})).unwrap();
+        h.app.edit_feature(saved);
+        h.frames(4);
+        assert_eq!(redefined(&h)["overflow"], json!("roll_past"));
+        h.step(&json!({"click":{"handle":"dialog:Keep Edges"}})).unwrap();
+        h.frames(2);
+        assert!(redefined(&h).get("overflow").is_none(), "{}", redefined(&h));
     }
 
     /// Editing a chamfer sends its own `overflow` back, so an edit never changes whether it keeps
