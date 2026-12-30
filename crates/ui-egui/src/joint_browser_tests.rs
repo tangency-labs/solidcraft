@@ -21,7 +21,7 @@ fn joint_shapes(h: &Harness) -> Vec<egui::Shape> {
     let proj = crate::viewport::Proj { cam, vp: cam.view_proj(4.0 / 3.0, 100.0), rect, bounds: None };
     let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
         let painter = ui.painter().clone();
-        crate::dialogs_assembly::joint_glyphs(&h.app, &painter, &proj);
+        crate::dialogs_assembly::joint_glyphs(&h.app, &painter, &proj, &crate::dialogs_assembly::world_frames(&h.app.session));
     });
     out.textures_delta.clear();
     out.shapes.into_iter().map(|clipped| clipped.shape).collect()
@@ -770,6 +770,94 @@ fn a_subassembly_lists_its_own_joints_apart_from_the_designs() {
     assert_eq!((order[slide - 1].as_str(), order[slide + 1].as_str()), ("Joints", "Origin"), "{order:?}");
 }
 
+/// #38107: a subassembly's Joints row has an eye, as the design's has: it hides the joints the
+/// subassembly owns and no other, keeps each joint's own eye, and is one undo step. The design's
+/// Joints folder still hides them all, and says so at the subassembly's eye.
+#[test]
+fn a_subassemblys_joints_row_has_an_eye_for_its_own_joints() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    let mut run = |id: &str, p: serde_json::Value| h.app.run(id, p).unwrap();
+    let part = |run: &mut dyn FnMut(&str, serde_json::Value) -> serde_json::Value, inside: serde_json::Value, name: &str, x: i32| {
+        run("component.activate", json!({"component": inside}));
+        run("component.create", json!({"name": name}));
+        run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [x, 0, 0]}));
+        run("component.activate", json!({"component": "root"}));
+    };
+    let s = run("component.create", json!({"name": "S"}));
+    let (component, placed) = (s["component"].as_u64().unwrap(), s["occurrence"].as_u64().unwrap());
+    for (name, x) in [("P", 0), ("Q", 30), ("R", 60)] {
+        part(&mut run, json!(component), name, x);
+    }
+    part(&mut run, json!("root"), "Base", 90);
+    for (name, a, at, b, to) in [
+        ("Slide", "P:1", [10, 10, 10], "Q:1", [40, 10, 0]),
+        ("Pin", "P:1", [10, 0, 5], "R:1", [70, 0, 5]),
+        ("Bolt", "Base:1", [100, 20, 5], "P:1", [10, 20, 5]),
+    ] {
+        run("joint.create", json!({"type": "rigid", "name": name, "a": {"occurrence": a, "face": at}, "b": {"occurrence": b, "face": to}}));
+    }
+    let [slide, pin, bolt] = ["Slide", "Pin", "Bolt"].map(|n| id(&h, n));
+    let folder = format!("o:{placed}/joints");
+    // The same row, reached as a user does: S open, its Joints row the lower of the two.
+    crate::browser::reveal_joint(&mut h.app, slide);
+    h.frames(3);
+    let eye = |h: &Harness| {
+        let rows: Vec<_> = crate::browser::drawn_rows().into_iter().filter(|r| r.0 == "Joints").map(|r| r.1.center().y).collect();
+        assert_eq!(rows.len(), 2, "the design's Joints row and S's");
+        let at = crate::scenario::handle_at("eye:Joints").expect("the lower row has an eye");
+        assert_eq!(at.y, rows[1], "the eye is S's");
+        assert_eq!(h.app.session.doc.assembly.joints.len(), 3);
+        at
+    };
+    let shown = |h: &Harness| drawn(h).into_iter().map(|(j, _)| j).collect::<Vec<_>>();
+    assert_eq!(shown(&h), [slide, pin, bolt]);
+
+    click(&mut h, "eye:Pin");
+    let steps = h.app.session.undo.len();
+    let at = eye(&h);
+    h.step(&json!({"click": [at.x, at.y]})).unwrap();
+    h.frames(3);
+    assert!(h.app.session.folder_hidden(&folder));
+    assert_eq!(shown(&h), [bolt], "S's joints are hidden, the design's stays");
+    assert!([slide, pin, bolt].iter().all(|j| h.app.session.joint_drawn(*j) == (*j == bolt)), "the engine says the same");
+    assert!(h.app.session.joint_visible(slide) && !h.app.session.joint_visible(pin), "each joint keeps its own eye");
+    assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step");
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.frames(3);
+    assert_eq!(shown(&h), [slide, bolt]);
+    h.app.run("edit.redo", json!({})).unwrap();
+    h.frames(3);
+    assert_eq!(shown(&h), [bolt]);
+    let at = eye(&h);
+    h.step(&json!({"click": [at.x, at.y]})).unwrap();
+    h.frames(3);
+    assert_eq!(shown(&h), [slide, bolt], "shown again, with Pin still off");
+
+    // A named origin on S goes with S's folder, and its row, in the design's folder, says so.
+    h.app.run("component.activate", json!({"component": component})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 40, 0]})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("joint.origin", json!({"occurrence": "S:1", "face": [10, 50, 10], "name": "Tip"})).unwrap();
+    assert_eq!(h.app.session.doc.assembly.origins[0].origin.occurrence, placed, "on S itself");
+    h.frames(3);
+    let tip = |h: &Harness| (crate::dialogs_assembly::origin_drawn(&h.app.session, "Tip"), h.app.session.joint_origin_folders_shown("Tip"));
+    assert_eq!(tip(&h), (true, true));
+    h.app.run("browser.visibility", json!({"tree_folders": [folder], "visible": false})).unwrap();
+    assert_eq!(tip(&h), (false, false));
+    assert!(h.app.session.joint_origin_visible("Tip"), "its own eye stays on");
+    h.app.run("browser.visibility", json!({"tree_folders": [folder], "visible": true})).unwrap();
+
+    // The design's folder hides S's joints too, whatever S's eye says, and showing every joint
+    // brings S's folder back.
+    h.app.run("browser.visibility", json!({"tree_folders": ["c0/joints"], "visible": false})).unwrap();
+    assert!(shown(&h).is_empty() && !h.app.session.folder_hidden(&folder));
+    h.app.run("browser.visibility", json!({"tree_folders": [folder], "visible": false})).unwrap();
+    h.app.run("browser.visibility", json!({"folder": "joints", "visible": true})).unwrap();
+    assert_eq!(shown(&h), [slide, pin, bolt]);
+}
+
 /// An assembly in an assembly: each placement lists only the joints of the assembly it is placed
 /// in, one level up. XY, between X and Y inside A2 (inside A1), is A2's: X and Y list it. Bolt,
 /// from the design's C to X, is the design's: it attaches A1, and neither A2 nor X lists it.
@@ -853,6 +941,29 @@ fn a_nested_subassembly_lists_joints_one_level_deep() {
     h.app.run("component.activate", json!({"component": "root"})).unwrap();
     h.frames(3);
     assert_eq!((rows("Hinge"), rows("XY")), (1, 0), "back in the design");
+
+    // In a group of components that is closed, the rows down to A2 show only with the group open: by
+    // editing A2 in place, and by a link to its joint.
+    let group = h.app.run("browser.group", json!({"folder": "components", "name": "Units", "items": [a1.to_string()]})).unwrap();
+    let group = format!("c0/g{}", group["group"].as_u64().unwrap());
+    let xy = id(&h, "XY");
+    for by_link in [false, true] {
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.frames(3);
+        for key in keys.iter().chain([&group]) {
+            h.app.tree.expanded.remove(key);
+            h.app.tree.collapsed.insert(key.clone());
+        }
+        h.frames(3);
+        assert_eq!((rows("Units"), rows("A1:1"), rows("XY")), (1, 0, 0), "the group is closed");
+        if by_link {
+            crate::browser::reveal_joint(&mut h.app, xy);
+        } else {
+            h.app.run("component.activate", json!({"component": "A2", "occurrence": a2, "path": [a1, a2]})).unwrap();
+        }
+        h.frames(3);
+        assert_eq!((rows("A2:1"), rows("XY")), (1, 1), "in the group, by a link: {by_link}");
+    }
 }
 
 /// A joint lights the faces it was picked on (#27919): each side's face on its own placement's
@@ -1161,6 +1272,39 @@ mod delete {
             assert!(h.app.session.doc.assembly.joints.iter().any(|j| j.id == glue));
             assert_eq!(features(&h), before);
         }
+    }
+
+    /// A joint between two parts of an imported assembly says on the status line that they are
+    /// locked together, and what to unlock, as it is made and as it is driven (#40329).
+    #[test]
+    fn a_joint_between_locked_parts_says_so_on_the_status_line() {
+        let path = std::env::temp_dir().join(format!("solidcraft-locked-joint-{}.step", std::process::id()));
+        assembly().app.run("file.export", json!({"path": path.to_string_lossy()})).unwrap();
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("file.insert_step", json!({"path": path.to_string_lossy()})).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let part = |h: &Harness, name: &str| h.app.session.doc.occurrences.iter().find(|o| o.name.starts_with(name)).unwrap().id;
+        let (a, b) = (part(&h, "A"), part(&h, "B"));
+        let told = |h: &Harness| h.app.status.as_ref().is_some_and(|s| s.0.contains("locked together") && s.0.contains("Unlock Contents"));
+        assert!(!told(&h));
+        h.app.run("joint.as_built", json!({"type": "revolute", "a": a, "b": b, "name": "Turn"})).unwrap();
+        assert!(told(&h), "{:?}", h.app.status);
+        // The place it names is there: Placement > Unlock Contents, on the menu of what holds both.
+        let holder = h.app.session.doc.occurrences.iter().find(|o| o.id == a).unwrap().parent;
+        let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::Component { id: holder });
+        let placement = menu.iter().find(|i| i.label == "Placement").unwrap();
+        assert!(placement.children.iter().any(|i| i.id == "component.unlock" && i.label == "Unlock Contents"));
+        let reply = h.app.run("joint.drive", json!({"joint": "Turn", "value": 30})).unwrap();
+        assert!(crate::dialogs_assembly::drive_stop(&reply).is_some_and(|why| why.contains("Unlock Contents")), "{reply}");
+
+        // A joint that would also have to pull the parts apart doesn't hold: an error, said once.
+        h.app.messages.clear();
+        // A's underside is 10 mm below B's, which stands on A.
+        let (a, b) = (json!({"occurrence": a, "face": [10, 10, 0]}), json!({"occurrence": b, "face": [10, 10, 10]}));
+        h.app.run("joint.create", json!({"type": "revolute", "a": a, "b": b, "name": "Pin"})).unwrap();
+        assert!(told(&h) && h.app.status.as_ref().is_some_and(|s| s.2), "{:?}", h.app.status);
+        assert_eq!(h.app.messages.iter().filter(|m| m.text.contains("locked together")).count(), 1);
     }
 
     #[test]
