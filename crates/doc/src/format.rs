@@ -2275,9 +2275,10 @@ mod tests {
     fn a_step_that_evaluates_a_design_names_merged_sides_as_it_was_saved() {
         let sketch = |curves: serde_json::Value| {
             serde_json::json!({"id": 1, "name": "S", "type": "sketch", "plane": {"type": "origin", "name": "XY"},
-                "sketch": {"points": [{"pos": [0.0, 0.0], "fixed": true}, {"pos": [5.0, 0.0]}], "curves": curves}})
+                "sketch": {"constraints": [], "counters": {"l": 1}, "curves": curves,
+                    "points": [{"id": "origin", "pos": [0.0, 0.0], "fixed": true}, {"id": "l1.end", "pos": [5.0, 0.0], "fixed": false}]}})
         };
-        let line = serde_json::json!([{"id": "l1", "type": "line", "a": 0, "b": 1}]);
+        let line = serde_json::json!([{"id": "l1", "type": "line", "a": 0, "b": 1, "construction": false}]);
         let guessed = |curves: &serde_json::Value, applied: Option<&[String]>| {
             let mut design = serde_json::to_value(Document::new("A")).unwrap();
             design["features"] = serde_json::json!([sketch(curves.clone())]);
