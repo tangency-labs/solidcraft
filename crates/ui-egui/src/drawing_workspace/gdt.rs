@@ -71,7 +71,7 @@ pub struct Draft {
     view: Option<u64>,
     picked: Option<Picked>,
     /// What the pick is to the grammar, a rim or wall as the surface it shows: the record's when editing.
-    feature: Feature,
+    pub(crate) feature: Feature,
     /// Whether the pick is a rim or the wall of a whole round hole or boss, whose axis a frame of
     /// position or concentricity controls ([`Draft::feature_for`]): the record's when editing.
     pub(crate) round: bool,
@@ -87,6 +87,8 @@ pub struct Draft {
     repick: bool,
     moving: bool,
     pub(crate) characteristic: Characteristic,
+    /// Whether the user chose it in Type, so a pick leaves it.
+    pub(crate) type_chosen: bool,
     tolerance: String,
     diameter: bool,
     material: Option<MaterialModifier>,
@@ -114,6 +116,7 @@ impl Draft {
             repick: false,
             moving: false,
             characteristic: Characteristic::Flatness,
+            type_chosen: false,
             tolerance: "0.1".into(),
             diameter: false,
             material: None,
@@ -178,13 +181,19 @@ impl Draft {
         .or_else(|| self.refused.clone())
     }
 
-    /// The frame the fields make, in `standard`: or why they make none yet.
-    pub(crate) fn frame(&self, standard: Standard) -> Result<gdt::Frame, String> {
-        let value: f64 = self.tolerance.trim().parse().map_err(|_| tr!("ui.drawing_gdt.tolerance_number").to_owned())?;
+    /// The tolerance and the projected height as typed, none for an empty height.
+    fn numbers(&self) -> Result<(f64, Option<f64>), String> {
+        let value = ui_kit::parse_number(&self.tolerance).ok_or_else(|| tr!("ui.drawing_gdt.tolerance_number").to_owned())?;
         let projected = match self.projected.trim() {
             "" => None,
-            text => Some(text.parse::<f64>().map_err(|_| tr!("ui.drawing_gdt.projected_number").to_owned())?),
+            text => Some(ui_kit::parse_number(text).ok_or_else(|| tr!("ui.drawing_gdt.projected_number").to_owned())?),
         };
+        Ok((value, projected))
+    }
+
+    /// The frame the fields make, in `standard`: or why they make none yet.
+    pub(crate) fn frame(&self, standard: Standard) -> Result<gdt::Frame, String> {
+        let (value, projected) = self.numbers()?;
         let datums = self
             .datums
             .iter()
@@ -613,7 +622,7 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
     if let Some(chosen) = chosen
         && let Err(error) = app.run("drawing.gdt.standard", json!({"standard": chosen}))
     {
-        app.set_status(error, true);
+        super::say_refused(app, "drawing.gdt.standard", &error);
     }
     match action {
         Some(Footer::Cancel) => {
@@ -737,6 +746,7 @@ fn frame_fields(ui: &mut egui::Ui, draft: &mut Draft, given: &Given<'_>) {
         && let Some(c) = Characteristic::ALL.iter().find(|c| word(**c) == value)
     {
         draft.characteristic = *c;
+        draft.type_chosen = true;
         let now = choices(standard, draft.feature_for(*c), *c);
         // What the new type refuses is cleared, so the frame stays one the rules take.
         if now.diameter.is_some() {
@@ -1059,6 +1069,14 @@ fn commit(app: &mut SolveApp, standard: Standard) -> bool {
     }
 }
 
+/// What each number field here reads `typed` as, for `typed_number_tests`.
+#[cfg(test)]
+pub(super) fn typed_numbers(typed: &str) -> Vec<(&'static str, Option<f64>)> {
+    let draft = Draft { tolerance: typed.into(), projected: typed.into(), ..Draft::new(Kind::Frame) };
+    let read = draft.numbers().ok();
+    vec![("tolerance", read.map(|(value, _)| value)), ("projected height", read.and_then(|(_, height)| height))]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1084,6 +1102,8 @@ mod tests {
         assert_eq!(draft.frame(standard).unwrap().text().unwrap(), "⏥ | 0.1");
         draft.tolerance = "x".into();
         assert!(draft.frame(standard).is_err());
+        draft.tolerance = "0,2".into();
+        assert_eq!(draft.frame(standard).unwrap().text().unwrap(), "⏥ | 0.2", "a decimal comma");
         draft.tolerance = "0.05".into();
         draft.characteristic = Characteristic::Position;
         assert!(draft.frame(standard).is_err(), "position on a surface");

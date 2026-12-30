@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/chamfer-round-a-loft-foot-0.72.0.sc` | SolidCraft | made for the test from the commands of issue #39098, not from anyone's model: a loft from a circle to a square and a chamfer round its foot, saved with SolidCraft 0.72.0 | MIT OR Apache-2.0 |

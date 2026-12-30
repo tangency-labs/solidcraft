@@ -18,6 +18,22 @@ fn dropped_fields_are_named_and_put_back() {
     assert_eq!(said.notice(), "Saved by a newer App (format 9, this version reads up to 8). If something's missing, update.");
 }
 
+/// Every text kept back is told, a field's name too: a record can stand under a name the user gave.
+#[test]
+fn every_text_kept_back_is_told() {
+    let file = json!({"name": "A", "items": [{"id": 1, "size": 2, "by": {"Box 1": ["red"]}}], "named": [{"name": "Box 6", "new": 1}], "extra": {"Box 2": {"x": 1}}});
+    let mut said = NewerFile::new("App", &newer());
+    said.compare(&file, &json!({"name": "A", "items": [{"id": 1, "size": 2}], "named": [{"name": "Box 6"}]}), "placeholder", &[]);
+    said.keep_section("looks", json!({"Box 3": "blue"}), None, "unread");
+    said.keep_element("saved", json!({"of": "Box 4"}), "one".into());
+    said.keep_record("parts", 0, json!({"id": 5, "Box 5": 1}), "one".into());
+    let mut texts = Vec::new();
+    said.texts(&mut |text| texts.push(text.to_string()));
+    for text in ["Box 1", "red", "Box 2", "Box 3", "blue", "Box 4", "Box 5", "Box 6"] {
+        assert!(texts.iter().any(|t| t == text), "{text}: {texts:?}");
+    }
+}
+
 /// #38887: a section this build leaves out while it is empty, holding only fields it doesn't know,
 /// was kept whole. Written here since, it takes those fields in, at any depth.
 #[test]
@@ -127,6 +143,7 @@ fn first_match(list: &[Value], anchor: &Anchor) -> Option<usize> {
         Anchor::Id(id) => list.iter().position(|x| x.get("id").and_then(Value::as_u64) == Some(*id)),
         Anchor::Name(name) => list.iter().position(|x| x.get("name").and_then(Value::as_str) == Some(name.as_str())),
         Anchor::Index { at, of } => (list.len() == *of && *at < list.len()).then_some(*at),
+        Anchor::Curve(curve) => list.iter().position(|x| curve_of(x) == Some(curve.as_str())),
     }
 }
 
@@ -183,7 +200,7 @@ fn each_element_gets_the_partner_a_search_from_the_start_finds() {
                     (_, None) => 3,
                     (Anchor::Id(_), _) => 0,
                     (Anchor::Name(_), _) => 1,
-                    (Anchor::Index { .. }, _) => 2,
+                    (Anchor::Index { .. } | Anchor::Curve(_), _) => 2,
                 };
                 seen[kind] += 1;
             }
@@ -599,4 +616,11 @@ fn paths_are_named_whole_until_the_lines_fill_16_mib_then_counted() {
     assert!(expected.iter().map(String::len).sum::<usize>() + expected[1].len() > NAMED_BYTES);
     expected.push("5 more fields or elements".into());
     assert_eq!(said.restore_into(&mut saved), expected);
+}
+
+#[test]
+fn an_equation_records_own_curve_comes_before_a_degrees_field() {
+    let flat = serde_json::json!({"curve": "w1", "degrees": {"curve": "w2"}});
+    assert_eq!(curve_of(&flat), Some("w1"));
+    assert_eq!(curve_of(&serde_json::json!({"degrees": {"curve": "w2"}})), Some("w2"));
 }

@@ -8,8 +8,10 @@ use super::{
     CommandsParams, DescribeParams, DistanceToBodyParams, DistanceToBodyResult, DocInfoParams, DocInfoResult, DocumentInspectParams,
     DocumentInspectResult, DocumentRevisionParams, MaterialAssignParams, MaterialAssignResult, MaterialListParams, MaterialListResult, MeasureParams,
     MeasureResult, ModelBodyFeatures, ModelEdges, ModelFaces, ModelThreads, ModelThreadsParams, RevisionResult, SketchInspectParams, SketchInspected,
+    ValueAtParams, ValueAtResult,
 };
 use crate::Session;
+use crate::schema::check_body::{CheckBodyParams, CheckBodyResult};
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
 use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
@@ -19,6 +21,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<BodyListParams>(), &["body"]);
     assert_keys(input_schema_for::<ClassifyPointsParams>(), &["body", "face", "points"]);
     assert_keys(input_schema_for::<DistanceToBodyParams>(), &["body", "points"]);
+    assert_keys(input_schema_for::<ValueAtParams>(), &["at", "body", "pull", "values"]);
     assert_keys(input_schema_for::<ModelThreadsParams>(), &[]);
     assert_keys(input_schema_for::<BodyFeaturesParams>(), &["body"]);
     assert_keys(input_schema_for::<ColoredComponentsParams>(), &["enabled"]);
@@ -399,7 +402,11 @@ fn describe_returns_both_schemas() {
 #[test]
 fn inspect_schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<DocumentInspectParams>(), &["bodies", "history", "limit", "measure", "offset", "sketch_counts", "timeline"]);
-    assert_keys(input_schema_for::<MeasureParams>(), &["bodies", "count_only", "items", "limit", "mode", "names_only", "offset", "within"]);
+    assert_keys(input_schema_for::<CheckBodyParams>(), &["bodies", "tiny_mm"]);
+    assert_keys(
+        input_schema_for::<MeasureParams>(),
+        &["bodies", "body", "count_only", "items", "limit", "mode", "names_only", "offset", "summary", "within"],
+    );
     assert_keys(input_schema_for::<CommandsParams>(), &[]);
     assert_keys(input_schema_for::<MaterialListParams>(), &[]);
     assert_keys(input_schema_for::<MaterialAssignParams>(), &["bodies", "entry", "material"]);
@@ -427,6 +434,10 @@ fn strict_keeps_todays_errors_of_the_inspect_commands() {
         ("inspect.measure", json!({"bodies": 5})),
         ("inspect.measure", json!({"bodies": [5]})),
         ("inspect.measure", json!({"bodies": ["Nope"]})),
+        ("inspect.measure", json!({"body": 5})),
+        ("inspect.measure", json!({"body": ["Block"]})),
+        ("inspect.measure", json!({"body": "Nope"})),
+        ("inspect.measure", json!({"body": "Block", "bodies": ["Block"]})),
         ("inspect.measure", json!({"items": null})),
         ("inspect.measure", json!({"items": "x"})),
         ("inspect.measure", json!({"items": {}})),
@@ -480,6 +491,10 @@ fn the_types_read_each_key_as_the_handler_does() {
     let pick = json!([{"type": "face", "body": "A", "point": [1, 2, 3]}]);
     assert_eq!(issues("inspect.measure", json!({})), none);
     assert_eq!(issues("inspect.measure", json!({"bodies": ["A"], "names_only": true})), none);
+    assert_eq!(issues("inspect.measure", json!({"summary": true})), none);
+    assert_eq!(issues("inspect.measure", json!({"summary": false})), none);
+    assert_eq!(issues("inspect.measure", json!({"summary": null})), none);
+    assert_eq!(issues("inspect.measure", json!({"summary": "yes"})), ["`summary` must be true or false"]);
     assert_eq!(issues("inspect.measure", json!({"bodies": null, "names_only": null})), none);
     assert_eq!(issues("inspect.measure", json!({"items": pick})), none);
     assert_eq!(issues("inspect.measure", json!({"items": pick, "bodies": 5, "names_only": "yes"})), none);
@@ -488,7 +503,10 @@ fn the_types_read_each_key_as_the_handler_does() {
     assert_eq!(issues("inspect.measure", json!({"names_only": "yes"})), ["`names_only` must be true or false"]);
     assert_eq!(issues("inspect.measure", json!({"items": null})), ["`items` must be a list of selections"]);
     assert_eq!(issues("inspect.measure", json!({"items": "x", "bodies": 5})), ["`items` must be a list of selections"]);
-    assert_eq!(issues("inspect.measure", json!({"items": []})), ["measure one or two items, or three or more round edges or holes"]);
+    assert_eq!(
+        issues("inspect.measure", json!({"items": []})),
+        ["measure one or two items, three or more round edges or holes, or the edges of one closed flat loop"]
+    );
     // Three or more are taken (round ones measure as a row or a bolt circle, #10170), up to 64.
     assert_eq!(issues("inspect.measure", json!({"items": vec![pick[0].clone(); 64]})), none);
     assert_eq!(issues("inspect.measure", json!({"items": vec![json!({}); 65]})), ["measure at most 64 items"]);
@@ -955,10 +973,26 @@ fn measure_replies_match_its_schema() {
     for p in [json!({"bodies": ["Block"]}), json!({"bodies": "Shaft", "names_only": false}), json!({"bodies": null})] {
         matches::<MeasureResult>(id, &run(&mut s, id, p), false);
     }
+    // #40224: `body` measures that body alone, as `bodies` with its one name does. The block is
+    // 10 × 20 × 30.
+    let one = run(&mut s, id, json!({"body": "Block", "bodies": null}));
+    matches::<MeasureResult>(id, &one, false);
+    assert_eq!(one, run(&mut s, id, json!({"bodies": ["Block"]})));
+    assert_eq!(one["body_count"], 1, "{one}");
+    assert!((one["total"]["volume_mm3"].as_f64().unwrap_or_default() - 6000.0).abs() < 1e-6, "{one}");
+    assert_eq!(run(&mut s, id, json!({"body": "Block", "count_only": true})), json!({"body_count": 1}));
+    assert_eq!(run(&mut s, id, json!({"body": null}))["body_count"], 3);
     let names = run(&mut s, id, json!({"names_only": true}));
     assert_eq!(names["bodies"][0], json!({"name": "Block", "definition": "Block"}), "{names}");
     matches::<MeasureResult>(id, &names, false);
     matches::<MeasureResult>(id, &run(&mut s, id, json!({"bodies": ["Block"], "names_only": true})), false);
+    let summary = run(&mut s, id, json!({"summary": true}));
+    matches::<MeasureResult>(id, &summary, false);
+    assert_eq!(summary["body_count"], 3, "{summary}");
+    assert_eq!(summary["total"]["volume_mm3"], all["total"]["volume_mm3"], "{summary}");
+    assert_eq!(summary["total"]["bbox"], all["total"]["bbox"], "{summary}");
+    assert!(summary["total"]["bbox"]["min"].is_array() && summary["total"]["bbox"]["max"].is_array(), "{summary}");
+    assert!(summary["bodies"][0].get("material").is_none(), "summary drops full-only fields: {summary}");
 
     let face = |body: &str, p: [i32; 3]| json!({"type": "face", "body": body, "point": p});
     let curve = |c: &str| json!({"type": "sketch_curve", "id": c, "sketch": shapes});
@@ -1017,6 +1051,7 @@ fn sketch_inspect_replies_match_its_schema() {
         "{r}"
     );
     assert!(r["profiles"][0]["holes"].is_array() && r["points"][0]["link"].is_null(), "{r}");
+    assert!(r["profiles"][0]["outer_pieces"].is_array() && r["profiles"][0]["hole_pieces"].is_array(), "{r}");
     let top = run(&mut s, id, json!({"sketch": "Top"}));
     assert!(top["links"][0]["id"].is_string() && top["curves"][0]["link"].is_string(), "{top}");
     run(&mut s, "sketch.edit", json!({"sketch": "Shapes"}));
@@ -1025,6 +1060,54 @@ fn sketch_inspect_replies_match_its_schema() {
         matches::<SketchInspected>(id, &r, false);
         assert_eq!(r["name"], "Shapes", "{r}");
     }
+}
+
+#[test]
+fn sketch_inspect_reports_ordered_trimmed_profile_pieces() {
+    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Two"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 20], [0, 20], [0, 0]]}));
+    run(&mut s, "sketch.line", json!({"points": [[20, 10], [60, 10], [60, 30], [20, 30], [20, 10]]}));
+    let r = run(&mut s, "sketch.inspect", json!({}));
+    matches::<SketchInspected>("sketch.inspect", &r, false);
+    let profiles = r["profiles"].as_array().unwrap();
+    assert_eq!(profiles.len(), 3, "{r}");
+    let piece = |profile: &Value, curve: &str| profile["outer_pieces"].as_array().unwrap().iter().find(|pc| pc["curve"] == curve).cloned().unwrap();
+    let p0 =
+        profiles.iter().find(|p| (p["area_mm2"].as_f64().unwrap() - 600.0).abs() < 1e-6 && p["centroid_sketch"][0].as_f64().unwrap() < 30.0).unwrap();
+    let p2 = profiles.iter().find(|p| (p["area_mm2"].as_f64().unwrap() - 200.0).abs() < 1e-6).unwrap();
+    assert_eq!(piece(p0, "l2")["start"], json!([40.0, 0.0]));
+    assert_eq!(piece(p0, "l2")["end"], json!([40.0, 10.0]));
+    assert_eq!(piece(p0, "l2")["params"], json!([0.0, 0.5]));
+    assert_eq!(piece(p0, "l5")["start"], json!([40.0, 10.0]));
+    assert_eq!(piece(p0, "l5")["end"], json!([20.0, 10.0]));
+    assert_eq!(piece(p0, "l5")["params"], json!([0.5, 0.0]));
+    assert_eq!(piece(p2, "l2")["start"], json!([40.0, 10.0]));
+    assert_eq!(piece(p2, "l2")["end"], json!([40.0, 20.0]));
+    assert_eq!(piece(p2, "l2")["params"], json!([0.5, 1.0]));
+    // Verify the loop is closed in order.
+    for profile in profiles {
+        let pcs = profile["outer_pieces"].as_array().unwrap();
+        assert!(!pcs.is_empty(), "{profile}");
+        for i in 0..pcs.len() {
+            let end = &pcs[i]["end"];
+            let next_start = &pcs[(i + 1) % pcs.len()]["start"];
+            assert_eq!(end, next_start, "open loop in {profile}");
+        }
+    }
+    // Circle hole inside a rectangle populates hole_pieces in CW order.
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plate"}));
+    run(&mut s, "sketch.line", json!({"points": [[-20, -20], [20, -20], [20, 20], [-20, 20], [-20, -20]]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5, "id": "hole"}));
+    let plate_r = run(&mut s, "sketch.inspect", json!({}));
+    matches::<SketchInspected>("sketch.inspect", &plate_r, false);
+    let plate = plate_r["profiles"].as_array().unwrap().iter().find(|p| p["holes"].as_array().unwrap().len() == 1).unwrap();
+    let hole_pieces = plate["hole_pieces"].as_array().unwrap();
+    assert_eq!(hole_pieces.len(), 1);
+    assert_eq!(hole_pieces[0].as_array().unwrap().len(), 1);
+    assert_eq!(hole_pieces[0][0]["curve"], "hole");
+    assert_eq!(hole_pieces[0][0]["params"], json!([1.0, 0.0]));
 }
 
 #[test]
@@ -1269,6 +1352,125 @@ fn body_features_list_what_built_each_body() {
     let warned = run(&mut s, "model.body_features", json!({"bdy": "A"}));
     assert!(warned.get("param_warnings").is_some(), "{warned}");
     assert!(s.execute("model.body_features", &json!({"body": "Nope"})).is_err());
+}
+
+fn setback_bend(relief: &str, setback: &str) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"active":true,"bend_radius":"1 mm","k_factor":0.3,"name":"R","thickness":"1 mm"}));
+    run(&mut s, "sketch.create", json!({"name":"S","plane":{"origin":[0,0,0],"x_dir":[1,0,0],"y_dir":[0,1,0]},"project_edges":false}));
+    run(&mut s, "sketch.line", json!({"points":[[0,0],[0,40],[40,40]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"curves":["l1","l2"],"distance":"50 mm","name":"Base","orientation":"side1","sketch":"S","type":"contour"}));
+    run(
+        &mut s,
+        "sheet.flange",
+        json!({
+            "type":"edge","edges":[[20,39,0]],"angle":"90 deg","height":"15 mm","height_from":"inner",
+            "position":"inside","bend_relief_shape":relief,"start_setback":setback,"end_setback":setback,"name":"End"
+        }),
+    );
+    s
+}
+
+/// At a zero-width tear the end of the bend lies against the unbent strip.
+/// The first three +X rays meet both, the last two only the bend end.
+#[test]
+fn classify_points_inside_setback_bend() {
+    for (relief, setback) in [("tear", "1 mm"), ("tear", "0 mm"), ("rectangular", "1 mm")] {
+        let mut s = setback_bend(relief, setback);
+        let points: [[f64; 3]; 9] = [
+            [20., 39.494, 1.869],
+            [20., 39.299, 1.25],
+            [20., 39.061, 0.9390000000000001],
+            [20., 38.75, 0.7010000000000001],
+            [20., 38.131, 0.506],
+            // Along (4/5, -3/5), radii 0.75, 1, 2 and 2.25 mm.
+            [20., 38.6, 1.55],
+            [20., 38.8, 1.4],
+            [20., 39.6, 0.8],
+            [20., 39.8, 0.65],
+        ];
+        let params = json!({"body":"Body1","points":points});
+        let classes = run(&mut s, "inspect.classify_points", params.clone());
+        let distances = run(&mut s, "inspect.distance_to_body", params);
+        let expected_classes = ["inside", "inside", "inside", "inside", "inside", "outside", "on", "on", "outside"];
+        for (i, [_, y, z]) in points.into_iter().enumerate() {
+            // Signed distance to the nearer of the two cylinders, radii 1 and 2 mm.
+            let r = cad_geom::det::hypot(y - 38., z - 2.);
+            let expected = -(r - 1.).min(2. - r);
+            assert_eq!(classes["results"][i]["class"], expected_classes[i], "{relief} {setback} {i}");
+            assert!((num(&distances["results"][i]["distance_mm"]) - expected).abs() < 1e-9, "{relief} {setback} {i}");
+        }
+    }
+}
+
+/// #42329: the end strip and the curved flange meet at a tear. A ray out of the
+/// strip can meet both at once. The point test and the cut must agree on which
+/// side holds the material, also after exporting and reopening the sheet.
+#[test]
+fn classify_points_in_a_ball_cut_beside_a_tear() {
+    let cases = [
+        // The reported rotation, the same cut before rotation and a mirrored strip.
+        (false, false, [410.639499, 415.996199, 1.], 0.616),
+        (true, false, [-415.996199, 410.639499, 1.], 0.616),
+        (true, true, [17.003, 409.51, 1.], 0.34),
+        // The ball ends 0.044 mm below the sheet.
+        (true, false, [-415.996199, 410.639499, -0.66], 0.616),
+    ];
+    for (rotate, mirror, center @ [x, y, z], radius) in cases {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "sheet.manage_rules",
+            json!({
+                "name":"R", "thickness":2, "bend_radius":3, "k_factor":0.4, "relief_width":1,
+                "relief_depth":0.5, "bend_relief_shape":"tear", "active":true
+            }),
+        );
+        run(&mut s, "sketch.create", json!({"plane":"XY","name":"B"}));
+        run(&mut s, "sketch.line", json!({"points":[[0,0],[413.4,0],[413.4,434],[0,434]],"closed":true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch":"B","name":"Base"}));
+        run(
+            &mut s,
+            "sheet.flange",
+            json!({
+                "type":"edge", "edges":[[413.4,260.4,2]], "height":165, "angle":"90 deg", "position":"inside",
+                "start_setback":34.7, "end_setback":34.7, "name":"F"
+            }),
+        );
+        if rotate {
+            run(&mut s, "solid.move", json!({"bodies":["Body1"],"axis":[0,0,1],"angle":90}));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Body1.step");
+        let mut export = json!({"path":path});
+        if mirror {
+            let copy = run(&mut s, "solid.mirror", json!({"bodies":["Body1"],"plane":"YZ"}));
+            export["bodies"] = copy["created_bodies"].clone();
+        }
+        run(&mut s, "file.export_step", export);
+
+        let mut part = Session::default();
+        let opened = run(&mut part, "doc.open", json!({"path":path}));
+        let body = &opened["bodies"][0];
+        let probe = json!({"body":body,"points":[center,[x,y,1.8]]});
+        let before = run(&mut part, "inspect.measure", json!({}));
+        let initial = run(&mut part, "inspect.classify_points", probe.clone());
+        // Both strips span z = 0 to 2. A ball centred at 1 is clear of all six sides.
+        let enclosed = z == 1.;
+        assert_eq!(initial["results"][0]["class"], if enclosed { "inside" } else { "outside" }, "{center:?}");
+        run(&mut part, "solid.sphere", json!({"center":center,"radius":radius,"operation":"cut","targets":[body]}));
+        let after = run(&mut part, "inspect.measure", json!({}));
+        assert_eq!(after["bodies"].as_array().unwrap().len(), 1, "{center:?}");
+        assert_eq!(after["bodies"][0]["kernel"]["shells"], if enclosed { 2 } else { 1 }, "{center:?}");
+        let loss = num(&before["bodies"][0]["volume_mm3"]) - num(&after["bodies"][0]["volume_mm3"]);
+        let expected = if enclosed { 4. * std::f64::consts::PI * radius * radius * radius / 3. } else { 0. };
+        assert!((loss - expected).abs() < 1e-7, "{center:?}: {loss}");
+        let cut = run(&mut part, "inspect.classify_points", probe);
+        assert_eq!(cut["results"][0]["class"], "outside", "{center:?}");
+        assert_eq!(cut["results"][1]["class"], "inside", "{center:?}");
+    }
 }
 
 /// A 40 mm cube with a radius-3 through bore and a radius-4 boss: a hole is void,
@@ -1617,6 +1819,177 @@ fn distance_to_body_refuses_mesh_and_open_surface_bodies() {
     assert!(matches!(s.execute(id, &json!({"body":"Sheet", "points":[[1,1,1]]})), Err(crate::EngineError::BadParams { .. })));
 }
 
+/// `inspect.value_at` of both values, checked against its output schema.
+fn value_at(s: &mut Session, body: &str, at: impl Into<[f64; 3]>, pull: Value) -> Value {
+    let id = "inspect.value_at";
+    let r = run(s, id, json!({"body": body, "at": at.into(), "values": ["draft", "curvature"], "pull": pull}));
+    matches::<ValueAtResult>(id, &r, false);
+    assert_eq!((r["body"].as_str(), r["exact"].as_bool()), (Some(body), Some(true)));
+    r
+}
+
+/// The larger and the smaller principal curvature of a reply, and its smallest radius.
+fn curvature(r: &Value) -> [f64; 3] {
+    let c = &r["curvature"];
+    [num(&c["max_per_mm"]), num(&c["min_per_mm"]), num(&c["min_radius_mm"])]
+}
+
+/// A cylinder of diameter 20 is bent by 1/10 round its axis and by 0 along it: R 10 at every
+/// point. The middles of the display mesh's triangles lie up to a chord inside it, at each display
+/// quality another one; every one is read on the exact face, with the same values. One fixed point
+/// gives the same reply, to the last digit, whichever quality is set.
+#[test]
+fn value_at_reads_a_cylinder_between_mesh_corners_at_every_display_quality() {
+    use solidcraft_doc::display_quality::{DisplayQuality, set_current};
+    let mut s = Session { param_check: ParamCheck::Strict, ..Session::default() };
+    run(&mut s, "solid.cylinder", json!({"radius":10, "height":40, "body_name":"Shaft"}));
+    let before = s.design_token();
+    let mut deepest = 0.0_f64;
+    let mut fixed = Vec::new();
+    for quality in DisplayQuality::ALL {
+        set_current(quality);
+        fixed.push(value_at(&mut s, "Shaft", [7.0, 7.0, 13.0], json!([0, 0, 1])));
+        let mesh = s.model.state().body("Shaft").unwrap().plan_mesh_at(quality).unwrap();
+        let radius = |p: cad_values::Vec3| p.x.det_hypot(p.y);
+        let middles = mesh.triangles.iter().map(|t| t.map(|i| mesh.positions[i as usize])).filter(|t| t[0].z != t[1].z || t[1].z != t[2].z);
+        let middles: Vec<_> = middles.map(|[a, b, c]| (a + b + c) * (1.0 / 3.0)).collect();
+        assert!(middles.len() >= 24, "{quality:?}: {} triangles on the side", middles.len());
+        for p in middles.iter().step_by(middles.len().div_ceil(12)) {
+            deepest = deepest.max(10.0 - radius(*p));
+            let r = value_at(&mut s, "Shaft", *p, json!([0, 0, 1]));
+            let [max, min, tightest] = curvature(&r);
+            assert!((max - 0.1).abs() < 1e-9 && min.abs() < 1e-9 && (tightest - 10.0).abs() < 1e-7, "{quality:?}: {r}");
+            let on = crate::params::vec3(&r["at"]).unwrap();
+            // The nearest point of the cylinder is the one straight out from the axis.
+            let out = 10.0 / radius(*p);
+            assert!((on - cad_values::Vec3::new(p.x * out, p.y * out, p.z)).len() < 1e-7, "{r} from {p:?}");
+            let normal = crate::params::vec3(&r["normal"]).unwrap();
+            assert!((normal - cad_values::Vec3::new(on.x, on.y, 0.0) * 0.1).len() < 1e-7 && num(&r["draft_deg"]).abs() < 1e-7, "{r}");
+        }
+    }
+    set_current(DisplayQuality::Normal);
+    assert!(fixed.windows(2).all(|pair| pair[0] == pair[1]), "{fixed:?}");
+    assert!(deepest > 0.01, "points off the face were read: {deepest}");
+    assert_eq!(s.design_token(), before);
+}
+
+/// A ball of radius 10 is bent by 1/10 every way; a flat face is not bent and has no radius; the
+/// wall of a bore of radius 4 is bent round the hole, away from the material, by -1/4.
+#[test]
+fn value_at_reads_a_ball_a_flat_face_and_a_bore() {
+    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    run(&mut s, "solid.sphere", json!({"radius":10, "center":[100,0,0], "body_name":"Ball"}));
+    run(&mut s, "solid.box", json!({"length":20, "width":20, "height":20, "body_name":"Block"}));
+    run(&mut s, "solid.cylinder", json!({"radius":4, "height":20, "base":[10,10,0], "operation":"cut", "targets":["Block"]}));
+    for [x, y, z] in [[0.6, 0.0, 0.8], [-0.48, 0.64, 0.6], [0.0, -0.8, -0.6], [1.0, 0.0, 0.0]] {
+        // Half a millimetre inside the ball.
+        let r = value_at(&mut s, "Ball", [100.0 + 9.5 * x, 9.5 * y, 9.5 * z], json!("Z"));
+        let [max, min, tightest] = curvature(&r);
+        assert!((max - 0.1).abs() < 1e-9 && (min - 0.1).abs() < 1e-9 && (tightest - 10.0).abs() < 1e-7, "{r}");
+        // The normal is the radius' direction, so its rise is the sine of the draft.
+        assert!((num(&r["draft_deg"]) - z.det_asin().to_degrees()).abs() < 1e-7, "{r}");
+    }
+    let r = value_at(&mut s, "Block", [3, 4, 20].map(f64::from), json!([0, 0, 5]));
+    assert_eq!(r["curvature"], json!({"max_per_mm": 0.0, "min_per_mm": 0.0, "min_radius_mm": null}));
+    assert_eq!((&r["normal"], &r["at"]), (&json!([0.0, 0.0, 1.0]), &json!([3.0, 4.0, 20.0])), "{r}");
+    assert!((num(&r["draft_deg"]) - 90.0).abs() < 1e-9, "{r}");
+    let r = value_at(&mut s, "Block", [14, 10, 7].map(f64::from), json!("Z"));
+    let [max, min, tightest] = curvature(&r);
+    assert!(max.abs() < 1e-9 && (min + 0.25).abs() < 1e-9 && (tightest - 4.0).abs() < 1e-7, "{r}");
+    let face = &listed_faces(&mut s, "Block")[r["face"].as_u64().unwrap() as usize];
+    assert!((num(&face["cylinder"]["radius"]) - 4.0).abs() < 1e-9, "{face}");
+    // Only what is asked for is read, and the pull is +Z when none is given.
+    let id = "inspect.value_at";
+    let r = run(&mut s, id, json!({"body":"Block", "at":[3,4,20], "values":["draft"], "pul":[1,0,0]}));
+    matches::<ValueAtResult>(id, &r, true);
+    assert!(r.get("curvature").is_none() && (num(&r["draft_deg"]) - 90.0).abs() < 1e-9, "{r}");
+    let r = run(&mut s, id, json!({"body":"Block", "at":[3,4,20], "values":["curvature"]}));
+    assert!(r.get("draft_deg").is_none() && r.get("note").is_none() && r["curvature"].is_object(), "{r}");
+}
+
+/// The walls of a 40 by 30 block drawn in by 3° as it rises have 3° of draft to +Z everywhere,
+/// and -3° with the pull turned round; so has the placed copy, read where it is.
+#[test]
+fn value_at_reads_the_draft_of_a_tapered_wall_for_both_pulls() {
+    let mut s = Session { param_check: ParamCheck::Strict, ..Session::default() };
+    let part = run(&mut s, "component.create", json!({"name":"Part", "grounded":false}));
+    run(&mut s, "sketch.create", json!({"plane":"XY", "name":"Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0], "p1":[40,30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"Base", "distance":20, "taper":-3, "body_name":"Housing"}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    run(&mut s, "occurrence.copy", json!({"component":part["component"], "translate":[100,0,0]}));
+    let slope = 3.0_f64.to_radians().det_tan();
+    for (body, shift) in [("Housing", 0.0), ("Housing (Part:2)", 100.0)] {
+        for z in [1.0, 10.0, 19.0] {
+            let inset = z * slope;
+            for at in [[shift + inset, 12.0, z], [shift + 40.0 - inset, 20.0, z], [shift + 7.0, inset, z], [shift + 33.0, 30.0 - inset, z]] {
+                for (pull, draft) in [([0, 0, 1], 3.0), ([0, 0, -1], -3.0)] {
+                    let r = value_at(&mut s, body, at, json!(pull));
+                    assert!((num(&r["draft_deg"]) - draft).abs() < 1e-6, "{pull:?}: {r}");
+                    assert_eq!(r["curvature"]["min_radius_mm"], Value::Null, "{r}");
+                }
+            }
+        }
+    }
+}
+
+/// The tip of a cone looks no way: no normal, no draft and no curvature there, and a note.
+#[test]
+fn value_at_says_where_a_face_has_no_direction() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cone", json!({"radius":10, "height":15, "body_name":"Cone"}));
+    let r = value_at(&mut s, "Cone", [0, 0, 15].map(f64::from), json!("Z"));
+    assert!(r["normal"].is_null() && r.get("draft_deg").is_none() && r.get("curvature").is_none(), "{r}");
+    assert!(r["note"].as_str().is_some_and(|why| why.contains("no normal")), "{r}");
+    // Half way up, at radius 5: the wall leans in by the angle whose tangent is 10/15.
+    let r = value_at(&mut s, "Cone", [5.0, 0.0, 7.5], json!("Z"));
+    let half = (10.0_f64 / 15.0).det_atan();
+    assert!((num(&r["draft_deg"]) - half.to_degrees()).abs() < 1e-7, "{r}");
+    // Round the axis the radius along the normal is 5 / cos(half angle).
+    assert!((curvature(&r)[2] - 5.0 / half.det_cos()).abs() < 1e-7, "{r}");
+}
+
+#[test]
+fn value_at_refuses_what_it_cannot_read_with_a_reason_in_every_mode() {
+    let id = "inspect.value_at";
+    let refused = |s: &mut Session, params: &Value| match s.execute(id, params) {
+        Err(crate::EngineError::BadParams { msg, .. }) => msg,
+        other => panic!("{params}: {other:?}"),
+    };
+    let both = json!(["draft", "curvature"]);
+    let bad = [
+        (json!({"body":"Block", "at":[5,5,15], "values":both}), "5.000 mm"),
+        (json!({"body":"Block", "at":[5,5,5], "values":both}), "5.000 mm"),
+        (json!({"body":"Block", "at":[5,5,110], "values":both}), "100.000 mm"),
+        (json!({"body":"Block", "at":[5,5,2010], "values":both}), "at least 2000 mm"),
+        (json!({"body":"Block", "at":[0,0,-9e8], "values":both}), "at least 900000000 mm"),
+        (json!({"body":"missing", "at":[5,5,10], "values":both}), "no body `missing`"),
+        (json!({"body":"", "at":[5,5,10], "values":both}), "`body`"),
+        (json!({"body":"Block", "at":[5,5,10], "values":["thickness"]}), "thickness"),
+        (json!({"body":"Block", "at":[5,5,10], "values":[]}), "`values`"),
+        (json!({"body":"Block", "at":[5,5,10]}), "`values`"),
+        (json!({"body":"Block", "at":[5,5,10], "values":both, "pull":[0,0,0]}), "`pull` must be"),
+        (json!({"body":"Block", "at":[5,5,10], "values":both, "pull":[1e300,0,0]}), "`pull` must be"),
+        (json!({"body":"Block", "at":[5,5,10], "values":both, "pull":[f64::NAN,0,1]}), "`pull` must be"),
+        (json!({"body":"Block", "at":[5,f64::NAN,10], "values":both}), "`at` must be a point"),
+        (json!({"body":"Block", "at":[5,1e300,10], "values":both}), "`at` must be a point"),
+        (json!({"body":"Block", "at":[5,5], "values":both}), "`at` must be a point"),
+    ];
+    for mode in ParamCheck::ALL {
+        let mut s = Session { param_check: mode, ..Session::default() };
+        run(&mut s, "solid.box", json!({"length":10, "width":10, "height":10, "body_name":"Block"}));
+        let before = s.design_token();
+        for (params, reason) in &bad {
+            let message = refused(&mut s, params);
+            assert!(message.contains(reason), "{mode:?}: {params}: {message}");
+        }
+        assert_eq!(s.design_token(), before);
+    }
+    let message = refused(&mut mesh_box_session(), &json!({"body":"Mesh", "at":[5,5,30], "values":both}));
+    assert!(message.contains("mesh body"), "{message}");
+}
+
 /// An assembly inventory lists placements, not just definitions (#21797). The three boxes'
 /// names, bounds and 6000 mm3 volumes follow from their authored sizes and transforms.
 #[test]
@@ -1720,7 +2093,7 @@ fn document_inspection_lists_every_body_placement_without_changing_the_design() 
 #[test]
 fn measure_reply_names_an_unmeasured_body_and_is_unchanged_otherwise() {
     use super::{BodyFailure, BodyMeasurement, BodyOutcome, MeasureTotal, Measured, MeasuredBodies, MeasuredBody, UnmeasuredBody};
-    let total = || MeasureTotal { open_bodies_skipped: 0, volume_mm3: 0.0, area_mm2: 0.0, mass_g: 0.0, faces: 0, edges: 0, vertices: 0 };
+    let total = || MeasureTotal { open_bodies_skipped: 0, volume_mm3: 0.0, area_mm2: 0.0, mass_g: 0.0, faces: 0, edges: 0, vertices: 0, bbox: None };
     let body = MeasuredBody {
         measurement: BodyMeasurement {
             name: "Housing".into(),
@@ -1815,6 +2188,57 @@ fn measure_and_document_inspect_count_and_page() {
     ]);
 }
 
+/// A reader asks `document.inspect` which bodies are hidden, instead of working it out from the
+/// hidden lists or by casting rays: `visible` takes in the body's own eye, the placements above it,
+/// its Browser folder and an Isolate, for each placed copy, and reading changes nothing.
+#[test]
+fn document_inspect_says_which_bodies_are_hidden_whatever_hides_them() {
+    let mut s = Session::default();
+    let id = |r: &Value, key: &str| r[key].as_u64().unwrap();
+    let assembly = run(&mut s, "component.create", json!({"name": "Asm"}));
+    let part = run(&mut s, "component.create", json!({"name": "Part"}));
+    run(&mut s, "solid.box", json!({"length": 8, "width": 8, "height": 4, "body_name": "Box"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [50, 0, 0], "body_name": "Root", "operation": "new"}));
+    let (asm, first) = (id(&assembly, "occurrence"), id(&part, "occurrence"));
+    let copy = run(&mut s, "occurrence.copy", json!({"component": part["component"], "translate": [20, 0, 0], "parent": assembly["component"]}));
+    let second = id(&copy, "occurrence");
+    run(&mut s, "occurrence.copy", json!({"component": assembly["component"], "translate": [0, 30, 0]}));
+
+    // The hidden bodies' names, sorted; what is read, twice, is the same design with the same history.
+    let hidden = |s: &mut Session| -> Vec<String> {
+        let r = run(s, "document.inspect", json!({"timeline": false}));
+        matches::<DocumentInspectResult>("document.inspect", &r, false);
+        assert_eq!(run(s, "document.inspect", json!({"timeline": false})), r, "a read changes nothing");
+        let bodies = r["bodies"].as_array().unwrap();
+        assert_eq!(bodies.len(), 5, "{r}");
+        let mut names: Vec<String> = bodies.iter().filter(|b| b["visible"] == false).map(|b| b["name"].as_str().unwrap().to_string()).collect();
+        names.sort();
+        names
+    };
+    let none: [&str; 0] = [];
+    assert_eq!(hidden(&mut s), none);
+    let copies = ["Box (Asm:1/Part:2)", "Box (Asm:2/Part:1)", "Box (Asm:2/Part:2)"];
+    let show_all = json!({"visible": true, "unisolate": true});
+    for (what, hide, show, expected) in [
+        ("a body", json!({"items": ["Root"], "visible": false}), json!({"items": ["Root"], "visible": true}), vec!["Root"]),
+        (
+            "one of two copies",
+            json!({"paths": [[asm, second]], "visible": false}),
+            json!({"paths": [[asm, second]], "visible": true}),
+            vec![copies[0]],
+        ),
+        ("a parent", json!({"paths": [[asm]], "visible": false}), json!({"paths": [[asm]], "visible": true}), vec!["Box", copies[0]]),
+        ("an Isolate", json!({"paths": [[asm, first]], "visible": true, "isolate": true}), show_all, vec![copies[0], copies[1], copies[2], "Root"]),
+        ("a folder", json!({"tree_folders": ["c0/bodies"], "visible": false}), json!({"tree_folders": ["c0/bodies"], "visible": true}), vec!["Root"]),
+    ] {
+        run(&mut s, "browser.visibility", hide);
+        assert_eq!(hidden(&mut s), expected, "{what}");
+        run(&mut s, "browser.visibility", show);
+        assert_eq!(hidden(&mut s), none, "{what}, shown again");
+    }
+}
+
 /// The JSON paths of every negative zero in a reply.
 fn negative_zeros(v: &Value, at: &str, out: &mut Vec<String>) {
     match v {
@@ -1867,4 +2291,355 @@ fn totals_over_no_bodies_read_plain_zeros_not_negative_zero() {
     let total = &run(&mut full, "inspect.measure", json!({}))["total"];
     assert_eq!(total["volume_mm3"].as_f64().map(f64::round), Some(1000.0), "{total}");
     assert_eq!(total["area_mm2"].as_f64().map(f64::round), Some(600.0), "{total}");
+}
+
+/// `inspect.check_body` over the whole design.
+fn check_body(s: &mut Session, p: Value) -> Value {
+    let r = run(s, "inspect.check_body", p);
+    matches::<CheckBodyResult>("inspect.check_body", &r, false);
+    r
+}
+
+/// The findings of `kind` on the first body: how many, and their lengths summed.
+fn found(r: &Value, kind: &str) -> (usize, f64) {
+    let lengths: Vec<f64> =
+        r["bodies"][0]["findings"].as_array().unwrap().iter().filter(|f| f["kind"] == kind).map(|f| num(&f["length_mm"])).collect();
+    (lengths.len(), lengths.iter().sum())
+}
+
+/// #39289: a pad 0.01 mm thick joined to a block's front face leaves four edges 0.01 mm long, at
+/// the pad's corners (x 10 and 15, z 10 and 15) and halfway through its thickness (y -0.005). They
+/// are notes: the body is usable. Without the pad, or with a limit under 0.01 mm, it is sound.
+#[test]
+fn check_body_lists_the_short_edges_of_a_pad_a_hundredth_thick() {
+    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"}));
+    let sound = json!({"verdict": "sound", "complete": true, "bodies": [{"body": "Block", "closed": true, "errors": 0, "notes": 0, "findings": []}]});
+    assert_eq!(check_body(&mut s, json!({})), sound);
+    run(&mut s, "solid.box", json!({"length": 5, "width": 0.01, "height": 5, "corner": [10, -0.01, 10], "operation": "join", "targets": ["Block"]}));
+    let (before, revision) = (s.doc.clone(), s.design_token());
+    let r = check_body(&mut s, json!({"bodies": ["Block"], "tiny_mm": 0.05}));
+    assert_eq!((&r["verdict"], &r["complete"]), (&json!("usable"), &json!(true)), "{r}");
+    let body = &r["bodies"][0];
+    assert_eq!((&body["closed"], &body["errors"], &body["notes"]), (&json!(true), &json!(0), &json!(4)), "{r}");
+    let (count, total) = found(&r, "short_edge");
+    assert_eq!(count, 4, "{r}");
+    assert!(close(total, 0.04), "{r}");
+    let edges = run(&mut s, "model.edges", json!({"body": "Block"}));
+    let mut corners = Vec::new();
+    for f in body["findings"].as_array().unwrap() {
+        assert!(close(num(&f["length_mm"]), 0.01), "{f}");
+        assert_eq!((&f["severity"], &f["why"]), (&json!("note"), &json!("shorter than 0.05 mm")), "{f}");
+        let at = triple(&f["at"]);
+        assert!(close(at[1], -0.005), "{f}");
+        corners.push([at[0].round() as i64, at[2].round() as i64]);
+        // The index is the one `model.edges` lists the edge under.
+        let listed = edges["edges"].as_array().unwrap().iter().find(|e| e["index"] == f["edge"]).unwrap();
+        assert!(close(num(&listed["length"]), 0.01), "{listed}");
+    }
+    corners.sort_unstable();
+    assert_eq!(corners, [[10, 10], [10, 15], [15, 10], [15, 15]], "{r}");
+    // The default limit is 0.05 mm; 0.005 mm lets the edges pass.
+    assert_eq!(check_body(&mut s, json!({})), r);
+    assert_eq!(check_body(&mut s, json!({"tiny_mm": 0.005})), sound);
+    assert_eq!((&s.doc, s.design_token()), (&before, revision), "nothing is changed");
+}
+
+/// A body with a seam, a pole or a rounded corner has nothing wrong with it.
+#[test]
+fn check_body_finds_the_plain_shapes_sound() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 20, "base": [50, 0, 0], "body_name": "Cylinder"}));
+    run(&mut s, "solid.sphere", json!({"radius": 5, "center": [80, 0, 0], "body_name": "Sphere"}));
+    run(&mut s, "solid.cone", json!({"radius": 5, "height": 10, "base": [110, 0, 0], "body_name": "Cone"}));
+    run(&mut s, "solid.torus", json!({"major": 10, "minor": 2, "center": [150, 0, 0], "body_name": "Torus"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Rounded"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[10, 0, 20], [0, 10, 20], [0, 0, 10]], "radius": 2}));
+    let r = check_body(&mut s, json!({}));
+    assert_eq!((&r["verdict"], &r["complete"]), (&json!("sound"), &json!(true)), "{r}");
+    assert_eq!(r["bodies"].as_array().unwrap().len(), 5, "{r}");
+    assert!(r["bodies"].as_array().unwrap().iter().all(|b| b["closed"] == true), "{r}");
+}
+
+/// #39289: a 20 mm cube with its top face taken away is a surface body with four open edges round
+/// the opening, 4 x 20 = 80 mm: notes. The same five faces read from a file that calls them a closed
+/// solid should be closed, so the edges are errors.
+#[test]
+fn check_body_lists_open_edges_as_notes_or_errors() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Cube"}));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cube.step");
+    run(&mut s, "file.export_step", json!({"path": path}));
+    run(&mut s, "face.delete", json!({"body": "Cube", "faces": [[10, 10, 20]], "heal": false}));
+    let r = check_body(&mut s, json!({}));
+    assert_eq!((&r["verdict"], &r["complete"]), (&json!("usable"), &json!(true)), "{r}");
+    let body = &r["bodies"][0];
+    assert_eq!((&body["closed"], &body["errors"], &body["notes"]), (&json!(false), &json!(0), &json!(4)), "{r}");
+    let (count, total) = found(&r, "open_edge");
+    assert_eq!(count, 4, "{r}");
+    assert!(close(total, 80.0), "{r}");
+    assert!(body["findings"].as_array().unwrap().iter().all(|f| close(triple(&f["at"])[2], 20.0) && f["severity"] == "note"), "{r}");
+
+    // The file's closed shell without its first face.
+    let mut text = std::fs::read_to_string(&path).unwrap();
+    let shell = text.find("CLOSED_SHELL").unwrap();
+    let from = shell + text[shell..].find("(#").unwrap() + 1;
+    let to = from + text[from..].find(',').unwrap() + 1;
+    text.replace_range(from..to, "");
+    std::fs::write(&path, text).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path}));
+    let r = check_body(&mut s, json!({}));
+    assert_eq!((&r["verdict"], &r["complete"]), (&json!("errors"), &json!(true)), "{r}");
+    let body = &r["bodies"][0];
+    assert_eq!((&body["closed"], &body["errors"], &body["notes"]), (&json!(false), &json!(4), &json!(0)), "{r}");
+    let (count, total) = found(&r, "open_edge");
+    assert_eq!(count, 4, "{r}");
+    assert!(close(total, 80.0), "{r}");
+}
+
+/// `body` added to the design as `name`: one that no command makes.
+#[cfg(feature = "solidcore")]
+fn put(s: &mut Session, name: &str, body: solidcraft_kernel::Body) {
+    let last = s.model.results.last_mut().unwrap();
+    let mut next = (*last.state).clone();
+    next.bodies.push(solidcraft_doc::ModelBody::new(name.into(), body, last.id));
+    last.state = std::sync::Arc::new(next);
+}
+
+/// Three walls 10 mm long and 10 mm high that share the edge on the z axis: that edge is used three
+/// times, and is one `crowded_edge` 10 mm long, no open one. The three other sides of each wall
+/// are open, 9 x 10 = 90 mm.
+#[cfg(feature = "solidcore")]
+#[test]
+fn check_body_tells_an_edge_of_three_faces_from_an_open_one() {
+    use solidcraft_kernel::api::record::brep::{Loop, Region, Shell};
+    let mut s = Session::default();
+    for (i, end) in [[10.0, 0.0], [-10.0, 0.0], [0.0, 10.0]].into_iter().enumerate() {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": format!("S{i}")}));
+        let line = run(&mut s, "sketch.line", json!({"points": [[0, 0], end], "infer": false}))["curves"][0].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": format!("S{i}"), "curves": [line], "distance": 10, "body_name": format!("W{i}")}));
+    }
+    // Stitch joins two of the walls along the axis and leaves the third one's edge on it open: the
+    // record below puts the third wall on the shared edge.
+    run(&mut s, "surface.stitch", json!({"bodies": ["W0", "W1", "W2"]}));
+    let mut r = s.model.state().bodies[0].body.record().clone();
+    let on_axis = |p: [f64; 3]| p[0].abs() < 1e-9 && p[1].abs() < 1e-9;
+    let spines: Vec<usize> = (0..r.edges.len()).filter(|&e| r.edges[e].vertices.iter().all(|&v| on_axis(r.vertices[v as usize].point))).collect();
+    let [keep, gone] = spines[..] else { panic!("the shared edge and the open one: {spines:?}") };
+    assert_eq!((&r.edges[gone].curve, r.edges[gone].interval), (&r.edges[keep].curve, r.edges[keep].interval), "both run the same way");
+    let moved = r.edges[gone].vertices;
+    let onto = r.edges[keep].vertices;
+    for edge in &mut r.edges {
+        for v in &mut edge.vertices {
+            *v = moved.iter().position(|m| m == v).map_or(*v, |i| onto[i]);
+        }
+    }
+    for l in r.faces.iter_mut().flat_map(|f| &mut f.loops) {
+        let Loop::Edges { edges } = l else { panic!("a wall has no loop of one vertex") };
+        edges.iter_mut().filter(|u| u.edge as usize == gone).for_each(|u| u.edge = keep as u32);
+    }
+    let faces = r.shells.iter().flat_map(|shell| if let Shell::Faces { faces, .. } = shell { faces.clone() } else { Vec::new() }).collect();
+    r.shells = vec![Shell::Faces { faces, wires: Vec::new() }];
+    r.regions = vec![Region { shells: vec![0], void: false }];
+    put(&mut s, "Tee", solidcraft_kernel::Body::from_record(r.canonical().unwrap().brep).unwrap());
+
+    let r = check_body(&mut s, json!({"bodies": ["Tee"]}));
+    let (crowded, open) = (found(&r, "crowded_edge"), found(&r, "open_edge"));
+    assert_eq!((crowded.0, open.0), (1, 9), "{r}");
+    assert!(close(crowded.1, 10.0) && close(open.1, 90.0), "{r}");
+    let f = r["bodies"][0]["findings"].as_array().unwrap().iter().find(|f| f["kind"] == "crowded_edge").unwrap();
+    assert!(close3(triple(&f["at"]), [0.0, 0.0, 5.0]) && f["severity"] == "note", "{f}");
+}
+
+/// A body the kernel's check refuses, one corner of a cube half a millimetre from its edges' ends,
+/// has an error with the kernel's reason.
+#[cfg(feature = "solidcore")]
+#[test]
+fn check_body_gives_the_kernels_reason_for_a_body_it_refuses() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Good"}));
+    let mut record = s.model.state().bodies[0].body.record().clone();
+    record.vertices[0].point[2] += 0.5;
+    let refused = solidcraft_kernel::Body::from_record(record).unwrap();
+    let why = solidcraft_kernel::validity(&refused).record.unwrap_err();
+    assert!(why.starts_with("geometry: "), "{why}");
+    put(&mut s, "Refused", refused);
+    let r = check_body(&mut s, json!({}));
+    assert_eq!(r["verdict"], "errors", "{r}");
+    assert_eq!(r["bodies"][0], json!({"body": "Good", "closed": true, "errors": 0, "notes": 0, "findings": []}));
+    assert_eq!(r["bodies"][1]["findings"][0], json!({"kind": "invalid", "severity": "error", "why": why}), "{r}");
+}
+
+/// A body the kernel cannot check (one edge's tolerance is 2 mm, over the kernel's 1 mm) is not
+/// called sound: what could not be asked is listed with the kernel's reason.
+#[cfg(feature = "solidcore")]
+#[test]
+fn check_body_never_calls_a_body_sound_that_the_kernel_cannot_check() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Good"}));
+    let mut record = s.model.state().bodies[0].body.record().clone();
+    record.edges[0].tolerance = 2.0;
+    put(&mut s, "Loose", solidcraft_kernel::Body::from_record(record).unwrap());
+    let r = check_body(&mut s, json!({}));
+    assert_eq!((&r["verdict"], &r["complete"]), (&Value::Null, &json!(false)), "{r}");
+    let missing: Vec<(&Value, &str)> =
+        r["not_checked"].as_array().unwrap().iter().map(|m| (&m["body"], m["why"].as_str().unwrap().split(": ").next().unwrap())).collect();
+    let loose = json!("Loose");
+    let whys = ["the kernel's own check could not run", "whether two of its faces cross could not be checked"];
+    assert_eq!(missing, whys.map(|why| (&loose, why)), "{r}");
+    assert_eq!(check_body(&mut s, json!({"bodies": ["Good"]}))["verdict"], "sound");
+}
+
+/// A mesh body is named as not checked, and a design that holds one has no verdict, though the box
+/// beside it has nothing wrong with it.
+#[test]
+fn check_body_never_calls_a_mesh_body_sound() {
+    let mut s = mesh_box_session();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [50, 0, 0], "body_name": "Block"}));
+    let r = check_body(&mut s, json!({}));
+    assert_eq!((&r["verdict"], &r["complete"]), (&Value::Null, &json!(false)), "{r}");
+    assert_eq!(r["not_checked"], json!([{"body": "Mesh", "why": "a mesh body: only exact bodies are checked"}]));
+    assert_eq!(r["bodies"], json!([{"body": "Block", "closed": true, "errors": 0, "notes": 0, "findings": []}]));
+    assert_eq!(check_body(&mut s, json!({"bodies": "Block"}))["verdict"], "sound");
+}
+
+/// A placed part is checked where it stands: the pad's edges of a copy 100 mm along X are listed there.
+#[test]
+fn check_body_places_the_findings_in_the_world() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 0.01, "height": 5, "corner": [10, -0.01, 10], "operation": "join", "targets": ["Block"]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.copy", json!({"component": part["component"], "translate": [100, 0, 0]}));
+    let r = check_body(&mut s, json!({"bodies": ["Block (Part:2)"]}));
+    let mut x: Vec<i64> = r["bodies"][0]["findings"].as_array().unwrap().iter().map(|f| triple(&f["at"])[0].round() as i64).collect();
+    x.sort_unstable();
+    assert_eq!(x, [110, 110, 115, 115], "{r}");
+}
+
+/// A prism on a circle's 100 points has 300 edges, all of them under a limit of a kilometre: the
+/// first 200 are listed, and the number of all of them is given.
+#[test]
+fn check_body_cuts_a_long_list_and_says_how_long_it_is() {
+    let mut s = Session::default();
+    let points: Vec<[f64; 2]> = (0..100)
+        .map(|i| {
+            let a = f64::from(i) * std::f64::consts::TAU / 100.0;
+            [50.0 * a.det_cos(), 50.0 * a.det_sin()]
+        })
+        .collect();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": points, "infer": false, "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10}));
+    let r = check_body(&mut s, json!({"tiny_mm": 1.0e6}));
+    let body = &r["bodies"][0];
+    assert_eq!((&r["verdict"], &body["notes"], &body["findings_total"]), (&json!("usable"), &json!(300), &json!(300)), "{r}");
+    assert_eq!(body["findings"].as_array().unwrap().len(), 200);
+}
+
+/// A watch that says the work is cancelled from its `n`th question on.
+struct CancelledFrom {
+    n: usize,
+    asked: std::sync::atomic::AtomicUsize,
+}
+
+impl solidcraft_kernel::watch::Watch for CancelledFrom {
+    fn cancelled(&self) -> bool {
+        self.asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= self.n
+    }
+    fn progress(&self, _stage: &'static str, _done: usize, _total: usize) {}
+}
+
+/// Cancelled at any point, the check never says `sound` or `usable`, and says that it was cancelled.
+#[test]
+fn check_body_cancelled_anywhere_is_not_complete() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"}));
+    let (mut cancelled, mut n) = (0, 0);
+    loop {
+        let watch = std::sync::Arc::new(CancelledFrom { n, asked: Default::default() });
+        let r = solidcraft_kernel::watch::watching(watch.clone(), || check_body(&mut s, json!({})));
+        if watch.asked.load(std::sync::atomic::Ordering::Relaxed) <= n {
+            assert_eq!((&r["verdict"], &r["complete"]), (&json!("sound"), &json!(true)), "{r}");
+            break;
+        }
+        assert_eq!((&r["verdict"], &r["complete"]), (&Value::Null, &json!(false)), "from question {n}: {r}");
+        assert_eq!(r["not_checked"], json!([{"body": "Block", "why": "the check was cancelled"}]), "from question {n}");
+        cancelled += 1;
+        // Every question at first, then further and further apart.
+        n += 1 + n / 20;
+    }
+    assert!(cancelled > 12, "cancelled at each edge at least: {cancelled}");
+}
+
+#[test]
+fn check_body_refuses_hostile_input_in_every_mode() {
+    let id = "inspect.check_body";
+    let bad = [
+        json!({"bodies": ["missing"]}),
+        json!({"bodies": ["Block", "missing"]}),
+        json!({"bodies": 5}),
+        json!({"tiny_mm": 0}),
+        json!({"tiny_mm": -0.05}),
+        json!({"tiny_mm": "NaN"}),
+        json!({"tiny_mm": 1.1e6}),
+        json!({"tiny_mm": 1.0e300}),
+    ];
+    for mode in ParamCheck::ALL {
+        let mut s = Session { param_check: mode, ..Session::default() };
+        assert!(matches!(s.execute(id, &json!({})), Err(crate::EngineError::BadParams { .. })), "{mode:?}: nothing to check");
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+        for params in &bad {
+            assert!(matches!(s.execute(id, params), Err(crate::EngineError::BadParams { .. })), "{mode:?}: {params}");
+        }
+        for params in [json!({}), json!({"bodies": null, "tiny_mm": null}), json!({"bodies": []}), json!({"bodies": ["Block", "Block"]})] {
+            let r = run(&mut s, id, params);
+            assert_eq!((&r["verdict"], r["bodies"].as_array().unwrap().len()), (&json!("sound"), 1), "{mode:?}: {r}");
+        }
+    }
+}
+
+#[test]
+fn measure_summary_and_total_bbox_union_and_open_bodies() {
+    let mut s = Session { param_check: ParamCheck::Strict, ..Session::default() };
+    // Empty design omits total.bbox in both full and summary forms.
+    for params in [json!({}), json!({"summary": true})] {
+        let m = run(&mut s, "inspect.measure", params.clone());
+        matches::<MeasureResult>("inspect.measure", &m, false);
+        assert_eq!(m["body_count"], 0, "{params}: {m}");
+        assert!(m["total"].get("bbox").is_none(), "empty design must omit total.bbox: {params}: {m}");
+    }
+    // Two offset boxes: total.bbox is the exact union [0, -5, 0]..[30, 10, 15].
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 15, "corner": [20, -5, 0], "body_name": "B"}));
+    for params in [json!({}), json!({"summary": true})] {
+        let m = run(&mut s, "inspect.measure", params.clone());
+        matches::<MeasureResult>("inspect.measure", &m, false);
+        assert_eq!(m["body_count"], 2, "{params}: {m}");
+        assert_eq!(m["total"]["volume_mm3"].as_f64().map(f64::round), Some(2500.0), "{params}: {m}");
+        let min = m["total"]["bbox"]["min"].as_array().unwrap();
+        let max = m["total"]["bbox"]["max"].as_array().unwrap();
+        for (got, want) in min.iter().zip([0.0, -5.0, 0.0]).chain(max.iter().zip([30.0, 10.0, 15.0])) {
+            assert!((got.as_f64().unwrap() - want).abs() < 1e-6, "{params}: {m}");
+        }
+    }
+    // Open surface body preserves volume_mm3: null in summary mode (never fabricated 0.0).
+    let mut open = Session { param_check: ParamCheck::Strict, ..Session::default() };
+    run(&mut open, "sketch.create", json!({"plane": "XY"}));
+    run(&mut open, "sketch.line", json!({"points": [[0, 0], [10, 0]]}));
+    run(&mut open, "sketch.finish", json!({}));
+    run(&mut open, "surface.extrude", json!({"curves": ["l1"], "distance": 5}));
+    let m = run(&mut open, "inspect.measure", json!({"summary": true}));
+    matches::<MeasureResult>("inspect.measure", &m, false);
+    assert_eq!(m["body_count"], 1, "{m}");
+    assert_eq!(m["bodies"][0]["closed"], false, "{m}");
+    assert!(m["bodies"][0]["volume_mm3"].is_null(), "open body volume must stay null: {m}");
+    assert!(m["total"]["bbox"].is_object(), "{m}");
+    // Non-boolean summary is refused under Strict.
+    assert!(open.execute("inspect.measure", &json!({"summary": "yes"})).is_err());
 }

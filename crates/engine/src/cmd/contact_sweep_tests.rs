@@ -1,16 +1,13 @@
-use std::cell::Cell;
-use std::collections::BTreeMap;
-
 use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_doc::{Mat, apply_point};
-use solidcraft_geom::{Aabb3, Bvh, Mesh, MeshGeom};
+use solidcraft_geom::{Aabb3, Mesh, MeshGeom as _, Vec3Geom as _};
 use solidcraft_kernel::api::record::Vec3;
+use std::cell::Cell;
 
 use super::{
-    CachedBody, ContactDepth, ContactGeometry, ContactHits, DECIDED, Gap, MEASURED, Member, MemberKey, Outlines, PLACED, Placed, member_pair,
-    reach_box,
+    CachedBody, ContactDepth, ContactGeometry, ContactHits, DECIDED, GapWork, MEASURED, Member, MemberKey, Outlines, member_pair, reach_box,
 };
 use crate::{Result, Session};
 
@@ -34,6 +31,28 @@ fn slider() -> Session {
     run(&mut s, "contact.create", json!({"occurrences": ["A", "B"]}));
     s
 }
+/// #42845: a box that stands still 5 m away asks a turn of the bar for no more samples.
+#[test]
+fn a_still_body_far_away_does_not_slow_a_drag() {
+    let mut s = Session::default();
+    for (name, corner, size) in
+        [("Base", [-150, -150, -5], [300, 300, 5]), ("Bar", [-5, -5, 0], [70, 10, 8]), ("Far", [5000, 5000, 5000], [10, 10, 10])]
+    {
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "component.create", json!({"name": name}));
+        run(&mut s, "solid.box", json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2], "operation": "new"}));
+    }
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": "Base:1", "grounded": true}));
+    let at = json!({"occurrence": "Base:1", "point": [0, 0, 0], "z": [0, 0, 1]});
+    run(&mut s, "joint.as_built", json!({"type": "revolute", "a": "Base:1", "b": "Bar:1", "at": at, "name": "Hinge"}));
+    run(&mut s, "contact.enable_all", json!({}));
+    run(&mut s, "contact.enable_sets", json!({"enabled": true}));
+    let reply = run(&mut s, "joint.reach", json!({"occurrence": "Bar:1", "at": [65, 0, 4], "point": [32.5, 56.291651, 4]}));
+    assert!(reply.get("stopped_by_budget").is_none_or(Value::is_null), "{reply}");
+    assert!(reply["error_mm"].as_f64().unwrap() < 1e-3, "{reply}");
+}
+
 #[test]
 fn contact_depth_reads_the_solids_instead_of_their_meshes() {
     let s = slider();
@@ -59,9 +78,8 @@ fn contact_depth_reads_the_solids_instead_of_their_meshes() {
             let mut b = a;
             let shift = apply_point(&a, Vec3::new(x - 20.0, 2.0, 2.0));
             b[3] = [shift.x, shift.y, shift.z, 1.0];
-            let frames = geometry.bodies.iter().map(|body| if body.path == [moving] { b } else { a }).collect();
-            let placed = Placed::new(&geometry.bodies, frames);
-            let depth = geometry.depth(0, &placed, &mut 0, usize::MAX, None).unwrap_or_else(|error| panic!("{origin}, {sin}, {x}: {error}"));
+            let frames: Vec<_> = geometry.bodies.iter().map(|body| if body.path == [moving] { b } else { a }).collect();
+            let depth = geometry.depth(0, &frames, &mut 0, usize::MAX, None).unwrap_or_else(|error| panic!("{origin}, {sin}, {x}: {error}"));
             if let Some(expected) = expected {
                 assert!(depth.lower >= expected - precision && depth.lower <= expected + 1e-8, "{origin}, {sin}, {x}: {depth:?}");
                 assert!(expected <= depth.upper && depth.upper <= expected + precision, "{origin}, {sin}, {x}: {depth:?}");
@@ -264,8 +282,8 @@ fn contact_depth_of_contained_spheres_uses_their_radii() {
         let a = solidcraft_doc::IDENTITY;
         let mut b = a;
         b[3][0] = offset;
-        let placed = Placed::new(&geometry.bodies, vec![a, b]);
-        let depth = geometry.depth(0, &placed, &mut 0, usize::MAX, None).unwrap();
+        let frames = [a, b];
+        let depth = geometry.depth(0, &frames, &mut 0, usize::MAX, None).unwrap();
         if let Some(expected) = expected {
             assert!((depth.lower - expected).abs() < 1e-8 && depth.upper >= expected, "{offset}: {depth:?}");
             assert!(depth.upper <= depth.lower + depth.tolerance / 8.0, "{offset}: {depth:?}");
@@ -282,8 +300,8 @@ fn contact_depth_refuses_an_overflowing_placement() {
     let a = solidcraft_doc::IDENTITY;
     let mut b = a;
     b[0][0] = f64::MAX;
-    let placed = Placed::new(&geometry.bodies, vec![a, b]);
-    let error = geometry.depth(0, &placed, &mut 0, usize::MAX, None).unwrap_err();
+    let frames = [a, b];
+    let error = geometry.depth(0, &frames, &mut 0, usize::MAX, None).unwrap_err();
     assert_eq!(error.to_string(), "the operation failed: measure: invalid argument");
 }
 
@@ -1271,17 +1289,6 @@ thread_local! {
     static REF_MEASURED: Cell<usize> = const { Cell::new(0) };
 }
 
-fn old_placed(g: &ContactGeometry, s: &Session) -> Result<Vec<Mesh>> {
-    g.bodies
-        .iter()
-        .map(|body| {
-            let frame = ContactGeometry::frame_in(body, &s.doc)?;
-            let positions = body.mesh.positions.iter().map(|p| apply_point(&frame, *p)).collect();
-            Ok(Mesh { positions, triangles: body.mesh.triangles.clone(), ..Mesh::default() })
-        })
-        .collect()
-}
-
 fn uncached<T>(g: &ContactGeometry, check: impl FnOnce(&ContactGeometry) -> T) -> T {
     let before = measured();
     let fresh = ContactGeometry { bodies: g.bodies.clone(), pairs: g.pairs.clone(), step: g.step, measured: Default::default() };
@@ -1373,17 +1380,6 @@ fn checks_on_random_drives_match_fresh_measurements() {
             value = (rng.draw() % 851) as f64 / 10.0 - 40.0;
         }
         drive(&mut s, json!(value));
-        // Placing: the same frames and meshes.
-        let placed = g.place(&s).unwrap();
-        assert_eq!(placed.frames, g.frames(&s).unwrap());
-        let old = old_placed(&g, &s).unwrap();
-        assert_eq!(placed.frames.len(), old.len());
-        for (i, y) in old.iter().enumerate() {
-            let (x, _) = placed.mesh(i).unwrap();
-            let bits = |m: &Mesh| m.positions.iter().flat_map(|p| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]).collect::<Vec<_>>();
-            assert_eq!(bits(x), bits(y), "step {step}");
-            assert_eq!(x.triangles, y.triangles, "step {step}");
-        }
         let budget = match rng.draw() % 3 {
             0 => usize::MAX,
             1 => super::MAX_WORK,
@@ -1447,12 +1443,11 @@ fn only_frames_the_same_to_the_bit_reuse_a_measure() {
         ("NaN again", with(post, &|m: &mut Mat| m[3][0] = f64::NAN), false),
     ];
     for (what, frames, reused) in cases {
-        let placed = Placed::new(&g.bodies, frames);
         let (before, ref_before) = (measured(), ref_measured());
         for i in 0..g.pairs.len() {
             let (mut new_work, mut old_work) = (0, 0);
-            let new = g.depth(i, &placed, &mut new_work, usize::MAX, None).map(bracket_bits);
-            let old = uncached(&g, |fresh| fresh.depth(i, &placed, &mut old_work, usize::MAX, None)).map(bracket_bits);
+            let new = g.depth(i, &frames, &mut new_work, usize::MAX, None).map(bracket_bits);
+            let old = uncached(&g, |fresh| fresh.depth(i, &frames, &mut old_work, usize::MAX, None)).map(bracket_bits);
             same(&new, &old, &format!("{what}: pair {i}"));
             assert_eq!(new_work, old_work, "{what}: pair {i}");
         }
@@ -1533,105 +1528,105 @@ fn still_pairs_are_measured_once_over_a_drive() {
     assert!(measured() * 10 <= ref_measured());
 }
 
-// ---- Meshes placed only where a pair needs them ----
+// ---- Pair gaps ----
 
-/// The gaps as they were measured with every mesh placed at each check.
-fn old_gaps(g: &ContactGeometry, s: &Session, cutoff: f64, work: &mut usize, budget: usize) -> Result<Vec<Gap>> {
-    let meshes = old_placed(g, s)?;
-    let tris: Vec<Vec<[Vec3; 3]>> = meshes.iter().map(|m| m.triangles.iter().filter_map(|t| m.tri(t)).collect()).collect();
-    let boxes: Vec<Aabb3> = meshes.iter().map(Mesh::bounds).collect();
-    let mut trees: Vec<Option<Bvh>> = vec![None; meshes.len()];
-    let mut nearest: BTreeMap<(MemberKey, MemberKey), Gap> = BTreeMap::new();
-    for (a, b, oa, ob) in &g.pairs {
-        let key = member_pair(&oa.0, &ob.0);
-        let limit = nearest.get(&key).map_or(cutoff, |g| g.mm.min(cutoff));
-        if super::box_distance(&boxes[*a], &boxes[*b]) > limit {
-            continue;
-        }
-        if trees[*b].is_none() {
-            *work = work.saturating_add(tris[*b].len());
-            trees[*b] = Some(Bvh::new(&tris[*b].iter().map(super::tri_box).collect::<Vec<_>>()));
-        }
-        let tree = trees[*b].as_ref().unwrap();
-        let Some((mm, pa, pb)) = super::mesh_gap(&tris[*a], &tris[*b], tree, &boxes[*a], &boxes[*b], limit, work, budget)? else { continue };
-        nearest.insert(key, Gap { a: oa.clone(), b: ob.clone(), mm, at: (pa, pb), bodies: (*a, *b) });
-    }
-    let mut out: Vec<Gap> = nearest.into_values().collect();
-    out.sort_by(|x, y| x.mm.total_cmp(&y.mm));
-    Ok(out)
-}
-
-/// A gap with its numbers as bits: the members, the distance and the points, and the bodies.
-type GapBits = (Member, Member, [u64; 7], (usize, usize));
-
-fn gap_bits(r: Result<Vec<Gap>>) -> Result<Vec<GapBits>> {
-    let bits = |g: &Gap| [g.mm, g.at.0.x, g.at.0.y, g.at.0.z, g.at.1.x, g.at.1.y, g.at.1.z].map(f64::to_bits);
-    r.map(|v| v.into_iter().map(|g| (g.a.clone(), g.b.clone(), bits(&g), g.bodies)).collect())
-}
-
-fn meshes_placed() -> usize {
-    PLACED.with(Cell::get)
-}
-
-/// Random drives, cutoffs and budgets: the gaps, their errors and their work are those of placing
-/// every mesh at each check.
 #[test]
-fn gaps_on_random_drives_answer_as_placing_every_mesh_did() {
-    let (mut s, g) = rig();
-    let mut rng = Lcg(19_600);
-    let (mut errors, mut found) = (0, 0);
-    for step in 0..80 {
-        let value = (rng.draw() % 851) as f64 / 10.0 - 40.0;
-        drive(&mut s, json!(value));
-        let cutoff = match rng.draw() % 4 {
-            0 => f64::INFINITY,
-            1 => 1e-4,
-            // The slider stands 2 above the plate.
-            2 => 2.0,
-            _ => (rng.draw() % 300) as f64 / 10.0,
-        };
-        let budget = if rng.draw().is_multiple_of(2) { usize::MAX } else { (rng.draw() % 400) as usize };
-        let (mut new_work, mut old_work) = (0, 0);
-        let new = gap_bits(g.gaps(&s, cutoff, &mut new_work, budget));
-        let old = gap_bits(old_gaps(&g, &s, cutoff, &mut old_work, budget));
-        same(&new, &old, &format!("gaps at step {step}, cutoff {cutoff}, budget {budget}"));
-        assert_eq!(new_work, old_work, "gaps work at step {step}");
-        errors += usize::from(new.is_err());
-        found += new.as_ref().map_or(0, Vec::len);
+fn curved_pair_gap_uses_the_solid_boundaries_at_the_cutoff() {
+    let mut s = Session::default();
+    for (name, center) in [("A", [0, 0, 0]), ("B", [15, 20, 0])] {
+        part(&mut s, name, &[("solid.sphere", json!({"radius": 10, "center": center}))]);
     }
-    assert!(errors > 0 && found > 0, "{errors} errors, {found} gaps");
+    run(&mut s, "contact.create", json!({"occurrences": ["A", "B"]}));
+    let geometry = ContactGeometry::new(&s).unwrap();
+    assert_eq!(geometry.bodies.len(), 2);
+    for cached in &geometry.bodies {
+        assert_eq!(cached.body.face_count(), 1);
+        assert_eq!(cached.body.edge_count(), 1);
+        assert_eq!(cached.body.vertex_count(), 2);
+        assert_eq!(cached.body.shell_count(), 1);
+    }
+
+    // The centres are 25 mm apart by the 15-20-25 right triangle.
+    // The two radii leave 5 mm along the line of centres.
+    let gap = 5.0;
+    let margin = 1e-5;
+    let mut work = GapWork::new(usize::MAX);
+    let measured = geometry.gaps_within(&s, f64::INFINITY, &mut work).unwrap();
+    assert_eq!(work.accuracy.method(), "brep");
+    assert_eq!(measured.len(), 1);
+    assert!((measured[0].mm - gap).abs() <= margin, "distance {}", measured[0].mm);
+    let m = &measured[0];
+    let (a, b) = match (m.a.1.as_str(), m.b.1.as_str()) {
+        ("A:1", "B:1") => m.at,
+        ("B:1", "A:1") => (m.at.1, m.at.0),
+        names => panic!("unexpected pair {names:?}"),
+    };
+    assert!((a.dist(b) - gap).abs() <= margin);
+    assert!((a.len() - 10.0).abs() <= 1e-8, "point on A: {a:?}");
+    assert!((b.dist(Vec3::new(15.0, 20.0, 0.0)) - 10.0).abs() <= 1e-8, "point on B: {b:?}");
+    let below = geometry.gaps_within(&s, gap - margin, &mut work).unwrap();
+    assert!(below.is_empty(), "the gap is outside the lower cutoff");
+    let above = geometry.gaps_within(&s, gap + margin, &mut work).unwrap();
+    assert_eq!(above.len(), 1, "the gap is inside the upper cutoff");
+
+    let mut work = GapWork { solid_polls: 0, ..GapWork::new(usize::MAX) };
+    let fallback = geometry.gaps_within(&s, gap + 1.0, &mut work).unwrap();
+    assert_eq!(fallback.len(), 1);
+    assert_eq!(work.accuracy.method(), "mesh");
+    let error = (fallback[0].mm - gap).abs();
+    assert!(error > margin && error <= work.accuracy.error, "{error} vs {}", work.accuracy.error);
+    assert!(geometry.gaps_within(&s, gap - 1.0, &mut work).unwrap().is_empty());
 }
 
-/// Parts apart from each other have no mesh placed, and parts held still in each other none after
-/// their first measure.
 #[test]
-fn only_pairs_near_each_other_have_their_meshes_placed() {
-    let s = slider();
-    let g = ContactGeometry::new(&s).unwrap();
-    let before = meshes_placed();
-    assert!(g.gaps(&s, 1e-3, &mut 0, usize::MAX).unwrap().is_empty());
-    let (hits, complete) = g.hits(&s, &mut 0, usize::MAX, true).unwrap();
-    assert!(hits.is_empty() && complete);
-    let depths = g.depths(&s, &mut 0, usize::MAX, None).unwrap();
-    assert_eq!(depths.len(), 1);
-    assert!(depths.iter().all(|d| d.upper <= d.tolerance));
-    assert_eq!(meshes_placed(), before, "apart: nothing placed");
-    assert_eq!(g.gaps(&s, f64::INFINITY, &mut 0, usize::MAX).unwrap().len(), 1);
-    assert_eq!(meshes_placed(), before + 2, "asked how far: both placed, once");
-
-    let (mut s, g) = rig();
-    let before_hits = meshes_placed();
-    g.hits(&s, &mut 0, usize::MAX, true).unwrap();
-    assert_eq!(meshes_placed(), before_hits, "overlap depth reads the solids");
-    // The plate, the post and the stop in it; the slider's box is clear of them.
-    let first = meshes_placed();
-    for k in 0..10_u32 {
-        drive(&mut s, json!(f64::from(k)));
-        let (hits, complete) = g.hits(&s, &mut 0, usize::MAX, true).unwrap();
-        assert_eq!(hits.len(), 2);
-        assert!(complete);
+fn gaps_on_driven_boxes_respect_the_cutoff_and_work_limit() {
+    let (mut s, geometry) = rig();
+    // Turn the plate and posts into a table of exact gap values. Both posts
+    // intersect the plate, while the slider is always 2 mm above the plate.
+    let precision = geometry.gap_precision();
+    for travel in [-40.0_f64, -35.0, -30.0, -15.0, 0.0, 25.0, 40.0, 45.0] {
+        drive(&mut s, json!(travel));
+        let slider_to = |lo: f64, hi: f64| (lo - (45.0 + travel)).max(35.0 + travel - hi).max(0.0);
+        let expected = [
+            (["Base:1", "Post:1"], 0.0),
+            (["Base:1", "Slider:1"], 2.0),
+            (["Base:1", "Stop:1"], 0.0),
+            (["Post:1", "Slider:1"], slider_to(10.0, 20.0)),
+            (["Post:1", "Stop:1"], 50.0),
+            (["Slider:1", "Stop:1"], slider_to(70.0, 80.0)),
+        ];
+        for cutoff in [0.001, 2.0, f64::INFINITY] {
+            let gaps = geometry.gaps_within(&s, cutoff, &mut GapWork::new(usize::MAX)).unwrap();
+            assert_eq!(gaps.len(), expected.iter().filter(|(_, mm)| *mm <= cutoff).count(), "{travel}, cutoff {cutoff}");
+            assert!(gaps.windows(2).all(|pair| pair[0].mm <= pair[1].mm));
+            let mut seen = std::collections::BTreeSet::new();
+            for gap in gaps {
+                let mut names = [gap.a.1.as_str(), gap.b.1.as_str()];
+                names.sort_unstable();
+                assert!(seen.insert(names.map(str::to_owned)), "duplicate body pair {names:?}");
+                let (_, mm) = expected.iter().find(|(pair, _)| *pair == names).expect("known body pair");
+                assert!(*mm <= cutoff && (gap.mm - mm).abs() <= precision, "{travel}, cutoff {cutoff}, {names:?}: {} vs {mm}", gap.mm);
+            }
+        }
     }
-    assert_eq!(meshes_placed(), first, "still pairs: answered without placing a mesh");
+
+    match geometry.gaps_within(&s, f64::INFINITY, &mut GapWork::new(0)) {
+        Err(e) => assert_eq!(super::ran_out(&e), Some("work")),
+        Ok(_) => panic!("a gap search needs kernel work"),
+    }
+}
+
+#[test]
+fn a_proved_contact_survives_an_undecided_later_pair() {
+    let (s, geometry) = rig();
+    let cutoff = 100.0;
+    let mut first = GapWork { solid_polls: 0, ..GapWork::new(usize::MAX) };
+    assert_eq!(geometry.only(0).gaps_within(&s, cutoff, &mut first).unwrap().len(), 1);
+    assert!(first.spent > 0);
+    let limited = || GapWork { solid_polls: 0, ..GapWork::new(first.spent) };
+    let error = geometry.gaps_within(&s, cutoff, &mut limited()).err().unwrap();
+    assert_eq!(super::ran_out(&error), Some("work"));
+    assert!(geometry.contact_gap(&s, cutoff, &mut limited()).unwrap().is_some());
 }
 
 /// The box a placed mesh is looked for in, made from the body's exact box, holds every point of the
@@ -1683,6 +1678,41 @@ fn a_reach_box_holds_every_placed_point() {
         kept.exact_box = Aabb3::EMPTY;
         assert!(whole(&reach_box(&kept, &solidcraft_doc::IDENTITY)));
     }
+}
+
+#[test]
+fn gaps_and_depth_use_only_solids_after_contact_setup() {
+    let s = slider();
+    let mut geometry = ContactGeometry::new(&s).unwrap();
+    for cached in &mut geometry.bodies {
+        cached.mesh = std::sync::Arc::new(Mesh::default());
+    }
+    let mut work = GapWork::new(0);
+    assert!(geometry.gaps_within(&s, 1e-3, &mut work).unwrap().is_empty());
+    assert_eq!(work.spent, 0, "apart: no mesh distance work");
+    let (hits, complete) = geometry.hits(&s, &mut 0, usize::MAX, true).unwrap();
+    assert!(hits.is_empty() && complete);
+    let depths = geometry.depths(&s, &mut 0, usize::MAX, None).unwrap();
+    assert_eq!(depths.len(), 1);
+    assert!(depths.iter().all(|d| d.upper <= d.tolerance));
+    assert_eq!(geometry.gaps_within(&s, f64::INFINITY, &mut GapWork::new(usize::MAX)).unwrap().len(), 1);
+}
+
+#[test]
+fn a_body_inside_another_has_zero_solid_gap() {
+    let mut s = Session::default();
+    part(&mut s, "A", &[block([0.0; 3], [10.0; 3], "new")]);
+    part(&mut s, "B", &[block([3.0; 3], [7.0; 3], "new")]);
+    run(&mut s, "contact.create", json!({"occurrences": ["A", "B"]}));
+    let geometry = ContactGeometry::new(&s).unwrap();
+    // The boundaries are 3 mm apart, but the smaller solid is entirely in the
+    // larger one. Their material distance is zero, even at a cutoff of zero.
+    let gaps = geometry.gaps_within(&s, 0.0, &mut GapWork::new(usize::MAX)).unwrap();
+    assert_eq!(gaps.len(), 1);
+    assert_eq!(gaps[0].mm, 0.0);
+    assert_eq!(gaps[0].at.0, gaps[0].at.1);
+    let point = gaps[0].at.0;
+    assert!([point.x, point.y, point.z].into_iter().all(|coordinate| (3.0..=7.0).contains(&coordinate)), "{point:?}");
 }
 
 // ---- Bench ----
@@ -2305,5 +2335,140 @@ fn a_part_pressed_into_what_it_rests_on_measures_its_rest_once() {
         let (value, stopped) = drive(&mut s, json!(rest - 0.01));
         assert!(stopped && value == rest, "{value}, at rest at {rest}");
         assert_eq!(super::counts::take_rests(), 1);
+    }
+}
+
+/// A bar on a hinge at the origin, about z, on a grounded base, a rib (20 to 250 along x, 2 wide)
+/// fillet-welded onto the bar's top, and a grounded post (5 x 30, its near face at y = 200) that the
+/// rib reaches and the bar does not. Contact sets are on, with none made.
+fn rib_welded_to_a_hinged_bar() -> Session {
+    let mut s = Session::default();
+    for (name, corner, size) in [
+        ("Base", [-150.0, -150.0, -5.0], [300, 300, 5]),
+        ("Bar", [-5.0, -5.0, 0.0], [70, 10, 8]),
+        ("Rib", [20.0, -1.0, 8.0], [230, 2, 20]),
+        ("Post", [-2.5, 200.0, 0.0], [5, 30, 40]),
+    ] {
+        part(&mut s, name, &[("solid.box", json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2], "body_name": name}))]);
+    }
+    run(&mut s, "component.activate", json!({"component": 0}));
+    for name in ["Base:1", "Post:1"] {
+        run(&mut s, "occurrence.ground", json!({"occurrence": name, "grounded": true}));
+    }
+    let at = json!({"occurrence": "Base:1", "point": [0, 0, 0], "z": [0, 0, 1]});
+    run(&mut s, "joint.as_built", json!({"type": "revolute", "a": "Base:1", "b": "Bar:1", "at": at, "name": "Joint"}));
+    fillet_weld(&mut s, ("Bar", [0.0, 0.0, 1.0], [35.0, -3.0, 8.0]), ("Rib", [0.0, -1.0, 0.0], [35.0, -1.0, 18.0]));
+    run(&mut s, "contact.enable_sets", json!({"enabled": true}));
+    s
+}
+
+/// A fillet weld between two faces, each given by its body, its normal and a point on it.
+fn fillet_weld(s: &mut Session, a: (&str, [f64; 3], [f64; 3]), b: (&str, [f64; 3], [f64; 3])) {
+    let world = s.world_state().unwrap();
+    let face = |(name, n, p): (&str, [f64; 3], [f64; 3])| {
+        let body = &world.body(name).unwrap_or_else(|| panic!("no {name}")).body;
+        let index =
+            (0..body.face_count()).find(|&f| body.face_square_level(f, n.into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9)).unwrap();
+        json!({"face": p, "body": name, "index": index})
+    };
+    let line = [face(a), face(b)];
+    run(s, "weld.create", json!({"weld_type": "fillet", "size": {"a": 1}, "picks": {"line": line}}));
+}
+
+/// Where the point `p` of `name`, as built, is now.
+fn now_at(s: &Session, name: &str, p: [f64; 3]) -> Vec3 {
+    apply_point(&solidcraft_doc::joints::occurrence_world(&s.doc, occurrence(s, name)), p.into())
+}
+
+/// The angle at which the rib's leading side, 1 off its middle line, meets the post's near edge at
+/// (2.5, 200): 88.997 deg.
+fn rib_meets_post() -> f64 {
+    200_f64.det_atan2(2.5) - (1.0 / 200_f64.det_hypot(2.5)).det_asin()
+}
+
+/// #43799: with contact sets on, a part welded to the one a drive or a drag turns goes with it.
+#[test]
+fn a_welded_part_goes_with_a_driven_or_dragged_one_with_contact_sets_on() {
+    let turned = Vec3::new(125.0, 125.0 * 3_f64.sqrt(), 18.0);
+    let mut s = rib_welded_to_a_hinged_bar();
+    let (angle, stopped) = drive(&mut s, json!("60 deg"));
+    assert!(!stopped && (angle - 60_f64.to_radians()).abs() < 1e-9, "{angle}");
+    let end = now_at(&s, "Rib", [250.0, 0.0, 18.0]);
+    assert!((end - turned).len() < 1e-6, "driven: {end:?}");
+
+    let mut s = rib_welded_to_a_hinged_bar();
+    let to = [32.5, 32.5 * 3_f64.sqrt(), 4.0];
+    let reply = run(&mut s, "joint.reach", json!({"occurrence": "Bar:1", "at": [65, 0, 4], "point": to}));
+    assert!(reply["error_mm"].as_f64().unwrap() < 1e-3, "{reply}");
+    let end = now_at(&s, "Rib", [250.0, 0.0, 18.0]);
+    assert!((end - turned).len() < 1e-2, "dragged: {end:?}");
+}
+
+/// The welded rib and the post in a contact set: a drive or a drag of the bar stops where the rib
+/// meets the post. A full turn, which would bring the rib back to where it started, stops there too.
+#[test]
+fn a_part_welded_to_a_driven_one_stops_it_at_its_contact() {
+    let want = rib_meets_post();
+    assert!((want.to_degrees() - 88.997_4).abs() < 1e-4, "{}", want.to_degrees());
+    for to in ["90 deg", "360 deg"] {
+        let mut s = rib_welded_to_a_hinged_bar();
+        run(&mut s, "contact.create", json!({"occurrences": ["Rib:1", "Post:1"]}));
+        let (angle, stopped) = drive(&mut s, json!(to));
+        let gap = (want - angle) * 200.0;
+        assert!(stopped && gap > -1e-6 && gap < 2e-3, "to {to}: {} deg, {gap} mm short", angle.to_degrees());
+    }
+    let mut s = rib_welded_to_a_hinged_bar();
+    run(&mut s, "contact.create", json!({"occurrences": ["Rib:1", "Post:1"]}));
+    let to = [-32.5, 32.5 * 3_f64.sqrt(), 4.0];
+    let reply = run(&mut s, "joint.reach", json!({"occurrence": "Bar:1", "at": [65, 0, 4], "point": to}));
+    assert!(reply["stopped_by_contact"].is_object(), "{reply}");
+    let angle = s.doc.assembly.joints.iter().find(|j| j.name == "Joint").unwrap().values[0];
+    let gap = (want - angle) * 200.0;
+    assert!(gap > -1e-6 && gap < 2e-3, "dragged: {} deg, {gap} mm short", angle.to_degrees());
+}
+
+/// A bar also welded to the grounded base is held: a drive leaves every part where it leaves it with
+/// contact sets off, which is where it was.
+#[test]
+fn a_bar_welded_to_the_ground_is_held_with_contact_sets_on_as_with_them_off() {
+    let mut ends = Vec::new();
+    for enabled in [false, true] {
+        let mut s = rib_welded_to_a_hinged_bar();
+        fillet_weld(&mut s, ("Base", [0.0, 0.0, 1.0], [35.0, -20.0, 0.0]), ("Bar", [0.0, -1.0, 0.0], [35.0, -5.0, 4.0]));
+        run(&mut s, "contact.enable_sets", json!({"enabled": enabled}));
+        let reply = s.execute("joint.drive", &json!({"joint": "Joint", "value": "60 deg"})).map_err(|e| e.to_string());
+        let (bar, rib) = (now_at(&s, "Bar", [65.0, 0.0, 4.0]), now_at(&s, "Rib", [250.0, 0.0, 18.0]));
+        assert!((bar - Vec3::new(65.0, 0.0, 4.0)).len() < 1e-6, "sets {enabled}: {bar:?} {reply:?}");
+        assert!((rib - Vec3::new(250.0, 0.0, 18.0)).len() < 1e-6, "sets {enabled}: {rib:?} {reply:?}");
+        ends.push(reply.map(|r| r["moved"].clone()));
+    }
+    assert_eq!(ends[0], ends[1]);
+}
+
+/// Two boxes welded to each other 5 m from the hinge, joined to nothing, grounded or not, ask a turn of
+/// the bar for no more positions than the design without them, and leave it where it was.
+#[test]
+fn a_welded_pair_far_away_does_not_slow_a_drive() {
+    let turn = |pair: Option<bool>| {
+        let mut s = rib_welded_to_a_hinged_bar();
+        if let Some(grounded) = pair {
+            for (name, z) in [("Foot", 5000.0), ("Block", 5010.0)] {
+                let size = if name == "Foot" { 40.0 } else { 10.0 };
+                let corner = [5000.0 - size / 2.0, 5000.0 - size / 2.0, z];
+                part(&mut s, name, &[("solid.box", json!({"corner": corner, "length": size, "width": size, "height": 10, "body_name": name}))]);
+                run(&mut s, "component.activate", json!({"component": 0}));
+                run(&mut s, "occurrence.ground", json!({"occurrence": format!("{name}:1"), "grounded": grounded}));
+            }
+            fillet_weld(&mut s, ("Foot", [0.0, 0.0, 1.0], [5000.0, 4990.0, 5010.0]), ("Block", [0.0, -1.0, 0.0], [5000.0, 4995.0, 5015.0]));
+            assert_eq!(s.doc.weld_joints(&s.model.state(), &[]).len(), 2, "the rib's and the pair's");
+        }
+        run(&mut s, "contact.enable_all", json!({}));
+        let (checked, even, reply) = checks_of(&mut s, "Joint", 60.0);
+        (checked, even, reply["values"].clone(), reply["stopped_by_contact"].clone())
+    };
+    let alone = turn(None);
+    assert!(alone.3.is_null() && alone.0 > 0, "{alone:?}");
+    for grounded in [true, false] {
+        assert_eq!(turn(Some(grounded)), alone, "grounded: {grounded}");
     }
 }

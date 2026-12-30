@@ -194,6 +194,10 @@ const FILE_EXTENSIONS: &[&str] = &[
     "csv",
     "step",
     "stp",
+    "stpz",
+    "stepz",
+    "gz",
+    "stpx",
     "iges",
     "igs",
     "stl",
@@ -265,6 +269,7 @@ fn reads_only(id: &str) -> bool {
                 | "library.entry.status"
                 | "library.entry.picks"
                 | "motion.load_case"
+                | "canvas.check_dimensions"
         )
 }
 

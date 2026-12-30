@@ -243,8 +243,15 @@ fn flat_document(doc: &Document, bodies: &BTreeSet<&str>, left_out: &mut Vec<Str
     flat.edgeless_bodies.retain(keep);
     flat.triangle_edge_bodies.retain(keep);
     flat.massless_bodies.retain(keep);
+    flat.body_masses.retain(|b, _| keep(b));
     flat.appearances.bodies.retain(|b, _| keep(b));
     flat.appearances.faces.retain(|f| keep(&f.body));
+    flat.identification.bodies.retain(|b, _| keep(b));
+    // The root's and the components' stay: the assembly goes along.
+    let colored = std::mem::take(&mut flat.identification.features).len();
+    if colored > 0 {
+        left_out.push(format!("the identification colours of {colored} feature{}", if colored == 1 { "" } else { "s" }));
+    }
     let v = &mut flat.visibility;
     v.hidden_sketches.clear();
     v.hidden_sketch_copies.clear();

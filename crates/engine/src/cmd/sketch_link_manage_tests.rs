@@ -1556,3 +1556,50 @@ fn numbered_projection_reopens_after_a_rigid_move() {
     assert_eq!(actual.curves, expected.curves);
     assert_eq!(actual.link_curves(&actual.links[0].id).len(), 4);
 }
+
+/// Deleting one curve or one point of a text's outlines really deletes it: what is left of that
+/// text becomes plain geometry. Kept as a text, it was rebuilt whole right after the delete.
+#[test]
+fn deleting_part_of_a_text_removes_it_and_leaves_the_rest_as_plain_curves() {
+    let mut s = Session::default();
+    let sketch = run(&mut s, "sketch.create", json!({"plane":"XY"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.text", json!({"text":"L","at":[0,0],"height":10}));
+    run(&mut s, "sketch.text", json!({"text":"T","at":[40,0],"height":10}));
+    let read = |s: &Session| s.model.state().sketch(sketch).unwrap().sketch.clone();
+    let before = read(&s);
+    let (first, second) = (before.links[0].id.clone(), before.links[1].id.clone());
+    let outline: Vec<String> = before.link_curves(&first).iter().map(|c| before.curves[*c].id.clone()).collect();
+    let other = before.link_curves(&second).len();
+    assert!(outline.len() > 2 && other > 2, "{outline:?} {other}");
+
+    let r = run(&mut s, "sketch.delete", json!({"entities":[outline[0]]}));
+    assert_eq!(r["deleted"], 1, "{r}");
+    let after = read(&s);
+    assert_eq!(after.curves.len(), before.curves.len() - 1, "one curve is gone");
+    assert!(after.curve_index(&outline[0]).is_none());
+    for id in &outline[1..] {
+        let c = after.curve_index(id).unwrap_or_else(|| panic!("`{id}` went too"));
+        assert_eq!(after.curves[c].link, None, "`{id}` is plain geometry");
+    }
+    assert!(after.link(&first).is_none(), "the text it was part of is no longer a text");
+    assert_eq!(after.link_curves(&second).len(), other, "the other text stays a text");
+
+    // A point takes the curves ending at it.
+    let point = {
+        let c = after.link_curves(&second)[0];
+        after.points[after.curves[c].kind.ends().unwrap().0].id.clone()
+    };
+    // As the app's Delete key asks for it: what a projection would keep linked, a text cannot.
+    let r = run(&mut s, "sketch.delete", json!({"entities":[point],"preserve_projection_link":true}));
+    assert_eq!(r["broken_links"][0]["link"], second.as_str(), "the text broken off is listed: {r}");
+    let last = read(&s);
+    assert!(last.point_index(&point).is_none(), "the point is gone");
+    assert!(last.curves.len() < after.curves.len(), "and the curves ending at it");
+    assert!(last.links.is_empty(), "{:?}", last.links);
+
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    let undone = read(&s);
+    assert_eq!(undone.curves, before.curves);
+    assert_eq!(undone.links.len(), 2);
+}
