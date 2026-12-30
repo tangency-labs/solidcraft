@@ -966,6 +966,8 @@ fn offscreen_layers(
         slot: Arc::new(Mutex::new(Some(scene))),
         sketch_key: u64::from(sketch.is_some()),
         sketch_slot: Arc::new(Mutex::new(sketch)),
+        grid_key: 0,
+        grid_slot: Default::default(),
         hl_key: u64::from(highlight.is_some()),
         hl_slot: Arc::new(Mutex::new(highlight)),
         pv_key: u64::from(preview.is_some()),

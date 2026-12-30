@@ -1243,6 +1243,11 @@ pub struct Sketch {
     /// coordinates. A paste can request this independently of the plane's captured placement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plane_translation: Option<Vec3>,
+    /// Of an annotation plane on a face: where the plane's component stood in the design when the plane was put
+    /// there. That plane is saved in the design's frame, and the sketch is projected in the component's. None: the
+    /// component stood at its own origin, or an older build saved the plane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plane_placement: Option<[[f64; 4]; 4]>,
     /// The plane the 2D geometry lies on, in the drawn 3D curves' component coordinates, as the
     /// document last resolved it (#10616): a 3D point on a 2D point or curve is placed through it.
     /// Not saved; set when the sketch's links are refreshed.
@@ -1288,6 +1293,7 @@ impl Sketch {
             wire_constraints,
             wires_joined,
             plane_translation: _, // Already included in the resolved frame.
+            plane_placement: _,   // So is this.
             equations,
             counters: _,
             offset_leftovers: _,
@@ -1347,6 +1353,7 @@ impl Sketch {
             wire_constraints: Vec::new(),
             wires_joined: false,
             plane_translation: None,
+            plane_placement: None,
             frame: SketchFrame(None),
             equations: Vec::new(),
             counters: Default::default(),
@@ -2456,6 +2463,18 @@ impl Sketch {
             .any(|(major, minor)| major.is_some_and(|(line, _)| line == l) || minor.is_some_and(|(line, ..)| line == l))
     }
 
+    /// For each point, one point that stands for all those coincident constraints make one with it:
+    /// two points are one place where these are equal.
+    pub fn coincident_groups(&self) -> Vec<usize> {
+        let mut root: Vec<usize> = (0..self.points.len()).collect();
+        for c in &self.constraints {
+            if let ConstraintKind::Coincident { p, q } = c.kind {
+                union(&mut root, p, q);
+            }
+        }
+        (0..root.len()).map(|p| find(&mut root, p)).collect()
+    }
+
     /// The curves joined end to end with curve `ci` (through shared or coincident end points),
     /// `ci` first, then the others in sketch order: what a double-click selects. An ellipse and
     /// its construction axes count as joined, as a rectangle's edges and its diagonals are.
@@ -2463,15 +2482,9 @@ impl Sketch {
         if ci >= self.curves.len() {
             return Vec::new();
         }
-        // Points made one by coincident constraints.
-        let mut root: Vec<usize> = (0..self.points.len()).collect();
-        for c in &self.constraints {
-            if let ConstraintKind::Coincident { p, q } = c.kind {
-                union(&mut root, p, q);
-            }
-        }
-        let ends: Vec<Option<[usize; 2]>> =
-            self.curves.iter().map(|c| c.kind.ends().map(|(a, b)| [find(&mut root, a), find(&mut root, b)])).collect();
+        let groups = self.coincident_groups();
+        let root = |p: usize| groups.get(p).copied().unwrap_or(p);
+        let ends: Vec<Option<[usize; 2]>> = self.curves.iter().map(|c| c.kind.ends().map(|(a, b)| [root(a), root(b)])).collect();
         // The curves with an end at each root: a curve's neighbours are the curves listed at its
         // own ends' roots, the ones that share an end root with it.
         let mut at: HashMap<usize, Vec<usize>> = HashMap::new();

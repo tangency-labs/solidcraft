@@ -12,8 +12,8 @@
 //! refined, within a triangle budget (the bodies that need it most first) and a cache size.
 //!
 //! Of a heavy body ([`WHOLE_TRIANGLES`]) much longer or wider than the picture only the part seen is
-//! refined ([`seen`]): its plan is made finer inside a box round that part, and at the chosen level
-//! elsewhere, still one closed mesh. An 800 mm ball screw zoomed in on three turns was planned finer
+//! refined ([`seen`]): its plan is made finer inside a box round that part, and no finer than
+//! [`REST`] elsewhere, still one closed mesh. An 800 mm ball screw zoomed in on three turns was planned finer
 //! over all of its 148 turns, which took seconds and ran into the mesher's limits, so the thread
 //! seen came out coarse (#7961). The box has a margin and lies on a grid ([`GridBox`]): a small pan
 //! keeps the plan, and a larger one draws what is there until the next plan is ready. Not in the web
@@ -56,6 +56,12 @@ const FAR_PX: f64 = 2.0 * COARSEN_PX;
 /// of itself is refined whole: planning the rest again for the next view would cost more than it
 /// saves.
 const MOST_SEEN: f64 = 0.5;
+/// The level outside the part seen, where the chosen one is finer (#7961). The rest of the body is
+/// not in the picture, but it is most of what such a plan costs: a close view of an 800 mm ball
+/// screw at Fine, four steps finer, was planned in 2.35 s with the rest at Fine and in 0.61 s with
+/// it at Normal. Not a coarser one still: a view that moves off the box shows the rest until it
+/// stands still.
+const REST: DisplayQuality = DisplayQuality::Normal;
 /// A body refined whole to at most this many triangles always is: it is planned in a moment, once
 /// for every view of it, where the part a view shows would be planned again as the view moves.
 const WHOLE_TRIANGLES: usize = 50_000;
@@ -157,6 +163,17 @@ impl Lens {
         let half_height = if cam.fov > 0.0 { None } else { Some(cam.half_height()) };
         ViewVolume::of_picture(cam.eye(), [right, up, back], cam.fov, half_height, aspect)
     }
+
+    /// The space a picture painted over `paint` shows of `cam`'s view framed in `frame`, which it may
+    /// run past to any side (the focused view of a tiled window). The view stays in the middle of the
+    /// volume, so where the picture runs past one side only, the volume holds as much on the other too.
+    pub fn volume_painted(cam: &solidcraft_viewport::Camera, frame: egui::Rect, paint: egui::Rect) -> ViewVolume {
+        let (w, h) = (f64::from(frame.width().max(1.0)), f64::from(frame.height().max(1.0)));
+        let past = |before: f32, after: f32| f64::from(before.max(after).max(0.0));
+        let x = past(frame.left() - paint.left(), paint.right() - frame.right());
+        let y = past(frame.top() - paint.top(), paint.bottom() - frame.bottom());
+        Lens::volume(cam, w / h).widened([1.0 + 2.0 * x / w, 1.0 + 2.0 * y / h])
+    }
 }
 
 /// The screen-space error (physical pixels) of drawing a body of `size` at `q` and its box's
@@ -177,6 +194,8 @@ pub(crate) struct Near {
     pub focus: GridBox,
     /// About how much of the body's surface lies in that box.
     pub share: f64,
+    /// The level the rest of the body is planned at.
+    pub rest: DisplayQuality,
 }
 
 /// What a view asks of a body with the box `bounds`, whose chosen level is `err_px` off at the box's
@@ -187,40 +206,71 @@ pub(crate) struct Near {
 /// ([`FAR_PX`]). When it is small beside the body, the error is taken where the part comes nearest
 /// the eye: the box's own nearest corner may be far outside the picture. A body seen over most of
 /// itself keeps its error and is refined whole, as is one whose part cannot be told.
+///
+/// The rest of it is planned at [`REST`] where that is coarser than `q`. The part then reaches as far
+/// off as the error of that level counts, so nothing in the picture is drawn coarser than before by
+/// more than [`FAR_PX`]; where the part grows past [`MOST_SEEN`] by that, the rest stays at `q`.
 pub(crate) fn seen(b: &ModelBody, bounds: &Aabb3, q: DisplayQuality, err_px: f64, lens: &Lens, view: &ViewVolume) -> (f64, Option<Near>) {
     if err_px <= FAR_PX {
         return (err_px, None);
     }
     let chord = q.chord(b.body.size());
-    let deepest = if view.perspective { lens.scale * chord / FAR_PX } else { f64::INFINITY };
-    let view = ViewVolume { depth: [view.depth[0], deepest], ..*view };
     // A placed copy is refined in its definition's frame, which every copy shares: the view goes there.
     let (view, whole) = match b.placed_mesh_transform() {
-        None => (view, *bounds),
+        None => (*view, *bounds),
         Some((_, place)) => {
             let Some(back) = solidcraft_engine::doc::mat_inverse(&place) else { return (err_px, None) };
             let (point, direction) = (solidcraft_engine::doc::apply_point, solidcraft_engine::doc::apply_vector);
             (view.moved(|p| point(&back, p), |v| direction(&back, v)), b.reference_bounds())
         }
     };
-    let Some(shown) = view.part_of(&whole) else {
+    // What the picture shows of it as far off as the error of `level` counts.
+    let shown = |level: DisplayQuality| {
+        let deepest = if view.perspective { lens.scale * level.chord(b.body.size()) / FAR_PX } else { f64::INFINITY };
+        ViewVolume { depth: [view.depth[0], deepest], ..view }.part_of(&whole)
+    };
+    let near = |rest: DisplayQuality| {
+        let part = shown(rest)?.bounds;
+        let focus = GridBox::around(&part)?;
+        let share = surface_share(&focus.bounds(), &whole);
+        (share <= MOST_SEEN).then_some(Near { part, focus, share, rest })
+    };
+    let Some(nearest) = shown(q).map(|s| s.nearest) else {
         // Nothing of it is in the picture near enough for its error to count.
         return (0.0, None);
     };
-    let Some(focus) = GridBox::around(&shown.bounds) else { return (err_px, None) };
-    let share = surface_share(&focus.bounds(), &whole);
-    if share > MOST_SEEN {
-        return (err_px, None);
+    match rest_of(q).and_then(near).or_else(|| near(q)) {
+        Some(near) => (chord * lens.px_per_mm_at(nearest), Some(near)),
+        None => (err_px, None),
     }
-    (chord * lens.px_per_mm_at(shown.nearest), Some(Near { part: shown.bounds, focus, share }))
 }
 
-/// How finely a body is drawn: the steps past the chosen level, and the box they hold in (`None`:
+/// [`REST`], where it is coarser than the chosen level `q`.
+fn rest_of(q: DisplayQuality) -> Option<DisplayQuality> {
+    (REST.chord_fraction() > q.chord_fraction()).then_some(REST)
+}
+
+/// Where a plan made for a part is finer, and the level it has elsewhere.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Part {
+    focus: GridBox,
+    rest: DisplayQuality,
+}
+
+impl Part {
+    /// Whether all that `near` shows is as fine as it asks: its part lies in the box, told for a rest
+    /// no finer than this one's.
+    fn shows(&self, near: Option<Near>) -> bool {
+        near.is_some_and(|n| self.rest.chord_fraction() <= n.rest.chord_fraction() && self.focus.holds(&n.part))
+    }
+}
+
+/// How finely a body is drawn: the steps past the chosen level, and the part they hold in (`None`:
 /// everywhere).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Step {
     k: u8,
-    near: Option<GridBox>,
+    near: Option<Part>,
 }
 
 impl Step {
@@ -228,8 +278,14 @@ impl Step {
     fn refine(self, b: &ModelBody, q: DisplayQuality) -> Refined {
         match self.near {
             None => b.refined_source(q, self.k),
-            Some(near) => b.refined_source_near(q, self.k, &near.bounds()),
+            Some(near) => b.refined_source_near(q, self.k, near.rest, &near.focus.bounds()),
         }
+    }
+
+    /// Whether it draws something `near` shows coarser than the chosen level `q` would: it was made
+    /// for another part, with the rest at a coarser level.
+    fn too_coarse(self, near: Option<Near>, q: DisplayQuality) -> bool {
+        self.near.is_some_and(|p| p.rest != q && !p.shows(near))
     }
 }
 
@@ -269,8 +325,8 @@ impl Candidate<'_> {
 /// holds what is seen, and one made for the whole body while the step does: both are at hand, and as
 /// fine as needed.
 fn step_for(k: u8, near: Option<Near>, current: Option<Step>) -> Step {
-    let holds = |s: &Step| s.near.is_none_or(|b| near.is_some_and(|n| b.holds(&n.part)));
-    current.filter(|s| s.k == k && holds(s)).unwrap_or(Step { k, near: near.map(|n| n.focus) })
+    let holds = |s: &Step| s.near.is_none_or(|p| p.shows(near));
+    current.filter(|s| s.k == k && holds(s)).unwrap_or(Step { k, near: near.map(|n| Part { focus: n.focus, rest: n.rest }) })
 }
 
 /// About how many triangles a body has at a step not made yet, from its `base` at the chosen level:
@@ -401,6 +457,29 @@ impl Lod {
         changed
     }
 
+    /// The [`body_id`]s of the bodies drawn with a rest coarser than the chosen level `q`.
+    pub fn coarser_rests(&self, q: DisplayQuality) -> std::collections::HashSet<usize> {
+        self.shown.iter().filter(|(_, s)| s.near.is_some_and(|p| p.rest != q)).map(|(id, _)| *id).collect()
+    }
+
+    /// Draws at the chosen level `q` again each body of which the view shows something its step has
+    /// coarser than that; `views` are bodies and what the view shows of them now. Plans nothing, so it
+    /// is for every frame of a moving camera. Returns whether any changed.
+    pub fn leave_coarser_rests(&mut self, q: DisplayQuality, views: &[(usize, Option<Near>)]) -> bool {
+        let before = self.shown.len();
+        for (id, near) in views {
+            if self.shown.get(id).is_some_and(|s| s.too_coarse(*near, q)) {
+                self.shown.remove(id);
+            }
+        }
+        let changed = self.shown.len() != before;
+        if changed {
+            self.generation += 1;
+            self.refresh_stats(q);
+        }
+        changed
+    }
+
     /// The step `b` is drawn at.
     #[cfg(test)]
     pub fn step(&self, b: &ModelBody) -> u8 {
@@ -410,7 +489,7 @@ impl Lod {
     /// The box `b` is drawn finer in, when that is not all of it.
     #[cfg(test)]
     pub fn focus(&self, b: &ModelBody) -> Option<GridBox> {
-        self.shown.get(&body_id(b).0).and_then(|s| s.near)
+        self.shown.get(&body_id(b).0).and_then(|s| s.near).map(|p| p.focus)
     }
 
     /// Choose each candidate's step, start planning the steps not made yet, and swap in those
@@ -485,9 +564,17 @@ impl Lod {
                     self.shown.insert(id, step);
                     changed = true;
                 }
-                // The planner refused this step: keep what is drawn.
-                Some(_) => {}
-                None => requests.push((i, step)),
+                // The planner refused this step, or has yet to make it: keep what is drawn, unless
+                // what is seen now was left coarser there than the chosen level.
+                made => {
+                    if self.shown.get(&id).is_some_and(|s| s.too_coarse(asked[i].1, q)) {
+                        self.shown.remove(&id);
+                        changed = true;
+                    }
+                    if made.is_none() {
+                        requests.push((i, step));
+                    }
+                }
             }
         }
         self.start(q, &candidates, requests);
@@ -652,6 +739,14 @@ impl Lod {
         }
         ok
     }
+
+    /// Draw `b` as if a plan finer in the box round `part` alone, with a Normal rest, had been made.
+    #[cfg(test)]
+    pub fn force_part(&mut self, b: &ModelBody, part: &Aabb3) {
+        let near = GridBox::around(part).map(|focus| Part { focus, rest: DisplayQuality::Normal });
+        self.shown.insert(body_id(b).0, Step { k: 1, near });
+        self.generation += 1;
+    }
 }
 
 /// Microseconds spent planning refinements (all threads).
@@ -675,6 +770,11 @@ mod tests {
         ModelBody::new("Body1".into(), body, 1)
     }
 
+    /// Finer round `seen`, and the rest of the body at Normal.
+    fn at_normal(seen: &Aabb3) -> Option<Part> {
+        GridBox::around(seen).map(|focus| Part { focus, rest: DisplayQuality::Normal })
+    }
+
     /// #7961: a refused step holds no mesh, and still counts: of more boxes asked for than the cache
     /// has room for, the oldest go, and the one asked for last stays.
     #[test]
@@ -685,7 +785,7 @@ mod tests {
         let mut last = None;
         for i in 0..room + 100 {
             let x = 100.0 * i as f64;
-            let near = GridBox::around(&Aabb3 { min: Vec3::new(x, 0.0, 0.0), max: Vec3::new(x + 10.0, 10.0, 10.0) });
+            let near = at_normal(&Aabb3 { min: Vec3::new(x, 0.0, 0.0), max: Vec3::new(x + 10.0, 10.0, 10.0) });
             let key = (id, DisplayQuality::Normal, Step { k: 1, near });
             lod.clock += 1;
             lod.insert(key, holder.clone(), None);
@@ -1042,7 +1142,7 @@ mod tests {
     fn part(b: &ModelBody, z: f64, err_px: f64, triangles: usize) -> Vec<Candidate<'_>> {
         let part = Aabb3 { min: Vec3::new(-10.0, -10.0, z), max: Vec3::new(10.0, 10.0, z + 40.0) };
         let focus = GridBox::around(&part).unwrap();
-        let near = Near { part, focus, share: surface_share(&focus.bounds(), &ROD) };
+        let near = Near { part, focus, share: surface_share(&focus.bounds(), &ROD), rest: DisplayQuality::Normal };
         vec![Candidate { body: b, id: body_id(b).0, err_px, seen: (err_px, Some(near)), triangles: Some(triangles) }]
     }
 
@@ -1087,6 +1187,140 @@ mod tests {
         // Closer: a finer step, of the part again.
         settle(&mut lod, &b, || part(&b, 200.0, 6.0, HEAVY), |l| l.step(&b) == 3);
         assert!(lod.focus(&b).is_some());
+    }
+
+    /// Fine and Ultra plan what is out of the picture at Normal, and the levels under them as chosen.
+    /// In perspective the part then reaches as far off as Normal's facets could be told: looked at
+    /// along its length, the rod at Ultra shows more of itself that way than may be refined on its
+    /// own, so its rest stays at Ultra.
+    #[test]
+    fn what_is_out_of_the_picture_is_planned_no_finer_than_normal() {
+        let b = rod();
+        let look = |q: DisplayQuality, cam: &Camera| {
+            let lens = Lens::new(cam, 1000.0);
+            seen(&b, &ROD, q, error_px(q, b.body.size(), &ROD, Some(5000.0), &lens), &lens, &Lens::volume(cam, 1.5))
+        };
+        let across = at_the_rod(300.0, 30.0, 0.6);
+        for (q, rest) in [
+            (DisplayQuality::Coarse, DisplayQuality::Coarse),
+            (DisplayQuality::Normal, DisplayQuality::Normal),
+            (DisplayQuality::Fine, DisplayQuality::Normal),
+            (DisplayQuality::Ultra, DisplayQuality::Normal),
+        ] {
+            let (err, near) = look(q, &across);
+            let near = near.unwrap();
+            assert_eq!(near.rest, rest, "{q:?}");
+            assert!(near.focus.holds(&near.part) && near.share <= MOST_SEEN, "{near:?}");
+            // Its error is the chosen level's own, at the rod's front, 30 mm from the eye.
+            let lens = Lens::new(&across, 1000.0);
+            assert!((err - q.chord(b.body.size()) * lens.scale / 30.0).abs() < 1e-9, "{q:?}: {err}");
+        }
+        // Along the rod from just past its end: how far off a facet of each level still counts. The
+        // view is wide enough that Ultra's facets count over about 200 mm: with its margin that part
+        // is under half of the rod, as one refined on its own has to be.
+        let along = Camera {
+            target: Vec3::new(0.0, 0.0, 800.0),
+            distance: 20.0,
+            yaw: 0.0,
+            pitch: std::f64::consts::FRAC_PI_2,
+            fov: 1.04,
+            ..Camera::default()
+        };
+        let reach = |q: DisplayQuality| Lens::new(&along, 1000.0).scale * q.chord(b.body.size()) / FAR_PX;
+        assert!(reach(DisplayQuality::Ultra) < 250.0 && reach(DisplayQuality::Normal) > 1000.0);
+        let near = look(DisplayQuality::Ultra, &along).1.unwrap();
+        assert_eq!(near.rest, DisplayQuality::Ultra, "{near:?}");
+    }
+
+    /// A plan whose rest is coarser than the chosen level is drawn only while its box holds all that
+    /// is seen. Off it, the chosen level is drawn until the next plan is ready, and the first one
+    /// again, at once, when the view comes back.
+    #[test]
+    fn a_coarser_rest_is_never_drawn_in_the_picture() {
+        let (b, q) = (rod(), DisplayQuality::Fine);
+        let live: std::collections::HashSet<usize> = [body_id(&b).0].into();
+        let mut lod = Lod::default();
+        for _ in 0..4000 {
+            lod.update(q, part(&b, 200.0, 3.0, HEAVY), &live);
+            if lod.step(&b) == 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let first = lod.focus(&b).expect("refined in part");
+        assert!(!lod.update(q, part(&b, 212.0, 3.0, HEAVY), &live) && lod.focus(&b) == Some(first), "a small pan changes nothing");
+        assert!(lod.update(q, part(&b, 500.0, 3.0, HEAVY), &live), "off the box");
+        assert_eq!((lod.step(&b), lod.stats.planning), (0, 1), "the chosen level until the next part is planned");
+        assert!(lod.refined(&b, q).is_none());
+        assert!(lod.update(q, part(&b, 200.0, 3.0, HEAVY), &live), "back");
+        assert_eq!((lod.step(&b), lod.focus(&b)), (2, Some(first)));
+        // Zoomed out to all of it, at the same step.
+        let whole = vec![Candidate { body: &b, id: body_id(&b).0, err_px: 3.0, seen: (3.0, None), triangles: Some(HEAVY) }];
+        assert!(lod.update(q, whole, &live) && lod.step(&b) == 0);
+    }
+
+    /// The same while the camera moves, when nothing is planned: a pan off the box draws the chosen
+    /// level in that very frame, not once the camera has stopped. A pan inside the box, or one that
+    /// takes the body out of the picture, leaves its step.
+    #[test]
+    fn a_pan_off_a_coarser_rest_draws_the_chosen_level_before_the_camera_stops() {
+        let q = DisplayQuality::Fine;
+        let mut app = crate::SolveApp::new(solidcraft_engine_app::session(), crate::Services::default());
+        app.preferences.display_quality = "fine".into();
+        let rod = serde_json::json!({"radius": 10, "height": 800, "operation": "new"});
+        app.run("solid.cylinder", rod).unwrap();
+        let st = crate::open_meshing::shown_world(&app);
+        let b = &st.bodies[0];
+        let live: std::collections::HashSet<usize> = [body_id(b).0].into();
+        let mut lod = Lod::default();
+        for _ in 0..4000 {
+            lod.update(q, part(b, 200.0, 3.0, HEAVY), &live);
+            if lod.step(b) == 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(lod.step(b), 2, "refined in part");
+        *app.viewport.lod.lock().unwrap() = lod;
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1500.0, 1000.0));
+        let mut look = |cam: Camera, paint: egui::Rect| {
+            app.cam = cam;
+            let proj = crate::viewport::projection(&app, rect);
+            crate::viewport::leave_coarser_rests(&mut app, &proj, paint, q);
+            app.viewport.lod.lock().unwrap().step(b)
+        };
+        assert_eq!(look(at_the_rod(220.0, 30.0, 0.6), rect), 2, "inside the box");
+        let aside = Camera { target: Vec3::new(1000.0, -10.0, 220.0), ..at_the_rod(220.0, 30.0, 0.6) };
+        assert_eq!(look(aside, rect), 2, "out of the picture");
+        assert_eq!(look(at_the_rod(500.0, 30.0, 0.6), rect), 0, "off the box");
+        // The view in the box again, painted far past its frame: the picture shows more than the box holds.
+        let part = Aabb3 { min: Vec3::new(-10.0, -10.0, 200.0), max: Vec3::new(10.0, 10.0, 240.0) };
+        app.viewport.lod.lock().unwrap().force_part(b, &part);
+        let mut look = |paint: egui::Rect| {
+            app.cam = at_the_rod(220.0, 30.0, 0.6);
+            let proj = crate::viewport::projection(&app, rect);
+            crate::viewport::leave_coarser_rests(&mut app, &proj, paint, q);
+            app.viewport.lod.lock().unwrap().step(b)
+        };
+        assert_eq!(look(rect), 1, "inside the box");
+        let past = egui::Rect::from_min_max(egui::pos2(0.0, -20_000.0), egui::pos2(1500.0, 1000.0));
+        assert_eq!(look(past), 0, "off the box beside the frame");
+    }
+
+    /// A picture that runs past its frame shows as much more to a side as it runs past it: 300 points
+    /// past the left of a frame of 1500 x 1000, and 100 past its bottom.
+    #[test]
+    fn a_picture_painted_past_its_frame_shows_what_lies_there() {
+        let cam = at_the_rod(200.0, 30.0, 0.6);
+        let frame = egui::Rect::from_min_max(egui::pos2(300.0, 0.0), egui::pos2(1800.0, 1000.0));
+        assert_eq!(Lens::volume_painted(&cam, frame, frame), Lens::volume(&cam, 1.5), "nothing past it");
+        let paint = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1800.0, 1100.0));
+        // 750 + 300 of 750 points to the sides, 500 + 100 of 500 up and down.
+        let by_hand = Lens::volume(&cam, 1.5).widened([1.4, 1.2]);
+        let part = |v: &ViewVolume| v.part_of(&ROD).expect("the rod is seen").bounds;
+        let (got, want) = (part(&Lens::volume_painted(&cam, frame, paint)), part(&by_hand));
+        assert!((got.min - want.min).len() < 1e-6 && (got.max - want.max).len() < 1e-6, "{got:?}, not {want:?}");
+        assert!(got.max.z - got.min.z > 1.1 * (part(&Lens::volume(&cam, 1.5)).max.z - part(&Lens::volume(&cam, 1.5)).min.z), "{got:?}");
     }
 
     /// Without threads (the web app) a heavy body is asked for whole wherever the view shows it, so a
@@ -1153,7 +1387,7 @@ mod tests {
         assert_eq!(st.bodies.len(), 1);
         let (b, q) = (&st.bodies[0], DisplayQuality::Normal);
         let seen = Aabb3 { min: Vec3::new(210.0, -15.0, -10.0), max: Vec3::new(240.0, 15.0, 15.0) };
-        let step = Step { k: MAX_REFINE, near: GridBox::around(&seen) };
+        let step = Step { k: MAX_REFINE, near: at_normal(&seen) };
         let (_, near) = step.refine(b, q).unwrap();
         let (_, whole) = Step { k: MAX_REFINE, near: None }.refine(b, q).unwrap();
         let (_, chosen) = b.refined_display(q, 0).unwrap();
