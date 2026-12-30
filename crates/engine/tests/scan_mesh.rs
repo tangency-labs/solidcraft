@@ -64,12 +64,12 @@ fn preview_and_save_keep_two_open_tiles_and_their_source() {
     let doc::FeatureKind::MeshImport { meshes, .. } = &saved.feature(id).unwrap().kind else { panic!("no embedded mesh") };
     let mesh = &meshes[0];
     assert_eq!(mesh.triangles.len(), 64 * 3);
-    for (i, xyz) in mesh.positions.chunks_exact(3).enumerate() {
+    for (i, &xyz) in mesh.positions.as_chunks::<3>().0.iter().enumerate() {
         let row = source["vertex_rows"][i].as_u64().unwrap() as usize;
         let point = saved.point_clouds[0].world_point(row).unwrap();
         assert_eq!(xyz, [point.x, point.y, point.z]);
     }
-    for t in mesh.triangles.chunks_exact(3) {
+    for t in mesh.triangles.as_chunks::<3>().0 {
         let left = |i: u32| mesh.positions[3 * i as usize] <= 6.0;
         assert!(t.iter().all(|&i| left(i) == left(t[0])));
     }
@@ -105,7 +105,7 @@ fn region_reports_original_rows_and_refuses_ambiguous_heights() {
     let mut rows: Vec<usize> = serde_json::from_value(source["vertex_rows"].clone()).unwrap();
     let doc::FeatureKind::MeshImport { meshes, .. } = &s.doc.feature(id).unwrap().kind else { panic!("no embedded mesh") };
     assert_eq!(meshes[0].positions.len(), 3 * rows.len());
-    for (xyz, &row) in meshes[0].positions.chunks_exact(3).zip(&rows) {
+    for (&xyz, &row) in meshes[0].positions.as_chunks::<3>().0.iter().zip(&rows) {
         let point = s.doc.point_clouds[0].world_point(row).unwrap();
         assert_eq!(xyz, [point.x, point.y, point.z]);
     }
