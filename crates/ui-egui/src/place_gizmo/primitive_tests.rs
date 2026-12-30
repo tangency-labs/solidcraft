@@ -1532,18 +1532,20 @@ const COIL_PLACED: &str =
 const WEDGE: &str = r#"{"length": 40, "width": 30, "height": 20, "top_x_min": 10, "top_x_max": 40, "top_z_min": 4, "top_z_max": 8}"#;
 
 /// Where walls lie close together no arrow covers another: each is taken at its tip and moves its
-/// own size alone.
+/// own size alone, with the arrows at their usual size and at their largest (Preferences, Drag arrow
+/// size).
 #[test]
 fn every_arrow_of_a_small_shape_can_be_taken() {
-    for (cmd, count, fields) in SMALL {
+    for ((cmd, count, fields), scale) in SMALL.into_iter().flat_map(|shape| [(shape, 1.0), (shape, 2.0)]) {
         let mut h = sized(cmd, fields);
+        h.app.preferences.drag_arrow_scale = scale;
         h.call("ui.camera", json!({"distance": 400}));
         h.settle();
         let names = arrows(&mut h);
-        assert_eq!(names.len(), count, "{cmd}: {names:?}");
+        assert_eq!(names.len(), count, "{cmd} at {scale}: {names:?}");
         let tip = |name: &str| crate::scenario::handle_at(&format!("size:{name}")).expect("the arrow");
         for (i, a) in names.iter().enumerate() {
-            assert!(names[..i].iter().all(|b| tip(a).distance(tip(b)) > 16.0), "{cmd}: {a} at {:?} of {names:?}", tip(a));
+            assert!(names[..i].iter().all(|b| tip(a).distance(tip(b)) > 16.0 * scale), "{cmd} at {scale}: {a} at {:?} of {names:?}", tip(a));
         }
         for name in names {
             let before: Vec<String> = fields.iter().map(|(key, _)| size_text(&h, key)).collect();
@@ -1558,11 +1560,11 @@ fn every_arrow_of_a_small_shape_can_be_taken() {
                     set_size(&mut h, key, text);
                 }
                 h.settle();
-                assert!(changed.iter().all(|key| *key == name), "{cmd}: {name} changed {changed:?}");
+                assert!(changed.iter().all(|key| *key == name), "{cmd} at {scale}: {name} changed {changed:?}");
                 if !changed.is_empty() {
                     break;
                 }
-                assert!(by[1] < 0.0, "{cmd}: {name} did not follow");
+                assert!(by[1] < 0.0, "{cmd} at {scale}: {name} did not follow");
             }
         }
     }
