@@ -1562,7 +1562,7 @@ pub(super) fn measure_items(
             if matches!(sels.get(1), Some(Sel::Profile { .. })) {
                 ends.reverse();
             }
-            ends.into_iter().all(|(item, i, p)| sels.get(i).is_some_and(|sel| on_item(&world, sel, item, p)))
+            ends.into_iter().all(|(item, i, p)| sels.get(i).is_some_and(|sel| on_item(st, sel, item, p)))
         };
         let bounded = |item: &Item, i: usize| matches!(item.shape, Shape::Plane { .. }) && !unbounded(i);
         let ends = bounded(a, 0) || bounded(b, 1);
