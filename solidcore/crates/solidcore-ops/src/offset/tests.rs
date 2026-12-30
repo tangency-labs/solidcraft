@@ -8535,6 +8535,779 @@ fn transform_face_retrims_two_tangent_step_rounds() {
     }
 }
 
+/// `b` as a STEP file carries it, how many of its faces lost a definition, and the radii of its
+/// cylinders. The record writer labels a face with its definition only where the kernel keeps one
+/// on a spline net, as it does for a curvature fillet: that label is replaced by the net, which is
+/// all a file holds.
+fn read_back(b: &Body) -> (Body, usize, Vec<f64>) {
+    use solidcore_record::brep::Surface;
+
+    let (mut record, _) = b.to_record().unwrap();
+    let (mut nets, mut radii) = (0, Vec::new());
+    for f in &mut record.faces {
+        match &f.surface {
+            Surface::Blend { .. } => {
+                f.surface = f.nurbs.take().expect("a definition's net").into_inner();
+                nets += 1;
+            }
+            Surface::Cylinder { radius, .. } => radii.push(*radius),
+            _ => {}
+        }
+    }
+    (Body::from_record(&record, true).unwrap().0, nets, radii)
+}
+
+/// A block of the size given from the origin, its top edge at the largest x rounded `r` by `kind`, as a
+/// STEP file carries it ([`read_back`]). A rolling ball's round along a straight edge between
+/// planes is an exact cylinder, written as one with no definition, and a file holds it as that.
+fn block_read_with_top_round(kind: Blend, [l, w, h]: [f64; 3], r: f64) -> Body {
+    let b = make_box([0.0; 3], [l, w, h]).unwrap();
+    let e = edge_at(&b, [l, 0.5 * w, h]);
+    blend(&b, kind, &[e], &[r], &[], Corners::Filled).unwrap();
+    let (read, nets, radii) = read_back(&b);
+    let written = match kind {
+        Blend::Curvature => (1, 0),
+        Blend::Round => (0, 1),
+        Blend::Chord | Blend::Chamfer => panic!("{kind:?}: not made here"),
+    };
+    assert_eq!((nets, radii.len()), written, "{kind:?} as written");
+    assert!(radii.iter().all(|x| (x - r).abs() < 1e-12), "{radii:?}");
+    read
+}
+
+/// `p` through the matrix `m` of a [`Body::transform`], a row vector times it.
+fn carried(m: &[[f64; 4]; 4], p: [f64; 3]) -> [f64; 3] {
+    [0, 1, 2].map(|j| p[0] * m[0][j] + p[1] * m[1][j] + p[2] * m[2][j] + m[3][j])
+}
+
+/// The places a part is moved at where the move must not ask how the part stands: as drawn, turned
+/// about two axes along none of its edges, mirrored, and mirrored and turned.
+fn places() -> [(&'static str, [[f64; 4]; 4]); 5] {
+    let as_drawn = crate::affine::translation([0.0; 3]).unwrap();
+    let turned = crate::affine::rotation([5.0, -3.0, 2.0], [1.0, 2.0, 3.0], 0.7).unwrap();
+    let again = crate::affine::rotation([-11.0, 7.0, 4.0], [-2.0, 1.0, 0.5], 1.9).unwrap();
+    let mut mirrored = as_drawn;
+    mirrored[0][0] = -1.0;
+    // (a row vector times the mirror, then times the turn: the image of x the other way)
+    let mut both = turned;
+    for c in both[0].iter_mut().take(3) {
+        *c = -*c;
+    }
+    [
+        ("as drawn", as_drawn),
+        ("turned", turned),
+        ("turned about another axis", again),
+        ("mirrored", mirrored),
+        ("mirrored and turned", both),
+    ]
+}
+
+/// The move that takes the face of `b` through `at` by `by`, no turn, under the application's
+/// contract.
+fn slides_flat(b: &Body, at: [f64; 3], by: [f64; 3]) -> crate::Result<bool> {
+    let o = order(b);
+    let motion = Motion {
+        translate: by,
+        origin: [0.0; 3],
+        axis: [0.0, 0.0, 1.0],
+        angle: 0.0,
+    };
+    transform_face_with(b, &o, through(b, &o, at), motion, Contract::Closed)
+}
+
+/// solidcraft#43144: a flat face takes the curvature fillet beside it along where the fillet was
+/// read from a file. It stayed where it was, over a strip of wall 6 high (58422.655, 8 faces).
+///
+/// The fillet of size `r` takes the area of the round's corner, `(1 - pi/4) r^2`, off the
+/// section, so with the top at height `h + d` the block is `l w (h + d) - w (1 - pi/4) r^2`: the
+/// issue's, moved 6 down, 57462.655. The topology is as before, and the fillet's contact lines are
+/// `r` in from the edge on the top and `r` below the top on the side. The part stands as drawn,
+/// turned by an odd angle about an axis along none of the block's edges, and mirrored. An edge two
+/// hundred times as long as the fillet is wide changes nothing.
+#[test]
+#[allow(clippy::disallowed_methods)] // placement and closed-form oracle, not ops geometry
+fn a_flat_face_takes_the_curvature_fillet_of_a_read_part_along() {
+    all_fixes();
+    let as_drawn = crate::affine::translation([0.0; 3]).unwrap();
+    let turned = crate::affine::rotation([5.0, -3.0, 2.0], [1.0, 2.0, 3.0], 0.7).unwrap();
+    let mut mirrored = as_drawn;
+    mirrored[0][0] = -1.0;
+    let issue = ([60.0, 40.0, 30.0], 4.0);
+    let small = ([50.0, 30.0, 20.0], 2.5);
+    let long = ([60.0, 800.0, 30.0], 4.0);
+    for (what, ([l, w, h], r), d, place) in [
+        ("the issue's", issue, -6.0, as_drawn),
+        ("the issue's, up", issue, 6.0, as_drawn),
+        ("turned", issue, -6.0, turned),
+        ("turned, up", issue, 2.0, turned),
+        ("mirrored", issue, -6.0, mirrored),
+        ("a smaller one", small, -7.0, as_drawn),
+        ("a smaller one, up", small, 1.0, as_drawn),
+        ("a long one", long, -6.0, as_drawn),
+    ] {
+        let b = block_read_with_top_round(Blend::Curvature, [l, w, h], r);
+        b.transform(&place).unwrap();
+        let from = carried(&place, [0.0; 3]);
+        let to = carried(&place, [0.0, 0.0, d]);
+        let by = [0, 1, 2].map(|i| to[i] - from[i]);
+        let moved = slides_flat(&b, carried(&place, [0.5 * l, 0.5 * w, h]), by);
+        assert!(
+            moved.unwrap_or_else(|e| panic!("{what}: {e:?}")),
+            "{what}: moved"
+        );
+        b.check_solid().unwrap();
+        let want = l * w * (h + d) - w * (1.0 - PI / 4.0) * r * r;
+        let got = volume(&b);
+        assert!(rel(got, want) < 1e-8, "{what}: {got} not {want}");
+        assert_eq!(b.counts().unwrap(), [7, 15, 10], "{what}");
+        let (record, _) = b.to_record().unwrap();
+        for y in [0.0, w] {
+            for end in [[l - r, y, h + d], [l, y, h + d - r]] {
+                let end = carried(&place, end);
+                let at_end = |p: [f64; 3]| p.iter().zip(end).all(|(a, b)| (a - b).abs() < 1e-7);
+                let found = record.vertices.iter().any(|v| at_end(v.point));
+                assert!(found, "{what}: no contact line's end at {end:?}");
+            }
+        }
+    }
+}
+
+/// solidcraft#43144: Offset Face takes the curvature fillet of a read part along with the flat too, as
+/// it does a rolling ball's round, at any distance: the volumes of
+/// [`a_flat_face_takes_the_curvature_fillet_of_a_read_part_along`], with the top less than the
+/// fillet's 4 down as well.
+#[test]
+fn an_offset_flat_face_takes_the_curvature_fillet_of_a_read_part_along() {
+    all_fixes();
+    for d in [-6.0, -1.0, 2.0] {
+        let b = block_read_with_top_round(Blend::Curvature, [60.0, 40.0, 30.0], 4.0);
+        let o = order(&b);
+        let top = through(&b, &o, [30.0, 20.0, 30.0]);
+        offset_faces(&b, &o, &[top], d).unwrap_or_else(|e| panic!("moved {d}: {e:?}"));
+        b.check_solid().unwrap();
+        let want = 2400.0 * (30.0 + d) - 40.0 * (1.0 - PI / 4.0) * 16.0;
+        let got = volume(&b);
+        assert!(rel(got, want) < 1e-8, "moved {d}: {got} not {want}");
+        assert_eq!(b.counts().unwrap(), [7, 15, 10], "moved {d}");
+    }
+}
+
+/// solidcraft#43144: what a fillet's ends run into decides whether it can go along. An upright bore
+/// of radius 10 about the issue block's corner (60, 40) cuts one end off: that end's curve goes
+/// along on the bore's wall. Everything above the walls goes along by `d`, so the volume changes by
+/// `d` times the plan, `60 x 40 - 100 pi / 4`, and no face, edge or vertex comes or goes. Offset
+/// Face moves it the same way, and moved out it tells of the bore's wall, continued and on its own
+/// cylinder still: the boolean leaves that wall the whole turn of the tool, of which the face shows a
+/// quarter. How the part stands changes none of it ([`places`]). A plane leaning in by 20 degrees
+/// across the front cuts the other part's end: the end would have to change with the height, so
+/// nothing slides, and the part is left as it was.
+#[test]
+#[allow(clippy::disallowed_methods)] // placement and closed-form oracle, not ops geometry
+fn a_curvature_fillet_slides_only_with_both_ends_on_upright_faces() {
+    use solidcore::offset::offset_faces::slide_with_curvature_fillets;
+    all_fixes();
+    let read = || block_read_with_top_round(Blend::Curvature, [60.0, 40.0, 30.0], 4.0);
+    let cut = |tool: Body| {
+        crate::boolean::boolean(read(), tool, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let bored = cut(make_cylinder([60.0, 40.0, -5.0], 10.0, 50.0).unwrap());
+    let (before, counts) = (volume(&bored), bored.counts().unwrap());
+    for d in [-6.0, 3.0] {
+        let b = bored.copy().unwrap();
+        assert!(slides_flat(&b, [20.0, 20.0, 30.0], [0.0, 0.0, d]).unwrap());
+        b.check_solid().unwrap();
+        let want = before + d * (2400.0 - 25.0 * PI);
+        let got = volume(&b);
+        assert!(rel(got, want) < 1e-8, "bored, moved {d}: {got} not {want}");
+        assert_eq!(b.counts().unwrap(), counts, "bored, moved {d}");
+        let radii = read_back(&b).2;
+        assert_eq!(radii.len(), 1, "bored, moved {d}: the bore's wall");
+        assert!(radii.iter().all(|r| (r - 10.0).abs() < 1e-9), "{radii:?}");
+        for (what, place) in places() {
+            let b = bored.copy().unwrap();
+            b.transform(&place).unwrap();
+            let (from, to) = (carried(&place, [0.0; 3]), carried(&place, [0.0, 0.0, d]));
+            let by = [0, 1, 2].map(|i| to[i] - from[i]);
+            assert!(slides_flat(&b, carried(&place, [20.0, 20.0, 30.0]), by).unwrap());
+            b.check_solid().unwrap();
+            let got = volume(&b);
+            assert!(rel(got, want) < 1e-8, "bored, {what}, moved {d}: {got}");
+            assert_eq!(b.counts().unwrap(), counts, "bored, {what}, moved {d}");
+            let radii = read_back(&b).2;
+            assert_eq!(radii.len(), 1, "bored, {what}, moved {d}: the bore's wall");
+            assert!(radii.iter().all(|r| (r - 10.0).abs() < 1e-9), "{radii:?}");
+        }
+    }
+    let o = order(&bored);
+    let top = through(&bored, &o, [20.0, 20.0, 30.0]);
+    let b = bored.copy_with_order(&o).unwrap();
+    let told = offset_faces_with(&b.0, &b.1, &[top], 3.0, Contract::Closed).unwrap();
+    let want = before + 3.0 * (2400.0 - 25.0 * PI);
+    assert!(rel(volume(&b.0), want) < 1e-8, "bored, offset");
+    let [(at, along)] = told.as_slice() else {
+        panic!("the walls told of: {told:?}");
+    };
+    assert!((at[0] - 60.0).abs() < 1e-9, "{at:?}");
+    assert!((at[1] - 40.0).abs() < 1e-9, "{at:?}");
+    assert!((along[2].abs() - 1.0).abs() < 1e-12, "{along:?}");
+
+    let front = make_box([-10.0, -78.0, -60.0], [80.0, 80.0, 180.0]).unwrap();
+    let lean = -20.0 * PI / 180.0;
+    front
+        .transform(&crate::affine::rotation([0.0, 2.0, 0.0], [1.0, 0.0, 0.0], lean).unwrap())
+        .unwrap();
+    let leaning = cut(front);
+    let before = volume(&leaning);
+    let o = order(&leaning);
+    let top = o.faces[through(&leaning, &o, [20.0, 30.0, 30.0])];
+    let slid = session::with_body("SlideWithFillets", &leaning, |k, b| {
+        slide_with_curvature_fillets(k, b, top, Point3::new(0.0, 0.0, -6.0))
+    })
+    .unwrap();
+    assert!(slid.is_none(), "an end on a leaning face");
+    assert!(rel(volume(&leaning), before) < 1e-12);
+}
+
+/// solidcraft#43144: only a curvature fillet slides this way. Beside the top of the issue's block at
+/// the same two contact lines, a rolling ball's round and a spline drawn into both faces bend where
+/// the faces do not, the round by 1/4 and the spline by `2/3 * 2.2 * 1.8 / 2.2^3 = 0.248` (a
+/// cubic Bezier curve's end, from its first three points), and a chamfer meets both at 45 degrees: none
+/// is taken for one, and the part is left as it was. The plane moved 1 down still crosses the
+/// fillet, 4 high, and moved 6 down or up it does not.
+#[test]
+fn only_a_curvature_fillet_slides_with_the_flat_on_an_outside_edge() {
+    use solidcore::offset::offset_faces::{curvature_fillets_beside, slide_with_curvature_fillets};
+    all_fixes();
+    let size = [60.0, 40.0, 30.0];
+    let beside = |b: &Body, d: f64| {
+        let o = order(b);
+        let top = o.faces[through(b, &o, [30.0, 20.0, 30.0])];
+        session::with_body("CurvatureFilletsBeside", b, |k, b| {
+            curvature_fillets_beside(k, b, top, Point3::new(0.0, 0.0, d))
+        })
+        .unwrap()
+    };
+    let fillet = block_read_with_top_round(Blend::Curvature, size, 4.0);
+    for (d, crossed) in [(-6.0, false), (-1.0, true), (1.0, false), (6.0, false)] {
+        assert_eq!(beside(&fillet, d), Some(crossed), "the fillet, moved {d}");
+    }
+    // (an arc is told from it however long the edge)
+    let long = block_read_with_top_round(Blend::Round, [60.0, 800.0, 30.0], 4.0);
+    assert_eq!(beside(&long, -6.0), None, "a round along 800");
+
+    let chamfered = make_box([0.0; 3], size).unwrap();
+    let e = edge_at(&chamfered, [60.0, 20.0, 30.0]);
+    blend(
+        &chamfered,
+        Blend::Chamfer,
+        &[e],
+        &[4.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let line = |start: [f64; 3], end: [f64; 3]| crate::sweep::Curve::Line { start, end };
+    let (low, high) = ([60.0, 0.0, 26.0], [56.0, 0.0, 30.0]);
+    let outline = [
+        line([0.0; 3], [60.0, 0.0, 0.0]),
+        line([60.0, 0.0, 0.0], low),
+        crate::sweep::Curve::Nurbs {
+            degree: 3,
+            points: vec![
+                [60.0, 0.0, 26.0, 1.0],
+                [60.0, 0.0, 28.2, 1.0],
+                [58.2, 0.0, 30.0, 1.0],
+                [56.0, 0.0, 30.0, 1.0],
+            ],
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        },
+        line(high, [0.0, 0.0, 30.0]),
+        line([0.0, 0.0, 30.0], [0.0; 3]),
+    ];
+    let corner = crate::sweep::DraftCorner::default();
+    let drawn = crate::sweep::extrude(&outline, [0.0, 1.0, 0.0], 40.0, 0.0, corner, true).unwrap();
+    for (what, b) in [
+        (
+            "a round",
+            block_read_with_top_round(Blend::Round, size, 4.0),
+        ),
+        ("a chamfer", chamfered),
+        ("a drawn spline", drawn),
+    ] {
+        let before = volume(&b);
+        for d in [-6.0, 2.0] {
+            assert_eq!(beside(&b, d), None, "{what}, moved {d}");
+        }
+        let o = order(&b);
+        let top = o.faces[through(&b, &o, [30.0, 20.0, 30.0])];
+        let slid = session::with_body("SlideWithFillets", &b, |k, b| {
+            slide_with_curvature_fillets(k, b, top, Point3::new(0.0, 0.0, -6.0))
+        })
+        .unwrap();
+        assert!(slid.is_none(), "{what}");
+        assert!(rel(volume(&b), before) < 1e-12, "{what}");
+    }
+}
+
+/// solidcraft#43144: the curvature fillet round the rim of a boss read from a file goes along with
+/// the boss's end, its wall a cylinder parallel to the move. Everything above the wall goes along
+/// by `d`, so a boss of radius 10 changes by `100 pi d`, with the faces, edges and vertices it had,
+/// its wall, the whole turn, the cylinder it was.
+#[test]
+fn the_end_of_a_boss_takes_the_curvature_fillet_round_it_along() {
+    all_fixes();
+    let boss = make_cylinder([0.0; 3], 10.0, 20.0).unwrap();
+    let rim = edge_at(&boss, [0.0, 10.0, 20.0]);
+    let kind = Blend::Curvature;
+    blend(&boss, kind, &[rim], &[2.0], &[], Corners::Filled).unwrap();
+    let (boss, nets, walls) = read_back(&boss);
+    assert!(nets > 0, "the fillet as written");
+    assert!(!walls.is_empty(), "the wall as written");
+    let (before, counts) = (volume(&boss), boss.counts().unwrap());
+    for d in [-5.0, 3.0] {
+        let b = boss.copy().unwrap();
+        assert!(slides_flat(&b, [1.0, 2.0, 20.0], [0.0, 0.0, d]).unwrap());
+        b.check_solid().unwrap();
+        let want = before + 100.0 * PI * d;
+        let got = volume(&b);
+        assert!(rel(got, want) < 1e-8, "moved {d}: {got} not {want}");
+        assert_eq!(b.counts().unwrap(), counts, "moved {d}");
+        let radii = read_back(&b).2;
+        assert_eq!(radii.len(), walls.len(), "moved {d}: the boss's wall");
+        assert!(radii.iter().all(|r| (r - 10.0).abs() < 1e-9), "{radii:?}");
+    }
+}
+
+/// solidcraft#43144: the neighbours of
+/// [`the_end_of_a_boss_takes_the_curvature_fillet_round_it_along`], each with its flat's walls upright,
+/// so the volume changes by the plan's area times the move: a fillet round the rim of a bore (a
+/// 40 x 40 plate less the bore's `25 pi`), one round a boss drawn as four arcs, whose rim is four edges,
+/// one round a boss that stands on a block, as the issue's does, and one round a boss whose other rim is
+/// chamfered.
+#[test]
+fn a_curvature_fillet_round_a_bore_or_a_rim_of_arcs_goes_along() {
+    all_fixes();
+    let plate = make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 20.0]).unwrap();
+    let bore = make_cylinder([0.0, 0.0, -5.0], 5.0, 30.0).unwrap();
+    let bored = crate::boolean::boolean(plate, bore, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let quarters: Vec<_> = (0..4u8)
+        .map(|i| crate::sweep::Curve::Arc {
+            center: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 10.0,
+            start: f64::from(i) * PI / 2.0,
+            end: f64::from(i + 1) * PI / 2.0,
+        })
+        .collect();
+    let corner = crate::sweep::DraftCorner::default();
+    let arcs = crate::sweep::extrude(&quarters, [0.0, 0.0, 1.0], 20.0, 0.0, corner, true).unwrap();
+    let chamfered = make_cylinder([0.0; 3], 10.0, 20.0).unwrap();
+    let foot = edge_at(&chamfered, [0.0, 10.0, 0.0]);
+    let kind = Blend::Chamfer;
+    blend(&chamfered, kind, &[foot], &[1.0], &[], Corners::Filled).unwrap();
+    let block = make_box([-20.0, -20.0, -10.0], [40.0, 40.0, 10.0]).unwrap();
+    let post = make_cylinder([0.0, 0.0, -5.0], 10.0, 25.0).unwrap();
+    let standing = crate::boolean::boolean(block, post, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    // points of the rim's edges, at the middle of each quarter
+    let round = |r: f64| {
+        let c = r * std::f64::consts::FRAC_1_SQRT_2;
+        let middles = [(c, c), (-c, c), (-c, -c), (c, -c)];
+        middles.map(|(x, y)| [x, y, 20.0])
+    };
+    for (what, b, rim, flat, plan) in [
+        (
+            "a bore",
+            bored,
+            round(5.0),
+            [15.0, 16.0, 20.0],
+            1600.0 - 25.0 * PI,
+        ),
+        ("four arcs", arcs, round(10.0), [1.0, 2.0, 20.0], 100.0 * PI),
+        (
+            "a boss on a block",
+            standing,
+            round(10.0),
+            [1.0, 2.0, 20.0],
+            100.0 * PI,
+        ),
+        (
+            "a chamfer below",
+            chamfered,
+            round(10.0),
+            [1.0, 2.0, 20.0],
+            100.0 * PI,
+        ),
+    ] {
+        let mut edges: Vec<usize> = rim.iter().map(|&p| edge_at(&b, p)).collect();
+        edges.sort_unstable();
+        edges.dedup();
+        let sizes = vec![2.0; edges.len()];
+        blend(&b, Blend::Curvature, &edges, &sizes, &[], Corners::Filled).unwrap();
+        let (read, nets, _) = read_back(&b);
+        assert!(nets > 0, "{what}: the fillet as written");
+        let (before, counts) = (volume(&read), read.counts().unwrap());
+        for d in [-5.0, 3.0] {
+            let b = read.copy().unwrap();
+            assert!(slides_flat(&b, flat, [0.0, 0.0, d]).unwrap(), "{what}");
+            b.check_solid().unwrap();
+            let (got, want) = (volume(&b), before + plan * d);
+            assert!(rel(got, want) < 1e-8, "{what}, moved {d}: {got} not {want}");
+            assert_eq!(b.counts().unwrap(), counts, "{what}, moved {d}");
+        }
+    }
+}
+
+/// solidcraft#43144: both contact lines of the curvature fillet round a boss are proved from the
+/// fillet net's own rows ([`bends_as_support`]), against the flat end and against the wall: the
+/// proof in the edge's parameter ran for many minutes on them.
+///
+/// [`bends_as_support`]: solidcore::query::tangent_edge::bends_as_support
+#[test]
+fn the_contact_lines_round_a_boss_are_proved_from_the_nets_rows() {
+    use solidcore::query::tangent_edge::{bends_as_support, Support};
+    all_fixes();
+    let boss = make_cylinder([0.0; 3], 10.0, 20.0).unwrap();
+    let rim = edge_at(&boss, [0.0, 10.0, 20.0]);
+    let kind = Blend::Curvature;
+    blend(&boss, kind, &[rim], &[2.0], &[], Corners::Filled).unwrap();
+    let (boss, ..) = read_back(&boss);
+    let up = Point3::new(0.0, 0.0, 1.0);
+    let end = Support::Plane {
+        origin: Point3::new(0.0, 0.0, 20.0),
+        normal: up,
+    };
+    let wall = Support::Cylinder {
+        origin: Point3::new(0.0, 0.0, 0.0),
+        axis: up,
+        radius: 10.0,
+    };
+    let o = order(&boss);
+    let beside = [[1.0, 2.0, 20.0], [0.0, 10.0, 9.0]].map(|p| o.faces[through(&boss, &o, p)]);
+    let half_degree = 0.5 * PI / 180.0;
+    for (at, support, beside) in [
+        ([0.0, 8.0, 20.0], end, beside[0]),
+        ([0.0, 10.0, 18.0], wall, beside[1]),
+    ] {
+        let proved = session::with_body("BendsAsSupport", &boss, |k, b| {
+            // (a file's edge follows the fillet's within the tolerance, not to the last bit)
+            let at = Point3::new(at[0], at[1], at[2]);
+            let near = |e| edge_closest_point(k, b, e, at).is_ok_and(|c| c.closest.distance < 1e-6);
+            let e = b.edge_list().iter().copied().find(|&e| near(e)).unwrap();
+            let faces = solidcore::topology::edge::faces(b, e, None)?;
+            for &f in &faces {
+                let _ = solidcore::topology::edge::uv_trim_curve_of_surface(k, b, e, Some(f))?;
+            }
+            let fillet = *faces.iter().find(|&&f| f != beside).unwrap();
+            bends_as_support(k, b, e, fillet, &support, half_degree, 0.5 * half_degree)
+        })
+        .unwrap();
+        assert_eq!(proved, Some(true), "at {at:?}");
+    }
+}
+
+/// solidcraft#43144: what is no curvature fillet round a boss is told from one, by the same proof: a
+/// rolling ball's round of 2 bends by `1 / 2` where the end does not and the wall is straight along
+/// the move. As built, where the round may keep its definition, and read back.
+#[test]
+fn a_rolling_balls_round_on_a_boss_is_no_curvature_fillet() {
+    use solidcore::offset::offset_faces::curvature_fillets_beside;
+    all_fixes();
+    let boss = make_cylinder([0.0; 3], 10.0, 20.0).unwrap();
+    let rim = edge_at(&boss, [0.0, 10.0, 20.0]);
+    let kind = Blend::Round;
+    blend(&boss, kind, &[rim], &[2.0], &[], Corners::Filled).unwrap();
+    let read = read_back(&boss).0;
+    for (what, b) in [("as built", boss), ("read back", read)] {
+        let o = order(&b);
+        let top = o.faces[through(&b, &o, [1.0, 2.0, 20.0])];
+        for d in [-5.0, 3.0] {
+            let beside = session::with_body("CurvatureFilletsBeside", &b, |k, b| {
+                curvature_fillets_beside(k, b, top, Point3::new(0.0, 0.0, d))
+            })
+            .unwrap();
+            assert_eq!(beside, None, "{what}, moved {d}");
+        }
+    }
+}
+
+/// solidcraft#43144: a round fillet in the flat's inside corner follows it as before where a
+/// curvature fillet lies on another edge that the moved plane still crosses. A ledge at z = 20
+/// between a wall at x = 20 and the end at x = 60, a rolling ball's round of 3 at the wall and a
+/// curvature fillet of 4 at the end, goes 1 down: the round's contact lines are then at (23, 19)
+/// and (20, 22).
+///
+/// That move is the one there was before curvature fillets slid: the round is taken off, the flat
+/// moved and the round put back. It does not cut the curvature fillet, though the flat's plane at
+/// z = 19 crosses it: a local operation ends a moved plane on a face that was tangent to it only
+/// where the two are proved to cross in every section of their edge, which it never says of a spline
+/// net (`plane_net_piece`, `offset_executive/reach.rs`). So the fillet stays whole, from (56, 20) to
+/// (60, 16), on a strip of wall at x = 56 from z = 19 to 20: the strip is one face more than the part
+/// had, its lower edge and its two ends three edges more, and the ends of that edge two vertices more.
+/// The section loses 1 over 20 < x < 56, the round's own corner going down with it, and nothing past
+/// that: 40 x 36 x 1 = 1440.
+#[test]
+fn a_round_in_the_inside_corner_follows_beside_a_curvature_fillet_the_flat_still_crosses() {
+    all_fixes();
+    let low = make_box([0.0; 3], [60.0, 40.0, 20.0]).unwrap();
+    let high = make_box([0.0; 3], [20.0, 40.0, 40.0]).unwrap();
+    let b = crate::boolean::boolean(low, high, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    for (kind, at, r) in [
+        (Blend::Round, [20.0, 20.0, 20.0], 3.0),
+        (Blend::Curvature, [60.0, 20.0, 20.0], 4.0),
+    ] {
+        let e = edge_at(&b, at);
+        blend(&b, kind, &[e], &[r], &[], Corners::Filled).unwrap();
+    }
+    let (b, nets, radii) = read_back(&b);
+    assert_eq!((nets, radii.len()), (1, 1), "the fillets as written");
+    let (before, counts) = (volume(&b), b.counts().unwrap());
+    assert!(slides_flat(&b, [40.0, 20.0, 20.0], [0.0, 0.0, -1.0]).unwrap());
+    b.check_solid().unwrap();
+    let [faces, edges, vertices] = counts;
+    let with_the_strip = [faces + 1, edges + 3, vertices + 2];
+    assert_eq!(b.counts().unwrap(), with_the_strip);
+    let (got, want) = (volume(&b), before - 1440.0);
+    assert!(rel(got, want) < 1e-8, "{got} not {want}");
+    let (record, _) = b.to_record().unwrap();
+    for y in [0.0, 40.0] {
+        let round = [[23.0, y, 19.0], [20.0, y, 22.0]];
+        let strip = [[56.0, y, 19.0], [56.0, y, 20.0]];
+        for end in round.into_iter().chain(strip) {
+            let at_end = |p: [f64; 3]| p.iter().zip(end).all(|(a, b)| (a - b).abs() < 1e-7);
+            let found = record.vertices.iter().any(|v| at_end(v.point));
+            assert!(found, "no corner at {end:?}");
+        }
+    }
+}
+
+/// solidcraft#43144: a curvature fillet in the flat's inside corner goes up with it as it did, by less
+/// than the fillet's size too: the moved plane still crosses it there, and trimming it would leave
+/// a sharp edge. The ledge of 40 x 40 at z = 20 beside a wall at x = 20 goes 2 up with its fillet of
+/// 4, so the part gains 2 x 1600 whatever the fillet's section, and its contact lines are then at
+/// (24, 22) and (20, 26).
+#[test]
+fn a_curvature_fillet_in_the_inside_corner_goes_up_with_its_flat_by_less_than_its_size() {
+    all_fixes();
+    let low = make_box([0.0; 3], [60.0, 40.0, 20.0]).unwrap();
+    let high = make_box([0.0; 3], [20.0, 40.0, 40.0]).unwrap();
+    let b = crate::boolean::boolean(low, high, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let e = edge_at(&b, [20.0, 20.0, 20.0]);
+    blend(&b, Blend::Curvature, &[e], &[4.0], &[], Corners::Filled).unwrap();
+    let (b, nets, _) = read_back(&b);
+    assert_eq!(nets, 1, "the fillet as written");
+    let (before, counts) = (volume(&b), b.counts().unwrap());
+    assert!(slides_flat(&b, [40.0, 20.0, 20.0], [0.0, 0.0, 2.0]).unwrap());
+    b.check_solid().unwrap();
+    let (got, want) = (volume(&b), before + 3_200.0);
+    assert!(rel(got, want) < 1e-8, "{got} not {want}");
+    assert_eq!(b.counts().unwrap(), counts);
+    let (record, _) = b.to_record().unwrap();
+    for y in [0.0, 40.0] {
+        for end in [[24.0, y, 22.0], [20.0, y, 26.0]] {
+            let at_end = |p: [f64; 3]| p.iter().zip(end).all(|(a, b)| (a - b).abs() < 1e-7);
+            let found = record.vertices.iter().any(|v| at_end(v.point));
+            assert!(found, "no contact line's end at {end:?}");
+        }
+    }
+}
+
+/// solidcraft#43144: a chamfer on another edge of the flat is continued on its own plane while the
+/// curvature fillet goes up as it is. The issue's block with a 4 x 4 chamfer on the top edge at
+/// x = 0, on the plane z = x + 26, goes 2 up: the chamfer's triangle has legs of 6 then, so the
+/// part is `40 (60 x 32 - 6^2 / 2) - 40 (1 - pi/4) 4^2`, with its 8 faces, however it stands
+/// ([`places`]).
+#[test]
+#[allow(clippy::disallowed_methods)] // placement and closed-form oracle, not ops geometry
+fn a_chamfer_across_the_flat_is_continued_as_its_curvature_fillet_goes_up() {
+    all_fixes();
+    let b = make_box([0.0; 3], [60.0, 40.0, 30.0]).unwrap();
+    for (kind, x) in [(Blend::Chamfer, 0.0), (Blend::Curvature, 60.0)] {
+        let e = edge_at(&b, [x, 20.0, 30.0]);
+        blend(&b, kind, &[e], &[4.0], &[], Corners::Filled).unwrap();
+    }
+    let (part, nets, _) = read_back(&b);
+    assert_eq!(nets, 1, "the fillet as written");
+    let counts = part.counts().unwrap();
+    assert_eq!(counts[0], 8);
+    let want = 40.0 * (60.0 * 32.0 - 18.0) - 40.0 * (1.0 - PI / 4.0) * 16.0;
+    for (what, place) in places() {
+        let b = part.copy().unwrap();
+        b.transform(&place).unwrap();
+        let (from, to) = (carried(&place, [0.0; 3]), carried(&place, [0.0, 0.0, 2.0]));
+        let by = [0, 1, 2].map(|i| to[i] - from[i]);
+        assert!(slides_flat(&b, carried(&place, [30.0, 20.0, 30.0]), by).unwrap());
+        b.check_solid().unwrap();
+        let got = volume(&b);
+        assert!(rel(got, want) < 1e-8, "{what}: {got} not {want}");
+        assert_eq!(b.counts().unwrap(), counts, "{what}");
+    }
+}
+
+/// solidcraft#43144: moved in, the flat cuts such a chamfer back while the curvature fillet goes along.
+/// The issue's block with an 8 x 8 chamfer at x = 0, on the plane z = x + 22: with the top moved by
+/// `d` the chamfer's triangle has legs of `8 + d`, so the part is
+/// `40 (60 (30 + d) - (8 + d)^2 / 2) - 40 (1 - pi/4) 4^2`, with its 8 faces: 6 down with Transform Face,
+/// which left the fillet on a strip of wall (`40 x 4 x 6` too much), and 1 down with Offset Face. The
+/// part stands at each of [`places`].
+///
+/// A chamfer of 4 is passed whole by the top moved 6 down: nothing slides, and the part is left as it
+/// was.
+#[test]
+#[allow(clippy::disallowed_methods)] // placement and closed-form oracle, not ops geometry
+fn a_chamfer_across_the_flat_is_cut_back_as_its_curvature_fillet_goes_down() {
+    use solidcore::offset::offset_faces::slide_with_curvature_fillets;
+    all_fixes();
+    let chamfered = |size: f64| {
+        let b = make_box([0.0; 3], [60.0, 40.0, 30.0]).unwrap();
+        for (kind, x, r) in [(Blend::Chamfer, 0.0, size), (Blend::Curvature, 60.0, 4.0)] {
+            let e = edge_at(&b, [x, 20.0, 30.0]);
+            blend(&b, kind, &[e], &[r], &[], Corners::Filled).unwrap();
+        }
+        let (b, nets, _) = read_back(&b);
+        assert_eq!(nets, 1, "the fillet as written");
+        b
+    };
+    let want = |d: f64| {
+        let leg = 8.0 + d;
+        40.0 * (60.0 * (30.0 + d) - 0.5 * leg * leg) - 40.0 * (1.0 - PI / 4.0) * 16.0
+    };
+    for (what, place) in places() {
+        let b = chamfered(8.0);
+        b.transform(&place).unwrap();
+        let counts = b.counts().unwrap();
+        assert_eq!(counts[0], 8, "{what}");
+        let (from, to) = (carried(&place, [0.0; 3]), carried(&place, [0.0, 0.0, -6.0]));
+        let by = [0, 1, 2].map(|i| to[i] - from[i]);
+        assert!(slides_flat(&b, carried(&place, [30.0, 20.0, 30.0]), by).unwrap());
+        b.check_solid().unwrap();
+        let got = volume(&b);
+        assert!(rel(got, want(-6.0)) < 1e-8, "{what}: {got}");
+        assert_eq!(b.counts().unwrap(), counts, "{what}");
+    }
+
+    let b = chamfered(8.0);
+    let o = order(&b);
+    let top = through(&b, &o, [30.0, 20.0, 30.0]);
+    offset_faces(&b, &o, &[top], -1.0).unwrap();
+    b.check_solid().unwrap();
+    let got = volume(&b);
+    assert!(rel(got, want(-1.0)) < 1e-8, "offset: {got}");
+    assert_eq!(b.counts().unwrap()[0], 8, "offset");
+
+    let b = chamfered(4.0);
+    let before = volume(&b);
+    let o = order(&b);
+    let top = o.faces[through(&b, &o, [30.0, 20.0, 30.0])];
+    let slid = session::with_body("SlideWithFillets", &b, |k, b| {
+        slide_with_curvature_fillets(k, b, top, Point3::new(0.0, 0.0, -6.0))
+    })
+    .unwrap();
+    assert!(slid.is_none(), "a chamfer passed whole");
+    assert!(rel(volume(&b), before) < 1e-12);
+}
+
+/// solidcraft#43144: beside a chamfer too, a bore through the flat stays on its cylinder. The part of
+/// [`a_chamfer_across_the_flat_is_cut_back_as_its_curvature_fillet_goes_down`] with a bore of radius 6
+/// down through (30, 20), its tool from z = -1 to 31, so that the wall has to be lengthened for the top
+/// 2 up. The hole takes `36 pi (30 + d)` off that part's volume, no face, edge or vertex comes or goes,
+/// and the wall, a whole turn, is a cylinder of radius 6 still, which Offset Face tells of.
+#[test]
+#[allow(clippy::disallowed_methods)] // placement and closed-form oracle, not ops geometry
+fn a_bore_through_the_flat_stays_a_cylinder_beside_a_chamfer() {
+    all_fixes();
+    let b = make_box([0.0; 3], [60.0, 40.0, 30.0]).unwrap();
+    for (kind, x, r) in [(Blend::Chamfer, 0.0, 8.0), (Blend::Curvature, 60.0, 4.0)] {
+        let e = edge_at(&b, [x, 20.0, 30.0]);
+        blend(&b, kind, &[e], &[r], &[], Corners::Filled).unwrap();
+    }
+    let (b, nets, _) = read_back(&b);
+    assert_eq!(nets, 1, "the fillet as written");
+    let tool = make_cylinder([30.0, 20.0, -1.0], 6.0, 32.0).unwrap();
+    let part = crate::boolean::boolean(b, tool, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let counts = part.counts().unwrap();
+    let want = |d: f64| {
+        let leg = 8.0 + d;
+        let block = 40.0 * (60.0 * (30.0 + d) - 0.5 * leg * leg);
+        block - 40.0 * (1.0 - PI / 4.0) * 16.0 - 36.0 * PI * (30.0 + d)
+    };
+    let holds = |b: &Body, d: f64, what: &str| {
+        b.check_solid().unwrap();
+        let got = volume(b);
+        assert!(rel(got, want(d)) < 1e-8, "{what}, moved {d}: {got}");
+        assert_eq!(b.counts().unwrap(), counts, "{what}, moved {d}");
+        let radii = read_back(b).2;
+        assert!(!radii.is_empty(), "{what}, moved {d}: the bore's wall");
+        assert!(radii.iter().all(|r| (r - 6.0).abs() < 1e-9), "{radii:?}");
+    };
+    holds(&part, 0.0, "as made");
+    let walls = read_back(&part).2.len();
+    for (what, place) in places() {
+        for d in [2.0, -6.0] {
+            let b = part.copy().unwrap();
+            b.transform(&place).unwrap();
+            let (from, to) = (carried(&place, [0.0; 3]), carried(&place, [0.0, 0.0, d]));
+            let by = [0, 1, 2].map(|i| to[i] - from[i]);
+            assert!(slides_flat(&b, carried(&place, [45.0, 20.0, 30.0]), by).unwrap());
+            holds(&b, d, what);
+            assert_eq!(read_back(&b).2.len(), walls, "{what}, moved {d}");
+        }
+    }
+
+    let o = order(&part);
+    let top = through(&part, &o, [45.0, 20.0, 30.0]);
+    let (b, o) = part.copy_with_order(&o).unwrap();
+    let told = offset_faces_with(&b, &o, &[top], 2.0, Contract::Closed).unwrap();
+    holds(&b, 2.0, "offset");
+    assert!(!told.is_empty(), "the bore told of");
+    for (at, along) in told {
+        assert!((at[0] - 30.0).abs() < 1e-9, "{at:?}");
+        assert!((at[1] - 20.0).abs() < 1e-9, "{at:?}");
+        assert!((along[2].abs() - 1.0).abs() < 1e-12, "{along:?}");
+    }
+}
+
+/// A neighbouring sharp transition must still trim on its own support. The 4 x 4 chamfer
+/// at the same top edge lies on x + z = 86. Lowering the top by 1 leaves the triangle with
+/// legs 3 at the corner, not the original triangle translated: V = 60*40*29 - 40*3*3/2.
+#[test]
+fn transform_face_keeps_a_chamfer_on_its_own_plane() {
+    all_fixes();
+    let b = make_box([0.0; 3], [60.0, 40.0, 30.0]).unwrap();
+    let e = edge_at(&b, [60.0, 20.0, 30.0]);
+    blend(&b, Blend::Chamfer, &[e], &[4.0], &[], Corners::Filled).unwrap();
+    let o = order(&b);
+    let f = through(&b, &o, [30.0, 20.0, 30.0]);
+    assert!(transform_face(&b, &o, f, [0.0, 0.0, -1.0], [0.0; 3], [0.0, 0.0, 1.0], 0.0,).unwrap());
+    b.check_solid().unwrap();
+    assert!(rel(volume(&b), 69_420.0) < 1e-10);
+    assert_eq!(b.counts().unwrap(), [7, 15, 10]);
+    let (record, _) = b.to_record().unwrap();
+    for y in [0.0, 40.0] {
+        assert!(
+            record.vertices.iter().any(|v| {
+                v.point
+                    .iter()
+                    .zip([57.0, y, 29.0])
+                    .all(|(a, b)| (a - b).abs() < 1e-7)
+            }),
+            "y {y}: chamfer end"
+        );
+    }
+}
+
 #[test]
 fn transform_face_on_an_invariant_plane_preserves_topology_and_origins() {
     use crate::history::{recorded, Change, FaceOrigin, Made};

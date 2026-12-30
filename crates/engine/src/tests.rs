@@ -3479,6 +3479,7 @@ mod midsurface_root_fillets_saved;
 mod midsurface_stepped_wall_saved;
 mod mirror_placed;
 mod mirror_planes;
+mod moved_flat_curvature_fillet_saved;
 mod mutual_trim_shelf_saved;
 mod narrow_bevelled_end_chamfer_saved;
 #[cfg(not(target_arch = "wasm32"))]

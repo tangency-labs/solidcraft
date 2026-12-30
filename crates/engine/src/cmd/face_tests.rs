@@ -881,6 +881,34 @@ fn transform_face_noop_on_a_fillet_reopens_from_the_saved_model() {
     assert_eq!(after.body.history(), block.body.history());
 }
 
+/// #43144: a curvature fillet read from a STEP file follows the flat face beside it, which left it
+/// behind on a strip of wall 6 high (58422.655 mm3, 8 faces). It takes `40 (1 - pi/4) 4^2` off the
+/// block whatever the top's height, so the 60 x 40 x 30 block is 57462.655 mm3 with its top 6 down,
+/// and has its 7 faces. The top goes up the same way.
+#[cfg(feature = "solidcore")]
+#[test]
+fn transform_face_takes_the_curvature_fillet_of_an_opened_step_file_along() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-43144-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("block.step");
+    let mut made = Session::default();
+    run(&mut made, "solid.box", json!({"length":60,"width":40,"height":30,"body_name":"Block"}));
+    run(&mut made, "solid.fillet", json!({"body":"Block","edges":[[60,20,30]],"radius":4,"type":"curvature"}));
+    run(&mut made, "file.export", json!({"path": path.to_string_lossy()}));
+    for d in [-6.0, 6.0] {
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        let name = s.model.state().bodies[0].name.clone();
+        let out = run(&mut s, "solid.transform_face", json!({"body":name,"face":[30,20,30],"translate":[0,0,d]}));
+        assert!(out["error"].is_null(), "moved {d}: {out}");
+        let want = 60.0 * 40.0 * (30.0 + d) - 40.0 * (1.0 - PI / 4.0) * 16.0;
+        let got = body_volume(&mut s, &name);
+        assert!((got - want).abs() < 1e-6 * want, "moved {d}: {got} not {want}");
+        assert_eq!(s.model.state().bodies[0].body.record().faces.len(), 7, "moved {d}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn transform_face_requires_an_unambiguous_owner() {
     let mut s = Session::default();

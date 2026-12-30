@@ -56,8 +56,9 @@ use solidcore::offset::offset_executive::past_axis::torus_grown_past_its_hole;
 use solidcore::offset::offset_executive::tube_pinch::offset_with_pinched_rims;
 use solidcore::offset::offset_executive::written_net;
 use solidcore::offset::offset_faces::{
-    may_rest_on_edges, outward_move, rounds_left_on_edges as rounds_left_on_edges_of,
-    slide_out_with_fillets, OffsetFacesExecutive, OffsetFacesRefusal,
+    curvature_fillets_beside, may_rest_on_edges, outward_move,
+    rounds_left_on_edges as rounds_left_on_edges_of, slide_out_with_fillets,
+    slide_with_curvature_fillets, straight_move, OffsetFacesExecutive, OffsetFacesRefusal,
 };
 use solidcore::offset::thin_features::shell_brep_with_walls;
 use solidcore::offset::wall_room::{
@@ -70,7 +71,7 @@ use solidcore::topology::brep::local_events::{
     Unclassified as LocalUnclassified,
 };
 use solidcore::topology::brep::local_operation::{
-    local_operation_moved, transformed_face_surface, FaceMotion,
+    local_operation_moved, transformed_face_surface, FaceMotion, MovedSupport,
 };
 use solidcore::topology::brep::p2::is_manifold_solid;
 use solidcore::topology::brep::p3::edit_brep;
@@ -1174,6 +1175,23 @@ pub fn offset_faces_with(
             }
             Err(e) => return Ok(Err(status(e, &in_order(order)))),
         }
+        // (solidcraft#43144) a flat face takes the curvature fillets beside it along as they are:
+        // their section is no circle, so the general move cannot put them back
+        if let [f] = picked.as_slice() {
+            match slid_beside_fillets(k, b, *f, distance, contract, expect, kept) {
+                Ok(Ok(None)) => {}
+                Ok(Ok(Some(axes))) => {
+                    rounds_kept = axes;
+                    return Ok(Ok(()));
+                }
+                Ok(Err(stop)) => return Ok(Err(stop)),
+                Err(e) => {
+                    if let Some(stop) = ring_failed(status(e, &in_order(order))) {
+                        return Ok(Err(stop));
+                    }
+                }
+            }
+        }
         let ring = match picked.as_slice() {
             [f] => match solidcore::topology::brep::local_operation::offset_complete_cylinder(
                 k, b, *f, distance,
@@ -1292,8 +1310,10 @@ fn carry_face_attributes(b: &Brep, f: FaceId, made: &mut Brep) -> solidcore::Res
 /// then translate it. Lengths are in mm. The remaining faces stay on their supports and
 /// extend or trim to meet it, except the fillets in the inside corners of a flat face moved
 /// straight out, or straight in where the body reaches deeper behind the face than the move: they
-/// follow it at their sizes, as in [`offset_faces`]. Returns `false` without rebuilding for an
-/// invariant support.
+/// follow it at their sizes, as in [`offset_faces`]. The curvature fillets beside a flat face moved
+/// straight out or in follow it too, as they are, where nothing is in the way; one that the moved
+/// plane still crosses is trimmed there instead where that leaves no strip of wall. Returns `false`
+/// without rebuilding for an invariant support.
 ///
 /// # Errors
 /// [`Error::Argument`] for an invalid record face, a body that is not an outward solid,
@@ -1490,6 +1510,21 @@ fn edge_closes_read(body: &Body, order: &Order, face: usize, motion: Motion) -> 
     })
 }
 
+/// The ways [`transform_face`] moves a flat face straight with what lies beside it, before it moves
+/// the face by itself.
+#[derive(Clone, Copy)]
+enum FlatMove {
+    /// The fillets in its inside corners taken off and put back ([`moved_with_fillets`]).
+    Refilleted,
+    /// The pieces of fillet in its inside corners moved out with it ([`slid_out_with_fillets`]).
+    SlidOut,
+    /// The curvature fillets beside it, and those pieces, moved with it
+    /// ([`slid_with_curvature_fillets`]).
+    Slid,
+    /// By itself, where it ends on what is beside it ([`moved_trimming`]).
+    Trimming,
+}
+
 /// [`transform_face_with`] as built, its refusal as the local operation gives it.
 fn transform_face_once(
     body: &Body,
@@ -1532,19 +1567,47 @@ fn transform_face_once(
         // and a move in that Offset Face has no room for, whose results designs already hold.
         if angle == 0.0 && matches!(moved.surface.kind(), SurfaceKind::Plane(_)) {
             let by = Vec3::from_array(translate);
-            match moved_with_fillets(k, b, picked, by, &moved.surface, contract, expect, kept) {
-                Ok(Ok(false)) => {}
-                Ok(stop) => return Ok(stop),
+            // (solidcraft#43144) beside a curvature fillet the face moved by itself, or with the
+            // round fillets only, left it on a strip of wall
+            let beside = b.with_rollback(|b| curvature_fillets_beside(k, b, picked, by), |_| false);
+            let ways: &[FlatMove] = match beside {
                 Err(e) if e.is_cancelled() => return Ok(Err(status(e, &in_order(order)))),
-                Err(_) => {}
-            }
-            // (solidcraft#38382) a slot or a notch through the fillet stops that: the flat and
-            // the pieces of fillet beside it then move as one, where nothing is in the way
-            match slid_out_with_fillets(k, b, picked, by, contract, expect, kept) {
-                Ok(Ok(false)) => {}
-                Ok(stop) => return Ok(stop),
-                Err(e) if e.is_cancelled() => return Ok(Err(status(e, &in_order(order)))),
-                Err(_) => {}
+                Err(_) | Ok(None) => &[FlatMove::Refilleted, FlatMove::SlidOut],
+                Ok(Some(false)) => &[FlatMove::Slid, FlatMove::Refilleted],
+                // (it ends on each of them: what lies in its inside corners still comes first)
+                Ok(Some(true)) => &[
+                    FlatMove::Refilleted,
+                    FlatMove::SlidOut,
+                    FlatMove::Trimming,
+                    FlatMove::Slid,
+                ],
+            };
+            for way in ways {
+                let onto = &moved.surface;
+                let made = match way {
+                    FlatMove::Refilleted => {
+                        moved_with_fillets(k, b, picked, by, onto, contract, expect, kept)
+                    }
+                    // (solidcraft#38382) a slot or a notch through the fillet stops that: the flat
+                    // and the pieces of fillet beside it then move as one, where nothing is in the
+                    // way
+                    FlatMove::SlidOut => {
+                        slid_out_with_fillets(k, b, picked, by, contract, expect, kept)
+                    }
+                    FlatMove::Slid => {
+                        slid_with_curvature_fillets(k, b, picked, by, contract, expect, kept)
+                            .map(|slid| slid.map(|rounds| rounds.is_some()))
+                    }
+                    FlatMove::Trimming => {
+                        moved_trimming(k, b, picked, onto, contract, expect, kept)
+                    }
+                };
+                match made {
+                    Ok(Ok(false)) => {}
+                    Ok(stop) => return Ok(stop),
+                    Err(e) if e.is_cancelled() => return Ok(Err(status(e, &in_order(order)))),
+                    Err(_) => {}
+                }
             }
         }
         // (solidcraft#41254) a round face that runs smoothly into a wall the move runs along, a
@@ -1613,15 +1676,7 @@ fn moved_with_fillets(
                 }
             }
             exec.move_onto(k, b, &[picked], vec![surface.copy(k)?])?;
-            let moved = std::mem::take(b);
-            let made = match contract {
-                Contract::Proved => replace_keeping(k, b, moved, expect, kept)?,
-                Contract::Closed => replace_closed(k, b, moved, expect)?,
-            };
-            Ok(match made {
-                Ok(()) => Ok(true),
-                Err(e) => ring_failed(e).map_or(Ok(false), Err),
-            })
+            settled(k, b, contract, expect, kept)
         },
         |r| matches!(r, Ok(Ok(true))),
     )
@@ -1648,18 +1703,137 @@ fn slid_out_with_fillets(
             if !slide_out_with_fillets(k, b, picked, by)? {
                 return Ok(Ok(false));
             }
-            let moved = std::mem::take(b);
-            let made = match contract {
-                Contract::Proved => replace_keeping(k, b, moved, expect, kept)?,
-                Contract::Closed => replace_closed(k, b, moved, expect)?,
-            };
-            Ok(match made {
-                Ok(()) => Ok(true),
-                Err(e) => ring_failed(e).map_or(Ok(false), Err),
-            })
+            settled(k, b, contract, expect, kept)
         },
         |r| matches!(r, Ok(Ok(true))),
     )
+}
+
+/// Moves the flat face `picked` of `b` by `by` as one with the curvature fillets beside it and the
+/// pieces of fillet in its inside corners ([`slide_with_curvature_fillets`]): the axes of the round
+/// walls it extended, as [`offset_faces_with`] returns them. `None`, with `b` as it came in, where
+/// that move does not apply, or the body made has other than as many faces, edges and vertices as
+/// before, or does not meet `expect` under `contract`; the operation's error only where the check of
+/// the body made was cancelled or ran out of fuel.
+///
+/// # Errors
+/// The kernel's, from finding the fillets, the move or the proof; `b` is then as it came in.
+fn slid_with_curvature_fillets(
+    k: &mut Kernel,
+    b: &mut Brep,
+    picked: FaceId,
+    by: Vec3,
+    contract: Contract,
+    expect: Expect,
+    kept: &mut Proof,
+) -> solidcore::Result<Result<Option<Vec<RoundAxis>>>> {
+    b.with_rollback(
+        |b| {
+            let before = entity_counts(b);
+            let Some(rounds) = slide_with_curvature_fillets(k, b, picked, by)? else {
+                return Ok(Ok(None));
+            };
+            if entity_counts(b) != before {
+                return Ok(Ok(None));
+            }
+            let axes = |(at, dir): (Vec3, Vec3)| (at.to_array(), dir.to_array());
+            Ok(settled(k, b, contract, expect, kept)?
+                .map(|stands| stands.then(|| rounds.into_iter().map(axes).collect())))
+        },
+        |r| matches!(r, Ok(Ok(Some(_)))),
+    )
+}
+
+/// [`slid_with_curvature_fillets`] of the face `picked` of `b` moved `distance` out, for a flat face
+/// with a curvature fillet beside it: `None`, with `b` as it came in, for any other face too.
+///
+/// # Errors
+/// The kernel's, from finding the fillets, the move or the proof; `b` is then as it came in.
+fn slid_beside_fillets(
+    k: &mut Kernel,
+    b: &mut Brep,
+    picked: FaceId,
+    distance: f64,
+    contract: Contract,
+    expect: Expect,
+    kept: &mut Proof,
+) -> solidcore::Result<Result<Option<Vec<RoundAxis>>>> {
+    let Some(by) = straight_move(b, picked, distance)? else {
+        return Ok(Ok(None));
+    };
+    let beside = b.with_rollback(|b| curvature_fillets_beside(k, b, picked, by), |_| false)?;
+    if beside.is_none() {
+        return Ok(Ok(None));
+    }
+    slid_with_curvature_fillets(k, b, picked, by, contract, expect, kept)
+}
+
+/// Moves the flat face `picked` of `b` onto `surface` by itself, where every face beside it is
+/// only trimmed or continued to meet it: `false`, with `b` as it came in, where the body made has
+/// other than as many faces, edges and vertices as before (a strip of wall between the moved face
+/// and a fillet left where it was is a face more), or does not meet `expect` under `contract`; the
+/// operation's error only where the check of the body made was cancelled or ran out of fuel.
+///
+/// # Errors
+/// The kernel's, from the move or the proof; `b` is then as it came in.
+fn moved_trimming(
+    k: &mut Kernel,
+    b: &mut Brep,
+    picked: FaceId,
+    surface: &Surface,
+    contract: Contract,
+    expect: Expect,
+    kept: &mut Proof,
+) -> solidcore::Result<Result<bool>> {
+    b.with_rollback(
+        |b| {
+            let before = entity_counts(b);
+            // (the support moved with no turn, as [`transformed_face_surface`] gives it)
+            let onto = MovedSupport {
+                surface: surface.copy(k)?,
+                turned_over: false,
+                as_asked: None,
+            };
+            local_operation_moved(k, b, picked, onto)?;
+            if entity_counts(b) != before {
+                return Ok(Ok(false));
+            }
+            settled(k, b, contract, expect, kept)
+        },
+        |r| matches!(r, Ok(Ok(true))),
+    )
+}
+
+/// How many faces, edges and vertices `b` has.
+fn entity_counts(b: &Brep) -> [usize; 3] {
+    [
+        b.face_list().len(),
+        b.edge_list().len(),
+        b.vertex_list().len(),
+    ]
+}
+
+/// Whether `b`, just edited, meets `expect` under `contract`: kept then, as the call's result.
+/// The operation's error only where the check was cancelled or ran out of fuel.
+///
+/// # Errors
+/// The kernel's, from the check.
+fn settled(
+    k: &mut Kernel,
+    b: &mut Brep,
+    contract: Contract,
+    expect: Expect,
+    kept: &mut Proof,
+) -> solidcore::Result<Result<bool>> {
+    let moved = std::mem::take(b);
+    let made = match contract {
+        Contract::Proved => replace_keeping(k, b, moved, expect, kept)?,
+        Contract::Closed => replace_closed(k, b, moved, expect)?,
+    };
+    Ok(match made {
+        Ok(()) => Ok(true),
+        Err(e) => ring_failed(e).map_or(Ok(false), Err),
+    })
 }
 
 /// The topology events that moving the record faces `faces` by `motion` causes, and how much of

@@ -1,0 +1,1 @@
+offset: Transform Face and Offset Face take a curvature fillet between a flat face and an upright wall along with the flat, also one read from a file, where it was left behind on a strip of wall; a round wall such a slide lengthens stays a cylinder, and a turned part slides beside a chamfer as one along the axes does (#43144)

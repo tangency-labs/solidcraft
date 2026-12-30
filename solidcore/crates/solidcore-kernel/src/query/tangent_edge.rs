@@ -9,6 +9,7 @@
 //! | [`tangent_all_along`]   | (none)   |
 //! | [`Tangency`]            | (none)   |
 //! | [`g2_all_along`], [`G2`] | (none)   |
+//! | [`bends_as_support`], [`Support`] | (none) |
 //! | `bernstein_roots` (private) | (none) |
 //! | [`tube_regularity`], [`TubeRegularity`] | (none) |
 //! | [`side_along`], [`SideAlong`] | (none; SMLib's `EvaluateBinormal` gives one point's) |
@@ -262,6 +263,9 @@ use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
 use crate::topology::{edge, Brep, EdgeId, EdgeuseId};
+
+mod by_rows;
+pub use by_rows::{bends_as_support, Support};
 
 const OP: &str = "query::tangent_edge";
 

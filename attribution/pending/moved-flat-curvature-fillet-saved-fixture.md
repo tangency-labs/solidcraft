@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/moved-flat-curvature-fillet-0.77.0.sc` | SolidCraft | made for the test, not from anyone's model: a 60 x 40 x 30 mm block with a curvature fillet of 4 mm on one top edge, brought in from STEP, its top moved 6 mm down with Transform Face, saved by SolidCraft 0.77.0 | MIT OR Apache-2.0 |
