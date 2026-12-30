@@ -697,6 +697,7 @@ pub fn read(s: &str) -> Result<Document> {
         d.tangents_estimated = DESIGN.predates_change(header.version, header.applied.as_deref(), TANGENTS_EXACT);
         keep_mesh_parts_apart(&mut d, header.version, header.applied.as_deref());
         keep_mesh_centres(&mut d, header.version, header.applied.as_deref());
+        keep_blended_toes(&mut d, header.version, header.applied.as_deref());
         mark_sampled_sections(&mut d, header.version, header.applied.as_deref());
         keep_numbered_pieces(&mut d, header.version, header.applied.as_deref());
         if DESIGN.predates_change(header.version, header.applied.as_deref(), CAPS_NAMED_BY_END) {
@@ -719,6 +720,7 @@ pub fn read(s: &str) -> Result<Document> {
     d.tangents_estimated = DESIGN.predates_change(version, applied.as_deref(), TANGENTS_EXACT);
     keep_mesh_parts_apart(&mut d, version, applied.as_deref());
     keep_mesh_centres(&mut d, version, applied.as_deref());
+    keep_blended_toes(&mut d, version, applied.as_deref());
     mark_sampled_sections(&mut d, version, applied.as_deref());
     keep_numbered_pieces(&mut d, version, applied.as_deref());
     if DESIGN.predates_change(version, applied.as_deref(), CAPS_NAMED_BY_END) {
@@ -1242,6 +1244,23 @@ const FACE_CENTRES_EXACT: &str = "import-closed-surface-models";
 pub(crate) fn keep_mesh_centres(d: &mut Document, version: u32, applied: Option<&[String]>) {
     if DESIGN.predates_change(version, applied, FACE_CENTRES_EXACT) {
         d.assembly.keep_mesh_centres();
+    }
+}
+
+/// The change since which a weld's own other side says whether its toes are blended.
+const OTHER_TOES_OWN: &str = "weld-other-side-blended-toes";
+
+/// Have each weld of `d`, just read from a design from before then, keep the blended toes of its own
+/// other side: it was built with the arrow side's. Only a fillet or a butt weld has any.
+fn keep_blended_toes(d: &mut Document, version: u32, applied: Option<&[String]>) {
+    if !DESIGN.predates_change(version, applied, OTHER_TOES_OWN) {
+        return;
+    }
+    for weld in &mut d.welds {
+        let blended = weld.settings.blend_toes;
+        if let Some(other) = &mut weld.settings.other_side {
+            other.blend_toes |= blended && matches!(other.weld_type.as_str(), "fillet" | "butt");
+        }
     }
 }
 
@@ -4747,6 +4766,33 @@ mod tests {
         assert_eq!(told(shown(), Some(true), before()), 0, "a converted weld");
         assert_eq!(told(shown(), Some(false), before()), 1, "a converted weld whose body is suppressed");
         assert_eq!(told(serde_json::json!([weld(1, false), weld(2, false)]), Some(true), before()), 1, "one of two converted");
+    }
+
+    /// A weld from before its own other side had toes of its own keeps the blended toes that side was
+    /// built with, the arrow side's, however the design is upgraded; one saved since says it itself.
+    #[test]
+    fn an_older_weld_keeps_the_blended_toes_of_its_other_side() {
+        let blended = |arrow: bool, other: &str, format: &str| {
+            let mut settings = serde_json::to_value(crate::weld::WeldSettings::default()).unwrap();
+            settings["both_sides"] = true.into();
+            settings["blend_toes"] = arrow.into();
+            settings["other_side"] = serde_json::to_value(crate::weld::WeldOtherSide::default()).unwrap();
+            settings["other_side"]["weld_type"] = other.into();
+            assert!(settings["other_side"].get("blend_toes").is_none(), "none saved");
+            let welds = serde_json::json!([{"id": 1, "number": 1, "settings": settings, "symbol": null}]);
+            let saved = format!(r#"{{"format":"solidcraft/{format},"name":"A","units":"mm","params":[],"features":[],"next_id":2,"welds":{welds}}}"#);
+            let d = read(&saved).unwrap();
+            let toes = |d: &Document| d.welds[0].settings.other_side.as_ref().unwrap().blend_toes;
+            assert_eq!(toes(&read(&d.to_json()).unwrap()), toes(&d), "saved again");
+            toes(&d)
+        };
+        // (0.77.0's format, an older one, and the next one before the change was in it)
+        for before in [r#"107""#, r#"98""#, r#"108","format_pending":["closed-corner-picks"]"#] {
+            assert!(blended(true, "fillet", before) && blended(true, "butt", before), "{before}");
+            assert!(!blended(false, "fillet", before), "the arrow side has none: {before}");
+            assert!(!blended(true, "edge", before), "no toes to blend: {before}");
+        }
+        assert!(!blended(true, "fillet", r#"108","format_pending":["weld-other-side-blended-toes"]"#), "saved since");
     }
 
     /// #36528: the open gives the steps on faces of rounds their names of today in a design from
