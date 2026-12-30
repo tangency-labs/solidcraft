@@ -1416,6 +1416,11 @@ indices into `attempts`. A blocked attempt names the bodies and reports how
 far the part got. Starting inside an obstacle rules out that approach. Touching
 without overlap is allowed, including at the seat.
 
+A mesh or surface outside the slide does not affect the result. If the moving
+part's swept box reaches one, `unchecked` lists the pair. If a move cannot be
+verified, `unchecked_reason` explains why, and the search tries the next option.
+No travel is certified for that attempt. Cancelling stops the entire search.
+
 `no_order_found` refers only to the choices given. `budget_exhausted` means the
 search ran out of moves to test (32 by default, up to 128 with `max_checks`).
 `incomplete` means geometry could not be checked. Try up to eight parts, eight

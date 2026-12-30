@@ -406,6 +406,69 @@ fn insertion_catches_a_thin_obstacle_between_clear_ends_and_a_bad_start() {
     assert_eq!(r["steps"], json!([]));
 }
 
+/// A fixed scan occupies x = 0..10, y = 0..20, z = 0..30.
+fn pin_beside_scan() -> (Session, u64) {
+    let mut s = crate::tests::mesh_convert::imported_box();
+    run(&mut s, "component.create", json!({"name":"Slide","grounded":false}));
+    run(&mut s, "solid.box", json!({"body_name":"Pin","corner":[20,0,0],"length":10,"width":10,"height":10,"operation":"new"}));
+    let id = occurrence(&s, "Slide");
+    (s, id)
+}
+
+#[test]
+fn insertion_ignores_a_mesh_outside_the_slide() {
+    let (mut s, id) = pin_beside_scan();
+    let r = run(&mut s, INSERTION, json!({"parts":[{"path":[id],"moves":[[0,40,0]]}]}));
+    assert_eq!(r["fixed"], json!(["Mesh"]), "{r}");
+    assert_eq!(r["status"], "found", "{r}");
+    assert_eq!(r["unsupported"], json!([]));
+    assert_eq!(r["attempts"][0]["unchecked"], json!([]));
+    assert_eq!(r["steps"], json!([0]));
+}
+
+#[test]
+fn insertion_reports_the_mesh_in_the_way_then_tries_the_open_side() {
+    let (mut s, id) = pin_beside_scan();
+    let mut p = json!({"parts":[{"path":[id],"moves":[[40,0,0]]}]});
+    let r = run(&mut s, INSERTION, p.clone());
+    assert_eq!(r["status"], "incomplete", "{r}");
+    assert_eq!(r["steps"], json!([]));
+    p["parts"][0]["moves"] = json!([[40, 0, 0], [0, 40, 0]]);
+    let r = run(&mut s, INSERTION, p);
+    assert_eq!(r["status"], "found", "{r}");
+    assert_eq!(r["steps"], json!([1]));
+    assert_eq!(r["unsupported"], json!(["Mesh"]));
+    assert_eq!(r["attempts"][0]["unchecked"], json!([["Pin", "Mesh"]]));
+    assert!(r["attempts"][0]["unchecked_reason"].is_string());
+    assert_eq!(r["attempts"][0]["travel_mm"], 0.0);
+    assert_eq!(r["attempts"][1]["travel_mm"], 40.0);
+}
+
+#[test]
+fn insertion_keeps_a_failed_refinement_and_tries_the_next_direction() {
+    let mut s = two_blocks();
+    let id = occurrence(&s, "B");
+    // Contact at 10 mm cannot be bracketed this tightly within 60 halvings.
+    let r = run(&mut s, INSERTION, json!({"parts":[{"path":[id],"moves":[[40,0,0],[0,40,0]]}],"tolerance":1e-20}));
+    assert_eq!(r["steps"], json!([1]), "{r}");
+    let reason = r["attempts"][0]["unchecked_reason"].as_str().unwrap();
+    assert!(reason.contains("tolerance") && !reason.contains("until_contact"), "{reason}");
+    assert_eq!(r["attempts"][0]["travel_mm"], 0.0);
+}
+
+#[test]
+fn insertion_rejects_penetration_even_beside_a_long_rail() {
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name":"Frame"}));
+    run(&mut s, "solid.box", json!({"body_name":"Rail","corner":[0,0,0],"length":10000,"width":10,"height":10}));
+    block(&mut s, "Slide", "Pin", 10015.0);
+    let id = occurrence(&s, "Slide");
+    // The staged pin overlaps the rail by 5 x 10 x 10 mm.
+    let r = run(&mut s, INSERTION, json!({"parts":[{"path":[id],"moves":[[20,0,0]]}]}));
+    assert_eq!(r["status"], "no_order_found", "{r}");
+    assert_eq!(r["attempts"][0]["overlapping_at_start"], json!([["Pin", "Rail"]]));
+}
+
 #[test]
 fn insertion_refuses_invalid_or_repeated_paths_and_unbounded_requests() {
     let mut s = two_blocks();

@@ -1041,6 +1041,7 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Where a slide stops (`occurrence.move` with `until_contact`, #32341).
+#[derive(Default)]
 pub(super) struct Seat {
     /// How far the occurrence can move along the direction, at most the travel asked for.
     pub travel: f64,
@@ -1079,14 +1080,16 @@ fn shared_volume_floor(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body)
 
 /// Whether `a` and `b` share volume, as `inspect.interference` measures it. `Err`: it could not
 /// be told, with why.
-fn shares_volume(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> std::result::Result<bool, String> {
-    parts_share_volume(std::slice::from_ref(a), b)
+fn shares_volume(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, strict: bool) -> std::result::Result<bool, String> {
+    parts_share_volume(std::slice::from_ref(a), b, strict)
 }
 
 /// [`shares_volume`] of the solid the `parts` make up together. What each shares is added before
 /// it is held against the floor: a contact where several parts meet is split between them.
-fn parts_share_volume(parts: &[solidcraft_kernel::Body], b: &solidcraft_kernel::Body) -> std::result::Result<bool, String> {
-    let floor = parts.iter().map(|a| shared_volume_floor(a, b)).fold(0.0, f64::max);
+fn parts_share_volume(parts: &[solidcraft_kernel::Body], b: &solidcraft_kernel::Body, strict: bool) -> std::result::Result<bool, String> {
+    // A suggested insertion must not certify penetration as contact just because
+    // the other part is large. Keep the existing allowance for manual seating.
+    let floor = if strict { 0.0 } else { parts.iter().map(|a| shared_volume_floor(a, b)).fold(0.0, f64::max) };
     let mut shared = 0.0;
     for a in parts {
         shared += shared_volume(a, b, floor)?;
@@ -1125,6 +1128,12 @@ fn gap(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> std::result:
         Ok(None) => Err("a mesh body has no exact faces to measure".into()),
         Err(e) => Err(e.to_string()),
     }
+}
+
+/// The same swept box whether we start at the staged pose or work back from the seat.
+fn slide_reach(b: &solidcraft_doc::ModelBody, by: Vec3, clearance: f64) -> Aabb3 {
+    let bx = world_box(b);
+    bx.union(&shifted(&bx, by)).inflated(clearance + BOX_SLACK)
 }
 
 /// How far the occurrence placed at `path` can slide along the unit world `direction`, up to
@@ -1166,10 +1175,7 @@ pub(super) fn seat(
     let candidates = scene.against(s, against, &moving_set, cmd)?;
     let others: Vec<&solidcraft_doc::ModelBody> = candidates.iter().filter_map(|n| scene.world.body(n)).collect();
     // What the moving bodies' boxes reach over the whole slide: only bodies that box meets can be met.
-    let reach = |b: &solidcraft_doc::ModelBody| {
-        let bx = world_box(b);
-        bx.union(&shifted(&bx, direction * travel)).inflated(clearance + BOX_SLACK)
-    };
+    let reach = |b: &solidcraft_doc::ModelBody| slide_reach(b, direction * travel, clearance);
     let reaches: Vec<Aabb3> = moving.iter().map(|b| reach(b)).collect();
     let meets_box = |bx: &Aabb3| reaches.iter().any(|r| box_gap(r, bx) <= 0.0);
     let mut seat = Seat { travel, stopped_by: None, touching_at_start: Vec::new(), overlapping_at_start: Vec::new(), unchecked: Vec::new() };
@@ -1213,6 +1219,7 @@ fn slide(
     cmd: &str,
     mut seat: Seat,
 ) -> Result<Seat> {
+    let strict = cmd == insertion::CMD;
     let travel = seat.travel;
     let mut followed: Vec<Followed> = Vec::new();
     for (i, r) in reaches.iter().enumerate() {
@@ -1221,7 +1228,8 @@ fn slide(
                 continue;
             }
             if followed.len() >= MAX_PAIRS {
-                return Err(bad(cmd, format!("more than {MAX_PAIRS} pairs to check: narrow `until_contact.against`")));
+                let field = if strict { "parts" } else { "until_contact.against" };
+                return Err(bad(cmd, format!("more than {MAX_PAIRS} pairs to check: narrow `{field}`")));
             }
             followed.push(Followed { moving: i, other: j, meets: Meets::Overlap });
         }
@@ -1237,7 +1245,7 @@ fn slide(
             return Err(bad(cmd, "cancelled"));
         }
         let (Some(a), Some(b)) = (moving.get(f.moving), others.get(f.other)) else { continue };
-        match shares_volume(&a.body, &b.body) {
+        match shares_volume(&a.body, &b.body, strict) {
             Err(_) => seat.unchecked.push(name(&f)),
             Ok(true) => seat.overlapping_at_start.push(name(&f)),
             Ok(false) => match gap(&a.body, &b.body) {
@@ -1275,7 +1283,8 @@ fn slide(
         }
         sweeps += 1;
         if sweeps > MAX_REFINEMENTS + 1 {
-            return Err(bad(cmd, "the stop was not found within the halvings allowed: raise `until_contact.tolerance`"));
+            let field = if strict { "tolerance" } else { "until_contact.tolerance" };
+            return Err(bad(cmd, format!("the stop was not found within the halvings allowed: raise `{field}`")));
         }
         let motion = solidcraft_kernel::api::sweep::SolidMotion::Slide { by: direction * t };
         let mut swept: Vec<Option<Vec<solidcraft_kernel::Body>>> = vec![None; moving.len()];
@@ -1299,12 +1308,12 @@ fn slide(
             }
             let Some(parts) = slot.as_deref() else { continue };
             let hit = match f.meets {
-                Meets::Overlap => parts_share_volume(parts, &b.body),
+                Meets::Overlap => parts_share_volume(parts, &b.body, strict),
                 // Within the clearance, or sharing volume: one holding the other is no gap.
                 Meets::Within(limit) => parts
                     .iter()
                     .try_fold(false, |near, part| Ok(near || gap(part, &b.body)? < limit))
-                    .and_then(|near| if near { Ok(true) } else { parts_share_volume(parts, &b.body) }),
+                    .and_then(|near| if near { Ok(true) } else { parts_share_volume(parts, &b.body, strict) }),
             }
             .map_err(|why| bad(cmd, format!("whether {} meets {} on the way could not be measured: {why}", a.name, b.name)))?;
             if hit {

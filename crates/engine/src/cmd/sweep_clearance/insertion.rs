@@ -9,13 +9,13 @@ use solidcraft_doc::ModelBody;
 use solidcraft_geom::Vec3Geom;
 use solidcraft_kernel::api::record::Vec3;
 
-use super::{BOX_SLACK, CommandSpec, Scene, Seat, shifted, slide};
+use super::{CommandSpec, Scene, Seat, box_gap, slide, slide_reach, world_box};
 use crate::params::bad;
 use crate::schema::insertion::{Attempt, InsertionParams, Part, Plan, Status};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
 
-const CMD: &str = "inspect.insertion";
+pub(super) const CMD: &str = "inspect.insertion";
 const CONTRACT: TypedContract<InsertionParams> = TypedContract::new();
 
 pub(crate) static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Check Insertion", crate::checked!("inspect.insertion", run))
@@ -35,6 +35,9 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if s.model.results.iter().any(|r| r.error.is_some()) {
         return Err(bad(CMD, "resolve failed features before checking insertion"));
+    }
+    if !s.doc.placements_complete() {
+        return Err(bad(CMD, "cannot check insertion with an incomplete assembly placement list"));
     }
     let scene = Scene::of(s, CMD)?;
     if scene.world.bodies.len() > 256 {
@@ -63,14 +66,14 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         groups.push(group);
     }
     let mut fixed = Vec::new();
-    let mut unsupported = Vec::new();
+    let mut unsupported = BTreeSet::new();
     for b in &scene.world.bodies {
         let path = scene.paths.get(&b.name).ok_or_else(|| bad(CMD, format!("missing placement for {}", b.name)))?;
         if !parts.iter().any(|p| path.starts_with(&p.path)) {
             fixed.push(b);
         }
         if b.body.is_mesh() || !b.is_closed() || b.body.exact_bounds().is_err() {
-            unsupported.push(b.name.clone());
+            unsupported.insert(b.name.as_str());
         }
     }
     let mut plan = Plan {
@@ -78,15 +81,15 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         steps: Vec::new(),
         attempts: Vec::new(),
         fixed: fixed.iter().map(|b| b.name.clone()).collect(),
-        unsupported,
+        unsupported: Vec::new(),
         scope: "Straight rigid moves only, with all other evaluated bodies fixed. No joint, tool, support, thread, deformation or variation checks."
             .into(),
     };
-    if plan.unsupported.is_empty() {
-        let mut search = Search { parts: &parts, groups, fixed, tolerance, limit, visited: BTreeSet::new(), plan: &mut plan };
-        let status = search.find(&mut Vec::new())?;
-        plan.status = status;
-    }
+    let mut search = Search { parts: &parts, groups, fixed, unsupported: &unsupported, tolerance, limit, visited: BTreeSet::new(), plan: &mut plan };
+    let status = search.find(&mut Vec::new())?;
+    plan.status = status;
+    let reached: BTreeSet<_> = plan.attempts.iter().flat_map(|a| &a.unchecked).flat_map(|(a, b)| [a.as_str(), b.as_str()]).collect();
+    plan.unsupported = unsupported.intersection(&reached).map(|name| (*name).to_owned()).collect();
     serde_json::to_value(plan).map_err(|e| bad(CMD, e.to_string()))
 }
 
@@ -94,6 +97,7 @@ struct Search<'a> {
     parts: &'a [Part],
     groups: Vec<Vec<&'a ModelBody>>,
     fixed: Vec<&'a ModelBody>,
+    unsupported: &'a BTreeSet<&'a str>,
     tolerance: f64,
     limit: usize,
     visited: BTreeSet<Vec<usize>>,
@@ -134,19 +138,30 @@ impl Search<'_> {
                 if self.plan.attempts.len() >= self.limit {
                     return Ok(Status::BudgetExhausted);
                 }
-                let seat = trial(group, &others, m.0, self.tolerance)?;
-                let clear = seat.stopped_by.is_none() && seat.overlapping_at_start.is_empty() && seat.unchecked.is_empty();
+                let result = trial(group, &others, m.0, self.tolerance, self.unsupported);
+                // A failed measurement rules out this attempt only. Cancellation
+                // applies to the whole search, even on the last attempted slide.
+                if solidcraft_kernel::watch::current().is_some_and(|w| w.cancelled()) {
+                    return Err(bad(CMD, "cancelled"));
+                }
+                let (seat, unchecked_reason) = match result {
+                    Ok(seat) if seat.unchecked.is_empty() => (seat, None),
+                    Ok(seat) => (seat, Some("A pair along this move could not be checked as closed solids.".to_owned())),
+                    Err(e) => (Seat::default(), Some(e.to_string())),
+                };
+                let clear = seat.stopped_by.is_none() && seat.overlapping_at_start.is_empty() && unchecked_reason.is_none();
                 let index = self.plan.attempts.len();
                 self.plan.attempts.push(Attempt {
                     installed: installed.clone(),
                     path: part.path.clone(),
                     translate: [m.0.x, m.0.y, m.0.z],
                     requested_mm: m.0.len(),
-                    travel_mm: if seat.overlapping_at_start.is_empty() { seat.travel } else { 0.0 },
+                    travel_mm: if unchecked_reason.is_none() && seat.overlapping_at_start.is_empty() { seat.travel } else { 0.0 },
                     stopped_by: seat.stopped_by,
                     overlapping_at_start: seat.overlapping_at_start,
                     touching_at_start: seat.touching_at_start,
                     unchecked: seat.unchecked,
+                    unchecked_reason,
                 });
                 if clear {
                     installed.push(i);
@@ -168,29 +183,48 @@ impl Search<'_> {
                 break;
             }
         }
-        if self.plan.attempts.iter().any(|a| !a.unchecked.is_empty()) {
+        if self.plan.attempts.iter().any(|a| a.unchecked_reason.is_some()) {
             return Ok(Status::Incomplete);
         }
         Ok(Status::NoOrderFound)
     }
 }
 
-fn trial(group: &[&ModelBody], others: &[&ModelBody], by: Vec3, tolerance: f64) -> Result<Seat> {
+fn trial(group: &[&ModelBody], others: &[&ModelBody], by: Vec3, tolerance: f64, unsupported: &BTreeSet<&str>) -> Result<Seat> {
     let direction = solidcraft_doc::unit_direction(by).ok_or_else(|| bad(CMD, "zero move"))?;
     let travel = by.len();
+    let back = by * -1.0;
+    let reaches: Vec<_> = group.iter().map(|b| slide_reach(b, back, 0.0)).collect();
+    let mut seat = Seat { travel, ..Seat::default() };
+    // A mesh or sheet matters only if one of the swept boxes reaches it.
+    // Check this before staging, since the moving part itself can contain a mesh.
+    if !unsupported.is_empty() {
+        for (body, reach) in group.iter().zip(&reaches) {
+            for other in others {
+                if (unsupported.contains(body.name.as_str()) || unsupported.contains(other.name.as_str())) && box_gap(reach, &world_box(other)) <= 0.0
+                {
+                    seat.unchecked.push((body.name.clone(), other.name.clone()));
+                }
+            }
+        }
+        if !seat.unchecked.is_empty() {
+            return Ok(seat);
+        }
+    }
     let mut staged = Vec::new();
-    let mut reaches = Vec::new();
-    for &body in group {
+    let mut solid_reaches = Vec::new();
+    for (&body, reach) in group.iter().zip(reaches) {
+        if unsupported.contains(body.name.as_str()) {
+            continue;
+        }
         if solidcraft_kernel::watch::current().is_some_and(|w| w.cancelled()) {
             return Err(bad(CMD, "cancelled"));
         }
-        let moved = solidcraft_kernel::transform(&body.body, by * -1.0, Vec3::ZERO, Vec3::Z, 0.0)
+        let moved = solidcraft_kernel::transform(&body.body, back, Vec3::ZERO, Vec3::Z, 0.0)
             .map_err(|e| bad(CMD, format!("could not stage {}: {e}", body.name)))?;
-        let start = moved.exact_bounds().map_err(|e| bad(CMD, e.to_string()))?;
-        reaches.push(start.union(&shifted(&start, by)).inflated(BOX_SLACK));
+        solid_reaches.push(reach);
         staged.push(ModelBody::new(body.name.clone(), moved, body.feature));
     }
     let moving: Vec<_> = staged.iter().collect();
-    let seat = Seat { travel, stopped_by: None, touching_at_start: Vec::new(), overlapping_at_start: Vec::new(), unchecked: Vec::new() };
-    slide(&moving, others, &reaches, direction, 0.0, tolerance, CMD, seat)
+    slide(&moving, others, &solid_reaches, direction, 0.0, tolerance, CMD, seat)
 }

@@ -1,4 +1,9 @@
 {
+  "ar": { "cmd.inspect.insertion": "فحص مسار الإدخال" },
   "de": { "cmd.inspect.insertion": "Einbauweg prüfen" },
-  "en": { "cmd.inspect.insertion": "Check Insertion" }
+  "en": { "cmd.inspect.insertion": "Check Insertion" },
+  "he": { "cmd.inspect.insertion": "בדיקת מסלול ההכנסה" },
+  "ja": { "cmd.inspect.insertion": "挿入経路を確認" },
+  "vi": { "cmd.inspect.insertion": "Kiểm tra đường lắp" },
+  "zh": { "cmd.inspect.insertion": "检查插入路径" }
 }

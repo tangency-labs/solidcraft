@@ -45,7 +45,7 @@ pub struct Plan {
     pub attempts: Vec<Attempt>,
     /// Bodies present before the first step, including hidden obstacles.
     pub fixed: Vec<String>,
-    /// Meshes and surfaces prevent a solid-only result.
+    /// Unsupported bodies reached by one or more attempted moves.
     pub unsupported: Vec<String>,
     pub scope: String,
 }
@@ -62,5 +62,8 @@ pub struct Attempt {
     pub stopped_by: Option<(String, String)>,
     pub overlapping_at_start: Vec<(String, String)>,
     pub touching_at_start: Vec<(String, String)>,
+    /// Pairs within reach that could not be checked.
     pub unchecked: Vec<(String, String)>,
+    /// Why the attempt could not be verified. No travel is certified in that case.
+    pub unchecked_reason: Option<String>,
 }
