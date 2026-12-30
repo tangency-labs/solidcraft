@@ -233,6 +233,7 @@ mod measurement_ui_tests;
 #[cfg(test)]
 mod menu_tests;
 pub(crate) mod mesh_lod;
+pub(crate) mod mesh_refusal;
 pub mod mesh_units;
 pub mod messages;
 pub(crate) mod model_annotations;
@@ -685,8 +686,10 @@ pub struct UiState {
     pub lasso_select: bool,
     /// What a click on the model picks (#4255, `select.mode`).
     pub pick_mode: solidcraft_engine::PickMode,
-    /// 0: shaded with edges, 1: shaded, 2: wireframe, 3: shaded with hidden edges.
+    /// 0: shaded with edges, 1: shaded, 2: wireframe, 3: shaded with hidden edges, 4: shaded with sharp edges, 5: shaded with faint tangents.
     pub visual_style: u8,
+    /// Use the visual styles saved on individual bodies. This switch lasts for the session.
+    pub use_body_styles: bool,
     /// The shading to restore when leaving Wireframe. A view opened in Wireframe
     /// starts with Shaded with edges as its return style.
     #[serde(skip)]
@@ -719,7 +722,7 @@ pub struct UiState {
 impl UiState {
     fn shaded_style(&self) -> u8 {
         match self.visual_style {
-            0 | 1 | 3 => self.visual_style,
+            0 | 1 | 3 | 4 | 5 => self.visual_style,
             _ => self.last_shaded_style,
         }
     }
@@ -790,6 +793,7 @@ impl Default for UiState {
             lasso_select: false,
             pick_mode: Default::default(),
             visual_style: 0,
+            use_body_styles: true,
             last_shaded_style: 0,
             drag_scope: Default::default(),
             forms_cage: false,
@@ -1139,6 +1143,9 @@ pub struct SolveApp {
     /// The agent's `engine.batch` being run, while it runs, when the save it ends with may be
     /// written on the worker (`control::handle_saving_off_thread`).
     batch_save_caller: Option<save_job::BatchCaller>,
+    /// The tab opened for the batch running now, whose first step starts another design over
+    /// unsaved work (`control::batch_beside`).
+    batch_beside: Option<documents::Beside>,
     /// The files Also save as STL, 3MF and STEP is writing beside designs just saved (see
     /// [`also_export`]).
     also_exports: Vec<also_export::Running>,
@@ -1346,6 +1353,8 @@ pub struct SolveApp {
     pub status_use_rebuilt: bool,
     /// The bodies it names, to switch those alone; empty for every kept one.
     pub(crate) status_rebuilt_bodies: Vec<String>,
+    /// The mesh body the status message refuses: the toast offers Convert Mesh on it ([`mesh_refusal`]).
+    pub(crate) status_refused_mesh: Option<String>,
     /// The design (by session and revision) last looked at for an edit a kept body ignores.
     pub(crate) kept_seen: Option<(u64, u64)>,
     /// The status message that came at this time stays until it is dismissed, instead of going
@@ -1790,6 +1799,7 @@ impl SolveApp {
             import_report: None,
             saving: None,
             batch_save_caller: None,
+            batch_beside: None,
             also_exports: Vec::new(),
             host_saves: Vec::new(),
             host_save_left_dirty: Default::default(),
@@ -1890,6 +1900,7 @@ impl SolveApp {
             status_save_sc: false,
             status_use_rebuilt: false,
             status_rebuilt_bodies: Vec::new(),
+            status_refused_mesh: None,
             kept_seen: None,
             status_sticky_at: None,
             status_clock_ms: None,
@@ -2159,6 +2170,8 @@ impl SolveApp {
     /// views uploaded went with the old device, so their scenes are built again now and wait in
     /// their upload slots until the new pipelines take them ([`Self::adopt_wgpu`]).
     pub fn device_replaced(&mut self) {
+        // The temporary card has no source geometry left once its upload is consumed.
+        self.docs.selection_preview = None;
         // Its pictures were drawn on the old device: the sheet paints its meshes until the new one.
         self.mesh_pictures = None;
         documents::forget_view_uploads(self);
@@ -2402,7 +2415,7 @@ impl SolveApp {
             self.autosave_minutes = m.clamp(0.0, 600.0);
         }
         if let Some(s) = v.get("visual_style").and_then(Value::as_u64) {
-            self.ui.set_visual_style(u8::try_from(s.min(3)).unwrap_or(0));
+            self.ui.set_visual_style(u8::try_from(s.min(navigation_slots::VISUAL_STYLES.len() as u64 - 1)).unwrap_or(0));
         }
         // Browser folders the user opened or closed.
         (self.tree.collapsed, self.tree.expanded) = browser::folds_from_prefs(&v);
@@ -3176,6 +3189,11 @@ impl SolveApp {
                     let active = self.ui.visual_style == wire;
                     if v.get("on").and_then(Value::as_bool).unwrap_or(!active) != active {
                         self.ui.set_visual_style(if active { self.ui.last_shaded_style } else { wire });
+                    }
+                }
+                "view.body_styles" => {
+                    if let Some(enabled) = v.get("enabled").and_then(Value::as_bool) {
+                        self.ui.use_body_styles = enabled;
                     }
                 }
                 // The command and the preference are one setting.
@@ -4203,6 +4221,10 @@ impl SolveApp {
             }
             _ => {}
         }
+        if id == "view.body_styles" {
+            let _ = self.run(id, json!({"enabled": !self.ui.use_body_styles}));
+            return;
+        }
         // Set Current View as Home captures the on-screen camera, like the ViewCube menu's
         // `ui.setHome` action (#35165), leaving the active tool and ribbon tab untouched.
         // Programmatic `view.set_home` still takes an explicit camera.
@@ -4238,6 +4260,7 @@ impl SolveApp {
                 | "sketch.snap.next"
                 | "sketch.snap.previous"
                 | "tab.view.open"
+                | "tab.view.preview_selection"
                 | "tab.view.reopen"
                 | "browser.expand_all"
                 | "browser.expand_visible"
@@ -5717,13 +5740,13 @@ impl SolveApp {
             || self.dialog.as_ref().is_some_and(|d| d.inputs.get(d.active).is_some_and(|i| i.accept & selection::PLANES != 0))
     }
 
-    /// Is the Sketch Project dialog open, picking its geometry? Its pick takes origin planes,
-    /// but Project must not bring hidden origin planes back (#10778): every line a plane
-    /// projects, an origin axis already gives, so the planes only add noise over the geometry
-    /// being picked. Other dialogs that pick a plane keep the reveal ([`Self::picking_plane`],
-    /// #2581).
+    /// Is the Sketch Project or Intersect dialog open, picking its geometry? Their picks take
+    /// origin planes, but they must not bring hidden origin planes back (#10778, #40752): every
+    /// line a plane gives, an origin axis already gives, so the planes only add noise over the
+    /// geometry being picked. Other dialogs that pick a plane keep the reveal
+    /// ([`Self::picking_plane`], #2581).
     pub fn picking_project_geometry(&self) -> bool {
-        self.dialog.as_ref().is_some_and(|d| matches!(d.kind, dialogs::Kind::SketchProject { .. }))
+        self.dialog.as_ref().is_some_and(|d| matches!(d.kind, dialogs::Kind::SketchProject { .. } | dialogs::Kind::SketchIntersect { .. }))
     }
 
     /// Does the open dialog take origin planes without bringing hidden ones back? Project
@@ -5744,8 +5767,9 @@ impl SolveApp {
     /// open (always orthographic) or when the #2682 mode is on: then the view is orthographic
     /// exactly when the camera faces a standard axis view, and perspective otherwise.
     pub fn perspective_view(&self) -> bool {
-        // Only the view that edits the sketch is orthographic: another tile keeps its projection.
-        if crate::sketch_view::active_sketch(self).is_some() {
+        // A preview always navigates in its own orthographic projection. Other tiles
+        // keep their projection even while a sketch is open in the editing view.
+        if self.viewport.selection_preview_centre.is_some() || crate::sketch_view::active_sketch(self).is_some() {
             return false;
         }
         if self.ui.auto_ortho_faces {
@@ -5771,7 +5795,10 @@ impl SolveApp {
     }
 
     pub fn set_status(&mut self, s: impl Into<String>, error: bool) {
-        self.set_localized_status(i18n::tr_diagnostic(&s.into()), error);
+        let text = s.into();
+        let mesh = if error { mesh_refusal::refused(self, &text) } else { None };
+        self.set_localized_status(i18n::tr_diagnostic(&text), error);
+        self.status_refused_mesh = mesh;
     }
 
     /// Show text exactly as built. A status that carries a file path or a name the user chose
@@ -5790,6 +5817,7 @@ impl SolveApp {
         self.status_save_sc = false;
         self.status_use_rebuilt = false;
         self.status_rebuilt_bodies.clear();
+        self.status_refused_mesh = None;
         self.notice_frame.status_history = self.undo_history();
     }
 
@@ -5816,6 +5844,13 @@ impl SolveApp {
     /// one, so it is not offered over another tab's design (#39411).
     pub(crate) fn offers_save_sc(&self) -> bool {
         self.status_save_sc && self.notice_frame.status_history.0 == self.session.uid
+    }
+
+    /// The mesh body the status message offers Convert Mesh on now: only while the design it is
+    /// about is the one open and the body in it is still a mesh.
+    pub(crate) fn offers_convert_mesh(&self) -> Option<&str> {
+        let body = self.status_refused_mesh.as_deref()?;
+        (self.notice_frame.status_history.0 == self.session.uid && mesh_refusal::offered(self, body)).then_some(body)
     }
 
     /// [`Self::set_status`] for a warning that must not be missed: it stays until dismissed.
@@ -6733,6 +6768,11 @@ impl SolveApp {
             }
         }
         self.follow_view_request(true);
+        // A second pick sets the top of the view (#38905). Turning to the other side, the view keeps
+        // it up all the way: from straight above to straight below it would tip over on the way.
+        if self.session.selection.len() > 1 {
+            self.cam_anim = self.cam_anim.map(Self::screen_up_turn);
+        }
         self.home.open = false;
     }
 
@@ -7621,6 +7661,7 @@ impl SolveApp {
         }
         crate::sketch_view::show_notice(self, ui);
         view_tiles::placement_overlay(self, ui.ctx());
+        view_tiles::show_selection_preview(self, ui.ctx());
         self.resolve_fit(ui.ctx());
         panel_runtime::finish_app_host(self, ui);
         if view_tiles::focus_pressed(self) {
@@ -8524,6 +8565,7 @@ const STARTED_WITH_VALUES: &[&str] = &[
     "timeline.redefine",
     "view.ambient_occlusion",
     "view.angle_readout",
+    "view.body_styles",
     "view.layout",
     "view.origin_axes_across_view",
     "view.perspective",
