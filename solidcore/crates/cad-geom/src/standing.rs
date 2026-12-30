@@ -77,7 +77,8 @@ pub fn footing(points: &[[f64; 2]], centre: [f64; 2]) -> Footing {
 /// Points on a line give the line's two ends.
 #[must_use]
 pub fn hull(points: &[[f64; 2]]) -> Vec<[f64; 2]> {
-    let mut sorted = points.to_vec();
+    // Adding 0 makes −0 a 0: ordered apart, points on the line x = 0 would be out of order in y.
+    let mut sorted: Vec<[f64; 2]> = points.iter().map(|p| p.map(|x| x + 0.0)).collect();
     sorted.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
     sorted.dedup();
     if sorted.len() < 3 {
@@ -157,5 +158,16 @@ mod tests {
             hull(&square),
             vec![[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]]
         );
+    }
+
+    /// Three points on the line x = 0, the farthest at −0, and one beside it: a triangle with the
+    /// corner at the origin.
+    #[test]
+    fn a_hull_takes_minus_zero_for_zero() {
+        let points = [[-0.0, 5.0], [0.0, 0.0], [0.0, 3.0], [3.0, 0.0]];
+        assert_eq!(hull(&points), vec![[0.0, 0.0], [3.0, 0.0], [0.0, 5.0]]);
+        let held = footing(&points, [0.5, 0.5]);
+        assert!(held.inside && (held.margin - 0.5).abs() < 1e-12);
+        assert_eq!(hull(&points.map(|[x, y]| [y, x])).len(), 3);
     }
 }

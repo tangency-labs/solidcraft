@@ -75,20 +75,41 @@ pub(super) struct Sequence {
     pub roles: Vec<PartRole>,
 }
 
+/// What holds a part from one step to another.
+#[derive(Clone, Copy)]
+pub(super) struct Hold {
+    pub by: HeldBy,
+    /// The step that took hold of it.
+    pub step: usize,
+}
+
 /// What is where between two steps.
 #[derive(Clone)]
 pub(super) struct State {
     /// The parts in place, temporary supports not among them.
     pub here: Vec<bool>,
-    pub held: Vec<Option<HeldBy>>,
+    pub held: Vec<Option<Hold>>,
     /// The temporary supports in place.
     pub props: Vec<bool>,
     /// Pairs of parts that are one rigid piece.
     pub ties: Vec<(usize, usize)>,
     /// The joints that move, by their index in [`Site::moving`], that were there from the start.
     pub joints: Vec<usize>,
-    /// The steps whose gripper still holds.
-    pub grips: Vec<usize>,
+}
+
+impl State {
+    /// The steps whose gripper still holds something, in their order.
+    pub fn grips(&self) -> Vec<usize> {
+        let mut all: Vec<usize> = self.held.iter().flatten().filter(|h| h.by == HeldBy::Gripper).map(|h| h.step).collect();
+        all.sort_unstable();
+        all.dedup();
+        all
+    }
+
+    /// Whether the gripper of step `g` holds `part`.
+    pub fn grips_part(&self, g: usize, part: usize) -> bool {
+        self.held.get(part).copied().flatten().is_some_and(|h| h.by == HeldBy::Gripper && h.step == g)
+    }
 }
 
 impl Sequence {
@@ -156,7 +177,6 @@ impl Sequence {
             props: vec![false; self.supports.len()],
             ties: site.rigid.iter().filter(|(a, b)| there(*a) && there(*b)).copied().collect(),
             joints: site.moving.iter().enumerate().filter(|(_, (a, b, _))| there(*a) && there(*b)).map(|(i, _)| i).collect(),
-            grips: Vec::new(),
             here,
         }
     }
@@ -170,14 +190,14 @@ impl Sequence {
             Err(bad(CMD, format!("steps[{i}]: {name} {why}")))
         };
         let missing = step.parts.iter().find(|p| state.here.get(**p) != Some(&true));
-        let set_held = |next: &mut State, by: Option<HeldBy>| {
+        let set_held = |next: &mut State, by: Option<Hold>| {
             for p in &step.parts {
                 if let Some(held) = next.held.get_mut(*p) {
                     *held = by;
                 }
             }
         };
-        let by = if step.grip.is_some() { HeldBy::Gripper } else { HeldBy::Hand };
+        let by = Hold { by: if step.grip.is_some() { HeldBy::Gripper } else { HeldBy::Hand }, step: i };
         let moved = |p: usize| step.parts.contains(&p);
         match step.action {
             StepAction::Install => {
@@ -192,7 +212,6 @@ impl Sequence {
                 next.ties.extend(site.rigid.iter().filter(|(a, b)| moved(*a) && moved(*b)));
                 if step.keep_hold {
                     set_held(&mut next, Some(by));
-                    next.grips.extend(step.grip.as_ref().map(|_| i));
                 }
             }
             StepAction::Remove => {
@@ -207,7 +226,6 @@ impl Sequence {
                 set_held(&mut next, None);
                 next.ties.retain(|(a, b)| !moved(*a) && !moved(*b));
                 next.joints.retain(|j| site.moving.get(*j).is_some_and(|(a, b, _)| !moved(*a) && !moved(*b)));
-                self.drop_grips(&mut next);
             }
             StepAction::Hold => {
                 if missing.is_some() {
@@ -217,14 +235,12 @@ impl Sequence {
                     return wrong(Some(p), "is held already");
                 }
                 set_held(&mut next, Some(by));
-                next.grips.extend(step.grip.as_ref().map(|_| i));
             }
             StepAction::Release => {
                 if let Some(p) = step.parts.iter().find(|p| state.held.get(**p).is_none_or(Option::is_none)) {
                     return wrong(Some(p), "is not held");
                 }
                 set_held(&mut next, None);
-                self.drop_grips(&mut next);
             }
             StepAction::Fasten => {
                 if missing.is_some() {
@@ -259,10 +275,9 @@ impl Sequence {
         Ok(next)
     }
 
-    /// The grippers none of whose parts are held any more let go.
-    fn drop_grips(&self, state: &mut State) {
-        let held = state.held.clone();
-        state.grips.retain(|g| self.steps.get(*g).is_some_and(|step| step.parts.iter().any(|p| held.get(*p).is_some_and(Option::is_some))));
+    /// The gripper of step `g`, if it has one.
+    pub fn gripper(&self, g: usize) -> Option<&Gripper> {
+        self.steps.get(g)?.grip.as_ref()
     }
 
     /// The parts of the temporary supports in place.
@@ -271,8 +286,9 @@ impl Sequence {
     }
 
     /// What stands for everything the check of step `i` uses, which makes `after` of `before`:
-    /// `None` when a body there has no identity to compare.
-    pub fn basis(&self, site: &Site, before: &State, after: &State, i: usize, given: &InstallationStepsParams) -> Option<String> {
+    /// `None` when a body there has no identity to compare. `tried`: the supports not in place
+    /// that it says something about.
+    pub fn basis(&self, site: &Site, before: &State, after: &State, i: usize, given: &InstallationStepsParams, tried: &[&str]) -> Option<String> {
         let step = self.steps.get(i)?;
         let mut h = Sha256::new();
         let mut put = |text: String| {
@@ -284,26 +300,38 @@ impl Sequence {
         put(serde_json::to_string(&said).ok()?);
         put(format!("{:?}", site.tolerance));
         put(serde_json::to_string(&given.contacts).ok()?);
-        let props: Vec<usize> = self.prop_parts(before).chain(self.changed_props(step)).collect();
+        let paths = |parts: &[usize]| -> Vec<Vec<u64>> { parts.iter().filter_map(|p| Some(site.atoms.get(*p)?.path.clone())).collect() };
+        // Each support in place, placed or taken away here, or tried: what it is made of.
+        let mut props: Vec<usize> = Vec::new();
+        for (x, support) in self.supports.iter().enumerate() {
+            let (there, changes) = (before.props.get(x) == Some(&true), step.supports.contains(&x));
+            if there || changes || tried.contains(&support.name.as_str()) {
+                put(format!("{:?} {:?} {there} {changes}", support.name, paths(&support.parts)));
+                props.extend(&support.parts);
+            }
+        }
+        let holding = before.grips();
         let mut tools: Vec<usize> = Vec::new();
-        for g in std::iter::once(i).chain(before.grips.iter().copied()) {
+        for g in std::iter::once(i).chain(holding.iter().copied()) {
             let step = self.steps.get(g)?;
             put(serde_json::to_string(&step.given.grip).ok()?);
+            put(format!("{:?}", step.grip.as_ref().map(|g| paths(&g.on))));
             tools.extend(step.grip.iter().flat_map(|g| &g.tools));
         }
+        // Which of them holds a part, not the number of its step.
+        let hold = |a: usize| before.held.get(a).copied().flatten().map(|h| (h.by, holding.iter().position(|g| *g == h.step)));
         for (a, atom) in site.atoms.iter().enumerate() {
             let there = before.here.get(a) == Some(&true) || step.parts.contains(&a) || props.contains(&a);
             if !there && !tools.contains(&a) {
                 continue;
             }
-            put(format!("{:?} {:?} {:?} {there}", atom.path, self.roles.get(a) == Some(&PartRole::Fixture), before.held.get(a)));
+            put(format!("{:?} {:?} {:?} {there}", atom.path, self.roles.get(a) == Some(&PartRole::Fixture), hold(a)));
             put(format!("{:?}", atom.mass));
             for b in &atom.bodies {
                 put(site.body(*b)?.geometry_key()?.to_string());
             }
         }
         // What is one piece, not which pair of it is tied.
-        let paths = |piece: &[usize]| -> Vec<Vec<u64>> { piece.iter().filter_map(|p| Some(site.atoms.get(*p)?.path.clone())).collect() };
         for state in [before, after] {
             for piece in pieces(&state.here, &state.ties) {
                 put(format!("{:?}", paths(&piece)));
@@ -312,13 +340,7 @@ impl Sequence {
                 put(format!("{:?} {name}", paths(&[*a, *b])));
             }
         }
-        put(format!("{props:?}"));
-        put(format!("{:?}", self.supports.iter().zip(&before.props).filter(|(_, x)| **x).map(|(x, _)| &x.name).collect::<Vec<_>>()));
         Some(h.finalize().iter().take(12).map(|b| format!("{b:02x}")).collect())
-    }
-
-    fn changed_props<'a>(&'a self, step: &'a Step) -> impl Iterator<Item = usize> + 'a {
-        step.supports.iter().filter_map(|x| self.supports.get(*x)).flat_map(|x| x.parts.iter().copied())
     }
 }
 
@@ -485,10 +507,12 @@ fn read_contacts(s: &Session, site: &Site, supports: &[Support], p: &Installatio
             Some(PartAt::Name(name)) => supports.iter().position(|x| x.name == *name),
             _ => None,
         };
+        // A support's own body, however it is named, is the support.
+        let on_part = |p: usize| supports.iter().position(|x| x.parts.contains(&p)).map_or(On::Part(p), On::Support);
         let on = match (&c.on, support) {
             (None, _) => vec![On::Ground],
             (_, Some(at)) => vec![On::Support(at)],
-            (Some(at), None) => site.resolve(s, at, &format!("contacts[{i}].on"))?.into_iter().map(On::Part).collect(),
+            (Some(at), None) => site.resolve(s, at, &format!("contacts[{i}].on"))?.into_iter().map(on_part).collect(),
         };
         if on.iter().any(|x| matches!(x, On::Part(q) if part.contains(q))) {
             return Err(bad(CMD, format!("`contacts[{i}]`: a part can't rest on itself")));

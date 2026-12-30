@@ -67,6 +67,10 @@ pub struct Held {
 /// centre of a ten-millionth of its reach.
 const UNBALANCED: f64 = 1e-7;
 
+/// The least share of a part's scale that rounding leaves alone: what stays unbalanced below it
+/// says nothing about a part, however light it is beside what it could carry.
+const ROUNDING: f64 = 1e-10;
+
 /// How far off level (the sine of the angle) a contact still counts as level.
 const LEVEL: f64 = 1e-7;
 
@@ -375,6 +379,9 @@ fn sinking(
     }
     let motion = match balance(&columns, &down)? {
         Balance::Held => return Some(Vec::new()),
+        Balance::Loose(own) => {
+            return Some(own.iter().filter_map(|i| parts.get(*i).copied()).collect());
+        }
         Balance::Moves(motion) => motion,
     };
     // How far each part's centre goes down in the motion that nothing stops.
@@ -412,6 +419,9 @@ fn directions(normal: [f64; 3], friction: bool) -> Vec<[f64; 3]> {
 enum Balance {
     /// Pushes that balance the weights exist.
     Held,
+    /// They do but for parts too light to show among the others, which nothing holds: those
+    /// parts, by their place.
+    Loose(Vec<usize>),
     /// None do: per row, the motion that shows it.
     Moves(Vec<f64>),
 }
@@ -449,7 +459,13 @@ fn balance(columns: &[Vec<f64>], weights: &[f64]) -> Option<Balance> {
     let unbalanced = |gain: &[f64]| gain.last().copied().unwrap_or(0.0);
     let settle = 20 * (width + rows);
     for step in 0..2 * settle {
-        if unbalanced(&gain) <= UNBALANCED {
+        let settled = unbalanced(&gain) <= UNBALANCED;
+        let left = if settled {
+            loose(columns, weights, &table, &basis)
+        } else {
+            Vec::new()
+        };
+        if settled && left.is_empty() {
             return Some(Balance::Held);
         }
         // The columns that take some off, the one that takes most first; after many steps the
@@ -469,6 +485,9 @@ fn balance(columns: &[Vec<f64>], weights: &[f64]) -> Option<Balance> {
             .iter()
             .find_map(|(c, _)| Some((*c, leaving(&table, &basis, *c)?)));
         let Some((enters, leaves)) = step else {
+            if settled {
+                return Some(Balance::Loose(left));
+            }
             // The motion: how much each equation's helper is still worth.
             let motion = gain
                 .iter()
@@ -505,6 +524,27 @@ fn balance(columns: &[Vec<f64>], weights: &[f64]) -> Option<Balance> {
         }
     }
     None
+}
+
+/// The parts with more left unbalanced than their share of what presses on them. A part's rows
+/// are scaled by all it could carry, so of one that is light beside that and carries none of it,
+/// the whole weight is next to nothing in the total.
+fn loose(columns: &[Vec<f64>], weights: &[f64], table: &[Vec<f64>], basis: &[usize]) -> Vec<usize> {
+    let share = |r: usize| table.get(r).and_then(|row| row.last()).copied();
+    let is_loose = |part: &usize| {
+        let own = part * 6..part * 6 + 6;
+        // A helper stays in its own row until a push takes its place.
+        let helps = |r: &usize| basis.get(*r) == Some(&(columns.len() + r));
+        let left: f64 = own.clone().filter(helps).filter_map(share).sum();
+        let pressing = |(r, column): (usize, &usize)| {
+            let force = columns.get(*column)?.iter().skip(own.start).take(3);
+            Some(share(r)? * force.fold(0.0_f64, |most, x| most.max(x.abs())))
+        };
+        let pressed: f64 = basis.iter().enumerate().filter_map(pressing).sum();
+        let weight: f64 = own.clone().filter_map(|r| weights.get(r)).sum();
+        left > (UNBALANCED * (weight + pressed)).max(ROUNDING)
+    };
+    (0..weights.len() / 6).filter(is_loose).collect()
 }
 
 /// The row whose column makes way for `enters`: the first to run out as it grows.
@@ -758,6 +798,29 @@ mod tests {
         assert_eq!(standing(&loads, &pushes), Some(vec![Stands, Falls]));
         let inboard = [loads[0], load([47.0, 0.0, 102.0], 1e-3)];
         assert_eq!(standing(&inboard, &pushes), Some(vec![Stands, Stands]));
+    }
+
+    /// A 1000 kg machine on two fixed blocks, and under it a clip that touches it from below and
+    /// that nothing holds up: with 1 g and with 10 mg, a hundred-millionth of the machine.
+    #[test]
+    fn a_light_part_under_a_heavy_one_falls_when_nothing_holds_it() {
+        for mass in [1e-3, 1e-5] {
+            let loads = [load([0.0, 0.0, 5.0], mass), load([0.0, 0.0, 100.0], 1000.0)];
+            let mut pushes = patch([-50.0, -40.0], [-20.0, 20.0], 10.0, 1, None);
+            pushes.extend(patch([40.0, 50.0], [-20.0, 20.0], 10.0, 1, None));
+            pushes.extend(patch([-5.0, 5.0], [-5.0, 5.0], 10.0, 1, Some(0)));
+            assert_eq!(standing(&loads, &pushes), Some(vec![Falls, Stands]));
+            // On a foot under its centre it stands, and on one beside it the machine's underside
+            // keeps it from tipping. With the foot past where they touch only friction could.
+            let on = |x: [f64; 2]| {
+                let mut all = pushes.clone();
+                all.extend(patch(x, [-1.0, 1.0], 0.0, 0, None));
+                standing(&loads, &all)
+            };
+            assert_eq!(on([-1.0, 1.0]), Some(vec![Stands, Stands]));
+            assert_eq!(on([2.0, 4.0]), Some(vec![Stands, Stands]));
+            assert_eq!(on([6.0, 8.0]), Some(vec![ByFrictionOnly, Stands]));
+        }
     }
 
     #[test]

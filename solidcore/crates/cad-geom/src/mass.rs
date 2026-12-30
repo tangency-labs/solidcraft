@@ -236,11 +236,23 @@ pub fn radius_of_gyration(moment: f64, mass: f64) -> Option<f64> {
     (mass > 0.0 && square >= 0.0 && square.is_finite()).then(|| crate::det::sqrt(square))
 }
 
+/// The mean thickness of a thin solid: its `volume` over one of its two broad sides, half its
+/// `area`. A film along a face has the thickness of the film however long or wide it is. 0 for
+/// one without a volume or an area.
+#[must_use]
+pub fn mean_thickness(volume: f64, area: f64) -> f64 {
+    if volume > 0.0 && area > 0.0 {
+        2.0 * volume / area
+    } else {
+        0.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        closed_mesh_mass_properties, closed_surface_volume, mesh_face_centres, moment_about_line,
-        radius_of_gyration,
+        closed_mesh_mass_properties, closed_surface_volume, mean_thickness, mesh_face_centres,
+        moment_about_line, radius_of_gyration,
     };
     use crate::vec_geom::Vec3Geom as _;
     use cad_values::Vec3;
@@ -450,5 +462,20 @@ mod tests {
         assert_eq!(radius_of_gyration(1.0, 0.0), None);
         assert_eq!(radius_of_gyration(-1.0, 1.0), None);
         assert_eq!(radius_of_gyration(f64::NAN, 1.0), None);
+    }
+
+    /// A film 1e-6 thick is that thick over 10 x 10 and over 10 x 2000; a unit cube comes to 1/3.
+    #[test]
+    fn a_film_is_as_thick_however_long_it_is() {
+        let film =
+            |x: f64, y: f64, z: f64| mean_thickness(x * y * z, 2.0 * (x * y + y * z + z * x));
+        for long in [10.0, 2000.0] {
+            assert!((film(10.0, long, 1e-6) - 1e-6).abs() < 1e-12);
+        }
+        assert!((film(1.0, 1.0, 1.0) - 1.0 / 3.0).abs() < 1e-15);
+        assert_eq!(
+            [mean_thickness(0.0, 0.0), mean_thickness(-1.0, 1.0)],
+            [0.0; 2]
+        );
     }
 }

@@ -640,6 +640,258 @@ fn the_gripper_that_holds_a_part_takes_it_out() {
     assert_eq!([let_go(1, "A:1"), let_go(1, "B:1"), let_go(2, "B:1")], [true, false, true], "{r}");
 }
 
+/// The phases a step's path has, in order.
+fn phases(step: &Value) -> Vec<&str> {
+    step["path"].as_array().unwrap().iter().map(|p| p["phase"].as_str().unwrap()).collect()
+}
+
+/// Two blocks on a table, A from x = 0 and B from x = 13, both 10 wide.
+fn two_blocks(s: &mut Session) -> [u64; 2] {
+    part(s, "Table", [100.0, 100.0, 5.0], [-50.0, -50.0, -5.0]);
+    [part(s, "A", [10.0, 10.0, 10.0], [0.0, 0.0, 0.0]), part(s, "B", [10.0, 10.0, 10.0], [13.0, 0.0, 0.0])]
+}
+
+/// A jaw on A alone holds B only once the two are joined.
+#[test]
+fn every_part_a_gripper_holds_has_to_touch_it() {
+    let mut s = crate::session();
+    let [a, b] = two_blocks(&mut s);
+    let ask = |s: &mut Session, jaw: Value| {
+        check(s, json!({"fixed": ["Table"], "steps": [{"action": "hold", "parts": ["A", "B"], "grip": {"jaws": [jaw]}}]}))
+    };
+    let on_a = json!({"min": [-3, 2, 3], "max": [0, 8, 9]});
+    let r = ask(&mut s, on_a.clone());
+    assert_eq!((&r["steps"][0]["status"], &r["first_unresolved"]), (&json!("unresolved"), &json!(0)), "{r}");
+    assert!(r["steps"][0]["reasons"].to_string().contains("the gripper does not touch B:1"), "{r}");
+    assert_eq!(ask(&mut s, json!({"min": [10, 2, 3], "max": [13, 8, 9]}))["status"], "ok");
+    run(&mut s, "joint.as_built", json!({"type": "rigid", "a": a, "b": b, "name": "Bolted"}));
+    assert_eq!(ask(&mut s, on_a)["status"], "ok");
+}
+
+/// A jaw that touches nothing it is to hold and runs into the table: blocked, and undecided too.
+#[test]
+fn a_blocked_step_can_be_the_first_undecided_one() {
+    let mut s = crate::session();
+    two_blocks(&mut s);
+    let jaw = json!({"min": [-4, 2, -2], "max": [-1, 8, 9]});
+    let r = check(&mut s, json!({"fixed": ["Table"], "steps": [{"action": "hold", "parts": ["A"], "grip": {"jaws": [jaw]}}]}));
+    assert_eq!([&r["status"], &r["first_blocked"], &r["first_unresolved"]], [&json!("blocked"), &json!(0), &json!(0)], "{r}");
+}
+
+/// While one gripper comes or goes the others are in its way, until they have gone themselves.
+#[test]
+fn grippers_are_in_each_others_way() {
+    let mut s = crate::session();
+    two_blocks(&mut s);
+    // One jaw west of A that reaches past it to y = -6, and one south of it that comes and goes
+    // along x between y = -3 and 0.
+    let hold = json!({"action": "hold", "parts": ["A"], "grip": {"jaws": [{"name": "west", "min": [-3, -6, 3], "max": [0, 8, 9]}], "withdraw": [[-30, 0, 0]]}});
+    let south = |way: &str, by: Value| {
+        let mut grip = json!({"jaws": [{"name": "south", "min": [2, -3, 3], "max": [8, 0, 9]}]});
+        grip[way] = json!([by]);
+        json!({"action": "remove", "parts": ["A"], "moves": [[0, 0, 50]], "grip": grip})
+    };
+    let hit = [("south".to_string(), "west".to_string(), "overlaps".to_string())];
+    let mut ask = |steps: Value| check(&mut s, json!({"fixed": ["Table"], "steps": steps}));
+    for (way, from_the_west, clear) in [("approach", [30, 0, 0], [0, 30, 0]), ("withdraw", [-30, 0, 0], [0, -30, 0])] {
+        let r = ask(json!([hold, south(way, json!(from_the_west))]));
+        assert_eq!(stops(&r["steps"][1]), hit, "{r}");
+        let r = ask(json!([hold, south(way, json!(clear))]));
+        assert_eq!((stops(&r["steps"][1]), &r["first_blocked"]), (Vec::new(), &Value::Null), "{r}");
+    }
+    // Let go in one step the first to have taken hold goes first. The one at B leaves through
+    // where the one at A was.
+    let grip = |name: &str, x: f64, way: Value| json!({"jaws": [{"name": name, "min": [x, 2, 3], "max": [x + 2.0, 8, 9]}], "withdraw": way});
+    let at_a = json!({"action": "hold", "parts": ["A"], "grip": grip("at A", -2.0, json!([[0, 0, 40]]))});
+    let at_b = json!({"action": "hold", "parts": ["B"], "grip": grip("at B", 23.0, json!([[0, 0, 12], [-26, 0, 0], [0, 0, -8]]))});
+    let both = json!({"action": "release", "parts": ["A", "B"]});
+    let r = ask(json!([at_a, at_b, both]));
+    assert_eq!((stops(&r["steps"][2]), &r["status"]), (Vec::new(), &json!("ok")), "{r}");
+    let r = ask(json!([at_b, at_a, both]));
+    assert_eq!(stops(&r["steps"][2]), [("at B".to_string(), "at A".to_string(), "overlaps".to_string())], "{r}");
+}
+
+/// A gripper lets go when the last part it holds itself is let go of, whoever holds the others
+/// by then.
+#[test]
+fn a_gripper_goes_with_the_last_part_it_holds_itself() {
+    let mut s = crate::session();
+    two_blocks(&mut s);
+    let steps = json!([
+        {"action": "hold", "parts": ["A", "B"], "grip": pad()},
+        {"action": "release", "parts": ["A"]},
+        {"action": "hold", "parts": ["A"]},
+        {"action": "release", "parts": ["B"]}
+    ]);
+    let r = check(&mut s, json!({"fixed": ["Table"], "steps": steps}));
+    assert_eq!((phases(&r["steps"][1]), phases(&r["steps"][3])), (Vec::new(), vec!["withdraw"]), "{r}");
+    assert_eq!(r["steps"][3]["held"], json!([{"part": "A:1", "by": "hand"}]));
+}
+
+/// Letting go of only some of a gripper's parts opens it in a way the call doesn't say.
+#[test]
+fn letting_go_of_some_of_the_parts_is_named_as_not_checked() {
+    let mut s = crate::session();
+    two_blocks(&mut s);
+    let hold = json!({"action": "hold", "parts": ["A", "B"], "grip": pad()});
+    for action in ["release", "remove"] {
+        let r = check(&mut s, json!({"fixed": ["Table"], "steps": [hold, {"action": action, "parts": ["A"]}]}));
+        let open = r["steps"][1]["not_checked"].to_string();
+        assert!(open.contains("letting go of A:1: it still holds B:1"), "{r}");
+    }
+}
+
+/// A pad between the two blocks that touches both.
+fn pad() -> Value {
+    json!({"jaws": [{"min": [10, 2, 3], "max": [13, 8, 9]}], "withdraw": [[0, 0, 40]]})
+}
+
+/// A grain 1 mm wide runs into a post 1 mm thick however far it goes, and sliding all the way on
+/// a table is no collision, level or tilted.
+#[test]
+fn a_long_way_hides_no_small_overlap() {
+    for tilt in [0.0_f64, 10.0] {
+        let mut s = crate::session();
+        let table = part(&mut s, "Table", [2200.0, 20.0, 5.0], [-2100.0, -10.0, -5.0]);
+        let post = part(&mut s, "Post", [1.0, 4.0, 4.0], [-1000.0, -2.0, 0.0]);
+        let grain = part(&mut s, "Grain", [1.0, 1.0, 1.0], [0.0, 0.0, 0.0]);
+        if tilt > 0.0 {
+            for id in [table, post, grain] {
+                run(&mut s, "occurrence.move", json!({"occurrence": id, "axis": [0, 1, 0], "angle": format!("{tilt} deg")}));
+            }
+        }
+        let (sin, cos) = cad_geom::det::sin_cos(tilt.to_radians());
+        let mut way = |far: f64| {
+            let step = json!({"action": "install", "parts": ["Grain"], "moves": [[far * cos, 0, -far * sin]], "keep_hold": true});
+            check(&mut s, json!({"fixed": ["Table", "Post"], "steps": [step]}))["steps"][0].clone()
+        };
+        let far = way(2000.0);
+        assert_eq!(stops(&far), [("Grain".to_string(), "Post".to_string(), "overlaps".to_string())], "{far}");
+        let near = way(900.0);
+        assert_eq!((stops(&near), &near["unchecked"]), (Vec::new(), &json!([])), "{near}");
+    }
+}
+
+/// A part of unknown mass in a group leaves it undecided; one left out of the mass weighs nothing.
+#[test]
+fn a_group_with_a_part_of_unknown_mass_is_undecided() {
+    let mut s = crate::session();
+    let [a, b] = two_blocks(&mut s);
+    let sheet = run(&mut s, "component.create", json!({"name": "Sheet", "grounded": false}))["occurrence"].clone();
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["name"].clone();
+    let line = run(&mut s, "sketch.line", json!({"points": [[0, 20], [40, 20]]}))["created"]["curves"].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": sketch, "curves": line, "distance": 40, "body_name": "Cover"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "joint.as_built", json!({"type": "rigid", "a": a, "b": sheet, "name": "Glued"}));
+    let ask = |s: &mut Session, name: &str| {
+        let r = check(s, json!({"fixed": ["Table"], "steps": [{"action": "hold", "parts": [name]}, {"action": "release", "parts": [name]}]}));
+        group(&r["steps"][1], name).clone()
+    };
+    let on = ask(&mut s, "A");
+    assert_eq!((&on["state"], &on["mass_kg"], &on["margin_mm"]), (&json!("unresolved"), &Value::Null, &Value::Null), "{on}");
+    assert!(on["why"].to_string().contains("the mass of Sheet:1 is not known"), "{on}");
+    // B's own mass is known; a heavy cap joined to it out past the edge would tip it.
+    let cap = part(&mut s, "Cap", [60.0, 10.0, 10.0], [13.0, 0.0, 10.0]);
+    run(&mut s, "joint.as_built", json!({"type": "rigid", "a": b, "b": cap, "name": "Bolted"}));
+    assert_eq!(ask(&mut s, "B")["state"], "falls");
+    run(&mut s, "body.mass", json!({"bodies": ["Cap"], "include": false}));
+    let on = ask(&mut s, "B");
+    assert_eq!(on["state"], "stands", "{on}");
+    assert!(close(&on["margin_mm"], 5.0), "{on}");
+}
+
+/// The support a loose part is tried with counts in its check: with another one, the check is
+/// done again, and one that didn't ask for it still holds.
+#[test]
+fn a_support_that_is_only_tried_is_part_of_the_check() {
+    let mut s = crate::session();
+    deck(&mut s);
+    foot(&mut s, "Back", -25.0);
+    foot(&mut s, "Jack", 15.0);
+    part(&mut s, "Stone", [4.0, 4.0, 4.0], [-24.0, 13.0, 0.0]);
+    part(&mut s, "Shelf", [10.0, 10.0, 4.0], [-27.0, 13.0, -4.0]);
+    let ask = |s: &mut Session, previous: Value| {
+        check(
+            s,
+            json!({"fixed": ["Back", "Shelf"], "supports": [{"name": "jack", "part": "Jack"}], "previous": previous,
+                "steps": [{"action": "install", "parts": ["Stone"]}, {"action": "install", "parts": ["Deck"]}]}),
+        )
+    };
+    let r = ask(&mut s, Value::Null);
+    let tried = |r: &Value| group(&r["steps"][1], "Deck")["with_support"][0]["state"].clone();
+    assert_eq!(tried(&r), "stands", "{r}");
+    let known: Value = r["steps"].as_array().unwrap().iter().map(|x| x["basis"].clone()).collect();
+    assert_eq!(ask(&mut s, known.clone())["previous"]["invalidated"], json!([]));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Jack", "translate": [0, 0, -3]}));
+    let r = ask(&mut s, known);
+    assert_eq!(tried(&r), "falls", "{r}");
+    assert_eq!(r["previous"], json!({"still_valid": [0], "invalidated": [1]}), "{r}");
+}
+
+/// A contact on a support's body is one on the support, by the body's name or its occurrence.
+#[test]
+fn a_contact_on_a_supports_own_body_is_on_the_support() {
+    let mut s = crate::session();
+    deck(&mut s);
+    foot(&mut s, "Back", -25.0);
+    foot(&mut s, "Jack", 15.0);
+    let id = s.doc.occurrences.iter().find(|o| o.name.starts_with("Jack")).unwrap().id;
+    for on in [json!("jack"), json!("Jack:1"), json!(id), json!([id])] {
+        let r = check(
+            &mut s,
+            json!({"fixed": ["Back"], "supports": [{"name": "jack", "part": id}],
+                "contacts": [{"part": "Deck", "on": on, "points": [[10, -6, 0], [10, 6, 0]]}],
+                "steps": [{"action": "place_support", "supports": ["jack"]}, {"action": "install", "parts": ["Deck"]}]}),
+        );
+        let deck = group(&r["steps"][1], "Deck");
+        // Back carries it from x = -25 to -20, the two points at 10: 6 mm to the line from
+        // (10, -6) to (10, 6) and beyond, 6 to 10 to the slanted sides.
+        assert_eq!(deck["state"], "stands", "{on}: {r}");
+        assert!(deck["rests_on"].as_array().unwrap().contains(&json!("jack")), "{on}: {deck}");
+    }
+}
+
+/// What a drag shows is checked where it is shown: the parts, their contacts and their centres.
+#[test]
+fn a_drag_moves_the_centre_of_mass_with_the_part() {
+    let mut s = crate::session();
+    deck(&mut s);
+    foot(&mut s, "Back", -25.0);
+    foot(&mut s, "Front", 15.0);
+    let steps = json!({"fixed": ["Back", "Front"], "steps": [{"action": "install", "parts": ["Deck"]}]});
+    let at_rest = group(&check(&mut s, steps.clone())["steps"][0], "Deck").clone();
+    assert!(close(&at_rest["margin_mm"], 10.0), "{at_rest}");
+    let mut moved = crate::doc::IDENTITY;
+    moved[3] = [100.0, 0.0, 0.0, 1.0];
+    let moves = s.doc.occurrences.iter().map(|o| (o.id, moved)).collect();
+    s.drag_preview = Some(crate::DragPreview { design: s.doc.clone(), moves });
+    let dragged = group(&check(&mut s, steps)["steps"][0], "Deck").clone();
+    assert!(close(&dragged["center_of_mass_mm"][0], 100.0), "{dragged}");
+    assert_eq!(dragged["margin_mm"], at_rest["margin_mm"], "{dragged}");
+}
+
+/// A joint to the design itself holds, or may hold, a part even when the design has no body of
+/// its own; the design is no part of the reply then.
+#[test]
+fn a_joint_to_a_design_without_a_body_is_kept() {
+    for (kind, state) in [("rigid", None), ("revolute", Some("unresolved"))] {
+        let mut s = crate::session();
+        let flap = part(&mut s, "Flap", [30.0, 20.0, 5.0], [10.0, -10.0, 30.0]);
+        run(&mut s, "joint.as_built", json!({"type": kind, "a": "root", "b": flap, "name": "Hinge"}));
+        let r = check(&mut s, json!({"steps": [{"action": "hold", "parts": [flap]}, {"action": "release", "parts": [flap]}]}));
+        assert_eq!(r["parts"].as_array().map(Vec::len), Some(1), "{r}");
+        match state {
+            None => assert_eq!((&r["status"], &r["steps"][1]["groups"]), (&json!("ok"), &json!([])), "{r}"),
+            Some(state) => {
+                let on = group(&r["steps"][1], "Flap");
+                assert_eq!(on["state"], state, "{r}");
+                assert!(on["why"].to_string().contains("the joint `Hinge` with the ground"), "{on}");
+            }
+        }
+    }
+}
+
 /// Nothing in the design changes, and what makes no sense is refused with where it is.
 #[test]
 fn it_reads_only_and_refuses_what_makes_no_sense() {

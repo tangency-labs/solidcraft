@@ -18,9 +18,11 @@ use solidcraft_kernel::{self as kernel, Body, BoolOp};
 
 use super::{CMD, MAX_BODIES};
 use crate::cmd::envelopes::Envelopes;
+use crate::cmd::mass_properties;
 use crate::cmd::sweep_clearance::gap;
 use crate::params::bad;
 use crate::schema::installation_steps::PartAt;
+use crate::schema::mass_properties::AssemblyMassResult;
 use crate::{Result, Session};
 
 /// Most faces of two bodies looked at one by one for a touch that is not flat.
@@ -32,7 +34,7 @@ pub(super) struct Atom {
     /// Its name in the reply.
     pub label: String,
     pub bodies: Vec<usize>,
-    /// Its mass (kg) and centre of mass (world mm).
+    /// Its mass (kg) and centre of mass (world mm): none when it is not known, or not all of it.
     pub mass: Option<(f64, [f64; 3])>,
     pub grounded: bool,
     /// The rigid group the design holds it in ([`crate::cmd::mass_properties`]).
@@ -65,6 +67,22 @@ pub(super) struct Site {
     other: HashMap<(usize, usize), std::result::Result<bool, String>>,
 }
 
+/// The masses of the parts where [`Session::world_state`] shows them: a preview's poses, moves not
+/// captured yet and a drag's frame included, as the bodies checked have them.
+fn shown_masses(s: &Session) -> Result<AssemblyMassResult> {
+    let mut shown = s.placed_document();
+    if !s.drag_moves().is_empty() {
+        let doc = shown.to_mut();
+        let placed = doc.occurrences.iter_mut().map(|o| (o.id, &mut o.transform));
+        for (id, at) in placed.chain(doc.assembly.poses.iter_mut().map(|p| (p.inner, &mut p.transform))) {
+            if let Some(dragged) = s.drag_moves().get(&id) {
+                *at = *dragged;
+            }
+        }
+    }
+    mass_properties::assembly(&shown.active_assembly(), &s.model.state(), true)
+}
+
 impl Site {
     pub fn of(s: &Session, tolerance: f64) -> Result<Site> {
         let world = s.world_state()?;
@@ -73,7 +91,7 @@ impl Site {
         }
         let envelopes = Envelopes::of(s, &world);
         let mut paths: HashMap<String, Vec<u64>> = s.doc.body_frames(&s.model.state()).into_iter().map(|(name, _, path, _)| (name, path)).collect();
-        let masses = s.mass_properties_listing(true)?;
+        let masses = shown_masses(s)?;
         let mut warnings: Vec<String> = masses.warnings.iter().filter(|w| w.contains("could not be measured")).cloned().collect();
         if s.model.results.iter().any(|r| r.error.is_some()) {
             warnings.push("a feature of the design has an error: the shapes checked may miss what it would make".into());
@@ -88,7 +106,8 @@ impl Site {
                 path: o.path.clone(),
                 label: o.name.clone(),
                 bodies: Vec::new(),
-                mass: o.mass.as_ref().map(|m| (m.mass_kg, m.center_of_mass_mm)),
+                // Bodies left out of the mass (`body.mass`) are not listed: they add none.
+                mass: o.mass.as_ref().map(|m| (m.mass_kg, m.center_of_mass_mm)).or_else(|| o.bodies.is_empty().then_some((0.0, [0.0; 3]))),
                 grounded: grounded.iter().any(|up| up.group == o.group && o.path.starts_with(&up.path) && (!up.path.is_empty() || o.path.is_empty())),
                 group: o.group,
             });
@@ -99,6 +118,9 @@ impl Site {
                 continue;
             }
             let Some(atom) = paths.remove(&b.name).and_then(|path| of_path.get(&path).copied()) else { continue };
+            // A closed body that could not be measured: what the others weigh is not the part's mass.
+            let listed = masses.occurrences.get(atom).and_then(|o| o.bodies.iter().find(|x| x.name == b.name));
+            let unweighed = b.is_closed() && listed.is_some_and(|x| x.mass_kg.is_none());
             let bounds = b.body.exact_bounds();
             let inexact = if b.body.is_mesh() {
                 Some("a mesh body has no exact faces")
@@ -109,17 +131,19 @@ impl Site {
             };
             if let Some(a) = atoms.get_mut(atom) {
                 a.bodies.push(bodies.len());
+                a.mass = a.mass.filter(|_| !unweighed);
             }
             bodies.push(SiteBody { at, atom, bounds: bounds.unwrap_or_else(|_| b.outline_bounds()), inexact });
         }
         if bodies.len() > MAX_BODIES {
             return Err(bad(CMD, format!("at most {MAX_BODIES} bodies")));
         }
-        // Only parts with bodies matter; the design itself is always there, under them.
+        // Only parts with bodies matter, and the design itself, which joints can hold a part to
+        // without a body of its own.
         let mut new_at: Vec<Option<usize>> = Vec::with_capacity(atoms.len());
         let mut kept: Vec<Atom> = Vec::new();
         for a in atoms {
-            let keep = !a.bodies.is_empty();
+            let keep = !a.bodies.is_empty() || a.path.is_empty();
             new_at.push(keep.then_some(kept.len()));
             if keep {
                 kept.push(a);
@@ -146,7 +170,9 @@ impl Site {
 
     /// What the design's joints and rigid groups hold together.
     fn read_joints(&mut self, s: &Session) {
-        let under = |id: u64| -> Vec<usize> { (0..self.atoms.len()).filter(|i| self.atoms.get(*i).is_some_and(|a| a.path.contains(&id))).collect() };
+        // Occurrence 0 is the design itself.
+        let is_under = |a: &Atom, id: u64| if id == 0 { a.path.is_empty() } else { a.path.contains(&id) };
+        let under = |id: u64| -> Vec<usize> { (0..self.atoms.len()).filter(|i| self.atoms.get(*i).is_some_and(|a| is_under(a, id))).collect() };
         let group = |i: usize| self.atoms.get(i).map(|a| a.group);
         let (mut rigid, mut moving) = (Vec::new(), Vec::new());
         for j in s.doc.joints_with_rigid_groups().iter().filter(|j| !j.suppressed).take(MAX_JOINTS) {

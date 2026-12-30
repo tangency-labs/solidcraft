@@ -216,7 +216,13 @@ pub(super) fn picture(site: &mut Site, plan: &Sequence, state: &State) -> Result
         if own.is_none() {
             row.state = GroupState::Unresolved;
             row.margin_mm = None;
-            row.why.push("its mass is not known: no closed body with a mass".into());
+            let unknown: Vec<usize> = piece.iter().copied().filter(|p| site.atoms.get(*p).is_some_and(|a| a.mass.is_none())).collect();
+            let of = if unknown.is_empty() || unknown.len() == piece.len() {
+                "its mass".into()
+            } else {
+                format!("the mass of {}", names(&unknown).join(", "))
+            };
+            row.why.push(format!("{of} is not known: no closed body with a mass"));
         }
         out.push(Group { parts: piece.clone(), row });
     }
@@ -299,11 +305,11 @@ fn doubts(site: &mut Site, plan: &Sequence, state: &State, parts: &[usize], grou
     Ok(())
 }
 
-/// The mass and centre of mass of parts taken as one.
+/// The mass and centre of mass of parts taken as one: none when that of any of them is not known.
 fn together(site: &Site, parts: &[usize]) -> Option<(f64, [f64; 3])> {
     use crate::cmd::mass_properties::MassBody;
-    let own: Vec<MassBody> =
-        parts.iter().filter_map(|p| site.atoms.get(*p)?.mass).map(|(mass, center)| MassBody { mass, center: center.into(), inertia: None }).collect();
+    let own = |p: &usize| site.atoms.get(*p)?.mass.map(|(mass, center)| MassBody { mass, center: center.into(), inertia: None });
+    let own: Vec<MassBody> = parts.iter().map(own).collect::<Option<_>>()?;
     MassBody::combine(&own).map(|m| (m.mass, m.center.into()))
 }
 
@@ -359,8 +365,8 @@ pub(super) fn contacts_of(site: &mut Site, plan: &Sequence, state: &State, parts
             out.extend(flat.iter().map(|c| row(site, plan, c)));
         }
     }
-    for (p, by) in parts.iter().filter_map(|p| Some((*p, state.held.get(*p).copied().flatten()?))) {
-        if by == HeldBy::Hand {
+    for (p, hold) in parts.iter().filter_map(|p| Some((*p, state.held.get(*p).copied().flatten()?))) {
+        if hold.by == HeldBy::Hand {
             out.push(StepContact { part: site.label(p), on: "hand".into(), kind: ContactKind::Hold, min: None, max: None });
         }
     }

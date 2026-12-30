@@ -98,13 +98,15 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         site.warnings.push("not everything stands before the first step (`start`): list what is held there by something else in `fixed`".into());
     }
     let mut steps: Vec<StepCheck> = Vec::new();
+    let mut found: Vec<Found> = Vec::new();
     for (i, pair) in states.windows(2).enumerate() {
         let [before, after] = pair else { continue };
         let now = standing::picture(&mut site, &plan, after)?;
-        steps.push(check(&mut site, &plan, &params, i, (before, &last), (after, &now))?);
+        let (step, says) = check(&mut site, &plan, &params, i, (before, &last), (after, &now))?;
+        steps.push(step);
+        found.push(says);
         last = now;
     }
-    let first_with = |status: StepStatus| steps.iter().position(|x| found(x, status));
     let previous = params.previous.as_ref().map(|earlier| {
         let mut checks = PreviousChecks::default();
         for (i, basis) in earlier.iter().enumerate() {
@@ -115,13 +117,14 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     });
     let reply = InstallationCheck {
         status: steps.iter().map(|x| x.status).min().unwrap_or(StepStatus::Ok),
-        first_unsupported: first_with(StepStatus::Unsupported),
-        first_blocked: first_with(StepStatus::Blocked),
-        first_unresolved: first_with(StepStatus::Unresolved),
+        first_unsupported: found.iter().position(|f| f.unsupported),
+        first_blocked: found.iter().position(|f| f.blocked),
+        first_unresolved: found.iter().position(|f| f.unresolved),
         parts: site
             .atoms
             .iter()
             .zip(&plan.roles)
+            .filter(|(a, _)| !a.bodies.is_empty())
             .map(|(a, role)| InstallationPart { part: a.label.clone(), path: a.path.clone(), at_start: *role })
             .collect(),
         start,
@@ -134,14 +137,11 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
-/// Whether the step has `status` in it, beside a worse one it may be reported with.
-fn found(step: &StepCheck, status: StepStatus) -> bool {
-    let any = |test: &dyn Fn(GroupState) -> bool| step.groups.iter().any(|g| test(g.state));
-    match status {
-        StepStatus::Blocked => step.path.iter().any(|p| !p.stopped_by.is_empty()),
-        StepStatus::Unsupported => any(&|s| matches!(s, GroupState::Falls | GroupState::Free)),
-        _ => step.status == status || !step.unchecked.is_empty() || any(&|s| s == GroupState::Unresolved),
-    }
+/// What a step's check comes to. Its status names only the worst of it.
+struct Found {
+    blocked: bool,
+    unsupported: bool,
+    unresolved: bool,
 }
 
 /// One step: the ways it takes, the contacts it makes and ends, and how everything is held after.
@@ -152,7 +152,7 @@ fn check(
     i: usize,
     (before, was): (&State, &Picture),
     (after, now): (&State, &Picture),
-) -> Result<StepCheck> {
+) -> Result<(StepCheck, Found)> {
     let Some(step) = plan.steps.get(i) else { return Err(EngineError::Other(format!("{CMD}: step {i} is missing"))) };
     let ways = reach::reach(site, plan, before, after, i)?;
     let touched: Vec<usize> = if step.parts.is_empty() {
@@ -165,11 +165,11 @@ fn check(
         StepAction::Fasten | StepAction::Unfasten => (Vec::new(), Vec::new()),
         _ => (contacts(site, plan, before, step, &touched)?, contacts(site, plan, after, step, &touched)?),
     };
-    for g in &before.grips {
-        had.extend(reach::holds(site, plan, before, *g)?);
+    for g in before.grips() {
+        had.extend(reach::holds(site, plan, before, g)?);
     }
-    for g in &after.grips {
-        has.extend(reach::holds(site, plan, after, *g)?);
+    for g in after.grips() {
+        has.extend(reach::holds(site, plan, after, g)?);
     }
     if step.action == StepAction::Install && !step.keep_hold {
         // Held on the way in, let go in place.
@@ -203,44 +203,51 @@ fn check(
             GroupState::Unresolved => reasons.push(format!("{names} is undecided: {}", g.why.join("; "))),
         }
     }
-    if ways.misses {
-        reasons.push("the gripper touches none of the parts it is to hold".into());
+    if !ways.misses.is_empty() {
+        reasons.push(match ways.grip.is_empty() {
+            true => "the gripper touches none of the parts it is to hold".into(),
+            false => format!("the gripper does not touch {}", ways.misses.iter().map(|p| site.label(*p)).collect::<Vec<_>>().join(", ")),
+        });
     }
-    let undecided = ways.misses || !ways.unchecked.is_empty();
     if !ways.unchecked.is_empty() {
         reasons.push(format!("{} on the way could not be checked", pairs(ways.unchecked.len())));
     }
-    let mut out = StepCheck {
+    let stands = |test: &dyn Fn(GroupState) -> bool| groups.iter().any(|g| test(g.state));
+    let found = Found {
+        blocked: ways.path.iter().any(|p| !p.stopped_by.is_empty()),
+        unsupported: stands(&|s| matches!(s, GroupState::Falls | GroupState::Free)),
+        unresolved: !ways.misses.is_empty() || !ways.unchecked.is_empty() || stands(&|s| s == GroupState::Unresolved),
+    };
+    let tried: Vec<&str> = groups.iter().flat_map(|g| &g.with_support).map(|w| w.support.as_str()).collect();
+    let out = StepCheck {
         step: i,
         name: step.name.clone(),
         action: step.action,
-        status: StepStatus::Ok,
+        status: match found {
+            Found { blocked: true, .. } => StepStatus::Blocked,
+            Found { unsupported: true, .. } => StepStatus::Unsupported,
+            Found { unresolved: true, .. } => StepStatus::Unresolved,
+            _ => StepStatus::Ok,
+        },
         reasons,
         parts: step.parts.iter().map(|p| site.label(*p)).collect(),
         installed: (0..after.here.len())
-            .filter(|p| after.here.get(*p) == Some(&true) && after.held.get(*p) == Some(&None) && plan.roles.get(*p) != Some(&PartRole::Fixture))
+            .filter(|p| {
+                after.here.get(*p) == Some(&true) && after.held.get(*p).is_some_and(Option::is_none) && plan.roles.get(*p) != Some(&PartRole::Fixture)
+            })
             .map(|p| site.label(p))
             .collect(),
-        held: after.held.iter().enumerate().filter_map(|(p, by)| Some(HeldPart { part: site.label(p), by: (*by)? })).collect(),
+        held: after.held.iter().enumerate().filter_map(|(p, hold)| Some(HeldPart { part: site.label(p), by: (*hold)?.by })).collect(),
         supports: plan.supports.iter().zip(&after.props).filter(|(_, there)| **there).map(|(x, _)| x.name.clone()).collect(),
         contacts_gained: gained,
         contacts_lost: lost,
-        groups,
         path: ways.path,
         unchecked: ways.unchecked,
         not_checked: ways.not_checked,
-        basis: plan.basis(site, before, after, i, params),
+        basis: plan.basis(site, before, after, i, params, &tried),
+        groups,
     };
-    out.status = if found(&out, StepStatus::Blocked) {
-        StepStatus::Blocked
-    } else if found(&out, StepStatus::Unsupported) {
-        StepStatus::Unsupported
-    } else if undecided || found(&out, StepStatus::Unresolved) {
-        StepStatus::Unresolved
-    } else {
-        StepStatus::Ok
-    };
-    Ok(out)
+    Ok((out, found))
 }
 
 fn pairs(n: usize) -> String {
