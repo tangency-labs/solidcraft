@@ -49,12 +49,14 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("inspect.propose_timeline", "Propose Timeline", crate::checked!("inspect.propose_timeline", propose))
         .icon("revolve")
         .noundo()
+        .read_only()
         .contract(&PROPOSE_CONTRACT)
         .output(output_schema_for::<ProposedTimeline>)
         .params(SOURCE_PARAMS),
     CommandSpec::new("inspect.check_timeline", "Check Timeline", crate::checked!("inspect.check_timeline", check))
         .icon("revolve")
         .noundo()
+        .read_only()
         .contract(&CHECK_CONTRACT)
         .output(output_schema_for::<CheckedTimeline>)
         .params(SOURCE_PARAMS),
@@ -112,9 +114,19 @@ fn rebuild(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let (mut made, mut reply) = rebuilt(s, p)?;
     cancelled(REBUILD)?;
-    made.execute("file.save_as", &json!({"path": path, "overwrite": true}))?;
+    save(&mut made, path, overwrite == Some(true))?;
     reply.path = Some(path.to_owned());
     serde_json::to_value(reply).map_err(|e| bad(REBUILD, e.to_string()))
+}
+
+/// The new design to `path`: over a file there only with `overwrite`, one put there during the
+/// rebuild included.
+fn save(made: &mut Session, path: &str, overwrite: bool) -> Result<()> {
+    if overwrite {
+        made.execute("file.save_as", &json!({"path": path, "overwrite": true})).map(|_| ())
+    } else {
+        super::file::save_new(made, path, REBUILD)
+    }
 }
 
 /// The new design `import.rebuild_timeline` makes with `p`, unsaved, for a window to open in a tab.

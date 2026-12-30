@@ -361,19 +361,23 @@ fn a_meshs_corners_and_cuts_show_how_well_it_holds_the_section() {
         );
         assert!((one.sag(6.0) - 6.0 * (1.0 - (PI / 24.0).det_cos())).abs() < 1e-9);
     }
-    // Each cut runs through the middles of the sides, so the ⌀12 land is the farthest off.
+    // 24 cuts, the first at half a step, 7.5°: each runs through the middles of the sides, where the
+    // ⌀12 land is the farthest off. Its corners stand 6 from the axis and 15° apart, so the middle
+    // between two stands 6·cos 7.5° from it.
+    let sag = 6.0 * (1.0 - (PI / 24.0).det_cos());
+    assert!((sag - 0.051_330_831_757).abs() < 1e-9);
     let cuts = angular_cuts(
         &s,
         &Triangles {
             corners: corners.clone(),
             sides: triangles.clone(),
         },
-        12,
+        24,
     );
-    assert_eq!(cuts.len(), 12);
+    assert_eq!(cuts.len(), 24);
     for c in &cuts {
         assert!(
-            c.off <= 6.0 * (1.0 - (PI / 24.0).det_cos()) + 1e-9 && (c.covered - 1.0).abs() < 0.02,
+            (c.off - sag).abs() < 1e-9 && (c.covered - 1.0).abs() < 0.02,
             "{c:?}"
         );
     }
@@ -512,5 +516,29 @@ fn only_the_land_with_another_radius_has_moved() {
         let [a, b] = before.mark(&d);
         let whole = if d.size == Size::Diameter { 2.0 } else { 1.0 };
         assert!(((b - a).len() * whole - d.measured).abs() < 1e-9, "{d:?}");
+    }
+}
+
+/// A coordinate that is no number refuses, wherever among the others it stands.
+#[test]
+fn a_rim_with_no_number_in_it_is_refused() {
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for at in 0..3 {
+            let mut values = vec![0.0, 1.0];
+            values.insert(at, bad);
+            assert_eq!(reach(values.into_iter()), None, "{bad} at {at}");
+        }
+    }
+    assert_eq!(reach([1.0, 0.0].into_iter()), Some([0.0, 1.0]));
+    let whole = about(&shaft());
+    for at in [0, shaft()[2].rim.len()] {
+        let mut faces = shaft();
+        faces[2]
+            .rim
+            .insert(at, Vec3::new(f64::NAN, f64::NAN, f64::NAN));
+        match half_section(&faces, whole.axis, &TOL) {
+            Ok(s) => assert!(s.unresolved.iter().any(|(f, _)| *f == 2), "{at}"),
+            Err(open) => assert!(open.unresolved.iter().any(|(f, _)| *f == 2), "{at}"),
+        }
     }
 }

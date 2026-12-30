@@ -75,6 +75,8 @@ pub struct RebuildForm {
     rows: Vec<Row>,
     /// The body and axis the rows are for.
     rows_for: Option<Value>,
+    /// The design they were read from.
+    rows_from: Weak<Document>,
     job: Option<Arc<Job>>,
     shown: Option<Shown>,
 }
@@ -139,7 +141,10 @@ fn read(app: &SolveApp, params: Value) -> Job {
     let (stop, reply) = (Stop::new(), Reply::default());
     let job =
         Job { params: params.clone(), design: Arc::downgrade(&app.session.doc), reply: reply.clone(), stop: stop.clone(), started: crate::now_ms() };
-    let copy = app.session.scratch();
+    let mut copy = app.session.scratch();
+    // Where the part shows now, as the command reads it.
+    copy.pending_poses.clone_from(&app.session.pending_poses);
+    copy.drag_preview.clone_from(&app.session.drag_preview);
     let work = move || {
         let answer = stop
             .within(|| timeline_rebuild::prepared(&copy, &params))
@@ -175,6 +180,25 @@ fn rows_of(app: &SolveApp, dimensions: &[ProposedDimension]) -> Vec<Row> {
         Row { id: d.id.clone(), kind: d.kind, nth: *nth, measured: d.measured, text: text.clone(), proposed: text, keep: false }
     };
     dimensions.iter().map(&mut row).collect()
+}
+
+/// The rows for what has been read again: the measured values are the new ones, and what was typed
+/// or ticked stays with its dimension.
+fn renewed(app: &SolveApp, rows: &[Row], dimensions: &[ProposedDimension]) -> Vec<Row> {
+    let mut new = rows_of(app, dimensions);
+    for row in &mut new {
+        let Some(old) = rows.iter().find(|r| r.id == row.id) else { continue };
+        let typed = old.text.trim() != old.proposed;
+        if !(old.keep || typed) {
+            continue;
+        }
+        // What came back for it is what was asked for, not what is proposed.
+        let measured = length(app, row.measured);
+        row.proposed = if length(app, old.measured) == measured { old.proposed.clone() } else { measured.clone() };
+        row.keep = old.keep;
+        row.text = if old.keep { measured } else { old.text.clone() };
+    }
+    new
 }
 
 fn label(row: &Row) -> String {
@@ -229,11 +253,13 @@ pub(crate) fn fields(host: &mut impl ToolBody, app: &SolveApp, d: &mut Dialog) -
     if let Some(Some(answer)) = answer
         && let Some(job) = form.job.take()
     {
-        if form.rows.is_empty()
-            && let Ok(a) = &answer
-        {
-            form.rows = rows_of(app, &a.check.proposal.dimensions);
+        match &answer {
+            Ok(a) => form.rows = renewed(app, &form.rows, &a.check.proposal.dimensions),
+            // A value for a dimension the changed body has no more: read it without.
+            Err(_) if !form.rows_from.ptr_eq(&job.design) => form.rows.clear(),
+            Err(_) => {}
         }
+        form.rows_from = job.design.clone();
         form.shown = Some(Shown { params: job.params.clone(), design: job.design.clone(), answer });
     }
 
@@ -259,7 +285,10 @@ pub(crate) fn fields(host: &mut impl ToolBody, app: &SolveApp, d: &mut Dialog) -
         Ok(params) => {
             let current = |p: &Value, design: &Weak<Document>| *p == params && same(design, app);
             let reading = form.job.as_ref().is_some_and(|j| current(&j.params, &j.design));
-            let known = form.job.is_none() && form.shown.as_ref().is_some_and(|s| current(&s.params, &s.design));
+            // A result that was taken but could not be opened is made again.
+            let taken = |a: &Answer| a.check.status == TimelineMatch::Matches && a.made.lock().is_ok_and(|m| m.is_none());
+            let whole = |s: &Shown| current(&s.params, &s.design) && !s.answer.as_ref().is_ok_and(|a| taken(a));
+            let known = form.job.is_none() && form.shown.as_ref().is_some_and(whole);
             if !reading && !known {
                 form.job = Some(Arc::new(read(app, params)));
             }
@@ -311,15 +340,20 @@ fn report(host: &mut impl ToolBody, app: &SolveApp, answer: &Result<Arc<Answer>,
     }
 }
 
+/// The host's answer to the command, as for any other that runs.
+fn allowed(app: &SolveApp, params: &Value) -> Result<(), String> {
+    let spec = solidcraft_engine::find_command("import.rebuild_timeline");
+    spec.map_or(Ok(()), |spec| app.session.check_command(spec, params)).map_err(|e| e.to_string())
+}
+
 /// OK: the design that was compared opens in a tab of its own.
 pub(crate) fn run(app: &mut SolveApp, form: &RebuildForm) -> Result<(), String> {
-    let made = form
-        .shown
-        .as_ref()
-        .filter(|_| form.ready(app))
-        .and_then(|s| s.answer.as_ref().ok())
-        .and_then(|a| a.made.lock().ok().and_then(|mut m| m.take()))
-        .ok_or_else(|| tr!("rebuild_timeline.wait").to_string())?;
+    let wait = || tr!("rebuild_timeline.wait").to_string();
+    let shown = form.shown.as_ref().filter(|_| form.ready(app)).ok_or_else(wait)?;
+    allowed(app, &shown.params)?;
+    // Before the result is taken: it is still there once a tab is free.
+    crate::documents::tab_room(app)?;
+    let made = shown.answer.as_ref().ok().and_then(|a| a.made.lock().ok().and_then(|mut m| m.take())).ok_or_else(wait)?;
     open(app, made.0)
 }
 
@@ -337,6 +371,7 @@ pub(crate) fn opens_a_tab(params: &Value) -> bool {
 
 /// The command from a script or an agent, without a file: the new design in a tab.
 pub(crate) fn run_command(app: &mut SolveApp, params: &Value) -> Result<Value, String> {
+    allowed(app, params)?;
     crate::documents::tab_room(app)?;
     let (made, reply) = timeline_rebuild::rebuilt(&mut app.session, params).map_err(|e| e.to_string())?;
     open(app, made)?;

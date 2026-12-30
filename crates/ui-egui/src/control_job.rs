@@ -513,6 +513,7 @@ fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'static str)
             | "inspect.compare"
             | "inspect.check_timeline"
             | "inspect.propose_timeline"
+            | "import.rebuild_timeline"
             | "inspect.classify_points"
             | "inspect.value_at"
             | "inspect.hole_stacks"
@@ -4023,6 +4024,9 @@ mod tests {
             "inspect.center_of_mass",
             "inspect.value_at",
             "assembly.mass_properties",
+            "inspect.propose_timeline",
+            "inspect.check_timeline",
+            "import.rebuild_timeline",
         ] {
             assert_eq!(placed(&copy_session_for_read(&s, read)), placed(&s), "{read}");
         }

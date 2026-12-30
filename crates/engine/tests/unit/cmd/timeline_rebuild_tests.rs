@@ -303,3 +303,37 @@ fn the_new_design_keeps_to_the_callers_folders() {
     over["overwrite"] = Value::Bool(true);
     run(&mut s, "import.rebuild_timeline", over);
 }
+
+/// A file put at the path while the body is being rebuilt stays, unless it may be replaced.
+#[test]
+fn a_file_made_meanwhile_is_not_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::default();
+    shaft(&mut s);
+    let (mut made, _) = super::rebuilt(&mut s, &json!({})).unwrap();
+    for name in ["part.solidcraft", "part.json"] {
+        let path = dir.path().join(name);
+        let text = path.to_str().unwrap();
+        std::fs::write(&path, "another's").unwrap();
+        assert!(super::save(&mut made, text, false).is_err(), "{name}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "another's", "{name}");
+        super::save(&mut made, text, true).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        super::save(&mut made, text, false).unwrap();
+        let mut opened = Session::default();
+        run(&mut opened, "doc.open", json!({"path": text}));
+        assert!((volume(&mut opened) - 416.0 * PI).abs() < 1e-3, "{name}");
+    }
+    let gone = dir.path().join("gone/part.solidcraft");
+    assert!(super::save(&mut made, gone.to_str().unwrap(), false).unwrap_err().to_string().contains("no longer exists"));
+}
+
+/// A plugin that only listens may ask both questions; making the design is an edit.
+#[test]
+fn the_two_questions_only_read() {
+    let effect = |id: &str| crate::find_command(id).unwrap().effect;
+    for id in ["inspect.propose_timeline", "inspect.check_timeline"] {
+        assert_eq!(effect(id), craft_plugin::Effect::Read, "{id}");
+    }
+    assert_eq!(effect("import.rebuild_timeline"), craft_plugin::Effect::Edit);
+}
