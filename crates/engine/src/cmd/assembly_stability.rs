@@ -50,6 +50,49 @@ struct Anchored {
 }
 
 fn run(s: &mut Session, p: &Value) -> Result<Value> {
+    let report = evaluate(s, p, None)?;
+    serde_json::to_value(report).map_err(|e| EngineError::Other(e.to_string()))
+}
+
+/// Display data from the same calculation as the command. A study frame is a scratch
+/// copy at the actual sample, including the preceding solves and any model keys.
+#[derive(Default)]
+pub struct Inspection {
+    pub report: StabilityResult,
+    pub contacts: Vec<[f64; 3]>,
+    pub ground: f64,
+    pub edge: Option<[[f64; 2]; 2]>,
+    pub foot: Option<[f64; 2]>,
+    pub incomplete: bool,
+    pub frame: Option<Session>,
+}
+
+/// Inspect the current pose or one recorded sample without moving the design.
+///
+/// # Errors
+/// As for `assembly.stability`, or if the requested sample was never reached.
+pub fn inspect(s: &Session, p: &Value, sample: Option<usize>) -> Result<Inspection> {
+    let mut view = Inspection::default();
+    let mut report = evaluate(s, p, Some((&mut view, sample)))?;
+    if sample.is_some() {
+        let frame = view.frame.take().ok_or_else(|| bad(CMD, "the study did not reach this sample"))?;
+        let mut pose = p.clone();
+        if let Some(fields) = pose.as_object_mut() {
+            fields.remove("study");
+            fields.remove("samples");
+        }
+        let mut shown = evaluate(&frame, &pose, Some((&mut view, None)))?;
+        shown.samples = report.samples;
+        shown.warnings.extend(report.warnings);
+        shown.warnings.dedup();
+        report = shown;
+        view.frame = Some(frame);
+    }
+    view.report = report;
+    Ok(view)
+}
+
+fn evaluate(s: &Session, p: &Value, mut display: Option<(&mut Inspection, Option<usize>)>) -> Result<StabilityResult> {
     let params: StabilityParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
     if params.contacts.len() < 2 || params.contacts.len() > MAX_CONTACTS {
         return Err(bad(CMD, format!("`contacts` must list 2 to {MAX_CONTACTS} of them")));
@@ -102,6 +145,19 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let (polygon, margin, stable, nearest) = polygon_and_margin(&contact_points, com);
     append_contact_warnings(&contact_points, &polygon, &mut warnings);
+    if let Some((view, _)) = &mut display {
+        view.incomplete |= !warnings.is_empty() || polygon.len() < 3 || payload.as_ref().is_some_and(|(kg, _)| mass_kg <= *kg);
+        view.edge = None;
+        view.foot = None;
+        view.contacts.clone_from(&contact_points);
+        view.ground = ground_height(&contact_points);
+        if let Some(i) = nearest {
+            let a = polygon[i];
+            let b = polygon[(i + 1) % polygon.len()];
+            view.edge = Some([a, b]);
+            view.foot = Some(distance_to_segment([com[0], com[1]], a, b).1);
+        }
+    }
     let tip = tip_about(com, &contact_points, &polygon, margin, stable, nearest, &mut warnings);
     let mut out = StabilityResult { mass_kg, com, polygon, margin_mm: margin, stable, tip, ..StabilityResult::default() };
     out.warnings = warnings;
@@ -112,13 +168,22 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if params.study.is_some() {
         let raw = s.doc.assembly.studies.get(study_index(s, p, CMD)?).cloned().ok_or_else(|| bad(CMD, "study"))?;
+        if display.is_some() && !raw.has_model_keys() && raw.keys.iter().all(|key| key.points.is_empty() && !key.has_curves() && !key.has_exprs()) {
+            return Err(bad(CMD, "the study has no motion keys"));
+        }
         let m = if raw.has_model_keys() { raw } else { resolve_study(s, &raw, CMD)? };
         let n = samples(p, &m, 3, CMD)?;
         let mut sample_rows: Vec<StabilitySample> = Vec::with_capacity(n);
         let stopped = play(s, &m, n, false, CMD, |t, k, _rebuilt| {
-            let (com, _, points, _) = at_pose(t, &contacts, payload.as_ref())?;
+            let (com, mass, points, mut notes) = at_pose(t, &contacts, payload.as_ref())?;
             let (polygon, margin, stable, _) = polygon_and_margin(&points, com);
-            let _ = polygon;
+            if let Some((view, selected)) = &mut display {
+                append_contact_warnings(&points, &polygon, &mut notes);
+                view.incomplete |= polygon.len() < 3 || !notes.is_empty() || payload.as_ref().is_some_and(|(kg, _)| mass <= *kg);
+                if *selected == Some(k) {
+                    view.frame = Some(t.scratch());
+                }
+            }
             sample_rows.push(StabilitySample {
                 step: f64::from(m.steps) * k as f64 / n.saturating_sub(1).max(1) as f64,
                 com,
@@ -127,13 +192,16 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             });
             Ok(true)
         })?;
+        if let Some((view, _)) = &mut display {
+            view.incomplete |= stopped.stop.stopped_at.is_some() || !stopped.unmoved.is_empty() || sample_rows.len() != n;
+        }
         if let Some(at) = stopped.stop.stopped_at {
             out.warnings.push(format!("the study stopped at sample {at}: a loop could not close"));
         }
         out.samples = sample_rows;
     }
 
-    serde_json::to_value(out).map_err(|e| EngineError::Other(e.to_string()))
+    Ok(out)
 }
 
 /// The assembly's centre of mass and mass (payload included) and the contacts in the world, at
@@ -250,19 +318,19 @@ fn cross(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
     (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
 }
 
-/// The distance from `p` to the segment `ab`, and whether `p`'s projection lies on it.
-fn distance_to_segment(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> (f64, bool) {
+/// The distance from `p` to the segment `ab` and the nearest point on it.
+fn distance_to_segment(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> (f64, [f64; 2]) {
     let (ab, ap) = ([b[0] - a[0], b[1] - a[1]], [p[0] - a[0], p[1] - a[1]]);
     let len2 = ab[0] * ab[0] + ab[1] * ab[1];
     if len2 <= 0.0 {
         let d = (ap[0] * ap[0] + ap[1] * ap[1]).sqrt();
-        return (d, d <= 0.0);
+        return (d, a);
     }
     let t = (ap[0] * ab[0] + ap[1] * ab[1]) / len2;
     let clamped = t.clamp(0.0, 1.0);
     let q = [a[0] + ab[0] * clamped, a[1] + ab[1] * clamped];
     let d = ((p[0] - q[0]).det_powi(2) + (p[1] - q[1]).det_powi(2)).sqrt();
-    (d, (0.0..=1.0).contains(&t))
+    (d, q)
 }
 
 /// The distance from `p` to the hull's boundary and the nearest edge's index.
@@ -275,6 +343,10 @@ fn nearest_edge(p: [f64; 2], polygon: &[[f64; 2]]) -> (f64, usize) {
         }
     }
     best
+}
+
+fn ground_height(points: &[[f64; 3]]) -> f64 {
+    points.iter().map(|p| p[2]).sum::<f64>() / points.len() as f64
 }
 
 /// The tilt from vertical about the nearest edge that tips the assembly, with the warnings it
@@ -292,7 +364,7 @@ fn tip_about(
         return None;
     }
     let i = nearest?;
-    let ground = points.iter().map(|p| p[2]).sum::<f64>() / points.len() as f64;
+    let ground = ground_height(points);
     let height = com[2] - ground;
     if height <= 0.0 {
         warnings.push("the centre of mass is not above the contacts: no tilt tips it".into());
