@@ -149,3 +149,12 @@ Copies without a template can be renamed as usual. Sources omitted during a
 rebuild keep their numbering slots, so later sources' copies keep their names.
 `timeline.redefine` accepts the inspected `body_name_template` directly, or the
 existing `body_names` list. The template must be a nonempty string.
+
+## Uneven steps along a path
+
+In **Pattern on Path**, with **Distance Type** at **Spacing**, turn on **Uneven, by a formula** to
+give each copy a place of its own. The formula says how far along the path from the original a copy
+sits, and `n` is the copy's number: 1 for the first copy, 2 for the second. `5 mm * n^2` puts the
+copies 5, 20, 45 and 80 mm along, so the gaps grow. The formula can use the design's parameters.
+Inside it `n` is always the copy's number, also when the design has a parameter `n`. In a script
+this is `distance_formula` of `solid.pattern.path`.

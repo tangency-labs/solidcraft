@@ -365,7 +365,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "path: [curve ids in order]; ",
             "path_body?: body name; path_edges?: [points on its edges] (the path is a chain of that body's edges, instead of a sketch's curves, starting at the chain's end nearest the first point, or a closed chain at its point nearest the first point); ",
             "count; ",
-            "spacing (between instances) | distance (first to last) | even_spacing: true (fill the remaining path or one closed lap); ",
+            "spacing (between instances) | distance (first to last) | even_spacing: true (fill the remaining path or one closed lap) | distance_formula: expr (how far along the path from the original each copy sits, as a formula of the copy's number n, 1 for the first copy: \"5 mm * n^2\"; there n is never a parameter of that name; a negative distance runs the other way); ",
             "start?: expr (start point: how far along the path the original sits, the copies measured on from there; default 0, the path's start) | start_fraction?: expr (the start point as 0…1 of the path's length, kept as the path changes); ",
             "orientation?: identical (copies keep the original's orientation, the default)|path (copies turn with the path, keeping the original's relation to it); ",
             "spacing_measured?: along_path (the default)|straight (the straight distance between neighbours' starts on the path, as a chain's links on their pins; with orientation path each copy lies along the line to the next); ",
@@ -7898,15 +7898,22 @@ fn path_pattern_input(s: &Session, p: &Value) -> Result<PatternInput> {
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err(bad(cmd, "`even_spacing` must be true or false")),
     };
+    let distance_formula = optional_expr(p, "distance_formula", cmd)?;
     let (spacing, extent) = match (optional_expr(p, "spacing", cmd)?, optional_expr(p, "distance", cmd)?) {
+        (None, None) if distance_formula.is_some() && !even_spacing => ("0".into(), false),
+        _ if distance_formula.is_some() => return Err(bad(cmd, "distance_formula replaces spacing, distance and even_spacing")),
         (None, None) if even_spacing => ("0".into(), false),
         _ if even_spacing => return Err(bad(cmd, "even_spacing replaces spacing and distance")),
         (Some(x), _) => (x, false),
         (None, Some(x)) => (x, true),
         (None, None) => return Err(bad(cmd, "give `spacing` (between instances) or `distance` (first to last)")),
     };
-    // Even spacing computes the step from the path. Its stored zero is a placeholder.
-    if !even_spacing {
+    // Even spacing computes the step from the path, and a formula gives each copy's place. The
+    // stored zero is a placeholder.
+    if let Some(formula) = &distance_formula {
+        typed(formula).map_err(|e| bad(cmd, format!("distance_formula: {e}")))?;
+        solidcraft_doc::check_distance_formula(&s.doc, formula, &count).map_err(|e| bad(cmd, e.to_string()))?;
+    } else if !even_spacing {
         check_expr(s, &spacing, Kind::Length, cmd, "spacing")?;
         refuse_zero_spacing(s, cmd, &count, &spacing, if extent { "distance" } else { "spacing" })?;
     }
@@ -7920,6 +7927,9 @@ fn path_pattern_input(s: &Session, p: &Value) -> Result<PatternInput> {
         Some("straight") => true,
         Some(m) => return Err(bad(cmd, format!("unknown spacing_measured `{m}` (along_path or straight)"))),
     };
+    if straight_spacing && distance_formula.is_some() {
+        return Err(bad(cmd, "distance_formula measures along the path; omit straight spacing"));
+    }
     let flip = bool_(p, "flip").unwrap_or(false);
     // The start point: a distance along the path, or a fraction of its length. A value given
     // that isn't a number or an expression is refused rather than read as the path's start.
@@ -7963,6 +7973,7 @@ fn path_pattern_input(s: &Session, p: &Value) -> Result<PatternInput> {
         skip,
         skip_members,
         straight_spacing,
+        distance_formula,
     };
     Ok((features, pattern, bodies))
 }

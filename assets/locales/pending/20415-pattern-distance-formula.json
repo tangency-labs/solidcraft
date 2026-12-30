@@ -1,0 +1,42 @@
+{
+  "en": {
+    "ui.pattern_by_formula": "Uneven, by a formula",
+    "ui.pattern_copy_distance": "Distance of copy n",
+    "ui.pattern_copy_distance_tip": "How far along the path from the original each copy sits. n is the copy's number, 1 for the first copy: 5 mm * n^2 gives 5, 20, 45 mm."
+  },
+  "ar": {
+    "ui.pattern_by_formula": "غير متساوٍ، بصيغة",
+    "ui.pattern_copy_distance": "مسافة النسخة n",
+    "ui.pattern_copy_distance_tip": "بُعد كل نسخة عن الأصل على طول المسار. n هو رقم النسخة، و1 للنسخة الأولى: 5 mm * n^2 يعطي 5 و20 و45 mm."
+  },
+  "de": {
+    "ui.pattern_by_formula": "Ungleichmäßig, per Formel",
+    "ui.pattern_copy_distance": "Abstand der Kopie n",
+    "ui.pattern_copy_distance_tip": "Wie weit jede Kopie entlang des Pfads vom Original entfernt ist. n ist die Nummer der Kopie, 1 für die erste: 5 mm * n^2 ergibt 5, 20, 45 mm."
+  },
+  "he": {
+    "ui.pattern_by_formula": "לא אחיד, לפי נוסחה",
+    "ui.pattern_copy_distance": "מרחק העותק n",
+    "ui.pattern_copy_distance_tip": "המרחק של כל עותק מהמקור לאורך הנתיב. n הוא מספר העותק, 1 לעותק הראשון: 5 mm * n^2 נותן 5, 20, 45 mm."
+  },
+  "ja": {
+    "ui.pattern_by_formula": "数式で不均等に",
+    "ui.pattern_copy_distance": "コピー n の距離",
+    "ui.pattern_copy_distance_tip": "元のオブジェクトから各コピーまでのパスに沿った距離です。n はコピーの番号で、最初のコピーが 1 です。5 mm * n^2 なら 5、20、45 mm になります。"
+  },
+  "ko": {
+    "ui.pattern_by_formula": "수식으로 불균등하게",
+    "ui.pattern_copy_distance": "복사본 n의 거리",
+    "ui.pattern_copy_distance_tip": "원본에서 각 복사본까지 경로를 따라 잰 거리입니다. n은 복사본 번호이며 첫 번째 복사본이 1입니다. 5 mm * n^2이면 5, 20, 45 mm입니다."
+  },
+  "vi": {
+    "ui.pattern_by_formula": "Không đều, theo công thức",
+    "ui.pattern_copy_distance": "Khoảng cách bản sao n",
+    "ui.pattern_copy_distance_tip": "Khoảng cách dọc theo đường dẫn từ bản gốc đến mỗi bản sao. n là số thứ tự bản sao, bản đầu tiên là 1: 5 mm * n^2 cho 5, 20, 45 mm."
+  },
+  "zh": {
+    "ui.pattern_by_formula": "不均匀，按公式",
+    "ui.pattern_copy_distance": "副本 n 的距离",
+    "ui.pattern_copy_distance_tip": "每个副本沿路径到原件的距离。n 是副本的编号，第一个副本为 1：5 mm * n^2 得到 5、20、45 mm。"
+  }
+}

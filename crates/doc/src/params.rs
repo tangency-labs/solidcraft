@@ -22,11 +22,18 @@ const MOST_ROWS_NAMED: usize = 10;
 
 /// Whether an expression of a feature is one of its inputs, which become model parameters named
 /// in walk order (`dN`), or a coordinate of a primitive's placement point, which gets no name and
-/// keeps bare numbers in mm whatever the design's units.
+/// keeps bare numbers in mm whatever the design's units. A formula worked out for each copy of a
+/// pattern has no one value, so it gets no name either; its variable is [`crate::COPY_NUMBER`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ExprRole {
     Input,
     Placement,
+    PerCopy,
+}
+
+/// The parameters a formula worked out for each copy reads, without the copy's number.
+fn per_copy_references(e: &str) -> Vec<String> {
+    expr::references(e).into_iter().filter(|name| name != crate::COPY_NUMBER).collect()
 }
 
 /// References in a thread size, using the same literal precedence as evaluation.
@@ -160,6 +167,34 @@ impl FeatureKind {
         v
     }
 
+    /// The formulas worked out for each copy of a pattern ([`crate::COPY_NUMBER`] is their own
+    /// variable), as (label, formula).
+    pub fn per_copy_exprs(&self) -> Vec<(&'static str, &str)> {
+        let mut v = Vec::new();
+        self.walk_exprs(&mut |(label, e, _, role)| {
+            if role == ExprRole::PerCopy {
+                v.push((label, e.as_str()));
+            }
+        });
+        v
+    }
+
+    /// [`FeatureKind::per_copy_exprs`], to rewrite.
+    pub fn per_copy_exprs_mut(&mut self) -> Vec<&mut Expr> {
+        let mut v = Vec::new();
+        self.walk_exprs_mut(&mut |(_, e, _, role)| {
+            if role == ExprRole::PerCopy {
+                v.push(e);
+            }
+        });
+        v
+    }
+
+    /// The parameters its per-copy formulas read: the copy's number is none of them.
+    pub fn per_copy_references(&self) -> Vec<String> {
+        self.per_copy_exprs().into_iter().flat_map(|(_, e)| per_copy_references(e)).collect()
+    }
+
     /// The feature's typed values, as (label, expression): its inputs and placement coordinates in
     /// a fixed order, and a Tab and Slot's seed, which is no parameter.
     pub fn values(&self) -> Vec<(&'static str, &str)> {
@@ -184,12 +219,18 @@ impl FeatureKind {
             .collect()
     }
 
-    /// Every expression the feature uses: its inputs, then a primitive's placement coordinates.
+    /// Every expression the feature uses: its inputs, then a primitive's placement coordinates. Of a
+    /// formula worked out for each copy, the parameters it reads: a name alone is an expression
+    /// that refers to it, and the copy's number is no parameter.
     pub fn expressions(&self) -> Vec<&str> {
         let (mut inputs, mut placement) = (Vec::new(), Vec::new());
         self.walk_exprs(&mut |(_, e, _, role)| match role {
             ExprRole::Input => inputs.push(e.as_str()),
             ExprRole::Placement => placement.push(e.as_str()),
+            ExprRole::PerCopy => {
+                let names = per_copy_references(e);
+                placement.extend(names.iter().filter_map(|name| e.find(name.as_str()).and_then(|at| e.get(at..at + name.len()))));
+            }
         });
         inputs.extend(placement);
         if let FeatureKind::Sketch { sketch, .. } = self {
@@ -450,6 +491,9 @@ impl Document {
                 if let Some(err) = first_bad(&refs, feat_idx) {
                     first_error.get_or_insert(err);
                 }
+            }
+            if let Some(err) = first_bad(&f.kind.per_copy_references(), feat_idx) {
+                first_error.get_or_insert(err);
             }
             if let FeatureKind::Sketch { sketch, .. } = &f.kind {
                 let planar = sketch.constraints.iter().filter_map(|c| c.param.as_ref()).map(|p| (p, true));
@@ -2604,6 +2648,11 @@ impl Document {
                     out.push(ParamUser::Feature { feature: f.id, name: f.name.clone(), input: input.into() });
                 }
             }
+            for (label, e) in f.kind.per_copy_exprs() {
+                if per_copy_references(e).iter().any(|r| r == name) {
+                    out.push(ParamUser::Feature { feature: f.id, name: f.name.clone(), input: label.into() });
+                }
+            }
             if let FeatureKind::Sketch { sketch, .. } = &f.kind {
                 for (id, param) in sketch.dimension_param_ids() {
                     if param == name {
@@ -2878,6 +2927,16 @@ impl Document {
                 "`{old}` can't be renamed to `{new}`: motion study curve formulas reserve `{new}` for local step/progress"
             )));
         }
+        // Renamed to the copy's number, a parameter a pattern's distance formula reads would become
+        // that number.
+        if new == crate::COPY_NUMBER
+            && let Some(f) = self.features.iter().find(|f| f.kind.per_copy_references().iter().any(|r| r == old))
+        {
+            return Err(DocError::Invalid(format!(
+                "`{old}` can't be renamed to `{new}`: in the distance formula of {} `{new}` is the copy's number",
+                f.name
+            )));
+        }
         // Check before mutating any parameter, expression or feature.
         for f in &self.features {
             if let Some(source) = f.kind.thread_size()
@@ -2983,6 +3042,15 @@ impl Document {
             }
             for (_, e, _) in f.kind.inputs_mut() {
                 let r = numeric(e);
+                check_rewritten_len(old, new, e, &r, &format!("feature `{}` expression", f.name))?;
+                if r != *e {
+                    *e = r.into();
+                    n += 1;
+                }
+            }
+            // A formula worked out for each copy: the copy's number hides a parameter of its name.
+            for e in f.kind.per_copy_exprs_mut() {
+                let r = expr::rename_references(e, &|name| if name == crate::COPY_NUMBER { None } else { lookup(name) });
                 check_rewritten_len(old, new, e, &r, &format!("feature `{}` expression", f.name))?;
                 if r != *e {
                     *e = r.into();
@@ -3264,6 +3332,7 @@ impl Document {
         // Placement coordinates get no parameter name, so no named input reads them for the
         // feature: a parameter only a hole's position read looked unused.
         names.extend(f.kind.placement_exprs().into_iter().flat_map(expr::references));
+        names.extend(f.kind.per_copy_references());
         names.extend(f.kind.size_references());
         if let FeatureKind::Sketch { sketch, .. } = &f.kind {
             names.extend(sketch.patterns.iter().flat_map(|p| p.expressions.values()).flat_map(|e| expr::references(e)));

@@ -2389,6 +2389,11 @@ pub struct PatternPathParams {
     /// The length along the path from the first copy to the last, instead of `spacing`.
     #[serde(default)]
     pub distance: Option<LengthExpr>,
+    /// How far along the path from the original each copy sits, as a formula of the copy's number
+    /// `n` (1 for the first copy), for uneven steps: `5 mm * n^2`. Instead of `spacing`,
+    /// `distance` and `even_spacing`.
+    #[serde(default)]
+    pub distance_formula: Option<LengthExpr>,
     /// The start point: how far along the path the original sits, the copies measured on from
     /// there. Default 0, the path's start. Give this or `start_fraction`, not both.
     #[serde(default)]

@@ -328,6 +328,7 @@ pub use eval::boundary_notice;
 pub use eval::cell_grid::MAX_CUT_CELLS;
 pub use eval::cell_grid::SLOW_CUT_CELLS;
 pub use eval::cell_grid::cell_profile;
+pub use eval::check_distance_formula;
 pub use eval::circular_pattern_places;
 pub use eval::combine_used_parts;
 pub use eval::copy_places_to_keep;

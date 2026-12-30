@@ -519,6 +519,7 @@ fn local_pattern_kind(doc: &Document, before: &ModelState, components: &Owners, 
             skip: _,
             skip_members: _,
             straight_spacing: _,
+            distance_formula: _,
         } => match path_body {
             Some(body) => body_owned_by(doc, components, before, &body.0, own),
             None => own_sketch(doc, components, path_sketch.0, own),

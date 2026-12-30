@@ -14375,6 +14375,120 @@ fn moving_component_with_planar_pattern_path_recomputes_path_pattern() {
     }
 }
 
+/// A 200 mm straight path from the middle of a 4 mm cube, `Pin`, along x.
+fn pin_on_a_line(units: &str) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "document.units", json!({"units": units}));
+    run(&mut s, "solid.box", json!({"length": "4 mm", "width": "4 mm", "height": "4 mm", "corner": ["-2 mm", "-2 mm", 0], "body_name": "Pin"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Guide"}));
+    run(&mut s, "sketch.line", json!({"points": [["0 mm", "0 mm"], ["200 mm", "0 mm"]], "ids": ["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+/// The middles of all bodies along x, in mm, sorted.
+fn middles_along_x(s: &Session) -> Vec<f64> {
+    let middle = |b: &solidcraft_doc::ModelBody| solidcraft_kernel::measure(&b.body).unwrap().bbox.center().x;
+    let mut at: Vec<f64> = s.model.state().bodies.iter().map(middle).collect();
+    at.sort_by(f64::total_cmp);
+    at
+}
+
+fn assert_middles(s: &Session, want: &[f64]) {
+    let at = middles_along_x(s);
+    assert!(at.len() == want.len() && at.iter().zip(want).all(|(a, w)| (a - w).abs() < 1e-6), "{at:?}, want {want:?}");
+}
+
+fn by_formula(formula: &str, count: usize) -> Value {
+    json!({"bodies": ["Pin"], "path_sketch": "Guide", "path": ["l1"], "count": count, "distance_formula": formula})
+}
+
+/// #20415: each copy sits as far along the path as the formula of its number says, 1 for the
+/// first copy, and stays there when the design is saved and opened. A skipped copy leaves the
+/// others where they are.
+#[test]
+fn path_pattern_places_each_copy_by_a_formula_of_its_number() {
+    let mut s = pin_on_a_line("mm");
+    let id = run(&mut s, "solid.pattern.path", by_formula("5 mm * n^2", 5))["feature"].as_u64().unwrap();
+    assert_middles(&s, &[0.0, 5.0, 20.0, 45.0, 80.0]);
+    let opened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    assert_middles(&Session::new(opened), &[0.0, 5.0, 20.0, 45.0, 80.0]);
+    let mut params = by_formula("5 mm * n^2", 5);
+    params["skip"] = json!([3]);
+    run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.pattern.path", "params": params}));
+    assert_middles(&s, &[0.0, 5.0, 45.0, 80.0]);
+}
+
+/// The formula reads parameters and follows them, their new names too. Its `n` is the copy's
+/// number even in a design with a parameter `n`, and such a parameter can be renamed without
+/// touching the formula. A parameter the formula reads can't take the name `n`.
+#[test]
+fn a_path_pattern_formula_follows_parameters_and_keeps_its_own_n() {
+    let mut s = pin_on_a_line("mm");
+    run(&mut s, "parameters.add", json!({"name": "first", "expression": "6 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "n", "expression": "100", "unit": ""}));
+    run(&mut s, "solid.pattern.path", by_formula("first * n * (n + 1) / 2", 4));
+    assert_middles(&s, &[0.0, 6.0, 18.0, 36.0]);
+    run(&mut s, "parameters.change", json!({"name": "first", "expression": "10 mm"}));
+    assert_middles(&s, &[0.0, 10.0, 30.0, 60.0]);
+    run(&mut s, "parameters.change", json!({"name": "n", "new_name": "teeth"}));
+    let error = s.execute("parameters.change", &json!({"name": "first", "new_name": "n"})).unwrap_err().to_string();
+    assert!(error.contains("is the copy's number"), "{error}");
+    run(&mut s, "parameters.change", json!({"name": "first", "new_name": "gap"}));
+    let formula = s.doc.features.last().unwrap().kind.per_copy_exprs().first().map(|(_, e)| e.to_string());
+    assert_eq!(formula.as_deref(), Some("gap * n * (n + 1) / 2"));
+    assert_middles(&s, &[0.0, 10.0, 30.0, 60.0]);
+    assert!(s.execute("parameters.delete", &json!({"name": "gap"})).is_err(), "the formula uses it");
+}
+
+/// A number without a unit in the formula is in the design's unit, as in the other lengths, and
+/// keeps its size when the design takes another unit.
+#[test]
+fn a_path_pattern_formula_reads_bare_numbers_in_the_design_unit() {
+    let mut s = pin_on_a_line("in");
+    run(&mut s, "solid.pattern.path", by_formula("0.5 * n^2", 3));
+    assert_middles(&s, &[0.0, 12.7, 50.8]);
+    run(&mut s, "document.units", json!({"units": "mm"}));
+    assert_middles(&s, &[0.0, 12.7, 50.8]);
+    let mut s = pin_on_a_line("in");
+    run(&mut s, "solid.pattern.path", by_formula("10 mm * n + 1", 3));
+    assert_middles(&s, &[0.0, 35.4, 45.4]);
+}
+
+/// A formula that puts two instances on one place, isn't a length, or stands beside another way to
+/// space the copies is refused, and says why; so is one that runs off the path from a start point,
+/// as a spacing that does.
+#[test]
+fn a_path_pattern_formula_that_cannot_place_the_copies_is_refused() {
+    let refusal = |params: Value| {
+        let mut s = pin_on_a_line("mm");
+        match s.execute("solid.pattern.path", &params) {
+            Ok(_) => s.model.results.last().and_then(|r| r.error.clone()).unwrap_or_default(),
+            Err(e) => e.to_string(),
+        }
+    };
+    let given = |formula: &str, key: &str, value: Value| {
+        let mut p = by_formula(formula, 4);
+        p[key] = value;
+        p
+    };
+    for (params, says) in [
+        (by_formula("5 mm * (n - 1)", 3), "copy 1 on the original"),
+        (by_formula("5 mm * (n - 2)^2 + 1 mm", 4), "copy 3 on copy 1"),
+        (given("50 mm * n^2", "start", json!(0)), "past the end of the path"),
+        (given("-5 mm * n", "start", json!(0)), "past the start of the path"),
+        (by_formula("5 mm^2 * n", 3), "length"),
+        (by_formula("gap * n", 3), "unknown parameter `gap`"),
+        (by_formula("5 mm / (n - 2)", 4), "copy 2"),
+        (given("5 mm * n", "spacing", json!(10)), "distance_formula replaces spacing"),
+        (given("5 mm * n", "even_spacing", json!(true)), "distance_formula replaces spacing"),
+        (given("5 mm * n", "spacing_measured", json!("straight")), "omit straight spacing"),
+    ] {
+        let error = refusal(params.clone());
+        assert!(error.contains(says), "{params}: {error}");
+    }
+}
+
 /// Moving component C2 owning a 2D planar guide rail (`rails`) on `solid.sweep` invalidates the
 /// Sweep in C1 and matches fresh `Model::no_cache` evaluation.
 #[test]

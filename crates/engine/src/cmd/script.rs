@@ -963,6 +963,7 @@ fn timeline_steps(
         for expr in f.kind.placement_exprs() {
             queue.extend(expr::references(expr));
         }
+        queue.extend(f.kind.per_copy_references());
         if let Some(list) = brings.get(&f.id) {
             for p in list {
                 queue.extend(expr::references(&p.expr));

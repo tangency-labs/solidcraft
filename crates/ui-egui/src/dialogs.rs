@@ -2980,7 +2980,8 @@ impl Dialog {
             Kind::Rib { thickness, .. } => ("Thickness", ValueKind::Length, thickness),
             Kind::Emboss { depth, .. } => ("Depth", ValueKind::Length, depth),
             // An evenly spaced pattern has no step to type: the path gives it.
-            Kind::PathPattern { .. } if even_path_spacing(&self.extra) => return None,
+            // One placed by a formula has a length of its own for each copy.
+            Kind::PathPattern { .. } if even_path_spacing(&self.extra) || self.extra.contains_key(DISTANCE_FORMULA) => return None,
             Kind::PathPattern { spacing, .. } => {
                 (if self.extra.contains_key("distance") { "Distance" } else { "Spacing" }, ValueKind::Length, spacing)
             }
@@ -7442,6 +7443,10 @@ pub(crate) const SOLID_PATTERN_DISTANCES: [(PatternDistance, &str); 5] =
 /// pattern is edited.
 const EVEN_SPACING: &str = "even_spacing";
 
+/// The extra of a Pattern on Path whose copies a formula places (`solid.pattern.path`'s
+/// `distance_formula`): the formula as typed.
+const DISTANCE_FORMULA: &str = "distance_formula";
+
 /// Whether a Pattern on Path dialog's `extra` keeps the pattern evenly spaced ([`EVEN_SPACING`]).
 fn even_path_spacing(extra: &serde_json::Map<String, Value>) -> bool {
     extra.get(EVEN_SPACING).and_then(Value::as_bool) == Some(true)
@@ -10483,6 +10488,8 @@ pub(crate) struct ModeDrafts {
     start_offset: String,
     /// Path Pattern: the length of the Distance Type not shown (a pitch or an extent).
     path_length_other: Option<String>,
+    /// A Pattern on Path's distance formula while another Distance Type is chosen.
+    path_formula: Option<String>,
     /// Coil: the height of the measure not shown (centre line or overall).
     coil_height_other: Option<String>,
     pub(crate) surface_directions: [Option<usize>; 2],
@@ -13604,8 +13611,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             put_path(app, sels(d, 1), &mut p)?;
             // A saved extent stays first-to-last distance when the quantity changes. An evenly
             // spaced pattern sends neither: its `even_spacing` goes with the other extras. It
-            // measures along the path, whatever the hidden choice for a typed length is.
-            if even_path_spacing(&d.extra) {
+            // measures along the path, whatever the hidden choice for a typed length is. So does one
+            // placed by a formula, whose `distance_formula` is among the extras too.
+            if even_path_spacing(&d.extra) || d.extra.contains_key(DISTANCE_FORMULA) {
                 p["spacing_measured"] = json!("along_path");
             } else {
                 p[if d.extra.contains_key("distance") { "distance" } else { "spacing" }] = json!(spacing);
@@ -17701,6 +17709,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     skip_members,
                     straight_spacing,
                     even_spacing,
+                    distance_formula,
                     ..
                 } => {
                     let mut d = start("solid.pattern.path")?;
@@ -17722,7 +17731,13 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     d.extra.insert("flip".into(), json!(flip));
                     d.extra.insert("orientation".into(), json!(if *orient { "path" } else { "identical" }));
                     d.extra.insert("spacing_measured".into(), json!(if *straight_spacing { "straight" } else { "along_path" }));
-                    if *even_spacing {
+                    if let Some(formula) = distance_formula {
+                        // It saves no step either, so Spacing starts at the dialog's own length.
+                        d.extra.insert(DISTANCE_FORMULA.into(), json!(formula));
+                        if let Kind::PathPattern { spacing, .. } = &mut d.kind {
+                            *spacing = length_default(s, "20");
+                        }
+                    } else if *even_spacing {
                         // Its step is worked out from the path at each rebuild: the edit keeps that.
                         // It saves none, so Spacing starts at the dialog's own length.
                         d.extra.insert(EVEN_SPACING.into(), json!(true));

@@ -32265,6 +32265,52 @@ fn pattern_count(vals: &BTreeMap<String, Value>, e: &str) -> Result<usize> {
     Ok(n as usize)
 }
 
+/// How far along the path from the original each copy of a pattern of `n` instances sits, by
+/// `formula` ([`crate::COPY_NUMBER`] is 1 for the first copy). Two instances at one distance are
+/// refused: one would lie on the other, which nothing in the model shows (#9088).
+fn copy_distances(doc: &Document, vals: &BTreeMap<String, Value>, formula: &str, n: usize) -> Result<Vec<f64>> {
+    let distances = (1..n)
+        .map(|copy| {
+            let d = copy_distance(vals, formula, copy).map_err(|e| DocError::Invalid(format!("distance formula, copy {copy}: {e}")))?;
+            if d.is_finite() { Ok(d) } else { Err(DocError::Invalid(format!("distance formula, copy {copy}: not a finite distance"))) }
+        })
+        .collect::<Result<Vec<f64>>>()?;
+    let mut order: Vec<(f64, usize)> = std::iter::once(0.0).chain(distances.iter().copied()).zip(0..).collect();
+    order.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    for pair in order.windows(2) {
+        let [(a, i), (b, j)] = *pair else { continue };
+        if b - a <= 1e-6 {
+            let at = length_shown(doc, b, || format!("{b:.3} mm"));
+            let (first, second) = (i.min(j), i.max(j));
+            let on = if first == 0 { "the original".to_string() } else { format!("copy {first}") };
+            return Err(DocError::Invalid(format!("the distance formula puts copy {second} on {on}, both {at} along the path from the original")));
+        }
+    }
+    Ok(distances)
+}
+
+/// `formula`'s length for copy `copy`, read as other lengths are ([`val`]): a bare number is in the
+/// design's unit.
+fn copy_distance(vals: &BTreeMap<String, Value>, formula: &str, copy: usize) -> Result<f64> {
+    let defaults = expr::Defaults { len: vals.get(DESIGN_LEN).map_or(1.0, |v| v.v), ..expr::Defaults::default() };
+    let look = |name: &str| {
+        if name == crate::COPY_NUMBER {
+            return Ok(Value::num(copy as f64));
+        }
+        vals.get(name).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{name}`")))
+    };
+    expr::eval_with_defaults(formula, &look, defaults)?.to_kind_in(Kind::Length, defaults)
+}
+
+/// Checks a Pattern on Path's distance formula as it is given, before anything is built: every
+/// copy's distance reads as a length and no two instances share one.
+pub fn check_distance_formula(doc: &Document, formula: &str, count: &str) -> Result<()> {
+    let vals = doc.evaluation_values();
+    let n = pattern_count(&vals, count)?;
+    // Checked for one copy too, so a formula with a mistake isn't found only when the count grows.
+    copy_distances(doc, &vals, formula, n.max(2)).map(|_| ())
+}
+
 /// The turn from one of a circular pattern's `n` instances to the next: a full turn either way is
 /// shared evenly all round, any other `total` runs from the first instance to the last.
 fn circular_step(total: f64, n: usize) -> f64 {
@@ -33052,10 +33098,12 @@ fn source_pattern_transforms(
             from_seed,
             even_spacing,
             straight_spacing,
+            distance_formula,
             ..
         } => {
             let n = count(c)?;
             let d = val(vals, spacing, Kind::Length)?;
+            let apart = distance_formula.as_ref().map(|formula| copy_distances(doc, vals, formula, n)).transpose()?;
             // The path is a chain of a body's edges (#16084), from its end nearest the first
             // point, or the curves of a sketch; free-form curves are measured along their
             // polylines. Copies turn about the normal of the plane the path lies in.
@@ -33148,22 +33196,29 @@ fn source_pattern_transforms(
             if *straight_spacing && step < 0.0 {
                 return Err(DocError::Invalid("straight spacing runs forward along the path; use Flip to go the other way".into()));
             }
-            let last = from + step * n.saturating_sub(1) as f64;
+            if apart.is_some() && (*even_spacing || *straight_spacing) {
+                return Err(DocError::Invalid("a distance formula measures along the path; omit even and straight spacing".into()));
+            }
+            // The copies furthest along and furthest back: the last one, unless a formula places them.
+            let ends = match &apart {
+                Some(apart) => apart.iter().fold([from, from], |[lo, hi], d| [lo.min(from + d), hi.max(from + d)]),
+                None => [from + step * n.saturating_sub(1) as f64; 2],
+            };
             // A closed path continues past either end onto the other, so the copies can go
             // round the whole loop. On an open path, copies measured from where the bodies or
             // the features sit carry on straight past its ends; a start point still refuses a
             // station off them.
             let path_long = || length_shown(doc, total, || format!("{total:.3} mm"));
-            if !last.is_finite() {
+            if !ends.iter().all(|end| end.is_finite()) {
                 return Err(DocError::Invalid(format!("the instances run past the end of the path ({} long)", path_long())));
             }
             // Measured from the path's start or a start point, the copies stay between its ends:
             // a negative spacing runs them back toward the start, never past it.
             if !closed && !measured {
-                if last > total * (1.0 + 1e-5) + 1e-6 {
+                if ends[1] > total * (1.0 + 1e-5) + 1e-6 {
                     return Err(DocError::Invalid(format!("the instances run past the end of the path ({} long)", path_long())));
                 }
-                if last < -1e-6 {
+                if ends[0] < -1e-6 {
                     return Err(DocError::Invalid(format!("the instances run past the start of the path ({} long)", path_long())));
                 }
             }
@@ -33172,7 +33227,7 @@ fn source_pattern_transforms(
             let from = station(from);
             let (p0, r0) = place(from);
             if closed
-                && step.abs() > 1e-9
+                && (step.abs() > 1e-9 || apart.is_some())
                 && let Some(flag) = closed_path
             {
                 // As near as a start point may lie past the path's end and still be on it.
@@ -33206,7 +33261,11 @@ fn source_pattern_transforms(
                 return Ok(out);
             }
             for i in 1..n {
-                let at = station(from + step * i as f64);
+                let along = match &apart {
+                    Some(apart) => apart.get(i - 1).copied().unwrap_or(0.0),
+                    None => step * i as f64,
+                };
+                let at = station(from + along);
                 let (pk, rk) = place(at);
                 out.push(match (*orient, *follow_frame) {
                     (false, _) => translation(pk - p0),

@@ -137,6 +137,10 @@ impl Document {
         }
         for f in &mut next.features {
             f.kind.walk_exprs_mut(&mut |(_, e, kind, role)| {
+                // A formula worked out for each copy has no one value to define a parameter by.
+                if role == ExprRole::PerCopy {
+                    return;
+                }
                 let reads = if role == ExprRole::Placement && kind == Kind::Length { Reads::Millimetres } else { Reads::Typed(kind) };
                 found.take_expr(e, reads);
             });

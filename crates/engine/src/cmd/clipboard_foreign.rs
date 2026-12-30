@@ -276,6 +276,19 @@ pub(super) fn keep_length_units(kind: &mut FeatureKind, units: &str, values: &BT
             changed = true;
         }
     }
+    // A pattern's distance formula: the copy's number hides a parameter of its name, and any copy
+    // tells whether the formula has a unit.
+    let formulas = kind.per_copy_exprs_mut();
+    if !formulas.is_empty() {
+        let mut with_copy = values.clone();
+        with_copy.insert(solidcraft_doc::COPY_NUMBER.into(), expr::Value::num(1.0));
+        for e in formulas {
+            if let Some(new) = length_with_unit(e, units, scale, &with_copy) {
+                *e = new.into();
+                changed = true;
+            }
+        }
+    }
     // A clearance hole's record of the texts its length fields were given (#36051), rewritten as
     // they are.
     for e in kind.hole_record_texts_mut() {

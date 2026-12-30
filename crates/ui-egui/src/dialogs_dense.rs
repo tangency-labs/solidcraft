@@ -2527,7 +2527,8 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             // divides by the quantity. A pitch is not an extent, so each type keeps the length
             // typed for it and gets it back on return; the first visit starts at the dialog's
             // own length (owner, 2026-12-17: a mode switch never relabels a value). Even (#42920)
-            // has no length: the path gives the step. The pitch waits in `spacing` meanwhile.
+            // has no length: the path gives the step. The pitch waits in `spacing` meanwhile, as it
+            // does while a formula (#20415) places the copies.
             let extent = d.extra.contains_key("distance");
             let was = if even_path_spacing(&d.extra) { 2 } else { usize::from(extent) };
             let mut distance_type = was;
@@ -2550,14 +2551,24 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 }
                 d.extra.remove("distance");
                 d.extra.remove(EVEN_SPACING);
+                if let Some(Value::String(formula)) = d.extra.remove(DISTANCE_FORMULA) {
+                    d.mode_drafts.path_formula = Some(formula);
+                }
                 match distance_type {
                     1 => drop(d.extra.insert("distance".into(), json!(spacing))),
                     2 => drop(d.extra.insert(EVEN_SPACING.into(), json!(true))),
                     _ => {}
                 }
             }
-            // No step, extent or straight measure to type beside Even: the command refuses them.
-            if !even_path_spacing(&d.extra) {
+            // No step, extent or straight measure to type beside Even or a formula: the command
+            // refuses them.
+            if let Some(Value::String(formula)) = d.extra.get_mut(DISTANCE_FORMULA) {
+                enter |= render(
+                    host,
+                    [Field::text("ui.pattern_copy_distance", "ui.pattern_copy_distance", formula, "5 mm * n^2")
+                        .with_help(tr!("ui.pattern_copy_distance_tip"))],
+                );
+            } else if !even_path_spacing(&d.extra) {
                 enter |= render(host, [Field::expr("spacing", if d.extra.contains_key("distance") { "Distance" } else { "Spacing" }, spacing, "")]);
                 // Along the path, or in a straight line from one copy's start on the path to the next
                 // one's: links of a chain on their pins, which stay a pitch apart round a bend.
@@ -2569,6 +2580,28 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                     "spacing_measured",
                     &[("pattern.spacing_along_path", "along_path"), ("pattern.spacing_straight", "straight")],
                 );
+            }
+            // Uneven steps: each copy where a formula of its number says, instead of one spacing.
+            // It starts with the pitch as it is, written as a formula.
+            if distance_type == 0 {
+                let was = d.extra.contains_key(DISTANCE_FORMULA);
+                let mut by_formula = was;
+                render(
+                    host,
+                    [Field::toggle("ui.pattern_by_formula", "ui.pattern_by_formula", &mut by_formula).with_help(tr!("ui.pattern_copy_distance_tip"))],
+                );
+                if by_formula && !was {
+                    let formula = d.mode_drafts.path_formula.clone().unwrap_or_else(|| match spacing.trim() {
+                        pitch if solidcraft_engine::doc::expr::is_literal(pitch) => format!("{pitch} * n"),
+                        pitch => format!("({pitch}) * n"),
+                    });
+                    d.extra.insert(DISTANCE_FORMULA.into(), json!(formula));
+                } else if was
+                    && !by_formula
+                    && let Some(Value::String(formula)) = d.extra.remove(DISTANCE_FORMULA)
+                {
+                    d.mode_drafts.path_formula = Some(formula);
+                }
             }
             // Where along the path the original sits: a distance, or a fraction of the path's
             // length that keeps its place as the path changes. Empty: the path's start.

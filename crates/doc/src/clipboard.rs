@@ -1239,6 +1239,12 @@ impl crate::FeatureKind {
         for e in self.hole_record_texts_mut() {
             *e = clone_expression(e, parameters);
         }
+        // The copy's number is the formula's own: a parameter of that name is not renamed in it.
+        for e in self.per_copy_exprs_mut() {
+            let others: BTreeMap<String, String> =
+                parameters.iter().filter(|(old, _)| old.as_str() != crate::COPY_NUMBER).map(|(o, n)| (o.clone(), n.clone())).collect();
+            *e = clone_expression(e, &others).into();
+        }
         if let Self::Sketch { sketch, .. } = self {
             for e in sketch.text_exprs_mut() {
                 *e = clone_expression(e, parameters);

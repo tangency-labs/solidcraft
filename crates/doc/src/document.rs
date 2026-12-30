@@ -6786,8 +6786,17 @@ pub enum PatternKind {
         /// `orient` each copy also lies along the line to the next one's start.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         straight_spacing: bool,
+        /// How far along the path from the original each copy sits, as a formula of the copy's
+        /// number [`COPY_NUMBER`] (`5 mm * n^2`, #20415), instead of `spacing`, which is then 0.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Distance formula", per_copy)]
+        distance_formula: Option<Expr>,
     },
 }
+
+/// The variable of a Pattern on Path's distance formula: 1 for the first copy, 2 for the second.
+/// It hides a parameter of its name there.
+pub const COPY_NUMBER: &str = "n";
 
 pub use solidcraft_sketch::PatternDistance;
 
