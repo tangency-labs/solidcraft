@@ -1682,7 +1682,7 @@ fn paste_new_takes_left_out_copies_along_where_the_pattern_does_not_pick_their_b
                 .collect()
         };
         let own = vec![s.doc.occurrence_of(sub).unwrap().id, s.doc.occurrence_of(part).unwrap().id];
-        assert_eq!(left_out(&s, sub), [own.clone()]);
+        assert_eq!(left_out(&s, sub), std::slice::from_ref(&own));
         near(volume(&mut s, sub), total);
 
         run(&mut s, "component.activate", json!({"component":0}));
