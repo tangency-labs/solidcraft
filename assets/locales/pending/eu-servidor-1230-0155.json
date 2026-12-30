@@ -6,7 +6,7 @@
     "file_load.export_waiting": "{path} esportatzeko zain",
     "hole.off_face_points": "Atxiki aurpegitik kanpoko bozeto-puntuei",
     "hole.off_face_points_tip": "Beste plano bateko bozeto baten punturen baten ondoan klik eginez gero, zuloa puntua aurpegian erortzen den lekuan jartzen da, eta zuloak puntuari jarraitzen dio. SolidCraft berrabiarazi ondoren ere gordetzen da.",
-    "measure.part_axes": "Piezaren ardatzak (1 edo 2)",
+    "measure.part_axes": "Piezaren ardatzak (1etik 2ra)",
     "measure.part_frame": "Piezaren erreferentzia-sistema · {name}",
     "measure.part_offset": "Pieza {axis}",
     "measure.world_offset": "Globala {axis}",
