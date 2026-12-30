@@ -317,17 +317,18 @@ fn choice(app: &SolveApp, id: &str, label: &str, params: Value, current: &Value)
     item
 }
 
-/// The same style choices for the entire view and for individual bodies.
-fn visual_style_choices(app: &SolveApp, id: &str, target: Value, current: &Value) -> Vec<Item> {
-    crate::navigation_slots::VISUAL_STYLES
-        .iter()
-        .enumerate()
-        .map(|(index, (style, label))| {
+/// The styles a body can keep, as choices of command `id`.
+fn body_style_choices(app: &SolveApp, id: &str, target: &Value, current: &Value) -> Vec<Item> {
+    use solidcraft_engine::doc::BodyVisualStyle::{Shaded, ShadedWithEdges, ShadedWithHiddenEdges, Wireframe};
+    [ShadedWithEdges, Shaded, Wireframe, ShadedWithHiddenEdges]
+        .into_iter()
+        .filter_map(|style| {
+            let (_, label) = crate::navigation_slots::VISUAL_STYLES.get(usize::from(style.index()))?;
             let mut params = target.clone();
-            params["style"] = json!(style);
-            let mut item = choice(app, id, label, params, current).alias(&format!("menu:{id}:{style}"));
-            item.icon = crate::navigation_slots::visual_style_icon(u8::try_from(index).unwrap_or_default()).into();
-            item
+            params["style"] = json!(style.name());
+            let mut item = choice(app, id, label, params, current).alias(&format!("menu:{id}:{}", style.name()));
+            item.icon = crate::navigation_slots::visual_style_icon(style.index()).into();
+            Some(item)
         })
         .collect()
 }
@@ -342,7 +343,7 @@ fn body_visual_style_menu(app: &SolveApp, bodies: &[String]) -> Item {
     let inherit = choice(app, id, tr!(app, "ui.use_view_style"), json!({"bodies":bodies,"style":"inherit"}), &current);
     menu.children.push(inherit.alias("menu:body.visual_style:inherit"));
     menu.children.push(Item::sep());
-    menu.children.extend(visual_style_choices(app, id, json!({"bodies":bodies}), &current));
+    menu.children.extend(body_style_choices(app, id, &json!({"bodies":bodies}), &current));
     menu
 }
 
@@ -1077,8 +1078,28 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
             .collect(),
         Target::SetViewOrientation => vec![set_as_item(app), act("view.frame", tr!(app, "ui.reset"), "home").with(json!({"reset": true}))],
         Target::VisualStyle => {
-            let current = crate::navigation_slots::VISUAL_STYLES.get(usize::from(app.ui.visual_style)).map(|(id, _)| id);
-            let mut rows = visual_style_choices(app, "view.visual_style", json!({}), &json!(current));
+            let menu = crate::navigation_slots::style_menu(app.ui.visual_style);
+            let option = |row: crate::navigation_slots::StyleChoice| {
+                let mut item = cmd(app, "view.visual_style", app.tr_by_id(row.label)).with(json!({"style":row.style}));
+                item.shortcut.clear();
+                item.icon = row.icon.into();
+                item.checked = Some(row.checked);
+                item.radio = true;
+                item
+            };
+            let mut rows = Vec::from(menu.modes.map(option));
+            if let Some((hidden, tangents)) = menu.edges {
+                let mut toggle = option(hidden);
+                toggle.radio = false;
+                rows.push(Item::sep());
+                rows.push(toggle);
+                let icon = crate::navigation_slots::chosen_icon(&tangents);
+                let mut group = group(tr!(app, "navbar.style.tangents"), icon, tangents.map(option).into());
+                if let Some(active) = group.children.iter().find(|row| row.checked == Some(true)) {
+                    group.shortcut.clone_from(&active.label);
+                }
+                rows.push(group);
+            }
             let on = app.ui.use_body_styles;
             rows.push(Item::sep());
             rows.push(checked_choice(app, cmd(app, "view.body_styles", tr!(app, "ui.use_body_styles")).with(json!({"enabled": !on})), &json!(on)));
@@ -5402,7 +5423,7 @@ mod tests {
     }
 
     #[test]
-    fn visual_style_toolbar_start_offers_the_four_styles_not_an_error() {
+    fn visual_style_toolbar_start_offers_the_styles_not_an_error() {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
         let error = |h: &crate::scenario::Harness| h.app.status.as_ref().is_some_and(|(_, _, error)| *error);
@@ -5412,13 +5433,31 @@ mod tests {
         assert_eq!(h.app.menu.target, Target::VisualStyle);
         assert!(h.app.viewport.context_menu.is_some());
         let menu = describe(&h.app);
-        let labels: Vec<_> = menu["items"].as_array().unwrap().iter().map(|i| i["label"].as_str().unwrap().to_owned()).collect();
-        assert_eq!(labels, ["Shaded with edges", "Shaded", "Wireframe", "Shaded with hidden edges", "", "Use body styles"]);
+        let labels: Vec<_> = menu["items"].as_array().unwrap().iter().take(3).map(|i| i["label"].as_str().unwrap()).collect();
+        assert_eq!(labels, ["Shaded", "Shaded with edges", "Wireframe"]);
         let rows = items(&h.app, &Target::VisualStyle);
         assert_eq!(
             rows.iter().filter(|i| i.checked == Some(true)).map(|i| i.label.as_str()).collect::<Vec<_>>(),
             ["Shaded with edges", "Use body styles"]
         );
+        let tangents = &rows.iter().find(|row| row.label == "Tangent edges").unwrap().children;
+        assert_eq!(
+            tangents.iter().map(|i| (i.label.as_str(), &*i.icon)).collect::<Vec<_>>(),
+            [("Visible", "style_visible_tangents"), ("Faint", "style_faint_tangents"), ("Hidden", "style_sharp_edges")]
+        );
+        // The row that opens them shows the chosen one's icon; hidden edges come with visible tangents.
+        for (label, style, icon) in [
+            ("Faint", 5, "style_faint_tangents"),
+            ("Hidden", 4, "style_sharp_edges"),
+            ("Visible", 0, "style_visible_tangents"),
+            ("Show hidden edges", 3, "style_visible_tangents"),
+            ("Show hidden edges", 0, "style_visible_tangents"),
+        ] {
+            h.call("ui.menuPick", json!({"item":label}));
+            assert_eq!(h.app.ui.visual_style, style, "{label}");
+            h.call("ui.start", json!({"command":"view.visual_style"}));
+            assert_eq!(items(&h.app, &Target::VisualStyle).iter().find(|row| row.label == "Tangent edges").unwrap().icon, icon, "{label}");
+        }
         h.call("ui.menuPick", json!({"item":"Wireframe"}));
         assert_eq!(h.app.ui.visual_style, 2);
         assert!(h.app.viewport.context_menu.is_none());
@@ -5431,6 +5470,7 @@ mod tests {
         assert!(!error(&h), "{:?}", h.app.status);
         assert_eq!(h.app.menu.target, Target::VisualStyle);
         assert!(h.app.viewport.context_menu.is_some());
+        assert_eq!(items(&h.app, &Target::VisualStyle).len(), 3);
         assert_eq!(items(&h.app, &Target::VisualStyle).iter().find(|i| i.label == "Wireframe").unwrap().checked, Some(true));
         // The drop-down closes on a pick, so the toggle is checked with the opener's rect directly.
         let button = egui::Rect::from_min_size(egui::pos2(40.0, 60.0), egui::vec2(28.0, 28.0));

@@ -239,6 +239,16 @@ to the left of the cursor, so it stays in view.
 
 ### Edges on shaded views
 
+On the navigation bar, open **Visual style** and choose **Shaded with edges**.
+Open the menu again and use **Tangent edges** to choose how the lines where a
+fillet meets its neighbours appear. **Visible** draws them normally, **Faint**
+draws light continuous lines and **Hidden** leaves them out. Sharp edges, hole
+rims and outlines stay visible. You can still select a hidden tangent edge.
+
+**Show hidden edges** reveals edges behind faces and restores normal tangent
+lines. Choosing **Faint** or **Hidden** switches off hidden edges. The style
+carries over to the next session and leaves drawing views unchanged.
+
 Shaded views omit certified smooth joins between spline spans on extruded
 walls. Real creases, cap outlines and authored face splits remain visible.
 Wireframe retains its edge presentation, and hiding a join does not remove its CAD

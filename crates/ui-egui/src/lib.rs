@@ -683,7 +683,7 @@ pub struct UiState {
     pub lasso_select: bool,
     /// What a click on the model picks (#4255, `select.mode`).
     pub pick_mode: solidcraft_engine::PickMode,
-    /// 0: shaded with edges, 1: shaded, 2: wireframe, 3: shaded with hidden edges.
+    /// 0: shaded with edges, 1: shaded, 2: wireframe, 3: shaded with hidden edges, 4: shaded with sharp edges, 5: shaded with faint tangents.
     pub visual_style: u8,
     /// Use the visual styles saved on individual bodies. This switch lasts for the session.
     pub use_body_styles: bool,
@@ -719,7 +719,7 @@ pub struct UiState {
 impl UiState {
     fn shaded_style(&self) -> u8 {
         match self.visual_style {
-            0 | 1 | 3 => self.visual_style,
+            0 | 1 | 3 | 4 | 5 => self.visual_style,
             _ => self.last_shaded_style,
         }
     }
@@ -2402,7 +2402,7 @@ impl SolveApp {
             self.autosave_minutes = m.clamp(0.0, 600.0);
         }
         if let Some(s) = v.get("visual_style").and_then(Value::as_u64) {
-            self.ui.set_visual_style(u8::try_from(s.min(3)).unwrap_or(0));
+            self.ui.set_visual_style(u8::try_from(s.min(navigation_slots::VISUAL_STYLES.len() as u64 - 1)).unwrap_or(0));
         }
         // Browser folders the user opened or closed.
         (self.tree.collapsed, self.tree.expanded) = browser::folds_from_prefs(&v);
