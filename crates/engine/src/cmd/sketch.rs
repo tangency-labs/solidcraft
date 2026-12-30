@@ -482,6 +482,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<DimensionTextResult>)
         .params(concat!("dimension: constraint id or parameter name; at: [x,y] text centre (sketch coordinates) | reset: true (default place)", sketch_target_doc!())),
     CommandSpec::new("sketch.dimension_tolerance", "Dimension Tolerance", crate::checked!("sketch.dimension_tolerance", dimension_tolerance))
+        .in_sketch_part()
         .icon("edit")
         .doc_only()
         .contract(&DIMENSION_TOLERANCE_CONTRACT)
@@ -703,6 +704,8 @@ impl EditSteps {
         if strict && let Some(shown) = shown_if_shrunk(s, doc, id, live_driven.as_ref(), &sk) {
             sk = shown;
         }
+        // A sketch from before offsets came to rest (#6611) would creep on with this edit.
+        sk.free_restless_offset_ends();
         // The stored sketch is solved for its stored values.
         let stored = sk.driving_values();
         // The constraints the sketch has before the edit: a conflict message must not name one the
@@ -799,11 +802,30 @@ impl EditSteps {
             // Solved for the document's values, continuing from the stored solved state.
             Left::Solved | Left::Unsolved => {
                 let (vals, _) = doc.param_values_with(live_driven.as_ref());
+                let placed = offsets.then(|| sk.clone());
                 sk.refresh_offsets()?;
-                let unsolved = sk.clone();
+                let mut unsolved = sk.clone();
                 #[cfg(test)]
                 solve_counts::record(analysis);
-                let rep = doc.solve_sketch_with_analysis(&vals, sk, &stored, None, analysis)?;
+                let mut rep = doc.solve_sketch_with_analysis(&vals, sk, &stored, None, analysis)?;
+                // An offset's end and its source's end that would push each other on for ever: the
+                // offset's ends slide instead (#6611), from where the edit left them, when the
+                // sketch solves that way.
+                let freed = placed.filter(|_| rep.keeps_orientation()).and_then(|mut placed| {
+                    let mut solved = sk.clone();
+                    solved.free_restless_offset_ends().then(|| {
+                        placed.offsets = solved.offsets;
+                        placed
+                    })
+                });
+                if let Some(mut slid) = freed {
+                    slid.refresh_offsets()?;
+                    let before = slid.clone();
+                    let again = doc.solve_sketch_with_analysis(&vals, &mut slid, &stored, None, analysis)?;
+                    if again.keeps_orientation() {
+                        (*sk, unsolved, rep) = (slid, before, again);
+                    }
+                }
                 Some(settle(strictness, rep, sk, unsolved, &pre)?)
             }
         };
@@ -889,7 +911,7 @@ fn settle(strict: Strict, mut rep: SolveReport, sk: &mut Sketch, unsolved: Sketc
             let probed = if new.is_empty() { Vec::new() } else { conflict_probe(sk, &new) };
             let had: Vec<String> =
                 if probed.is_empty() { rep.failing.iter().filter(|id| pre.iter().any(|p| p == *id)).cloned().collect() } else { probed };
-            held = fixed_in_conflict(sk, &new.into_iter().chain(had.iter().cloned()).collect::<Vec<_>>());
+            held = held_in_conflict(sk, &new.into_iter().chain(had.iter().cloned()).collect::<Vec<_>>());
             if had.is_empty() {
                 return Err(EngineError::Other(format!(
                     "that would over-constrain the sketch (it conflicts with what the other constraints already determine){held}"
@@ -4613,6 +4635,55 @@ pub(crate) fn conflict_probe(sk: &Sketch, new: &[String]) -> Vec<String> {
     sk.constraints.iter().filter(|c| keep.contains(&c.id)).map(|c| c.id.clone()).collect()
 }
 
+/// What keeps the geometry of the conflict of the constraints `conflict` (ids) in its place, in
+/// words to put after a refusal's list of them: [`joined_in_conflict`], then [`fixed_in_conflict`].
+pub(crate) fn held_in_conflict(sk: &Sketch, conflict: &[String]) -> String {
+    format!("{}{}", joined_in_conflict(sk, conflict), fixed_in_conflict(sk, conflict))
+}
+
+/// The constraints among `conflict` (ids) that join a point to the sketch origin or to projected
+/// geometry, neither of which can move, in words to put after a refusal's list. A corner snapped
+/// there while drawing is held by a Coincident the person never asked for by name, and the ids
+/// alone do not say which of them that is (#17289). Empty when there is none, or too many
+/// constraints to be a set worth reading.
+fn joined_in_conflict(sk: &Sketch, conflict: &[String]) -> String {
+    if conflict.len() > CONFLICT_PROBE_MAX {
+        return String::new();
+    }
+    let still = sk.fixed_points();
+    let origin = sk.point_index("origin");
+    // A point that cannot move, as the sentence calls it: a point fixed some other way is no join.
+    let anchor = |i: usize| {
+        let p = sk.points.get(i).filter(|_| still.get(i) == Some(&true))?;
+        if origin == Some(i) { Some("the sketch origin".to_string()) } else { p.link.as_ref().map(|_| format!("projected `{}`", p.id)) }
+    };
+    let id = |i: usize| sk.points.get(i).map(|p| format!("`{}`", p.id));
+    let joins: Vec<String> = sk
+        .constraints
+        .iter()
+        .filter(|c| conflict.contains(&c.id))
+        .filter_map(|c| {
+            let (point, to) = match c.kind {
+                ConstraintKind::Coincident { p, q } => match (anchor(p), anchor(q)) {
+                    (None, Some(to)) => (id(p)?, to),
+                    (Some(to), None) => (id(q)?, to),
+                    _ => return None,
+                },
+                ConstraintKind::PointOnCurve { p, c } if anchor(p).is_none() && sk.is_linked_curve(c) => {
+                    (id(p)?, format!("projected `{}`", sk.curves.get(c)?.id))
+                }
+                _ => return None,
+            };
+            Some(format!("{} joins {point} to {to}", c.id))
+        })
+        .collect();
+    match joins.split_last() {
+        None => String::new(),
+        Some((one, [])) => format!("; {one}, which cannot move: delete it to free the point"),
+        Some((last, rest)) => format!("; {} and {last}, which cannot move: delete one of them to free its point", rest.join(", ")),
+    }
+}
+
 /// For a value change that the sketch refuses: when the conflicting constraints `conflict`
 /// hold other driving dimensions than the changed ones (`changed`), a sentence that names their
 /// parameters and says what to do (#34270). Two lengths joined by vertical lines hold one size:
@@ -4706,7 +4777,7 @@ pub(crate) fn dimensions_holding(
 /// to put after a refusal's list of constraints: Fix on a curve is a flag, not a constraint, so
 /// that list cannot name it (#36177). A fixed curve the conflict does not need is dropped, as
 /// [`conflict_probe`] drops constraints. Empty when none takes part or there are too many to probe.
-pub(crate) fn fixed_in_conflict(sk: &Sketch, conflict: &[String]) -> String {
+fn fixed_in_conflict(sk: &Sketch, conflict: &[String]) -> String {
     // Projected geometry stays with its source: Fix/Unfix does not release it.
     let fixed: Vec<usize> = sk.curves.iter().enumerate().filter(|(_, c)| c.fixed && c.link.is_none()).map(|(i, _)| i).collect();
     if fixed.is_empty() || fixed.len() > CONFLICT_PROBE_MAX || conflict.len() > CONFLICT_PROBE_MAX {
@@ -4787,13 +4858,22 @@ pub(super) fn redundancy(
     // The planar sketch's freedoms, as `before` counts them (not its 3D curves', #10608).
     let after = info.get("planar_dof").or_else(|| info.get("dof")).and_then(Value::as_u64).map(|d| d as usize);
     let (Some(b), Some(a)) = (before, after) else { return Ok(None) };
-    if a < b {
+    if a < b || dof_without(s, p, cmd, cid).is_some_and(|b| a < b) {
         return Ok(None);
     }
     if !residual.is_some_and(|r| r <= solidcraft_sketch::CONSISTENT) {
         return Err(bad(cmd, "that would over-constrain the sketch (it conflicts with what the other constraints already determine)"));
     }
     Ok(Some(determined_by(s, p, cmd, cid)))
+}
+
+/// The planar freedoms the target sketch has without constraint `cid`, when it has an offset with
+/// free ends: the edit that added `cid` may have freed them (#6611), and a count from before the
+/// edit lacks their freedoms.
+fn dof_without(s: &Session, p: &Value, cmd: &str, cid: &str) -> Option<usize> {
+    let mut sk = sketch_store::read_for_command(s, p, cmd).ok().filter(|sk| sk.offsets.iter().any(|o| o.free_ends))?;
+    sk.constraints.retain(|c| c.id != cid);
+    Some(dof_now(&sk))
 }
 
 /// The constraints that already determine constraint `cid` of the target sketch, as
@@ -7719,6 +7799,15 @@ pub(super) fn exact_curve_length(sk: &Sketch, ci: usize) -> Option<f64> {
     let pieces = exact_record_pieces(sk, ci)?;
     let length = pieces.iter().map(|(curve, interval)| solidcraft_kernel::curves::arc_length(curve, *interval).ok()).sum::<Option<f64>>()?;
     (length.is_finite() && length > 0.0).then_some(length)
+}
+
+/// Free-form sketch curve `ci` in space, as its exact pieces in order: what Measure finds its
+/// distance to another item on. `None` for a curve with no exact form.
+pub(super) fn exact_curve_path(sk: &Sketch, ci: usize, plane: &cad_values::Plane) -> Option<Vec<solidcraft_kernel::PathSeg>> {
+    match sk.exact_segs(ci) {
+        Some(segs) => Some(segs.iter().map(|seg| solidcraft_kernel::PathSeg::of_sketch(plane, seg)).collect()),
+        None => solidcraft_kernel::curve_path(&super::sketch_rational::record_in_space(sk, ci, plane)?, [0.0, 1.0]).ok(),
+    }
 }
 
 /// Compute the model-space detach offset along the exact curve `ci` starting at endpoint `pi`,

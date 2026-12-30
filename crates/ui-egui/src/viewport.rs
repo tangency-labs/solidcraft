@@ -1069,6 +1069,53 @@ pub(crate) fn scene_bounds_walks() -> usize {
     SCENE_BOUNDS_WALKS.with(std::cell::Cell::get)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many bodies' boxes this thread worked out from their meshes or outlines, for
+    /// [`body_bounds`] and [`thin_edges`] (tests).
+    static BODY_BOX_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count_body_box() {
+    BODY_BOX_WALKS.with(|walks| walks.set(walks.get() + 1));
+}
+
+/// How many bodies the last model scene draws from plans of their own, and the shared triangles it
+/// draws its instances from.
+#[cfg(test)]
+pub(crate) fn drawn_from(app: &SolveApp) -> (usize, Vec<std::sync::Arc<crate::gpu::SharedTris>>) {
+    app.viewport.last_scene.lock().unwrap().as_ref().map(|s| (s.planned.len(), s.instanced.iter().map(|m| m.tris.clone()).collect())).unwrap()
+}
+
+/// The shared triangles the parts that are being dragged are drawn from, and how many of those bring
+/// shared edges; `None` when no layer of their own draws them: [`drawn_from`] does not see that layer.
+#[cfg(test)]
+pub(crate) fn dragged_from(app: &SolveApp) -> Option<(Vec<std::sync::Arc<crate::gpu::SharedTris>>, usize)> {
+    let slot = app.viewport.moving_slot.lock().unwrap();
+    slot.as_ref().map(|s| (s.instanced.iter().map(|m| m.tris.clone()).collect(), s.instanced.iter().filter(|m| m.edges.is_some()).count()))
+}
+
+/// How many bodies' boxes this thread worked out from their meshes or outlines (tests).
+#[cfg(test)]
+pub(crate) fn body_box_walks() -> usize {
+    BODY_BOX_WALKS.with(std::cell::Cell::get)
+}
+
+/// Three corners of each body's box as [`thin_edges`] holds it for the world shown now, where the
+/// box is placed: they tell its size and how it is turned too. `fresh` forgets what it held first
+/// (tests).
+#[cfg(test)]
+pub(crate) fn thin_box_corners(app: &SolveApp, fresh: bool) -> Vec<(String, [cad_values::Vec3; 3])> {
+    if fresh {
+        *app.viewport.thin_edges.lock().unwrap() = ThinEdges::default();
+    }
+    thin_edges(app, &crate::open_meshing::shown_world(app));
+    let cache = app.viewport.thin_edges.lock().unwrap();
+    let corners = |b: &solidcraft_viewport::vec::Bounds| [b.min, b.max, cad_values::Vec3::new(b.max.x, b.min.y, b.min.z)];
+    cache.bounds.iter().map(|(name, b, frame)| (name.clone(), corners(b).map(|p| solidcraft_engine::doc::apply_point(&frame.0, p)))).collect()
+}
+
 pub(crate) fn scene_bounds(app: &SolveApp) -> solidcraft_engine::geom::Aabb3 {
     #[cfg(test)]
     {
@@ -2582,8 +2629,7 @@ const DRAW_DRAG_MIN: f32 = 24.0;
 /// see-through ones (sorted and blended per triangle) are built here. A body seen up close is
 /// drawn from its refined plan ([`crate::display_lod`]).
 ///
-/// A copy of a body placed more than once (a component placed several times, a pattern's
-/// copies) has no plan of its own here: it is drawn as an instance of its definition's triangles
+/// A placed copy of a body (a component's, a pattern's copies) has no plan of its own here: it is drawn as an instance of its definition's triangles
 /// ([`Instances`], [`repeated_copy`]). Evaluated from its own moved plan, every placement of a
 /// part took its own copy of the part's triangles on the GPU, so an assembly placed a few times
 /// ran out of memory.
@@ -2650,9 +2696,9 @@ fn member_ends(
     (!ends.is_empty()).then_some(ends)
 }
 
-/// Whether `b` is a copy of a body the session's world places more than once (a component placed
-/// several times, a pattern's copies): drawn as an instance of its definition rather than from a
-/// plan of its own ([`drawn_plan`]). Counted once per world state, over the whole world as opening
+/// Whether `b` is a placed copy of a body (a component's, a pattern's copies): drawn as an
+/// instance of its definition rather than from a plan of its own ([`drawn_plan`]), a part placed
+/// once too (#35177). Worked out once per world state, over the whole world as opening
 /// counts it ([`crate::open_meshing::warm`]): while a design opens the shown world holds only the
 /// copies meshed so far, and a copy shown before its part's other copies was planned here, on the
 /// window's thread.
@@ -3198,7 +3244,17 @@ fn surface_types_looks(body: &solidcraft_kernel::Body) -> std::collections::Hash
         .filter_map(|(f, kind)| {
             let at = solidcraft_kernel::FaceKind::ALL.iter().position(|k| *k == kind)?;
             let color = colors.of(at)?;
-            Some((f, solidcraft_engine::doc::appearance::Look { name: kind.id().to_string(), color, opacity: 1.0, pbr: None, origin: None }))
+            Some((
+                f,
+                solidcraft_engine::doc::appearance::Look {
+                    name: kind.id().to_string(),
+                    color,
+                    opacity: 1.0,
+                    pbr: None,
+                    emissive: None,
+                    origin: None,
+                },
+            ))
         })
         .collect()
 }
@@ -3308,13 +3364,21 @@ type LookParts = std::collections::HashMap<
 >;
 
 /// The part of `mesh` made of the triangles whose face is in look `look` (`group`: each face's
-/// look): the same vertices, the other triangles left out.
+/// look), with the vertices they use and no others: a part in many looks then takes about the room
+/// of its mesh in all, not a whole copy of its vertices for every look.
 fn look_part(mesh: &solidcraft_engine::geom::Mesh, group: &[u32], look: u32) -> solidcraft_engine::geom::Mesh {
-    let mut part = solidcraft_engine::geom::Mesh { positions: mesh.positions.clone(), normals: mesh.normals.clone(), ..Default::default() };
+    let mut part = solidcraft_engine::geom::Mesh::default();
+    let mut kept = std::collections::HashMap::new();
     for (t, f) in mesh.triangles.iter().zip(&mesh.tri_face) {
         if group.get(*f as usize) == Some(&look) {
-            part.triangles.push(*t);
-            part.tri_face.push(*f);
+            let corners = t.map(|v| {
+                *kept.entry(v).or_insert_with(|| {
+                    part.positions.extend(mesh.positions.get(v as usize));
+                    part.normals.extend(mesh.normals.get(v as usize));
+                    (part.positions.len() as u32).saturating_sub(1)
+                })
+            });
+            part.push_triangle(corners, *f);
         }
     }
     part
@@ -3997,8 +4061,13 @@ struct Instances {
     candidates: std::collections::HashMap<String, (std::sync::Arc<solidcraft_engine::geom::Mesh>, solidcraft_engine::doc::Mat, bool)>,
     /// The meshes drawn as instances, in the order their first placement came, by address.
     meshes: Vec<(std::sync::Arc<solidcraft_engine::geom::Mesh>, crate::gpu::InstancedMesh)>,
-    /// Where a mesh's look already is in `meshes`, so placing a body is a lookup, not a scan.
-    by_mesh: std::collections::HashMap<(usize, crate::gpu::InstanceLook), usize>,
+    /// Where a mesh's look already is in `meshes`, so placing a body is a lookup, not a scan. The
+    /// last part is the address of the mesh whose shared edges are drawn with it, 0 for none: all
+    /// placements of one entry draw the same edges.
+    by_mesh: std::collections::HashMap<(usize, crate::gpu::InstanceLook, usize), usize>,
+    /// Where each mesh stands first in `meshes`, by address: its other looks take its triangles.
+    /// A lookup too: every part placed once is a mesh of its own here, thousands in an assembly.
+    first_of: std::collections::HashMap<usize, usize>,
     /// Each body placed whole and opaque as an instance, and where: its mesh's index in `meshes`
     /// and its row in that mesh's placements ([`GpuScene::instance_rows`], for the hover).
     placed: std::collections::HashMap<String, (u32, u32)>,
@@ -4051,6 +4120,7 @@ impl Instances {
             candidates,
             meshes: Vec::new(),
             by_mesh: std::collections::HashMap::new(),
+            first_of: std::collections::HashMap::new(),
             placed: std::collections::HashMap::new(),
             kept,
             lods: app.viewport.mesh_lods.clone(),
@@ -4079,7 +4149,45 @@ impl Instances {
         if !lod_eligible && matches!(look, crate::gpu::InstanceLook::Glass | crate::gpu::InstanceLook::Faded) && !oit {
             return None;
         }
-        self.add_placement(&mesh, &m, true, b.is_closed(), col, edge, look, true, Some(b), motion)?;
+        self.add_placement(&mesh, &m, true, b.is_closed(), col, edge, look, Some(&mesh), Some(b), motion)?;
+        Some((mesh, m))
+    }
+
+    /// Draw `b` see-through in one colour (`look`), from the parts its faces' own looks were drawn from
+    /// ([`Instances::place_looks`]) when those are at hand and its whole mesh's triangles are not:
+    /// a part picked up for a drag is drawn see-through, and packing its whole mesh for that held
+    /// the window for most of a second in a large assembly (#35177). `None` otherwise.
+    fn place_see_through_parts(
+        &mut self,
+        b: &solidcraft_engine::doc::ModelBody,
+        col: crate::gpu::PaletteIndex,
+        edge: (crate::gpu::PaletteIndex, crate::gpu::PaletteIndex),
+        look: crate::gpu::InstanceLook,
+        oit: bool,
+        motion: u32,
+    ) -> Option<(std::sync::Arc<solidcraft_engine::geom::Mesh>, solidcraft_engine::doc::Mat)> {
+        let (mesh, m, _) = self.candidates.get(&b.name)?.clone();
+        let address = std::sync::Arc::as_ptr(&mesh) as usize;
+        if !oit || self.kept.contains_key(&address) || self.by_mesh.contains_key(&(address, look, address)) {
+            return None;
+        }
+        // A look none of the mesh's faces has left a part with no faces, which was never packed.
+        let made = |part: &std::sync::Arc<solidcraft_engine::geom::Mesh>| {
+            part.tri_face.is_empty() || self.kept.contains_key(&(std::sync::Arc::as_ptr(part) as usize))
+        };
+        let (key, parts) = self
+            .parts
+            .iter()
+            .find(|(key, (held, parts))| key.0 == address && std::sync::Arc::ptr_eq(held, &mesh) && parts.iter().all(made))
+            .map(|(key, (_, parts))| (*key, parts.clone()))?;
+        self.parts_used.insert(key);
+        let closed = b.is_closed();
+        for (n, part) in parts.iter().filter(|part| !part.tri_face.is_empty()).enumerate() {
+            // The whole mesh's edges go with the first part, from the edges it shares: built here
+            // for each body, they held the window at each pick-up as the triangles did.
+            let edges_of = (n == 0).then_some(&mesh);
+            self.add_placement(part, &m, false, closed, col, edge, look, edges_of, None, motion)?;
+        }
         Some((mesh, m))
     }
 
@@ -4126,7 +4234,7 @@ impl Instances {
         for (part, (col, look)) in parts.iter().zip(looks) {
             if !part.triangles.is_empty() {
                 // Levels of detail would merge triangles across faces of different looks.
-                self.add_placement(part, &m, false, closed, *col, edge, *look, false, None, motion)?;
+                self.add_placement(part, &m, false, closed, *col, edge, *look, None, None, motion)?;
             }
         }
         Some((mesh, m))
@@ -4134,8 +4242,8 @@ impl Instances {
 
     /// One placement `m` of `mesh` in colour `col` with edges in `edge`, drawn `look` and moved by
     /// the motion in slot `motion`, among the instances (its triangles made, or kept from the last
-    /// scene, the first time; with its levels of detail when `levels`; its edges shared too, with
-    /// `shared_edges_too`, where the renderer draws them).
+    /// scene, the first time; with its levels of detail when `levels`; the shared edges of
+    /// `edges_of` with it, where the renderer draws them).
     #[allow(clippy::too_many_arguments)]
     fn add_placement(
         &mut self,
@@ -4146,7 +4254,7 @@ impl Instances {
         col: crate::gpu::PaletteIndex,
         edge: (crate::gpu::PaletteIndex, crate::gpu::PaletteIndex),
         look: crate::gpu::InstanceLook,
-        shared_edges_too: bool,
+        edges_of: Option<&std::sync::Arc<solidcraft_engine::geom::Mesh>>,
         body: Option<&solidcraft_engine::doc::ModelBody>,
         motion: u32,
     ) -> Option<()> {
@@ -4154,11 +4262,12 @@ impl Instances {
         let wants_levels = levels;
         let rows = [0, 1, 2].map(|r| [m[0][r] as f32, m[1][r] as f32, m[2][r] as f32, m[3][r] as f32]);
         let key = std::sync::Arc::as_ptr(&mesh) as usize;
-        let at = match self.by_mesh.get(&(key, look)).copied() {
+        let edge_source = edges_of.map_or(0, |of| std::sync::Arc::as_ptr(of) as usize);
+        let at = match self.by_mesh.get(&(key, look, edge_source)).copied() {
             Some(at) => at,
             None => {
                 // The same triangles (and levels) for each look of a mesh.
-                let made = self.meshes.iter().find(|(k, _)| std::sync::Arc::ptr_eq(k, &mesh)).map(|(_, i)| (i.tris.clone(), i.levels.clone()));
+                let made = self.first_of.get(&key).and_then(|at| self.meshes.get(*at)).map(|(_, i)| (i.tris.clone(), i.levels.clone()));
                 let warmed = if made.is_none() { taken_part(self.warmed.as_ref(), &mesh) } else { None };
                 let (tris, levels) = match made {
                     Some(made) => made,
@@ -4180,10 +4289,11 @@ impl Instances {
                 {
                     c.insert(key, (mesh.clone(), e));
                 }
-                let edges = if shared_edges_too { self.edges.as_ref().map(|cache| shared_edges(cache, &mesh)) } else { None };
+                let edges = self.edges.as_ref().zip(edges_of).map(|(cache, mesh)| shared_edges(cache, mesh));
                 self.meshes
                     .push((mesh.clone(), crate::gpu::InstancedMesh { key: key as u64, tris, instances: Vec::new(), look, levels, closed, edges }));
-                self.by_mesh.insert((key, look), self.meshes.len() - 1);
+                self.by_mesh.insert((key, look, edge_source), self.meshes.len() - 1);
+                self.first_of.entry(key).or_insert(self.meshes.len() - 1);
                 self.meshes.len() - 1
             }
         };
@@ -4221,14 +4331,25 @@ impl Instances {
             }
             w.clone_from(&self.waiting);
         }
-        let kept: InstancedTris =
+        let dragging = crate::occurrence_drag::ghosted(app).is_some();
+        let mut kept: InstancedTris =
             self.meshes.iter().map(|(mesh, inst)| (std::sync::Arc::as_ptr(mesh) as usize, (mesh.clone(), inst.tris.clone()))).collect();
         if whole {
+            // A part drawn see-through while it is dragged goes back to its looks when it is let go:
+            // what was made for them stays meanwhile (#35177). Made again, an assembly of hundreds
+            // of parts held the window for most of a second each time it was let go.
+            if dragging {
+                for (key, held) in std::mem::take(&mut self.kept) {
+                    kept.entry(key).or_insert(held);
+                }
+            }
             let used: std::collections::HashSet<usize> = kept.keys().copied().collect();
             self.lods.retain(&used);
-            // The edges of parts no longer shown go too.
+            // The edges of parts no longer shown go too. A part shown in several looks keeps its
+            // mesh's for the next time it is dragged.
+            let in_looks: std::collections::HashSet<usize> = self.parts_used.iter().map(|(mesh, _)| *mesh).collect();
             if let Ok(mut c) = app.viewport.instanced_edges.lock() {
-                c.retain(|key, _| used.contains(key));
+                c.retain(|key, _| used.contains(key) || in_looks.contains(key));
             }
         }
         if let Ok(mut k) = app.viewport.instanced_tris.lock() {
@@ -4240,7 +4361,7 @@ impl Instances {
         }
         if let Ok(mut p) = app.viewport.look_parts.lock() {
             let mut parts = self.parts;
-            if whole {
+            if whole && !dragging {
                 parts.retain(|key, _| self.parts_used.contains(key));
             }
             *p = parts;
@@ -4922,6 +5043,9 @@ struct ThinEdges {
     /// Indices in `world.bodies` whose cached bound came from an unmeshed hidden body's outlines.
     cold: Vec<usize>,
     view: Option<u64>,
+    /// The display quality `bounds` were read at, and per body whether its reference mesh was
+    /// made then: with either changed, a body's box comes from other triangles.
+    source: (Option<solidcraft_engine::doc::display_quality::DisplayQuality>, Vec<bool>),
     mask_key: u64,
     bodies: std::sync::Arc<std::collections::BTreeSet<String>>,
 }
@@ -4977,11 +5101,33 @@ fn thin_edges(
             (name, bounds, Mat4(frame))
         };
         let mut cold = Vec::new();
+        // A body moved since the last world (a drag's step) keeps its box, in a frame moved with
+        // it: walking its mesh again gives the same box. (`cold` is in the order of the bodies.)
+        let before = cache.world.take();
+        let cold_before = std::mem::take(&mut cache.cold);
+        let reference: Vec<bool> = world.bodies.iter().map(solidcraft_engine::doc::ModelBody::mesh_in_place_made).collect();
+        let (q_before, reference_before) = std::mem::take(&mut cache.source);
+        let mut entries: Vec<_> = std::mem::take(&mut cache.bounds).into_iter().map(Some).collect();
+        let mut moved_entry = |i: usize, body: &solidcraft_engine::doc::ModelBody| {
+            if q_before != Some(q) || reference_before.get(i) != reference.get(i) {
+                return None;
+            }
+            let was = before.as_ref()?.bodies.get(i)?;
+            let motion = body.display_moved_from(was).filter(|_| cold_before.binary_search(&i).is_err())?;
+            let (name, bounds, frame) = entries.get_mut(i)?.take()?;
+            let frame = if motion == solidcraft_engine::doc::IDENTITY { frame } else { Mat4(solidcraft_engine::doc::mat_mul(&motion, &frame.0)) };
+            Some((name, bounds, frame))
+        };
         cache.bounds = world
             .bodies
             .iter()
             .enumerate()
             .map(|(i, body)| {
+                if let Some(entry) = moved_entry(i, body) {
+                    return entry;
+                }
+                #[cfg(test)]
+                count_body_box();
                 if !app.body_drawn(&body.name) && !body_bounds_mesh_ready(body, q) {
                     let outline = body.outline_bounds();
                     if !outline.is_empty() {
@@ -5007,6 +5153,8 @@ fn thin_edges(
                 mesh_entry(body.name.clone(), &mesh, placement, support_frame)
             })
             .collect();
+        // Read again: a box above may have made its body's reference mesh.
+        cache.source = (Some(q), world.bodies.iter().map(solidcraft_engine::doc::ModelBody::mesh_in_place_made).collect());
         cache.cold = cold;
         cache.world = Some(world.clone());
         cache.view = None;
@@ -5369,8 +5517,16 @@ fn body_scene(
         // between the patches of its face when shaded edges are enabled.
         let shaded_bead = shaded && (crate::dialogs_weld::is_preview(app, &b.name) || app.session.weld_of_body(&b.name).is_some());
         let no_edges = !wire && s.doc.edgeless_bodies.contains(b.definition_name());
-        let instanced = if on_gpu || wire || no_edges || shaded_bead || thickness.is_some() || bead.is_some() {
+        let drawn_alone = on_gpu || wire || no_edges || shaded_bead || thickness.is_some() || bead.is_some();
+        // A part held in Assemble mode is one of these: it is drawn as glass, not faded.
+        let see_through = matches!(look, crate::gpu::InstanceLook::Faded | crate::gpu::InstanceLook::Glass);
+        let in_parts = if see_through && !drawn_alone && face_looks.is_empty() {
+            instances.place_see_through_parts(b, slots.instance, edge_colours, look, oit, slots.motion)
+        } else {
             None
+        };
+        let instanced = if drawn_alone || in_parts.is_some() {
+            in_parts
         } else if face_looks.is_empty() {
             instances.place(b, slots.instance, edge_colours, look, oit, slots.motion)
         } else if own_slots {
@@ -7457,6 +7613,12 @@ fn mesh_bounds_moved(mesh: &solidcraft_engine::geom::Mesh, m: &solidcraft_engine
 
 /// Pick what is under `pos`: sketch points, sketch curves, vertices, edges and axes first, then
 /// the surfaces along the ray (profiles, faces, planes) nearest first.
+/// The drag under way, when it is drawn as a layer, taken to the world shown now: with it that
+/// world's body boxes are known.
+pub(crate) fn follow_drag(app: &mut SolveApp) {
+    drag_layer::follow(app);
+}
+
 /// Bounding boxes of the shown model's bodies (cached until the model changes).
 pub(crate) fn body_bounds(
     app: &SolveApp,
@@ -7494,6 +7656,8 @@ pub(crate) fn body_bounds(
                 .iter()
                 .enumerate()
                 .map(|(i, b)| {
+                    #[cfg(test)]
+                    count_body_box();
                     if b.mesh_in_place_made() {
                         let (mesh, m) = b.mesh_in_place();
                         let bounds = record_mesh(mesh, m, &mut |_, _| b.mesh_bounds());
@@ -10636,7 +10800,7 @@ fn candidate_with_profile_behind(app: &SolveApp, hits: &[Hit], asked: For) -> (O
                 .or_else(|| hits.iter().find_map(|h| crate::sketch_modify_ui::entities_candidate(d, &app.session, h).map(|s| (h.clone(), s))));
             return (pick, false);
         }
-        let snap = d.face_snap(&app.session, hits);
+        let snap = d.face_snap(&app.session, hits, crate::hole_place::drops_off_face(app));
         let snaps = crate::dialogs_assembly::takes_snaps(d);
         let take = |h: &Hit| {
             d.candidate_on(&app.session, h, snap.as_ref())
@@ -10721,7 +10885,7 @@ pub fn candidates(app: &SolveApp, hits: &[Hit]) -> Vec<(Hit, Sel)> {
         }
         // The face under the cursor is looked up once for every sketch point a face place may
         // snap to, before Select Other caps its rows.
-        let snap = d.face_snap(&app.session, hits);
+        let snap = d.face_snap(&app.session, hits, crate::hole_place::drops_off_face(app));
         let snaps = crate::dialogs_assembly::takes_snaps(d);
         return hits
             .iter()
@@ -10860,6 +11024,7 @@ pub(crate) fn dialog_pick(app: &mut SolveApp, hit: &Hit, sel: Sel) {
         }
     }
     let target = d.active;
+    crate::dialogs::keep_picked_point(&mut d, hit, &sel);
     // With several holes on a face (Preferences), a Single hole's pick adds a hole or takes one
     // out; with holes moving by clicking, a Single hole picked again on its face moves there.
     // With Placement handles on, a Cylinder held by one reference edge moves along it on a pick.
@@ -14144,7 +14309,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     let hover_glyph = over_view.and_then(|p| crate::dialogs_assembly::joint_glyph_at(&glyphs, p));
     crate::frame_watch::step(app, "joint glyphs");
     app.viewport.hover_glyph = hover_glyph;
-    let cand = if hover_glyph.is_some() { None } else { cand };
+    // So does an annotation plane's dimension the GD&T tool's Feature takes: its value text lies
+    // over the model.
+    let over_dimension = over_view.is_some_and(|p| crate::model_gdt::dimension_at(app, ui.ctx().viewport_id(), p).is_some());
+    let cand = if hover_glyph.is_some() || over_dimension { None } else { cand };
     let cand = if resp.clicked() { cand.map(|(hit, sel)| clicked_pick(app, hit, sel)) } else { cand };
     // The view moved under a still pointer: the highlight under it stays on the face it
     // was on instead of going off (#2130). It is picked again when the gesture ends.
@@ -14418,6 +14586,12 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         crate::frame_rate::paint(app, ui, &painter, overlay_rect);
     }
+
+    // The model above is painted where the parts stand now, and the pointer may move a dragged part
+    // on below. The joints' marks and handles are painted after that, so they keep to where the
+    // parts are in this frame's picture instead of running a frame ahead of them (#32129).
+    let marker_frames = crate::dialogs_assembly::world_frames(&app.session);
+    crate::joint_handles::painted(app);
 
     // ---- interaction ----
     // Form mode: the cage takes the pointer, as it did in the Form's own view. The design's
@@ -14962,8 +15136,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             } else if crate::browser_canvas::click(app, &proj, p, add, allow_toggle) {
                 // Calibrate Canvas: the click sets Point A or B on the image (#9108); Trace Region: it picks a
                 // region, Ctrl+click one more (#20798).
-            } else if app.tool.is_none() && crate::model_gdt::click(app, &proj, p) {
-                // The GD&T tool's place on its plane, or a placed frame or datum opened in it.
+            } else if app.tool.is_none() && crate::model_gdt::click(app, ui.ctx().viewport_id(), &proj, p) {
+                // The GD&T tool's place on its plane, a plane dimension picked into its Feature, or a
+                // placed frame or datum opened in it.
             } else if app.tool.is_none() && app.dialog.is_none() && crate::model_notes::click(app, p, resp.double_clicked()) {
                 // A note's callout: selected, or edited in place on a double-click.
             } else if app.tool.is_none() && app.dialog.is_none() && crate::model_weld_symbols::click(app, p, resp.double_clicked()) {
@@ -16053,9 +16228,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::ref_images::show(app, ui, &painter, &proj);
     crate::browser_canvas::paint_marks(app, &painter, &proj);
     crate::point_clouds::show(app, &painter, &proj);
-    crate::dialogs_assembly::origins(app, &painter, &proj);
+    crate::dialogs_assembly::origins(app, &painter, &proj, &marker_frames);
     if !crate::joint_handles::visible(app) {
-        crate::dialogs_assembly::joint_glyphs(app, &painter, &proj);
+        crate::dialogs_assembly::joint_glyphs(app, &painter, &proj, &marker_frames);
     }
     crate::joint_handles::show(app, ui, &painter, &proj);
     paint_lost_sources(app, &painter, &proj);
@@ -16813,8 +16988,18 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
         // all, and its regions are what there is to select (#7058); a body elsewhere in the
         // design does not put regions out of reach.
         let dialog_accept = app.dialog.as_ref().and_then(|d| d.active_input()).map(|i| i.accept);
-        let accept = crate::select_other::area_accept(app)
+        let mut accept = crate::select_other::area_accept(app)
             .map_or_else(|| dialog_accept.unwrap_or(BODIES | PROFILES), |a| a & dialog_accept.unwrap_or(u32::MAX));
+        // With no dialog, a box takes nothing a click can't: no body in the Sketch selection mode,
+        // and no sketch region while the filter has sketch geometry off.
+        if app.dialog.is_none() {
+            if crate::selection_mode::picks(app) == solidcraft_engine::PickMode::Sketch {
+                accept &= !BODIES;
+            }
+            if app.ui.pick_off.iter().any(|x| x == "sketch") {
+                accept &= !PROFILES;
+            }
+        }
         // Bulk body selection follows the active component. A body kept lit so a sketch on it
         // stays clear is still outside that selection. Keep other dialogs and Move's reference
         // inputs free to pick across components.
@@ -18937,6 +19122,35 @@ mod tests {
             h.app.session.selection.iter().filter_map(|s| if let Sel::Profile { index, .. } = s { Some(*index) } else { None }).collect();
         assert_eq!(taken.len(), 2, "only the letter's pieces: {:?}", h.app.session.selection);
         assert!(taken.iter().all(|&i| !crate::sketch_text::is_counter(&h.app.session, sketch, i)));
+    }
+
+    /// A box takes no body in the Sketch selection mode, and no sketch region while the filter has
+    /// sketch geometry off, as a click doesn't.
+    #[test]
+    fn a_marquee_keeps_to_the_selection_mode_and_the_sketch_filter() {
+        use solidcraft_engine::PickMode;
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [30, 0], "p1": [40, 10]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.call("ui.view", json!({"view": "top"}));
+        h.call("ui.camera", json!({"target": [15, 0, 0], "distance": 200}));
+        let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+        let screen = |x, y| proj.to_screen(Vec3::new(x, y, 0.0)).unwrap();
+        let mut boxed = |mode: PickMode, off: &[&str]| {
+            h.app.run("select.mode", json!({"mode": mode})).unwrap();
+            h.app.ui.pick_off = off.iter().map(|id| id.to_string()).collect();
+            h.app.session.selection.clear();
+            box_select(&mut h.app, &proj, BoxSel::from_drag(screen(-25.0, 30.0), screen(55.0, -30.0)), false, true);
+            let bodies = h.app.session.selection.iter().filter(|s| matches!(s, Sel::Body { .. })).count();
+            let regions = h.app.session.selection.iter().filter(|s| matches!(s, Sel::Profile { .. })).count();
+            (bodies, regions)
+        };
+        assert_eq!(boxed(PickMode::Faces, &[]), (1, 1));
+        assert_eq!(boxed(PickMode::Sketch, &[]), (0, 1), "Sketch mode");
+        assert_eq!(boxed(PickMode::Faces, &["sketch"]), (1, 0), "sketch geometry off");
+        assert_eq!(boxed(PickMode::Bodies, &[]), (1, 1));
     }
 
     #[test]
@@ -23763,6 +23977,28 @@ mod tests {
         assert!(motions.len() == 4 && !motions.contains(&crate::gpu::UNMOVED_SLOT), "each placement moves on its own: {motions:?}");
         let (_, more) = place(&mut app, 20);
         assert_eq!(more, slots + 4 * 20, "more placements take four palette slots each, none per face");
+    }
+
+    /// Placements of one part, some with their edges in the shared layer and some without, are drawn
+    /// in a group of each kind, whichever comes first, over one set of triangles (#35177).
+    #[test]
+    fn placements_that_bring_shared_edges_are_drawn_apart_from_those_that_do_not() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.app.viewport.gpu =
+            Some(GpuTarget { format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm, depth: None, samples: 1, tess: false, oit: true, edges: true });
+        let mesh = h.app.session.world_state().unwrap().bodies[0].mesh();
+        let (col, look) = (crate::gpu::PaletteIndex(0), crate::gpu::InstanceLook::Faded);
+        for held_first in [true, false] {
+            let mut instances = Instances::new(&h.app, &[], true, true, true);
+            for held in [held_first, !held_first, held_first] {
+                let edges_of = held.then_some(&mesh);
+                instances.add_placement(&mesh, &solidcraft_engine::doc::IDENTITY, false, true, col, (col, col), look, edges_of, None, 0).unwrap();
+            }
+            let drawn: Vec<_> = instances.meshes.iter().map(|(_, m)| (m.edges.is_some(), m.count())).collect();
+            assert_eq!(drawn, [(held_first, 2), (!held_first, 1)], "edges and placements of each group");
+            assert!(std::sync::Arc::ptr_eq(&instances.meshes[0].1.tris, &instances.meshes[1].1.tris), "one set of triangles for both");
+        }
     }
 
     /// A part with a face in a colour of its own, placed many times, is drawn as instances too:
