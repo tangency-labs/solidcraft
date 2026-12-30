@@ -18,8 +18,8 @@ fn part(s: &mut Session) -> (f64, u64) {
 /// middle at `r + 16 / 27 h`, which goes round `14 / 1.75` = 8 times (Pappus). A wall of 1.2 uses up the whole
 /// thread, so the cavity is a cylinder of radius `r - 1.2` and height `14 - 2.4`.
 ///
-/// The design opens as saved, solid, and the note says Part came out differently. After Undo the shell has made
-/// that cavity and the hole is still in the top.
+/// The design opens as saved, solid, then rebuilt, the note naming the shell: the shell has made that
+/// cavity and the hole is still in the top. Undo shows it as saved.
 #[test]
 fn a_shell_of_a_threaded_rod_0_69_0_refused_is_shown_solid_as_saved_and_hollow_with_undo() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/threaded-rod-shell-0.69.0.sc");
@@ -32,10 +32,11 @@ fn a_shell_of_a_threaded_rod_0_69_0_refused_is_shown_solid_as_saved_and_hollow_w
     let (saved, shells) = part(&mut s);
     assert!(rel(saved, solid) < 1e-6 && shells == 1, "shown as saved: {saved} against {solid}, {shells} shells");
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("Part came out differently") && said.contains("1 shells saved, 2 rebuilt"), "{said}");
+    assert!(said.contains("1 shells saved, 2 rebuilt"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Part");
     let (kept, shells) = part(&mut s);
     assert!(rel(kept, saved) < 1e-9 && shells == 1, "kept as saved: {kept}, {shells} shells");
-    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     let bore = r - 1.2;
     let hollow = solid - PI * bore * bore * (14.0 - 2.4);
