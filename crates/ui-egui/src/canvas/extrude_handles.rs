@@ -365,7 +365,7 @@ fn find_wall(st: &ModelState, picks: &[Sel]) -> Option<Wall> {
     Some(Wall { plane: ss.plane, guide: solidcraft_engine::sketch::thin_wall_guide(&curves)? })
 }
 
-/// The most a pull may make a wall inside: just short of where it fills what it goes round, as a
+/// The most a pull may make a wall that fills an area at `closes`: just short of it, as a
 /// taper's pull stops (`taper_limits`), on a hundredth of a millimetre where there is room for one.
 fn most_inside(closes: f64) -> f64 {
     let most = 0.99 * closes;
@@ -464,18 +464,18 @@ fn wall_pulls(f: &Frame<'_>, d: &Dialog) -> Vec<Pull> {
     let meets = stand(0.0).and_then(|(at, _)| f.proj.to_screen(at)).is_some_and(|at| (at - f.stand.bs).length() < NEAR);
     let first = if meets { 1.0 } else { 0.0 };
     let t = Tokens::get();
-    let (inside, ink) = (Some(most_inside(guide.closes)), [t.manipulator, t.accent]);
-    let pull = |field, place, way: f64, share, max, ink| {
+    let ([inside, outside], ink) = (guide.closes, [t.manipulator, t.accent]);
+    let pull = |field, place, way: f64, share, closes: f64, ink| {
         let (foot, left) = stand(place)?;
-        Some(Pull { field, foot, n: left * way, share, signed: false, max, ink })
+        Some(Pull { field, foot, n: left * way, share, signed: false, max: Some(most_inside(closes)), ink })
     };
     match wall_side {
         // Half the wall lies each way.
-        0 => vec![pull(Field::Wall, first, 1.0, 0.5, inside, ink)],
+        0 => vec![pull(Field::Wall, first, 1.0, 0.5, inside.min(outside), ink)],
         1 => vec![pull(Field::Wall, first, 1.0, 1.0, inside, ink)],
-        2 => vec![pull(Field::Wall, first, -1.0, 1.0, None, ink)],
+        2 => vec![pull(Field::Wall, first, -1.0, 1.0, outside, ink)],
         // One each side of the middle, so neither lies on the other nor on the distance arrow.
-        _ => vec![pull(Field::Wall, 1.0, 1.0, 1.0, inside, ink), pull(Field::Wall2, -1.0, -1.0, 1.0, None, super::second_inks())],
+        _ => vec![pull(Field::Wall, 1.0, 1.0, 1.0, inside, ink), pull(Field::Wall2, -1.0, -1.0, 1.0, outside, super::second_inks())],
     }
     .into_iter()
     .flatten()
@@ -537,7 +537,14 @@ fn arrow(f: &Frame<'_>, ui: &mut egui::Ui, d: &mut Dialog, pull: &Pull, handles:
         // The arrow shows a share of the value; and a pull to zero from below reads 0, not -0.
         let pulled = crate::length_input::eval(doc, &now, ValueKind::Length).ok()?;
         if share != 1.0 || pulled == 0.0 {
-            now = super::format_len_drag(doc, pulled / share + 0.0, super::snap_step(f.half_height, grid_ctx), decimals);
+            let value = pulled / share + 0.0;
+            // What the arrow left unrounded stays so: where the pull stops, a rounded value can be past it.
+            let stopped = max.is_some_and(|most| pulled >= most * (1.0 - 1e-9));
+            now = if stopped || crate::tool_modifiers::manipulator_free() {
+                super::format_len(doc, value)
+            } else {
+                super::format_len_drag(doc, value, super::snap_step(f.half_height, grid_ctx), decimals)
+            };
         }
         writes.write(doc, &mut d.kind, field, now);
     }

@@ -315,6 +315,15 @@ fn the_wall_arrow_sets_the_thickness() {
     assert_eq!(walls(&h)[0], "9.9 mm");
     press_ok(&mut h);
     assert!((volume(&h) - (400.0 - 0.04) * 10.0).abs() < 1e-6, "{}", volume(&h));
+    // Center: 9.9 mm each way is 19.8 mm of wall, whatever Length decimals rounds to: 20 mm is full.
+    let [mut h, _] = thin_squares(0, "center");
+    h.app.preferences.length_decimals = 0;
+    let way = inward(&mut h, "wall", false);
+    pull(&mut h, "wall", way.map(|v| v * 15.0));
+    assert_eq!(walls(&h)[0], "19.8 mm");
+    press_ok(&mut h);
+    let volume_now = (39.8 * 39.8 - 0.2 * 0.2) * 10.0;
+    assert!((volume(&h) - volume_now).abs() < 1e-6, "{}", volume(&h));
 }
 
 /// #41270: with Two Sides each way has its arrow, and each sets its own thickness.

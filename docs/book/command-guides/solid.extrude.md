@@ -34,15 +34,18 @@ Most sizes can be pulled in the view as well as typed:
 
 - The arrows at the ends set the distances; the ring beside an arrow sets that side's taper.
   With **Two Sides** each side has its ring, and with **Symmetric** one ring tilts both ends.
+  **Two Sides** has no ring when the second side goes through all or to an object: a taper
+  cannot be built with it.
 - With **Start** set to an offset, or to an object, the arrow in the second colour runs from
   the sketch or the object to where the shape begins. It passes through zero to the other side.
 - With **Thin Extrude** an arrow across the wall sets its thickness, one each way when the
   wall lies on both sides. An arrow that points inside stops before the inside is full.
 
 The box in the view then shows the value you pulled last. A field that holds a design
-parameter's name changes the parameter; one that holds a formula has no handle. Press Esc
-while you pull the start, a wall, or a taper of **Two Sides** or **Symmetric** to put its
-value back.
+parameter's name changes the parameter; one that holds a formula has no handle. The taper of
+**One Side** is different: its ring is always there, and pulling it puts a number in place of a
+parameter's name or a formula. Press Esc while you pull the start, a wall, or a taper of
+**Two Sides** or **Symmetric** to put its value back.
 
 #### Try it: a 20 mm block
 

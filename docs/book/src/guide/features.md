@@ -285,8 +285,10 @@ extrude with Symmetric Offset, are not tapered yet and say so.
 In the dialog the start offset, a thin wall's thickness and the tapers have handles in the view
 beside the distance arrows, for a new extrude and in Edit Feature: an arrow from the sketch or the
 From Object to the start, an arrow across the wall (two for Two Sides), and a taper ring at the end
-of each side. A field that names a parameter pulls the parameter, set with the extrude in one Undo
-step; a formula has no handle.
+of each side. With Two Sides there is no ring when the second side is Through All or To Object, which
+takes no taper. A field that names a parameter pulls the parameter, set with the extrude in one Undo
+step; a formula has no handle. The ring of One Side is the exception: pulling it replaces a formula
+or a parameter's name with a number.
 
 **Thin Extrude** (`thin: true` on `solid.extrude`, the Thin Extrude box in its dialog) builds a
 wall of constant thickness along sketch curves instead of filling profiles: open chains (a single

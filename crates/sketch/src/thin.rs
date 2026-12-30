@@ -35,7 +35,7 @@ use std::f64::consts::{PI, TAU};
 use cad_values::{Loop2, Region2, Seg2, Vec2};
 
 use crate::model::{CurveKind, Result, Sketch, SketchError};
-use crate::profiles::{find_profiles, merge_regions};
+use crate::profiles::{find_profiles, find_profiles_checked, merge_regions};
 use crate::shape::{Shape, intersections};
 
 /// Most curve segments one wall is built along.
@@ -48,6 +48,9 @@ const MITRE_LIMIT: f64 = 4.0;
 const MAX_CORNER_CUT: f64 = 64.0;
 /// Free-form offsets are approximated by cubics within this distance (mm).
 const FIT_TOL: f64 = 1e-4;
+/// A piece of an enclosed area's outline within this of a curve runs along it (mm): the fit of a
+/// free-form curve twice over.
+const ON_CURVE: f64 = 2.0 * FIT_TOL;
 /// Most cubic pieces the offset of one free-form segment is approximated with.
 const MAX_FIT_PIECES: usize = 256;
 /// Parts of a wall's outline closer than this (mm), and separate walls closer than this, are
@@ -196,13 +199,15 @@ pub struct ThinWallGuide {
     /// The longest piece the wall runs along, in the way the wall walks it: its inside is to the
     /// left.
     pub longest: Seg2,
-    /// The thickness inside at which the wall fills the smallest closed chain; infinite when no
-    /// chain is closed.
-    pub closes: f64,
+    /// The thickness inside, and the one outside, at which the wall fills the narrowest area the
+    /// curves enclose among those it grows into that way, however many chains go round it;
+    /// infinite when there is none.
+    pub closes: [f64; 2],
 }
 
 /// The guide of a wall along `curves`, listed as [`thin_wall_regions`] takes them. `None` where
-/// that refuses the curves themselves, whatever the thickness.
+/// that refuses the curves themselves, whatever the thickness, and where they are too many to find
+/// every area they enclose.
 pub fn thin_wall_guide(curves: &[Vec<Seg2>]) -> Option<ThinWallGuide> {
     let segs: Vec<(usize, Seg2)> =
         curves.iter().enumerate().flat_map(|(k, curve)| curve.iter().map(move |s| (k, *s))).take(MAX_THIN_SEGMENTS + 1).collect();
@@ -212,8 +217,27 @@ pub fn thin_wall_guide(curves: &[Vec<Seg2>]) -> Option<ThinWallGuide> {
     let segs: Vec<(usize, Seg2)> = segs.into_iter().filter(|(_, s)| s.length() > 1e-9).collect();
     let chains = chains(&segs).ok()?;
     let longest = cad_geom::wall_stand::longest(chains.iter().flat_map(|c| c.segs.iter().copied()))?;
-    let closes = chains.iter().filter(|c| c.closed).map(|c| cad_geom::wall_stand::room_inside(&c.segs)).fold(f64::INFINITY, f64::min);
-    Some(ThinWallGuide { longest, closes })
+    // The curves laid out as a sketch, whose profiles are the areas they enclose: also those that
+    // chains cut at a branch, or that cross each other, close only together.
+    let walls: Vec<Seg2> = chains.iter().flat_map(|c| c.segs.iter().copied()).collect();
+    let laid: Vec<Seg2> = walls.iter().map(|s| laid_out(s).ok()).collect::<Option<Vec<_>>>()?.concat();
+    let search = find_profiles_checked(&outline_sketch(&laid).ok()?.0);
+    if search.incomplete {
+        return None;
+    }
+    let faces: Vec<Loop2> = search.profiles.into_iter().map(|p| p.region.outer).collect();
+    let stubs: Vec<Seg2> = chains.iter().filter(|c| !c.closed && !c.alone).flat_map(|c| c.segs.iter().copied()).collect();
+    Some(ThinWallGuide { longest, closes: cad_geom::wall_stand::rooms(&faces, &walls, &stubs, ON_CURVE) })
+}
+
+/// `s` as pieces [`outline_sketch`] takes: a free-form one as cubics within [`FIT_TOL`], and an arc
+/// that ends where it starts in halves.
+fn laid_out(s: &Seg2) -> Result<Vec<Seg2>> {
+    if matches!(s, Seg2::Arc { .. }) && s.start().dist(s.end()) <= MERGE_TOL {
+        let (a, b) = s.split_half();
+        return Ok(vec![a, b]);
+    }
+    offset_seg(s, 0.0)
 }
 
 /// The wall as the union alone builds it, no chain from its own sides: what the order of

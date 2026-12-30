@@ -1116,15 +1116,40 @@ fn a_walls_guide_is_its_longest_piece_with_the_inside_to_the_left() {
         let (at, left) = cad_geom::wall_stand::beside_middle(&guide.longest, 0.0).unwrap();
         close(at.x, 20.0);
         close((Vec2::new(20.0, 10.0) - at).normalized().unwrap().dist(left), 0.0);
-        assert!((guide.closes - 10.0).abs() < 1e-2, "{}", guide.closes);
+        assert!((guide.closes[0] - 10.0).abs() < 1e-2, "{:?}", guide.closes);
+        assert_eq!(guide.closes[1], f64::INFINITY, "nothing is enclosed outside");
     }
+}
+
+/// #41270: an area that no single closed chain goes round still ends the wall's growth.
+#[test]
+fn a_walls_guide_finds_the_areas_a_network_encloses() {
+    let rooms = |curves: &[Vec<Seg2>]| crate::thin_wall_guide(curves).unwrap().closes;
+    let near = |got: [f64; 2], want: [f64; 2]| {
+        for (g, w) in got.into_iter().zip(want) {
+            assert!(g == w || (g - w).abs() < 1e-2, "{got:?} against {want:?}");
+        }
+    };
+    // A line out from a corner cuts the rectangle's chain there: its inside is as wide as before.
+    let mut tail = rectangle();
+    tail.push(line([0.0, 0.0], [-10.0, -10.0]));
+    near(rooms(&tail), [10.0, f64::INFINITY]);
+    // A line up the middle, at x = 28: rooms of 28 x 20 and 12 x 20. Both outlines' insides grow
+    // into them, and the line's outside, its right, grows into the narrower one.
+    let mut split = rectangle();
+    split.push(line([28.0, 0.0], [28.0, 20.0]));
+    near(rooms(&split), [6.0, 6.0]);
+    // Four lines that cross in a 10 x 6 rectangle and meet nowhere at an end, each run so that the
+    // rectangle is to its left.
+    let hash = [line([-5.0, 0.0], [15.0, 0.0]), line([10.0, -5.0], [10.0, 11.0]), line([15.0, 6.0], [-5.0, 6.0]), line([0.0, 11.0], [0.0, -5.0])];
+    near(rooms(&hash), [3.0, f64::INFINITY]);
 }
 
 #[test]
 fn an_open_walls_guide_never_closes_and_bad_curves_have_none() {
     let guide = crate::thin_wall_guide(&[line([0.0, 0.0], [30.0, 0.0]), line([30.0, 0.0], [30.0, 5.0])]).unwrap();
     close(guide.longest.length(), 30.0);
-    assert_eq!(guide.closes, f64::INFINITY);
+    assert_eq!(guide.closes, [f64::INFINITY; 2]);
     assert_eq!(crate::thin_wall_guide(&[]), None);
     assert_eq!(crate::thin_wall_guide(&[line([0.0, 0.0], [f64::NAN, 0.0])]), None);
 }
