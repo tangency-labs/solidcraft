@@ -1169,8 +1169,14 @@ fn topological_vertex(k: &Kernel, b: &mut Brep, v: VertexId, same_parameter: boo
         let param1 = if at_start1 { ivl1.min() } else { ivl1.max() };
         let param2 = if at_start2 { ivl2.min() } else { ivl2.max() };
 
-        // Only vertices connected to the same params are Topological
-        if same_parameter && !tol::are_same(param1, param2) {
+        // Only vertices connected to the same params are Topological. Not upstream (#4375): a
+        // whole ellipse also runs on where its own parameterization ends and begins again, a
+        // turn apart: a plane cuts a cylinder in one closed ellipse, which begins on its long
+        // axis, wherever the cylinder's seam cuts it.
+        if same_parameter
+            && !tol::are_same(param1, param2)
+            && whole_turn_join(k, b, edge1, edge2, v)?.is_none()
+        {
             return Ok(false);
         }
 
@@ -1231,6 +1237,78 @@ fn topological_vertex(k: &Kernel, b: &mut Brep, v: VertexId, same_parameter: boo
 
     // Passed all our tests.
     Ok(true)
+}
+
+/// Not upstream (#4375): how many times the edges' tolerance the smaller radius of an ellipse is
+/// at least, for two arcs of it to be joined over its whole turn ([`whole_turn_join`]). The trim
+/// of a closed edge is one smooth curve fitted within that tolerance: on an ellipse of some tens
+/// of tolerances, as a cut round a cone's tip leaves, such a fit turns by more than the one degree
+/// that the body check allows at a knot, so there the edge stays in two.
+const WHOLE_TURN_LEAST_RADIUS: f64 = 1e3;
+
+/// Not upstream (#4375): the domain in degrees of the one closed arc that `first` and `second`
+/// make, where the two edges are one whole ellipse, parted at `v`, where the ellipse's
+/// parameterization ends and begins again, and at one other vertex. The arc runs once round from
+/// that vertex, the way both edges run, within the `[-360, 360]` an ellipse's domain may lie in.
+/// `None` for any other two edges, and for an ellipse that is tiny against their tolerance
+/// ([`WHOLE_TURN_LEAST_RADIUS`]).
+///
+/// Two arcs that leave a gap stay two: a round that ends on such an arc follows its curve past the
+/// end, and the arc over both would have less of it to follow than each has alone.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id; those of the ellipse's angle conversion.
+pub(crate) fn whole_turn_join(
+    k: &Kernel,
+    b: &Brep,
+    first: EdgeId,
+    second: EdgeId,
+    v: VertexId,
+) -> Result<Option<Extent1d>> {
+    let first_starts = edge_start_vertex(b, first)? == Some(v);
+    let second_starts = edge_start_vertex(b, second)? == Some(v);
+    if first_starts == second_starts {
+        return Ok(None);
+    }
+    let (before, after) = if first_starts {
+        (second, first)
+    } else {
+        (first, second)
+    };
+    let (before, after) = (b.edge(before)?, b.edge(after)?);
+    let (Some(CurveKind::Ellipse(e0)), Some(CurveKind::Ellipse(e1))) = (
+        before.curve.as_ref().map(Curve::kind),
+        after.curve.as_ref().map(Curve::kind),
+    ) else {
+        return Ok(None);
+    };
+    // the same ellipse, whatever stretch of it each edge's copy holds
+    if e0.position() != e1.position()
+        || e0.x_radius() != e1.x_radius()
+        || e0.y_radius() != e1.y_radius()
+        || e0.inside_out()
+        || e1.inside_out()
+    {
+        return Ok(None);
+    }
+    // a circle begins where its maker says, so its arcs are left to the ways above
+    if e0.is_circle_class() {
+        return Ok(None);
+    }
+    let tolerance = crate::math::max2(before.tolerance, after.tolerance);
+    if crate::math::min2(e0.x_radius(), e0.y_radius()) < WHOLE_TURN_LEAST_RADIUS * tolerance {
+        return Ok(None);
+    }
+    let from = e0.convert_t_from_nurbs_to_step(k, before.interval.min())?;
+    let end = e0.convert_t_from_nurbs_to_step(k, before.interval.max())?;
+    let begin = e1.convert_t_from_nurbs_to_step(k, after.interval.min())?;
+    let to = e1.convert_t_from_nurbs_to_step(k, after.interval.max())?;
+    let sweep = (end - from) + (to - begin);
+    Ok(
+        (tol::are_same(end - begin, 360.0) && tol::are_same(sweep, 360.0))
+            .then(|| Extent1d::from_min_max(to - 360.0, to)),
+    )
 }
 
 /// `IsWireVertex`: every edge at the vertex is a wire edge (true without edges).

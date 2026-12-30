@@ -17341,8 +17341,8 @@ fn a_smaller_round_at_an_obtuse_leaning_corner_runs_on_along_the_mitre() {
 /// their common section; each End cuts off the rim's vertex on the chamfer's edge, leaving the
 /// chamfer face an end rib and the round's two rails ending on the chamfer's edge and on the
 /// rim's piece on the chamfer face. So the faces go from 8 to 10, the edges lose the two rim
-/// pieces and gain 4 rail pieces, the section and 2 end ribs (23 to 28), and the vertices lose
-/// the rim's 3 and gain the section's 2 and the ribs' 4 (16 to 19). At P the side face and the
+/// pieces and gain 4 rail pieces, the section and 2 end ribs (22 to 27), and the vertices lose
+/// the rim's 3 and gain the section's 2 and the ribs' 4 (15 to 18). At P the side face and the
 /// hole's wall meet at 45 degrees (normals (0, -1, 0) and (-1, 1, 0) / sqrt 2), square to the
 /// plane z = 50 the rim's piece is symmetric about: the round's section there is the ball's
 /// circle in that plane, its centre r / sin(22.5 deg) from P along the wedge's bisector, so the
@@ -17383,7 +17383,7 @@ fn a_round_on_a_hole_s_rim_ending_on_a_chamfer_face_at_both_ends_builds() {
     )
     .unwrap();
     let b = boolean(block, hole, BooleanOp::Subtract).unwrap().unwrap();
-    assert_eq!(b.counts().unwrap(), [8, 23, 16]);
+    assert_eq!(b.counts().unwrap(), [8, 22, 15]);
     // the rim on y = 0: x = 22 + 12 sqrt 2 cos t, z = 50 + 12 sin t, here at t = -+30 degrees
     let (half, rise) = (12.0 * 2.0_f64.sqrt() * 0.75_f64.sqrt(), 6.0);
     let rim = [
@@ -17426,7 +17426,7 @@ fn a_round_on_a_hole_s_rim_ending_on_a_chamfer_face_at_both_ends_builds() {
     assert!(report.is_valid(), "{}", report.text);
     assert_eq!(b.solid_count().unwrap(), 1);
     assert_eq!(b.to_record().unwrap().0.shells.len(), 1);
-    assert_eq!(b.counts().unwrap(), [10, 28, 19]);
+    assert_eq!(b.counts().unwrap(), [10, 27, 18]);
     assert!(volume(&b) < before);
     // the corner at P taken off up to the round, the material past it kept
     assert_eq!(
