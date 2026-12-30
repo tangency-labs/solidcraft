@@ -38362,7 +38362,19 @@ fn replay_planned(
             // A rib is built again at each copy of its sketch, against the bodies there (#4593):
             // its walls run until they meet the body, which may not lie the same way there. It
             // meets every body where its sketch's frame shows it (#17655).
-            let shown = targets_as_shown(st, src, &["*".to_string()])?;
+            let all = ["*".to_string()];
+            let mut shown = targets_as_shown(st, src, &all)?;
+            // A separate rib's walls are cut by those bodies, and one moved there has lost what it came
+            // from. The copy then had no history either, so a face edit copied with the rib did not
+            // find it and was made on the rib itself (#44880).
+            if *new_body && let std::borrow::Cow::Owned(moved) = &mut shown {
+                for (there, b) in moved.bodies.iter_mut().zip(&st.bodies) {
+                    if let Some(back) = shown_back(src, &all, b) {
+                        let lineage = Traced::step(there.body.clone(), &[&b.traced()]).placed_by(&back).lineage;
+                        *there = there.clone().with_lineage(lineage);
+                    }
+                }
+            }
             // The join can consume the edge defining the seed's direction. Resolve
             // that vector once before the join, but stop each copy on today's bodies.
             let direction = if let Some(growth @ crate::RibGrowth::Reference { .. }) = growth {
