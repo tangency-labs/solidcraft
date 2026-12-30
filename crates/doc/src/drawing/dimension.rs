@@ -5415,23 +5415,45 @@ fn runs_on(body: &solidcraft_kernel::Body, edges: &[usize], circle: &EdgeCircle,
     }
 }
 
-/// How far `at` (in the body's own frame) is from edge `edge` of `body`, on the edge's exact curve
-/// between its ends: the kernel's closest point, a search of the whole edge, so the right turn of a
-/// spring's edge is found, and it measures a round face's seam too. A body that search can't take
-/// (one another kernel holds) is asked for the plain distance. `None` for an edge neither measures.
-/// A stopped query is an error, never an edge that isn't there.
+/// The edges of `body` within `reach` of `at` (in the body's own frame), each with its distance on
+/// the edge's exact curve between its ends ([`edge_off`]). Only the edges whose curve can come that
+/// near are measured: a curve sampled to `reach` keeps within about that of the chords between its
+/// points, so an edge whose chords all lie farther than four times it is out of reach.
+fn edges_within(body: &solidcraft_kernel::Body, at: Vec3, reach: f64) -> Result<Vec<(usize, f64)>> {
+    if !body.edges_may_reach(at, reach) {
+        return Ok(Vec::new());
+    }
+    let curves = solidcraft_kernel::query::Query::of(body);
+    let mut near = Vec::new();
+    for edge in 0..body.edge_count() {
+        let far = curves.edge_points(edge, reach).is_some_and(|points| {
+            !points.windows(2).any(|w| if let [(_, a), (_, b)] = w { at.dist_to_segment(*a, *b) <= 4.0 * reach } else { true })
+        });
+        if !far && let Some(off) = edge_off(body, edge, at)?.filter(|off| *off <= reach) {
+            near.push((edge, off));
+        }
+    }
+    Ok(near)
+}
+
+/// How far `at` is from edge `edge` of `body`, on the edge's exact curve between its ends. The
+/// kernel's plain distance looks beside the nearest of a few points of the edge, so on an edge that
+/// winds many times it can answer for another turn, and it leaves a round face's seam out. Its
+/// closest point searches the whole edge, seam or not, and is asked unless the plain distance has
+/// `at` on the edge already. `None` for an edge neither measures. A stopped query is an error,
+/// never an edge that isn't there.
 fn edge_off(body: &solidcraft_kernel::Body, edge: usize, at: Vec3) -> Result<Option<f64>> {
     use solidcraft_kernel::KernelError;
-    match solidcraft_kernel::edge_closest_point(body, edge, at) {
-        Ok(Some(foot)) => return Ok(Some(foot.dist(at))),
+    let plain = match solidcraft_kernel::edge_distance(body, edge, at) {
         Err(e @ KernelError::Stopped(_)) => return Err(e.into()),
-        Ok(None) | Err(_) => {}
-    }
-    match solidcraft_kernel::edge_distance(body, edge, at) {
-        Ok(off) => Ok(off),
-        Err(e @ KernelError::Stopped(_)) => Err(e.into()),
-        Err(_) => Ok(None),
-    }
+        Ok(Some(off)) if off <= point_tolerance(at) => return Ok(Some(off)),
+        found => found.ok().flatten(),
+    };
+    let foot = match solidcraft_kernel::edge_closest_point(body, edge, at) {
+        Err(e @ KernelError::Stopped(_)) => return Err(e.into()),
+        found => found.ok().flatten().map(|foot| foot.dist(at)),
+    };
+    Ok(plain.into_iter().chain(foot).reduce(f64::min))
 }
 
 /// Points of edge `edge` of `body` on its exact curve, [`ROUND_STEPS`] even steps of its parameter
@@ -5499,25 +5521,19 @@ impl<'a> Picker<'a> {
             EdgePick::Point(p) => {
                 // Measured on each edge's exact curve. A point read off a drawn edge lies on a chord
                 // of it, off the curve by up to the chord tolerance the body is drawn to, so an edge
-                // that near is taken when none passes through the point itself: the nearest one, as
-                // a thin wall's other edge can be within that reach too.
+                // that near is looked for when none passes through the point itself. A thin wall's
+                // other edge can be that near too: an edge more than twice as far as the nearest
+                // isn't meant.
                 let on_it = point_tolerance(*p);
                 let mut near: Vec<(usize, usize, f64)> = Vec::new();
                 for i in (0..self.state.bodies.len()).filter(|i| keep(*i)) {
                     let Some(back) = self.placed(i).and_then(|frame| mat_inverse(&frame)) else { continue };
                     let Some(b) = self.state.bodies.get(i) else { continue };
-                    let (at, reach) = (apply_point(&back, *p), b.display_tol().max(on_it));
-                    if !b.body.edges_may_reach(at, reach) {
-                        continue;
-                    }
-                    for e in 0..b.body.edge_count() {
-                        if let Some(off) = edge_off(&b.body, e, at)?.filter(|off| *off <= reach) {
-                            near.push((i, e, off));
-                        }
-                    }
+                    let found = edges_within(&b.body, apply_point(&back, *p), b.display_tol().max(on_it))?;
+                    near.extend(found.into_iter().map(|(e, off)| (i, e, off)));
                 }
                 let nearest = near.iter().map(|(_, _, off)| *off).fold(f64::INFINITY, f64::min);
-                let within = if nearest <= on_it { on_it } else { nearest + on_it };
+                let within = if nearest <= on_it { on_it } else { 2.0 * nearest };
                 near.into_iter().filter(|(_, _, off)| *off <= within).map(|(i, e, _)| (i, e)).collect()
             }
         })
