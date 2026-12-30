@@ -1763,7 +1763,7 @@ Each entry says:
 - **Before:** what is beside the edge decided it, and nobody could say otherwise.
 - **Now:** Fillet and Chamfer have **Ends**: Automatic (that same rule), Stop at Edge's End or Run On, for all ends and for single ones (`ends` and `end_styles` of `solid.fillet` and `solid.chamfer`). The window shows the row only where an end has a choice. At a step to a wider part, stopping ends on the step's face and Run On goes on into the wider part. A Run On that can't be built is refused with its place and the reason.
 - **Rebuilds:** once an end is asked for by name, the rule each end with a choice was built by is saved with the feature and used again. An end without a choice saves nothing and goes by the feature's own word; a setting the user picked for it stays saved, is not used, and is said with the place. An end that can't be read stops there, says so, and keeps its saved rule. An end that is gone is said too. An automatic end whose shape neither choice gives, beside a named one, is built with the nearer one (Stop where that isn't known), said once with the place, and saved so.
-- **Saved designs:** nobody's design changes. One saved without the choice reads as Automatic, and the next save writes that word (`as_before`). New features start at Automatic too, for now (`BlendEnd::NEW`). Stop at Edge's End is to become the default later, in a change of its own, and won't reach a saved design.
+- **Saved designs:** nobody's design changes. One saved without the choice reads as Automatic, and the next save writes that word (`as_before`). What a new feature starts with, and what the window shows, is decision 216.
 - **Decided:** this port, 2026-12-27.
 - **Tests:** engine `a_blend_stops_at_its_edges_end_or_runs_on_as_asked`, `a_saved_end_without_its_choice_says_so_and_gets_it_back`, `the_automatic_end_beside_a_round_runs_on_and_stop_does_not`, `an_end_that_cant_be_as_asked_says_why`, `a_blend_runs_on_into_a_part_that_gets_wider`, `an_automatic_end_that_no_choice_gives_is_said_once`; kernel `an_end_that_cannot_be_read_keeps_its_saved_rule`; UI `a_fillets_ends_row_shows_where_an_end_has_a_choice`.
 
@@ -1839,14 +1839,18 @@ Each entry says:
 - **Decided:** this port, 2026-12-28 (picks carry the user's intent).
 - **Tests:** engine `a_pick_saved_on_a_round_of_one_face_is_the_whole_round_however_many_faces_it_has`.
 
-### 216. Where an opening widens behind a thin front, Stop or Run on decides (scx PF11166, D193)
-
-Decided 2026-12-28; not built yet. Where an opening widens behind a thin front, each end of a fillet or
-chamfer follows its own setting, at every size. Stop ends it on the front plane, and a warning names the
-piece of ceiling that stays. Run on follows the opening to the real wall behind, and a warning names the
-edge, the end and the distance. New fillets and chamfers start with Stop. Those saved before keep the rule
-they were made with (`as_before`), whether or not the design has the word. This changes decision 206 at
-these ends only, where Run on was refused.
+### 216. Where an opening widens behind a thin front, Stop or Run On decides (scx PF11166, D193)
+- **The case:** a wall ends the picked edge, and the opening is wider behind it. In a wall 3 mm thick an opening is 30 wide in the first millimetre and 35 behind it, and the front edge of its ceiling is chamfered.
+- **Before:** the size decided. At 2.5 the chamfer stopped at the front's side without a word (93.75 mm³); at 3.1, which is more than the wall's thickness, it went on over the whole opening (155 mm³).
+- **Now:** a new fillet or chamfer stops there at every size (93.75 and 144 mm³). Run On follows the opening to the wall behind at every size (99.375 and 155 mm³). Both say so, with the place and the 5 mm: stopped, the ceiling behind the front keeps its sharp edge there.
+- **Only a wall counts.** Where the part goes on smoothly past the edge (within 10 degrees, such as beside a rounded upright edge whose arc wasn't picked), a new blend ends as before the choice and as on solidcore: it runs on and fades out in the round. A box 10 x 15 x 20 with an upright edge rounded at 5 is such a part. Where no opening widens, a wall's end gives the shape it gave.
+- **What is saved:** a new feature saves the word `stop_at_wall`, for that rule. It is settled anew at each build, so nothing more is saved. Without the word a feature reads as `as_before` and builds as it did, SolidCraft's own designs included.
+- **The window** offers two choices, Stop at Edge's End and Run On, and shows the one that is built. Automatic stands there only while nothing was chosen and the ends differ, or one has a shape neither choice gives. The row is there where an end has a choice at the size typed. A choice made in the window is saved as `square` or `run_on`.
+- **An edge added to a saved feature** ends by that feature's word, so in a design from before the choice as its other edges do. One feature has one rule for all ends that weren't set singly. Else two like edges of one fillet could end differently without a sign of why.
+- **Scripts and the CLI:** `ends` and `end_styles` take `stop_at_wall`, `as_before`, `square` and `run_on`. A script that names none makes new features, so its blends stop at such a wall.
+- **Where stopping and the old shape can't be had together** (one end at a wall, another that follows a bent face as no choice does): if the old rule stopped at the wall too, all of it is built as before, without the message at the wall. Else the smooth end is built with the nearer choice and says so.
+- **Decided:** Brett, 2026-12-28 (openings that widen). The smooth ends stay with solidcore: the port coordinator, 2026-12-30.
+- **Tests:** engine `a_blend_over_an_opening_that_widens_stops_or_runs_on`, `a_blend_saved_before_the_choice_keeps_its_rule_over_an_opening_that_widens`, `a_new_blend_ends_as_before_where_no_opening_widens`; kernel `a_refused_end_says_why_in_plain_words`; UI `a_blend_ends_row_says_what_is_built_there`, `a_new_chamfers_ends_row_says_stop_over_an_opening_that_widens`.
 
 ### 217. A surface that leaves a round edge smoothly leaves it on one side all the way round
 - **SolidCraft on solidcore:** a Surface Loft does so since 0.75.0 (#37918). A Blend Surface leaves each point of the edge towards the other boundary's middle, so where that middle lies beside the edge's own the surface goes back over the face on part of the edge and folds: 37.14 to 38.91 from the axis for an edge of radius 40 (0.76.0).
@@ -2126,3 +2130,11 @@ these ends only, where Run on was refused.
 - **Needs:** scx 0.5.0.
 - **Decided:** SolidCraft's maintainers, 2026-12-30 ([issue 42580](https://github.com/tangency-labs/solidcraft/issues/42580#issuecomment-8214638990)). Measuring from the pull direction may come later as a change of its own.
 - **Tests:** doc `a_draft_saved_before_the_mark_keeps_the_angle_its_kernel_built`, `a_large_design_has_its_drafts_marked_by_who_saved_it`, `a_rib_drafted_from_a_pull_across_its_sides_is_told_of`; engine `a_draft_on_a_leaning_side_adds_its_angle_but_in_a_design_of_our_earlier_builds`, `a_draft_of_a_leaning_side_refused_by_0_70_0_builds_when_opened`, `a_draft_angle_of_zero_is_refused_naming_the_angles_a_draft_takes` (main's test again); window `an_earlier_drafts_angle_says_it_is_measured_from_the_pull`.
+
+### 263. A saved Run On end that the blend can't follow stops there, and says so (scx PF11166, D193)
+- **The case:** an end is set to Run On, a wall ends its edge and the opening widens behind it, but this blend can't follow it there: its radius varies, or the edge goes on past a seam at that end. Or what is behind the wall can't be read.
+- **Before:** Run On was straight on along the edge, and refused there. scx refuses it still when asked for such an end by name.
+- **Now:** the feature is built with that end stopped, and says at the end that it is set to Run On and why it stops. The setting stays saved, so the end runs on again once the blend can follow. A Run On for the whole feature is refused at such an end, with the advice to choose Stop there.
+- **Why:** one end that can't be followed shouldn't take the whole fillet away. The shape is a valid one, and it is told.
+- **Decided:** this port, 2026-12-30.
+- **Tests:** kernel `an_end_that_cannot_be_read_keeps_its_saved_rule`, `an_end_that_cannot_be_followed_stops_and_keeps_run_on`.

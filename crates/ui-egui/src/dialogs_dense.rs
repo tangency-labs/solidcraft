@@ -671,18 +671,33 @@ pub(super) const CURVED_END: &str = "curved_end";
 /// (behaviour decision 206), and the ends with a choice of their own.
 pub(super) const BLEND_ENDS: &str = "ends";
 pub(super) const BLEND_END_STYLES: &str = "end_styles";
-/// Their choices with their labels. The first is the rule from before the choice.
-const BLEND_END_CHOICES: [(&str, solidcraft_engine::doc::BlendEnd); 3] = [
-    ("ui.blend_end_automatic", solidcraft_engine::doc::BlendEnd::AsBefore),
-    ("ui.blend_end_stop", solidcraft_engine::doc::BlendEnd::Square),
-    ("ui.blend_end_run_on", solidcraft_engine::doc::BlendEnd::RunOn),
-];
+/// The two choices with their labels (decision 216).
+const BLEND_END_CHOICES: [(&str, solidcraft_engine::doc::BlendEnd); 2] =
+    [("ui.blend_end_stop", solidcraft_engine::doc::BlendEnd::Square), ("ui.blend_end_run_on", solidcraft_engine::doc::BlendEnd::RunOn)];
+/// What a row says where neither choice is what is built: no choice was made, and its ends differ or one
+/// has a shape of its own. It is offered nowhere else.
+const BLEND_END_NEITHER: &str = "ui.blend_end_automatic";
 /// How near an end the place of its own choice is, in millimetres: both come from the same point.
 const SAME_END: f64 = 1e-3;
 
-/// How a fillet or chamfer ends where the part goes on past a picked edge's end (decision 206): one row
-/// for all such ends and, where there are several, one for each. Shown only where the settled preview
-/// found an end that has the choice, or where a choice is made already.
+/// The choice that says how `ends` are built by `rule`; `None` where they differ or neither says it.
+fn blend_end_shown(rule: solidcraft_engine::doc::BlendEnd, ends: &[solidcraft_engine::kernel::OfferedEnd]) -> Option<usize> {
+    use solidcraft_engine::doc::BlendEnd;
+    let choice = |style| BLEND_END_CHOICES.iter().position(|(_, e)| e.kernel() == style);
+    // Without an end to read it from: what a new feature does at the ends that matter.
+    let unread = match rule {
+        BlendEnd::AsBefore => None,
+        BlendEnd::Square | BlendEnd::StopAtWall => choice(BlendEnd::Square.kernel()),
+        BlendEnd::RunOn => choice(BlendEnd::RunOn.kernel()),
+    };
+    let mut each = ends.iter().map(|e| e.built_by(rule.kernel()).and_then(choice));
+    let Some(first) = each.next() else { return unread };
+    first.filter(|_| each.all(|other| other == first))
+}
+
+/// How a fillet or chamfer ends where the part goes on past a picked edge's end (decisions 206 and 216):
+/// one row for all such ends and, where there are several, one for each. Shown only where the settled
+/// preview, at the size typed, found an end that has the choice, or where a choice is made already.
 fn blend_end_rows(app: &SolveApp, host: &mut impl ToolBody, d: &mut Dialog) {
     use solidcraft_engine::doc::BlendEnd;
     let picks = selection::items(&d.inputs, 0).to_vec();
@@ -693,33 +708,40 @@ fn blend_end_rows(app: &SolveApp, host: &mut impl ToolBody, d: &mut Dialog) {
     let offered = if d.blend_ends.0 == picks { d.blend_ends.1.clone() } else { Vec::new() };
     let all = d.extra.get(BLEND_ENDS).and_then(Value::as_str).and_then(BlendEnd::from_word).unwrap_or(BlendEnd::NEW);
     let mut own: Vec<Value> = d.extra.get(BLEND_END_STYLES).and_then(Value::as_array).cloned().unwrap_or_default();
-    if offered.is_empty() && own.is_empty() && all == BlendEnd::AsBefore {
+    if offered.is_empty() && own.is_empty() && matches!(all, BlendEnd::AsBefore | BlendEnd::StopAtWall) {
         return;
     }
-    let position = |end: BlendEnd| BLEND_END_CHOICES.iter().position(|(_, e)| *e == end).unwrap_or(0);
-    let was = position(all);
+    // A row's labels, with the one for neither choice only while that is what is built.
+    let labels = |shown: Option<usize>| -> Vec<&'static str> {
+        BLEND_END_CHOICES.iter().map(|(label, _)| *label).chain(shown.is_none().then_some(BLEND_END_NEITHER)).collect()
+    };
+    // The ends without a setting of their own go by the row for all.
+    let at = |v: &Value| v.get("vertex").and_then(solidcraft_engine::params::vec3);
+    let own_of = |own: &[Value], p: Vec3| own.iter().position(|v| at(v).is_some_and(|q| q.dist(p) <= SAME_END));
+    let common: Vec<_> = offered.iter().filter(|e| own_of(&own, e.at).is_none()).copied().collect();
+    let shown = blend_end_shown(all, &common);
+    let was = shown.unwrap_or(BLEND_END_CHOICES.len());
     let mut chosen = was;
-    let labels = BLEND_END_CHOICES.map(|(label, _)| label);
-    render(host, [Field::choice("blend_ends", "ui.blend_ends", &mut chosen, &labels).with_help(tr!("ui.blend_ends_tip"))]);
+    render(host, [Field::choice("blend_ends", "ui.blend_ends", &mut chosen, &labels(shown)).with_help(tr!("ui.blend_ends_tip"))]);
     if let Some((_, end)) = BLEND_END_CHOICES.get(chosen).filter(|_| chosen != was) {
         d.extra.insert(BLEND_ENDS.into(), json!(end.word()));
     }
-    let at = |v: &Value| v.get("vertex").and_then(solidcraft_engine::params::vec3);
     let place = |p: Vec3| {
         let [x, y, z] = [p.x, p.y, p.z].map(|x| crate::prefs::show_mm_bare(app, if x.abs() < 5e-7 { 0.0 } else { x }));
         format!("({x}, {y}, {z})")
     };
     let mut changed = false;
     let mut unmatched: Vec<usize> = (0..own.len()).collect();
-    let own_labels = ["ui.blend_end_same", labels[0], labels[1], labels[2]];
     for (i, end) in offered.iter().enumerate() {
-        let mine = own.iter().position(|v| at(v).is_some_and(|p| p.dist(end.at) <= SAME_END));
+        let mine = own_of(&own, end.at);
         unmatched.retain(|j| Some(*j) != mine);
         if offered.len() < 2 && mine.is_none() {
             continue;
         }
         let word = mine.and_then(|j| own.get(j)?.get("end")?.as_str()).and_then(BlendEnd::from_word);
-        let was = word.map_or(0, |w| position(w) + 1);
+        let shown = word.map(|w| blend_end_shown(w, std::slice::from_ref(end)));
+        let was = shown.map_or(0, |s| s.unwrap_or(BLEND_END_CHOICES.len()) + 1);
+        let own_labels: Vec<&str> = std::iter::once("ui.blend_end_same").chain(labels(shown.unwrap_or(Some(0)))).collect();
         let mut chosen = was;
         let label = tr!("ui.blend_end_at", place = &place(end.at)).to_string();
         render(host, [Field::choice(&format!("blend_end_{i}"), &label, &mut chosen, &own_labels).with_help(tr!("ui.blend_end_at_tip"))]);
@@ -5444,6 +5466,72 @@ mod tests {
         h.app.edit_feature(saved);
         h.frames(4);
         assert_eq!(sent(&h), (Some(json!("square")), Some(one)));
+    }
+
+    /// Decision 216: the row says Stop or Run On, whichever is built, and Automatic only where neither says it:
+    /// where nothing was chosen and the ends differ, or one has a shape of its own.
+    #[test]
+    fn a_blend_ends_row_says_what_is_built_there() {
+        use solidcraft_engine::doc::BlendEnd;
+        use solidcraft_engine::kernel::{EndStyle, OfferedEnd};
+        let end = |at_wall, before| OfferedEnd { at: Vec3::ZERO, along: Vec3::new(0.0, 1.0, 0.0), at_wall, before };
+        // an opening that widens behind the wall, at a size that doesn't fit on its front
+        let widens = end(true, Some(EndStyle::RunOn));
+        // beside a rounded upright edge, beside a straight side turned in, and beside a bent face
+        let (round, straight, bent) = (end(false, Some(EndStyle::RunOn)), end(false, Some(EndStyle::Square)), end(false, None));
+        let (stop, on, neither) = (Some(0), Some(1), None);
+        for (ends, new, before) in [
+            (vec![widens], stop, on),
+            (vec![round], on, on),
+            (vec![widens, straight], stop, neither),
+            (vec![widens, round], neither, on),
+            (vec![bent], neither, neither),
+            (vec![], stop, neither),
+        ] {
+            assert_eq!(blend_end_shown(BlendEnd::StopAtWall, &ends), new, "{ends:?}");
+            assert_eq!(blend_end_shown(BlendEnd::AsBefore, &ends), before, "{ends:?}");
+            assert_eq!(blend_end_shown(BlendEnd::Square, &ends), stop, "{ends:?}");
+            assert_eq!(blend_end_shown(BlendEnd::RunOn, &ends), on, "{ends:?}");
+        }
+    }
+
+    /// Decision 216: where an opening widens behind the wall that ends the edge, a new chamfer's row says Stop
+    /// without anyone choosing it, a size typed asks again, and a plain opening has no row.
+    #[test]
+    fn a_new_chamfers_ends_row_says_stop_over_an_opening_that_widens() {
+        for widens in [true, false] {
+            let mut h = Harness::new();
+            h.call("ui.resize", json!({"width":1400,"height":1000}));
+            let far = if widens { 20 } else { 15 };
+            let outline = [[-1, -15], [4, -15], [4, far], [1, far], [1, 15], [-1, 15], [-1, -15]];
+            h.app.run("solid.box", json!({"corner": [0, -80, -15], "length": 3, "width": 160, "height": 60, "body_name": "B"})).unwrap();
+            h.app.run("sketch.create", json!({"plane": "XY", "name": "S"})).unwrap();
+            let outline: Vec<_> = if widens { outline.to_vec() } else { vec![[-1, -15], [4, -15], [4, 15], [-1, 15], [-1, -15]] };
+            h.app.run("sketch.line", json!({"points": outline})).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+            h.app.run("solid.extrude", json!({"sketch": "S", "distance": 30, "operation": "cut"})).unwrap();
+            h.app.session.selection = vec![edge_sel(&h.app.session, Vec3::new(0.0, 0.0, 30.0)).unwrap()];
+            h.step(&json!({"start":"solid.chamfer"})).unwrap();
+            for size in ["2.5", "3.1"] {
+                if let Some(Dialog { kind: Kind::Fillet { radius, .. }, .. }) = h.app.dialog.as_mut() {
+                    *radius = size.into();
+                }
+                h.frames(8);
+                let ends = h.app.preview.blend_ends.clone().unwrap_or_default();
+                assert_eq!(ends.len(), usize::from(widens), "{size}: {:?}", h.app.preview.error);
+                if let [end] = &ends[..] {
+                    assert!(end.at_wall && end.at.dist(Vec3::new(0.0, 15.0, 30.0)) < 1e-6, "{end:?}");
+                    // the rule before stopped where it fits on the front alone
+                    let before = if size == "2.5" { solidcraft_engine::kernel::EndStyle::Square } else { solidcraft_engine::kernel::EndStyle::RunOn };
+                    assert_eq!(end.before, Some(before), "{size}");
+                }
+                assert_eq!(h.step(&json!({"click":{"handle":"dialog:ui.blend_ends"}})).is_ok(), widens, "{size}");
+                if widens {
+                    h.step(&json!({"key":"Escape"})).unwrap();
+                    assert_eq!(blend_end_shown(solidcraft_engine::doc::BlendEnd::NEW, &ends), Some(0));
+                }
+            }
+        }
     }
 
     /// Setback shows the command's default as an editable length that follows the radius until

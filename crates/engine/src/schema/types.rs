@@ -1142,9 +1142,9 @@ keyword_param!(
     /// How `solid.fillet` and `solid.chamfer` end at the ends of their edges (`ends`, `end_styles`).
     BlendEndParam,
     "ends",
-    &["as_before", "square", "run_on"],
-    "as_before, square or run_on",
-    "How the round or bevel ends at the end of a picked edge past which the part goes on: as_before (the default for now) stops there or runs on by what is beside the edge, as in designs saved before the option; square stops at the end of the edge; run_on goes straight on along the edge until the stock it is in ends, and is refused with the reason where it can't. An end the part does not go on past is the same with each. Matching ignores case."
+    &["stop_at_wall", "as_before", "square", "run_on"],
+    "stop_at_wall, as_before, square or run_on",
+    "How the round or bevel ends at the end of a picked edge past which the part goes on: stop_at_wall (the default for a new feature) stops where a wall ends the edge, also where an opening widens behind it, and is as as_before where the part goes on smoothly; as_before stops there or runs on by what is beside the edge, as in designs saved before the option; square stops at the end of the edge; run_on goes on past it, straight along the edge until the stock it is in ends or over an opening that widens to the wall behind it, and is refused with the reason where it can't. An end the part does not go on past is the same with each. Matching ignores case."
 );
 keyword_param!(
     /// `solid.fillet`'s `turn`.

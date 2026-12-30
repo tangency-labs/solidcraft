@@ -9,8 +9,9 @@
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use scx_blend::{BlendAsk, BlendEnd, BlendOptions, Blended, EndAt, EndChoice, InsertError, OldRule};
+use scx_blend::{BlendAsk, BlendEnd, BlendOptions, Blended, EndAt, EndChoice, EndsNow, InsertError, NoChoice, OldRule};
 use scx_brep::{Brep, EdgeId, VertexId};
+use scx_num::error::ErrorKind;
 use scx_num::vector3d::Point3;
 use solidcraft_geom::Vec3Geom as _;
 use solidcraft_kernel_api::modelling::{BuiltEnds, EndRule, EndRules, EndStyle, OfferedEnd};
@@ -79,10 +80,11 @@ pub(crate) fn within<R>(held: Option<Arc<Held>>, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// scx's style.
+/// scx's style. [`EndStyle::StopAtWall`] is ours: [`asked`] settles it end by end ([`stops_at_wall`]), and
+/// an end it leaves alone keeps the rule from before the choice.
 fn asked_style(style: EndStyle) -> scx_blend::EndStyle {
     match style {
-        EndStyle::AsBefore => scx_blend::EndStyle::AsBefore,
+        EndStyle::AsBefore | EndStyle::StopAtWall => scx_blend::EndStyle::AsBefore,
         EndStyle::Square => scx_blend::EndStyle::Square,
         EndStyle::RunOn => scx_blend::EndStyle::RunOn,
     }
@@ -98,6 +100,20 @@ fn style_of(style: scx_blend::EndStyle) -> EndStyle {
 
 fn v3(p: Point3) -> Vec3 {
     Vec3::new(p.x, p.y, p.z)
+}
+
+/// Whether a style changes something at `end`: at an end without a choice every rule gives the same, but where the
+/// opening widens behind the wall and scx can't follow it with this blend ([`NoChoice::NotFollowed`]), or what is
+/// behind it could not be read. The rule from before the choice may have gone on there, and Stop does not.
+fn chooses(choice: &EndChoice) -> bool {
+    !matches!(choice, EndChoice::None(NoChoice::EndsOnFace | NoChoice::SheetEdge | NoChoice::EndsOnWall))
+}
+
+/// Whether [`EndStyle::StopAtWall`] stops the blend at `end` (behaviour decision 216): a wall ends the edge, and a
+/// blend could go on past it all the same. Where the part goes on smoothly, where nothing goes on, and where what is
+/// there can't be read, the end is as before the choice.
+fn stops_at_wall(end: &BlendEnd) -> bool {
+    matches!(end.default, EndsNow::OnFace { .. }) && matches!(end.choice, EndChoice::Offered | EndChoice::None(NoChoice::NotFollowed))
 }
 
 /// Something the feature says of an end that was not built by the rule kept for it.
@@ -129,8 +145,11 @@ struct Planned {
     /// Whether it is an earlier feature's end, blended again with this one's
     /// ([`earlier_ends`]): not this feature's to save.
     earlier: bool,
-    /// Whether the part goes on past it, so that a style changes something there.
+    /// Whether a style changes something there ([`chooses`]).
     chooses: bool,
+    /// Whether [`EndStyle::StopAtWall`] settled its style, which it does again at each build: there is
+    /// nothing to save.
+    by_wall: bool,
 }
 
 /// A blend's options with its ends' rules, and what to say and save once it is built.
@@ -189,8 +208,8 @@ fn matched(rules: &[EndRule], ends: &[(Vec3, Vec3)], reach: f64) -> Vec<Option<u
 fn style_at(end: &BlendEnd, rule: Option<(EndStyle, bool)>, all: EndStyle) -> (EndStyle, Option<Note>) {
     match (rule, &end.choice) {
         // The feature is built without it, and says so. (scx refuses a request that names it.)
-        (Some((EndStyle::RunOn, _)), EndChoice::None(scx_blend::NoChoice::NotFollowed)) => (EndStyle::Square, Some(Note::NotFollowed)),
-        (Some((EndStyle::RunOn, _)), EndChoice::None(scx_blend::NoChoice::BehindUnread)) => (EndStyle::Square, Some(Note::Unread)),
+        (Some((EndStyle::RunOn, _)), EndChoice::None(NoChoice::NotFollowed)) => (EndStyle::Square, Some(Note::NotFollowed)),
+        (Some((EndStyle::RunOn, _)), EndChoice::None(NoChoice::BehindUnread)) => (EndStyle::Square, Some(Note::Unread)),
         (Some((EndStyle::RunOn, _)), EndChoice::None(_)) => (EndStyle::Square, Some(Note::NoChoice)),
         // Saved, so it could be read once; one just picked is scx's to refuse, by name.
         (Some((EndStyle::RunOn, true)), EndChoice::Unread(_)) => (EndStyle::Square, Some(Note::Unread)),
@@ -210,7 +229,19 @@ pub(super) fn asked<'a>(brep: &Brep, asks: &[BlendAsk], opts: &'a BlendOptions) 
     }
     let all = rules.map_or(EndStyle::AsBefore, |r| r.all);
     let rules: &[EndRule] = rules.map_or(&[], |r| r.at.as_slice());
-    let ends = crate::scx::with_cx(|cx| scx_blend::blend_ends(brep, asks, &opts, cx))?;
+    let mut opts = opts;
+    let as_before = |x: &EndAt| x.style == scx_blend::EndStyle::AsBefore;
+    // A new blend asks nothing by name of its own: without an end to stop it is built as before the choice.
+    let unasked = all == EndStyle::StopAtWall && rules.is_empty() && opts.end_at.iter().all(as_before);
+    let ends = match crate::scx::with_cx(|cx| scx_blend::blend_ends(brep, asks, &opts, cx)) {
+        // Ends that can't be read stand in the way of no blend that asks nothing of them: the blend itself
+        // says what is wrong with it.
+        Err(e) if unasked && !matches!(e.kind(), ErrorKind::Exhausted | ErrorKind::Cancelled) => {
+            opts.to_mut().end_at.clear();
+            return Ok(Asked { opts, plan: None });
+        }
+        ends => ends?,
+    };
     let earlier = |e: &BlendEnd| opts.end_at.iter().find(|x| x.edge == e.edge && x.vertex == e.vertex);
     let own: Vec<usize> = ends.iter().enumerate().filter(|(_, e)| earlier(e).is_none()).map(|(i, _)| i).collect();
     let places: Vec<(Vec3, Vec3)> =
@@ -224,6 +255,12 @@ pub(super) fn asked<'a>(brep: &Brep, asks: &[BlendAsk], opts: &'a BlendOptions) 
             Some(x) => (style_of(x.style), None),
             None => style_at(end, rule.and_then(|r| rules.get(r)).map(|r| (r.style, r.along.is_some())), all),
         };
+        let by_wall = style == EndStyle::StopAtWall;
+        let style = match style {
+            EndStyle::StopAtWall if stops_at_wall(end) => EndStyle::Square,
+            EndStyle::StopAtWall => EndStyle::AsBefore,
+            style => style,
+        };
         planned.push(Planned {
             edge: end.edge,
             vertex: end.vertex,
@@ -233,8 +270,20 @@ pub(super) fn asked<'a>(brep: &Brep, asks: &[BlendAsk], opts: &'a BlendOptions) 
             rule,
             note,
             earlier: earlier(end).is_some(),
-            chooses: !matches!(end.choice, EndChoice::None(_)),
+            chooses: chooses(&end.choice),
+            by_wall,
         });
+    }
+    // An end left as before whose shape no style gives, beside one stopped where the rule before stopped as well:
+    // all of it is as before, which stops the one and keeps the shape of the other.
+    let unlike = planned.iter().zip(&ends).any(|(p, e)| p.chooses && p.style == EndStyle::AsBefore && !matches!(e.old_rule, OldRule::Is(_)));
+    let stops_anyway = |p: &Planned, e: &BlendEnd| p.by_wall && e.old_rule == OldRule::Is(scx_blend::EndStyle::Square);
+    if unlike && planned.iter().zip(&ends).all(|(p, e)| !p.chooses || p.style == EndStyle::AsBefore || stops_anyway(p, e)) {
+        planned.iter_mut().for_each(|p| p.style = EndStyle::AsBefore);
+    }
+    if unasked && planned.iter().all(|p| !p.chooses || p.style == EndStyle::AsBefore) {
+        opts.to_mut().end_at.clear();
+        return Ok(Asked { opts, plan: None });
     }
     // The rule from before the choice and a style by name don't mix unless a style gives what that
     // rule did (scx's `blend_end_at_rule_before`): the nearest is built, and said.
@@ -254,7 +303,7 @@ pub(super) fn asked<'a>(brep: &Brep, asks: &[BlendAsk], opts: &'a BlendOptions) 
     }
     let end_at = planned
         .iter()
-        .filter(|p| p.chooses && p.style != all)
+        .filter(|p| p.chooses && asked_style(p.style) != asked_style(all))
         .map(|p| EndAt { edge: p.edge, vertex: p.vertex, style: asked_style(p.style) })
         .collect();
     // A saved rule whose end the user has since picked for another: nothing is gone.
@@ -278,7 +327,7 @@ pub(super) fn asked<'a>(brep: &Brep, asks: &[BlendAsk], opts: &'a BlendOptions) 
 fn built_words(style: EndStyle) -> &'static str {
     match style {
         EndStyle::RunOn => "runs on past it",
-        EndStyle::AsBefore | EndStyle::Square => "stops there",
+        EndStyle::AsBefore | EndStyle::Square | EndStyle::StopAtWall => "stops there",
     }
 }
 
@@ -286,7 +335,7 @@ fn built_words(style: EndStyle) -> &'static str {
 fn style_words(style: EndStyle) -> &'static str {
     match style {
         EndStyle::AsBefore => "Automatic",
-        EndStyle::Square => "Stop at Edge's End",
+        EndStyle::Square | EndStyle::StopAtWall => "Stop at Edge's End",
         EndStyle::RunOn => "Run On",
     }
 }
@@ -361,8 +410,11 @@ impl Asked<'_> {
                 // Nothing was chosen between there: when the part goes on past it again (a feature
                 // turned off and on), the end goes by the feature's own choice.
                 continue;
-            } else if let (Some(Note::Unread), Some(rule)) = (note, rule) {
-                // The next build may read it again.
+            } else if planned.is_some_and(|e| e.by_wall) && !matches!(note, Some(Note::Nearest { .. })) {
+                // The feature's own rule settles it again at each build, by what is there then.
+                continue;
+            } else if let (Some(Note::Unread | Note::NotFollowed), Some(rule)) = (note, rule) {
+                // The next build may read it again, or follow it.
                 now.style = rule.style;
             }
             out.ends.retain(|e| !same_end(e, &now));
@@ -410,7 +462,12 @@ pub(super) fn earlier_ends(
         return Ok(Vec::new());
     }
     let opts = super::scoped_options(opts);
-    let ends = crate::scx::with_cx(|cx| scx_blend::blend_ends(brep, asks, &opts, cx))?;
+    let unasked = built.is_empty() && held().is_none_or(|h| h.rules.all == EndStyle::StopAtWall && h.rules.at.is_empty());
+    let ends = match crate::scx::with_cx(|cx| scx_blend::blend_ends(brep, asks, &opts, cx)) {
+        // [`asked`] meets the same, and builds as before the choice.
+        Err(e) if unasked && !matches!(e.kind(), ErrorKind::Exhausted | ErrorKind::Cancelled) => return Ok(Vec::new()),
+        ends => ends?,
+    };
     let ends: Vec<&BlendEnd> = ends.iter().filter(|e| earlier.contains(&e.edge)).collect();
     let places: Vec<(Vec3, Vec3)> = ends.iter().map(|e| (v3(e.point), Vec3::new(e.direction.x, e.direction.y, e.direction.z))).collect();
     let of = matched(built, &places, reach(brep));
@@ -458,7 +515,15 @@ pub fn offered_ends(body: &Body, edges: &[Vec3], size: f64, chamfer: bool) -> Re
     Ok(ends
         .into_iter()
         .filter(|e| matches!(e.choice, EndChoice::Offered))
-        .map(|e| OfferedEnd { at: v3(e.point), along: Vec3::new(e.direction.x, e.direction.y, e.direction.z) })
+        .map(|e| OfferedEnd {
+            at: v3(e.point),
+            along: Vec3::new(e.direction.x, e.direction.y, e.direction.z),
+            at_wall: matches!(e.default, EndsNow::OnFace { .. }),
+            before: match e.old_rule {
+                OldRule::Is(style) => Some(style_of(style)),
+                _ => None,
+            },
+        })
         .collect())
 }
 
@@ -466,6 +531,50 @@ pub fn offered_ends(body: &Body, edges: &[Vec3], size: f64, chamfer: bool) -> Re
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// A wall 3 thick with an opening 30 wide in its front millimetre and 35 behind it, and the edge at the
+    /// front of the opening's ceiling. A round whose radius goes from 1 to 2 can't follow the opening, so an end set
+    /// to Run On is passed to scx as stopped, not left to the rule from before the choice, is said, and stays
+    /// set. A new blend stops there with nothing said or saved (behaviour decisions 216 and 263).
+    #[test]
+    fn an_end_that_cannot_be_followed_stops_and_keeps_run_on() {
+        let block = |lo: [f64; 3], hi: [f64; 3]| crate::box_solid(Vec3::new(lo[0], lo[1], lo[2]), Vec3::new(hi[0], hi[1], hi[2])).unwrap();
+        let cut = |a: &Body, b: &Body| crate::boolean(a, b, crate::BoolOp::Cut).unwrap().unwrap();
+        let wall = block([0.0, -40.0, 0.0], [3.0, 40.0, 60.0]);
+        let wall = cut(&wall, &block([-1.0, -15.0, 15.0], [4.0, 15.0, 45.0]));
+        let wall = cut(&wall, &block([1.0, 10.0, 15.0], [4.0, 20.0, 45.0]));
+        let edge = super::super::imp::resolve(&wall, &[Vec3::new(0.0, 0.0, 45.0)]).unwrap().ids;
+        let brep = wall.scx().unwrap();
+        let mut asks = [super::super::imp::asks(super::super::Kind::Round(crate::FilletTurn::Mitre), &edge, &[2.0])].concat();
+        let plain = BlendOptions::default();
+        let ends = crate::scx::with_cx(|cx| scx_blend::blend_ends(brep, &asks, &plain, cx)).unwrap();
+        let end = ends.iter().find(|e| e.point.y > 0.0).unwrap().clone();
+        assert!(matches!(end.choice, EndChoice::Offered) && stops_at_wall(&end), "{end:?}");
+        let other = ends.iter().find(|e| e.point.y < 0.0).unwrap();
+        assert!(!chooses(&other.choice) && !stops_at_wall(other), "{other:?}");
+        let radii = [1.0, 2.0].map(scx_num::units::Length::from_mm);
+        let law =
+            scx_blend::EdgeLaw::new(scx_surface::blend::Measure::Radius, scx_surface::blend::LawRound::RollingBall, &radii, end.vertex).unwrap();
+        for ask in &mut asks {
+            ask.size = scx_blend::Size::law(law.clone());
+        }
+        let far = Vec3::new(0.0, 15.0, 45.0);
+        let own = EndRule { at: far, along: Some(Vec3::new(0.0, 1.0, 0.0)), style: EndStyle::RunOn, picked: true };
+        for (rules, says) in [
+            (EndRules { all: EndStyle::AsBefore, at: vec![own] }, Some(Note::NotFollowed)),
+            (EndRules { all: EndStyle::StopAtWall, at: Vec::new() }, None),
+        ] {
+            let scope = end_rules_scope(rules.clone());
+            let asked = asked(brep, &asks, &plain).unwrap();
+            let built = asked.opts.end_at.iter().find(|x| x.vertex == end.vertex).map_or(asked.opts.ends, |x| x.style);
+            assert_eq!(built, scx_blend::EndStyle::Square, "{rules:?}");
+            let planned = asked.plan.as_ref().unwrap().ends.iter().find(|e| e.vertex == end.vertex).unwrap();
+            assert_eq!(planned.note, says, "{rules:?}");
+            asked.built("fillet", None);
+            let kept: Vec<_> = scope.built().ends.iter().filter(|e| e.at.dist(far) < 1e-6).map(|e| (e.style, e.picked)).collect();
+            assert_eq!(kept, if says.is_some() { vec![(EndStyle::RunOn, true)] } else { Vec::new() }, "{rules:?}");
+        }
+    }
 
     /// An end that can't be read stops there, says so, and keeps the rule saved for it: the next build may read
     /// it again. One without a choice keeps only what the user picked (scx PF9234, behaviour decision 206).
@@ -501,7 +610,8 @@ mod tests {
                 rule: Some(0),
                 note,
                 earlier: false,
-                chooses: !matches!(end.choice, EndChoice::None(_)),
+                chooses: chooses(&end.choice),
+                by_wall: false,
             };
             let plan = Plan { held: held(), ends: vec![planned], stood_for: Vec::new() };
             Asked { opts: Cow::Owned(BlendOptions::default()), plan: Some(plan) }.built("chamfer", None);

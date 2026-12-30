@@ -170,8 +170,12 @@ pub enum EndStyle {
     AsBefore,
     /// It stops at the end of the picked edge.
     Square,
-    /// It goes straight on along the edge until the stock it is in ends.
+    /// It goes on past the end: straight along the edge until the stock it is in ends, or, where a
+    /// wall ends the edge and the opening widens behind it, over the opening to the wall there.
     RunOn,
+    /// It stops where a wall ends the edge, and ends as [`Self::AsBefore`] where the part goes on
+    /// smoothly past it: a new blend's rule.
+    StopAtWall,
 }
 
 /// The rule for one end of a blend.
@@ -195,7 +199,8 @@ pub struct EndRules {
 }
 
 impl EndRules {
-    /// Whether any end asks a style by name. Where none does, the blend is built as before the choice.
+    /// Whether any end asks anything but the rule from before the choice. Where none does, the blend
+    /// is built as before the choice.
     #[must_use]
     pub fn asks_a_style(&self) -> bool {
         self.all != EndStyle::AsBefore || self.at.iter().any(|r| r.style != EndStyle::AsBefore)
@@ -218,6 +223,24 @@ pub struct OfferedEnd {
     pub at: Vec3,
     /// The unit direction it leaves its end in.
     pub along: Vec3,
+    /// Whether a wall ends the edge there, rather than the part going on smoothly past it.
+    pub at_wall: bool,
+    /// The style that gives what [`EndStyle::AsBefore`] builds there; `None` where neither does, or
+    /// it isn't known.
+    pub before: Option<EndStyle>,
+}
+
+impl OfferedEnd {
+    /// Which of [`EndStyle::Square`] and [`EndStyle::RunOn`] an end set to `style` is built by here;
+    /// `None` where it has a shape neither gives.
+    #[must_use]
+    pub fn built_by(&self, style: EndStyle) -> Option<EndStyle> {
+        match style {
+            EndStyle::Square | EndStyle::RunOn => Some(style),
+            EndStyle::StopAtWall if self.at_wall => Some(EndStyle::Square),
+            EndStyle::AsBefore | EndStyle::StopAtWall => self.before,
+        }
+    }
 }
 
 /// The second side of an unequal chamfer: a distance along the other face, or the angle the

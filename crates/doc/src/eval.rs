@@ -45751,7 +45751,11 @@ fn eval_feature_kind(
             // at the next build (decision 206).
             if end_rules.asks_a_style() {
                 let what = if matches!(f.kind, FeatureKind::Chamfer { .. }) { "chamfer" } else { "fillet" };
-                st.blend_ends.insert(f.id, crate::blend_ends::settled(f, what, &built_ends, suppressed_count + unnamed_lost > 0));
+                let ends = crate::blend_ends::settled(f, what, &built_ends, suppressed_count + unnamed_lost > 0);
+                // A new feature whose ends all go by its own rule has none to save.
+                if !(ends.is_empty() && end_rules.at.is_empty()) {
+                    st.blend_ends.insert(f.id, ends);
+                }
             }
             if reduced {
                 st.fitted.insert(f.id, fitted);
