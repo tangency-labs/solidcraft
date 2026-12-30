@@ -517,6 +517,17 @@ exactly one of `percentage` or `triangle_count`, an optional `replace_source`, a
 `name` for the history feature. Without `replace_source` the reply's `created_bodies` names the reduced copy; with it the reduced
 mesh keeps the source's name.
 
+A file with several separate parts comes in as one mesh body. **Surface → Mesh → Split Mesh** makes
+each part of the selected mesh a body of its own, so that parts can be hidden, moved, converted or
+deleted one by one. Triangles that share an edge stay together, parts that only touch at a corner
+come apart, and the wall of a closed hollow stays with the part around it. The first part keeps the
+body's name and the others are numbered after it, all in the same component and place. A colour
+from the file goes to every part; one you gave the body stays with the first part. It is one step
+in the timeline: undo or delete it to have the whole mesh back. A mesh that is one connected piece
+is refused, and so is one with more than 1,000 pieces. Scripts call `mesh.split` with `body` and an
+optional `name` and `body_names` (for the new bodies); the reply's `bodies` lists every part, the
+one that kept the name first.
+
 The **Mesh** section also contains **Convert Mesh**, **Insert Mesh**, and **Save As Mesh**.
 To restore the previous Surface toolbar, enable **Use legacy Surface toolbar** in Layout preferences.
 Mesh panel customizations are kept but hidden while the legacy toolbar is enabled.

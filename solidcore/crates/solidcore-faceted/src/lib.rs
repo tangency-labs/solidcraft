@@ -2,7 +2,7 @@
 //!
 //! Faceted geometry: the source facets and profile sweeps of interchange files, mended,
 //! repaired and triangulated (`faceted_exchange`), open plane cuts of an indexed mesh
-//! (`mesh_cut`), and the reduction of an indexed mesh that
+//! (`mesh_cut`), its separate pieces (`mesh_pieces`), and the reduction of an indexed mesh that
 //! keeps it manifold (`mesh_reduce`, which `faceted_exchange` uses). A layer of the kernel: it
 //! builds on `solidcore-kernel`, and nothing below it names it.
 //!
@@ -13,6 +13,7 @@
 pub mod faceted_exchange;
 pub mod feature_simplify;
 pub mod mesh_cut;
+pub mod mesh_pieces;
 pub mod mesh_reduce;
 
 pub(crate) use solidcore_kernel::{

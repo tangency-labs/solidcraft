@@ -327,6 +327,118 @@ fn reduction_uses_source_component_and_its_placements() {
     std::fs::remove_file(path).unwrap();
 }
 
+/// A mesh file of cubes, each `(low corner, size, looks inward)`, inserted as one mesh body.
+/// Returns the session, the component it came into and the body's name.
+fn inserted_cubes(tag: &str, cubes: &[([f64; 3], f64, bool)]) -> (Session, u64, String) {
+    const FACETS: [[usize; 3]; 12] =
+        [[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7], [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]];
+    let mut stl = String::from("solid cubes\n");
+    for &(low, size, inward) in cubes {
+        let corner = |k: usize| {
+            let along = [usize::from(matches!(k % 4, 1 | 2)), usize::from(matches!(k % 4, 2 | 3)), k / 4];
+            std::array::from_fn::<f64, 3, _>(|axis| low[axis] + size * along[axis] as f64)
+        };
+        for [a, b, c] in FACETS {
+            let [b, c] = if inward { [c, b] } else { [b, c] };
+            stl += "facet normal 0 0 0\nouter loop\n";
+            for [x, y, z] in [a, b, c].map(corner) {
+                stl += &format!("vertex {x} {y} {z}\n");
+            }
+            stl += "endloop\nendfacet\n";
+        }
+    }
+    stl += "endsolid cubes\n";
+    let path = std::env::temp_dir().join(format!("solidcraft-split-{tag}-{}.stl", std::process::id()));
+    std::fs::write(&path, stl).unwrap();
+    let mut s = Session::default();
+    let inserted = run(&mut s, "file.insert_mesh", json!({"path": path, "name": "Cubes"}));
+    std::fs::remove_file(path).unwrap();
+    let body = s.model.state().bodies[0].name.clone();
+    (s, inserted["component"].as_u64().unwrap(), body)
+}
+
+/// Each body's name, triangles and volume.
+fn cubes_of(s: &Session) -> Vec<(String, usize, f64)> {
+    let state = s.model.state();
+    state.bodies.iter().map(|b| (b.name.clone(), b.body.triangle_mesh().unwrap().1.len(), (b.mesh().measure().volume * 1e6).round() / 1e6)).collect()
+}
+
+/// #32088: an STL of several parts comes in as one body. Split Mesh gives each part its own, a
+/// hollow staying in the part round it and a loose part in the hollow coming apart from it. It is
+/// one step in the timeline, also after reopening and with undo.
+#[test]
+fn split_gives_each_separate_part_of_a_mesh_a_body() {
+    let (mut s, owner, body) =
+        inserted_cubes("parts", &[([0., 0., 0.], 10., false), ([1., 1., 1.], 8., true), ([20., 0., 0.], 5., false), ([3., 3., 3.], 2., false)]);
+    s.selection = vec![crate::Sel::Body { name: body.clone() }];
+    let context = (s.active_component, s.active_occurrence_path.clone());
+    let recomputed = s.model.recomputed;
+    let reply = run(&mut s, "mesh.split", json!({}));
+    assert_eq!(s.model.recomputed - recomputed, 1, "only the split is built");
+    assert_eq!((s.active_component, s.active_occurrence_path.clone()), context);
+    let (second, third) = (format!("{body} (2)"), format!("{body} (3)"));
+    assert_eq!(reply["bodies"], json!([body, second, third]));
+    assert_eq!(reply["created_bodies"], json!([second, third]));
+    let parts = vec![(body.clone(), 24, 1000. - 512.), (second.clone(), 12, 125.), (third.clone(), 12, 8.)];
+    let check = |s: &Session| {
+        assert_eq!(cubes_of(s), parts);
+        let state = s.model.state();
+        for b in &state.bodies {
+            assert!(b.body.is_closed_mesh(), "{}", b.name);
+            assert_eq!(s.doc.model_body_component(b), owner, "{}", b.name);
+        }
+    };
+    check(&s);
+    check(&Session::new(Document::from_json(&s.doc.to_json()).unwrap()));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(cubes_of(&s), [(body.clone(), 48, 1000. - 512. + 125. + 8.)]);
+    run(&mut s, "edit.redo", json!({}));
+    check(&s);
+    // Each part is a mesh body like any other, and a part has nothing left to split.
+    run(&mut s, "mesh.convert", json!({"body": second}));
+    assert!(!s.model.state().body(&second).unwrap().body.is_mesh());
+    let before = s.doc.to_json();
+    let error = s.execute("mesh.split", &json!({"body": third})).unwrap_err().to_string();
+    assert!(error.contains("is one connected piece: there is nothing to split"), "{error}");
+    let error = s.execute("mesh.split", &json!({"body": second})).unwrap_err().to_string();
+    assert!(error.contains("is a solid body, not a mesh body"), "{error}");
+    assert_eq!(s.doc.to_json(), before);
+}
+
+/// The parts stand where they stood in the whole mesh, in every placement of its component, and
+/// follow the mesh body's own placement when that changes. Names given go to the new bodies.
+#[test]
+fn split_parts_stay_where_the_mesh_had_them() {
+    let (mut s, _, body) = inserted_cubes("placed", &[([0., 0., 0.], 10., false), ([20., 0., 0.], 5., false)]);
+    run(&mut s, "occurrence.copy", json!({"component": "Cubes", "translate": [0, 40, 0]}));
+    let at = |x: f64| solidcraft_doc::rigid(Vec3::new(x, 3.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0);
+    s.doc_mut().body_offsets.insert(body.clone(), at(7.0));
+    s.refresh();
+    let placed = s.world_state().unwrap().bodies.iter().find(|b| b.name != body).unwrap().name.clone();
+    let reply = run(&mut s, "mesh.split", json!({"body": placed, "body_names": ["Small"]}));
+    assert_eq!(reply["bodies"], json!([body, "Small"]));
+    let check = |s: &Session, whole: f64, small: f64| {
+        let world = s.world_state().unwrap();
+        for (definition, x) in [(body.as_str(), whole), ("Small", 20.0 + small)] {
+            let mut low: Vec<Vec3> = world.bodies.iter().filter(|b| b.definition_name() == definition).map(|b| b.mesh().bounds().min).collect();
+            low.sort_by(|a, b| a.y.total_cmp(&b.y));
+            assert_eq!(low.len(), 2, "{definition}");
+            for (p, y) in low.iter().zip([3.0, 43.0]) {
+                assert!((p.x - x).abs() < 1e-8 && (p.y - y).abs() < 1e-8 && p.z.abs() < 1e-8, "{definition}: {p:?}");
+            }
+        }
+    };
+    check(&s, 7.0, 7.0);
+    s.doc_mut().body_offsets.insert(body.clone(), at(9.0));
+    s.refresh();
+    check(&s, 9.0, 9.0);
+    // A placement of its own wins over the one it took from the mesh.
+    s.doc_mut().body_offsets.insert("Small".into(), at(30.0));
+    s.refresh();
+    check(&s, 9.0, 30.0);
+    check(&Session::new(Document::from_json(&s.doc.to_json()).unwrap()), 9.0, 30.0);
+}
+
 /// An edit keeps the design as it was for undo, and an imported mesh's triangles are shared
 /// with that copy, not copied (a scan's are hundreds of megabytes): after an edit and its undo
 /// the document holds the same arrays. They still save as plain arrays.

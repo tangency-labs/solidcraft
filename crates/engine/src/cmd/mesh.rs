@@ -12,7 +12,10 @@ use super::{
     not_in_sketch,
 };
 use crate::schema::features::FeatureResult;
-use crate::schema::mesh::{MeshConvertParams, MeshReduceParams, MeshReduceResult, MeshSectionStackParams, MeshSectionStackResult, SkippedSection};
+use crate::schema::mesh::{
+    MeshConvertParams, MeshReduceParams, MeshReduceResult, MeshSectionStackParams, MeshSectionStackResult, MeshSplitParams, MeshSplitResult,
+    SkippedSection,
+};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{
     EngineError, Result, Sel, Session,
@@ -21,6 +24,7 @@ use crate::{
 
 const MESH_CONVERT_CONTRACT: TypedContract<MeshConvertParams> = TypedContract::new();
 const MESH_REDUCE_CONTRACT: TypedContract<MeshReduceParams> = TypedContract::new();
+const MESH_SPLIT_CONTRACT: TypedContract<MeshSplitParams> = TypedContract::new();
 const SECTION_STACK_CONTRACT: TypedContract<MeshSectionStackParams> = TypedContract::new();
 
 /// Why the section at the stack's end has no slab, in a reply's `skipped`: every stack that
@@ -38,6 +42,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&MESH_REDUCE_CONTRACT)
         .output(output_schema_for::<MeshReduceResult>)
         .params("body?: mesh body name (default: selected body); exactly one of triangle_count: positive integer or percentage: retained percent strictly between 0 and 100; replace_source?: bool (default false); name?: feature name. Creates a separate mesh in the source component, preserving the original; with replace_source it takes the source body's place and name instead (its placement and component stay) and the source stays in the timeline only. Reports actual triangle count and warns when the target cannot be reached."),
+    CommandSpec::new("mesh.split", "Split Mesh", crate::checked!("mesh.split", split))
+        .icon("split_body")
+        .enabled(not_in_sketch)
+        .contract(&MESH_SPLIT_CONTRACT)
+        .output(output_schema_for::<MeshSplitResult>)
+        .params("body?: mesh body name (default: the selected mesh body); body_names?: names for the new bodies, in order; name?: feature name. Parts a mesh body into its separate pieces, each a mesh body in the source's component and place, as one timeline feature. Triangles that share an edge stay together; pieces that only touch at a corner come apart; the wall of a closed hollow stays with the piece round it. The first piece keeps the source's name and any colour given to the body in the design, and the others are numbered after it; a colour from the file goes to every piece. Refused when the mesh is one connected piece or has more than 1000 → bodies: the pieces' names, the source's first"),
     CommandSpec::new("mesh.section_stack", "Section Stack", crate::checked!("mesh.section_stack", section_stack))
         .icon("fit_section")
         .enabled(not_in_sketch)
@@ -555,6 +565,32 @@ fn reduce(s: &mut Session, p: &Value) -> Result<Value> {
     result["original_triangles"] = original.into();
     result["target_triangles"] = target.into();
     result["achieved_triangles"] = achieved.into();
+    Ok(result)
+}
+
+fn split(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "mesh.split";
+    let given = target(s, p, cmd)?;
+    let body = s.own_body_name(&given).ok_or_else(|| bad(cmd, format!("no body `{given}`")))?;
+    let state = s.model.state();
+    let source = state.body(&body).ok_or_else(|| bad(cmd, format!("no body `{given}`")))?;
+    if !source.body.is_mesh() {
+        return Err(bad(cmd, format!("`{given}` is {}, not a mesh body", kind_of(source))));
+    }
+    let owner = s.doc.model_body_component(source);
+    if !s.doc.component_within(owner, s.active_component) {
+        let name = s.doc.components.iter().find(|c| c.id == owner).map(|c| c.name.as_str()).unwrap_or(s.doc.name.as_str());
+        return Err(bad(cmd, format!("activate component '{name}' first")));
+    }
+    // Splitting edits the component definition, independent of its occurrence placement.
+    let active_component = std::mem::replace(&mut s.active_component, owner);
+    let active_occurrence_path = s.active_occurrence_path.take();
+    let result = add_feature(s, p, FeatureKind::MeshSplit { body: body.clone().into() });
+    s.active_component = active_component;
+    s.active_occurrence_path = active_occurrence_path;
+    let mut result = result?;
+    let made = result["created_bodies"].as_array().cloned().unwrap_or_default();
+    result["bodies"] = std::iter::once(Value::from(body)).chain(made).collect();
     Ok(result)
 }
 

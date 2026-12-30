@@ -478,6 +478,7 @@ material.properties.directional   materials and their properties
 material.properties.validate      materials and their properties
 mesh.reduce                       reduces a mesh without changing the source; tested in crates/engine/src/tests/mesh_convert.rs::reduction_persists_a_separate_mesh_for_conversion_and_undo
 mesh.section_stack                sketches on a row of planes through a mesh body, and slabs between them; crates/engine/src/cmd/mesh_tests.rs
+mesh.split                        parts a mesh into its separate pieces, triangles as they were; crates/engine/src/tests/mesh_convert.rs, solidcore-faceted mesh_pieces.rs
 model.body_features               a listing of the model's timeline per body; crates/engine/src/schema/inspect_tests.rs
 model.control_net                 exact read query: crates/engine/tests/unit/cmd/control_net_tests.rs and solidcore-ops surface_cvs tests
 model.edges                       a listing of the model's topology

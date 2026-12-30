@@ -9025,6 +9025,21 @@ fn mesh_context_menu_opens_tools_on_the_named_mesh() {
     }
 }
 
+/// #32088: Split Mesh has nothing to set, so it splits the selected mesh at once, without a dialog.
+/// Started with nothing selected it says what to select, and it refuses a solid.
+#[test]
+fn split_mesh_splits_the_selected_mesh_without_a_dialog() {
+    let mut h = mesh_conversion_harness();
+    h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "Solid"})).unwrap();
+    for (selected, says) in [(Some("Mesh"), "`Mesh` is one connected piece"), (Some("Solid"), "not a mesh body"), (None, "select a mesh body")] {
+        h.app.session.selection = selected.map(|name| Sel::Body { name: name.into() }).into_iter().collect();
+        h.app.start("mesh.split");
+        let status = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        assert!(status.contains(says), "{selected:?}: {status}");
+        assert!(h.app.dialog.is_none());
+    }
+}
+
 /// #3001: Convert Mesh opens a dialog instead of failing with "select a mesh body". With the
 /// mesh selected first it takes it, and OK rebuilds it as faces.
 #[test]

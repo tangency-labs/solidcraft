@@ -342,5 +342,6 @@ capture_position
 import
 mesh_convert
 mesh_reduce
+mesh_split
 mesh_import
 repair
