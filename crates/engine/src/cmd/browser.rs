@@ -3877,9 +3877,7 @@ pub(in crate::cmd) fn follow_moved_bodies(s: &mut Session, names: &BTreeMap<Stri
         before.hidden_bodies.iter_mut().for_each(rename);
         before.shown_bodies = std::mem::take(&mut before.shown_bodies).into_iter().map(|b| names.get(&b).cloned().unwrap_or(b)).collect();
     }
-    if s.bodies_hidden_together.remove(old) {
-        s.bodies_hidden_together.insert(new.to_string());
-    }
+    s.bodies_hidden_together = std::mem::take(&mut s.bodies_hidden_together).into_iter().map(|b| names.get(&b).cloned().unwrap_or(b)).collect();
     let mut opacity = (*v.opacity).clone();
     opacity.rename_bodies(names, &names.values().cloned().collect());
     if opacity != *v.opacity {
