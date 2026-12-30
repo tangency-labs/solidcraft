@@ -5713,7 +5713,12 @@ impl Session {
     pub(crate) fn record_joints_placed(&mut self, solved: &solidcraft_doc::joints::Solution) {
         self.joints_placed();
         self.joint_issues_known = true;
-        let issues = JointIssues::of(solved);
+        let mut issues = JointIssues::of(solved);
+        if let Some(hint) = solidcraft_doc::joints::flip_that_fits(&self.doc, &self.model.state(), solved) {
+            for why in issues.conflicts.values_mut() {
+                why.push_str(&hint);
+            }
+        }
         if *self.joint_issues != issues {
             self.joint_issues = Arc::new(issues);
         }
