@@ -118,7 +118,7 @@ fn reversing_past_the_start_joins_again() {
 #[test]
 fn an_explicit_reverse_keeps_the_operation() {
     let mut h = box_with_top_extrude(true);
-    h.step(&json!({"widget":"Reverse Direction"})).unwrap();
+    h.step(&json!({"widget":"Reverse direction"})).unwrap();
     h.frames(2);
     assert_eq!(state(&h), (1, JOIN, false), "reversed into the box, the operation stays as it was");
     drag_to(&mut h, 2.0);
@@ -147,8 +147,8 @@ fn choosing_cut_points_the_extrude_into_the_body() {
 
     // A direction chosen first is kept.
     let mut h = box_with_top_extrude(false);
-    h.step(&json!({"widget":"Reverse Direction"})).unwrap();
-    h.step(&json!({"widget":"Reverse Direction"})).unwrap();
+    h.step(&json!({"widget":"Reverse direction"})).unwrap();
+    h.step(&json!({"widget":"Reverse direction"})).unwrap();
     h.frames(2);
     assert_eq!(state(&h).0, 0);
     choose_cut(&mut h);
@@ -188,6 +188,37 @@ fn a_new_start_object_decides_the_operation_again() {
     h.step(&json!({"key":"Enter"})).unwrap();
     assert!(h.app.dialog.is_none());
     assert!((volume(&h) - (4000.0 + 500.0)).abs() < 1e-6, "a 10 x 10 x 5 block under the box: {}", volume(&h));
+}
+
+/// (#36952 review) The operation is chosen again when the Profile Offset moves the profile over another
+/// body. A pad with a thin tail has its middle over the tail, beside the block: Join. Moved in by
+/// 0.6 mm the tail is gone and the middle is over the block, so the same 3 mm go into it: Cut. Join
+/// was latched for the drawn profile and stayed.
+#[test]
+fn a_changed_profile_offset_decides_the_operation_again() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":8,"width":10,"height":5,"corner":[0,0,-5]})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    let pad = json!([[0, 0], [10, 0], [10, 4.5], [40, 4.5], [40, 5.5], [10, 5.5], [10, 10], [0, 10]]);
+    h.app.run("sketch.line", json!({"points":pad,"closed":true})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.step(&json!({"start":"solid.extrude"})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items.len(), 1, "the pad is picked");
+    let set = |h: &mut Harness, by: &str, off: &str| {
+        let Some(Dialog { kind: Kind::Extrude { distance, direction, profile_offset, .. }, .. }) = &mut h.app.dialog else { panic!("no dialog") };
+        (*distance, *direction, *profile_offset) = (by.into(), 0, off.into());
+        h.frames(2);
+        state(h)
+    };
+    assert_eq!(set(&mut h, "-3", ""), (0, JOIN, true), "the drawn pad's middle is beside the block");
+    assert_eq!(set(&mut h, "-3", "-0.6 mm"), (0, CUT, true), "the moved one's is over it");
+    assert_eq!(set(&mut h, "-3", ""), (0, JOIN, true), "as drawn again");
+    // A bare number is in the design's unit, as OK sends it: -0.025 in is -0.635 mm, and the tail
+    // is gone. Asked with -0.025 mm the answer was Join (#36952 review).
+    h.app.run("document.units", json!({"units":"in"})).unwrap();
+    assert_eq!(set(&mut h, "-3 mm", "-0.025"), (0, CUT, true), "in inches");
 }
 
 /// Press Pull on a hole's wall shows an arrow along the wall's normal: dragged 2 mm towards the
@@ -436,7 +467,7 @@ fn the_extrude_options_show_their_labels_whole() {
     let mut h = box_with_top_extrude(false);
     h.call("ui.resize", json!({"width": 1280, "height": 720}));
     h.frames(3);
-    for label in ["Thin Extrude", "Reverse Direction"] {
+    for label in ["Thin extrude", "Reverse direction"] {
         let mut painted = Vec::new();
         for shape in &h.shapes {
             let clip = shape.clip_rect;
