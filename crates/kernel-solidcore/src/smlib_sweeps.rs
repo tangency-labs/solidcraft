@@ -3413,10 +3413,10 @@ mod imp {
         let law = crate::SweepOptions { twist: ctl.twist * u0, scale: 1.0 + (ctl.scale - 1.0) * u0, rails: Vec::new(), ..ctl.clone() };
         // A two-station path from the start to here with the two directions: the law's section here.
         let st = crate::sweep_path::controlled_stations(plane, &[start, a0], &[first_t, t0], &[], &law)?;
-        // From where the direction has the profile at the start, which it may still turn back to.
-        let first = first_t.normalized().ok_or_else(|| KernelError::Invalid("sweep path".into()))?;
+        // From where the direction has the profile at the start, which it may still turn back to:
+        // about the path, whose directions are unit vectors ([`crate::PathSeg::tangents`]).
         let off = ctl.off_direction[0];
-        let square = if off == 0.0 { plane.x } else { turned(plane.x, first, -off) };
+        let square = if off == 0.0 { plane.x } else { turned(plane.x, first_t, -off) };
         let want = st.last().map(|s| s.apply(square)).ok_or_else(|| KernelError::Invalid("sweep path".into()))?;
         let have = affine_turn(at_start, plane.x);
         // About the run's direction (the twist's axis, as `controlled_stations` turns about the
