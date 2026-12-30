@@ -531,14 +531,12 @@ pub fn move_with_edge_rounds(
             for &face in faces {
                 k.check_cancelled(FOLLOW)?;
                 let offset;
-                let motion = match motion {
-                    Some(motion) => motion,
-                    None => {
-                        let plane = consumed::plane(b, face)?.ok_or_else(cannot_follow)?;
-                        offset =
-                            FaceMotion::new(plane.normal * distance, Point3::ZERO, Vec3::Z, 0.0)?;
-                        &offset
-                    }
+                let motion = if let Some(motion) = motion {
+                    motion
+                } else {
+                    let plane = consumed::plane(b, face)?.ok_or_else(cannot_follow)?;
+                    offset = FaceMotion::new(plane.normal * distance, Point3::ZERO, Vec3::Z, 0.0)?;
+                    &offset
                 };
                 let onto =
                     transformed_face_surface(k, b, face, motion)?.ok_or_else(cannot_follow)?;
