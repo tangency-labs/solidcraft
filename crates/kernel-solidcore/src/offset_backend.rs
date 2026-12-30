@@ -1016,6 +1016,10 @@ fn offset_picked(b: &Body, (sb, order): (&Brep, Option<Order>), picked: PickedFa
             {
                 return Ok((record::after(moved, &healed, &record::counts(&[b])), picked.input));
             }
+            let moved = match moved {
+                None => crate::swept_face::each_solid_alone(b, &picked.input, distance)?,
+                moved => moved,
+            };
             let moved = moved.ok_or(e)?;
             one_meant(&moved)?;
             return Ok((moved, picked.input));
@@ -1082,6 +1086,10 @@ pub fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: V
                 let moved = record::after(moved, &healed, &record::counts(&[b]));
                 return Ok(moved.with_split_lines(b.splits.clone()).inherit_regularization_protection(b));
             }
+            let past = match along.filter(|_| past.is_none()) {
+                Some(along) => crate::swept_face::each_solid_alone(b, &[chosen], along)?,
+                None => past,
+            };
             let past = past.ok_or_else(|| refused(NAME, None, e))?;
             return Ok(past.with_split_lines(b.splits.clone()).inherit_regularization_protection(b));
         }

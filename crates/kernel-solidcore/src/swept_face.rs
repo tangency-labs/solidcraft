@@ -108,6 +108,11 @@ pub(crate) fn settled(op: &str, body: &Body, faces: &[usize], along: Option<f64>
         }
     }
     if lost {
+        if let Some(along) = along
+            && let Some(made) = each_solid_alone(body, faces, along)?
+        {
+            return Ok(Some(made));
+        }
         return Err(KernelError::Invalid(format!("{op}: a separate piece of the body would be lost; try another distance or angle")));
     }
     // A hollow the face passed whole is left standing in the space it emptied as a loose lump.
@@ -157,6 +162,62 @@ pub(crate) fn instead(op: &str, body: &Body, faces: &[usize], along: f64) -> Res
         Swept::Trimmed(body) => Some(*body),
         Swept::Right | Swept::Untold => None,
     })
+}
+
+/// `body`, of several solids, with its faces `faces` moved out by `along`, where the kernel lost a
+/// solid in the move or refused it (#43775): solids that touch are moved each on its own, and those
+/// with no moved face stay as they are. Taken only where no two of them then share space, which is
+/// proved. `None` for a body of one solid, and where a solid cannot be moved on its own or the proof
+/// is missing.
+///
+/// # Errors
+/// A stop.
+pub(crate) fn each_solid_alone(body: &Body, faces: &[usize], along: f64) -> Result<Option<Body>> {
+    if faces.is_empty() || body.is_mesh() || body.held_body().is_some() || body.material_region_count() < 2 {
+        return Ok(None);
+    }
+    let Some(mut solids) = unless_stopped(body.lumps())? else { return Ok(None) };
+    let mut moved = BTreeSet::new();
+    let mut found = 0;
+    for (k, solid) in solids.iter_mut().enumerate() {
+        let Some(history) = solid.history() else { return Ok(None) };
+        let own: Vec<usize> =
+            history.faces.iter().enumerate().filter(|(_, f)| faces_from(&f.origins).any(|f| faces.contains(&f))).map(|(g, _)| g).collect();
+        if own.is_empty() {
+            continue;
+        }
+        found += own.len();
+        // (the faces asked for and no other: a move takes every face on their surface)
+        if crate::offset::with_same_surface(solid, &own).len() != own.len() {
+            return Ok(None);
+        }
+        let Some(Some((made, _))) = unless_stopped(crate::offset_backend::offset_faces_numbered(solid, &own, along))? else { return Ok(None) };
+        *solid = crate::record::after(made, solid, &crate::record::counts(&[body]));
+        moved.insert(k);
+    }
+    if found != faces.len() {
+        return Ok(None);
+    }
+    for &k in &moved {
+        for (other, solid) in solids.iter().enumerate().filter(|(other, _)| *other != k && !(moved.contains(other) && *other < k)) {
+            let apart = solids.get(k).and_then(|one| crate::distance::interiors_disjoint(one, solid));
+            if stopped() {
+                return Err(crate::watch::cancelled_error("offset faces"));
+            }
+            if apart != Some(true) {
+                log::debug!("solids {k} and {other}, each moved on its own, are not proved apart");
+                return Ok(None);
+            }
+        }
+    }
+    let Some(Some(made)) = unless_stopped(crate::ops::join_apart(&solids))? else { return Ok(None) };
+    // (over the solids, then over the one body they all are of)
+    let mut history = made.history().cloned();
+    for (k, solid) in solids.iter().enumerate().rev() {
+        history = history.zip(solid.history()).and_then(|(h, inner)| crate::boolean_record::composed(h.substituted(k, inner)));
+    }
+    let history = history.and_then(|h| crate::boolean_record::composed(h.renumbered(&vec![Some(0); solids.len()], 1)));
+    Ok(Some(crate::offset_backend::moved_faces(made, history, body, faces)))
 }
 
 /// The body with its flat face moved by `along`, where the kernel refused the move because an edge
