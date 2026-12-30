@@ -151,6 +151,7 @@ pub fn encoded_identity(body: &Body) -> EncodedIdentity {
         rounds: _,
         rounds_extended: _,
         known: _,
+        sewn_as_one: _,
     } = body;
     EncodedIdentity {
         body: body.weak_identity(),
