@@ -101,6 +101,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "route.guide",
+            reason: "takes the cable, the edge and the radius as parameters",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "keyway.insert",
             reason: "it has no window yet: it is called with its parameters, from a script or an agent",
         })
@@ -109,6 +115,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "sketch.line.segment_kind",
             reason: "it switches the Line tool that is already out between lines and arcs",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "timeline.inspect_pick",
+            reason: "it only reads a checkpoint, called with its parameters; its window is a report",
         })
     },
     || {

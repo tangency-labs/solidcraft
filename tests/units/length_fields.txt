@@ -913,6 +913,9 @@ inspect.measure .within<MeasureRegion>.min Point3
 inspect.minimum_radius .edges[] Point3
 inspect.minimum_radius .faces[] Point3
 inspect.section .at LengthExpr
+inspect.section .box<SectionBoxParams>.max Point3
+inspect.section .box<SectionBoxParams>.min Point3
+inspect.section .box<SectionBoxParams>.space LengthExpr
 inspect.section .offset LengthExpr
 inspect.section .pivot Point3
 inspect.section .plane<Plane>.origin Point3

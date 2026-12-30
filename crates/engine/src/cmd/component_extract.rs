@@ -39,7 +39,7 @@ use crate::schema::component_link::{BreakLinkResult, CopiesResult, CopyInfo, Ext
 use crate::{EngineError, Result, Session};
 
 #[path = "component_extract_references.rs"]
-mod references;
+pub(in crate::cmd) mod references;
 
 const CMD: &str = "component.extract";
 
@@ -2120,7 +2120,7 @@ fn swap_for_link(s: &mut Session, sc: &Scope, file: &Path) -> Result<Swapped> {
     {
         let state = s.model.state();
         let now = state.bodies.iter().filter(|b| b.feature == id).collect();
-        references::follow_faces(s, &references::BuiltAnew::new(&was, &before.world, now));
+        references::follow_faces(s, &references::InPlace::new(&was, &before.world, now));
     }
     let mut warnings = sf.warnings;
     warnings.extend(before.check(s, CMD, &sc.name, HistoryChange::Removed)?);
@@ -2141,6 +2141,31 @@ pub(super) fn copies(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let found = copies_of(s, linked)?;
     reply(cmd, CopiesResult { copies: named(s, &found), param_warnings: Vec::new() })
+}
+
+/// What component `t` has that the linked component `linked` it is replaced with does not: the
+/// materials of its bodies and its own part number, description, revision and finish (#42758).
+/// The shape is the same, so the call goes on; this is what the reply's warnings tell.
+fn differences_from_link(s: &Session, t: u64, linked: u64, own: &BTreeSet<String>, reference: &[&ModelBody]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut ours: Vec<String> = own.iter().map(|b| s.doc.body_material(b)).collect();
+    let mut theirs: Vec<String> = reference.iter().map(|b| s.doc.body_material(&b.name)).collect();
+    ours.sort();
+    theirs.sort();
+    if ours != theirs {
+        out.push("material".to_string());
+    }
+    let meta = |id: u64| s.doc.components.iter().find(|c| c.id == id).map(|c| c.metadata.clone());
+    if let (Some(mine), Some(link)) = (meta(t), meta(linked)) {
+        let mut changed = Vec::new();
+        for (key, label) in [(PART_NUMBER, "part number"), (DESCRIPTION, "description"), (REVISION, "revision"), (FINISH, "finish")] {
+            if mine.text(key).is_some_and(|v| !v.is_empty()) && mine.text(key) != link.text(key) {
+                changed.push(label);
+            }
+        }
+        out.extend(changed.into_iter().map(String::from));
+    }
+    out
 }
 
 /// `component.replace_with_link`: each component given loses its history, and its placements
@@ -2216,6 +2241,7 @@ pub(super) fn replace_with_link(s: &mut Session, p: &Value) -> Result<Value> {
         if !same_solids(&reference, &built)? {
             return Err(bad(cmd, format!("{} is not the same as {lname}", sc.name)));
         }
+        let differs = differences_from_link(s, t, linked, &sc.bodies, &reference);
         let before = Before::take(s)?;
         let measured = measurements::standing(s);
         let from = LinkBodies::of(&part, s, &link);
@@ -2248,6 +2274,9 @@ pub(super) fn replace_with_link(s: &mut Session, p: &Value) -> Result<Value> {
         s.refresh();
         rename_joint_faces(s, &state, link.feature, &sc.own);
         warnings.extend(before.check(s, cmd, &sc.name, HistoryChange::Removed)?);
+        if !differs.is_empty() {
+            warnings.push(format!("{} takes {lname}'s {}: the shape is the same, but not what {} had", sc.name, differs.join(" and "), sc.name));
+        }
         replaced.push(sc.name.clone());
         left.push((state, measured, sc, from));
     }
@@ -2699,7 +2728,7 @@ fn history_brought_in(
     {
         let (world, state) = (s.world_state().map_err(text)?, next.model.state());
         let now = state.bodies.iter().filter(|b| ids.contains(&b.feature)).collect();
-        references::follow_faces(&mut next, &references::BuiltAnew::new(old_bodies.iter().copied(), &world, now));
+        references::follow_faces(&mut next, &references::InPlace::new(old_bodies.iter().copied(), &world, now));
     }
     for (drawing, n) in follow_drawings(&mut next, s, comp, &old_state, &old_bodies, &ids) {
         let what = if n == 1 { "reference" } else { "references" };
@@ -3924,6 +3953,21 @@ mod tests {
         s.world_state().unwrap().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum()
     }
 
+    /// Where each body starts and ends along Y, in order, to a millionth of a millimetre.
+    fn y_spans(s: &Session) -> Vec<[f64; 2]> {
+        let state = s.world_state().unwrap();
+        let mut spans: Vec<[f64; 2]> = state
+            .bodies
+            .iter()
+            .map(|b| {
+                let bounds = b.body.exact_bounds().unwrap();
+                [bounds.min.y, bounds.max.y].map(|y| (y * 1e6).round() / 1e6)
+            })
+            .collect();
+        spans.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        spans
+    }
+
     #[test]
     fn break_link_keeps_the_hosts_identification_color() {
         let dir = folder("break-color");
@@ -3981,6 +4025,65 @@ mod tests {
         assert!(s.doc.links.contains_key(&comp));
         assert!(s.doc.params.iter().all(|p| p.name != "w_2"));
         assert!((total_volume(&s) - 2000.0).abs() < 1e-6);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A part with a box and its mirror across the box's own side comes in with its history (#44259):
+    /// it kept two bodies without one. The mirror then follows the box: 10 x 20 x 5 twice, and
+    /// 10 x 30 x 5 twice once the box is wider.
+    #[test]
+    fn break_link_brings_a_mirror_across_a_face_in_with_its_history() {
+        let dir = folder("break-mirror");
+        let file = dir.join("plate.sc");
+        let mut part = Session::default();
+        run(&mut part, "parameters.add", json!({"name": "w", "expression": "20 mm"}));
+        run(&mut part, "solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": "w", "height": 5, "body_name": "Plate"}));
+        run(&mut part, "solid.mirror", json!({"bodies": ["Plate"], "plane": {"face": [5, 20, 2.5]}}));
+        run(&mut part, "file.save", json!({"path": file}));
+
+        let mut s = Session::default();
+        let comp = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
+        assert!((total_volume(&s) - 2000.0).abs() < 1e-6);
+        let out = run(&mut s, "component.break_link", json!({"component": comp}));
+        assert_eq!(out["history"], true, "{out}");
+        assert_eq!(out["warnings"], json!([]), "{out}");
+        assert!(s.doc.features.iter().any(|f| f.component == comp && matches!(f.kind, FeatureKind::Mirror { .. })));
+        assert!((total_volume(&s) - 2000.0).abs() < 1e-6, "{}", total_volume(&s));
+        run(&mut s, "parameters.change", json!({"name": "w", "expression": "30 mm"}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+        assert!((total_volume(&s) - 3000.0).abs() < 1e-6, "{}", total_volume(&s));
+        assert_eq!(y_spans(&s), [[0.0, 30.0], [30.0, 60.0]]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A design that mirrors the box of a component in it together with a box of its own, across the
+    /// first box's side, comes in with its history (#44259): the mirror names both by where they stood
+    /// in the linked design. 10 x 20 x 5 and 10 x 10 x 5, each twice, are 3,000 mm3; the first made 30
+    /// wide, 4,000.
+    #[test]
+    fn break_link_brings_a_mirror_of_a_component_inside_in_with_its_history() {
+        let dir = folder("break-mirror-inside");
+        let file = dir.join("plate.sc");
+        let mut part = Session::default();
+        run(&mut part, "parameters.add", json!({"name": "w", "expression": "20 mm"}));
+        run(&mut part, "solid.box", json!({"corner": [0, 0, -20], "length": 10, "width": 10, "height": 5, "body_name": "Base"}));
+        run(&mut part, "component.create", json!({"name": "Inner"}));
+        run(&mut part, "solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": "w", "height": 5, "body_name": "Plate"}));
+        run(&mut part, "component.activate", json!({"component": 0}));
+        run(&mut part, "solid.mirror", json!({"bodies": ["Plate", "Base"], "plane": {"face": [5, 20, 2.5]}}));
+        run(&mut part, "file.save", json!({"path": file}));
+
+        let mut s = Session::default();
+        let comp = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
+        assert!((total_volume(&s) - 3000.0).abs() < 1e-6, "{}", total_volume(&s));
+        let out = run(&mut s, "component.break_link", json!({"component": comp}));
+        assert_eq!(out["history"], true, "{out}");
+        assert_eq!(out["warnings"], json!([]), "{out}");
+        assert!((total_volume(&s) - 3000.0).abs() < 1e-6, "{}", total_volume(&s));
+        run(&mut s, "parameters.change", json!({"name": "w", "expression": "30 mm"}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+        assert!((total_volume(&s) - 4000.0).abs() < 1e-6, "{}", total_volume(&s));
+        assert_eq!(y_spans(&s), [[0.0, 10.0], [0.0, 30.0], [30.0, 60.0], [50.0, 60.0]]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5861,6 +5964,29 @@ mod tests {
         assert_eq!(s.doc.components.len(), components - 1);
         assert_eq!(s.doc.occurrences.iter().filter(|o| o.component == linked).map(|o| o.id).collect::<Vec<_>>(), [plate_occ]);
         assert_eq!(shapes(&s), shapes_before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A component of another material and part number than the link it is replaced with says so
+    /// in the reply's warnings (#42758); one that is the same in both says nothing.
+    #[test]
+    fn replace_with_link_warns_of_another_material_and_part_number() {
+        let dir = folder("replace-differs");
+        let file = dir.join("plate.solidcraft");
+        let mut part = Session::default();
+        run(&mut part, "solid.box", json!({"length": 10, "width": 20, "height": 5, "body_name": "Plate"}));
+        run(&mut part, "material.assign", json!({"bodies": ["Plate"], "material": "Steel"}));
+        run(&mut part, "file.save", json!({"path": file}));
+        let mut s = Session::default();
+        let linked = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
+        let copy = run(&mut s, "component.create", json!({"name": "Shim", "grounded": false}))["component"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 5, "body_name": "ShimBody"}));
+        run(&mut s, "material.assign", json!({"bodies": ["ShimBody"], "material": "Brass"}));
+        run(&mut s, "component.metadata.set", json!({"component": copy, "part_number": "SH-200"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let out = run(&mut s, "component.replace_with_link", json!({"component": "Shim", "with": linked}));
+        let warning = out["warnings"].to_string();
+        assert!(warning.contains("material and part number"), "{out}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
