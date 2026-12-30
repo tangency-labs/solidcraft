@@ -4556,6 +4556,49 @@ fn cylinder_deboss_is_connected_a_circle_wraps_and_a_profile_past_the_wall_fails
     assert_eq!(exact_cylinder_volume(&bad), v);
 }
 
+/// #30309: a profile as wide as the cylinder's circumference with one curved edge does not close
+/// into a ring. The refusal says so and what to change, and leaves the design as it was; the same
+/// profile with four straight edges sinks a ring groove 2 deep and 10 tall into the wall of radius
+/// 25, which removes π (25² - 23²) × 10.
+#[test]
+fn cylinder_deboss_of_a_full_turn_profile_with_a_curved_edge_says_what_to_change() {
+    use std::f64::consts::PI;
+    let half = 25.0 * PI;
+    let wall = |draw: &dyn Fn(&mut Session)| {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"base":[0,0,0],"axis":[0,0,1],"radius":25,"height":40,"body_name":"Wall"}));
+        run(&mut s, "sketch.create", json!({"plane":"XZ","offset":"25","name":"Band"}));
+        draw(&mut s);
+        run(&mut s, "sketch.finish", json!({}));
+        s
+    };
+    let deboss = json!({"sketch":"Band","mode":"deboss","depth":"2 mm","targets":["Wall"],"profiles":[0],"face":[0,25,10]});
+    let cylinder = PI * 25.0 * 25.0 * 40.0;
+
+    let mut curved = wall(&|s| {
+        run(s, "sketch.line", json!({"points":[[-half,-15],[half,-15],[half,-5]]}));
+        run(s, "sketch.arc.three_point", json!({"start":[half,-5],"end":[-half,-5],"through":[0,-3]}));
+        run(s, "sketch.line", json!({"points":[[-half,-5],[-half,-15]]}));
+    });
+    let saved = curved.doc.to_json();
+    assert!(rel(body_volume(&curved, "Wall"), cylinder) < 1e-9, "{}", body_volume(&curved, "Wall"));
+    let error = curved.execute("solid.emboss", &deboss).unwrap_err().to_string();
+    assert!(error.contains("a profile that wraps a full turn cannot have a curved edge yet"), "{error}");
+    assert!(error.contains("give it straight edges, two round the wall and two along the axis"), "{error}");
+    assert!(error.contains("or make it narrower than the wall's circumference"), "{error}");
+    assert!(!error.contains("closing cleanly"), "{error}");
+    assert_eq!(curved.doc.to_json(), saved);
+    assert!(rel(body_volume(&curved, "Wall"), cylinder) < 1e-9, "{}", body_volume(&curved, "Wall"));
+
+    let mut straight = wall(&|s| {
+        run(s, "sketch.line", json!({"points":[[-half,-15],[half,-15],[half,-5],[-half,-5],[-half,-15]]}));
+    });
+    run(&mut straight, "solid.emboss", deboss.clone());
+    let groove = PI * (25.0 * 25.0 - 23.0 * 23.0) * 10.0;
+    assert!(rel(body_volume(&straight, "Wall"), cylinder - groove) < 1e-9, "{} vs {}", body_volume(&straight, "Wall"), cylinder - groove);
+    assert_eq!(straight.model.state().body("Wall").unwrap().body.shell_count(), 1);
+}
+
 #[test]
 fn cylinder_emboss_accepts_a_pick_on_either_half_of_the_wall() {
     // #3425: the kernel splits a full cylinder wall into two half-faces; a pick on the half the
