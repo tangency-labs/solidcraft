@@ -1008,7 +1008,8 @@ pub struct HeldSewn {
     /// The solid.
     pub body: std::sync::Arc<dyn HeldBody>,
     /// For each face of the body, by its id, each once, the place among the faces given of the one
-    /// it was made from. `None`: the kernel can't tell.
+    /// it was made from. `None`: the kernel can't tell. Sheet metal then has no names for its faces,
+    /// so a kernel that can tell should.
     pub from: Option<Vec<(u64, usize)>>,
 }
 
@@ -1950,11 +1951,11 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
 
     /// The one-face `sheet` raised to a dome over its loop: `crown` (-0.9 to 3) times the loop's
     /// diagonal high, along the plane's normal whose largest component is positive. It keeps the
-    /// plane along the loop to the highest of `orders`, at least the tangent plane (a kernel that
-    /// can't keep that order refuses, and doesn't lower it), and it keeps the sheet's edges and the
-    /// side it faces. The router doesn't ask for a crown of 0, which is the sheet itself. Held by
-    /// this kernel, with its history over `[sheet]`: the face is new, each edge comes from the
-    /// sheet's. `None`: the router runs solidcore's.
+    /// plane along the loop to the highest of `orders`, at least the tangent plane and at most G3;
+    /// the app asks for no more. A kernel that can't keep the order asked for refuses. The dome keeps
+    /// the sheet's edges and the side it faces. The router doesn't ask for a crown of 0, which is the
+    /// sheet itself. Held by this kernel, with its history over `[sheet]`: the face is new, each edge
+    /// comes from the sheet's. `None`: the router runs solidcore's.
     fn crown_loop_sheet(
         &self,
         _sheet: &dyn HeldBody,
