@@ -675,8 +675,14 @@ impl TightCornerSpec {
             }
         }
         let nf = base_normal.unitize()?;
-        let n0 = w0.unitize()?;
-        let n1 = w1.unitize()?;
+        let mut n0 = w0.unitize()?;
+        let mut n1 = w1.unitize()?;
+        // Walls square to the floor but for the rounding they were made or read with are taken as
+        // square, so the corner between them is the ball's (#42251) wherever the part lies.
+        if [n0, n1].iter().all(|n| n.dot(nf).abs() <= ORTHO_TOL) {
+            n0 = (n0 - nf * n0.dot(nf)).unitize()?;
+            n1 = (n1 - nf * n1.dot(nf)).unitize()?;
+        }
         if n0.cross(n1).dot(nf).abs() <= EFF_ZERO {
             return Err(SolidError::invalid_input(
                 OP_CREATE,
@@ -764,15 +770,9 @@ impl TightCornerSpec {
         axis / axis.dot(self.base_normal)
     }
 
-    fn square_walls(&self) -> bool {
-        self.wall_normals
-            .iter()
-            .all(|n| n.dot(self.base_normal) == 0.0)
-    }
-
     /// Whether the walls stand on the base to the rounding of unit vectors: a square corner
     /// turned in space, whose dot products are a few ulps, not zero.
-    fn square_walls_to_rounding(&self) -> bool {
+    fn square_walls(&self) -> bool {
         self.wall_normals
             .iter()
             .all(|n| n.dot(self.base_normal).abs() <= 8.0 * f64::EPSILON)
@@ -1173,7 +1173,9 @@ impl TightCornerSpec {
     ///
     /// The apex weighs `1 / (1 - s_h)`, which grows as the walls close in on each other. Past
     /// about 163 degrees of turn all weights are halved until they are within what a net holds;
-    /// past about 176 degrees none of that is enough, and there is no such patch: `None`.
+    /// past about 176 degrees none of that is enough, and there is no such patch: `None`. Nor is
+    /// there one between drafted walls, whose rounds' axes are not in one plane with the ball's
+    /// centres; [`Self::patch_from_points`] serves them.
     ///
     /// # Errors
     ///
@@ -1185,6 +1187,9 @@ impl TightCornerSpec {
         v_sharp: Point3,
         p_apex: Point3,
     ) -> Result<Option<BSplineSurface>> {
+        if !self.square_walls() {
+            return Ok(None);
+        }
         let ch = self.half_turn_cos();
         if ch <= MIN_HALF_TURN_COS {
             return Err(SolidError::invalid_input(
@@ -2051,7 +2056,7 @@ impl TightCornerSpec {
     ///
     /// `InvalidInput` for oblique walls or a degenerate `half_turn_cos`.
     pub fn patch_volume_delta(&self) -> Result<f64> {
-        if !self.square_walls_to_rounding() {
+        if !self.square_walls() {
             return Err(SolidError::invalid_input(
                 OP_CREATE,
                 "this closed-form volume requires walls perpendicular to the base",
@@ -2080,7 +2085,7 @@ impl TightCornerSpec {
     ///
     /// `InvalidInput` for oblique walls or a degenerate `half_turn_cos`.
     pub fn corner_volume_delta(&self) -> Result<f64> {
-        if !self.square_walls_to_rounding() {
+        if !self.square_walls() {
             return Err(SolidError::invalid_input(
                 OP_CREATE,
                 "this closed-form volume requires walls perpendicular to the base",
