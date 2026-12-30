@@ -3063,6 +3063,7 @@ fn behind(app: &mut SolveApp, mut running: Running) {
             let name = std::path::Path::new(&request.path).file_name().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
             app.set_localized_status(tr!("file_load.opened_behind", name = &name), false);
             app.say_link_open_warning(&result);
+            crate::timeline::keep_warnings(app, &result);
             request.answer(Ok(result));
         }
         Err(e) => {
@@ -3165,6 +3166,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
         let name = solidcraft_ui_text::Locale::for_language(&app.preferences.language).design_name(&made.session.doc.name);
         if crate::documents::replace_provisional_behind(app, tab, made.session) {
             app.set_localized_status(tr!("file_load.provisional_done", name = &name), false);
+            crate::timeline::keep_warnings(app, &made.result);
             running.request.answer(Ok(made.result));
             crate::operations::ended(app, &format!("file:{}", running.request.serial), Outcome::Done);
         } else {

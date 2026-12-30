@@ -1808,6 +1808,30 @@ fn a_file_opened_while_a_dialog_is_open_goes_in_a_tab_behind() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A file opened in a tab behind keeps its warnings in Messages, as one shown at once does.
+#[test]
+fn a_file_opened_behind_a_dialog_keeps_its_warnings_in_messages() {
+    let dir = scratch("open-behind-warnings");
+    let path = dir.join("triangle.obj");
+    std::fs::write(&path, "v 0 0 0\nv 10 0 0\nv 0 10 0\nv 1 nope 2\nf 1 2 3\n").unwrap();
+    let mut w = Win::new();
+    w.app.home.open = false;
+    let (started, release) = hold_next(&mut w);
+    w.app.open_path_async_with_options(&path.to_string_lossy(), json!({"units": "mm"}));
+    started.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+    w.app.start("sketch.create");
+    for _ in 0..2 {
+        w.frame(vec![]);
+    }
+    assert!(w.app.dialog.is_some(), "a dialog opened while the file opens");
+    release.send(()).unwrap();
+    frames_until(&mut w, "the open lands", |app| app.file_load.idle());
+    assert_eq!((w.app.docs.count(), w.app.docs.active), (2, 0), "in a new tab, behind");
+    let kept = w.app.messages.iter().filter(|m| m.text.contains("could not be read and were left out")).count();
+    assert_eq!(kept, 1, "{:?}", w.app.messages.iter().map(|m| &m.text).collect::<Vec<_>>());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An insert whose design changes while it runs runs again for the design as it is, and lands
 /// after the edit: the edit and the inserted body are both there.
 #[test]
