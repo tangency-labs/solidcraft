@@ -237,13 +237,15 @@ const SAME_ANCHOR: f64 = 1e-6;
 ///
 /// The branch stays with its place. Where no anchor is there any more, but the parent has as many
 /// anchors as before and the one now at `split` is new, the split point itself was moved and the
-/// branch goes with it. `None`: the split was taken out, or could be one of several anchors.
+/// branch goes with it. Where the parent passes the split's place more often or less often than
+/// before, only an edit past the split leaves it known: an anchor added or taken out up to it
+/// could be any one of the passes. `None`: the split was taken out, or could be one of several
+/// anchors.
 pub fn moved_split(old: &[RouteAnchor], new: &[RouteAnchor], inherited: (bool, bool), split: usize) -> Option<usize> {
     if split == 0 && inherited == (true, true) {
         return Some(0);
     }
-    let same =
-        |a: &RouteAnchor, b: &RouteAnchor| a.occurrence == b.occurrence && a.component == b.component && (a.point - b.point).length() <= SAME_ANCHOR;
+    let same = |a: &RouteAnchor, b: &RouteAnchor| a.occurrence == b.occurrence && a.component == b.component && a.point.dist(b.point) <= SAME_ANCHOR;
     let start = old.get(split)?;
     let places = |anchors: &[RouteAnchor]| -> Vec<usize> { (0..anchors.len()).filter(|&i| anchors.get(i).is_some_and(|a| same(a, start))).collect() };
     let (before, after) = (places(old), places(new));
@@ -255,7 +257,8 @@ pub fn moved_split(old: &[RouteAnchor], new: &[RouteAnchor], inherited: (bool, b
     if before.len() == after.len() {
         return after.get(before.iter().position(|&i| i == split)?).copied();
     }
-    after.contains(&split).then_some(split)
+    let kept = old.iter().zip(new).take(split + 1).filter(|(a, b)| same(a, b)).count();
+    (kept == split + 1).then_some(split)
 }
 
 impl Document {
@@ -599,6 +602,13 @@ mod tests {
         // A loop through one place twice: the same pass of it.
         assert_eq!(moved_split(&on(&[&a, &b, &a]), &on(&[&a, &d, &b, &a]), own, 2), Some(3));
         assert_eq!(moved_split(&old, &on(&[&b, &a, &b]), own, 1), None, "two could be it");
+        let (e, loops) = (pt(20.0, 40.0), on(&[&a, &b, &c, &d, &a]));
+        let old_loops = [loops, on(&[&e])].concat();
+        assert_eq!(moved_split(&old_loops, &on(&[&a, &b, &a, &c, &a, &d, &a, &e]), own, 4), None, "another pass is at its index");
+        assert_eq!(moved_split(&old_loops, &on(&[&b, &c, &d, &a, &e]), own, 4), None, "either pass could be the one left");
+        // Passes that come or go after the split leave it known.
+        assert_eq!(moved_split(&on(&[&a, &b]), &on(&[&a, &b, &a]), own, 0), Some(0));
+        assert_eq!(moved_split(&on(&[&a, &b, &a]), &on(&[&a, &b]), own, 0), Some(0));
         // The same numbers on another part are another place.
         let other = RouteAnchor { occurrence: vec![7], component: 2, ..b.clone() };
         assert_eq!(moved_split(&old, &on(&[&a, &c, &other]), own, 1), None);

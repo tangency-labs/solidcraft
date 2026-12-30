@@ -547,12 +547,7 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
             None => anchored.iter().map(|(path, local)| world_point(&t, path, *local, cmd)).collect::<Result<Vec<_>>>()?,
         };
         for other in &mut harness {
-            let point = |(i, a): (usize, &RouteAnchor)| match model_keys {
-                true => super::routes::saved_anchor_at(&t, other.route, i, a, cmd).ok(),
-                false => world_point(&t, &a.occurrence, a.point, cmd).ok(),
-            };
-            let pose = other.effective.iter().enumerate().map(point).collect();
-            other.poses.push(pose);
+            other.poses.push(other.pose_at(&t, model_keys, cmd));
         }
         if let Some((path, local)) = &support {
             supports.push(placed_support(*local, &super::path_world(&t, path, cmd)?));
@@ -607,6 +602,9 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
             stop = (Some(k), r["stopped_by_loop"].clone(), r["stopped_by_contact"].clone());
             break;
         }
+    }
+    for other in &mut harness {
+        other.drop_unlaid(cmd);
     }
     let stopped_at = stop.0;
     let stopped_by_loop: Option<LoopStop> = serde_json::from_value(stop.1).map_err(|e| bad(cmd, e.to_string()))?;
@@ -688,7 +686,7 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
         }
         _ => None,
     };
-    let branch = saved.and_then(|route| branch_check_reply(s, route, &saved_effective, &sampled, &corners, &routed_mm, &harness, cmd));
+    let branch = saved.and_then(|route| branch_check_reply(s, route, &saved_effective, &sampled, &corners, &routed_mm, &harness));
 
     super::typed_reply(
         cmd,
@@ -729,8 +727,18 @@ struct HarnessRoute<'a> {
     effective: Vec<RouteAnchor>,
     /// Its rounded corners; `None`: its anchors or bends cannot be read, so it has no length.
     corners: Option<Vec<(usize, f64)>>,
-    /// Its anchors at each pose, or `None` where one is broken.
-    poses: Vec<Option<Vec<Vec3>>>,
+    /// It at each pose, or `None` where an anchor is broken or its cable cannot be laid.
+    poses: Vec<Option<HarnessPose>>,
+}
+
+/// Where the parts of one pose place a [`HarnessRoute`].
+struct HarnessPose {
+    points: Vec<Vec3>,
+    /// What a route of set lengths is solved from besides, empty for one without: each anchor's
+    /// direction, the part frame it is solved in and its own rounded guide.
+    directions: Vec<Option<Vec3>>,
+    frame: Option<Rigid3>,
+    guide: Option<Support>,
 }
 
 impl<'a> HarnessRoute<'a> {
@@ -746,14 +754,58 @@ impl<'a> HarnessRoute<'a> {
         ids.into_iter().filter_map(|id| s.doc.cable_route(id)).map(read).collect()
     }
 
-    /// How much of its cable runs up to its anchor `up_to` at sample `k`, in mm; `None` where it
-    /// cannot be laid there, or its set lengths do not reach.
-    fn prefix_mm(&self, k: usize, up_to: usize, cmd: &str) -> Option<f64> {
-        let (corners, pose) = (self.corners.as_ref()?, self.poses.get(k)?.as_ref()?);
-        if let Some(lengths) = &self.route.lengths {
-            super::routes::reaches(&self.effective, lengths, pose, cmd).ok()?;
+    /// It where the parts of `t` are placed; `None` where it cannot be read there: an anchor or
+    /// its guide is broken, or a study with `model_keys` rebuilds the part its guide is on.
+    fn pose_at(&self, t: &Session, model_keys: bool, cmd: &str) -> Option<HarnessPose> {
+        let point = |(i, a): (usize, &RouteAnchor)| super::routes::saved_anchor_at(t, self.route, i, a, cmd).ok();
+        let points: Vec<Vec3> = self.effective.iter().enumerate().map(point).collect::<Option<_>>()?;
+        if self.route.lengths.is_none() {
+            return Some(HarnessPose { points, directions: Vec::new(), frame: None, guide: None });
         }
-        super::routes::laid_prefix(self.route, &self.effective, pose, corners, up_to)
+        let world = |a: &RouteAnchor| super::path_world(t, &a.occurrence, cmd).ok();
+        let direction = |a: &RouteAnchor| match a.direction {
+            Some(d) => world(a).map(|m| Some(super::routes::turned(&m, d))),
+            None => Some(None),
+        };
+        let directions = self.effective.iter().map(direction).collect::<Option<_>>()?;
+        let frame = solidcraft_doc::part_frame(&world(self.effective.first()?)?, *points.first()?);
+        let guide = match &self.route.support {
+            Some(_) if model_keys => return None,
+            Some(support) => {
+                let (point, along, normal) = super::routes::saved_support_at(t, self.route, support, cmd).ok()?;
+                Some(Support::Guide(GuideProfile::over_edge(point, along, normal, support.radius, self.route.od? / 2.0)?))
+            }
+            None => None,
+        };
+        Some(HarnessPose { points, directions, frame, guide })
+    }
+
+    /// Take out the poses where the cable of a route with set lengths has no shape, laid through the
+    /// poses it was read at as the check of the route itself does.
+    fn drop_unlaid(&mut self, cmd: &str) {
+        let Some(lengths) = &self.route.lengths else { return };
+        let read: Vec<&HarnessPose> = self.poses.iter().flatten().collect();
+        let points: Vec<_> = read.iter().map(|p| p.points.clone()).collect();
+        let directions: Vec<_> = read.iter().map(|p| p.directions.clone()).collect();
+        let frames: Vec<_> = read.iter().map(|p| p.frame).collect();
+        let guides: Vec<_> = read.iter().filter_map(|p| p.guide).collect();
+        let flags: Vec<_> = self.effective.iter().map(|a| (a.round, a.slides)).collect();
+        let accepted = self.route.accepted.as_ref().and_then(|a| a.seed());
+        let options = ShapeOptions::default();
+        let solved = shapes(&points, &directions, &frames, &flags, lengths, None, None, accepted.as_ref(), None, &guides, options, cmd);
+        let mut stands = solved.map(|(_, poses)| poses).unwrap_or_default().into_iter().map(|pose| matches!(pose, PoseSolved::Leaned { .. }));
+        for pose in self.poses.iter_mut().filter(|pose| pose.is_some()) {
+            if !stands.next().unwrap_or(false) {
+                *pose = None;
+            }
+        }
+    }
+
+    /// How much of its cable runs up to its anchor `up_to` at sample `k`, in mm; `None` where it
+    /// cannot be laid there.
+    fn prefix_mm(&self, k: usize, up_to: usize) -> Option<f64> {
+        let (corners, pose) = (self.corners.as_ref()?, self.poses.get(k)?.as_ref()?);
+        super::routes::laid_prefix(self.route, &self.effective, &pose.points, corners, up_to)
     }
 }
 
@@ -767,7 +819,6 @@ fn length_envelope(values: &[Option<f64>]) -> Option<RouteLength> {
 /// The `branch` block of a check of `route` (its `effective` anchors at each of `sampled`, its
 /// cable `routed_mm` long there), where it is part of a harness: `None` when it branches from
 /// nothing and nothing branches from it. `others`: the rest of the harness.
-#[allow(clippy::too_many_arguments)]
 fn branch_check_reply(
     s: &Session,
     route: &CableRoute,
@@ -776,7 +827,6 @@ fn branch_check_reply(
     corners: &[(usize, f64)],
     routed_mm: &[Option<f64>],
     others: &[HarnessRoute],
-    cmd: &str,
 ) -> Option<RouteBranchCheck> {
     let from = super::routes::branch_parent(s, route);
     let branches = super::routes::branch_children(s, route);
@@ -791,7 +841,7 @@ fn branch_check_reply(
             return Some(0.0);
         }
         if id != route.id {
-            return other(id)?.prefix_mm(k, split, cmd);
+            return other(id)?.prefix_mm(k, split);
         }
         let whole = routed_mm.get(k).copied().flatten()?;
         if split + 1 == effective.len() {
@@ -820,7 +870,7 @@ fn branch_check_reply(
         for after in s.doc.route_descendants(route.id).into_iter().filter_map(|id| s.doc.cable_route(id)) {
             // One that cannot be read stays listed, with no length, and leaves the total without
             // one: a harness is never reported shorter than it is.
-            let whole = |k: usize| other(after.id).and_then(|o| o.prefix_mm(k, o.effective.len().checked_sub(1)?, cmd));
+            let whole = |k: usize| other(after.id).and_then(|o| o.prefix_mm(k, o.effective.len().checked_sub(1)?));
             let segment_mm: Vec<Option<f64>> = (0..samples).map(whole).collect();
             segments.push(RouteHarnessSegment {
                 route: after.id,

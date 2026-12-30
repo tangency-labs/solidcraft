@@ -8,11 +8,12 @@
 use std::cell::OnceCell;
 use std::collections::HashMap;
 
+use cad_geom::cable_split::{departure, junction_box, ribbon_radius};
 use cad_geom::lean_geom::{GuideProfile, LeanWall, normal_share};
 use serde_json::{Value, json};
 use solidcraft_doc::routes::{AcceptedInstallation, AcceptedSpan, BranchStart, CableRoute, RouteAnchor, RouteBranch, RouteSection, RouteSupport};
-use solidcraft_geom::Vec3Geom;
-use solidcraft_kernel::{self as kernel, EdgeCurveKind, FaceSurface};
+use solidcraft_geom::{Aabb3, Vec3Geom};
+use solidcraft_kernel::{self as kernel, BodyDistance, EdgeCurveKind, FaceSurface};
 
 use crate::params::{bad, unique_reference, vec3};
 use crate::schema::route_check::RouteAnchorParam;
@@ -324,7 +325,7 @@ fn cable_lengths(s: &Session, anchors: &[RouteAnchor], lengths: Option<Vec<f64>>
 /// Refuse `lengths` that cannot reach the anchors as shown: a tied span shorter than its
 /// anchors are apart, or spans joined by sliding anchors shorter together than theirs (length
 /// moves through a sliding anchor, so only the sum must reach).
-pub(super) fn reaches(anchors: &[RouteAnchor], lengths: &[f64], points: &[Vec3], cmd: &str) -> Result<()> {
+fn reaches(anchors: &[RouteAnchor], lengths: &[f64], points: &[Vec3], cmd: &str) -> Result<()> {
     let reach: Vec<f64> = points.windows(2).map(|p| (p[1] - p[0]).len()).collect();
     let mut first = 0;
     for last in 0..lengths.len() {
@@ -1175,27 +1176,44 @@ pub(crate) struct CableJunctions<'a> {
 struct CableLine {
     route: u64,
     corner_radius: Option<f64>,
-    /// Its centreline as the body lays it, read once when a pair first asks; `None` within: the
+    /// Where the body stands from where its route lays it: the Moves made of it since. `None`:
+    /// that cannot be told.
+    moved: Option<solidcraft_doc::Mat>,
+    /// Its centreline where the body stands, read once when a pair first asks; `None` within: the
     /// route cannot be laid.
     line: OnceCell<Option<Vec<Vec3>>>,
 }
 
-/// Where two Cable bodies join: what to call it, and the box that holds all of it.
-struct Junction {
+/// Two Cable bodies that share a split: what to call it, where it is, and each one's centreline
+/// and radius.
+struct Joined<'l> {
     label: String,
-    min: Vec3,
-    max: Vec3,
-    /// How far outside the box is still in it, for the straight pieces the centrelines and the
-    /// bodies are read as, in mm.
-    margin: f64,
+    split: Vec3,
+    lines: [&'l [Vec3]; 2],
+    radii: [f64; 2],
 }
 
-impl Junction {
-    fn holds(&self, min: [f64; 3], max: [f64; 3], margin: f64) -> bool {
-        let (low, high) = (<[f64; 3]>::from(self.min), <[f64; 3]>::from(self.max));
-        let margin = self.margin + margin;
-        (0..3).all(|i| min[i] >= low[i] - margin && max[i] <= high[i] + margin)
+impl Joined<'_> {
+    /// The box that holds all of the overlap at the split, `None` where the two do not part there.
+    fn junction(&self) -> Option<Aabb3> {
+        let ([a, b], [ra, rb]) = (self.lines, self.radii);
+        Some(junction_box(a, b, ra, rb, self.split)?.inflated(self.margin()))
     }
+
+    /// How far off the straight pieces the centrelines and the bodies are read as may be, in mm.
+    fn margin(&self) -> f64 {
+        let [ra, rb] = self.radii;
+        0.02 * (ra + rb)
+    }
+}
+
+/// Whether two Cable bodies that join at a split come near each other away from it.
+pub(crate) enum Elsewhere {
+    Clear,
+    /// They do: how near, from the first body to the second.
+    Near(BodyDistance),
+    /// It could not be measured, and why.
+    Unknown(String),
 }
 
 impl<'a> CableJunctions<'a> {
@@ -1204,7 +1222,8 @@ impl<'a> CableJunctions<'a> {
         if s.doc.cable_routes.iter().any(|r| r.from.is_some()) {
             for b in &st.bodies {
                 if let Some(solidcraft_doc::FeatureKind::CableBody { route, corner_radius }) = s.doc.feature(b.feature).map(|f| &f.kind) {
-                    bodies.insert(b.name.clone(), CableLine { route: *route, corner_radius: *corner_radius, line: OnceCell::new() });
+                    let moved = solidcraft_doc::mat_inverse(&b.source_transform).map(|laid| solidcraft_doc::mat_mul(&b.support_frame(), &laid));
+                    bodies.insert(b.name.clone(), CableLine { route: *route, corner_radius: *corner_radius, moved, line: OnceCell::new() });
                 }
             }
         }
@@ -1215,28 +1234,91 @@ impl<'a> CableJunctions<'a> {
     /// cables join; `None`: they share no split, or the overlap reaches past it (a branch that
     /// loops back into its trunk).
     pub(crate) fn why_overlap(&self, a: &str, b: &str, min: [f64; 3], max: [f64; 3]) -> Option<String> {
-        let junction = self.junction(a, b)?;
-        junction.holds(min, max, 0.0).then_some(junction.label)
+        let joined = self.joined(a, b)?;
+        let junction = joined.junction()?;
+        (junction.contains(min.into()) && junction.contains(max.into())).then_some(joined.label)
     }
 
     /// Why bodies `a` and `b` being `distance_mm` apart between `from` and `to` is the split
     /// where the two cables join; `None`: it is not.
     pub(crate) fn why_near(&self, a: &str, b: &str, from: [f64; 3], to: [f64; 3], distance_mm: f64) -> Option<String> {
-        let junction = self.junction(a, b)?;
-        let near = distance_mm.max(0.0);
-        (junction.holds(from, from, near) && junction.holds(to, to, near)).then_some(junction.label)
+        let joined = self.joined(a, b)?;
+        let junction = joined.junction()?.inflated(distance_mm.max(0.0));
+        (junction.contains(from.into()) && junction.contains(to.into())).then_some(joined.label)
     }
 
-    /// The centreline of `body`'s cable, as the body is swept along it.
+    /// Whether bodies `a` and `b`, which join at a split, come nearer than `gap` to each other
+    /// again away from it. The centrelines say whether they may; how near they come is measured on
+    /// the bodies' own faces that are clear of the split.
+    pub(crate) fn elsewhere(&self, (a, body_a): (&str, &kernel::Body), (b, body_b): (&str, &kernel::Body), gap: f64) -> Elsewhere {
+        let unknown = |why: &str| Elsewhere::Unknown(format!("the cables join at a split, and whether they come near each other away from it {why}"));
+        let Some(joined) = self.joined(a, b) else {
+            return unknown("cannot be told: their routes cannot be laid");
+        };
+        let ([line_a, line_b], [ra, rb], margin) = (joined.lines, joined.radii, joined.margin());
+        let (Some(from_a), Some(from_b)) =
+            (departure(line_a, line_b, (ra, rb), (gap, margin), joined.split), departure(line_b, line_a, (rb, ra), (gap, margin), joined.split))
+        else {
+            return unknown("cannot be told: their centrelines cannot be read");
+        };
+        if from_a.again.is_empty() && from_b.again.is_empty() {
+            return Elsewhere::Clear;
+        }
+        let (Some(boxes_a), Some(boxes_b)) = (body_a.face_boxes(), body_b.face_boxes()) else {
+            return unknown("cannot be told: their faces cannot be told apart");
+        };
+        // The faces that take part in the split, and those clear of it.
+        let sides = |boxes: &[Aabb3], leaving: &Aabb3| -> (Vec<usize>, Vec<usize>) {
+            let (at, clear): (Vec<_>, Vec<_>) = boxes.iter().enumerate().partition(|(_, face)| face.meets(leaving));
+            let index = |faces: Vec<(usize, &Aabb3)>| faces.into_iter().map(|(i, _)| i).collect();
+            (index(at), index(clear))
+        };
+        let ((at_a, clear_a), (at_b, clear_b)) = (sides(&boxes_a, &from_a.leaving), sides(&boxes_b, &from_b.leaving));
+        let (all_a, all_b): (Vec<usize>, Vec<usize>) = ((0..boxes_a.len()).collect(), (0..boxes_b.len()).collect());
+        let mut nearest: Option<BodyDistance> = None;
+        for (faces, to) in [(&clear_a, &all_b), (&all_a, &clear_b)] {
+            if faces.is_empty() || to.is_empty() {
+                continue;
+            }
+            let Ok(Some(found)) = kernel::faces_closest(body_a, faces, body_b, to) else {
+                return unknown("could not be measured");
+            };
+            if nearest.is_none_or(|n| found.distance < n.distance) {
+                nearest = Some(found);
+            }
+        }
+        if let Some(found) = nearest.filter(|n| n.distance < gap) {
+            return Elsewhere::Near(found);
+        }
+        // Two faces that both take part in the split touch there, so they do not say how near they
+        // come anywhere else.
+        let within =
+            |p: Vec3, faces: &[usize], boxes: &[Aabb3], by: f64| faces.iter().filter_map(|&i| boxes.get(i)).any(|b| b.inflated(by).contains(p));
+        let hidden = [(&from_a, ra), (&from_b, rb)].iter().any(|(from, radius)| {
+            let (own, reach) = (from.step + margin, radius + gap + from.step + margin);
+            let (in_a, in_b) = if std::ptr::eq(*from, &from_a) { (own, reach) } else { (reach, own) };
+            from.again.iter().any(|&p| within(p, &at_a, &boxes_a, in_a) && within(p, &at_b, &boxes_b, in_b))
+        });
+        if hidden { unknown("cannot be measured: it is between faces that also meet at the split") } else { Elsewhere::Clear }
+    }
+
+    /// The centreline of `body`'s cable, where the body stands.
     fn line<'l>(&self, body: &'l CableLine) -> Option<&'l [Vec3]> {
         const STEPS: usize = 64;
-        let laid = || solidcraft_doc::cable_centreline_now(&self.s.doc, self.s.doc.cable_route(body.route)?, body.corner_radius, STEPS).ok();
+        let laid = || {
+            let moved = body.moved?;
+            let line = solidcraft_doc::cable_centreline_now(&self.s.doc, self.s.doc.cable_route(body.route)?, body.corner_radius, STEPS).ok()?;
+            Some(line.into_iter().map(|p| solidcraft_doc::apply_point(&moved, p)).collect())
+        };
         body.line.get_or_init(laid).as_deref()
     }
 
-    /// Where the cables of bodies `a` and `b` join: a branch and the route it starts from, or two
-    /// branches that start from one place.
-    fn junction(&self, a: &str, b: &str) -> Option<Junction> {
+    /// The split the cables of bodies `a` and `b` share, where the bodies stand: a branch and the
+    /// route it starts from, or two branches that start from one place. `None` as well where the
+    /// bodies were moved apart, so the split is not one place any more.
+    fn joined(&self, a: &str, b: &str) -> Option<Joined<'_>> {
+        /// How near the two bodies' splits must be, in mm: moves made alike round less than this.
+        const SAME_SPLIT: f64 = 1e-6;
         let (body_a, body_b) = (self.bodies.get(a)?, self.bodies.get(b)?);
         let doc = &self.s.doc;
         let (ra, rb) = (doc.cable_route(body_a.route)?, doc.cable_route(body_b.route)?);
@@ -1249,13 +1331,20 @@ impl<'a> CableJunctions<'a> {
             _ => return None,
         };
         let parent = doc.cable_route(route)?;
-        let split = anchor_at(self.s, doc.route_split_anchor(RouteBranch { route, anchor })?, false).ok()?;
-        let half_width = |r: &CableRoute| match r.section {
-            Some(RouteSection::Ribbon { width, thickness }) => 0.5 * cad_geom::vector::length([width, thickness, 0.0]),
+        let laid = anchor_at(self.s, doc.route_split_anchor(RouteBranch { route, anchor })?, false).ok()?;
+        let split = solidcraft_doc::apply_point(body_a.moved.as_ref()?, laid);
+        if split.dist(solidcraft_doc::apply_point(body_b.moved.as_ref()?, laid)) > SAME_SPLIT {
+            return None;
+        }
+        let radius = |r: &CableRoute| match r.section {
+            Some(RouteSection::Ribbon { width, thickness }) => ribbon_radius(width, thickness),
             None => r.od.unwrap_or(0.0) * 0.5,
         };
-        let (wa, wb) = (half_width(ra), half_width(rb));
-        let (min, max) = solidcraft_feature_route::junction_box(self.line(body_a)?, self.line(body_b)?, wa, wb, split)?;
-        Some(Junction { label: format!("cable branch junction ({} anchor {anchor})", parent.name), min, max, margin: 0.02 * (wa + wb) })
+        Some(Joined {
+            label: format!("cable branch junction ({} anchor {anchor})", parent.name),
+            split,
+            lines: [self.line(body_a)?, self.line(body_b)?],
+            radii: [radius(ra), radius(rb)],
+        })
     }
 }

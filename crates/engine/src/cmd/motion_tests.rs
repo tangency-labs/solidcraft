@@ -6006,6 +6006,32 @@ fn a_resourced_link_breaks_the_routes_anchor() {
     );
     let listed = run(&mut s, "route.list", json!({}));
     assert_eq!(listed["routes"][0]["anchors"][1]["state"], "at", "{listed}");
+    // A branch to the nested part, off a trunk of the host's own, whose slider moves neither.
+    for (name, corner) in [("Base", [50, 0, 0]), ("Slide", [50, 20, 0])] {
+        run(&mut s, "component.create", json!({"name": name}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": corner}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+    }
+    let base = occ(&s, "Base");
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    run(&mut s, "joint.create", json!({"type": "slider", "a": {"face": [55, 10, 5]}, "b": {"face": [55, 20, 5]}, "name": "Out"}));
+    let host = |x: i32| json!({"occurrence": "root", "point": [x, 5, 5]});
+    run(&mut s, "route.create", json!({"name": "Trunk", "anchors": [host(-50), host(-15)]}));
+    run(
+        &mut s,
+        "route.create",
+        json!({"name": "Branch", "from": {"route": "Trunk", "anchor": 1}, "anchors": [{"occurrence": "NestedPart:1", "point": [5, 5, 5]}]}),
+    );
+    let segments = |s: &mut Session, motion: Value| {
+        let mut call = json!({"route": "Trunk"});
+        call.as_object_mut().unwrap().extend(motion.as_object().unwrap().clone());
+        let checked = run(s, "route.check", call);
+        let segments = checked["branch"]["harness"]["segments"].as_array().unwrap();
+        (segments.len(), segments[1]["segment_mm"].clone())
+    };
+    let (still, driven) = (json!({"current_pose": true}), json!({"joint": "Out", "from": 0, "to": 5, "samples": 2}));
+    assert_eq!(segments(&mut s, still.clone()), (2, json!([20.0])));
+    assert_eq!(segments(&mut s, driven.clone()), (2, json!([20.0, 20.0])));
     // A different source, its parts sharing the first one's ids, replaces the link under the
     // same host component: every path and component id stays, the geometry changes.
     let other = dir.join("other.sc");
@@ -6014,6 +6040,9 @@ fn a_resourced_link_breaks_the_routes_anchor() {
     let listed = run(&mut s, "route.list", json!({}));
     assert_eq!(listed["routes"][0]["anchors"][1]["state"], "broken", "{listed}");
     assert_eq!(listed["routes"][0]["anchors"][1]["reason"], "source", "{listed}");
+    // The trunk's check keeps the branch in its harness, without the length the old part gave it.
+    assert_eq!(segments(&mut s, still), (2, json!([null])));
+    assert_eq!(segments(&mut s, driven), (2, json!([null, null])));
     let _ = std::fs::remove_dir_all(&dir);
 
     /// A source design with one nested part, its box `size` mm long, named for the file it
@@ -8954,8 +8983,8 @@ fn y_harness_branch_acceptance_lengths_motion_and_junction_checks() {
     // Driving the slider joint +10 mm along Y moves the split point to [120, 10, 0] for all three
     // routes and rebuilds all three bodies cleanly with zero false clashes.
     let motion_check = run(&mut s, "route.check", json!({"route": "Trunk", "joint": "SlideY", "from": 10, "to": 20, "samples": 2}));
-    let moved_trunk = Vec3::new(120.0, 10.0, 0.0).len();
-    let moved_bx = Vec3::new(80.0, 10.0, 0.0).len();
+    let moved_trunk = 14_500.0_f64.sqrt(); // 120² + 10²
+    let moved_bx = 6_500.0_f64.sqrt(); // 80² + 10²
     let moved_by = 50.0;
     let total_moved = moved_trunk + moved_bx + moved_by;
     assert!((motion_check["branch"]["harness"]["total_segment_mm"][1].as_f64().unwrap() - total_moved).abs() < 1e-6, "{motion_check}");
@@ -8978,9 +9007,9 @@ fn y_harness_branch_acceptance_lengths_motion_and_junction_checks() {
     }
     let shown = s.shown_routes();
     assert_eq!(shown.len(), 3);
-    assert!((shown[0].1[1] - Vec3::new(120.0, 10.0, 0.0)).len() < 1e-6);
-    assert!((shown[1].1[0] - Vec3::new(120.0, 10.0, 0.0)).len() < 1e-6);
-    assert!((shown[2].1[0] - Vec3::new(120.0, 10.0, 0.0)).len() < 1e-6);
+    for split in [shown[0].1[1], shown[1].1[0], shown[2].1[0]] {
+        assert!((split.x - 120.0).abs() < 1e-6 && (split.y - 10.0).abs() < 1e-6 && split.z.abs() < 1e-6, "{split:?}");
+    }
 
     // The CableBody for BranchY shortened from 60 mm to 50 mm as the split moved.
     let vol_by = crate::kernel::measure(&s.model.state().body("BranchYBody").unwrap().body).unwrap().volume;
@@ -9024,6 +9053,64 @@ fn a_branch_collision_away_from_the_split_is_still_flagged() {
     let clear = run(&mut s, "inspect.clearance", json!({"bodies": ["TrunkBody", "LoopBody"]}));
     assert_eq!(clear["overlaps"].as_array().map(Vec::len), Some(1), "remote collision must stay in overlaps: {clear}");
     assert!(clear.get("intended").is_none(), "{clear}");
+}
+
+/// A split says nothing about the rest of the two cables: a branch that loops back to 1 mm off
+/// its trunk is too near it at 2 mm of clearance, and one that stays 3 mm off is not.
+#[test]
+fn a_branch_that_comes_back_near_its_trunk_is_reported_beside_the_split() {
+    for (end, gap) in [(3, Some(1.0)), (5, None)] {
+        let mut s = Session::default();
+        let at = |x: i32, y: i32| json!({"occurrence": "root", "point": [x, y, 0]});
+        let corner = |x: i32, y: i32| json!({"occurrence": "root", "point": [x, y, 0], "round": true, "radius": 8});
+        run(&mut s, "route.create", json!({"name": "Trunk", "od": 4, "anchors": [at(0, 0), at(120, 0)]}));
+        run(
+            &mut s,
+            "route.create",
+            json!({"name": "Back", "od": 4, "from": {"route": "Trunk", "anchor": 1}, "anchors": [corner(120, 30), corner(60, 30), at(60, end)]}),
+        );
+        run(&mut s, "route.body", json!({"route": "Trunk", "body_name": "TrunkBody"}));
+        run(&mut s, "route.body", json!({"route": "Back", "body_name": "BackBody"}));
+        for bodies in [["TrunkBody", "BackBody"], ["BackBody", "TrunkBody"]] {
+            let clear = run(&mut s, "inspect.clearance", json!({"bodies": bodies, "clearance": 2.0}));
+            assert_eq!((&clear["overlaps"], &clear["unchecked_count"]), (&json!([]), &json!(0)), "{clear}");
+            assert_eq!(clear["intended"].as_array().map(Vec::len), Some(1), "the split itself: {clear}");
+            let near = clear["near"].as_array().unwrap();
+            let Some(gap) = gap else {
+                assert!(near.is_empty(), "{clear}");
+                continue;
+            };
+            assert_eq!(near.len(), 1, "{clear}");
+            assert!((near[0]["distance_mm"].as_f64().unwrap() - gap).abs() < 1e-6, "{clear}");
+            // `from` is on `a`, whichever of the two that is.
+            let trunk = if near[0]["a"] == "TrunkBody" { "from" } else { "to" };
+            assert!((near[0][trunk][1].as_f64().unwrap() - 2.0).abs() < 1e-6, "{clear}");
+        }
+    }
+}
+
+/// Cable bodies moved together after they were made still join at the split, where they stand now;
+/// one moved off by itself has left it.
+#[test]
+fn a_split_goes_with_the_cable_bodies_moved_together() {
+    let mut s = Session::default();
+    let at = |x: i32, y: i32| json!({"occurrence": "root", "point": [x, y, 0]});
+    run(&mut s, "route.create", json!({"name": "Trunk", "od": 4, "anchors": [at(0, 0), at(100, 0), at(200, 0)]}));
+    run(&mut s, "route.create", json!({"name": "Branch", "od": 4, "from": {"route": "Trunk", "anchor": 1}, "anchors": [at(100, 80)]}));
+    run(&mut s, "route.body", json!({"route": "Trunk", "body_name": "TrunkBody"}));
+    run(&mut s, "route.body", json!({"route": "Branch", "body_name": "BranchBody"}));
+    let bodies = json!(["TrunkBody", "BranchBody"]);
+    run(&mut s, "solid.move", json!({"bodies": bodies, "translate": [15, 40, 25]}));
+    let found = run(&mut s, "inspect.interference", json!({"bodies": bodies}));
+    assert_eq!(found["interferences"][0]["intent"], "intended: cable branch junction (Trunk anchor 1)", "{found}");
+    let clear = run(&mut s, "inspect.clearance", json!({"bodies": bodies, "clearance": 2.0}));
+    assert_eq!((&clear["overlaps"], &clear["near"], &clear["unchecked_count"]), (&json!([]), &json!([]), &json!(0)), "{clear}");
+
+    run(&mut s, "solid.move", json!({"bodies": ["TrunkBody"], "translate": [0, 30, 0]}));
+    let found = run(&mut s, "inspect.interference", json!({"bodies": bodies}));
+    assert_eq!(found["interferences"][0]["intent"], "unintended", "the trunk crosses the branch now: {found}");
+    let clear = run(&mut s, "inspect.clearance", json!({"bodies": bodies}));
+    assert_eq!(clear["overlaps"].as_array().map(Vec::len), Some(1), "{clear}");
 }
 
 /// Branching guards: cycles (self, direct, indirect), out-of-range split anchors, deleting a
@@ -9254,6 +9341,30 @@ fn a_harness_total_is_missing_where_a_branch_cannot_be_laid() {
     let harness = &checked["branch"]["harness"];
     assert_eq!(harness["segments"].as_array().map(Vec::len), Some(3), "{checked}");
     assert_eq!(harness["total_segment_mm"], json!([null]), "{checked}");
+}
+
+/// Lengths that reach are not enough: a branch pulled straight cannot leave its anchor the way it
+/// is directed, so it has no length, and neither has what it is counted in.
+#[test]
+fn a_branch_that_cannot_turn_the_way_its_anchor_points_has_no_length() {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "route.create",
+        json!({"name": "Trunk", "anchors": [{"occurrence": "root", "point": [0, 0, 0]}, {"occurrence": "root", "point": [100, 0, 0]}]}),
+    );
+    let end = |direction: Value| json!([{"occurrence": "root", "point": [150, 0, 0], "direction": direction}]);
+    let from = json!({"route": "Trunk", "anchor": 1});
+    run(&mut s, "route.create", json!({"name": "Taut", "from": from, "lengths": [50], "anchors": end(json!([0, 1, 0]))}));
+    let checked = run(&mut s, "route.check", json!({"route": "Trunk", "current_pose": true}));
+    let harness = &checked["branch"]["harness"];
+    assert_eq!(harness["segments"][1]["segment_mm"], json!([null]), "{checked}");
+    assert_eq!(harness["segments"][1]["conductor_mm"], json!([null]), "{checked}");
+    assert_eq!(harness["total_segment_mm"], json!([null]), "{checked}");
+    // Directed the way it runs, it does have one.
+    run(&mut s, "route.edit", json!({"route": "Taut", "lengths": [50], "anchors": end(json!([1, 0, 0]))}));
+    let checked = run(&mut s, "route.check", json!({"route": "Trunk", "current_pose": true}));
+    assert_eq!(checked["branch"]["harness"]["total_segment_mm"], json!([150.0]), "{checked}");
 }
 
 /// A grounded bracket whose block is modelled off the component's own origin — its world

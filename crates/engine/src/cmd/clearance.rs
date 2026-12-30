@@ -19,6 +19,7 @@ use solidcraft_kernel::{BodyDistance, DistanceShape, KernelFormMask};
 
 use super::CommandSpec;
 use super::interference::{BothOrders, CheckedOrder};
+use super::motion::{CableJunctions, Elsewhere};
 use crate::params::{bad, num, str_, string_list};
 use crate::schema::clearance::{
     Clearance as ClearanceReply, ClearanceParams, IntendedPair, MAX_CLEARANCE, MAX_NEAREST, NearPair, Neighbour, Overlap, OverlapBounds,
@@ -1090,8 +1091,33 @@ pub(super) fn clearance(s: &Session, p: &Value, cmd: &str, pairs_asked: Option<&
     // meeting right at their shared branch split anchor (#32650), are listed apart.
     // A review names the contact that is the pair's decision.
     let (declared, reviewed) = (super::interference::Declared::new(s), pairs_asked.is_some());
-    let cable_junctions = super::motion::CableJunctions::new(s, &st);
+    let cable_junctions = CableJunctions::new(s, &st);
     let mut intended = Vec::new();
+    // A split says nothing about the rest of the two cables (#44956): where they come near each
+    // other again is measured away from it.
+    let (mut near_elsewhere, mut unread_elsewhere) = (Vec::new(), Vec::new());
+    let mut check_elsewhere = |a: &str, b: &str| {
+        let (Some(&i), Some(&j)) = (solid_by_name.get(a), solid_by_name.get(b)) else { return };
+        let (Some(x), Some(y)) = (solid.get(i), solid.get(j)) else { return };
+        if gap <= 0.0 {
+            return;
+        }
+        match cable_junctions.elsewhere((a, &x.body), (b, &y.body), gap) {
+            Elsewhere::Clear => {}
+            Elsewhere::Near(d) => near_elsewhere.push(NearPair {
+                a: a.to_string(),
+                b: b.to_string(),
+                distance_mm: if d.distance < tolerance { 0.0 } else { d.distance },
+                from: d.from.into(),
+                to: d.to.into(),
+                overlap_mm3: None,
+                exact: (!d.exact).then_some(false),
+            }),
+            Elsewhere::Unknown(reason) => {
+                unread_elsewhere.push(Unchecked { a: a.to_string(), b: Some(b.to_string()), reason, distance_mm: None, exact: None });
+            }
+        }
+    };
     let overlaps: Vec<_> = overlaps
         .into_iter()
         .filter(|o| {
@@ -1111,6 +1137,7 @@ pub(super) fn clearance(s: &Session, p: &Value, cmd: &str, pairs_asked: Option<&
             if !declared.has_undone_decision(&o.a, &o.b)
                 && let Some(reason) = cable_junctions.why_overlap(&o.a, &o.b, o.bbox.min, o.bbox.max)
             {
+                check_elsewhere(&o.a, &o.b);
                 intended.push(IntendedPair {
                     a: o.a.clone(),
                     b: o.b.clone(),
@@ -1125,7 +1152,7 @@ pub(super) fn clearance(s: &Session, p: &Value, cmd: &str, pairs_asked: Option<&
             true
         })
         .collect();
-    let near: Vec<_> = near
+    let mut near: Vec<_> = near
         .into_iter()
         .filter(|n| {
             if let Some(d) = declared.declaration(&n.a, &n.b, reviewed) {
@@ -1144,6 +1171,7 @@ pub(super) fn clearance(s: &Session, p: &Value, cmd: &str, pairs_asked: Option<&
             if !declared.has_undone_decision(&n.a, &n.b)
                 && let Some(reason) = cable_junctions.why_near(&n.a, &n.b, n.from, n.to, n.distance_mm)
             {
+                check_elsewhere(&n.a, &n.b);
                 intended.push(IntendedPair {
                     a: n.a.clone(),
                     b: n.b.clone(),
@@ -1158,6 +1186,11 @@ pub(super) fn clearance(s: &Session, p: &Value, cmd: &str, pairs_asked: Option<&
             true
         })
         .collect();
+    if !near_elsewhere.is_empty() {
+        near.append(&mut near_elsewhere);
+        near.sort_by(|x, y| x.distance_mm.total_cmp(&y.distance_mm));
+    }
+    unchecked.append(&mut unread_elsewhere);
     let unchecked_count = unchecked.len();
     let ms = started.elapsed().as_secs_f64() * 1000.0;
     // One body and nothing to check it against: empty lists must not read as "clear" (#26389).

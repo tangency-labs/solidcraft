@@ -7,7 +7,7 @@ pub mod shape;
 
 use std::f64::consts::PI;
 
-use cad_geom::polyline::{polyline_fraction_at, polyline_point_at};
+use cad_geom::cable_split::{Laid, laid_length};
 use cad_geom::vector::{EFF_ZERO_SQ, angle_between};
 use cad_values::Vec3;
 use solidcraft_math::Vec3Geom;
@@ -342,7 +342,7 @@ pub fn prefix_length(pose: &[Vec3], corners: &[(usize, f64)], up_to: usize) -> O
         return Some(0.0);
     }
     if corners.is_empty() {
-        return Some(spans_of(&pose[..=up_to]).into_iter().map(|(_, len)| len).sum());
+        return Some(laid_length(pose[..=up_to].iter().map(|&p| Laid::Point(p))));
     }
     valid_corners(pose.len(), corners)?;
     if corners.iter().any(|&(corner, _)| corner == up_to) {
@@ -355,80 +355,11 @@ pub fn prefix_length(pose: &[Vec3], corners: &[(usize, f64)], up_to: usize) -> O
     if up_to + 1 == pose.len() {
         return Some(total);
     }
-    let mut cursor = pose[0];
-    let mut acc = 0.0;
-    for i in 1..=up_to {
-        if let Some(arc) = &built[i] {
-            acc += cad_geom::vector::length((arc.from - cursor).into());
-            acc += arc.radius * arc.sweep;
-            cursor = arc.to;
-        } else {
-            acc += cad_geom::vector::length((pose[i] - cursor).into());
-            cursor = pose[i];
-        }
-    }
-    Some(acc)
-}
-
-/// How far along each cable from a split, in sums of the two radii, the cables may still touch
-/// and be one junction: a branch leaving at about 7° or more parts from its trunk within this.
-const JUNCTION_LENGTH: f64 = 8.0;
-
-/// The steps a junction is walked in, in sums of the two radii.
-const JUNCTION_STEP: f64 = 0.125;
-
-/// The box that holds all of the overlap two round cables along `a` and `b` (centrelines, with
-/// radii `ra` and `rb`) have where they part at `split`: along each, the unbroken stretch through
-/// the split that lies within both radii of the other cable, widened by the cable's own radius.
-/// An overlap that reaches past it is the two meeting again somewhere else.
-///
-/// `None` where they do not touch at the split, or do not part there: they still touch
-/// [`JUNCTION_LENGTH`] along, or up to an end of one more than twice both radii away (a branch
-/// laid back inside its trunk).
-pub fn junction_box(a: &[Vec3], b: &[Vec3], ra: f64, rb: f64, split: Vec3) -> Option<(Vec3, Vec3)> {
-    let apart = ra + rb;
-    if !(ra >= 0.0 && rb >= 0.0 && apart > 0.0 && apart.is_finite()) || a.iter().chain(b).any(|p| !p.is_finite()) {
-        return None;
-    }
-    let (min_a, max_a) = parting_stretch(a, b, apart, split)?;
-    let (min_b, max_b) = parting_stretch(b, a, apart, split)?;
-    let wide = |r: f64| Vec3::new(r, r, r);
-    Some(((min_a - wide(ra)).max(min_b - wide(rb)), (max_a + wide(ra)).min(max_b + wide(rb))))
-}
-
-/// The bounds of the stretch of `line` through `split` that lies within `apart` of `other`
-/// ([`junction_box`]), out to the first step past it.
-fn parting_stretch(line: &[Vec3], other: &[Vec3], apart: f64, split: Vec3) -> Option<(Vec3, Vec3)> {
-    let total: f64 = spans_of(line).iter().map(|(_, len)| len).sum();
-    let start = polyline_fraction_at(line, split)? * total;
-    let at = |along: f64| polyline_point_at(line, along / total);
-    let touches = |p: Vec3| Some(p.dist(polyline_point_at(other, polyline_fraction_at(other, p)?)?) <= apart);
-    let first = at(start)?;
-    if !touches(first)? {
-        return None;
-    }
-    let (mut min, mut max) = (first, first);
-    let steps = (JUNCTION_LENGTH / JUNCTION_STEP) as usize;
-    for (way, room) in [(-1.0, start), (1.0, total - start)] {
-        let mut parted = false;
-        for k in 1..=steps {
-            let step = k as f64 * JUNCTION_STEP * apart;
-            let p = at(start + way * step.min(room))?;
-            (min, max) = (min.min(p), max.max(p));
-            if !touches(p)? {
-                parted = true;
-                break;
-            }
-            if step >= room {
-                parted = room <= 2.0 * apart;
-                break;
-            }
-        }
-        if !parted {
-            return None;
-        }
-    }
-    Some((min, max))
+    let laid = pose.iter().zip(&built).take(up_to + 1).map(|(&point, corner)| match corner {
+        Some(arc) => Laid::Corner { from: arc.from, to: arc.to, length: arc.radius * arc.sweep },
+        None => Laid::Point(point),
+    });
+    Some(laid_length(laid))
 }
 
 /// One pose's rounded centreline, as the ordered polyline the view draws: each anchor the
@@ -1171,38 +1102,5 @@ mod tests {
         // Up to anchor 3 (full length): 30 + 5*pi/2.
         let full = super::prefix_length(&bent, &corners, 3).unwrap();
         assert!((full - (30.0 + 5.0 * PI / 2.0)).abs() < 1e-12, "{full}");
-    }
-
-    /// A junction's box holds the overlap at the split and no more, whatever the angle and the
-    /// two sizes; cables that do not part at the split have none.
-    #[test]
-    fn a_junction_box_holds_the_split_and_ends_where_the_cables_part() {
-        use cad_geom::det::DetMath;
-        let split = Vec3::new(50.0, 0.0, 0.0);
-        let trunk = [Vec3::ZERO, Vec3::new(100.0, 0.0, 0.0)];
-        let leaving = |deg: f64| {
-            let a = deg.to_radians();
-            [split, split + Vec3::new(a.det_cos(), a.det_sin(), 0.0) * 80.0]
-        };
-        // Square to a 4 mm trunk, a 2 mm branch: 3 mm of touching along each, within a step.
-        let (min, max) = super::junction_box(&trunk, &leaving(90.0), 2.0, 1.0, split).unwrap();
-        assert!(max.y >= 2.0 && max.y <= 2.0 + 1e-9, "the branch leaves the trunk's side: {max:?}");
-        assert!(min.x <= 49.0 && min.x >= 49.0 - 1e-9 && max.x <= 51.0 + 1e-9, "{min:?} {max:?}");
-        // At 20 degrees they part 3 / sin(20) = 8.8 mm along, further than either is wide.
-        let (_, max) = super::junction_box(&trunk, &leaving(20.0), 2.0, 1.0, split).unwrap();
-        assert!(max.x > 50.0 + 8.7 && max.x < 50.0 + 12.0, "{max:?}");
-        // Two branches leaving one split are a junction as well.
-        assert!(super::junction_box(&leaving(90.0), &leaving(45.0), 1.0, 1.0, split).is_some());
-        // Laid along the trunk or back inside it, never touching it there, or of no size: none.
-        assert_eq!(super::junction_box(&trunk, &leaving(3.0), 2.0, 1.0, split), None);
-        assert_eq!(super::junction_box(&trunk, &[split, Vec3::new(30.0, 0.0, 0.0)], 2.0, 1.0, split), None);
-        assert_eq!(super::junction_box(&trunk, &[split, Vec3::new(40.0, 0.0, 0.0)], 2.0, 1.0, split), None);
-        let off = [Vec3::new(50.0, 9.0, 0.0), Vec3::new(50.0, 80.0, 0.0)];
-        assert_eq!(super::junction_box(&trunk, &off, 2.0, 1.0, split), None);
-        assert_eq!(super::junction_box(&trunk, &leaving(90.0), 0.0, 0.0, split), None);
-        // A branch that comes back through the trunk: the box stays at the split.
-        let back = [split, Vec3::new(50.0, 30.0, 0.0), Vec3::new(80.0, 30.0, 0.0), Vec3::new(80.0, -30.0, 0.0)];
-        let (_, max) = super::junction_box(&trunk, &back, 2.0, 1.0, split).unwrap();
-        assert!(max.x < 60.0, "{max:?}");
     }
 }
