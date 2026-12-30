@@ -553,6 +553,7 @@ fn a_curve_with_a_corner_is_refused_naming_the_corner() {
         Err(e) => e.to_string(),
     };
     assert!(e.contains("can't be fitted closely enough; its curves meet at (10, 0, 0) turning by 135.0°"), "{e}");
+    assert!(e.contains("give the curves on either side of it as separate curves"), "{e}");
 }
 
 /// #17053: a boundary surface through two curves that meet at one end (a quarter arc on the

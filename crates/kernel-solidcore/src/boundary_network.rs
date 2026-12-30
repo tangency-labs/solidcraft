@@ -193,7 +193,7 @@ fn describe(r: NetworkSurfaceRefusal, u: &[BoundaryCurve], v: &[BoundaryCurve]) 
             let what = format!("{name} (off by {off:.2e} at the best fit)");
             unsupported(match (joint, field) {
                 (Some((p, angle)), _) => format!(
-                    "{what} can't be fitted closely enough; its curves meet at {} turning by {:.1}°: a curve with a sharp corner, or one that turns very sharply, can't be part of a boundary surface",
+                    "{what} can't be fitted closely enough; its curves meet at {} turning by {:.1}°: a curve with a sharp corner, or one that turns very sharply, can't be part of a boundary surface. To make it a corner of the surface, give the curves on either side of it as separate curves",
                     point_text(Vec3::new(p[0], p[1], p[2])),
                     angle.to_degrees()
                 ),
@@ -1257,6 +1257,23 @@ mod tests {
             m,
             "V1 leaves the face of U1 at 0.50° where it meets it: make V1 tangent to the face there, lower the tangent strength of U1 from 2 toward 1, or set U1 to Position"
         );
+    }
+
+    /// Three lines of a triangle, two of them given as one curve: refused at the corner between
+    /// them, with what to do. Given separately, alone or with the third across them, they build the
+    /// triangle (#17197).
+    #[test]
+    fn a_curve_with_a_corner_is_refused_and_its_pieces_build() {
+        let [a, b, c] = [Vec2::ZERO, Vec2::new(100.0, 0.0), Vec2::new(40.0, 60.0)];
+        let side = |label: &str, p: Vec2, q: Vec2| sketch(label, Plane::XY, vec![Seg2::Line { a: p, b: q }]);
+        let bent = sketch("U1", Plane::XY, vec![Seg2::Line { a, b }, Seg2::Line { a: b, b: c }]);
+        let refused = boundary_surface(&[bent, side("U2", c, a)], &[]).unwrap_err().to_string();
+        assert!(refused.contains("turning by 135.0°") && refused.ends_with("give the curves on either side of it as separate curves"), "{refused}");
+        let sides = [side("U1", a, b), side("U2", b, c)];
+        for across in [&[][..], &[side("V1", c, a)]] {
+            let area = boundary_surface(&sides, across).unwrap().smlib().unwrap().area(1e-8).unwrap();
+            assert!((area - 3000.0).abs() < 1e-3, "{} across: {area}", across.len());
+        }
     }
 
     /// A strength that would fold the surface is named with a lower strength to try: the kernel's
