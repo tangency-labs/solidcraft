@@ -253,6 +253,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&TypedContract::<crate::schema::routes::RouteEditParams>::new())
         .output(output_schema_for::<crate::schema::routes::RouteEdited>)
         .params(routes::EDIT_DOC),
+    CommandSpec::new("route.guide", "Round the Cable by an Edge", crate::checked!("route.guide", routes::guide))
+        .icon("trace")
+        .noundo()
+        .contract(&TypedContract::<crate::schema::routes::RouteGuideReadParams>::new())
+        .output(output_schema_for::<crate::schema::routes::RouteGuided>)
+        .params(routes::GUIDE_DOC),
     CommandSpec::new("route.accept", "Accept Cable Installation", crate::checked!("route.accept", routes::accept))
         .icon("checkpoint")
         .contract(&TypedContract::<crate::schema::routes::RouteAcceptParams>::new())
@@ -981,7 +987,7 @@ fn drive_with_contact_within(
                     }
                     // At rest only where the pairs the bracket closes on are: narrowing can find others
                     // there than the ones first found at rest, still some way off.
-                    let rest = rest_at == Some(lo) && (rest_known || cache.at_rest(&at, &cache.frames(s)?, &hits)?);
+                    let rest = rest_at == Some(lo) && (rest_known || cache.at_rest(&at, &cache.frames(s)?, &hits, &mut spent)?);
                     bracket = Some((lo, b, hits, rest));
                     break;
                 }
@@ -1056,7 +1062,7 @@ fn drive_with_contact_within(
                     // Pairs already at rest at `lo`, as on a held contact: the even spacing's next position is
                     // narrowed to first. Where it is clear, the part runs on along what it rests on, as it does
                     // with every position checked.
-                    rest_known = bad.is_none() && cache.at_rest(&at, &frames, &hits)?;
+                    rest_known = bad.is_none() && cache.at_rest(&at, &frames, &hits, &mut spent)?;
                     if rest_known {
                         rest_at = Some(lo);
                     }

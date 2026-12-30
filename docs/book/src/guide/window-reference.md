@@ -145,6 +145,22 @@ or Canvases folder to show every body, sketch or canvas in it, or to hide them a
 show; **Show All Bodies** / **Hide All Bodies**, **Show All Sketches** / **Hide All Sketches** and
 **Show All Canvases** / **Hide All Canvases** in the folder's menu do the same.
 
+### Visual styles for individual bodies
+
+To see a shaft inside a housing, right-click the housing in the Browser and choose
+**Visual style** → **Wireframe**. The shaft stays shaded and you can pick its faces
+through the housing. To set several bodies at once, select them before opening the menu.
+All placements of the same body share its style.
+
+The design remembers these choices. Choose **Use view style** to clear a body's
+assignment. To compare the whole design in one style, turn off **Use body styles**
+in the navigation bar's **Visual Style** menu. Turn it back on to restore the mix.
+This switch starts on. Bodies without a saved choice always follow the view.
+
+Versions without body styles keep the saved choices by name. Use a version with
+body styles to rename, remove or replace a styled body. Otherwise a choice can
+lose its body or apply to a different body that reuses the name.
+
 ### Opening and closing rows
 
 Right-click the design or a component and choose
@@ -231,6 +247,16 @@ to the left of the cursor, so it stays in view.
 
 ### Edges on shaded views
 
+On the navigation bar, open **Visual style** and choose **Shaded with edges**.
+Open the menu again and use **Tangent edges** to choose how the lines where a
+fillet meets its neighbours appear. **Visible** draws them normally, **Faint**
+draws light continuous lines and **Hidden** leaves them out. Sharp edges, hole
+rims and outlines stay visible. You can still select a hidden tangent edge.
+
+**Show hidden edges** reveals edges behind faces and restores normal tangent
+lines. Choosing **Faint** or **Hidden** switches off hidden edges. The style
+carries over to the next session and leaves drawing views unchanged.
+
 Shaded views omit certified smooth joins between spline spans on extruded
 walls. Real creases, cap outlines and authored face splits remain visible.
 Wireframe retains its edge presentation, and hiding a join does not remove its CAD
@@ -297,6 +323,11 @@ where the centre is too far away for your zoom. Other planar edges face you at t
 A finished sketch curve uses its sketch plane, even for an open line. In its right-click menu, **Normal to Selection** keeps your zoom and **Look At**
 frames the whole sketch. A spatial curve without a known plane has no single viewing direction.
 Repeat to flip sides while keeping scale and projection.
+
+To choose which side is at the top of the screen, pick a flat face or a straight edge second:
+click the face to look at, then **Ctrl**-click the one for the top. The second face's outside
+points up, or the edge runs upwards, also after the view flips. A second pick that points
+straight at you or away from you changes nothing, and neither do further picks.
 
 With **SolidWorks (Middle orbit, Shift zoom)**, right-click a planar face, supported
 edge or finished sketch curve and choose **Normal to Selection** to use Look At.

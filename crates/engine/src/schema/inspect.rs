@@ -77,6 +77,11 @@ pub struct ScriptTypesResult {
 pub struct BodyListParams {
     /// The body, by name.
     pub body: String,
+    /// A feature, by id or name: list the body as it was right after that feature, from the
+    /// state the history holds, without moving the history marker. Not past the history marker.
+    /// Default: the body at the history marker.
+    #[serde(default)]
+    pub at: Option<super::types::IdOrName>,
 }
 
 /// Maximum points in one exact classification or distance request.

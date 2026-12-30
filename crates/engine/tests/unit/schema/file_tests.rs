@@ -20,6 +20,7 @@ fn schemas_and_the_key_check_agree() {
         &[
             "ap242_edition",
             "bodies",
+            "check_uncertainty",
             "face_names",
             "instance_suffix",
             "named_selections",
@@ -75,6 +76,7 @@ fn schemas_and_the_key_check_agree() {
             "effort",
             "exact_brep",
             "expand_linked",
+            "face_ids",
             "flat_faces",
             "floating_base",
             "follower_margin",
