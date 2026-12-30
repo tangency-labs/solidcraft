@@ -4648,6 +4648,7 @@ mod tests {
             notices: Vec::new(),
             region: Vec::new(),
             touches: Default::default(),
+            as_saved: false,
         };
         let model = saved_model(vec![part.clone()]).with_weld_beads(vec![beads]);
         let (first, written) = saved(&model)?;
