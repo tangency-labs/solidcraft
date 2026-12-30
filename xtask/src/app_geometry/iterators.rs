@@ -66,8 +66,9 @@ fn item(expr: &Expr) -> Option<Item> {
         Expr::Paren(p) => item(&p.expr),
         Expr::Range(_) => Some(Item::Index),
         Expr::MethodCall(m) => match m.method.to_string().as_str() {
-            "iter" | "iter_mut" | "into_iter" | "windows" | "array_windows" | "chunks" | "chunks_mut" | "chunks_exact" | "chunks_exact_mut"
-            | "rchunks" | "rchunks_mut" | "rchunks_exact" | "rchunks_exact_mut" => Some(Item::Element),
+            "into_iter" => Some(item(&m.receiver).unwrap_or(Item::Element)),
+            "iter" | "iter_mut" | "windows" | "array_windows" | "chunks" | "chunks_mut" | "chunks_exact" | "chunks_exact_mut" | "rchunks"
+            | "rchunks_mut" | "rchunks_exact" | "rchunks_exact_mut" => Some(Item::Element),
             "enumerate" => Some(Item::Pair(Box::new((Item::Index, item(&m.receiver)?)))),
             "zip" => Some(Item::Pair(Box::new((item(&m.receiver)?, item(m.args.first()?).unwrap_or(Item::Element))))),
             "copied" | "cloned" | "rev" | "take" | "skip" | "take_while" | "skip_while" | "step_by" | "cycle" | "chain" | "filter" | "inspect"

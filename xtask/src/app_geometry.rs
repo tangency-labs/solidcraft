@@ -876,7 +876,7 @@ fn site_name(site: &str) -> &str {
 }
 
 /// Match lines that moved with their file, each source used at most once.
-fn moved_from<'a>(listed: &[Line<'a>], before: &'a [Line<'a>], found: &Sites, dirs: &[&str]) -> BTreeMap<&'a str, &'a Line<'a>> {
+fn moved_from<'a>(listed: &[Line<'a>], before: &'a [Line<'a>], found: &Sites, dirs: &[&str], include_local: bool) -> BTreeMap<&'a str, &'a Line<'a>> {
     let mut taken = BTreeSet::new();
     let mut moves = BTreeMap::new();
     for (site, _) in listed {
@@ -887,7 +887,7 @@ fn moved_from<'a>(listed: &[Line<'a>], before: &'a [Line<'a>], found: &Sites, di
         // A site still present or listed at its source has not moved.
         let from = before.iter().find(|(b, _)| {
             site_name(b) == site_name(site)
-                && crate_of(b, dirs) != krate
+                && (include_local || crate_of(b, dirs) != krate)
                 && !taken.contains(b)
                 && !found.contains_key(*b)
                 && !listed.iter().any(|(l, _)| l == b)
@@ -906,7 +906,11 @@ fn moved_in(listed: &[Line<'_>], moves: &BTreeMap<&str, &Line<'_>>, dirs: &[&str
     let mut raised = Vec::new();
     for (site, ops) in listed {
         if let Some((b, was)) = moves.get(site) {
-            let e = n.entry(crate_of(site, dirs).to_owned()).or_default();
+            let krate = crate_of(site, dirs);
+            if crate_of(b, dirs) == krate {
+                continue;
+            }
+            let e = n.entry(krate.to_owned()).or_default();
             e.0 += 1;
             e.1 += ops.values().sum::<usize>();
             let gained: Vec<String> = ops
@@ -988,7 +992,7 @@ fn grade(list: &str, found: &BTreeMap<String, Ops>, base: Base<'_>, dirs: &[&str
                 }
             }
         }
-        let moves = moved_from(&listed, &sources, found, dirs);
+        let moves = moved_from(&listed, &sources, found, dirs, initial_arrays.is_some());
         // When introducing arrays, discount only reads already measured at the same base
         // site. An operation absent from the ledger (e.g. tan) is still subject to growth.
         let mut growth = now.clone();
@@ -1213,6 +1217,9 @@ mod tests {
             fn dot(a: &[f64], b: &[f64]) -> f64 { a.iter().zip(b).map(|(&x, &y)| x * y).sum() }
             fn rest(a: &[f64], b: &[f64]) { a.iter().zip(b).map(|(x, .., y)| *x * *y); }
             fn bound(a: &[f64]) { a.iter().enumerate().map(|pair @ (_, x)| (pair.0 * pair.0, *x * *x)); }
+            fn converted(a: [f64; 2]) { a.into_iter().map(|x| x * x); }
+            fn range(n: usize) { (0..n).into_iter().map(|i| i * i); }
+            fn numbered(a: &[f64]) { a.iter().enumerate().into_iter().map(|(i, x)| (i * i, x * x)); }
             fn wrapped(a: &[f64]) { a.iter().map((|x| *x * *x)); }
             fn add(a: &mut [f64], b: &[f64]) { a.iter_mut().enumerate().for_each(|(i, x)| *x += b[i]); }
             fn sum(a: &[f64]) -> f64 { a.iter().fold(0.0, |acc, x| acc + x * x) }
@@ -1224,10 +1231,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(s["insert"], ops(&[("arrays", 3)]), "the division, the knot difference and the weighted sum");
-        for name in ["dot", "rest", "bound", "wrapped", "add", "sum"] {
+        for name in ["dot", "rest", "bound", "converted", "numbered", "wrapped", "add", "sum"] {
             assert_eq!(s[name], ops(&[("arrays", 1)]), "{name}");
         }
-        assert_eq!(s.len(), 7, "{s:?}");
+        assert_eq!(s.len(), 9, "{s:?}");
     }
 
     #[test]
@@ -1330,6 +1337,9 @@ mod tests {
         let moved = "crates/ui-egui/src/a.rs:tilt arrays=1\n";
         let mut now = Sites::from([("crates/ui-egui/src/a.rs:tilt".to_owned(), old[BOTH[0]].clone())]);
         let check = |list: &str, sites: &Sites| grade(list, sites, at(&old, Some("")), &DIRS, &Ceilings::new());
+        let local = Sites::from([("crates/doc/src/new/a.rs:tilt".to_owned(), old[BOTH[0]].clone())]);
+        assert!(check("crates/doc/src/new/a.rs:tilt arrays=1", &local).is_ok());
+        assert!(check("crates/doc/src/new/a.rs:tilt arrays=2", &local).unwrap_err().contains("GREW: crates/doc"));
         assert!(check(moved, &now).is_ok());
         assert!(check(&format!("crates/kernel/src/a.rs:tilt arrays=1\n{moved}"), &now).unwrap_err().contains("GREW"));
         now.extend(old.clone());
