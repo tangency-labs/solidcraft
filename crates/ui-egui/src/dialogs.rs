@@ -13885,6 +13885,18 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                             params["targets"] = json!([]);
                         }
                     }
+                    // Still at the saved place over an opening, and still cutting that body.
+                    if params.get("position").is_some()
+                        && let [Sel::Face { body, point, .. }] = sels(d, 0)
+                        && body.is_empty()
+                        && let Some(place) = d.extra.get("place_body").filter(|place| place["point"] == pt3(*point))
+                    {
+                        let cut = resolve_sel_body_names(&s.doc, &s.model.state(), &targets_input.items);
+                        let all = params.get("participants").is_some_and(|names| *names == json!(["*"]));
+                        if all || cut.iter().any(|name| place["body"] == json!(name) || place["definition"] == json!(name)) {
+                            params["body"] = place["body"].clone();
+                        }
+                    }
                 }
                 out.push(("solid.hole".to_string(), params));
             }
@@ -15057,6 +15069,20 @@ fn hole_place_sel(s: &Session, f: &solidcraft_engine::doc::Feature, p: Vec3) -> 
         Some(Sel::Face { body, index, point }) => (Sel::Face { body, index, point }, point),
         _ => bare,
     }
+}
+
+/// A hole shown at its place alone (`pick`, over an opening: no face says which body it is on), with
+/// the body it cuts: sent along while that place stays, so OK reads the place in that body's frame,
+/// not in the one of the component the hole was made in. `None` when the hole names no body.
+fn hole_place_body(s: &Session, f: &solidcraft_engine::doc::Feature, pick: &Sel) -> Option<Value> {
+    let Sel::Face { body, point, .. } = pick else { return None };
+    if !body.is_empty() || (f.participants.is_empty() && f.participant_features.is_empty()) {
+        return None;
+    }
+    let cut = solidcraft_engine::doc::hole_target_names(&s.model.state(), f);
+    let world = crate::open_meshing::session_world(s);
+    let own = world.bodies.iter().find(|b| cut.iter().any(|name| name == b.definition_name()))?;
+    Some(json!({"point": pt3(*point), "body": own.name, "definition": own.definition_name()}))
 }
 
 /// Where the model shows the sketch point the Single hole `f` follows, while its sketch has it.
@@ -16842,6 +16868,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     } else {
                         hole_place_sel(s, &f, at)
                     };
+                    d.extra.extend(hole_place_body(s, &f, &pick).map(|body| ("place_body".to_string(), body)));
                     if let Some(inp) = d.inputs.first_mut() {
                         inp.items = vec![pick];
                     }
@@ -16878,6 +16905,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                         );
                         hole_place_sel(s, &f, on_face).0
                     };
+                    if !free_start {
+                        d.extra.extend(hole_place_body(s, &f, &pick).map(|body| ("place_body".to_string(), body)));
+                    }
                     if let Some(inp) = d.inputs.first_mut() {
                         // Editing a Single hole places it at exactly one point: a pick replaces.
                         inp.multi = false;

@@ -686,7 +686,8 @@ fn editing_a_hole_picked_on_a_moved_lid_it_does_not_cut_keeps_it_there() {
 /// drilled at its saved place read in the frame of the Block it cuts, and Edit Hole with another
 /// diameter leaves that place, the bodies cut and the other parts as they were.
 ///
-/// - picked on: the Block's face, an opening in it, or the face of a Lid the hole does not cut;
+/// - picked on: the Block's face, an opening in it (the hole made in the Block's component, or in the
+///   design's root), or the face of a Lid the hole does not cut;
 /// - Block and Lid: each where it was modelled, moved, or moved and turned;
 /// - the bodies cut named, or left to the hole's component;
 /// - made before the parts were placed, or after.
@@ -702,6 +703,7 @@ fn editing_a_hole_keeps_its_place_however_its_parts_stand() {
     enum On {
         Face,
         Opening,
+        RootOpening,
         Lid(usize),
     }
     let ways = [None, Some(json!({"translate": [7, 3, 0]})), Some(json!({"translate": [50, 0, 0], "axis": [0, 0, 1], "angle": "90 deg"}))];
@@ -711,9 +713,9 @@ fn editing_a_hole_keeps_its_place_however_its_parts_stand() {
             rows.extend([true, false].map(|named| (block, On::Face, named, placed_first)));
             rows.extend((0..ways.len()).filter(|lid| !placed_first || *lid == block).map(|lid| (block, On::Lid(lid), true, placed_first)));
         }
-        rows.push((block, On::Opening, true, false));
+        rows.extend([On::Opening, On::RootOpening].map(|on| (block, on, true, false)));
     }
-    assert_eq!(rows.len(), 27);
+    assert_eq!(rows.len(), 30);
     let check = |row: (usize, On, bool, bool)| {
         let (block, on, named, placed_first) = row;
         let mut h = Harness::new();
@@ -742,15 +744,16 @@ fn editing_a_hole_keeps_its_place_however_its_parts_stand() {
         let own = Vec3::new(22.0, 13.0, if lid.is_some() { 15.0 } else { 10.0 });
         let place_all = |h: &mut Harness| (place(h, &base, block), lid.as_ref().map_or(IDENTITY, |(lid, way)| place(h, lid, *way)));
         let before = placed_first.then(|| place_all(&mut h));
-        h.app.run("component.activate", json!({"component": if lid.is_some() { "root" } else { "Base" }})).unwrap();
+        h.app.run("component.activate", json!({"component": if lid.is_some() || on == On::RootOpening { "root" } else { "Base" }})).unwrap();
         let at = before.as_ref().map_or(own, |(block, _)| apply_point(block, own));
         let mut hole = json!({"position": [at.x, at.y, at.z], "diameter": 6, "depth": if lid.is_some() { 10 } else { 4 }, "name": "H"});
         if named {
             hole["participants"] = json!(["Block"]);
         }
         let id = h.app.run("solid.hole", hole).unwrap()["feature"].as_u64().unwrap();
-        if on == On::Opening {
+        if matches!(on, On::Opening | On::RootOpening) {
             // An opening made since at the hole's place, by a feature before it.
+            h.app.run("component.activate", json!({"component": "Base"})).unwrap();
             h.app.run("solid.hole", json!({"position": [22, 13, 0], "diameter": 3, "depth": 10, "name": "Bore"})).unwrap();
             h.app.run("timeline.reorder", json!({"feature": "Bore", "before": "H"})).unwrap();
         }
@@ -779,7 +782,7 @@ fn editing_a_hole_keeps_its_place_however_its_parts_stand() {
         let seeded = h.app.dialog.as_ref().unwrap().inputs[0].items.clone();
         let (body, shown) = match on {
             On::Face => ("Block", apply_point(&block_at, own)),
-            On::Opening => ("", apply_point(&block_at, own)),
+            On::Opening | On::RootOpening => ("", apply_point(&block_at, own)),
             On::Lid(_) => ("LidBody", apply_point(&lid_at, own)),
         };
         assert!(
@@ -808,7 +811,7 @@ fn editing_a_hole_keeps_its_place_however_its_parts_stand() {
             Some(format!("{row:?}: {}", text.unwrap_or_default()))
         })
         .collect();
-    assert!(failed.is_empty(), "{} of 27 rows:\n{}", failed.len(), failed.join("\n"));
+    assert!(failed.is_empty(), "{} of 30 rows:\n{}", failed.len(), failed.join("\n"));
 }
 
 /// Single holes on two faces with the depth typed as `ScrewDepth = 5`: OK runs one command per
