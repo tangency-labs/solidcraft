@@ -218,7 +218,7 @@ mod tests {
         h.app.run("sketch.finish", json!({})).unwrap();
         h.app.run("solid.extrude", json!({"distance":10,"operation":"new_body","body_name":"A"})).unwrap();
         h.app.run("inspect.section", json!({"plane":"XZ","at":5})).unwrap();
-        let cut = h.app.session.section[0].clone();
+        let cut = h.app.session.section[0];
         h.app.menu.over_geometry = true;
         let rows_of = |menu: &[Item]| menu.iter().find(|row| row.id == "ui.menu.modify").map(|row| row.children.clone());
 
