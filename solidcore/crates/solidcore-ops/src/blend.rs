@@ -7106,10 +7106,6 @@ fn tight_then_looser<T>(run: impl Fn() -> Result<T>) -> Result<T> {
 /// first refusal, or of two size refusals the one whose largest fit is larger. Refused still, and
 /// beside a ball whose poles can lie farther off: all of it once more on the ball placed so
 /// ([`or_with_poles_off`]).
-///
-/// Last of all, a blend beside a wall is built with the seams ending in its band turned away
-/// ([`into_walls_seams_away`], solidcraft#41015), so whatever anything above builds is kept. A
-/// blend inside a blend does not come to that.
 #[allow(clippy::too_many_arguments)]
 fn blend_impl_in(
     body: &Body,
@@ -7124,118 +7120,32 @@ fn blend_impl_in(
     in_turn: InTurn,
     split: SplitEnds,
 ) -> Result<Blended> {
-    let every_way =
-        |body: &Body, order: Option<&crate::Order>, sizes: &[f64], walls: &WallsRefused| {
-            let run = || {
-                blend_routes(
-                    body, order, kind, edges, sizes, edge_turns, setbacks, corners, options,
-                    in_turn, split, walls,
-                )
-            };
-            if band_seams_asked() {
-                return or_split_at_crossings(run);
-            }
-            match with_band_seams(false, || or_split_at_crossings(run)) {
-                (Err(refused), true) if !stops(&refused) => {
-                    match with_band_seams(true, || or_split_at_crossings(run)).0 {
-                        Err(e) if !stops(&e) => Err(larger_fit(refused, e)),
-                        made => made,
-                    }
-                }
-                (made, _) => made,
-            }
+    let every_way = |body: &Body, order: Option<&crate::Order>, sizes: &[f64]| {
+        let run = || {
+            blend_routes(
+                body, order, kind, edges, sizes, edge_turns, setbacks, corners, options, in_turn,
+                split,
+            )
         };
-    let walls = WallsRefused::default();
+        if band_seams_asked() {
+            return or_split_at_crossings(run);
+        }
+        match with_band_seams(false, || or_split_at_crossings(run)) {
+            (Err(refused), true) if !stops(&refused) => {
+                match with_band_seams(true, || or_split_at_crossings(run)).0 {
+                    Err(e) if !stops(&e) => Err(larger_fit(refused, e)),
+                    made => made,
+                }
+            }
+            (made, _) => made,
+        }
+    };
     if band_seams_asked() {
-        return every_way(body, order, sizes, &walls);
+        return every_way(body, order, sizes);
     }
     let asked = SecondRun::Edges(body, edges, picked_ends(body, edges));
-    // a size only tried leaves nothing in `walls`
-    let tried = |body: &Body, order: Option<&crate::Order>, sizes: &[f64]| {
-        every_way(body, order, sizes, &WallsRefused::default())
-    };
-    let builds = |size| builds_at(body, order, sizes, size, tried);
-    let made = or_with_poles_off(&asked, builds, || every_way(body, order, sizes, &walls));
-    let refused = match made {
-        Err(refused) if !stops(&refused) => refused,
-        made => return made,
-    };
-    let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
-    match into_walls_seams_away(body, order, kind, edges, sizes, options, split, &walls) {
-        Ok(Some(made)) => Ok(Blended {
-            dropped: vec![false; edges.len()],
-            holes: Vec::new(),
-            made,
-        }),
-        Err(e) if stops(&e) => Err(e),
-        // the refusal is the part's as it was asked
-        Ok(None) | Err(_) => {
-            crate::session::note_back(note);
-            crate::session::failure_back(failed);
-            Err(refused)
-        }
-    }
-}
-
-/// How [`blend_routes`] asked [`round_into_wall::blend_into_walls`] where that built nothing, for
-/// [`into_walls_seams_away`].
-#[derive(Default)]
-struct WallsRefused {
-    /// The first answer: whether the blend was refused for want of room.
-    first: std::cell::Cell<Option<bool>>,
-    /// The last, the open runs of square walls planned too ([`square_walls`]): whether with those
-    /// alone.
-    square: std::cell::Cell<Option<bool>>,
-}
-
-/// (tangency-labs/solidcraft#41015) The blend beside a wall that `walls` notes as refused, with the
-/// seams that end in its band turned away ([`round_into_wall::blend_with_seams_away`]). The faces
-/// it made, by index in the result's face list, `body` taking the result; `None`, `body` untouched,
-/// where no such blend was refused, no seam is in the way, or it is not built so either.
-///
-/// # Errors
-/// Those of [`round_into_wall::blend_with_seams_away`].
-#[allow(clippy::too_many_arguments)]
-fn into_walls_seams_away(
-    body: &Body,
-    order: Option<&crate::Order>,
-    kind: Blend,
-    edges: &[usize],
-    sizes: &[f64],
-    options: BlendOptions,
-    split: SplitEnds,
-    walls: &WallsRefused,
-) -> Result<Option<Vec<usize>>> {
-    let first = walls
-        .first
-        .get()
-        .map(|no_room| (no_room, round_into_wall::LastWalls::No));
-    let square = walls
-        .square
-        .get()
-        .map(|only| (false, round_into_wall::LastWalls::SquareRuns { only }));
-    let Some(&size) = sizes.first().filter(|&r| sizes.iter().all(|s| s == r)) else {
-        return Ok(None);
-    };
-    let each = vec![size; edges.len()];
-    for (no_room, last) in [first, square].into_iter().flatten() {
-        // separate runs of square walls are blends of their own ([`square_walls`])
-        if last != round_into_wall::LastWalls::No
-            && round_into_wall::separate_square_runs(body, order, edges, size)?.is_some()
-        {
-            continue;
-        }
-        // a blend inside this one is part of its try, as inside the ones before
-        let (made, _) = with_band_seams(false, || {
-            round_into_wall::blend_with_seams_away(
-                body, order, kind, edges, &each, options, no_room, split, last,
-            )
-        });
-        if let Some(made) = made? {
-            return Ok(Some(made));
-        }
-    }
-    Ok(None)
+    let builds = |size| builds_at(body, order, sizes, size, every_way);
+    or_with_poles_off(&asked, builds, || every_way(body, order, sizes))
 }
 
 /// Whether `e` ends a blend at once: no other way is tried after it.
@@ -7447,7 +7357,6 @@ fn blend_routes(
     options: BlendOptions,
     in_turn: InTurn,
     split: SplitEnds,
-    walls: &WallsRefused,
 ) -> Result<Blended> {
     let turn = options.turn;
     let one_size = sizes.len() == 1;
@@ -8280,10 +8189,7 @@ fn blend_routes(
                 Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
                     return Err(e);
                 }
-                nothing @ (Ok(None) | Err(_)) => {
-                    if nothing.is_ok() {
-                        walls.first.set(Some(no_room));
-                    }
+                Ok(None) | Err(_) => {
                     crate::session::note_back(note);
                     Err(refused)
                 }
@@ -8782,10 +8688,7 @@ fn blend_routes(
                     Err(
                         e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
                     ) => return Err(e),
-                    nothing @ (Ok(None) | Err(_)) => {
-                        if nothing.is_ok() {
-                            walls.square.set(Some(beside));
-                        }
+                    Ok(None) | Err(_) => {
                         crate::session::note_back(note);
                         crate::session::failure_back(failed);
                     }

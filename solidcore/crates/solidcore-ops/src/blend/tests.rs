@@ -70,7 +70,6 @@ fn round_once(body: &Body, rim: &[usize]) -> Result<Blended> {
         BlendOptions::default(),
         InTurn::No,
         SplitEnds::No,
-        &WallsRefused::default(),
     )
 }
 

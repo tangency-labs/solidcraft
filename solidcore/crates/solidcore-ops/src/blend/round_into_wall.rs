@@ -67,13 +67,16 @@
 //!
 //! (tangency-labs/solidcraft#41015) A post's seam that ends a hair beside where its foot will
 //! leave the face for the blend cuts an edge of a few hundredths of a millimetre or less there,
-//! and the boolean that gives the post back fails on it. Where nothing is built, no other answer to
-//! the refusal builds either, and a wall's seam ends within the blend's band on the face, the steps
-//! are taken once more on the part with those seams turned away ([`blend_with_seams_away`]) and the
-//! seams put back on what they built, which must still be a valid solid.
+//! and the boolean that gives the post back fails on it. So where the seam of a wall standing on
+//! a face beside the picked edges ends within the blend's band on that face, the steps are taken
+//! on the part with that seam turned away ([`seams_out_of_the_band`]), and the seam is put back on
+//! what they built, which must still be a valid solid. Where no seam ends there the part is taken
+//! as it is.
 
 use solidcore::blend::blend_refusal::chain_continuation;
-use solidcore::blend::chain_seams::{seam_turns_out_of_band, seams_back, turn_seams, TurnedSeam};
+use solidcore::blend::chain_seams::{
+    seam_may_end_in_band, seam_turns_out_of_band, seams_back, turn_seams, TurnedSeam,
+};
 use solidcore::blend::fillet_executive::session::BAND_CHAIN_TANGENCY;
 use solidcore::blend::round_into_wall::{
     any_on_an_edge, edge_samples, end_points, join_pieces, on_feet, on_picked, picked_points, plan,
@@ -84,8 +87,8 @@ use solidcore::topology::{edge, EdgeId, VertexId};
 use solidcore::{EntityRef, Vec3};
 
 use super::{
-    blend_expect, blend_impl_in, done, edge_point, left_sharp_before, Blend, BlendOptions, Corners,
-    InTurn, SplitEnds,
+    blend_expect, blend_impl_in, done, edge_point, left_sharp_before, stops, Blend, BlendOptions,
+    Corners, InTurn, SplitEnds,
 };
 use crate::body::Expect;
 use crate::session::{read_body, with_body};
@@ -490,72 +493,6 @@ fn blend_edges(on: &Body, at: &[usize], blend: usize, steps: Steps<'_>) -> Resul
     Ok(Through::Made)
 }
 
-/// (tangency-labs/solidcraft#41015) [`blend_into_walls`], which built nothing, on `body` with the
-/// seams that end within the blend's band on a face beside it turned away
-/// ([`seams_out_of_the_band`]), and put back on what it built, which must still be a valid solid.
-/// The faces the blend made, by index in the result's face list, `body` taking the result; `None`,
-/// `body` untouched, where no seam ends there or nothing is built so either. For a blend that every
-/// other try has refused: it can build what one of those builds too.
-///
-/// # Errors
-/// As [`blend_into_walls`]; those of [`seams_out_of_the_band`].
-pub(super) fn blend_with_seams_away(
-    body: &Body,
-    order: Option<&crate::Order>,
-    kind: Blend,
-    edges: &[usize],
-    each: &[f64],
-    options: BlendOptions,
-    no_room: bool,
-    split: SplitEnds,
-    last: LastWalls,
-) -> Result<Option<Vec<usize>>> {
-    let Some(&size) = each.first() else {
-        return Ok(None);
-    };
-    let Some(away) = seams_out_of_the_band(body, order, edges, size, options)? else {
-        return Ok(None);
-    };
-    let again = crate::attempts::run_opt("ops.blend.into_walls_seams_away", || {
-        blend_into_walls(
-            &away.body,
-            None,
-            kind,
-            &away.edges,
-            each,
-            options,
-            no_room,
-            split,
-            last,
-            Pieces::Either,
-        )
-    })?;
-    let Some(IntoWalls::Made(blended)) = again else {
-        return Ok(None);
-    };
-    let blended = with_body("blend_into_walls", &away.body, |k, b| {
-        let faces = b.face_list().to_vec();
-        seams_back(k, b, &away.turned)?;
-        if let Err(e) = done(k, b, away.expect, options.contract)? {
-            return Ok(Err(e));
-        }
-        // the blend's faces, by index as the list is now
-        let made: Option<Vec<usize>> = blended
-            .iter()
-            .map(|&i| {
-                let face = faces.get(i)?;
-                b.face_list().iter().position(|f| f == face)
-            })
-            .collect();
-        Ok(made.ok_or(Error::Exception))
-    })??;
-    if body.take_from_unchanged(&away.body, away.seen) {
-        Ok(Some(blended))
-    } else {
-        Err(Error::ChangedMeanwhile)
-    }
-}
-
 /// A part with the seams of walls beside a blend turned away ([`seams_out_of_the_band`]).
 struct SeamsAway {
     /// The part, a copy.
@@ -573,10 +510,10 @@ struct SeamsAway {
 /// (tangency-labs/solidcraft#41015) A copy of `body` with the seam of each cylinder standing on
 /// a face of the picked `edges` (through `order`) turned away, where it ends on that face within
 /// `size` of one of them ([`seam_turns_out_of_band`]): in the band the blend takes, where the wall
-/// will meet it. `None` where there is no such seam.
+/// will meet it. `None` where there is no such seam, or the seams cannot be read or turned.
 ///
 /// # Errors
-/// Those of the copy, of reading the seams and of the turns.
+/// Cancellation and the session running out of fuel.
 fn seams_out_of_the_band(
     body: &Body,
     order: Option<&crate::Order>,
@@ -584,6 +521,44 @@ fn seams_out_of_the_band(
     size: f64,
     options: BlendOptions,
 ) -> Result<Option<SeamsAway>> {
+    let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+    match turned_away(body, order, edges, size, options) {
+        Ok(Some(away)) => Ok(Some(away)),
+        Err(e) if stops(&e) => Err(e),
+        Ok(None) | Err(_) => {
+            crate::session::note_back(note);
+            crate::session::failure_back(failed);
+            Ok(None)
+        }
+    }
+}
+
+/// [`seams_out_of_the_band`], with every error.
+///
+/// # Errors
+/// Those of the copy, of reading the seams and of the turns.
+fn turned_away(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    size: f64,
+    options: BlendOptions,
+) -> Result<Option<SeamsAway>> {
+    // most parts have no such seam, which is told from the body as it is
+    let any = read_body("blend_into_walls", body, |k, b| {
+        let list = order.map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
+        let picked: Option<Vec<EdgeId>> = edges
+            .iter()
+            .map(|&i| list.get(i).copied().filter(|e| b.edge_list().contains(e)))
+            .collect();
+        match picked {
+            Some(picked) => seam_may_end_in_band(k, b, &picked, size),
+            None => Ok(false),
+        }
+    })?;
+    if !any {
+        return Ok(None);
+    }
     let (copy, mapped, seen) = if let Some(o) = order {
         let (copy, mapped, seen) = body.copy_counted_with_order(o)?;
         (copy, Some(mapped), seen)
@@ -618,6 +593,29 @@ fn seams_out_of_the_band(
     }))
 }
 
+/// The seams of `away` put back on the result its body has taken, which must still be a valid
+/// solid. `made`, the faces the blend made by index in the face list, by index as the list is then.
+///
+/// # Errors
+/// Those of [`seams_back`], and the check of the body refusing it.
+fn with_seams_back(away: &SeamsAway, made: &[usize], options: BlendOptions) -> Result<Vec<usize>> {
+    with_body("blend_into_walls", &away.body, |k, b| {
+        let faces = b.face_list().to_vec();
+        seams_back(k, b, &away.turned)?;
+        if let Err(e) = done(k, b, away.expect, options.contract)? {
+            return Ok(Err(e));
+        }
+        let made: Option<Vec<usize>> = made
+            .iter()
+            .map(|&i| {
+                let face = faces.get(i)?;
+                b.face_list().iter().position(|f| f == face)
+            })
+            .collect();
+        Ok(made.ok_or(Error::Exception))
+    })?
+}
+
 /// The convex blend `kind` of `each` (one size) on the edges at `edges` of `body` (through
 /// `order`), refused as running into a wall standing on a face beside it, built as the module
 /// says. `body` takes the result ([`IntoWalls::Made`]). [`IntoWalls::TooLarge`], `body`
@@ -637,6 +635,10 @@ fn seams_out_of_the_band(
 /// last answer to the refusal ([`LastWalls`]); `None` where none of them is planned. `pieces`:
 /// which edges are blended where the cut parts a picked one ([`Pieces`]).
 ///
+/// (tangency-labs/solidcraft#41015) Built with the walls' seams that end in the blend's band
+/// turned away, where there are any ([`seams_out_of_the_band`]); `None`, `body` untouched, too
+/// where the result is no valid solid with them put back.
+///
 /// # Errors
 /// The blend's cancellation, the session running out of fuel, and [`Error::ChangedMeanwhile`]
 /// where `body` changed while this was built.
@@ -652,15 +654,69 @@ pub(super) fn blend_into_walls(
     last: LastWalls,
     pieces: Pieces<'_>,
 ) -> Result<Option<IntoWalls>> {
-    let square_runs = matches!(last, LastWalls::SquareRuns { .. });
-    let square_only = last == LastWalls::SquareRuns { only: true };
-    let round_walls = last == LastWalls::Round;
     let Some(&size) = each.first() else {
         return Ok(None);
     };
     if each.iter().any(|&r| r != size) || !matches!(kind, Blend::Round | Blend::Chamfer) {
         return Ok(None);
     }
+    let Some(away) = seams_out_of_the_band(body, order, edges, size, options)? else {
+        return on_the_part(
+            body, order, kind, edges, size, options, no_room, split, last, pieces,
+        );
+    };
+    let made = match on_the_part(
+        &away.body,
+        None,
+        kind,
+        &away.edges,
+        size,
+        options,
+        no_room,
+        split,
+        last,
+        pieces,
+    )? {
+        Some(IntoWalls::Made(made)) => made,
+        nothing => return Ok(nothing),
+    };
+    let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+    match with_seams_back(&away, &made, options) {
+        Ok(made) => {
+            if body.take_from_unchanged(&away.body, away.seen) {
+                Ok(Some(IntoWalls::Made(made)))
+            } else {
+                Err(Error::ChangedMeanwhile)
+            }
+        }
+        Err(e) if stops(&e) => Err(e),
+        Err(_) => {
+            crate::session::note_back(note);
+            crate::session::failure_back(failed);
+            Ok(None)
+        }
+    }
+}
+
+/// [`blend_into_walls`] of one `size` on `body` with its seams where they are.
+///
+/// # Errors
+/// As [`blend_into_walls`].
+fn on_the_part(
+    body: &Body,
+    order: Option<&crate::Order>,
+    kind: Blend,
+    edges: &[usize],
+    size: f64,
+    options: BlendOptions,
+    no_room: bool,
+    split: SplitEnds,
+    last: LastWalls,
+    pieces: Pieces<'_>,
+) -> Result<Option<IntoWalls>> {
+    let square_runs = matches!(last, LastWalls::SquareRuns { .. });
+    let square_only = last == LastWalls::SquareRuns { only: true };
+    let round_walls = last == LastWalls::Round;
     let (snapshot, copied_order, seen) = if let Some(o) = order {
         let (copy, mapped, seen) = body.copy_counted_with_order(o)?;
         (copy, Some(mapped), seen)
@@ -824,9 +880,8 @@ pub(super) fn blend_into_walls(
             return Ok(None);
         };
         let at: Vec<usize> = found.at.into_iter().chain(found.missed).collect();
-        let sizes = vec![size; at.len()];
-        return match blend_into_walls(
-            &out, None, kind, &at, &sizes, options, no_room, split, last, pieces,
+        return match on_the_part(
+            &out, None, kind, &at, size, options, no_room, split, last, pieces,
         )? {
             Some(IntoWalls::Made(made)) => take(&out, made),
             other => Ok(other),
