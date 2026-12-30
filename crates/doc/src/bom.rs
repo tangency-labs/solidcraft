@@ -394,7 +394,7 @@ impl Bom {
         let mut members = Vec::with_capacity(path.len());
         let mut component = self.source;
         for id in path {
-            let placed = tree.contents(component).iter().find(|p| p.occurrence == *id).ok_or(Unlisted::NotFound)?;
+            let placed = tree.placement(component, *id).ok_or(Unlisted::NotFound)?;
             if placed.member.bom_type == BomType::Reference {
                 return Err(Unlisted::Reference);
             }
@@ -484,6 +484,8 @@ pub struct Tree<'a> {
     amounts: HashMap<u64, Option<Amount>>,
     /// The state's flat patterns of sheet metal bodies, which say what press-in hardware a part has.
     sheets: &'a crate::SurfaceSheets,
+    /// Only parents whose children aren't already in id order need a separate lookup.
+    unordered: HashMap<u64, std::sync::OnceLock<Vec<Placed>>>,
 }
 
 /// One occurrence: its id, and the component it places with the type it counts as there.
@@ -812,12 +814,17 @@ impl<'a> Tree<'a> {
     /// The structure of `doc` with the bodies of `state`, its evaluated model.
     pub fn new(doc: &'a Document, state: &'a ModelState) -> Tree<'a> {
         let mut children: HashMap<u64, Vec<Placed>> = HashMap::new();
+        let mut unordered = HashMap::new();
         let inactive = doc.inactive_pattern_occurrences();
         for (o, bom_type) in doc.occurrences.iter().zip(doc.occurrence_bom_types()) {
             if inactive.contains(&o.id) {
                 continue;
             }
-            children.entry(o.parent).or_default().push(Placed { occurrence: o.id, member: Member { component: o.component, bom_type } });
+            let siblings = children.entry(o.parent).or_default();
+            if siblings.last().is_some_and(|p| p.occurrence > o.id) {
+                unordered.entry(o.parent).or_default();
+            }
+            siblings.push(Placed { occurrence: o.id, member: Member { component: o.component, bom_type } });
         }
         let mut components: HashMap<u64, &Component> = HashMap::new();
         for c in &doc.components {
@@ -845,6 +852,7 @@ impl<'a> Tree<'a> {
             unmade: None,
             amounts,
             sheets: &state.surface_sheets,
+            unordered,
         }
     }
 
@@ -904,6 +912,22 @@ impl<'a> Tree<'a> {
         self.children.get(&id).map_or(&[], Vec::as_slice)
     }
 
+    /// Resolve a step of a parts-list path without scanning all the siblings for every
+    /// balloon or hardware count. Keep document order for the list itself. A stable sort
+    /// and the first equal id preserve the first match even in a file with duplicate ids.
+    fn placement(&self, parent: u64, id: u64) -> Option<&Placed> {
+        let siblings = self.contents(parent);
+        let ordered = match self.unordered.get(&parent) {
+            None => siblings,
+            Some(index) => index.get_or_init(|| {
+                let mut ordered = siblings.to_vec();
+                ordered.sort_by_key(|p| p.occurrence);
+                ordered
+            }),
+        };
+        ordered.get(ordered.partition_point(|p| p.occurrence < id)).filter(|p| p.occurrence == id)
+    }
+
     /// What of `path`, from the top of the design, runs below `source`'s first placement on it.
     fn below<'p>(&self, source: u64, path: &'p [u64]) -> Option<&'p [u64]> {
         if source == 0 {
@@ -911,7 +935,7 @@ impl<'a> Tree<'a> {
         }
         let mut component = 0;
         for (i, id) in path.iter().enumerate() {
-            component = self.contents(component).iter().find(|p| p.occurrence == *id)?.member.component;
+            component = self.placement(component, *id)?.member.component;
             if component == source {
                 return path.get(i + 1..);
             }
@@ -956,7 +980,7 @@ impl<'a> Tree<'a> {
         }
         let mut component = source;
         for id in path {
-            component = self.contents(component).iter().find(|p| p.occurrence == *id)?.member.component;
+            component = self.placement(component, *id)?.member.component;
         }
         Some(component)
     }
@@ -966,6 +990,10 @@ impl<'a> Tree<'a> {
     /// (each its typed number of pieces), gathered by kind, thread and length, in that order. A
     /// hole a later feature cut away is none.
     pub fn press_in_hardware(&self, list: &Bom) -> Vec<HardwareCount> {
+        // New parts lists ask for hardware even in assemblies with none.
+        if self.sheets.iter().all(|sheet| sheet.hardware.is_empty()) {
+            return Vec::new();
+        }
         let mut found: Vec<HardwareCount> = Vec::new();
         let mut per_part: HashMap<u64, Vec<HardwareCount>> = HashMap::new();
         for (_, row) in list.rows_deep() {

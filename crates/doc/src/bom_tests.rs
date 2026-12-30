@@ -1069,6 +1069,50 @@ fn a_part_number_built_from_parameters_follows_them() {
     assert!(doc.refreshed_part_numbers().is_none());
 }
 
+#[test]
+fn parts_list_paths_find_the_first_matching_child_in_document_order() {
+    let mut doc = Document::default();
+    let (sub, at) = add(&mut doc, "Sub", 0);
+    let (pin, first) = add(&mut doc, "Pin", sub);
+    let (nut, second) = add(&mut doc, "Nut", sub);
+    let (_, last) = add(&mut doc, "Bolt", sub);
+    let state = ModelState::default();
+    for reverse in [false, true] {
+        let mut copy = doc.clone();
+        if reverse {
+            copy.occurrences.reverse();
+        }
+        let mut tree = Tree::new(&copy, &state);
+        let request = Request { source: sub, ..Request::default() };
+        let list = list_with(&mut tree, &request, true).unwrap();
+        assert!(tree.press_in_hardware(&list).is_empty());
+        for (id, component) in [(first, pin), (second, nut)] {
+            assert_eq!(tree.component_at(0, &[at, id]), Some(component));
+            let row = list.rows.iter().find(|r| r.components == [component]).unwrap();
+            assert_eq!(list.item_of(&tree, &[at, id]), Ok(row.item.to_string()));
+        }
+        assert_eq!(tree.component_at(0, &[second]), None);
+        assert_eq!(tree.component_at(sub, &[last + 1]), None);
+        assert_eq!(tree.component_at(sub, &[0]), None);
+        let order = tree.contents(sub).iter().map(|p| p.occurrence).collect::<Vec<_>>();
+        assert_eq!(order, if reverse { [last, second, first] } else { [first, second, last] });
+    }
+
+    // A damaged file can repeat an id. The earlier occurrence, including its type, wins.
+    for reverse in [false, true] {
+        let mut copy = doc.clone();
+        copy.occurrences[2].id = first;
+        copy.occurrences[2].bom_type = Some(Reference);
+        if reverse {
+            copy.occurrences.reverse();
+        }
+        let tree = Tree::new(&copy, &state);
+        assert_eq!(tree.component_at(sub, &[first]), Some(if reverse { nut } else { pin }));
+        let member = tree.placement(sub, first).unwrap().member;
+        assert_eq!(member.bom_type, if reverse { Reference } else { Normal });
+    }
+}
+
 /// A balloon's item reads the row its part is counted in, by a path from the top of the design: in
 /// all levels with the rows it is under, in a component's list only below that component, and the
 /// reasons there is none stay apart.
