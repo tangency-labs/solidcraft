@@ -1197,6 +1197,152 @@ mod tests {
         }
     }
 
+    /// In work on another kernel Surface Offset, Fair and Match run on that kernel: it holds every
+    /// result, of the shape worked out by hand, and no operation falls back or is refused. Each face
+    /// and edge comes from the same ones as solidcore's, changed the same way.
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn offset_fair_and_match_run_on_the_kernel_that_holds_the_bodies() {
+        use crate::held_kernel::WorkKernel;
+        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME, hold};
+        let want = offset_fair_match(|b| b);
+        let got = WorkKernel::only(std::sync::Arc::new(LoopbackKernel)).run(|| offset_fair_match(hold));
+        assert_eq!(got.len(), want.len());
+        for ((what, by_hand, faces, got), (.., want)) in got.iter().zip(&want) {
+            assert!(got.held_body().is_some_and(|b| b.backend().0 == NAME), "{what}: the kernel of the bodies holds it");
+            let mass = crate::measure::measure_mass(got).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let size = if got.is_surface() { mass.area } else { mass.volume };
+            assert!((size - by_hand).abs() < 1e-9 * by_hand, "{what}: {size}, by hand {by_hand}");
+            assert_eq!([got.face_count(), got.shell_count()], *faces, "{what}");
+            assert_eq!((got.edge_count(), got.is_surface()), (want.edge_count(), want.is_surface()), "{what}");
+            assert_eq!(got.history(), want.history(), "{what}: from the same faces and edges");
+        }
+    }
+
+    /// Faces that can't move as one sheet are moved apart and named, on another kernel as on
+    /// solidcore: a cube's top and the side at x = 10, the side turned over, so that they face
+    /// different ways across their edge. The top moves up by 1 and the side in by 1, 100 each.
+    #[test]
+    fn faces_an_offset_keeps_apart_are_named_by_our_numbers() {
+        let v = solidcraft_kernel_api::record::Vec3::new;
+        let corner = |of: &dyn Fn(Body) -> Body| {
+            of(crate::held_kernel::WorkKernel::solidcore().run(|| {
+                let cube = crate::box_solid(Vec3::ZERO, v(10.0, 10.0, 10.0)).expect("a cube");
+                let two = crate::copy_faces(&cube, &[v(5.0, 5.0, 10.0), v(10.0, 5.0, 5.0)]).expect("copied");
+                crate::reverse_faces(&two, &[v(10.0, 5.0, 5.0)]).expect("turned over")
+            }))
+        };
+        let offset = |of: &dyn Fn(Body) -> Body| {
+            let two = corner(of);
+            let (made, notes) = offset_surface_with(&two, &[0, 1], 1.0, 0.01, OffsetCorners::Extended).expect("offset");
+            let area = crate::measure::measure_mass(&made).expect("measured").area;
+            assert!((area - 200.0).abs() < 1e-7, "{area}");
+            assert_eq!((made.face_count(), made.shell_count()), (2, 2));
+            let [note] = &notes[..] else { panic!("{notes:?}") };
+            assert_eq!((note.faces.as_slice(), note.defect.as_str()), (&[0, 1][..], OffsetKeptApart::FACING_APART));
+            let at = two.edge_exact(note.edge.expect("the edge between them")).expect("its curve");
+            let between = crate::curves::curve_point(at.parameters(), 0.5 * (at.interval[0] + at.interval[1])).expect("a point");
+            assert!((between.x - 10.0).abs() < 1e-9 && (between.z - 10.0).abs() < 1e-9, "the edge at x = 10, z = 10: {between}");
+            (made, notes)
+        };
+        let (_, want) = offset(&|b| b);
+        #[cfg(feature = "backend-loopback")]
+        {
+            use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME, hold};
+            let work = crate::held_kernel::WorkKernel::only(std::sync::Arc::new(LoopbackKernel));
+            let (made, notes) = work.run(|| offset(&hold));
+            assert!(made.held_body().is_some_and(|b| b.backend().0 == NAME));
+            assert_eq!(notes, want);
+        }
+        assert_eq!(want.len(), 1);
+    }
+
+    /// What Surface Offset, Fair and Match refuse of the inputs, on a cube and two flat sheets: the
+    /// words of each.
+    #[cfg(feature = "backend-loopback")]
+    fn refused_inputs([cube, sheet, target]: &[Body; 3]) -> Vec<String> {
+        let v = solidcraft_kernel_api::record::Vec3::new;
+        let offset = |faces: &[usize], distance: f64, tolerance: f64| {
+            offset_surface_with(cube, faces, distance, tolerance, OffsetCorners::Extended).map(drop)
+        };
+        let fair = |faces: &[usize], opts: FairOptions| fair_faces(cube, faces, &opts).map(drop);
+        let good = FairOptions::default();
+        let (on, edge) = ([v(7.0, 5.0, 0.0)], [v(0.0, 5.0, 0.0)]);
+        let matched = |body: &Body, on: &[Vec3], edge: &[Vec3]| match_surface(body, on, target, edge, Continuity::G1, true, true).map(drop);
+        let bad = [v(f64::NAN, 0.0, 0.0)];
+        [
+            offset(&[0], f64::NAN, 0.01),
+            offset(&[0], 1e6, 0.01),
+            offset(&[0], 1.0, 0.0),
+            offset(&[0, 6], 1.0, 0.01),
+            offset(&[], 1.0, 0.01),
+            fair(&[0], FairOptions { strength: 0.0, ..good }),
+            fair(&[0], FairOptions { iterations: 0, ..good }),
+            fair(&[0], FairOptions { tolerance: -1.0, ..good }),
+            fair(&[6], good),
+            fair(&[], good),
+            matched(cube, &on, &edge),
+            matched(sheet, &[], &edge),
+            matched(sheet, &bad, &edge),
+            matched(sheet, &[on[0]; 65], &edge),
+            matched(sheet, &on, &[]),
+            matched(sheet, &on, &bad),
+        ]
+        .into_iter()
+        .map(|r| r.err().map_or_else(|| "made".to_owned(), |e| e.to_string()))
+        .collect()
+    }
+
+    /// Inputs that solidcore refuses are refused in its words before another kernel is asked; good
+    /// ones are asked of it, and one that doesn't take the operations leaves them to solidcore, or
+    /// has them refused in work that runs on it alone.
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn offset_fair_and_match_ask_a_kernel_only_for_inputs_solidcore_takes() {
+        use crate::held_kernel::{Fallback, WorkKernel, fallback};
+        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME, hold};
+        use std::sync::Arc;
+        /// The loopback for reading its bodies, taking no operation.
+        #[derive(Debug)]
+        struct TakesNothing;
+        impl HeldKernel for TakesNothing {
+            fn backend(&self) -> solidcraft_kernel_api::BackendId {
+                solidcraft_kernel_api::BackendId(NAME)
+            }
+        }
+        let v = solidcraft_kernel_api::record::Vec3::new;
+        let cube = crate::box_solid(Vec3::ZERO, v(10.0, 10.0, 10.0)).expect("a cube");
+        let bodies = [cube, flat([2.0, 0.0], [12.0, 10.0], 0.0), flat([-10.0, 0.0], [0.0, 10.0], 0.0)];
+        let held = bodies.clone().map(hold);
+        let want = refused_inputs(&bodies);
+        assert!(want.iter().all(|w| w.starts_with("invalid input")), "{want:#?}");
+        let asked = || {
+            let counts = solidcraft_kernel_api::asked::counts();
+            counts.iter().filter(|((_, by), _)| by == NAME).map(|(_, c)| c.made + c.declined + c.failed).sum::<u64>()
+        };
+        let before = asked();
+        assert_eq!(crate::held_kernel::with(Arc::new(LoopbackKernel), || refused_inputs(&held)), want);
+        assert_eq!(asked(), before, "the kernel was asked for an input solidcore refuses");
+
+        assert!(fallback() == Fallback::Solidcore, "the default");
+        let ours = offset_fair_match(|b| b);
+        let left = crate::held_kernel::with(Arc::new(TakesNothing), || offset_fair_match(hold));
+        for ((what, .., left), (.., ours)) in left.iter().zip(&ours) {
+            assert_eq!((left.record(), left.history()), (ours.record(), ours.history()), "{what}: solidcore makes it");
+        }
+
+        let [_, sheet, target] = &held;
+        let refused = |e: Option<crate::KernelError>| matches!(e, Some(crate::KernelError::Refused { .. }));
+        WorkKernel::only(Arc::new(TakesNothing)).run(|| {
+            for corners in [OffsetCorners::Apart, OffsetCorners::Extended] {
+                assert!(refused(offset_surface_with(sheet, &[0], 1.0, 0.01, corners).err()), "{corners:?}");
+            }
+            assert!(refused(fair_faces(sheet, &[0], &FairOptions::default()).err()));
+            let (on, edge) = ([v(7.0, 5.0, 0.0)], [v(0.0, 5.0, 0.0)]);
+            assert!(refused(match_surface(sheet, &on, target, &edge, Continuity::G1, true, true).err()));
+        });
+    }
+
     /// Curves offset along a face of a body `of` gives, each with its name, its length by hand and
     /// what was made.
     fn offsets_on_faces(of: impl Fn(Body) -> Body) -> Vec<(&'static str, f64, FaceOffset)> {
