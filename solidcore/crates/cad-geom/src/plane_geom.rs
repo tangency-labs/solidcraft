@@ -122,7 +122,7 @@ impl FaceRun {
     /// The wall that runs `length` along the face. `None` for a length that is not positive.
     #[must_use]
     pub fn wall(&self, length: f64) -> Option<DirectedWall> {
-        if !(length > 0.0) {
+        if length.is_nan() || length <= 0.0 {
             return None;
         }
         DirectedWall::new([self.start, self.end(length)], self.up, false)
@@ -1670,6 +1670,7 @@ mod gap_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::profile::Seg2Geom as _;
 
     #[test]
     fn normal_towards_keeps_either_side_at_the_grazing_limit() {
@@ -1691,9 +1692,6 @@ mod tests {
         assert_eq!(slab_depths(floor, (on, Vec3::X), 1.5), None);
     }
 
-    /// The planes of a wall run obliquely from its segment pass through the corners of its region:
-    /// the start through the two at the segment, the far one through the two 10 along the travel,
-    /// each end through one of either, and every corner lies halfway between the long sides.
     #[test]
     fn a_run_is_laid_onto_its_face() {
         // A face tilted by a 3-4-5 triangle, off the origin.
@@ -1711,9 +1709,9 @@ mod tests {
         // Height 8 over a 30 run: the four corners of the middle section.
         let corners = wall.region(8.0).outer;
         let at: Vec<Vec3> = corners
-            .points()
+            .segs
             .iter()
-            .map(|p| wall.plane.to_world(*p))
+            .map(|s| wall.plane.to_world(s.start()))
             .collect();
         for corner in [
             start,
@@ -1737,6 +1735,9 @@ mod tests {
         }
     }
 
+    /// The planes of a wall run obliquely from its segment pass through the corners of its region:
+    /// the start through the two at the segment, the far one through the two 10 along the travel,
+    /// each end through one of either, and every corner lies halfway between the long sides.
     #[test]
     fn the_planes_of_a_directed_wall_bound_its_region() {
         let segment = [Vec3::new(5.0, 7.0, 3.0), Vec3::new(25.0, 7.0, 3.0)];
