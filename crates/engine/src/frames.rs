@@ -1514,8 +1514,11 @@ pub(crate) fn prepare_world_picks(s: &Session, id: &str, params: &Value) -> crat
     PICKS.with(|picks| picks.borrow_mut().clear());
     NAMED.with(|named| named.take());
     BOX_NAMES.with(|names| names.borrow_mut().clear());
+    // A place on a named face is where the face is shown now.
+    let followed = crate::cmd::named_picks::follow(s, id, params)?;
+    let params = followed.as_ref().unwrap_or(params);
     refuse_posed_picks(s, id, params)?;
-    to_local(s, id, params)
+    Ok(to_local(s, id, params)?.or(followed))
 }
 
 /// Did this module map the running command's coordinates? (Otherwise a new feature's geometry
@@ -1691,6 +1694,25 @@ fn grouped_thread_faces<'a>(id: &str, params: &'a Value) -> Option<&'a [Value]> 
 /// after the marker has no place, and a pick on it would stay in world coordinates (#29622).
 fn edit_input(s: &Session, id: u64) -> std::sync::Arc<solidcraft_doc::ModelState> {
     crate::cmd::built_to(s, id).map_or_else(|| s.model.state_before(id), |built| built.model.state_before(id))
+}
+
+/// The feature an edit (`timeline.redefine`) names, by the name/id precedence the edit has.
+fn edit_target<'a>(s: &'a Session, params: &Value) -> Option<&'a solidcraft_doc::Feature> {
+    match params.get("feature")? {
+        Value::String(name) => s.doc.resolve_feature_name_in(name, s.active_component).ok(),
+        value => value.as_u64().and_then(|id| s.doc.feature(id)),
+    }
+}
+
+/// The bodies an edit reads its picks on: those its feature is made on, each where it is shown.
+/// None when it names no feature.
+pub(crate) fn edited_world(s: &Session, params: &Value) -> crate::Result<Option<std::sync::Arc<solidcraft_doc::ModelState>>> {
+    let Some(feature) = edit_target(s, params) else { return Ok(None) };
+    let input = edit_input(s, feature.id);
+    if !placed(s) {
+        return Ok(Some(input));
+    }
+    Ok(Some(std::sync::Arc::new(solidcraft_doc::world_state(&s.placed_document(), &input)?)))
 }
 
 /// Normalize a grouped Thread's explicit body identities before the existing frame mapper.
@@ -1946,15 +1968,9 @@ fn to_local_unchecked(s: &Session, id: &str, params: &Value) -> crate::Result<Op
     if id == TRANSFORM_FACE {
         return transform_face_local(s, params, None).map(Some);
     }
-    // Resolve the edit target with the same name/id precedence as timeline.redefine.
-    let edit_target = || match params.get("feature") {
-        Some(Value::String(name)) => s.doc.resolve_feature_name_in(name, s.active_component).ok(),
-        Some(value) => value.as_u64().and_then(|id| s.doc.feature(id)),
-        None => None,
-    };
     if id == "timeline.redefine" && params.get("command").and_then(Value::as_str).is_some_and(|c| c.trim().eq_ignore_ascii_case(TRANSFORM_FACE)) {
         // The existing transform or a later feature can have moved or removed this face.
-        let (Some(feature), Some(inner)) = (edit_target(), params.get("params")) else { return Ok(None) };
+        let (Some(feature), Some(inner)) = (edit_target(s, params), params.get("params")) else { return Ok(None) };
         let mut out = params.clone();
         out["params"] = transform_face_local(s, inner, Some(edit_input(s, feature.id)))?;
         if placed(s) {
@@ -2000,7 +2016,7 @@ fn to_local_unchecked(s: &Session, id: &str, params: &Value) -> crate::Result<Op
     // An edit chooses its references before the feature it replaces. That feature's own result
     // (a shell's opened face, a hole's mouth) and later cuts and removals must not hide an owner,
     // or force its points into the active component's frame.
-    let pick_input = if id == "timeline.redefine" { edit_target().map(|feature| edit_input(s, feature.id)) } else { None };
+    let pick_input = if id == "timeline.redefine" { edit_target(s, params).map(|feature| edit_input(s, feature.id)) } else { None };
     let world = match (placed && !active_only, &pick_input) {
         (true, Some(input)) => std::sync::Arc::new(solidcraft_doc::world_state(&s.placed_document(), input)?),
         (true, None) => s.world_state()?,

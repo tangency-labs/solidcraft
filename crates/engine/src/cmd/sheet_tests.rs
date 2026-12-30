@@ -13543,6 +13543,46 @@ fn a_mirrored_or_patterned_sheet_body_is_sheet_metal_with_its_flat_pattern() {
     }
 }
 
+/// `sheet-mirrored-0.73.0.sc` is a sheet with two flanges and a hole mirrored into a new body, saved
+/// by the 0.73.0 release, whose mirror made each edge's curves on its faces again (#41017). The
+/// mirror calls no numbered kernel family, so only its fingerprint tells the saved copy from this
+/// build's. Opened, it shows as saved; the rebuild makes the same two sheets, 2 thick: a 100 x 52
+/// base, flanges 16 and 11 straight, two bends of radius 2 to 4, less a hole of radius 5.
+/// `sheet-mirrored-before-41017.sc` is the same design saved by a development build of 27 December
+/// 2026. With its results numbered as this build numbers them only the mirror's fingerprint is
+/// another than in the file.
+#[test]
+fn a_mirrored_sheet_saved_by_0_73_0_rebuilds_the_same() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures");
+    let released = fixtures.join("sheet-mirrored-0.73.0.sc");
+    let before = crate::tests::retagged(&fixtures.join("sheet-mirrored-before-41017.sc"), dir.path());
+    let one = 2.0 * 100.0 * (52.0 + 16.0 + 11.0) + 2.0 * FRAC_PI_2 * (16.0 - 4.0) / 2.0 * 100.0 - PI * 25.0 * 2.0;
+    let check = |s: &mut Session, when: &str| {
+        let bodies = run(s, "inspect.measure", json!({}))["bodies"].as_array().cloned().unwrap_or_default();
+        assert_eq!(bodies.len(), 2, "{when}: {bodies:?}");
+        for body in &bodies {
+            let got = body["volume_mm3"].as_f64().unwrap_or_default();
+            assert!(rel(got, one) < 1e-9, "{when}: {} is {got}, not {one}", body["name"]);
+        }
+        let flat = |s: &mut Session, body: &str| run(s, "sheet.flat_pattern", json!({"body": body}))["flat_size_mm"].clone();
+        assert_eq!(flat(s, "Body1 (2)"), flat(s, "Body1"), "{when}");
+    };
+    for (file, mirror) in [(released, "3f440871e5d7f7ce"), (before, "dd317976e40a929c")] {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": file.to_string_lossy()}));
+        assert_eq!(s.model.recomputed, 0, "{file:?} shown as saved at once");
+        check(&mut s, "as saved");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(!said.contains("differently"), "{file:?}: {said:?}");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{file:?}");
+        // `mirror` is the mirror's fingerprint in the file: this build's is another, so the saved copy was not kept.
+        let now = s.model.saved(&s.doc).expect("saved").records["features"].as_array().and_then(|f| f.last()).cloned().expect("a mirror");
+        assert_ne!(now["fingerprint"], mirror, "{file:?}: {now}");
+        check(&mut s, "rebuilt");
+    }
+}
+
 /// A mirror combined into a sheet across a plane square to its flat (the plane that completes
 /// half a part) joins the copy to the sheet's own model: the sheet holds both halves, and its
 /// flat pattern, DXF and bend table are written with both halves side by side (#3353).
