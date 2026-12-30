@@ -1528,6 +1528,8 @@ fn deposited_lengths(s: &WeldSettings, built: &BuiltWeld, joint: [Option<f64>; 2
 /// [`deposited_lengths`] where no opening cuts the lengths.
 fn rows_deposited(s: &WeldSettings, built: &BuiltWeld, joint: [Option<f64>; 2]) -> [Option<f64>; 2] {
     let notices = &built.notices;
+    // (a part standing in the row, a gusset, took a piece of its beads: they are shorter than the row told)
+    let cut = notices.contains(&WeldNotice::LengthsCut);
     // the lengths as laid: the ones left out not counted, the ones set on their own as set, cut
     // at the path's end, overlapping ones as the one they are built as
     let rows: Vec<(bool, f64)> = notices
@@ -1542,12 +1544,12 @@ fn rows_deposited(s: &WeldSettings, built: &BuiltWeld, joint: [Option<f64>; 2]) 
     if s.other_row().is_some() {
         let whole = rows_deposited(&WeldSettings { spans: None, other_side: None, ..s.clone() }, built, joint);
         let row = |other: bool| rows.iter().filter(|r| r.0 == other).map(|r| r.1).reduce(|a, b| a + b);
-        return [false, true].map(|other| if s.spans_of(other).is_some() { row(other) } else { whole[usize::from(other)] });
+        return [false, true].map(|other| if s.spans_of(other).is_some() { row(other).filter(|_| !cut) } else { whole[usize::from(other)] });
     }
     if s.spans.is_some() {
         // (a floating weld's row is laid along each contour, but only the first is told)
         let contours = notices.iter().filter(|n| matches!(n, WeldNotice::PathLength { .. })).count();
-        if rows.is_empty() || (s.path.is_some() && contours > 1) {
+        if cut || rows.is_empty() || (s.path.is_some() && contours > 1) {
             return [None; 2];
         }
         if !two_beads(s) {
