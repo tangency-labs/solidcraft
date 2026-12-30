@@ -8250,6 +8250,13 @@ impl Feature {
         }
     }
 
+    /// The names of every body this feature makes: its own, the pieces a join leaves apart and the
+    /// material a cut keeps.
+    pub(crate) fn made_names(&self) -> impl Iterator<Item = &str> {
+        let kept = if self.keep_removed { self.kept_names.as_slice() } else { &[] };
+        self.body_names.iter().chain(&self.split_names).chain(kept).map(|n| n.trim())
+    }
+
     /// Every body name stored in the feature: of the bodies it makes, of the material a cut kept
     /// and of the pieces a join split off. An empty one stands for a body with no name stored.
     pub fn stored_body_names(&self) -> impl Iterator<Item = &String> {
