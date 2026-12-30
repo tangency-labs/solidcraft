@@ -850,6 +850,13 @@ impl crate::Feature {
         self.remap_references(ids, names, bodies, &BTreeMap::new(), PlacementRemap::InPlace, &BTreeMap::new(), FrozenFaces::none())
     }
 
+    /// [`Feature::remap_references_in_place`] of the faces `faces` gives other names alone: every
+    /// face and edge name the feature holds that names one of them, and nothing else.
+    pub(crate) fn remap_faces_in_place(&mut self, faces: &FaceMap) -> crate::Result<()> {
+        let none = BTreeMap::new();
+        self.remap_references(&BTreeMap::new(), &none, &none, &none, PlacementRemap::InPlace, &BTreeMap::new(), FrozenFaces::shared(faces))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn remap_references(
         &mut self,
