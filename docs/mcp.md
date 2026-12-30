@@ -131,7 +131,7 @@ Endpoints and multi-client serialization:
 - With `--http-session-designs`, each successful `initialize` starts a blank headless design.
   Keep sending the same session ID to keep the design, undo history and save path. Use this flag
   with `--headless --http ADDR`. It cannot be combined with `--in` or `--connect`. All clients
-  still use the server's allowed folders, so give different designs different filenames.
+  reach the same folders, so give different designs different filenames.
   Save before closing the session. Deleting it, leaving it idle for one hour or stopping the
   server discards its unsaved work. Eight designs can be open at once. A ninth client gets
   `503 Service Unavailable` until a session ends. Calls still run one at a time.
@@ -288,7 +288,23 @@ refused there too.
 
 ### Which files the agent can reach
 
-Tool calls read, write and delete files only inside the server's folders:
+An agent connected over MCP can read, write and delete files in every folder you can, as if you ran
+the commands yourself. That holds for `solidcraft-cli mcp` in every mode: headless, bridged to the
+app, over stdio and over `--http`. To limit it to some folders, name them when the server starts:
+
+```sh
+solidcraft-cli mcp                    # every folder you can use
+solidcraft-cli mcp --allow-path ~/designs --allow-path ~/exports   # only these, and the ones listed below
+```
+
+`--allow-any-path` lifts the limit again when `--allow-path` is given too, and changes nothing
+otherwise. `--require-allow-path` makes the server refuse to start when no `--allow-path` is given
+or none of the folders named can be used. stderr says at start-up which of the two applies.
+
+The in-app Assistant keeps its own folders ([agent-chat.md](agent-chat.md#what-it-cant-do)).
+
+The rest of this section is about a server started with `--allow-path`. Its tool calls read, write and
+delete files only inside the server's folders:
 
 - the folder of the open design (the `--in` design, the design open in the app, or whatever
   the agent last opened or saved), when it lies strictly inside your home folder (or the temporary
@@ -309,17 +325,12 @@ Tool calls read, write and delete files only inside the server's folders:
   `doc.recovery_discard` work out of the box (discarding deletes only real recovery entries);
 - the server's own scratch folder (a new private `solidcraft-mcp-*` folder in the temporary
   folder), where `screenshot` without a `path` goes;
-- bridged with `--connect` and no `--allow-path`, the one file a `screenshot` or `finalize_part`
-  has just had the app write, to read it back into the reply. The app checks the write against its
-  own open design's folder, which the server does not learn;
 - every `--allow-path DIR` (repeat it for more). A folder named here is reached in full,
   hidden files included. A folder that does not exist (or can't be resolved) is left out and
   stderr says so (`allow-path DIR ignored: it doesn't exist`); the server still starts. In a
   server that decides paths itself (not bridged to the app with `--connect`), a refused path
   under it names that `--allow-path` in the error. A folder that does not exist yet is not
-  accepted: create it, then name it. `--require-allow-path` makes the server refuse to start
-  when every `--allow-path` is unusable. When bridged with `--connect` and at least one
-  `--allow-path`, commands targeting an active design whose saved file lies outside this session's
+  accepted: create it, then name it. When bridged with `--connect`, commands targeting an active design whose saved file lies outside this session's
   folders are refused instead of editing another session's design (use `document.list` /
   `document.activate`, or `doc.open` / `file.new` with `new_tab: true`, to work on a design inside
   your own folders).
@@ -330,7 +341,7 @@ after a startup error. On Windows the folder also goes when the server is stoppe
 kept, so saved files are not deleted.
 
 The working folder the server was started in does not count by itself, so `~/.ssh`, `~/.aws`,
-`~/.bashrc` and other dotfiles are never in reach by default. stderr lists the folders at
+`~/.bashrc` and other dotfiles are out of reach unless you name a folder that holds them. stderr lists the folders at
 start-up and says when the `--in` design's folder was left out; `--allow-path` adds it back.
 
 A folder on a network share counts when you name it, by its share (`--allow-path \\nas\cad\jobs`) or
@@ -373,24 +384,20 @@ opened the board there) and from KiCad's own 3D model library on this machine: t
 `KISYS3DMOD` variables name. Nothing else outside the agent's folders opens that way: only model
 files (`.wrl`, `.wrz`, `.step`, `.stp`, `.stpz`) inside those folders, with links and `..` resolved
 first. A model in any other folder is refused with the folder named in the board's `warnings`;
-add it with `--allow-path`.
+add it with another `--allow-path`.
 
 A hard link inside an allowed folder can't be told apart from an ordinary file, so a hard link
 to a file elsewhere is reachable through it; don't keep such links in a folder you allow.
 
-```sh
-solidcraft-cli mcp --allow-path ~/designs --allow-path ~/exports
-solidcraft-cli mcp --allow-any-path   # no limit (the behaviour before this option existed)
-```
-
 When a `save` (or any other call) is refused with `… outside the folders this agent may use …`,
 add the folder to the server's `args` in your MCP client's configuration (the `mcpServers`
 entries below, or what `solidcraft-cli mcp setup` wrote), for example
-`"args": ["mcp", "--allow-path", "/Users/NAME/Documents/Designs"]`, and restart the client.
+`"args": ["mcp", "--allow-path", "/Users/NAME/Documents/Designs"]`, or take every `--allow-path` out
+to lift the limit, and restart the client.
 An agent should ask you to do that rather than save through the app's control port, which
 knows nothing of these folders.
 
-Bridged, the server sends its folders with every request (`allow_paths`, and the folders the
+Bridged, a server started with `--allow-path` sends its folders with every request (`allow_paths`, and the folders the
 agent opened or saved a design in as `design_folders`, see
 [control-protocol.md](control-protocol.md)) and the app adds its own recovery folder and the
 folder of the design open in it, under the same rules, so give absolute paths: a relative one
@@ -1308,11 +1315,10 @@ still succeeds. Combine numeric and visual checks after each stage:
 
 ### Safe folder grants and permissions
 
-- **External MCP servers:** keep the default path scope and add only the directories the agent
-  needs via repeatable `--allow-path DIR` arguments (create the directory before starting the
+- **External MCP servers:** the agent can use every folder you can. To limit it, name the directories
+  it needs via repeatable `--allow-path DIR` arguments (create the directory before starting the
   server). In scripts and CI, add `--require-allow-path` so a missing or misspelled path fails at
-  startup instead of silently falling back to default roots. Avoid `--allow-any-path` unless you
-  explicitly trust every prompt and tool call.
+  startup.
 - **In-app Assistant:** its own working folder (`<data folder>/agent-chat/work`) is always
   allowed; add extra folders under **Preferences → Assistant → Allowed folders** and
   pick a per-agent approval level (**Ask every time**, **Auto-allow model edits**, or
@@ -1462,11 +1468,13 @@ or `config.table` without `reply: "short"` when the full records are needed.
     file paths resolve against the app's working directory rather than the MCP server's—always pass
     absolute paths.
   - `--render-gpu` is for headless sessions only and is refused with `--connect`.
-- **File path refused (`outside the folders this agent may use`).** The server's working directory
-  is not allowed by default, and hidden files or folders (`.git`, `.env`, etc.) inside a design
+- **File path refused (`outside the folders this agent may use`).** The server was started with
+  `--allow-path`, which limits the agent to those folders. The server's working directory
+  is not one of them, and hidden files or folders (`.git`, `.env`, etc.) inside a design
   folder remain blocked. Verify that every `--allow-path DIR` directory already exists before the
   server starts (missing folders are logged to stderr as `allow-path ... ignored`), and pass
-  `--require-allow-path` in scripts to fail fast if none are usable.
+  `--require-allow-path` in scripts to fail fast if none are usable. Without any `--allow-path` there is
+  no limit.
 
 ## Demo: an enclosure built over MCP
 

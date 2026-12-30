@@ -641,15 +641,15 @@ reads, writes or deletes (command paths such as `file.export`'s `path` or `doc.r
 symlinks are resolved, or the request fails with `… outside the folders this agent may use …`.
 The app adds its own recovery folder. With `allow_paths`, `design_folders: ["/abs/folder", …]`
 (at most 16) names folders the agent opened or saved a design in; each counts on the open design
-folder's terms (hidden files stay out of reach). When `allow_open_design: true` is also sent (as a
-bridged MCP server started without any `--allow-path` does) or the request belongs to an in-app
+folder's terms (hidden files stay out of reach). When `allow_open_design: true` is also sent (as
+bridged MCP servers of 0.78 and earlier started without any `--allow-path` do) or the request belongs to an in-app
 assistant turn, the app also adds the open design's folder when it lies safely inside the home or
 temporary folder and not in a hidden folder. Otherwise, while the active design's saved file lies
 outside the caller's folders, commands that read, edit, export, render, or replace the active
 design are refused (`… outside the folders this caller may use …`); `document.list`,
 `document.activate`, `mcp.options`, `engine.commands`, `doc.recovery_list`, and `doc.open` /
 `file.new` with `new_tab: true` remain available so the caller can switch to or open a design in
-its own folders. The bridged MCP server sends its folders this way on every request
+its own folders. A bridged MCP server started with `--allow-path` sends its folders this way on every request
 ([mcp.md](mcp.md)). Without `allow_paths` file paths are not limited: a client holding the token
 can do what the user can.
 

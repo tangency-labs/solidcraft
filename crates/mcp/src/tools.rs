@@ -672,7 +672,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              the default writer fails round-trip verification. Returns `ok: true` only when every check passes.",
             object(
                 json!({
-                    "path": string("Output STEP file path (e.g. output.step), inside the server's allowed folders"),
+                    "path": string("Output STEP file path (e.g. output.step), inside the server's folders when it was started with `--allow-path`"),
                     "body": string("Optional body name to export (default: all bodies; strict single-solid check unless allow_multiple: true)"),
                     "canonical_pose": {"type": "boolean", "description": "Center bbox at origin and align Lx >= Ly >= Lz with a proper rotation (det=+1) for export without mutating the live model (default false)"},
                     "flip_z": {"type": "boolean", "description": "With canonical_pose: true, also rotate 180 deg about X so a mounting face sits on the bottom (default false)"},
@@ -1032,8 +1032,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              titled \"Open .ext files with …\" list them). \
              A KiCad board takes the options `thickness`, `components`, `copper`, `solder_mask`, `silkscreen`, `holes`, `color`, `representation` and `component_bodies`, the same as \
              `execute` with `doc.open` takes; a component model that could not be read is named in the reply's warnings, with why. A model is \
-             read from the board's folder or from KiCad's own 3D model library on this machine; a model in another folder outside the agent's \
-             folders is refused with the folder named, and the user allows it with `--allow-path`.",
+             read from the board's folder or from KiCad's own 3D model library on this machine; when this server was started with `--allow-path`, \
+             a model in a folder outside those is refused with the folder named, and the user allows it with another `--allow-path`.",
             object(
                 open_properties(json!({
                     "path": string("Path to a .sc (or .solidcraft), .step/.stp (or packed: .stpZ, .step.gz), .stpx, .3mf, .stl, .obj, .glb, .gltf, OpenUSD (.usd, .usda, .usdc, .usdz) or KiCad board (.kicad_pcb, or the project's .kicad_pro) file"),
@@ -1052,9 +1052,9 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             "Save the design",
             "Save the design to `path` or its current file (a design opened as .solidcraft keeps that name). New designs are .sc files. The default is a design container; a .json path selects plain JSON. Set format to container or json to override the path. \
              For `cache_level`, `compression`, `linked_bodies` and `preview`, call `execute` with `file.save`. \
-             By default the path must lie in one of the agent's folders: the folder of a design opened or saved in this session (not its hidden files), \
-             SolidCraft's recovery folder, or a folder this server was started with `--allow-path DIR`. For a folder outside them, ask the user \
-             to add `--allow-path` and that folder to this server's arguments in their MCP client configuration.",
+             The path can be in any folder the user can write to. Only a server started with `--allow-path DIR` is limited: to those folders, \
+             the folder of a design opened or saved in this session (not its hidden files) and SolidCraft's recovery folder. For a folder outside \
+             them, ask the user to add `--allow-path` and that folder to this server's arguments in their MCP client configuration.",
             object(
                 json!({
                     "path": string("Path to save to, e.g. part.sc (default: the current file)"),
