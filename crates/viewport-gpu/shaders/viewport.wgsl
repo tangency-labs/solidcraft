@@ -866,19 +866,33 @@ fn analysis(i: TOut, k: f32) -> vec4<f32> {
     if (dot(n, v) < 0.0) { n = -n; }
     let lit = 0.55 + 0.45 * max(dot(n, v), 0.0);
     if (u.ana.x < 1.5) {
-        // Reflections of light bars along `pull` (upright, +Z, standing around the viewer by
-        // default): the stripe follows the reflected ray's direction across the bars.
-        let r = reflect(-v, n);
-        var side = cross(v, u.pull.xyz);
-        if (length(side) < 1e-3) { side = vec3<f32>(1.0, 0.0, 0.0); }
-        let x = dot(r, normalize(side));
-        // White for `ana.z` of each period (half: as `sin(x * stripes * pi) > 0` always drew it).
-        let s = fract(x * u.ana.y * 0.5);
-        // A face whose normal lies in the plane of the bars through the view (every horizontal
-        // face, under upright bars) reflects straight ahead: its sideways part is zero, on the
-        // edge between a black and a white stripe, and rounding picked one or the other from
-        // frame to frame while the view turned (#2153). Straight ahead is white.
-        let c = select(0.08, 0.95, s < u.ana.z || abs(x) < 1e-4);
+        // The stripes are black and white, whichever way they are laid.
+        var white = false;
+        if (u.ana.w > 0.5) {
+            // Isophotes: bands of equal angle between the surface and the light along `pull`. They
+            // follow the normal alone, so they stay where they are as the view turns. Each band
+            // lies evenly about its whole number, so `n` and `-n` (a face seen from behind) read
+            // the same, and with a whole number of stripes a face square to the light or along it
+            // lies in the middle of a band.
+            let x = dot(n, u.pull.xyz) * u.ana.y * 0.5;
+            // On the edge between two bands a flat face is white, whichever way rounding turns (#2153).
+            white = abs(x - round(x)) < 0.5 * u.ana.z + 1e-4;
+        } else {
+            // Reflections of light bars along `pull` (upright, +Z, standing around the viewer by
+            // default): the stripe follows the reflected ray's direction across the bars.
+            let r = reflect(-v, n);
+            var side = cross(v, u.pull.xyz);
+            if (length(side) < 1e-3) { side = vec3<f32>(1.0, 0.0, 0.0); }
+            let x = dot(r, normalize(side));
+            // White for `ana.z` of each period (half: as `sin(x * stripes * pi) > 0` always drew it).
+            let s = fract(x * u.ana.y * 0.5);
+            // A face whose normal lies in the plane of the bars through the view (every horizontal
+            // face, under upright bars) reflects straight ahead: its sideways part is zero, on the
+            // edge between a black and a white stripe, and rounding picked one or the other from
+            // frame to frame while the view turned (#2153). Straight ahead is white.
+            white = s < u.ana.z || abs(x) < 1e-4;
+        }
+        let c = select(0.08, 0.95, white);
         return out_color(vec4<f32>(vec3<f32>(c), 1.0));
     }
     if (u.ana.x > 7.5) {

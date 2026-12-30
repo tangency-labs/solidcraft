@@ -73,7 +73,9 @@ The contents of an imported assembly are **rigid by default**: one rigid group (
 
 Designs saved before imports made components keep their Import where it is (no component is made for it) and rebuild as they did.
 
-Read: manifold solid breps (with voids), faceted breps, shell-based surface models; planes, cylinders, cones, spheres, tori, B-spline and rational B-spline surfaces (with knots, Bézier, uniform, quasi-uniform), surfaces of revolution and linear extrusion, trimmed surfaces, offset surfaces (of an analytic surface exactly; of a B-spline or a sweep as the kernel's certified bicubic offset, within the file's distance uncertainty); lines, circles, ellipses, hyperbolas and parabolas (as exact rational curves, which export writes back as exact rational B-splines), B-spline curves, polylines, trimmed/surface/seam curves; length and angle units (SI prefixes, conversion-based units such as inches; a length unit, or an angle unit that is needed, which the file leaves out or writes unreadably is named in a warning, and the file still opens); product names (meaningful solid names are kept, placeholders use part names; `names` below chooses); surface colours; assemblies (next-assembly-usage occurrences placed by item-defined transformations, and mapped items) — the product tree is kept in the feature and becomes the import's components (above). A part given as triangles (AP242: a triangulated surface set, or a tessellated solid or shell whose faces are triangles, or strips and fans of them) comes in as a mesh body, as an STL's does; a face of it that cannot be read is left out and named in a warning. A tessellated solid or shell linked to an exact body of the same file only shows that body and is not imported again. Files are untrusted: sizes, entity counts and nesting are capped and every kernel call is guarded. What cannot be read becomes a warning on the feature (a face left out gives an open body). A part the file declares a surface (a shell-based surface model of open shells, an open shell or a face on its own) comes in as a surface body with no note: it is open by definition. The note that a part came in as an open body is for a solid or a closed shell whose faces do not close. Not read yet: pcurve-only edges, and an offset of a spline that cannot be certified within the file's uncertainty.
+Versions up to 0.75.0 read an inch as 1 mm where the file writes its conversion factor as a complex instance, so the part came in 25.4 times too small. A part in a design saved by them keeps that size, also where it was scaled by hand since, until its file is read again: **Update Links** on the linked part (also when the file has not changed), or inserting the file anew, gives it its real size. A part whose alternative shapes came in as a body each (versions up to 0.75.0) is left as it is by Update Links while its file is the same, since a new read takes one of the shapes; a warning says so, and inserting the file anew gives the real size. The refresh of changed files by itself (when a design opens or its tab comes back) keeps the size. Take out a scale made to correct it then.
+
+Read: manifold solid breps (with voids), faceted breps, shell-based surface models; planes, cylinders, cones, spheres, tori, B-spline and rational B-spline surfaces (with knots, Bézier, uniform, quasi-uniform), surfaces of revolution and linear extrusion, trimmed surfaces, offset surfaces (of an analytic surface exactly; of a B-spline or a sweep as the kernel's certified bicubic offset, within the file's distance uncertainty); lines, circles, ellipses, hyperbolas and parabolas (as exact rational curves, which export writes back as exact rational B-splines), B-spline curves, polylines, trimmed/surface/seam curves; length and angle units (SI prefixes, conversion-based units such as inches, their factor written as a simple or a complex instance; a length unit, or an angle unit that is needed, which the file leaves out or writes unreadably is named in a warning, and the file still opens); product names (meaningful solid names are kept, placeholders use part names; `names` below chooses); surface colours; assemblies (next-assembly-usage occurrences placed by item-defined transformations, and mapped items) — the product tree is kept in the feature and becomes the import's components (above). A part given as triangles (AP242: a triangulated surface set, or a tessellated solid or shell whose faces are triangles, or strips and fans of them) comes in as a mesh body, as an STL's does; a face of it that cannot be read is left out and named in a warning. A tessellated solid or shell linked to an exact body of the same file only shows that body and is not imported again. Files are untrusted: sizes, entity counts and nesting are capped and every kernel call is guarded. What cannot be read becomes a warning on the feature (a face left out gives an open body). A part the file declares a surface (a shell-based surface model of open shells, an open shell or a face on its own) comes in as a surface body with no note: it is open by definition. The note that a part came in as an open body is for a solid or a closed shell whose faces do not close. Not read yet: pcurve-only edges, and an offset of a spline that cannot be certified within the file's uncertainty.
 
 Extruded circular and elliptical faces keep their profile's parameter seam outside
 the face trim, or on an explicit seam edge. Narrow faces such as rounded gear tooth
@@ -138,6 +140,37 @@ Imported body colours and face colours are retained through later features. Body
 colours remain the fallback under explicit design appearances and materials; face
 colours follow persistent face names. A removed face has no colour assignment to
 display on the resulting body.
+
+## Inspect work instructions
+
+When SolidCraft reads an AP242 Edition 4 text file with task records, `doc.open` and
+`file.insert_step` return a `step_tasks` list. Each record has its STEP number (`id`),
+entity type (`kind`), literal attributes (`text`), named links (`references`) and any
+`issues`. Links contain one number or the members of a set in number order. The numbers
+belong to the source file, including when you split an assembly into separate designs.
+
+For a STEP XML assembly, each selected STEP text file contributes its records once,
+even when several parts use it. Each record includes `source_file`, the path relative to
+the assembly. Look up a reference by that same path and the referenced number. For example,
+record 42 in `left/part.stp` is separate from record 42 in `right/part.stp`. A standalone
+STEP file omits `source_file`.
+
+Follow `relating_method` and `related_method` to see which steps a relationship joins.
+A condition names the relationships it applies to. For example, two checks can share
+a predecessor and a successor. Listing check A first adds no dependency on A to check B.
+The record type distinguishes concurrent and simultaneous groups. Task assignments can
+lead through a property to a particular hole occurrence, even if another hole looks identical.
+
+On a link in a cycle, `cycle` is `loop_return` when the link leads from an explicit
+loop element back into the cycle. A cycle that remains without loop elements is
+`unmarked` and carries a warning. Check the issues on individual records for missing
+targets and unreadable conditions. The reader keeps condition text as supplied, never
+runs instructions and makes no decision about whether a plan is safe to use.
+
+The report is for inspection during import. It does not create editable design history
+or write instructions on export. Other editions, ambiguous task record numbers and reports
+over the limits (4,096 candidate records or reported records, 16,384 links or 1 MiB of
+text) give a warning and omit the report. The geometry is still read.
 
 ## STEP XML
 
