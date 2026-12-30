@@ -14207,6 +14207,30 @@ fn a_hole_at_a_mouth_is_not_turned_by_a_moved_part_in_it() {
     }
 }
 
+/// #44852: a pick 0.02 mm inside a round face, as its display facets give it, and in line with a flat
+/// of the same part, drills into the round face beside a long moved part, as with `direction` given.
+#[test]
+fn a_hole_picked_just_inside_a_round_face_goes_into_it_beside_a_long_moved_part() {
+    let left = |direction: Option<Value>| {
+        let mut s = Session::default();
+        let far = run(&mut s, "component.create", json!({"name": "Far", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 1000, "width": 10, "height": 10, "corner": [500, 0, 0], "operation": "new", "body_name": "Bar"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": far["occurrence"], "translate": [0, 300, 0]}));
+        run(&mut s, "component.create", json!({"name": "Drilled", "grounded": false}));
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "diameter": 40, "height": 40, "operation": "new", "body_name": "Rod"}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, -5, 30], "operation": "cut"}));
+        let mut hole = json!({"diameter": 4, "depth": 10, "position": [0, 19.98, 20]});
+        if let Some(direction) = direction {
+            hole["direction"] = direction;
+        }
+        run(&mut s, "solid.hole", hole);
+        body_volume(&s, "Rod")
+    };
+    let (found, given) = (left(None), left(Some(json!([0, -1, 0]))));
+    assert!((found - given).abs() < 0.01, "{found} instead of {given}");
+}
+
 /// #44852: a part drilled through the clearance hole of a moved part above it, whose rim is the
 /// nearest face: the hole goes into the active part, straight down, and leaves the other alone.
 #[test]
