@@ -411,6 +411,31 @@ fn auto_constrain_fully_constrains_a_rough_sketch() {
     assert!(r["added"].as_array().unwrap().len() >= 3, "{r}");
 }
 
+/// #43833: a slot with one of its corners on the sketch origin, and the same slot beside it.
+#[test]
+fn auto_constrain_makes_a_corner_on_the_origin_tangent() {
+    for x in [0.0, 5.0] {
+        let mut s = new_sketch();
+        run(&mut s, "parameters.add", json!({"name": "width", "expression": "16 mm"}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [x + 24.0, -8], "start": [x + 24.0, -16], "end": [x + 24.0, 0], "clockwise": false}));
+        run(&mut s, "sketch.line", json!({"points": [[x + 24.0, 0], [x, 0]]}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [x, -8], "start": [x, 0], "end": [x, -16], "clockwise": false}));
+        run(&mut s, "sketch.line", json!({"points": [[x, -16], [x + 24.0, -16]]}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["a1"], "type": "diameter", "value": "width"}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "type": "length", "value": 24}));
+        let r = run(&mut s, "sketch.auto_constrain_from_datum", json!({}));
+        assert_eq!(r["dof"], 0, "{r}");
+        let tangents = sketch(&s).constraints.iter().filter(|c| matches!(c.kind, ConstraintKind::Tangent { .. })).count();
+        assert_eq!(tangents, 4, "at x = {x}");
+        run(&mut s, "parameters.change", json!({"name": "width", "expression": "20 mm"}));
+        let sk = sketch(&s);
+        for arc in ["a1", "a2"] {
+            let radius = sk.radius(sk.curve_index(arc).unwrap()).unwrap();
+            assert!((radius - 10.0).abs() < 1e-6, "{arc} at x = {x}: {radius}");
+        }
+    }
+}
+
 /// #40053: judged in groups, the lengths and radii kept are the ones that trying each by itself
 /// keeps, and the dimensions come in the order of the curves and then of the points.
 #[test]
