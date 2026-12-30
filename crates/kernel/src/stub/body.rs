@@ -8,6 +8,9 @@
 use std::sync::{Arc, OnceLock};
 
 use cad_geom::det::DetMath;
+use solidcraft_kernel_api::body_values::UseCurveInfo;
+use solidcraft_kernel_api::curves::Curve;
+use solidcraft_kernel_api::exchange::Surface;
 use solidcraft_kernel_api::points::{ClassifiedPoint, UnitNormal};
 use solidcraft_kernel_api::record::{Plane, Region2, Vec2, Vec3};
 use solidcraft_kernel_api::topology::{BodyTopology, Numbering, Topology, canonical};
@@ -1428,6 +1431,35 @@ impl Body {
     #[must_use]
     pub fn edge_curve_kind(&self, edge: usize) -> EdgeCurveKind {
         self.edge_curve(edge).map_or_else(|| unanswered("Body::edge_curve_kind", EdgeCurveKind::Other), |c| c.kind())
+    }
+
+    /// Inspect the curve, optional parameter form and interval given by the kernel.
+    pub fn with_edge_exact<T>(&self, edge: usize, read: impl FnOnce(&Curve, Option<&Curve>, [f64; 2]) -> T) -> Option<T> {
+        let exact = self.edge_exact(edge)?;
+        Some(read(&exact.curve, exact.form.as_ref(), exact.interval))
+    }
+
+    /// Inspect the surface and optional parameter form given by the kernel.
+    pub fn with_face_exact<T>(&self, face: usize, read: impl FnOnce(&Surface, Option<&Surface>) -> T) -> Option<T> {
+        let exact = self.face_exact(face)?;
+        Some(read(&exact.surface, exact.form.as_ref()))
+    }
+
+    /// The kernel's description of one UV curve in face topology order, if available.
+    #[must_use]
+    pub fn use_curve_info(&self, face: usize, loop_index: usize, use_index: usize) -> Option<UseCurveInfo> {
+        let id = self.numbered()?.1.face_id(face)?;
+        guard("edge use curve", || Ok(self.held.use_curve_info(id, loop_index, use_index))).ok()?
+    }
+
+    /// The kernel's UV point for this use at the supplied edge parameter, if available.
+    #[must_use]
+    pub fn use_curve_uv(&self, face: usize, loop_index: usize, use_index: usize, parameter: f64) -> Option<[f64; 2]> {
+        if !parameter.is_finite() {
+            return None;
+        }
+        let id = self.numbered()?.1.face_id(face)?;
+        guard("edge use UV", || Ok(self.held.use_curve_uv(id, loop_index, use_index, parameter))).ok()?
     }
 
     /// Face `face`'s loops with each use's pcurve: no kernel gives pcurves, so the stub build

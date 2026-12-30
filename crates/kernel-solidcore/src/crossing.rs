@@ -29,7 +29,7 @@ pub(crate) struct Crossed {
 pub(crate) fn crossed(body: &Body, kernel: &dyn HeldKernel) -> Result<Option<Crossed>> {
     let given = match &body.record {
         RecordCell::Held(cell) => match cell.body.to_neutral() {
-            Some(given) => by_index(given.map_err(failed)?, cell.numbering())?,
+            Some(given) => by_index(given.map_err(failed)?, cell.numbering_or_why()?)?,
             None => return Ok(None),
         },
         RecordCell::Ready(_) | RecordCell::Moved(_) | RecordCell::Step(_) => crate::neutral::to_neutral(body)?,
@@ -47,7 +47,7 @@ pub(crate) fn crossed(body: &Body, kernel: &dyn HeldKernel) -> Result<Option<Cro
 /// The writing or the reading failed, or the record is not the body its kernel's topology gives.
 pub(crate) fn record_of(cell: &HeldCell) -> Result<Option<(Brep, Vec<NotKept>)>> {
     let Some(given) = cell.body.to_neutral() else { return Ok(None) };
-    let given = by_index(given.map_err(failed)?, cell.numbering())?;
+    let given = by_index(given.map_err(failed)?, cell.numbering_or_why()?)?;
     let own = cell.topology().ok_or_else(|| KernelError::Invalid("a body written in the neutral model has no topology".into()))?;
     let read = crate::neutral::from_neutral(&given)?;
     let of = |what: &str, pairs: &[(u64, u64)], count: usize| -> Result<Vec<u32>> {
