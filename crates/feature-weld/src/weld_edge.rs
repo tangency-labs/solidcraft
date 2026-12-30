@@ -187,7 +187,7 @@ pub enum EdgeSide {
 }
 
 /// How an edge weld's cap turns a corner of its path ([`edge_weld_cornered`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum EdgeCorner {
     /// The cap follows the material: the pieces' outer sides run on to the corner's mitre, so the
     /// cap covers the plates' square corner and comes to a point there (the default).
@@ -267,13 +267,17 @@ pub struct EdgeWeld {
 }
 
 /// Something about an edge weld the user should know, though it builds.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum EdgeNotice {
     /// The path turns a corner (the seam's notice), and how the cap was built round it.
     Path(SeamNotice, EdgeCorner),
     /// The plates' ends lie `by` apart; the cap stands on the lowest and fills the step. `outside`
     /// names the standard whose limit the step passes.
-    Step { by: f64, outside: Option<&'static str> },
+    Step {
+        by: f64,
+        #[serde(deserialize_with = "crate::weld_build::fixed_or_none")]
+        outside: Option<crate::weld_build::Fixed>,
+    },
     /// Two plates stand `by` apart; the cap bridges the gap.
     Gap { by: f64 },
     /// Two plates reach `by` into each other.
@@ -367,14 +371,18 @@ pub fn edge_weld_cornered(weld: &EdgeWeld, ends: [EdgeEnd; 2], asked: impl Into<
     let mut pieces = Vec::new();
     let last = laid.len().saturating_sub(1);
     for (i, piece) in laid.iter().enumerate() {
-        let (a, _) = piece.ends();
+        let (a, b) = piece.ends();
         let (t0, _) = piece.tangents();
+        // (a straight cap is swept from its end nearer the model's origin: swept to it, the far end's rounding
+        // is more than the kernel allows a circle there, and a mitre with its corner at the origin was refused)
+        let turned = matches!(piece, Laid::Line { .. }) && apart(b, [0.0; 3]) < apart(a, [0.0; 3]);
+        let a = if turned { b } else { a };
         let sec = section(i);
         let Some(profile) = sec.part_at(a, affine::apply_point(&quarter, t0), Part::Whole)? else {
             return bad("an edge weld cap thinner than the zone tolerance");
         };
         let mut body = Some(match *piece {
-            Laid::Line { t, length, .. } => profiles::extrude_curves(&profile, t, length, true)?,
+            Laid::Line { t, length, .. } => profiles::extrude_curves(&profile, if turned { scale(t, -1.0) } else { t }, length, true)?,
             Laid::Arc { c, axis, radius, sweep, .. } => {
                 // the centre lies to the left when turning left: the cap must not reach it
                 let reaches = if axis == n { sec.hi } else { -sec.lo };

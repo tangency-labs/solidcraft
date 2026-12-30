@@ -186,9 +186,11 @@ flat pattern. Every copy takes further sheet metal features of its own. Mirrorin
 
 Mirror and Pattern also repeat an edge flange itself (`features`), on the free edge the copy
 lands on. A set-back flange keeps its place and its length there, also where that edge is
-shorter or longer than the first one, because a corner was rounded or cut, say. A flange
+shorter or longer than the first one, because a corner was rounded or cut, say. On an edge that
+leans against the first one, it ends square across from where the copy puts its ends. A flange
 without a set-back runs to the end of the edge it is on. Where the edge ends before the flange
-does, the copy stops at the edge's end, and the feature says so.
+does, the copy stops at the edge's end, and the feature says so. A flange with segments isn't
+copied where the edge ends before a place where two segments meet: the copy is refused.
 
 An edge flange's `height` runs along the flange to its far edge. Where it is measured from is
 the feature's `height_from` (Height From in the Flange dialog): `outer` (the default, Outer
@@ -770,7 +772,8 @@ keeps the setting in its rule, so templates made from it read their bends the sa
 A design with several sheet bodies exports one file for each with `"per_body": true`: the files
 are `<path>-<body>.dxf` (characters a file name cannot hold become `_`; two bodies that would
 share a name get `_2`, `_3`…), and the reply lists them in `files`. Without a `path` it lists
-their DXF texts instead.
+their DXF texts instead. In the app, **Export DXF** has a **Body** list for such a design: one of the
+bodies, or **All bodies, one file each**, which asks for a folder and never replaces a file there.
 
 Base-flange profiles keep their interior holes. Through cuts that cross a sheet edge become
 notches in the flat outline; overlapping and repeated cuts remove their combined area once.
