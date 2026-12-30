@@ -232,7 +232,8 @@
 //! - `src/format/pending/`: changes no release has fixed a number for yet. While there are any,
 //!   this build writes the next number (which no release reads), with the names of these changes
 //!   in `format_pending`, so a later build applies just the steps a file is missing. At release
-//!   time `scripts/fold-format-pending.sh` moves them into the next `v<N>/`.
+//!   time `scripts/fold-format-pending.sh` moves them into the next `v<N>/`; the release goes on
+//!   writing their names, so a build from before it, which has the same number, knows its files.
 //!
 //! Drawings (`solidcraft-drawing/N`, #3890) are versioned by the same code ([`Family`]) from their
 //! own first format, 1 (the record in [`crate::drawing`]): each later change is one file in
@@ -339,7 +340,8 @@ impl CheckNumbers for Family<'_> {
     }
 }
 
-/// The names of the pending changes this build writes into a design (`format_pending`).
+/// The names of the changes this build writes into a design (`format_pending`;
+/// [`Family::pending_names`]).
 pub fn pending_names() -> Vec<String> {
     DESIGN.pending_names()
 }
@@ -2227,7 +2229,8 @@ mod tests {
         let last_folded = HAND_WRITTEN + FOLDED.len() as u32;
         assert_eq!(FORMAT, last_folded + u32::from(!PENDING.is_empty()));
         const { assert!(FORMAT >= 24, "designs saved as 23 and 24 by nightlies still open") };
-        assert_eq!(pending_names(), PENDING.iter().map(|p| p.name).collect::<Vec<_>>());
+        let written = if PENDING.is_empty() { FOLDED.last().unwrap().1 } else { PENDING };
+        assert_eq!(pending_names(), written.iter().map(|p| p.name).collect::<Vec<_>>());
         assert_eq!(Document::new("A").format_pending, pending_names());
     }
 
@@ -2243,7 +2246,7 @@ mod tests {
             names.sort();
             names
         };
-        assert_eq!(names("pending"), pending_names());
+        assert_eq!(names("pending"), PENDING.iter().map(|p| p.name).collect::<Vec<_>>());
         for (version, parts) in FOLDED {
             assert_eq!(names(&format!("v{version}")), parts.iter().map(|p| p.name).collect::<Vec<_>>());
         }
@@ -2461,7 +2464,7 @@ mod tests {
             names.sort();
             names
         };
-        assert_eq!(names("pending"), DRAWING.pending_names());
+        assert_eq!(names("pending"), DRAWING_PENDING.iter().map(|p| p.name).collect::<Vec<_>>());
         for (version, parts) in DRAWING_FOLDED {
             assert_eq!(names(&format!("v{version}")), parts.iter().map(|p| p.name).collect::<Vec<_>>());
         }
@@ -2594,7 +2597,7 @@ mod tests {
     #[test]
     fn format_pending_in_a_file_is_checked() {
         let mut file: Value = serde_json::from_str(&Document::new("A").to_json()).unwrap();
-        assert_eq!(file.get("format_pending").is_some(), !PENDING.is_empty());
+        assert_eq!(file["format_pending"], Value::from(pending_names()), "a release's design has them too");
         for damaged in [serde_json::json!("x"), serde_json::json!([1]), serde_json::json!(["x".repeat(200)])] {
             file["format_pending"] = damaged;
             assert!(read(&file.to_string()).is_err());
@@ -4924,13 +4927,10 @@ mod tests {
     /// directly without DOM expansion and preserves all validation and legacy upgrade behavior.
     #[test]
     fn direct_streaming_path_reads_current_version_without_value_dom_and_keeps_validation() {
-        // The header the writer gives a current design: `format_pending` only while changes are
-        // pending (`to_json`), so right after a release folds them it is absent, not `[]`.
+        // The header the writer gives a current design (`to_json`).
         let pending = pending_names();
-        let applied = (!pending.is_empty()).then_some(pending.as_slice());
-        let pending_field =
-            if pending.is_empty() { String::new() } else { format!(r#","format_pending":{}"#, serde_json::to_string(&pending).unwrap()) };
-        assert!(!DESIGN.needs_upgrade(FORMAT, applied));
+        let pending_field = format!(r#","format_pending":{}"#, serde_json::to_string(&pending).unwrap());
+        assert!(!DESIGN.needs_upgrade(FORMAT, Some(&pending)));
         assert!(DESIGN.needs_upgrade(1, None));
 
         let mut d = Document::new("Streaming");

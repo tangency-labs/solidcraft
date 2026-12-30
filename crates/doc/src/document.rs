@@ -9060,8 +9060,8 @@ pub struct Document {
     pub render: std::sync::Arc<crate::render_settings::RenderSettings>,
     #[serde(default = "default_format")]
     pub format: String,
-    /// The changes of `format` this design has while they are pending (no release has fixed
-    /// that number yet; `crate::format::pending_names`). Empty, and not saved, otherwise.
+    /// The changes of `format` this design has (`crate::format::pending_names`): a release saves
+    /// them too, so that a build from before it knows the design for a newer one's.
     #[serde(default = "crate::format::pending_names", skip_serializing_if = "Vec::is_empty")]
     pub format_pending: Vec<String>,
     pub name: String,

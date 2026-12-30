@@ -11,7 +11,8 @@
 //! - then the changes no release has a number for yet, in `pending/` ([`Formats::pending`]):
 //!   while there are any, the build writes the next number, with their names in the file's
 //!   `format_pending`, so a later build runs just the steps a file is missing. A release moves
-//!   them into the next `v<N>/`. [`build`] lists the folders for a build script.
+//!   them into the next `v<N>/`, and goes on writing their names ([`Family::pending_names`]).
+//!   [`build`] lists the folders for a build script.
 //!
 //! A file a newer build wrote says so by a number past this build's or a change name this build
 //! doesn't have ([`Family::newer`]); the app then reads what it can and keeps the rest
@@ -184,9 +185,12 @@ impl<E> Family<'_, E> {
         self.noun
     }
 
-    /// The names of the pending changes this build writes into a file (`format_pending`).
+    /// The names this build writes into a file (`format_pending`): the changes its format is made
+    /// of, the pending ones or, with none pending, those of the last folded format. A build from
+    /// between two releases writes the number the next release will have, with fewer changes: only
+    /// the names tell it that a release's file is not its own ([`Family::newer`]).
     pub fn pending_names(&self) -> Vec<String> {
-        self.formats.pending.iter().map(|p| p.name.to_string()).collect()
+        self.formats.parts(self.current()).unwrap_or_default().iter().map(|p| p.name.to_string()).collect()
     }
 
     /// The format tag of format `n`.

@@ -236,7 +236,7 @@ fn a_drawing_reads_back_as_saved_and_saves_the_same_bytes_again() {
     let [assembly_id, bolt_sheet_id] = [0, 1].map(|i| ids::encode(d.sheets[i].id));
     assert_eq!(v["id"], "1ge30wkvq38r0", "the seed's first id, as splitmix64 gives it");
     assert_eq!(v["format"], DRAWING.format_string(DRAWING.current()));
-    assert_eq!(v.get("format_pending").is_some(), !DRAWING.pending_names().is_empty());
+    assert_eq!(v["format_pending"], json!(DRAWING.pending_names()));
     assert_eq!(v.get("next_id"), None);
     assert_eq!((&v["name"], &v["language"]), (&json!("Plate assembly"), &json!("en-GB")));
     assert_eq!(v["sources"], json!([{"id": plate_id}]));

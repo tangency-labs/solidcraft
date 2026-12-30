@@ -175,9 +175,8 @@ pub enum Updates {
 pub struct Drawing {
     /// `solidcraft-drawing/N`: the format this build writes, whatever the file said.
     pub format: String,
-    /// The changes of `format` this drawing has while they are pending
-    /// ([`Family::pending_names`](crate::format::Family::pending_names)). Empty, and not saved,
-    /// otherwise.
+    /// The changes of `format` this drawing has, as a design says its own
+    /// ([`Family::pending_names`](crate::format::Family::pending_names)).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub format_pending: Vec<String>,
     /// Unique among its design's drawings: a design container's entry for it is named by it.

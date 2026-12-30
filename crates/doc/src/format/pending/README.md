@@ -48,4 +48,5 @@ While this folder has a change in it, the build writes the next format number (t
 folded one + 1, which no release reads), and lists the changes a file has in its
 `format_pending` field, so a later build applies only the steps that file is missing. At release
 time `scripts/fold-format-pending.sh` moves these files into `../v<N>/`, which fixes that number
-for good. See `crates/doc/src/format.rs` and CONTRIBUTING.md.
+for good. The release goes on listing them, so a build from before it, which writes the same number,
+says that a design of the release is a newer one's. See `crates/doc/src/format.rs` and CONTRIBUTING.md.
