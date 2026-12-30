@@ -622,6 +622,34 @@ fn the_surface_loft_dialog_takes_a_sketch_point_and_keeps_it_through_an_edit() {
     assert_eq!(saved(&h), [(None, LoftTip::Pointed), (point, LoftTip::Pointed)]);
 }
 
+/// A sketch point added to an edited Surface Loft that has an end angle leaves the angle out, since
+/// a loft to a point takes none and its dialog shows no arrows to clear it with (#26416).
+#[test]
+fn a_point_added_to_an_edited_surface_loft_drops_its_end_leaves() {
+    let mut h = Harness::new();
+    let at = |z: f64| json!({"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+    for (name, z, r) in [("Base", 0.0, 10.0), ("Mid", 10.0, 6.0)] {
+        h.app.run("sketch.create", json!({"name": name, "plane": at(z)})).unwrap();
+        h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": r})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+    }
+    h.app.run("sketch.create", json!({"name": "Apex", "plane": at(25.0)})).unwrap();
+    h.app.run("sketch.point", json!({"point": [0, 0], "id": "p1"})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let apex = h.app.session.doc.find_feature("Apex").unwrap().id;
+    let sections = json!([{"sketch": "Base", "profiles": [0]}, {"sketch": "Mid", "profiles": [0]}]);
+    h.app.run("surface.loft", json!({"sections": sections, "leave": [{"angle": 5.0, "strength": 1.0}, null], "name": "Loft"})).unwrap();
+    edit(&mut h, "Loft");
+    let d = h.app.dialog.as_mut().unwrap();
+    assert_ne!(d.extra["leave"], json!([null, null]), "the feature's own came back");
+    d.inputs[0].items.push(Sel::SketchPoint { id: format!("{apex}:p1") });
+    h.frames(8);
+    ok(&mut h);
+    let FeatureKind::SurfaceLoft { sections, leave, .. } = &h.app.session.doc.find_feature("Loft").unwrap().kind else { panic!() };
+    assert_eq!(sections.iter().map(|s| s.point.as_deref()).collect::<Vec<_>>(), [None, None, Some("p1")]);
+    assert_eq!(*leave, [None, None]);
+}
+
 /// Keep circle start points, saved ticked, is ticked when the loft is edited; unticked there, the
 /// loft is saved without it and the box is empty the next time.
 #[test]

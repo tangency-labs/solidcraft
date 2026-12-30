@@ -1900,15 +1900,19 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                 return Err("pick at least two sections".into());
             }
             let count = sections.len();
+            let to_point = sections.iter().any(|s| s.get("point").is_some());
             let mut p = json!({ "sections": sections });
             let rails: Vec<&[Sel]> = (1..inputs.len()).map(|i| items(inputs, i)).collect();
             crate::dialogs_sweep::rail_params(app, *rail_fit, &rails, &mut p)?;
             // The rail row's one chain is the centerline the walls follow (#7754).
-            if crate::dialogs_sweep::is_centerline(*rail_type) {
-                // A loft along a centerline takes no connectors or end leaves, and the canvas
-                // offers no handles for them: the ones the dialog holds (an edited loft's, or
-                // ones dragged before the type was set) are left out, so the loft builds.
+            let centerline = crate::dialogs_sweep::is_centerline(*rail_type);
+            if centerline {
                 crate::dialogs_sweep::rails_as_centerline(&mut p)?;
+            }
+            if centerline || to_point {
+                // A loft along a centerline or to a sketch point (#26416) takes no connectors or
+                // end leaves, and the canvas offers no handles for them: the ones the dialog holds
+                // (an edited loft's, or ones dragged before) are left out, so the loft builds.
                 crate::loft_handles::no_shape_params(extra, &mut p);
             } else {
                 // Connectors and end leaves set with the canvas handles (#16528).

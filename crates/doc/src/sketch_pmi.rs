@@ -532,9 +532,8 @@ fn moves(kind: &FeatureKind, body: &ModelBody) -> bool {
 /// feature of several sketches that isn't known to name its sides after one of them.
 fn profile_sketches(kind: &FeatureKind) -> Vec<u64> {
     match kind {
-        // One that closes to a point names its sides after its other sections.
-        FeatureKind::Loft { sections, .. } => sections.iter().filter(|s| s.point.is_none()).map(|s| s.sketch.0).collect(),
-        FeatureKind::SurfaceLoft { sections, .. } => sections.iter().filter(|s| s.point.is_none()).map(|s| s.sketch.0).collect(),
+        FeatureKind::Loft { sections, .. } => loft_profiles(sections.iter().map(|s| (s.sketch.0, s.point.is_some()))),
+        FeatureKind::SurfaceLoft { sections, .. } => loft_profiles(sections.iter().map(|s| (s.sketch.0, s.point.is_some()))),
         FeatureKind::SurfaceSweep { sketch, .. } => vec![sketch.0],
         _ => match kind.constructor_profile_sketch() {
             Some(sketch) => vec![sketch],
@@ -546,6 +545,18 @@ fn profile_sketches(kind: &FeatureKind) -> Vec<u64> {
             }
         },
     }
+}
+
+/// The sketches a loft's `sections` (each its sketch, and whether it is a point) name its sides
+/// after. One that closes to a point names them after the section farthest from the point, which
+/// comes first here.
+fn loft_profiles(sections: impl Iterator<Item = (u64, bool)>) -> Vec<u64> {
+    let sections: Vec<(u64, bool)> = sections.collect();
+    let mut drawn: Vec<u64> = sections.iter().filter(|(_, point)| !point).map(|(sketch, _)| *sketch).collect();
+    if sections.first().is_some_and(|(_, point)| *point) {
+        drawn.reverse();
+    }
+    drawn
 }
 
 /// The curves of sketch `sketch` that made face `face` of `names`, after the feature that made it
@@ -579,5 +590,20 @@ fn side_of(name: &str) -> Option<(FeatureId, Option<u32>, String)> {
             Some((feature, profile, curve))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A loft to a point names its sides after the section farthest from the point, so that one is
+    /// profile 0 whichever end the point is at (#26416).
+    #[test]
+    fn a_loft_to_a_point_has_the_section_farthest_from_it_as_its_first_profile() {
+        let (tip, mid, base) = ((1, true), (2, false), (3, false));
+        assert_eq!(loft_profiles([tip, mid, base].into_iter()), [3, 2]);
+        assert_eq!(loft_profiles([base, mid, tip].into_iter()), [3, 2]);
+        assert_eq!(loft_profiles([mid, base].into_iter()), [2, 3], "without a point, the order drawn");
     }
 }

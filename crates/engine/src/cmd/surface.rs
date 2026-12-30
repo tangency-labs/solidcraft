@@ -9759,9 +9759,11 @@ mod tests {
                 names.sort();
                 names
             };
-            let (walls, solid) = (names(&mut s, name), names(&mut s, &format!("{name}Solid")));
-            assert_eq!(walls.len() + 1, solid.len(), "{name}");
-            assert!(walls.iter().all(|w| solid.contains(w)), "{name}: {walls:?} are not all in {solid:?}");
+            let (walls, mut solid) = (names(&mut s, name), names(&mut s, &format!("{name}Solid")));
+            let all = solid.len();
+            solid.retain(|n| n != "start");
+            assert_eq!(solid.len() + 1, all, "{name}: one base");
+            assert_eq!(walls, solid, "{name}: the solid's walls, by name");
         }
         // The point is saved with its section, a pointed tip is not, and the design reopens as it was.
         let saved = s.doc.to_json();
