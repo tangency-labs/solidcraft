@@ -309,6 +309,29 @@ fn a_rotate_step_turns_every_piece() {
     }
 }
 
+/// A rule that switches the Rotate step off switches those of the other pieces off with it.
+#[test]
+fn a_rule_on_a_rotate_step_drives_the_step_of_every_piece() {
+    let mut s = Session::default();
+    uprights(&mut s, "S");
+    frame(&mut s, "S", "Post frame", "Post", json!({"lines": ["p1", "p2"]}));
+    let plain = body(&mut s, "Post (2)").x;
+    let end = face(&s, "Post (2)", [212.5, 300.0, 0.0], [0.0, 1.0, 0.0]);
+    let step = run(&mut s, "frame.rotate_member", json!({"face": end, "angle": "180 deg"}))["feature"].clone();
+    let turned = body(&mut s, "Post (2)").x;
+    run(&mut s, "parameters.add", json!({"name": "Enable", "expression": "1", "unit": ""}));
+    run(&mut s, "config.configure", json!({"params": ["Enable"]}));
+    let off = json!({"type": "parameter", "parameter": "Enable", "operator": "eq", "expression": "0"});
+    let effect = json!({"type": "drive_suppression", "feature": step, "value": true});
+    run(&mut s, "config.rule", json!({"rule": {"id": "off", "name": "Off", "enabled": true, "condition": off, "effect": effect}}));
+    let reply = break_at(&mut s, "S", "p2", [200, 200]);
+    assert!(warnings(&reply).is_empty(), "{reply}");
+    let both = |s: &mut Session| [body(s, "Post (2)").x, body(s, "Post (3)").x];
+    assert_eq!(both(&mut s), [turned, turned]);
+    run(&mut s, "parameters.change", json!({"name": "Enable", "expression": "0"}));
+    assert_eq!(both(&mut s), [plain, plain]);
+}
+
 /// An End Cap stays on the end it was put on, and so does one at the other end.
 #[test]
 fn an_end_cap_stays_on_the_far_end() {
