@@ -68,12 +68,14 @@ pub fn command_reads_only(id: &str) -> bool {
                 | "engine.commands"
                 | "engine.describe"
                 | "browser.find"
+                | "annotation.graphics.read"
                 | "component.links"
                 | "render.status"
                 | "render.backends"
                 | "render.settings.get"
                 | "file.slicers"
                 | "file.apps"
+                | "timeline.inspect_pick"
         )
 }
 
@@ -170,6 +172,7 @@ mod tests {
             ("engine.execute", json!({"command": "doc.info"})),
             ("engine.execute", json!({"command": "engine.describe", "params": {"command": "solid.box"}})),
             ("engine.execute", json!({"command": "browser.find", "params": {"text": "Plate"}})),
+            ("engine.execute", json!({"command": "annotation.graphics.read", "params": {"feature": 7}})),
             ("engine.execute", json!({"command": "component.links", "params": {}})),
             ("engine.execute", json!({"command": "parameters.export", "params": {"format": "csv"}})),
             ("engine.execute", json!({"command": "file.export_parts", "params": {"folder": "/tmp/parts", "dry_run": true}})),

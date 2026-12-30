@@ -2965,8 +2965,6 @@
     "ui.weld.overlap": "Överlappning o",
     "ui.weld.overlap_h": "Överlappning o = h",
     "ui.weld.passes": "Svetssträngar visade i 3D",
-    "ui.weld.passes_layout": "Strängar per lager",
-    "ui.weld.passes_layout.hint": "Roten först, t.ex. 1, 2, 3",
     "ui.weld.passes_layout.invalid": "Strängar per lager: heltal större än noll, t.ex. 1, 2, 3",
     "ui.weld.path.one_sketch": "En friliggande svets löper längs kurvorna i en skiss: välj alla i samma skiss.",
     "ui.weld.pattern": "Mönster längs en bana",
