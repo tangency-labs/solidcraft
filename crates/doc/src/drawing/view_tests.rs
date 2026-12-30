@@ -632,6 +632,7 @@ fn the_views_rules_are_kept_on_reading() {
         terminator: None,
         saved_zones: false,
         scale: None,
+        line_weights: Default::default(),
     }));
     let other_id = ids::encode(other);
     assert_eq!(
@@ -2645,6 +2646,7 @@ fn broken_views_allow_sheet_notes_but_refuse_unmapped_view_anchors() {
         cap_mm: None,
         wrap_mm: None,
         align: None,
+        rotation: 0.0,
         branches: Vec::new(),
         hardware: None,
         format: false,

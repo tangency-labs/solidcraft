@@ -27,6 +27,10 @@ fn run(s: &mut Session, id: &str, p: Value) -> Value {
     s.execute(id, &p).unwrap()
 }
 
+fn refused(s: &mut Session, id: &str, p: Value) -> String {
+    s.execute(id, &p).unwrap_err().to_string()
+}
+
 /// The sheet assembly for fixtures that use the default drawing line group.
 fn assemble_for_test<D: Borrow<Drawn>>(
     record: &Sheet,
@@ -334,6 +338,53 @@ fn stroke_editor() -> (Session, u64, u64) {
 fn stroke_path(item: &Item) -> (&[Seg2], bool, f64) {
     let Item::Stroke { path, closed, width_mm, pattern: None } = item else { panic!("not a stroke: {item:?}") };
     (path, *closed, *width_mm)
+}
+
+/// A sheet sketch's lines are on the drawing's `sketch` layer (#25625): the line group's wide line
+/// until the drawing sets a weight for it. `drawing.sketch.line_weight` puts the whole sketch, or
+/// some of its curves, on another layer or at a width of their own; a curve's own choice wins, and
+/// `null` follows the sketch again. Each change is one undo step; a finished sketch only.
+#[test]
+fn sheet_sketch_lines_take_the_sketch_layer_or_their_own_weight() {
+    let (mut s, _, id) = stroke_editor();
+    run(&mut s, "sketch.line", json!({"points":[[10,10],[60,10]],"infer":false}));
+    run(&mut s, "sketch.line", json!({"points":[[10,20],[60,20]],"infer":false}));
+    let sketch = ids::encode(id);
+    let refusal = refused(&mut s, "drawing.sketch.line_weight", json!({"sketch": sketch, "line": "centre"}));
+    assert!(refusal.contains("finish the sketch first"), "{refusal}");
+    let reading = run(&mut s, "sketch.finish", json!({}));
+    let curves: Vec<String> = reading["curves"].as_array().unwrap().iter().map(|c| c.as_str().unwrap().to_string()).collect();
+    assert_eq!((curves.len(), &reading["weights"]), (2, &json!({})));
+    let sheet = s.doc.drawings[0].sheets[0].id;
+    let widths = |s: &Session| -> Vec<f64> {
+        let scene = built(s, sheet).scene;
+        let group = scene.groups.iter().find(|group| group.kind == ObjectKind::Sketch && group.object == id).unwrap().clone();
+        group.items.iter().map(|item| stroke_path(item).2).collect()
+    };
+    assert_eq!(widths(&s), [0.5, 0.5], "the 0.5 group's wide line");
+    run(&mut s, "drawing.set", json!({"line_weights": {"sketch": 0.7, "centre": 0.2}}));
+    assert_eq!(widths(&s), [0.7, 0.7], "the drawing's sketch layer");
+    let steps = s.undo.len();
+    let reading = run(&mut s, "drawing.sketch.line_weight", json!({"sketch": sketch, "line": "centre"}));
+    assert_eq!((&reading["weights"], s.undo.len()), (&json!({"line": "centre"}), steps + 1));
+    assert_eq!(widths(&s), [0.2, 0.2], "the whole sketch on the centre layer");
+    run(&mut s, "drawing.sketch.line_weight", json!({"sketch": sketch, "curves": [curves[1]], "line": "0.014 in"}));
+    let own = widths(&s);
+    assert!(own[0] == 0.2 && (own[1] - 0.3556).abs() < 1e-12, "{own:?}");
+    run(&mut s, "drawing.sketch.line_weight", json!({"sketch": sketch, "curves": [curves[1]], "line": null}));
+    run(&mut s, "drawing.sketch.line_weight", json!({"sketch": sketch, "line": null}));
+    assert_eq!(widths(&s), [0.7, 0.7]);
+    let steps = s.undo.len();
+    run(&mut s, "drawing.sketch.line_weight", json!({"sketch": sketch, "line": null}));
+    assert_eq!(s.undo.len(), steps, "no change, no undo step");
+    for (bad, why) in [
+        (json!({"sketch": sketch, "line": "border"}), "a line is one of visible"),
+        (json!({"sketch": sketch, "line": 5}), "from 0.05 to 2.11 mm"),
+        (json!({"sketch": sketch, "curves": ["nope"], "line": "centre"}), "the sketch has no curve `nope`"),
+    ] {
+        let refusal = refused(&mut s, "drawing.sketch.line_weight", bad.clone());
+        assert!(refusal.contains(why), "{bad}: {refusal}");
+    }
 }
 
 #[test]
@@ -4029,7 +4080,8 @@ fn a_sheet_note_paints_over_view_annotations_whatever_order_they_join_in() {
     let frames: BTreeMap<_, _> = assembly.placed.iter().map(|(view, (frame, _))| (*view, *frame)).collect();
     let line_group = |view: u64| on.iter().find(|(id, ..)| *id == view).map(|(_, v, _)| v.line_group.value);
     let wanted = dimensions_on(&d, on.iter().map(|(id, ..)| *id));
-    let dimensions = draw_dimensions(&s, None, &d, &wanted, |view| Some((*frames.get(&view)?, line_group(view)?)), |_| ViewShape::default(), true);
+    let dimensions =
+        draw_dimensions(&s, None, &d, &wanted, |view| Some((*frames.get(&view)?, line_group(view)?.into())), |_| ViewShape::default(), true);
     // The other way round from `build`: the sheet's note joins first.
     assembly.add_sheet_texts(&notes);
     assembly.add_dimensions(dimensions.iter());
@@ -4562,6 +4614,16 @@ fn a_point_hits_the_smallest_box_then_the_topmost() {
         assert_eq!(on(p, band), None, "{p:?} {band}");
     }
     assert_eq!(hit(&[], at(0.0, 0.0), 0.0), None);
+
+    // Everything there, for a list to choose from: what `hit` finds first, then what is beneath it,
+    // an object drawn in two parts once.
+    let all = |objects: &[SheetObject], p: Vec2| hits(objects, p, 0.0).iter().map(|h| h.object).collect::<Vec<_>>();
+    assert_eq!(all(&nested, at(50.0, 47.0)), [3, 2, 1]);
+    assert_eq!(all(&[dimension, small, big, border], at(50.0, 47.0)), [3, 2, 1]);
+    assert_eq!(all(&[big, small, twin], at(50.0, 55.0)), [4, 2, 1]);
+    assert_eq!(all(&[small, big, small], at(50.0, 55.0)), [2, 1]);
+    assert_eq!(all(&nested, at(200.0, 200.0)), [0; 0]);
+    assert_eq!(all(&nested, at(f64::NAN, 50.0)), [0; 0]);
 }
 
 /// The command answers from the sheet as drawn, evaluating nothing: a view, a dimension on it, and
@@ -13441,7 +13503,7 @@ fn broken_rail_arc_strokes_keep_their_closed_flag_width_and_source_index() {
     }
     let group = Group { object: 1, kind: ObjectKind::View, items };
     let owners: Vec<_> = (0..7).map(Some).collect();
-    let (shortened, sources) = cut_to_breaks(&group, &owners, &frame, &map, LineGroup::DEFAULT, CHORD_MM).unwrap();
+    let (shortened, sources) = cut_to_breaks(&group, &owners, &frame, &map, LineGroup::DEFAULT.into(), CHORD_MM).unwrap();
     let arcs: Vec<_> = shortened
         .items
         .iter()

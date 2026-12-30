@@ -33,6 +33,11 @@ A two-leaf hinge: each leaf is a plate with a barrel along one edge, modelled as
 Components from Bodies**. Each body becomes a component of its own. The first is grounded (the pin
 beside it): it stays where it is while the others move.
 
+Only the bodies move this way: the sketches and features that built them stay where they were. To
+take them along, start **Create Components from Bodies** from the **ASSEMBLE** tab and tick **Move
+history along** (`history`). A sketch or a feature that something else still uses stays, and a
+message says why.
+
 <video src="../media/assemblies/components.mp4" autoplay loop muted playsinline controls width="100%" aria-label="Right-clicking the Bodies folder and choosing Create Components from Bodies: Leaf A and Leaf B become components, Leaf A grounded"></video>
 
 **2. Join them.** On the **ASSEMBLE** tab, click **Joint**. Click the end of Leaf B's barrel, then
@@ -813,8 +818,9 @@ own (a parameter whose name the assembly already has comes in as `w_2`), and the
 forgotten. The component keeps its name, every placement, the joints on it, the looks given in
 the assembly, and the named selections, datums and tolerance frames on its faces; links inside the linked design are broken the same way, so nothing stays linked.
 The dimensions, balloons and other annotations of the assembly's drawings stay on the part's
-edges and faces, with Undo and Redo too; one whose edge or face the history doesn't build reads
-lost, and a warning names its drawing. When the file can't be read, the component keeps its bodies without history and a warning names
+edges and faces, with Undo and Redo too; one whose edge or face the history doesn't build, or
+whose body sits in a subcomponent the part places more than once, reads lost, and a warning names
+its drawing. When the file can't be read, the component keeps its bodies without history and a warning names
 the file. A link that keeps a design's components is the exception: they are already components
 here, so they stay as ordinary components with the bodies the link read and the design's history
 is not brought in (it would add its components a second time; the reply's notices say so, and that
@@ -1098,6 +1104,10 @@ that has only a free property named `finish` (as parts did before) shows that on
 is shown. Standard parts (`parts.insert`) get a
 part number from their standard and size (`ISO 4762 M6x20`, `GOST 7798-70 M12x60`, or a bearing's
 designation) and a description; **Change Part Size** renumbers them, keeping a field you changed yourself.
+Hex bolts, hex nuts and socket head cap screws from M8 to M30 also come with a fine pitch: pick it in
+the **Pitch** list of **Insert Part** or **Change Part Size** (scripts: `size: "M10x1"`). The pitch is in the name
+and the part number (`ISO 8676 M10x1x40`), so fine and coarse parts are separate rows of the bill of materials.
+A hole does not pick a fine pitch by itself: at a hole tapped M10x1, choose the size and pitch.
 
 **Bill of Materials** (`assembly.bom`, on the **INSPECT** panel) counts the placed components:
 
