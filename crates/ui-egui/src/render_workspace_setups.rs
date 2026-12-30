@@ -527,6 +527,7 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
                 weld_touches: _,
                 midsurface_facing_unsaid: _,
                 regions_to_check: _,
+                tied_pieces_unsaid: _,
                 copied_bodies: _,
                 body_name_log: _,
                 param_name_log: _,

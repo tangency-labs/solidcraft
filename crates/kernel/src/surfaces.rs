@@ -2715,7 +2715,13 @@ fn revolved_sheet(
         } else {
             // The pin's turn axis k: the frame's y, against it for a negative sweep.
             let k = if sweep < 0.0 { y * -1.0 } else { y };
-            sides.extend(legacy_revolve_sides(plane, chain, base, (axis_origin, d), k, round));
+            let raw = legacy_revolve_sides(plane, chain, base, (axis_origin, d), k, round);
+            if matches!(turn, scx_make::Turn::Full) {
+                let along = sides_of(plane, chain, base, false, round);
+                sides.extend(one_side_by_majority(raw, along, |k| chain.get(k - base), d, sweep > 0.0));
+            } else {
+                sides.extend(raw);
+            }
         }
         let to_frame = |p: Vec2| {
             let w = plane.to_world(p) - o;
@@ -2745,6 +2751,42 @@ fn revolved_sheet(
     sheet_of(pieces, Some(sides.as_slice()))
 }
 
+/// Whether `s` is a line square to the axis direction `d`: turned about the axis, a flat ring.
+fn square_to(s: &Seg2, d: Vec2) -> bool {
+    let Seg2::Line { a, b } = *s else { return false };
+    let t = b - a;
+    let len = (t.x * t.x + t.y * t.y).sqrt();
+    len > 0.0 && ((t.x * d.x + t.y * d.y) / len).abs() < 1e-9
+}
+
+/// The sides of a legacy revolve's walls after a full turn (APP-163, decision 237). The pin faces
+/// such a sheet as one, the way most of its walls would face on their own; with as many either way,
+/// as the chain's first wall would. On its own a wall faces the side `raw` gives it, but a flat
+/// ring the other one than in a partial turn, and a free-form wall (one for each span) by the way
+/// its curve runs and turns. `along` is one side of the chain throughout; `d` the axis direction.
+///
+/// Measured on solidcore 0.70.0 and 0.76.0, not read: SMLib makes the choice.
+fn one_side_by_majority<'a>(raw: Vec<Side>, along: Vec<Side>, seg: impl Fn(usize) -> Option<&'a Seg2>, d: Vec2, forward: bool) -> Vec<Side> {
+    let vote = |segment: usize, side: Vec3| -> Option<bool> {
+        let s = seg(segment)?;
+        if !matches!(s, Seg2::Line { .. } | Seg2::Arc { .. }) {
+            return Some(!forward);
+        }
+        // None: a line on the axis, which leaves no wall.
+        let own = raw.iter().find(|r| r.0 == segment)?.2;
+        Some((own.dot(side) > 0.0) != square_to(s, d))
+    };
+    let votes: Vec<bool> = along.iter().filter_map(|&(segment, _, side)| vote(segment, side)).collect();
+    let Some(&first) = votes.first() else { return Vec::new() };
+    let with = votes.iter().filter(|v| **v).count();
+    let against = votes.len() - with;
+    let keep = if with == against { first } else { with > against };
+    if keep {
+        return along;
+    }
+    along.into_iter().map(|(segment, at, side)| (segment, at, side * -1.0)).collect()
+}
+
 /// The sides of the walls the pin's legacy revolve (designs saved before `faced`) gives, each
 /// along its surface's own normal there, whichever way the curve runs (sc-911 G29, scx PF4623;
 /// solidcore's raw SMLib revolve, kernel-solidcore `revolved_sheet` without `faced_by_curves`):
@@ -2771,7 +2813,7 @@ fn legacy_revolve_sides(
                     if len <= 0.0 || !len.is_finite() {
                         return None;
                     }
-                    if ((t.x * d.x + t.y * d.y) / len).abs() < 1e-9 {
+                    if square_to(s, d) {
                         k * -1.0
                     } else {
                         let w = m - axis_origin;
@@ -3305,6 +3347,8 @@ fn open_sheet(made: scx_make::Made<scx_make::loft::LoftSheet>, bases: &[usize], 
 /// without `faced_at_section`; `build::loft_reversed`: last first when the step from the first
 /// section's centre to the last's has a negative largest component; each section wound as the
 /// first). Sampled at the middle of each segment of that first section (sc-911 G29, scx PF4623).
+/// A closed section counts counter-clockwise about its plane's normal, whichever way it was drawn
+/// (APP-163, decision 237).
 fn legacy_loft_sides(sections: &[(Plane, Vec<Seg2>)], closed: bool) -> Option<Vec<Side>> {
     let centre = |(plane, segs): &(Plane, Vec<Seg2>)| {
         let n = segs.len().max(1) as f64;
@@ -3320,8 +3364,9 @@ fn legacy_loft_sides(sections: &[(Plane, Vec<Seg2>)], closed: bool) -> Option<Ve
     } else {
         (first, sections.get(1)?, 0)
     };
-    let across = centre(next) - centre(lead);
     let (plane, segs) = lead;
+    let backwards = closed && solidcraft_values::Loop2 { segs: segs.clone() }.signed_area() < 0.0;
+    let across = (centre(next) - centre(lead)) * if backwards { -1.0 } else { 1.0 };
     Some(
         segs.iter()
             .enumerate()
@@ -5734,6 +5779,78 @@ mod tests {
         }
     }
 
+    /// A legacy revolve's full turn faces one way throughout: the way most of its walls would face
+    /// on their own, and in a tie the chain's first (APP-163, decision 237: solidcore's sides).
+    /// Which side it is shows in the volume thickened by 1, worked out by hand.
+    #[test]
+    fn a_legacy_revolve_turned_whole_faces_one_way() {
+        use std::f64::consts::{FRAC_PI_2, PI, TAU};
+        let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
+        let sheet =
+            |segs: Vec<Seg2>, sweep: f64| revolve_sheet_legacy_sides(&Plane::XY, &[segs], Vec2::ZERO, Vec2::new(0.0, 1.0), 0.0, sweep).unwrap();
+        // A flat ring on its own, whichever way it is drawn: a full turn faces it against the way
+        // a partial one does.
+        for (sweep, up) in [(TAU, -1.0), (-TAU, 1.0), (FRAC_PI_2, 1.0), (-FRAC_PI_2, -1.0)] {
+            for ring in [line((5.0, 3.0), (15.0, 3.0)), line((15.0, 3.0), (5.0, 3.0))] {
+                let n = normals_through(&sheet(vec![ring], sweep), Vec3::new(10.0, 3.0, 0.0));
+                assert_eq!(n.len(), 1, "sweep {sweep}: {n:?}");
+                assert!((n[0].y - up).abs() < 1e-9, "sweep {sweep}: {n:?}");
+            }
+        }
+        let thick = |segs: Vec<Seg2>, sweep: f64, t: f64| {
+            let body = thicken(&sheet(segs, sweep), t, false).unwrap();
+            measure(&body).unwrap().volume
+        };
+        let near = |got: f64, want: f64, what: &str| assert!((got - want).abs() < 1e-6 * want, "{what}: {got}, by hand {want}");
+        // The ring 5 to 15 at height 3 and the tube from its rim up to 9: one wall each, so the
+        // first of the chain decides. Outside is under the ring and round the tube.
+        let outside = PI * (15.0 * 15.0 - 5.0 * 5.0) + PI * (16.0 * 16.0 - 15.0 * 15.0) * 7.0;
+        let inside = PI * (14.0 * 14.0 - 5.0 * 5.0) + PI * (15.0 * 15.0 - 14.0 * 14.0) * 6.0;
+        let ring_first = || vec![line((5.0, 3.0), (15.0, 3.0)), line((15.0, 3.0), (15.0, 9.0))];
+        let tube_first = || vec![line((15.0, 9.0), (15.0, 3.0)), line((15.0, 3.0), (5.0, 3.0))];
+        near(thick(ring_first(), TAU, 1.0), outside, "ring first");
+        near(thick(ring_first(), TAU, -1.0), inside, "ring first, the other way");
+        near(thick(ring_first(), -TAU, 1.0), inside, "ring first, turned back");
+        near(thick(ring_first(), -TAU, -1.0), outside, "ring first, turned back, the other way");
+        near(thick(tube_first(), TAU, 1.0), outside, "tube first");
+        near(thick(tube_first(), -TAU, 1.0), outside, "tube first, turned back");
+        // Walls count, not their area: two low tubes, 3 and 30 round, outvote the wide ring between.
+        let low = || vec![line((3.0, 0.0), (3.0, 4.0)), line((3.0, 4.0), (30.0, 4.0)), line((30.0, 4.0), (30.0, 8.0))];
+        let want = PI * (4.0 * 4.0 - 3.0 * 3.0) * 3.0 + PI * (31.0 * 31.0 - 3.0 * 3.0) + PI * (31.0 * 31.0 - 30.0 * 30.0) * 4.0;
+        near(thick(low(), TAU, 1.0), want, "two tubes and a ring");
+        near(thick(low(), -TAU, 1.0), want, "two tubes and a ring, turned back");
+    }
+
+    /// Free-form walls in the vote of a legacy revolve's full turn (APP-163): one each, by the way
+    /// the curve runs and turns.
+    #[test]
+    fn a_legacy_revolve_counts_its_free_form_walls() {
+        use std::f64::consts::TAU;
+        let p = |x: f64, y: f64| Vec2::new(x, y);
+        let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+        let bow = Seg2::Cubic { p0: p(9.0, 0.0), p1: p(11.0, 3.0), p2: p(8.0, 6.0), p3: p(12.0, 9.0) };
+        let up = |segs: Vec<Seg2>, sweep: f64| {
+            let sheet = revolve_sheet_legacy_sides(&Plane::XY, &[segs], Vec2::ZERO, Vec2::new(0.0, 1.0), 0.0, sweep).unwrap();
+            let n = normals_through(&sheet, Vec3::new(6.0, 0.0, 0.0));
+            assert_eq!(n.len(), 1, "{n:?}");
+            n[0].y
+        };
+        let ring = line(p(4.0, 0.0), p(9.0, 0.0));
+        // Spline and ring: a tie, the ring first. With a tube on top both others outvote the
+        // spline, or it and the ring the tube, as it is turned.
+        let tube = line(p(12.0, 9.0), p(12.0, 14.0));
+        assert!((up(vec![ring, bow], TAU) + 1.0).abs() < 1e-9);
+        assert!((up(vec![ring, bow], -TAU) - 1.0).abs() < 1e-9);
+        assert!((up(vec![ring, bow, tube], TAU) + 1.0).abs() < 1e-9);
+        assert!((up(vec![ring, bow, tube], -TAU) + 1.0).abs() < 1e-9);
+        // Drawn the other way the spline faces the other way too: with the ring, not against it,
+        // and so also against a tube under it.
+        let post = line(p(4.0, 0.0), p(4.0, -5.0));
+        let back = Seg2::Cubic { p0: p(12.0, 9.0), p1: p(8.0, 6.0), p2: p(11.0, 3.0), p3: p(9.0, 0.0) };
+        assert!((up(vec![back, line(p(9.0, 0.0), p(4.0, 0.0))], TAU) + 1.0).abs() < 1e-9);
+        assert!((up(vec![back, line(p(9.0, 0.0), p(4.0, 0.0)), post], -TAU) - 1.0).abs() < 1e-9);
+    }
+
     /// A quarter turn of a square profile, its faces facing out of it, trimmed and split by the
     /// plane through the axis halfway round: each wall left keeps facing out (#13640, #19447).
     /// Some of its faces are turned over in the record (`forward: false`), which the kernel
@@ -5815,6 +5932,35 @@ mod tests {
             let strip = loft_sheet(&[(at(0.0), vec![first]), (at(5.0), vec![line(0.0, 10.0)])]).unwrap();
             let n = normal(&strip, Vec3::new(5.0, 0.0, 2.5));
             assert!((n.y - side).abs() < 1e-9, "{first:?}: {n:?}");
+        }
+    }
+
+    /// A legacy loft between closed outlines takes each counter-clockwise about its plane's
+    /// normal, whichever way it was drawn (APP-163, decision 237): with the normal along the way
+    /// the loft runs it faces in, against it out. Rectangles 20 x 10 and 12 x 6, 20 apart, on z.
+    #[test]
+    fn a_legacy_loft_of_closed_outlines_faces_by_their_plane_and_not_by_how_they_were_drawn() {
+        use solidcraft_values::Loop2;
+        let up = |z: f64| Plane::XY.offset(z);
+        // The same planes with x and y changed over, so that their normal is -z.
+        let down = |z: f64| Plane { origin: Vec3::new(0.0, 0.0, z), x: Vec3::Y, y: Vec3::X };
+        for (turned, side) in [(false, 1.0), (true, -1.0)] {
+            for (clockwise, height) in [(false, 20.0), (true, 20.0), (false, -20.0), (true, -20.0)] {
+                let rect = |a: f64, z: f64| {
+                    let (w, h) = if turned { (a / 2.0, a) } else { (a, a / 2.0) };
+                    let mut corners = [(-w, -h), (w, -h), (w, h), (-w, h)].map(|(x, y)| Vec2::new(x, y));
+                    if clockwise {
+                        corners.reverse();
+                    }
+                    (if turned { down(z) } else { up(z) }, Loop2::polygon(&corners).segs)
+                };
+                let sheet = loft_sheet_with_rails_legacy_sides(&[rect(10.0, 0.0), rect(6.0, height)], &[], &[], crate::RailFit::Scale).unwrap();
+                // Halfway up, the wall on the y = -4 side; inwards is +y there.
+                let through = normals_through(&sheet, Vec3::new(0.0, -4.0, height / 2.0));
+                assert_eq!(through.len(), 1, "one wall there: {through:?}");
+                let n = through[0];
+                assert!(n.y * side > 0.99, "turned {turned}, clockwise {clockwise}, to {height}: {n:?}");
+            }
         }
     }
 

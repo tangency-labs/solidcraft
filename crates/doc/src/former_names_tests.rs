@@ -199,6 +199,28 @@ fn a_large_design_has_its_picks_by_place_followed() {
     assert_eq!(*profiles, crate::ProfileSel::Indices { indices: vec![1] });
 }
 
+/// So does it get the order of its tied pieces from the model saved with it (`tied-piece-order`,
+/// behaviour decision 236).
+#[test]
+fn a_large_design_gets_the_order_of_its_tied_pieces() {
+    let mut file = saved(&design(vec![ball(), side_cut()]), By::Solidcore);
+    file["format_pending"].as_array_mut().unwrap().retain(|n| n != "tied-piece-order");
+    let large = with_large_sketches(&file);
+    assert!(crate::json_budget::from_str_bounded(&large, crate::json_budget::MAX_VALUE_MEMORY_BYTES).is_err(), "too large to hold");
+    let model = json!({
+        "features": [{"id": 1, "state": 0, "skipped": false}, {"id": 2, "state": 1, "skipped": false}],
+        "states": [{"bodies": []}, {"bodies": [[0, 2]]}],
+        "model_bodies": [{"name": "Body1", "names": 0, "key": "k0"}, {"name": "Body2", "names": 1, "key": "k1"}],
+        "names": [{"faces": ["F2:side:l1", "F2:side:l4"]}, {"faces": ["F2:side:l1", "F2:side:l3"]}]
+    });
+    let model = std::sync::Arc::new(crate::saved_pieces::SavedPieces::read(model).expect("a model is read"));
+    let parts = crate::render_resources::ContainerParts { model_names: Some(model), ..Default::default() };
+    let (opened, _) = crate::render_resources::with_container_parts(parts, || Document::from_json(&large).unwrap());
+    let order = opened.features[1].tied_pieces.as_ref().expect("the step gives the order");
+    let faces: Vec<&[String]> = order.iter().map(|piece| piece.faces.as_slice()).collect();
+    assert_eq!(faces, [["F2:side:l1", "F2:side:l4"], ["F2:side:l1", "F2:side:l3"]]);
+}
+
 /// So has it its chamfers marked by who saved it (`chamfer-one-plane`, behaviour decision 168): one saved on
 /// scx keeps the one plane two of them left of a flat, one saved on solidcore the ridge.
 #[test]

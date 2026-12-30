@@ -182,6 +182,7 @@ pub mod saved_pieces;
 pub mod saved_radii;
 pub mod saved_sections;
 mod scx_values;
+pub mod tied_pieces;
 pub use saved_sections::{SavedSection, SavedSectionPlane};
 pub mod shaft_spline;
 pub mod sheet;

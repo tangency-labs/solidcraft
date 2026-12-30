@@ -2557,6 +2557,12 @@ impl ModelState {
         self.name_kept_by.get(&feature).map(Vec::as_slice)
     }
 
+    /// The order feature `feature` gave its pieces that have their least face name in common, as
+    /// [`crate::Feature::tied_pieces`] stores it. `None` when it made none.
+    pub fn tied_pieces(&self, feature: u64) -> Option<&[crate::tied_pieces::TiedPiece]> {
+        self.tied_pieces.get(&feature).map(|t| t.order.as_slice())
+    }
+
     pub fn pattern_body_layout(&self, feature: u64) -> Option<&PatternBodyLayout> {
         self.pattern_body_layouts.get(&feature)
     }
@@ -2793,6 +2799,10 @@ pub struct ModelState {
     /// The session stores it in a cut whose record is empty ([`crate::Feature::name_kept_by`]), and in
     /// a join of an older design without one, for which this is the piece that has the name.
     pub(crate) name_kept_by: BTreeMap<u64, Vec<(u64, String)>>,
+    /// For each feature that made pieces with one least face name (by feature id), the order they
+    /// took their names in and the names of those it could not tell apart ([`crate::tied_pieces`]).
+    /// The session stores the order in a feature that has none ([`crate::Feature::tied_pieces`]).
+    pub(crate) tied_pieces: BTreeMap<u64, crate::lineage::Tied>,
     /// Each extrude that cut or intersected a sheet made from surfaces, as drawn (by feature id):
     /// its sketch plane and the interval along the plane's normal it ran over. A pocket it leaves
     /// is as deep as the extrude ran from the panel's face (see `sheet_surface_cuts`).
@@ -3002,6 +3012,7 @@ impl ModelState {
             member_ends,
             legacy_picks,
             name_kept_by,
+            tied_pieces,
             cut_extents,
             fold_runs,
             hole_start_moved,
@@ -3053,6 +3064,7 @@ impl ModelState {
             member_ends: member_ends.clone(),
             legacy_picks: legacy_picks.clone(),
             name_kept_by: name_kept_by.clone(),
+            tied_pieces: tied_pieces.clone(),
             cut_extents: cut_extents.clone(),
             fold_runs: fold_runs.clone(),
             hole_start_moved: hole_start_moved.clone(),
@@ -3247,9 +3259,14 @@ impl ModelState {
         // One that chose the piece by its size or its record says so already.
         let split_chose = matches!(f.kind, FeatureKind::Split { .. }) && self.name_kept_by.contains_key(&f.id);
         let mut kept_by = None;
+        self.tied_pieces.remove(&f.id);
         if !matches!(f.kind, FeatureKind::Split { keep_name_at: Some(_), .. }) {
             if !f.shell_piece_order {
-                kept_by = crate::lineage::order_lumps(&mut self.bodies, &origin, split_chose);
+                let (kept, tied) = crate::lineage::order_lumps(&mut self.bodies, &origin, split_chose);
+                kept_by = kept;
+                if let Some(tied) = tied {
+                    self.tied_pieces.insert(f.id, tied);
+                }
             } else {
                 crate::lineage::order_legacy_lumps(&mut self.bodies, before, doc, f);
             }
@@ -7508,6 +7525,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         guessed_side_names,
         numbered_piece_order,
         name_kept_by,
+        tied_pieces,
         section_face_order,
         section_whole_sides,
         continuous_pipe_seat,
@@ -7564,6 +7582,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *guessed_side_names == b.guessed_side_names
         && *numbered_piece_order == b.numbered_piece_order
         && *name_kept_by == b.name_kept_by
+        && *tied_pieces == b.tied_pieces
         && *section_face_order == b.section_face_order
         && *section_whole_sides == b.section_whole_sides
         && *continuous_pipe_seat == b.continuous_pipe_seat
@@ -10344,6 +10363,7 @@ struct ModelChange {
     plane_trim_pieces: Option<Vec<(String, PlaneTrimPiece)>>,
     /// The piece a Split Body gave the body's name.
     name_kept_by: Option<Vec<(u64, String)>>,
+    tied_pieces: Option<crate::lineage::Tied>,
     /// A body Pattern's sources it left out.
     pattern_left_out: Option<Vec<usize>>,
     /// An in-place Move's record.
@@ -10903,6 +10923,7 @@ impl ModelState {
             && others_same(&self.mating, &before.mating, feature)
             && others_same(&self.plane_trim_pieces, &before.plane_trim_pieces, feature)
             && others_same(&self.name_kept_by, &before.name_kept_by, feature)
+            && others_same(&self.tied_pieces, &before.tied_pieces, feature)
             && others_same(&self.pattern_left_out, &before.pattern_left_out, feature)
             && others_same(&self.moved, &before.moved, feature)
             && others_same(&self.pattern_body_layouts, &before.pattern_body_layouts, feature)
@@ -10989,6 +11010,7 @@ impl ModelState {
             mating: self.mating.get(&feature).cloned(),
             plane_trim_pieces: self.plane_trim_pieces.get(&feature).cloned(),
             name_kept_by: self.name_kept_by.get(&feature).cloned(),
+            tied_pieces: self.tied_pieces.get(&feature).cloned(),
             pattern_left_out: self.pattern_left_out.get(&feature).cloned(),
             moved: self.moved.get(&feature).cloned(),
             pattern_body_layout: self.pattern_body_layouts.get(&feature).cloned(),
@@ -11167,6 +11189,10 @@ impl ModelState {
             next.plane_trim_pieces.insert(feature, pieces.clone());
         }
         next.name_kept_by.remove(&feature);
+        next.tied_pieces.remove(&feature);
+        if let Some(tied) = &change.tied_pieces {
+            next.tied_pieces.insert(feature, tied.clone());
+        }
         if let Some(kept_by) = &change.name_kept_by {
             next.name_kept_by.insert(feature, kept_by.clone());
         }
@@ -15715,6 +15741,9 @@ impl Model {
                         // A revolve axis origin that follows parameters names its faces from its values.
                         let named = naming_feature(vals, f);
                         next.stamp(eval_doc, &state, &named, stamp_key, mats);
+                        if let Some(note) = next.tied_pieces.get(&f.id).and_then(|tied| tied.note(eval_doc, f)) {
+                            warning = Some(warning.take().map_or_else(|| note.clone(), |w| format!("{w}; {note}")));
+                        }
                         // Evaluated again only for what came before it (a mirror moved by a drag).
                         if let Some(old) = self.results.get(i).filter(|old| old.id == f.id) {
                             let made = old.state.bodies.iter().filter(|b| b.feature == f.id).map(|b| (b.name.as_str(), b));

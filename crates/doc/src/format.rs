@@ -659,8 +659,13 @@ pub fn read(s: &str) -> Result<Document> {
     let unsaid = !DESIGN.written_with(header.version, header.applied.as_deref(), "midsurface-saved-pair-order");
     // Whether its ribs' drafts may have been measured from a pull across their sides (decision 262).
     let ribs_from_pull = DESIGN.predates_change(header.version, header.applied.as_deref(), "draft-from-pull");
+    // Whether its features say in which order their tied pieces took their names, or its own model
+    // did as it was read (decision 236).
+    let untold = !DESIGN.written_with(header.version, header.applied.as_deref(), "tied-piece-order")
+        && crate::render_resources::container_model_names().is_none();
     let noted = |mut d: Document| {
         d.midsurface_facing_unsaid = unsaid;
+        d.tied_pieces_unsaid = untold;
         if ribs_from_pull {
             note_ribs_drafted_across(&mut d, s);
         }
@@ -922,6 +927,39 @@ pub fn may_hold_pieces(text: &str) -> bool {
             let version = says.format.as_deref().and_then(version_of);
             version.is_some_and(|v| DESIGN.needs_upgrade(v, says.format_pending.as_deref()))
         })
+}
+
+/// Whether the model saved with a design may have to say in which order a feature's pieces took
+/// their names ([`Feature::tied_pieces`](crate::Feature::tied_pieces)): the design was saved
+/// before that record, and a feature in it names two bodies, or splits one.
+pub fn may_hold_tied_pieces(text: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Says {
+        format: Option<String>,
+        format_pending: Option<Vec<String>>,
+        #[serde(default)]
+        features: Vec<Names>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Names {
+        #[serde(default, rename = "type")]
+        kind: Option<String>,
+        #[serde(default)]
+        operation: Option<serde::de::IgnoredAny>,
+        #[serde(default)]
+        body_names: Vec<serde::de::IgnoredAny>,
+        #[serde(default)]
+        split_names: Vec<serde::de::IgnoredAny>,
+    }
+    serde_json::from_str::<Says>(text).is_ok_and(|says| {
+        let version = says.format.as_deref().and_then(version_of);
+        let two = |f: &Names| match f.body_names.len() + f.split_names.len() {
+            0 => false,
+            1 => f.operation.is_some() || f.kind.as_deref() == Some("split"),
+            _ => true,
+        };
+        version.is_some_and(|v| !DESIGN.written_with(v, says.format_pending.as_deref(), "tied-piece-order")) && says.features.iter().any(two)
+    })
 }
 
 /// Whether a design's text says a newer build saved it, read before anything else in it is.
@@ -4958,14 +4996,16 @@ mod tests {
         // `a_large_design_with_a_patterned_combine_saved_by_0_69_0_opens`).
         let on_text: Vec<&str> =
             FOLDED.iter().flat_map(|(_, parts)| *parts).chain(PENDING).filter(|p| p.text_step.is_some()).map(|p| p.name).collect();
-        // Test change: the port has seven of its own. `edit-and-rebuild-loft-net` reads the steps before a net edit, so it can't go
+        // Test change: the port has eight of its own. `edit-and-rebuild-loft-net` reads the steps before a net edit, so it can't go
         // feature by feature; it opens such a design in `former_names::tests::a_large_design_has_its_net_edits_on_a_loft_told`.
         // `chamfer-one-plane` opens one in
         // `former_names::tests::a_large_design_has_its_chamfers_marked_by_who_saved_it`, and `draft-from-pull` in
         // `former_names::tests::a_large_design_has_its_drafts_marked_by_who_saved_it`. The two that follow former numbers open such a
         // design in `former_names::tests::a_large_design_has_its_former_numbers_followed`; the sixth
         // leaves every design past format 88, so any the last release saved, before it builds any of it. The seventh, for designs
-        // test builds on scx saved, opens one in `former_names::tests::a_large_design_has_its_picks_by_place_followed`.
+        // test builds on scx saved, opens one in `former_names::tests::a_large_design_has_its_picks_by_place_followed`. The
+        // eighth, `tied-piece-order`, needs the saved model and opens one in
+        // `former_names::tests::a_large_design_gets_the_order_of_its_tied_pieces`.
         // They are pending here, so they come after all of main's: since 0.74.0 `pattern-combine-names` is in format 103.
         assert_eq!(
             on_text,
@@ -4977,6 +5017,7 @@ mod tests {
                 "edit-and-rebuild-loft-net",
                 "exact-piece-numbers",
                 "pole-edge-numbers",
+                "tied-piece-order",
                 "tied-profile-order",
                 "tied-profiles-largest-first"
             ],

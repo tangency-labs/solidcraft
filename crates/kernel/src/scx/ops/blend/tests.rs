@@ -1,5 +1,5 @@
 use solidcraft_math::det::DetMath as _;
-use solidcraft_values::Vec3;
+use solidcraft_values::{Loop2, Plane, Region2, Vec2, Vec3};
 
 use super::*;
 use crate::history::{Change, FaceOrigin};
@@ -207,6 +207,43 @@ fn a_chamfer_wider_than_the_rounded_corners_builds_a_cone_to_the_setback_corner(
         assert_eq!(b.face_count(), 18, "d {d}");
         let v = b.volume_at(0.0).unwrap();
         assert!((v - expected).abs() <= 1e-9 * expected, "d {d}: volume {v}, derived {expected}");
+    }
+}
+
+/// Behaviour decision 239: a chamfer round the foot of a drafted box has the distance asked at
+/// the rounded corner too, where the angle between the wall and the foot is not the one of the
+/// straight sides (solidcore makes 2.148 mm there at -10 degrees and 1.862 mm at 10, for 2).
+///
+/// The box is 60 x 40 at its foot, 20 high, with one upright edge rounded at 5. The round is a
+/// cylinder along the line where the walls met, (t, t, 1) with t the taper's tangent. The foot
+/// cuts it in an ellipse of half axes 5 and 5 sqrt(1 + 2 t^2), its longer one on the corner's
+/// diagonal, so the middle of the corner is E = (30 - 5 / cos + 5 sqrt(1/2 + t^2)) in x, and 10
+/// less in y. There the chamfer ends 2 mm from E along the diagonal on the foot, and 2 mm from E
+/// along the cylinder's own straight line on the wall. The volumes are the chamfer's section, 2
+/// along each face, summed along the edge by a numerical integration from these dimensions alone.
+#[test]
+fn a_foot_chamfer_keeps_its_distance_round_a_leaning_rounded_corner() {
+    for (degrees, expected) in [(-10.0_f64, 40985.782451), (10.0, 55090.124430)] {
+        let a = degrees.to_radians();
+        let (cos, t) = (a.det_cos(), a.det_tan());
+        let foot = [(-30.0, -20.0), (30.0, -20.0), (30.0, 20.0), (-30.0, 20.0)].map(|(x, y)| Vec2::new(x, y));
+        let region = Region2 { outer: Loop2::polygon(&foot), holes: Vec::new() };
+        let b = crate::extrude_tapered_between(&Plane::XY, &region, 0.0, 20.0, 0.0, 1.0, a, crate::DraftCorner::default()).unwrap();
+        let b = crate::fillet(&b, &[Vec3::new(30.0 + 10.0 * t, 20.0 + 10.0 * t, 10.0)], 5.0).unwrap();
+        let x = 30.0 - 5.0 / cos + 5.0 * (0.5 + t * t).sqrt();
+        let corner = Vec3::new(x, x - 10.0, 0.0);
+        let picks = [Vec3::new(0.0, 20.0, 0.0), corner, Vec3::new(30.0, 0.0, 0.0)];
+        let c = imp::blend(&b, "chamfer", Kind::Chamfer, &picks, &[2.0; 3]).unwrap();
+        assert_eq!(crate::validation::full_check_findings(&c).unwrap(), None, "{degrees}: Full check");
+        let (k, l) = (2.0 * std::f64::consts::FRAC_1_SQRT_2, 2.0 / (1.0 + 2.0 * t * t).sqrt());
+        let on_foot = Vec3::new(corner.x - k, corner.y - k, 0.0);
+        let on_wall = Vec3::new(corner.x + t * l, corner.y + t * l, l);
+        for (what, p) in [("foot", on_foot), ("wall", on_wall)] {
+            let (_, off) = c.nearest_edge(p, 1e-5).unwrap().unwrap();
+            assert!(off < 1e-4, "{degrees}: the chamfer's border on the {what} is {off} mm from its place");
+        }
+        let v = c.volume_at(0.0).unwrap();
+        assert!((v - expected).abs() < 1e-3, "{degrees}: volume {v}, by hand {expected}");
     }
 }
 

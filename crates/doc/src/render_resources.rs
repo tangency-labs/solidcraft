@@ -41,6 +41,9 @@ pub struct ContainerParts {
     /// What the model a release on solidcore saved with exactly this design says of the pieces its
     /// walls were in ([`crate::format::may_hold_pieces`]).
     pub saved_pieces: Option<std::sync::Arc<crate::saved_pieces::SavedPieces>>,
+    /// The face names of the bodies in the model any build saved with exactly this design
+    /// ([`crate::format::may_hold_tied_pieces`]).
+    pub model_names: Option<std::sync::Arc<crate::saved_pieces::SavedPieces>>,
 }
 
 /// What a container holds of one import, as a part of its own.
@@ -112,6 +115,11 @@ pub(crate) fn container_drawings_wait() -> bool {
 /// What the container's own model says of the pieces a release had walls in.
 pub(crate) fn container_pieces() -> Option<std::sync::Arc<crate::saved_pieces::SavedPieces>> {
     CONTAINER_PARTS.with(|held| held.borrow().saved_pieces.clone())
+}
+
+/// The names in the container's own model, whichever build saved it.
+pub(crate) fn container_model_names() -> Option<std::sync::Arc<crate::saved_pieces::SavedPieces>> {
+    CONTAINER_PARTS.with(|held| held.borrow().model_names.clone())
 }
 
 /// The container's drawings as they came. The design may be read more than once (a newer build's,

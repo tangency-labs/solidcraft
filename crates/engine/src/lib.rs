@@ -5817,6 +5817,7 @@ impl Session {
         let mut kept_pins: Vec<(u64, Vec<String>)> = Vec::new();
         let mut split_pins: Vec<(u64, Vec<String>)> = Vec::new();
         let mut piece_pins: Vec<(u64, Vec<(u64, String)>)> = Vec::new();
+        let mut tied_pins: Vec<(u64, Vec<solidcraft_doc::tied_pieces::TiedPiece>)> = Vec::new();
         let mut sheet_pins: Vec<(u64, Vec<solidcraft_doc::SheetWalls>)> = Vec::new();
         let mut reserve: Vec<String> = Vec::new();
         // The names of the bodies each feature made, kept with the state they were read from:
@@ -5877,6 +5878,13 @@ impl Session {
                 && let Some(kept_by) = r.state.name_kept_by(f.id)
             {
                 piece_pins.push((f.id, kept_by.to_vec()));
+            }
+            // The order its pieces with one least face name took their names in holds from now on
+            // (APP-155, decision 236).
+            if f.tied_pieces.is_none()
+                && let Some(order) = r.state.tied_pieces(f.id)
+            {
+                tied_pins.push((f.id, order.to_vec()));
             }
             // A sheet of a Midsurface picked in an older design keeps the walls it is between (#39192).
             if f.face_names.iter().any(|name| name.contains(":face:")) {
@@ -5968,7 +5976,7 @@ impl Session {
         }
         self.made_bodies = made_bodies;
         let names_stand = pins.is_empty() && kept_pins.is_empty() && split_pins.is_empty();
-        if names_stand && by_place.is_empty() && piece_pins.is_empty() && sheet_pins.is_empty() && reserve.is_empty() {
+        if names_stand && by_place.is_empty() && piece_pins.is_empty() && tied_pins.is_empty() && sheet_pins.is_empty() && reserve.is_empty() {
             return;
         }
         // The fingerprints that stand: taken before the pins change the design.
@@ -5979,6 +5987,7 @@ impl Session {
             .map(|(id, _)| *id)
             .chain(by_place.iter().map(|(id, _)| *id))
             .chain(piece_pins.iter().map(|(id, _)| *id))
+            .chain(tied_pins.iter().map(|(id, _)| *id))
             .chain(sheet_pins.iter().map(|(id, _)| *id))
             .collect();
         let keep = self.model.pinned_prefix(&self.doc, &renamed);
@@ -6009,6 +6018,11 @@ impl Session {
             if let Some(f) = doc.feature_mut(id) {
                 // Nothing kept: the face order, as older cuts have it.
                 f.name_kept_by = (!kept_by.is_empty()).then_some(kept_by);
+            }
+        }
+        for (id, order) in tied_pins {
+            if let Some(f) = doc.feature_mut(id) {
+                f.tied_pieces = Some(order);
             }
         }
         for (id, walls) in sheet_pins {
@@ -10181,6 +10195,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         midsurface_facing_unsaid: _,
         // Said beside a feature's result, never an input.
         regions_to_check: _,
+        tied_pieces_unsaid: _,
         copied_bodies: _,
         body_name_log: _,
         param_name_log: _,

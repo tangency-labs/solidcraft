@@ -4802,14 +4802,27 @@ impl Session {
             .filter(|f| f.name_kept_by.as_ref().is_none_or(|kept_by| !kept_by.is_empty()))
             .map(|f| (f.id, f.name_kept_by.clone()))
             .collect();
+        // And the order its tied pieces took their names in (APP-155), as the first record of it.
+        let tied_pins: Vec<(u64, Vec<solidcraft_doc::tied_pieces::TiedPiece>)> = whole
+            .doc
+            .features
+            .iter()
+            .filter(|f| self.doc.feature(f.id).is_some_and(|mine| mine.tied_pieces.is_none()))
+            .filter_map(|f| Some((f.id, f.tied_pieces.clone()?)))
+            .collect();
         let reserve: Vec<String> = whole.doc.reserved_body_names.difference(&self.doc.reserved_body_names).cloned().collect();
-        if pins.is_empty() && piece_pins.is_empty() && reserve.is_empty() && link_pins.is_empty() {
+        if pins.is_empty() && piece_pins.is_empty() && tied_pins.is_empty() && reserve.is_empty() && link_pins.is_empty() {
             return;
         }
         // As `pin_body_names` stores names: the bodies keep the names they have, so no result
         // changes and none is evaluated again.
-        let renamed: Vec<u64> =
-            pins.iter().map(|(id, ..)| *id).chain(piece_pins.iter().map(|(id, _)| *id)).chain(link_pins.iter().map(|(id, ..)| *id)).collect();
+        let renamed: Vec<u64> = pins
+            .iter()
+            .map(|(id, ..)| *id)
+            .chain(piece_pins.iter().map(|(id, _)| *id))
+            .chain(tied_pins.iter().map(|(id, _)| *id))
+            .chain(link_pins.iter().map(|(id, ..)| *id))
+            .collect();
         let keep = self.model.pinned_prefix(&self.doc, &renamed);
         let doc = self.doc_mut();
         for (id, names, kept, [in_order, by_place]) in pins {
@@ -4823,6 +4836,11 @@ impl Session {
         for (id, kept_by) in piece_pins {
             if let Some(f) = doc.feature_mut(id) {
                 f.name_kept_by = kept_by;
+            }
+        }
+        for (id, order) in tied_pins {
+            if let Some(f) = doc.feature_mut(id) {
+                f.tied_pieces = Some(order);
             }
         }
         store_link_names(doc, link_pins);

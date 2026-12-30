@@ -2490,6 +2490,7 @@ fn read_known_document<R: Read + Seek>(
         drawings: drawings.0,
         drawings_wait: drawings.1,
         saved_pieces: native_cache::release_pieces(reader, bytes, text),
+        model_names: native_cache::model_names(reader, bytes, text),
         ..Default::default()
     };
     hydrate_hdr_from_refs(&refs.hdr_blobs, reader, &mut parts)?;

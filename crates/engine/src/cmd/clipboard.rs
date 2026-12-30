@@ -853,6 +853,17 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             });
             // One that keeps the order of its original's pieces reads their names as that does (#42797).
             nf.numbered_piece_order = f.numbered_piece_order && !anew;
+            // Its pieces take their names in the order the original's did, by the copies' faces; by
+            // their faces alone where the place of one is recorded, which the copy may have left.
+            nf.tied_pieces = f.tied_pieces.as_ref().map(|order| {
+                let pasted = |piece: &solidcraft_doc::tied_pieces::TiedPiece| {
+                    let mut faces: Vec<String> = piece.faces.iter().map(|n| solidcraft_doc::remap_topology(n, &sketches, &bodies)).collect();
+                    faces.sort();
+                    let at = piece.at.filter(|_| translate.is_none());
+                    solidcraft_doc::tied_pieces::TiedPiece { faces, at }
+                };
+                order.iter().map(pasted).collect()
+            });
             // It keeps its own settings: a cut keeps the material it removes, a join its touching
             // pieces as it did, and a suppressed feature stays suppressed, as a copy from another
             // design and Paste New keep them.

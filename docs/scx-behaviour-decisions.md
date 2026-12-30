@@ -2017,6 +2017,44 @@ Each entry says:
 - **To come:** 1e-5 where the rails touch the sections that closely, 1e-4 where they don't.
 - **Decided:** the port coordinator, 2026-12-29.
 
+### 236. Pieces with the same first face name are named by all their faces, and the design keeps that order (APP-155)
+- **SolidCraft on solidcore:** the bodies one step makes, or parts one into, take their names in the order of their first face name. Where several have the same one, as three points of a star have a side on one line, the kernel's own order decides. It follows no rule that could be stated: a star turned by 17 degrees gets another order.
+- **Before (the port):** the same rule, with scx's own order in such a tie. `Body2` was another point of the star than in the saved design, and a Remove of `Body2` took it away. A new design said nothing; a saved one said that it came out differently.
+- **Now, in a new design:** in a tie all the names of a piece's faces are compared. The order is written into the step (`tied_pieces`) the first time it is built, and holds from then on. An edit that gives a piece a face, or takes one, leaves the others their names.
+- **Pieces whose faces all have the same names** stay in the kernel's order the first time. That order is not guaranteed from one scx version to the next, so their centres are written down with it: from then on a piece is known by its place, if exactly one lies there.
+- **Now, in a saved design:** the order comes from the model saved in the file, whichever build saved it: the piece with the same face names gets the saved name. Numbers that a kernel gives its own way (`F8:face:11`, `F2:side#1`) don't count as names. The saved model has no place for a body.
+- **What can't be told is said by name, and nothing is chosen for it:** "the pieces `Body2`, `Body3` have the same face names, and which one had which name before can't be told: check the steps that use them". A file without a saved model gets the order of a new design, and says so where a later step uses such a piece.
+- **Existing designs saved by our own builds:** treated alike; they keep the names they were saved with.
+- **File format:** `format/pending/tied-piece-order.rs`. An older version opens the file with its warning about a newer format and names the pieces by its kernel's order.
+- **Decided:** the port coordinator, 2026-12-29.
+- **Tests:** doc `tied_pieces::tests`, `the_saved_model_gives_the_order_of_tied_pieces`; engine `a_stars_points_keep_the_names_a_release_saved`, `the_pieces_of_a_split_keep_the_names_a_release_saved`, `a_new_stars_points_are_named_by_their_faces_and_stay_so`, `a_star_saved_without_its_order_says_so_where_a_step_uses_a_point`.
+
+### 237. An older revolved sheet turned a whole turn, and an older loft between closed outlines, face the way solidcore faced them (APP-163)
+- **What it is about:** a Surface Revolve saved before its `faced` mark, turned by 360 or -360 degrees. Partial turns and new designs are not touched.
+- **SolidCraft on solidcore:** the whole sheet faces one way, the way most of its walls would face on their own. If as many would face the other way, the first wall of the chain decides. The chain runs the way the first curve listed in the step is drawn (an arc counts as drawn counter-clockwise).
+- **Before (the port):** each wall kept a side of its own, and a flat ring the wrong one. A split by such a sheet took its two sides the other way round (18 pieces in reverse order in one design), Thicken went to the other side, or refused the sheet because its faces face different ways.
+- **Now:** as solidcore.
+- **How it is known:** measured, not read; the choice is made inside SMLib. In 0.76.0 the rule foretold all 33 random sheets of rings, tubes and cones, and 47 of 48 with discs and arcs; the one miss was a tie, and came from taking the first-drawn curve for the first of the chain. With the chain's start as above it foretold 38 of 38 and then 55 of 55 fresh random sheets, most of them with splines. 0.70.0 and 0.76.0 gave the same in the 40 cases run on both. What counts is the number of walls, not their area: checked with a wide ring between two low tubes and with a tall tube between two narrow rings.
+- **Free-form walls** follow the rule, one vote for each span, by the way the curve is drawn.
+- **By hand:** a ring 5 to 15 and a tube 6 high on its rim, thickened by 1: 1310.044 mm³ to the outside, 1083.849 mm³ to the inside.
+- **Lofts:** a Surface Loft between closed outlines, saved before its `faced` mark. solidcore takes the outline of its first section (in the order it sorts them) counter-clockwise about its plane's normal, whichever way it was drawn; the port followed the way it was drawn, so half of them faced the other way. Measured on 0.77.0: all 24 lofts of two rectangles on six planes, then all 60 fresh random ones (three to six corners, two or three sections, tilted planes), the rule stated before that run. Lofts between open outlines were right already (16 of 16).
+- **Existing designs:** the sheet has the side the design was saved with. A design saved by our earlier builds with the wrong side is shown as saved, and says that it came out differently when it is rebuilt.
+- **Decided:** the port coordinator, 2026-12-29.
+- **Tests:** kernel `a_legacy_revolve_turned_whole_faces_one_way`, `a_legacy_revolve_counts_its_free_form_walls`; `a_legacy_loft_of_closed_outlines_faces_by_their_plane_and_not_by_how_they_were_drawn`; engine `an_older_sheet_turned_whole_is_thickened_to_the_side_it_was_saved_with`, `a_shell_0_69_0_refused_past_thin_rounds_at_a_tangent_edge_builds`.
+
+### 239. A chamfer keeps its distance round a leaning rounded corner; solidcore's doesn't
+- **What it is about:** an equal chamfer along an edge that goes on round a corner where the angle between its two faces is another one, as round the foot of a box with drafted walls and rounded upright edges.
+- **SolidCraft on solidcore** (0.76.0 and 0.77.0): the distance is right on the straight sides only. For 2 mm asked, the middle of a 5 mm corner has 2.148 mm at a taper of -10 degrees, 2.029 at -2, 1.971 at 2 and 1.862 at 10, with no message. The widths fit one rolling-ball radius for the whole edge to all five decimals compared. Measured, not read from its code.
+- **Here:** no change in the code; scx 0.1.0 and 0.2.0 both do it right already, 2 mm on both faces all the way round.
+- **By hand:** 60 x 40 x 20 mm, one upright edge rounded at 5, chamfer 2 round the foot: 40985.782451 mm³ at -10 degrees and 55090.124430 at 10; scx gives 40985.782458 and 55090.124421, solidcore 40984.566317 and 55091.154218. The foot face, being flat, is the plain proof: 2202.19534 mm² for both by hand and in scx, 2201.72591 and 2202.58909 in solidcore.
+- **More faces:** with walls that lean inwards scx makes two narrow pieces more at each corner. The round there already covers the last bit of the straight foot edge, so the straight band runs a little way onto it.
+- **The mouth of a hole in a round bar** (bar radius 15, chamfer 1): solidcore 0.77.0 is short there too, 0.966 mm on the wall and 0.992 on the bar at the side of a hole of radius 3, 0.961 and 0.977 at radius 8, and 1 at the crest. scx has 1 mm along both faces at both places. Taken away for a slot of 14 x 6: 18.3198 mm³ by hand, 18.31974 in scx, 18.24397 in solidcore. Here solidcore's ball does change round the edge, so it is not the one-radius rule above. Measured, not read.
+- **Decision 99** (the distance is measured along the face) has no part in the drafted corner: chord and length give the same volume here to six decimals.
+- **Existing designs:** the shape saved by solidcore differs from the rebuilt one, by 0.24 mm³ a corner at 2 degrees and about 1.2 at 10. The rebuilt one is right.
+- **Why:** the size typed is the chamfer's width on the part. Best for users over the pin; differs from main on purpose.
+- **Decided:** the port coordinator, 2026-12-29.
+- **Tests:** kernel `scx::ops::blend::tests::a_foot_chamfer_keeps_its_distance_round_a_leaning_rounded_corner`.
+
 ### 240. A sketch on a face that is told by a count stays in the plane it was saved in
 - **SolidCraft's main:** names some faces by a count of the feature's faces: a frame member's (`F2:l2:face:7`), a wedge's, a converted mesh's. Its count goes by solidcore's order of the faces.
 - **In scx:** the same faces come in another order, so the saved count is another face, or none. A sketch or plane attached to one was lost, or went to the wrong face, because an attachment was never looked for by its place.

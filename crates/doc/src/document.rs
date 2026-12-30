@@ -8163,6 +8163,12 @@ pub struct Feature {
     /// which piece kept the name (#37253).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name_kept_by: Option<Vec<(u64, String)>>,
+    /// The order in which this feature's pieces that have their least face name in common took
+    /// their body names (APP-155, [`crate::tied_pieces`]). Stored once the session pins body names
+    /// after it first made such pieces, or as an older design opens, from the bodies saved with
+    /// it. `None` until then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tied_pieces: Option<Vec<crate::tied_pieces::TiedPiece>>,
     /// A Frame Member's tube faces are named by the section segment or cap each was built from
     /// (`<line>:face:<k>`, #23812), each tube's after its own line, instead of `face:<k>` in the
     /// kernel's face order. That order can change with a tube's length, and every tube had the
@@ -9218,6 +9224,11 @@ pub struct Document {
     /// ([`Document::with_regions_to_check`]). Never saved; ignored by equality.
     #[serde(skip)]
     pub regions_to_check: crate::RegionsToCheck,
+    /// The file this came from was saved before a feature's record of its pieces' order
+    /// ([`Feature::tied_pieces`]) and without a model to take it from: the feature says so where a
+    /// later step uses such a piece. Never saved; ignored by equality.
+    #[serde(skip)]
+    pub tied_pieces_unsaid: bool,
     /// Per Move with Copy that picks features, the bodies it copied, in the order of its copies, as
     /// the last evaluation found them (#41327): the timeline alone cannot tell which bodies a feature
     /// changed, nor the pieces a join left apart. A copy has its source's material by it. Never saved:
@@ -10106,6 +10117,7 @@ impl Document {
             weld_touches: Default::default(),
             midsurface_facing_unsaid: false,
             regions_to_check: Default::default(),
+            tied_pieces_unsaid: false,
             copied_bodies: Default::default(),
             render: Default::default(),
             format: default_format(),
@@ -10644,6 +10656,7 @@ impl Document {
             // what the file it came from left unsaid, not part of the design
             midsurface_facing_unsaid: _,
             regions_to_check: _,
+            tied_pieces_unsaid: _,
             // read from the evaluation, never an edit
             copied_bodies: _,
             body_name_log: _,
@@ -11950,6 +11963,7 @@ impl Document {
             guessed_side_names: false,
             numbered_piece_order: false,
             name_kept_by: None,
+            tied_pieces: None,
             section_face_order: false,
             section_whole_sides: false,
             sheet_walls: Vec::new(),

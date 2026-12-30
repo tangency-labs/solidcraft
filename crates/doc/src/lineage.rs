@@ -2259,8 +2259,11 @@ pub(crate) fn order_lumps(
     bodies: &mut [crate::ModelBody],
     origin: &Arc<crate::naming::NamingOrigin>,
     split_chose: bool,
-) -> Option<Vec<(u64, String)>> {
+) -> (Option<Vec<(u64, String)>>, Option<Tied>) {
     let mut kept_by = Vec::new();
+    let mut tied = Tied { order: Vec::new(), first: origin.feature.tied_pieces.is_none(), named: Vec::new(), unclear: Vec::new() };
+    let mut in_tie: Vec<usize> = Vec::new();
+    let mut unclear: Vec<usize> = Vec::new();
     let splits = matches!(origin.feature.kind, crate::FeatureKind::Split { .. });
     let record = origin.feature.name_kept_by.as_deref().filter(|_| !splits && crate::records_kept_piece(&origin.feature));
     let cuts = crate::names_pieces_by_size(&origin.feature);
@@ -2304,6 +2307,7 @@ pub(crate) fn order_lumps(
         let keys: Option<Vec<(PieceKey, usize)>> = members.iter().map(|i| bodies.get(*i).and_then(key).map(|k| (k, *i))).collect();
         let Some(mut keys) = keys else { continue };
         keys.sort();
+        order_ties(bodies, origin, &mut keys, &mut tied.order, &mut in_tie, &mut unclear);
         let was = source_body(bodies, &members, &origin.before);
         let source = was.map(|b| b.feature);
         let joined =
@@ -2401,6 +2405,11 @@ pub(crate) fn order_lumps(
         if moved.len() != members.len() || names.len() != members.len() {
             continue;
         }
+        let named = |of: &[usize]| -> Vec<String> {
+            keys.iter().zip(&names).filter(|((_, i), _)| of.contains(i)).map(|(_, (name, ..))| name.clone()).collect()
+        };
+        tied.named.extend(named(&in_tie));
+        tied.unclear.extend(named(&unclear));
         for ((mut b, (name, feature, split_from, separated_from, split_ancestry, transferred, kept_removed)), place) in
             moved.into_iter().zip(names).zip(&members)
         {
@@ -2416,7 +2425,94 @@ pub(crate) fn order_lumps(
             }
         }
     }
-    if face_order { Some(Vec::new()) } else { (!kept_by.is_empty()).then_some(kept_by) }
+    let kept_by = if face_order { Some(Vec::new()) } else { (!kept_by.is_empty()).then_some(kept_by) };
+    (kept_by, (!tied.order.is_empty()).then_some(tied))
+}
+
+/// What a feature did with its pieces that have their least face name in common.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Tied {
+    /// The order they took their names in, as [`crate::Feature::tied_pieces`] stores it.
+    pub(crate) order: Vec<crate::tied_pieces::TiedPiece>,
+    /// The feature had no record of it: this is the first.
+    first: bool,
+    /// The names they have.
+    named: Vec<String>,
+    /// The names of those that its record has but does not tell apart.
+    unclear: Vec<String>,
+}
+
+impl Tied {
+    /// What feature `f` of `doc` says of it, if anything: pieces its record can't tell apart, or,
+    /// in a design saved without a record and without bodies to take it from, pieces that a later
+    /// step names.
+    pub(crate) fn note(&self, doc: &crate::Document, f: &crate::Feature) -> Option<String> {
+        let list = |names: &[String]| names.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
+        if !self.unclear.is_empty() {
+            return Some(format!(
+                "the pieces {} have the same face names, and which one had which name before can't be told: check the steps that use them",
+                list(&self.unclear)
+            ));
+        }
+        if !self.first || !doc.tied_pieces_unsaid {
+            return None;
+        }
+        let later = doc.features.iter().skip_while(|g| g.id != f.id).skip(1);
+        let texts: Vec<String> = later.filter_map(|g| serde_json::to_string(&g.kind).ok()).collect();
+        let used: Vec<String> =
+            self.named.iter().filter(|n| serde_json::to_string(n).is_ok_and(|n| texts.iter().any(|t| t.contains(&n)))).cloned().collect();
+        (!used.is_empty()).then(|| {
+            format!(
+                "this design was saved without saying which piece is which: check the steps that use {}, they may have changed places",
+                list(&used)
+            )
+        })
+    }
+}
+
+/// Puts the runs of `keys` (sorted) that have one key in the order the feature's record gives, or
+/// that of all their faces' names (APP-155, [`crate::tied_pieces`]). Adds to `record` what it says
+/// of them, to `in_tie` their places in `bodies` and to `unclear` those the record doesn't tell apart.
+fn order_ties(
+    bodies: &[crate::ModelBody],
+    origin: &Arc<crate::naming::NamingOrigin>,
+    keys: &mut [(PieceKey, usize)],
+    record: &mut Vec<crate::tied_pieces::TiedPiece>,
+    in_tie: &mut Vec<usize>,
+    unclear: &mut Vec<usize>,
+) {
+    use crate::tied_pieces::{Piece, order, record as record_of};
+    for run in keys.chunk_by_mut(|(a, _), (b, _)| a == b).filter(|run| run.len() > 1) {
+        let faces: Vec<std::collections::BTreeSet<String>> = run
+            .iter()
+            .map(|(_, i)| bodies.get(*i).map(|b| named_faces(b, origin).iter().map(|n| crate::tied_pieces::steady_name(n)).collect()))
+            .map(Option::unwrap_or_default)
+            .collect();
+        // Measured only where the names alone don't tell the piece.
+        let twice = |own: &std::collections::BTreeSet<String>| faces.iter().filter(|f| *f == own).count() > 1;
+        let pieces: Vec<Piece> = run
+            .iter()
+            .zip(&faces)
+            .map(|((_, i), own)| Piece { faces: own.clone(), at: bodies.get(*i).filter(|_| twice(own)).and_then(centre) })
+            .collect();
+        let found = order(&pieces, origin.feature.tied_pieces.as_deref());
+        in_tie.extend(run.iter().map(|(_, i)| *i));
+        unclear.extend(found.unclear.iter().filter_map(|at| run.get(*at)).map(|(_, i)| *i));
+        let sorted: Vec<(PieceKey, usize)> = found.places.iter().filter_map(|at| run.get(*at).cloned()).collect();
+        let mut by_place: Vec<Option<Piece>> = pieces.into_iter().map(Some).collect();
+        let listed: Vec<Piece> = found.places.iter().filter_map(|at| by_place.get_mut(*at).and_then(Option::take)).collect();
+        record.extend(record_of(&listed));
+        for (slot, now) in run.iter_mut().zip(sorted) {
+            *slot = now;
+        }
+    }
+}
+
+/// The centre of a piece, a sheet's that of its box, and how near another point is the same one.
+fn centre(b: &crate::ModelBody) -> Option<(Vec3, f64)> {
+    let m = solidcraft_kernel::measure(&b.body).ok()?;
+    let at = if b.is_closed() { m.centroid } else { (m.bbox.min + m.bbox.max) * 0.5 };
+    Some((at, crate::name_lookup::on_tolerance(b).max(solidcraft_geom::LINEAR_TOL)))
 }
 
 /// Puts each body that `feature` split off because it only touched the rest
