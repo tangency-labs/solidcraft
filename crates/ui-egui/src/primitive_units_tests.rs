@@ -823,7 +823,8 @@ fn editing_a_coil_can_replace_a_deleted_sketch_axis() {
 #[test]
 fn operation_length_defaults_follow_every_design_unit() {
     const CASES: &[(&str, &[&str])] = &[
-        ("solid.extrude", &["10", "10", "", "", "", "2", "1"]),
+        // The blank before the two walls is the Profile Offset (#36512).
+        ("solid.extrude", &["10", "10", "", "", "", "", "2", "1"]),
         ("solid.chamfer", &["1", "1"]),
         ("solid.shell", &["2"]),
         // The last field is the Allowance, blank until the user gives one (#36051).

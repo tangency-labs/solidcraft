@@ -190,7 +190,10 @@ Fillet's radius opens at the 2 mm the tool ships with, shown in the design's uni
 an inch design), because a radius is bound by the faces beside its edges. Canvas handles and live
 sketch values use the same units as the operation. Angles, counts and scale factors keep their own
 units. Preferences selects the default units for new designs; existing designs use their own
-Document Settings.
+Document Settings. A STEP, mesh, DXF or other file you open becomes a design in mm, or in the units
+of new designs when **Open STEP and other files in the units of new designs** is ticked in
+Preferences (a script gives `design_units` to `doc.open`). Its parts keep their size. This does not apply
+to files that an importer plugin opens, or to STEP files opened with **Save as separate files**.
 
 Explicit units override that choice: `2 mm` is still two millimetres in an inch design.
 Parameter expressions such as `width / 2` remain driving expressions. Editing a saved feature
