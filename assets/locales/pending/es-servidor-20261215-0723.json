@@ -1,0 +1,25 @@
+{
+  "es": {
+    "cmd.model.select": "Buscar caras o aristas",
+    "file.picker_recovery_failed": "No se pudo guardar la copia de recuperación. Tu diseño sigue abierto.",
+    "file.picker_recovery_saved": "Se ha guardado una copia de recuperación en {path}. Tu diseño sigue abierto.",
+    "file_load.mesh_cache": "Cargando mallas desde la caché · {done}/{total}",
+    "file_load.mesh_generate": "Generando mallas de referencia · {done}/{total}",
+    "file_load.mesh_preview": "Mostrando geometría aproximada",
+    "prefs.graphics_page.adaptive_mesh_detail": "Detalle de malla adaptativo",
+    "prefs.graphics_page.adaptive_mesh_detail_help": "Usa mallas más simples mientras se mueve la cámara. Recupera el detalle elegido cuando la vista deja de moverse.",
+    "prefs.plugin_effect": "{kind}: {name} ({plugin})",
+    "ui.details_thickness_edge_margin": "Margen de arista",
+    "ui.details_thickness_focus": "Límites de enfoque",
+    "ui.details_thickness_method": "Método",
+    "ui.details_thickness_method_ball": "Bola rodante",
+    "ui.details_thickness_method_ray": "Rayo",
+    "ui.details_thickness_sharp_edge_note": "Las caras se colorean según la bola inscrita más grande. Ajusta el margen de arista para excluir las esquinas exteriores afiladas.",
+    "ui.drawing_panel.scale_as_sheet": "Como la hoja ({scale})",
+    "ui.drawing_settings.sheet_scale_help": "Las vistas sin escala propia se dibujan con esta. Vacío: cada vista tiene la suya.",
+    "ui.drawing_settings.view_scale_help": "Vacío sigue la escala de la hoja.",
+    "ui.generator.multiple_matches": "Más de un generador coincide con este código. Elige cuál usar.",
+    "ui.generator.no_match": "Ningún generador instalado produce el código de pedido {code}.",
+    "web.mesh_download": "Descargando {name} · {mb} MB"
+  }
+}

@@ -1,0 +1,31 @@
+{
+  "es": {
+    "Component bodies": "Cuerpos del componente",
+    "cmd.drawing.dimension.attach": "Adjuntar cota de dibujo",
+    "cmd.drawing.dimension_spacing.set": "Establecer separación de cotas",
+    "cmd.drawing_dimension_snaps": "Enganches de cotas de dibujo",
+    "cmd.form.extrude": "Extruir forma",
+    "config.add_suppress_occurrence": "Suprimir instancia {name}",
+    "config.suppress_occurrence": "Suprimir instancia: {name}",
+    "forms.extrude.caps": "Cerrar extremos",
+    "forms.extrude.corner_angle": "Ángulo de esquina",
+    "forms.extrude.create": "Extruir un perfil…",
+    "forms.extrude.edit_title": "Editar extrusión de forma",
+    "forms.extrude.help": "El perfil es un bucle cerrado de curvas en un plano, extruido perpendicularmente a ese plano. Con los extremos cerrados se convierte en sólido. Las esquinas que giran más que el ángulo de esquina, en grados, se mantienen afiladas.",
+    "forms.extrude.layers": "A lo largo",
+    "forms.extrude.loop": "Bucle",
+    "forms.extrude.loop_index": "Bucle {index}",
+    "forms.extrude.loop_required": "Este boceto tiene más de un bucle cerrado: elige el bucle que extruir.",
+    "forms.extrude.parametric": "Sigue el perfil de origen.",
+    "forms.extrude.regenerate": "Regenerar desde el perfil",
+    "forms.extrude.sculpted": "Se conserva la jaula editada. Usa Ajustes de extrusión para regenerar desde el origen.",
+    "forms.extrude.sculpted_help": "Al regenerar se sustituyen las ediciones esculpidas por una extrusión nueva del perfil.",
+    "forms.extrude.segments": "Alrededor",
+    "forms.extrude.settings": "Ajustes de extrusión…",
+    "forms.extrude.summary": "Perfil: {source}",
+    "help.form.extrude": "Crea una forma editable extruyendo un perfil de boceto cerrado o un bucle cerrado de aristas CAD. Úsalo para empezar una forma libre a partir de un contorno dibujado.",
+    "ui.weld.notice.row_end_gap": "Un punto de extremo de la fila queda a {value} mm del final de su arista, por debajo de {passes} mm (1,25 d, {source}).",
+    "ui.weld.notice.row_inset": "Los puntos de la fila quedan a {value} mm del borde, por debajo de {passes} mm (1,25 d, {source}).",
+    "ui.weld.notice.row_spacing": "Los puntos de la fila están a {value} mm entre sí, por debajo de {passes} mm (16 t, {source})."
+  }
+}
