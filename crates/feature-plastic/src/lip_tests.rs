@@ -53,7 +53,7 @@ fn raise_band_outside_a_round_rim_keeps_its_wall_form_under_its_edges() {
             for l in &f.loops {
                 let Loop::Edges { edges } = l else { continue };
                 for u in edges {
-                    let pts: Vec<[f64; 2]> = match &u.pcurve {
+                    let pts: Vec<[f64; 2]> = match &*u.pcurve {
                         Curve2::Spline { points, .. } => points.clone(),
                         Curve2::RationalSpline { homogeneous, .. } => homogeneous.iter().map(|h| [h[0] / h[2], h[1] / h[2]]).collect(),
                     };

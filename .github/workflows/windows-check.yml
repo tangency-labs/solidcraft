@@ -46,7 +46,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends clang-18 llvm-18
           for tool in clang llvm-lib llvm-rc; do test -x "/usr/lib/llvm-18/bin/$tool"; done
           echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: x86_64-pc-windows-msvc
           components: clippy

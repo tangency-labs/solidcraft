@@ -170,6 +170,11 @@ pub trait Backend {
     fn design_state(&mut self) -> Option<DesignState> {
         None
     }
+    /// [`Backend::design_state`] of the design `document` names, where several can be open. A
+    /// backend with one design has only that one to report.
+    fn design_state_of(&mut self, _document: &Value) -> Option<DesignState> {
+        self.design_state()
+    }
     /// The design's revisions around the last [`Backend::call`], as the app said them with its
     /// reply. Nothing is known of a session in this process, which no one else edits.
     fn last_revisions(&self) -> Revisions {
@@ -197,7 +202,7 @@ pub trait Backend {
     fn disconnect(&mut self) {}
     /// Take a temporary internal checkpoint without evicting user-created milestone checkpoints.
     fn take_internal_checkpoint(&mut self) -> Option<u64> {
-        self.call("engine.execute", json!({"command": "edit.checkpoint", "params": {"internal": true}})).ok().and_then(|v| v["checkpoint"].as_u64())
+        held_checkpoint_by(|request| self.call("engine.execute", request))
     }
     /// Snapshot the current camera/view before a temporary render so automatic feedback or
     /// `capture_views` does not alter the user's viewport camera.
@@ -551,7 +556,7 @@ impl Backend for Headless {
         Some(DesignState { document_id, revision, structure: Some(DesignStructure { bodies, sketches, features }) })
     }
     fn take_internal_checkpoint(&mut self) -> Option<u64> {
-        Some(self.session.internal_checkpoint())
+        Some(self.session.held_checkpoint())
     }
     fn save_camera(&mut self) -> Option<Value> {
         Some(json!({
@@ -566,4 +571,15 @@ impl Backend for Headless {
         }
         self.session.camera = serde_json::from_value(saved["camera"].clone()).ok().flatten();
     }
+}
+
+/// [`Backend::take_internal_checkpoint`] asked through `execute`, which sends `engine.execute`.
+pub(crate) fn held_checkpoint_by(mut execute: impl FnMut(Value) -> Result<Value, String>) -> Option<u64> {
+    let mut take = |params: Value| execute(json!({"command": "edit.checkpoint", "params": params}));
+    let taken = match take(json!({"internal": true, "held": true})) {
+        // An older app that checks parameters strictly does not know the key and took none.
+        Err(e) if e.contains("`held`") => take(json!({"internal": true})),
+        taken => taken,
+    };
+    taken.ok().and_then(|v| v["checkpoint"].as_u64())
 }
