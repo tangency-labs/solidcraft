@@ -5919,6 +5919,19 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     if matches!(&f.kind, FeatureKind::FrameTrim { to, .. } if to.len() > 1) {
         "frame-trim-connected-seats-and-named-stock".hash(&mut h);
     }
+    // A saved origin is a live reference outside the feature's serialised fields. Moving or
+    // deleting it must rebuild the placement even when the timeline prefix is unchanged.
+    if let FeatureKind::Amalgamate { seeds, .. } = &f.kind {
+        for seed in seeds {
+            if let crate::amalgam::AmalgamSeed::SavedOrigin { origin, .. } = seed {
+                origin.hash(&mut h);
+                match seed.frame(doc) {
+                    Ok(frame) => serde_json::to_string(&frame).unwrap_or_default().hash(&mut h),
+                    Err(error) => error.to_string().hash(&mut h),
+                }
+            }
+        }
+    }
     if f.touching == crate::Touching::Separate && feature_operation(f).unwrap_or_else(|| feature_op(f).0) == Operation::Join {
         // The evaluator now finds unrecorded contacts on exact faces, including a spoke's
         // line tangency to a hub. Rebuild saved joins that used the mesh candidate search;
@@ -12141,6 +12154,7 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         }
     }
     match &f.kind {
+        FeatureKind::Amalgamate { .. } => reads.all = true,
         // A path along a body's edges is read where that body is placed relative to the feature.
         FeatureKind::Sweep { sketch, path_sketch, path, path_body, rails, .. } => {
             if let Some(body) = path_body {
@@ -13176,6 +13190,16 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         // Its own component is read in its own frame.
         if *c != f.component {
             hash_placement(&crate::mat_mul(&inverse, &doc.component_transform(*c)), &mut h);
+        }
+    }
+    // A copy on a joint origin follows the very placement the origin is on, which need not be its
+    // component's first.
+    if let FeatureKind::Amalgamate { seeds, .. } = &f.kind {
+        for frame in seeds.iter().filter_map(|seed| seed.frame(doc).ok()) {
+            let crate::AlignFrame::Origin { origin } = &frame else { continue };
+            for id in origin.occurrences() {
+                hash_placement(&crate::mat_mul(&inverse, &crate::joints::occurrence_world_as_designed(doc, id)), &mut h);
+            }
         }
     }
     for path in &reads.paths {
@@ -19723,6 +19747,89 @@ fn empty_boolean_targets(doc: &Document, state: &ModelState, f: &Feature, tools:
     DocError::Invalid(plain.into())
 }
 
+/// Place every Remove copy before joining any Add copy. Records are embedded: rebuilding
+/// never reads the tool file. Persistent face roles use a seed's identity, never its order.
+#[allow(clippy::too_many_arguments)]
+fn eval_amalgamate(
+    doc: &Document,
+    st: &mut ModelState,
+    f: &Feature,
+    tool: &crate::amalgam::AmalgamTool,
+    seeds: &[crate::amalgam::AmalgamSeed],
+    turns: u32,
+    flip: bool,
+    remove_from: &[crate::BodyName],
+    add_to: &[crate::BodyName],
+) -> Result<()> {
+    use crate::amalgam::{Role, check_placement, copy_roles};
+    check_placement(tool, seeds.len(), turns, remove_from, add_to)?;
+    for targets in [remove_from, add_to].into_iter().filter(|targets| !targets.is_empty()) {
+        let names = crate::plain::<String, _>(targets);
+        for index in boolean_targets(doc, st, f, &names, false)? {
+            if let Some(body) = st.bodies.get(index) {
+                crate::amalgam::check_target(st, body)?;
+            }
+        }
+    }
+    let imported = kernel::records_import_shared(&tool.records)?;
+    if imported.bodies.len() != tool.roles.len() {
+        return Err(DocError::Invalid("the tool's bodies and their roles don't match".into()));
+    }
+    if imported.bodies.iter().any(|b| b.body.is_mesh() || !ModelBody::new(String::new(), b.body.clone(), f.id).is_closed()) {
+        return Err(DocError::Invalid("an Amalgamate tool needs closed solid bodies, never meshes or open surfaces".into()));
+    }
+    let digest = kernel::records_digest(&tool.records)?.sha256.clone();
+    let author = crate::mat_inverse(&doc.component_transform(f.component))
+        .ok_or_else(|| DocError::Invalid("the Amalgamate's component has no invertible frame".into()))?;
+    let mut placed: Vec<(crate::Mat, String)> = Vec::with_capacity(seeds.len());
+    let mut places = std::collections::BTreeSet::new();
+    // Select the requested quarter turn; the frame matcher does the geometry.
+    let angle = match turns {
+        0 => 0.0,
+        1 => std::f64::consts::FRAC_PI_2,
+        2 => std::f64::consts::PI,
+        _ => 270.0_f64.to_radians(),
+    };
+    for seed in seeds {
+        let key = seed.key()?;
+        let name = seed.copy_name()?;
+        if places.contains(&key) || placed.iter().any(|(_, kept)| kept == &name) {
+            return Err(DocError::Invalid(format!("two seeds name the same place ({key})")));
+        }
+        places.insert(key);
+        let local = crate::mat_mul(&author, &seed.placement(doc, st)?);
+        let frame = crate::AlignFrame::motion(&crate::IDENTITY, &local, !flip, angle, [true; 6])?;
+        placed.push((frame, name));
+    }
+    let copies = |role: Role| -> Result<Vec<Traced>> {
+        let mut out = Vec::new();
+        for (index, (read, saved_role)) in imported.bodies.iter().zip(&tool.roles).enumerate() {
+            if *saved_role != role {
+                continue;
+            }
+            let body = read.body.clone().with_import_certificate(&digest, f.id)?;
+            let carried = tool.faces.get(index).map_or(&[][..], Vec::as_slice);
+            for (frame, seed) in &placed {
+                let copy = kernel::transform_matrix(&body, *frame)?;
+                let roles = copy_roles(seed, &read.name, carried, copy.face_count());
+                out.push(Traced::made(copy, Some(roles)));
+            }
+        }
+        Ok(out)
+    };
+    let cut = copies(Role::Remove)?;
+    if !cut.is_empty() {
+        apply_traced(doc, st, f, cut, Operation::Cut, &crate::plain::<String, _>(remove_from))?;
+    }
+    let added = copies(Role::Add)?;
+    if !added.is_empty() {
+        // The pieces the cut made are targets now too, each where its component is placed.
+        let _frames = ToolFrames::install(doc, f, st);
+        apply_traced(doc, st, f, added, Operation::Join, &crate::plain::<String, _>(add_to))?;
+    }
+    Ok(())
+}
+
 /// [`apply_op`] with tools whose lineage is known: the bodies it makes or changes keep theirs.
 pub(crate) fn apply_traced(doc: &Document, state: &mut ModelState, f: &Feature, tools: Vec<Traced>, op: Operation, targets: &[String]) -> Result<()> {
     apply_traced_with(doc, state, f, tools, op, targets, &[], &[], &[], 1)
@@ -19961,15 +20068,18 @@ fn apply_traced_with(
             // A join restricted to one piece of an already split body must not hide
             // disconnected material in that piece. The excluded siblings remain independent,
             // and a tool that misses the selected piece becomes an independent body too.
-            let separate_disjoint = state.bodies.iter().enumerate().any(|(i, body)| {
-                !target_idx.contains(&i)
-                    && body
-                        .split_from
-                        .as_ref()
-                        .is_some_and(|parent| target_idx.iter().any(|i| state.bodies.get(*i).is_some_and(|target| &target.name == parent)))
-            });
+            let separate_disjoint = matches!(f.kind, FeatureKind::Amalgamate { .. })
+                || state.bodies.iter().enumerate().any(|(i, body)| {
+                    !target_idx.contains(&i)
+                        && body
+                            .split_from
+                            .as_ref()
+                            .is_some_and(|parent| target_idx.iter().any(|i| state.bodies.get(*i).is_some_and(|target| &target.name == parent)))
+                });
             let joined = join(state, tools, &target_idx)?;
-            if f.touching == crate::Touching::Separate && (!joined.all_apart || separate_disjoint) {
+            if (f.touching == crate::Touching::Separate || matches!(f.kind, FeatureKind::Amalgamate { .. }))
+                && (!joined.all_apart || separate_disjoint)
+            {
                 let mut kept = None;
                 // The pieces split off take the names stored for them in this feature's
                 // `split_names` (#30840), in the order of the bodies they came from.
@@ -43996,6 +44106,14 @@ fn eval_feature_kind(
     // Its tools meet bodies in other placements where those are shown (#3383).
     let _frames = ToolFrames::install(doc, f, st);
     refuse_ambiguous_targets(doc, st, f, &f.participants)?;
+    if let FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. } = &f.kind
+        && let Some(source) = features.iter().filter_map(|id| doc.feature(id.0)).find(|g| matches!(g.kind, FeatureKind::Amalgamate { .. }))
+    {
+        return Err(DocError::Invalid(format!(
+            "{} is an Amalgamate: Pattern and Mirror of its ordered Remove and Add operations are not supported yet; add seeds to the Amalgamate instead",
+            source.name
+        )));
+    }
     match &f.kind {
         FeatureKind::NewerFileFeature { raw } => Err(DocError::Invalid(raw.why())),
         FeatureKind::Form { definition, operation, .. } => {
@@ -46802,6 +46920,10 @@ fn eval_feature_kind(
             st.bodies.push(reduced);
             Ok(())
         }
+        FeatureKind::Amalgamate { tool, seeds, turns, flip, remove_from, add_to } => {
+            eval_amalgamate(doc, st, f, tool, seeds, *turns, *flip, remove_from, add_to)
+        }
+        FeatureKind::AmalgamTag { remove, add, new, seat } => crate::amalgam::check_tag(doc, st, remove, add, new, seat.as_ref()),
         FeatureKind::Repair { body, gap, patch_holes } => {
             let gap = val(vals, gap, Kind::Length)?;
             let index = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
@@ -48048,7 +48170,10 @@ fn drawn_tools_change_bodies(kind: &FeatureKind) -> bool {
         | FeatureKind::Coil { operation, .. }
         | FeatureKind::Thicken { operation, .. }
         | FeatureKind::BoundaryFill { operation, .. } => *operation != Operation::NewBody,
-        FeatureKind::CellGrid { .. } | FeatureKind::LivingHinge { .. } | FeatureKind::Hole { position_in_component: true, .. } => true,
+        FeatureKind::Amalgamate { .. }
+        | FeatureKind::CellGrid { .. }
+        | FeatureKind::LivingHinge { .. }
+        | FeatureKind::Hole { position_in_component: true, .. } => true,
         _ => false,
     }
 }

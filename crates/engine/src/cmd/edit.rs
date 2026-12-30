@@ -2987,6 +2987,13 @@ fn follow_moved_input_names(s: &mut Session, old: &[String], new: &[String]) -> 
     Ok(())
 }
 
+/// An edited Amalgamate's copies keep the names their faces have, at the places it still has.
+fn keep_amalgam_copy_names(old: &FeatureKind, new: &mut FeatureKind) {
+    if let (FeatureKind::Amalgamate { seeds: old, .. }, FeatureKind::Amalgamate { seeds, .. }) = (old, new) {
+        solidcraft_doc::amalgam::keep_copy_names(old, seeds);
+    }
+}
+
 fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "timeline.edit";
     let id = feature_id(s, p.get("feature"), cmd)?;
@@ -3027,12 +3034,17 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             | FeatureKind::Mirror { .. }
             | FeatureKind::Move { .. }
             | FeatureKind::Emboss { .. }
+            | FeatureKind::AmalgamTag { .. }
+            | FeatureKind::Amalgamate { .. }
     );
     let defer = s.defers_edit_refresh() && !reads_model_throughout;
     if reads_model_throughout {
         s.flush_deferred_edits();
     }
     let unbuilt_before = s.doc.marker.is_some_and(|m| s.doc.features.get(m..idx).is_some_and(|between| between.iter().any(|feat| !feat.suppressed)));
+    let mut set = set.clone();
+    let reread_amalgam = super::amalgam::edit_parameters(s, &f, &mut set, cmd)?;
+    let set = &set;
     let before = serde_json::to_value(&f).map_err(|e| EngineError::Other(e.to_string()))?;
     let set = expand_dotted(set, Some(&before), cmd, 0)?;
     refuse_numbers_beyond_the_file(&set, Some(&before), &f.name, &mut Vec::new(), cmd)?;
@@ -3081,6 +3093,10 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let set = &set;
     let mut v = before.clone();
     merge(&mut v, set, 0);
+    // A tool read again is taken whole: merged, it kept the parameters the edit took away.
+    if reread_amalgam && let (Some(fields), Some(tool)) = (v.as_object_mut(), set.get("tool")) {
+        fields.insert("tool".into(), tool.clone());
+    }
     // A saved hole that is given another direction takes it as given, as `timeline.redefine` does.
     if let FeatureKind::Hole { mirror_outward: true, direction: stored, .. } = &f.kind
         && set.get("mirror_outward").is_none()
@@ -3092,6 +3108,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     resolve_feature_names(&mut v, &s.doc, f.component, cmd)?;
     let mut nf: Feature = serde_json::from_value(v.clone()).map_err(|e| bad(cmd, invalid_feature_message(&before, set, &e)))?;
     nf.id = f.id;
+    keep_amalgam_copy_names(&f.kind, &mut nf.kind);
     // A Coil's sizing record (#31021) says how the dialog sized it. It stays only while it still
     // gives the coil this edit leaves: the record's centre-line height equal to turns times pitch.
     // An edit of either given input (or of the section or diameter an overall height reads)
@@ -3148,6 +3165,39 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     nf.added_by_open = f.added_by_open.clone().filter(|_| nf.kind == f.kind);
     keeps_source(&f.kind, &nf.kind, cmd)?;
     hole_edit_sizes(s, set, &f, &mut nf, cmd)?;
+    // A tag changes no body, so a failed check must be refused here rather than stored as
+    // an errored timeline feature. Read the bodies and seat where the tag stands.
+    if let FeatureKind::AmalgamTag { remove, add, new, seat } = &nf.kind {
+        if unbuilt_before {
+            return Err(picks_past_marker(cmd, &f.name, "tagged bodies and seat"));
+        }
+        if let Some(seat) = seat {
+            super::amalgam::seat_on_component(s, seat, nf.component, cmd)?;
+        }
+        let st = s.model.state_before(id);
+        solidcraft_doc::amalgam::check_tag(&s.doc, &st, remove, add, new, seat.as_ref()).map_err(|e| bad(cmd, e.to_string()))?;
+    }
+    if let FeatureKind::Amalgamate { tool, seeds, turns, remove_from, add_to, .. } = &nf.kind {
+        if unbuilt_before {
+            return Err(picks_past_marker(cmd, &f.name, "placement seeds"));
+        }
+        if let FeatureKind::Amalgamate { tool: old_tool, .. } = &f.kind
+            && tool != old_tool
+            && !reread_amalgam
+        {
+            return Err(bad(cmd, "an Amalgamate keeps its embedded tool; redefine it to read the source again"));
+        }
+        solidcraft_doc::amalgam::check_placement(tool, seeds.len(), *turns, remove_from, add_to).map_err(|e| bad(cmd, e.to_string()))?;
+        let before = s.model.state_before(id);
+        let mut keys = std::collections::BTreeSet::new();
+        for seed in seeds {
+            let key = seed.key().map_err(|e| bad(cmd, e.to_string()))?;
+            if !keys.insert(key) {
+                return Err(bad(cmd, "the same placement seed is listed twice"));
+            }
+            seed.placement(&s.doc, &before).map_err(|e| bad(cmd, e.to_string()))?;
+        }
+    }
     if repick_align {
         super::features_more::repick_align(s, id, nf.component, &f.kind, &mut nf.kind, align_picks, align_sent)?;
     }
@@ -5445,7 +5495,8 @@ pub(super) fn ahead_of_what_they_use(before: &solidcraft_doc::Document, after: &
         // an exact name before the id it reads as (#9748, #11258), so a frame called "1" naming
         // itself is not feature 1. An ambiguous name is left to the build check.
         let named = f.kind.referenced_feature_names().into_iter().filter_map(|n| after.resolve_feature_name_in(&n, f.component).ok().map(|g| g.id));
-        let mut used: Vec<u64> = f.kind.referenced_features().into_iter().chain(named).filter(|id| *id != f.id && newly_ahead(f.id, *id)).collect();
+        let mut used: Vec<u64> =
+            after.feature_references(&f.kind).into_iter().chain(named).filter(|id| *id != f.id && newly_ahead(f.id, *id)).collect();
         used.sort_unstable_by_key(|id| now.get(id).copied());
         used.dedup();
         let used: Vec<String> = used.iter().filter_map(|id| after.feature(*id).map(|g| g.name.clone())).collect();
@@ -7366,6 +7417,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         None => bad(cmd, format!("`{cid}` did not make a feature")),
     })?;
     let mut new = trial.doc.feature(made).cloned().ok_or_else(|| bad(cmd, format!("`{cid}` did not make a feature")))?;
+    keep_amalgam_copy_names(&old.kind, &mut new.kind);
     // A support edit keeps the local frame unless the caller explicitly replaces or clears it.
     if params.get("attachment").is_none()
         && let (

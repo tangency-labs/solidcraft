@@ -218,3 +218,29 @@ solidcraft-cli commands --id solid.extrude                      # one command's 
 | `<Sketch> is a sketch, which a mirror or pattern cannot copy` | Pick the features built from the sketch (its extrude), or mirror or pattern the curves inside the sketch with `sketch.mirror` or `sketch.pattern.*`. |
 | `an edge is a point [x,y,z], {point} or {body, index}` | An edge pick contained an expression. Use plain numbers. |
 | `boolean Cut: the operation failed ... planar faces only` | See "Primitive booleans" above. |
+
+## Reusable tool designs
+
+`solid.amalgam_tag {remove?, add?, new?, seat?, name?}` labels at least one body of
+this design, with one role per body. Remove and Add require closed solids; mesh bodies
+are refused. The optional seat is an Align frame (`{sketch, point|curve}` or a joint
+origin); otherwise the design origin is used. A tag changes no geometry. Several named
+tags can describe different tools in one design. Placement always cuts Remove before
+joining Add. Tag edits are validated like creation.
+
+`solid.amalgamate {path, configuration?, parameters?, tag?, seeds, remove_from?, add_to?, turns?, flip?, name?}`
+embeds the tool's exact Remove and Add bodies at persistent seed frames. Each role
+present requires targets; Remove always runs before Add. Saved joint origins take a
+name or id as the whole seed and remain linked to that origin. Sketch points, circle
+centres (including circular arcs), and inline joint origins between two faces work
+anywhere in the design. Direct face centres, ordinary edges, ellipse centres and bare
+points are refused.
+The tool file is read when creating or redefining the feature, never by an ordinary
+rebuild. New roles and Pattern/Mirror of the feature are refused for now.
+Sheet metal targets are refused before placement to keep their flat patterns intact;
+make the hole with Hole or Extrude. Unselected sheets are left alone.
+
+Amalgamate also takes `parameters: {name: expression | number}` on top of its configuration
+row, subject to the tool design's parameter rules. Values and embedded geometry are saved
+per feature. `timeline.edit {feature, set: {parameters: {...}}}` reads the tool file again;
+a missing or invalid file refuses the edit atomically. An ordinary rebuild stays frozen.

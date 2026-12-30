@@ -154,6 +154,8 @@ const FACE_PICKS_ONLY: [&str; 2] = ["solid.pattern.rectangular", "solid.pattern.
 /// The keys whose values name bodies, wherever they are in a command's params: a body name given
 /// with spaces around it is looked up without them. Every `Body` key of `table` is here.
 pub(crate) const BODY_NAME_KEYS: &[&str] = &[
+    "add",
+    "add_to",
     "against",
     "as_mesh",
     "bodies",
@@ -163,9 +165,12 @@ pub(crate) const BODY_NAME_KEYS: &[&str] = &[
     "face_body",
     "ignore",
     "keep_body",
+    "new",
     "part",
     "participants",
     "path_body",
+    "remove",
+    "remove_from",
     "slot_plate",
     "slot_plates",
     "source_body",
@@ -253,6 +258,9 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // frame itself: a pick mapped into the frame of the body under it would put the two ends
         // in different frames when they lie on separately placed components.
         "solid.align" => &[("bodies", Body)],
+        // A tag's seat is picked where it is shown, as Align's frames are.
+        "solid.amalgam_tag" => &[("remove", Body), ("add", Body), ("new", Body)],
+        "solid.amalgamate" => &[("remove_from", Body), ("add_to", Body)],
         // Midsurface finds its own pairs of faces in the solid's frame: picked pairs go there,
         // and the command is not taken whole into the active component's frame on top.
         "surface.midsurface" => &[("pairs", Picks), ("exclude", Picks), ("body", Body)],

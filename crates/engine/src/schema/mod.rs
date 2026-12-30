@@ -58,6 +58,7 @@ pub(crate) mod tests;
 
 // The contracts, by command file.
 pub mod align;
+pub mod amalgam;
 pub mod annotation;
 pub mod annotation_audit;
 pub mod annotation_review;

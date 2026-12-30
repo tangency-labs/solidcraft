@@ -234,7 +234,10 @@ pub(in crate::cmd) fn delete_strokes(s: &mut Session, id: u64, ids: &[String]) -
         && sk.freeform_offsets.is_empty();
     if empty
         && !s.doc.feature(id).is_some_and(|sketch| {
-            s.doc.features.iter().any(|f| f.id != id && (f.kind.input_sketches().contains(&id) || f.kind.names_feature(id, &sketch.name)))
+            s.doc
+                .features
+                .iter()
+                .any(|f| f.id != id && (s.doc.feature_input_sketches(&f.kind).contains(&id) || f.kind.names_feature(id, &sketch.name)))
         })
     {
         if s.active_sketch == Some(id) {

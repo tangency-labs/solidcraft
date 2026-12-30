@@ -738,9 +738,9 @@ fn lit_by_selection(app: &SolveApp) -> BTreeSet<u64> {
         let Sel::Feature { id } = selection else { continue };
         let Some(feature) = doc.feature(*id) else { continue };
         if matches!(feature.kind, FeatureKind::Sketch { .. }) {
-            lit.extend(doc.features.iter().filter(|f| f.kind.input_sketches().contains(id)).map(|f| f.id));
+            lit.extend(doc.features.iter().filter(|f| doc.feature_input_sketches(&f.kind).contains(id)).map(|f| f.id));
         } else {
-            lit.extend(feature.kind.input_sketches());
+            lit.extend(doc.feature_input_sketches(&feature.kind));
         }
     }
     lit

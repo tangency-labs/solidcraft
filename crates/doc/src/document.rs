@@ -5299,6 +5299,36 @@ pub enum FeatureKind {
         file: String,
         meshes: Vec<MeshData>,
     },
+    /// Amalgam Tag: makes this design a tool that other designs place with Amalgamate.
+    /// Where it is placed, its `remove` bodies are cut from the bodies named for them, then its
+    /// `add` bodies are joined into the bodies named for those, and its `new` bodies come in as
+    /// a part of their own. It changes no geometry; its name is the feature's name
+    /// ([`crate::amalgam`]).
+    AmalgamTag {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        remove: Vec<BodyName>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        add: Vec<BodyName>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        new: Vec<BodyName>,
+        /// The tool's origin: the frame placed at each place the tool goes, its z on the place's
+        /// z. None: the design's origin.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seat: Option<AlignFrame>,
+    },
+    /// Place an embedded tool at persistent seeds, cutting Remove before joining Add.
+    Amalgamate {
+        tool: Box<crate::amalgam::AmalgamTool>,
+        seeds: Vec<crate::amalgam::AmalgamSeed>,
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        turns: u32,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        flip: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        remove_from: Vec<BodyName>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        add_to: Vec<BodyName>,
+    },
     /// Repair Part (#8371): faces SMLib refuses rebuilt on their own surfaces, free edges that
     /// pair up within `gap` sewn, and, when `patch_holes`, the loops of free edges left patched
     /// and sewn in (`kernel::repair`).
@@ -7197,6 +7227,8 @@ impl FeatureKind {
             FeatureKind::MeshConvert { .. } => "MeshConvertFeature",
             FeatureKind::MeshReduce { .. } => "MeshReduceFeature",
             FeatureKind::Repair { .. } => "RepairFeature",
+            FeatureKind::AmalgamTag { .. } => "AmalgamTagFeature",
+            FeatureKind::Amalgamate { .. } => "AmalgamateFeature",
             FeatureKind::CapturePosition { .. } => "CapturePositionFeature",
         }
     }
@@ -7319,6 +7351,8 @@ impl FeatureKind {
             FeatureKind::MeshReduce { .. } => "mesh_reduce",
             FeatureKind::MeshImport { .. } => "mesh_import",
             FeatureKind::Repair { .. } => "repair",
+            FeatureKind::AmalgamTag { .. } => "amalgam_tag",
+            FeatureKind::Amalgamate { .. } => "amalgamate",
             FeatureKind::CapturePosition { .. } => "capture_position",
         }
     }
@@ -7440,6 +7474,8 @@ impl FeatureKind {
             "MeshConvertFeature" => "mesh_convert",
             "MeshReduceFeature" => "mesh_reduce",
             "RepairFeature" => "repair",
+            "AmalgamTagFeature" => "amalgam_tag",
+            "AmalgamateFeature" => "amalgamate",
             "CapturePositionFeature" => "capture_position",
             _ => return None,
         })
@@ -7577,6 +7613,8 @@ impl FeatureKind {
             FeatureKind::MeshConvert { .. } => DefaultFeatureKind::ConvertMesh,
             FeatureKind::MeshReduce { .. } => DefaultFeatureKind::ReduceMesh,
             FeatureKind::Repair { .. } => DefaultFeatureKind::Repair,
+            FeatureKind::AmalgamTag { .. } => DefaultFeatureKind::AmalgamTag,
+            FeatureKind::Amalgamate { .. } => DefaultFeatureKind::Amalgamate,
             FeatureKind::CapturePosition { .. } => DefaultFeatureKind::CapturePosition,
         }
     }
@@ -7683,6 +7721,7 @@ impl FeatureKind {
                 | FeatureKind::ConstructionAxis { .. }
                 | FeatureKind::ConstructionPoint { .. }
                 | FeatureKind::CapturePosition { .. }
+                | FeatureKind::AmalgamTag { .. }
                 | FeatureKind::Remove { .. }
                 | FeatureKind::FrameMemberTurn { .. }
         )
@@ -7849,6 +7888,8 @@ define_default_feature_kinds!(
     Form => ("Form", "feature_name.Form", None),
     ConvertMesh => ("ConvertMesh", "feature_name.ConvertMesh", Some("cmd.mesh_convert")),
     ReduceMesh => ("ReduceMesh", "feature_name.ReduceMesh", Some("cmd.mesh_reduce")),
+    Amalgamate => ("Amalgamate", "feature_name.Amalgamate", Some("cmd.solid_amalgamate")),
+    AmalgamTag => ("Amalgam Tag", "feature_name.AmalgamTag", Some("ui.feature_kind.amalgam_tag")),
     Repair => ("Repair", "feature_name.Repair", Some("ui.feature_kind.repair")),
     CapturePosition => ("CapturePosition", "feature_name.CapturePosition", Some("cmd.component_capture_position")),
 );
@@ -9849,6 +9890,7 @@ impl Document {
             .chain(self.welds.iter().map(|w| w.id))
             .chain(self.bend_notes.iter().filter_map(|n| n.id.number()))
             .chain(a.joints.iter().map(|j| j.id))
+            .chain(a.origins.iter().map(|o| o.id))
             .chain(a.contact_sets.iter().map(|c| c.id))
             .chain(a.studies.iter().map(|s| s.id))
             .chain(a.exploded.iter().map(|v| v.id))
@@ -9885,6 +9927,7 @@ impl Document {
             .chain(self.welds.iter().map(|w| w.id))
             .chain(self.bend_notes.iter().filter_map(|n| n.id.number()))
             .chain(a.joints.iter().map(|j| j.id))
+            .chain(a.origins.iter().map(|o| o.id))
             .chain(a.contact_sets.iter().map(|c| c.id))
             .chain(a.studies.iter().map(|s| s.id))
             .chain(a.exploded.iter().map(|v| v.id))
@@ -11963,7 +12006,7 @@ impl Document {
         let dependants: Vec<u64> = self
             .features
             .iter()
-            .filter(|f| !gone.contains(&f.id) && f.kind.deleted_with_sketches().iter().any(|sketch| gone.contains(sketch)))
+            .filter(|f| !gone.contains(&f.id) && self.feature_deleted_with_sketches(&f.kind).iter().any(|sketch| gone.contains(sketch)))
             .map(|f| f.id)
             .collect();
         gone.extend(dependants);
@@ -11978,7 +12021,8 @@ impl Document {
                 _ => None,
             })
             .filter(|sketch| {
-                !gone.contains(sketch) && !self.features.iter().any(|f| !gone.contains(&f.id) && f.kind.input_sketches().contains(sketch))
+                !gone.contains(sketch)
+                    && !self.features.iter().any(|f| !gone.contains(&f.id) && self.feature_input_sketches(&f.kind).contains(sketch))
             })
             .collect();
         for sketch in profiles {

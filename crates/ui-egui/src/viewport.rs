@@ -307,6 +307,9 @@ pub struct ViewportState {
     pub(crate) leader_end_evals: std::sync::atomic::AtomicUsize,
     /// Membership of the active assembly placement, shared by model and feedback rendering.
     active_bodies: std::sync::Mutex<Option<ActiveBodies>>,
+    /// The bodies an Amalgam Tag labels Remove, until the design or the model changes
+    /// ([`tool_ghosted`]).
+    tool_bodies: std::sync::Mutex<Option<ToolBodies>>,
     /// World names of bodies a working sketch sits on, so each body asks once per change of the
     /// design or of what is shown ([`work_sketch_host`]).
     sketch_hosts: std::sync::Mutex<Option<SketchHosts>>,
@@ -1612,8 +1615,8 @@ fn scene_key_base(app: &SolveApp) -> u64 {
 fn scene_key_parts(app: &SolveApp) -> (u64, u64) {
     let preview_doc = crate::dialogs_motion::preview_doc(app);
     // Not the session revision: selection and view-only commands bump it without changing the
-    // model. The document identity catches edits, including appearance-only ones (whose world
-    // state may be the same Arc).
+    // model. The document identity catches appearance and Amalgam Tag edits too: they can
+    // change the picture while leaving the world's geometry unchanged.
     let doc = std::sync::Arc::as_ptr(preview_doc.as_ref().unwrap_or(&app.session.doc)) as usize;
     let world = crate::open_meshing::shown_world(app);
     let (view, thin) = view_keys(app, &world, None);
@@ -2213,6 +2216,58 @@ pub(crate) fn bead_passes_click(app: &SolveApp, body: &solidcraft_engine::doc::M
 /// still picked as before.
 pub(crate) fn assemble_ghosted(app: &SolveApp, body: &solidcraft_engine::doc::ModelBody) -> bool {
     crate::occurrence_drag::ghosted(app).is_some_and(|names| names.binary_search(&body.name).is_ok())
+}
+
+/// The bodies the active Amalgam Tags label Remove, by their names in the design. Holds the
+/// design and the model it was read from, so neither's address can be taken by another.
+struct ToolBodies {
+    doc: Arc<solidcraft_engine::doc::Document>,
+    state: Arc<solidcraft_engine::doc::ModelState>,
+    names: std::collections::HashSet<String>,
+}
+
+/// A body an Amalgam Tag labels Remove: drawn see-through in the theme's `amalgam_remove`, whatever
+/// its appearance, so it reads as a tool and the Add and New bodies inside it show (#18799). Only
+/// drawn so: it is picked as before, and a body no tag removes has its own look again.
+pub(crate) fn tool_ghosted(app: &SolveApp, body: &solidcraft_engine::doc::ModelBody) -> bool {
+    // A Motion Study's frame has a design of its own.
+    if let Some(removed) = crate::dialogs_motion::preview_removed(app) {
+        return removed.contains(body.definition_name());
+    }
+    let s = &app.session;
+    let state = s.model.state();
+    let Ok(mut cache) = app.viewport.tool_bodies.lock() else { return false };
+    if let Some(c) = cache.as_ref()
+        && Arc::ptr_eq(&c.doc, &s.doc)
+        && Arc::ptr_eq(&c.state, &state)
+    {
+        return c.names.contains(body.definition_name());
+    }
+    let names = solidcraft_engine::doc::amalgam::removed_bodies(&s.doc, |id| s.model.result(id).is_some_and(|r| !r.skipped));
+    let ghosted = names.contains(body.definition_name());
+    *cache = Some(ToolBodies { doc: s.doc.clone(), state, names });
+    ghosted
+}
+
+/// How a tool body is drawn ([`tool_ghosted`]): the theme's colour, and how opaque. A theme that
+/// gives a solid colour, as the two-colour ones must, has it drawn at [`TOOL_GHOST_OPACITY`].
+fn tool_ghost_look(token: Color32) -> (Color32, f64) {
+    let [r, g, b, a] = token.to_srgba_unmultiplied();
+    (Color32::from_rgb(r, g, b), if a == 255 { TOOL_GHOST_OPACITY } else { f64::from(a) / 255.0 })
+}
+
+/// How see-through a tool body is in a theme's solid colour.
+const TOOL_GHOST_OPACITY: f64 = 0.2;
+
+/// A look's key for a body drawn as a tool's ghost or not: copies of one part share palette slots
+/// only when all of them are.
+fn tool_ghost_key(key: u64, ghosted: bool) -> u64 {
+    if !ghosted {
+        return key;
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (key, "amalgam_remove").hash(&mut h);
+    h.finish()
 }
 
 /// How the view can show what an Isolate hid, with each choice's id and label (#8120).
@@ -3419,7 +3474,7 @@ fn face_classes(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, active_bo
     if body_faded(app, b, active_bodies) || app.session.body_disabled(&b.name) {
         return vec![crate::gpu::TriClass::Faded; b.body.face_count()];
     }
-    if frame_ghosted(app, b) || assemble_ghosted(app, b) {
+    if frame_ghosted(app, b) || assemble_ghosted(app, b) || tool_ghosted(app, b) {
         return vec![crate::gpu::TriClass::Glass; b.body.face_count()];
     }
     let preview_doc = crate::dialogs_motion::preview_doc(app);
@@ -5095,7 +5150,7 @@ fn section_outlines(sc: &mut GpuScene, app: &SolveApp, st: &solidcraft_engine::d
             }
         }
         made.insert(key, (mesh, index));
-        let solid = b.is_closed() && !body_faded(app, b, &active_bodies) && s.doc.model_body_opacity(b) * display >= 0.999;
+        let solid = b.is_closed() && !body_faded(app, b, &active_bodies) && !tool_ghosted(app, b) && s.doc.model_body_opacity(b) * display >= 0.999;
         if by_part && solid && !segments.is_empty() {
             cuts.push((b.name.as_str(), segments));
         }
@@ -5430,7 +5485,10 @@ fn body_scene(
                     // A copy drawn finer than the others (zoomed in on) is drawn from its own plan, in
                     // its face slots: shared, they would name no motion, and a joint drag would leave it.
                     .filter(|_| repeated_copy(app, b) && refined(app, b).is_none())
-                    .map(|definition| (definition, at_display_key(look_key(scene_doc, b, &appearance.faces, colored), display)));
+                    .map(|definition| {
+                        let look = at_display_key(look_key(scene_doc, b, &appearance.faces, colored), display);
+                        (definition, tool_ghost_key(look, tool_ghosted(app, b)))
+                    });
                 let slots = match copy {
                     Some((definition, look)) => {
                         let key =
@@ -5517,6 +5575,7 @@ fn body_scene(
             && thread_markings.marks(&b.name)
             && (style.is_some() || !thin_bodies.contains(&b.name))
             && resolved.opacity * display >= 0.999
+            && !tool_ghosted(app, b)
             && resolved.face_looks.values().all(|l| l.opacity >= 0.999)
         {
             let mesh = shown_mesh(app, b, &active_bodies);
@@ -5526,11 +5585,18 @@ fn body_scene(
         }
         // Ghost Frame Members: see-through in the plain body colour, whatever its appearance.
         let ghosted = !faded && (frame_ghosted(app, b) || assemble_ghosted(app, b));
-        let base = if ghosted { tk.body } else { resolved.component.or(resolved.body).unwrap_or(tk.body) };
+        // A tool body an Amalgam Tag removes: see-through in a colour of its own.
+        let tool = (!faded && !ghosted && tool_ghosted(app, b)).then(|| tool_ghost_look(tk.amalgam_remove));
+        let base = match tool {
+            Some((color, _)) => color,
+            None if ghosted => tk.body,
+            None => resolved.component.or(resolved.body).unwrap_or(tk.body),
+        };
+        let own_look = !ghosted && tool.is_none();
         let col = if faded { at_display(faded_colour(c4(base)), display) } else { c4(base) };
         set_palette_color(&mut arena, &mut sc.palette, slots.body, col);
         // Appearances: the body's opacity, and faces with looks of their own.
-        let opacity = if ghosted { FRAME_GHOST_OPACITY } else { resolved.opacity };
+        let opacity = if ghosted { FRAME_GHOST_OPACITY } else { tool.map_or(resolved.opacity, |(_, opacity)| opacity) };
         // PBR finishes (metallic, roughness) for opaque bodies and faces in their own colours
         // (shown when Preferences › Graphics says so, `sky_uniform`).
         let finishes = !faded;
@@ -5538,7 +5604,7 @@ fn body_scene(
         arena.set_material(slots.body, finish(base, body_pbr));
         arena.set_material(slots.instance, finish(base, body_pbr));
         let no_looks = std::collections::HashMap::new();
-        let face_looks = if ghosted { &no_looks } else { &resolved.face_looks };
+        let face_looks = if own_look { &resolved.face_looks } else { &no_looks };
         let faces = b.body.face_count();
         // A face falls back to the body's own slot only when its face slots run short (the arena
         // full): only then do the copies' faces differ, each copy having a colour slot of its own.
@@ -5551,7 +5617,7 @@ fn body_scene(
             .get(&b.name)
             .copied()
             .or_else(|| crate::dialogs_weld::preview_look(app, &b.name).filter(|_| app.preferences.process_textures))
-            .filter(|_| body_shaded && !faded && !wire && !ghosted)
+            .filter(|_| body_shaded && !faded && !wire && own_look)
             .filter(|_| slots.faces != u32::MAX && slots.face_capacity as usize >= faces && thickness_of(app, b).is_none())
             .map(|look| {
                 let mesh = drawn_mesh(app, b);
@@ -12436,6 +12502,7 @@ fn highlight_opaque(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, activ
         || cached_appearance(app, preview, b).face_looks.values().all(|l| l.opacity >= 0.999);
     !body_faded(app, b, active_bodies)
         && !app.session.body_disabled(&b.name)
+        && !tool_ghosted(app, b)
         && doc.model_body_opacity(b) * app.display_opacity(&b.name) >= 0.999
         && faces_opaque
 }

@@ -56,6 +56,7 @@ macro_rules! planned {
 }
 
 pub mod also_export;
+mod amalgam;
 pub(crate) mod annotation;
 mod annotation_audit;
 pub(crate) mod annotation_check;
@@ -1166,6 +1167,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(notes::COMMANDS.iter());
     v.extend(bend_notes::COMMANDS.iter());
     v.extend(design_notes::COMMANDS.iter());
+    v.extend(amalgam::COMMANDS.iter());
     v.extend(annotation::COMMANDS.iter());
     v.extend(annotation_audit::COMMANDS.iter());
     v.extend(annotation_check::COMMANDS.iter());

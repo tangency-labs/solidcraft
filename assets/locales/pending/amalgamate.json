@@ -1,0 +1,34 @@
+{
+  "en": {
+    "cmd.solid_amalgamate": "Amalgamate",
+    "feature_name.Amalgamate": "Amalgamate"
+  },
+  "ar": {
+    "cmd.solid_amalgamate": "ملغمة",
+    "feature_name.Amalgamate": "ملغمة"
+  },
+  "de": {
+    "cmd.solid_amalgamate": "Amalgamieren",
+    "feature_name.Amalgamate": "Amalgamieren"
+  },
+  "he": {
+    "cmd.solid_amalgamate": "אמלגום",
+    "feature_name.Amalgamate": "אמלגום"
+  },
+  "ja": {
+    "cmd.solid_amalgamate": "アマルガム化",
+    "feature_name.Amalgamate": "アマルガム化"
+  },
+  "ko": {
+    "cmd.solid_amalgamate": "아말감화",
+    "feature_name.Amalgamate": "아말감화"
+  },
+  "vi": {
+    "cmd.solid_amalgamate": "Đặt Amalgam",
+    "feature_name.Amalgamate": "Đặt Amalgam"
+  },
+  "zh": {
+    "cmd.solid_amalgamate": "融合放置",
+    "feature_name.Amalgamate": "融合放置"
+  }
+}
