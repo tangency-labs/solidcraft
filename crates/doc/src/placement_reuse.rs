@@ -1400,6 +1400,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         renamed_faces: _,
         pieces_never_asked: _,
         tangents_estimated: _,
+        threads_as_symbols,
         joins_saved_as_one: _,
         // Which parts the built beads touch: read from the beads, never an input.
         weld_touches: _,
@@ -1522,6 +1523,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         && *name == b.name
         && *units == b.units
         && *certify_geometry == b.certify_geometry
+        && *threads_as_symbols == b.threads_as_symbols
         && *runs_on == b.runs_on
         && *metadata == b.metadata
         && *params == b.params
@@ -1629,6 +1631,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         inactive_pattern_pieces: _, // Only used to settle names after rebuilding.
         made_component,
         link_faces,
+        link_face_numbers,
         link_threads,
         require_sheet_faces,
         profile_frame,
@@ -1680,6 +1683,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *copy_places == b.copy_places
         && *made_component == b.made_component
         && *link_faces == b.link_faces
+        && *link_face_numbers == b.link_face_numbers
         && *link_threads == b.link_threads
         && *require_sheet_faces == b.require_sheet_faces
         && match (kind, &b.kind) {

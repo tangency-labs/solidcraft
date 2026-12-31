@@ -208,6 +208,7 @@ const READ_ON_A_COPY: &[&str] = &[
     // Compiles the package's component to check it: tens of seconds for a large importer.
     "plugin.check",
     "inspect.measure",
+    "tolerance.study.simulate",
     "document.inspect",
     // The kernel's check of every body, then every edge against the faces it lies near.
     "inspect.check_body",
@@ -242,6 +243,8 @@ const READ_ON_A_COPY: &[&str] = &[
     // Physical properties of a component or placement: every body of every placement (#8706).
     "component.properties",
     "occurrence.properties",
+    // Reads the design's parameters; a study may hold 64 measures over 256 variables.
+    "tolerance.study.evaluate",
     // The mass, centre and inertia of every placement, and the centre of mass of every body:
     // up to a minute on an assembly of about a thousand bodies.
     "assembly.mass_properties",
