@@ -4236,8 +4236,9 @@ impl Dialog {
                 inp.items = inp.items.split_off(inp.items.len() - 1);
             }
         }
+        crate::dialogs_assembly::component_picked(self, &sel);
         let picked_at = self.active;
-        if !inp.multi && !inp.items.is_empty() && self.active + 1 < count {
+        if self.active_input().is_some_and(|inp| !inp.multi && !inp.items.is_empty()) && self.active + 1 < count {
             if self.attachment_pick(picked_at) {
                 // A local origin leads to the direction, even on a support with optional picks.
                 self.active += 1;

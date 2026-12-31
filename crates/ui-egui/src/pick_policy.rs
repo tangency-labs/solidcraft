@@ -39,6 +39,7 @@ pub(crate) const EVERYTHING: Accept = selection::PROFILES
     | selection::CUT_FACES
     | selection::CUT_EDGES
     | selection::CUT_VERTICES
+    | selection::JOINT_ORIGINS
     | HANDLES;
 
 /// The kind of `hit`: one bit of [`EVERYTHING`]. A sketch point is [`selection::SKETCH_POINTS`]
@@ -58,6 +59,7 @@ pub(crate) fn kind_of(hit: &Hit) -> Accept {
         Hit::Axis { .. } => selection::AXES,
         Hit::ConstructionPoint { .. } => selection::CONSTRUCTION_POINTS,
         Hit::PointCloudPoint { .. } => selection::CLOUD_POINTS,
+        Hit::JointOrigin { .. } => selection::JOINT_ORIGINS,
         Hit::MemberEnd { .. } | Hit::Centreline { .. } | Hit::PatternOpening { .. } | Hit::TsplineMarker { .. } => HANDLES,
     }
 }

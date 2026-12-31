@@ -144,7 +144,7 @@ pub const CUT_FACES: Accept = 1_048_576;
 /// leaves them out with the model's edges and vertices. An input takes them with [`CUT_FACES`].
 pub const CUT_EDGES: Accept = 4_194_304;
 pub const CUT_VERTICES: Accept = 8_388_608;
-/// Named joint origins, picked by name from the Browser.
+/// Named joint origins, picked by name: their triad in the view, or their row in the Browser.
 pub const JOINT_ORIGINS: Accept = 16_777_216;
 /// What a 3D axis input takes (Revolve, Circular Pattern, Plane at Angle, Move's Rotate): an
 /// origin or construction axis, a straight sketch line, and an edge or face of the model that
@@ -163,8 +163,8 @@ pub const PLANE_PICKS: Accept = PLANES | PLANAR_FACES;
 /// middle of an edge, a circle's centre) and the origin. A round edge stands for its centre
 /// (`Dialog::circle_centre_pick`), so edges are not among the kinds.
 pub const POINT_PICKS: Accept = VERTICES | POINTS | CONSTRUCTION_POINTS | SNAP_POINTS | ORIGIN;
-/// What a field for a position and a direction takes (Align's From and To while it matches
-/// frames): a component and a named joint origin, which are a whole frame each, the origin's and
+/// What a field for a position and a direction takes (a joint's two sides, Align's From and To
+/// while it matches frames): a component and a named joint origin, which are a whole frame each, the origin's and
 /// construction planes, axes and points, and a face, an edge or a point of the model
 /// (`pick_frame::reference`).
 pub const FRAME_PICKS: Accept = POINT_PICKS | FACES | EDGES | PLANES | AXES | OCCURRENCES | JOINT_ORIGINS;
@@ -316,7 +316,7 @@ impl SelInput {
     /// A field for a position and a direction: it takes [`FRAME_PICKS`], and
     /// `pick_frame::reference` says which frame a pick means.
     pub fn frame(label: &'static str) -> SelInput {
-        SelInput { purpose: Purpose::Frame, ..SelInput::new(label, FRAME_PICKS, false) }
+        SelInput { purpose: Purpose::Frame, ..SelInput::new(label, FRAME_PICKS, false).tip("pick.frame_tip") }
     }
 
     /// Is this a field for a position and a direction ([`SelInput::frame`])?
@@ -425,17 +425,17 @@ impl SelInput {
         true
     }
 
-    /// Joint-origin inputs have no snap for a sketch curve: `fits`/`accepts` let
-    /// `Sel::SketchCurve` through via its `AXES` bit, but `snap_of` can't resolve it. Reject it
-    /// here so every path into such an input shares one definition. An input that takes more than
-    /// the joint-origin kinds (Measure's items take sketch curves too) is none, and handles them
-    /// itself.
+    /// Joint-origin inputs, and a joint's own sides (`FRAME_PICKS`), have no snap for a sketch
+    /// curve: `fits`/`accepts` let `Sel::SketchCurve` through via its `AXES` bit, but `snap_of`
+    /// can't resolve it. Reject it here so every path into such an input shares one definition. An
+    /// input that takes more or fewer kinds (Measure's items take sketch curves too, as Align's
+    /// frames do) is none, and handles them itself.
     ///
     /// A field for one point of the model ([`SelInput::point`]) has no reference to a sketch point
     /// on another copy of its part, which `fits` lets through with the snap points: OK would fail
     /// on it.
     pub fn rejects(&self, sel: &Sel) -> bool {
-        (self.is_joint_origin() && matches!(sel, Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. }))
+        ((self.is_joint_origin() || self.accept == FRAME_PICKS) && matches!(sel, Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. }))
             || (self.purpose == Purpose::Point && matches!(sel, Sel::PlacedSketchPoint { .. }))
             // A curve or point of the open sketch itself, as a pre-selection or a marquee has it.
             || (self.other_sketches
@@ -460,6 +460,7 @@ impl SelInput {
             Hit::Face { body, .. } if a & BODIES != 0 => Some(Sel::Body { name: body.clone() }),
             Hit::Plane { name, feature, .. } if a & PLANES != 0 => Some(Sel::Plane { name: name.clone(), feature: *feature }),
             Hit::Axis { name, feature } if a & AXES != 0 => Some(Sel::Axis { name: name.clone(), feature: *feature }),
+            Hit::JointOrigin { name, .. } if a & JOINT_ORIGINS != 0 => Some(Sel::JointOrigin { name: name.clone() }),
             Hit::ConstructionPoint { name, feature } if a & CONSTRUCTION_POINTS != 0 => {
                 Some(Sel::ConstructionPoint { name: name.clone(), feature: *feature })
             }
