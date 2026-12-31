@@ -171,14 +171,16 @@ const ANSWERED_ON_A_COPY: &[&str] = &[
 /// Whether `id` is an export to a file its caller's folders (`scope`) don't let it write: it is
 /// refused, so it lands no part drag's release ([`crate::joint_drag::land`]).
 pub(crate) fn refused_export(id: &str, params: &Value, scope: Option<&solidcraft_engine::io::vfs::PathScope>) -> bool {
-    spec_id(id).is_some_and(|id| ANSWERED_ON_A_COPY.contains(&id))
-        && scope.zip(params.get("path").and_then(Value::as_str)).is_some_and(|(scope, path)| scope.check_new(path).is_err())
+    // A variant's export names its files in a list of its own.
+    let listed = params.get("export").and_then(|export| export.get("paths")).and_then(Value::as_array);
+    let mut paths = params.get("path").into_iter().chain(listed.into_iter().flatten()).filter_map(Value::as_str);
+    spec_id(id).is_some_and(|id| writes_on_a_copy(id, params)) && scope.is_some_and(|scope| paths.any(|path| scope.check_new(path).is_err()))
 }
 
 /// Whether `id`, answered on a copy, takes the design with the part where a release still computing
 /// puts it: an export that is not refused. `assembly.propagate` reads the designs on disk.
 fn takes_release(id: &str, params: &Value, scope: Option<&solidcraft_engine::io::vfs::PathScope>) -> bool {
-    ANSWERED_ON_A_COPY.contains(&id) && id != "assembly.propagate" && !refused_export(id, params, scope)
+    writes_on_a_copy(id, params) && id != "assembly.propagate" && !refused_export(id, params, scope)
 }
 
 /// Whether `req` runs [`refused_export`].
@@ -452,6 +454,10 @@ fn executed(params: &Value) -> Option<(&str, Value)> {
     Some((command, params.get("params").cloned().filter(|v| !v.is_null()).unwrap_or(json!({}))))
 }
 
+fn writes_on_a_copy(id: &str, params: &Value) -> bool {
+    ANSWERED_ON_A_COPY.contains(&id) || (id == "inspect.parameter_variants" && params.get("export").is_some_and(|v| !v.is_null()))
+}
+
 /// A request that only reads design data or an inert package and can take long ([`READ_ON_A_COPY`]): an
 /// `engine.execute` of such a command, or the `document.inspect` method. The command and its
 /// parameters.
@@ -460,7 +466,7 @@ fn reading(req: &ControlRequest) -> Option<(&'static str, Value)> {
         "document.inspect" => Some(("document.inspect", req.params.clone())),
         "engine.execute" | "command" => {
             let (command, params) = executed(&req.params)?;
-            spec_id(command).filter(|id| READ_ON_A_COPY.contains(id)).map(|id| (id, params))
+            spec_id(command).filter(|id| READ_ON_A_COPY.contains(id) && !writes_on_a_copy(id, &params)).map(|id| (id, params))
         }
         _ => None,
     }
@@ -493,13 +499,13 @@ pub(crate) fn copy_read_for(session: &solidcraft_engine::Session, req: &ControlR
     Some((id, params))
 }
 
-/// An export answered on a copy ([`ANSWERED_ON_A_COPY`]): the command and its parameters.
+/// An export answered on a copy ([`writes_on_a_copy`]): the command and its parameters.
 fn exporting(req: &ControlRequest) -> Option<(&'static str, Value)> {
     if !matches!(req.method.as_str(), "engine.execute" | "command") {
         return None;
     }
     let (command, params) = executed(&req.params)?;
-    spec_id(command).filter(|id| ANSWERED_ON_A_COPY.contains(id)).map(|id| (id, params))
+    spec_id(command).filter(|id| writes_on_a_copy(id, &params)).map(|id| (id, params))
 }
 
 /// Whether `req` runs on a copy of `session` when an answering place is free: a reading, or an
@@ -1606,10 +1612,12 @@ fn reads_ahead(method: &str, p: &Value) -> Vec<(String, Value)> {
 }
 
 /// Whether a batch step leaves the session as the steps after it find it: a reading (one that
-/// only reads, or one of [`READ_ON_A_COPY`]) or a checkpoint taken.
+/// only reads, or one of [`READ_ON_A_COPY`]) or a checkpoint taken. Not one that writes a file
+/// ([`writes_on_a_copy`]): computed ahead, it could write its file twice.
 fn steady(command: &str, params: &Value) -> bool {
     spec_id(command).is_some_and(|id| {
         !changes_copy_read(id, params)
+            && !writes_on_a_copy(id, params)
             && (id == "edit.checkpoint"
                 || READ_ON_A_COPY.contains(&id)
                 || solidcraft_engine::control_pending::command_effect(id, params) == solidcraft_control::Effect::ReadsOnly)
@@ -2251,11 +2259,11 @@ impl SolveApp {
     /// there: at once when it is done within the app's wait, otherwise once it is in. `None`: it
     /// is taken care of; `Some`: it runs here (no threads).
     fn answer_on_a_copy_into(&mut self, req: ControlRequest, id: &'static str, params: Value, target: JobTarget) -> Option<ControlRequest> {
+        let writes_file = writes_on_a_copy(id, &params);
         let Ok(scope) = crate::control::request_scope_for_control(&self.session, &req) else { return Some(req) };
         // The request's own level (#9184) checks it on the copy, and the reply says so, as
         // `control::handle` does; a word that is no level is refused there.
         let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else { return Some(req) };
-        let writes_file = ANSWERED_ON_A_COPY.contains(&id);
         // A file has the part where a release still computing puts it.
         if takes_release(id, &params, scope.as_ref()) {
             crate::joint_drag::land(self);
@@ -3411,7 +3419,7 @@ fn answered_on(
     if job.req.refuse_cancelled_chat() {
         return;
     }
-    let export = executed(&job.req.params).and_then(|(command, _)| spec_id(command)).is_some_and(|id| ANSWERED_ON_A_COPY.contains(&id));
+    let export = executed(&job.req.params).is_some_and(|(command, params)| spec_id(command).is_some_and(|id| writes_on_a_copy(id, &params)));
     let writes_file = export || matches!(job.work, Work::Answer { writes_file: true, .. });
     if !job.req.ticket.back() {
         let _ = job.req.reply.send(stopped_reply(&job.label, writes_file));
@@ -3485,9 +3493,9 @@ fn answer_on_a_copy_for(
     apply_off_thread: Option<std::time::Duration>,
     #[cfg(test)] apply_gate: &Option<Arc<std::sync::Mutex<Receiver<()>>>>,
 ) -> Option<ControlRequest> {
+    let writes_file = writes_on_a_copy(id, &params);
     let Ok(scope) = crate::control::request_scope_for_control(&slot.session, &req) else { return Some(req) };
     let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else { return Some(req) };
-    let writes_file = ANSWERED_ON_A_COPY.contains(&id);
     // A file has the part where a release still computing puts it.
     if takes_release(id, &params, scope.as_ref())
         && let Err(e) = crate::joint_drag::land_behind(slot)
@@ -5868,6 +5876,9 @@ mod tests {
         let coloured = json!({"command": "inspect.compare", "params": {"a": "Before", "b": "After", "color": true}});
         let coloured_batch = json!({"commands": [classify.clone(), coloured.clone()]});
         assert!(!steady("inspect.compare", &json!({"a": "Before", "b": "After", "color": true})));
+        // Parameter variants are read ahead too, but not when one is exported: that writes files.
+        assert!(steady("inspect.parameter_variants", &json!({"variants": []})));
+        assert!(!steady("inspect.parameter_variants", &json!({"variants": [], "export": {"variant": "Wide", "paths": ["wide.stl"]}})));
         assert_eq!(reads_ahead("engine.batch", &coloured_batch).len(), 1);
         assert_eq!(
             solidcraft_engine::control_pending::command_effect("inspect.compare", &json!({"a": "Before", "b": "After", "color": true})),
