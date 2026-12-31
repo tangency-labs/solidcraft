@@ -2958,12 +2958,38 @@ fn unclosable_hint(kind: JointKind, want: &Mat, got: &Mat) -> Option<String> {
     (!hints.is_empty()).then(|| hints.join("; "))
 }
 
-/// Passes over the motion links at most: a chain of up to this many links carries its value
-/// through, whatever order its links are stored in.
+/// Passes over the motion links at most. Links taken in order ([`links_in_order`]) settle in one, however
+/// long their chain: only the links of a hand-edited design can take more, and those of a cycle stop here.
 const MAX_LINK_PASSES: usize = 64;
 
-/// Motion links, pass after pass until nothing changes (a chain stored from its end takes a pass
-/// per link), each linked value within its joint's limits as it is set. The result is the same
+/// The motion links in an order that carries a value down a chain in one pass: each after the link that
+/// sets the value it reads. `joint.motion_link` refuses links that form a cycle and a second link onto one
+/// value; in a hand-edited design that has either, what follows what depends on the order the links are
+/// stored in, so they are taken as stored.
+fn links_in_order(asm: &Assembly) -> Vec<&MotionLink> {
+    let stored = || asm.links.iter().collect();
+    let set: BTreeSet<(u64, usize)> = asm.links.iter().map(|l| (l.b, l.ib)).collect();
+    if set.len() < asm.links.len() {
+        return stored();
+    }
+    let mut reading: BTreeMap<(u64, usize), Vec<&MotionLink>> = BTreeMap::new();
+    for l in &asm.links {
+        reading.entry((l.a, l.ia)).or_default().push(l);
+    }
+    // From the values no link sets, down: each link once, as only one sets the value that leads to it.
+    let mut ordered: Vec<&MotionLink> = asm.links.iter().filter(|l| !set.contains(&(l.a, l.ia))).collect();
+    let mut done = 0;
+    while let Some(l) = ordered.get(done) {
+        let next = reading.get(&(l.b, l.ib));
+        ordered.extend(next.into_iter().flatten().copied());
+        done += 1;
+    }
+    // The links of a cycle are reached from no such value.
+    if ordered.len() < asm.links.len() { stored() } else { ordered }
+}
+
+/// Motion links, each after the one it follows ([`links_in_order`]), pass after pass until nothing
+/// changes, each linked value within its joint's limits as it is set. The result is the same
 /// whatever the values were before and however the links are stored, so applying them again
 /// changes nothing (links that form a cycle stop after `MAX_LINK_PASSES`).
 fn apply_links(asm: &Assembly, vals: &mut Values) {
@@ -2978,9 +3004,10 @@ fn apply_links(asm: &Assembly, vals: &mut Values) {
     // The linked values, to see whether a pass changed any (several links writing one value
     // change it within a pass, but settle from one pass to the next).
     let linked = |vals: &Values| -> Vec<Option<f64>> { asm.links.iter().map(|l| vals.get(&l.b).and_then(|q| q.get(l.ib)).copied()).collect() };
+    let links = links_in_order(asm);
     for _ in 0..MAX_LINK_PASSES {
         let before = linked(vals);
-        for l in &asm.links {
+        for l in &links {
             let Some(src) = vals.get(&l.a).and_then(|q| q.get(l.ia)).copied() else { continue };
             let mut next = l.follow(src);
             // A hand-edited table (or source) that gives no number leaves b where it is.
@@ -3408,14 +3435,14 @@ pub type Held = BTreeMap<(u64, usize), f64>;
 
 /// The values that set the `around` joints' values through motion links, followed back through
 /// every link to them (several links may write one value; `apply_links`' order decides which
-/// wins on the way) for as many links as `apply_links` passes: all the values reached, and those
-/// that no link sets (the ones a solve can move).
+/// wins on the way): all the values reached, and those that no link sets (the ones a solve can move).
 fn link_chains(asm: &Assembly, tree: &Tree, around: &BTreeSet<u64>, linked: &BTreeSet<(u64, usize)>) -> (BTreeSet<(u64, usize)>, Vec<(u64, usize)>) {
     let (mut feeds, mut starts) = (BTreeSet::new(), Vec::new());
     let mut frontier: BTreeSet<(u64, usize)> =
         around.iter().filter_map(|id| tree.joints.get(id)).flat_map(|j| (0..j.kind.dofs().len()).map(|i| (j.id, i))).collect();
     let mut seen = frontier.clone();
-    for _ in 0..MAX_LINK_PASSES {
+    // Each round reaches values not seen before, so it ends.
+    loop {
         let next: BTreeSet<(u64, usize)> =
             asm.links.iter().filter(|l| frontier.contains(&(l.b, l.ib))).map(|l| (l.a, l.ia)).filter(|v| !seen.contains(v)).collect();
         if next.is_empty() {
@@ -3448,10 +3475,10 @@ fn link_sources(asm: &Assembly) -> BTreeMap<(u64, usize), BTreeSet<(u64, usize)>
     // A link from a value its joint doesn't have (a hand-edited design) moves nothing.
     let real: BTreeSet<(u64, usize)> = asm.joints.iter().flat_map(|j| (0..j.kind.dofs().len()).map(|i| (j.id, i))).collect();
     for &v in into.keys() {
-        // Back along the links, as far as a link chain carries a value (`MAX_LINK_PASSES`).
+        // Back along the links to where the chain starts, each value once.
         let (mut from, mut seen) = (BTreeSet::new(), BTreeSet::from([v]));
         let mut frontier = vec![v];
-        for _ in 0..MAX_LINK_PASSES {
+        loop {
             let mut next = Vec::new();
             for w in frontier.iter().filter_map(|w| into.get(w)).flatten() {
                 if !seen.insert(*w) {
@@ -3913,7 +3940,8 @@ fn loop_dof(tree: &Tree, closing: &[u64], asm: &Assembly, vals: &Values, dof: &m
     // motion link carries any of these values into. Built from all groups (including oversized
     // ones) so occurrences in large merged groups still enter the local fallback below.
     let mut relevant: BTreeSet<u64> = all_groups.iter().flat_map(|(_, a, t)| a.iter().copied().chain(t.iter().map(|(j, _)| *j))).collect();
-    for _ in 0..MAX_LINK_PASSES {
+    // Each round adds a joint, so it ends.
+    loop {
         let more: Vec<u64> = asm.links.iter().filter(|l| relevant.contains(&l.a) && !relevant.contains(&l.b)).map(|l| l.b).collect();
         if more.is_empty() {
             break;
@@ -7756,6 +7784,54 @@ mod tests {
         let mut again = vals.clone();
         apply_links(&asm, &mut again);
         assert_eq!(again, vals);
+    }
+
+    /// A chain of any length carries its value to its end, stored from its end, from its start or
+    /// shuffled, and every value in it is known to start from the first (a train of 100 gears whose
+    /// links were made last to first left gears 65 to 99 where they were).
+    #[test]
+    fn a_long_chain_carries_its_value_to_its_end() {
+        const N: u64 = 300;
+        let turning = |links: Vec<MotionLink>| Assembly {
+            links: links.into_iter().map(|l| MotionLink { ratio: -1.0, ..l }).collect(),
+            joints: chain(N, 10.0).joints.into_iter().map(|j| Joint { limits: Vec::new(), ..j }).collect(),
+            ..Assembly::default()
+        };
+        let from_the_end = chain(N, 10.0).links;
+        assert_eq!(from_the_end.first().map(|l| l.b), Some(N), "the chain is stored from its end");
+        let from_the_start: Vec<MotionLink> = from_the_end.iter().rev().cloned().collect();
+        let mut shuffled = from_the_end.clone();
+        // 7 and the 299 links have no common factor: each is taken once.
+        for (n, l) in from_the_end.iter().enumerate() {
+            shuffled[n * 7 % from_the_end.len()] = l.clone();
+        }
+        for (links, how) in [(from_the_end, "from the end"), (from_the_start, "from the start"), (shuffled, "shuffled")] {
+            let asm = turning(links);
+            let vals = joint_values(&asm);
+            for id in 1..=N {
+                let want = if id % 2 == 1 { 10.0 } else { -10.0 };
+                assert_eq!(vals.get(&id).and_then(|q| q.first()), Some(&want), "joint {id}, stored {how}");
+            }
+            let sources = link_sources(&asm);
+            assert_eq!(sources.len(), N as usize - 1);
+            assert!(sources.values().all(|from| *from == BTreeSet::from([(1, 0)])), "stored {how}");
+        }
+    }
+
+    /// Links are taken each after the one it follows; those of a hand-edited design with a cycle, or with
+    /// two links onto one value, as they are stored.
+    #[test]
+    fn links_are_taken_after_those_they_follow() {
+        let link = |a: u64, b: u64| MotionLink { a, b, ..chain(2, 0.0).links[0].clone() };
+        let ends = |links: &[(u64, u64)]| {
+            let asm = Assembly { links: links.iter().map(|&(a, b)| link(a, b)).collect(), ..Assembly::default() };
+            links_in_order(&asm).into_iter().map(|l| (l.a, l.b)).collect::<Vec<_>>()
+        };
+        // A chain that branches at 2, and one that stands apart.
+        assert_eq!(ends(&[(3, 4), (2, 5), (2, 3), (1, 2), (6, 7)]), [(1, 2), (6, 7), (2, 5), (2, 3), (3, 4)]);
+        for stored in [vec![(2, 3), (2, 1), (4, 5), (1, 2)], vec![(1, 1), (2, 3)], vec![(1, 2), (2, 3), (4, 2)]] {
+            assert_eq!(ends(&stored), stored);
+        }
     }
 
     /// A coupling saves as its definition: sizes as numbers, expressions or picked faces, flags
