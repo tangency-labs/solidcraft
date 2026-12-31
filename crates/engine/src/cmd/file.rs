@@ -836,12 +836,13 @@ pub(super) fn quarter_turn_x() -> solidcraft_doc::Mat {
     solidcraft_doc::rigid(cad_values::Vec3::ZERO, cad_values::Vec3::ZERO, cad_values::Vec3::X, std::f64::consts::FRAC_PI_2)
 }
 
-/// The design state a rebuilt-history insert may change: the document, its evaluated model, and
-/// the counters and editor state that go with them. When the insert fails they are put back, so
+/// The design state a rebuilt-history insert may change: the document, its evaluated model, what
+/// is hidden, and the counters and editor state that go with them. When the insert fails they are put back, so
 /// the file's solids import into the design exactly as it was.
 struct DesignSnapshot {
     doc: std::sync::Arc<Document>,
     model: solidcraft_doc::Model,
+    visibility: solidcraft_doc::Visibility,
     revision: u64,
     evaluations: usize,
     active_sketch: Option<u64>,
@@ -853,6 +854,7 @@ impl DesignSnapshot {
         Self {
             doc: s.doc.clone(),
             model: s.model.clone(),
+            visibility: s.visibility.clone(),
             revision: s.revision,
             evaluations: s.evaluations,
             active_sketch: s.active_sketch,
@@ -863,6 +865,7 @@ impl DesignSnapshot {
     fn restore(self, s: &mut Session) {
         s.doc = self.doc;
         s.model = self.model;
+        s.visibility = self.visibility;
         s.revision = self.revision;
         s.evaluations = self.evaluations;
         s.active_sketch = self.active_sketch;
@@ -1333,7 +1336,9 @@ fn add_sketches_alone(
         }
     };
     let feature = *ids.first().ok_or_else(|| EngineError::Other(format!("{path}: the file's sketches made no feature")))?;
-    let mut warnings = vec!["the file has no solids, so only its sketches were imported".to_string()];
+    // With nothing in sight, say why.
+    let hidden = if design.hidden_sketches.len() == ids.len() { ", hidden as they are in the file" } else { "" };
+    let mut warnings = vec![format!("the file has no solids, so only its sketches were imported{hidden}")];
     warnings.extend(design.warnings.iter().cloned());
     let reply = StepInserted {
         path: path.to_string(),
