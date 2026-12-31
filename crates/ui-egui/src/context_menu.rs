@@ -1883,7 +1883,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(act("ui.appearance", "Appearance", "appearance").key(&key_of(app, "appearance.assign")));
         // The bodies of everything selected, as Show/Hide and Opacity take them.
         let touched = touched_bodies(app);
-        v.push(act("ui.properties", "Properties", "measure").with(json!({ "bodies": touched })));
+        v.push(act("ui.properties", "Properties", "mass_properties").with(json!({ "bodies": touched })));
         v.push(act("ui.saveMesh", "Save As Mesh", "export").with(json!({ "bodies": touched })));
         if let [Sel::Face { body, point, .. }] = sel
             && one_flat
@@ -1914,6 +1914,8 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
             v.push(cmd(app, "solid.press_pull", "Press Pull"));
         }
         v.push(cmd(app, "select.boundary", "Select Boundary"));
+        let on_mesh = |s: &Sel| matches!(s, Sel::Face { body, .. } if crate::open_meshing::session_world(&app.session).body(body).is_some_and(|b| b.body.is_mesh()));
+        v.push(cmd(app, "select.same_surface", "Select Same Surface Type").on(!sel.iter().any(on_mesh)));
         v.push(cmd(app, "inspect.measure", "Measure"));
         // What cannot act on these faces is left out; Repeat stays, greyed (#28162).
         v.retain(|i| i.enabled || i.is_sep() || i.id == "ui.repeat");
@@ -2133,7 +2135,7 @@ fn body_items(app: &SolveApp, bodies: &[String], browser: bool) -> Vec<Item> {
         Item::sep(),
         act("ui.material", "Physical Material", "material").with(json!({ "bodies": names })),
         act("ui.appearance", "Appearance", "appearance").key(&key_of(app, "appearance.assign")).with(json!({ "bodies": names })),
-        act("ui.properties", "Properties", "measure").with(json!({ "bodies": names })),
+        act("ui.properties", "Properties", "mass_properties").with(json!({ "bodies": names })),
         Item::sep(),
         act("ui.saveMesh", "Save As Mesh", "export").with(json!({ "bodies": names })),
         act("ui.sendToSlicer", "Send to Slicer", "export").with(json!({ "bodies": names })).on(crate::dialogs_save_mesh::available(app)),
@@ -2591,7 +2593,7 @@ fn open_body_design_items(app: &SolveApp, bodies: &[String]) -> Vec<Item> {
 /// placement, and "Relink Source…" for it alone when the component is placed more than once.
 fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
     let Ok(placement) = app.session.occurrence_placement(path) else { return Vec::new() };
-    let mut entries = component_items(app, placement.component, Some(placement.occurrence));
+    let mut entries = component_items(app, placement.component, Some(path));
     let shared_child = app.session.occurrence_scope_count(path).is_ok_and(|n| n > 1);
     if shared_child {
         entries.insert(0, Item::heading("Shared child: edits affect all copies of its parent"));
@@ -2847,9 +2849,24 @@ fn group(label: &str, icon: &str, children: Vec<Item>) -> Item {
     item
 }
 
+fn placement_order_items(app: &SolveApp, path: &[u64], organize: &mut Vec<Item>) {
+    use solidcraft_engine::doc::placement_order::Order;
+    let Some(current) = crate::browser::placement_order(app, path) else { return };
+    organize.push(Item::sep());
+    for (label, direction) in [
+        (tr!(app, "browser.name_asc"), Order::Ascending),
+        (tr!(app, "browser.name_desc"), Order::Descending),
+        (tr!(app, "browser.manual_order"), Order::Manual),
+    ] {
+        let params = json!({"path": path, "direction": direction});
+        organize.push(cmd(app, "browser.name_order", label).with(params).checked(current == direction));
+    }
+}
+
 /// The everyday actions stay on the menu; the placement, what concerns the component itself,
 /// export and organising the browser tree open in category flyouts.
-fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item> {
+fn component_items(app: &SolveApp, id: u64, path: Option<&[u64]>) -> Vec<Item> {
+    let occurrence = path.and_then(|p| p.last()).copied();
     let doc = &app.session.doc;
     let occ = doc.occurrence_of(id);
     let active = app.session.active_component == id;
@@ -2984,7 +3001,7 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
     }
     own.push(Item::sep());
     own.push(act("ui.rename", "Rename", "rename").key("F2").with(json!({ "component": id })));
-    own.push(act("ui.properties", "Properties", "measure").with(json!({ "component": id })));
+    own.push(act("ui.properties", "Properties", "mass_properties").with(json!({ "component": id })));
     if id != 0 {
         own.push(act("ui.partProperties", "ui.part_properties", "settings").with(json!({ "component": id })));
     } else {
@@ -3083,6 +3100,9 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
             )
             .with(json!({ "component": id })),
         );
+    }
+    if let Some(path) = path.or_else(|| (id == 0).then_some(&[][..])) {
+        placement_order_items(app, path, &mut organize);
     }
     organize.push(Item::sep());
     if id == 0 {
@@ -3862,7 +3882,7 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
         "ui.librarySort" => {
             // Picked here, an order sets what the Parts Library's Sort by menu sets.
             if let Some(sort) = p.get("sort").and_then(Value::as_str).and_then(crate::prefs::LibrarySort::from_id) {
-                app.preferences.library_sort = sort;
+                crate::prefs::remember_send_choice(app, |p| p.library_sort = sort);
             }
         }
         id if matches!(id, "ui.workspace" | "ui.workspace.design" | "ui.workspace.render" | "ui.workspace.drawing")
@@ -3887,6 +3907,9 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
         // Moving features into or out of a folder can rebuild them.
         id @ ("solid.convert_blend" | "timeline.move_to_group") => {
             let _ = app.run_heavy(id, p);
+        }
+        crate::paste_job::FEATURES => {
+            crate::paste_job::features(app, None, p, None);
         }
         crate::break_links::COMMAND if p.get("component").is_some_and(Value::is_u64) => {
             crate::break_links::start(app, p.get("component").and_then(Value::as_u64).into_iter().collect(), true);
@@ -5230,6 +5253,7 @@ mod tests {
             "ui.setHome",
             "ui.navigatorStyle",
             "ui.navigatorPosition",
+            "ui.navigatorSize",
             "ui.navPreset",
             "ui.findJoint",
             "ui.newView",

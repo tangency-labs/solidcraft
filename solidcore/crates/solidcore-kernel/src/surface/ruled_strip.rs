@@ -18,12 +18,15 @@
 //! - The widest strip: how wide a strip may be before it folds ([`fold_limit`]), and whether a
 //!   flat one runs into itself further along ([`flat_strip_crosses`]).
 //! - A straight strip whose corners leave no length along its edge ([`cut_away`]).
+//! - The axis a round corner between two strips off two different faces turns about
+//!   ([`corner_axis`]).
 //!
 //! Not upstream: no counterpart in SMLib. Deviations: none. No recursion.
 
 use crate::eval::query::{bezier_spans, halves};
 use crate::eval::vec::VecExt;
 use crate::geom::vector3d::Vec3;
+use crate::math::det;
 
 /// The largest law-extension angle (radians, either way): a right angle, where the strip stands
 /// along the surface's normal (a perpendicular extension). An angle past it within
@@ -332,6 +335,25 @@ pub fn flat_strip_crosses(
     })
 }
 
+/// Unit direction of `tangent`, or `None` when it is zero or non-finite.
+#[must_use]
+pub fn unit_tangent(tangent: Vec3) -> Option<Vec3> {
+    let u = tangent.normalized()?;
+    u.is_finite().then_some(u)
+}
+
+/// Whether `tangent` (an edge's traversal direction along the current chain) runs opposite to a
+/// saved direction `saved` (`dot < 0`), indicating that the stitched ruled sheet should be turned
+/// over to keep its side after an edge edit (solidcraft#43662). Zero or non-finite inputs never
+/// request a flip.
+#[must_use]
+pub fn chain_tangent_reverses(tangent: Vec3, saved: Vec3) -> bool {
+    let (Some(a), Some(b)) = (unit_tangent(tangent), unit_tangent(saved)) else {
+        return false;
+    };
+    a.dot(b) < 0.0
+}
+
 /// One straight piece of a flat outline, from its point `at` to the next.
 struct Piece {
     at: usize,
@@ -580,10 +602,77 @@ pub fn cut_away(step: Vec3, direction: Vec3, eps: f64) -> bool {
     step.dot(direction) <= eps
 }
 
+/// How far apart two faces' unit normals must be for the faces to have a direction square to both
+/// ([`corner_axis`]).
+const TWO_NORMALS: f64 = 1e-6;
+
+/// One strip at a corner: the unit normal of the face its rulings are measured from, and its unit
+/// ruling there.
+#[derive(Clone, Copy, Debug)]
+pub struct AtCorner {
+    /// The face's normal.
+    pub normal: Vec3,
+    /// The ruling.
+    pub ruling: Vec3,
+}
+
+/// The direction square to the normals of two different faces, where a round corner between a strip
+/// off each turns its ruling about that one (two upright walls: the upright direction). `None` where
+/// it turns about the bisector of the two normals, or about neither.
+///
+/// Both strips must keep the same angle to the direction. A strip off a face between the two,
+/// facing halfway, would lean from that face's normal as the two lean from theirs: so of the two
+/// axes the one is taken whose corner leans most nearly so at its middle. For walls with level
+/// tops that is the direction square to the normals, and the corner leans as the strips do all the
+/// way: rulings at the angle `α` to the normals of walls that turn by `T` sweep
+/// `w² / 2 · cos α · T`. About the bisector the same rulings go up and over instead, by nearly
+/// half a turn where `α` is small. For two almost level faces it is the bisector, as for one flat
+/// face its normal.
+#[must_use]
+pub fn corner_axis(a: AtCorner, b: AtCorner) -> Option<Vec3> {
+    let across = a.normal.cross(b.normal);
+    if across.length() <= TWO_NORMALS {
+        return None;
+    }
+    let square = across.unitize().ok()?;
+    let Ok(halfway) = (a.normal + b.normal).unitize() else {
+        return halfway_ruling(a.ruling, b.ruling, square).map(|_| square);
+    };
+    let lean = 0.5 * (angle(a.ruling, a.normal) + angle(b.ruling, b.normal));
+    let off = |axis: Vec3| {
+        halfway_ruling(a.ruling, b.ruling, axis).map(|r| (angle(r, halfway) - lean).abs())
+    };
+    let about_square = off(square)?;
+    off(halfway)
+        .is_none_or(|other| about_square <= other + 1e-9)
+        .then_some(square)
+}
+
+/// The angle between two directions, from 0 to π.
+fn angle(a: Vec3, b: Vec3) -> f64 {
+    det::atan2(a.cross(b).length(), a.dot(b))
+}
+
+/// The unit ruling halfway from `a` to `b` turned about the unit direction `axis`, the shorter way
+/// round. `None` where the two are at different angles to the axis, run along it, or lie half a
+/// turn apart about it.
+fn halfway_ruling(a: Vec3, b: Vec3, axis: Vec3) -> Option<Vec3> {
+    let along = a.dot(axis);
+    if (along - b.dot(axis)).abs() > 1e-9 {
+        return None;
+    }
+    let (from, to) = (a - axis * along, b - axis * b.dot(axis));
+    let known = from.length() > 1e-6 && to.length() > 1e-6;
+    if !known || angle(from, to) > std::f64::consts::PI - 1e-6 {
+        return None;
+    }
+    let out = (from + to).unitize().ok()?;
+    Some(out * from.length() + axis * along)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::math::det;
     use std::f64::consts::{FRAC_PI_2, FRAC_PI_3, FRAC_PI_6};
 
     #[test]
@@ -930,11 +1019,96 @@ mod tests {
         assert!((length_between(1e308, 1.6e308) / 1.3e308 - 1.0).abs() < 1e-15);
     }
 
+    /// A strip off a wall that faces `face` (degrees round z), whose top edge climbs by `climb`,
+    /// leaning by `lean` from the wall's normal, up along the wall.
+    fn off_a_wall(face: f64, climb: f64, lean: f64) -> AtCorner {
+        let (c, s) = (det::cos(face.to_radians()), det::sin(face.to_radians()));
+        let (cc, sc) = (det::cos(climb.to_radians()), det::sin(climb.to_radians()));
+        let (cl, sl) = (det::cos(lean.to_radians()), det::sin(lean.to_radians()));
+        let normal = Vec3::new(c, s, 0.0);
+        let level = Vec3::new(-s, c, 0.0);
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        AtCorner {
+            normal,
+            ruling: normal * cl + (up * cc - level * sc) * sl,
+        }
+    }
+
+    /// Two walls 50° apart with level tops: the upright direction at every lean but straight up,
+    /// where the two rulings are one, and halfway round the corner leans as the strips do (#41463).
+    #[test]
+    fn a_corner_between_two_level_topped_walls_turns_about_the_upright() {
+        for lean in [0.0, 0.1, 1.0, 5.0, 20.0, 54.3, 80.0, -30.0] {
+            let (a, b) = (off_a_wall(0.0, 0.0, lean), off_a_wall(50.0, 0.0, lean));
+            let axis = corner_axis(a, b).unwrap_or_else(|| panic!("{lean}: no axis"));
+            let up = Vec3::new(0.0, 0.0, 1.0);
+            assert!((axis - up).length() < 1e-12, "{lean}: {axis:?}");
+            let middle = halfway_ruling(a.ruling, b.ruling, axis).unwrap();
+            let want = off_a_wall(25.0, 0.0, lean).ruling;
+            assert!((middle - want).length() < 1e-12, "{lean}: {middle:?}");
+        }
+        assert!(corner_axis(off_a_wall(0.0, 0.0, 90.0), off_a_wall(50.0, 0.0, 90.0)).is_none());
+    }
+
+    /// Tops that climb by 5° to the corner and fall from it, or climb on past it: the upright still
+    /// keeps the lean best, to within 0.4° at 60° where the bisector is 5° off. Climbing by 5° and
+    /// then by 9° the rulings are at different angles to it, except straight out from the walls.
+    #[test]
+    fn a_corner_between_two_sloping_topped_walls_turns_about_the_upright() {
+        for lean in [2.0, 30.0, 60.0] {
+            let a = off_a_wall(0.0, 5.0, lean);
+            assert!(corner_axis(a, off_a_wall(50.0, -5.0, lean)).is_some());
+        }
+        let a = off_a_wall(0.0, 5.0, 2.0);
+        assert!(corner_axis(a, off_a_wall(50.0, 5.0, 2.0)).is_some());
+        assert!(corner_axis(a, off_a_wall(50.0, 9.0, 2.0)).is_none());
+        assert!(corner_axis(off_a_wall(0.0, 5.0, 0.0), off_a_wall(50.0, 9.0, 0.0)).is_some());
+    }
+
+    /// Strips off two roof slopes over their eaves at a square corner, from standing steeply on the
+    /// slope (30° from its normal) to carrying it on (90°): shallow slopes turn about the bisector,
+    /// as a flat top, whose normals are one, does about its normal. About the hip between the two
+    /// the corner of slopes of 0.01° would lean by 22° more than its strips at 60°.
+    #[test]
+    fn a_corner_between_two_shallow_slopes_or_on_one_face_does_not_turn_about_the_hip() {
+        for slope in [0.0, 0.01, 1.0, 10.0] {
+            for lean in [30.0, 40.0, 60.0, 90.0, -60.0] {
+                let (c, s) = (
+                    det::cos(f64::to_radians(slope)),
+                    det::sin(f64::to_radians(slope)),
+                );
+                let (cl, sl) = (
+                    det::cos(f64::to_radians(lean)),
+                    det::sin(f64::to_radians(lean)),
+                );
+                let strip = |normal: Vec3, down: Vec3| AtCorner {
+                    normal,
+                    ruling: normal * cl + down * sl,
+                };
+                let a = strip(Vec3::new(s, 0.0, c), Vec3::new(c, 0.0, -s));
+                let b = strip(Vec3::new(0.0, s, c), Vec3::new(0.0, c, -s));
+                assert!(corner_axis(a, b).is_none(), "{slope}° at {lean}°");
+            }
+        }
+    }
+
     #[test]
     fn corners_meeting_past_each_other_cut_a_strip_away() {
         let x = Vec3::new(1.0, 0.0, 0.0);
         assert!(!cut_away(Vec3::new(2.0, 1.0, 0.0), x, 1e-9));
         assert!(cut_away(Vec3::new(0.0, 1.0, 0.0), x, 1e-9));
         assert!(cut_away(Vec3::new(-2.0, 0.0, 0.0), x, 1e-9));
+    }
+
+    #[test]
+    fn chain_tangent_reverses_only_for_opposite_finite_directions() {
+        let y = Vec3::new(0.0, 1.0, 0.0);
+        assert!(!chain_tangent_reverses(y * 20.0, y));
+        assert!(chain_tangent_reverses(-y * 20.0, y));
+        assert!(!chain_tangent_reverses(Vec3::ZERO, y));
+        assert!(!chain_tangent_reverses(y, Vec3::ZERO));
+        assert!(!chain_tangent_reverses(Vec3::new(f64::NAN, 0.0, 0.0), y));
+        assert_eq!(unit_tangent(Vec3::new(0.0, 5.0, 0.0)), Some(y));
+        assert_eq!(unit_tangent(Vec3::ZERO), None);
     }
 }
