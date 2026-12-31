@@ -640,8 +640,8 @@ fn on_border(own: f64, inside: f64) -> bool {
 /// Counts each border point of the grid of `g` cells a side that has the outline on it
 /// ([`on_border`]) as on the side of zero of the point inside it, so that no curve is traced along
 /// the border through the rounding there. The outline is the face's edge, which [`outline_on_edge`]
-/// gives. Where the face has no edge along the border (`has_edge`), a trimmed face's outline may
-/// run beside it, and the point keeps its side.
+/// gives. Where the face has no edge beside the border (`has_edge`), a trimmed face's outline may
+/// run there, and the point keeps its side.
 fn settle_border(vals: &mut [f64], g: usize, has_edge: &dyn Fn(usize, usize) -> bool) {
     let at = |i: usize, j: usize| j * (g + 1) + i;
     let inward = |i: usize| i.clamp(1, g - 1);
@@ -840,12 +840,13 @@ fn contour(s: &S3, trim: &Trim, d: Vec3) -> Vec<(C3, f64)> {
         .flat_map(|j| (0..=g).map(move |i| (i, j)))
         .map(|(i, j)| f(uv(i, j)))
         .collect();
-    // Whether an edge passes the border point (i, j) as near as the outline it stands for.
+    // Whether an edge passes within a cell of the border point (i, j): one that is not straight in
+    // the chart leaves the border by a part of a cell and comes back, along rounding all the way.
     let slack = 2. * trim.chord_error + 1e-9 * (1. + (trim.hi - trim.lo).len());
     let has_edge = |i: usize, j: usize| {
         let p = s.point(uv(i, j));
         let cell = p.dist(s.point(uv(i.clamp(1, g - 1), j.clamp(1, g - 1))));
-        trim.near(p, slack + ON_BORDER * cell)
+        trim.near(p, slack + cell)
     };
     settle_border(&mut vals, g, &has_edge);
     let val = |i: usize, j: usize| vals.get(j * (g + 1) + i).copied().unwrap_or(f64::NAN);
