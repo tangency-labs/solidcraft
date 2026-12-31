@@ -69,8 +69,8 @@ pub fn run(root: &Path, check: bool) -> Result<(), String> {
         let old = std::fs::read_to_string(&path).unwrap_or_default();
         if old.replace("\r\n", "\n") != text {
             // Not an error: pull requests don't edit the file (two that did would always conflict);
-            // the Generated files workflow rewrites it on main after the merge.
-            println!("licences: {FILE} will change when this lands (the Generated files workflow rewrites it on main)");
+            // it is rewritten for each release.
+            println!("licences: {FILE} is out of date (nothing to do here: it is rewritten for each release)");
             return Ok(());
         }
         println!("licences: {FILE} is up to date");
