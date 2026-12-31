@@ -611,6 +611,7 @@ fn a_mesh_body_from_another_design_pastes_as_a_mesh_body() {
     let mesh = run(&mut source, "file.insert_mesh", json!({"path": path, "units": "mm"}))["bodies"][0].as_str().unwrap().to_string();
     run(&mut source, "solid.box", json!({"length": 20, "width": 14, "height": 6, "corner": [30, 0, 0], "body_name": "Block"}));
     run(&mut source, "appearance.assign", json!({"bodies": [mesh], "color": "#abcdef"}));
+    run(&mut source, "material.assign", json!({"bodies": [mesh], "material": "Brass"}));
     let was = source.world_state().unwrap().body(&mesh).unwrap().mesh().bounds();
     let diagonals = source.world_state().unwrap().body(&mesh).unwrap().body.fan_diagonals().map(<[_]>::len);
 
@@ -637,6 +638,7 @@ fn a_mesh_body_from_another_design_pastes_as_a_mesh_body() {
         assert!(was.min.dist(is.min) < 1e-9 && was.max.dist(is.max) < 1e-9, "{was:?} vs {is:?}");
         assert!((solidcraft_kernel::measure(&pasted.body).unwrap().volume - 157.5).abs() < 1e-6);
         assert_eq!(s.doc.appearances.bodies.get(&mesh).map(|look| look.color), Some([0xab, 0xcd, 0xef]));
+        assert_eq!(s.doc.body_material(&mesh), "Brass");
         if bodies.len() == 2 {
             let block = world.body("Block").unwrap();
             assert!(!block.body.is_mesh());
@@ -644,6 +646,18 @@ fn a_mesh_body_from_another_design_pastes_as_a_mesh_body() {
         }
         let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
         assert_eq!(reopened.features.len(), before + bodies.len());
+        let stored = reopened.features.iter().find_map(|f| match &f.kind {
+            solidcraft_doc::FeatureKind::MeshImport { meshes, .. } => {
+                Some((f.component, f.body_names.clone(), meshes.iter().map(|m| m.name.clone()).collect::<Vec<_>>()))
+            }
+            _ => None,
+        });
+        assert_eq!(stored, Some((holder, vec![mesh.clone()], vec![mesh.clone()])));
+        // Pasted again, each is a copy beside the first, under a name of its own.
+        let again: Vec<String> = bodies.iter().map(|b| format!("{b} (2)")).collect();
+        assert_eq!(run(&mut s, "component.paste_from_design", json!({"component": holder}))["bodies"], json!(again));
+        assert!(s.world_state().unwrap().body(&again[0]).unwrap().body.is_mesh());
+        run(&mut s, "edit.undo", json!({}));
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(s.doc.features.len(), before);
     }
