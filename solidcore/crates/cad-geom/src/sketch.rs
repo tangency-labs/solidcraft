@@ -2168,8 +2168,8 @@ mod tests {
         // the same short step as a weighted piece goes too; one that runs 1 mm out and back stays
         for (out, count) in [(0.0, 4), (1.0, 5)] {
             let mut from = square(&[6e-7]);
-            let mut p = [Vec2::ZERO; cad_values::MAX_BEZIER_CTRL];
-            let mut w = [0.0; cad_values::MAX_BEZIER_CTRL];
+            let mut p = [Vec2::ZERO; MAX_BEZIER_CTRL];
+            let mut w = [0.0; MAX_BEZIER_CTRL];
             let (a, b) = (v(4.0, 4.0), v(4.0 - 6e-7, 4.0));
             p[..4].copy_from_slice(&[a, v(4.0, 4.0 + out), v(4.0 - 6e-7, 4.0 + out), b]);
             w[..4].copy_from_slice(&[1.0, 2.0, 2.0, 1.0]);
