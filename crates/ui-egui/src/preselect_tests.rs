@@ -11578,3 +11578,92 @@ fn boundary_fill_keeps_every_cell_unticked_when_the_tools_change() {
     };
     assert_eq!(ticks, [false; 3]);
 }
+
+/// #44890: a Midplane and a Tangent Plane on a moved part, with another part that has the same faces
+/// in its own frame and stands elsewhere. OK, unchanged or with another angle, keeps the faces they
+/// were made from, and a new pick replaces the one it is made for.
+#[test]
+fn midplanes_and_tangent_planes_keep_their_faces_when_edited() {
+    use crate::dialogs::{Kind, apply_commands};
+    use solidcraft_engine::doc::FeatureKind;
+    let made = [
+        ("construct.plane.midplane", json!({"a": {"face": [20, 15, 20]}, "b": {"face": [20, 15, 0]}, "name": "Edited"})),
+        ("construct.plane.tangent", json!({"face": {"face": [110, 15, 10]}, "name": "Edited"})),
+        ("construct.plane.tangent", json!({"face": {"face": [110, 15, 10]}, "reference": "XZ", "angle": "30 deg", "name": "Edited"})),
+    ];
+    let moves =
+        [json!({"translate": [0, 0, 5]}), json!({"translate": [0, 0, 20]}), json!({"translate": [0, 300, 0], "axis": [0, 0, 1], "angle": "90 deg"})];
+    for (command, params) in &made {
+        for to in &moves {
+            let mut to = to.clone();
+            to["occurrence"] = json!("Second:1");
+            let parts = |name: &str| {
+                [
+                    json!({"command":"component.activate","params":{"component":"root"}}),
+                    json!({"command":"component.create","params":{"name":name,"grounded":false}}),
+                    json!({"command":"solid.box","params":{"length":40,"width":30,"height":20,"operation":"new"}}),
+                    json!({"command":"solid.cylinder","params":{"base":[100,15,0],"diameter":20,"height":20,"operation":"new"}}),
+                ]
+            };
+            let mut steps = parts("First").to_vec();
+            steps.push(json!({"command":"component.activate","params":{"component":"root"}}));
+            steps.push(json!({"command":"occurrence.move","params":{"occurrence":"First:1","translate":[500,0,0]}}));
+            steps.extend(parts("Second"));
+            steps.push(json!({"command":command,"params":params}));
+            steps.push(json!({"command":"component.activate","params":{"component":"root"}}));
+            steps.push(json!({"command":"occurrence.move","params":to}));
+            let mut app = app_with(serde_json::Value::Array(steps));
+            let id = app.session.doc.find_feature("Edited").unwrap().id;
+            let what = format!("{command} {params} {to}");
+            let shown = |app: &crate::SolveApp| {
+                let planes = solidcraft_engine::view::construction_planes(&app.session);
+                planes.into_iter().map(|(_, _, p)| (p.origin, p.normal())).collect::<Vec<_>>()
+            };
+            let before = shown(&app);
+            assert!(!before.is_empty(), "{what}");
+            let holds = |app: &crate::SolveApp, how: &str| {
+                assert!(app.session.model.results.iter().all(|r| r.error.is_none()), "{what} {how}");
+                let after = shown(app);
+                let same = before.len() == after.len() && before.iter().zip(&after).all(|(b, a)| b.0.dist(a.0) < 1e-6 && b.1.dist(a.1) < 1e-6);
+                assert!(same, "{what} {how}: {before:?} -> {after:?}");
+            };
+            let ok = |app: &mut crate::SolveApp, d: &crate::dialogs::Dialog| {
+                let (redefine, params) = apply_commands(app, d).unwrap().remove(0);
+                app.session.execute(&redefine, &params).unwrap();
+            };
+            let d = crate::dialogs::for_feature(&app, id, None).unwrap();
+            ok(&mut app, &d);
+            holds(&app, "unchanged");
+            if let Kind::TangentPlane { angle } = &d.kind
+                && angle == "30 deg"
+            {
+                for (turn, back) in [("50 deg", false), ("30 deg", true)] {
+                    let mut d = crate::dialogs::for_feature(&app, id, None).unwrap();
+                    d.kind = Kind::TangentPlane { angle: turn.into() };
+                    ok(&mut app, &d);
+                    if back {
+                        holds(&app, "turned and back");
+                    } else {
+                        assert!(shown(&app)[0].1.dist(before[0].1) > 0.1, "{what}: it turns");
+                    }
+                }
+            }
+            // The first row picked again, on the other part: that part's face now, the rest as it was.
+            let mut d = crate::dialogs::for_feature(&app, id, None).unwrap();
+            let midplane = command.ends_with("midplane");
+            let (name, at) = if midplane { ("Body1", Vec3::new(520.0, 15.0, 20.0)) } else { ("Body2", Vec3::new(610.0, 15.0, 10.0)) };
+            let kept = d.extra.get("b").or(d.extra.get("reference")).cloned();
+            d.active = 0;
+            crate::dialogs::clear_input(&mut d, 0);
+            assert!(d.extra.get(if midplane { "a" } else { "face" }).is_none(), "{what}: cleared");
+            assert_eq!(d.extra.get("b").or(d.extra.get("reference")), kept.as_ref(), "{what}: the other row");
+            assert!(app.session.world_state().unwrap().body(name).is_some(), "{what}");
+            d.inputs[0].items = vec![crate::dialogs::face_sel(&app.session, at).unwrap()];
+            if !midplane {
+                ok(&mut app, &d);
+                assert!(shown(&app)[0].0.x > 550.0, "{what}: on the other part: {:?}", shown(&app));
+            }
+            assert!(matches!(app.session.doc.feature(id).unwrap().kind, FeatureKind::ConstructionPlane { .. }));
+        }
+    }
+}

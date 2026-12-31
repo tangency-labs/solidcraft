@@ -6862,8 +6862,11 @@ fn stored_input_reference_key(d: &Dialog, index: usize) -> Option<&'static str> 
             _ => None,
         };
     }
-    if matches!(d.kind, Kind::TangentPlane { .. }) && index == 2 {
-        return Some("point");
+    if matches!(d.kind, Kind::TangentPlane { .. }) {
+        return ["face", "reference", "point"].get(index).copied();
+    }
+    if matches!(d.kind, Kind::Midplane { .. }) {
+        return ["a", "b"].get(index).copied();
     }
     // An edited Plane at Angle's saved fixed plane goes once another Plane is picked (#29494).
     if matches!(d.kind, Kind::AnglePlane { .. }) && index == 0 {
@@ -7098,7 +7101,9 @@ fn pick_text(
                     && matches!(d.kind, Kind::Draft { .. } | Kind::ReplaceFace | Kind::Surface(_)))
         {
             tr!("sketch_panel.plane_fixed").into()
-        } else if stored_reference.is_some() && PATTERN_REFERENCE_LABELS.contains(&inp.label) {
+        } else if stored_reference.is_some()
+            && (PATTERN_REFERENCE_LABELS.contains(&inp.label) || matches!(d.kind, Kind::Midplane { .. } | Kind::TangentPlane { .. }))
+        {
             inp.items.first().map(|item| selection_label(s, names, d, inp, item)).unwrap_or_else(|| tr!("ui.pattern_saved_reference").into())
         } else if custom_axis || stored_reference.is_some() {
             tr!("dialog.custom_axis").into()
@@ -14000,10 +14005,12 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             ("mesh.section_stack", p)
         }
         Kind::Midplane { other_bisector } => {
-            need(0, "the first plane")?;
-            need(1, "the second plane")?;
-            let a = plane_arg(app, sels(d, 0).first())?;
-            let b = plane_arg(app, sels(d, 1).first())?;
+            // A reopened plane keeps each saved side until another is picked (#44890).
+            let side = |i: usize, key: &str, what: &str| match d.extra.get(key) {
+                Some(saved) => Ok(saved.clone()),
+                None => need(i, what).and_then(|()| plane_arg(app, sels(d, i).first())),
+            };
+            let (a, b) = (side(0, "a", "the first plane")?, side(1, "b", "the second plane")?);
             let mut p = json!({"a": a, "b": b});
             if *other_bisector {
                 p["other_bisector"] = json!(true);
@@ -14095,12 +14102,16 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         }
         Kind::AnglePlane { direction_only, .. } if one_line_angle_plane(s, d) => angle_plane_from_line(app, d, *direction_only)?,
         Kind::TangentPlane { .. } => {
-            need(0, "a curved face")?;
-            let face = construct_ref(app, sels(d, 0).first().ok_or("pick a curved face")?)?;
-            let mut p = match sels(d, 1).first() {
-                Some(reference) => json!({"face": face, "reference": plane_arg(app, Some(reference))?}),
+            // A reopened plane keeps its saved face and reference until another is picked (#44890).
+            let face = match d.extra.get("face") {
+                Some(saved) => saved.clone(),
+                None => construct_ref(app, sels(d, 0).first().ok_or("pick a curved face")?)?,
+            };
+            let mut p = match (d.extra.get("reference"), sels(d, 1).first()) {
+                (Some(saved), _) => json!({"face": face, "reference": saved}),
+                (None, Some(reference)) => json!({"face": face, "reference": plane_arg(app, Some(reference))?}),
                 // A null `angle` keeps the descriptor's angle out: it turns the plane from a reference.
-                None => json!({"face": face, "angle": null}),
+                (None, None) => json!({"face": face, "angle": null}),
             };
             // A reopened plane keeps its saved point until another is picked.
             match (d.extra.get("point"), sels(d, 2).first()) {
@@ -16788,6 +16799,19 @@ fn geo_sel(s: &Session, g: &solidcraft_engine::doc::construct::GeoRef) -> Option
     }
 }
 
+/// Input `index` of a reopened plane keeps `reference`, its saved face or plane placed in the world
+/// as the command reads it, until another is picked (#44890): found again from its point, it could be
+/// another part's face. The pick only shows it, and is left out where none is found.
+fn keep_saved_plane_pick(s: &Session, d: &mut Dialog, index: usize, reference: &solidcraft_engine::doc::construct::GeoRef) {
+    let Some(key) = stored_input_reference_key(d, index) else { return };
+    let Ok(saved) = serde_json::to_value(reference) else { return };
+    let _world = WorldRefill::start();
+    if let Some(input) = d.inputs.get_mut(index) {
+        input.items = geo_sel(s, reference).into_iter().collect();
+    }
+    d.extra.insert(key.into(), saved);
+}
+
 /// Parting Draft's picked plane (`inputs`' first pick) as its command takes it; `None` with
 /// none picked. An origin plane picked is the one shown, as Mirror takes it: the design's XY in a
 /// moved component is not that component's own XY. `editing`, the feature being edited.
@@ -18824,14 +18848,11 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             d
         }
-        FeatureKind::ConstructionPlane { plane: PlaneRef::Tangent { face, reference, .. } } => {
+        FeatureKind::ConstructionPlane { plane: PlaneRef::Tangent { .. } } => {
             let mut d = start("construct.plane.tangent")?;
             d.kind = Kind::simple_restore(&f.kind)?;
-            if let Some(inp) = d.inputs.first_mut() {
-                inp.items = geo_sel(s, face).into_iter().collect();
-            }
-            if let Some(inp) = d.inputs.get_mut(1) {
-                inp.items = reference.as_deref().and_then(|r| geo_sel(s, r)).into_iter().collect();
+            for input in d.inputs.iter_mut().take(2) {
+                input.items.clear();
             }
             // The saved point, placed in the world as the command reads it, is what is sent until
             // another is picked; its pick shows it. What is selected fills none in.
@@ -18840,6 +18861,12 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             let mut world = f.kind.clone();
             world.transform_geometry(&feature_frame(s, f.component));
+            if let FeatureKind::ConstructionPlane { plane: PlaneRef::Tangent { face, reference, .. } } = &world {
+                keep_saved_plane_pick(s, &mut d, 0, face);
+                if let Some(reference) = reference {
+                    keep_saved_plane_pick(s, &mut d, 1, reference);
+                }
+            }
             if let FeatureKind::ConstructionPlane { plane: PlaneRef::Tangent { point: Some(point), .. } } = &world
                 && let Ok(saved) = serde_json::to_value(point)
                 && let Some(inp) = d.inputs.get_mut(2)
@@ -18850,14 +18877,14 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             d
         }
-        FeatureKind::ConstructionPlane { plane: PlaneRef::Midplane { a, b, other_bisector, .. } } => {
+        FeatureKind::ConstructionPlane { plane: PlaneRef::Midplane { other_bisector, .. } } => {
             let mut d = start("construct.plane.midplane")?;
             d.kind = Kind::Midplane { other_bisector: *other_bisector };
-            if let Some(inp) = d.inputs.first_mut() {
-                inp.items = geo_sel(s, a).into_iter().collect();
-            }
-            if let Some(inp) = d.inputs.get_mut(1) {
-                inp.items = geo_sel(s, b).into_iter().collect();
+            let mut world = f.kind.clone();
+            world.transform_geometry(&feature_frame(s, f.component));
+            if let FeatureKind::ConstructionPlane { plane: PlaneRef::Midplane { a, b, .. } } = &world {
+                keep_saved_plane_pick(s, &mut d, 0, a);
+                keep_saved_plane_pick(s, &mut d, 1, b);
             }
             d
         }
