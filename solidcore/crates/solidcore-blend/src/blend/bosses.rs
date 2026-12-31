@@ -215,6 +215,21 @@ fn outline_of(k: &Kernel, b: &Brep, f: FaceId, frame: &Frame, near: f64) -> Resu
     }
 }
 
+/// Points along the edges of the face `f`.
+fn rim_of(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Vec<Point3>> {
+    let mut rim = Vec::new();
+    for e in crate::topology::face::p4::edges(b, f, None, false, None)? {
+        let Some(curve) = edge::evaluation_curve(b, e)? else {
+            continue;
+        };
+        let span = edge::interval(b, e)?;
+        for t in [0.0, 0.25, 0.5, 0.75] {
+            rim.push(curve.evaluate_point(k, span.evaluate(t))?);
+        }
+    }
+    Ok(rim)
+}
+
 /// A flat face of a body on the plane of a flat wall that a round may have taken away
 /// ([`flats_on_walls`]).
 #[derive(Debug, Clone)]
@@ -227,6 +242,8 @@ pub struct WallEnd {
     pub frame: Frame,
     /// Its outline in the frame; none where that can't be read.
     pub outline: Vec<Region2>,
+    /// Points along its edges, where its outline can't be read.
+    rim: Vec<Point3>,
     /// Whether every side beside it runs straight along the normal.
     pub straight: bool,
     /// How far off the wall's plane it may lie.
@@ -247,33 +264,57 @@ impl WallEnd {
         })
     }
 
+    /// Whether this is the end whose inner point is `at`: by its outline, or where that can't be read,
+    /// by its own inner point.
+    #[must_use]
+    pub fn is_at(&self, at: Point3) -> bool {
+        self.holds(at) || (self.outline.is_empty() && (at - self.on.at).length() <= self.near)
+    }
+
     /// Points a little under the end, to tell by whether a gap there is too small to count: where they
     /// all lie in the body's material, any gap above them is thinner than a [`THIN`] part of the
     /// round's `size`, and holds no more of the boss's `part` under the wall than may be missing
     /// ([`is_missing`]). They lie by each corner and each side of the outline, where a gap is thickest,
-    /// and under the middle. None where the outline can't be read.
+    /// and under the middle. A strip too narrow for its outline to be read has them by its edges.
     #[must_use]
     pub fn just_under(&self, part: f64, size: f64) -> Vec<Point3> {
+        let local = |p: Point3| profile::to_local(&self.frame, p);
+        let middle = local(self.on.at);
+        let mut corners: Vec<Point2> = Vec::new();
         let mut area = 0.0;
         for region in &self.outline {
             let Ok(own) = region.signed_area() else {
                 return Vec::new();
             };
             area += own.value.abs();
+            let sides = &region.outer.segs;
+            corners.extend(
+                sides
+                    .iter()
+                    .flat_map(|side| [side.start(), side.point_at(0.5)]),
+            );
+        }
+        if self.outline.is_empty() {
+            // (no less than its area: that of the box round it)
+            corners.extend(self.rim.iter().map(|&p| local(p)));
+            let (mut low, mut high) = (middle, middle);
+            for p in &corners {
+                low = Point2::new(low.x.min(p.x), low.y.min(p.y));
+                high = Point2::new(high.x.max(p.x), high.y.max(p.y));
+            }
+            area = (high.x - low.x) * (high.y - low.y);
         }
         // (half of it: beside the points a gap can be a little thicker)
         let depth = 0.5 * (part * MISSING / area).min(size * THIN);
         if !(depth > 0.0 && depth.is_finite()) {
             return Vec::new();
         }
-        let middle = profile::to_local(&self.frame, self.on.at);
-        let sides = self.outline.iter().flat_map(|region| &region.outer.segs);
-        let by_the_outline = sides
-            .flat_map(|side| [side.start(), side.point_at(0.5)])
+        let mut points: Vec<Point3> = corners
+            .into_iter()
             .map(|p| middle + (p - middle) * 0.95)
             .map(|p| profile::to_world(&self.frame, p, 0.0))
-            .filter(|&p| self.holds(p));
-        let mut points: Vec<Point3> = by_the_outline.collect();
+            .filter(|&p| self.outline.is_empty() || self.holds(p))
+            .collect();
         if !points.is_empty() {
             points.push(self.on.at);
         }
@@ -320,11 +361,17 @@ pub fn flats_on_walls(
         let on = OnWall { at, out };
         let frame = on.frame();
         let outline = outline_of(k, b, f, &frame, near)?;
+        let rim = if outline.is_empty() {
+            rim_of(k, b, f)?
+        } else {
+            Vec::new()
+        };
         ends.push(WallEnd {
             place,
             on,
             frame,
             outline,
+            rim,
             straight: sides_run_along(k, b, f, out)?,
             near,
         });

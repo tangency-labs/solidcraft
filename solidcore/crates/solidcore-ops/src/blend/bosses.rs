@@ -331,7 +331,7 @@ impl Hanging {
     /// boss's part under it, of volume `part`.
     fn stands_on(&self, made: &Body, part: f64) -> Result<bool> {
         let ends = flats(made, &[self.on], Looks::Behind)?;
-        let Some(end) = ends.iter().find(|end| end.holds(self.on.at)) else {
+        let Some(end) = ends.iter().find(|end| end.is_at(self.on.at)) else {
             return Ok(false);
         };
         let points: Vec<[f64; 3]> = end
