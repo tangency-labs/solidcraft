@@ -2119,12 +2119,10 @@ fn smlib_sweep(
     if path.iter().any(|s| s.tangents().is_none()) {
         return Err(KernelError::Invalid("a path segment has no direction".into()));
     }
-    let translate = match ctl.orientation {
-        _ if ctl.varies() => return crate::smlib_sweeps::sweep_controlled(plane, &oriented(region)?, path, ctl),
-        crate::SweepOrientation::Perpendicular => false,
-        crate::SweepOrientation::Parallel => true,
-        crate::SweepOrientation::Direction(_) => return crate::smlib_sweeps::sweep_controlled(plane, &oriented(region)?, path, ctl),
-    };
+    if ctl.varies() || ctl.is_placed() {
+        return crate::smlib_sweeps::sweep_controlled(plane, &oriented(region)?, path, ctl);
+    }
+    let translate = ctl.orientation == crate::SweepOrientation::Parallel;
     let pieces = oriented(region)?;
     let pieces = match one_curve {
         Some(one_curve) => whole_side_pieces(&pieces, one_curve),

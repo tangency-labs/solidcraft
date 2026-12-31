@@ -202,7 +202,7 @@ fn switch_direction(app: &SolveApp, d: &mut Dialog, picked: bool) {
     }
     switch_type(app, d, TRANSLATE);
     if picked {
-        d.inputs.push(SelInput::direction("move.translate_along").tip("move.translate_direction_needed"));
+        d.inputs.push(SelInput::axis_or_face("move.translate_along").tip("move.translate_direction_needed"));
         d.active = usize::from(!bodies_empty(d));
         d.awaiting_pick = true;
     }
@@ -868,7 +868,11 @@ fn clamp_single_joint_delta(base_values: &[f64], limits: &[Option<(f64, f64)>], 
 /// Cached per `(doc pointer, session revision, picked placements)` so `joints::solve` runs at
 /// most once per edit/selection instead of multiple times per frame.
 pub(crate) fn constraint(app: &SolveApp, d: &Dialog) -> MoveConstraint {
-    let places = placements(d);
+    constraint_of(app, placements(d))
+}
+
+/// What the joints leave free of the components placed at `places` (see [`constraint`]).
+pub(crate) fn constraint_of(app: &SolveApp, places: Vec<Vec<u64>>) -> MoveConstraint {
     if places.is_empty() {
         return MoveConstraint::Free;
     }
@@ -1186,7 +1190,7 @@ pub(crate) fn commands_for(app: &SolveApp, d: &Dialog, preview: bool) -> Result<
         let mut moved = Vec::new();
         if !is_identity(&m) || has_expr {
             let matrix = chained.then(|| matrix_rows(&m));
-            let mut expanded = expanded_placements(app, &places);
+            let mut expanded = app.session.without_carried_copies(expanded_placements(app, &places));
             if coordinates::active(d) {
                 // A joint may add a child before its selected ancestor. Set the
                 // parent first so the child receives its final world target once.
@@ -1750,7 +1754,7 @@ fn snap_candidates(app: &SolveApp, hit: &crate::viewport::Hit) -> Vec<(u8, Vec3)
         .map(|p| {
             let rank = match p.kind {
                 SnapKind::Vertex | SnapKind::End => 0,
-                SnapKind::Middle => 1,
+                SnapKind::Middle | SnapKind::AxisMiddle => 1,
                 SnapKind::Centre | SnapKind::FaceCentre => 2,
             };
             (rank, p.at)
@@ -1977,7 +1981,7 @@ pub(crate) fn step_degrees(v: f64) -> String {
 /// body turns by exactly the turns entered (#35635). [`deg`]'s four decimals fall short by up to
 /// 0.00005 deg, more than the modelling tolerance at a body's corners. A value that four decimals
 /// already hold to within 1e-9 deg (round-off of a whole turn like 90 deg) keeps that short form.
-fn saved_deg(v: f64) -> String {
+pub(crate) fn saved_deg(v: f64) -> String {
     let d = v.to_degrees();
     if (d - (d * 1e4).round() / 1e4).abs() < 1e-9 {
         return deg(v);
@@ -2922,10 +2926,39 @@ pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag, grid_ctx: solidcraft_engine
         }
     }
     if g.done {
-        for key in ["drag0", "drag0_fields", "ring_set"] {
+        for key in ["drag0", "drag0_fields", HANDLES_OFF, "ring_set"] {
             d.extra.remove(key);
         }
     }
+}
+
+/// How far from the pivot a drag took hold of the handles (see [`handles`]).
+const HANDLES_OFF: &str = "drag0_handles";
+
+/// Keep the handles as far from the pivot as they are drawn, as long as the drag lasts.
+pub(crate) fn hold_handles(app: &SolveApp, d: &mut Dialog, drawn: &gizmo::Triad) {
+    if let Some(t) = triad(app, d) {
+        let off = drawn.center - t.center;
+        d.extra.insert(HANDLES_OFF.into(), json!([off.x, off.y, off.z]));
+    }
+}
+
+/// The [`triad`] as it is drawn. Close up, the pivot can be far outside the view: the arrows then
+/// show at the view's edge nearest to it, so the bodies can still be moved (#15113). The rings
+/// stay away there: they turn about the pivot, which can't be seen.
+pub(crate) fn handles(app: &SolveApp, d: &Dialog, proj: &crate::viewport::Proj) -> Option<gizmo::Triad> {
+    let mut t = triad(app, d)?;
+    let off = if d.extra.contains_key("drag0") {
+        d.extra.get(HANDLES_OFF).and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok()).map_or(Vec3::ZERO, Vec3::from)
+    } else {
+        let free = app.viewport.layout.as_ref().map(|l| l.drawable.intersect(proj.rect)).filter(|r| r.is_finite() && r.is_positive());
+        gizmo::way_into_view(proj, t.center, free.unwrap_or(proj.rect))
+    };
+    if t.translate && off != Vec3::ZERO {
+        t.center += off;
+        t.rotate = false;
+    }
+    Some(t)
 }
 
 /// Before a ring's first turn: let its angle add, or start it over on the turns so far.

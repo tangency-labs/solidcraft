@@ -11076,6 +11076,67 @@ fn perforation_omissions_are_localised_on_the_sheet() {
     assert!(words(&Status::Drawn, Some(&invalid), false)[0].contains("ungültig"));
 }
 
+/// The section is current even though two pins stayed whole. Its warning is painted
+/// on screen, stays beside Needs update, and never replaces a drawing failure.
+#[test]
+fn uncut_section_warning_is_painted_beside_the_view_without_hiding_failures() {
+    use solidcraft_engine::drawing_view::UncutBodies;
+    // This test can be the first UI call in a fresh process.
+    crate::i18n::install();
+    let ctx = egui::Context::default();
+    let bounds_mm = Aabb2 { min: Vec2::new(200.0, -150.0), max: Vec2::new(400.0, 50.0) };
+    let objects = [SheetObject { object: 7, kind: ObjectKind::View, bounds_mm, boundary_mm: None }];
+    let mut view = drawing_scene::ViewState {
+        view: 7,
+        status: Status::Drawn,
+        stats: None,
+        why: None,
+        uncut_bodies: Some(Arc::new(UncutBodies { count: 2, names: "Pin ×2".into() })),
+        cuts_nothing: false,
+        label: None,
+        hatches: Vec::new(),
+        unhatched: Vec::new(),
+        records: None,
+        left_out: None,
+    };
+    let paint = |state: &drawing_scene::ViewState, stale: &[u64]| {
+        let canvas = Rect::from_min_size(Pos2::ZERO, vec2(300.0, 180.0));
+        let input = egui::RawInput { screen_rect: Some(canvas), ..Default::default() };
+        let out = frame_on(&ctx, input, |ui| {
+            let (_, labels) = view_states(ui.painter(), &OnScreen::for_test(), std::slice::from_ref(state), stale, &objects);
+            for (rect, text, colour, id) in labels {
+                say(ui.painter(), rect, text, colour, id);
+            }
+        });
+        for shape in &out.shapes {
+            if let egui::Shape::Text(text) = &shape.shape {
+                let bounds = text.visual_bounding_rect();
+                assert!(canvas.contains_rect(bounds), "the whole label must be visible: {bounds:?} in {canvas:?}");
+            }
+        }
+        texts(&out.shapes).join(" ")
+    };
+    let current = paint(&view, &[]);
+    let stale = paint(&view, &[7]);
+    for label in [&current, &stale] {
+        assert!(label.contains("Warning — parts shown uncut"), "{label}");
+        assert!(label.contains("(2)"), "{label}");
+        assert!(label.contains("Pin ×2"), "{label}");
+    }
+    assert!(!current.contains("Needs update"), "{current}");
+    assert!(stale.contains("Needs update"), "{stale}");
+    view.status = Status::Failed("too many lines".into());
+    let failed = paint(&view, &[]);
+    assert!(failed.contains("too many lines") && !failed.contains("Pin"), "{failed}");
+    view.status = Status::Drawn;
+    let long = "W".repeat(32);
+    view.uncut_bodies = Some(Arc::new(UncutBodies { count: 1, names: long.clone() }));
+    let wrapped = paint(&view, &[]);
+    assert!(wrapped.contains("(1)") && wrapped.contains(&long), "{wrapped}");
+    view.uncut_bodies = None;
+    assert!(paint(&view, &[]).is_empty());
+}
+
 /// Without a drawing open the page shows the first-sheet start (#18159), and the control channel's
 /// sheet page is empty; outside Drawing there is none either.
 #[test]
@@ -11608,10 +11669,14 @@ fn parts_list_panel_applies_its_fields_in_one_step() {
     use solidcraft_engine::geom::table::{BALLOONED, Heading};
 
     let mut h = assembly_sheet();
+    // Tall enough to show the whole card: the cell padding is its last section.
+    h.call("ui.resize", json!({"width": 1400, "height": 1200}));
     let id = list_with_panel(&mut h);
     let before = table_of(&h, id);
     h.step(&json!({"click": {"handle": "drawing:parts_list:heading:bottom"}})).unwrap();
     retype(&mut h, "drawing:parts_list:row_height", "9");
+    retype(&mut h, "drawing:parts_list:padding_horizontal", "2.5");
+    retype(&mut h, "drawing:parts_list:padding_vertical", "0");
     h.step(&json!({"click": {"handle": "drawing:parts_list:column:mass:shown"}})).unwrap();
     retype(&mut h, "drawing:parts_list:column:name:width", "40");
     let steps = h.app.session.undo.len();
@@ -11620,6 +11685,7 @@ fn parts_list_panel_applies_its_fields_in_one_step() {
     assert_eq!(h.app.session.undo.len(), steps + 1, "one step");
     let after = table_of(&h, id);
     assert_eq!((after.table.heading, after.table.row_height_mm), (Heading::Bottom, 9.0));
+    assert_eq!((after.table.padding_horizontal_mm, after.table.padding_vertical_mm), (2.5, 0.0));
     let column = |name: &str| after.table.columns.iter().find(|c| c.name == name).unwrap().clone();
     assert!(!column("mass").printed && column("name").width_mm == Some(40.0));
     assert_eq!(after.table.columns.len(), before.table.columns.len());
@@ -11721,6 +11787,8 @@ fn parts_list_panel_renumber_closes_the_gaps_in_one_step() {
 #[test]
 fn parts_list_panel_refuses_hostile_values_without_a_step() {
     let mut h = assembly_sheet();
+    // Tall enough to show the whole card: the cell padding is its last section.
+    h.call("ui.resize", json!({"width": 1400, "height": 1200}));
     let id = list_with_panel(&mut h);
     let before = table_of(&h, id);
     let steps = h.app.session.undo.len();
@@ -11734,6 +11802,13 @@ fn parts_list_panel_refuses_hostile_values_without_a_step() {
         unchanged(&mut h, bad);
     }
     retype(&mut h, "drawing:parts_list:row_height", "7");
+    for field in ["drawing:parts_list:padding_horizontal", "drawing:parts_list:padding_vertical"] {
+        for bad in ["-1", "101", "NaN", "", "abc"] {
+            retype(&mut h, field, bad);
+            unchanged(&mut h, bad);
+        }
+        retype(&mut h, field, "1");
+    }
     for bad in ["1", "-40", "NaN", "6000"] {
         retype(&mut h, "drawing:parts_list:column:name:width", bad);
         unchanged(&mut h, bad);
@@ -14296,7 +14371,8 @@ fn a_selected_section_views_line_shows_grips_and_two_selected_show_none() {
     assert!(grips().is_empty(), "two selected: {:?}", grips());
 }
 
-/// The section's right-click menu, opened on its cutting line, flips it (#32740): one undo step.
+/// The section's right-click menu, opened on its cutting line, flips it (#32740): one undo step. The
+/// line's four rows stand in the submenu Cutting line, none of them in the first list.
 #[test]
 fn the_section_menu_flips_it() {
     let (mut h, _, section) = plate_section(full_line());
@@ -14304,8 +14380,11 @@ fn the_section_menu_flips_it() {
     let undo = h.app.session.undo.len();
     h.step(&json!({"click": on_screen(140.0, 182.0), "button": "right"})).unwrap();
     h.frames(3);
-    let rows = menu_labels(&h);
-    assert!(rows.iter().any(|row| row == "Flip direction"), "{rows:?}");
+    let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+    let submenu = menu.iter().find(|row| row.label == "Cutting line").expect("the submenu");
+    let rows: Vec<&str> = submenu.children.iter().map(|row| row.label.as_str()).collect();
+    assert_eq!(rows, ["Flip direction", "Make Horizontal", "Make Vertical", "Through View Center"]);
+    assert!(menu.iter().all(|row| !rows.contains(&row.label.as_str())), "{:?}", menu_labels(&h));
     crate::context_menu::pick(&mut h.app, "Flip direction").unwrap();
     settle(&mut h);
     let (line, letter_now, place_now) = section_kept(&h, section);

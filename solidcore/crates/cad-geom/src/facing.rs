@@ -7,11 +7,12 @@
 //! a core comes to rest in a round or two where one between the features themselves hardly moves.
 
 use crate::UnitVec3;
-use cad_values::Vec3;
+use cad_values::{Plane, Vec3};
 
 use crate::det::DetMath as _;
 use crate::helix::axial_extent;
 use crate::least::dips;
+use crate::plane_geom::PlaneGeom as _;
 use crate::vec_geom::Vec3Geom as _;
 
 /// What a feature keeps one distance from.
@@ -277,6 +278,43 @@ pub fn opposed(a: Vec3, b: Vec3) -> bool {
     a.dot(b) < 0.0
 }
 
+/// Whether all of `points` lie more than `tol` in front of `plane`, on the side its normal points
+/// to (`true`), or all more than `tol` behind it (`false`). `None` where they lie on both sides,
+/// where one is on the plane, and without points.
+pub fn all_ahead(plane: &Plane, points: &[Vec3], tol: f64) -> Option<bool> {
+    let side = |p: &Vec3| {
+        let ahead = (*p - plane.origin).dot(plane.normal());
+        (ahead.abs() > tol).then_some(ahead > 0.0)
+    };
+    let first = side(points.first()?)?;
+    points
+        .iter()
+        .all(|p| side(p) == Some(first))
+        .then_some(first)
+}
+
+/// Whether every straight way from a point of `from`, a section in `plane`, to a point of `to`
+/// goes off to one side of that plane by more than `share` of its length. The sideways steps are
+/// bounded from above, about the middle of `from`, and taken half as long again, as the control
+/// points of an arc lie farther out than the arc. `false` without points.
+pub fn runs_off(plane: &Plane, from: &[Vec3], to: &[Vec3], share: f64) -> bool {
+    if from.is_empty() || to.is_empty() {
+        return false;
+    }
+    let normal = plane.normal();
+    let middle = from.iter().fold(Vec3::ZERO, |sum, p| sum + *p) * (1.0 / from.len() as f64);
+    let off = |p: &Vec3| (*p - plane.origin).dot(normal).abs();
+    let round = from.iter().map(|p| p.dist(middle)).fold(0.0, f64::max);
+    let past = |p: &Vec3| {
+        let step = *p - middle;
+        (step - normal * step.dot(normal)).len()
+    };
+    let sideways = 1.5 * (round + to.iter().map(past).fold(0.0, f64::max));
+    // The way's own share of its length only grows with the distance off the plane.
+    let least = to.iter().map(off).fold(f64::INFINITY, f64::min);
+    least > share * (least * least + sideways * sideways).sqrt()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -290,6 +328,32 @@ mod tests {
         let x = v(1.0, 0.0, 0.0);
         assert!(opposed(x, v(-1.0, 0.0, 0.0)) && opposed(x, v(-0.1, 5.0, 0.0)));
         assert!(!opposed(x, x) && !opposed(x, v(0.0, 1.0, 0.0)) && !opposed(x, v(0.1, 5.0, 0.0)));
+    }
+
+    #[test]
+    fn points_are_ahead_of_a_plane_only_all_together() {
+        let plane = Plane::from_normal(v(0.0, 0.0, 1.0), v(0.0, 0.0, 1.0)).unwrap();
+        let (up, on, down) = (v(5.0, 0.0, 3.0), v(1.0, 1.0, 1.0), v(0.0, 2.0, 0.5));
+        assert_eq!(all_ahead(&plane, &[up, up], 1e-6), Some(true));
+        assert_eq!(all_ahead(&plane, &[down], 1e-6), Some(false));
+        for none in [&[up, down][..], &[up, on], &[on, up], &[]] {
+            assert_eq!(all_ahead(&plane, none, 1e-6), None, "{none:?}");
+        }
+        // 0.5 behind the plane is within a tolerance of 1.
+        assert_eq!(all_ahead(&plane, &[down], 1.0), None);
+    }
+
+    #[test]
+    fn a_way_runs_off_a_plane_by_its_share() {
+        let plane = Plane::from_normal(Vec3::ZERO, v(0.0, 0.0, 1.0)).unwrap();
+        let from = [v(-1.0, 0.0, 0.0), v(1.0, 0.0, 0.0)];
+        // Sideways at most 1.5 * (1 + 3) = 6, 8 off the plane: 8 of 10.
+        for up in [8.0, -8.0] {
+            let to = [v(3.0, 0.0, up), v(-3.0, 0.0, up)];
+            assert!(runs_off(&plane, &from, &to, 0.79) && !runs_off(&plane, &from, &to, 0.81));
+        }
+        assert!(!runs_off(&plane, &from, &[], 0.1) && !runs_off(&plane, &[], &from, 0.1));
+        assert!(!runs_off(&plane, &from, &from, 0.0));
     }
 
     #[test]

@@ -211,10 +211,11 @@ impl Picked {
     }
 
     /// The end of this outline line of a cylinder, as a corner of a dimension measured along `axis`,
-    /// square to it: the outermost point of one of its face's round edges ([`Picked::ends`]) on the
-    /// `high` side. Of its two ends the one toward `at`, on the view's own axes. `None` when no round
-    /// edge ends the face (a mitred or coped tube), or on a section view, where the command takes no
-    /// outermost point.
+    /// square to it: the outermost point of one of its face's round edges on the `high` side. Of its
+    /// two ends the one toward `at`, on the view's own axes. All the face's round edges count, not
+    /// only two whole rims ([`Picked::ends`]): a post that overhangs its block has a rim in several
+    /// arcs (#33143). `None` when no round edge ends the face (a mitred or coped tube), or on a
+    /// section view, where the command takes no outermost point.
     pub(super) fn outline_end(&self, app: &SolveApp, view: u64, axis: Vec2, high: bool, at: Vec2) -> Option<Value> {
         let resolved = app.session.drawing("drawing.dimension.add").ok()?.resolve_view(view).ok()?;
         if resolved.cut.is_some() {
@@ -224,7 +225,10 @@ impl Picked {
         let run = line_direction(p, q)?;
         let toward_q = along(at - (p + q) * 0.5, run) >= 0.0;
         let reach = |point: Vec3| along(resolved.basis.to_local(point), run);
-        let found = self.ends?.into_iter().filter_map(|edge| self.extreme_of(app, view, edge, axis, high));
+        let Of::Outline(face) = self.of else { return None };
+        let pick = EdgePick::Index { body: self.body.clone(), index: face };
+        let rims = app.session.doc.face_round_edges(&app.session.model, &pick, &self.path);
+        let found = rims.into_iter().filter_map(|edge| self.extreme_of(app, view, edge, axis, high));
         let best = found.max_by(|(_, a), (_, b)| if toward_q { reach(*a).total_cmp(&reach(*b)) } else { reach(*b).total_cmp(&reach(*a)) });
         best.map(|(corner, _)| corner)
     }

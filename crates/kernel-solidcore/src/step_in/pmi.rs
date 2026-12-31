@@ -9,6 +9,10 @@
 //! no place for (free state, a value per unit length, a projected zone): read without it, it would
 //! ask for something else. Text notes and callouts that are only drawn are counted, one line each.
 //!
+//! A shape aspect stands for the faces it names itself and, when it is a group or a datum feature,
+//! for those of its members ([`Aspects`]). A tolerance or a datum on more than one of them is
+//! listed with their number: the model keeps it on one, and on the first alone it would ask for less.
+//!
 //! Faces are found by the `ADVANCED_FACE` each imported face came from ([`ImportedBody::face_origin`];
 //! a file face cut into pieces on import is every piece). A `VERTEX_POINT` is the one imported
 //! vertex at its point, within that vertex's tolerance, on a body holding one of its faces. An
@@ -20,7 +24,9 @@ mod review;
 
 pub use review::step_read_callout_text;
 
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use solidcore_step::p21::{self, Entity, Exchange, Param};
 use solidcraft_kernel_api::step_export::PmiDatumIds;
@@ -59,7 +65,7 @@ pub fn step_read_pmi(text: &str, bodies: &[ImportedBody]) -> Result<ReadPmi> {
         Some(out)
     };
     for (d, id) in by_id.datums.into_iter().zip(ids.datums) {
-        if let Some(items) = map(&d.items, &format!("datum {}", d.label), &mut not_read) {
+        if let Some(items) = map(&d.items, &format!("datum {}", clip(&d.label)), &mut not_read) {
             pmi.datums.push(PmiDatum { items, ..d });
             datum_ids.datums.push(id);
         }
@@ -72,7 +78,7 @@ pub fn step_read_pmi(text: &str, bodies: &[ImportedBody]) -> Result<ReadPmi> {
         }
     }
     for (d, id) in by_id.dimensions.into_iter().zip(ids.dimensions) {
-        let what = &d.datum.as_ref().map_or_else(|| "a dimension".to_owned(), |label| format!("a dimension (datum {label})"));
+        let what = &d.datum.as_ref().map_or_else(|| "a dimension".to_owned(), |label| format!("a dimension (datum {})", clip(label)));
         let measured = match &d.measured {
             PmiMeasured::Size { size, items } => map(items, what, &mut not_read).map(|items| PmiMeasured::Size { size: *size, items }),
             PmiMeasured::PatternSize { size, features } => features
@@ -92,7 +98,11 @@ pub fn step_read_pmi(text: &str, bodies: &[ImportedBody]) -> Result<ReadPmi> {
             datum_ids.dimensions.push(id);
         }
     }
-    Ok(ReadPmi { pmi, datum_ids, not_read })
+    let table_sources = solidcore_record::step::tables::read(&ex).unwrap_or_else(|why| {
+        not_read.push(why.to_owned());
+        Vec::new()
+    });
+    Ok(ReadPmi { pmi, datum_ids, table_sources, not_read })
 }
 
 fn item_words(item: &PmiItem) -> String {
@@ -272,60 +282,10 @@ fn read_ids(ex: &Exchange) -> (StepPmi, PmiDatumIds, Vec<String>) {
     let mut not_read = Vec::new();
     let mut pmi = StepPmi::default();
     let mut ids = PmiDatumIds::default();
-    let named = |kind: &'static str| ex.entities.iter().filter(move |(_, e)| e.name() == kind).map(|(id, e)| (*id, e));
-    let ref_at = |e: &Entity, at: usize| e.params().get(at).and_then(Param::as_ref_id);
-    // Each shape aspect's items, in the order their usages were written.
-    let mut usages: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
-    for (_, u) in named("GEOMETRIC_ITEM_SPECIFIC_USAGE") {
-        if let (Some(aspect), Some(item)) = (ref_at(u, 2), ref_at(u, 4)) {
-            usages.entry(aspect).or_default().push(item);
-        }
-    }
-    // Shape aspect relationships, relating → related, in file order.
-    let mut related: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
-    for (_, r) in named("SHAPE_ASPECT_RELATIONSHIP") {
-        if let (Some(a), Some(b)) = (ref_at(r, 2), ref_at(r, 3)) {
-            related.entry(a).or_default().push(b);
-        }
-    }
-    let derived_from: BTreeMap<u64, u64> =
-        named("SHAPE_ASPECT_DERIVING_RELATIONSHIP").filter_map(|(_, r)| Some((ref_at(r, 2)?, ref_at(r, 3)?))).collect();
-    // The groups with members, found once: many tolerances can share one feature. A group can name
-    // faces of its own beside its members': never only a part of it.
-    let is_member = |id: &u64| ex.get(*id).is_some_and(|m| !m.has("DATUM"));
-    let groups: BTreeSet<u64> = related
-        .iter()
-        .filter(|(id, all)| ex.get(**id).is_some_and(|a| a.records.iter().any(|r| is_group(&r.name))) && all.iter().any(is_member))
-        .map(|(id, _)| *id)
-        .collect();
-    let items = |aspect: u64| -> std::result::Result<Vec<PmiItem>, String> {
-        let kind = ex.get(aspect).map(Entity::name).unwrap_or("");
-        if kind == "CENTRE_OF_SYMMETRY" {
-            let source = derived_from.get(&aspect).ok_or("a centre of symmetry derived from nothing")?;
-            return match usages.get(source).map(Vec::as_slice) {
-                Some([face]) if ex.get(*face).is_some_and(|f| f.name() == "ADVANCED_FACE") => {
-                    Ok(vec![PmiItem::Centre(PmiFace { body: 0, face: *face as usize })])
-                }
-                _ => Err("a centre of symmetry not derived from one face".into()),
-            };
-        }
-        if groups.contains(&aspect) {
-            return Err(format!("#{aspect} is a group of other features, which are not read yet"));
-        }
-        let list = usages.get(&aspect).ok_or_else(|| format!("#{aspect} names no face, edge or vertex"))?;
-        list.iter()
-            .map(|id| match ex.get(*id).map(Entity::name) {
-                Some("ADVANCED_FACE") => Ok(PmiItem::Face(PmiFace { body: 0, face: *id as usize })),
-                Some("EDGE_CURVE") => Ok(PmiItem::Edge(PmiEdge { body: 0, edge: *id as usize })),
-                Some("VERTEX_POINT") => Ok(PmiItem::Vertex(PmiVertex { body: 0, vertex: *id as usize })),
-                other => Err(format!("#{id} is a {} (not a face, edge or vertex)", clip(other.unwrap_or("missing entity")))),
-            })
-            .collect()
-    };
-
+    let aspects = Aspects::new(ex);
     // The `DATUM`s tied to each shape aspect, whichever way round the relationship is written.
     let mut tied: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
-    for r in ex.entities.values().filter_map(|e| e.record("SHAPE_ASPECT_RELATIONSHIP")) {
+    for r in ex.entities.values().filter(|e| !is_dimension(e)).filter_map(|e| e.record("SHAPE_ASPECT_RELATIONSHIP")) {
         let end = |at: usize| r.get(at).and_then(Param::as_ref_id);
         let (Some(a), Some(b)) = (end(2), end(3)) else { continue };
         for (aspect, datum) in [(a, b), (b, a)] {
@@ -351,7 +311,7 @@ fn read_ids(ex: &Exchange) -> (StepPmi, PmiDatumIds, Vec<String>) {
             tied.get(id).map_or_else(|| vec![(None, name())], |datums| datums.iter().map(|d| (Some(*d), letters(*d))).collect());
         for (datum, label) in datums {
             tried.extend(datum);
-            match items(*id) {
+            match aspects.one_item(*id) {
                 _ if label.is_empty() => not_read.push(format!("datum feature #{id}: it has no datum letters")),
                 _ if too_long(label) => not_read.push(format!("{}: {TOO_LONG}", record_words("datum", &clip(label), *id))),
                 Ok(items) => {
@@ -365,6 +325,7 @@ fn read_ids(ex: &Exchange) -> (StepPmi, PmiDatumIds, Vec<String>) {
     for (id, t) in ex.entities.iter().filter(|(_, t)| is_datum_target(t)) {
         // The target's number: its own attribute, after the four every shape aspect has.
         let number = t.record("DATUM_TARGET").filter(|_| t.is_complex()).map_or(t.params().get(4), <[Param]>::first);
+        // Many targets can share one datum, so none of them copies letters of megabytes.
         let datum = datum_of(*id);
         tried.extend(datum);
         let target = clip(datum.map_or("", letters)) + &clip(number.and_then(Param::as_str).unwrap_or(""));
@@ -377,12 +338,19 @@ fn read_ids(ex: &Exchange) -> (StepPmi, PmiDatumIds, Vec<String>) {
         let label = datum.map(letters);
         let what = label.map_or_else(|| format!("dimension #{id}"), |label| format!("dimension #{id} (datum {})", clip(label)));
         let long = label.filter(|label| too_long(label));
-        match dimension(ex, *id, e, &items, &related, label.filter(|_| long.is_none()).map(str::to_owned)) {
-            Ok(d) => {
+        match dimension(ex, *id, e, &aspects, label.filter(|_| long.is_none()).map(str::to_owned)) {
+            Ok(mut d) => {
                 // The size reads without the datum on it, which has a line of its own.
                 not_read.extend(long.map(|label| format!("{}: {TOO_LONG}", record_words("datum", &clip(label), *id))));
+                // The datum of a size on several faces is one on several faces, too.
+                if let Some(label) = &d.datum
+                    && let Err(why) = aspects.one_item(*id)
+                {
+                    not_read.push(format!("datum {label}: {why}"));
+                    d.datum = None;
+                }
+                ids.dimensions.push(datum.filter(|_| d.datum.is_some()));
                 pmi.dimensions.push(d);
-                ids.dimensions.push(datum.filter(|_| long.is_none()));
             }
             Err(why) => not_read.push(format!("{what}: {why}")),
         }
@@ -399,7 +367,7 @@ fn read_ids(ex: &Exchange) -> (StepPmi, PmiDatumIds, Vec<String>) {
 
     let about = about_tolerances(ex);
     for (id, e) in ex.entities.iter().filter(|(_, e)| is_tolerance(e)) {
-        match tolerance(ex, e, about.get(id), &items) {
+        match tolerance(ex, e, about.get(id), &aspects) {
             Ok((t, datums)) => {
                 pmi.tolerances.push(t);
                 ids.tolerances.push(datums);
@@ -413,6 +381,197 @@ fn read_ids(ex: &Exchange) -> (StepPmi, PmiDatumIds, Vec<String>) {
     }
     not_read.extend(notes_and_drawings(ex));
     (pmi, ids, not_read)
+}
+
+/// The most members or faces one group is followed to, and the most groups inside each other: a
+/// file with more is damaged, or names more than anyone could check.
+const GROUP_LIMIT: usize = 4096;
+const GROUP_DEPTH: usize = 16;
+/// The most members and faces followed in one file, so a small file of many large groups that share
+/// their members can't hold the import up.
+const FILE_LIMIT: usize = 1 << 20;
+
+/// What an aspect stands for, and whether it or one of its members means all around that; or why
+/// that is not known.
+type Known = std::result::Result<(Rc<[PmiItem]>, bool), String>;
+
+/// The file's shape aspects: the faces, edges and vertices each names, and the members of each.
+struct Aspects<'a> {
+    ex: &'a Exchange,
+    /// Aspect → what its usages name, in the order they were written.
+    usages: BTreeMap<u64, Vec<u64>>,
+    /// Shape aspect relationships, relating → related, in file order, each once, but for those to
+    /// a datum or a datum target.
+    related: BTreeMap<u64, Vec<u64>>,
+    /// Centre of symmetry → the aspect it is derived from.
+    derived_from: BTreeMap<u64, u64>,
+    /// What each aspect was followed to: many tolerances can share one group.
+    known: RefCell<BTreeMap<u64, Known>>,
+    /// How much of [`FILE_LIMIT`] is left.
+    left: Cell<usize>,
+}
+
+/// What following a group has come to so far.
+#[derive(Default)]
+struct Followed {
+    aspects: BTreeSet<u64>,
+    seen: BTreeSet<PmiItem>,
+    items: Vec<PmiItem>,
+    around: bool,
+}
+
+impl<'a> Aspects<'a> {
+    fn new(ex: &'a Exchange) -> Self {
+        let ref_at = |p: &[Param], at: usize| p.get(at).and_then(Param::as_ref_id);
+        let mut usages: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+        let mut related: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+        let mut derived_from = BTreeMap::new();
+        let mut links = BTreeSet::new();
+        for e in ex.entities.values() {
+            // A callout's link to its aspect is a usage too, but names no face.
+            let is_usage = |r: &p21::Record| matches!(r.name.as_str(), "GEOMETRIC_ITEM_SPECIFIC_USAGE" | "ITEM_IDENTIFIED_REPRESENTATION_USAGE");
+            if e.records.iter().any(is_usage) && !e.records.iter().any(|r| r.name.starts_with("DRAUGHTING_MODEL_ITEM_ASSOCIATION")) {
+                // One item, or a set or list of them. What is not an entity has no id (0): it is
+                // found missing, so the aspect never reads as less than it names.
+                let p = e.record("ITEM_IDENTIFIED_REPRESENTATION_USAGE").unwrap_or(e.params());
+                if let (Some(aspect), Some(item)) = (ref_at(p, 2), p.get(4)) {
+                    let named = if let Param::Typed(_, items) = item { items.as_slice() } else { std::slice::from_ref(item) };
+                    let ids = named.iter().flat_map(|i| i.as_list().unwrap_or(std::slice::from_ref(i))).map(|i| i.as_ref_id().unwrap_or(0));
+                    usages.entry(aspect).or_default().extend(ids);
+                }
+            } else if e.name() == "SHAPE_ASPECT_DERIVING_RELATIONSHIP" {
+                if let (Some(derived), Some(source)) = (ref_at(e.params(), 2), ref_at(e.params(), 3)) {
+                    derived_from.insert(derived, source);
+                }
+            } else if let Some(p) = e.record("SHAPE_ASPECT_RELATIONSHIP").filter(|_| !is_dimension(e))
+                && let (Some(a), Some(b)) = (ref_at(p, 2), ref_at(p, 3))
+                && links.insert((a, b))
+            {
+                related.entry(a).or_default().push(b);
+            }
+        }
+        // Every tolerance and dimension on a group looks through its members: keep only those.
+        for all in related.values_mut() {
+            all.retain(|m| !ex.get(*m).is_some_and(|m| m.has("DATUM") || is_datum_target(m)));
+        }
+        Self { ex, usages, related, derived_from, known: RefCell::default(), left: Cell::new(FILE_LIMIT) }
+    }
+
+    /// The aspects `aspect` stands for: a group's, or a datum feature's own (CAx-IF PMI practice
+    /// 4.1, 6.4 and 6.5.2). Its datum and its targets are not among them.
+    fn members(&self, aspect: u64) -> impl Iterator<Item = u64> {
+        let has_members = self.ex.get(aspect).is_some_and(|a| a.records.iter().any(|r| is_group(&r.name) || r.name.ends_with("DATUM_FEATURE")));
+        self.related.get(&aspect).filter(|_| has_members).into_iter().flatten().copied()
+    }
+
+    /// Every face, edge and vertex `aspect` stands for, its own and its members', each once; or
+    /// why they are not all known.
+    fn known(&self, aspect: u64) -> Known {
+        if let Some(known) = self.known.borrow().get(&aspect) {
+            return known.clone();
+        }
+        let mut found = Followed::default();
+        let known = self.follow(aspect, &mut Vec::new(), &mut found).map(|()| (Rc::from(found.items), found.around));
+        self.known.borrow_mut().insert(aspect, known.clone());
+        known
+    }
+
+    /// [`Self::known`], for a dimension to keep.
+    fn items(&self, aspect: u64) -> std::result::Result<Vec<PmiItem>, String> {
+        let (known, _) = self.known(aspect)?;
+        self.spend(aspect, known.len())?;
+        Ok(known.to_vec())
+    }
+
+    fn spend(&self, aspect: u64, n: usize) -> std::result::Result<(), String> {
+        self.left.set(self.left.get().checked_sub(n).ok_or_else(|| too_large(aspect))?);
+        Ok(())
+    }
+
+    fn follow(&self, aspect: u64, path: &mut Vec<u64>, found: &mut Followed) -> std::result::Result<(), String> {
+        if path.contains(&aspect) {
+            return Err(format!("#{aspect} is a group that is a member of itself"));
+        }
+        if !found.aspects.insert(aspect) {
+            return Ok(());
+        }
+        let has = |kind: &str| self.ex.get(aspect).is_some_and(|a| a.has(kind));
+        found.around |= has("ALL_AROUND_SHAPE_ASPECT");
+        if has("CENTRE_OF_SYMMETRY") {
+            let source = self.derived_from.get(&aspect).ok_or("a centre of symmetry derived from nothing")?;
+            return match self.usages.get(source).map(Vec::as_slice) {
+                Some([face]) if self.ex.get(*face).is_some_and(|f| f.name() == "ADVANCED_FACE") => {
+                    found.add(PmiItem::Centre(PmiFace { body: 0, face: *face as usize }));
+                    Ok(())
+                }
+                _ => Err("a centre of symmetry not derived from one face".into()),
+            };
+        }
+        if has("BETWEEN_SHAPE_ASPECT") {
+            return Err(format!("#{aspect} runs between two ends, which are not read yet"));
+        }
+        let own = self.usages.get(&aspect).map_or(&[][..], Vec::as_slice);
+        self.spend(aspect, own.len())?;
+        for id in own {
+            found.add(match self.ex.get(*id).map(Entity::name) {
+                Some("ADVANCED_FACE") => PmiItem::Face(PmiFace { body: 0, face: *id as usize }),
+                Some("EDGE_CURVE") => PmiItem::Edge(PmiEdge { body: 0, edge: *id as usize }),
+                Some("VERTEX_POINT") => PmiItem::Vertex(PmiVertex { body: 0, vertex: *id as usize }),
+                other => return Err(format!("#{id} is a {} (not a face, edge or vertex)", clip(other.unwrap_or("missing entity")))),
+            });
+        }
+        let mut empty = own.is_empty();
+        path.push(aspect);
+        for member in self.members(aspect) {
+            if path.len() > GROUP_DEPTH || found.aspects.len().max(found.items.len()) > GROUP_LIMIT {
+                return Err(too_large(aspect));
+            }
+            self.spend(aspect, 1)?;
+            self.follow(member, path, found)?;
+            empty = false;
+        }
+        path.pop();
+        if !empty {
+            return Ok(());
+        }
+        let group = self.ex.get(aspect).is_some_and(|a| a.records.iter().any(|r| is_group(&r.name)));
+        Err(if group { format!("#{aspect} is a group with no members") } else { format!("#{aspect} names no face, edge or vertex") })
+    }
+
+    /// The one item a tolerance or a datum on `aspect` goes on, or how many it is on.
+    fn one_item(&self, aspect: u64) -> std::result::Result<Vec<PmiItem>, String> {
+        let (items, around) = self.known(aspect)?;
+        if items.len() == 1 && !around {
+            return Ok(items.to_vec());
+        }
+        let kind = if items.iter().all(|i| matches!(i, PmiItem::Face(_))) {
+            "face"
+        } else if items.iter().all(|i| matches!(i, PmiItem::Edge(_))) {
+            "edge"
+        } else {
+            "item"
+        };
+        let on = count(items.len(), kind);
+        Err(if around && !self.ex.get(aspect).is_some_and(|a| a.has("ALL_AROUND_SHAPE_ASPECT")) {
+            format!("it is on {on} with an all around condition, which SolidCraft can't keep yet")
+        } else if around {
+            format!("it is all around {on}, which SolidCraft can't keep yet")
+        } else {
+            format!("it is on {on}, and SolidCraft can't keep more than one yet")
+        })
+    }
+}
+
+fn too_large(aspect: u64) -> String {
+    format!("#{aspect} has too many members or levels to follow")
+}
+
+impl Followed {
+    fn add(&mut self, item: PmiItem) {
+        if self.seen.insert(item) {
+            self.items.push(item);
+        }
+    }
 }
 
 /// Whether a shape aspect of this kind stands for other shape aspects.
@@ -542,7 +701,6 @@ fn notes_and_drawings(ex: &Exchange) -> Vec<String> {
     let parts: BTreeSet<u64> = contents.values().flatten().copied().collect();
     let linked = |d: &u64| semantic.contains(d) || texts.contains_key(d);
     let drawn = drawings.iter().filter(|&d| !parts.contains(d) && !linked(d) && !contents.get(d).into_iter().flatten().any(linked)).count();
-    let count = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
     let mut out = Vec::new();
     if !notes.is_empty() {
         out.push(format!("{}: notes are not brought in from STEP yet", count(notes.len(), "text note")));
@@ -667,6 +825,11 @@ fn modifiers(params: &[Param]) -> (Option<PmiMaterial>, Vec<String>) {
     (kept, lost)
 }
 
+/// `1 face`, `2 faces`.
+fn count(n: usize, one: &str) -> String {
+    format!("{n} {one}{}", if n == 1 { "" } else { "s" })
+}
+
 /// The most characters of a name from the file in a message, and the most letters a datum is read
 /// with (SolidCraft's own have one or two).
 const NAME_LEN: usize = 60;
@@ -788,17 +951,9 @@ fn measure(ex: &Exchange, id: u64) -> std::result::Result<(f64, String, bool), S
     Ok((value * scale, name, angle))
 }
 
-type Items<'a> = dyn Fn(u64) -> std::result::Result<Vec<PmiItem>, String> + 'a;
-
-fn dimension(
-    ex: &Exchange,
-    id: u64,
-    e: &Entity,
-    items: &Items,
-    related: &BTreeMap<u64, Vec<u64>>,
-    datum: Option<String>,
-) -> std::result::Result<PmiDimension, String> {
+fn dimension(ex: &Exchange, id: u64, e: &Entity, aspects: &Aspects, datum: Option<String>) -> std::result::Result<PmiDimension, String> {
     let p = e.params();
+    let is_pattern = |aspect: u64| ex.get(aspect).is_some_and(|a| a.has("COMPOSITE_GROUP_SHAPE_ASPECT"));
     let size_of = |name: Option<&str>| match name {
         Some("diameter") => Ok(PmiSize::Diameter),
         Some("radius") => Ok(PmiSize::Radius),
@@ -806,21 +961,27 @@ fn dimension(
     };
     let kind = if e.is_complex() { "" } else { e.name() };
     let measured = match kind {
-        "DIMENSIONAL_SIZE_WITH_DATUM_FEATURE" => PmiMeasured::Size { size: size_of(p.get(5).and_then(Param::as_str))?, items: items(id)? },
+        "DIMENSIONAL_SIZE_WITH_DATUM_FEATURE" => PmiMeasured::Size { size: size_of(p.get(5).and_then(Param::as_str))?, items: aspects.items(id)? },
         "DIMENSIONAL_SIZE" => {
             let size = size_of(p.get(1).and_then(Param::as_str))?;
             let aspect = p.first().and_then(Param::as_ref_id).ok_or("no shape aspect")?;
-            if ex.get(aspect).is_some_and(|a| a.name() == "COMPOSITE_GROUP_SHAPE_ASPECT") {
-                let members = related.get(&aspect).ok_or("a pattern of features with no features")?;
-                PmiMeasured::PatternSize { size, features: members.iter().map(|m| items(*m)).collect::<std::result::Result<_, _>>()? }
+            let items = aspects.items(aspect)?;
+            let members: Vec<u64> = aspects.members(aspect).filter(|_| is_pattern(aspect)).collect();
+            if members.len() < 2 {
+                PmiMeasured::Size { size, items }
+            } else if aspects.usages.contains_key(&aspect) {
+                return Err("a pattern of features with faces of its own".into());
             } else {
-                PmiMeasured::Size { size, items: items(aspect)? }
+                PmiMeasured::PatternSize { size, features: members.iter().map(|m| aspects.items(*m)).collect::<std::result::Result<_, _>>()? }
             }
         }
         "DIMENSIONAL_LOCATION" | "ANGULAR_LOCATION" => {
             let (from, to) = (p.get(2).and_then(Param::as_ref_id), p.get(3).and_then(Param::as_ref_id));
             let (Some(from), Some(to)) = (from, to) else { return Err("a location without its two ends".into()) };
-            let (from, to) = (items(from)?, items(to)?);
+            if is_pattern(from) || is_pattern(to) {
+                return Err("a location of several features at once is not read yet".into());
+            }
+            let (from, to) = (aspects.items(from)?, aspects.items(to)?);
             if kind == "ANGULAR_LOCATION" {
                 PmiMeasured::Angle { from, to }
             } else if p.first().and_then(Param::as_str) == Some("linear distance") {
@@ -900,7 +1061,7 @@ fn dimension(
 }
 
 /// A geometric tolerance, and the `DATUM` each of its datums is.
-fn tolerance(ex: &Exchange, e: &Entity, about: Option<&About>, items: &Items) -> std::result::Result<(PmiTolerance, Vec<u64>), String> {
+fn tolerance(ex: &Exchange, e: &Entity, about: Option<&About>, aspects: &Aspects) -> std::result::Result<(PmiTolerance, Vec<u64>), String> {
     let kind = e.records.iter().find_map(|r| tolerance_kind(&r.name)).ok_or("its characteristic is not one this reader knows")?;
     let gt = e.record("GEOMETRIC_TOLERANCE").unwrap_or(e.params());
     // What it asks for beyond a characteristic, a value, a zone's shape, Ⓜ or Ⓛ and datums: a
@@ -944,7 +1105,7 @@ fn tolerance(ex: &Exchange, e: &Entity, about: Option<&About>, items: &Items) ->
         return Err("its magnitude is not a length".into());
     }
     let aspect = gt.get(3).and_then(Param::as_ref_id).ok_or("no toleranced feature")?;
-    let toleranced = items(aspect)?;
+    let toleranced = aspects.one_item(aspect)?;
     // The datum system: a simple instance of a kind with datums carries it after the inherited
     // attributes; a complex one in its datum reference record.
     let systems = match e.record("GEOMETRIC_TOLERANCE_WITH_DATUM_REFERENCE") {
