@@ -1,0 +1,1 @@
+offset: a Shell whose walls meet in a curve with a tiny kink draws that curve again within its tolerance instead of being refused

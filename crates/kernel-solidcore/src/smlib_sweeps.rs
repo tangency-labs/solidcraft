@@ -4499,7 +4499,7 @@ mod imp {
             (plane, pieces(numbered.loops()), path)
         }
 
-        /// A round tube's corner is new only where it leaves one wall a segment and shells; else it
+        /// A round tube's corner is new only where it leaves one wall a segment; else it
         /// is the plane mitre, whatever SMLib makes of that.
         #[test]
         fn a_round_tube_corner_leaves_no_more_faces_than_its_mitre_and_shells() {
@@ -4517,9 +4517,38 @@ mod imp {
             }
         }
 
-        /// Its walls meet where they are equally far from both sides of the path, so its volume is
-        /// known from the plane alone: at each level across the section, toward the arc's centre,
-        /// the wall is as long as the line and the arc beside the path up to where those two cross.
+        /// The volume of a [`kinked_tube`]. Its walls meet where they are equally far from both sides
+        /// of the path, so it is known from the plane alone: at each level across the section, toward
+        /// the arc's centre, the wall is as long as the line and the arc beside the path up to where
+        /// those two cross.
+        fn tube_volume(r: f64, radius: f64, corner: f64, turn: f64) -> f64 {
+            let (t, turned) = (corner.to_radians(), turn.to_radians());
+            let length = |level: f64| {
+                let (out, up) = (radius - level, radius * t.det_cos() - level);
+                let across = (out * out - up * up).sqrt();
+                let ahead = up.det_atan2(across) - (0.5 * std::f64::consts::PI - t);
+                80.0 + across - radius * t.det_sin() + out * (turned + ahead)
+            };
+            // Simpson's rule over the section, level = r sin(a): its chord there is 2 r cos(a).
+            let n = 200_u32;
+            let step = std::f64::consts::PI / f64::from(n);
+            let sum: f64 = (0..=n)
+                .map(|i| {
+                    let a = f64::from(i) * step - 0.5 * std::f64::consts::PI;
+                    let weight = if i == 0 || i == n {
+                        1.0
+                    } else if i % 2 == 1 {
+                        4.0
+                    } else {
+                        2.0
+                    };
+                    let chord = r * a.det_cos();
+                    weight * 2.0 * chord * chord * length(r * a.det_sin())
+                })
+                .sum();
+            sum * step / 3.0
+        }
+
         #[test]
         fn a_round_tube_corner_has_the_volume_of_its_walls_up_to_where_they_cross() {
             for (r, radius, corner, turn) in [(2.0, 20.0, 30.0, 60.0), (3.0, 12.0, 15.0, 80.0), (4.0, 30.0, 50.0, 40.0)] {
@@ -4529,32 +4558,28 @@ mod imp {
                 assert!(round_cuts(&path[..1], &path[1..], r, leads, [0.0; 2]).is_some(), "{what}: the cut is known");
                 let body = sweep(&plane, &pieces, &path, false).unwrap();
                 assert_eq!(body.face_count(), 4, "{what}");
-                let (t, turned) = (corner.to_radians(), turn.to_radians());
-                let length = |level: f64| {
-                    let (out, up) = (radius - level, radius * t.det_cos() - level);
-                    let across = (out * out - up * up).sqrt();
-                    let ahead = up.det_atan2(across) - (0.5 * std::f64::consts::PI - t);
-                    80.0 + across - radius * t.det_sin() + out * (turned + ahead)
-                };
-                // Simpson's rule over the section, level = r sin(a): its chord there is 2 r cos(a).
-                let n = 200_u32;
-                let step = std::f64::consts::PI / f64::from(n);
-                let sum: f64 = (0..=n)
-                    .map(|i| {
-                        let a = f64::from(i) * step - 0.5 * std::f64::consts::PI;
-                        let weight = if i == 0 || i == n {
-                            1.0
-                        } else if i % 2 == 1 {
-                            4.0
-                        } else {
-                            2.0
-                        };
-                        let chord = r * a.det_cos();
-                        weight * 2.0 * chord * chord * length(r * a.det_sin())
-                    })
-                    .sum();
-                let volume = sum * step / 3.0;
+                let volume = tube_volume(r, radius, corner, turn);
                 let got = crate::measure(&body).unwrap().volume;
+                assert!((got - volume).abs() < 1e-6 * volume, "{what}: {got} for {volume}");
+            }
+        }
+
+        /// Where the walls of a shelled tube meet, the kernel can draw their curve with a kink the
+        /// check refuses. The Shell draws it again within its tolerance, so the tube gets its wall:
+        /// the tube less a thinner one along the same path.
+        #[test]
+        fn a_round_tube_shells_where_its_walls_meet_in_a_kinked_curve() {
+            for (r, radius, corner, turn, wall) in [(6.0, 15.0, 30.0, 45.0, 1.8), (6.0, 30.0, 30.0, 87.43, 3.0)] {
+                let what = format!("r {r}, arc {radius}, {corner} deg, turn {turn}, wall {wall}");
+                let (_, pieces, [line, arc]) = kinked_tube(r, radius, corner, turn);
+                let path = [arc.reversed(), line.reversed()];
+                let (from, to) = (path[0].start(), path[1].end());
+                let plane = Plane { origin: from, x: Vec3::Z.cross(path[0].tangents().unwrap().0), y: Vec3::Z };
+                let body = sweep(&plane, &pieces, &path, false).unwrap();
+                assert_eq!(body.face_count(), 4, "{what}");
+                let shelled = crate::shell(&body, &[from, to], wall).unwrap_or_else(|e| panic!("{what}: {e}"));
+                let volume = tube_volume(r, radius, corner, turn) - tube_volume(r - wall, radius, corner, turn);
+                let got = crate::measure(&shelled).unwrap().volume;
                 assert!((got - volume).abs() < 1e-6 * volume, "{what}: {got} for {volume}");
             }
         }
