@@ -1401,7 +1401,7 @@ fn without_corner(kernel: &Kernel, ring: Vec<OutlineCorner>, at: Point3) -> Vec<
 
 /// A stretch of a line that a sheet has a side along: its ends along the line, and the unit
 /// direction from it into the sheet.
-type Stretch = (f64, f64, Vec3);
+type SideOnLine = (f64, f64, Vec3);
 
 /// The pairs of `sheets` (each its corners in order) to be sewn to each other before the rest, each
 /// two indices, the lower first. A sewing joins two edges at a time, so where three sheets end on
@@ -1457,15 +1457,15 @@ pub fn sewn_first(kernel: &Kernel, sheets: &[(Vec<Point3>, bool)]) -> Result<Vec
             read.push((a, u));
             let mine = on_the_line(wall, (a, u), zone);
             // Each other sheet's sides along this one's.
-            let mut beside: Vec<(usize, Vec<Stretch>)> = Vec::new();
+            let mut beside: Vec<(usize, Vec<SideOnLine>)> = Vec::new();
             for (s, (corners, _)) in sheets.iter().enumerate().filter(|(s, _)| *s != w) {
                 let theirs = shared(kernel, &mine, &on_the_line(corners, (a, u), zone), zone)?;
                 if !theirs.is_empty() {
                     beside.push((s, theirs));
                 }
             }
-            let mut pairs: Vec<(f64, [usize; 2], Vec<Stretch>, usize)> = Vec::new();
-            let along = |on: &[Stretch]| on.iter().map(|(from, to, _)| to - from).sum::<f64>();
+            let mut pairs: Vec<(f64, [usize; 2], Vec<SideOnLine>, usize)> = Vec::new();
+            let along = |on: &[SideOnLine]| on.iter().map(|(from, to, _)| to - from).sum::<f64>();
             for (at, (x, on_x)) in beside.iter().enumerate() {
                 for (y, on_y) in beside.iter().skip(at + 1) {
                     let pieces = shared(kernel, on_x, on_y, zone)?;
@@ -1485,7 +1485,7 @@ pub fn sewn_first(kernel: &Kernel, sheets: &[(Vec<Point3>, bool)]) -> Result<Vec
             }
             pairs.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
             // The pieces two sheets are to be sewn along already.
-            let mut taken: Vec<Stretch> = Vec::new();
+            let mut taken: Vec<SideOnLine> = Vec::new();
             for (_, pair, pieces, least) in pairs {
                 let mut left = Vec::new();
                 for piece in pieces {
@@ -1506,7 +1506,7 @@ pub fn sewn_first(kernel: &Kernel, sheets: &[(Vec<Point3>, bool)]) -> Result<Vec
 }
 
 /// The sides of `corners` along the line through `on` with the unit direction `u`, within `zone`.
-fn on_the_line(corners: &[Point3], (on, u): (Point3, Vec3), zone: f64) -> Vec<Stretch> {
+fn on_the_line(corners: &[Point3], (on, u): (Point3, Vec3), zone: f64) -> Vec<SideOnLine> {
     let turn = turned_about(corners);
     let off = |p: Point3| (p - on).cross(u).length();
     sides_of(corners)
@@ -1530,10 +1530,10 @@ const HELD_AT_ONCE: usize = 256;
 /// [`SolidError::Cancelled`] when the token is set.
 fn shared(
     kernel: &Kernel,
-    mine: &[Stretch],
-    theirs: &[Stretch],
+    mine: &[SideOnLine],
+    theirs: &[SideOnLine],
     zone: f64,
-) -> Result<Vec<Stretch>> {
+) -> Result<Vec<SideOnLine>> {
     let mut out = Vec::new();
     for (from, to, _) in mine {
         for some in theirs.chunks(HELD_AT_ONCE) {
@@ -4157,7 +4157,7 @@ mod tests {
         }
         assert_eq!(sewn_first(&polled(15), &slotted).unwrap(), [[0, 1]]);
         // One stretch along 1000 others is held against them 256 at a time: 4 polls.
-        let others: Vec<Stretch> = (0..1000_u32)
+        let others: Vec<SideOnLine> = (0..1000_u32)
             .map(|i| (f64::from(i), f64::from(i) + 0.5, v(0.0, 1.0, 0.0)))
             .collect();
         let long_one = [(0.0, 1000.0, v(0.0, -1.0, 0.0))];
