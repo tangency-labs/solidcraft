@@ -43,12 +43,63 @@ impl VariableUnit {
     }
 }
 
+/// The coordinates an equation curve's formulas give (#35574). The formulas keep their places: the
+/// first is in `x`, the second in `y` and the third in `z`, whatever they are called.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Coordinates {
+    /// x, y and z.
+    #[default]
+    Cartesian,
+    /// rho, the distance from the z axis; phi, the angle about it from x; and z. Without z(t) the
+    /// curve is on the sketch plane, in polar coordinates.
+    Cylindrical,
+    /// r, the distance from the origin; theta, the angle from the z axis; and phi, the angle about
+    /// it from x. Always a 3D curve.
+    Spherical,
+}
+
+impl Coordinates {
+    /// The word a command or a design spells it with.
+    pub fn parse(word: &str) -> Option<Coordinates> {
+        match word {
+            "cartesian" => Some(Coordinates::Cartesian),
+            "cylindrical" => Some(Coordinates::Cylindrical),
+            "spherical" => Some(Coordinates::Spherical),
+            _ => None,
+        }
+    }
+
+    /// What the three formulas give, in order.
+    pub fn names(self) -> [&'static str; 3] {
+        match self {
+            Coordinates::Cartesian => ["x", "y", "z"],
+            Coordinates::Cylindrical => ["rho", "phi", "z"],
+            Coordinates::Spherical => ["r", "theta", "phi"],
+        }
+    }
+
+    /// Which of the three formulas give an angle; the others give a length.
+    pub fn angles(self) -> [bool; 3] {
+        match self {
+            Coordinates::Cartesian => [false, false, false],
+            Coordinates::Cylindrical => [false, true, false],
+            Coordinates::Spherical => [false, true, true],
+        }
+    }
+
+    pub fn is_cartesian(&self) -> bool {
+        *self == Coordinates::Cartesian
+    }
+}
+
 /// A curve drawn from formulas: x(t) and y(t) over t from `start` to `end`, or (with `x` left
 /// out) the explicit y = f(x) over x from `start` to `end`. The formulas use the design's
 /// expression language and parameters. The variable is a plain number unless `variable_unit`
 /// says otherwise. Plain angles read degrees unless `radians_trig` preserves the older radians
 /// convention. A formula's result without a unit is in the design's length unit. A `z` formula
-/// (#12662) lifts the curve off the plane into a 3D curve.
+/// (#12662) lifts the curve off the plane into a 3D curve. In cylindrical or spherical
+/// `coordinates` (#35574) the three formulas give distances and angles instead of x, y and z.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EquationCurve {
     /// The fit point spline it places (a curve id of the sketch), or the drawn 3D curve it
@@ -77,11 +128,20 @@ pub struct EquationCurve {
     /// Whether plain angles in the formulas use the old radians convention (#19630).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub radians_trig: bool,
+    /// The length unit the curve's plain numbers are in ("in", "mm"), when it is not the
+    /// design's: set on a curve brought from a design in another unit, so that it keeps its size.
+    /// `None`: the design's unit, whatever that is now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub units: Option<String>,
+    /// What the formulas give. Left out of the file for x, y and z.
+    #[serde(default, skip_serializing_if = "Coordinates::is_cartesian")]
+    pub coordinates: Coordinates,
 }
 
 /// The sketch's saved list contains the original flat records for radians curves and tagged
 /// records for degrees curves. Old readers must not mistake a degrees curve for a radians
-/// curve just because they recognise all its formula fields.
+/// curve just because they recognise all its formula fields, nor a distance or an angle for x or
+/// y: a curve in cylindrical or spherical coordinates has a tag of its own (#35574).
 pub(crate) mod saved_equations {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -91,11 +151,16 @@ pub(crate) mod saved_equations {
     #[serde(untagged)]
     enum Saved<T> {
         Degrees { degrees: T },
+        Polar { polar: T },
         Radians(T),
     }
 
     pub fn serialize<S: Serializer>(curves: &[EquationCurve], s: S) -> Result<S::Ok, S::Error> {
-        s.collect_seq(curves.iter().map(|curve| if curve.radians_trig { Saved::Radians(curve) } else { Saved::Degrees { degrees: curve } }))
+        s.collect_seq(curves.iter().map(|curve| match curve {
+            EquationCurve { coordinates, .. } if !coordinates.is_cartesian() => Saved::Polar { polar: curve },
+            EquationCurve { radians_trig: true, .. } => Saved::Radians(curve),
+            _ => Saved::Degrees { degrees: curve },
+        }))
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<EquationCurve>, D::Error> {
@@ -106,6 +171,8 @@ pub(crate) mod saved_equations {
                     degrees.radians_trig = false;
                     degrees
                 }
+                // Its own mark says how it reads plain angles.
+                Saved::Polar { polar } => polar,
                 Saved::Radians(mut curve) => {
                     // An old reader can add a flat curve without a mark while saving a newer file.
                     curve.radians_trig = true;
@@ -120,6 +187,13 @@ impl EquationCurve {
     /// The name the formulas use for the curve's variable.
     pub fn variable(&self) -> &'static str {
         if self.x.is_some() { "t" } else { "x" }
+    }
+
+    /// Whether `name` in the formula [`EquationCurve::list`] calls `what` is the curve's variable,
+    /// not a parameter. The start and end of the range are read without the variable, so a
+    /// parameter of its name is what they refer to.
+    pub fn hides(&self, what: &str, name: &str) -> bool {
+        name == self.variable() && !matches!(what, "Curve Start" | "Curve End")
     }
 
     /// Whether the curve leaves the sketch plane (it has a `z` formula, #12662).
@@ -283,13 +357,7 @@ impl Sketch {
         if self.wires.get(index).is_none_or(|w| w.link.is_some()) {
             return Err(SketchError::Invalid("a linked 3D curve is not an equation curve".into()));
         }
-        let pts = crate::wire::drawn_polyline(at)?;
-        self.wire_budget_for(Some(index), pts.len(), at.len())?;
-        if let Some(w) = self.wires.get_mut(index) {
-            w.fit = at.to_vec();
-            w.arc = None;
-            w.pts = pts;
-        }
+        self.set_equation_wire_fit(index, at)?;
         equation.curve = wire.to_string();
         self.equations.retain(|e| e.curve != wire);
         self.equations.push(equation);
@@ -313,14 +381,46 @@ impl Sketch {
         Ok(())
     }
 
-    /// The equation curves' formulas, each with the curve's variable: a parameter of that name
-    /// is hidden from the formulas by it, so a rename of it must not touch them.
+    /// Place a 3D equation curve on a new fit of its formulas, which may take another number of
+    /// points. A 3D constraint names a fit point by its index, so only a curve that no 3D
+    /// constraint names takes another number; the others keep theirs
+    /// ([`Sketch::place_equation_wire_points`]).
+    pub fn refit_equation_wire(&mut self, wire: usize, at: &[Vec3]) -> Result<()> {
+        let Some(w) = self.wires.get(wire).filter(|w| w.link.is_none() && !w.fit.is_empty()) else {
+            return Err(SketchError::Invalid("unknown 3D curve".into()));
+        };
+        if w.fit.len() == at.len() {
+            return self.place_equation_wire_points(wire, at);
+        }
+        if self.wire_constraints.iter().any(|c| c.kind.wires().contains(&w.id.as_str())) {
+            return Err(SketchError::Invalid("a 3D constraint holds the equation curve's point count".into()));
+        }
+        self.set_equation_wire_fit(wire, at)
+    }
+
+    /// Give drawn 3D curve `wire` the fit points `at`, however many, and its polyline made from
+    /// them, within the sketch's budget of 3D points.
+    fn set_equation_wire_fit(&mut self, wire: usize, at: &[Vec3]) -> Result<()> {
+        let pts = crate::wire::drawn_polyline(at)?;
+        self.wire_budget_for(Some(wire), pts.len(), at.len())?;
+        if let Some(w) = self.wires.get_mut(wire) {
+            w.fit = at.to_vec();
+            w.arc = None;
+            w.pts = pts;
+        }
+        Ok(())
+    }
+
+    /// The equation curves' formulas, each with the name hidden from it: the curve's variable for
+    /// x, y and z (a rename of a parameter of that name must not touch them), and none for the
+    /// range's start and end, which are read without it.
     pub fn equation_exprs_mut(&mut self) -> Vec<(&'static str, &mut String)> {
         self.equations
             .iter_mut()
             .flat_map(|e| {
                 let variable = e.variable();
-                e.list_mut().into_iter().map(move |s| (variable, s))
+                let formulas = e.x.iter_mut().chain([&mut e.y]).chain(e.z.iter_mut()).map(move |s| (variable, s));
+                formulas.chain([&mut e.start, &mut e.end].map(|s| ("", s)))
             })
             .collect()
     }

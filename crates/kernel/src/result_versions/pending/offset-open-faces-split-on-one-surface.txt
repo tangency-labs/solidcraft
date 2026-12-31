@@ -1,1 +1,0 @@
-offset: a shell open at a face that is split into pieces of one surface (a capsule's dome in two faces) takes them as one, so a wall whose offset ends past the split keeps the open face up to there, where its rim was cut off flat or the part refused (#33991)

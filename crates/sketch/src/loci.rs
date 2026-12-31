@@ -810,8 +810,9 @@ pub(crate) fn radii(sk: &Sketch) -> Vec<Option<f64>> {
     let mut radii = Vec::new();
     let mut equal = Vec::new();
     for (k, c) in sk.curves.iter().enumerate() {
+        let fixed_radius = c.fixed || (c.link.is_some() && !sk.is_closed_group_text_curve(k));
         if let CurveKind::Circle { r, .. } = c.kind
-            && (c.fixed || c.link.is_some())
+            && fixed_radius
             && radius_in_range(r)
         {
             radii.push((k, r));

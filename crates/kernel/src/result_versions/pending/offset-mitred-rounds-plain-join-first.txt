@@ -1,1 +1,0 @@
-offset: the walls extended where mitred rounds came off are joined by the plain join wherever it leaves no split, as in 0.69.0, so a plate with two close bosses keeps its two rounds, their names and their size (#36575)

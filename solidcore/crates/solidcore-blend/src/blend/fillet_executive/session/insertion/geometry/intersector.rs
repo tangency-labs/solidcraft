@@ -218,7 +218,7 @@ impl ti::IntersectorBrep<FilletObject> for InsertionGeometry<'_> {
     }
     fn set_topology_tolerance(
         &mut self,
-        _k: &Kernel,
+        k: &Kernel,
         object: FilletObject,
         tol: f64,
         larger: bool,
@@ -228,7 +228,23 @@ impl ti::IntersectorBrep<FilletObject> for InsertionGeometry<'_> {
             Self::topology(object).ok_or_else(|| invalid("unknown topology role"))?;
         match entity {
             EntityRef::Vertex(v) => {
-                vertex::set_tolerance(self.body_mut(role), v, tol, larger, cascade)
+                // (not upstream) a vertex related to its mate takes the mate's tolerance,
+                // which covers the mate's edge ends, measured from the mate's edges; the
+                // vertex's own edge ends may lie a rounding farther (a fillet rail ending
+                // where a section edge of the body ends), so the tolerance covers twice
+                // them too, as the edge builder grows a vertex (`AssertValid` checks
+                // each end against half the tolerance). Only a rounding: an own end
+                // farther than that is a joint the mate's tolerance decides (a vertex
+                // left at W with its rail ending at R 1e-3 away must not swallow R)
+                let b = self.body_mut(role);
+                let own = 2.0 * brep::p9::farthest_end_gap(k, b, v)?;
+                let rounding = 1e-12_f64.max(1e-9 * tol);
+                let tol = if own > tol && own <= tol + rounding {
+                    own
+                } else {
+                    tol
+                };
+                vertex::set_tolerance(b, v, tol, larger, cascade)
             }
             EntityRef::Edge(e) => edge::set_tolerance(self.body_mut(role), e, tol, larger, cascade),
             _ => Err(invalid("SetTolerance requires actual vertex or edge")),

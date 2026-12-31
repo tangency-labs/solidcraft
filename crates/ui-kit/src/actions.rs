@@ -459,7 +459,8 @@ pub(super) fn draw_footer(
 ) -> Action {
     let Footer { apply: apply_label, status, selected, danger, confirm, corners, secondary_left, nothing_to_apply, no_rule } = options;
     let t = Tokens::get();
-    let ok_enabled = ok_enabled && !ok_label.is_empty();
+    let valid = ok_enabled;
+    let ok_enabled = valid && !ok_label.is_empty();
     // The footer is a full-width band (the card has no margin of its own): its own fill, a rule
     // on top, and the buttons right-aligned with 10 pt above/below and 12 pt at the sides.
     let height = stacked_height.unwrap_or(t.form_footer_height) + if confirm { t.space_4 } else { 0.0 };
@@ -481,7 +482,7 @@ pub(super) fn draw_footer(
     let inner = band.shrink2(vec2(inset, t.space_10));
     solidcraft_ui_registry::publish_rect("dialog:footer:actions", inner);
     let mut action = if ui.is_enabled() { keyboard(ui.ctx(), ok_enabled) } else { Action::None };
-    let look = ActionLook::new(ok_enabled, !nothing_to_apply, selected, danger);
+    let look = ActionLook::new(ok_enabled, valid && !nothing_to_apply, selected, danger);
     if apply_label.is_some() {
         let live = if confirm { !nothing_to_apply } else { look.live(Action::Apply) };
         solidcraft_ui_registry::publish_count("dialog:apply:enabled", f64::from(live && ui.is_enabled()));
@@ -565,11 +566,12 @@ impl ActionLook {
         Self { ok_enabled, apply_enabled, selected, danger }
     }
 
-    /// Cancel always works; OK and Apply need valid inputs, and Apply also something to apply.
+    /// Cancel always works; OK needs valid inputs and an OK button; Apply needs valid inputs and
+    /// something to apply (even on a placing card with no OK button, #35481).
     fn live(&self, kind: Action) -> bool {
         match kind {
             Action::Cancel => true,
-            Action::Apply => self.ok_enabled && self.apply_enabled,
+            Action::Apply => self.apply_enabled,
             Action::Ok | Action::None => self.ok_enabled,
         }
     }
@@ -690,10 +692,14 @@ impl<'a> HeaderActions<'a> {
 
     /// Draws the buttons; returns what was clicked, or what Enter and Esc ask for.
     pub fn show(&self, ui: &mut Ui, ok_enabled: bool) -> Action {
-        let ok_enabled = ok_enabled && self.rect(Action::Ok).is_some();
+        let valid = ok_enabled;
+        let ok_enabled = valid && self.rect(Action::Ok).is_some();
         solidcraft_ui_registry::publish_count("dialog:ok:enabled", f64::from(ok_enabled && ui.is_enabled()));
+        if self.rect(Action::Apply).is_some() {
+            solidcraft_ui_registry::publish_count("dialog:apply:enabled", f64::from(valid && ui.is_enabled()));
+        }
         let mut action = if ui.is_enabled() { keyboard(ui.ctx(), ok_enabled) } else { Action::None };
-        let look = ActionLook::new(ok_enabled, true, None, false);
+        let look = ActionLook::new(ok_enabled, valid, None, false);
         let padding = Tokens::get().space_8;
         for (kind, label, rect) in &self.slots {
             let builder = egui::UiBuilder::new()
@@ -790,7 +796,8 @@ fn button_row_surface<const N: usize>(ui: &mut Ui, key: &str, states: [bool; N],
 }
 
 /// Shared button variants preserve native sizing and enabled-button translation.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
 pub enum Button {
     DangerOutlined,
     Normal,
@@ -838,6 +845,18 @@ pub fn native_button_focus(ui: &Ui, response: &Response, rect: egui::Rect) -> eg
     egui::Shape::rect_stroke(rect, Tokens::get().radius_sm, visuals.bg_stroke, egui::StrokeKind::Inside)
 }
 
+/// The outline of a button that paints its own frame while it has the keyboard focus. On a button
+/// filled with the accent (`filled`) it lies inside the edge, in the colour of the label.
+/// Tokens: form_primary, on_accent, control_radius, space_2.
+fn painted_button_focus(ui: &Ui, response: &Response, rect: egui::Rect, filled: bool) {
+    if !(response.enabled() && response.has_focus()) {
+        return;
+    }
+    let t = Tokens::get();
+    let (rect, ink) = if filled { (rect.shrink(t.space_2), t.on_accent) } else { (rect, t.form_primary) };
+    ui.painter().rect_stroke(rect, t.control_radius, egui::Stroke::new(1.5, ink), egui::StrokeKind::Inside);
+}
+
 fn button_widget(label: egui::WidgetText, options: Button) -> impl egui::Widget {
     move |ui: &mut Ui| {
         let widget = match options {
@@ -854,6 +873,8 @@ fn button_widget(label: egui::WidgetText, options: Button) -> impl egui::Widget 
     }
 }
 
+/// A push button in one of the kit's variants. Runs `on_press` when pressed.
+#[crate::plugin]
 pub fn button(ui: &mut Ui, label: impl Into<egui::WidgetText>, options: Button) -> Response {
     let label = label.into();
     let key = label.text().to_owned();
@@ -1003,7 +1024,8 @@ pub fn action_menu(ui: &mut Ui, label: &str, items: &[super::Item]) -> Option<su
 
 /// Borderless compact table actions. Existing star glyphs keep their identities; arrows
 /// use the kit chevron rather than a font-dependent triangle. Tokens: form_close_size,
-/// space_4, control_radius, form_primary/dim/ink, selected_bg, hover, font_label.
+/// space_4, control_radius, form_primary/dim/ink, selected_bg, hover, font_label; form_primary
+/// outlines the button with the keyboard focus.
 pub fn compact_button(ui: &mut Ui, glyph: &str, tooltip: &str, enabled: bool, selected: bool) -> Response {
     compact_button_presentation(ui, glyph, tooltip, enabled, selected, false)
 }
@@ -1031,9 +1053,7 @@ fn compact_button_presentation(ui: &mut Ui, glyph: &str, tooltip: &str, enabled:
                 };
                 ui.painter().rect_filled(rect, t.control_radius, fill);
             }
-            if toggle && response.has_focus() {
-                ui.painter().rect_stroke(rect, t.control_radius, egui::Stroke::new(1.5, t.form_primary), egui::StrokeKind::Inside);
-            }
+            painted_button_focus(ui, &response, rect, false);
             let ink = if !ui.is_enabled() {
                 t.form_dim.gamma_multiply(0.35)
             } else if selected {
@@ -1178,6 +1198,7 @@ fn icon_label_presentation(ui: &mut Ui, label: &str, icon: Option<&str>, enabled
             if primary { egui::Stroke::NONE } else { t.control_border_stroke(t.control_border) },
             egui::StrokeKind::Inside,
         );
+        painted_button_focus(ui, &response, rect, primary);
         let mut left = rect.left()
             + if primary {
                 t.space_16

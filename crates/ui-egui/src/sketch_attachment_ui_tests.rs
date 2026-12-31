@@ -40,6 +40,118 @@ fn raw_sketch(h: &Harness, id: u64) -> Value {
 }
 
 #[test]
+fn shared_attachment_sketch_waits_for_picks_and_redefines_without_replacing_the_face() {
+    use crate::scenario;
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.session.auto_project = false;
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Block"})).unwrap();
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.settle();
+    h.step(&json!({"start":"sketch.create"})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:attachment_enabled"}})).unwrap();
+    h.step(&json!({"click":{"world":[12,12,10]}})).unwrap();
+    h.frames(3);
+    assert!(h.app.session.active_sketch.is_none());
+    assert_eq!(scenario::count_of("dialog:ok:enabled"), Some(0.));
+    assert_eq!(h.app.dialog.as_ref().unwrap().active, 1);
+    h.step(&json!({"click":{"world":[0,30,10]}})).unwrap();
+    h.step(&json!({"click":{"world":[40,30,10]}})).unwrap();
+    h.frames(3);
+    let params = &crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1;
+    assert!(params["attachment"]["origin"]["vertex"].is_array(), "{params}");
+    assert!(params["attachment"]["toward"]["vertex"].is_array(), "{params}");
+    h.step(&json!({"click":{"handle":"dialog:attachment_y"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+    h.settle();
+    let sketch = h.app.session.active_sketch.unwrap();
+    let plane = h.app.session.model.state().sketch(sketch).unwrap().plane;
+    assert!(plane.origin.dist(cad_values::Vec3::new(0., 30., 10.)) < 1e-8 && plane.y.dist(cad_values::Vec3::X) < 1e-8);
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[1,1],"p1":[5,6]})).unwrap();
+    h.app.finish_sketch();
+    let FeatureKind::Sketch { plane, .. } = &h.app.session.doc.feature(sketch).unwrap().kind else { panic!("missing sketch") };
+    let PlaneRef::Attached { base, .. } = plane else { panic!("missing local frame") };
+    assert_eq!(
+        crate::sketch_attachment_ui::plane_description(&h.app.session.doc, plane),
+        crate::sketch_attachment_ui::plane_description(&h.app.session.doc, base)
+    );
+    let before = h.app.session.doc.to_json();
+    for apply in [false, true] {
+        crate::browser::redefine_sketch(&mut h.app, sketch);
+        h.frames(4);
+        assert!(crate::sketch_attachment_ui::commands(&h.app).is_none());
+        h.step(&json!({"click":{"handle":"dialog:attachment_enabled"}})).unwrap();
+        h.frames(3);
+        let params = &crate::sketch_attachment_ui::commands(&h.app).unwrap()[0].1;
+        assert_eq!(params["sketch"], sketch);
+        assert!(params.get("plane").is_none());
+        assert_eq!(params.get("attachment"), Some(&Value::Null));
+        h.step(&json!({"click":{"handle":if apply { "dialog:ok" } else { "dialog:cancel" }}})).unwrap();
+        if apply {
+            assert!(matches!(
+                h.app.session.doc.feature(sketch).unwrap().kind,
+                FeatureKind::Sketch { plane: PlaneRef::Face { anchor: Some(_), .. }, .. }
+            ));
+            h.app.run("edit.undo", json!({})).unwrap();
+        }
+        assert_eq!(before, h.app.session.doc.to_json());
+    }
+}
+
+#[test]
+fn shared_attachment_offset_plane_direction_does_not_replace_the_distance() {
+    use solidcraft_engine::Sel;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.start("construct.plane.offset");
+    h.frames(4);
+    h.step(&json!({"click":{"handle":"dialog:attachment_enabled"}})).unwrap();
+    let mut dialog = h.app.dialog.take().unwrap();
+    dialog.pick(&h.app.session, Sel::Plane { name: "XY".into(), feature: None });
+    dialog.pick(&h.app.session, Sel::Vertex { body: String::new(), point: cad_values::Vec3::ZERO });
+    dialog.pick(&h.app.session, Sel::Axis { name: "X".into(), feature: None });
+    let params = &crate::dialogs::apply_commands(&h.app, &dialog).unwrap()[0].1;
+    assert!(params["through"].is_null() && !params["offset"].is_null(), "{params}");
+    assert_eq!(params["attachment"], json!({"origin":{"type":"origin"},"along":{"axis":"X"}}));
+}
+
+#[test]
+fn shared_attachment_plane_edit_restores_expressions_and_named_picks() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("parameters.add", json!({"name":"turn","expression":"15 deg"})).unwrap();
+    h.app
+        .run(
+            "construct.plane.offset",
+            json!({"base":"XY","offset":4,"reverse":true,"name":"Support",
+        "attachment":{"origin":{"point":[2,3,8]},"along":{"axis":"X"},"axis":"y","offset":[1,2,3],"rotation":[0,0,"turn"]}}),
+        )
+        .unwrap();
+    h.app.run("document.units", json!({"units":"in"})).unwrap();
+    let id = h.app.session.doc.find_feature("Support").unwrap().id;
+    let dialog = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+    assert!(dialog.reverse && dialog.attachment.is_some());
+    assert!(dialog.previews(), "an attached plane needs the evaluated frame for the outline and arrow");
+    let initial = crate::dialogs::apply_commands(&h.app, &dialog).unwrap();
+    assert_eq!(initial[0].0, "timeline.redefine");
+    let params = &initial[0].1["params"];
+    assert_eq!(params["attachment"]["rotation"][2], "turn", "{params}");
+    let x = params["attachment"]["offset"][0].as_str().unwrap();
+    assert_eq!(h.app.session.doc.eval(x, solidcraft_engine::doc::expr::Kind::Length).unwrap(), 1.);
+    assert_eq!(params["attachment"]["axis"], "y");
+    assert!(params["attachment"]["along"].is_object());
+    assert!(params["attachment"]["origin"].is_object());
+    h.app.dialog = Some(dialog);
+    h.frames(4);
+    h.step(&json!({"click":{"handle":"dialog:attachment_enabled"}})).unwrap();
+    assert!(!h.app.dialog.as_ref().unwrap().previews(), "ordinary offset returns to its distance handle");
+    let cleared = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(cleared[0].1["params"].get("attachment"), Some(&Value::Null));
+    assert_eq!(cleared[0].1["params"]["reverse"], true);
+}
+
+#[test]
 fn actual_picked_face_and_noop_edit_preserve_exact_anchor_and_dimensions() {
     let (mut h, sketch) = picked_sketch();
     let before = serde_json::to_value(&h.app.session.doc.feature(sketch).unwrap().kind).unwrap();
@@ -252,6 +364,85 @@ fn offset_plane_on_a_good_face_offers_no_fixed_plane() {
     assert!(h.widget("Use fixed plane").is_none());
 }
 
+/// Decal has no window of its own: refused on the same face, its panel offers the same "Use fixed
+/// plane", which places the decal where it was clicked, on the face's plane as it is now. The same
+/// refusal of a command that was run, not clicked, opens and offers nothing (#37893).
+#[test]
+fn decal_on_unsupported_modified_face_offers_explicit_fixed_plane() {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Modified"})).unwrap();
+    h.app.run("solid.box", json!({"length":6,"width":4,"height":5,"corner":[4,3,5],"operation":"cut","targets":["Modified"]})).unwrap();
+    h.app.run("solid.split_face", json!({"body":"Modified","faces":[[2,5,10]],"plane":{"origin":[7,0,0],"normal":[1,0,0]}})).unwrap();
+    let image = crate::scenario::image_file(&solidcraft_viewport::png(1, 1, vec![255, 0, 0, 255]).unwrap());
+    let before = h.app.session.doc.to_json();
+    let undo = h.app.session.undo.len();
+    let refused = h.app.run("canvas.decal", json!({"path":&image,"face":[8.5,1.5,10]})).unwrap_err();
+    assert!(refused.contains("can't keep an attachment"), "{refused}");
+    h.frames(4);
+    assert!(h.app.dialog.is_none() && h.app.tool.is_none(), "a command that was run opens nothing");
+    assert!(h.widget("Use fixed plane").is_none(), "a command that was run offers nothing");
+
+    crate::sketch_tools::start_image_placement(&mut h.app, "canvas.decal", image);
+    h.settle();
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.settle();
+    assert!(h.widget("Use fixed plane").is_none(), "nothing refused yet");
+    h.app.status = None;
+    h.step(&json!({"click":{"world":[8.5,1.5,10]}})).unwrap();
+    h.frames(4);
+    let said = h.app.status.as_ref().map(|(text, _, _)| text.clone()).unwrap_or_default();
+    assert!(said.contains("can't keep an attachment"), "the refusal is shown: {said}");
+    assert!(h.widget("Use fixed plane").is_some(), "the refusal offers its way out");
+    assert_eq!(h.app.tool.as_ref().map(|tool| tool.cmd), Some("canvas.decal"), "another face can still be clicked");
+    assert_eq!(h.app.session.doc.to_json(), before);
+    assert_eq!(h.app.session.undo.len(), undo);
+    // While a save runs nothing can be placed: that is said, and the offer stays.
+    let (_save, done) = std::sync::mpsc::channel();
+    h.app.saving = Some(crate::save_job::Saving::single("file.save", done, Default::default()));
+    crate::sketch_tools::place_on_fixed_plane(&mut h.app);
+    let said = h.app.status.as_ref().map(|(text, _, _)| text.clone()).unwrap_or_default();
+    assert!(said.contains("file operation is in progress"), "{said}");
+    h.app.saving = None;
+    assert!(crate::sketch_tools::fixed_plane_offered(&h.app), "it can be used again");
+    assert_eq!(h.app.session.doc.to_json(), before);
+    h.frames(2);
+    h.step(&json!({"widget":"Use fixed plane"})).unwrap();
+    h.frames(4);
+    assert!(h.app.tool.is_none(), "placing it ends the tool");
+    assert!(h.widget("Use fixed plane").is_none());
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    let [decal] = h.app.session.doc.canvases.as_slice() else { panic!("one decal: {:?}", h.app.status) };
+    let PlaneRef::Custom { plane } = &decal.plane else {
+        panic!("fixed choice must never create a durable-looking Face reference: {:?}", decal.plane);
+    };
+    // The box is 10 high, so its top is the plane z = 10, and the image is centred on the click at
+    // (8.5, 1.5): a pixel of the fitted view is about 0.02 mm.
+    let centre = plane.to_world(decal.center);
+    assert!((centre.x - 8.5).abs() < 0.05 && (centre.y - 1.5).abs() < 0.05 && (centre.z - 10.0).abs() < 1e-7, "{centre:?}");
+    assert!((plane.normal().z - 1.0).abs() < 1e-9, "it faces out of the box");
+}
+
+/// A decal on a face that keeps an attachment is placed by the click and follows the face.
+#[test]
+fn decal_on_a_good_face_offers_no_fixed_plane() {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Plain"})).unwrap();
+    let image = crate::scenario::image_file(&solidcraft_viewport::png(1, 1, vec![255, 0, 0, 255]).unwrap());
+    crate::sketch_tools::start_image_placement(&mut h.app, "canvas.decal", image);
+    h.settle();
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.settle();
+    h.step(&json!({"click":{"world":[5,5,10]}})).unwrap();
+    h.frames(4);
+    assert!(h.widget("Use fixed plane").is_none());
+    let [decal] = h.app.session.doc.canvases.as_slice() else { panic!("one decal: {:?}", h.app.status) };
+    assert!(matches!(&decal.plane, PlaneRef::Face { anchor: Some(_), .. }), "it follows the face: {:?}", decal.plane);
+}
+
 fn occurrence_click(h: &mut Harness, path: &[u64], control: &str) {
     h.step(&json!({"click":{"occurrence":path,"control":control}})).unwrap();
 }
@@ -374,6 +565,7 @@ fn nested_anchor_saved_fixed_conversion_preserves_rotated_second_author_plane() 
         pivot: None,
         through_axis: false,
         auto_base: false,
+        along_line: None,
     };
     h.app.session = solidcraft_engine::Session::new(document);
     let raw = h.app.session.doc.sketch(id).unwrap().clone();

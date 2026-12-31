@@ -29,7 +29,8 @@ fn kept_leg(state: &WeldPanelState) -> Option<f64> {
     Some(if state.size_by_leg { typed } else { typed * std::f64::consts::SQRT_2 })
 }
 
-/// The equal leg as the text an empty unequal-leg box shows; empty when the fillet has none.
+/// The equal leg as the text an empty unequal-leg box shows, as the builder takes a leg left empty (a·√2
+/// at any angle); empty when the fillet has none.
 pub(super) fn kept_leg_text(state: &WeldPanelState) -> String {
     kept_leg(state).map(tidy).unwrap_or_default()
 }
@@ -113,8 +114,9 @@ pub(super) fn size_rows<'a>(
     let (weld_type, face) = (state.weld_type, state.face);
     // the design's unit, as the boxes read their bare numbers (item 18)
     let unit: &'a str = if state.unit.0 == "mm" { tr!("ui.weld.mm") } else { state.unit.0.as_str() };
-    // (h1 and h2, a face set on each half, have their boxes under Advanced)
-    let SizeValues { a, z, z1, z2, h, h1: _, h2: _, s, d, n, l, e, t, w } = &mut state.size;
+    // (h1 and h2, a face set on each half, have their boxes under Advanced; o, a row of spots'
+    // inset, has its own under the sketch)
+    let SizeValues { a, z, z1, z2, h, h1: _, h2: _, s, d, n, l, e, t, w, o: _ } = &mut state.size;
     let mut boxes = [
         ("a", Some(a)),
         ("z", Some(z)),
@@ -316,6 +318,7 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState, event: 
                     return;
                 }
                 WeldType::Edge => "A cap over plate edges whose tops are the sketch: type its width w.",
+                WeldType::Tack if state.tack_mode == 2 => "Domes standing on the sketch at the points clicked.",
                 WeldType::Tack => "Domes laid along the sketch, by pitch or count.",
                 _ => "A layer over each contour picked, its holes left out.",
             };
@@ -368,7 +371,10 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState, event: 
                 render(sink, [Field::hint("size_stud", "The stud's size comes from the stud part picked.")]);
             }
             WeldType::Stud => {
-                render(sink, [Field::hint("size_stud", "No stud part picked: a stud of this diameter is placed at the click.")]);
+                render(
+                    sink,
+                    [Field::hint("size_stud", "Each click on a plate gets the collar of a stud of this diameter; the stud itself is not made.")],
+                );
             }
             WeldType::Surfacing if state.surfacing_rows => {
                 // what one bead lays with this process and position, from the standard
@@ -398,9 +404,29 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState, event: 
                 _ => {}
             },
             WeldType::Edge => {
-                render(sink, [Field::hint("size_edge", "The bead covers both plate edges: its width comes from the plates.")]);
+                let hint = if state.mitre_joint {
+                    "The bead lies along the mitre's seam. With no width given it is 4 mm wide, a flat one as wide as the thinner wall."
+                } else {
+                    "The bead covers both plate edges: its width comes from the plates."
+                };
+                render(sink, [Field::hint("size_edge", hint)]);
             }
-            WeldType::Spot | WeldType::Seam => {}
+            WeldType::Spot => spot_row(sink, state),
+            WeldType::Seam => {}
         }
     });
+}
+
+/// A saved row of spots along an edge (#24180 W48): how far in from the edge it lies, and its pitch
+/// or its count, whichever it was saved with.
+fn spot_row(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
+    let Some(row) = state.spot_row else { return };
+    let unit = &state.unit.0;
+    let inset = format!("{}, {unit}", tr!("ui.weld.edge_distance"));
+    let pitch = format!("{}, {unit}", tr!("ui.weld.pitch"));
+    let second = match row {
+        SpotRow::Pitch => Field::text("row_pitch", &pitch, &mut state.size.e, ""),
+        SpotRow::Count => Field::text("row_count", tr!("ui.weld.count"), &mut state.size.n, ""),
+    };
+    render(sink, [Field::text("row_inset", &inset, &mut state.size.o, ""), second]);
 }

@@ -28,8 +28,11 @@ pub enum Lie {
     Along,
     /// A plane square to the pull.
     Across,
-    /// A cylinder, cone or torus whose axis lies in the plane, or a sphere centred on it: the
-    /// plane cuts it through its axis or centre, so its two halves pull apart freely.
+    /// A cylinder, cone or torus whose axis lies in the plane, a torus about an axis along the
+    /// pull centred on the plane (cut along its tube's core circle) with its material inside its
+    /// tube, or a sphere centred on it: the plane cuts it through its axis or centre, so its two
+    /// halves pull apart freely. A hole or an inside round among them ([`Catch::Hole`]) has no
+    /// draft of its own: it is left as drawn, and may need a core.
     CutThroughAxis,
     /// A cylinder whose axis is square to the pull, off the plane.
     RoundAcross,
@@ -60,7 +63,10 @@ pub enum Catch {
     /// material can be missed.
     Overhang,
     /// A cylinder square to the pull or at a slant to it, with the material outside it: a hole
-    /// or an inside round.
+    /// or an inside round; or a cone, torus or sphere the plane cuts through its axis or centre
+    /// with the material outside it (a torus about an axis in the plane: one about the pull with
+    /// its material outside its tube, a groove round a post, is [`Lie::Other`] and caught by
+    /// nothing).
     Hole,
     /// An outside cylinder across the pull (a boss, a lug) with part of it facing straight back
     /// at the plane.

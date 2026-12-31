@@ -92,7 +92,7 @@
 //!   part of this unit.
 
 use crate::error::topology::TopologyFailure;
-use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
+use crate::error::{ignored, EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::attribute::AttributeStore;
 #[cfg(test)]
 use crate::geom::attribute::ObjectKey;
@@ -154,16 +154,6 @@ pub const fn is_kind_of(t: i64) -> bool {
 
 fn null(reason: &'static str) -> SolidError {
     SolidError::invalid_input(OP, reason)
-}
-
-/// Ignores an ordinary upstream status; unported dependencies, cancellation and
-/// unavailable face trims propagate.
-fn ignored<T>(r: Result<T>) -> Result<Option<T>> {
-    match r {
-        Ok(v) => Ok(Some(v)),
-        Err(e) if e.is_unported_or_cancelled() => Err(e),
-        Err(_) => Ok(None),
-    }
 }
 
 /// Ignores the status of a topology call upstream ignores, letting
@@ -648,12 +638,13 @@ pub fn calc_vertex_face_gap(
     let v = vertex(b, vu)?;
     let siblings = vertexuses_of_face(b, v, face)?;
 
-    // when asked - clear cache
+    // when asked - clear cache (not upstream: one that is clear is not written, #36542)
     if cache {
-        b.vertexuse_mut(vu)?.vertex_face_gap.reset();
         // keep equivalent vertexuses synchronized
-        for &x in &siblings {
-            b.vertexuse_mut(x)?.vertex_face_gap.reset();
+        for &x in core::iter::once(&vu).chain(&siblings) {
+            if b.vertexuse(x)?.vertex_face_gap != VertexFaceGap::new() {
+                b.vertexuse_mut(x)?.vertex_face_gap.reset();
+            }
         }
     }
 
@@ -668,7 +659,7 @@ pub fn calc_vertex_face_gap(
     }
     if cache {
         let g = set_vertex_face_gap(k, b, vu, uv)?;
-        b.vertexuse_mut(vu)?.vertex_face_gap = g;
+        b.store_vertex_face_gap(vu, g)?;
     }
 
     // all done

@@ -590,3 +590,13 @@ fn a_string_id_reads_in_the_apps_language_as_the_checked_message() {
     assert_eq!(h.app.tr(preferences), h.app.tr_by_id("ui.preferences"));
     assert_eq!(h.app.tr(unknown), unknown);
 }
+
+#[test]
+fn end_cap_offset_has_distinct_localized_label() {
+    let _h = Harness::new();
+    let de = solidcraft_ui_text::Locale::for_language("de");
+    assert_eq!(de.label("ui.offset"), "Versatz");
+    assert_eq!(de.text("ui.end_cap.offset"), "Randabstand");
+    let en = solidcraft_ui_text::Locale::for_language("en");
+    assert_eq!(en.text("ui.end_cap.offset"), "Edge Offset");
+}

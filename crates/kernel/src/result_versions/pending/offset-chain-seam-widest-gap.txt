@@ -1,1 +1,0 @@
-offset: a chain seam lands in the middle of the widest free stretch, including the stretch across the seam when no span reaches either end (#35658)

@@ -531,6 +531,45 @@ mod nurb_fillet_raise_tests {
 }
 
 #[cfg(test)]
+mod tilted_half_disc_tests {
+    use super::*;
+    use solidcore::topology::brep::validation::{check_brep, CheckLevel};
+
+    /// `gen0019` tilts the plane of `disk.smb`, a half disc of radius 5 (an arc and its
+    /// diameter), about the middle of its face. The tilted face can only have the half disc's
+    /// area, `pi 5^2 / 2 = 39.27`, or that over the cosine 0.9811 between the planes, 40.03,
+    /// where its boundary is carried along the old normal. Up to 0.69.0 the edit answered with
+    /// a face of area 12.77 bounded by an arc and three lines that are not on one line
+    /// (tangency-labs/solidcore#2981). Since tangency-labs/solidcraft#33288 the result fails
+    /// its check, so the edit is refused and the input comes back: byte for byte, and valid.
+    #[test]
+    fn gen0019_is_refused_and_gives_its_half_disc_back() {
+        let case = crate::case::regression_case(&Runner, "gen0019");
+        let input: Inputs = case.parse().unwrap();
+        let mut k = crate::runner_kernel();
+        let source =
+            crate::own_reader::read_file_rebuild(&mut k, &path(&input).unwrap(), input.rebuild)
+                .unwrap()
+                .unwrap();
+        let before = crate::dump::smb_bytes(&k, &source).unwrap();
+
+        let Edited::Done(d) = edited(&case).unwrap() else {
+            panic!("gen0019 ends before the edit");
+        };
+        let Done {
+            mut k,
+            mut b,
+            record,
+        } = *d;
+        assert_eq!(record.first(), Some(&1001.0), "the edit's status");
+        let after = crate::dump::smb_bytes(&k, &b).unwrap();
+        assert!(before == after, "the input came back changed");
+        let check = check_brep(&mut k, &mut b, CheckLevel::Level2).unwrap();
+        assert!(check.is_valid(), "{check:?}");
+    }
+}
+
+#[cfg(test)]
 mod result_breps_tests {
     use super::*;
 

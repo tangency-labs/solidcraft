@@ -31,6 +31,7 @@ solidcore-par = { path = "../solidcore-par" }
 rayon = { workspace = true }
 
 [dev-dependencies]
+cad-values = { version = "0.1.0", path = "../cad-values" }
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 # The frozen records under tests/data are gzipped JSON.
 flate2 = { workspace = true }
