@@ -7378,22 +7378,25 @@ mod tests {
         let upper_wall = 20.0 * std::f64::consts::PI * 20.0;
 
         // Both argument orders close the slot cleanly into the exact half-disc + upper wall.
-        let (tf, tw, notes) = mutual_trim_noted(&floor, &wall, kf, kw, true, ShortSides::Every).unwrap();
+        let (tf, tw, notes, free) = mutual_trim_noted(&floor, &wall, kf, kw, true, ShortSides::Every).unwrap();
         assert!(notes.iter().all(|n| n.note().is_none()), "{notes:?}");
+        assert!(free.is_empty(), "{free:?}");
         assert!(rel(area(&tf), half_disc) < 1e-5, "floor area {}", area(&tf));
         assert!(rel(area(&tw), upper_wall) < 1e-5, "wall area {}", area(&tw));
         let sewn = stitch(&[&tf, &tw], 0.0).unwrap();
         assert_eq!(boundary(&sewn).unwrap().ids.len(), 4, "only outer perimeter stays open");
 
-        let (tw2, tf2, notes2) = mutual_trim_noted(&wall, &floor, kw, kf, true, ShortSides::Every).unwrap();
+        let (tw2, tf2, notes2, free2) = mutual_trim_noted(&wall, &floor, kw, kf, true, ShortSides::Every).unwrap();
         assert!(notes2.iter().all(|n| n.note().is_none()), "{notes2:?}");
+        assert!(free2.is_empty(), "{free2:?}");
         assert!(rel(area(&tf2), half_disc) < 1e-5, "reversed floor area {}", area(&tf2));
         assert!(rel(area(&tw2), upper_wall) < 1e-5, "reversed wall area {}", area(&tw2));
 
         // Asymmetric floor still maps its clipped far edge back to the original edge.
         let asym = rect(&Plane::XY, -20.0, 0.0, 25.0, 10.0);
-        let (tfa, _, notes_a) = mutual_trim_noted(&asym, &wall, kf, kw, true, ShortSides::Every).unwrap();
+        let (tfa, _, notes_a, free_a) = mutual_trim_noted(&asym, &wall, kf, kw, true, ShortSides::Every).unwrap();
         assert!(notes_a.iter().all(|n| n.note().is_none()), "{notes_a:?}");
+        assert!(free_a.is_empty(), "{free_a:?}");
         assert!(rel(area(&tfa), half_disc) < 1e-5, "asymmetric floor area {}", area(&tfa));
 
         // Three-face stitched coplanar floor extends all three pieces across the middle slot.
@@ -7402,9 +7405,15 @@ mod tests {
             0.0,
         )
         .unwrap();
-        let (tf3, _, notes3) = mutual_trim_noted(&three_floor, &wall, kf, kw, true, ShortSides::Every).unwrap();
+        let (tf3, _, notes3, free3) = mutual_trim_noted(&three_floor, &wall, kf, kw, true, ShortSides::Every).unwrap();
         assert!(notes3.iter().all(|n| n.note().is_none()), "{notes3:?}");
+        assert!(free3.is_empty(), "{free3:?}");
         assert!(rel(area(&tf3), half_disc) < 1e-5, "3-face stitched floor area {}", area(&tf3));
+        // The wall picked first: the floor, now the second, is the one short between its crossings.
+        let (_, tf3, notes3, free3) = mutual_trim_noted(&wall, &three_floor, kw, kf, true, ShortSides::Every).unwrap();
+        assert!(notes3.iter().all(|n| n.note().is_none()), "{notes3:?}");
+        assert!(free3.is_empty(), "{free3:?}");
+        assert!(rel(area(&tf3), half_disc) < 1e-5, "3-face stitched floor area, wall first {}", area(&tf3));
 
         // Floor stopping short on both +y and -y inside a full cylinder closes into the full disc.
         let full_cyl = {
@@ -7413,20 +7422,27 @@ mod tests {
             stitch(&[&extrude_sheet(&Plane::XY, &[a1], -10.0, 20.0).unwrap(), &extrude_sheet(&Plane::XY, &[a2], -10.0, 20.0).unwrap()], 0.0).unwrap()
         };
         let strip = rect(&Plane::XY, -20.0, -10.0, 20.0, 10.0);
-        let (t_disc, _, notes_full) = mutual_trim_noted(&strip, &full_cyl, TrimKeep::Side(Vec3::ZERO), kw, true, ShortSides::Every).unwrap();
+        let (t_disc, _, notes_full, free_full) =
+            mutual_trim_noted(&strip, &full_cyl, TrimKeep::Side(Vec3::ZERO), kw, true, ShortSides::Every).unwrap();
         assert!(notes_full.iter().all(|n| n.note().is_none()), "{notes_full:?}");
+        assert!(free_full.is_empty(), "{free_full:?}");
         assert!(rel(area(&t_disc), 2.0 * half_disc) < 1e-5, "full disc area {}", area(&t_disc));
+        let (_, t_disc, notes_full, free_full) =
+            mutual_trim_noted(&full_cyl, &strip, kw, TrimKeep::Side(Vec3::ZERO), true, ShortSides::Every).unwrap();
+        assert!(notes_full.iter().all(|n| n.note().is_none()), "{notes_full:?}");
+        assert!(free_full.is_empty(), "{free_full:?}");
+        assert!(rel(area(&t_disc), 2.0 * half_disc) < 1e-5, "full disc area, cylinder first {}", area(&t_disc));
 
         // With extend = false or ShortSides::Nearest, the floor is left unextended (~382.64 mm^2).
-        let (tf_no, _, _) = mutual_trim_noted(&floor, &wall, kf, kw, false, ShortSides::Every).unwrap();
+        let (tf_no, _, _, _) = mutual_trim_noted(&floor, &wall, kf, kw, false, ShortSides::Every).unwrap();
         assert!(area(&tf_no) < 390.0 && area(&tf_no) > 375.0, "extend=false area {}", area(&tf_no));
-        let (tf_near, _, _) = mutual_trim_noted(&floor, &wall, kf, kw, true, ShortSides::Nearest).unwrap();
+        let (tf_near, _, _, _) = mutual_trim_noted(&floor, &wall, kf, kw, true, ShortSides::Nearest).unwrap();
         assert!(area(&tf_near) < 390.0 && area(&tf_near) > 375.0, "Nearest area {}", area(&tf_near));
 
         // Narrow wall crossing a wider floor is NOT widened sideways.
         let wide_floor = rect(&Plane::XY, -20.0, -10.0, 20.0, 10.0);
         let narrow_wall = wall_at(0.0, -10.0, 10.0, -5.0, 10.0);
-        let (tw_f, tw_w, _) = mutual_trim_noted(
+        let (tw_f, tw_w, _, _) = mutual_trim_noted(
             &wide_floor,
             &narrow_wall,
             TrimKeep::Side(Vec3::new(0.0, 5.0, 0.0)),
@@ -7443,7 +7459,7 @@ mod tests {
         let xz = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
         let trap_pts = [Vec2::new(-8.0, -5.0), Vec2::new(8.0, -5.0), Vec2::new(12.0, 10.0), Vec2::new(-12.0, 10.0)];
         let trap_wall = patch_region(&xz, &Region2 { outer: Loop2::polygon(&trap_pts), holes: vec![] }).unwrap();
-        let (_, tw_trap, _) = mutual_trim_noted(
+        let (_, tw_trap, _, _) = mutual_trim_noted(
             &wide_floor,
             &trap_wall,
             TrimKeep::Side(Vec3::new(0.0, 5.0, 0.0)),
@@ -7470,7 +7486,7 @@ mod tests {
                 .unwrap();
         let cyl_z = extrude_sheet(&xz, &[vec![Seg2::Arc { center: Vec2::ZERO, radius: 20.0, start: 0.0, sweep: std::f64::consts::PI }]], -10.0, 20.0)
             .unwrap();
-        let (tc1, tc2, notes_both) = mutual_trim_noted(
+        let (tc1, tc2, notes_both, free_both) = mutual_trim_noted(
             &cyl_y,
             &cyl_z,
             TrimKeep::Side(Vec3::new(0.0, 20.0, -5.0)),
@@ -7480,6 +7496,7 @@ mod tests {
         )
         .unwrap();
         assert!(notes_both.iter().all(|n| n.note().is_none()), "both-short notes: {notes_both:?}");
+        assert!(free_both.is_empty(), "{free_both:?}");
         let sewn_both = stitch(&[&tc1, &tc2], 0.0).unwrap();
         // Both cylinders meet all along their intersection curve (z = y for x in [-20, 20]):
         // only the 6 outer perimeter edges (3 on each cylinder: two straight ends + one back arc) stay open.
