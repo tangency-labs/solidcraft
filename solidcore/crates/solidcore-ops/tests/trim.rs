@@ -13,6 +13,7 @@ use solidcore::math::det;
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::history::{Change, FaceOrigin};
 use solidcore_ops::split::{split_faces, Tool};
+use solidcore_ops::stitch::stitch;
 use solidcore_ops::sweep::{extrude, planar_faces, project_curves, Curve, DraftCorner};
 use solidcore_ops::trim::split_sheet;
 use solidcore_ops::trim::{
@@ -65,6 +66,382 @@ fn rel(a: f64, want: f64) -> f64 {
 
 fn area(b: &Body) -> f64 {
     b.area(1e-8).unwrap()
+}
+
+/// A flat rectangle and the bottom half (or whole) of a cylinder resting on it.
+fn flat_and_pipe(
+    radius: f64,
+    width: f64,
+    height: f64,
+    whole: bool,
+    gap: f64,
+) -> (Body, Body, Tool) {
+    let flat = planar_faces(&polygon(&[
+        [-width / 2.0, 0.0, 0.0],
+        [width / 2.0, 0.0, 0.0],
+        [width / 2.0, height, 0.0],
+        [-width / 2.0, height, 0.0],
+    ]))
+    .unwrap();
+    let end = if whole { PI } else { 0.0 };
+    let pipe = extrude(
+        &[Curve::Arc {
+            center: [0.0, 0.0, radius + gap],
+            axis: [0.0, -1.0, 0.0],
+            reference: [1.0, 0.0, 0.0],
+            radius,
+            start: -PI,
+            end,
+        }],
+        [0.0, 1.0, 0.0],
+        height,
+        0.0,
+        DraftCorner::Round,
+        false,
+    )
+    .unwrap();
+    let tool = Tool {
+        surface: Surface::Cylinder {
+            frame: solidcore_record::brep::Frame {
+                origin: [0.0, 0.0, radius + gap],
+                x_axis: [1.0, 0.0, 0.0],
+                y_axis: [0.0, 0.0, 1.0],
+            },
+            radius,
+        },
+        domain: [[-PI, end], [-height, 0.0]],
+    };
+    (flat, pipe, tool)
+}
+
+fn flat_tool(width: f64, height: f64) -> Tool {
+    Tool {
+        surface: Surface::Plane {
+            origin: [0.0; 3],
+            u_axis: [1.0, 0.0, 0.0],
+            v_axis: [0.0, 1.0, 0.0],
+        },
+        domain: [[-width / 2.0, width / 2.0], [0.0, height]],
+    }
+}
+
+#[test]
+fn a_pipe_that_only_touches_does_not_partition_either_sheet() {
+    for (r, w, h, whole) in [(8.0, 40.0, 30.0, true), (5.0, 8.0, 10.0, false)] {
+        let (flat, pipe, tool) = flat_and_pipe(r, w, h, whole, 0.0);
+        // Flat: w*h = 1200 or 80. Cylinder: its angle times r*h, 2*pi or pi.
+        let pipe_area = if whole { 2.0 } else { 1.0 } * PI * r * h;
+        for (target, cutter, keep, want, tool) in [
+            (&flat, &pipe, [w / 4.0, h / 2.0, 0.0], w * h, tool),
+            (&pipe, &flat, [r, h / 2.0, r], pipe_area, flat_tool(w, h)),
+        ] {
+            assert_eq!(
+                trim_sheet(target, cutter, &[keep]).err(),
+                Some(Error::CurveDoesNotCut)
+            );
+            assert!(split_faces(target, &target.own_order(), &[0], &[tool])
+                .unwrap()
+                .is_none());
+            assert!(rel(area(target), want) < 1e-8, "the operand stays whole");
+        }
+    }
+}
+
+#[test]
+fn an_ordinary_imprint_keeps_the_contact_edge() {
+    let (flat, pipe, _) = flat_and_pipe(8.0, 40.0, 30.0, true, 0.0);
+    let (imprinted, changed) = solidcore_ops::boolean::imprint_edges(flat, pipe).unwrap();
+    // An imprint records the line x=0: two rectangles with six outer segments and
+    // their shared contact edge. It removes no material: 40*30=1200.
+    assert!(changed);
+    assert_eq!(imprinted.counts().unwrap(), [2, 7, 6]);
+    assert!(rel(area(&imprinted), 1200.0) < 1e-8);
+}
+
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+#[test]
+fn a_pipe_above_misses_and_a_pipe_below_cuts_the_sheet() {
+    for gap in [0.5, -0.5] {
+        let (flat, pipe, tool) = flat_and_pipe(8.0, 40.0, 30.0, true, gap);
+        let split = split_faces(&flat, &flat.own_order(), &[0], &[tool]).unwrap();
+        let trimmed = trim_sheet(&flat, &pipe, &[[15.0, 15.0, 0.0]]);
+        if gap > 0.0 {
+            assert!(split.is_none());
+            assert_eq!(trimmed.err(), Some(Error::CurveDoesNotCut));
+        } else {
+            // x^2 + 7.5^2 = 8^2 gives x = +/-sqrt(7.75). The right region is
+            // (20 - sqrt(7.75))*30; both roots cross, so Split Face has three faces.
+            let want = (20.0 - 7.75_f64.sqrt()) * 30.0;
+            let trimmed = trimmed.unwrap();
+            assert!(rel(area(&trimmed), want) < 1e-6);
+            assert_eq!(trimmed.counts().unwrap()[0], 1);
+            assert_eq!(split.unwrap().0.counts().unwrap()[0], 3);
+        }
+        assert!(rel(area(&flat), 1200.0) < 1e-9);
+        if gap > 0.0 {
+            assert_eq!(
+                trim_sheet(&pipe, &flat, &[[8.0, 15.0, 8.5]]).err(),
+                Some(Error::CurveDoesNotCut)
+            );
+            assert!(
+                split_faces(&pipe, &pipe.own_order(), &[0], &[flat_tool(40.0, 30.0)])
+                    .unwrap()
+                    .is_none()
+            );
+        } else {
+            // The lower arc subtends 2*acos(7.5/8), hence area r*h*angle.
+            let want = 480.0 * det::acos(15.0 / 16.0);
+            let kept = trim_sheet(&pipe, &flat, &[[0.0, 15.0, -0.5]]).unwrap();
+            assert!(rel(area(&kept), want) < 1e-6);
+            assert!(
+                split_faces(&pipe, &pipe.own_order(), &[0], &[flat_tool(40.0, 30.0)])
+                    .unwrap()
+                    .is_some()
+            );
+        }
+    }
+}
+
+/// A cubic in x, constant along y, with x affine on the Bezier interval.
+fn cubic_partition_tool(heights: [f64; 4]) -> (Body, Tool) {
+    let surface = Surface::Spline {
+        u_knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        v_knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: [-4.0, -4.0 / 3.0, 4.0 / 3.0, 4.0]
+            .into_iter()
+            .zip(heights)
+            .map(|(x, z)| vec![[x, 0.0, z], [x, 10.0, z]])
+            .collect(),
+    };
+    let (record, _) = solidcore_ops::net_sheet::sheet_from_surface(&surface).unwrap();
+    let body = Body::from_record(&record, true).unwrap().0;
+    (
+        body,
+        Tool {
+            surface,
+            domain: [[0.0, 1.0], [0.0, 1.0]],
+        },
+    )
+}
+
+#[test]
+fn an_odd_order_crossing_cuts_and_an_even_order_contact_leaves_no_edge() {
+    for (heights, want) in [
+        ([-32.0 / 3.0, 32.0 / 3.0, -32.0 / 3.0, 32.0 / 3.0], 40.0),
+        ([-4.8, 56.0 / 15.0, -8.0 / 3.0, 1.6], 60.0),
+    ] {
+        // With x=8u-4, x^3 has Bernstein coefficients [-64,64,-64,64]. Subtract
+        // 2*x^2, whose cubic coefficients are [32,-32/3,-32/3,32], for x^2(x-2). The first is
+        // taken at a sixth and the second at a twentieth: at full height the net's rows turn back
+        // by over 170 degrees, which the check of a sheet refuses, and the height moves no
+        // crossing or contact.
+        // The first crosses at 0: 4*10=40. The second touches at 0 and crosses at 2:
+        // (2-(-4))*10=60. In either split only one line parts the sheet: two faces,
+        // four original sides split at two points and one partition edge: 7 edges.
+        let (flat, _, _) = flat_and_pipe(5.0, 8.0, 10.0, false, 0.0);
+        let (cutter, tool) = cubic_partition_tool(heights);
+        let kept = trim_sheet(&flat, &cutter, &[[-1.0, 5.0, 0.0]]).unwrap();
+        // The cut may lie the zone tolerance, 1e-5, off along its 10. The first cutter runs flat
+        // through its crossing, so a height of nearly nothing is that far from it.
+        let kept_area = area(&kept);
+        assert!(
+            (kept_area - want).abs() < 10.0 * 1e-5,
+            "{kept_area}, not {want}"
+        );
+        assert_eq!(kept.counts().unwrap(), [1, 4, 4]);
+        let (split, made) = split_faces(&flat, &flat.own_order(), &[0], &[tool])
+            .unwrap()
+            .unwrap();
+        assert_eq!(made, [1]);
+        assert_eq!(split.counts().unwrap(), [2, 7, 6]);
+        assert!(rel(area(&split), 80.0) < 1e-8);
+        assert!(split.check(CheckLevel::All).unwrap().is_valid());
+        // The reverse face split uses the plane-section path. The cubic has the
+        // same two regions as the flat, with the contact at x=0 joined away.
+        let (reverse, made) =
+            split_faces(&cutter, &cutter.own_order(), &[0], &[flat_tool(8.0, 10.0)])
+                .unwrap()
+                .unwrap();
+        assert_eq!(made, [1]);
+        assert_eq!(reverse.counts().unwrap(), [2, 7, 6]);
+    }
+}
+
+/// A row of half pipes of radius 1 along x, each resting on z = 0, with one V in their place
+/// from x = 2 `v` that reaches z = -1.
+fn row_of_pipes_with_a_v(count: u32, v: u32, height: f64) -> Body {
+    let mut profile = Vec::new();
+    for i in 0..count {
+        let x = f64::from(2 * i);
+        if i == v {
+            let low = [x + 1.0, 0.0, -1.0];
+            profile.push(line([x, 0.0, 1.0], low));
+            profile.push(line(low, [x + 2.0, 0.0, 1.0]));
+        } else {
+            profile.push(Curve::Arc {
+                center: [x + 1.0, 0.0, 1.0],
+                axis: [0.0, -1.0, 0.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: 1.0,
+                start: -PI,
+                end: 0.0,
+            });
+        }
+    }
+    let up = [0.0, 1.0, 0.0];
+    extrude(&profile, up, height, 0.0, DraftCorner::Round, false).unwrap()
+}
+
+#[test]
+fn a_tool_of_many_faces_cuts_only_where_one_of_them_crosses() {
+    // The V falls 2 over 1, so it crosses z = 0 at x = 10.5 and 11.5. The eleven half pipes only
+    // touch, at x = 1, 3 ... 9, 13 ... 23, and leave no edge.
+    let flat = planar_faces(&polygon(&[
+        [0.5, 0.0, 0.0],
+        [23.5, 0.0, 0.0],
+        [23.5, 10.0, 0.0],
+        [0.5, 10.0, 0.0],
+    ]))
+    .unwrap();
+    let row = row_of_pipes_with_a_v(12, 5, 10.0);
+    for (x, want) in [(2.0, 100.0), (11.0, 10.0), (20.0, 120.0)] {
+        let kept = trim_sheet(&flat, &row, &[[x, 5.0, 0.0]]).unwrap();
+        assert!(rel(area(&kept), want) < 1e-6, "{x}: {}", area(&kept));
+        assert_eq!(kept.counts().unwrap(), [1, 4, 4], "{x}");
+    }
+}
+
+/// A half pipe of radius 5 along y from 0 to 10, level at x = 0: resting on z = 0, or `over`
+/// hanging under it. Cut along x = `cut`, the part with `keep` stays.
+fn cut_half_pipe(over: bool, cut: f64, keep: [f64; 3]) -> Body {
+    let (z, start, end) = if over {
+        (-5.0, 0.0, PI)
+    } else {
+        (5.0, -PI, 0.0)
+    };
+    let half = Curve::Arc {
+        center: [0.0, 0.0, z],
+        axis: [0.0, -1.0, 0.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: 5.0,
+        start,
+        end,
+    };
+    let up = [0.0, 1.0, 0.0];
+    let pipe = extrude(&[half], up, 10.0, 0.0, DraftCorner::Round, false).unwrap();
+    let wall = folded(&[[cut, -20.0], [cut, 20.0]], -1.0, 12.0);
+    trim_sheet(&pipe, &wall, &[keep]).unwrap()
+}
+
+#[test]
+fn an_s_bend_of_two_trimmed_pipes_cuts_where_it_is_level() {
+    // The bend comes down on the upper pipe, is level at x = 0, and goes on down on the lower
+    // one. Each pipe was drawn past x = 0, so its surface alone lies on one side of the sheet.
+    let upper = cut_half_pipe(false, 0.0, [-4.0, 5.0, 2.0]);
+    let lower = cut_half_pipe(true, 0.0, [4.0, 5.0, -2.0]);
+    for piece in [&upper, &lower] {
+        // A quarter of a pipe: 2.5*pi*10.
+        assert!(rel(area(piece), 25.0 * PI) < 1e-6);
+    }
+    let bend = stitch(
+        solidcore_ops::stitch::gather(&[&upper, &lower]).unwrap(),
+        1e-6,
+    )
+    .unwrap()
+    .0;
+    // The sheet from x=-10 to 10, 10 wide: 100 on either side.
+    let flat = folded(&[[-10.0, 0.0], [10.0, 0.0]], 0.0, 10.0);
+    for x in [-5.0, 5.0] {
+        let kept = trim_sheet(&flat, &bend, &[[x, 5.0, 0.0]]).unwrap();
+        assert!(rel(area(&kept), 100.0) < 1e-6, "{x}: {}", area(&kept));
+    }
+    // With a wall from (-5, 5) down to (-30, -5), which crosses at x=-17.5, on a sheet from
+    // x=-30 to 10: 125 left of it, 175 between the two crossings, 100 right of the bend.
+    let wall = folded(&[[-5.0, 5.0], [-30.0, -5.0]], 0.0, 10.0);
+    let tool = stitch(
+        solidcore_ops::stitch::gather(&[&wall, &upper, &lower]).unwrap(),
+        1e-6,
+    )
+    .unwrap()
+    .0;
+    let flat = folded(&[[-30.0, 0.0], [10.0, 0.0]], 0.0, 10.0);
+    for (x, want) in [(-25.0, 125.0), (-9.0, 175.0), (5.0, 100.0)] {
+        let kept = trim_sheet(&flat, &tool, &[[x, 5.0, 0.0]]).unwrap();
+        assert!(rel(area(&kept), want) < 1e-6, "{x}: {}", area(&kept));
+    }
+}
+
+#[test]
+fn a_trimmed_pipe_that_touches_inside_its_face_cuts_nothing() {
+    // Cut at x = 2, the half pipe still has its lowest line x = 0 inside.
+    let pipe = cut_half_pipe(false, 2.0, [-4.0, 5.0, 2.0]);
+    let flat = folded(&[[-10.0, 0.0], [10.0, 0.0]], 0.0, 10.0);
+    assert_eq!(
+        trim_sheet(&flat, &pipe, &[[-5.0, 5.0, 0.0]]).err(),
+        Some(Error::CurveDoesNotCut)
+    );
+}
+
+#[test]
+fn shallow_crossing_planes_keep_their_partition() {
+    let (flat, _, _) = flat_and_pipe(5.0, 8.0, 10.0, false, 0.0);
+    let (cutter, tool) = cubic_partition_tool([-0.004, -0.004 / 3.0, 0.004 / 3.0, 0.004]);
+    // z=0.001*x crosses at x=0, however small the normal angle: 4*10=40 kept.
+    let kept = trim_sheet(&flat, &cutter, &[[-1.0, 5.0, 0.0]]).unwrap();
+    assert!(rel(area(&kept), 40.0) < 1e-6);
+    let (cut, _) = split_faces(&flat, &flat.own_order(), &[0], &[tool])
+        .unwrap()
+        .unwrap();
+    assert_eq!(cut.counts().unwrap(), [2, 7, 6]);
+}
+
+#[test]
+fn a_contact_preserves_the_sheets_existing_edge() {
+    let (flat, _, _) = flat_and_pipe(5.0, 8.0, 10.0, false, 0.0);
+    let plane = Tool {
+        surface: Surface::Plane {
+            origin: [0.0; 3],
+            u_axis: [0.0, 1.0, 0.0],
+            v_axis: [0.0, 0.0, 1.0],
+        },
+        domain: [[0.0, 10.0], [-100.0, 100.0]],
+    };
+    let (flat, _) = split_faces(&flat, &flat.own_order(), &[0], &[plane])
+        .unwrap()
+        .unwrap();
+    let (cutter, tool) = cubic_partition_tool([-4.8, 56.0 / 15.0, -8.0 / 3.0, 1.6]);
+    let (split, _) = split_faces(&flat, &flat.own_order(), &[0, 1], &[tool])
+        .unwrap()
+        .unwrap();
+    // The original x=0 join remains; only x=2 adds a face: 3 rectangles and 10 edges.
+    assert_eq!(split.counts().unwrap(), [3, 10, 8]);
+    let kept = trim_sheet(&flat, &cutter, &[[-1.0, 5.0, 0.0]]).unwrap();
+    // A common edge already on the sheet keeps its old meaning: the left 4*10=40.
+    assert!(rel(area(&kept), 40.0) < 1e-6);
+}
+
+#[test]
+fn a_turned_and_moved_contact_still_parts_neither_sheet() {
+    let (flat, pipe, _) = flat_and_pipe(5.0, 8.0, 10.0, false, 0.0);
+    // (x,y,z) -> (z+11,x-7,y+13), a proper rotation followed by translation.
+    let frame = [
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [1.0, 0.0, 0.0, 0.0],
+        [11.0, -7.0, 13.0, 1.0],
+    ];
+    flat.transform(&frame).unwrap();
+    pipe.transform(&frame).unwrap();
+    assert_eq!(
+        trim_sheet(&flat, &pipe, &[[11.0, -5.0, 18.0]]).err(),
+        Some(Error::CurveDoesNotCut)
+    );
+    assert_eq!(
+        trim_sheet(&pipe, &flat, &[[12.0, -4.0, 18.0]]).err(),
+        Some(Error::CurveDoesNotCut)
+    );
+    assert!(rel(area(&flat), 80.0) < 1e-8);
+    assert!(rel(area(&pipe), 50.0 * PI) < 1e-8);
 }
 
 /// The two regions of a cut, the smaller first, with their areas.

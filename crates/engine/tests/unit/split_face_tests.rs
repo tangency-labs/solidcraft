@@ -369,6 +369,130 @@ fn a_tool_that_misses_is_refused() {
     assert_eq!(s.doc.features.len(), n);
 }
 
+fn partition_point([x, y, z]: [f64; 3], turned: bool) -> [f64; 3] {
+    if turned { [z + 11.0, x - 7.0, y + 13.0] } else { [x, y, z] }
+}
+
+fn partition_frame(x: [f64; 3], y: [f64; 3], turned: bool) -> Value {
+    let dir = |[x, y, z]: [f64; 3]| if turned { [z, x, y] } else { [x, y, z] };
+    json!({"origin": partition_point([0.0; 3], turned), "x_dir": dir(x), "y_dir": dir(y)})
+}
+
+fn partition_flat(s: &mut Session, w: f64, h: f64, turned: bool) {
+    run(s, "sketch.create", json!({"name": "Flat sketch", "plane": partition_frame([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], turned)}));
+    run(s, "sketch.rectangle.two_point", json!({"p0": [-w / 2.0, 0], "p1": [w / 2.0, h]}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "surface.patch", json!({"sketch": "Flat sketch", "body_name": "Flat"}));
+}
+
+fn partition_round(w: f64, h: f64, r: f64, whole: bool, gap: f64, turned: bool) -> Session {
+    let mut s = crate::session();
+    partition_flat(&mut s, w, h, turned);
+    run(&mut s, "sketch.create", json!({"name": "Round sketch", "plane": partition_frame([1.0, 0.0, 0.0], [0.0, 0.0, 1.0], turned)}));
+    let drawn = if whole {
+        run(&mut s, "sketch.circle.center", json!({"center": [0, r + gap], "radius": r}))
+    } else {
+        run(&mut s, "sketch.arc.center_point", json!({"center": [0, r + gap], "start": [-r, r + gap], "sweep": 180}))
+    };
+    run(&mut s, "sketch.finish", json!({}));
+    let mut extrude = json!({"sketch": "Round sketch", "distance": -h, "body_name": "Round"});
+    if !whole {
+        extrude["curves"] = drawn["created"]["curves"].clone();
+    }
+    run(&mut s, "surface.extrude", extrude);
+    s
+}
+
+fn partition_area(s: &mut Session, body: &str) -> f64 {
+    run(s, "inspect.measure", json!({"bodies": [body]}))["bodies"][0]["area_mm2"].as_f64().unwrap()
+}
+
+#[test]
+fn a_round_surface_that_only_touches_splits_neither_sheet() {
+    for turned in [false, true] {
+        for (w, h, r, whole) in [(40.0, 30.0, 8.0, true), (8.0, 10.0, 5.0, false)] {
+            let mut s = partition_round(w, h, r, whole, 0.0, turned);
+            // The flat is w*h (1200 or 80); the round is r*h times its angle (2*pi or pi).
+            let round_area = if whole { 2.0 } else { 1.0 } * std::f64::consts::PI * r * h;
+            let flat_pick = partition_point([w / 4.0, h / 2.0, 0.0], turned);
+            let round_pick = partition_point([0.6 * r, h / 2.0, 0.2 * r], turned);
+            for (target, pick, tool, tool_pick, want) in
+                [("Flat", flat_pick, "Round", round_pick, w * h), ("Round", round_pick, "Flat", flat_pick, round_area)]
+            {
+                let before = s.doc.to_json();
+                let result = s.execute("solid.split_face", &json!({"body": target, "faces": [pick], "tool": {"body": tool, "point": tool_pick}}));
+                assert!(result.is_err_and(|e| e.to_string().contains("does not cross")));
+                assert_eq!(s.doc.to_json(), before);
+                assert_eq!(faces_volume(&mut s, target).0, 1);
+                assert!((partition_area(&mut s, target) - want).abs() < want * 1e-6);
+            }
+            // The same flat tool as an explicit plane reaches the planar-section path.
+            let result = s.execute("solid.split_face", &json!({"body": "Round", "faces": [round_pick], "plane": {"origin": partition_point([0.0; 3], turned), "normal": if turned { [1, 0, 0] } else { [0, 0, 1] }}}));
+            assert!(result.is_err_and(|e| e.to_string().contains("does not cross")));
+            assert_eq!(faces_volume(&mut s, "Round").0, 1);
+        }
+    }
+}
+
+#[test]
+fn a_pipe_above_misses_and_one_below_splits_the_sheet() {
+    for gap in [0.5, -0.5] {
+        let mut s = partition_round(40.0, 30.0, 8.0, true, gap, false);
+        let params = json!({"body": "Flat", "faces": [[15, 15, 0]], "tool": {"body": "Round", "point": [4.8, 15, 1.6 + gap]}});
+        if gap > 0.0 {
+            assert!(s.execute("solid.split_face", &params).is_err());
+            assert_eq!(faces_volume(&mut s, "Flat").0, 1);
+        } else {
+            run(&mut s, "solid.split_face", params);
+            // x^2+7.5^2=8^2 has two simple roots, +/-sqrt(7.75): three regions.
+            assert_eq!(faces_volume(&mut s, "Flat").0, 3);
+            let st = s.model.state();
+            let b = &st.body("Flat").unwrap().body;
+            let mut areas: Vec<_> = (0..b.face_count()).map(|f| b.face_area(f).unwrap().unwrap()).collect();
+            areas.sort_by(f64::total_cmp);
+            let outer = 30.0 * (20.0 - 7.75_f64.sqrt());
+            let middle = 60.0 * 7.75_f64.sqrt();
+            for (got, want) in areas.into_iter().zip([middle, outer, outer]) {
+                assert!((got - want).abs() < want * 1e-6);
+            }
+        }
+        assert!((partition_area(&mut s, "Flat") - 1200.0).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn an_odd_order_crossing_and_only_the_crossing_of_a_mixed_tool_split_the_face() {
+    for turned in [false, true] {
+        for (heights, tool_z, cut_x) in [
+            ([-64.0, 64.0, -64.0, 64.0], 27.0, 0.0),
+            ([-96.0, 224.0 / 3.0, -160.0 / 3.0, 32.0], 9.0, 2.0),
+            ([-0.004, -0.004 / 3.0, 0.004 / 3.0, 0.004], 0.003, 0.0),
+        ] {
+            let mut s = crate::session();
+            partition_flat(&mut s, 8.0, 10.0, turned);
+            run(&mut s, "sketch.create", json!({"name": "Cubic", "plane": partition_frame([1.0, 0.0, 0.0], [0.0, 0.0, 1.0], turned)}));
+            let points: Vec<_> = [-4.0, -4.0 / 3.0, 4.0 / 3.0, 4.0].into_iter().zip(heights).map(|(x, z)| [x, z]).collect();
+            run(&mut s, "sketch.spline.control_point", json!({"points": points, "degree": 3}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "Cubic", "curves": ["s1"], "distance": -10, "body_name": "Tool"}));
+            // With x=8t-4 the heights are the Bernstein coefficients of x^3,
+            // x^2(x-2), and 0.001x. Only x=2 cuts the middle case; x=0 touches.
+            // One cut gives two rectangles, six boundary segments and one shared edge.
+            run(
+                &mut s,
+                "solid.split_face",
+                json!({"body": "Flat", "faces": [partition_point([-1.0, 5.0, 0.0], turned)], "tool": {"body": "Tool", "point": partition_point([3.0, 5.0, tool_z], turned)}}),
+            );
+            assert_eq!(faces_volume(&mut s, "Flat").0, 2);
+            let edges = run(&mut s, "model.edges", json!({"body": "Flat"}))["edges"].as_array().unwrap().clone();
+            assert_eq!(edges.len(), 7, "a touch leaves no extra boundary segments or edge");
+            let at = partition_point([cut_x, 5.0, 0.0], turned);
+            assert!(edges.iter().any(|e| e["mid"].as_array().unwrap().iter().zip(at).all(|(got, want)| (got.as_f64().unwrap() - want).abs() < 1e-6)));
+            assert!((partition_area(&mut s, "Flat") - 80.0).abs() < 1e-6);
+        }
+    }
+}
+
 /// #15583: with several faces picked, the faces the tool crosses are split and those it misses
 /// (here the box's ends, parallel to the plane) are left whole, with a warning naming them; a
 /// tool that misses every picked face is still refused.

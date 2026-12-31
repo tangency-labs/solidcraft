@@ -1,0 +1,1 @@
+split: Surface Trim and Split Face leave a sheet whole where a cutting surface only touches it, and keep no contact edge beside a real cut

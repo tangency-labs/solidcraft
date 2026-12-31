@@ -215,6 +215,9 @@ pub mod ids {
     /// of the edge carries it, and read and removed after the move
     /// (`offset_faces::sheet_shape::FreeEdges`).
     pub const FREE_EDGE: u64 = 146;
+    /// A boundary present before a partition: 1 on an edge, 2 on a vertex, copied to its
+    /// pieces. Removed after the partition joins away newly inserted surface contacts.
+    pub const PARTITION_BOUNDARY: u64 = 148;
     /// `SM_AI_METRIC_BASE`: first of the ids used by metric attributes (150-199).
     pub const METRIC_BASE: u64 = 150;
     /// `SM_AI_MASS_PROPERTIES`.

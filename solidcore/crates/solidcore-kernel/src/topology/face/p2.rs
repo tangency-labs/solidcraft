@@ -268,6 +268,22 @@ pub fn uv_domain(b: &Brep, f: FaceId) -> Result<Extent2d> {
     Ok(b.face(f)?.uv_domain)
 }
 
+/// Not upstream (#42735): the smallest domain that holds the domains of all `faces`, which share
+/// one surface, so that a face left after they are joined can use the surface over all of them;
+/// `None` for no faces.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id.
+pub fn common_uv_domain(b: &Brep, faces: &[FaceId]) -> Result<Option<Extent2d>> {
+    let mut common: Option<Extent2d> = None;
+    for &f in faces {
+        let own = uv_domain(b, f)?;
+        common = Some(common.map_or(own, |d| d.union(&own)));
+    }
+    Ok(common)
+}
+
 /// `GetRectangularTrim`: `1` when the face has one rectangular outer loop of four iso
 /// UV trim curves spanning its UV domain, `0` when not, [`UNSURE`] when not known.
 ///
