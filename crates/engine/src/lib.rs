@@ -6297,6 +6297,10 @@ impl Session {
                 pins.push((f.id, names));
             }
         }
+        // The bodies of the steps after an open sketch are read again when it is finished.
+        if self.later_steps_wait() {
+            made_bodies.extend(known);
+        }
         self.made_bodies = made_bodies;
         let names_stand = pins.is_empty() && kept_pins.is_empty() && split_pins.is_empty();
         if names_stand && by_place.is_empty() && piece_pins.is_empty() && sheet_pins.is_empty() && reserve.is_empty() {
@@ -8509,7 +8513,8 @@ impl Session {
             hold_after_body_move: self.hold_after_body_move.clone(),
             // Read again by the copy: handing it these references measured more peak memory on a
             // large design (the rover, evaluated ahead) for no change in what it pins.
-            made_bodies: MadeBodies::new(),
+            // Not so those of the steps that wait for an open sketch: the model doesn't have them.
+            made_bodies: if self.later_steps_wait() { self.made_bodies.clone() } else { MadeBodies::new() },
             names_pinned: None,
             names_in_file: None,
             noted_patterns: self.noted_patterns.clone(),
@@ -9705,6 +9710,10 @@ impl Session {
         self.ids = computed.ids;
         self.issued_ids = self.issued_ids.max(computed.issued_ids).max(self.doc.next_id);
         self.model = computed.model;
+        // Read from that model. What only this session knows is of steps that wait for an open sketch.
+        for (id, made) in std::mem::replace(&mut self.made_bodies, computed.made_bodies) {
+            self.made_bodies.entry(id).or_insert(made);
+        }
         self.kept_watch.take_new(&computed.kept_watch);
         // A copy taken while the design was rebuilt beside the window, back after that rebuild
         // landed: its model is built on the other build's, so the design is rebuilt again.

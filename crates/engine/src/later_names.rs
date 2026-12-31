@@ -19,23 +19,52 @@ use crate::{MadeBodies, Session, cmd};
 const PASSES: usize = 4;
 
 impl Session {
-    /// The bodies each feature makes now, read before a command where no command has pinned them yet: a
-    /// design just opened. Pinning takes them from here ([`Session::pin_body_names`]).
+    /// The bodies each feature makes now, before a command changes them. Those read from the model as it is
+    /// stay; the others are read: of a design just opened, or of a model that came from elsewhere
+    /// ([`Session::accept_computed`]). Pinning takes them from here ([`Session::pin_body_names`]).
     pub(crate) fn note_made_bodies(&mut self) {
-        if !self.made_bodies.is_empty() || self.model.is_stale() {
+        if self.model.is_stale() {
             return;
         }
+        let mut known = std::mem::take(&mut self.made_bodies);
+        let mut made_bodies = MadeBodies::with_capacity(known.len());
         let last = self.model.state();
-        let mut made_bodies = MadeBodies::new();
+        // The bodies of the last state by feature, read once for all the steps that need it.
+        let mut left: Option<HashMap<u64, Vec<&ModelBody>>> = None;
         for (at, f) in self.doc.features.iter().enumerate() {
             let Some(r) = self.built(at, f) else { continue };
             // The file left out this step's own state: what is left of its bodies is in the last one.
             let state = if r.is_unkept() { &last } else { &r.state };
-            let (kept, made): (Vec<&ModelBody>, Vec<_>) = state.bodies.iter().filter(|b| b.feature == f.id).partition(|b| b.kept_removed);
+            if let Some(entry) = known.remove(&f.id).filter(|(seen, ..)| Weak::as_ptr(seen) == Arc::as_ptr(state)) {
+                made_bodies.insert(f.id, entry);
+                continue;
+            }
+            let bodies: Vec<&ModelBody> = if r.is_unkept() {
+                let left = left.get_or_insert_with(|| {
+                    let mut by_feature: HashMap<u64, Vec<&ModelBody>> = HashMap::new();
+                    for b in &last.bodies {
+                        by_feature.entry(b.feature).or_default().push(b);
+                    }
+                    by_feature
+                });
+                left.remove(&f.id).unwrap_or_default()
+            } else {
+                state.bodies.iter().filter(|b| b.feature == f.id).collect()
+            };
+            let (kept, made): (Vec<&ModelBody>, Vec<_>) = bodies.into_iter().partition(|b| b.kept_removed);
             let names = |bodies: Vec<&ModelBody>| bodies.into_iter().map(|b| b.name.clone()).collect();
             made_bodies.insert(f.id, (Arc::downgrade(state), names(made), names(kept)));
         }
+        if self.later_steps_wait() {
+            made_bodies.extend(known);
+        }
         self.made_bodies = made_bodies;
+    }
+
+    /// Whether the steps after a sketch wait for it to be finished: they are out of the model, and their
+    /// bodies are the ones they had when it was opened.
+    pub(crate) fn later_steps_wait(&self) -> bool {
+        self.sketch_entry.is_some() || self.sketch_finish_pending
     }
 
     /// The result of `f`, the feature at `at`, where it was built.

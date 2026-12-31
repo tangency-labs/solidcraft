@@ -159,6 +159,62 @@ fn the_copy_keeps_its_name_however_the_cut_gets_another_piece() {
     }
 }
 
+/// A copy made beside the session and taken into it counts too, as one made in it. So it does when the
+/// change is undone and made again there.
+#[test]
+fn a_copy_taken_from_a_computed_session_keeps_its_name() {
+    let mut s = slotted_bar();
+    let mut computed = s.scratch();
+    copy(&mut computed, "Copy", 40);
+    s.accept_computed(computed).unwrap();
+    let one = [ONE[0], ONE[1], ("Bar (2)", 9600.0, [12.0, 40.0, 0.0])];
+    let two = [TWO[0], TWO[1], ("Bar (2)", 5600.0, [32.0, 40.0, 0.0]), NEW];
+    holds(&s, "taken in", &one);
+    slots(&mut s, "2");
+    holds(&s, "two slots", &two);
+    run(&mut s, "edit.undo", json!({}));
+    holds(&s, "undone", &one);
+    let mut computed = s.scratch();
+    slots(&mut computed, "2");
+    s.accept_computed(computed).unwrap();
+    holds(&s, "two slots, computed", &two);
+}
+
+/// A second rectangle in the cut's sketch splits the bar again. While the sketch is open the copy is out of
+/// the model, and its name is still its own when the sketch is finished, in the session or beside it.
+#[test]
+fn a_cut_whose_sketch_gets_another_profile_leaves_the_copy_its_name() {
+    for beside in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Bar", "name": "Box"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, -5], "p1": [12, 25]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let cut = json!({"sketch": "S", "distance": 30, "direction": "symmetric", "operation": "cut", "targets": ["Bar"], "name": "Slot"});
+        run(&mut s, "solid.extrude", cut);
+        copy(&mut s, "Copy", 40);
+        steel(&mut s, "Bar (2)");
+        run(&mut s, "sketch.edit", json!({"sketch": "S"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [30, -5], "p1": [32, 25]}));
+        if beside {
+            let mut computed = s.scratch();
+            run(&mut computed, "sketch.finish", json!({}));
+            s.accept_computed(computed).unwrap();
+        } else {
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        // The cut keeps the name on the piece beside the first slot, so the new one is the end of the bar.
+        let want = [
+            ("Bar", 3600.0, [12.0, 0.0, 0.0]),
+            ("Bar (1)", 2000.0, [0.0, 0.0, 0.0]),
+            ("Bar (2)", 3600.0, [12.0, 40.0, 0.0]),
+            ("Bar (3)", 5600.0, [32.0, 0.0, 0.0]),
+        ];
+        holds(&s, if beside { "finished beside the session" } else { "finished" }, &want);
+        assert!(is_steel(&s, "Bar (2)") && !is_steel(&s, "Bar (3)"));
+    }
+}
+
 /// Two patterns of slots grow by one parameter, and the names both new pieces would get are those of two
 /// copies: the pieces get different ones.
 #[test]
