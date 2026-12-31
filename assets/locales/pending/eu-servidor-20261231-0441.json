@@ -1,0 +1,25 @@
+{
+  "eu": {
+    "cmd.drawing.dimension.compare": "Konparatu planoko kota eta eredua",
+    "cmd.motion_motor_check": "Egiaztatu motorra eta elikadura",
+    "cmd.tolerance.study.evaluate": "Ebaluatu tolerantzia-azterketa",
+    "cmd.tolerance.study.simulate": "Simulatu tolerantzia-azterketa",
+    "diagnostic.history_left": "{body} bere historiarik gabe mugitu da: {why}",
+    "diagnostic.history_left_shared": "{body} bere historiarik gabe mugitu da: {feature} eginbideak {other} ere eraikitzen edo aldatzen du",
+    "diagnostic.history_stays_suppressed": "{feature} ezabatuta dago eta dagoen lekuan geratzen da",
+    "diagnostic.history_stays_used": "{feature} dagoen lekuan geratzen da: {by} elementuak ere erabiltzen du",
+    "measure.length_limit": "Gehienez {limit} kurba neur daitezke aldi berean.",
+    "measure.total_length": "Luzera osoa",
+    "prefs.unlock_opened_assemblies": "Ireki muntaiak beren piezak desblokeatuta",
+    "prefs.unlock_opened_assemblies_tip": "Irekitzen duzun STEP, IGES edo beste CAD muntai baten piezak berehala arrasta daitezke: Muntatu moduan irekitzen da, eta Amaitu muntaia aukerak modelatzera itzultzen zaitu. Desaktibatuta: elkarrekin blokeatuta geratzen dira, muntaian Desblokeatu edukia aukeratu arte. Diseinu batean txertatzen dituzun fitxategiak blokeatuta sartzen dira beti.",
+    "ui.3d_mouse_axes_off_note": "3D saguaren kontrolatzailearen profilak mugimendu hauek desaktibatzen ditu: {motions}. Errenkada hauek erabiltzeko, aktibatu mugimenduak kontrolatzailearen ezarpenetan (adibidez, 3Dconnexion Settings) SolidCraft aplikazio aktiboa den bitartean.",
+    "ui.agent_chat_vertex_history": "Hau iraganeko posizio bat baino ez da. Aukeratu erpin bat uneko ereduan.",
+    "ui.mouse_gestures_exported": "Saguaren keinuak esportatu dira",
+    "ui.mouse_gestures_imported": "Saguaren keinuak inportatu dira",
+    "ui.mouse_gestures_invalid_file": "Saguaren keinuen fitxategi baliogabea",
+    "ui.sweep_angle_to_faces": "Aurpegiekiko angelua",
+    "ui.sweep_angle_to_faces_tip": "Profila ibilbidearen hasieraren inguruan biratzen du marraztuta dagoen moduaren arabera. Orduan aurpegiekin duen angelua mantentzen du.",
+    "ui.sweep_faces_tip": "Ibilbidea zeintzuen gainean dagoen, denak gorputz berekoak. Profilak ibilbide osoan zehar haiekiko angelua mantentzen du.",
+    "ui.sweep_square_to_faces": "Aurpegiekiko perpendikularra"
+  }
+}
