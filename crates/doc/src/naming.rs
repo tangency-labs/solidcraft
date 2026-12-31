@@ -1276,6 +1276,7 @@ pub(crate) fn names(b: &ModelBody) -> Arc<Names> {
                         &mesh_adjacency(b),
                         crate::history_names::by_place(&o.feature, b, &centres),
                     )
+                    .with_stitched_places(b, o)
                 }),
                 past => past
                     .filter(|o| follows_history(&b.names, o))

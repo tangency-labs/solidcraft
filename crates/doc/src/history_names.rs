@@ -143,6 +143,21 @@ impl Names {
         qualify_at(named, adjacent, place)
     }
 
+    /// These names, worked out from geometry for the body `b` that `o`'s feature made, each face of
+    /// solids a Stitch sewed that lie on each other also answering to its place from then (see
+    /// [`stitched_places`]). Such solids could come out turned over then, so that geometry found no
+    /// face of the bodies under one and a reference holds its place, where it finds one now.
+    pub(crate) fn with_stitched_places(mut self, b: &ModelBody, o: &NamingOrigin) -> Names {
+        for (fi, (name, info)) in self.faces.iter().zip(&mut self.info).enumerate() {
+            let Some(place) = stitched_then(o, b.body.places_sewn_as_one(), fi).flatten() else { continue };
+            let place = format!("F{}:face:{place}", o.feature.id);
+            if *name != place && !info.synonyms.contains(&place) {
+                info.synonyms.push(place);
+            }
+        }
+        self
+    }
+
     /// Names given as they are (a moved copy keeps its source's), taken as exact.
     pub(crate) fn given(names: Arc<Vec<String>>) -> Names {
         let info = vec![FaceInfo { verified: true, ..FaceInfo::default() }; names.len()];
