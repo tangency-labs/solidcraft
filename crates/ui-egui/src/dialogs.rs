@@ -244,6 +244,8 @@ pub fn extrude_taper_shown(direction: usize, thin: bool, symmetric_offset: bool)
 
 /// Thin Extrude wall locations, as `solid.extrude` names them, and their labels.
 const WALL_SIDES: [&str; 4] = ["center", "inside", "outside", "two_sides"];
+pub(crate) const RIB_THICKNESS_SIDES: [&str; 3] = ["center", "side1", "side2"];
+pub(crate) const RIB_THICKNESS_SIDE_LABELS: [&str; 3] = ["ui.center", "sheet.flange.side_1", "sheet.flange.side_2"];
 const WALL_LABELS: [&str; 4] = ["Center", "Inside", "Outside", "Two Sides"];
 /// Which ends of a thin wall are closed, as `solid.extrude` names them, and their labels' ids.
 const WALL_ENDS: [&str; 4] = ["none", "start", "end", "both"];
@@ -596,6 +598,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 end_offset: String,
                 /// Grow to both sides of the curves (or of the sketch plane).
                 symmetric: bool,
+                /// Which side of the curve / sketch plane the thickness sits on: index into [`RIB_THICKNESS_SIDES`].
+                thickness_side: usize,
             },
             /// Delete picked faces, optionally healing the gap left behind.
             DeleteFaces { heal: bool },
@@ -1136,6 +1140,10 @@ pub struct Dialog {
     reset_scroll: bool,
     /// Transient display preference; never part of a command or a saved feature.
     pub preview_enabled: bool,
+    /// Which snap markers to offer for successive point picks in this dialog.
+    pub(crate) point_snap_filter: usize,
+    /// Allow a held snap point behind a body to be picked in this dialog only.
+    pub(crate) point_pick_through: bool,
     /// Preserve Apply intent across asynchronous evaluation; never a command parameter.
     repeat_after_apply: bool,
     /// Parameters the dialog doesn't show but the command needs (kept when editing).
@@ -1745,6 +1753,8 @@ impl Dialog {
             collapsed: false,
             reset_scroll: true,
             preview_enabled: true,
+            point_snap_filter: 0,
+            point_pick_through: false,
             repeat_after_apply: false,
             preselection: None,
             extra: serde_json::Map::new(),
@@ -1998,6 +2008,7 @@ impl Dialog {
                     end_mode: 0,
                     end_offset: String::new(),
                     symmetric: false,
+                    thickness_side: 0,
                 },
                 vec![SelInput::new("Curves", CURVES, true)],
             ),
@@ -12540,7 +12551,7 @@ pub(crate) fn load_section_plane(app: &SolveApp, d: &mut Dialog, plane: Option<u
         && let Some(p) = app.session.saved_section_plane(saved, id)
         && let Some(p) = app.session.shown_section_planes(vec![p.clone()]).first()
     {
-        section::follow::restore(d, &app.session.doc, saved, p);
+        section::follow::restore(&app.session, d, saved, p);
     } else {
         section::follow::detach(d);
     }
@@ -12858,7 +12869,7 @@ pub fn edit_saved_section(app: &mut SolveApp, name: &str) {
     if matches!(d.kind, Kind::Section { .. }) {
         let plane = solidcraft_engine::SectionPlane { id: 0, origin: p.origin, normal: p.normal };
         section_from_geometry(&app.session, &mut d, plane, saved.hatch, None);
-        section::follow::restore(&mut d, &app.session.doc, saved.id, p);
+        section::follow::restore(&app.session, &mut d, saved.id, p);
         if let Some(t) = p.slice {
             set_section_slice(&mut d, &app.session.doc, t);
         }
@@ -14444,6 +14455,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             end_mode,
             end_offset,
             symmetric,
+            thickness_side,
         } => {
             need(0, "open sketch curves")?;
             let curves = sels(d, 0).curve_ids();
@@ -14481,6 +14493,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             if *direction < 2 && *symmetric {
                 p["symmetric"] = json!(true);
+            }
+            if *direction < 2 && *thickness_side != 0 {
+                p["thickness_side"] = json!(RIB_THICKNESS_SIDES.get(*thickness_side).copied().unwrap_or("center"));
             }
             for (key, mode, distance, value) in
                 [("start_mode", start_mode, "start_offset", start_offset), ("end_mode", end_mode, "end_offset", end_offset)]
@@ -14827,14 +14842,21 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             };
             // It joins the planes on show, or moves the one opened.
             let name = section_save_name(s, d);
-            // An emptied field is zero; the command refuses an empty text.
-            let length = |text: &str| crate::length_input::or_zero(&s.doc, text, ValueKind::Length);
-            let mut p = json!({"plane": plane, "offset": length(offset), "flip": flip, "hatch": hatch, "save": name});
+            // An emptied field is zero; the command refuses an empty text. The command reads a formula's
+            // bare numbers in mm; typed here they are in the design's unit.
+            let length = |label: &str, text: &str| {
+                let text = crate::length_input::or_zero(&s.doc, text, ValueKind::Length);
+                s.typed_length_text(&text).ok_or_else(|| {
+                    let unit = crate::length_input::unit(&s.doc);
+                    format!("{label}: write the unit of each length in `{text}`, as in `1 {unit}`")
+                })
+            };
+            let mut p = json!({"plane": plane, "offset": length("Distance", offset)?, "flip": flip, "hatch": hatch, "save": name});
             if !preview {
                 section::follow::params(app, d, cut, &mut p)?;
             }
             if *slice {
-                p["slice"] = json!(length(thickness));
+                p["slice"] = json!(length("Thickness", thickness)?);
                 p["flip"] = json!(false);
             }
             match edit {
@@ -16693,7 +16715,7 @@ fn snap_ref(app: &SolveApp, item: &Sel, snap: &solidcraft_engine::snap::SnapPoin
         SnapKind::Centre => "centre",
         SnapKind::Middle => "middle",
         // No exact centre of a face's area yet: kept where it was picked.
-        SnapKind::FaceCentre => return Ok(json!({"point": pt(snap.at)})),
+        SnapKind::FaceCentre | SnapKind::AxisMiddle => return Ok(json!({"point": pt(snap.at)})),
         SnapKind::End | SnapKind::Vertex => {
             return match item {
                 Sel::ExternalSketchCurve { sketch, .. } => sketch_point_at(app, *sketch, snap.at)
@@ -19454,6 +19476,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             end_mode,
             end_offset,
             symmetric,
+            thickness_side,
             ..
         } => {
             let mut d = start(if *web { "solid.web" } else { "solid.rib" })?;
@@ -19494,6 +19517,11 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 end_mode: RIB_END_MODES.iter().position(|m| m == end_mode).unwrap_or_default(),
                 end_offset: end_offset.as_deref().map(|e| shown_expr(e, ValueKind::Length)).unwrap_or_default(),
                 symmetric: *symmetric,
+                thickness_side: match thickness_side {
+                    solidcraft_engine::doc::RibThicknessSide::Center => 0,
+                    solidcraft_engine::doc::RibThicknessSide::Side1 => 1,
+                    solidcraft_engine::doc::RibThicknessSide::Side2 => 2,
+                },
             };
             if let Some(inp) = d.inputs.first_mut() {
                 inp.items = curves.iter().map(|id| crate::selection::curve_pick(id, sketch.0, s.active_sketch)).collect();

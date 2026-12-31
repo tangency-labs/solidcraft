@@ -868,7 +868,11 @@ fn clamp_single_joint_delta(base_values: &[f64], limits: &[Option<(f64, f64)>], 
 /// Cached per `(doc pointer, session revision, picked placements)` so `joints::solve` runs at
 /// most once per edit/selection instead of multiple times per frame.
 pub(crate) fn constraint(app: &SolveApp, d: &Dialog) -> MoveConstraint {
-    let places = placements(d);
+    constraint_of(app, placements(d))
+}
+
+/// What the joints leave free of the components placed at `places` (see [`constraint`]).
+pub(crate) fn constraint_of(app: &SolveApp, places: Vec<Vec<u64>>) -> MoveConstraint {
     if places.is_empty() {
         return MoveConstraint::Free;
     }
@@ -1750,7 +1754,7 @@ fn snap_candidates(app: &SolveApp, hit: &crate::viewport::Hit) -> Vec<(u8, Vec3)
         .map(|p| {
             let rank = match p.kind {
                 SnapKind::Vertex | SnapKind::End => 0,
-                SnapKind::Middle => 1,
+                SnapKind::Middle | SnapKind::AxisMiddle => 1,
                 SnapKind::Centre | SnapKind::FaceCentre => 2,
             };
             (rank, p.at)
@@ -1977,7 +1981,7 @@ pub(crate) fn step_degrees(v: f64) -> String {
 /// body turns by exactly the turns entered (#35635). [`deg`]'s four decimals fall short by up to
 /// 0.00005 deg, more than the modelling tolerance at a body's corners. A value that four decimals
 /// already hold to within 1e-9 deg (round-off of a whole turn like 90 deg) keeps that short form.
-fn saved_deg(v: f64) -> String {
+pub(crate) fn saved_deg(v: f64) -> String {
     let d = v.to_degrees();
     if (d - (d * 1e4).round() / 1e4).abs() < 1e-9 {
         return deg(v);

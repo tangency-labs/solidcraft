@@ -58,6 +58,7 @@ fn a_profile_holds_input_and_interface_settings_but_not_the_machine() {
     // 127 -> 128 because the X, Y and Z orbit keys (axis_orbit_keys, #5398) are one more portable Navigation preference.
     // 128 -> 129 because weld_presets (the personal weld presets, #24180) ride along so a company's profile
     // can bring its own.
+    // 129 -> 130 because navigator_size (#38988) is one more portable Navigation preference.
     // Count against the independent list below so adding two portable settings in separate
     // changes cannot leave the same stale count in both tests.
     assert_eq!(
@@ -78,6 +79,7 @@ fn a_profile_holds_input_and_interface_settings_but_not_the_machine() {
         "ui_scale",
         "ui_font",
         "navigator_position",
+        "navigator_size",
         "navigator_style",
         "navigator_turn_around",
         "nav_bridge_enabled",
@@ -908,6 +910,7 @@ fn expected_profile_keys() -> &'static [&'static str] {
         "navigation_bar",
         "navigator_fit",
         "navigator_position",
+        "navigator_size",
         "navigator_style",
         "navigator_turn_around",
         "orbit_around",
@@ -1012,6 +1015,7 @@ fn profile_keys_cover_the_current_portable_preferences() {
     // Test change: one more portable key, radial_tools.
     // Test change: one more portable key, axis_orbit_keys.
     // Test change: one more portable key, weld_presets (the personal weld presets, #24180).
+    // Test change: one more portable key, navigator_size (how large the view navigator is drawn, #38988).
     // Test change: the independent inventory also checks the count above. Require every key
     // exactly once, in order, even if a duplicate were added to both lists.
     assert!(expected.windows(2).all(|pair| pair[0] < pair[1]));

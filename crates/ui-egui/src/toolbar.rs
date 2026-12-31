@@ -3743,7 +3743,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                         || (matches!(chord.as_str(), "Shift+V" | "Alt+V" | "Alt+Shift+V")
                             && crate::keymap::effective(app, "ui.toggle_visibility").as_deref() == Some("V")
                             && crate::keymap::commands_for(app, &chord).is_empty());
-                let tag = if key == egui::Key::F2 && modifiers == egui::Modifiers::NONE {
+                let tag = if !app.embedded && key == egui::Key::F2 && modifiers == egui::Modifiers::NONE {
                     Some("F2")
                 } else if visibility {
                     Some("V")
@@ -3904,6 +3904,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     if !popup_owner
         && !inline_editor
         && !chat_owner
+        && !app.embedded
         && app.dialog.is_none()
         && !app.ui.palette_open
         && !app.prefs_window.shell.open
@@ -3992,7 +3993,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     let drawing = drawing_keys(app);
     let shown = design_shown(app) && !drawing;
     let drawing_history = drawing && design_shown(app) && app.session.open_drawing.is_some();
-    let clipboard_resets = if shown {
+    let clipboard_resets = if shown && !app.embedded {
         crate::edit_clipboard::handle(app, ctx)
     } else {
         crate::edit_clipboard::flush(app, ctx);
@@ -4015,6 +4016,15 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
             next_reset += 1;
         }
         use egui::Key;
+        // The view-only embed: Escape as everywhere, any other key only for looking.
+        if app.embedded && k != Key::Escape {
+            app.last_escape = None;
+            // The Browser, drawn later in the frame, has the keyboard and takes this key.
+            if shown && !crate::browser::takes_key(app, ctx, k) && viewer_key(app, ctx, k, repeat, mods) {
+                ran.push(index);
+            }
+            continue;
+        }
         if crate::forms_prototype::take_back_pick_key(app, k, mods) {
             ran.push(index);
             consumed.push(index);
@@ -4369,6 +4379,26 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         app.last_escape = None;
     }
     drop_shortcut_events(ctx, &ran, &consumed);
+}
+
+/// A key in the view-only embed: the camera's own keys, else a command that only changes what is
+/// shown or selected ([`crate::keymap::command_for`] offers no other there). True when the key ran
+/// a command, so the character it typed goes nowhere.
+fn viewer_key(app: &mut SolveApp, ctx: &egui::Context, k: egui::Key, repeat: bool, mods: egui::Modifiers) -> bool {
+    if crate::keymap::drag_zoom_key(app, k, mods)
+        || crate::navigation::toggle_mode_key(app, ctx, k, mods, repeat)
+        || crate::navigation::view_key(app, ctx, k, mods, repeat)
+    {
+        return false;
+    }
+    if k == egui::Key::F6 && !mods.command {
+        app.animate_view("fit");
+        return false;
+    }
+    let key = crate::keymap::key_name(k, mods);
+    let runs = crate::keymap::command_for(app, &key).is_some();
+    crate::keymap::press(app, &key, repeat);
+    runs
 }
 
 /// A key that ran a command is not typing: the character it typed goes nowhere. Else the field

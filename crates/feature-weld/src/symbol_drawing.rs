@@ -9,7 +9,11 @@
 //! `docs/weld-symbols.md` for clause references, supported combinations and layout limits.
 //! ISO intermittent clear spacing is derived from stored centre pitch, never confused
 //! with it; unsupported combinations return errors.
+//!
+//! The commands that take a symbol publish [`Weld`]'s own schema, so the doc comments on it and
+//! on the types in it are what their callers read.
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use cad_geom::Aabb2;
@@ -49,10 +53,11 @@ pub enum Side {
     Other,
 }
 
-/// The elementary shapes supported here. Preparation angles and root openings are later work.
-/// A groove welded from both sides (double V, double bevel) is its single shape on each side.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// The elementary shapes supported here. A groove welded from both sides (double V, double bevel)
+/// is its single shape on each side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[schemars(rename = "SymbolKind")]
 pub enum Kind {
     Fillet,
     SquareButt,
@@ -178,32 +183,43 @@ impl Kind {
 }
 
 /// A dimension's meaning is retained when changing the rendering convention.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", content = "mm", rename_all = "snake_case", deny_unknown_fields)]
+#[schemars(rename = "SymbolSize")]
 pub enum Size {
-    Leg(f64),
-    Throat(f64),
-    /// ISO deep penetration needs both the total and nominal throat dimensions.
+    /// A fillet's leg.
+    Leg(#[schemars(range(min = MIN_DIMENSION_MM, max = MAX_DIMENSION_MM))] f64),
+    /// A fillet's throat. Not drawn to AWS A2.4.
+    Throat(#[schemars(range(min = MIN_DIMENSION_MM, max = MAX_DIMENSION_MM))] f64),
+    /// A fillet's: ISO deep penetration needs both the total and nominal throat dimensions, the
+    /// total the larger. Not drawn to AWS A2.4.
     DeepPenetrationThroat {
+        #[schemars(range(min = MIN_DIMENSION_MM, max = MAX_DIMENSION_MM))]
         total_mm: f64,
+        #[schemars(range(min = MIN_DIMENSION_MM, max = MAX_DIMENSION_MM))]
         nominal_mm: f64,
     },
-    ButtPenetration(f64),
+    /// A groove weld's penetration depth.
+    ButtPenetration(#[schemars(range(min = MIN_DIMENSION_MM, max = MAX_DIMENSION_MM))] f64),
     /// A fillet's two legs where they differ: the leg on the first member, then the other.
     UnequalLegs {
+        #[schemars(range(min = MIN_DIMENSION_MM, max = MAX_DIMENSION_MM))]
         first_mm: f64,
+        #[schemars(range(min = MIN_DIMENSION_MM, max = MAX_DIMENSION_MM))]
         second_mm: f64,
     },
-    /// The one plain size of an edge, spot, seam, stud or surfacing weld; a plug's depth of filling; the height of a
+    /// The one plain size of an edge, spot, seam, stake, stud or surfacing weld; a plug's depth of filling; the height of a
     /// root reinforcement.
-    Nominal(f64),
+    Nominal(#[schemars(range(min = MIN_DIMENSION_MM, max = MAX_DIMENSION_MM))] f64),
     /// A plug's hole where the parts meet: its diameter, or a `slot`'s width, and the depth of filling
     /// where it is not filled full.
     Hole {
+        #[schemars(range(min = MIN_DIMENSION_MM, max = MAX_DIMENSION_MM))]
         wide_mm: f64,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         slot: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(range(min = MIN_DIMENSION_MM, max = MAX_DIMENSION_MM))]
         depth_mm: Option<f64>,
     },
 }
@@ -255,7 +271,7 @@ impl Size {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Contour {
     /// Straight-face mark: ISO flush; AWS flat for fillets, flush for grooves.
@@ -284,14 +300,20 @@ pub enum RootSign {
 const SPACER_BOX: [f64; 2] = [0.8, 0.6];
 const INSERT_SQUARE: f64 = 0.6;
 
-/// Centre-to-centre pitch, never the clear gap between elements. Each side has its own, or none
-/// where it is continuous (AWS A2.4:2012 Figure 10(B)).
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+/// Centre-to-centre pitch, never the clear gap between elements. A weld laid in lengths needs a
+/// `length_mm` at least 1e-6 mm shorter than the pitch; spots, studs and plugs in round holes in
+/// series are a count and a pitch, with no length. Each side has its own, or none where it is
+/// continuous (AWS A2.4:2012 Figure 10(B)). Not for a surfacing weld, a backing run, a backing strip
+/// or a melt-through, nor together with `all_round` on a symbol drawn by hand.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Intermittent {
-    /// Number of elements when specified. An omitted ISO count covers the joint length.
-    /// AWS counted fillet callouts are unsupported. This count never repeats geometry here.
+    /// Number of elements when specified, at least 2. An omitted ISO count covers the joint length.
+    /// AWS A2.4 has no form for counted lengths, only for spots, studs and round plugs in series.
+    /// This count never repeats geometry here.
+    #[schemars(range(min = MIN_COUNT))]
     pub count: Option<u16>,
+    #[schemars(range(min = MIN_DIMENSION_MM, max = MAX_DIMENSION_MM))]
     pub pitch_mm: f64,
     /// Its elements lie opposite the spaces on the other side (ISO 2553:2019 3.11.2); read where both
     /// sides say so. Left out of the file when not.
@@ -299,12 +321,15 @@ pub struct Intermittent {
     pub staggered: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// The weld on one side of the joint, its dimensions in mm.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(rename = "SymbolSide")]
 pub struct WeldSide {
     pub kind: Kind,
     pub size: Option<Size>,
     /// Nominal length, or length of each element when intermittent.
+    #[schemars(range(min = MIN_DIMENSION_MM, max = MAX_DIMENSION_MM))]
     pub length_mm: Option<f64>,
     pub intermittent: Option<Intermittent>,
     pub contour: Option<Contour>,
@@ -312,10 +337,12 @@ pub struct WeldSide {
     /// A2.4:2012 7.3.1). Both sides of a double groove hold it; it is drawn on one of them only,
     /// as 6.2 asks. Left out of the file when none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = MIN_DIMENSION_MM, max = MAX_DIMENSION_MM))]
     pub gap_mm: Option<f64>,
     /// A groove weld's included angle in degrees, written outside its sign (ISO 2553:2019 6.3,
     /// Table 8). Left out of the file when none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = MIN_ANGLE_DEG), extend("exclusiveMaximum" = MAX_ANGLE_DEG))]
     pub angle_deg: Option<f64>,
     /// A fillet laid over a groove weld from this side, its leg or its throat: its sign stands past
     /// the groove's (ISO 2553:2019 Table 2 No. 4, AWS A2.4:2012 6.5 and Figure 7), its size to its
@@ -336,7 +363,7 @@ impl WeldSide {
             require(self.kind.is_butt(), "a root gap belongs to a groove weld")?;
         }
         if let Some(angle) = self.angle_deg {
-            require(angle.is_finite() && (MIN_ANGLE_DEG..360.0).contains(&angle), "an included angle must be from 0.1 to under 360 degrees")?;
+            require(angle.is_finite() && (MIN_ANGLE_DEG..MAX_ANGLE_DEG).contains(&angle), "an included angle must be from 0.1 to under 360 degrees")?;
             require(self.kind.is_butt(), "an included angle belongs to a groove weld")?;
         }
         if let Some(size) = self.size {
@@ -373,7 +400,7 @@ impl WeldSide {
                 !matches!(self.kind, Kind::Surfacing | Kind::BackingRun | Kind::BackingStrip | Kind::MeltThrough),
                 "intermittent lengths are for welds laid along a joint",
             )?;
-            require(i.count.is_none_or(|n| n >= 2), "intermittent count must be at least two")?;
+            require(i.count.is_none_or(|n| n >= MIN_COUNT), "intermittent count must be at least two")?;
             dimension(i.pitch_mm)?;
             // (a plug with a length is a slot: n × l (e))
             if self.kind.in_rows() && !(self.kind == Kind::Plug && self.length_mm.is_some()) {
@@ -387,20 +414,28 @@ impl WeldSide {
     }
 }
 
+/// A welding symbol's content, independent of bead geometry.
 /// No model, source path or sheet attachment is needed for an ordinary manual note.
 /// With neither elementary symbol, a non-empty tail gives the details elsewhere.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(rename = "WeldSymbol")]
 pub struct Weld {
     pub arrow_side: Option<WeldSide>,
     pub other_side: Option<WeldSide>,
     pub all_round: bool,
     pub field: bool,
+    /// One plain line that is not blank, at most 512 bytes of UTF-8.
+    #[schemars(length(min = 1, max = MAX_TAIL_BYTES))]
     pub tail: Option<String>,
 }
 
 /// The smallest included angle a symbol writes, in degrees: one that still shows at a tenth.
 const MIN_ANGLE_DEG: f64 = 0.1;
+/// An included angle is under this, in degrees.
+const MAX_ANGLE_DEG: f64 = 360.0;
+/// The fewest elements an intermittent weld counts.
+const MIN_COUNT: u16 = 2;
 
 fn dimension(value: f64) -> Result<()> {
     require(value.is_finite() && (MIN_DIMENSION_MM..=MAX_DIMENSION_MM).contains(&value), "dimension must be finite and between 1e-6 and 100000 mm")
