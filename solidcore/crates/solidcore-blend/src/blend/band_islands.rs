@@ -71,7 +71,7 @@ pub fn islands_in_band(
         .into_iter()
         .flatten()
         .collect();
-    let mut picked_info: Vec<(EdgeId, f64, Vec<FaceId>)> = Vec::with_capacity(picked.len());
+    let mut picked_info: Vec<(EdgeId, f64, Vec<FaceId>)> = Vec::new();
     for &(e, r) in picked {
         let wedge = wedge_at_middle(k, b, e)?;
         let width = band_width(r, wedge) * BAND_MARGIN;
