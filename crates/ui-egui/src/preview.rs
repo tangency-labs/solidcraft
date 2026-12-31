@@ -1269,8 +1269,8 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
             "solid.rib" | "solid.web" => &["thickness", "depth", "draft"],
             "surface.offset" => &["distance"],
             // The sheet metal sizes dragged (#37089), a flange's own also for each edge, segment,
-            // further bend and corner ([`FLANGE_LISTS`]). The edges or bend line, where the bend
-            // stands, the side, the rule and the relief shapes are the setup.
+            // further bend and corner ([`FLANGE_LISTS`]). The edges or bend line picked, the choices
+            // (Bend Position, Height From, the relief shapes), the side and the rule are the setup.
             "sheet.flange" => FLANGE_SIZES,
             "sheet.hem" => &["length", "gap"],
             "sheet.jog" => &["offset", "angle", "radius"],

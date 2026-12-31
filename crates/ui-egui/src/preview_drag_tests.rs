@@ -477,6 +477,7 @@ fn sheet_metal_sizes_stream_and_their_setup_does_not() {
     let flange = json!({
         "type":"edge", "position":"inside", "flip":false, "distance":1, "height":1, "angle":1, "radius":1, "offset":1,
         "start_setback":1, "end_setback":1, "start_extension":1, "end_extension":1, "corner_relief":1, "corner_relief_shape":"round",
+        "bend_relief_shape":"tear", "height_from":"inner", "rule":"AL2", "body":"Plate",
         "edges":[[50,0,2], {"point":[100,30,2], "height":1, "angle":1,
             "segments":[{"from":0.1, "to":0.5, "height":1, "angle":1, "flip":false, "relief":{"shape":"round", "width":1, "depth":1}}]}],
         "then":[{"height":1, "angle":1, "flip":true}],
@@ -515,6 +516,10 @@ fn sheet_metal_sizes_stream_and_their_setup_does_not() {
                 "/position",
                 "/flip",
                 "/corner_relief_shape",
+                "/bend_relief_shape",
+                "/height_from",
+                "/rule",
+                "/body",
                 "/edges/0",
                 "/edges/1/point",
                 "/edges/1/segments/0/flip",
@@ -524,7 +529,12 @@ fn sheet_metal_sizes_stream_and_their_setup_does_not() {
                 "/corners/0/kind",
             ][..],
         ),
-        ("sheet.hem", json!({"edges":[[50,0,2]],"length":1,"gap":1,"flip":false}), &["/length", "/gap"][..], &["/edges", "/flip"][..]),
+        (
+            "sheet.hem",
+            json!({"edges":[[50,0,2]],"length":1,"gap":1,"flip":false,"body":"Plate"}),
+            &["/length", "/gap"][..],
+            &["/edges", "/flip", "/body"][..],
+        ),
         (
             "sheet.jog",
             json!({"sketch":1,"curve":"l1","offset":1,"angle":1,"radius":1,"measure":"outside","position":"start","stays":"left","flip":false}),
@@ -533,9 +543,9 @@ fn sheet_metal_sizes_stream_and_their_setup_does_not() {
         ),
         (
             "sheet.fold",
-            json!({"sketch":1,"curve":"l1","angle":1,"radius":1,"position":"centerline","fixed":[0,0,0],"flip":false}),
+            json!({"sketch":1,"curve":"l1","angle":1,"radius":1,"position":"centerline","fixed":[0,0,0],"stays":"left","flip":false}),
             &["/angle", "/radius"][..],
-            &["/sketch", "/curve", "/position", "/fixed", "/flip"][..],
+            &["/sketch", "/curve", "/position", "/fixed", "/stays", "/flip"][..],
         ),
         ("sheet.path_flange", json!({"edge":[50,0,2],"sketch":1,"curves":["l1"],"radius":1}), &["/radius"][..], &["/edge", "/sketch", "/curves"][..]),
         (
