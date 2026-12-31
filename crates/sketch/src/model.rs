@@ -1214,6 +1214,12 @@ pub struct Sketch {
     /// Links to geometry outside the sketch (projections, intersections, includes).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<crate::link::Link>,
+    /// For a curve that took the place of others when a projected edge was laid out anew
+    /// ([`Sketch::note_earlier_curves`]): the ids of those, no curves of the sketch any more. What
+    /// was named after them while the sketch had them is still found (#26530), also once the link
+    /// is broken.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub earlier_curves: std::collections::BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub offsets: Vec<crate::offset::OffsetChain>,
     /// New certified normal offsets; legacy sampled output splines remain independent.
@@ -1280,6 +1286,7 @@ impl Sketch {
             patterns,
             groups,
             links,
+            earlier_curves: _, // Names only.
             offsets,
             freeform_offsets,
             freeform_chain_offsets,
@@ -1339,6 +1346,7 @@ impl Sketch {
             patterns: Vec::new(),
             groups: Vec::new(),
             links: Vec::new(),
+            earlier_curves: Default::default(),
             offsets: Vec::new(),
             freeform_offsets: Vec::new(),
             freeform_chain_offsets: Vec::new(),

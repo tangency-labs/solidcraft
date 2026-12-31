@@ -149,6 +149,9 @@ pub struct RunOptions {
     /// The main window's size and place from the last run, restored when it opens (clamped to
     /// the monitors there are now), as eframe's `persist_window` does.
     pub window_settings: Option<egui_winit::WindowSettings>,
+    /// The scale of the monitor `window_settings` were saved on, which they hold but don't give
+    /// out. With it, a window that still fits where it was is left there (#19251).
+    pub saved_scale: Option<f32>,
     /// Optional platform surface host (e.g. Windows OpenGL borderless child `HWND`).
     pub surface_host: Option<Arc<dyn crate::SurfaceHost>>,
     /// egui's memory from the last run, in the context before the main window opens: its zoom
@@ -226,6 +229,7 @@ pub fn run<'a>(mut options: RunOptions, create: impl FnOnce(Created) -> Box<dyn 
         waiting_textures: WaitingTextures::default(),
         by_window: HashMap::new(),
         restore: options.window_settings,
+        saved_scale: options.saved_scale,
         normal_geometry: None,
         shown_settings: None,
         proxy: accesskit_proxy,
@@ -370,6 +374,8 @@ struct Shared {
     by_window: HashMap<WindowId, ViewportId>,
     /// The main window's settings to restore when it opens.
     restore: Option<egui_winit::WindowSettings>,
+    /// [`RunOptions::saved_scale`].
+    saved_scale: Option<f32>,
     /// The main window's last size and place while neither maximized nor fullscreen.
     normal_geometry: Option<egui_winit::WindowGeometry>,
     /// The restored settings of the main window until it first shows (macOS enters fullscreen
@@ -393,7 +399,10 @@ impl Shared {
             if let Some(mut settings) = restore {
                 let zoom = self.ctx.zoom_factor();
                 settings.clamp_size_to_sane_values(largest_monitor_points(zoom, event_loop));
-                settings.clamp_position_to_monitors(zoom, event_loop);
+                let covered = self.saved_scale.and_then(|scale| saved_area(&settings, zoom, scale));
+                if !(cfg!(windows) && covered.is_some_and(|area| stands_on_a_monitor(area, &monitor_areas(event_loop)))) {
+                    settings.clamp_position_to_monitors(zoom, event_loop);
+                }
                 viewport.builder = settings.initialize_viewport_builder(zoom, viewport.builder.clone());
                 self.restore = Some(settings);
             } else if id == ViewportId::ROOT
@@ -681,6 +690,33 @@ fn largest_monitor_points(zoom: f32, event_loop: &ActiveEventLoop) -> egui::Vec2
         largest.max(egui::vec2(size.width, size.height))
     });
     if largest == egui::Vec2::ZERO { egui::Vec2::splat(16000.0) } else { largest }
+}
+
+/// The pixels the main window covered when its settings were saved, on a monitor of scale
+/// `scale`. `None` without a saved place or with numbers that make no sense.
+fn saved_area(settings: &egui_winit::WindowSettings, zoom: f32, scale: f32) -> Option<egui::Rect> {
+    // The settings give their place out only through a builder, in points.
+    let place = settings.initialize_viewport_builder(zoom, ViewportBuilder::default()).position?;
+    let pixels = zoom * scale;
+    let area = egui::Rect::from_min_size((place.to_vec2() * pixels).to_pos2(), settings.inner_size_points() * pixels);
+    (area.is_finite() && area.is_positive()).then_some(area)
+}
+
+/// The monitors' areas in pixels.
+fn monitor_areas(event_loop: &ActiveEventLoop) -> Vec<egui::Rect> {
+    let area = |monitor: winit::monitor::MonitorHandle| {
+        let (place, size) = (monitor.position(), monitor.size());
+        egui::Rect::from_min_size(egui::pos2(place.x as f32, place.y as f32), egui::vec2(size.width as f32, size.height as f32))
+    };
+    event_loop.available_monitors().map(area).collect()
+}
+
+/// Whether a window that covered `window` stands on one of `monitors`, with the middle of its title
+/// bar there too: it can open there again. Otherwise egui-winit's clamp chooses a monitor and moves
+/// the window into it. The clamp measures the window anew with each monitor's own scale, so beside
+/// a small monitor a large one of a higher scale wins although the window never touched it (#19251).
+fn stands_on_a_monitor(window: egui::Rect, monitors: &[egui::Rect]) -> bool {
+    monitors.iter().any(|monitor| monitor.contains(window.center()) && monitor.contains(window.center_top()))
 }
 
 /// An immediate viewport's pass, run inside its parent's: with its window, painted there;
@@ -1648,6 +1684,30 @@ mod tests {
             let zoom = super::new_context(Some(memory)).zoom_factor();
             assert!((zoom - 1.0).abs() < f32::EPSILON, "saved zoom {bad} opens at {zoom}");
         }
+    }
+
+    /// #19251: a 960 x 600 window on the main monitor (1920 x 1080, scale 1) opens there again,
+    /// although a 3840 x 2160 monitor of scale 3 stands to its right.
+    #[test]
+    fn a_window_opens_on_the_monitor_it_was_closed_on() {
+        use egui::{Rect, pos2, vec2};
+        let main = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+        let second = Rect::from_min_size(pos2(1920.0, 0.0), vec2(3840.0, 2160.0));
+        let window = |x: f32, y: f32| Rect::from_min_size(pos2(x, y), vec2(960.0, 600.0));
+        let both = [main, second];
+        assert!(super::stands_on_a_monitor(window(0.0, 27.0), &both), "the reporter's window");
+        assert!(super::stands_on_a_monitor(window(1920.0, 27.0), &both), "on the second monitor");
+        assert!(super::stands_on_a_monitor(window(1500.0, 27.0), &both), "over both, its middle on the second");
+        assert!(super::stands_on_a_monitor(window(-7.0, 0.0), &both), "a few pixels past the edge");
+
+        assert!(!super::stands_on_a_monitor(window(1920.0, 27.0), &[main]), "the second monitor is gone");
+        assert!(!super::stands_on_a_monitor(window(1500.0, 27.0), &[main]), "its middle was on the one that is gone");
+        assert!(
+            !super::stands_on_a_monitor(window(100.0, -200.0), &both),
+            "its title bar is above the screen, also once a maximized window is restored"
+        );
+        assert!(!super::stands_on_a_monitor(window(-32000.0, -32000.0), &both), "parked by Windows");
+        assert!(!super::stands_on_a_monitor(window(0.0, 27.0), &[]), "no monitors");
     }
 
     /// `closing` runs while the windows still show; the save and `on_exit` run once they are

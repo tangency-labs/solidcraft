@@ -502,9 +502,14 @@ pub(crate) fn reversed_taper(k: &ConstraintKind, ratio: Option<&str>) -> Option<
 /// is drawn as a radius, as before, instead of to its minor axis end. `text` is the stored text
 /// position: an angle's arc goes in the sector of its value that the text sits in.
 pub(crate) fn shown_frame(half_axes: bool, sk: &solidcraft_engine::sketch::Sketch, k: &ConstraintKind, text: Option<Vec2>) -> Option<DimFrame> {
-    match dim_frame_at(sk, k, text)? {
-        DimFrame::HalfAxis { center, len, .. } if !half_axes => Some(DimFrame::Radial { center, radius: len, diameter: false, arc: None }),
-        frame => Some(frame),
+    dim_frame_at(sk, k, text).map(|frame| frame_as_drawn(half_axes, frame))
+}
+
+/// `frame` as [`shown_frame`] draws it.
+fn frame_as_drawn(half_axes: bool, frame: DimFrame) -> DimFrame {
+    match frame {
+        DimFrame::HalfAxis { center, len, .. } if !half_axes => DimFrame::Radial { center, radius: len, diameter: false, arc: None },
+        frame => frame,
     }
 }
 
@@ -561,6 +566,9 @@ pub fn begin_dimension(app: &mut SolveApp, entities: Vec<String>, at: Vec2, orie
                 clicked_on_the_previewed_side(&frame, clicked, pointer)
             }
         };
+        if let Some(kind) = draft.kind(&param) {
+            middle_spot_follows_click(app, &param, &draft, &kind, at);
+        }
         if draft.kind(&param).is_some_and(|kind| auto_spot_is_for(&param, &kind, |stored, pointer| in_clicked_sector(&kind, stored, pointer))) {
             apply_auto_spot(&param, &mut params, |k| unsolved_frame(app, k));
         }
@@ -1188,6 +1196,9 @@ thread_local! {
     /// The same by view (its window and its tile), as `DRAWN_IN` keeps the edited sketch's: a view
     /// reads its pointer before it paints, when `MODEL` holds what the view painted last drew.
     static MODEL_IN: RefCell<Vec<(egui::ViewportId, Option<u64>, Vec<ModelDim>)>> = const { RefCell::new(Vec::new()) };
+    /// The view whose values a click, a drag or a menu is about: the one being drawn, or the one drawn
+    /// last between frames. None on a sheet or a render, which show no model dimensions.
+    static MODEL_VIEW: std::cell::Cell<Option<(egui::ViewportId, Option<u64>)>> = const { std::cell::Cell::new(None) };
     /// The value box of the dimension being placed or typed, as drawn this frame.
     static DRAFT_TEXT: std::cell::Cell<Option<Rect>> = const { std::cell::Cell::new(None) };
     /// The same box when Automatic placement chose it (the Dimension tool's draft, the option
@@ -1272,7 +1283,7 @@ pub(crate) fn supports_orientation(app: &SolveApp, tool: &crate::tools::Tool) ->
     };
     let is_axis_or_model_edge = |pick: &str| {
         matches!(pick, "x" | "y")
-            || serde_json::from_str::<serde_json::Value>(pick).ok().is_some_and(|v| v.get("axis").is_some() || v.get("edge").is_some())
+            || serde_json::from_str::<serde_json::Value>(pick).ok().is_some_and(|v| ["axis", "edge", "plane"].iter().any(|key| v.get(*key).is_some()))
     };
     match tool.picks.as_slice() {
         [one] => is_point(one) || is_line(one) || is_axis_or_model_edge(one),
@@ -1378,9 +1389,17 @@ pub(crate) struct ModelDim {
     pub on_plane: Option<Box<(solidcraft_kernel::api::record::Plane, Vec2)>>,
 }
 
-/// Remember the finished sketches' dimensions the model view drew this frame.
+/// Remember the finished sketches' dimensions the model view drew this frame; none where a sheet or a
+/// render is shown instead of a model view.
 pub(crate) fn set_model_drawn(dims: Vec<ModelDim>) {
     MODEL.with(|m| *m.borrow_mut() = dims);
+    MODEL_VIEW.with(|v| v.set(None));
+}
+
+/// From here on the pointer is read for window `window`, painted as `tile` of it (`None` untiled):
+/// what lies under it is looked for among the values that view drew (#41118).
+pub(crate) fn read_model_view(window: egui::ViewportId, tile: Option<u64>) {
+    MODEL_VIEW.with(|v| v.set(Some((window, tile))));
 }
 
 /// Remember the finished sketches' dimensions that window `window`, painted as `tile` of it (`None`
@@ -1398,11 +1417,23 @@ pub(crate) fn set_model_drawn_in(window: egui::ViewportId, tile: Option<u64>, di
         }
     });
     set_model_drawn(dims);
+    read_model_view(window, tile);
 }
 
-/// The finished sketch's shown dimension whose value text is under a screen position.
+/// The finished sketch's shown dimension whose value text is under a screen position of the view being
+/// read ([`read_model_view`]).
 fn model_hit(pos: Pos2) -> Option<ModelDim> {
-    MODEL.with(|m| m.borrow().iter().rev().find(|x| x.text.expand(2.0).contains(pos)).cloned())
+    let (window, tile) = MODEL_VIEW.with(std::cell::Cell::get)?;
+    model_hit_in(window, tile, pos)
+}
+
+/// The one under a position of window `window`, painted as `tile` of it.
+fn model_hit_in(window: egui::ViewportId, tile: Option<u64>, pos: Pos2) -> Option<ModelDim> {
+    MODEL_IN.with(|m| {
+        let m = m.borrow();
+        let (_, _, dims) = m.iter().find(|(w, t, _)| *w == window && *t == tile)?;
+        dims.iter().rev().find(|d| d.text.expand(2.0).contains(pos)).cloned()
+    })
 }
 
 /// The annotation plane's dimension whose value text is under a screen position: (plane, id).
@@ -1413,12 +1444,7 @@ pub(crate) fn plane_dimension_at(pos: Pos2) -> Option<(u64, String)> {
 /// The annotation plane's dimension whose value text is under a position of window `window`, painted
 /// as `tile` of it: (plane, id), and where the text was drawn.
 pub(crate) fn plane_dimension_in(window: egui::ViewportId, tile: Option<u64>, pos: Pos2) -> Option<(u64, String, Rect)> {
-    MODEL_IN.with(|m| {
-        let m = m.borrow();
-        let (_, _, dims) = m.iter().find(|(w, t, _)| *w == window && *t == tile)?;
-        let d = dims.iter().rev().find(|d| d.text.expand(2.0).contains(pos)).filter(|d| d.on_plane.is_some())?;
-        Some((d.sketch, d.id.clone(), d.text))
-    })
+    model_hit_in(window, tile, pos).filter(|d| d.on_plane.is_some()).map(|d| (d.sketch, d.id, d.text))
 }
 
 /// Where each Model tile shown drew the value of dimension `id` of finished sketch or annotation
@@ -2028,6 +2054,36 @@ pub(crate) fn set_auto_place(on: bool) {
     if !on {
         AUTO_SPOT.with(|s| *s.borrow_mut() = None);
     }
+}
+
+/// Whether the Dimension tool chooses where the value being placed goes, rather than the pointer
+/// alone: Automatic placement (#29994), or the option that keeps new values in the middle (#26661).
+fn places_value(app: &SolveApp) -> bool {
+    (auto_place() || app.preferences.dimension_values_centred) && app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension)
+}
+
+/// Moves the spot kept for `key` to where a click at `at` puts it when only the middle is chosen
+/// for the dimension (#26661): at the click's distance, which the preview may not have caught up
+/// with. The middle is that of the dimension as `draft`'s preview draws it: an ellipse's radius
+/// has none with Draw ellipses with their axes off. One between midpoints, which the design does
+/// not hold yet, is read from the preview.
+fn middle_spot_follows_click(app: &SolveApp, key: &str, draft: &DimensionDraft, kind: &ConstraintKind, at: Vec2) {
+    if auto_place() || !app.preferences.dimension_values_centred {
+        return;
+    }
+    let previewed = || solidcraft_engine::sketch::dim_frame(&draft.preview.sketch(draft.sketch)?.sketch, kind);
+    let Some(frame) = unsolved_frame(app, kind).or_else(previewed) else { return };
+    let frame = frame_as_drawn(draft.half_axes, frame);
+    let clicked = solidcraft_engine::sketch::encode_text(&frame, at);
+    let frame = unsolved_sector(app, kind, clicked).unwrap_or(frame);
+    let spot = auto_place::in_the_middle(&frame, clicked);
+    AUTO_SPOT.with(|s| {
+        if let Some(kept) = s.borrow_mut().as_mut().filter(|(k, _, shown, ..)| k == key && shown == kind) {
+            kept.1 = spot;
+            kept.4 = solidcraft_engine::sketch::decode_text(&frame, spot);
+            kept.5 = clicked;
+        }
+    });
 }
 
 /// The sector an angle between two lines measures for the pointer's text spot `pointer`
@@ -2926,7 +2982,8 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
         // on the pointer's side, against everything drawn before it (it is drawn last), and
         // that spot is what Enter or the check adds.
         // Only the Dimension tool's draft: a quick-size tap's draft keeps its usual spot.
-        if is_draft && pointer_here && auto_place() && app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension) {
+        if is_draft && pointer_here && places_value(app) {
+            let centred = app.preferences.dimension_values_centred;
             let others: Vec<([Pos2; 2], bool)> = drawn
                 .iter()
                 .flat_map(|d: &Drawn| d.segs.iter().enumerate().map(|(i, s)| (*s, i < d.extension_segs)).chain(d.marks.iter().map(|s| (*s, false))))
@@ -2948,7 +3005,14 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
                     && keeps_half_axis_end(sk, &c.kind, solidcraft_engine::sketch::decode_text(&frame, s))
                     && keeps_sector(&c.kind, sector, s)
             };
-            let spot = auto_place::choose(&frame, pointer, px, half, reach, size, &to, &same, &scene);
+            let automatic = if auto_place() {
+                let same = |s: Vec2| (!centred || auto_place::is_in_the_middle(&frame, s)) && same(s);
+                auto_place::choose(&frame, pointer, px, half, reach, size, &to, &same, &scene)
+            } else {
+                None
+            };
+            // The middle at the pointer's distance (#26661), also when no automatic spot is clear.
+            let spot = automatic.or_else(|| centred.then(|| auto_place::in_the_middle(&frame, pointer)).filter(|s| same(*s)));
             if let Some(spot) = spot {
                 text = Some(spot);
             }
@@ -2962,7 +3026,7 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
                 *s.borrow_mut() =
                     key.zip(spot).map(|(k, spot)| (k, spot, c.kind.clone(), measured, solidcraft_engine::sketch::decode_text(&frame, spot), pointer))
             });
-        } else if is_draft && auto_place() && app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension) {
+        } else if is_draft && places_value(app) {
             // The pointer is over a panel or in another view: the spot chosen in the view the
             // pointer left is still what Enter adds, so it is what this draft shows (#29997
             // review).
@@ -3842,10 +3906,7 @@ fn settle(app: &mut SolveApp, mut e: Edit, done: Option<bool>, escaped: bool) {
                     // panel) changes it, and the preview then shows the manual spot (#29997 review).
                     // Only while Automatic placement is on for the Dimension tool, as when it
                     // was drawn: a preference turned off since shows the manual spot.
-                    if auto_place()
-                        && app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension)
-                        && draft.kind(&e.param).is_some_and(|kind| auto_spot_is_for(&e.param, &kind, |_, _| true))
-                    {
+                    if places_value(app) && draft.kind(&e.param).is_some_and(|kind| auto_spot_is_for(&e.param, &kind, |_, _| true)) {
                         apply_auto_spot(&e.param, &mut params, |k| unsolved_frame(app, k));
                     }
                     draft
