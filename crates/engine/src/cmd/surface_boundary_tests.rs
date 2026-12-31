@@ -1402,6 +1402,29 @@ fn a_loft_straight_on_below_a_round_wall_is_its_cylinder_wherever_it_is_picked()
     }
 }
 
+/// #41939: a shallow loft held at G1 below a quarter cylinder of radius 12, to an arc of radius 15.6
+/// only 0.6 lower. The middle of a quarter arc's length lies 0.9 of its radius out, so the way between
+/// the two sections goes 3.24 out and 0.6 down: only 0.18 of it runs along the wall. That is enough to
+/// leave it smoothly: the seam's normals agree along the whole edge.
+#[test]
+fn a_shallow_loft_to_a_wider_arc_leaves_the_wall_smoothly() {
+    let mut s = Session::default();
+    for (name, z, r) in [("Top", 0.0, 12.0), ("Below", -0.6, 15.6)] {
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": name}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [r, 0.0], "end": [0.0, r]}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "surface.extrude", json!({"sketch": "Top", "curves": ["a1"], "distance": 20, "body_name": "Wall"}));
+    let middle = 12.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let sections = json!([{"body": "Wall", "edges": [[middle, middle, 0.0]]}, {"sketch": "Below", "curves": ["a1"]}]);
+    run(&mut s, "surface.loft", json!({"sections": sections, "continuity": ["g1", "g0"], "body_name": "Loft"}));
+    run(&mut s, "surface.stitch", json!({"bodies": ["Wall", "Loft"], "allow_open": true}));
+    let seams = run(&mut s, "inspect.continuity", json!({"edges": [[middle, middle, 0.0]], "angle_tolerance_deg": 0.01}));
+    let edges = seams["bodies"][0]["edges"].as_array().unwrap();
+    assert_eq!(edges.len(), 1, "{seams}");
+    assert!(edges[0]["normal_angle_deg"]["value"].as_f64().unwrap() < 0.01, "{seams}");
+}
+
 /// #41717: a wall of two flat faces that meet at a right angle, and the same chain 30 below it. The
 /// loft goes on in both planes and has the wall's corner: 2 faces of 30 x 30, which stitch to the
 /// wall as 4 faces of 4 edges with 4 seams, 12 edges. Moved out by 5 the two faces would leave the

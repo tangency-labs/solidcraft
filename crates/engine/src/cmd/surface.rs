@@ -22029,6 +22029,7 @@ mod tests {
         assert!((area(&s, "Through") - 20.0).abs() < 1e-6, "{}", area(&s, "Through"));
         let e = s.execute("surface.loft", &json!({"sections": [edge("A", 0.0), edge("B", 1.0)], "continuity": ["g1", "g0"]})).unwrap_err();
         assert!(e.to_string().contains("lies in no face at the picked edges"), "{e}");
+        assert!(e.to_string().contains("set that end to G0, or move the next section"), "{e}");
     }
 
     /// An end held at G1 leaves through its sheet, here down the wall of the first sheet, while the

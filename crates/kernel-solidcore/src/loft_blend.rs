@@ -63,8 +63,10 @@ pub const MIN_BLEND_STATIONS: usize = 2;
 pub const MAX_BLEND_STATIONS: usize = 257;
 
 /// The least share of the leave direction the support face's tangent plane must keep for
-/// [`section_frames`]: a direction nearer the face's normal has no tangent plane to leave in.
-const MIN_IN_PLANE: f64 = 0.2;
+/// [`section_frames`]: a direction nearer the face's normal has no tangent plane to leave in. A
+/// shallow loft whose next section lies well to the side keeps a small share (0.18 for one 3.6 out
+/// and 0.6 down) and still builds smooth; one across the wall, at a right angle to it, keeps none.
+const MIN_IN_PLANE: f64 = 0.05;
 
 /// A blend surface through `sections`, in order, that leaves the first and the last of them with
 /// the continuity their frames ask for.
@@ -277,9 +279,9 @@ pub fn section_frames_in_parts(body: &Body, edges: &[Vec3], leave: Vec3, station
         |e| match e {
             // solidcore names its own routine; the caller's refusal says what to change: the run
             // lies across the face's normal, so an end held past G0 cannot leave through it.
-            solidcore_ops::Error::Refused { reason, .. } if reason.contains("lies in no face at the chain") => {
-                KernelError::Invalid("the direction towards the next section lies in no face at the picked edges".into())
-            }
+            solidcore_ops::Error::Refused { reason, .. } if reason.contains("lies in no face at the chain") => KernelError::Invalid(
+                "the direction towards the next section lies in no face at the picked edges: set that end to G0, or move the next section".into(),
+            ),
             solidcore_ops::Error::Refused { reason, .. }
                 if reason.contains("direction that is not finite") || reason.contains("direction of no length") =>
             {
