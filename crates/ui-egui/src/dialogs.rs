@@ -16037,7 +16037,7 @@ fn stored_frames(s: &Session) -> Option<Vec<(String, solidcraft_engine::doc::Mat
         return None;
     }
     let st = s.model.state();
-    Some(s.doc.body_frames(&st).into_iter().map(|(w, _, _, m)| (w, m)).collect())
+    Some(s.placed_document().body_frames(&st).into_iter().map(|(w, _, _, m)| (w, m)).collect())
 }
 
 /// The edge of a visible body through (or nearest) a point.
@@ -16180,7 +16180,7 @@ pub(crate) fn moved_face_refill(s: &Session, body: &str, name: &str, shown: Vec3
     }
     let st = s.model.state();
     let source = st.body(body)?;
-    let placed = s.doc.body_frames_with_source(&st).into_iter().find(|(_, definition, ..)| definition == source.definition_name());
+    let placed = s.placed_document().body_frames_with_source(&st).into_iter().find(|(_, definition, ..)| definition == source.definition_name());
     let (own, frame) = match &placed {
         Some((.., frame)) => (apply_point(&mat_inverse(frame)?, shown), Some(*frame)),
         None => (shown, None),
@@ -16276,7 +16276,7 @@ fn world_sel(
     edge: bool,
 ) -> Option<Sel> {
     let (body, point) = s
-        .doc
+        .placed_document()
         .body_frames_with_source(st)
         .into_iter()
         .find(|(_, definition, _, _, _)| definition == source.definition_name())
