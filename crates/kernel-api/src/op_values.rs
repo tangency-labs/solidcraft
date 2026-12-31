@@ -315,6 +315,32 @@ pub enum ExtendNote {
         /// Why the end could not be measured, in the kernel's words.
         why: String,
     },
+    /// A face of a sheet of several went back to its surface's bounds but was not sewn back to
+    /// the faces it shared edges with, so it is left apart from them, its edges there open
+    /// (#34039).
+    BoundsLeftApart {
+        /// Why it was not sewn back.
+        why: BoundsApart,
+    },
+}
+
+/// Why faces of a sheet back on their surfaces' bounds are not sewn as they were
+/// ([`ExtendNote::BoundsLeftApart`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundsApart {
+    /// Their bounds no longer meet the faces beside them along the edges they shared.
+    Parted,
+    /// A face would lie along an edge of another face that is not where the two were sewn, nor
+    /// runs on from there.
+    LiesAlong,
+    /// A face of the sheet is held to the others by a corner alone, and sewing the faces back
+    /// along their edges would let it go.
+    HeldByACorner,
+    /// The kernel failed sewing them.
+    NotSewn {
+        /// Why, in the kernel's words.
+        why: String,
+    },
 }
 
 /// What a caller may want to say about a ruled surface that built (`ruled_surface_noted`): a strip
