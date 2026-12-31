@@ -704,6 +704,8 @@ fn stays_surface(p: &Value, cmd: &str) -> Result<bool> {
 
 fn surface_sweep(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.sweep";
+    let given = super::edge_rail::included(s, p, cmd)?;
+    let p = &*given;
     // A body's edges picked as the profile come in as linked curves of a sketch on their face (#14313).
     let (sketch, profiles, curves) = match super::edge_profile::picked(p, cmd)? {
         Some((edges, body)) => {
@@ -778,6 +780,8 @@ fn surface_loft(s: &mut Session, p: &Value) -> Result<Value> {
 /// The Surface Loft feature `surface.loft` makes with `p`.
 pub(super) fn surface_loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKind> {
     let cmd = "surface.loft";
+    let with_edges = super::edge_rail::included(s, p, cmd)?;
+    let p = &*with_edges;
     let given = p.get("sections").and_then(Value::as_array).ok_or_else(|| bad(cmd, "`sections` must list the sections in order"))?;
     if !(2..=50).contains(&given.len()) {
         return Err(bad(cmd, "a loft needs 2…50 sections"));
@@ -7544,6 +7548,156 @@ mod tests {
         let bb = bbox(&s, "S");
         assert!((got - (100. + 60.) * 30.).abs() < 1e-6, "{got}");
         assert!(bb.min.y.abs() < 1e-6 && (bb.max.x - 100.).abs() < 1e-6, "{bb:?}");
+    }
+
+    /// A sheet `S` of `W` by `H` mm with a corner at the origin: a wall over a line, z up, or, `flat`,
+    /// a patch of a rectangle, y up.
+    fn sheet_to_extend(flat: bool, w: f64, h: f64) -> Session {
+        let mut s = Session::default();
+        for (name, mm) in [("W", w), ("H", h)] {
+            run(&mut s, "parameters.add", json!({"name": name, "expression": format!("{mm} mm")}));
+        }
+        run(&mut s, "sketch.create", json!({"name": "Base", "plane": "XY"}));
+        if flat {
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": ["W", "H"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.patch", json!({"sketch": "Base", "body_name": "S"}));
+        } else {
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], ["W", 0]], "closed": false}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "Base", "distance": "H", "curves": ["l1"], "body_name": "S"}));
+        }
+        s
+    }
+
+    /// Extends the `sides` (0 left, 1 bottom, 2 right, 3 top) of that sheet, picked at their middles,
+    /// by `mm`. `limits` are the sheet's left, bottom, right and top, and are moved along.
+    fn extend_sides(s: &mut Session, flat: bool, limits: &mut [f64; 4], sides: &[usize], mm: f64, mode: &str) {
+        let [left, bottom, right, top] = *limits;
+        let middles = [(left, (bottom + top) / 2.), ((left + right) / 2., bottom), (right, (bottom + top) / 2.), ((left + right) / 2., top)];
+        let edges: Vec<[f64; 3]> = sides.iter().map(|&k| middles[k]).map(|(x, up)| if flat { [x, up, 0.] } else { [x, 0., up] }).collect();
+        run(s, "surface.extend", json!({"body": "S", "edges": edges, "distance": mm, "mode": mode}));
+        for &k in sides {
+            limits[k] += if k < 2 { -mm } else { mm };
+        }
+    }
+
+    /// The sheet reaches from `limits`' left and bottom to its right and top, and no feature warns.
+    fn check_extended(s: &Session, flat: bool, limits: [f64; 4], what: &str) {
+        let [left, bottom, right, top] = limits;
+        let bb = bbox(s, "S");
+        let got = if flat { [bb.min.x, bb.min.y, bb.max.x, bb.max.y] } else { [bb.min.x, bb.min.z, bb.max.x, bb.max.z] };
+        assert!(got.iter().zip(limits).all(|(g, w)| (g - w).abs() < 1e-6), "{what}: {got:?}, not {limits:?}");
+        let (area, want) = (area(s, "S"), (right - left) * (top - bottom));
+        assert!((area - want).abs() < 1e-6, "{what}: {area} mm², not {want}");
+        let said: Vec<_> = s.model.results.iter().filter_map(|r| r.warning.clone()).collect();
+        assert!(said.is_empty(), "{what}: {said:?}");
+    }
+
+    /// The steps of #40636. The second extension was on the left side after the resize: 6,966.30 mm².
+    /// 88.07 x 79.76 is 7,024.46.
+    #[test]
+    fn a_second_extension_keeps_its_side_when_the_sheet_is_resized() {
+        let mut s = sheet_to_extend(false, 52.37, 75.23);
+        run(&mut s, "surface.extend", json!({"body": "S", "edges": [[52.37, 0, 37.615]], "distance": 3.31}));
+        run(&mut s, "surface.extend", json!({"body": "S", "edges": [[27, 0, 0]], "distance": 4.53}));
+        check_extended(&s, false, [0., -4.53, 55.68, 75.23], "as made");
+        resize_sheet(&mut s, "W", 84.76);
+        check_extended(&s, false, [0., -4.53, 88.07, 75.23], "resized");
+        assert!((area(&s, "S") - 7024.4632).abs() < 1e-6);
+    }
+
+    /// Every pair of sides in both orders, and one side twice, on walls and patches of sizes that a
+    /// small generator gives, each resized once to a size of its own; then a third extension, saved,
+    /// opened and resized the other way. 22 of 60 such walls went wrong (#40636).
+    #[test]
+    fn two_and_three_extensions_keep_their_sides_through_any_resize() {
+        let mut seed = 40636_u64;
+        // 20 to 120 mm, in hundredths.
+        let mut size = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            20. + f64::from(u32::try_from((seed >> 33) % 10_001).unwrap()) / 100.
+        };
+        for case in 0..64 {
+            let (flat, a, b) = (case % 2 == 1, case / 2 % 4, case / 8 % 4);
+            let (mut w, mut h) = (size(), size());
+            let mut s = sheet_to_extend(flat, w, h);
+            let mut limits = [0., 0., w, h];
+            let mut resize = |s: &mut Session, limits: &mut [f64; 4], width: bool| {
+                let (name, was, end) = if width { ("W", &mut w, 2) } else { ("H", &mut h, 3) };
+                let now = size();
+                limits[end] += now - *was;
+                *was = now;
+                resize_sheet(s, name, now);
+            };
+            let what = format!("case {case}: sides {a} and {b}, flat {flat}");
+            extend_sides(&mut s, flat, &mut limits, &[a], 3.31, "natural");
+            extend_sides(&mut s, flat, &mut limits, &[b], 4.53, "natural");
+            check_extended(&s, flat, limits, &what);
+            resize(&mut s, &mut limits, case < 32);
+            check_extended(&s, flat, limits, &format!("{what}, resized"));
+            extend_sides(&mut s, flat, &mut limits, &[(a + b + 1) % 4], 2.7, "natural");
+            let mut s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            resize(&mut s, &mut limits, case >= 32);
+            check_extended(&s, flat, limits, &format!("{what}, a third, opened and resized"));
+        }
+    }
+
+    /// Two sides opposite each other, or three, pushed out by one extension leave two or one to tell
+    /// where the sides are. The same for the two modes that continue the surface another way.
+    #[test]
+    fn an_extension_after_one_of_several_sides_or_another_mode_keeps_its_side() {
+        for flat in [false, true] {
+            for (first, mode) in
+                [(&[0, 2][..], "natural"), (&[1, 3][..], "natural"), (&[0, 1, 2][..], "natural"), (&[2][..], "tangent"), (&[1][..], "curvature")]
+            {
+                for second in 0..4 {
+                    let mut s = sheet_to_extend(flat, 52., 75.);
+                    let mut limits = [0., 0., 52., 75.];
+                    extend_sides(&mut s, flat, &mut limits, first, 3., mode);
+                    extend_sides(&mut s, flat, &mut limits, &[second], 4., "natural");
+                    resize_sheet(&mut s, "W", 90);
+                    limits[2] += 38.;
+                    check_extended(&s, flat, limits, &format!("{first:?} {mode}, then {second}, flat {flat}"));
+                }
+            }
+        }
+    }
+
+    /// A sheet whose normal is reversed keeps its sides too, though its loop runs the other way.
+    #[test]
+    fn an_extension_of_a_reversed_sheet_keeps_its_side() {
+        for flat in [false, true] {
+            for side in 0..4 {
+                let mut s = sheet_to_extend(flat, 52., 75.);
+                let mut limits = [0., 0., 52., 75.];
+                run(&mut s, "surface.reverse_normal", json!({"body": "S"}));
+                extend_sides(&mut s, flat, &mut limits, &[side], 4., "natural");
+                run(&mut s, "surface.reverse_normal", json!({"body": "S"}));
+                extend_sides(&mut s, flat, &mut limits, &[(side + 1) % 4], 3., "natural");
+                resize_sheet(&mut s, "W", 90);
+                limits[2] += 38.;
+                check_extended(&s, flat, limits, &format!("side {side}, flat {flat}"));
+            }
+        }
+    }
+
+    /// Six sides: the step of an L pushed out by 5, then its left side by 4. With the step moved from
+    /// 40 to 55 the front strip is 104 x 30 and the back one 64 x 30.
+    #[test]
+    fn a_second_extension_of_a_stepped_patch_keeps_its_side() {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "Step", "expression": "40 mm"}));
+        run(&mut s, "sketch.create", json!({"name": "L", "plane": "XY"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [100, 0], [100, 30], ["Step", 30], ["Step", 60], [0, 60]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": "L", "body_name": "S"}));
+        run(&mut s, "surface.extend", json!({"body": "S", "edges": [[40, 45, 0]], "distance": 5}));
+        run(&mut s, "surface.extend", json!({"body": "S", "edges": [[0, 30, 0]], "distance": 4}));
+        resize_sheet(&mut s, "Step", 55);
+        let (got, bb) = (area(&s, "S"), bbox(&s, "S"));
+        assert!((got - (104. + 64.) * 30.).abs() < 1e-6, "{got}");
+        assert!((bb.min.x + 4.).abs() < 1e-6 && (bb.max.x - 100.).abs() < 1e-6 && (bb.max.y - 60.).abs() < 1e-6, "{bb:?}");
     }
 
     /// Walls extruded to a parameter's height and their top rim patched (#33103). The patch kept
@@ -15167,6 +15321,240 @@ mod tests {
         assert!((area(&cold, "S") - want).abs() < 1e-6);
     }
 
+    /// A sheet 12 wide from x = 0, its end an arc from (10, -6) through (`middle`, 0) to (10, 6), or
+    /// straight where `middle` is 10, and 2 `start` wide at x = 0; and the body `B`: the `ribs`, each
+    /// a box from x to `to` and y0 to y1, joined with a wall at x = 40.
+    #[cfg(feature = "solidcore")]
+    fn sheet_before_a_ribbed_wall(start: f64, middle: f64, ribs: &[[f64; 4]]) -> Session {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"name": "SP", "plane": "XY"}));
+        run(&mut s, "sketch.line", json!({"points": [[10, 6], [0, start], [0, -start], [10, -6]]}));
+        if middle == 10.0 {
+            run(&mut s, "sketch.line", json!({"points": [[10, -6], [10, 6]]}));
+        } else {
+            run(&mut s, "sketch.arc.three_point", json!({"start": [10, -6], "through": [middle, 0], "end": [10, 6]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": "SP", "body_name": "P"}));
+        ribbed_wall(&mut s, ribs, [-5.0, 10.0]);
+        s
+    }
+
+    /// The body `B` of [`sheet_before_a_ribbed_wall`], from `level` on, `height` high.
+    #[cfg(feature = "solidcore")]
+    fn ribbed_wall(s: &mut Session, ribs: &[[f64; 4]], [level, height]: [f64; 2]) {
+        run(s, "solid.box", json!({"corner": [40, -90, level], "length": 5, "width": 180, "height": height, "operation": "new", "body_name": "B"}));
+        for [x, to, y0, y1] in ribs {
+            run(
+                s,
+                "solid.box",
+                json!({"corner": [x, y0, level], "length": to - x, "width": y1 - y0, "height": height, "operation": "join", "targets": ["B"]}),
+            );
+        }
+    }
+
+    /// The table and the script of #44888: a flat sheet 12 wide and 10 long is extended up to a wall
+    /// at x = 40 with a rib in front of it. It runs on beside the rib to the wall whatever the shape
+    /// of its end: 12 * 40 less the rib's width times its length to the wall. With its end a little
+    /// round it was cut off at the rib's front, 216 or 360, and nothing was said. So also for a rib
+    /// narrower than the end is round, a half circle for the end, a sheet that widens or narrows, and
+    /// a law extension, whose sides fan out square to the arc.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_sheet_with_a_rounded_end_runs_beside_a_rib_to_the_wall() {
+        let natural = |middle: f64| json!({"body": "P", "edges": [[middle, 0, 0]], "mode": "natural", "up_to": {"body": "B"}});
+        for (start, middle, rib, want) in [
+            // The table, row by row, and the script.
+            (6.0, 10.0, Some([18.0, 42.0, -1.25, 1.25]), 425.0),
+            (6.0, 10.3, Some([18.0, 42.0, -1.25, 1.25]), 425.0),
+            (6.0, 10.3, Some([30.0, 42.0, -1.25, 1.25]), 455.0),
+            (6.0, 11.0, Some([18.0, 42.0, -1.25, 1.25]), 425.0),
+            (6.0, 9.95, Some([18.0, 42.0, -1.25, 1.25]), 425.0),
+            (6.0, 9.95, Some([18.0, 42.0, 3.0, 5.5]), 425.0),
+            (6.0, 10.3, Some([18.0, 42.0, 3.0, 5.5]), 425.0),
+            (6.0, 10.3, None, 480.0),
+            (6.0, 10.3, Some([18.0, 42.0, -1.0, 1.0]), 436.0),
+            // A rib 0.1 wide, and a half circle for the end.
+            (6.0, 10.3, Some([18.0, 42.0, -0.05, 0.05]), 477.8),
+            (6.0, 16.0, Some([18.0, 42.0, -1.0, 1.0]), 436.0),
+            // 10 wide at x = 0, so 18 at the wall; 13 wide, so 9 there.
+            (5.0, 10.3, Some([18.0, 42.0, -1.0, 1.0]), 28.0 / 2.0 * 40.0 - 44.0),
+            (6.5, 10.3, Some([18.0, 42.0, -1.0, 1.0]), 22.0 / 2.0 * 40.0 - 44.0),
+        ] {
+            let mut s = sheet_before_a_ribbed_wall(start, middle, rib.as_slice());
+            run(&mut s, "surface.extend", natural(middle));
+            let got = area(&s, "P");
+            assert!((got - want).abs() < 1e-3, "from {start}, end through {middle}, rib {rib:?}: {got} vs {want}");
+            assert!((bbox(&s, "P").max.x - 40.0).abs() < 1e-5, "{:?}", bbox(&s, "P"));
+            let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            assert!((area(&cold, "P") - want).abs() < 1e-3, "reopened: {}", area(&cold, "P"));
+        }
+        // By law at 0 degrees each line of the strip runs square to the arc, from its centre: with
+        // d from there to the wall and to x = 10, the fan is (d^2 - e^2) * 6 / e, and the sheet
+        // before it 120.
+        let mut s = sheet_before_a_ribbed_wall(6.0, 10.3, &[[18.0, 42.0, -1.0, 1.0]]);
+        run(&mut s, "surface.extend", json!({"body": "P", "edges": [[10.3, 0, 0]], "mode": "law", "angle": "0 deg", "up_to": {"body": "B"}}));
+        let e = (36.0 + 0.09) / 0.6 - 0.3;
+        let d = e + 30.0;
+        let want = 120.0 + (d * d - e * e) * 6.0 / e - 44.0;
+        assert!((area(&s, "P") - want).abs() < 1e-3, "law: {} vs {want}", area(&s, "P"));
+    }
+
+    /// A sheet with a straight end that widens by 10 or 30 degrees to each side has the fault of
+    /// #44888 too: beyond the end of the start edge the direction from it leans outward. A rib along
+    /// y = 5 to 7 cut the 10 degree sheet off at x = 18, 209.652, where one along 3 to 5 let it on to
+    /// the wall, and a rib at the flank of the 30 degree sheet had it refused. The sheet is a trapezoid
+    /// up to the wall, less the rib; where the rib runs out over the flank, 8 to 10 at 10 degrees, the
+    /// corner beyond it is cut off too. A post or a wider head at the flank is refused as before.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_sheet_that_widens_from_a_straight_end_runs_beside_a_rib_at_its_flank() {
+        let extend = json!({"body": "P", "edges": [[10, 0, 0]], "mode": "natural", "up_to": {"body": "B"}});
+        for (degrees, slope) in [(10, 0.176_326_980_708_465), (30, 1.0 / 3f64.sqrt())] {
+            let start = 6.0 - 10.0 * slope;
+            let at_wall = 6.0 + 30.0 * slope;
+            let bare = 40.0 * (start + at_wall);
+            // What lies past y = 8 of the sheet that reaches y = 8 only beyond the rib's front.
+            let corner = (at_wall - 8.0) * (at_wall - 8.0) / (2.0 * slope);
+            let flank = if degrees == 10 { corner } else { 44.0 };
+            for (y0, y1, less) in
+                [(-1.0, 1.0, 44.0), (3.0, 5.0, 44.0), (5.0, 7.0, 44.0), (-7.0, -5.0, 44.0), (8.0, 10.0, flank), (-10.0, -8.0, flank)]
+            {
+                let mut s = sheet_before_a_ribbed_wall(start, 10.0, &[[18.0, 42.0, y0, y1]]);
+                run(&mut s, "surface.extend", extend.clone());
+                let (got, want) = (area(&s, "P"), bare - less);
+                assert!((got - want).abs() < 1e-3, "{degrees} degrees, rib {y0}..{y1}: {got} vs {want}");
+                assert!((bbox(&s, "P").max.x - 40.0).abs() < 1e-5, "{degrees} degrees, rib {y0}..{y1}: {:?}", bbox(&s, "P"));
+            }
+            let post = [[18.0, 25.0, 6.5, 7.0]];
+            let head = [[20.0, 42.0, 6.5, 7.0], [18.0, 21.0, 6.0, 7.2]];
+            for (what, ribs) in [("post", &post[..]), ("head", &head[..])] {
+                let mut s = sheet_before_a_ribbed_wall(start, 10.0, ribs);
+                let before = area(&s, "P");
+                let e = s.execute("surface.extend", &extend).unwrap_err().to_string();
+                assert!(e.contains("runs on past the side"), "{degrees} degrees, {what}: {e}");
+                assert!((area(&s, "P") - before).abs() < 1e-9, "{degrees} degrees, {what}");
+            }
+        }
+    }
+
+    /// What a rounded end (#44888) leaves as it was: where the sheet would go on behind part of the
+    /// body it stops at the front, x = 18, as one with a straight end does. A post with sheet behind
+    /// it, a rib with a wider head, and a rib that slants 4 in 24.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_sheet_with_a_rounded_end_still_stops_before_what_it_would_go_behind() {
+        let extend = |s: &mut Session, middle: f64, what: &str| {
+            run(s, "surface.extend", json!({"body": "P", "edges": [[middle, 0, 0]], "mode": "natural", "up_to": {"body": "B"}}));
+            assert!((area(s, "P") - 216.0).abs() < 1e-3, "end through {middle}, {what}: {}", area(s, "P"));
+        };
+        for middle in [10.0, 10.3, 11.0, 9.95] {
+            let mut s = sheet_before_a_ribbed_wall(6.0, middle, &[[18.0, 25.0, -1.0, 1.0]]);
+            extend(&mut s, middle, "post");
+            let mut s = sheet_before_a_ribbed_wall(6.0, middle, &[[20.0, 42.0, -1.0, 1.0], [18.0, 21.0, -3.0, 3.0]]);
+            extend(&mut s, middle, "head");
+            let mut s = sheet_before_a_ribbed_wall(6.0, middle, &[]);
+            run(&mut s, "sketch.create", json!({"name": "SR", "plane": {"origin": [0, 0, -5], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+            run(&mut s, "sketch.line", json!({"points": [[18, -1], [42, 3], [42, 5], [18, 1]], "closed": true}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "SR", "distance": 10, "operation": "join", "targets": ["B"]}));
+            extend(&mut s, middle, "slant");
+        }
+    }
+
+    /// #44888 on a sheet that is bent: round an axis along the way it is extended (radius 20), round
+    /// one across it (radius 60), and both ways (a sphere of radius 100), its end cut by an arc seen
+    /// from above that is straight, bulges out or curves in. The rib is y = -1 to 1 or 3 to 5, from
+    /// x = 18. The bent sheets' areas to the wall are 40 * 40 asin 0.3 and 12 * 60 asin(2/3), and the
+    /// rib's part 22 * 20 (asin(y1/20) - asin(y0/20)) and 2 * 60 (asin(2/3) - asin 0.3). On the sphere
+    /// the rib takes its part of the surface, the integral of 100 / sqrt(100^2 - x^2 - y^2) over
+    /// x = 18 to 40 and its width, from what the same sheet has with the wall alone.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_bent_sheet_with_a_rounded_end_runs_beside_a_rib_to_the_wall() {
+        #[derive(Clone, Copy, Debug)]
+        enum Bent {
+            Along,
+            Across,
+            Both,
+        }
+        let extended = |bent: Bent, middle: f64, ribs: &[[f64; 4]]| -> f64 {
+            let mut s = Session::default();
+            // The arc of the section: its plane, start, middle and end.
+            let (plane, start, through, end) = match bent {
+                Bent::Along => {
+                    let z = 364f64.sqrt() - 20.0;
+                    (json!({"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}), [-6.0, z], [0.0, 0.0], [6.0, z])
+                }
+                Bent::Across => {
+                    let at = |x: f64| [x, 60.0 - (3600.0 - x * x).sqrt()];
+                    (json!({"origin": [0, 6, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}), at(0.0), at(9.0), at(17.0))
+                }
+                Bent::Both => (json!({"origin": [0, 0, -100], "x_dir": [0, 0, 1], "y_dir": [0, 1, 0]}), [80.0, -60.0], [100.0, 0.0], [80.0, 60.0]),
+            };
+            run(&mut s, "sketch.create", json!({"name": "C", "plane": plane}));
+            run(&mut s, "sketch.arc.three_point", json!({"id": "a", "start": start, "through": through, "end": end}));
+            run(&mut s, "sketch.finish", json!({}));
+            match bent {
+                Bent::Along => run(&mut s, "surface.extrude", json!({"sketch": "C", "curves": ["a"], "distance": 14, "body_name": "P"})),
+                Bent::Across => run(&mut s, "surface.extrude", json!({"sketch": "C", "curves": ["a"], "distance": 12, "body_name": "P"})),
+                Bent::Both => run(
+                    &mut s,
+                    "surface.revolve",
+                    json!({"sketch": "C", "curves": ["a"], "axis": {"origin": [0, 0, -100], "dir": [0, 1, 0]}, "angle": "360 deg", "body_name": "P"}),
+                ),
+            };
+            // The end: on the bent sheets a cut across, on the sphere the whole outline.
+            let (from, to, keep) = match bent {
+                Bent::Both => ([10.0, -6.0], [10.0, 6.0], json!([0, 0, 0])),
+                _ => {
+                    let x = 10.0 - (middle - 10.0) * 3.0;
+                    ([x, -12.0], [x, 12.0], json!([1, 0, 0]))
+                }
+            };
+            run(&mut s, "sketch.create", json!({"name": "T", "plane": {"origin": [0, 0, -30], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+            if middle == 10.0 {
+                run(&mut s, "sketch.line", json!({"points": [from, to], "ids": ["t"]}));
+            } else {
+                run(&mut s, "sketch.arc.three_point", json!({"id": "t", "start": from, "through": [middle, 0], "end": to}));
+            }
+            if matches!(bent, Bent::Both) {
+                run(&mut s, "sketch.line", json!({"points": [[10, 6], [-5, 6], [-5, -6], [10, -6]]}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "surface.trim", json!({"body": "P", "curves": {"sketch": "T"}, "keep": keep}));
+            } else {
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "surface.extrude", json!({"sketch": "T", "curves": ["t"], "distance": 60, "body_name": "T"}));
+                run(&mut s, "surface.trim", json!({"body": "P", "tool": {"body": "T"}, "keep": keep}));
+            }
+            ribbed_wall(&mut s, ribs, [-60.0, 120.0]);
+            let z = match bent {
+                Bent::Along => 0.0,
+                Bent::Across => 60.0 - (3600.0 - middle * middle).sqrt(),
+                Bent::Both => (10_000.0 - middle * middle).sqrt() - 100.0,
+            };
+            run(&mut s, "surface.extend", json!({"body": "P", "edges": [[middle, 0, z]], "mode": "natural", "up_to": {"body": "B"}}));
+            area(&s, "P")
+        };
+        let ribs = [[18.0, 42.0, -1.0, 1.0], [18.0, 42.0, 3.0, 5.0]];
+        for (bent, bare, parts) in [
+            (Bent::Along, Some(487.508246), [44.018354, 44.929272]),
+            (Bent::Across, Some(525.403912), [51.004200, 51.004200]),
+            (Bent::Both, None, [46.106924, 46.147536]),
+        ] {
+            for middle in [10.0, 10.3, 9.7] {
+                let alone = extended(bent, middle, &[]);
+                if let Some(bare) = bare {
+                    assert!((alone - bare).abs() < 1e-3, "{bent:?}, end through {middle}, no rib: {alone} vs {bare}");
+                }
+                for (rib, part) in ribs.iter().zip(parts) {
+                    let got = extended(bent, middle, std::slice::from_ref(rib));
+                    assert!((got - (alone - part)).abs() < 1e-3, "{bent:?}, end through {middle}, rib {rib:?}: {got} vs {}", alone - part);
+                }
+            }
+        }
+    }
+
     /// Law extension of the quarter cylinder's top arc (radius 10, heights 0…20, 100π), 5 long:
     /// at 0° the cylinder continued, 125π = 392.699; at 30° a quarter of the cone frustum from
     /// radius 10 to 12.5 with slant 5, 100π + π/4 · 22.5 · 5 = 402.517, up to z = 20 + 5 cos 30°.
@@ -20241,6 +20629,137 @@ mod tests {
         assert!((both - twice).abs() < 2.0 / 3.0 * std::f64::consts::PI * t * t * t + 5e-4 * twice, "{both} vs {twice}");
     }
 
+    fn ring_sector_sheet([inner, outer, height]: [f64; 3], degrees: f64, turn: f64, center: [f64; 2], free_start: bool) -> Session {
+        let mut s = Session::default();
+        // Keep the six decimal places of the sketch that gave a closed, multi-turn wall.
+        let at = |radius: f64, angle: f64| {
+            let a = (turn + angle).to_radians();
+            let [x, y] = center;
+            [x + radius * a.det_cos(), y + radius * a.det_sin()].map(|v| (v * 1e6).round() / 1e6)
+        };
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        for r in [outer, inner] {
+            run(&mut s, "sketch.arc.center_point", json!({"center": center, "start": at(r, 0.0), "end": at(r, degrees), "clockwise": false}));
+        }
+        run(&mut s, "sketch.line", json!({"points": [at(outer, degrees), at(inner, degrees)]}));
+        run(&mut s, "sketch.line", json!({"points": [at(inner, 0.0), at(outer, 0.0)]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": height, "operation": "new", "body_name": "A"}));
+        let pick = |radius, z| {
+            let [x, y] = at(radius, degrees / 2.0);
+            [x, y, z]
+        };
+        let mut faces = vec![pick((inner + outer) / 2.0, 0.0), pick(inner, height / 2.0), pick(outer, height / 2.0)];
+        if free_start {
+            let [x, y] = at((inner + outer) / 2.0, 0.0);
+            faces.push([x, y, height / 2.0]);
+        }
+        run(&mut s, "face.delete", json!({"body": "A", "faces": faces, "heal": false}));
+        s
+    }
+
+    /// A top sector with its two radial ends. At offset d each end has area (R-r)(h+d).
+    /// The top gains two strips of width sqrt(R²-u²) - sqrt(r²-u²), integrated from u=0
+    /// to d. The volumes below integrate those three areas from zero to the signed thickness.
+    #[test]
+    fn thicken_ring_sector_with_both_ends() {
+        for (inner, outer, height, degrees, thickness, turn, center, want) in [
+            (25.0, 80.0, 25.0, 120.0, 1.0, 0.0, [0.0; 2], 8907.568150),
+            (25.0, 80.0, 25.0, 120.0, 0.8, 0.0, [0.0; 2], 7108.453625),
+            (25.0, 80.0, 25.0, 180.0, 2.0, 0.0, [0.0; 2], 24082.734274),
+            (30.0, 50.0, 20.0, 160.0, 2.0, 0.0, [0.0; 2], 6228.060678),
+            (30.0, 50.0, 20.0, 180.0, 2.0, 0.0, [0.0; 2], 6786.566039),
+            (13.0, 21.0, 6.0, 295.0, 0.8, 0.0, [0.0; 2], 647.221878),
+            (150.0, 280.0, 50.0, 240.0, -2.0, 0.0, [0.0; 2], 259113.368320),
+            (150.0, 280.0, 50.0, 240.0, -2.0, 37.0, [0.0; 2], 259113.368320),
+            (150.0, 280.0, 50.0, 240.0, -0.8, 0.0, [0.0; 2], 103894.948873),
+            (150.0, 280.0, 50.0, 240.0, -0.8, 37.0, [0.0; 2], 103894.948873),
+            (150.0, 280.0, 50.0, 240.0, 0.8, 0.0, [0.0; 2], 104227.749085),
+            (150.0, 280.0, 50.0, 240.0, 0.8, 37.0, [0.0; 2], 104227.749085),
+            (150.0, 280.0, 50.0, 240.0, 2.0, 0.0, [0.0; 2], 261193.376575),
+            (150.0, 280.0, 50.0, 240.0, 2.0, 37.0, [0.0; 2], 261193.376575),
+            (25.0, 80.0, 25.0, 120.0, -1.0, 37.0, [100.0, -60.0], 8687.563566),
+        ] {
+            let mut s = ring_sector_sheet([inner, outer, height], degrees, turn, center, false);
+            assert_eq!(s.world_state().unwrap().body("A").unwrap().body.face_count(), 3);
+            run(&mut s, "surface.thicken", json!({"bodies": ["A"], "thickness": thickness, "body_name": "T"}));
+            let got = volume(&s, "T");
+            assert!((got - want).abs() < want * 1e-5, "{inner}/{outer}, {degrees}°, {thickness} mm: {got} vs {want}");
+        }
+    }
+
+    /// Only the far end has a wall. Its inner cut advances asin(t/r), more than half
+    /// the gap in both cases. The volume has just one end and one strip at each radius.
+    #[test]
+    fn thicken_ring_sector_past_half_the_gap() {
+        for (size, degrees, thickness, want) in [([10.0, 30.0, 20.0], 315.0, 4.0, 10717.187753), ([5.0, 15.0, 10.0], 345.0, 0.98, 697.704973)] {
+            let mut s = ring_sector_sheet(size, degrees, 0.0, [0.0; 2], true);
+            assert_eq!(s.world_state().unwrap().body("A").unwrap().body.face_count(), 2);
+            run(&mut s, "surface.thicken", json!({"bodies": ["A"], "thickness": thickness, "body_name": "T"}));
+            let got = volume(&s, "T");
+            assert!((got - want).abs() < want * 1e-5, "{degrees}°: {got} vs {want}");
+        }
+    }
+
+    /// The two inner cuts nearly meet. A fraction of the NURBS parameter span
+    /// does not give that fraction of the angle. Check both ends on each radius
+    /// against the intersection of the circle and the translated radial line.
+    #[test]
+    fn thicken_ring_sector_just_before_the_inner_ends_meet() {
+        let mut s = ring_sector_sheet([40.0, 60.0, 20.0], 315.0, 0.0, [0.0; 2], false);
+        let t = 15.017;
+        run(&mut s, "surface.thicken", json!({"bodies": ["A"], "thickness": t, "body_name": "T"}));
+        let state = s.world_state().unwrap();
+        let body = &state.body("T").unwrap().body;
+        for r in [40.0_f64, 60.0] {
+            let q = (r * r - t * t).sqrt();
+            let c = std::f64::consts::FRAC_1_SQRT_2;
+            for [x, y] in [[q, -t], [(q + t) * c, (t - q) * c]] {
+                assert!(
+                    (0..body.vertex_count())
+                        .filter_map(|i| body.vertex_point(i))
+                        .any(|v| { (v.x - x).abs() < 1e-5 && (v.y - y).abs() < 1e-5 && (v.z - (20.0 + t)).abs() < 1e-5 }),
+                    "missing cut at ({x}, {y})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn thicken_ring_sector_symmetrically_after_turning() {
+        let mut s = ring_sector_sheet([6.8, 9.0, 9.63], 218.48, 67.0, [0.0; 2], false);
+        run(&mut s, "surface.thicken", json!({"bodies": ["A"], "thickness": 2.04, "symmetric": true, "body_name": "T"}));
+        // Symmetric Thicken offsets by -1.02 first, then builds a wall of 2.04
+        // on that sheet. Preserve the volume of the original successful build.
+        let got = volume(&s, "T");
+        assert!((got - 220.36).abs() < 0.005, "{got}");
+    }
+
+    #[test]
+    fn thicken_half_an_elliptical_ring_with_both_ends() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        for (a, b) in [(60, 40), (30, 20)] {
+            run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [a, 0], "minor_radius": b, "axes": false}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "profiles": [{"point": [0, 30]}], "distance": 20, "operation": "new", "body_name": "A"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "W"}));
+        for pair in [[-80, 0], [-80, -60], [80, -60], [80, 0], [-80, 0]].windows(2) {
+            run(&mut s, "sketch.line", json!({"points": pair}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "W", "distance": 20, "operation": "cut", "targets": ["A"]}));
+        let faces = [[0, 20, 10], [0, 40, 10], [0, 30, 0]];
+        run(&mut s, "face.delete", json!({"body": "A", "faces": faces, "heal": false}));
+        assert_eq!(s.world_state().unwrap().body("A").unwrap().body.face_count(), 3);
+        run(&mut s, "surface.thicken", json!({"bodies": ["A"], "thickness": 2, "body_name": "T"}));
+        // The same two strips as for the circle, with width a sqrt(1 - u²/b²)
+        // for each ellipse. The half-annulus alone contributes 1800π.
+        let got = volume(&s, "T");
+        assert!((got - 8294.916864).abs() < 0.1, "{got}");
+    }
+
     /// A Thicken that cuts or joins a solid in another component meets it where it is shown, as
     /// an extrude's tool does. The block is modelled at x -7…3 (10 × 10 × 5, z -5…0) in a part
     /// moved 7 mm along x, so it is shown under the root's 10 × 10 sheet. Thickened 2 mm down
@@ -23642,6 +24161,45 @@ mod tests {
         let want = 3116.0 + 21.0 * std::f64::consts::PI;
         let got = area(&s, "A");
         assert!((got - want).abs() < 1e-2, "got={got}, want={want}");
+    }
+
+    /// #44302: a flat floor crossing a half-cylinder wall at its sides while stopping short in the
+    /// middle is extended across the gap by mutual Surface Trim with Extend and Stitch on, leaving
+    /// no open slot along the floor-to-wall seam in either pick order.
+    #[test]
+    fn mutual_trim_with_extend_and_stitch_closes_slot_on_curved_wall() {
+        let want_area = 0.5 * std::f64::consts::PI * 20.0 * 20.0 + 20.0 * std::f64::consts::PI * 20.0;
+        for (body, with, keep, keep_with) in [("Floor", "Wall", [0, 5, 0], [0, 20, 10]), ("Wall", "Floor", [0, 20, 10], [0, 5, 0])] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"name": "F", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-20, 0], "p1": [20, 10]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.patch", json!({"sketch": "F", "body_name": "Floor"}));
+            run(&mut s, "sketch.create", json!({"name": "W", "plane": {"origin": [0, 0, -10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+            run(&mut s, "sketch.arc.three_point", json!({"start": [-20, 0], "through": [0, 20], "end": [20, 0]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "W", "curves": ["a1"], "distance": 30, "body_name": "Wall"}));
+
+            let reply = run(
+                &mut s,
+                "surface.trim",
+                json!({"body": body, "with": with, "keep": keep, "keep_with": keep_with, "extend": true, "stitch": true}),
+            );
+            assert!(reply["warning"].is_null(), "{body}/{with}: unexpected warning {reply}");
+            let got = area(&s, body);
+            assert!((got - want_area).abs() < 1e-2, "{body}/{with}: got {got}, want {want_area}");
+            let check = run(&mut s, "inspect.check_body", json!({"body": body}));
+            let findings = check["bodies"][0]["findings"].as_array().unwrap();
+            assert_eq!(check["bodies"][0]["errors"].as_u64(), Some(0), "{body}/{with}: {check}");
+            assert_eq!(findings.len(), 4, "{body}/{with}: expected only 4 outer perimeter open edges: {check}");
+            assert!(
+                findings.iter().all(|f| {
+                    let at = f["at"].as_array().unwrap();
+                    !(at[1].as_f64().unwrap() > 1.0 && at[2].as_f64().unwrap().abs() < 1e-3)
+                }),
+                "{body}/{with}: no open edge should remain along the floor-wall seam: {check}"
+            );
+        }
     }
 }
 

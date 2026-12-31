@@ -16,6 +16,7 @@ pub mod inset;
 pub mod interpolate;
 pub mod make_symmetric;
 pub mod matching;
+pub mod merge_edge;
 pub mod pipe_network;
 pub mod primitives;
 pub mod profile_cage;

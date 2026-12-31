@@ -1196,6 +1196,8 @@ pub struct SolveApp {
     pub dialog: Option<dialogs::Dialog>,
     /// The joint dialogs' picked and hovered snaps ([`dialogs_assembly::picked_snap`]).
     pub(crate) snaps: dialogs_assembly::SnapMemo,
+    /// Face matching in Joint, remembered only while this app instance is running.
+    pub(crate) joint_match_faces: bool,
     /// Each command dialog's options and values as last applied (this session only).
     pub(crate) remembered_commands: Vec<dialogs::RememberedCommand>,
     /// Radius of the last new Fillet applied this session, for the next new Fillet dialog.
@@ -1840,6 +1842,7 @@ impl SolveApp {
             ink_sketches: Default::default(),
             dialog: None,
             snaps: Default::default(),
+            joint_match_faces: false,
             remembered_commands: Vec::new(),
             last_fillet_radius: String::new(),
             last_text: None,
@@ -2876,11 +2879,20 @@ impl SolveApp {
             timeline::stop_playback(self);
         }
         let selection_changed = self.session.selection != selected_before
-            || matches!(id, "select.set" | "select.clear" | "select.same_look" | "select.same_surface" | "select.invert" | "select.all");
+            || matches!(
+                id,
+                "select.set" | "select.clear" | "select.same_look" | "select.same_surface" | "select.components" | "select.invert" | "select.all"
+            );
         if done.is_ok() && selection_changed {
             self.tree.clear_folder_pick();
             if id == "select.set" {
                 sketch_attachment_ui::selection_picked(self);
+            }
+            // It replaces the selection: what was picked in the Browser before is not part of it,
+            // and Delete would take that too.
+            if id == "select.components" {
+                browser::let_go_of_picks(self);
+                self.tree.picked_components.clear();
             }
         }
         // Render focus already applies its semantic selection after clearing object picks.
@@ -3165,6 +3177,13 @@ impl SolveApp {
                             reason = &language.diagnostic(first)
                         );
                         self.set_localized_status(status, false);
+                    }
+                }
+                // Some of them may be in folded rows or hidden: say how many there are.
+                "select.components" => {
+                    if let Some(count) = v.get("selected").and_then(Value::as_u64) {
+                        let language = solidcraft_ui_text::Locale::for_language(&self.preferences.language);
+                        self.set_localized_status(tr!(language, "ui.instances_selected", count = &count.to_string()), false);
                     }
                 }
                 "view.fit" | "view.home" => self.frame_view(id == "view.home"),
