@@ -281,14 +281,15 @@ fn network_schema(generator: &mut SchemaGenerator) -> Schema {
     // The handler takes a strength only with g1 or g2 on a body's edges, or mirror (`network`):
     // null or absent elsewhere.
     let no_strength = json!({"description": "A point has no `strength`.", "type": "null"});
-    let with_strength = |words: &str| {
+    // `continuity` above holds the words there are, so naming those without a strength is enough.
+    let with_strength = |without: &[&str]| {
         json!([
             {"properties": {"strength": {"type": "null"}}},
-            {"properties": {"continuity": {"type": "string", "pattern": words}}, "required": ["continuity"]}
+            {"properties": {"continuity": {"type": "string", "not": {"enum": without}}}, "required": ["continuity"]}
         ])
     };
-    let on_edges = with_strength("^([gG][12]|[mM][iI][rR][rR][oO][rR])$");
-    let on_sketch = with_strength("^[mM][iI][rR][rR][oO][rR]$");
+    let on_edges = with_strength(&["g0", "G0"]);
+    let on_sketch = with_strength(&["g0", "G0", "g1", "G1", "g2", "G2"]);
     json_schema!({
         "type": "array",
         "maxItems": MAX_NETWORK_CURVES,
