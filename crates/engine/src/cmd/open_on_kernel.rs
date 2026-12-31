@@ -110,6 +110,33 @@ impl Trial {
     }
 }
 
+/// [`on_its_kernel`] for a window, which shows the design as soon as it can: on solidcore, as it was
+/// saved, with the designs' kernel to build it on beside the window ([`super::kernel_trial`]). A design
+/// saved on that kernel, or said not to build there, opens where it belongs, with nothing left to build.
+///
+/// # Errors
+/// What `open` says.
+pub(super) fn shown_first<T: Built, E>(path: &str, mut open: impl FnMut(RunsOn) -> Result<T, E>) -> Result<(T, Option<WorkKernel>), E> {
+    let known = || solidcraft_io::read_kept_on_solidcore(path);
+    // The page has one thread: no build runs beside it.
+    let beside = for_designs().filter(|kernel| {
+        !cfg!(target_arch = "wasm32")
+            && known().and_then(|known| known.of_kernel(kernel)).is_none()
+            && !solidcraft_io::read_design_kernel(path).is_some_and(|saved| saved.is_first(kernel.name()))
+    });
+    let Some(kernel) = beside else { return Ok((on_its_kernel(known, || kept_in(path), open)?, None)) };
+    let on = RunsOn::only(WorkKernel::solidcore());
+    Ok((on.clone().run(|| open(on))?, Some(kernel)))
+}
+
+/// What a design solidcore built as `here` runs on, where it can't move to `kernel`, on which it is
+/// `there`; `None` where it can.
+pub(super) fn instead_of_moving(kernel: &WorkKernel, there: &Session, here: &Model) -> Option<RunsOn> {
+    let steps = failing(&there.model);
+    let trial = Trial(InsteadOf { kernel: kernel.name(), version: kernel.version(), known: false, steps, bodies: Vec::new() });
+    trial.settle(here, &there.doc, &there.model, || None::<SavedModel>)
+}
+
 /// The steps that failed in `model`, on the kernel it was built on.
 fn failing(model: &Model) -> Vec<Finding> {
     let failed = model.results.iter().filter(|r| !r.skipped);

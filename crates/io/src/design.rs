@@ -1763,6 +1763,18 @@ pub fn read_kept_on_solidcore(path: &str) -> Option<solidcraft_doc::kernel_stamp
     read_document_part_file::<KernelKept>(path, None, |_| true).ok()??.kept_on_solidcore
 }
 
+#[derive(serde::Deserialize)]
+struct KernelSavedOn {
+    #[serde(default)]
+    kernel: Option<solidcraft_doc::kernel_stamp::DesignKernel>,
+}
+
+/// The kernels the design file at `path` was saved on, where that was not solidcore alone, read as
+/// [`read_kept_on_solidcore`] reads.
+pub fn read_design_kernel(path: &str) -> Option<solidcraft_doc::kernel_stamp::DesignKernel> {
+    read_document_part_file::<KernelSavedOn>(path, None, |_| true).ok()??.kernel
+}
+
 /// [`read_kept_on_solidcore`] for the bytes of a design file.
 pub fn read_kept_on_solidcore_bytes(bytes: &[u8]) -> Option<solidcraft_doc::kernel_stamp::KeptOnSolidcore> {
     crate::limits::check(crate::limits::Kind::Design, bytes.len() as u64).ok()?;

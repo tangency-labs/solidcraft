@@ -2998,15 +2998,18 @@ fn open_on_the_programs(s: &mut Session, p: &Value) -> Result<Value> {
         }));
     }
     let read_only = bool_(p, "read_only").unwrap_or(false);
-    let read = super::open_on_kernel::on_its_kernel(
-        || solidcraft_io::read_kept_on_solidcore(path),
-        || super::open_on_kernel::kept_in(path),
-        |on| ReadDesign::read(s, p, path, on),
-    )?;
-    let (opened, file) = read;
+    let ((opened, file), beside) = if s.open_stale.is_some() {
+        super::open_on_kernel::shown_first(path, |on| ReadDesign::read(s, p, path, on))?
+    } else {
+        let known = || solidcraft_io::read_kept_on_solidcore(path);
+        let read = super::open_on_kernel::on_its_kernel(known, || super::open_on_kernel::kept_in(path), |on| ReadDesign::read(s, p, path, on))?;
+        (read, None)
+    };
     // What the open keeps and compares is of the design's own kernel too.
     let runs_on = opened.doc.runs_on.clone();
-    runs_on.run(|| place_design(s, opened, file, path, read_only))
+    let reply = runs_on.run(|| place_design(s, opened, file, path, read_only))?;
+    s.kernel_trial = beside.map(super::kernel_trial::KernelTrial::on);
+    Ok(reply)
 }
 
 /// What an open read beside the design it built ([`ReadDesign::read`]).

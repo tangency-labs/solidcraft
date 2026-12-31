@@ -498,6 +498,75 @@ fn a_design_with_a_link_solidcore_saved_opens_on_solidcore() {
     assert_eq!(not_the_probes(&s).len(), 1, "{}", said(&s));
 }
 
+/// `path` opened as a window opens it, where designs are to run on the probe.
+fn opened_in_a_window(path: &str) -> Session {
+    let mut s = Session { open_stale: Some(Box::new(|_| {})), ..Session::default() };
+    let probe = std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel);
+    solidcraft_kernel::held_kernel::with_for_designs(probe, || run(&mut s, "doc.open", json!({"path": path})));
+    s
+}
+
+/// The idle window's frames until the build on the designs' kernel is taken up.
+fn idle(s: &mut Session) {
+    s.tick_kernel_trial(Default::default(), std::sync::Arc::new(|| {}));
+    s.settle_kernel_trial(true);
+}
+
+/// A window shows a saved design at once, from the model in its file; the build on the designs' kernel
+/// follows, and no save waits for it. The design moves there unless it was edited, cancelled or can't.
+#[test]
+fn a_window_shows_a_design_before_it_is_built_on_the_designs_kernel() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+    let mut from = Session::default();
+    run(&mut from, "solid.box", a_block());
+    run(&mut from, "file.save", json!({"path": path("block.sc")}));
+    let open = || opened_in_a_window(&path("block.sc"));
+    let on = |s: &Session| (s.doc.runs_on.name(), s.kernel_trial_pending(), s.is_dirty());
+    let stamp = |name: &str| solidcraft_io::read_design_kernel(&path(name)).is_some_and(|kernel| kernel.is_first("probe"));
+
+    let mut s = open();
+    assert_eq!((on(&s), s.model.recomputed), ((Some("solidcore"), true, false), 0), "shown as saved, nothing built");
+    run(&mut s, "file.save_as", json!({"path": path("early.sc")}));
+    assert_eq!((on(&s), stamp("early.sc")), ((Some("solidcore"), true, false), false), "a save waits for nothing");
+    idle(&mut s);
+    assert_eq!((on(&s), not_the_probes(&s), s.doc.runs_on.instead_of()), ((Some("probe"), false, false), vec![], None), "{}", said(&s));
+    run(&mut s, "file.save_as", json!({"path": path("moved.sc")}));
+    assert!(stamp("moved.sc"));
+    let again = opened_in_a_window(&path("moved.sc"));
+    assert_eq!((on(&again), not_the_probes(&again)), ((Some("probe"), false, false), vec![]), "saved there, it opens there");
+
+    // Edited while it is built: it is built again as it is now, and Undo stays on that kernel.
+    let mut s = open();
+    s.tick_kernel_trial(Default::default(), std::sync::Arc::new(|| {}));
+    run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 5, "width": 5, "height": 5}));
+    s.settle_kernel_trial(true);
+    assert_eq!((on(&s), lengths(&s)), ((Some("solidcore"), true, true), vec![10.0, 5.0]));
+    idle(&mut s);
+    assert_eq!((on(&s), not_the_probes(&s), lengths(&s)), ((Some("probe"), false, true), vec![], vec![10.0, 5.0]));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!((on(&s), not_the_probes(&s), lengths(&s)), ((Some("probe"), false, false), vec![], vec![10.0]));
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!((on(&s).0, not_the_probes(&s), lengths(&s)), (Some("probe"), vec![], vec![10.0, 5.0]));
+
+    let mut s = open();
+    s.tick_kernel_trial(Default::default(), std::sync::Arc::new(|| {}));
+    s.cancel_kernel_trial();
+    idle(&mut s);
+    assert_eq!((on(&s), s.doc.runs_on.instead_of()), ((Some("solidcore"), false, false), None));
+
+    run(&mut from, "solid.cylinder", json!({"base": [50, 0, 0], "radius": 5, "height": 10}));
+    run(&mut from, "file.save_as", json!({"path": path("post.sc")}));
+    let mut s = opened_in_a_window(&path("post.sc"));
+    assert_eq!((on(&s), s.model.recomputed), ((Some("solidcore"), true, false), 0));
+    idle(&mut s);
+    let steps = s.doc.runs_on.instead_of().map(|of| (of.known, of.steps.len(), of.bodies.len()));
+    assert_eq!((on(&s), steps, s.model.recomputed), ((Some("solidcore"), false, false), Some((false, 1, 0)), 0), "the probe makes no cylinder");
+    run(&mut s, "file.save", json!({}));
+    let known = opened_in_a_window(&path("post.sc"));
+    assert_eq!((on(&known), known.doc.runs_on.instead_of().map(|of| of.known)), ((Some("solidcore"), false, false), Some(true)));
+}
+
 /// The recovery copy of a new design opens on the kernel the design ran on, also with a step that
 /// fails there; the copy of one kept on solidcore says so again.
 #[test]

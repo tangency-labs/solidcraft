@@ -1,0 +1,239 @@
+//! The second build of a design a window opens, where a build names a kernel for designs: the window
+//! shows the design at once on solidcore, as it was saved, and the designs' kernel builds it beside the
+//! window. Comes it out there as it is, the design moves to that kernel; else it stays on solidcore and
+//! says why ([`solidcraft_doc::kernel_stamp::RunsOn::instead_of`]). Nothing waits for it: not the window,
+//! not an edit, and not a save, which saves the design as it runs then.
+
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
+
+use solidcraft_doc::display_quality::DisplayQuality;
+use solidcraft_doc::kernel_stamp::RunsOn;
+use solidcraft_doc::progress::{Progress, watch};
+use solidcraft_doc::{Document, Model};
+use solidcraft_kernel::held_kernel::WorkKernel;
+
+use super::open_on_kernel::instead_of_moving;
+use super::open_saved_model::{edited, taken_ahead};
+use crate::Session;
+
+/// Asks the window for a frame.
+type Wake = Arc<dyn Fn() + Send + Sync>;
+
+/// A design on solidcore that is still to be built on `kernel`, the designs' own.
+pub(crate) struct KernelTrial {
+    kernel: WorkKernel,
+    /// The build under way; `None` until the window is idle.
+    build: Option<Build>,
+}
+
+struct Build {
+    /// The design being built, as the window showed it.
+    of: Arc<Document>,
+    progress: Arc<Progress>,
+    /// Closed without an outcome where the build was stopped or fell over.
+    outcome: Mutex<Receiver<Outcome>>,
+}
+
+enum Outcome {
+    /// The kernel can't build the design as it is.
+    Stays(RunsOn),
+    Moves(Box<Moved>),
+}
+
+/// The design on its kernel.
+struct Moved {
+    /// The design, where building it there changed what it stores (the names of an import's bodies).
+    doc: Option<Document>,
+    model: Model,
+    /// What the refresh that takes it evaluates again ([`taken_ahead`]).
+    ahead: Option<Model>,
+}
+
+impl Drop for Build {
+    /// A build nobody takes any more stops at its next feature.
+    fn drop(&mut self) {
+        self.progress.cancel();
+    }
+}
+
+impl KernelTrial {
+    pub(super) fn on(kernel: WorkKernel) -> KernelTrial {
+        KernelTrial { kernel, build: None }
+    }
+}
+
+impl Build {
+    fn start(kernel: &WorkKernel, s: &Session, quality: DisplayQuality, wake: Wake) -> Option<Build> {
+        /// Wakes the window once the outcome is there, or the build fell over.
+        struct AtEnd(Wake);
+        impl Drop for AtEnd {
+            fn drop(&mut self) {
+                (self.0)();
+            }
+        }
+        let progress = Arc::new(Progress::default());
+        let (send, outcome) = std::sync::mpsc::channel();
+        let (watched, kernel, of, here, validation) = (progress.clone(), kernel.clone(), s.doc.clone(), s.model.clone(), s.validation());
+        let build = move || {
+            let _wake = AtEnd(wake);
+            let end = watch(watched.clone(), || outcome_of(&kernel, &of, &here, validation, quality, &watched));
+            if let Some(end) = end.filter(|_| !watched.is_cancelled()) {
+                // The window let the build go: nobody asks.
+                let _ = send.send(end);
+            }
+        };
+        match std::thread::Builder::new().name("kernel-trial".into()).spawn(build) {
+            Ok(_) => Some(Build { of: s.doc.clone(), progress, outcome: Mutex::new(outcome) }),
+            Err(e) => {
+                log::info!("the design is not built on its kernel beside the window: {e}");
+                None
+            }
+        }
+    }
+
+    /// `Err` while it runs; `Ok(None)` where it ended without an outcome.
+    fn ended(&self, wait: bool) -> Result<Option<Outcome>, ()> {
+        let Ok(outcome) = self.outcome.lock() else { return Ok(None) };
+        if wait {
+            return Ok(outcome.recv().ok());
+        }
+        match outcome.try_recv() {
+            Ok(end) => Ok(Some(end)),
+            Err(TryRecvError::Empty) => Err(()),
+            Err(TryRecvError::Disconnected) => Ok(None),
+        }
+    }
+}
+
+/// What becomes of `of`, which the window shows on solidcore as `here`, built on `kernel`; `None` where
+/// it was stopped.
+fn outcome_of(
+    kernel: &WorkKernel,
+    of: &Document,
+    here: &Model,
+    validation: solidcraft_kernel::Validation,
+    quality: DisplayQuality,
+    watched: &Progress,
+) -> Option<Outcome> {
+    let on = RunsOn::only(kernel.clone());
+    on.clone().run(|| {
+        let design = Document { runs_on: on, ..of.clone() };
+        let there = Session::opened_validating(design.clone(), None, validation);
+        if watched.is_cancelled() {
+            return None;
+        }
+        if let Some(stays) = instead_of_moving(kernel, &there, here) {
+            return Some(Outcome::Stays(stays));
+        }
+        let ahead = taken_ahead(there.doc.clone(), &there.model);
+        ahead.as_ref().unwrap_or(&there.model).state().warm_display_at(quality, || !watched.is_cancelled());
+        let doc = (*there.doc != design).then(|| (*there.doc).clone());
+        Some(Outcome::Moves(Box::new(Moved { doc, model: there.model.clone(), ahead })))
+    })
+}
+
+impl Session {
+    /// Whether the design is still to be built on the designs' own kernel beside the window.
+    pub fn kernel_trial_pending(&self) -> bool {
+        self.kernel_trial.is_some()
+    }
+
+    /// Lets that build go, whether it runs or not: the design stays on solidcore until it is opened
+    /// again, which tries again.
+    pub fn cancel_kernel_trial(&mut self) {
+        self.kernel_trial = None;
+    }
+
+    /// For the window once it is idle, with nothing selected and no tool open: starts the build on the
+    /// designs' own kernel, for drawing at `quality`, and takes it up once it has ended. `wake` is called
+    /// then. A design edited since the build began is built again as it is now. Returns whether the
+    /// window is to call again without being woken.
+    ///
+    /// It waits for the rebuild of another version's saved model ([`Session::settle_recheck`]), and does
+    /// nothing during a live edit or an open sketch.
+    pub fn tick_kernel_trial(&mut self, quality: DisplayQuality, wake: Arc<dyn Fn() + Send + Sync>) -> bool {
+        self.settle_kernel_trial(false);
+        if self.kernel_trial_held() {
+            return self.kernel_trial.is_some();
+        }
+        let Some(mut trial) = self.kernel_trial.take() else { return false };
+        if trial.build.is_none() {
+            trial.build = Build::start(&trial.kernel, self, quality, wake);
+            if trial.build.is_none() {
+                return false;
+            }
+        }
+        self.kernel_trial = Some(trial);
+        false
+    }
+
+    fn kernel_trial_held(&self) -> bool {
+        self.live_links.is_some() || self.active_sketch.is_some() || self.provisional || self.recheck.is_some()
+    }
+
+    /// Takes up a build that has ended (with `wait`, once it has).
+    pub(crate) fn settle_kernel_trial(&mut self, wait: bool) {
+        if self.kernel_trial_held() {
+            return;
+        }
+        let Some(trial) = self.kernel_trial.as_mut() else { return };
+        let Some(build) = trial.build.as_ref() else { return };
+        if !Arc::ptr_eq(&build.of, &self.doc) && edited(&build.of, &self.doc) {
+            trial.build = None;
+            return;
+        }
+        let Ok(end) = build.ended(wait) else { return };
+        let on = RunsOn::only(trial.kernel.clone());
+        self.kernel_trial = None;
+        match end {
+            None => log::info!("the design stays on solidcore: its build on {} did not end", on.name().unwrap_or_default()),
+            Some(Outcome::Stays(runs_on)) => self.runs_from_now_on(&runs_on),
+            Some(Outcome::Moves(moved)) => {
+                // It is no change of the user's: rows checked before stay checked.
+                let _ = self.keeping_row_checks(false, |s| {
+                    s.move_to_its_kernel(&on, *moved);
+                    Ok(())
+                });
+            }
+        }
+    }
+
+    fn move_to_its_kernel(&mut self, on: &RunsOn, moved: Moved) {
+        let clean = !self.document_differs();
+        self.runs_from_now_on(on);
+        // The steps' results are solidcore's bodies: taking a step evaluates it.
+        self.forget_step_evaluations();
+        if let Some(mut doc) = moved.doc {
+            // Named after the file a save gave it meanwhile, as the design is now.
+            doc.name.clone_from(&self.doc.name);
+            self.set_doc(doc);
+            self.commit_design_token();
+            if clean {
+                self.saved = self.doc.clone();
+            }
+        }
+        on.run(|| self.take_model(moved.model, moved.ahead.as_ref()));
+    }
+
+    /// The design runs on `on` from now on, and so do its undo and redo steps and what it is compared
+    /// with to tell whether it is saved: it is no change of the design.
+    fn runs_from_now_on(&mut self, on: &RunsOn) {
+        // Steps share a design they did not change, by its address: they still do after.
+        let mut now = std::collections::HashMap::from([(Arc::as_ptr(&self.doc) as usize, None)]);
+        self.opened_on(on.clone());
+        let design = self.doc.clone();
+        now.insert(Arc::as_ptr(&design) as usize, None);
+        let steps = self.undo.iter_mut().chain(&mut self.redo).map(|step| &mut step.doc);
+        for doc in steps.chain(std::iter::once(&mut self.saved)) {
+            match now.get(&(Arc::as_ptr(doc) as usize)) {
+                Some(shared) => *doc = shared.clone().unwrap_or_else(|| design.clone()),
+                None => {
+                    let was = Arc::as_ptr(doc) as usize;
+                    Arc::make_mut(doc).runs_on = on.clone();
+                    now.insert(was, Some(doc.clone()));
+                }
+            }
+        }
+    }
+}

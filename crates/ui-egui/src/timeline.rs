@@ -1351,6 +1351,10 @@ pub(crate) fn last_edited(app: &SolveApp, id: u64) -> bool {
 ///
 /// The running rebuild asks for no frames: it wakes the window once when it ends, and a body that
 /// came out differently is said on the status line with the feature that made it.
+///
+/// A design still to be built on the designs' own kernel ([`solidcraft_engine::Session::tick_kernel_trial`])
+/// is built the same way, after that rebuild. Its faces and edges may be numbered otherwise there, so it
+/// is taken only while nothing is selected and no tool or dialog holds a pick.
 pub(crate) fn tick_open_rebuild(app: &mut SolveApp, ctx: &egui::Context) {
     // Idle: no input of any kind (keys too, not only the pointer) and no file being read or
     // written, for OPEN_REBUILD_IDLE since the last of them.
@@ -1369,10 +1373,12 @@ pub(crate) fn tick_open_rebuild(app: &mut SolveApp, ctx: &egui::Context) {
         ctx.data_mut(|d| d.insert_temp(last, now));
     }
     // Stamped while nothing rebuilds too: the frame a file finished loading in is not idle.
-    if !app.session.rechecking() {
+    let rechecking = app.session.rechecking();
+    if !rechecking && !app.session.kernel_trial_pending() {
         return;
     }
-    if editing {
+    let picks = app.dialog.is_some() || app.tool.is_some() || !app.session.selection.is_empty();
+    if editing || (!rechecking && picks) {
         // Looked at again once the editor has closed, without asking for frames meanwhile: the
         // click or key that closes it asks for the next frame, which waits out the idle time.
         return;
@@ -1384,18 +1390,26 @@ pub(crate) fn tick_open_rebuild(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     // Its bodies are new ones: meshed on the rebuild's threads, not in the frame that takes them.
-    app.session.draw_recheck_at(crate::prefs::drawn_quality(app));
+    let quality = crate::prefs::drawn_quality(app);
+    let frame = ctx.clone();
+    let wake: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(move || frame.request_repaint());
+    if !rechecking {
+        if app.session.tick_kernel_trial(quality, wake) {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f32(OPEN_REBUILD_IDLE));
+        }
+        return;
+    }
+    app.session.draw_recheck_at(quality);
     app.session.begin_recheck();
-    let wake = ctx.clone();
-    app.session.on_recheck_end(std::sync::Arc::new(move || wake.request_repaint()));
+    app.session.on_recheck_end(wake);
     let said = app.session.settle_recheck(false);
     if !said.is_empty() {
         app.set_status(said.join(" "), false);
         app.status_use_rebuilt = rebuilt_to_use(app);
     }
-    if app.session.recheck_waiting() {
-        // A design edited while it rebuilt is rebuilt again from a later idle frame, which nothing
-        // else asks for.
+    if app.session.recheck_waiting() || (!app.session.rechecking() && app.session.kernel_trial_pending()) {
+        // A design edited while it rebuilt is rebuilt again from a later idle frame, and one that has
+        // is built on its own kernel from one. Nothing else asks for either.
         ctx.request_repaint_after(std::time::Duration::from_secs_f32(OPEN_REBUILD_IDLE));
     }
 }

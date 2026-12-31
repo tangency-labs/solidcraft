@@ -407,6 +407,7 @@ pub(crate) mod measurements;
 mod mesh;
 pub(crate) use mesh::nearest_facet;
 pub(crate) mod cap_names;
+pub(crate) mod kernel_trial;
 mod metadata;
 pub mod mode;
 mod model_select;

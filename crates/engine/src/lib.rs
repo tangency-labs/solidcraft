@@ -2061,6 +2061,9 @@ pub struct Session {
     /// window ([`Session::settle_recheck`]). Shared with its copies ([`Session::scratch`]), so a
     /// save on a copy waits for it.
     pub(crate) recheck: Option<Arc<cmd::open_saved_model::Recheck>>,
+    /// The design's build on the designs' own kernel beside the window ([`Session::tick_kernel_trial`]).
+    /// Its copies have none: what they give back runs on the kernel the design runs on.
+    kernel_trial: Option<cmd::kernel_trial::KernelTrial>,
     /// What the features before each body kept as saved build, to tell an edit it ignores.
     kept_watch: cmd::kept_body::Watch,
     saved: Arc<Document>,
@@ -3613,6 +3616,7 @@ impl Session {
             open_preview: None,
             open_stale: None,
             recheck: None,
+            kernel_trial: None,
             kept_watch: Default::default(),
             provisional: false,
             log: Vec::new(),
@@ -3892,6 +3896,7 @@ impl Session {
         self.stop_computing();
         drop(std::mem::take(&mut self.render_jobs));
         drop(self.recheck.take());
+        self.cancel_kernel_trial();
     }
 
     /// Install (or with `None` remove) the check [`Session::execute`] runs before every command,
@@ -8472,6 +8477,7 @@ impl Session {
             open_preview: None,
             open_stale: None,
             recheck: self.recheck.clone(),
+            kernel_trial: None,
             kept_watch: self.kept_watch.clone(),
             provisional: self.provisional,
             saved: self.saved.clone(),
@@ -8788,6 +8794,7 @@ impl Session {
             open_preview: None,
             open_stale: None,
             recheck: None,
+            kernel_trial: None,
             kept_watch: Default::default(),
             provisional: self.provisional,
             saved: Arc::clone(&self.doc),

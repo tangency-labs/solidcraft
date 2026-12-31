@@ -3228,7 +3228,7 @@ impl RebuiltDisplay {
 
 /// Whether the design `now` is another one than `rebuilt` for the rebuild: anything but its name
 /// (which a save gives it) differs.
-fn edited(rebuilt: &Document, now: &Document) -> bool {
+pub(super) fn edited(rebuilt: &Document, now: &Document) -> bool {
     if rebuilt.name == now.name {
         return rebuilt != now;
     }
@@ -3271,7 +3271,7 @@ struct Rebuilt {
 /// The rebuild only evaluates the design; the refresh also puts the parts where the rebuilt
 /// geometry has their joints, patterns and mirrors, and a feature that reads where a part is
 /// placed is built again there, with those after it (#37961). `None` where it keeps every result.
-fn taken_ahead(doc: Arc<Document>, model: &solidcraft_doc::Model) -> Option<solidcraft_doc::Model> {
+pub(super) fn taken_ahead(doc: Arc<Document>, model: &solidcraft_doc::Model) -> Option<solidcraft_doc::Model> {
     let mut on = Session::with_model(doc, solidcraft_doc::Visibility::default(), model.clone());
     on.refresh();
     let same =
@@ -4082,7 +4082,7 @@ impl Session {
     /// evaluation of its own before the refresh made two passes over the timeline on the
     /// window's thread when the rebuild kept no placement-only proof (a construction axis, say).
     /// What the refresh would evaluate, the rebuild's thread has (`ahead`, [`taken_ahead`]).
-    fn take_model(&mut self, mut model: solidcraft_doc::Model, ahead: Option<&solidcraft_doc::Model>) {
+    pub(super) fn take_model(&mut self, mut model: solidcraft_doc::Model, ahead: Option<&solidcraft_doc::Model>) {
         model.set_validation(self.validation());
         // A live preview that takes the rebuild (#33240) goes on as a preview.
         model.set_preview_as(&self.model);
