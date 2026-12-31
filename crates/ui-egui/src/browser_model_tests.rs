@@ -687,6 +687,48 @@ fn material_and_appearance_stay_closed_when_a_component_has_more_bodies_than_a_s
     }
 }
 
+/// #45672: while a save runs, or when the model can't be placed, a row's bodies can't be selected.
+/// Its windows stay closed then too, say why, and leave the selection as it was.
+#[test]
+fn a_rows_windows_say_why_they_stay_closed_during_a_save_and_when_nothing_can_be_placed() {
+    use crate::context_menu::{Target, entries, run_item};
+    let (mut h, component, occurrence) = fixture();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30, 0, 0], "body_name": "Pin"})).unwrap();
+    let pin = vec![Sel::Body { name: "Pin".into() }];
+    h.app.run("select.set", json!({"items": pin})).unwrap();
+    let entry = entries(&h.app, &Target::Component { id: component }).into_iter().find(|i| i.id == "ui.material").unwrap();
+    // Each window's entry carries the row's bodies in the same way.
+    let windows = ["ui.material", "ui.appearance", "ui.moveBodies"].map(|id| {
+        let mut entry = entry.clone();
+        entry.id = id.into();
+        entry
+    });
+    let refused = |h: &mut Harness, why: &str| {
+        for entry in &windows {
+            h.app.status = None;
+            run_item(&mut h.app, entry, egui::pos2(0.0, 0.0));
+            assert!(h.app.dialog.is_none(), "{} opened with {:?}", entry.id, body_names(&h.app));
+            let said = h.app.status.as_ref().map(|(text, _, error)| (text.contains(why), *error));
+            assert_eq!(said, Some((true, true)), "{}: {:?}", entry.id, h.app.status);
+            assert_eq!(h.app.session.selection, pin, "{} leaves the selection as it was", entry.id);
+        }
+    };
+
+    let (_save, done) = std::sync::mpsc::channel();
+    h.app.saving = Some(crate::save_job::Saving::single("file.save", done, Default::default()));
+    refused(&mut h, "file operation is in progress");
+    h.app.saving = None;
+
+    // An uncaptured move that is no rigid motion.
+    h.app.session.pending_moves.insert(occurrence, [[0.0; 4]; 4]);
+    let why = h.app.session.world_state().unwrap_err().to_string();
+    refused(&mut h, &why);
+    h.app.session.pending_moves.remove(&occurrence);
+
+    run_item(&mut h.app, &windows[0], egui::pos2(0.0, 0.0));
+    assert!(h.app.dialog.is_some(), "it opens again: {:?}", h.app.status);
+}
+
 /// #45672: a configuration can leave out a part's first placement, and then no body shown has the
 /// name the design's menu gives. Physical Material and Appearance take the next placement for it,
 /// and OK reaches the part's own body.

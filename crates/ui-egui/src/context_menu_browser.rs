@@ -490,11 +490,18 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
     true
 }
 
-/// Select a row's bodies for the window it opens. False when the list is refused (more bodies than
-/// a selection holds): the reason is shown, and the window must not open, since what was selected
-/// before stays selected and it would take that instead.
+/// Select a row's bodies for the window it opens. False when they can't be selected (more bodies
+/// than a selection holds, a save under way, a model that can't be placed): the reason is shown,
+/// and the window must not open, since what was selected before stays selected and it would take
+/// that instead.
 fn select_bodies(app: &mut SolveApp, bodies: &[String]) -> bool {
-    let world = crate::open_meshing::session_world(&app.session);
+    let world = match app.session.world_state() {
+        Ok(world) => world,
+        Err(error) => {
+            app.set_status(error.to_string(), true);
+            return false;
+        }
+    };
     // A component's menu names bodies as the part does. Where a configuration leaves out the part's
     // first placement no body shown has that name: the next placement stands for it, and a body
     // with no placement left has nothing to select.
@@ -503,8 +510,16 @@ fn select_bodies(app: &mut SolveApp, bodies: &[String]) -> bool {
         shown.entry(body.definition_name()).or_insert(body);
     }
     let items: Vec<Value> = bodies.iter().filter_map(|b| shown.get(b.as_str())).map(|b| json!({"type": "body", "name": b.name})).collect();
-    // `run` shows a refusal itself, in the app's own words.
-    app.run("select.set", json!({ "items": items })).is_ok()
+    let said = app.notice_frame.status_revision;
+    let result = app.run("select.set", json!({ "items": items }));
+    // `run` shows what the command refuses, in the app's own words, but not that a file operation
+    // is in progress, which it says before the command runs.
+    if let Err(error) = &result
+        && app.notice_frame.status_revision == said
+    {
+        app.set_status(error.as_str(), true);
+    }
+    result.is_ok()
 }
 
 /// Replace Sketch from a file: the design file's sketches to choose from, in a menu at `at`;
