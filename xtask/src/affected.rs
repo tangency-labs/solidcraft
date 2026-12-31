@@ -11,8 +11,9 @@
 //! `scripts/ci/affected.py` maps files to packages, as it does for CI. A test's time is the one it
 //! took in CI's last nightly run on main, which runs them all: the same for everyone, so the same
 //! change runs the same tests on a fast machine and on a slow one. `gh` downloads that run's report,
-//! and `target/ci-test-times/` keeps it until the next. A test that is not in the report runs. It is a
-//! guess, not a proof: the merge batch runs every dependent's tests.
+//! and `target/ci-test-times/` keeps it until the next. Without any report it stops and says how to get
+//! one; `--without-times` runs every test the change can reach. A test that is not in the report runs.
+//! It is a guess, not a proof: the merge batch runs every dependent's tests.
 //!
 //! Why these rules: on 341 pull requests whose own CI run failed between 19 November and 28 December
 //! 2026, they would have shown a failure in 86 % of them for less than a quarter of the suite's test
@@ -77,24 +78,20 @@ impl Times {
 
     /// From CI's last nightly run, for the test binaries that `meta` (`cargo metadata`) has too.
     /// Without `gh` or a connection it says so and takes the report kept from an earlier run. With
-    /// none it knows no times, and every test the change can reach runs.
-    pub fn from_ci(root: &Path, meta: &serde_json::Value) -> Self {
+    /// none it is an error, which says what to do: the run would take several times as long, and a
+    /// line about it would be lost above the output of tens of thousands of tests.
+    pub fn from_ci(root: &Path, meta: &serde_json::Value) -> Result<Self, String> {
         let target = root.join(std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(|| "target".into()));
         let folder = target.join("ci-test-times");
         let report = latest_report(&folder).or_else(|e| {
-            let kept = kept_reports(&folder).pop();
-            match &kept {
-                Some((run, _)) => {
-                    eprintln!("ci: --affected: cannot get CI's latest test times ({e}): using those of its run {run}, kept from before")
-                }
-                None => eprintln!("ci: --affected: no test times from CI ({e}): every test the change can reach runs"),
-            }
-            kept.map(|(_, path)| path).ok_or(())
-        });
-        let xml = report.ok().and_then(|path| std::fs::read_to_string(path).ok()).unwrap_or_default();
+            let (run, path) = kept_reports(&folder).pop().ok_or_else(|| no_times(&e))?;
+            eprintln!("ci: --affected: cannot get CI's latest test times ({e}): using those of its run {run}, kept from before");
+            Ok::<_, String>(path)
+        })?;
+        let xml = std::fs::read_to_string(&report).map_err(|e| no_times(&format!("{}: {e}", report.display())))?;
         let mut times = Self::from_report(&xml);
         times.keep(&binary_ids(meta));
-        times
+        if times.0.is_empty() { Err(no_times(&format!("{} names no test of this workspace", report.display()))) } else { Ok(times) }
     }
 
     fn from_report(xml: &str) -> Self {
@@ -147,6 +144,9 @@ fn download_report(run: &str, folder: &Path, report: &Path) -> Result<PathBuf, S
     let fetched = gh(&["run", "download", run, "--name", "junit", "--dir", &part.to_string_lossy()], Duration::from_secs(60)).and_then(|_| {
         let xml = std::fs::read_to_string(part.join("junit.xml")).map_err(|e| format!("run {run}: {e}"))?;
         crate::known_failing::validate_report(&xml).map_err(|e| format!("run {run}: {e}"))?;
+        if junit_times(&xml).is_empty() {
+            return Err(format!("the report of run {run} names no test"));
+        }
         for (_, old) in kept_reports(folder) {
             std::fs::remove_file(old).ok();
         }
@@ -181,6 +181,18 @@ fn gh(args: &[&str], limit: Duration) -> Result<String, String> {
     }
     let why = String::from_utf8_lossy(&out.stderr);
     Err(format!("gh: {}", why.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("it failed without saying why")))
+}
+
+/// Why `--affected` stops when it has no test times, what that saves, and the two ways on. Whoever
+/// runs it may be a coding agent, which has to pass this on: a login needs a person.
+fn no_times(why: &str) -> String {
+    format!(
+        "--affected has no test times from CI ({why}). Without them it would run every test the change can reach, \
+         which can take several times as long as the quick ones.\n\
+         To get the times: log in to GitHub with `gh auth login` (a person has to answer its questions) and run this again. \
+         gh is the GitHub CLI, https://cli.github.com.\n\
+         To run all those tests instead: add --without-times"
+    )
 }
 
 /// nextest's ids of the workspace's test binaries: `package` for a library, `package::name` for an
@@ -617,6 +629,16 @@ mod tests {
         let mut t = times(&[("solidcraft-engine", "a", 2.0), ("solidcraft-engine::gone", "b", 2.0), ("solidcraft-gone", "c", 2.0)]);
         t.keep(&ids);
         assert_eq!(t.0.keys().collect::<Vec<_>>(), ["solidcraft-engine"]);
+    }
+
+    /// The error says why, what it costs, and both ways on.
+    #[test]
+    fn a_run_without_times_says_what_to_do() {
+        let e = no_times("gh: not logged in");
+        for part in ["(gh: not logged in)", "several times as long", "`gh auth login`", "a person", "--without-times"] {
+            assert!(e.contains(part), "{part}: {e}");
+        }
+        assert_eq!(e.lines().count(), 3);
     }
 
     #[test]

@@ -5,7 +5,8 @@
 //!
 //! `--affected` runs the tests the change is likely to break instead of the whole workspace's
 //! (`affected.rs`), and no clippy, tests or web-offline-test when no code changed. `--list` prints
-//! what it would run, and stops.
+//! what it would run, and stops. It needs the test times of CI's nightly run, and stops at once when it
+//! can't get them, unless `--without-times` says to run every test the change can reach.
 //!
 //! [`PATH_GATES`] is the one place that says which paths need which check.
 //!
@@ -17,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
-const USAGE: &str = "usage: cargo xtask ci [--all | --affected [--list]] [--base REF] [--status-file PATH]";
+const USAGE: &str = "usage: cargo xtask ci [--all | --affected [--list] [--without-times]] [--base REF] [--status-file PATH]";
 
 /// A check that runs only when the branch changes one of `globs`.
 pub struct Gate {
@@ -88,6 +89,8 @@ struct Options {
     affected: bool,
     /// Print what `affected` selects, and stop.
     list: bool,
+    /// Let `affected` run every test the change can reach, without asking CI for their times.
+    without_times: bool,
     base: Option<String>,
     status_file: Option<PathBuf>,
 }
@@ -100,6 +103,7 @@ fn parse(args: &[&str]) -> Result<Options, String> {
             "--all" => o.all = true,
             "--affected" => o.affected = true,
             "--list" => o.list = true,
+            "--without-times" => o.without_times = true,
             "--base" => o.base = Some(it.next().ok_or(USAGE)?.to_string()),
             "--status-file" => o.status_file = Some(PathBuf::from(it.next().ok_or(USAGE)?)),
             other => return Err(format!("unknown argument `{other}`\n{USAGE}")),
@@ -108,8 +112,8 @@ fn parse(args: &[&str]) -> Result<Options, String> {
     if o.all && o.affected {
         return Err(format!("--all runs everything and --affected does not: give one\n{USAGE}"));
     }
-    if o.list && !o.affected {
-        return Err(format!("--list goes with --affected\n{USAGE}"));
+    if (o.list || o.without_times) && !o.affected {
+        return Err(format!("{} goes with --affected\n{USAGE}", if o.list { "--list" } else { "--without-times" }));
     }
     Ok(o)
 }
@@ -305,7 +309,8 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         }
         let meta = crate::metadata()?;
         let reached = crate::affected::Reached::by(root, &meta, paths)?;
-        let times = if reached.needs_times() { crate::affected::Times::from_ci(root, &meta) } else { Default::default() };
+        let ask = reached.needs_times() && !o.without_times;
+        let times = if ask { crate::affected::Times::from_ci(root, &meta)? } else { Default::default() };
         let choice = reached.choose(&times);
         eprint!("{}", choice.report(&times, std::thread::available_parallelism().map_or(1, |n| n.get())));
         if o.list {
@@ -449,7 +454,9 @@ mod tests {
         assert_eq!(parse(&["--all", "--base", "main"]).unwrap(), Options { all: true, base: Some("main".into()), ..Options::default() });
         assert_eq!(parse(&["--affected", "--list"]).unwrap(), Options { affected: true, list: true, ..Options::default() });
         assert!(parse(&["--all", "--affected"]).is_err());
+        assert_eq!(parse(&["--affected", "--without-times"]).unwrap(), Options { affected: true, without_times: true, ..Options::default() });
         assert!(parse(&["--list"]).is_err());
+        assert!(parse(&["--without-times"]).unwrap_err().starts_with("--without-times goes with --affected"));
         assert!(parse(&["--bogus"]).is_err());
         assert!(parse(&["--base"]).is_err());
     }

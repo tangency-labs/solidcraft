@@ -58,8 +58,9 @@ it would run and about how long that takes, and stops.
 
 The times are those of CI's last nightly run on `main`, so the same change runs the same tests on
 every machine. The GitHub CLI, `gh`, downloads them (about 2 MB) when there is a newer run, and needs
-you to be logged in. Without it, or offline, the times downloaded last are used, and with none, all
-tests of those packages run. It also needs cargo-nextest. It builds the workspace's tests as CI does,
+you to be logged in (`gh auth login`). Without it, or offline, the times downloaded last are used. With
+none, it stops at once and says so: `--without-times` then runs every test the change can reach, which
+can take several times as long. It also needs cargo-nextest. It builds the workspace's tests as CI does,
 so it saves test time, not build time.
 
 It can miss a break. On 341 pull requests whose own CI run had failed, it would have shown a failure

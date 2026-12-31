@@ -301,7 +301,7 @@ commands:
                   units (a kernel change without it prints a hint). -p names the packages to
                   test instead; --list only prints what would run. Every step runs; the failures
                   are listed at the end. CI runs the full gate
-  ci [--all | --affected [--list]] [--base REF] [--status-file PATH]
+  ci [--all | --affected [--list] [--without-times]] [--base REF] [--status-file PATH]
                   the check before a push: runs what the change needs. Always fmt --check,
                   assets, icons, licences --check, lists, skills, layers, shared, ui-containers, ui-modules,
                   mesh-decisions, app-geometry, maths-copies, raw-files, step-records, ui-text-ids, clippy -D warnings, then the tests with
@@ -315,6 +315,8 @@ commands:
                   that take CI under 1.5 s in the packages that depend on them (xtask/src/affected.rs),
                   and no clippy, tests or web-offline-test when no code changed; it needs
                   cargo-nextest, and gh, logged in, to download the times of CI's nightly run.
+                  Without any times it stops, unless --without-times says to run every test the
+                  change can reach, which can take several times as long.
                   --list prints what --affected would run
 ";
 
