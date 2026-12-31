@@ -183,6 +183,31 @@ It also checks that the derivative cross product points outward on every
 box. These checks concern the fitted control nets before export. They are
 separate from the four-point samples in the unit tests.
 
+## Combine the verified IGES solids
+
+Run either script at the repository root. Both use the SolidCraft Python
+client and CLI built above. They read `verified/T2/T2.igs` and
+`verified/S2/S2.igs` in their original positions, check their file hashes
+against `verified/manifest.json` and run the B-rep Combine command.
+
+```powershell
+py -B examples/compiled-laws/T2_union_S2.py --verified $out --cli $cli
+py -B examples/compiled-laws/T2_minus_S2.py --verified $out --cli $cli
+```
+
+Without arguments the scripts use the local `../law-d983-run` directory
+beside this checkout, including its verified folder, client and CLI.
+The default output directory is `booleans` beside `verified`. Use
+`--out ../another-run` to repeat a run without overwriting existing files.
+
+The first script saves T2_union_S2. The second saves T2_minus_S2, with
+T2 as the target and S2 as the cutting tool. Each saves a SolidCraft
+design with the imports and Combine in its history, plus an IGES solid.
+Each reopens both files in separate processes and checks the shell count,
+topology and volume before writing its JSON report. The input laws are
+already fitted in IGES. To change their parameters, edit the original
+designs and regenerate the verified set first.
+
 ## Adding a family
 
 1. Give the recipe a new stable serde family tag. Reject unknown fields.
