@@ -891,30 +891,24 @@ fn used_up_edges_first(body: &Body, rec: &Faces, picks: &[(usize, f64)], used: &
     Ok(rounded_over(body, picks, &left, made))
 }
 
-/// How far a round may leave the flat face beside it, in mm, over the strip its step leaves of an edge
-/// there for that strip to be a hair. The second step came out wrong on strips up to 1e-5, on blocks
-/// from 2 to 2000 mm, and right from there on; this is twice that.
-const HAIR_SAG: f64 = 2e-5;
-
 /// Whether the first step `between`, the edges of `used` rounded at their radii in `first`, leaves more
-/// than a hair of the edge beside each that has one there. A round of radius `r` leaves its flat side by `w² / 2r` over a
-/// strip `w` wide, and one built on a strip that thin gives a wrong part without a word (#45862). The
-/// strip is measured, so it doesn't matter which walls the first round rolled on. With two edges beside
-/// it the arc between them is rounded too, and that comes out right on a strip this thin. `None` where
-/// the strip can't be measured.
+/// than a hair ([`fillet_reach::leaves_a_hair`]) of the edge beside each that has one there: a round built
+/// on a strip that thin gives a wrong part without a word (#45862). The strip is measured, so it doesn't
+/// matter which walls the first round rolled on. With two edges beside it the arc between them is rounded
+/// too, and that comes out right on a strip this thin. `None` where the strip can't be measured.
 fn leaves_enough(rec: &Faces, between: &Body, first: &[(usize, f64)], used: &[UsedUp]) -> Option<bool> {
     use crate::history::EdgeOrigin;
     let history = between.history()?;
     let after = Faces::of(between).ok()?;
+    let xyz = |p: Vec3| [p.x, p.y, p.z];
     let along = |rec: &Faces, e: usize| rec.ends(e).map(|(from, to)| to - from);
     for u in used.iter().filter(|u| u.top.is_none()) {
         let (_, radius) = first.iter().find(|(e, _)| *e == u.edge)?;
-        let rounded = along(rec, u.edge)?.normalized()?;
+        let rounded = along(rec, u.edge).map(xyz)?;
         for &(e, _) in &u.beside {
             let whole = [EdgeOrigin::Edge { operand: 0, edge: e }];
             for (piece, _) in history.edges.iter().enumerate().filter(|(_, p)| p.origins == whole) {
-                let width = along(&after, piece)?.cross(rounded).length();
-                if width * width <= 2.0 * radius * HAIR_SAG {
+                if fillet_reach::leaves_a_hair(along(&after, piece).map(xyz)?, rounded, *radius)? {
                     return Some(false);
                 }
             }
