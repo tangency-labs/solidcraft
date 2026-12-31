@@ -298,3 +298,95 @@ fn a_chamfer_between_a_plane_and_a_leaning_plane_takes_off_its_prism() {
         );
     }
 }
+
+/// #44030: an equal chamfer on one long edge of a leaning flat cut along a shaft where the narrow
+/// end's edge-wedge radius `d tan(w / 2)` exceeds the shaft's cylinder radius `R`. Before bounding
+/// the station-wise Newton radius strictly inside `R`, the solver jumped across `r = R` onto an
+/// inverted-cylinder branch (`r ~ 68 > 20`), failing station-wise and falling back to one constant
+/// offset that overcut the shaft by 1,800–4,200 mm³ with no message.
+///
+/// Expected volumes are integrated independently from the ruled equal-setback station surface
+/// (where at every height the chamfer runs between the contacts of the ball of radius `d tan(a/2)`
+/// inside the cylinder and flat, with `r < R` everywhere).
+#[test]
+fn a_chamfer_on_a_leaning_flat_keeps_the_shaft_instead_of_overcutting() {
+    all_fixes();
+    let make_shaft = |r: f64, h: f64, ang_deg: f64, y_off: f64, turn_deg: f64| -> Body {
+        let rod = make_cylinder([0.0; 3], r, h).unwrap();
+        let big = 10.0 * r;
+        let cut = make_box([-big, -big, -big], [2.0 * big, big, 2.0 * big]).unwrap();
+        cut.transform(&rotation([0.0; 3], [1.0, 0.0, 0.0], ang_deg.to_radians()).unwrap())
+            .unwrap();
+        cut.transform(&translation([0.0, -y_off, 0.0]).unwrap())
+            .unwrap();
+        let part = boolean(rod, cut, BooleanOp::Subtract).unwrap().unwrap();
+        if turn_deg != 0.0 {
+            part.transform(&rotation([0.0; 3], [0.0, 0.0, 1.0], turn_deg.to_radians()).unwrap())
+                .unwrap();
+        }
+        part
+    };
+
+    // Shaft 1 from #44030: R = 20.17, H = 42.35, flat at y = -15.04318116518416 leaning 6.4472253 deg,
+    // equal chamfer 3.784 mm (main left 50,351.0 mm³; exact closed-form 52,212.382 mm³).
+    for (side, turn_deg) in [(-1.0_f64, 0.0_f64), (1.0, 0.0), (-1.0, 90.0)] {
+        let part = make_shaft(
+            20.17,
+            42.35,
+            6.447_225_301_399_55,
+            15.043_181_165_184_16,
+            turn_deg,
+        );
+        let z = 15.6695;
+        let y = -15.043_181_165_184_16 - z * 6.447_225_301_399_55_f64.to_radians().tan();
+        let x = side * (20.17_f64 * 20.17 - y * y).sqrt();
+        let (s, c) = turn_deg.to_radians().sin_cos();
+        let edge = edge_at(&part, [x * c - y * s, x * s + y * c, z]);
+        blend(
+            &part,
+            Blend::Chamfer,
+            &[edge],
+            &[3.784],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| panic!("shaft 1 side {side} turn {turn_deg}: {e:?}"));
+        assert!(part.check(CheckLevel::All).unwrap().is_valid());
+        assert_eq!(part.solid_count().unwrap(), 1);
+        let got = volume(&part);
+        let want = 52_212.382_1;
+        assert!(
+            (got - want).abs() < 1e-5 * want,
+            "shaft 1 side {side} turn {turn_deg}: got {got:.4}, want {want:.4}"
+        );
+    }
+
+    // Shaft 2 from #44030 comment: R = 20, H = 42, flat at y = -15 leaning 6.5 deg,
+    // swept across 3.0..4.0 mm (main overcut 3.65..3.9 to 48,948..46,743 mm³ and refused 4.0).
+    let base = make_shaft(20.0, 42.0, 6.5, 15.0, 0.0);
+    let y = -15.0 - 15.0 * 6.5_f64.to_radians().tan();
+    let x = -(400.0 - y * y).sqrt();
+    for (d, want) in [
+        (3.0, 51_060.960_6),
+        (3.5, 51_018.579_9),
+        (3.6, 51_009.170_3),
+        (3.65, 51_004.346_9),
+        (3.7, 50_999.444_1),
+        (3.75, 50_994.461_7),
+        (3.8, 50_989.399_3),
+        (3.9, 50_979.033_7),
+        (4.0, 50_968.345_4),
+    ] {
+        let part = base.copy().unwrap();
+        let edge = edge_at(&part, [x, y, 15.0]);
+        blend(&part, Blend::Chamfer, &[edge], &[d], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("shaft 2 d={d}: {e:?}"));
+        assert!(part.check(CheckLevel::All).unwrap().is_valid(), "d={d}");
+        assert_eq!(part.solid_count().unwrap(), 1, "d={d}");
+        let got = volume(&part);
+        assert!(
+            (got - want).abs() < 1e-5 * want,
+            "shaft 2 d={d}: got {got:.4}, want {want:.4}"
+        );
+    }
+}
