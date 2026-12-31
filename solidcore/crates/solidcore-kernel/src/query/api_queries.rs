@@ -4147,13 +4147,14 @@ pub fn vertex_match_tolerance(largest_tolerance: f64, size: f64) -> f64 {
     largest_tolerance.max(size * 1e-9) * 10.0
 }
 
-/// [`edgeuse_binormal_away_from`] for a `foot` on an edge from one of `ends` to the other, where
-/// that curve's own bend is not counted as leading away. The nearest point of a rounded edge lies a
-/// little to one side, so the direction from it leans along the edge, and a line running straight
-/// on from the edge seems to lead away on one of its sides. That lean is the part of the direction
-/// along the line between the `ends`, laid in the face's tangent plane at the point; the lesser of
-/// the binormal's part with it and without it is given. A straight edge's nearest point is square
-/// to it, and has no lean.
+/// [`edgeuse_binormal_away_from`] for a `foot` that is the nearest point of an edge from one of
+/// `ends` to the other, where the direction's lean along that edge is not counted as leading away.
+/// The direction leans where the edge is rounded, whose nearest point lies a little to one side,
+/// and where the point lies beyond an end of the edge, straight or not: that end is then nearest. A
+/// line running straight on from the edge would seem to lead away on one of its sides. The lean is
+/// the part of the direction along the line between the `ends`, laid in the face's tangent plane at
+/// the point; the lesser of the binormal's part with it and without it is given. From inside a
+/// straight edge on a flat face there is none.
 ///
 /// A direction that leads more along that line than across it (over 45 degrees) is no lean: the
 /// face has turned since, as round a bent tube. It is taken as it is, and so is one where the

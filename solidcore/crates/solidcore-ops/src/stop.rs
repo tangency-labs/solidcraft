@@ -184,7 +184,9 @@ pub fn stop_at_bodies(
 ///
 /// Each kept piece must lie on the surface's side of every cut edge bounding it: the kernel's
 /// binormal of the edge use, into the piece, never leads away from the original surface's point
-/// nearest the edge there (sampled along the edge), a rounded start edge's own bend not counted.
+/// nearest the edge there (sampled along the edge). How far that direction leans along the start
+/// edge is not counted: it leans from a rounded edge, and beyond the end of any edge, straight ones
+/// too, where the sheet widens. So a rib that runs straight on to a wall is passed on either side.
 /// A piece that runs on past a side of the body is refused, as [`stop_at_bodies`] refuses it, and
 /// so is a body that cuts the original surface itself. The bodies are unchanged.
 /// With one extended start edge and a far boundary, every discarded component must reach that
@@ -1022,10 +1024,11 @@ fn face_cut_feet(
 /// face is checked (a slit imprinted by a fin ending inside the face has one on either side). A
 /// sample on the original surface decides nothing.
 ///
-/// From a rounded start edge the direction away from the nearest point leans to one side, more the
-/// rounder the edge, though the extension runs on as from a straight one: along the side of a rib
-/// that runs straight on to a wall it would lead away on one side of the rib. So that lean is left
-/// out where the face grew from one edge with two ends
+/// The direction away from the nearest point leans along the start edge where that is rounded, more
+/// the rounder it is, and, on a sheet that widens, where the sample lies beyond an end of the edge,
+/// straight or not, which is then the nearest point. The extension runs on as from inside a straight
+/// edge all the same: along the side of a rib that runs straight on to a wall it would lead away on
+/// one side of the rib. So that lean is left out where the face grew from one edge with two ends
 /// ([`edgeuse_binormal_away_from_edge`](solidcore::query::api_queries::edgeuse_binormal_away_from_edge)).
 ///
 /// # Errors

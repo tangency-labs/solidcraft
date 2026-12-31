@@ -14913,6 +14913,44 @@ mod tests {
         assert!((area(&s, "P") - want).abs() < 1e-3, "law: {} vs {want}", area(&s, "P"));
     }
 
+    /// A sheet with a straight end that widens by 10 or 30 degrees to each side has the fault of
+    /// #44888 too: beyond the end of the start edge the direction from it leans outward. A rib along
+    /// y = 5 to 7 cut the 10 degree sheet off at x = 18, 209.652, where one along 3 to 5 let it on to
+    /// the wall, and a rib at the flank of the 30 degree sheet had it refused. The sheet is a trapezoid
+    /// up to the wall, less the rib; where the rib runs out over the flank, 8 to 10 at 10 degrees, the
+    /// corner beyond it is cut off too. A post or a wider head at the flank is refused as before.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_sheet_that_widens_from_a_straight_end_runs_beside_a_rib_at_its_flank() {
+        let extend = json!({"body": "P", "edges": [[10, 0, 0]], "mode": "natural", "up_to": {"body": "B"}});
+        for (degrees, slope) in [(10, 0.176_326_980_708_465), (30, 1.0 / 3f64.sqrt())] {
+            let start = 6.0 - 10.0 * slope;
+            let at_wall = 6.0 + 30.0 * slope;
+            let bare = 40.0 * (start + at_wall);
+            // What lies past y = 8 of the sheet that reaches y = 8 only beyond the rib's front.
+            let corner = (at_wall - 8.0) * (at_wall - 8.0) / (2.0 * slope);
+            let flank = if degrees == 10 { corner } else { 44.0 };
+            for (y0, y1, less) in
+                [(-1.0, 1.0, 44.0), (3.0, 5.0, 44.0), (5.0, 7.0, 44.0), (-7.0, -5.0, 44.0), (8.0, 10.0, flank), (-10.0, -8.0, flank)]
+            {
+                let mut s = sheet_before_a_ribbed_wall(start, 10.0, &[[18.0, 42.0, y0, y1]]);
+                run(&mut s, "surface.extend", extend.clone());
+                let (got, want) = (area(&s, "P"), bare - less);
+                assert!((got - want).abs() < 1e-3, "{degrees} degrees, rib {y0}..{y1}: {got} vs {want}");
+                assert!((bbox(&s, "P").max.x - 40.0).abs() < 1e-5, "{degrees} degrees, rib {y0}..{y1}: {:?}", bbox(&s, "P"));
+            }
+            let post = [[18.0, 25.0, 6.5, 7.0]];
+            let head = [[20.0, 42.0, 6.5, 7.0], [18.0, 21.0, 6.0, 7.2]];
+            for (what, ribs) in [("post", &post[..]), ("head", &head[..])] {
+                let mut s = sheet_before_a_ribbed_wall(start, 10.0, ribs);
+                let before = area(&s, "P");
+                let e = s.execute("surface.extend", &extend).unwrap_err().to_string();
+                assert!(e.contains("runs on past the side"), "{degrees} degrees, {what}: {e}");
+                assert!((area(&s, "P") - before).abs() < 1e-9, "{degrees} degrees, {what}");
+            }
+        }
+    }
+
     /// What a rounded end (#44888) leaves as it was: where the sheet would go on behind part of the
     /// body it stops at the front, x = 18, as one with a straight end does. A post with sheet behind
     /// it, a rib with a wider head, and a rib that slants 4 in 24.
