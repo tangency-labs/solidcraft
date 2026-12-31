@@ -1635,6 +1635,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         link_face_numbers,
         link_threads,
         require_sheet_faces,
+        require_sheet_corners,
         profile_frame,
         added_by_open,
         kind,
@@ -1687,6 +1688,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *link_face_numbers == b.link_face_numbers
         && *link_threads == b.link_threads
         && *require_sheet_faces == b.require_sheet_faces
+        && *require_sheet_corners == b.require_sheet_corners
         && match (kind, &b.kind) {
             (FeatureKind::MeshImport { file: a, meshes }, FeatureKind::MeshImport { file: b, meshes: other }) => {
                 a == b

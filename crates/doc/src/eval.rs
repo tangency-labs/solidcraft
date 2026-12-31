@@ -6472,6 +6472,9 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         "recognize-countersink-on-read-face-38751".hash(&mut h);
         "recognize-face-accounting-warning".hash(&mut h);
         f.require_sheet_faces.hash(&mut h);
+        // Material in a bend's inside corner that the sheet leaves out (#16938): a saved step says so.
+        "recognize-corner-accounting-warning".hash(&mut h);
+        f.require_sheet_corners.hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::SheetFlange { .. })
         && doc.features.iter().take_while(|g| g.id != f.id).any(|g| matches!(g.kind, FeatureKind::SheetCornerJoin { .. }))
@@ -7519,6 +7522,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         link_face_numbers,
         link_threads,
         require_sheet_faces,
+        require_sheet_corners,
         touching,
         keep_removed,
         kept_names,
@@ -7576,6 +7580,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *link_face_numbers == b.link_face_numbers
         && *link_threads == b.link_threads
         && *require_sheet_faces == b.require_sheet_faces
+        && *require_sheet_corners == b.require_sheet_corners
         && *touching == b.touching
         && *keep_removed == b.keep_removed
         && *kept_names == b.kept_names

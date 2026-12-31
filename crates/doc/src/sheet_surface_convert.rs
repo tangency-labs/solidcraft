@@ -1433,16 +1433,16 @@ enum Reading {
 /// one thickness is refused, naming the thicknesses found. A fold Recognize can't lay flat is no
 /// part of what it reads: see [`measure_sheet_to_recognize`].
 pub fn measure_sheet_body(mb: &ModelBody, face: Option<Vec3>, skip: &[Vec3], to_world: &crate::Mat) -> Result<SheetMeasure> {
-    measure_sheet(mb, face, skip, to_world, false)
+    measure_sheet(mb, face, skip, to_world, Accounted::NOTHING)
 }
 
 /// [`measure_sheet_body`] for a body a sheet or a rule is about to be made from: refused, as
 /// Recognize refuses it, where the sheet would leave out a fold that can't be laid flat (#36249).
 pub fn measure_sheet_to_recognize(mb: &ModelBody, face: Option<Vec3>, skip: &[Vec3], to_world: &crate::Mat) -> Result<SheetMeasure> {
-    measure_sheet(mb, face, skip, to_world, true)
+    measure_sheet(mb, face, skip, to_world, Accounted::ALL)
 }
 
-fn measure_sheet(mb: &ModelBody, face: Option<Vec3>, skip: &[Vec3], to_world: &crate::Mat, require_all: bool) -> Result<SheetMeasure> {
+fn measure_sheet(mb: &ModelBody, face: Option<Vec3>, skip: &[Vec3], to_world: &crate::Mat, require: Accounted) -> Result<SheetMeasure> {
     let plain = crate::sheet_plain_threads::plain_threads(mb);
     match read_surfaces(
         plain.as_ref().map_or(mb, |(p, _)| p),
@@ -1452,7 +1452,7 @@ fn measure_sheet(mb: &ModelBody, face: Option<Vec3>, skip: &[Vec3], to_world: &c
         &[],
         false,
         to_world,
-        require_all,
+        require,
         false,
     )? {
         Reading::Measured(m) => Ok(m),
@@ -1468,7 +1468,7 @@ pub fn recognized_gap(mb: &ModelBody, face: Option<Vec3>, skip: &[Vec3], rule: C
     let plain = crate::sheet_plain_threads::plain_threads(mb);
     let source = plain.as_ref().map_or(mb, |(p, _)| p);
     let faces = SheetFaces::Sheet { face, skip, keep_radii: false };
-    match read_surfaces(source, Some(&|_| Ok(rule)), &[], faces, &[], false, to_world, true, false) {
+    match read_surfaces(source, Some(&|_| Ok(rule)), &[], faces, &[], false, to_world, Accounted::ALL, false) {
         Ok(Reading::Converted(c)) => c.own_gap,
         _ => None,
     }
@@ -1492,10 +1492,25 @@ pub fn convert_surfaces(
     outward: bool,
     to_world: &crate::Mat,
 ) -> Result<SurfaceConversion> {
-    convert_surfaces_checked(mb, rule, bends, faces, engrave, outward, to_world, true)
+    convert_surfaces_checked(mb, rule, bends, faces, engrave, outward, to_world, Accounted::ALL)
 }
 
-/// Saved recognition steps without the face-accounting marker retain their result and warn.
+/// What a recognition refuses to leave out of the sheet. A step saved without one of these keeps
+/// its result and warns instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Accounted {
+    /// A fold the sheet runs on into and that can't be laid flat (#36249).
+    pub faces: bool,
+    /// More material in a bend's inside corner than the bend takes (#16938).
+    pub corners: bool,
+}
+
+impl Accounted {
+    pub const ALL: Accounted = Accounted { faces: true, corners: true };
+    pub const NOTHING: Accounted = Accounted { faces: false, corners: false };
+}
+
+/// Saved recognition steps without a marker of [`Accounted`] retain their result and warn.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn convert_surfaces_checked(
     mb: &ModelBody,
@@ -1505,9 +1520,9 @@ pub(crate) fn convert_surfaces_checked(
     engrave: &[Vec3],
     outward: bool,
     to_world: &crate::Mat,
-    require_all: bool,
+    require: Accounted,
 ) -> Result<SurfaceConversion> {
-    match read_surfaces(mb, Some(rule), bends, faces, engrave, outward, to_world, require_all, true)? {
+    match read_surfaces(mb, Some(rule), bends, faces, engrave, outward, to_world, require, true)? {
         Reading::Converted(c) => Ok(*c),
         Reading::Measured(_) => err("the body was measured, not converted"),
     }
@@ -1521,9 +1536,9 @@ pub(crate) fn recognize_without_countersinks(
     bends: &[Vec3],
     faces: SheetFaces,
     to_world: &crate::Mat,
-    require_all: bool,
+    require: Accounted,
 ) -> Result<SurfaceConversion> {
-    match read_surfaces(mb, Some(rule), bends, faces, &[], false, to_world, require_all, false)? {
+    match read_surfaces(mb, Some(rule), bends, faces, &[], false, to_world, require, false)? {
         Reading::Converted(c) => Ok(*c),
         Reading::Measured(_) => err("the body was measured, not converted"),
     }
@@ -1541,7 +1556,7 @@ fn read_surfaces(
     engrave: &[Vec3],
     outward: bool,
     to_world: &crate::Mat,
-    require_all: bool,
+    require: Accounted,
     countersinks: bool,
 ) -> Result<Reading> {
     let at = |p: Vec3| at(crate::apply_point(to_world, p));
@@ -2289,6 +2304,91 @@ fn read_surfaces(
                 }
             }
         }
+        // Material that fills a bend's inside corner (a rod or a weld along it, a chamfer across
+        // it, a bar of any section in it) shows only on the sheet's inside: read from the bend's
+        // outside, it was dropped without a word (#16938). Its faces are a chain, joined along the
+        // fold, from one inside panel to the other: neither has the bend's outside beside it, as
+        // the sheet's ends and edges do, nor is part of an opening. A chain of rounds alone, of any
+        // radius, that runs on smoothly into both panels is the inside of a modelled bend.
+        let mut filling = BTreeSet::new();
+        if missing.is_empty() {
+            let plane_out = |f: usize| match shape(f) {
+                Ok(Shape::Plane { out, .. }) => Some(out),
+                _ => None,
+            };
+            let round = |f: usize| matches!(shape(f), Ok(Shape::Cylinder { .. } | Shape::Cone { .. }));
+            // The panels one bend, sharp or a round of one or more faces, joins to panel `f`.
+            let bent_to = |f: usize| -> BTreeSet<usize> {
+                let mut rounds = BTreeSet::new();
+                let mut queue = VecDeque::from([f]);
+                let mut found = BTreeSet::new();
+                while let Some(x) = queue.pop_front() {
+                    for &(e, y) in edges_of(x) {
+                        let sharp = x == f && plane_out(y).is_some();
+                        if y == f || !(sharp || shape(x).is_ok_and(|sx| shape(y).is_ok_and(|sy| tangent(e, &sx, &sy)))) {
+                            continue;
+                        }
+                        if plane_out(y).is_some() {
+                            found.insert(y);
+                        } else if round(y) && rounds.insert(y) {
+                            queue.push_back(y);
+                        }
+                    }
+                }
+                found
+            };
+            let mut before: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+            for f in (0..count).filter(|f| !omitted.contains(f) && thick(*f) && plane_out(*f).is_some()) {
+                if let Some((_, back, _)) = behind(f) {
+                    before.entry(back).or_default().push(f);
+                }
+            }
+            // The middle of edge `e` where it runs straight along `fold`.
+            let along = |e: usize, fold: Vec3| -> Option<Vec3> {
+                let [t0, t1] = q.edge_interval(e)?;
+                let middle = middle_of(e)?;
+                cad_geom::sheet_round::straight_along(q.edge_at(e, t0)?.0, middle, q.edge_at(e, t1)?.0, fold, SMOOTH)?.then_some(middle)
+            };
+            let runs_on = |e: usize, x: usize, y: usize| {
+                shape(x).is_ok_and(|sx| {
+                    shape(y).is_ok_and(|sy| tangent(e, &sx, &sy) || (round(x) || round(y)) && turn(e, &sx, &sy).is_some_and(|a| a <= NEARLY))
+                })
+            };
+            for (&bx, inside) in &before {
+                for by in bent_to(bx).into_iter().filter(|by| *by > bx) {
+                    for (&x, &y) in inside.iter().flat_map(|x| before.get(&by).into_iter().flatten().map(move |y| (x, y))) {
+                        let Some((nx, ny)) = plane_out(x).zip(plane_out(y)) else { continue };
+                        let Some(fold) = cad_geom::sheet_round::fold_of(nx, ny) else { continue };
+                        let fills = |g: usize| !omitted.contains(&g) && !opened.contains(&g) && !thick(g) && !touches(g, bx) && !touches(g, by);
+                        let mut met: BTreeSet<usize> = BTreeSet::new();
+                        for &(first, g) in edges_of(x) {
+                            let Some(from) = along(first, fold).filter(|_| fills(g) && !met.contains(&g)) else { continue };
+                            let (mut chain, mut queue) = (BTreeSet::from([g]), VecDeque::from([g]));
+                            let (mut modelled, mut reached) = (true, false);
+                            while let Some(h) = queue.pop_front() {
+                                modelled &= round(h);
+                                for &(e, k) in edges_of(h) {
+                                    let Some(m) = (k != h).then(|| along(e, fold)).flatten() else { continue };
+                                    if k == y {
+                                        reached |= cad_geom::sheet_round::face_each_other((from, nx), (m, ny), tol);
+                                    } else if k != x && !fills(k) {
+                                        continue;
+                                    } else if k != x && chain.insert(k) {
+                                        queue.push_back(k);
+                                    }
+                                    modelled &= runs_on(e, h, k);
+                                }
+                            }
+                            if reached && !modelled {
+                                filling.extend(chain.iter().copied());
+                            }
+                            met.extend(chain);
+                        }
+                    }
+                }
+            }
+        }
+        let (missing, required) = if missing.is_empty() { (filling, require.corners) } else { (missing, require.faces) };
         // Name the doubly curved fold first, rather than a returning panel beyond it.
         let torus = missing.iter().copied().find(|f| matches!(face_surface(b, *f), Some(FaceSurface::Torus { .. })));
         if let Some(f) = torus.or_else(|| missing.first().copied()) {
@@ -2299,7 +2399,7 @@ fn read_surfaces(
             } else {
                 "The face is not accounted for by a panel, bend, roll or sheet edge."
             };
-            if require_all {
+            if required {
                 // Every other such face too (a drawn box has one at each corner), so that they can
                 // all be skipped at once.
                 const NAMED: usize = 12;
@@ -2358,7 +2458,7 @@ fn read_surfaces(
         });
         if let Some((p, a)) = missed {
             let said = format!("the bend's round meets the face beside it at {} at an angle of {:.4}°, not smoothly", at(p), a.to_degrees());
-            if require_all {
+            if require.faces {
                 return err(format!("{said}: make the round tangent to the face"));
             }
             coverage_notes.push(format!("{said}: what lies beyond it is left out. This saved recognition keeps its previous result."));
