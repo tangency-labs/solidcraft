@@ -385,6 +385,7 @@ fn general_fill(
         tol: face_tolerance(body),
         angle_tol: PATCH_ANGLE_TOL_DEG.to_radians(),
         crown,
+        crease_free: false,
         corner_turn: CORNER_TURN_DEG.to_radians(),
         points,
         least_degree,
@@ -394,6 +395,7 @@ fn general_fill(
         .ok_or_else(|| KernelError::Stopped("patch cancelled".into()))?;
     let mut made = quilt_body(body, record, &pieces, &fill, face_tolerance(body))?;
     refuse_flat_corners(&made)?;
+    let mut at_edges = false;
     if net_folds(&made)? {
         // A G0 edge that curves otherwise than the face beside its neighbour in the loop leaves
         // no G2 surface at their corner: ask G1 near such a corner only, and G2 elsewhere.
@@ -408,6 +410,26 @@ fn general_fill(
         refuse_flat_corners(&made)?;
         if net_folds(&made)? {
             return Err(folded(highest));
+        }
+        at_edges = true;
+    }
+    // A crown creases the fill a little where its edges break. Only a crease Stitch would refuse is
+    // taken out, so every patch that stitches stays as it was made before.
+    // Where that can't be done, the creased patch is what there is, as before.
+    if crown != 0.0 && creased(&made)? {
+        let smooth = IsoSpec { crease_free: true, ..spec };
+        let again = if at_edges {
+            solidcraft_geom::fill_iso::iso_fill_at_edges(&edges, &mut across, &smooth, &crate::watch::stopped)
+        } else {
+            solidcraft_geom::fill_iso::iso_fill_until(&edges, &mut across, &smooth, &crate::watch::stopped)
+        };
+        if let Ok(again) = again {
+            let again = again.ok_or_else(|| KernelError::Stopped("patch cancelled".into()))?;
+            match quilt_body(body, record, &pieces, &again, face_tolerance(body)) {
+                Ok(sheet) if !creased(&sheet)? && !net_folds(&sheet)? && refuse_flat_corners(&sheet).is_ok() => (fill, made) = (again, sheet),
+                Err(stopped @ KernelError::Stopped(_)) => return Err(stopped),
+                _ => {}
+            }
         }
     }
     let a = fill.achieved;
@@ -433,6 +455,15 @@ fn general_fill(
         past,
     };
     Ok((made, report))
+}
+
+/// Whether a face of a general fill fails the kernel's test of a crease across a knot line
+/// (`SmSurface Test #4`), which Stitch refuses the sheet for (#37173).
+fn creased(made: &Body) -> Result<bool> {
+    let faces: Vec<usize> = (0..made.face_count()).collect();
+    let report =
+        made.smlib()?.check_local(&faces, &[], solidcraft_smlib::CheckLevel::All).map_err(|e| crate::smlib_error("patch: SMLib's check", e))?;
+    Ok(report.text.lines().any(|line| line.contains("SmSurface::Test #4 ")))
 }
 
 /// Whether a face of a general fill fails the kernel's test of a control net that doubles back on
