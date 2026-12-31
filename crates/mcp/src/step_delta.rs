@@ -151,7 +151,7 @@ fn reply_failing(reply: &Value) -> Vec<String> {
     list.iter()
         .filter_map(|f| {
             let error = f["error"].as_str().filter(|e| !e.is_empty())?;
-            let feature = match f.get("feature").filter(|v| !v.is_null()).or_else(|| f.get("name").filter(|v| !v.is_null())) {
+            let feature = match f.get("feature").or_else(|| f.get("name")) {
                 None => "a feature",
                 Some(v) => v.as_str().filter(|s| !s.is_empty())?,
             };

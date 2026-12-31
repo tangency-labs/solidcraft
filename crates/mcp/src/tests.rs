@@ -12787,16 +12787,12 @@ fn batch_delta_lists_newly_failing_feature_once() {
         json!({
             "commands": [
                 {"command": "parameters.add", "params": {"name": "W", "expression": "20 mm"}},
-                {"command": "solid.box", "params": {"length": "W", "width": 20, "height": 20, "name": "Base"}},
+                {"command": "solid.box", "params": {"length": "W", "width": 20, "height": 20, "body_name": "Base"}},
                 {"command": "solid.shell", "params": {"body": "Base", "faces": [[10, 10, 20]], "thickness": 3, "name": "Hollow"}},
             ]
         }),
     );
-    let r = tool(
-        &mut s,
-        "batch",
-        json!({"commands": [{"command": "parameters.change", "params": {"name": "W", "expression": "2 mm"}}]}),
-    );
+    let r = tool(&mut s, "batch", json!({"commands": [{"command": "parameters.change", "params": {"name": "W", "expression": "2 mm"}}]}));
     assert_eq!(r["delta"]["valid"], false, "{r}");
     let problems = r["delta"]["problems"].as_array().expect("delta problems");
     assert_eq!(problems.len(), 1, "expected exactly one problem entry without fallback duplicate: {r}");
