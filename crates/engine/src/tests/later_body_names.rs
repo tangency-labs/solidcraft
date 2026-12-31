@@ -191,7 +191,7 @@ fn a_design_saved_with_the_names_the_other_way_round_keeps_them() {
     let mut s = slotted_bar();
     copy(&mut s, "Copy", 40);
     let mut doc = (*s.doc).clone();
-    doc.params.iter_mut().find(|p| p.name == "n").unwrap().expression = "2".into();
+    doc.params.iter_mut().find(|p| p.name == "n").unwrap().expr = "2".into();
     let saved = [TWO[0], TWO[1], ("Bar (2)", 3600.0, [12.0, 0.0, 0.0]), ("Bar (2) (2)", 5600.0, [32.0, 40.0, 0.0])];
     for (piece, copied) in [(vec!["Bar (2)".to_string()], "Bar (2) (2)"), (Vec::new(), "Bar (2)")] {
         for f in &mut doc.features {
