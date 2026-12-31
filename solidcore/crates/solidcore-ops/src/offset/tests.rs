@@ -10885,6 +10885,61 @@ fn a_top_under_a_bored_rib_over_its_round_does_not_fill_the_hole() {
     }
 }
 
+/// solidcraft#43175: the block and rib of [`block_with_a_bored_rib_over_its_round`] with a hole
+/// r 1.2 along x through the rib (x 20 to 30) about y = 6, z = `z`, in place of the hole from
+/// the top. With the top at `top` the part holds
+/// `2400 top - (1 - pi/4) 9 60 + 90 (28 - top) - 1.44 pi 10` while the hole is whole.
+fn block_with_a_rib_bored_sideways_over_its_round(z: f64) -> Body {
+    let b = make_box([0.0; 3], [60.0, 40.0, 20.0]).unwrap();
+    let edge = edge_at(&b, [30.0, 0.0, 20.0]);
+    blend(&b, Blend::Round, &[edge], &[3.0], &[], Corners::Filled).unwrap();
+    let rib = make_box([20.0, 1.0, 20.0], [10.0, 9.0, 8.0]).unwrap();
+    let b = crate::boolean::boolean(b, rib, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let hole = make_cylinder([15.0, 6.0, z], 1.2, 20.0).unwrap();
+    let along_x = crate::affine::rotation([15.0, 6.0, z], [0.0, 1.0, 0.0], PI / 2.0).unwrap();
+    hole.transform(&along_x).unwrap();
+    crate::boolean::boolean(b, hole, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+/// solidcraft#43175: the top of [`block_with_a_rib_bored_sideways_over_its_round`] moved. The
+/// hole's lowest line, 1.2 under its axis, is no vertex of the part and no end of an edge: it
+/// is read from the wall's own box. By hand, from the function's formula, the part before
+/// 48000 - 115.884 992 + 720 - 14.4 pi = 48 558.876 074:
+/// - z 21.5 (the hole from 20.3 to 22.7), by 0.5: the top at 20.5 would fill the hole's lowest
+///   0.2 (a segment of 0.1801 along 10; that was built, 49 715.677, without a word). Refused,
+///   the part as it was.
+/// - z 21.5, by -0.5: the top at 19.5, the rib 8.5 high:
+///   46800 - 115.884 992 + 765 - 14.4 pi = 47 403.876 074.
+/// - z 25 (from 23.8), by 2: the top at 22 is under the hole:
+///   52800 - 115.884 992 + 540 - 14.4 pi = 53 178.876 074.
+#[test]
+fn a_top_under_a_rib_bored_sideways_over_its_round_does_not_fill_the_hole() {
+    all_fixes();
+    let part =
+        |top: f64| 2400.0 * top - (1.0 - PI / 4.0) * 9.0 * 60.0 + 90.0 * (28.0 - top) - PI * 14.4;
+    for (z, d, builds) in [(21.5, 0.5, false), (21.5, -0.5, true), (25.0, 2.0, true)] {
+        let b = block_with_a_rib_bored_sideways_over_its_round(z);
+        let before = volume(&b);
+        assert!(rel(before, part(20.0)) < 1e-9, "hole at {z}: {before}");
+        let o = order(&b);
+        let top = through(&b, &o, [5.0, 30.0, 20.0]);
+        let moved = offset_faces(&b, &o, &[top], d);
+        assert_eq!(moved.is_ok(), builds, "hole at {z} by {d}: {moved:?}");
+        let want = if builds { part(20.0 + d) } else { part(20.0) };
+        let got = volume(&b);
+        assert!(
+            rel(got, want) < 1e-9,
+            "hole at {z} by {d}: {got} against {want}"
+        );
+        assert!(b.is_manifold_solid().unwrap());
+        b.check_solid().unwrap();
+    }
+}
+
 /// A picked blend that is no clean round moves as a face, as it did before rounds were
 /// recognised (solidcraft#23043): Offset Face refuses no face it moved before. The step
 /// z = 20 of [`l_prism_with_a_concave_fillet`] split by the plane x = 50 leaves the fillet's

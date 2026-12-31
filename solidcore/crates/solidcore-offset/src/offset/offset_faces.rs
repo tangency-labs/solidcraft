@@ -7975,19 +7975,18 @@ fn is_underside(k: &Kernel, b: &mut Brep, f: FaceId, p: consumed::Plane, tol: f6
 /// (not in the fork, solidcraft#43175) Whether the plane `p` a feature stands on, moved
 /// `distance` along its normal, reaches a face inside the feature `feature` (its faces on the
 /// body, before it comes off): a face that is no underside ([`is_underside`]), meets none along
-/// an edge and meets no face outside the feature (the moved face or its blend), with a vertex
-/// or a point of an edge at the plane's new height or under it. The feature's undersides move
-/// with the plane and the walls round its foot are cut short or run on by it; any other face
-/// the plane comes to is a hollow the body would fill or cut into once the feature is joined
-/// back on: a blind hole's floor in a rib (the rib's underside moved past it leaves the hole
-/// open below, and the body's top its floor), or a hole down to the plane or past it, whose
-/// floor does not move with the face. The heights are those of each edge's vertices and of
-/// three points along it, so a floor that dips under its own rim (a ball end) counts from its
-/// rim.
+/// an edge and meets no face outside the feature (the moved face or its blend), whose lowest
+/// point above the plane ([`lowest_above`]) is at the plane's new height or under it. The
+/// feature's undersides move with the plane and the walls round its foot are cut short or run
+/// on by it; any other face the plane comes to is a hollow the body would fill or cut into
+/// once the feature is joined back on: a blind hole's floor in a rib (the rib's underside
+/// moved past it leaves the hole open below, and the body's top its floor), a hole down to
+/// the plane or past it, whose floor does not move with the face, or a hole along the plane
+/// that the plane comes into from below.
 ///
 /// # Errors
 ///
-/// Those of the topology queries and the edge evaluation.
+/// Those of the topology queries and of the face's tight box.
 fn plane_reaches_inside(
     k: &Kernel,
     b: &mut Brep,
@@ -8006,9 +8005,8 @@ fn plane_reaches_inside(
         if undersides.contains(&f) {
             continue;
         }
-        let edges = face_edges(b, f)?;
         let mut at_foot = false;
-        for &e in &edges {
+        for e in face_edges(b, f)? {
             // (a seam has the face on both sides)
             at_foot |= face_across(b, e, f)?
                 .is_some_and(|across| undersides.contains(&across) || !feature.contains(&across));
@@ -8016,26 +8014,55 @@ fn plane_reaches_inside(
         if at_foot {
             continue;
         }
-        for &e in &edges {
-            let (s, t) = edge::start_end_vertices(b, e)?;
-            for v in [s, t].into_iter().flatten() {
-                let (h, allowed) = height(b, p, v)?;
-                if h <= distance + allowed.max(tol) {
-                    return Ok(true);
-                }
-            }
-            let Some(prim) = primary_edgeuse(b, e)? else {
-                continue;
-            };
-            for at in [0.25, 0.5, 0.75] {
-                let x = normalized_evaluate(k, b, prim, at, false, false, true)?.point;
-                if p.normal.dot(x - p.origin) <= distance + tol {
-                    return Ok(true);
-                }
-            }
+        let (lowest, allowed) = lowest_above(k, b, f, p)?;
+        if lowest <= distance + allowed.max(tol) {
+            return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// (not in the fork, solidcraft#43175) The height above the plane `p` of the lowest point of
+/// face `f`, from its geometry, and what that height is allowed to be off by.
+///
+/// - A flat face bounded by lines has it at a vertex: the least of its vertices' heights
+///   ([`height`], with that vertex's tolerance and the rounding), exact however the body lies.
+/// - Any other face has it from its tight box (`SmFace::CalculateTightBoundingBox`: the
+///   vertices, each edge's own tight box, and, for a surface that is no plane, the surface's
+///   own lowest and highest points inside the face's trim), as far as that box reaches down
+///   along the normal (`Extent3d::span_along`). A circle's or an ellipse's lowest point comes
+///   from the edge's box; a cylinder or a cone has its lowest point on an edge (a ruling ends on
+///   two), so the edges would do; a sphere, a torus, a surface of revolution or a spline can
+///   have it inside the face, and need the face's own part of the box. The box is square to
+///   the axes: along a normal that runs with an axis this is the face's lowest point, and
+///   along any other it is a corner of the box, at the face's lowest point or under it, so a
+///   face is never passed that the plane reaches.
+///
+/// # Errors
+///
+/// Those of the topology queries and of the face's tight box.
+fn lowest_above(k: &Kernel, b: &Brep, f: FaceId, p: consumed::Plane) -> Result<(f64, f64)> {
+    if consumed::plane(b, f)?.is_some() {
+        let mut lines = true;
+        let mut least: Option<(f64, f64)> = None;
+        for e in face_edges(b, f)? {
+            lines &= edge::curve(b, e)?.is_some_and(|c| matches!(c.kind(), CurveKind::Line(_)));
+            let (s, t) = edge::start_end_vertices(b, e)?;
+            lines &= s.is_some() && t.is_some();
+            for v in [s, t].into_iter().flatten() {
+                let (h, allowed) = height(b, p, v)?;
+                if least.is_none_or(|(l, _)| h < l) {
+                    least = Some((h, allowed));
+                }
+            }
+        }
+        if let (true, Some(least)) = (lines, least) {
+            return Ok(least);
+        }
+    }
+    let tight = crate::query::api_queries::face_bounding_box(k, b, f, true)?;
+    let [low, _] = tight.span_along(p.origin, p.normal);
+    Ok((low, 0.0))
 }
 
 impl OffsetFacesExecutive {
