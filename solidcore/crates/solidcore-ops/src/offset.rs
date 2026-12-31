@@ -56,6 +56,7 @@ use solidcore::offset::offset_executive::p2::{
 use solidcore::offset::offset_executive::past_axis::torus_grown_past_its_hole;
 use solidcore::offset::offset_executive::tube_pinch::offset_with_pinched_rims;
 use solidcore::offset::offset_executive::written_net;
+use solidcore::offset::offset_faces::strip::{move_by_strip, offset_by_strip, Moved, MovedBy};
 use solidcore::offset::offset_faces::{
     fillet_cut_free, may_rest_on_edges, outward_move,
     rounds_left_on_edges as rounds_left_on_edges_of, slide_with_fillets, OffsetFacesExecutive,
@@ -1202,6 +1203,25 @@ pub fn offset_faces_with(
             },
             _ => false,
         };
+        // (solidcraft#42393) a flat wall that ends at a corner with a fold, moved past it: the strip
+        // it passes over comes off, or is added, by one Boolean. Anything else moves the general way,
+        // which is made there first and kept where it is right.
+        let mut exec = OffsetFacesExecutive::new();
+        let ring = ring
+            || match picked.as_slice() {
+                [f] => match offset_by_strip(k, b, *f, distance, |k, b| {
+                    exec.offset_faces(k, b, &[*f], distance)
+                }) {
+                    Ok(found) => {
+                        if found == Some(MovedBy::Caller) {
+                            rounds_kept.extend(kept_rounds(&exec));
+                        }
+                        found.is_some()
+                    }
+                    Err(e) => return Ok(Err(status(e, &in_order(order)))),
+                },
+                _ => false,
+            };
         if !ring {
             // (not upstream) a wall that holes on its rim cut into arcs, for the retry below; where
             // it cannot be read there is none, and only a stop ends the call
@@ -1294,11 +1314,7 @@ pub fn offset_faces_with(
                     };
                 }
             }
-            rounds_kept.extend(
-                exec.rounds_kept()
-                    .iter()
-                    .map(|(at, dir)| ([at.x, at.y, at.z], [dir.x, dir.y, dir.z])),
-            );
+            rounds_kept.extend(kept_rounds(&exec));
         }
         let moved = std::mem::take(b);
         match contract {
@@ -1307,6 +1323,14 @@ pub fn offset_faces_with(
         }
     })??;
     Ok(rounds_kept)
+}
+
+/// Where the general move of faces kept a round's size, as [`offset_faces_with`] says it: a point and
+/// a direction each.
+fn kept_rounds(exec: &OffsetFacesExecutive) -> impl Iterator<Item = ([f64; 3], [f64; 3])> + '_ {
+    exec.rounds_kept()
+        .iter()
+        .map(|(at, dir)| ([at.x, at.y, at.z], [dir.x, dir.y, dir.z]))
 }
 
 /// Gives every face of `made` the attributes face `f` of `b` carries: `made` is built in `f`'s
@@ -1574,8 +1598,26 @@ fn transform_face_once(
         // stood in a pit as deep as the move, or on a step as high as it, which nobody modelled.
         // A fillet that cannot be taken along leaves the move as without this, and so do a turn
         // and a move in that Offset Face has no room for, whose results designs already hold.
+        let mut made = None;
         if angle == 0.0 && matches!(moved.surface.kind(), SurfaceKind::Plane(_)) {
             let by = Vec3::from_array(translate);
+            // (solidcraft#42393) a wall that ends at a corner with a fold, moved past it
+            let general =
+                |k: &mut Kernel, b: &mut Brep| local_operation_moved(k, b, picked, moved.clone());
+            match move_by_strip(k, b, picked, by, general) {
+                Ok(None) => {}
+                // (the general move, made already: it is taken below where no fillet goes along)
+                Ok(Some(Moved::Caller(by_it))) => made = Some(*by_it),
+                Ok(Some(Moved::Strip)) => {
+                    let moved = std::mem::take(b);
+                    return Ok(match contract {
+                        Contract::Proved => replace_keeping(k, b, moved, expect, kept)?,
+                        Contract::Closed => replace_closed(k, b, moved, expect)?,
+                    }
+                    .map(|()| true));
+                }
+                Err(e) => return Ok(Err(status(e, &in_order(order)))),
+            }
             match moved_with_fillets(k, b, picked, by, &moved.surface, contract, expect, kept) {
                 Ok(Ok(false)) => {}
                 Ok(stop) => return Ok(stop),
@@ -1601,7 +1643,9 @@ fn transform_face_once(
                 Ok(slid) => slid,
                 Err(e) => return Ok(Err(status(e, &in_order(order)))),
             };
-        if !slid {
+        if let Some(made) = made {
+            *b = made;
+        } else if !slid {
             if let Err(e) = local_operation_moved(k, b, picked, moved) {
                 return Ok(Err(status(e, &in_order(order))));
             }

@@ -214,6 +214,7 @@ pub mod lumps;
 mod pockets;
 mod slide;
 mod split_rounds;
+pub mod strip;
 mod through_holes;
 
 pub use crate::error::offset::OffsetFacesRefusal;

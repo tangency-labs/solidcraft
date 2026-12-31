@@ -616,11 +616,12 @@ pub fn create_tetrahedron(k: &mut Kernel, corners: [Point3; 4]) -> Result<Brep> 
 
 /// The closed solid of planar faces, each the polygon of its corners in order (its edges are the
 /// segments between consecutive corners, the last to the first), stitched and oriented into one
-/// body. The faces share their corners exactly, as the stitch matches them within `1e-5`.
+/// body. Each goes round counter-clockwise seen from outside. The faces share their corners
+/// exactly, as the stitch matches them within `1e-5`.
 ///
 /// # Errors
 /// Those of the line segments, of the face builder and of the stitching.
-fn planar_polyhedron(k: &mut Kernel, faces: &[Vec<Point3>]) -> Result<Brep> {
+pub fn planar_polyhedron(k: &mut Kernel, faces: &[Vec<Point3>]) -> Result<Brep> {
     let tol = 1.0e-5;
 
     // `new SmBrep()`: the B-rep and its infinite void region
