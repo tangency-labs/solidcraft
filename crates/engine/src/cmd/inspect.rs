@@ -1500,9 +1500,10 @@ fn model_faces(s: &mut Session, p: &Value) -> Result<Value> {
 pub(super) fn face_rows(b: &solidcraft_doc::ModelBody) -> Result<Vec<ModelFace>> {
     let names = solidcraft_doc::naming::face_names(b);
     let tol = (b.body.size() * 2e-3).max(1e-3);
+    // The body keeps the centroids measured here, which the spots start from.
+    let faces = b.body.faces(tol)?;
     let spots = solidcraft_doc::naming::face_spots(b);
-    Ok(b.body
-        .faces(tol)?
+    Ok(faces
         .iter()
         .map(|f| {
             let spot = spots.get(f.index).copied().flatten();

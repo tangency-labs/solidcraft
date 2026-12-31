@@ -437,7 +437,7 @@ fn points_inside(body: &Body, faces: &[usize]) -> Option<Vec<Vec3>> {
     found.and_then(|found| found.into_iter().map(|at| at.map(|(point, _)| point)).collect()).or_else(|| {
         // A face the kernel gives no point with a normal in: each face's own point instead.
         let shown = crate::ModelBody::new(String::new(), body.clone(), 0);
-        faces.iter().map(|&face| crate::naming::face_spot(&shown, face).map(|spot| spot.point)).collect()
+        crate::naming::face_spots_of(&shown, faces).into_iter().map(|spot| spot.map(|spot| spot.point)).collect()
     })
 }
 

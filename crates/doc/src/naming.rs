@@ -2396,50 +2396,47 @@ pub struct FaceSpot {
 
 /// Where face `index` of `b` is (`None`: the kernel has no point of it).
 pub fn face_spot(b: &ModelBody, index: usize) -> Option<FaceSpot> {
-    let centre = b.body.face_centroid(index).ok().flatten().map(|(_, centre)| centre);
-    spots(b, &[(index, centre)]).pop().flatten()
+    face_spots_of(b, &[index]).pop().flatten()
 }
 
 /// [`face_spot`] of every face of a body, in canonical order.
 pub fn face_spots(b: &ModelBody) -> Vec<Option<FaceSpot>> {
-    // Measured together here, each as `face_centroid` measures it alone.
-    let measured = b.body.faces((b.body.size() * 2e-3).max(1e-3)).unwrap_or_default();
-    let centre = |face: usize| measured.get(face).filter(|f| f.area > 0.0).map(|f| f.centroid);
-    spots(b, &(0..b.body.face_count()).map(|face| (face, centre(face))).collect::<Vec<_>>())
+    face_spots_of(b, &(0..b.body.face_count()).collect::<Vec<_>>())
 }
 
-/// Where each of `faces` of `b`, given with its centroid, is: a point of the exact face where the
-/// exact body finds no other, never one of the display mesh. That is the first of these:
-/// - the face's centroid, on its plane, cylinder, cone, sphere or torus, clear of every other face by
-///   a pick's reach (it can lie in a hole of the face, or on a cylinder's axis);
+/// Where each of `faces` of `b` is ([`face_spot`]), asked of the kernel together: a point of the exact
+/// face where the exact body finds no other, never one of the display mesh. That is the first of these:
+/// - the centroid of a plane, cylinder, cone, sphere or torus face, taken onto it, clear of every
+///   other face by a pick's reach (it can lie in a hole of the face, or on a cylinder's axis);
 /// - the kernel's point inside the face;
 /// - one of the kernel's points over the face ([`point_over`]): another solid's face can lie at the
 ///   point inside, and the point inside a small corner patch can lie off it (#44686).
 ///
 /// A face with none of them (a solid's face that lies on another's with all of its area) keeps the
 /// point inside it. A mesh body's one face has a point on its largest triangle.
-fn spots(b: &ModelBody, faces: &[(usize, Option<Vec3>)]) -> Vec<Option<FaceSpot>> {
-    let mut spots: Vec<(Option<Vec3>, Option<solidcraft_kernel::FaceSurface>)> =
-        faces.iter().map(|(face, _)| (None, solidcraft_kernel::face_surface(&b.body, *face))).collect();
-    if !b.body.is_mesh() {
-        let centres: Vec<(usize, Vec3)> =
-            faces.iter().zip(&spots).filter_map(|((face, centre), (_, surface))| Some((*face, surface.as_ref()?.nearest((*centre)?)?))).collect();
-        let mut clear = alone(b, &centres, (b.body.size() * 1e-3).max(1e-3)).into_iter().peekable();
-        for ((face, _), (point, _)) in faces.iter().zip(&mut spots) {
-            *point = clear.next_if(|(at, _)| at == face).map(|(_, p)| p);
+pub fn face_spots_of(b: &ModelBody, faces: &[usize]) -> Vec<Option<FaceSpot>> {
+    let surfaces: Vec<_> = faces.iter().map(|&face| solidcraft_kernel::face_surface(&b.body, face)).collect();
+    let centre = |(&face, surface): (&usize, &Option<solidcraft_kernel::FaceSurface>)| {
+        let on = surface.as_ref().filter(|_| !b.body.is_mesh())?;
+        Some((face, on.nearest(b.body.face_centroid(face).ok()??.1)?))
+    };
+    let centres: Vec<(usize, Vec3)> = faces.iter().zip(&surfaces).filter_map(centre).collect();
+    let mut points: HashMap<usize, Vec3> = alone(b, &centres, (b.body.size() * 1e-3).max(1e-3)).into_iter().collect();
+    let left: Vec<usize> = faces.iter().copied().filter(|face| !points.contains_key(face)).collect();
+    let inside = points_inside(b, &left);
+    points.extend(alone(b, &inside, b.body.tolerance()));
+    let over = std::cell::OnceCell::new();
+    for face in left {
+        if !points.contains_key(&face)
+            && let Some(point) = point_over(b, face, over.get_or_init(|| points_over(b)))
+        {
+            points.insert(face, point);
         }
     }
-    let left: Vec<usize> = faces.iter().zip(&spots).filter(|(_, (point, _))| point.is_none()).map(|((face, _), _)| *face).collect();
-    let inside = points_inside(b, &left);
-    let mut picks = alone(b, &inside, b.body.tolerance()).into_iter().peekable();
-    let mut inside = inside.into_iter().peekable();
-    let over = std::cell::OnceCell::new();
-    for ((face, _), (point, _)) in faces.iter().zip(&mut spots).filter(|(_, (point, _))| point.is_none()) {
-        let inside = inside.next_if(|(at, _)| at == face).map(|(_, p)| p);
-        let pick = picks.next_if(|(at, _)| at == face).map(|(_, p)| p);
-        *point = pick.or_else(|| point_over(b, *face, over.get_or_init(|| points_over(b)))).or(inside);
+    for (face, point) in inside {
+        points.entry(face).or_insert(point);
     }
-    spots.into_iter().map(|(point, surface)| Some(FaceSpot { point: point?, surface })).collect()
+    faces.iter().zip(surfaces).map(|(face, surface)| Some(FaceSpot { point: *points.get(face)?, surface })).collect()
 }
 
 /// Those of the points `at`, each with its face, where the exact body has that face and no other
@@ -2521,7 +2518,9 @@ pub fn named_face_picks<'a>(st: &ModelState, body: Option<&str>, requested: &[&'
         return HashMap::new();
     }
     // (before the probe, which nothing may call back into the kernel under)
-    let spots: HashMap<usize, FaceSpot> = faces.values().filter_map(|&face| Some((face, face_spot(b, face)?))).collect();
+    let named: Vec<usize> = faces.values().copied().collect();
+    let spots: HashMap<usize, FaceSpot> =
+        named.iter().copied().zip(face_spots_of(b, &named)).filter_map(|(face, spot)| Some((face, spot?))).collect();
     // Check the analytic spots against the actual trimmed faces in one kernel session.
     // A spot off the face or without an analytic surface still needs named_face_point's
     // full projection.
