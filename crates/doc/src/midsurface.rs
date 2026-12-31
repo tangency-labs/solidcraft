@@ -9258,13 +9258,15 @@ pub(crate) mod tests {
 
         use super::array;
 
-        /// It answers its topology, its queries, its surfaces and its edges' curves as `own` does
-        /// (each face's exact surface from `surfaces`), and refuses its record.
+        /// It answers its topology, its queries, its surfaces, the points on its faces and its edges'
+        /// curves as `own` does (each face's exact surface from `surfaces`, each edge's exact curve
+        /// from `edges`), and refuses its record.
         #[derive(Debug)]
         struct Held {
             own: Body,
             asked: Body,
             surfaces: Vec<FaceExact>,
+            edges: Vec<EdgeExact>,
         }
 
         /// `b`, held without a record.
@@ -9274,8 +9276,17 @@ pub(crate) mod tests {
 
         /// [`hold`], its faces said to lie on `surfaces`.
         pub(crate) fn hold_on(b: &Body, surfaces: Vec<FaceExact>) -> Body {
+            held(b, surfaces, (0..b.edge_count()).map(|e| b.edge_exact(e).unwrap()).collect())
+        }
+
+        /// [`hold`], its edges said to lie on `edges`.
+        pub(crate) fn hold_along(b: &Body, edges: Vec<EdgeExact>) -> Body {
+            held(b, (0..b.face_count()).map(|f| b.face_exact(f).unwrap()).collect(), edges)
+        }
+
+        fn held(b: &Body, surfaces: Vec<FaceExact>, edges: Vec<EdgeExact>) -> Body {
             let asked = crate::sheet_surface_shadow::tests::sampled_once::hold(b, true);
-            Body::held(std::sync::Arc::new(Held { own: b.clone(), asked, surfaces }))
+            Body::held(std::sync::Arc::new(Held { own: b.clone(), asked, surfaces, edges }))
         }
 
         fn ix(id: u64) -> Option<usize> {
@@ -9321,7 +9332,11 @@ pub(crate) mod tests {
                 self.own.vertex_point(ix(vertex)?).map(|p| Ok(array(p)))
             }
             fn edge_curve(&self, edge: u64) -> Option<Result<Box<dyn HeldCurve>, BackendError>> {
-                Some(Ok(Box::new(Along(self.own.edge_exact(ix(edge)?)?))))
+                Some(Ok(Box::new(Along(self.edges.get(ix(edge)?)?.clone()))))
+            }
+            fn point_on_face(&self, face: u64, point: [f64; 3], tolerance: f64) -> Option<Result<Option<[f64; 3]>, BackendError>> {
+                let found = self.own.point_lies_on_face(ix(face)?, point.into(), tolerance);
+                Some(found.map(|p| p.map(array)).map_err(|e| BackendError::Failed(e.to_string())))
             }
             fn edge_tolerance(&self, edge: u64) -> Option<Result<f64, BackendError>> {
                 self.own.edge_tolerance(ix(edge)?).map(Ok)

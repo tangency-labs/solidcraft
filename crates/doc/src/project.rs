@@ -9619,6 +9619,90 @@ mod projection_cache_tests {
         assert!(edge_curves(None, 0).is_empty());
     }
 
+    /// Lines dropped onto the top of a 20 mm block with a bore of radius 5 through its middle: one is
+    /// kept, left out or refused by the edges it crosses. A body another kernel holds answers the same
+    /// from its own edges, with no record made of it (#42580), however its kernel measures along them.
+    #[test]
+    #[cfg(feature = "solidcore")]
+    fn a_dropped_line_is_checked_against_the_edges_of_a_body_from_any_kernel() {
+        use crate::kernel::{Body, BoolOp, boolean, box_solid, cylinder};
+        use crate::midsurface::tests::no_record;
+        use crate::sheet_surface_shadow::tests::sampled_once::{Gives, hold_giving};
+        use solidcraft_kernel::api::{EdgeExact, record::brep::Curve};
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Now {
+            Kept,
+            LeftOut,
+            Refused,
+        }
+        let block = box_solid(Vec3::new(-10.0, -10.0, 0.0), Vec3::new(10.0, 10.0, 20.0)).unwrap();
+        let bore = cylinder(Vec3::new(0.0, 0.0, -1.0), Vec3::Z, 5.0, 22.0).unwrap();
+        let bored = boolean(&block, &bore, BoolOp::Cut).unwrap().unwrap();
+        let top = (0..bored.face_count()).find(|f| matches!(bored.point_lies_on_face(*f, Vec3::new(8.0, 8.0, 20.0), 1e-6), Ok(Some(_)))).unwrap();
+        // Its outline of four lines and the bore's rim.
+        assert_eq!(bored.topology().face_edge_loops(top).unwrap().iter().map(Vec::len).sum::<usize>(), 5);
+        let line = |[x0, x1]: [f64; 2], y: f64| (Curve::Line { start: [x0, y, 20.0], end: [x1, y, 20.0] }, [0.0, 1.0]);
+        let drop = |body: &Body, curve: &(Curve, [f64; 2])| {
+            on_face(&crate::ModelBody::new("Part".into(), body.clone(), 1), top as u32, vec![curve.clone()], 40.0)
+        };
+        let runs = [
+            ([-9.0, 9.0], 8.0, Now::Kept),
+            ([6.0, 9.0], 0.0, Now::Kept),
+            ([-4.0, 4.0], 0.0, Now::LeftOut),
+            ([11.0, 15.0], 0.0, Now::LeftOut),
+            // Across the bore, its middle in the bore; then with both ends and its middle on the face.
+            ([-9.0, 9.0], 0.0, Now::Refused),
+            ([-3.5, 9.9], 4.0, Now::Refused),
+            // Over the side at x = 10, on either half of that edge, its middle off the face.
+            ([9.0, 30.0], 8.0, Now::Refused),
+            ([9.0, 30.0], -8.0, Now::Refused),
+        ];
+        // The outline's lines as another kernel may give them: from the start to the middle, the edge
+        // running on to twice that.
+        let half = |e: EdgeExact| match e {
+            EdgeExact { curve: Curve::Line { start, end }, form: None, interval: [0.0, 1.0] } => {
+                let middle = std::array::from_fn(|i| 0.5 * (start[i] + end[i]));
+                EdgeExact { curve: Curve::Line { start, end: middle }, form: None, interval: [0.0, 2.0] }
+            }
+            other => other,
+        };
+        let given: Vec<EdgeExact> = (0..bored.edge_count()).map(|e| bored.edge_exact(e).unwrap()).collect();
+        let halved: Vec<EdgeExact> = given.iter().cloned().map(half).collect();
+        assert!(halved.iter().filter(|e| e.interval == [0.0, 2.0]).count() >= 4, "{given:?}");
+        let (held, other) = (no_record::hold(&bored), no_record::hold_along(&bored, halved));
+        for (what, body) in [("solidcore's", &bored), ("held", &held), ("held, its lines given to their middles", &other)] {
+            for (span, y, want) in runs {
+                let curve = line(span, y);
+                let found = drop(body, &curve);
+                let now = match &found {
+                    Ok(kept) if kept.is_empty() => Now::LeftOut,
+                    Ok(kept) => {
+                        assert_eq!(kept.as_slice(), std::slice::from_ref(&curve), "{what}");
+                        Now::Kept
+                    }
+                    Err(e) => {
+                        assert!(e.to_string().contains("runs off the face's edge"), "{what}, {span:?} at {y}: {e}");
+                        Now::Refused
+                    }
+                };
+                assert_eq!(now, want, "{what}, {span:?} at {y}: {found:?}");
+            }
+        }
+        for body in [&held, &other] {
+            assert_eq!(body.held_record_reads(), Some((false, 0)), "{:?}", crate::kernel::record_reads().sites);
+        }
+        // A kernel that gives neither an edge's curve nor a record: the line is refused, never kept
+        // unchecked. A mesh body has no exact edges.
+        let across = line([-3.5, 9.9], 4.0);
+        let unread = hold_giving(&bored, Gives { curves: false, record: false, ..Gives::ALL });
+        let at = [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z];
+        let mesh = solidcraft_kernel::mesh_body(&at, &[[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]]).unwrap();
+        for (body, why) in [(&unread, "can't be read"), (&mesh, "mesh bodies")] {
+            let refused = drop(body, &across).unwrap_err().to_string();
+            assert!(refused.contains("dropped curve: ") && refused.contains(why), "{refused}");
+        }
+    }
+
     #[test]
     fn projection_cache_uses_weak_body_keys_and_enforces_byte_budget() {
         // 1. Entries in global `CACHE` must hit while the model lives and drop the body cleanly
