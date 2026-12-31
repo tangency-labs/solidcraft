@@ -1430,7 +1430,7 @@ pub(crate) fn export_step(app: &mut SolveApp, named_selections: bool, pmi: bool,
     app.pick_save(&name, &["step"], move |app, path| {
         if let Some(path) = path {
             let params = StepOptions::of(app, named_selections, pmi, edition, sketch_curves).params(&app.session);
-            crate::file_load::export_command(app, &path, "file.export_step", params, true);
+            crate::file_load::export_command(app, &path, "file.export_step", params, true, crate::file_load::ExportReport::File);
         }
     });
 }
@@ -2013,20 +2013,35 @@ fn open_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, available: Rect, folded: R
 /// open, the one whose tap opened them included. `None` once a mouse has left the window.
 fn pointer_or_last_touch(ctx: &egui::Context) -> Option<egui::Pos2> {
     let id = egui::Id::unique("sc_ribbon_last_touch");
-    let (pointer, touch) = ctx.input(|i| {
-        let touch = i.events.iter().rev().find_map(|e| match e {
-            egui::Event::Touch { pos, .. } => Some(*pos),
-            _ => None,
-        });
-        (i.pointer.latest_pos(), touch)
+    let mut last_touch = ctx.data(|d| d.get_temp::<egui::Pos2>(id));
+    let pointer = ctx.input(|i| {
+        let pointer = i.pointer.latest_pos();
+        let mut finger_down = i.any_touches();
+        if pointer.is_some() && !finger_down {
+            // A mouse has taken over from the finger.
+            last_touch = None;
+        }
+        // In order, as a mouse can come and leave the window within one frame. A finger moves the
+        // pointer too, but only while it is down, or to the place where it was lifted.
+        for event in &i.events {
+            match event {
+                egui::Event::Touch { phase, pos, .. } => {
+                    finger_down = matches!(phase, egui::TouchPhase::Start | egui::TouchPhase::Move);
+                    last_touch = Some(*pos);
+                }
+                egui::Event::PointerMoved(to) if !finger_down && last_touch != Some(*to) => last_touch = None,
+                _ => {}
+            }
+        }
+        pointer
     });
-    if let Some(at) = touch {
-        ctx.data_mut(|d| d.insert_temp(id, at));
-    } else if pointer.is_some() && !ctx.input(|i| i.any_touches()) {
-        // A mouse has taken over from the finger.
-        ctx.data_mut(|d| d.remove::<egui::Pos2>(id));
-    }
-    pointer.or_else(|| ctx.data(|d| d.get_temp(id)))
+    ctx.data_mut(|d| match last_touch {
+        Some(at) => {
+            d.insert_temp(id, at);
+        }
+        None => d.remove::<egui::Pos2>(id),
+    });
+    pointer.or(last_touch)
 }
 
 /// One ribbon button as SolidCraft sees it: the command pinned there, the one a click runs (a
@@ -6496,6 +6511,97 @@ mod header_report_tests {
         assert_eq!(told(&h), ours);
     }
 
+    /// A part turning on a grounded one, with no effort or velocity given for its joint: a robot
+    /// whose URDF has something to warn about. The exports go to the folder returned.
+    fn jointed_pair(h: &mut crate::scenario::Harness) -> std::path::PathBuf {
+        for (name, x) in [("H", 0), ("A", 20)] {
+            h.app.run("component.activate", json!({"component": "root"})).unwrap();
+            h.app.run("component.create", json!({"name": name})).unwrap();
+            h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]})).unwrap();
+        }
+        let (a, b) = (json!({"occurrence": "H:1", "face": [5, 5, 10]}), json!({"occurrence": "A:1", "face": [25, 5, 0]}));
+        h.app.run("joint.create", json!({"type": "revolute", "a": a, "b": b, "name": "Hinge"})).unwrap();
+        let out = h.dir.join("robots");
+        std::fs::create_dir_all(&out).unwrap();
+        out
+    }
+
+    /// The Export button of Export SDF Model (`sdf`) or of Export URDF with Options, the file
+    /// chosen being `file`, until the export is held on the file worker. Sending lets it go on.
+    fn held_robot_export(h: &mut crate::scenario::Harness, file: &std::path::Path, sdf: bool) -> std::sync::mpsc::Sender<()> {
+        answers(h, &[file]);
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        h.app.file_load.worker_gate = Some((started_tx, release_rx));
+        h.app.messages.clear();
+        if sdf {
+            crate::dialogs_sdf::run(&mut h.app, &crate::dialogs_sdf::SdfExport::default()).unwrap();
+        } else {
+            crate::dialogs_urdf::run(&mut h.app, &crate::dialogs_urdf::UrdfExport::default()).unwrap();
+        }
+        held_export(h, &started);
+        release
+    }
+
+    /// Export URDF with Options and Export SDF Model are written on the file worker as File ›
+    /// Export is (#39406): the window goes on drawing meanwhile, and the file, the status line,
+    /// Messages and the log line are those of the same command run on the window.
+    #[test]
+    fn urdf_with_options_and_sdf_are_written_off_the_window_as_the_window_wrote_them() {
+        let mut h = crate::scenario::Harness::new();
+        let out = jointed_pair(&mut h);
+        let folder = out.join("Robot");
+        for (chosen, written, sdf) in [("arm.urdf", out.join("arm.urdf"), false), ("Robot.sdf", folder.join("model.sdf"), true)] {
+            let file = out.join(chosen);
+            let release = held_robot_export(&mut h, &file, sdf);
+            h.frames(3);
+            assert!(h.app.file_load.busy() && !written.exists(), "{chosen}: the window draws while the file is still to be written");
+            release.send(()).unwrap();
+            h.settle();
+            let bytes = std::fs::read(&written).unwrap();
+            let ours = told(&h);
+            let (line, error) = ours.0.clone().expect("a status line");
+            if sdf {
+                // The folder made, not the name typed.
+                assert!(line.contains(&*folder.to_string_lossy()) && !line.contains(chosen) && !error, "{line}");
+            } else {
+                assert!(line.starts_with("Exported ") && error, "a warning: {line}");
+                assert!(h.app.session.log.iter().any(|l| l.starts_with("URDF: joint effort")), "each warning in the output");
+            }
+
+            h.app.messages.clear();
+            let path = file.to_string_lossy().into_owned();
+            if sdf {
+                let params = crate::dialogs_sdf::params(&crate::dialogs_sdf::SdfExport::default(), &path);
+                let result = h.app.run("file.export", params).unwrap();
+                exported(&mut h.app, &folder.to_string_lossy(), &result, false);
+            } else {
+                let params = crate::dialogs_urdf::params(&crate::dialogs_urdf::UrdfExport::default(), &path).unwrap();
+                let result = h.app.run("file.export", params).unwrap();
+                crate::dialogs_urdf::report(&mut h.app, &path, &result);
+            }
+            h.settle();
+            assert_eq!(std::fs::read(&written).unwrap(), bytes, "{chosen}: the bytes written on the window");
+            assert_eq!(told(&h), ours, "{chosen}");
+        }
+    }
+
+    /// Cancel stops both as it stops File › Export: nothing is written and nothing says it was.
+    #[test]
+    fn cancelling_urdf_with_options_or_sdf_writes_nothing() {
+        let mut h = crate::scenario::Harness::new();
+        let out = jointed_pair(&mut h);
+        for (chosen, sdf) in [("arm.urdf", false), ("Robot", true)] {
+            let release = held_robot_export(&mut h, &out.join(chosen), sdf);
+            h.app.file_load.cancel();
+            release.send(()).unwrap();
+            h.settle();
+            assert!(h.app.file_load.idle());
+            assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0, "{chosen}: nothing written");
+            assert!(!h.app.messages.iter().any(|m| m.text.starts_with("Exported ")), "{chosen}");
+        }
+    }
+
     /// A second export asked for while the first is written waits its turn and is written after it;
     /// one that fails says on the status line, in Messages and in the log what main said (#29139).
     #[test]
@@ -8274,6 +8380,12 @@ mod dropdown_toggle_tests {
                 h.frame_with(vec![egui::Event::PointerGone]);
                 h.frames(2);
                 assert!(!h.app.ui.ribbon_open, "{layout}, quick: {quick}: the mouse leaving the window closes the panels");
+
+                tap(&mut h, tab);
+                assert!(h.app.ui.ribbon_open, "{layout}, quick: {quick}: a finger opens them after a mouse");
+                h.frame_with(vec![egui::Event::PointerMoved(tab + egui::vec2(2.0, 0.0)), egui::Event::PointerGone]);
+                h.frames(2);
+                assert!(!h.app.ui.ribbon_open, "{layout}, quick: {quick}: a mouse that comes and leaves in one frame closes the panels");
             }
         }
     }

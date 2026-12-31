@@ -157,7 +157,11 @@ impl Notices {
                 if app.offers_undo() {
                     n.action("undo", message("Undo"), ActionRef::Command { id: "edit.undo".into(), params: Some(serde_json::json!({})) }, None, None);
                 } else {
-                    if app.offers_rebuilt() {
+                    if let Some(offer) = crate::dim_view::DrivingOffer::current(app) {
+                        let label =
+                            Text::Msg { id: MessageId("sketch.make_driving".into()), args: [("name".into(), Arg::Text(offer.name.clone()))].into() };
+                        n.respond("make_driving", label, primary, Some(message("sketch.make_driving_tip")));
+                    } else if app.offers_rebuilt() {
                         // (a weld's bead is kept by no features)
                         let tip = (!app.session.kept_as_saved().is_empty()).then(|| message("kept_body.use_rebuilt_tip"));
                         n.respond("use_rebuilt", message("cmd.timeline.use_rebuilt"), primary, tip);
@@ -347,6 +351,10 @@ fn respond(app: &mut SolveApp, id: &NodeId, button: &str) -> Outcome {
                 crate::toolbar::save_as_named(app, &name, solidcraft_engine::io::DESIGN_EXT);
             }
         }
+        ("status", "make_driving") => match crate::dim_view::DrivingOffer::accept(app) {
+            Ok(()) => undo = UndoClass::Document,
+            Err(error) => app.set_status(error, true),
+        },
         ("status", "use_rebuilt") => {
             let offered = app.offers_rebuilt();
             app.status = None;

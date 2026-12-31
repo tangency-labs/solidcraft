@@ -70,6 +70,7 @@ const ON_THE_WINDOW: &[(&str, &str)] = &[
     ("annotation.frame.inspect", "one annotation's record"),
     ("form.prototype.inspect", "the form prototype's record"),
     // Lists of records, catalogs and settings: nothing computed.
+    ("annotation.datum_system.list", "groups saved datum references and lists their frames without reading geometry"),
     ("annotation.list", "lists records"),
     ("annotation.plane.list", "lists records"),
     ("appearance.list", "lists records"),
@@ -327,6 +328,7 @@ fn long_readings_sent_alone_are_answered_from_a_copy_as_on_the_window() {
         ("inspect.fastener_rationalize", json!({})),
         ("inspect.minimum_radius", json!({})),
         ("inspect.silhouette", json!({"rows": 32})),
+        ("inspect.section.curves", json!({"bodies": ["A", "A (2)"], "planes": [{"plane": "XY", "at": 5}]})),
         ("inspect.section.measure", json!({"plane": "XY", "at": 5})),
         ("measurement.list", json!({})),
     ];

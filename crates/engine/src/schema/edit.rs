@@ -261,10 +261,6 @@ fn require_any(schema: &mut Schema, keys: &[&str]) {
     schema.insert("anyOf".into(), Value::Array(branches));
 }
 
-fn feature_required(schema: &mut Schema) {
-    require(schema, "feature");
-}
-
 fn feature_and_name_required(schema: &mut Schema) {
     require(schema, "feature");
     require(schema, "name");
@@ -277,6 +273,10 @@ fn feature_and_set_required(schema: &mut Schema) {
 
 fn delete_needs_a_target(schema: &mut Schema) {
     require_any(schema, &["feature", "features", "groups"]);
+}
+
+fn dependents_needs_a_target(schema: &mut Schema) {
+    require_any(schema, &["feature", "features"]);
 }
 
 fn suppress_needs_a_target(schema: &mut Schema) {
@@ -630,6 +630,10 @@ pub struct TimelineDeleteParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "FolderIds")]
     pub groups: Option<FolderIds>,
+    /// With the history rolled back, check only the features before the marker: the ones after it
+    /// are not built, and `unchecked` names them. Default: false, the whole history is checked.
+    #[serde(default)]
+    pub to_marker: Option<bool>,
 }
 
 /// What `timeline.delete` returns.
@@ -658,6 +662,9 @@ pub struct TimelineDeleteResult {
     /// are none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failing_joints: Option<Vec<super::joints::JointProblem>>,
+    /// The features after the marker that `to_marker` left unchecked. Left out when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unchecked: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -814,25 +821,35 @@ pub struct TimelineMarkerResult {
     pub param_warnings: Vec<String>,
 }
 
-/// What would go with a feature if it were deleted, and which later features would fail
-/// without it. Nothing is changed.
+/// What would go with a feature, or with several deleted together, and which later features would
+/// fail without them. Nothing is changed. Give `feature`, `features` or both.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields, transform = feature_required)]
+#[schemars(deny_unknown_fields, transform = dependents_needs_a_target)]
 pub struct TimelineDependentsParams {
-    // Optional in the type and required in the schema (`feature_required`).
     /// The feature, by id or name.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "FeatureRef")]
     pub feature: Option<FeatureRef>,
+    /// Features checked as one delete, by name or id: one name, or a list. `null` is read as
+    /// absent.
+    #[serde(default)]
+    pub features: Option<FeatureKeys>,
+    /// With the history rolled back, check only the features before the marker: the ones after it
+    /// are not built, and `unchecked` names them. Default: false, the whole history is checked.
+    #[serde(default)]
+    pub to_marker: Option<bool>,
 }
 
 /// What `timeline.dependents` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct TimelineDependentsResult {
-    /// The names of the other features that deleting it would delete too.
+    /// The names of the other features that deleting it, or them, would delete too.
     pub deleted_with_it: Vec<String>,
-    /// The names of the features that work now and would fail without it.
+    /// The names of the features that work now and would fail without it, or them.
     pub would_fail: Vec<String>,
+    /// The features after the marker that `to_marker` left unchecked. Left out when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unchecked: Vec<String>,
     /// The names of the canvases that take their size and place from a sketch that would go. They
     /// stay in the design, at the size and place set by hand. Left out when none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -982,6 +999,10 @@ pub struct TimelineEditResult {
     /// are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failing_joints: Vec<super::joints::JointProblem>,
+    /// That a join kept pieces that only touch as separate bodies, with the edit that makes them
+    /// one body, as the reply of a new feature says it. Absent when it kept none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<super::features::FeatureNotice>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1234,6 +1255,10 @@ pub struct FeatureInfo {
     /// An informational message when a hole's start moved to the first face.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// That a join kept pieces that only touch as separate bodies, with the edit that makes them
+    /// one body, as the reply of a new feature says it. Absent when it kept none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice: Option<super::features::FeatureNotice>,
     /// What the last build of the feature counted, for features that keep a report (Living
     /// Hinge: the fields of its create reply, slots to band_width_mm); absent for the others.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2111,6 +2136,10 @@ pub struct TimelineRedefined {
     /// still read one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// That a join kept pieces that only touch as separate bodies, with the edit that makes them
+    /// one body, as the reply of a new feature says it. Absent when it kept none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<super::features::FeatureNotice>,
     /// An Endplate Connector's picked ends that don't fit it (by their place in `faces`), and why.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_out: Vec<super::end_plate::LeftOut>,
@@ -2262,13 +2291,13 @@ mod tests {
         assert_keys(input_schema_for::<CheckpointParams>(), &["held", "internal"]);
         assert_keys(input_schema_for::<RestoreCheckpointParams>(), &["checkpoint", "expected_revision", "forget", "keep"]);
         assert_keys(input_schema_for::<TimelineComputeAllParams>(), &[]);
-        assert_keys(input_schema_for::<TimelineDeleteParams>(), &["feature", "features", "groups"]);
+        assert_keys(input_schema_for::<TimelineDeleteParams>(), &["feature", "features", "groups", "to_marker"]);
         assert_keys(input_schema_for::<TimelineRenameParams>(), &["feature", "name"]);
         assert_keys(input_schema_for::<super::TimelineUseRebuiltParams>(), &["bodies"]);
         assert_keys(input_schema_for::<TimelineRollbackParams>(), &["feature", "position"]);
         assert_keys(input_schema_for::<TimelineRollToParams>(), &["feature", "position"]);
         assert_keys(input_schema_for::<TimelineStepParams>(), &[]);
-        assert_keys(input_schema_for::<TimelineDependentsParams>(), &["feature"]);
+        assert_keys(input_schema_for::<TimelineDependentsParams>(), &["feature", "features", "to_marker"]);
         assert_keys(input_schema_for::<TimelineSuppressParams>(), &["feature", "features", "groups", "suppressed"]);
         assert_keys(input_schema_for::<TimelineEditParams>(), &["feature", "set"]);
         assert_keys(input_schema_for::<TimelineInspectParams>(), &["feature", "features", "group"]);
