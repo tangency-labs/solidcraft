@@ -1,1 +1,0 @@
-make: an intersection's trace goes on where it bends in from the side of a surface it started along (#36044)

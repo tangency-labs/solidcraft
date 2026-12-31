@@ -758,6 +758,68 @@ fn a_placed_parts_triangles_and_edges_are_uploaded_once_and_a_part_added_alone_a
     }
 }
 
+/// #25519: the edges of a closed body say which faces lie beside them, and its edge colour says it
+/// is drawn solid, so the shader leaves out the edges it hides. A see-through body's colour does
+/// not.
+#[test]
+fn only_a_solid_bodys_edges_may_be_left_out() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("solid.box", json!({"length": 100, "width": 100, "height": 1, "corner": [-50, -50, 0], "operation": "new"})).unwrap();
+    app.run("solid.cylinder", json!({"radius": 20, "height": 10, "base": [0, 0, -10], "operation": "join"})).unwrap();
+    let name = app.session.model.state().bodies[0].name.clone();
+    // The model edges' lines: whether each is sided, and whether its colour is a solid body's.
+    let lines = |app: &SolveApp| {
+        let sc = build_scene(app);
+        let word = |l: &[u8], at: usize| u32::from_le_bytes(l[at..at + 4].try_into().unwrap());
+        let lines: Vec<(bool, bool)> = sc
+            .blocks
+            .iter()
+            .flat_map(|b| b.bytes.lines.as_chunks::<{ crate::gpu::LINE_SIZE }>().0)
+            .map(|l| (word(l, 28) >> 29 == 3, sc.palette.is_solid(crate::gpu::PaletteIndex(word(l, 24)))))
+            .collect();
+        assert!(lines.len() >= 12, "the body's edges are lines of its block: {}", lines.len());
+        lines
+    };
+    let solid = lines(&app);
+    // The boss's far rim has a round face beside it, which can't tell; the plate's and the inner
+    // corner can.
+    assert!(solid.iter().filter(|(sided, _)| *sided).count() > 12, "{solid:?}");
+    assert!(solid.iter().all(|(_, solid)| *solid));
+    app.run("appearance.assign", json!({"bodies": [&name], "color": "#336699", "opacity": 0.5})).unwrap();
+    assert!(lines(&app).iter().all(|(_, solid)| !solid), "a see-through body");
+}
+
+/// The same for a part placed several times, whose copies draw the part's shared edges.
+#[test]
+fn a_placed_solid_parts_shared_edges_may_be_left_out() {
+    let Some(frames) = crate::gpu::OffscreenFrames::new(64, false) else {
+        eprintln!("skipping: no GPU adapter");
+        return;
+    };
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.viewport.gpu = frames.target();
+    app.run("component.create", json!({"name": "Part"})).unwrap();
+    app.run("solid.box", json!({"length": 100, "width": 100, "height": 1, "corner": [-50, -50, 0], "operation": "new"})).unwrap();
+    app.run("solid.cylinder", json!({"radius": 20, "height": 10, "base": [0, 0, -10], "operation": "join"})).unwrap();
+    app.run("component.activate", json!({"component": "root"})).unwrap();
+    app.run("solid.pattern.rectangular", json!({"components": ["Part"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 110})).unwrap();
+    let sc = build_scene(&app);
+    let word = |l: &[u8], at: usize| u32::from_le_bytes(l[at..at + 4].try_into().unwrap());
+    let mut copies = 0;
+    for part in &sc.instanced {
+        let Some(edges) = &part.edges else { continue };
+        for (level, (records, _)) in edges.levels.iter().enumerate() {
+            let flags: Vec<u32> = records.as_chunks::<32>().0.iter().map(|r| word(r, 12)).collect();
+            assert!(flags.iter().filter(|f| *f >> 29 == 3).count() >= 8, "level {level}: {flags:x?}");
+        }
+        for inst in part.instances.as_chunks::<{ crate::gpu::INSTANCE_SIZE }>().0 {
+            copies += 1;
+            assert!(sc.palette.is_solid(crate::gpu::PaletteIndex(word(inst, 52))), "copy {copies}");
+        }
+    }
+    assert!(copies >= 2 || frames.target().is_none_or(|t| !t.edges), "{copies} copies draw shared edges");
+}
+
 /// A body out of the view is left out of its block's draws: two boxes far apart, drawn with
 /// both in view and then with the camera on one of them, draw half the triangles. Skipped
 /// without a GPU adapter.
@@ -1962,6 +2024,75 @@ fn rectangle_snap_to_an_inactive_line_marks_the_actual_reference_point() {
         h.frames(2);
         assert!(crate::sketch_tools::current_snap_labels().is_empty(), "{tool} uses the raw piece under the cursor");
     }
+    // Snapping to the reference line's midpoint or endpoint produces a linked snap argument (#41651),
+    // and clicking creates linked geometry in the active sketch.
+    h.app.start("sketch.line");
+    h.frames(3);
+    h.step(&json!({"move":{"world":[7,-10,0]}})).unwrap();
+    h.frames(2);
+    let proj = super::projection(&h.app, h.app.viewport.rect.unwrap());
+    let mid_snap = super::sketch_point_at(&h.app, &proj, at).unwrap();
+    assert_eq!(mid_snap.1.as_deref(), Some(format!("sketch:{reference}:mid:edge").as_str()));
+    let [ex, ey] = h.at(&json!({"world":[-20,-10,0]})).unwrap();
+    let end_snap = super::sketch_point_at(&h.app, &proj, egui::pos2(ex as f32, ey as f32)).unwrap();
+    assert!(
+        end_snap.1.as_deref().is_some_and(|arg| arg.starts_with(&format!("sketch:{reference}:p:"))),
+        "endpoint snap returns a linked sketch point ref: {end_snap:?}"
+    );
+    // Once the reference line is already projected into the active sketch, snapping to its
+    // midpoint reuses that projected line instead of dropping an unlinked midpoint.
+    h.app.run("sketch.project", json!({"refs":[{"sketch":reference,"curve":"edge"}]})).unwrap();
+    h.frames(2);
+    h.step(&json!({"move":{"world":[7,-10,0]}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"move":[x,y]})).unwrap();
+    h.frames(2);
+    let proj = super::projection(&h.app, h.app.viewport.rect.unwrap());
+    let mid_projected = super::sketch_point_at(&h.app, &proj, at).unwrap();
+    assert!(mid_projected.1.as_deref().is_some_and(|arg| arg.starts_with("mid:")), "midpoint snap reuses the projected curve: {mid_projected:?}");
+}
+
+#[test]
+fn center_circle_on_another_sketch_endpoint_keeps_the_link() {
+    use crate::scenario::Harness;
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Reference"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[-20,-10],[20,-10]],"ids":["edge"],"infer":false})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let working = h.app.run("sketch.create", json!({"plane":"XY","name":"Working"})).unwrap()["sketch"].as_u64().unwrap();
+    crate::prefs::set(&mut h.app, &json!({"snap_points":true})).unwrap();
+    h.app.cam.distance = 100.0;
+    h.settle();
+    h.app.start("sketch.circle.center");
+    h.frames(3);
+    h.step(&json!({"move":{"world":[7,-10,0]}})).unwrap();
+    h.frames(2);
+    let [ex, ey] = h.at(&json!({"world":[-20,-10,0]})).unwrap();
+    h.step(&json!({"move":[ex,ey]})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click":[ex,ey]})).unwrap();
+    h.frames(2);
+    let [rx, ry] = h.at(&json!({"world":[-10,-10,0]})).unwrap();
+    h.step(&json!({"click":[rx,ry]})).unwrap();
+    h.settle();
+    let sk = h.app.session.doc.sketch(working).unwrap();
+    assert!(!sk.links.is_empty(), "circle center snapped to external endpoint creates a projection link");
+    let circle_center = sk.curves.iter().find_map(|c| match c.kind {
+        solidcraft_engine::sketch::CurveKind::Circle { c, .. } => Some(c),
+        _ => None,
+    });
+    let center = circle_center.and_then(|pi| sk.points.get(pi)).expect("circle center point");
+    let linked = center.link.is_some()
+        || sk.constraints.iter().any(|c| {
+            matches!(
+                c.kind,
+                solidcraft_engine::sketch::ConstraintKind::Coincident { p, q }
+                    if (Some(p) == circle_center && sk.points[q].link.is_some())
+                        || (Some(q) == circle_center && sk.points[p].link.is_some())
+            )
+        });
+    assert!(linked, "circle center stays linked to the projected endpoint: {center:?}");
 }
 
 /// A moving camera keeps the thin-edge mask until it has rested: a body crossing the thin-edge
@@ -2148,4 +2279,33 @@ fn a_sketch_curve_blending_into_its_coloured_host_gets_a_halo_and_keeps_its_colo
         assert_eq!(drawn(Some(on_ink), true).0, 0, "dark {dark}: a hidden host changes nothing");
     }
     solidcraft_theme::set_dark(original_dark);
+}
+
+/// Preferences › Sketch › Sketch line thickness draws a sketch's curves thicker, construction
+/// curves and the rim beneath them included, and redraws the sketch when it changes (#12374).
+#[test]
+fn sketch_curves_are_as_thick_as_the_preference_sets_them() {
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    app.run("sketch.line", json!({"points": [[-4, 0], [4, 0]]})).unwrap();
+    app.run("sketch.line", json!({"points": [[-4, 2], [4, 2]], "construction": true})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    // Every width the sketch's lines are drawn at, thinnest first.
+    let widths = |app: &SolveApp| {
+        let scene = super::build_sketch_scene(app, &super::projection(app, rect));
+        let (lines, _) = scene.overlay.as_chunks::<{ crate::gpu::LINE_SIZE }>();
+        let mut widths: Vec<f32> = lines.iter().map(|line| f32::from_le_bytes([line[28], line[29], line[30], line[31]])).collect();
+        widths.sort_by(f32::total_cmp);
+        widths.dedup();
+        widths
+    };
+    crate::prefs::set(&mut app, &json!({"sketch_halo": false, "dimension_rim": false})).unwrap();
+    assert_eq!(widths(&app), [1.2, 2.0], "the default draws the usual widths");
+    let usual = super::sketch_scene_key(&app, &super::projection(&app, rect));
+    crate::prefs::set(&mut app, &json!({"sketch_line_scale": 2.0})).unwrap();
+    assert_eq!(widths(&app), [2.4, 4.0]);
+    assert_ne!(super::sketch_scene_key(&app, &super::projection(&app, rect)), usual, "the change redraws the sketch");
+    crate::prefs::set(&mut app, &json!({"sketch_halo": true})).unwrap();
+    assert_eq!(widths(&app), [2.4, 4.0, 4.4, 6.0], "the rim still shows a pixel on each side");
 }

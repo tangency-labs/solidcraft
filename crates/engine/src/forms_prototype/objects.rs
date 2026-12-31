@@ -185,6 +185,29 @@ impl Form {
         Ok(Some(id))
     }
     pub fn weld_definition(&mut self, other: &crate::doc::forms::Definition, first: [usize; 2], second: [usize; 2]) -> Result<()> {
+        // Weld closes the whole opening of `second`; a match goes only with its own opening.
+        if other.matched_opening()?.is_some_and(|ring| !ring.contains(&second[0])) {
+            return Err(match_would_be_lost("to weld"));
+        }
+        // Joining openings keeps this Form's point numbers.
+        self.weld_other(other, |cage, other| Ok((cage.weld_openings(other, first, second)?, None, ())))
+    }
+    /// Weld of another Form within a distance: its rim points at most `distance` mm from rim points
+    /// of this Form join them. What it joined.
+    pub fn weld_definition_within(
+        &mut self,
+        other: &crate::doc::forms::Definition,
+        distance: f64,
+    ) -> Result<solidcraft_feature_forms::topology_tools::WeldCount> {
+        self.weld_other(other, |cage, other| cage.weld_rims_within(other, distance).map(|(cage, map, count)| (cage, Some(map), count)))
+    }
+    /// Joins another Form's cage, brought into this Form's frame, with `join`, which tells where
+    /// this Form's points went when it renumbers them, and what else it has to say.
+    fn weld_other<T>(
+        &mut self,
+        other: &crate::doc::forms::Definition,
+        join: impl FnOnce(&Cage, &Cage) -> std::result::Result<(Cage, Option<BTreeMap<usize, usize>>, T), solidcraft_feature_forms::SubdivisionError>,
+    ) -> Result<T> {
         if self.hierarchy.is_some() || other.hierarchy.is_some() {
             return Err(error("Weld requires standalone base cages without local refinement"));
         }
@@ -196,18 +219,24 @@ impl Form {
         for p in &mut cage.points {
             *p = self.placement.local_point(other.placement.point(*p));
         }
-        let welded = self.cage.weld_openings(&cage, first, second).map_err(error)?;
-        // Weld closes the whole opening of `second`; a match goes only with its own opening.
-        if other.matched_opening()?.is_some_and(|ring| !ring.contains(&second[0])) {
-            return Err(match_would_be_lost("to weld"));
+        let (cage, map, told) = join(&self.cage, &cage).map_err(error)?;
+        // A match holds its opening by point numbers, and a weld by distance can change the
+        // opening's points while every number stays.
+        if let (Some(matching), Some(map)) = (&self.matching, &map) {
+            let ring = |cage: &Cage| solidcraft_feature_forms::matching::opening(cage, matching.config.edge).ok();
+            if (0..self.cage.points.len()).any(|id| map.get(&id) != Some(&id)) || ring(&self.cage) != ring(&cage) {
+                return Err(error("changing a matched opening's topology requires matching the new opening again"));
+            }
         }
         let mut definition = self.definition();
         if let Some(pipe) = &mut definition.pipe {
             pipe.follow_path = false;
         }
-        definition.symmetry = self.symmetry_found_in(&welded);
-        definition.cage = welded;
-        self.adopt_definition(definition, true, true)
+        definition.symmetry = self.symmetry_found_in(&cage);
+        definition.frozen = self.kept_frozen(&cage, None, definition.symmetry.as_ref(), map.as_ref())?;
+        definition.cage = cage;
+        self.adopt_definition(definition, true, false)?;
+        Ok(told)
     }
     /// The Form's symmetry in a cage that Weld or Unweld made of it: the partners found again by
     /// position, as after every base topology tool. `None` turns symmetry off, which the command's
