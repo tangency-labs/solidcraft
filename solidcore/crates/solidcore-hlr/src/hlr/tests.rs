@@ -9789,3 +9789,30 @@ fn a_point_beside_the_start_of_a_whole_tube_has_its_own_parameters() {
         }
     }
 }
+
+/// A closed profile can have a corner where it starts and ends. A point off the ring beyond that
+/// corner is nearest to the corner itself, from nothing and from either end.
+#[test]
+fn a_point_beyond_the_corner_a_closed_profile_starts_at_is_nearest_to_it() {
+    let at = |r: f64, h: f64| Vec3::new(r, 0., h);
+    let corner = at(8.4537, 0.);
+    let profile = vec![corner, at(11.2791, -2.0841), at(11.6143, 2.9179), corner];
+    let (origin, up) = (Vec3::ZERO, Vec3::new(0., 0., 1.));
+    let turn = [0., std::f64::consts::TAU];
+    let ring = surface::Rev::new(origin, up, None, C3::Polyline(profile), turn).unwrap();
+    let s = S3::Rev(Box::new(ring));
+    let [first, last] = s.domain()[1];
+    for off in [1e-6, 1e-4, 1e-2, 0.26] {
+        for lean in [-0.37, 0., 0.37] {
+            let p = corner + at(-off, lean * off);
+            for hint in [None, Some([0., first]), Some([0., last])] {
+                let uv = s.inverse(p, hint).unwrap();
+                let miss = s.point(uv).dist(corner);
+                assert!(
+                    miss < 1e-12,
+                    "{off} {lean} from {hint:?}: {uv:?}, {miss} away"
+                );
+            }
+        }
+    }
+}
