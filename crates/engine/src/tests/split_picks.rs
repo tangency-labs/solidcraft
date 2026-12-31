@@ -150,7 +150,7 @@ fn a_design_saved_with_the_other_piece_keeps_it() {
     for record in [json!([]), json!([[1, "piece:0"]]), Value::Null] {
         let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
         let split = file["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Split").unwrap();
-        assert_eq!(split["name_kept_by"], json!([[1, "piece:0"], [1, "picked"], [1, "looks:100,0,0"]]));
+        assert_eq!(split["name_kept_by"], json!([[1, "picked"], [1, "piece:0"], [1, "looks:100,0,0"]]));
         if record.is_null() {
             split.as_object_mut().unwrap().remove("name_kept_by");
         } else {
@@ -193,6 +193,65 @@ fn an_edit_of_the_split_picks_again_only_where_it_must() {
     has(&s, "picked again", &left_lifted(40.0));
     redefined(&mut s, 40, -1, Some(Value::Null));
     has(&s, "pick taken away", &right_lifted(40.0));
+}
+
+/// A split made without a pick has recorded its largest piece. Once a pick is taken away, that one has the name
+/// again, as in 0.78.0, and not the piece that is the largest by then.
+#[test]
+fn a_pick_taken_away_leaves_the_piece_the_split_had_before_it() {
+    let mut s = bar(Value::Null);
+    set(&mut s, "C", 70.0);
+    has(&s, "without a pick", &right_lifted(70.0));
+    let pick = |s: &mut Session, at: Value| {
+        run(s, "timeline.edit", json!({"feature": "Split", "set": {"keep_name_at": at}}));
+    };
+    for (at, want) in [(10, left_lifted(70.0)), (85, right_lifted(70.0)), (10, left_lifted(70.0))] {
+        pick(&mut s, json!([at, 15, 5]));
+        has(&s, &format!("picked at x = {at}"), &want);
+    }
+    pick(&mut s, Value::Null);
+    has(&s, "pick taken away", &right_lifted(70.0));
+}
+
+/// An upright surface at x = 30 as the tool, in each of the ways a surface can cut. Its sides swap when it is turned
+/// over (Reverse Normal), so nothing is recorded but for its plane, and the piece at the point keeps the name, as
+/// in 0.78.0. A split without a record is not looked at before each edit.
+#[test]
+fn a_split_by_a_surface_turned_over_goes_by_its_point() {
+    for (tool, by_plane) in
+        [(json!({}), false), (json!({"tool_plane": true}), true), (json!({"tool_sheet": "faces"}), false), (json!({"tool_sheet": "body"}), false)]
+    {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 30, "height": 10, "body_name": "Bar", "name": "Box"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[30, -20], [30, 50]], "ids": ["l1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["l1"], "distance": 40, "body_name": "Wall", "name": "Upright"}));
+        run(&mut s, "solid.move", json!({"bodies": ["Wall"], "translate": [0, 0, -15], "name": "Down"}));
+        run(&mut s, "surface.reverse_normal", json!({"body": "Wall", "name": "Reverse"}));
+        run(&mut s, "timeline.suppress", json!({"feature": "Reverse", "suppressed": true}));
+        let mut params = json!({"body": "Bar", "tool": {"body": "Wall", "point": [30, 5, 5]}, "keep_name_at": [60, 15, 5], "name": "Split"});
+        params.as_object_mut().unwrap().append(&mut tool.as_object().unwrap().clone());
+        run(&mut s, "solid.split_body", params);
+        let right = |s: &Session, when: &str| {
+            let failed: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+            assert!(failed.is_empty(), "{tool}, {when}: {failed:?}");
+            let named = s.model.state().bodies.iter().find(|b| b.name == "Bar").unwrap().measure().unwrap();
+            assert!((named.volume - 21000.0).abs() < 1e-6 && (named.bbox.min.x - 30.0).abs() < 1e-6, "{tool}, {when}: {named:?}");
+        };
+        right(&s, "made");
+        assert_eq!(record(&s).is_some_and(|entries| !entries.is_empty()), by_plane, "{tool}");
+        for off in [false, true, false] {
+            run(&mut s, "timeline.suppress", json!({"feature": "Reverse", "suppressed": off}));
+            right(&s, &format!("not turned over: {off}"));
+            let mut fresh = from_text(&s);
+            right(&fresh, &format!("not turned over: {off}, reopened"));
+            let doc = fresh.doc.clone();
+            crate::cmd::split_picks::settle(&mut fresh);
+            assert!(std::sync::Arc::ptr_eq(&doc, &fresh.doc) && fresh.split_picks_asked.is_empty(), "{tool}");
+        }
+        assert!(s.split_picks_asked.is_empty(), "{tool}");
+    }
 }
 
 /// A copy of the split gives the name to the piece its original does, not to the one at its point.
@@ -341,7 +400,7 @@ fn a_plane_turned_over_upstream_leaves_the_name_on_the_piece_at_the_point() {
     let mut s = bar_by_a_turning_plane(json!("Turning"), [60, 15, 5]);
     has(&s, "made", &right_lifted(30.0));
     let picked = record(&s);
-    assert_eq!(serde_json::to_value(&picked).unwrap(), json!([[1, "piece:0"], [1, "picked"], [1, "looks:100,0,0"]]));
+    assert_eq!(serde_json::to_value(&picked).unwrap(), json!([[1, "picked"], [1, "piece:0"], [1, "looks:100,0,0"]]));
     let check = |s: &Session, when: &str| {
         has(s, when, &right_lifted(30.0));
         has(&from_text(s), &format!("{when}, reopened"), &right_lifted(30.0));
