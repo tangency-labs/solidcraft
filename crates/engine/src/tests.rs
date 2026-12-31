@@ -4100,6 +4100,7 @@ mod stitch_overlapping_solids_saved;
 mod stitch_squeezed_corner_saved;
 mod surface_fillet_arch_saved;
 mod surface_fillet_shelf_saved;
+mod surface_loft_tangent_ends_saved;
 mod surface_offset_apart_saved;
 mod surface_offset_far_saved;
 mod surface_pick_near_edge_end_saved;
