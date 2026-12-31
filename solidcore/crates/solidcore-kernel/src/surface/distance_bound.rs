@@ -31,7 +31,7 @@ use crate::error::query::QueryFailure;
 use crate::geom::certified::above;
 use crate::geom::extent2d::Extent2d;
 use crate::kernel::Kernel;
-use crate::math::Point3;
+use crate::math::{Point3, Vec3};
 use crate::nurbs::knots::BEZIER_POLL_MASK;
 use crate::nurbs::math::{gamma, NOW, NOZ};
 use crate::nurbs::srf_tool::p1::decompose_to_bez_with_poll;
@@ -131,6 +131,50 @@ impl Piece {
         }
         let slack = widen * norm1 + gamma(3) * size * norm1;
         Ok((least - slack, most + slack))
+    }
+
+    /// Its Euclidean control points about the point, a row for each index along `u`.
+    pub(crate) fn control_net(&self) -> Vec<Vec<Vec3>> {
+        let (du, dv) = self.h[3].degrees();
+        let mut points = euclid_points(&self.h)
+            .into_iter()
+            .map(|[x, y, z]| Vec3::new(x, y, z));
+        (0..=du)
+            .map(|_| points.by_ref().take(dv + 1).collect())
+            .collect()
+    }
+
+    /// Its two halves along `u` (or along `v`), in the order of the parameter: one de Casteljau
+    /// level, charged as each of [`Self::quarters`]' two.
+    pub(crate) fn halves(&self, along_u: bool) -> Result<[Self; 2]> {
+        let largest = self
+            .h
+            .iter()
+            .map(Bernstein2::max_abs_coefficient)
+            .fold(0.0_f64, f64::max);
+        let (du, dv) = self.h[3].degrees();
+        let degree = if along_u { du } else { dv };
+        let err = self.err + gamma(2 * degree + 2) * (largest + self.err);
+        let split = |h: &Bernstein2| {
+            if along_u {
+                h.split_u(0.5)
+            } else {
+                h.split_v(0.5)
+            }
+        };
+        let [x, y, z, w] = self.h.each_ref().map(split);
+        let [u0, u1, v0, v1] = self.uv;
+        let (um, vm) = (0.5 * (u0 + u1), 0.5 * (v0 + v1));
+        let (one, other) = if along_u {
+            ([u0, um, v0, v1], [um, u1, v0, v1])
+        } else {
+            ([u0, u1, v0, vm], [u0, u1, vm, v1])
+        };
+        let depth = self.depth + 1;
+        Ok([
+            Self::new([x.0, y.0, z.0, w.0], err, depth, one)?,
+            Self::new([x.1, y.1, z.1, w.1], err, depth, other)?,
+        ])
     }
 
     /// Its four quarters: one de Casteljau level each way, which adds the rounding of a
@@ -1385,6 +1429,71 @@ mod tests {
                             let error = Exact::of(*rounded).sub(reference);
                             le(&error, &Exact::of(quarter.err));
                             le(&Exact::of(-quarter.err), &error);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The same for the halves, along `u` and along `v`, with the rectangle each one covers.
+    #[test]
+    fn halves_enclose_exact_subdivision_coefficients() {
+        fn split(mut c: Vec<Exact>) -> [Vec<Exact>; 2] {
+            let mut ends = [Vec::new(), Vec::new()];
+            while let (Some(a), Some(b)) = (c.first(), c.last()) {
+                ends[0].push(a.clone());
+                ends[1].insert(0, b.clone());
+                c = c.windows(2).map(|w| w[0].add(&w[1]).scale(0.5)).collect();
+            }
+            ends
+        }
+        let mut rng = Samples::new();
+        // more columns than rows, so that the two ways cannot be taken for each other
+        for degree in 1..=3 {
+            let (rows, columns) = (degree + 1, degree + 2);
+            for _ in 0..32 {
+                let h = std::array::from_fn(|_| {
+                    let c = (0..rows * columns).map(|_| rng.mantissa()).collect();
+                    Bernstein2::new(degree, degree + 1, c).unwrap()
+                });
+                let piece = Piece::new(h, 0.0, 0, [0.0, 1.0, 2.0, 4.0]).unwrap();
+                for along_u in [true, false] {
+                    let halves = piece.halves(along_u).unwrap();
+                    let covered = halves.each_ref().map(|half| half.uv);
+                    if along_u {
+                        assert_eq!(covered, [[0.0, 0.5, 2.0, 4.0], [0.5, 1.0, 2.0, 4.0]]);
+                    } else {
+                        assert_eq!(covered, [[0.0, 1.0, 2.0, 3.0], [0.0, 1.0, 3.0, 4.0]]);
+                    }
+                    let (lines, along) = if along_u {
+                        (columns, rows)
+                    } else {
+                        (rows, columns)
+                    };
+                    let index = |line: usize, k: usize| {
+                        if along_u {
+                            k * columns + line
+                        } else {
+                            line * columns + k
+                        }
+                    };
+                    for (axis, whole) in piece.h.iter().enumerate() {
+                        for line in 0..lines {
+                            let exact = split(
+                                (0..along)
+                                    .map(|k| Exact::of(whole.coefficients()[index(line, k)]))
+                                    .collect(),
+                            );
+                            for (half, reference) in halves.iter().zip(&exact) {
+                                assert_eq!(half.depth, 1);
+                                for (k, reference) in reference.iter().enumerate() {
+                                    let got = half.h[axis].coefficients()[index(line, k)];
+                                    let error = Exact::of(got).sub(reference);
+                                    le(&error, &Exact::of(half.err));
+                                    le(&Exact::of(-half.err), &error);
+                                }
+                            }
                         }
                     }
                 }

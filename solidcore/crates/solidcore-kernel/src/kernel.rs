@@ -2103,7 +2103,8 @@ impl WorkCounters {
         self.ssi_leaf_pairs_apart.get()
     }
 
-    /// The pieces that hull test measured, over every pair it was asked about: its work.
+    /// The pairs of pieces that hull test compared, over every leaf pair it was asked about: its
+    /// work.
     #[must_use]
     pub fn ssi_apart_pieces(&self) -> u64 {
         self.ssi_apart_pieces.get()
@@ -3457,7 +3458,7 @@ impl WorkCounters {
             .set(self.ssi_leaf_pairs_apart.get().saturating_add(1));
     }
 
-    /// Counts `n` pieces measured by the leaf pair hull test.
+    /// Counts `n` pairs of pieces compared by the leaf pair hull test.
     pub(crate) fn add_ssi_apart_pieces(&self, n: u64) {
         self.ssi_apart_pieces
             .set(self.ssi_apart_pieces.get().saturating_add(n));
