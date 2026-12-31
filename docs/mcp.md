@@ -558,7 +558,8 @@ the text and the structured copy, which would double what it reads.
 External MCP clients connected to the desktop app can also use:
 
 - `documents {}` lists tabs. `action: "switch"` selects `index`; `"close"` closes it
-  (the active tab if omitted); `"new"` opens an empty design.
+  (the active tab if omitted); `"new"` opens an empty design. A `switch` with no open tab at `index`,
+  and a `new` when no more tabs can open, are refused.
 - `quit_app {}` exits cleanly, avoiding crash recovery on the next launch.
 - `preferences {}` reads the display and unit preferences: `default_units`, `theme`, `language`, `up_axis`, `ui_scale`, `zoom_to_cursor`, `smooth_wheel_zoom` and `show_frame_rate`. Named keys set them and return the updated values.
 - `agent_cursor {}` reads cursor settings; `show`, `speed` (1–5 or `"instant"`), and `follow_camera` change them.
@@ -578,7 +579,7 @@ design left open, and the new one is the client's own.
 
 Until then, and after any other change of tab or of the design shown (`open`, `documents` `new` or
 `switch`, `view.next_tab`, Edit in Place, a `batch` with such a step, such a call that failed or is
-still running), its calls act on the tab shown, as before. Only a call that would drop that tab's
+still running; a `documents` call the app refused changed nothing, so the tab stays), its calls act on the tab shown, as before. Only a call that would drop that tab's
 unsaved changes (a revert, a close with `discard`) is not run
 while several designs are open, until it names the design. An app older than this CLI does not
 refuse such a call, and does not give the new design's id after `new_design` without `new_tab`:
@@ -1012,7 +1013,10 @@ selections with both fields.
 To change a feature after it is made, read its definition with `execute` `timeline.inspect`
 (`{feature}`: id or name) and change fields with `timeline.edit` (`{feature, set}`; e.g.
 `{"extent": {"distance": "30"}}`). The fields per feature type are listed in the book's
-*Solid features* chapter. To read several features in one call, give `timeline.inspect`
+*Solid features* chapter. `timeline.inspect` also gives `created_bodies`, `changed_bodies` and
+`removed_bodies`: the bodies the feature made, changed and removed, from the model just before
+and just after it. They are left out when the feature is rolled back, suppressed or fails.
+To read several features in one call, give `timeline.inspect`
 `{features}`: a list of feature ids, or `"all"`. The reply also gives the design's
 `document_id` and `revision`, as `document.revision` gives them, each feature's `component`,
 and the ids that name no feature in `missing`.

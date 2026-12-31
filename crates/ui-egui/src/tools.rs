@@ -143,6 +143,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "drawing.dimension.compare",
+            reason: "compares the dimensions given with the model and changes nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "occurrence.rename",
             reason: "takes the placement and its new name as parameters",
         })
