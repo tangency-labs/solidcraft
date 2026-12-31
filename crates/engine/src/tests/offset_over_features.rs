@@ -883,7 +883,7 @@ fn a_pad_moved_down_level_with_its_plate_builds_with_a_hole_or_along_an_edge() {
 /// #41831: a plate with a disc about one corner, sketched in one outline, whose side ending on the
 /// disc moves in past the whole of the short bevel at its other end. The disc stays whole. 0.78.0
 /// refused these moves where the side goes far round the disc ("meet nowhere near their edge").
-/// At 13.9 the first plate is still refused here.
+/// Tests run with "Certify geometry" on, where 13.9 is refused, as in 0.77.0.
 ///
 /// The first plate is 50 x 44 x 10, its disc of radius 14 about the origin and its bevel 4 wide. With
 /// its side x = 0 at `d` the plate holds `(50 - d) 44`, and a quarter of the disc less its strip up
