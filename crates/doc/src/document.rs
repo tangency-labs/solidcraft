@@ -8102,8 +8102,9 @@ pub struct Feature {
     /// name. A split by planes whose piece is picked by a point (`keep_name_at`, or the `at` of the one piece it
     /// keeps) records the piece at the point when it was picked (#45358, `lineage::split_pick`): `[id, "picked"]`,
     /// its side of the planes, which way each plane looked then, and of several pieces on that side the faces only
-    /// it has. What it had recorded without a point stays before that. Without the `picked` entry, and by any
-    /// other tool, the point decides.
+    /// it has. What it had recorded without a point stays before that. Where that side is in several pieces later
+    /// and the faces don't tell one, the point decides among those. Without the `picked` entry, and by any
+    /// other tool, it decides among all.
     /// A join an older build made has it stored as its design opens, where the saved bodies tell
     /// which piece kept the name (#37253).
     #[serde(default, skip_serializing_if = "Option::is_none")]

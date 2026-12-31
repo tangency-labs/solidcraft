@@ -51068,7 +51068,7 @@ fn put_name_keeping_piece_first(
     cut: &crate::lineage::SplitCut,
 ) -> Result<usize> {
     let (at, record) = if let Some(point) = point {
-        crate::lineage::split_pick(parts, cut, source, st, f, |parts| named_split_piece(parts, point.0))?
+        crate::lineage::split_pick(parts, cut, source, st, f, |among| named_split_piece(parts, among, point.0))?
     } else {
         let Some((at, record)) = crate::lineage::kept_split_piece(parts, source, st, f) else { return Ok(0) };
         (at, Some(vec![record]))
@@ -51083,10 +51083,12 @@ fn put_name_keeping_piece_first(
 }
 
 /// The place of the piece at the saved point. Inspect the exact material of each solid, or the exact
-/// trimmed faces of an open surface piece.
-fn named_split_piece(parts: &[Traced], point: Vec3) -> Result<usize> {
+/// trimmed faces of an open surface piece. Only the pieces at the places `among` are asked where those are
+/// given, the ones on the side that was picked: the name is theirs, so the first of them has it where the point
+/// is in none.
+fn named_split_piece(parts: &[Traced], among: Option<&[usize]>, point: Vec3) -> Result<usize> {
     let mut matched = None;
-    for (index, part) in parts.iter().enumerate() {
+    for (index, part) in parts.iter().enumerate().filter(|(index, _)| among.is_none_or(|among| among.contains(index))) {
         let body = &part.body;
         let contains =
             if body.is_surface() { body.face_at_point(point)?.is_some() } else { body.classify_point(point)? != kernel::PointClass::Outside };
@@ -51095,6 +51097,7 @@ fn named_split_piece(parts: &[Traced], point: Vec3) -> Result<usize> {
         }
     }
     matched
+        .or_else(|| among.and_then(|among| among.first().copied()))
         .ok_or_else(|| DocError::Invalid("keep_name_at is outside every split piece; choose a point on the piece that should keep the name".into()))
 }
 

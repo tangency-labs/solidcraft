@@ -2694,9 +2694,14 @@ impl SplitCut {
 
 /// The piece of `parts`, what `cut` made of `source`, that Split Body `f` picks by a point, and what
 /// [`crate::Feature::name_kept_by`] stores of it (#45358). Where a record says which piece was at the point when
-/// it was picked, it is that one, wherever the point lies now. The point decides, by `at_point`, where
-/// nothing is recorded, where a plane looks the other way than it did then, and where no one piece is the
-/// recorded one. The record stays as it is then: once the plane is turned back it holds again.
+/// it was picked, it is that one, wherever the point lies now. The point decides, by `at_point`:
+///
+/// - among all pieces where nothing is recorded, where a plane looks the other way than it did then, and where no
+///   piece is on the recorded side;
+/// - among the pieces on the recorded side, whose places it is given, where that side is in several now and the
+///   recorded faces don't tell one. A piece across the plane is not asked, wherever the point lies.
+///
+/// The record stays as it is then: once the plane is turned back it holds again.
 ///
 /// The record is a mark, the piece's side of the tool and which way each plane looked. Of several pieces on that
 /// side only faces the body had can tell it, since the kernel lists them in an order of its own: those that
@@ -2712,18 +2717,21 @@ pub(crate) fn split_pick(
     source: &crate::ModelBody,
     before: &crate::ModelState,
     f: &crate::Feature,
-    at_point: impl FnOnce(&[Traced]) -> crate::Result<usize>,
+    at_point: impl FnOnce(Option<&[usize]>) -> crate::Result<usize>,
 ) -> crate::Result<(usize, Option<Vec<(u64, String)>>)> {
     let record = f.name_kept_by.as_deref().unwrap_or_default();
     if let Some(mark) = pick_mark(f) {
         let pick = record.get(mark + 1..).unwrap_or_default();
-        let at = match recorded_pick(parts, cut, source, before, pick) {
-            Some(at) => at,
-            None => at_point(parts)?,
+        let at = match recorded_side(cut, pick) {
+            Some((beside, faces)) => match piece_with(parts, source, before, &beside, &faces) {
+                Some(at) => at,
+                None => at_point(Some(&beside))?,
+            },
+            None => at_point(None)?,
         };
         return Ok((at, Some(record.to_vec())));
     }
-    let at = at_point(parts)?;
+    let at = at_point(None)?;
     let pick = pick_record(parts, cut, source, before, at);
     Ok((at, pick.map(|pick| record.iter().cloned().chain(pick).collect())))
 }
@@ -2784,8 +2792,10 @@ fn pick_record(parts: &[Traced], cut: &SplitCut, source: &crate::ModelBody, befo
     Some(entries.into_iter().map(|entry| (source.feature, entry)).collect())
 }
 
-/// The place in `parts` of the piece that `pick`, what a record has after the mark, says was picked ([`split_pick`]).
-fn recorded_pick(parts: &[Traced], cut: &SplitCut, source: &crate::ModelBody, before: &crate::ModelState, pick: &[(u64, String)]) -> Option<usize> {
+/// The places of the pieces on the side that `pick`, what a record has after the mark, says was picked, and the faces
+/// it has for the picked one of them ([`split_pick`]). `None` where a plane looks the other way than it did then,
+/// and where no piece is on that side.
+fn recorded_side<'a>(cut: &SplitCut, pick: &'a [(u64, String)]) -> Option<(Vec<usize>, Vec<&'a str>)> {
     let ((_, side), rest) = pick.split_first()?;
     let (looked, faces): (Vec<&str>, Vec<&str>) = rest.iter().map(|(_, entry)| entry.as_str()).partition(|entry| entry.starts_with(SPLIT_LOOKS));
     let as_then = |(then, now): (&&str, &Vec3)| looked_way(then).is_some_and(|then| !cad_geom::facing::opposed(then, *now));
@@ -2793,6 +2803,13 @@ fn recorded_pick(parts: &[Traced], cut: &SplitCut, source: &crate::ModelBody, be
         return None;
     }
     let beside = cut.beside(side);
+    (!beside.is_empty()).then_some((beside, faces))
+}
+
+/// The one of the pieces at the places `beside` that has the recorded `faces`, or the only one there where none were
+/// recorded. `None` where they are on more than one: a face that went over to another piece would take the pick
+/// with it.
+fn piece_with(parts: &[Traced], source: &crate::ModelBody, before: &crate::ModelState, beside: &[usize], faces: &[&str]) -> Option<usize> {
     if faces.is_empty() {
         return beside.first().copied().filter(|_| beside.len() == 1);
     }
