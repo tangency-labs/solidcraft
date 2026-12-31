@@ -77,6 +77,7 @@ impl Design {
             features,
             edits,
             failures: failed.into_iter().map(|f| Failure { feature: f.id, name: f.name, message: f.message }).collect(),
+            warnings: doc.newer_file.iter().flat_map(|file| file.warnings()).collect(),
         })
     }
 
@@ -185,6 +186,7 @@ impl Design {
                             curves: Vec::new(),
                             extend: true,
                             whole_curves: false,
+                            passed_by_once: true,
                         };
                         let label = if crossed.len() > 1 { format!("{name} ({body})") } else { name.clone() };
                         features

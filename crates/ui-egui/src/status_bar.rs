@@ -45,15 +45,16 @@ pub(crate) enum SketchState {
 }
 
 impl SketchState {
-    pub(crate) fn of(ss: &solidcraft_engine::doc::SolvedSketch) -> SketchState {
+    /// The state of `ss` with `dof` freedoms to show ([`crate::sketch_freedom::shown`]).
+    pub(crate) fn of(ss: &solidcraft_engine::doc::SolvedSketch, dof: usize) -> SketchState {
         if !ss.report.shown_ok() {
             SketchState::Conflict
         } else if !crate::sketch_palette::has_geometry(&ss.sketch) {
             SketchState::Empty
-        } else if ss.report.shown_dof() == 0 {
+        } else if dof == 0 {
             SketchState::Full
         } else {
-            SketchState::Under(ss.report.shown_dof())
+            SketchState::Under(dof)
         }
     }
 
@@ -131,6 +132,9 @@ pub(crate) fn selection_summary(app: &SolveApp) -> Option<String> {
                 ("body", body.map(|b| Parent::Component(doc.model_body_component(b))))
             }
             Sel::Face { body, .. } => ("face", Some(Parent::Body(body))),
+            Sel::CutFace { body, .. } => ("cut_face", Some(Parent::Body(body))),
+            Sel::CutEdge { body, .. } => ("cut_edge", Some(Parent::Body(body))),
+            Sel::CutVertex { body, .. } => ("cut_vertex", Some(Parent::Body(body))),
             Sel::Edge { body, .. } => ("edge", Some(Parent::Body(body))),
             Sel::Vertex { body, .. } => ("vertex", Some(Parent::Body(body))),
             Sel::Feature { id } => {
@@ -218,9 +222,9 @@ pub(crate) fn describe_contents(app: &SolveApp) -> Contents<Text> {
     Contents {
         editing: edited
             .map(|name| Text::Msg { id: MessageId("status.editing".into()), args: [("name".into(), Arg::Text(crate::i18n::tr_name(&name)))].into() }),
-        sketch: sketch.map(SketchState::of),
+        sketch: sketch.map(|ss| SketchState::of(ss, crate::sketch_freedom::shown(app, &st, ss.feature).unwrap_or_else(|| ss.report.shown_dof()))),
         units: app.session.doc.units.clone(),
-        navigation: Text::Msg { id: MessageId(crate::prefs::nav_preset(&app.preferences.nav).label_id.into()), args: Default::default() },
+        navigation: Text::Msg { id: MessageId(crate::prefs::nav_preset(&app.preferences.navigation.nav).label_id.into()), args: Default::default() },
     }
 }
 
