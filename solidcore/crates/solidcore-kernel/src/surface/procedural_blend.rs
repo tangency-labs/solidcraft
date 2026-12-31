@@ -62,6 +62,7 @@ pub mod corner;
 pub mod exact;
 pub mod offset;
 pub mod record;
+mod record_content;
 
 use crate::math::det;
 use std::cell::Cell;

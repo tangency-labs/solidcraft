@@ -1227,8 +1227,8 @@ fn definition_surface_proved(
 
 /// The key a proof of `record` is kept under in the kernel's certificates
 /// ([`crate::geom::certificates`]): the 128-bit digest of what is proved (`kind`), every bit of
-/// the record (its debug text, which writes each double so that it reads back exactly), and the
-/// kernel's tolerances and fixes. `None` when the kernel keeps no memo
+/// the record (its content, each double as its bits: `record_content`), and the kernel's
+/// tolerances and fixes. `None` when the kernel keeps no memo
 /// ([`Kernel::memoize_curve_caches`] off).
 ///
 /// The blend and offset faces of a record are certified once: when a reader's proof finishes,
@@ -1240,7 +1240,7 @@ fn definition_surface_proved(
 /// least what the proof gives; the reader asks only whether the net is certified within it.
 /// (Until solidcore#3551 this was a memo of its own, keyed by the records' text: an offset sheet
 /// of a lofted face is megabytes of it, and a shell of 64 such faces emptied it again and again.)
-fn proof_key(k: &Kernel, kind: Proof, record: &dyn std::fmt::Debug) -> Option<ContentId> {
+fn proof_key(k: &Kernel, kind: Proof, record: &dyn Content) -> Option<ContentId> {
     certificates::key_of_record(k, kind, record)
 }
 
@@ -1251,7 +1251,7 @@ fn proof_key(k: &Kernel, kind: Proof, record: &dyn std::fmt::Debug) -> Option<Co
 fn proved_remembered(
     k: &Kernel,
     kind: Proof,
-    record: &dyn std::fmt::Debug,
+    record: &dyn Content,
     prove: impl FnOnce() -> Result<f64>,
 ) -> Result<f64> {
     // (a record's proof takes a stated bound with "Certify geometry" off: kept at that rigor)
@@ -2636,25 +2636,438 @@ mod tests {
         }
     }
 
-    /// The key of a record is its text's digest: the same record and kind give the same key,
-    /// another kind or one changed double another, and a kernel that keeps no memo none.
+    /// `x` moved by its last bit.
+    fn nudge(x: &mut f64) {
+        *x = f64::from_bits(x.to_bits() + 1);
+    }
+
+    /// One change to a record, with what it changes.
+    type Change<R> = (String, Box<dyn Fn(&mut R)>);
+
+    fn change<R>(what: impl Into<String>, make: impl Fn(&mut R) + 'static) -> Change<R> {
+        (what.into(), Box::new(make))
+    }
+
+    /// `changes` to a part of a record that `part` finds.
+    fn within<R: 'static, P: 'static>(
+        name: &str,
+        part: fn(&mut R) -> &mut P,
+        changes: Vec<Change<P>>,
+    ) -> Vec<Change<R>> {
+        changes
+            .into_iter()
+            .map(|(what, make)| change(format!("{name}: {what}"), move |r| make(part(r))))
+            .collect()
+    }
+
+    /// Every number of the `n` that `slot` finds, each moved by its last bit.
+    fn nudges<R: 'static>(
+        name: &str,
+        n: usize,
+        slot: fn(&mut R, usize) -> &mut f64,
+    ) -> Vec<Change<R>> {
+        (0..n)
+            .map(|i| change(format!("{name} {i}"), move |r| nudge(slot(r, i))))
+            .collect()
+    }
+
+    fn curve_changes() -> Vec<Change<NurbsCurveRecord>> {
+        type C = NurbsCurveRecord;
+        vec![
+            change("dim", |c: &mut C| c.dim += 1),
+            change("points_3d", |c: &mut C| c.points_3d = !c.points_3d),
+            change("degree", |c: &mut C| c.degree += 1),
+            change("a knot", |c: &mut C| nudge(&mut c.knots[1])),
+            change("a knot more", |c: &mut C| c.knots.push(1.0)),
+            change("a coordinate", |c: &mut C| nudge(&mut c.points[1][2])),
+            change("a zero's sign", |c: &mut C| c.points[0][0] = -0.0),
+            change("a point more", |c: &mut C| c.points.push([1.0; 3])),
+            change("weights", |c: &mut C| {
+                c.weights = Some(vec![1.0; c.points.len()]);
+            }),
+            change("a weight", |c: &mut C| {
+                c.weights = Some(vec![1.0; c.points.len()]);
+                nudge(&mut c.weights.as_mut().unwrap()[0]);
+            }),
+        ]
+    }
+
+    fn surface_changes() -> Vec<Change<NurbsSurfaceRecord>> {
+        type S = NurbsSurfaceRecord;
+        vec![
+            change("u_degree", |s: &mut S| s.u_degree += 1),
+            change("v_degree", |s: &mut S| s.v_degree += 1),
+            change("u_count", |s: &mut S| s.u_count += 1),
+            change("v_count", |s: &mut S| s.v_count += 1),
+            change("a u knot", |s: &mut S| nudge(&mut s.u_knots[1])),
+            change("a v knot", |s: &mut S| nudge(&mut s.v_knots[1])),
+            // the same numbers in the same order, one of them in the other list
+            change("the last u knot is the first v knot", |s: &mut S| {
+                let knot = s.u_knots.pop().unwrap();
+                s.v_knots.insert(0, knot);
+            }),
+            change("a coordinate", |s: &mut S| nudge(&mut s.points[1][2])),
+            change("a zero's sign", |s: &mut S| s.points[0][0] = -0.0),
+            change("a point more", |s: &mut S| s.points.push([1.0; 3])),
+            change("weights", |s: &mut S| {
+                s.weights = Some(vec![1.0; s.points.len()]);
+            }),
+            change("a weight", |s: &mut S| {
+                s.weights = Some(vec![1.0; s.points.len()]);
+                nudge(&mut s.weights.as_mut().unwrap()[0]);
+            }),
+        ]
+    }
+
+    fn support_changes() -> Vec<Change<SupportRecord>> {
+        fn form(s: &mut SupportRecord) -> &mut NurbsSurfaceRecord {
+            match s {
+                SupportRecord::Nurbs { form, .. } => form,
+                SupportRecord::Blend(blend) => &mut blend.net,
+            }
+        }
+        /// The support's axis, first made where it has none.
+        fn axis(s: &mut SupportRecord) -> &mut RevolutionRecord {
+            let SupportRecord::Nurbs { revolution, .. } = s else {
+                panic!("the support is a blend");
+            };
+            revolution.get_or_insert(RevolutionRecord {
+                origin: [1.0; 3],
+                x_axis: [1.0; 3],
+                y_axis: [1.0; 3],
+                radius: 1.0,
+                semi_angle_deg: 1.0,
+            })
+        }
+        /// The support's plane, first made where it has none.
+        fn placement(s: &mut SupportRecord) -> &mut PlaneSupportRecord {
+            let SupportRecord::Nurbs { plane, .. } = s else {
+                panic!("the support is a blend");
+            };
+            plane.get_or_insert(PlaneSupportRecord {
+                origin: [1.0; 3],
+                x_axis: [1.0; 3],
+                y_axis: [1.0; 3],
+                uv_scale: [1.0; 2],
+            })
+        }
+        let mut all = within("form", form, surface_changes());
+        // (every kind but the supports' own, `Free`)
+        for to in [
+            SupportKindRecord::Plane,
+            SupportKindRecord::Cylinder,
+            SupportKindRecord::Cone,
+            SupportKindRecord::Sphere,
+            SupportKindRecord::Torus,
+        ] {
+            all.push(change(format!("kind {to:?}"), move |s| {
+                if let SupportRecord::Nurbs { kind, .. } = s {
+                    *kind = to;
+                }
+            }));
+        }
+        all.push(change("an axis", |s| {
+            axis(s);
+        }));
+        all.extend(nudges("axis number", 11, |s, i| {
+            let a = axis(s);
+            match i {
+                0..=2 => &mut a.origin[i],
+                3..=5 => &mut a.x_axis[i - 3],
+                6..=8 => &mut a.y_axis[i - 6],
+                9 => &mut a.radius,
+                _ => &mut a.semi_angle_deg,
+            }
+        }));
+        all.push(change("a plane", |s| {
+            placement(s);
+        }));
+        all.extend(nudges("plane number", 11, |s, i| {
+            let p = placement(s);
+            match i {
+                0..=2 => &mut p.origin[i],
+                3..=5 => &mut p.x_axis[i - 3],
+                6..=8 => &mut p.y_axis[i - 6],
+                _ => &mut p.uv_scale[i - 9],
+            }
+        }));
+        all
+    }
+
+    fn chamfer_changes() -> Vec<Change<Option<ChamferRecord>>> {
+        let mut all = Vec::new();
+        for (name, size) in [
+            ("distances", ChamferSizeRecord::Distances([1.0, 2.0])),
+            ("first distance", ChamferSizeRecord::Distances([1.5, 2.0])),
+            ("second distance", ChamferSizeRecord::Distances([1.0, 2.5])),
+            (
+                "distance and angle",
+                ChamferSizeRecord::DistanceAngle {
+                    distance: 1.0,
+                    angle: 2.0,
+                },
+            ),
+            (
+                "the distance",
+                ChamferSizeRecord::DistanceAngle {
+                    distance: 1.5,
+                    angle: 2.0,
+                },
+            ),
+            (
+                "the angle",
+                ChamferSizeRecord::DistanceAngle {
+                    distance: 1.0,
+                    angle: 2.5,
+                },
+            ),
+            ("chord", ChamferSizeRecord::Chord(1.0)),
+            ("the chord", ChamferSizeRecord::Chord(1.5)),
+        ] {
+            for kind in [ChamferKindRecord::Offsets, ChamferKindRecord::Setbacks] {
+                for wedge in [1.0, 1.5] {
+                    all.push(change(
+                        format!("{name}, {kind:?}, wedge {wedge}"),
+                        move |c: &mut Option<ChamferRecord>| {
+                            *c = Some(ChamferRecord { size, wedge, kind });
+                        },
+                    ));
+                }
+            }
+        }
+        all
+    }
+
+    /// Each of `changes`, made alone to `record`, gives a key of its own, and the unchanged record
+    /// gives its key again.
+    fn assert_each_change_has_its_key<R: Content + Clone>(
+        kind: Proof,
+        record: &R,
+        changes: &[Change<R>],
+    ) {
+        let k = Kernel::default();
+        let key = proof_key(&k, kind, record).unwrap();
+        assert_eq!(proof_key(&k, kind, &record.clone()), Some(key));
+        let mut seen = std::collections::HashMap::from([(key, "the record itself")]);
+        for (what, make) in changes {
+            let mut changed = record.clone();
+            make(&mut changed);
+            let key = proof_key(&k, kind, &changed).unwrap();
+            if let Some(other) = seen.insert(key, what) {
+                panic!("one key for two records: {what}, and {other}");
+            }
+        }
+    }
+
+    /// The record of a round between two planes, of order 2.
+    fn round_record() -> ProceduralBlendRecord {
+        let (k, pb) = crate::surface::extend::test_support::round_blend(2, false);
+        to_record(&k, &pb).unwrap()
+    }
+
+    /// The key of a record is its content's digest: the same record and kind give the same key,
+    /// another kind another, and a kernel that keeps no memo none.
     #[test]
-    fn a_proof_key_is_the_digest_of_the_records_text() {
+    fn a_proof_key_is_the_digest_of_the_records_content() {
         let mut k = Kernel::default();
-        let a = proof_key(&k, PROOF_PROCEDURAL, &[1.0_f64, 2.0]);
+        let record = round_record();
+        let a = proof_key(&k, PROOF_PROCEDURAL, &record);
         assert!(a.is_some());
-        assert_eq!(a, proof_key(&k, PROOF_PROCEDURAL, &[1.0_f64, 2.0]));
-        assert_ne!(a, proof_key(&k, PROOF_EXACT, &[1.0_f64, 2.0]));
-        assert_ne!(
-            a,
-            proof_key(
-                &k,
-                PROOF_PROCEDURAL,
-                &[1.0_f64, f64::from_bits(2.0_f64.to_bits() + 1)]
-            )
-        );
+        assert_eq!(a, proof_key(&k, PROOF_PROCEDURAL, &record.clone()));
+        assert_ne!(a, proof_key(&k, PROOF_EXACT, &record));
         k.memoize_curve_caches = false;
-        assert_eq!(proof_key(&k, PROOF_PROCEDURAL, &[1.0_f64, 2.0]), None);
+        assert_eq!(proof_key(&k, PROOF_PROCEDURAL, &record), None);
+    }
+
+    /// No two procedural blends' records that differ in one field, by as little as a double's last
+    /// bit, share a key: a proof is never taken for another blend.
+    #[test]
+    fn a_change_to_any_field_of_a_blends_record_changes_its_key() {
+        type R = ProceduralBlendRecord;
+        let record = round_record();
+        let nested = Box::new(record.clone());
+        let law = record.definition.leader.clone();
+        let with_law = law.clone();
+        let mut changes: Vec<Change<R>> = vec![
+            change("order", |r: &mut R| r.definition.order += 1),
+            change("swapped", |r: &mut R| {
+                r.definition.map.swapped = !r.definition.map.swapped;
+            }),
+            change("radius at the edge", |r: &mut R| {
+                r.definition.radius = RadiusRecord::Edge;
+            }),
+            change("equal setbacks", |r: &mut R| {
+                r.definition.radius = RadiusRecord::EqualSetback;
+            }),
+            change("radius law", move |r: &mut R| {
+                r.definition.radius = RadiusRecord::Law(with_law.clone());
+            }),
+            change("a blend as support", move |r: &mut R| {
+                r.definition.supports[0] = SupportRecord::Blend(nested.clone());
+            }),
+        ];
+        changes.extend(curve_changes().into_iter().map(|(what, make)| {
+            let mut law = law.clone();
+            make(&mut law);
+            change(format!("radius law: {what}"), move |r: &mut R| {
+                r.definition.radius = RadiusRecord::Law(law.clone());
+            })
+        }));
+        changes.extend(nudges("number", 10, |r: &mut R, i| {
+            let d = &mut r.definition;
+            match i {
+                0 | 1 => &mut d.sides[i],
+                2 | 3 => match &mut d.radius {
+                    RadiusRecord::Constant { offsets } => &mut offsets[i - 2],
+                    other => panic!("not a constant radius: {other:?}"),
+                },
+                4 => &mut d.thumbweight,
+                5 => &mut d.bound,
+                6 | 7 => &mut d.map.a[i - 6],
+                _ => &mut d.map.b[i - 8],
+            }
+        }));
+        changes.extend(within(
+            "first support",
+            |r: &mut R| &mut r.definition.supports[0],
+            support_changes(),
+        ));
+        changes.extend(within(
+            "second support",
+            |r: &mut R| &mut r.definition.supports[1],
+            support_changes(),
+        ));
+        changes.extend(within(
+            "leader",
+            |r: &mut R| &mut r.definition.leader,
+            curve_changes(),
+        ));
+        changes.extend(within(
+            "first seed",
+            |r: &mut R| &mut r.definition.seeds[0],
+            curve_changes(),
+        ));
+        changes.extend(within(
+            "second seed",
+            |r: &mut R| &mut r.definition.seeds[1],
+            curve_changes(),
+        ));
+        changes.extend(within(
+            "chamfer",
+            |r: &mut R| &mut r.definition.chamfer,
+            chamfer_changes(),
+        ));
+        changes.extend(within("net", |r: &mut R| &mut r.net, surface_changes()));
+        assert_each_change_has_its_key(PROOF_PROCEDURAL, &record, &changes);
+    }
+
+    /// As [`a_change_to_any_field_of_a_blends_record_changes_its_key`], for an exact round's.
+    #[test]
+    fn a_change_to_any_field_of_an_exact_rounds_record_changes_its_key() {
+        type R = ExactRoundRecord;
+        let blend = round_record();
+        let leader = blend.definition.leader;
+        let record = ExactRoundRecord {
+            class: ExactClassRecord::Line,
+            supports: blend.definition.supports,
+            radius: 2.0,
+            order: 1,
+            leader: None,
+            inputs: ClassInputsRecord {
+                uv: [[1.0; 2]; 2],
+                offsets: [1.0; 2],
+                centre: [1.0; 3],
+                tol: 1.0,
+                ball_on_collapsed: false,
+                radii_can_change: false,
+            },
+            chamfer: None,
+            leader_map: LeaderMapRecord {
+                a: 1.0,
+                b: 1.0,
+                along_v: false,
+            },
+            net: ExactNetRecord {
+                kind: ExactNetKindRecord::Plane,
+                form: blend.net,
+            },
+        };
+        let with_leader = leader.clone();
+        let mut changes: Vec<Change<R>> = vec![
+            change("order", |r: &mut R| r.order += 1),
+            change("ball_on_collapsed", |r: &mut R| {
+                r.inputs.ball_on_collapsed = true;
+            }),
+            change("radii_can_change", |r: &mut R| {
+                r.inputs.radii_can_change = true;
+            }),
+            change("along_v", |r: &mut R| r.leader_map.along_v = true),
+            change("a leader", move |r: &mut R| {
+                r.leader = Some(with_leader.clone());
+            }),
+        ];
+        changes.extend(curve_changes().into_iter().map(|(what, make)| {
+            let mut leader = leader.clone();
+            make(&mut leader);
+            change(format!("leader: {what}"), move |r: &mut R| {
+                r.leader = Some(leader.clone());
+            })
+        }));
+        for class in [
+            ExactClassRecord::Circle,
+            ExactClassRecord::Point,
+            ExactClassRecord::Chord,
+            ExactClassRecord::Conic,
+            ExactClassRecord::ConicPair,
+            ExactClassRecord::NodalQuartic,
+        ] {
+            changes.push(change(format!("class {class:?}"), move |r: &mut R| {
+                r.class = class;
+            }));
+        }
+        for kind in [
+            ExactNetKindRecord::Cylinder,
+            ExactNetKindRecord::Cone,
+            ExactNetKindRecord::Sphere,
+            ExactNetKindRecord::Torus,
+            ExactNetKindRecord::Revolution,
+            ExactNetKindRecord::BallPatch,
+            ExactNetKindRecord::BSpline,
+        ] {
+            changes.push(change(format!("net {kind:?}"), move |r: &mut R| {
+                r.net.kind = kind;
+            }));
+        }
+        changes.extend(nudges("number", 13, |r: &mut R, i| match i {
+            0 => &mut r.radius,
+            1..=4 => &mut r.inputs.uv[(i - 1) / 2][(i - 1) % 2],
+            5 | 6 => &mut r.inputs.offsets[i - 5],
+            7..=9 => &mut r.inputs.centre[i - 7],
+            10 => &mut r.inputs.tol,
+            11 => &mut r.leader_map.a,
+            _ => &mut r.leader_map.b,
+        }));
+        changes.extend(within(
+            "first support",
+            |r: &mut R| &mut r.supports[0],
+            support_changes(),
+        ));
+        changes.extend(within(
+            "second support",
+            |r: &mut R| &mut r.supports[1],
+            support_changes(),
+        ));
+        changes.extend(within(
+            "chamfer",
+            |r: &mut R| &mut r.chamfer,
+            chamfer_changes(),
+        ));
+        changes.extend(within(
+            "net",
+            |r: &mut R| &mut r.net.form,
+            surface_changes(),
+        ));
+        assert_each_change_has_its_key(PROOF_EXACT, &record, &changes);
     }
 
     /// tangency-labs/solidcraft#38239: a blend whose net has no weights and was proved with room
@@ -2694,13 +3107,23 @@ mod tests {
         }
     }
 
-    /// solidcore#3551: a record whose text is megabytes long (a dense offset sheet's) is proved
-    /// once and found again, where its text key was larger than the old 8 MiB cap and never kept.
+    /// solidcore#3551: a record of megabytes (a dense net's) is proved once and found again, where
+    /// its text key was larger than the old 8 MiB cap and never kept.
     #[test]
     fn a_record_of_megabytes_is_proved_once() {
         let k = Kernel::default();
-        // 10 MiB of debug text ("0.1, " two million times), past the old cap on its own
-        let record = vec![0.1_f64; 1 << 21];
+        // 16 MiB of weights and 48 MiB of points, past the old cap on its own
+        let count = 1 << 21;
+        let record = NurbsSurfaceRecord {
+            u_degree: 1,
+            v_degree: 1,
+            u_count: 2,
+            v_count: count >> 1,
+            u_knots: vec![0.0, 0.0, 1.0, 1.0],
+            v_knots: vec![0.1; (count >> 1) as usize + 2],
+            points: vec![[0.1; 3]; count as usize],
+            weights: Some(vec![0.1; count as usize]),
+        };
         let mut proofs = 0;
         let first = proved_remembered(&k, PROOF_PROCEDURAL, &record, || {
             proofs += 1;

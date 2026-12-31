@@ -281,17 +281,10 @@ pub(crate) fn key_digest(
     Some(d)
 }
 
-/// The key of `proof` on the debug text of `record` (which writes every double so that it reads
-/// back exactly), with the kernel's tolerances and fixes ([`key`]).
-pub(crate) fn key_of_record(
-    k: &Kernel,
-    proof: Proof,
-    record: &dyn std::fmt::Debug,
-) -> Option<ContentId> {
-    key(k, proof, true, |d| {
-        let _ = std::fmt::write(d, format_args!("\n{record:?}"));
-        Some(())
-    })
+/// The key of `proof` on the content of `record` (every field, each double as its bits), with the
+/// kernel's tolerances and fixes ([`key`]).
+pub(crate) fn key_of_record(k: &Kernel, proof: Proof, record: &dyn Content) -> Option<ContentId> {
+    key(k, proof, true, |d| record.content(d))
 }
 
 /// The key of `proof` on the contents `parts` (each [`Content`]; `None` when one has no digest)
