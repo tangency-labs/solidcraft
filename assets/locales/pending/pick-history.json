@@ -1,0 +1,66 @@
+{
+  "en": {
+    "cmd.timeline.inspect_pick": "Inspect Pick at Checkpoint",
+    "timeline.pick.checking": "Checking the saved reference…",
+    "timeline.pick.current": "Current input",
+    "timeline.pick.no_state": "No matching checkpoint or occurrence is available. Save a checkpoint before editing the source.",
+    "timeline.pick.path": "Occurrence path",
+    "timeline.pick.unresolved": "Unresolved. {reason}"
+  },
+  "de": {
+    "cmd.timeline.inspect_pick": "Referenz am Prüfpunkt untersuchen",
+    "timeline.pick.checking": "Gespeicherte Referenz wird geprüft…",
+    "timeline.pick.current": "Aktueller Eingang",
+    "timeline.pick.no_state": "Kein passender Prüfpunkt oder kein passendes Vorkommen verfügbar. Lege vor der Änderung der Quelle einen Prüfpunkt an.",
+    "timeline.pick.path": "Vorkommenspfad",
+    "timeline.pick.unresolved": "Nicht aufgelöst. {reason}"
+  },
+  "ar": {
+    "cmd.timeline.inspect_pick": "فحص التحديد عند نقطة تحقق",
+    "timeline.pick.checking": "جارٍ فحص المرجع المحفوظ…",
+    "timeline.pick.current": "المدخل الحالي",
+    "timeline.pick.no_state": "لا توجد نقطة تحقق أو نسخة مطابقة. احفظ نقطة تحقق قبل تعديل المصدر.",
+    "timeline.pick.path": "مسار النسخة",
+    "timeline.pick.unresolved": "لم يُحسم المرجع. {reason}"
+  },
+  "he": {
+    "cmd.timeline.inspect_pick": "בדיקת בחירה בנקודת ביקורת",
+    "timeline.pick.checking": "בודק את ההפניה השמורה…",
+    "timeline.pick.current": "קלט נוכחי",
+    "timeline.pick.no_state": "אין נקודת ביקורת או מופע מתאימים. יש לשמור נקודת ביקורת לפני עריכת המקור.",
+    "timeline.pick.path": "נתיב המופע",
+    "timeline.pick.unresolved": "ההפניה לא זוהתה. {reason}"
+  },
+  "ja": {
+    "cmd.timeline.inspect_pick": "チェックポイントで選択箇所を確認",
+    "timeline.pick.checking": "保存した参照を確認しています…",
+    "timeline.pick.current": "現在の入力",
+    "timeline.pick.no_state": "一致するチェックポイントまたはオカレンスがありません。参照元を編集する前にチェックポイントを保存してください。",
+    "timeline.pick.path": "オカレンスのパス",
+    "timeline.pick.unresolved": "参照を解決できません。{reason}"
+  },
+  "ko": {
+    "cmd.timeline.inspect_pick": "체크포인트에서 선택 항목 검사",
+    "timeline.pick.checking": "저장된 참조 확인 중…",
+    "timeline.pick.current": "현재 입력",
+    "timeline.pick.no_state": "일치하는 체크포인트 또는 발생 항목이 없습니다. 원본을 편집하기 전에 체크포인트를 저장하세요.",
+    "timeline.pick.path": "발생 항목 경로",
+    "timeline.pick.unresolved": "참조를 찾을 수 없습니다. {reason}"
+  },
+  "vi": {
+    "cmd.timeline.inspect_pick": "Kiểm tra lựa chọn tại điểm kiểm tra",
+    "timeline.pick.checking": "Đang kiểm tra tham chiếu đã lưu…",
+    "timeline.pick.current": "Đầu vào hiện tại",
+    "timeline.pick.no_state": "Không có điểm kiểm tra hoặc bản thể phù hợp. Hãy lưu điểm kiểm tra trước khi chỉnh sửa nguồn.",
+    "timeline.pick.path": "Đường dẫn bản thể",
+    "timeline.pick.unresolved": "Không xác định được tham chiếu. {reason}"
+  },
+  "zh": {
+    "cmd.timeline.inspect_pick": "在检查点查看所选对象",
+    "timeline.pick.checking": "正在检查保存的引用…",
+    "timeline.pick.current": "当前输入",
+    "timeline.pick.no_state": "没有匹配的检查点或实例。请在编辑源对象之前保存检查点。",
+    "timeline.pick.path": "实例路径",
+    "timeline.pick.unresolved": "无法解析引用。{reason}"
+  }
+}

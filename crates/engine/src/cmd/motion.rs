@@ -253,6 +253,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&TypedContract::<crate::schema::routes::RouteEditParams>::new())
         .output(output_schema_for::<crate::schema::routes::RouteEdited>)
         .params(routes::EDIT_DOC),
+    CommandSpec::new("route.guide", "Round the Cable by an Edge", crate::checked!("route.guide", routes::guide))
+        .icon("trace")
+        .noundo()
+        .contract(&TypedContract::<crate::schema::routes::RouteGuideReadParams>::new())
+        .output(output_schema_for::<crate::schema::routes::RouteGuided>)
+        .params(routes::GUIDE_DOC),
     CommandSpec::new("route.accept", "Accept Cable Installation", crate::checked!("route.accept", routes::accept))
         .icon("checkpoint")
         .contract(&TypedContract::<crate::schema::routes::RouteAcceptParams>::new())
@@ -837,6 +843,8 @@ fn drive_with_contact_within(
     };
     let mut check_connections = apply;
     let mut place = |s: &mut Session, t: f64, cams: &CamTables| {
+        #[cfg(test)]
+        contact_sweep::counts::placed_at(t);
         s.pending_moves.clone_from(&moves0.0);
         s.exploded.clone_from(&moves0.1);
         s.pending_move_records.clone_from(&moves0.2);
@@ -905,6 +913,8 @@ fn drive_with_contact_within(
     let mut ran: Option<&'static str> = None;
     let mut budget_lo: Option<f64> = None;
     if let Some(cache) = cache.filter(|cache| cache.has_pairs()) {
+        // Pairs the session's last drive found clear are not decided again where their bodies still stand.
+        cache.recall(s);
         // Where the joints are driven to: placed on the drive's own design and kept, then the design put
         // back where it starts. Placed on a copy of the session, the copy and its design were made and
         // dropped for that one placement.
@@ -1099,6 +1109,8 @@ fn drive_with_contact_within(
             } else {
                 sol = set(s, 1.0);
             }
+            #[cfg(test)]
+            contact_sweep::counts::spent(checked, &spent);
         } else if ran.is_some() {
             // The check at the start ran out: nothing past it is known clear.
             budget_lo = Some(0.0);
@@ -1106,6 +1118,7 @@ fn drive_with_contact_within(
         } else {
             sol = set(s, 1.0);
         }
+        cache.keep(s);
     } else {
         sol = set(s, 1.0);
     }

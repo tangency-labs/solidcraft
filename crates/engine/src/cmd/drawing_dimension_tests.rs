@@ -141,6 +141,338 @@ fn add(s: &mut Session, view: u64, kind: Value) -> Value {
     run(s, ADD, json!({"view": ids::encode(view), "kind": kind}))
 }
 
+// #36629: the reviewer names both dimensions, even when their numbers agree.
+const COMPARE: &str = "drawing.dimension.compare";
+
+fn reviewed_width() -> (Session, Value) {
+    let mut s = Session::default();
+    run(&mut s, "parameters.change", json!({"name": "L", "expression": "80 mm"}));
+    run(&mut s, "solid.box", json!({"length": "L", "width": 40, "height": 30, "body_name": "Box"}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let ends = json!([{"vertex": [0, 0, 30], "body": "Box"}, {"vertex": [80, 0, 30], "body": "Box"}]);
+    run(&mut s, "sketch.dimension", json!({"sketch": plane, "type": "horizontal", "entities": ends, "text_at": [40, 42]}));
+    let constraint = s.doc.annotations.planes[0].sketch.constraints.iter().find(|c| c.kind.is_dimension()).unwrap().id.clone();
+    run(&mut s, "sketch.dimension_tolerance", json!({"sketch": plane, "dimension": constraint, "tolerance": {"plus": 0.2, "minus": 0.1}}));
+    let (mut s, view) = drawn_from_the_front(s);
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let view = ids::encode(view);
+    let width = run(&mut s, ADD, json!({"view": view, "kind": {"length": {"edge": [40, 0, 30]}}, "tolerance": {"lower": 79.9, "upper": 80.2}}));
+    (s, json!({"plane": plane, "constraint": constraint, "sheet": sheet, "view": view, "dimension": width["dimension"], "path": []}))
+}
+
+fn comparison(s: &mut Session, pair: &Value) -> Value {
+    let (doc, steps, dirty, values) = (s.doc.clone(), s.undo.len(), s.is_dirty(), s.dimension_values.clone());
+    let reply = s.execute(COMPARE, pair).unwrap();
+    let schema = output_schema_for::<crate::schema::drawing_dimension::ComparisonResult>();
+    assert!(conforms(schema.as_value(), schema.as_value(), &reply), "{reply}");
+    assert!(Arc::ptr_eq(&doc, &s.doc));
+    assert_eq!((s.undo.len(), s.is_dirty()), (steps, dirty));
+    assert_eq!(s.dimension_values, values);
+    reply
+}
+
+#[test]
+fn a_reviewed_width_compares_physical_limits_across_scales_and_display_units() {
+    let (mut s, pair) = reviewed_width();
+    let first = comparison(&mut s, &pair);
+    assert_eq!(first["status"], "equivalent", "{first}");
+    assert_eq!(first["scale"], 1.0);
+    assert_eq!(first["model"], json!({"nominal": 80.0, "lower": 79.9, "upper": 80.2}));
+    run(&mut s, "drawing.view.edit", json!({"view": pair["view"], "set": {"scale": "2:1", "rotation": 90}}));
+    run(&mut s, "drawing.set", json!({"units": "in"}));
+    let turned = comparison(&mut s, &pair);
+    assert_eq!(turned["status"], "equivalent", "{turned}");
+    assert_eq!(turned["scale"], 2.0);
+    assert_eq!(turned["model_unit"], "mm");
+    assert_eq!(turned["sheet_unit"], "in");
+    assert_eq!(turned["unit"], "mm");
+    assert_eq!(turned["on_sheet"], first["on_sheet"]);
+    assert_eq!(turned["differences"], json!([]));
+}
+
+#[test]
+fn a_reviewed_detail_can_confirm_only_the_width_its_region_contains() {
+    let (mut s, mut pair) = reviewed_width();
+    let request = json!({"parent": pair["view"], "boundary": {"rectangle": {"min": [-1, 25], "max": [81, 31]}},
+        "scale": "2:1", "place": {"at": [150, 70]}});
+    let detail = run(&mut s, "drawing.view.detail", request)["view"].clone();
+    let kind = json!({"length": {"edge": [40, 0, 30]}});
+    let second = run(&mut s, ADD, json!({"view": detail, "kind": kind, "tolerance": {"plus": 0.2, "minus": 0.1}}));
+    pair["dimension"] = second["dimension"].clone();
+    assert_eq!(comparison(&mut s, &pair)["status"], "unresolved", "the reviewed view is still the parent");
+    pair["view"] = detail;
+    let before = comparison(&mut s, &pair);
+    assert_eq!(before["status"], "equivalent", "{before}");
+    assert_eq!(before["scale"], 2.0);
+    let crop = json!({"rectangle": {"min": [10, 25], "max": [81, 31]}});
+    run(&mut s, "drawing.view.edit", json!({"view": pair["view"], "set": {"boundary": crop}}));
+    let after = comparison(&mut s, &pair);
+    assert_eq!(after["status"], "unresolved", "{after}");
+    assert_eq!(after["differences"], json!([]));
+}
+
+#[test]
+fn a_reviewed_width_uses_the_current_model_and_keeps_absolute_sheet_limits() {
+    let (mut s, pair) = reviewed_width();
+    let drawing = ids::encode(s.drawing("test").unwrap().id);
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "parameters.change", json!({"name": "L", "expression": "80.05 mm"}));
+    // A view must keep at least one visible body when the measured one is hidden.
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [88, 0, 0], "body_name": "Other"}));
+    run(&mut s, "drawing.open", json!({"drawing": drawing}));
+    let live = comparison(&mut s, &pair);
+    assert_eq!(live["status"], "changed", "{live}");
+    assert_eq!(live["differences"], json!(["lower", "upper"]));
+    for side in ["model", "on_sheet"] {
+        assert!((live[side]["nominal"].as_f64().unwrap() - 80.05).abs() < 1e-8);
+    }
+    assert!((live["model"]["lower"].as_f64().unwrap() - 79.95).abs() < 1e-8);
+    assert_eq!(live["on_sheet"]["lower"], 79.9);
+    run(&mut s, "drawing.view.edit", json!({"view": pair["view"], "set": {"hide_bodies": [{"path": [], "body": "Box"}]}}));
+    let hidden = comparison(&mut s, &pair);
+    assert_eq!(hidden["status"], "unresolved", "{hidden}");
+    assert_eq!(hidden["differences"], json!([]));
+}
+
+#[test]
+fn a_reviewed_width_waits_for_the_model_checks_to_settle() {
+    let (mut s, pair) = reviewed_width();
+    let finish = s.model.running_feature_checks_for_tests(std::time::Duration::ZERO);
+    // Even a finished batch can still have a refusal the model has not taken in.
+    finish();
+    assert!(s.model.checking_features());
+    let pending = comparison(&mut s, &pair);
+    assert_eq!(pending["status"], "unresolved", "{pending}");
+    assert!(pending["model"].is_null());
+    assert!(s.model.checking_features(), "comparison must leave the checks to the caller");
+    s.settle_feature_checks(true);
+    assert_eq!(comparison(&mut s, &pair)["status"], "equivalent");
+}
+
+#[test]
+fn a_reviewed_width_with_a_free_end_is_unresolved_even_when_the_values_agree() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.change", json!({"name": "L", "expression": "80 mm"}));
+    run(&mut s, "solid.box", json!({"length": "L", "width": 40, "height": 30, "body_name": "Box"}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].clone();
+    let free = run(&mut s, "sketch.point", json!({"sketch": plane, "point": [80, 30], "connect": false}));
+    let ends = json!([{"vertex": [0, 0, 30], "body": "Box"}, free["point"]]);
+    run(&mut s, "sketch.dimension", json!({"sketch": plane, "type": "horizontal", "entities": ends, "text_at": [40, 42]}));
+    let constraint = s.doc.annotations.planes[0].sketch.constraints.iter().find(|c| c.kind.is_dimension()).unwrap().id.clone();
+    let (mut s, view) = drawn_from_the_front(s);
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let width = add(&mut s, view, json!({"length": {"edge": [40, 0, 30]}}));
+    let pair =
+        json!({"plane": plane, "constraint": constraint, "sheet": sheet, "view": ids::encode(view), "dimension": width["dimension"], "path": []});
+    let same = comparison(&mut s, &pair);
+    assert_eq!(same["status"], "unresolved", "{same}");
+    assert!(same["why"].as_str().unwrap().contains("unlinked"));
+
+    // The part and sheet grow together. The free point still at 80 mm proves no difference.
+    let drawing = ids::encode(s.drawing("test").unwrap().id);
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "parameters.change", json!({"name": "L", "expression": "90 mm"}));
+    run(&mut s, "drawing.open", json!({"drawing": drawing}));
+    let grown = comparison(&mut s, &pair);
+    assert_eq!(grown["status"], "unresolved", "{grown}");
+    assert_eq!(grown["differences"], json!([]));
+}
+
+#[test]
+fn a_reviewed_width_with_one_frozen_end_cannot_confirm_a_match() {
+    let (mut s, pair) = reviewed_width();
+    let drawing = ids::encode(s.drawing("test").unwrap().id);
+    run(&mut s, "drawing.close", json!({}));
+    let link = s.doc.annotations.planes[0].sketch.links[0].id.clone();
+    run(&mut s, "sketch.freeze_link", json!({"sketch": pair["plane"], "link": link}));
+    run(&mut s, "drawing.open", json!({"drawing": drawing}));
+    let frozen = comparison(&mut s, &pair);
+    assert_eq!(frozen["status"], "unresolved", "{frozen}");
+    assert!(frozen["why"].as_str().unwrap().contains("frozen"));
+    assert_eq!(frozen["differences"], json!([]));
+}
+
+#[test]
+fn a_reviewed_angle_reports_both_limits_in_degrees() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let edges = json!([{"edge": [0, 0, 15], "body": "Box"}, {"edge": [40, 0, 0], "body": "Box"}]);
+    run(
+        &mut s,
+        "sketch.dimension",
+        json!({"sketch": plane, "type": "angle", "entities": edges, "text_at": [10, 10], "tolerance": {"plus": 0.5, "minus": 0.25}}),
+    );
+    let constraint = s.doc.annotations.planes[0].sketch.constraints.iter().find(|c| c.kind.is_dimension()).unwrap().id.clone();
+    let (mut s, view) = drawn_from_the_front(s);
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let view = ids::encode(view);
+    let kind = json!({"angle": {"a": [40, 0, 0], "b": [0, 0, 15]}});
+    let angle = run(&mut s, ADD, json!({"view": view, "kind": kind, "tolerance": {"lower": 89.75, "upper": 90.5}}));
+    let pair = json!({"plane": plane, "constraint": constraint, "sheet": sheet, "view": view, "dimension": angle["dimension"], "path": []});
+    let result = comparison(&mut s, &pair);
+    assert_eq!(result["status"], "equivalent", "{result}");
+    assert_eq!(result["unit"], "deg");
+    for side in ["model", "on_sheet"] {
+        assert!((result[side]["lower"].as_f64().unwrap() - 89.75).abs() < 1e-8);
+        assert!((result[side]["upper"].as_f64().unwrap() - 90.5).abs() < 1e-8);
+    }
+}
+
+#[test]
+fn a_reviewed_width_reports_each_limit_separately_before_rounding() {
+    let (mut s, pair) = reviewed_width();
+    for (tolerance, expected) in [
+        (json!({"lower": 79.9, "upper": 80.201}), json!(["upper"])),
+        (json!({"lower": 79.8, "upper": 80.2}), json!(["lower"])),
+        (Value::Null, json!(["lower", "upper"])),
+    ] {
+        edit(&mut s, &pair["dimension"], json!({"tolerance": tolerance}));
+        let changed = comparison(&mut s, &pair);
+        assert_eq!(changed["status"], "changed", "{changed}");
+        assert_eq!(changed["differences"], expected);
+    }
+}
+
+fn block_in_assembly() -> (Session, u64) {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    (s, part["occurrence"].as_u64().unwrap())
+}
+
+#[test]
+fn a_reviewed_root_dimension_follows_a_singly_placed_part_only() {
+    let (mut s, first) = block_in_assembly();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].clone();
+    let edge = json!([{"edge": [0, 0, 15], "body": "Box"}]);
+    run(&mut s, "sketch.dimension", json!({"sketch": plane, "type": "vertical", "entities": edge, "text_at": [-20, 15]}));
+    let annotation = &s.doc.annotations.planes[0];
+    assert_eq!(annotation.component, 0);
+    assert!(annotation.sketch.links[0].placement.is_none());
+    let constraint = annotation.sketch.constraints.iter().find(|c| c.kind.is_dimension()).unwrap().id.clone();
+    let (mut s, view) = drawn_from_the_front(s);
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let path = json!([first]);
+    let height = add(&mut s, view, json!({"length": {"edge": {"point": [0, 0, 15], "path": path}}}));
+    let pair =
+        json!({"plane": plane, "constraint": constraint, "sheet": sheet, "view": ids::encode(view), "dimension": height["dimension"], "path": path});
+    let single = comparison(&mut s, &pair);
+    assert_eq!(single["status"], "equivalent", "{single}");
+    assert_eq!(single["model"]["nominal"], 30.0);
+
+    let drawing = ids::encode(s.drawing("test").unwrap().id);
+    let link = s.doc.annotations.planes[0].sketch.links[0].id.clone();
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "sketch.freeze_link", json!({"sketch": plane, "link": link}));
+    run(&mut s, "drawing.open", json!({"drawing": drawing}));
+    let frozen = comparison(&mut s, &pair);
+    assert_eq!(frozen["status"], "unresolved", "{frozen}");
+    assert!(frozen["why"].as_str().unwrap().contains("frozen"));
+
+    // The original link recorded no occurrence. A second copy makes its source uncertain.
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "sketch.resume_link", json!({"sketch": plane, "link": link}));
+    run(&mut s, "occurrence.copy", json!({"occurrence": first, "translate": [100, 0, 0]}));
+    assert!(!s.doc.annotations.planes[0].sketch.links[0].frozen);
+    run(&mut s, "drawing.open", json!({"drawing": drawing}));
+    let copies = comparison(&mut s, &pair);
+    assert_eq!(copies["status"], "unresolved", "{copies}");
+    assert_eq!(copies["differences"], json!([]));
+}
+
+#[test]
+fn a_reviewed_root_dimension_with_a_source_path_matches_only_that_copy() {
+    let (mut s, first) = block_in_assembly();
+    let copy = run(&mut s, "occurrence.copy", json!({"occurrence": first, "translate": [100, 0, 0]}))["occurrence"].as_u64().unwrap();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].clone();
+    let edge = json!([{"edge": [100, 0, 15], "body": "Box", "path": [copy]}]);
+    run(&mut s, "sketch.dimension", json!({"sketch": plane, "type": "vertical", "entities": edge, "text_at": [90, 15]}));
+    let sketch = &s.doc.annotations.planes[0].sketch;
+    assert_eq!(sketch.links[0].placement.as_ref().unwrap().source, [copy]);
+    let constraint = sketch.constraints.iter().find(|c| c.kind.is_dimension()).unwrap().id.clone();
+    let (mut s, view) = drawn_from_the_front(s);
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    // Both sheet dimensions measure 30 mm and each agrees with its reviewed path.
+    for (x, occurrence, expected) in [(0, first, "unresolved"), (100, copy, "equivalent")] {
+        let height = add(&mut s, view, json!({"length": {"edge": {"point": [x, 0, 15], "path": [occurrence]}}}));
+        let pair = json!({"plane": plane, "constraint": constraint, "sheet": sheet, "view": ids::encode(view),
+                          "dimension": height["dimension"], "path": [occurrence]});
+        let result = comparison(&mut s, &pair);
+        assert_eq!(result["status"], expected, "{result}");
+    }
+}
+
+#[test]
+fn a_reviewed_placement_is_required_even_for_identical_copies() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"component": part["component"], "on": {"view": "front"}}))["plane"].clone();
+    let edge = json!([{"edge": [0, 0, 15], "body": "Box"}]);
+    run(&mut s, "sketch.dimension", json!({"sketch": plane, "type": "vertical", "entities": edge, "text_at": [-20, 15]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let copy = run(&mut s, "occurrence.copy", json!({"occurrence": part["occurrence"], "translate": [100, 0, 0]}))["occurrence"].clone();
+    let (mut s, view) = drawn_from_the_front(s);
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let length = |at: [i32; 3]| json!({"length": {"edge": {"point": at, "path": [part["occurrence"]]}}});
+    let height = add(&mut s, view, length([0, 0, 15]));
+    let mut pair =
+        json!({"plane": plane, "constraint": "k1", "sheet": sheet, "view": ids::encode(view), "dimension": height["dimension"], "path": [copy]});
+    let wrong = comparison(&mut s, &pair);
+    assert_eq!(wrong["status"], "unresolved", "{wrong}");
+    assert_eq!(wrong["differences"], json!([]));
+    pair["path"] = json!([part["occurrence"]]);
+    let right = comparison(&mut s, &pair);
+    assert_eq!(right["status"], "equivalent", "{right}");
+    assert_eq!(right["model"]["nominal"], 30.0);
+    // The supplied pair wins even though the view still holds a dimension of exactly 30.
+    pair["dimension"] = add(&mut s, view, length([40, 0, 30]))["dimension"].clone();
+    let other = comparison(&mut s, &pair);
+    assert_eq!(other["status"], "changed", "{other}");
+    assert_eq!(other["differences"], json!(["nominal"]));
+}
+
+#[test]
+fn a_reviewed_pair_never_falls_back_to_matching_by_value() {
+    let (mut s, pair) = reviewed_width();
+    for key in ["path", "plane", "constraint", "sheet", "view", "dimension"] {
+        let mut missing = pair.clone();
+        missing.as_object_mut().unwrap().remove(key);
+        assert!(s.execute(COMPARE, &missing).is_err(), "{missing}");
+        let mut wrong = pair.clone();
+        wrong[key] = match key {
+            "path" => json!([99]),
+            "plane" => json!(99),
+            "constraint" => json!("unknown"),
+            _ => json!(ids::encode(99)),
+        };
+        let reply = comparison(&mut s, &wrong);
+        assert_eq!(reply["status"], "unresolved", "{key}: {reply}");
+        assert!(reply["why"].is_string());
+        assert_eq!(reply["differences"], json!([]));
+    }
+    edit(&mut s, &pair["dimension"], json!({"tolerance": null, "override_text": "80"}));
+    let overridden = comparison(&mut s, &pair);
+    assert_eq!(overridden["status"], "unresolved", "{overridden}");
+    assert_eq!(overridden["differences"], json!([]));
+}
+
+#[test]
+fn a_reviewed_edge_split_in_two_is_ambiguous_even_with_a_last_good_width() {
+    let (mut s, pair) = reviewed_width();
+    let drawing = ids::encode(s.drawing("test").unwrap().id);
+    run(&mut s, INSPECT, json!({"dimension": pair["dimension"]}));
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 5, "height": 5, "corner": [35, -1, 26], "operation": "cut", "targets": ["Box"]}));
+    run(&mut s, "drawing.open", json!({"drawing": drawing}));
+    let split = comparison(&mut s, &pair);
+    assert_eq!(split["status"], "ambiguous", "{split}");
+    assert!(split["why"].is_string());
+    assert_eq!(split["differences"], json!([]));
+}
+
 fn reads(reply: &Value, value: f64, text: &str) {
     assert_eq!((reply["status"].as_str(), reply["text"].as_str()), (Some("ok"), Some(text)), "{reply}");
     assert!((reply["value"].as_f64().unwrap() - value).abs() < 1e-9, "{reply}");
@@ -610,6 +942,115 @@ fn a_radial_dimension_reads_a_hole_and_an_edit_makes_it_a_diameter() {
         let e = s.execute(EDIT, &p).err().map(|e| e.to_string()).unwrap_or_else(|| panic!("accepted: {p}"));
         assert!(e.contains("a radial dimension has only `diameter`"), "{p}: {e}");
     }
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+}
+
+/// A hole's diameter shown as a linear dimension: added so, it is a diameter without asking; an
+/// edit turns a leader into a horizontal one and back, one undo step each, and it reads the same
+/// number. Only a diameter is shown so, never `aligned`, and no other kind takes `linear`.
+#[test]
+fn a_hole_diameter_is_shown_as_a_linear_dimension_and_back() {
+    let (mut s, view) = front_view();
+    let drawing = s.drawing("test").unwrap().id;
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "solid.cylinder", json!({"radius": 6, "height": 42, "base": [40, -1, 15], "axis": "Y", "operation": "cut", "targets": ["Box"]}));
+    run(&mut s, "drawing.open", json!({"drawing": ids::encode(drawing)}));
+    let hole = json!({"body": "Box", "index": round_index(&s, [40.0, 0.0, 15.0], 6.0)});
+    let upright = add(&mut s, view, json!({"radial": {"edge": hole, "linear": "vertical"}}));
+    reads(&upright, 12.0, "⌀12.00");
+    let kind = &upright["record"]["kind"]["radial"];
+    assert_eq!((&kind["diameter"], &kind["linear"]), (&json!(true), &json!("vertical")), "{upright}");
+
+    let id = add(&mut s, view, json!({"radial": {"edge": hole}}))["dimension"].clone();
+    let steps = s.undo.len();
+    assert_eq!(edit(&mut s, &id, json!({"linear": "horizontal"}))["changed"], json!(["offset_mm", "linear"]));
+    let inspected = run(&mut s, INSPECT, json!({"dimension": id}));
+    reads(&inspected, 12.0, "⌀12.00");
+    assert_eq!(inspected["record"]["kind"]["radial"]["linear"], json!("horizontal"), "{inspected}");
+    assert_eq!(edit(&mut s, &id, json!({"linear": null}))["changed"], json!(["offset_mm", "linear"]));
+    assert_eq!(run(&mut s, INSPECT, json!({"dimension": id}))["record"]["kind"]["radial"].get("linear"), None);
+    assert_eq!(s.undo.len(), steps + 2, "one undo step each");
+
+    let radius = add(&mut s, view, json!({"radial": {"edge": hole, "diameter": false}}))["dimension"].clone();
+    let length = add(&mut s, view, json!({"length": {"edge": [40, 0, 30]}}))["dimension"].clone();
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    for (id, set, why) in [
+        (&id, json!({"linear": "aligned"}), "a circle has no segment to align with"),
+        (&radius, json!({"linear": "horizontal"}), "a radius is never shown as a linear dimension"),
+        (&length, json!({"linear": "horizontal"}), "`linear` is a radial diameter's"),
+    ] {
+        let p = json!({"dimension": id, "set": set});
+        let e = s.execute(EDIT, &p).err().map(|e| e.to_string()).unwrap_or_else(|| panic!("accepted: {p}"));
+        assert!(e.contains(why), "{p}: {e}");
+    }
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+}
+
+/// A linear diameter's line lies outside its circle, however large: one added so is 10 mm past the
+/// rim, a leader turned into one keeps how far past the rim it was, and turned back it is as it was.
+/// An offset given with the change is kept as given, and text placed on the sheet stays where it is.
+#[test]
+fn a_linear_diameters_line_lies_outside_a_large_hole() {
+    let (mut s, view) = front_view();
+    let drawing = s.drawing("test").unwrap().id;
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "solid.cylinder", json!({"radius": 13, "height": 42, "base": [40, -1, 15], "axis": "Y", "operation": "cut", "targets": ["Box"]}));
+    run(&mut s, "drawing.open", json!({"drawing": ids::encode(drawing)}));
+    let hole = json!({"body": "Box", "index": round_index(&s, [40.0, 0.0, 15.0], 13.0)});
+    let offset = |s: &mut Session, id: &Value| run(s, INSPECT, json!({"dimension": id}))["record"]["offset_mm"].as_f64().unwrap();
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+
+    let added = add(&mut s, view, json!({"radial": {"edge": hole, "linear": "horizontal"}}))["dimension"].clone();
+    assert!(near(offset(&mut s, &added).abs(), 23.0), "added 10 mm past the rim: {}", offset(&mut s, &added));
+
+    let id = add(&mut s, view, json!({"radial": {"edge": hole}}))["dimension"].clone();
+    edit(&mut s, &id, json!({"offset_mm": 4}));
+    edit(&mut s, &id, json!({"linear": "vertical"}));
+    assert!(near(offset(&mut s, &id), 17.0), "as far past the rim as the leader was: {}", offset(&mut s, &id));
+    edit(&mut s, &id, json!({"linear": "horizontal"}));
+    assert!(near(offset(&mut s, &id), 17.0), "another way moves nothing: {}", offset(&mut s, &id));
+    edit(&mut s, &id, json!({"linear": null}));
+    assert!(near(offset(&mut s, &id), 4.0), "back as it was: {}", offset(&mut s, &id));
+    edit(&mut s, &id, json!({"linear": "horizontal", "offset_mm": 5}));
+    assert!(near(offset(&mut s, &id), 5.0), "a given offset is kept: {}", offset(&mut s, &id));
+
+    let placed = add(&mut s, view, json!({"radial": {"edge": hole}}))["dimension"].clone();
+    edit(&mut s, &placed, json!({"text": {"at": [6, 40]}}));
+    edit(&mut s, &placed, json!({"linear": "horizontal"}));
+    let text = run(&mut s, INSPECT, json!({"dimension": placed}))["record"]["text"]["at"].clone();
+    assert!(near(text[0].as_f64().unwrap(), 6.0) && near(text[1].as_f64().unwrap(), 40.0), "placed text stays: {text}");
+    assert!(offset(&mut s, &placed) > 30.0, "its line runs under the text: {}", offset(&mut s, &placed));
+
+    // On a view turned on its sheet too: the text's place is on the view's own axes, which turn with it.
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(view), "set": {"rotation": 90}}));
+    for linear in [json!(null), json!("horizontal"), json!("vertical")] {
+        edit(&mut s, &placed, json!({"linear": linear}));
+        let text = run(&mut s, INSPECT, json!({"dimension": placed}))["record"]["text"]["at"].clone();
+        let stays = near(text[0].as_f64().unwrap(), 6.0) && near(text[1].as_f64().unwrap(), 40.0);
+        assert!(stays, "placed text stays on a turned view, {linear}: {text}");
+    }
+}
+
+/// A dimension's text direction: a new one follows its drawing (none of its own); an edit sets it
+/// level or aligned and clears it with `null`, one undo step each; a direction it doesn't know is
+/// refused and changes nothing.
+#[test]
+fn an_edit_sets_a_dimensions_own_text_direction_and_clears_it() {
+    let (mut s, view) = front_view();
+    let added = add(&mut s, view, json!({"length": {"edge": [40, 0, 30]}}));
+    assert_eq!(added["record"].get("text_direction"), None, "{added}");
+    let id = added["dimension"].clone();
+    let steps = s.undo.len();
+    let own = |s: &mut Session| run(s, INSPECT, json!({"dimension": id}))["record"].get("text_direction").cloned();
+    assert_eq!(edit(&mut s, &id, json!({"text_direction": "unidirectional"}))["changed"], json!(["text_direction"]));
+    assert_eq!(own(&mut s), Some(json!("unidirectional")));
+    assert_eq!(edit(&mut s, &id, json!({"text_direction": "aligned"}))["changed"], json!(["text_direction"]));
+    assert_eq!(own(&mut s), Some(json!("aligned")));
+    assert_eq!(edit(&mut s, &id, json!({"text_direction": null}))["changed"], json!(["text_direction"]));
+    assert_eq!(own(&mut s), None);
+    assert_eq!(s.undo.len(), steps + 3, "one undo step each");
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    assert!(s.execute(EDIT, &json!({"dimension": id, "set": {"text_direction": "sideways"}})).is_err());
     assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
 }
 
@@ -1344,6 +1785,42 @@ fn an_ordinate_set_reads_each_hole_and_follows_a_model_edit() {
     run(&mut s, "drawing.open", drawing);
     let crossed = run(&mut s, INSPECT, json!({"dimension": before_it["dimension"]}));
     assert_eq!((crossed["status"].as_str(), read(&crossed)), (Some("ok"), vec!["15.00".to_string()]), "{crossed}");
+}
+
+/// In metres a 4 mm hole reads ⌀0.004, as its callout does, and not ⌀0.00 (#43636): its tolerance has
+/// as many decimals, an ordinate at its origin still reads 0, one 4 mm before it reads -0.004, and a
+/// second unit too coarse for it shows its first digit. In millimetres nothing changes.
+#[test]
+fn a_small_hole_in_metres_reads_its_size_as_its_callout_does() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"}));
+    run(&mut s, "solid.hole", json!({"position": [4, 20, 30], "diameter": 4, "name": "Hole"}));
+    let (mut s, view) = drawn_from(s, NamedView::Top);
+    let rim = json!({"body": "Box", "index": round_index(&s, [4.0, 20.0, 30.0], 2.0)});
+    let hole = add(&mut s, view, json!({"radial": {"edge": rim}}));
+    reads(&hole, 4.0, "⌀4.00");
+    let kind = json!({"ordinate": {"origin": {"centre": rim}, "targets": [[0, 0, 30], {"centre": rim}, [80, 0, 30]], "direction": "horizontal"}});
+    let set = add(&mut s, view, kind);
+    let read = |reply: &Value| reply["members"].as_array().unwrap().iter().map(|m| m["text"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(read(&set), ["-4.00", "0.00", "76.00"]);
+
+    run(&mut s, "drawing.set", json!({"units": "m"}));
+    let id = hole["dimension"].clone();
+    reads(&run(&mut s, INSPECT, json!({"dimension": id})), 4.0, "⌀0.004");
+    let callout = run(&mut s, "drawing.hole_callout", json!({"feature": 2}));
+    assert_eq!(callout["text"], json!("⌀0.004 THRU"), "{callout}");
+    assert_eq!(read(&run(&mut s, INSPECT, json!({"dimension": set["dimension"]}))), ["-0.004", "0.00", "0.08"]);
+
+    edit(&mut s, &id, json!({"tolerance": {"plus": 0.001, "minus": 0.001}}));
+    reads(&run(&mut s, INSPECT, json!({"dimension": id})), 4.0, "⌀0.004 ±0.001");
+    edit(&mut s, &id, json!({"tolerance": null, "alternate_unit": {"unit": "in", "decimals": 0, "place": "brackets"}}));
+    reads(&run(&mut s, INSPECT, json!({"dimension": id})), 4.0, "⌀0.004 [0.2 in]");
+    // What the sheet prints is what was read.
+    let sheet = sheet_now(&s);
+    let hole = ids::decode(id.as_str().unwrap()).unwrap();
+    let group = sheet.scene.groups.iter().find(|g| g.object == hole).unwrap();
+    let printed = group.items.iter().any(|item| matches!(item, solidcraft_geom::paper::Item::Text(run) if run.text.contains("0.004")));
+    assert!(printed, "{:?}", group.items);
 }
 
 /// A corner 30 mm above the origin has a zero horizontal ordinate. On paper the origin's
@@ -2875,6 +3352,35 @@ fn an_ellipses_outermost_point_is_never_swapped_for_its_other_end() {
     assert!(refusal.contains("this reference still finds what it names"), "{refusal}");
 }
 
+/// A dimension on a view turned about its own line of sight (#28319, #32740). A plate 100 x 60 seen from
+/// the top, 60 tall on the paper with its dimension line to the right. Turned exactly half round, the
+/// dimension goes with the picture: still 60, its line on the plate's same side, now the paper's left.
+/// Turned 90 degrees, upright stays upright on the paper, where the plate is now 100 tall. A note goes with
+/// the picture either way: a point (x, y) from the view's middle is at (-x, -y) half round, and at (-y, x)
+/// with the model's x upwards.
+#[test]
+fn a_view_turned_half_round_keeps_its_dimensions_and_one_turned_by_90_degrees_measures_upright() {
+    for (up, value, text, offset, note_at) in
+        [([0.0, -1.0], 60.0, "60.00", 12.0, [-30.0, -12.0]), ([1.0, 0.0], 100.0, "100.00", -12.0, [-12.0, 30.0])]
+    {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+        let (mut s, view) = drawn_from(s, NamedView::Top);
+        let on = ids::encode(view);
+        let kind = json!({"linear": {"a": [0, 0, 10], "b": [100, 60, 10], "direction": "vertical"}});
+        let tall = run(&mut s, ADD, json!({"view": on, "kind": kind, "offset_mm": -12}));
+        reads(&tall, 60.0, "60.00");
+        run(&mut s, "drawing.note.add", json!({"anchor": {"view": on}, "at": [30, 12], "content": "Here"}));
+        run(&mut s, "drawing.view.edit", json!({"view": on, "set": {"view": {"direction": [0, 0, -1], "up": [up[0], up[1], 0]}}}));
+        let now = run(&mut s, INSPECT, json!({"dimension": tall["dimension"]}));
+        reads(&now, value, text);
+        assert_eq!(now["record"]["kind"]["linear"]["direction"], json!("vertical"), "up {up:?}: {now}");
+        assert_eq!(now["record"]["offset_mm"], json!(offset), "up {up:?}: {now}");
+        let at = Vec2::from(s.drawing("test").unwrap().notes[0].at);
+        assert!((at - Vec2::from(note_at)).len() < 1e-9, "up {up:?}: {at:?}");
+    }
+}
+
 /// A rod turned 30° about Y has no flat face square to the front view's height, and no corner at its
 /// highest point: its rims' outermost points bound it, 40 cos 30° + 2 x 10 sin 30° = 44.64 apart
 /// (#28319).
@@ -3894,7 +4400,7 @@ fn each_slot_reaches_its_own_reference() {
         (DimensionKind::Linear { a: point("a"), b: point("b"), direction, reading }, vec![(a, "corner a"), (b, "corner b")]),
         (DimensionKind::Length { edge: edge("e"), direction, reading }, vec![(SlotParam::Edge, "edge e")]),
         (DimensionKind::Angle { a: edge("a").into(), b: AngleArm::axis(face("b")), reading, other_side: false }, vec![(a, "edge a"), (b, "face b")]),
-        (DimensionKind::Radial { edge: edge("e"), diameter: false }, vec![(SlotParam::Edge, "edge e")]),
+        (DimensionKind::Radial { edge: edge("e"), diameter: false, linear: None }, vec![(SlotParam::Edge, "edge e")]),
         (
             DimensionKind::Chain { points: vec![point("0"), point("1")], direction },
             vec![(SlotParam::Point(0), "corner 0"), (SlotParam::Point(1), "corner 1")],
@@ -7607,6 +8113,35 @@ fn a_flat_pattern_view_dimensions_its_flat() {
     }
 }
 
+/// A flat with tear reliefs, whose cuts the view draws (#39391), measures its edges and bend line as before:
+/// a cut is no edge of it, though each lies in line with a side of the flange. By hand
+/// ([`crate::cmd::drawing_view::tests::torn_sheet`]): the sheet is 40 across, the flange 40 − 2 · 10 = 20, and
+/// its free edge is 13 + π/2 (1 + 0.5) / 2 = 14.178097 from the bend line. Saved and opened again, each reads
+/// and lies the same.
+#[test]
+fn a_flat_with_tear_reliefs_keeps_its_dimensions() {
+    let mut s = crate::cmd::drawing_view::tests::torn_sheet(10.0, 10.0);
+    let reply = run(&mut s, "drawing.view.flat", json!({"sheet": "Sheet 1", "scale": "2:1", "position_mm": [200, 150]}));
+    let view = ids::decode(reply["view"].as_str().unwrap()).unwrap();
+    let free = 71.0 + std::f64::consts::PI * 0.75;
+    let mut added = Vec::new();
+    for (a, b, want) in [
+        (json!({"edge": [30, 0]}), json!({"edge": [30, 40]}), 40.0),
+        (json!({"edge": [66, 10]}), json!({"edge": [66, 30]}), 20.0),
+        (json!({"edge": [free, 20]}), json!({"bend": 1}), 13.0 + std::f64::consts::PI * 0.375),
+    ] {
+        let made = add_flat(&mut s, view, json!({"flat_distance": {"a": a, "b": b}}));
+        assert!(made["status"] == "ok" && (value_of(&made) - want).abs() < 1e-6, "{want}: {made}");
+        added.push(made["dimension"].clone());
+    }
+    let drawing = s.open_drawing.unwrap();
+    let mut opened = reopened(&mut s, drawing, "torn-flat-dimensions.sc");
+    for d in &added {
+        let [was, now] = [&mut s, &mut opened].map(|s| run(s, INSPECT, json!({"dimension": d})));
+        assert_eq!((&was["value"], &was["layout"], &was["status"]), (&now["value"], &now["layout"], &now["status"]), "{d}");
+    }
+}
+
 /// A flat pattern dimension placed with no offset lies outside the flat, 10 mm on paper past its
 /// outline on the nearer side, at 1:1 and 1:2: the blank's length between the flat's bottom and top
 /// edges, measured at their middle (x = 50 of a flat 100 wide), sits 50 + 10 mm from there at
@@ -7964,6 +8499,62 @@ fn a_section_views_lines_name_the_parts_own_faces_and_edges() {
     }
     let solidcraft_kernel::hlr::Source::Edge { edge, .. } = pick(&mut s, 302.0, 133.0) else { panic!("the flange's top isn't an edge") };
     reads(&add(&mut s, section, json!({"length": {"edge": named(edge)}})), 60.0, "60.00");
+}
+
+/// A cut straight across a round part names the part's own round edges (#33758): on a section of the
+/// bush across its shaft at z = 20, seen from either side, and on a half section, whose other half is
+/// not cut, the shaft's circle is Ø30 and the bore's Ø12 all the way round. Before, the cut circles
+/// were named as the surfaces' outlines and refused, as a cylinder seen end-on has none.
+#[test]
+fn a_cut_straight_across_a_round_part_names_its_round_edges() {
+    for (kind, points, arrows) in [
+        ("full", json!([[-40.0, 20.0], [40.0, 20.0]]), "right"),
+        ("full", json!([[-40.0, 20.0], [40.0, 20.0]]), "left"),
+        ("half", json!([[-40.0, 20.0], [0.0, 20.0], [0.0, 60.0]]), "right"),
+    ] {
+        let (mut s, _, sheet) = sectioned_bush();
+        let front =
+            run(&mut s, "drawing.view.base", json!({"sheet": ids::encode(sheet), "view": "front", "scale": "1:1", "position_mm": [100.0, 80.0]}));
+        let line = json!({"kind": kind, "points": points, "arrows": arrows});
+        let made = run(&mut s, "drawing.view.section", json!({"parent": front["view"], "line": line, "place": {"at": [280.0, 60.0]}}));
+        let section = ids::decode(made["view"].as_str().unwrap()).unwrap();
+        for (radius, text) in [(15.0, "⌀30.00"), (6.0, "⌀12.00")] {
+            for degrees in [20.0_f64, 110.0, 200.0, 290.0] {
+                let turn = degrees.to_radians();
+                let at = Vec2::new(280.0 + radius * turn.det_cos(), 60.0 + radius * turn.det_sin());
+                let hit =
+                    crate::drawing_scene::line_at(&mut s, sheet, at, 0.5).unwrap().unwrap_or_else(|| panic!("{kind} {arrows}: nothing at {at:?}"));
+                assert_eq!(hit.view, section, "{kind} {arrows}: {at:?}");
+                let solidcraft_kernel::hlr::Source::Edge { edge, .. } = hit.source else {
+                    panic!("{kind} {arrows}: {at:?} isn't a round edge: {:?}", hit.source)
+                };
+                let named = json!({"body": "Bush", "index": edge, "path": []});
+                reads(&add(&mut s, section, json!({"radial": {"edge": named, "diameter": true}})), 2.0 * radius, text);
+            }
+        }
+    }
+}
+
+/// The round edge is found on the whole part (#33758): a Ø6 port from a block's front face into its
+/// Ø20 bore has its one round edge on that face, which the cut takes away. The port's circle on the
+/// cut face is that edge still, not the port's end in the bore, which is no circle.
+#[test]
+fn a_cut_across_a_port_names_the_round_edge_the_cut_took_away() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 40, "corner": [-20, -20, 0], "body_name": "Block"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 42, "base": [-21, 0, 20], "axis": "X", "operation": "cut", "targets": ["Block"]}));
+    run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 21, "base": [0, -21, 20], "axis": "Y", "operation": "cut", "targets": ["Block"]}));
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let top = run(&mut s, "drawing.view.base", json!({"sheet": ids::encode(sheet), "view": "top", "scale": "1:1", "position_mm": [100.0, 230.0]}));
+    let line = json!({"kind": "full", "points": [[-40.0, -15.0], [40.0, -15.0]], "arrows": "left"});
+    let made = run(&mut s, "drawing.view.section", json!({"parent": top["view"], "line": line, "place": {"at": [280.0, 145.0]}}));
+    let section = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    let hit = crate::drawing_scene::line_at(&mut s, sheet, Vec2::new(283.0, 145.0), 0.5).unwrap().expect("the port's circle");
+    let solidcraft_kernel::hlr::Source::Edge { edge, .. } = hit.source else { panic!("not a round edge: {:?}", hit.source) };
+    let circle = solidcraft_kernel::edge_circle(&s.model.state().body("Block").unwrap().body, edge).expect("a circle");
+    assert!((circle.center.y + 20.0).abs() < 1e-9 && (circle.radius - 3.0).abs() < 1e-9, "the edge on the front face: {circle:?}");
+    reads(&add(&mut s, section, json!({"radial": {"edge": {"body": "Block", "index": edge, "path": []}, "diameter": true}})), 6.0, "⌀6.00");
 }
 
 /// An edge the cut leaves whole, behind it, names the part's edge whole (#33758; adapted from
@@ -8425,6 +9016,36 @@ fn a_dimension_measures_to_an_edges_midpoint_and_an_end_attaches_onto_one() {
     let (mut shaft, view) = drawn_from_the_front(shaft);
     let rim = json!({"midpoint": [0.0, 7.0710678118654755, 7.0710678118654755]});
     let e = refused(&mut shaft, json!({"view": ids::encode(view), "kind": {"linear": {"a": rim, "b": [20, 0, 10]}}}));
+    assert!(e.contains("isn't straight"), "{e}");
+}
+
+/// #39050: the straight sides of a loft's slot sections are splines in the model, and every
+/// reference that takes a straight edge takes them. On a loft from a slot 51 by 44 to one 66 by 10 at
+/// 103, seen from the top: between the middles of the upper slot's two sides, 10, and of the lower
+/// one's, 44; from the corner of a block at (50, -20, 103) to where its edge along Y meets the line
+/// of the upper slot's side at y = 5, 25; and an auxiliary view folds along that side. A round end
+/// is still no straight edge.
+#[test]
+fn a_lofts_straight_spline_edges_are_straight_edges() {
+    let mut s = Session::default();
+    for (name, z, half, width) in [("Bottom", 0.0, 25.5, 44.0), ("Top", 103.0, 33.0, 10.0)] {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
+        run(&mut s, "sketch.slot.overall", json!({"p0": [-half, 0], "p1": [half, 0], "width": width}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Bottom"}, {"sketch": "Top"}]}));
+    run(&mut s, "solid.box", json!({"corner": [50, -20, 93], "length": 10, "width": 40, "height": 10, "body_name": "Block"}));
+    let (mut s, view) = drawn_from(s, NamedView::Top);
+    for (z, y, value, text) in [(103.0, 5.0, 10.0, "10.00"), (0.0, 22.0, 44.0, "44.00")] {
+        let middles = json!({"linear": {"a": {"midpoint": [0, y, z]}, "b": {"midpoint": [0, -y, z]}, "direction": "vertical"}});
+        reads(&add(&mut s, view, middles), value, text);
+    }
+    let sharp = json!({"intersection": {"a": {"edge": [0, 5, 103]}, "b": {"edge": [50, 0, 103]}}});
+    reads(&add(&mut s, view, json!({"linear": {"a": [50, -20, 103], "b": sharp, "direction": "vertical"}})), 25.0, "25.00");
+    run(&mut s, "drawing.view.auxiliary", json!({"parent": ids::encode(view), "edge": [0, 5, 103]}));
+
+    let round = json!({"linear": {"a": {"midpoint": [33, 0, 103]}, "b": [50, -20, 103], "direction": "vertical"}});
+    let e = refused(&mut s, json!({"view": ids::encode(view), "kind": round}));
     assert!(e.contains("isn't straight"), "{e}");
 }
 
