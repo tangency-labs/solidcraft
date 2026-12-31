@@ -899,7 +899,8 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   or remove the other pick. For convex straight edges with square ends, compare each pair
   of segments, including diagonally opposite picks. Cut the original sections together
   when their reaches overlap and one overflows, or when a rail reaches the far end of a
-  meeting pick (`blend::run_out::plan_overlapping_rounds`). Where every edge of a face
+  meeting pick (`blend::run_out::plan_overlapping_rounds`), unless it ends there and the corner
+  still rounds smoothly (`taken_up_smoothly`). Where every edge of a face
   is picked, the blend executives size its rim and close it where the rails meet, even
   if a round runs past a neighbouring face. At a three-edge corner, equal rounds
   still meet on the corner ball. If the cuts cannot be trimmed together, refuse

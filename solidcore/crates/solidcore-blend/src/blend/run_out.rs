@@ -1433,6 +1433,65 @@ fn whole_face_picked(b: &Brep, wedges: &[StraightWedge], edges: &[EdgeId]) -> Re
     Ok(false)
 }
 
+/// A round of [`plan_overlapping_rounds`]: its edge's length and ends, how
+/// far its rails lie from the edge, and whether it runs off an end face.
+struct CornerRound {
+    length: f64,
+    vertices: [VertexId; 2],
+    reach: f64,
+    missed: bool,
+    radius: f64,
+}
+
+/// Whether the rounds `at` one vertex take up a pick there and the corner
+/// still rounds smoothly, so that it is no overlap to cut. One pick is taken
+/// up by all the others there, which have one radius, end at its far end
+/// within `within` and meet no pick at that end: it can be rounded first and
+/// what is left of the others after it. Two picks that take up each other
+/// are such a corner where their radii are equal. `picks_at` counts the picks
+/// at a vertex.
+fn taken_up_smoothly(
+    rounds: &[CornerRound],
+    at: &[usize],
+    [tolerance, within]: [f64; 2],
+    picks_at: impl Fn(VertexId) -> usize,
+) -> bool {
+    let Some(here) = at
+        .iter()
+        .map(|&i| rounds.get(i))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+    let others = |c: usize| {
+        here.iter()
+            .enumerate()
+            .filter(move |&(i, _)| i != c)
+            .map(|(_, r)| *r)
+    };
+    let used: Vec<usize> = (0..here.len())
+        .filter(|&c| {
+            here.get(c)
+                .is_some_and(|p| others(c).any(|r| r.reach + tolerance >= p.length))
+        })
+        .collect();
+    let one_radius = |r: &CornerRound, q: &CornerRound| (r.radius - q.radius).abs() <= tolerance;
+    let ends_on = |r: &CornerRound, p: &CornerRound| (r.reach - p.length).abs() <= within;
+    let free = |p: &CornerRound| p.vertices.iter().any(|&v| picks_at(v) == 1);
+    if here.iter().any(|r| r.missed) {
+        return false;
+    }
+    match (used.as_slice(), here.as_slice()) {
+        (&[_, _], &[a, b]) => {
+            one_radius(a, b) && ends_on(a, b) && ends_on(b, a) && free(a) && free(b)
+        }
+        (&[c], _) => here.get(c).is_some_and(|p| {
+            others(c).all(|r| ends_on(r, p) && others(c).all(|q| one_radius(r, q))) && free(p)
+        }),
+        _ => false,
+    }
+}
+
 /// Convex rounds whose original sections must be cut together. Building
 /// an overflowing round first can move the other round onto its cylinder
 /// or consume the other pick entirely.
@@ -1441,7 +1500,9 @@ fn whole_face_picked(b: &Brep, wedges: &[StraightWedge], edges: &[EdgeId]) -> Re
 /// With square ends its reach therefore bounds the distance of the cut
 /// from the picked segment. Two disjoint segments can be within the sum
 /// of those reaches even if no edge connects them. At a shared vertex a
-/// rail can also land exactly at the far end of the other pick.
+/// rail can also reach the far end of the other pick, or run past it.
+/// Where it lands on that end and the corner still rounds smoothly
+/// ([`taken_up_smoothly`]), it is not cut here.
 ///
 /// Without overflow the band check still owns the full round and its
 /// size limit. Equal rounds at a three-edge corner need a corner ball.
@@ -1468,6 +1529,8 @@ pub fn plan_overlapping_rounds(
         return Ok(None);
     };
     let zone = brep_zone_tol_3d(k, b, SmallTopoType::default()).max(tolerance);
+    // Each end of an edge may lie the body's tolerance off, so its length twice that.
+    let within = zone.max(2.0 * zone.clamp(1e-6, 5e-5));
     let mut ends = std::collections::BTreeMap::<VertexId, Vec<usize>>::new();
     let mut rounds = Vec::new();
     for (idx, ((w, p), &r)) in wedges.iter().zip(&plans).zip(each).enumerate() {
@@ -1479,12 +1542,31 @@ pub fn plan_overlapping_rounds(
         };
         rounds.push((w, p.reach, missed, r));
     }
+    let corner: Vec<CornerRound> = rounds
+        .iter()
+        .map(|&(w, reach, missed, radius)| CornerRound {
+            length: (w.end - w.start).length(),
+            vertices: w.vertices,
+            reach,
+            missed,
+            radius,
+        })
+        .collect();
+    let smooth: std::collections::BTreeSet<VertexId> = ends
+        .iter()
+        .filter(|(_, at)| {
+            taken_up_smoothly(&corner, at, [tolerance, within], |v| {
+                ends.get(&v).map_or(0, Vec::len)
+            })
+        })
+        .map(|(&v, _)| v)
+        .collect();
     // A common ball must be clipped as a sphere, even when it extends
     // beyond an end face. Intersecting cylinders would leave a sharp tip.
     // An ordinary unequal three-edge corner whose own rounds still fit must
     // also keep its certified setback fill instead of being cut as prisms
     // just because a distant edge overflows.
-    for at in ends.values() {
+    for (v, at) in &ends {
         match at.as_slice() {
             [] | [_] | [_, _] => {}
             [i, j, l] => {
@@ -1504,7 +1586,7 @@ pub fn plan_overlapping_rounds(
                                     })
                             })
                     })
-                });
+                }) && !smooth.contains(v);
                 if equal || !swallows {
                     return Ok(None);
                 }
@@ -1516,13 +1598,14 @@ pub fn plan_overlapping_rounds(
     for (i, &(a, ra, first, _)) in rounds.iter().enumerate() {
         k.check_cancelled("blend::run_out::plan_overlapping_rounds")?;
         for &(c, rc, second, _) in rounds.iter().skip(i + 1) {
-            if a.vertices.iter().any(|v| c.vertices.contains(v)) {
+            if let Some(v) = a.vertices.iter().find(|v| c.vertices.contains(v)) {
                 // At a mitre the original edges already meet. A rail that
                 // reaches the far end leaves no edge for the second pass.
                 overlap |= first
                     || second
-                    || ra + tolerance >= (c.end - c.start).length()
-                    || rc + tolerance >= (a.end - a.start).length();
+                    || (!smooth.contains(v)
+                        && (ra + tolerance >= (c.end - c.start).length()
+                            || rc + tolerance >= (a.end - a.start).length()));
             } else if first || second {
                 let closest = crate::geom::geom_utility::p2::segment_segment_closest_point(
                     a.start, a.end, c.start, c.end, tolerance,
