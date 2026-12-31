@@ -443,6 +443,59 @@ fn extrude_profiles_invert_selection_uses_one_sketch_and_preserves_the_design() 
     assert_eq!(h.app.session.doc.to_json(), original.to_json(), "inversion changes no design geometry");
 }
 
+/// A circle in a square, beside another square: inverting swaps the picked and the unpicked of the
+/// three areas, whichever were picked, and inverting again gives the first selection back
+/// (#45188). The circle's own area was left out, so it could be inverted only once. With nothing
+/// picked, Invert still takes what was drawn, the hole left open.
+#[test]
+fn inverting_profiles_twice_gives_an_area_inside_another_back() {
+    use solidcraft_engine::Sel;
+
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Plate"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[20,20]})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center":[10,10],"radius":4})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[30,0],"p1":[40,10]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let sketch = h.app.session.doc.find_feature("Plate").unwrap().id;
+    let state = h.app.session.world_state().unwrap();
+    let at = |x: f64, y: f64| {
+        let profiles = &state.sketch(sketch).unwrap().profiles;
+        profiles.iter().position(|p| p.contains(cad_values::Vec2::new(x, y))).unwrap()
+    };
+    let (ring, hole, beside) = (at(1.0, 1.0), at(10.0, 10.0), at(35.0, 5.0));
+    h.app.start("solid.extrude");
+    h.frames(7);
+    let picked = |h: &Harness| {
+        let mut picked: Vec<usize> = h.app.dialog.as_ref().unwrap().inputs[0]
+            .items
+            .iter()
+            .filter_map(|x| match x {
+                Sel::Profile { index, .. } => Some(*index),
+                _ => None,
+            })
+            .collect();
+        picked.sort_unstable();
+        picked
+    };
+    let sorted = |mut v: Vec<usize>| {
+        v.sort_unstable();
+        v
+    };
+    for (first, inverted) in [(vec![hole], vec![ring, beside]), (vec![ring], vec![hole, beside]), (vec![hole, beside], vec![ring])] {
+        h.app.dialog.as_mut().unwrap().inputs[0].items = first.iter().map(|&index| Sel::Profile { sketch, index }).collect();
+        h.frames(2);
+        for want in [&inverted, &first, &inverted] {
+            h.step(&json!({"click":{"handle":"dialog:invert_profiles"}})).unwrap();
+            assert_eq!(picked(&h), sorted(want.clone()), "from {first:?}");
+        }
+    }
+    h.app.dialog.as_mut().unwrap().inputs[0].items.clear();
+    h.frames(2);
+    h.step(&json!({"click":{"handle":"dialog:invert_profiles"}})).unwrap();
+    assert_eq!(picked(&h), sorted(vec![ring, beside]), "nothing picked: what was drawn");
+}
+
 /// Clearing a complete profile selection must not jump to the newest sketch on the next
 /// inversion. A later explicit pick of another sketch replaces the retained context (#18704).
 #[test]

@@ -4988,17 +4988,14 @@ fn invert_profile_sketch(d: &Dialog, s: &Session) -> Option<u64> {
         .or_else(|| s.doc.features.iter().rev().find(|f| matches!(f.kind, FeatureKind::Sketch { .. })).map(|f| f.id))
 }
 
-/// Swap picked and unpicked drawn profiles of one sketch, including when no profile is picked.
-/// Other input items (for example picked faces) are preserved. The sketch's existing hole and
+/// Swap picked and unpicked areas of one sketch. An area inside another counts by itself (a hole's
+/// circle in a plate), so a second swap gives the first selection back (#45188). With none
+/// picked, it takes what was drawn, its holes left open. Other input items (for example picked faces) are preserved. The sketch's existing hole and
 /// projection rules are shared with the Browser's "pick sketch" action (#18704).
 fn invert_extrude_profiles(d: &mut Dialog, s: &Session) -> bool {
     let Some(sketch) = invert_profile_sketch(d, s) else { return false };
     let state = crate::open_meshing::session_world(s);
     let Some(solved) = state.sketch(sketch) else { return false };
-    let candidates = drawn_profiles(solved);
-    if candidates.is_empty() {
-        return false;
-    }
     let Some(input) = d.inputs.first_mut() else { return false };
     let selected: Vec<usize> = input
         .items
@@ -5008,6 +5005,10 @@ fn invert_extrude_profiles(d: &mut Dialog, s: &Session) -> bool {
             _ => None,
         })
         .collect();
+    let candidates = if selected.is_empty() { drawn_profiles(solved) } else { drawn_areas(solved) };
+    if candidates.is_empty() {
+        return false;
+    }
     input.items.retain(|item| !matches!(item, Sel::Profile { sketch: id, .. } if *id == sketch));
     input.items.extend(candidates.into_iter().filter(|index| !selected.contains(index)).map(|index| Sel::Profile { sketch, index }));
     d.profile_invert_sketch = Some(sketch);
@@ -5070,12 +5071,26 @@ fn drawn_profiles(ss: &solidcraft_engine::doc::SolvedSketch) -> Vec<usize> {
         return outermost_profiles(&ss.profiles).collect();
     }
     let outermost: Vec<&solidcraft_engine::sketch::Profile> = outermost_profiles(&drawn).filter_map(|i| drawn.get(i)).collect();
+    profiles_within(ss, &outermost)
+}
+
+/// As [`drawn_profiles`], with the areas that lie inside others too (a circle in a square).
+fn drawn_areas(ss: &solidcraft_engine::doc::SolvedSketch) -> Vec<usize> {
+    let drawn = solidcraft_engine::sketch::find_drawn_profiles(&ss.sketch);
+    if drawn.is_empty() {
+        return (0..ss.profiles.len()).collect();
+    }
+    profiles_within(ss, &drawn.iter().collect::<Vec<_>>())
+}
+
+/// The profiles of `ss` that lie in one of `drawn`.
+fn profiles_within(ss: &solidcraft_engine::doc::SolvedSketch, drawn: &[&solidcraft_engine::sketch::Profile]) -> Vec<usize> {
     ss.profiles
         .iter()
         .enumerate()
         .filter(|(_, p)| {
             let probe = p.region.interior_point();
-            outermost.iter().any(|d| d.contains(probe))
+            drawn.iter().any(|d| d.contains(probe))
         })
         .map(|(i, _)| i)
         .collect()
