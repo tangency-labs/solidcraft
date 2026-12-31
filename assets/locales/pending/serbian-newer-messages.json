@@ -1,8 +1,8 @@
 {
   "sr": {
     "browser.manual_order": "Ручни редослед",
-    "browser.name_asc": "Назив А–Ш",
-    "browser.name_desc": "Назив Ш–А",
+    "browser.name_asc": "Назив, растуће",
+    "browser.name_desc": "Назив, опадајуће",
     "cmd.annotation.check.compare": "Упореди провере ознака",
     "cmd.browser.name_order": "Поређај положаје по називу",
     "cmd.drawing.dimension.compare": "Упореди коту цртежа са моделом",
