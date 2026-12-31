@@ -7274,7 +7274,10 @@ fn run_shell_offset_closing(
                 past,
                 t,
             )? {
-                return super::isolated::adopt(cavity, notifications);
+                // its own checks look only at the holes it was made for
+                if super::lost_bores::walls_kept(kernel, &source, &cavity, &open, t)? {
+                    return super::isolated::adopt(cavity, notifications);
+                }
             }
         }
         // (a second run is made apart from the caller's stores, which the first one wrote to)

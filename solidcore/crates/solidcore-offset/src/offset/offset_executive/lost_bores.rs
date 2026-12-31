@@ -404,6 +404,31 @@ pub(super) fn cavity(
     }
 }
 
+/// Whether `made`, a cavity of `source` (`open` kept) that another step made, is nowhere nearer
+/// than `wall` to the outside where a hole parts the opening's plane; `true` where none does, and
+/// `false` where it cannot be told.
+///
+/// # Errors
+///
+/// A cancellation of any call made.
+pub(super) fn walls_kept(
+    k: &mut Kernel,
+    source: &Brep,
+    made: &Brep,
+    open: &[FaceId],
+    wall: f64,
+) -> Result<bool> {
+    let kept = match bores(k, source, open) {
+        Ok(None) => Ok(true),
+        Ok(Some(_)) => wall_kept(k, source, made, open, wall),
+        Err(e) => Err(e),
+    };
+    match kept {
+        Err(e) if !e.is_cancelled() => Ok(false),
+        kept => kept,
+    }
+}
+
 /// [`cavity`], with the refusal of any step its own.
 fn put_back(
     k: &mut Kernel,
