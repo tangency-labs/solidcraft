@@ -116,7 +116,7 @@ pub const FOLD_BAND_DEG: f64 = 30.0;
 const FOLD_BAND_SIN: f64 = 0.5;
 
 /// Gauss–Legendre nodes and weights on `[−1, 1]`, 8 points (Abramowitz and Stegun, table 25.4).
-const GAUSS: [(f64, f64); 8] = [
+pub(super) const GAUSS: [(f64, f64); 8] = [
     (-0.960_289_856_497_536_3, 0.101_228_536_290_376_3),
     (-0.796_666_477_413_626_7, 0.222_381_034_453_374_5),
     (-0.525_532_409_916_329_0, 0.313_706_645_877_887_3),

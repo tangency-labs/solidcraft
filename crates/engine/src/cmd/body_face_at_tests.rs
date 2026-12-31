@@ -1,9 +1,10 @@
-//! #28134: `body_with_face_at` reads the triangles of the bodies whose mesh box is within pick
-//! reach of the point only. The body it finds is the one the full scan found, at every point.
+//! `body_with_face_at` considers the exact faces of bodies whose exact bounds are within pick
+//! reach of the point only. It finds the same body as an unfiltered exact face scan.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::{body_with_face_at, out_of_pick_reach};
 use crate::Session;
 use cad_geom::det::DetMath;
+use cad_geom::simplify::closest_on_triangle;
 use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_doc::appearance::{nearest_face, pick_tolerance};
@@ -13,28 +14,28 @@ use solidcraft_geom::prelude::*;
 use std::cell::Cell;
 
 thread_local! {
-    /// The bodies `body_with_face_at` read the triangles of on this thread, and those triangles.
+    /// The bodies `body_with_face_at` considered on this thread, and their candidate faces.
     static SCANNED: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
 }
 
-/// Counts one body whose triangles `body_with_face_at` reads.
+/// Counts one body and its candidate exact faces considered by `body_with_face_at`.
 pub(super) fn count_scan(b: &ModelBody) {
-    let triangles = b.mesh().triangles.len();
+    let faces = b.body.face_count();
     SCANNED.with(|c| {
         let (bodies, total) = c.get();
-        c.set((bodies + 1, total + triangles));
+        c.set((bodies + 1, total + faces));
     });
 }
 
-/// `f`'s result, and the bodies and triangles `body_with_face_at` read while it ran.
+/// `f`'s result, and the bodies and candidate faces `body_with_face_at` considered while it ran.
 fn scanned<T>(f: impl FnOnce() -> T) -> (T, (usize, usize)) {
     SCANNED.with(|c| c.set((0, 0)));
     let out = f();
     (out, SCANNED.with(Cell::get))
 }
 
-/// `body_with_face_at` before #28134, word for word: it reads every kept body's triangles.
-fn body_with_face_at_before(st: &ModelState, p: Vec3, keep: impl Fn(&ModelBody) -> bool) -> Option<&ModelBody> {
+/// An unfiltered exact face scan of every eligible body, without rejecting by its bounds.
+fn body_with_face_at_unfiltered(st: &ModelState, p: Vec3, keep: impl Fn(&ModelBody) -> bool) -> Option<&ModelBody> {
     st.bodies
         .iter()
         .filter(|b| !b.body.is_mesh() && keep(b))
@@ -46,46 +47,9 @@ fn body_with_face_at_before(st: &ModelState, p: Vec3, keep: impl Fn(&ModelBody) 
         .map(|(_, b)| b)
 }
 
-/// The bodies and triangles `body_with_face_at_before` reads.
-fn scanned_before(st: &ModelState, keep: impl Fn(&ModelBody) -> bool) -> (usize, usize) {
-    st.bodies.iter().filter(|b| !b.body.is_mesh() && keep(b)).fold((0, 0), |(n, t), b| (n + 1, t + b.mesh().triangles.len()))
-}
-
-/// `appearance::closest_on_triangle` (private to the document crate), word for word: the point
-/// `nearest_face` measures each triangle to.
-fn closest_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
-    let (ab, ac, ap) = (b - a, c - a, p - a);
-    let (d1, d2) = (ab.dot(ap), ac.dot(ap));
-    if d1 <= 0.0 && d2 <= 0.0 {
-        return a;
-    }
-    let bp = p - b;
-    let (d3, d4) = (ab.dot(bp), ac.dot(bp));
-    if d3 >= 0.0 && d4 <= d3 {
-        return b;
-    }
-    let vc = d1 * d4 - d3 * d2;
-    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
-        return a + ab * (d1 / (d1 - d3));
-    }
-    let cp = p - c;
-    let (d5, d6) = (ab.dot(cp), ac.dot(cp));
-    if d6 >= 0.0 && d5 <= d6 {
-        return c;
-    }
-    let vb = d5 * d2 - d1 * d6;
-    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
-        return a + ac * (d2 / (d2 - d6));
-    }
-    let va = d3 * d6 - d5 * d4;
-    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
-        return b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
-    }
-    let den = va + vb + vc;
-    if den.abs() < 1e-300 {
-        return a;
-    }
-    a + ab * (vb / den) + ac * (vc / den)
+/// The bodies and candidate exact faces considered by `body_with_face_at_unfiltered`.
+fn scanned_unfiltered(st: &ModelState, keep: impl Fn(&ModelBody) -> bool) -> (usize, usize) {
+    st.bodies.iter().filter(|b| !b.body.is_mesh() && keep(b)).fold((0, 0), |(n, f), b| (n + 1, f + b.body.face_count()))
 }
 
 /// A fixed-seed xorshift: the same numbers on every run.
@@ -156,12 +120,12 @@ fn keeps() -> [fn(&ModelBody) -> bool; 3] {
     [|_: &ModelBody| true, |b: &ModelBody| b.name.starts_with("Post"), |b: &ModelBody| b.name != "Block"]
 }
 
-/// Picks the old scan and the new one alike at `points`; how many picked a body.
+/// Picks the unfiltered and bounds-filtered exact scans alike at `points`; how many picked a body.
 fn assert_same_picks(st: &ModelState, points: &[Vec3]) -> usize {
     let mut found = 0;
     for p in points {
         for keep in keeps() {
-            let before = body_with_face_at_before(st, *p, keep);
+            let before = body_with_face_at_unfiltered(st, *p, keep);
             let after = body_with_face_at(st, *p, keep);
             let name = |b: Option<&ModelBody>| b.map(|b| b.name.clone());
             assert!(same(before, after), "at {p:?}: {:?} before, {:?} after", name(before), name(after));
@@ -229,17 +193,17 @@ fn points_that_are_not_finite_huge_or_at_the_tolerance_pick_as_before() {
 }
 
 #[test]
-fn a_pick_reads_the_triangles_of_the_bodies_in_reach_only() {
+fn a_pick_considers_the_faces_of_the_bodies_in_reach_only() {
     let s = model(8, 40.0);
     let st = s.model.state();
     let all = |_: &ModelBody| true;
-    let before = scanned_before(&st, all);
+    let before = scanned_unfiltered(&st, all);
     // On the side of the first post, far from every other body.
     let (picked, after) = scanned(|| body_with_face_at(&st, Vec3::new(43.0, 0.0, 5.0), all).map(|b| b.name.clone()));
     assert_eq!(picked.as_deref(), Some("Post"));
     assert_eq!(after.0, 1, "{after:?} read, {before:?} before");
     assert!(after.1 * 4 < before.1, "{after:?} read, {before:?} before");
-    // In empty space, no body's triangles at all.
+    // In empty space, no body's faces are candidates.
     let (none, empty) = scanned(|| body_with_face_at(&st, Vec3::new(0.0, 25.0, 50.0), all).is_none());
     assert!(none);
     assert_eq!(empty, (0, 0), "{before:?} before");
@@ -251,7 +215,7 @@ fn a_box_is_out_of_reach_only_for_finite_moderate_values() {
     let at = |x: f64| Vec3::new(x, 0.5, 0.5);
     assert!(out_of_pick_reach(&unit, at(3.0), 1.0));
     assert!(out_of_pick_reach(&unit, at(-2.0), 1.0));
-    // At the tolerance, within the margin and inside: the triangles decide.
+    // At the tolerance, within the margin and inside: the exact faces decide.
     assert!(!out_of_pick_reach(&unit, at(2.0), 1.0));
     assert!(!out_of_pick_reach(&unit, at(2.0 + 1e-12), 1.0));
     assert!(!out_of_pick_reach(&unit, at(0.5), 1.0));
@@ -305,8 +269,7 @@ fn no_nearest_point_of_a_triangle_lies_in_reach_of_a_point_said_out_of_reach() {
         let q = closest_on_triangle(p, a, b, c);
         // The point lies in the corners' box, up to rounding: what `out_of_pick_reach` rests on.
         let scale = [a, b, c].iter().fold(0.0_f64, |m, v| m.max(v.x.abs()).max(v.y.abs()).max(v.z.abs()));
-        // (NaN where two corners are one point: 0 / 0 on their edge.)
-        assert!(!q.is_finite() || bounds.inflated(1e-13 * scale + 1e-300).contains(q), "{a:?} {b:?} {c:?} at {p:?}: {q:?}");
+        assert!(bounds.inflated(1e-13 * scale + 1e-300).contains(q), "{a:?} {b:?} {c:?} at {p:?}: {q:?}");
         for tol in tolerances(&mut rng, gap(&bounds, p)) {
             if out_of_pick_reach(&bounds, p, tol) {
                 skipped += 1;
@@ -368,11 +331,11 @@ fn the_interior_weights_are_never_negative() {
     assert!(inside > 1000, "{inside}");
 }
 
-/// Triangles read by picks on a ring of 64 posts beside a block, before and after #28134.
+/// Candidate faces for picks on a ring of 64 posts beside a block, with and without bounds rejection.
 /// `cargo test -p solidcraft-engine --lib cmd::features::body_face_at_tests -- --ignored --nocapture`
 #[test]
-#[ignore = "bench: prints the triangles read"]
-fn bench_triangles_read_by_a_pick() {
+#[ignore = "bench: prints the candidate faces"]
+fn bench_candidate_faces_for_a_pick() {
     let s = model(64, 150.0);
     let st = s.model.state();
     let all = |_: &ModelBody| true;
@@ -389,17 +352,17 @@ fn bench_triangles_read_by_a_pick() {
         ("pick in empty space", vec![Vec3::new(0.0, 60.0, 50.0)]),
         ("500 picks about the ring", ring),
     ];
-    println!("| Scenario | Before | After | Speedup |");
+    println!("| Scenario | Unfiltered | Bounds filtered | Candidate reduction |");
     println!("|---|---|---|---|");
     for (name, points) in scenarios {
         let (mut before, mut after) = (0, 0);
         for p in &points {
             let (picked, read) = scanned(|| body_with_face_at(&st, *p, all));
-            assert!(same(body_with_face_at_before(&st, *p, all), picked), "at {p:?}");
-            before += scanned_before(&st, all).1;
+            assert!(same(body_with_face_at_unfiltered(&st, *p, all), picked), "at {p:?}");
+            before += scanned_unfiltered(&st, all).1;
             after += read.1;
         }
-        let speedup = if after == 0 { "every body skipped".to_string() } else { format!("{:.1}x", before as f64 / after as f64) };
-        println!("| {name} | {before} | {after} | {speedup} |");
+        let reduction = if after == 0 { "every body skipped".to_string() } else { format!("{:.1}x", before as f64 / after as f64) };
+        println!("| {name} | {before} | {after} | {reduction} |");
     }
 }

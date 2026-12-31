@@ -3,7 +3,6 @@
 //! `known_failure` mark must pass, as `cargo xtask oracle` requires.
 
 use std::path::Path;
-use std::process::Command;
 
 use serde_json::Value;
 
@@ -26,7 +25,7 @@ fn oracle_suite() {
     let children: Vec<_> = (0..n)
         .map(|i| {
             let chunk: Vec<&String> = cases.iter().skip(i).step_by(n).collect();
-            Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
+            crate::cli_support::command()
                 .current_dir(&root)
                 .arg("oracle")
                 .arg("--json")
