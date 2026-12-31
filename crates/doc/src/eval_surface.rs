@@ -2611,29 +2611,25 @@ fn no_planar_loop(ss: &SolvedSketch, i: usize, named: Option<&crate::Loop3d>) ->
 /// Patch, #34059): each one fitted face whose edges are the loop's curves, read in the frame of
 /// component `component`, each exact as a path through 3D sketch curves reads it, its middle filled
 /// by `crown` as a fitted patch on edges is (a loop moved into a plane since it was picked gives
-/// that plane). Refused by name when a loop's curves no longer close a loop of their own, or
-/// close one that uses only part of them (two that cross in a plane).
+/// that plane). Another curve drawn between two of its corners leaves it the same loop (#45598).
+/// Refused by name when a loop's curves no longer close a loop, or close one that uses only part
+/// of them (two that cross in a plane).
 fn loop_3d_patches(doc: &Document, ss: &SolvedSketch, component: u64, loops: &[Vec<String>], crown: f64) -> Result<Vec<kernel::Body>> {
     if loops.is_empty() {
         return Ok(Vec::new());
     }
-    let listed = ss.closed_3d_loops();
     let mapped = path_in_frame(doc, ss, component)?;
     loops
         .iter()
         .map(|ids| {
-            let refused = |why: &str| {
+            let found = ss.loop_of_curves(ids).ok_or_else(|| {
                 DocError::Invalid(format!(
-                    "{} has no closed 3D loop of the curves {} any more ({why}): pick the patch's loop again with `profiles_3d`",
+                    "{} has no closed 3D loop of the curves {} any more (one is gone, or they cross): pick the patch's loop again with `profiles_3d` or `curves_3d`",
                     ss.name,
                     ids.join(", ")
                 ))
-            };
-            let (_, found) = listed.made_of(ids).ok_or_else(|| refused("one is gone, another curve joins them, or they cross"))?;
-            if !found.whole() {
-                return Err(refused("they cross"));
-            }
-            let path = path_points(&curves_in(&mapped, found.curves()), Vec3::new(f64::NAN, f64::NAN, f64::NAN))?
+            })?;
+            let path = path_points(&curves_in(&mapped, &found), Vec3::new(f64::NAN, f64::NAN, f64::NAN))?
                 .ok_or_else(|| DocError::Invalid("a 3D loop needs a 3D sketch curve".into()))?;
             Ok(kernel::patch_path(&path, crown)?)
         })

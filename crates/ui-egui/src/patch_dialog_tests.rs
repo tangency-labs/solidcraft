@@ -228,3 +228,35 @@ fn editing_a_patch_after_another_loop_was_deleted_keeps_its_loop() {
     let area = shape(&mut h).1[0].1.as_f64().unwrap();
     assert!((area - 100.0).abs() < 1e-9, "{area}");
 }
+
+/// Picking the four sides of a skew quad fills the quad, not the triangle that shares one side of
+/// it; three of them, which close no loop, are refused, not filled with the triangle (#45598).
+#[test]
+fn the_picked_curves_of_a_3d_sketch_fill_their_own_loop() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create3d", json!({"name": "S"})).unwrap();
+    let quad = json!([[0, 0, 0], [30, 0, 8], [30, 30, 0], [0, 30, 8], [0, 0, 0]]);
+    let made = h.app.run("sketch.line3d", json!({"points": quad})).unwrap();
+    h.app.run("sketch.line3d", json!({"points": [[0, 0, 0], [15, -20, 15], [30, 0, 8]]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let sketch = h.app.session.doc.find_feature("S").unwrap().id;
+    let sides: Vec<String> = serde_json::from_value(made["created"]["wires"].clone()).unwrap();
+    h.app.start("surface.patch");
+    *picks(&mut h) = sides.iter().map(|id| crate::selection::curve_pick(id, sketch, None)).collect();
+    let mut sorted = sides.clone();
+    sorted.sort_unstable();
+    let new = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!((&new[0].1["curves_3d"], &new[0].1["profiles_3d"]), (&json!([sorted]), &Value::Null), "{new:?}");
+    picks(&mut h).truncate(3);
+    let refused = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
+    assert!(refused.contains("close no loop"), "{refused}");
+    *picks(&mut h) = sides.iter().map(|id| crate::selection::curve_pick(id, sketch, None)).collect();
+    ok(&mut h);
+    // Taken back into the dialog, it comes with its four curves and is left as it was.
+    let before = shape(&mut h);
+    let made = h.app.session.doc.features.last().unwrap().name.clone();
+    edit(&mut h, &made);
+    assert_eq!(picks(&mut h).len(), 4);
+    ok(&mut h);
+    assert_eq!(shape(&mut h), before);
+}

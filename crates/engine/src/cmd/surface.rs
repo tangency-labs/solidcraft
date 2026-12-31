@@ -61,7 +61,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_patch")
         .contract(&PATCH_CONTRACT)
         .output(output_schema_for::<PatchResult>)
-        .params(concat!("sketch?: id|name and profiles? (planar patches of sketch regions) or profiles_3d: [indices] (the sketch's closed 3D-sketch loops as listed by sketch.inspect: a planar one patched in its own plane, one that lies in no plane with one smooth B-spline face on its curves, after the planar ones; the patch keeps that loop by its curves, however the list is numbered later) | edges: [[x,y,z]] (points on a closed loop of a body's edges: one face on them, planar when the loop is, else a smooth B-spline surface) and body?; continuity?: g0|g1|g2|g3|g4 (edges only, default g0: how the patch meets the faces beside the loop — g1 their tangent planes, g2 also their curvature across the edges, g3 also its rate of change, g4 the change of that rate) or [{edge: [x,y,z], g: g0|g1|g2|g3|g4}] (those edges so, the rest g0) or {all, edges}; points?: [[x,y,z]] (edges only, up to 64: points the patch passes through); crown?: number −0.9…3 (default 0: only a fitted patch, whose middle becomes fuller by this many times the loop's size — the bump vanishes on the loop, so the face still meets the picked edges and the continuity across them; a loop that is planar and g0 is the exact plane whatever the crown; with points, crown needs a g1 or higher edge). The reply's `continuity` is what was asked; where an edge asked only g0 curves differently from the face beside its neighbour, so that no surface is g2 to both, the patch may be only tangent near that corner: `tangent_corners` counts such corners (left out when there are none) and `warning` says so", feature_common_doc!())),
+        .params(concat!("sketch?: id|name and profiles? (planar patches of sketch regions) or profiles_3d: [indices] (the sketch's closed 3D-sketch loops as listed by sketch.inspect: a planar one patched in its own plane, one that lies in no plane with one smooth B-spline face on its curves, after the planar ones; the patch keeps that loop by its curves, however the list is numbered later), and/or curves_3d: [[curve ids]] (each list the curves of one closed 3D loop, listed there or not, as one cell of a wire network whose cells share sides) | edges: [[x,y,z]] (points on a closed loop of a body's edges: one face on them, planar when the loop is, else a smooth B-spline surface) and body?; continuity?: g0|g1|g2|g3|g4 (edges only, default g0: how the patch meets the faces beside the loop — g1 their tangent planes, g2 also their curvature across the edges, g3 also its rate of change, g4 the change of that rate) or [{edge: [x,y,z], g: g0|g1|g2|g3|g4}] (those edges so, the rest g0) or {all, edges}; points?: [[x,y,z]] (edges only, up to 64: points the patch passes through); crown?: number −0.9…3 (default 0: only a fitted patch, whose middle becomes fuller by this many times the loop's size — the bump vanishes on the loop, so the face still meets the picked edges and the continuity across them; a loop that is planar and g0 is the exact plane whatever the crown; with points, crown needs a g1 or higher edge). The reply's `continuity` is what was asked; where an edge asked only g0 curves differently from the face beside its neighbour, so that no surface is g2 to both, the patch may be only tangent near that corner: `tangent_corners` counts such corners (left out when there are none) and `warning` says so", feature_common_doc!())),
     CommandSpec::new("surface.stitch", "Stitch", crate::checked!("surface.stitch", stitch)).begins_edit()
         .at("SURFACE", "EDIT")
         .icon("surface_stitch")
@@ -189,10 +189,11 @@ fn patch(s: &mut Session, p: &Value) -> Result<Value> {
     let continuity = patch_continuity(p, cmd)?;
     let points: Vec<Position> = patch_points(p, cmd)?.into_iter().map(Position).collect();
     let profiles_3d = profiles_3d_param(p, cmd)?;
+    let curves_3d = curves_3d_param(p, cmd)?;
     let edges = edge_points(p.get("edges"), cmd, "`edges` must list points [x, y, z] on a closed loop of a body's edges")?;
     let mut v = if !edges.is_empty() {
-        if !profiles_3d.is_empty() {
-            return Err(bad(cmd, "`profiles_3d` is for a patch on a sketch"));
+        if !profiles_3d.is_empty() || !curves_3d.is_empty() {
+            return Err(bad(cmd, "`profiles_3d` and `curves_3d` are for a patch on a sketch"));
         }
         if edges.len() > 10_000 {
             return Err(bad(cmd, "too many edges"));
@@ -218,12 +219,22 @@ fn patch(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let sketch = feature_sketch(s, p, cmd)?;
         // With only 3D loops asked for, the sketch's own-plane profiles stay untouched.
-        let profiles = if !profiles_3d.is_empty() && p.get("profiles").is_none() {
+        let profiles = if !(profiles_3d.is_empty() && curves_3d.is_empty()) && p.get("profiles").is_none() {
             ProfileSel::Indices { indices: Vec::new() }
         } else {
             super::feature_sketch_profiles(s, p, sketch, cmd)?
         };
-        let (profiles_3d, spatial_loops) = patch_loops(s, sketch, profiles_3d);
+        let (profiles_3d, mut spatial_loops) = patch_loops(s, sketch, profiles_3d);
+        for ids in curves_3d {
+            if let Some(ss) = s.model.state().sketch(sketch)
+                && ss.loop_of_curves(&ids).is_none()
+            {
+                return Err(bad(cmd, format!("the curves {} close no 3D loop of {}", ids.join(", "), ss.name)));
+            }
+            if !spatial_loops.contains(&ids) {
+                spatial_loops.push(ids);
+            }
+        }
         let kind = FeatureKind::Patch {
             sketch: Some(SketchId(sketch)),
             profiles,
@@ -289,6 +300,24 @@ fn patch_loops(s: &Session, sketch: u64, indices: Vec<usize>) -> (Vec<usize>, Ve
         }
     }
     (by_index, by_curves)
+}
+
+/// The closed 3D loops named by their curves (#45598): `curves_3d: [["w1", "w2", "w3"]]`, each
+/// list sorted and each curve once, as a Patch saves them; none when the field is absent.
+fn curves_3d_param(p: &Value, cmd: &str) -> Result<Vec<Vec<String>>> {
+    let Some(v) = p.get("curves_3d") else { return Ok(Vec::new()) };
+    let refused = || bad(cmd, "`curves_3d` needs 1 to 128 lists of 1 to 1000 curve ids");
+    let loops = v.as_array().filter(|a| (1..=128).contains(&a.len())).ok_or_else(refused)?;
+    loops
+        .iter()
+        .map(|l| {
+            let ids = l.as_array().filter(|a| (1..=1000).contains(&a.len())).ok_or_else(refused)?;
+            let mut ids = ids.iter().map(|i| i.as_str().map(str::to_string).ok_or_else(refused)).collect::<Result<Vec<_>>>()?;
+            ids.sort_unstable();
+            ids.dedup();
+            Ok(ids)
+        })
+        .collect()
 }
 
 /// Indices of the sketch's closed 3D loops (#741, #34059): `profiles_3d: [0, 2]`, as listed by

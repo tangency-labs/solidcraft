@@ -1620,6 +1620,25 @@ fn patch_profiles_3d_schema(_: &mut SchemaGenerator) -> Schema {
     })
 }
 
+fn patch_curves_3d<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    let v = Value::deserialize(d)?;
+    let ids = |l: &Value| l.as_array().is_some_and(|a| (1..=1000).contains(&a.len()) && a.iter().all(Value::is_string));
+    if !v.as_array().is_some_and(|a| (1..=128).contains(&a.len()) && a.iter().all(ids)) {
+        return Err(D::Error::custom(whole("`curves_3d` needs 1 to 128 lists of 1 to 1000 curve ids")));
+    }
+    Ok(Some(v))
+}
+
+fn patch_curves_3d_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "description": "Closed 3D-sketch loops to patch, each named by the ids of its curves: listed by `sketch.inspect` or not, as one cell of a wire network whose cells share sides. 1 to 128. Without `profiles`, the sketch's own-plane profiles stay untouched.",
+        "type": "array",
+        "items": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 1000},
+        "minItems": 1,
+        "maxItems": 128
+    })
+}
+
 /// A planar face on a sketch's regions or on its planar 3D-sketch loops, or one face on a closed
 /// loop of a body's edges. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1638,6 +1657,9 @@ pub struct PatchParams {
     #[serde(default, deserialize_with = "patch_profiles_3d", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "patch_profiles_3d_schema")]
     pub profiles_3d: Option<Value>,
+    #[serde(default, deserialize_with = "patch_curves_3d", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "patch_curves_3d_schema")]
+    pub curves_3d: Option<Value>,
     #[serde(default, deserialize_with = "patch_edges", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "patch_edges_schema")]
     pub edges: Option<FacePoints>,

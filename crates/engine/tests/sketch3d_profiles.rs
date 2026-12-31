@@ -706,7 +706,7 @@ fn a_patched_saddle_with_a_curve_gone_is_refused_by_name() {
 /// corners (z 0 and 4, to the fill's tolerance of 2.9·10⁻⁵ mm). The loop is the same in space, so
 /// the area is the same but for how the fill samples its sides: closer than to another surface on
 /// the loop, Boundary's Coons patch, whose area is 0.008 mm² less. A third curve joining the
-/// loop's corner leaves no loop that is the patch's own, and is refused.
+/// loop's corners leaves the patch on its loop.
 #[test]
 fn a_patched_saddle_follows_a_split_curve() {
     let mut s = sketch_3d(&SADDLE);
@@ -723,8 +723,10 @@ fn a_patched_saddle_follows_a_split_curve() {
     let z = |end: &str| m["bodies"][0]["bbox"][end][2].as_f64().unwrap();
     assert!(z("min") >= -3e-5 && z("max") <= 4.0 + 3e-5, "{m}");
     edit_a(&mut s, &[("sketch.line3d", json!({ "points": [SADDLE[0], SADDLE[2]] }))]);
-    let e = last_error(&s).expect("no loop is the patch's own");
-    assert!(e.contains("another curve joins them"), "{e}");
+    // The loop is in no list now, and is still the patch's own (#45598).
+    assert_eq!(last_error(&s), None);
+    let (joined, edges) = patched(&mut s);
+    assert!((joined - now).abs() < 1e-9 && edges == 5, "{joined} vs {now}, {edges} edges");
 }
 
 /// A corner of the patched loop rounded is followed too: the loop is the four lines and the arc.
@@ -1152,4 +1154,39 @@ fn a_patch_does_not_move_to_a_neighbour_that_shares_a_side() {
         run(&mut s, "sketch.finish", json!({}));
         assert_eq!(patch_error(&s).is_some(), own.contains(&leg), "side {side} of {own:?} without {leg}");
     }
+}
+
+/// The curves picked for a loop fill that loop, though another loop shares one of them and the list
+/// leaves it out: a skew quad with a triangle on one side (#45598).
+#[test]
+fn curves_3d_fills_the_picked_loop_of_a_wire_network() {
+    let quad = [[0.0, 0.0, 0.0], [30.0, 0.0, 8.0], [30.0, 30.0, 0.0], [0.0, 30.0, 8.0], [0.0, 0.0, 0.0]];
+    let mut s = sketch_3d(&quad);
+    let (sides, _) = loop_of_a(&mut s, 0);
+    run(&mut s, "surface.patch", json!({ "sketch": "A", "profiles_3d": [0], "body_name": "Alone" }));
+    let (area, _) = patched(&mut s);
+    run(&mut s, "edit.undo", json!({}));
+    edit_a(&mut s, &[("sketch.line3d", json!({ "points": [quad[0], [15.0, -20.0, 15.0], quad[1]] }))]);
+    let listed = run(&mut s, "sketch.inspect", json!({ "sketch": "A" }));
+    assert_eq!(listed["profiles_3d"].as_array().map(Vec::len), Some(1), "only the triangle: {listed}");
+    run(&mut s, "surface.patch", json!({ "sketch": "A", "curves_3d": [sides] }));
+    assert_eq!(last_error(&s), None);
+    let (now, edges) = patched(&mut s);
+    assert!((now - area).abs() < 1e-9 && edges == 4, "{now} vs {area}, {edges} edges");
+    let mut again = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(saved_loops(&again), saved_loops(&s));
+    assert!((patched(&mut again).0 - area).abs() < 1e-9);
+}
+
+/// Curves that close no loop of their own are refused, and nothing is added.
+#[test]
+fn curves_3d_refuses_curves_that_close_no_loop() {
+    let mut s = sketch_3d(&SADDLE);
+    let (sides, _) = loop_of_a(&mut s, 0);
+    let features = s.doc.features.len();
+    for open in [json!([sides[..3]]), json!([["nothing"]])] {
+        let e = s.execute("surface.patch", &json!({ "sketch": "A", "curves_3d": open })).unwrap_err().to_string();
+        assert!(e.contains("close no 3D loop"), "{e}");
+    }
+    assert_eq!(s.doc.features.len(), features);
 }

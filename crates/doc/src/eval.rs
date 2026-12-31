@@ -5081,6 +5081,16 @@ impl SolvedSketch {
         solidcraft_sketch::ClosedLoops3D::new(&self.sketch, self.plane, &self.profiles_3d)
     }
 
+    /// The loop the curves `ids` (sorted) close, in the order it runs through them: the listed one,
+    /// else the one they close by themselves though another curve joins them (#45598). `None` when
+    /// they close none, or the listed one uses only part of them.
+    pub fn loop_of_curves(&self, ids: &[String]) -> Option<Vec<String>> {
+        match self.closed_3d_loops().made_of(ids) {
+            Some((_, l)) => l.whole().then(|| l.curves().to_vec()),
+            None => solidcraft_sketch::loop_of_curves(&self.sketch, self.plane, ids),
+        }
+    }
+
     /// Its evaluation-cache key: a digest of its plane and its solved geometry to the quantum
     /// ([`fingerprint_sketch`]), and whether it solved.
     fn key(&self) -> u64 {

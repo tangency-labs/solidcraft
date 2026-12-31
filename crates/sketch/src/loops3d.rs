@@ -86,6 +86,22 @@ impl<'a> ClosedLoops3D<'a> {
     }
 }
 
+/// The loop the curves `ids` (sorted, each once) of `sk` close by themselves, as its curves in the
+/// order it runs through them: what the list leaves out where another curve joins them, as the
+/// side two cells of a wire network share does (#45598). `None` when they close no one loop along
+/// the whole of each of them (one is gone, they are open, they cross or make several loops).
+#[must_use]
+pub fn loop_of_curves(sk: &Sketch, plane: Plane, ids: &[String]) -> Option<Vec<String>> {
+    let wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
+    let mut alone = sk.clone();
+    alone.curves.retain(|c| wanted.contains(c.id.as_str()));
+    alone.wires.retain(|w| wanted.contains(w.id.as_str()));
+    let planar = crate::find_planar_3d_profiles(&alone, plane);
+    let listed = ClosedLoops3D::new(&alone, plane, &planar);
+    let (_, found) = listed.made_of(ids).filter(|(_, l)| l.whole())?;
+    Some(found.curves().to_vec())
+}
+
 impl<'a> ClosedLoop3D<'a> {
     /// The curves of its outline, in the order the loop runs through them.
     #[must_use]

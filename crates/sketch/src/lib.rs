@@ -196,6 +196,7 @@ pub use link::sketch_axis_geom;
 pub use loops3d::ClosedLoop3D;
 pub use loops3d::ClosedLoops3D;
 pub use loops3d::Loop3D;
+pub use loops3d::loop_of_curves;
 pub use model::AddedMark;
 pub use model::CEILING_CONSTRAINTS;
 pub use model::CEILING_CURVES;

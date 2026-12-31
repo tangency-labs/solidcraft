@@ -6282,8 +6282,8 @@ fn the_patch_tool_takes_a_3d_loop_that_lies_in_no_plane() {
     bend(&mut app, 4.0);
     let result = app.session.model.result(patch.id).unwrap();
     assert!(result.error.is_none(), "{:?}", result.error);
-    // A 3D line across the saddle makes two flat triangles of its curves and leaves no loop that is
-    // the patch's own: the dialog shows no boundary to turn into those triangles on OK.
+    // A 3D line across the saddle makes two flat triangles of its curves. The patch's own four still
+    // close its loop (#45598): the dialog shows them, and OK leaves the saddle, not the triangles.
     for (cmd, params) in [
         ("sketch.edit", json!({"sketch": sk})),
         ("sketch.line3d", json!({"points": [[0, 0, 0], [20, 20, 0]]})),
@@ -6293,8 +6293,12 @@ fn the_patch_tool_takes_a_3d_loop_that_lies_in_no_plane() {
         app.session.execute(cmd, &params).unwrap();
     }
     let d = crate::dialogs::for_feature(&app, patch.id, None).unwrap();
-    assert!(d.inputs[0].items.is_empty(), "{:?}", d.inputs[0].items);
-    assert!(apply_commands(&app, &d).is_err(), "the boundary is to be picked again");
+    assert_eq!(d.inputs[0].items.len(), 4, "{:?}", d.inputs[0].items);
+    let (edit, p) = apply_commands(&app, &d).unwrap().remove(0);
+    assert!(p["params"]["profiles_3d"].is_null(), "{p}");
+    app.session.execute(&edit, &p).unwrap();
+    assert_eq!(app.session.doc.feature(patch.id).unwrap().kind, patch.kind);
+    assert!(app.session.model.result(patch.id).unwrap().error.is_none());
 }
 
 #[test]

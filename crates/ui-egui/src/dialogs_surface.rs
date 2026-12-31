@@ -1584,15 +1584,40 @@ fn sheet_sels(app: &SolveApp, sketch: u64, profiles: Option<&ProfileSel>, curves
     sels
 }
 
-/// The closed 3D loops of a sketch that the picked curves bound (#16186), by their indices in
-/// `sketch.inspect`'s list. A curve of a 3D sketch that closes a loop in a plane of its own is the
-/// boundary of a patch in that plane, and one of a loop that lies in no plane that of a fitted
-/// patch (#34059), so the loop is what the patch takes, not the one curve picked. Nothing when the
-/// picks are no curves.
+/// The index [`Surf::Patch`] keeps for a loop `sketch.inspect` does not list: it is named by its
+/// curves (`curves_3d`, #45598).
+const UNLISTED: usize = usize::MAX;
+
+/// The 3D loops a Patch takes from the picked curves: those listed by `sketch.inspect`, by index,
+/// and those named by their curves.
+struct PickedLoops {
+    sketch: u64,
+    listed: Vec<usize>,
+    by_curves: Vec<Vec<String>>,
+}
+
+impl PickedLoops {
+    fn into_params(self, p: &mut Value) {
+        if !self.listed.is_empty() {
+            p["profiles_3d"] = json!(self.listed);
+        }
+        if !self.by_curves.is_empty() {
+            p["curves_3d"] = json!(self.by_curves);
+        }
+    }
+}
+
+/// The closed 3D loops of a sketch that the picked curves bound (#16186). A curve of a 3D sketch
+/// that closes a loop in a plane of its own is the boundary of a patch in that plane, and one of a
+/// loop that lies in no plane that of a fitted patch (#34059), so the loop is what the patch takes,
+/// not the one curve picked. Nothing when the picks are no curves.
 ///
-/// A curve can bound two loops: the edge of a hole bounds the plate and the plug that fits it. A curve that stands
-/// for a loop the edited patch was made on (`kept`) means that loop alone; any other means every loop it bounds.
-fn patch_3d_loops(app: &SolveApp, picks: &[Sel], kept: &[(u64, usize, Vec<String>)]) -> Result<Option<(u64, Vec<usize>)>, String> {
+/// Picked curves that close one loop themselves are that loop, though the list leaves it out
+/// because another loop shares a side of it, and every picked curve must bound a loop taken
+/// (#45598). A curve can bound two loops: the edge of a hole bounds the plate and the plug that
+/// fits it. A curve that stands for a loop the edited patch was made on (`kept`) means that loop
+/// alone; any other means every loop it bounds.
+fn patch_3d_loops(app: &SolveApp, picks: &[Sel], kept: &[(u64, usize, Vec<String>)]) -> Result<Option<PickedLoops>, String> {
     let ids = picks.curve_ids();
     if ids.is_empty() {
         return Ok(None);
@@ -1611,32 +1636,63 @@ fn patch_3d_loops(app: &SolveApp, picks: &[Sel], kept: &[(u64, usize, Vec<String
         }
         seen
     };
+    let mut picked = PickedLoops { sketch: sk, listed: Vec::new(), by_curves: Vec::new() };
+    let take = |picked: &mut PickedLoops, i: usize, curves: &[String]| {
+        if i != UNLISTED {
+            if !picked.listed.contains(&i) {
+                picked.listed.push(i);
+            }
+        } else {
+            let curves = solidcraft_engine::sketch::distinct_curves(curves);
+            if !picked.by_curves.contains(&curves) {
+                picked.by_curves.push(curves);
+            }
+        }
+    };
+    let mut own_curves = distinct(&mut ids.iter());
     // A curve can stand for two of them (neighbouring sides of a pyramid), so their order can't be read from the picks.
-    if kept.iter().all(|(sketch, ..)| *sketch == sk) && distinct(&mut ids.iter()) == distinct(&mut kept.iter().flat_map(|(_, _, curves)| curves)) {
-        return Ok(Some((sk, kept.iter().map(|(_, i, _)| *i).collect())));
+    if kept.iter().all(|(sketch, ..)| *sketch == sk) && own_curves == distinct(&mut kept.iter().flat_map(|(_, _, curves)| curves)) {
+        for (_, i, curves) in kept {
+            take(&mut picked, *i, curves);
+        }
+        return Ok(Some(picked));
     }
     let listed = ss.closed_3d_loops();
-    let mut loops: Vec<usize> = Vec::new();
+    own_curves.sort_unstable();
+    if listed.made_of(&own_curves).is_none() && ss.loop_of_curves(&own_curves).is_some() {
+        picked.by_curves.push(own_curves);
+        return Ok(Some(picked));
+    }
+    let mut taken: Vec<&String> = Vec::new();
     for id in &ids {
-        let mut own = kept.iter().filter(|(sketch, _, curves)| *sketch == sk && curves.contains(id)).map(|(_, i, _)| *i).peekable();
-        if own.peek().is_some() {
-            for i in own {
-                if !loops.contains(&i) {
-                    loops.push(i);
-                }
+        let own: Vec<_> = kept.iter().filter(|(sketch, _, curves)| *sketch == sk && curves.contains(id)).collect();
+        if !own.is_empty() {
+            for (_, i, curves) in own {
+                take(&mut picked, *i, curves);
             }
+            taken.push(id);
             continue;
         }
         for (i, l) in listed.iter().enumerate() {
-            if l.bounded_by(id) && !loops.contains(&i) {
-                loops.push(i);
+            if l.bounded_by(id) {
+                take(&mut picked, i, &[]);
+                taken.push(id);
             }
         }
     }
-    if loops.is_empty() {
+    if picked.listed.is_empty() && picked.by_curves.is_empty() {
         return Err("the curve must bound a loop of 3D curves".into());
     }
-    Ok(Some((sk, loops)))
+    // A curve left out would be a loop other than the one picked, filled without a word.
+    let left: Vec<&str> = own_curves
+        .iter()
+        .filter(|id| !taken.contains(id) && !picked.listed.iter().any(|&i| listed.get(i).is_some_and(|l| l.bounded_by(id))))
+        .map(String::as_str)
+        .collect();
+    if !left.is_empty() {
+        return Err(format!("the curves {} close no loop with the other picks: pick the whole boundary of one loop", left.join(", ")));
+    }
+    Ok(Some(picked))
 }
 
 /// A splitting or trimming tool: a plane by name, a planar face as its plane, or any other
@@ -2027,15 +2083,17 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                 let idx: Vec<usize> = profiles.iter().filter(|(s, _)| s == sk).map(|(_, i)| *i).collect();
                 let mut p = json!({"sketch": sk, "profiles": idx});
                 // A Patch with sketch-plane profiles and 3D loops keeps both (#35243).
-                if let Some((loops_sketch, loops)) = patch_3d_loops(app, picks, kept)? {
-                    if loops_sketch != *sk {
+                if let Some(loops) = patch_3d_loops(app, picks, kept)? {
+                    if loops.sketch != *sk {
                         return Err("the profiles and the 3D curves must be in one sketch".into());
                     }
-                    p["profiles_3d"] = json!(loops);
+                    loops.into_params(&mut p);
                 }
                 p
-            } else if let Some((sk, loops)) = patch_3d_loops(app, picks, kept)? {
-                json!({"sketch": sk, "profiles_3d": loops})
+            } else if let Some(loops) = patch_3d_loops(app, picks, kept)? {
+                let mut p = json!({"sketch": loops.sketch});
+                loops.into_params(&mut p);
+                p
             } else {
                 let edges: Vec<Value> = picks.edge_points().into_iter().map(pt).collect();
                 let body = picks.iter().find_map(|x| if let Sel::Edge { body, .. } = x { Some(body.clone()) } else { None });
@@ -2853,9 +2911,10 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                     if !spatial_loops.is_empty() {
                         let listed = ss.closed_3d_loops();
                         for ids in spatial_loops {
-                            if let Some((i, l)) = listed.made_of(ids).filter(|(_, l)| l.whole()) {
-                                sels.extend(l.curves().iter().map(|id| crate::selection::curve_pick(id, sk.0, s.active_sketch)));
-                                loops.push((sk.0, i, l.curves().to_vec()));
+                            if let Some(curves) = ss.loop_of_curves(ids) {
+                                sels.extend(curves.iter().map(|id| crate::selection::curve_pick(id, sk.0, s.active_sketch)));
+                                let i = listed.made_of(ids).map_or(UNLISTED, |(i, _)| i);
+                                loops.push((sk.0, i, curves));
                             } else {
                                 loop_gone = Some(sk.0);
                             }
