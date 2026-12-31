@@ -1059,6 +1059,10 @@ lines then also carries `changes`:
   feature stores none of that kind, and `pick_names` is left out when the feature stores none.
   Its `design_units` is the unit in which a length typed as arithmetic without a unit, such as
   `1/4`, is read.
+- `timeline.inspect` also gives `created_bodies`, `changed_bodies` and `removed_bodies`: the
+  bodies the feature made, changed and removed. They come from the model just before the
+  feature and just after it, so a join with no `targets` names the one body it joined. They are
+  left out when the feature is rolled back, suppressed or fails.
 - To read several features in one call, give `timeline.inspect` a list of feature ids as
   `features`, or `"all"` for every feature in timeline order. The reply is
   `{document_id, revision, features, missing}`. `document_id` and `revision` are the ones

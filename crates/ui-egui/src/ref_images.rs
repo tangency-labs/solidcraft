@@ -35,12 +35,24 @@ struct Cached {
     /// How the photo is laid flat (#39296).
     perspective: Option<CanvasPerspective>,
     picture: Picture,
+    /// Decode error waiting to be reported once to the user via [`report_decode_errors`].
+    error: Option<String>,
+    reported: bool,
 }
 
 impl Cached {
     /// Whether it holds the picture `c` shows.
     fn shows(&self, c: &Canvas) -> bool {
         std::ptr::eq(self.data.as_bytes(), c.bytes()) && self.orientation == c.orientation && self.perspective == c.perspective
+    }
+
+    /// The pixels of `c`, which this holds the picture of, or why there are none.
+    fn shown(&mut self, c: &Canvas) -> Option<Decoded> {
+        let shown = self.picture.shown();
+        if matches!(self.picture, Picture::Ready(None)) && self.error.is_none() {
+            self.error = Some(cant_be_shown(c, "its photo can't be read"));
+        }
+        shown
     }
 }
 
@@ -81,13 +93,51 @@ struct CachedCover {
     cover: Cover,
 }
 
+/// Matches `image::Limits::default()` so every canvas, review picture, shader texture, and
+/// background accepted on `main` keeps opening while oversized images fail before decoding.
+pub(crate) const MAX_IMAGE_ALLOC: u64 = 512 << 20;
+
+fn bounded_decoder<'a>(bytes: &'a [u8], allowed: &[image::ImageFormat]) -> Result<impl image::ImageDecoder + 'a, String> {
+    use image::ImageDecoder as _;
+    let format = image::guess_format(bytes).map_err(|e| e.to_string())?;
+    if !allowed.contains(&format) {
+        return Err(format!("unsupported image format: {format:?}"));
+    }
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(MAX_IMAGE_ALLOC);
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    reader.limits(limits);
+    let decoder = reader.into_decoder().map_err(|e| e.to_string())?;
+    let (w, h) = decoder.dimensions();
+    if w == 0 || h == 0 {
+        return Err(format!("the picture has no pixels ({w} x {h})"));
+    }
+    if decoder.total_bytes() > MAX_IMAGE_ALLOC {
+        return Err(format!("the picture is too large ({w} x {h} pixels)"));
+    }
+    Ok(decoder)
+}
+
+/// Decode an image only after verifying its format allowlist, header dimensions, and
+/// `image::Limits` allocation cap.
+pub(crate) fn decode_bounded(bytes: &[u8], allowed: &[image::ImageFormat]) -> Result<image::DynamicImage, String> {
+    image::DynamicImage::from_decoder(bounded_decoder(bytes, allowed)?).map_err(|e| e.to_string())
+}
+
+/// [`decode_bounded`] followed by EXIF upright orientation.
+pub(crate) fn decode_bounded_upright(bytes: &[u8], allowed: &[image::ImageFormat]) -> Result<image::DynamicImage, String> {
+    solidcraft_engine::render::image_orientation::upright(bounded_decoder(bytes, allowed)?).map(|(img, _)| img).map_err(|e| e.to_string())
+}
+
 // Codec features are unified across crates. Enabling bounded HDR preparation must
 // not route HDR through this synchronous whole-image canvas decoder.
+pub(crate) fn decode_reference_checked(bytes: &[u8]) -> Result<image::DynamicImage, String> {
+    decode_bounded(bytes, &[image::ImageFormat::Png, image::ImageFormat::Jpeg])
+}
+
+#[cfg(test)]
 fn decode_reference(bytes: &[u8]) -> Option<image::DynamicImage> {
-    match image::guess_format(bytes).ok()? {
-        image::ImageFormat::Png | image::ImageFormat::Jpeg => image::load_from_memory(bytes).ok(),
-        _ => None,
-    }
+    decode_reference_checked(bytes).ok()
 }
 
 /// `c`'s picture as it shows, at most `MAX_SIDE` on a side: decoded and turned by its orientation
@@ -98,21 +148,32 @@ fn pixels(c: &Canvas) -> Option<Decoded> {
         let mut m = m.borrow_mut();
         let known = m.entry(c.id).or_default();
         if let Some(cached) = known.iter_mut().find(|cached| cached.shows(c)) {
-            return cached.picture.shown();
+            return cached.shown(c);
         }
-        let mut picture = if c.straightened().is_some() {
-            laid_flat(c)
+        let (picture, error) = if c.straightened().is_some() {
+            (laid_flat(c), None)
         } else {
-            Picture::Ready(decode_reference(c.bytes()).map(|mut i| {
-                solidcraft_engine::render::image_orientation::turn(&mut i, c.orientation);
-                let i = if i.width() > MAX_SIDE || i.height() > MAX_SIDE { i.thumbnail(MAX_SIDE, MAX_SIDE) } else { i };
-                decoded(i.to_rgba8())
-            }))
+            match decode_reference_checked(c.bytes()) {
+                Ok(mut i) => {
+                    solidcraft_engine::render::image_orientation::turn(&mut i, c.orientation);
+                    let i = if i.width() > MAX_SIDE || i.height() > MAX_SIDE { i.thumbnail(MAX_SIDE, MAX_SIDE) } else { i };
+                    (Picture::Ready(Some(decoded(i.to_rgba8()))), None)
+                }
+                Err(e) => (Picture::Ready(None), Some(cant_be_shown(c, &e))),
+            }
         };
-        let shown = picture.shown();
-        known.push(Cached { data: c.data.clone(), orientation: c.orientation, perspective: c.perspective.clone(), picture });
+        let (data, perspective) = (c.data.clone(), c.perspective.clone());
+        let mut cached = Cached { data, orientation: c.orientation, perspective, picture, error, reported: false };
+        let shown = cached.shown(c);
+        known.push(cached);
         shown
     })
+}
+
+/// What the user is told of a canvas that shows nothing.
+fn cant_be_shown(c: &Canvas, why: &str) -> String {
+    let label = if c.name.trim().is_empty() { format!("Canvas {}", c.id) } else { format!("Canvas '{}'", c.name) };
+    format!("{label} can't be shown: {why}")
 }
 
 impl Picture {
@@ -177,6 +238,28 @@ fn straightened(app: &SolveApp) -> impl Iterator<Item = &Canvas> {
 /// Whether `c`'s photo is being laid flat, as far as the view knows ([`pixels`] asks again).
 fn working(c: &Canvas) -> bool {
     PIXELS.with(|m| m.borrow().get(&c.id).is_some_and(|known| known.iter().any(|p| p.shows(c) && matches!(p.picture, Picture::Working(_)))))
+}
+
+/// Push any newly cached canvas decode failures to the user-visible message log once each.
+pub(crate) fn report_decode_errors(app: &mut SolveApp) {
+    let errors: Vec<String> = PIXELS.with(|m| {
+        let mut m = m.borrow_mut();
+        m.values_mut()
+            .flatten()
+            .filter_map(|cached| {
+                if cached.reported {
+                    return None;
+                }
+                let err = cached.error.clone()?;
+                cached.reported = true;
+                Some(err)
+            })
+            .collect()
+    });
+    let now = crate::now_ms();
+    for err in errors {
+        app.messages.push(&err, true, now);
+    }
 }
 
 fn forget_removed(app: &SolveApp) {
@@ -959,7 +1042,14 @@ mod codec_tests {
         let c = h.app.session.doc.canvases[0].clone();
         let (done, working) = super::mpsc::channel();
         let picture = super::Picture::Working(working);
-        let cached = super::Cached { data: c.data.clone(), orientation: c.orientation, perspective: c.perspective.clone(), picture };
+        let cached = super::Cached {
+            data: c.data.clone(),
+            orientation: c.orientation,
+            perspective: c.perspective.clone(),
+            picture,
+            error: None,
+            reported: false,
+        };
         super::PIXELS.with(|m| m.borrow_mut().insert(c.id, vec![cached]));
         let (shot, _reply) = crate::control::ControlRequest::new("ui.screenshot", json!({}));
         assert!(super::preparing(&h.app));
@@ -1003,9 +1093,34 @@ mod codec_tests {
         let c = h.app.session.doc.canvases[0].clone();
         let (done, working) = super::mpsc::channel();
         let picture = super::Picture::Working(working);
-        let cached = super::Cached { data: c.data.clone(), orientation: c.orientation, perspective: c.perspective.clone(), picture };
+        let cached = super::Cached {
+            data: c.data.clone(),
+            orientation: c.orientation,
+            perspective: c.perspective.clone(),
+            picture,
+            error: None,
+            reported: false,
+        };
         super::PIXELS.with(|m| m.borrow_mut().entry(c.id).or_default().push(cached));
         (c, done)
+    }
+
+    /// A photo that can't be laid flat because it can't be read is said once, as any other canvas is
+    /// that can't be shown.
+    #[test]
+    fn a_photo_that_cannot_be_laid_flat_is_said_once() {
+        let mut h = crate::scenario::Harness::new();
+        let (c, done) = held_back(&mut h, &photo_file());
+        h.app.messages.clear();
+        let said = |h: &mut crate::scenario::Harness| -> Vec<String> {
+            super::report_decode_errors(&mut h.app);
+            h.app.messages.iter().filter(|m| m.error).map(|m| m.text.clone()).collect()
+        };
+        assert!(super::pixels(&c).is_none() && said(&mut h).is_empty(), "nothing is wrong while it is worked on");
+        done.send(None).unwrap();
+        assert!(super::pixels(&c).is_none());
+        said(&mut h);
+        assert_eq!(said(&mut h), ["Canvas 'Canvas1' can't be shown: its photo can't be read"]);
     }
 
     fn photo_file() -> String {
@@ -1159,5 +1274,92 @@ mod codec_tests {
 
         h.app.run("browser.unisolate", json!({})).unwrap();
         assert!(near(&centers_x(&h.app), &[5.0, 35.0]));
+    }
+
+    #[test]
+    fn bounded_ui_decoders_enforce_header_pixel_caps_and_format_allowlists() {
+        let encode = |fmt: image::ImageFormat| -> Vec<u8> {
+            let mut buf = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::new_rgba8(2, 2).write_to(&mut buf, fmt).unwrap();
+            buf.into_inner()
+        };
+        let png = encode(image::ImageFormat::Png);
+        let webp = encode(image::ImageFormat::WebP);
+        let bmp = encode(image::ImageFormat::Bmp);
+        let tiff = encode(image::ImageFormat::Tiff);
+        let hdr = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 1\n\x00\x00\x00\x00";
+
+        let crc32 = |data: &[u8]| -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in data {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+                }
+            }
+            !crc
+        };
+        let png_with_header = |w: u32, h: u32, bit_depth: u8, color_type: u8| -> Vec<u8> {
+            let mut out = png.clone();
+            out[16..20].copy_from_slice(&w.to_be_bytes());
+            out[20..24].copy_from_slice(&h.to_be_bytes());
+            out[24] = bit_depth;
+            out[25] = color_type;
+            let crc = crc32(&out[12..29]);
+            out[29..33].copy_from_slice(&crc.to_be_bytes());
+            out
+        };
+        let bomb_dim = png_with_header(20_000, 20_000, 8, 6);
+
+        // 20,000 x 20,000 RGBA (~1.6 GB) hits the 512 MiB allocation limit (not CRC errors), and HDR hits format allowlist.
+        for (bad, must_contain) in [(&bomb_dim[..], "the picture is too large (20000 x 20000 pixels)"), (&hdr[..], "unsupported image format")] {
+            let ref_err = super::decode_reference_checked(bad).unwrap_err();
+            let thumb_err = crate::review_pins::decode_review_thumb_checked(bad).unwrap_err();
+            let mips_err = crate::plugin_shaders::mips(bad, 64).unwrap_err();
+            let bg_err = crate::gpu::decode_background(bad, 64).unwrap_err();
+            for err in [ref_err, thumb_err, mips_err, bg_err] {
+                assert!(err.to_ascii_lowercase().contains(must_contain) && !err.contains("CRC"), "{err}");
+            }
+        }
+
+        // A solid-colour A0 300 dpi grey scan (9933 x 14043, ~139 MB L8) stays within 512 MiB and decodes.
+        let mut scan = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageLuma8(image::GrayImage::new(9_933, 14_043)).write_to(&mut scan, image::ImageFormat::Png).unwrap();
+        let decoded_scan = super::decode_reference_checked(scan.get_ref()).unwrap();
+        assert_eq!((decoded_scan.width(), decoded_scan.height()), (9_933, 14_043));
+
+        // Canvas decode failures are reported once to app.messages instead of being hidden silently.
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("canvas.insert", serde_json::json!({"path": crate::scenario::image_file(&png)})).unwrap();
+        let mut oversized = h.app.session.doc.canvases[0].clone();
+        oversized.name = "Front".into();
+        oversized.data = bomb_dim.clone().into();
+        h.app.messages.clear();
+        assert!(super::pixels(&oversized).is_none());
+        super::report_decode_errors(&mut h.app);
+        super::report_decode_errors(&mut h.app);
+        let reported: Vec<_> = h.app.messages.iter().filter(|m| m.error && m.text.contains("Front")).collect();
+        assert_eq!(reported.len(), 1, "decode error must be surfaced once: {reported:?}");
+        assert_eq!(reported[0].text, "Canvas 'Front' can't be shown: the picture is too large (20000 x 20000 pixels)");
+
+        // Valid 2x2 PNG succeeds on all 4 decoders.
+        assert_eq!(super::decode_reference(&png).unwrap().width(), 2);
+        assert_eq!(crate::review_pins::decode_review_thumb(&png).unwrap().width(), 2);
+        assert_eq!(crate::plugin_shaders::mips(&png, 64).unwrap()[0].0, [2, 2]);
+        assert_eq!(crate::gpu::decode_background(&png, 64).unwrap().resolution(), [2, 2]);
+
+        // WebP allowed in plugin_shaders and background, rejected in ref_images and review_pins.
+        assert!(super::decode_reference(&webp).is_none());
+        assert!(crate::review_pins::decode_review_thumb(&webp).is_none());
+        assert_eq!(crate::plugin_shaders::mips(&webp, 64).unwrap()[0].0, [2, 2]);
+        assert_eq!(crate::gpu::decode_background(&webp, 64).unwrap().resolution(), [2, 2]);
+
+        // BMP and TIFF allowed in background (matching Preferences picker), rejected elsewhere.
+        for img in [&bmp[..], &tiff[..]] {
+            assert!(super::decode_reference(img).is_none());
+            assert!(crate::review_pins::decode_review_thumb(img).is_none());
+            assert!(crate::plugin_shaders::mips(img, 64).is_err());
+            assert_eq!(crate::gpu::decode_background(img, 64).unwrap().resolution(), [2, 2]);
+        }
     }
 }
