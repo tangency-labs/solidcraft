@@ -2016,7 +2016,8 @@ pub(super) fn eval(
                     Some(each) => {
                         let mut of: std::collections::BTreeMap<usize, f64> = std::collections::BTreeMap::new();
                         for (p, dist) in faces.iter().zip(each) {
-                            let reach = if *chain { smooth_chain(mb, std::slice::from_ref(p)) } else { vec![*p] };
+                            // a pick on a face that has a distance is in that one's chain, whose faces all have it
+                            let reach = if *chain && !of.contains_key(&face_at(*p)?) { smooth_chain(mb, std::slice::from_ref(p)) } else { vec![*p] };
                             for q in reach {
                                 let fi = face_at(q)?;
                                 match of.get(&fi) {
