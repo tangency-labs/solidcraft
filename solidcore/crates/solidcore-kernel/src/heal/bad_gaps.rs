@@ -953,27 +953,50 @@ fn trim_ends_within(k: &Kernel, b: &Brep, v: VertexId, width: f64) -> Result<boo
     Ok(true)
 }
 
-/// Re-enclose a copied boundary whose old width exceeds the result's limit.
-/// Build missing trims on the copy before proving the widths it will keep.
-pub(crate) fn tighten_copied_edge_tolerances(
+/// The widths over its body's own tolerance that a body's edges have.
+pub(crate) fn wide_edge_tolerances(b: &Brep) -> Vec<f64> {
+    b.edge_list()
+        .iter()
+        .filter_map(|&e| b.edges().get(e))
+        .map(|edge| edge.tolerance)
+        .filter(|width| width.is_finite() && *width > b.tolerance())
+        .collect()
+}
+
+/// Re-enclose result boundaries whose old width exceeds the result's limit.
+/// A split can discard the stretch that needed the parent's width on either operand.
+/// Those are the `copied` edges of the other operand, and the primary's own, which the
+/// merge does not list: a piece of one still has its parent's width, one of `brought`
+/// ([`wide_edge_tolerances`] of the primary before the operation).
+///
+/// Every other wide edge got its width from the operation itself, for instance where a
+/// side runs in a thin gap along a face. That width says that the gap was left out, and the
+/// check refuses the body by it, so it stays.
+///
+/// Build missing trims before proving the widths the result will keep.
+pub(crate) fn tighten_boolean_edge_tolerances(
     k: &mut Kernel,
     b: &mut Brep,
     copied: &BTreeSet<EdgeId>,
+    brought: &[f64],
 ) -> Result<()> {
+    // The merge can take the body into its own scale and back.
+    let same = |width: f64, parent: f64| (width - parent).abs() <= 1e-9 * parent;
     let limit = LARGE_SMALL_SIZE_RATIO * b.tolerance();
-    for &e in copied {
+    for e in b.edge_list().to_vec() {
         k.check_cancelled(OP)?;
-        if !b
-            .edges()
-            .get(e)
-            .is_some_and(|edge| edge.tolerance.is_finite() && edge.tolerance >= limit)
-        {
+        if !b.edges().get(e).is_some_and(|edge| {
+            let width = edge.tolerance;
+            width.is_finite()
+                && width >= limit
+                && (copied.contains(&e) || brought.iter().any(|&parent| same(width, parent)))
+        }) {
             continue;
         }
         // A failed tightening leaves the boundary as the merge produced it.
         let _ = native_failure(b.with_rollback(
             |b| {
-                if !prepare_copied_edge_trims(k, b, e)? {
+                if !prepare_boundary_edge_trims(k, b, e)? {
                     return Ok(false);
                 }
                 Ok(tighten_wide_edges(k, b, [e])?.0 != 0)
@@ -985,7 +1008,7 @@ pub(crate) fn tighten_copied_edge_tolerances(
 }
 
 /// Give the edge and its ends the trims the tolerance proof will check.
-fn prepare_copied_edge_trims(k: &Kernel, b: &mut Brep, candidate: EdgeId) -> Result<bool> {
+fn prepare_boundary_edge_trims(k: &Kernel, b: &mut Brep, candidate: EdgeId) -> Result<bool> {
     let mut edges = BTreeSet::from([candidate]);
     for v in edge::vertices(b, candidate, None)?.into_iter().flatten() {
         edges.extend(vertex::edges(b, v, None)?);
@@ -2571,6 +2594,67 @@ mod tests {
     use super::*;
     use crate::topology::brep::p3::edit_brep;
     use crate::topology::brep::validation::{check_brep, CheckLevel};
+
+    #[test]
+    fn boolean_width_pass_keeps_a_width_the_remaining_geometry_needs() {
+        for gap in [0.0, 0.02] {
+            let case = || -> Result<()> {
+                let mut k = Kernel::default();
+                let mut b = crate::primitive::api_primitives::create_box(
+                    &mut k,
+                    Point3::ZERO,
+                    10.0,
+                    10.0,
+                    10.0,
+                )?;
+                let e = b
+                    .edge_list()
+                    .iter()
+                    .copied()
+                    .find(|&e| {
+                        b.edge(e).is_ok_and(|edge| {
+                            edge.vertices
+                                .iter()
+                                .all(|&v| b.vertex(v).is_ok_and(|vertex| vertex.point.z == 0.0))
+                        })
+                    })
+                    .unwrap_or_else(|| panic!("gap {gap}: no bottom edge"));
+                edge::set_tolerance(&mut b, e, 0.1, false, true)?;
+                if gap > 0.0 {
+                    // A remaining edge 0.02 mm off its bottom plane still needs a tube
+                    // wider than the 0.01 mm limit. It must not be reset to the body zone.
+                    let shift = crate::geom::axis2_placement::Axis2Placement::new(
+                        Point3::new(0.0, 0.0, gap),
+                        Vec3::new(1.0, 0.0, 0.0),
+                        Vec3::new(0.0, 1.0, 0.0),
+                    );
+                    b.edge_mut(e)?
+                        .curve
+                        .as_mut()
+                        .unwrap_or_else(|| panic!("gap {gap}: no edge curve"))
+                        .transform(&k, &shift, None)?;
+                }
+                // A width the operation itself gave stays, whatever the edge needs.
+                tighten_boolean_edge_tolerances(&mut k, &mut b, &BTreeSet::new(), &[])?;
+                assert_eq!(
+                    b.edge(e)?.tolerance,
+                    0.1,
+                    "gap {gap}: the operation's own width"
+                );
+                let brought = wide_edge_tolerances(&b);
+                assert_eq!(brought, [0.1], "gap {gap}");
+                tighten_boolean_edge_tolerances(&mut k, &mut b, &BTreeSet::new(), &brought)?;
+                let width = b.edge(e)?.tolerance;
+                if gap == 0.0 {
+                    assert!(width < 0.01, "gap {gap}: width {width}");
+                } else {
+                    assert_eq!(width, 0.1, "gap {gap}: an unproved width must stay");
+                }
+                Ok(())
+            };
+            case().unwrap_or_else(|e| panic!("gap {gap}: {e:?}"));
+        }
+    }
 
     #[test]
     fn global_width_pass_tightens_a_body_wider_than_its_thin_faces() {

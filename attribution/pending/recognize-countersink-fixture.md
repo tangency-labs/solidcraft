@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/sheet-recognize-countersink-0.70.0.sc` | SolidCraft | made for the test, not from anyone's model: a plate with a countersunk hole, recognized as sheet metal and saved with SolidCraft 0.70.0 | MIT OR Apache-2.0 |

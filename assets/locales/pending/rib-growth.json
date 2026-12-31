@@ -1,0 +1,42 @@
+{
+  "en": {
+    "ui.rib_direction_axis": "Axis or edge",
+    "ui.rib_direction_pick": "Select an axis, straight edge or sketch line.",
+    "ui.rib_direction_vector": "Vector"
+  },
+  "ar": {
+    "ui.rib_direction_axis": "محور أو حافة",
+    "ui.rib_direction_pick": "حدّد محورًا أو حافة مستقيمة أو خطًا في الرسم التخطيطي.",
+    "ui.rib_direction_vector": "متجه"
+  },
+  "de": {
+    "ui.rib_direction_axis": "Achse oder Kante",
+    "ui.rib_direction_pick": "Wählen Sie eine Achse, eine gerade Kante oder eine Skizzenlinie aus.",
+    "ui.rib_direction_vector": "Vektor"
+  },
+  "he": {
+    "ui.rib_direction_axis": "ציר או קצה",
+    "ui.rib_direction_pick": "יש לבחור ציר, קצה ישר או קו בסקיצה.",
+    "ui.rib_direction_vector": "וקטור"
+  },
+  "ja": {
+    "ui.rib_direction_axis": "軸またはエッジ",
+    "ui.rib_direction_pick": "軸、直線エッジ、またはスケッチの直線を選択してください。",
+    "ui.rib_direction_vector": "ベクトル"
+  },
+  "ko": {
+    "ui.rib_direction_axis": "축 또는 모서리",
+    "ui.rib_direction_pick": "축, 직선 모서리 또는 스케치 선을 선택하세요.",
+    "ui.rib_direction_vector": "벡터"
+  },
+  "vi": {
+    "ui.rib_direction_axis": "Trục hoặc cạnh",
+    "ui.rib_direction_pick": "Chọn một trục, cạnh thẳng hoặc đường thẳng trong bản phác thảo.",
+    "ui.rib_direction_vector": "Vectơ"
+  },
+  "zh": {
+    "ui.rib_direction_axis": "轴或边",
+    "ui.rib_direction_pick": "请选择轴、直边或草图直线。",
+    "ui.rib_direction_vector": "向量"
+  }
+}

@@ -20,8 +20,9 @@ the next normal start offers what it kept.
 - Linux: `solidcraft --safe-mode` (Flatpak: `flatpak run io.tangencylabs.solidcraft --safe-mode`)
 
 Setting `SOLIDCRAFT_SAFE_MODE=1` does the same. From 0.10.2, if two launches in a row stop
-before the window opens, the next one starts in safe mode by itself. `SOLIDCRAFT_RENDERER=cpu`
-uses only the software renderer and keeps your settings.
+before the window opens, the next one starts in safe mode by itself. A launch that is still
+loading when you start SolidCraft again is not counted, unless it has been loading for more than
+30 seconds. `SOLIDCRAFT_RENDERER=cpu` uses only the software renderer and keeps your settings.
 
 ## Safe graphics mode
 
@@ -92,6 +93,8 @@ a design with hundreds of bodies.
 - **From 0.61.0, the app usually lets you work while it rebuilds.** It opens the model the
   other version saved and rebuilds it in the background once the app is idle. If a body comes
   out differently, SolidCraft keeps the saved one and tells you; Undo shows the rebuilt one.
+  If a feature failed when the design was saved and every feature works now, SolidCraft shows
+  the bodies that lacked it as rebuilt and tells you; Undo shows them as they were saved.
   A body you changed before the rebuild ended isn't kept: you see your edit, and SolidCraft
   says so. To see it as it was saved, open the file again before you save over it. Later edits
   of earlier features don't change a kept body, and SolidCraft says so. To see them, click

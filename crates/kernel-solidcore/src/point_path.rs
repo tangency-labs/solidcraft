@@ -79,9 +79,46 @@ pub fn piece_spans(piece: &PointPiece) -> Result<Option<Vec<PathSeg>>> {
 /// The path as one polyline: the first piece's points, then each next piece's after its first
 /// (where the one before ended).
 pub fn point_path_points(path: &PointPath) -> Vec<Vec3> {
+    point_path_points_at_planes(path, &[])
+}
+
+/// [`point_path_points`], also inserting exact interior crossing points where curved pieces meet
+/// any plane `(origin, normal)` in `planes` (#35852).
+pub fn point_path_points_at_planes(path: &PointPath, planes: &[(Vec3, Vec3)]) -> Vec<Vec3> {
+    if planes.is_empty() {
+        let mut chain: Vec<Vec3> = Vec::new();
+        for p in &path.pieces {
+            let pts = piece_points(p);
+            if chain.is_empty() {
+                chain = pts;
+            } else {
+                chain.extend(pts.into_iter().skip(1));
+            }
+        }
+        return chain;
+    }
     let mut chain: Vec<Vec3> = Vec::new();
     for p in &path.pieces {
-        let pts = piece_points(p);
+        let pts = match p {
+            PointPiece::Polyline(_) => piece_points(p),
+            PointPiece::Spans(segs) => {
+                let mut out: Vec<Vec3> = segs.first().map(PathSeg::start).into_iter().collect();
+                for s in segs {
+                    out.extend(s.points_after_start_at_planes(1e-2, planes));
+                }
+                out
+            }
+            PointPiece::Spline { .. } => match piece_spans(p) {
+                Ok(Some(spans)) if spans.iter().any(|s| planes.iter().any(|&(o, n)| !s.plane_crossings(o, n).is_empty())) => {
+                    let mut out: Vec<Vec3> = spans.first().map(PathSeg::start).into_iter().collect();
+                    for s in &spans {
+                        out.extend(s.points_after_start_with_steps_at_planes(catmull_rom::SPAN_SAMPLES, 1e-2, planes));
+                    }
+                    out
+                }
+                _ => piece_points(p),
+            },
+        };
         if chain.is_empty() {
             chain = pts;
         } else {
@@ -256,6 +293,25 @@ pub fn project_onto_face(
     crate::smlib_sweeps::project_onto_face(body, face_at, plane, segs, direction)
 }
 
+/// The path spans `path` (pieces of sketch curves, or curves in space such as a 3D sketch's)
+/// projected along `direction` onto the face of `body` at `face_at`, as [`project_onto_face`].
+pub fn project_path_onto_face(body: &Body, face_at: Vec3, path: &[PathSeg], direction: Vec3) -> Result<Vec<(brep::Curve, [f64; 2])>> {
+    if !(face_at.is_finite() && direction.is_finite() && direction.len() > 1e-12) || path.is_empty() || path.len() > 4096 {
+        return Err(KernelError::Invalid("curve projection: a point, a direction and 1…4096 curves".into()));
+    }
+    crate::smlib_sweeps::project_path_onto_face(body, face_at, path, direction)
+}
+
+/// The path spans `path` dropped onto the face of `body` at `face_at` along the face's own
+/// normal: each point goes to its foot on the face's surface (its nearest point there), as the
+/// record curves SMLib's surface drop makes, each on its interval.
+pub fn drop_path_onto_face(body: &Body, face_at: Vec3, path: &[PathSeg]) -> Result<Vec<(brep::Curve, [f64; 2])>> {
+    if !face_at.is_finite() || path.is_empty() || path.len() > 4096 {
+        return Err(KernelError::Invalid("curve drop along the face's normal: a point and 1…4096 curves".into()));
+    }
+    crate::smlib_sweeps::drop_path_onto_face(body, face_at, path)
+}
+
 /// One piece of a projection onto a face ([`project_past_face`]) and its continuation past the
 /// face's edges.
 #[derive(Debug, Clone, PartialEq)]
@@ -269,14 +325,14 @@ pub struct PastFace {
     pub cut: bool,
 }
 
-/// [`project_onto_face`] with each piece on the face continued past the face's edges on the
+/// [`project_path_onto_face`] with each piece on the face continued past the face's edges on the
 /// face's surface extended, untrimmed, until the curve ends or the projection turns round the
 /// surface's outline seen along `direction` (solidcore's `sweep::past_face`).
-pub fn project_past_face(body: &Body, face_at: Vec3, plane: &Plane, segs: &[solidcore_record::Seg2], direction: Vec3) -> Result<Vec<PastFace>> {
-    if !(face_at.is_finite() && direction.is_finite() && direction.len() > 1e-12) || segs.is_empty() || segs.len() > 4096 {
+pub fn project_past_face(body: &Body, face_at: Vec3, path: &[PathSeg], direction: Vec3) -> Result<Vec<PastFace>> {
+    if !(face_at.is_finite() && direction.is_finite() && direction.len() > 1e-12) || path.is_empty() || path.len() > 4096 {
         return Err(KernelError::Invalid("curve projection: a point, a direction and 1…4096 curves".into()));
     }
-    crate::smlib_sweeps::project_past_face(body, face_at, plane, segs, direction)
+    crate::smlib_sweeps::project_past_face(body, face_at, path, direction)
 }
 
 /// The parameters inside `interval` where the record curve `curve` (a curve
@@ -305,17 +361,11 @@ pub struct Turning {
 /// [`project_onto_face`], each curve with its turns. They are told on the curve that was
 /// projected as well as on the fitted projection, which need not turn back exactly anywhere
 /// (solidcore's `sweep::past_face::turns`).
-pub fn project_onto_face_with_turns(
-    body: &Body,
-    face_at: Vec3,
-    plane: &Plane,
-    segs: &[solidcore_record::Seg2],
-    direction: Vec3,
-) -> Result<Vec<Turning>> {
-    if !(face_at.is_finite() && direction.is_finite() && direction.len() > 1e-12) || segs.is_empty() || segs.len() > 4096 {
+pub fn project_onto_face_with_turns(body: &Body, face_at: Vec3, path: &[PathSeg], direction: Vec3) -> Result<Vec<Turning>> {
+    if !(face_at.is_finite() && direction.is_finite() && direction.len() > 1e-12) || path.is_empty() || path.len() > 4096 {
         return Err(KernelError::Invalid("curve projection: a point, a direction and 1…4096 curves".into()));
     }
-    crate::smlib_sweeps::project_onto_face_with_turns(body, face_at, plane, segs, direction)
+    crate::smlib_sweeps::project_onto_face_with_turns(body, face_at, path, direction)
 }
 
 /// Whether `body` hides the middle of `piece` (a curve [`project_past_face`] made on face `face`)

@@ -3,7 +3,7 @@ use super::{Dialog, Kind, offset_through_point};
 use crate::tool_form::Field;
 use solidcraft_ui_intent::form::Quantity;
 
-pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
+pub(crate) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
     let through_point = offset_through_point(d).is_some();
     Some(match &mut d.kind {
         Kind::Dome { height, spherical, reverse } => vec![
@@ -25,10 +25,16 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
                 Field::choice("pp_op", "Operation", operation, &crate::dialogs_new_component::LABELS).reveals(&[super::targets::TARGETS]),
             ]
         }
-        Kind::Scale { factor, per_axis, factor_x, factor_y, factor_z } => {
-            let separate = *per_axis;
-            let mut fields = vec![Field::binary("scale_type", "Type", per_axis, ["scale.uniform", "scale.per_axis"])];
-            if separate {
+        Kind::Scale { factor, by, factor_x, factor_y, factor_z, size: [size_x, size_y, size_z], .. } => {
+            let now = *by;
+            let mut fields = vec![Field::choice("scale_type", "Type", by, &super::SCALE_TYPES)];
+            if now == super::SCALE_TO_SIZE {
+                fields.extend([
+                    Field::positive("size_x", "X", size_x, "").with_quantity(Quantity::Length),
+                    Field::positive("size_y", "Y", size_y, "").with_quantity(Quantity::Length),
+                    Field::positive("size_z", "Z", size_z, "").with_quantity(Quantity::Length),
+                ]);
+            } else if now == super::SCALE_PER_AXIS {
                 fields.extend([
                     Field::positive("x", "X", factor_x, "").with_quantity(Quantity::Unitless),
                     Field::positive("y", "Y", factor_y, "").with_quantity(Quantity::Unitless),
@@ -39,21 +45,76 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             }
             fields
         }
-        Kind::Rib { new_body, thickness, depth, draft, pull, flip, normal, extend, symmetric, .. } => {
-            let mut options = vec![Field::toggle("flip", "Flip", flip), Field::toggle("symmetric", "ui.symmetric", symmetric)];
-            if !*normal {
+        Kind::Rib {
+            new_body,
+            draft,
+            pull,
+            thickness,
+            depth,
+            fillet,
+            flip,
+            direction,
+            vector,
+            extend,
+            start_mode,
+            start_offset,
+            end_mode,
+            end_offset,
+            symmetric,
+            ..
+        } => {
+            const STOPS: [&str; 4] = ["ui.rib_path_automatic", "ui.rib_path_endpoint", "ui.distance", "ui.rib_path_support"];
+            let has_draft = !draft.trim().is_empty();
+            let joined = !*new_body;
+            let mut options = vec![Field::toggle("flip", "Flip", flip)];
+            if *direction < 2 {
+                options.push(Field::toggle("symmetric", "ui.symmetric", symmetric));
+            }
+            if *direction == 0 && (*start_mode == 0 || *end_mode == 0) {
                 options.push(Field::toggle("extend", "ui.rib_extend_ends", extend));
             }
-            let has_draft = !draft.trim().is_empty();
-            vec![
-                Field::binary("direction", "Direction", normal, ["In plane", "Normal"]),
+            let by_vector = *direction == 3;
+            let mut fields = vec![
+                Field::choice("direction", "Direction", direction, &["In plane", "Normal", "ui.rib_direction_axis", "ui.rib_direction_vector"])
+                    .reveals(&["Axis"]),
+            ];
+            if by_vector {
+                let [x, y, z] = vector;
+                fields.extend([
+                    Field::expr("growth_x", "X", x, "").with_quantity(Quantity::Unitless),
+                    Field::expr("growth_y", "Y", y, "").with_quantity(Quantity::Unitless),
+                    Field::expr("growth_z", "Z", z, "").with_quantity(Quantity::Unitless),
+                ]);
+            }
+            fields.extend([
                 Field::positive("thickness", "Thickness", thickness, ""),
                 Field::positive("depth", "Depth", depth, solidcraft_ui_text::tr_label("to the next face")),
+            ]);
+            let has_distance = *start_mode == 2 || *end_mode == 2;
+            for (key, label, mode, offset_key, offset, offset_label, gap_label) in [
+                ("start_mode", "ui.start", start_mode, "start_offset", start_offset, "ui.rib_start_offset", "ui.rib_start_gap"),
+                ("end_mode", "ui.end", end_mode, "end_offset", end_offset, "ui.rib_end_offset", "ui.rib_end_gap"),
+            ] {
+                let index = *mode;
+                fields.push(Field::choice(key, label, mode, &STOPS));
+                if matches!(index, 2 | 3) {
+                    let (label, hint) = if index == 3 { (gap_label, "0") } else { (offset_label, "") };
+                    fields.push(Field::expr(offset_key, label, offset, hint).with_quantity(Quantity::Length));
+                }
+            }
+            if has_distance {
+                fields.push(Field::hint("distance_sign", tr!("ui.rib_distance_sign")));
+            }
+            fields.extend([
                 Field::binary("operation", "Operation", new_body, ["ui.join", "ui.new_body"]),
+                Field::expr("fillet", "ui.rib_root_fillet", fillet, solidcraft_ui_text::tr_label("none"))
+                    .with_quantity(Quantity::Length)
+                    .enabled(joined),
                 Field::expr("draft", "ui.rib.draft_angle", draft, solidcraft_ui_text::tr_label("none")).with_quantity(Quantity::Angle),
                 Field::text("pull", "ui.pull_direction", pull, tr!("ui.rib.auto_pull")).enabled(has_draft),
                 Field::section("feature_options", "Options", true, options),
-            ]
+            ]);
+            fields
         }
         Kind::Emboss { depth, deboss, offset_x, offset_y, angle } => vec![
             Field::expr("depth", "Depth", depth, ""),
@@ -192,6 +253,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::UrdfExport { .. }
         | Kind::SdfExport(_)
         | Kind::StepExport { .. }
+        | Kind::IgesExport { .. }
         | Kind::ViewDxf { .. }
         | Kind::InsertDrawing { .. }
         | Kind::InsertAirfoil { .. }
