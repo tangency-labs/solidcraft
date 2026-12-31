@@ -229,6 +229,11 @@ pub struct AlignParams {
     /// Default: false (the picked rims meet).
     #[serde(default)]
     pub coaxial: Option<bool>,
+    /// Match both frames. Enable source-local X/Y/Z translations, then X/Y/Z turns.
+    /// Omit to keep the shortest normal-only alignment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "[bool; 6]")]
+    pub match_axes: Option<[bool; 6]>,
     /// Which world axes the offset moves along, with a point on each side: [x, y, z] booleans,
     /// at least one true. Default: all three. Refused with a side that faces a way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -335,6 +340,7 @@ impl<'de> Deserialize<'de> for AlignParams {
             None | Some(Value::Null) => None,
             Some(v) => Some(AngleExpr::deserialize(v).map_err(|e| fail(whole(format!("`angle` {e}"))))?),
         };
+        let match_axes = m.get("match_axes").map(<[bool; 6]>::deserialize).transpose().map_err(|e| fail(whole(format!("match_axes {e}"))))?;
         let axes = match m.get("axes") {
             None | Some(Value::Null) => None,
             Some(v) => Some(axes_mask(v).map_err(|why| fail(whole(why)))?),
@@ -377,6 +383,7 @@ impl<'de> Deserialize<'de> for AlignParams {
             flip,
             coaxial,
             axes,
+            match_axes,
             angle,
             common,
         })

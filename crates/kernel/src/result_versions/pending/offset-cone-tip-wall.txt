@@ -1,1 +1,0 @@
-offset: a sheet with a cone's tip on its rim is thickened with a wall closed at the tip, and refused where half of a symmetric thickness folds it onto a tip (#36969)

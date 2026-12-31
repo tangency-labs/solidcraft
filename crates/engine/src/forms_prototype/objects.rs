@@ -154,8 +154,10 @@ impl Form {
             if let Some(pipe) = &mut definition.pipe {
                 pipe.follow_path = false;
             }
-            definition.symmetry = None;
             if !separate {
+                // The two parts in one Form have their seam points in the same places, which no
+                // partner search by position can tell apart.
+                definition.symmetry = None;
                 // Both parts are compact, so their union keeps a's numbers and puts b's after them.
                 let offset = a.points.len();
                 let in_b = in_b.into_iter().map(|(old, new)| (old, new + offset)).collect();
@@ -167,9 +169,12 @@ impl Form {
                 return Ok(None);
             }
             let [first, second] = self.split_frozen([(&a, None, &in_a), (&b, None, &in_b)])?;
-            let other = crate::doc::forms::Definition { cage: b, frozen: second, ..definition.clone() };
+            // Both parts keep the symmetry, or it is off in both: one message is then true of all.
+            let (in_first, in_second) = self.symmetry_found_in(&a).zip(self.symmetry_found_in(&b)).unzip();
+            let other = crate::doc::forms::Definition { cage: b, frozen: second, symmetry: in_second, ..definition.clone() };
             definition.cage = a;
             definition.frozen = first;
+            definition.symmetry = in_first;
             [definition, other]
         };
         let id = self.next_part;
@@ -180,6 +185,25 @@ impl Form {
         Ok(Some(id))
     }
     pub fn weld_definition(&mut self, other: &crate::doc::forms::Definition, first: [usize; 2], second: [usize; 2]) -> Result<()> {
+        // Joining openings keeps this Form's point numbers.
+        self.weld_other(other, |cage, other| Ok((cage.weld_openings(other, first, second)?, None, ())))
+    }
+    /// Weld of another Form within a distance: its rim points at most `distance` mm from rim points
+    /// of this Form join them. What it joined.
+    pub fn weld_definition_within(
+        &mut self,
+        other: &crate::doc::forms::Definition,
+        distance: f64,
+    ) -> Result<solidcraft_feature_forms::topology_tools::WeldCount> {
+        self.weld_other(other, |cage, other| cage.weld_rims_within(other, distance).map(|(cage, map, count)| (cage, Some(map), count)))
+    }
+    /// Joins another Form's cage, brought into this Form's frame, with `join`, which tells where
+    /// this Form's points went when it renumbers them, and what else it has to say.
+    fn weld_other<T>(
+        &mut self,
+        other: &crate::doc::forms::Definition,
+        join: impl FnOnce(&Cage, &Cage) -> std::result::Result<(Cage, Option<BTreeMap<usize, usize>>, T), solidcraft_feature_forms::SubdivisionError>,
+    ) -> Result<T> {
         if self.hierarchy.is_some() || other.hierarchy.is_some() {
             return Err(error("Weld requires standalone base cages without local refinement"));
         }
@@ -191,13 +215,33 @@ impl Form {
         for p in &mut cage.points {
             *p = self.placement.local_point(other.placement.point(*p));
         }
-        let cage = self.cage.weld_openings(&cage, first, second).map_err(error)?;
+        let (cage, map, told) = join(&self.cage, &cage).map_err(error)?;
+        // A match holds its opening by point numbers, and a weld by distance can change the
+        // opening's points while every number stays.
+        if let (Some(matching), Some(map)) = (&self.matching, &map) {
+            let ring = |cage: &Cage| solidcraft_feature_forms::matching::opening(cage, matching.config.edge).ok();
+            if (0..self.cage.points.len()).any(|id| map.get(&id) != Some(&id)) || ring(&self.cage) != ring(&cage) {
+                return Err(error("changing a matched opening's topology requires matching the new opening again"));
+            }
+        }
         let mut definition = self.definition();
         if let Some(pipe) = &mut definition.pipe {
             pipe.follow_path = false;
         }
+        definition.symmetry = self.symmetry_found_in(&cage);
+        definition.frozen = self.kept_frozen(&cage, None, definition.symmetry.as_ref(), map.as_ref())?;
         definition.cage = cage;
-        definition.symmetry = None;
-        self.adopt_definition(definition, true, true)
+        self.adopt_definition(definition, true, false)?;
+        Ok(told)
+    }
+    /// The Form's symmetry in a cage that Weld or Unweld made of it: the partners found again by
+    /// position, as after every base topology tool. `None` turns symmetry off, which the command's
+    /// reply says: the cage does not have it, or it was off already.
+    fn symmetry_found_in(&self, cage: &Cage) -> Option<solidcraft_feature_forms::symmetry::Symmetry> {
+        let found = self.symmetry.as_ref()?.rederive(cage).ok()?;
+        // The points have their partners; the faces and creases have to match as well. Nothing
+        // later checks that for a mirror, whose saved record is read by its partners alone.
+        found.validate_reflection(cage).ok()?;
+        Some(found)
     }
 }

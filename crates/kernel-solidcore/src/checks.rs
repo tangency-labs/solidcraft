@@ -5,7 +5,7 @@
 use solidcore_record::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 
-use crate::{KernelError, Result};
+use crate::{KernelError, MAX_BLEND_EDGES, Result};
 
 /// The smallest and the largest size, in mm, that a fillet or a chamfer takes.
 const BLEND_SIZE: (f64, f64) = (1e-6, 1e6);
@@ -34,8 +34,8 @@ pub fn fillet_g2(edges: &[Vec3], radius: f64) -> Result<()> {
     if !blend_size_ok(radius) {
         return Err(blend_size_refusal(radius, "G2 fillet size", "G2 fillet size must be positive and finite"));
     }
-    if edges.is_empty() || edges.len() > 1000 || edges.iter().any(|p| ![p.x, p.y, p.z].into_iter().all(f64::is_finite)) {
-        return Err(KernelError::Invalid("G2 fillet needs 1 to 1000 finite edge points".into()));
+    if edges.is_empty() || edges.len() > MAX_BLEND_EDGES || edges.iter().any(|p| ![p.x, p.y, p.z].into_iter().all(f64::is_finite)) {
+        return Err(KernelError::Invalid(format!("G2 fillet needs 1 to {MAX_BLEND_EDGES} finite edge points")));
     }
     Ok(())
 }
@@ -59,8 +59,8 @@ pub fn fillet_two_distances(edges: &[Vec3], distances: [f64; 2]) -> Result<()> {
     if let Some(bad) = distances.into_iter().find(|d| !blend_size_ok(*d)) {
         return Err(blend_size_refusal(bad, "fillet distances", "fillet distances must be positive"));
     }
-    if edges.is_empty() || edges.len() > 1000 {
-        return Err(KernelError::Invalid("select 1…1000 edges".into()));
+    if edges.is_empty() || edges.len() > MAX_BLEND_EDGES {
+        return Err(KernelError::Invalid(format!("select 1…{MAX_BLEND_EDGES} edges")));
     }
     Ok(())
 }
@@ -89,6 +89,17 @@ pub fn fillet_variable_chain(edges: &[Vec3], start: Vec3, spline: &crate::Radius
     Ok(())
 }
 
+/// A fillet of each of `chains` with the radius `spline` along it from `start`: refused unless its inputs are ones solidcore takes.
+///
+/// # Errors
+/// [`KernelError::Invalid`] naming the input refused.
+pub fn fillet_variable_chains(chains: &[Vec<Vec3>], start: Vec3, spline: &crate::RadiusSpline) -> Result<()> {
+    if chains.is_empty() {
+        return Err(KernelError::Invalid("at least one edge must be picked".into()));
+    }
+    chains.iter().try_for_each(|edges| fillet_variable_chain(edges, start, spline))
+}
+
 /// A fillet of `edges` `chord` wide: refused unless its inputs are ones solidcore takes.
 ///
 /// # Errors
@@ -97,8 +108,8 @@ pub fn fillet_chord(edges: &[Vec3], chord: f64) -> Result<()> {
     if !blend_size_ok(chord) {
         return Err(blend_size_refusal(chord, "the chord length", "the chord length must be positive"));
     }
-    if edges.is_empty() || edges.len() > 1000 {
-        return Err(KernelError::Invalid("select 1…1000 edges".into()));
+    if edges.is_empty() || edges.len() > MAX_BLEND_EDGES {
+        return Err(KernelError::Invalid(format!("select 1…{MAX_BLEND_EDGES} edges")));
     }
     Ok(())
 }
@@ -108,8 +119,8 @@ pub fn fillet_chord(edges: &[Vec3], chord: f64) -> Result<()> {
 /// # Errors
 /// [`KernelError::Invalid`] naming the input refused.
 pub fn fillet_radii(edges: &[(Vec3, f64)]) -> Result<()> {
-    if edges.is_empty() || edges.len() > 1000 {
-        return Err(KernelError::Invalid("select 1…1000 edges".into()));
+    if edges.is_empty() || edges.len() > MAX_BLEND_EDGES {
+        return Err(KernelError::Invalid(format!("select 1…{MAX_BLEND_EDGES} edges")));
     }
     if edges.iter().any(|(p, _)| !p.is_finite()) {
         return Err(KernelError::Invalid("the edge points must be finite".into()));
@@ -138,6 +149,27 @@ pub fn chamfer_vertices(vertices: &[Vec3]) -> Result<()> {
 pub fn patch_edges(at: &[Vec3]) -> Result<()> {
     if at.is_empty() || at.len() > 10_000 {
         return Err(KernelError::Invalid("pick the edges of a closed loop".into()));
+    }
+    Ok(())
+}
+
+/// A patch over the loop of edges picked at `at`, as `spec` asks: refused unless its inputs are ones
+/// solidcore takes.
+///
+/// # Errors
+/// [`KernelError::Invalid`] naming the input refused.
+pub fn patch_edges_with(at: &[Vec3], spec: &crate::PatchSpec) -> Result<()> {
+    use solidcraft_geom::fill_general::MAX_FILL_POINTS;
+    patch_edges(at)?;
+    // A range test also throws out NaN.
+    if !(solidcraft_geom::fill::MIN_CROWN..=solidcraft_geom::fill::MAX_CROWN).contains(&spec.crown) {
+        return Err(KernelError::Invalid("a patch's crown must be between -0.9 and 3".into()));
+    }
+    if spec.edges.len() > 10_000 || spec.edges.iter().any(|(p, _)| !p.is_finite()) {
+        return Err(KernelError::Invalid("pick at most 10000 edges, each by a finite point, for their continuity".into()));
+    }
+    if spec.points.len() > MAX_FILL_POINTS || spec.points.iter().any(|p| !p.is_finite()) {
+        return Err(KernelError::Invalid(format!("a patch passes through at most {MAX_FILL_POINTS} finite points")));
     }
     Ok(())
 }
