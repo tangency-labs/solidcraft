@@ -114,7 +114,7 @@ pub mod markup_image;
 pub mod measured_face;
 pub mod measurements;
 mod merged_side_names;
-mod mesh_reconstruct;
+pub mod mesh_reconstruct;
 pub mod metadata;
 pub mod midsurface;
 pub mod model_ref;

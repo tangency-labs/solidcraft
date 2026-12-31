@@ -3,7 +3,9 @@ use std::collections::BTreeSet;
 use serde_json::Value;
 use solidcraft_derive::json;
 
-use super::{MeshConvertParams, MeshReduceParams, MeshReduceResult, MeshSectionStackParams, MeshSectionStackResult};
+use super::{
+    MeshConvertParams, MeshGroupsParams, MeshGroupsResult, MeshReduceParams, MeshReduceResult, MeshSectionStackParams, MeshSectionStackResult,
+};
 use crate::Sel;
 use crate::schema::features::FeatureResult;
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
@@ -12,7 +14,11 @@ use crate::tests::mesh_convert::imported_box;
 
 #[test]
 fn schemas_and_the_key_check_agree() {
-    assert_keys(input_schema_for::<MeshConvertParams>(), &["body", "method", "name", "participants", "repair", "replace_source", "tolerance"]);
+    assert_keys(
+        input_schema_for::<MeshConvertParams>(),
+        &["body", "groups", "method", "name", "participants", "repair", "replace_source", "tolerance"],
+    );
+    assert_keys(input_schema_for::<MeshGroupsParams>(), &["body", "feature", "groups", "repair", "select", "tolerance"]);
     assert_keys(input_schema_for::<MeshSectionStackParams>(), &["body", "extrude", "from", "max_sections", "name", "plane", "spacing", "to"]);
 }
 
@@ -29,6 +35,8 @@ fn strict_keeps_todays_errors() {
         ("mesh.convert", json!({"body": "Nope", "tolerance": "nonsense"})),
         ("mesh.convert", json!({"body": "Nope", "tolerance": 0.01, "name": "Rebuilt", "participants": ["*"]})),
         ("mesh.convert", json!({"body": "Nope", "method": "reconstruct"})),
+        ("mesh.groups", json!({})),
+        ("mesh.groups", json!({"body": "Nope", "tolerance": 0.01, "repair": true})),
         ("mesh.section_stack", json!({"plane": "XY", "spacing": 5})),
         ("mesh.section_stack", json!({"body": "Nope", "plane": "XY", "spacing": 5})),
         ("mesh.section_stack", json!({"body": " ", "plane": "XY", "spacing": 5, "extrude": true})),
@@ -197,4 +205,38 @@ fn reduction_schema_and_reply() {
     assert!(reply.get("param_warnings").is_none());
     assert!(reply["achieved_triangles"].as_u64().unwrap() < reply["original_triangles"].as_u64().unwrap());
     assert!(!crate::schema::issues("mesh.reduce", &json!({"body":"Mesh","percentage":50,"unknown":1})).is_empty());
+}
+
+/// `mesh.groups` replies with `MeshGroupsResult`, with and without a selection and edits, and its check takes
+/// what the schema allows.
+#[test]
+fn mesh_groups_replies_with_its_result() {
+    let schema = output_schema_for::<MeshGroupsResult>();
+    let schema = schema.as_value();
+    let given = input_schema_for::<MeshGroupsParams>();
+    let given = given.as_value();
+    for p in [
+        json!({"body": "Mesh"}),
+        json!({"tolerance": "0.02 mm", "select": {"triangles": [[0, 0]], "grow": "group"}}),
+        json!({"body": "Mesh", "groups": {"edits": [{"triangles": [[0, 0]], "as": "facets"}]}, "select": {"triangles": [[1, 3]]}}),
+    ] {
+        assert!(conforms(given, given, &p), "{p}");
+        let mut s = imported_box();
+        s.param_check = ParamCheck::Warn;
+        s.selection = vec![Sel::Body { name: "Mesh".into() }];
+        let r = s.execute("mesh.groups", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
+        assert!(r.get("param_warnings").is_none(), "{p}: {r}");
+    }
+    for p in [
+        json!({"groups": {}}),
+        json!({"groups": {"edits": [{"triangles": [[0, 1]]}]}}),
+        json!({"groups": {"edits": [{"triangles": [[0]], "as": "fit"}]}}),
+        json!({"groups": {"edits": [{"triangles": [[0, 1]], "as": "sketch"}]}}),
+        json!({"select": {"grow": "group"}}),
+        json!({"feature": "last"}),
+    ] {
+        assert!(!conforms(given, given, &p), "{p}");
+        assert!(!crate::schema::issues("mesh.groups", &p).is_empty(), "{p}");
+    }
 }

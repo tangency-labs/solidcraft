@@ -6880,6 +6880,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
                 | "frame.cope"
                 | "frame.plate"
                 | "component.capture_position"
+                | "mesh.convert"
         );
     if !constructor {
         return Err(bad(cmd, format!("`{cid}` does not make a feature")));
@@ -7791,6 +7792,16 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     | (FeatureKind::Wedge { turn: before, .. }, FeatureKind::Wedge { turn: after, .. }) = (&old.kind, &mut new.kind)
     {
         *after = *before;
+    }
+    // A conversion keeps how its faces are named and, by the same method, how a design from before kept
+    // parts of the mesh that run through each other: later features hold on to those faces.
+    if let (
+        FeatureKind::MeshConvert { method: was, named_by_inputs: named, parts_apart: apart, .. },
+        FeatureKind::MeshConvert { method, named_by_inputs, parts_apart, .. },
+    ) = (&old.kind, &mut new.kind)
+    {
+        *named_by_inputs = *named;
+        *parts_apart = *apart && was == method;
     }
     // So does a scale by different factors: they stay along the directions it was made with.
     if let (FeatureKind::Scale { turn: before, .. }, FeatureKind::Scale { factors: Some(_), turn: after, .. }) = (&old.kind, &mut new.kind) {

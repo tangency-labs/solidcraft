@@ -43195,7 +43195,7 @@ mod repair_mesh_tests {
 
 /// The mesh Convert Mesh converts with the Repair option: the repaired one.
 #[cfg(feature = "mesh-convert")]
-fn repaired_mesh(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<(Vec<Vec3>, Vec<[u32; 3]>)> {
+pub(crate) fn repaired_mesh(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<(Vec<Vec3>, Vec<[u32; 3]>)> {
     let solidcraft_feature_mesh_fit::ops::mesh::MeshRepair { positions, triangles, .. } = repair_mesh(positions, triangles)?;
     Ok((positions, triangles))
 }
@@ -43215,7 +43215,7 @@ fn repair_closes(_: &[Vec3], _: &[[u32; 3]]) -> bool {
 
 /// A build without `mesh-convert` (the kernel stub build) has no mesh repair.
 #[cfg(not(feature = "mesh-convert"))]
-fn repaired_mesh(_: &[Vec3], _: &[[u32; 3]]) -> Result<(Vec<Vec3>, Vec<[u32; 3]>)> {
+pub(crate) fn repaired_mesh(_: &[Vec3], _: &[[u32; 3]]) -> Result<(Vec<Vec3>, Vec<[u32; 3]>)> {
     Err(DocError::Invalid("Convert Mesh's Repair option is not available in this build".into()))
 }
 
@@ -46978,7 +46978,7 @@ fn eval_feature_kind(
             }
             Ok(())
         }
-        FeatureKind::MeshConvert { body, tolerance, method, repair, keep_mesh, named_by_inputs, parts_apart } => {
+        FeatureKind::MeshConvert { body, tolerance, method, repair, keep_mesh, named_by_inputs, parts_apart, groups } => {
             let tolerance = val(vals, tolerance, Kind::Length)?;
             let index = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let source = st.bodies.get(index).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
@@ -46986,7 +46986,7 @@ fn eval_feature_kind(
                 return Err(DocError::Invalid("activate the mesh body's component before converting it".into()));
             }
             let (positions, triangles) = source.body.triangle_mesh().ok_or_else(|| DocError::Invalid("select a mesh body".into()))?;
-            let inputs = crate::lineage::MeshInputs::of_conversion(source, tolerance, *method, *repair);
+            let inputs = crate::lineage::MeshInputs::of_conversion(source, tolerance, *method, *repair, groups.as_ref().map_or(&[][..], |g| &g.edits));
             // Repair first, when asked, then convert the repaired mesh by either method. The mesh as
             // given is only borrowed, for the Standard method to fall back on.
             let given = (positions, triangles);
@@ -47049,11 +47049,18 @@ fn eval_feature_kind(
                     crate::lineage::reconstructed_tool(converted, positions, triangles, tolerance, kind)
                 }
                 crate::MeshConvertMethod::Reconstruct => {
-                    let made = crate::mesh_reconstruct::reconstruct(positions, triangles, tolerance).map_err(DocError::from).map_err(open_hint)?;
-                    if made.facet_faces > 0 {
+                    let edits = match groups {
+                        Some(groups) => crate::mesh_reconstruct::edits_of(groups, positions, triangles).map_err(DocError::from)?,
+                        None => &[],
+                    };
+                    let reading = crate::mesh_reconstruct::reconstruct(positions, triangles, tolerance, edits).map_err(DocError::from).map_err(open_hint)?;
+                    let made = reading.made()?;
+                    // Those left as facets on purpose are no news.
+                    let facet_faces = made.facet_faces.saturating_sub(reading.facets_by_hand());
+                    if facet_faces > 0 {
                         *warning = Some(format!(
                             "{} faces on planes, cylinders, cones, spheres or tori; {} faces left as the mesh's facets, which no primitive holds within {} mm",
-                            made.surface_faces, made.facet_faces, made.tolerance
+                            made.surface_faces, facet_faces, made.tolerance
                         ));
                     }
                     let mut also = |note: String| {
@@ -47074,8 +47081,8 @@ fn eval_feature_kind(
                             made.also_bands, made.also_bands_off
                         ));
                     }
-                    let converted = made.body.with_color(source.body.color());
-                    crate::lineage::reconstructed_primitives_tool(converted, positions, triangles, tolerance)
+                    let converted = made.body.clone().with_color(source.body.color());
+                    crate::lineage::reconstructed_primitives_tool(converted, positions, triangles, tolerance, edits)
                 }
             };
             let stored = f.body_names.first().map(|n| n.trim()).filter(|n| !n.is_empty() && *n != source.name);

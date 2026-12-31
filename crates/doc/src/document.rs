@@ -571,6 +571,42 @@ impl MeshConvertMethod {
     }
 }
 
+/// What Convert Mesh's Reconstruct makes of triangles grouped by hand ([`MeshGroupEdit`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MeshGroupAs {
+    /// One face on the surface that holds them: the one they were on, else the simplest that does.
+    Fit,
+    Plane,
+    Cylinder,
+    Cone,
+    Sphere,
+    Torus,
+    /// The mesh's own planar facets.
+    Facets,
+}
+
+/// Triangles of a converted mesh put in a face group of their own, taken from the groups that held them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeshGroupEdit {
+    /// Triangle numbers, as runs of [first, last].
+    pub triangles: Vec<[u32; 2]>,
+    #[serde(rename = "as")]
+    pub wanted: MeshGroupAs,
+}
+
+/// The face groups of a mesh changed by hand, and the mesh their triangle numbers are of.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MeshGroups {
+    /// Digest of the mesh's triangles and their corners' numbers ([`crate::mesh_reconstruct::triangles_digest`]),
+    /// which a move of the mesh keeps.
+    pub mesh: String,
+    /// The mesh's area (mm²), which a move keeps too and a change of its shape does not.
+    pub area: f64,
+    /// In the order they were made: a later one takes triangles from an earlier one.
+    pub edits: Vec<MeshGroupEdit>,
+}
+
 /// What a cell grid does with its cells.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -5407,6 +5443,11 @@ pub enum FeatureKind {
         /// faces (`format/pending/mesh-convert-parts-apart.rs`). Never set on a new conversion.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         parts_apart: bool,
+        /// Triangles put in face groups by hand, for the Reconstruct method
+        /// (`format/pending/mesh-convert-groups.rs`). None in designs from before it, and where the
+        /// groups are the fitter's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        groups: Option<Box<MeshGroups>>,
     },
     /// A reduced mesh. The source's own feature is never changed.
     MeshReduce {

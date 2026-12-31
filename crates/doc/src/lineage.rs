@@ -1217,8 +1217,33 @@ pub(crate) fn reconstructed_tool(body: Body, positions: &[Vec3], triangles: &[[u
 
 /// A mesh rebuilt by Convert Mesh's Reconstruct method (crates/feature-mesh-fit/src/untessellator), its faces named
 /// like [`reconstructed_tool`]'s, under a prefix of their own: the face order is untessellator's.
-pub(crate) fn reconstructed_primitives_tool(body: Body, positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64) -> Traced {
-    mesh_faces_named(body, b"solidcraft-mesh-untessellate-v1", 1, 0, positions, triangles, tolerance)
+/// With `groups` made by hand the faces are others, so their names hold those groups too.
+pub(crate) fn reconstructed_primitives_tool(
+    body: Body,
+    positions: &[Vec3],
+    triangles: &[[u32; 3]],
+    tolerance: f64,
+    groups: &[crate::MeshGroupEdit],
+) -> Traced {
+    if groups.is_empty() {
+        return mesh_faces_named(body, b"solidcraft-mesh-untessellate-v1", 1, 0, positions, triangles, tolerance);
+    }
+    let prefix = format!("solidcraft-mesh-untessellate-groups-v1{}", groups_digest(groups));
+    mesh_faces_named(body, prefix.as_bytes(), 1, 0, positions, triangles, tolerance)
+}
+
+/// Digest of face groups made by hand.
+pub(crate) fn groups_digest(groups: &[crate::MeshGroupEdit]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for group in groups {
+        hash.update([group.wanted as u8]);
+        hash.update((group.triangles.len() as u64).to_le_bytes());
+        for end in group.triangles.iter().flatten() {
+            hash.update(end.to_le_bytes());
+        }
+    }
+    format!("{:x}", hash.finalize())
 }
 
 /// Each face of a body rebuilt from a mesh named `mesh:<digest>:face:<k>`, the digest of the
@@ -1302,7 +1327,13 @@ impl MeshInputs {
 
     /// The digest of a conversion's inputs that its face names carry: `None` when nothing the
     /// kernel worked out lies between them and the converted mesh, whose own digest says it all.
-    pub(crate) fn of_conversion(source: &crate::ModelBody, tolerance: f64, method: crate::MeshConvertMethod, repair: bool) -> Option<String> {
+    pub(crate) fn of_conversion(
+        source: &crate::ModelBody,
+        tolerance: f64,
+        method: crate::MeshConvertMethod,
+        repair: bool,
+        groups: &[crate::MeshGroupEdit],
+    ) -> Option<String> {
         use sha2::{Digest, Sha256};
         if source.mesh_inputs.is_none() && !repair {
             return None;
@@ -1320,13 +1351,16 @@ impl MeshInputs {
             crate::MeshConvertMethod::Reconstruct => 1,
         };
         hash.update([method, u8::from(repair)]);
+        if !groups.is_empty() {
+            hash.update(groups_digest(groups));
+        }
         // 64 bits of it: a piece's name lists the faces around it in a bounded length.
         Some(format!("{:x}", hash.finalize()).chars().take(16).collect())
     }
 }
 
 /// Digest of a mesh's positions, by their exact bits, and triangles.
-fn mesh_digest(positions: &[Vec3], triangles: &[[u32; 3]]) -> String {
+pub(crate) fn mesh_digest(positions: &[Vec3], triangles: &[[u32; 3]]) -> String {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
     hash.update((positions.len() as u64).to_le_bytes());

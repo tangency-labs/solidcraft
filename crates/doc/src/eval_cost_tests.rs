@@ -16753,6 +16753,7 @@ fn a_mesh_is_converted_and_reduced_again_only_when_it_changes() {
                 keep_mesh,
                 named_by_inputs: true,
                 parts_apart: false,
+                groups: None,
             },
         );
         add_named(

@@ -3796,3 +3796,188 @@ fn reconstruct_keeps_a_shafts_straight_foot_under_a_ball() {
         assert!((got - exact).abs() < 0.1, "{name}: got {got} vs exact {exact}");
     }
 }
+
+/// #37829's plate saved as STL and opened again: 40 × 24 × 10 mm, a ⌀6 bore through its middle and one R3 corner.
+fn stl_plate(tag: &str) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Section"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[-20,-12],"p1":[20,12]}));
+    run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":3}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"Section","profiles":[{"point":[15,0]}],"distance":10,"body_name":"Plate"}));
+    run(&mut s, "solid.fillet", json!({"body":"Plate","edges":[[20,12,5]],"radius":3}));
+    let path = std::env::temp_dir().join(format!("solidcraft-mesh-groups-{tag}-{}.stl", std::process::id()));
+    run(&mut s, "file.save_mesh", json!({"path":path}));
+    run(&mut s, "doc.open", json!({"path":path}));
+    std::fs::remove_file(&path).unwrap();
+    let name = s.model.state().bodies[0].name.clone();
+    run(&mut s, "body.rename", json!({"body":name,"name":"Mesh"}));
+    s
+}
+
+/// The groups on cylinders near `x` in a reply of `mesh.groups`.
+fn rounds(reply: &serde_json::Value, x: f64) -> Vec<&serde_json::Value> {
+    let near = |g: &&serde_json::Value| g["surface"]["kind"] == "cylinder" && (g["surface"]["point"][0].as_f64().unwrap() - x).abs() < 0.01;
+    reply["groups"].as_array().unwrap().iter().filter(near).collect()
+}
+
+/// The solid Mesh as a measure reads it, faces of one surface that meet counted once: its planes and cylinders, then
+/// all the faces it is made of.
+fn planes_and_cylinders(s: &Session) -> (usize, usize, usize) {
+    let state = s.model.state();
+    let solid = &state.body("Mesh").unwrap().body;
+    assert!(!solid.is_mesh() && solid.validity().is_empty());
+    let faces = solidcraft_kernel::measure(solid).unwrap().merged.face_types;
+    let of = |kind: &str| faces.get(kind).copied().unwrap_or(0);
+    (of("plane"), of("cylinder"), solid.faces(0.01).unwrap().len())
+}
+
+/// #37829: the triangles behind each face are listed by the fit that makes the solid. The bore of the plate is split
+/// down its seam and joined again, never with the corner of the same radius; the groups last through undo and a
+/// reopened file.
+#[test]
+fn mesh_groups_are_listed_split_and_joined() {
+    let mut s = stl_plate("split");
+    let before = s.doc.to_json();
+    let listed = run(&mut s, "mesh.groups", json!({"body":"Mesh"}));
+    assert_eq!(s.doc.to_json(), before, "a list changes nothing");
+    let groups = listed["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 8);
+    assert!(groups.iter().all(|g| g["state"] == "fitted" && g["edited"] == false), "{listed}");
+    let count: u64 = groups.iter().map(|g| g["triangle_count"].as_u64().unwrap()).sum();
+    assert_eq!((count, &listed["excluded"], &listed["unassigned"]), (listed["triangles"].as_u64().unwrap(), &json!([]), &json!([])));
+    let (bore, corner) = (rounds(&listed, 0.0), rounds(&listed, 17.0));
+    assert_eq!((bore.len(), corner.len()), (1, 1));
+    for g in [bore[0], corner[0]] {
+        assert!((g["surface"]["radius"].as_f64().unwrap() - 3.0).abs() < 1e-3, "{g}");
+        assert!(g["deviation"]["max"].as_f64().unwrap() <= 0.05 && g["borders"][0]["sharpest_deg"].as_f64().unwrap() > 45.0 || g == corner[0]);
+    }
+    let whole = bore[0]["triangles"].clone();
+    // One flat side of the bore, grown no farther than its facets lie in one plane, is a part of it.
+    let first = whole[0][0].clone();
+    let side = run(&mut s, "mesh.groups", json!({"body":"Mesh","select":{"triangles":[[first,first]],"grow":"angle","angle":0.5}}));
+    let part = side["selected"]["triangles"].clone();
+    assert!(side["selected"]["triangle_count"].as_u64().unwrap() < bore[0]["triangle_count"].as_u64().unwrap());
+    let grown = run(&mut s, "mesh.groups", json!({"body":"Mesh","select":{"triangles":part,"grow":"tolerance"}}));
+    assert_eq!(grown["selected"]["triangles"], whole);
+
+    let split = json!([{"triangles":part,"as":"fit"}]);
+    let shown = run(&mut s, "mesh.groups", json!({"body":"Mesh","groups":{"edits":split}}));
+    assert_eq!(rounds(&shown, 0.0).len(), 2);
+    let args = json!({"body":"Mesh","method":"reconstruct","groups":{"edits":split,"mesh":listed["mesh"],"area":listed["area"]}});
+    run(&mut s, "mesh.convert", args);
+    let whole_volume = std::f64::consts::PI.mul_add(-90.0, 9600.0) - 90.0 * (1.0 - std::f64::consts::FRAC_PI_4);
+    let check = |s: &mut Session, want| {
+        assert_no_errors(s);
+        assert_eq!(planes_and_cylinders(s), want);
+        assert!((volume(s) - whole_volume).abs() < 0.1, "{}", volume(s));
+    };
+    check(&mut s, (6, 2, 9));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), before);
+    run(&mut s, "edit.redo", json!({}));
+    check(&mut s, (6, 2, 9));
+    let mut reopened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+    check(&mut reopened, (6, 2, 9));
+
+    // The same feature, its bore joined again.
+    let id = reopened.doc.features.last().unwrap().id;
+    let of_feature = run(&mut reopened, "mesh.groups", json!({"feature":id}));
+    assert_eq!((of_feature["mesh"].clone(), rounds(&of_feature, 0.0).len()), (listed["mesh"].clone(), 2));
+    let joined = json!({"edits":[{"triangles":part,"as":"fit"},{"triangles":whole,"as":"fit"}],"mesh":listed["mesh"]});
+    let params = json!({"body":"Mesh","method":"reconstruct","groups":joined});
+    run(&mut reopened, "timeline.redefine", json!({"feature":id,"command":"mesh.convert","params":params}));
+    check(&mut reopened, (6, 2, 8));
+
+    // The bore and the corner have one radius and are two groups.
+    let corner = corner[0]["triangles"].clone();
+    let both: Vec<_> = whole.as_array().unwrap().iter().chain(corner.as_array().unwrap()).cloned().collect();
+    let refused = s.execute("mesh.groups", &json!({"feature":id,"groups":{"edits":[{"triangles":both,"as":"cylinder"}]}})).unwrap_err().to_string();
+    assert!(refused.contains("2 pieces"), "{refused}");
+}
+
+/// The bore left as facets leaves the plate's other seven faces on their surfaces, and nothing is warned of.
+#[test]
+fn a_mesh_group_is_left_as_facets() {
+    let mut s = stl_plate("facets");
+    let listed = run(&mut s, "mesh.groups", json!({"body":"Mesh"}));
+    let bore = rounds(&listed, 0.0)[0].clone();
+    let edits = json!([{"triangles":bore["triangles"],"as":"facets"}]);
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct","groups":{"edits":edits}}));
+    assert_no_errors(&s);
+    assert!(s.model.results.iter().all(|r| r.warning.is_none()), "{:?}", s.model.results);
+    let (_, cylinders, faces) = planes_and_cylinders(&s);
+    assert_eq!((cylinders, faces), (1, 7 + usize::try_from(bore["triangle_count"].as_u64().unwrap()).unwrap()));
+}
+
+/// Groups made by hand are of one mesh: a moved one keeps them, and another one is refused rather than grouped by
+/// numbers that mean other triangles now.
+#[test]
+fn mesh_groups_of_another_mesh_are_refused() {
+    let mut s = stl_plate("changed");
+    let listed = run(&mut s, "mesh.groups", json!({"body":"Mesh"}));
+    let first = rounds(&listed, 0.0)[0]["triangles"][0][0].clone();
+    run(&mut s, "parameters.add", json!({"name":"size","expression":"1","unit":""}));
+    run(&mut s, "solid.scale", json!({"bodies":["Mesh"],"factor":"size"}));
+    let select = json!({"triangles":[[first,first]],"grow":"angle","angle":0.5});
+    let part = run(&mut s, "mesh.groups", json!({"body":"Mesh","select":select}))["selected"]["triangles"].clone();
+    let groups = json!({"edits":[{"triangles":part,"as":"cylinder"}],"mesh":listed["mesh"],"area":listed["area"]});
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct","groups":groups}));
+    assert_no_errors(&s);
+    run(&mut s, "parameters.change", json!({"name":"size","expression":"2"}));
+    let errors: Vec<String> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.len() == 1 && errors[0].contains("the mesh changed"), "{errors:?}");
+    // The listing of the feature says so too; without the digest the numbers are taken for the mesh as it is.
+    let id = s.doc.features.last().unwrap().id;
+    assert!(s.execute("mesh.groups", &json!({"feature":id})).unwrap_err().to_string().contains("the mesh changed"));
+    let part = json!({"edits":[{"triangles":part,"as":"cylinder"}]});
+    assert_eq!(rounds(&run(&mut s, "mesh.groups", json!({"feature":id,"groups":part})), 0.0).len(), 2);
+    run(&mut s, "parameters.change", json!({"name":"size","expression":"1"}));
+    assert_no_errors(&s);
+    // Moved, it is the same mesh.
+    let mut moved = stl_plate("moved");
+    run(&mut moved, "solid.move", json!({"bodies":["Mesh"],"translate":[30,-7,12]}));
+    run(&mut moved, "mesh.convert", json!({"body":"Mesh","method":"reconstruct","groups":groups}));
+    assert_no_errors(&moved);
+    assert_eq!(planes_and_cylinders(&moved), (6, 2, 9));
+}
+
+#[test]
+fn mesh_groups_refuses_what_it_cannot_group() {
+    let mut s = stl_plate("refused");
+    let imported = s.doc.features[0].id;
+    let before = s.doc.to_json();
+    let mut why = |command: &str, params: serde_json::Value| s.execute(command, &params).unwrap_err().to_string();
+    let edits = |t: serde_json::Value, wanted: &str| json!({"edits":[{"triangles":t,"as":wanted}]});
+    assert!(why("mesh.convert", json!({"body":"Mesh","groups":edits(json!([[0,1]]), "facets")})).contains("reconstruct"));
+    for (triangles, says) in
+        [(json!([]), "at least one"), (json!([[5, 4]]), "5 to 4"), (json!([[0, u32::MAX]]), "the mesh has"), (json!([[0, 3], [2, 5]]), "twice")]
+    {
+        let refused = why("mesh.convert", json!({"body":"Mesh","method":"reconstruct","groups":edits(triangles, "facets")}));
+        assert!(refused.contains(says), "{refused}");
+    }
+    assert!(why("mesh.groups", json!({"body":"Mesh","select":{"triangles":[[0, 999_999]]}})).contains("the mesh has"));
+    assert!(why("mesh.groups", json!({"body":"Mesh","feature":1})).contains("not both"));
+    assert!(why("mesh.groups", json!({"feature":imported})).contains("not a Convert Mesh"));
+    assert!(why("mesh.groups", json!({"body":"Mesh","tolerance":"nonsense"})).contains("tolerance"));
+    assert_eq!(s.doc.to_json(), before);
+}
+
+/// Editing a conversion keeps the names of its faces and, by the same method, the parts of an older design apart.
+#[test]
+fn a_redefined_conversion_keeps_how_it_was_saved() {
+    let mut s = imported_box();
+    run(&mut s, "mesh.convert", json!({"body":"Mesh"}));
+    let id = s.doc.features.last().unwrap().id;
+    let mut doc = (*s.doc).clone();
+    let Some(FeatureKind::MeshConvert { named_by_inputs, parts_apart, .. }) = doc.feature_mut(id).map(|f| &mut f.kind) else { panic!() };
+    (*named_by_inputs, *parts_apart) = (false, true);
+    let mut s = Session::new(doc);
+    for (method, apart) in [("standard", true), ("reconstruct", false)] {
+        let params = json!({"body":"Mesh","method":method,"tolerance":"0.02 mm"});
+        run(&mut s, "timeline.redefine", json!({"feature":id,"command":"mesh.convert","params":params}));
+        assert_no_errors(&s);
+        let FeatureKind::MeshConvert { named_by_inputs, parts_apart, tolerance, .. } = &s.doc.feature(id).unwrap().kind else { panic!() };
+        assert_eq!((*named_by_inputs, *parts_apart, tolerance.to_string().as_str()), (false, apart, "0.02 mm"));
+    }
+}

@@ -6991,6 +6991,7 @@ fn saved_mesh_conversion_modes_replay_the_current_converter() {
                 keep_mesh: false,
                 named_by_inputs: false,
                 parts_apart: false,
+                groups: None,
             },
             None,
         )
@@ -7085,6 +7086,7 @@ fn reduced_and_converted_cube(triangle_count: usize, tolerance: &str) -> (Docume
                 keep_mesh: false,
                 named_by_inputs: true,
                 parts_apart: false,
+                groups: None,
             },
             None,
         )

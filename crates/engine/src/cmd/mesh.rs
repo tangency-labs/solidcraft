@@ -12,7 +12,7 @@ use super::{
     not_in_sketch,
 };
 use crate::schema::features::FeatureResult;
-use crate::schema::mesh::{MeshConvertParams, MeshReduceParams, MeshReduceResult, MeshSectionStackParams, MeshSectionStackResult, SkippedSection};
+use crate::schema::mesh::{MeshConvertParams, MeshGroupsParams, MeshGroupsResult, MeshReduceParams, MeshReduceResult, MeshSectionStackParams, MeshSectionStackResult, SkippedSection};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{
     EngineError, Result, Sel, Session,
@@ -20,6 +20,7 @@ use crate::{
 };
 
 const MESH_CONVERT_CONTRACT: TypedContract<MeshConvertParams> = TypedContract::new();
+const MESH_GROUPS_CONTRACT: TypedContract<MeshGroupsParams> = TypedContract::new();
 const MESH_REDUCE_CONTRACT: TypedContract<MeshReduceParams> = TypedContract::new();
 const SECTION_STACK_CONTRACT: TypedContract<MeshSectionStackParams> = TypedContract::new();
 
@@ -32,7 +33,14 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("import")
         .contract(&MESH_CONVERT_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("body?: mesh body name (default: the selected mesh body); tolerance?: length expression (default 0.05 mm); method?: standard (default) or reconstruct (the mesh painted into faces, each fitted a plane, cylinder, cone, sphere or torus; others stay facets); repair?: bool (default false: repair the mesh first without moving it, filling holes over their own corners, putting doubled, flipped and stray facets right and leaving edges of more than two triangles with two; refused, naming the edges left, when it cannot close the mesh, before either method); replace_source?: bool (default true: the solid takes the mesh body's place and name; false keeps the mesh and adds the solid beside it as `<mesh> Solid`): rebuild a closed mesh as an editable solid — supported straight-extrusion parts and planar shoulders as planar and cylindrical faces, other closed meshes as the faceted solid their triangles describe — with a parametric timeline feature in the mesh body's owning component (the active component must be that component or an ancestor; otherwise activate the named component first); the active component is unchanged; for meshes over the conversion triangle limit, run Reduce Mesh (mesh.reduce) on the source and convert the reduced mesh; name?"),
+        .params("body?: mesh body name (default: the selected mesh body); tolerance?: length expression (default 0.05 mm); method?: standard (default) or reconstruct (the mesh painted into faces, each fitted a plane, cylinder, cone, sphere or torus; others stay facets); repair?: bool (default false: repair the mesh first without moving it, filling holes over their own corners, putting doubled, flipped and stray facets right and leaving edges of more than two triangles with two; refused, naming the edges left, when it cannot close the mesh, before either method); groups?: {edits: [{triangles: runs [[first, last], …], as: fit, plane, cylinder, cone, sphere, torus or facets}], mesh?, area?} (with method reconstruct: triangles put in a face group of their own before the solid is built, to split, join or leave facets; mesh.groups lists the groups and gives mesh and area, with which edits of a mesh changed since are refused); replace_source?: bool (default true: the solid takes the mesh body's place and name; false keeps the mesh and adds the solid beside it as `<mesh> Solid`): rebuild a closed mesh as an editable solid — supported straight-extrusion parts and planar shoulders as planar and cylindrical faces, other closed meshes as the faceted solid their triangles describe — with a parametric timeline feature in the mesh body's owning component (the active component must be that component or an ancestor; otherwise activate the named component first); the active component is unchanged; for meshes over the conversion triangle limit, run Reduce Mesh (mesh.reduce) on the source and convert the reduced mesh; name?"),
+    CommandSpec::new("mesh.groups", "List Mesh Face Groups", crate::checked!("mesh.groups", super::mesh_groups::groups))
+        .icon("list")
+        .noundo()
+        .read_only()
+        .contract(&MESH_GROUPS_CONTRACT)
+        .output(output_schema_for::<MeshGroupsResult>)
+        .params("body?: mesh body name (default: the selected mesh body), or feature?: id of a Convert Mesh by the Reconstruct method (its mesh, with its tolerance, repair and groups unless given here); tolerance?, repair?, groups?: as mesh.convert's; select?: {triangles: runs [[first, last], …], grow?: connected, angle, tolerance or group, angle?: degrees (default 10), distance?: length}. The triangles behind each face the Reconstruct method makes, from the same fit as the solid → triangles, mesh and area (for mesh.convert's groups), tolerance, groups (triangles as runs, state fitted, faceted or unresolved, surface, area, deviation, borders with the sharpest angle), worst (the group with the largest deviation), excluded, unassigned, refusal?, selected?"),
     CommandSpec::new("mesh.reduce", "Reduce Mesh", crate::checked!("mesh.reduce", reduce))
         .icon("mesh_reduce")
         .contract(&MESH_REDUCE_CONTRACT)
@@ -435,12 +443,12 @@ fn run(s: &mut Session, id: &str, p: &Value) -> Result<Value> {
 
 /// What a body that is not a mesh is, for a refusal that names it (#34127). A surface by what
 /// made it counts as one also where its shells close (a full turn of a closed profile).
-fn kind_of(body: &solidcraft_doc::ModelBody) -> &'static str {
+pub(super) fn kind_of(body: &solidcraft_doc::ModelBody) -> &'static str {
     if body.is_surface() { "a surface body" } else { "a solid body" }
 }
 
 /// The mesh body to convert: `body`, else the one selected body.
-fn target(s: &Session, p: &Value, cmd: &str) -> Result<String> {
+pub(super) fn target(s: &Session, p: &Value, cmd: &str) -> Result<String> {
     if let Some(name) = str_(p, "body").filter(|b| !b.trim().is_empty()) {
         return Ok(name.to_owned());
     }
@@ -478,15 +486,19 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => MeshConvertMethod::Standard,
         Some(v) => serde_json::from_value(v.clone()).map_err(|_| bad(cmd, "`method` must be standard or reconstruct"))?,
     };
+    let repair = bool_(p, "repair").unwrap_or(false);
+    let groups = match p.get("groups").filter(|g| !g.is_null()) {
+        Some(groups) => super::mesh_groups::to_save(s, source, &tolerance, method, repair, groups)?,
+        None => None,
+    };
     // Conversion edits the component definition, independent of its occurrence placement.
     let active_component = std::mem::replace(&mut s.active_component, owner);
     let active_occurrence_path = s.active_occurrence_path.take();
-    let repair = bool_(p, "repair").unwrap_or(false);
     let keep_mesh = !bool_(p, "replace_source").unwrap_or(true);
     let result = add_feature(
         s,
         p,
-        FeatureKind::MeshConvert { body: body.clone().into(), tolerance, method, repair, keep_mesh, named_by_inputs: true, parts_apart: false },
+        FeatureKind::MeshConvert { body: body.clone().into(), tolerance, method, repair, keep_mesh, named_by_inputs: true, parts_apart: false, groups },
     );
     s.active_component = active_component;
     s.active_occurrence_path = active_occurrence_path;

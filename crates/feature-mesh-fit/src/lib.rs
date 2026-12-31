@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod bad_edges;
+pub mod groups;
 pub mod ops;
 pub mod scan_frame;
 pub mod untessellator;

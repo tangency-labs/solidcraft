@@ -16368,6 +16368,7 @@ mod tests {
                     keep_mesh: false,
                     named_by_inputs: false,
                     parts_apart: false,
+                    groups: None,
                 },
                 None,
             )
