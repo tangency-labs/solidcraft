@@ -2212,7 +2212,7 @@ pub(crate) fn blend_over_the_edge(b: &ModelBody, name: &str) -> Option<(usize, V
         turned.filter(|&(_, round, side)| is_blend(round) && answers(side, x)).collect()
     };
     let plane = |f: u32| match face_surface(&b.body, f as usize) {
-        Some(FaceSurface::Plane { normal, point }) => Some((Vec3::from(normal), point)),
+        Some(FaceSurface::Plane { normal, point }) => Plane::from_normal(point, normal),
         _ => None,
     };
     let tight = (b.body.size() * 1e-6).max(1e-6);
@@ -2223,15 +2223,14 @@ pub(crate) fn blend_over_the_edge(b: &ModelBody, name: &str) -> Option<(usize, V
         let others = beside(y);
         for (edge, round, first) in beside(x) {
             for &(_, _, second) in others.iter().filter(|o| o.1 == round) {
-                let (Some((n0, p0)), Some((n1, p1))) = (plane(first), plane(second)) else { continue };
-                let Some(at) = solidcraft_kernel::edge_middle(&b.body, edge).ok().flatten() else { continue };
-                // the point of the planes' common line nearest `at`
-                let (cos, off0, off1) = (n0.dot(n1), n0.dot(at - p0), n1.dot(at - p1));
-                let sin2 = 1.0 - cos * cos;
-                if sin2 < 1e-6 {
+                let (Some(one), Some(other)) = (plane(first), plane(second)) else { continue };
+                if cad_geom::affine::directions_parallel(one.normal().into(), other.normal().into(), 1e-3) {
                     continue;
                 }
-                let was = at - n0 * ((off0 - cos * off1) / sin2) - n1 * ((off1 - cos * off0) / sin2);
+                let Ok((from, along)) = solidcraft_kernel::datum::planes_meet(&one, &other) else { continue };
+                let Some(at) = solidcraft_kernel::edge_middle(&b.body, edge).ok().flatten() else { continue };
+                // the point of the planes' common line nearest `at`
+                let was = at - cad_geom::about_line::off_line(at, from, along);
                 let away = |to: Members<'_>| Some(point_closest(was, &b.body, to).ok()??.distance);
                 let all: Vec<usize> = (0..faces.faces.len()).collect();
                 let (Some(own), Some(least)) = (away(Members::Faces(&[round as usize])), away(Members::Faces(&all))) else { continue };
