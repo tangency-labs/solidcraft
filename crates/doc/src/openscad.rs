@@ -1168,6 +1168,9 @@ impl Writer<'_> {
         // through all is past them already.
         let cuts = extrude_cuts(f);
         let mut spans: Vec<(Scad, Scad, [bool; 2])> = Vec::new();
+        // Whether it leaves the sketch both ways, now or once a variable that is nought changes.
+        let goes = |distance: &Scad| distance.follows() || distance.value() != 0.0;
+        let both_ways;
         if let Some(reach) = reach {
             // The sketch may move away from the model, which stays: each way reaches at least as far
             // as it does from where the sketch is now.
@@ -1193,6 +1196,7 @@ impl Writer<'_> {
                 }
                 _ => None,
             };
+            both_ways = own.as_ref().map_or(extent.through_all2 || extent.direction == Direction::Symmetric, |(far, _)| goes(far));
             match own {
                 Some((far, true)) => spans.push((start.less(far.clone()), above.plus(far), [cuts, false])),
                 Some((far, false)) => spans.push((start.less(below.clone()), below.plus(far), [false, cuts])),
@@ -1213,11 +1217,13 @@ impl Writer<'_> {
         } else {
             let d = self.length(vals, &extent.distance)?;
             if extent.direction == Direction::Symmetric {
+                both_ways = true;
                 let half = if extent.convention.symmetric_half_distance(1.0) == 1.0 { d } else { d.over(2.0) };
                 spans.push((start.less(half.clone()), Scad::from(2.0).times(half), [cuts; 2]));
             } else {
                 let second = extent.distance2.as_ref().map(|e| self.length(vals, e)).transpose()?;
                 let (mut up, mut down) = (d, second.unwrap_or(Scad::Number(0.0)));
+                both_ways = goes(&up) && goes(&down);
                 if extent.direction == Direction::Negative {
                     std::mem::swap(&mut up, &mut down);
                 }
@@ -1225,10 +1231,14 @@ impl Writer<'_> {
                 if down.value() == 0.0 && up.value() < 0.0 || up.value() == 0.0 && down.value() < 0.0 {
                     (up, down) = (down.negated(), up.negated());
                 }
-                spans.push((start.less(down.clone()), if up.value() == 0.0 { down } else { up.plus(down) }, [cuts; 2]));
+                spans.push((start.less(down.clone()), up.plus(down), [cuts; 2]));
             }
         }
         let taper = extent.taper.as_ref().map(|e| self.read(vals, e, Kind::Angle)).transpose()?.filter(|t| t.value() != 0.0);
+        // The design drafts each side from the sketch, and a cone has its radius there at one end only.
+        if taper.is_some() && both_ways {
+            return Ok(Vec::new());
+        }
         let mut out = Vec::new();
         for (from, height, ends) in spans {
             out.extend(apart(&regions, |regions| self.prisms(vals, (&ss, &places), regions, (&from, &height, ends), taper.as_ref(), &base)));

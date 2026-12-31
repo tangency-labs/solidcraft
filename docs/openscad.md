@@ -41,6 +41,9 @@ face by a variable of its own, the hole stays on the face, as it does in the des
 slanted to the axes follows all of its place, so its variables have to keep it on the face. One at the
 points of a sketch, or placed off edges of the model, is drilled where it is now.
 
+An extrusion with a taper that goes both ways from its sketch is drawn from facets, also where its
+second side is nought now and set by a parameter: the design tapers each side from the sketch.
+
 Through All goes through the bodies as large as they are now, also when a changed variable moves its
 sketch plane away from them. Where a changed variable makes a body itself longer than that, give the
 cut a distance that follows the variable.

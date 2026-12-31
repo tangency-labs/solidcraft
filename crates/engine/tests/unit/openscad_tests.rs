@@ -1233,6 +1233,31 @@ fn a_cut_through_all_keeps_the_distance_of_its_other_side() {
     assert!(text.contains("polyhedron") && !warnings(&reply).is_empty(), "{reply}\n{text}");
 }
 
+/// A tapered cut is one cone only where its other side stays nought. A second side that is nought now
+/// and set by a parameter is drawn from facets, and said so: a cone from its end would open the hole
+/// wider as that side grows, where the design keeps the sketch's radius at the sketch.
+#[test]
+fn a_tapered_cut_whose_other_side_may_open_is_not_one_cone() {
+    for (side, cone) in [(json!("side"), false), (json!("0 mm"), true)] {
+        let mut s = crate::session();
+        run(&mut s, "parameters.add", json!({"name": "side", "expression": "0 mm"}));
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10}));
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [20, 15], "radius": 6}));
+        let cut = json!({"sketch": "Sketch1", "through_all": true, "distance2": side, "taper": "5 deg", "operation": "cut"});
+        run(&mut s, "solid.extrude", cut);
+        let (text, reply) = written(&mut s, "other side of nought");
+        assert_eq!((!text.contains("polyhedron"), warnings(&reply).is_empty()), (cone, cone), "{reply}\n{text}");
+        // 2 mm above the sketch the radius is 6 + 2 * tan 5° = 6.17 mm, also with 4 mm on the other
+        // side; a cone from the end of that side has 6.52 mm there.
+        let changed = text.replace("\nside = 0;", "\nside = 4;");
+        assert_ne!(changed, text, "{text}");
+        let sides = [6.0, 6.35].map(|r| Reader::read(&changed).0[0]([20.0 + r, 15.0, 2.0]));
+        assert_eq!(sides, [false, true], "{changed}");
+        follows(&mut s, &text, &[("side", "0", "4")]);
+    }
+}
+
 /// Holes placed by expressions, and the grid of their copies, go with the plate's thickness and with
 /// their distance from its edges.
 #[test]
