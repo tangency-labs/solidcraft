@@ -448,6 +448,28 @@ fn the_reader_option_chooses_the_step_route_or_the_records() {
     }
 }
 
+/// A FreeCAD box and two links to it are placed under the names FreeCAD shows for them, whichever
+/// reader brings them in, and a STEP file written from the design has those names too (#45433).
+#[test]
+fn a_freecad_files_linked_copies_keep_their_names() {
+    const PAINTED_BOX_FCSTD: &[u8] = include_bytes!("../../../io/src/native_cad/fixtures/painted_box.FCStd");
+    let (dir, path) = file("copy-names", "painted_box.FCStd", PAINTED_BOX_FCSTD);
+    for reader in ["solidcraft", "cadmpeg"] {
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": path, "history": "solids", "reader": reader}));
+        let names: Vec<String> = s.doc.occurrences.iter().map(|o| o.name.clone()).filter(|n| n != "painted_box:1").collect();
+        assert_eq!(names, ["Moved", "Turned", "PaintedBox"], "{reader}");
+        let out = dir.join(format!("{reader}.step")).to_string_lossy().to_string();
+        run(&mut s, "file.export", json!({"path": out}));
+        let text = std::fs::read_to_string(&out).unwrap();
+        for name in names {
+            assert!(text.contains(&format!("NEXT_ASSEMBLY_USAGE_OCCURRENCE('{name}','{name}',")), "{reader}: {name}");
+        }
+        assert!(!text.contains("fcstd:"), "{reader}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Two separate 10 × 20 × 30 mm boxes, the second 100 mm along x, as manifold solid B-reps
 /// (186) in an IGES file, as SolidCraft's IGES export writes them: two solids, 12000 mm³
 /// together, spanning 0..110 × 0..20 × 0..30.
