@@ -7530,6 +7530,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         network_face_history,
         geometry_face_names,
         sheet_walls,
+        transfer_appearance,
         closed_surface_models,
         complex_unit_factors,
         copy_places,
@@ -7586,6 +7587,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *network_face_history == b.network_face_history
         && *geometry_face_names == b.geometry_face_names
         && *sheet_walls == b.sheet_walls
+        && *transfer_appearance == b.transfer_appearance
         && *closed_surface_models == b.closed_surface_models
         && *complex_unit_factors == b.complex_unit_factors
         && *copy_places == b.copy_places

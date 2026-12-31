@@ -3,6 +3,8 @@
 //! a component's over the physical material's look; a body with none of these keeps the colour
 //! it was imported with.
 
+mod transfer;
+
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -128,6 +130,10 @@ pub struct FaceLook {
     /// Strict semantic assignments never transfer to a nearby replacement face.
     #[serde(default, skip_serializing_if = "is_false")]
     pub strict_name: bool,
+    /// A look a feature carried over from another face stays with the face's name. While no face
+    /// has that name the look waits, and never goes to another face near its point.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub name_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub certificate: Option<crate::config::FaceCertificate>,
 }
@@ -724,8 +730,9 @@ impl Document {
                 }
                 // The feature that made the face is deleted, suppressed or rolled back: the face is
                 // gone, so the look waits unattached instead of moving to whatever face is near its
-                // point (#23861).
-                if self.face_maker_out_of_effect(n) {
+                // point (#23861). A carried look waits whenever its face is gone, such as the floor
+                // of a pocket above a part that has become too low for it.
+                if f.name_only || self.face_maker_out_of_effect(n) {
                     continue;
                 }
             }
@@ -1174,6 +1181,7 @@ mod tests {
             look: face_look.clone(),
             name: Some(name),
             strict_name: false,
+            name_only: false,
             certificate: None,
         });
         assert_eq!(doc.face_colors(body), vec![(0, face_look.clone())]);
@@ -1196,6 +1204,7 @@ mod tests {
             look: Look::custom([0, 255, 0], 1.0),
             name: Some(crate::naming::face_names(body)[0].clone()),
             strict_name: false,
+            name_only: false,
             certificate: None,
         });
         let exported = doc.painted(&state);
@@ -1305,6 +1314,7 @@ mod tests {
             look: face_look.clone(),
             name: Some(face_name),
             strict_name: false,
+            name_only: false,
             certificate: None,
         });
         let chain = doc.appearance_chain(&state, AppearanceTarget::Face { body: "B", face: 0 }).unwrap();
@@ -1586,7 +1596,7 @@ mod tests {
                     }
                     continue;
                 }
-                if doc.face_maker_out_of_effect(n) {
+                if f.name_only || doc.face_maker_out_of_effect(n) {
                     continue;
                 }
             }
@@ -1704,6 +1714,7 @@ mod tests {
             look: Look::custom(rgb, 1.0),
             name: name.map(str::to_string),
             strict_name: false,
+            name_only: false,
             certificate: None,
         };
 
@@ -1764,6 +1775,7 @@ mod tests {
                 look: Look::custom([1, 2, 3], 1.0),
                 name: Some("F1:side:exact".into()),
                 strict_name: false,
+                name_only: false,
                 certificate: None,
             },
         ];
@@ -1850,6 +1862,7 @@ mod tests {
                 look: Look::custom([(k % 251) as u8, ((k * 3) % 251) as u8, ((k * 7) % 251) as u8], 1.0),
                 name: Some(name),
                 strict_name: false,
+                name_only: false,
                 certificate: None,
             });
         }
@@ -1978,6 +1991,7 @@ mod tests {
             look: stripe_look.clone(),
             name: Some(stripe_faces[0].1.clone()),
             strict_name: false,
+            name_only: false,
             certificate: None,
         });
         let single_colors = doc.face_colors(body);
@@ -1999,6 +2013,7 @@ mod tests {
                     look: stripe_look.clone(),
                     name: Some(stripe_faces[0].1.clone()),
                     strict_name: false,
+                    name_only: false,
                     certificate: None,
                 },
                 FaceLook {
@@ -2007,6 +2022,7 @@ mod tests {
                     look: black_look.clone(),
                     name: Some(stripe_faces[1].1.clone()),
                     strict_name: false,
+                    name_only: false,
                     certificate: None,
                 },
             ];
@@ -2025,6 +2041,7 @@ mod tests {
             look: stripe_look.clone(),
             name: Some(stripe_faces[1].1.clone()),
             strict_name: false,
+            name_only: false,
             certificate: None,
         });
         let colors = doc.face_colors(body);
@@ -2044,6 +2061,7 @@ mod tests {
                 look: stripe_look.clone(),
                 name: Some(former),
                 strict_name: false,
+                name_only: false,
                 certificate: None,
             });
         }
@@ -2078,6 +2096,7 @@ mod tests {
                 look: stripe_look.clone(),
                 name: Some("F2:side:c1#2".into()),
                 strict_name: false,
+                name_only: false,
                 certificate: None,
             },
             FaceLook {
@@ -2086,6 +2105,7 @@ mod tests {
                 look: stripe_look.clone(),
                 name: Some("F2:side:c1#3".into()),
                 strict_name: false,
+                name_only: false,
                 certificate: None,
             },
         ];
@@ -2103,6 +2123,7 @@ mod tests {
             look: black_look.clone(),
             name: Some("F2:side:c1#1".into()),
             strict_name: false,
+            name_only: false,
             certificate: None,
         });
         let after_black = numbered_doc.face_colors(&numbered_body);
@@ -2121,6 +2142,7 @@ mod tests {
             look: stripe_look.clone(),
             name: Some("F2:side:c1".into()),
             strict_name: false,
+            name_only: false,
             certificate: None,
         }];
         let whole_colors = whole_doc.face_colors(&numbered_body);
@@ -2137,6 +2159,7 @@ mod tests {
                 look: black_look.clone(),
                 name: Some("F2:side:c1".into()),
                 strict_name: false,
+                name_only: false,
                 certificate: None,
             },
             FaceLook {
@@ -2145,6 +2168,7 @@ mod tests {
                 look: stripe_look.clone(),
                 name: Some(stripe_faces[0].1.clone()),
                 strict_name: false,
+                name_only: false,
                 certificate: None,
             },
         ];

@@ -1624,6 +1624,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         network_face_history,
         geometry_face_names,
         sheet_walls,
+        transfer_appearance,
         closed_surface_models,
         complex_unit_factors,
         pattern_names_in_order,
@@ -1677,6 +1678,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *network_face_history == b.network_face_history
         && *geometry_face_names == b.geometry_face_names
         && *sheet_walls == b.sheet_walls
+        && *transfer_appearance == b.transfer_appearance
         && *closed_surface_models == b.closed_surface_models
         && *complex_unit_factors == b.complex_unit_factors
         && *pattern_names_in_order == b.pattern_names_in_order
