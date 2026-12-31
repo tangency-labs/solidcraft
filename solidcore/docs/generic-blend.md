@@ -806,14 +806,18 @@ enough passes the far end W of F's foot on S, and its rail ends on H's foot, so 
 the End. F and H are one smooth surface along their seam. The rib runs on F from the tangent end
 (§3.1) to the point where the round cuts the seam's line run on past W, and on H from there to
 the rail's end; the cap is one face on each, split along that line. The point is in closed form: the
-round of a straight edge between two planes is a cylinder, which a line meets in a quadratic. Which
+round of a straight edge between two planes is a cylinder, which a line meets in a quadratic. A
+chamfer there is the plane through its two contacts and ends in the same way: like a round it takes
+material off up to the part's surface, F and H alike (a slanted face's edges chamfered where they
+run into a slope whose own edges are rounded). Which
 End it is is read before the trace: W lies on the strip of S the round takes off, by more than the
 corner's tolerance (`fillet_corner/topology/nx1_end/run_on.rs`). At a cusp the Roll-over's second pass
 then runs on along both ribs. Not built: a round of a curved edge or on curved faces, a varying
 radius, a curved seam, and an End whose other rail passes an edge of its own face before it reaches
 the end face. Tests: `solidcore-ops/tests/blend.rs`
 `a_slot_rim_round_ends_on_the_upright_s_round_and_then_on_the_wall` and
-`a_foot_round_follows_a_slot_rim_round_that_ends_on_the_wall`.
+`a_foot_round_follows_a_slot_rim_round_that_ends_on_the_wall`, and `blend_chamfer_corner.rs`
+`chamfers_of_a_slanted_end_take_the_corner_a_rounded_slope_left`.
 
 **An End at the sharp closing corner of a wall.** The trace runs on past both ends of its edge. Along
 the rim of one wall that closes on itself in a sharp corner it runs round again, so the round and
