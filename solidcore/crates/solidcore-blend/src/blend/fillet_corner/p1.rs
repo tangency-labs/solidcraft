@@ -2295,7 +2295,17 @@ impl FilletCorner {
         // (not upstream: first the rib's pieces past the end face's corner, whose ends are both
         // placed: a piece that fails fails the corner)
         for foot in self.foot_ribs.clone() {
-            calculate(context, self, foot)?;
+            if let Err(cause) = calculate(context, self, foot) {
+                if cause.is_unported_or_cancelled() {
+                    return Err(cause);
+                }
+                return Err(Failure::new(
+                    OP_EDGE_GEOM,
+                    BlendFailure::CornerPatchNotMade(CornerPatchMiss::EdgeGeometryNotCalculated),
+                )
+                .caused_by(cause)
+                .into_error());
+            }
             let ivl = pseudo(context)
                 .brep()
                 .edge(foot)?
@@ -2338,9 +2348,12 @@ impl FilletCorner {
                 // Not upstream: the end ribs of the mitre that ends on its end face are its
                 // construction (each round ends on that face along its rib, from the crease's
                 // end): a rib that fails fails the corner, whatever another corner asked of
-                // the global merge, which would cut the round by the body instead.
+                // the global merge, which would cut the round by the body instead. So does an
+                // edge of a cap that stops at the end face's corner: without it the rib's piece
+                // past the corner would be left on its own in the round's boundary.
                 if !global_merge(context)
                     || self.end_face_mitre.is_some()
+                    || !self.foot_ribs.is_empty()
                     || pseudo(context).fillet_edge(curr_edge)?.edge_type
                         != FilletEdgeType::FilletXSideFace
                 {
@@ -2560,6 +2573,12 @@ impl FilletCorner {
                 .ok_or_else(|| no_fillet_geom(OP_DEGENERACY, fil_eu, SM_ERR_NULL_POINTER))?;
             let solver_id = pseudo.geom(fg)?.solver.ok_or_else(null)?;
             let fil_solver = solver(solver_id)?;
+            // Not upstream (#16948): a round that rides an edge up to the vertex has its position
+            // on both sides from its corner (`make_degenerate_corner_topology`): its rail's face
+            // is the one beyond the edge, whose parameters are neither side's
+            if crate::blend::ride_to_point::fades_out_at(fil_solver, corner_vertex) {
+                continue;
+            }
             let rail_index = fil_solver.find_index_of_rail_on_face(target, Some(face))?;
             let fil_edge = match fil_solver.edgeuse(0)? {
                 Some(eu) => eu1::edge(target, eu)?,
@@ -3207,6 +3226,15 @@ impl FilletCorner {
             }
             let c = curve_of(e)?;
             let ivl = c.natural_interval();
+            // a seam that meets the cap at an edge's end splits it between two edges (below): its
+            // drop there can round to inside the edge and cut a piece of no length off it
+            let ends = [
+                c.evaluate_point(env.k, ivl.min())?,
+                c.evaluate_point(env.k, ivl.max())?,
+            ];
+            if ends.iter().any(|p| p.distance(cap.seam_point) <= tol) {
+                continue;
+            }
             let d = c.drop_point(
                 env.k,
                 &ivl,
@@ -3225,8 +3253,9 @@ impl FilletCorner {
                 break;
             }
         }
-        // Not upstream (#34108): W is the corner's vertex, where a side edge ends (a notch
-        // between two end faces): the cap is split there, the side edge whole on W's one side
+        // Not upstream (#34108): W is where a side edge ends, the corner's vertex (a notch
+        // between two end faces) or the end of the first of two side edges (an end face that runs
+        // on into the next, `nx1_end::run_on`): the cap is split there, that edge whole on one side
         if cut.is_none() {
             for (i, &e) in loop_edges.iter().enumerate() {
                 if env.pseudo.fillet_edge(e)?.edge_type == FilletEdgeType::FilletXSideFace {
@@ -4592,6 +4621,104 @@ mod tests {
                 CornerPatchMiss::EdgeGeometryNotCalculated,
                 &cause,
             );
+        }
+    }
+
+    /// A cap that stops at the end face's corner: whichever fails, the rib's piece past the
+    /// corner (calculated first) or an edge of the cap, the corner fails and keeps the
+    /// calculator's error. A global merge drops neither edge: the other would be left alone.
+    #[test]
+    fn a_failed_edge_of_a_short_cap_fails_its_corner_under_a_global_merge() {
+        use crate::blend::fillet_geom::p1::FilletCornerId;
+
+        for cause in calculator_errors() {
+            for foot_fails in [true, false] {
+                let mut pseudo = FilletBrep::new();
+                let mut edges = Vec::new();
+                for x in [0.0, 1.0] {
+                    let (from, to) = (Point3::new(x, 0.0, 0.0), Point3::new(x + 1.0, 0.0, 0.0));
+                    let start = pseudo.brep_mut().add_vertex(from).unwrap();
+                    let end = pseudo.brep_mut().add_vertex(to).unwrap();
+                    let edge = pseudo
+                        .new_fillet_edge(start, end, Some(FilletCornerId(0)))
+                        .unwrap();
+                    pseudo
+                        .fillet_edge_mut(edge)
+                        .unwrap()
+                        .set_fillet_edge_type(FilletEdgeType::FilletXSideFace);
+                    let line = BSplineCurve::create_line_segment(3, from, to).unwrap();
+                    pseudo.brep_mut().edge_mut(edge).unwrap().curve = Some(Curve::from(line));
+                    edges.push(edge);
+                }
+                let (rib, foot) = (edges[0], edges[1]);
+                let failing = if foot_fails { foot } else { rib };
+                let mut corner =
+                    FilletCorner::new(FilletCornerKind::NByOne, None, None, None, 1e-3, 0.1);
+                corner.edges = vec![rib];
+                corner.foot_ribs = vec![foot];
+                let e = corner
+                    .calc_corner_edge_geom_with(
+                        &mut pseudo,
+                        |_, _, edge| {
+                            if edge == failing {
+                                return Err(cause.clone());
+                            }
+                            Ok(())
+                        },
+                        |_| true,
+                        |pseudo| pseudo,
+                        |_, _| panic!("no edge of the cap may be deleted"),
+                    )
+                    .unwrap_err();
+                assert_corner_failure_keeps(
+                    &e,
+                    OP_EDGE_GEOM,
+                    CornerPatchMiss::EdgeGeometryNotCalculated,
+                    &cause,
+                );
+                assert_eq!((corner.edges, corner.foot_ribs), (vec![rib], vec![foot]));
+            }
+        }
+    }
+
+    /// Work that was stopped at the rib's piece past the corner passes on as it is: it says
+    /// nothing about the corner, so no fallback may read it as a corner that can't be made.
+    #[test]
+    fn stopped_work_at_a_short_cap_passes_on_unchanged() {
+        for stopped in [
+            SolidError::Cancelled {
+                operation: "calculator",
+            },
+            SolidError::FaceTrimsUnavailable {
+                operation: "calculator",
+                entity: EntityRef::Face(FaceId::from_index(0)),
+            },
+        ] {
+            let mut pseudo = FilletBrep::new();
+            let start = pseudo
+                .brep_mut()
+                .add_vertex(Point3::new(0.0, 0.0, 0.0))
+                .unwrap();
+            let end = pseudo
+                .brep_mut()
+                .add_vertex(Point3::new(1.0, 0.0, 0.0))
+                .unwrap();
+            let foot = pseudo.new_fillet_edge(start, end, None).unwrap();
+            let mut corner =
+                FilletCorner::new(FilletCornerKind::NByOne, None, None, None, 1e-3, 0.1);
+            corner.foot_ribs = vec![foot];
+            let e = corner
+                .calc_corner_edge_geom_with(
+                    &mut pseudo,
+                    |_, _, _| Err(stopped.clone()),
+                    |_| true,
+                    |pseudo| pseudo,
+                    |_, _| panic!("no edge of the cap may be deleted"),
+                )
+                .unwrap_err();
+            assert_eq!(e.operation(), "calculator", "{e:?}");
+            assert!(e.is_unported_or_cancelled(), "{e:?}");
+            assert_eq!(e.blend_failure(), None, "{e:?}");
         }
     }
 

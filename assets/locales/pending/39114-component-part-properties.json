@@ -1,0 +1,50 @@
+{
+  "en": {
+    "ui.design_properties.active_component": "The active component, {name}, has its own part properties: right-click its row in the Browser and choose Part Properties.",
+    "ui.design_properties.whole_design": "These properties belong to the whole design.",
+    "ui.part_properties": "Part Properties",
+    "ui.part_properties.title": "Part Properties: {name}"
+  },
+  "ar": {
+    "ui.design_properties.active_component": "للمكوّن النشط، {name}، خصائص قطعة خاصة به: انقر بزر الماوس الأيمن على صفه في المستعرض واختر خصائص القطعة.",
+    "ui.design_properties.whole_design": "هذه الخصائص تخص التصميم بأكمله.",
+    "ui.part_properties": "خصائص القطعة",
+    "ui.part_properties.title": "خصائص القطعة: {name}"
+  },
+  "de": {
+    "ui.design_properties.active_component": "Die aktive Komponente {name} hat eigene Teileeigenschaften: Rechtsklick auf ihre Zeile im Browser und Teileeigenschaften wählen.",
+    "ui.design_properties.whole_design": "Diese Eigenschaften gehören zum gesamten Design.",
+    "ui.part_properties": "Teileeigenschaften",
+    "ui.part_properties.title": "Teileeigenschaften: {name}"
+  },
+  "he": {
+    "ui.design_properties.active_component": "לרכיב הפעיל, {name}, יש מאפייני חלק משלו: לחצו לחיצה ימנית על השורה שלו בעץ התכן ובחרו מאפייני חלק.",
+    "ui.design_properties.whole_design": "מאפיינים אלה שייכים לתכן כולו.",
+    "ui.part_properties": "מאפייני חלק",
+    "ui.part_properties.title": "מאפייני חלק: {name}"
+  },
+  "ja": {
+    "ui.design_properties.active_component": "アクティブなコンポーネント「{name}」には独自の部品プロパティがあります: ブラウザーでその行を右クリックし、「部品プロパティ」を選びます。",
+    "ui.design_properties.whole_design": "これらのプロパティはデザイン全体のものです。",
+    "ui.part_properties": "部品プロパティ",
+    "ui.part_properties.title": "部品プロパティ: {name}"
+  },
+  "ko": {
+    "ui.design_properties.active_component": "활성 구성 요소 '{name}'에는 자체 부품 속성이 있습니다: 브라우저에서 해당 행을 마우스 오른쪽 버튼으로 클릭하고 부품 속성을 선택합니다.",
+    "ui.design_properties.whole_design": "이 속성은 전체 설계에 속합니다.",
+    "ui.part_properties": "부품 속성",
+    "ui.part_properties.title": "부품 속성: {name}"
+  },
+  "vi": {
+    "ui.design_properties.active_component": "Cụm chi tiết đang hoạt động, {name}, có thuộc tính chi tiết riêng: nhấp chuột phải vào hàng của nó trong cây đối tượng và chọn Thuộc tính chi tiết.",
+    "ui.design_properties.whole_design": "Các thuộc tính này thuộc về toàn bộ thiết kế.",
+    "ui.part_properties": "Thuộc tính chi tiết",
+    "ui.part_properties.title": "Thuộc tính chi tiết: {name}"
+  },
+  "zh": {
+    "ui.design_properties.active_component": "活动组件 {name} 有自己的零件属性：在浏览器中右键单击其行，然后选择“零件属性”。",
+    "ui.design_properties.whole_design": "这些属性属于整个设计。",
+    "ui.part_properties": "零件属性",
+    "ui.part_properties.title": "零件属性：{name}"
+  }
+}

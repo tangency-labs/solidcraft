@@ -158,6 +158,7 @@ const ANSWERED_ON_A_COPY: &[&str] = &[
     "file.export_3mf",
     "file.export_mjcf",
     "file.export_obj",
+    "file.export_parts",
     "file.export_sdf",
     "file.export_step",
     "file.export_stl",
@@ -167,6 +168,25 @@ const ANSWERED_ON_A_COPY: &[&str] = &[
     "frame.export_cope_dxf",
 ];
 
+/// Whether `id` is an export to a file its caller's folders (`scope`) don't let it write: it is
+/// refused, so it lands no part drag's release ([`crate::joint_drag::land`]).
+pub(crate) fn refused_export(id: &str, params: &Value, scope: Option<&solidcraft_engine::io::vfs::PathScope>) -> bool {
+    spec_id(id).is_some_and(|id| ANSWERED_ON_A_COPY.contains(&id))
+        && scope.zip(params.get("path").and_then(Value::as_str)).is_some_and(|(scope, path)| scope.check_new(path).is_err())
+}
+
+/// Whether `id`, answered on a copy, takes the design with the part where a release still computing
+/// puts it: an export that is not refused. `assembly.propagate` reads the designs on disk.
+fn takes_release(id: &str, params: &Value, scope: Option<&solidcraft_engine::io::vfs::PathScope>) -> bool {
+    ANSWERED_ON_A_COPY.contains(&id) && id != "assembly.propagate" && !refused_export(id, params, scope)
+}
+
+/// Whether `req` runs [`refused_export`].
+pub(crate) fn is_refused_export(req: &ControlRequest, scope: Option<&solidcraft_engine::io::vfs::PathScope>) -> bool {
+    matches!(req.method.as_str(), "engine.execute" | "command")
+        && executed(&req.params).is_some_and(|(id, params)| refused_export(id, &params, scope))
+}
+
 /// Commands that only read the design, which can take long on a large one (a measure of every
 /// body, an inspection that measures them, #4604; a clearance or interference check of every pair
 /// of bodies, minutes on an assembly of 150; exact hidden-line drawing views of a thousand-body
@@ -175,6 +195,7 @@ const ANSWERED_ON_A_COPY: &[&str] = &[
 /// ([`solidcraft_engine::control_pending::command_reads_only`]) left on the window thread is
 /// listed with why in `copy_read_audit_tests`: a new one is classed there or here.
 const READ_ON_A_COPY: &[&str] = &[
+    "annotation.graphics.read",
     "drawing.scene",
     "drawing.view.snapshot",
     "model.mesh",
@@ -187,6 +208,7 @@ const READ_ON_A_COPY: &[&str] = &[
     // Compiles the package's component to check it: tens of seconds for a large importer.
     "plugin.check",
     "inspect.measure",
+    "tolerance.study.simulate",
     "document.inspect",
     // The kernel's check of every body, then every edge against the faces it lies near.
     "inspect.check_body",
@@ -202,6 +224,7 @@ const READ_ON_A_COPY: &[&str] = &[
     "inspect.sweep_clearance",
     // Every face against every other, on each body.
     "inspect.machinability",
+    "inspect.undercuts",
     // The collisions of a motion study: the study plays on a copy, and the check of a slow pair
     // took the window thread minutes, so the window stopped answering and the app was closed
     // as not responding (#15333).
@@ -220,6 +243,8 @@ const READ_ON_A_COPY: &[&str] = &[
     // Physical properties of a component or placement: every body of every placement (#8706).
     "component.properties",
     "occurrence.properties",
+    // Reads the design's parameters; a study may hold 64 measures over 256 variables.
+    "tolerance.study.evaluate",
     // The mass, centre and inertia of every placement, and the centre of mass of every body:
     // up to a minute on an assembly of about a thousand bodies.
     "assembly.mass_properties",
@@ -227,6 +252,9 @@ const READ_ON_A_COPY: &[&str] = &[
     // Reads the links of every design under a folder, never the design open here: 14 to 21 s
     // on a large folder.
     "inspect.where_used",
+    // The closest point on the body's exact faces, then the class, of each scanned point: up to
+    // two million.
+    "pointcloud.deviation",
     // Meshes two bodies finely and cuts one from the other for each region that differs. Asked
     // to colour the faces it changes the design, and runs here ([`copy_read_for`]).
     "inspect.compare",
@@ -234,6 +262,8 @@ const READ_ON_A_COPY: &[&str] = &[
     "inspect.classify_points",
     // The same classification, then the closest point on every face, for each point asked.
     "inspect.distance_to_body",
+    // The nearest of every face to a point, then the values there.
+    "inspect.value_at",
     // Every hole of every body, and the screws fitted in them.
     "inspect.hole_stacks",
     "inspect.fastener_rationalize",
@@ -243,7 +273,15 @@ const READ_ON_A_COPY: &[&str] = &[
     "inspect.silhouette",
     // The exact section of every shown body, by default.
     "inspect.section.measure",
+    // Builds the design up to the pick as a checkpoint has it.
+    INSPECT_PICK,
+    // Every kept measurement, 1,000 at most, each a measure of two faces, edges or bodies. The
+    // copy shares what the design measured before.
+    "measurement.list",
 ];
+
+/// Reads a checkpoint, which a copy has only when it is given it ([`copy_session_for_read`]).
+const INSPECT_PICK: &str = "timeline.inspect_pick";
 
 /// Exports and readings computing at once on copies; more wait held until one ends.
 pub(crate) const MAX_ANSWERING: usize = 4;
@@ -383,6 +421,11 @@ pub(crate) fn computes_ahead(command: &str, params: &Value) -> bool {
     if matches!(id, "edit.undo" | "edit.redo") || (id == "edit.restore_checkpoint" && params.get("forget").and_then(Value::as_bool) != Some(true)) {
         return true;
     }
+    // What they measure is kept in a cache the copy shares, so the window's run finds it there.
+    // The rest of the area measures nothing, or answers from the copy ([`READ_ON_A_COPY`]).
+    if matches!(id, "measurement.add" | "measurement.edit") {
+        return true;
+    }
     let area = id.split('.').next().unwrap_or_default();
     AHEAD_AREAS.contains(&area)
         && !["export", "import", "save", "library"].iter().any(|w| id.contains(w))
@@ -465,7 +508,7 @@ fn answered_on_a_copy(session: &solidcraft_engine::Session, req: &ControlRequest
     copy_read_for(session, req).is_some() || (exports && exporting(req).is_some())
 }
 
-fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'static str) -> solidcraft_engine::Session {
+pub(crate) fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'static str, params: &Value) -> solidcraft_engine::Session {
     let mut copy = if id == "drawing.scene" { session.scratch_as_shown() } else { session.scratch() };
     // Where the parts show now: these read the bodies in place.
     if matches!(
@@ -476,22 +519,33 @@ fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'static str)
             | "inspect.measure"
             | "inspect.check_body"
             | "inspect.machinability"
+            | "inspect.undercuts"
             | "inspect.center_of_mass"
             | "assembly.mass_properties"
             | "inspect.compare"
             | "inspect.classify_points"
+            | "inspect.value_at"
             | "inspect.hole_stacks"
             | "inspect.fastener_rationalize"
             | "inspect.minimum_radius"
             | "inspect.silhouette"
             | "inspect.section.measure"
+            | "pointcloud.deviation"
+            | "measurement.list"
     ) {
         copy.pending_poses.clone_from(&session.pending_poses);
         copy.drag_preview.clone_from(&session.drag_preview);
     }
+    // Point measurements default to the active analysis settings, even off the window thread.
+    if id == "inspect.value_at" {
+        copy.analysis = session.analysis;
+    }
     // It measures cut faces of the section on show.
     if id == "inspect.measure" {
         copy.cut_as(session);
+    }
+    if id == INSPECT_PICK {
+        copy.checkpoints_as(session, &[(id.to_owned(), params.clone())]);
     }
     copy
 }
@@ -520,6 +574,10 @@ fn runs_on_a_copy(command: &str, params: &Value) -> bool {
     let Some(id) = spec_id(command) else { return false };
     if id == "component.break_link" {
         return true;
+    }
+    // A dry run's copy has no checkpoints.
+    if id == INSPECT_PICK {
+        return false;
     }
     if names_a_file(params) || matches!(id, "component.update_links" | "component.relink" | "component.insert_design") {
         return false;
@@ -585,6 +643,7 @@ const READ_ONLY_COMMANDS: &[&str] = &[
     "doc.info",
     "engine.commands",
     "engine.describe",
+    "annotation.graphics.read",
     "body.list",
     "body.topology",
     "browser.find",
@@ -1064,6 +1123,8 @@ fn evaluate_ahead_for(
     let reading = answers.clone().map(|answers| {
         let mut copy = session.scratch();
         copy.cut_as(session);
+        copy.analysis = session.analysis;
+        copy.checkpoints_as(session, &reads);
         if let Ok(Some(level)) = crate::control::request_param_check(method, request) {
             copy.param_check = level;
         }
@@ -1577,6 +1638,7 @@ fn answered_ahead(id: &str, params: &Value) -> bool {
                 | "model.faces"
                 | "model.select"
                 | "inspect.machinability"
+                | "inspect.undercuts"
         )
 }
 
@@ -2195,10 +2257,10 @@ impl SolveApp {
         let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else { return Some(req) };
         let writes_file = ANSWERED_ON_A_COPY.contains(&id);
         // A file has the part where a release still computing puts it.
-        if writes_file {
+        if takes_release(id, &params, scope.as_ref()) {
             crate::joint_drag::land(self);
         }
-        let mut copy = copy_session_for_read(&self.session, id);
+        let mut copy = copy_session_for_read(&self.session, id, &params);
         if let Some(level) = level {
             copy.param_check = level;
         }
@@ -2260,22 +2322,12 @@ impl SolveApp {
         let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else { return Some(req) };
         let mut copy = self.session.scratch();
         copy.cut_as(&self.session);
+        copy.analysis = self.session.analysis;
         if let Some(level) = level {
             copy.param_check = level;
         }
         let first = q.commands.first().and_then(crate::control::batch_step_command).unwrap_or("engine.batch").to_string();
-        let rx = spawn(scope, progress_of(&req.ticket), move || {
-            let mut result =
-                crate::control::batch_on(&mut copy, &q, None, |session, id, params| session.execute(id, &params).map_err(|e| e.to_string()));
-            if let Some(o) = result.as_object_mut() {
-                o.insert("discarded".into(), json!(true));
-            }
-            let mut reply = json!({"ok": true, "result": result});
-            if let Some(level) = level {
-                reply["param_check"] = json!(level.name());
-            }
-            Some(reply)
-        });
+        let rx = spawn(scope, progress_of(&req.ticket), move || Some(discarded_batch_reply(&mut copy, &q, level)));
         let Some(rx) = rx else { return Some(req) };
         let job = ControlJob {
             label: label(self, &first),
@@ -3100,7 +3152,10 @@ impl SolveApp {
                     check_idle_release |= answer_cancelled_fronts(&mut slot.jobs.chat_jobs.held);
                     if apply_off_thread.is_some()
                         && slot.jobs.chat_jobs.answering.len() >= MAX_ANSWERING
-                        && slot.jobs.chat_jobs.held.front().is_some_and(|r| answered_on_a_copy(&slot.session, r, bg.preferences.agent_off_thread))
+                        && slot.jobs.chat_jobs.held.front().is_some_and(|r| {
+                            answered_on_a_copy(&slot.session, r, bg.preferences.agent_off_thread)
+                                || background_discarded_batch(&slot.session, r).is_some()
+                        })
                     {
                         break;
                     }
@@ -3434,10 +3489,12 @@ fn answer_on_a_copy_for(
     let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else { return Some(req) };
     let writes_file = ANSWERED_ON_A_COPY.contains(&id);
     // A file has the part where a release still computing puts it.
-    if writes_file && let Err(e) = crate::joint_drag::land_behind(slot) {
+    if takes_release(id, &params, scope.as_ref())
+        && let Err(e) = crate::joint_drag::land_behind(slot)
+    {
         log::warn!("a dragged part went back: {e}");
     }
-    let mut copy = copy_session_for_read(&slot.session, id);
+    let mut copy = copy_session_for_read(&slot.session, id, &params);
     if let Some(level) = level {
         copy.param_check = level;
     }
@@ -3484,6 +3541,96 @@ fn answer_on_a_copy_for(
         }
     }
     None
+}
+
+/// Whether a step of a batch needs its design's tab active: a background tab refuses the batch.
+fn names_a_window_command(steps: &[Value]) -> bool {
+    steps.iter().any(|step| {
+        crate::control::batch_step_command(step)
+            .is_none_or(|command| crate::control::background_only_refusal(spec_id(command).unwrap_or(command)).is_some())
+    })
+}
+
+/// A dry run's batch (`discard: true`) eligible to run whole on a copy for a background tab.
+fn background_discarded_batch(session: &solidcraft_engine::Session, req: &ControlRequest) -> Option<crate::control_params::Batch> {
+    discarded_batch(session, req).filter(|q| !names_a_window_command(&q.commands))
+}
+
+/// A copy of a background tab's `session` with the preferences a command there is given: the tab's
+/// own are those of its last command, not the ones changed since.
+fn background_copy(session: &solidcraft_engine::Session, prefs: &crate::prefs::Prefs) -> solidcraft_engine::Session {
+    let mut copy = session.scratch();
+    copy.cut_as(session);
+    copy.set_validation(prefs.validation);
+    crate::print_face_ui::sync(&mut copy, prefs);
+    crate::dialogs_library::sync(&mut copy, prefs);
+    crate::library_picks::sync(&mut copy, prefs);
+    copy
+}
+
+/// Run a dry run's batch ([`discarded_batch`]) sent to a background tab whole on a copy of its
+/// session, off the window thread, as `answer_batch_on_a_copy_into` does for the active design.
+fn answer_batch_on_a_copy_for(
+    slot: &mut crate::documents::DocSlot,
+    bg: &mut crate::control::BackgroundContext<'_>,
+    req: ControlRequest,
+    q: crate::control_params::Batch,
+    apply_off_thread: Option<std::time::Duration>,
+    #[cfg(test)] apply_gate: &Option<Arc<std::sync::Mutex<Receiver<()>>>>,
+) -> Option<ControlRequest> {
+    let Ok(scope) = crate::control::request_scope_for_control(&slot.session, &req) else { return Some(req) };
+    let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else { return Some(req) };
+    let mut copy = background_copy(&slot.session, bg.preferences);
+    crate::library_places::give(&mut copy, bg.library_places);
+    if let Some(level) = level {
+        copy.param_check = level;
+    }
+    let first = q.commands.first().and_then(crate::control::batch_step_command).unwrap_or("engine.batch").to_string();
+    #[cfg(test)]
+    let gate = apply_gate.clone();
+    let Some(done) = spawn(scope, progress_of(&req.ticket), move || {
+        #[cfg(test)]
+        if let Some(gate) = gate {
+            let _ = gate.lock().ok()?.recv();
+        }
+        Some(discarded_batch_reply(&mut copy, &q, level))
+    }) else {
+        return Some(req);
+    };
+    let job = ControlJob {
+        label: label_for(&bg.preferences.language, &first),
+        req,
+        work: Work::Answer { inspection: None, writes_file: false },
+        done,
+        started: crate::now_ms(),
+        steps: None,
+    };
+    match within_wait_duration(apply_off_thread, &job.done) {
+        Some(reply) => answered_on(&mut slot.session, bg.inspection_versions, bg.preferences, job, reply),
+        None => {
+            job.req.ticket.computing(false);
+            slot.jobs.chat_jobs.answering.push(job);
+        }
+    }
+    None
+}
+
+/// The reply to a dry run's batch `q` run on `copy`: `discarded` tells the client that the design
+/// was never changed, so there is nothing to restore.
+fn discarded_batch_reply(
+    copy: &mut solidcraft_engine::Session,
+    q: &crate::control_params::Batch,
+    level: Option<solidcraft_engine::schema::ParamCheck>,
+) -> Value {
+    let mut result = crate::control::batch_on(copy, q, None, |session, id, params| session.execute(id, &params).map_err(|e| e.to_string()));
+    if let Some(o) = result.as_object_mut() {
+        o.insert("discarded".into(), json!(true));
+    }
+    let mut reply = json!({"ok": true, "result": result});
+    if let Some(level) = level {
+        reply["param_check"] = json!(level.name());
+    }
+    reply
 }
 
 /// Draw `render` on a worker, in the request's folders, stopping once `ticket` is cancelled: the
@@ -3657,6 +3804,22 @@ fn offload_background_chat_control(
                 req,
                 id,
                 params,
+                apply_off_thread,
+                #[cfg(test)]
+                apply_gate,
+            );
+        }
+        requeue_held(&mut slot.jobs.chat_jobs.held, req);
+        return None;
+    }
+    // A dry run's batch: whole on a copy, answered from there, as on the active design.
+    if let Some(q) = background_discarded_batch(&slot.session, &req) {
+        if slot.jobs.chat_jobs.answering.len() < MAX_ANSWERING {
+            return answer_batch_on_a_copy_for(
+                slot,
+                bg,
+                req,
+                q,
                 apply_off_thread,
                 #[cfg(test)]
                 apply_gate,
@@ -3898,6 +4061,25 @@ fn finish_background_break_link_job(
 mod tests {
     use super::*;
 
+    /// A background tab's dry run follows the preferences changed since the tab's last command.
+    #[test]
+    fn a_background_copy_takes_the_preferences_of_now() {
+        use solidcraft_engine::kernel::Validation;
+        let mut session = solidcraft_engine::Session::default();
+        let mut prefs = crate::prefs::Prefs::default();
+        session.set_validation(prefs.validation);
+        crate::print_face_ui::sync(&mut session, &prefs);
+        assert_ne!(prefs.validation, Validation::Off);
+        prefs.validation = Validation::Off;
+        prefs.keep_print_faces = !prefs.keep_print_faces;
+        prefs.appearance_library = "looks.json".into();
+        let copy = super::background_copy(&session, &prefs);
+        assert_eq!(copy.validation(), Validation::Off);
+        assert_eq!(copy.keep_print_faces, prefs.keep_print_faces);
+        assert_eq!(copy.appearance_library.as_deref(), Some("looks.json"));
+        assert_ne!(session.validation(), Validation::Off, "the tab's own session is not changed");
+    }
+
     /// A computing batch is one row of the operations panel; its tooltip and `next` list the
     /// steps still to come (at most [`MAX_NEXT_SHOWN`]) and move up as the batch advances.
     #[test]
@@ -3959,6 +4141,48 @@ mod tests {
         assert!(next.iter().all(|n| n.as_str().is_some_and(|n| !n.is_empty())), "{next:?}");
     }
 
+    #[test]
+    fn point_reads_keep_the_build_direction_on_a_worker() {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &json!({"length":10,"width":10,"height":2,"body_name":"Plate"})).unwrap();
+        s.execute("inspect.overhang", &json!({"direction":[0,0,-1]})).unwrap();
+        let params = json!({"body":"Plate","at":[5,5,2],"values":["overhang"]});
+        let mut copy = copy_session_for_read(&s, "inspect.value_at", &params);
+        let r = copy.execute("inspect.value_at", &params).unwrap();
+        assert_eq!(r["overhang_deg"], 90.0);
+        assert_eq!(r["on_build_plate"], true);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn point_reads_keep_the_build_direction_in_both_batch_workers() -> Result<(), Box<dyn std::error::Error>> {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.session.execute("solid.box", &json!({"length":10,"width":10,"height":2,"body_name":"Plate"}))?;
+        h.app.session.execute("inspect.overhang", &json!({"direction":[0,0,-1]}))?;
+        h.app.session.settle_feature_checks(true);
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.preferences.agent_off_thread = true;
+        let read = json!({"command":"inspect.value_at","params":{"body":"Plate","at":[5,5,2],"values":["overhang"]}});
+        for discard in [false, true] {
+            let request = json!({"commands":[read],"rollback":true,"discard":discard});
+            let (left, reply) = offload(&mut h, &request);
+            assert!(left.is_none());
+            if discard {
+                assert_eq!(h.app.control_answering.len(), 1);
+                h.app.finish_control_answers_for_test()?;
+            } else {
+                worker_done(&mut h.app);
+                h.app.poll_control_jobs(&h.ctx);
+            }
+            let got = reply.try_recv()?;
+            let point = &got["result"]["results"][0];
+            assert_eq!(point["overhang_deg"], 90.0, "discard {discard}: {got}");
+            assert_eq!(point["on_build_plate"], true, "discard {discard}: {got}");
+        }
+        Ok(())
+    }
+
     /// A part that a drag or a previewed motion shows elsewhere is read there, on a copy too.
     #[test]
     fn a_part_moved_on_screen_only_is_read_where_it_shows() {
@@ -3976,8 +4200,18 @@ mod tests {
         pose[3][0] += 50.0;
         s.drag_preview = Some(solidcraft_engine::DragPreview { design: s.doc.clone(), moves: [(id, pose)].into() });
         assert_ne!(placed(&s), at);
-        for read in ["model.edges", "model.faces", "model.select", "inspect.machinability", "inspect.center_of_mass", "assembly.mass_properties"] {
-            assert_eq!(placed(&copy_session_for_read(&s, read)), placed(&s), "{read}");
+        for read in [
+            "model.edges",
+            "model.faces",
+            "model.select",
+            "inspect.machinability",
+            "inspect.undercuts",
+            "inspect.center_of_mass",
+            "inspect.value_at",
+            "assembly.mass_properties",
+            "measurement.list",
+        ] {
+            assert_eq!(placed(&copy_session_for_read(&s, read, &json!({}))), placed(&s), "{read}");
         }
     }
 
@@ -4080,6 +4314,57 @@ mod tests {
         let mut copied = untimed(&beside);
         copied["result"].as_object_mut().unwrap().remove("discarded");
         assert_eq!(copied, untimed(&window));
+    }
+
+    /// A dry run's batch sent to a design in a background tab is answered from a copy: that design
+    /// is never changed, restored or evaluated again, and the reply is the one of the batch run
+    /// there. One with an undo step runs there.
+    #[test]
+    fn a_dry_run_batch_behind_another_tab_is_answered_on_a_copy() {
+        let plate = json!({"length": 40, "width": 30, "height": 10, "operation": "new_body", "body_name": "Plate"});
+        let cut = json!({"radius": 3, "height": 10, "base": [10, 10, 0], "operation": "cut", "target": "Plate"});
+        // `request` sent to a plate behind another tab: the app, the plate's tab and the reply.
+        let send = |request: Value, beside: bool| {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.apply_off_thread = beside.then_some(std::time::Duration::ZERO);
+            h.app.preferences.agent_off_thread = true;
+            h.app.run("solid.box", plate.clone()).unwrap();
+            let tab = h.app.docs.current_tab();
+            crate::documents::new_tab(&mut h.app);
+            let session = &h.app.docs.slot_for_tab(tab).unwrap().session;
+            let before = (session.doc.clone(), session.revision, session.undo.len(), session.model.recomputed);
+            let (req, reply) = ControlRequest::new("engine.batch", request);
+            h.app.docs.slot_for_tab_mut(tab).unwrap().jobs.chat_jobs.held.push_back(req);
+            h.app.drain_background_chat_jobs(&h.ctx);
+            (h, tab, before, reply)
+        };
+        let steps = |last: Value| json!([{"command": "solid.cylinder", "params": cut}, last]);
+        let measure = json!({"command": "inspect.measure", "params": {"bodies": ["Plate"]}});
+        let missing = json!({"command": "solid.fillet", "params": {"edges": ["no-such-edge"], "radius": 1}});
+        for (last, completed) in [(measure, 2), (missing, 1)] {
+            let commands = steps(last);
+            let (mut h, tab, before, reply) = send(json!({"commands": commands, "rollback": true, "discard": true}), true);
+            let jobs = &mut h.app.docs.slot_for_tab_mut(tab).unwrap().jobs.chat_jobs;
+            assert!(jobs.job.is_none(), "nothing computed ahead for the tab");
+            let job = jobs.answering.last_mut().expect("answered on a copy");
+            let answer = job.done.recv().expect("the copy answers");
+            let (tx, done) = std::sync::mpsc::channel();
+            tx.send(answer).unwrap();
+            job.done = done;
+            h.app.poll_control_jobs(&h.ctx);
+            let mut got = reply.try_recv().expect("answered once the copy is done");
+            assert_eq!(got["result"]["completed"], completed, "{got}");
+            assert_eq!(got["result"].as_object_mut().unwrap().remove("discarded"), Some(json!(true)));
+            let session = &h.app.docs.slot_for_tab(tab).unwrap().session;
+            assert!(Arc::ptr_eq(&before.0, &session.doc), "the tab's design is the one it was");
+            assert_eq!((session.revision, session.undo.len(), session.model.recomputed), (before.1, before.2, before.3), "nothing ran on it");
+            let (_twin, _, _, here) = send(json!({"commands": commands, "rollback": true}), false);
+            assert_eq!(untimed(&got), untimed(&here.try_recv().expect("answered at once")));
+        }
+        let undo = json!({"commands": steps(json!({"command": "edit.undo", "params": {}})), "rollback": true, "discard": true});
+        let (h, tab, ..) = send(undo, true);
+        assert!(h.app.docs.slot_for_tab(tab).unwrap().jobs.chat_jobs.answering.is_empty(), "a copy has no history");
     }
 
     /// A dry run's batch with a step that only the window answers as it should (the view, the
@@ -5289,6 +5574,8 @@ mod tests {
             let request = json!({"commands": [first, step("inspect.clearance", json!({}))]});
             assert_eq!(reads_ahead("engine.batch", &request).len(), 2, "{request}");
         }
+        let request = json!({"commands": [step("pointcloud.deviation", json!({"mesh": "Scan", "body": "Box"}))]});
+        assert_eq!(reads_ahead("engine.batch", &request).len(), 1, "a scan is measured ahead of the batch, on a copy");
     }
 
     /// #32483: a batch with `timings` has the readings it starts with answered on a copy, but a
@@ -5504,6 +5791,63 @@ mod tests {
         let error = plugin_run_error(stale.into());
         assert_eq!(error.stale, Some((token.clone(), token)));
         assert!(plugin_run_error(solidcraft_engine::EngineError::Other("trap".into())).stale.is_none());
+    }
+
+    /// Kept measurements (#39287) a batch lists are measured on the copy that answers it ahead, not
+    /// by the window's run of the batch, and the answer is the one the window gives.
+    #[test]
+    fn a_batch_lists_the_kept_measurements_from_the_copy() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"body_name": "Block", "length": 20, "width": 10, "height": 5})).unwrap();
+        let items = json!([{"type": "face", "body": "Block", "at": [0, 5, 2]}, {"type": "face", "body": "Block", "at": [20, 5, 2]}]);
+        h.app.run("measurement.add", json!({"value": "distance", "items": items})).unwrap();
+        h.app.run("timeline.edit", json!({"feature": h.app.session.doc.features[0].id, "set": {"length": "25"}})).unwrap();
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.preferences.agent_off_thread = true;
+        let request = json!({"commands": [{"command": "measurement.list", "params": {}}]});
+        assert!(steady("measurement.list", &json!({})) && answered_ahead("measurement.list", &json!({})));
+        let (left, reply) = offload(&mut h, &request);
+        assert!(left.is_none(), "the batch leaves the window thread");
+        worker_done(&mut h.app);
+        h.app.poll_control_jobs(&h.ctx);
+        let beside = reply.try_recv().expect("answered once its reading is in");
+        assert_eq!(beside["result"]["completed"], 1, "{beside}");
+        let here = h.app.run("measurement.list", json!({})).unwrap();
+        assert_eq!(here["measurements"][0]["mm"], 25.0, "{here}");
+        assert_eq!(untimed(&beside["result"]["results"][0]["measurements"]), untimed(&here["measurements"]), "{beside}");
+    }
+
+    /// A measurement kept or picked anew is measured on a copy first, alone and in a batch: the
+    /// window only takes it into the design, and gives the number as one step to undo.
+    #[test]
+    fn a_kept_measurement_is_measured_ahead_of_the_window() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"body_name": "Block", "length": 20, "width": 10, "height": 5})).unwrap();
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.preferences.agent_off_thread = true;
+        let face = |at: [f64; 3]| json!({"type": "face", "body": "Block", "at": at});
+        let undo = h.app.session.undo.len();
+        let send = |h: &mut crate::scenario::Harness, command: &str, params: Value| {
+            let (req, reply) = ControlRequest::new("engine.execute", json!({"command": command, "params": params}));
+            assert!(req.ticket.take());
+            assert!(h.app.offload_control_into(&h.ctx, req, JobTarget::App).is_none(), "{command} leaves the window thread");
+            assert!(matches!(&h.app.control_job, Some(ControlJob { work: Work::Ahead { commands, .. }, .. }) if commands.len() == 1));
+            assert!(reply.try_recv().is_err(), "{command} is answered once it is measured");
+            worker_done(&mut h.app);
+            h.app.poll_control_jobs(&h.ctx);
+            reply.try_recv().expect("answered")["result"].clone()
+        };
+        let made = send(&mut h, "measurement.add", json!({"value": "distance", "items": [face([0.0, 5.0, 2.0]), face([20.0, 5.0, 2.0])]}));
+        assert_eq!((&made["state"], &made["mm"]), (&json!("ok"), &json!(20.0)), "{made}");
+        let edit = json!({"measurement": made["id"], "items": [face([10.0, 0.0, 2.0]), face([10.0, 10.0, 2.0])]});
+        let edited = send(&mut h, "measurement.edit", edit.clone());
+        assert_eq!((&edited["id"], &edited["mm"]), (&made["id"], &json!(10.0)), "{edited}");
+        assert_eq!((h.app.session.doc.measurements.len(), h.app.session.undo.len()), (1, undo + 2));
+        let batch = json!({"commands": [{"command": "measurement.edit", "params": edit}]});
+        assert_eq!(ahead_commands("engine.batch", &batch).len(), 1);
+        assert!(!computes_ahead("measurement.delete", &json!({"measurement": 1})), "it measures nothing");
     }
 
     #[test]

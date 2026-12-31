@@ -467,7 +467,7 @@ fn a_sign_in_request_keeps_the_question_for_after_the_login() {
     c.on_event(Event::AuthRequired { methods: vec![] });
     assert_eq!(c.state(), State::NeedsAuth);
     let (text, image, _, files, _) = c.queued.clone().expect("queued for after the login");
-    assert_eq!((text.as_str(), image), ("make a cube", false));
+    assert_eq!((text.words.as_str(), image), ("make a cube", false));
     assert_eq!(files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["motor.step"], "its files go again too");
 }
 
@@ -940,6 +940,8 @@ fn a_stopped_script_cannot_forget_another_tabs_checkpoint() {
 fn a_stopped_script_goes_back_over_a_new_design() {
     let (mut app, tx, _, taken) = app_in_a_script(1);
     let ctx = crate::fonts::test_context();
+    // With unsaved changes the new design would open beside it.
+    app.session.mark_saved();
     let new = chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "file.new", "params": {}}));
     assert_eq!(new["ok"], true, "{new}");
     assert!(app.session.doc.features.is_empty());
@@ -1055,6 +1057,152 @@ fn stop_speaks_only_of_the_script_that_was_running() {
     cancel(&mut app);
     let asked = answered(&mut app, &tx, restore(&json!(1)));
     assert_eq!(asked["waiting"], 1, "an agent program's own request still asks: {asked}");
+}
+
+/// #39667: New chat clears the conversation at once, so it takes the steps of the script it stops
+/// back itself and says so, whether Stop came first or not. What was there before stays, with its
+/// undo history, and nothing the script still asks changes the design.
+#[test]
+fn new_chat_takes_back_the_script_it_stops() {
+    for (steps, stopped_first, said) in [(1, false, "Stopped, 1 step undone"), (3, true, "Stopped, 3 steps undone")] {
+        let (mut app, tx, call, _) = app_in_a_script(0);
+        app.run("solid.box", boxed(200.0)["params"].clone()).unwrap();
+        let depth = app.session.undo.len();
+        call.call.store(2, std::sync::atomic::Ordering::SeqCst);
+        for id in held(&app.session) {
+            app.session.drop_checkpoint(id);
+        }
+        let taken = answered(&mut app, &tx, json!({"command": "edit.checkpoint", "params": {}}))["result"]["checkpoint"].clone();
+        for i in 0..steps {
+            assert_eq!(answered(&mut app, &tx, boxed(20.0 * i as f64))["ok"], true);
+        }
+        assert_eq!(app.session.doc.features.len(), 1 + steps);
+        if stopped_first {
+            cancel(&mut app);
+        }
+        new_chat(&mut app);
+        assert_eq!(app.session.doc.features.len(), 1, "{steps}: the steps are undone");
+        assert_eq!(app.session.undo.len(), depth, "{steps}");
+        assert_eq!(notices(&app), [said]);
+        assert_eq!(app.agent_chat.items.len(), 1, "{steps}: nothing else of the old conversation");
+        assert!(held(&app.session).is_empty(), "{steps}: no checkpoint is left");
+        for late in [restore(&taken), boxed(60.0)] {
+            assert_ne!(answered(&mut app, &tx, late.clone())["ok"], true, "{steps}: {late}");
+        }
+        assert_eq!(app.session.doc.features.len(), 1, "{steps}");
+    }
+}
+
+/// `assistant.reset` takes a script's steps back as New chat does, in a tab behind the one shown too.
+#[test]
+fn assistant_reset_takes_back_the_script_it_stops() {
+    let reset = |app: &mut SolveApp, document: Value| {
+        let query = serde_json::from_value(json!({"document": document})).unwrap();
+        bridge::reset(app, query).unwrap()
+    };
+    let (mut app, _tx, _, _) = app_in_a_script(2);
+    let document = json!(app.session.document_id);
+    reset(&mut app, document);
+    assert!(app.session.doc.features.is_empty());
+    assert_eq!(notices(&app), ["Stopped, 2 steps undone"]);
+
+    let (mut app, _tx, _, _) = app_in_a_script(2);
+    app.preferences.agent_shared_session = false;
+    let document = json!(app.session.document_id);
+    crate::documents::open_tab(&mut app, solidcraft_engine_app::session()).unwrap();
+    assert_ne!(json!(app.session.document_id), document);
+    reset(&mut app, document);
+    crate::documents::switch(&mut app, 0);
+    assert!(app.session.doc.features.is_empty());
+    assert_eq!(notices(&app), ["Stopped, 2 steps undone"]);
+
+    // The reply names the design it went back to, not the new one the script had started.
+    let (mut app, tx, _, _) = app_in_a_script(1);
+    let ctx = crate::fonts::test_context();
+    let before = json!(app.session.document_id);
+    // With unsaved changes the new design would open beside it.
+    app.session.mark_saved();
+    assert_eq!(chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "file.new", "params": {}}))["ok"], true);
+    let started = json!(app.session.document_id);
+    assert_ne!(started, before);
+    let reply = reset(&mut app, started);
+    assert_eq!(json!(app.session.document_id), before);
+    assert_eq!((&reply["document"], &reply["document_id"]), (&before, &before));
+
+    // Beside unsaved changes: they are taken back in their own tab, and the new design stays.
+    let (mut app, tx, _, _) = app_in_a_script(1);
+    assert_eq!(chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "file.new", "params": {}}))["ok"], true);
+    let started = json!(app.session.document_id);
+    let reply = reset(&mut app, started.clone());
+    assert_eq!((app.docs.count(), &reply["document_id"]), (2, &started));
+    assert_eq!(notices(&app), ["Stopped, 1 step undone"]);
+    crate::documents::switch(&mut app, 0);
+    assert!(app.session.doc.features.is_empty(), "as when the script began");
+}
+
+/// New chat after the user changed the design during the script: that change and the steps stay,
+/// and the new conversation says so. A script that ended by itself stays without a word.
+#[test]
+fn new_chat_leaves_the_steps_when_the_user_changed_the_design() {
+    let (mut app, _tx, _, _) = app_in_a_script(2);
+    app.run("solid.box", boxed(100.0)["params"].clone()).unwrap();
+    new_chat(&mut app);
+    assert_eq!(app.session.doc.features.len(), 3);
+    assert_eq!(notices(&app), ["Stopped. You changed the design in the meantime, so the steps already done stay in it."]);
+    assert!(held(&app.session).is_empty());
+
+    let (mut app, tx, _, taken) = app_in_a_script(2);
+    let forget = json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": taken, "forget": true}});
+    assert_eq!(answered(&mut app, &tx, forget)["ok"], true);
+    new_chat(&mut app);
+    assert_eq!(app.session.doc.features.len(), 2);
+    assert_eq!(notices(&app), Vec::<&str>::new());
+}
+
+/// New chat goes back over a new design the script started, and in the tab the script works on
+/// when another one is shown; that one and its checkpoints stay as they are.
+#[test]
+fn new_chat_takes_back_the_script_in_its_own_design() {
+    let (mut app, tx, _, _) = app_in_a_script(1);
+    let ctx = crate::fonts::test_context();
+    let before = app.session.document_id.clone();
+    // With unsaved changes the new design would open beside it.
+    app.session.mark_saved();
+    assert_eq!(chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "file.new", "params": {}}))["ok"], true);
+    assert_ne!(app.session.document_id, before);
+    new_chat(&mut app);
+    assert_eq!(app.session.document_id, before);
+    assert!(app.session.doc.features.is_empty(), "as when the script began");
+    assert_eq!(notices(&app), ["Stopped, 2 steps undone"]);
+
+    // Beside unsaved changes: they are taken back in their own tab, and both designs stay open.
+    for shared in [false, true] {
+        let (mut app, tx, _, _) = app_in_a_script(1);
+        app.preferences.agent_shared_session = shared;
+        let before = app.session.document_id.clone();
+        assert_eq!(chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "file.new", "params": {}}))["ok"], true);
+        let started = app.session.document_id.clone();
+        new_chat(&mut app);
+        assert_eq!((app.docs.count(), &app.session.document_id), (2, &started), "{shared}");
+        assert_eq!(notices(&app), ["Stopped, 1 step undone"], "{shared}");
+        crate::documents::switch(&mut app, 0);
+        assert_eq!(app.session.document_id, before, "{shared}");
+        assert!(app.session.doc.features.is_empty(), "{shared}: as when the script began");
+        assert!(held(&app.session).is_empty(), "{shared}");
+    }
+
+    let (mut app, tx, ctx, _, second) = app_with_two_tabs_in_a_call(true);
+    assert_eq!(chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "edit.checkpoint", "params": {}}))["ok"], true);
+    assert_eq!(chat_tool(&mut app, &tx, &ctx, "engine.execute", boxed(20.0))["ok"], true);
+    crate::documents::switch(&mut app, 1);
+    assert_eq!(app.session.document_id, second);
+    let (design, checkpoints) = (app.session.doc.clone(), held(&app.session));
+    new_chat(&mut app);
+    assert!(Arc::ptr_eq(&app.session.doc, &design));
+    assert_eq!(held(&app.session), checkpoints);
+    assert_eq!(notices(&app), ["Stopped, 1 step undone"]);
+    crate::documents::switch(&mut app, 0);
+    assert_eq!(app.session.doc.features.len(), 1, "the box from before the script");
 }
 
 /// Everything the agent changed in one message undoes as one step, and the conversation offers
@@ -1290,7 +1438,7 @@ fn a_design_note_keeps_the_request_as_typed_not_the_prompt() {
     let typed = std::mem::take(&mut app.agent_chat.input);
     send(&mut app, &ctx, typed);
     let (text, image, _at, files, request) = app.agent_chat.queued.take().unwrap();
-    assert!(text.contains("> an earlier reply"), "the queued prompt carries the quote: {text}");
+    assert!(text.words.contains("> an earlier reply"), "the queued prompt carries the quote: {}", text.words);
     assert_eq!(request, "and the floor 2 mm", "the queue carries the request as typed");
     // The conversation's copy is gone by the time it goes: the request does not depend on it.
     app.agent_chat.items.clear();
@@ -1850,11 +1998,55 @@ fn file_actions_wait_for_the_user() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// #34299: a request from the bridged MCP server names its own folders (recovery, scratch), yet
-/// the Assistant may still save into a subfolder of its working folder; a save elsewhere is still
-/// refused, and the refusal names Preferences > Assistant > Allowed folders as well as the flag.
+/// An agent program works under its own permissions, so it saves in any folder its user can, whatever
+/// folders Preferences names. A model behind an API, or an agent not known, reaches files only through
+/// the app and keeps to its folders; the refusal says where to add one.
 #[test]
-fn a_bridged_request_may_save_in_the_chat_working_folder() {
+fn an_agent_program_saves_in_any_folder_and_an_api_model_in_its_own() {
+    let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("sc-agent-chat-any-folder-{}", std::process::id()));
+    let ctx = crate::fonts::test_context();
+    let (listed, elsewhere) = (dir.join("listed"), dir.join("Documents"));
+    std::fs::create_dir_all(&listed).unwrap();
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    for kind in [Some(agents::Kind::Acp), Some(agents::Kind::Api), Some(agents::Kind::Anthropic), None] {
+        let (mut app, tx) = app_in_a_turn();
+        app.agent_chat.running_kind = kind;
+        app.preferences.ai_permissions = agents::Mode::All;
+        app.preferences.agent_allowed_paths = vec![listed.to_string_lossy().into_owned()];
+        let mut save = |folder: &std::path::Path| {
+            let path = folder.join(format!("{kind:?}.sc"));
+            let reply = chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "file.save_as", "params": {"path": path}}));
+            assert_eq!(reply["ok"] == true, path.is_file(), "{kind:?}: {reply}");
+            reply
+        };
+        let reply = save(&elsewhere);
+        if kind == Some(agents::Kind::Acp) {
+            assert_eq!(reply["ok"], true, "{reply}");
+        } else {
+            let error = reply["error"].as_str().unwrap();
+            assert!(error.contains("outside the folders this agent may use") && error.contains("Allowed folders"), "{kind:?}: {error}");
+            assert!(!error.contains("--allow-path"), "nobody started a server with it: {error}");
+        }
+        assert_eq!(save(&listed)["ok"], true, "{kind:?}");
+    }
+    // The picture an agent program's server takes for itself names no folders, and asks nothing.
+    let shot = json!({"path": elsewhere.join("solidcraft-mcp-41-a3").join("shot-1.png")});
+    for mode in [agents::Mode::Ask, agents::Mode::Edits, agents::Mode::All] {
+        let (mut app, tx) = app_in_a_turn();
+        app.agent_chat.running_kind = Some(agents::Kind::Acp);
+        app.preferences.ai_permissions = mode;
+        let _reply = ask(&tx, "ui.screenshot", shot.clone());
+        pump_tools(&mut app);
+        assert!(app.agent_chat.held.is_empty() && !app.chat_jobs.held.is_empty(), "{mode:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #34299: a request that names folders of its own (recovery, scratch) may still save into a
+/// subfolder of the chat's working folder; a save elsewhere is refused, and the refusal names
+/// Preferences > Assistant > Allowed folders.
+#[test]
+fn a_request_with_folders_may_save_in_the_chat_working_folder() {
     /// Removes the test's own folder even when an assertion fails.
     struct Folder(std::path::PathBuf);
     impl Drop for Folder {
@@ -1882,7 +2074,7 @@ fn a_bridged_request_may_save_in_the_chat_working_folder() {
     assert!(
         err.contains("outside the folders this agent may use")
             && err.contains("Preferences > Assistant > Allowed folders")
-            && err.contains("--allow-path"),
+            && !err.contains("--allow-path"),
         "{err}"
     );
     // Outside a chat turn the same folders refuse with the flag alone.
@@ -1896,14 +2088,43 @@ fn a_bridged_request_may_save_in_the_chat_working_folder() {
     drop(guard);
 }
 
-/// #34299: the bridged MCP server is started with the chat's working folder as well as the
-/// configured ones, so it can read back a screenshot the app saved there for it.
+/// A model behind an API starts its MCP server limited to the chat's working folder. A picture the
+/// server takes for itself needs no question and lies in the request's folders, a configured folder
+/// counts for as long as it is listed, and any other folder is refused.
 #[test]
-fn the_bridge_is_started_with_the_chat_working_folder() {
-    let paths = bridge_allow_paths(&[" /work/cad ".into(), "".into()]);
-    assert_eq!(paths, vec![working_dir(), std::path::PathBuf::from("/work/cad")]);
-    let work = working_dir().to_string_lossy().into_owned();
-    assert_eq!(bridge_allow_paths(&[work]), vec![working_dir()], "listed once");
+fn an_api_models_server_keeps_its_folders() {
+    let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("sc-agent-chat-api-folders-{}", std::process::id()));
+    let (listed, outside, scratch) = (dir.join("listed"), dir.join("outside"), dir.join("solidcraft-mcp-41-a3"));
+    for d in [&listed, &outside, &scratch] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let text = |p: &std::path::Path| p.to_string_lossy().into_owned();
+    let allowed = [text(&listed)];
+    for kind in [agents::Kind::Api, agents::Kind::Anthropic] {
+        assert_eq!(server_folders(kind), vec![working_dir()], "{kind:?}");
+    }
+    assert!(server_folders(agents::Kind::Acp).is_empty(), "an agent program's server has no limit");
+
+    // The folders its server sends with a request: its scratch folder and those it was started with.
+    let sent = json!([text(&scratch), text(&working_dir())]);
+    let shot = json!({"path": text(&scratch.join("shot-1.png")), "allow_paths": sent});
+    for (request, asks) in [(shot.clone(), false), (json!({"path": text(&outside.join("shot-1.png")), "allow_paths": sent}), true)] {
+        let (mut app, tx) = app_in_a_turn();
+        app.agent_chat.running_kind = Some(agents::Kind::Api);
+        let _reply = ask(&tx, "ui.screenshot", request.clone());
+        pump_tools(&mut app);
+        assert_eq!(!app.agent_chat.held.is_empty(), asks, "{request}");
+    }
+    let app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    for (folders, listed_ok) in [(&allowed[..], true), (&[][..], false)] {
+        let mut request = shot.clone();
+        add_chat_folders(&mut request, &working_dir(), folders);
+        let scope = crate::control::request_scope(&app, &request).unwrap().unwrap();
+        assert!(scope.check_new(&text(&scratch.join("shot-1.png"))).is_ok());
+        assert_eq!(scope.check_new(&text(&listed.join("part.sc"))).is_ok(), listed_ok);
+        assert!(scope.check_new(&text(&outside.join("part.sc"))).is_err());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Crash reports and app methods never run for the agent, requests outside a message don't
@@ -3101,7 +3322,6 @@ struct Script {
     events: Arc<Mutex<Vec<Event>>>,
     /// Every prompt in full (its text and pictures).
     prompts: Arc<Mutex<Vec<Vec<PromptPart>>>>,
-    allow_paths: Arc<Mutex<Vec<Vec<std::path::PathBuf>>>>,
     #[cfg(not(target_arch = "wasm32"))]
     service_tier: Arc<Mutex<agents::ServiceTier>>,
 }
@@ -3112,9 +3332,6 @@ impl Script {
     }
     fn prompts(&self) -> Vec<Vec<PromptPart>> {
         self.prompts.lock().unwrap().clone()
-    }
-    fn allow_paths(&self) -> Vec<Vec<std::path::PathBuf>> {
-        self.allow_paths.lock().unwrap().clone()
     }
     fn report(&self, e: Event) {
         self.events.lock().unwrap().push(e);
@@ -3135,9 +3352,6 @@ impl ChatBackend for Script {
     }
     fn new_session(&mut self) {
         self.calls.lock().unwrap().push("new_session".into());
-    }
-    fn set_allow_paths(&mut self, paths: &[std::path::PathBuf]) {
-        self.allow_paths.lock().unwrap().push(paths.to_vec());
     }
     fn set_model(&mut self, model: &str) {
         self.calls.lock().unwrap().push(format!("set_model: {model}"));
@@ -4635,13 +4849,10 @@ done
         .collect();
     assert_eq!(sessions.len(), 2);
     let notes = [acp::SYSTEM_NOTE.to_string(), acp::system_note("Print flat side down.")];
-    // New chat starts the bridge with the chat's working folder as well (#34299).
-    let renewed = acp::McpBridge { allow_paths: bridge_allow_paths(&[]), ..bridge.clone() };
-    let bridges = [bridge.to_json(), renewed.to_json()];
-    for ((session, note), bridge) in sessions.iter().zip(&notes).zip(&bridges) {
+    for (session, note) in sessions.iter().zip(&notes) {
         assert_eq!(session.pointer("/params/systemPrompt/content/0/text").and_then(Value::as_str), Some(note.as_str()));
         assert_eq!(session["params"]["cwd"], dir.to_string_lossy().as_ref());
-        assert_eq!(session["params"]["mcpServers"], json!([bridge]));
+        assert_eq!(session["params"]["mcpServers"], json!([bridge.to_json()]));
     }
     disconnect(&mut app);
     let _ = std::fs::remove_dir_all(&dir);
@@ -9660,6 +9871,7 @@ fn entries_that_read_the_same_light_their_own_things() {
         detail: String::new(),
         sels: vec![Sel::Body { name: name.into() }],
         names: Vec::new(),
+        vertex_document: None,
         group: 1,
         cut: None,
         attached: false,
@@ -9699,6 +9911,265 @@ fn a_chip_lights_its_face_by_name_after_the_faces_are_renumbered() {
     // A name no face has any more: gone, lights nothing.
     entry.names = vec!["F99:nowhere".into()];
     assert!(context::current_sels(&app.session, &entry, &mut names).is_empty());
+}
+
+/// #43290: a cut keeps the body and one corner, but removes the other.
+#[test]
+fn vertex_pills_follow_the_cut_in_the_box_queue_and_transcript() {
+    use cad_values::Vec3;
+    use solidcraft_engine::{Sel, Session};
+    let (mut app, script, ctx) = app_with_script();
+    app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+    *app.agent_chat.attach_selection = false;
+    let corners = [Vec3::new(40.0, 30.0, 20.0), Vec3::ZERO].map(|point| Sel::Vertex { body: "Body1".into(), point });
+    control(&mut app, &ctx, &json!({"open": true})).unwrap();
+    // The first message is sent, the second waits behind it and the third is still being typed.
+    for n in 0..3 {
+        app.agent_chat.input = "Compare ".into();
+        for corner in &corners {
+            let at = app.agent_chat.input.chars().count();
+            pick_pill(&mut app, at, std::slice::from_ref(corner));
+            app.agent_chat.input.push(' ');
+        }
+        if n < 2 {
+            let text = std::mem::take(&mut app.agent_chat.input);
+            send(&mut app, &ctx, text);
+        }
+    }
+    let at = app.agent_chat.items.iter().position(|i| matches!(i, Item::User { .. })).unwrap();
+    let Item::User { text, context: original, .. } = &app.agent_chat.items[at] else { panic!("sent item") };
+    let (text, original) = (text.clone(), original.clone());
+    let check = |app: &mut SolveApp, flags: [bool; 2]| {
+        refresh_gone(app);
+        assert_eq!(app.agent_chat.gone.sent[&at], flags);
+        assert_eq!(app.agent_chat.gone.pending[0], flags);
+        assert_eq!(app.agent_chat.gone.pills, flags);
+        assert_eq!(app.agent_chat.gone.historical, flags);
+        let picked = composer_context_json(app);
+        for (i, corner) in corners.iter().enumerate() {
+            let item = &picked[i]["items"][0];
+            assert_eq!(item["names"] == json!([]), flags[i]);
+            assert_eq!(item["detail"].as_str().unwrap().contains("historical point only"), flags[i]);
+            let group = (i + 1) as u32;
+            for hover in [
+                panel::Hovered::Pill(app.agent_chat.pills[i].id),
+                panel::Hovered::Group { sent: true, at, group },
+                panel::Hovered::Group { sent: false, at: 0, group },
+            ] {
+                app.agent_chat.hovered = Some(hover);
+                light_hovered(app);
+                let expected = if flags[i] { &[][..] } else { std::slice::from_ref(corner) };
+                assert_eq!(hovered_chip(app), expected);
+            }
+        }
+        let Item::User { text: shown, context: saved, .. } = &app.agent_chat.items[at] else { panic!("sent item") };
+        assert_eq!((shown, saved), (&text, &original));
+    };
+    let document_id = app.session.document_id.clone();
+    let check_original = |app: &mut SolveApp, cut: bool| {
+        assert_eq!(app.session.document_id, document_id);
+        check(app, [cut, false]);
+    };
+    check_original(&mut app, false);
+    app.run("solid.box", json!({"operation":"cut","targets":["Body1"],"length":10,"width":10,"height":10,"corner":[35,25,15]})).unwrap();
+    check_original(&mut app, true);
+    app.run("edit.undo", json!({})).unwrap();
+    check_original(&mut app, false);
+    app.run("edit.redo", json!({})).unwrap();
+    check_original(&mut app, true);
+
+    // A close and reopen of the panel leaves both markers and their message intact.
+    control(&mut app, &ctx, &json!({"open": false})).unwrap();
+    control(&mut app, &ctx, &json!({"open": true})).unwrap();
+    check_original(&mut app, true);
+    // Reopening the same bytes creates a different open document, even with cached geometry.
+    let bytes = app.session.design_container(solidcraft_engine::io::DesignCompression::Fast, false, true).unwrap();
+    for reuse in [false, true] {
+        let reopened = Session::opened_container_at(&bytes, "corners.sc", Default::default(), reuse).unwrap().0;
+        let running = std::mem::replace(&mut app.session, reopened);
+        assert_ne!(app.session.document_id, running.document_id);
+        check(&mut app, [true, true]);
+        // A fresh pick still finds the surviving corner in the reopened document.
+        let fresh = context::describe(&mut app.session, &corners[1..]);
+        assert_eq!(lit(&mut None, &app.session, fresh.items.iter()), corners[1..]);
+        app.session = running;
+        check_original(&mut app, true);
+    }
+    ended(&script, "");
+    poll(&mut app, &ctx);
+    let prompt = script.calls().pop().expect("queued follow-up");
+    assert_eq!(prompt.matches("historical point only").count(), 1, "{prompt}");
+}
+
+/// A shared transcript keeps the original picks while the active design changes.
+#[test]
+fn vertex_pills_in_shared_chat_only_light_in_their_original_document() {
+    use cad_values::Vec3;
+    use solidcraft_engine::{Sel, doc::naming};
+    let (mut app, script, ctx) = app_with_script();
+    app.preferences.agent_shared_session = true;
+    *app.agent_chat.attach_selection = false;
+    app.agent_chat.attach_view = false;
+    app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+    let point = Vec3::new(40.0, 30.0, 20.0);
+    let pick = Sel::Vertex { body: "Body1".into(), point };
+    pick_pill(&mut app, 0, std::slice::from_ref(&pick));
+    let text = std::mem::take(&mut app.agent_chat.input);
+    send(&mut app, &ctx, text);
+    ended(&script, "");
+    poll(&mut app, &ctx);
+    let at = app.agent_chat.items.iter().position(|i| matches!(i, Item::User { .. })).unwrap();
+    let Item::User { context, .. } = &app.agent_chat.items[at] else { panic!("sent item") };
+    let original = context.clone();
+    let check = |app: &mut SolveApp, gone: bool| {
+        refresh_gone(app);
+        assert_eq!(app.agent_chat.gone.sent[&at], [gone]);
+        app.agent_chat.hovered = Some(panel::Hovered::Group { sent: true, at, group: 1 });
+        light_hovered(app);
+        let expected = if gone { &[][..] } else { std::slice::from_ref(&pick) };
+        assert_eq!(hovered_chip(app), expected);
+        let Item::User { context, .. } = &app.agent_chat.items[at] else { panic!("sent item") };
+        assert_eq!(context, &original);
+    };
+    check(&mut app, false);
+    let origin = [Sel::Vertex { body: "Body1".into(), point: Vec3::ZERO }];
+    let first = context::describe(&mut app.session, &origin);
+    let mut other = solidcraft_engine_app::session();
+    other.execute("solid.box", &json!({"length":60,"width":30,"height":20})).unwrap();
+    crate::documents::open_tab(&mut app, other).unwrap();
+    // The local name really does resolve in the second box, even at a different point.
+    let world = app.session.world_state().unwrap();
+    let hit = naming::locate_vertex(world.body("Body1").unwrap(), &original.items[0].names[0], point).unwrap();
+    assert!(hit.verified);
+    assert_eq!(hit.point, Vec3::new(60.0, 30.0, 20.0));
+    check(&mut app, true);
+    // At the origin even the coordinates match. The two picks must stay distinct
+    // and hovering one must not reuse the other's cached highlight.
+    let second = context::describe(&mut app.session, &origin);
+    assert_eq!(first.items[0].names, second.items[0].names);
+    assert!(!first.items[0].same_item(&second.items[0]));
+    let mut cache = None;
+    assert_eq!(lit(&mut cache, &app.session, second.items.iter()), origin);
+    assert!(lit(&mut cache, &app.session, first.items.iter()).is_empty());
+    crate::documents::switch(&mut app, 0);
+    check(&mut app, false);
+}
+
+/// The two top corners of a shaft with a flat share all their faces. Their
+/// numbers tell them apart at the picked points, but cannot prove a move.
+#[test]
+fn vertex_pills_light_a_numbered_shaft_corner_until_it_is_cut_away() {
+    use solidcraft_engine::{Sel, doc::naming};
+    let (mut app, _script, _ctx) = app_with_script();
+    app.run("solid.cylinder", json!({"radius":10,"height":20,"body_name":"Shaft"})).unwrap();
+    let flat = |app: &mut SolveApp, x: i32| {
+        app.run("solid.box", json!({"operation":"cut","targets":["Shaft"],"corner":[x,-12,-1],"length":8,"width":24,"height":22})).unwrap();
+    };
+    flat(&mut app, 6);
+    let state = app.session.world_state().unwrap();
+    let shaft = state.body("Shaft").unwrap();
+    // Use the actual B-rep point as picking does. At x = 6 the top rim meets the flat at y = ±8.
+    let point = (0..shaft.body.vertex_count())
+        .filter_map(|i| shaft.body.vertex_point(i))
+        .find(|p| (p.x - 6.0).abs() < 1e-8 && (p.y - 8.0).abs() < 1e-8 && (p.z - 20.0).abs() < 1e-8)
+        .unwrap();
+    let pick = Sel::Vertex { body: "Shaft".into(), point };
+    pick_pill(&mut app, 0, std::slice::from_ref(&pick));
+    let entry = &app.agent_chat.pills[0].context.items[0];
+    let name = &entry.names[0];
+    assert!(name.contains('~'), "{name}");
+    assert!(!naming::locate_vertex(shaft, name, point).unwrap().verified);
+    let mut displaced = entry.clone();
+    let Sel::Vertex { point: saved, .. } = &mut displaced.sels[0] else { panic!("expected a vertex") };
+    saved.x += 1e-8;
+    assert!(lit(&mut None, &app.session, std::iter::once(&displaced)).is_empty(), "a nearby point is not enough");
+    let check = |app: &mut SolveApp, gone: bool| {
+        refresh_gone(app);
+        assert_eq!(app.agent_chat.gone.historical, [gone]);
+        let detail = composer_context_json(app);
+        assert_eq!(detail[0]["items"][0]["detail"].as_str().unwrap().contains("historical point only"), gone);
+        app.agent_chat.hovered = Some(panel::Hovered::Pill(app.agent_chat.pills[0].id));
+        light_hovered(app);
+        let expected = if gone { &[][..] } else { std::slice::from_ref(&pick) };
+        assert_eq!(hovered_chip(app), expected);
+    };
+    check(&mut app, false);
+    flat(&mut app, 4);
+    check(&mut app, true);
+    app.run("edit.undo", json!({})).unwrap();
+    check(&mut app, false);
+}
+
+#[test]
+fn vertex_pills_resolve_at_dispatch_after_startup_or_sign_in() {
+    use solidcraft_engine::Sel;
+    for (state, restore) in [(State::Starting, false), (State::NeedsAuth, true)] {
+        let (mut app, script, ctx) = app_with_script();
+        app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+        *app.agent_chat.attach_selection = false;
+        app.agent_chat.attach_view = false;
+        let pick = Sel::Vertex { body: "Body1".into(), point: cad_values::Vec3::new(40.0, 30.0, 20.0) };
+        pick_pill(&mut app, 0, &[pick]);
+        let cut = |app: &mut SolveApp| {
+            app.run("solid.box", json!({"operation":"cut","targets":["Body1"],"length":10,"width":10,"height":10,"corner":[35,25,15]})).unwrap();
+        };
+        if restore {
+            cut(&mut app);
+        }
+        app.agent_chat.state = Some(state);
+        let text = std::mem::take(&mut app.agent_chat.input);
+        send(&mut app, &ctx, text);
+        assert!(app.agent_chat.queued.is_some() && script.prompts().is_empty());
+        if restore {
+            app.run("edit.undo", json!({})).unwrap();
+        } else {
+            cut(&mut app);
+        }
+        // Dispatch must not depend on a transcript position or today's selection.
+        app.agent_chat.items.clear();
+        app.session.selection.clear();
+        script.report(Event::Ready { agent: "fake".into(), images: false });
+        if restore {
+            let entries = agents::entries(&app);
+            poll_background_events(&mut app.agent_chat, &mut app.session, &app.cam, &mut app.preferences, &app.policy, &entries, false, false);
+        } else {
+            poll(&mut app, &ctx);
+        }
+        let prompts = script.prompts();
+        assert_eq!(prompts.len(), 1);
+        let sent = text_of(&prompts[0]);
+        assert!(sent.contains("Vertex of Body1"), "{sent}");
+        assert_eq!(sent.matches("Selected in SolidCraft").count(), 1, "{sent}");
+        assert_eq!(sent.contains("historical point only"), !restore, "{sent}");
+    }
+}
+
+#[test]
+fn vertex_pills_reject_coincident_replacements_and_legacy_points() {
+    use cad_values::Vec3;
+    use solidcraft_engine::Sel;
+    let (mut app, _script, _ctx) = app_with_script();
+    app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+    let pick = Sel::Vertex { body: "Body1".into(), point: Vec3::new(40.0, 30.0, 20.0) };
+    let capture = |app: &mut SolveApp| context::describe(&mut app.session, std::slice::from_ref(&pick)).items.remove(0);
+    let original = capture(&mut app);
+    let almost = Sel::Vertex { body: "Body1".into(), point: Vec3::new(39.999, 30.0, 20.0) };
+    let near = context::describe(&mut app.session, &[almost]);
+    assert!(near.items[0].names.is_empty(), "a nearby point is not a vertex");
+    let mut legacy = original.clone();
+    legacy.names.clear();
+    let mut cache = None;
+    let mut hover = |app: &SolveApp, item: &context::Entry| lit(&mut cache, &app.session, std::iter::once(item));
+    assert_eq!(hover(&app, &original).as_slice(), std::slice::from_ref(&pick));
+    assert!(hover(&app, &legacy).is_empty(), "a saved coordinate alone proves nothing");
+    // A narrower extension reaches the same point from inside the notch. Its end face is new.
+    app.run("solid.box", json!({"operation":"cut","targets":["Body1"],"length":10,"width":10,"height":10,"corner":[35,25,15]})).unwrap();
+    app.run("solid.box", json!({"operation":"join","targets":["Body1"],"length":6,"width":3,"height":3,"corner":[34,27,17]})).unwrap();
+    let replacement = capture(&mut app);
+    assert_eq!(hover(&app, &replacement).as_slice(), std::slice::from_ref(&pick), "fresh pick");
+    assert!(!original.same_item(&replacement));
+    assert!(hover(&app, &original).is_empty());
+    assert!(hover(&app, &legacy).is_empty());
 }
 
 /// Editing a queued message: the marks that are left keep their groups (numbered 1, 2, ... again), a
@@ -10155,7 +10626,7 @@ fn allowed_folders_preference_manages_chips_and_extends_chat_scope() {
     assert!(h.app.preferences.agent_allowed_paths.is_empty());
 
     // Runtime scope: `pump_tools` appends `agent_allowed_paths` to requests that carry `allow_paths`
-    // (bridged MCP) as well as requests without one (API backend), letting `doc.open` reach them.
+    // as well as requests without one, letting `doc.open` reach them.
     let design = sub_a.join("part.sc");
     let mut s = solidcraft_engine_app::session();
     s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
@@ -10173,7 +10644,7 @@ fn allowed_folders_preference_manages_chips_and_extends_chat_scope() {
         chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "doc.open", "params": {"path": design_str}, "allow_paths": [b_str]}));
     assert_eq!(denied_reply["ok"], false, "unconfigured folder stays refused: {denied_reply}");
 
-    // With `sub_a` configured, the same bridged request succeeds.
+    // With `sub_a` configured, the same request succeeds.
     app.preferences.agent_allowed_paths = vec![a_str.clone()];
     let allowed_reply = chat_tool(
         &mut app,
@@ -10183,23 +10654,6 @@ fn allowed_folders_preference_manages_chips_and_extends_chat_scope() {
         json!({"command": "doc.open", "params": {"path": design_str}, "allow_paths": [b_str.clone()]}),
     );
     assert_eq!(allowed_reply["ok"], true, "configured allowed folder succeeds: {allowed_reply}");
-
-    // New chat refreshes the backend's bridge allow_paths before starting the next session,
-    // dropping any folder removed in Preferences; the chat's working folder always comes first.
-    let (mut app2, script2, _ctx2) = app_with_script();
-    app2.preferences.agent_allowed_paths = vec![a_str.clone(), b_str.clone()];
-    new_chat(&mut app2);
-    app2.agent_chat.state = Some(State::Ready);
-    app2.preferences.agent_allowed_paths = vec![b_str.clone()];
-    new_chat(&mut app2);
-    assert_eq!(script2.calls(), vec!["new_session".to_string(), "new_session".to_string()]);
-    assert_eq!(
-        script2.allow_paths(),
-        vec![
-            vec![working_dir(), std::path::PathBuf::from(&a_str), std::path::PathBuf::from(&b_str)],
-            vec![working_dir(), std::path::PathBuf::from(&b_str)]
-        ]
-    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -14936,11 +15390,15 @@ fn an_agent_program_asks_before_replacing_unsaved_changes() {
     app.agent_chat.tools_rx = Some(rx);
     send(&mut app, &ctx, "start a new design".into());
     let new_design = json!({"command": "file.new"});
-    // An empty design has nothing to lose.
+    // An empty design has nothing to lose, and a new one opens beside unsaved work.
     assert_eq!(chat_tool(&mut app, &tx, &ctx, "engine.execute", new_design.clone())["ok"], true);
+    assert_eq!(chat_tool(&mut app, &tx, &ctx, "engine.execute", boxed(0.0))["ok"], true);
+    let first = app.session.document_id.clone();
+    let beside = chat_tool(&mut app, &tx, &ctx, "engine.execute", new_design);
+    assert_eq!((&beside["ok"], &beside["result"]["kept_open"]["document_id"]), (&json!(true), &json!(first)), "{beside}");
     assert!(app.agent_chat.held.is_empty());
     assert_eq!(chat_tool(&mut app, &tx, &ctx, "engine.execute", boxed(0.0))["ok"], true);
-    let reply = ask(&tx, "engine.execute", new_design);
+    let reply = ask(&tx, "engine.execute", json!({"command": "file.revert_saved"}));
     pump_tools(&mut app);
     app.drain_control(&ctx);
     assert_eq!(app.agent_chat.held.len(), 1, "one question");
@@ -14950,4 +15408,30 @@ fn an_agent_program_asks_before_replacing_unsaved_changes() {
     app.drain_control(&ctx);
     assert_eq!(reply.try_recv().unwrap()["ok"], false);
     assert_eq!(app.session.doc.features.len(), 1, "the box is still there");
+}
+
+/// With "follow tabs" off the Assistant's new design opens behind the design shown, and what the
+/// person has not saved there stays in front (#42238). A batch can't turn to a tab behind, so one that
+/// starts with a new design is not run and says what to send instead.
+#[test]
+fn an_assistants_new_design_leaves_unsaved_work_in_front() {
+    let (mut app, tx) = app_in_a_turn();
+    let ctx = crate::fonts::test_context();
+    // Without a question of its own for each new design.
+    app.preferences.ai_permissions = agents::Mode::All;
+    app.preferences.agent_follow_opened_tabs = false;
+    app.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
+    let front = app.session.document_id.clone();
+    let new = json!({"command": "file.new", "params": {}});
+    let batch = chat_tool(&mut app, &tx, &ctx, "engine.batch", json!({"commands": [new]}));
+    assert!(batch["error"].as_str().is_some_and(|e| e.starts_with("not run") && e.contains("on its own")), "{batch}");
+    assert_eq!(app.docs.count(), 1, "{batch}");
+    let reply = chat_tool(&mut app, &tx, &ctx, "engine.execute", new);
+    assert_eq!(reply["result"]["kept_open"]["document_id"], json!(front), "{reply}");
+    assert_ne!(reply["result"]["document_id"], json!(front), "{reply}");
+    assert_eq!((app.docs.count(), &app.session.document_id), (2, &front), "{reply}");
+    assert!(app.session.is_dirty() && app.session.doc.features.len() == 1);
+    // One that can't be recovered leaves no empty tab behind.
+    let failed = chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "doc.recover", "params": {"id": "none"}}));
+    assert_eq!((&failed["ok"], app.docs.count(), &app.session.document_id), (&json!(false), 2, &front), "{failed}");
 }

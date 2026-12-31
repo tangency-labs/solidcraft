@@ -213,22 +213,27 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Control<'_>, scoped: Op
             return enter;
         }
         Control::Search { id, label, current, filter, options, custom, pending, font_preview, chosen } => {
-            let options: Vec<_> = options.into_iter().map(|(value, label, handle)| ui_kit::SearchOption { value, label, handle }).collect();
+            let shown = |name| if font_preview.is_some() { crate::sketch_text::shown_family(name) } else { name };
+            // The option in use by its value: once shown in the app's language, two may read alike.
+            let in_use = options.iter().find(|(_, label, _)| *label == current).map_or(current, |(value, ..)| *value);
+            let options: Vec<_> =
+                options.into_iter().map(|(value, label, handle)| ui_kit::SearchOption { value, label: shown(label), handle }).collect();
+            let current = shown(current);
             *chosen = ui_kit::row(ui, label, |ui| match font_preview {
                 Some(kind) => {
                     let builtin = match kind {
                         solidcraft_ui_intent::form::FontPreview::Sketch => crate::font_preview::BuiltinFont::Sketch,
                         solidcraft_ui_intent::form::FontPreview::Weld => crate::font_preview::BuiltinFont::Weld,
                     };
-                    let mut preview = crate::font_preview::FontDropdownPreview::new(ui.ctx(), builtin);
+                    let mut preview = crate::font_preview::FontDropdownPreview::new(ui.ctx(), builtin, in_use);
                     ui_kit::searchable_dropdown_with_painter(ui, id, current, filter, &options, custom, pending, &mut preview)
                 }
                 None => ui_kit::searchable_dropdown(ui, id, current, filter, &options, custom, pending),
             });
         }
-        Control::Emphasis { label, bold, italic, bold_enabled, names: [bold_name, italic_name, no_bold] } => {
-            let names = ui_kit::EmphasisLabels { bold: bold_name, italic: italic_name, no_bold };
-            ui_kit::row(ui, label, |ui| ui_kit::text_emphasis(ui, bold, italic, bold_enabled, &names));
+        Control::Emphasis { label, bold, italic, names: [bold_name, italic_name] } => {
+            let names = ui_kit::EmphasisLabels { bold: bold_name, italic: italic_name };
+            ui_kit::row(ui, label, |ui| ui_kit::text_emphasis(ui, bold, italic, &names));
         }
         Control::TextAlignment { label, vertical, selected, names, targets } => {
             let glyph = if vertical { vertical_glyph } else { paragraph_glyph };

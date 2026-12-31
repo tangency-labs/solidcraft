@@ -182,6 +182,9 @@ pub struct CheckpointResult {
     /// (a new design, a revert).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub document_id: Option<String>,
+    /// With `forget`: the recovery copies the steps since discarded that are still there, each with why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recovery_kept: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -755,7 +758,7 @@ macro_rules! marker_params {
                 if given("feature") && given("position") {
                     return Err(D::Error::custom(whole("give `feature` or `position`, not both")));
                 }
-                serde_path_to_error::deserialize(&value).map($name).map_err(|e| D::Error::custom(located(&e)))
+                super::path_de::deserialize_value(&value).map($name).map_err(|e| D::Error::custom(located(&e)))
             }
         }
 
@@ -821,6 +824,10 @@ pub struct TimelineDependentsResult {
     pub deleted_with_it: Vec<String>,
     /// The names of the features that work now and would fail without it.
     pub would_fail: Vec<String>,
+    /// The names of the canvases that take their size and place from a sketch that would go. They
+    /// stay in the design, at the size and place set by hand. Left out when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lost_canvases: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -872,6 +879,11 @@ pub struct TimelineSuppressResult {
     /// pieces of a body to check. Absent when there is nothing to say.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<ReplyWarning>,
+    /// Joints and mates that solved before and cannot now (the face, edge or origin they hold went),
+    /// with why, as `joint.solve` lists them in `errors`. They stay in the design. Absent when there
+    /// are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing_joints: Vec<super::joints::JointProblem>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -952,9 +964,15 @@ pub struct TimelineEditResult {
     pub failing: Vec<FailingFeature>,
     /// That a loft saved leaning off its guide rails follows them after this edit, or that a
     /// reduced fillet, kept at the radius an older version saved it with, gets the size this
-    /// version builds. Absent otherwise.
+    /// version builds. Also what went from the configuration table with an input the edit took
+    /// away, and the cells that still read one. Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Joints and mates that solved before and cannot now (the face, edge or origin they hold went),
+    /// with why, as `joint.solve` lists them in `errors`. They stay in the design. Absent when there
+    /// are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing_joints: Vec<super::joints::JointProblem>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1002,7 +1020,56 @@ pub struct ConvertBlendResult {
     /// Non-fatal conversion notices (for example, fillet-only settings dropped on conversion to chamfer).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// Joints and mates that solved before and cannot now (the face, edge or origin they hold went),
+    /// with why, as `joint.solve` lists them in `errors`. They stay in the design. Absent when there
+    /// are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing_joints: Vec<super::joints::JointProblem>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct InspectPickParams {
+    pub feature: FeatureRef,
+    /// Zero-based position in the saved edges or faces.
+    pub index: usize,
+    pub checkpoint: CheckpointId,
+    /// Occurrence ids from the root. Required for a repeated component.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<u64>")]
+    pub path: Option<Vec<u64>>,
+    /// Also return display lines for the two input bodies.
+    #[serde(default)]
+    pub outline: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct PickLine {
+    pub picked: bool,
+    pub points: Vec<[f64; 3]>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct PickEvidence {
+    pub checkpoint: u64,
+    pub feature: u64,
+    pub input: String,
+    pub index: usize,
+    pub name: String,
+    pub component: u64,
+    pub path: Vec<u64>,
+    pub body: String,
+    pub source_feature: u64,
+    /// Index on the checkpoint input only, never on today's solid.
+    pub topology_index: usize,
+    pub point_mm: [f64; 3],
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub before: Vec<PickLine>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub now: Vec<PickLine>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
@@ -1047,7 +1114,7 @@ impl<'de> Deserialize<'de> for TimelineInspectParams {
                 o.remove("feature");
             }
         }
-        serde_path_to_error::deserialize(&value).map(TimelineInspectParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(TimelineInspectParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -1128,6 +1195,10 @@ pub struct FeatureInfo {
     pub suppressed: bool,
     /// Whether the feature is after the history marker, so it is not built.
     pub rolled_back: bool,
+    /// The units of the design. A length in `definition` or `inputs` that is arithmetic without a unit,
+    /// such as `1/4`, is read in them. `timeline.add` takes it, so the length stays the same in a design
+    /// with other units.
+    pub design_units: String,
     /// The fields `timeline.edit`'s `set` changes, with their values now. A fillet's and a
     /// chamfer's always give `tangent_chain`.
     #[schemars(schema_with = "definition_schema")]
@@ -1159,6 +1230,18 @@ pub struct FeatureInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "report_schema")]
     pub report: Option<Value>,
+    /// The bodies the feature made, from the model just before it and just after it. Left out
+    /// when the feature is rolled back, suppressed or fails, so it built nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_bodies: Option<Vec<String>>,
+    /// The bodies there before the feature whose geometry the feature changed. Left out as
+    /// `created_bodies` is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changed_bodies: Option<Vec<String>>,
+    /// The bodies there before the feature and gone after it (a Combine's tools). Left out as
+    /// `created_bodies` is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub removed_bodies: Option<Vec<String>>,
 }
 
 fn report_schema(_: &mut SchemaGenerator) -> Schema {
@@ -1223,7 +1306,7 @@ pub struct FeatureInput {
     pub param: Option<String>,
     /// Its expression.
     pub expression: String,
-    /// The unit its number is read in.
+    /// The unit its number is read in. Length arithmetic without a unit is read in `design_units`.
     pub unit: String,
 }
 
@@ -1624,7 +1707,7 @@ impl<'de> Deserialize<'de> for TimelineUngroupParams {
         {
             o.remove("group");
         }
-        serde_path_to_error::deserialize(&value).map(TimelineUngroupParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(TimelineUngroupParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -1799,6 +1882,11 @@ pub struct TimelineMoved {
     /// pieces of a body to check. Absent when there is nothing to say.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<ReplyWarning>,
+    /// Joints and mates that solved before and cannot now (the face, edge or origin they hold went),
+    /// with why, as `joint.solve` lists them in `errors`. They stay in the design. Absent when there
+    /// are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing_joints: Vec<super::joints::JointProblem>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1882,6 +1970,11 @@ pub struct TimelineReordered {
     /// pieces of a body to check. Absent when there is nothing to say.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<ReplyWarning>,
+    /// Joints and mates that solved before and cannot now (the face, edge or origin they hold went),
+    /// with why, as `joint.solve` lists them in `errors`. They stay in the design. Absent when there
+    /// are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing_joints: Vec<super::joints::JointProblem>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1943,6 +2036,11 @@ pub struct TimelineReorderedMany {
     /// pieces of a body to check. Absent when there is nothing to say.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<ReplyWarning>,
+    /// Joints and mates that solved before and cannot now (the face, edge or origin they hold went),
+    /// with why, as `joint.solve` lists them in `errors`. They stay in the design. Absent when there
+    /// are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing_joints: Vec<super::joints::JointProblem>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1988,6 +2086,9 @@ pub struct TimelineRedefined {
     pub restored: usize,
     /// Whether the feature is after the history marker, so the edit is not built yet.
     pub rolled_back: bool,
+    /// Later features that worked before the edit and now fail. Absent when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing: Vec<FailingFeature>,
     /// What the feature's command noticed building it. Also, where a value in `params` reads
     /// differently in the world and in the component's coordinates: that it was kept as saved, or
     /// that it was within 1e-9 of the saved one and read in the world. Absent when there is nothing.
@@ -1995,12 +2096,20 @@ pub struct TimelineRedefined {
     pub warning: Option<String>,
     /// With `rolled_back`: that the feature is not built, and what to do about it. Also that a
     /// loft saved leaning off its guide rails follows them after this edit, or a reduced fillet,
-    /// kept at the radius an older version saved it with, gets the size this version builds.
+    /// kept at the radius an older version saved it with, gets the size this version builds, or
+    /// which bodies an edit that names its bodies leaves the material and colour of behind. Also
+    /// what went from the configuration table with an input the edit took away, and the cells that
+    /// still read one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     /// An Endplate Connector's picked ends that don't fit it (by their place in `faces`), and why.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_out: Vec<super::end_plate::LeftOut>,
+    /// Joints and mates that solved before and cannot now (the face, edge or origin they hold went),
+    /// with why, as `joint.solve` lists them in `errors`. They stay in the design. Absent when there
+    /// are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing_joints: Vec<super::joints::JointProblem>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
