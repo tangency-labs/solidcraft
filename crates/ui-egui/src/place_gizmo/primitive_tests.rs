@@ -800,6 +800,58 @@ fn editing_a_tilted_cylinder_follows_its_moved_reference_edge() {
     }
 }
 
+/// The size arrows of a tilted cylinder placed from one of the design's axes (#33236) stand where
+/// its distance puts it now, as those of one placed from an edge do.
+#[test]
+fn the_arrows_of_a_tilted_cylinder_on_an_axis_follow_its_distance() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("parameters.add", json!({"name": "t", "expression": "20 deg"})).unwrap();
+    h.app.run("parameters.add", json!({"name": "d", "expression": "30 mm"})).unwrap();
+    h.app.run("solid.box", json!({"length": 80, "width": 50, "height": 10})).unwrap();
+    let made = h
+        .app
+        .run(
+            "solid.cylinder",
+            json!({"radius": 4, "height": 8, "base": [30, 25, 10], "axis": ["0", "sin(t)", "cos(t)"],
+                   "references": [{"axis": "y", "distance": "d"}], "operation": "join"}),
+        )
+        .unwrap();
+    let name = made["name"].as_str().unwrap().to_string();
+    h.app.run("parameters.change", json!({"name": "d", "expression": "45 mm"})).unwrap();
+    h.settle();
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": name}})).unwrap();
+    h.settle();
+    let sizes = super::sizes::sizes(&h.app, h.app.dialog.as_ref().expect("Edit Feature"), &|_, _| Some(Vec3::X));
+    let height = sizes.iter().find(|s| s.key == "height").expect("the height");
+    assert!(near(height.wall.base, [45.0, 25.0, 10.0], 1e-6), "{:?}", height.wall);
+}
+
+/// In an inch design the bare number of a reference distance `d + 1` is an inch, as the model
+/// builds it: with `d` 30 mm the arrows of the tilted cylinder stand 55.4 mm from its edge.
+#[test]
+fn the_arrows_of_a_tilted_cylinder_on_an_edge_read_inches_in_an_inch_design() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("document.units", json!({"units": "in"})).unwrap();
+    h.app.run("parameters.add", json!({"name": "t", "expression": "20 deg"})).unwrap();
+    h.app.run("parameters.add", json!({"name": "d", "expression": "30 mm"})).unwrap();
+    h.app.run("solid.box", json!({"length": "80 mm", "width": "50 mm", "height": "10 mm", "corner": [0, 0, 0]})).unwrap();
+    let made = h
+        .app
+        .run(
+            "solid.cylinder",
+            json!({"radius": "4 mm", "height": "8 mm", "base": [55.4, 25, 10], "axis": ["0", "sin(t)", "cos(t)"],
+                   "references": [{"edge": [0, 20, 10], "distance": "d + 1"}], "operation": "join"}),
+        )
+        .unwrap();
+    let name = made["name"].as_str().unwrap().to_string();
+    h.settle();
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": name}})).unwrap();
+    h.settle();
+    let sizes = super::sizes::sizes(&h.app, h.app.dialog.as_ref().expect("Edit Feature"), &|_, _| Some(Vec3::X));
+    let height = sizes.iter().find(|s| s.key == "height").expect("the height");
+    assert!(near(height.wall.base, [55.4, 25.0, 10.0], 1e-6), "{:?}", height.wall);
+}
+
 // The size arrows (#41195): one on each wall a size of the open base shape moves.
 
 /// An empty design with `cmd`'s window open, its `fields` typed, seen from above and the front

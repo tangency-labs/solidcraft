@@ -127,6 +127,10 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
                 _ => {}
             }
             s.model.state_before(old.id).reframe_feature_geometry(&mut f.kind, &delta, &body_delta);
+            // A hole, cylinder or cone placed from the design's origin or an axis (#33236) keeps
+            // that origin where it was in the world: its references carry the move's frame, so
+            // the offsets and distances stay as written (#34880 review).
+            solidcraft_doc::hole_reference::carry_datums(&mut f.kind, &delta);
             // A Form that follows its source is rebuilt from it where the target component sees it.
             if let (FeatureKind::Form { definition, .. }, FeatureKind::Form { definition: was, .. }) = (&mut f.kind, &old.kind)
                 && was.pipe.as_ref().is_some_and(|pipe| pipe.follow_path)

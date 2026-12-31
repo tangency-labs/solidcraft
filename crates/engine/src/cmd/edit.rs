@@ -3589,7 +3589,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // A hole's `direction: null` (#24113): back to the way a hole made without a `direction` drills, against the
     // outward normal of the face its position lies on, kept as numbers like any direction.
-    if clear_direction && let FeatureKind::Hole { position, at, direction, .. } = &mut nf.kind {
+    if clear_direction && let FeatureKind::Hole { position, at, .. } = &nf.kind {
         if unbuilt_before {
             return Err(picks_past_marker(cmd, &f.name, "the face the hole starts on"));
         }
@@ -3598,39 +3598,32 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             Some(exprs) => {
                 let mut v = [0.0; 3];
                 for (slot, e) in v.iter_mut().zip(exprs.iter()) {
-                    *slot = crate::cmd::features::typed_value(&s.doc, e, solidcraft_doc::expr::Kind::Length)
-                        .map_err(|err| bad(cmd, format!("`at`: {err}")))?;
+                    *slot = super::features::built_length(s, e).map_err(|err| bad(cmd, format!("`at`: {err}")))?;
                 }
                 v.into()
             }
             None => position.0,
         };
-        // The bodies whose faces decide, as `solid.hole` chooses them: those named, every body for
-        // `*`, else the bodies a pick at the position met.
+        // The bodies whose faces decide are those the hole is evaluated on: the ones it names and
+        // those its target features make, every
+        // body for `*`, and for a hole that names none those it cuts by default, not another
+        // component's body with a face through the position (#34880 review). Pinned by
+        // `resetting_the_direction_of_a_hole_naming_no_body_reads_the_face_of_the_body_it_cuts`.
         let st = s.model.state_before(id);
-        let scope: Vec<String> = if nf.participants.iter().any(|b| b == "*") {
-            Vec::new()
-        } else if !nf.participant_features.is_empty() {
-            let mut names = nf.participants.clone();
-            for fid in &nf.participant_features {
-                for name in st.feature_body_names(fid.0) {
-                    if !names.iter().any(|n| n == name) {
-                        names.push(name.to_string());
-                    }
-                }
-            }
-            names
-        } else if nf.participants.is_empty() {
-            super::features::picked_bodies(s, spot).unwrap_or_default()
-        } else {
-            nf.participants.clone()
-        };
+        let scope = if nf.participants.iter().any(|b| b == "*") { Vec::new() } else { solidcraft_doc::hole_reference::reference_scope(&st, &nf) };
+        // A hole from the air keeps its position in its component's frame: the bodies where that
+        // component sees them (#34880 review).
+        let st = solidcraft_doc::hole_reference::reference_state(&s.doc, &st, &nf.kind, nf.component);
         let face = solidcraft_doc::hole_direction_at(&st, spot, &scope);
-        *direction = solidcraft_doc::dir_expr(face.ok_or_else(|| bad(cmd, "no face at the hole's position, so it has no normal to drill along"))?);
+        let normal = solidcraft_doc::dir_expr(face.ok_or_else(|| bad(cmd, "no face at the hole's position, so it has no normal to drill along"))?);
+        if let FeatureKind::Hole { direction, .. } = &mut nf.kind {
+            *direction = normal;
+        }
     }
     // New reference edges for a hole (#37), or reference edges re-sent: the names of the edges there now.
     if let (FeatureKind::Hole { references: a, position, .. }, FeatureKind::Hole { references: b, .. }) = (&nf.kind, &f.kind) {
-        let edges = |r: &[solidcraft_doc::HoleReference]| r.iter().map(|x| x.edge.0).collect::<Vec<_>>();
+        // An edge swapped for a datum of the design at the same point is a new reference too.
+        let edges = |r: &[solidcraft_doc::HoleReference]| r.iter().map(|x| (x.edge.0, x.datum)).collect::<Vec<_>>();
         if edges(a) != edges(b) || sets_path(set, "references") {
             if a.is_empty() {
                 nf.edge_names.clear();
@@ -3638,22 +3631,35 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(picks_past_marker(cmd, &f.name, "reference edges"));
             } else {
                 s.flush_deferred_edits();
-                nf.edge_names = solidcraft_doc::hole_reference::resent_reference_edge_names(
-                    &s.model.state_before(id),
-                    position.0,
-                    &edges(a),
-                    &edges(b),
-                    &f.edge_names,
-                );
+                // measured on the bodies the hole is evaluated on: for one that names none, those it
+                // cuts by default, not every body (#34880 review)
+                let st = s.model.state_before(id);
+                let scope = solidcraft_doc::hole_reference::reference_scope(&st, &nf);
+                let st = solidcraft_doc::hole_reference::reference_state(&s.doc, &st, &nf.kind, nf.component);
+                nf.edge_names = solidcraft_doc::hole_reference::resent_reference_names(&st, position.0, a, b, &f.edge_names, &scope);
             }
         }
+    }
+    // The origin and the axes place a cylinder or a cone by a base given as numbers, as
+    // `solid.cylinder` and `solid.cone` require when it is made: an edit that puts a base of
+    // formulas beside one is refused the same way, so neither path stores the pair (#34880
+    // review). Beside reference edges alone the pair is kept: 0.70.0 stored it, and an edit that
+    // sets neither, such as a new radius, is not about it. Pinned by
+    // `a_cylinder_whose_base_holds_a_formula_beside_edges_can_be_edited`.
+    if let FeatureKind::Cylinder { references, base, .. } | FeatureKind::Cone { references, base, .. } = &nf.kind
+        && (sets_path(set, "base") || sets_path(set, "references"))
+        && references.iter().any(|r| r.datum.is_some())
+        && !base.iter().all(|e| e.trim().parse::<f64>().is_ok_and(f64::is_finite))
+    {
+        let what = if matches!(nf.kind, FeatureKind::Cone { .. }) { "cone" } else { "cylinder" };
+        return Err(bad(cmd, format!("`references` place a {what} by its `base` given as numbers, not length expressions")));
     }
     // New reference edges for a cylinder (#6380) or a cone (#24230), or reference edges re-sent:
     // likewise.
     if let (FeatureKind::Cylinder { references: a, base, .. }, FeatureKind::Cylinder { references: b, .. })
     | (FeatureKind::Cone { references: a, base, .. }, FeatureKind::Cone { references: b, .. }) = (&nf.kind, &f.kind)
     {
-        let edges = |r: &[solidcraft_doc::HoleReference]| r.iter().map(|x| x.edge.0).collect::<Vec<_>>();
+        let edges = |r: &[solidcraft_doc::HoleReference]| r.iter().map(|x| (x.edge.0, x.datum)).collect::<Vec<_>>();
         if edges(a) != edges(b) || sets_path(set, "references") {
             if a.is_empty() {
                 nf.edge_names.clear();
@@ -3661,9 +3667,10 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(picks_past_marker(cmd, &f.name, "reference edges"));
             } else {
                 s.flush_deferred_edits();
-                let at = solidcraft_doc::hole_reference::base_point(base);
-                nf.edge_names =
-                    solidcraft_doc::hole_reference::resent_reference_edge_names(&s.model.state_before(id), at, &edges(a), &edges(b), &f.edge_names);
+                let st = s.model.state_before(id);
+                let scope = solidcraft_doc::hole_reference::reference_scope(&st, &nf);
+                let at = solidcraft_doc::hole_reference::base_point(&s.doc, base).unwrap_or(cad_values::Vec3::ZERO);
+                nf.edge_names = solidcraft_doc::hole_reference::resent_reference_names(&st, at, a, b, &f.edge_names, &scope);
             }
         }
     }
@@ -3771,6 +3778,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         name_morph_references_on_their_new_bodies(s, &f, &mut nf, unbuilt_before)?;
     }
+    // The datum frames first, so the checks below place a moved hole where it is, not at the
+    // design origin (#34880 review); kept again below for every other edit.
+    keep_datum_frames(&f.kind, &mut nf.kind);
     // Hole edits refuse out-of-range drill tip angles (#9088), matching `solid.hole` while leaving
     // saved designs untouched when evaluated directly.
     if matches!(nf.kind, FeatureKind::Hole { .. })
@@ -3911,6 +3921,14 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         s.pending_joint_bases = pending_bases;
+    }
+    // Every edit, with or without names: the command cannot send the frame back, nor the side.
+    keep_datum_frames(&f.kind, &mut nf.kind);
+    if let (FeatureKind::Hole { references: before, .. }, FeatureKind::Hole { references: now, .. })
+    | (FeatureKind::Cylinder { references: before, .. }, FeatureKind::Cylinder { references: now, .. })
+    | (FeatureKind::Cone { references: before, .. }, FeatureKind::Cone { references: now, .. }) = (&f.kind, &mut nf.kind)
+    {
+        solidcraft_doc::hole_reference::keep_axis_sides(before, now);
     }
     // An extrude's To or From point sent again as it was saved may lie on no face by now, the part
     // having changed size: it still means the face it was saved on. A point on another face picks
@@ -5776,7 +5794,11 @@ fn input_keys(kind: &FeatureKind, edge_names: &[String]) -> Vec<(String, solidcr
     if let FeatureKind::Hole { references, .. } | FeatureKind::Cylinder { references, .. } | FeatureKind::Cone { references, .. } = kind {
         // The walk emits each distance, then the two offsets for a circular reference.
         let reference_keys = references.iter().enumerate().flat_map(|(i, reference)| {
-            let edge = edge_token(edge_names, i, reference.edge.0);
+            // A datum is named by what it is: every datum stores the origin as its point.
+            let edge = match reference.datum {
+                Some(datum) => format!("datum:{datum:?}"),
+                None => edge_token(edge_names, i, reference.edge.0),
+            };
             let fields: &[&str] = if reference.circle.is_some() { &["circle.distance", "circle.x", "circle.y"] } else { &["distance"] };
             fields.iter().map(move |field| format!("reference.edge{edge}.{field}"))
         });
@@ -5942,12 +5964,40 @@ const JOINT_OF_REACH: &str = ".reach in ";
 /// Whether [`matching_input_names`] resolves missing edge names of `f` against the model before
 /// it, which in a deferred batch run must first evaluate the edits before it.
 fn input_names_read_model(f: &Feature) -> bool {
-    let missing = |refs: &[solidcraft_doc::HoleReference]| (0..refs.len()).any(|i| f.edge_names.get(i).is_none_or(String::is_empty));
+    let missing = |refs: &[solidcraft_doc::HoleReference]| missing_edge_name(f, refs);
     match &f.kind {
         FeatureKind::SheetFlange { .. } => f.edge_names.is_empty(),
         FeatureKind::Hole { references, .. } | FeatureKind::Cylinder { references, .. } | FeatureKind::Cone { references, .. } => missing(references),
         _ => false,
     }
+}
+
+/// The frame a Move into a placed component gave a hole's, cylinder's or cone's origin and axis
+/// references (`datum_frame`) is kept through an edit that names the same datums: the command
+/// that sends them back cannot carry it, and without it the feature would leave its place.
+fn keep_datum_frames(old: &FeatureKind, new: &mut FeatureKind) {
+    let (FeatureKind::Hole { references: before, .. }
+    | FeatureKind::Cylinder { references: before, .. }
+    | FeatureKind::Cone { references: before, .. }) = old
+    else {
+        return;
+    };
+    let (FeatureKind::Hole { references, .. } | FeatureKind::Cylinder { references, .. } | FeatureKind::Cone { references, .. }) = new else {
+        return;
+    };
+    // A datum the edit adds takes the frame its feature's other datums have: a Move moves them
+    // all, so a later Move composes onto one frame, and the hole's place cannot depend on which
+    // reference comes first (#34880 review).
+    let any = before.iter().find_map(|b| b.datum.and(b.datum_frame));
+    for r in references.iter_mut().filter(|r| r.datum.is_some() && r.datum_frame.is_none()) {
+        r.datum_frame = before.iter().find(|b| b.datum == r.datum).and_then(|b| b.datum_frame).or(any);
+    }
+}
+
+/// Whether a reference edge of `f` other than a datum has no stored name: a datum has none to
+/// recover, and is keyed by what it is ([`input_keys`]).
+fn missing_edge_name(f: &Feature, refs: &[solidcraft_doc::HoleReference]) -> bool {
+    refs.iter().enumerate().any(|(i, r)| r.datum.is_none() && f.edge_names.get(i).is_none_or(String::is_empty))
 }
 
 /// Take out of the configuration table what is about inputs feature `old` had before its edit and has no more
@@ -5965,18 +6015,24 @@ pub(super) fn matching_input_names(s: &Session, old: &Feature, new: &Feature) ->
     // Older designs can have reference picks without stored edge names. Resolve the missing
     // names against the same model as the edit so both sides identify the edge the same way.
     let edge_names = |f: &solidcraft_doc::Feature| -> Vec<String> {
-        let missing = |refs: &[solidcraft_doc::HoleReference]| (0..refs.len()).any(|i| f.edge_names.get(i).is_none_or(String::is_empty));
+        let missing = |refs: &[solidcraft_doc::HoleReference]| missing_edge_name(f, refs);
         let mut resolved = match &f.kind {
             FeatureKind::SheetFlange { edges, body, .. } if f.edge_names.is_empty() => {
                 let points: Vec<_> = edges.iter().map(|e| e.point.0).collect();
                 return solidcraft_doc::sheet::sheet_edge_names_for(&s.doc, &s.model.state_before(old.id), body, f.component, &points);
             }
+            // the body found from the real edges alone, as the refreshed names find it, so a
+            // datum's point cannot pull it to another body (#34880 review)
             FeatureKind::Hole { references, position, .. } if missing(references) => {
-                let points: Vec<_> = references.iter().map(|reference| reference.edge.0).collect();
-                solidcraft_doc::hole_reference::reference_edge_names(&s.model.state_before(old.id), position.0, &points)
+                let st = s.model.state_before(old.id);
+                let scope = solidcraft_doc::hole_reference::reference_scope(&st, f);
+                let st = solidcraft_doc::hole_reference::reference_state(&s.doc, &st, &f.kind, f.component);
+                solidcraft_doc::hole_reference::reference_names(&st, position.0, references, &scope)
             }
             FeatureKind::Cylinder { references, base, .. } | FeatureKind::Cone { references, base, .. } if missing(references) => {
-                solidcraft_doc::hole_reference::cylinder_edge_names(&s.model.state_before(old.id), base, references)
+                let st = s.model.state_before(old.id);
+                let scope = solidcraft_doc::hole_reference::reference_scope(&st, f);
+                solidcraft_doc::hole_reference::cylinder_edge_names(&s.doc, &st, base, references, &scope)
             }
             _ => return f.edge_names.clone(),
         };
@@ -7896,6 +7952,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         }
         *corners = saved;
     }
+    keep_datum_frames(&old.kind, &mut new.kind);
     let mut param_names = matching_input_names(s, &old, &new);
     for (i, name) in param_names.iter_mut().enumerate() {
         if name.is_empty() {
