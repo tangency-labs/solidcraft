@@ -667,7 +667,7 @@ impl Sketch {
     /// equation curve's points stay where its formulas place them: picked, they are refused,
     /// and at the place of a picked point they are left behind.
     pub fn move_drawn_points(&mut self, moves: &[(String, usize, Vec3)]) -> Result<usize> {
-        let formulas = self.equation_wires();
+        let formulas: std::collections::HashSet<&str> = self.equation_wires().collect();
         let mut targets: Vec<(WireSpace, Vec3, Vec3)> = Vec::new();
         for (wire, index, to) in moves {
             if !in_range3(*to) {

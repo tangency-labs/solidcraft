@@ -1751,7 +1751,7 @@ impl Sketch {
     /// Whether a fit point is fixed, itself or through the points joined to it. A 3D equation
     /// curve's points are: its formulas place them.
     pub fn wire_point_fixed(&self, p: &WirePoint) -> bool {
-        let formulas = self.equation_wires();
+        let formulas: HashSet<&str> = self.equation_wires().collect();
         // The points reached, in walk order.
         let mut joined = vec![p];
         // The index, built the first time the walk goes past the direct scans, and the points it
@@ -1957,7 +1957,7 @@ impl Sketch {
         // Whether an equation's formulas place each point: it is fixed there, as a plane
         // equation curve's points are (#45530).
         let mut placed: Vec<bool> = Vec::new();
-        let formulas = self.equation_wires();
+        let formulas: HashSet<&str> = self.equation_wires().collect();
         for w in self.wires.iter().filter(|w| w.link.is_none() && !w.fit.is_empty()) {
             first.insert(w.id.clone(), (positions.len(), w.fit.len()));
             positions.extend(&w.fit);

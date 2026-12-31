@@ -716,6 +716,33 @@ fn a_3d_curve_a_line_is_joined_to_stays_on_its_formulas() {
     joined(&s, 12.0);
 }
 
+/// A 3D equation curve's points are fixed by its formulas, so Fix adds nothing to them and Unfix is
+/// refused, as on a plane equation curve (#45530). A line's end joined to the curve is fixed there,
+/// and the refusal to move it says how to free it: with the coincident constraint gone it moves.
+#[test]
+fn fix_adds_nothing_to_a_3d_equation_curve_and_a_joined_end_says_how_to_free_it() {
+    let mut s = Session::default();
+    let id = helix(&mut s, "10 mm");
+    run(&mut s, "sketch.edit", json!({"sketch": "S"}));
+    let r = run(&mut s, "sketch.constraint.fix", json!({"entity": id, "fixed": true}));
+    assert_eq!((&r["result"]["fixed"], &r["result"]["changed"]), (&json!(true), &json!(0)), "{r}");
+    assert!(solved(&s).wire_constraints.is_empty());
+    // Without `fixed` the command turns over what is there: all fixed, so it would release them.
+    for params in [json!({"entity": id, "fixed": false}), json!({"entity": format!("{id}.start")})] {
+        let why = s.execute("sketch.constraint.fix", &params).unwrap_err().to_string();
+        assert!(why.contains("placed by its equation") && why.contains("cannot be released"), "{why}");
+    }
+    let line = run(&mut s, "sketch.line3d", json!({"points": [[30, 0, 0], [40, 0, 0]]}))["curves"][0].as_str().unwrap().to_string();
+    let joint = run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{id}.start"), "b": format!("{line}.start")}));
+    let away = json!({"wire": line, "index": 0, "to": [30, 5, 0]});
+    let why = s.execute("sketch.move3d", &away).unwrap_err().to_string();
+    assert!(why.contains("equation curve") && why.contains("delete its coincident constraint"), "{why}");
+    run(&mut s, "sketch.delete", json!({"entities": [joint["constraint"]]}));
+    run(&mut s, "sketch.move3d", away);
+    assert!(wire_points(&s, &line)[0].dist(Vec3::new(30.0, 5.0, 0.0)) < 1e-9);
+    assert!(wire_points(&s, &id)[0].dist(Vec3::new(10.0, 0.0, 0.0)) < 1e-9);
+}
+
 /// A construction point on a 3D equation curve's fit point, named by its index (`curve:index`),
 /// stays at the same place along the curve when a parameter change takes the curve out of its
 /// tolerance (#29376): the curve keeps its points, so the index is still the same value of `t`.
