@@ -1,1 +1,0 @@
-offset: a step lowered onto its foot fillet is built as in 0.75.0 again (#42776)
