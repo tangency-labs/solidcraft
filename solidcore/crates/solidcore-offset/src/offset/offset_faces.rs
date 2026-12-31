@@ -6814,6 +6814,7 @@ impl OffsetFacesExecutive {
                 b.refresh_cached_topology();
                 // (not in the fork, tangency-labs/solidcraft#39443) the blends of the groups still
                 // to come off, under the ids they have now
+                let as_marked = blends.to_vec();
                 for rb in blends.iter_mut().filter(|x| !x.taken_off) {
                     rb.renumber(|e| back.get_at(out.get_at(Some(e)).ok()?).ok()?);
                 }
@@ -6826,6 +6827,11 @@ impl OffsetFacesExecutive {
                         continue;
                     };
                     let mut marked = x.clone();
+                    // as many rails as were marked, not as the copy still knows
+                    if let Some(was) = as_marked.get(i) {
+                        marked.rails = was.rails;
+                        marked.rail_pieces.clone_from(&was.rail_pieces);
+                    }
                     if marked.find_waiting(b, i)? {
                         *x = marked;
                     } else {
