@@ -47170,7 +47170,11 @@ fn eval_feature_kind(
                 })
             };
             let (imp, digest) = match prepared_import {
-                Some((imp, digest)) => (imp.clone(), digest.clone()),
+                Some((imp, digest)) => {
+                    // Read ahead of this step, outside it.
+                    kernel::noted_again(imp);
+                    (imp.clone(), digest.clone())
+                }
                 None => match read() {
                     Ok(read) => read,
                     // The file gives nothing now: the import stays as it was.

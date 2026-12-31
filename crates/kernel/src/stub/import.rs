@@ -222,6 +222,9 @@ pub fn step_import(text: &str) -> Result<StepImport> {
     unread("STEP import")
 }
 
+/// What the kernels say of the bodies of `import`, said to the work under way: nothing, no kernel read them.
+pub fn noted_again(_import: &StepImport) {}
+
 /// [`step_import`] without the check of its parts: refused.
 ///
 /// # Errors

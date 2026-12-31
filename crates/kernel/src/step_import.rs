@@ -1,5 +1,5 @@
 //! Reading STEP text, as `solidcraft_kernel::step_import` and its variants: by the kernel the work runs
-//! on where it has a reader of its own ([`solidcraft_kernel_api::StepImporter`]), else by solidcore's. In
+//! on where the program has a reader for it ([`solidcraft_kernel_api::StepImporter`]), else by solidcore's. In
 //! a design that runs on a kernel with no reader the import is refused, naming that kernel: solidcore's
 //! bodies would be bodies of the wrong kernel.
 
@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use solidcraft_kernel_api::asked::{active_for, held_to, noted, noting};
 use solidcraft_kernel_api::import::nodes;
-use solidcraft_kernel_api::{HeldKernel, StepNode, StepReadMode, StepSource};
+use solidcraft_kernel_api::{HeldKernel, StepNode, StepRead, StepReadMode, step_importer_of};
 use solidcraft_kernel_solidcore as adapter;
 
 use crate::{Result, StepImport};
@@ -31,8 +31,8 @@ struct Recent {
 static RECENT: Mutex<Vec<Recent>> = Mutex::new(Vec::new());
 
 /// The kernel, a hash of everything that decides what it reads, and the text's length.
-fn key_of(kernel: &dyn HeldKernel, source: &StepSource<'_>) -> (&'static str, u64, usize) {
-    let StepSource { text, body_index, mode, kept, heal, workers: _ } = *source;
+fn key_of(kernel: &dyn HeldKernel, text: &str, how: &StepRead<'_>) -> (&'static str, u64, usize) {
+    let StepRead { body_index, mode, kept, heal, workers: _ } = *how;
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (kernel.version(), text, body_index, mode, heal, solidcraft_kernel_api::rigor::rigor()).hash(&mut h);
     kept.map(|kept| nodes(kept).iter().map(|node| node.items.clone()).collect::<Vec<_>>()).hash(&mut h);
@@ -49,30 +49,36 @@ fn remember(key: (&'static str, u64, usize), import: &Arc<StepImport>, small: bo
     recent.retain(|r| r.import.strong_count() > 0);
 }
 
+/// What the kernels say of the bodies of `import`, said to the work under way: a reading that is kept, or
+/// was made ahead of the work, says it to that work too.
+pub fn noted_again(import: &StepImport) {
+    adapter::adopt::noted_again(import);
+}
+
 /// The import by the reader of the kernel the work runs on; `None` where solidcore's reads it.
-fn by_its_kernel(source: &StepSource<'_>) -> Option<Result<Arc<StepImport>>> {
+fn by_its_kernel(text: &str, how: &StepRead<'_>) -> Option<Result<Arc<StepImport>>> {
     let kernel = active_for(WHAT)?;
     // A kernel that is only asked for single operations need not read files.
-    if kernel.step_importer().is_none() && held_to().is_none() {
+    if step_importer_of(kernel.backend()).is_none() && held_to().is_none() {
         return None;
     }
-    let key = key_of(&*kernel, source);
+    let key = key_of(&*kernel, text, how);
     let kept = RECENT.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|r| r.key == key).and_then(|r| r.import.upgrade());
     if let Some(import) = kept {
-        adapter::adopt::noted_again(&import);
+        noted_again(&import);
         return Some(Ok(import));
     }
-    let made = crate::held_kernel::ask(WHAT, |k| k.step_importer().map(|reader| reader.read(source)))?;
+    let made = crate::held_kernel::ask(WHAT, |k| step_importer_of(k.backend()).map(|reader| reader.read(&text, how)))?;
     Some(made.and_then(adapter::adopt::imported).map(|import| {
         let import = Arc::new(import);
-        remember(key, &import, source.text.len() <= KEEP_SMALL_BYTES);
+        remember(key, &import, text.len() <= KEEP_SMALL_BYTES);
         import
     }))
 }
 
-fn source<'a>(text: &'a str, body_index: Option<usize>, mode: StepReadMode, kept: Option<&'a [StepNode]>, workers: Option<usize>) -> StepSource<'a> {
+fn how(body_index: Option<usize>, mode: StepReadMode, kept: Option<&[StepNode]>, workers: Option<usize>) -> StepRead<'_> {
     let workers = workers.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, std::num::NonZero::get)).max(1);
-    StepSource { text, body_index, mode, kept, heal: crate::heals_tolerance_defects(), workers }
+    StepRead { body_index, mode, kept, heal: crate::heals_tolerance_defects(), workers }
 }
 
 /// [`adapter::step_import`], by the kernel the work runs on.
@@ -80,7 +86,7 @@ fn source<'a>(text: &'a str, body_index: Option<usize>, mode: StepReadMode, kept
 /// # Errors
 /// The text does not read, or that kernel has no reader.
 pub fn step_import(text: &str) -> Result<StepImport> {
-    match by_its_kernel(&source(text, None, StepReadMode::default(), None, None)) {
+    match by_its_kernel(text, &how(None, StepReadMode::default(), None, None)) {
         Some(import) => import.map(Arc::unwrap_or_clone),
         None => adapter::step_import(text),
     }
@@ -91,7 +97,7 @@ pub fn step_import(text: &str) -> Result<StepImport> {
 /// # Errors
 /// As [`step_import`].
 pub fn step_import_unchecked(text: &str) -> Result<StepImport> {
-    match by_its_kernel(&source(text, None, StepReadMode::default(), None, None)) {
+    match by_its_kernel(text, &how(None, StepReadMode::default(), None, None)) {
         Some(import) => import.map(Arc::unwrap_or_clone),
         None => adapter::step_import_unchecked(text),
     }
@@ -118,7 +124,7 @@ pub fn step_import_selection_shared(text: &str, body_index: Option<usize>) -> Re
 /// # Errors
 /// As [`step_import`].
 pub fn step_import_selection_shared_mode(text: &str, body_index: Option<usize>, mode: StepReadMode) -> Result<Arc<StepImport>> {
-    by_its_kernel(&source(text, body_index, mode, None, None)).unwrap_or_else(|| adapter::step_import_selection_shared_mode(text, body_index, mode))
+    by_its_kernel(text, &how(body_index, mode, None, None)).unwrap_or_else(|| adapter::step_import_selection_shared_mode(text, body_index, mode))
 }
 
 /// [`adapter::step_import_of_design`], by the kernel the work runs on.
@@ -134,11 +140,11 @@ pub fn step_import_of_design(
 ) -> Result<Arc<StepImport>> {
     // As a new import first: the command that read the file reads it so, and that reading is taken here.
     // Where another reading takes its place, what its kernel said of it goes too.
-    let (first, notes) = noting(|| by_its_kernel(&source(text, body_index, read, None, workers)));
+    let (first, notes) = noting(|| by_its_kernel(text, &how(body_index, read, None, workers)));
     if let Some(Ok(import)) = &first
         && body_index.is_none()
         && import.chose_other_shapes_than(saved)
-        && let Some(as_saved) = by_its_kernel(&source(text, None, read, Some(saved), workers))
+        && let Some(as_saved) = by_its_kernel(text, &how(None, read, Some(saved), workers))
     {
         return as_saved;
     }
@@ -159,8 +165,7 @@ pub fn step_import_shared_with_workers(text: &str, workers: usize) -> Result<Arc
 /// # Errors
 /// As [`step_import`].
 pub fn step_import_shared_with_workers_mode(text: &str, workers: usize, mode: StepReadMode) -> Result<Arc<StepImport>> {
-    by_its_kernel(&source(text, None, mode, None, Some(workers)))
-        .unwrap_or_else(|| adapter::step_import_shared_with_workers_mode(text, workers, mode))
+    by_its_kernel(text, &how(None, mode, None, Some(workers))).unwrap_or_else(|| adapter::step_import_shared_with_workers_mode(text, workers, mode))
 }
 
 /// [`adapter::forget_recent_step_imports`], those other kernels read too.
@@ -192,7 +197,7 @@ impl StepReading {
     /// # Errors
     /// As [`step_import`].
     pub fn new_selection(text: &str, body_index: Option<usize>) -> Result<StepReading> {
-        Ok(StepReading(match by_its_kernel(&source(text, body_index, StepReadMode::default(), None, None)) {
+        Ok(StepReading(match by_its_kernel(text, &how(body_index, StepReadMode::default(), None, None)) {
             Some(import) => Reading::Read(import?),
             None => Reading::Solidcore(adapter::StepReading::new_selection(text, body_index)?),
         }))
@@ -242,46 +247,75 @@ impl StepReading {
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_kernel_api::{BackendError, BackendId, CheckedInRead, Exported, HeldBody, HeldImport, Note, PartShape, StepImporter, Vec3};
+    use solidcraft_kernel_api::{
+        BackendError, BackendId, CheckedInRead, Exported, HeldBody, HeldImport, Note, PartShape, ReadBody, ReadForm, StepImporter, StepSource, Vec3,
+        register_step_importer,
+    };
     use solidcraft_kernel_probe::{NAME, ProbeBox, ProbeKernel};
 
     use super::*;
     use crate::held_kernel::{WorkKernel, with};
-    use crate::{Body, KernelError, box_solid, sphere, step_export};
+    use crate::{Body, FacePaint, KernelError, Paint, box_solid, sphere, step_export};
 
-    /// The probe with something to say of each body it reads, or without the topology of its bodies.
-    #[derive(Debug)]
+    /// The probe with something to say of each body it reads, without the topology of its bodies, with
+    /// colours, or with a part of triangles.
+    #[derive(Clone, Copy, Debug)]
     enum Reads {
         Noting,
         NoTopology,
         OtherShapes,
+        Painted,
+        Triangles,
+    }
+
+    impl Reads {
+        /// Work on this kernel, in a program that has its reader.
+        fn work(self) -> WorkKernel {
+            register_step_importer(self.backend(), Arc::new(self));
+            WorkKernel::only(Arc::new(self))
+        }
     }
 
     impl HeldKernel for Reads {
         fn backend(&self) -> BackendId {
-            BackendId(NAME)
-        }
-
-        fn version(&self) -> Option<String> {
-            Some(format!("{self:?}"))
-        }
-
-        fn step_importer(&self) -> Option<&dyn StepImporter> {
-            Some(self)
+            BackendId(match self {
+                Reads::Noting => "noting",
+                Reads::NoTopology => "no topology",
+                Reads::OtherShapes => "other shapes",
+                Reads::Painted => "painted",
+                Reads::Triangles => "triangles",
+            })
         }
     }
 
     impl StepImporter for Reads {
-        fn read(&self, source: &StepSource<'_>) -> std::result::Result<HeldImport, BackendError> {
-            let mut import = ProbeKernel.read(source)?.with_bodies(CheckedInRead, |body| {
+        fn read(&self, source: &dyn StepSource, how: &StepRead<'_>) -> std::result::Result<HeldImport, BackendError> {
+            let mut import = ProbeKernel.read(source, how)?.with_bodies(CheckedInRead, |body| {
+                let ReadForm::Held(body) = body.form else { return Ok(body) };
                 let [min, max] = body.bounds().unwrap();
-                let text = source.kept.map_or("a note", |_| "a note on the design's shapes").into();
+                let text = how.kept.map_or("a note", |_| "a note on the design's shapes").into();
                 let read = ProbeBox::new(min, max).unwrap().noting(vec![Note { text, at: vec![] }]);
-                Ok::<_, BackendError>(match self {
-                    Reads::NoTopology => Arc::new(Bare(read)) as Arc<dyn HeldBody>,
-                    _ => Arc::new(read),
+                let form = match self {
+                    Reads::NoTopology => ReadForm::Held(Arc::new(Bare(read))),
+                    Reads::Triangles => ReadForm::Mesh {
+                        points: [min, [max[0], min[1], min[2]], [min[0], max[1], min[2]], [min[0], min[1], max[2]]]
+                            .map(|[x, y, z]| Vec3::new(x, y, z))
+                            .to_vec(),
+                        triangles: vec![[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]],
+                    },
+                    _ => ReadForm::Held(Arc::new(read)),
+                };
+                let first = FacePaint { face: 0, color: [0.0, 0.0, 1.0], opacity: 0.5, name: None };
+                Ok::<_, BackendError>(ReadBody {
+                    form,
+                    paint: Some(Paint { opacity: 0.25, faces: vec![first], name: Some("Red".into()), layer: None }),
                 })
             })?;
+            match self {
+                Reads::Painted => import.bodies[0].color = Some([1.0, 0.0, 0.0]),
+                Reads::Triangles => (import.bodies[0].face_origin, import.bodies[0].body.paint) = (vec![], None),
+                _ => {}
+            }
             if matches!(self, Reads::OtherShapes) {
                 // The file names two shapes of the part. A new import takes this one.
                 let items = import.tree[0].items.clone();
@@ -348,7 +382,7 @@ mod tests {
     #[test]
     fn a_file_is_read_by_the_kernel_the_work_runs_on() {
         let text = exported(&[&a_box(10.25)]);
-        let probe = WorkKernel::only(Arc::new(ProbeKernel));
+        let probe = WorkKernel::only(ProbeKernel::that_reads_step());
         let here = step_import_shared(&text).unwrap();
         let there = probe.run(|| step_import_shared(&text)).unwrap();
         assert!(here.bodies[0].body.held_body().is_none_or(|b| b.backend().0 != NAME));
@@ -374,7 +408,7 @@ mod tests {
             (import, notes.into_iter().map(|note| note.text).collect::<Vec<_>>())
         };
         let read = |kernel: Reads| {
-            WorkKernel::only(Arc::new(kernel)).run(|| {
+            kernel.work().run(|| {
                 let command = step_import_shared(&text).unwrap();
                 [of_design(&command.tree), of_design(&[])].map(|(import, notes)| (Arc::ptr_eq(&command, &import), notes))
             })
@@ -388,7 +422,7 @@ mod tests {
     #[test]
     fn a_kept_reading_says_again_what_its_kernel_notes() {
         let text = exported(&[&a_box(14.5)]);
-        let said = WorkKernel::only(Arc::new(Reads::Noting)).run(|| {
+        let said = Reads::Noting.work().run(|| {
             let (first, notes) = noting(|| step_import_shared(&text).unwrap());
             let (again, notes_again) = noting(|| step_import_shared(&text).unwrap());
             assert!(Arc::ptr_eq(&first, &again));
@@ -401,16 +435,53 @@ mod tests {
     #[test]
     fn a_body_without_a_topology_is_refused() {
         let text = exported(&[&a_box(15.5)]);
-        let refused = WorkKernel::only(Arc::new(Reads::NoTopology)).run(|| step_import(&text)).unwrap_err();
+        let refused = Reads::NoTopology.work().run(|| step_import(&text)).unwrap_err();
         assert!(refused.to_string().contains("probe doesn't say of each face of Body1"), "{refused}");
     }
 
     #[test]
     fn a_body_the_kernel_cant_read_is_left_out_by_name() {
         let text = exported(&[&a_box(11.5), &sphere(Vec3::new(90.0, 0.0, 0.0), 4.0).unwrap()]);
-        let read = WorkKernel::only(Arc::new(ProbeKernel)).run(|| step_import(&text)).unwrap();
+        let read = WorkKernel::only(ProbeKernel::that_reads_step()).run(|| step_import(&text)).unwrap();
         assert_eq!((read.bodies.len(), read.report.parts, read.report.issues.len()), (1, 2, 1), "{:?}", read.warnings);
         assert_eq!(step_import(&text).unwrap().bodies.len(), 2);
+    }
+
+    /// The file's colours are on the body, those of a single face on that face though the kernel lists its
+    /// faces in another order, and each face says which of the file's it is.
+    #[test]
+    fn a_body_comes_in_with_the_files_colours_and_faces() {
+        let text = exported(&[&a_box(16.5)]);
+        let first = ProbeKernel.read(&text.as_str(), &how(None, StepReadMode::default(), None, None)).unwrap().bodies[0].face_origin[0];
+        let import = Reads::Painted.work().run(|| step_import(&text)).unwrap();
+        let read = &import.bodies[0];
+        let paint = read.body.paint().unwrap();
+        assert_eq!((read.body.color(), paint.opacity, paint.name.as_deref()), (Some([1.0, 0.0, 0.0]), 0.25, Some("Red")));
+        let painted: Vec<_> = paint.faces.iter().map(|f| (read.face_origin[f.face], f.color, f.opacity)).collect();
+        assert_eq!(painted, [(first, [0.0, 0.0, 1.0], 0.5)]);
+        assert_eq!(
+            read.body.face_sources(),
+            step_import(&text).unwrap().bodies[0]
+                .body
+                .face_sources()
+                .map(|of_file| {
+                    // The same faces of the file, in the order this body has them.
+                    let at = |face: u64| {
+                        of_file.iter().find(|s| matches!(s, Some(crate::FaceSource::Imported { face: f, .. }) if *f == face)).cloned().flatten()
+                    };
+                    read.face_origin.iter().map(|&face| at(face)).collect::<Vec<_>>()
+                })
+                .as_deref()
+        );
+    }
+
+    /// A part the file gives as triangles comes in as a mesh body.
+    #[test]
+    fn a_part_of_triangles_comes_in_as_a_mesh_body() {
+        let text = exported(&[&a_box(17.5)]);
+        let import = Reads::Triangles.work().run(|| step_import(&text)).unwrap();
+        let body = &import.bodies[0].body;
+        assert_eq!((body.is_mesh(), body.is_closed_mesh(), body.triangle_mesh().map(|(_, t)| t.len())), (true, true, Some(4)));
     }
 
     /// Work on a kernel with no reader refuses the file. One that is only asked for single operations
@@ -424,21 +495,30 @@ mod tests {
     }
 
     /// The loopback reads what solidcore reads, held as another kernel's: the same bodies, by name, with
-    /// each face told by the same face of the file, and the same report once solidcore's checks ended.
+    /// each face told by the same face of the file, the same colours, and the same report once solidcore's
+    /// checks ended.
     #[cfg(feature = "backend-loopback")]
     #[test]
     fn a_kernels_own_reader_loses_nothing_of_the_file() {
-        let loopback = WorkKernel::only(Arc::new(solidcraft_kernel_solidcore::loopback::LoopbackKernel));
-        for path in [crate::STEP_PLATE_100_HOLES_PATH, crate::STEP_BLOCK_EDGE_OFF_ITS_FACE_PATH] {
-            let text = std::fs::read_to_string(path).unwrap();
+        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME};
+        register_step_importer(BackendId(NAME), Arc::new(LoopbackKernel));
+        let loopback = WorkKernel::only(Arc::new(LoopbackKernel));
+        let blue = FacePaint { face: 2, color: [0.0, 0.0, 1.0], opacity: 0.5, name: None };
+        let paint = Paint { opacity: 0.25, faces: vec![blue], name: None, layer: None };
+        let coloured = exported(&[&a_box(18.5).with_color(Some([1.0, 0.0, 0.0])).with_paint(Some(paint))]);
+        let files =
+            [crate::STEP_PLATE_100_HOLES_PATH, crate::STEP_BLOCK_EDGE_OFF_ITS_FACE_PATH].map(|path| (path, std::fs::read_to_string(path).unwrap()));
+        for (path, text) in files.into_iter().chain([("coloured", coloured)]) {
             let here = step_import(&text).unwrap();
             let there = loopback.run(|| step_import(&text)).unwrap();
             let said = |import: &StepImport| {
-                let of = |b: &crate::ImportedBody| (b.name.clone(), b.source_item, b.closed, b.file_faces, faces(b));
+                let look = |b: &Body| (b.color(), b.paint().cloned(), b.face_sources().map(<[_]>::to_vec));
+                let of = |b: &crate::ImportedBody| (b.name.clone(), b.source_item, b.closed, b.file_faces, faces(b), look(&b.body));
                 (import.bodies.iter().map(of).collect::<Vec<_>>(), import.tree.clone(), import.warnings.clone(), import.report.issues.clone())
             };
             assert_eq!(said(&there), said(&here), "{path}");
             assert!(!there.bodies.is_empty() && there.bodies.iter().all(|b| b.body.held_body().is_some()), "{path}");
+            assert_eq!(there.bodies[0].body.paint().is_some_and(|p| p.faces.len() == 1), path == "coloured", "{path}");
         }
     }
 }

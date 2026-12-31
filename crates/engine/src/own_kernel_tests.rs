@@ -58,9 +58,59 @@ fn an_inserted_step_file_is_read_by_the_designs_kernel() {
     let state = from.model.state();
     let bodies: Vec<_> = state.bodies.iter().map(|b| &b.body).collect();
     std::fs::write(&path, solidcraft_kernel::step_export(&bodies, "box").unwrap()).unwrap();
+    solidcraft_kernel_probe::ProbeKernel::that_reads_step();
     let mut s = on_the_probe();
     run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
     assert_eq!((not_the_probes(&s), lengths(&s)), (vec![], vec![10.0]));
+}
+
+/// The probe's reader with a note on each body, as a kernel of its own.
+#[derive(Debug)]
+struct NotingReader;
+
+impl solidcraft_kernel::api::HeldKernel for NotingReader {
+    fn backend(&self) -> solidcraft_kernel::api::BackendId {
+        solidcraft_kernel::api::BackendId("noting reader")
+    }
+}
+
+impl solidcraft_kernel::api::StepImporter for NotingReader {
+    fn read(
+        &self,
+        source: &dyn solidcraft_kernel::api::StepSource,
+        how: &solidcraft_kernel::api::StepRead<'_>,
+    ) -> Result<solidcraft_kernel::api::HeldImport, solidcraft_kernel::api::BackendError> {
+        use solidcraft_kernel::api::{CheckedInRead, HeldBody, Note, ReadForm};
+        solidcraft_kernel_probe::ProbeKernel.read(source, how)?.with_bodies(CheckedInRead, |mut body| {
+            if let ReadForm::Held(held) = &body.form {
+                let [min, max] = held.bounds().unwrap();
+                let noting =
+                    solidcraft_kernel_probe::ProbeBox::new(min, max).unwrap().noting(vec![Note { text: "one corner is sharp".into(), at: vec![] }]);
+                body.form = ReadForm::Held(std::sync::Arc::new(noting) as std::sync::Arc<dyn HeldBody>);
+            }
+            Ok(body)
+        })
+    }
+}
+
+/// A design with several STEP files reads them ahead of their steps. What the kernel notes of a body
+/// still stands at the step that brings it in, as it does where the file is read in the step.
+#[test]
+fn an_import_read_ahead_says_what_its_kernel_notes() {
+    use solidcraft_kernel::api::{HeldKernel as _, register_step_importer};
+    register_step_importer(NotingReader.backend(), std::sync::Arc::new(NotingReader));
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::default();
+    std::sync::Arc::make_mut(&mut s.doc).runs_on = RunsOn::only(WorkKernel::only(std::sync::Arc::new(NotingReader)));
+    for width in [31, 32] {
+        let path = dir.path().join(format!("{width}.step"));
+        let mut from = Session::default();
+        run(&mut from, "solid.box", json!({"length": width, "width": 20, "height": 30}));
+        std::fs::write(&path, solidcraft_kernel::step_export(&[&from.model.state().bodies[0].body], "box").unwrap()).unwrap();
+        run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
+    }
+    let noted = |s: &Session| s.model.results.iter().filter(|r| r.warning.as_ref().is_some_and(|w| w.contains("one corner is sharp"))).count();
+    assert_eq!((noted(&s), noted(&Session::new((*s.doc).clone()))), (2, 2), "read in its step, read ahead");
 }
 
 /// The design a file holds is not the open one: opened from a design on the probe, it runs on the
@@ -361,7 +411,7 @@ fn a_new_design_and_an_import_run_on_the_designs_kernel() {
     }
     run(&mut from, "solid.cylinder", json!({"base": [90, 0, 0], "radius": 5, "height": 10}));
     run(&mut from, "file.export", json!({"path": path("block and post.step")}));
-    solidcraft_kernel::held_kernel::with_for_designs(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel), || {
+    solidcraft_kernel::held_kernel::with_for_designs(solidcraft_kernel_probe::ProbeKernel::that_reads_step(), || {
         assert_eq!(Session::default().doc.runs_on.name(), None, "the program's own work");
         let mut s = Session::default();
         run(&mut s, "file.new", json!({"name": "New"}));

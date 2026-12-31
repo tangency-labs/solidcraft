@@ -600,10 +600,6 @@ impl HeldKernel for ProbeKernel {
         Some(VERSION.to_owned())
     }
 
-    fn step_importer(&self) -> Option<&dyn solidcraft_kernel_api::StepImporter> {
-        Some(self)
-    }
-
     fn primitive(&self, p: &Primitive) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         let Primitive::Box { a, b } = p else { return None };
         let (min, max) = ([a.x.min(b.x), a.y.min(b.y), a.z.min(b.z)], [a.x.max(b.x), a.y.max(b.y), a.z.max(b.z)]);

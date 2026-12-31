@@ -315,10 +315,14 @@ fn dress_with(
         name: color.and_then(|_| color_names.get(&item).cloned()),
         layer: None,
     };
-    let body = body.with_color(color).with_paint(Some(paint));
-    let identities =
-        face_origin.iter().map(|face| Some(crate::FaceSource::Imported { item, face: *face, payload_sha256: None, producer: None })).collect();
-    body.with_face_sources(Some(std::sync::Arc::new(identities)))
+    looking(body, color, Some(paint), item, face_origin)
+}
+
+/// `body` in these colours, each face knowing the file face of the item `item` it is (0: none of them).
+pub(crate) fn looking(body: Body, color: Option<[f32; 3]>, paint: Option<crate::Paint>, item: u64, face_origin: &[u64]) -> Body {
+    let imported = |face: u64| crate::FaceSource::Imported { item, face, payload_sha256: None, producer: None };
+    let identities = face_origin.iter().map(|&face| (face != 0).then(|| imported(face))).collect();
+    body.with_color(color).with_paint(paint).with_face_sources(Some(std::sync::Arc::new(identities)))
 }
 
 /// [`dress_with`] the file's colours `paints`.

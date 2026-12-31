@@ -195,14 +195,26 @@ impl LoopbackKernel {
 
 /// solidcore's reader, its bodies held by the loopback once their checks have ended.
 impl solidcraft_kernel_api::StepImporter for LoopbackKernel {
-    fn read(&self, source: &solidcraft_kernel_api::StepSource<'_>) -> Result<solidcraft_kernel_api::HeldImport, BackendError> {
-        let saved = source.kept.unwrap_or_default();
-        let import = match source.kept {
-            Some(_) => crate::step_import_of_design(source.text, Some(source.workers), source.body_index, source.mode, saved),
-            None => crate::step_import_selection_shared_mode(source.text, source.body_index, source.mode),
+    fn read(
+        &self,
+        source: &dyn solidcraft_kernel_api::StepSource,
+        how: &solidcraft_kernel_api::StepRead<'_>,
+    ) -> Result<solidcraft_kernel_api::HeldImport, BackendError> {
+        use solidcraft_kernel_api::{ReadBody, ReadForm};
+        let text = solidcraft_kernel_api::step_import::whole_text(source)?;
+        let import = match how.kept {
+            Some(saved) => crate::step_import_of_design(&text, Some(how.workers), how.body_index, how.mode, saved),
+            None => crate::step_import_selection_shared_mode(&text, how.body_index, how.mode),
         };
         let import = import.and_then(|import| crate::step_in::settled(Arc::unwrap_or_clone(import)))?;
-        import.with_bodies(solidcraft_kernel_api::CheckedInRead, |body| Ok(Self::hold_made(body)))
+        import.with_bodies(solidcraft_kernel_api::CheckedInRead, |body| {
+            let paint = body.paint().cloned();
+            let form = match body.triangle_mesh() {
+                Some((points, triangles)) => ReadForm::Mesh { points: points.to_vec(), triangles: triangles.to_vec() },
+                None => ReadForm::Held(Self::hold_made(body)),
+            };
+            Ok(ReadBody { form, paint })
+        })
     }
 }
 
@@ -235,10 +247,6 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
     fn from_neutral(&self, given: &solidcraft_kernel_api::NeutralBody) -> Option<Result<solidcraft_kernel_api::HandedOver, BackendError>> {
         let read = crate::neutral::from_neutral(given).map_err(BackendError::from);
         Some(read.map(|crossed| crossed.map(|body| Arc::new(Loopback { body }) as Arc<dyn HeldBody>)))
-    }
-
-    fn step_importer(&self) -> Option<&dyn solidcraft_kernel_api::StepImporter> {
-        Some(self)
     }
 
     fn primitive(&self, p: &solidcraft_kernel_api::Primitive) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {

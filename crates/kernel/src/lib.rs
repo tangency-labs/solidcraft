@@ -84,8 +84,9 @@ mod step_import;
 mod unrouted;
 #[cfg(feature = "solidcore")]
 pub use step_import::{
-    StepReading, forget_recent_step_imports, step_import, step_import_of_design, step_import_selection_shared, step_import_selection_shared_mode,
-    step_import_shared, step_import_shared_with_workers, step_import_shared_with_workers_mode, step_import_unchecked,
+    StepReading, forget_recent_step_imports, noted_again, step_import, step_import_of_design, step_import_selection_shared,
+    step_import_selection_shared_mode, step_import_shared, step_import_shared_with_workers, step_import_shared_with_workers_mode,
+    step_import_unchecked,
 };
 /// The stub build's paths of the STEP files the tests share, as the solidcore build names them:
 /// the same files (this crate sits beside crates/kernel-solidcore). Their texts, which the

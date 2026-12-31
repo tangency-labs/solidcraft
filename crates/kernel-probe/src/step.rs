@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use solidcraft_kernel_api::{
-    BackendError, CheckedInRead, HeldBody, HeldImport, ImportIssue, ImportReport, ImportedBody, IssueKind, StepImport, StepImporter, StepNode,
-    StepSource,
+    BackendError, BackendId, CheckedInRead, HeldBody, HeldImport, ImportIssue, ImportReport, ImportedBody, IssueKind, StepImport, StepImporter,
+    StepNode, StepRead, StepSource, register_step_importer, step_import::whole_text,
 };
 
 use crate::{ProbeBox, ProbeKernel, axis_side};
@@ -78,15 +78,25 @@ impl<'a> Entities<'a> {
     }
 }
 
+impl ProbeKernel {
+    /// The probe in a program that has its reader too.
+    #[must_use]
+    pub fn that_reads_step() -> Arc<ProbeKernel> {
+        register_step_importer(BackendId(crate::NAME), Arc::new(ProbeKernel));
+        Arc::new(ProbeKernel)
+    }
+}
+
 impl StepImporter for ProbeKernel {
-    fn read(&self, source: &StepSource<'_>) -> Result<HeldImport, BackendError> {
-        let file = Entities::of(source.text);
+    fn read(&self, source: &dyn StepSource, how: &StepRead<'_>) -> Result<HeldImport, BackendError> {
+        let text = whole_text(source)?;
+        let file = Entities::of(&text);
         let solids: Vec<u64> = file.0.iter().filter(|(_, (name, _))| *name == "MANIFOLD_SOLID_BREP").map(|(id, _)| *id).collect();
         if solids.is_empty() {
             return Err(BackendError::Unsupported("a STEP file with no solid".into()));
         }
         let (mut bodies, mut items, mut issues) = (Vec::new(), Vec::new(), Vec::new());
-        for (at, &solid) in solids.iter().enumerate().filter(|(at, _)| source.body_index.is_none_or(|only| only == *at)) {
+        for (at, &solid) in solids.iter().enumerate().filter(|(at, _)| how.body_index.is_none_or(|only| only == *at)) {
             let name = file.0.get(&solid).and_then(|(_, rest)| rest.split('\'').nth(1)).unwrap_or_default().to_owned();
             let Some((body, mut face_origin)) = file.a_box(solid) else {
                 issues.push(ImportIssue {
@@ -109,7 +119,7 @@ impl StepImporter for ProbeKernel {
                 face_numbers: None,
                 name,
                 common_face_name: None,
-                body: Arc::new(body) as Arc<dyn HeldBody>,
+                body: (Arc::new(body) as Arc<dyn HeldBody>).into(),
                 color: None,
                 path: Vec::new(),
                 instance: None,
