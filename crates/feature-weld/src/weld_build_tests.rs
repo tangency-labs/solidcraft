@@ -6338,11 +6338,11 @@ fn tacks_along_a_spline_foot_are_refused_as_freecurve() {
 
 /// F6 (19 Dec, the app: "the blend could not be certified … (318 spans halved, 322 stations)"
 /// after a long freeze): a fillet a3 along TA20's free-curve (one cubic) web foot builds one bead,
-/// at the origin and laid out at (650, -550) (T348 was refused only away from the origin), each in
-/// well under a second. The kernel's foot proof refused it until its box could widen in both unknowns (W113).
+/// at the origin and laid out at (650, -550) (T348 was refused only away from the origin), each with
+/// little work: the kernel checks for a stop about 130 times (0.15 s), and at 1000 it is stopped. The
+/// kernel's foot proof refused it until its box could widen in both unknowns (W113).
 #[test]
 fn a_fillet_along_a_spline_web_foot_builds_at_and_away_from_the_origin() {
-    let mut times = Vec::new();
     for [ox, oy] in [[0.0, 0.0], [650.0, -550.0]] {
         let plate = block([ox - 50.0, oy - 30.0, -8.0], [ox + 50.0, oy + 30.0, 0.0]);
         let s_curve = |dy: f64, back: bool| {
@@ -6367,12 +6367,11 @@ fn a_fillet_along_a_spline_web_foot_builds_at_and_away_from_the_origin() {
             .expect("a spline foot");
         let p = edges[foot].1[1];
         let s = saved("fillet", &[("a", 3.0)], vec![("line", vec![edge_pick("web", foot, [p.x, p.y, p.z])])], |_| ());
-        let start = std::time::Instant::now();
-        let got = build_weld(&s, &[("web", &web), ("plate", &plate)]);
-        let took = start.elapsed().as_secs_f64();
-        let bodies = got.unwrap_or_else(|e| panic!("at ({ox}, {oy}) after {took:.2} s: {e}")).bodies;
+        // (a count of the kernel's work, not a time, which a loaded machine stretches)
+        let (got, stopped) = solidcraft_kernel::within_polls(1000, || build_weld(&s, &[("web", &web), ("plate", &plate)]));
+        assert!(!stopped, "far more work than it takes at ({ox}, {oy})");
+        let bodies = got.unwrap_or_else(|e| panic!("at ({ox}, {oy}): {e}")).bodies;
         assert_eq!(bodies.len(), 1, "one bead at ({ox}, {oy})");
-        times.push(took);
         // told clear of its web with no intersection made; not of a rib standing across it
         assert!(super::clear::clear(&bodies[0], &web), "clear of its web at ({ox}, {oy})");
         let rib = block([ox - 2.0, oy - 20.0, 0.0], [ox + 2.0, oy + 20.0, 30.0]);
@@ -6384,8 +6383,6 @@ fn a_fillet_along_a_spline_web_foot_builds_at_and_away_from_the_origin() {
         let wedge = profiles::extrude_curves(&wedge, UP, 30.0, true).unwrap();
         assert!(!super::clear::clear(&wedge, &web), "a wedge in the web's bulge at ({ox}, {oy})");
     }
-    // last, so a slow or loaded machine hides no other fault
-    assert!(times.iter().all(|took| *took < 1.0), "seconds at each place: {times:.2?}");
 }
 
 #[test]
