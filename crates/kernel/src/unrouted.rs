@@ -1587,9 +1587,10 @@ mod tests {
         let block = crate::box_solid(v(-10.0, -10.0, 0.0), v(10.0, 10.0, 20.0)).expect("a block");
         let hole = crate::boolean(&block, &bar, BoolOp::Cut).expect("cut").expect("something left");
         // Radius 7 at the bottom to 3 at the top, 5 half way up.
+        let upright = Plane { y: v(0.0, 0.0, 1.0), ..Plane::XZ };
         let half = [Vec2::new(0.0, 0.0), Vec2::new(7.0, 0.0), Vec2::new(3.0, 20.0), Vec2::new(0.0, 20.0)];
         let half = Region2 { outer: Loop2::polygon(&half), holes: vec![] };
-        let cone = crate::revolve(&Plane::XZ, &[half], Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0), std::f64::consts::TAU).expect("a cone").remove(0);
+        let cone = crate::revolve(&upright, &[half], Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0), std::f64::consts::TAU).expect("a cone").remove(0);
         let ball = crate::sphere(v(0.0, 0.0, 10.0), 5.0).expect("a ball");
         // Lines up y at x = 0, on the flat sheet and along the arch's top (z = 0.75 x 8).
         let line = |z: f64| (Curve::Line { start: [0.0, 0.0, z], end: [0.0, 20.0, z] }, [0.0, 1.0], v(0.0, 10.0, z), v(0.0, 1.0, 0.0));
@@ -1613,11 +1614,20 @@ mod tests {
             ("a ball", ball.clone(), ring),
         ] {
             let face = (0..body.face_count()).find(|&f| body.face_count() == 1 || body.planar_face(f).is_none()).expect("its face");
-            let left = body.face_normal_at(face, at).expect("asked").expect("a normal").cross(tangent);
+            let Ok(Some(front)) = body.face_normal_at(face, at) else {
+                wrong.push(format!("{what}: {at} is not on its face {face} of {}", body.face_count()));
+                continue;
+            };
+            let left = front.cross(tangent);
             for side in [CurveSide::Left, CurveSide::Right] {
                 let from = [(curve.clone(), range)];
-                let made = offset_on_face_to(&body, face, OffsetFrom::Curves(&from), 1.0, OffsetToward::Side(side), 1e-5, false)
-                    .unwrap_or_else(|e| panic!("{what}, {side:?}: {e}"));
+                let made = match offset_on_face_to(&body, face, OffsetFrom::Curves(&from), 1.0, OffsetToward::Side(side), 1e-5, false) {
+                    Ok(made) => made,
+                    Err(e) => {
+                        wrong.push(format!("{what}, {side:?}: {e}"));
+                        continue;
+                    }
+                };
                 let (curve, [start, end]) = made.curves.first().expect("a curve");
                 // A point of the offset beside `at`: of a line's its middle, of a ring's its start.
                 let t = if range[1] > 1.0 { *start } else { 0.5 * (start + end) };
