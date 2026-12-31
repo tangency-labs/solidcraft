@@ -801,7 +801,7 @@ impl Net {
     ///
     /// A cancel.
     pub(super) fn jet_near(&self, u: Ivl, v: Ivl, near: Vec3) -> Result<Option<Jet>> {
-        self.jet_as(u, v, Form::Either, self.centred(near))
+        self.jet_as(u, v, Form::Either, Self::centred(near))
     }
 
     /// The point a net's partials are enclosed about ([`Net::jet_near`]): `near` for every
@@ -810,7 +810,7 @@ impl Net {
     /// and for every other rational net (an extrusion of an arc, a quarter of a cylinder): a box
     /// far from the origin is not decided though its surface is the same. `None` (about the
     /// origin) only where `near` is not finite.
-    fn centred(&self, near: Vec3) -> Option<Vec3> {
+    fn centred(near: Vec3) -> Option<Vec3> {
         (near.x.is_finite() && near.y.is_finite() && near.z.is_finite()).then_some(near)
     }
 
@@ -1079,7 +1079,7 @@ impl Net {
     ///
     /// A cancel.
     pub(super) fn jet_as_built(&self, u: Ivl, v: Ivl, near: Vec3) -> Result<Option<Jet>> {
-        self.jet_as_built_about(u, v, self.centred(near))
+        self.jet_as_built_about(u, v, Self::centred(near))
     }
 
     /// [`Net::jet_as_built`] with an explicit centring point `about`.
