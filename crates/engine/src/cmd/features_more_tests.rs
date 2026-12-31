@@ -15726,6 +15726,27 @@ mod dome_emboss {
         assert!(tag.iter().any(|(family, _)| *family == "offset"), "{tag:?}");
     }
 
+    /// A cut through two bodies names the boolean family in its saved tag, as a cut through one
+    /// does: each body is cut on a thread of its own, and what the threads used is the feature's.
+    #[test]
+    fn a_cut_through_two_bodies_names_the_boolean_family() {
+        for bodies in [1, 2] {
+            let mut s = Session::default();
+            for (i, name) in ["A", "B"].into_iter().take(bodies).enumerate() {
+                let corner = [0.0, 0.0, 20.0 * i as f64];
+                let box_ = json!({"corner": corner, "length": 20, "width": 20, "height": 10, "operation": "new", "body_name": name});
+                run(&mut s, "solid.box", box_);
+            }
+            let bore = json!({"base": [10, 10, -5], "axis": [0, 0, 1], "radius": 3, "height": 50, "operation": "cut"});
+            run(&mut s, "solid.cylinder", bore);
+            let want = bodies as f64 * (4000.0 - 90.0 * std::f64::consts::PI);
+            let got = volume(&mut s);
+            assert!((got - want).abs() < 1e-3, "{bodies} bodies: {got}, by hand {want}");
+            let tag = s.model.results.last().and_then(|r| r.result_tag()).unwrap_or_default();
+            assert!(tag.iter().any(|(family, _)| *family == "boolean"), "{bodies} bodies: {tag:?}");
+        }
+    }
+
     /// Over the pole, the dome's emboss is refused by name.
     #[test]
     fn an_emboss_over_a_dome_s_pole_is_refused_by_name() {
