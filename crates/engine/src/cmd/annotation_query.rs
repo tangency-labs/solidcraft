@@ -10,6 +10,7 @@
 //! A datum system, a material modifier and a standard are lists and words here, not a fixed number
 //! of them or a yes or no, so a further standard's need no other reply.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
@@ -44,7 +45,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(QUERY, "Query Annotatio
     .read_only()
     .contract(&CONTRACT)
     .output(output_schema_for::<QueryResult>)
-    .params("on?: {face: a face} | {edge: an edge} | {name: a persistent name, body?, path?}; feature?: id or name of the step that made it; component?: id; plane?: id; kind?: frame|datum|dimension; status?: ok|lost|ambiguous|suppressed|failed|unmeasurable; needs_attention?; members?; limit? (1 to 1000, default 200); offset? → {items: [{id, kind, component, plane, text, standard: {name, from: chosen|units}, status, findings?, …}], total, offset, truncated}: what is required of the model, each requirement once. A wall or a rim of a hole asks about the whole hole: its size, its tolerances and each datum they use, once each (through says which tolerances use it). id (frame/7, datum/5, dimension/4/k1) stays the same when steps move, names change or the design is opened again. A tolerance has characteristic, tolerance_mm, zone, modifiers and datums in order, each with its id; a dimension measures, nominal, upper, lower, unit (mm|deg), fit and role; one on a dimension has of. findings are annotation.check's. One whose face is gone or suppressed stays, and says why; name finds it by the name it was saved with. targets, the faces, edges and corners it is on, has only those not found unless members: true. Read-only.")];
+    .params("on?: {face: a face} | {edge: an edge} | {name: a persistent name, body?, path?}; feature?: id or name of the step that made it; component?: id; plane?: id; kind?: frame|datum|dimension; status?: ok|lost|ambiguous|suppressed|failed|unmeasurable; needs_attention?; members?; limit? (1 to 1000, default 200); offset? → {items: [{id, kind, component, plane, text, standard: {name, from: chosen|units}, status, findings?, …}], total, offset, truncated}: what is required of the model, each requirement once. A wall or a rim of a hole asks about the whole hole: its size, its tolerances and each datum they use, once each (through says which tolerances use it). id (frame/7, datum/5, dimension/4/k1) stays the same when steps move, names change or the design is opened again. A tolerance has characteristic, tolerance_mm, zone, modifiers, filters and datums in order, each with its id; a dimension measures, nominal, upper, lower, unit (mm|deg), fit and role; one on a dimension has of. findings are annotation.check's. One whose face is gone or suppressed stays, and says why; name finds it by the name it was saved with. targets, the faces, edges and corners it is on, has only those not found unless members: true. Dimensions of ordinary sketches are not among the items: annotation.list has them. Read-only.")];
 
 /// An annotation plane with its dimensions as the model has them now.
 struct Host<'a> {
@@ -362,16 +363,18 @@ fn query(s: &mut Session, p: &Value) -> Result<Value> {
     rows.retain(|row| request.plane.is_none_or(|id| id == row.host.plane.id) && request.kind.is_none_or(|kind| kind == row.record.kind()));
     let mut wrong = Findings::new(s);
     if request.status.is_some() || request.needs_attention.is_some() {
-        rows.retain(|row| {
-            let (status, findings) = wrong.of(row);
-            request.status.is_none_or(|wanted| wanted == status) && request.needs_attention.is_none_or(|wanted| wanted != findings.is_empty())
-        });
+        for row in std::mem::take(&mut rows) {
+            let (status, findings) = wrong.of(&row)?;
+            if request.status.is_none_or(|wanted| wanted == status) && request.needs_attention.is_none_or(|wanted| wanted != findings.is_empty()) {
+                rows.push(row);
+            }
+        }
     }
     let total = rows.len();
     let offset = request.offset.map_or(0, |o| usize::try_from(o).unwrap_or(usize::MAX)).min(total);
     let page = usize::try_from(limit).unwrap_or(usize::MAX);
     let items: Vec<RequirementResult> =
-        rows.into_iter().skip(offset).take(page).map(|row| requirement(s, row, &mut wrong, request.members)).collect();
+        rows.into_iter().skip(offset).take(page).map(|row| requirement(s, row, &mut wrong, request.members)).collect::<Result<_>>()?;
     let truncated = offset + items.len() < total;
     serde_json::to_value(QueryResult { items, total, offset, truncated }).map_err(EngineError::from)
 }
@@ -421,22 +424,28 @@ impl<'a> Findings<'a> {
     }
 
     /// How `row` stands and what is wrong with it, its plane's finding first. On a plane that isn't
-    /// found only how the row itself stands is told, as the plane's place now says nothing.
-    fn of(&mut self, row: &Row<'_>) -> (StatusWord, Vec<RequirementFinding>) {
+    /// found only how the row itself stands is told, as the plane's place now says nothing. That a
+    /// plane measures its part as it stood before it was turned is told of its dimensions, and of
+    /// what is on them.
+    fn of(&mut self, row: &Row<'_>) -> Result<(StatusWord, Vec<RequirementFinding>)> {
         let plane = row.host.plane;
-        let (hosted, on) = self.planes.entry(plane.id).or_insert_with(|| {
-            let hosted = plane_finding(self.s, plane);
-            let mut on = on_plane(self.s, plane, &row.host.now, &self.gdt, &mut self.datums).0;
-            if hosted.is_some() {
-                on.retain(|f| standing(f.kind).is_some());
+        let (hosted, on) = match self.planes.entry(plane.id) {
+            Entry::Occupied(known) => known.into_mut(),
+            Entry::Vacant(new) => {
+                let hosted = plane_finding(self.s, plane);
+                let mut on = on_plane(self.s, plane, &row.host.now, &self.gdt, &mut self.datums, None)?.0;
+                if hosted.is_some() {
+                    on.retain(|f| standing(f.kind).is_some());
+                }
+                new.insert((hosted, on))
             }
-            (hosted, on)
-        });
+        };
+        let turned = on.iter().filter(|f| f.kind == CheckKind::TurnedPart && row.record.constraint().is_some());
         let own: Vec<&CheckFinding> = on.iter().filter(|f| row.record.is(f)).collect();
         let status = own.iter().copied().chain(hosted.as_ref()).find_map(|f| standing(f.kind)).unwrap_or(StatusWord::Ok);
         let told = |f: &CheckFinding, on_plane: bool| RequirementFinding { kind: f.kind, why: f.why.clone(), fix: f.fix.clone(), on_plane };
-        let findings = hosted.iter().map(|f| told(f, true)).chain(own.into_iter().map(|f| told(f, false))).collect();
-        (status, findings)
+        let findings = hosted.iter().chain(turned).map(|f| told(f, true)).chain(own.into_iter().map(|f| told(f, false))).collect();
+        Ok((status, findings))
     }
 }
 
@@ -452,11 +461,11 @@ fn standing(kind: CheckKind) -> Option<StatusWord> {
     }
 }
 
-fn requirement(s: &Session, row: Row<'_>, wrong: &mut Findings<'_>, members: bool) -> RequirementResult {
+fn requirement(s: &Session, row: Row<'_>, wrong: &mut Findings<'_>, members: bool) -> Result<RequirementResult> {
     let annotations = &s.doc.annotations;
     let plane = row.host.plane;
     let standard = annotations.standard_in_use(plane.component, &s.doc.units);
-    let (status, findings) = wrong.of(&row);
+    let (status, findings) = wrong.of(&row)?;
     let frames = |ids: &[u64]| -> Vec<String> { ids.iter().map(|id| AnnotationId::Frame(*id).to_string()).collect() };
     let targets = row
         .targets(s)
@@ -497,6 +506,7 @@ fn requirement(s: &Session, row: Row<'_>, wrong: &mut Findings<'_>, members: boo
                 zone: f.zone.shape,
                 modifiers: f.zone.material.into_iter().collect(),
                 projected_height_mm: f.zone.projected_height_mm,
+                filters: f.filters.clone(),
                 datums: (f.datums.iter())
                     .map(|d| DatumUse {
                         letters: d.identifier.clone(),
@@ -507,7 +517,7 @@ fn requirement(s: &Session, row: Row<'_>, wrong: &mut Findings<'_>, members: boo
             });
         }
     }
-    RequirementResult {
+    Ok(RequirementResult {
         id: row.id(),
         kind: row.record.kind(),
         component: plane.component,
@@ -527,7 +537,7 @@ fn requirement(s: &Session, row: Row<'_>, wrong: &mut Findings<'_>, members: boo
         status,
         findings,
         targets,
-    }
+    })
 }
 
 /// Dimension `c`, which reads `value` (mm, or radians for an angle), with its limits.

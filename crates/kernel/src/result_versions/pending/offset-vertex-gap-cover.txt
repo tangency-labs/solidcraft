@@ -1,1 +1,0 @@
-offset: a local operation's body that missed its check at a vertex by rounding only is covered and checked again, so some drafts that were refused now build (#37554)

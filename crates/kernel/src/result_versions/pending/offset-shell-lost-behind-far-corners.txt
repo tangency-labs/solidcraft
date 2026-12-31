@@ -1,1 +1,0 @@
-offset: a shell that loses a piece of its hollow behind the corners of far slots is refused, where the piece was left solid without a message (#37404)
