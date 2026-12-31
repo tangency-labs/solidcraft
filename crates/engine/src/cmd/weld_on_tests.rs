@@ -380,6 +380,31 @@ fn weld_on_a_thread_is_cut_only_when_asked_for() {
     assert_eq!(s.doc.parts[&comp].thread.as_deref(), Some("modeled"));
 }
 
+/// What was added to a part with a cut thread, or to one of typed dimensions, is named before the part is built again. Its own
+/// features are not taken for that.
+#[test]
+fn weld_on_a_change_names_only_what_was_added() {
+    for (part, change) in [
+        (json!({"kind": "nut_square", "size": "M8", "thread": "modeled", "at": [[0, 0, 0]]}), json!({"thread": "cosmetic"})),
+        (json!({"kind": "stud_pt", "size": "M8", "typed": {"d": 10.0, "pitch": 1.5}, "at": [[0, 0, 0]]}), json!({"length": 30})),
+    ] {
+        let mut s = plate();
+        let comp = run(&mut s, "weld.part.place", part)["component"].as_u64().unwrap();
+        let mut edit = change;
+        edit["component"] = json!(comp);
+        let mut drilled = s.scratch();
+        run(&mut drilled, "component.activate", json!({"component": comp}));
+        run(
+            &mut drilled,
+            "solid.cylinder",
+            json!({"radius": 1, "height": 60, "base": [0, -30, 3], "axis": [0, 1, 0], "operation": "cut", "name": "WireHole"}),
+        );
+        let error = drilled.execute("weld.part.edit", &edit).unwrap_err().to_string();
+        assert!(error.contains("added to it: `WireHole`."), "{error}");
+        run(&mut s, "weld.part.edit", edit);
+    }
+}
+
 /// Nuts of plate and a locking one, each on its hole: one weld of resistance spots, held by a straight side of the foot. The one projection
 /// of a nut with one tab lies in that tab, for M8 halfway from the pilot, 4.6 out, to the far end, 25 - 7.14 = 17.86 out: 11.23 from the
 /// hole, also where the hole takes the plate's middle (M10: (5.9 + 19.76) / 2 = 12.83).

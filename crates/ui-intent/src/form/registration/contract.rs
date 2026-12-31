@@ -62,6 +62,10 @@ impl Contract {
             if let Some(branches) = schema.get(kind) {
                 let mut alternatives = BTreeSet::new();
                 for branch in branches.as_array().filter(|v| !v.is_empty()).ok_or_else(|| format!("invalid {kind} at {path}"))? {
+                    // "One of these must be given" names inputs, it declares none.
+                    if schema.get("properties").is_some() && branch.as_object().is_some_and(|b| b.len() == 1 && b.contains_key("required")) {
+                        continue;
+                    }
                     let branch_modes = self.visit(root, branch, path, depth + 1, remaining)?;
                     if kind == "allOf" {
                         intersect(&mut modes, branch_modes)?;
@@ -122,4 +126,24 @@ fn intersect(modes: &mut BTreeSet<NodeId>, constraint: BTreeSet<NodeId>) -> Resu
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::Contract;
+
+    /// "One of these two must be given" adds no input and hides none. A branch that takes anything is still refused.
+    #[test]
+    fn a_branch_that_only_requires_inputs_declares_none() {
+        let mut schema = json!({"type": "object", "properties": {"a": {"type": "string"}, "b": {"type": "number"}},
+            "anyOf": [{"required": ["a"]}, {"required": ["b"]}]});
+        let inputs = Contract::from_schema(&schema).unwrap().parameters;
+        assert_eq!(inputs.into_iter().collect::<Vec<_>>(), ["a", "b"]);
+        schema["anyOf"][1] = json!({});
+        assert!(Contract::from_schema(&schema).is_err());
+        schema["anyOf"][1] = json!({"required": ["b"], "type": "object"});
+        assert!(Contract::from_schema(&schema).is_err());
+    }
 }

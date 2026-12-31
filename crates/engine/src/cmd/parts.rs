@@ -4924,7 +4924,11 @@ fn all_among<T: PartialEq>(own: &[T], mut library: Vec<T>) -> bool {
 /// made right after it.
 fn lost_features(s: &Session, comp: u64, family: &str, sh: &Shape, mode: ThreadMode) -> Result<Lost> {
     let mut library = Session::default();
-    build(&mut library, family, sh, ThreadMode::Cosmetic, None)?;
+    match sh {
+        // (its hole is drilled plain for a cut thread, and turned with its countersinks otherwise)
+        Shape::WeldOn(made) if mode == ThreadMode::Modeled => leaving_evaluation(&mut library, DRAWING, |s| weld_on::build::before_cut(s, made))?,
+        _ => build(&mut library, family, sh, ThreadMode::Cosmetic, None)?,
+    }
     let library_ids: Vec<u64> = library.doc.features.iter().map(|f| f.id).collect();
     let mut steps: Vec<&'static str> = library.doc.features.iter().map(|f| f.kind.type_name()).collect();
     // A cut thread takes seconds and is the same one feature as a cosmetic one, which is left off
@@ -4993,7 +4997,7 @@ pub(super) fn resize(s: &mut Session, p: &Value) -> Result<Value> {
     let sh = shape_typed(&part.family, &size, length, &typed).map_err(|e| bad(cmd, e))?;
     let mode = thread_mode(p, cmd, &part.family, ThreadMode::of(&part))?;
     check_turns(&part.family, &sh, mode).map_err(|e| bad(cmd, e))?;
-    let old_shape = shape(&part.family, &part.size, part.length).ok();
+    let old_shape = shape_typed(&part.family, &part.size, part.length, &old_typed).ok();
     let lost = lost_features(s, comp, &part.family, old_shape.as_ref().unwrap_or(&sh), ThreadMode::of(&part))?;
     let quoted = |names: &[String]| names.iter().map(|name| format!("`{name}`")).collect::<Vec<_>>().join(", ");
     let mut refused = Vec::new();
@@ -5026,7 +5030,6 @@ pub(super) fn resize(s: &mut Session, p: &Value) -> Result<Value> {
         Some(g) => format!("{} {g}", part_name(&part.family, size, sh)),
         None => name_typed(&part.family, size, sh, typed),
     };
-    let old_shape = shape_typed(&part.family, &part.size, part.length, &old_typed).ok();
     let old_default = old_shape.as_ref().map(|old| named(&part.size, old, &old_typed));
     let copy_number = match (&old_name, &old_default) {
         (Some(name), Some(default)) => name.strip_prefix(default.as_str()).filter(|rest| is_copy_number(default, rest)),

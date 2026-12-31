@@ -598,6 +598,12 @@ pub(crate) fn build(s: &mut Session, m: &Made, cut: bool, body: Option<&str>) ->
     m.thread.map_or(Ok(()), |thread| cosmetic(s, m, thread))
 }
 
+/// What [`build`] makes of a part before the thread is cut into it: without the countersinks, which the cut makes itself.
+pub(crate) fn before_cut(s: &mut Session, m: &Made) -> Result<()> {
+    let _frame = crate::frames::local_geometry();
+    solid(s, &for_cut(m).0, None)
+}
+
 fn solid(s: &mut Session, m: &Made, body: Option<&str>) -> Result<()> {
     match &m.solid {
         Solid::Turned { outline, bore } => {
