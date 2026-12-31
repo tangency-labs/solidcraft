@@ -400,6 +400,7 @@ pub use eval::revolve_extent_for_handle;
 pub use eval::revolve_extent_with_convention;
 pub use eval::revolve_to_plane_point;
 pub use eval::same_extrude_from_face;
+pub use eval::same_loft_sections;
 pub use eval::saved_edge_path_names;
 pub use eval::second_side;
 pub use eval::select_profiles;
@@ -442,10 +443,10 @@ pub use eval::{PatternArc, PatternGuide, PatternRun, PatternTurn, pattern_guide_
 #[doc(hidden)]
 pub use eval::{SpoiledImports, with_spoiled_imports};
 pub use eval::{ThreadStartAsk, thread_start_in};
+pub use eval::{cable_centreline_now, installation_now, part_frame, solved_shape};
 #[doc(hidden)]
 pub use eval::{cable_part_frame_salt, edge_flange_cut_salt, mirror_torus_salt, refold_cut_salt};
 pub use eval::{feature_operation, keeps_removed_material, names_pieces_by_size, records_kept_piece};
-pub use eval::{installation_now, part_frame, solved_shape};
 pub use eval::{patch_picks_kept, picks_to_keep, surface_edge_picks};
 pub use eval::{pattern_marker_info, pattern_marker_info_within};
 pub use eval::{pattern_member_catalogue, pattern_member_catalogue_at};
@@ -454,7 +455,7 @@ pub use eval::{sheet_walls, sheet_walls_in_use};
 pub use expr::Expr;
 pub use feature_geometry::restored_thread_pick;
 pub use features::Features;
-pub use lineage::SplitBody;
+pub use lineage::{SplitBody, forget_split_pick, split_pick_unrecorded};
 pub use name_lookup::pick_reach;
 pub use names::BodyName;
 pub use names::FeatureId;

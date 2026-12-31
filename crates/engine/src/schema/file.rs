@@ -13,7 +13,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use solidcraft_doc::point_cloud::{MAX_POINTS, UNITS};
 use solidcraft_io::Format;
-use solidcraft_kernel::{Ap242Edition, WrittenPcurves};
+use solidcraft_kernel::{Ap242Edition, LengthUnit, WrittenPcurves};
 
 use super::check::whole;
 use super::sketch_import::{AngleDegrees, DrawingAlign};
@@ -212,6 +212,10 @@ pub struct ExportStepParams {
     /// and PMI records are the same in each. Default: 1.
     #[serde(default)]
     pub ap242_edition: Option<StepEditionParam>,
+    /// The unit the file states its lengths in, for a receiver that asks for one. The model is the
+    /// same size in each. Default: mm, whatever the design's own units.
+    #[serde(default)]
+    pub units: Option<StepUnitParam>,
     /// Which edges are also written as curves in the parameters of the faces beside them
     /// (`PCURVE`), about a third of the text of a file with many flat parts. The 3D curves and the
     /// model are the same in each. Default: all.
@@ -221,6 +225,41 @@ pub struct ExportStepParams {
     /// uncertainty names within a context or an inconclusive check. Default: false.
     #[serde(default)]
     pub check_uncertainty: Option<bool>,
+}
+
+/// The length unit a STEP export is written in, by its symbol.
+#[derive(Clone, Copy, Debug)]
+pub struct StepUnitParam(pub LengthUnit);
+
+impl<'de> Deserialize<'de> for StepUnitParam {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let unit = step_units(Some(&Value::deserialize(d)?)).map_err(refuse::<D::Error>)?;
+        Ok(StepUnitParam(unit.unwrap_or_default()))
+    }
+}
+
+impl JsonSchema for StepUnitParam {
+    fn schema_name() -> Cow<'static, str> {
+        "StepUnitParam".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "Millimetre (the default), centimetre, metre, inch or foot",
+            "type": "string",
+            "enum": LengthUnit::ALL.map(LengthUnit::symbol)
+        })
+    }
+}
+
+/// `units` as `file.export_step` reads it: `None` when left out (the millimetre).
+pub(crate) fn step_units(value: Option<&Value>) -> Result<Option<LengthUnit>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => match v.as_str().and_then(LengthUnit::from_symbol) {
+            Some(unit) => Ok(Some(unit)),
+            None => Err(format!("`units` must be mm, cm, m, in or ft, not {v}")),
+        },
+    }
 }
 
 /// The sketches an exact export writes the curves of.
@@ -385,8 +424,9 @@ pub struct PmiWritten {
     pub tolerances: usize,
     /// Dimensions written, with their ± tolerances.
     pub dimensions: usize,
-    /// Each datum, frame or dimension not written, with why, and one line with how many notes
-    /// were left out (notes are not written to STEP).
+    /// Each datum, frame or dimension not written, with why, and how many notes were left out
+    /// (notes are not written to STEP): one line for the notes that are part of the requirements,
+    /// one for the personal ones.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_written: Vec<String>,
 }
@@ -1503,6 +1543,9 @@ pub struct ExportResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<StepEditionParam>")]
     pub ap242_edition: Option<u8>,
+    /// STEP with `units`: the unit the file states its lengths in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub units: Option<String>,
     /// STEP with `pcurves`: which edges carry parameter-space curves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pcurves: Option<StepPcurves>,
@@ -1552,6 +1595,9 @@ pub struct StepDryRun {
     /// With `ap242_edition`: the edition the file would declare.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ap242_edition: Option<u8>,
+    /// With `units`: the unit the file would state its lengths in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub units: Option<String>,
     /// With `pcurves`: which edges would carry parameter-space curves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pcurves: Option<StepPcurves>,
@@ -2607,8 +2653,9 @@ pub struct RecoveryDiscardResult {
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(untagged)]
 pub enum FileExportResult {
+    // Boxed: it is far larger than the others (clippy::large_enum_variant).
     /// STL, OBJ, STEP, 3MF, GLB or design JSON.
-    File(ExportResult),
+    File(Box<ExportResult>),
     /// URDF.
     Urdf(UrdfExportResult),
     /// A format an exporter plugin writes.

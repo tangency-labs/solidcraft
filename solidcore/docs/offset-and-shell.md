@@ -449,6 +449,15 @@ branches that are not columns along one direction, multiple attachments, cavity-
 branches, and infeasibility without an opposite plane pair still require the general arrangement and cavity rule. This event does not complete
 S3–S5 or change the existing refusal for exactly meeting planes.
 
+A protrusion whose foot is no inner loop, because it is level with a side of the body, is not such
+a component: the body's bottom and the bottom of a tab level with it are one face, and the tab's
+foot breaks the outer loop of the side it stands on. A shell takes it off the inset's source before
+the offset is made (`offset_executive/consumed.rs`), as it does a rib that runs from side to side:
+two opposing planar walls at most twice the wall apart, every face between them, and a cut at the
+shoulder certified by control hulls (`offset_executive/clip.rs`). An end of the rib may be its own
+face or one of the body's that is square to the walls and the shoulder and runs on past the root,
+open or not (solidcraft#38443). A post with both ends its own is left to the certificate above.
+
 A modelled thread that the wall uses up is another such event, taken before any face is offset
 (`screw_reach/thread_core.rs`, #29672). As a rod is inset, a thread's two flanks move towards each
 other through its ridge while the root and crest lands sink. The flanks' exact sections in the
@@ -966,7 +975,11 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   `a_thin_shell_of_an_off_centre_reducer_builds`.
 
 Without `extend_convex_edges` the rounded offset closes convex edges with cylinders and vertices
-with spheres (`edgeuse_offset`, `vertex_offset`, `offset_geometry_creation.rs`).
+with spheres (`edgeuse_offset`, `vertex_offset`, `offset_geometry_creation.rs`). A vertex bounded
+by three arcs gets the largest of them revolved about that arc's own centre
+(`BSplineSurface::create_sphere_from_arcs`), so its form is a sphere to its rounding even where the
+arcs' centres are apart by theirs (an edge's round on a slanted side can end a few 1e-12 off the
+corner), and the sphere read off the form agrees with it.
 
 ## 6. Local operations: moved faces and drafts
 
@@ -1238,8 +1251,11 @@ ground, carried on under it, meets that round's cylinder further down. That cyli
 round its axis to the edge, as the same cylinder, and the round taken off exactly
 (`FilletRemoval::set_continue_cylinders`). Ground that passes the cylinder without meeting it leaves no
 such edge, and the move is refused. So is one after which the round, put back, touches that cylinder past
-where it ended before (`refuse_past_carried_ends`): the two rounds no longer meet there, and the wall
-between them would have to come back. A named
+where it ended before (`refuse_past_carried_ends`), whether the cylinder was carried on by
+`set_continue_cylinders`, by `FeatureExecutive` defeature on a pocket, or past a partial cylinder's
+equator during the move (`CylinderEnd::at_equator`, tested in
+`a_pocket_wall_moved_past_touching_rounds_is_refused_without_undercut`): the two rounds no longer
+meet there, and the wall between them would have to come back. A named
 face that is itself a clean round (a fillet of circular section and constant radius between two
 faces that meet at an angle, as `IdentifyFillet` finds it, that can be taken off and put back) is not
 moved: it is taken off and put back at a new radius, `r − d` where its outward normals point away
