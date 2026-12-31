@@ -645,7 +645,7 @@ fn actions(app: &mut SolveApp, host: &mut impl ToolBody, report: &Report) {
     // Repair Part heals a part the kernel refuses; it is no help with a tiny face or a hole.
     let repairable = report.row().map(|r| &r.body).filter(|b| report.repairable.contains(b)).or_else(|| report.repairable.first());
     if let Some(body) = repairable.filter(|_| report.run.is_none()).cloned() {
-        let enabled = solidcraft_engine_app::find_command(crate::refused_part::REPAIR).is_some_and(|c| c.info(&app.session).enabled);
+        let enabled = solidcraft_engine::find_command(crate::refused_part::REPAIR).is_some_and(|c| c.info(&app.session).enabled);
         let mut repair = false;
         host.show([Field::labeled_action("check_body_repair", &body, tr!("refused.repair"), enabled, &mut repair)]);
         if repair {
