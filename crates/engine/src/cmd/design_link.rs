@@ -117,18 +117,33 @@ pub(super) fn link_target(file: &Path) -> PathBuf {
 /// Whether two [`link_target`]s are one link target: the same path, or names that differ only as a
 /// disk that ignores case and Unicode form takes them to differ (macOS, Windows), in one folder, that
 /// the disk says are one file. Neither may be a symlink: a link target keeps those distinct. Only
-/// such a pair is asked of the disk, so a folder of unlike names costs no reads.
-pub(super) fn same_link_target(a: &Path, b: &Path) -> bool {
+/// such a pair is asked of the disk, so a folder of unlike names costs no reads, and only when the
+/// design saved at `design` may reach both paths: others are compared by their text.
+pub(super) fn same_link_target(design: Option<&str>, a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }
     let (Some(x), Some(y)) = (a.file_name().and_then(|n| n.to_str()), b.file_name().and_then(|n| n.to_str())) else { return false };
-    let plain = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink());
-    a.parent() == b.parent()
-        && solidcraft_io::vfs::name_key(x) == solidcraft_io::vfs::name_key(y)
-        && plain(a)
-        && plain(b)
-        && matches!((a.canonicalize(), b.canonicalize()), (Ok(p), Ok(q)) if p == q)
+    if a.parent() != b.parent() || solidcraft_io::vfs::name_key(x) != solidcraft_io::vfs::name_key(y) {
+        return false;
+    }
+    let real = |p: &Path| {
+        let shown = p.to_str()?;
+        if !solidcraft_io::vfs::may_compare_design_path(shown, design) {
+            return None;
+        }
+        // A symlink is told from its own entry, before anything follows it.
+        std::fs::symlink_metadata(p).ok().filter(|m| !m.file_type().is_symlink())?;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            solidcraft_io::vfs::canonicalize(shown).ok()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            None::<PathBuf>
+        }
+    };
+    matches!((real(a), real(b)), (Some(p), Some(q)) if p == q)
 }
 
 /// The place `file` really is, every link in its path followed (`None`: it cannot be resolved, as
@@ -1140,6 +1155,44 @@ mod tests {
             assert!(same_file(&file, &alias));
             assert!(solidcraft_io::vfs::file_calls() > calls, "an allowed path is resolved");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two links whose names differ only in case are asked of the disk when the design may reach
+    /// them, and compared by their text when it may not.
+    #[test]
+    fn link_targets_a_design_may_not_reach_are_compared_by_their_text() {
+        let dir = folder("same-target");
+        let (file, other) = (dir.join("a.sc"), dir.join("A.sc"));
+        std::fs::write(&file, b"{}").unwrap();
+        let calls = solidcraft_io::vfs::file_calls();
+        for folder in [r"\\server\share\", "//server/share/", r"\\?\UNC\server\share\", r"\\.\pipe\"] {
+            // One folder and two names on every system: elsewhere `\` is part of a name.
+            let (a, b) = (Path::new(folder).join("a.sc"), Path::new(folder).join("A.sc"));
+            assert!(!same_link_target(None, &a, &b), "{folder}");
+            assert!(!same_link_target(file.to_str(), &a, &b), "{folder}");
+            assert!(same_link_target(None, &a, &a), "{folder}: equal text is the same target");
+        }
+        assert_eq!(solidcraft_io::vfs::file_calls(), calls, "a refused path asked the file system");
+        // Written as on a server, `//tmp/...` is there to be found on these systems.
+        #[cfg(unix)]
+        {
+            let twin = folder("same-target-there");
+            std::fs::write(twin.join("a.sc"), b"{}").unwrap();
+            std::fs::write(twin.join("A.sc"), b"{}").unwrap();
+            let there = PathBuf::from(format!("/{}", twin.display()));
+            let (a, b) = (there.join("a.sc"), there.join("A.sc"));
+            assert!(a.exists() && b.exists());
+            assert!(!same_link_target(None, &a, &b));
+            assert_eq!(solidcraft_io::vfs::file_calls(), calls, "a refused path that is there asked the file system");
+            same_link_target(there.join("own.sc").to_str(), &a, &b);
+            assert!(solidcraft_io::vfs::file_calls() > calls, "a design on the same server may reach them");
+            let _ = std::fs::remove_dir_all(&twin);
+        }
+        let calls = solidcraft_io::vfs::file_calls();
+        let one_file = std::fs::canonicalize(&other).is_ok();
+        assert_eq!(same_link_target(None, &file, &other), one_file, "the disk says whether the two names are one file");
+        assert!(solidcraft_io::vfs::file_calls() > calls, "an allowed path is resolved");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
