@@ -32,6 +32,10 @@ pub(super) struct DepthPipelines {
     feedback_flat: Pipe,
 }
 impl DepthPipelines {
+    pub(super) fn slope_pipelines(&mut self) -> [&mut Pipe; 6] {
+        [&mut self.built, &mut self.pbr, &mut self.planned, &mut self.instanced, &mut self.feedback_smooth, &mut self.feedback_flat]
+    }
+
     fn new(device: &wgpu::Device, make: &Maker, uniform: &wgpu::BindGroupLayout, target: GpuTarget) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sc_product_highlight_depth"),
@@ -202,7 +206,7 @@ impl Renderer {
         if !self.prepare_product_geometry(device, queue, frame) {
             return;
         }
-        self.pic.ss_ready = self.supersample(device, encoder, frame, false);
+        self.pic.ss_ready = self.supersample(device, queue, encoder, frame, false);
         self.pic.ss_key = self.pic.ss_ready.then_some(key);
     }
 

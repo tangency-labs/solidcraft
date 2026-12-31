@@ -209,12 +209,15 @@ pub fn create_skin_primitive(
 /// weight that is not a number above 0, and an end whose neighbouring profile's centre lies in
 /// its plane (no side to leave to).
 ///
-/// `starts` says where each closed profile starts ([`SkinStarts`]). With `starts.matched` the
+/// `starts` says where each closed profile starts ([`SkinStarts`]), and `starts.matched` which
 /// profiles come matched and started alike
-/// ([`crate::sweep::loft_sections::match_loft_section_runs`]): the skin then keeps each closed
-/// profile's start as given where its plane turns from the one before (it only winds it the way
-/// the one before winds), where it otherwise moves the start to the one nearest the profile
-/// before it. With `align_circle_seams` false a full circle keeps the start it was drawn from.
+/// ([`crate::sweep::loft_sections::match_loft_section_runs`]). With `SectionMatch::All` every
+/// closed profile keeps its start and winding as given, full circles included, whatever
+/// `align_circle_seams` says. With `SectionMatch::Turns` one keeps them where its plane turns
+/// from the one before without facing back, unless either of the two is a full circle.
+/// Everything else, and every profile with `SectionMatch::Unmatched`, has its start aligned with
+/// the profile planes superposed by their least rotation, as closed-section matching does; there
+/// a full circle keeps its drawn start when `align_circle_seams` is false.
 /// With [`SkinStarts::default`] and both ends free the skin is `create_skin_primitive`'s.
 pub fn create_skin_primitive_with_ends(
     k: &mut Kernel,
@@ -281,11 +284,14 @@ pub fn create_loft_primitive(
     Ok(skin)
 }
 
-/// Refuse a Loft's skin whose only side wall is proved to fold or cross itself (#33629). A wall
-/// with others beside it is left to [`refuse_crossing_walls`]: a step whose corner moves past the
-/// wall below it turns its edge round, so that wall folds, though the outline never crosses
-/// itself. A loft whose own section curve was drawn crossing itself (e.g. a looped spline) is
-/// also left alone so released behaviour on self-crossing curves stays intact. As with the
+/// Refuse a Loft's skin with a side wall proved to fold or cross itself (#33629). A wall that
+/// stands alone is asked in full. One with others beside it is refused only where it is flat and
+/// the two profiles it lies between cross each other on it (solidcraft#41818): every ruling
+/// through that point has no length, so the wall is two pieces that touch there, one of them the
+/// other way up. Its other folds are left to [`refuse_crossing_walls`]: a step whose corner moves
+/// past the wall below it turns its edge round, so that wall folds, though the outline never
+/// crosses itself. A loft whose own section curve was drawn crossing itself (e.g. a looped spline)
+/// is also left alone so released behaviour on self-crossing curves stays intact. As with the
 /// crossing walls, this is the Loft's to ask: the general skin constructors keep what they accept.
 ///
 /// # Errors
@@ -295,19 +301,20 @@ pub fn refuse_folded_wall(
     skin: &SkinPrimitive,
     curves_3d: &[Option<&Curve>],
 ) -> Result<()> {
-    match skin.side_faces.as_slice() {
-        &[face] => {
-            if crate::sweep::skin_flat_walls::any_section_crosses_itself(
-                k,
-                curves_3d,
-                skin.brep.tolerance(),
-            )? {
-                return Ok(());
-            }
-            crate::sweep::skin_flat_walls::check_skin_face_unfolded(k, &skin.brep, face)
+    use crate::sweep::skin_flat_walls::{
+        any_section_crosses_itself, check_skin_face_unfolded, refuse_crossed_sections,
+    };
+    let near = skin.brep.tolerance();
+    if let &[face] = skin.side_faces.as_slice() {
+        if any_section_crosses_itself(k, curves_3d, near)? {
+            return Ok(());
         }
-        _ => Ok(()),
+        return check_skin_face_unfolded(k, &skin.brep, face);
     }
+    for &face in &skin.side_faces {
+        refuse_crossed_sections(k, &skin.brep, face, curves_3d)?;
+    }
+    Ok(())
 }
 
 /// The stations between the first and the last section at which a straight wall is measured.

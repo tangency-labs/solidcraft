@@ -211,7 +211,7 @@ impl Assembly<'_> {
     ///
     /// A face is made once every earlier face it shares an edge with is ([`Self::waits`]), on a
     /// copy of the record that has taken what every face made by then wrote: its edges are then as
-    /// the faces before it in order leave them.
+    /// the faces before it in order leave them. Once the caller's cancel token fires, none is begun.
     pub(super) fn faces_ahead(&mut self) {
         let Some(beside) = self.beside else { return };
         let n = self.faces.len();
@@ -219,6 +219,8 @@ impl Assembly<'_> {
         let ready: std::collections::BTreeSet<usize> = (0..n).filter(|&fi| waits.get(fi) == Some(&0)).collect();
         let board = Mutex::new(Board { waits, ready, wrote: Vec::new(), done: (0..n).map(|_| None).collect(), finished: 0 });
         let moved = std::sync::Condvar::new();
+        // (the threads `beside` starts run under no token of this crate's)
+        let token = solidcore_ops::cancel::current();
         let me: &Assembly<'_> = self;
         beside.each(COPIES.min(n), &|_| {
             // a worker copies the record only while faces are left to make
@@ -236,6 +238,10 @@ impl Assembly<'_> {
                             return;
                         }
                         b = moved.wait(b).unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                    // (a worker that stops here leaves its face ready, so none waits on it)
+                    if token.as_ref().is_some_and(solidcore_ops::cancel::CancelToken::is_cancelled) {
+                        return;
                     }
                     let Some(fi) = b.ready.pop_first() else { continue };
                     let news: Vec<(usize, std::sync::Arc<Wrote>)> = b.wrote.get(taken..).map(<[_]>::to_vec).unwrap_or_default();

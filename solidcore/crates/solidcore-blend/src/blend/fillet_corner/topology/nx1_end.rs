@@ -27,6 +27,7 @@
 mod chord_end;
 mod foot;
 pub(crate) mod reach;
+mod run_on;
 
 use std::collections::BTreeMap;
 
@@ -447,6 +448,8 @@ pub fn find_surface_extension_dist_at_corner(
 /// law continued past its curve to an unusable radius (the corner may have narrowed the
 /// law to its setback, so the edge's end can be past the law's curve).
 ///
+/// Not upstream: of a chamfer whose two offsets each follow their own law, the larger one there.
+///
 /// [`FilletLaw::fillet_radius`]: crate::blend::fillet_executive::p1::FilletLaw::fillet_radius
 pub fn variable_radius_at_vertex(
     target: &Brep,
@@ -471,9 +474,15 @@ pub fn variable_radius_at_vertex(
     };
     // a copy: the evaluation may build the law's extension (`m_pExtendedLaw`), the solver's
     // own law keeps building it when it evaluates
-    vr.law
+    let radius = vr
+        .law
         .clone()
-        .fillet_radius(parameter, &vr.law_interval, vr.law_orientation)
+        .fillet_radius(parameter, &vr.law_interval, vr.law_orientation)?;
+    if vr.ratio.is_none() {
+        return Ok(radius);
+    }
+    let ([w0, w1], _) = vr.clone().offset_weights(parameter)?;
+    Ok(radius * w0.abs().max(w1.abs()))
 }
 
 /// Not upstream (solidcore-native, [`crate::blend::fillet_tangent_rollover`]): where a rail
@@ -1742,9 +1751,14 @@ fn notch_split(
     let SolverObject::ConstantRadius(cr) = solver else {
         return Ok(None);
     };
+    let linear = cr.solver.fillet_surface_generator().map(
+        crate::blend::fillet_solver::p1::FilletSurfaceGenerator::fillet_surface_generator_type,
+    ) == Some(crate::blend::fillet_solver::p1::FilletSurfaceGeneratorType::Linear);
     let (a, b) = (cr.fillet_radius(0)?, cr.fillet_radius(1)?);
-    let r = a;
-    if a.to_bits() != b.to_bits() || !(r > tol && r.is_finite() && tol > 0.0) {
+    let r = a.max(b);
+    if (!linear && a.to_bits() != b.to_bits())
+        || !(a > tol && b > tol && a.is_finite() && b.is_finite() && tol > 0.0)
+    {
         return Ok(None);
     }
     let (Some(f0), Some(f1)) = (eu1::face(target, sides[0])?, eu1::face(target, sides[1])?) else {
@@ -1799,8 +1813,9 @@ fn notch_split(
     let Ok(out) = (at - target.vertex(far)?.point).unitize() else {
         return Ok(None);
     };
-    // A concave round's End keeps its cap on one face, extended, unless N continued advances
-    // into the filleted edge's run: under an overhang it does not (#3330)
+    // A concave blend's End, a round's or a chamfer's (#41791), keeps its cap on one face,
+    // extended, unless N continued advances into the filleted edge's run: under an overhang it
+    // does not (#3330)
     let into = if concave {
         // (of length 1: the crossing's station is measured along it below)
         let Some(into) = tangent_leaving(k, target, ef, vertex)?.and_then(|t| t.unitize().ok())
@@ -1855,28 +1870,53 @@ fn notch_split(
         let c = s0.surface.surface.evaluate_point(k, uv0)?;
         let p0 = s0.surface.base_surface().evaluate_point(k, uv0)?;
         let p1 = s1.surface.base_surface().evaluate_point(k, uv1)?;
-        let ball = (c.distance(p0) - r).abs() <= tol && (c.distance(p1) - r).abs() <= tol;
+        let ball = (c.distance(p0) - a).abs() <= tol && (c.distance(p1) - b).abs() <= tol;
         Ok(ball.then_some([c, p0, p1]))
     };
-    // the start: u where N's line meets the ball of the vertex's section
-    let Some([c, _, _]) = section_at(t_v)? else {
+    // the start: u where N's line meets the cross-section (ball or chord) at the vertex
+    let Some([c, p0, p1]) = section_at(t_v)? else {
         return Ok(None);
     };
-    let w = at - c;
-    let (half_b, cc) = (w.dot(out), w.dot(w) - r * r);
-    let disc = half_b * half_b - cc;
-    if disc < 0.0 {
-        return Ok(None);
-    }
-    let roots = [-half_b - disc.sqrt(), -half_b + disc.sqrt()];
-    let Some(mut u) = roots.into_iter().filter(|&u| u > 0.0).reduce(f64::min) else {
-        return Ok(None);
+    let mut u = if linear {
+        let Ok(m) = (p0 - c).cross(p1 - c).unitize() else {
+            return Ok(None);
+        };
+        let Ok(chord_n) = m.cross(p1 - p0).unitize() else {
+            return Ok(None);
+        };
+        let denom = out.dot(chord_n);
+        if denom.abs() <= EFF_ZERO {
+            return Ok(None);
+        }
+        let u0 = (p0 - at).dot(chord_n) / denom;
+        if !(u0 > 0.0 && u0.is_finite()) {
+            return Ok(None);
+        }
+        u0
+    } else {
+        let w = at - c;
+        let (half_b, cc) = (w.dot(out), w.dot(w) - r * r);
+        let disc = half_b * half_b - cc;
+        if disc < 0.0 {
+            return Ok(None);
+        }
+        let roots = [-half_b - disc.sqrt(), -half_b + disc.sqrt()];
+        let Some(u0) = roots.into_iter().filter(|&u| u > 0.0).reduce(f64::min) else {
+            return Ok(None);
+        };
+        u0
     };
-    // F(t, u): N's point at u past the vertex in the section's plane at t, at r from its centre
+    // F(t, u): N's point at u past the vertex in the section's plane at t, on the circle (round)
+    // or on the chord between p0 and p1 (chamfer)
     let residual = |[c, p0, p1]: [Point3; 3], u: f64| -> Option<[f64; 2]> {
         let m = (p0 - c).cross(p1 - c).unitize().ok()?;
         let q = at + out * u;
-        Some([(q - c).dot(m), q.distance(c) - r])
+        if linear {
+            let chord_n = m.cross(p1 - p0).unitize().ok()?;
+            Some([(q - p0).dot(m), (q - p0).dot(chord_n)])
+        } else {
+            Some([(q - c).dot(m), q.distance(c) - r])
+        }
     };
     let mut residual_at = |t: f64, u: f64| -> Result<Option<[f64; 2]>> {
         Ok(section_at(t)?.and_then(|ball| residual(ball, u)))
@@ -1914,16 +1954,32 @@ fn notch_split(
         return Ok(None);
     };
     let split = at + out * u;
-    // past the vertex, within the ball's reach, on the arc strictly between the contacts: at
-    // a contact N's line runs on the round's own face (a rib's slope meeting a block's front,
-    // the Roll-over's notch), which is no crossing of two end faces
-    let (a0, a1, q) = (p0 - c, p1 - c, split - c);
-    let n = a0.cross(a1);
-    let on_arc = a0.cross(q).dot(n) > 0.0
-        && q.cross(a1).dot(n) > 0.0
-        && split.distance(p0) > tol
-        && split.distance(p1) > tol;
-    if !(converged && u > tol && u < 4.0 * r && on_arc) {
+    // past the vertex, within the section's reach, strictly between the contacts: at a contact
+    // N's line runs on the blend's own face (a rib's slope meeting a block's front, the
+    // Roll-over's notch), which is no crossing of two end faces
+    let on_section = if linear {
+        let d = p1 - p0;
+        let d2 = d.dot(d);
+        let frac = if d2 > 0.0 {
+            (split - p0).dot(d) / d2
+        } else {
+            -1.0
+        };
+        frac > 0.0 && frac < 1.0 && split.distance(p0) > tol && split.distance(p1) > tol
+    } else {
+        let (a0, a1, q) = (p0 - c, p1 - c, split - c);
+        let n = a0.cross(a1);
+        a0.cross(q).dot(n) > 0.0
+            && q.cross(a1).dot(n) > 0.0
+            && split.distance(p0) > tol
+            && split.distance(p1) > tol
+    };
+    let reach = if linear {
+        4.0 * r.max(p0.distance(p1))
+    } else {
+        4.0 * r
+    };
+    if !(converged && u > tol && u < reach && on_section) {
         return Ok(None);
     }
     if let Some(into) = into {
@@ -2467,10 +2523,50 @@ impl FilletCorner {
             extend_edge,
             turned_back,
         )?;
+        // Not upstream (solidcore#3750): a round's End whose end face runs on smoothly into the next
+        // face before the rail across from the tangent seam ends: the rib runs from the tangent
+        // end on the end face to the seam between the two, and on the next face from there
+        let run_on = match (end_face, extend_edge) {
+            (Some(end_face), Some(tangent_seam))
+                if seam.is_none()
+                    && mixed
+                    && !self.roll_over
+                    && tangent_side[0] != tangent_side[1]
+                    && turned_back.iter().all(Option::is_none)
+                    && matches!(&*solver, SolverObject::ConstantRadius(_)) =>
+            {
+                let rail = usize::from(tangent_side[0]);
+                // (a failure in this decision leaves the End as it was)
+                crate::error::ignored(run_on::run_on_seam(
+                    k,
+                    target,
+                    solver.base(),
+                    filleted,
+                    vertex,
+                    end_face,
+                    tangent_seam,
+                    *need(sides.get(rail), "side index")?,
+                    crate::math::rad_to_deg(self.tangency_tol_radians),
+                    self.approx_tol_3d,
+                ))?
+                .flatten()
+                .map(|run_on| (rail, run_on))
+            }
+            _ => None,
+        };
+        let seam = match run_on {
+            Some((_, run_on)) => {
+                let se = run_on.seam;
+                // both faces are run on far enough to hold the split
+                ext_dist = ext_dist.max(2.0 * se.at.distance(se.split));
+                Some(se)
+            }
+            None => seam,
+        };
         // Not upstream (#34108): the End's side edges on two faces meeting at the vertex along
         // a notch edge: the rib is split where it crosses the notch's line, its cap along it.
         // A concave End's one-face cap builds there too, over a notch in the other side's wall
-        // (#41234), so it is split at once, not only on the second try.
+        // (#41234, #41791), so it is split at once, not only on the second try.
         let split_end = seam.is_none()
             && mixed
             && end_face.is_none()
@@ -3010,7 +3106,39 @@ impl FilletCorner {
             } else {
                 [None, None]
             };
-            let edge2 = if let Some(split) = cap_splits[1] {
+            // the cap's edge on the rail's face along the end face's foot and the next face's
+            let run_on_cap = match (run_on, end_face) {
+                (Some((rail, run_on)), Some(end_face)) => {
+                    let side = need(
+                        eu1::edge(target, *need(sides.get(rail), "side index")?)?,
+                        "cap side without edge",
+                    )?;
+                    let (ends, originals, faces) = if rail == 1 {
+                        ([v1, v2], [run_on.foot, side], [run_on.seam.wall, end_face])
+                    } else {
+                        ([v2, v0], [side, run_on.foot], [end_face, run_on.seam.wall])
+                    };
+                    let (middle, pieces) = run_on::cap_edges_past(
+                        k,
+                        pseudo,
+                        corner,
+                        run_on.seam.vertex,
+                        ends,
+                        originals,
+                        faces,
+                    )?;
+                    self.vertices.push(middle);
+                    if total <= 3 {
+                        topo_edges.extend(pieces.map(|e| Some(pseudo_edge(e))));
+                    }
+                    Some((rail, pieces))
+                }
+                _ => None,
+            };
+            let edge2 = if let Some((1, pieces)) = run_on_cap {
+                self.edges.extend(pieces);
+                pieces[1]
+            } else if let Some(split) = cap_splits[1] {
                 let original = need(eu1::edge(target, sides[1])?, "cap side without edge")?;
                 let pieces = split_rolled_cap(k, pseudo, corner, original, [v1, v2], split, true)?;
                 self.edges.extend(pieces);
@@ -3069,7 +3197,10 @@ impl FilletCorner {
                 edge2
             };
 
-            let edge1 = if let Some(split) = cap_splits[0] {
+            let edge1 = if let Some((0, pieces)) = run_on_cap {
+                self.edges.extend(pieces);
+                pieces[0]
+            } else if let Some(split) = cap_splits[0] {
                 let original = need(eu1::edge(target, sides[0])?, "cap side without edge")?;
                 let pieces = split_rolled_cap(k, pseudo, corner, original, [v2, v0], split, false)?;
                 self.edges.extend(pieces);

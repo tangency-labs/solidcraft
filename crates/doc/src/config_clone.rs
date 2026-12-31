@@ -221,58 +221,83 @@ impl Document {
         Ok(left_out)
     }
 
-    /// Give each copied joint a suppression column that drives it in every row as the rows drive the
-    /// joint it was copied from (`joints` maps old joint ids to the copies'): the cell of the last
-    /// column, in table order, that sets the original, whether its own or a folder column holding it,
-    /// as activation applies them. The copies get their ids only once the assembly is copied, so this
-    /// comes after [`ConfigTable::clone_targets`].
-    pub fn clone_joint_configs(&mut self, joints: &BTreeMap<u64, u64>) -> Result<()> {
-        let folders: BTreeMap<ObjectId, BTreeSet<u64>> = self
+    /// Give each copied feature, placement and joint the suppression column its original has that
+    /// [`ConfigTable::clone_targets`] can't add (each map is old id to the copy's), so the rows drive
+    /// the copy as they drive the original. A feature or a joint takes the cell of the last column, in
+    /// table order, that sets the original, whether its own or a folder column holding it, as
+    /// activation applies them; the copy isn't in the folder, so it takes a column of its own. A
+    /// placement takes its own column's cells, and is suppressed now if the original is. The copies
+    /// get their ids only as they are made, so this comes after [`ConfigTable::clone_targets`].
+    pub fn clone_suppression_configs(
+        &mut self,
+        features: &BTreeMap<u64, u64>,
+        occurrences: &BTreeMap<u64, u64>,
+        joints: &BTreeMap<u64, u64>,
+    ) -> Result<()> {
+        let folders: BTreeMap<ObjectId, (BTreeSet<u64>, BTreeSet<u64>)> = self
             .configs
             .columns
             .iter()
             .filter_map(|column| match column {
-                Column::SuppressFolder(id) => Some((*id, self.timeline_group_contents(*id).1.into_iter().collect())),
+                Column::SuppressFolder(id) => {
+                    let (features, joints) = self.timeline_group_contents(*id);
+                    Some((*id, (features.into_iter().collect(), joints.into_iter().collect())))
+                }
                 _ => None,
             })
             .collect();
-        self.configs.clone_joint_columns(joints, &folders)
+        let held = |id: &ObjectId| folders.get(id);
+        for (&original, &copy) in features {
+            self.configs.clone_driven_column(Column::Suppress(copy), |column| match column {
+                Column::Suppress(id) => *id == original,
+                Column::SuppressFolder(id) => held(id).is_some_and(|(features, _)| features.contains(&original)),
+                _ => false,
+            })?;
+        }
+        for (&original, &copy) in occurrences {
+            self.configs.clone_driven_column(Column::SuppressOccurrence(copy), |column| *column == Column::SuppressOccurrence(original))?;
+            if self.configs.suppressed_occurrences.contains(&original) {
+                self.configs.suppressed_occurrences.insert(copy);
+            }
+        }
+        for (&original, &copy) in joints {
+            self.configs.clone_driven_column(Column::SuppressJoint(copy), |column| match column {
+                Column::SuppressJoint(id) => *id == original,
+                Column::SuppressFolder(id) => held(id).is_some_and(|(_, joints)| joints.contains(&original)),
+                _ => false,
+            })?;
+        }
+        Ok(())
     }
 }
 
 impl ConfigTable {
-    fn clone_joint_columns(&mut self, joints: &BTreeMap<u64, u64>, folders: &BTreeMap<ObjectId, BTreeSet<u64>>) -> Result<()> {
+    /// Give `copy` in every row the cell of the last column that `drives` its original: a new column,
+    /// or the one [`ConfigTable::clone_targets`] added, where a later folder column wins over it.
+    fn clone_driven_column(&mut self, copy: Column, drives: impl Fn(&Column) -> bool) -> Result<()> {
+        let Some(driver) = self.columns.iter().rposition(drives) else { return Ok(()) };
         if self.rows.iter().any(|row| row.cells.len() != self.columns.len()) {
             return Err(DocError::Invalid("cannot clone an incomplete configuration table".into()));
         }
-        let mut next = self.clone();
-        for (&original, &copy) in joints {
-            let drivers: Vec<usize> = self
-                .columns
-                .iter()
-                .enumerate()
-                .filter(|(_, column)| match column {
-                    Column::SuppressJoint(id) => *id == original,
-                    Column::SuppressFolder(id) => folders.get(id).is_some_and(|held| held.contains(&original)),
-                    _ => false,
-                })
-                .map(|(index, _)| index)
-                .collect();
-            let Some(&last) = drivers.last() else { continue };
-            let mapped = Column::SuppressJoint(copy);
-            if next.columns.contains(&mapped) {
-                continue;
+        let at = match self.columns.iter().position(|column| *column == copy) {
+            Some(at) => at,
+            None => {
+                if self.columns.len() >= super::MAX_COLUMNS {
+                    return Err(DocError::Invalid("configuration copy exceeds column limit".into()));
+                }
+                self.columns.push(copy);
+                for row in &mut self.rows {
+                    std::sync::Arc::make_mut(row).cells.push(String::new());
+                }
+                self.columns.len() - 1
             }
-            if next.columns.len() >= super::MAX_COLUMNS {
-                return Err(DocError::Invalid("configuration copy exceeds column limit".into()));
-            }
-            next.columns.push(mapped);
-            for (source, destination) in self.rows.iter().zip(&mut next.rows) {
-                let value = source.cells.get(last).cloned().unwrap_or_default();
-                std::sync::Arc::make_mut(destination).cells.push(value);
+        };
+        for row in &mut self.rows {
+            let value = row.cells.get(driver).cloned().unwrap_or_default();
+            if let Some(cell) = std::sync::Arc::make_mut(row).cells.get_mut(at) {
+                *cell = value;
             }
         }
-        *self = next;
         Ok(())
     }
 }

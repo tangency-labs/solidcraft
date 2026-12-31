@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use solidcraft_engine::{
     Sel,
     doc::{Document, expr::Kind as ValueKind},
-    sketch::{LinkKind, LinkSource, TextAlign, TextStyle, TextVerticalAlign},
+    sketch::{LinkKind, LinkSource, MissingCharacters, TextAlign, TextStyle, TextVerticalAlign},
 };
 
 use crate::SolveApp;
@@ -464,7 +464,7 @@ pub(crate) fn open(app: &mut SolveApp, entity: &str) {
             app.dialog = Some(dialog(tx));
             app.tool = None;
         }
-        _ => app.set_status("Choose an outline belonging to sketch text", true),
+        _ => app.set_status(tr!(app, "sketch.text_choose_outline"), true),
     }
 }
 
@@ -512,7 +512,7 @@ pub(crate) fn place(app: &mut SolveApp, at: cad_values::Vec2, height: f64) {
         _ => {
             let forget = placed.is_err();
             let _ = app.session.execute("edit.restore_checkpoint", &json!({"checkpoint": checkpoint, "forget": forget}));
-            app.set_status(placed.err().unwrap_or_else(|| "the text could not be placed".into()), true);
+            app.set_status(placed.err().unwrap_or_else(|| tr!(app, "sketch.text_not_placed").into()), true);
             // Still waiting for a click that places it.
             app.dialog = open;
         }
@@ -702,11 +702,36 @@ pub(crate) fn refresh(app: &SolveApp, k: &mut Tx) -> bool {
     true
 }
 
-/// Whether the font (or built-in font when empty) has a bold face.
-fn font_has_bold_face(name: &str) -> bool {
-    let trimmed = name.trim();
-    let font = if trimmed.is_empty() { None } else { Some(trimmed) };
-    solidcraft_engine::sketch::font_data_styled(font, true, false).is_ok()
+/// What the rows under the font say of the characters it lacks: those that installed fonts have, with the fonts, then
+/// those that none has. A font that has only some of them is named with those.
+fn missing_characters_rows(missing: &MissingCharacters) -> Vec<String> {
+    // A space shows as its code: by itself it would read as nothing.
+    let shown = |ch: &char| if ch.is_whitespace() { format!("U+{:04X}", u32::from(*ch)) } else { ch.to_string() };
+    let spaced = |characters: &[char]| characters.iter().map(shown).collect::<Vec<_>>().join(" ");
+    let listed = |characters: &[char], more: bool| spaced(characters) + if more { " …" } else { "" };
+    let Some(fonts) = &missing.fonts else {
+        let characters = listed(&missing.characters, missing.more);
+        return vec![tr!("sketch_text.missing_characters", characters = characters.as_str())];
+    };
+    let (found, nowhere): (Vec<char>, Vec<char>) = missing.characters.iter().copied().partition(|ch| fonts.iter().any(|(_, has)| has.contains(ch)));
+    let mut rows = Vec::new();
+    if !found.is_empty() {
+        let named = |(name, has): &(String, Vec<char>)| if has.len() == found.len() { name.clone() } else { format!("{name} ({})", spaced(has)) };
+        let (characters, fonts) = (listed(&found, missing.more), fonts.iter().map(named).collect::<Vec<_>>().join(", "));
+        rows.push(tr!("sketch_text.missing_characters_fonts", characters = characters.as_str(), fonts = fonts.as_str()));
+    }
+    if !nowhere.is_empty() {
+        let characters = listed(&nowhere, missing.more && found.is_empty());
+        rows.push(tr!("sketch_text.missing_characters_no_font", characters = characters.as_str()));
+    }
+    rows
+}
+
+/// The expression that builds the words, when the text is one: `=` starts it. An untouched text keeps what it was, so
+/// a typed text that happens to start with `=` stays typed.
+fn words_expression(k: &Tx) -> Option<&str> {
+    let untouched = k.text == k.initial_text;
+    k.text.trim_start().strip_prefix(FORMULA).filter(|_| !untouched || k.initial_formula)
 }
 
 /// The dialog's rows; true when Enter was pressed in a value field or in the text (Shift+Enter
@@ -737,11 +762,6 @@ pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Tx, doc: &Document, inputs:
     let parameter = Document::font_parameter(&k.font);
     let resolved = parameter.and_then(|name| doc.text_font(name, &doc.param_values().0).ok());
     let family = if parameter.is_some() { resolved.as_deref() } else { Some(k.font.trim()) };
-    // If the new family lacks bold, keep the style and let the user clear it after the command's refusal.
-    let bold_enabled = (parameter.is_some() && k.style.bold) || family.is_some_and(font_has_bold_face);
-    if !bold_enabled {
-        k.style.bold = false;
-    }
     let mut automatic = k.color.is_none();
     let mut rgb = k.color.unwrap_or_else(|| {
         let ink = crate::brush_3d::ink_color(None);
@@ -749,9 +769,14 @@ pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Tx, doc: &Document, inputs:
     });
     let mut color_activated = false;
 
-    let font_note = family
-        .filter(|_| !k.text.trim_start().starts_with(FORMULA))
-        .and_then(|name| solidcraft_engine::sketch::sketch_text_font_note((!name.is_empty()).then_some(name), &k.text, k.style.bold, k.style.italic));
+    // The font the words are drawn in. A parameter whose font can't be read has none to ask about.
+    let font = family.filter(|_| words_expression(k).is_none()).map(|name| (!name.is_empty()).then_some(name));
+    let missing = font.and_then(|font| solidcraft_engine::sketch::sketch_text_missing_characters(font, &k.text, k.style.bold, k.style.italic));
+    if missing.as_ref().is_some_and(|missing| missing.fonts.is_none()) {
+        host.request_frame_after(std::time::Duration::from_millis(100));
+    }
+    let missing_rows = missing.as_ref().map(missing_characters_rows).unwrap_or_default();
+    let font_note = font.and_then(|font| solidcraft_engine::sketch::sketch_text_font_note(font, &k.text, k.style.bold, k.style.italic));
     let font_status = font_note.as_ref().and_then(|note| {
         if !note.missing_scripts.is_empty() {
             let scripts = note.missing_scripts.join(", ");
@@ -797,6 +822,9 @@ pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Tx, doc: &Document, inputs:
     if let Some((id, text)) = &font_status {
         fields.push(Field::status(id, text));
     }
+    for (id, text) in ["font_missing_characters", "font_missing_characters_more"].into_iter().zip(&missing_rows) {
+        fields.push(Field::status(id, text));
+    }
     fields.extend([
         Field::control(
             "style",
@@ -804,8 +832,7 @@ pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Tx, doc: &Document, inputs:
                 label: "Style",
                 bold: &mut k.style.bold,
                 italic: &mut k.style.italic,
-                bold_enabled,
-                names: [tr!("sketch_text.bold"), tr!("sketch_text.italic"), tr!("sketch_text.no_bold")],
+                names: [tr!("sketch_text.bold"), tr!("sketch_text.italic")],
             },
         ),
         Field::control(
@@ -894,7 +921,7 @@ pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Tx, doc: &Document, inputs:
 struct InstalledFontIndex {
     names: Arc<Vec<String>>,
     #[cfg(not(target_arch = "wasm32"))]
-    faces: std::collections::HashMap<String, (std::path::PathBuf, u32)>,
+    faces: std::collections::HashMap<String, solidcraft_engine::sketch::InstalledFamily>,
 }
 
 static INSTALLED_FONT_INDEX: OnceLock<InstalledFontIndex> = OnceLock::new();
@@ -910,12 +937,8 @@ fn start_family_scan(ctx: &egui::Context) {
             let ctx = ctx.clone();
             let spawned = std::thread::Builder::new().name("font list".into()).spawn(move || {
                 let entries = solidcraft_engine::sketch::installed_family_faces();
-                let mut names = Vec::with_capacity(entries.len());
-                let mut faces = std::collections::HashMap::with_capacity(entries.len());
-                for entry in entries {
-                    faces.insert(entry.name.clone(), (entry.path, entry.index));
-                    names.push(entry.name);
-                }
+                let names = entries.iter().map(|entry| entry.name.clone()).collect();
+                let faces = entries.into_iter().map(|entry| (entry.name.clone(), entry)).collect();
                 let _ = INSTALLED_FONT_INDEX.set(InstalledFontIndex { names: Arc::new(names), faces });
                 ctx.request_repaint();
             });
@@ -938,11 +961,22 @@ pub(crate) fn families(ctx: &egui::Context) -> Option<Arc<Vec<String>>> {
     INSTALLED_FONT_INDEX.get().map(|index| index.names.clone())
 }
 
-/// O(1) lookup of an installed family's preferred upright regular `(path, face_index)` captured
-/// during [`families`]'s single background scan.
+/// O(1) lookup of an installed family and its preferred upright regular face, captured during
+/// [`families`]'s single background scan.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn family_face(name: &str) -> Option<(std::path::PathBuf, u32)> {
-    INSTALLED_FONT_INDEX.get()?.faces.get(name).cloned()
+pub(crate) fn installed_family(name: &str) -> Option<&'static solidcraft_engine::sketch::InstalledFamily> {
+    INSTALLED_FONT_INDEX.get()?.faces.get(name)
+}
+
+/// How the font lists show `family`: by the font's own name in the app's language when it has one
+/// (`SimSun` is 宋体 in Chinese). Anything that isn't an installed family is shown as it is, and
+/// designs and settings always keep the name given here, so they read the same everywhere.
+pub(crate) fn shown_family(family: &str) -> &str {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(installed) = installed_family(family) {
+        return installed.name_in(solidcraft_ui_text::language());
+    }
+    family
 }
 
 /// Does the font search name a font file rather than filter the list?
@@ -1001,18 +1035,14 @@ fn edit_params(app: &SolveApp, k: &Tx) -> Result<Value, String> {
         TextVerticalAlign::Middle => "middle",
         TextVerticalAlign::Bottom => "bottom",
     };
-    let bold = k.style.bold && (Document::font_parameter(&k.font).is_some() || font_has_bold_face(&k.font));
     let mut params = json!({
         "link": k.link, "at": [sent_x, sent_y], "height": sent_height,
-        "bold": bold, "italic": k.style.italic, "align": align,
+        "bold": k.style.bold, "italic": k.style.italic, "align": align,
         "vertical_align": vertical_align,
         "letter_spacing": letter_spacing, "line_spacing": line_spacing,
         "path": k.style.path.clone().unwrap_or_default(), "reverse": k.style.reverse,
     });
-    // `=` starts the words' expression; an untouched text keeps what it was, so a typed text that
-    // happens to start with `=` stays typed.
-    let untouched = k.text == k.initial_text;
-    match k.text.trim_start().strip_prefix(FORMULA).filter(|_| !untouched || k.initial_formula) {
+    match words_expression(k) {
         Some(e) => params["text_expression"] = json!(e.trim()),
         None => params["text"] = json!(k.text),
     }
@@ -2310,21 +2340,18 @@ mod tests {
         assert_eq!(tx(&h.app).values[5], "1.25");
     }
 
-    /// #9940: built-in font has no bold face; Bold toggle is disabled so clicking it
-    /// does not set bold or trigger errors, and alignment and other options succeed.
+    /// #5004: the built-in font has no bold face, and Bold makes its letters heavier.
     #[test]
-    fn bold_in_a_font_without_a_bold_face_is_disabled() {
+    fn bold_in_a_font_without_a_bold_face_is_drawn_heavier() {
         let (mut h, link, _) = setup();
         let before = (h.app.session.doc.to_json(), h.app.session.undo.len());
         h.app.start("sketch.edit_text");
         h.frames(3);
-        assert!(!font_has_bold_face(&tx(&h.app).font));
         assert!(!tx(&h.app).style.bold);
-        // Clicking disabled bold does not toggle it, preview stays clean without errors.
         h.step(&json!({"click":{"handle":"dialog:Bold"}})).unwrap();
         h.frames(2);
-        assert!(!tx(&h.app).style.bold);
-        assert!(!style_of(&h, &link).bold);
+        assert!(tx(&h.app).style.bold);
+        assert!(style_of(&h, &link).bold, "the preview is bold");
         assert!(h.app.dialog.as_ref().unwrap().error.is_none());
         // Changing alignment succeeds without error.
         h.step(&json!({"click":{"handle":"dialog:Align center"}})).unwrap();
@@ -2332,7 +2359,8 @@ mod tests {
         assert_eq!(tx(&h.app).style.align, TextAlign::Center);
         ok(&mut h);
         assert!(!editing(&h.app));
-        assert_eq!(style_of(&h, &link).align, TextAlign::Center);
+        let style = style_of(&h, &link);
+        assert!(style.bold && style.align == TextAlign::Center, "{style:?}");
         assert_eq!(h.app.session.undo.len(), before.1 + 1);
     }
 
@@ -2388,5 +2416,62 @@ mod tests {
         let sk = h.app.session.doc.sketch(sid).unwrap();
         assert!(matches!(&sk.link(&link).unwrap().source, LinkSource::Text { text, font: None, .. } if text == "नमस्ते"));
         assert!(!h.app.session.world_state().unwrap().sketch(sid).unwrap().profiles.is_empty());
+    }
+
+    /// #33849: Edit Text names a character the font lacks while it is typed, not only the command's warning.
+    #[test]
+    fn edit_text_names_the_characters_the_font_lacks() {
+        let (mut h, link, _) = setup();
+        h.app.start("sketch.edit_text");
+        h.frames(3);
+        // Which installed fonts have it is this computer's: any of the three messages names the character.
+        let shown = |h: &Harness| {
+            let missing = solidcraft_engine::sketch::sketch_text_missing_characters(None, "A\u{2161}", false, false)?;
+            h.widget(missing_characters_rows(&missing).first()?)
+        };
+        let named = |h: &mut Harness| {
+            (0..200).any(|_| {
+                h.frames(1);
+                shown(h).is_some() || {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    false
+                }
+            })
+        };
+        assert!(shown(&h).is_none(), "nothing is missing from the text yet");
+        replace(&mut h, "dialog:Text", "A\u{2161}");
+        assert!(named(&mut h), "the row under the font names the character");
+        replace(&mut h, "dialog:Text", "AB");
+        h.frames(3);
+        assert!(shown(&h).is_none(), "the row goes away with the character");
+        ok(&mut h);
+        assert_eq!(words_of(&h, &link), "AB");
+
+        // Saved words that start with `=` are words, not an expression, until they are edited.
+        h.app.run("sketch.edit_text", json!({"link": link, "text": "=\u{2161}"})).unwrap();
+        select_text(&mut h, &link);
+        h.app.start("sketch.edit_text");
+        assert!(named(&mut h), "the row names a character of saved words that start with =");
+        replace(&mut h, "dialog:Text", "='\u{2161}'");
+        h.frames(3);
+        assert!(shown(&h).is_none(), "an expression isn't the words it makes");
+    }
+
+    #[test]
+    fn the_missing_characters_row_names_each_font_with_what_it_has() {
+        crate::i18n::install();
+        let note = |fonts| missing_characters_rows(&MissingCharacters { characters: vec!['▶', 'Ⅱ'], more: false, fonts });
+        assert_eq!(note(None), ["This font lacks ▶ Ⅱ"]);
+        assert_eq!(note(Some(Vec::new())), ["This font lacks ▶ Ⅱ. No installed font was found with it; choose a font file"]);
+        assert_eq!(note(Some(vec![("Arrows".into(), vec!['▶', 'Ⅱ'])])), ["This font lacks ▶ Ⅱ. Found in: Arrows"]);
+        let two = note(Some(vec![("Arrows".into(), vec!['▶']), ("Numerals".into(), vec!['Ⅱ'])]));
+        assert_eq!(two, ["This font lacks ▶ Ⅱ. Found in: Arrows (▶), Numerals (Ⅱ)"]);
+        // What no font has is said apart from what one has.
+        assert_eq!(
+            note(Some(vec![("Arrows".into(), vec!['▶'])])),
+            ["This font lacks ▶. Found in: Arrows", "This font lacks Ⅱ. No installed font was found with it; choose a font file"]
+        );
+        let space = MissingCharacters { characters: vec![' ', '▶'], more: true, fonts: None };
+        assert_eq!(missing_characters_rows(&space), ["This font lacks U+0020 ▶ …"]);
     }
 }
