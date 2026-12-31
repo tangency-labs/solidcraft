@@ -879,3 +879,36 @@ fn a_pad_moved_down_level_with_its_plate_builds_with_a_hole_or_along_an_edge() {
     let got2 = volume(&mut s2);
     assert!((got2 - 6000.0).abs() < 1e-2, "edge pad volume {got2} vs 6000.0");
 }
+
+/// #43401: a block's top moved down until the 30 degree slope beside it ends short of a hole that
+/// opened in both. A fin of the old slope stayed standing in front of the hole, 18,619.836 mm³ and
+/// 10 faces.
+///
+/// By hand: the section 45 x 14.180878 less the slope's triangle, 6.119063 wide and 3.532832 high,
+/// 30 deep, less the hole of radius 2.205354 through the full height.
+#[test]
+fn a_top_moved_down_past_a_hole_beside_a_slope_leaves_no_fin() {
+    let (top, down) = (16.906641, 2.725763);
+    let (line, low) = (10.840205, 10.648046);
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"name": "A", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+    let outline = json!([[0, 0], [45, 0], [45, top], [line, top], [0, low]]);
+    run(&mut s, "sketch.line", json!({"points": outline, "closed": true, "infer": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "A", "distance": -30, "operation": "new", "body_name": "P"}));
+    let radius = 2.205354;
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [12.380524, 11.720824, -1], "radius": radius, "height": 50.719923, "axis": [0, 0, 1], "operation": "cut", "targets": ["P"]}),
+    );
+    run(&mut s, "solid.offset_face", json!({"faces": [[44.3, 29.3, top]], "distance": -down}));
+    let height = top - down;
+    let slope = (top - low) / line;
+    let triangle = (height - low) * (height - low) / slope / 2.0;
+    let want = (45.0 * height - triangle) * 30.0 - PI * radius * radius * height;
+    let got = volume_of(&mut s, "P");
+    assert!((want - 18_603.2465).abs() < 1e-3 && (got - want).abs() < 1e-3, "{got} for {want}");
+    let faces = s.world_state().unwrap().body("P").unwrap().body.face_count();
+    assert_eq!(faces, 8, "the fin's two walls are gone");
+}
