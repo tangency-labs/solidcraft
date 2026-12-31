@@ -22627,7 +22627,9 @@ pub(crate) fn blend_edges_on(
                 // #22418: with the other number, the name can find no edge at all, where only one
                 // of the faces told apart by it meets the edge's other face; the pick then lies on
                 // the edge it is, clear of its ends.
-                if named.filter(|_| unmoved).and_then(|n| at_pick(n, None)).is_some() {
+                // #45052: so does the pick on the corner of a closed spline, whose wall was strips.
+                let on_edge = |n: &str| at_pick(n, None).or_else(|| crate::name_lookup::edge_between_walls_of_one_curve(mb, n, p, dir));
+                if named.filter(|_| unmoved).and_then(on_edge).is_some() {
                     out.push((i, p));
                     continue;
                 }

@@ -1249,33 +1249,71 @@ fn the_corner_of_a_loop_where_a_spline_crosses_itself_is_rounded() {
     same_bodies("the loop", &measured(&mut s), &[(3621.882464, 5)]);
 }
 
-/// Designs of the drop saved by the release CLIs open as saved and say what came out differently; Undo
-/// shows them rebuilt:
-/// - `fillet-closed-spline-corner-0.77.0.sc`: a wall of chords with the corner rounded, 0.5 mm. The
-///   round is there again, exact; 0.78.0 lost it (#45052).
-/// - `fillet-closed-spline-rim-0.78.0.sc`: the wall in one face, red, with the rim rounded, 0.5 mm. The
-///   round still goes all the way round.
+/// The design `file` of the drop, saved by a release CLI, opens with the body `was` it was saved with and
+/// says that it came out differently; Undo shows it rebuilt, as `rebuilt`, with no feature failed.
+fn opens_as_saved_and_rebuilds(file: &str, was: (f64, u64), rebuilt: (f64, u64)) {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({"path": path}));
+    same_bodies("at once", &measured(&mut opened), &[was]);
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("P came out differently"), "{said}");
+    same_bodies("as saved", &measured(&mut opened), &[was]);
+    run(&mut opened, "edit.undo", json!({}));
+    let results: Vec<_> = opened.model.results.iter().map(|r| (r.name.clone(), r.error.clone(), r.warning.clone())).collect();
+    same_bodies(&format!("rebuilt, {results:?}"), &measured(&mut opened), &[rebuilt]);
+    assert!(results.iter().all(|(_, error, _)| error.is_none()), "{results:?}");
+    crate::wait_for_kept_designs();
+}
+
+/// A wall of chords with the corner rounded, 0.5 mm. The round is there again, exact; 0.78.0 lost it
+/// (#45052).
 #[test]
-fn designs_saved_with_a_closed_splines_wall_keep_their_rounds() {
-    for (file, was, rebuilt) in [
-        ("fillet-closed-spline-corner-0.77.0.sc", (4495.787213, 296), (4496.029838, 5)),
-        ("fillet-closed-spline-rim-0.78.0.sc", (4494.428098, 4), (4494.428098, 6)),
+fn a_design_0_77_0_saved_with_a_round_on_a_closed_splines_corner_keeps_it() {
+    opens_as_saved_and_rebuilds("fillet-closed-spline-corner-0.77.0.sc", (4495.787213, 296), (4496.029838, 5));
+}
+
+/// The wall in one face, red, with the rim rounded, 0.5 mm: the round still goes all the way round.
+#[test]
+fn a_design_0_78_0_saved_with_a_round_on_a_closed_splines_rim_keeps_it() {
+    opens_as_saved_and_rebuilds("fillet-closed-spline-rim-0.78.0.sc", (4494.428098, 4), (4494.428098, 6));
+}
+
+/// The round 0.77.0 saved on the drop's corner names two of the strips its wall was. It is on the upright
+/// edge its pick lies on, between the two walls of the same curve, and only there: not with the pick on
+/// the smooth edge half-way round or on no edge, nor where the edge ran another way, the body has
+/// moved, or the name is another curve's (#45052).
+#[test]
+fn a_round_named_by_a_closed_splines_strips_is_on_the_edge_picked() {
+    let mut s = closed_spline(&DROP, json!({}));
+    run(&mut s, "solid.fillet", json!({"edges": [[100, 0, 5]], "radius": 0.5}));
+    let strips = json!(["F2:side:s1#1|F2:side:s1#2"]);
+    let (corner, up, low) = (json!([[100.0, 0.0, 5.0]]), json!([0.0, 0.0, 1.0]), json!([100.0, 0.0, 0.0]));
+    for (what, name, pick, dir, min, says) in [
+        ("as 0.77.0 saved it", &strips, &corner, &up, &low, None),
+        ("other strips", &json!(["F2:side:s1#1|F2:side:s1#296"]), &corner, &up, &low, None),
+        ("half-way round", &strips, &json!([[145.0, 18.75, 5.0]]), &up, &low, Some("smooth")),
+        ("on no edge", &strips, &json!([[120.0, 14.0, 5.0]]), &up, &low, Some("reselect")),
+        ("another way", &strips, &corner, &json!([1.0, 0.0, 0.0]), &low, Some("reselect")),
+        ("moved", &strips, &corner, &up, &json!([90.0, 0.0, 0.0]), Some("reselect")),
+        ("another curve", &json!(["F2:side:s2#1|F2:side:s2#2"]), &corner, &up, &low, Some("reselect")),
     ] {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
-        let mut opened = crate::session();
-        opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
-        run(&mut opened, "doc.open", json!({"path": path}));
-        same_bodies(&format!("{file} at once"), &measured(&mut opened), &[was]);
-        let said = opened.settle_recheck(true).join(" ");
-        assert!(said.contains("P came out differently"), "{file}: {said}");
-        same_bodies(&format!("{file} as saved"), &measured(&mut opened), &[was]);
-        run(&mut opened, "edit.undo", json!({}));
-        same_bodies(&format!("{file} rebuilt"), &measured(&mut opened), &[rebuilt]);
-        for r in &opened.model.results {
-            assert!(r.error.is_none(), "{file}: {}: {:?}", r.name, r.error);
+        let mut design: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        let fillet = design["features"].as_array_mut().unwrap().last_mut().unwrap();
+        fillet["edge_names"] = name.clone();
+        fillet["edges"] = pick.clone();
+        fillet["edge_refs"] = json!([{"dir": dir, "min": min, "max": [145.0, 22.22203221243066, 10.0]}]);
+        let mut opened = crate::session_new(solidcraft_doc::Document::from_json(&design.to_string()).unwrap());
+        let error = last_error(&opened);
+        match says {
+            None => {
+                assert_eq!(error, None, "{what}");
+                same_bodies(what, &measured(&mut opened), &[(4496.029838, 5)]);
+            }
+            Some(says) => assert!(error.as_ref().is_some_and(|e| e.contains(says)), "{what}: {error:?}"),
         }
     }
-    crate::wait_for_kept_designs();
 }
 
 /// `plane-closed-spline-wall-0.78.0.sc`: a pocket cut from a plane that touches the drop's one wall. The

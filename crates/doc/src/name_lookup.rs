@@ -518,6 +518,28 @@ pub(crate) fn renumbered_positional_edge(b: &ModelBody, name: &str, found: Optio
     (pair.into_iter().all(answers) && runs_along(b, j, dir)).then_some(j)
 }
 
+/// The edge a blend's stored edge name `name` meant when it names two numbered walls of one sketch curve
+/// (`F2:side:s1#1|F2:side:s1#2`) and finds no single edge: the straight edge `near` lies on (exactly,
+/// clear of its ends, see [`exact_edge_through`]), when it is between two walls of that curve too and runs
+/// along `dir`, as the picked edge did. To 0.77.0 a closed spline drawn clockwise was some 300 flat
+/// strips, and the edge at its corner was between two of them. It is two walls now, which meet at the
+/// corner and half-way round, so the two edges between them have a number of their own, which the
+/// saved name has not (#45052). The caller checks that the body has not moved.
+pub(crate) fn edge_between_walls_of_one_curve(b: &ModelBody, name: &str, near: Vec3, dir: Vec3) -> Option<usize> {
+    if b.body.is_mesh() || !near.is_finite() || dir.len() < 0.5 || strip_edge_number(name).len() != name.len() {
+        return None;
+    }
+    let wanted = without_face_ties(name)?;
+    let [x, y] = wanted.faces.as_slice() else { return None };
+    if x != y {
+        return None;
+    }
+    let j = exact_edge_through(b, near)?;
+    let names = naming::edge_name_index(b);
+    let now = without_face_ties(strip_edge_number(names.names.get(j)?))?;
+    (now == wanted && runs_along(b, j, dir)).then_some(j)
+}
+
 /// Whether edge name `name` names two faces of body `b` by their numbers (`<body>:face:<k>`, see
 /// [`positional_face`]), whatever the numbers are.
 fn by_face_numbers(b: &ModelBody, name: &str) -> bool {
