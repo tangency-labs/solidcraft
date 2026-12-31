@@ -1561,7 +1561,7 @@ jobs:
           if [ "$EVENT_NAME" = pull_request ] && [ "$STEP_EXPORT" = true ]; then
             base="($base) | (package(=solidcraft-kernel-solidcore) & binary(=step_export_bytes))"
           fi
-          if [ -n "$EXTRA" ]; then base="($base) | (default() & $EXTRA)"; fi
+          if [ -n "$EXTRA" ]; then base="($base) | (default() & ($EXTRA))"; fi
           # The GPU path tracer's tests, and the UI test that builds its pipeline, run only in their own
           # job (GPU path tests), nightly and by hand. This is that job's filter.
           excluded='(package(=solidcraft-gpu) & test(/^path::/)) | (package(=solidcraft-ui-egui) & test(=render_workspace::tests::progressive_image_controls_route_to_the_registered_host))'

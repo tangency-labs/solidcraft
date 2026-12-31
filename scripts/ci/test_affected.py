@@ -367,6 +367,9 @@ class RealWorkspace(unittest.TestCase):
         got = affected.extra_tests([note + "boolean-rib-to-tangent-boss.txt", note + "split-seam.txt"], ["solidcraft-kernel"])
         self.assertEqual(got, f"(package(=solidcraft-engine) & ({boolean[affected.ENGINE]})) | "
                               f"(package(=solidcraft-kernel-solidcore) & ({boolean[affected.ADAPTER]}))")
+        # Two packages are joined with `|`, and `&` binds tighter: ci.yml puts the whole into brackets.
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../.github/workflows/ci.yml"), encoding="utf-8") as f:
+            self.assertIn("(default() & ($EXTRA))", f.read())
         # A package the pull request tests anyway is left out.
         got = affected.extra_tests([note + "boolean-a.txt"], ["solidcraft-kernel-solidcore"])
         self.assertEqual(got, f"(package(=solidcraft-engine) & ({boolean[affected.ENGINE]}))")
