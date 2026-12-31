@@ -201,7 +201,7 @@ fn environment_editor_gradient_and_atmosphere_refuse_hostile_values_atomically()
 fn environment_editor_stage_removal_requires_confirm_and_rejects_stale_answers() {
     for stale in [false, true] {
         let mut h = environment_editor_fixture();
-        environment::commit_ground(&mut h.app, true, environment::Ground { margin: 1.0, gap: 0.1, color: [0.18; 3] }).unwrap();
+        environment::commit_ground(&mut h.app, true, environment::Ground { margin: 1.0, gap: 0.1, color: [0.18; 3], shadow_only: false }).unwrap();
         let before = h.app.session.doc.clone();
         environment::request_stage_removal(&h.app, &h.ctx);
         for _ in 0..3 {
@@ -525,7 +525,7 @@ fn environment_editor_controls_commit_one_undo_each_and_refuse_hostile_edits() {
         environment::commit_backdrop(&mut h.app, color, transparent).unwrap();
         assert_eq!(h.app.session.undo.len(), undo + 1);
     }
-    let mut ground = environment::Ground { margin: 0.25, gap: 0.1, color: [0.18; 3] };
+    let mut ground = environment::Ground { margin: 0.25, gap: 0.1, color: [0.18; 3], shadow_only: false };
     for edit in 0..5 {
         match edit {
             1 => ground.margin = 1.0,
@@ -536,6 +536,29 @@ fn environment_editor_controls_commit_one_undo_each_and_refuse_hostile_edits() {
         let undo = h.app.session.undo.len();
         environment::commit_ground(&mut h.app, edit != 4, ground.clone()).unwrap();
         assert_eq!(h.app.session.undo.len(), undo + 1);
+    }
+    // The shadow catcher is saved for GPU path tracing only; every other method draws the ground (#33454).
+    for method in ["gpu_path", "cpu_raytrace"] {
+        let name = h.app.render_workspace.view.name.clone();
+        h.app.run("render.settings.set", json!({"name":name,"set":{"stage":[],"job":{"method":method,"options":{}}}})).unwrap();
+        setups::load(&mut h.app);
+        ground.shadow_only = true;
+        environment::commit_ground(&mut h.app, true, ground.clone()).unwrap();
+        assert_eq!(h.app.session.doc.render.setups[&name].stage.has_shadow_only(), method == "gpu_path");
+        environment::commit_ground(&mut h.app, false, ground.clone()).unwrap();
+    }
+    // Switched to the CPU, a saved catcher can still be replaced or removed there.
+    for enabled in [true, false] {
+        let name = h.app.render_workspace.view.name.clone();
+        h.app.run("render.settings.set", json!({"name":name,"set":{"stage":[],"job":{"method":"gpu_path","options":{}}}})).unwrap();
+        setups::load(&mut h.app);
+        environment::commit_ground(&mut h.app, true, ground.clone()).unwrap();
+        h.app.render_workspace.view.method = ImageMethod::CpuRaytrace;
+        assert!(setups::snapshot(&h.app).is_err(), "it can't be rendered or saved as it is");
+        environment::commit_ground(&mut h.app, enabled, ground.clone()).unwrap();
+        let setup = &h.app.session.doc.render.setups[&name];
+        assert!(matches!(setup.job, Some(solidcraft_engine::doc::render_settings::RenderJob::CpuRaytrace { .. })));
+        assert_eq!((setup.stage.is_empty(), setup.stage.has_shadow_only()), (!enabled, false));
     }
     let before = h.app.session.doc.clone();
     let undo = h.app.session.undo.len();

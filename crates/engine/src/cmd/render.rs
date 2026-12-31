@@ -182,7 +182,7 @@ CommandSpec::new("render.library.physical.prepare", "Prepare Physical Reference"
 CommandSpec::new("render.stage.ground", "Save Render Ground", crate::checked!("render.stage.ground", staging::ground)).icon("render_scene")
     .contract(&staging::GROUND_CONTRACT)
     .output(crate::schema::output_schema_for::<crate::schema::render_stage::StageSaved>)
-    .params("name: typed raytrace setup, set?: setup patch, margin_fraction?:0.25, gap_mm?:0.1, reflectance_linear?:[0.18,0.18,0.18], replace_stage?:false. Fits one finite passive ground below the visible product once and saves its physical transforms in one undo. Product AABB separation is rechecked on every render."),
+    .params("name: typed raytrace setup, set?: setup patch, margin_fraction?:0.25, gap_mm?:0.1, reflectance_linear?:[0.18,0.18,0.18], shadow_only?:false (true: a GPU path setup keeps only the shadows on the ground, so the background shows through it), replace_stage?:false. Fits one finite passive ground below the visible product once and saves its physical transforms in one undo. Product AABB separation is rechecked on every render."),
 CommandSpec::new("render.stage.backdrop", "Save Physical Render Background", crate::checked!("render.stage.backdrop", staging::backdrop)).icon("render_scene").doc_only()
     .contract(&staging::BACKDROP_CONTRACT)
     .output(crate::schema::output_schema_for::<crate::schema::render_stage::StageSaved>)
@@ -479,6 +479,14 @@ pub(super) fn with_setup_name(error: crate::EngineError, setup: Option<&str>) ->
 }
 
 fn patched_settings(s: &Session, name: &str, set: &Value, cmd: &str) -> Result<RenderSetup> {
+    let setup = patched_before_checks(s, name, set, cmd)?;
+    setup.validate().map_err(|e| bad(cmd, e.to_string()))?;
+    Ok(setup)
+}
+
+/// The patched setup, not yet validated: for a command that still replaces the part of it the
+/// rest may not go with, as a new stage does. It validates the setup once that part is in.
+fn patched_before_checks(s: &Session, name: &str, set: &Value, cmd: &str) -> Result<RenderSetup> {
     RenderSettings::validate_name(name).map_err(|e| bad(cmd, e.to_string()))?;
     // A RenderSetup has `SETUP_FIELDS`, including surfaces, optics, coats and stage; the published
     // schemas list the same fields. Bound the patch by them; decoding below still rejects any
@@ -493,9 +501,7 @@ fn patched_settings(s: &Session, name: &str, set: &Value, cmd: &str) -> Result<R
     for (key, value) in patch {
         object.insert(key.clone(), value.clone());
     }
-    let setup: RenderSetup = serde_json::from_value(value).map_err(|e| bad(cmd, e.to_string()))?;
-    setup.validate().map_err(|e| bad(cmd, e.to_string()))?;
-    Ok(setup)
+    serde_json::from_value(value).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// Commands that take something out of a saved setup refuse a name that is not one, instead of

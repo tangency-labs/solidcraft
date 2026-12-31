@@ -182,6 +182,11 @@ impl RenderSetup {
         if !self.stage.is_empty() && matches!(self.job, Some(RenderJob::Raster { .. })) {
             return Err(DocError::Invalid("passive stage geometry requires raytracing; raster cannot silently discard it".into()));
         }
+        if self.stage.has_shadow_only() && matches!(self.job, Some(RenderJob::CpuRaytrace { .. })) {
+            return Err(DocError::Invalid(
+                "a ground that only keeps the shadow needs GPU path tracing; choose gpu_path, or save the ground with shadow_only: false".into(),
+            ));
+        }
         if !self.surfaces.is_empty() {
             match &self.job {
                 Some(RenderJob::GpuPath { .. }) => {}

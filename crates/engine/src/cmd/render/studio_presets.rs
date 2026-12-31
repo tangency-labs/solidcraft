@@ -127,6 +127,7 @@ fn candidate(s: &Session, input: &PresetParams, command: &str) -> Result<Candida
         half_u_mm: [(size.x * 0.5).max(0.001) + extent, 0.0, 0.0],
         half_v_mm: [0.0, (size.y * 0.5).max(0.001) + extent, 0.0],
         reflectance_linear: reflectance,
+        shadow_only: false,
     });
     setup.stage = Stage::new(panels).map_err(|e| bad(command, e.to_string()))?;
     setup.exposure_ev = source["exposure_ev"].as_f64().ok_or_else(|| bad(command, "native composition exposure missing"))?;

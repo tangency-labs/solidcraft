@@ -56,9 +56,12 @@ pub(super) fn ground(s: &mut Session, params: &Value) -> Result<Value> {
     if !input.replace_stage && s.doc.render.setups.get(&input.name).is_some_and(|setup| !setup.stage.is_empty()) {
         return Err(bad(command, "existing stage requires replace_stage: true"));
     }
-    let mut setup = super::patched_settings(s, &input.name, &input.set, command)?;
+    let mut setup = super::patched_before_checks(s, &input.name, &input.set, command)?;
     if !matches!(setup.job, Some(RenderJob::CpuRaytrace { .. } | RenderJob::GpuPath { .. })) {
         return Err(bad(command, "ground requires an explicit CPU raytrace or GPU path setup"));
+    }
+    if input.shadow_only && !matches!(setup.job, Some(RenderJob::GpuPath { .. })) {
+        return Err(bad(command, "a ground that only keeps the shadow (shadow_only) needs a GPU path setup"));
     }
     if !setup.stage.is_empty() && !input.replace_stage {
         return Err(bad(command, "existing stage requires replace_stage: true"));
@@ -79,17 +82,20 @@ pub(super) fn ground(s: &mut Session, params: &Value) -> Result<Value> {
         half_u_mm: [u, 0., 0.],
         half_v_mm: [0., v, 0.],
         reflectance_linear: input.reflectance_linear,
+        shadow_only: input.shadow_only,
     }])
     .map_err(|e| bad(command, e.to_string()))?;
+    setup.validate().map_err(|e| bad(command, e.to_string()))?;
     apply(&mut scene, &setup, command)?;
     reply(command, save(s, input.name, setup, command)?)
 }
 pub(super) fn clear(s: &mut Session, params: &Value) -> Result<Value> {
     let command = "render.stage.clear";
     let input: ClearParams = serde_json::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
-    let mut setup = super::patched_settings(s, &input.name, &input.set, command)?;
+    let mut setup = super::patched_before_checks(s, &input.name, &input.set, command)?;
     super::require_saved_setup(s, &input.name, command)?;
     setup.stage = Stage::default();
+    setup.validate().map_err(|e| bad(command, e.to_string()))?;
     reply(command, save(s, input.name, setup, command)?)
 }
 
@@ -105,7 +111,7 @@ pub(super) fn backdrop(s: &mut Session, params: &Value) -> Result<Value> {
     if !input.replace_stage && s.doc.render.setups.get(&input.name).is_some_and(|p| !p.stage.is_empty()) {
         return Err(bad(command, "existing stage requires replace_stage: true"));
     }
-    let mut setup = super::patched_settings(s, &input.name, &input.set, command)?;
+    let mut setup = super::patched_before_checks(s, &input.name, &input.set, command)?;
     if !matches!(setup.job, Some(RenderJob::CpuRaytrace { .. } | RenderJob::GpuPath { .. })) {
         return Err(bad(command, "physical backgrounds require an explicit raytrace setup"));
     }
@@ -144,6 +150,7 @@ pub(super) fn backdrop(s: &mut Session, params: &Value) -> Result<Value> {
         half_u_mm: edge,
         half_v_mm: [depth.x * (start - near) * 0.5, depth.y * (start - near) * 0.5, 0.],
         reflectance_linear: input.reflectance_linear,
+        shadow_only: false,
     });
     let (wall_depth, wall_bottom) = if matches!(input.kind, BackdropKind::Cyclorama) {
         for i in 0..24 {
@@ -157,6 +164,7 @@ pub(super) fn backdrop(s: &mut Session, params: &Value) -> Result<Value> {
                 half_u_mm: edge,
                 half_v_mm: [depth.x * (db - da) * 0.5, depth.y * (db - da) * 0.5, (zb - za) * 0.5],
                 reflectance_linear: input.reflectance_linear,
+                shadow_only: false,
             });
         }
         (start + radius, floor + radius)
@@ -169,8 +177,10 @@ pub(super) fn backdrop(s: &mut Session, params: &Value) -> Result<Value> {
         half_u_mm: edge,
         half_v_mm: [0., 0., (top - wall_bottom) * 0.5],
         reflectance_linear: input.reflectance_linear,
+        shadow_only: false,
     });
     setup.stage = Stage::new(panels).map_err(|e| bad(command, e.to_string()))?;
+    setup.validate().map_err(|e| bad(command, e.to_string()))?;
     apply(&mut scene, &setup, command)?;
     let mut result = save(s, input.name, setup, command)?;
     result.geometry_kind = Some(

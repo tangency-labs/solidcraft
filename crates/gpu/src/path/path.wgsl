@@ -1132,13 +1132,47 @@ fn sun_sample(rng:ptr<function,u32>)->EnvironmentSample {
 }
 // The three fixed lights of the preview without studio lighting: direction and intensity.
 const FIXED_LIGHTS = array<vec4<f32>,3>(vec4<f32>(0.6,0.0,0.8,3.0),vec4<f32>(-0.8,0.0,0.6,1.0),vec4<f32>(0.0,-0.6,0.8,1.5));
+// One light sample of a shadow-only panel, waiting for its shadow ray (see direct_light).
+struct ShadowCandidate {
+    sample: EnvironmentSample, direction: vec3<f32>, distance: f32,
+    origin: vec3<f32>, origin_low: vec3<f32>, punctual: bool,
+};
 // Next-event estimation for every light source family through ONE shadow-ray call site, like
 // volume_direct. Native compilers inline each call of the BVH walk; one walk per source family
 // made `main` too large for NVIDIA's Vulkan compiler (#6705). Studio lighting visits every area
 // light, then the environment, then the sun, drawing random numbers in that order; hard
 // directions follow without consuming random numbers. Without explicit lighting
 // the three fixed lights are used.
-fn direct_light(t: Triangle, position: vec3<f32>, physical: PrecisePoint, o: vec3<f32>, n: vec3<f32>, geometric: vec3<f32>, v: vec3<f32>, remaining: u32, rng: ptr<function,u32>) -> vec3<f32> {
+//
+// For a panel that only keeps the shadow (`catcher`), the result is how dark the shadow is, 0 to 1,
+// in every channel, instead of light. It is one minus the light that arrives over the light that
+// would arrive with nothing in the way. A sample of the lights is accepted with a chance in
+// proportion to its light, and only an accepted one gets a shadow ray. Accepted samples are spread
+// exactly as the light that arrives is, so the mean over many paths is that ratio. An average
+// within a batch of samples would not be: it divides by the batch's own light.
+// After SHADOW_TRIES refusals one of them is taken in proportion to its light.
+// A light card in front of another light is part of the lighting, not a shadow, and scene
+// fog dims both sides of the ratio, so neither darkens the panel.
+const SHADOW_TRIES = 1024u;
+const LIGHT_SOURCES = 22u; // 4 light cards, environment, sun, 8 directions, 8 points or spots
+const LUMA = vec3<f32>(0.2126,0.7152,0.0722);
+// The most a light card's sample can give at `position`, over the card's luminance. PI: the card
+// is so near that directions are drawn by their cosine instead of points on the card.
+fn card_bound(light: AreaLight, position: vec3<f32>, n: vec3<f32>) -> f32 {
+    let center = light.center.xyz-position;
+    if area_pdf(light,center)<=0.0 { return 0.0; }
+    let height = dot(n,center)+abs(dot(n,light.u.xyz))+abs(dot(n,light.v.xyz));
+    if height<=0.0 { return 0.0; }
+    let across = clamp(vec2<f32>(dot(center,light.u.xyz)/dot(light.u.xyz,light.u.xyz),dot(center,light.v.xyz)/dot(light.v.xyz,light.v.xyz)),vec2<f32>(-1.0),vec2<f32>(1.0));
+    let nearest = center-light.u.xyz*across.x-light.v.xyz*across.y;
+    let distance = length(nearest);
+    let depth = -dot(unit(cross(light.u.xyz,light.v.xyz)),center);
+    // Both cosines are at most their distance from the plane over the shortest distance.
+    let area = light.center.w*min(1.0,height/distance)*min(1.0,depth/distance);
+    if !(area<PI*distance*distance) { return PI; }
+    return area/(distance*distance);
+}
+fn direct_light(t: Triangle, position: vec3<f32>, physical: PrecisePoint, o: vec3<f32>, n: vec3<f32>, geometric: vec3<f32>, v: vec3<f32>, remaining: u32, catcher: bool, rng: ptr<function,u32>) -> vec3<f32> {
     transport_connection_origin=physical.hi;transport_connection_origin_low=physical.lo;
     var result = vec3<f32>(0.0);
     let opaque = 1.0-t.base.w;
@@ -1146,7 +1180,48 @@ fn direct_light(t: Triangle, position: vec3<f32>, physical: PrecisePoint, o: vec
     if studio && opaque<=0.0 { return result; }
     let area_count = u32(u.light_count.w);
     let count = select(3u, area_count+2u+u32(u.light_count.x)+u32(u.light_count.y), studio);
-    for (var source=0u; source<count; source+=1u) {
+    // The most light one sample of each source can give, and all of them together.
+    var bounds: array<f32,LIGHT_SOURCES>;
+    var bound = 0.0;
+    if catcher {
+        for (var i=0u; i<min(count,LIGHT_SOURCES); i+=1u) {
+            var most = 0.0;
+            if !studio {
+                let light = FIXED_LIGHTS[i];
+                most = light.w*u.lighting.z*u.studio_weights[i]*dot(n,light.xyz);
+            } else if i<area_count {
+                most = dot(u.area_lights[i].radiance.xyz,LUMA)*card_bound(u.area_lights[i],position,n);
+            } else if i==area_count {
+                // Drawn in proportion to its luminance, so every direction gives the same.
+                if u.environment_map.w>0.0 || any(u.environment.xyz>vec3<f32>(0.0)) {
+                    let sky = env_sample(rng);
+                    if sky.pdf>0.0 { most = dot(sky.radiance,LUMA)/sky.pdf; }
+                }
+            } else if i==area_count+1u {
+                if u.sun_radiance.w>0.0 { most = dot(u.sun_radiance.xyz,LUMA)/u.sun_radiance.w; }
+            } else if i<area_count+2u+u32(u.light_count.x) {
+                let light = u.directional_lights[i-area_count-2u];
+                most = dot(light.color.xyz,LUMA)*light.direction.w*dot(n,light.direction.xyz);
+            } else {
+                let value = punctual_sample(u.punctual_lights[i-area_count-2u-u32(u.light_count.x)],physical);
+                if value.omitted==0u { most = dot(value.radiance,LUMA)*dot(n,value.direction); }
+            }
+            bounds[i] = max(most,0.0);
+            bound += bounds[i];
+        }
+        if bound<=0.0 { return result; }
+    }
+    var total = 0.0;
+    var kept: ShadowCandidate;
+    for (var turn=0u; turn<select(count,SHADOW_TRIES+1u,catcher); turn+=1u) {
+        var source = turn;
+        let last_turn = turn==SHADOW_TRIES;
+        if catcher && !last_turn {
+            var pick = random(rng)*bound;
+            source = 0u;
+            while source+1u<count && pick>=bounds[source] { pick -= bounds[source]; source += 1u; }
+            if bounds[source]<=0.0 { continue; }
+        }
         var sample = EnvironmentSample(vec3<f32>(0.0,0.0,1.0),vec3<f32>(0.0),0.0);
         var shadow_direction = vec3<f32>(0.0,0.0,1.0);
         var shadow_distance = FAR;
@@ -1155,7 +1230,13 @@ fn direct_light(t: Triangle, position: vec3<f32>, physical: PrecisePoint, o: vec
         if transport_medium_id!=0.0 {shadow_origin=physical.hi;shadow_origin_low=physical.lo;}
         var punctual = false;
         var physical_distance = FAR;
-        if !studio {
+        if catcher && last_turn {
+            if total<=0.0 { break; }
+            sample = kept.sample;
+            shadow_direction = kept.direction; shadow_distance = kept.distance;
+            shadow_origin = kept.origin; shadow_origin_low = kept.origin_low;
+            punctual = kept.punctual;
+        } else if !studio {
             let light = FIXED_LIGHTS[source];
             if u.lighting.z <= 0.0 || dot(geometric,light.xyz)<=0.0 || dot(n,light.xyz)<=0.0 { continue; }
             sample = EnvironmentSample(light.xyz,vec3<f32>(light.w*u.lighting.z*u.studio_weights[source]),1.0);
@@ -1163,12 +1244,22 @@ fn direct_light(t: Triangle, position: vec3<f32>, physical: PrecisePoint, o: vec
         } else {
             if source<area_count {
                 let light = u.area_lights[source];
-                let point = light.center.xyz + light.u.xyz*(2.0*random(rng)-1.0) + light.v.xyz*(2.0*random(rng)-1.0);
-                let delta = point-position;
-                sample = EnvironmentSample(unit(delta),light.radiance.xyz,area_pdf(light,delta));
-                let shadow = precise_point_delta(point,vec3<f32>(0.0),shadow_origin,shadow_origin_low);
-                shadow_direction = unit(shadow);
-                shadow_distance = length(shadow);
+                if catcher && card_bound(light,position,n)==PI {
+                    let radius = sqrt(random(rng)); let phi = 2.0*PI*random(rng);
+                    let height = sqrt(max(0.0,1.0-radius*radius));
+                    shadow_direction = from_local(vec3<f32>(radius*cos(phi),radius*sin(phi),height),n);
+                    let card = emitter_hit_precise(shadow_origin,shadow_origin_low,shadow_direction,u.lighting.x);
+                    if card.index!=source || area_pdf(light,shadow_direction)<=0.0 { continue; }
+                    shadow_distance = card.distance;
+                    sample = EnvironmentSample(shadow_direction,light.radiance.xyz,dot(n,shadow_direction)/PI);
+                } else {
+                    let point = light.center.xyz + light.u.xyz*(2.0*random(rng)-1.0) + light.v.xyz*(2.0*random(rng)-1.0);
+                    let delta = point-position;
+                    sample = EnvironmentSample(unit(delta),light.radiance.xyz,area_pdf(light,delta));
+                    let shadow = precise_point_delta(point,vec3<f32>(0.0),shadow_origin,shadow_origin_low);
+                    shadow_direction = unit(shadow);
+                    shadow_distance = length(shadow);
+                }
             } else if source==area_count {
                 if u.environment_map.w<=0.0 && !any(u.environment.xyz>vec3<f32>(0.0)) { continue; }
                 sample = env_sample(rng);
@@ -1213,15 +1304,31 @@ fn direct_light(t: Triangle, position: vec3<f32>, physical: PrecisePoint, o: vec
         var visibility = blocked_shadow();
         let shadow_minimum=select(u.lighting.x,0.0,punctual || transport_medium_id!=0.0);
         let emitter_limit=shadow_distance-select(u.lighting.x*2.0,0.0,punctual);
-        if !studio || emitter_hit_precise(shadow_origin,shadow_origin_low,shadow_direction,shadow_minimum).distance>=emitter_limit {
+        let clear = !studio || emitter_hit_precise(shadow_origin,shadow_origin_low,shadow_direction,shadow_minimum).distance>=emitter_limit;
+        if catcher && !last_turn {
+            if !clear { continue; }
+            let share = dot(sample.radiance,LUMA)*dot(n,sample.direction)/(sample.pdf*bounds[source]);
+            if random(rng)>=share {
+                total += share;
+                if random(rng)*total<share {
+                    kept = ShadowCandidate(sample,shadow_direction,shadow_distance,shadow_origin,shadow_origin_low,punctual);
+                }
+                continue;
+            }
+        }
+        if clear {
             visibility = shadow_transmittance(shadow_origin,shadow_origin_low,shadow_direction,shadow_distance,shadow_minimum);
-            if !OPAQUE_SCENE && studio && u.volume_min.w>0.0 {
+            if !OPAQUE_SCENE && studio && u.volume_min.w>0.0 && !catcher {
                 // A punctual connection is attenuated along its physical segment.
                 let attenuation=volume_transmittance_precise(select(shadow_origin,physical.hi,punctual),select(shadow_origin_low,physical.lo,punctual),
                     select(shadow_direction,sample.direction,punctual),select(shadow_distance,physical_distance,punctual));
                 visibility.transmittance*=attenuation;
                 visibility.branch_pdf*=attenuation;
             }
+        }
+        if catcher {
+            // Tinted glass takes more of one colour, and counts by how much of that colour there is.
+            return vec3<f32>(1.0-clamp(dot(sample.radiance*visibility.transmittance,LUMA)/dot(sample.radiance,LUMA),0.0,1.0));
         }
         let nl = dot(n,sample.direction);
         // A hard source is a delta distribution. A continuous BSDF continuation
@@ -1330,6 +1437,8 @@ fn sample_path_lane(pixel: u32, lane: u32) -> vec4<f32> {
     var media: array<Medium,MEDIUM_CAPACITY>;
     var medium_count = 0u;
     var texture_path_length = 0.0;
+    // The camera ray went on through a panel that only keeps the shadow.
+    var passed_panel = false;
     for (var bounce = 0u; bounce < u.sampling.y; bounce += 1u) {
         // Classify the actual sampled primary/pupil origin once, before an opaque
         // hit, emitter endpoint, subsurface flight or escape can consume its segment.
@@ -1412,17 +1521,19 @@ fn sample_path_lane(pixel: u32, lane: u32) -> vec4<f32> {
             } else {
                 segment=volume_segment(o+o_low,d,min(hit.distance,emitter_distance));
             }
-            let length=segment.y-segment.x;
+            // The fog in front of a panel the camera ray went through is already behind it.
+            let fog_start=select(segment.x,max(segment.x,0.0),passed_panel);
+            let length=segment.y-fog_start;
             if length>0.0 {
                 let travel=-log(1.0-random(&rng))/u.volume_min.w;
                 if travel<length {
-                    texture_path_length+=segment.x+travel;
-                    let position=o+o_low+d*(segment.x+travel);
+                    texture_path_length+=fog_start+travel;
+                    let position=o+o_low+d*(fog_start+travel);
                     coverage=1.0;
                     throughput*=u.volume_albedo.xyz;
                     if !any(throughput>vec3<f32>(0.0)) { break; }
                     let remaining=u.sampling.y-bounce-1u;
-                    var physical=PrecisePoint(o,o_low+d*(segment.x+travel));
+                    var physical=PrecisePoint(o,o_low+d*(fog_start+travel));
                     if u.light_count.y>0.0 {physical=punctual_offset(physical,vec3<f32>(0.0));}
                     radiance=add_light(radiance,throughput,volume_direct(position,physical,d,remaining,&rng),1.0,bounce);
                     if remaining==0u { break; }
@@ -1524,6 +1635,11 @@ fn sample_path_lane(pixel: u32, lane: u32) -> vec4<f32> {
             let current=media[medium_count-1u];transport_medium_id=current.id;transport_medium_ior=current.ior;
             transport_medium_sigma=current.sigma;transport_medium_scatter=current.scatter.x;
         }
+        // Seen by the camera, a panel that only keeps the shadow is black where the shadow falls
+        // and is not there where the light arrives: a path ends on it with the shadow's
+        // darkness as its chance, and otherwise goes on to what lies behind. Reflected and
+        // refracted rays see the panel as any other.
+        let catcher = bounce==0u && (u32(captured.interior.z)&4u)!=0u;
         // Glass has no opaque closure. Finish the dielectric event before
         // making the texture sampling temporaries live.
         if !OPAQUE_SCENE && captured.base.w > 0.0 && random(&rng) < captured.base.w {
@@ -1686,7 +1802,17 @@ fn sample_path_lane(pixel: u32, lane: u32) -> vec4<f32> {
         let n=select(original_normal,mapped_normal,dot(mapped_normal,v)>0.0);
         // The flake is found last, from the final shading normal, as on the CPU.
         let t=on_flake(aged,shading_position,n);
-        radiance = add_light(radiance,throughput,direct_light(t,shading_position,physical,o,n,geometric,v,u.sampling.y-bounce-1u,&rng),1.0,bounce);
+        let direct = direct_light(t,shading_position,physical,o,n,geometric,v,u.sampling.y-bounce-1u,catcher,&rng);
+        if catcher {
+            if random(&rng)<direct.x { break; }
+            coverage = 0.0;
+            passed_panel = true;
+            o = position+d*(u.lighting.x*2.0);
+            // The next pass is still the camera ray: the loop's step makes this 0 again.
+            bounce -= 1u;
+            continue;
+        }
+        radiance = add_light(radiance,throughput,direct,1.0,bounce);
         radiance = add_light(radiance,throughput,photon_gather(t,shading_position,n,geometric,v,u.sampling.y-bounce-1u),1.0,bounce);
         d = sample_surface(t,n,v,&rng);
         let nl = dot(n,d);

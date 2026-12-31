@@ -842,6 +842,7 @@ pub(super) fn rig_stage(input: &RigInput, command: &str) -> Result<solidcraft_re
             half_u_mm: u.map(|x| x * width),
             half_v_mm: v.map(|x| x * height),
             reflectance_linear: triple(&card["material"]["reflectance_linear_srgb"], command)?,
+            shadow_only: false,
         });
     }
     Stage::new(panels).map_err(|e| bad(command, e.to_string()))
@@ -854,6 +855,7 @@ pub(super) fn rig_clearance(scene: &solidcraft_render::ProductScene, lighting: &
             half_u_mm: light.u,
             half_v_mm: light.v,
             reflectance_linear: [0.; 3],
+            shadow_only: false,
         };
         for body in &scene.meshes {
             if !panel.separated_from(body.mesh.bounds()).map_err(|e| bad(command, e.to_string()))? {

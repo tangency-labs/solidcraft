@@ -317,7 +317,7 @@ fn hash_option_surface(hasher: &mut Sha256, surface: Option<OpaqueSurface>) {
             hasher.update(s.metallic().to_bits().to_le_bytes());
             hasher.update(s.roughness().to_bits().to_le_bytes());
             hasher.update(s.dielectric_ior().to_bits().to_le_bytes());
-            hasher.update([u8::from(s.metal_energy_compensation())]);
+            hasher.update([u8::from(s.metal_energy_compensation()) | (u8::from(s.is_shadow_only()) << 1)]);
             match s.clear_coat() {
                 None => hasher.update([0u8]),
                 Some(coat) => {
@@ -813,7 +813,8 @@ pub(super) fn flatten_with_media(scene: &ProductScene, origin: Vec3, cancel: &Ca
                 scatter.map_or(0.0, |s| s.anisotropy),
                 (u32::from(scene.meshes.get(t.medium.saturating_sub(1) as usize).is_some_and(|body| body.name.starts_with("__render_stage__/")))
                     | (u32::from(t.scalar_face) << 1)
-                    | (t.flakes << 2)) as f64,
+                    | (u32::from(t.surface.is_shadow_only()) << 2)
+                    | (t.flakes << 3)) as f64,
             ),
             parent_triangle as f32,
         );

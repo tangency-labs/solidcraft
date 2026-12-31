@@ -192,6 +192,7 @@ pub(crate) fn admit_layout(scene: &ProductScene, request: &ImageRequest, options
 
 fn admit_layout_with_workers(scene: &ProductScene, request: &ImageRequest, options: &RaytraceOptions, workers: u16) -> job::Result<Admission> {
     options.validate()?;
+    crate::stage::refuse_shadow_only(scene)?;
     if !(1..=job::MAX_CPU_THREADS).contains(&workers) {
         return Err(JobError::new(ErrorCode::InvalidRequest, "CPU worker admission requires 1..64 workers"));
     }

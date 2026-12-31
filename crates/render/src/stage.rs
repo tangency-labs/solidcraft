@@ -13,6 +13,13 @@ use solidcraft_viewport::surface::OpaqueSurface;
 use std::{collections::BTreeSet, fmt, sync::Arc};
 
 pub const MAX_STAGE_PANELS: usize = 32;
+/// Refuses a scene with a panel that only keeps the shadow, for the renderers that would draw it.
+pub fn refuse_shadow_only(scene: &ProductScene) -> Result<()> {
+    if scene.meshes.iter().filter_map(|body| body.surface).any(OpaqueSurface::is_shadow_only) {
+        return Err(invalid("a ground that only keeps the shadow needs GPU path tracing"));
+    }
+    Ok(())
+}
 fn invalid(message: impl Into<String>) -> JobError {
     JobError::new(ErrorCode::InvalidRequest, message)
 }
@@ -27,6 +34,9 @@ pub struct StagePanel {
     pub half_u_mm: [f64; 3],
     pub half_v_mm: [f64; 3],
     pub reflectance_linear: [f64; 3],
+    /// Seen by the camera, the panel shows only the shadows that fall on it. GPU path tracing only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shadow_only: bool,
 }
 impl StagePanel {
     pub fn validate(&self) -> Result<()> {
@@ -100,6 +110,7 @@ impl StagePanel {
         let vv = v(self.half_v_mm);
         let normal = u.cross(vv).normalized().ok_or_else(|| invalid("degenerate stage panel"))?;
         let surface = OpaqueSurface::new(v(self.reflectance_linear), 0.0, 1.0, 1.0).map_err(|e| invalid(e.to_string()))?;
+        let surface = if self.shadow_only { surface.keeping_only_the_shadow() } else { surface };
         let mut mesh = Mesh::default();
         mesh.positions.try_reserve_exact(4).map_err(|_| invalid("could not reserve stage vertices"))?;
         mesh.normals.try_reserve_exact(4).map_err(|_| invalid("could not reserve stage normals"))?;
@@ -137,6 +148,10 @@ impl Stage {
     }
     pub fn len(&self) -> usize {
         self.0.len()
+    }
+    /// Whether a panel only keeps the shadow, which only the GPU path tracer can do.
+    pub fn has_shadow_only(&self) -> bool {
+        self.0.iter().any(|panel| panel.shadow_only)
     }
     pub fn iter(&self) -> impl Iterator<Item = &StagePanel> {
         self.0.iter()
@@ -228,7 +243,14 @@ impl<'de> Deserialize<'de> for Stage {
 mod tests {
     use super::*;
     fn panel() -> StagePanel {
-        StagePanel { id: "floor".into(), center_mm: [0., 0., -1.], half_u_mm: [20., 0., 0.], half_v_mm: [0., 20., 0.], reflectance_linear: [0.18; 3] }
+        StagePanel {
+            id: "floor".into(),
+            center_mm: [0., 0., -1.],
+            half_u_mm: [20., 0., 0.],
+            half_v_mm: [0., 20., 0.],
+            reflectance_linear: [0.18; 3],
+            shadow_only: false,
+        }
     }
     #[test]
     fn analytic_clearance_covers_touching_separation_and_rotated_cards() {
@@ -264,6 +286,20 @@ mod tests {
         let token = CancelToken::default();
         token.cancel();
         assert!(stage.append_to(&mut scene, &token).is_err());
+    }
+    #[test]
+    fn a_shadow_only_panel_is_known_by_its_surface_and_refused_where_it_would_be_drawn() {
+        for shadow_only in [false, true] {
+            let stage = Stage::new(vec![StagePanel { id: "shadow_only".into(), shadow_only, ..panel() }]).unwrap();
+            let mut scene = ProductScene { meshes: vec![], bounds: Aabb3::EMPTY };
+            stage.append_to(&mut scene, &CancelToken::default()).unwrap();
+            let kept = scene.meshes[0].surface.unwrap().is_shadow_only();
+            assert_eq!((stage.has_shadow_only(), kept), (shadow_only, shadow_only));
+            assert_eq!(refuse_shadow_only(&scene).is_err(), shadow_only);
+            // A part's name is the user's, so no name makes a shadow-only panel of it (#33454).
+            scene.meshes[0].name = "__render_stage__/shadow_only/part".into();
+            assert_eq!(refuse_shadow_only(&scene).is_err(), shadow_only);
+        }
     }
     #[test]
     fn staged_metadata_roundtrips_and_hostile_inputs_refuse() {
