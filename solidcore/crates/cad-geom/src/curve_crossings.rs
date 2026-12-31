@@ -104,18 +104,12 @@ fn cross_once_at_most(a: &Hull, b: &Hull) -> bool {
     turn != 0.0
 }
 
-/// Whether `a` and `b` share an end (to within `tol`) and leave it along one line (to within
-/// `angle`), as the pieces of a smooth outline do: they touch there, which
-/// [`curve_crossings`] does not settle.
+/// Whether `a` and `b` share an end (to within `tol`), as neighbouring pieces of an outline do.
 #[must_use]
-pub fn joined_smoothly(a: &Seg2, b: &Seg2, tol: f64, angle: f64) -> bool {
-    let ends = |s: &Seg2| [(s.start(), s.start_tangent()), (s.end(), s.end_tangent())];
-    let along = |d: Vec2, e: Vec2| d.cross(e).abs() <= angle * d.len() * e.len();
-    ends(a).into_iter().any(|(p, d)| {
-        ends(b)
-            .into_iter()
-            .any(|(q, e)| p.dist(q) <= tol && along(d, e))
-    })
+pub fn joined(a: &Seg2, b: &Seg2, tol: f64) -> bool {
+    [a.start(), a.end()]
+        .into_iter()
+        .any(|p| [b.start(), b.end()].iter().any(|q| p.dist(*q) <= tol))
 }
 
 /// Whether `a`, looked at in quarters between its ends, lies within `tol` of `b`. The ends are left
@@ -405,33 +399,17 @@ mod tests {
         assert!(!runs_within(&flat, &chord, 1e-6));
     }
 
-    /// A line and an arc that starts where it ends, along it, are joined smoothly; turned by
-    /// 0.1 they are not, nor 1 apart.
+    /// Pieces that share an end are joined, whichever way they leave it; 1 apart they are not.
     #[test]
-    fn segments_joined_smoothly_share_an_end_and_its_direction() {
+    fn segments_joined_share_an_end() {
         let line = |a: [f64; 2], b: [f64; 2]| Seg2::Line {
             a: Vec2::new(a[0], a[1]),
             b: Vec2::new(b[0], b[1]),
         };
         let first = line([0.0, 0.0], [1.0, 0.0]);
-        assert!(joined_smoothly(
-            &first,
-            &parabola(1.0, 3.0, [0.0, 0.0, 1.0]),
-            1e-6,
-            1e-6
-        ));
-        assert!(!joined_smoothly(
-            &first,
-            &line([1.0, 0.0], [2.0, 0.1]),
-            1e-6,
-            1e-6
-        ));
-        assert!(!joined_smoothly(
-            &first,
-            &line([2.0, 0.0], [3.0, 0.0]),
-            1e-6,
-            1e-6
-        ));
+        assert!(joined(&first, &parabola(1.0, 3.0, [0.0, 0.0, 1.0]), 1e-6));
+        assert!(joined(&first, &line([2.0, 0.1], [1.0, 0.0]), 1e-6));
+        assert!(!joined(&first, &line([2.0, 0.0], [3.0, 0.0]), 1e-6));
     }
 
     /// y = x (2 - x) / 2 has its top, 0.5, at x = 1: a level line there, or 1e-6 under it, is

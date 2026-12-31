@@ -11,7 +11,7 @@
 //! rectangle with a hole, and the disc.
 
 use crate::drawn_twice::{Drawings, LeaveOut};
-use cad_geom::curve_crossings::{chords_stand_for, control_box, curve_crossings, joined_smoothly, runs_within, touches_line};
+use cad_geom::curve_crossings::{chords_stand_for, control_box, curve_crossings, joined, runs_within, touches_line};
 use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::collections::HashSet;
@@ -2579,12 +2579,38 @@ enum Turns {
     ByPieces,
 }
 
+/// Where the crossings of free-form curves come from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Crossings {
+    /// From the curves themselves where their chords get them wrong ([`ExactCrossings`]).
+    OfCurves,
+    /// From their chords alone.
+    OfChords,
+}
+
 /// [`island_loops`], found again with [`Turns::ByPieces`] where that brings an area back (#38165),
 /// and without the curves drawn a second time a hair off the first ([`Drawings`], #38512) where
 /// that does, or leaves the same area without the crumbs between the two drawings. Regions found
 /// whole at first stay as they are, and none found at first are run together ([`keeps_areas`]).
+///
+/// Where the crossings of some curves were taken from the curves themselves ([`ExactCrossings`]),
+/// the search by the chords' crossings alone is kept if it finds more area: an outline drawn twice
+/// a few micrometres apart crosses itself all along, and closes by its chords (#40959).
 fn island_drawn_once(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
-    let all = island_loops(sk, curves, max_edges, Turns::ByCurves);
+    let area = |i: &Island| i.loops.iter().map(|l| l.area).sum::<f64>();
+    let strip = |i: &Island| i.loops.iter().flat_map(|l| &l.lp.segs).map(Seg2::length).sum::<f64>() * APART;
+    let own = island_drawn_once_by(sk, curves, max_edges, Crossings::OfCurves);
+    if !own.on_curves {
+        return own;
+    }
+    let by_chords = island_drawn_once_by(sk, curves, max_edges, Crossings::OfChords);
+    if !by_chords.incomplete && area(&by_chords) > area(&own) + strip(&by_chords) { by_chords } else { own }
+}
+
+/// [`island_drawn_once`] with the crossings `from` one of the two.
+fn island_drawn_once_by(sk: &Sketch, curves: &[usize], max_edges: usize, from: Crossings) -> Island {
+    let all = island_loops(sk, curves, max_edges, Turns::ByCurves, from);
+    let on_curves = all.on_curves;
     let free_form = |ci: &&usize| {
         sk.curves.get(**ci).is_some_and(|c| !matches!(c.kind, CurveKind::Line { .. } | CurveKind::Arc { .. } | CurveKind::Circle { .. }))
     };
@@ -2600,11 +2626,11 @@ fn island_drawn_once(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island 
         return all;
     }
     let only_crumbs = straight && !settled && area(&all) <= strip(&all);
-    let by_pieces = if all.whole || straight { None } else { Some(island_loops(sk, curves, max_edges, Turns::ByPieces)) };
+    let by_pieces = if all.whole || straight { None } else { Some(island_loops(sk, curves, max_edges, Turns::ByPieces, from)) };
     let better = by_pieces.filter(|b| !b.incomplete && area(b) > area(&all) + strip(b));
     let all = better.unwrap_or(all);
     let Some(mut drawings) = Drawings::new(sk, curves, only_crumbs) else { return all };
-    let search = |curves: &[usize]| island_loops(sk, curves, max_edges, Turns::ByPieces);
+    let search = |curves: &[usize]| island_loops(sk, curves, max_edges, Turns::ByPieces, from);
     let better = |one: &Island, leave_out: LeaveOut| {
         let strip = strip(one);
         let found_again = area(one) > area(&all) + strip;
@@ -2630,6 +2656,7 @@ fn island_drawn_once(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island 
         Some(closed)
     });
     let Some(mut one) = found else { return all };
+    one.on_curves |= on_curves;
     // A pick saved with the names of the second drawing's curves still finds its area.
     let id = |ci: usize| sk.curves.get(ci).map(|c| c.id.as_str());
     let used: std::collections::HashSet<&str> = one.loops.iter().flat_map(|l| &l.ids).map(String::as_str).collect();
@@ -2704,6 +2731,8 @@ struct Island {
     whole: bool,
     /// Whether an edge was left out because it leads nowhere.
     loose: bool,
+    /// Whether crossings were taken from the curves themselves ([`ExactCrossings`]).
+    on_curves: bool,
 }
 
 struct IslandLoop {
@@ -3258,6 +3287,10 @@ struct ExactCrossings {
 }
 
 impl ExactCrossings {
+    fn none() -> ExactCrossings {
+        ExactCrossings { at: std::collections::HashMap::new(), segs: HashSet::default() }
+    }
+
     /// The crossings between the free-form segments `exact` (by curve) and between them and
     /// `lines`, where their chords through the curve ends `ends` miss or misplace them.
     fn new(exact: &std::collections::HashMap<usize, Vec<Seg2>>, lines: &[(usize, Seg2)], ends: &[Vec2], tol: f64) -> ExactCrossings {
@@ -3289,12 +3322,14 @@ impl ExactCrossings {
                 }
                 looked_at += 1;
                 if looked_at > EXACT_PAIRS {
-                    return ExactCrossings { at: std::collections::HashMap::new(), segs: HashSet::default() };
+                    return ExactCrossings::none();
                 }
                 // A curve that only touches a line keeps its chords: crossings a hair over the
                 // line, taken from the curves, are corners the drawing does not have (#31446).
                 let touch = (!*fa && touches_line(b, a.start(), a.end(), tol)) || (!*fb && touches_line(a, b.start(), b.end(), tol));
-                if touch || joined_smoothly(a, b, tol, TANGENT_ANGLE_TOL) {
+                // So do two pieces joined at an end, as a letter's tight curve and the pieces beside
+                // it are, and two drawings of one side.
+                if touch || joined(a, b, ENDPOINT_JOIN_TOL) {
                     continue;
                 }
                 let Some(found) = curve_crossings(a, b, tol) else { continue };
@@ -3373,7 +3408,7 @@ fn chord_crossings(p: &[Vec2], q: &[Vec2], tol: f64) -> Vec<Vec2> {
     found
 }
 
-fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -> Island {
+fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns, from: Crossings) -> Island {
     let tol = NODE_TOL;
     let mut incomplete = false;
     let mut endpoint_groups: Vec<usize> = (0..sk.points.len()).collect();
@@ -3432,7 +3467,10 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
         .filter(|p| p.is_finite())
         .collect();
     curve_ends.sort_by(|a, b| a.x.total_cmp(&b.x));
-    let crossed = ExactCrossings::new(&exact, &lines, &curve_ends, tol);
+    let crossed = match from {
+        Crossings::OfCurves => ExactCrossings::new(&exact, &lines, &curve_ends, tol),
+        Crossings::OfChords => ExactCrossings::none(),
+    };
     let drawn_ends = |ci: usize| sk.curves.get(ci).and_then(|c| c.kind.ends()).and_then(|(a, b)| sk.point(a).zip(sk.point(b)));
     // The whole segment a piece is part of.
     let drawn_seg = |(ci, k): SegKey| exact.get(&ci).and_then(|ex| ex.get(k)).copied().or_else(|| drawn_ends(ci).map(|(a, b)| Seg2::Line { a, b }));
@@ -4380,7 +4418,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
         }
         break whole;
     };
-    Island { loops, incomplete, whole, loose }
+    Island { loops, incomplete, whole, loose, on_curves: !crossed.at.is_empty() }
 }
 
 /// Prune dangling edges (any alive edge with an endpoint of degree < 2) in O(N + E) via
@@ -7489,6 +7527,7 @@ mod tests {
                 incomplete: false,
                 whole: true,
                 loose: false,
+                on_curves: false,
             }));
             curve_seq += 1;
             cid
@@ -7540,7 +7579,7 @@ mod tests {
         let mut with_nan = islands.clone();
         let mut nan_loop = IslandLoop::new(rect_loop(500.0, 0.0, 510.0, 10.0), vec!["nan".into()], 0, None, (1, curve_seq, 0));
         nan_loop.area = f64::NAN;
-        with_nan.push(Arc::new(Island { loops: vec![nan_loop], incomplete: false, whole: true, loose: false }));
+        with_nan.push(Arc::new(Island { loops: vec![nan_loop], incomplete: false, whole: true, loose: false, on_curves: false }));
         assert_same(&assemble(&sk, &with_nan), &assemble_naive(&sk, &with_nan));
     }
 
@@ -8556,7 +8595,7 @@ mod tests {
                         return hit;
                     }
                     *computed += 1;
-                    let island = Arc::new(island_loops(sk, group, MAX_EDGES, Turns::ByCurves));
+                    let island = Arc::new(island_loops(sk, group, MAX_EDGES, Turns::ByCurves, Crossings::OfCurves));
                     cache.put(key, &island, since);
                     island
                 })
@@ -8580,7 +8619,7 @@ mod tests {
         fn island_of(weight: usize) -> Arc<Island> {
             let corners: Vec<Vec2> = (0..weight / 2 - 1).map(|i| Vec2::new(i as f64, (i % 2) as f64)).collect();
             let lp = IslandLoop::new(Loop2::polygon(&corners), Vec::new(), 0, None, (1, 0, 0));
-            Arc::new(Island { loops: vec![lp], incomplete: false, whole: true, loose: false })
+            Arc::new(Island { loops: vec![lp], incomplete: false, whole: true, loose: false, on_curves: false })
         }
 
         /// A drag over circles of one weight: `held` stay put, `moved` follow the drag. They fit in
@@ -8594,7 +8633,7 @@ mod tests {
             let mut sk = Sketch::new();
             let add = |sk: &mut Sketch, k: usize| sk.add_circle(Vec2::new(5000.0 * k as f64, 0.0), 1000.0, None, None).unwrap();
             add(&mut sk, 0);
-            let w = island_weight(&island_loops(&sk, &[0], MAX_EDGES, Turns::ByCurves));
+            let w = island_weight(&island_loops(&sk, &[0], MAX_EDGES, Turns::ByCurves, Crossings::OfCurves));
             let moved = 10;
             let held = MAX_WEIGHT / w - moved - 1;
             for k in 1..held + moved {
@@ -8714,7 +8753,7 @@ mod tests {
             let mut sk = Sketch::new();
             let add = |sk: &mut Sketch, k: usize| sk.add_circle(Vec2::new(5000.0 * k as f64, 0.0), 1000.0, None, None).unwrap();
             add(&mut sk, 0);
-            let w = island_weight(&island_loops(&sk, &[0], MAX_EDGES, Turns::ByCurves));
+            let w = island_weight(&island_loops(&sk, &[0], MAX_EDGES, Turns::ByCurves, Crossings::OfCurves));
             let fit = (MAX_WEIGHT / w).min(MAX_ENTRIES);
             let extra = 40;
             for k in 1..fit + extra {
