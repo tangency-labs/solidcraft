@@ -3331,9 +3331,10 @@ fn a_face_only_fillet_in_a_moved_part_keeps_its_swapped_start_when_edited() {
     assert!((after - before).abs() < 1e-6 * before, "volume {before} became {after}");
 }
 
-/// #34073 review: an edited variable fillet whose start was the edge's last point, until an
-/// earlier edit made the edge longer, keeps that start with Swap Ends off; on, it goes to the end
-/// farther from it, so Swap Ends still turns the round about.
+/// #34073 / #40866: an edited variable fillet whose start was the edge's last point keeps tracking
+/// that end (with Swap Ends on) when an earlier edit grows the edge, so unchecking Swap Ends turns
+/// the round about to the opposite end. An older fillet saved without `fillet_start_names` keeps
+/// the #34073 fallback (`kept_start` with Swap Ends off; farther end with Swap Ends on).
 #[test]
 fn swap_ends_turns_an_edited_fillet_about_after_its_edge_grew() {
     let mut h = crate::scenario::Harness::new();
@@ -3355,14 +3356,24 @@ fn swap_ends_turns_an_edited_fillet_about_after_its_edge_grew() {
     h.app.edit_feature(id);
     h.frames(3);
     let e = h.app.dialog.clone().expect("the Fillet window opens for editing");
-    let sent = |swap: bool| {
-        let mut e = e.clone();
+    let sent = |app: &SolveApp, dlg: &Dialog, swap: bool| {
+        let mut e = dlg.clone();
         e.extra.insert("swap_ends".into(), json!(swap));
-        let commands = apply_commands(&h.app, &e).unwrap();
+        let commands = apply_commands(app, &e).unwrap();
         commands.iter().find_map(|(_, p)| p.pointer("/params/start").or_else(|| p.get("start")).cloned()).unwrap_or_default()
     };
-    assert_eq!(sent(false), json!([40.0, 0.0, 20.0]), "off: the saved start");
-    assert_eq!(sent(true), json!([0.0, 0.0, 20.0]), "on: the edge's end farther from the saved start");
+    assert_eq!(e.extra.get("swap_ends"), Some(&json!(true)), "Swap Ends stays on for the followed +X end");
+    assert_eq!(sent(&h.app, &e, true), json!([60.0, 0.0, 20.0]), "on: the followed +X end");
+    assert_eq!(sent(&h.app, &e, false), json!([0.0, 0.0, 20.0]), "off: turned about to the opposite end");
+
+    // Older design saved without `fillet_start_names`: keeps the #34073 `kept_start` behaviour.
+    h.app.dialog = None;
+    h.app.session.doc_mut().feature_mut(id).unwrap().fillet_start_names.clear();
+    h.app.edit_feature(id);
+    h.frames(3);
+    let legacy = h.app.dialog.clone().expect("the Fillet window opens for editing");
+    assert_eq!(sent(&h.app, &legacy, false), json!([40.0, 0.0, 20.0]), "legacy off: the saved start");
+    assert_eq!(sent(&h.app, &legacy, true), json!([0.0, 0.0, 20.0]), "legacy on: the edge's end farther from the saved start");
 }
 
 /// #34073 review: the picked-edge case in a moved part. A variable fillet on an edge of a part

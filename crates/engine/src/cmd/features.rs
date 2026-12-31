@@ -1807,6 +1807,57 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         Some(old) => (refs, super::edit::sheet_pick_names(old, &kind, names)),
         None => (refs, names),
     };
+    // Variable and spline fillets remember the persistent vertex name at the start end of each
+    // edge so stretching or moving the edge keeps each end's radius (#40866). When redefining with
+    // the same saved start and edge point, keep the saved start name while that vertex still exists.
+    let fillet_start_names = {
+        let st = s.model.state();
+        let mut start_names = solidcraft_doc::fillet_start_names_for(&st, &kind);
+        if let Some(old) = s.redefining.and_then(|id| s.doc.feature(id))
+            && let (
+                FeatureKind::Fillet {
+                    edges: old_edges,
+                    body: old_body,
+                    tangent_chain: old_chain,
+                    style:
+                        solidcraft_doc::FilletStyle::Variable { start: old_start, .. } | solidcraft_doc::FilletStyle::Spline { start: old_start, .. },
+                    ..
+                },
+                FeatureKind::Fillet {
+                    edges: new_edges,
+                    body: new_body,
+                    tangent_chain: new_chain,
+                    style:
+                        solidcraft_doc::FilletStyle::Variable { start: new_start, .. } | solidcraft_doc::FilletStyle::Spline { start: new_start, .. },
+                    ..
+                },
+            ) = (&old.kind, &kind)
+            && old_body == new_body
+            && old_chain == new_chain
+            && old_start.0.dist(new_start.0) < 1e-9
+            && !old.fillet_start_names.is_empty()
+        {
+            if !new_edges.is_empty() {
+                if start_names.len() < new_edges.len() {
+                    start_names.resize(new_edges.len(), String::new());
+                }
+                for (i, p) in new_edges.iter().enumerate() {
+                    if let Some(k) = old_edges.iter().position(|w| w.0.dist(p.0) < 1e-9)
+                        && let Some(saved) = old.fillet_start_names.get(k).filter(|n| !n.is_empty())
+                        && let Some(slot) = start_names.get_mut(i)
+                    {
+                        *slot = saved.clone();
+                    }
+                }
+                if start_names.iter().all(String::is_empty) {
+                    start_names.clear();
+                }
+            } else if let Some(saved) = old.fillet_start_names.first().filter(|n| !n.is_empty()) {
+                start_names = vec![saved.clone()];
+            }
+        }
+        start_names
+    };
     // An edge flange's new picks are refused on an edge a corner closes (#34762); an edit keeps
     // how the edges it had are read.
     if matches!(kind, FeatureKind::SheetFlange { .. }) {
@@ -1951,6 +2002,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         f.keep_removed = keep_removed;
         f.edge_refs = refs;
         f.edge_names = names;
+        f.fillet_start_names = fillet_start_names;
         f.settle_extension_names(None, lacks_rim_anchors);
         f.face_names = face_names;
         f.plain_face_names = false;

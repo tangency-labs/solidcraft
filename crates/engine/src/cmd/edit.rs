@@ -2478,8 +2478,19 @@ fn command_profiles(s: &mut Session, set: &Value, before: &Value, cmd: &str) -> 
 
 /// Fields of a stored feature left out of its definition: bookkeeping timeline.edit recomputes, and
 /// the name and suppression, which timeline.rename and timeline.suppress change.
-const NOT_EDITABLE: &[&str] =
-    &["id", "type", "name", "suppressed", "param_names", "edge_refs", "edge_names", "face_names", "sheet_walls", "added_by_open"];
+const NOT_EDITABLE: &[&str] = &[
+    "id",
+    "type",
+    "name",
+    "suppressed",
+    "param_names",
+    "edge_refs",
+    "edge_names",
+    "fillet_start_names",
+    "face_names",
+    "sheet_walls",
+    "added_by_open",
+];
 
 /// A construction reference given in part (`{"name": "B"}`, from `axis.name`) takes the `type` of
 /// the stored one at the same place, so [`resolve_feature_names`] reads its name (#28953).
@@ -3384,6 +3395,68 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         }
         nf.edge_refs = refs;
         nf.edge_names = names;
+    }
+    // Variable and spline fillets remember the start-end vertex of each picked edge (#40866).
+    // Recompute when picks, body, tangent_chain, style type, or start point change; clear when
+    // switched to another fillet style; leave untouched when only radii/knots/smooth change.
+    match (&nf.kind, &f.kind) {
+        (
+            FeatureKind::Fillet {
+                edges: new_edges,
+                faces: new_faces,
+                body: new_body,
+                tangent_chain: new_chain,
+                style: solidcraft_doc::FilletStyle::Variable { start: new_start, .. } | solidcraft_doc::FilletStyle::Spline { start: new_start, .. },
+                ..
+            },
+            FeatureKind::Fillet { edges: old_edges, faces: old_faces, body: old_body, tangent_chain: old_chain, style: old_style, .. },
+        ) => {
+            let old_start = match old_style {
+                solidcraft_doc::FilletStyle::Variable { start, .. } | solidcraft_doc::FilletStyle::Spline { start, .. } => Some(start),
+                _ => None,
+            };
+            let start_changed = old_start != Some(new_start) || sets_path(set, "style.start");
+            let picks_changed = new_edges != old_edges
+                || new_faces != old_faces
+                || new_body != old_body
+                || new_chain != old_chain
+                || sets_path(set, "edges")
+                || sets_path(set, "faces")
+                || sets_path(set, "body")
+                || sets_path(set, "tangent_chain");
+            if start_changed || picks_changed {
+                if unbuilt_before {
+                    nf.fillet_start_names.clear();
+                } else {
+                    s.flush_deferred_edits();
+                    let before = s.model.state_before(id);
+                    let mut start_names = solidcraft_doc::fillet_start_names_for_feature(&s.doc, &before, &nf);
+                    // When `start` itself did not change and a saved edge point was re-sent, keep
+                    // its saved start-vertex name just as `edge_names` does above.
+                    if !start_changed && new_body == old_body && new_chain == old_chain && !f.fillet_start_names.is_empty() && !new_edges.is_empty() {
+                        if start_names.len() < new_edges.len() {
+                            start_names.resize(new_edges.len(), String::new());
+                        }
+                        for (i, p) in new_edges.iter().enumerate() {
+                            if let Some(k) = old_edges.iter().position(|w| w.0.dist(p.0) < 1e-9)
+                                && let Some(saved) = f.fillet_start_names.get(k).filter(|n| !n.is_empty())
+                                && let Some(slot) = start_names.get_mut(i)
+                            {
+                                *slot = saved.clone();
+                            }
+                        }
+                        if start_names.iter().all(String::is_empty) {
+                            start_names.clear();
+                        }
+                    }
+                    nf.fillet_start_names = start_names;
+                }
+            }
+        }
+        (FeatureKind::Fillet { .. }, _) => {
+            nf.fillet_start_names.clear();
+        }
+        _ => {}
     }
     // New edges for a path along a body's edges (or edges re-sent at the same coordinates): the names
     // of the edges there now, so the path follows them when an earlier feature moves them (#35212).
@@ -7870,6 +7943,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         }
         slot.edge_refs = new.edge_refs;
         slot.edge_names = new.edge_names;
+        slot.fillet_start_names = new.fillet_start_names;
         slot.face_names = new.face_names;
         slot.sheet_walls = new.sheet_walls;
         slot.plain_face_names = new.plain_face_names;

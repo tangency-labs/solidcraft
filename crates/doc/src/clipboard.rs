@@ -1103,6 +1103,10 @@ impl crate::Feature {
             let faces = frozen_faces.edges.get(i).map_or(frozen_faces, |body| frozen_faces.on(body));
             *n = remap_frozen_faces(n, ids, bodies, faces)?;
         }
+        for (i, n) in self.fillet_start_names.iter_mut().enumerate() {
+            let faces = frozen_faces.edges.get(i).map_or(frozen_faces, |body| frozen_faces.on(body));
+            *n = remap_frozen_faces(n, ids, bodies, faces)?;
+        }
         self.kind.clone_expressions(parameters);
         self.kind.remap_bodies(bodies);
         if let K::Revolve { to_ref: Some(crate::ObjectRef(crate::construct::GeoRef::Plane { plane: plane @ PlaneRef::Face { .. } })), .. } =

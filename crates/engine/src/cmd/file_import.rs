@@ -1215,16 +1215,17 @@ pub(crate) fn add_design_in(s: &mut Session, design: &solidcraft_io::NativeDesig
             .collect();
         // A fillet's or chamfer's edges are pinned by name, as the commands pin them, so they
         // are found again after an upstream edit moves them.
-        let (edge_refs, edge_names) = match &kind {
+        let (edge_refs, edge_names, fillet_start_names) = match &kind {
             FeatureKind::Fillet { edges, body, .. } | FeatureKind::Chamfer { edges, body, .. } => {
                 s.refresh();
                 let st = s.model.state();
                 (
                     solidcraft_doc::edge_refs(&st, body, &solidcraft_doc::plain(edges)),
                     solidcraft_doc::edge_names_for(&st, body, &solidcraft_doc::plain(edges)),
+                    solidcraft_doc::fillet_start_names_for(&st, &kind),
                 )
             }
-            _ => (Vec::new(), Vec::new()),
+            _ => (Vec::new(), Vec::new(), Vec::new()),
         };
         // A sketch or plane named like one the design has is numbered, as a paste numbers it.
         // The features after it reach it by id or through `names`, so they follow the new name.
@@ -1241,6 +1242,7 @@ pub(crate) fn add_design_in(s: &mut Session, design: &solidcraft_io::NativeDesig
             nf.suppressed = f.suppressed;
             nf.edge_refs = edge_refs;
             nf.edge_names = edge_names;
+            nf.fillet_start_names = fillet_start_names;
             nf.copy_places = f.copy_places_with(&sketches, &left_out);
         }
         let new_name = s.doc.feature(id).map(|x| x.name.clone()).unwrap_or_default();

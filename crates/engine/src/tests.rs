@@ -12273,6 +12273,165 @@ fn chord_and_variable_fillets() {
     );
 }
 
+#[test]
+fn variable_fillet_keeps_start_end_when_box_length_changes() {
+    // Repro of #40866: a variable fillet on the +Z/-Y edge of a 10x30x10 box starts at the +X end
+    // (radius 0.5) and tapers to radius 3 at the -X end. Stretching or shrinking the box must keep
+    // radius 0.5 at the +X end instead of flipping when the old start point becomes closer to -X.
+    let centroid_x = |s: &Session| solidcraft_kernel::measure(&s.world_state().unwrap().body("B").unwrap().body).unwrap().centroid.x;
+    let fresh_cx = |len: f64, start_x: f64| {
+        let mut f = Session::default();
+        run(&mut f, "solid.box", json!({"length": len, "width": 30, "height": 10, "body_name": "B"}));
+        run(
+            &mut f,
+            "solid.fillet",
+            json!({"edges": [[len * 0.5, 0, 10]], "type": "variable", "start": [start_x, 0, 10], "radius": 0.5, "radius2": 3}),
+        );
+        centroid_x(&f)
+    };
+
+    let expected_35 = fresh_cx(35.0, 35.0);
+    assert!(expected_35 > 17.5, "smaller radius at +X leaves more mass on +X half: {expected_35}");
+
+    let mut s = Session::default();
+    let box_id = run(&mut s, "solid.box", json!({"length": 10, "width": 30, "height": 10, "body_name": "B"}))["feature"].as_u64().unwrap();
+    let fillet_id =
+        run(&mut s, "solid.fillet", json!({"edges": [[5, 0, 10]], "type": "variable", "start": [10, 0, 10], "radius": 0.5, "radius2": 3}))["feature"]
+            .as_u64()
+            .unwrap();
+    assert!(centroid_x(&s) > 5.0, "initially smaller radius at +X: {}", centroid_x(&s));
+
+    // Stretch to exact double (20), 35, 50, then shrink to 5: every length keeps +X as radius 0.5.
+    for len in [20.0, 35.0, 50.0, 5.0, 35.0] {
+        run(&mut s, "timeline.edit", json!({"feature": box_id, "set": {"length": len}}));
+        let want = fresh_cx(len, len);
+        let got = centroid_x(&s);
+        assert!((got - want).abs() < 1e-4, "len={len}: expected +X end to keep radius 0.5 (cx={want}), got cx={got}");
+    }
+
+    // The followed start reported to the Fillet edit dialog tracks the moved +X corner (35, 0, 10).
+    let fillet = s.doc.feature(fillet_id).unwrap();
+    let followed = solidcraft_doc::followed_fillet_start(&s.doc, &s.model.state_before(fillet_id), fillet).unwrap();
+    assert!(followed.is_some_and(|p| p.dist(cad_values::Vec3::new(35.0, 0.0, 10.0)) < 1e-6), "followed start: {followed:?}");
+
+    // Save and reopen preserves the start end without flipping.
+    let saved_json = s.doc.to_json();
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved_json).unwrap());
+    assert!((centroid_x(&reopened) - expected_35).abs() < 1e-4, "reopened cx={}", centroid_x(&reopened));
+
+    // An older design saved without `fillet_start_names` keeps evaluating with the stored `start` point.
+    let mut legacy_val: serde_json::Value = serde_json::from_str(&saved_json).unwrap();
+    for feat in legacy_val["features"].as_array_mut().unwrap() {
+        if let Some(o) = feat.as_object_mut() {
+            o.remove("fillet_start_names");
+        }
+    }
+    let legacy = Session::new(solidcraft_doc::Document::from_json(&legacy_val.to_string()).unwrap());
+    let expected_legacy = fresh_cx(35.0, 0.0);
+    assert!(
+        (centroid_x(&legacy) - expected_legacy).abs() < 1e-4,
+        "legacy file without fillet_start_names must keep legacy result ({expected_legacy}), got {}",
+        centroid_x(&legacy)
+    );
+
+    // `timeline.inspect` keeps internal `fillet_start_names` out of the editable `definition`.
+    let inspected = run(&mut reopened, "timeline.inspect", json!({"feature": fillet_id}));
+    assert!(inspected["definition"].get("fillet_start_names").is_none(), "definition should omit internal bookkeeping: {inspected}");
+
+    // Explicitly editing `start` to the -X end swaps the taper cleanly and updates the stored start name.
+    run(&mut reopened, "timeline.edit", json!({"feature": fillet_id, "set": {"style": {"start": [0, 0, 10]}}}));
+    assert!(
+        (centroid_x(&reopened) - expected_legacy).abs() < 1e-4,
+        "swapped start to -X should match {expected_legacy}, got {}",
+        centroid_x(&reopened)
+    );
+}
+
+#[test]
+fn spline_and_multi_edge_variable_fillets_keep_start_ends_after_stretch() {
+    let centroid = |s: &Session, name: &str| solidcraft_kernel::measure(&s.world_state().unwrap().body(name).unwrap().body).unwrap().centroid;
+
+    // 1. Spline fillet keeps its start end when the box stretches from 10 to 35 mm.
+    let mut fresh_spline = Session::default();
+    run(&mut fresh_spline, "solid.box", json!({"length": 35, "width": 30, "height": 10, "body_name": "B"}));
+    run(
+        &mut fresh_spline,
+        "solid.fillet",
+        json!({"edges": [[17.5, 0, 10]], "type": "spline", "start": [35, 0, 10], "radius": 0.5, "radii": [1.5, 3.0], "knots": [0, 0, 0, 1, 1, 1]}),
+    );
+    let want_spline = centroid(&fresh_spline, "B");
+
+    let mut s = Session::default();
+    let box_id = run(&mut s, "solid.box", json!({"length": 10, "width": 30, "height": 10, "body_name": "B"}))["feature"].as_u64().unwrap();
+    run(
+        &mut s,
+        "solid.fillet",
+        json!({"edges": [[5, 0, 10]], "type": "spline", "start": [10, 0, 10], "radius": 0.5, "radii": [1.5, 3.0], "knots": [0, 0, 0, 1, 1, 1]}),
+    );
+    run(&mut s, "timeline.edit", json!({"feature": box_id, "set": {"length": 35}}));
+    let got_spline = centroid(&s, "B");
+    assert!((got_spline.x - want_spline.x).abs() < 1e-4, "spline fillet flipped: want {}, got {}", want_spline.x, got_spline.x);
+
+    // 2. Multi-edge variable fillet keeps each edge's start end at +X when the box stretches.
+    let mut fresh_multi = Session::default();
+    run(&mut fresh_multi, "solid.box", json!({"length": 35, "width": 30, "height": 10, "body_name": "B"}));
+    run(
+        &mut fresh_multi,
+        "solid.fillet",
+        json!({"edges": [[17.5, 0, 10], [17.5, 30, 10]], "type": "variable", "start": [35, 0, 10], "radius": 0.5, "radius2": 3}),
+    );
+    let want_multi = centroid(&fresh_multi, "B");
+
+    let mut sm = Session::default();
+    let box_id = run(&mut sm, "solid.box", json!({"length": 10, "width": 30, "height": 10, "body_name": "B"}))["feature"].as_u64().unwrap();
+    run(&mut sm, "solid.fillet", json!({"edges": [[5, 0, 10], [5, 30, 10]], "type": "variable", "start": [10, 0, 10], "radius": 0.5, "radius2": 3}));
+    run(&mut sm, "timeline.edit", json!({"feature": box_id, "set": {"length": 35}}));
+    let got_multi = centroid(&sm, "B");
+    assert!((got_multi.x - want_multi.x).abs() < 1e-4, "multi-edge fillet flipped: want {}, got {}", want_multi.x, got_multi.x);
+
+    // 3. Open tangent-chain variable fillet keeps its chain start end at +X when stretched from 20 to 60 mm.
+    let mut fresh_chain = Session::default();
+    run(&mut fresh_chain, "solid.box", json!({"length": 60, "width": 30, "height": 10, "body_name": "B"}));
+    run(&mut fresh_chain, "solid.fillet", json!({"edges": [[0, 0, 5]], "radius": 4}));
+    run(
+        &mut fresh_chain,
+        "solid.fillet",
+        json!({"edges": [[30, 0, 10]], "type": "variable", "tangent_chain": true, "start": [60, 0, 10], "radius": 0.5, "radius2": 2.5}),
+    );
+    let want_chain = centroid(&fresh_chain, "B");
+
+    let mut sc = Session::default();
+    let box_id = run(&mut sc, "solid.box", json!({"length": 20, "width": 30, "height": 10, "body_name": "B"}))["feature"].as_u64().unwrap();
+    run(&mut sc, "solid.fillet", json!({"edges": [[0, 0, 5]], "radius": 4}));
+    run(
+        &mut sc,
+        "solid.fillet",
+        json!({"edges": [[12, 0, 10]], "type": "variable", "tangent_chain": true, "start": [20, 0, 10], "radius": 0.5, "radius2": 2.5}),
+    );
+    run(&mut sc, "timeline.edit", json!({"feature": box_id, "set": {"length": 60}}));
+    let got_chain = centroid(&sc, "B");
+    assert!(got_chain.dist(want_chain) < 1e-3, "open tangent-chain variable fillet flipped: want {want_chain:?}, got {got_chain:?}");
+
+    // 4. Pattern copy of a box + variable fillet keeps the live +X start end after stretching the box.
+    let mut sp = Session::default();
+    let box_id = run(&mut sp, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "B"}))["feature"].as_u64().unwrap();
+    let fillet_id = run(
+        &mut sp,
+        "solid.fillet",
+        json!({"edges": [[5, 0, 10]], "type": "variable", "start": [10, 0, 10], "radius": 0.5, "radius2": 3}),
+    )["feature"]
+        .as_u64()
+        .unwrap();
+    run(&mut sp, "solid.pattern.rectangular", json!({"features": [box_id, fillet_id], "dir1": [0, 1, 0], "count1": 2, "spacing1": 25}));
+    run(&mut sp, "timeline.edit", json!({"feature": box_id, "set": {"length": 35}}));
+    let st = sp.world_state().unwrap();
+    assert_eq!(st.bodies.len(), 2, "expected 2 patterned bodies");
+    for b in &st.bodies {
+        let cx = solidcraft_kernel::measure(&b.body).unwrap().centroid.x;
+        assert!(cx > 17.5, "patterned body `{}` flipped variable fillet end: cx={cx}", b.name);
+    }
+}
+
 /// Both distance expressions and the side swap survive a design round trip.
 #[test]
 fn two_distance_fillet_reopens_and_rebuilds() {

@@ -8001,6 +8001,12 @@ pub struct Feature {
     /// Persistent names of the picked edges (resolved first; see `naming`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edge_names: Vec<String>,
+    /// Persistent names of the start-end vertices for a variable or spline fillet (one per picked
+    /// edge, or one for a face-picked variable fillet; empty where none was found). Resolved on
+    /// rebuild so stretching or moving an edge keeps each end's radius (#40866). Designs saved
+    /// before this field carry none and keep using the stored `start` point.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fillet_start_names: Vec<String>,
     /// Persistent names of the faces at the feature's face points (`FeatureKind::face_points`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub face_names: Vec<String>,
@@ -11920,6 +11926,7 @@ impl Document {
             started_component: 0,
             edge_refs: Vec::new(),
             edge_names: Vec::new(),
+            fillet_start_names: Vec::new(),
             face_names: Vec::new(),
             plain_face_names: false,
             piece_face_names: false,

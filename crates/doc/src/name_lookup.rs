@@ -1747,6 +1747,44 @@ fn parse_vertex_wanted(name: &str) -> (Vec<String>, bool) {
     (split_top_level_bars(base).into_iter().map(str::to_string).collect(), base.len() != name.len())
 }
 
+/// Between two candidate endpoint vertices of an edge or open tangent chain, pick the one whose
+/// incident faces match strictly more face parts of a stored vertex `name` (fallback when the
+/// vertex gained an extra incident face or split so exact [`locate_vertex`] no longer finds it).
+pub(crate) fn vertex_matches_between(b: &ModelBody, name: &str, near: Vec3, endpoints: [usize; 2]) -> Option<usize> {
+    let today = with_own_cap_names(b, name, near);
+    let name = today.as_deref().unwrap_or(name);
+    let today = naming::names(b).with_same_meshes(name);
+    let name = today.as_deref().unwrap_or(name);
+    if legacy_name(name).is_some() || b.body.is_mesh() {
+        return None;
+    }
+    let (wanted, _) = parse_vertex_wanted(name);
+    if wanted.is_empty() {
+        return None;
+    }
+    let wanted_parsed: Vec<(String, Option<crate::persistent_name::FaceName>)> =
+        wanted.iter().map(|w| (w.clone(), crate::persistent_name::FaceName::parse(w).ok())).collect();
+    let vertices = naming::vertex_name_index(b);
+    let faces = naming::names(b);
+    let count_matches = |v: usize| -> usize {
+        let Some(fs) = vertices.incident.get(v) else { return 0 };
+        wanted_parsed
+            .iter()
+            .filter(|(part, parsed)| {
+                fs.iter().any(|&face| crate::history_names::matches_read(&faces, face as usize, part, parsed.as_ref()).is_some())
+            })
+            .count()
+    };
+    let (c0, c1) = (count_matches(endpoints[0]), count_matches(endpoints[1]));
+    if c0 > c1 {
+        Some(endpoints[0])
+    } else if c1 > c0 {
+        Some(endpoints[1])
+    } else {
+        None
+    }
+}
+
 /// A cap that shared its name with the other cap of its extrude in a design from before format 52
 /// ([`crate::old_cap_names`]): its face on `body`, and its name and role (`bottom` or `top`) of today.
 struct OldCap<'a> {

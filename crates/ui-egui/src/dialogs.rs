@@ -17514,7 +17514,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     Sel::Edge { body, .. } | Sel::Face { body, .. } => Some(body.clone()),
                     _ => None,
                 });
-                let shown = shown_on.as_deref().map_or(start.0, |b| stored_on(&frames, b, start.0));
+                let followed =
+                    solidcraft_engine::doc::followed_fillet_start(&s.doc, &s.model.state_before(f.id), &f).ok().flatten().unwrap_or(start.0);
+                let shown = shown_on.as_deref().map_or(followed, |b| stored_on(&frames, b, followed));
                 let ends = first_edge_ends(&crate::open_meshing::session_world(s), sels(&d, 0));
                 let swapped = ends.is_some_and(|(_, last)| last.dist(shown) < 1e-6);
                 d.extra.insert("swap_ends".into(), json!(swapped));

@@ -175,7 +175,7 @@ pub(super) fn copies_only_shown(doc: &Document, f: &Feature) -> bool {
 /// (used by [`copies_only_shown`] and [`super::reads_none_of`]).
 pub(super) fn local_geometry(f: &Feature, components: &HashMap<u64, u64>) -> bool {
     // Persistent picked-face/edge attachments can move an otherwise literal input.
-    if !f.face_names.is_empty() || !f.edge_names.is_empty() || !f.edge_refs.is_empty() {
+    if !f.face_names.is_empty() || !f.edge_names.is_empty() || !f.edge_refs.is_empty() || !f.fillet_start_names.is_empty() {
         return false;
     }
     match &f.kind {
@@ -253,7 +253,7 @@ fn no_face_attachments(f: &Feature) -> bool {
 }
 
 fn no_edge_attachments(f: &Feature) -> bool {
-    f.edge_names.iter().all(String::is_empty) && f.edge_refs.is_empty()
+    f.edge_names.iter().all(String::is_empty) && f.edge_refs.is_empty() && f.fillet_start_names.iter().all(String::is_empty)
 }
 
 fn no_attachments(f: &Feature) -> bool {
@@ -1595,6 +1595,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         started_component,
         edge_refs,
         edge_names,
+        fillet_start_names,
         face_names,
         plain_face_names,
         piece_face_names,
@@ -1647,6 +1648,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *started_component == b.started_component
         && *edge_refs == b.edge_refs
         && *edge_names == b.edge_names
+        && *fillet_start_names == b.fillet_start_names
         && *face_names == b.face_names
         && *plain_face_names == b.plain_face_names
         && *piece_face_names == b.piece_face_names
