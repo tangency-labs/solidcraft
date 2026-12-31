@@ -48,7 +48,7 @@ fn row(s: &mut Session, of: &str, name: &str, spacing: i32) {
 /// The bar with as many slots as `n` says: one.
 fn slotted_bar() -> Session {
     let mut s = Session::default();
-    run(&mut s, "parameters.add", json!({"name": "n", "expression": "1"}));
+    run(&mut s, "parameters.add", json!({"name": "n", "expression": "1", "unit": "none"}));
     run(&mut s, "solid.box", json!({"length": 60, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Bar", "name": "Box"}));
     slot(&mut s, "Slot", 10);
     row(&mut s, "Slot", "Slots", 20);
@@ -164,7 +164,7 @@ fn the_copy_keeps_its_name_however_the_cut_gets_another_piece() {
 #[test]
 fn two_cuts_that_split_a_body_together_choose_different_names() {
     let mut s = Session::default();
-    run(&mut s, "parameters.add", json!({"name": "n", "expression": "1"}));
+    run(&mut s, "parameters.add", json!({"name": "n", "expression": "1", "unit": "none"}));
     run(&mut s, "solid.box", json!({"length": 60, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Bar", "name": "Box"}));
     slot(&mut s, "Slot", 10);
     slot(&mut s, "End", 30);
