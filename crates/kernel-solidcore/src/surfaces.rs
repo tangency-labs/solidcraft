@@ -10129,6 +10129,32 @@ mod tests {
         }
     }
 
+    /// The sheets of [`thicken_a_sheet_whose_end_lies_in_its_own_wall_keeps_its_ends`] thickened
+    /// with Symmetric on (#43609), where the last point lies inside the first face's half wall:
+    /// each face's wall runs from -t/2 to t/2, mitred at the bends and square at the free ends, and
+    /// the solid is the three walls united. Symmetric builds each half from the moved sheet where
+    /// the direct wall is refused, and the moved sheet closed into a ring, so both were built too
+    /// big: 9074.23 by 5 with end (-1, -3), 4561.79 by 2.5 with end (-1, -2).
+    #[test]
+    fn thicken_symmetric_of_a_sheet_whose_end_lies_in_its_own_wall_keeps_its_ends() {
+        use solidcraft_kernel_api::profiles::{ProfileCurve, Profiles as _};
+        let face = |a: [f64; 2], b: [f64; 2]| {
+            let c = [[a[0], a[1], 0.0], [b[0], b[1], 0.0], [b[0], b[1], 10.0], [a[0], a[1], 10.0]];
+            let sides: Vec<ProfileCurve> =
+                c.iter().zip(c.iter().cycle().skip(1)).map(|(start, end)| ProfileCurve::Line { start: *start, end: *end }).collect();
+            crate::backend::Solidcore.planar_faces(&sides).unwrap()
+        };
+        for (last, thickness, want) in [([-1.0, -3.0], 5.0, 9_000.822_764_404), ([-1.0, -2.0], 2.5, 4_525.644_084_541)] {
+            let p = [[0.0, 0.0], [60.0, 0.0], [50.0, -50.0], last];
+            let s = stitch(&[&face(p[0], p[1]), &face(p[1], p[2]), &face(p[2], p[3])], 0.0).unwrap();
+            let t = thicken(&s, thickness, true).unwrap();
+            let v = measure(&t).unwrap().volume;
+            assert!(!t.is_surface() && t.validity().is_empty() && rel(v, want) < 1e-9, "end {last:?}: {v} vs {want}");
+            let past_the_ends = t.classify_points(&[Vec3::new(-2.0, -0.5, 5.0)]).unwrap();
+            assert_eq!(past_the_ends, [crate::PointClass::Outside], "end {last:?}");
+        }
+    }
+
     /// A 50 × 40 floor and a web 50 wide and 10 along its slope, leaning 30° from the floor's
     /// middle, thickened by 1 to one side (#37023). With the web above and the floor's wall
     /// below, the two share nothing: 50·40 + 50·10 = 2500. With the web below and the floor's
