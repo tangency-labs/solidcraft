@@ -1966,7 +1966,7 @@ fn new_sketch(s: &mut Session, p: &Value) -> Result<CreateResult> {
 
 /// The rest of `sketch.create` once the active component is settled: `flip`, the sketch, the reply's `frame`.
 fn create_sketch_on(s: &mut Session, p: &Value, mut plane: PlaneRef, frame: Option<&str>, cmd: &str) -> Result<CreateResult> {
-    if let Some(about_y) = flip_param(s, p, &plane, cmd)? {
+    if let Some(about_y) = flip_param(s, &s.model.state(), p, &plane, cmd)? {
         plane = PlaneRef::Flipped { base: Box::new(plane), about_y };
     }
     let mut out = sketch_on_plane(s, p, plane, None)?;
@@ -1974,26 +1974,26 @@ fn create_sketch_on(s: &mut Session, p: &Value, mut plane: PlaneRef, frame: Opti
     Ok(out)
 }
 
-/// Evaluate the local attachment in the same placement on create and redefine.
-pub(super) fn resolve_attached_frame(s: &Session, plane: &PlaneRef) -> Result<cad_values::Plane> {
-    let model = s.model.state();
+/// Evaluate the local attachment on the model `st` in the same placement on create and redefine.
+pub(super) fn resolve_attached_frame(s: &Session, st: &solidcraft_doc::ModelState, plane: &PlaneRef) -> Result<cad_values::Plane> {
     let doc = s.design_document();
     let frame = s.active_component_frame();
-    let mut state = solidcraft_doc::state_in_frame_at(&doc, &model, s.active_component, frame)?;
+    let mut state = solidcraft_doc::state_in_frame_at(&doc, st, s.active_component, frame)?;
     plane.frame_attachment(&doc, &mut state, s.active_component, &frame)?;
     Ok(doc.resolve_plane_in(&s.doc.evaluation_values(), plane, 0, s.active_component, Some(&state))?)
 }
 
 /// `flip` of `sketch.create`: `None` keeps the plane's own side, otherwise the axis to turn
 /// about (`true`: about y when the plane's y axis points upward, so it stays up, else about x).
-pub(super) fn flip_param(s: &Session, p: &Value, plane: &PlaneRef, cmd: &str) -> Result<Option<bool>> {
+/// The plane is found on the model `st`.
+pub(super) fn flip_param(s: &Session, st: &solidcraft_doc::ModelState, p: &Value, plane: &PlaneRef, cmd: &str) -> Result<Option<bool>> {
     let about_y = match p.get("flip") {
         None | Some(Value::Null) | Some(Value::Bool(false)) => return Ok(None),
         Some(Value::String(a)) if a.eq_ignore_ascii_case("x") => false,
         Some(Value::String(a)) if a.eq_ignore_ascii_case("y") => true,
         Some(Value::Bool(true)) => {
             let vals = s.doc.evaluation_values();
-            let resolved = s.doc.resolve_plane_in(&vals, plane, 0, s.active_component, Some(&s.model.state()))?;
+            let resolved = s.doc.resolve_plane_in(&vals, plane, 0, s.active_component, Some(st))?;
             resolved.y.z > 1e-9
         }
         Some(_) => return Err(bad(cmd, "`flip` must be true, false, \"x\" or \"y\"")),
@@ -2054,7 +2054,7 @@ pub(super) fn sketch_on_plane_with_translation(
         && let FeatureKind::Sketch { plane, .. } = &mut kind
     {
         super::construct::attach(s, p, "sketch.create", plane)?;
-        resolve_attached_frame(s, plane)?;
+        resolve_attached_frame(s, &s.model.state(), plane)?;
     }
     let id = s.doc_mut().add_feature_in(kind, name, comp)?;
     s.active_sketch = Some(id);

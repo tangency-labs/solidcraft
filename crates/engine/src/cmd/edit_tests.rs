@@ -9387,9 +9387,34 @@ fn a_sketch_on_a_plane_on_a_face_that_comes_later_still_builds() {
     run(&mut s, "sketch.project", json!({"refs": [{"body": "Base"}]}));
     run(&mut s, "sketch.finish", json!({}));
     assert!(!failed_features(&s).contains(&"S"));
-    // Turned round, it stays where it is in the timeline.
-    run(&mut s, "sketch.redefine", json!({"sketch": "S", "plane": "P", "flip": true}));
-    assert_eq!(names_in_order(&s), ["Box1", "S", "Raise", "P"]);
+}
+
+/// Redefine Sketch Plane onto the plane such a sketch is on already, while an extrude needs it where
+/// it is: it is edited there, keeps the side it faces, and the reply says why it did not move.
+#[test]
+fn a_sketch_on_a_later_plane_on_a_face_is_redefined_where_an_extrude_needs_it() {
+    let mut s = pin_on_a_later_plane();
+    for (params, height) in [
+        (json!({"sketch": "S", "plane": "P"}), [15.0, 18.0]),
+        (json!({"sketch": "S", "plane": "P", "flip": true}), [12.0, 15.0]),
+        (json!({"sketch": "S", "plane": "P"}), [12.0, 15.0]),
+    ] {
+        let reply = run(&mut s, "sketch.redefine", params);
+        assert_eq!(names_in_order(&s), ["Box1", "S", "Raise", "P"]);
+        assert_eq!(pin_height(&s), Some(height), "{reply}");
+        assert!(reply["note"].as_str().is_some_and(|note| note.contains("stays") && note.contains("Raise")), "{reply}");
+    }
+}
+
+/// Onto another such plane it is refused then: in place it would not follow that plane.
+#[test]
+fn a_sketch_on_a_later_plane_on_a_face_is_not_frozen_on_another_one() {
+    let mut s = pin_on_a_later_plane();
+    run(&mut s, "construct.plane.offset", json!({"base": {"face": [30, 10, 10]}, "offset": 8, "name": "Q"}));
+    let refused = s.execute("sketch.redefine", &json!({"sketch": "S", "plane": "Q"})).unwrap_err().to_string();
+    assert!(refused.contains("Q comes after S in the timeline") && refused.contains("Raise"), "{refused}");
+    assert_eq!(names_in_order(&s), ["Box1", "S", "Raise", "P", "Q"]);
+    assert_eq!(pin_height(&s), Some([15.0, 18.0]));
 }
 
 /// Picking the same plane again in Redefine Sketch Plane brings a saved design into order.
@@ -9403,8 +9428,9 @@ fn a_sketch_on_a_later_plane_on_a_face_moves_after_it_when_the_plane_is_picked_a
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "timeline.reorder", json!({"feature": "P", "position": 2, "allow_errors": true}));
     assert_eq!(names_in_order(&s), ["Box1", "S", "P"]);
-    run(&mut s, "sketch.redefine", json!({"sketch": "S", "plane": "P"}));
+    let reply = run(&mut s, "sketch.redefine", json!({"sketch": "S", "plane": "P"}));
     assert_eq!(names_in_order(&s), ["Box1", "P", "S"]);
+    assert!(reply["note"].as_str().is_some_and(|note| note.contains("S moved after P")), "{reply}");
 }
 
 /// Whether the plane is not built or not built yet is told apart also when the model before the
