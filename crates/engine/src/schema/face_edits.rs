@@ -16,18 +16,35 @@ fn faces_required(schema: &mut Schema) {
     require(schema, "faces");
 }
 
-/// Delete faces from a body. With `heal`, the faces around close the gap, as when a rounded edge,
+/// Which faces go: listed, or every round up to a radius.
+fn faces_or_rounds(schema: &mut Schema) {
+    schema.insert("anyOf".into(), serde_json::json!([{"required": ["faces"]}, {"required": ["rounds_up_to"]}]));
+    schema.insert("not".into(), serde_json::json!({"required": ["faces", "rounds_up_to"]}));
+}
+
+/// Delete faces from a body: the ones listed in `faces`, or every round up to a radius
+/// (`rounds_up_to`). With `heal`, the faces around close the gap, as when a rounded edge,
 /// a hole or a boss is taken off; without, the gap stays open and the faces left are a surface
 /// body. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields, transform = faces_required)]
+#[schemars(deny_unknown_fields, transform = faces_or_rounds)]
 pub struct DeleteFaceParams {
-    // Optional in the type, required in the schema: left out, the handler refuses the call with
+    // Optional in the type, one of the two required in the schema: both left out, the handler refuses the call with
     // its own message; a `null` goes to `FaceRefs` (`present`), which refuses it the same way.
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "FaceRefs")]
     pub faces: Option<FaceRefs>,
-    /// The body the faces are on, by name. Default: the body at each point.
+    /// Instead of `faces`: take off every round of the body whose radius is this or less, with the
+    /// corner patches between them. A round is a face that runs smoothly into the faces on both
+    /// its sides and turns less than half a turn between them, inner or outer: not a hole, a
+    /// shaft or a slot's end. One that turns more than 150 degrees is left, and `warning` names it:
+    /// the end of a tapered lever is such a face. One whose radius varies counts by its largest. The rounds are found
+    /// again each time the design updates. One that cannot come off stays, and `warning` names it.
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "LengthExpr")]
+    pub rounds_up_to: Option<LengthExpr>,
+    /// The body the faces are on, by name. Default: the body at each point; with `rounds_up_to`,
+    /// the only body, and it must be named when there are more.
     #[serde(default)]
     pub body: Option<String>,
     /// True: the faces around close the gap. False: the gap stays open, and what is left is a

@@ -1082,6 +1082,307 @@ fn the_root_round_0_72_0_refused_on_a_bar_swept_without_turning_comes_off_when_r
     is(&mut opened, sharp * reach, "rebuilt");
 }
 
+/// A 100 x 60 x 20 box P whose upright edges are rounded `side` (a parameter), then its top edge 2.
+fn block_with_rounds() -> Session {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "side", "expression": "8 mm"}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 60, "height": 20, "body_name": "P"}));
+    let uprights = json!({"body": "P", "edges": [[0, 0, 10], [100, 0, 10], [0, 60, 10], [100, 60, 10]], "radius": "side"});
+    run(&mut s, "solid.fillet", uprights);
+    run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[50, 0, 20]], "radius": 2}));
+    s
+}
+
+/// The block without its rim, its uprights still rounded 8: `(100 * 60 - (4 - pi) * 8^2) * 20`.
+const NO_RIM: f64 = (6000.0 - (4.0 - std::f64::consts::PI) * 64.0) * 20.0;
+
+/// #38613: `rounds_up_to` takes the eight rim faces and leaves the four larger uprights, says how
+/// many came off, and finds the rounds again when the uprights become small ones too, on an edit
+/// that names no rounds and in a saved design.
+#[test]
+fn every_round_up_to_a_radius_comes_off_and_is_found_again() {
+    let near = |s: &mut Session, want: f64| {
+        let got = volume(s, "P");
+        assert!((got - want).abs() < 1e-6 * want, "{got}, not {want}");
+    };
+    let mut s = block_with_rounds();
+    let r = run(&mut s, "face.delete", json!({"body": "P", "rounds_up_to": 3}));
+    assert_eq!(r["note"], json!("Delete Face: took 8 rounds (8 faces) of 3 mm or less off P"), "{r}");
+    assert_eq!(r["warning"], Value::Null, "{r}");
+    near(&mut s, NO_RIM);
+    let id = r["feature"].as_u64().unwrap();
+
+    // Uprights of 3 are within the limit: the sharp box, and back.
+    run(&mut s, "parameters.change", json!({"name": "side", "expression": "3 mm"}));
+    near(&mut s, 120_000.0);
+    run(&mut s, "parameters.change", json!({"name": "side", "expression": "8 mm"}));
+    near(&mut s, NO_RIM);
+
+    // An edit that gives no faces keeps the rule and its body, and says again how many came off.
+    let edit = |params: Value| json!({"feature": id, "command": "face.delete", "params": params});
+    for params in [json!({"name": "Sharp rim"}), json!({"faces": []}), json!({"faces": null})] {
+        let r = run(&mut s, "timeline.redefine", edit(params));
+        assert_eq!(r["note"], json!("Delete Face: took 8 rounds (8 faces) of 3 mm or less off P"), "{r}");
+        near(&mut s, NO_RIM);
+    }
+    // Faces given in no list are refused, not passed over for the rule.
+    for faces in [json!("F42"), json!({"x": 50, "y": 30, "z": 20}), json!(7)] {
+        let e = s.execute("timeline.redefine", &edit(json!({"faces": faces}))).unwrap_err().to_string();
+        assert!(e.contains("`faces` must be a list"), "{e}");
+        near(&mut s, NO_RIM);
+    }
+    // The limit can be edited.
+    let r = run(&mut s, "timeline.redefine", edit(json!({"rounds_up_to": 8})));
+    assert_eq!(r["note"], json!("Delete Face: took 12 rounds (12 faces) of 8 mm or less off P"), "{r}");
+    near(&mut s, 120_000.0);
+    // Behind the timeline marker nothing came off: the note only says that it is not built.
+    run(&mut s, "timeline.rollback", json!({"position": 3}));
+    let r = run(&mut s, "timeline.redefine", edit(json!({"rounds_up_to": 8})));
+    let note = r["note"].as_str().unwrap_or_default();
+    assert!(note.contains("not built") && !note.contains("took"), "{r}");
+    run(&mut s, "timeline.rollback", json!({"position": "end"}));
+    near(&mut s, 120_000.0);
+
+    let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    near(&mut reopened, 120_000.0);
+}
+
+/// `timeline.edit` gives a Delete Face its faces or its radius, and the one given replaces the other,
+/// now and in the saved design. A block with one upright edge rounded 3 and the opposite one 2: every
+/// round up to 2.5 goes, then instead the round of 3, then the rule again. Both at once are refused.
+#[test]
+fn an_edit_replaces_the_radius_with_faces_and_back() {
+    let pi = std::f64::consts::PI;
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 60, "height": 20, "body_name": "P"}));
+    run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[0, 0, 10]], "radius": 3}));
+    run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[100, 60, 10]], "radius": 2}));
+    // the middle of the round of 3, and the volume with only a round of `r` left on
+    let upright = 3.0 * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+    let without = |r: f64| 120_000.0 - (1.0 - pi / 4.0) * r * r * 20.0;
+    let id = run(&mut s, "face.delete", json!({"body": "P", "rounds_up_to": 2.5}))["feature"].as_u64().unwrap();
+    let near = |s: &mut Session, want: f64| {
+        let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        for got in [volume(s, "P"), volume(&mut reopened, "P")] {
+            assert!((got - want).abs() < 1e-6 * want, "{got}, not {want}");
+        }
+    };
+    near(&mut s, without(3.0));
+    let faces = json!([[upright, upright, 10]]);
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"faces": faces}}));
+    near(&mut s, without(2.0));
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"rounds_up_to": 2.5}}));
+    near(&mut s, without(3.0));
+    let e = s.execute("timeline.edit", &json!({"feature": id, "set": {"faces": faces, "rounds_up_to": 2.5}})).unwrap_err().to_string();
+    assert!(e.contains("not both"), "{e}");
+    near(&mut s, without(3.0));
+    // The rule closes its gaps: it can't be told to leave them open, and the flags of a feature that
+    // listed faces go when the radius replaces them.
+    let e = s.execute("timeline.edit", &json!({"feature": id, "set": {"heal": false}})).unwrap_err().to_string();
+    assert!(e.contains("heal: false"), "{e}");
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"faces": faces, "heal": false, "grow": true}}));
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"rounds_up_to": 2.5}}));
+    near(&mut s, without(3.0));
+    let kept = s.doc.features.iter().find(|f| f.id == id).map(|f| &f.kind);
+    assert!(matches!(kept, Some(solidcraft_doc::FeatureKind::DeleteFace { heal: true, grow: false, .. })), "{kept:?}");
+}
+
+/// No round up to the limit: the body stays as it is, and the warning says there was none.
+#[test]
+fn no_round_up_to_the_limit_is_a_warning() {
+    let mut s = block_with_rounds();
+    let before = volume(&mut s, "P");
+    let r = run(&mut s, "face.delete", json!({"rounds_up_to": 1}));
+    assert!(r["warning"].as_str().is_some_and(|w| w.contains("P has no round of 1 mm or less")), "{r}");
+    assert!((volume(&mut s, "P") - before).abs() < 1e-9 * before);
+}
+
+/// Two posts of radius 5 stand 2 mm apart, and the web between them ends in an arc of 1.5 tangent to
+/// both. That round can never come off: carried on, the posts' walls meet nowhere. The 2 mm round of
+/// the plate's edge can. One comes off, `2^2 (1 - pi / 4) * 60` of material comes back, and the warning names the
+/// other. With a limit that finds only the other, the command is refused, naming it.
+#[test]
+fn a_round_that_stays_is_named_and_the_others_come_off() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 60, "height": 20, "body_name": "P"}));
+    for x in [24, 36] {
+        run(&mut s, "solid.cylinder", json!({"base": [x, 30, 20], "radius": 5, "height": 30, "operation": "join"}));
+    }
+    // The arc's centre is 6.5 from each post's axis and 2.5 in front of them: it meets them 6 / 1.3
+    // to the side of their axes and 2.5 / 1.3 in front.
+    let (half, front) = (6.0 - 6.0 / 1.3, 2.5 / 1.3);
+    let web = json!({"corner": [30.0 - half, 29, 20], "length": 2.0 * half, "width": 1.0 + front, "height": 30, "operation": "join"});
+    run(&mut s, "solid.box", web);
+    run(&mut s, "solid.cylinder", json!({"base": [30, 32.5, 20], "radius": 1.5, "height": 30, "operation": "cut"}));
+    run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[0, 30, 20]], "radius": 2}));
+    let before = volume(&mut s, "P");
+    let e = s.execute("face.delete", &json!({"rounds_up_to": 1.5})).unwrap_err().to_string();
+    assert!(e.contains("could not take off") && e.contains(" mm at ("), "{e}");
+    let r = run(&mut s, "face.delete", json!({"rounds_up_to": 2}));
+    assert_eq!(r["note"], json!("Delete Face: took 1 round (1 face) of 2 mm or less off P"), "{r}");
+    assert!(r["warning"].as_str().is_some_and(|w| w.contains("could not take off") && w.contains(" mm at (")), "{r}");
+    let want = before + 4.0 * (1.0 - std::f64::consts::FRAC_PI_4) * 60.0;
+    assert!((volume(&mut s, "P") - want).abs() < 1e-6 * want);
+}
+
+/// What `rounds_up_to` refuses: faces beside it, gaps left open, a limit of nothing, no body named
+/// among several, and a copy of the feature by a mirror.
+#[test]
+fn rounds_up_to_refuses_what_it_cannot_mean() {
+    let mut s = block_with_rounds();
+    for (p, why) in [
+        (json!({"rounds_up_to": 3, "faces": [[50, 30, 20]]}), "not both"),
+        (json!({"rounds_up_to": 3, "faces": []}), "not both"),
+        (json!({"rounds_up_to": 3, "heal": false}), "heal"),
+        (json!({"rounds_up_to": 0}), "more than 0"),
+        (json!({"rounds_up_to": -1}), "more than 0"),
+        (json!({"rounds_up_to": "2 deg"}), "rounds_up_to"),
+        (json!({"rounds_up_to": 3, "body": "Q"}), "no body `Q`"),
+    ] {
+        let e = s.execute("face.delete", &p).unwrap_err().to_string();
+        assert!(e.contains(why), "{p}: {e}");
+    }
+    run(&mut s, "solid.box", json!({"corner": [200, 0, 0], "length": 5, "width": 5, "height": 5, "body_name": "Other"}));
+    let e = s.execute("face.delete", &json!({"rounds_up_to": 3})).unwrap_err().to_string();
+    assert!(e.contains("name the `body`"), "{e}");
+    run(&mut s, "face.delete", json!({"rounds_up_to": 3, "body": "P", "name": "Sharp"}));
+    let mirror = json!({"features": ["Sharp"], "plane": {"origin": [0, 0, 0], "normal": [1, 0, 0]}});
+    let e = s.execute("solid.mirror", &mirror).unwrap_err().to_string();
+    assert!(e.contains("every round of its body"), "{e}");
+}
+
+/// A lever 8 thick: an end of 10 about the origin, one of 3 about (40, 0), and straight sides
+/// tangent to both. The small end turns `180 - 2 asin(7 / 40)` = 159.8 degrees. Area: the two
+/// sectors, of `pi + 2 asin(7 / 40)` and `pi - 2 asin(7 / 40)`, and two trapezoids
+/// `(10 + 3) / 2 * sqrt(40^2 - 7^2)`; 5593.598 in all.
+fn lever() -> (Session, f64) {
+    let sin = 7.0 / 40.0;
+    let cos = f64::sqrt(1.0 - sin * sin);
+    let lean = sin.det_asin();
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "xy", "name": "Outline"}));
+    let (a, b) = ([10.0 * sin, 10.0 * cos], [40.0 + 3.0 * sin, 3.0 * cos]);
+    let (c, d) = ([b[0], -b[1]], [a[0], -a[1]]);
+    run(&mut s, "sketch.line", json!({"points": [a, b]}));
+    run(&mut s, "sketch.line", json!({"points": [c, d]}));
+    let half = std::f64::consts::PI;
+    run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": a, "sweep": (half + 2.0 * lean).to_degrees()}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [40, 0], "start": c, "sweep": (half - 2.0 * lean).to_degrees()}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Outline", "distance": 8, "operation": "new", "body_name": "P"}));
+    let area = 50.0 * (half + 2.0 * lean) + 4.5 * (half - 2.0 * lean) + 13.0 * 40.0 * cos;
+    (s, 8.0 * area)
+}
+
+/// The small end of a lever has a round's shape but turns too far to be told from a designed end:
+/// it stays, and the warning names it. The rounds of 1 round the lever's top come off beside it.
+#[test]
+fn the_rounded_end_of_a_lever_stays_and_is_named() {
+    let (mut s, want) = lever();
+    let near = |s: &mut Session| {
+        let got = volume(s, "P");
+        assert!((got - want).abs() < 1e-6 * want, "{got}, not {want}");
+    };
+    near(&mut s);
+    let named = |r: &Value| r["warning"].as_str().is_some_and(|w| w.contains("left the round of 3 mm at (") && w.contains("150 degrees"));
+    let r = run(&mut s, "face.delete", json!({"rounds_up_to": 3}));
+    assert!(named(&r), "{r}");
+    near(&mut s);
+    run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[43, 0, 8]], "radius": 1}));
+    assert!(volume(&mut s, "P") < want - 1.0);
+    let r = run(&mut s, "face.delete", json!({"rounds_up_to": 3}));
+    assert!(named(&r), "{r}");
+    assert_eq!(r["note"], json!("Delete Face: took 4 rounds (4 faces) of 3 mm or less off P"), "{r}");
+    near(&mut s);
+}
+
+/// The radius of a stored rule is in mm whatever the design's units: an edit that gives none keeps
+/// it. Here 3 mm takes the rim of 2 and leaves the uprights of 8; read as 3 in it would take both.
+#[test]
+fn an_edit_in_inches_keeps_the_stored_radius() {
+    let mut s = block_with_rounds();
+    let r = run(&mut s, "face.delete", json!({"body": "P", "rounds_up_to": 3}));
+    let id = r["feature"].as_u64().unwrap();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "timeline.redefine", json!({"feature": id, "command": "face.delete", "params": {"name": "Sharp rim"}}));
+    let got = volume(&mut s, "P");
+    assert!((got - NO_RIM).abs() < 1e-6 * NO_RIM, "{got}, not {NO_RIM}");
+    // A radius that is given is in the design's units: 0.4 in is 10.16 mm.
+    run(&mut s, "timeline.redefine", json!({"feature": id, "command": "face.delete", "params": {"rounds_up_to": 0.4}}));
+    let got = volume(&mut s, "P");
+    assert!((got - 120_000.0).abs() < 1e-6 * 120_000.0, "{got}");
+}
+
+/// A radius given as a formula is checked as the feature reads it: in an inch design with w = 20 mm,
+/// `1 - w` is 25.4 - 20 = 5.4 mm, which takes the rim of 2 and leaves the uprights of 8, and
+/// `w - 1` is -5.4 mm, no radius.
+#[test]
+fn a_formula_for_the_radius_is_checked_as_it_is_built() {
+    let mut s = block_with_rounds();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "20 mm"}));
+    let e = s.execute("face.delete", &json!({"rounds_up_to": "w - 1"})).unwrap_err().to_string();
+    assert!(e.contains("more than 0"), "{e}");
+    run(&mut s, "face.delete", json!({"rounds_up_to": "1 - w"}));
+    let got = volume(&mut s, "P");
+    assert!((got - NO_RIM).abs() < 1e-6 * NO_RIM, "{got}, not {NO_RIM}");
+}
+
+/// A block 100 x 60 whose top is two flats that meet at 1 degree in the middle, 20 high at its
+/// sides, the edge between them rounded 200: the round turns 1 degree, and comes off. Sharp, the
+/// block is `(100 * 20 + 50^2 tan 0.5) * 60`.
+#[test]
+fn a_round_that_turns_one_degree_comes_off() {
+    let half = 0.5f64.to_radians();
+    let (sin, cos, tan) = (half.det_sin(), half.det_cos(), half.det_tan());
+    let apex = 20.0 + 50.0 * tan;
+    let (a, b) = ([50.0 - 200.0 * sin, apex - 200.0 * sin * tan], [50.0 + 200.0 * sin, apex - 200.0 * sin * tan]);
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Outline"}));
+    run(&mut s, "sketch.line", json!({"points": [a, [0, 20], [0, 0], [100, 0], [100, 20], b]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": a, "through": [50.0, apex - 200.0 / cos + 200.0], "end": b}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Outline", "distance": 60, "operation": "new", "body_name": "P"}));
+    assert_eq!(faces(&s, "P"), 8);
+    let r = run(&mut s, "face.delete", json!({"rounds_up_to": 201}));
+    assert_eq!(r["note"], json!("Delete Face: took 1 round (1 face) of 201 mm or less off P"), "{r}");
+    let (got, want) = (volume(&mut s, "P"), (2000.0 + 2500.0 * tan) * 60.0);
+    assert!((got - want).abs() < 1e-7 * want, "{got}, not {want}");
+    assert_eq!(faces(&s, "P"), 7);
+}
+
+/// `delete-face-listed-rim-0.73.0.sc`, saved by the SolidCraft 0.73.0 release, is
+/// [`block_with_rounds`] with the eight faces of its rim listed in a Delete Face. Such a feature is
+/// still what it was: it rebuilds to the same block with nothing to say, is saved without
+/// `rounds_up_to`, and takes the listed faces only, also when the uprights become 3 or the file has
+/// a radius beside them (faces picked in such a release for a feature that had one). Edited to take
+/// every round up to 3 it takes the uprights too.
+#[test]
+fn a_listed_rim_saved_by_0_73_0_is_what_it_was() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/delete-face-listed-rim-0.73.0.sc");
+    let mut s = crate::session();
+    s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut s, "doc.open", json!({"path": path}));
+    let near = |s: &mut Session, want: f64, when: &str| {
+        let got = volume(s, "P");
+        assert!((got - want).abs() < 1e-7 * want, "{when}: {got}, not {want}");
+    };
+    near(&mut s, NO_RIM, "as saved");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    near(&mut s, NO_RIM, "rebuilt");
+    let saved = s.doc.to_json();
+    assert!(saved.contains("Sharp rim") && !saved.contains("rounds_up_to"), "{saved}");
+    let mut both: Value = serde_json::from_str(&saved).unwrap();
+    let rim = both["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Sharp rim").unwrap();
+    rim["rounds_up_to"] = json!("8 mm");
+    let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&both.to_string()).unwrap());
+    near(&mut reopened, NO_RIM, "a radius beside the faces");
+    run(&mut s, "parameters.change", json!({"name": "side", "expression": "3 mm"}));
+    near(&mut s, (6000.0 - (4.0 - std::f64::consts::PI) * 9.0) * 20.0, "uprights of 3");
+    run(&mut s, "timeline.redefine", json!({"feature": "Sharp rim", "command": "face.delete", "params": {"body": "P", "rounds_up_to": 3}}));
+    near(&mut s, 120_000.0, "every round up to 3");
+}
+
 /// A 60 x 40 x 10 plate with upright corners rounded at 8 and a 1 mm chamfer all round its top.
 fn chamfered_rounded_plate() -> (Session, f64) {
     let mut s = crate::session();

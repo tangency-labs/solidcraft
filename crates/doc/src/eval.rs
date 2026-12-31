@@ -2573,6 +2573,11 @@ impl ModelState {
         self.grown_pick.get(&feature)
     }
 
+    /// What Delete Face `feature` took off and left, when it takes rounds up to a radius.
+    pub fn rounds_report(&self, feature: u64) -> Option<&RoundsReport> {
+        self.rounds_off.get(&feature)
+    }
+
     /// How Frame Member `feature` finished its members' ends: each body it made with its two ends ([start, end] along
     /// its line); none for any other feature.
     pub fn member_ends(&self, feature: u64) -> &[crate::frame_corners::MemberEnds] {
@@ -2824,6 +2829,8 @@ pub struct ModelState {
     /// The faces each Delete Face deleted beyond its pick (by feature id), for its notice and the
     /// dialog's highlight.
     grown_pick: BTreeMap<u64, GrownFaces>,
+    /// The rounds each Delete Face by radius took off and left (by feature id), for its result.
+    rounds_off: BTreeMap<u64, RoundsReport>,
     /// What each dogbone feature relieved and skipped (by feature id), for its result.
     pub(crate) dogbones: BTreeMap<u64, crate::dogbone::DogboneReport>,
     /// What each Parting Draft did with each face (by feature id), for its result.
@@ -2978,6 +2985,106 @@ impl GrownFaces {
     }
 }
 
+/// What a Delete Face of every round up to a radius did (`rounds_up_to`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RoundsReport {
+    /// The body the rounds were on.
+    pub body: String,
+    /// The largest radius asked for, mm.
+    pub limit: f64,
+    /// The rounds taken off, by their faces in the body as the feature found it.
+    pub taken: Vec<kernel::RoundSet>,
+    /// The rounds left on, and why.
+    pub kept: Vec<kernel::RoundsKept>,
+    /// The faces left on because they turn too far to be told from a designed end.
+    pub wide: Vec<kernel::RoundsKept>,
+}
+
+/// The most rounds left on whose reason a message gives; of the rest it gives the places, so that
+/// each of them can be picked.
+const MAX_ROUNDS_EXPLAINED: usize = 5;
+
+impl RoundsReport {
+    /// How many rounds came off, for the command's reply.
+    pub fn notice(&self) -> String {
+        let n: usize = self.taken.iter().map(|s| s.rounds).sum();
+        let faces: usize = self.taken.iter().map(|s| s.faces.len()).sum();
+        let s = |n: usize| if n == 1 { "" } else { "s" };
+        format!("Delete Face: took {n} round{} ({faces} face{}) of {} mm or less off {}", s(n), s(faces), length_words(self.limit), self.body)
+    }
+
+    /// What stayed, each by its radius, a point on it and why, or `None` where nothing did; where
+    /// there was no round up to the limit at all, that.
+    fn left(&self) -> Option<String> {
+        let mut words: Vec<String> = Vec::new();
+        if self.taken.is_empty() && self.kept.is_empty() && self.wide.is_empty() {
+            words.push(format!("{} has no round of {} mm or less, so nothing was taken off", self.body, length_words(self.limit)));
+        }
+        words.extend(named_rounds("could not take off", &self.kept));
+        words.extend(named_rounds("left", &self.wide).map(|w| format!("{w}: to take one off, list it in `faces`")));
+        (!words.is_empty()).then(|| format!("Delete Face: {}", words.join("; ")))
+    }
+}
+
+/// `what` and all the rounds of `kept`: the first [`MAX_ROUNDS_EXPLAINED`] each with why, the rest
+/// by a point on each.
+fn named_rounds(what: &str, kept: &[kernel::RoundsKept]) -> Option<String> {
+    if kept.is_empty() {
+        return None;
+    }
+    let mut words: Vec<String> = kept.iter().take(MAX_ROUNDS_EXPLAINED).map(round_words).collect();
+    let rest = kept.get(MAX_ROUNDS_EXPLAINED..).unwrap_or_default();
+    if !rest.is_empty() {
+        let places: Vec<String> = rest.iter().filter_map(|k| k.at).map(point_words).collect();
+        let at = if places.is_empty() { String::new() } else { format!(" at {}", places.join(", ")) };
+        words.push(format!("and {} more{at}", rest.len()));
+    }
+    Some(format!("{what} {}", words.join("; ")))
+}
+
+/// A point, to a thousandth.
+fn point_words(p: Vec3) -> String {
+    format!("({}, {}, {})", length_words(p.x), length_words(p.y), length_words(p.z))
+}
+
+/// A length to a thousandth, without trailing zeros.
+fn length_words(v: f64) -> String {
+    let r = (v * 1000.0).round() / 1000.0;
+    if r == 0.0 { "0".into() } else { format!("{r}") }
+}
+
+/// Rounds that stayed, in words: how many, how large, where, and why.
+fn round_words(kept: &kernel::RoundsKept) -> String {
+    let [least, most] = kept.set.radii.map(length_words);
+    let radius = if least == most { format!("{most} mm") } else { format!("{least} to {most} mm") };
+    let what = if kept.set.rounds == 1 { format!("the round of {radius}") } else { format!("the {} joined rounds of {radius}", kept.set.rounds) };
+    let at = kept.at.map(|p| format!(" at {}", point_words(p))).unwrap_or_default();
+    let why = kept.why.strip_prefix("Delete Face: ").unwrap_or(&kept.why);
+    format!("{what}{at} ({why})")
+}
+
+/// Delete Face of every round of `mb` of radius `limit` or less: the body after each step (none
+/// where nothing came off), and the report. Fails where there are such rounds and none came off.
+fn rounds_deleted(mb: &ModelBody, limit: f64, before: Vec<Option<(usize, Body)>>) -> Result<(Vec<Body>, RoundsReport)> {
+    let off = kernel::delete_rounds(&mb.body, limit, before)?;
+    let (steps, report) = (off.steps, RoundsReport { body: mb.name.clone(), limit, taken: off.taken, kept: off.kept, wide: off.wide });
+    match report.left() {
+        Some(why) if report.taken.is_empty() && !report.kept.is_empty() => Err(DocError::Invalid(why)),
+        _ => Ok((steps, report)),
+    }
+}
+
+/// The body a Delete Face of every round up to a radius works on: the one it names, else the only
+/// one there is.
+fn rounds_body(st: &ModelState, body: &Option<crate::BodyName>) -> Result<usize> {
+    match (body, st.bodies.as_slice()) {
+        (Some(_), _) => body_at(st, body, &[]),
+        (None, [_]) => Ok(0),
+        (None, []) => Err(DocError::Invalid("there is no body".into())),
+        (None, _) => Err(DocError::Invalid("Delete Face: name the `body` to take the rounds off".into())),
+    }
+}
+
 /// How a piece a join split off into a body of its own (`Touching::Separate`) touched the
 /// pieces it was joined with: the most any such piece shared with another, least first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
@@ -3063,6 +3170,7 @@ impl ModelState {
             kept_separate,
             split_off,
             grown_pick,
+            rounds_off,
             pattern_left_out,
             moved,
             pattern_body_layouts,
@@ -3113,6 +3221,7 @@ impl ModelState {
             kept_separate: kept_separate.clone(),
             split_off: split_off.clone(),
             grown_pick: grown_pick.clone(),
+            rounds_off: rounds_off.clone(),
             pattern_left_out: pattern_left_out.clone(),
             moved: moved.clone(),
             pattern_body_layouts: pattern_body_layouts.clone(),
@@ -10479,6 +10588,8 @@ struct ModelChange {
     past_hole: Option<String>,
     /// A Delete Face's faces deleted beyond its pick.
     grown: Option<GrownFaces>,
+    /// What a Delete Face by radius took off and left.
+    rounds_off: Option<RoundsReport>,
     /// A Tab and Slot's joints and tool faces.
     tab_slot: Option<tab_slot::TabSlotReport>,
     /// An Endplate Connector's mating faces.
@@ -10994,6 +11105,7 @@ impl ModelState {
             && self.kept_separate == before.kept_separate
             && self.split_off == before.split_off
             && self.grown_pick == before.grown_pick
+            && self.rounds_off == before.rounds_off
             && self.pattern_left_out == before.pattern_left_out
             && self.moved == before.moved
             && self.member_ends == before.member_ends
@@ -11054,6 +11166,7 @@ impl ModelState {
             && others_same(&self.slow_cuts, &before.slow_cuts, feature)
             && others_same(&self.past_holes, &before.past_holes, feature)
             && others_same(&self.grown_pick, &before.grown_pick, feature)
+            && others_same(&self.rounds_off, &before.rounds_off, feature)
             && others_same(&self.tab_slots, &before.tab_slots, feature)
             && others_same(&self.living_hinges, &before.living_hinges, feature)
             && others_same(&self.mating, &before.mating, feature)
@@ -11139,6 +11252,7 @@ impl ModelState {
             slow_cut: self.slow_cuts.get(&feature).copied(),
             past_hole: self.past_holes.get(&feature).cloned(),
             grown: self.grown_pick.get(&feature).cloned(),
+            rounds_off: self.rounds_off.get(&feature).cloned(),
             tab_slot: self.tab_slots.get(&feature).cloned(),
             living_hinge: self.living_hinges.get(&feature).cloned(),
             mating: self.mating.get(&feature).cloned(),
@@ -11300,6 +11414,10 @@ impl ModelState {
         next.grown_pick.remove(&feature);
         if let Some(g) = &change.grown {
             next.grown_pick.insert(feature, g.clone());
+        }
+        next.rounds_off.remove(&feature);
+        if let Some(r) = &change.rounds_off {
+            next.rounds_off.insert(feature, r.clone());
         }
         next.living_hinges.remove(&feature);
         if let Some(r) = &change.living_hinge {
@@ -17389,6 +17507,30 @@ pub(crate) fn val_with(vals: &BTreeMap<String, Value>, e: &str, k: Kind, members
         return expr::eval_with_defaults_members(e, &look, members, defaults)?.to_kind_in(k, defaults);
     }
     expr::eval_with_defaults_members(e, &look, members, expr::Defaults::default())?.to_kind(k)
+}
+
+#[cfg(test)]
+mod rounds_left_tests {
+    use super::*;
+
+    /// Seven rounds of 2 that stay, at x = 1 to 7: the first five with the reason, and the places
+    /// of the last two, so all seven can be found from the message.
+    #[test]
+    fn every_round_left_is_named_by_its_place() {
+        let kept = |x: f64| kernel::RoundsKept {
+            set: kernel::RoundSet { faces: vec![0], radii: [2.0, 2.0], rounds: 1, beside: Vec::new() },
+            at: Some(Vec3::new(x, 0.0, -0.5)),
+            why: "Delete Face: no".into(),
+        };
+        let all: Vec<_> = (1..=7).map(|i| kept(f64::from(i))).collect();
+        let words = named_rounds("could not take off", &all).unwrap();
+        assert_eq!(words.matches("the round of 2 mm at (").count(), 5, "{words}");
+        assert_eq!(words.matches("(no)").count(), 5, "{words}");
+        assert!(words.ends_with("; and 2 more at (6, 0, -0.5), (7, 0, -0.5)"), "{words}");
+        assert!((1..=7).all(|i| words.contains(&format!("({i}, 0, -0.5)"))), "{words}");
+        assert!(!named_rounds("left", &all[..5]).unwrap().contains("more"));
+        assert_eq!(named_rounds("left", &[]), None);
+    }
 }
 
 #[cfg(test)]
@@ -39709,7 +39851,13 @@ fn replay_planned(
                     *p = *q;
                 }
             }
-            if let FeatureKind::DeleteFace { faces, body, heal, grow } = &found.kind {
+            if matches!(found.kind, FeatureKind::DeleteFace { rounds_up_to: Some(_), .. }) {
+                return Err(DocError::Invalid(format!(
+                    "{} takes off every round of its body up to a radius, so there is no place to copy it to: copy the body, or add a Delete Face of its own to each body",
+                    src.name
+                )));
+            }
+            if let FeatureKind::DeleteFace { faces, body, heal, grow, rounds_up_to: None } = &found.kind {
                 let picked: Vec<Vec3> = crate::plain(faces);
                 let picks = PickFrames::new(doc, st, own, src);
                 let per_instance = instance_body_targets(doc, st, f.id, src.id, body, mats, true);
@@ -46762,7 +46910,28 @@ fn eval_feature_kind(
             st.named_faces.entry(f.id).or_insert_with(|| vec![face.0]);
             Ok(())
         }
-        FeatureKind::DeleteFace { faces, body, heal, grow } => {
+        FeatureKind::DeleteFace { body, rounds_up_to: Some(limit), .. } => {
+            let limit = val(vals, limit, Kind::Length)?;
+            let i = rounds_body(st, body)?;
+            let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
+            st.grown_pick.remove(&f.id);
+            st.rounds_off.remove(&f.id);
+            let (steps, report) = rounds_deleted(&mb, limit, earlier_bodies(history, st, &mb))?;
+            if let Some(why) = report.left() {
+                append_warning(warning, why);
+            }
+            // Each step's history is over the step before it, as the copies of a pattern's are.
+            let mut left = mb;
+            for step in steps {
+                left = left.remade(Traced::step(step, &[&left.traced()]));
+            }
+            if let Some(slot) = st.bodies.get_mut(i) {
+                *slot = left;
+            }
+            st.rounds_off.insert(f.id, report);
+            Ok(())
+        }
+        FeatureKind::DeleteFace { faces, body, heal, grow, rounds_up_to: None } => {
             let i = body_at(st, body, &crate::plain(faces))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
             let (left, grown) = deleted_faces(&mb, &crate::plain(faces), *heal, *grow, earlier_bodies(history, st, &mb))?;

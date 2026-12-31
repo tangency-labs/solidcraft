@@ -3142,6 +3142,26 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     resolve_feature_names(&mut v, &s.doc, f.component, cmd)?;
     let mut nf: Feature = serde_json::from_value(v.clone()).map_err(|e| bad(cmd, invalid_feature_message(&before, set, &e)))?;
     nf.id = f.id;
+    // A Delete Face lists faces or takes every round up to a radius: the one the edit gives
+    // replaces the other, as with `timeline.redefine`.
+    if let FeatureKind::DeleteFace { faces, rounds_up_to, .. } = &mut nf.kind
+        && !faces.is_empty()
+        && rounds_up_to.is_some()
+    {
+        match (set.get("faces").is_some(), set.get("rounds_up_to").is_some()) {
+            (true, true) => return Err(bad(cmd, "give `faces` or `rounds_up_to`, not both")),
+            (false, true) => faces.clear(),
+            _ => *rounds_up_to = None,
+        }
+    }
+    // Rounds up to a radius always close their gaps, as `face.delete` has it: the flags of a feature
+    // that listed faces don't stay beside the radius, and gaps left open can't be asked for.
+    if let FeatureKind::DeleteFace { heal, grow, rounds_up_to: Some(_), .. } = &mut nf.kind {
+        if set.get("heal") == Some(&json!(false)) {
+            return Err(bad(cmd, super::features::ROUNDS_CLOSE));
+        }
+        (*heal, *grow) = (true, false);
+    }
     // A Coil's sizing record (#31021) says how the dialog sized it. It stays only while it still
     // gives the coil this edit leaves: the record's centre-line height equal to turns times pitch.
     // An edit of either given input (or of the section or diameter an overall height reads)
@@ -7276,11 +7296,22 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         parameters.entry("fixed").or_insert_with(|| json!(fixed));
     }
-    // An edit keeps the stored `grow`.
-    if let FeatureKind::DeleteFace { grow, .. } = &old.kind
+    // An edit keeps the stored `grow`, and the rule of one that takes rounds up to a radius unless
+    // it gives faces instead (the window has no row for the radius); faces that are no list are the
+    // command's to refuse.
+    if let FeatureKind::DeleteFace { grow, rounds_up_to, body, .. } = &old.kind
         && cid == "face.delete"
         && let Some(parameters) = params.as_object_mut()
     {
+        if let Some(limit) = rounds_up_to
+            && parameters.get("faces").is_none_or(|f| f.is_null() || f.as_array().is_some_and(Vec::is_empty))
+        {
+            parameters.remove("faces");
+            parameters.entry("rounds_up_to").or_insert_with(|| stored_length(limit));
+            if let Some(body) = body {
+                parameters.entry("body").or_insert_with(|| json!(body));
+            }
+        }
         parameters.entry("grow").or_insert_with(|| json!(grow));
     }
     if let FeatureKind::Thread { continuous_flanks, cone_tip, start_on_face, .. } = &old.kind
@@ -8413,7 +8444,8 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     let resized = resized.then(|| saved_radii_dropped_note(&name));
     let moved = moved_onto_its_rails(s, id, on_its_rails);
     let untold = if let NamesByProfile::Unknown(left) = &by_profile { Some(stays_with_the_names(left)) } else { None };
-    let note = [unbuilt, resized, moved, table, untold].into_iter().flatten().reduce(|a, b| format!("{a}. {b}"));
+    let rounds = (!rolled_back).then(|| super::features::rounds_note(s, id)).flatten();
+    let note = [unbuilt, resized, moved, table, untold, rounds].into_iter().flatten().reduce(|a, b| format!("{a}. {b}"));
     let out = TimelineRedefined {
         feature: id,
         recomputed: rebuilt + s.model.last_recomputed,

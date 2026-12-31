@@ -2124,7 +2124,7 @@ pub struct TimelineRedefined {
     /// kept at the radius an older version saved it with, gets the size this version builds, or
     /// which bodies an edit that names its bodies leaves the material and colour of behind. Also
     /// what went from the configuration table with an input the edit took away, and the cells that
-    /// still read one.
+    /// still read one, and how many rounds a Delete Face with `rounds_up_to` took off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     /// That a join kept pieces that only touch as separate bodies, with the edit that makes them

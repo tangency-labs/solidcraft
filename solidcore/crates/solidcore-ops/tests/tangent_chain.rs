@@ -25,7 +25,8 @@ use solidcore_ops::boolean::{boolean, BooleanOp};
 use solidcore_ops::pick::{edge_end, EdgeEnd};
 use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
 use solidcore_ops::tangent::{
-    curve_chain_ordered, edges_smooth_ordered, tangent_face_chain_ordered,
+    curve_chain_ordered, edges_proved_smooth_ordered, edges_smooth_ordered,
+    tangent_face_chain_ordered,
 };
 use solidcore_ops::{make_box, Body};
 use solidcore_record::brep::{Brep as Record, Surface};
@@ -295,6 +296,12 @@ fn walls_at_the_asked_angle_are_listed_undecided() {
         0.003_490_658_503_988_659,
         0.005_235_987_755_982_988,
     );
+    for (angle, smooth) in [(half, Some(true)), (fifth, Some(false)), (level, None)] {
+        let read = edges_smooth_ordered(&b, &order, &[kink], angle).unwrap();
+        assert_eq!(read, [smooth], "{angle}");
+        let proved = edges_proved_smooth_ordered(&b, &order, &[kink], angle).unwrap();
+        assert_eq!(proved, [smooth == Some(true)], "{angle}");
+    }
     let at = |angle: f64| tangent_face_chain_ordered(&b, &order, &front, angle).unwrap();
     let wide = at(half);
     assert_eq!(wide.members.len(), 2, "{wide:?}");
@@ -478,7 +485,14 @@ fn edges_smooth_reads_each_edge_as_the_chains_do() {
         edges_smooth_ordered(&b, &order, &[side, top], ANGLE).unwrap(),
         [Some(true), Some(false)]
     );
+    assert_eq!(
+        edges_proved_smooth_ordered(&b, &order, &[side, top], ANGLE).unwrap(),
+        [true, false]
+    );
     assert_eq!(edges_smooth_ordered(&b, &order, &[], ANGLE).unwrap(), []);
+    assert!(edges_proved_smooth_ordered(&b, &order, &[], ANGLE)
+        .unwrap()
+        .is_empty());
     let boxed = make_box([0.0; 3], [10.0, 6.0, H]).unwrap();
     let (rb, ob) = boxed.to_record().unwrap();
     let front = edge(&rb, [0.0, 0.0, H], [10.0, 0.0, H]);
@@ -487,9 +501,14 @@ fn edges_smooth_reads_each_edge_as_the_chains_do() {
         [Some(false)]
     );
     assert!(edges_smooth_ordered(&boxed, &ob, &[rb.edges.len()], ANGLE).is_err());
+    assert!(edges_proved_smooth_ordered(&boxed, &ob, &[rb.edges.len()], ANGLE).is_err());
     for angle in [0.0, FRAC_PI_2, f64::NAN] {
         assert!(
             edges_smooth_ordered(&boxed, &ob, &[front], angle).is_err(),
+            "{angle}"
+        );
+        assert!(
+            edges_proved_smooth_ordered(&boxed, &ob, &[front], angle).is_err(),
             "{angle}"
         );
     }
@@ -529,6 +548,103 @@ fn an_edge_pick_where_a_wall_runs_on_into_a_cylinder_is_one_surface() {
     );
 }
 
+/// Every upstream fix on for this thread, as SolidCraft runs the kernel, until this is dropped.
+struct ResetFixes;
+
+impl ResetFixes {
+    fn all_on() -> Self {
+        solidcore_ops::session::set_thread_fixes(
+            solidcore::kernel::UpstreamFixes::NAMES.iter().copied(),
+        )
+        .unwrap();
+        Self
+    }
+}
+
+impl Drop for ResetFixes {
+    fn drop(&mut self) {
+        let _ = solidcore_ops::session::set_thread_fixes([]);
+    }
+}
+
+/// An arm of radius 3.6 on a post of radius 6, a round of 0.5 where they meet. Whether the
+/// round's edges are smooth cannot be proved (its definition is not enclosed over them), and
+/// asked only for that, the kernel gives up at the first part it leaves undecided: a few dozen
+/// parts an edge at most. The full test goes over the whole edge, up to 7 seconds for one.
+#[test]
+fn an_unproved_edge_is_given_up_at_once() {
+    use solidcore::query::tangent_edge::{proved, Counts};
+    use solidcore::topology::{edge, edgeuse, face};
+    use solidcore_ops::blend::{blend, Blend, Corners};
+    use solidcore_ops::{make_cylinder, pick, session};
+
+    let _reset = ResetFixes::all_on();
+    let half = |start: f64| Curve::Arc {
+        center: [0.0, 0.0, 12.0],
+        axis: [1.0, 0.0, 0.0],
+        reference: [0.0, 1.0, 0.0],
+        radius: 3.6,
+        start,
+        end: start + PI,
+    };
+    let arm = extrude(
+        &[half(0.0), half(PI)],
+        [1.0, 0.0, 0.0],
+        16.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let post = make_cylinder([0.0; 3], 6.0, 24.0).unwrap();
+    let body = boolean(post, arm, BooleanOp::Union).unwrap().unwrap();
+    // between the seams of the two cylinders, an eighth of a turn from each: the arm's section at
+    // `y = z - 12 = 3.6 / sqrt 2`, up or down, on the post at `x = sqrt(36 - y^2)`
+    let (x, y) = (5.433_231_082_882, 2.545_584_412_272);
+    let foot = [
+        [x, y, 12.0 + y],
+        [x, -y, 12.0 + y],
+        [x, -y, 12.0 - y],
+        [x, y, 12.0 - y],
+    ];
+    let mut foot = pick::edges(&body, &foot, 1e-3).unwrap().unwrap();
+    foot.sort_unstable();
+    foot.dedup();
+    let sizes = vec![0.5; foot.len()];
+    let made = blend(&body, Blend::Round, &foot, &sizes, &[], Corners::Filled)
+        .unwrap()
+        .made;
+    assert!(!made.is_empty());
+    session::with_body("an_unproved_edge", &body, |k, b| {
+        let faces = b.face_list().to_vec();
+        let mut round = Vec::new();
+        for &f in &made {
+            round.extend(face::p4::edges(b, faces[f], None, false, None)?);
+        }
+        round.sort_unstable();
+        round.dedup();
+        let mut unproved = 0;
+        for e in round {
+            for eu in edge::edgeuses(b, e, None, None)? {
+                if edgeuse::p1::face(b, eu)?.is_some()
+                    && edgeuse::p1::uv_trim_curve(b, eu)?.0.is_none()
+                {
+                    edgeuse::p3::get_or_create_uv_trim_curve(k, b, eu, false, false, true)?
+                        .status?;
+                }
+            }
+            let mut counts = Counts::default();
+            if !proved(k, b, e, ANGLE, &mut counts)? {
+                unproved += 1;
+                assert!(counts.parts() <= 64, "{} parts", counts.parts());
+            }
+        }
+        assert!(unproved > 0, "every edge was proved smooth");
+        Ok(())
+    })
+    .unwrap();
+}
+
 /// Regression test for #31128: after two chained fillets on a revolved quarter ring,
 /// walking the tangent chain from a smooth fillet-boundary edge visits the adjacent
 /// procedural-blend boundary edge. `tangent_all_along` must stay within a few thousand
@@ -541,14 +657,7 @@ fn issue_31128_smooth_edge_after_three_fillets_is_fast() {
     use solidcore_ops::sweep::revolve;
     use solidcore_ops::{ChainAngles, Error};
 
-    struct ResetFixes;
-    impl Drop for ResetFixes {
-        fn drop(&mut self) {
-            let _ = session::set_thread_fixes([]);
-        }
-    }
-    session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
-    let _reset = ResetFixes;
+    let _reset = ResetFixes::all_on();
 
     let rect = [
         Curve::Line {

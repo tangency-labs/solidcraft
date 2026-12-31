@@ -164,6 +164,7 @@ mod rim_cone;
 mod rim_round;
 mod room;
 mod round_into_wall;
+mod rounds;
 mod sized_cut;
 mod strip_under_round;
 mod taken_whole;
@@ -181,6 +182,7 @@ pub use resize::{
 };
 pub use rim_cone::chamfer_end_by_cone;
 pub use room::{band_room, BandRoom, EndRoom, Room};
+pub use rounds::{rounds_up_to, RoundSet, RoundsUpTo};
 pub use solidcore::blend::fit_search::{
     candidate_under, fit_step, largest_that_fits, largest_that_fits_near, largest_that_serves,
     FitRefusal, FitSearch, FIT_CANDIDATES,
