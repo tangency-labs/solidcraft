@@ -1303,7 +1303,7 @@ fn a_turn_given_no_origin_stays_about_where_its_lost_edge_was() {
 fn block_twice_beside_a_post() -> (Session, [u64; 2], [String; 2]) {
     let mut s = Session::default();
     let first = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}))["occurrence"].as_u64().unwrap();
-    run(&mut s, "solid.box", json!({"length": 10, "width": 6, "height": 4, "body_name": "Block", "operation": "new"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 6, "height": 4, "body_name": "Block", "operation": "new", "name": "Block box"}));
     run(&mut s, "component.activate", json!({"component": "root"}));
     let second = run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [100, 0, 0]}))["occurrence"].as_u64().unwrap();
     run(
@@ -1479,4 +1479,32 @@ fn a_copy_turned_about_an_edge_without_an_origin_stays_when_the_edge_is_gone() {
     let post = s.doc.find_feature("Post box").unwrap().id;
     run(&mut s, "timeline.suppress", json!({"feature": post}));
     assert_copy_at(&s, &copy, at, "the post suppressed");
+}
+
+/// Placements 10 and 100 mm apart, as far as the block is long or another component is moved: they
+/// can give the same numbers by chance.
+#[test]
+fn a_copy_turned_about_an_edge_is_right_where_placements_stand_at_equal_distances() {
+    // Side by side. The first block is copied about its own edge x = 10 and then made 20 mm long,
+    // so the edge is at x = 20 and the copy at 20 to 40.
+    for active in ["root", "Part"] {
+        let (mut s, [_, second], names) = block_twice_beside_a_post();
+        shift(&mut s, second, [-90, 0, 0]);
+        run(&mut s, "component.activate", json!({"component": active}));
+        let copy = copy_about_edge(&mut s, &names[0], &names[0], [10, 0], "180 deg");
+        assert_copy_at(&s, &copy, [[10.0, 20.0], [-6.0, 0.0], [0.0, 4.0]], active);
+        let block = s.doc.find_feature("Block box").unwrap().id;
+        run(&mut s, "timeline.edit", json!({"feature": block, "set": {"length": 20}}));
+        assert_copy_at(&s, &copy, [[20.0, 40.0], [-6.0, 0.0], [0.0, 4.0]], &format!("{active}, block edited"));
+    }
+
+    // Made in a component's second placement, 100 mm along X as the copied block is: there the copy
+    // is at -10 to 0, so 100 mm less at the first placement.
+    let (mut s, _, [_, name]) = block_twice_beside_a_post();
+    run(&mut s, "component.create", json!({"name": "Stand", "grounded": false}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let at = run(&mut s, "occurrence.copy", json!({"component": "Stand", "translate": [100, 0, 0]}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": "Stand", "occurrence": at}));
+    let copy = copy_about_edge(&mut s, &name, "Post", [50, 0], "180 deg");
+    assert_copy_at(&s, &copy, [[-110.0, -100.0], [-6.0, 0.0], [0.0, 4.0]], "made in a second placement");
 }

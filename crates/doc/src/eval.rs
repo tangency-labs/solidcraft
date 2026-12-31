@@ -47892,10 +47892,14 @@ fn placement_on<'a>(doc: &Document, body: &ModelBody, path: &'a [u64]) -> Option
 /// placement of `source` that holds the line, `None` for a line on another part.
 ///
 /// The copy stands where `source` stood when it was copied (`copied_at`), so its line is taken from
-/// there (#45276). That is wrong once the source and the line have moved together, with the part or
-/// a component around both: the copy must not turn about another line then. The line saved with the
-/// pick (`saved`) shows it: a placement that gives the line found now as the saved one is the one
-/// to use, as nothing has changed between the two. When none does, the line has moved by itself.
+/// there (#45276), as long as `source` still stands there. Once the source and the line have moved
+/// together, with the part or a component around both, that would be another line, and the copy must
+/// not turn about it. The line saved with the pick (`saved`) shows this: a placement that gives the
+/// line found now as the saved one is the one to use, as nothing has changed between the two. When
+/// none does, the line has moved by itself.
+///
+/// Placements at equal distances can give the saved line by chance, once one of them has moved by
+/// just that distance: only the placement picked, which a Move does not save, would tell.
 fn copied_from(
     doc: &Document,
     source: &ModelBody,
@@ -47915,11 +47919,15 @@ fn copied_from(
         .map(|(_, path, m)| (path, crate::mat_mul(&into_found, &doc.placed_body_frame(source, &m))))
         .collect();
     let copied_here = |m: &Mat| m.iter().flatten().zip(copied_at.iter().flatten()).all(|(x, y)| (x - y).abs() <= 1e-9 * (1.0 + x.abs().max(y.abs())));
-    // The copied placement still stands there, and the line is not on that part: no other placement
-    // comes into question, even where one happens to give the saved line.
-    if part.is_none() && placed.iter().any(|(_, m)| copied_here(m)) {
+    let now = part.and_then(|part| placed.iter().find(|(path, _)| path == part)).map(|(_, m)| *m);
+    // The copied placement still stands there. A component other than the root is not asked about a
+    // line on another part: `copied_at` is from the placement of it that was edited, and `placed`
+    // from its first one.
+    if now.as_ref().is_some_and(copied_here) || (made_in == 0 && placed.iter().any(|(_, m)| copied_here(m))) {
         return *copied_at;
     }
+    // The Move window saves the line's point to six decimals.
+    const SAVED_LINE_TOL: f64 = 1e-5;
     // How far the saved line is from the line as a placement has it, at two of its points.
     let off = |frame: &Mat| {
         let Some(inverse) = crate::mat_inverse(frame) else { return f64::INFINITY };
@@ -47927,16 +47935,12 @@ fn copied_from(
         let far = |p: Vec3| kernel::distance_to_line(at.into(), along.into(), p.into());
         far(saved.0).max(far(saved.0 + saved.1 * 100.0))
     };
-    if let Some(unchanged) = std::iter::once(copied_at).chain(placed.iter().map(|(_, m)| m)).find(|m| off(m) <= 1e-6) {
+    if let Some(unchanged) = std::iter::once(copied_at).chain(placed.iter().map(|(_, m)| m)).find(|m| off(m) <= SAVED_LINE_TOL) {
         return *unchanged;
     }
-    let Some(now) = part.and_then(|part| placed.iter().find(|(path, _)| path == part)).map(|(_, m)| *m) else { return *copied_at };
-    // The line is on the copied part and was edited. Two placements of the part have the same edges:
-    // it is the other one's while the copied one still stands where it was. Only the root sees the
-    // two apart, a component finds the edge at the first placement for both.
-    if made_in == 0 && placed.iter().any(|(path, m)| Some(path.as_slice()) != part && copied_here(m)) {
-        return *copied_at;
-    }
+    // The line was edited. On the copied part, a component finds it at the part's first placement for
+    // every one it can have been picked on: the nearer to the saved line is the one.
+    let Some(now) = now else { return *copied_at };
     if off(copied_at) < off(&now) { *copied_at } else { now }
 }
 
