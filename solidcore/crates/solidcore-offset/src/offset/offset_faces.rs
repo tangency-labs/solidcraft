@@ -8765,7 +8765,7 @@ fn cylinder_of(s: &Surface) -> Option<(crate::math::Vec3, crate::math::Vec3, f64
 /// Those of the face queries; an unported or cancelled continuation or trim.
 fn back_on_their_arcs(k: &mut Kernel, b: &mut Brep, rounds: &[Surface]) -> Result<()> {
     // the narrowest first: of two arcs of one cylinder that hold a face, the other face's is wider
-    let mut narrowest = Vec::with_capacity(rounds.len());
+    let mut narrowest = Vec::new();
     for round in rounds {
         let Some((origin, axis, _)) = cylinder_of(round) else {
             continue;
