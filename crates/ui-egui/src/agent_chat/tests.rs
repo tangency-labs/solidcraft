@@ -1057,7 +1057,7 @@ fn a_look_at_the_first_tab_does_not_stop_a_script_from_going_back() {
         if stopped {
             cancel(&mut app);
         }
-        let mut back = restore_from(&taken, left);
+        let mut back = if forget { restore(&taken) } else { restore_from(&taken, left) };
         back["params"]["forget"] = json!(forget);
         let reply = ask(&tx, "engine.execute", back);
         poll(&mut app, &crate::fonts::test_context());
