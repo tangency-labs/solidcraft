@@ -418,8 +418,7 @@ pub fn active_for(op: &str) -> Option<Arc<dyn HeldKernel>> {
     if let Some(work) = work() {
         return work.0;
     }
-    let route = ROUTE.read().unwrap_or_else(PoisonError::into_inner);
-    let name = route.kernel_for(op)?;
+    let name = ROUTE.read().unwrap_or_else(PoisonError::into_inner).kernel_for(op).map(str::to_owned)?;
     REGISTERED.read().unwrap_or_else(PoisonError::into_inner).iter().find(|k| k.backend().0 == name).cloned()
 }
 
@@ -437,8 +436,8 @@ pub fn asks(backend: crate::BackendId) -> bool {
     if let Some(work) = work() {
         return work.0.is_some_and(|k| k.backend() == backend);
     }
-    ROUTE.read().unwrap_or_else(PoisonError::into_inner).kernels().contains(&backend.0)
-        && REGISTERED.read().unwrap_or_else(PoisonError::into_inner).iter().any(|k| k.backend() == backend)
+    let routed = ROUTE.read().unwrap_or_else(PoisonError::into_inner).kernels().contains(&backend.0);
+    routed && REGISTERED.read().unwrap_or_else(PoisonError::into_inner).iter().any(|k| k.backend() == backend)
 }
 
 /// The kernel this thread's work runs on ([`WorkKernel::run`]; `None` for solidcore), else the one
@@ -449,9 +448,9 @@ pub fn registered() -> Option<Arc<dyn HeldKernel>> {
     if let Some(work) = work() {
         return work.0;
     }
+    let first = ROUTE.read().unwrap_or_else(PoisonError::into_inner).first.clone();
     let all = REGISTERED.read().unwrap_or_else(PoisonError::into_inner);
-    let route = ROUTE.read().unwrap_or_else(PoisonError::into_inner);
-    route.first.as_deref().and_then(|f| all.iter().find(|k| k.backend().0 == f)).or(all.first()).cloned()
+    first.as_deref().and_then(|f| all.iter().find(|k| k.backend().0 == f)).or(all.first()).cloned()
 }
 
 /// Counts one fallback to the kernel we ship, by what it was: an operation the active kernel did
@@ -1050,4 +1049,81 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn concurrent_route_and_registered_do_not_deadlock() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let _routing = routing();
+        let stop = Arc::new(AtomicBool::new(false));
+        let done_count = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+
+        let readers_per_side = 4usize;
+        let writers = 2usize;
+        let total_threads = readers_per_side * 2 + writers;
+        let iters = 20_000usize;
+        let mut handles = Vec::new();
+        for _ in 0..readers_per_side {
+            let done = done_count.clone();
+            let stop = stop.clone();
+            let tx = tx.clone();
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..iters {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let _ = active_for("");
+                }
+                if done.fetch_add(1, Ordering::AcqRel) + 1 == total_threads {
+                    let _ = tx.send(());
+                }
+            }));
+        }
+        for _ in 0..readers_per_side {
+            let done = done_count.clone();
+            let stop = stop.clone();
+            let tx = tx.clone();
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..iters {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let _ = registered();
+                }
+                if done.fetch_add(1, Ordering::AcqRel) + 1 == total_threads {
+                    let _ = tx.send(());
+                }
+            }));
+        }
+        for _ in 0..writers {
+            let done = done_count.clone();
+            let stop = stop.clone();
+            let tx = tx.clone();
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..iters {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    install(Vec::new(), Route::first(Some("probe")));
+                }
+                if done.fetch_add(1, Ordering::AcqRel) + 1 == total_threads {
+                    let _ = tx.send(());
+                }
+            }));
+        }
+        drop(tx);
+
+        let completed = rx.recv_timeout(Duration::from_secs(5));
+        if completed.is_err() {
+            stop.store(true, Ordering::Relaxed);
+            panic!("deadlocked/timed out waiting for {}/{} threads", done_count.load(Ordering::Acquire), total_threads);
+        }
+        for h in handles {
+            let _ = h.join();
+        }
+        install(Vec::new(), Route::default());
+    }
 }
+
