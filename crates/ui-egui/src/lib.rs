@@ -3223,7 +3223,10 @@ impl SolveApp {
                 // The command and the preference are one setting.
                 "diagnostics.validation" => self.preferences.validation = self.session.validation(),
                 "view.grid" => {
-                    if let Some(sketch) = crate::sketch_view::active_sketch(self) {
+                    // A sketch's own grid is saved in the design, which the view-only embed leaves alone.
+                    if !self.embedded
+                        && let Some(sketch) = crate::sketch_view::active_sketch(self)
+                    {
                         let current = !viewport::active_view(self).hide_grid;
                         let on = v.get("on").and_then(Value::as_bool).unwrap_or(!current);
                         if on != current
@@ -7038,7 +7041,7 @@ impl SolveApp {
             }
             // The Endplate Connector sketch's keys, while the pointer is over it.
             end_plate_canvas::claim_keys(self, ctx);
-            if !self.embedded && self.pick_history.is_none() {
+            if self.pick_history.is_none() {
                 toolbar::shortcuts(self, ctx);
             }
         } else if !fresh_input {

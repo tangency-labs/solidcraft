@@ -68,6 +68,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(crate::schema::output_schema_for::<crate::schema::edit::PaletteResult>)
         .params("Open command search in the app. Headless calls are refused without changing the design"),
     CommandSpec::new("ui.toggle_visibility", "Show/Hide Selection", crate::checked!("ui.toggle_visibility", toggle_visibility))
+        .for_viewing()
         .icon("eye")
         .key("V")
         .noundo()
@@ -309,6 +310,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&SELECT_FILTER_CONTRACT).output(output_schema_for::<SelectFilterResult>)
         .params("mode: body|face|component → validated UI pick granularity; headless echo only, no document edits or undo"),
     CommandSpec::new("select.boundary", "Select Boundary", crate::checked!("select.boundary", select_boundary))
+        .for_viewing()
         .icon("select")
         .noundo()
         .doc_only()
@@ -316,6 +318,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<crate::schema::select::BoundaryResult>)
         .params("body?: world body name, faces?: face indices of it (default: the selected faces, else the last selected body), holes?: bool, add?: bool → selects the edges that bound exactly one face of the set (exact topology), outer loops only unless holes (a hole: a walk of the faces' inner loops only); a body alone gives its free edges → selected, body, edges, loops, holes_left"),
     CommandSpec::new("select.clear", "Clear Selection", crate::checked!("select.clear", select_clear))
+        .for_viewing()
         .any_part()
         .icon("select")
         .noundo()
@@ -323,12 +326,14 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<SelectClearResult>)
         .params("no parameters → selected: 0. Deselects everything; not an undo step"),
     CommandSpec::new("select.invert", "Invert Selection", crate::checked!("select.invert", select_invert))
+        .for_viewing()
         .icon("select")
         .noundo()
         .contract(&SELECT_INVERT_CONTRACT)
         .output(output_schema_for::<SelectSetResult>)
         .params("no parameters → in place of the selected faces, edges or bodies, the other faces or edges of their bodies, or the other shown bodies; a body selected with some of its faces or edges inverts inside it; other items stay selected"),
     CommandSpec::new("select.same_look", "Select Same Look", crate::checked!("select.same_look", select_same_look))
+        .for_viewing()
         .icon("select")
         .noundo()
         .doc_only()
@@ -343,6 +348,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<SelectSetResult>)
         .params("body?: solid or surface body name, face?: face index, kind?: plane | cylinder | cone | sphere | torus | freeform (instead of face); defaults to the selected faces → selects every face of the body on the same kind of surface, as the kernel holds it, never the mesh; freeform is any surface that is none of the other five"),
     CommandSpec::new("select.sharp_edges", "Select Sharp Edges", crate::checked!("select.sharp_edges", select_sharp_edges))
+        .for_viewing()
         .icon("select")
         .noundo()
         .doc_only()
@@ -350,6 +356,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<SharpEdgesResult>)
         .params("angle_deg?: 1…179 (default 30), body?: solid body name (default: every shown solid body), add?: bool, convexity?: convex | concave | any (default any: convex takes the outward corners only, the edges to break or round, concave the inward ones; sharp edges that cannot be classified are in neither and come back as unclassified: [{body, edge}]) → selects the edges whose faces' normals turn by more than angle_deg, measured on the exact surfaces; tangent edges never"),
     CommandSpec::new("select.edge_loop", "Select Edge Loop", crate::checked!("select.edge_loop", select_edge_loop))
+        .for_viewing()
         .icon("select")
         .noundo()
         .doc_only()
@@ -357,6 +364,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<EdgeLoopResult>)
         .params("body?: world body name and edge?: edge index, together (default: the last selected edge), face?: which of the edge's faces, add?: bool → selects the closed loop of edges of that face that holds the edge (exact topology); without face: a flat face, then one with more than one loop, then the lowest index → selected, face, edges"),
     CommandSpec::new("select.all", "Select All", crate::checked!("select.all", select_all))
+        .for_viewing()
         .icon("select")
         .key("Ctrl+A")
         .noundo()
@@ -390,6 +398,7 @@ pub static COMMANDS: &[CommandSpec] = &[
              (window setting, off by default)",
         ),
     CommandSpec::new("select.parallel_edges", "Select Parallel Edges", crate::checked!("select.parallel_edges", select_parallel_edges))
+        .for_viewing()
         .icon("select")
         .noundo()
         .doc_only()
