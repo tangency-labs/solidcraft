@@ -1,1 +1,0 @@
-offset: Shell to the outside of a body whose solids touch makes every wall, whatever the solids' order; before, a wall could be missing without a message (#41893)

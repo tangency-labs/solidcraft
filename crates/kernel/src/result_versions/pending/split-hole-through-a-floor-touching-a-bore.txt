@@ -1,1 +1,0 @@
-split: curves that meet where one ends touching the other are cut at that end, so faces that touch the wall of a bore keep them (#40935)

@@ -76,8 +76,8 @@ fn two_close_bosses_offset_by_0_69_0_rebuild_the_same() {
 ///
 /// A 2 high section between radii r and R sweeps `2 pi (R² - r²)` in one turn, whatever the pitch:
 /// `80 pi` as saved and `126 pi` with R = 12. The moved walls lie within 8e-4 mm of the exact ones, over
-/// less than 2000 mm² of boundary: 1.6 mm³. The design opens as saved, the note says the spring came
-/// out differently, and Undo shows its whole outer wall moved.
+/// less than 2000 mm² of boundary: 1.6 mm³. The design opens as saved, the rebuild says the move
+/// builds now and shows the whole outer wall moved, and Undo shows it as saved.
 #[test]
 fn a_springs_wall_offset_refused_by_0_69_0_builds_when_its_design_is_opened() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/spring-outer-wall-offset-refused-0.69.0.sc");
@@ -89,9 +89,9 @@ fn a_springs_wall_offset_refused_by_0_69_0_builds_when_its_design_is_opened() {
     assert!(refused(&s), "0.69.0 refused it");
     let said = s.settle_recheck(true).join(" ");
     assert!(!refused(&s), "it builds now: {:?}", s.model.results);
-    assert!(said.contains("Spring came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Spring");
     assert!(rel(volume(&mut s), saved) < 1e-9, "kept as saved: {}", volume(&mut s));
-    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     assert_eq!(s.model.state().bodies.len(), 1, "one body");
     let rebuilt = volume(&mut s);
@@ -219,4 +219,24 @@ fn a_shell_saved_by_0_69_0_with_a_thin_wall_past_a_hole_is_kept_and_then_refused
     run(&mut s, "edit.undo", json!({}));
     assert!(s.model.results.iter().any(|r| r.error.is_some()), "{:?}", s.model.results);
     assert!(rel(volume(&mut s), plate) < 1e-9, "unshelled: {} against {plate}", volume(&mut s));
+}
+
+/// #40746: `shell-short-sides-at-both-ends-0.73.0.sc`, saved by SolidCraft 0.73.0: a plate 52 x 34.7 x 12
+/// with a hole of radius 6.5 through the middle of a slot's side, shelled 3.9 with both ends open. The
+/// piece of the hole's wall under the slot is missing there, 6.488 mm³. It opens as saved, says that it
+/// came out differently, and Undo shows it with the whole wall, 9248.587 mm³ (worked out by hand).
+#[test]
+fn a_shell_saved_without_a_piece_of_a_holes_wall_opens_as_saved() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-short-sides-at-both-ends-0.73.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
+    let saved = volume(&mut s);
+    assert!((saved - 9242.0990).abs() < 1e-3, "opened as saved: {saved}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+    assert!((volume(&mut s) - saved).abs() < 1e-3, "kept as saved");
+    run(&mut s, "edit.undo", json!({}));
+    let rebuilt = volume(&mut s);
+    assert!((rebuilt - 9248.5872).abs() < 1e-3, "rebuilt: {rebuilt}");
 }

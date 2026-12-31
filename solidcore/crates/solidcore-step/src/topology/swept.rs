@@ -543,9 +543,30 @@ fn crossing(side: &dyn Fn(f64) -> Option<f64>, from: f64, to: f64) -> Option<f64
     None
 }
 
+/// Angle (rad) from a quarter line within which a whole turn is started on the line
+/// ([`on_quarter`]). A knot span of 1e-12 to 1e-11 fails the kernel's surface routines and
+/// checks; one of 1e-11 and more does not, and there the turn keeps its start, so the seam's edge
+/// lies on the wall's seam.
+const SLIVER_ANGLE: f64 = 1e-11;
+
+/// Where a whole turn of the closed conic `c` starts: `start`, or the quarter line within
+/// [`SLIVER_ANGLE`] and `tol` of it. A conic's NURBS form has a knot at each quarter, so a turn
+/// started a rounding error beside one begins with a knot span as short, which the kernel takes
+/// for none (#8721). The seam's edge then lies as far off the seam, which its tolerance covers.
+fn on_quarter(c: &Curve, start: f64, tol: f64) -> f64 {
+    let reach = match c {
+        Curve::Circle { radius, .. } => *radius,
+        Curve::Ellipse { semi_axis_1, semi_axis_2, .. } => semi_axis_1.max(*semi_axis_2),
+        _ => return start,
+    };
+    let quarter = (start / FRAC_PI_2).round() * FRAC_PI_2;
+    let off = (start - quarter).abs();
+    if off < SLIVER_ANGLE && off * reach <= tol { quarter } else { start }
+}
+
 /// SURFACE_OF_LINEAR_EXTRUSION: the profile as an exact spline along u, degree 1 along the
 /// vector in v, over the face's reach along it.
-fn extrusion(profile: &Curve, direction: P3, magnitude: f64, ext: &Extent) -> R<BSurface> {
+fn extrusion(profile: &Curve, direction: P3, magnitude: f64, ext: &Extent, tol: f64) -> R<BSurface> {
     let c = basis(profile)?;
     let d = v3(direction) * magnitude;
     let dd = d.len2();
@@ -587,7 +608,10 @@ fn extrusion(profile: &Curve, direction: P3, magnitude: f64, ext: &Extent) -> R<
             let walks: Vec<Vec<f64>> = ext.walks.iter().map(|w| w.iter().filter_map(|q| onto(*q)).collect()).collect();
             let s = match trimmed_range(profile) {
                 Some(r) => Span::Open { inner: r, outer: r },
-                None => span(&ts, &seam, &walks, is_closed(c))?,
+                None => match span(&ts, &seam, &walks, is_closed(c))? {
+                    Span::Turn { start } => Span::Turn { start: on_quarter(c, start, tol) },
+                    open => open,
+                },
             };
             bounded(c, s)?
         }
@@ -718,7 +742,7 @@ fn spline_offset(s: &BSurface, d: f64, tol: f64) -> R<BSurface> {
 /// STEP's surface normal (an extruded circle or revolved circle read as a cylinder or torus,
 /// whose natural normals point away from their axes); `ext` bounds swept surfaces' profiles,
 /// and a cone that stays within `tol` (the file's distance uncertainty) of its limit plane, or
-/// of its cylinder, over `ext` is read as that — the cylinder reading only when
+/// within a rounding of its cylinder, over `ext` is read as that — the cylinder reading only when
 /// `cone_simplification` is set: a file read from STEP sets it, a record read back does not
 /// (#33823).
 pub(super) fn map_surface(s: &Surface, ext: &Extent, tol: f64, cone_simplification: bool) -> R<(BSurface, bool)> {
@@ -987,7 +1011,7 @@ fn map_surface_in(
             b
         }
         Surface::Revolution { profile, axis } => revolution(profile, axis, ext)?,
-        Surface::Extrusion { profile, direction, magnitude } => extrusion(profile, *direction, *magnitude, ext)?,
+        Surface::Extrusion { profile, direction, magnitude } => extrusion(profile, *direction, *magnitude, ext, tol)?,
         Surface::Offset { basis, distance, .. } => {
             // Along STEP's normal: the record's, or its opposite. If a rational B-spline basis
             // recognised as `PlacedRevolution` is offset by a non-zero distance, fall back to
@@ -1055,7 +1079,12 @@ fn flat_cone(position: &Placement, radius: f64, semi_angle: f64, ext: &Extent, t
     Some(BSurface::Plane { origin: position.origin, u_axis: position.ref_direction, v_axis: position.y() })
 }
 
-/// A cone written as the cylinder it is within the file's tolerance (a semi-angle a rounding
+/// The most a cone may differ from the cylinder it is read as, in mm: a rounding of the writer's.
+/// Not the file's uncertainty, which is often 0.01 mm or more: a taper that small is still the
+/// part's shape (a pin of 1 mm radius at 0.107° over 20 mm lost 3.6 % of its volume, #42542).
+const CONE_ROUNDING: f64 = 1e-6;
+
+/// A cone written as the cylinder it is but for a rounding (a semi-angle a rounding
 /// error from zero, as a writer that rounds an axis-aligned face does) as that cylinder: the
 /// cylinder of the same frame and radius. The cone's radius at height `v` over the origin is
 /// `radius + v tan a`, so its radial deviation from that cylinder is `|v tan a|`. Over a face
@@ -1064,7 +1093,8 @@ fn flat_cone(position: &Placement, radius: f64, semi_angle: f64, ext: &Extent, t
 /// curve's support bounds between its samples. A face of one loop whose bound winds round the
 /// axis is a cap running to the apex, where the deviation is `radius` however small the angle,
 /// so such a cap is kept as the cone it is (its pole seam needs the apex, which a cylinder has
-/// none of). `None` unless the deviation is within `tol`. STEP's normal there is `radius + v tan a`
+/// none of). `None` unless the deviation is within `tol` and [`CONE_ROUNDING`]. STEP's normal
+/// there is `radius + v tan a`
 /// along the radial, the cylinder's along the same radial, so the record's is opposite STEP's
 /// where `radius + v tan a < 0`. Only the reading of a file simplifies: a record read back keeps
 /// the cone it is stored as (#33823).
@@ -1106,7 +1136,7 @@ fn round_cone(position: &Placement, radius: f64, semi_angle: f64, ext: &Extent, 
         deviation = deviation.max(support_bound(c, *interval, &o, &k, 0) * tan.abs());
     }
     let (_, h) = widest?;
-    if !(deviation <= tol) {
+    if !(deviation <= tol.min(CONE_ROUNDING)) {
         return None;
     }
     *reversed ^= (radius + h * tan) < 0.0;
