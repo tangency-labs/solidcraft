@@ -463,6 +463,7 @@ pub(crate) fn flat_past_round_sides(
         x,
         y,
         profiles,
+        ..
     }) = cylinder_section(k, target, filleted, faces, tol)?
     else {
         return Ok((decided, None));
