@@ -1041,8 +1041,12 @@ fn refuse_used(s: &Session, name: &str, what: &str, cmd: &str) -> Result<()> {
     if users.is_empty() {
         return Ok(());
     }
-    let list: Vec<String> = users.iter().map(|u| u.describe()).collect();
-    Err(bad(cmd, format!("`{name}` is used by {}, so it can't {what}", list.join(", "))))
+    let list = users.iter().map(|u| u.describe()).collect::<Vec<_>>().join(", ");
+    // A feature's input is a parameter of its own (`d6`), which tells nobody which feature it is.
+    let ids = s.doc.features_using_param(name);
+    let features: Vec<String> = ids.iter().filter_map(|id| s.doc.feature(*id)).map(|f| format!("`{}`", f.name)).collect();
+    let of = if features.is_empty() { String::new() } else { format!(" (in {})", features.join(", ")) };
+    Err(bad(cmd, format!("`{name}` is used by {list}{of}, so it can't {what}")))
 }
 
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {

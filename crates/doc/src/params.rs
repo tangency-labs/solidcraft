@@ -2909,9 +2909,9 @@ impl Document {
         used.extend(
             self.saved_sections.iter().flat_map(|s| &s.planes).filter_map(|p| p.attachment.as_ref()).flat_map(|a| expr::references(&a.offset)),
         );
-        used.extend(self.components.iter().filter_map(|c| c.metadata.bom_quantity()).flat_map(|e| expr::references(e)));
+        used.extend(self.components.iter().filter_map(|c| c.metadata.bom_quantity()).flat_map(expr::references));
         for m in std::iter::once(&self.metadata).chain(self.components.iter().map(|c| &c.metadata)) {
-            used.extend(m.text(crate::metadata::PART_NUMBER_EXPRESSION).into_iter().flat_map(|e| crate::text_params::references(e)));
+            used.extend(m.text(crate::metadata::PART_NUMBER_EXPRESSION).into_iter().flat_map(crate::text_params::references));
         }
         used.extend(self.occurrences.iter().flat_map(|o| &o.expressed_moves).flat_map(|m| m.exprs()).flat_map(|(_, e)| expr::references(e)));
         let planes = self.canvases.iter().map(|c| &c.plane).chain(self.assembly.mirrors.iter().map(|m| &m.plane));

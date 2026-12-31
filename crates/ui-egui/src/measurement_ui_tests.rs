@@ -1268,6 +1268,25 @@ fn kept_measurements_are_read_where_the_parts_show() {
     assert_painted(&mut h, &["10.00 mm"], &["15.00 mm"]);
 }
 
+/// What a kept measurement is in expressions stands under the one picked (#14145), and under any
+/// other where a later step changed what it measures: the value beside the name is of the design
+/// as it is now, the one in expressions of the step it is measured after.
+#[test]
+fn a_kept_measurement_says_what_it_is_in_expressions() {
+    let mut h = plate_pin_and_stop();
+    keep_the_three(&mut h);
+    assert_painted(&mut h, &["0.100 mm"], &["in expressions"]);
+    let id = h.app.session.doc.measurements[0].id;
+    press(&mut h, &format!("dialog:list:kept_{id}"));
+    assert_painted(&mut h, &["Pin_gap in expressions, measured after Pin"], &[]);
+    press(&mut h, &format!("dialog:list:kept_{id}"));
+    assert_painted(&mut h, &[], &["in expressions"]);
+    // A step of its own moves the stop 0.2 mm closer: 0.1 mm now, and 0.3 mm after the step before.
+    h.app.run("solid.move", json!({"bodies": ["Stop"], "translate": [-0.2, 0, 0]})).unwrap();
+    crate::kept_measurements::settle(&mut h);
+    assert_painted(&mut h, &["0.100 mm", "Stop_gap in expressions: 0.300 mm, measured after Stop"], &[]);
+}
+
 /// Nothing is measured while nobody looks: not with the list folded, and not once Measure is closed.
 #[test]
 fn kept_measurements_are_measured_only_while_their_list_is_open() {

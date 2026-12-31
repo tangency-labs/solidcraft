@@ -5,10 +5,46 @@
     "measure.kept_parameter_lost": "{name} has no value in expressions: {why}",
     "measure.kept_parameter_then": "{name} in expressions: {value}, measured after {step}"
   },
+  "ar": {
+    "measure.kept_no_parameter": "غير متاح في التعابير: {why}",
+    "measure.kept_parameter": "{name} في التعابير، يُقاس بعد {step}",
+    "measure.kept_parameter_lost": "ليست لـ {name} قيمة في التعابير: {why}",
+    "measure.kept_parameter_then": "{name} في التعابير: {value}، يُقاس بعد {step}"
+  },
   "de": {
     "measure.kept_no_parameter": "In Ausdrücken nicht verfügbar: {why}",
     "measure.kept_parameter": "{name} in Ausdrücken, gemessen nach {step}",
     "measure.kept_parameter_lost": "{name} hat in Ausdrücken keinen Wert: {why}",
     "measure.kept_parameter_then": "{name} in Ausdrücken: {value}, gemessen nach {step}"
+  },
+  "he": {
+    "measure.kept_no_parameter": "לא זמין בביטויים: {why}",
+    "measure.kept_parameter": "{name} בביטויים, נמדד אחרי {step}",
+    "measure.kept_parameter_lost": "ל־{name} אין ערך בביטויים: {why}",
+    "measure.kept_parameter_then": "{name} בביטויים: {value}, נמדד אחרי {step}"
+  },
+  "ja": {
+    "measure.kept_no_parameter": "式では利用できません: {why}",
+    "measure.kept_parameter": "式での名前は {name}、{step} の後に測定",
+    "measure.kept_parameter_lost": "{name} は式で値がありません: {why}",
+    "measure.kept_parameter_then": "式での {name}: {value}、{step} の後に測定"
+  },
+  "ko": {
+    "measure.kept_no_parameter": "식에서 사용할 수 없음: {why}",
+    "measure.kept_parameter": "식에서 {name}, {step} 다음에 측정",
+    "measure.kept_parameter_lost": "{name}은(는) 식에서 값이 없음: {why}",
+    "measure.kept_parameter_then": "식에서 {name}: {value}, {step} 다음에 측정"
+  },
+  "vi": {
+    "measure.kept_no_parameter": "Không dùng được trong biểu thức: {why}",
+    "measure.kept_parameter": "{name} trong biểu thức, đo sau {step}",
+    "measure.kept_parameter_lost": "{name} không có giá trị trong biểu thức: {why}",
+    "measure.kept_parameter_then": "{name} trong biểu thức: {value}, đo sau {step}"
+  },
+  "zh": {
+    "measure.kept_no_parameter": "表达式中不可用：{why}",
+    "measure.kept_parameter": "表达式中为 {name}，在 {step} 之后测量",
+    "measure.kept_parameter_lost": "{name} 在表达式中没有值：{why}",
+    "measure.kept_parameter_then": "表达式中的 {name}：{value}，在 {step} 之后测量"
   }
 }
