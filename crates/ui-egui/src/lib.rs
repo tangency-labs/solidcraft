@@ -85,6 +85,7 @@ pub mod dialogs_appearance;
 pub mod dialogs_assembly;
 pub mod dialogs_capture;
 pub mod dialogs_cell_grid;
+pub mod dialogs_clash;
 pub mod dialogs_combine;
 pub mod dialogs_constrain;
 pub mod dialogs_coupling;
@@ -389,6 +390,7 @@ pub mod pen_offer;
 pub(crate) mod pen_wheel;
 pub mod pencil;
 pub mod personal_sheet_rules;
+pub(crate) mod pick_frame;
 pub(crate) mod pick_index;
 pub(crate) mod pick_policy;
 pub(crate) mod place_gizmo;
@@ -2873,7 +2875,7 @@ impl SolveApp {
             timeline::stop_playback(self);
         }
         let selection_changed = self.session.selection != selected_before
-            || matches!(id, "select.set" | "select.clear" | "select.same_look" | "select.invert" | "select.all");
+            || matches!(id, "select.set" | "select.clear" | "select.same_look" | "select.same_surface" | "select.invert" | "select.all");
         if done.is_ok() && selection_changed {
             self.tree.clear_folder_pick();
             if id == "select.set" {
@@ -3229,7 +3231,7 @@ impl SolveApp {
                             self.set_status(error, true);
                         } else {
                             // Kept for the next new sketch, as the Sketch Palette's own box is.
-                            self.preferences.sketch_grid_hidden = !on;
+                            prefs::remember_send_choice(self, |p| p.sketch_grid_hidden = !on);
                         }
                     } else {
                         self.ui.show_grid = v.get("on").and_then(Value::as_bool).unwrap_or(!self.ui.show_grid);
@@ -7454,7 +7456,8 @@ impl SolveApp {
         canvas::set_boxes_shown(ui.ctx(), self.preferences.value_boxes_in_view);
         canvas::share_box_drag(ui.ctx());
         if let Some(dock) = canvas::take_box_dock_change(ui.ctx()) {
-            self.preferences.value_box_dock = canvas::BarDock::pref(dock).to_owned();
+            let dock = canvas::BarDock::pref(dock);
+            prefs::remember_send_choice(self, |p| dock.clone_into(&mut p.value_box_dock));
         }
         canvas::set_box_dock(ui.ctx(), canvas::BarDock::from_pref(&self.preferences.value_box_dock));
         // #9841: dialog buttons answer their first letter only when the preference says so;

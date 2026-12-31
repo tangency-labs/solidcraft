@@ -51,6 +51,13 @@ depends on them, the wasm build of the application crates,
 the doc tests, the heavy tests and the action matrix sample, so a green pull request run does
 not show that those pass.
 
+Two limits of that selection:
+
+- A data file that one package names and another reads with its whole folder starts only the first
+  package's tests on the pull request. The merge batch runs both.
+- A push to `main` that no batch tested, such as a release, is tested by its own run. If a tested
+  batch lands while that run still waits, GitHub cancels it, and the nightly run is the next to test it.
+
 | Harness | Where | What it catches |
 |---|---|---|
 | Unit and engine tests | next to the code, `*_tests.rs` | measured results: volume, area, topology counts against derived values |
