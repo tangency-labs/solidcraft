@@ -112,7 +112,7 @@ fn a_copy_has_its_own_annotations_and_notes_on_its_own_faces() {
     frame(&mut s, front, "parallelism", [130, 20, 8], &["A"]);
     plane(&mut s, part, "Top", json!({"face": [130, 20, 8]}));
     run(&mut s, "annotation.standard", json!({"component": part, "standard": "asme"}));
-    run(&mut s, "note.add", json!({"anchor": [130, 20, 8], "text": "Deburr all edges", "component": part}));
+    run(&mut s, "note.add", json!({"anchor": [130, 20, 8], "text": "Deburr all edges", "component": part, "requirement": true}));
     run(&mut s, "note.add", json!({"anchor": [130, 0, 4], "text": "On the front", "plane": front}));
     all_found(&mut s, 4);
     let before = s.doc.to_json();
@@ -147,6 +147,7 @@ fn a_copy_has_its_own_annotations_and_notes_on_its_own_faces() {
         notes.iter().map(|n| (n.text.as_str(), n.plane)).collect::<Vec<_>>(),
         [("Deburr all edges", None), ("On the front", Some(copy[0].id))]
     );
+    assert_eq!((notes[0].requirement, notes[1].requirement), (true, false), "the copy of an instruction is one too");
     near(notes[0].anchor, [130.0, 80.0, 8.0]);
     near(notes[1].anchor, [130.0, 60.0, 4.0]);
 
