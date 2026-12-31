@@ -1108,7 +1108,7 @@ impl From<&str> for PathEntry {
 }
 
 /// How a swept profile turns as it follows its path.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 #[serde(rename_all = "snake_case")]
 pub enum SweepOrientation {
     /// Square to the path, turning with it (a rotation-minimising frame).
@@ -1119,11 +1119,35 @@ pub enum SweepOrientation {
     /// Square to the path, its turn about the path fixed by this direction (in the feature's
     /// frame): the direction's projection onto the profile stays where it was at the start.
     Direction(Dir),
+    /// Square to the path, its turn about the path fixed by the faces the path lies on: the profile
+    /// keeps the angle to their normal it has at the start (`format/pending/sweep-square-to-faces.rs`).
+    Faces(SweepFaces),
+}
+
+/// The faces a sweep keeps its profile's angle to ([`SweepOrientation::Faces`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct SweepFaces {
+    pub body: BodyName,
+    /// A point on each face, in the feature's frame.
+    pub faces: Vec<FacePick>,
+    /// Turns the profile about the path's start from how it is drawn, right hand about the way
+    /// the path runs: the angle it then keeps to the faces. Without it, it stays as drawn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[walk(angle = "Angle to Faces")]
+    pub angle: Option<Expr>,
 }
 
 impl SweepOrientation {
     pub fn is_perpendicular(&self) -> bool {
         *self == SweepOrientation::Perpendicular
+    }
+
+    /// The faces the profile keeps its angle to, if it does.
+    pub fn faces(&self) -> Option<&SweepFaces> {
+        match self {
+            SweepOrientation::Faces(on) => Some(on),
+            _ => None,
+        }
     }
 }
 
@@ -7058,6 +7082,14 @@ impl FeatureKind {
         matches!(self, FeatureKind::ConstructionPlane { .. } | FeatureKind::ConstructionAxis { .. } | FeatureKind::ConstructionPoint { .. })
     }
 
+    /// The faces a Sweep or a Surface Sweep keeps its profile's angle to.
+    pub fn sweep_faces(&self) -> Option<&SweepFaces> {
+        match self {
+            FeatureKind::Sweep { orientation, .. } | FeatureKind::SurfaceSweep { orientation, .. } => orientation.faces(),
+            _ => None,
+        }
+    }
+
     /// The body and the points on its edges that a Sweep, Surface Sweep, Pipe or Pattern on Path follows as its
     /// path (`path_body` and `path_edges`, one point on each edge): `None` for a path of sketch
     /// curves. The feature's `edge_names` hold the persistent name of each of those edges.
@@ -9102,6 +9134,11 @@ pub struct Document {
     /// Never saved; ignored by equality.
     #[serde(skip)]
     pub tangents_estimated: bool,
+    /// The features with a sketch profile picked by its place in the list, in a design saved by a build that
+    /// listed profiles of its size in an order this one can't tell ([`crate::old_profile_places`]): the open
+    /// says to check them. Never saved; ignored by equality.
+    #[serde(skip)]
+    pub unsure_picks: Vec<u64>,
     /// Its modelled threads are drawn as symbols, in a drawing view's copy of the design (#30710): each sets
     /// its face to the thread's size and cuts its chamfered ends as ever, but no groove, and is listed as a
     /// cosmetic thread. Never saved; part of equality and of what a thread is evaluated from.
@@ -10037,6 +10074,7 @@ impl Document {
             pieces_never_asked: false,
             threads_as_symbols: false,
             tangents_estimated: false,
+            unsure_picks: Vec::new(),
             joins_saved_as_one: Default::default(),
             body_name_log: NameLog::default(),
             param_name_log: NameLog::default(),
@@ -10587,6 +10625,7 @@ impl Document {
             renamed_faces: _,
             pieces_never_asked: _,
             tangents_estimated: _,
+            unsure_picks: _,
             threads_as_symbols,
             // Set with the joins' `touching`, which `features` compares.
             joins_saved_as_one: _,
