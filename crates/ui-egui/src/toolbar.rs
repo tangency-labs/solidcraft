@@ -662,7 +662,9 @@ impl FileAction {
         // covers it (#7188). Quit too, as behind any modal window: it would switch to a design
         // with unsaved changes under the report, and ask about it where it can't be answered.
         let behind_report = app.issue_report.draft.is_some();
+        let marks = crate::agent_chat::markup::open(app);
         let available = match self {
+            Self::Undo | Self::Redo if marks.is_some() => marks.is_some_and(|markup| markup.can_step(matches!(self, Self::Undo))),
             Self::NewDrawing => app.session.doc.has_something_to_draw(),
             Self::Undo => crate::forms_prototype::can_undo_insert_point(app) || !app.session.undo.is_empty(),
             Self::Redo => !app.session.redo.is_empty(),

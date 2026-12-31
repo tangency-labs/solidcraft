@@ -275,6 +275,8 @@ pub struct PanelView {
     pub selected: usize,
     /// A tool or dialog is open (picking context waits for it).
     pub dialog_open: bool,
+    /// A tool without a dialog, such as a sketch's Line, is active (drawing on the view waits for it).
+    pub tool_active: bool,
     /// Changes allowed in one turn (0: no limit).
     pub turn_limit: u32,
     /// Each reply's thinking starts folded (`agent_thinking_folded`, #17072).
@@ -334,6 +336,7 @@ impl PanelView {
             permission,
             selected: selected_count(app),
             dialog_open: app.dialog.is_some(),
+            tool_active: app.tool.is_some(),
             turn_limit: app.preferences.agent_chat_turn_limit,
             thinking_folded: app.preferences.agent_thinking_folded,
             model_warning: settings::model_warning(app),
@@ -1677,7 +1680,7 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
                     }
                     // Draw on the view with the pointer; the picture goes with the message. It stands on
                     // the second row, where its label has room at the usual width.
-                    let draws = input_enabled && images && !view.dialog_open;
+                    let draws = input_enabled && images && !view.dialog_open && !view.tool_active;
                     let markup = ui_kit::button(ui, tr!("ui.markup.button"), ui_kit::Button::Enabled(draws))
                         .backing_on_hover_text(tr!("ui.markup.button_tip"))
                         .backing_on_disabled_hover_text(tr_by_id(if images { "ui.markup.button_tip" } else { "ui.agent_chat_no_images" }));
@@ -5104,6 +5107,7 @@ mod tests {
             permission: agents::Mode::default(),
             selected: 0,
             dialog_open: false,
+            tool_active: false,
             turn_limit: 0,
             thinking_folded: true,
             model_warning: None,

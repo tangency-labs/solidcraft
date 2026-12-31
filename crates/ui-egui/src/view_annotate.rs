@@ -108,16 +108,18 @@ pub(crate) struct State {
     clipboard: Option<ColorImage>,
 }
 
-/// Start drawing on the view. Another tool's open dialog stays, and so does a view that shows no
+/// Start drawing on the view. Another open tool or dialog stays, and so does a view that shows no
 /// model: the status line says why nothing starts.
 pub(crate) fn start(app: &mut SolveApp, to: To) {
     let why = if to == To::Assistant && markup::assistant(app).is_none() {
         tr!("ui.markup.off")
     } else if !markup::view_shown(app) {
         tr!("ui.markup.needs_view")
-    } else if app.dialog.is_some() {
+    } else if app.dialog.is_some() || app.tool.is_some() {
         tr!("ui.markup.dialog_open")
     } else {
+        // A view still turning would leave the first marks behind.
+        app.cancel_view_animation();
         app.dialog = Some(markup::dialog(to, app.annotate.style));
         show_browser(app);
         return;
@@ -330,7 +332,7 @@ fn live(app: &SolveApp) -> Result<(Arc<ColorImage>, f32), String> {
     let none = || tr!("ui.markup.needs_view").to_string();
     let (view, part) = app.viewport.rect.zip(free_part(app)).ok_or_else(none)?;
     let (width, height, scale) = markup::picture_size(view, app.viewport.pixels_per_point());
-    let rgba = crate::control::view_rgba(app, width, height)?;
+    let rgba = crate::control::view_rgba_from(app, &crate::viewport::drawn_camera(app), width, height)?;
     let image = Arc::new(ColorImage::from_rgba_unmultiplied([width as usize, height as usize], &rgba));
     Ok((crate::issue_report::ticket::crop(&image, Some(part.translate(-view.min.to_vec2())), scale), scale))
 }

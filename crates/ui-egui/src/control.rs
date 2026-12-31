@@ -1179,9 +1179,16 @@ pub(crate) fn window_guides(app: &SolveApp) -> solidcraft_engine::view::Guides {
 /// A picture of the view as the window shows it, RGBA, drawn on the GPU with the viewport's
 /// pipelines (the renderer the app installs).
 pub(crate) fn view_rgba(app: &SolveApp, w: u32, h: u32) -> Result<Vec<u8>, String> {
+    view_rgba_from(app, &app.cam, w, h)
+}
+
+/// [`view_rgba`] seen by `cam`: by `viewport::drawn_camera` each place of the model is where the
+/// window has it, in perspective too.
+pub(crate) fn view_rgba_from(app: &SolveApp, cam: &Camera, w: u32, h: u32) -> Result<Vec<u8>, String> {
     let mut guides = window_guides(app);
     guides.viewport_height_px = h;
-    solidcraft_engine::capture::rgba(&view_scene(app, guides)?, &app.cam, w, h).map(|p| p.rgba)
+    let scene = ViewLook::of(app, guides).scene(&app.session, cam)?;
+    solidcraft_engine::capture::rgba(&scene, cam, w, h).map(|p| p.rgba)
 }
 
 /// [`view_rgba`] as PNG.

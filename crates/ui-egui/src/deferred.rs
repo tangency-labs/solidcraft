@@ -500,6 +500,10 @@ impl SolveApp {
     /// Undo or Redo (`id`) from its keys or its button. While a command computes off the window
     /// thread it waits its turn, so it takes back that command and not the step before it.
     pub(crate) fn undo_or_redo(&mut self, id: &str) {
+        // While marks are drawn on the view, a button takes back a mark as the key does.
+        if let Some(markup) = crate::agent_chat::markup::open_mut(self) {
+            return markup.step(id == "edit.undo");
+        }
         drop(if self.deferred.is_some() { self.run_heavy(id, serde_json::json!({})) } else { self.run(id, serde_json::json!({})) });
     }
 

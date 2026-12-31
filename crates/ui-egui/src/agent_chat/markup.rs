@@ -30,6 +30,8 @@ const SPACING: f32 = 2.0;
 const REACH: f32 = 5.0;
 /// Points of one pen line; a longer one stops there.
 const MAX_POINTS: usize = solidcraft_engine::schema::edit::MAX_MARK_POINTS;
+/// How many pixels a program's marks may go over, in all: about a second's work.
+const MAX_WORK: f64 = 1e9;
 /// How many steps Undo goes back.
 const MAX_UNDO: usize = 200;
 
@@ -128,8 +130,8 @@ impl Markup {
         let (mut color, mut dragged, mut width_changed) = (None, None, false);
         let (mut undo, mut redo, mut clear) = (false, false, false);
         let steps = vec![
-            ("annotate:undo", tr!("ui.undo"), !self.undo.is_empty(), &mut undo),
-            ("annotate:redo", tr!("ui.redo"), !self.redo.is_empty(), &mut redo),
+            ("annotate:undo", tr!("ui.undo"), self.can_step(true), &mut undo),
+            ("annotate:redo", tr!("ui.redo"), self.can_step(false), &mut redo),
             ("annotate:clear", tr!("ui.clear"), !self.marks.is_empty(), &mut clear),
         ];
         host.show([
@@ -189,6 +191,11 @@ impl Markup {
         }
         self.undo.push(before);
         self.redo.clear();
+    }
+
+    /// Whether [`Self::step`] has a change to take back, or to make again.
+    pub(crate) fn can_step(&self, back: bool) -> bool {
+        !if back { &self.undo } else { &self.redo }.is_empty()
     }
 
     /// Take back the last change, or make the last one taken back again.
@@ -301,7 +308,12 @@ pub(crate) fn picture(app: &SolveApp, marks: &[MarkupMark]) -> Result<(u32, u32,
     let view = app.viewport.rect.filter(|r| r.is_positive() && r.is_finite() && super::model_changes_view_visible(app));
     let view = view.ok_or_else(|| tr!("ui.markup.needs_view").to_string())?;
     let (width, height, scale) = picture_size(view, app.viewport.pixels_per_point());
-    let mut rgba = crate::control::view_rgba(app, width, height)?;
+    // Before anything is drawn: a call can ask for more than the window's thread should do.
+    let work: f64 = marks.iter().map(|mark| work(mark, vec2(width as f32, height as f32), scale)).sum();
+    if work > MAX_WORK {
+        return Err("marks: too much to draw on one picture; give fewer marks, or shorter and thinner ones".into());
+    }
+    let mut rgba = crate::control::view_rgba_from(app, &crate::viewport::drawn_camera(app), width, height)?;
     // The window's letters live in its frame; a call comes between frames and sets up its own.
     let ctx = egui::Context::default();
     if marks.iter().any(|mark| mark.kind == MarkKind::Text) {
@@ -450,10 +462,16 @@ impl Cover {
     /// A line from `a` to `b` with round ends, `half` its width.
     fn line(&mut self, a: Pos2, b: Pos2, half: f32) {
         let [left, top, right, bottom] = self.part;
-        let reach = Rect::from_two_pos(a, b).expand(half + 1.0);
+        let near = half + 1.0;
+        let reach = Rect::from_two_pos(a, b).expand(near);
         for y in (reach.top().max(0.0) as usize).max(top)..(reach.bottom().ceil().max(0.0) as usize).min(bottom) {
-            for x in (reach.left().max(0.0) as usize).max(left)..(reach.right().ceil().max(0.0) as usize).min(right) {
-                let away = crate::canvas::to_segment(pos2(x as f32 + 0.5, y as f32 + 0.5), a, b);
+            // Only the pixels near the part of the line that is near this row.
+            let row = y as f32 + 0.5;
+            let along = |to: f32| egui::lerp(a.x..=b.x, ((to - a.y) / (b.y - a.y)).clamp(0.0, 1.0));
+            let (from, to) = if a.y == b.y { (a.x, b.x) } else { (along(row - near), along(row + near)) };
+            let (from, to) = (from.min(to) - near, from.max(to) + near);
+            for x in (from.max(0.0) as usize).max(left)..(to.ceil().max(0.0) as usize).min(right) {
+                let away = crate::canvas::to_segment(pos2(x as f32 + 0.5, row), a, b);
                 self.raise(x, y, ((half + 0.5 - away).clamp(0.0, 1.0) * 255.0) as u8);
             }
         }
@@ -470,6 +488,23 @@ impl Cover {
             }
         }
     }
+}
+
+/// How many pixels [`paint`] goes over for a mark on a picture of `size`, at most.
+fn work(mark: &MarkupMark, size: Vec2, scale: f32) -> f64 {
+    let whole = f64::from(size.x) * f64::from(size.y);
+    if mark.kind == MarkKind::Text {
+        // Its letters, and eight times around them for the edge.
+        let letters = mark.text.as_ref().map_or(0, |text| text.chars().count()) as f64;
+        return whole * 2.0 + 9.0 * letters * f64::from(text_size(mark) * scale).powi(2);
+    }
+    let wide = f64::from(line_width(mark) * scale) + 2.0 * f64::from(EDGE * scale + 1.0);
+    let lines = lines(mark, Rect::from_min_size(Pos2::ZERO, size), scale);
+    let near = |pair: &[Pos2]| match pair {
+        [a, b] => wide * (f64::from((b.x - a.x).abs() + (b.y - a.y).abs()) + wide),
+        _ => 0.0,
+    };
+    2.0 * (whole + lines.iter().flat_map(|line| line.windows(2)).map(near).sum::<f64>())
 }
 
 /// Draw the marks onto a picture of the view, `scale` pixels to a point: their edges first, so

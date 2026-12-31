@@ -94,6 +94,76 @@ fn a_picture_carries_each_mark_where_it_was_drawn_and_nothing_else() {
     picture(&[MarkupMark { text: Some("Off the edge".into()), ..mark(MarkKind::Text, &[[1.0, 1.0]]) }]);
 }
 
+/// A line goes only over the pixels near it, and covers what going over all of them does.
+#[test]
+fn a_line_covers_the_same_pixels_as_a_look_at_the_whole_picture() {
+    let picture = Rect::from_min_size(Pos2::ZERO, vec2(60.0, 40.0));
+    let ends = [
+        [5.0, 5.0, 55.0, 35.0],
+        [55.0, 8.0, 5.0, 9.0],
+        [30.0, 38.0, 31.0, 2.0],
+        [10.0, 20.0, 50.0, 20.0],
+        [7.5, 7.5, 7.5, 7.5],
+        [0.0, 40.0, 60.0, 0.0],
+    ];
+    for [x0, y0, x1, y1] in ends {
+        for half in [0.5_f32, 3.0, 12.0] {
+            let (a, b) = (pos2(x0, y0), pos2(x1, y1));
+            let mut cover = Cover::new(picture, picture).unwrap();
+            cover.line(a, b, half);
+            let whole: Vec<u8> = (0..40 * 60)
+                .map(|n| crate::canvas::to_segment(pos2((n % 60) as f32 + 0.5, (n / 60) as f32 + 0.5), a, b))
+                .map(|away| ((half + 0.5 - away).clamp(0.0, 1.0) * 255.0) as u8)
+                .collect();
+            assert!(cover.share == whole, "{a:?} to {b:?}, {half} to each side");
+        }
+    }
+}
+
+/// What a person draws is far below the limit on a program's marks. The largest call the parameters
+/// allow is far over it, and is refused before anything is drawn.
+#[test]
+fn marks_that_would_hold_the_window_are_refused() {
+    let size = vec2(2048.0, 2048.0);
+    let there_and_back: Vec<[f64; 2]> = (0..MAX_POINTS).map(|n| [(n % 2) as f64; 2]).collect();
+    let longest = mark(MarkKind::Pen, &there_and_back);
+    let words = MarkupMark { text: Some("W".repeat(MAX_MARK_TEXT)), width: Some(MAX_MARK_WIDTH), ..mark(MarkKind::Text, &[[0.0, 0.0]]) };
+    for each in [&longest, &words] {
+        assert!(work(each, size, 2.0) * MAX_MARKS as f64 > 10.0 * MAX_WORK, "{:?}", each.kind);
+    }
+    let drawn: Vec<[f64; 2]> = (0..MAX_POINTS).map(|n| [n as f64 / MAX_POINTS as f64, 0.5]).collect();
+    assert!(work(&mark(MarkKind::Pen, &drawn), vec2(1280.0, 720.0), 1.0) * (MAX_MARKS as f64) < MAX_WORK);
+
+    let mut h = open_chat();
+    let error = h.app.run(COMMAND, json!({"marks": vec![longest; MAX_MARKS]})).unwrap_err();
+    assert!(error.contains("too much to draw on one picture"), "{error}");
+    assert_eq!(h.app.agent_chat.files(), 0);
+}
+
+/// In perspective the picture is the view as the window draws it, so a mark is on the same place of
+/// the model in both. The stored camera's own angle is still 0 then.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_picture_in_perspective_is_the_view_that_is_drawn_on() {
+    if !crate::gpu::test_picture_renderer() {
+        return;
+    }
+    let mut h = open_chat();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    h.app.cam = solidcraft_engine::view::home_camera(&h.app.session).unwrap();
+    h.app.cam.fov = 0.0;
+    h.app.ui.perspective = true;
+    h.frames(2);
+    assert!(h.app.view_fov() > 0.0);
+    let (width, height, taken) = picture(&h.app, &[]).unwrap();
+    let seen_by = |cam| crate::control::view_rgba_from(&h.app, &cam, width, height).unwrap();
+    let apart = |other: Vec<u8>| taken.iter().zip(&other).filter(|(a, b)| a.abs_diff(**b) > 8).count();
+    assert_eq!(apart(seen_by(crate::viewport::drawn_camera(&h.app))), 0);
+    let mut flat = crate::viewport::drawn_camera(&h.app);
+    flat.fov = 0.0;
+    assert!(apart(seen_by(flat)) > 1000, "a parallel view shows the box elsewhere");
+}
+
 /// The picture is as large as the view, but no larger than what is sent.
 #[test]
 fn the_picture_has_the_views_shape_and_a_size_that_can_be_sent() {
@@ -171,11 +241,55 @@ fn the_tool_starts_only_over_the_model_view_with_the_assistant_on() {
     h.app.start(COMMAND);
     assert!(drawing(&h.app));
     crate::dialogs::cancel(&mut h.app);
+    // A sketch's Line has no dialog, and keeps the pointer all the same.
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.start("sketch.line");
+    assert!(h.app.tool.is_some() && h.app.dialog.is_none());
+    for command in [COMMAND, crate::view_annotate::COMMAND] {
+        h.app.start(command);
+        assert!(!drawing(&h.app) && h.app.tool.is_some(), "{command}");
+    }
+    h.app.tool = None;
+    h.app.run("sketch.finish", json!({})).unwrap();
     h.call("ui.agent_chat", json!({"features": false}));
     h.app.start(COMMAND);
     assert!(!drawing(&h.app));
     h.app.start(crate::view_annotate::COMMAND);
     assert!(drawing(&h.app));
+}
+
+/// A view still turning stops when the drawing starts: the marks stay on what they were drawn on.
+#[test]
+fn a_moving_camera_stops_when_the_drawing_starts() {
+    let mut h = open_chat();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20})).unwrap();
+    h.settle();
+    h.app.start("view.top");
+    assert!(h.app.cam_anim.is_some());
+    h.app.start(COMMAND);
+    assert!(drawing(&h.app) && h.app.cam_anim.is_none() && h.app.pending_fit.is_none());
+    let camera = format!("{:?}", h.app.cam);
+    h.frames(5);
+    assert_eq!(format!("{:?}", h.app.cam), camera);
+}
+
+/// Undo and Redo in the title bar and the menus take back a mark, as the keys do, and never a step of
+/// the design under it.
+#[test]
+fn the_undo_buttons_take_back_a_mark_and_not_a_design_step() {
+    use crate::toolbar::FileAction;
+    let mut h = open_chat();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20})).unwrap();
+    let steps = h.app.session.undo.len();
+    assert!(FileAction::Undo.enabled(&h.app));
+    h.app.start(COMMAND);
+    open_mut(&mut h.app).unwrap().frame = Frame::Live;
+    assert!(!FileAction::Undo.enabled(&h.app) && !FileAction::Redo.enabled(&h.app), "no mark yet");
+    open_mut(&mut h.app).unwrap().add(mark(MarkKind::Line, &[[0.1, 0.1], [0.5, 0.5]]));
+    FileAction::Undo.run(&mut h.app);
+    assert!(markup(&h).marks.is_empty() && FileAction::Redo.enabled(&h.app));
+    FileAction::Redo.run(&mut h.app);
+    assert_eq!((markup(&h).marks.len(), h.app.session.undo.len()), (1, steps));
 }
 
 /// A program's call gives its marks: it opens nothing, and wrong ones are told as without a window.
@@ -186,13 +300,16 @@ fn a_programs_call_opens_no_tool_and_checks_its_marks() {
     assert!(error.contains("marks[0].points: give 2 points, not 1"), "{error}");
     let marks = json!({"marks": [{"kind": "arrow", "points": [[0.1, 0.1], [0.5, 0.5]]}, {"kind": "ellipse", "points": [[0.4, 0.4], [0.6, 0.6]]}]});
     let before = h.app.session.doc.to_json();
-    // A machine without a picture renderer says so; with one the picture is on the message.
+    // With a picture renderer the picture is on the message; a machine without one says just that.
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::gpu::test_picture_renderer();
     match h.app.run(COMMAND, marks) {
-        Ok(reply) => {
-            assert_eq!(reply["marks"], 2);
-            assert_eq!(h.app.agent_chat.files(), 1);
+        Ok(reply) => assert_eq!((&reply["marks"], h.app.agent_chat.files()), (&json!(2), 1)),
+        Err(error) => {
+            assert!(solidcraft_engine::capture::installed().is_none(), "{error}");
+            assert!(error.contains("no renderer is installed"), "{error}");
+            assert_eq!(h.app.agent_chat.files(), 0);
         }
-        Err(_) => assert_eq!(h.app.agent_chat.files(), 0),
     }
     assert!(h.app.dialog.is_none());
     assert_eq!(h.app.session.doc.to_json(), before);
