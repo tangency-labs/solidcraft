@@ -208,9 +208,9 @@ pub struct FindLimitsResult {
     pub name: String,
     pub values: Vec<FoundLimits>,
     pub refine_mm: f64,
-    /// `mesh`: distances between the parts' tessellations.
+    /// `brep`: solid gaps. `mesh`: at least one pair used contact triangles.
     pub gap_method: String,
-    /// How far those can be off: 0 when every face is flat.
+    /// Largest gap error allowance over the searches in both directions, in millimetres.
     pub gap_tolerance_mm: f64,
     /// How many pairs of parts are checked.
     pub pairs: usize,
@@ -560,6 +560,10 @@ pub struct MotionStudyParams {
     #[serde(default, deserialize_with = "study_keys", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "study_keys_schema")]
     pub keys: Option<Vec<Value>>,
+    /// Remove exactly one saved (joint, degree of freedom) track; cannot be combined with `keys`.
+    #[serde(default, deserialize_with = "some_joint_track", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "MotionStudyJointTrack")]
+    pub remove_joint_track: Option<MotionStudyJointTrack>,
     /// Step-keyed configuration row switches `[{step, config}]`, replacing any the study has.
     #[serde(default, deserialize_with = "study_configs", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "study_configs_schema")]
@@ -568,6 +572,20 @@ pub struct MotionStudyParams {
     #[serde(default, deserialize_with = "study_params", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "study_params_schema")]
     pub params: Option<Vec<Value>>,
+}
+
+fn some_joint_track<'de, D: Deserializer<'de>>(d: D) -> Result<Option<MotionStudyJointTrack>, D::Error> {
+    MotionStudyJointTrack::deserialize(d).map(Some)
+}
+
+/// Stable identity of a joint track, not its order or display label.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MotionStudyJointTrack {
+    /// Saved joint ID from motion.list.
+    pub joint: u64,
+    /// Zero-based degree of freedom on that joint.
+    pub index: usize,
 }
 
 /// List the design's motion studies, each with its keys in the units `motion.study` takes, and its
@@ -1036,7 +1054,7 @@ impl<'de> Deserialize<'de> for ExplodeCreateParams {
         {
             keys.remove("scale");
         }
-        serde_path_to_error::deserialize(&value).map(ExplodeCreateParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(ExplodeCreateParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
