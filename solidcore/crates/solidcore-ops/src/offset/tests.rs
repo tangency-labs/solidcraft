@@ -10820,6 +10820,71 @@ fn a_picked_fillet_moves_with_a_top_a_pad_stands_on_over_its_round() {
     );
 }
 
+/// solidcraft#43175: a block 60 x 40 x 20 with its front top edge (y = 0, z = 20) rounded 3, a
+/// rib 10 x 9, 8 high (x 20 to 30, y 1 to 10, z 20 to 28) standing on the top and hanging out
+/// over the round, and a hole r 1.5 about (25, 6) from the rib's top down to z = `floor`.
+/// With the top at `top` the part holds
+/// `2400 top - (1 - pi/4) 9 60 + 90 (28 - top) - 2.25 pi (28 - floor)`.
+fn block_with_a_bored_rib_over_its_round(floor: f64) -> Body {
+    let b = make_box([0.0; 3], [60.0, 40.0, 20.0]).unwrap();
+    let edge = edge_at(&b, [30.0, 0.0, 20.0]);
+    blend(&b, Blend::Round, &[edge], &[3.0], &[], Corners::Filled).unwrap();
+    let rib = make_box([20.0, 1.0, 20.0], [10.0, 9.0, 8.0]).unwrap();
+    let b = crate::boolean::boolean(b, rib, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let hole = make_cylinder([25.0, 6.0, floor], 1.5, 20.0).unwrap();
+    crate::boolean::boolean(b, hole, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+/// solidcraft#43175: the top of [`block_with_a_bored_rib_over_its_round`] moved up. The rib
+/// comes off, the top moves with its round and the rib goes back on, its underside moved with
+/// the top; the hole's floor is no face of the top and stays. By hand, from the function's
+/// formula:
+/// - floor 24, by 2: the top at 22 is under the floor, the hole stays 4 deep:
+///   52800 - 115.884 992 + 540 - 9 pi = 53 195.840 674.
+/// - floor 24, by 5: the top at 25 would fill the hole's lowest millimetre. That was built
+///   without a word (60 132.909 3, the hole 3 deep): the rib's underside, moved past the
+///   floor, left the hole open below, and the block's top its floor. Refused, the part as it
+///   was: 48000 - 115.884 992 + 720 - 9 pi = 48 575.840 674.
+/// - floor 20, by 2: the hole ends on the top's plane, its floor a face of its own inside the
+///   rib's foot, and the top at 22 would fill 2 of it (53 181.703 5 without a word).
+///   Refused, the part as it was: 48000 - 115.884 992 + 720 - 18 pi = 48 547.566 340.
+#[test]
+fn a_top_under_a_bored_rib_over_its_round_does_not_fill_the_hole() {
+    all_fixes();
+    let part = |top: f64, floor: f64| {
+        2400.0 * top - (1.0 - PI / 4.0) * 9.0 * 60.0 + 90.0 * (28.0 - top)
+            - PI * 2.25 * (28.0 - floor)
+    };
+    for (floor, d, builds) in [(24.0, 2.0, true), (24.0, 5.0, false), (20.0, 2.0, false)] {
+        let b = block_with_a_bored_rib_over_its_round(floor);
+        let before = volume(&b);
+        assert!(
+            rel(before, part(20.0, floor)) < 1e-9,
+            "floor {floor}: {before}"
+        );
+        let o = order(&b);
+        let top = through(&b, &o, [5.0, 20.0, 20.0]);
+        let moved = offset_faces(&b, &o, &[top], d);
+        assert_eq!(moved.is_ok(), builds, "floor {floor} by {d}: {moved:?}");
+        let want = if builds {
+            part(20.0 + d, floor)
+        } else {
+            part(20.0, floor)
+        };
+        let got = volume(&b);
+        assert!(
+            rel(got, want) < 1e-9,
+            "floor {floor} by {d}: {got} against {want}"
+        );
+        assert!(b.is_manifold_solid().unwrap());
+        b.check_solid().unwrap();
+    }
+}
+
 /// A picked blend that is no clean round moves as a face, as it did before rounds were
 /// recognised (solidcraft#23043): Offset Face refuses no face it moved before. The step
 /// z = 20 of [`l_prism_with_a_concave_fillet`] split by the plane x = 50 leaves the fillet's

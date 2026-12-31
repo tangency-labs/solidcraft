@@ -65,7 +65,8 @@
 //!   plane on both sides), the faces move with their blends as without it, and it is joined
 //!   back on, its underside moved with the plane: the body as modelled with the round before
 //!   the feature ([`OffsetFacesExecutive::offset_faces`]). A feature with a hole that reaches
-//!   down to the plane is refused: the body would fill it. A move onto given surfaces
+//!   down to the plane, or to where the plane moves to (solidcraft#43175), is refused: the
+//!   body would fill it. A move onto given surfaces
 //!   ([`OffsetFacesExecutive::move_onto`], #24990) takes off the same way a boss or pad
 //!   standing on a plane that stays, across the contact line of a round between it and a
 //!   moved face (a boss on a block's rounded top edge, the sides drafted), and joins it back
@@ -7971,6 +7972,72 @@ fn is_underside(k: &Kernel, b: &mut Brep, f: FaceId, p: consumed::Plane, tol: f6
     lies_on(k, b, f, p, tol)
 }
 
+/// (not in the fork, solidcraft#43175) Whether the plane `p` a feature stands on, moved
+/// `distance` along its normal, reaches a face inside the feature `feature` (its faces on the
+/// body, before it comes off): a face that is no underside ([`is_underside`]), meets none along
+/// an edge and meets no face outside the feature (the moved face or its blend), with a vertex
+/// or a point of an edge at the plane's new height or under it. The feature's undersides move
+/// with the plane and the walls round its foot are cut short or run on by it; any other face
+/// the plane comes to is a hollow the body would fill or cut into once the feature is joined
+/// back on: a blind hole's floor in a rib (the rib's underside moved past it leaves the hole
+/// open below, and the body's top its floor), or a hole down to the plane or past it, whose
+/// floor does not move with the face. The heights are those of each edge's vertices and of
+/// three points along it, so a floor that dips under its own rim (a ball end) counts from its
+/// rim.
+///
+/// # Errors
+///
+/// Those of the topology queries and the edge evaluation.
+fn plane_reaches_inside(
+    k: &Kernel,
+    b: &mut Brep,
+    feature: &[FaceId],
+    p: consumed::Plane,
+    distance: f64,
+    tol: f64,
+) -> Result<bool> {
+    let mut undersides = Vec::new();
+    for &f in feature {
+        if is_underside(k, b, f, p, tol)? {
+            undersides.push(f);
+        }
+    }
+    for &f in feature {
+        if undersides.contains(&f) {
+            continue;
+        }
+        let edges = face_edges(b, f)?;
+        let mut at_foot = false;
+        for &e in &edges {
+            // (a seam has the face on both sides)
+            at_foot |= face_across(b, e, f)?
+                .is_some_and(|across| undersides.contains(&across) || !feature.contains(&across));
+        }
+        if at_foot {
+            continue;
+        }
+        for &e in &edges {
+            let (s, t) = edge::start_end_vertices(b, e)?;
+            for v in [s, t].into_iter().flatten() {
+                let (h, allowed) = height(b, p, v)?;
+                if h <= distance + allowed.max(tol) {
+                    return Ok(true);
+                }
+            }
+            let Some(prim) = primary_edgeuse(b, e)? else {
+                continue;
+            };
+            for at in [0.25, 0.5, 0.75] {
+                let x = normalized_evaluate(k, b, prim, at, false, false, true)?.point;
+                if p.normal.dot(x - p.origin) <= distance + tol {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 impl OffsetFacesExecutive {
     /// (not in the fork, #22810) The features standing on the followed blends of `faces`.
     /// With [`StandsOn::Moved`]: a boss or pad whose underside lies on a moved plane past the
@@ -8173,8 +8240,11 @@ impl OffsetFacesExecutive {
     ///
     /// `SM_ERR` with [`OffsetFacesRefusal::Unsupported`] for a feature that does not come
     /// off, whose cap does not run into the face it stands on, whose underside does not move
-    /// or that does not join back on, or whose hole the body would fill, or for picked rounds
-    /// no longer found rounds with the features off; the refusals and errors of the move.
+    /// or that does not join back on, or whose hole the body would fill (seen before anything
+    /// comes off where the moved plane comes to a face inside the feature,
+    /// [`plane_reaches_inside`], and by the volumes where the body is closed under a hole that
+    /// runs down into it), or for picked rounds no longer found rounds with the features off;
+    /// the refusals and errors of the move.
     fn move_without_features(
         &mut self,
         k: &mut Kernel,
@@ -8184,6 +8254,23 @@ impl OffsetFacesExecutive {
         rounds: Option<f64>,
         tol: f64,
     ) -> Result<()> {
+        // (solidcraft#43175) A hole in a feature that the moved plane comes to is seen before
+        // anything is taken off. The volumes below do not tell: the feature's underside moved
+        // past a blind hole's floor leaves the hole open below, and the two parts still share
+        // nothing, the body's top the hole's new floor.
+        if let Move::By { distance, .. } = how {
+            for (feature, standing) in features {
+                if standing.stays.is_none()
+                    && plane_reaches_inside(k, b, feature, standing.plane, distance, tol)?
+                {
+                    return Err(self.refuse(
+                        OffsetFacesRefusal::Unsupported,
+                        "a feature standing on a blend on a moved face has a hole whose floor the moved face would reach: joined back on, the hole would be filled",
+                        None,
+                    ));
+                }
+            }
+        }
         // the faces that stay with a feature on them, marked: taking a feature off can
         // replace the face by another piece of it
         for (_, standing) in features {
