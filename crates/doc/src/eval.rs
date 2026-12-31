@@ -1896,13 +1896,22 @@ fn refusal_names_fit() -> bool {
     EVAL_VALIDATION.get() != kernel::Validation::Off && !REFUSAL_UNREAD.get()
 }
 
-/// Runs a search for the largest chamfer that fits, counted for the tests.
+/// Runs `f`, chamfers tried to name a size, at the design's own rigor, also in the certified run
+/// of a feature whose fast run failed: there a size can build that the fast run refuses as too
+/// large, and that refusal is final ([`proofs_cannot_change`]), so the size would be refused when
+/// it is asked for (#42547).
+fn as_the_design_builds<R>(f: impl FnOnce() -> R) -> R {
+    if kernel::rigor::certified_for_fast() { kernel::with_rigor(kernel::rigor::Rigor::Fast, f) } else { f() }
+}
+
+/// Runs a search for the largest chamfer that fits ([`as_the_design_builds`]), counted for the
+/// tests.
 fn chamfer_fit_search(
     search: impl FnOnce() -> std::result::Result<kernel::FitSearch, kernel::KernelError>,
 ) -> std::result::Result<kernel::FitSearch, kernel::KernelError> {
     #[cfg(test)]
     CHAMFER_FIT_SEARCHES.with(|c| c.set(c.get().saturating_add(1)));
-    search()
+    as_the_design_builds(search)
 }
 
 /// A blend's refusal as too large (`why`) with the largest `size` (radius, distance) that fits,
@@ -1946,6 +1955,7 @@ fn with_largest_fit(
             kernel::without_fit_note(&e.to_string())
         )),
         Ok(kernel::FitSearch { found: None, smallest_refused: None, .. }) => kernel::KernelError::TooLarge(kernel::without_fit_note(&why)),
+        Err(e) if kernel::stop_token().is_some_and(|token| token.is_cancelled()) || kernel::watch::cancelled() || crate::progress::cancelled() => e,
         Err(e) => {
             log::debug!("the largest {size} that fits: {e}");
             kernel::KernelError::TooLarge(format!("{}; a smaller {size} fails otherwise: {e}", kernel::without_fit_note(&why)))
@@ -8101,12 +8111,28 @@ fn chain_fingerprint(
     } else {
         fp
     };
+    // An Unstitch without picked faces orders its pieces by the pieces themselves, not by how the
+    // kernel stored the faces (#42831), which no result number covers: a saved one rebuilds once.
+    let fp = if !rolled_back && !f.suppressed && orders_unstitched_pieces(f) { fp ^ unstitch_order_salt() } else { fp };
     // A SheetUnfold (unfold or refold) on a sheet with flat cuts rebuilds once (#35449).
     if !rolled_back && !f.suppressed && st.is_some_and(|st| more::sheet_unfold_on_cut_sheet(f, st)) { fp ^ refold_cut_salt() } else { fp }
 }
 
 fn sheet_after_unsupported_edit(f: &Feature, before: &ModelState) -> bool {
     !f.suppressed && f.kind.is_sheet() && before.surface_sheets.iter().any(|sk| sk.altered_by.is_some())
+}
+
+/// Whether `f` is an Unstitch without picked faces: the only one whose pieces are put in order.
+fn orders_unstitched_pieces(f: &Feature) -> bool {
+    matches!(&f.kind, FeatureKind::Unstitch { faces, .. } if faces.is_empty())
+}
+
+/// The salt an Unstitch without picked faces adds to its fingerprint (a saved model's old
+/// fingerprint is the new one XOR this).
+fn unstitch_order_salt() -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    "unstitch-piece-order-42831".hash(&mut h);
+    h.finish()
 }
 
 /// Invalidates results whose start face or object limit was chosen from a display mesh.
@@ -12152,15 +12178,24 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
             reads.sketch(doc, id);
         }
     };
-    // A cable's body reads its route (anchors, lengths, diameter), which lives beside the
-    // timeline, every anchor's placement, and — when the route keeps a rounded guide — the
-    // placement of the part the guide sits on.
+    // A cable's body reads its route (anchors, lengths, diameter) and any ancestor routes it
+    // branches from, which live beside the timeline, every effective anchor's placement, and —
+    // when the route keeps a rounded guide — the placement of the part the guide sits on.
     if let FeatureKind::CableBody { route, .. } = &f.kind {
         "cable route".hash(&mut h);
-        match doc.cable_routes.iter().find(|r| r.id == *route) {
+        match doc.cable_route(*route) {
             Some(r) => {
                 serde_json::to_string(r).unwrap_or_default().hash(&mut h);
-                reads.paths.extend(r.anchors.iter().filter(|a| !a.occurrence.is_empty()).map(|a| a.occurrence.clone()));
+                for (parent_id, _) in doc.route_ancestors(r) {
+                    if let Some(parent) = doc.cable_route(parent_id) {
+                        serde_json::to_string(parent).unwrap_or_default().hash(&mut h);
+                    } else {
+                        "parent gone".hash(&mut h);
+                    }
+                }
+                let effective = doc.route_effective_anchors(r);
+                let anchors = effective.as_deref().unwrap_or(&r.anchors);
+                reads.paths.extend(anchors.iter().filter(|a| !a.occurrence.is_empty()).map(|a| a.occurrence.clone()));
                 if let Some(support) = &r.support
                     && !support.occurrence.is_empty()
                 {
@@ -15525,7 +15560,7 @@ impl Model {
                         loop {
                             // A fast run's refusal is dropped for the certified run: it need not be
                             // worded beyond its cause (kernel::rigor::CertifiedRetry).
-                            let retried = kernel::rigor::CertifiedRetry::follows(retry.is_some());
+                            let retried = kernel::rigor::CertifiedRetry::follows(retry.is_some() || at != feature_rigor(doc, f));
                             let wording = surface::Wording::left_to_a_later_run(self.preview == PreviewRigor::FastOnly);
                             // The run failed in a way its certified run gives again word for word.
                             let mut settled = false;
@@ -17495,6 +17530,35 @@ mod largest_fit_tests {
         let refused = chamfer_with(&BTreeMap::new(), &body, &[edge], 5.0, &sixteen, &None, false).unwrap_err().to_string();
         let words = "the operation failed: the chamfer is larger than the faces beside its edges allow; it builds at ";
         assert!(refused.starts_with(words) && refused.ends_with(" times the distances given"), "{refused}");
+    }
+
+    /// Cancellation belongs to the evaluation, not to a size the refusal may describe.
+    #[test]
+    fn a_cancelled_fitting_search_keeps_its_error_in_the_refusal() {
+        struct Cancelled;
+        impl kernel::watch::Watch for Cancelled {
+            fn cancelled(&self) -> bool {
+                true
+            }
+            fn progress(&self, _: &'static str, _: usize, _: usize) {}
+        }
+        let stopped = kernel::KernelError::Failed("the search for the largest size that fits cancelled".into());
+        let refused = kernel::watch::watching(Arc::new(Cancelled), || with_largest_fit(WHY.into(), "distance", || Err(stopped.clone())));
+        assert_eq!(refused, stopped);
+    }
+
+    /// #42547: the two top chamfers of a 4 mm wide rib meet at 2 mm;
+    /// the next larger size crosses them. Keep this already correct note word for
+    /// word while confirming through the command route, and build its named size.
+    #[test]
+    fn a_plain_ribs_confirmed_chamfer_size_keeps_its_refusal_words() {
+        let body = kernel::box_solid(Vec3::ZERO, Vec3::new(40.0, 4.0, 20.0)).unwrap();
+        let edges = [Vec3::new(20.0, 0.0, 20.0), Vec3::new(20.0, 4.0, 20.0)];
+        let why = "the chamfer is larger than the faces beside its edges allow; the largest distance that fits is 2 mm";
+        let refused = with_largest_fit(why.into(), "distance", || kernel::chamfer_max_why(&body, &edges, 3.0, Some(2.0)));
+        assert_eq!(refused, kernel::KernelError::TooLarge(why.into()));
+        let named = kernel::named_fit(&refused.to_string()).unwrap();
+        kernel::chamfer_carrying_face(&body, &edges, named).unwrap();
     }
 
     /// A chamfer that the kernel which holds the body refuses as too large, naming 2.5 as the largest
@@ -40958,7 +41022,7 @@ mod cable_body;
 mod model_cache;
 #[path = "eval_more.rs"]
 mod more;
-pub use cable_body::{cable_part_frame_salt, installation_now, part_frame, solved_shape, swept_cable_body};
+pub use cable_body::{cable_centreline_now, cable_part_frame_salt, installation_now, part_frame, solved_shape, swept_cable_body};
 pub use model_cache::{PendingChecks, SavedModel};
 pub(crate) use more::edge_sheet;
 pub use more::{align_motion, edge_flange_cut_salt, emboss_apart, refold_cut_salt};
@@ -42920,6 +42984,13 @@ fn chamfer_with(
                             kernel::KernelError::TooLarge(format!("the chamfer is larger than the faces beside its edges allow; {fits}")).into()
                         );
                     }
+                    Err(stopped)
+                        if kernel::stop_token().is_some_and(|token| token.is_cancelled())
+                            || kernel::watch::cancelled()
+                            || crate::progress::cancelled() =>
+                    {
+                        return Err(stopped.into());
+                    }
                     _ => return Err(e.into()),
                 }
             }
@@ -42931,7 +43002,7 @@ fn chamfer_with(
                 if refusal_names_fit() && (!kernel::names_largest_fit(&why) || matches!(s, kernel::ChamferSide::Angle(_))) =>
             {
                 if let (Some(fits), kernel::ChamferSide::Angle(a)) = (kernel::named_fit(&why), s)
-                    && kernel::chamfer_angle_builds(b, edges, fits, a, first)
+                    && as_the_design_builds(|| kernel::chamfer_angle_builds(b, edges, fits, a, first))
                 {
                     return Err(kernel::KernelError::TooLarge(why).into());
                 }
@@ -42955,6 +43026,13 @@ fn chamfer_with(
                         show_mm(at),
                         kernel::without_fit_note(&e.to_string())
                     ),
+                    Err(stopped)
+                        if kernel::stop_token().is_some_and(|token| token.is_cancelled())
+                            || kernel::watch::cancelled()
+                            || crate::progress::cancelled() =>
+                    {
+                        return Err(stopped.into());
+                    }
                     _ => why,
                 };
                 return Err(kernel::KernelError::TooLarge(why).into());
@@ -42981,6 +43059,13 @@ fn chamfer_with(
                         return Err(
                             kernel::KernelError::TooLarge(format!("the chamfer is larger than the faces beside its edges allow; {fits}")).into()
                         );
+                    }
+                    Err(stopped)
+                        if kernel::stop_token().is_some_and(|token| token.is_cancelled())
+                            || kernel::watch::cancelled()
+                            || crate::progress::cancelled() =>
+                    {
+                        return Err(stopped.into());
                     }
                     _ => return Err(e.into()),
                 }

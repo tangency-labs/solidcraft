@@ -3179,6 +3179,53 @@ fn a_pin_left_floating_by_a_round_saved_by_0_69_0_is_said_and_rebuilds_joined() 
     assert!((got - want).abs() < 1e-6, "{got}, not {want}");
 }
 
+/// `fillet-boss-on-swallowed-strip-0.69.0.sc` was saved by SolidCraft 0.69.0 (#36570): a 20 mm
+/// cube with one upright edge chamfered 1, a boss of radius 0.4 joined square to the chamfer's
+/// strip at its middle, and the strip's two sides and top end rounded 3. The round cut the boss
+/// loose, saved as a second solid. Opened now (the blend family's pending result version), Body1
+/// is said to have come out differently and is kept as saved; Undo shows the rebuilt one, in one
+/// piece.
+///
+/// The volume, against the same rounds without the boss. The boss's axis leaves the strip
+/// `1/sqrt(2)` along it (`18 + sqrt(2) t = 19`), so `pi 0.16 (4 - 1/sqrt(2))` stands outside.
+/// Under it the part is kept: the strip is `sqrt(2)` wide, the faces meet at 45 degrees, so each
+/// round leaves the strip `c = 3 tan(pi/8)` from its edge and lies `3 - sqrt(9 - (c - s)^2)` deep
+/// at `s` from the edge, the deeper of the two at the nearer edge, `s = 1/sqrt(2) - |u|` at `u`
+/// across from the middle. Over the disc, whose chord at `u` is `2 sqrt(0.16 - u^2)`, with
+/// `u = 0.4 sin a` that column is `0.64 int_0^(pi/2) cos^2 a depth da`.
+#[test]
+fn a_boss_cut_loose_by_rounds_saved_by_0_69_0_is_said_and_rebuilds_joined() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-boss-on-swallowed-strip-0.69.0.sc");
+    let pieces = |s: &Session| s.model.state().bodies.iter().find(|b| b.name == "Body1").map(|b| b.body.material_region_count());
+    let mut plain = Session::default();
+    run(&mut plain, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0]}));
+    run(&mut plain, "solid.chamfer", json!({"edges": [[0, 20, 10]], "distance": 1}));
+    run(&mut plain, "solid.fillet", json!({"edges": [[1, 20, 14], [0, 19, 14], [0.5, 19.5, 20]], "radius": 3}));
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert_eq!(pieces(&opened), Some(2), "shown as 0.69.0 saved it");
+    assert!(opened.rechecking(), "the saved round must be rechecked");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Body1 came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert_eq!(pieces(&opened), Some(2), "kept as 0.69.0 saved it");
+    run(&mut opened, "edit.undo", json!({}));
+    assert_eq!(pieces(&opened), Some(1), "the boss stands on the rounds");
+    let half = 0.5_f64.sqrt();
+    let c = 3.0 * (PI / 8.0).det_tan();
+    let steps = 20_000;
+    let step = PI / 2.0 / f64::from(steps);
+    let column: f64 = (0..steps)
+        .map(|i| {
+            let a = (f64::from(i) + 0.5) * step;
+            let in_from_tangent = c - (half - 0.4 * a.det_sin());
+            0.64 * a.det_cos() * a.det_cos() * (3.0 - (9.0 - in_from_tangent * in_from_tangent).sqrt()) * step
+        })
+        .sum();
+    let want = PI * 0.16 * (4.0 - half) + column;
+    let got = volume(&mut opened) - volume(&mut plain);
+    assert!((got - want).abs() < 1e-6, "{got}, not {want}");
+}
+
 /// `fillet-past-step-peg-0.70.0.sc` was saved by SolidCraft 0.70.0 (#36434): a step 10 x 10 and
 /// 0.2 high on a 20 x 10 x 20 block, a peg 0.6 x 1 x 0.1 through its side wall, 0.05 clear of the
 /// floor, and the step's top edge rounded 1, rolled past the foot. The round's tool also took a
@@ -5423,6 +5470,51 @@ fn a_round_past_both_rims_saved_by_0_75_0_with_a_ledge_is_said_and_made_again() 
     run(&mut opened, "edit.undo", json!({}));
     let rebuilt = volume(&mut opened);
     assert!((rebuilt - 4_366.191_552_673_5).abs() < 1e-4, "{rebuilt}");
+}
+
+/// #44030: exact CLI command sequence for an equal chamfer on one long edge of a leaning flat cut
+/// along a shaft (both Shaft 1 at 3.784 mm and Shaft 2 at 3.65 mm and 3.9 mm). Previously each
+/// overcut the shaft by 1,800–4,200 mm³ with no message; each now keeps the exact ruled-surface
+/// chamfer volume.
+#[test]
+fn chamfer_on_a_leaning_flat_keeps_the_shaft_volume() {
+    for (r, h, ang, y_off, pick, d, want) in [
+        (20.17, 42.35, 6.447_225_301_399_55, 15.043_181_165_184_16, [-11.141_026_162_760_822, -16.813_876_294_319_492, 15.6695], 3.784, 52_212.382_1),
+        (
+            20.0,
+            42.0,
+            6.5,
+            15.0,
+            [-(400.0_f64 - (-15.0 - 15.0 * 6.5_f64.to_radians().det_tan()).det_powi(2)).sqrt(), -15.0 - 15.0 * 6.5_f64.to_radians().det_tan(), 15.0],
+            3.65,
+            51_004.346_9,
+        ),
+        (
+            20.0,
+            42.0,
+            6.5,
+            15.0,
+            [-(400.0_f64 - (-15.0 - 15.0 * 6.5_f64.to_radians().det_tan()).det_powi(2)).sqrt(), -15.0 - 15.0 * 6.5_f64.to_radians().det_tan(), 15.0],
+            3.9,
+            50_979.033_7,
+        ),
+    ] {
+        let mut s = Session::default();
+        let big = 10.0 * r;
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": r, "height": h, "body_name": "A"}));
+        run(&mut s, "solid.box", json!({"corner": [-big, -big, -big], "length": 2.0 * big, "width": big, "height": 2.0 * big, "body_name": "B"}));
+        run(&mut s, "solid.move", json!({"bodies": ["B"], "axis": [1, 0, 0], "angle": ang}));
+        run(&mut s, "solid.move", json!({"bodies": ["B"], "translate": [0, -y_off, 0]}));
+        run(&mut s, "solid.combine", json!({"target": "A", "tools": ["B"], "operation": "cut"}));
+        let reply = run(&mut s, "solid.chamfer", json!({"edges": [pick], "distance": d}));
+        assert!(reply["warning"].is_null(), "d={d}: {reply}");
+        let got = volume(&mut s);
+        assert!((got - want).abs() < 1e-5 * want, "d={d}: got {got:.4}, want {want:.4}");
+        let state = s.model.state();
+        let body = &state.body("A").unwrap().body;
+        assert_eq!(body.shell_count(), 1);
+        assert!(body.validity().is_empty(), "d={d}: {:?}", body.validity());
+    }
 }
 
 /// #42385: rounds as deep as the edge between them, through the commands: the issue's recess, three
