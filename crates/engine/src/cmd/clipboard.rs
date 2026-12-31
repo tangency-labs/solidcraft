@@ -1121,6 +1121,11 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         if translate.is_some_and(|t| t != Vec3::ZERO) && !left.is_empty() {
             notices.push(format!("{new_name} changes only the bodies {} does: {}", f.name, short_list(&left)));
         }
+        // Picks pasted with it keep their numbers, so the copy counts its pieces as it does (#38805).
+        if let Some(nf) = doc.feature_mut(id).filter(|_| !f.piece_axes.is_empty()) {
+            nf.piece_axes = f.piece_axes.clone();
+            nf.piece_axes.iter_mut().for_each(|kept| kept.remap(&sketches, &bodies));
+        }
         // An import has no point or plane of its own for `translate` to move (#44028).
         if translate.is_some_and(|t| t != Vec3::ZERO) && matches!(f.kind, FeatureKind::Import { .. } | FeatureKind::MeshImport { .. }) {
             notices.push(format!(
