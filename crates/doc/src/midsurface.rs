@@ -9334,6 +9334,10 @@ pub(crate) mod tests {
             fn edge_curve(&self, edge: u64) -> Option<Result<Box<dyn HeldCurve>, BackendError>> {
                 Some(Ok(Box::new(Along(self.edges.get(ix(edge)?)?.clone()))))
             }
+            fn face_normal_at(&self, face: u64, point: [f64; 3]) -> Option<Result<Option<[f64; 3]>, BackendError>> {
+                let found = self.own.face_normal_at(ix(face)?, point.into());
+                Some(found.map(|n| n.map(array)).map_err(|e| BackendError::Failed(e.to_string())))
+            }
             fn point_on_face(&self, face: u64, point: [f64; 3], tolerance: f64) -> Option<Result<Option<[f64; 3]>, BackendError>> {
                 let found = self.own.point_lies_on_face(ix(face)?, point.into(), tolerance);
                 Some(found.map(|p| p.map(array)).map_err(|e| BackendError::Failed(e.to_string())))
@@ -9443,6 +9447,42 @@ pub(crate) mod tests {
             assert_eq!(meeting_anywhere(&held, &pairs, &kind), found);
             assert_eq!(held.held_record_reads(), Some((false, 0)));
         }
+    }
+
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn the_sheet_each_face_was_sewn_from_is_found_in_a_body_without_a_record() {
+        // An L of two walls 2 thick: the floor's sheet is at y = 1, the upright's at x = 1.
+        let ell = l_bracket();
+        let pairs = analyze(&ell, &opts(5.0)).unwrap().pairs;
+        let floor = pairs.iter().position(|p| p.points.iter().all(|at| at[1] < 2.0 + 1e-6)).unwrap();
+        let (bodies, patches) = bodies_and_patches(&sheets(&ell, &pairs).unwrap(), Some(Sew::InOrder)).unwrap();
+        let [sewn] = bodies.as_slice() else { panic!("one body, not {}", bodies.len()) };
+        assert_eq!((pairs.len(), patches.len(), sewn.face_count()), (2, 2, 2));
+        let read = |body: &Body| -> Vec<(usize, Vec3, bool)> {
+            sewn_sheets(body, &patches).unwrap().expect("each face is one sheet").iter().map(|s| (s.sheet, s.at, s.turned)).collect()
+        };
+        let every: Vec<Vec3> = read(sewn).iter().map(|s| s.1).collect();
+        let over = reverse_faces(sewn, &every).unwrap();
+        for body in [sewn, &over] {
+            let found = read(body);
+            assert_eq!(found.iter().map(|s| s.0).collect::<HashSet<_>>(), HashSet::from([0, 1]));
+            for (face, (sheet, at, turned)) in found.iter().enumerate() {
+                assert!(body.point_lies_on_face(face, *at, 1e-6).unwrap().is_some(), "face {face}, {at:?}");
+                assert!((if *sheet == floor { at.y } else { at.x } - 1.0).abs() < 1e-9, "sheet {sheet}, {at:?}");
+                let patch = patches.iter().find(|p| p.sheet == *sheet).unwrap();
+                let (made, now) = (patch.body.face_normal_at(0, *at).unwrap().unwrap(), body.face_normal_at(face, *at).unwrap().unwrap());
+                assert!((made.dot(now) - if *turned { -1.0 } else { 1.0 }).abs() < 1e-9, "face {face}: {made:?}, now {now:?}");
+            }
+            // The same from a kernel that gives no record, which is never asked for.
+            let held = no_record::hold(body);
+            assert_eq!(read(&held), found);
+            assert_eq!(held.held_record_reads(), Some((false, 0)));
+        }
+        // Turned over, each sheet faces the other way.
+        let turned = |body: &Body| read(body).iter().map(|s| (s.0, s.2)).collect::<HashMap<_, _>>();
+        let (before, after) = (turned(sewn), turned(&over));
+        assert!(before.iter().all(|(sheet, was)| after[sheet] != *was), "{before:?}, then {after:?}");
     }
 
     #[test]
