@@ -89,17 +89,17 @@ fn walled_prism(wall: Seg2, long: f64, wide: f64, tall: f64) -> Brep {
 
 /// A spline wall seen along its extrusion is one curve on screen, its edges': its normal is
 /// square to the view all over, and what rounding leaves of that draws no outline inside it.
-/// Seen across, a wall that bulges by 8.7e-3 mm still draws the line it is highest along.
+/// Seen across, a wall that bulges by 1.2e-2 mm still draws the line it is highest along.
 #[test]
 fn a_spline_wall_seen_along_its_extrusion_draws_its_edges_alone() {
     all_fixes();
-    let (long, wide, tall) = (31.27, 17.39, 11.33);
+    let (long, wide, tall) = (51.0199, 28.0403, 15.3963);
     let mut p = [Vec2::ZERO; 10];
     for (i, q) in (0_u32..).zip(&mut p) {
         let y = match i {
             0 | 9 => 0.,
-            i if i % 2 == 1 => 2.93,
-            _ => -2.93,
+            i if i % 2 == 1 => 4.7207,
+            _ => -4.7207,
         };
         *q = Vec2::new(long * f64::from(i) / 9., y);
     }
@@ -120,13 +120,13 @@ fn a_spline_wall_seen_along_its_extrusion_draws_its_edges_alone() {
     }
     let bulged = Seg2::Cubic {
         p0: Vec2::ZERO,
-        p1: Vec2::new(long / 3., -0.0116),
-        p2: Vec2::new(long * 2. / 3., -0.0116),
+        p1: Vec2::new(long / 3., -0.0154),
+        p2: Vec2::new(long * 2. / 3., -0.0154),
         p3: Vec2::new(long, 0.),
     };
     let body = walled_prism(bulged, long, wide, tall);
     let [seen, hidden, unsure] = drawn_along(&body, Vec3::X, Vec3::Z);
-    let expected = 2. * (wide + 0.75 * 0.0116 + tall) + tall;
+    let expected = 2. * (wide + 0.75 * 0.0154 + tall) + tall;
     assert!((seen - expected).abs() < 1e-3, "{seen} of {expected} seen");
     assert!(
         hidden + unsure < 1e-6,
@@ -177,8 +177,8 @@ fn banded_block(wide: f64, deep: f64, tall: f64, lean: [f64; 9], turned: bool) -
 #[test]
 fn a_wall_along_the_view_over_a_band_draws_the_band_where_it_is_the_outline() {
     all_fixes();
-    let (wide, deep, tall) = (12.41, 17.39, 11.33);
-    let (near, far) = (1.13, 2.93);
+    let (wide, deep, tall) = (24.1368, 39.3517, 14.0361);
+    let (near, far) = (2.3991, 4.4645);
     let bulged = [-far, -near, 0., 0., 0., 0., 0., -near, -far];
     let leaning = [far, near, 0., 0., 0., 0., 0., -near, -far];
     // Seen: the outline's rectangle, and from above the top's edge inside it. Hidden: the edge of
