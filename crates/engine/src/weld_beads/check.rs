@@ -384,8 +384,9 @@ fn the_view_grades_the_beads_it_holds_w69() {
     assert!(!s.weld_check());
 }
 
-/// Two spots picked on one sheet, each over a sheet of its own. One lower sheet suppressed, its spot is hidden and the
-/// weld as good as it was; both suppressed, the weld is hidden and in no count. One set 15 mm lower: at fault.
+/// Two spots picked on one sheet, each over a sheet of its own: a notice, as they go through different sheets (W49). One lower
+/// sheet suppressed, its spot is hidden and nothing is off with the one left; both suppressed, the weld is hidden and in no
+/// count. One set 15 mm lower: at fault.
 #[test]
 fn a_spot_hidden_with_its_lower_sheet_is_no_fault_w69() {
     use serde_json::json;
@@ -406,10 +407,9 @@ fn a_spot_hidden_with_its_lower_sheet_is_no_fault_w69() {
         s.with_weld_beads(s.world_state().unwrap());
         s.weld_grades().get(&id).copied()
     };
-    let good = grade(&mut s);
-    assert!(good.is_some_and(|g| g != WeldGrade::Fault), "{good:?}");
+    assert_eq!(grade(&mut s), Some(WeldGrade::Notice), "its spots go through different sheets");
     s.execute("timeline.suppress", &json!({"feature":"Right","suppressed":true})).unwrap();
-    assert_eq!(grade(&mut s), good, "its other spot stands");
+    assert_eq!(grade(&mut s), Some(WeldGrade::Ok), "one spot is left");
     s.execute("timeline.suppress", &json!({"feature":"Left","suppressed":true})).unwrap();
     assert_eq!(grade(&mut s), None);
     s.execute("timeline.suppress", &json!({"feature":"Left","suppressed":false})).unwrap();
