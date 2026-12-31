@@ -980,6 +980,11 @@ counts the free edges of whole bodies with no partner within the search distance
 meet at both ends but part by more than the search distance between them are counted in
 `summary.unmeasured`, and their edges are listed as open: a larger `search_mm` measures them.
 
+Where the two edges run along each other but a face has no derivatives all along its edge, the pair
+is listed as **Not measured**, not as open. `unmeasured_seams` names it, and `summary.unmeasured`
+counts it too. With `"add": true` what is shown stays, and only what was found along the same edges
+of the same two bodies is replaced.
+
 ## Comparing two bodies
 
 **Compare Bodies** (`inspect.compare`) lays two versions of one part over each other, such as a

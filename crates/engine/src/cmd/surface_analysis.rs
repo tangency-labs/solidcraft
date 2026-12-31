@@ -139,7 +139,8 @@ pub static COMMANDS: &[CommandSpec] = &[
              within search_mm? (default 0.5); samples?: 3…257 stations along each edge, ends included (default 33); \
              gap_tolerance_mm? (default 0.001), angle_tolerance_deg? (default 1), curvature_tolerance_per_mm? (default 0.01), \
              curvature_change_tolerance_per_mm2? (default 0.001), curvature_change_rate_tolerance_per_mm3? (default 0.0001); \
-             add?: true keeps the seams already shaded and adds these (measuring an edge again replaces it); \
+             add?: true keeps the seams already shaded and adds these (measuring an edge again, or a pair of edges between the same \
+             two bodies, replaces it); \
              clear?: true turns the analysis off. → each edge's worst gap (G0), normal angle (G1), curvature jump (G2), \
              jump of the curvature's change across the seam dκ/ds (G3) and of that change's rate d²κ/ds² (G4), from the \
              faces' exact derivatives, as {value, at: [x,y,z], edge_fraction}; its order (g0…g4: the highest every station \
@@ -1818,7 +1819,7 @@ fn continuity(s: &mut Session, p: &Value) -> Result<Value> {
                 || unread.iter().any(|new| new.details.body == body && new.details.edge == edge)
         };
         s.continuity.retain(|kept| kept.details.between.is_some() || !again(&kept.body, kept.edge));
-        s.continuity_unmeasured.retain(|kept| !again(&kept.details.body, kept.details.edge));
+        s.continuity_unmeasured.retain(|kept| kept.details.between.is_some() || !again(&kept.details.body, kept.details.edge));
     } else {
         s.clear_continuity();
     }
@@ -1906,13 +1907,13 @@ fn continuity_between(s: &mut Session, p: &Value, samples: usize, tolerances: ke
     let mut summary = Summary { skipped: report.skipped, unmeasured: report.unmeasured, ..Summary::default() };
     let mut shown = Vec::new();
     let mut seams = Vec::new();
-    for kernel::SeamBetween { edges, along, report: seam } in &report.seams {
     let other_side = |edges: &[usize; 2], along: &[[f64; 2]; 2]| status_details::ContinuityBetween {
         body: second.name.clone(),
         edge: edges[1],
         edge_fractions: *along,
         search: search.clone(),
     };
+    for kernel::SeamBetween { edges, along, report: seam } in &report.seams {
         summary.count(seam.verdict, seam.order);
         let between = other_side(edges, along);
         let faces: Vec<usize> = [first, second].iter().zip(edges).filter_map(|(b, &e)| b.body.topology().edge_faces(e).first().copied()).collect();
@@ -1935,7 +1936,6 @@ fn continuity_between(s: &mut Session, p: &Value, samples: usize, tolerances: ke
             verdict: verdict(seam.verdict),
         });
     }
-    let mut pieces = Vec::new();
     let mut unread = Vec::new();
     let mut unmeasured_seams = Vec::new();
     for kernel::UnmeasuredBetween { edges, along } in &report.unmeasured_seams {
@@ -1948,6 +1948,7 @@ fn continuity_between(s: &mut Session, p: &Value, samples: usize, tolerances: ke
         });
         unread.push(row);
     }
+    let mut pieces = Vec::new();
     let mut open = Vec::new();
     for piece in &report.open {
         let body = if piece.body == 0 { first } else { second };
@@ -1978,18 +1979,21 @@ fn continuity_between(s: &mut Session, p: &Value, samples: usize, tolerances: ke
         });
     }
     if bool_(p, "add").unwrap_or(false) {
-        // Everything shown stays but what an earlier measurement of these two bodies found.
-        s.continuity.retain(|kept| !kept.details.between.as_ref().is_some_and(|b| b.search.same_bodies(&search)));
-        s.continuity_open.retain(|kept| !kept.details.search.same_bodies(&search));
+        // Everything shown stays but what an earlier measurement of these two bodies found along the
+        // edges looked at now.
+        s.continuity.retain(|kept| !kept.details.between.as_ref().is_some_and(|b| search.repeats(&kept.body, kept.edge, b)));
+        s.continuity_unmeasured
+            .retain(|kept| !kept.details.between.as_ref().is_some_and(|b| search.repeats(&kept.details.body, kept.details.edge, b)));
+        s.continuity_open.retain(|kept| !(kept.details.search.same_bodies(&search) && search.covers(&kept.details.body, kept.details.edge)));
     } else {
         s.clear_continuity();
     }
     s.continuity.extend(shown);
+    s.continuity_unmeasured.extend(unread);
     s.continuity_open.extend(pieces);
     show_continuity(s);
     let worst = match summary.worst() {
         // Nothing passes that was not measured whole.
-    s.continuity_unmeasured.extend(unread);
         Some(worst) if open.is_empty() && summary.unmeasured == 0 => match worst {
             kernel::SeamVerdict::Smooth => contract::BetweenVerdict::Smooth,
             kernel::SeamVerdict::CurvatureJump => contract::BetweenVerdict::CurvatureJump,
@@ -2020,11 +2024,11 @@ fn continuity_between(s: &mut Session, p: &Value, samples: usize, tolerances: ke
             worst,
         },
         open,
+        unmeasured_seams,
         param_warnings: Vec::new(),
     })
     .map_err(|e| bad(cmd, e.to_string()))
 }
-        unmeasured_seams,
 
 /// The open edges of `body` that `picks` mean (none: all of them), for a measurement between two
 /// bodies: refused, with the body named, where it has none to measure along.
@@ -3295,6 +3299,65 @@ mod tests {
         assert!(s.continuity_details().iter().all(|row| row.current));
         s.execute("inspect.continuity", &json!({"body": "Block", "edges": [{"index": 0}]})).unwrap();
         assert_eq!((s.continuity.len(), s.continuity_open.len()), (1, 0), "without `add` the shading starts over");
+    }
+
+    /// With `add` a measurement of two bodies replaces what an earlier one found along the same edges
+    /// and keeps what lies along others (solidcraft#44799). Top goes round from one upright edge of Side
+    /// to the other, 5 high beside 8, so each of the two seams leaves 3 mm of Side's edge open.
+    #[test]
+    fn continuity_between_other_edges_of_the_same_bodies_keeps_the_first_ones() {
+        let mut s = side_and_top(("sketch.line", json!({"points": [[20, 0], [20, 10], [0, 10], [0, 0]]})), 5.0);
+        let measure = |s: &mut Session, x: i32, search_mm: f64| {
+            let edge = |body: &str| json!({"body": body, "edges": [[x, 0, 3]]});
+            s.execute("inspect.continuity", &json!({"between": [edge("Side"), edge("Top")], "search_mm": search_mm, "add": true})).unwrap()
+        };
+        let searched = |s: &Session| {
+            let mut seams: Vec<f64> = s.continuity.iter().map(|seam| seam.details.between.as_ref().unwrap().search.search_mm).collect();
+            let mut open: Vec<f64> = s.continuity_open.iter().map(|piece| piece.details.search.search_mm).collect();
+            seams.sort_by(f64::total_cmp);
+            open.sort_by(f64::total_cmp);
+            (seams, open)
+        };
+        measure(&mut s, 20, 0.5);
+        assert_eq!(searched(&s), (vec![0.5], vec![0.5]));
+        let v = measure(&mut s, 0, 0.4);
+        assert_eq!((v["seams"].as_array().unwrap().len(), v["open"].as_array().unwrap().len()), (1, 1), "{v}");
+        assert_eq!(searched(&s), (vec![0.4, 0.5], vec![0.4, 0.5]), "the first seam and its open piece stay");
+        measure(&mut s, 20, 0.3);
+        assert_eq!(searched(&s), (vec![0.3, 0.4], vec![0.3, 0.4]), "the same edges again, both replaced");
+        s.execute("inspect.continuity", &json!({"between": ["Top", "Side"], "search_mm": 0.2, "add": true})).unwrap();
+        assert_eq!(searched(&s), (vec![0.2; 2], vec![0.2; 2]), "all the edges, all replaced");
+        // One edge of each seam, which are no pair: both seams stay.
+        for (side, top) in [(20, 0), (0, 20)] {
+            let between = json!([{"body": "Side", "edges": [[side, 0, 3]]}, {"body": "Top", "edges": [[top, 0, 3]]}]);
+            s.execute("inspect.continuity", &json!({"between": between, "add": true})).unwrap();
+            assert_eq!(searched(&s).0, [0.2; 2]);
+        }
+    }
+
+    /// A seam between two bodies no station of which measured: its row lies along the part of the first
+    /// body's edge beside the second's, names both faces, follows both bodies, and is replaced when the
+    /// two are measured again, not when one is measured alone. No design of our own has one: the row is
+    /// made from a measured seam as the command makes it from the kernel's report.
+    #[test]
+    fn a_seam_between_two_bodies_not_measured_is_a_row_of_both() {
+        let mut s = side_and_top(line([20.0, 0.0], [32.0, 0.0]), 5.0);
+        let between = json!({"between": ["Side", "Top"], "add": true});
+        s.execute("inspect.continuity", &between).unwrap();
+        let seam = s.continuity.remove(0).details;
+        let (world, tolerances) = (s.world_state().unwrap(), crate::kernel::ContinuityTolerances::default());
+        let [side, top] = ["Side", "Top"].map(|name| world.body(name).unwrap());
+        let row = crate::ContinuityUnmeasured::between([side, top], seam.edge, seam.between.clone().unwrap(), 9, tolerances);
+        assert_eq!((row.points.len(), &row.details.faces), (9, &seam.faces));
+        assert!(row.points.iter().all(|p| near(p.x, 20.0, 1e-9) && p.z > -1e-9 && p.z < 5.0 + 1e-9), "{:?}", row.points);
+        s.continuity_unmeasured.push(row);
+        let _ = s.execute("inspect.continuity", &json!({"body": "Side", "add": true}));
+        assert!(s.continuity_unmeasured_details()[0].current);
+        s.execute("solid.move", &json!({"bodies": ["Top"], "translate": [0, 1, 0]})).unwrap();
+        assert!(!s.continuity_unmeasured_details()[0].current, "the other body moved");
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("inspect.continuity", &between).unwrap();
+        assert_eq!((s.continuity.len(), s.continuity_unmeasured.len()), (1, 0), "measured again");
     }
 
     /// Top moved before Side in the timeline turns the design's order of the two round: measured

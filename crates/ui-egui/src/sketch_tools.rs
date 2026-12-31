@@ -885,9 +885,18 @@ fn pin_between(app: &SolveApp, v: &Value) {
             marks.push((at, continuity_label(app, seam)));
         }
     }
+    let found = |piece: &solidcraft_engine::status_details::ContinuityOpenDetail| {
+        let same = |open: &Value| {
+            open["body"] == json!(piece.body) && open["edge"] == json!(piece.edge) && open["edge_fractions"] == json!(piece.edge_fractions)
+        };
+        v["open"].as_array().is_some_and(|open| open.iter().any(same))
+    };
     for piece in &app.session.continuity_open {
         let of_these = piece.details.search.bodies.iter().all(|side| names.contains(&side.body.as_str()));
-        if of_these && let Some(at) = piece.points.get(piece.points.len() / 2) {
+        if of_these
+            && found(&piece.details)
+            && let Some(at) = piece.points.get(piece.points.len() / 2)
+        {
             marks.push((*at, open_label(app, piece.details.length_mm)));
         }
     }

@@ -666,6 +666,26 @@ fn a_picked_seam_has_one_label_where_its_number_is_pinned() {
     assert_eq!(shown, [(pinned[0].0, row.value), pinned[1].clone()]);
 }
 
+/// The numbers pinned are the last measurement's: the 3 mm left open by an earlier one along other
+/// edges of the same two bodies stay in the list and are not pinned again.
+#[test]
+fn only_the_last_measurements_open_pieces_are_pinned() {
+    let mut h = crate::scenario::Harness::new();
+    sheet(&mut h, "Side", [0.0, 0.0], [20.0, 0.0], 8.0);
+    sheet(&mut h, "Top", [20.0, 0.0], [32.0, 0.0], 5.0);
+    let measure = |h: &mut crate::scenario::Harness, side: i32, top: i32| {
+        let between = json!([{"body": "Side", "edges": [[side, 0, 3]]}, {"body": "Top", "edges": [[top, 0, 3]]}]);
+        let reply = h.app.run("inspect.continuity", json!({"between": between, "add": true})).unwrap();
+        super::pin_between(&h.app, &reply);
+    };
+    measure(&mut h, 20, 20);
+    assert_eq!((h.app.session.continuity_open.len(), marks().len()), (1, 2), "the seam and its open piece");
+    measure(&mut h, 0, 32);
+    let open = |length: f64| super::open_label(&h.app, length);
+    assert_eq!(h.app.session.continuity_open.len(), 3);
+    assert_eq!(marks(), [open(8.0), open(5.0)]);
+}
+
 /// What the analysis cannot take is not put in a field, and the status line says why.
 #[test]
 fn a_solid_is_no_side_of_a_seam_between_bodies() {

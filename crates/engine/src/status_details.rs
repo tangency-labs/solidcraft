@@ -143,6 +143,18 @@ impl ContinuitySearch {
         self.bodies.iter().all(|side| current(world, &side.body, side.geometry_key, side.feature))
     }
 
+    /// Whether this looks along edge `edge` of `body`: one of the two bodies, asked for that edge or
+    /// for all of them.
+    pub fn covers(&self, body: &str, edge: usize) -> bool {
+        self.bodies.iter().any(|side| side.body == body && (side.edges.is_empty() || side.edges.contains(&edge)))
+    }
+
+    /// Whether this measures the seam from edge `edge` of `body` to the other body `between` names
+    /// again.
+    pub(crate) fn repeats(&self, body: &str, edge: usize, between: &ContinuityBetween) -> bool {
+        self.same_bodies(&between.search) && self.covers(body, edge) && self.covers(&between.body, between.edge)
+    }
+
     /// Whether this measured the same two bodies, whatever it was asked of them. Either order: a
     /// move in the timeline turns the design's order of two bodies round.
     pub fn same_bodies(&self, other: &Self) -> bool {
@@ -187,6 +199,10 @@ pub struct ContinuityUnmeasuredDetail {
     pub edge: usize,
     /// The faces it lies between.
     pub faces: Vec<usize>,
+    /// The other body's edge it runs along, for a seam between two bodies; absent for an edge
+    /// inside `body`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub between: Option<ContinuityBetween>,
     /// The stations asked for.
     pub samples: usize,
     pub gap_tolerance_mm: f64,
@@ -199,10 +215,6 @@ pub struct ContinuityUnmeasuredDetail {
     #[serde(skip)]
     pub(crate) geometry_key: Option<u64>,
     #[serde(skip)]
-    /// The other body's edge it runs along, for a seam between two bodies; absent for an edge
-    /// inside `body`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub between: Option<ContinuityBetween>,
     pub(crate) feature: u64,
 }
 
