@@ -49,6 +49,7 @@ fn schemas_and_the_key_check_agree() {
         "shows",
         "source",
         "tangent_edges",
+        "thread_symbols",
         "view",
         "visual_style",
     ];
@@ -120,6 +121,7 @@ fn the_edit_contract_lists_a_saved_views_settings() {
         pose: Some(Default::default()),
         overlays: Some(Vec::new().into()),
         configuration: Some(Default::default()),
+        thread_symbols: Some(true),
     };
     let own = serde_json::to_value(all).unwrap_or_default();
     let named = |key: &String| if key == "occurrences" { "source".to_string() } else { key.clone() };

@@ -569,6 +569,50 @@ fn construction_axes_sharing_a_name_are_told_apart_by_id_and_named_when_deleted(
     }
 }
 
+/// A construction plane, axis or point that was deleted is named as deleted in the error of the
+/// feature built on it, which asks for another (#44700): a sketch on the plane, a pattern about
+/// the axis, and planes through the axis or the point. Before, the plane was given by its id, and
+/// the axis and the point as ones that must come earlier in the timeline. Each feature built on
+/// it is called `User`.
+#[test]
+fn a_deleted_construction_plane_axis_or_point_is_named_as_deleted_where_it_is_used() {
+    fn spin(s: &mut Session) {
+        run(s, "construct.axis.two_points", json!({"a": {"point": [30, 5, 0]}, "b": {"point": [30, 5, 10]}, "name": "Spin"}));
+    }
+    fn sketch_on_plane(s: &mut Session) {
+        run(s, "construct.plane.offset", json!({"base": "XY", "offset": 30, "name": "Shelf"}));
+        run(s, "sketch.create", json!({"plane": "Shelf", "name": "User"}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
+        run(s, "sketch.finish", json!({}));
+    }
+    fn pattern_about_axis(s: &mut Session) {
+        run(s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Box"}));
+        spin(s);
+        run(s, "solid.pattern.circular", json!({"bodies": ["Box"], "axis": "Spin", "count": 3, "name": "User"}));
+    }
+    fn plane_through_axis(s: &mut Session) {
+        spin(s);
+        run(s, "construct.plane.axis_point", json!({"axis": {"axis": "Spin"}, "point": {"point": [0, 0, 0]}, "name": "User"}));
+    }
+    fn plane_through_point(s: &mut Session) {
+        run(s, "construct.point.vertex", json!({"point": {"point": [0, 0, 7]}, "name": "Pin"}));
+        let corners = json!({"a": {"construct_point": "Pin"}, "b": {"point": [10, 0, 7]}, "c": {"point": [0, 10, 7]}, "name": "User"});
+        run(s, "construct.plane.three_points", corners);
+    }
+    let cases: [(fn(&mut Session), &str, &str); 4] = [
+        (sketch_on_plane, "Shelf", "the construction plane `Shelf` was deleted; pick another plane"),
+        (pattern_about_axis, "Spin", "the construction axis `Spin` was deleted; pick another axis"),
+        (plane_through_axis, "Spin", "the construction axis `Spin` was deleted; pick another axis"),
+        (plane_through_point, "Pin", "the construction point `Pin` was deleted; pick another point"),
+    ];
+    for (make, gone, want) in cases {
+        let mut s = crate::session();
+        make(&mut s);
+        let deleted = run(&mut s, "timeline.delete", json!({"feature": gone}));
+        assert_eq!(deleted["failing"], json!([{"feature": "User", "error": want}]), "{gone}");
+    }
+}
+
 #[test]
 fn renamed_hidden_axes_and_points_stay_hidden_through_undo_redo() {
     let mut s = crate::session();
@@ -824,6 +868,45 @@ fn axis_perpendicular_to_a_face_at_a_point() {
     run(&mut s, "construct.axis.normal_to_face", json!({"face": {"plane": "Shelf"}, "point": {"point": [3, 4, 50]}, "name": "S"}));
     let (o, d) = axis(&s, "S");
     assert!(near(o, Vec3::new(3.0, 4.0, 7.0)) && parallel(d, Vec3::Z), "{o:?} {d:?}");
+}
+
+/// #11065: with no point the axis goes through the middle of a flat face, its holes left out, and
+/// follows it. A round face or a plane has no middle, so the point is asked for.
+#[test]
+fn axis_through_the_middle_of_a_flat_face() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "name": "Box"}));
+    let id = run(&mut s, "construct.axis.normal_to_face", json!({"face": {"face": [3, 4, 10]}, "name": "M"}))["feature"].as_u64().unwrap();
+    let (o, d) = axis(&s, "M");
+    assert!(near(o, Vec3::new(20.0, 10.0, 10.0)) && parallel(d, Vec3::Z), "{o:?} {d:?}");
+    // Edit Feature shows its face alone, and the same parameters make it again.
+    let solidcraft_doc::FeatureKind::ConstructionAxis { def, .. } = &s.doc.feature(id).unwrap().kind else { panic!("no axis") };
+    let (command, refs) = crate::cmd::picked_axis_refs(def);
+    assert_eq!((command, refs.iter().map(|r| r.0).collect::<Vec<_>>()), ("construct.axis.normal_to_face", vec!["face"]));
+    let face = serde_json::to_value(refs[0].1).unwrap();
+    run(&mut s, "timeline.redefine", json!({"feature": "M", "command": command, "params": {"face": face}}));
+    // A longer and higher box: still its middle, also in the saved design opened again.
+    run(&mut s, "timeline.edit", json!({"feature": "Box", "set": {"length": "60", "height": "15"}}));
+    let mut reopened = crate::session_new(serde_json::from_slice(&serde_json::to_vec(&*s.doc).unwrap()).unwrap());
+    reopened.refresh();
+    for session in [&s, &reopened] {
+        let (o, d) = axis(session, "M");
+        assert!(near(o, Vec3::new(30.0, 10.0, 15.0)) && parallel(d, Vec3::Z), "{o:?} {d:?}");
+    }
+    // A 10 by 10 hole with its middle at x = 50: (1200 * 30 - 100 * 50) / 1100.
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 30, "corner": [45, 5, -5], "operation": "cut"}));
+    run(&mut s, "construct.axis.normal_to_face", json!({"face": {"face": [3, 4, 15]}, "name": "H"}));
+    let (o, _) = axis(&s, "H");
+    assert!(near(o, Vec3::new(31000.0 / 1100.0, 10.0, 15.0)), "{o:?}");
+
+    let mut s = part();
+    let why = s.execute("construct.axis.normal_to_face", &json!({"face": {"face": [65, 0, 5]}})).unwrap_err().to_string();
+    assert!(why.contains("only a flat face of a body has a middle"), "{why}");
+    let why = s.execute("construct.axis.normal_to_face", &json!({"face": {"plane": "XZ"}})).unwrap_err().to_string();
+    assert!(why.contains("only a flat face of a body has a middle"), "{why}");
+    // The report's own command says which one does it.
+    let why = s.execute("construct.axis.through_cylinder", &json!({"face": {"face": [20, 15, 20]}})).unwrap_err().to_string();
+    assert!(why.contains("the face is not a cylinder, cone or torus") && why.contains("Axis Perpendicular To Face or Plane"), "{why}");
 }
 
 #[test]
