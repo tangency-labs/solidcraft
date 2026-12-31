@@ -531,7 +531,7 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
         smooth,
         curve: (mode == Mode::EditCurve).then(|| curve_panel::Inputs::new(form, &edges)).flatten(),
         face_points: Vec::new(),
-        bridge: (mode == Mode::Bridge).then(bridge_panel::Inputs::new),
+        bridge: (mode == Mode::Bridge).then(|| bridge_panel::Inputs::new(&first_openings, &edges, local_bridge)),
         inset_each: false,
         surface_partition: form.profile.as_ref().map_or(app.preferences.forms_surface_partition, |p| p.partition),
         surface_segments: form.profile.as_ref().map_or(["2".into(), "2".into()], |p| p.segments.map(|v| v.to_string())),
@@ -756,6 +756,9 @@ fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value, String> {
     }
     if state.mode == Mode::Bridge {
         let (segments, offset, blend) = bridge_panel::fields(app, state)?;
+        if bridge_panel::picked(state) {
+            return Ok(json!({"topology":{"tool":"bridge","picked":true,"edges":state.edges,"segments":segments,"blend":blend}}));
+        }
         topology["segments"] = json!(segments);
         topology["offset"] = json!(offset);
         topology["blend"] = json!(blend);
