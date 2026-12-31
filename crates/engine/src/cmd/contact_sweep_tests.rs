@@ -1380,7 +1380,7 @@ fn checks_on_random_drives_match_fresh_measurements() {
     let (mut s, g) = rig();
     let mut rng = Lcg(28_207);
     let mut value = 0.0;
-    let (mut errors, mut hits_found) = (0, 0);
+    let (mut errors, mut hits_found, mut apart) = (0, 0, 0);
     for step in 0..80 {
         if !rng.draw().is_multiple_of(3) {
             value = (rng.draw() % 851) as f64 / 10.0 - 40.0;
@@ -1400,6 +1400,15 @@ fn checks_on_random_drives_match_fresh_measurements() {
         assert_eq!(new_work, old_work, "hits work at step {step}");
         errors += usize::from(new.is_err());
         hits_found += new.as_ref().map_or(0, |(hits, _)| hits.len());
+        // A pair passed over by its boxes is one the kernel finds apart, for nothing.
+        let frames = g.frames(&s).unwrap();
+        let reach = g.reach_boxes(&frames);
+        for i in (0..g.pairs.len()).filter(|i| super::boxes_apart(&reach, (g.pairs[*i].0, g.pairs[*i].1))) {
+            let mut work = 0;
+            let depth = uncached(&g, |fresh| fresh.depth(i, &frames, &mut work, usize::MAX, None)).unwrap();
+            assert_eq!((depth.lower, depth.upper, work), (0.0, 0.0, 0), "pair {i} at step {step}, {value}");
+            apart += 1;
+        }
         let (mut new_work, mut old_work) = (start, start);
         let new = depth_bits(g.depths(&s, &mut new_work, budget, None));
         let old = depth_bits(uncached(&g, |fresh| fresh.depths(&s, &mut old_work, budget, None)));
@@ -1408,6 +1417,7 @@ fn checks_on_random_drives_match_fresh_measurements() {
     }
     // The draw ran budgets out and found pairs passing into each other.
     assert!(errors > 0 && hits_found > 0, "{errors} errors, {hits_found} hits");
+    assert!(apart > 0, "no pair was passed over");
     assert!(measured() < ref_measured(), "{} against {}", measured(), ref_measured());
 }
 

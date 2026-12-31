@@ -433,12 +433,13 @@ pub(super) fn checked_pairs(s: &Session, p: &Value, cmd: &str) -> Result<Contact
         (true, true) => "list fewer or smaller parts in `occurrences` or `against`",
         (true, false) => "list fewer or smaller parts in `occurrences`",
     };
-    let mut geometry = ContactGeometry::of_sets(s, &sets).map_err(|e| match e {
+    let advised = |e| match e {
         // Already says what to change on the body it names.
         EngineError::BadParams { msg, .. } if msg.contains(TOO_FINELY_MESHED) => bad(cmd, msg),
         EngineError::BadParams { msg, .. } => bad(cmd, format!("{msg} ({advice})")),
         e => e,
-    })?;
+    };
+    let mut geometry = ContactGeometry::of_sets(s, &sets).map_err(advised)?;
     if let Some((a, b)) = &crossing {
         let in_set = |m: &MemberKey, set: &BTreeSet<u64>| match m {
             MemberKey::Occurrence(id) => set.contains(id),
@@ -447,6 +448,8 @@ pub(super) fn checked_pairs(s: &Session, p: &Value, cmd: &str) -> Result<Contact
         geometry.keep_pairs(|x, y| (in_set(x, a) && in_set(y, b)) || (in_set(y, a) && in_set(x, b)));
     }
     geometry.exclude(&excluded_pairs(s, p, cmd, &geometry)?);
+    // Counted once `against` and `exclude_pairs` have left out theirs.
+    geometry.within_limit(s).map_err(advised)?;
     Ok(geometry)
 }
 
