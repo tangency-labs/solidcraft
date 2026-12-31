@@ -53,11 +53,15 @@ impl Document {
     /// input of the loft, so no input's name (`d5`) goes to the next one's expression.
     /// A section of such a Surface Loft that lists its curves takes the
     /// new pieces of the ones it lists, so it keeps its whole run and the point's curve is on it.
-    pub fn follow_loft_connectors(&mut self, sketch: u64, before: &Sketch, after: &Sketch) {
+    /// `live` is what the model's driven dimensions measure, as the loft was built with; one it
+    /// doesn't hold counts as stored.
+    pub fn follow_loft_connectors(&mut self, sketch: u64, before: &Sketch, after: &Sketch, live: Option<&BTreeMap<String, Value>>) {
         // The curves the cut made: none when it only shortened a curve.
         let made: Vec<usize> =
             (0..after.curves.len()).filter(|&i| after.curves.get(i).is_some_and(|c| before.curve_index(&c.id).is_none())).collect();
-        let vals = self.param_values().0;
+        let mut measured: BTreeMap<String, Value> = self.driven_params().into_iter().filter_map(|d| Some((d.name, d.value?))).collect();
+        measured.extend(live.into_iter().flatten().map(|(name, value)| (name.clone(), *value)));
+        let vals = self.param_values_with(Some(&measured)).0;
         let moved = |point: &LoftConnectorPoint| -> Option<LoftConnectorPoint> {
             let given = place_of(&point.at, &vals).ok()?;
             let p = on_curve(&sketch_curve_pieces(before, before.curve_index(&point.curve)?), given)?;
@@ -810,7 +814,7 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
     };
     // A place that can't be worked out is no fraction, as one outside 0 to 1: only the loft's own
     // build says why.
-    let vals = doc.param_values().0;
+    let vals = doc.param_values_with(Some(&st.driven_params())).0;
     let mut connectors = connectors.to_vec();
     for point in connectors.iter_mut().flat_map(|connector| &mut connector.points) {
         point.at = place_of(&point.at, &vals).unwrap_or(f64::NAN).into();

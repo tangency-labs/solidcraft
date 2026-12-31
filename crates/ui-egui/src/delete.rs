@@ -196,6 +196,11 @@ pub fn request(app: &mut SolveApp, mut params: Value) {
     app.check_delete(vec![("selection.delete".to_string(), dry)], crate::deferred::AfterCheck::Selection(params));
 }
 
+/// The names a delete's report lists under `key`.
+pub(crate) fn names(report: &Value, key: &str) -> Vec<String> {
+    report[key].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
+}
+
 /// [`request`] once its dry run's report is in.
 pub(crate) fn checked(app: &mut SolveApp, params: Value, report: Result<Value, String>, kept: Option<Arc<KeptResults>>) {
     let report = match report {
@@ -212,7 +217,7 @@ pub(crate) fn checked(app: &mut SolveApp, params: Value, report: Result<Value, S
     let extra = report["deleted"].as_array().is_some_and(|deleted| deleted.len() > asked + emptied);
     let fails = report["would_fail"].as_array().is_some_and(|a| !a.is_empty());
     let shared = shared_occurrences(app, &params);
-    if extra || fails || shared {
+    if extra || fails || shared || !names(&report, "lost_canvases").is_empty() {
         app.menu.confirm = Some(Pending { session: app.session.uid, params, report, kept });
     } else {
         run(app, &params, kept);
@@ -264,9 +269,7 @@ pub fn confirm(app: &mut SolveApp, accept: bool) -> bool {
 /// The confirmation card.
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(p) = app.menu.confirm.clone().filter(|p| p.session == app.session.uid) else { return };
-    let list = |k: &str| -> Vec<String> {
-        p.report[k].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()
-    };
+    let list = |k: &str| names(&p.report, k);
     let (mut deleted, fails) = (list("deleted"), list("would_fail"));
     // A drawing's views are listed by the names the browser gives them: those that go beyond the
     // ones selected, as the report's ids say.
@@ -317,6 +320,11 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     let more = (names.len() - MAX_LISTED).to_string();
                     ui_kit::text(ui, &tr!("delete.and_more", count = &more), ui_kit::Text::Report(&format!("{key}:more"), error));
                 }
+            }
+            let canvases = list("lost_canvases");
+            if !canvases.is_empty() {
+                let lost = tr!("delete.canvases_lose_sketch", names = &canvases.join(", "));
+                ui_kit::text(ui, &lost, ui_kit::Text::Report("lost_canvases", true));
             }
         });
     match action {
