@@ -135,7 +135,7 @@ impl Session {
 }
 
 const STILL_WARNING: &str =
-    "The exploded view moves no part that is shown (those it moves may be hidden, suppressed or deleted), so nothing moves in the frames.";
+    "The exploded view moves no part that is shown (those it moves may be hidden, suppressed or deleted), so no part moves from frame to frame.";
 
 /// Where what a frame draws stands: each shown mesh's box, and each line's points.
 type Drawn = (Vec<(Vec3, Vec3)>, Vec<Vec<Vec3>>);
