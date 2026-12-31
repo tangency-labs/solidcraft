@@ -315,17 +315,14 @@ impl OpenSteps {
         if !evaluated && !self.model.stamps_hold(&self.doc) {
             self.model.evaluate_shared(&self.doc);
         }
-        let mut opened = Session { linked_bodies: self.linked_bodies, ..Session::with_model(self.doc, self.visibility, self.model) }
-            .located_with(Some(&self.path), self.checked.chain.clone());
-        // Bodies of links whose saved record is refused, read from the linked designs instead: a
-        // model of bodies the file does not hold is not kept for it.
-        let as_saved = opened.doc.clone();
-        self.linked.extend(super::super::component_link::read_refused_bodies_again(&mut opened, self.which));
-        let read_again = !Arc::ptr_eq(&as_saved, &opened.doc);
-        drop(as_saved);
+        let mut opened = Session { linked_bodies: self.linked_bodies, ..Session::with_model(self.doc, self.visibility, self.model) };
         // Names in another build's model are settled when its rebuild ends.
         let rebuild = (self.taken.is_some() || self.kept_stale) && !evaluated;
-        let keep = if rebuild || read_again { None } else { OpenedEvaluation::settle(&mut opened, self.kept) };
+        let keep = if rebuild { None } else { OpenedEvaluation::settle(&mut opened, self.kept) };
+        let mut opened = opened.located_with(Some(&self.path), self.checked.chain.clone());
+        // A model of bodies the file does not hold is not kept for it.
+        let read_again = super::bodies_read_again(&mut opened, self.which, &mut self.linked);
+        let keep = keep.filter(|_| !read_again);
         // The pieces a join of an older design split a body into, named as that design has them, as
         // `doc.open` does it.
         if !rebuild {

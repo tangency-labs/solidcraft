@@ -3121,14 +3121,8 @@ impl ReadDesign {
 }
 
 /// [`open`]'s design, read and built, put in `s`'s place.
-fn place_design(s: &mut Session, opened: Session, file: ReadDesign, path: &str, read_only: bool) -> Result<Value> {
+fn place_design(s: &mut Session, mut opened: Session, file: ReadDesign, path: &str, read_only: bool) -> Result<Value> {
     let ReadDesign { disk, mut stale, mut unread, checked, which, mut linked, kept, kept_current, rebuild, from_file } = file;
-    let mut opened = opened.located_with(Some(path), checked.chain.clone());
-    // Bodies of links whose saved record is refused, read from the linked designs instead.
-    let as_saved = opened.doc.clone();
-    linked.extend(super::component_link::read_refused_bodies_again(&mut opened, which));
-    let read_again = !std::sync::Arc::ptr_eq(&as_saved, &opened.doc);
-    drop(as_saved);
     // A kept model this open did not take (one kept under another check mode) is no reason to
     // leave the file's model uncompared: the design was evaluated here.
     let kept_taken = kept_current && opened.model.recomputed == 0;
@@ -3138,8 +3132,14 @@ fn place_design(s: &mut Session, opened: Session, file: ReadDesign, path: &str, 
     }
     // Another build's model taken as it is is never kept as this build's, even when it evaluated
     // the features whose state a thinned file left out: its rebuild beside the window decides.
-    // Nor is one of bodies the file does not hold.
-    let keep = if rebuild || read_again { None } else { OpenedEvaluation::settle(&mut opened, kept) };
+    let keep = if rebuild { None } else { OpenedEvaluation::settle(&mut opened, kept) };
+    let mut opened = opened.located_with(Some(path), checked.chain.clone());
+    let read_again = bodies_read_again(&mut opened, which, &mut linked);
+    if read_again && s.answers_import_checks() && !settle_opened_imports(&mut opened, &s.stop_token()) {
+        linked.push(IMPORT_CHECK_WAIT_STOPPED.to_string());
+    }
+    // A model of bodies the file does not hold is not kept for it.
+    let (keep, kept_taken) = (keep.filter(|_| !read_again), kept_taken && !read_again);
     if !kept_taken {
         read_stale(&mut stale, &mut unread);
     }
@@ -3192,6 +3192,16 @@ fn place_design(s: &mut Session, opened: Session, file: ReadDesign, path: &str, 
         };
     }
     Ok(reply)
+}
+
+/// Read the bodies of links whose saved record is refused from the linked designs instead, and add to
+/// `said` what that says. Whether `opened`, which is [`Session::located_with`] its file, now holds bodies
+/// the file does not: the model kept for the file is taken before ([`OpenedEvaluation::settle`]), and is
+/// none of this design then.
+fn bodies_read_again(opened: &mut Session, which: super::component_link::LinkedRead, said: &mut Vec<String>) -> bool {
+    let as_saved = opened.doc.clone();
+    said.extend(super::component_link::read_refused_bodies_again(opened, which));
+    !std::sync::Arc::ptr_eq(&as_saved, &opened.doc)
 }
 
 /// A design whose left-out features took this long to evaluate is shown while they are evaluated again.
@@ -4773,13 +4783,11 @@ impl Session {
         let kept = key.as_deref().and_then(|key| OpenedEvaluation::find(path, Some(key), false, false, &mut doc, validation));
         let model = saved.as_ref().filter(|_| reuse).or_else(|| kept.as_ref()?.model.as_ref());
         // As [`Self::opened_at_validating`], the model to keep taken before the names are stored.
-        let mut opened = Self::opened_validating(doc, model, validation).located(Some(path));
-        let as_saved = opened.doc.clone();
-        warnings.extend(super::component_link::read_refused_bodies_again(&mut opened, super::component_link::LinkedRead::All));
-        let read_again = !std::sync::Arc::ptr_eq(&as_saved, &opened.doc);
-        drop(as_saved);
-        let keep = if read_again { None } else { OpenedEvaluation::settle(&mut opened, kept) };
-        if let Some(keep) = keep {
+        let mut opened = Self::opened_validating(doc, model, validation);
+        let keep = OpenedEvaluation::settle(&mut opened, kept);
+        let mut opened = opened.located(Some(path));
+        let read_again = bodies_read_again(&mut opened, super::component_link::LinkedRead::All, &mut warnings);
+        if let Some(keep) = keep.filter(|_| !read_again) {
             keep.write(&opened);
         }
         if opened.doc.pieces_named_before || opened.doc.rounds_named_before {
