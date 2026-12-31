@@ -154,7 +154,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "path_body?: body name; ",
             "path_edges?: [points on its edges] (the path is a chain of that body's edges, instead of a sketch's curves); ",
             "orientation?: perpendicular (default: square to the path, turning with it) | parallel (as drawn: the profile moves without turning; the path must keep crossing its plane) | [x,y,z] (square to the path, its turn about the path fixed by this direction) | {faces: [points on faces], body: name, angle?: angle expr} (square to the path, its turn about the path fixed by the faces of that body the path lies on: the profile keeps the angle to their normal it has at the start, turned by `angle` there (default 0, right hand about the path); refused where the path is more than 0.01 mm off the faces, runs along the edge between two of them, or crosses a sharp one at a slant); ",
-            "twist?: angle expr (the profile turns this much about the path over its length; within 4 turns); ",
+            "twist?: angle expr (the profile turns this much about the path over its length; within 50 turns); ",
             "scale?: expr (the profile's scale at the end, linear along the path; 0.01…100); ",
             "rails?: [{sketch?: sketch (default path_sketch), curves: [curve ids in order]}] (guide rails, one or two, each meeting every plane square to the path once along it, from the end nearest the path's start: one rail turns the profile so its point where the rail starts stays on the rail and scales it with the rail's distance from the path; two rails carry it between them, its points where they start staying on both; rails take the default orientation, no twist and no scale, and a path without sharp corners); ",
             "rail_fit?: scale (default: the profile grows and shrinks evenly) | stretch (only across to the rail, between the rails); ",
@@ -470,7 +470,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("offset_face")
         .contract(&OFFSET_FACE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("faces: [[x,y,z] points on faces (planar or curved), or face names from model.faces]; distance: expr (positive: outward); body?", feature_common_doc!())),
+        .params(concat!("faces: [[x,y,z] points on faces (planar or curved), or face names from model.faces]; distance: expr (positive: outward; on a surface body, the way the face's normal points); body?", feature_common_doc!())),
     CommandSpec::new("solid.transform_face", "Transform Face", crate::checked!("solid.transform_face", transform_face)).begins_edit()
         .at("SOLID", "MODIFY")
         .icon("move")
@@ -2151,33 +2151,14 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
         )));
     }
     let st = s.model.state();
-    let bodies: Vec<&str> = st.bodies.iter().map(|b| b.name.as_str()).collect();
-    // Bodies that were there before and now have other geometry, and bodies that are gone.
-    let old: std::collections::HashMap<&str, &solidcraft_doc::kernel::Body> = before.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
-    // The bodies this feature made, apart from the ones it changed or that were there (#374),
-    // and the pieces a cut left of a body made earlier, which keep that body's feature.
-    let created: Vec<&str> =
-        st.bodies.iter().filter(|b| (b.feature == id && !existing) || !old.contains_key(b.name.as_str())).map(|b| b.name.as_str()).collect();
-    let now: std::collections::HashSet<&str> = st.bodies.iter().map(|b| b.name.as_str()).collect();
-    // An existing feature builds its bodies again: one whose B-rep is as it was has not changed.
-    let differs = |o: &solidcraft_doc::kernel::Body, b: &solidcraft_doc::kernel::Body| {
-        !o.same(b) && !(existing && !o.is_mesh() && !b.is_mesh() && o.same_content(b))
-    };
-    let changed: Vec<&str> = st
-        .bodies
-        .iter()
-        .filter(|b| (b.feature != id || existing) && old.get(b.name.as_str()).is_some_and(|o| differs(o, &b.body)))
-        .map(|b| b.name.as_str())
-        .collect();
-    let removed: Vec<&str> = before.bodies.iter().map(|b| b.name.as_str()).filter(|n| !now.contains(n)).collect();
-    let pieces: Vec<(String, String)> = st
-        .bodies
-        .iter()
-        .filter(|b| !old.contains_key(b.name.as_str()))
-        .filter_map(|b| b.split_from.clone().map(|from| (b.name.clone(), from)))
-        .collect();
+    let bodies: Vec<String> = st.bodies.iter().map(|b| b.name.clone()).collect();
+    // The bodies this feature made (#374), changed and removed since `before`.
+    let changes = Session::body_changes(id, before, &st, existing);
+    let old: std::collections::HashSet<&str> = before.bodies.iter().map(|b| b.name.as_str()).collect();
+    let pieces: Vec<(String, String)> =
+        st.bodies.iter().filter(|b| !old.contains(b.name.as_str())).filter_map(|b| b.split_from.clone().map(|from| (b.name.clone(), from))).collect();
     carry_looks(s, &pieces);
-    let taken_in = taken_in_by_join(s, id, before, &removed);
+    let taken_in = taken_in_by_join(s, id, before, &changes.removed);
     carry_painted_faces(s, before, &pieces, &taken_in)?;
     let split = split_note(&s.model.state(), &pieces);
     let fname = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
@@ -2192,8 +2173,7 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
         .reduce(|a, b| format!("{a}; {b}"));
     // A join that split pieces touching along an edge, along a line or at a point into bodies of
     // their own says so, with the edit that makes them one body instead.
-    let notice = r.as_ref().and_then(|r| r.state.kept_separate(id)).map(|kept| kept_separate_notice(id, kept));
-    let owned = |names: Vec<&str>| names.into_iter().map(str::to_string).collect();
+    let notice = kept_separate_notice(s, id);
     // A new fillet or chamfer says which edge each pick took and how far off the pick was, and
     // warns of a pick that is not on its edge: a point written for an edge an earlier feature
     // removed lands on a neighbour, and a script sees that here, at the step that did it (#31962).
@@ -2213,10 +2193,10 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
     let reply = FeatureResult {
         feature: id,
         name: fname,
-        bodies: owned(bodies),
-        created_bodies: owned(created),
-        changed_bodies: owned(changed),
-        removed_bodies: owned(removed),
+        bodies,
+        created_bodies: changes.created,
+        changed_bodies: changes.changed,
+        removed_bodies: changes.removed,
         warning,
         component: None,
         notice,
@@ -2232,9 +2212,11 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
 }
 
 /// The notice for a join feature `id` that kept touching bodies separate, with the edit that
-/// makes them one body instead.
-pub(crate) fn kept_separate_notice(id: u64, kept: solidcraft_doc::KeptSeparate) -> FeatureNotice {
-    FeatureNotice {
+/// makes them one body instead. `None` for a feature that kept none separate or isn't built. A new
+/// feature's reply, an edit's and the reads of the timeline all say it from here (#39880).
+pub(crate) fn kept_separate_notice(s: &Session, id: u64) -> Option<FeatureNotice> {
+    let kept = s.model.result(id)?.state.kept_separate(id)?;
+    Some(FeatureNotice {
         message: kept.notice().to_string(),
         contact: kept.id().to_string(),
         action: NoticeAction {
@@ -2242,7 +2224,7 @@ pub(crate) fn kept_separate_notice(id: u64, kept: solidcraft_doc::KeptSeparate) 
             command: "timeline.edit".into(),
             params: json!({"feature": id, "set": {"touching": "one_body"}}),
         },
-    }
+    })
 }
 
 /// The edge each edge pick of fillet or chamfer `id` took in the model before it, with the
@@ -2445,10 +2427,27 @@ pub(crate) fn carry_looks_to_late_pieces(s: &mut Session, before: &solidcraft_do
     !std::sync::Arc::ptr_eq(&design, &s.doc)
 }
 
+/// The bodies `reply` says a step made out of `body` take its physical material and appearance, as
+/// the pieces a cut leaves do; the pieces, each with `body`.
+pub(super) fn carry_looks_to_created(s: &mut Session, reply: &Value, body: &str) -> Vec<(String, String)> {
+    let pieces: Vec<(String, String)> = reply
+        .get("created_bodies")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|piece| *piece != body)
+        .map(|piece| (piece.to_string(), body.to_string()))
+        .collect();
+    carry_looks(s, &pieces);
+    pieces
+}
+
 /// Give each new piece a cut or intersect split off a body (`(piece, body)`) that body's
-/// physical material and appearance, so it is still made of what the body was. A piece that
-/// already has its own (kept under its name from before) keeps it.
-fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
+/// physical material and appearance, so it is still made of what the body was, and whether it adds
+/// mass, its edge lines, triangle edges and collision shape, as a copy takes them (#41593). A piece
+/// that already has its own (kept under its name from before) keeps it.
+pub(super) fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
     let inherited_material = |doc: &solidcraft_doc::Document, from: &str| {
         doc.resolved_body_material(from).filter(|m| *m != solidcraft_doc::DEFAULT_MATERIAL).map(str::to_string)
     };
@@ -2466,6 +2465,10 @@ fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
         (takes_material(&s.doc, piece) && inherited_material(&s.doc, from).is_some())
             || (takes_look(&s.doc, piece) && s.doc.appearances.bodies.contains_key(from))
             || (s.doc.identification_body(piece).is_none() && s.doc.identification_body(from).is_some())
+            || [&s.doc.massless_bodies, &s.doc.edgeless_bodies, &s.doc.triangle_edge_bodies]
+                .into_iter()
+                .any(|set| set.contains(from) && !set.contains(piece))
+            || (!s.doc.collision_shapes.contains_key(piece) && s.doc.collision_shapes.contains_key(from))
     };
     if !pieces.iter().any(|(piece, from)| needs(piece, from)) {
         return;
@@ -2485,12 +2488,20 @@ fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
         {
             doc.appearances.bodies.insert(piece.clone(), look);
         }
+        for set in [&mut doc.massless_bodies, &mut doc.edgeless_bodies, &mut doc.triangle_edge_bodies] {
+            if set.contains(from) {
+                set.insert(piece.clone());
+            }
+        }
+        if let Some(shape) = doc.collision_shapes.get(from).copied() {
+            doc.collision_shapes.entry(piece.clone()).or_insert(shape);
+        }
     }
 }
 
 /// The bodies whose material feature `id`, a join, took into another: those `removed` by it, and a
 /// Combine's tools, which it may keep. Empty for any other feature.
-fn taken_in_by_join(s: &Session, id: u64, before: &solidcraft_doc::ModelState, removed: &[&str]) -> Vec<String> {
+fn taken_in_by_join(s: &Session, id: u64, before: &solidcraft_doc::ModelState, removed: &[String]) -> Vec<String> {
     let Some(f) = s.doc.feature(id) else { return Vec::new() };
     let tools = match &f.kind {
         FeatureKind::Combine { operation: solidcraft_doc::Operation::Join, tools, tool_features, .. } => {
@@ -2501,7 +2512,7 @@ fn taken_in_by_join(s: &Session, id: u64, before: &solidcraft_doc::ModelState, r
         _ if solidcraft_doc::feature_operation(f) == Some(solidcraft_doc::Operation::Join) => Vec::new(),
         _ => return Vec::new(),
     };
-    removed.iter().map(|n| n.to_string()).chain(tools).collect()
+    removed.iter().cloned().chain(tools).collect()
 }
 
 /// A painted face stays painted on the body that now has it: a piece split off its body (`pieces`,
@@ -4857,9 +4868,13 @@ pub(crate) fn and_list(names: &[String], most: usize) -> String {
 /// The distance from `q` to edge `index` of `body` on its exact curve, and the point there:
 /// samples, then a golden-section search between the best one's neighbours.
 pub(crate) fn edge_foot(body: &solidcraft_kernel::Body, index: usize, q: Vec3) -> Option<(f64, Vec3)> {
+    curve_foot(&body.edge_curve(index)?, q).map(|(d, foot, _)| (d, foot))
+}
+
+/// [`edge_foot`] on an edge's curve `c`, with the parameter of the point.
+pub(super) fn curve_foot(c: &solidcraft_kernel::EdgeCurve, q: Vec3) -> Option<(f64, Vec3, f64)> {
     const SAMPLES: usize = 32;
     const STEPS: usize = 40;
-    let c = body.edge_curve(index)?;
     let [t0, t1] = c.interval();
     if !(t0.is_finite() && t1.is_finite()) {
         return None;
@@ -4877,9 +4892,10 @@ pub(crate) fn edge_foot(body: &solidcraft_kernel::Body, index: usize, q: Vec3) -
             lo = a;
         }
     }
-    let foot = c.point((lo + hi) / 2.0)?;
+    let t = (lo + hi) / 2.0;
+    let foot = c.point(t)?;
     let d = foot.dist(q);
-    d.is_finite().then_some((d, foot))
+    d.is_finite().then_some((d, foot, t))
 }
 
 /// What a pick is refused with when `chains` edges are as near to it as each other, `nearest` mm
@@ -5717,7 +5733,16 @@ fn separate_placements(
             "`{from}` was one of several placements of a part. Combining it made it independent: a copy at its placement, `{to}`, unlinked from the part. The other placements keep their link and places."
         );
         let id = s.doc_mut().new_object_id()?;
-        s.doc_mut().notes.push(solidcraft_doc::notes::Note { id, anchor: *anchor, text, hidden: false, component: 0, plane: None, color: None });
+        s.doc_mut().notes.push(solidcraft_doc::notes::Note {
+            id,
+            anchor: *anchor,
+            text,
+            hidden: false,
+            component: 0,
+            plane: None,
+            color: None,
+            requirement: false,
+        });
     }
     Ok((target, tools, done))
 }
@@ -5857,6 +5882,7 @@ pub(crate) fn place_used_parts_apart(
             component: 0,
             plane: None,
             color: None,
+            requirement: false,
         });
         apart.push(PlacedApart { placements, said: IndependentPlacement { part: part_name, copy: copy_name, component: copy, combine, body } });
     }
@@ -5961,7 +5987,10 @@ fn combine(s: &mut Session, p: &Value) -> Result<Value> {
     if bool_(p, "new_component").unwrap_or(false) {
         let name = str_(p, "component_name").map(str::to_string).unwrap_or_else(|| format!("{target} Combined"));
         let c = s.execute("component.create", &json!({"name": name, "activate": false}))?;
-        super::component::transfer_constructor_result(s, &json!({"bodies": [target], "component": c["component"]}))?;
+        // Every piece of it: a cut may leave the target in several bodies.
+        let mut bodies = vec![json!(target)];
+        bodies.extend(out["created_bodies"].as_array().into_iter().flatten().cloned());
+        super::component::transfer_constructor_result(s, &json!({"bodies": bodies, "component": c["component"]}))?;
         out["component"] = c["component"].clone();
     }
     Ok(out)
@@ -7553,6 +7582,31 @@ fn pattern_rect(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(reply)
 }
 
+/// Refuse copies left out of a pattern of components, as making one does: it places every copy, so
+/// the edit would answer ok and leave nothing out. A design that already holds some can still have
+/// its other fields edited.
+pub(super) fn check_component_pattern_skips(s: &Session, id: u64, before: &FeatureKind, after: &FeatureKind, cmd: &str) -> Result<()> {
+    use solidcraft_doc::{PatternAddress, PatternKind, PatternMember};
+    fn exclusions(kind: &FeatureKind) -> Option<(&[PatternAddress], &[PatternMember])> {
+        let FeatureKind::Pattern { pattern, .. } = kind else { return None };
+        match pattern {
+            PatternKind::Rectangular { skip, skip_members, .. }
+            | PatternKind::Circular { skip, skip_members, .. }
+            | PatternKind::Path { skip, skip_members, .. } => Some((skip, skip_members)),
+        }
+    }
+    let (FeatureKind::Pattern { components, features, bodies, .. }, Some(new)) = (after, exclusions(after)) else { return Ok(()) };
+    if (new.0.is_empty() && new.1.is_empty()) || exclusions(before).is_some_and(|old| old == new) {
+        return Ok(());
+    }
+    let places_components = !components.is_empty()
+        || bodies.is_empty() && s.doc.classify_pattern_features(features, s.doc.feature_index(id)).map_err(|e| bad(cmd, e.to_string()))?;
+    if places_components {
+        return Err(bad(cmd, "skipping instances is available for features and bodies"));
+    }
+    Ok(())
+}
+
 const RECTANGULAR_PATTERN: &str = "solid.pattern.rectangular";
 const CIRCULAR_PATTERN: &str = "solid.pattern.circular";
 const PATH_PATTERN: &str = "solid.pattern.path";
@@ -8560,8 +8614,14 @@ impl Session {
             };
             let Some(n) = pl.normal().normalized() else { return Ok(contact) };
             let level = pl.origin.dot(n);
-            // The normal as an axis, when it is one: the exact box reads the reach along it as it is.
-            let axis = [(0, n.x), (1, n.y), (2, n.z)].into_iter().find(|(_, c)| (c.abs() - 1.0).abs() < 1e-12).map(|(i, c)| (i, c.signum()));
+            // Use the box directly only for an axis normal. Even a tiny tilt can
+            // contribute to the plane level far from the origin.
+            let axis = match (n.x, n.y, n.z) {
+                (x, 0.0, 0.0) => Some((0, x)),
+                (0.0, y, 0.0) => Some((1, y)),
+                (0.0, 0.0, z) => Some((2, z)),
+                _ => None,
+            };
             let (low, high) = match axis {
                 Some((i, sign)) => {
                     let bb = b.body.exact_bounds()?;
@@ -9389,21 +9449,12 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Split Body: the pieces past the first, new bodies of their own, take the body's physical
-/// material and appearance, as the pieces a cut leaves do (#30359).
+/// material, appearance and settings, as the pieces a cut leaves do (#30359, #41593).
 fn split_body(s: &mut Session, p: &Value) -> Result<Value> {
     let before = s.model.state();
     let reply = split_body_feature(s, p)?;
     if let Some(body) = str_(p, "body") {
-        let pieces: Vec<(String, String)> = reply
-            .get("created_bodies")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .filter(|piece| *piece != body)
-            .map(|piece| (piece.to_string(), body.to_string()))
-            .collect();
-        carry_looks(s, &pieces);
+        let pieces = carry_looks_to_created(s, &reply, body);
         carry_painted_faces(s, &before, &pieces, &[])?;
     }
     Ok(reply)
@@ -10787,7 +10838,7 @@ pub(super) fn out_of_pick_reach(bounds: &solidcraft_geom::Aabb3, p: Vec3, tolera
 mod body_face_at_tests;
 
 /// The points of a sketch a hole drills at when only the sketch is given.
-fn sketch_hole_points(s: &Session, sketch: u64) -> Vec<String> {
+pub fn sketch_hole_points(s: &Session, sketch: u64) -> Vec<String> {
     let st = s.model.state();
     let Some(ss) = st.sketch(sketch) else { return Vec::new() };
     let mut ends: Vec<usize> = Vec::new();
@@ -11183,7 +11234,7 @@ fn path_edge_points(p: &Value, cmd: &str) -> Result<Vec<Position>> {
 }
 
 /// A sweep's `orientation`, `twist` and `scale` (solid.sweep and surface.sweep), checked: an
-/// orientation the sweep knows, a twist within four turns, an end scale within 0.01…100.
+/// orientation the sweep knows, a twist within 50 turns, an end scale within 0.01…100.
 pub(super) fn sweep_options(s: &Session, p: &Value, cmd: &str) -> Result<(SweepOrientation, Option<Expr>, Option<Expr>)> {
     let orientation = match p.get("orientation") {
         None | Some(Value::Null) => SweepOrientation::Perpendicular,
@@ -11206,7 +11257,7 @@ pub(super) fn sweep_options(s: &Session, p: &Value, cmd: &str) -> Result<(SweepO
             let t = expr(p, "twist").ok_or_else(|| bad(cmd, "`twist` must be an angle or an expression"))?;
             let v = typed_value(&s.doc, &t, Kind::Angle).map_err(|e| bad(cmd, format!("twist: {e}")))?;
             if !(v.is_finite() && v.abs() <= solidcraft_kernel::SweepOptions::MAX_TWIST) {
-                return Err(bad(cmd, "`twist` must be within four turns (1440 deg)"));
+                return Err(bad(cmd, "`twist` must be within 50 turns (18000 deg)"));
             }
             Some(t)
         }
