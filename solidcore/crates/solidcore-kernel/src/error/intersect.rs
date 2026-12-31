@@ -659,6 +659,8 @@ impl IntersectFailure {
 }
 
 impl core::fmt::Display for IntersectFailure {
+    #[cold]
+    #[inline(never)]
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::AbstractLocalSolver => {
@@ -937,6 +939,8 @@ impl crate::SolidError {
     /// fails with `failure`.
     #[must_use]
     #[track_caller]
+    #[cold]
+    #[inline(never)]
     pub fn intersect(operation: &'static str, failure: IntersectFailure) -> Self {
         Failure::new(operation, failure).into_error()
     }
@@ -946,6 +950,8 @@ impl crate::SolidError {
     /// with status [`SM_ERR`].
     #[must_use]
     #[track_caller]
+    #[cold]
+    #[inline(never)]
     pub(crate) fn intersect_uv_polygon_not_in_domain(operation: &'static str) -> Self {
         Self::intersect(operation, IntersectFailure::UvPolygonNotInDomain)
     }

@@ -39,7 +39,7 @@ pub(crate) struct FaceOutline {
     vertices: FaceVertexIndex,
     /// The face's edges, in its order.
     edges: Vec<EdgeId>,
-    /// Whether every vertex and edge box is within the coordinate bound
+    /// Whether every vertex and edge box was read and is within the coordinate bound
     /// ([`super::p3::check_face_coordinates`]).
     within_bound: bool,
     /// The indices for point classifications by all loops and by the outer loop alone.
@@ -53,14 +53,16 @@ impl FaceOutline {
         let vertices = face_vertices(b, f, false, None).ok()?;
         Some(Self {
             face: f,
-            within_bound: super::p3::outline_within_coordinate_bound(k, b, &vertices, &edges),
+            within_bound: super::p3::outline_within_coordinate_bound(k, b, &vertices, &edges)
+                == Some(true),
             vertices: FaceVertexIndex::new(b, f)?,
             edges,
             by_loops: [OnceLock::new(), OnceLock::new()],
         })
     }
 
-    /// Whether every vertex and edge box is within the coordinate bound.
+    /// Whether every vertex and edge box is within the coordinate bound; `false` too where one
+    /// could not be read or its box was cancelled, so a caller then looks at them itself.
     pub(crate) fn within_bound(&self) -> bool {
         self.within_bound
     }
@@ -262,6 +264,43 @@ mod tests {
         for _ in 0..3 {
             assert!(outline(&k, &off, h).is_none());
         }
+    }
+
+    /// An outline made while an edge's box was cancelled does not vouch for the coordinates: the
+    /// next check, not cancelled, still refuses the edge that is too large (#35333).
+    #[test]
+    fn an_outline_made_under_a_cancelled_token_does_not_hide_an_edge_that_is_too_large() {
+        use crate::curve::crv_on_surf::CrvOnSurf;
+        use crate::kernel::CancelToken;
+        use crate::query::face::p3::check_face_coordinates;
+
+        let mut k = Kernel::default();
+        let (mut b, f) = planar_face(&teeth(64));
+        // a line on the face's plane, whose box takes a solve, which asks for cancellation
+        let line = create_line_segment(Point3::new(0.1, 0.1, 0.0), Point3::new(1.0, 1.2e154, 0.0));
+        let plane = b.face(f).unwrap().surface.as_ref().unwrap();
+        let plane = plane.clone_for_evaluation().unwrap();
+        let far = CrvOnSurf::new(&k, Curve::from(line.unwrap()), plane, None, 3).unwrap();
+        let far = Curve::from(far);
+        let e = b.edges().ids().next().unwrap();
+        let edge = b.edge_mut(e).unwrap();
+        edge.interval = far.natural_interval();
+        edge.curve = Some(far);
+
+        let stopped = CancelToken::new();
+        stopped.cancel();
+        k.cancel = Some(stopped);
+        for _ in 0..3 {
+            // (a cancelled box is passed over: the query that follows is cancelled itself)
+            check_face_coordinates(&k, &b, f, "test").unwrap();
+        }
+
+        k.cancel = Some(CancelToken::new());
+        for _ in 0..2 {
+            let refused = check_face_coordinates(&k, &b, f, "test");
+            assert!(format!("{refused:?}").contains("1e150"), "{refused:?}");
+        }
+        assert!(!outline(&k, &b, f).unwrap().within_bound());
     }
 
     /// A point of a face with a kept outline is classified as with every edge looked at, and

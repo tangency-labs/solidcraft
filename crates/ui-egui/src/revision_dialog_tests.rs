@@ -27,7 +27,9 @@ fn on_a_computer_in(locale: &str) {
 fn saved_before_date_formats(h: &mut Harness) {
     let drawing = h.app.session.drawing("test").unwrap();
     let mut saved: serde_json::Value = serde_json::from_str(&drawing.to_json().unwrap()).unwrap();
-    saved["format_pending"].as_array_mut().unwrap().retain(|name| name != "drawing-dates");
+    // Drawing format 35 with the other changes of format 36 in its list: the dates' change alone runs.
+    saved["format"] = json!("solidcraft-drawing/35");
+    saved["format_pending"] = json!(["alternate-unit", "centre-lines-catch-up", "paper-text-messages", "start-alignment"]);
     let older = solidcraft_engine::doc::drawing::Drawing::from_json(&saved.to_string()).unwrap();
     h.app.session.doc_mut().put_drawing(std::sync::Arc::new(older));
     h.frames(3);
