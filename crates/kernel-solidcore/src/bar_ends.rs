@@ -78,8 +78,9 @@ fn made(b: &Body, open: &[usize], wall: f64) -> Result<Option<(Body, History)>> 
         }
         let tops = ends.each_ref().map(|e| e.centre + e.axis * more);
         // Nobody sees this shell's refusal, so it tries no thinner walls for its message.
-        let (shelled, thick) = shell_and_thinner(&long, &tops, wall, ThinnerWalls::Left)?;
-        if !thick.is_empty() {
+        let (shelled, notes) = shell_and_thinner(&long, &tops, wall, ThinnerWalls::Left)?;
+        // A wall thicker than asked or a corner left sharp there would go unsaid here.
+        if notes != solidcraft_kernel_api::ShellNotes::default() {
             return Ok(None);
         }
         let Some(mut hollow) = crate::ops::boolean(&long, &shelled, BoolOp::Cut)? else { return Ok(None) };
