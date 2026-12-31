@@ -10944,6 +10944,8 @@ fn bridged_calls_without_document_act_on_the_tab_this_client_turned_to() {
     let targets = Arc::new(Mutex::new(Vec::<Value>::new()));
     let (app, targeted) = (window.clone(), targets.clone());
     let (addr, _seen) = scripted_app(move |req| {
+        // The app goes away during this one: its connection closes with no reply.
+        assert_ne!(req["params"]["action"], "new", "no reply");
         targeted.lock().unwrap().push(req["params"]["document"].clone());
         let mut w = app.lock().unwrap();
         let (open, shown, made) = &mut *w;
@@ -10977,6 +10979,7 @@ fn bridged_calls_without_document_act_on_the_tab_this_client_turned_to() {
                 json!({"ok": true, "result": {"document_id": shown.clone()}})
             }
             (Some("engine.execute"), Some("file.save")) => json!({"ok": true, "result": {"saved": on}}),
+            (Some("ui.documents"), _) => json!({"ok": false, "error": "no design tab at index 9: 2 open (indices start at 0)"}),
             (Some("document.revision"), _) => json!({"ok": true, "result": {"document_id": shown.clone(), "revision": 1}}),
             (Some("document.selection"), _) => json!({"ok": true, "result": {"selection": null, "document_id": on, "revision": 1}}),
             _ => json!({"ok": true, "result": {}}),
@@ -10997,6 +11000,16 @@ fn bridged_calls_without_document_act_on_the_tab_this_client_turned_to() {
 
     // Naming `document` still targets that tab.
     assert_eq!(tool(&mut s, "save", json!({"document": "first"}))["saved"], "first");
+
+    // A refused switch turned to no tab: the client's tab stays its own.
+    let refused = raw_tool(&mut s, "documents", json!({"action": "switch", "index": 9}));
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    assert_eq!(tool(&mut s, "save", json!({}))["saved"], "made-1");
+
+    // With no reply the app may have turned: the client follows the tab shown.
+    let lost = raw_tool(&mut s, "documents", json!({"action": "new"}));
+    assert_eq!(lost["result"]["isError"], true, "{lost}");
+    assert_eq!(tool(&mut s, "save", json!({}))["saved"], "first");
 
     // An open's reply names no tab, and the file may open behind the tab shown: the client
     // follows the tab shown again, as before, rather than guess.
