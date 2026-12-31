@@ -708,6 +708,8 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut blend_level = app.ui.blend_curve_continuity;
     let dim_orientation = app.tool.as_ref().filter(|t| crate::dim_view::supports_orientation(app, t)).map(|t| t.dimension_orientation);
     let mut chosen_dim_orientation = None;
+    let dim_three_point_angle = app.tool.as_ref().filter(|t| t.kind == crate::tools::Kind::Dimension).map(|t| t.three_point_angle);
+    let mut dim_three_point_angle_clicked = false;
     // Automatic placement of new dimension values (#29994): the first row under More, with or
     // without the Dimension tool, so it never moves and can be set before the tool starts.
     let dim_auto = crate::dim_view::auto_place();
@@ -989,6 +991,20 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             chosen_dim_orientation = choice;
         }
         let dim_controls = orientation_row.map(|(_, area)| area);
+        let mut three_point_row = None;
+        if let Some(on) = dim_three_point_angle {
+            let top = ui.next_widget_position().y;
+            dim_three_point_angle_clicked = crate::ui_kit::checkbox_row_with_help(
+                ui,
+                "dimension_three_point_angle",
+                tr!("sketch.dimension_three_point_angle"),
+                on,
+                tr!("sketch.dimension_three_point_angle_tip"),
+            );
+            let rect = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.min_rect().bottom()).intersect(ui.clip_rect());
+            crate::scenario::publish_target("sketch_palette:dim_three_point_angle", rect);
+            three_point_row = Some(rect);
+        }
         let mut auto_row = None;
         construction =
             crate::ui_kit::checkbox_row(ui, "construction_mode", tr!("ui.palette_construction_mode"), row_types.get(1).copied().unwrap_or(false));
@@ -1063,7 +1079,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         // between them (Construction mode), where a value being typed must not stay open.
         crate::dim_view::set_palette_orientation_rects(
             dim_controls.filter(|r| r.is_positive()),
-            [auto_row, Some(fold)].into_iter().flatten().filter(|r| r.is_positive()).collect(),
+            [three_point_row, auto_row, Some(fold)].into_iter().flatten().filter(|r| r.is_positive()).collect(),
         );
     };
     let mut draw_footer = |ui: &mut egui::Ui| {
@@ -1241,6 +1257,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     if let Some(choice) = chosen_dim_orientation {
         crate::dim_view::set_dimension_orientation(app, choice);
         crate::dim_view::restore_edit_focus(&ctx);
+    }
+    if dim_three_point_angle_clicked && let Some(on) = dim_three_point_angle {
+        crate::dim_view::set_three_point_angle(app, !on);
     }
     if let Some(along_curves) = chosen_surface_along {
         crate::sketch_tools::set_surface_along_curves(along_curves);

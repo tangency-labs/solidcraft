@@ -1999,6 +1999,7 @@ pub fn tool_for(id: &str) -> Option<Tool> {
         spline_handles: Vec::new(),
         brush: Default::default(),
         dimension_orientation: Default::default(),
+        three_point_angle: false,
         radial: None,
     })
 }

@@ -634,6 +634,7 @@ fn dimension_held_points(sk: &Sketch, kind: &ConstraintKind) -> Vec<usize> {
             _ => Vec::new(),
         },
         ConstraintKind::PointLineDistance { l, .. } | ConstraintKind::Angle { a: l, .. } => reference_line_ends(sk, *l),
+        ConstraintKind::AnglePoints { a, vertex, .. } => vec![*vertex, *a],
         _ => Vec::new(),
     }
 }

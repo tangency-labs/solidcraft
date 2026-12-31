@@ -1029,6 +1029,129 @@ fn an_angle_between_two_lines_from_one_point_measures_the_angle_between_them() {
 }
 
 #[test]
+fn three_points_define_an_angle_dimension_at_the_middle_point() {
+    // #10137: three bare points (no lines between them) define an angle at the middle point.
+    let mut s = new_sketch();
+    let p_arm1 = run(&mut s, "sketch.point", json!({"point": [30, 0]}))["created"]["points"][0].as_str().unwrap().to_owned();
+    let p_vertex = run(&mut s, "sketch.point", json!({"point": [0, 0]}))["created"]["points"][0].as_str().unwrap().to_owned();
+    let p_arm2 = run(&mut s, "sketch.point", json!({"point": [0, 30]}))["created"]["points"][0].as_str().unwrap().to_owned();
+    // Fix the vertex and first arm, hold the second arm's radius via distance so the angle drives it cleanly.
+    run(&mut s, "sketch.constraint.fix", json!({"entities": [p_vertex.clone(), p_arm1.clone()]}));
+    run(&mut s, "sketch.dimension", json!({"entities": [p_vertex.clone(), p_arm2.clone()], "value": "30 mm"}));
+    let d = run(&mut s, "sketch.dimension", json!({"entities": [p_arm1.clone(), p_vertex.clone(), p_arm2.clone()], "value": "60 deg"}));
+    assert_eq!(d["type"], "AngularDimension", "{d}");
+    assert_eq!(d["unit"], "deg", "{d}");
+    assert!((d["measured"].as_f64().unwrap() - 60.0).abs() < 1e-5, "{d}");
+    let sk = sketch(&s);
+    let p2_pos = sk.point(sk.resolve_point(&p_arm2).unwrap()).unwrap();
+    assert!((p2_pos.x - 15.0).abs() < 1e-4 && (p2_pos.y - 30.0 * 3.0_f64.sqrt() * 0.5).abs() < 1e-4, "p_arm2 at 60°: {p2_pos:?}");
+
+    // Parameter edit changes the driven angle while holding the vertex and first arm.
+    let param = d["param"].as_str().unwrap().to_owned();
+    run(&mut s, "parameters.change", json!({"name": param, "expression": "120 deg"}));
+    let sk = sketch(&s);
+    let p2_pos = sk.point(sk.resolve_point(&p_arm2).unwrap()).unwrap();
+    assert!((p2_pos.x + 15.0).abs() < 1e-4 && (p2_pos.y - 30.0 * 3.0_f64.sqrt() * 0.5).abs() < 1e-4, "p_arm2 at 120°: {p2_pos:?}");
+
+    // Undo and redo restore the angle cleanly.
+    run(&mut s, "edit.undo", json!({}));
+    let sk = sketch(&s);
+    assert!((sk.point(sk.resolve_point(&p_arm2).unwrap()).unwrap().x - 15.0).abs() < 1e-4);
+    run(&mut s, "edit.redo", json!({}));
+    let sk = sketch(&s);
+    assert!((sk.point(sk.resolve_point(&p_arm2).unwrap()).unwrap().x + 15.0).abs() < 1e-4);
+
+    // Reflex sector via `text_at` and via explicit reflex value without `text_at`, plus driven + named.
+    let mut s2 = new_sketch();
+    let a = run(&mut s2, "sketch.point", json!({"point": [20, 0]}))["created"]["points"][0].as_str().unwrap().to_owned();
+    let v = run(&mut s2, "sketch.point", json!({"point": [0, 0]}))["created"]["points"][0].as_str().unwrap().to_owned();
+    let b = run(&mut s2, "sketch.point", json!({"point": [0, 20]}))["created"]["points"][0].as_str().unwrap().to_owned();
+    let reflex = run(
+        &mut s2,
+        "sketch.dimension",
+        json!({"entities": [a.clone(), v.clone(), b.clone()], "text_at": [-10, -10], "driven": true, "name": "outer_ang"}),
+    );
+    assert_eq!(reflex["driven"], true, "{reflex}");
+    assert!((reflex["measured"].as_f64().unwrap() - 270.0).abs() < 1e-5, "{reflex}");
+
+    // Outer order does not change which point is the vertex (middle pick is always vertex).
+    let mut s3 = new_sketch();
+    let a3 = run(&mut s3, "sketch.point", json!({"point": [0, 20]}))["created"]["points"][0].as_str().unwrap().to_owned();
+    let v3 = run(&mut s3, "sketch.point", json!({"point": [0, 0]}))["created"]["points"][0].as_str().unwrap().to_owned();
+    let b3 = run(&mut s3, "sketch.point", json!({"point": [20, 0]}))["created"]["points"][0].as_str().unwrap().to_owned();
+    let d3 = run(&mut s3, "sketch.dimension", json!({"entities": [a3, v3, b3], "value": "270 deg"}));
+    assert!((d3["measured"].as_f64().unwrap() - 270.0).abs() < 1e-5, "{d3}");
+
+    // Driven fallback on fixed points preserves the selected reflex sector without text_at.
+    let mut s4 = new_sketch();
+    let a4 = run(&mut s4, "sketch.point", json!({"point": [20, 0]}))["created"]["points"][0].as_str().unwrap().to_owned();
+    let v4 = run(&mut s4, "sketch.point", json!({"point": [0, 0]}))["created"]["points"][0].as_str().unwrap().to_owned();
+    let b4 = run(&mut s4, "sketch.point", json!({"point": [0, 20]}))["created"]["points"][0].as_str().unwrap().to_owned();
+    run(&mut s4, "sketch.constraint.fix", json!({"entities": [a4.clone(), v4.clone(), b4.clone()]}));
+    let d4 = run(&mut s4, "sketch.dimension", json!({"entities": [a4, v4, b4], "value": "270 deg", "if_redundant": "driven"}));
+    assert_eq!(d4["driven"], true, "{d4}");
+    assert_eq!(d4["redundant"], true, "{d4}");
+    assert!((d4["measured"].as_f64().unwrap() - 270.0).abs() < 1e-5, "expected 270 deg reflex fallback, got {d4}");
+}
+
+#[test]
+fn three_point_angle_dimension_refusals_leave_sketch_unchanged() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, -10], [20, -10]], "connect": false, "ids": ["l1"]}));
+    let l1 = "l1".to_owned();
+    let p1 = run(&mut s, "sketch.point", json!({"point": [10, 0]}))["created"]["points"][0].as_str().unwrap().to_owned();
+    let p2 = run(&mut s, "sketch.point", json!({"point": [20, 0]}))["created"]["points"][0].as_str().unwrap().to_owned();
+    let p3 = run(&mut s, "sketch.point", json!({"point": [0, 20]}))["created"]["points"][0].as_str().unwrap().to_owned();
+    let p_dup_coord = run(&mut s, "sketch.point", json!({"point": [0, 0]}))["created"]["points"][0].as_str().unwrap().to_owned();
+    let before = sketch(&s).constraints.len();
+
+    for bad_params in [
+        // Non-point entity in 3-entity list
+        json!({"entities": [l1, "origin", p3]}),
+        // Duplicate point id
+        json!({"entities": [p1, "origin", p1]}),
+        // Distinct point coinciding with vertex
+        json!({"entities": [p_dup_coord, "origin", p3]}),
+        // Both arms on the same ray from the vertex (0°)
+        json!({"entities": [p1, "origin", p2]}),
+        // Non-angle explicit type
+        json!({"entities": [p2, "origin", p3], "type": "distance"}),
+        // Four entities
+        json!({"entities": [p1, "origin", p2, p3]}),
+    ] {
+        assert!(s.execute("sketch.dimension", &bad_params).is_err(), "expected refusal for {bad_params}");
+    }
+    assert_eq!(sketch(&s).constraints.len(), before, "refusals leave sketch constraints unchanged");
+
+    // Short fixed arms must not hide a large angular mismatch under the solver tolerance.
+    let mut s_short = new_sketch();
+    let sa = run(&mut s_short, "sketch.point", json!({"point": [1e-6, 0.0]}))["created"]["points"][0].as_str().unwrap().to_owned();
+    let sv = run(&mut s_short, "sketch.point", json!({"point": [0.0, 0.0]}))["created"]["points"][0].as_str().unwrap().to_owned();
+    let sb = run(&mut s_short, "sketch.point", json!({"point": [0.0, 1e-6]}))["created"]["points"][0].as_str().unwrap().to_owned();
+    run(&mut s_short, "sketch.constraint.fix", json!({"entities": [sa.clone(), sv.clone(), sb.clone()]}));
+    assert!(
+        s_short.execute("sketch.dimension", &json!({"entities": [sa.clone(), sv.clone(), sb.clone()], "value": "60 deg"})).is_err(),
+        "short fixed arms at 90 deg must refuse a conflicting 60 deg target"
+    );
+    let ok_short = run(&mut s_short, "sketch.dimension", json!({"entities": [sa, sv, sb], "value": "90 deg", "if_redundant": "driven"}));
+    assert!((ok_short["measured"].as_f64().unwrap() - 90.0).abs() < 1e-4, "{ok_short}");
+
+    // A 3D sketch still rejects unsupported three-operand input without adding a constraint.
+    let mut s3d = new_sketch();
+    run(&mut s3d, "sketch.options", json!({"sketch_3d": true}));
+    let line3d = run(&mut s3d, "sketch.line3d", json!({"points": [[0, 0, 10], [20, 0, 10]]}));
+    let wire_id = line3d["curves"][0].as_str().unwrap();
+    let pt3d_a = format!("{wire_id}.start");
+    let pt3d_b = format!("{wire_id}.end");
+    let before_3d = sketch(&s3d).wire_constraints.len();
+    assert!(
+        s3d.execute("sketch.dimension", &json!({"entities": [pt3d_a, "xy", pt3d_b]})).is_err(),
+        "3D sketch must refuse three-operand dimension input"
+    );
+    assert_eq!(sketch(&s3d).wire_constraints.len(), before_3d, "refused 3D three-operand call leaves constraints unchanged");
+}
+
+#[test]
 fn symmetry_moves_a_free_line_between_two_fixed_lines() {
     // #1796: with both mirrored lines fixed, the symmetry line between them (a free construction
     // line) is the one to move; it was refused as "neither entity can move".

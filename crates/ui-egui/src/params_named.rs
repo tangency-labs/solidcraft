@@ -159,6 +159,7 @@ pub(super) fn measure(sketch: &solidcraft_engine::sketch::Sketch, kind: &solidcr
         C::Diameter { c, .. } => ("parameters.redesign.diameter", curve(*c)),
         C::LineAngle { l: c, .. } | C::ArcSweep { c, .. } => ("parameters.redesign.angle", curve(*c)),
         C::Angle { a, b, .. } => ("parameters.redesign.angle", format!("{}, {}", curve(*a), curve(*b))),
+        C::AnglePoints { a, vertex, b, .. } => ("parameters.redesign.angle", format!("{}, {}, {}", point(*a), point(*vertex), point(*b))),
         C::PointLineDistance { p, l: c, .. } | C::PointCircleDistance { p, c, .. } => {
             ("parameters.redesign.distance", format!("{}, {}", point(*p), curve(*c)))
         }

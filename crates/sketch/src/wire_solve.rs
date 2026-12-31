@@ -1610,7 +1610,15 @@ impl Sketch {
         self.constraints
             .iter()
             .filter(|c| c.driven)
-            .filter_map(|c| c.driven_param.as_deref().map(|name| (c.id.as_str(), name, c.kind.value(), c.kind.is_angle())))
+            .filter_map(|c| {
+                c.driven_param.as_deref().map(|name| {
+                    let measured = match c.kind {
+                        crate::ConstraintKind::AnglePoints { a, vertex, b, .. } => crate::solver::measure_angle_points(self, a, vertex, b),
+                        _ => c.kind.value(),
+                    };
+                    (c.id.as_str(), name, measured, c.kind.is_angle())
+                })
+            })
             .chain(
                 self.wire_constraints
                     .iter()

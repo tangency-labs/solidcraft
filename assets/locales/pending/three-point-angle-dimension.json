@@ -1,0 +1,42 @@
+{
+  "en": {
+    "sketch.dimension_pick_hint": "Pick one edge, two entities, or three points, then place the dimension",
+    "sketch.dimension_three_point_angle": "Three-point angle",
+    "sketch.dimension_three_point_angle_tip": "Pick three sketch points to dimension the angle at the middle point, without needing lines between them."
+  },
+  "ar": {
+    "sketch.dimension_pick_hint": "اختر حافة واحدة أو كيانين أو ثلاث نقاط، ثم ضع البُعد",
+    "sketch.dimension_three_point_angle": "زاوية من ثلاث نقاط",
+    "sketch.dimension_three_point_angle_tip": "اختر ثلاث نقاط في الرسم لتحديد بُعد الزاوية عند النقطة الوسطى دون الحاجة إلى خطوط بينها."
+  },
+  "de": {
+    "sketch.dimension_pick_hint": "Eine Kante, zwei Elemente oder drei Punkte wählen und dann die Bemaßung platzieren",
+    "sketch.dimension_three_point_angle": "Dreipunktwinkel",
+    "sketch.dimension_three_point_angle_tip": "Drei Skizzenpunkte wählen, um den Winkel am mittleren Punkt zu bemaßen, ohne Linien dazwischen."
+  },
+  "he": {
+    "sketch.dimension_pick_hint": "בחרו קצה אחד, שתי ישויות או שלוש נקודות, ואז מקמו את המידה",
+    "sketch.dimension_three_point_angle": "זווית משלוש נקודות",
+    "sketch.dimension_three_point_angle_tip": "בחרו שלוש נקודות סקיצה כדי למדוד את הזווית בנקודה האמצעית, ללא צורך בקווים ביניהן."
+  },
+  "ja": {
+    "sketch.dimension_pick_hint": "エッジ1つ、エンティティ2つ、または点3つを選択してから寸法を配置してください",
+    "sketch.dimension_three_point_angle": "3点角度",
+    "sketch.dimension_three_point_angle_tip": "スケッチ上の3点を選び、線分なしで中央の点の角度寸法を付けます。"
+  },
+  "ko": {
+    "sketch.dimension_pick_hint": "모서리 1개, 요소 2개 또는 점 3개를 선택한 다음 치수를 배치하세요",
+    "sketch.dimension_three_point_angle": "세 점 각도",
+    "sketch.dimension_three_point_angle_tip": "스케치의 세 점을 선택해 선 없이 가운데 점의 각도 치수를 지정합니다."
+  },
+  "vi": {
+    "sketch.dimension_pick_hint": "Chọn một cạnh, hai đối tượng hoặc ba điểm, rồi đặt kích thước",
+    "sketch.dimension_three_point_angle": "Góc qua ba điểm",
+    "sketch.dimension_three_point_angle_tip": "Chọn ba điểm phác thảo để ghi kích thước góc tại điểm ở giữa mà không cần đường nối."
+  },
+  "zh": {
+    "sketch.dimension_pick_hint": "选择一条边、两个实体或三个点，然后放置尺寸",
+    "sketch.dimension_three_point_angle": "三点角度",
+    "sketch.dimension_three_point_angle_tip": "选取三个草图点，无需连线即可标注中间点处的角度。"
+  }
+}

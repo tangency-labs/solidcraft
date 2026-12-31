@@ -301,6 +301,10 @@ pub struct Tool {
     /// Orientation mode chosen for the Sketch Dimension tool before placing (#26398): Auto follows
     /// the cursor; Aligned, Horizontal, or Vertical forces that constraint kind.
     pub dimension_orientation: crate::dim_view::DimensionOrientation,
+    /// Opt-in three-point angle mode for the Sketch Dimension tool (#10137): wait for three point
+    /// picks and dimension the angle at the middle point without changing default two-point
+    /// distance placement.
+    pub three_point_angle: bool,
     /// A circle or arc tool's size box is a diameter (`Some(true)`) or a radius, as the placement
     /// menu's switch left it; `None` keeps the tool's own.
     pub radial: Option<bool>,
@@ -380,6 +384,7 @@ impl Tool {
             rotatable: crate::sketch_dims::last_rectangle_rotatable(),
             spline_degree: 3,
             dimension_orientation: Default::default(),
+            three_point_angle: false,
             radial: None,
             preselected: false,
             finished: false,
@@ -961,43 +966,62 @@ fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                             })
                     })
             });
-            let hit = midpoint
-                .as_deref()
-                .and_then(|id| id.strip_prefix("mid:"))
-                .map(|id| (id.to_string(), true, true))
-                .or_else(|| {
-                    hits.iter().find_map(|h| match h {
-                        Hit::SketchPoint { sketch, id, .. } if Some(*sketch) == app.session.active_sketch => Some((id.clone(), false, true)),
-                        Hit::SketchCurve { sketch, id, straight, .. } if Some(*sketch) == app.session.active_sketch => {
-                            Some((id.clone(), true, *straight))
-                        }
-                        Hit::Axis { name, .. } => sketch_axis_of(app, name).map(|a| (a.to_string(), true, true)),
-                        _ => None,
+            let max_picks = if tool.three_point_angle { 3 } else { 2 };
+            let hit = if tool.three_point_angle {
+                midpoint
+                    .as_deref()
+                    .map(|id| (id.to_string(), false, true))
+                    .or_else(|| {
+                        hits.iter().find_map(|h| match h {
+                            Hit::SketchPoint { sketch, id, .. } if Some(*sketch) == app.session.active_sketch => Some((id.clone(), false, true)),
+                            _ => None,
+                        })
                     })
-                })
-                .or_else(|| {
-                    // With nothing of the sketch under the cursor, a body's edge or vertex may be
-                    // measured too (#7912): the command projects it into the sketch. An edge is a
-                    // length of its own; a vertex waits for the entity it is measured against.
-                    hits.iter().find_map(|h| match h {
-                        Hit::Edge { .. } => crate::sketch_tools::model_ref(app, h).map(|r| (r.to_string(), true, false)),
-                        Hit::Vertex { .. } => crate::sketch_tools::model_ref(app, h).map(|r| (r.to_string(), false, false)),
-                        // An origin axis is projected too; it has no length of its own, so it
-                        // waits for the entity measured to it (a line's distance to the axis).
-                        // Only while the dimension takes another pick: once it has two, a click
-                        // on an axis places the dimension as a click on empty space does.
-                        Hit::Axis { name, .. } if matches!(name.as_str(), "X" | "Y" | "Z") && tool.picks.len() < 2 => {
-                            Some((json!({"axis": name}).to_string(), false, false))
-                        }
-                        _ => None,
+                    .or_else(|| {
+                        hits.iter().find_map(|h| match h {
+                            Hit::Vertex { .. } => crate::sketch_tools::model_ref(app, h).map(|r| (r.to_string(), false, false)),
+                            _ => None,
+                        })
                     })
-                })
-                // A plane seen edge-on waits in the same way (#7705).
-                .or_else(|| {
-                    let line = if tool.picks.len() < 2 { plane_line_pick(app, &tool, proj, pos, &hits) } else { None };
-                    line.map(|id| (id, false, false))
-                });
-            let fresh = |tool: &Tool, id: &String| !tool.picks.contains(id) && tool.picks.len() < 2;
+            } else {
+                midpoint
+                    .as_deref()
+                    .and_then(|id| id.strip_prefix("mid:"))
+                    .map(|id| (id.to_string(), true, true))
+                    .or_else(|| {
+                        hits.iter().find_map(|h| match h {
+                            Hit::SketchPoint { sketch, id, .. } if Some(*sketch) == app.session.active_sketch => Some((id.clone(), false, true)),
+                            Hit::SketchCurve { sketch, id, straight, .. } if Some(*sketch) == app.session.active_sketch => {
+                                Some((id.clone(), true, *straight))
+                            }
+                            Hit::Axis { name, .. } => sketch_axis_of(app, name).map(|a| (a.to_string(), true, true)),
+                            _ => None,
+                        })
+                    })
+                    .or_else(|| {
+                        // With nothing of the sketch under the cursor, a body's edge or vertex may be
+                        // measured too (#7912): the command projects it into the sketch. An edge is a
+                        // length of its own; a vertex waits for the entity it is measured against.
+                        hits.iter().find_map(|h| match h {
+                            Hit::Edge { .. } => crate::sketch_tools::model_ref(app, h).map(|r| (r.to_string(), true, false)),
+                            Hit::Vertex { .. } => crate::sketch_tools::model_ref(app, h).map(|r| (r.to_string(), false, false)),
+                            // An origin axis is projected too; it has no length of its own, so it
+                            // waits for the entity measured to it (a line's distance to the axis).
+                            // Only while the dimension takes another pick: once it has two, a click
+                            // on an axis places the dimension as a click on empty space does.
+                            Hit::Axis { name, .. } if matches!(name.as_str(), "X" | "Y" | "Z") && tool.picks.len() < 2 => {
+                                Some((json!({"axis": name}).to_string(), false, false))
+                            }
+                            _ => None,
+                        })
+                    })
+                    // A plane seen edge-on waits in the same way (#7705).
+                    .or_else(|| {
+                        let line = if tool.picks.len() < 2 { plane_line_pick(app, &tool, proj, pos, &hits) } else { None };
+                        line.map(|id| (id, false, false))
+                    })
+            };
+            let fresh = |tool: &Tool, id: &String| !tool.picks.contains(id) && tool.picks.len() < max_picks;
             // Where on a circle or arc it was clicked chooses its near or far edge (#26202): only
             // a click that adds it to the dimension, not one that places the text of a dimension
             // whose picks are already made, nor one once its value is being typed.
@@ -1017,9 +1041,22 @@ fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
             let typed = crate::dim_view::live();
             // A model edge or vertex (or another sketch's curve) joins as its projection, but a
             // click that only places the text of a dimension being typed projects nothing.
-            let joins = typed.is_none_or(|typed| !typed) && tool.picks.len() < 2;
+            let joins = typed.is_none_or(|typed| !typed) && tool.picks.len() < max_picks;
             let hit = hit.or_else(|| {
-                let (id, curve) = if joins { project_pick(app, &hits)? } else { return None };
+                let (id, curve) = if joins {
+                    if tool.three_point_angle {
+                        let point_hits: Vec<Hit> =
+                            hits.iter().filter(|h| matches!(h, Hit::Vertex { .. } | Hit::SketchPoint { .. })).cloned().collect();
+                        project_pick(app, &point_hits)?
+                    } else {
+                        project_pick(app, &hits)?
+                    }
+                } else {
+                    return None;
+                };
+                if tool.three_point_angle && curve {
+                    return None;
+                }
                 // The side of another sketch's circle that was clicked counts as one of this sketch.
                 if curve
                     && fresh(&tool, &id)
@@ -1062,20 +1099,32 @@ fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                         }
                     }
                 }
-            } else if let Some((id, curve, midpoint_target)) = hit {
+            } else if let Some((id, curve, midpoint_target)) = hit
+                && (fresh(&tool, &id) || tool.picks.len() < max_picks)
+            {
                 if fresh(&tool, &id) {
                     tool.picks = dimension_picks(&tool, id, midpoint.as_deref(), midpoint_target);
-                    if let Some(midpoint) = midpoint {
+                    if let Some(ref midpoint) = midpoint {
                         tool.point_picks.push(json!(midpoint));
                     }
-                    // As soon as the picks determine a dimension (one line, circle or arc, or a
-                    // second entity), its value takes the keyboard: D, click, type. A pick that
-                    // doesn't keeps the place-first flow; placing reports why.
-                    if curve || tool.picks.len() == 2 {
-                        let _ = crate::dim_view::begin_live(app, tool.picks.clone(), Some(pos), tool.dimension_orientation);
+                    // As soon as the picks determine a dimension (one line, circle or arc, a
+                    // second entity, or a third point in three-point angle mode), its value takes
+                    // the keyboard: D, click, type. A pick that doesn't keeps the place-first
+                    // flow; placing reports why.
+                    let ready_for_live = if tool.three_point_angle { tool.picks.len() == 3 } else { curve || tool.picks.len() == 2 };
+                    if ready_for_live
+                        && let Err(error) = crate::dim_view::begin_live(app, tool.picks.clone(), Some(pos), tool.dimension_orientation)
+                        && tool.three_point_angle
+                    {
+                        tool.picks.pop();
+                        if midpoint.is_some() {
+                            tool.point_picks.pop();
+                        }
+                        app.set_status(error, true);
                     }
                 }
             } else if !tool.picks.is_empty()
+                && (!tool.three_point_angle || tool.picks.len() == 3)
                 && let Some((at, _)) = crate::sketch_tools::without_cloud_snap(|| sketch_point_at(app, proj, pos))
             {
                 crate::sketch_tools::clear_snap();
@@ -1099,8 +1148,13 @@ fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
 }
 
 /// A single edge still measures its length; a second pick uses the snapped midpoints.
+/// In three-point angle mode, every pick is stored directly as a point or `mid:<line>`.
 fn dimension_picks(tool: &Tool, id: String, midpoint: Option<&str>, midpoint_target: bool) -> Vec<String> {
     let mut picks = tool.picks.clone();
+    if tool.three_point_angle {
+        picks.push(midpoint.map(str::to_string).unwrap_or(id));
+        return picks;
+    }
     if midpoint_target
         && picks.len() == 1
         && let Some(midpoint) = tool.point_picks.first().and_then(Value::as_str)
@@ -1533,20 +1587,23 @@ pub(crate) fn seed_constraint_preselection(app: &SolveApp, tool: &mut Tool) -> b
     true
 }
 
-/// Move 1 or 2 valid dimension operands from the current selection into `tool.picks`.
+/// Move 1 to 3 valid dimension operands from the current selection into `tool.picks`.
+/// Three selected entities are accepted only when all three are distinct sketch points
+/// (a three-point angle at the middle point, #10137).
 pub(crate) fn seed_dimension_preselection(app: &SolveApp, tool: &mut Tool) -> bool {
     use solidcraft_engine::Sel::{Axis, SketchCurve, SketchPoint};
     let selection = &app.session.selection;
-    if !(1..=2).contains(&selection.len()) {
+    if !(1..=3).contains(&selection.len()) {
         return false;
     }
     let active = app.session.active_sketch;
+    let three_points = selection.len() == 3;
     let mut picks = Vec::with_capacity(selection.len());
     for sel in selection {
         let Some(id) = (match sel {
-            SketchCurve { id, sketch: s } if s.is_none_or(|sid| Some(sid) == active) => Some(id.clone()),
             SketchPoint { id } => Some(id.clone()),
-            Axis { name, .. } => sketch_axis_of(app, name).map(str::to_string),
+            SketchCurve { id, sketch: s } if !three_points && s.is_none_or(|sid| Some(sid) == active) => Some(id.clone()),
+            Axis { name, .. } if !three_points => sketch_axis_of(app, name).map(str::to_string),
             _ => None,
         }) else {
             return false;
@@ -1697,7 +1754,8 @@ fn own_axis(app: &SolveApp, name: &str) -> Option<&'static str> {
 pub(crate) fn pick_axis_from_browser(app: &mut SolveApp, name: &str, feature: Option<u64>) -> bool {
     let Some(mut tool) = app.tool.take() else { return false };
     // A dimension measures the axis's projection against the other pick, as a click in the view does.
-    if matches!(tool.kind, Kind::Dimension) && matches!(name, "X" | "Y" | "Z") && tool.picks.len() < 2 {
+    // Three-point angle mode accepts only sketch points, so origin axes from the browser stay ignored.
+    if matches!(tool.kind, Kind::Dimension) && !tool.three_point_angle && matches!(name, "X" | "Y" | "Z") && tool.picks.len() < 2 {
         let id = json!({"axis": name}).to_string();
         // A value already typed into the open dimension is kept: the axis joins only before
         // anything is typed, as a second pick in the view does.
