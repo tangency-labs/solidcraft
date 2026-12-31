@@ -2132,7 +2132,8 @@ impl Sketch {
     /// id from outside the link: an offset's sources, a feature's profile loop. Folding them
     /// into one circle loses the second half and everything built on it (#18250), so a saved
     /// link keeps its halves. `None` when no circle is kept in pieces. With them comes, for each
-    /// curve of the link, which of the answered ones it is, where it is one of those arcs.
+    /// curve of the link, which of the answered ones it is, where it is one of those arcs and the
+    /// holes can be told apart.
     fn saved_halves(&self, id: &str, geom: &[LinkGeom]) -> Option<(Vec<LinkGeom>, Vec<Option<usize>>)> {
         // The link's arcs by centre point and radius: (centre, centre at, radius, arcs as
         // (from, to, place among the link's curves), total sweep).
@@ -2163,7 +2164,7 @@ impl Sketch {
         }
         let circles: Vec<usize> = geom.iter().enumerate().filter(|(_, g)| matches!(g, LinkGeom::Circle(..))).map(|(i, _)| i).collect();
         let mut pieces: std::collections::BTreeMap<usize, Vec<(LinkGeom, usize)>> = std::collections::BTreeMap::new();
-        let mut placed = std::collections::BTreeSet::new();
+        let mut placed = std::collections::BTreeMap::new();
         let mut moved: Vec<usize> = (0..groups.len()).collect();
         // Every circle still about its old centre first, then those that clearly moved, then a circle
         // that is the only one of its size to have moved: it goes to the nearest hole left over.
@@ -2201,7 +2202,7 @@ impl Sketch {
                     let others: Vec<Vec2> = groups
                         .iter()
                         .enumerate()
-                        .filter(|(j, o)| *j != k && !placed.contains(j) && (o.2 - g.2).abs() <= tol)
+                        .filter(|(j, o)| *j != k && !placed.contains_key(j) && (o.2 - g.2).abs() <= tol)
                         .map(|(_, o)| o.1)
                         .collect();
                     if pass == Pass::Moved {
@@ -2225,7 +2226,7 @@ impl Sketch {
                 let arcs: Option<Vec<_>> = g.3.iter().map(|(a, b, place)| Some((LinkGeom::Arc { c, a: on(*a)?, b: on(*b)? }, *place))).collect();
                 if let Some(arcs) = arcs {
                     pieces.entry(at).or_insert(arcs);
-                    placed.insert(k);
+                    placed.insert(k, at);
                 }
             }
         }
@@ -2244,6 +2245,38 @@ impl Sketch {
                 }
                 split.push(arc);
             }
+        }
+        // Which circle is which is told only where every one saved as halves, and every whole one as
+        // large as one of those, kept its size and has not moved or has one of that size clearly
+        // nearest to it, and none of another size nearer: of holes that moved together one can come
+        // close to where another was, the rim of a ring can become as large as its hole, and two holes
+        // can trade their sizes.
+        let whole = held.iter().filter_map(|&i| match self.curves.get(i)?.kind {
+            CurveKind::Circle { c, r } if groups.iter().any(|g| (g.2 - r).abs() <= 1e-6 * (1.0 + r)) => Some((self.point(c)?, r, None)),
+            _ => None,
+        });
+        let was: Vec<(Vec2, f64, Option<usize>)> = groups.iter().enumerate().map(|(k, g)| (g.1, g.2, placed.get(&k).copied())).chain(whole).collect();
+        let fresh: Vec<(usize, Vec2, f64)> = geom
+            .iter()
+            .enumerate()
+            .filter_map(|(i, g)| match g {
+                LinkGeom::Circle(c, r) => Some((i, *c, *r)),
+                _ => None,
+            })
+            .collect();
+        let told = was.iter().enumerate().all(|(k, &(centre, radius, at))| {
+            let tol = 1e-6 * (1.0 + radius);
+            let of_size: Vec<(usize, Vec2)> = fresh.iter().filter(|x| (x.2 - radius).abs() <= tol).map(|x| (x.0, x.1)).collect();
+            if of_size.iter().any(|(i, c)| c.dist(centre) <= tol && at.is_none_or(|at| at == *i)) {
+                return true;
+            }
+            let others: Vec<Vec2> = was.iter().enumerate().filter(|(j, o)| *j != k && (o.1 - radius).abs() <= tol).map(|(_, o)| o.0).collect();
+            let Some(i) = clearly_nearest(centre, &of_size, &others) else { return false };
+            let moved = of_size.iter().find(|x| x.0 == i).map_or(0.0, |x| x.1.dist(centre));
+            at.is_none_or(|at| at == i) && fresh.iter().all(|x| x.1.dist(centre) + tol >= moved)
+        });
+        if !told {
+            now.fill(None);
         }
         Some((split, now))
     }
