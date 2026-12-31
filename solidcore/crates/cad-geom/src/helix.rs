@@ -14,7 +14,11 @@
 //! asked for (or the turns a pitch would give) is a target, and the helix takes the number of
 //! turns nearest it that ends at the end angle. [`HelixPlacement`] gives the turns and pitch made.
 
+use cad_values::Vec3;
+
+use crate::axis_geom::Orbit;
 use crate::det::DetMath;
+use crate::vec_geom::Vec3Geom;
 use crate::vector::{add, cross, dot, scaled, sub, unit};
 
 /// The most turns asked for, before the kernel's own bound on the turns of one curve.
@@ -208,6 +212,28 @@ pub fn angle_reference(axis: [f64; 3]) -> Option<[f64; 3]> {
     unit(sub(best, scaled(k, dot(best, k))))
 }
 
+/// The directions at zero and a quarter turn about the helix surface's unit axis.
+#[must_use]
+pub fn angle_axes(axis: [f64; 3]) -> Option<[[f64; 3]; 2]> {
+    let x = angle_reference(axis)?;
+    Some([x, cross(axis, x)])
+}
+
+/// A coil's start angle is measured from the projection of its local X, even when
+/// another component supplies the axis. Within a microradian of X or −X the coil
+/// uses the axis's own perpendicular instead.
+#[must_use]
+pub fn coil_angle_axes(axis: Vec3) -> Option<[Vec3; 2]> {
+    let k = axis.normalized()?;
+    if k.cross(Vec3::X).len() > 1e-6 {
+        let orbit = Orbit::of(Vec3::X, Vec3::ZERO, k)?;
+        Some([orbit.x, orbit.y])
+    } else {
+        let x = k.any_perp();
+        Some([x, k.cross(x)])
+    }
+}
+
 /// The extent along the unit `axis` from `origin` of `points`: the least and the most distance
 /// along it. `None` with no points, or a point that is not finite.
 #[must_use]
@@ -282,8 +308,7 @@ pub fn place_helix(ask: &HelixAsk) -> Result<HelixPlacement, HelixRefusal> {
         return Err(HelixRefusal::Surface);
     }
     let k = unit(surface.axis).ok_or(HelixRefusal::Surface)?;
-    let x_ref = angle_reference(k).ok_or(HelixRefusal::Surface)?;
-    let y_ref = cross(k, x_ref);
+    let [x_ref, y_ref] = angle_axes(k).ok_or(HelixRefusal::Surface)?;
     let wants_turns = matches!(ask.input, HelixInput::Turns | HelixInput::TurnsAndPitch);
     let wants_pitch = matches!(ask.input, HelixInput::Pitch | HelixInput::TurnsAndPitch);
     if wants_turns && !(ask.turns.is_finite() && ask.turns > 0.0 && ask.turns <= MAX_HELIX_TURNS) {
@@ -460,6 +485,20 @@ mod tests {
         // X: Y and Z tie, Y is first.
         assert_eq!(angle_reference([1.0, 0.0, 0.0]), Some([0.0, 1.0, 0.0]));
         assert_eq!(angle_reference([0.0, 0.0, 0.0]), None);
+    }
+
+    #[test]
+    fn a_coil_projects_local_x_while_a_helix_uses_the_least_aligned_axis() {
+        let axis = Vec3::new(3.0, 0.0, 4.0);
+        let [x, y] = coil_angle_axes(axis).unwrap();
+        assert!(near3(x.into(), [0.8, 0.0, -0.6]));
+        assert!(near3(y.into(), [0.0, 1.0, 0.0]));
+        let [x, y] = angle_axes([0.6, 0.0, 0.8]).unwrap();
+        assert!(near3(x, [0.0, 1.0, 0.0]));
+        assert!(near3(y, [-0.8, 0.0, 0.6]));
+        assert_eq!(coil_angle_axes(Vec3::X), Some([Vec3::Z, -Vec3::Y]));
+        assert_eq!(coil_angle_axes(-Vec3::X), Some([-Vec3::Z, -Vec3::Y]));
+        assert_eq!(coil_angle_axes(Vec3::ZERO), None);
     }
 
     #[test]

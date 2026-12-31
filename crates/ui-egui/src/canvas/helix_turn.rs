@@ -6,14 +6,13 @@ use crate::dialogs::{Dialog, Kind};
 use crate::dialogs_surface::Surf;
 use crate::ui_kit::BackingTooltipExt as _;
 use crate::viewport::Proj;
-use cad_geom::det::DetMath;
-use cad_geom::helix::{HelixAsk, HelixEnd, angle_reference, place_helix};
+use cad_geom::dimension::screen_distance;
+use cad_geom::helix::{HelixAsk, HelixEnd, angle_axes, coil_angle_axes, place_helix};
 use cad_values::Vec3;
 use egui::{Id, Rect, Stroke};
 use serde_json::{Value, json};
 use solidcraft_engine::doc::expr::{Kind as ValueKind, definition};
 use solidcraft_engine::doc::{Mat, apply_point, apply_vector, mat_inverse};
-use solidcraft_engine::geom::prelude::*;
 use std::f64::consts::PI;
 
 const START: &str = "helix_start";
@@ -148,7 +147,7 @@ struct Ring {
 
 impl Ring {
     fn at(self, angle: f64) -> Vec3 {
-        self.centre + (self.x * angle.det_cos() + self.y * angle.det_sin()) * self.radius
+        cad_geom::torus_view::circle_point(self.centre, self.x, self.y, self.radius, angle)
     }
 }
 
@@ -190,10 +189,8 @@ fn helix(app: &SolveApp, ctx: &egui::Context, d: &Dialog) -> Option<(Ring, Ring)
         ask.end = HelixEnd::Angle(a);
     }
     let placed = place_helix(&ask).ok()?;
-    let x = Vec3::from(angle_reference(ask.surface.axis)?);
-    let y = Vec3::from(ask.surface.axis).cross(x);
-    let row = |[x, y, z, _]: [f64; 4]| Vec3::new(x, y, z);
-    let base = row(placed.matrix[3]);
+    let [x, y] = angle_axes(ask.surface.axis)?.map(Vec3::from);
+    let centre_at = |height| apply_point(&placed.matrix, Vec3::new(0.0, 0.0, height));
     let ring = |centre, radius, degrees| Ring {
         centre: apply_point(&frame, centre),
         x: apply_vector(&frame, x),
@@ -202,20 +199,18 @@ fn helix(app: &SolveApp, ctx: &egui::Context, d: &Dialog) -> Option<(Ring, Ring)
         degrees,
     };
     Some((
-        ring(base, placed.radius_start, start.unwrap_or_default()),
-        ring(base + row(placed.matrix[2]) * placed.height, placed.radius_end, end.unwrap_or_default()),
+        ring(centre_at(0.0), placed.radius_start, start.unwrap_or_default()),
+        ring(centre_at(placed.height), placed.radius_end, end.unwrap_or_default()),
     ))
 }
 
 fn coil(app: &SolveApp, d: &Dialog) -> Option<Ring> {
     let (centre, axis, frame, radius) = crate::place_gizmo::primitive::sizes::coil_start(app, d)?;
-    // The feature projects its own X axis, even for an axis picked on another part.
-    let axis = apply_vector(&mat_inverse(&frame)?, axis).normalized()?;
-    let x = if axis.cross(Vec3::X).len() > 1e-6 { (Vec3::X - axis * axis.dot(Vec3::X)).normalized()? } else { axis.any_perp() };
+    let [x, y] = coil_angle_axes(apply_vector(&mat_inverse(&frame)?, axis))?;
     let raw = text(d, COIL)?;
     let raw = pending(d, COIL).map_or(raw, |(_, v)| v);
     let degrees = crate::length_input::eval(&app.session.doc, raw, ValueKind::Angle).ok()?.to_degrees();
-    degrees.is_finite().then(|| Ring { centre, x: apply_vector(&frame, x), y: apply_vector(&frame, axis.cross(x)), radius, degrees })
+    degrees.is_finite().then(|| Ring { centre, x: apply_vector(&frame, x), y: apply_vector(&frame, y), radius, degrees })
 }
 
 struct View<'a> {
@@ -230,7 +225,8 @@ impl View<'_> {
         let boundary = (ring.degrees % 360.0).to_radians();
         let actual = self.proj.to_screen(ring.at(boundary))?;
         let centre = self.proj.to_screen(ring.centre)?;
-        let radial = actual.distance(centre);
+        let screen = |p: egui::Pos2| [f64::from(p.x), f64::from(p.y)];
+        let radial = screen_distance(screen(actual), screen(centre)) as f32;
         let id = Id::unique(("sc_rotator", key));
         let ctx = self.ui.ctx().clone();
         let held = crate::motion::primary_dragging(&ctx, id);
@@ -244,7 +240,9 @@ impl View<'_> {
         if radial > 0.1 {
             let size = ring.radius;
             let minimum = if key == COIL { spacing } else { 0.0 };
-            for step in 0..=8 {
+            let steps = ((self.proj.rect.width() + self.proj.rect.height()) / spacing).ceil() as usize;
+            let mut found = false;
+            for step in 0..=steps {
                 let shift = spacing * step as f32;
                 let distance = radial.max(minimum);
                 let free = [distance + shift, distance - shift].into_iter().find_map(|r| {
@@ -257,10 +255,13 @@ impl View<'_> {
                         .then_some((trial, pos))
                 });
                 if let Some((trial, pos)) = free {
-                    ring = trial;
-                    at = pos;
+                    (ring, at, found) = (trial, pos, true);
                     break;
                 }
+            }
+            // On its true end it would lie under a panel or on another grip: the field is left.
+            if !found && !held {
+                return None;
             }
         }
         if !at.is_finite() || (!held && !self.proj.rect.contains(at)) {
@@ -273,7 +274,7 @@ impl View<'_> {
         }
         let ink = super::size_arrows::first_inks();
         let line = Stroke::new(1.5, ink[0]);
-        if at.distance(actual) > 1.0 {
+        if screen_distance(screen(at), screen(actual)) > 1.0 {
             self.painter.line_segment([actual, at], line);
         }
         let arc = (-8..=8).filter_map(|i| self.proj.to_screen(ring.at(boundary + f64::from(i) * PI / 72.0))).collect();
@@ -286,7 +287,7 @@ impl View<'_> {
             ring.centre,
             ring.x,
             ring.y,
-            ring.x.cross(ring.y),
+            cad_geom::constraint::frame_normal(ring.x.into(), ring.y.into()).into(),
             ring.radius,
             boundary,
             1.0,
@@ -319,7 +320,7 @@ impl View<'_> {
 
 pub(super) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog, covered: &[Rect]) {
     let mut view = View { ui, painter, proj, taken: covered.to_vec() };
-    view.taken.extend(app.viewport.dialog_rect);
+    view.taken.extend(crate::shell::covered_rects(app));
     if matches!(d.kind, Kind::Primitive { cmd: "solid.coil", .. }) {
         if let Some(field) = field(app, d, COIL)
             && let Some(ring) = coil(app, d)
@@ -346,7 +347,11 @@ pub(super) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
         }
     }
     if let (Some(a), Some(b)) = (&a, &b) {
-        let both = Ring { centre: (start.centre + end.centre) * 0.5, radius: (start.radius + end.radius) * 0.5, ..start };
+        let both = Ring {
+            centre: cad_geom::vector::mean_point([start.centre.into(), end.centre.into()]).into(),
+            radius: (start.radius + end.radius) * 0.5,
+            ..start
+        };
         if let Some(degrees) = view.turn(d, BOTH, both, tr!("ui.helix_turn_both")) {
             let other = end.degrees + (degrees - start.degrees);
             if other.abs() < 1e9 {

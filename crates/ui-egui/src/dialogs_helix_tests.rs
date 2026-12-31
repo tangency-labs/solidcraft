@@ -260,6 +260,10 @@ fn helix_turn_together_crosses_zero_and_keeps_the_link_and_driving_values() {
         o.start_angle = "-10 deg".into();
         o.end_angle = "-10 deg".into();
         h.step(&json!({"call":"ui.view","params":{"view":"top"}})).unwrap();
+        if width == 900 {
+            // The small window has room for the handles only left of the dialog.
+            h.call("ui.camera", json!({"target":[52,21,0]}));
+        }
         h.settle();
         // Looking down the shaft, all three angle handles would coincide.
         let positions = ["helix_start", "helix_end", "helix_both"].map(|name| h.at(&json!({"handle":name})).unwrap());
@@ -267,6 +271,7 @@ fn helix_turn_together_crosses_zero_and_keeps_the_link_and_driving_values() {
             for q in &positions[..i] {
                 assert!((p[0] - q[0]).abs().max((p[1] - q[1]).abs()) > 10.0);
             }
+            assert!(!crate::shell::covered(&h.app, egui::pos2(p[0] as f32, p[1] as f32)), "{width}: {p:?}");
         }
         let undo = h.app.session.undo.len();
         turn(&mut h, "helix_both", [0.0, 10.0, 9.0]);
@@ -306,6 +311,30 @@ fn helix_turn_together_crosses_zero_and_keeps_the_link_and_driving_values() {
         let LinkSource::Helix { helix, .. } = &links(&h)[0].1 else { panic!("helix") };
         assert_eq!(helix.start, HelixEnd::Angle(90.0));
     }
+}
+
+/// The bar's end lies under the sketch's panel in the view, its angles pointing down: the handles
+/// go along that ray until they are clear of the panel, where they can be seen and pulled.
+#[test]
+fn helix_turn_keeps_its_handles_off_the_panels() {
+    let mut h = bar();
+    h.app.start("sketch.helix");
+    h.settle();
+    let f = face(&h, Vec3::new(10.0, 0.0, 20.0));
+    set_pick(&mut h, FACE, f);
+    let o = opts_mut(&mut h);
+    (o.start_angle, o.end_angle) = ("-90 deg".into(), "-90 deg".into());
+    h.step(&json!({"call":"ui.view","params":{"view":"top"}})).unwrap();
+    h.call("ui.camera", json!({"target":[-79,-31,0]}));
+    h.settle();
+    let end = h.at(&json!({"world":[0,-10,20]})).unwrap();
+    assert!(crate::shell::covered(&h.app, egui::pos2(end[0] as f32, end[1] as f32)), "the end itself is under a panel");
+    for name in ["helix_start", "helix_end", "helix_both"] {
+        let [x, y] = h.at(&json!({"handle":name})).unwrap();
+        assert!(!crate::shell::covered(&h.app, egui::pos2(x as f32, y as f32)), "{name}: {x} {y}");
+    }
+    turn(&mut h, "helix_end", [10.0, 0.0, 20.0]);
+    assert_eq!((opts(&h).start_angle.as_str(), opts(&h).end_angle.as_str()), ("-90 deg", "0 deg"));
 }
 
 #[test]
