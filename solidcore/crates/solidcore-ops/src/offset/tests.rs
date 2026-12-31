@@ -34,6 +34,201 @@ fn block() -> Body {
 
 const ABC: f64 = 6000.0;
 
+/// R(z) = base + (top-base) z/H. The frustum volume is
+/// pi H (base² + base top + top²)/3. Subtract `integral_floor^H overlap(R(z), r, D) dz`.
+/// This quadrature evaluates that hand-derived cross-section formula, not kernel output.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn bored_frustum_volume(base: f64, top: f64, height: f64, r: f64, d: f64, floor: f64) -> f64 {
+    let area = |z: f64| discs_overlap(base + (top - base) * z / height, r, d);
+    let steps = 16384_u16;
+    let h = (height - floor) / f64::from(steps);
+    let mut sum = area(floor) + area(height);
+    for i in 1..steps {
+        sum += (if i % 2 == 0 { 2.0 } else { 4.0 }) * area(floor + f64::from(i) * h);
+    }
+    PI * height * (base * base + base * top + top * top) / 3.0 - h * sum / 3.0
+}
+
+/// A cone inset by d has R(z) = 24 - .4z + d sqrt(1.16). At z=6 the
+/// radius-4.5 bore centred 17 from the axis first opens at d=-.1/sqrt(1.16).
+/// After that event the floor is a disc intersection, and no bore wall exists below it.
+/// A quarter turn gives the same cross-sections while moving every meeting off its old seam.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle and face picks, not ops geometry
+fn a_cone_inset_opens_a_blind_bores_floor() {
+    use solidcore::surface::surface::SurfaceKind;
+    all_fixes();
+    for turned in [false, true] {
+        for (distance, both) in [
+            (-0.05, false), // closed-floor neighbour: 21.6 - .05 sqrt(1.16) > 21.5
+            (-0.3, false),
+            (-0.5, false),
+            (-1.0, false),
+            (-0.5, true),
+            (-1.0, true),
+        ] {
+            let base = if turned {
+                [0.0, -17.0, 6.0]
+            } else {
+                [-17.0, 0.0, 6.0]
+            };
+            let cone = crate::make_cone([0.0; 3], 24.0, 16.0, 20.0).unwrap();
+            let hole = make_cylinder(base, 4.5, 30.0).unwrap();
+            let body = crate::boolean::boolean(cone, hole, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            let order = order(&body);
+            let picked: Vec<_> = {
+                let b = body.lock();
+                order
+                    .faces
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &f)| {
+                        let s = b.face(f).unwrap().surface.as_ref().unwrap();
+                        matches!(s.kind(), SurfaceKind::Cone(c) if !c.cylinder || both).then_some(i)
+                    })
+                    .collect()
+            };
+            offset_faces(&body, &order, &picked, distance).unwrap();
+            let shift = distance * 1.16_f64.sqrt();
+            let r = if both { 4.5 - distance } else { 4.5 };
+            let want = bored_frustum_volume(24.0 + shift, 16.0 + shift, 20.0, r, 17.0, 6.0);
+            let got = volume(&body);
+            assert!(
+                (got - want).abs() < 2e-4,
+                "turn={turned} d={distance} both={both}: {got} vs {want}"
+            );
+            let k = Kernel::default();
+            let mut b = body.lock();
+            let mut floor_area = 0.0;
+            for f in solidcore::topology::brep::p1::faces(&b, None).unwrap() {
+                let cylinder = matches!(
+                    b.face(f).unwrap().surface.as_ref().unwrap().kind(),
+                    SurfaceKind::Cone(c) if c.cylinder
+                );
+                let bounds = face_bounding_box(&k, &b, f, false).unwrap();
+                if cylinder {
+                    assert!(bounds.min().z >= 6.0 - 1e-3, "wall below floor: {bounds:?}");
+                }
+                if (bounds.min().z - 6.0).abs() < 1e-3 && (bounds.max().z - 6.0).abs() < 1e-3 {
+                    floor_area +=
+                        solidcore::mass::integrator::properties::face_area(&k, &mut b, f, 1e-8)
+                            .unwrap();
+                }
+            }
+            let want_floor = discs_overlap(21.6 + shift, r, 17.0);
+            assert!(
+                (floor_area - want_floor).abs() < 2e-4,
+                "{floor_area} vs {want_floor}"
+            );
+        }
+    }
+}
+
+/// The same integral for other radii and floor depths, for a bore already open through the
+/// cone's side, and for the part turned over (the hole drilled up from the narrow end, its
+/// floor `floor` above it): turned over, the section at `z` is the first part's at `20 - z`.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle and face picks, not ops geometry
+fn a_cone_inset_clips_blind_bores_of_other_sizes_and_from_below() {
+    use solidcore::surface::surface::SurfaceKind;
+    all_fixes();
+    for (r, floor, below, both, distance) in [
+        (2.0, 6.0, false, false, -1.0),
+        (6.0, 6.0, false, false, -1.0),
+        (6.0, 6.0, false, true, -1.0),
+        (4.5, 1.0, false, true, -1.0),
+        (4.5, 12.0, false, false, -1.0),
+        (4.5, 12.0, false, true, -0.3),
+        (4.5, 18.0, false, true, -1.0),
+        (4.5, 14.0, true, false, -1.0),
+        (4.5, 14.0, true, true, -0.5),
+        (4.5, 14.0, true, true, -1.0),
+    ] {
+        let (cone, hole) = if below {
+            (
+                crate::make_cone([0.0; 3], 16.0, 24.0, 20.0).unwrap(),
+                make_cylinder([-17.0, 0.0, -16.0], r, 16.0 + floor).unwrap(),
+            )
+        } else {
+            (
+                crate::make_cone([0.0; 3], 24.0, 16.0, 20.0).unwrap(),
+                make_cylinder([-17.0, 0.0, floor], r, 30.0).unwrap(),
+            )
+        };
+        let body = crate::boolean::boolean(cone, hole, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let order = order(&body);
+        let picked: Vec<_> = {
+            let b = body.lock();
+            order
+                .faces
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &f)| {
+                    let s = b.face(f).unwrap().surface.as_ref().unwrap();
+                    matches!(s.kind(), SurfaceKind::Cone(c) if !c.cylinder || both).then_some(i)
+                })
+                .collect()
+        };
+        offset_faces(&body, &order, &picked, distance).unwrap();
+        let shift = distance * 1.16_f64.sqrt();
+        let hole = if both { r - distance } else { r };
+        let depth = if below { 20.0 - floor } else { floor };
+        let want = bored_frustum_volume(24.0 + shift, 16.0 + shift, 20.0, hole, 17.0, depth);
+        let got = volume(&body);
+        assert!(
+            (got - want).abs() < 2e-4,
+            "r={r} floor={floor} below={below} both={both} d={distance}: {got} vs {want}"
+        );
+    }
+}
+
+/// Neighbours which already build: lowering the floor preserves the full radius-4.5
+/// disc, and enlarging an already open radius-6 bore clips its floor. In both cases
+/// the same sector integral above derives the volume independently of the operation.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle and face picks, not ops geometry
+fn a_cones_blind_bore_keeps_its_floor_depth_and_its_existing_opening() {
+    use solidcore::surface::surface::SurfaceKind;
+    all_fixes();
+    for open in [false, true] {
+        let r = if open { 6.0 } else { 4.5 };
+        let cone = crate::make_cone([0.0; 3], 24.0, 16.0, 20.0).unwrap();
+        let hole = make_cylinder([-17.0, 0.0, 6.0], r, 30.0).unwrap();
+        let body = crate::boolean::boolean(cone, hole, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let order = order(&body);
+        let picked: Vec<_> = if open {
+            let b = body.lock();
+            order
+                .faces
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &f)| {
+                    matches!(
+                        b.face(f).unwrap().surface.as_ref().unwrap().kind(),
+                        SurfaceKind::Cone(c) if c.cylinder
+                    )
+                    .then_some(i)
+                })
+                .collect()
+        } else {
+            vec![face(&body, &order, |b| {
+                (b.min().z - 6.0).abs() < 1e-3 && (b.max().z - 6.0).abs() < 1e-3
+            })]
+        };
+        offset_faces(&body, &order, &picked, -1.0).unwrap();
+        let (r, floor) = if open { (7.0, 6.0) } else { (4.5, 5.0) };
+        let want = bored_frustum_volume(24.0, 16.0, 20.0, r, 17.0, floor);
+        let got = volume(&body);
+        assert!((got - want).abs() < 2e-4, "open={open}: {got} vs {want}");
+    }
+}
+
 fn rel(a: f64, b: f64) -> f64 {
     (a - b).abs() / b.abs().max(1.0)
 }
@@ -13655,6 +13850,12 @@ fn every_other_offset_refusal_says_why_and_where() {
             R::Unsound {
                 what: Unsoundness::EdgeWithoutInterval,
             },
+        ),
+        // no shape is known that reaches this one
+        (
+            O::ShellHollowNotKept { distance: -2.0 },
+            None,
+            R::HollowNotKept { distance: -2.0 },
         ),
         // a routine's own failure, so far only a phrase: its class, whether it is the kernel's
         // fault, and the kernel's words, as it said them when it arrived as text
@@ -33037,6 +33238,150 @@ fn a_balls_hollow_stays_unless_a_face_moves_over_it() {
         );
         assert_eq!(b.counts().unwrap()[0], faces, "{what}");
     }
+}
+
+fn fold_prism(plane: &solidcore_record::Plane, points: &[[f64; 2]], start: f64, end: f64) -> Body {
+    let corners: Vec<solidcore_record::Vec2> = points
+        .iter()
+        .map(|p| solidcore_record::Vec2::new(p[0], p[1]))
+        .collect();
+    let region = solidcore_record::Region2 {
+        outer: solidcore_record::Loop2::polygon(&corners),
+        holes: vec![],
+    };
+    crate::prism::extrude_planar_regions(plane, &[region], start, end).unwrap()
+}
+
+fn fold_height(base: f64, [left, right]: [f64; 2], x: f64) -> f64 {
+    base + (x - 20.0) * if x < 20.0 { left } else { right }
+}
+
+fn fold_part(slope: f64, lower: [f64; 2], upper: [f64; 2]) -> Body {
+    let far = slope * 20.0;
+    let plan = [
+        [0.0, 0.0],
+        [20.0, 0.0],
+        [40.0, far],
+        [40.0, 30.0],
+        [0.0, 30.0],
+    ];
+    let block = fold_prism(&solidcore_record::Plane::XY, &plan, -60.0, 100.0);
+    let mut side = Vec::new();
+    for x in [-5.0, 20.0, 45.0] {
+        if x != 20.0 || lower[0] != lower[1] {
+            side.push([x, fold_height(0.0, lower, x)]);
+        }
+    }
+    for x in [45.0, 20.0, -5.0] {
+        if x != 20.0 || upper[0] != upper[1] {
+            side.push([x, fold_height(40.0, upper, x)]);
+        }
+    }
+    let upright = solidcore_record::Plane {
+        origin: solidcore_record::Vec3::new(0.0, 0.0, 0.0),
+        x: solidcore_record::Vec3::new(1.0, 0.0, 0.0),
+        y: solidcore_record::Vec3::new(0.0, 0.0, 1.0),
+    };
+    let between = fold_prism(&upright, &side, -100.0, 100.0);
+    crate::boolean::boolean(block, between, crate::BooleanOp::Intersect)
+        .unwrap()
+        .unwrap()
+}
+
+#[allow(clippy::disallowed_methods)] // closed-form oracle in test
+fn fold_by_hand(slope: f64, lower: [f64; 2], upper: [f64; 2], out: [f64; 2]) -> f64 {
+    let second = out[1] * (1.0 + slope * slope).sqrt();
+    let lines = |x: f64| (-out[0], slope * (x - 20.0) - second);
+    let front = |x: f64| {
+        let (a, b) = lines(x);
+        if slope < 0.0 {
+            a.min(b)
+        } else {
+            a.max(b)
+        }
+    };
+    let corner = 20.0 + (second - out[0]) / slope;
+    let section =
+        |x: f64| (30.0 - front(x)) * (fold_height(40.0, upper, x) - fold_height(0.0, lower, x));
+    let piece =
+        |a: f64, b: f64| (b - a) / 6.0 * (section(a) + 4.0 * section((a + b) / 2.0) + section(b));
+    let (first, last) = (20.0_f64.min(corner), 20.0_f64.max(corner));
+    piece(0.0, first) + piece(first, last) + piece(last, 40.0)
+}
+
+/// At the new outside corner (20 - d, -d), the extension of the far top passes
+/// below the bottom for d > 10. Both folds stay at x = 20.
+#[test]
+fn outside_corner_keeps_both_folds_when_the_far_top_crosses_the_bottom() {
+    let plan = [
+        [0.0, 0.0],
+        [20.0, 0.0],
+        [40.0, 20.0],
+        [40.0, 30.0],
+        [0.0, 30.0],
+    ];
+    let side = [
+        [0.0, 0.0],
+        [20.0, 0.0],
+        [40.0, -10.0],
+        [40.0, 30.0],
+        [20.0, 10.0],
+        [0.0, 10.0],
+    ];
+    let upright = solidcore_record::Plane {
+        origin: solidcore_record::Vec3::new(0.0, 0.0, 0.0),
+        x: solidcore_record::Vec3::new(1.0, 0.0, 0.0),
+        y: solidcore_record::Vec3::new(0.0, 0.0, 1.0),
+    };
+    let start = crate::boolean::boolean(
+        fold_prism(&solidcore_record::Plane::XY, &plan, -50.0, 50.0),
+        fold_prism(&upright, &side, -50.0, 50.0),
+        crate::BooleanOp::Intersect,
+    )
+    .unwrap()
+    .unwrap();
+    assert!((start.volume(1e-10).unwrap() - 15000.0).abs() < 1e-8);
+    for d in (10..=16).map(f64::from) {
+        let b = start.copy().unwrap();
+        let order = b.to_record().unwrap().1;
+        let f = b.face_at(&order, [10.0, 0.0, 5.0], 1e-3).unwrap().unwrap();
+        offset_faces(&b, &order, &[f], d).unwrap();
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{d}: {}", report.text);
+
+        let want = 15000.0 + 10.0 * d * (20.0 - d / 2.0);
+        let got = b.volume(1e-10).unwrap();
+        assert!((got - want).abs() < 1e-8, "{d}: {got}, expected {want}");
+
+        let mut ends = Vec::new();
+        for vertex in b.to_record().unwrap().0.vertices {
+            let [x, y, z] = vertex.point;
+            if (x - (20.0 - d)).abs() < 1e-8 && (y + d).abs() < 1e-8 {
+                ends.push(z);
+            }
+        }
+        ends.sort_by(f64::total_cmp);
+        assert!(
+            matches!(ends.as_slice(), [lo, hi] if lo.abs() < 1e-8 && (hi - 10.0).abs() < 1e-8),
+            "{d}: corner heights {ends:?}"
+        );
+    }
+}
+
+/// With a sloping near top and a shallower wall the corner moves twice as far
+/// along x. At x = 4 the two top planes cut it at 38.4 and -6.4.
+#[test]
+fn outside_corner_ends_on_the_near_slope_of_the_top() {
+    let (lower, upper) = ([0.0, -0.5], [0.1, 2.9]);
+    let b = fold_part(0.5, lower, upper);
+    let order = b.to_record().unwrap().1;
+    let f = b.face_at(&order, [10.0, 0.0, 20.0], 1e-3).unwrap().unwrap();
+    offset_faces(&b, &order, &[f], 8.0).unwrap();
+    let report = b.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let want = fold_by_hand(0.5, lower, upper, [8.0, 0.0]);
+    let got = b.volume(1e-10).unwrap();
+    assert!((got - want).abs() < 1e-8, "{got}, expected {want}");
 }
 
 /// A cross hole divides the end into two faces. Only the larger is open.

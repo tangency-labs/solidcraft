@@ -68,9 +68,9 @@ use solidcraft_kernel_solidcore::{
     face_split_extended_with, fillet_g2_with_g2_corners, fillet_max, fillet_max_each, fillet_max_each_by, fillet_max_why, foot_blend_body,
     half_space_body_sized_with, half_space_part_with, half_space_with, heal_curve_cusps, heal_tolerance_defects, intersect_prism_with,
     loft_regions_joined, loft_sheet_space_with_rails, loft_sheet_with_rails_joined, loft_sheet_with_rails_legacy_sides, loft_with_rails_joined,
-    match_surface_with_warning, native, neutral, offset_solid, patch_edges_crowned, patch_edges_with, point_path, replace_matched_face_with,
-    ruled_surface, sew_touching, stitch_split_with, sweep_path, sweep_path_with, thicken_opposite_sides_with, trim, trim_sheet_keep_with,
-    tspline_sheet, walls_of_loft,
+    match_surface_with_warning, native, neutral, offset_solid, patch_edges_crowned, patch_edges_with, patch_loops_across_with, point_path,
+    replace_matched_face_with, ruled_surface, sew_touching, stitch_split_with, sweep_path, sweep_path_with, thicken_opposite_sides_with, trim,
+    trim_sheet_keep_with, tspline_sheet, walls_of_loft,
 };
 /// Bodies through the exact exchange and back, for measuring it (the CLI's `exact_corpus` example).
 #[cfg(feature = "solidcore")]
@@ -554,8 +554,9 @@ mod surface_ops;
 #[cfg(feature = "solidcore")]
 pub use surface_ops::{
     as_surface, blend_between, copy_faces, extend, extend_surface, extend_surface_growing_target, extend_surface_noted, extension_crossings,
-    fill_closed_shells, morph_surface, patch_edges, patch_edges_across, patch_edges_on_face, patch_edges_report, remove_faces, reverse_faces, stitch,
-    stitch_at_requested_tolerance, stitch_order, stitch_ranked, stitch_sheets, stitch_sheets_at_requested_tolerance, unstitch, unstitch_edges,
+    fill_closed_shells, morph_surface, patch_edges, patch_edges_across, patch_edges_on_face, patch_edges_report, patch_loops_across, remove_faces,
+    reverse_faces, stitch, stitch_at_requested_tolerance, stitch_order, stitch_ranked, stitch_sheets, stitch_sheets_at_requested_tolerance, unstitch,
+    unstitch_edges,
 };
 #[cfg(feature = "solidcore")]
 pub mod surfaces;
