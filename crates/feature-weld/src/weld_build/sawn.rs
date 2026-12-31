@@ -15,9 +15,11 @@ use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::{Body, BoolOp, FaceSurface, face_surface};
 
 use super::crossing::{Bar, off_skin};
+use super::one_by_one::paths_told;
 use super::{
-    Asking, BuiltWeld, GAP_SLACK, NO_INSIDE, Picked, Result, TOUCH, WeldBuildRefusal, WeldNotice, arr, boxes_beyond, carried, cross, dot, fillet_leg,
-    lengths, named, on_face, partly_off, picked_as_saved, plate_thickness, row_of, run_length, vadd, vscale, vsub, walked_apart,
+    Asking, BuiltWeld, GAP_SLACK, NO_INSIDE, Picked, Result, TOUCH, WeldBuildRefusal, WeldNotice, arr, beads_added, boxes_beyond, carried, cross,
+    dot, fillet_leg, gapped, in_plain_words, lengths, named, on_face, partly_off, picked_as_saved, plate_thickness, row_of, run_length, vadd, vscale,
+    vsub, walked_apart,
 };
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_fillet_apart::FilletRefusal;
@@ -308,6 +310,25 @@ fn add(built: &mut BuiltWeld, mut far: BuiltWeld) {
     }
 }
 
+/// Adds to `built` the beads `more` of the other joints picked, built by themselves: one weld, on one side.
+fn others_added(built: &mut BuiltWeld, mut more: BuiltWeld) {
+    // (its lengths are cut along each course)
+    let courses: Vec<WeldNotice> = more.notices.iter().filter(|n| matches!(n, WeldNotice::PathCourse { .. })).cloned().collect();
+    lengths::courses_measured(built);
+    lengths::courses_measured(&mut more);
+    let ((mut paths, mut closed), (own, _)) = (paths_told(built), paths_told(&more));
+    closed &= own.iter().all(|length| paths.iter().any(|longest| longest >= length));
+    paths.extend(own);
+    more.notices.retain(|n| !matches!(n, WeldNotice::JointPaths { .. }));
+    gapped::one_path(built, &mut more);
+    beads_added(built, Ok(more), true);
+    built.notices.extend(courses);
+    built.notices.retain(|n| !matches!(n, WeldNotice::JointPaths { .. }));
+    if let Some(at) = built.notices.iter().position(|n| matches!(n, WeldNotice::PathLength { .. })) {
+        built.notices.insert(at + 1, WeldNotice::JointPaths { lengths: paths, closed });
+    }
+}
+
 /// Whether the picks of a fillet name sawn ends alone, each bead running closed round its bar, whole.
 pub(super) fn closed_round(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
     s.weld_type == "fillet"
@@ -435,10 +456,18 @@ fn laid(
     }
     built.notices.extend(told);
     if !apart.is_empty() {
-        let mut theirs = WeldSettings { side: "other".into(), ..s.clone() };
+        let count = apart.len();
+        // (as large as on the arrow side, where one size is built for all the joints picked)
+        let mut theirs = WeldSettings { side: "other".into(), size: asked.size, ..s.clone() };
         theirs.picks.insert("line".to_owned(), apart);
         theirs.picks.remove("start");
-        add(&mut built, super::build_parts(&theirs, &now, None, curved)?.0);
+        match super::build_parts(&theirs, &now, None, curved) {
+            Ok((more, _)) => others_added(&mut built, more),
+            Err(why) if solidcraft_kernel::watch::cancelled() => return Err(why),
+            // (picks that name no joint without the tube's)
+            Err(WeldBuildRefusal::Picks(why)) if why != NO_INSIDE => built.notices.push(WeldNotice::PicksSkipped { count }),
+            Err(why) => built.notices.push(WeldNotice::Curved(format!("a joint picked is not welded: {}", in_plain_words(&why)))),
+        }
     }
     Ok(built)
 }

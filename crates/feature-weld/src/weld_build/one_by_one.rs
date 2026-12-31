@@ -266,7 +266,7 @@ pub(super) fn between_limits(
 }
 
 /// The length of each path that `built` tells its From/To and lengths run along, and whether the longest is told as closed.
-fn paths_told(built: &BuiltWeld) -> (Vec<f64>, bool) {
+pub(super) fn paths_told(built: &BuiltWeld) -> (Vec<f64>, bool) {
     let several =
         built.notices.iter().find_map(|n| if let WeldNotice::JointPaths { lengths, closed } = n { Some((lengths.clone(), *closed)) } else { None });
     several.unwrap_or_else(|| {
