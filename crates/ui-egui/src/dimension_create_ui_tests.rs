@@ -537,6 +537,96 @@ fn automatic_placement_takes_a_typed_value_or_keeps_the_measured_one() {
     crate::dim_view::set_auto_place(false);
 }
 
+/// #26661: with Values in the middle on, a new length's value goes halfway along its dimension
+/// line, at the pointer's distance, whether Enter or a click places it; an angle's goes on its
+/// bisector. Off, both stay at the pointer, and a value dragged afterwards is never moved back.
+#[test]
+fn values_in_the_middle_centres_new_dimensions_only() {
+    for centred in [true, false] {
+        for click in [true, false] {
+            let mut h = line([25., 0.]);
+            h.app.preferences.dimension_values_centred = centred;
+            h.step(&json!({"key":"D"})).unwrap();
+            h.step(&json!({"click":{"world":[12.5,0,0]}})).unwrap();
+            h.step(&json!({"move":{"world":[20.0, 6.0, 0.0]}})).unwrap();
+            h.frames(2);
+            if click {
+                h.frames(40);
+                h.step(&json!({"click":{"world":[21.0, 9.0, 0.0]}})).unwrap();
+            }
+            h.step(&json!({"key":"Enter"})).unwrap();
+            h.frames(3);
+            let text = added(&h, 0)[0].text.unwrap();
+            let (along, out) = if click { (8.5, 9.0) } else { (7.5, 6.0) };
+            let along = if centred { 0.0 } else { along };
+            assert!((text.x - along).abs() < 0.1 && (text.y - out).abs() < 0.1, "centred {centred}, click {click}: {text:?}");
+            // Moved by hand it stays there, the option on or not.
+            h.app.run("sketch.dimension_text", json!({"dimension":"d1","at":[16.0, 5.0]})).unwrap();
+            h.frames(3);
+            assert!((added(&h, 0)[0].text.unwrap().x - 3.5).abs() < 1e-6);
+            crate::dim_view::cancel();
+        }
+        // One that only measures has no value to accept: the click adds it, where it is centred too.
+        let mut h = line([25., 0.]);
+        h.app.run("sketch.dimension", json!({"entities":["l1"],"value":25,"text_at":[12.5,-8]})).unwrap();
+        h.app.preferences.dimension_values_centred = centred;
+        h.settle();
+        h.step(&json!({"start":"sketch.dimension"})).unwrap();
+        for at in [[0.0, 0.0], [25.0, 0.0], [20.0, 9.0]] {
+            h.step(&json!({"click":{"world":[at[0], at[1], 0]}})).unwrap();
+        }
+        h.frames(3);
+        let made = added(&h, 1);
+        let text = made[0].text.unwrap();
+        let along = if centred { 0.0 } else { 7.5 };
+        assert!(made[0].driven && (text.x - along).abs() < 0.1 && (text.y - 9.0).abs() < 0.1, "centred {centred}: {text:?}");
+        crate::dim_view::cancel();
+        // An ellipse's half-axis has a middle; with Draw ellipses with their axes off it is drawn
+        // as a radius, which has none, so a click adds the value at the pointer, where it showed.
+        for axes in [true, false] {
+            let mut h = line([25., 0.]);
+            h.app.preferences.dimension_values_centred = centred;
+            h.app.preferences.ellipse_axes = axes;
+            h.app.run("sketch.ellipse", json!({"center":[12,0],"major":[22,0],"minor_radius":8,"axes":false})).unwrap();
+            h.app.run("sketch.dimension", json!({"entities":["l1"],"value":25,"text_at":[12.5,-12]})).unwrap();
+            for (axis, y) in [("minor", -16), ("major", -20)] {
+                h.app.run("sketch.dimension", json!({"entities":["e1"],"type":axis,"text_at":[12,y]})).unwrap();
+            }
+            h.settle();
+            h.step(&json!({"start":"sketch.dimension"})).unwrap();
+            h.step(&json!({"click":{"world":[12.0 + 50f64.sqrt(), 32f64.sqrt(), 0]}})).unwrap();
+            h.step(&json!({"move":{"world":[28.0, 1.5, 0]}})).unwrap();
+            h.frames(40);
+            h.step(&json!({"click":{"world":[29.0, 2.0, 0]}})).unwrap();
+            h.frames(3);
+            let made = added(&h, 3);
+            let text = made[0].text.unwrap();
+            let expected = if centred && axes { [17.0, 4.0] } else { [17.0, 2.0] };
+            assert!(made[0].driven, "{made:?}");
+            assert!((text.x - expected[0]).abs() < 0.1 && (text.y - expected[1]).abs() < 0.1, "centred {centred}, axes {axes}: {text:?}");
+            crate::dim_view::cancel();
+        }
+        let mut h = line([25., 0.]);
+        h.app.run("sketch.line", json!({"points":[[0,0],[0,25]]})).unwrap();
+        h.app.cam.target = cad_values::Vec3::new(12.0, 12.0, 0.0);
+        h.app.preferences.dimension_values_centred = centred;
+        h.settle();
+        h.step(&json!({"start":"sketch.dimension"})).unwrap();
+        for at in [[15.0, 0.0], [0.0, 15.0]] {
+            h.step(&json!({"click":{"world":[at[0], at[1], 0]}})).unwrap();
+        }
+        h.step(&json!({"move":{"world":[16.0, 6.0, 0.0]}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.frames(3);
+        let text = added(&h, 0).first().and_then(|c| c.text).unwrap();
+        // On the bisector at the pointer's distance, or at the pointer.
+        let expected = if centred { [146f64.sqrt(); 2] } else { [16.0, 6.0] };
+        assert!((text.x - expected[0]).abs() < 0.2 && (text.y - expected[1]).abs() < 0.2, "centred {centred}: {text:?}");
+        crate::dim_view::cancel();
+    }
+}
+
 /// With the Dimension tool on, one click on an existing dimension edits its value, as a
 /// double-click does without a tool. The tool stays on, and geometry still starts a new one.
 #[test]
@@ -1779,6 +1869,31 @@ fn a_new_dimension_in_the_window_steps_previews_and_applies_once() {
     assert!((dimension.kind.value().unwrap() - 23.).abs() < 1e-6);
     assert_eq!(h.app.tool.as_ref().map(|t| (t.cmd, t.picks.len())), Some(("sketch.dimension", 0)), "the tool stays on for the next one");
     crate::dim_view::cancel();
+}
+
+/// The key chosen for fine steps works in the dimension window's field (#37117): from 20 mm, Up
+/// with it held gives 20.1 and a click on the up arrow with it held 20.2. Its field reads the key
+/// in every frame it has the keyboard, which must not wait for the input it is reading. macOS's
+/// Control+click stays a click on the arrows only where Ctrl makes the fine steps.
+#[test]
+fn the_dimension_window_steps_finely_with_the_chosen_key() {
+    for key in ["alt", "shift", "ctrl"] {
+        let mut h = windowed([20., 0.]);
+        h.call("ui.prefs", json!({"fine_step_key": key}));
+        place(&mut h, &[[10., 0.]], [10., 6.]);
+        h.frames(3);
+        assert_eq!(draft_value(), "20 mm", "{key}");
+        h.step(&json!({"key": "ArrowUp", (key): true})).unwrap();
+        h.frames(2);
+        assert_eq!(draft_value(), "20.1 mm", "{key} and Up");
+        h.step(&json!({"click": {"handle": "dimwin:up"}, (key): true})).unwrap();
+        h.frames(2);
+        assert_eq!(draft_value(), "20.2 mm", "{key} and a click on the arrow");
+        let up = crate::scenario::handle_at("dimwin:up").unwrap();
+        let kept = crate::value_step::control_click_steps(&h.ctx).iter().any(|r| r.contains(up));
+        assert_eq!(kept, key == "ctrl", "{key}");
+        crate::dim_view::cancel();
+    }
 }
 
 /// #25905: the window keeps its value selected until the person takes the field over, so the

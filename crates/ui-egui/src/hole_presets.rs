@@ -187,7 +187,10 @@ impl Preset {
     /// takes this design's unit), the thread or clearance options as the command takes them,
     /// and no geometry references.
     fn capture(d: &Dialog, name: &str, doc: &Document) -> Result<Self, &'static str> {
-        let Kind::Hole { diameter, depth, kind, cb_diameter, cb_depth, cs_diameter, cs_angle, opts } = &d.kind else {
+        // A parameter pulled in the model (#41261) is saved by its name, not with its new value.
+        let mut named = d.kind.clone();
+        crate::hole_params::settle(&mut named);
+        let Kind::Hole { diameter, depth, kind, cb_diameter, cb_depth, cs_diameter, cs_angle, opts } = &named else {
             return Err("hole_presets.invalid_parameters");
         };
         if opts.tapped && crate::dialogs_thread::hole_thread_error(opts).is_some() {
@@ -384,7 +387,7 @@ impl Preset {
         opts.head_filled = None;
         opts.recess_record = None;
         opts.clearance_drafts.clear();
-        opts.recess_drafts = Default::default();
+        *opts.recess_drafts = Default::default();
         if let Some(clearance) = &self.clearance {
             opts.clearance_size.clone_from(&clearance.size);
             opts.clearance_fit =
@@ -547,20 +550,28 @@ pub(crate) fn remember_last(app: &mut crate::SolveApp, d: &Dialog) {
     }
 }
 
-/// A new Hole dialog's Options: Remember the last hole's settings (`hole_remember`), a mode of
-/// the Hole tool kept for the next time. An edit, or Edit Holes on a folder, changes holes already
-/// made, so its dialog has no such option.
+/// The Hole dialog's Options, modes of the Hole tool kept for the next time: Remember the last
+/// hole's settings (`hole_remember`) for a new Hole only, as an edit, or Edit Holes on a folder,
+/// changes holes already made; and, with Single placement, Snap to sketch points off the face
+/// (`hole_off_face_points`), in an edit too, where a pick places the hole again.
 pub(crate) fn options(app: &mut crate::SolveApp, host: &mut impl crate::dialogs::tool_body::ToolBody, d: &Dialog) {
-    if !matches!(d.kind, Kind::Hole { .. }) || d.editing.is_some() {
-        return;
-    }
+    let Kind::Hole { opts, .. } = &d.kind else { return };
     use crate::tool_form::Field;
-    host.show([Field::section(
-        "hole_options",
-        "Options",
-        true,
-        vec![Field::toggle("remember_hole", tr!("hole.remember_last"), &mut app.preferences.hole_remember).with_help(tr!("hole.remember_last_tip"))],
-    )]);
+    let mut rows = Vec::new();
+    if !opts.multiple && !crate::hole_folder::active(d) {
+        rows.push(
+            Field::toggle("hole_off_face_points", tr!("hole.off_face_points"), &mut app.preferences.hole_off_face_points)
+                .with_help(tr!("hole.off_face_points_tip")),
+        );
+    }
+    if d.editing.is_none() {
+        rows.push(
+            Field::toggle("remember_hole", tr!("hole.remember_last"), &mut app.preferences.hole_remember).with_help(tr!("hole.remember_last_tip")),
+        );
+    }
+    if !rows.is_empty() {
+        host.show([Field::section("hole_options", "Options", true, rows)]);
+    }
 }
 
 /// A new Hole dialog, with `hole_remember` on, starts from the last hole's settings: its picks
@@ -725,6 +736,22 @@ mod tests {
         let Kind::Hole { opts, .. } = &dialog.kind else { panic!("expected Hole") };
         assert_eq!(*opts.refs, *references);
         assert_eq!(dialog.inputs, inputs);
+    }
+
+    /// A parameter pulled in the model stands in the window as its name with its new value
+    /// (#41261). The preset keeps the name, as one saved before the pull does.
+    #[test]
+    fn hole_presets_keep_the_name_of_a_pulled_parameter() {
+        let mut harness = crate::scenario::Harness::new();
+        harness.app.run("parameters.add", serde_json::json!({"name": "bore", "expression": "6 mm"})).unwrap();
+        let mut dialog = Dialog::for_command(&harness.app, "solid.hole").unwrap();
+        let Kind::Hole { diameter, .. } = &mut dialog.kind else { panic!("expected Hole") };
+        *diameter = "10 mm".into();
+        crate::hole_params::write(&mut dialog.kind, "diameter", "bore");
+        let Kind::Hole { diameter, .. } = &dialog.kind else { panic!("expected Hole") };
+        assert_eq!(diameter, "bore = 10 mm");
+        let preset = Preset::capture(&dialog, "Named", &harness.app.session.doc).unwrap();
+        assert_eq!(preset.diameter, "bore");
     }
 
     /// A clearance preset keeps the bolt size, the fit and a diameter typed over the table's;

@@ -70,8 +70,8 @@ fn a_drafted_face_that_cuts_slightly_less_into_a_through_hole_builds() {
 /// `draft-into-hole-refused-0.70.0.sc` was saved by the SolidCraft 0.70.0 release CLI: the block
 /// and hole above, drafted by the parameter `taper`, built at 7.9° and then changed to 8°, where
 /// 0.70.0 refused the draft. So the design holds the block with its hole and no draft. Opened
-/// now, the rebuild says the part came out differently and keeps it as saved; Undo shows it
-/// drafted.
+/// now, it is shown as saved, then drafted, the note naming the step that builds now, and Undo
+/// shows it as saved.
 ///
 /// As saved: 26.1·55·55.7 − π·4.7²·55.7 = 79957.35 − 3865.456442 = 76091.893558.
 ///
@@ -83,7 +83,7 @@ fn a_drafted_face_that_cuts_slightly_less_into_a_through_hole_builds() {
 /// acos(d/r) = 0.4597945, which is 1.915098. That volume is missing from the hole, so the part is
 /// 67966.620308 − 3865.456442 + 1.915098 = 64103.078964.
 #[test]
-fn a_draft_into_a_hole_refused_by_0_70_0_builds_on_undo() {
+fn a_draft_into_a_hole_refused_by_0_70_0_builds_when_opened() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/draft-into-hole-refused-0.70.0.sc");
     let mut opened = crate::session();
     opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
@@ -92,10 +92,10 @@ fn a_draft_into_a_hole_refused_by_0_70_0_builds_on_undo() {
     let saved = volume(&opened);
     assert!(near(saved, 76091.893558), "shown as 0.70.0 saved it at first: {saved}");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut opened, &said, "A");
     let kept = volume(&opened);
     assert!(near(kept, 76091.893558), "kept as saved: {kept}");
-    run(&mut opened, "edit.undo", json!({}));
+    run(&mut opened, "edit.redo", json!({}));
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
     let rebuilt = volume(&opened);
     assert!(near(rebuilt, 64103.078965), "rebuilt: {rebuilt}");
