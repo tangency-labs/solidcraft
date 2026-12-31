@@ -2799,8 +2799,7 @@ impl FaceHit {
     /// [`point`](Self::point) when the exact query finds none, or the body is gone.
     pub fn pick_point(&self, st: &ModelState, p: Vec3) -> Vec3 {
         let Some(b) = st.bodies.get(self.body) else { return self.point };
-        let reach = 4.0 * (b.body.size() * 1e-3).max(1e-3);
-        match b.body.face_point_clear_of_edges(self.face, p, reach) {
+        match b.body.face_point_clear_of_edges(self.face, p, clear_reach(b)) {
             Ok(Some(point)) => point,
             _ => self.point,
         }
@@ -2816,6 +2815,12 @@ impl FaceHit {
     pub fn exact_pick(&self, st: &ModelState, p: Vec3) -> Option<Vec3> {
         exact_pick_on(st.bodies.get(self.body)?, self.face, p)
     }
+}
+
+/// How far from its face's edges a point that is to pick the face alone keeps, where the face is wide
+/// enough: a few pick tolerances ([`FaceHit::pick_point`]).
+pub(crate) fn clear_reach(b: &ModelBody) -> f64 {
+    4.0 * (b.body.size() * 1e-3).max(1e-3)
 }
 
 /// [`FaceHit::exact_pick`] for face `face` of body `b`.

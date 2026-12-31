@@ -352,7 +352,7 @@ pub fn name_new_picks(settings: &mut WeldSettings, parts: &[&ModelBody]) {
 /// by two edges of its face ([`WeldPick::from_edges`]) goes where they put it. Else a face pick's
 /// point is kept where the builder takes it as on its face (within [`TOUCH`]); else a place
 /// moves to the nearest point of the face, so the places keep their layout, and a pick that only
-/// says which face moves to the middle of the face's roomiest part, clear of its edges, so it
+/// says which face moves to a point inside the face, clear of its edges, so it
 /// cannot read as the face beside it.
 fn follow_pick(pick: &mut WeldPick, place: bool, parts: &[&ModelBody]) -> Result<(), WeldStatus> {
     // a fixed point names nothing; a pick without its part or index is refused by the builder
@@ -537,11 +537,12 @@ fn nearest_on(part: &ModelBody, face: usize, p: Vec3) -> Option<Vec3> {
     }
 }
 
-/// A point inside face `face` of `part`, clear of its edges: the middle of its roomiest triangle,
-/// taken onto the exact face.
+/// A point inside face `face` of `part`, clear of its edges, on the exact face.
 fn inside(part: &ModelBody, face: usize) -> Option<Vec3> {
-    let spot = face_spot(part, face)?;
-    Some(nearest_on(part, face, spot.point).unwrap_or(spot.point))
+    let at = face_spot(part, face)?.point;
+    let clear = part.body.face_point_clear_of_edges(face, at, crate::name_lookup::clear_reach(part)).ok().flatten();
+    let on_face = |p: &Vec3| part.body.point_lies_on_face(face, *p, part.body.tolerance()).ok().flatten().is_some();
+    Some(clear.filter(on_face).unwrap_or(at))
 }
 
 /// The size that fits, where the builder's refusal names one: its key among the weld's sizes and
