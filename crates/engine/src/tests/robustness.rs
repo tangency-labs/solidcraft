@@ -308,6 +308,30 @@ fn a_shell_leaves_a_wide_dome_solid_only_where_0_69_0_did_and_says_so() {
     }
 }
 
+/// The same of a sealed hollow with the shape of that plate, in a 100 x 100 x 80 block with an edge
+/// rounded 15 beside its opened top, its walls 3 outward (#42675). The hollow takes a wall too, 3
+/// into it: a space of 54 x 54 x 14 is left, and its dome, radius 20 and 5.5 high, is full. That wall
+/// is thicker than 3 and is said, as without the opening. The hollow's wall touches no other: two bodies.
+///
+/// Volume: the hollow, 60 x 60 x 20 and half a cone, less that space; and the block's walls, the block
+/// grown less the block. Grown, it is 106 long and its section 106 x 83, with 3 x 18 more over the
+/// round and the corner outside a round of 18 less, `(1 - π/4) 18²`.
+#[test]
+fn a_domed_hollow_beside_an_opened_face_says_where_its_wall_is_thicker() {
+    let mut s = domed_plate(20.0, 5.5, false);
+    let corner = |r: f64| (1.0 - PI / 4.0) * r * r;
+    run(&mut s, "solid.box", json!({"corner": [-50, -50, -40], "length": 100, "width": 100, "height": 80, "body_name": "P"}));
+    run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[0, -50, 40]], "radius": 15}));
+    run(&mut s, "solid.combine", json!({"target": "P", "tools": ["A"], "operation": "cut"}));
+    run(&mut s, "solid.shell", json!({"body": "P", "faces": [[0, 10, 40]], "thickness": 3, "direction": "outside"}));
+    assert_eq!(s.model.state().bodies.len(), 2);
+    let hollow = 60.0 * 60.0 * 20.0 + PI * 20.0 * 20.0 * 5.5 / 6.0;
+    let walls = 106.0 * (106.0 * 83.0 + 3.0 * 18.0 - corner(18.0)) - 100.0 * (100.0 * 80.0 - corner(15.0));
+    let (got, want) = (total_volume(&s), walls + hollow - 54.0 * 54.0 * 14.0);
+    assert!((got - want).abs() < 1e-6 * want, "{got}, not {want}");
+    says_the_wall_under_the_dome(s.model.results.last().and_then(|r| r.warning.as_deref()), 20.0, 5.5);
+}
+
 /// `shell-low-dome-pointed-0.69.0.sc`, saved by SolidCraft 0.69.0: that plate with the pointed
 /// dome of radius 20, 5.5 high, shelled 3. 0.69.0 left the dome solid and said nothing
 /// (32327.917 mm³). The design opens as saved, rebuilds to the same part, and says where the
@@ -855,29 +879,40 @@ fn a_shell_only_the_certified_run_builds_keeps_the_body_0_70_0_made() {
     });
 }
 
-/// The live preview's fast pass has no certified run behind it. It refuses that shell, and the
-/// closed 2 mm shell of [`block_lofted_to_a_cylinder`] that only the rules for a touching wall
-/// build, and marks both refusals for the preview's certified pass (#29568). That pass shows the
-/// body OK makes: never the other one, and no refusal where OK builds.
+/// The live preview's fast pass has no certified run behind it. solidcore's refuses that shell, and
+/// the closed 2 mm shell of [`block_lofted_to_a_cylinder`] that only the rules for a touching wall
+/// build: both refusals are marked for the preview's certified pass (#29568). A kernel that needs
+/// no such rules shows the body at once. Either pass shows the body OK makes: never the other
+/// one, and no refusal where OK builds. The volumes are held to 0.01 mm³: over both sides of the
+/// first shell's walls, 2 · 18521 / 3.279 = 11300 mm², that is a millionth of a mm.
 #[cfg(feature = "solidcore")]
 #[test]
 fn a_preview_leaves_the_rules_for_a_touching_wall_to_its_certified_pass() {
     solidcraft_kernel::rigor::following_designs(|| {
         let (steps, shell) = block_under_a_turned_loft();
         let closed = json!({"thickness": 2, "faces": [], "body": "A"});
-        for (steps, shell, want, within) in [(steps, shell, 18521.473303, 1e-6), (block_lofted_to_a_cylinder(), closed, 39188.344, 0.01)] {
+        for (steps, shell, want) in [(steps, shell, 18521.473303), (block_lofted_to_a_cylinder(), closed, 39188.344)] {
             let mut s = script(steps);
             assert!(!s.doc.certify_geometry);
             let cmds = vec![("solid.shell".to_string(), shell.clone())];
-            let Err(fast) = s.preview_world_evaluated(&cmds) else { panic!("{shell}: the fast preview made a body") };
-            assert!(fast.is_unretried(), "{shell}: {fast}");
+            let fast = match s.preview_world_evaluated(&cmds) {
+                Ok((_, evaluated)) => Some(volume_and_counts(&evaluated.0.state())),
+                Err(refused) => {
+                    assert!(refused.is_unretried(), "{shell}: {refused}");
+                    None
+                }
+            };
             let mut certified = s.scratch();
             certified.model.set_preview_certified(true);
             certified.execute("solid.shell", &shell).unwrap();
             run(&mut s, "solid.shell", shell.clone());
             let (shown, made) = (volume_and_counts(&certified.model.state()), volume_and_counts(&s.model.state()));
-            assert_eq!(shown, made, "{shell}: the preview shows what OK makes");
-            assert!((made.0 - want).abs() < within, "{shell}: {}, want {want}", made.0);
+            assert!(shown.1 == made.1 && (shown.0 - want).abs() < 0.01, "{shell}: the preview shows what OK makes: {shown:?}, {made:?}");
+            assert!(
+                fast.is_none_or(|fast| fast.1 == made.1 && (fast.0 - want).abs() < 0.01),
+                "{shell}: the fast preview shows what OK makes: {fast:?}, {made:?}"
+            );
+            assert!((made.0 - want).abs() < 0.01, "{shell}: {}, want {want}", made.0);
         }
     });
 }

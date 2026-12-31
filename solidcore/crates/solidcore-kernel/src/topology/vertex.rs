@@ -1527,6 +1527,25 @@ pub(crate) fn cover_merged_ends(k: &Kernel, b: &mut Brep, v: VertexId) -> Result
     Ok(())
 }
 
+/// Not upstream (#37170): after a squeeze moved another vertex's edge ends onto `v`, grows
+/// `v` to twice [`edge_end_reach`] (`AssertValid`'s test of an edge end), so the vertex
+/// states the gap the squeeze left. `moved` bounds the ends that came: the squeezed
+/// vertex's distance plus its tolerance, and the distances of the glues since. A reach past both `moved` and `v`'s tolerance is
+/// not the squeeze's and is left for the check to report. Grow-only.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id.
+pub(crate) fn cover_squeezed_ends(k: &Kernel, b: &mut Brep, v: VertexId, moved: f64) -> Result<()> {
+    let tol = tolerance(b, v)?;
+    let reach = edge_end_reach(k, b, v)?;
+    let cover = 2.0 * reach;
+    if reach <= tol.max(moved) && cover.is_finite() {
+        set_tolerance(b, v, cover, true, true)?;
+    }
+    Ok(())
+}
+
 /// Not upstream (#33644): grows `v` to twice its largest distance from the ends of its edges
 /// and from its faces' surfaces, where that distance is within the tolerance it has. `v` then
 /// covers them as `AssertValid` asks (each within half the tolerance).

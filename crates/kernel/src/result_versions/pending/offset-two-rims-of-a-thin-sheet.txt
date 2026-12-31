@@ -1,0 +1,1 @@
+offset: a sheet thickened inward by two tolerances is refused instead of returning broken topology; its two rims are no longer taken for one edge (#42483)

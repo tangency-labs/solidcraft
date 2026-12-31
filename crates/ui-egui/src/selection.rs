@@ -144,6 +144,8 @@ pub const CUT_FACES: Accept = 1_048_576;
 /// leaves them out with the model's edges and vertices. An input takes them with [`CUT_FACES`].
 pub const CUT_EDGES: Accept = 4_194_304;
 pub const CUT_VERTICES: Accept = 8_388_608;
+/// Named joint origins, picked by name from the Browser.
+pub const JOINT_ORIGINS: Accept = 16_777_216;
 /// What a 3D axis input takes (Revolve, Circular Pattern, Plane at Angle, Move's Rotate): an
 /// origin or construction axis, a straight sketch line, and an edge or face of the model that
 /// has an axis (a straight or circular edge, a cylinder, cone or torus face; the dialog takes
@@ -154,6 +156,11 @@ pub const AXIS_PICKS: Accept = AXES | EDGES | FACES;
 /// middle of an edge, a circle's centre) and the origin. A round edge stands for its centre
 /// (`Dialog::circle_centre_pick`), so edges are not among the kinds.
 pub const POINT_PICKS: Accept = VERTICES | POINTS | CONSTRUCTION_POINTS | SNAP_POINTS | ORIGIN;
+/// What a field for a position and a direction takes (Align's From and To while it matches
+/// frames): a component and a named joint origin, which are a whole frame each, the origin's and
+/// construction planes, axes and points, and a face, an edge or a point of the model
+/// (`pick_frame::reference`).
+pub const FRAME_PICKS: Accept = POINT_PICKS | FACES | EDGES | PLANES | AXES | OCCURRENCES | JOINT_ORIGINS;
 
 /// What a pick field is for. The purpose decides the field's filter, its hint, what it draws in
 /// the view and how its chips read, so every field of one purpose behaves the same (#39314).
@@ -165,8 +172,12 @@ pub enum Purpose {
     Other,
     /// One axis in space ([`SelInput::axis`]).
     Axis,
+    /// One direction in space ([`SelInput::direction`]).
+    Direction,
     /// One point of the model ([`SelInput::point`]).
     Point,
+    /// A position with a direction ([`SelInput::frame`]).
+    Frame,
 }
 
 /// One selection input of a command dialog ("Profiles", "Edges", "Plane", ...).
@@ -254,15 +265,32 @@ impl SelInput {
         SelInput { purpose: Purpose::Axis, ..SelInput::new(label, AXIS_PICKS, false) }
     }
 
+    /// A field for one direction: an axis field ([`SelInput::axis`]) that also takes a flat face,
+    /// for the direction square to it, out of the material.
+    pub fn direction(label: &'static str) -> SelInput {
+        SelInput { purpose: Purpose::Direction, ..SelInput::axis(label) }
+    }
+
     /// A field for one point of the model: it takes [`POINT_PICKS`]. Only for a command that keeps
     /// what was picked, or that says it keeps the place alone.
     pub fn point(label: &'static str) -> SelInput {
         SelInput { purpose: Purpose::Point, ..SelInput::new(label, POINT_PICKS, false) }
     }
 
-    /// Is this a field for an axis ([`SelInput::axis`])?
+    /// A field for a position and a direction: it takes [`FRAME_PICKS`], and
+    /// `pick_frame::reference` says which frame a pick means.
+    pub fn frame(label: &'static str) -> SelInput {
+        SelInput { purpose: Purpose::Frame, ..SelInput::new(label, FRAME_PICKS, false) }
+    }
+
+    /// Is this a field for a position and a direction ([`SelInput::frame`])?
+    pub fn is_frame(&self) -> bool {
+        self.purpose == Purpose::Frame
+    }
+
+    /// Is this a field for an axis ([`SelInput::axis`]), or for a direction, which takes every axis?
     pub fn is_axis(&self) -> bool {
-        self.purpose == Purpose::Axis
+        matches!(self.purpose, Purpose::Axis | Purpose::Direction)
     }
 
     /// This input drawn by the control that shows it (see [`SelInput::follows_control`]).
@@ -778,6 +806,7 @@ mod shared_geometry_baseline_tests {
             CURVE_PLACES,
             DIMENSIONS,
             CUT_FACES,
+            JOINT_ORIGINS,
             CUT_EDGES,
             CUT_VERTICES,
         ];
