@@ -1,0 +1,1 @@
+boolean: a recess cut in the flat that runs into a sheet metal bend is cut from the panel it lies on alone, not a second time from the panel past the bend (#40726)

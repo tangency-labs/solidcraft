@@ -846,7 +846,8 @@ retain a tool that trims to a straight prism, using its actual trimmed footprint
 tool with varying depth is refused before changing sheet geometry. Pocket profiles can move with planar panels when forming,
 but a pocket crossing a bend zone cannot yet be refolded. A pocket cut into the unfolded sheet across a
 bend's edge is refused where Refold would lose more than 5% of it; where it would lose less, the cut
-gets a warning with the amount. Machining folded bend material,
+gets a warning with the amount. That is the same whichever way the bend turns, as long as it turns away
+from the pocket. Machining folded bend material,
 tapered sheet cuts and other unsupported 3D sheet Cut/Intersect operations report an error before changing
 the design; they cannot silently restore removed material during a later sheet rebuild.
 

@@ -18164,6 +18164,77 @@ fn a_recess_refold_loses_a_little_of_says_how_much() {
     assert_eq!(out["warning"].as_str(), Some(two.as_str()));
 }
 
+/// A 90 x 50 x 1.2 sheet (K = 0.5) with a 50 high edge flange folded 40° round R 1.5, up or down,
+/// unfolded, its volume folded, and a recess 7 wide and 0.25 deep that runs from x 80 to `reach` past
+/// the bend's start at x 90. It opens on the bend's outside, where the bend turns away from it, or on
+/// its inside.
+fn recess_into_a_shallow_bend(up: bool, outside: bool, reach: f64) -> (Session, f64, Value) {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "r", "thickness": 1.2, "k_factor": 0.5, "bend_radius": 1.5, "active": true}));
+    base(&mut s, 90.0, 50.0);
+    let edge = if up { 1.2 } else { 0.0 };
+    run(&mut s, "sheet.flange", json!({"edges": [[90, 25, edge]], "height": 50, "angle": "40 deg", "position": "outside"}));
+    let folded = exact_volume(&s);
+    run(&mut s, "sheet.unfold", json!({}));
+    // Folded up, the sheet's lower face is the bend's outside.
+    let z = if up == outside { -20.0 } else { 1.2 - 0.25 };
+    let out = run(&mut s, "solid.box", json!({"corner": [80, 18, z], "length": 10.0 + reach, "width": 7, "height": 20.25, "operation": "cut"}));
+    (s, folded, out)
+}
+
+/// A recess that runs into a bend is cut from the panel it lies on, whichever way the bend goes
+/// (#40726). Folded up the outlines of both panels end at the bend's inner sharp, 1.5 tan 20° = 0.546
+/// past its start, and a recess past that was refused; folded down they end at the outer one, 2.7 tan
+/// 20° = 0.983, so the flange's reaches back to 1.466 - 0.983 = 0.483, and what lay past that was cut a
+/// second time, square to the flange. At x past the start the outer face lies 2.7 - √(2.7² - x²) off
+/// the panel's, so a recess that reaches r loses 7 times the area under that,
+/// 2.7 r - (r √(2.7² - r²) + 2.7² asin(r / 2.7)) / 2.
+#[test]
+fn a_recess_into_a_bend_is_cut_once_whichever_way_the_bend_turns() {
+    let (ro, wide, deep) = (2.7_f64, 7.0, 0.25);
+    for reach in [0.4_f64, 0.7, 0.9, 1.1] {
+        let lost = wide * (ro * reach - 0.5 * (reach * (ro * ro - reach * reach).sqrt() + ro * ro * (reach / ro).det_asin()));
+        let whole = wide * deep * (10.0 + reach);
+        let mut said = Vec::new();
+        for up in [true, false] {
+            let case = format!("up {up}, {reach} into the bend");
+            let (mut s, folded, out) = recess_into_a_shallow_bend(up, true, reach);
+            assert!((folded - exact_volume(&s) - whole).abs() < 0.001, "{case}: the flat lost {}", folded - exact_volume(&s));
+            said.push(out["warning"].as_str().map(str::to_string));
+            for step in ["sheet.refold", "sheet.unfold", "sheet.refold"] {
+                run(&mut s, step, json!({}));
+                let taken = folded - exact_volume(&s);
+                let by_hand = if step == "sheet.unfold" { whole } else { whole - lost };
+                assert!((taken - by_hand).abs() < 0.001, "{case}, {step}: it took {taken}, by hand {by_hand}");
+            }
+            // A hole beside it, cut in the folded part, takes its own 9 x 1.2 and leaves the recess.
+            run(&mut s, "solid.box", json!({"corner": [40, 5, -5], "length": 3, "width": 3, "height": 10, "operation": "cut"}));
+            assert!((folded - exact_volume(&s) - (whole - lost + 10.8)).abs() < 0.001, "{case}: with a hole {}", folded - exact_volume(&s));
+            run(&mut s, "sheet.unfold", json!({}));
+            assert!((folded - exact_volume(&s) - (whole + 10.8)).abs() < 0.001, "{case}: unfolded with a hole {}", folded - exact_volume(&s));
+            // So does one cut in the flat.
+            run(&mut s, "solid.box", json!({"corner": [50, 5, -5], "length": 3, "width": 3, "height": 10, "operation": "cut"}));
+            run(&mut s, "sheet.refold", json!({}));
+            assert!((folded - exact_volume(&s) - (whole - lost + 21.6)).abs() < 0.001, "{case}: with two holes {}", folded - exact_volume(&s));
+        }
+        assert_eq!(said[0], said[1], "{reach} into the bend");
+        assert!(said[0].as_ref().is_some_and(|w| w.contains("Refold will lose about")), "{reach} into the bend: {said:?}");
+    }
+}
+
+/// On the bend's inside the recess is one panel's too: 0.516 into the bend, short of the inner sharp,
+/// it takes as much of a bend folded down as of one folded up. Folded down it took 0.06 more (#40726).
+#[test]
+fn a_recess_on_a_bends_inside_is_cut_once_whichever_way_the_bend_turns() {
+    let taken = |up: bool| {
+        let (mut s, folded, _) = recess_into_a_shallow_bend(up, false, 0.516);
+        run(&mut s, "sheet.refold", json!({}));
+        folded - exact_volume(&s)
+    };
+    let (up, down) = (taken(true), taken(false));
+    assert!((up - down).abs() < 0.001, "up {up}, down {down}");
+}
+
 /// `sheet-recess-just-past-bend-edge-0.72.0.sc` is the 100 x 60 x 2 flange (R 4, K = 0.5) with a 70
 /// high edge flange folded 150°, unfolded, a 4 x 6 recess 0.5 deep cut from below from x 97 to 101,
 /// folded again and saved with its model by the 0.72.0 release (#39913), which said nothing and
