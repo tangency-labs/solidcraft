@@ -9392,6 +9392,21 @@ fn a_sketch_on_a_plane_on_a_face_that_comes_later_still_builds() {
     assert_eq!(names_in_order(&s), ["Box1", "S", "Raise", "P"]);
 }
 
+/// Picking the same plane again in Redefine Sketch Plane brings a saved design into order.
+#[test]
+fn a_sketch_on_a_later_plane_on_a_face_moves_after_it_when_the_plane_is_picked_again() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Base"}));
+    run(&mut s, "construct.plane.offset", json!({"base": {"face": [30, 10, 10]}, "offset": 5, "name": "P"}));
+    run(&mut s, "sketch.create", json!({"plane": "P", "name": "S"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "timeline.reorder", json!({"feature": "P", "position": 2, "allow_errors": true}));
+    assert_eq!(names_in_order(&s), ["Box1", "S", "P"]);
+    run(&mut s, "sketch.redefine", json!({"sketch": "S", "plane": "P"}));
+    assert_eq!(names_in_order(&s), ["Box1", "P", "S"]);
+}
+
 /// Whether the plane is not built or not built yet is told apart also when the model before the
 /// sketch is the same in both orders and the evaluation is kept.
 #[test]
