@@ -85,7 +85,9 @@ impl Build {
         let (watched, kernel, of, here, validation) = (progress.clone(), kernel.clone(), s.doc.clone(), s.model.clone(), s.validation());
         let at_end = AtEnd(over.clone(), wake);
         let build = move || {
+            // Dropped last: what the window finds then is final.
             let _at_end = at_end;
+            let send = send;
             if watched.is_cancelled() {
                 return;
             }
