@@ -1223,14 +1223,15 @@ fn mark_piece_names(d: &mut Document, version: u32, applied: Option<&[String]>) 
     }
 }
 
-/// The change since which a fillet's bead stops at a hole that leaves no room for its leg.
-const BEADS_STOP_AT_HOLES: &str = "weld-beads-stop-at-holes";
+/// The newest change to what beads are built from a weld's settings: a weld picked over a hole in its joint
+/// is read beside the hole. A design from before an older such change is from before this one too.
+const WELDS_REBUILT: &str = "weld-joint-read-beside-holes";
 
 /// Say of `d`, just read from a design from before then, that its welds can differ in size: their beads are
 /// built again as it opens. Only where it shows one: a suppressed weld has no bead, and one converted to
 /// bodies keeps those as they were saved.
 fn tell_rebuilt_welds(d: &mut Document, version: u32, applied: Option<&[String]>) {
-    if !DESIGN.predates_change(version, applied, BEADS_STOP_AT_HOLES) {
+    if !DESIGN.predates_change(version, applied, WELDS_REBUILT) {
         return;
     }
     let shown = |feature: u64| d.features.iter().any(|f| f.id == feature && !f.suppressed);
@@ -4837,7 +4838,8 @@ mod tests {
         let before = || Some((107, &[][..]));
         let shown = || serde_json::json!([weld(1, false)]);
         assert_eq!(told(shown(), None, before()), 1, "saved by the last release");
-        assert_eq!(told(shown(), None, Some((108, &["closed-corner-picks"][..]))), 1, "saved by a build before the change");
+        assert_eq!(told(shown(), None, Some((108, &[][..]))), 1, "saved by 0.78.0");
+        assert_eq!(told(shown(), None, Some((109, &["axis-through-face-middle"][..]))), 1, "saved by a build before the change");
         assert_eq!(told(shown(), None, None), 0, "saved by this build");
         assert_eq!(told(serde_json::json!([]), None, before()), 0, "no weld");
         assert_eq!(told(serde_json::json!([weld(1, true)]), None, before()), 0, "a suppressed weld");
