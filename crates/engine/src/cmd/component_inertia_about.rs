@@ -2,16 +2,14 @@
 //! such as an edge, a round face's axis, a sketch line or a construction axis (#10998).
 use std::sync::Arc;
 
-use cad_geom::mass;
 use cad_values::Vec3;
 use serde_json::{Map, Value, json};
+use solidcraft_doc::component_properties::About;
 use solidcraft_doc::construct::{self, ConstructGeom, DatumItem, DatumRef, GeoRef};
 use solidcraft_doc::{DocError, FeatureKind, Mat, ModelState, apply_point, apply_vector, mat_inverse, mat_mul};
-use solidcraft_geom::inertia::{self, Tensor3};
 
 use crate::cmd::construct::{GeoForm, GeoFormError, construction_feature, geo_form, is_model_axis, is_sketch_curve_ref, stored_axis_key};
 use crate::params::{bad, vec3};
-use crate::schema::component::{AboutAxis, InertiaAbout};
 use crate::{Result, Session};
 
 /// What `about` says when it is neither a point nor an object naming one or an axis.
@@ -93,54 +91,20 @@ fn point_ref(v: &Value) -> std::result::Result<PointRef<'_>, String> {
     }
 }
 
-/// What `about` asks for, found in the design: in mm, in world coordinates.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(in crate::cmd) enum About {
-    Point(Vec3),
-    /// A line through `origin` along the unit vector `direction`.
-    Axis {
-        origin: Vec3,
-        direction: Vec3,
-    },
-}
-
-impl About {
-    /// The point or line `about` in `p` names, where the properties commands measure the bodies
-    /// of the placement `path` (empty: the whole design). An error says why there is none: a pick
-    /// whose edge or vertex is gone is never read as another one near it.
-    pub(super) fn read(s: &Session, p: &Value, path: &[u64], cmd: &str) -> Result<Option<About>> {
-        let Some(form) = p.get("about").map(about_form).transpose().map_err(|why| bad(cmd, why))?.flatten() else { return Ok(None) };
-        let place = Place { s, path, cmd };
-        Ok(Some(match form {
-            AboutForm::Point(at) => About::Point(at),
-            AboutForm::PointRef(point) => About::Point(place.point(point)?),
-            AboutForm::Axis(axis) => {
-                let (origin, direction) = place.axis(axis)?;
-                About::Axis { origin, direction }
-            }
-        }))
-    }
-
-    /// The reply for a total mass of `mass` grams, its centre and its inertia about that centre;
-    /// `None` when a body's inertia is unknown, which leaves this one unknown too.
-    pub(super) fn reply(self, total: Option<(Vec3, Tensor3)>, mass: f64) -> InertiaAbout {
-        match self {
-            About::Point(point) => InertiaAbout::Point {
-                point,
-                inertia_g_mm2: total
-                    .map(|(centre, own)| inertia::shifted(&own, mass, point - centre))
-                    .filter(|i| i.iter().flatten().all(|x| x.is_finite())),
-            },
-            About::Axis { origin, direction } => {
-                let moment = total.and_then(|(centre, own)| mass::moment_about_line(&own, mass, centre, origin, direction));
-                InertiaAbout::Axis {
-                    axis: AboutAxis { origin, direction },
-                    moment_g_mm2: moment,
-                    radius_of_gyration_mm: moment.and_then(|moment| mass::radius_of_gyration(moment, mass)),
-                }
-            }
+/// The point or line `about` in `p` names, in mm and world coordinates, where the properties
+/// commands measure the bodies of the placement `path` (empty: the whole design). An error says why
+/// there is none: a pick whose edge or vertex is gone is never read as another one near it.
+pub(super) fn read(s: &Session, p: &Value, path: &[u64], cmd: &str) -> Result<Option<About>> {
+    let Some(form) = p.get("about").map(about_form).transpose().map_err(|why| bad(cmd, why))?.flatten() else { return Ok(None) };
+    let place = Place { s, path, cmd };
+    Ok(Some(match form {
+        AboutForm::Point(at) => About::Point(at),
+        AboutForm::PointRef(point) => About::Point(place.point(point)?),
+        AboutForm::Axis(axis) => {
+            let (origin, direction) = place.axis(axis)?;
+            About::Axis { origin, direction }
         }
-    }
+    }))
 }
 
 /// Finds what `about` names in the design placed as the properties commands measure it.

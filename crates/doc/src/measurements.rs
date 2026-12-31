@@ -6,22 +6,24 @@
 //! Each is a read-only parameter too (#14145), measured at one place of the timeline: just after
 //! the step [`KeptMeasurement::after`]. Only the steps after that one read it, so what a step
 //! makes never changes the number it was made with. [`crate::Model::evaluate`] measures the ones
-//! the design uses as it gets there, through the engine's [`set_gauge`]; [`MeasuredNow`] holds
-//! what it found beside the design, never in its file.
+//! the design uses as it gets there ([`crate::measured_at`]); [`MeasuredNow`] holds what it found
+//! beside the design, never in its file.
 
 use std::collections::{BTreeMap, HashSet};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
+use crate::Document;
 use crate::expr::{Kind, Value};
 use crate::ids::ObjectId;
-use crate::{Document, ModelState};
 
 /// Most measurements a design keeps.
 pub const MAX_MEASUREMENTS: usize = 1000;
 /// Longest name a measurement may have (characters).
 pub const MAX_MEASUREMENT_NAME_CHARS: usize = 128;
+/// Most things one measurement measures: bodies, of which a mass can have many.
+pub const MAX_ITEMS: usize = 1000;
 
 /// A measurement kept with the design. The words a newer version may add (`value`, an item's
 /// `type`) are read as text, so a design that holds one still opens and keeps it.
@@ -282,31 +284,6 @@ pub(crate) fn part_name(param: &str, part: &str) -> String {
 /// [`KeptMeasurement::parts`] (mm, radians, grams), or why there is none.
 pub type Gauged = std::result::Result<Vec<f64>, String>;
 
-/// Measures kept measurements in the model as it is after the last of the steps given: each
-/// feature's id with the model just after it, in the timeline's order. One answer for each.
-pub type Gauge = fn(&Document, &[&KeptMeasurement], &[(u64, Arc<ModelState>)]) -> Vec<Gauged>;
-
-static GAUGE: OnceLock<Gauge> = OnceLock::new();
-
-/// Set what measures kept measurements: the engine above this crate, which has the one way to find
-/// what was picked and to measure it. The first one set stays.
-pub fn set_gauge(gauge: Gauge) {
-    let _ = GAUGE.set(gauge);
-}
-
-/// Measure `kept` after the last of `steps`.
-pub(crate) fn gauge(doc: &Document, kept: &[&KeptMeasurement], steps: &[(u64, Arc<ModelState>)]) -> Vec<Gauged> {
-    let mut found = GAUGE.get().map(|gauge| gauge(doc, kept, steps)).unwrap_or_default();
-    found.resize_with(kept.len(), || Err("it could not be measured".into()));
-    // A number that is none is a reason.
-    let whole = |(n, m): (Gauged, &&KeptMeasurement)| match n {
-        Ok(v) if v.len() == m.parts().len() && v.iter().all(|v| v.is_finite()) => Ok(v),
-        Ok(_) => Err("it could not be measured".into()),
-        Err(why) => Err(why),
-    };
-    found.into_iter().zip(kept).map(whole).collect()
-}
-
 /// What a kept measurement was measured of, beside the model: the numbers stand while it measures
 /// the same thing and nothing weighs otherwise.
 #[derive(Clone)]
@@ -470,7 +447,7 @@ impl Document {
 
     /// Whether the kept measurements the design uses measure the same things in `other`, under the
     /// same names.
-    pub(crate) fn same_measured_inputs(&self, other: &Document) -> bool {
+    pub fn same_measured_inputs(&self, other: &Document) -> bool {
         self.measurements == other.measurements || {
             let (a, b) = (self.measured_in_use(), other.measured_in_use());
             a.len() == b.len() && a.iter().zip(&b).all(|(a, b)| a.param == b.param && a.measures_as(b))

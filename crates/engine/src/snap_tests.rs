@@ -431,17 +431,18 @@ fn rounded_plate() -> Session {
 /// complex fillets (#30787).
 #[test]
 fn hovering_a_round_reads_no_other_faces_surface() {
-    use crate::cmd::measure_sel::{measured_shape, surfaces_read};
+    use crate::cmd::measure_sel::measured_shape;
+    use solidcraft_doc::measure_sel::counted::surfaces;
     let s = rounded_plate();
     let faces = s.model.state().bodies[0].body.face_count();
     let round = face(&s, |p| p.x <= 4.0 + 1e-9 && p.y <= 4.0 + 1e-9);
-    let before = surfaces_read();
+    let before = surfaces();
     let points = snap_points(&s, &round);
-    assert_eq!(surfaces_read() - before, 2, "the round's own, for its shape and its ends' centres");
+    assert_eq!(surfaces() - before, 2, "the round's own, for its shape and its ends' centres");
     assert_eq!(points.len(), 2, "the centres of its two ends: {points:?}");
-    let before = surfaces_read();
+    let before = surfaces();
     assert!(measured_shape(&s, &round).is_some());
-    assert!(surfaces_read() - before > faces, "a measurement looks for the slot");
+    assert!(surfaces() - before > faces, "a measurement looks for the slot");
 }
 
 /// The shape a hover asks for is the one a measurement finds, on every face and edge.
@@ -471,7 +472,7 @@ fn a_hovered_shape_is_the_measured_one() {
 #[test]
 fn the_points_of_a_face_work_out_no_edge_length() {
     use crate::cmd::measure_sel::measured_shape;
-    use crate::tests::exact_edge_lengths::take;
+    use solidcraft_doc::measure_sel::counted::take_edge_lengths as take;
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 40}));
     run(&mut s, "solid.cylinder", json!({"radius": 9, "height": 50, "base": [30, 20, -5], "axis": "Z", "operation": "cut"}));

@@ -9,10 +9,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use solidcraft_doc::{Document, FeatureKind, IDENTITY, Mat, ModelBody, ModelState};
+use crate::{Document, FeatureKind, IDENTITY, Mat, Model, ModelBody, ModelState};
 use solidcraft_kernel::api::record::Vec3;
-
-use crate::Session;
 
 /// A body, by its name and the feature that made it (0: not known).
 type Named<'a> = (&'a str, u64);
@@ -31,33 +29,33 @@ struct Step {
 
 /// The model after each feature with its place among them, and the steps that move bodies or
 /// convert one.
-pub(super) struct Timeline {
+pub struct Timeline {
     made: HashMap<u64, (usize, Arc<ModelState>)>,
     steps: Vec<Step>,
 }
 
 /// A measured body as the timeline leaves it.
-pub(super) struct BodyNow {
-    pub(super) name: String,
-    pub(super) maker: u64,
+pub struct BodyNow {
+    pub name: String,
+    pub maker: u64,
     /// From where the feature that made it put it to where it is now.
-    pub(super) frame: Mat,
+    pub frame: Mat,
 }
 
 impl BodyNow {
-    pub(super) fn is(&self, b: &ModelBody) -> bool {
+    pub fn is(&self, b: &ModelBody) -> bool {
         b.name == self.name && b.feature == self.maker
     }
 }
 
 impl Timeline {
-    pub(super) fn of(s: &Session) -> Timeline {
-        let steps = s.model.results.iter().filter(|r| !r.skipped).map(|r| (r.id, &r.state));
-        Self::through(&s.doc, steps)
+    pub fn of(doc: &Document, model: &Model) -> Timeline {
+        let steps = model.results.iter().filter(|r| !r.skipped).map(|r| (r.id, &r.state));
+        Self::through(doc, steps)
     }
 
     /// The timeline of the features `results` of `doc`, each with the model just after it.
-    pub(super) fn through<'a>(doc: &Document, results: impl Iterator<Item = (u64, &'a Arc<ModelState>)>) -> Timeline {
+    pub fn through<'a>(doc: &Document, results: impl Iterator<Item = (u64, &'a Arc<ModelState>)>) -> Timeline {
         let (mut made, mut steps) = (HashMap::new(), Vec::new());
         let mut before: Option<&Arc<ModelState>> = None;
         for (at, (id, state)) in results.enumerate() {
@@ -77,7 +75,7 @@ impl Timeline {
 
     /// An active transfer already moved the selected placement's reference to its destination.
     /// A reference still at the source belongs to a sibling, even if it is now the only one.
-    pub(super) fn transferred_from(&self, doc: &solidcraft_doc::Document, component: u64, name: &str, maker: u64) -> bool {
+    pub(super) fn transferred_from(&self, doc: &Document, component: u64, name: &str, maker: u64) -> bool {
         // Under the name and maker it has at that step: a conversion before it gave it new ones.
         let left = std::cell::RefCell::new(None);
         self.follow((name, maker), |step, body| {
@@ -100,7 +98,7 @@ impl Timeline {
     }
 
     /// The body `maker` made under `name`, as the timeline leaves it.
-    pub(super) fn now(&self, name: &str, maker: u64) -> BodyNow {
+    pub fn now(&self, name: &str, maker: u64) -> BodyNow {
         self.follow((name, maker), moved)
     }
 
@@ -108,7 +106,7 @@ impl Timeline {
     /// measured now (`has`): the two were joined, or `other` was split off. Each step moves that part
     /// with the body it is on just then: the body itself, `other` once it has the part, or another
     /// one between them.
-    pub(super) fn onto(&self, name: &str, maker: u64, other: &ModelBody, has: &dyn Fn(&ModelBody) -> bool) -> Mat {
+    pub fn onto(&self, name: &str, maker: u64, other: &ModelBody, has: &dyn Fn(&ModelBody) -> bool) -> Mat {
         let other = (other.name.as_str(), other.feature);
         let on = |st: &ModelState, body: Named| find(st, body).is_some_and(has);
         // What the body was copied from has the same names from the start: they tell nothing then.
@@ -131,8 +129,8 @@ impl Timeline {
     }
 
     /// Where `maker` put the point `at` of its body `name`, which lies there now.
-    pub(super) fn made_at(&self, name: &str, maker: u64, at: Vec3) -> Option<Vec3> {
-        solidcraft_doc::mat_inverse(&self.now(name, maker).frame).map(|back| solidcraft_doc::apply_point(&back, at))
+    pub fn made_at(&self, name: &str, maker: u64, at: Vec3) -> Option<Vec3> {
+        crate::mat_inverse(&self.now(name, maker).frame).map(|back| crate::apply_point(&back, at))
     }
 
     /// `body` through the steps after the one that made it: what moved before is no motion of it.
@@ -144,7 +142,7 @@ impl Timeline {
             let body = (now.name.as_str(), now.maker);
             let Some(source) = &step.converts else {
                 if let Some(motion) = motion(step, body) {
-                    now.frame = solidcraft_doc::mat_mul(&motion, &now.frame);
+                    now.frame = crate::mat_mul(&motion, &now.frame);
                 }
                 continue;
             };
@@ -167,7 +165,7 @@ fn moved(step: &Step, body: Named) -> Option<Mat> {
     if was == is {
         return Some(IDENTITY);
     }
-    Some(solidcraft_doc::mat_mul(&is, &solidcraft_doc::mat_inverse(&was)?))
+    Some(crate::mat_mul(&is, &crate::mat_inverse(&was)?))
 }
 
 fn find<'a>(st: &'a ModelState, (name, maker): Named) -> Option<&'a ModelBody> {

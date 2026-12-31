@@ -14,7 +14,7 @@ use std::f64::consts::{PI, TAU};
 
 /// The exact shape of a picked item.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum Shape {
+pub enum Shape {
     /// A circle, an arc or a cylinder. `center` lies on the axis: a circle's or arc's centre,
     /// or for a cylinder the point of the axis level with the middle of the face. `lo..hi` is
     /// the extent along `axis` from `center` (0..0 for a planar circle). `angle` is the span
@@ -44,14 +44,14 @@ pub(crate) enum Shape {
 const FULL_TURN: f64 = TAU - 1e-3;
 
 impl Shape {
-    pub(crate) fn full(&self) -> bool {
+    pub fn full(&self) -> bool {
         matches!(self, Shape::Round { angle, .. } if *angle >= FULL_TURN)
     }
 }
 
 /// Diameter, radius and length (circumference or arc length, with the arc's angle) of a round
 /// item, added to its description. Ø first, then R, then the length.
-pub(crate) fn add_round(v: &mut Value, shape: &Shape) {
+pub fn add_round(v: &mut Value, shape: &Shape) {
     let Shape::Round { center, axis, radius, angle, planar, .. } = *shape else { return };
     v["diameter"] = json!(2.0 * radius);
     v["radius"] = json!(radius);
@@ -76,7 +76,7 @@ pub(crate) fn add_round(v: &mut Value, shape: &Shape) {
 /// circular edge is a torus whose tube radius is the fillet's (`major_radius` is the ring
 /// through the middle of the rolling ball), a ball or a spherical corner patch a sphere. These
 /// faces have no axis to measure from, so they stay out of [`Shape`].
-pub(crate) fn add_curved(v: &mut Value, surface: Option<solidcraft_kernel::FaceSurface>) {
+pub fn add_curved(v: &mut Value, surface: Option<solidcraft_kernel::FaceSurface>) {
     use solidcraft_kernel::FaceSurface;
     let (radius, kind) = match surface {
         Some(FaceSurface::Torus { minor, major, .. }) if minor.is_finite() && minor > 0.0 => {
@@ -95,7 +95,7 @@ pub(crate) fn add_curved(v: &mut Value, surface: Option<solidcraft_kernel::FaceS
 
 /// Cylinder `axis` through `origin` of radius `radius` over the points of its face: the
 /// round shape, centred level with the middle of the face, with its extent and coverage.
-pub(crate) fn cylinder(origin: Vec3, axis: UnitVec3, radius: f64, pts: &[Vec3]) -> Option<Shape> {
+pub fn cylinder(origin: Vec3, axis: UnitVec3, radius: f64, pts: &[Vec3]) -> Option<Shape> {
     if pts.is_empty() || !(radius.is_finite() && radius > 0.0) {
         return None;
     }
@@ -107,7 +107,7 @@ pub(crate) fn cylinder(origin: Vec3, axis: UnitVec3, radius: f64, pts: &[Vec3]) 
 }
 
 /// The angle around the axis the points cover: a whole turn less the widest gap between them.
-pub(crate) fn coverage(center: Vec3, axis: UnitVec3, pts: &[Vec3]) -> f64 {
+pub fn coverage(center: Vec3, axis: UnitVec3, pts: &[Vec3]) -> f64 {
     let x = axis.any_perp();
     let y = axis.cross(x);
     let mut angles: Vec<f64> = pts
@@ -138,7 +138,7 @@ fn bulge(center: Vec3, axis: UnitVec3, pts: &[Vec3]) -> Option<Vec3> {
 }
 
 /// Closest points of two infinite lines (a point and a unit direction each).
-pub(super) fn line_line(p1: Vec3, d1: UnitVec3, p2: Vec3, d2: UnitVec3) -> (Vec3, Vec3) {
+pub fn line_line(p1: Vec3, d1: UnitVec3, p2: Vec3, d2: UnitVec3) -> (Vec3, Vec3) {
     let w = p1 - p2;
     let b = d1.dot(d2);
     let denom = 1.0 - b * b;
@@ -157,7 +157,7 @@ fn parallel(a: impl Into<Vec3>, b: impl Into<Vec3>) -> bool {
 
 /// A measurement from a round item's centre or axis.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Centre {
+pub struct Centre {
     pub distance: f64,
     pub from: Vec3,
     pub to: Vec3,
@@ -171,7 +171,7 @@ pub(crate) struct Centre {
 /// Centre-to-centre (axis to axis, axis to plane, line or point) between two items, when one
 /// of them is round. `None` for pairs without a round item and where an axis meets the other
 /// item at an angle that gives no single distance (a cylinder crossing a plane).
-pub(crate) fn centre(a: &Shape, b: &Shape) -> Option<Centre> {
+pub fn centre(a: &Shape, b: &Shape) -> Option<Centre> {
     match (a, b) {
         (Shape::Round { .. }, _) => from_round(a, b),
         (_, Shape::Round { .. }) => from_round(b, a).map(|c| Centre {
@@ -273,7 +273,7 @@ fn from_round(a: &Shape, b: &Shape) -> Option<Centre> {
 /// so the dimension is drawn on it) moved onto the first plane. Planes at an angle meet: only
 /// when both run on for ever (datum planes, `meet`) is that a distance of zero on their line of
 /// intersection; a face ends, so its distance is left to its own points (`None`).
-pub(crate) fn plane_plane(p1: Vec3, n1: UnitVec3, p2: Vec3, n2: UnitVec3, anchor: Vec3, meet: bool) -> Option<(f64, Vec3, Vec3)> {
+pub fn plane_plane(p1: Vec3, n1: UnitVec3, p2: Vec3, n2: UnitVec3, anchor: Vec3, meet: bool) -> Option<(f64, Vec3, Vec3)> {
     let (v1, v2) = (n1.vec(), n2.vec());
     let across = v1.cross(v2);
     if across.len() < 1e-6 {
@@ -295,13 +295,13 @@ pub(crate) fn plane_plane(p1: Vec3, n1: UnitVec3, p2: Vec3, n2: UnitVec3, anchor
 /// A slot's sizes: width (the ends' diameter), the distance between the ends' centres and the
 /// overall length, with the two centres.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Slot {
+pub struct Slot {
     pub width: f64,
     pub centres: (Vec3, Vec3),
 }
 
 impl Slot {
-    pub(crate) fn json(&self) -> Value {
+    pub fn json(&self) -> Value {
         let c2c = self.centres.0.dist(self.centres.1);
         json!({"width": self.width, "center_distance": c2c, "overall_length": c2c + self.width, "centers": [self.centres.0, self.centres.1]})
     }
@@ -310,7 +310,7 @@ impl Slot {
 /// A slot's outline in its plane: two half-circle ends of one radius joined by two straight
 /// sides. `arcs` are (centre, radius, swept angle) with pieces of one end already merged,
 /// `lines` the straight pieces (2D, in the sketch plane).
-pub(crate) fn slot_outline(
+pub fn slot_outline(
     arcs: &[(cad_values::Vec2, f64, f64)],
     lines: &[(cad_values::Vec2, cad_values::Vec2)],
 ) -> Option<(cad_values::Vec2, cad_values::Vec2, f64)> {
@@ -333,7 +333,7 @@ pub(crate) fn slot_outline(
 /// A slot cut or boss on a solid, found from one of its half-cylinder ends: another half
 /// cylinder of the same radius on a parallel axis, bulging the other way, and two planes along
 /// the slot `r` either side of its centre line. `faces` gives each face's surface and points.
-pub(crate) fn slot_from_faces(picked: &Shape, picked_pts: &[Vec3], faces: &[(solidcraft_kernel::FaceSurface, Vec<Vec3>)]) -> Option<Slot> {
+pub fn slot_from_faces(picked: &Shape, picked_pts: &[Vec3], faces: &[(solidcraft_kernel::FaceSurface, Vec<Vec3>)]) -> Option<Slot> {
     use solidcraft_kernel::FaceSurface;
     let Shape::Round { center, axis, radius, angle, planar: false, .. } = *picked else { return None };
     if (angle - PI).abs() > 0.3 {

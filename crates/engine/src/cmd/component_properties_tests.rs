@@ -3,6 +3,7 @@ use cad_geom::det::DetMath;
 use cad_values::{Vec2, Vec3};
 use serde_json::Value;
 use solidcraft_derive::json;
+use solidcraft_doc::component_properties::work;
 use solidcraft_geom::prelude::*;
 
 fn run(s: &mut Session, cmd: &str, params: Value) -> Value {
@@ -1034,12 +1035,12 @@ fn repeated_placements_reuse_one_measurement_of_their_body() {
     run(&mut s, "occurrence.move", json!({"occurrence": turned["occurrence"], "translate": [0, 0, 0], "axis": [1, 1, 1], "angle": "30 deg"}));
     let first = run(&mut s, "component.properties", json!({"component": "root"}));
     assert_eq!(first["body_count"], 82, "{first}");
-    let (again, all) = super::work::capture(|| run(&mut s, "component.properties", json!({"component": "root"})));
+    let (again, all) = work::capture(|| run(&mut s, "component.properties", json!({"component": "root"})));
     assert_eq!(first, again);
-    let (block, one) = super::work::capture(|| run(&mut s, "occurrence.properties", json!({"occurrence": turned["occurrence"]})));
+    let (block, one) = work::capture(|| run(&mut s, "occurrence.properties", json!({"occurrence": turned["occurrence"]})));
     // Before, every placed copy was transformed and tessellated afresh (82 here); now no copy
     // is, and the work is the same for 41 placements as for one: one spread per distinct body.
-    let per_body = super::work::Work { placed_measures: 0, spreads: 2 };
+    let per_body = work::Work { placed_measures: 0, spreads: 2 };
     assert_eq!(all, per_body, "41 placements");
     assert_eq!(one, per_body, "one placement");
     close(&first["total"]["volume_mm3"], 41.0 * block["total"]["volume_mm3"].as_f64().unwrap());
@@ -1062,7 +1063,7 @@ fn a_placed_body_measures_as_its_placed_copy() {
     ];
     for body in &state.bodies {
         for m in placements {
-            let fast = super::measure_placed(body, m).unwrap();
+            let fast = solidcraft_doc::component_properties::measure_placed(body, m).unwrap();
             let placed = solidcraft_kernel::transform_matrix(&body.body, m).unwrap();
             let slow = solidcraft_kernel::measure(&placed).unwrap();
             let near = |a: f64, b: f64, tol: f64| assert!((a - b).abs() <= tol * b.abs().max(1.0), "{} {a} != {b}", body.name);

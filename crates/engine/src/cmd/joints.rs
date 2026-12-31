@@ -4638,7 +4638,7 @@ fn body_centre(s: &Session, occ: u64) -> Vec3 {
             // linked subassembly) is in the component's through its offset. Its box is placed
             // there by the function that places a body's box already, not worked out again here.
             match s.doc.model_body_offset(b) {
-                Some(offset) => bb.union(&super::component::properties::placed_box(offset, &own)),
+                Some(offset) => bb.union(&solidcraft_doc::component_properties::placed_box(offset, &own)),
                 None => bb.union(&own),
             }
         })

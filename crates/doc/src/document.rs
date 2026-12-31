@@ -10727,10 +10727,13 @@ impl Document {
         *self == normalized
     }
 
-    /// Only kept measurements changed, such as where a label stands: they read the model and never
-    /// change it. The same whole-Document proof as [`Document::differs_only_in_render`].
+    /// Only kept measurements changed, such as where a label stands, and none that an expression
+    /// reads measures something else: such ones read the model and never change it. The same
+    /// whole-Document proof as [`Document::differs_only_in_render`].
     pub fn differs_only_in_measurements(&self, previous: &Document) -> bool {
-        self.measurements != previous.measurements && self.same_apart_from(previous, &[DesignPart::Measurements])
+        self.measurements != previous.measurements
+            && self.same_apart_from(previous, &[DesignPart::Measurements])
+            && self.same_measured_inputs(previous)
     }
 
     /// Only drawings changed: nothing to evaluate, as a drawing reads the model and never changes
@@ -12059,6 +12062,12 @@ impl Document {
     }
 
     pub(crate) fn referenced_names(&self) -> std::collections::HashSet<String> {
+        self.names_referenced(|sketch| sketch.text_exprs().into_iter().flat_map(|(_, e)| expr::references(e)).collect())
+    }
+
+    /// [`Self::referenced_names`], with what `texts` says the texts, points and equation curves of
+    /// a sketch read.
+    pub(crate) fn names_referenced(&self, texts: fn(&Sketch) -> Vec<String>) -> std::collections::HashSet<String> {
         let mut used = std::collections::HashSet::new();
         for rule in &self.configs.rules {
             used.extend(rule.parameter_references());
@@ -12079,7 +12088,7 @@ impl Document {
             }
             if let FeatureKind::Sketch { sketch, .. } = &f.kind {
                 used.extend(sketch.dimension_params().into_iter().cloned());
-                used.extend(sketch.text_exprs().into_iter().flat_map(|(_, e)| expr::references(e)));
+                used.extend(texts(sketch));
                 // The words of a text read parameters in their own syntax (`'Size ' + number(w)`).
                 used.extend(sketch.text_word_exprs().into_iter().flat_map(|e| crate::text_params::references(e)));
             }

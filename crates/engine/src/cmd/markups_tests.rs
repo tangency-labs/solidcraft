@@ -1584,9 +1584,8 @@ fn a_kept_measurement_from_a_newer_or_a_broken_file_is_listed_without_a_number()
 /// hole (`--nocapture` prints the times). A design keeps at most 1,000.
 #[test]
 fn fifty_kept_measurements_are_measured_when_asked_and_only_what_changed() {
-    use super::super::measurements::TIMES_MEASURED;
+    use solidcraft_doc::measured_at::take_times_measured as measured;
     let mut s = plate_pin_and_stop();
-    let measured = || TIMES_MEASURED.with(std::cell::Cell::take);
     let timed = |s: &mut Session, id: &str, p: Value| {
         let t = std::time::Instant::now();
         let r = run(s, id, p);
@@ -1902,6 +1901,82 @@ fn a_lost_measurement_stops_what_uses_it_and_says_why() {
     assert!((pin.x - 7.8).abs() < 1e-6, "{pin:?}");
 }
 
+/// An equation curve's own variable is no measurement of that name: no circle, no use of it, and no
+/// failure with it. The end of the curve's range is read without the variable, so it is one.
+#[test]
+fn an_equation_curves_variable_is_no_kept_measurement() {
+    let mut s = Session::default();
+    let curve = |s: &mut Session, name: &str, end: Value| {
+        run(s, "sketch.create", json!({"plane": "XY", "name": name}));
+        run(s, "sketch.equation_curve", json!({"explicit": true, "y": "x / 10", "start": 0, "end": end}));
+        run(s, "sketch.finish", json!({}));
+    };
+    curve(&mut s, "Before", json!(20));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "Bar", "name": "Bar"}));
+    let end = |x: f64| json!({"type": "face", "body": "Bar", "at": [x, 10, 5]});
+    let row = run(&mut s, "measurement.add", json!({"name": "x", "value": "distance", "items": [end(0.0), end(30.0)]}));
+    assert_eq!((&row["parameter"]["name"], &row["parameter"]["after"]), (&json!("x"), &json!("Bar")), "{row}");
+    run(&mut s, "timeline.edit", json!({"feature": "Bar", "set": {"height": "12"}}));
+    assert_eq!(errors(&s), Vec::<String>::new());
+    assert!(s.doc.measured_in_use().is_empty());
+    run(&mut s, "timeline.export_script", json!({}));
+
+    curve(&mut s, "After", json!("x"));
+    assert_eq!(s.doc.measured_in_use().len(), 1);
+    let sketch = s.doc.find_feature("After").unwrap().id;
+    let reach = |s: &Session| s.model.state().sketch(sketch).unwrap().sketch.points.iter().map(|p| p.pos.x).fold(0.0, f64::max);
+    assert!((reach(&s) - 30.0).abs() < 1e-9, "{}", reach(&s));
+    let e = refusal(&mut s, "timeline.reorder", json!({"feature": "After", "position": 0}));
+    assert!(e.contains("`x` is measured after `Bar`, which comes after `After`"), "{e}");
+    // Lost, it stops the sketch that reads it alone.
+    run(&mut s, "timeline.suppress", json!({"features": ["Bar"], "suppressed": true}));
+    let e = errors(&s);
+    assert!(e.len() == 1 && e[0].starts_with("After: ") && e[0].contains("the measurement `x` has no value"), "{e:?}");
+}
+
+/// The list of the parameters says why a measurement that nothing uses has no number, as it does
+/// for one that is used.
+#[test]
+fn the_parameters_say_why_an_unused_measurement_has_no_number() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "body_name": "Plate", "name": "Plate"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"diameter": 10, "height": 10, "base": [20, 20, 0], "operation": "cut", "targets": ["Plate"], "name": "Hole"}),
+    );
+    let wall = json!({"type": "face", "body": "Plate", "at": [25, 20, 5]});
+    run(&mut s, "measurement.add", json!({"name": "Bore", "value": "diameter", "items": [wall]}));
+    let listed = |s: &mut Session| run(s, "parameters.list", json!({"filter": "measured"}))["parameters"][0].clone();
+    let row = listed(&mut s);
+    assert!(row["value"] == json!(10.0) && row["error"].is_null(), "{row}");
+    run(&mut s, "timeline.suppress", json!({"features": ["Hole"], "suppressed": true}));
+    let row = listed(&mut s);
+    assert!(row["value"].is_null(), "{row}");
+    assert_eq!(row["error"], "the measurement `Bore` has no value: the face of `Plate` is made by `Hole`, which is suppressed", "{row}");
+}
+
+/// A measurement nothing used yet is measured for the command that names it in the design as it is
+/// then, after the edits left for that command to evaluate.
+#[test]
+fn a_command_after_a_deferred_edit_reads_the_measurement_of_the_edited_design() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "Bar", "name": "Bar"}));
+    let end = |x: f64| json!({"type": "face", "body": "Bar", "at": [x, 10, 5]});
+    run(&mut s, "measurement.add", json!({"name": "Span", "value": "distance", "items": [end(0.0), end(30.0)]}));
+    s.set_defer_edit_refreshes(true);
+    run(&mut s, "timeline.edit", json!({"feature": "Bar", "set": {"length": "45"}}));
+    s.set_defer_edit_refreshes(false);
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [0, 40, 0], "length": "Span", "width": 5, "height": 5, "operation": "new_body", "body_name": "Rule", "name": "Rule"}),
+    );
+    assert_eq!(errors(&s), Vec::<String>::new());
+    let rule = s.model.state().body("Rule").unwrap().body.exact_bounds().unwrap().size();
+    assert!((rule.x - 45.0).abs() < 1e-9, "{rule:?}");
+}
+
 /// Renamed on either side, the measurement, its parameter and every expression have one name, and
 /// one that is used can't be deleted.
 #[test]
@@ -2031,8 +2106,7 @@ fn a_broken_kept_parameter_opens_and_says_why_it_has_no_value() {
 /// once for each change of what it measures.
 #[test]
 fn only_a_kept_measurement_that_is_used_is_measured_by_an_edit() {
-    use super::super::measurements::TIMES_MEASURED;
-    let measured = || TIMES_MEASURED.with(std::cell::Cell::take);
+    use solidcraft_doc::measured_at::take_times_measured as measured;
     let mut s = row_of_holes();
     let end = |x: f64| json!({"type": "face", "body": "Bar", "at": [x, 10, 5]});
     for _ in 0..50 {
@@ -2418,8 +2492,7 @@ fn a_kept_centre_of_a_placed_component_is_in_its_own_coordinates_in_expressions(
 /// calculation when some are used, and one to list them all.
 #[test]
 fn fifty_kept_properties_cost_an_edit_nothing_and_are_worked_out_together() {
-    use super::super::measurements::TIMES_MEASURED;
-    let measured = || TIMES_MEASURED.with(std::cell::Cell::take);
+    use solidcraft_doc::measured_at::take_times_measured as measured;
     let mut s = two_blocks();
     for n in 0..50 {
         let value = ["mass", "center_of_mass", "center_of_volume", "inertia", "principal_moments"][n % 5];

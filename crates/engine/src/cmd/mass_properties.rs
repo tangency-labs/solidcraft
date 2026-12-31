@@ -447,7 +447,9 @@ pub fn assembly(doc: &Document, state: &ModelState, every_placement: bool) -> Re
         }
         let sheet = state.surface_sheets.iter().find(|sheet| sheet.body == body.definition_name() && !sheet.perforations.is_empty());
         let volume_centroid: Result<(f64, Vec3)> = if sheet.is_some() {
-            super::inspect::measure_body(body, Some(state)).map(|measured| (measured.volume, measured.centroid))
+            solidcraft_doc::measure_sel::measure_body(body, Some(state))
+                .map(|measured| (measured.volume, measured.centroid))
+                .map_err(EngineError::from)
         } else {
             solidcraft_kernel::measure_mass(&body.body).map(|measured| (measured.volume, measured.centroid)).map_err(EngineError::from)
         };

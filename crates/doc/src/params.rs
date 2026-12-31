@@ -231,7 +231,7 @@ impl DrivenParam {
     }
 
     /// Why nothing reads it, a kept measurement without a value.
-    pub(crate) fn no_number(&self) -> String {
+    pub fn no_number(&self) -> String {
         let why = self.problem.as_deref().unwrap_or("it was not measured yet");
         format!("the measurement `{}` has no value: {why}", self.name)
     }
@@ -628,11 +628,8 @@ impl Document {
                         first_error.get_or_insert(err);
                     }
                 }
-                for (_, e) in sketch.text_exprs() {
-                    let refs = expr::references(e);
-                    if let Some(err) = first_bad(&refs, feat_idx) {
-                        first_error.get_or_insert(err);
-                    }
+                if let Some(err) = first_bad(&text_reads(sketch), feat_idx) {
+                    first_error.get_or_insert(err);
                 }
             }
             if let FeatureKind::CapturePosition { joints, .. } = &f.kind {
@@ -838,12 +835,8 @@ impl Document {
         {
             *taken.entry(name.to_string()).or_default() += 1;
         }
-        for f in &self.features {
-            if let FeatureKind::Sketch { sketch, .. } = &f.kind {
-                for name in sketch.driven_dimension_params() {
-                    *taken.entry(name.clone()).or_default() += 1;
-                }
-            }
+        for name in self.driven_names() {
+            *taken.entry(name.to_string()).or_default() += 1;
         }
         // `next` never goes down. Every `dN` with N below it is taken or in `freed` (the names
         // that surplus names gave back), so the lowest free name is the lowest of `freed`, or else
@@ -2352,6 +2345,15 @@ fn doc_len(units: &str) -> f64 {
     }
 }
 
+/// The names the texts, points and equation curves of `sketch` read. An equation curve's own
+/// variable (`t`, or `x`) is none of them in its formulas, though a parameter may have that name.
+pub(crate) fn text_reads(sketch: &solidcraft_sketch::Sketch) -> Vec<String> {
+    let own = |e: &String, name: &str| {
+        matches!(name, "t" | "x") && sketch.equations.iter().any(|q| q.list().into_iter().any(|(what, f)| std::ptr::eq(f, e) && q.hides(what, name)))
+    };
+    sketch.text_exprs().into_iter().flat_map(|(_, e)| expr::references(e).into_iter().filter(move |name| !own(e, name))).collect()
+}
+
 /// Rename parameter `old` to `new` in a sketch: its dimensions, pattern counts and spacings,
 /// point and text expressions, equation formulas and text words. How many references changed.
 /// [`Document::rename_param`] renames a design's sketches with it, and the model the solved
@@ -2924,12 +2926,11 @@ impl Document {
 
     /// Every name an expression of the design reads, wherever [`Self::param_users`] finds one.
     pub(crate) fn names_read_anywhere(&self) -> HashSet<String> {
-        let mut used = self.referenced_names();
+        let mut used = self.names_referenced(text_reads);
         for f in &self.features {
             used.extend(f.kind.size_references());
-            if let FeatureKind::Sketch { sketch, .. } = &f.kind {
+            if matches!(f.kind, FeatureKind::Sketch { .. }) {
                 used.extend(Self::feature_reads(f, &RuleReads::default()));
-                used.extend(sketch.equations.iter().flat_map(|q| q.list()).flat_map(|(_, e)| expr::references(e)));
             }
         }
         let rules = self.rule_reads();
@@ -3529,7 +3530,7 @@ impl Document {
             names.extend(sketch.patterns.iter().flat_map(|p| p.expressions.values()).flat_map(|e| expr::references(e)));
             names.extend(sketch.patterns.iter().flat_map(|p| p.kind.row_expressions()).flat_map(|e| expr::references(e)));
             names.extend(sketch.groups.iter().flat_map(|g| g.patterns.iter()).flat_map(|gp| gp.expressions()).flat_map(|e| expr::references(e)));
-            names.extend(sketch.text_exprs().into_iter().flat_map(|(_, e)| expr::references(e)));
+            names.extend(text_reads(sketch));
             names.extend(sketch.patterns.iter().filter_map(|p| p.count_expression.as_deref()).flat_map(expr::references));
             names.extend(sketch.text_word_exprs().into_iter().flat_map(|e| crate::text_params::references(e)));
         }

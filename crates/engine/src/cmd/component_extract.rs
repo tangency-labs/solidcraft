@@ -31,8 +31,6 @@ use super::{
     absolute, component_key, file_sha256, inherit_properties, link_mesh_feature, link_refused, link_target, reply, resolve, same_file,
     same_link_target, session_bodies, stored,
 };
-use crate::cmd::markups;
-use crate::cmd::measured_body::Timeline;
 use crate::cmd::measurements;
 use crate::params::{bad, str_};
 use crate::schema::component_link::{BreakLinkResult, CopiesResult, CopyInfo, ExtractResult, MAX_REPLACE, RenamedParameter, ReplaceWithLinkResult};
@@ -612,7 +610,7 @@ fn rename_measured_bodies(
             Some((world.as_ref()?.body(shown)?, *makers.get(name.as_str())?, name, *component, path, frame))
         })
         .collect();
-    let timeline = Timeline::of(s);
+    let timeline = solidcraft_doc::measured_body::Timeline::of(&s.doc, &s.model);
     // Each body measured is compared once in each placement: that takes the measure of both.
     let mut same: BTreeMap<(String, Vec<u64>), Option<usize>> = BTreeMap::new();
     measurements::follow(s, stood, |item, was| {
@@ -634,7 +632,9 @@ fn rename_measured_bodies(
             let named = |i: usize| {
                 let b = now.get(i)?.0;
                 let name = match was.edge {
-                    Some(edge) => same_edge(&was.shown, edge, b).and_then(|e| markups::edge_face_names(b).get(e).cloned()).filter(|n| !n.is_empty()),
+                    Some(edge) => same_edge(&was.shown, edge, b)
+                        .and_then(|e| solidcraft_doc::marked::edge_face_names(b).get(e).cloned())
+                        .filter(|n| !n.is_empty()),
                     None => renamed_with(&alone, &[b], &was.name, near, true),
                 };
                 name.map(|name| (i, Some((name, near))))
@@ -669,7 +669,7 @@ fn same_edge(a: &ModelBody, edge: usize, b: &ModelBody) -> Option<usize> {
     let mut there: Vec<(f64, usize)> = (0..b.body.topology().edge_count()).filter_map(both).collect();
     there.sort_by(|a, b| a.0.total_cmp(&b.0));
     let (d, e) = *there.first()?;
-    markups::told_apart(d, there.get(1).map(|n| n.0)).then_some(e)
+    solidcraft_doc::marked::told_apart(d, there.get(1).map(|n| n.0)).then_some(e)
 }
 
 /// Whether two bodies are the same solid where the design shows them.
@@ -1512,8 +1512,10 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     part.home_view = None;
     part.saved_sections.clear();
     // A measurement the part's own features use in expressions goes with them, when it is measured
-    // after one of them. The others stay with the design.
-    let used: BTreeSet<_> = part.measured_in_use().into_iter().filter(|m| m.after.is_some_and(|f| sc.inside.contains(&f))).map(|m| m.id).collect();
+    // after a feature that goes too (a sketch or a linked part's Import that both designs keep is
+    // one). The others stay with the design.
+    let goes_after = |f: u64| sc.inside.contains(&f) || sc.carried.contains(&f);
+    let used: BTreeSet<_> = part.measured_in_use().into_iter().filter(|m| m.after.is_some_and(goes_after)).map(|m| m.id).collect();
     part.measurements.retain(|m| used.contains(&m.id));
     for item in part.measurements.iter_mut().flat_map(|m| m.all_items_mut()) {
         let top = item.path.iter().rposition(|o| sc.own.contains(o)).map_or(0, |i| i + 1);
@@ -3519,6 +3521,41 @@ mod tests {
         assert_eq!(tree(&s), [(String::new(), "Asm".to_string())]);
         assert_eq!(shapes(&s), before);
         assert!(s.doc.links[&asm].tree.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #14145: a kept measurement of a linked part that both designs have goes along with the feature
+    /// that reads it.
+    #[test]
+    fn extract_takes_a_used_measurement_of_a_part_that_stays_linked_here_too() {
+        let dir = folder("measured-link");
+        let (pin, file) = (dir.join("pin.sc"), dir.join("asm.sc"));
+        let mut part = Session::default();
+        run(&mut part, "solid.box", json!({"length": 25, "width": 10, "height": 10, "body_name": "Pin"}));
+        run(&mut part, "file.save", json!({"path": pin}));
+
+        let mut s = Session::default();
+        let asm = run(&mut s, "component.create", json!({"name": "Asm", "grounded": false}))["component"].as_u64().unwrap();
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "component.insert_design", json!({"path": pin}));
+        let linked = s.doc.occurrences.iter().find(|o| o.component != asm).unwrap().id;
+        run(&mut s, "occurrence.copy", json!({"occurrence": linked, "parent": asm, "translate": [0, 0, 50]}));
+        let inside = {
+            let world = s.world_state().unwrap();
+            world.bodies.iter().find(|b| b.mesh().bounds().min.z > 40.0).unwrap().name.clone()
+        };
+        let end = |x: f64| json!({"type": "face", "body": inside, "at": [x, 5, 55]});
+        run(&mut s, "measurement.add", json!({"name": "Span", "value": "distance", "items": [end(0.0), end(25.0)]}));
+        run(&mut s, "component.activate", json!({"component": asm}));
+        run(&mut s, "solid.box", json!({"length": "2 * Span", "width": 5, "height": 5, "operation": "new_body", "body_name": "Rail"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+
+        run(&mut s, "component.extract", json!({"component": asm, "path": file}));
+        let asm = Session::new(solidcraft_io::read_design(&std::fs::read(&file).unwrap()).unwrap());
+        assert_eq!(asm.doc.measured_in_use().len(), 1);
+        assert_eq!(asm.model.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>(), Vec::<String>::new());
+        let rail = asm.model.state().body("Rail").unwrap().body.exact_bounds().unwrap().size();
+        assert!((rail.x - 50.0).abs() < 1e-9, "{rail:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6975,6 +7012,7 @@ mod tests {
         });
         run(&mut s, "component.update_links", json!({}));
         assert_eq!(kept_numbers(&mut s), [Some(24.0), Some(6.0), Some(2.0)]);
+        assert_eq!(kept_parameters(&mut s), [Some(24.0), Some(6.0), Some(2.0)]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6993,6 +7031,7 @@ mod tests {
             let copy = s.doc.features.iter().find(|f| f.suppressed).unwrap().id;
             run(&mut s, "timeline.suppress", json!({"feature":copy,"suppressed":false}));
             assert_eq!(kept_numbers(&mut s), [Some(24.0), Some(6.0), Some(2.0)], "{name}");
+            assert_eq!(kept_parameters(&mut s), [Some(24.0), Some(6.0), Some(2.0)], "{name}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -7013,6 +7052,13 @@ mod tests {
         let placed = s.doc.measurements[0].items[0].path.clone();
         assert_eq!(placed.len(), 2, "in the part inside the unit: {placed:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The value the parameter of each kept measurement has at its step of the timeline.
+    fn kept_parameters(s: &mut Session) -> Vec<Option<f64>> {
+        let list = run(s, "measurement.list", json!({}));
+        let rows = list["measurements"].as_array().unwrap().iter();
+        rows.map(|m| m["parameter"]["value"].as_f64().map(|n| (n * 1e6).round() / 1e6)).collect()
     }
 
     /// The number of each kept measurement, in the order they were kept (`None`: it is lost).

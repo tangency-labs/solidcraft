@@ -48,7 +48,7 @@ pub const MAX_NAME: usize = 4096;
 /// The largest set file read.
 pub const MAX_FILE: usize = 64 << 20;
 /// The farthest a stored point or camera target may lie from the origin, in mm.
-pub const MAX_COORD: f64 = 1e9;
+pub use solidcraft_doc::marked::MAX_COORD;
 /// The deepest component path an anchor names.
 pub const MAX_PATH: usize = 64;
 

@@ -23,6 +23,8 @@ solidcore = ["solidcraft-kernel/solidcore"]
 # roots turn it on (through solidcraft-engine's `mesh-convert`), and the kernel stub build does
 # not, where Convert Mesh refuses those two and keeps its Reconstruct method.
 mesh-convert = ["solidcraft-feature-mesh-fit/mesh-convert"]
+# Counts what a measurement read and lets the exact solve fail, for tests above this crate.
+test-support = []
 
 [dependencies]
 solidcraft-feature-cell-grid = { workspace = true }

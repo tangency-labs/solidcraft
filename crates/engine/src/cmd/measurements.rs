@@ -2,35 +2,35 @@
 //! remembers and measures again. The design keeps what is measured, never the number.
 //!
 //! A kept measurement finds its faces, edges and bodies as a review markup does, through the same
-//! code ([`super::markups::stand`]): by the lasting name, then the point picked, with exact
+//! code ([`solidcraft_doc::measured_at`]): by the lasting name, then the point picked, with exact
 //! geometry. It looks in the bodies as their own components have them, so a moved component keeps
 //! its measurements, and then takes the placement it was picked in, so two placements of one
 //! component stay two things. The numbers are `inspect.measure`'s. Adding or editing a measurement
-//! reads its row. Other design edits leave the work to `measurement.list` ([`MeasuredCache`]).
+//! reads its row. Other design edits leave the work to `measurement.list`, which measures again only
+//! what changed or moved ([`solidcraft_doc::measured_at::MeasuredCache`]).
 //!
 //! A kept measurement is a read-only parameter too (#14145). As one it is measured by the same
-//! code ([`gauge`]), in the model just after one step of the timeline, and only when an expression
-//! uses it. That step is the earliest from which the number stays as it is ([`step_of`]), so
+//! code in the model just after one step of the timeline, by the evaluation itself, and only when an
+//! expression uses it. That step is the earliest from which the number stays as it is ([`step_of`]), so
 //! everything after it can use the number.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 use solidcraft_doc::ids::ObjectId;
-use solidcraft_doc::measurements::{Gauged, KeptMeasurement, MAX_MEASUREMENT_NAME_CHARS, MAX_MEASUREMENTS, MeasuredAbout, MeasuredItem};
-use solidcraft_doc::{Document, IDENTITY, Mat, ModelBody, ModelState};
+use solidcraft_doc::measure_sel::MeasureError;
+use solidcraft_doc::measured_at::{NOT_EXACT, Scene, Stand, Standing, find, gauge_one, measure_changed, missing, no_parameter, stand};
+use solidcraft_doc::measured_body::Timeline;
+use solidcraft_doc::measured_mass::{self, is_physical};
+use solidcraft_doc::measurements::{Gauged, KeptMeasurement, MAX_ITEMS, MAX_MEASUREMENT_NAME_CHARS, MAX_MEASUREMENTS, MeasuredAbout, MeasuredItem};
+use solidcraft_doc::{Mat, ModelBody, ModelState, marked};
 use solidcraft_geom::Vec3Geom;
-use solidcraft_io::markups::{Anchor, MAX_COORD};
 use solidcraft_kernel::api::record::Vec3;
 
 use super::CommandSpec;
-use super::markups::{self, Found, Words};
-use super::measure_sel::{OnMesh, measure_items};
-use super::measured_body::Timeline;
-use super::measured_mass::{self, is_physical};
+use super::measured_mass::{about_row, capture_about};
 use crate::params::bad;
-use crate::schema::inspect::MeasuredItems;
 use crate::schema::measurements::{
     MeasurementAddParams, MeasurementCallout, MeasurementCalloutParams, MeasurementDeleteParams, MeasurementDeleted, MeasurementEditParams,
     MeasurementItem, MeasurementItemKind, MeasurementList, MeasurementListParams, MeasurementParameter, MeasurementParameterValue, MeasurementPart,
@@ -77,329 +77,39 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("measurement: id → deleted: id"),
 ];
 
-/// Most things one measurement measures: bodies, of which a mass can have many.
-const MAX_ITEMS: usize = 1000;
-
 /// The Browser's Measurements folder (`Visibility::hidden_folders`): hidden, it keeps every callout
 /// out of the view and changes none of them.
 pub const MEASUREMENTS_FOLDER: &str = "c0/measurements";
 
-/// How what a measurement measures is looked for, and how a reason speaks of it.
-const MEASURED: Words = Words { renamed: false, on_it: "", done: "measured", gone: "no longer exists" };
-
-/// The model as every measurement of one call reads it.
-pub(super) struct Scene {
-    /// Each body as its own component has it.
-    pub(super) own: Arc<ModelState>,
-    /// Each placement of each body, where the design shows it.
-    world: Arc<ModelState>,
-    placed: Vec<Placed>,
-    /// The placements of each body, by its own name.
-    of_body: HashMap<String, Vec<usize>>,
-    /// What became of each body since the feature that made it.
-    timeline: Timeline,
-    /// The model after one step of the timeline, where a parameter is measured: bodies are as
-    /// their components have them, and no placement of them is picked.
-    pub(super) step: bool,
-    /// The design as it is shown, or as it is after that step, and where its components are placed.
-    design: Arc<Document>,
-    places: OnceLock<Vec<(u64, Vec<u64>, Mat)>>,
-    /// What the bodies of the measurements so far have of a mass, a centre and an inertia.
-    pub(super) weighed: Mutex<Vec<measured_mass::Weighed>>,
-}
-
-/// One placement of a body.
-struct Placed {
-    /// What the body is called in the world.
-    world: String,
-    body: String,
-    component: u64,
-    path: Vec<u64>,
-    /// The body's own coordinates to the world's.
-    frame: Mat,
-}
-
-impl Scene {
-    fn new(s: &Session) -> Result<Scene> {
-        let own = s.model.state();
-        let world = s.world_state()?;
-        let design = match s.shown_document() {
-            std::borrow::Cow::Borrowed(_) => s.doc.clone(),
-            std::borrow::Cow::Owned(shown) => Arc::new(shown),
-        };
-        let placed: Vec<Placed> = design
-            .body_frames_with_source(&own)
-            .into_iter()
-            .map(|(world, body, component, path, frame)| Placed { world, body, component, path, frame })
-            .collect();
-        Ok(Scene {
-            of_body: by_body(&placed),
-            own,
-            world,
-            placed,
-            timeline: Timeline::of(s),
-            step: false,
-            design,
-            places: OnceLock::new(),
-            weighed: Mutex::default(),
-        })
-    }
-
-    /// The model after the last of `steps`.
-    fn after(doc: &Document, steps: &[(u64, Arc<ModelState>)]) -> Option<Scene> {
-        let (last, own) = steps.last()?;
-        let own = own.clone();
-        // Placements a later step makes are not there yet.
-        let mut design = doc.clone();
-        design.marker = doc.features.iter().position(|f| f.id == *last).map(|i| i + 1);
-        let components = doc.model_body_components(&own);
-        let placed: Vec<Placed> = own
-            .bodies
-            .iter()
-            .zip(components)
-            .map(|(b, component)| Placed {
-                world: b.name.clone(),
-                body: b.definition_name().to_string(),
-                component,
-                path: Vec::new(),
-                frame: IDENTITY,
-            })
-            .collect();
-        let timeline = Timeline::through(doc, steps.iter().map(|(id, state)| (*id, state)));
-        Some(Scene {
-            of_body: by_body(&placed),
-            world: own.clone(),
-            own,
-            placed,
-            timeline,
-            step: true,
-            design: Arc::new(design),
-            places: OnceLock::new(),
-            weighed: Mutex::default(),
-        })
-    }
-
-    /// The design whose placements stand here.
-    pub(super) fn design(&self) -> &Document {
-        &self.design
-    }
-
-    /// The coordinates of `component` at the placement `path` to the ones measured in: the design's,
-    /// or after a step the component's own.
-    pub(super) fn place(&self, component: u64, path: &[u64]) -> std::result::Result<Mat, String> {
-        if self.step || path.is_empty() {
-            return Ok(IDENTITY);
-        }
-        let places = self.places.get_or_init(|| self.design.placements());
-        let found = places.iter().find(|(c, p, _)| *c == component && p == path).map(|(.., m)| *m);
-        found.ok_or_else(|| "the component it measures is not placed now".into())
-    }
-
-    /// The body `stand` is on: its name in its own component, that component and the placement.
-    pub(super) fn stands_on(&self, stand: &Stand) -> Option<(&str, u64, &[u64])> {
-        let placed = self.placed.iter().find(|p| p.world == stand.row.body)?;
-        Some((&placed.body, placed.component, &placed.path))
-    }
-
-    /// The axis of the straight edge or the round face `item`, in the coordinates measured in.
-    pub(super) fn axis_of(&self, doc: &Document, item: &MeasuredItem) -> std::result::Result<(Vec3, Vec3), String> {
-        let spot = find(doc, self, item).map_err(|(_, why)| why)?;
-        let index = spot.index.ok_or("a body has no axis")?;
-        let line = if item.kind == "edge" {
-            solidcraft_doc::construct::line_of_edge(spot.body, index)
-        } else {
-            solidcraft_doc::construct::line_of_face(spot.body, index)
-        };
-        let (origin, along) = line.map_err(|e| e.to_string())?;
-        let frame = if self.step { self.design.model_body_offset(spot.body).copied().unwrap_or(IDENTITY) } else { spot.placed.frame };
-        Ok((solidcraft_doc::apply_point(&frame, origin), solidcraft_doc::apply_vector(&frame, along)))
-    }
-
-    /// The edge or face at the point `at` of the shown body `body` (`None`: of the nearest one).
-    pub(super) fn item_at(&self, s: &Session, edge: bool, body: Option<&str>, at: Vec3, cmd: &str) -> Result<MeasuredItem> {
-        let nearest = || {
-            if !edge {
-                return markups::face_at(&self.world, None, at).map(|(b, ..)| b.name.clone());
-            }
-            let near = self.world.bodies.iter().filter_map(|b| Some((b, edge_picked(b, None, Some(at))?.1.dist(at))));
-            near.min_by(|a, b| a.1.total_cmp(&b.1)).map(|(b, _)| b.name.clone())
-        };
-        let kind = if edge { MeasurementItemKind::Edge } else { MeasurementItemKind::Face };
-        let body = body.map(str::to_string).or_else(nearest);
-        let body = body.ok_or_else(|| bad(cmd, format!("`about`: no {} at that point", if edge { "edge" } else { "face" })))?;
-        let pick =
-            MeasurementPick { kind, body: Some(body), component: None, occurrence: None, at: Some(crate::schema::types::Point3(at)), index: None };
-        capture_one(s, self, &pick, cmd)
-    }
-
-    /// The placement of `body` that `item` was picked in, or where that stands now.
-    fn placement(&self, doc: &Document, item: &MeasuredItem, body: &str) -> std::result::Result<&Placed, (State, String)> {
-        let all = || self.of_body.get(body).into_iter().flatten().filter_map(|i| self.placed.get(*i));
-        if self.step {
-            return all().next().ok_or_else(|| (State::Unchecked, format!("`{}` could not be found", item.body)));
-        }
-        if let Some(found) = all().find(|p| p.path == item.path) {
-            return Ok(found);
-        }
-        // The body is in another component now, or back in the one it came from (a step that moves
-        // it, suppressed or not): the placement that shares most of the way from the top, when only
-        // one does and the rest of the way there was the only one. A component put into another
-        // one takes its measurements along when that is done (`occurrence.reparent`).
-        let moved = |p: &&Placed| p.component != item.component;
-        let shared = |p: &Placed| p.path.iter().zip(&item.path).take_while(|(a, b)| a == b).count();
-        let most = all().filter(moved).map(shared).max();
-        let mut there = all().filter(|p| moved(p) && Some(shared(p)) == most);
-        if let (Some(found), None) = (there.next(), there.next())
-            && item.path.get(shared(found)..).is_some_and(|rest| the_only_way(doc, rest))
-            && !self.timeline.transferred_from(doc, item.component, &item.body, item.maker)
-        {
-            return Ok(found);
-        }
-        // Never another placement than the one picked: that would be another number.
-        let what = if item.placed.is_empty() { format!("the component with `{body}`") } else { format!("the component `{}`", item.placed) };
-        if !item.path.is_empty() {
-            let occurrence = Anchor::Occurrence { path: item.path.clone(), name: item.placed.clone(), at: None };
-            if let Found::Gone { why, .. } = markups::stand(doc, &self.own, &occurrence, &MEASURED).0 {
-                return Err((State::Lost, why));
-            }
-        }
-        let component = item.path.last().map_or(Some(0), |id| doc.occurrences.iter().find(|o| o.id == *id).map(|o| o.component));
-        if component != Some(item.component) {
-            return Err((State::Lost, format!("{what} was replaced by another one")));
-        }
-        if all().any(|p| moved(&p)) {
-            return Err((
-                State::Lost,
-                format!("the body `{body}` was moved to another component, and which placement of it was measured can't be told"),
-            ));
-        }
-        Err((State::NotNow, format!("{what} is not placed now: the feature that places it, or the active configuration, leaves it out")))
-    }
-}
-
-/// The placements `placed` has of each body, by its own name.
-fn by_body(placed: &[Placed]) -> HashMap<String, Vec<usize>> {
-    let mut of_body: HashMap<String, Vec<usize>> = HashMap::new();
-    for (i, p) in placed.iter().enumerate() {
-        of_body.entry(p.body.clone()).or_default().push(i);
-    }
-    of_body
-}
-
-/// Whether each of the occurrences `ids` is there and is the only placement of its component in
-/// its parent: what was in it was in no other one.
-fn the_only_way(doc: &Document, ids: &[u64]) -> bool {
-    let placed: Vec<_> = if ids.is_empty() { Vec::new() } else { doc.active_occurrences().map(|o| (o.id, (o.parent, o.component))).collect() };
-    ids.iter().all(|id| {
-        let of = placed.iter().find(|(o, _)| o == id).map(|(_, of)| of);
-        of.is_some_and(|of| placed.iter().filter(|(_, other)| other == of).count() == 1)
-    })
-}
-
-/// What an item measures, found in the model as it is now.
-struct Spot<'a> {
-    /// The body in its own component, and the face or edge of it.
-    body: &'a ModelBody,
-    index: Option<usize>,
-    /// The point picked, or the nearest one now, in the body's own coordinates.
-    at: Option<[f64; 3]>,
-    placed: &'a Placed,
-}
-
-/// Find `item` in the model as it is now, or say why it can't be.
-fn find<'a>(doc: &Document, scene: &'a Scene, item: &MeasuredItem) -> std::result::Result<Spot<'a>, (State, String)> {
-    if item.deferred.is_some() && doc.links.get(&item.component).is_some_and(|link| link.feature == item.maker) {
-        return Err((State::NotNow, format!("the body `{}` is not available in the linked design now", item.body)));
-    }
-    if item.deferred.is_some() {
-        return Err((State::Lost, format!("the link that supplied `{}` no longer exists", item.body)));
-    }
-    let body = scene.timeline.now(&item.body, item.maker);
-    let anchor =
-        anchor(item, &body.name, body.maker).ok_or_else(|| (State::Unchecked, format!("what was picked on `{}` can't be read", item.body)))?;
-    if item.gone {
-        return Err((State::Lost, format!("the body `{}` {}", item.body, MEASURED.gone)));
-    }
-    let has = |b: &ModelBody| match item.kind.as_str() {
-        "face" => !markups::faces_named(b, &item.name).is_empty(),
-        "edge" => markups::edge_face_names(b).iter().any(|n| markups::same_edge_faces(n, &item.name)),
-        _ => false,
+/// The model as the design shows it now.
+fn scene_of(s: &Session) -> Result<Scene> {
+    let design = match s.shown_document() {
+        std::borrow::Cow::Borrowed(_) => s.doc.clone(),
+        std::borrow::Cow::Owned(shown) => Arc::new(shown),
     };
-    let put = |b: &ModelBody, at: Vec3| {
-        let frame = if body.is(b) { body.frame } else { scene.timeline.onto(&item.body, item.maker, b, &has) };
-        solidcraft_doc::apply_point(&frame, at)
-    };
-    let (found, on) = markups::stand_on(doc, &scene.own, &anchor, &MEASURED, &put);
-    let at = match found {
-        Found::Hidden { why, .. } => return Err((State::NotNow, why)),
-        Found::Gone { why, .. } => return Err((State::Lost, why)),
-        Found::Unchecked { why } => return Err((State::Unchecked, why)),
-        Found::Anchored { at } => at,
-        Found::Moved { at, .. } => Some(at),
-    };
-    let (body, index) = on.ok_or_else(|| (State::Unchecked, format!("`{}` could not be found", item.body)))?;
-    let placed = scene.placement(doc, item, body.definition_name())?;
-    Ok(Spot { body, index, at, placed })
+    Ok(Scene::shown(design, s.model.state(), s.world_state()?, Timeline::of(&s.doc, &s.model)))
 }
 
-/// Where one item stands now.
-pub(super) struct Stand {
-    row: MeasurementItem,
-    /// The item as `inspect.measure` takes it, or why it can't be measured.
-    pick: std::result::Result<Value, String>,
-}
-
-fn stand(doc: &Document, scene: &Scene, item: &MeasuredItem) -> Stand {
-    let name = Some(item.name.clone()).filter(|n| !n.is_empty());
-    let row = |body: &str, path: &[u64], state: State| MeasurementItem {
+/// What `measurement.list` says of `item`, which stands at `stand`.
+fn item_row(item: &MeasuredItem, stand: Stand) -> MeasurementItem {
+    MeasurementItem {
         kind: item.kind.clone(),
-        body: body.to_string(),
-        index: None,
-        at: None,
-        name,
-        occurrence: Some(path.to_vec()).filter(|p| !p.is_empty()),
-        state,
-    };
-    if item.kind == "component" {
-        let called = |body: &str, state: State| row(body, if scene.step { &[] } else { &item.path }, state);
-        return match component_now(doc, scene, item) {
-            Ok(name) => Stand { row: called(&name, State::Ok), pick: Ok(json!({"type": "component"})) },
-            Err((state, why)) => Stand { row: called(&item.placed, state), pick: Err(why) },
-        };
-    }
-    match find(doc, scene, item) {
-        Err((state, why)) => Stand { row: row(&item.body, &item.path, state), pick: Err(why) },
-        Ok(Spot { index, at, placed, .. }) => Stand {
-            row: MeasurementItem {
-                index,
-                at: at.map(|p| markups::point(solidcraft_doc::apply_point(&placed.frame, Vec3::from(p)))),
-                ..row(&placed.world, &placed.path, State::Ok)
-            },
-            pick: Ok(match index {
-                Some(index) => json!({"type": item.kind, "body": placed.world, "index": index}),
-                None => json!({"type": "body", "name": placed.world}),
-            }),
-        },
+        body: stand.body,
+        index: stand.index,
+        at: stand.at,
+        name: Some(item.name.clone()).filter(|n| !n.is_empty()),
+        occurrence: Some(stand.path).filter(|p| !p.is_empty()),
+        state: stand.found.map_or_else(|(at, _)| state(at), |()| State::Ok),
     }
 }
 
-/// What the placed component `item` is called now, or why it is not there.
-fn component_now(doc: &Document, scene: &Scene, item: &MeasuredItem) -> std::result::Result<String, (State, String)> {
-    let Some(placement) = item.path.last() else { return Ok(doc.name.clone()) };
-    let named = |id: &u64| doc.occurrences.iter().find(|o| o.id == *id);
-    let what = format!("the component `{}`", item.placed);
-    let occurrence = Anchor::Occurrence { path: item.path.clone(), name: item.placed.clone(), at: None };
-    if let Found::Gone { why, .. } = markups::stand(doc, &scene.own, &occurrence, &MEASURED).0 {
-        return Err((State::Lost, why));
+fn state(standing: Standing) -> State {
+    match standing {
+        Standing::Ok => State::Ok,
+        Standing::NotNow => State::NotNow,
+        Standing::Lost => State::Lost,
+        Standing::Unchecked => State::Unchecked,
     }
-    let Some(placed) = named(placement).filter(|o| o.component == item.component) else {
-        return Err((State::Lost, format!("{what} was replaced by another one")));
-    };
-    // (after a step it is measured in its own coordinates, wherever it is placed later)
-    if !scene.step && scene.place(item.component, &item.path).is_err() {
-        return Err((State::NotNow, format!("{what} is not placed now: the feature that places it, or the active configuration, leaves it out")));
-    }
-    Ok(placed.name.clone())
 }
 
 /// Where an item stood before a command gave its body to another component, or made the body
@@ -446,11 +156,11 @@ fn standing_with(s: &Session, mut unavailable: impl FnMut(usize, &MeasuredItem))
     if s.doc.measurements.is_empty() {
         return Vec::new();
     }
-    let Ok(scene) = Scene::new(s) else { return Vec::new() };
+    let Ok(scene) = scene_of(s) else { return Vec::new() };
     let stood = |(index, item): (usize, &MeasuredItem)| {
         let spot = match find(&s.doc, &scene, item) {
             Ok(spot) => spot,
-            Err((State::NotNow, _)) => {
+            Err((Standing::NotNow, _)) => {
                 unavailable(index, item);
                 return None;
             }
@@ -458,7 +168,7 @@ fn standing_with(s: &Session, mut unavailable: impl FnMut(usize, &MeasuredItem))
         };
         let names = match item.kind.as_str() {
             "face" => solidcraft_doc::naming::face_names(spot.body).to_vec(),
-            "edge" => markups::edge_face_names(spot.body),
+            "edge" => marked::edge_face_names(spot.body),
             _ => Vec::new(),
         };
         Some(Stood {
@@ -612,19 +322,6 @@ fn placed_name(s: &Session, path: &[u64]) -> String {
     path.last().and_then(|id| s.doc.occurrences.iter().find(|o| o.id == *id)).map(|o| o.name.clone()).unwrap_or_default()
 }
 
-/// `item` as a review markup's anchor on `body`, which `maker` made: its body now, with the point
-/// where that was first (`None`: a kind this version does not know, or a point it can't use).
-fn anchor(item: &MeasuredItem, body: &str, maker: u64) -> Option<Anchor> {
-    let at = item.at.filter(|p| p.iter().all(|c| c.is_finite() && c.abs() <= MAX_COORD));
-    let (body, config) = (body.to_string(), item.config.clone());
-    match item.kind.as_str() {
-        "face" => Some(Anchor::Face { body, maker, face: item.name.clone(), at: at?, config }),
-        "edge" => Some(Anchor::Edge { body, maker, edge: item.name.clone(), at: at?, config }),
-        "body" => Some(Anchor::Body { body, maker, at: None, config }),
-        _ => None,
-    }
-}
-
 /// `kept` measured now.
 fn row(s: &Session, scene: &Scene, kept: &KeptMeasurement) -> Result<MeasurementRow> {
     let items: Vec<Stand> = kept.items.iter().take(MAX_ITEMS).map(|i| stand(&s.doc, scene, i)).collect();
@@ -642,7 +339,7 @@ fn row(s: &Session, scene: &Scene, kept: &KeptMeasurement) -> Result<Measurement
         g: None,
         g_mm2: None,
         parts: None,
-        about: (kept.value == "inertia").then(|| measured_mass::about_row(&s.doc, scene, kept)),
+        about: (kept.value == "inertia").then(|| about_row(&s.doc, scene, kept)),
         exact: None,
         from: None,
         to: None,
@@ -650,19 +347,19 @@ fn row(s: &Session, scene: &Scene, kept: &KeptMeasurement) -> Result<Measurement
         parameter: None,
         items: Vec::new(),
     };
-    if let Some((state, why)) = missing(&items) {
-        (row.state, row.why) = (state, Some(why));
+    if let Some((at, why)) = missing(&items) {
+        (row.state, row.why) = (state(at), Some(why));
     } else {
-        match measure_changed(Some(s), &s.measured_cache, scene, kept, &items) {
+        match measure_changed(&s.measured_cache, scene, kept, &items) {
             Ok(number) => {
                 match (number.values.as_slice(), kept.parts()) {
                     ([value], _) => {
-                        let into = match number.measure {
-                            Measure::Angle => &mut row.deg,
-                            Measure::Area | Measure::SurfaceArea => &mut row.mm2,
-                            Measure::Volume => &mut row.mm3,
-                            Measure::Mass => &mut row.g,
-                            Measure::Inertia => &mut row.g_mm2,
+                        let into = match kept.value.as_str() {
+                            "angle" => &mut row.deg,
+                            "area" | "surface_area" => &mut row.mm2,
+                            "volume" => &mut row.mm3,
+                            "mass" => &mut row.g,
+                            "inertia" => &mut row.g_mm2,
                             _ => &mut row.mm,
                         };
                         *into = Some(*value);
@@ -679,240 +376,21 @@ fn row(s: &Session, scene: &Scene, kept: &KeptMeasurement) -> Result<Measurement
                 row.exact = Some(number.exact);
                 (row.from, row.to) = number.ends.unzip();
             }
-            Err(EngineError::Cancelled(what)) => return Err(EngineError::Cancelled(what)),
-            Err(e) => (row.state, row.why) = (State::Unchecked, Some(plain(&e))),
+            Err(MeasureError::Cancelled) => return Err(EngineError::Cancelled("measure".into())),
+            Err(MeasureError::Failed(why)) => (row.state, row.why) = (State::Unchecked, Some(why)),
         }
     }
-    row.items = items.into_iter().map(|i| i.row).collect();
+    row.items = kept.items.iter().zip(items).map(|(item, stand)| item_row(item, stand)).collect();
     Ok(row)
 }
 
-/// Why one of `items` was not found. What is lost stays lost, so it is said before what may come
-/// back.
-fn missing(items: &[Stand]) -> Option<(State, String)> {
-    let first = |state: State| items.iter().filter(|i| i.row.state == state).find_map(|i| i.pick.as_ref().err());
-    [State::Lost, State::NotNow, State::Unchecked].into_iter().find_map(|state| first(state).map(|why| (state, why.clone())))
-}
-
-/// An error's own words, without the command it came from.
-pub(super) fn plain(e: &EngineError) -> String {
-    match e {
-        EngineError::BadParams { msg, .. } => msg.clone(),
-        e => e.to_string(),
-    }
-}
-
-/// Most numbers a [`MeasuredCache`] holds; it starts over when full.
-const MAX_CACHED: usize = 4 * MAX_MEASUREMENTS;
-
-/// Exact numbers measured before, by what was measured and its bodies' geometry where they stood
-/// ([`ModelBody::geometry_key`]): the same body at the same place gives the same number.
-#[derive(Default)]
-pub(crate) struct MeasuredCache(HashMap<MeasuredKey, Number>);
-
-impl MeasuredCache {
-    pub(crate) fn clear(&mut self) {
-        self.0.clear();
-    }
-}
-
-#[derive(PartialEq, Eq, Hash)]
-struct MeasuredKey {
-    value: String,
-    items: Vec<MeasuredPick>,
-}
-
-#[derive(PartialEq, Eq, Hash)]
-struct MeasuredPick {
-    // measure_items removes duplicate picks by world body and index. Two occurrences can
-    // have identical geometry at the same place and still be two different picks.
-    body: String,
-    kind: String,
-    at: Option<[u64; 3]>,
-    index: Option<u64>,
-    geometry: u64,
-}
-
-/// What `kept` found at `items` is remembered by (`None`: it is measured each time). A volume is,
-/// since a sheet's perforations are taken off it and are no part of its body.
-/// What bodies weigh is no part of their geometry, so nothing that depends on it is remembered here.
-fn measured_key(scene: &Scene, kept: &KeptMeasurement, items: &[Stand]) -> Option<MeasuredKey> {
-    let perforated = || scene.own.surface_sheets.iter().any(|sheet| !sheet.perforations.is_empty());
-    if kept.value == "volume" && (!scene.step || perforated()) {
-        return None;
-    }
-    let of = |(item, found): (&MeasuredItem, &Stand)| {
-        let geometry = scene.world.body(&found.row.body)?.geometry_key()?;
-        let index = found.pick.as_ref().ok()?.get("index").and_then(Value::as_u64);
-        Some(MeasuredPick { body: found.row.body.clone(), kind: item.kind.clone(), at: item.at.map(|p| p.map(f64::to_bits)), index, geometry })
-    };
-    Some(MeasuredKey { value: kept.value.clone(), items: kept.items.iter().zip(items).map(of).collect::<Option<_>>()? })
-}
-
-/// Measure `kept`, all of whose `items` were found, unless nothing it measures has changed or
-/// moved since it was measured last. A number read off the display mesh is never remembered: the
-/// mesh is not the body's geometry.
-fn measure_changed(s: Option<&Session>, cache: &Mutex<MeasuredCache>, scene: &Scene, kept: &KeptMeasurement, items: &[Stand]) -> Result<Number> {
-    if let Some(measure) = measure_named(&kept.value).filter(|m| is_physical(*m, &kept.items)) {
-        let (values, exact) = measured_mass::measure(scene, kept, measure, items).map_err(|why| bad("measurement.list", why))?;
-        return Ok(Number { measure, values, exact, ends: None });
-    }
-    let key = measured_key(scene, kept, items);
-    if let Some(key) = &key
-        && let Ok(cache) = cache.lock()
-        && let Some(number) = cache.0.get(key)
-    {
-        return Ok(number.clone());
-    }
-    let number = measure(s, scene, &kept.value, items.iter().filter_map(|i| i.pick.clone().ok()).collect())?;
-    if let Some(key) = key.filter(|_| number.exact)
-        && let Ok(mut cache) = cache.lock()
-    {
-        if cache.0.len() >= MAX_CACHED {
-            cache.0.clear();
-        }
-        cache.0.insert(key, number.clone());
-    }
-    Ok(number)
-}
-
-#[cfg(test)]
-thread_local! {
-    /// How many numbers this thread measured: those the cache gave are not among them.
-    pub(super) static TIMES_MEASURED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// A number measured, whether it was read off the exact shape, and for a distance its two ends.
-#[derive(Clone)]
-struct Number {
-    measure: Measure,
-    /// In the order of [`KeptMeasurement::parts`].
-    values: Vec<f64>,
-    exact: bool,
-    ends: Option<([f64; 3], [f64; 3])>,
+/// The word the design keeps for `measure`.
+fn value_of(measure: Measure) -> String {
+    serde_json::to_value(measure).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
 }
 
 fn measure_named(value: &str) -> Option<Measure> {
     serde_json::from_value(Value::from(value)).ok()
-}
-
-/// Measure `value` of `picks` with `inspect.measure`.
-fn measure(s: Option<&Session>, scene: &Scene, value: &str, picks: Vec<Value>) -> Result<Number> {
-    let cmd = "measurement.list";
-    let measure = measure_named(value).ok_or_else(|| bad(cmd, format!("this version can't measure `{value}`: update SolidCraft")))?;
-    #[cfg(test)]
-    TIMES_MEASURED.with(|c| c.set(c.get() + 1));
-    let (out, on_mesh) = measure_items(s, &scene.world, &Value::Array(picks), measure == Measure::SecondMomentsOfArea)?;
-    let found = figure(measure, &out, on_mesh).filter(|n| n.values.iter().all(|v| v.is_finite()));
-    found.ok_or_else(|| {
-        let of = match measure {
-            Measure::Distance | Measure::MaxDistance => "two different items",
-            Measure::CenterDistance => "two items, one of them round",
-            Measure::Angle => "two flat faces or straight edges, or one arc",
-            Measure::Diameter | Measure::Radius => "one round face, circle or arc",
-            Measure::Length => "one edge",
-            Measure::Area => "one face",
-            Measure::Volume => "closed bodies or one component",
-            Measure::SecondMomentsOfArea => "one flat face, and with a straight edge along it the X axis",
-            Measure::Mass
-            | Measure::SurfaceArea
-            | Measure::CenterOfMass
-            | Measure::CenterOfVolume
-            | Measure::Inertia
-            | Measure::PrincipalMoments
-            | Measure::RadiiOfGyration => OF_BODIES,
-        };
-        bad(cmd, format!("`{value}` is measured of {of}"))
-    })
-}
-
-/// The number `measure` names in what `inspect.measure` answered.
-fn figure(measure: Measure, out: &MeasuredItems, on_mesh: OnMesh) -> Option<Number> {
-    let one = |key: &str| match out.items.as_slice() {
-        [item] => item.get(key).and_then(Value::as_f64),
-        _ => None,
-    };
-    let single = |v: &Option<Value>| v.as_ref().filter(|_| out.items.len() == 1).and_then(Value::as_f64);
-    let (value, drawn, ends) = match measure {
-        Measure::Distance => (out.distance_mm, on_mesh.distance, out.from.zip(out.to)),
-        Measure::CenterDistance => (out.center_distance, on_mesh.center_distance, out.center_from.zip(out.center_to)),
-        Measure::MaxDistance => (out.max, on_mesh.max, out.max_from.zip(out.max_to)),
-        Measure::Angle => (out.angle_deg.as_ref().and_then(Value::as_f64), on_mesh.angle, None),
-        Measure::Diameter => (single(&out.diameter), on_mesh.round, None),
-        Measure::Radius => (single(&out.radius), on_mesh.round, None),
-        Measure::Length => (one("length_mm"), on_mesh.length, None),
-        Measure::Area => (one("area_mm2"), on_mesh.area, None),
-        Measure::Volume => (one("volume_mm3"), on_mesh.volume, None),
-        Measure::SecondMomentsOfArea => {
-            let m = out.area_moments.as_ref()?;
-            return Some(Number { measure, values: vec![m.ixx_mm4, m.iyy_mm4, m.ixy_mm4], exact: true, ends: None });
-        }
-        _ => return None,
-    };
-    let ends = ends.filter(|(a, b)| a.iter().chain(b).all(|c| c.is_finite()));
-    Some(Number { measure, values: vec![value?], exact: !drawn, ends })
-}
-
-/// The numbers parameters were measured at, of every design: evaluating has no session to keep them.
-static AT_STEPS: LazyLock<Mutex<MeasuredCache>> = LazyLock::new(Default::default);
-
-/// Let the evaluation measure what a design keeps ([`solidcraft_doc::measurements::set_gauge`]).
-pub(crate) fn install() {
-    solidcraft_doc::measurements::set_gauge(gauge);
-}
-
-/// Each of `kept` measured in the model after the last of `steps`: its parameter's value.
-fn gauge(doc: &Document, kept: &[&KeptMeasurement], steps: &[(u64, Arc<ModelState>)]) -> Vec<Gauged> {
-    let Some(scene) = Scene::after(doc, steps) else {
-        return kept.iter().map(|_| Err("there is no body at the step it is measured after".into())).collect();
-    };
-    kept.iter().map(|m| gauge_one(doc, &AT_STEPS, &scene, m)).collect()
-}
-
-fn gauge_one(doc: &Document, cache: &Mutex<MeasuredCache>, scene: &Scene, kept: &KeptMeasurement) -> Gauged {
-    if let Some(why) = no_parameter(kept) {
-        return Err(why.into());
-    }
-    let mut components = Vec::new();
-    let items: Vec<Stand> = kept
-        .items
-        .iter()
-        .take(MAX_ITEMS)
-        .map(|item| {
-            let stand = stand(doc, scene, item);
-            components.extend(scene.stands_on(&stand).filter(|_| stand.pick.is_ok()).map(|(_, component, _)| component));
-            stand
-        })
-        .collect();
-    if let Some((_, why)) = missing(&items) {
-        return Err(why);
-    }
-    if components.windows(2).any(|w| w.first() != w.last()) {
-        return Err("its bodies are in different components there, and components are placed after every step".into());
-    }
-    let number = measure_changed(None, cache, scene, kept, &items).map_err(|e| plain(&e))?;
-    if !number.exact {
-        return Err(NOT_EXACT.into());
-    }
-    Ok(if number.measure == Measure::Angle { number.values.iter().map(|v| v.to_radians()).collect() } else { number.values })
-}
-
-const NOT_EXACT: &str = "it can only be read off the display mesh, which is about right but not exact";
-
-/// Why `kept` can never be a parameter, whatever the model (`None`: it can).
-fn no_parameter(kept: &KeptMeasurement) -> Option<&'static str> {
-    if kept.parts().is_empty() || kept.items.len() > MAX_ITEMS {
-        return Some("this version can't measure it: update SolidCraft");
-    }
-    let between = kept.items.windows(2).any(|w| w.first().map(|i| &i.path) != w.last().map(|i| &i.path));
-    if !between {
-        return None;
-    }
-    Some(if measure_named(&kept.value).is_some_and(|m| is_physical(m, &kept.items)) {
-        "its bodies are in several placed components, and components are placed after every step of the timeline"
-    } else {
-        "it is between two placed components, and components are placed after every step of the timeline"
-    })
 }
 
 /// The step `kept` is measured after as a parameter: the earliest one from which it is there and
@@ -925,7 +403,7 @@ fn step_of(s: &Session, kept: &KeptMeasurement) -> std::result::Result<u64, Stri
     let steps: Vec<(u64, Arc<ModelState>)> = results.map(|r| (r.id, r.state.clone())).collect();
     let at = |n: usize| {
         let scene = Scene::after(&s.doc, steps.get(..n)?)?;
-        let bodies = kept.items.iter().map(|i| stand(&s.doc, &scene, i).row.body).collect();
+        let bodies = kept.items.iter().map(|i| stand(&s.doc, &scene, i).body).collect();
         let bodies = if measured_mass::root(kept).is_some() { Vec::new() } else { bodies };
         gauge_one(&s.doc, &s.measured_cache, &scene, kept).ok().map(|v| (v, bodies))
     };
@@ -1021,20 +499,25 @@ fn parameter(s: &Session, steps: &mut Steps, kept: &KeptMeasurement, exact: Opti
     out
 }
 
-/// `live`, with the kept measurements that nothing uses yet: a list of the parameters shows what
-/// they are too.
-pub(super) fn with_measured_values(
-    s: &Session,
-    mut live: std::collections::BTreeMap<String, solidcraft_doc::expr::Value>,
-) -> std::collections::BTreeMap<String, solidcraft_doc::expr::Value> {
+/// The kept measurements that nothing uses yet, by their parameters' names: a list of the
+/// parameters shows what they are too, or why they have no number.
+pub(super) fn unused_values(s: &Session) -> HashMap<String, std::result::Result<solidcraft_doc::expr::Value, String>> {
     let mut steps = Steps::default();
+    let mut found = HashMap::new();
     for d in s.doc.measured_params().into_iter().filter(|d| d.value.is_none() && d.problem.is_none()) {
         let Some(kept) = s.doc.measured_param(&d.name) else { continue };
-        if let Some(v) = steps.measure(s, kept).ok().and_then(|v| v.get(d.part).copied()) {
-            live.insert(d.name, d.quantity.value(v));
-        }
+        let value = steps.measure(s, kept).map(|all| all.get(d.part).map(|v| d.quantity.value(*v)));
+        let name = d.name.clone();
+        found.insert(
+            name,
+            match value {
+                Ok(Some(v)) => Ok(v),
+                Ok(None) => Err(d.no_number()),
+                Err(why) => Err(solidcraft_doc::DrivenParam { problem: Some(why), ..d }.no_number()),
+            },
+        );
     }
-    live
+    found
 }
 
 /// Before a command runs: measure the kept measurements its parameters name and that nothing used
@@ -1060,9 +543,10 @@ const OF_BODIES: &str = "one or more bodies, or one component";
 /// What `picks` name in the design, as it is kept.
 fn capture(s: &Session, scene: &Scene, measure: Measure, picks: &[MeasurementPick], cmd: &str) -> Result<Vec<MeasuredItem>> {
     let whole = |p: &MeasurementPick| p.kind == MeasurementItemKind::Component;
+    let value = &value_of(measure);
     let bodies = picks.iter().all(|p| p.kind == MeasurementItemKind::Body) || (picks.len() == 1 && picks.iter().all(whole));
     // (a volume is one of `inspect.measure` too, which has its own words for what it can't take)
-    let of_bodies = is_physical(measure, &[]) || (measure == Measure::Volume && bodies);
+    let of_bodies = is_physical(value, &[]) || (measure == Measure::Volume && bodies);
     if picks.is_empty() || (of_bodies && picks.len() > MAX_ITEMS) || (!of_bodies && picks.len() > 2) {
         return Err(bad(cmd, if of_bodies { "`items` must hold 1 to 1000 bodies" } else { "`items` must hold one or two things to measure" }));
     }
@@ -1128,7 +612,7 @@ fn capture_one(s: &Session, scene: &Scene, pick: &MeasurementPick, cmd: &str) ->
             return Err(bad(cmd, format!("`{}` is a mesh body, whose faces and edges have no lasting names: measure the whole body", picked)));
         }
         MeasurementItemKind::Face => ("face", solidcraft_doc::naming::face_names(own).to_vec(), face_picked(scene, shown, pick.index, at)),
-        MeasurementItemKind::Edge => ("edge", markups::edge_face_names(own), edge_picked(shown, pick.index, at)),
+        MeasurementItemKind::Edge => ("edge", marked::edge_face_names(own), edge_picked(shown, pick.index, at)),
     };
     if at.is_none() && pick.index.is_none() {
         return Err(bad(cmd, format!("say which {what} of `{}`: `at`, a point on it, or its `index`", picked)));
@@ -1141,10 +625,10 @@ fn capture_one(s: &Session, scene: &Scene, pick: &MeasurementPick, cmd: &str) ->
     // Of several with this name only the point tells which it is: one well inside it, then, not one
     // picked where it meets the next.
     let inside = if what == "face" {
-        let several = markups::faces_named(own, name).len() > 1;
+        let several = marked::faces_named(own, name).len() > 1;
         several.then(|| shown.body.point_inside_face(index).ok()).flatten().filter(|p| p.is_finite())
     } else {
-        let several = names.iter().filter(|n| markups::same_edge_faces(n, name)).count() > 1;
+        let several = names.iter().filter(|n| marked::same_edge_faces(n, name)).count() > 1;
         several.then(|| solidcraft_kernel::edge_middle(&shown.body, index).ok().flatten()).flatten()
     };
     let on = inside.unwrap_or(on);
@@ -1152,17 +636,33 @@ fn capture_one(s: &Session, scene: &Scene, pick: &MeasurementPick, cmd: &str) ->
     item.kind = what.into();
     item.name = name.clone();
     let at = scene.timeline.made_at(&own.name, own.feature, solidcraft_doc::apply_point(&back, on));
-    item.at = Some(markups::point(at.ok_or_else(|| bad(cmd, format!("the point on `{}` can't be kept", picked)))?));
+    item.at = Some(marked::point(at.ok_or_else(|| bad(cmd, format!("the point on `{}` can't be kept", picked)))?));
     Ok(item)
+}
+
+/// The edge or face at the point `at` of the shown body `body` (`None`: of the nearest one).
+pub(super) fn item_at(s: &Session, scene: &Scene, edge: bool, body: Option<&str>, at: Vec3, cmd: &str) -> Result<MeasuredItem> {
+    let nearest = || {
+        if !edge {
+            return marked::face_at(&scene.world, None, at).map(|(b, ..)| b.name.clone());
+        }
+        let near = scene.world.bodies.iter().filter_map(|b| Some((b, edge_picked(b, None, Some(at))?.1.dist(at))));
+        near.min_by(|a, b| a.1.total_cmp(&b.1)).map(|(b, _)| b.name.clone())
+    };
+    let kind = if edge { MeasurementItemKind::Edge } else { MeasurementItemKind::Face };
+    let body = body.map(str::to_string).or_else(nearest);
+    let body = body.ok_or_else(|| bad(cmd, format!("`about`: no {} at that point", if edge { "edge" } else { "face" })))?;
+    let pick = MeasurementPick { kind, body: Some(body), component: None, occurrence: None, at: Some(crate::schema::types::Point3(at)), index: None };
+    capture_one(s, scene, &pick, cmd)
 }
 
 /// The face picked on `shown` and the point of it picked, by its exact surface.
 fn face_picked(scene: &Scene, shown: &ModelBody, index: Option<usize>, at: Option<Vec3>) -> Option<(usize, Vec3)> {
     match (index, at) {
         (Some(i), _) if i >= shown.body.face_count() => None,
-        (Some(i), Some(at)) => Some((i, shown.body.point_lies_on_face(i, at, markups::reach(shown)).ok()??)),
-        (Some(i), None) => Some((i, markups::point_on(shown, i)?)),
-        (None, at) => markups::face_at(&scene.world, Some(shown), at?).map(|(_, i, on)| (i, on)),
+        (Some(i), Some(at)) => Some((i, shown.body.point_lies_on_face(i, at, marked::reach(shown)).ok()??)),
+        (Some(i), None) => Some((i, marked::point_on(shown, i)?)),
+        (None, at) => marked::face_at(&scene.world, Some(shown), at?).map(|(_, i, on)| (i, on)),
     }
 }
 
@@ -1171,7 +671,7 @@ fn edge_picked(shown: &ModelBody, index: Option<usize>, at: Option<Vec3>) -> Opt
     let body = &shown.body;
     let edges = body.topology().edge_count();
     let nearest = |i: usize, p: Vec3| solidcraft_kernel::edge_closest_point(body, i, p).ok().flatten();
-    let near = |i: usize, p: Vec3| nearest(i, p).filter(|q| q.dist(p) <= markups::reach(shown)).map(|q| (i, q));
+    let near = |i: usize, p: Vec3| nearest(i, p).filter(|q| q.dist(p) <= marked::reach(shown)).map(|q| (i, q));
     match (index, at) {
         (Some(i), _) if i >= edges => None,
         (Some(i), Some(at)) => near(i, at),
@@ -1248,13 +748,13 @@ impl Session {
         let on = self.world_state().ok().and_then(|st| {
             let shown = st.body(body)?;
             if face {
-                shown.body.point_lies_on_face(index, point, markups::reach(shown)).ok().flatten()
+                shown.body.point_lies_on_face(index, point, marked::reach(shown)).ok().flatten()
             } else {
                 edge_picked(shown, Some(index), Some(point)).map(|(_, on)| on)
             }
         });
         if let Some(on) = on {
-            item["at"] = json!(markups::point(on));
+            item["at"] = json!(marked::point(on));
         }
         Ok(item)
     }
@@ -1322,14 +822,13 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         Some(name) => checked_name(name, CMD)?,
         None => free_name(s, given.value),
     };
-    let scene = Scene::new(s)?;
+    let scene = scene_of(s)?;
     let items = capture(s, &scene, given.value, &given.items, CMD)?;
     let about = about(s, &scene, given.value, &items, given.about.as_ref(), CMD)?;
-    let value = serde_json::to_value(given.value).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
     let mut kept = KeptMeasurement {
         id: ObjectId::numbered(0),
         name,
-        value,
+        value: value_of(given.value),
         items,
         about,
         param: None,
@@ -1366,7 +865,7 @@ fn about(
     let Some(first) = items.first().filter(|_| measure == Measure::Inertia) else {
         return Err(bad(cmd, "only `inertia` is measured about something"));
     };
-    measured_mass::capture_about(s, scene, first, &given.0, cmd)
+    capture_about(s, scene, first, &given.0, cmd)
 }
 
 fn list(s: &mut Session, _p: &Value) -> Result<Value> {
@@ -1374,7 +873,7 @@ fn list(s: &mut Session, _p: &Value) -> Result<Value> {
     if s.doc.measurements.is_empty() {
         return reply(MeasurementList { measurements: Vec::new() }, CMD);
     }
-    let scene = Scene::new(s)?;
+    let scene = scene_of(s)?;
     // A file written by hand can hold more than a design keeps: the rest is left in the file.
     let mut measurements = Vec::new();
     let mut steps = Steps::default();
@@ -1407,7 +906,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(name) = &given.name {
         kept.name = checked_name(name, CMD)?;
     }
-    let scene = Scene::new(s)?;
+    let scene = scene_of(s)?;
     let again = given.items.is_some() || given.about.is_some();
     let mut row = if again {
         let measure = measure_named(&kept.value);

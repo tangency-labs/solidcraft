@@ -3,6 +3,7 @@
 
 use cad_geom::reading_marks::{self, AngleSide, ArcMark, RimArc, Slope};
 use cad_geom::round_reach::Round;
+use solidcraft_doc::measure_sel::{angle_between, face_surface_of, farthest};
 use solidcraft_doc::{ModelBody, ModelState};
 use solidcraft_kernel::FaceSurface;
 use solidcraft_kernel::api::{Plane, Region2};
@@ -55,12 +56,10 @@ impl Session {
     pub fn measure_drawing(&self, items: &[Sel], reading: Reading) -> Option<MeasureDrawing> {
         let st = self.world_state().ok()?;
         let list: Vec<Value> = items.iter().map(serde_json::to_value).collect::<std::result::Result<_, _>>().ok()?;
-        let (sels, st) = picked(Some(self), &st, &list).ok()?;
+        let (sels, st) = picked(self, &st, &list).ok()?;
         match (sels.as_slice(), reading) {
             ([sel], _) => of_one(self, &st, sel, reading),
-            ([first, second], Reading::Angle) => {
-                between(&st, [first, second], [&describe(Some(self), &st, first)?, &describe(Some(self), &st, second)?])
-            }
+            ([first, second], Reading::Angle) => between(&st, [first, second], [&describe(self, &st, first)?, &describe(self, &st, second)?]),
             (_, Reading::Area) => {
                 let (plane, inside) = super::super::measure_loop::region(&st, &sels)?.ok()?;
                 flat_region(&plane, &inside)
@@ -82,7 +81,7 @@ fn of_one(s: &Session, st: &ModelState, sel: &Sel, reading: Reading) -> Option<M
         (Reading::Length, Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. }) => true,
         _ => !matches!(reading, Reading::Diameter | Reading::Radius | Reading::Length | Reading::Angle | Reading::Area),
     };
-    let item = describe_as(Some(s), st, sel, measured)?;
+    let item = describe_as(s, st, sel, measured)?;
     match reading {
         Reading::Diameter | Reading::Radius => {
             let [from, to] = across(st, sel, &item)?;
@@ -285,14 +284,17 @@ const FILL_SAG: f64 = 0.01;
 
 /// The arc of the angle between two items.
 fn between(st: &ModelState, sels: [&Sel; 2], items: [&Item; 2]) -> Option<MeasureDrawing> {
-    let angle = angle_between(items[0], items[1], sels)?.to_radians();
+    let angle = angle_between(items[0], items[1])?.to_radians();
     let side = |sel: &Sel, item: &Item| {
         let dir = item.dir?;
-        let slope = if is_flat(sel) { Slope::Plane(dir) } else { Slope::Line(dir) };
+        let slope = if item.picked.flat() { Slope::Plane(dir) } else { Slope::Line(dir) };
         let through = match item.shape {
             Shape::Plane { point, .. } => point,
             Shape::Line { a, b } => a.lerp(b, 0.5),
-            _ => *points_of(&item.geo).first()?,
+            _ => match &item.geo {
+                Geo::Points(points) => *points.first()?,
+                Geo::Tris(tris) => tris.first()?[0],
+            },
         };
         let picked = match sel {
             Sel::Face { point, .. } | Sel::Edge { point, .. } => *point,

@@ -311,43 +311,15 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("command: a command id. Returns {id, label, params, input, output} (and param_warnings in the warn parameter-check mode): the command's parameter documentation and, once the command has a typed contract, the JSON Schemas (2020-12) of its parameters and of a successful result (null otherwise). Read-only."),
 ];
 
-/// Does `body` enclose a volume? A B-rep body does when every shell is closed and consistently
-/// oriented (not a surface body), a mesh body when every triangle side is shared by exactly two
-/// triangles. Only that is asked: other findings of a full validity check (faces that don't
-/// mesh, tolerance gaps of an imported solid) don't take a closed body's volume away, and the
-/// check stays cheap for designs with many bodies.
-pub(crate) fn encloses_volume(body: &solidcraft_kernel::Body) -> bool {
-    if body.is_mesh() { body.is_closed_mesh() } else { !body.is_surface() }
-}
+pub(crate) use solidcraft_doc::component_properties::encloses_volume;
 
 pub fn measure_json(b: &solidcraft_doc::ModelBody) -> Value {
     serde_json::to_value(measure_sheet(b, None)).unwrap_or_default()
 }
 
-pub(super) fn measure_body(
-    b: &solidcraft_doc::ModelBody,
-    definitions: Option<&solidcraft_doc::ModelState>,
-) -> Result<solidcraft_kernel::BodyMeasure> {
-    let mut measured = b.measure()?;
-    // A sheet's perforation fields (#732): their holes, which the body does not have, come off
-    // what it measures.
-    if let Some(state) = definitions
-        && let Some(sheet) = state.surface_sheets.iter().find(|sheet| sheet.body == b.definition_name() && !sheet.perforations.is_empty())
-    {
-        let definition = state.body(b.definition_name()).ok_or_else(|| EngineError::Other(format!("missing sheet body `{}`", sheet.body)))?;
-        // A body transfer moves the geometry and sheet metadata together. Apply only
-        // the placement relative to the current definition, so holes move once.
-        let inverse = solidcraft_doc::mat_inverse(&definition.source_transform)
-            .ok_or_else(|| EngineError::Other(format!("invalid sheet placement for `{}`", sheet.body)))?;
-        let placement = solidcraft_doc::mat_mul(&b.source_transform, &inverse);
-        sheet.correct_perforation_properties(&mut measured, &placement)?;
-    }
-    Ok(measured)
-}
-
 pub(crate) fn measure_sheet(b: &solidcraft_doc::ModelBody, definitions: Option<&solidcraft_doc::ModelState>) -> BodyMeasurement {
     let name = b.name.clone();
-    match measure_body(b, definitions) {
+    match solidcraft_doc::measure_sel::measure_body(b, definitions) {
         Ok(m) => {
             let closed = b.is_closed();
             let outcome = BodyOutcome::Measured(BodyFigures {

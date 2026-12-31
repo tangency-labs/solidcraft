@@ -1786,15 +1786,14 @@ fn weld_eps(b: &solidcraft_kernel::Body) -> f64 {
 }
 
 /// Unit-density mass properties about a closed body's centre for reports and robot exports.
-/// Use the kernel's exact integral when available. Mesh bodies and bodies held by a kernel
-/// without an inertia integral use their welded mesh.
+/// Use the body's exact shape when that gives them
+/// ([`solidcraft_doc::component_properties::unit_mass`]). A mesh body that does not close and a body
+/// held by a kernel without an inertia integral use their welded display mesh.
 pub fn inertia_properties(b: &solidcraft_kernel::Body) -> Result<Option<MassProperties>> {
-    if let Some(inertia) = solidcraft_kernel::measure_inertia(b)? {
-        // The same integration cached the volume and centroid.
-        let m = solidcraft_kernel::measure_mass(b)?;
-        return Ok(Some(MassProperties { volume: m.volume, centroid: m.centroid, inertia }));
+    match solidcraft_doc::component_properties::unit_mass(b)? {
+        Some(found) => Ok(Some(found)),
+        None => mass_properties(b),
     }
-    mass_properties(b)
 }
 
 /// Unit-density [`MassProperties`] of the body's welded display mesh at standard quality.

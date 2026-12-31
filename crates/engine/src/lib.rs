@@ -2297,7 +2297,7 @@ pub struct Session {
     interference_cache: std::sync::Arc<std::sync::Mutex<cmd::interference::PairCache>>,
     /// Numbers `measurement.list` measured, by the bodies' geometry where they stood (shared with
     /// scratch copies): a kept measurement whose bodies did not change or move is not measured again.
-    measured_cache: std::sync::Arc<std::sync::Mutex<cmd::measurements::MeasuredCache>>,
+    measured_cache: std::sync::Arc<std::sync::Mutex<solidcraft_doc::measured_at::MeasuredCache>>,
     /// Recent body renames: the design before and after each, and the names, so undo and redo
     /// follow them without evaluating either.
     body_renames: Vec<BodyRename>,
@@ -3493,7 +3493,6 @@ impl Session {
     /// by its pick, has those settled first ([`Self::with_sheet_choices`]), and one from before
     /// patterns kept their copies' places stores them, before a count changes ([`Self::keep_copy_places`]).
     pub(crate) fn with_model(doc: Arc<Document>, visibility: Visibility, model: Model) -> Self {
-        cmd::measurements::install();
         let (mut doc, mut model) = Self::with_sheet_choices(doc, model);
         let places = pattern_names::places_to_keep(&doc, &model);
         if !places.is_empty() {
@@ -7210,7 +7209,6 @@ impl Session {
             return Err(refusal);
         }
         self.check_command(spec, params)?;
-        cmd::measurements::ready(self, params);
         // Only edits run on a design deferred edits left unevaluated.
         if spec.id != "timeline.edit" {
             if self.deferred_dirty {
@@ -7219,6 +7217,8 @@ impl Session {
             }
             self.deferred_edits.clear();
         }
+        // (an evaluation keeps only what the design uses: measured after the one above)
+        cmd::measurements::ready(self, params);
         // welded parts move as one: the parts each weld's beads touch are those of the model as it
         // is before a command moves or solves parts, also with no view to build the beads (the
         // CLI): the moves, and in an assembly any edit, since an edit solves its joints again
@@ -7332,6 +7332,7 @@ impl Session {
                 }
                 self.hide_split_pieces();
                 self.background_checks = background;
+                cmd::measurements::ready(self, params);
             }
         }
         // Before the first edit, while the model still is the one the design was saved with.

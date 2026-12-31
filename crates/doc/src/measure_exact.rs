@@ -24,7 +24,7 @@ use solidcraft_kernel::{Body, FaceSurface};
 /// bore through the wall) is that sum as well (#32385). A patch on a freeform surface, such
 /// as the wall of a cylinder scaled unevenly, is the sum of its faces' exact areas too.
 /// `None` where the kernel gives none, and the caller keeps the measure of the mesh.
-pub(crate) fn patch_area(body: &Body, mesh: &Mesh, patch: &[usize]) -> Option<f64> {
+pub fn patch_area(body: &Body, mesh: &Mesh, patch: &[usize]) -> Option<f64> {
     let Some(surface) = solidcraft_kernel::face_surface(body, *patch.first()?) else {
         return patch.iter().map(|&f| face_area(body, f)).sum();
     };
@@ -42,7 +42,7 @@ pub(crate) fn patch_area(body: &Body, mesh: &Mesh, patch: &[usize]) -> Option<f6
 
 /// The exact area of one face, from its surface and trim by the kernel
 /// ([`Body::face_area`]), with no display mesh (#22556). `None` where the kernel gives none.
-pub(crate) fn face_area(body: &Body, face: usize) -> Option<f64> {
+pub fn face_area(body: &Body, face: usize) -> Option<f64> {
     body.face_area(face).ok().flatten().filter(|a| a.is_finite())
 }
 
@@ -230,26 +230,26 @@ fn border_edges(mesh: &Mesh, patch: &[usize]) -> Vec<usize> {
 }
 
 /// The length of the edges around a face.
-pub(crate) struct Perimeter {
-    pub(crate) total: f64,
+pub struct Perimeter {
+    pub total: f64,
     /// The outer loop's length and the summed length of the hole loops, on a flat face with holes.
-    pub(crate) outer_inner: Option<(f64, f64)>,
-    pub(crate) edges: Vec<BorderEdge>,
+    pub outer_inner: Option<(f64, f64)>,
+    pub edges: Vec<BorderEdge>,
 }
 
 /// An edge a perimeter counts: which one, whether it is one of the outer loop's (only a flat face
 /// with holes tells the two apart), and its points, which are all a mesh body's edge has.
-pub(crate) struct BorderEdge {
-    pub(crate) edge: usize,
-    pub(crate) outer: Option<bool>,
-    pub(crate) points: Vec<Vec3>,
+pub struct BorderEdge {
+    pub edge: usize,
+    pub outer: Option<bool>,
+    pub points: Vec<Vec3>,
 }
 
 /// The perimeter of the patch of faces `patch`: the length of its drawn border edges, each as
 /// long as `edge_len` says. A hidden seam is no border. `None` for a face with no border, such as
 /// a whole sphere. Only a flat face tells an outer loop from its holes: the two rims of a
 /// cylinder's side are neither.
-pub(crate) fn patch_perimeter(mesh: &Mesh, patch: &[usize], flat: bool, edge_len: impl Fn(usize) -> f64) -> Option<Perimeter> {
+pub fn patch_perimeter(mesh: &Mesh, patch: &[usize], flat: bool, edge_len: impl Fn(usize) -> f64) -> Option<Perimeter> {
     let edges: Vec<usize> = border_edges(mesh, patch).into_iter().filter(|&edge| mesh.edge_visible(edge)).collect();
     let outer = flat.then(|| outer_loop(mesh, &edges)).flatten().unwrap_or_default();
     let (mut total, mut of_outer) = (0.0, None);

@@ -859,10 +859,13 @@ fn readout(app: &SolveApp, record: &Record<'_, '_>, chosen: bool) -> Readout {
             enabled: true,
         }),
         note: {
-            // One that is not there now can still have been there at its step.
-            let parameter = || parameter_note(app, record.row?, chosen);
+            // One that is not there now can still have been there at its step, and expressions read
+            // it: said beside why it is lost.
+            let why = record.note();
+            let reads = |row: &&Value| why.is_none() || row["parameter"]["value"].is_number() || row["parameter"]["values"].is_array();
+            let read = record.row.filter(reads).and_then(|row| parameter_note(app, row, chosen));
             let about = record.row.and_then(|row| about_note(app, row));
-            let notes: Vec<String> = [several, about, record.note().or_else(parameter)].into_iter().flatten().collect();
+            let notes: Vec<String> = [several, about, why, read].into_iter().flatten().collect();
             (!notes.is_empty()).then(|| notes.join("\n"))
         },
         ..Default::default()

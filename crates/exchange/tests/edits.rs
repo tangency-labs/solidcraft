@@ -200,3 +200,116 @@ fn hostile_edits_are_refused_without_panicking() {
     let options = solidcraft_exchange::Options::default().with_edits(vec![cut]);
     assert_eq!(to_json(&design.snapshot(&options).unwrap()).unwrap(), to_json(&design.snapshot(&options).unwrap()).unwrap());
 }
+
+/// The hole's diameter, kept as a measurement, is the length of a later box: the numbers are there
+/// although nothing but the design is loaded, and they follow the hole when a parameter moves it.
+#[test]
+fn a_kept_measurement_drives_a_later_feature() {
+    let mut doc = holed_doc();
+    let hole = doc.features[1].id;
+    doc.set_param("Bore", "3", Some("mm"), None).unwrap();
+    match &mut doc.features[1].kind {
+        solidcraft_doc::FeatureKind::Cylinder { radius, .. } => *radius = "Bore".into(),
+        other => panic!("{other:?}"),
+    }
+    let mut model = solidcraft_doc::Model::new();
+    model.evaluate(&doc);
+    let state = model.state();
+    let plate = &state.bodies[0];
+    let on_wall = cad_values::Vec3::new(13.0, 10.0, 5.0);
+    let (wall, _) = plate.body.nearest_face(on_wall).map(|(d, f)| (f, d)).unwrap();
+    let item = solidcraft_doc::measurements::MeasuredItem {
+        kind: "face".into(),
+        body: plate.name.clone(),
+        maker: plate.feature,
+        name: solidcraft_doc::naming::face_names(plate)[wall].clone(),
+        at: Some(on_wall.into()),
+        ..Default::default()
+    };
+    doc.measurements.push(solidcraft_doc::measurements::KeptMeasurement {
+        id: solidcraft_doc::ids::ObjectId::numbered(900),
+        name: "Hole".into(),
+        value: "diameter".into(),
+        items: vec![item],
+        about: None,
+        param: Some("Hole".into()),
+        after: Some(hole),
+        show_callout: false,
+        callout_position: None,
+    });
+    doc.add_feature(
+        solidcraft_doc::FeatureKind::Box {
+            corner: solidcraft_doc::point_expr(cad_values::Vec3::new(50.0, 0.0, 0.0)),
+            length: "2 * Hole".into(),
+            width: "10".into(),
+            height: "5".into(),
+            operation: solidcraft_doc::Operation::NewBody,
+            centred: false,
+            turn: None,
+        },
+        None,
+    )
+    .unwrap();
+    let design = open(&bytes(&doc)).unwrap();
+    let length = |options: &Options| {
+        let (lo, hi) = bbox(&design.snapshot(options).unwrap().bodies[1]);
+        hi[0] - lo[0]
+    };
+    assert!((length(&Options::default()) - 12.0).abs() < 1e-9);
+    let wider = Options::default().with_override("Bore", solidcraft_exchange::Override::Expression("4 mm".into()));
+    assert!((length(&wider) - 16.0).abs() < 1e-9);
+}
+
+/// The centre of mass and the inertia of an `L` × 10 × 5 mm block of steel, kept as measurements,
+/// place a hole and give it its radius, with nothing but the design loaded. The centre is
+/// (L/2, 5, 2.5) mm; about it Izz = m (L² + 10²)/12, so a radius of sqrt(12 Izz/m)/10 is
+/// sqrt(L² + 10²)/10 mm.
+#[test]
+fn a_kept_centre_of_mass_and_inertia_place_a_hole() {
+    let mut doc = box_doc("24");
+    let block = doc.features[0].id;
+    let mut model = solidcraft_doc::Model::new();
+    model.evaluate(&doc);
+    let body = model.state().bodies[0].name.clone();
+    doc.materials.insert(body.clone(), "Steel".into());
+    let item = solidcraft_doc::measurements::MeasuredItem { kind: "body".into(), body, maker: block, ..Default::default() };
+    for (id, name, value) in [(900, "Balance", "center_of_mass"), (901, "Turning", "inertia"), (902, "Weight", "mass")] {
+        doc.measurements.push(solidcraft_doc::measurements::KeptMeasurement {
+            id: solidcraft_doc::ids::ObjectId::numbered(id),
+            name: name.into(),
+            value: value.into(),
+            items: vec![item.clone()],
+            about: None,
+            param: Some(name.into()),
+            after: Some(block),
+            show_callout: false,
+            callout_position: None,
+        });
+    }
+    doc.add_feature(
+        solidcraft_doc::FeatureKind::Cylinder {
+            base: ["Balance.x".into(), "Balance.y".into(), "Balance.z - 5 mm".into()],
+            axis: solidcraft_doc::dir_expr(cad_values::Vec3::Z),
+            radius: "sqrt(12 * Turning.zz / Weight) / 10".into(),
+            height: "10".into(),
+            operation: solidcraft_doc::Operation::Cut,
+            references: Vec::new(),
+        },
+        None,
+    )
+    .unwrap();
+    let design = open(&bytes(&doc)).unwrap();
+    let hole = |options: &Options| {
+        let snapshot = design.snapshot(options).unwrap();
+        let round = snapshot.bodies[0].faces.iter().find_map(|f| match f.surface {
+            Surface::Cylinder { origin: Point(at), radius: Mm(radius), .. } => Some([at[0], at[1], radius]),
+            _ => None,
+        });
+        round.expect("the hole")
+    };
+    let near = |got: [f64; 3], want: [f64; 3]| assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9), "{got:?}, not {want:?}");
+    near(hole(&Options::default()), [12.0, 5.0, 2.6]);
+    // 32² + 10² = 1124
+    let longer = Options::default().with_override("L", solidcraft_exchange::Override::Expression("32 mm".into()));
+    near(hole(&longer), [16.0, 5.0, 1124f64.sqrt() / 10.0]);
+}
