@@ -3483,11 +3483,21 @@ mod imp {
     /// is a column of its own ([`loft_joins`]), and recomposed with one end free it is one Bézier
     /// at twice its degree, whose control polygon can turn back past SMLib's 170°.
     fn loft_section_curves(sections: &[(Plane, Vec<Piece>)], runs: bool) -> Result<Vec<Vec<Curve>>> {
+        loft_section_curves_with(sections, runs, Default::default())
+    }
+
+    /// [`loft_section_curves`], `straight` saying which run gives way at a tangent joint
+    /// (`solidcore_ops::sweep::LoftStraightRuns`).
+    fn loft_section_curves_with(
+        sections: &[(Plane, Vec<Piece>)],
+        runs: bool,
+        straight: solidcore_ops::sweep::LoftStraightRuns,
+    ) -> Result<Vec<Vec<Curve>>> {
         let alone = |ps: &[Piece]| -> Vec<Piece> { ps.iter().map(|x| Piece { joins_previous: false, ..x.clone() }).collect() };
         if !runs {
             return sections.iter().map(|(pl, ps)| curves(pl, &alone(ps))).collect();
         }
-        let runs = section_runs(sections)?;
+        let runs = section_runs(sections, straight)?;
         let folds = |r: &solidcore_ops::sweep::LoftRun| {
             r.given.is_none() && matches!(ops_nurbs(r.curve.clone()), Curve::Nurbs { points, .. } if turns_back(&points))
         };
@@ -3517,7 +3527,10 @@ mod imp {
 
     /// The runs of a loft's `sections` (matched, their pieces' [`Piece::joins_previous`] saying
     /// which come from one drawn curve), by solidcore (`solidcore_ops::sweep::loft_runs`).
-    fn section_runs(sections: &[(Plane, Vec<Piece>)]) -> Result<Vec<Vec<solidcore_ops::sweep::LoftRun>>> {
+    fn section_runs(
+        sections: &[(Plane, Vec<Piece>)],
+        straight: solidcore_ops::sweep::LoftStraightRuns,
+    ) -> Result<Vec<Vec<solidcore_ops::sweep::LoftRun>>> {
         let joins = loft_joins(sections)?;
         let given = sections
             .iter()
@@ -3529,7 +3542,8 @@ mod imp {
                 Ok(solidcore_ops::sweep::LoftRunSection { pieces, joins: joins.clone() })
             })
             .collect::<Result<Vec<_>>>()?;
-        solidcore_ops::sweep::loft_runs(&given, true, true, true).map_err(|e| KernelError::Failed(format!("loft: the sections' curves: {e}")))
+        solidcore_ops::sweep::loft_runs_with(&given, true, true, true, straight)
+            .map_err(|e| KernelError::Failed(format!("loft: the sections' curves: {e}")))
     }
 
     /// The sections as the rails' loft takes them: with `runs`, each run of one drawn curve one
@@ -3540,7 +3554,7 @@ mod imp {
         }
         sections
             .iter()
-            .zip(section_runs(sections)?)
+            .zip(section_runs(sections, Default::default())?)
             .map(|((pl, ps), runs)| {
                 let numbers = runs
                     .iter()
@@ -3600,7 +3614,13 @@ mod imp {
         connected: bool,
         options: solidcore_ops::sweep::LoftOptions,
     ) -> Result<Body> {
-        let (curves, degree) = joined_skin(sections)?;
+        // Walls kept between the sections: an arc beside a straight side stays an arc between them too.
+        // Two sections have one wall between them whatever the option says.
+        let straight = match options.walls {
+            LoftWalls::BetweenSections if sections.len() > 2 => solidcore_ops::sweep::LoftStraightRuns::GiveWay,
+            _ => solidcore_ops::sweep::LoftStraightRuns::Kept,
+        };
+        let (curves, degree) = joined_skin(sections, straight)?;
         loft_through(sections, first, &curves, degree, (leaves, ends), connected, matched_turns(options))
     }
 
@@ -3611,8 +3631,8 @@ mod imp {
     }
 
     /// The curves [`loft_joined`] skins `sections` through, and the degree across them.
-    fn joined_skin(sections: &[(Plane, Vec<Piece>)]) -> Result<(Vec<Vec<Curve>>, u32)> {
-        Ok((loft_section_curves(sections, true)?, loft_degree(sections.len())))
+    fn joined_skin(sections: &[(Plane, Vec<Piece>)], straight: solidcore_ops::sweep::LoftStraightRuns) -> Result<(Vec<Vec<Curve>>, u32)> {
+        Ok((loft_section_curves_with(sections, true, straight)?, loft_degree(sections.len())))
     }
 
     /// What the loft [`loft_joined`] builds through `sections` does where it leaves its first
@@ -3620,7 +3640,7 @@ mod imp {
     /// (`solidcore_ops::sweep::loft_end_frames`) at the middle of each end section's first curve
     /// as the skin takes it, in the order of `sections`.
     pub(crate) fn loft_joined_end_frames(sections: &[(Plane, Vec<Piece>)], homogeneous_spacing: bool) -> Result<[crate::LoftEndFrame; 2]> {
-        let (curves, degree) = joined_skin(sections)?;
+        let (curves, degree) = joined_skin(sections, Default::default())?;
         let middle = solidcore_ops::sweep::LoftEndAt { curve: 0, fraction: 0.5 };
         let frames = solidcore_ops::sweep::loft_end_frames(&curves, degree, true, [middle; 2], homogeneous_spacing)
             .map_err(|e| KernelError::Failed(format!("loft end frames: {e}")))?;

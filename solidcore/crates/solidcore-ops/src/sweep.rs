@@ -2666,6 +2666,7 @@ pub fn match_loft_section_runs(
 /// skin takes it: the kernel's `sweep::loft_sections::runs`.
 pub use solidcore::sweep::loft_sections::runs::{
     RunSection as LoftRunSection, SectionCurve as LoftCurve, SectionRun as LoftRun,
+    StraightRuns as LoftStraightRuns,
 };
 
 /// A loft's sections as runs of one drawn curve each, every section with the same number, in
@@ -2696,6 +2697,28 @@ pub fn loft_runs(
 ) -> Result<Vec<Vec<LoftRun>>> {
     solidcore::sweep::loft_sections::runs::loft_runs(sections, closed, tangent_joints, by_rounding)
         .map_err(argument_or_status)
+}
+
+/// [`loft_runs`], with `straight` saying which run gives way where a straight and a curved one are
+/// made tangent across the sections ([`LoftStraightRuns`]).
+///
+/// # Errors
+/// As [`loft_runs`].
+pub fn loft_runs_with(
+    sections: &[LoftRunSection],
+    closed: bool,
+    tangent_joints: bool,
+    by_rounding: bool,
+    straight: LoftStraightRuns,
+) -> Result<Vec<Vec<LoftRun>>> {
+    solidcore::sweep::loft_sections::runs::loft_runs_with(
+        sections,
+        closed,
+        tangent_joints,
+        by_rounding,
+        straight,
+    )
+    .map_err(argument_or_status)
 }
 
 /// A profile's Bézier pieces of one degree ([`Curve::Nurbs`], each `degree + 1` points), end to
