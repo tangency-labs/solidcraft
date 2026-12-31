@@ -25,6 +25,7 @@ use solidcraft_kernel_api::op_values::BoundaryNote;
 
 use crate::body::Body;
 use crate::continuity_order::{Construction, Continuity};
+use crate::history::FaceOrigin;
 use crate::surfaces::{Parts, spline_curve, spline_surface, surface_body, uv_line};
 use crate::text::point_text;
 use crate::{KernelError, PathSeg, PointPath, Result};
@@ -502,8 +503,17 @@ pub fn boundary_surface_noted(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Resul
         let mut inputs: Vec<(Option<[Vec3; 2]>, f64)> = Vec::new();
         for (c, ring) in boundary.into_iter().zip(rings) {
             let scale = if ring { zone.max(default_tolerance(surface.reach()) / 2.0) } else { zone };
-            if let Some((ends, gap)) = input_gap(c, &made, scale, ring)? {
+            if let Some((mut ends, mut gap)) = input_gap(c, &made, scale, ring)? {
                 if placed.closed {
+                    // A line across that runs past the end rings is measured whole above: only the
+                    // part between them is the seam (#40425), whose edge takes that part's distance.
+                    if gap > CROSS_TOLERANCE
+                        && let Some(past) = ends
+                        && let Some(border) = border_gap(c, &made, scale, past)?
+                    {
+                        gap = border;
+                        ends = seam_ends(&surface);
+                    }
                     within_crossing(&c.label, gap)?;
                 }
                 // A curve that runs past the surface's corners is measured whole above, and no side
@@ -720,6 +730,12 @@ fn border_gap(c: &BoundaryCurve, made: &Body, zone: f64, ends: [Vec3; 2]) -> Res
         gap = gap.max(piece_gap(&c.label, &smlib, curve, interval, zone)?);
     }
     Ok(Some(gap))
+}
+
+/// The ends of a tube's seam: the first and last points of the surface's first column.
+fn seam_ends(s: &NurbsSurface) -> Option<[Vec3; 2]> {
+    let last = s.count()[1].checked_sub(1)?;
+    Some([s.point(0, 0).project()?, s.point(0, last).project()?])
 }
 
 /// The pieces of `curves` (the boundary curve `label`, its pieces end to end, each drawn either way
@@ -1018,10 +1034,33 @@ pub fn boundary_join_with(target: &Body, made: &Body, stitch: impl FnOnce(&[&Bod
 /// `target` and `made` sewn by `stitch`, refused where no edge of one joined the other's.
 fn sewn_along_an_edge(target: &Body, made: &Body, stitch: impl FnOnce(&[&Body], f64) -> Result<Body>) -> Result<Body> {
     let joined = stitch(&[target, made], CROSS_TOLERANCE)?;
-    if joined.edge_count() == target.edge_count() + made.edge_count() {
+    // A kernel that doesn't say which body each face is from leaves only the edges to count.
+    let together = sewn_together(&joined).unwrap_or_else(|| joined.edge_count() != target.edge_count() + made.edge_count());
+    if !together {
         return Err(KernelError::Invalid("the surface shares no edge with the body it joins".into()));
     }
     Ok(joined)
+}
+
+/// Whether some edge of `joined`, sewn from two bodies, has faces of both beside it. The numbers of
+/// edges don't tell: a surface sewn on from one end of a longer edge takes one edge away and splits
+/// that one in two (#44508). `None` where the body doesn't say of every face which of the two it is
+/// from (another kernel's stitch may keep no history).
+fn sewn_together(joined: &Body) -> Option<bool> {
+    let history = joined.history()?;
+    let operand = |origin: &FaceOrigin| match origin {
+        FaceOrigin::Face { operand, .. } => Some(*operand),
+        _ => None,
+    };
+    let from: Vec<Vec<usize>> = history.faces.iter().map(|f| f.origins.iter().filter_map(operand).collect()).collect();
+    if from.len() != joined.face_count() || from.iter().any(Vec::is_empty) {
+        return None;
+    }
+    let topology = joined.topology();
+    Some((0..topology.edge_count()).any(|edge| {
+        let faces = topology.edge_faces(edge);
+        [0, 1].into_iter().all(|body| faces.iter().any(|face| from.get(*face).is_some_and(|f| f.contains(&body))))
+    }))
 }
 
 /// The tolerance an edge of a face `size` across has where nothing asks for more (record units).
@@ -2187,6 +2226,47 @@ mod tests {
         assert!(seam, "{:?}", body.record().vertices);
     }
 
+    /// #40425: a tube's lines across that run past its end rings by `past`, at one end or both, give
+    /// the tube they give when they end on the rings. The rings have radius 8 at z = 0 and 9.5 at
+    /// z = 15 and the lines lie on the cone through both, so every point of the face is
+    /// 8 + z / 10 from the z-axis within the fit's 1e-4 (times cos of the cone's slope, under 1), at
+    /// a height in [0, 15]: the parts past the rings make no surface. The area is the cone's,
+    /// π (8 + 9.5) √(15² + 1.5²) = 828.785 mm². The seam's edge says how far the line is from it.
+    /// A line 0.5 mm off the cone at both rings meets neither and is still refused.
+    #[test]
+    fn a_tube_stops_at_its_end_rings_where_a_line_runs_past_them() {
+        use std::f64::consts::PI;
+        let circle = |radius: f64| Seg2::Arc { center: Vec2::new(0.0, 0.0), radius, start: 0.0, sweep: 2.0 * PI };
+        let rings = || [sketch("R0", Plane::XY, vec![circle(8.0)]), sketch("R1", Plane::XY.offset(15.0), vec![circle(9.5)])];
+        let at = |angle: f64, z: f64| Vec3::new((8.0 + 0.1 * z) * angle.det_cos(), (8.0 + 0.1 * z) * angle.det_sin(), z);
+        let want = PI * 17.5 * (15.0_f64 * 15.0 + 1.5 * 1.5).sqrt();
+        for n in 1..=3 {
+            for (below, above) in [(0.0, 0.0), (0.3, 0.3), (0.6, 0.6), (3.0, 3.0), (0.0, 8.0), (8.0, 0.0)] {
+                let case = format!("{n} lines, {below} below and {above} above");
+                let lines: Vec<BoundaryCurve> = (0..n)
+                    .map(|i| {
+                        let angle = 0.3 + 2.0 * PI * f64::from(i) / f64::from(n);
+                        line3(&format!("w{}", i + 1), at(angle, -below), at(angle, 15.0 + above))
+                    })
+                    .collect();
+                let body = boundary_surface(&rings(), &lines).unwrap_or_else(|e| panic!("{case}: {e}"));
+                let check = body.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap();
+                assert!(check.is_valid(), "{case}: {check}");
+                let (points, edges, vertices) = tube_points(&body, 48);
+                assert_eq!((edges, vertices), (3, 2), "{case}: two rings and a seam");
+                for p in points {
+                    let off = p.x.det_hypot(p.y) - (8.0 + 0.1 * p.z);
+                    assert!(off.abs() < 2.0 * FIT_TOLERANCE && p.z > -FIT_TOLERANCE && p.z < 15.0 + FIT_TOLERANCE, "{case}: {p:?}");
+                }
+                let area: f64 = body.faces(0.001).unwrap().iter().map(|f| f.area).sum();
+                assert!((area - want).abs() < 0.05, "{case}: area {area}, not {want}");
+                assert!(widest(&body) <= 2.0 * CROSS_TOLERANCE, "{case}: a tolerance of {}", widest(&body));
+            }
+        }
+        let off = |z: f64| at(0.3, z) + Vec3::new(0.5, 0.0, 0.0);
+        assert!(boundary_surface(&rings(), &[line3("w1", off(-3.0), off(18.0))]).is_err(), "a line that misses the rings");
+    }
+
     /// Two pipes of radius 10, z in [−10, 0] and [20, 30]: the tube between the top rim of one and
     /// the bottom rim of the other, each a closed chain of one edge, is the cylinder between
     /// them (a loft of two rings, as the kernel's test derives), area 2π · 10 · 20, read on facets
@@ -2926,5 +3006,65 @@ mod tests {
         }
         within_crossing("rim", 0.0025).unwrap();
         within_crossing("rim", CROSS_TOLERANCE).unwrap();
+    }
+
+    /// The flat sheet with the corners `corners` in z = 0.
+    fn flat_sheet(corners: &[[f64; 2]]) -> Body {
+        let corners: Vec<Vec2> = corners.iter().map(|[x, y]| Vec2::new(*x, *y)).collect();
+        patch_region(&Plane::XY, &Region2 { outer: Loop2::polygon(&corners), holes: vec![] }).unwrap()
+    }
+
+    /// `joined` has two faces of `area` together and one edge between them, its middle at `middle`.
+    fn joined_along_one_edge(joined: &Body, area: f64, middle: Vec3) {
+        let got = crate::measure_mass(joined).unwrap().area;
+        assert_eq!(joined.face_count(), 2);
+        assert!((got - area).abs() < 1e-9 * area, "{got}, by hand {area}");
+        let topology = joined.topology();
+        let shared: Vec<usize> = (0..topology.edge_count()).filter(|e| topology.edge_faces(*e).len() == 2).collect();
+        assert_eq!(shared.len(), 1, "{shared:?}");
+        let at = crate::edge_middle(joined, shared[0]).unwrap().unwrap();
+        assert!((at - middle).length() < 1e-9, "{at:?}, by hand {middle:?}");
+    }
+
+    /// A strip on half of a square's side, in either order (#44508): 1 + 0.5 of area. The square's
+    /// side is split in two (5 edges), and one of its halves is an edge of the strip's 4 as well: 8
+    /// edges, as many as the two had apart, 7 of them open.
+    #[test]
+    fn a_strip_on_half_of_a_squares_side_is_joined_in_either_order() {
+        let square = flat_sheet(&[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]);
+        let strip = flat_sheet(&[[0.0, -1.0], [0.5, -1.0], [0.5, 0.0], [0.0, 0.0]]);
+        for (target, made) in [(&square, &strip), (&strip, &square)] {
+            let joined = boundary_join(target, made).unwrap();
+            joined_along_one_edge(&joined, 1.5, Vec3::new(0.25, 0.0, 0.0));
+            assert_eq!((joined.edge_count(), target.edge_count() + made.edge_count()), (8, 8));
+        }
+    }
+
+    /// An arch on one edge of a flat L with a corner on another (#44508): half a cylinder of radius
+    /// 5 from the L's edge y = 20 (x from 20 to 40) to the line y = 30, its corner (20, 30) on the
+    /// L's edge x = 20. The L has 40·20 + 20·20 = 1200, the arch π·5·20 = 100π.
+    #[test]
+    fn an_arch_with_a_corner_on_another_edge_is_joined() {
+        use std::f64::consts::PI;
+        let l = flat_sheet(&[[0.0, 0.0], [40.0, 0.0], [40.0, 20.0], [20.0, 20.0], [20.0, 40.0], [0.0, 40.0]]);
+        let across = Plane::new(Vec3::new(20.0, 25.0, 0.0), Vec3::Y, Vec3::Z).unwrap();
+        let half = Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 5.0, start: 0.0, sweep: PI };
+        let arch = crate::extrude_sheet(&across, &[vec![half]], 0.0, 20.0).unwrap();
+        joined_along_one_edge(&boundary_join(&l, &arch).unwrap(), 1200.0 + 100.0 * PI, Vec3::new(30.0, 20.0, 0.0));
+    }
+
+    /// A kernel whose stitch keeps no history: two sheets with one whole edge in common still join,
+    /// and two apart are still refused, by the numbers of their edges.
+    #[test]
+    fn a_stitch_without_history_still_joins() {
+        let silent = |bodies: &[&Body], tolerance: f64| crate::surfaces::stitch(bodies, tolerance).map(Body::without_history);
+        let square = flat_sheet(&[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]);
+        let beside = flat_sheet(&[[0.0, -1.0], [1.0, -1.0], [1.0, 0.0], [0.0, 0.0]]);
+        let joined = boundary_join_with(&square, &beside, silent).unwrap();
+        assert!(joined.history().is_none());
+        joined_along_one_edge(&joined, 2.0, Vec3::new(0.5, 0.0, 0.0));
+        let apart = flat_sheet(&[[0.0, -3.0], [1.0, -3.0], [1.0, -2.0], [0.0, -2.0]]);
+        let e = boundary_join_with(&square, &apart, silent).unwrap_err();
+        assert!(e.to_string().contains("shares no edge"), "{e}");
     }
 }
