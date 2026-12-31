@@ -16,15 +16,17 @@ use solidcore::surface::mid_joint::{
     ellipse_in_frame as kernel_ellipse_in_frame, fillet_end_planes as kernel_fillet_end_planes,
     fillet_end_planes_counts, fillet_wedge_holds as kernel_fillet_wedge_holds,
     fillet_wedge_interior as kernel_fillet_wedge_interior, fillet_wedge_points_count,
-    joint_lines as kernel_joint_lines, joint_lines_counts, move_edge_onto_line as kernel_move_edge,
+    foot_onto_circle as kernel_foot_onto_circle, joint_lines as kernel_joint_lines,
+    joint_lines_counts, move_edge_onto_line as kernel_move_edge,
     onto_cylinder as kernel_onto_cylinder, plane_meets_cylinder as kernel_plane_meets_cylinder,
     planes_angle as kernel_planes_angle, planes_meeting as kernel_planes_meeting,
-    root_fillet as kernel_root_fillet, sharp_edge_meets_joint as kernel_sharp_edge_meets_joint,
-    sides_along as kernel_sides_along, sides_on_line as kernel_sides_on_line,
-    without_slits as kernel_without_slits, Along as KernelAlong, Coverage,
-    EdgeMove as KernelEdgeMove, Ellipse3, FilletWedge as KernelFilletWedge,
-    JointCircle as KernelJointCircle, Line3, Meeting as KernelMeeting,
-    PlaneCylinder as KernelPlaneCylinder, SheetOnPlane as KernelSheet, MOVE, SIDES, SLITS,
+    region_across_cylinder as kernel_region_across, root_fillet as kernel_root_fillet,
+    sharp_edge_meets_joint as kernel_sharp_edge_meets_joint, sides_along as kernel_sides_along,
+    sides_on_line as kernel_sides_on_line, without_slits as kernel_without_slits,
+    Along as KernelAlong, Coverage, EdgeMove as KernelEdgeMove, Ellipse3,
+    FilletWedge as KernelFilletWedge, JointCircle as KernelJointCircle, Line3,
+    Meeting as KernelMeeting, PlaneCylinder as KernelPlaneCylinder, SheetOnPlane as KernelSheet,
+    MOVE, SIDES, SLITS,
 };
 use solidcore::surface::mid_sheet::Frame as KernelFrame;
 use solidcore::Vec3;
@@ -658,6 +660,43 @@ pub fn join_on_circles(
         joined,
         partial,
     })
+}
+
+/// The region about its axis that a flat patch square to a cylinder of `radius` covers to cut all of
+/// it ([`solidcore::surface::mid_joint::region_across_cylinder`]).
+///
+/// # Errors
+/// The kernel's refusal ([`crate::Error::Status`]) of a radius that is not positive and finite.
+pub fn region_across_cylinder(radius: f64) -> Result<Region2> {
+    let region = kernel_region_across(radius).map_err(status)?;
+    Ok(convert::record_region2(&region))
+}
+
+/// The flat sheet `shared` with its foot, where it stands across a curved plate, moved onto circle
+/// `on` and the foot's two ends there
+/// ([`solidcore::surface::mid_joint::foot_onto_circle`]). `None` where it has no one such foot,
+/// or the sides beside it do not reach the circle.
+///
+/// # Errors
+/// The kernel's refusal ([`crate::Error::Status`]) of a circle that is not finite or whose radii
+/// are not ordered, or of a tolerance not finite and at least zero.
+pub fn foot_onto_circle(
+    shared: &[Region2],
+    on: &JointCircle,
+    tol: f64,
+) -> Result<Option<(Vec<Region2>, [Vec2; 2])>> {
+    let regions: Vec<kp::Region2> = shared.iter().map(convert::region2).collect();
+    let circle = KernelJointCircle {
+        centre: convert::vec2(on.centre),
+        radius: on.radius,
+        inner: on.inner,
+        outer: on.outer,
+    };
+    let foot = kernel_foot_onto_circle(&regions, &circle, tol).map_err(status)?;
+    Ok(foot.map(|f| {
+        let regions = f.regions.iter().map(convert::record_region2).collect();
+        (regions, f.ends.map(|p| Vec2::new(p.x, p.y)))
+    }))
 }
 
 /// The concave corner volume behind a root fillet ([`solidcore::surface::mid_joint::FilletWedge`]).

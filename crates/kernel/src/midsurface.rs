@@ -6,6 +6,7 @@
 //! [`sides_along`], [`sides_on_line`], [`move_edge_onto_line`], [`without_slits`],
 //! [`plane_meets_cylinder`],
 //! [`ellipse_in_frame`], [`along_axis_to_plane`], [`onto_cylinder`], [`join_on_circles`],
+//! [`foot_onto_circle`],
 //! [`root_fillet`], [`fillet_end_planes`], [`fillet_wedge_holds`], [`fillet_wedge_interior`],
 //! [`sharp_edge_meets_joint`]), the exact round edges of a drafted wall's sheet
 //! ([`sides_of`], [`exact_outline`]) and the
@@ -911,6 +912,38 @@ pub fn join_on_circles(shared: &[Region2], filled: &[Region2], filled_over: f64,
     }
 }
 
+/// The region about its axis that a flat patch square to a cylinder of `radius` covers to cut all of
+/// it.
+///
+/// # Errors
+/// [`MidRefused`]: a radius the kernel refuses; always in the stub build.
+pub fn region_across_cylinder(radius: f64) -> Result<Region2> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => mj::region_across_cylinder(radius).map_err(refused),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => no_kernel("region_across_cylinder"),
+    }
+}
+
+/// The flat sheet `shared` with its foot, where it stands across a curved plate, moved onto circle
+/// `on`, and the foot's two ends there. `None` where it has no one such foot, or the sides beside
+/// it do not reach the circle.
+///
+/// # Errors
+/// [`MidRefused`]: a circle or tolerance the kernel refuses; always in the stub build.
+pub fn foot_onto_circle(shared: &[Region2], on: &JointCircle, tol: f64) -> Result<Option<(Vec<Region2>, [Vec2; 2])>> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => {
+            let circle = mj::JointCircle { centre: on.centre, radius: on.radius, inner: on.inner, outer: on.outer };
+            mj::foot_onto_circle(shared, &circle, tol).map_err(refused)
+        }
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => no_kernel("foot_onto_circle"),
+    }
+}
+
 /// Whether a concave cylindrical face is a root fillet between two planar faces along straight
 /// tangent edges, and its closed-form sharp-corner reconstruction; `None` when it is not.
 ///
@@ -1304,6 +1337,9 @@ mod tests {
         assert!(said(along_axis_to_plane(&p, X, Z).map(drop)));
         assert!(said(onto_cylinder(X, Z, 1.0, X).map(drop)));
         assert!(said(join_on_circles(&[], &[], 0.0, &[], 1e-6).map(drop)));
+        let on = JointCircle { centre: Vec2::new(0.0, 0.0), radius: 2.0, inner: 1.0, outer: 3.0 };
+        assert!(said(foot_onto_circle(&[], &on, 1e-6).map(drop)));
+        assert!(said(region_across_cylinder(1.0).map(drop)));
         assert!(said(root_fillet(&c, &p, [X, Y], &p, [X, Y], [None, None], 1e-4).map(drop)));
         let w = FilletWedge {
             axis_point: [0.0; 3],
