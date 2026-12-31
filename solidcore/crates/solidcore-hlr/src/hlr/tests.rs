@@ -2829,10 +2829,10 @@ fn an_edge_leaving_a_left_out_faces_box_in_front_stays_visible() {
 
 /// A spline straight but for its last digits is no circle: its distance from the centre of the one
 /// through its points is rounded by more than it bows, so measuring it there says nothing. Seen
-/// along itself, such an edge was drawn up to 2e13 mm long.
+/// along itself, such an edge was drawn more than 1e12 mm long.
 #[test]
 fn a_spline_straight_to_rounding_is_drawn_where_it_is_from_any_side() {
-    let (long, wide) = (83.37, 21.19);
+    let (long, wide) = (113.8727, 56.8705);
     for bow in [1e-11, 1e-10, 1e-9, 1e-8, 1e-7, 1e-6, 1e-5, 1e-4] {
         let shape = Brep {
             shells: vec![Shell {
