@@ -2455,13 +2455,12 @@ impl FilletSession<'_> {
                             )
                         })
                     }),
-                    // a distance and an angle, between planes whose wedges ask for different
-                    // offsets: both held at every station of the edges between them (#37076),
-                    // where the angle fits every edge. The offset on the distance's face may be
-                    // 0 or negative (`HeldAngle`: an angle at or below a wall's lean)
+                    // a distance and an angle, where the wedge varies along the chain: both held
+                    // at every station (#37076, #43028) where the angle fits every edge. The
+                    // offset on the distance's face may be 0 or negative (`HeldAngle`: an angle
+                    // at or below a wall's lean)
                     ChamferSize::DistanceAngle { .. } => {
                         !conic
-                            && conflicting_planes
                             && !super::open_chains_one_offset()
                             && on_chain.iter().all(|&other| {
                                 wedges.get(other).copied().is_some_and(|w| {
@@ -2557,6 +2556,10 @@ impl FilletSession<'_> {
                             .iter()
                             .all(|&i| edges.get(i).is_some_and(|id| whole.contains(id)));
                 }
+                let offsets_fit = |offsets: [f64; 2]| match size {
+                    ChamferSize::DistanceAngle { .. } => offsets[0].is_finite() && offsets[1] > 0.0,
+                    _ => offsets[0] > 0.0 && offsets[1] > 0.0,
+                };
                 for &other in &on_chain {
                     if runs_out {
                         break;
@@ -2565,7 +2568,7 @@ impl FilletSession<'_> {
                         // a planar edge's wedge is its middle's all along it
                         if let Some(w) = wedges.get(other).copied() {
                             match ChamferDefinition::new(size, w).and_then(|c| c.offsets()) {
-                                Ok([r, r2]) if r > 0.0 && r2 > 0.0 => {
+                                Ok([r, r2]) if offsets_fit([r, r2]) => {
                                     low[0] = low[0].min(r);
                                     high[0] = high[0].max(r);
                                     low[1] = low[1].min(r2);
@@ -2596,7 +2599,7 @@ impl FilletSession<'_> {
                         match ChamferDefinition::new(size, w).and_then(|c| c.offsets()) {
                             // a tangent end is one however its angle rounds (#39425)
                             Ok(_) if faces_tangent(w) => runs_out = true,
-                            Ok([r, r2]) if r > 0.0 && r2 > 0.0 => {
+                            Ok([r, r2]) if offsets_fit([r, r2]) => {
                                 low[0] = low[0].min(r);
                                 high[0] = high[0].max(r);
                                 low[1] = low[1].min(r2);

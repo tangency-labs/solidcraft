@@ -5832,3 +5832,120 @@ fn rounds_over_two_foot_chamfers_and_up_a_rising_arm_in_one_pick_are_both_filled
     let added = b.volume(1e-12).unwrap() - before;
     assert!((added - want).abs() < 1e-6, "{added} vs {want}");
 }
+
+/// solidcraft#43028: a distance-and-angle chamfer on the slanted end of a cylindrical shaft holds
+/// its distance and angle at every station around the elliptical rim, rather than using one
+/// constant pair of offsets from the seam's wedge (which took 41% too little at 10° slant and
+/// 3x too much at 45°). Expected volumes are integrated independently in 3D via Gauss's theorem
+/// over the exact station-wise ruled chamfer surface.
+#[test]
+fn a_distance_and_angle_chamfer_on_a_slanted_shaft_holds_its_size() {
+    use solidcore_ops::affine::rotation;
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_cylinder, BooleanOp};
+    all_fixes();
+
+    let slanted_shaft = |slant_deg: f64, seam_turn_deg: f64| {
+        let shaft = make_cylinder([0.0, 0.0, -40.0], 20.0, 80.0).unwrap();
+        if seam_turn_deg != 0.0 {
+            shaft
+                .transform(
+                    &rotation([0.0; 3], [0.0, 0.0, 1.0], seam_turn_deg.to_radians()).unwrap(),
+                )
+                .unwrap();
+        }
+        let cut = make_cylinder([0.0, 0.0, 0.0], 100.0, 100.0).unwrap();
+        if slant_deg != 0.0 {
+            cut.transform(&rotation([0.0; 3], [0.0, 1.0, 0.0], slant_deg.to_radians()).unwrap())
+                .unwrap();
+        }
+        boolean(shaft, cut, BooleanOp::Subtract).unwrap().unwrap()
+    };
+
+    // 1. All seven slant/angle rows from #43028 (distance = 2 mm along the slanted end face).
+    for (slant_deg, angle_deg, seam_turn_deg, want_taken) in [
+        (0.0_f64, 30.0_f64, 0.0_f64, 140.267_491),
+        (1.0, 30.0, 0.0, 140.285_175),
+        (5.0, 30.0, 0.0, 140.711_480),
+        (10.0, 30.0, 0.0, 142.067_565),
+        (10.0, 30.0, 90.0, 142.067_565),
+        (20.0, 30.0, 0.0, 147.880_791),
+        (45.0, 30.0, 0.0, 196.339_661),
+        (45.0, 30.0, 90.0, 196.339_661),
+        (10.0, 60.0, 0.0, 443.622_972),
+    ] {
+        let b = slanted_shaft(slant_deg, seam_turn_deg);
+        let before = b.volume(1e-12).unwrap();
+        let q = slant_deg.to_radians();
+        let edge = edge_at(&b, [0.0, -20.0, 0.0]);
+        let normal = [det::sin(q), 0.0, det::cos(q)];
+        chamfer_sides_facing(
+            &b,
+            &[edge],
+            2.0,
+            ChamferSecond::Angle(angle_deg.to_radians()),
+            normal,
+        )
+        .unwrap_or_else(|e| {
+            panic!("slant={slant_deg} angle={angle_deg} seam={seam_turn_deg}: {e:?}")
+        });
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "slant={slant_deg} angle={angle_deg} seam={seam_turn_deg}"
+        );
+        let taken = before - b.volume(1e-12).unwrap();
+        assert!(
+            (taken - want_taken).abs() < 1e-4 * want_taken,
+            "slant={slant_deg} angle={angle_deg} seam={seam_turn_deg}: taken {taken:.4} != {want_taken:.4}"
+        );
+    }
+
+    // 2. Distance measured along the cylinder wall instead of the slanted end face.
+    for (slant_deg, want_taken) in [(10.0_f64, 143.905_988), (20.0, 149.057_257)] {
+        let b = slanted_shaft(slant_deg, 0.0);
+        let before = b.volume(1e-12).unwrap();
+        let edge = edge_at(&b, [0.0, -20.0, 0.0]);
+        chamfer_sides_facing(
+            &b,
+            &[edge],
+            2.0,
+            ChamferSecond::Angle(30.0_f64.to_radians()),
+            [0.0, -1.0, 0.0],
+        )
+        .unwrap_or_else(|e| panic!("along wall slant={slant_deg}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        let taken = before - b.volume(1e-12).unwrap();
+        assert!(
+            (taken - want_taken).abs() < 1e-4 * want_taken,
+            "along wall slant={slant_deg}: taken {taken:.4} != {want_taken:.4}"
+        );
+    }
+
+    // 3. Open curved edge (half-shaft cut symmetrically across y = 0 at 10° slant): by mirror
+    // symmetry across y = 0, takes off exactly half the closed rim's volume.
+    {
+        let full = slanted_shaft(10.0, 0.0);
+        let half_cut = make_box([-40.0, 0.0, -50.0], [80.0, 40.0, 100.0]).unwrap();
+        let b = boolean(full, half_cut, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let before = b.volume(1e-12).unwrap();
+        let q = 10.0_f64.to_radians();
+        let edge = edge_at(&b, [0.0, -20.0, 0.0]);
+        chamfer_sides_facing(
+            &b,
+            &[edge],
+            2.0,
+            ChamferSecond::Angle(30.0_f64.to_radians()),
+            [det::sin(q), 0.0, det::cos(q)],
+        )
+        .unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        let taken = before - b.volume(1e-12).unwrap();
+        let want_half = 142.067_565 / 2.0;
+        assert!(
+            (taken - want_half).abs() < 1e-4 * want_half,
+            "open half-shaft: taken {taken:.4} != {want_half:.4}"
+        );
+    }
+}

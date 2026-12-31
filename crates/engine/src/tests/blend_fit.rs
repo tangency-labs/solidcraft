@@ -5238,3 +5238,25 @@ fn a_round_past_both_rims_saved_by_0_75_0_with_a_ledge_is_said_and_made_again() 
     let rebuilt = volume(&mut opened);
     assert!((rebuilt - 4_366.191_552_673_5).abs() < 1e-4, "{rebuilt}");
 }
+
+/// #43028: exact CLI command sequence for a distance-and-angle chamfer on the slanted end of a
+/// cylindrical shaft. Previously took off 41% too little at 10° slant (`84.226` vs `142.067 mm³`)
+/// and 3× too much at 45° (`602.245` vs `196.339 mm³`).
+#[test]
+fn distance_and_angle_chamfer_on_slanted_shaft_holds_its_size() {
+    for (slant_deg, angle, want_taken) in [(10.0_f64, "30 deg", 142.067_565), (45.0, "30 deg", 196.339_661), (10.0, "60 deg", 443.622_972)] {
+        let q = slant_deg.to_radians();
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, -40], "radius": 20, "height": 80, "body_name": "Shaft"}));
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 100, "height": 100, "axis": [q.sin(), 0, q.cos()], "operation": "cut"}));
+        let before = volume(&mut s);
+        let reply = run(&mut s, "solid.chamfer", json!({"edges": [[0, 20, 0]], "distance": 2, "angle": angle}));
+        assert!(reply["warning"].is_null(), "slant={slant_deg} angle={angle}: {reply}");
+        let taken = before - volume(&mut s);
+        assert!((taken - want_taken).abs() < 1e-4 * want_taken, "slant={slant_deg} angle={angle}: taken {taken:.4} != {want_taken:.4}");
+        let state = s.model.state();
+        let body = &state.body("Shaft").unwrap().body;
+        assert_eq!(body.shell_count(), 1);
+        assert!(body.validity().is_empty(), "slant={slant_deg} angle={angle}: {:?}", body.validity());
+    }
+}
