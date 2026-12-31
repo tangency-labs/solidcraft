@@ -763,6 +763,73 @@ fn a_tack_at_a_sketch_point_goes_with_its_own_sketch_after_break_link_w933c() {
     }
 }
 
+/// A plate 100 x 50 x 5 placed twice, touching at y = 50, saved as a design of its own.
+fn plate_placed_twice(file: &std::path::Path, weld: impl FnOnce(&mut Session)) {
+    let mut rig = Session::default();
+    run(&mut rig, "component.create", json!({"name": "Plate", "grounded": false}));
+    run(&mut rig, "solid.box", json!({"length": 100, "width": 50, "height": 5, "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(&mut rig, "component.activate", json!({"component": "root"}));
+    run(&mut rig, "occurrence.copy", json!({"component": "Plate", "translate": [0, 50, 0]}));
+    weld(&mut rig);
+    run(&mut rig, "file.save", json!({"path": file.to_str().unwrap()}));
+}
+
+/// A V along the joint at y = 50 of the two plates that start at `x`, picked on the plates that start at y = `order`.
+fn butt_between(s: &mut Session, x: f64, order: [f64; 2]) {
+    let world = s.world_state().unwrap();
+    let at = [x + 50.0, 50.0, 2.5];
+    let pick = |y: f64| {
+        let plate = world.bodies.iter().find(|b| (b.body.exact_bounds().unwrap().min.y - y).abs() < 1e-6).unwrap();
+        json!({"body": plate.name, "index": plate.body.face_within(at.into(), 1e-6).unwrap().unwrap(), "face": at})
+    };
+    run(s, "weld.create", json!({"weld_type": "butt", "groove": "v", "picks": {"groove": order.map(pick)}}));
+}
+
+/// Where the plates start in y that the one weld's picks are on, once its bead is there.
+fn plates_picked(s: &Session) -> Vec<f64> {
+    let world = s.world_state().unwrap();
+    s.with_weld_beads(world.clone());
+    assert_eq!(s.doc.welds.len(), 1);
+    assert_eq!(s.built_weld_beads(s.doc.welds[0].id).unwrap().len(), 1);
+    let picks = &s.doc.welds[0].settings.picks["groove"];
+    picks.iter().map(|p| world.body(p.body.as_deref().unwrap()).unwrap().body.exact_bounds().unwrap().min.y.round()).collect()
+}
+
+/// A linked design places a plate twice, edge to edge, and the two are welded here. The link broken, the plates are one body
+/// placed twice, with other names, and both have a face at the joint: each pick stays on its own plate.
+#[test]
+fn a_butt_between_two_places_of_one_plate_keeps_both_after_break_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("rig.sc");
+    plate_placed_twice(&file, |_| ());
+    for order in [[0.0, 50.0], [50.0, 0.0]] {
+        let mut s = Session::default();
+        run(&mut s, "component.insert_design", json!({"path": file.to_str().unwrap(), "name": "Rig"}));
+        butt_between(&mut s, 0.0, order);
+        assert_eq!(plates_picked(&s), order, "linked");
+        let told = run(&mut s, "component.break_link", json!({"component": "Rig"}));
+        assert_eq!((told["history"].as_bool(), s.model.state().bodies.len()), (Some(true), 1), "{told}");
+        assert_eq!(plates_picked(&s), order, "link broken: {told}");
+    }
+}
+
+/// The same weld made in the linked design comes with its history, here 200 along x, on both plates.
+#[test]
+fn a_butt_between_two_places_of_one_plate_comes_with_the_history() {
+    let dir = tempfile::tempdir().unwrap();
+    for order in [[0.0, 50.0], [50.0, 0.0]] {
+        let file = dir.path().join(format!("rig{}.sc", order[0]));
+        plate_placed_twice(&file, |rig| butt_between(rig, 0.0, order));
+        let mut s = Session::default();
+        run(&mut s, "component.insert_design", json!({"path": file.to_str().unwrap(), "name": "Rig", "translate": [200, 0, 0]}));
+        assert!(s.doc.welds.is_empty());
+        let told = run(&mut s, "component.break_link", json!({"component": "Rig"}));
+        assert_eq!(told["history"], true, "{told}");
+        assert_eq!(plates_picked(&s), order, "{told}");
+        assert!((middle(&s, 0).x - 250.0).abs() < 0.01, "{:?}", middle(&s, 0));
+    }
+}
+
 /// A spot at a sketch's point x 60 of a linked part of two sheets, placed twice, 100 apart along y, comes along with the
 /// history in both places. The point dragged to x 70: both spots go there.
 #[test]
