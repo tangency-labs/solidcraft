@@ -257,7 +257,7 @@ fn refusal_text(r: &Refusal) -> String {
         }
         // (the bound is only sought up to the limit, and reads infinite past it)
         Refusal::NeighbourOffFace(_, _, Some(g)) if g.is_infinite() => {
-            "an edge re-ended at the new vertex lies further off its face than half its tolerance"
+            "an edge re-ended at the new vertex could not be certified within half its tolerance of its face"
                 .into()
         }
         Refusal::NeighbourOffFace(_, _, Some(g)) => {
