@@ -706,6 +706,15 @@ impl RuledMode {
     }
 }
 
+/// One edge of a Ruled Surface's chain and the chain's traversal direction along it, saved when
+/// an edit changes `edges` so adding, removing or reordering edges keeps the strip on the same
+/// side (#43662).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct RuledChainSide {
+    pub point: Position,
+    pub tangent: Dir,
+}
+
 /// What a Surface Fillet does with the two surfaces it rounds between (#769).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1061,6 +1070,10 @@ pub struct ThinWall {
     /// the wall's sides. False for a wall along picked curves, and for walls saved before.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub outline: bool,
+    /// Which ends of the space inside a closed wall are closed by a plate as thick as the wall
+    /// (#8649). None, as walls saved before, leaves both open.
+    #[serde(default, skip_serializing_if = "ThinEnds::is_none")]
+    pub close_ends: ThinEnds,
 }
 
 /// One curve of a sweep's path: a curve of the feature's `path_sketch`, saved as its id alone,
@@ -1217,6 +1230,40 @@ impl ThinSide {
             "inside" | "side1" | "side_1" => Some(ThinSide::Inside),
             "outside" | "side2" | "side_2" => Some(ThinSide::Outside),
             "two_sides" | "both" => Some(ThinSide::TwoSides),
+            _ => None,
+        }
+    }
+}
+
+/// Which ends of a thin extrude are closed (#8649): the start is the end at the sketch (or where
+/// the extrude starts; with a second side, that side's end; the low end of a symmetric one), the
+/// far end the one the distance runs to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThinEnds {
+    #[default]
+    None,
+    Start,
+    End,
+    Both,
+}
+
+impl ThinEnds {
+    pub fn is_none(&self) -> bool {
+        *self == ThinEnds::None
+    }
+    pub fn start(self) -> bool {
+        matches!(self, ThinEnds::Start | ThinEnds::Both)
+    }
+    pub fn end(self) -> bool {
+        matches!(self, ThinEnds::End | ThinEnds::Both)
+    }
+    pub fn parse(s: &str) -> Option<ThinEnds> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "none" => Some(ThinEnds::None),
+            "start" => Some(ThinEnds::Start),
+            "end" => Some(ThinEnds::End),
+            "both" => Some(ThinEnds::Both),
             _ => None,
         }
     }
@@ -2185,9 +2232,11 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "crate::thread_forms::is_default")]
         hand: crate::thread_forms::ThreadHand,
         /// The tapped thread's tolerance class as written, one of the internal classes the thread
-        /// service gives the thread, such as `6H` or `2B` ([`crate::ScrewThread::check_class`]):
-        /// what a drawing's callout adds to the thread. It changes neither the drill nor a
-        /// modelled thread. None: no class given.
+        /// service gives the thread, such as `6H` or `2B`, or `internal` for a G or Rp hole, the
+        /// one tolerance its standard gives it with no class letter
+        /// ([`crate::ScrewThread::check_tapped_class`]): what a drawing's callout adds to the
+        /// thread. A drill given lies within its minor diameter limits, and a modelled thread is
+        /// made at its middle. None: no class given.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         thread_class: Option<String>,
         /// The tapped thread cut into the wall (the groove between its teeth, as a modelled
@@ -2327,8 +2376,10 @@ pub enum FeatureKind {
         #[serde(default = "crate::thread_forms::default_series", skip_serializing_if = "crate::thread_forms::is_default_series")]
         series: crate::thread_forms::ThreadItem,
         /// The thread's tolerance class as written, one the thread service gives it on the face's
-        /// side (`6g` or `2A` on a shaft, `6H` or `2B` in a hole): what a drawing's callout adds
-        /// to the thread. It changes no geometry. None: no class given.
+        /// side (`6g` or `2A` on a shaft, `6H` or `2B` in a hole, `internal` in a G or Rp hole,
+        /// the one tolerance its standard gives it with no class letter): what a drawing's callout
+        /// adds to the thread. A modelled thread is made at the middle of the class; a cosmetic
+        /// one keeps its geometry. None: no class given.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         class: Option<String>,
         #[serde(default, skip_serializing_if = "crate::thread_forms::is_default")]
@@ -2636,6 +2687,10 @@ pub enum FeatureKind {
         /// Designs saved before cut with a face per span, so their stored face names resolve.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         whole_curves: bool,
+        /// A solid of the body that the tool passes by comes out once. Missing in older designs,
+        /// which have it once for each side of the cut, so what is built on either copy finds it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        passed_by_once: bool,
     },
     /// A construction axis (CONSTRUCT axes).
     ConstructionAxis {
@@ -2791,6 +2846,12 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(length = ["-X margin", "+X margin", "-Y margin", "+Y margin", "-Z margin", "+Z margin"])]
         margins: Option<[Expr; 6]>,
+        /// Bound the bodies where their parts stand, seen from the feature's component, each
+        /// further placement in `bodies` (`Block (Part:2)`) where it stands. Off in a feature
+        /// saved without it: its box is around the bodies as their own components have them, so a
+        /// box in an old design stays where it was.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        placed: bool,
     },
     /// A tube along a chain of sketch curves, or along a chain of a body's edges (solid, or
     /// hollow with a wall thickness).
@@ -4760,6 +4821,11 @@ pub enum FeatureKind {
         /// when its part moves (#41126). Features saved before keep them in this feature's component.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         picks_on_bodies: bool,
+        /// One staying edge and the chain's traversal direction along it before an edit changed
+        /// `edges`, so adding, removing or reordering edges keeps the strip on the same side
+        /// (#43662). Missing on unedited and older features, which keep the natural chain side.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chain_side: Option<RuledChainSide>,
     },
     /// A surface body's boundary edges through `edges` extended outward: by `distance`, or up
     /// to `up_to`; the surface continued (`mode` natural) or a run-off face along each edge
@@ -7976,6 +8042,14 @@ pub struct Feature {
     /// can be past it, whose stored body names mean that order.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub numbered_piece_order: bool,
+    /// The directions the pieces this feature numbered (`F8:top#2`) are counted along, for the
+    /// pieces another feature refers to (#38805): their numbers then stay when a change of a
+    /// dimension makes the pieces spread further along another axis. Read from the numbers the
+    /// pieces have, by the next command that pins body names or as the design opens, so storing
+    /// them renames nothing. Pieces without an entry are counted along the axis they spread
+    /// furthest along ([`crate::PieceAxis`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub piece_axes: Vec<crate::PieceAxis>,
     /// Which piece keeps a body's name when this cut splits it (#29302): the id of the feature that
     /// made the body and the least name of the faces the cut made on that piece
     /// (`lineage::order_lumps`), saved as `[[id, name]]`. A join, pattern, or mirror that keeps
@@ -8012,6 +8086,12 @@ pub struct Feature {
     /// keeps a face per segment, so the faces its later features picked keep their names.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub section_whole_sides: bool,
+    /// Where a Frame Member's fitted end leaves two pieces equally far from it, the one lying higher is
+    /// kept (then the one farther along +Y, then +X, #44401), where older builds let rounding tell them
+    /// apart, which changed with the way the line was drawn. Set on a Frame Member when it is made; one
+    /// without it (saved before then) keeps the piece it was built with.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub equal_piece_by_place: bool,
     /// A Trim/Extend made with several rails can follow one continuous cylinder across a
     /// pipe splice. Earlier trims used a tangent plane, whose face later features can name.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -8033,6 +8113,14 @@ pub struct Feature {
     /// after the face of another body it lies on, where it lies on one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub network_face_history: bool,
+    /// A Stitch saved before #40540 (format 105 or older) names its faces from geometry
+    /// (`ModelBody::new`) instead of from history, preserving the spatial tie order of
+    /// multi-profile Patch facets and positional `F<stitch>:face:<k>` names (#44858). Marked as
+    /// designs of format 105 or older are read and saved with the design so later saves keep it;
+    /// Stitches from 0.77.0, 0.78.0 and new designs stay unmarked and keep exact face history
+    /// (#20633).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub geometry_face_names: bool,
     /// Read closed-shell `SHELL_BASED_SURFACE_MODEL` entities in an `Import` feature as closed
     /// surface bodies rather than solids (`format/pending/import-closed-surface-models.rs`,
     /// #35269). Set on new STEP imports; absent (`false`) in designs saved before it, which keep
@@ -8089,6 +8177,11 @@ pub struct Feature {
     /// each of its faces, and an edit elsewhere copied and compared them all (#37069).
     #[serde(default, skip_serializing_if = "no_link_faces")]
     pub link_faces: std::sync::Arc<Vec<Vec<String>>>,
+    /// The Import feature of a linked file whose faces have no names of their own (a STEP file):
+    /// the numbers its faces go by, by the file's body index, once an update has listed them in
+    /// another order (#39268). Empty, or an empty entry: each face goes by its place in the file.
+    #[serde(default, skip_serializing_if = "crate::linked_face_numbers::LinkedFaceNumbers::is_empty")]
+    pub link_face_numbers: crate::linked_face_numbers::LinkedFaceNumbers,
     /// Cosmetic threads carried with a linked Import, by the file's body index. Their
     /// coordinates are in the imported geometry's frame; evaluation assigns local identities.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -8220,6 +8313,13 @@ impl Feature {
             [one] => one.strip_prefix(PART_SCOPE)?.parse().ok(),
             _ => None,
         }
+    }
+
+    /// The names of every body this feature makes: its own, the pieces a join leaves apart and the
+    /// material a cut keeps.
+    pub(crate) fn made_names(&self) -> impl Iterator<Item = &str> {
+        let kept = if self.keep_removed { self.kept_names.as_slice() } else { &[] };
+        self.body_names.iter().chain(&self.split_names).chain(kept).map(|n| n.trim())
     }
 
     /// Every body name stored in the feature: of the bodies it makes, of the material a cut kept
@@ -9002,6 +9102,11 @@ pub struct Document {
     /// Never saved; ignored by equality.
     #[serde(skip)]
     pub tangents_estimated: bool,
+    /// Its modelled threads are drawn as symbols, in a drawing view's copy of the design (#30710): each sets
+    /// its face to the thread's size and cuts its chamfered ends as ever, but no groove, and is listed as a
+    /// cosmetic thread. Never saved; part of equality and of what a thread is evaluated from.
+    #[serde(skip)]
+    pub threads_as_symbols: bool,
     /// The joins that keep pieces which only touch in one body because an older build saved them so
     /// (#37253), by feature id: set with their [`Feature::touching`] as the design opens, and
     /// taken out when that is changed. One the user asked for one body is not among them. It changes no
@@ -9064,6 +9169,10 @@ pub struct Document {
     /// differs; nothing reads it to build.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel: Option<crate::kernel_stamp::DesignKernel>,
+    /// The kernel this open design runs on ([`crate::kernel_stamp::RunsOn`]): the program's unless
+    /// it was given its own. Never saved.
+    #[serde(skip)]
+    pub runs_on: crate::kernel_stamp::RunsOn,
     /// Design properties (project, author…) and other tools' data, kept as they are (#1015).
     #[serde(default, skip_serializing_if = "crate::Metadata::is_empty")]
     pub metadata: crate::Metadata,
@@ -9300,6 +9409,10 @@ pub struct Document {
     /// it saves.
     #[serde(default, skip_serializing_if = "Visibility::is_empty")]
     pub visibility: Visibility,
+    /// Per-placement Browser order. A top-level key survives a save in an older
+    /// build even if it removes the last visibility setting it understands.
+    #[serde(default, skip_serializing_if = "crate::placement_order::Orders::is_empty")]
+    pub placement_orders: crate::placement_order::Orders,
     /// Kept at the top level so older builds preserve these paths even when an edit removes
     /// the last setting they know about and they omit the whole visibility record.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -9357,6 +9470,9 @@ impl PartialEq for Document {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Visibility {
+    /// Live Browser order. The design carries it at the top level on disk.
+    #[serde(skip)]
+    pub placement_orders: crate::placement_order::Orders,
     /// Bodies by name.
     pub hidden_bodies: Vec<String>,
     /// Exact occurrence placements hidden with all descendants.
@@ -9455,7 +9571,8 @@ impl Visibility {
 impl Visibility {
     /// Nothing hidden or shown one by one (the default view).
     pub fn is_empty(&self) -> bool {
-        self.hidden_bodies.is_empty()
+        self.placement_orders.is_empty()
+            && self.hidden_bodies.is_empty()
             && self.hidden_occurrences.is_empty()
             && self.hidden_origin.is_empty()
             && self.hidden_sketches.is_empty()
@@ -9504,7 +9621,7 @@ pub struct NamedView {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct NamedSelection {
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::json_budget::deserialize_items")]
     pub items: Vec<serde_json::Value>,
     /// The name was made by SolidCraft ("Selection3 – 4 faces"), so it follows an update; a
     /// name the user typed or renamed to stays, whatever it looks like.
@@ -9789,12 +9906,14 @@ impl Document {
     /// Move the saved view into the session, where the sketch eyes and paths travel together.
     pub fn take_visibility(&mut self) -> Visibility {
         let mut view = std::mem::take(&mut self.visibility);
+        view.placement_orders = std::mem::take(&mut self.placement_orders);
         view.hidden_sketch_copies.append(&mut self.hidden_sketch_copies);
         view
     }
 
     /// Store the view in the design for saving. See [`Self::hidden_sketch_copies`].
     pub fn set_visibility(&mut self, mut view: Visibility) {
+        self.placement_orders = std::mem::take(&mut view.placement_orders);
         self.hidden_sketch_copies = std::mem::take(&mut view.hidden_sketch_copies);
         self.visibility = view;
     }
@@ -9916,6 +10035,7 @@ impl Document {
             rounds_named_before: false,
             renamed_faces: Vec::new(),
             pieces_never_asked: false,
+            threads_as_symbols: false,
             tangents_estimated: false,
             joins_saved_as_one: Default::default(),
             body_name_log: NameLog::default(),
@@ -9932,6 +10052,7 @@ impl Document {
             units: default_units(),
             certify_geometry: false,
             kernel: None,
+            runs_on: Default::default(),
             metadata: Default::default(),
             params: Vec::new(),
             text_params: Vec::new(),
@@ -9996,6 +10117,7 @@ impl Document {
             design_notes: Default::default(),
             visibility: Visibility::default(),
             hidden_sketch_copies: Default::default(),
+            placement_orders: Default::default(),
             weld_sequence: Vec::new(),
             drawings: Vec::new(),
             plugin_data: Default::default(),
@@ -10006,7 +10128,7 @@ impl Document {
 
     /// Rename body `old` to `new` where the design keeps things by body name outside its
     /// features: materials, print faces, appearances, plastic rules, configuration columns, offsets, components and the
-    /// browser's groups and order, intended contacts, and drawing references. (The features are the rename command's to change.)
+    /// browser's groups and order, intended contacts, annotations on the model, and drawing references. (The features are the rename command's to change.)
     ///
     /// A name the design numbered (`Body1`) is not used again after the rename: the design's
     /// counter starts over at every evaluation, so without this a design that is evaluated
@@ -10120,6 +10242,7 @@ impl Document {
                 f.body = new.to_string();
             }
         }
+        self.annotations.rename_bodies(&renames);
         // A weld's picks follow their part's new name: by the old one the weld was lost (item 20)
         for pick in self.welds.iter_mut().flat_map(|w| w.settings.picks.values_mut().flatten()) {
             if let Some(&new) = pick.body.as_deref().and_then(|b| renames.get(b)) {
@@ -10464,6 +10587,7 @@ impl Document {
             renamed_faces: _,
             pieces_never_asked: _,
             tangents_estimated: _,
+            threads_as_symbols,
             // Set with the joins' `touching`, which `features` compares.
             joins_saved_as_one: _,
             // which parts the built beads touch: read from the beads, never an edit
@@ -10482,6 +10606,7 @@ impl Document {
             units,
             certify_geometry,
             kernel,
+            runs_on,
             metadata,
             params,
             user_parameter_groups,
@@ -10546,6 +10671,7 @@ impl Document {
             design_notes,
             visibility,
             hidden_sketch_copies,
+            placement_orders,
             weld_sequence,
             drawings,
             plugin_data,
@@ -10564,6 +10690,7 @@ impl Document {
                 || (*browser_groups == other.browser_groups && *browser_order == other.browser_order && *next_id == other.next_id))
             && *visibility == other.visibility
             && *hidden_sketch_copies == other.hidden_sketch_copies
+            && *placement_orders == other.placement_orders
             && *view_frame == other.view_frame
             && *home_view == other.home_view
             && *named_views == other.named_views
@@ -10592,7 +10719,9 @@ impl Document {
             && *format == other.format
             && *format_pending == other.format_pending
             && *certify_geometry == other.certify_geometry
+            && *threads_as_symbols == other.threads_as_symbols
             && *kernel == other.kernel
+            && *runs_on == other.runs_on
             && *reserved_body_names == other.reserved_body_names
             && *first_box_picks == other.first_box_picks
             && *deleted_feature_names == other.deleted_feature_names
@@ -11512,6 +11641,20 @@ impl Document {
         }
     }
 
+    /// The name the feature `id` had when it was deleted (#28953). `None` while it is in the
+    /// design, and for an id that no feature of the design had.
+    pub fn deleted_feature_name(&self, id: u64) -> Option<&str> {
+        self.deleted_feature_names.get(&id).filter(|_| self.feature(id).is_none()).map(String::as_str)
+    }
+
+    /// The refusal of a reference to the feature `id`, a `what` that another `pick` replaces, once
+    /// it was deleted ([`DocError::Deleted`]). `None` unless `id` was deleted
+    /// ([`Self::deleted_feature_name`]): the caller's own refusal stands then.
+    pub fn deleted_reference(&self, id: u64, what: &'static str, pick: &'static str) -> Option<DocError> {
+        let name = self.deleted_feature_name(id)?.to_string();
+        Some(DocError::Deleted { what, name, pick })
+    }
+
     /// The one feature `keep` accepts that the text `r` names, for a feature of `component`. Every
     /// lookup of a typed name or a pick uses this one rule, in this order:
     /// - the exact name in `component`, since a name belongs to the component that holds the
@@ -11752,13 +11895,16 @@ impl Document {
             least_face_piece_order: false,
             guessed_side_names: false,
             numbered_piece_order: false,
+            piece_axes: Vec::new(),
             name_kept_by: None,
             section_face_order: false,
             section_whole_sides: false,
+            equal_piece_by_place: false,
             sheet_walls: Vec::new(),
             continuous_pipe_seat: false,
             plate_face_history: false,
             network_face_history: false,
+            geometry_face_names: false,
             closed_surface_models: reads_step,
             complex_unit_factors: reads_step,
             pattern_names_in_order: false,
@@ -11767,6 +11913,7 @@ impl Document {
             inactive_pattern_pieces: None,
             made_component: None,
             link_faces: Default::default(),
+            link_face_numbers: Default::default(),
             link_threads: Vec::new(),
             touching: Touching::Separate,
             keep_removed: false,
@@ -12427,12 +12574,13 @@ impl Document {
                             None => Ok(resolved),
                         }
                     }
-                    // A name that could not be resolved when an older design opened keeps id 0,
-                    // which no feature has (#1134): the reference dangles, as it always did.
-                    _ => {
+                    // A deleted plane is named as it was. A name that could not be resolved when an
+                    // older design opened keeps id 0, which no feature has (#1134): the reference
+                    // dangles, as it always did.
+                    _ => Err(self.deleted_reference(feature.0, "construction plane", "plane").unwrap_or_else(|| {
                         let shown = self.feature(feature.0).map(|f| f.name.clone()).unwrap_or_else(|| feature.to_string());
-                        Err(DocError::Unknown(format!("construction plane `{shown}`")))
-                    }
+                        DocError::Unknown(format!("construction plane `{shown}`"))
+                    })),
                 }
             }
             PlaneRef::Midplane { .. }
