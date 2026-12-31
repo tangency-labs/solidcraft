@@ -989,6 +989,12 @@ shows the remaining degrees of freedom. A constraint or dimension that would ove
 sketch is refused rather than applied. Drag a point to move it; the solver keeps every
 constraint while you drag.
 
+A loose construction line counts too, although the shape itself may be fully placed. Turn on
+**More › Ignore loose construction** in the Sketch Palette to count only what can still
+move the drawing. The palette, the status bar and the Sketch Report then leave out what is free in
+construction geometry alone; a construction line that carries part of the drawing still counts.
+The option is off until you turn it on, and it is kept for the next sketch.
+
 If sketch lines are hard to see on your screen, Preferences › Sketch › **Sketch line thickness**
 draws them up to three times as thick, in the open sketch and in finished ones. The colours come
 from the theme (Preferences › Appearance).
