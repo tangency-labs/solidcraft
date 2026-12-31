@@ -40,6 +40,16 @@ pub fn made_from(made: Arc<dyn HeldBody>, body: &Body) -> Result<Body> {
     .map(|made| made.inherit_split_lines(&[body]))
 }
 
+/// A body the registered kernel made from `body` in a later step of the operation that made `body`
+/// itself from no operands (a loft kept between two of its sections), held, with its history
+/// carried back to what `body` was made from, as solidcore's own step has it.
+///
+/// # Errors
+/// The history the kernel gives does not check.
+pub fn made_on(made: Arc<dyn HeldBody>, body: &Body) -> Result<Body> {
+    Ok(crate::record::after(made_from(made, body)?, body, &[]))
+}
+
 /// A body the registered kernel made from all of `bodies` (a stitch of them, say), held, with its
 /// history renumbered and checked over `bodies`.
 ///
@@ -53,6 +63,93 @@ pub fn made_of(made: Arc<dyn HeldBody>, bodies: &[&Body]) -> Result<Body> {
         None => Ok(result),
     }
     .map(|made| made.inherit_split_lines(bodies))
+}
+
+/// What the registered kernel found for `prism` run To Next among those of `bodies` it was asked
+/// about (`given`: their positions in `bodies`, least first), as [`crate::extrude_to_next`] gives it:
+/// every body by its position in `bodies` and every face by its index, and the kept solid's history
+/// over `[prism, bodies…]`, all of them.
+///
+/// # Errors
+/// The kernel names a body it was not asked about or a face that body doesn't have, or the history
+/// it gives does not check.
+pub fn to_next(
+    found: solidcraft_kernel_api::HeldToNextEnd,
+    kernel: &str,
+    prism: &Body,
+    bodies: &[&Body],
+    given: &[usize],
+) -> Result<crate::ToNextEnd> {
+    use crate::ToNextEnd;
+    use solidcraft_kernel_api::HeldToNextEnd as Found;
+    let position = |k: usize| {
+        given.get(k).copied().ok_or_else(|| crate::KernelError::Failed(format!("the kernel {kernel} names a body To Next that it was not given")))
+    };
+    let on = |k: usize, id: u64| {
+        let at = position(k)?;
+        let face = bodies.get(at).and_then(|body| (0..body.face_count()).find(|&f| face_ids(body, kernel, &[f]).is_some_and(|ids| ids == [id])));
+        face.map(|face| (at, face))
+            .ok_or_else(|| crate::KernelError::Failed(format!("the kernel {kernel} names a face To Next that its body doesn't have")))
+    };
+    Ok(match found {
+        Found::Stopped { body, hit, inside } => {
+            let asked: Vec<&Body> = std::iter::once(prism).chain(given.iter().filter_map(|&at| bodies.get(at).copied())).collect();
+            let all: Vec<&Body> = std::iter::once(prism).chain(bodies.iter().copied()).collect();
+            let mut kept = Body::held(body).with_color(prism.color());
+            if let Some(history) = kept.kernel_history(Some(&asked)) {
+                // Operand 0 is the prism, the others the bodies the kernel was given.
+                let operand = |k: usize| k.checked_sub(1).and_then(|k| given.get(k)).map_or(k, |at| at + 1);
+                let history = history?;
+                let history = crate::history::History {
+                    operands: all.len(),
+                    faces: history
+                        .faces
+                        .into_iter()
+                        .map(|f| crate::history::FaceProv { origins: f.origins.into_iter().map(|o| o.map_operand(operand)).collect(), ..f })
+                        .collect(),
+                    edges: history
+                        .edges
+                        .into_iter()
+                        .map(|e| crate::history::EdgeProv { origins: e.origins.iter().map(|o| o.map_operand(operand)).collect(), ..e })
+                        .collect(),
+                };
+                kept = kept.with_history(history, &all)?;
+            }
+            ToNextEnd::Stopped { body: Box::new(kept), hit: hit.into_iter().map(position).collect::<Result<_>>()?, inside }
+        }
+        Found::Missed { near } => ToNextEnd::Missed { near },
+        Found::RunsOnPast { body, face } => {
+            let (body, face) = on(body, face)?;
+            ToNextEnd::RunsOnPast { body, face }
+        }
+        Found::Unproved { body, face } => {
+            let (body, face) = on(body, face)?;
+            ToNextEnd::Unproved { body, face }
+        }
+        Found::Mixed => ToNextEnd::Mixed,
+        Found::NoBody => ToNextEnd::NoBody,
+    })
+}
+
+/// A straight wall the registered kernel made ([`solidcraft_kernel_api::HeldKernel::straight_wall`]),
+/// held, with what each of its faces is, in face order. It has no history: these say what its faces
+/// are.
+///
+/// # Errors
+/// The kernel doesn't say what each face is, once.
+pub fn wall(made: &solidcraft_kernel_api::HeldWall, kernel: &str) -> Result<(Body, Vec<cad_geom::plane_geom::WallFace>)> {
+    let body = Body::held(made.wall.clone());
+    let what = |f: usize| {
+        let ids = face_ids(&body, kernel, &[f])?;
+        let mut named = made.faces.iter().filter(|(id, _)| ids == [*id]);
+        let (_, face) = named.next()?;
+        named.next().is_none().then_some(*face)
+    };
+    let faces = (0..body.face_count()).map(what).collect::<Option<Vec<_>>>();
+    match faces.filter(|faces| faces.len() == made.faces.len()) {
+        Some(faces) => Ok((body, faces)),
+        None => Err(crate::KernelError::Failed(format!("the kernel {kernel} doesn't say what each face of a wall is, once"))),
+    }
 }
 
 /// Another kernel's join of `bodies` (apart from each other) into one body of several pieces
@@ -130,10 +227,20 @@ pub fn pieces(made: Vec<Arc<dyn HeldBody>>, body: &Body) -> Result<Vec<Body>> {
     made.into_iter().map(|m| made_from(m, body)).collect()
 }
 
-/// A body a kernel imported from its record for an operation the route sends it ([`import`]):
-/// the body as that kernel holds it. Kept with the record it came from while that lives, so the
-/// result's history ([`made_from`] and the rest) and the faces an operation names ([`face_ids`])
-/// read the import's ids of the record's faces and edges.
+/// What solidcore's record of `body` does not hold of it, by its own face and edge indices, where its
+/// kernel gives no record and solidcore read it from the neutral model: a round that crossed as its
+/// spline, say. Nothing before the record is first read, and for any other body.
+pub fn record_not_kept(body: &Body) -> &[solidcraft_kernel_api::NotKept] {
+    match &body.record {
+        crate::body::RecordCell::Held(cell) => cell.not_kept(),
+        crate::body::RecordCell::Ready(_) | crate::body::RecordCell::Moved(_) => &[],
+    }
+}
+
+/// A body a kernel took over for an operation the route sends it ([`import`]), from its record or
+/// from the neutral model: the body as that kernel holds it. Kept with the record it came from while
+/// that lives, so the result's history ([`made_from`] and the rest) and the faces an operation names
+/// ([`face_ids`]) read the import's ids of the record's faces and edges.
 #[derive(Clone, Debug)]
 pub struct Import(Arc<crate::held::Exchanged>);
 
@@ -141,6 +248,12 @@ impl Import {
     /// The body as the kernel holds it, to ask it for the operation.
     pub fn held(&self) -> &dyn HeldBody {
         &*self.0.cell.body
+    }
+
+    /// What did not cross whole, by the body's own face and edge indices: a round that crossed as
+    /// its spline, say. Nothing for a body imported from its record.
+    pub fn not_kept(&self) -> &[solidcraft_kernel_api::NotKept] {
+        &self.0.not_kept
     }
 }
 
@@ -150,26 +263,40 @@ impl Import {
 /// time it is asked for, and kept by the record's identity while the record lives
 /// ([`crate::held::imports`]). Another kernel's body is imported from the record it exports,
 /// which is in canonical order (the body's own face and edge indices), so the import's ids map to
-/// those exactly as a solidcore record's do. `Ok(None)` when the kernel imports nothing (or the
+/// those exactly as a solidcore record's do. A kernel that imports no record is handed the body in
+/// the neutral model ([`solidcraft_kernel_api::HeldKernel::from_neutral`]), and what did not cross
+/// whole is named ([`Import::not_kept`]). `Ok(None)` when the kernel takes neither (or the
 /// body has no faces: a mesh); an error when the export or the import failed, panicked or maps
-/// the record's faces and edges other than one to one ([`crate::held::Exchanged::of`]). Which
+/// the body's faces and edges other than one to one ([`crate::held::Exchanged::of`]). An error is
+/// kept as an import is, so the kernel is not asked again; one that was stopped is not. Which
 /// kernel to import into, and when, is the router's call.
 pub fn import(body: &Body, kernel: &dyn solidcraft_kernel_api::HeldKernel) -> (std::result::Result<Option<Import>, String>, bool) {
     if body.is_mesh() {
         return (Ok(None), false);
     }
+    let stopped = std::cell::Cell::new(false);
     let import = || {
         let made = crate::guard("import into a routed kernel", || {
             // Another kernel's body exports its record here (a read, counted where it is made).
             let record = body.record.arc();
             body.record_failed("import into a routed kernel")?;
             let exported = solidcraft_kernel_api::Exported { record: (**record).clone(), history: None };
-            let Some(imported) = solidcraft_kernel_api::asked::bypassed(|| kernel.import(&exported)) else { return Ok(None) };
-            crate::held::Exchanged::of(imported.map_err(crate::KernelError::from)?, record).map(|e| Some(Arc::new(e)))
+            if let Some(imported) = solidcraft_kernel_api::asked::bypassed(|| kernel.import(&exported)) {
+                return crate::held::Exchanged::of(imported.map_err(crate::crossing::failed)?, record).map(|e| Some(Arc::new(e)));
+            }
+            let Some(crossed) = crate::crossing::crossed(body, kernel)? else { return Ok(None) };
+            let exchanged = crate::held::Exchanged::numbered(crossed.imported, record.faces.len(), record.edges.len())?;
+            Ok(Some(Arc::new(crate::held::Exchanged { not_kept: crossed.not_kept, ..exchanged })))
         });
-        made.map_err(|e| e.to_string())
+        made.map_err(|e| {
+            stopped.set(matches!(e, crate::KernelError::Stopped(_)));
+            e.to_string()
+        })
     };
     let (made, fresh) = crate::held::imports::imported(kernel.backend().0, &body.record, import);
+    if stopped.get() {
+        crate::held::imports::forget(kernel.backend().0, &body.record);
+    }
     (made.map(|m| m.map(Import)), fresh)
 }
 

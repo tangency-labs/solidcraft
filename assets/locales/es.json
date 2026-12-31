@@ -6854,7 +6854,6 @@
   "sketch_text.italic": "Cursiva",
   "sketch_text.loading_fonts": "Buscando fuentes instaladas…",
   "sketch_text.new_line_hint": "Shift+Enter inicia una nueva línea; Enter termina el texto.",
-  "sketch_text.no_bold": "La fuente integrada no tiene negrita: elige una fuente instalada",
   "sketch_text.on_path": "El texto sigue su trayectoria: la curva determina su posición",
   "sketch_text.path_clear": "Separar el texto de su curva",
   "sketch_text.path_hint": "Curva del boceto que seguirá el texto: haz clic aquí y después en la curva",

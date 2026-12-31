@@ -27,6 +27,18 @@ fn checked(s: &mut Session, p: Value) -> Value {
     reply
 }
 
+#[test]
+fn a_shaded_view_reports_the_part_it_could_not_tessellate() {
+    for mixed in [true, false] {
+        let (mut s, sheet, view) = crate::drawing_scene::tests::shaded_with_failed_part(mixed);
+        let reply = checked(&mut s, json!({"sheet": ids::encode(sheet)}));
+        assert_eq!(of_kind(&reply, "failed"), [named("view", &json!(ids::encode(view)))], "{reply}");
+        let failure = reply["findings"].as_array().unwrap().iter().find(|f| f["kind"] == "failed").unwrap();
+        let why = failure["why"].as_str().unwrap();
+        assert!(why.contains("Broken") && why.contains("missing boss boundary"), "{why}");
+    }
+}
+
 /// Each finding as (kind, the kind of what it names, its id), sorted.
 fn found(reply: &Value) -> Vec<(String, String, String)> {
     let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
@@ -557,14 +569,21 @@ fn each_status_gives_its_kind() {
         why: None,
         label: None,
         hatches: Vec::new(),
+        unhatched: Vec::new(),
         records: None,
         left_out: None,
     };
     let finding = view_finding(7, &failed).unwrap();
     assert_eq!((finding.kind, finding.why.as_str(), finding.object), (FindingKind::Failed, "too many lines", object_of(CheckedKind::View, 9)));
     assert!(view_finding(7, &ViewState { status: ViewStatus::Drawn, ..failed.clone() }).is_none());
+    // A section view that is drawn but leaves two cut bodies unhatched is listed once for each.
+    let whys = ["Cap isn't hatched: too many lines", "Pin isn't hatched: too many lines"];
+    let unhatched = ViewState { status: ViewStatus::Drawn, unhatched: whys.map(String::from).to_vec(), ..failed.clone() };
+    let listed: Vec<_> = unhatched_findings(7, &unhatched).map(|f| (f.kind, f.object, f.why)).collect();
+    assert_eq!(listed, whys.map(|why| (FindingKind::Failed, object_of(CheckedKind::View, 9), why.to_string())));
     // A drawn view that leaves its perforations' holes out (#38911) says so.
-    let left_out = ViewState { status: ViewStatus::Drawn, left_out: Some("40 holes".into()), ..failed };
+    let left_out =
+        ViewState { status: ViewStatus::Drawn, left_out: Some(crate::drawing_scene::ViewOmission::Perforations("40 holes".into())), ..failed };
     let finding = view_finding(7, &left_out).unwrap();
     assert_eq!((finding.kind, finding.why.as_str(), finding.object), (FindingKind::Failed, "40 holes", object_of(CheckedKind::View, 9)));
     // A table the sheet leaves out is a finding with its reason; one drawn with a remark is none.
@@ -805,6 +824,74 @@ fn a_dimension_off_the_paper_is_listed() {
         let table = run(&mut s, "drawing.table.add", json!({"sheet": ids::encode(sheet), "kind": kind, "set": set}))["table"].clone();
         let reply = checked(&mut s, json!({}));
         assert!(of_kind(&reply, "outside_sheet").contains(&named("table", &table)), "{kind}: {reply}");
+    }
+}
+
+/// A sheet's drawing space, and the box round `table` on it as the sheet shows it.
+fn space_and_table(s: &mut Session, table: &Value) -> (Aabb2, Aabb2) {
+    let drawing = s.drawing(CHECK).unwrap().clone();
+    let sheet = drawing.sheets[0].id;
+    let shown = crate::drawing_scene::as_shown(s, &drawing, sheet).unwrap();
+    let placed = shown.objects.iter().find(|placed| placed.object == id(table)).unwrap().bounds_mm;
+    (Room::on(crate::drawing_view::paper(&drawing, sheet, CHECK).unwrap().as_ref(), CHECK).unwrap().space, placed)
+}
+
+/// The issue's case (#44556): a parts list in the corner of the frame grows with a long name. Once
+/// it reaches past the frame across from its corner it is listed, though it is still on the paper.
+#[test]
+fn a_parts_list_too_wide_for_the_frame_is_listed() {
+    for (letters, over) in [(20, false), (69, true)] {
+        let mut s = Session::default();
+        let name = "M".repeat(letters);
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 12, "body_name": name}));
+        run(&mut s, "component.from_bodies", json!({"bodies": [name]}));
+        run(&mut s, "component.metadata.set", json!({"component": name, "part_number": name}));
+        run(&mut s, "drawing.create", json!({"template": "iso-a3-assembly", "omit_first_sheet_title_block": true}));
+        let table = run(&mut s, "drawing.table.add", json!({"sheet": "Sheet 1", "kind": "parts_list"}))["table"].clone();
+        let (space, placed) = space_and_table(&mut s, &table);
+        assert_eq!((placed.min.x < space.min.x, placed.min.x > 0.0), (over, true), "{letters}: {placed:?}");
+        let reply = checked(&mut s, json!({}));
+        let expected = if over { vec![named("table", &table)] } else { Vec::new() };
+        assert_eq!(of_kind(&reply, "outside_sheet"), expected, "{letters}: {reply}");
+    }
+}
+
+/// A table is held to the frame on the two sides across from the corner it is placed by: past
+/// either it is listed, up to it it isn't. The sides at its corner are where they were put, so a
+/// table moved into the margin by hand isn't listed, as a view label isn't.
+#[test]
+fn a_table_is_held_to_the_frame_across_from_its_corner() {
+    let (mut s, _) = plate();
+    let (sheet, _) = drawn(&mut s);
+    for kind in ["parts_list", "revision"] {
+        let table = run(&mut s, "drawing.table.add", json!({"sheet": ids::encode(sheet), "kind": kind}))["table"].clone();
+        let (space, placed) = space_and_table(&mut s, &table);
+        let (free, size) = (space.size() - placed.size(), placed.size());
+        assert!(free.x > 10.0 && free.y > 10.0, "{space:?} {placed:?}");
+        let size_mm = s.drawing(CHECK).unwrap().sheets[0].sheet.size_mm().unwrap();
+        let paper = Aabb2 { min: Vec2::ZERO, max: size_mm };
+        let mut listed = |place: Value| {
+            run(&mut s, "drawing.table.edit", json!({"table": table, "set": {"place": place}}));
+            let (_, now) = space_and_table(&mut s, &table);
+            assert!(paper.contains(now.min) && paper.contains(now.max), "{place}: {now:?}");
+            of_kind(&checked(&mut s, json!({})), "outside_sheet").contains(&named("table", &table))
+        };
+        for (corner, right, up) in [("top_left", 1.0, -1.0), ("top_right", -1.0, -1.0), ("bottom_left", 1.0, 1.0), ("bottom_right", -1.0, 1.0)] {
+            // Moved by `x` and `y` away from its corner; negative is into the margin at the corner.
+            let mut at = |x: f64, y: f64| listed(json!({"anchor": {"corner": corner, "offset_mm": [right * x, up * y]}}));
+            let reached = [at(0.0, 0.0), at(free.x, free.y), at(free.x + 2.0, 0.0), at(0.0, free.y + 2.0), at(-2.0, 0.0), at(0.0, -2.0)];
+            assert_eq!(reached, [false, false, true, true, false, false], "{kind} {corner}");
+        }
+        // Placed by its top left.
+        let mut at = |x: f64, y: f64| listed(json!({"at": [x, y]}));
+        let reached = [
+            at(space.min.x, space.max.y),
+            at(space.max.x - size.x + 2.0, space.max.y),
+            at(space.min.x, space.min.y + size.y - 2.0),
+            at(space.min.x - 2.0, space.max.y + 2.0),
+        ];
+        assert_eq!(reached, [false, true, true, false], "{kind}");
+        run(&mut s, "drawing.table.delete", json!({"table": table}));
     }
 }
 

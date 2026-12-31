@@ -63,7 +63,8 @@ fn open(file: &str) -> Session {
 #[track_caller]
 fn rounded_right(s: &mut Session, want: [f64; 2]) {
     let (got, faces) = bar(s);
-    assert!((got[0] - want[0]).abs() < 1e-7 && (got[1] - want[1]).abs() < 5e-5 && faces == 6, "{got:?} against {want:?}, {faces} faces");
+    // The rounds' faces are fitted within 1e-6 of the section: over their few mm² that is 1e-5 mm³.
+    assert!((got[0] - want[0]).abs() < 1e-5 && (got[1] - want[1]).abs() < 5e-5 && faces == 6, "{got:?} against {want:?}, {faces} faces");
 }
 
 /// The section [`rounded_bar`] integrates, against two known values it is not made from: its
@@ -88,9 +89,12 @@ fn curvature_rounds_that_meet_saved_by_0_69_0_reopen_as_the_same_solid() {
     {
         let want = rounded_bar(degrees, r);
         let mut opened = open(file);
+        assert!(opened.rechecking(), "{file}: the saved body is compared with a rebuild");
         let (saved, faces) = bar(&mut opened);
-        assert!((saved[0] - want[0]).abs() < 1e-7 && faces == 6, "{file} as saved: {saved:?} against {want:?}, {faces} faces");
-        assert!((want[1] - saved[1] - short).abs() < 1e-4, "{file}: the area 0.69.0 saved, {saved:?} against {want:?}");
+        assert!((saved[0] - want[0]).abs() < 1e-5 && faces == 6, "{file} as saved: {saved:?} against {want:?}, {faces} faces");
+        // the area 0.69.0 saved, or the right one where the kernel measures the faces it reads itself
+        let off = want[1] - saved[1];
+        assert!((off - short).abs() < 1e-4 || off.abs() < 5e-5, "{file}: the area 0.69.0 saved, {saved:?} against {want:?}");
         let said = opened.settle_recheck(true);
         assert!(said.is_empty() && !opened.is_dirty(), "{file}: {said:?}");
         rounded_right(&mut opened, want);
@@ -100,8 +104,8 @@ fn curvature_rounds_that_meet_saved_by_0_69_0_reopen_as_the_same_solid() {
 
 /// Where its trace stopped short, 0.69.0 refused the rounds ("not a closed solid"): the 135° bar,
 /// its rounds edited from 1 to 2, was saved with the bar's edges sharp. This build makes them, so
-/// opened, the bar is shown as saved, the rebuild says it came out differently and keeps it, and
-/// Undo shows it rounded.
+/// opened, the bar is shown as saved, the rebuild says so and shows it rounded, and Undo shows it as
+/// saved.
 #[test]
 fn curvature_rounds_that_meet_refused_by_0_69_0_build_when_opened() {
     let turn = 135f64.to_radians();
@@ -110,10 +114,10 @@ fn curvature_rounds_that_meet_refused_by_0_69_0_build_when_opened() {
     let ([saved, _], _) = bar(&mut opened);
     assert!((saved - sharp).abs() < 1e-7, "as 0.69.0 saved it: {saved} against {sharp}");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Bar came out differently") && said.contains("Undo"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut opened, &said, "Bar");
     let ([kept, _], _) = bar(&mut opened);
-    assert!((kept - sharp).abs() < 1e-7, "kept as saved: {kept} against {sharp}");
-    run(&mut opened, "edit.undo", json!({}));
+    assert!((kept - sharp).abs() < 1e-7, "Undo: as saved: {kept} against {sharp}");
+    run(&mut opened, "edit.redo", json!({}));
     rounded_right(&mut opened, rounded_bar(135.0, 2.0));
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
 }
