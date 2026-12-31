@@ -11633,6 +11633,16 @@ fn moved_hover(
     hovered_whole.contains(b.name.as_str()) && moved.contains(&b.name)
 }
 
+/// [`edge_lines`] of an edge of a body the preview draws moved by `at`: only the edge's own points
+/// are moved, not the body's mesh, so it can follow each frame of an eased move.
+fn edge_lines_at(sc: &mut GpuScene, e: &[Vec3], cols: EdgeColours, w: f32, normals: &[[[f32; 3]; 2]], at: Option<&solidcraft_engine::doc::Mat>) {
+    let Some(at) = at else { return edge_lines(sc, e, cols, w, normals) };
+    let turned = |n: [f32; 3]| solidcraft_engine::doc::apply_vector(at, Vec3::new(n[0].into(), n[1].into(), n[2].into())).to_f32();
+    let normals: Vec<_> = normals.iter().map(|pair| pair.map(turned)).collect();
+    let moved: Vec<Vec3> = e.iter().map(|p| solidcraft_engine::doc::apply_point(at, *p)).collect();
+    edge_lines(sc, &moved, cols, w, &normals);
+}
+
 fn edge_lines(sc: &mut GpuScene, e: &[Vec3], cols: EdgeColours, w: f32, normals: &[[[f32; 3]; 2]]) {
     seen_edge_lines(sc, e, cols, w, normals);
     hidden_edge_lines(sc, e, cols, w);
@@ -12180,6 +12190,12 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     for (item, colour) in crate::dialogs_align::coloured_picks(app) {
         hash_sel(&item, &mut h);
         colour.to_array().hash(&mut h);
+    }
+    // Align's U edges are lit where the preview shows their bodies.
+    if app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Align { .. })) {
+        for body in app.preview.effective_replaced() {
+            app.preview.align_body_at(body).map(|m| m.map(|c| c.map(f64::to_bits))).hash(&mut h);
+        }
     }
     lights_hovered_edge(app).hash(&mut h);
     app.preferences.hover_feature_outline.hash(&mut h);
@@ -12897,6 +12913,10 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     let carry = |b: &solidcraft_engine::doc::ModelBody| carry_name(&b.name);
     let previewing_joint = app.preview.active && !app.preview.rolled_back && app.preview.interaction.is_some();
     let replaced = |name: &str| moving(name) || (!previewing_joint && effective_replaced.contains(name) && carry_name(name).is_none());
+    // An Align's U edge goes with its body: outside, whether the preview shows that body moved,
+    // and inside, where, if that is known.
+    let aligning = app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Align { .. }));
+    let aligned = |name: &str| (aligning && replaced(name)).then(|| app.preview.align_body_at(name));
     // A moved body the preview draws as a layer moved on the GPU is drawn by that layer, in its
     // own look and outlined as picked: lighting it here copied and moved its every triangle
     // again at each change of the move, seconds a keystroke on a large assembly (#17804).
@@ -13524,9 +13544,11 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 }
             }
             Sel::Edge { body, index, point } => {
+                let aligned = aligned(body);
                 if let Some(b) = by_name.get(body)
                     && crate::viewport::body_shown(app, body)
                     && !moving(body)
+                    && aligned != Some(None)
                 {
                     let m = drawn(b);
                     edge_normals_of(&m);
@@ -13540,7 +13562,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                         edge_of_within(&m, *index, point, tol)
                     } {
                         let cols = weld_colour(x).map_or(selected_edge, |c| EdgeColours::new(&mut feedback, c, c.gamma_multiply(0.5)));
-                        edge_lines(&mut feedback, e, cols, 3.0, &edge_normals(&m, e));
+                        edge_lines_at(&mut feedback, e, cols, 3.0, &edge_normals(&m, e), aligned.flatten().as_ref());
                     }
                 }
             }
@@ -14002,7 +14024,9 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             }
         }
         Some(Hit::Edge { body, index, mid, .. }) if !moving(body) => {
-            if let Some(b) = st.body(body).filter(|_| app.display_opacity(body) > 0.0) {
+            // Its row in the window is under the pointer, not the edge itself.
+            let aligned = list_hover.and_then(|_| aligned(body));
+            if let Some(b) = st.body(body).filter(|_| app.display_opacity(body) > 0.0 && aligned != Some(None)) {
                 // Lit over the drawn edges (finer away from Normal display quality). The edge under
                 // the pointer is drawn at the width Preferences › Appearance sets (#22042).
                 let (lit, w) = if lights_hovered_edge(app) {
@@ -14021,7 +14045,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                         // thickens one step; redrawing it in the hover colour would read as if
                         // the pick had come off.
                         let (cols, width) = if selected { (selected_edge, 4.0) } else { (lit, w) };
-                        edge_lines(&mut feedback, e, cols, width, &edge_normals(&m, e));
+                        edge_lines_at(&mut feedback, e, cols, width, &edge_normals(&m, e), aligned.flatten().as_ref());
                     }
                 }
             }
