@@ -631,6 +631,19 @@ pub enum LeftOut {
     InDesign { set_by: SetBy },
 }
 
+/// [`left_out`] for a body a pick or a saved reference names in the design of `s`. An empty `path`
+/// there means the placement the design gives the body's component, its first one, so the view is
+/// asked about that occurrence: its `hide` and `source` name a component's body by its occurrences
+/// (#44553, #44554).
+pub fn left_out_named(s: &Session, view: &DrawnView, path: &[u64], body: &str) -> Option<LeftOut> {
+    if path.is_empty()
+        && let Some(placed) = s.model.state().body(body)
+    {
+        return left_out(view, &s.doc.first_path(s.doc.model_body_component(placed)), body);
+    }
+    left_out(view, path, body)
+}
+
 /// Why saved view `view` doesn't draw body `body` (its definition's body name) placed by occurrence
 /// path `path`, if it doesn't: its [`Filter`] asked about one body. No model is read.
 pub fn left_out(view: &DrawnView, path: &[u64], body: &str) -> Option<LeftOut> {
@@ -1143,10 +1156,18 @@ pub fn cuts_nothing(s: &Session, drawing: &Drawing, id: u64) -> Option<&'static 
 pub(crate) fn cut_miss_reason(measured: &std::result::Result<(Cow<'_, ShownSet>, Extents), Unmeasured>) -> Option<&'static str> {
     let misses = match measured {
         Err(Unmeasured::CutAway | Unmeasured::NotCut) => true,
-        Ok((set, _)) => set.cut.is_empty() && set.uncut.is_none() && set.bodies.iter().any(|b| !b.reference),
+        Ok((set, _)) => cuts_no_part(set),
         Err(_) => false,
     };
-    misses.then_some("the cutting line doesn't cross any part of the parent view: draw it across the view")
+    misses.then_some(CUT_MISSES)
+}
+
+/// What is said of a cutting line that crosses no part.
+pub(crate) const CUT_MISSES: &str = "the cutting line doesn't cross any part of the parent view: draw it across the view";
+
+/// Whether a section's measured set, which keeps its parts, has cut none of those it could have.
+pub(crate) fn cuts_no_part(set: &ShownSet) -> bool {
+    set.cut.is_empty() && set.uncut.is_none() && set.bodies.iter().any(|b| !b.reference)
 }
 
 /// Why saved view `view` can't be drawn yet, if it can't, as it draws its parts apart (#13048): its
@@ -1488,11 +1509,20 @@ fn sectioned_reusing(set: &ShownSet, cut: &Cut, earlier: &[EarlierCut]) -> std::
     let fresh: Vec<&ModelBody> = to_cut.iter().zip(&reused).filter(|(_, r)| r.is_none()).map(|(body, _)| *body).collect();
     let mut cut_now = match &planes {
         Ok(planes) if fresh.len() > 1 => {
-            solidcraft_kernel::map_with_local_pools(&fresh, crate::mesh_lines::WORKERS, |&body| Ok(cut_one(body, planes)))
-                .into_iter()
-                .map(|r| r.unwrap_or_else(|e| SectionCut::Failed(e.to_string())))
-                .collect::<Vec<_>>()
-                .into_iter()
+            // These are exact cuts, not tessellations. On a mesher's local Rayon
+            // thread each nested Boolean starts fresh workers. Plain kernel threads
+            // can use the shared pool and still return cuts in input order.
+            solidcraft_kernel::map_on_threads(&fresh, crate::mesh_lines::WORKERS, |&body| {
+                solidcraft_kernel::guard("section worker", || Ok(cut_one(body, planes)))
+            })
+            .into_iter()
+            .map(|r| match r {
+                Some(Ok(cut)) => cut,
+                Some(Err(e)) => SectionCut::Failed(e.to_string()),
+                None => SectionCut::Failed("section worker failed".into()),
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
         }
         Ok(planes) => fresh.iter().map(|&body| cut_one(body, planes)).collect::<Vec<_>>().into_iter(),
         Err(_) => Vec::new().into_iter(),

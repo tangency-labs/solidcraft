@@ -1204,7 +1204,10 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             fields.push(Field::choice("step_edition", tr!(app, "step_export.edition"), edition, &editions).target("dialog:step:edition"));
             fields.push(Field::content("step_edition_help", crate::tool_form::Content::Note(tr!(app, "step_export.edition_help"))));
             fields.extend(sketch_curves_fields(app, sketch_curves));
-            enter |= render(host, fields)
+            enter |= render(host, fields);
+            if *pmi {
+                crate::step_pmi_preview::rows(app, host);
+            }
         }
         Kind::IgesExport { sketch_curves } => enter |= render(host, sketch_curves_fields(app, sketch_curves)),
         Kind::Package(f) => crate::dialogs_package::rows(host, f),
@@ -2745,7 +2748,8 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             keep_circle_starts_row(host, &mut d.extra);
         }
         Kind::Sweep { operation, opts } => {
-            crate::dialogs_sweep::orientation_row(host, opts, "sw");
+            let picks = crate::dialogs_sweep::Picks { inputs: &mut d.inputs, active: &mut d.active, drafts: &mut d.mode_drafts };
+            enter |= crate::dialogs_sweep::orientation_row(host, opts, picks, "sw");
             crate::op_auto::component_op_row(host, "sw_op", operation, &mut d.op_auto);
             let operation = *operation;
             enter |= crate::dialogs_new_component::name_row(d, host);

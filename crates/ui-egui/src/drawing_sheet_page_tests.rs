@@ -11092,6 +11092,7 @@ fn uncut_section_warning_is_painted_beside_the_view_without_hiding_failures() {
         stats: None,
         why: None,
         uncut_bodies: Some(Arc::new(UncutBodies { count: 2, names: "Pin ×2".into() })),
+        cuts_nothing: false,
         label: None,
         hatches: Vec::new(),
         unhatched: Vec::new(),
