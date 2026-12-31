@@ -3020,16 +3020,18 @@ fn insert_design_with_structure_keeps_mesh_bodies_on_their_subcomponents_and_pla
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A 40 x 30 x 10 plate, `Block`, in a component of its own, placed once for each of `at`.
-fn save_plates(path: &Path, at: &[[i32; 3]]) {
+/// A 40 x 30 x 10 plate, `Block`, in a component of its own, placed at `first` and, turned a quarter
+/// turn about Z through its corner, at `second`.
+fn save_plates(path: &Path, first: [i32; 3], second: Option<[i32; 3]>) {
     let mut source = Session::default();
     let plate = run(&mut source, "component.create", json!({"name": "Plate", "grounded": false}))["occurrence"].as_u64().unwrap();
     run(&mut source, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Block"}));
     run(&mut source, "component.activate", json!({"component": 0}));
-    for next in &at[1..] {
-        run(&mut source, "occurrence.copy", json!({"component": "Plate", "translate": next}));
+    if let Some(at) = second {
+        let copy = run(&mut source, "occurrence.copy", json!({"component": "Plate", "translate": at}))["occurrence"].clone();
+        run(&mut source, "occurrence.move", json!({"occurrence": copy, "axis": [0, 0, 1], "angle": "90 deg", "origin": at}));
     }
-    run(&mut source, "occurrence.move", json!({"occurrence": plate, "translate": at[0]}));
+    run(&mut source, "occurrence.move", json!({"occurrence": plate, "translate": first}));
     run(&mut source, "file.save", json!({"path": path}));
 }
 
@@ -3048,30 +3050,32 @@ fn failures(s: &Session) -> Vec<String> {
 }
 
 /// #45570: a link that starts or stops keeping its design's components keeps what this design has on
-/// its bodies' faces. The unit places a plate twice, its top 60 mm up, and stands here twice, at X 100
-/// and at Y 200. With its components kept both plates are one body in a component of its own; in one
-/// component they are two bodies. Each post is on another placement, or in another component.
+/// its bodies' faces. The unit places a plate twice, its top 60 mm up and the second one turned, and
+/// stands here twice, at X 100 and, turned as well, at Y 200. With its components kept both plates are
+/// one body in a component of its own; in one component they are two bodies. Each post is on another
+/// placement, or in another component.
 #[test]
 fn sketches_stay_on_their_faces_when_a_link_starts_or_stops_keeping_components() {
     for keeps in [false, true] {
         let dir = scratch(&format!("on-faces-{keeps}"));
         let unit = dir.join("unit.sc");
-        save_plates(&unit, &[[0, 0, 50], [60, 0, 50]]);
+        save_plates(&unit, [0, 0, 50], Some([100, 0, 50]));
 
         let mut s = Session::default();
         run(&mut s, "component.create", json!({"name": "Cover"}));
         run(&mut s, "component.activate", json!({"component": 0}));
         let first = run(&mut s, "component.insert_design", json!({"path": unit, "translate": [100, 0, 0], "structure": keeps}));
-        run(&mut s, "component.insert_design", json!({"path": unit, "reuse": true, "translate": [0, 200, 0]}));
+        let turned = json!({"path": unit, "reuse": true, "translate": [0, 200, 0], "axis": [0, 0, 1], "angle": "90 deg"});
+        run(&mut s, "component.insert_design", turned);
         post(&mut s, "First", json!({"face": [120, 15, 60]}), [117, 12]);
         post(&mut s, "Second plate", json!({"face": [180, 15, 60]}), [177, 12]);
-        post(&mut s, "Second unit", json!({"face": [20, 215, 60]}), [17, 212]);
+        post(&mut s, "Second unit", json!({"face": [-15, 220, 60]}), [-18, 217]);
         run(&mut s, "construct.plane.offset", json!({"base": {"face": [105, 25, 60]}, "offset": 8, "name": "Above"}));
         // A plane on a face has its origin in the face's middle, at (120, 15).
         post(&mut s, "On the plane", json!("Above"), [-18, -13]);
         run(&mut s, "solid.mirror", json!({"bodies": ["First"], "plane": {"face": [105, 25, 60]}, "name": "Under"}));
         run(&mut s, "component.activate", json!({"component": "Cover"}));
-        post(&mut s, "Cover's", json!({"face": [105, 25, 60]}), [127, 2]);
+        post(&mut s, "Cover's", json!({"face": [175, 35, 60]}), [187, 30]);
         run(&mut s, "component.activate", json!({"component": first["component"]}));
         post(&mut s, "The unit's", json!({"face": [105, 25, 60]}), [12, 22]);
         run(&mut s, "component.activate", json!({"component": 0}));
@@ -3080,18 +3084,18 @@ fn sketches_stay_on_their_faces_when_a_link_starts_or_stops_keeping_components()
         let shown = |up: i64| {
             mm(&[
                 [100, 0, 50 + up, 140, 30, 60 + up],
-                [160, 0, 50 + up, 200, 30, 60 + up],
-                [0, 200, 50, 40, 230, 60],
-                [60, 200, 50, 100, 230, 60],
+                [170, 0, 50 + up, 200, 40, 60 + up],
+                [-30, 200, 50, 0, 240, 60],
+                [-40, 270, 50, 0, 300, 60],
                 [117, 12, 60 + up, 123, 18, 65 + up],
                 [177, 12, 60 + up, 183, 18, 65 + up],
-                [17, 212, 60, 23, 218, 65],
+                [-18, 217, 60, -12, 223, 65],
                 [102, 2, 68 + up, 108, 8, 73 + up],
                 [117, 12, 55 + up, 123, 18, 60 + up],
-                // The Cover is a part of its own: its post keeps where the plate was from it.
-                [127, 2, 60, 133, 8, 65],
+                // The Cover is a part of its own: its post keeps where the second plate was from it.
+                [187, 30, 60, 193, 36, 65],
                 [112, 22, 60 + up, 118, 28, 65 + up],
-                [12, 222, 60, 18, 228, 65],
+                [-28, 212, 60, -22, 218, 65],
             ])
         };
         assert_eq!((failures(&s), boxes(&s)), (vec![], shown(0)), "kept {keeps}, as made");
@@ -3119,7 +3123,7 @@ fn a_sketch_in_a_pocket_cut_here_stays_when_a_link_starts_or_stops_keeping_compo
     for keeps in [false, true] {
         let dir = scratch(&format!("on-pocket-{keeps}"));
         let unit = dir.join("unit.sc");
-        save_plates(&unit, &[[0, 0, 50]]);
+        save_plates(&unit, [0, 0, 50], None);
         let mut s = Session::default();
         let top = run(&mut s, "component.insert_design", json!({"path": unit, "structure": keeps}))["component"].clone();
         run(&mut s, "sketch.create", json!({"name": "Opening", "plane": {"face": [20, 15, 60]}}));
@@ -3141,24 +3145,60 @@ fn a_sketch_in_a_pocket_cut_here_stays_when_a_link_starts_or_stops_keeping_compo
     }
 }
 
-/// A sketch on a plate the design no longer has fails, and the switch says so: its body is gone as
-/// soon as the new bodies are read, before the components change.
+/// What such a sketch projects by hand from the second plate is read from that plate too, not from
+/// the first one: the long side that runs along Y from (100, 0).
 #[test]
-fn a_switch_names_the_sketch_whose_face_the_design_no_longer_has() {
-    let dir = scratch("on-gone-face");
+fn an_edge_projected_from_a_later_placement_stays_with_its_sketch_when_a_link_starts_to_keep_components() {
+    let dir = scratch("on-faces-edge");
     let unit = dir.join("unit.sc");
-    save_plates(&unit, &[[0, 0, 0], [60, 0, 0]]);
+    save_plates(&unit, [0, 0, 0], Some([100, 0, 0]));
     let mut s = Session::default();
     let top = run(&mut s, "component.insert_design", json!({"path": unit, "structure": false}))["component"].clone();
-    post(&mut s, "Stays", json!({"face": [20, 15, 10]}), [17, 12]);
-    post(&mut s, "Goes", json!({"face": [80, 15, 10]}), [77, 12]);
-    save_plates(&unit, &[[0, 0, 0]]);
+    run(&mut s, "sketch.create", json!({"name": "Edge", "plane": {"face": [80, 15, 10]}, "project_edges": false}));
+    let link = run(&mut s, "sketch.project", json!({"refs": [{"edge": [100, 20, 10]}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let projected = |s: &mut Session| -> Vec<Value> {
+        let shown = run(s, "sketch.inspect", json!({"sketch": "Edge"}));
+        shown["curves"].as_array().unwrap().iter().map(|c| json!([c["link"], c["start_at"], c["end_at"]])).collect()
+    };
+    let before = projected(&mut s);
+    assert_eq!(before.len(), 1, "{link}");
+    let ends = before[0].to_string();
+    assert!(ends.contains("[100.0,0.0]") && ends.contains("[100.0,40.0]"), "{ends}");
     let switched = run(&mut s, "component.link_mode", json!({"component": top, "structure": true}));
-    let warnings = switched["warnings"].to_string();
-    assert!(warnings.contains("feature Goes sketch now fails"), "{warnings}");
-    assert!(!warnings.contains("Stays"), "{warnings}");
-    assert_eq!(boxes(&s), mm(&[[0, 0, 0, 40, 30, 10], [17, 12, 10, 23, 18, 15]]));
+    assert_eq!((failures(&s), &switched["warnings"]), (vec![], &json!([])));
+    assert_eq!(projected(&mut s), before);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Where the design has changed since: a sketch on a plate it no longer has fails and the switch says
+/// so, whichever form the link had, and never goes to the plate that is left; one on the only plate
+/// there is follows it, as on Update Links.
+#[test]
+fn a_switch_names_the_sketch_whose_plate_the_design_no_longer_has() {
+    for keeps in [false, true] {
+        let dir = scratch(&format!("on-gone-face-{keeps}"));
+        let unit = dir.join("unit.sc");
+        save_plates(&unit, [0, 0, 0], Some([100, 0, 0]));
+        let mut s = Session::default();
+        let top = run(&mut s, "component.insert_design", json!({"path": unit, "structure": keeps}))["component"].clone();
+        post(&mut s, "Goes", json!({"face": [20, 15, 10]}), [17, 12]);
+        // The plate that is left stands where neither was.
+        save_plates(&unit, [200, 0, 0], None);
+        let switched = run(&mut s, "component.link_mode", json!({"component": top, "structure": !keeps}));
+        let warnings = switched["warnings"].to_string();
+        assert!(warnings.contains("feature Goes sketch now fails"), "kept {keeps}: {warnings}");
+        assert_eq!(boxes(&s), mm(&[[200, 0, 0, 240, 30, 10]]), "kept {keeps}");
+
+        let mut s = Session::default();
+        let top = run(&mut s, "component.insert_design", json!({"path": unit, "structure": keeps}))["component"].clone();
+        post(&mut s, "Follows", json!({"face": [220, 15, 10]}), [217, 12]);
+        save_plates(&unit, [200, 0, 20], None);
+        let switched = run(&mut s, "component.link_mode", json!({"component": top, "structure": !keeps}));
+        assert_eq!((failures(&s), &switched["warnings"]), (vec![], &json!([])), "kept {keeps}");
+        assert_eq!(boxes(&s), mm(&[[200, 0, 20, 240, 30, 30], [217, 12, 30, 223, 18, 35]]), "kept {keeps}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[test]

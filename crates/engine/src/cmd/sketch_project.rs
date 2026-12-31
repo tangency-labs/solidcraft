@@ -1014,7 +1014,8 @@ fn apply_placed_rename_map(doc: &mut Document, renames: &std::collections::HashM
     changed
 }
 
-fn rename_link_body(source: &mut LinkSource, renames: &std::collections::HashMap<String, String>) -> bool {
+/// Each body `source` reads that `renames` names is called what it gives. Returns whether any was.
+pub(super) fn rename_link_body(source: &mut LinkSource, renames: &std::collections::HashMap<String, String>) -> bool {
     match source {
         LinkSource::Edge { body, .. }
         | LinkSource::Face { body, .. }

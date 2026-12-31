@@ -8,15 +8,17 @@
 //! in its own component, placed as often as the design places it. The bodies are where they were in
 //! both, so an attachment is given the names its face has now, and stays in its place.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use cad_values::{Plane, Vec3};
 use solidcraft_doc::config::FaceCertificate;
+use solidcraft_doc::naming::faces_with_stem;
 use solidcraft_doc::{Document, FaceAnchor, FeatureKind, Mat, ModelBody, ModelState, PlaneRef};
 
 use super::extract::{attached_planes, face_anchors};
 use crate::Session;
 use crate::cmd::sketch::face::same_place;
+use crate::cmd::sketch_project::rename_link_body;
 
 /// How far (mm) a point inside a face may lie from the face it is looked for on.
 const ON_FACE: f64 = 1e-6;
@@ -38,16 +40,48 @@ struct Attached {
     /// The world frame of the component that had the body, and that of the body's shape.
     component: Mat,
     body: Mat,
-    /// For a face the linked design made: a point inside it, and the plane attached to it, in the
-    /// world.
-    face: Option<(Vec3, Plane)>,
+    /// For a face the linked design made.
+    face: Option<LinkedFace>,
+}
+
+/// Where a face the linked design made was, in the world.
+struct LinkedFace {
+    /// A point inside it.
+    inside: Vec3,
+    /// The plane attached to it.
+    plane: Plane,
+    /// Whether the design showed it in one place only.
+    alone: bool,
 }
 
 /// Where the face of an attachment is now.
 struct Found {
     anchor: FaceAnchor,
-    /// The face's name, when the body or the file names the face otherwise now.
-    renamed: Option<String>,
+    /// The face's name, and the name the world gives its body, when another body has the face now.
+    renamed: Option<(String, String)>,
+}
+
+/// Each placement inside a linked component, by the component placed: the way down to it and its
+/// frame, both from the linked component.
+struct Placements(HashMap<u64, Vec<(Vec<u64>, Mat)>>);
+
+impl Placements {
+    fn within(d: &Document, top: u64) -> Self {
+        let mut placed: HashMap<u64, Vec<(Vec<u64>, Mat)>> = HashMap::new();
+        for (component, below, frame) in d.placements_within(top) {
+            placed.entry(component).or_default().push((below, frame));
+        }
+        Self(placed)
+    }
+
+    fn of(&self, d: &Document, body: &ModelBody) -> &[(Vec<u64>, Mat)] {
+        self.0.get(&d.model_body_component(body)).map_or(&[], Vec::as_slice)
+    }
+
+    /// In how many places the bodies of `made` show the face called `name`.
+    fn showing(&self, d: &Document, made: &ModelState, name: &str) -> usize {
+        made.bodies.iter().filter(|b| !self.of(d, b).is_empty() && !faces_with_stem(b, name).is_empty()).map(|b| self.of(d, b).len()).sum()
+    }
 }
 
 impl LinkFaces {
@@ -58,9 +92,12 @@ impl LinkFaces {
         let tops: HashSet<u64> = d.occurrences.iter().filter(|o| o.component == top).map(|o| o.id).collect();
         let mut attached = Vec::new();
         if let Some(made) = s.model.result(feature) {
+            let placed = Placements::within(d, top);
             for f in &d.features {
                 for (nth, anchor) in face_anchors(f).into_iter().enumerate() {
-                    attached.extend(Attached::of(d, &made.state, &tops, feature, (f.id, f.component, nth), anchor));
+                    let Some(at) = anchor.path.iter().position(|id| tops.contains(id)) else { continue };
+                    let Some(above) = anchor.path.get(..=at) else { continue };
+                    attached.extend(Attached::of(d, &made.state, &placed, feature, (f.id, f.component, nth), above, anchor));
                 }
             }
         }
@@ -74,31 +111,42 @@ impl LinkFaces {
         if self.attached.is_empty() {
             return;
         }
-        let within = d.placements_within(top);
+        let placed = Placements::within(d, top);
         for was in &self.attached {
             let Some(anchor) = d.feature(was.feature).and_then(|f| face_anchors(f).get(was.nth).map(|anchor| (*anchor).clone())) else {
                 continue;
             };
-            let Some(found) = was.find(d, state, &within, &anchor) else { continue };
+            let Some(found) = was.find(d, state, &placed, &anchor) else { continue };
             let Some(kind) = d.feature_mut(was.feature).map(|f| &mut f.kind) else { continue };
-            // The outline of the face a sketch is on is read from the body and the face the sketch
-            // is attached to, while it names the same.
-            if let FeatureKind::Sketch { sketch, .. } = kind {
-                for link in sketch.links.iter_mut().filter(|link| link.auto_face) {
-                    if let solidcraft_sketch::LinkSource::Face { body, .. } = &mut link.source
-                        && *body == anchor.target.body
-                    {
-                        body.clone_from(&found.anchor.target.body);
-                        if found.renamed.is_some() && link.face_name.is_some() {
-                            link.face_name = Some(found.anchor.target.name.clone());
+            if let FeatureKind::Sketch { sketch, .. } = kind
+                && let Some((_, world)) = &found.renamed
+            {
+                let was_called = &anchor.target.body;
+                let renames = HashMap::from([(was_called.clone(), world.clone())]);
+                for link in &mut sketch.links {
+                    match &mut link.source {
+                        // The outline of the face the sketch is on is read from the body and the
+                        // face the sketch is attached to, while it names the same.
+                        solidcraft_sketch::LinkSource::Face { body, .. } if link.auto_face => {
+                            if *body == *was_called {
+                                body.clone_from(&found.anchor.target.body);
+                                if link.face_name.is_some() {
+                                    link.face_name = Some(found.anchor.target.name.clone());
+                                }
+                            }
+                        }
+                        // What was projected from that body by hand is read from the same placement
+                        // of it, not from the first one.
+                        source => {
+                            rename_link_body(source, &renames);
                         }
                     }
                 }
             }
             if let Some((name, held)) = attached_planes(kind).into_iter().filter_map(face_mut).nth(was.nth) {
                 *held = found.anchor;
-                if found.renamed.is_some() {
-                    *name = found.renamed;
+                if let Some((renamed, _)) = found.renamed {
+                    *name = Some(renamed);
                 }
             }
         }
@@ -109,12 +157,12 @@ impl Attached {
     fn of(
         d: &Document,
         made: &ModelState,
-        tops: &HashSet<u64>,
+        placed: &Placements,
         link_feature: u64,
         (feature, author, nth): (u64, u64, usize),
+        above: &[u64],
         anchor: &FaceAnchor,
     ) -> Option<Self> {
-        let at = anchor.path.iter().position(|id| tops.contains(id))?;
         let source = made.bodies.iter().find(|b| b.definition_name() == anchor.target.body)?;
         let body = d.body_frame_at(source, &anchor.path).ok()?;
         let face = || {
@@ -128,47 +176,64 @@ impl Attached {
             // in that frame leads from there to the world.
             let plane = d.resolve_face_anchor(anchor, author, made).ok()?;
             let to_body = solidcraft_doc::mat_inverse(&anchor.source_to_author(d, author, source).ok()?)?;
-            let plane = solidcraft_doc::map_plane(&solidcraft_doc::mat_mul(&body, &to_body), &plane)?;
-            Some((solidcraft_doc::apply_point(&body, inside), plane))
+            Some(LinkedFace {
+                inside: solidcraft_doc::apply_point(&body, inside),
+                plane: solidcraft_doc::map_plane(&solidcraft_doc::mat_mul(&body, &to_body), &plane)?,
+                alone: placed.showing(d, made, &anchor.target.name) == 1,
+            })
         };
-        Some(Self { feature, nth, above: anchor.path.get(..=at)?.to_vec(), component: d.placement_frame(&anchor.path).ok()?, body, face: face() })
+        Some(Self { feature, nth, above: above.to_vec(), component: d.placement_frame(&anchor.path).ok()?, body, face: face() })
     }
 
     /// The attachment `anchor` on the face it was on. That is the same body while there is one with
-    /// its shape in the same place; else, for a face the linked design made, the body that has that
-    /// face there.
-    fn find(&self, d: &Document, state: &ModelState, within: &[(u64, Vec<u64>, Mat)], anchor: &FaceAnchor) -> Option<Found> {
-        let named = |b: &&ModelBody| b.definition_name() == anchor.target.body;
-        let above = &self.above;
-        let ways = |b: &ModelBody| {
-            let owner = d.model_body_component(b);
-            within
-                .iter()
-                .filter(move |(component, ..)| *component == owner)
-                .map(move |(_, below, _)| above.iter().chain(below).copied().collect::<Vec<u64>>())
+    /// its shape, and the face, in the same place; else, for a face the linked design made, the body
+    /// that has that face there. Where the design has moved the face since, it is followed only when
+    /// there is one such face, before and now: of two copies of a part, which one is left can't be told.
+    fn find(&self, d: &Document, state: &ModelState, placed: &Placements, anchor: &FaceAnchor) -> Option<Found> {
+        let target = &anchor.target;
+        let top = d.placement_frame(&self.above).ok()?;
+        let named = |b: &&ModelBody| b.definition_name() == target.body;
+        let frame_of = |b: &ModelBody, from_top: &Mat| {
+            let frame = solidcraft_doc::mat_mul(&top, from_top);
+            d.model_body_offset(b).map_or(frame, |offset| solidcraft_doc::mat_mul(&frame, offset))
         };
-        if let Some(b) = state.bodies.iter().find(named)
-            && (self.face.is_none() || d.configuration_face_indices(b, &anchor.target).is_ok())
-            && let Some(path) = ways(b).find(|path| d.body_frame_at(b, path).is_ok_and(|frame| same_place(&frame, &self.body)))
+        let on_face = |b: &ModelBody, frame: &Mat, inside: Vec3, faces: &[usize]| {
+            let point = solidcraft_doc::apply_point(&solidcraft_doc::mat_inverse(frame)?, inside);
+            let index = faces.iter().copied().find(|index| b.body.point_lies_on_face(*index, point, ON_FACE).ok().flatten().is_some())?;
+            Some((index, point))
+        };
+        let same = state.bodies.iter().find(named);
+        let Some(face) = &self.face else {
+            let b = same?;
+            let (below, _) = placed.of(d, b).iter().find(|(_, from_top)| same_place(&frame_of(b, from_top), &self.body))?;
+            return Some(Found { anchor: self.moved(d, b, below, anchor.clone())?, renamed: None });
+        };
+        let known = same.and_then(|b| Some((b, d.configuration_face_indices(b, target).ok()?)));
+        if let Some((b, faces)) = &known
+            && let Some((below, _)) = placed.of(d, b).iter().find(|(_, from_top)| {
+                let frame = frame_of(b, from_top);
+                same_place(&frame, &self.body) && on_face(b, &frame, face.inside, faces).is_some()
+            })
         {
-            return Some(Found { anchor: self.moved(d, b, path, anchor.clone())?, renamed: None });
+            return Some(Found { anchor: self.moved(d, b, below, anchor.clone())?, renamed: None });
         }
-        let (inside, plane) = self.face.as_ref()?;
+        // A design names its faces; another file's have only a number, which another body's can have.
+        let by_name = target.name.starts_with(&format!("F{}:link:", target.origin_feature));
         // The body of the same name first: two parts can lie in one place.
-        let (same, others): (Vec<&ModelBody>, Vec<&ModelBody>) = state.bodies.iter().partition(named);
-        for b in same.into_iter().chain(others) {
-            for path in ways(b) {
-                let Some(to_body) = d.body_frame_at(b, &path).ok().and_then(|frame| solidcraft_doc::mat_inverse(&frame)) else { continue };
-                let point = solidcraft_doc::apply_point(&to_body, *inside);
-                if !b.body.exact_bounds().is_ok_and(|bounds| bounds.inflated(ON_FACE).contains(point)) {
-                    continue;
-                }
-                let on = |index: &usize| b.body.point_lies_on_face(*index, point, ON_FACE).ok().flatten().is_some();
-                let Some(index) = (0..b.body.face_count()).find(on) else { continue };
+        for b in same.into_iter().chain(state.bodies.iter().filter(|b| !named(b))) {
+            let placements = placed.of(d, b);
+            if placements.is_empty() {
+                continue;
+            }
+            let faces: Vec<usize> = if by_name { faces_with_stem(b, &target.name) } else { (0..b.body.face_count()).collect() };
+            for (below, from_top) in placements {
+                let Some((index, point)) = on_face(b, &frame_of(b, from_top), face.inside, &faces) else { continue };
+                let path = self.path(below);
                 // From the top of the design, whose frame is the world's. It is refused where the
                 // face there lies in another plane.
-                let Ok(there) = d.capture_face_anchor_at((state, point), b, index, plane, &path, 0, &[]) else { continue };
+                let Ok(there) = d.capture_face_anchor_at((state, point), b, index, &face.plane, &path, 0, &[]) else { continue };
                 let name = b.picked_face_name(index, point).unwrap_or_else(|| there.target.name.clone());
+                let world = d.world_body_name(state, b.definition_name(), d.model_body_component(b), &path);
                 let renewed = FaceAnchor {
                     target: there.target,
                     coordinates: there.coordinates,
@@ -178,14 +243,22 @@ impl Attached {
                     held: None,
                     ..anchor.clone()
                 };
-                return Some(Found { anchor: self.moved(d, b, path, renewed)?, renamed: Some(name) });
+                return Some(Found { anchor: self.moved(d, b, below, renewed)?, renamed: Some((name, world)) });
             }
         }
-        None
+        let (b, _) = known.filter(|_| face.alone && placed.showing(d, state, &target.name) == 1)?;
+        let (below, _) = placed.of(d, b).first()?;
+        Some(Found { anchor: self.moved(d, b, below, anchor.clone())?, renamed: None })
     }
 
-    /// `anchor` on body `b`, placed through `path`.
-    fn moved(&self, d: &Document, b: &ModelBody, path: Vec<u64>, mut anchor: FaceAnchor) -> Option<FaceAnchor> {
+    /// The way down to placement `below` of the linked component.
+    fn path(&self, below: &[u64]) -> Vec<u64> {
+        self.above.iter().chain(below).copied().collect()
+    }
+
+    /// `anchor` on body `b`, in placement `below` of the linked component.
+    fn moved(&self, d: &Document, b: &ModelBody, below: &[u64], mut anchor: FaceAnchor) -> Option<FaceAnchor> {
+        let path = self.path(below);
         // A part built against another one keeps where that one's component was from it, which is
         // another component now.
         let to_component = solidcraft_doc::mat_inverse(&d.placement_frame(&path).ok()?)?;
