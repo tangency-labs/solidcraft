@@ -6,9 +6,11 @@
 //! near the mesh: the shell is closed whenever the mesh is. Math only: untessellator-export writes it as STEP.
 
 use super::deviation::Verdict;
+use super::fit::fit_region_as;
 use super::geom::*;
 use super::mesh::Mesh;
 use super::paint::Painted;
+use super::supergroup::worst_distance;
 use super::surface::Surface;
 use super::watch::{Error, Stage, Watch};
 use cad_geom::det::DetMath;
@@ -126,11 +128,30 @@ impl Brep {
 
 const NONE: usize = usize::MAX;
 
-/// A face on a surface it may keep: its surface, whether its fit is only doubtful, and its facets.
+/// A face on a surface it may keep: its surface, whether its fit is only doubtful, its facets, the mesh's facets it is
+/// made of, and whether its surface was fitted to those alone, not to its whole group.
 struct Candidate {
     surface: Surface,
     doubtful: bool,
     tris: Vec<usize>,
+    part: Vec<usize>,
+    alone: bool,
+}
+
+impl Candidate {
+    /// Puts the face on the surface its own facets fit, of the same kind and as close to them as `tol`. False when it
+    /// was put there before, or when there is none.
+    fn fit_alone(&mut self, mesh: &Mesh, tol: f64) -> bool {
+        if std::mem::replace(&mut self.alone, true) {
+            return false;
+        }
+        let Some(fit) = fit_region_as(self.surface.kind(), &self.part, mesh) else { return false };
+        let holds = worst_distance(&self.part, mesh, &fit.surface, tol) <= tol;
+        if holds {
+            self.surface = fit.surface;
+        }
+        holds
+    }
 }
 
 /// The topology and geometry of one choice of faces.
@@ -214,12 +235,14 @@ pub fn build_watched(mesh: &Mesh, painted: &Painted, watch: &Watch) -> Result<Br
         for part in mesh.parts(&g.tris) {
             let tris: Vec<usize> = part.iter().flat_map(|&t| at[t].iter().copied()).collect();
             if !tris.is_empty() {
-                cands.push(Candidate { surface: fit.surface, doubtful: verdict == Verdict::Maybe, tris });
+                cands.push(Candidate { surface: fit.surface, doubtful: verdict == Verdict::Maybe, tris, part, alone: false });
             }
         }
     }
     // a face its neighbours' surfaces do not meet near the mesh becomes facets, the weaker of two first
     let mut keep = vec![true; cands.len()];
+    // the walls of low steps, each with its height: the faces round them were fitted again
+    let mut steps: Vec<(usize, f64)> = Vec::new();
     let layout = loop {
         watch.check()?;
         let mut tri_face = vec![NONE; tv.len()];
@@ -241,8 +264,20 @@ pub fn build_watched(mesh: &Mesh, painted: &Painted, watch: &Watch) -> Result<Br
             Ok(l) => break l,
             // each set's weakest face, all in one round (a set one of whose faces already went is settled)
             Err(sets) => {
+                // the faces round a squeezed one share a surface their group was fitted: each on its own first, and none
+                // becomes facets before that has been tried
+                let mut moved = false;
+                for (faces, (wall, step)) in sets.iter().filter_map(|s| Some((&s.faces, s.squeezed?))) {
+                    steps.push((cand_of[wall], step));
+                    for &f in faces.iter().filter(|&&f| f != wall && cand_of[f] != NONE) {
+                        moved |= cands[cand_of[f]].fit_alone(mesh, tol);
+                    }
+                }
+                if moved {
+                    continue;
+                }
                 let mut gone = 0;
-                for (faces, _) in &sets {
+                for Unmet { faces, .. } in &sets {
                     let mut out: Vec<usize> = faces.iter().map(|&f| cand_of[f]).filter(|&c| c != NONE).collect();
                     if out.iter().any(|&c| !keep[c]) {
                         continue;
@@ -255,7 +290,7 @@ pub fn build_watched(mesh: &Mesh, painted: &Painted, watch: &Watch) -> Result<Br
                 }
                 if gone == 0 {
                     // facets alone meet on their own corners, so no mesh is known to get here
-                    let [x, y, z] = sets.first().map_or([0.0; 3], |s| s.1);
+                    let [x, y, z] = sets.first().map_or([0.0; 3], |s| s.at);
                     return Err(format!(
                         "the facets at ({x:.3}, {y:.3}, {z:.3}) mm do not meet: remesh them there, or convert with the Standard method"
                     )
@@ -269,12 +304,31 @@ pub fn build_watched(mesh: &Mesh, painted: &Painted, watch: &Watch) -> Result<Br
     let gap = volume_gap(&verts, &tv, &layout, tol);
     let mut brep = assemble(tol, &tv, &body, bodies, layout, keep.iter().filter(|k| !**k).count());
     (brep.mesh_volume, brep.volume_gap) = (mesh_volume, gap);
+    // read at a tolerance over half the step, the solid's two rims there are one and it does not close
+    let lowest = steps.iter().filter(|(c, _)| keep[*c]).fold(f64::INFINITY, |low, s| low.min(s.1));
+    brep.tolerance = tol.min(STEP_MARGIN * lowest);
     step(4)?;
     Ok(brep)
 }
 
 /// Faces of which one should become facets, and a point of the mesh where they fail to meet.
-type Unmet = (Vec<usize>, V3);
+struct Unmet {
+    faces: Vec<usize>,
+    at: V3,
+    /// The one of them the others press flat, and its height on the mesh: each of the others may do on a surface of its
+    /// own.
+    squeezed: Option<(usize, f64)>,
+}
+
+impl Unmet {
+    fn new(faces: Vec<usize>, at: V3) -> Unmet {
+        Unmet { faces, at, squeezed: None }
+    }
+}
+
+/// The tolerance of a solid with a step lower than the fit's, over that step: the margin the STEP reader keeps to a
+/// part's smallest feature.
+const STEP_MARGIN: f64 = 0.25;
 
 /// The faces' topology and geometry; Ok(Err(sets)) when some corners, edges or facets cannot lie on all their faces'
 /// surfaces near the mesh.
@@ -333,7 +387,7 @@ fn lay_out(
         let on: Vec<Surface> = faces_at[v].iter().filter_map(|&f| surfaces[f]).collect();
         match snap(verts[v], &on, tol, 100.0 * tol) {
             Some(p) => pos[v] = p,
-            None => return Ok(Err(vec![(faces_at[v].clone(), verts[v])])),
+            None => return Ok(Err(vec![Unmet::new(faces_at[v].clone(), verts[v])])),
         }
     }
 
@@ -348,12 +402,16 @@ fn lay_out(
                 let mut on: Vec<usize> = ids.iter().flat_map(|&i| faces_at[i].iter().copied()).filter(|&f| surfaces[f].is_some()).collect();
                 on.sort_unstable();
                 on.dedup();
-                (on, verts[ids[0]])
+                Unmet::new(on, verts[ids[0]])
             })
         })
         .collect();
     if !pressed.is_empty() {
         return Ok(Err(pressed));
+    }
+    let squeezed = squeezed_faces(verts, &pos, tv, &tri_face, &surfaces, &faces_at, tol);
+    if !squeezed.is_empty() {
+        return Ok(Err(squeezed));
     }
 
     // each face's surface for its edges: a facet's own plane through its corners where they now are, so an edge
@@ -435,7 +493,7 @@ fn lay_out(
             let twice_area_mesh = norm(c.windows(2).fold([0.0; 3], |s, w| add(s, cross(sub(verts[w[0]], o), sub(verts[w[1]], o)))));
             along > 2.0 * along_mesh || twice_area * along_mesh * along_mesh < 0.5 * twice_area_mesh * along * along
         })
-        .map(|(c, &(fa, fb))| (vec![fa, fb], verts[c[0]]))
+        .map(|(c, &(fa, fb))| Unmet::new(vec![fa, fb], verts[c[0]]))
         .collect();
     if !pinned.is_empty() {
         return Ok(Err(pinned));
@@ -472,7 +530,7 @@ fn lay_out(
             }
             (Some(a), Some(b), None) => match refine(&p, &[a, b], tol) {
                 Some(q) => edges.push(q),
-                None => return Ok(Err(vec![(vec![fa, fb], verts[c[0]])])),
+                None => return Ok(Err(vec![Unmet::new(vec![fa, fb], verts[c[0]])])),
             },
             _ => edges.push(p),
         }
@@ -510,6 +568,42 @@ fn lay_out(
     }
     let on = sides.iter().map(|&(fa, fb)| Some([geo[fa]?, geo[fb]?])).collect();
     Ok(Ok(Layout { surfaces, tri_face, pos, edges, known, on, ends, loops }))
+}
+
+/// The faces on a surface whose neighbours have pressed them flat, every one of their facets with its corners at `pos`
+/// on one line: the wall of a step lower than the tolerance, between two faces one plane holds (#28876). Such a wall
+/// has both its rims in one place, and the solid does not close. Each comes with the faces round it.
+fn squeezed_faces(
+    verts: &[V3],
+    pos: &[V3],
+    tv: &[[u32; 3]],
+    tri_face: &[usize],
+    surfaces: &[Option<Surface>],
+    faces_at: &[Vec<usize>],
+    tol: f64,
+) -> Vec<Unmet> {
+    let mut flat: Vec<bool> = surfaces.iter().map(Option::is_some).collect();
+    for (t, &f) in tri_face.iter().enumerate().filter(|&(_, &f)| surfaces[f].is_some()) {
+        let ids = tv[t].map(|i| i as usize);
+        let now = facet_height(ids.map(|i| pos[i]));
+        flat[f] &= now <= FLAT * tol && now < 1e-3 * facet_height(ids.map(|i| verts[i]));
+    }
+    let mut round: HashMap<usize, Unmet> = HashMap::new();
+    for (t, &f) in tri_face.iter().enumerate().filter(|&(_, &f)| flat[f]) {
+        let ids = tv[t].map(|i| i as usize);
+        let found = round.entry(f).or_insert_with(|| Unmet { faces: Vec::new(), at: verts[ids[0]], squeezed: Some((f, 0.0)) });
+        found.squeezed = found.squeezed.map(|(_, step)| (f, step.max(facet_height(ids.map(|i| verts[i])))));
+        found.faces.extend(ids.iter().flat_map(|&i| faces_at[i].iter().copied()).filter(|&g| surfaces[g].is_some()));
+    }
+    let mut out: Vec<(usize, Unmet)> = round.into_iter().collect();
+    out.sort_by_key(|(f, _)| *f);
+    out.into_iter()
+        .map(|(_, mut unmet)| {
+            unmet.faces.sort_unstable();
+            unmet.faces.dedup();
+            unmet
+        })
+        .collect()
 }
 
 /// The solid from its layout: each edge's curve and each face's surface placed, the vertices numbered as the edges
@@ -1217,13 +1311,13 @@ impl Curve {
         let extent = p.iter().map(|&q| norm(sub(q, mean))).fold(1000.0 * tol, f64::max);
         let parallel = |u: V3, v: V3| norm(cross(u, v)) * extent <= tol;
         let square = |u: V3, v: V3| dot(u, v).abs() * extent <= tol;
-        let curve = Self::revolved(a, b, mean, tol, &parallel).or_else(|| Self::extruded(a, b, mean, tol, &parallel, &square))?;
+        let curve = Self::revolved(a, b, p, mean, tol, &parallel).or_else(|| Self::extruded(a, b, mean, tol, &parallel, &square))?;
         // it must be this edge: through its points
         p.iter().all(|&q| norm(sub(curve.project(q), q)) <= 100.0 * tol).then_some(curve)
     }
 
     /// Coaxial surfaces of revolution: a circle about the axis, where their profiles (height, radius) meet.
-    fn revolved(a: &Surface, b: &Surface, mean: V3, tol: f64, parallel: &dyn Fn(V3, V3) -> bool) -> Option<Curve> {
+    fn revolved(a: &Surface, b: &Surface, p: &[V3], mean: V3, tol: f64, parallel: &dyn Fn(V3, V3) -> bool) -> Option<Curve> {
         use Surface::*;
         // the axis: a cylinder's, cone's or torus's, else a plane's normal through a sphere's centre, or two spheres'
         let axis_of = |s: &Surface| match *s {
@@ -1263,7 +1357,10 @@ impl Curve {
         };
         let (pa, pb) = (profile(a)?, profile(b)?);
         let z = height(mean);
-        let near = [z, norm(sub(sub(mean, o), scale(ax, z)))];
+        // Two profiles can meet twice, and the edge is on the circle its points are on. How far out that is, each point
+        // tells: the middle of points all round a circle is on the axis, nearest the smaller circle whichever is meant.
+        let out = |q: V3| norm(sub(sub(q, o), scale(ax, height(q))));
+        let near = [z, p.iter().map(|&q| out(q)).sum::<f64>() / p.len() as f64];
         let [z, r] = meet(pa, pb, near, tol)?;
         (r > tol).then(|| Curve::Circle { centre: add(o, scale(ax, z)), axis: ax, radius: r })
     }
@@ -1336,6 +1433,37 @@ fn meet(a: Section, b: Section, near: [f64; 2], tol: f64) -> Option<[f64; 2]> {
             let h = if touching { 0.0 } else { (r1 * r1 - a * a).max(0.0).sqrt() };
             let m = [c1[0] + a * dx / d, c1[1] + a * dy / d];
             Some(nearer([m[0] - h * dy / d, m[1] + h * dx / d], [m[0] + h * dy / d, m[1] - h * dx / d]))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A ball and a ring round one axis meet in two circles, and an edge all the way round is on the one its points are
+    /// on, whichever of the two surfaces comes first. The larger of two circles was taken for the smaller.
+    #[test]
+    fn an_edge_all_round_is_on_the_circle_its_points_are_on() {
+        let axis = [0.0, 0.0, 1.0];
+        // a ball of radius 5 round the origin, and a ring of radius 4 at height 3 with a tube of radius 1: their profiles,
+        // in (height, radius), are circles round (0, 0) and (3, 4), 5 apart
+        let (ball, ring) =
+            (Surface::Sphere { center: [0.0; 3], radius: 5.0 }, Surface::Torus { axis, center: [0.0, 0.0, 3.0], major: 4.0, minor: 1.0 });
+        // so they meet 4.9 along the line between the two, for (25 - 1 + 25) / 10 = 4.9, and sqrt(25 - 4.9²) = 0.994987 off it
+        let off = (25.0_f64 - 4.9 * 4.9).sqrt();
+        for side in [1.0, -1.0] {
+            let (height, radius) = (4.9 * 0.6 + side * off * 0.8, 4.9 * 0.8 - side * off * 0.6);
+            let points: Vec<V3> = (0..48)
+                .map(|i| {
+                    let (sin, cos) = (std::f64::consts::TAU * f64::from(i) / 48.0).det_sin_cos();
+                    [radius * cos, radius * sin, height]
+                })
+                .collect();
+            for (a, b) in [(&ball, &ring), (&ring, &ball)] {
+                let Some(Curve::Circle { centre, radius: got, .. }) = Curve::meeting(a, b, &points, 0.05) else { panic!("no circle") };
+                assert!((got - radius).abs() < 1e-9 && (centre[2] - height).abs() < 1e-9, "{got} at {centre:?}, not {radius} at {height}");
+            }
         }
     }
 }

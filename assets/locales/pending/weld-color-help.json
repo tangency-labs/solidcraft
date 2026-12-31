@@ -1,0 +1,38 @@
+{
+  "en": {
+    "ui.weld.bead.custom_color_help": "Opens the color picker for the weld bead.",
+    "ui.weld.symbol.custom_color_help": "Opens the color picker for the weld symbol."
+  },
+  "en-GB": {
+    "ui.weld.bead.custom_color_help": "Opens the colour picker for the weld bead.",
+    "ui.weld.symbol.custom_color_help": "Opens the colour picker for the weld symbol."
+  },
+  "ar": {
+    "ui.weld.bead.custom_color_help": "يفتح منتقي الألوان لخرزة اللحام.",
+    "ui.weld.symbol.custom_color_help": "يفتح منتقي الألوان لرمز اللحام."
+  },
+  "de": {
+    "ui.weld.bead.custom_color_help": "Öffnet die Farbauswahl für die Schweißnaht.",
+    "ui.weld.symbol.custom_color_help": "Öffnet die Farbauswahl für das Schweißsymbol."
+  },
+  "he": {
+    "ui.weld.bead.custom_color_help": "פותח את בורר הצבעים לתפר הריתוך.",
+    "ui.weld.symbol.custom_color_help": "פותח את בורר הצבעים לסמל הריתוך."
+  },
+  "ja": {
+    "ui.weld.bead.custom_color_help": "溶接ビードの色を選択する画面を開きます。",
+    "ui.weld.symbol.custom_color_help": "溶接記号の色を選択する画面を開きます。"
+  },
+  "ko": {
+    "ui.weld.bead.custom_color_help": "용접 비드의 색상 선택기를 엽니다.",
+    "ui.weld.symbol.custom_color_help": "용접 기호의 색상 선택기를 엽니다."
+  },
+  "vi": {
+    "ui.weld.bead.custom_color_help": "Mở bộ chọn màu cho đường hàn.",
+    "ui.weld.symbol.custom_color_help": "Mở bộ chọn màu cho ký hiệu hàn."
+  },
+  "zh": {
+    "ui.weld.bead.custom_color_help": "打开焊道的颜色选择器。",
+    "ui.weld.symbol.custom_color_help": "打开焊接符号的颜色选择器。"
+  }
+}
