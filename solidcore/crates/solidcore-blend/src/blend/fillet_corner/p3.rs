@@ -363,6 +363,10 @@ pub struct FilletCorner {
     /// Also a round's End whose end face runs on smoothly into the next face before the rail
     /// ends (`fillet_corner::topology::nx1_end::run_on`).
     pub(crate) seam_cap: Option<SeamCap>,
+    /// Not upstream (solidcore#3750): a round's End whose rail ends on an inner corner of its face
+    /// before the end face, set by its topology (`fillet_corner::topology::nx1_end::run_on`): the
+    /// end rib has a piece on the wall behind that corner, and the cap a face there.
+    pub(crate) inner_cap: Option<InnerCap>,
     /// Not upstream (#17605): the face of the target an Nx1 End ends on, set by its topology
     /// (`finish_nx1_end`). The executive's extended surfaces are shared by all its corners, so
     /// a face having one does not make it this corner's end face.
@@ -403,6 +407,21 @@ pub(crate) struct SeamCap {
     pub wall: FaceId,
     /// W, where the seam meets the cap's side edge: the caps' other common point.
     pub seam_point: Point3,
+}
+
+/// Not upstream (solidcore#3750): the part of an End's cap on the wall behind an inner corner of a
+/// rail's face ([`FilletCorner::inner_cap`]), between the rib's piece on that wall, the inner
+/// corner's edge and the curve where the wall meets the end face, both run on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct InnerCap {
+    /// The fillet vertex where the round, the end face and the wall meet.
+    pub split_vertex: VertexId,
+    /// The fillet vertex where the end face's foot, run on, meets the inner corner's edge.
+    pub corner_vertex: VertexId,
+    /// The end face, whose cap piece is across that curve.
+    pub end_face: FaceId,
+    /// The wall.
+    pub wall: FaceId,
 }
 
 /// What the corner methods operate on besides the corner itself.
@@ -677,11 +696,13 @@ impl FilletCorner {
 
     /// Not upstream: an Nx1 cap of more than three edges, built as an end patch: a
     /// turned-back cap ([`FilletCorner::turned_back_cap`]) or a cap across the cliff's tangent
-    /// seam ([`FilletCorner::seam_cap`], four edges, two faces), or an end whose
+    /// seam ([`FilletCorner::seam_cap`], four edges, two faces) or past an inner corner
+    /// ([`FilletCorner::inner_cap`]), or an end whose
     /// cap boundary is split where its rolled support changes across a G1 seam.
     pub(crate) fn wide_cap(&self) -> bool {
         self.turned_back_cap()
             || self.seam_cap.is_some()
+            || self.inner_cap.is_some()
             || (self.is_end_on_end_face() && self.edges.len() > 3)
     }
 
@@ -690,7 +711,7 @@ impl FilletCorner {
     /// Refuse before either entrypoint can return success with no cap geometry.
     fn cap_needs_its_end_patch(&self) -> Result<()> {
         if !self.extended_surface_patch {
-            let shape = if self.seam_cap.is_some() {
+            let shape = if self.seam_cap.is_some() || self.inner_cap.is_some() {
                 Some(CornerShape::SeamCapEndFaceNotExtended)
             } else if self.wide_cap() || !self.foot_ribs.is_empty() {
                 // (a turned-back cap that stops where the foot edge starts has three edges)
@@ -768,6 +789,7 @@ impl FilletCorner {
             split_at_notch: false,
             seam_short_of_rails: None,
             seam_cap: None,
+            inner_cap: None,
             end_face: None,
             end_extension: None,
             end_face_mitre: None,

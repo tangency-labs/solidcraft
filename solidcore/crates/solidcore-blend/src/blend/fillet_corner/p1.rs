@@ -147,7 +147,7 @@ use crate::blend::fillet_corner::p2::{
 };
 use crate::blend::fillet_corner::p3::{
     CornerEnv, CornerFilletBrep, CornerPatchEnv, ExecutiveErrorObject, FilletCorner,
-    FilletCornerKind, FilletExecutiveData,
+    FilletCornerKind, FilletExecutiveData, InnerCap, SeamCap,
 };
 use crate::blend::fillet_corner::topology::{
     corner_input, no_original_face, set_up, shape_not_built,
@@ -157,6 +157,7 @@ use crate::blend::fillet_geom::p1::{
     CornerLookup, FilStatus, FilletBrep, FilletEdgeType, FilletErrorType, FilletGeomId,
     FilletGeomType, FilletSolverId, FilletVertexType,
 };
+use crate::blend::fillet_geom::p2::{srf_srf_intersection, SrfSrfOptions};
 use crate::blend::fillet_geom::p4::set_edge_curve;
 use crate::blend::fillet_section::section::{GnSectionFsg, GN_DEFAULT_THUMBWEIGHT};
 use crate::blend::fillet_solver::p1::{
@@ -2667,11 +2668,13 @@ impl FilletCorner {
     /// dereference; `SM_ERR` after noting a vertex-problem fillet error when `MakeFaceBrep`
     /// fails; those of the copy.
     pub fn create_end_patch(&mut self, env: &mut CornerEnv<'_>) -> Result<()> {
-        // Not upstream (#10876): a cap across the cliff's tangent seam is two faces
-        if let Some(cap) = self.seam_cap {
-            let mut surfaces = Vec::with_capacity(2);
-            for face in [cap.end_face, cap.wall] {
-                surfaces.push(match self.extended_surface(env.exec, face) {
+        // Not upstream (#10876): a cap across the cliff's tangent seam is two faces, and one past an
+        // inner corner has one more
+        let divided = self.divided_cap_faces();
+        if !divided.is_empty() {
+            let mut surfaces = Vec::new();
+            for face in divided {
+                let surface = match self.extended_surface(env.exec, face) {
                     Some(s) => s.clone(),
                     None => env
                         .target
@@ -2679,14 +2682,10 @@ impl FilletCorner {
                         .surface
                         .clone()
                         .ok_or_else(|| SolidError::invalid_input(OP_END_PATCH, NULL_DEREF))?,
-                });
+                };
+                surfaces.push((face, surface));
             }
-            let [end_surface, wall_surface] = surfaces.as_slice() else {
-                return Err(SolidError::invalid_input(OP_END_PATCH, NULL_DEREF));
-            };
-            let (end_surface, wall_surface) = (end_surface.clone(), wall_surface.clone());
-            let made = env
-                .with_patch_env(|env| self.make_seam_cap_faces(env, &end_surface, &wall_surface));
+            let made = env.with_patch_env(|env| self.make_divided_cap_faces(env, &surfaces));
             return match made {
                 Err(e) if e.is_unported_or_cancelled() => Err(e),
                 Err(e @ SolidError::InvalidInput { .. }) => Err(e),
@@ -2863,11 +2862,13 @@ impl FilletCorner {
         env: &mut CornerPatchEnv<'_, '_>,
         extended_surface: impl Fn(FaceId) -> Option<Surface>,
     ) -> Result<()> {
-        // Not upstream (#10876): a cap across the cliff's tangent seam is two faces
-        if let Some(cap) = self.seam_cap {
-            let mut surfaces = Vec::with_capacity(2);
-            for face in [cap.end_face, cap.wall] {
-                surfaces.push(match extended_surface(face) {
+        // Not upstream (#10876): a cap across the cliff's tangent seam is two faces, and one past an
+        // inner corner has one more
+        let divided = self.divided_cap_faces();
+        if !divided.is_empty() {
+            let mut surfaces = Vec::new();
+            for face in divided {
+                let surface = match extended_surface(face) {
                     Some(s) => s,
                     None => env
                         .target
@@ -2875,12 +2876,10 @@ impl FilletCorner {
                         .surface
                         .clone()
                         .ok_or_else(|| SolidError::invalid_input(OP_END_PATCH, NULL_DEREF))?,
-                });
+                };
+                surfaces.push((face, surface));
             }
-            let [end_surface, wall_surface] = surfaces.as_slice() else {
-                return Err(SolidError::invalid_input(OP_END_PATCH, NULL_DEREF));
-            };
-            return match self.make_seam_cap_faces(env, end_surface, wall_surface) {
+            return match self.make_divided_cap_faces(env, &surfaces) {
                 Err(e) if e.is_unported_or_cancelled() => Err(e),
                 Err(e @ SolidError::InvalidInput { .. }) => Err(e),
                 Err(e) => {
@@ -3121,41 +3120,77 @@ impl FilletCorner {
     }
 }
 
+/// One side of a divided cap's loop ([`FilletCorner::make_divided_cap_faces`]), run along the loop.
+struct CapSide {
+    curve: Curve,
+    /// Where it ends.
+    end: Point3,
+    /// Whether the seam may cut it: a side edge's piece, not the rib's nor another cut.
+    side_edge: bool,
+    /// The face a piece of the rib lies on.
+    rib_face: Option<FaceId>,
+}
+
 impl FilletCorner {
-    /// Not upstream (#10876): the two faces of an End's cap across the cliff's tangent seam
-    /// ([`FilletCorner::seam_cap`]). The corner's edges run head to tail round the cap (the
-    /// rib's two pieces through S, then the side edges); the loop is cut along the seam's
-    /// line from S to W, where the seam meets the side edge running through it (that edge
-    /// split at W's drop): the part with the rib's piece on the end face lies on
-    /// `end_surface`, the other on `wall_surface`. The seam's line is the segment S W
-    /// (both on the line through W parallel to the axis, the seam's own line). Each face is
-    /// made and oriented as [`FilletCorner::make_face_brep`] makes a one-surface face, its
-    /// loop in the cap's sense; each keeps its definition (`keep_end_definition`) on its own
-    /// boundary.
+    /// Not upstream: the faces the pieces of a divided cap lie on: the end face and the wall of a
+    /// cap across a tangent seam ([`FilletCorner::seam_cap`]) and those of one past an inner corner
+    /// ([`FilletCorner::inner_cap`]), each once. None for any other cap.
+    fn divided_cap_faces(&self) -> Vec<FaceId> {
+        let seam = self.seam_cap.map(|cap| [cap.end_face, cap.wall]);
+        let inner = self.inner_cap.map(|cap| [cap.end_face, cap.wall]);
+        let mut faces = Vec::new();
+        for face in [seam, inner].into_iter().flatten().flatten() {
+            if !faces.contains(&face) {
+                faces.push(face);
+            }
+        }
+        faces
+    }
+
+    /// Not upstream (#10876): the faces of an End's cap across the cliff's tangent seam
+    /// ([`FilletCorner::seam_cap`]), past an inner corner ([`FilletCorner::inner_cap`]), or both,
+    /// each on its surface of `surfaces` ([`FilletCorner::divided_cap_faces`]). The corner's edges
+    /// run head to tail round the cap (the rib's pieces, then the side edges); the loop is cut along
+    /// the curve where the end face and the wall behind the inner corner meet
+    /// ([`FilletCorner::cut_at_inner_corner`]), and what is left along the seam's line
+    /// ([`FilletCorner::cut_along_seam`]). Each face is made and oriented as
+    /// [`FilletCorner::make_face_brep`] makes a one-surface face, its loop in the cap's sense; each
+    /// keeps its definition (`keep_end_definition`) on its own boundary.
     ///
     /// # Errors
     ///
     /// `SM_ERR` for each named cause: an edge without end vertex
-    /// ([`CornerInput::EdgeEndNotSet`]); edges that do not close a loop through S
-    /// ([`CornerInput::SeamCapLoopOpen`]); W not dropping onto a side edge within the
-    /// tolerance ([`CornerPatchMiss::SeamPointOffSideEdges`]); a part's loop with no normal
+    /// ([`CornerInput::EdgeEndNotSet`]); edges that do not close a loop through the rib's split
+    /// ([`CornerInput::SeamCapLoopOpen`]); a part's loop with no normal
     /// ([`CornerPatchMiss::SeamCapPartNormalVanished`]); a face not made
-    /// ([`CornerPatchMiss::FaceNotMade`]); those of the curve copies, trims, evaluations and
+    /// ([`CornerPatchMiss::FaceNotMade`]); those of the cuts, the curve copies, evaluations and
     /// `MakeFaceWithCurves`.
-    pub(crate) fn make_seam_cap_faces(
+    fn make_divided_cap_faces(
         &mut self,
         env: &mut CornerPatchEnv<'_, '_>,
-        end_surface: &Surface,
-        wall_surface: &Surface,
+        surfaces: &[(FaceId, Surface)],
     ) -> Result<()> {
         const OP: &str = OP_END_PATCH;
-        let cap = self
-            .seam_cap
-            .ok_or_else(|| SolidError::invalid_input(OP, "the corner has no seam cap"))?;
-        let tol = self.approx_tol_3d;
-        // the loop from S, each edge from its start vertex
+        let split_vertex = match (self.seam_cap, self.inner_cap) {
+            (Some(cap), _) => cap.split_vertex,
+            (None, Some(cap)) => cap.split_vertex,
+            (None, None) => {
+                return Err(SolidError::invalid_input(
+                    OP,
+                    "the corner has no divided cap",
+                ))
+            }
+        };
+        let surface_of = |face: FaceId| -> Result<&Surface> {
+            surfaces
+                .iter()
+                .find(|(f, _)| *f == face)
+                .map(|(_, s)| s)
+                .ok_or_else(|| SolidError::invalid_input(OP, NULL_DEREF))
+        };
+        // the loop from the split, each edge from its start vertex
         let mut loop_edges: Vec<EdgeId> = Vec::new();
-        let mut at = cap.split_vertex;
+        let mut at = split_vertex;
         for _ in 0..self.edges.len() {
             let mut next = None;
             for &e in &self.edges {
@@ -3180,22 +3215,23 @@ impl FilletCorner {
                     SM_ERR,
                 )
             })?;
-            if at == cap.split_vertex {
+            if at == split_vertex {
                 break;
             }
         }
-        if at != cap.split_vertex || loop_edges.len() != self.edges.len() {
-            // the cap's edges do not close a loop through the seam
+        if at != split_vertex || loop_edges.len() != self.edges.len() {
+            // the cap's edges do not close a loop through the split
             return Err(corner_input(
                 OP,
                 CornerInput::SeamCapLoopOpen,
-                Some(EntityRef::Vertex(cap.split_vertex)),
+                Some(EntityRef::Vertex(split_vertex)),
                 SM_ERR,
             ));
         }
         // each edge's curve run from its start vertex to its end vertex (a fillet edge's curve
         // may run either way along its edge)
-        let curve_of = |e: EdgeId| -> Result<Curve> {
+        let mut sides = Vec::new();
+        for &e in &loop_edges {
             let brep = env.pseudo.brep();
             let mut c = brep
                 .edge(e)?
@@ -3216,128 +3252,41 @@ impl FilletCorner {
             if c0.distance(p1) + c1.distance(p0) < c0.distance(p0) + c1.distance(p1) {
                 c.reverse_parameterization(env.k, &ivl)?;
             }
-            Ok(c)
-        };
-        // the side edge through W, and W's parameter on it
-        let mut cut = None;
-        for (i, &e) in loop_edges.iter().enumerate() {
-            if env.pseudo.fillet_edge(e)?.edge_type == FilletEdgeType::FilletXSideFace {
-                continue;
-            }
-            let c = curve_of(e)?;
-            let ivl = c.natural_interval();
-            // a seam that meets the cap at an edge's end splits it between two edges (below): its
-            // drop there can round to inside the edge and cut a piece of no length off it
-            let ends = [
-                c.evaluate_point(env.k, ivl.min())?,
-                c.evaluate_point(env.k, ivl.max())?,
-            ];
-            if ends.iter().any(|p| p.distance(cap.seam_point) <= tol) {
-                continue;
-            }
-            let d = c.drop_point(
-                env.k,
-                &ivl,
-                cap.seam_point,
-                None,
-                tol,
-                None,
-                SolverOperation::Minimize,
-            )?;
-            let inside = d.success
-                && d.distance <= tol
-                && d.parameter > ivl.min()
-                && d.parameter < ivl.max();
-            if inside {
-                cut = Some((i, c, d.parameter));
-                break;
-            }
-        }
-        // Not upstream (#34108): W is where a side edge ends, the corner's vertex (a notch
-        // between two end faces) or the end of the first of two side edges (an end face that runs
-        // on into the next, `nx1_end::run_on`): the cap is split there, that edge whole on one side
-        if cut.is_none() {
-            for (i, &e) in loop_edges.iter().enumerate() {
-                if env.pseudo.fillet_edge(e)?.edge_type == FilletEdgeType::FilletXSideFace {
-                    continue;
-                }
-                let Some(end) = edge::end_vertex(env.pseudo.brep(), e)? else {
-                    continue;
-                };
-                if env.pseudo.vertex_point(end)?.distance(cap.seam_point) <= tol {
-                    let c = curve_of(e)?;
-                    let t_end = c.natural_interval().max();
-                    cut = Some((i, c, t_end));
-                    break;
-                }
-            }
-        }
-        // the seam does not meet the cap's side edges
-        let (cut_at, cut_curve, t_w) =
-            cut.ok_or_else(|| patch_miss(OP, CornerPatchMiss::SeamPointOffSideEdges))?;
-        let ivl = cut_curve.natural_interval();
-        let at_end = t_w >= ivl.max();
-        let mut head = cut_curve.copy(env.k)?;
-        if !at_end {
-            head.trim(
-                env.k,
-                &mut Extent1d::from_min_max(ivl.min(), t_w),
-                TrimMode::Notify,
-            )?;
-        }
-        let tail = if at_end {
-            None
-        } else {
-            let mut tail = cut_curve;
-            tail.trim(
-                env.k,
-                &mut Extent1d::from_min_max(t_w, ivl.max()),
-                TrimMode::Notify,
-            )?;
-            Some(tail)
-        };
-        let s_point = env.pseudo.vertex_point(cap.split_vertex)?;
-        let w_point = head.evaluate_point(env.k, head.natural_interval().max())?;
-        // first part: S, the edges up to the cut, the head, then W back to S; second: S to W,
-        // the tail, the rest
-        let mut first: Vec<Curve> = Vec::new();
-        let mut rest: Vec<Curve> = Vec::new();
-        let mut first_faces = Vec::new();
-        for (i, &e) in loop_edges.iter().enumerate() {
             let fe = env.pseudo.fillet_edge(e)?;
-            let rib_face = (fe.edge_type == FilletEdgeType::FilletXSideFace)
-                .then_some(fe.orig_face)
-                .flatten();
-            match i.cmp(&cut_at) {
-                core::cmp::Ordering::Less => {
-                    first.push(curve_of(e)?);
-                    first_faces.extend(rib_face);
-                }
-                core::cmp::Ordering::Equal => {}
-                core::cmp::Ordering::Greater => rest.push(curve_of(e)?),
-            }
+            let rib = fe.edge_type == FilletEdgeType::FilletXSideFace;
+            sides.push(CapSide {
+                curve: c,
+                end: p1,
+                side_edge: !rib,
+                rib_face: rib.then_some(fe.orig_face).flatten(),
+            });
         }
-        // the seam's two sides, with their NURBS forms: the End's definition keeps them
-        let seam_side = |from: Point3, to: Point3| -> Result<Curve> {
-            let mut line = Line::from_points(from, to, 3);
-            line.make_nurb()?;
-            Ok(Curve::from(line))
+        let inner_part = match self.inner_cap {
+            Some(cap) => {
+                let pair = [surface_of(cap.end_face)?, surface_of(cap.wall)?];
+                let part = self.cut_at_inner_corner(env, &loop_edges, &mut sides, cap, pair)?;
+                Some((part, cap.wall))
+            }
+            None => None,
         };
-        first.push(head.copy(env.k)?);
-        first.push(seam_side(w_point, s_point)?);
-        let mut second: Vec<Curve> = vec![seam_side(s_point, w_point)?];
-        second.extend(tail);
-        second.extend(rest);
-        let first_on_end = first_faces.contains(&cap.end_face);
-        let (end_part, wall_part) = if first_on_end {
-            (first, second)
-        } else {
-            (second, first)
+        let mut loops = match (self.seam_cap, self.inner_cap) {
+            (Some(cap), _) => {
+                let split = env.pseudo.vertex_point(cap.split_vertex)?;
+                let [end_part, wall_part] = self.cut_along_seam(env.k, &sides, cap, split)?;
+                vec![(end_part, cap.end_face), (wall_part, cap.wall)]
+            }
+            (None, Some(cap)) => {
+                let curves = sides.into_iter().map(|side| side.curve).collect();
+                vec![(curves, cap.end_face)]
+            }
+            (None, None) => Vec::new(),
         };
-        // both parts are prepared before either face is made, so a part that cannot be
+        loops.extend(inner_part);
+        // the parts are prepared before any face is made, so a part that cannot be
         // oriented leaves no half cap in the fillet brep
         let mut parts = Vec::new();
-        for (curves, surface) in [(end_part, end_surface), (wall_part, wall_surface)] {
+        for (curves, face) in loops {
+            let surface = surface_of(face)?;
             let mut net = surface.copy_and_add_analytics(env.k)?;
             keep_end_definition_of(env.k, &curves, surface, &mut net)?;
             // the loop's sense: its Newell normal over points along each side (a side's end
@@ -3356,7 +3305,7 @@ impl FilletCorner {
                 return Err(SolidError::blend(
                     OP,
                     BlendFailure::Defect {
-                        why: "each part of a seam cap holds a seam side and a piece of the cut \
+                        why: "each part of a divided cap holds a cut and a piece of the rib or a \
                               side edge, four points along each",
                     },
                 ));
@@ -3387,6 +3336,220 @@ impl FilletCorner {
             self.surfaces.push(net);
         }
         Ok(())
+    }
+
+    /// Not upstream (solidcore#3750): cuts the piece on the wall behind an inner corner off the
+    /// cap's loop `sides` (one for each of `loop_edges`): the rib's piece on the wall and the piece
+    /// of the inner corner's edge after or before it, closed by the curve where `surfaces`, the end
+    /// face's and the wall's, meet between the two vertices of `cap`. That curve takes their place
+    /// in `sides`. At the inner corner's edge it is tangent to that edge, as the end face is to the
+    /// face the edge bounds, which tells its way round a closed section.
+    ///
+    /// # Errors
+    /// `SM_ERR` where the two are not next to each other in the loop
+    /// ([`CornerInput::SeamCapLoopOpen`]) or the surfaces meet in no curve; those of the
+    /// intersection and the curve's reversal.
+    fn cut_at_inner_corner(
+        &self,
+        env: &mut CornerPatchEnv<'_, '_>,
+        loop_edges: &[EdgeId],
+        sides: &mut Vec<CapSide>,
+        cap: InnerCap,
+        surfaces: [&Surface; 2],
+    ) -> Result<Vec<Curve>> {
+        const OP: &str = OP_END_PATCH;
+        let open = || {
+            corner_input(
+                OP,
+                CornerInput::SeamCapLoopOpen,
+                Some(EntityRef::Vertex(cap.split_vertex)),
+                SM_ERR,
+            )
+        };
+        let rib = sides
+            .iter()
+            .position(|side| side.rib_face == Some(cap.wall))
+            .ok_or_else(open)?;
+        let &rib_edge = loop_edges.get(rib).ok_or_else(open)?;
+        let from_split = edge::start_vertex(env.pseudo.brep(), rib_edge)? == Some(cap.split_vertex);
+        let first = if from_split {
+            rib
+        } else {
+            rib.checked_sub(1).ok_or_else(open)?
+        };
+        let (Some(a), Some(b)) = (sides.get(first), sides.get(first + 1)) else {
+            return Err(open());
+        };
+        let rail_end = a.end;
+        let mut wall_part = vec![a.curve.copy(env.k)?, b.curve.copy(env.k)?];
+        let [split, corner] = [
+            env.pseudo.vertex_point(cap.split_vertex)?,
+            env.pseudo.vertex_point(cap.corner_vertex)?,
+        ];
+        let end = if from_split { corner } else { split };
+        if b.end != end {
+            return Err(open());
+        }
+        let mut heading = rail_end - corner;
+        let options = SrfSrfOptions {
+            closed_by_start_direction: true,
+            ..SrfSrfOptions::default()
+        };
+        let [end_surface, wall_surface] = surfaces;
+        let met = srf_srf_intersection(
+            env.k,
+            Some(corner),
+            Some(split),
+            Some(&mut heading),
+            None,
+            end_surface,
+            wall_surface,
+            self.approx_tol_3d,
+            self.tangency_tol_radians,
+            options,
+        )?;
+        let to_split = met
+            .curve_3d
+            .ok_or_else(|| patch_miss(OP, CornerPatchMiss::FaceNotMade))?;
+        let mut to_corner = to_split.copy(env.k)?;
+        let ivl = to_corner.natural_interval();
+        to_corner.reverse_parameterization(env.k, &ivl)?;
+        let (along, back) = if from_split {
+            (to_corner, to_split)
+        } else {
+            (to_split, to_corner)
+        };
+        wall_part.push(back);
+        let cut = CapSide {
+            curve: along,
+            end,
+            side_edge: false,
+            rib_face: None,
+        };
+        sides.splice(first..=first + 1, [cut]);
+        Ok(wall_part)
+    }
+
+    /// Not upstream (#10876): cuts the cap's loop `sides`, from S at `split` on, along the seam's
+    /// line from S to W, where the seam meets the side edge running through it (that edge
+    /// split at W's drop): the part with the rib's piece on the end face, then the one on the wall.
+    /// The seam's line is the segment S W (both on the line through W parallel to the axis, the
+    /// seam's own line).
+    ///
+    /// # Errors
+    /// `SM_ERR` where W does not drop onto a side edge within the tolerance
+    /// ([`CornerPatchMiss::SeamPointOffSideEdges`]); those of the drops, trims and evaluations.
+    fn cut_along_seam(
+        &self,
+        k: &Kernel,
+        sides: &[CapSide],
+        cap: SeamCap,
+        split: Point3,
+    ) -> Result<[Vec<Curve>; 2]> {
+        const OP: &str = OP_END_PATCH;
+        let tol = self.approx_tol_3d;
+        // the side edge through W, and W's parameter on it
+        let mut cut = None;
+        for (i, side) in sides.iter().enumerate().filter(|(_, side)| side.side_edge) {
+            let c = &side.curve;
+            let ivl = c.natural_interval();
+            // a seam that meets the cap at an edge's end splits it between two edges (below): its
+            // drop there can round to inside the edge and cut a piece of no length off it
+            let ends = [
+                c.evaluate_point(k, ivl.min())?,
+                c.evaluate_point(k, ivl.max())?,
+            ];
+            if ends.iter().any(|p| p.distance(cap.seam_point) <= tol) {
+                continue;
+            }
+            let d = c.drop_point(
+                k,
+                &ivl,
+                cap.seam_point,
+                None,
+                tol,
+                None,
+                SolverOperation::Minimize,
+            )?;
+            let inside = d.success
+                && d.distance <= tol
+                && d.parameter > ivl.min()
+                && d.parameter < ivl.max();
+            if inside {
+                cut = Some((i, c.copy(k)?, d.parameter));
+                break;
+            }
+        }
+        // Not upstream (#34108): W is where a side edge ends, the corner's vertex (a notch
+        // between two end faces) or the end of the first of two side edges (an end face that runs
+        // on into the next, `nx1_end::run_on`): the cap is split there, that edge whole on one side
+        if cut.is_none() {
+            for (i, side) in sides.iter().enumerate().filter(|(_, side)| side.side_edge) {
+                if side.end.distance(cap.seam_point) <= tol {
+                    let c = side.curve.copy(k)?;
+                    let t_end = c.natural_interval().max();
+                    cut = Some((i, c, t_end));
+                    break;
+                }
+            }
+        }
+        // the seam does not meet the cap's side edges
+        let (cut_at, cut_curve, t_w) =
+            cut.ok_or_else(|| patch_miss(OP, CornerPatchMiss::SeamPointOffSideEdges))?;
+        let ivl = cut_curve.natural_interval();
+        let at_end = t_w >= ivl.max();
+        let mut head = cut_curve.copy(k)?;
+        if !at_end {
+            head.trim(
+                k,
+                &mut Extent1d::from_min_max(ivl.min(), t_w),
+                TrimMode::Notify,
+            )?;
+        }
+        let tail = if at_end {
+            None
+        } else {
+            let mut tail = cut_curve;
+            tail.trim(
+                k,
+                &mut Extent1d::from_min_max(t_w, ivl.max()),
+                TrimMode::Notify,
+            )?;
+            Some(tail)
+        };
+        let w_point = head.evaluate_point(k, head.natural_interval().max())?;
+        // first part: S, the edges up to the cut, the head, then W back to S; second: S to W,
+        // the tail, the rest
+        let mut first: Vec<Curve> = Vec::new();
+        let mut rest: Vec<Curve> = Vec::new();
+        let mut first_faces = Vec::new();
+        for (i, side) in sides.iter().enumerate() {
+            match i.cmp(&cut_at) {
+                core::cmp::Ordering::Less => {
+                    first.push(side.curve.copy(k)?);
+                    first_faces.extend(side.rib_face);
+                }
+                core::cmp::Ordering::Equal => {}
+                core::cmp::Ordering::Greater => rest.push(side.curve.copy(k)?),
+            }
+        }
+        // the seam's two sides, with their NURBS forms: the End's definition keeps them
+        let seam_side = |from: Point3, to: Point3| -> Result<Curve> {
+            let mut line = Line::from_points(from, to, 3);
+            line.make_nurb()?;
+            Ok(Curve::from(line))
+        };
+        first.push(head);
+        first.push(seam_side(w_point, split)?);
+        let mut second: Vec<Curve> = vec![seam_side(split, w_point)?];
+        second.extend(tail);
+        second.extend(rest);
+        let first_on_end = first_faces.contains(&cap.end_face);
+        Ok(if first_on_end {
+            [first, second]
+        } else {
+            [second, first]
+        })
     }
 }
 

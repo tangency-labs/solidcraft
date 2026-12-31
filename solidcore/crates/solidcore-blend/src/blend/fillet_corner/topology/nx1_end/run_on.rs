@@ -16,8 +16,15 @@
 //! S' is in closed form: the round of a straight edge between two planes is a cylinder, and a line
 //! meets a cylinder in a quadratic. Which End is built is read off the geometry before the trace:
 //! W lies on the strip of S that the round takes off ([`run_on_seam`]), and the rail on the round's
-//! other face G stays on G up to F run on ([`rail_stays_on_face`]). Where G stops short of that, at
-//! the inner corner of a narrow slot, the round has no such End and is as before.
+//! other face G stays on G up to F run on ([`rail_end`]).
+//!
+//! In a narrow slot G stops short of that, at the slot's inner corner: an edge N, concave, with the
+//! slot's next wall K behind it. The rail then ends on N, and the End lies on K, run on into the
+//! part, up to where K meets F run on, at the point T of all three ([`past_inner_corner`]). F's foot
+//! on G and the rail both end on N, and what G keeps is in two parts. The cap has a third face, on
+//! K, between the rib, N and the curve where F and K meet
+//! ([`FilletCorner::inner_cap`](crate::blend::fillet_corner::p3::FilletCorner)). This holds for a
+//! small round too, whose rail on S ends on F's foot.
 //!
 //! Not upstream. No recursion.
 
@@ -25,6 +32,7 @@ use super::{cylinder_of, tangent_leaving, turned_back_vertex, TurnedBack};
 use crate::blend::blend_corner::end::side_edgeuse_across_end_face_run_on;
 use crate::blend::blend_corner::rollover::SeamEnd;
 use crate::blend::fillet_geom::p1::{FilletBrep, FilletCornerId, FilletEdgeType};
+use crate::blend::fillet_overflow::outward_plane;
 use crate::blend::fillet_solver::p1::{
     FilletSolver, FilletSurfaceGenerator, FilletSurfaceGeneratorType,
 };
@@ -78,38 +86,51 @@ impl Round {
     /// Where the line from `from` along the unit `along` first meets the round, strictly between
     /// its rails by more than `tol`; `None` where it does not, or only within `tol` of `from`.
     ///
-    /// With `w` and `a` the parts of `from - centre` and `along` square to the axis, the line's
-    /// point at `t` is on the cylinder where `|w + t a| = radius`. `from` is outside it, so the
-    /// first root ahead is the nearer one, taken in the form without cancellation.
     fn first_crossing(&self, from: Point3, along: Vec3, tol: f64) -> Option<Point3> {
-        let (w, a) = (self.across(from - self.centre), self.across(along));
-        let (aa, half_b) = (a.dot(a), w.dot(a));
-        // (as a product: near a rail the squares' difference would lose the gap)
-        let gap = w.length() - self.radius;
-        let c = gap * (gap + 2.0 * self.radius);
-        // ahead of `from`, outside and towards the axis
-        let closing = c > 0.0 && half_b < 0.0;
-        if !closing {
-            return None;
-        }
-        let disc = half_b * half_b - aa * c;
-        if disc.is_nan() || disc <= 0.0 {
-            return None;
-        }
-        let t = c / (disc.sqrt() - half_b);
-        if t.is_nan() || t <= tol {
+        let t = entry([self.centre, from], self.axis, along, self.radius)?;
+        if t <= tol {
             return None;
         }
         let at = from + along * t;
+        self.is_between_rails(at, tol).then_some(at)
+    }
+
+    /// Whether `at`, a point of the cylinder, lies between the round's rails by more than `tol`.
+    fn is_between_rails(&self, at: Point3, tol: f64) -> bool {
         let [first, second] = self.contacts.map(|p| self.across(p - self.centre));
         let q = self.across(at - self.centre);
         let n = first.cross(second);
-        let between = first.cross(q).dot(n) > 0.0
+        first.cross(q).dot(n) > 0.0
             && q.cross(second).dot(n) > 0.0
             && q.distance(first) > tol
-            && q.distance(second) > tol;
-        between.then_some(at)
+            && q.distance(second) > tol
     }
+}
+
+/// How far along the unit `along` the line from `from`, a point outside the cylinder about `axis`
+/// through `centre`, enters it; `None` where it does not.
+///
+/// With `w` and `a` the parts of `from - centre` and `along` square to the axis, the line's
+/// point at `t` is on the cylinder where `|w + t a| = radius`. `from` is outside it, so the
+/// first root ahead is the nearer one, taken in the form without cancellation.
+fn entry([centre, from]: [Point3; 2], axis: Vec3, along: Vec3, radius: f64) -> Option<f64> {
+    let across = |v: Vec3| v - axis * v.dot(axis);
+    let (w, a) = (across(from - centre), across(along));
+    let (aa, half_b) = (a.dot(a), w.dot(a));
+    // (as a product: near the cylinder the squares' difference would lose the gap)
+    let gap = w.length() - radius;
+    let c = gap * (gap + 2.0 * radius);
+    // ahead of `from`, outside and towards the axis
+    let closing = c > 0.0 && half_b < 0.0;
+    if !closing {
+        return None;
+    }
+    let disc = half_b * half_b - aa * c;
+    if disc.is_nan() || disc <= 0.0 {
+        return None;
+    }
+    let t = c / (disc.sqrt() - half_b);
+    (!t.is_nan()).then_some(t)
 }
 
 /// An End split across the seam its end face runs on over ([`run_on_seam`]).
@@ -119,6 +140,42 @@ pub(super) struct RunOn {
     pub(super) seam: SeamEnd,
     /// The edge between S and H, which the rail on S ends on.
     pub(super) foot: EdgeId,
+}
+
+/// An End past an inner corner of the face G one rail runs on ([`past_inner_corner`]).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct InnerCorner {
+    /// The inner corner's edge N, which the rail on G ends on, and its use on G.
+    pub(super) edge: EdgeId,
+    pub(super) on_face: EdgeuseId,
+    /// The wall K across N.
+    pub(super) wall: FaceId,
+    /// Where F's foot on G, run on, ends on N.
+    pub(super) at: Point3,
+    /// T, where the round, F and K meet.
+    pub(super) split: Point3,
+}
+
+/// How an End leaves the one end face it would lie on alone: over the seam that face runs on
+/// across, over an inner corner of the other rail's face, or both. Neither: the End is on it alone.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct EndPast {
+    pub(super) run_on: Option<RunOn>,
+    pub(super) inner: Option<InnerCorner>,
+}
+
+/// Where the rail on the round's face G ends.
+enum RailEnd {
+    /// On the line of the tangent seam between G and the end face run on.
+    OnSeam,
+    /// Before that, on the edge N of G: the seam's line meets N at `at`, the rail at `rail`.
+    OnEdge {
+        edge: EdgeId,
+        at: Point3,
+        rail: Point3,
+    },
+    /// Neither is proved.
+    Unproved,
 }
 
 /// The two edges of the cap along S, from `ends[0]` to `ends[1]` through W: each on one of the
@@ -214,19 +271,20 @@ fn edge_keeps_off(
     Ok(false)
 }
 
-/// Whether the rail of `round` on the plane G (`face`) stays on G up to its end, where it meets the
-/// line of the tangent seam `seam` between G and the end face run on past the corner's vertex
-/// `vertex`: `end_face` holds that line up to there, and no edge of G is on the line from the vertex
-/// to that end, or on the rail from the vertex's section to it where it runs past that, each proved
-/// ([`edge_keeps_off`]).
+/// Where the rail of `round` on the plane G (`face`) ends ([`RailEnd`]): on the line of the tangent
+/// seam `seam` between G and the end face, run on past the corner's vertex `vertex`, where
+/// `end_face` holds that line up to there, and no edge of G is on the line from the vertex to that
+/// end, or on the rail from the vertex's section to it where it runs past that, each proved
+/// ([`edge_keeps_off`]). Where a straight edge of G crosses both ([`crossed_by`]) and every other
+/// edge keeps off them up to there, on that edge.
 /// Of G's two edges at the vertex, the round's own edge `blended` is a line there that the rail
-/// is parallel to, and the seam lies behind the vertex. `false` where the rail does not meet the line
-/// past the vertex, or a proof fails.
+/// is parallel to, and the seam lies behind the vertex. Unproved where the rail does not meet the
+/// line past the vertex, or a proof fails.
 ///
 /// # Errors
 /// Those of the topology queries and the evaluations; a cancellation.
 #[allow(clippy::too_many_arguments)] // the round, its face and the corner there
-fn rail_stays_on_face(
+fn rail_end(
     k: &Kernel,
     target: &Brep,
     round: &Round,
@@ -234,9 +292,9 @@ fn rail_stays_on_face(
     [blended, seam]: [EdgeId; 2],
     vertex: VertexId,
     tol: f64,
-) -> Result<bool> {
+) -> Result<RailEnd> {
     let Some(Ok(past)) = tangent_leaving(k, target, seam, vertex)?.map(|t| (-t).unitize()) else {
-        return Ok(false);
+        return Ok(RailEnd::Unproved);
     };
     let from = target.vertex(vertex)?.point;
     // G holds the axis's direction, the rail and the seam: the seam's part square to the axis
@@ -245,19 +303,19 @@ fn rail_stays_on_face(
     let (off, to_rail) = (round.across(past), round.across(rail - from));
     let reach = to_rail.dot(off) / off.dot(off);
     if !(reach > tol && reach.is_finite()) {
-        return Ok(false);
+        return Ok(RailEnd::Unproved);
     }
     let end = from + past * reach;
     let Ok(normal) = round.axis.cross(off).unitize() else {
-        return Ok(false);
+        return Ok(RailEnd::Unproved);
     };
     if !continuation_holds(target, end_face, from, end, tol)? {
-        return Ok(false);
+        return Ok(RailEnd::Unproved);
     }
     // on an end face that leans back over the edge the rail ends before the vertex's section, where
     // the rails' own judgement holds
     let Some(into) = tangent_leaving(k, target, blended, vertex)? else {
-        return Ok(false);
+        return Ok(RailEnd::Unproved);
     };
     let runs_past = (end - from).dot(into) < 0.0;
     let behind = edge::curve(target, seam)?
@@ -267,20 +325,205 @@ fn rail_stays_on_face(
                 .all(|&(p, error)| (p - from).dot(past) - error <= tol)
         });
     if !behind {
-        return Ok(false);
+        return Ok(RailEnd::Unproved);
     }
+    // the seam's line and the rail past the vertex's section
+    let paths = [[from, end], [from + to_rail, end]];
+    let mut near = Vec::new();
     for e in crate::topology::face::p4::edges(target, face, None, false, None)? {
         k.check_cancelled(OP)?;
         if e == blended || e == seam {
             continue;
         }
-        if !edge_keeps_off(target, e, [from, end], normal, tol)?
-            || (runs_past && !edge_keeps_off(target, e, [from + to_rail, end], normal, tol)?)
-        {
-            return Ok(false);
+        // (the second only where the rail runs past that section)
+        for &path in paths.iter().take(1 + usize::from(runs_past)) {
+            if !edge_keeps_off(target, e, path, normal, tol)? {
+                near.push(e);
+                break;
+            }
         }
     }
-    Ok(true)
+    if near.is_empty() {
+        return Ok(RailEnd::OnSeam);
+    }
+    if !runs_past {
+        return Ok(RailEnd::Unproved);
+    }
+    for &e in &near {
+        let Some([at, rail]) = crossed_by(target, e, [from, from + to_rail], end, normal, tol)?
+        else {
+            continue;
+        };
+        let mut clear = true;
+        for &other in near.iter().filter(|&&other| other != e) {
+            clear = clear
+                && edge_keeps_off(target, other, [from, at], normal, tol)?
+                && edge_keeps_off(target, other, [from + to_rail, rail], normal, tol)?;
+        }
+        if clear {
+            return Ok(RailEnd::OnEdge { edge: e, at, rail });
+        }
+    }
+    Ok(RailEnd::Unproved)
+}
+
+/// Where the straight edge `e` of a plane face of unit normal `normal` crosses the segments of that
+/// plane from each of `starts` to their common end `end`, both strictly inside it and them by more
+/// than `tol`, and further than that from each other. `None` where it does not, or is not proved
+/// straight within `tol` by its curve's hull.
+///
+/// # Errors
+/// Those of the topology queries.
+fn crossed_by(
+    target: &Brep,
+    e: EdgeId,
+    starts: [Point3; 2],
+    end: Point3,
+    normal: Vec3,
+    tol: f64,
+) -> Result<Option<[Point3; 2]>> {
+    let (Some(v0), Some(v1)) = edge::start_end_vertices(target, e)? else {
+        return Ok(None);
+    };
+    let (a, b) = (target.vertex(v0)?.point, target.vertex(v1)?.point);
+    let length = a.distance(b);
+    let Ok(along) = (b - a).unitize() else {
+        return Ok(None);
+    };
+    let straight = edge::curve(target, e)?
+        .and_then(|c| c.piece_hull_points(&edge::interval(target, e).ok()?))
+        .is_some_and(|hull| {
+            hull.iter()
+                .all(|&(p, error)| (p - a).cross(along).length() + error <= tol)
+        });
+    if !straight {
+        return Ok(None);
+    }
+    let across = normal.cross(along);
+    let mut found = [a; 2];
+    for (at, start) in found.iter_mut().zip(starts) {
+        let span = end - start;
+        let t = (a - start).dot(across) / span.dot(across);
+        let inside = t * span.length() > tol && (1.0 - t) * span.length() > tol;
+        *at = start + span * t;
+        let on = (*at - a).dot(along);
+        // (a line along the edge gives no finite place, and fails the tests)
+        if !(inside && on > tol && length - on > tol) {
+            return Ok(None);
+        }
+    }
+    let [first, second] = found;
+    Ok((first.distance(second) > tol).then_some(found))
+}
+
+/// The End of `round` past the inner corner N (`edge`) of the plane G (`face`), its rail there
+/// ending on N at `rail` and the foot on G of the end face F, a cylinder, run on, at `at`
+/// ([`InnerCorner`]). K, across N, is a plane, and N is concave: beyond it the part is solid, and
+/// the End on K keeps it. K lies behind all the rest of the End, by more than `tol`: the points
+/// `reached` of it, and F's foot on S, `foot`.
+///
+/// T is the one point of the three surfaces between N and the rest. In the plane K, square to N,
+/// F's section leaves N at `at` tangent to it (F touches G there) and the round's at `rail` tangent
+/// to it, each bending away from N towards the other. So from `at` to `rail` F's distance from N
+/// only grows and the round's only shrinks, and they are equal once: found by halving.
+///
+/// # Errors
+/// Those of the topology queries, the concavity test and the plane's reading; a cancellation.
+#[allow(clippy::too_many_arguments)] // the round, its crossing and the faces there
+fn past_inner_corner(
+    k: &Kernel,
+    target: &mut Brep,
+    round: &Round,
+    [face, end_face]: [FaceId; 2],
+    edge: EdgeId,
+    [at, rail]: [Point3; 2],
+    reached: &[Point3],
+    foot: EdgeId,
+    tol: f64,
+) -> Result<Option<InnerCorner>> {
+    let faces = edge::faces(target, edge, None)?;
+    let [a, b] = faces.as_slice() else {
+        return Ok(None);
+    };
+    let wall = if *a == face { *b } else { *a };
+    let plane = target
+        .face(wall)?
+        .surface
+        .as_ref()
+        .is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_)));
+    let Some(f) = target
+        .face(end_face)?
+        .surface
+        .as_ref()
+        .and_then(cylinder_of)
+    else {
+        return Ok(None);
+    };
+    if wall == face || !plane || !is_concave_edge(k, target, edge)? {
+        return Ok(None);
+    }
+    let Some(on_face) = edge::edgeuse_of_face(target, edge, Some(face))? else {
+        return Ok(None);
+    };
+    let (origin, outward) = outward_plane(k, target, wall)?;
+    let before = |p: Point3, error: f64| (p - origin).dot(outward) - error > tol;
+    let foot_before = edge::curve(target, foot)?
+        .and_then(|c| c.piece_hull_points(&edge::interval(target, foot).ok()?))
+        .is_some_and(|hull| hull.iter().all(|&(p, error)| before(p, error)));
+    if !foot_before || !reached.iter().all(|&p| before(p, 0.0)) {
+        return Ok(None);
+    }
+    // square to N in K, into the part
+    let along = rail - at;
+    let Ok(square) = outward.cross(along).unitize() else {
+        return Ok(None);
+    };
+    let into = if square.dot(round.centre - rail) > 0.0 {
+        square
+    } else {
+        -square
+    };
+    let to_round = |p| entry([round.centre, p], round.axis, into, round.radius);
+    let to_end_face = |p| entry([f.origin, p], f.axis, into, f.radius);
+    let (mut low, mut high) = (0.0_f64, 1.0_f64);
+    let mut split = None;
+    // (each step halves the interval: the doubles between 0 and 1 are used up before the bound)
+    for _ in 0..64 {
+        let middle = 0.5 * (low + high);
+        if middle <= low || middle >= high {
+            break;
+        }
+        let p = at + along * middle;
+        let round_first = match (to_round(p), to_end_face(p)) {
+            (Some(r), Some(e)) => {
+                split = Some(p + into * r);
+                r < e
+            }
+            // the line passes F by, still in front of it, or the round
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => return Ok(None),
+        };
+        if round_first {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    let Some(split) = split else {
+        return Ok(None);
+    };
+    let meets = f.holds_segment(split, split, tol)
+        && round.is_between_rails(split, tol)
+        && split.distance(at) > tol
+        && split.distance(rail) > tol;
+    Ok(meets.then_some(InnerCorner {
+        edge,
+        on_face,
+        wall,
+        at,
+        split,
+    }))
 }
 
 /// Whether the surface of `face`, run on as itself, holds the segment from `a` to `b` within
@@ -297,37 +540,34 @@ fn continuation_holds(target: &Brep, face: FaceId, a: Point3, b: Point3, tol: f6
     Ok(cylinder_of(surface).is_some_and(|c| c.holds_segment(a, b, tol)))
 }
 
-/// Where the End of the round of `filleted` at `vertex` is split, its rail on `side`'s face S
-/// passing W, the far end of the side edge between S and the end face F ([`RunOn`], the
-/// seam's wall the face H that F runs on into). `None` wherever the End is not that one:
-/// - the blend is a round of one radius of a convex straight edge between two planes;
-/// - three edges meet at W, F runs on smoothly into H across one, the seam, and S meets H at a
-///   sharp edge ([`side_edgeuse_across_end_face_run_on`], which the rail's search follows), whose
-///   other end the round leaves on S, so the rail ends on it;
-/// - W is on the strip of S the round takes off, by more than `tol`: nearer, the rail ends
-///   at W and the End is on F alone, and beyond, on the side edge;
-/// - the round meets the seam's line past W between its rails, and F and H run on along it;
-/// - the rail on the round's other face stays on that face up to its end, on the edge
-///   `tangent_seam` between that face and F run on ([`rail_stays_on_face`]).
+/// The round a solver rolls on, and its edge's surroundings at the corner.
+struct RoundAt {
+    round: Round,
+    /// A point of the round's edge.
+    on_edge: Point3,
+    /// The round's edge, and the side edge between S and the end face.
+    blended: EdgeId,
+    side_edge: EdgeId,
+    /// S and G.
+    faces: [FaceId; 2],
+}
+
+/// The round of `filleted` in closed form, its first contact on the face S that the side edge of
+/// `side` bounds beside `end_face`: a round of one radius of a convex straight edge between two
+/// planes, neither rail rolled off its face. `None` for every other blend.
 ///
 /// # Errors
-/// Those of the topology walks, the convexity and tangency tests and the closed form's evaluations
-/// and drops; a cancellation.
-// one decision, its conditions in order
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-pub(super) fn run_on_seam(
+/// Those of the topology walks, the convexity test and the closed form's evaluations and drops.
+fn round_at(
     k: &Kernel,
     target: &mut Brep,
     solver: &FilletSolver,
     filleted: EdgeuseId,
-    vertex: VertexId,
     end_face: FaceId,
-    tangent_seam: EdgeId,
     side: EdgeuseId,
-    tangency_tol_deg: f64,
     tol: f64,
-) -> Result<Option<RunOn>> {
-    let round = solver
+) -> Result<Option<RoundAt>> {
+    let circular = solver
         .fsg
         .as_ref()
         .map(FilletSurfaceGenerator::fillet_surface_generator_type)
@@ -339,7 +579,7 @@ pub(super) fn run_on_seam(
     // a rail that rolled off its face is no contact of the ball between the two planes
     let rolled = solver.rolled_faces.iter().any(Option::is_some)
         || solver.rolled_edges.iter().any(Option::is_some);
-    if !round
+    if !circular
         || rolled
         || edge::is_closed(target, side_edge)?
         || is_concave_edge(k, target, blended)?
@@ -360,18 +600,144 @@ pub(super) fn run_on_seam(
     let (Some(f0), Some(f1)) = (eu1::face(target, u0)?, eu1::face(target, u1)?) else {
         return Ok(None);
     };
-    let rail = match (f0 == rail_face, f1 == rail_face) {
-        (true, false) => 0,
-        (false, true) => 1,
+    let other = match (f0 == rail_face, f1 == rail_face) {
+        (true, false) => f1,
+        (false, true) => f0,
         _ => return Ok(None),
     };
-    // W, and H across the seam there
-    let ends = edge::start_end_vertices(target, side_edge)?;
-    let far = match ends {
+    let mut offsets = [0.0; 2];
+    for (i, offset) in offsets.iter_mut().enumerate() {
+        let Some(slot) = solver.surface(i)? else {
+            return Ok(None);
+        };
+        *offset = slot.surface.offset_distance();
+    }
+    let [a, b] = offsets.map(f64::abs);
+    if a.to_bits() != b.to_bits() || !(a > tol && a.is_finite()) {
+        return Ok(None);
+    }
+    let Some(section) = planar_section(k, target, blended, [f0, f1], offsets)? else {
+        return Ok(None);
+    };
+    let [offset0, offset1] = offsets;
+    let (Some(on0), Some(on1)) = (section.contact(0, offset0), section.contact(1, offset1)) else {
+        return Ok(None);
+    };
+    Ok(Some(RoundAt {
+        round: Round {
+            centre: section.m + section.x * section.centre.0 + section.y * section.centre.1,
+            axis: section.d,
+            radius: a,
+            contacts: if f0 == rail_face {
+                [on0, on1]
+            } else {
+                [on1, on0]
+            },
+        },
+        on_edge: section.m,
+        blended,
+        side_edge,
+        faces: [rail_face, other],
+    }))
+}
+
+/// How the End of the round of `filleted` at `vertex` leaves the end face F alone ([`EndPast`]),
+/// `side` the side edge between F and the face S of one rail, `tangent_seam` the edge between F and
+/// the face G of the other. Nothing for every other blend than [`round_at`]'s, and where neither
+/// holds:
+/// - the rail on S passes W, the far end of the side edge, and ends on the foot of the face H that
+///   F runs on into ([`run_on_seam`]). Where W is on the strip of S the round takes off, by more
+///   than `tol`, and that is not proved, nothing is; within `tol` of the rail, the rail ends at W
+///   and the End is on F alone.
+/// - the rail on G ends on an inner corner of G ([`past_inner_corner`]) and not on the tangent
+///   seam run on ([`rail_end`]). Where neither is proved, nothing is.
+///
+/// # Errors
+/// Those of the topology walks, the convexity and tangency tests and the closed form's evaluations
+/// and drops; a cancellation.
+#[allow(clippy::too_many_arguments)] // the corner, as `finish_nx1_end` holds it
+pub(super) fn end_past(
+    k: &Kernel,
+    target: &mut Brep,
+    solver: &FilletSolver,
+    filleted: EdgeuseId,
+    vertex: VertexId,
+    end_face: FaceId,
+    tangent_seam: EdgeId,
+    side: EdgeuseId,
+    tangency_tol_deg: f64,
+    tol: f64,
+) -> Result<EndPast> {
+    let alone = EndPast::default();
+    let Some(at) = round_at(k, target, solver, filleted, end_face, side, tol)? else {
+        return Ok(alone);
+    };
+    let far = match edge::start_end_vertices(target, at.side_edge)? {
         (Some(a), Some(b)) if a == vertex && b != vertex => b,
         (Some(a), Some(b)) if b == vertex && a != vertex => a,
-        _ => return Ok(None),
+        _ => return Ok(alone),
     };
+    let far_point = target.vertex(far)?.point;
+    let mut reached = Vec::new();
+    let run_on = if at.round.takes_off(far_point, at.on_edge, tol) {
+        let Some((run_on, rail)) =
+            run_on_seam(k, target, &at, end_face, side, far, tangency_tol_deg, tol)?
+        else {
+            return Ok(alone);
+        };
+        reached.extend([run_on.seam.split, rail]);
+        Some(run_on)
+    } else if at.round.leaves(far_point, at.on_edge, tol) {
+        None
+    } else {
+        return Ok(alone);
+    };
+    let [_, other] = at.faces;
+    let faces = [other, end_face];
+    let seams = [at.blended, tangent_seam];
+    match rail_end(k, target, &at.round, faces, seams, vertex, tol)? {
+        RailEnd::OnSeam => Ok(EndPast {
+            run_on,
+            inner: None,
+        }),
+        RailEnd::OnEdge { edge, at: on, rail } => {
+            let (round, foot) = (&at.round, at.side_edge);
+            let ends = [on, rail];
+            let inner =
+                past_inner_corner(k, target, round, faces, edge, ends, &reached, foot, tol)?;
+            Ok(if inner.is_some() {
+                EndPast { run_on, inner }
+            } else {
+                alone
+            })
+        }
+        RailEnd::Unproved => Ok(alone),
+    }
+}
+
+/// Where the End of the round `at` is split, its rail on S (the first of its faces) passing W
+/// (`far`), the far end of the side edge between S and the end face F ([`RunOn`], the seam's wall
+/// the face H that F runs on into), and where that rail ends on H's foot. `None` wherever the End
+/// is not that one:
+/// - three edges meet at W, F runs on smoothly into H across one, the seam, and S meets H at a
+///   sharp edge ([`side_edgeuse_across_end_face_run_on`], which the rail's search follows), whose
+///   other end the round leaves on S, so the rail ends on it;
+/// - the round meets the seam's line past W between its rails, and F and H run on along it.
+///
+/// # Errors
+/// Those of the topology walks and the tangency tests.
+#[allow(clippy::too_many_arguments)] // the round and the corner there
+fn run_on_seam(
+    k: &Kernel,
+    target: &mut Brep,
+    at: &RoundAt,
+    end_face: FaceId,
+    side: EdgeuseId,
+    far: VertexId,
+    tangency_tol_deg: f64,
+    tol: f64,
+) -> Result<Option<(RunOn, Point3)>> {
+    let (round, [rail_face, _]) = (&at.round, at.faces);
     let Some(foot) =
         side_edgeuse_across_end_face_run_on(k, target, side, far, rail_face, tangency_tol_deg)?
     else {
@@ -400,73 +766,43 @@ pub(super) fn run_on_seam(
     let Some(Ok(past)) = tangent_leaving(k, target, seam, far)?.map(|t| (-t).unitize()) else {
         return Ok(None);
     };
-    // the round, in closed form
-    let mut offsets = [0.0; 2];
-    for (i, offset) in offsets.iter_mut().enumerate() {
-        let Some(slot) = solver.surface(i)? else {
-            return Ok(None);
-        };
-        *offset = slot.surface.offset_distance();
-    }
-    let [a, b] = offsets.map(f64::abs);
-    if a.to_bits() != b.to_bits() || !(a > tol && a.is_finite()) {
-        return Ok(None);
-    }
-    let Some(section) = planar_section(k, target, blended, [f0, f1], offsets)? else {
-        return Ok(None);
-    };
-    let [offset0, offset1] = offsets;
-    let (Some(on0), Some(on1)) = (section.contact(0, offset0), section.contact(1, offset1)) else {
-        return Ok(None);
-    };
-    let round = Round {
-        centre: section.m + section.x * section.centre.0 + section.y * section.centre.1,
-        axis: section.d,
-        radius: a,
-        contacts: if rail == 0 { [on0, on1] } else { [on1, on0] },
-    };
-    let at = target.vertex(far)?.point;
-    if !round.takes_off(at, section.m, tol) {
-        return Ok(None);
-    }
     // the rail crosses H's foot before that edge ends, so it ends on it
     let foot_end = match edge::start_end_vertices(target, foot_edge)? {
         (Some(a), Some(b)) if a == far && b != far => b,
         (Some(a), Some(b)) if b == far && a != far => a,
         _ => return Ok(None),
     };
-    if !round.leaves(target.vertex(foot_end)?.point, section.m, tol) {
+    let (from, to) = (target.vertex(far)?.point, target.vertex(foot_end)?.point);
+    if !round.leaves(to, at.on_edge, tol) {
         return Ok(None);
     }
-    let Some(split) = round.first_crossing(at, past, tol) else {
+    let (Some(inside), Some(outside)) = (
+        round.inside_rail(from, at.on_edge),
+        round.inside_rail(to, at.on_edge),
+    ) else {
         return Ok(None);
     };
-    let other = if rail == 0 { f1 } else { f0 };
-    let held = continuation_holds(target, end_face, at, split, tol)?
-        && continuation_holds(target, wall, at, split, tol)?
-        && rail_stays_on_face(
-            k,
-            target,
-            &round,
-            [other, end_face],
-            [blended, tangent_seam],
-            vertex,
-            tol,
-        )?;
-    Ok(held.then_some(RunOn {
+    let rail = from + (to - from) * (inside / (inside - outside));
+    let Some(split) = round.first_crossing(from, past, tol) else {
+        return Ok(None);
+    };
+    let held = continuation_holds(target, end_face, from, split, tol)?
+        && continuation_holds(target, wall, from, split, tol)?;
+    let run_on = RunOn {
         seam: SeamEnd {
             vertex: far,
-            at,
+            at: from,
             wall,
             split,
         },
         foot: foot_edge,
-    }))
+    };
+    Ok(held.then_some((run_on, rail)))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Round;
+    use super::{entry, Round};
     use crate::math::{Point3, Vec3};
 
     /// The round of radius 5 of the edge along x between z = 0 (material below) and y = 0
@@ -509,6 +845,20 @@ mod tests {
         assert!(r
             .first_crossing(rail, Vec3::new(0.0, 0.0, -1.0), 1e-6)
             .is_none());
+    }
+
+    #[test]
+    fn a_line_enters_a_cylinder_at_its_nearer_side_or_not_at_all() {
+        let (origin, axis) = (Point3::new(1.0, 2.0, 9.0), Vec3::new(0.0, 0.0, 1.0));
+        let along = Vec3::new(1.0, 0.0, 0.0);
+        let enters = |y: f64, along| entry([origin, Point3::new(-9.0, y, 0.0)], axis, along, 5.0);
+        // 10 in front of the axis: through it at 10 - 5, and 3 beside it at 10 - 4
+        assert!((enters(2.0, along).unwrap() - 5.0).abs() < 1e-14);
+        assert!((enters(5.0, along).unwrap() - 6.0).abs() < 1e-14);
+        // past it, away from it, and from inside it
+        assert!(enters(8.0, along).is_none());
+        assert!(enters(2.0, -along).is_none());
+        assert!(entry([origin, origin], axis, along, 5.0).is_none());
     }
 
     #[test]

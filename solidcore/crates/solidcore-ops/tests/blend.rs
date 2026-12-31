@@ -27817,7 +27817,8 @@ fn narrow_slot_rim_round_takes_off(upright: f64, lean: f64, inner: f64, r: f64) 
         let u = u.min(upright);
         let x = u - upright;
         let half = 0.5 * upright * upright;
-        upright * u - 0.5 * x * det::sqrt((2.0 * upright - u) * u)
+        upright * u
+            - 0.5 * x * det::sqrt((2.0 * upright - u) * u)
             - half * (det::asin(x / upright) + 0.5 * PI)
     };
     let square = det::sqrt(1.0 + lean * lean);
