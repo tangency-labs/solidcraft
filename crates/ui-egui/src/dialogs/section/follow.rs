@@ -75,7 +75,7 @@ pub(in crate::dialogs) fn restore(s: &Session, d: &mut Dialog, saved: u64, plane
     // not move the display snapshot when editing or detaching it.
     *offset = if a.stale {
         let depth = cad_geom::affine::distance_along(plane.origin.into(), frame.normal().into(), frame.origin.into());
-        format!("{depth} mm")
+        crate::length_input::model(&s.doc, depth)
     } else {
         kept
     };

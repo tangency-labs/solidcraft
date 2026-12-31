@@ -1421,6 +1421,43 @@ fn move_sketches(s: &mut Session, p: &Value) -> Result<Value> {
     reply(MoveSketchesResult { sketches: ids, component: to, param_warnings: Vec::new() })
 }
 
+/// What a pattern places the copy `id` from, nearest first: its seed, then that one's seed when
+/// it is itself a copy, up to an occurrence no pattern placed. Empty for anything else.
+fn pattern_chain(seeds: &BTreeMap<u64, u64>, id: u64) -> Vec<u64> {
+    std::iter::successors(Some(id), |at| seeds.get(at).copied().filter(|seed| seed != at)).skip(1).take(seeds.len()).collect()
+}
+
+/// Whether a joint that is not suppressed names the occurrence `id`: the joint solve places it.
+fn jointed(s: &Session, id: u64) -> bool {
+    let ids = BTreeSet::from([id]);
+    s.doc.assembly.joints.iter().any(|j| !j.suppressed && j.uses_any_occurrence(&ids))
+}
+
+/// A copy a component pattern places, as a refusal to move it on its own: the pattern would put it
+/// straight back. A copy moved with what it is placed from (`moving`) goes where that takes it, and
+/// one a joint holds is the joint solve's to place.
+fn placed_by_pattern(s: &Session, id: u64, moving: &BTreeSet<u64>, cmd: &str) -> Result<()> {
+    let chain = pattern_chain(&s.doc.pattern_occurrence_seeds(), id);
+    let Some(&original) = chain.last() else { return Ok(()) };
+    if jointed(s, id) || chain.iter().any(|from| moving.contains(from)) {
+        return Ok(());
+    }
+    let name = |id: u64| s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.name.clone()).unwrap_or_default();
+    Err(bad(cmd, format!("{} is a copy a pattern places: move {} instead, or edit the pattern", name(id), name(original))))
+}
+
+impl Session {
+    /// `paths` without the pattern copies chosen together with what their pattern places them from:
+    /// the pattern takes those along, and moving one as well is refused. For a front end that
+    /// moves several placements with one `occurrence.move` each.
+    pub fn without_carried_copies(&self, paths: Vec<Vec<u64>>) -> Vec<Vec<u64>> {
+        let seeds = self.doc.pattern_occurrence_seeds();
+        let chosen: BTreeSet<u64> = paths.iter().filter_map(|path| path.last().copied()).collect();
+        let carried = |id: u64| !jointed(self, id) && pattern_chain(&seeds, id).iter().any(|from| chosen.contains(from));
+        paths.into_iter().filter(|path| !path.last().is_some_and(|&id| carried(id))).collect()
+    }
+}
+
 /// `occurrence.copy`: one more occurrence of a component, sharing its contents, placed from the
 /// occurrence given or the component's first: at that one's transform, a pending move included,
 /// or with `in_place` where it is in the world.
@@ -1638,6 +1675,7 @@ fn move_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, format!("{} is held in {name} by a rigid group: move {name}, or Unlock Contents (component.unlock) first", o.name)));
     }
     mirror::placed_by_mirror(s, id, cmd)?;
+    placed_by_pattern(s, id, &BTreeSet::new(), cmd)?;
     if p.get("until_contact").is_some_and(|u| !u.is_null()) {
         return move_until_contact(s, p, id, cmd);
     }

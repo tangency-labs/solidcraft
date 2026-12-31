@@ -21,6 +21,8 @@ use crate::model::{Curve, CurveKind, Result, Sketch, SketchBatch, SketchError, i
 /// Points of one link closer than this are merged into one point.
 const MERGE_TOL: f64 = 1e-7;
 
+#[path = "link_earlier.rs"]
+mod earlier;
 #[path = "link_kept.rs"]
 mod kept;
 #[path = "link_loops.rs"]
@@ -1628,6 +1630,64 @@ fn first_use_order(lay: &Layout) -> (Vec<usize>, HashMap<usize, usize>) {
     (order, place)
 }
 
+/// Which of `circles`, all of one size, the circle that was about `centre` is now: the only one, or
+/// the one less than half as far as any other, when none of the `others`, the rest of the circles
+/// of that size that moved, was within twice that distance of it either. Holes that change places
+/// or move far are not told apart.
+fn clearly_nearest(centre: Vec2, circles: &[(usize, Vec2)], others: &[Vec2]) -> Option<usize> {
+    if let ([(only, _)], []) = (circles, others) {
+        return Some(*only);
+    }
+    let (i, at) = *circles.iter().min_by(|x, y| x.1.dist(centre).total_cmp(&y.1.dist(centre)))?;
+    let apart = 2.0 * at.dist(centre);
+    let clear = circles.iter().all(|(j, c)| *j == i || c.dist(centre) > apart) && others.iter().all(|c| c.dist(at) > apart);
+    clear.then_some(i)
+}
+
+/// Which fresh point each of `count` held points is, where `nearest` tells for the ends of the
+/// curves but not for every arc's centre: the centre of a shallow arc moves far when the arc
+/// changes a little (#15447), so it is the centre of the one fresh arc with the same two ends,
+/// turning the same way. `None` when an end is not found, or an arc's ends don't settle its centre.
+fn centres_by_ends(held: &[LCurve], fresh: &[LCurve], count: usize, nearest: impl Fn(usize) -> Option<usize>) -> Option<Vec<usize>> {
+    let mut centre = vec![false; count];
+    for curve in held {
+        if let LCurve::Arc(c, ..) = *curve {
+            *centre.get_mut(c)? = true;
+        }
+    }
+    // A point that is also the end of a curve is placed as one.
+    for curve in held {
+        let own_centre = if let LCurve::Arc(c, ..) = *curve { Some(c) } else { None };
+        for p in curve_points(curve).into_iter().filter(|p| Some(*p) != own_centre) {
+            *centre.get_mut(p)? = false;
+        }
+    }
+    let mut map: Vec<Option<usize>> = Vec::with_capacity(count);
+    for (i, is_centre) in centre.iter().enumerate() {
+        map.push(if *is_centre { None } else { Some(nearest(i)?) });
+    }
+    for curve in held {
+        let LCurve::Arc(c, a, b) = *curve else { continue };
+        if !*centre.get(c)? {
+            continue;
+        }
+        let (a, b) = ((*map.get(a)?)?, (*map.get(b)?)?);
+        let mut centres = fresh.iter().filter_map(|f| match *f {
+            LCurve::Arc(c, x, y) if (x, y) == (a, b) => Some(c),
+            _ => None,
+        });
+        let (Some(found), None) = (centres.next(), centres.next()) else { return None };
+        let slot = map.get_mut(c)?;
+        if slot.is_some_and(|known| known != found) {
+            return None;
+        }
+        *slot = Some(found);
+    }
+    let map: Vec<usize> = map.into_iter().collect::<Option<_>>()?;
+    let mut used = std::collections::BTreeSet::new();
+    map.iter().all(|i| used.insert(*i)).then_some(map)
+}
+
 /// Incidence roles distinguish nearby arc centres, endpoints and hole centres during a
 /// resize. Spatial proximity alone can select a different kind of point in a dense rim.
 fn point_roles(curves: &[LCurve], point_count: usize) -> Vec<[usize; 10]> {
@@ -2101,34 +2161,70 @@ impl Sketch {
         }
         let circles: Vec<usize> = geom.iter().enumerate().filter(|(_, g)| matches!(g, LinkGeom::Circle(..))).map(|(i, _)| i).collect();
         let mut pieces: std::collections::BTreeMap<usize, Vec<LinkGeom>> = std::collections::BTreeMap::new();
-        for g in &groups {
-            let tol = 1e-6 * (1.0 + g.2);
-            let free: Vec<(usize, Vec2, f64)> = circles
-                .iter()
-                .filter(|i| !pieces.contains_key(*i))
-                .filter_map(|i| match geom.get(*i) {
-                    Some(&LinkGeom::Circle(c, r)) => Some((*i, c, r)),
-                    _ => None,
-                })
-                .collect();
-            let one = |hits: Vec<usize>| if let [i] = hits[..] { Some(i) } else { None };
-            // The circle where it was; else the one about the same centre, nearest in size (a
-            // hole made larger); else the only one of the same size (a hole moved); else the
-            // one circle an edge link is.
-            let same_centre = free.iter().filter(|(_, c, _)| c.dist(g.1) <= tol);
-            let at = free
-                .iter()
-                .find(|(_, c, r)| c.dist(g.1) <= tol && (r - g.2).abs() <= tol)
-                .or_else(|| same_centre.min_by(|x, y| (x.2 - g.2).abs().total_cmp(&(y.2 - g.2).abs())))
-                .map(|x| x.0)
-                .or_else(|| one(free.iter().filter(|(_, _, r)| (r - g.2).abs() <= tol).map(|x| x.0).collect()))
-                .or_else(|| if geom.len() == 1 && groups.len() == 1 { circles.first().copied() } else { None });
-            let Some(at) = at else { continue };
-            let Some(&LinkGeom::Circle(c, r)) = geom.get(at) else { continue };
-            let on = |p: Vec2| (p - g.1).normalized().map(|d| c + d * r);
-            let arcs: Option<Vec<LinkGeom>> = g.3.iter().map(|(a, b)| Some(LinkGeom::Arc { c, a: on(*a)?, b: on(*b)? })).collect();
-            if let Some(arcs) = arcs {
-                pieces.entry(at).or_insert(arcs);
+        let mut placed = std::collections::BTreeSet::new();
+        let mut moved: Vec<usize> = (0..groups.len()).collect();
+        // Every circle still about its old centre first, then those that clearly moved, then a circle
+        // that is the only one of its size to have moved: it goes to the nearest hole left over.
+        #[derive(PartialEq)]
+        enum Pass {
+            Stayed,
+            Moved,
+            OnlyOne,
+        }
+        let mut stayed = std::collections::BTreeSet::new();
+        for pass in [Pass::Stayed, Pass::Moved, Pass::OnlyOne] {
+            if pass == Pass::Moved {
+                stayed = pieces.keys().copied().collect();
+            }
+            for k in std::mem::take(&mut moved) {
+                let Some(g) = groups.get(k) else { continue };
+                let tol = 1e-6 * (1.0 + g.2);
+                let free: Vec<(usize, Vec2, f64)> = circles
+                    .iter()
+                    .filter(|i| !pieces.contains_key(*i))
+                    .filter_map(|i| match geom.get(*i) {
+                        Some(&LinkGeom::Circle(c, r)) => Some((*i, c, r)),
+                        _ => None,
+                    })
+                    .collect();
+                // The circle where it was; else the one about the same centre, nearest in size (a
+                // hole made larger); else the only one of the same size (a hole moved), or of
+                // several the clearly nearest one (two holes moved, #15447); else the one circle an
+                // edge link is.
+                let at = if pass == Pass::Stayed {
+                    let same_centre = free.iter().filter(|(_, c, _)| c.dist(g.1) <= tol);
+                    same_centre.min_by(|x, y| (x.2 - g.2).abs().total_cmp(&(y.2 - g.2).abs())).map(|x| x.0)
+                } else {
+                    let same_size: Vec<(usize, Vec2)> = free.iter().filter(|(_, _, r)| (r - g.2).abs() <= tol).map(|x| (x.0, x.1)).collect();
+                    let others: Vec<Vec2> = groups
+                        .iter()
+                        .enumerate()
+                        .filter(|(j, o)| *j != k && !placed.contains(j) && (o.2 - g.2).abs() <= tol)
+                        .map(|(_, o)| o.1)
+                        .collect();
+                    if pass == Pass::Moved {
+                        clearly_nearest(g.1, &same_size, &others)
+                    } else {
+                        let of_size = |i: &usize| matches!(geom.get(*i), Some(LinkGeom::Circle(_, r)) if (r - g.2).abs() <= tol);
+                        let one_moved = circles.iter().filter(|i| !stayed.contains(*i) && of_size(i)).count() == 1;
+                        match same_size[..] {
+                            [(i, at)] if one_moved && others.iter().all(|o| o.dist(at) >= g.1.dist(at)) => Some(i),
+                            _ if geom.len() == 1 && groups.len() == 1 => circles.first().copied(),
+                            _ => None,
+                        }
+                    }
+                };
+                let Some(at) = at else {
+                    moved.push(k);
+                    continue;
+                };
+                let Some(&LinkGeom::Circle(c, r)) = geom.get(at) else { continue };
+                let on = |p: Vec2| (p - g.1).normalized().map(|d| c + d * r);
+                let arcs: Option<Vec<LinkGeom>> = g.3.iter().map(|(a, b)| Some(LinkGeom::Arc { c, a: on(*a)?, b: on(*b)? })).collect();
+                if let Some(arcs) = arcs {
+                    pieces.entry(at).or_insert(arcs);
+                    placed.insert(k);
+                }
             }
         }
         if pieces.is_empty() {
@@ -2323,6 +2419,17 @@ impl Sketch {
 
     /// [`Sketch::update_link_named_pieces`]; with `picked`, [`Sketch::relink`].
     fn update_link_from(&mut self, id: &str, geom: &[LinkGeom], names: &[String], pieces: &[(usize, usize)], picked: bool) -> Result<LinkUpdate> {
+        let before = self.curves_by_edge(id);
+        let update = self.read_link_from(id, geom, names, pieces, picked)?;
+        // An edge picked in place of the link's old one is another edge.
+        let replaced = picked && self.link(id).is_some_and(|l| matches!(l.source, LinkSource::Edge { .. }));
+        if update.rebuilt && !replaced {
+            self.note_earlier_curves(id, &before);
+        }
+        Ok(update)
+    }
+
+    fn read_link_from(&mut self, id: &str, geom: &[LinkGeom], names: &[String], pieces: &[(usize, usize)], picked: bool) -> Result<LinkUpdate> {
         // An exact Edge link predates per-curve edge names. One curve on each
         // reading covers that link's entire named edge, just as a face's pieces do.
         let edge = self
@@ -2502,8 +2609,10 @@ impl Sketch {
         if closed && lay.lone.is_empty() && !flat(&lay.curves, &lay.pts) && !loops::valid(&lay.curves, &lay.pts) {
             return Err(SketchError::Invalid("projected face boundaries cross, touch or have ambiguous topology; last geometry retained".into()));
         }
+        let before = self.curves_by_edge(id);
         self.rebuild_link(id, &lay, &points, &curves, None, &[], false, None)?;
         self.set_link_curve_edges(id, geom, names);
+        self.note_earlier_curves(id, &before);
         self.set_link_lost(id, false);
         Ok(LinkUpdate { rebuilt: true, dropped: Vec::new() })
     }
@@ -3053,8 +3162,9 @@ impl Sketch {
                     None => (normalized(&old), normalized(&lay.pts)),
                 };
                 let (old_roles, fresh_roles) = (point_roles(cur, old.len()), point_roles(&lay.curves, lay.pts.len()));
-                let mut mapping = Vec::new();
-                for (old_i, p) in a.iter().enumerate() {
+                // The fresh point an old one clearly is: the nearest of its role on its loop.
+                let nearest = |old_i: usize| -> Option<usize> {
+                    let p = a.get(old_i)?;
                     let mut candidates: Vec<(usize, f64)> = b
                         .iter()
                         .enumerate()
@@ -3068,15 +3178,20 @@ impl Sketch {
                         .map(|(i, q)| (i, p.dist(*q)))
                         .collect();
                     candidates.sort_by(|x, y| x.1.total_cmp(&y.1));
-                    if let Some((i, d)) = candidates.first()
-                        && *d < 0.1
-                        && candidates.get(1).is_none_or(|(_, second)| *d < *second * 0.5)
-                        && !mapping.contains(i)
-                    {
-                        mapping.push(*i);
-                    } else {
-                        break;
+                    let (i, d) = *candidates.first()?;
+                    (d < 0.1 && candidates.get(1).is_none_or(|(_, second)| d < *second * 0.5)).then_some(i)
+                };
+                let mut mapping: Vec<usize> = Vec::new();
+                for old_i in 0..a.len() {
+                    match nearest(old_i).filter(|i| !mapping.contains(i)) {
+                        Some(i) => mapping.push(i),
+                        None => break,
                     }
+                }
+                if mapping.len() < points.len()
+                    && let Some(by_ends) = centres_by_ends(cur, &lay.curves, points.len(), nearest)
+                {
+                    mapping = by_ends;
                 }
                 let mut used = Vec::new();
                 let mut curve_map = Vec::new();
