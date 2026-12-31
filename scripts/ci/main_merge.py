@@ -91,22 +91,28 @@ MAX_FILES = 300
 MAX_BLOCKS = 500
 # What `git merge-tree` writes into a file where the two sides clash.
 CONFLICT = re.compile(r"^<<<<<<< .*?^>>>>>>> [^\n]*\n?", re.S | re.M)
+MARKER = re.compile(r"^(<<<<<<<|>>>>>>>)", re.M)
+# A comment behind the code of a line.
+BEHIND = re.compile(r"\s+(//.*|/\*.*\*/|#\s.*)$")
 
 
 def enclosing(lines, at, first):
-    """The functions and items around line number `at` (0-based), innermost first, by their indentation. git's heading names only
-    the nearest one: `fn new` may be in another `impl` of the file."""
+    """The headings of the functions and items around line number `at` (0-based), innermost first, by their indentation, each down
+    to its `{`. git's heading names only the nearest one: `fn new` may be in another `impl` of the file."""
     indent = len(first) - len(first.lstrip())
     out = []
-    for line in reversed(lines[:at]):
+    for number in range(at - 1, -1, -1):
         if indent == 0:
             break
-        text = line.lstrip()
-        # The end of a signature over several lines stands as far left as its `fn`.
-        if text.strip() and text[0] not in ")]}" and len(line) - len(text) < indent:
+        line, text = lines[number], lines[number].lstrip()
+        # The rest of a heading over several lines stands as far left as its first one.
+        if not text.strip() or text[0] in ")]}>{" or re.match(r"where\b", text):
+            continue
+        if len(line) - len(text) < indent:
             indent = len(line) - len(text)
             if ITEM.match(text):
-                out.append(line)
+                end = next((i for i in range(number, at) if BEHIND.sub("", lines[i].rstrip()).endswith(("{", ";", ":", "}"))), number)
+                out.append("\n".join(lines[number:end + 1]))
     return out
 
 
@@ -117,7 +123,7 @@ COMMENT = re.compile(r"$|//|/\*|\*( |/|$)|#(?!!?\[)")
 
 def attribute_above(lines, at):
     """The attribute that ends right above line number `at`, over blank lines and comments, or None."""
-    text = next((t for t in (line.strip() for line in reversed(lines[:at])) if not COMMENT.match(t)), "")
+    text = BEHIND.sub("", next((t for t in (line.strip() for line in reversed(lines[:at])) if not COMMENT.match(t)), ""))
     return text if ATTRIBUTE.match(text) else None
 
 
@@ -129,7 +135,7 @@ def code_below(lines, at):
             continue
         if depth <= 0 and not re.match(r"#!?\[|@", text):
             return text
-        bare = re.sub(r'"[^"]*"', "", text)
+        bare = BEHIND.sub("", re.sub(r'"[^"]*"', "", text))
         depth += sum(bare.count(c) for c in "([{") - sum(bare.count(c) for c in ")]}")
     return None
 
@@ -185,8 +191,11 @@ def only_in_conflicts(change, merged, head):
             raise subprocess.CalledProcessError(p.returncode, p.args)
         return p.stdout.decode("utf-8", "surrogateescape")
 
-    tree = run("merge-tree", "--write-tree", "--no-messages", change, merged, codes=(0, 1)).split("\n")[0]
+    tree, *clashed = run("merge-tree", "--write-tree", "--no-messages", "--name-only", "-z", change, merged, codes=(0, 1)).split("\0")[:-1]
     for path in run("diff-tree", "-r", "-z", "--name-only", "--no-renames", tree, head).split("\0")[:-1]:
+        # git made this file by itself, or the text of a marker stands in the file: where a person worked can't be told.
+        if path not in clashed or any(MARKER.search(run("show", f"{side}:{path}")) for side in (change, merged)):
+            return False
         # A file that only one of them has raises: nothing is carried.
         automatic, joined = run("show", f"{tree}:{path}"), run("show", f"{head}:{path}")
         kept = CONFLICT.split(automatic)

@@ -354,8 +354,50 @@ impl View {
         self.assertFalse(self.between(self.NEW, "#[test]\n" + self.TEST, "#[test]\n" + self.NEW + self.TEST))
 
     def test_nor_under_an_attribute_over_several_lines_or_a_comment(self):
-        attribute = '#[cfg(any(\n    unix,\n    feature = "a"\n))]\n// Main says why.\n'
-        self.assertFalse(self.between(self.NEW, attribute + self.TEST, attribute + self.NEW + self.TEST))
+        for end in ("))]\n// Main says why.\n", "))] // Main says why.\n", "))] /* why */\n"):
+            with self.subTest(end):
+                self.tearDown()
+                self.setUp()
+                attribute = '#[cfg(any(\n    unix,\n    feature = "a"\n' + end
+                self.assertFalse(self.between(self.NEW, attribute + self.TEST, attribute + self.NEW + self.TEST))
+
+    def renamed(self, heading):
+        """The change edits a line of a method, main the line under it and the `impl` around: does the join carry?"""
+        def text(name, own, main):
+            return heading.replace("View", name) + f"    fn go(&self) {{\n        a();\n        {own}();\n        {main}();\n        z();\n    }}\n}}\n"
+        kind, change = self.by_hand(text("View", "own_old", "call"), text("View", "own_new", "call"), text("Other", "own_old", "call2"), text("Other", "own_new", "call2"))
+        self.assertIn(kind, ((change, True), (None, False)))
+        return kind[1]
+
+    def test_a_method_whose_impl_main_renamed_is_not_carried(self):
+        for heading in ("impl View {\n", "impl<T> View<T>\nwhere\n    T: Copy,\n{\n", "impl<T> View<T> where T: Copy\n{\n", "impl<\n    T: Copy,\n> View<T>\n{\n",
+                        "impl Turn\n    for View\n{ // why\n"):
+            with self.subTest(heading):
+                self.tearDown()
+                self.setUp()
+                self.assertFalse(self.renamed(heading))
+
+    def test_a_heading_over_several_lines_that_is_the_same_is_carried(self):
+        heading = "impl<T> View<T>\nwhere\n    T: Copy,\n{\n"
+        def text(own, main):
+            return heading + f"    fn go(\n        &self,\n    ) {{\n        a();\n        {own}();\n        {main}();\n    }}\n}}\n"
+        kind, change = self.by_hand(text("old", "call"), text("new", "call"), text("old", "call2"), text("new", "call2"))
+        self.assertEqual(kind, (change, True))
+
+    def test_the_text_of_a_conflict_marker_in_a_file_is_no_conflict(self):
+        def text(*lines):
+            return 'const A: &str = r#"\n<<<<<<< a\n"#;\n' + self.function(*lines) + 'const B: &str = r#"\n>>>>>>> b\n"#;\n'
+        own, use, last = "x = clamp(x);", "use_it(x);", "last(x);"
+        # git makes the join by itself, and the line is moved below its use.
+        kind, _ = self.by_hand(text(use, *self.PAD, last), text(own, use, *self.PAD, last), text(use, *self.PAD, last) + "// main\n",
+                               text(use, *self.PAD, own, last) + "// main\n")
+        self.assertEqual(kind, (None, False))
+        # git leaves a conflict further down, and the line is moved out of it, up to where only the text of the marker stands above.
+        self.tearDown()
+        self.setUp()
+        kind, _ = self.by_hand(text(use, *self.PAD, "get();", last), text(use, *self.PAD, "get();", own, last), text(use, *self.PAD, "get2();", last),
+                               text(own, use, *self.PAD, "get2();", last))
+        self.assertEqual(kind, (None, False))
 
     def test_the_change_s_attribute_put_over_main_s_new_test_is_not_carried(self):
         # `#[cfg(unix)]` was meant for z. Over main's test it would switch that one off elsewhere.
