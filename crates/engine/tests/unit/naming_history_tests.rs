@@ -67,6 +67,11 @@ fn solid_at(s: &Session, p: [f64; 3]) -> bool {
     s.model.state().bodies.iter().any(|b| b.body.classify_point(Vec3::new(p[0], p[1], p[2])).unwrap() == solidcraft_kernel::PointClass::Inside)
 }
 
+/// What a Fillet or Chamfer says of an edge it takes where it was picked, when its saved name finds
+/// another one, and when it finds none.
+const NAME_FINDS_ANOTHER_EDGE: &str = "now finds another edge. At the next size change it can move there.";
+const NAME_FINDS_NO_EDGE: &str = "its saved name finds no edge now. At the next size change the ";
+
 /// Which body holds `p`.
 fn body_at(s: &Session, p: [f64; 3]) -> Option<String> {
     s.model
@@ -1432,6 +1437,14 @@ fn a_round_saved_on_a_start_offset_caps_edge_stays_on_the_edge_it_was_picked_on(
     let (com, cylinders) = lid_rounds(&script, &[]);
     assert!((com - 20.347).abs() < 1e-3, "centre of mass z {com}");
     assert!(at_z(&cylinders, top_round), "{cylinders:?}");
+    // It says that its name finds another edge; the same round by today's name does not.
+    let says_so = |script: &Value| {
+        let mut s = crate::session();
+        s.run_script(script).unwrap();
+        warning(&s, "LidTopRound").unwrap_or_default().contains(NAME_FINDS_ANOTHER_EDGE)
+    };
+    assert!(says_so(&script));
+    assert!(!says_so(&lid_round_at(&script, "F44:side:l1|F44:top#2", [0.0, -37.1, 23.4])));
 
     // A pick on an edge named otherwise (the upright where line l1 meets arc a1) does not decide:
     // the name finds its edge, `top#1` the bottom cap now, as without the pick.
@@ -1595,10 +1608,44 @@ fn a_round_saved_with_the_other_caps_number_finds_its_edge_at_its_pick() {
     assert_eq!(error(&reopened, "Round"), None);
     assert!(rounded(&reopened), "{:?}", names(&reopened, "Part"));
     assert!(has_volume(&reopened, "Part", volume_of(&s, "Part")), "{} {}", volume_of(&reopened, "Part"), volume_of(&s, "Part"));
+    // It says that only the pick finds the edge; saved with today's name, it does not.
+    assert!(warning(&reopened, "Round").unwrap_or_default().contains(NAME_FINDS_NO_EDGE), "{:?}", warning(&reopened, "Round"));
+    assert_eq!(warning(&rod_round_reopened(&s, &stored, rod_line(1.0)), "Round"), None);
 
     // The same name picked on the other line (`~1`): named otherwise, so the pick does not decide.
     let elsewhere = rod_round_reopened(&s, &saved, rod_line(-1.0));
     assert_eq!(reselect(&elsewhere, "Round").as_deref(), Some(saved.as_str()));
+}
+
+/// #6310: builds about 0.21 numbered the two pieces of a round wall cut by two flats twice
+/// (`F2:side:l3#1#1`, `F2:side:l3#1#2`), and they have one number now. A chamfer saved so is on its
+/// edges again when the design opens: its picks lie on them.
+/// A bar of radius 5 and length 20 with flats at y -3 and 3 has the lower flat's long edges at
+/// z -4 and 4.
+#[test]
+fn a_chamfer_saved_on_pieces_numbered_twice_finds_its_edges_at_its_picks() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Half"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-10, 0], "p1": [10, 5]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Half", "axis": "X", "angle": 360, "operation": "new_body", "name": "Bar"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Middle"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-12, -3], "p1": [12, 3]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Middle", "distance": 20, "direction": "symmetric", "operation": "intersect", "name": "Flats"}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[0, -3, -4], [0, -3, 4]], "distance": 0.5, "tangent_chain": false, "name": "Ch"}));
+    assert_eq!(error(&s, "Ch"), None);
+    let mut doc: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let chamfer = doc["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Ch").expect("the chamfer");
+    assert_eq!(chamfer["edge_names"], json!(["F2:side:l3#1|F4:side:l1", "F2:side:l3#2|F4:side:l1"]));
+    chamfer["edge_names"] = json!(["F2:side:l3#1#1|F4:side:l1", "F2:side:l3#1#2|F4:side:l1"]);
+    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&doc.to_string()).unwrap());
+    assert_eq!(error(&reopened, "Ch"), None);
+    assert!(has_volume(&reopened, "Body1", volume_of(&s, "Body1")), "{} {}", volume_of(&reopened, "Body1"), volume_of(&s, "Body1"));
+    // Both edges are cut, not just the volume alike: a point of the bar next to each is gone.
+    for z in [-3.95, 3.95] {
+        assert!(!solid_at(&reopened, [0.0, -2.98, z]), "the edge at z {z} is not chamfered");
+    }
 }
 
 /// The design of `s` saved with changes `edit` makes to its chamfer "Ch" and its pattern "Copies",
@@ -4951,4 +4998,157 @@ fn a_coil_keeps_a_moved_components_split_edge_that_moved_past_its_pick() {
         .and_then(|b| b["volume_mm3"].as_f64())
         .unwrap();
     assert!((plate - (18_000.0 - 360.0 - 180.0)).abs() < 1e-3, "{plate}");
+}
+
+/// Sketch `name` of a spline along x, at y 12 over each of `humps` and at y -8 elsewhere, closed
+/// behind y 40: cut from a plate that starts at y 0, it leaves a hump of the plate at each of them.
+fn wavy_sketch(s: &mut Session, name: &str, humps: &[i64]) {
+    let points: Vec<[i64; 2]> = (-1..=13).map(|k| [10 * k, if humps.contains(&(10 * k)) { 12 } else { -8 }]).collect();
+    run(s, "sketch.create", json!({"plane": "XY", "name": name}));
+    run(s, "sketch.spline.fit_point", json!({"sketch": name, "points": points}));
+    run(s, "sketch.line", json!({"sketch": name, "points": [[130, -8], [130, 60], [-10, 60], [-10, -8]]}));
+    run(s, "sketch.finish", json!({}));
+}
+
+/// A plate cut by the wavy pocket of `before`, with `blend` (its command and size) on the front edge
+/// of the humps `picked`, then the pocket cut by the sketch of `after` instead.
+fn wavy_pocket(before: &[i64], after: &[i64], blend: (&str, Value), picked: &[i64]) -> Session {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 120, "width": 40, "height": 10, "body_name": "Part"}));
+    wavy_sketch(&mut s, "Before", before);
+    wavy_sketch(&mut s, "After", after);
+    let cut = |sketch: &str| json!({"sketch": sketch, "distance": 5, "start_offset": 7, "operation": "cut"});
+    let mut first = cut("Before");
+    first["name"] = json!("Pocket");
+    run(&mut s, "solid.extrude", first);
+    let mut params = blend.1;
+    params["edges"] = json!(picked.iter().map(|x| [*x, 0, 10]).collect::<Vec<_>>());
+    params["body"] = json!("Part");
+    params["name"] = json!("Blend");
+    run(&mut s, blend.0, params);
+    assert_eq!((error(&s, "Blend"), warning(&s, "Blend")), (None, None));
+    run(&mut s, "timeline.redefine", json!({"feature": "Pocket", "command": "solid.extrude", "params": cut("After")}));
+    s
+}
+
+/// Which of the humps at `humps` have their front edge taken off by a blend of 1 mm: a corner
+/// 0.05 mm inside the plate's front and top is gone there.
+fn blended_humps(s: &Session, humps: &[i64]) -> Vec<i64> {
+    humps.iter().copied().filter(|x| !solid_at(s, [*x as f64, 0.05, 9.95])).collect()
+}
+
+/// #45115: the humps a wavy pocket leaves are told apart only by a number along them. A hump more
+/// before the picked one shifts the numbers: the fillet stays where it was picked while the part
+/// keeps its size, and its name finds the hump before. It says so at once, and at every rebuild,
+/// until the edge is picked again.
+#[test]
+fn a_blend_whose_name_finds_another_edge_than_its_pick_says_so() {
+    for (command, size, word) in [("solid.fillet", json!({"radius": 1}), "fillet"), ("solid.chamfer", json!({"distance": 1}), "chamfer")] {
+        let mut s = wavy_pocket(&[40, 70], &[10, 40, 70], (command, size.clone()), &[40]);
+        assert_eq!((error(&s, "Blend"), blended_humps(&s, &[10, 40, 70])), (None, vec![40]), "{word}");
+        let says = warning(&s, "Blend").unwrap_or_default();
+        assert_eq!(
+            says,
+            format!(
+                "This {word} is at the place where its edge was picked, but the edge's saved name {NAME_FINDS_ANOTHER_EDGE} Edit the {word} and pick the edge again."
+            )
+        );
+        let opened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert_eq!(warning(&opened, "Blend").as_deref(), Some(says.as_str()), "{word}");
+        // Picked again, it has the name the edge has now.
+        let mut again = size;
+        (again["edges"], again["body"]) = (json!([[40, 0, 10]]), json!("Part"));
+        run(&mut s, "timeline.redefine", json!({"feature": "Blend", "command": command, "params": again}));
+        assert_eq!((error(&s, "Blend"), warning(&s, "Blend"), blended_humps(&s, &[10, 40, 70])), (None, None, vec![40]), "{word}");
+    }
+}
+
+/// The same pocket with a hump less before the picked one, the last of them: no edge has its number
+/// now, so only the pick finds it.
+#[test]
+fn a_blend_whose_name_finds_no_edge_says_that_only_its_pick_does() {
+    for (command, size, word) in [("solid.fillet", json!({"radius": 1}), "fillet"), ("solid.chamfer", json!({"distance": 1}), "chamfer")] {
+        let s = wavy_pocket(&[10, 40, 70], &[40, 70], (command, size), &[70]);
+        assert_eq!((error(&s, "Blend"), blended_humps(&s, &[40, 70])), (None, vec![70]), "{word}");
+        assert_eq!(
+            warning(&s, "Blend").unwrap_or_default(),
+            format!(
+                "The edge of this {word} is found only by the place where it was picked: {NAME_FINDS_NO_EDGE}{word} can fail. Edit the {word} and pick the edge again."
+            )
+        );
+    }
+}
+
+/// A hump more after the picked one leaves its number, and so the fillet says nothing. Neither does
+/// a fillet on every hump whose names only trade edges among themselves: it takes the same edges by
+/// its names as by its picks, unless each has a radius of its own.
+#[test]
+fn a_blend_whose_names_find_the_edges_it_takes_says_nothing() {
+    let s = wavy_pocket(&[10, 40], &[10, 40, 70], ("solid.fillet", json!({"radius": 1})), &[40]);
+    assert_eq!((error(&s, "Blend"), warning(&s, "Blend"), blended_humps(&s, &[10, 40, 70])), (None, None, vec![40]));
+
+    for (size, says) in [(json!({"radius": 1}), false), (json!({"radius": 1, "edge_radii": [1, 1.5], "tangent_chain": false}), true)] {
+        let s = wavy_pocket(&[40, 70], &[40, 70], ("solid.fillet", size), &[40, 70]);
+        let mut doc: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        let blend = doc["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Blend").expect("the fillet");
+        let names = blend["edge_names"].as_array_mut().unwrap();
+        assert_eq!(names.len(), 2);
+        names.swap(0, 1);
+        let traded = crate::session_new(solidcraft_doc::Document::from_json(&doc.to_string()).unwrap());
+        assert_eq!((error(&traded, "Blend"), blended_humps(&traded, &[40, 70])), (None, vec![40, 70]));
+        assert_eq!(warning(&traded, "Blend").unwrap_or_default().contains(NAME_FINDS_ANOTHER_EDGE), says, "{:?}", warning(&traded, "Blend"));
+    }
+}
+
+/// The corners of a box of `length` by 40 by 18, and its edges by their two corners.
+fn wire_box(length: f64) -> ([[f64; 3]; 8], [(usize, usize); 12]) {
+    let (l, w, h) = (length, 40.0, 18.0);
+    let corners = [[0.0, 0.0, 0.0], [l, 0.0, 0.0], [l, w, 0.0], [0.0, w, 0.0], [0.0, 0.0, h], [l, 0.0, h], [l, w, h], [0.0, w, h]];
+    (corners, [(0, 1), (0, 3), (0, 4), (1, 2), (1, 5), (2, 3), (2, 6), (3, 7), (4, 5), (4, 7), (5, 6), (6, 7)])
+}
+
+/// #45098: the faces of a stitched Patch are told apart only by numbers, which go with the sketch's
+/// lines. The sketch of a square box turned a quarter turn in its own place takes them along: the
+/// box is as large as before, the fillet stays at its pick, and its name finds the turned edge. It
+/// says so. The same turn of an oblong box changes the part's size; the fillet goes by its name with
+/// the turned edge, and has nothing to say.
+#[test]
+fn a_fillet_on_a_stitched_patch_says_that_its_name_turned_away() {
+    for (length, says) in [(40.0, true), (60.0, false)] {
+        let (corners, edges) = wire_box(length);
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Wires"}));
+        run(&mut s, "sketch.options", json!({"sketch": "Wires", "sketch_3d": true}));
+        for (a, b) in edges {
+            run(&mut s, "sketch.line3d", json!({"points": [corners[a], corners[b]]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": "Wires", "profiles_3d": [0, 1, 2, 3, 4, 5], "body_name": "Facet"}));
+        let facets: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+        assert_eq!(facets.len(), 6);
+        run(&mut s, "surface.stitch", json!({"bodies": facets}));
+        run(&mut s, "solid.fillet", json!({"edges": [[length / 2.0, 0, 0]], "radius": 2, "name": "Round"}));
+        assert_eq!((error(&s, "Round"), warning(&s, "Round")), (None, None), "{length}");
+
+        let wires: Vec<Value> = {
+            let doc: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+            let sketch = doc["features"].as_array().unwrap().iter().find(|f| f["name"] == "Wires").unwrap()["sketch"].clone();
+            sketch["wires"].as_array().unwrap().iter().map(|w| w["id"].clone()).collect()
+        };
+        assert_eq!(wires.len(), 12);
+        let turned = |c: [f64; 3]| [length / 2.0 - (c[1] - 20.0), 20.0 + (c[0] - length / 2.0), c[2]];
+        run(&mut s, "sketch.edit", json!({"sketch": "Wires"}));
+        // First out of the way, so that no end moves onto another line's.
+        for away in [300.0, 0.0] {
+            for (wire, (a, b)) in wires.iter().zip(edges) {
+                for (index, corner) in [a, b].into_iter().enumerate() {
+                    let to = turned(corners[corner]).map(|v| v + away);
+                    run(&mut s, "sketch.move3d", json!({"wire": wire, "index": index, "to": to}));
+                }
+            }
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        assert_eq!(error(&s, "Round"), None, "{length}");
+        assert_eq!(warning(&s, "Round").unwrap_or_default().contains(NAME_FINDS_ANOTHER_EDGE), says, "{length}: {:?}", warning(&s, "Round"));
+    }
 }

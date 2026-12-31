@@ -114,7 +114,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("settings")
         .contract(&UNITS_CONTRACT)
         .output(crate::schema::output_schema_for::<DocumentUnitsResult>)
-        .params("units: mm|cm|m|in|ft (display and unit-less parameters; values keep their meaning)"),
+        .params("units: mm|cm|m|in|ft (display and unit-less parameters; values keep their meaning) → {units, kept, needs_attention?}. needs_attention: the frames of model annotations that the standard going with the new units refuses, in components that have chosen none (annotation.standard); they are kept"),
     CommandSpec::new("document.certify_geometry", "Certify Geometry", crate::checked!("document.certify_geometry", document_certify_geometry))
         .icon("settings")
         .contract(&CERTIFY_CONTRACT)
@@ -3027,14 +3027,14 @@ fn document_units(s: &mut Session, p: &Value) -> Result<Value> {
         Some(other) => return Err(bad(cmd, format!("`units` {}", crate::schema::browser::DesignUnits::refusal(other)))),
     };
     let old = s.doc.units.clone();
-    let reply = |kept: Vec<String>, left: Vec<String>| {
+    let reply = |kept: Vec<String>, left: Vec<String>, needs_attention: Vec<u64>| {
         let warning = (!left.is_empty())
             .then(|| format!("read in `{u}` now, not in `{old}`, so the size may differ: {}; give the numbers a unit", left.join(", ")));
-        serde_json::to_value(DocumentUnitsResult { units: u.to_string(), kept, warning, param_warnings: Vec::new() })
+        serde_json::to_value(DocumentUnitsResult { units: u.to_string(), kept, needs_attention, warning, param_warnings: Vec::new() })
             .map_err(|e| bad(cmd, e.to_string()))
     };
     if old == u {
-        return reply(Vec::new(), Vec::new());
+        return reply(Vec::new(), Vec::new(), Vec::new());
     }
     // What the geometry reads: every feature's length inputs.
     let matched_configuration = s.doc.configuration_matches().then(|| s.doc.configs.active.clone()).flatten();
@@ -3107,7 +3107,9 @@ fn document_units(s: &mut Session, p: &Value) -> Result<Value> {
         form.keep_driven_units(&was, &s.doc)?;
     }
     s.settle_value_edit(&solved)?;
-    reply(kept, left)
+    // A component that has chosen no standard takes the other one's rules with the units.
+    let needs_attention = was.annotations.newly_refused(&old, &s.doc.annotations, u);
+    reply(kept, left, needs_attention)
 }
 
 fn document_certify_geometry(s: &mut Session, p: &Value) -> Result<Value> {
