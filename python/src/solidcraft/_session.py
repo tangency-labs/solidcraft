@@ -84,7 +84,7 @@ class Session(Tools):
 
     def _snapshot(self) -> dict[str, dict]:
         try:
-            m = self.tool_call("measure", {"summary": True}, {})
+            m = self.tool_call("measure", {}, {})
         except SolidCraftError:
             return {}
         parts: dict[str, str] = {}
@@ -100,6 +100,8 @@ class Session(Tools):
                 "volume": _num(b.get("volume_mm3")),
                 "bbox": [_num(bb.get("min")), _num(bb.get("max"))] if bb else None,
                 "faces": b.get("faces"),
+                # As measured: rounding first would hide a small move. See :func:`_moved`.
+                "com": b.get("center_of_mass"),
                 "part": parts.get(b["name"]),
             }
         return out
@@ -147,6 +149,13 @@ def _num(v: Any) -> Any:
     return v
 
 
+def _moved(a: list | None, b: list | None) -> bool:
+    """Whether two centres of mass differ by more than a rebuild's own noise, 1e-6 mm (as a delta)."""
+    if a is None or b is None:
+        return a is not b
+    return any(abs(x - y) > 1e-6 for x, y in zip(a, b))
+
+
 def _line(n: str, a: dict) -> str:
     bb = f"{a['bbox'][0]}..{a['bbox'][1]}" if a.get("bbox") else "None..None"
     part = f"  part {a['part']}" if a.get("part") else ""
@@ -169,8 +178,16 @@ def _summary(before: dict, after: dict) -> str:
             lines += ["+ " + _line(n, after[n]) for n in names]
     for n, a in after.items():
         b = before.get(n)
-        if b is not None and b != a:
-            lines.append(f"~ {n}: vol {b['volume']} -> " + _line(n, a).split(": vol ", 1)[1])
+        if b is None:
+            continue
+        moved = _moved(b.get("com"), a.get("com"))
+        if moved or {**b, "com": None} != {**a, "com": None}:
+            line = f"~ {n}: vol {b['volume']} -> " + _line(n, a).split(": vol ", 1)[1]
+            # A hole or boss moved inside a body changes nothing else.
+            if moved:
+                was, now = ([round(x, 6) for x in c] if c else c for c in (b.get("com"), a.get("com")))
+                line += f"  centre of mass {was} -> {now}"
+            lines.append(line)
     gone = [n for n in before if n not in after]
     lines += [f"- {n} (gone)" for n in gone] if len(gone) <= 4 else [f"- {len(gone)} bodies gone: {', '.join(gone)}"]
     total = round(sum(a["volume"] or 0 for a in after.values()), 3)
