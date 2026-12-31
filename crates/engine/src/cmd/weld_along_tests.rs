@@ -785,12 +785,15 @@ fn butt_between(s: &mut Session, x: f64, order: [f64; 2]) {
     run(s, "weld.create", json!({"weld_type": "butt", "groove": "v", "picks": {"groove": order.map(pick)}}));
 }
 
-/// Where the plates start in y that the one weld's picks are on, once its beads are there.
+/// Where the plates start in y that the one weld's picks are on, once its beads are there: two, as the plates touch and no
+/// groove is cut in them, so nothing is there to fill. One strip along the joint over the plates and one under them,
+/// 100 long, 5 wide and 0.2 high: 100 mm3 each.
 fn plates_picked(s: &Session) -> Vec<f64> {
     let world = s.world_state().unwrap();
     s.with_weld_beads(world.clone());
     assert_eq!(s.doc.welds.len(), 1);
-    assert!(!s.built_weld_beads(s.doc.welds[0].id).unwrap().is_empty());
+    let beads: Vec<f64> = s.built_weld_beads(s.doc.welds[0].id).unwrap().iter().map(|b| b.body.volume_at(1e-9).unwrap()).collect();
+    assert!(beads.len() == 2 && beads.iter().all(|v| (v - 100.0).abs() < 1e-6), "{beads:?}");
     let picks = &s.doc.welds[0].settings.picks["groove"];
     picks.iter().map(|p| world.body(p.body.as_deref().unwrap()).unwrap().body.exact_bounds().unwrap().min.y.round()).collect()
 }
