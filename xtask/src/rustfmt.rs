@@ -31,18 +31,7 @@ pub type Roots = BTreeMap<String, BTreeSet<PathBuf>>;
 /// Formats the workspace and its path dependencies, or with `check` only reports what is not
 /// formatted. Every run is made, so one failure does not hide the others.
 pub fn run(root: &Path, check: bool) -> Result<(), String> {
-    let roots = roots(&root.join("Cargo.toml"), &mut |manifest| {
-        if !manifest.exists() {
-            return Ok(None);
-        }
-        let mut c = crate::cargo();
-        c.args(["metadata", "--format-version", "1", "--no-deps", "--manifest-path"]).arg(manifest);
-        let out = c.output().map_err(|e| format!("cargo metadata: {e}"))?;
-        if !out.status.success() {
-            return Err(format!("cargo metadata --manifest-path {}: {}", manifest.display(), String::from_utf8_lossy(&out.stderr).trim()));
-        }
-        serde_json::from_slice(&out.stdout).map(Some).map_err(|e| format!("cargo metadata --manifest-path {}: {e}", manifest.display()))
-    })?;
+    let roots = roots(&root.join("Cargo.toml"), &mut cargo_metadata)?;
     let files: Vec<(&str, Vec<PathBuf>)> = roots.iter().map(|(edition, files)| (edition.as_str(), files.iter().cloned().collect())).collect();
     // Checking only reads, so its runs go side by side, balanced by the size of the trees their
     // roots reach (rustfmt is single-threaded: one run at a time leaves the other cores idle).
@@ -101,6 +90,20 @@ pub fn run(root: &Path, check: bool) -> Result<(), String> {
         (_, true) => Err(format!("{what}: {failed} of {} runs found files that are not formatted (`cargo xtask fmt` formats them)", runs.len())),
         (_, false) => Err(format!("{what}: {failed} of {} runs failed", runs.len())),
     }
+}
+
+/// `cargo metadata --no-deps` for `manifest`, or `None` where there is no such file.
+fn cargo_metadata(manifest: &Path) -> Result<Option<serde_json::Value>, String> {
+    if !manifest.exists() {
+        return Ok(None);
+    }
+    let mut c = crate::cargo();
+    c.args(["metadata", "--format-version", "1", "--no-deps", "--manifest-path"]).arg(manifest);
+    let out = c.output().map_err(|e| format!("cargo metadata: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("cargo metadata --manifest-path {}: {}", manifest.display(), String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    serde_json::from_slice(&out.stdout).map(Some).map_err(|e| format!("cargo metadata --manifest-path {}: {e}", manifest.display()))
 }
 
 /// The root files `cargo fmt --all` formats from `manifest`: every target of every package its
@@ -263,6 +266,28 @@ mod tests {
         let err = roots(Path::new("/ws/Cargo.toml"), &mut |_| Ok(Some(json!({ "packages": [{ "manifest_path": "/ws/Cargo.toml" }] })))).unwrap_err();
         assert!(err.contains("no targets"), "{err}");
         assert!(roots(Path::new("/ws/Cargo.toml"), &mut |_| Err("cargo metadata: failed".into())).is_err());
+    }
+
+    /// A worktree inside another checkout (`.claude/worktrees/<name>`): for a crate this workspace
+    /// excludes, cargo goes on looking for a workspace in the folders above, finds the outer
+    /// checkout's and refuses the crate. So every crate taken by path needs a `[workspace]` below
+    /// this root: its own, or that of the tree it is in (solidcore, egui).
+    #[test]
+    fn every_path_dependency_has_a_workspace_inside_this_checkout() {
+        let mut without = Vec::new();
+        roots(&crate::root().join("Cargo.toml"), &mut |manifest| {
+            let meta = cargo_metadata(manifest)?;
+            // Without a workspace, cargo gives the crate's own folder here.
+            if let Some(top) = meta.as_ref().and_then(|m| m["workspace_root"].as_str()) {
+                let text = std::fs::read_to_string(Path::new(top).join("Cargo.toml")).map_err(|e| format!("{top}: {e}"))?;
+                if !text.parse::<toml::Table>().map_err(|e| format!("{top}: {e}"))?.contains_key("workspace") {
+                    without.push(manifest.to_path_buf());
+                }
+            }
+            Ok(meta)
+        })
+        .unwrap();
+        assert!(without.is_empty(), "add an empty [workspace] table to {without:?}");
     }
 
     /// The fault: this workspace's files as one command line are past what Windows starts.

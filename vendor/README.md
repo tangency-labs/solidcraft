@@ -19,6 +19,8 @@ Changes from the published crates:
   strum's in the parser's `build_enum_map!` (`src/macros.rs`).
 - Line endings are LF throughout (some upstream files had CRLF), and a `rustfmt.toml` in each
   crate keeps upstream's formatting (rustfmt's defaults) rather than the workspace's.
+- An empty `[workspace]` table in each `Cargo.toml`, so that cargo reads the crate on its own in a
+  git worktree inside another checkout too (`cargo xtask fmt` asks cargo about each of them).
 - Left out: the examples, the playground binary, and the tests that read upstream's reference
   files, which the published crate does not include. `tests/component_tests.rs` runs with
   `cargo test --manifest-path vendor/gerber_parser/Cargo.toml`.

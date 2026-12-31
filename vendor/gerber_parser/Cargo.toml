@@ -18,6 +18,10 @@ readme = "README.md"
 edition = "2018"
 publish = false
 
+# SolidCraft: a workspace of its own. Without it, cargo looks for one in the folders above, and in a
+# git worktree inside another checkout (.claude/worktrees/) it finds that checkout's and fails.
+[workspace]
+
 [dependencies]
 gerber-types = { path = "../gerber-types" }
 thiserror = "2.0.12"
