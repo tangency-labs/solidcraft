@@ -38,6 +38,21 @@ impl Mat4 {
     }
 }
 
+/// The step a depth is rounded by where the backend rewrites it as `2z - w` (wgpu on OpenGL and
+/// WebGL, without clip control): 2⁻²⁴ of `w`, so reversed depth keeps none of its fine steps
+/// near 0 and resolves `2⁻²⁴ · depth² / near` at `depth` from the eye.
+const ROUNDED_DEPTH: f64 = 1.0 / 16_777_216.0;
+
+/// The depth step such a rounded buffer is to resolve at the target, as a share of the orbit
+/// distance: 2⁻¹⁴ (0.02 mm at 300 mm).
+const TARGET_STEP: f64 = 1.0 / 16_384.0;
+
+/// The nearest near plane at which a rounded depth ([`ROUNDED_DEPTH`]) still resolves `step` at
+/// `depth` from the eye.
+fn near_for_depth_step(depth: f64, step: f64) -> f64 {
+    ROUNDED_DEPTH * depth * depth / step
+}
+
 /// Named view orientations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -87,6 +102,15 @@ pub fn ease_in_out(t: f64) -> f64 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// Whether any part of a pointer step reaches the dial's central circle.
+pub fn dial_enters_circle(centre: [f64; 2], from: [f64; 2], to: [f64; 2], radius: f64) -> bool {
+    let point = |p: [f64; 2]| Vec3::new(p[0], p[1], 0.0);
+    // By its path: imported, the trait's `dot`, `dist` and others would clash with `Vec3Ops`.
+    let distance = cad_geom::vec_geom::Vec3Geom::dist_to_segment(point(centre), point(from), point(to));
+    // Not `<=`: a point that isn't a number has to count as inside, so that `dial_turn` gives 0.
+    !(distance > radius.max(0.0))
+}
+
 /// How far a pointer moving from `from` to `to` turned around `centre`, as a dial turns: the
 /// signed angle (radians) between the two directions from the centre, positive clockwise on a
 /// screen whose y grows downwards (the way [`Camera::roll_by`] turns the picture). Motion straight
@@ -97,23 +121,16 @@ pub fn ease_in_out(t: f64) -> f64 {
 pub fn dial_turn(centre: [f64; 2], from: [f64; 2], to: [f64; 2], dead_zone: f64) -> f64 {
     let (ax, ay) = (from[0] - centre[0], from[1] - centre[1]);
     let (bx, by) = (to[0] - centre[0], to[1] - centre[1]);
-    let zone = dead_zone.max(0.0);
-    let near = |x: f64, y: f64| !(x.hypot(y) > zone);
-    if near(ax, ay) || near(bx, by) {
+    if dial_enters_circle(centre, from, to, dead_zone) {
         return 0.0;
-    }
-    // The point of the step nearest the centre: the segment's parameter, clamped to its ends.
-    let (dx, dy) = (bx - ax, by - ay);
-    let length2 = dx * dx + dy * dy;
-    if length2 > 0.0 {
-        let t = (-(ax * dx + ay * dy) / length2).clamp(0.0, 1.0);
-        if near(ax + dx * t, ay + dy * t) {
-            return 0.0;
-        }
     }
     let turn = (ax * by - ay * bx).atan2(ax * bx + ay * by);
     if turn.is_finite() { turn } else { 0.0 }
 }
+
+/// The cosine of 15 degrees: from here on an axis counts as seen on end
+/// ([`Camera::axis_drag_turn`]).
+const AXIS_ON_END: f64 = 0.965_925_826_289_068_3;
 
 /// A unit quaternion (w, x, y, z).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -709,6 +726,18 @@ impl Camera {
         // so a close view (see `hold_min_distance`) still sees what is in front of the eye (#16628).
         (near.min((depth * 0.5).max((self.distance * 1e-3).clamp(1e-6, 1e-3))), far)
     }
+    /// [`Camera::clip_bounds`] for a depth buffer that loses the floats' fine steps near 0
+    /// (OpenGL): in perspective the near plane stays far enough out, 1/1024 of the orbit
+    /// distance, for the faces at the target to keep their order. What is nearer the eye than
+    /// that is clipped. With the near plane at 1 µm, a face 300 mm away was resolved to 5 mm
+    /// and hidden faces showed through (#36345).
+    pub fn clip_bounds_rounded(&self, bounds: &Bounds) -> (f64, f64) {
+        let (near, far) = self.clip_bounds(bounds);
+        if self.fov <= 0.0 {
+            return (near, far);
+        }
+        (near.max(near_for_depth_step(self.distance, self.distance * TARGET_STEP)), far)
+    }
     /// Projection to clip space (OpenGL/wgpu style, depth 0..1).
     pub fn proj(&self, aspect: f64, near: f64, far: f64) -> Mat4 {
         let aspect = if aspect.is_finite() && aspect > 1e-6 { aspect } else { 1.0 };
@@ -729,6 +758,11 @@ impl Camera {
     /// View-projection using the current scene bounds to admit nearby components.
     pub fn view_proj_bounds(&self, aspect: f64, bounds: &Bounds) -> Mat4 {
         let (n, f) = self.clip_bounds(bounds);
+        self.proj(aspect, n, f).mul(&self.view())
+    }
+    /// [`Camera::view_proj_bounds`] with the planes of [`Camera::clip_bounds_rounded`].
+    pub fn view_proj_bounds_rounded(&self, aspect: f64, bounds: &Bounds) -> Mat4 {
+        let (n, f) = self.clip_bounds_rounded(bounds);
         self.proj(aspect, n, f).mul(&self.view())
     }
     /// World point → pixel coordinates (x right, y down) and depth (0 near … 1 far).
@@ -847,6 +881,29 @@ impl Camera {
             *self = turned;
         }
     }
+    /// Turn the model on screen by `radians` about the unit world direction `axis`, counter-clockwise as
+    /// seen by a viewer the axis points at.
+    pub fn turn_model(&mut self, axis: Vec3, radians: f64) {
+        // The camera goes the other way round for the model to turn this way.
+        self.rotate_in_view(self.seen_direction(axis) * -radians);
+    }
+    /// The unit world direction `v` along the camera's right, up and back axes.
+    fn seen_direction(&self, v: Vec3) -> Vec3 {
+        Camera { target: Vec3::ZERO, ..*self }.frame_coords(v)
+    }
+    /// One step of a drag that turns the model about the unit world direction `axis` alone, as `turn_model`
+    /// takes it. The side facing the viewer follows the pointer at the orbit's own rate: only the
+    /// motion across the axis counts. An axis within 15 degrees of the line of sight has no side to
+    /// pull, so there the pointer goes around `centre` (where the axis is on screen) like a dial.
+    pub fn axis_drag_turn(&self, axis: Vec3, centre: [f64; 2], from: [f64; 2], to: [f64; 2], dead_zone: f64) -> f64 {
+        let seen = self.seen_direction(axis);
+        // The way a point on the near side goes on the screen (whose y grows downwards).
+        let Some(way) = cad_geom::vector::unit([seen.y, seen.x, 0.0]).filter(|_| seen.z.abs() < AXIS_ON_END) else {
+            return -dial_turn(centre, from, to, dead_zone) * seen.z.signum();
+        };
+        let turn = cad_geom::vector::distance_along([to[0], to[1], 0.0], [from[0], from[1], 0.0], way) * 0.008;
+        if turn.is_finite() { turn } else { 0.0 }
+    }
     /// This camera as the view commands give it back, with its frame always stated.
     pub fn captured(&self) -> Captured {
         Captured(*self)
@@ -861,6 +918,16 @@ impl Camera {
         let target = Camera { frame, ..*self };
         target.with_frame(right, back).unwrap_or(target)
     }
+    /// Express this view using a different up axis without moving or rolling it on screen.
+    pub fn in_up_axis(&self, up: UpAxis) -> Camera {
+        let target = Camera { up, ..*self };
+        if self.up == up || self.frame.is_some() {
+            return target;
+        }
+        let (right, _, back) = self.basis();
+        target.with_frame(right, back).unwrap_or(target)
+    }
+
     /// The same camera turned so its screen right and back are `right` and `back` (world
     /// directions). Straight up or down the heading is kept and roll carries the turn. `None`
     /// when the frame gives no finite angles.
@@ -1029,6 +1096,15 @@ impl Camera {
             to.roll = 0.0;
         }
         to
+    }
+    /// The same camera looking from direction `back` (target → eye) with `up` at the top of the
+    /// screen, as far as it lies in the screen. `None` when `up` runs along the view, so that it
+    /// says nothing about the top, or a direction isn't finite and nonzero.
+    pub fn looking_from_with_top(&self, back: Vec3, up: Vec3) -> Option<Camera> {
+        let angles = cad_geom::view_orientation::eye_angles(self.to_frame(back), Vec3::ZERO, Some(self.to_frame(up))).ok()?;
+        let to = Camera { yaw: angles.yaw, pitch: angles.pitch, roll: angles.roll, ..*self };
+        // Already looking there: this only stores the turn of a view straight up or down upright.
+        Some(to.turned_to(back, false))
     }
     /// The same camera looking from direction `back` (target → eye). Straight up or down
     /// keeps the yaw, rounded to the nearest quarter turn so the view stays square.
@@ -1390,6 +1466,23 @@ mod tests {
         );
     }
 
+    /// A depth rewritten as `2z - w` is rounded by 2⁻²⁴, so it resolves `2⁻²⁴ · z² / near` at
+    /// `z`. For a step of z / 2¹⁴ the near plane is z / 2¹⁰: 300 / 1024 = 0.29296875 at 300.
+    #[test]
+    fn a_rounded_depth_keeps_the_near_plane_out() {
+        assert_eq!(near_for_depth_step(300.0, 300.0 / 16_384.0), 0.292_968_75);
+        let around = Bounds { min: Vec3::new(-1000.0, -1000.0, -1000.0), max: Vec3::new(1000.0, 1000.0, 1000.0) };
+        let cam = Camera { distance: 300.0, fov: 0.6, ..Default::default() };
+        // The eye is inside the box: the usual near plane is 1 µm.
+        assert_eq!(cam.clip_bounds(&around).0, 1e-3);
+        assert_eq!(cam.clip_bounds_rounded(&around), (0.292_968_75, cam.clip_bounds(&around).1));
+        // A close view's near plane (distance / 1000) is already further out than distance / 1024.
+        let close = Camera { distance: 0.5, ..cam };
+        assert_eq!(close.clip_bounds_rounded(&around), close.clip_bounds(&around));
+        let flat = Camera { fov: 0.0, ..cam };
+        assert_eq!(flat.clip_bounds_rounded(&around), flat.clip_bounds(&around));
+    }
+
     /// Orbiting about a point keeps it on its pixel, with and without perspective and roll.
     #[test]
     fn orbit_about_keeps_the_pivot_on_screen() {
@@ -1585,6 +1678,64 @@ mod tests {
         c.orbit(20.0, 0.0);
         let x1 = c.to_screen(near, 800.0, 600.0, 10.0).unwrap().0;
         assert!(x1 > x0, "dragging right must move the near side right: {x0} -> {x1}");
+    }
+
+    #[test]
+    fn dial_entry_counts_a_crossing_or_tangent_but_not_a_near_miss() {
+        let c = [20., 30.];
+        assert!(dial_enters_circle(c, [10., 30.], [30., 30.], 5.));
+        assert!(dial_enters_circle(c, [10., 35.], [30., 35.], 5.));
+        assert!(!dial_enters_circle(c, [10., 36.], [30., 36.], 5.));
+        assert!(!dial_enters_circle(c, [10., 30.], [10., 30.], 5.));
+        // A step of no length counts by its point, inside or exactly on the rim.
+        assert!(dial_enters_circle(c, [22., 31.], [22., 31.], 5.));
+        assert!(dial_enters_circle(c, [25., 30.], [25., 30.], 5.));
+        // A point that isn't a number counts as inside.
+        assert!(dial_enters_circle(c, [f64::NAN, 30.], [30., 36.], 5.));
+        assert!(dial_enters_circle(c, [10., 36.], [30., f64::NAN], 5.));
+    }
+
+    /// #5398: a drag held to one axis turns the model about that axis and nothing else, and the
+    /// side facing the viewer goes with the pointer.
+    #[test]
+    fn an_axis_drag_turns_about_that_axis_only() {
+        use std::f64::consts::FRAC_PI_2;
+        let c = [400.0, 300.0];
+        let mut front = Camera::default();
+        front.set_view(StandardView::Front);
+        // From the front X is to the right and Z is up: 100 points across an axis are 0.8 radians,
+        // and motion along it is nothing.
+        let turn = |cam: &Camera, axis, dx: f64, dy: f64| cam.axis_drag_turn(axis, c, [500.0, 300.0], [500.0 + dx, 300.0 + dy], 12.0);
+        assert!((turn(&front, Vec3::Z, 100.0, 0.0) - 0.8).abs() < 1e-12);
+        assert!(turn(&front, Vec3::Z, 0.0, 100.0).abs() < 1e-12);
+        assert!((turn(&front, Vec3::X, 0.0, 100.0) - 0.8).abs() < 1e-12);
+        assert!(turn(&front, Vec3::X, 100.0, 0.0).abs() < 1e-12);
+        // Y goes straight into the screen: from right of the centre to 45 degrees below it is an
+        // eighth turn clockwise as the viewer sees it, which is counter-clockwise from behind.
+        assert!((turn(&front, Vec3::Y, 0.0, 100.0) - FRAC_PI_2 / 2.0).abs() < 1e-12);
+        assert_eq!(front.axis_drag_turn(Vec3::Z, c, [f64::NAN, 0.0], [1.0, 1.0], 12.0), 0.0);
+        // Along Z the drag is the turntable orbit's own sideways turn.
+        let mut turned = front;
+        turned.turn_model(Vec3::Z, 0.8);
+        let mut orbited = front;
+        orbited.orbit(100.0, 0.0);
+        assert!(turned.back().dist(orbited.back()) < 1e-12 && turned.basis().0.dist(orbited.basis().0) < 1e-12);
+        // Whatever the view, the axis stays where it was on screen and the rest turns.
+        let start = Camera { yaw: 0.5, pitch: 0.6, roll: 0.3, ..Default::default() };
+        for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+            let on_screen = |cam: &Camera, v: Vec3| {
+                let (r, u, b) = cam.basis();
+                Vec3::new(v.dot(r), v.dot(u), v.dot(b))
+            };
+            let mut cam = start;
+            for _ in 0..40 {
+                let step = turn(&cam, axis, 12.0, 9.0);
+                assert!(step != 0.0);
+                cam.turn_model(axis, step);
+            }
+            assert!(on_screen(&cam, axis).dist(on_screen(&start, axis)) < 1e-9, "{axis:?} held still");
+            assert!(cam.back().dist(start.back()) > 1e-2, "{axis:?}: the view turned");
+        }
     }
 
     #[test]
@@ -1898,6 +2049,35 @@ mod tests {
             let mut near = Camera { fov, distance: 1.5e-3, ..Camera::default() };
             near.zoom_at(0.5, None);
             assert_eq!(near.distance, 1e-3);
+        }
+    }
+
+    /// #38905: the top asked for points up the screen from every direction, a top or bottom view
+    /// stays stored upright, and a direction along the view says nothing about its top.
+    #[test]
+    fn looking_from_with_top_puts_a_direction_at_the_top_of_the_screen() {
+        let own = ViewFrame::new(-Vec3::Y, Vec3::X).unwrap();
+        let ways = [Vec3::X, Vec3::Y, Vec3::Z, Vec3::new(-0.6, 0.0, 0.8), Vec3::new(1.0, -2.0, 0.5), Vec3::new(3.0, 1.0, -7.0)];
+        for (axis, frame) in [(UpAxis::Z, None), (UpAxis::Y, None), (UpAxis::Z, Some(own))] {
+            let cam = Camera { yaw: 0.6, pitch: 0.5, roll: 1.1, distance: 77.0, fov: 0.6, up: axis, frame, ..Camera::default() };
+            for back in ways.into_iter().flat_map(|v| [v, -v]) {
+                let from = back.normalized().unwrap();
+                assert_eq!(cam.looking_from_with_top(back, back * 3.0), None);
+                assert_eq!(cam.looking_from_with_top(back, back * -1.0), None);
+                for top in ways.into_iter().filter(|top| top.normalized().unwrap().cross(from).len() > 1e-6) {
+                    let to = cam.looking_from_with_top(back, top).unwrap();
+                    let up = (top - from * top.dot(from)).normalized().unwrap();
+                    assert!(to.back().dist(from) < 1e-9 && to.basis().1.dist(up) < 1e-9, "{back:?} {top:?}: {to:?}");
+                    assert_eq!((to.target, to.distance, to.fov, to.up, to.frame), (cam.target, cam.distance, cam.fov, cam.up, cam.frame));
+                    if (to.pitch.abs() - std::f64::consts::FRAC_PI_2).abs() < 1e-9 {
+                        assert_eq!(to.roll, 0.0, "straight up or down the heading holds the turn");
+                    }
+                }
+            }
+        }
+        for bad in [Vec3::ZERO, Vec3::new(f64::NAN, 0.0, 1.0)] {
+            assert_eq!(Camera::default().looking_from_with_top(bad, Vec3::Z), None);
+            assert_eq!(Camera::default().looking_from_with_top(Vec3::Z, bad), None);
         }
     }
 

@@ -1,0 +1,99 @@
+{
+  "area": "surfaces",
+  "bodies": {},
+  "calls": [
+    {
+      "inputs": [],
+      "op": "revolve",
+      "outputs": [
+        "b0"
+      ],
+      "params": {
+        "angle": 1.2,
+        "cap": true,
+        "direction": [
+          0,
+          0,
+          1
+        ],
+        "origin": [
+          0,
+          0,
+          0
+        ],
+        "profile": [
+          {
+            "nurbs": {
+              "degree": 2,
+              "knots": [
+                0,
+                0,
+                0,
+                1,
+                1,
+                1
+              ],
+              "points": [
+                [
+                  1e-09,
+                  0,
+                  0,
+                  1
+                ],
+                [
+                  6,
+                  0,
+                  4,
+                  1
+                ],
+                [
+                  1e-09,
+                  0,
+                  8,
+                  1
+                ]
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                1e-09,
+                0,
+                0
+              ],
+              "start": [
+                1e-09,
+                0,
+                8
+              ]
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "case": "32364-partial-revolve-two-poles",
+  "expected": {
+    "body_count": 1,
+    "method": "The quadratic closes at both poles. Its radius is 12t(1 − t) and its height is 8t. Integrating 0.6 r² dz gives 0.6 × 144 × 8 / 30 = 23.04 mm³.",
+    "source": "analytic",
+    "tolerance": {
+      "rel": 1e-09
+    },
+    "volume_mm3": 23.04
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "records": null,
+  "result": [
+    {
+      "body": "Solid",
+      "made": "b0"
+    }
+  ],
+  "sources": [
+    "tangency-labs/solidcraft#32364"
+  ],
+  "what": "Revolve a closed profile through 1.2 radians with a spline endpoint 1e-9 mm from the axis. The quadratic closes at both poles. Its radius is 12t(1 − t) and its height is 8t. Integrating 0.6 r² dz gives 0.6 × 144 × 8 / 30 = 23.04 mm³."
+}

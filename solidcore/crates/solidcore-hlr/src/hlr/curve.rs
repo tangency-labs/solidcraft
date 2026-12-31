@@ -285,7 +285,9 @@ impl C3 {
         match self {
             C3::Line { a, b } => *a + (*b - *a) * t,
             C3::Arc { o, x, y, r, .. } => {
-                *o + *x * (r[0] * det::cos(t)) + *y * (r[1] * det::sin(t))
+                // One argument reduction for both: the same bits as `cos` and `sin` apart.
+                let (sin, cos) = det::sin_cos(t);
+                *o + *x * (r[0] * cos) + *y * (r[1] * sin)
             }
             C3::Spline {
                 degree,
@@ -313,7 +315,10 @@ impl C3 {
     pub fn d1(&self, t: f64) -> Vec3 {
         match self {
             C3::Line { a, b } => *b - *a,
-            C3::Arc { x, y, r, .. } => *x * (-r[0] * det::sin(t)) + *y * (r[1] * det::cos(t)),
+            C3::Arc { x, y, r, .. } => {
+                let (sin, cos) = det::sin_cos(t);
+                *x * (-r[0] * sin) + *y * (r[1] * cos)
+            }
             _ => {
                 let [t0, t1] = self.domain();
                 let h = (t1 - t0) * 1e-6;

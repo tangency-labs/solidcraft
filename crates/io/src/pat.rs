@@ -8,7 +8,7 @@
 use cad_values::Vec2;
 use solidcraft_doc::drawing::hatch::{Invalid, Pattern};
 use solidcraft_kernel::api::record::profile::line_family::{LineFamily, MAX_DASHES};
-use solidcraft_kernel::hatch::MAX_FAMILIES;
+use solidcraft_kernel::hatch::max_families;
 
 use crate::{IoError, Result};
 
@@ -47,8 +47,8 @@ impl Default for PatImportOptions {
 /// BOM. The 1 MiB byte limit includes both. Bare CR and embedded BOMs are rejected.
 /// At most 1,000 patterns, 64 families per pattern and six dashes per family are admitted.
 ///
-/// A real blank physical line (empty or containing only ASCII spaces/tabs) must follow
-/// the final family. A single terminal newline or a comment-only line is insufficient.
+/// The end of the input ends the last pattern: no blank line or newline has to follow the
+/// final family (#43913).
 /// Errors identify the physical one-based line; invalid options and the total byte cap
 /// are import errors without a line. Converted values also pass the hatch validators.
 pub fn read_pat(bytes: &[u8], options: PatImportOptions) -> Result<Vec<Pattern>> {
@@ -63,27 +63,19 @@ pub fn read_pat(bytes: &[u8], options: PatImportOptions) -> Result<Vec<Pattern>>
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut patterns = Vec::new();
     let mut current: Option<(Pattern, usize)> = None;
-    let mut final_blank = false;
-    let mut physical_lines = 0;
 
     // split_inclusive does not manufacture a blank record for the last newline.
     for (index, raw) in text.split_inclusive('\n').enumerate() {
         let line_number = index + 1;
-        physical_lines = line_number;
         let line = match raw.strip_suffix('\n') {
             Some(line) => line.strip_suffix('\r').unwrap_or(line),
             None => raw,
         };
         check_physical_line(line, line_number)?;
-        if trim_horizontal(line).is_empty() {
-            final_blank = true;
-            continue;
-        }
         let content = trim_horizontal(line.split_once(';').map_or(line, |(content, _)| content));
         if content.is_empty() {
             continue;
         }
-        final_blank = false;
         if let Some(header) = content.strip_prefix('*') {
             finish_pattern(&mut current, &mut patterns)?;
             if patterns.len() >= MAX_PAT_PATTERNS {
@@ -96,7 +88,7 @@ pub fn read_pat(bytes: &[u8], options: PatImportOptions) -> Result<Vec<Pattern>>
             ));
         } else {
             let (pattern, _) = current.as_mut().ok_or_else(|| invalid(line_number, "family appears before a pattern header"))?;
-            if pattern.families.len() >= MAX_FAMILIES {
+            if pattern.families.len() >= max_families() {
                 return Err(invalid(line_number, "more than 64 families in one pattern"));
             }
             pattern.families.push(read_family(content, line_number, factor)?);
@@ -105,9 +97,6 @@ pub fn read_pat(bytes: &[u8], options: PatImportOptions) -> Result<Vec<Pattern>>
     finish_pattern(&mut current, &mut patterns)?;
     if patterns.is_empty() {
         return Err(invalid(1, "no pattern definitions"));
-    }
-    if !final_blank {
-        return Err(invalid(physical_lines + 1, "missing final blank line after the last family"));
     }
     Ok(patterns)
 }

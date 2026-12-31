@@ -148,19 +148,22 @@ fn materials_carry_density_and_card_properties() {
             .unwrap();
     }
     let card = serde_json::json!({
-        "schema_version": 1,
+        "schema_version": 2,
         "designation": "Test alloy",
         "family": "metal",
         "sources": [{"id": "s1", "title": "Made up for a test", "kind": "illustrative", "license": null, "reference": null}],
         "properties": [
             {"data": {"kind": "elasticity", "model": {"symmetry": "isotropic", "young_modulus_pa": 2.0e11, "poisson_ratio": 0.3}}, "source_id": "s1",
              "conditions": {"temperature_k": 293.15, "moisture_dry_basis_kg_kg": null, "strain_rate_per_s": null, "state": "annealed"}},
-            {"data": {"kind": "thermal_conductivity", "w_m_k": [40.0, 41.0, 42.0], "axes": "material123"}, "source_id": "s1"}
+            {"data": {"kind": "thermal_conductivity", "w_m_k": [40.0, 41.0, 42.0], "axes": "material123"}, "source_id": "s1"},
+            {"data": {"kind": "tensile_strength", "pa": 5.0e7}, "source_id": "s1", "conditions": {"direction": "z"}},
+            {"data": {"kind": "elongation_break", "ratio": 0.1}, "source_id": "s1"}
         ]
     });
     doc.user_materials.push(UserMaterial {
         name: "Alloy X".into(),
         density: 7.5,
+        origin: None,
         appearance: None,
         physical_card: Some(solidcraft_doc::physical_material::ValidatedCard::from_value(&card).unwrap()),
     });
@@ -182,6 +185,9 @@ fn materials_carry_density_and_card_properties() {
     );
     let k = alloy.properties.iter().find(|p| matches!(p.property, Property::ThermalConductivity { .. })).unwrap();
     assert_eq!(k.property, Property::ThermalConductivity { w_m_k: [40.0, 41.0, 42.0], axes: MaterialAxes::Material123 });
+    // A card schema 2 kind, and a value measured in one direction, are kinds this snapshot doesn't
+    // know: never a tensile strength without its direction.
+    assert_eq!(alloy.properties[2..].iter().map(|p| &p.property).collect::<Vec<_>>(), [&Property::Other, &Property::Other]);
     // A body filter keeps only the bodies, and the materials, asked for.
     let one = open(&bytes(&doc)).unwrap().snapshot(&Options::default().with_bodies(vec![BodyName::from("Body1")])).unwrap();
     assert_eq!(one.bodies.len(), 1);
@@ -207,6 +213,8 @@ fn materials_carry_density_and_card_properties() {
     let pat_id = pat_doc
         .add_feature(
             FeatureKind::Pattern {
+                faces: Vec::new(),
+                faces_body: None,
                 features: Vec::new(),
                 pattern: solidcraft_doc::PatternKind::Rectangular {
                     dir1: solidcraft_doc::Dir(Vec3::X),
@@ -236,6 +244,7 @@ fn materials_carry_density_and_card_properties() {
                 placements: Vec::new(),
                 components: Vec::new(),
                 occurrences: Vec::new(),
+                seeds: Vec::new(),
                 join: false,
                 blend_copies_together: false,
                 body_name_template: None,
@@ -250,6 +259,66 @@ fn materials_carry_density_and_card_properties() {
     let pat_by_name: BTreeMap<&str, Option<&str>> =
         pat_snap.bodies.iter().map(|b| (b.name.as_str(), b.material.as_ref().map(|m| m.as_str()))).collect();
     assert_eq!(pat_by_name, BTreeMap::from([("Seed", Some("Copper")), ("Seed (2)", Some("Copper")), ("Seed (3)", Some("Copper"))]));
+}
+
+/// A card schema 3 value that holds for one product form or thickness range exports as a kind the
+/// snapshot doesn't know, never as a strength that seems to hold for every form and thickness
+/// (#27576). An unqualified value of the same card keeps its typed kind.
+#[test]
+fn schema_3_values_for_one_form_or_thickness_export_as_other() {
+    let card = serde_json::json!({
+        "schema_version": 3,
+        "designation": "Test sheet",
+        "family": "metal",
+        "sources": [{"id": "s1", "title": "Made up for a test", "kind": "illustrative", "license": null, "reference": null}],
+        "properties": [
+            {"data": {"kind": "density", "kg_m3": 2700.0}, "source_id": "s1"},
+            {"data": {"kind": "yield_strength", "pa": 2.4e8}, "source_id": "s1", "conditions": {"product_form": "sheet"}},
+            {"data": {"kind": "tensile_strength", "pa": 2.9e8}, "source_id": "s1", "conditions": {"thickness_max_m": 0.0063}},
+            {"data": {"kind": "bearing_yield_strength", "pa": 3.4e8, "edge_distance_ratio": 1.5}, "source_id": "s1"}
+        ]
+    });
+    let other = [&Property::Density { kg_m3: 2700.0 }, &Property::Other, &Property::Other, &Property::Other];
+    assert_eq!(exported(&card).iter().collect::<Vec<_>>(), other);
+}
+
+/// A value schema 4 limits to a size, a temperature range or a place in a casting never exports as one
+/// that holds everywhere.
+#[test]
+fn schema_4_values_for_one_size_temperature_range_or_casting_area_export_as_other() {
+    let value = |conditions: serde_json::Value| serde_json::json!({"data": {"kind": "yield_strength", "pa": 2.4e8}, "source_id": "s1", "conditions": conditions});
+    for conditions in [
+        serde_json::json!({"diameter_max_m": 0.05}),
+        serde_json::json!({"area_max_m2": 0.01}),
+        serde_json::json!({"temperature_k": 293.15, "temperature_max_k": 373.15}),
+        serde_json::json!({"casting_class": "10"}),
+        serde_json::json!({"casting_location": "other_area"}),
+    ] {
+        let card = serde_json::json!({
+            "schema_version": 4,
+            "designation": "Test stock",
+            "family": "metal",
+            "sources": [{"id": "s1", "title": "Made up for a test", "kind": "illustrative", "license": null, "reference": null}],
+            "properties": [value(conditions.clone()), {"data": {"kind": "reduction_of_area", "ratio": 0.25}, "source_id": "s1"}]
+        });
+        assert_eq!(exported(&card), [Property::Other, Property::Other], "{conditions}");
+    }
+}
+
+/// The properties a design's material with `card` has in the snapshot.
+fn exported(card: &serde_json::Value) -> Vec<Property> {
+    let mut doc = box_doc("20 mm");
+    doc.user_materials.push(UserMaterial {
+        name: "Sheet X".into(),
+        density: 2.7,
+        origin: None,
+        appearance: None,
+        physical_card: Some(solidcraft_doc::physical_material::ValidatedCard::from_value(card).unwrap()),
+    });
+    doc.materials.insert("Body1".into(), "Sheet X".into());
+    let s = snap(&doc);
+    let sheet = s.materials.iter().find(|m| m.name.as_str() == "Sheet X").unwrap();
+    sheet.properties.iter().map(|p| p.property.clone()).collect()
 }
 
 #[test]
@@ -347,7 +416,7 @@ fn the_tagged_3mf_export_and_the_snapshot_agree_on_faces() {
         let mut model = Model::new();
         model.evaluate(&doc);
         let world = solidcraft_doc::world_state(&doc, &model.state()).unwrap();
-        let bytes = solidcraft_io::export(&world, &[], solidcraft_io::Format::ThreeMfTagged, "x").unwrap();
+        let bytes = solidcraft_io::export(&world, &[], solidcraft_io::Format::THREE_MF_TAGGED, "x").unwrap();
         let (objects, _) = solidcraft_io::read_3mf(&bytes).unwrap();
         let tagged = face_tags(&bytes);
         assert_eq!(objects.len(), s.bodies.len());
@@ -427,6 +496,15 @@ fn hostile_input_is_refused_without_panicking() {
     for t in [Tolerance::Relative(0.0), Tolerance::Relative(f64::NAN), Tolerance::Relative(5.0), Tolerance::Absolute(-1.0), Tolerance::Absolute(1e-9)]
     {
         assert!(matches!(design.snapshot(&Options::default().with_tolerance(t)), Err(Error::Invalid(_))), "{t:?}");
+    }
+    // The refusal says the value with its unit and the range, not `Absolute(-1.0)`.
+    for (t, says) in [
+        (Tolerance::Absolute(-1.0), "chord tolerance -1 mm is out of range: 0.001 to 10000 mm"),
+        (Tolerance::Absolute(f64::NAN), "chord tolerance NaN mm is out of range: 0.001 to 10000 mm"),
+        (Tolerance::Relative(5.0), "relative chord tolerance 5 is out of range: 1e-6 to 0.1 of each body's size"),
+    ] {
+        let Err(Error::Invalid(text)) = design.snapshot(&Options::default().with_tolerance(t)) else { panic!("{t:?} was accepted") };
+        assert_eq!(text, says);
     }
     assert!(matches!(design.snapshot(&Options::default().with_bodies(vec!["Body9".into()])), Err(Error::NoBody(_))));
     // A value the feature cannot take fails the evaluation, naming the feature; the design still
@@ -605,4 +683,81 @@ fn one_call_forms_and_helpers_match_the_long_forms() {
             _ => assert_eq!(p.quantity(), None),
         }
     }
+}
+
+/// #36051: a hole's feature gives the diameter it is drilled at, its print allowance included
+/// (3 mm + 0.2 mm), as the cylinder face it cuts has it (radius 1.6 mm); its inputs keep the
+/// size without the allowance.
+#[test]
+fn a_holes_feature_gives_the_diameter_it_is_drilled_at() {
+    let mut doc = Document::new("plate");
+    doc.set_param("print_allowance", "0.2 mm", Some("mm"), None).unwrap();
+    doc.add_feature(
+        FeatureKind::Box {
+            corner: point_expr(Vec3::ZERO),
+            length: "20".into(),
+            width: "20".into(),
+            height: "10".into(),
+            operation: Operation::NewBody,
+            centred: false,
+            turn: None,
+        },
+        None,
+    )
+    .unwrap();
+    let hole = serde_json::json!({"type": "hole", "position": [10, 10, 10], "direction": [0, 0, -1], "diameter": "3", "depth": null,
+        "hole": {"type": "simple"}, "allowance": "print_allowance"});
+    doc.add_feature(serde_json::from_value(hole).unwrap(), None).unwrap();
+    let s = snap(&doc);
+    let drilled = s.features.iter().find_map(|f| match &f.kind {
+        solidcraft_exchange::FeatureKind::Hole { diameter, .. } => Some(*diameter),
+        _ => None,
+    });
+    assert_eq!(drilled.flatten().map(|Mm(d)| (d * 1e9).round() / 1e9), Some(3.2));
+    let [b] = s.bodies.as_slice() else { panic!("one body") };
+    let radii: Vec<f64> = b
+        .faces
+        .iter()
+        .filter_map(|f| if let Surface::Cylinder { radius: Mm(r), .. } = f.surface { Some((r * 1e9).round() / 1e9) } else { None })
+        .collect();
+    assert!(!radii.is_empty() && radii.iter().all(|r| *r == 1.6), "{radii:?}");
+}
+
+/// #36051: in an inch design a hole's feature gives the diameter it is drilled at, a bare number in
+/// its diameter read in inches as the cut reads it: `base + 0.1` with `base` 5 mm is
+/// 5 + 2.54 = 7.54 mm, as the cylinder face it cuts has it (radius 3.77 mm), with no allowance.
+#[test]
+fn a_holes_feature_in_an_inch_design_gives_the_diameter_it_is_drilled_at() {
+    let mut doc = Document::new("plate");
+    doc.units = "in".into();
+    doc.set_param("base", "5 mm", Some("mm"), None).unwrap();
+    doc.add_feature(
+        FeatureKind::Box {
+            corner: point_expr(Vec3::ZERO),
+            length: "2 in".into(),
+            width: "2 in".into(),
+            height: "1 in".into(),
+            operation: Operation::NewBody,
+            centred: false,
+            turn: None,
+        },
+        None,
+    )
+    .unwrap();
+    let hole = serde_json::json!({"type": "hole", "position": [25.4, 25.4, 25.4], "direction": [0, 0, -1], "diameter": "base + 0.1", "depth": null,
+        "hole": {"type": "simple"}});
+    doc.add_feature(serde_json::from_value(hole).unwrap(), None).unwrap();
+    let s = snap(&doc);
+    let drilled = s.features.iter().find_map(|f| match &f.kind {
+        solidcraft_exchange::FeatureKind::Hole { diameter, .. } => Some(*diameter),
+        _ => None,
+    });
+    assert_eq!(drilled.flatten().map(|Mm(d)| (d * 1e9).round() / 1e9), Some(7.54));
+    let [b] = s.bodies.as_slice() else { panic!("one body") };
+    let radii: Vec<f64> = b
+        .faces
+        .iter()
+        .filter_map(|f| if let Surface::Cylinder { radius: Mm(r), .. } = f.surface { Some((r * 1e9).round() / 1e9) } else { None })
+        .collect();
+    assert!(!radii.is_empty() && radii.iter().all(|r| *r == 3.77), "{radii:?}");
 }

@@ -18,6 +18,10 @@ const SKILLS: &[Skill] = &[
         ],
     },
     Skill {
+        name: "solidcraft-conjure",
+        files: &[("SKILL.md", include_str!("conjure_skill.md")), ("reference.md", include_str!("conjure_reference.md"))],
+    },
+    Skill {
         name: "solidcraft-editing",
         files: &[("SKILL.md", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-editing/SKILL.md")))],
     },
@@ -33,6 +37,7 @@ const SKILLS: &[Skill] = &[
         files: &[
             ("SKILL.md", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-modeling/SKILL.md"))),
             ("reference.md", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-modeling/reference.md"))),
+            ("code-mode.md", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-modeling/code-mode.md"))),
         ],
     },
     Skill {

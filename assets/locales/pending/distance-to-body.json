@@ -1,0 +1,11 @@
+{
+  "ar": { "cmd.inspect.distance_to_body": "المسافة إلى الجسم" },
+  "de": { "cmd.inspect.distance_to_body": "Abstand zum Körper" },
+  "en": { "cmd.inspect.distance_to_body": "Distance to Body" },
+  "fr": { "cmd.inspect.distance_to_body": "Distance au corps" },
+  "he": { "cmd.inspect.distance_to_body": "מרחק לגוף" },
+  "ja": { "cmd.inspect.distance_to_body": "ボディまでの距離" },
+  "ko": { "cmd.inspect.distance_to_body": "바디까지의 거리" },
+  "vi": { "cmd.inspect.distance_to_body": "Khoảng cách đến vật thể" },
+  "zh": { "cmd.inspect.distance_to_body": "到实体的距离" }
+}

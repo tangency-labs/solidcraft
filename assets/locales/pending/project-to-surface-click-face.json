@@ -1,0 +1,50 @@
+{
+  "en": {
+    "sketch.hint.project_to_surface": "Project to Surface: click curves of other sketches, then the face to project them onto",
+    "sketch.hint.project_to_surface.curves_first": "Project to Surface: click curves of other sketches first, then the face",
+    "sketch.hint.project_to_surface.face": "Project to Surface: {count} curves picked. Click the face to project them onto, or more curves (click a picked curve to drop it)",
+    "sketch.hint.project_to_surface.left_out": "Projected {landed} curves; {count} miss the face and were left out: {curves}"
+  },
+  "ar": {
+    "sketch.hint.project_to_surface": "إسقاط على سطح: انقر منحنيات من رسومات أخرى، ثم الوجه الذي تُسقط عليه",
+    "sketch.hint.project_to_surface.curves_first": "إسقاط على سطح: انقر أولًا منحنيات من رسومات أخرى، ثم الوجه",
+    "sketch.hint.project_to_surface.face": "إسقاط على سطح: تم اختيار {count} من المنحنيات. انقر الوجه لإسقاطها عليه، أو منحنيات أخرى (انقر منحنى مختارًا لإلغائه)",
+    "sketch.hint.project_to_surface.left_out": "أُسقط {landed} من المنحنيات؛ {count} لا تقع على الوجه وتُركت: {curves}"
+  },
+  "de": {
+    "sketch.hint.project_to_surface": "Auf Fläche projizieren: Kurven anderer Skizzen anklicken, dann die Fläche, auf die sie projiziert werden",
+    "sketch.hint.project_to_surface.curves_first": "Auf Fläche projizieren: zuerst Kurven anderer Skizzen anklicken, dann die Fläche",
+    "sketch.hint.project_to_surface.face": "Auf Fläche projizieren: {count} Kurven gewählt. Die Fläche anklicken, um sie darauf zu projizieren, oder weitere Kurven (eine gewählte Kurve erneut anklicken, um sie abzuwählen)",
+    "sketch.hint.project_to_surface.left_out": "{landed} Kurven projiziert; {count} verfehlen die Fläche und wurden ausgelassen: {curves}"
+  },
+  "he": {
+    "sketch.hint.project_to_surface": "הטלה על משטח: לחצו על עקומות של סקיצות אחרות, ואז על הפאה שעליה להטיל אותן",
+    "sketch.hint.project_to_surface.curves_first": "הטלה על משטח: קודם לחצו על עקומות של סקיצות אחרות, ואז על הפאה",
+    "sketch.hint.project_to_surface.face": "הטלה על משטח: נבחרו {count} עקומות. לחצו על הפאה כדי להטיל אותן עליה, או על עקומות נוספות (לחיצה על עקומה שנבחרה מבטלת אותה)",
+    "sketch.hint.project_to_surface.left_out": "הוטלו {landed} עקומות; {count} אינן פוגעות בפאה והושמטו: {curves}"
+  },
+  "ja": {
+    "sketch.hint.project_to_surface": "サーフェスに投影: 他のスケッチの曲線をクリックし、次に投影先の面をクリック",
+    "sketch.hint.project_to_surface.curves_first": "サーフェスに投影: まず他のスケッチの曲線をクリックし、次に面をクリック",
+    "sketch.hint.project_to_surface.face": "サーフェスに投影: {count} 本の曲線を選択中。投影先の面をクリックするか、さらに曲線をクリック (選択済みの曲線をクリックすると解除)",
+    "sketch.hint.project_to_surface.left_out": "{landed} 本の曲線を投影しました。{count} 本は面に当たらないため除外しました: {curves}"
+  },
+  "ko": {
+    "sketch.hint.project_to_surface": "곡면으로 투영: 다른 스케치의 곡선을 클릭한 다음 투영할 면을 클릭",
+    "sketch.hint.project_to_surface.curves_first": "곡면으로 투영: 먼저 다른 스케치의 곡선을 클릭한 다음 면을 클릭",
+    "sketch.hint.project_to_surface.face": "곡면으로 투영: 곡선 {count}개 선택됨. 투영할 면을 클릭하거나 곡선을 더 클릭 (선택한 곡선을 다시 클릭하면 해제)",
+    "sketch.hint.project_to_surface.left_out": "곡선 {landed}개를 투영했습니다. {count}개는 면에 닿지 않아 제외했습니다: {curves}"
+  },
+  "vi": {
+    "sketch.hint.project_to_surface": "Chiếu lên bề mặt: nhấp các đường cong của phác thảo khác, rồi nhấp mặt cần chiếu lên",
+    "sketch.hint.project_to_surface.curves_first": "Chiếu lên bề mặt: trước hết nhấp các đường cong của phác thảo khác, rồi nhấp mặt",
+    "sketch.hint.project_to_surface.face": "Chiếu lên bề mặt: đã chọn {count} đường cong. Nhấp mặt để chiếu chúng lên, hoặc nhấp thêm đường cong (nhấp lại đường cong đã chọn để bỏ chọn)",
+    "sketch.hint.project_to_surface.left_out": "Đã chiếu {landed} đường cong; {count} đường không chạm mặt và đã bị bỏ qua: {curves}"
+  },
+  "zh": {
+    "sketch.hint.project_to_surface": "投影到曲面：单击其他草图的曲线，然后单击要投影到的面",
+    "sketch.hint.project_to_surface.curves_first": "投影到曲面：先单击其他草图的曲线，再单击面",
+    "sketch.hint.project_to_surface.face": "投影到曲面：已选 {count} 条曲线。单击要投影到的面，或继续单击曲线（再次单击已选曲线可取消选择）",
+    "sketch.hint.project_to_surface.left_out": "已投影 {landed} 条曲线；{count} 条未落在该面上，已略过：{curves}"
+  }
+}

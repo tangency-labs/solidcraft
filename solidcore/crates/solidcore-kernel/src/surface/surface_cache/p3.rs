@@ -105,7 +105,7 @@
 //!   upstream's.
 
 use crate::error::surface::SurfaceFailure;
-use crate::error::{Result, SolidError};
+use crate::error::{ignored, Result, SolidError};
 use crate::geom::extent2d::Extent2d;
 use crate::geom::tol::ZONE_TOL_3D;
 use crate::geom::tree::{
@@ -621,7 +621,7 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
                 // multiplicity) fail before it writes, so the children keep their
                 // zero-filled block memory (sized like the parent by
                 // `sm_InitNurbSurfaceMemory`)
-                if let Some(children) = ignore(split_srf(&parent_bezier, split_param, dir))? {
+                if let Some(children) = ignored(split_srf(&parent_bezier, split_param, dir))? {
                     children
                 } else {
                     // (not upstream, #27545) zero-filled children's boxes hold nothing of the
@@ -638,14 +638,14 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
                 let d1 = self.aux(node1)?.uv_domain;
                 let d2 = self.aux(node2)?.uv_domain;
                 let (surface, mut memo) = self.surface_and_pole_memo();
-                ignore(compute_bezier_approximation_memo(
+                ignored(compute_bezier_approximation_memo(
                     k,
                     surface,
                     &d1,
                     &mut b1,
                     memo.as_deref_mut(),
                 ))?;
-                ignore(compute_bezier_approximation_memo(
+                ignored(compute_bezier_approximation_memo(
                     k, surface, &d2, &mut b2, memo,
                 ))?;
                 (b1, b2)
@@ -758,7 +758,7 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
                 half_box(k, half, &domain)
             };
             let bbox = if direction == SurfParamType::U {
-                ignore(r)?
+                ignored(r)?
             } else {
                 Some(r?)
             };
@@ -792,14 +792,14 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
             // for every edge use in the parent node, last first
             while let Some(eu) = self.aux_mut(node)?.edgeuse_list.last().copied() {
                 // implant the edge use in both children without subsequent subdivision
-                ignore(self.implant_edgeuse_in(eu, node1))?;
-                ignore(self.implant_edgeuse_in(eu, node2))?;
+                ignored(self.implant_edgeuse_in(eu, node1))?;
+                ignored(self.implant_edgeuse_in(eu, node2))?;
                 self.aux_mut(node)?.edgeuse_list.pop();
             }
         } else {
             for pe in poly_edges {
-                ignore(self.implant_poly_edge(pe, node1))?;
-                ignore(self.implant_poly_edge(pe, node2))?;
+                ignored(self.implant_poly_edge(pe, node1))?;
+                ignored(self.implant_poly_edge(pe, node2))?;
             }
         }
         Ok(())
@@ -1334,15 +1334,6 @@ fn zeroed_like(like: &NurbSurface) -> Result<NurbSurface> {
     )
 }
 
-/// Ignores the status of a call, except [`SolidError::Unported`].
-fn ignore<T>(r: Result<T>) -> Result<Option<T>> {
-    match r {
-        Ok(v) => Ok(Some(v)),
-        Err(e) if e.is_unported_or_cancelled() => Err(e),
-        Err(_) => Ok(None),
-    }
-}
-
 /// `sm_DefinitionBound` (the fork's 729f893): how far a surface may be off its net, a blend
 /// by its definition's certified bound, 0 for any other surface (its net is it).
 pub fn definition_bound(surface: &Surface) -> f64 {
@@ -1539,6 +1530,58 @@ mod tests {
             .expect("a normalizing huge control net must still build");
         let nodes = cache.base().tree().map_or(0, |t| t.nodes().len());
         assert!(nodes > 0);
+    }
+
+    /// A trimmed cache of a surface made a third time starts from the decomposition the
+    /// second build left on the surface, and is the cache a build makes.
+    #[test]
+    fn a_trimmed_cache_made_again_takes_its_base_tree_from_the_surfaces_memo() {
+        let k = Kernel::default();
+        let net = (0..4)
+            .map(|i| {
+                (0..4)
+                    .map(|j| {
+                        let (x, y) = (f64::from(i), f64::from(j));
+                        CPoint::new(x, y, 0.3 * x * x - 0.2 * x * y, NOW)
+                    })
+                    .collect()
+            })
+            .collect();
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let nurb = NurbSurface::new(net, 3, 3, knots.clone(), knots).unwrap();
+        let surface = Surface::from(BSplineSurface::from_nurb(nurb, false));
+        let made = || {
+            let cache = make_trim_srf_cache::<i64>(&k, &surface, Some(7)).unwrap();
+            assert!(cache.base().tree().is_some_and(|t| t.nodes().len() > 1));
+            format!("{cache:?}")
+        };
+        let built = || k.work_counters.derived_cache_tree_builds();
+        let first = made();
+        let second = made();
+        assert_eq!(built(), 2);
+        let third = made();
+        assert_eq!(built(), 2, "the third starts from the kept tree");
+        assert_eq!(first, second);
+        assert_eq!(second, third);
+        // a copy the copy constructor makes has a memo of its own
+        let copy = surface.clone();
+        let _ = make_trim_srf_cache::<i64>(&k, &copy, Some(7)).unwrap();
+        assert_eq!(built(), 3);
+        // a cancelled kernel gets no kept tree
+        let mut cancelled = Kernel::default();
+        let token = crate::kernel::CancelToken::new();
+        token.cancel();
+        cancelled.cancel = Some(token);
+        let refused = make_trim_srf_cache::<i64>(&cancelled, &surface, Some(7));
+        assert!(refused.is_err_and(|e| e.is_cancelled()));
+        // a kernel that counts its polls takes the kept tree as any other, and polls for it
+        let mut counting = Kernel::default();
+        let token = crate::kernel::CancelToken::after_polls(u64::MAX);
+        counting.cancel = Some(token.clone());
+        let kept = make_trim_srf_cache::<i64>(&counting, &surface, Some(7)).unwrap();
+        assert_eq!(counting.work_counters.derived_cache_tree_builds(), 0);
+        assert!(token.polls().is_some_and(|n| n > 0));
+        assert_eq!(format!("{kept:?}"), third);
     }
 
     fn translated_plane(x: f64) -> Surface {

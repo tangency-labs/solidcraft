@@ -188,11 +188,11 @@ fn note(w: &str) -> Option<Note<'_>> {
         number(asked, Format::Plain)?;
         return Some(base(Kind::ShortOfAngle(asked), list(limits), angle, "", number(angle, Format::TwoDecimals)?, 0));
     }
-    if let Some(r) = rest.strip_prefix("its shaping stopped at a bound (") {
-        // its shaping stopped at a bound ({limits}) with the {asked}° asked reached (smallest angle {x}°)
-        let (limits, r) = r.split_once(") with the ")?;
-        let (asked, r) = r.split_once("° asked reached (smallest angle ")?;
-        let angle = r.strip_suffix("°)")?;
+    if let Some(r) = rest.strip_prefix("reaches the ") {
+        // reaches the {asked}° asked (smallest angle {x}°); its shaping stopped at a bound ({limits}), for information only
+        let (asked, r) = r.split_once("° asked (smallest angle ")?;
+        let (angle, r) = r.split_once("°); its shaping stopped at a bound (")?;
+        let limits = r.strip_suffix("), for information only")?;
         number(asked, Format::Plain)?;
         return Some(base(Kind::BoundReached(asked), list(limits), angle, "", number(angle, Format::TwoDecimals)?, 0));
     }
@@ -285,7 +285,7 @@ fn summary(kind: &Kind<'_>, group: &[&Note<'_>]) -> Option<String> {
             format!("{n} faces short of the {asked}° asked ({}); the sharpest: smallest angle {}° ({at}); bodies: {on}", stopped(group), worst.value)
         }
         Kind::BoundReached(asked) => format!(
-            "{n} faces whose shaping stopped at a bound ({why}) with the {asked}° asked reached; the sharpest: smallest angle {}° ({at}); bodies: {on}",
+            "{n} faces that reach the {asked}° asked, their shaping stopped at a bound ({why}), for information only; the sharpest: smallest angle {}° ({at}); bodies: {on}",
             worst.value
         ),
         Kind::OffSurface(how) => {

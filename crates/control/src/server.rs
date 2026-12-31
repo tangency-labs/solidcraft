@@ -75,6 +75,125 @@ fn with_background(mut result: Value, protocol: &dyn Protocol) -> Value {
     result
 }
 
+/// One live connection served by a [`Hub`], named in [`TOO_MANY_CONNECTIONS`] refusals so a
+/// caller can see which processes hold the channel's seats (#32652).
+struct ActiveClient {
+    connection: u64,
+    connected_at: Instant,
+    last_active: Instant,
+    pid: Option<u32>,
+    client: Option<String>,
+    subscribed: bool,
+    last_method: Option<String>,
+}
+
+/// Active connections across all listeners of a [`Hub`].
+#[derive(Default)]
+struct ActiveClients(Mutex<Vec<ActiveClient>>);
+
+impl ActiveClients {
+    fn lock(&self) -> MutexGuard<'_, Vec<ActiveClient>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn register(self: &Arc<Self>, connection: u64) -> ClientSeat {
+        let now = Instant::now();
+        self.lock().push(ActiveClient {
+            connection,
+            connected_at: now,
+            last_active: now,
+            pid: None,
+            client: None,
+            subscribed: false,
+            last_method: None,
+        });
+        ClientSeat { clients: Arc::clone(self), connection }
+    }
+
+    fn note_request(&self, connection: u64, pid: Option<u32>, client: Option<&str>, method: &str) {
+        let now = Instant::now();
+        if let Some(entry) = self.lock().iter_mut().find(|c| c.connection == connection) {
+            entry.last_active = now;
+            if let Some(pid) = pid {
+                entry.pid = Some(pid);
+            }
+            if let Some(client) = client
+                && !client.is_empty()
+            {
+                entry.client = Some(client.to_owned());
+            }
+            if !method.is_empty() {
+                entry.last_method = Some(method.chars().take(64).collect());
+            }
+        }
+    }
+
+    fn note_subscribed(&self, connection: u64) {
+        if let Some(entry) = self.lock().iter_mut().find(|c| c.connection == connection) {
+            entry.subscribed = true;
+        }
+    }
+
+    fn snapshot(&self) -> Vec<Value> {
+        let now = Instant::now();
+        let mut entries: Vec<_> = self
+            .lock()
+            .iter()
+            .map(|c| {
+                let idle_s = now.saturating_duration_since(c.last_active).as_secs();
+                let age_s = now.saturating_duration_since(c.connected_at).as_secs();
+                let mut row = json!({
+                    "connection": c.connection,
+                    "idle_s": idle_s,
+                    "age_s": age_s,
+                });
+                if let Some(pid) = c.pid {
+                    row["pid"] = json!(pid);
+                }
+                if let Some(client) = &c.client {
+                    row["client"] = json!(client);
+                }
+                if c.subscribed {
+                    row["subscribed"] = json!(true);
+                }
+                if let Some(method) = &c.last_method {
+                    row["last_method"] = json!(method);
+                }
+                (idle_s, c.connection, row)
+            })
+            .collect();
+        entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        entries.into_iter().map(|(_, _, row)| row).collect()
+    }
+}
+
+/// Removes an [`ActiveClient`] entry as soon as its connection ends.
+struct ClientSeat {
+    clients: Arc<ActiveClients>,
+    connection: u64,
+}
+
+impl Drop for ClientSeat {
+    fn drop(&mut self) {
+        let connection = self.connection;
+        self.clients.lock().retain(|c| c.connection != connection);
+    }
+}
+
+/// Process id and optional client label from a request message's `client` field, falling back to
+/// the `<pid>-<seq>` prefix of `owner` when older clients omit `client`.
+fn client_identity(msg: &Value, owner: Option<&str>) -> (Option<u32>, Option<String>) {
+    let client = msg.get("client");
+    let pid = client
+        .and_then(|c| c.get("pid"))
+        .and_then(Value::as_u64)
+        .and_then(|p| u32::try_from(p).ok())
+        .or_else(|| owner.and_then(|o| o.split('-').next()).and_then(|p| p.parse::<u32>().ok()));
+    let name =
+        client.and_then(|c| c.get("name")).and_then(Value::as_str).map(|s| s.trim().chars().take(64).collect::<String>()).filter(|s| !s.is_empty());
+    (pid, name)
+}
+
 /// An app's control server: its [`Protocol`], how it wakes the window for a request, and the
 /// requests every connection of its listeners has the window running (`control.running`).
 pub struct Hub {
@@ -86,6 +205,7 @@ pub struct Hub {
     watch: &'static DocumentWatch,
     running: Arc<Running>,
     open: Arc<AtomicUsize>,
+    clients: Arc<ActiveClients>,
     /// Requests whose client hung up before the window answered them (#24359).
     orphans: Orphans,
 }
@@ -101,6 +221,7 @@ impl Hub {
             watch: &DOCUMENT_WATCH,
             running: Arc::new(Running::new()),
             open: Arc::new(AtomicUsize::new(0)),
+            clients: Arc::new(ActiveClients::default()),
             orphans: Orphans::default(),
         }
     }
@@ -150,9 +271,19 @@ impl Hub {
                 // waits for that.
                 let _closed = closed_tx;
                 let connections = Arc::clone(&shared);
-                accept(listener, open, MAX_CONNECTIONS, max_line, REFUSAL_DRAIN, &shared, &spawn_thread, move |stream| {
-                    hub.serve_inner(stream, &token, requests.clone(), patient, Some(Arc::clone(&connections)))
-                });
+                let clients = Arc::clone(&hub.clients);
+                let auth_token = Arc::clone(&token);
+                accept(
+                    listener,
+                    open,
+                    MAX_CONNECTIONS,
+                    max_line,
+                    REFUSAL_DRAIN,
+                    &shared,
+                    Some((&clients, auth_token.as_str())),
+                    &spawn_thread,
+                    move |stream| hub.serve_inner(stream, &token, requests.clone(), patient, Some(Arc::clone(&connections))),
+                );
             })
             .map(drop)?;
         Ok(stop)
@@ -231,6 +362,7 @@ fn spawn_thread(thread: Box<dyn FnOnce() + Send + 'static>) -> Result<(), std::i
 /// refusing a thread is a reason to close one connection, not to end the app (#26214). A [`Stop`]
 /// ends it through `shared`: the connections it accepted are listed there so stopping closes them
 /// too, and the listener is dropped before it returns.
+#[allow(clippy::too_many_arguments)]
 fn accept(
     listener: TcpListener,
     open: Arc<AtomicUsize>,
@@ -238,6 +370,7 @@ fn accept(
     max_line: usize,
     drain: Duration,
     shared: &Arc<Accepted>,
+    clients: Option<(&Arc<ActiveClients>, &str)>,
     spawn: &SpawnThread,
     handle: impl Fn(TcpStream) + Clone + Send + 'static,
 ) {
@@ -248,10 +381,22 @@ fn accept(
         if open.fetch_add(1, Ordering::Relaxed) >= max {
             open.fetch_sub(1, Ordering::Relaxed);
             // A second handle only buys the read of what it already sent; the refusal goes either
-            // way (#10967).
+            // way (#10967). Client holder metadata is disclosed only after the caller proves it
+            // holds the control token (#32652).
             let mut out = stream;
             let mut reader = out.try_clone().ok().map(|socket| BufReader::new(ClientInput { socket, deadline: None, stopped: None }));
-            refuse(&mut out, reader.as_mut(), &json!({"ok": false, "error": TOO_MANY_CONNECTIONS}), max_line, drain);
+            let mut refusal = json!({"ok": false, "error": TOO_MANY_CONNECTIONS});
+            if let Some((active, expected_token)) = clients
+                && let Some(r) = reader.as_mut()
+                && overflow_authenticated(r, expected_token, max_line, drain.min(Duration::from_millis(50)))
+            {
+                let list = active.snapshot();
+                if !list.is_empty() {
+                    refusal["limit"] = json!(max);
+                    refusal["clients"] = Value::Array(list);
+                }
+            }
+            refuse(&mut out, reader.as_mut(), &refusal, max_line, drain);
             continue;
         }
         let id = shared.next.fetch_add(1, Ordering::Relaxed);
@@ -388,6 +533,24 @@ fn token_of(line: &str) -> Option<String> {
 /// connection is then closed.
 fn unauthorized(docs: &str) -> Value {
     json!({"ok": false, "error": format!("unauthorized: send the control token as \"token\" (see {docs})")})
+}
+
+/// Authenticate an overflow connection within a short bounded wait before disclosing active
+/// client metadata in a `TOO_MANY_CONNECTIONS` refusal (#32652).
+fn overflow_authenticated(reader: &mut BufReader<ClientInput>, token: &str, max_line: usize, wait: Duration) -> bool {
+    reader.get_mut().deadline = Some(Instant::now() + wait);
+    loop {
+        match read_line(reader, max_line) {
+            Ok(Some(raw)) => {
+                let line = String::from_utf8_lossy(&raw);
+                if line.trim().is_empty() {
+                    continue;
+                }
+                return token_of(&line).is_some_and(|t| tokens_match(&t, token));
+            }
+            Ok(None) | Err(_) => return false,
+        }
+    }
 }
 
 /// Refuse the connection: the reply, then the end of what we send, then what the client had
@@ -995,6 +1158,7 @@ impl Hub {
     fn serve_inner(&self, stream: TcpStream, token: &str, requests: Sender<ControlRequest>, patient: bool, stopped: Option<Arc<Accepted>>) {
         let (waits, running, documents, tx) = (self.waits, &self.running, self.watch, requests);
         let connection = running.connections.fetch_add(1, Ordering::Relaxed) + 1;
+        let _client_seat = self.clients.register(connection);
         let Ok(read) = stream.try_clone() else { return };
         let connection_owner = Arc::new(());
         let mut out = stream;
@@ -1058,6 +1222,8 @@ impl Hub {
                     let method = msg.get("method").and_then(Value::as_str).unwrap_or("").to_string();
                     let params = msg.get("params").cloned().unwrap_or(json!({}));
                     let owner = msg.get("owner").and_then(Value::as_str).map(|s| s.chars().take(64).collect::<String>());
+                    let (pid, client_name) = client_identity(&msg, owner.as_deref());
+                    self.clients.note_request(connection, pid, client_name.as_deref(), &method);
                     let read_only = self.protocol.is_read_only(&method, &params);
                     // A request that timed out may have finished since (#1618). `control.running`,
                     // `control.capabilities`, and read-only inspection queries leave that reply where it is.
@@ -1200,6 +1366,7 @@ impl Hub {
             let sent = match joining.zip(document_of(&reply)) {
                 Some((counted, seen)) => match Subscription::start(documents, self.protocol.change_event(), counted, &out, seen, &reply) {
                     Some((subscription, sent)) => {
+                        self.clients.note_subscribed(connection);
                         events = Some(subscription);
                         sent
                     }
@@ -1341,6 +1508,7 @@ mod tests {
                 MAX_LINE,
                 Duration::from_secs(30),
                 &Arc::new(Accepted::default()),
+                None,
                 &spawn_thread,
                 |mut s: TcpStream| {
                     let _ = std::io::copy(&mut s, &mut std::io::sink());
@@ -1383,6 +1551,7 @@ mod tests {
                 MAX_LINE,
                 REFUSAL_DRAIN,
                 &Arc::new(Accepted::default()),
+                None,
                 // No thread for any connection, as once the operating system's thread limit is
                 // reached. The listener keeps accepting meanwhile: a later call may get a thread.
                 &|_| Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "failed to spawn thread")),
@@ -2553,5 +2722,66 @@ mod tests {
         lines_a.read_line(&mut line).unwrap();
         let reply_a: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(reply_a["id"], 11, "{reply_a}");
+    }
+
+    /// #32652: a refusal at [`MAX_CONNECTIONS`] names the connected clients (PID, client name,
+    /// subscription state, idle seconds) so the caller can see which processes hold the slots.
+    #[test]
+    fn too_many_connections_refusal_lists_holding_clients() {
+        let token = "0123456789abcdef0123456789abcdef";
+        let hub = hub(Waits::default(), &DOCUMENT_WATCH);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = channel::<ControlRequest>();
+        std::thread::spawn(move || {
+            for req in rx {
+                let _ = req.reply.send(json!({"ok": true, "result": {"document_id": "doc-1", "revision": 1}}));
+            }
+        });
+        let stop = hub.listen_stoppable(listener, token.into(), tx, false).unwrap();
+
+        let mut held = Vec::with_capacity(MAX_CONNECTIONS);
+        for i in 0..MAX_CONNECTIONS {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let method = if i % 2 == 0 { "control.subscribe" } else { "document.revision" };
+            let pid = 40_000 + i as u32;
+            send(&mut s, &json!({"id": 1, "method": method, "token": token, "client": {"pid": pid, "name": "solidcraft-mcp"}})).unwrap();
+            let mut line = String::new();
+            BufReader::new(s.try_clone().unwrap()).read_line(&mut line).unwrap();
+            let ok: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(ok["ok"], true, "{ok}");
+            held.push(s);
+        }
+
+        // An unauthenticated caller receives the generic refusal without active client metadata.
+        let mut unauth = TcpStream::connect(addr).unwrap();
+        unauth.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        send(&mut unauth, &json!({"id": 1, "method": "document.revision", "token": "wrong-token"})).unwrap();
+        let mut line = String::new();
+        BufReader::new(unauth.try_clone().unwrap()).read_line(&mut line).unwrap();
+        let unauth_refused: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(unauth_refused["ok"], false, "{unauth_refused}");
+        assert_eq!(unauth_refused["error"], TOO_MANY_CONNECTIONS, "{unauth_refused}");
+        assert!(unauth_refused.get("clients").is_none(), "{unauth_refused}");
+        assert!(unauth_refused.get("limit").is_none(), "{unauth_refused}");
+
+        let mut late = TcpStream::connect(addr).unwrap();
+        late.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        send(&mut late, &json!({"id": 1, "method": "document.revision", "token": token})).unwrap();
+        line.clear();
+        BufReader::new(late.try_clone().unwrap()).read_line(&mut line).unwrap();
+        let refused: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert_eq!(refused["error"], TOO_MANY_CONNECTIONS, "{refused}");
+        assert_eq!(refused["limit"], MAX_CONNECTIONS, "{refused}");
+        let clients = refused["clients"].as_array().expect("clients array");
+        assert_eq!(clients.len(), MAX_CONNECTIONS, "{refused}");
+        assert!(clients.iter().all(|c| c["client"] == "solidcraft-mcp"), "{refused}");
+        assert!(clients.iter().any(|c| c["pid"] == 40_000 && c["subscribed"] == true), "{refused}");
+        assert!(clients.iter().any(|c| c["pid"] == 40_001 && c.get("subscribed").is_none()), "{refused}");
+
+        drop(held);
+        stop.stop();
     }
 }

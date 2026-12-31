@@ -54,13 +54,13 @@
     "cmd.generator.template": "Try Code Template"
   },
   "ar": {
-    "cmd.component.set_link_parameters": "Set Link Parameters",
+    "cmd.component.set_link_parameters": "تعيين معاملات الرابط",
     "cmd.generator.check": "فحص المولّد",
-    "cmd.generator.code": "Print Ordering Code",
-    "cmd.generator.insert": "Insert Part From Ordering Code",
+    "cmd.generator.code": "إخراج رمز الطلب",
+    "cmd.generator.insert": "إدراج قطعة من رمز الطلب",
     "cmd.generator.list": "عرض المولّدات",
     "cmd.generator.parse": "قراءة رمز الطلب",
-    "cmd.generator.template": "Try Code Template"
+    "cmd.generator.template": "تجربة قالب الرمز"
   },
   "he": {
     "cmd.component.set_link_parameters": "Set Link Parameters",

@@ -1,1 +1,0 @@
-blend: keep near-pole crossings distinct from poles using local crossing reach, monotone short classification intervals, and seam-pinned trim endpoint fixes

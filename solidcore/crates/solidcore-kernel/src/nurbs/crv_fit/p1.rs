@@ -50,6 +50,8 @@
 //!   block, outside the data / parameter / knot slices, or to entries upstream never
 //!   initialised (a [`cpts_from_srf_data`] matrix larger than the extracted row or
 //!   column) return [`SolidError::InvalidInput`] instead of undefined behaviour.
+//! - [`approx_knots`] with two control points fits the line through the first and the
+//!   last point, as its contract says; upstream's branch for it takes the first two.
 //! - The `NL_STACKS` arguments and the routine-name strings have no counterpart.
 //! - Work arrays that cannot be reserved return [`NurbsFailure::Memory`] (upstream's
 //!   `NL_MEM_ERR` from a failed `N_Malloc`) instead of aborting. Index arithmetic on
@@ -67,14 +69,15 @@ use crate::nurbs::fit_arrays::{
     add, alloc, at, at_mut, banded, basis, copy_knots, curve, hi, idx, mget, mset, out_of_range,
     put, sg, Block,
 };
-use crate::nurbs::geom::{dist_cpt_cpt_homo, dist_pt_pt};
+use crate::nurbs::geom::{dist_cpt_cpt, dist_cpt_cpt_homo, dist_pt_pt};
 use crate::nurbs::knots::{KnotVector, Side};
-use crate::nurbs::math::{blend_pt, translate_sum2_pts, CPoint, RealMatrix};
+use crate::nurbs::math::{blend_pt, translate_sum2_pts, CPoint, RealMatrix, NOW};
 
 mod sealed {
     pub trait Sealed {}
     impl Sealed for crate::math::Vec3 {}
     impl Sealed for crate::nurbs::math::CPoint {}
+    impl Sealed for super::Homogeneous {}
 }
 
 /// Data accepted by the fitting routines: Euclidean points (`Vec3`, upstream
@@ -82,7 +85,8 @@ mod sealed {
 pub trait FitPoint: Copy + sealed::Sealed {
     /// `NL_ZERO` / `NL_CZERO`.
     const ZERO: Self;
-    /// Distance used for parametrisation (`N_DistPtPt` / `N_DistCptCptHomo`).
+    /// Distance used for parametrisation: Euclidean between the represented points so chord-length
+    /// and centripetal parameters stay invariant under rigid motions and weight rescaling.
     fn dist(self, other: Self) -> f64;
     /// Control point holding this datum (`N_PtToCPt` / `N_CopyCPt`).
     fn to_cpoint(self) -> CPoint;
@@ -126,7 +130,14 @@ impl FitPoint for Vec3 {
 impl FitPoint for CPoint {
     const ZERO: Self = CPoint::ZERO;
     fn dist(self, other: Self) -> f64 {
-        dist_cpt_cpt_homo(self, other)
+        // Measure Euclidean distance between the represented 3D points so rational curves with
+        // varying weights produce translation-invariant parameters; fall back to homogeneous
+        // distance only for degenerate zero-weight inputs.
+        if (self.w == NOW || self.w != 0.0) && (other.w == NOW || other.w != 0.0) {
+            dist_cpt_cpt(self, other)
+        } else {
+            dist_cpt_cpt_homo(self, other)
+        }
     }
     fn to_cpoint(self) -> CPoint {
         self
@@ -142,6 +153,34 @@ impl FitPoint for CPoint {
     }
     fn for_back(cm: &RealMatrix, rhs: &[Self]) -> Result<Vec<CPoint>> {
         cm.for_back_cpoints(rhs)
+    }
+}
+
+/// A control point measured by the distance between its homogeneous coordinates, as every
+/// [`CPoint`] was before #33625: for the parameters of a loft that keeps the shape it was made
+/// with then ([`crate::sweep::skin_ends::SkinStarts::homogeneous_spacing`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Homogeneous(pub(crate) CPoint);
+
+impl FitPoint for Homogeneous {
+    const ZERO: Self = Self(CPoint::ZERO);
+    fn dist(self, other: Self) -> f64 {
+        dist_cpt_cpt_homo(self.0, other.0)
+    }
+    fn to_cpoint(self) -> CPoint {
+        self.0
+    }
+    fn scaled(self, alpha: f64) -> Self {
+        Self(self.0.scale(alpha))
+    }
+    fn translate_sum2(c: Self, alpha: f64, a: Self, beta: f64, b: Self) -> Self {
+        Self(CPoint::translate_sum2(c.0, alpha, a.0, beta, b.0))
+    }
+    fn blend(&mut self, alpha: f64, a: Self) {
+        CPoint::blend(&mut self.0, alpha, a.0);
+    }
+    fn for_back(cm: &RealMatrix, rhs: &[Self]) -> Result<Vec<CPoint>> {
+        cm.for_back_cpoints(&rhs.iter().map(|p| p.0).collect::<Vec<_>>())
     }
 }
 
@@ -804,8 +843,11 @@ pub fn interp_first_derivs_and_knots<P: FitPoint>(
 
 /// Least-squares approximation of the points `a[0..=m]` at the parameters `u` by a
 /// curve with control points `0..=n`, degree `p` and knot vector `knt`, through the
-/// first and last point (upstream `N_FitCrvApproxKnots`). For `n < 2` the result is
-/// the line between `a[0]` and `a[1]`.
+/// first and last point (upstream `N_FitCrvApproxKnots`). For `n < 2` (two control
+/// points) the result is the line from the first point `a[0]` to the last `a[m]`: the
+/// only curve of two control points through both. Upstream's branch for it took the
+/// first two points, `a[0]` and `a[1]`, which leaves the last point off the curve
+/// whenever there are more than two.
 ///
 /// # Errors
 ///
@@ -836,19 +878,17 @@ pub fn approx_knots<P: FitPoint>(
     let uc = copy_knots(knt, mc, OP)?;
     let mut pw = alloc(n, CPoint::default(), OP)?;
 
-    if n < 2 {
-        // Just a line between 2 points.
-        put(&mut pw, 0, at(a, 0, OP)?.to_cpoint(), OP)?;
-        put(&mut pw, 1, at(a, 1, OP)?.to_cpoint(), OP)?;
-        return curve(pw, p, uc, OP);
+    // Check error, before either branch: a two-point fit of one sample is refused too.
+    if mk != mc || p > n || m < n {
+        return Err(SolidError::nurbs(OP, NurbsFailure::Input));
     }
 
-    // Check error.
-    if mk != mc {
-        return Err(SolidError::nurbs(OP, NurbsFailure::Input));
-    }
-    if n < 2 || p > n || m < n {
-        return Err(SolidError::nurbs(OP, NurbsFailure::Input));
+    if n < 2 {
+        // The line through the first and the last point: with two control points, the
+        // end interpolation fixes both.
+        put(&mut pw, 0, at(a, 0, OP)?.to_cpoint(), OP)?;
+        put(&mut pw, 1, at(a, m, OP)?.to_cpoint(), OP)?;
+        return curve(pw, p, uc, OP);
     }
 
     // Compute coefficient matrix.
@@ -1162,7 +1202,56 @@ mod tests {
             assert!((eval(&c, *t) - *q).length() < 1e-9);
         }
         let line = approx_knots(&a, &u, &KnotVector::from_slice(&[0.0; 4]).unwrap(), 1, 1).unwrap();
-        assert_eq!(line.cpts()[1], CPoint::from_point(a[1]));
+        assert_eq!(
+            line.cpts()[1],
+            CPoint::from_point(a[10]),
+            "the line runs to the last point"
+        );
+    }
+
+    /// Two control points: the fit is the line through the first and the last point, as the
+    /// contract says, whatever lies between them (five points on a line here, and the same
+    /// ends with the middle points off it). Before, it was the line through the first two
+    /// points, which a rebuild of a two-section loft's straight direction met.
+    #[test]
+    fn two_control_points_fit_the_line_through_the_first_and_last_point() {
+        let on_line: Vec<Vec3> = (0..=4)
+            .map(|i| Vec3::new(f64::from(i), 2.0 * f64::from(i), -1.0))
+            .collect();
+        let u = [0.0, 0.25, 0.5, 0.75, 1.0];
+        let knt = KnotVector::from_slice(&[0.0, 0.0, 1.0, 1.0]).unwrap();
+        let line = approx_knots(&on_line, &u, &knt, 1, 1).unwrap();
+        assert_eq!(
+            line.cpts(),
+            &[
+                CPoint::from_point(on_line[0]),
+                CPoint::from_point(on_line[4])
+            ][..]
+        );
+        for (q, t) in on_line.iter().zip(&u) {
+            assert!((eval(&line, *t) - *q).length() < 1e-12, "{q:?} at {t}");
+        }
+        let mut bent = on_line.clone();
+        bent[2] = Vec3::new(2.0, 9.0, 3.0);
+        let ends = approx_knots(&bent, &u, &knt, 1, 1).unwrap();
+        assert_eq!(
+            ends.cpts(),
+            &[CPoint::from_point(bent[0]), CPoint::from_point(bent[4])][..]
+        );
+    }
+
+    /// solidcraft#32946's review: one sample is fewer than a two-point fit takes (`m < n`), and
+    /// is refused as the contract says, not fitted as a constant curve.
+    #[test]
+    fn a_two_point_fit_of_one_sample_is_refused() {
+        let one = [Vec3::new(1.0, 2.0, 3.0)];
+        let knt = KnotVector::from_slice(&[0.0, 0.0, 1.0, 1.0]).unwrap();
+        let refused = approx_knots(&one, &[0.0], &knt, 1, 1);
+        assert!(
+            matches!(refused, Err(ref e) if matches!(e.nurbs_failure(), Some(NurbsFailure::Input))),
+            "{:?}",
+            refused.map(|c| c.cpts().to_vec())
+        );
     }
 
     #[test]
@@ -1213,5 +1302,56 @@ mod tests {
         assert!(approx_knots(&a, &u, &knt, big, big).is_err());
         let cm = RealMatrix::new(4, 4, MatrixType::Full, 0).unwrap();
         assert!(derivs_matrix(&a, big, &knt, a[0], a[1], &cm).is_err());
+    }
+
+    /// Chord-length and centripetal parameters of rational `CPoint`s must be invariant under
+    /// rigid translations and positive weight rescaling, and stay finite on degenerate w = 0
+    /// points (#33625).
+    #[test]
+    fn issue_33625_cpoint_param_values_are_translation_and_weight_invariant() {
+        let euclid = [
+            Vec3::new(2.0, 0.0, 0.0),
+            Vec3::new(2.0, 2.0, 10.0),
+            Vec3::new(6.0, 0.0, 16.0),
+        ];
+        let weights = [1.0, std::f64::consts::FRAC_1_SQRT_2, 1.0];
+        let make_cpts = |shift: Vec3, scale_w: f64| -> Vec<CPoint> {
+            euclid
+                .iter()
+                .zip(weights)
+                .map(|(&p, w)| {
+                    let q = p + shift;
+                    let sw = w * scale_w;
+                    CPoint::new(q.x * sw, q.y * sw, q.z * sw, sw)
+                })
+                .collect()
+        };
+        for method in [ParamMethod::ChordLength, ParamMethod::Centripetal] {
+            let want = param_values(&euclid, method).unwrap();
+            for (shift, scale_w) in [
+                (Vec3::ZERO, 1.0),
+                (Vec3::new(0.0, 0.0, 60.0), 1.0),
+                (Vec3::new(0.0, 0.0, -16.0), 1.0),
+                (Vec3::new(500.0, -300.0, 1000.0), 1.0),
+                (Vec3::new(0.0, 0.0, 1000.0), 3.5),
+            ] {
+                let got = param_values(&make_cpts(shift, scale_w), method).unwrap();
+                assert_eq!(got.len(), want.len());
+                for (g, w) in got.iter().zip(&want) {
+                    assert!(
+                        (g - w).abs() < 1e-12,
+                        "method={method:?} shift={shift:?} scale_w={scale_w}: got {got:?} vs want {want:?}"
+                    );
+                }
+            }
+        }
+        // Degenerate zero-weight inputs must not produce NaN or infinity.
+        let degen = [
+            CPoint::new(0.0, 0.0, 0.0, 0.0),
+            CPoint::new(1.0, 0.0, 0.0, 0.0),
+            CPoint::new(3.0, 0.0, 0.0, 0.0),
+        ];
+        let u = param_values(&degen, ParamMethod::ChordLength).unwrap();
+        assert!(u.iter().all(|v| v.is_finite()), "{u:?}");
     }
 }

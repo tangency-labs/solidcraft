@@ -208,52 +208,31 @@ fn concave_reach(chord: f64, sagitta: f64, p: f64, height: f64) -> Option<f64> {
     Some((p * p + (height - h) * (height - h + 2.0 * radius)) / (reach + radius))
 }
 
-/// A bead's face between the feet: one arc over the whole chord, or two that meet on the
-/// chord's middle point, each over its own half-chord at its own sagitta (`> 0` convex, `< 0`
-/// concave, 0 a straight half). The halves need not be tangent where they meet; a kink there is
-/// allowed. The first half runs from foot 1, the second to foot 2.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum BeadFace {
-    /// One arc at this sagitta over the chord ([`BeadDefinition::sagitta`]).
-    Arc(f64),
-    /// Two arcs at these sagittas over the half-chords, foot 1's first ([`half_rows`]).
-    Halves([f64; 2]),
-}
+/// A bead's face between the feet: `solidcore-weld-values`' plain value, so an application's
+/// kernel interface names it without naming solidcore.
+pub use solidcore_weld_values::BeadFace;
 
-impl BeadFace {
-    /// Every sagitta the face has (an arc's twice).
-    fn sagittas(self) -> [f64; 2] {
-        match self {
-            Self::Arc(s) => [s, s],
-            Self::Halves(s) => s,
-        }
-    }
-
-    /// Whether every sagitta is 0: the face is the chord.
-    #[must_use]
-    pub fn is_flat(self) -> bool {
-        self.sagittas().iter().all(|&s| s == 0.0)
-    }
-
+/// What solidcore reads of a bead's face ([`BeadFace`], `solidcore-weld-values`' plain value):
+/// the face scaled, and its check.
+pub trait BeadFaceExt: Sized {
     /// The face with every sagitta times `k` (a bead's ramp shrinking it towards a tip).
     #[must_use]
-    pub fn scaled(self, k: f64) -> Self {
+    fn scaled(self, k: f64) -> Self;
+    /// Whether every sagitta is finite.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` for a sagitta that is not finite.
+    fn check(self) -> Result<()>;
+}
+
+impl BeadFaceExt for BeadFace {
+    /// The face with every sagitta times `k` (a bead's ramp shrinking it towards a tip).
+    fn scaled(self, k: f64) -> Self {
         match self {
             Self::Arc(s) => Self::Arc(s * k),
             Self::Halves([a, b]) => Self::Halves([a * k, b * k]),
         }
-    }
-
-    /// Whether some part of the face is concave (a negative sagitta).
-    #[must_use]
-    pub fn any_concave(self) -> bool {
-        self.sagittas().iter().any(|&s| s < 0.0)
-    }
-
-    /// Whether some part of the face is convex (a positive sagitta).
-    #[must_use]
-    pub fn any_convex(self) -> bool {
-        self.sagittas().iter().any(|&s| s > 0.0)
     }
 
     /// Whether every sagitta is finite.
@@ -261,7 +240,7 @@ impl BeadFace {
     /// # Errors
     ///
     /// `InvalidInput` for a sagitta that is not finite.
-    pub fn check(self) -> Result<()> {
+    fn check(self) -> Result<()> {
         if self.sagittas().iter().all(|s| s.is_finite()) {
             Ok(())
         } else {
@@ -270,13 +249,6 @@ impl BeadFace {
                 "a bead's sagittas are finite",
             ))
         }
-    }
-}
-
-impl From<f64> for BeadFace {
-    /// One arc at the sagitta (what a bead's lone `sagitta` has always been).
-    fn from(sagitta: f64) -> Self {
-        Self::Arc(sagitta)
     }
 }
 

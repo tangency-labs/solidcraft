@@ -28,7 +28,7 @@ fn cloud(visible: bool) -> PointCloud {
 /// A cloud of `points` (design mm), placed where its file put it.
 fn cloud_of(points: &[[f32; 3]], visible: bool) -> PointCloud {
     PointCloud {
-        id: 1,
+        id: solidcraft_engine::doc::ids::ObjectId::numbered(1),
         name: "Scan".into(),
         file: "scan.ply".into(),
         origin: Vec3::ZERO,
@@ -60,7 +60,7 @@ fn fixture(snap: bool, visible: bool) -> (Harness, Proj, egui::Pos2) {
 /// [`fixture`] with a cloud of the test's own; the cursor is still over [`SAMPLE`].
 fn fixture_with(snap: bool, cloud: PointCloud) -> (Harness, Proj, egui::Pos2) {
     let mut h = Harness::new();
-    h.app.preferences.look_at_anim = false;
+    h.app.preferences.navigation.look_at_anim = false;
     h.app.preferences.sketch_open_look_at = false;
     h.app.preferences.sketch_snap_to_point_clouds = snap;
     h.step(&json!({"call": "engine.execute", "params": {"command": "sketch.create", "params": {

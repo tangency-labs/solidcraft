@@ -59,6 +59,12 @@ pub fn is_separator(c: char) -> bool {
     matches!(c, '-' | '_' | ' ' | '/' | '.')
 }
 
+/// Normalize a code or template prefix for prefix matching: drop separators and uppercase ASCII,
+/// bounded to [`MAX_CODE_CHARS`] input characters so hostile strings stay cheap.
+pub fn normalize_code_prefix(s: &str) -> String {
+    s.trim().chars().take(MAX_CODE_CHARS).filter(|c| !is_separator(*c)).map(|c| c.to_ascii_uppercase()).collect()
+}
+
 /// A plain name: letters, digits and underscores, not starting with a digit.
 pub fn is_name(s: &str) -> bool {
     let mut chars = s.chars();
@@ -494,6 +500,14 @@ impl Template {
     /// What every code of this template starts with, for an index: the leading fixed text in
     /// capitals, with each value of a leading choice or letter map appended (at most 64).
     pub fn prefixes(&self) -> Vec<String> {
+        let mut out = self.all_prefixes();
+        out.truncate(64);
+        out
+    }
+
+    /// Complete set of leading prefixes for prefix matching (bounded by the manifest's 256-entry
+    /// choice/map limit rather than the 64-entry listing summary cap).
+    pub fn all_prefixes(&self) -> Vec<String> {
         let mut lit = String::new();
         let mut next = None;
         for n in &self.nodes {
@@ -506,8 +520,8 @@ impl Template {
             }
         }
         match next {
-            Some(Node::Field { kind: FieldKind::Choice(v), .. }) => v.iter().take(64).map(|x| format!("{lit}{}", x.to_ascii_uppercase())).collect(),
-            Some(Node::Field { kind: FieldKind::Map(p), .. }) => p.iter().take(64).map(|(c, _)| format!("{lit}{}", c.to_ascii_uppercase())).collect(),
+            Some(Node::Field { kind: FieldKind::Choice(v), .. }) => v.iter().map(|x| format!("{lit}{}", x.to_ascii_uppercase())).collect(),
+            Some(Node::Field { kind: FieldKind::Map(p), .. }) => p.iter().map(|(c, _)| format!("{lit}{}", c.to_ascii_uppercase())).collect(),
             _ => vec![lit],
         }
     }
@@ -760,6 +774,9 @@ impl Matcher<'_> {
                         continue;
                     }
                     let Ok(n) = text.parse::<f64>() else { continue };
+                    // `-0` is zero: a dash before the number can be a separator, and a negative zero
+                    // would print as `-0` and not read back as the code it came from.
+                    let n = if n == 0.0 { 0.0 } else { n };
                     if !n.is_finite() || n < *min || n > *max {
                         continue;
                     }
@@ -904,8 +921,10 @@ fn print_field(name: &str, kind: &FieldKind, v: &Json) -> Result<String, Templat
         FieldKind::Int { min, max, step } => {
             let n = match v.as_i64() {
                 Some(n) => n,
-                None => match v.as_f64().filter(|x| x.is_finite() && x.fract() == 0.0 && x.abs() <= 1e12) {
-                    Some(x) => x as i64,
+                None => match v.as_f64().filter(|x| x.is_finite() && x.fract() == 0.0) {
+                    Some(x) if x.abs() <= 1e12 => x as i64,
+                    // A whole number past what any int field holds (a float, or above i64::MAX).
+                    Some(x) => return bad_field(name, format!("{x} is outside {min}..{max}")),
                     None => return bad_field(name, "must be a whole number"),
                 },
             };
@@ -919,6 +938,8 @@ fn print_field(name: &str, kind: &FieldKind, v: &Json) -> Result<String, Templat
         }
         FieldKind::Decimal { min, max, step, digits } => {
             let Some(x) = v.as_f64().filter(|x| x.is_finite()) else { return bad_field(name, "must be a number") };
+            // Negative zero is zero: it would print as `-0`.
+            let x = if x == 0.0 { 0.0 } else { x };
             if x < *min || x > *max {
                 return bad_field(name, format!("{x} is outside {min}..{max}"));
             }

@@ -34,6 +34,11 @@
       <string>6F1A6C55-2B5E-4C1F-9C3B-0B2C2D5E8A02</string>
       <key>PayloadDisplayName</key>
       <string>SolidCraft</string>
+      <key>Recommended</key>
+      <dict>
+        <key>DefaultUnits</key>
+        <string>mm</string>
+      </dict>
       <key>CheckForUpdates</key>
       <integer>0</integer>
       <key>UsageStatistics</key>
@@ -44,6 +49,8 @@
       <string>Example Corp</string>
       <key>SettingsProfile</key>
       <string>/Library/Application Support/Example Corp/solidcraft-profile.json</string>
+      <key>UpdateMaxVersion</key>
+      <string>0.56.0</string>
       <key>UpdateFeedUrl</key>
       <string>https://updates.example.org/solidcraft/latest.json</string>
     </dict>

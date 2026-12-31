@@ -39,9 +39,9 @@
 //! ([`KnotLines::jumps_at`]); "Smooth lines only" below is the drop's rule.
 //!
 //! **On a line.** A parameter within the kernel's parameter zero ([`EFF_ZERO_PARAM`]) of
-//! a knot, relative to the surface's knot range in that direction, is the knot
-//! ([`KnotLines::settle`]): only at the knot itself do the surface's evaluators answer
-//! from the side asked for, and a piece shorter than that has no second derivative left
+//! a knot, relative to the surface's knot range in that direction, is the knot, the nearest
+//! where two are that close ([`KnotLines::settle`]): only at the knot itself do the
+//! surface's evaluators answer from the side asked for, and a piece shorter than that has no second derivative left
 //! in double precision. The point moves by at most that zero times `|S_u|` (or `|S_v|`),
 //! which the drop's measured deviation includes.
 //!
@@ -113,6 +113,12 @@ impl KnotLine {
         }
     }
 
+    /// Fraction of a straight step before reaching a line between `from` and `to`.
+    pub(crate) fn fraction(&self, from: Point2, to: Point2) -> f64 {
+        let a = self.offset(from);
+        a / (a - self.offset(to))
+    }
+
     /// `uv` with its parameter in this line's direction put on the knot.
     #[must_use]
     pub fn put_on(&self, uv: Point2) -> Point2 {
@@ -152,6 +158,17 @@ impl KnotLine {
     }
 }
 
+/// The knot of `knots` nearest to `x`, of those within `zero` of it. Two lines can be nearer
+/// each other than the parameter zero (tangency-labs/solidcraft#38296): a point on one of them
+/// is within it of both, and is on its own.
+fn nearest_knot(x: f64, knots: &[f64], zero: f64) -> Option<f64> {
+    knots
+        .iter()
+        .copied()
+        .filter(|&knot| (x - knot).abs() <= zero)
+        .min_by(|a, b| (x - a).abs().total_cmp(&(x - b).abs()))
+}
+
 /// The `C0` knot lines of a drop surface inside its drop domain (module docs), with the
 /// parameter zero of each direction.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -181,9 +198,21 @@ impl KnotLines {
     ///
     /// Those of the surface's knots (a B-spline surface without its NURB).
     pub fn of(surface: &Surface, uv_domain: &Extent2d) -> Result<Self> {
+        Self::of_with_kernel(None, surface, uv_domain)
+    }
+
+    pub(crate) fn for_crossing(
+        k: &Kernel,
+        surface: &Surface,
+        uv_domain: &Extent2d,
+    ) -> Result<Self> {
+        Self::of_with_kernel(Some(k), surface, uv_domain)
+    }
+
+    fn of_with_kernel(k: Option<&Kernel>, surface: &Surface, uv_domain: &Extent2d) -> Result<Self> {
         match surface.kind() {
-            SurfaceKind::BSpline(b) => Self::of_net(b, uv_domain),
-            SurfaceKind::ProceduralBlend(p) => Self::of_net(p.net(), uv_domain),
+            SurfaceKind::BSpline(b) => Self::of_net(k, b, uv_domain),
+            SurfaceKind::ProceduralBlend(p) => Self::of_net(k, p.net(), uv_domain),
             _ => Ok(Self::none()),
         }
     }
@@ -198,9 +227,9 @@ impl KnotLines {
     /// As [`KnotLines::of`], and those of making a revolution's base NURB.
     pub fn of_trace(k: &Kernel, surface: &Surface, uv_domain: &Extent2d) -> Result<Self> {
         match surface.kind() {
-            SurfaceKind::SurfOfExtrusion(e) => Self::of_net(e.base(), uv_domain),
+            SurfaceKind::SurfOfExtrusion(e) => Self::of_net(None, e.base(), uv_domain),
             SurfaceKind::SurfOfRevolution(r) => {
-                let mut lines = Self::of_net(surface.analytic_base_with_nurb(k)?, uv_domain)?;
+                let mut lines = Self::of_net(None, surface.analytic_base_with_nurb(k)?, uv_domain)?;
                 // the sweep circle's arc ends are no lines of the surface: a line there,
                 // the nearest ahead, would hide the profile's (`ahead_within_zero`); the
                 // profile runs in v, or in u with `swap_uv` (`gen_dir_param_extent`)
@@ -216,30 +245,35 @@ impl KnotLines {
     }
 
     /// The lines of the B-spline surface `b` inside `uv_domain`.
-    fn of_net(b: &BSplineSurface, uv_domain: &Extent2d) -> Result<Self> {
+    fn of_net(k: Option<&Kernel>, b: &BSplineSurface, uv_domain: &Extent2d) -> Result<Self> {
+        const OP: &str = "intersect::surface_drop_lib::knot_lines::KnotLines::of_net";
+        let poll = || k.map_or(Ok(()), |kernel| kernel.check_cancelled(OP));
         let mut lines = Self::none();
         for (direction, inside) in [
             (SurfParamType::U, uv_domain.u_interval()),
             (SurfParamType::V, uv_domain.v_interval()),
         ] {
+            poll()?;
             let (knots, multiplicities) = b.knots(direction, None)?;
             let degree = b.degree(direction);
             let (Some(&first), Some(&last)) = (knots.first(), knots.last()) else {
                 continue;
             };
             let zero = EFF_ZERO_PARAM * (last - first);
-            let found = knots
-                .iter()
-                .zip(&multiplicities)
-                .filter(|&(&knot, &multiplicity)| {
-                    multiplicity >= degree
-                        && knot > first
-                        && knot < last
-                        && knot > inside.min() + zero
-                        && knot < inside.max() - zero
-                })
-                .map(|(&knot, _)| knot)
-                .collect();
+            let mut found = Vec::new();
+            for (i, (&knot, &multiplicity)) in knots.iter().zip(&multiplicities).enumerate() {
+                if i % 256 == 0 {
+                    poll()?;
+                }
+                if multiplicity >= degree
+                    && knot > first
+                    && knot < last
+                    && knot > inside.min() + zero
+                    && knot < inside.max() - zero
+                {
+                    found.push(knot);
+                }
+            }
             if direction == SurfParamType::U {
                 lines.u = found;
                 lines.zero[0] = zero;
@@ -251,9 +285,9 @@ impl KnotLines {
         Ok(lines)
     }
 
-    /// `uv` put on each line within the parameter zero of it across which `surface` is
-    /// smooth there and a first derivative jumps (module docs), and whether it is then on
-    /// a `u = knot` line and on a `v = knot` line. Across a crease, where the two sides'
+    /// `uv` put on the nearest line of each direction within the parameter zero of it, where
+    /// `surface` is smooth across it and a first derivative jumps (module docs), and whether it
+    /// is then on a `u = knot` line and on a `v = knot` line. Across a crease, where the two sides'
     /// derivatives agree, or where the surface cannot be evaluated, `uv` keeps its
     /// parameter and is on no line.
     ///
@@ -302,16 +336,10 @@ impl KnotLines {
         line.offset(uv).abs() <= zero
     }
 
-    /// `uv` with each parameter within the parameter zero of a line put on that line.
+    /// `uv` with each parameter within the parameter zero of a line put on the nearest one.
     #[must_use]
     fn on_lines(&self, uv: Point2) -> Point2 {
-        let put = |x: f64, knots: &[f64], zero: f64| {
-            knots
-                .iter()
-                .copied()
-                .find(|&knot| (x - knot).abs() <= zero)
-                .unwrap_or(x)
-        };
+        let put = |x: f64, knots: &[f64], zero: f64| nearest_knot(x, knots, zero).unwrap_or(x);
         Point2::new(
             put(uv.x, &self.u, self.zero[0]),
             put(uv.y, &self.v, self.zero[1]),
@@ -323,28 +351,96 @@ impl KnotLines {
         [self.u.contains(&uv.x), self.v.contains(&uv.y)]
     }
 
+    /// Whether this surface has no interior `C0` knot lines in the domain.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.u.is_empty() && self.v.is_empty()
+    }
+
+    /// Parameter zero for `direction` (`EFF_ZERO_PARAM` times the surface's knot range).
+    #[must_use]
+    pub fn zero(&self, direction: SurfParamType) -> f64 {
+        if direction == SurfParamType::U {
+            self.zero[0]
+        } else {
+            self.zero[1]
+        }
+    }
+
+    /// The nearest `u = knot` and `v = knot` lines within parameter zero of `uv`.
+    #[must_use]
+    pub fn within_zero(&self, uv: Point2) -> [Option<KnotLine>; 2] {
+        let find = |direction: SurfParamType, x: f64, knots: &[f64], zero: f64| {
+            nearest_knot(x, knots, zero).map(|knot| KnotLine { direction, knot })
+        };
+        [
+            find(SurfParamType::U, uv.x, &self.u, self.zero[0]),
+            find(SurfParamType::V, uv.y, &self.v, self.zero[1]),
+        ]
+    }
+
+    /// All lines with `a` strictly outside parameter zero on one side and `b` strictly on the
+    /// other side, sorted by ascending fraction along the straight step from `a` to `b`.
+    ///
+    /// A point `a` already within parameter zero of a knot line is on that line, not approaching
+    /// it from the other side, so departing steps from a knot line are not clipped back onto it.
+    #[must_use]
+    pub fn crossed_sorted(&self, a: Point2, b: Point2) -> Vec<(f64, KnotLine)> {
+        let mut out = Vec::new();
+        for (direction, knots, from, to, zero) in [
+            (SurfParamType::U, &self.u, a.x, b.x, self.zero[0]),
+            (SurfParamType::V, &self.v, a.y, b.y, self.zero[1]),
+        ] {
+            for &knot in knots {
+                let separates =
+                    (from < knot - zero && knot < to) || (to < knot && knot < from - zero);
+                if !separates {
+                    continue;
+                }
+                let fraction = (knot - from) / (to - from);
+                if fraction.is_finite() {
+                    out.push((fraction, KnotLine { direction, knot }));
+                }
+            }
+        }
+        out.sort_by(|(fa, _), (fb, _)| fa.total_cmp(fb));
+        out
+    }
+
     /// The line with `a` and `b` strictly on its two sides that the straight step from
     /// `a` to `b` reaches first; `None` when no line separates them (a point on a line is
     /// on neither side of it).
     #[must_use]
     pub fn crossed(&self, a: Point2, b: Point2) -> Option<KnotLine> {
-        let mut first: Option<(f64, KnotLine)> = None;
-        for (direction, knots, from, to) in [
+        self.crossed_lines(a, b, false)
+            .min_by(|x, y| x.fraction(a, b).total_cmp(&y.fraction(a, b)))
+    }
+
+    /// Lines inside a UV step, optionally including a line at the arriving point. Search
+    /// the sorted knot lists so the work of a short step scales with the lines it reaches.
+    pub(crate) fn crossed_lines(
+        &self,
+        a: Point2,
+        b: Point2,
+        include_arrival: bool,
+    ) -> impl Iterator<Item = KnotLine> + '_ {
+        [
             (SurfParamType::U, &self.u, a.x, b.x),
             (SurfParamType::V, &self.v, a.y, b.y),
-        ] {
-            for &knot in knots {
-                let separates = (from < knot && knot < to) || (to < knot && knot < from);
-                if !separates {
-                    continue;
-                }
-                let fraction = (knot - from) / (to - from);
-                if first.is_none_or(|(least, _)| fraction < least) {
-                    first = Some((fraction, KnotLine { direction, knot }));
-                }
-            }
-        }
-        first.map(|(_, line)| line)
+        ]
+        .into_iter()
+        .flat_map(move |(direction, knots, from, to)| {
+            let include_lo = include_arrival && to < from;
+            let include_hi = include_arrival && from < to;
+            let (min, max) = (from.min(to), from.max(to));
+            let lo = knots.partition_point(|&x| x < min || (!include_lo && x == min));
+            let hi = knots.partition_point(|&x| x < max || (include_hi && x == max));
+            knots
+                .get(lo..hi)
+                .unwrap_or_default()
+                .iter()
+                .map(move |&knot| KnotLine { direction, knot })
+        })
     }
 
     /// The line within the parameter zero of `from` ([`KnotLines::is_within_zero`]) that a
@@ -492,6 +588,17 @@ mod tests {
         knot: 1.0,
     };
 
+    #[test]
+    fn knot_line_collection_polls_cancellation() {
+        let mut k = Kernel::default();
+        k.set_cancel_token(crate::kernel::CancelToken::after_polls(2));
+        let domain = Extent2d::from_bounds(0.0, 0.0, 4.0, 2.0);
+        assert!(matches!(
+            KnotLines::for_crossing(&k, &patch(0.0, true), &domain),
+            Err(crate::error::SolidError::Cancelled { .. })
+        ));
+    }
+
     /// The lines are the interior knots of multiplicity at least the degree, inside the
     /// drop domain; a parameter within the parameter zero of one (1.2e-8 of the knot
     /// range) is put on it, and one past that is not.
@@ -529,6 +636,49 @@ mod tests {
             &whole,
         ));
         assert_eq!(KnotLines::of(&plane, &whole).unwrap(), KnotLines::none());
+    }
+
+    /// #38296: two `v` lines 2e-8 apart, under the parameter zero (1.2e-8 of the knot range 2,
+    /// 2.4e-8). A point on either is on that one, and a point between them on the nearer. The
+    /// sheet is flat, `x = u`, and `y` rises by 1, 5 and 3 per `v` before, between and after the
+    /// lines, so a derivative jumps across both.
+    #[test]
+    fn a_point_near_two_lines_is_put_on_the_nearer() {
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+        let k = Kernel::default();
+        let (v1, v2) = (1.0, 1.0 + 2.0e-8);
+        let y2 = 1.0 + 1.0e-7;
+        let ys = [0.0, 0.5, 1.0, 1.0 + 0.5e-7, y2, y2 + 1.5, y2 + 3.0];
+        let rows: Vec<Vec<CPoint>> = [0.0, 1.0]
+            .iter()
+            .map(|&x| ys.iter().map(|&y| CPoint::new(x, y, 0.0, NOW)).collect())
+            .collect();
+        let v = vec![0.0, 0.0, 0.0, v1, v1, v2, v2, 2.0, 2.0, 2.0];
+        let net = NlSurface::new(rows, 1, 2, vec![0.0, 0.0, 1.0, 1.0], v).unwrap();
+        let sheet = Surface::from(BSplineSurface::from_nurb(net, false));
+        let lines = KnotLines::of(&sheet, &Extent2d::from_bounds(0.0, 0.0, 1.0, 2.0)).unwrap();
+        assert_eq!(lines.v, vec![v1, v2]);
+        for (at, knot) in [
+            (v1, v1),
+            (v2, v2),
+            (1.0 + 0.5e-8, v1),
+            (1.0 + 1.5e-8, v2),
+            (1.0 - 1.0e-8, v1),
+            (1.0 + 3.0e-8, v2),
+        ] {
+            let uv = Point2::new(0.5, at);
+            let (settled, on) = lines.settle(&k, &sheet, uv).unwrap();
+            assert_eq!(
+                (settled.x, settled.y, on),
+                (0.5, knot, [false, true]),
+                "{at}"
+            );
+            let direction = SurfParamType::V;
+            assert_eq!(
+                lines.within_zero(uv),
+                [None, Some(KnotLine { direction, knot })]
+            );
+        }
     }
 
     /// A point is put on a line only where the surface is smooth across it and a first

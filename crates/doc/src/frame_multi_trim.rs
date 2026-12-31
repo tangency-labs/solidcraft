@@ -187,7 +187,8 @@ fn tool(plane: &Plane, outline: &[Region2], start: f64, end: f64, cuts: &[Cut], 
     for cut in cuts {
         let _span = solidcraft_profile::span("doc", "fit_tool_cut");
         let plane = Plane::from_normal(cut.origin, cut.normal).ok_or_else(|| DocError::Invalid("a tube's corner cut has no plane".into()))?;
-        body = kernel::half_space(&body, &plane, true)?.0.ok_or_else(|| DocError::Invalid("a tube's fitting tool was cut away completely".into()))?;
+        body =
+            kernel::half_space_part(&body, &plane, true)?.ok_or_else(|| DocError::Invalid("a tube's fitting tool was cut away completely".into()))?;
     }
     Ok(numbered_tool(body))
 }
@@ -199,32 +200,66 @@ fn tool(plane: &Plane, outline: &[Region2], start: f64, end: f64, cuts: &[Cut], 
 /// the piece holding `middle` (a point inside the member's material near its line's middle) is kept, or where fitting
 /// took the middle away, the piece reaching farthest from the end ([`fit_piece_end`]); unchanged when no tool reaches
 /// the end. The tools stand `gap` off the tubes they are made from (grown by it); nothing is kept past those tubes'
-/// own far side.
-pub fn fit_end(member: &Traced, end_point: Vec3, toward: Vec3, middle: Vec3, tools: &[&Traced], gap: f64, id: &str) -> Result<Traced> {
-    fitted(member, (end_point, toward, middle), tools, gap, id, false)?.ok_or_else(|| gone(id))
+/// own far side. `by_place`: of two pieces equally far from the end the same one is kept whichever way the member
+/// runs (`Feature::equal_piece_by_place`, #44401).
+pub fn fit_end(
+    member: &Traced,
+    end_point: Vec3,
+    toward: Vec3,
+    middle: Vec3,
+    tools: &[&Traced],
+    (gap, by_place): (f64, bool),
+    id: &str,
+) -> Result<Traced> {
+    fitted(member, (end_point, toward, middle), tools, gap, id, (false, false, by_place))?.ok_or_else(|| gone(id))
+}
+
+/// [`fit_end`] to tubes of the member's own frame that share its point, at a corner or a crossing: it ends at each of
+/// them, however far its profile is offset from its line, so a piece sticking out past one goes (as a butt cuts it) and
+/// is not taken for what lies past a crossing (#41021). The piece kept is the one reaching farthest from the end, not
+/// the one holding `middle`: a tube offset past the middle leaves that one on the end's side. `None` when nothing is
+/// left.
+pub fn fit_corner_end(
+    member: &Traced,
+    end_point: Vec3,
+    toward: Vec3,
+    middle: Vec3,
+    tools: &[&Traced],
+    (gap, by_place): (f64, bool),
+    id: &str,
+) -> Result<Option<Traced>> {
+    fitted(member, (end_point, toward, middle), tools, gap, id, (true, true, by_place))
 }
 
 /// [`fit_end`] for a piece of a line cut where tubes cross (#4003 stage 3, ruling C4): the piece kept is the one
 /// reaching farthest from the end (its centre of mass farthest along the member, away from the end), so a short
 /// piece past a crossing keeps what lies past the face of the tube it crosses, though its middle lies inside that
 /// tube; `None` when nothing of it is left (it lies wholly inside the tubes it is fitted to).
-pub fn fit_piece_end(member: &Traced, end_point: Vec3, toward: Vec3, middle: Vec3, tools: &[&Traced], gap: f64, id: &str) -> Result<Option<Traced>> {
-    fitted(member, (end_point, toward, middle), tools, gap, id, true)
+pub fn fit_piece_end(
+    member: &Traced,
+    end_point: Vec3,
+    toward: Vec3,
+    middle: Vec3,
+    tools: &[&Traced],
+    (gap, by_place): (f64, bool),
+    id: &str,
+) -> Result<Option<Traced>> {
+    fitted(member, (end_point, toward, middle), tools, gap, id, (true, false, by_place))
 }
 
-fn gone(id: &str) -> DocError {
+pub fn gone(id: &str) -> DocError {
     DocError::Invalid(format!("the member on line `{id}` was cut away completely"))
 }
 
 /// [`fit_end`], keeping the farthest piece (`far`, [`fit_piece_end`]) or the one holding `middle`, else the farthest;
-/// `None` when nothing is kept.
+/// `None` when nothing is kept. `corner`: it ends at every tool ([`fit_corner_end`]).
 fn fitted(
     member: &Traced,
     (end_point, toward, middle): (Vec3, Vec3, Vec3),
     tools: &[&Traced],
     gap: f64,
     id: &str,
-    far: bool,
+    (far, corner, by_place): (bool, bool, bool),
 ) -> Result<Option<Traced>> {
     let toward = toward.normalized().ok_or_else(|| DocError::Invalid(format!("the member on line `{id}` has no direction")))?;
     let w = diagonal(&member.body, end_point, toward, middle);
@@ -247,11 +282,16 @@ fn fitted(
         // A tool reaches this end when its box comes within `out` of it. One farther off crosses the member
         // somewhere else (where the crossings cut it), not at this end, though it may lie inside the deeper zone
         // its crossing is cut over. Fails closed on a non-finite distance.
-        if !(end_point.dist(end_point.max(b.min).min(b.max)) <= out) {
-            continue;
-        }
+        let off = end_point.dist(end_point.max(b.min).min(b.max));
         let size = b.max - b.min;
         let depth = w + size.x.min(size.y).min(size.z);
+        if corner && off.is_finite() {
+            reach.push((tool, depth + off));
+            continue;
+        }
+        if !(off <= out) {
+            continue;
+        }
         let _span = solidcraft_profile::span("doc", "fit_gate");
         let gate = zone(end_point, toward, (w, out), depth.min(half / 2.0))?;
         if kernel::boolean(&tool.body, &gate, BoolOp::Intersect)?.is_none() {
@@ -330,7 +370,7 @@ fn fitted(
     }
     // The piece kept is chosen first, then cut at the sides: what lay past the tools in pieces of its own is gone
     // already, and nothing is cut where it lies flush with a side.
-    let Some(mut kept) = chosen(fitted, (end_point, toward, middle), far, &reach)? else { return Ok(None) };
+    let Some(mut kept) = chosen(fitted, (end_point, toward, middle), (far, by_place), &reach)? else { return Ok(None) };
     let mut split = false;
     {
         let _span = solidcraft_profile::span("doc", "far_side_cut");
@@ -357,15 +397,21 @@ fn fitted(
         }
     }
     if split {
-        return chosen(kept, (end_point, toward, middle), far, &reach);
+        return chosen(kept, (end_point, toward, middle), (far, by_place), &reach);
     }
     Ok(Some(kept))
 }
 
 /// The piece of `fitted` (a member fitted at its end at `end_point`, `toward` out of it, with `reach` its tools) that
 /// is kept: the one holding `middle`, else (or with `far`, [`fit_piece_end`]) the one reaching farthest from the end,
-/// dropped when it lies wholly inside the tools.
-fn chosen(fitted: Traced, (end_point, toward, middle): (Vec3, Vec3, Vec3), far: bool, reach: &[(&Traced, f64)]) -> Result<Option<Traced>> {
+/// dropped when it lies wholly inside the tools. `by_place`: of pieces reaching equally far, the one lying highest,
+/// then farthest along +Y, then +X, whichever of them holds `middle` (#44401); without it, rounding tells them apart.
+fn chosen(
+    fitted: Traced,
+    (end_point, toward, middle): (Vec3, Vec3, Vec3),
+    (far, by_place): (bool, bool),
+    reach: &[(&Traced, f64)],
+) -> Result<Option<Traced>> {
     let lumps = fitted.body.lumps()?;
     let lineages = Lineage::lumps(&fitted.body, fitted.lineage.as_ref(), &lumps);
     let mut pieces: Vec<Traced> = lumps.into_iter().zip(lineages).map(|(body, lineage)| Traced { body, lineage, recipe: None }).collect();
@@ -378,6 +424,7 @@ fn chosen(fitted: Traced, (end_point, toward, middle): (Vec3, Vec3, Vec3), far: 
             }
         }
         if let Some(k) = holding {
+            let k = if by_place { highest_equal(&pieces, k, end_point, toward)? } else { k };
             return Ok(pieces.into_iter().nth(k));
         }
     }
@@ -385,14 +432,20 @@ fn chosen(fitted: Traced, (end_point, toward, middle): (Vec3, Vec3, Vec3), far: 
         pieces.pop()
     } else {
         let end = Plane::from_normal(end_point, toward).ok_or_else(|| DocError::Invalid("a member's end has no direction".into()))?;
-        let mut best: Option<(f64, Traced)> = None;
-        for piece in pieces {
+        let mut best: Option<(f64, usize)> = None;
+        for (k, piece) in pieces.iter().enumerate() {
             let along = -end.height(kernel::measure_mass(&piece.body)?.centroid);
-            if best.as_ref().is_none_or(|(most, _)| along > *most) {
-                best = Some((along, piece));
+            if best.is_none_or(|(most, _)| along > most) {
+                best = Some((along, k));
             }
         }
-        best.map(|b| b.1)
+        match best {
+            Some((_, k)) => {
+                let k = if by_place { highest_equal(&pieces, k, end_point, toward)? } else { k };
+                pieces.into_iter().nth(k)
+            }
+            None => None,
+        }
     };
     if far {
         return Ok(far_piece);
@@ -407,6 +460,32 @@ fn chosen(fitted: Traced, (end_point, toward, middle): (Vec3, Vec3, Vec3), far: 
         rest = kernel::boolean(&b, &tool.body, BoolOp::Cut)?;
     }
     Ok(rest.map(|_| piece))
+}
+
+/// Of `pieces`, the one kept in the place of piece `k`: of those as large as it and as far from the end at
+/// `end_point` (`toward` out of the member), the one whose centre of mass lies highest, then farthest along +Y, then
+/// +X. All within a micron, far above what rounding makes of two equal pieces.
+fn highest_equal(pieces: &[Traced], k: usize, end_point: Vec3, toward: Vec3) -> Result<usize> {
+    const NEAR: f64 = 1e-3;
+    if pieces.len() < 2 {
+        return Ok(k);
+    }
+    let end = Plane::from_normal(end_point, toward).ok_or_else(|| DocError::Invalid("a member's end has no direction".into()))?;
+    let masses = pieces.iter().map(|p| kernel::measure_mass(&p.body)).collect::<std::result::Result<Vec<_>, _>>()?;
+    let Some(of) = masses.get(k) else { return Ok(k) };
+    let mut best = (k, of.centroid);
+    for (other, mass) in masses.iter().enumerate() {
+        let as_far = (end.height(mass.centroid) - end.height(of.centroid)).abs() <= NEAR;
+        if !as_far || (mass.volume - of.volume).abs() > 1e-6 * of.volume.abs() {
+            continue;
+        }
+        let (c, b) = (mass.centroid, best.1);
+        let higher = [(c.z, b.z), (c.y, b.y), (c.x, b.x)].into_iter().find(|(c, b)| (c - b).abs() > NEAR).is_some_and(|(c, b)| c > b);
+        if higher {
+            best = (other, c);
+        }
+    }
+    Ok(best.0)
 }
 
 thread_local! {
@@ -439,7 +518,7 @@ fn far_faces(tool: &kernel::Body, part: &kernel::Body, others: &[&kernel::Body],
     let mut faces = Vec::new();
     for k in 0..tool.face_count() {
         let Some(face) = tool.planar_face(k) else { continue };
-        if !kernel::directions_aligned(face.normal().into(), toward.into(), 0.5, false) || kernel::reaches_past_plane(part, &face, 1e-6)? {
+        if !cad_geom::vector::directions_aligned(face.normal().into(), toward.into(), 0.5, false) || kernel::reaches_past_plane(part, &face, 1e-6)? {
             continue;
         }
         let mut past = false;
@@ -472,7 +551,7 @@ fn crosses_short(member: &kernel::Body, tool: &kernel::Body, end: &Plane, middle
         if lump.classify_point(middle)? != PointClass::Outside {
             continue;
         }
-        let Some(before) = kernel::half_space(&lump, end, false)?.0 else { continue };
+        let Some(before) = kernel::half_space_part(&lump, end, false)? else { continue };
         let [tool_lo, tool_hi] = match met {
             Some(span) => span,
             None => {

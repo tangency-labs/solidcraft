@@ -78,7 +78,9 @@ fn item(parent: &Node, node: &Node) -> Option<Item> {
             let mut item = Item::action(id, &resolve(&a.label), a.icon.as_ref().map_or("", |i| &i.0));
             item.selected = a.pressed && menu != "isolate";
             item.checked = a.checked;
-            item.radio = a.checked.is_some() && matches!(menu, "visual_style" | "selection_mode" | "preset" | "ground_shadow_style" | "isolate");
+            item.radio = a.checked.is_some()
+                && id != "shaded_with_hidden_edges"
+                && matches!(menu, "visual_style" | "tangent_edges" | "selection_mode" | "preset" | "ground_shadow_style" | "isolate");
             item.tip = a.help.as_ref().map(resolve);
             item.enabled = a.availability == Availability::Enabled;
             if id == "translucent"
@@ -104,11 +106,11 @@ fn item(parent: &Node, node: &Node) -> Option<Item> {
         NodeKind::Value(ValueNode {
             label: Some(label),
             value: ValueData::Number(value),
-            ty: ValueType::Number { min: Some(min), max: Some(max), .. },
+            ty: ValueType::Number { min: Some(min), max: Some(max), step, .. },
             ..
         }) => {
             let mut item = Item::action(id, &resolve(label), "");
-            item.number = Some(MenuNumber { value: *value, min: *min, max: *max, speed: 1.0, suffix: " %".into() });
+            item.number = Some(MenuNumber { value: *value, min: *min, max: *max, speed: step.unwrap_or(1.0), suffix: " %".into() });
             item.keep_open = true;
             item
         }
@@ -117,7 +119,7 @@ fn item(parent: &Node, node: &Node) -> Option<Item> {
     let alias = match (menu, id) {
         ("selection_mode", _) => format!("nav:selection:{id}"),
         ("visual_style", "translucent") | ("isolate", _) => return Some(row),
-        ("visual_style", _) => format!("nav:style:{id}"),
+        ("visual_style" | "tangent_edges", _) => format!("nav:style:{id}"),
         ("preset", _) => format!("view:graphics_preset:{id}"),
         ("ground_shadow_style", _) => format!("view:ground_shadow:{id}"),
         ("display", "preset") => "view:graphics_preset".into(),

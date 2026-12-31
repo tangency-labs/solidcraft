@@ -82,8 +82,8 @@ pub(super) fn slot_menu(app: &SolveApp, state: &ViewState, slot: &Slot, id: &Nod
             // The bar shows the selection filter module's rows; these name the current mode.
             rows.value_tip(app, slot.label)?;
         }
-        // What a drag on a part moves: the whole assembly, its subassembly, its own joint, or
-        // nothing (the drag selects).
+        // What a drag on a part moves: the whole assembly, its subassembly, its own joint,
+        // what sits in the active component, or nothing (the drag selects).
         crate::navigation_slots::DRAG_SCOPE => {
             use solidcraft_engine::schema::drag_scope::DragScope;
             rows.heading("heading", "navbar.drag_scope.heading")?;
@@ -100,21 +100,30 @@ pub(super) fn slot_menu(app: &SolveApp, state: &ViewState, slot: &Slot, id: &Nod
             rows.value_tip(app, slot.label)?;
         }
         "visual_style" => {
-            for (index, (style, _)) in crate::navigation_slots::VISUAL_STYLES.iter().enumerate() {
-                rows.row(
-                    style,
-                    choice(
-                        &format!("navbar.style.{style}"),
-                        crate::navigation_slots::visual_style_icon(index as u8),
-                        command("view.visual_style", json!({"style":style})),
-                        state.visual_style == index as u8,
-                    ),
-                )?;
+            let menu = crate::navigation_slots::style_menu(state.visual_style);
+            let add = |rows: &mut Rows, item: crate::navigation_slots::StyleChoice| {
+                let target = command("view.visual_style", json!({"style":item.style}));
+                rows.row(item.key, choice(item.label, item.icon, target, item.checked))
+            };
+            for mode in menu.modes {
+                add(&mut rows, mode)?;
+            }
+            if let Some((hidden, tangents)) = menu.edges {
+                rows.separator()?;
+                add(&mut rows, hidden)?;
+                let icon = crate::navigation_slots::chosen_icon(&tangents);
+                let mut options = Rows::new(rows.id.child("tangent_edges")?);
+                for tangent in tangents {
+                    add(&mut options, tangent)?;
+                }
+                rows.push("tangent_edges", options.finish("navbar.style.tangents", icon))?;
             }
             rows.separator()?;
             let mut later = action("navbar.translucent", "style_translucent", command("view.visual_style", json!({"style":"translucent"})));
             later.availability = Availability::Disabled(message("navbar.later"));
             rows.row("translucent", later)?;
+            rows.separator()?;
+            rows.toggle("body_styles", "ui.use_body_styles", state.use_body_styles)?;
             rows.value_tip(app, slot.label)?;
         }
         "display" => display(app, state, &mut rows)?,
@@ -144,7 +153,7 @@ fn display(app: &SolveApp, state: &ViewState, rows: &mut Rows) -> Result<(), IdE
     rows.heading("graphics", "navbar.graphics")?;
     let current = state.preset;
     let mut preset = Rows::new(rows.id.child("preset")?);
-    for id in ["performance", "quality"] {
+    for id in ["default", "performance", "quality"] {
         preset.row(id, choice(&format!("ui.graphics_{id}"), "", command("view.graphics_preset", json!({"preset":id})), current == id))?;
     }
     if current == "custom" {
@@ -180,6 +189,15 @@ fn display(app: &SolveApp, state: &ViewState, rows: &mut Rows) -> Result<(), IdE
             "prefs.origin_axes_across_view_help",
         ),
         ("scale_bar", "view.scale_bar", "measure", "view.scale_bar", json!({"enabled":!state.scale_bar}), state.scale_bar, "view.scale_bar_help"),
+        (
+            "quick_measure",
+            "prefs.graphics_page.quick_measure",
+            "measure",
+            "view.quick_measure",
+            json!({"on":!state.quick_measure}),
+            state.quick_measure,
+            "help.view.quick_measure",
+        ),
         ("browser_tree", "cmd.view_browser", "list", "view.browser", json!({}), state.browser, "help.view.browser"),
         ("timeline", "cmd.view_timeline", "list", "view.timeline", json!({}), state.timeline, "help.view.timeline"),
     ] {
@@ -208,6 +226,22 @@ fn display(app: &SolveApp, state: &ViewState, rows: &mut Rows) -> Result<(), IdE
     let mut angles = choice("ui.view_angles", "select", command("view.angle_readout", json!({"enabled":!state.view_angles})), state.view_angles);
     angles.help = Some(message("ui.view_angles_help"));
     rows.row("view_angles", angles)?;
+    if crate::drawing_workspace::active(app) && crate::drawing_sheet_page::active_sheet(app).is_some() {
+        rows.separator()?;
+        let value = crate::drawing_sheet_page::line_width_scale_now(app) * 100.0;
+        rows.push(
+            "line_width_scale",
+            NodeKind::Value(ValueNode {
+                label: Some(message("navbar.line_width.scale")),
+                ty: ValueType::Number { unit: Some("%".into()), min: Some(25.0), max: Some(400.0), step: Some(5.0) },
+                value: ValueData::Number(value),
+                revision: value.to_bits(),
+                availability: Availability::Enabled,
+                commit: CommitPolicy::OnChange,
+                help: Some(message("navbar.line_width.scale_help")),
+            }),
+        )?;
+    }
     rows.separator()?;
     rows.heading("assistant", "navbar.assistant")?;
     rows.toggle("agent_cursor", "navbar.agent_cursor", state.agent_cursor)?;

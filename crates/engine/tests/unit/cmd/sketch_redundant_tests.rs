@@ -472,3 +472,60 @@ fn an_arc_slot_is_drawn_without_a_redundant_constraint() {
         assert_eq!((rep.dof, rep.redundant), (5, Vec::<String>::new()), "{cmd}");
     }
 }
+
+/// The height of a line, as the sketch measures it.
+fn line_height(sk: &solidcraft_sketch::Sketch, id: &str) -> f64 {
+    let c = sk.curve_index(id).unwrap();
+    let solidcraft_sketch::CurveKind::Line { a, b } = sk.curves[c].kind else { panic!() };
+    solidcraft_sketch::measure_dimension(sk, &solidcraft_sketch::ConstraintKind::DistanceY { p: a, q: b, value: 0. }).unwrap().abs()
+}
+
+/// #32863: after a source dimension is deleted, the offset side still takes a driving
+/// dimension: it moves the source rectangle with it, at the offset's own distance.
+#[test]
+fn a_driving_dimension_on_an_offset_side_moves_its_source() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": [32.5, 47]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": 65}));
+    let height = run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": 94}));
+    let off = run(&mut s, "sketch.offset", json!({"curves": ["l1", "l2", "l3", "l4"], "distance": 4, "side": [1, 1]}));
+    // The offset's copies run in its sources' order: the second is the copy of the right side.
+    let side = off["curves"][1].as_str().unwrap().to_string();
+    let items = json!({"items": [{"type": "sketch_constraint", "id": height["created"]["dimensions"][0]}]});
+    run(&mut s, "select.set", items.clone());
+    run(&mut s, "selection.delete", items);
+    assert_eq!(run(&mut s, "sketch.inspect", json!({}))["dof"], 1);
+    let dim = run(&mut s, "sketch.dimension", json!({"entities": [side], "value": 80}));
+    assert_eq!(dim["sketch"]["dof"], 0, "{dim}");
+    let sk = sketch(&s);
+    assert!((line_height(&sk, "l2") - 88.0).abs() < 1e-6, "the source side follows: {}", line_height(&sk, "l2"));
+    assert!((line_height(&sk, &side) - 80.0).abs() < 1e-6);
+    // The offset's own distance is untouched.
+    assert_eq!(sk.offset_distance(&side), Some(4.0));
+    let rep = report(&s);
+    assert_eq!((rep.ok(), rep.dof, rep.redundant.len()), (true, 0, 0), "{rep:?}");
+}
+
+/// #32863: a driven dimension on the offset side toggles driving once a source dimension is
+/// gone, and the source keeps the side at the length the driven one measured.
+#[test]
+fn a_driven_dimension_on_an_offset_side_toggles_driving() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": [32.5, 47]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": 65}));
+    let height = run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": 94}));
+    let off = run(&mut s, "sketch.offset", json!({"curves": ["l1", "l2", "l3", "l4"], "distance": 4, "side": [1, 1]}));
+    let side = off["curves"][1].as_str().unwrap().to_string();
+    let items = json!({"items": [{"type": "sketch_constraint", "id": height["created"]["dimensions"][0]}]});
+    run(&mut s, "select.set", items.clone());
+    run(&mut s, "selection.delete", items);
+    let driven = run(&mut s, "sketch.dimension", json!({"entities": [side], "driven": true}));
+    assert_eq!(driven["measured"], json!(86.0), "{driven}");
+    let cid = driven["created"]["dimensions"][0].as_str().unwrap().to_string();
+    let toggled = run(&mut s, "sketch.toggle_driven", json!({"constraint": cid, "driven": false}));
+    assert_eq!(toggled["sketch"]["dof"], 0, "{toggled}");
+    let sk = sketch(&s);
+    assert!((line_height(&sk, "l2") - 94.0).abs() < 1e-6, "the source keeps the side's measured length: {}", line_height(&sk, "l2"));
+    let rep = report(&s);
+    assert_eq!((rep.ok(), rep.dof), (true, 0), "{rep:?}");
+}

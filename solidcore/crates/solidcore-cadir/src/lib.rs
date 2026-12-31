@@ -63,7 +63,11 @@ use solidcore_step::topology::{
 /// makes of a refused solid.
 const MAX_LEFT_OUT_ROUNDS: usize = 8;
 
+/// Most faces one refusal names. Any others are named by the next read.
+const MAX_NAMED_FACES: usize = 64;
+
 use geometry::R;
+pub use geometry::restate_stretched_ellipses;
 pub use write::WriteError;
 pub use write::Written;
 pub use write::write_body;
@@ -413,7 +417,7 @@ impl<'a> Model<'a> {
     }
 
     /// A region refused with `refusal`, read again without the faces the refusal names (every
-    /// face whose pcurves failed, as the assembly names them), as an open surface of the faces
+    /// face that cannot be read, or whose pcurves failed), as an open surface of the faces
     /// that remain (the faces that do read, sharing the edges they do): what the STEP reader makes
     /// of a solid it cannot close. A refusal of that naming other faces of the region leaves them
     /// out too, up to [`MAX_LEFT_OUT_ROUNDS`] reads; a face is only ever left out where a refusal
@@ -717,7 +721,9 @@ impl<'a> Model<'a> {
         };
         let mut b = Builder {
             model: self,
-            asm: Assembly::new(tol, trims).anchoring_lines(),
+            asm: Assembly::new(tol, trims)
+                .anchoring_lines()
+                .cones_as_stored(),
             vertices: HashMap::new(),
             joined: HashMap::new(),
             edges: HashMap::new(),
@@ -725,6 +731,9 @@ impl<'a> Model<'a> {
         self.preflight(region_shells)?;
         b.join_collapsed(region_shells);
         let mut shells = Vec::new();
+        // The faces that cannot be read, by index and id, with why: named together, so that a read
+        // without them leaves them all out.
+        let mut unread: Vec<(usize, &str, String)> = Vec::new();
         let mut left_out = 0usize;
         let mut outer_left_out = false;
         for (k, s) in region_shells.iter().enumerate() {
@@ -755,7 +764,13 @@ impl<'a> Model<'a> {
                 *budget = budget
                     .checked_sub(1)
                     .ok_or_else(|| format!("more than {MAX_FILE_FACES} faces in one model"))?;
-                faces.push(b.face(f.as_str())?);
+                match b.face(f.as_str()) {
+                    Ok(face) => faces.push(face),
+                    Err(why) => match self.faces.get(f.as_str()) {
+                        Some((i, _)) => unread.push((*i, f.as_str(), why)),
+                        None => return Err(why),
+                    },
+                }
             }
             // A shell all of whose faces a refusal left out is no shell of the open surface. Where
             // that is the outer shell, the shells left are all cavities, and stay voids.
@@ -764,6 +779,29 @@ impl<'a> Model<'a> {
             } else {
                 shells.push(faces);
             }
+        }
+        if let Some((_, _, first)) = unread.first() {
+            if unread.len() == 1 {
+                return Err(first.clone());
+            }
+            // Each named by its index, with its own reason.
+            let named: Vec<String> = unread
+                .iter()
+                .take(MAX_NAMED_FACES)
+                .map(|(i, id, why)| {
+                    let why = why
+                        .strip_prefix("face ")
+                        .and_then(|w| w.strip_prefix(*id))
+                        .and_then(|w| w.strip_prefix(": "))
+                        .unwrap_or(why);
+                    format!("face #{i}: {why}")
+                })
+                .collect();
+            return Err(format!(
+                "{} faces that cannot be read: {}",
+                unread.len(),
+                named.join("; ")
+            ));
         }
         let kind = match kind {
             Kind::Open { voids, .. } if outer_left_out => Kind::Open {
@@ -996,6 +1034,19 @@ impl<'a> Builder<'_, 'a, '_> {
                         self.asm.add_edge(origin, curve, interval, ends)
                     }),
                     (
+                        geometry::Carrier::Stretched {
+                            frame,
+                            radii,
+                            ahead,
+                        },
+                        Some(interval),
+                    ) => self.asm.add_edge(
+                        origin,
+                        solidcore_record::brep::Curve::Ellipse { frame, radii },
+                        interval.map(|t| t - ahead),
+                        ends,
+                    ),
+                    (
                         geometry::Carrier::Parabola {
                             vertex,
                             axis,
@@ -1027,6 +1078,13 @@ impl<'a> Builder<'_, 'a, '_> {
                     // where its vertices lie on its curve.
                     (geometry::Carrier::Curve { curve, .. }, None) => {
                         self.asm.add_edge_on(origin, curve, ends)
+                    }
+                    (geometry::Carrier::Stretched { frame, radii, .. }, None) => {
+                        self.asm.add_edge_on(
+                            origin,
+                            solidcore_record::brep::Curve::Ellipse { frame, radii },
+                            ends,
+                        )
                     }
                     (_, None) => Err(
                         "not supported yet: a parabola or hyperbola edge without a parameter range"

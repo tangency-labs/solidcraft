@@ -201,8 +201,11 @@ export!(Plugin);
 
 `commands::run` takes a command id and its parameters as JSON and returns its reply as JSON.
 `solidcraft-cli commands` lists every command with its parameters, and `solidcraft-cli exec <id>
-'{...}'` tries one on an empty design. An error from a command (or `?` on it) ends the run, and
-SolidCraft undoes everything the run did.
+'{...}'` tries one on an empty design. When a command refuses its input (a body that is not there,
+a wall too thick for its part), `commands::run` returns the error and the design stays as it was
+before that command: the plugin can try something else. Returning an error from the entry (or `?`
+on it) ends the run, and SolidCraft undoes everything the run did. So does a missing permission,
+a limit or a cancel, even when the plugin handles the error.
 
 ## Step 5: build it
 

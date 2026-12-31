@@ -3,8 +3,8 @@
 //! classification of [`crate::region_place`].
 
 use solidcore_ops::prism;
-use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
-use solidcraft_kernel_api::{BoolOp, PlanarFaceOn, PlaneDirection, RegionPlace, Regions};
+use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+use solidcraft_kernel_api::{BoolOp, PlanarFaceOn, PlaneDirection, RegionPlace, Regions, SectionRegion};
 
 use super::Solidcore;
 use crate::{Body, Result};
@@ -34,8 +34,20 @@ impl Regions for Solidcore {
         Ok(faces.into_iter().map(|f| PlanarFaceOn { face: f.face, outward: f.outward, regions: f.regions }).collect())
     }
 
+    fn parallel_faces(&self, body: &Body, plane: &Plane) -> Result<solidcraft_kernel_api::ParallelFaces> {
+        crate::parallel_faces(body, plane)
+    }
+
     fn plane_section_regions(&self, body: &Body, plane: &Plane, tolerance: f64) -> Result<Vec<Region2>> {
         crate::plane_section_regions(body, plane, tolerance)
+    }
+
+    fn plane_section_regions_within(&self, body: &Body, plane: &Plane, half_spaces: &[(Vec3, Vec3)], tolerance: f64) -> Result<Vec<Region2>> {
+        crate::plane_section_regions_within(body, plane, half_spaces, tolerance)
+    }
+
+    fn section_measure(&self, body: &Body, plane: &Plane, tolerance: f64) -> Result<Vec<SectionRegion>> {
+        crate::section_measure(body, plane, tolerance)
     }
 
     fn regions_overlap(&self, a: &Region2, b: &Region2, eps: f64) -> Option<bool> {
@@ -143,6 +155,24 @@ mod tests {
         assert_eq!(k.region_place(&r, Vec2::new(5.0, 1.0)).unwrap(), RegionPlace::Outside);
         assert_eq!(k.region_place(&r, Vec2::new(4.0, 2.0)).unwrap(), RegionPlace::Boundary);
         assert!(k.region_place(&r, Vec2::new(f64::INFINITY, 0.0)).is_err());
+    }
+
+    /// A box 20 x 10 x 5 seen along Z: its top (level 5, up) and bottom (level 0, down), each
+    /// 20 x 10 = 200 in area, and four walls; seen along a plane lifted to its top, the top is at 0.
+    #[test]
+    fn parallel_faces_reads_a_boxs_top_and_bottom_and_counts_its_walls() {
+        let k = Solidcore;
+        let body = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(20.0, 10.0, 5.0)).unwrap();
+        let read = k.parallel_faces(&body, &Plane::XY).unwrap();
+        assert_eq!((read.faces.len(), read.walls, read.other), (2, 4, 0));
+        assert!(read.tolerance > 0.0);
+        let top = read.faces.iter().find(|f| f.up).unwrap();
+        let bottom = read.faces.iter().find(|f| !f.up).unwrap();
+        assert!((top.level - 5.0).abs() < 1e-12 && bottom.level.abs() < 1e-12);
+        assert!((top.regions.iter().map(area).sum::<f64>() - 200.0).abs() < 1e-9);
+        assert!((bottom.regions.iter().map(area).sum::<f64>() - 200.0).abs() < 1e-9);
+        let lifted = k.parallel_faces(&body, &Plane { origin: Vec3::new(0.0, 0.0, 5.0), ..Plane::XY }).unwrap();
+        assert!(lifted.faces.iter().find(|f| f.up).unwrap().level.abs() < 1e-12);
     }
 
     /// The top face of a box, found on the plane through its top, is the index `Body`'s own face

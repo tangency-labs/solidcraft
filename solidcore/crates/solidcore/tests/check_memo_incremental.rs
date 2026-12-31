@@ -768,6 +768,67 @@ fn the_tolerance_update_skips_clean_faces_and_grows_the_same() {
     }
 }
 
+/// A kernel whose memo is on or off (`memoize`), with the prewarm of the gap samples beside the
+/// tolerance walk allowed or not (`prewarm`): a cancel token that counts its polls keeps all
+/// work on the calling thread.
+fn kernel_for_prewarm(memoize: bool, prewarm: bool) -> Kernel {
+    let mut k = Kernel {
+        memoize_curve_caches: memoize,
+        ..Kernel::default()
+    };
+    if !prewarm {
+        k.set_cancel_token(solidcore::kernel::CancelToken::after_polls(u64::MAX));
+    }
+    k
+}
+
+/// The tolerance update of the coil with the memo off takes each edge/face gap sample once,
+/// with its prewarm allowed or not: a sample the prewarm took would not be kept, so the walk
+/// would take it again, and the prewarm takes none (review F10).
+#[test]
+fn an_update_with_the_memo_off_takes_each_gap_sample_once_with_or_without_the_prewarm() {
+    let faces = coil().face_list().len();
+    assert!(
+        faces >= 8,
+        "the coil reaches the prewarm's face count: {faces}"
+    );
+    let samples = |prewarm: bool| {
+        let mut k = kernel_for_prewarm(false, prewarm);
+        let mut b = coil();
+        k.work_counters.reset();
+        update_tolerances_after_boolean(&mut k, &mut b).unwrap();
+        (k.work_counters.edge_face_gap_samples(), tolerances(&b))
+    };
+    let off = samples(false);
+    assert!(off.0 > 0, "the walk took no gap sample");
+    assert_eq!(samples(true), off);
+}
+
+/// The tolerance update of a screw-swept body, run twice on one kernel with the memo on (each
+/// time on a fresh build): the second skips the edge use pairs the first found clean, the same
+/// number with the prewarm beside the walk allowed or not. The prewarm's scan reads the clean
+/// pairs without counting them, so a skip is counted once, by the walk (review F12).
+#[test]
+fn a_repeated_screw_wall_update_skips_the_same_pairs_with_or_without_the_prewarm() {
+    let faces = coil().face_list().len();
+    assert!(
+        faces >= 8,
+        "the coil reaches the prewarm's face count: {faces}"
+    );
+    let skips = |prewarm: bool| {
+        let mut k = kernel_for_prewarm(true, prewarm);
+        update_tolerances_after_boolean(&mut k, &mut coil()).unwrap();
+        let first = k.check_memo.borrow().update_skips();
+        let mut again = coil();
+        update_tolerances_after_boolean(&mut k, &mut again).unwrap();
+        let second = k.check_memo.borrow().update_skips() - first;
+        (first, second, tolerances(&again))
+    };
+    let off = skips(false);
+    assert!(off.1 > 0, "the second update skipped no pair");
+    assert_eq!(skips(true), off);
+}
+
 /// A plate whose update found it clean, then the same plate with a vertex use caching a
 /// vertex/face gap of 1, which the update reads as it is and grows the vertex for: the memo
 /// must not skip that vertex's pairs as the clean ones they look like, so the vertex grows as with the
@@ -905,4 +966,92 @@ fn a_check_that_skips_leaves_its_body_as_a_check_that_runs_every_test() {
         );
     }
     assert!(skipped >= 5, "only {skipped} checks skipped anything");
+}
+
+/// `make`'s body with editing turned on or off.
+fn editing(make: &dyn Fn() -> Brep, on: bool) -> impl Fn() -> Brep + '_ {
+    move || {
+        let mut b = make();
+        b.set_editing_enabled(on);
+        b
+    }
+}
+
+/// The check reads nothing of whether editing is enabled: every body here, primitives,
+/// plates, a boolean result and every vendored `.smb`, valid or not, gives the same lines in
+/// the full check (memo off) with editing on as with it off. This is what lets the memo keep
+/// a pass across the flag (`check_memo::body_salt`).
+#[test]
+fn every_body_checks_the_same_in_full_with_editing_on_and_off() {
+    let o = Point3::new(0.0, 0.0, 0.0);
+    let mut makers: Vec<(String, Maker)> = vec![
+        (
+            "box".into(),
+            Box::new(move || {
+                primitives::create_box(&mut Kernel::default(), o, 2.0, 3.0, 4.0).unwrap()
+            }),
+        ),
+        (
+            "torus".into(),
+            Box::new(move || {
+                primitives::create_torus(&mut Kernel::default(), o, 5.0, 1.5).unwrap()
+            }),
+        ),
+        ("box less cylinder".into(), Box::new(holed_block)),
+        ("2 by 2 holes".into(), Box::new(|| plate(2))),
+        (
+            "moved hole, tight tolerance".into(),
+            Box::new(|| {
+                let mut b = plate_with_first_hole_moved(2, 3e-4);
+                b.set_tolerance(1e-7);
+                b
+            }),
+        ),
+    ];
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for dir in [root.join("tests/data"), root.join("../../fixtures")] {
+        for path in smb_files(&dir) {
+            let bytes = std::fs::read(&path).unwrap();
+            if read_smb(bytes.clone()).is_some() {
+                makers.push((
+                    path.display().to_string(),
+                    Box::new(move || read_smb(bytes.clone()).unwrap()),
+                ));
+            }
+        }
+    }
+    assert!(makers.len() >= 25, "only {} bodies", makers.len());
+    for (label, make) in &makers {
+        let off = full(&editing(make.as_ref(), false));
+        let on = full(&editing(make.as_ref(), true));
+        assert_eq!(on, off, "{label}");
+    }
+}
+
+/// A body checked clean with editing on is clean with editing off, and the other way round:
+/// the second check skips every face, edge and vertex and gives the full check's lines (a
+/// removal checks its result with editing on, and the blend after it checks the same body
+/// with editing off).
+#[test]
+fn a_body_clean_with_editing_on_is_clean_with_it_off_and_back() {
+    for first in [true, false] {
+        let make = || plate(2);
+        let want = full(&make);
+        assert!(want.is_empty(), "the plate is valid: {want:?}");
+        let mut k = Kernel::default();
+        assert_eq!(on(&mut k, &editing(&make, first)), want, "first check");
+        assert_eq!(on(&mut k, &editing(&make, !first)), want, "second check");
+        let b = make();
+        let all = [
+            b.face_list().len(),
+            b.edge_list().len(),
+            b.vertex_list().len(),
+        ];
+        assert_eq!(
+            k.check_memo.borrow().last_clean(),
+            all,
+            "editing {first} then {}: everything clean the second time",
+            !first
+        );
+    }
 }

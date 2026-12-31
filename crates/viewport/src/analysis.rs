@@ -10,6 +10,10 @@ pub enum AnalysisMode {
     /// `direction` (world; +Z stands them upright around the viewer), each white for `width` of
     /// its period (0.05 to 0.95; 0.5 is half white, half black).
     Zebra { stripes: f64, direction: Vec3, width: f64 },
+    /// Isophotes: `stripes` bands of equal angle between the surface and `light` (world, unit
+    /// length), half white and half black. They follow the normal alone, so they stay where they
+    /// are on the model as the view turns.
+    Isophotes { stripes: f64, light: Vec3 },
     /// Faces by draft angle (degrees) to `pull`.
     Draft { pull: Vec3, angle: f64 },
     /// Downward-facing surfaces steeper than `angle` from vertical, in degrees.
@@ -27,6 +31,13 @@ pub enum AnalysisMode {
     /// reads its sign at a glance. A mesh without values is coloured as [`Self::Curvature`] does
     /// at a radius of 1 mm.
     Values { low: f64, high: f64 },
+    /// Thickness Analysis: per-vertex negated thickness on the curvature ramp from `low`
+    /// (`-thick_end`) to `high` (`-min`), with values above `high` (thinner than `min`) clipped
+    /// to hatched black, values below `low` (thicker than `max`) clipped to hatched white when
+    /// `clip_low` is true, and in-range points left in the body's own shading when `focus` is
+    /// true. Triangles without values (unmeasured or excluded by `edge_margin`) draw in the
+    /// body's own colour.
+    Thickness { low: f64, high: f64, clip_low: bool, focus: bool },
 }
 
 /// A surface analysis shading a picture: the mode and its colours.

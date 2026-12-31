@@ -204,8 +204,22 @@ impl<'a> HeldQuery<'a> {
     #[must_use]
     pub fn ray_known(&self, o: Vec3, d: Vec3, accept: f64, reach: f64) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
         let (hits, untested) = self.ask("ray", (Vec::new(), Some(u64::MAX)), |q| q.ray_known(arr(o), arr(d), accept, reach));
+        self.known(hits, untested)
+    }
+
+    /// The meetings `hits` of the kernel's faces, up to the first with a face its topology does not
+    /// have, and the face not tested: that one, else `untested`.
+    fn known(&self, hits: Vec<(f64, u64, [f64; 3])>, untested: Option<u64>) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
         let (hits, unknown) = self.hits(hits);
         (hits, unknown.or_else(|| untested.map(|id| self.face_index(id).unwrap_or(self.faces))))
+    }
+
+    /// As [`HeldQuery::ray_known`], for a short ray through a wall
+    /// ([`HeldQueries::ray_known_in_segment`]).
+    #[must_use]
+    pub fn ray_known_in_segment(&self, o: Vec3, d: Vec3, accept: f64, reach: f64) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
+        let (hits, untested) = self.ask("ray", (Vec::new(), Some(u64::MAX)), |q| q.ray_known_in_segment(arr(o), arr(d), accept, reach));
+        self.known(hits, untested)
     }
 
     /// Whether cylinder face `f`'s parameters put the angle round its axis in `v`.
@@ -221,6 +235,61 @@ impl<'a> HeldQuery<'a> {
     pub fn cylinder_axial_extent(&self, f: usize, tolerance: f64) -> Option<AxialExtent> {
         let id = self.face_id(f)?;
         self.ask("cylinder axial extent", None, |q| q.cylinder_axial_extent(id, tolerance))
+    }
+
+    /// Exact point on face `f`'s parameter surface at `uv`.
+    #[must_use]
+    pub fn face_point(&self, f: usize, uv: [f64; 2]) -> Option<Vec3> {
+        let id = self.face_id(f)?;
+        self.ask("face point", None, |q| q.face_point(id, uv)).map(vec3)
+    }
+
+    /// Nearest point on the body's analytic faces strictly inside the ball about `center` of
+    /// radius `radius`, and the untested non-analytic faces whose enclosing boxes may enter it.
+    #[must_use]
+    pub fn closest_in_ball_known(&self, center: Vec3, radius: f64, accept: f64) -> (Option<(f64, usize, Vec3)>, Vec<usize>) {
+        let (closest, untested) = self.ask("closest in ball", (None, vec![u64::MAX]), |q| q.closest_in_ball_known(arr(center), radius, accept));
+        let mut untested: Vec<usize> = untested.into_iter().map(|id| self.face_index(id).unwrap_or(self.faces)).collect();
+        let closest = match closest {
+            Some((d, id, p)) => match self.face_index(id) {
+                Some(f) => Some((d, f, vec3(p))),
+                None => {
+                    untested.push(self.faces);
+                    None
+                }
+            },
+            None => None,
+        };
+        (closest, untested)
+    }
+
+    /// Whether manifold edge `e` meets its two adjacent faces outward (`Some(true)`, convex) or
+    /// inward (`Some(false)`, concave) by more than `min_angle_rad` radians. `None` when the edge
+    /// cannot be classified or the kernel gives no answer.
+    #[must_use]
+    pub fn sharp_edge_side(&self, e: usize, min_angle_rad: f64, accept: f64) -> Option<bool> {
+        let id = self.edge_id(e)?;
+        self.ask("sharp edge side", None, |q| q.sharp_edge_side(id, min_angle_rad, accept))
+    }
+
+    /// Parameter spans `[t_lo, t_hi]` along manifold edges whose adjacent faces meet convexly by
+    /// more than `min_angle_rad` radians.
+    #[must_use]
+    pub fn sharp_convex_edges(&self, min_angle_rad: f64, accept: f64) -> Vec<(usize, [f64; 2])> {
+        self.ask("sharp convex edges", Vec::new(), |q| q.sharp_convex_edges(min_angle_rad, accept))
+            .into_iter()
+            .filter_map(|(id, span)| Some((self.edge_index(id)?, span)))
+            .collect()
+    }
+
+    /// Whether `p` lies within `margin` mm of any edge span `(edge, [t_lo, t_hi])` in `edges`.
+    #[must_use]
+    pub fn point_near_edges(&self, edges: &[(usize, [f64; 2])], p: Vec3, margin: f64) -> bool {
+        let mapped: Vec<(u64, [f64; 2])> = edges.iter().filter_map(|&(e, span)| Some((self.edge_id(e)?, span))).collect();
+        if mapped.is_empty() {
+            return false;
+        }
+        self.ask("point near edges", false, |q| q.point_near_edges(&mapped, arr(p), margin))
     }
 
     /// The meetings in the body's faces, nearest first, up to the first with a face its topology
@@ -293,6 +362,21 @@ mod tests {
         fn cylinder_axial_extent(&self, _: u64, _: f64) -> Option<AxialExtent> {
             None
         }
+        fn face_point(&self, _: u64, _: [f64; 2]) -> Option<[f64; 3]> {
+            None
+        }
+        fn closest_in_ball_known(&self, _: [f64; 3], _: f64, _: f64) -> (Option<(f64, u64, [f64; 3])>, Vec<u64>) {
+            (None, Vec::new())
+        }
+        fn sharp_edge_side(&self, _: u64, _: f64, _: f64) -> Option<bool> {
+            None
+        }
+        fn sharp_convex_edges(&self, _: f64, _: f64) -> Vec<(u64, [f64; 2])> {
+            Vec::new()
+        }
+        fn point_near_edges(&self, _: &[(u64, [f64; 2])], _: [f64; 3], _: f64) -> bool {
+            false
+        }
     }
 
     /// A meeting with a face the body's topology does not have is never left out of a ray: the
@@ -309,6 +393,7 @@ mod tests {
         let (hits, untested) = q.ray_known(o, d, 1e-6, f64::INFINITY);
         assert_eq!(hits.iter().map(|h| h.0).collect::<Vec<_>>(), vec![1.0], "only the meeting before it");
         assert_eq!(untested, Some(faces));
+        assert_eq!(q.ray_known_in_segment(o, d, 1e-6, f64::INFINITY), (hits, untested), "by default the same answer");
     }
 
     /// A kernel that gives queries but no topology is not asked: its ids are not the record's

@@ -3199,6 +3199,37 @@ pub const LABELLED: &[(i64, u64)] = &[
 /// tables above.
 pub const WARNINGS: &[(i64, u64, u64)] = &[(BREP_TYPE, 0, 21), (BREP_TYPE, 1, 147)];
 
+/// The checks that find a kink, as `(type code, list index, test index)` of their label (not
+/// upstream, kept by hand): `SmBSplineCurve` tests 7 and 8 (`"Bad CurveKink"`, a 2D or 3D curve
+/// kinked at an interior knot) and `SmSurface` test 4 (`"Bad Surf Discontinuity"`, a surface whose
+/// isoline is G1 or C0 discontinuous across a knot). They fail `AssertValid`, but a kink is a
+/// legitimate shape for a solid's face or edge ([`is_kink`]).
+pub const KINKS: &[(i64, u64, u64)] = &[
+    (B_SPLINE_CURVE_TYPE, 0, 7),
+    (B_SPLINE_CURVE_TYPE, 0, 8),
+    (SURFACE_TYPE, 0, 4),
+];
+
+/// The checks that find a B-spline surface's control net collapsed inside its box, as
+/// `(type code, list index, test index)` of their label (not upstream, kept by hand):
+/// `SmBSplineSurface` tests 2 (`"Bad Internal Pole"`, degree + 1 points of a span coincident) and
+/// 3 (`"Bad Degnerate CPt Row"`, an interior row or column of one point). A sheet made on a
+/// given net names them as their own refusal (solidcraft#32924).
+pub const INTERNAL_POLES: &[(i64, u64, u64)] =
+    &[(B_SPLINE_SURFACE_TYPE, 0, 2), (B_SPLINE_SURFACE_TYPE, 0, 3)];
+
+/// The checks that find a face of no area, as `(type code, list index, test index)` of their
+/// label (not upstream, kept by hand): `SmFace` tests 27 (its surface degenerates to a point) and
+/// 28 (to a curve).
+pub const DEGENERATE_FACES: &[(i64, u64, u64)] = &[(FACE_TYPE, 0, 27), (FACE_TYPE, 0, 28)];
+
+/// Whether check `test_index` of label table `list_index` of `type_code` finds a kink
+/// ([`KINKS`]).
+#[must_use]
+pub fn is_kink(type_code: i64, list_index: u64, test_index: u64) -> bool {
+    KINKS.contains(&(type_code, list_index, test_index))
+}
+
 /// Whether check `test_index` of label table `list_index` of `type_code` is a warning
 /// ([`WARNINGS`]).
 #[must_use]

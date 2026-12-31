@@ -204,6 +204,125 @@ fn a_slot_top_domed_matches_two_thirds_a_h() {
     domed.check_solid().unwrap();
 }
 
+/// A slot 14 wide with its end centres 30 apart, (±15, 0), at height `z`: two lines and two half
+/// circles of radius 7.
+fn wide_slot(z: f64) -> Vec<Curve> {
+    let r = 7.0;
+    let half_circle = |x: f64, from: f64| Curve::Arc {
+        center: [x, 0.0, z],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: r,
+        start: from,
+        end: from + PI,
+    };
+    vec![
+        line([-15.0, -r], [15.0, -r], z),
+        half_circle(15.0, -FRAC_PI_2),
+        line([15.0, r], [-15.0, r], z),
+        half_circle(-15.0, FRAC_PI_2),
+    ]
+}
+
+/// A cap knows its trims exactly, so none is left to be fitted when it is sewn on, and each is a
+/// curve in the surface's plane (dimension 2). The slot's outline is smooth: one face, its 4 rim
+/// edges and the seam where the outline closes, 5 edges.
+#[test]
+fn a_slot_s_cap_lacks_no_trim_curve_and_each_is_flat() {
+    use solidcore::topology::brep::dome::dome_cap;
+    use solidcore::topology::brep::p2::edgeuses;
+    use solidcore::topology::edgeuse::p1::uv_trim_curve;
+    all_fixes();
+    let b = prism(&wide_slot(0.0), 8.0);
+    let o = order(&b);
+    let top = flat_at(&b, &o, 8.0);
+    session::with_body("dome_cap", &b, |k, brep| {
+        let made = dome_cap(k, brep, o.faces[top], 1.0, DomeShape::Elliptical, false);
+        let cap = made.unwrap().unwrap().sheet;
+        assert_eq!(cap.edge_list().len(), 5);
+        for eu in edgeuses(&cap, None).unwrap() {
+            let (trim, _) = uv_trim_curve(&cap, eu).unwrap();
+            assert_eq!(
+                trim.map(solidcore::curve::curve::Curve::dim),
+                Some(2),
+                "{eu:?}"
+            );
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// A slot 14 wide with its end centres 30 apart whose round ends are cut out of whole circles that start
+/// 35.13 degrees round, not at a quarter point: each arc ends with a weight of 0.85992, and one end is
+/// two arcs, 15.287 and 6.704 long. Domed by 1 on 8: 7 faces (5 walls, the bottom, the cap) and
+/// (14 * 30 + 49 pi)(8 + 2/3 * 1) = 4974.1297 mm3. With the pieces joined at unlike weights the cap's rim
+/// ran up to 0.0126 inside the arcs: 4974.0909.
+#[test]
+fn a_slot_with_an_end_in_two_arcs_is_domed_onto_its_own_edges() {
+    all_fixes();
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    let (end, near, far) = (0.859919652736479, 0.884087265314118, 0.8230195158724527);
+    let (ax, ay) = (5.725077352106, 4.027839285821);
+    let (cx, cy) = (9.752916637927, 1.697238066286);
+    // the points of the arcs about their own circle's centre (x, 0), from the slot's lower side on
+    let arc = |x: f64, points: &[[f64; 3]], knots: &[f64]| Curve::Nurbs {
+        degree: 2,
+        points: points
+            .iter()
+            .map(|&[px, py, w]| [x + px, py, 0.0, w])
+            .collect(),
+        knots: knots.to_vec(),
+    };
+    let first = 0.2835397422510157;
+    let (one, two) = (0.197875415408178, 0.697875415408158);
+    let profile = [
+        line([-15.0, -7.0], [15.0, -7.0], 0.0),
+        arc(
+            15.0,
+            &[
+                [0.0, -7.0, end],
+                [2.215693800563, -7.0, near],
+                [ay, -ax, 1.0],
+                [cx, -cy, half],
+                [ax, ay, 1.0],
+            ],
+            &[0.0, 0.0, 0.0, first, first, 1.0, 1.0, 1.0],
+        ),
+        arc(
+            15.0,
+            &[[ax, ay, 1.0], [3.634033868835, 7.0, far], [0.0, 7.0, end]],
+            &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        ),
+        line([15.0, 7.0], [-15.0, 7.0], 0.0),
+        arc(
+            -15.0,
+            &[
+                [0.0, 7.0, end],
+                [-2.215693800563, 7.0, near],
+                [-ay, ax, 1.0],
+                [-cx, cy, half],
+                [-ax, -ay, 1.0],
+                [-3.634033868835, -7.0, far],
+                [0.0, -7.0, end],
+            ],
+            &[0.0, 0.0, 0.0, one, one, two, two, 1.0, 1.0, 1.0],
+        ),
+    ];
+    let slot = prism(&profile, 8.0);
+    let o = order(&slot);
+    let top = flat_at(&slot, &o, 8.0);
+    let domed = dome(&slot, &o, top, 1.0, DomeShape::Elliptical, false).unwrap();
+    let exact = (14.0 * 30.0 + 49.0 * PI) * (8.0 + 2.0 / 3.0);
+    assert_eq!(order(&domed).faces.len(), 7);
+    assert!(
+        (volume(&domed) - exact).abs() <= exact * 1e-9,
+        "volume {:.12} vs {exact}",
+        volume(&domed)
+    );
+    domed.check_solid().unwrap();
+}
+
 #[test]
 fn a_circular_top_elliptical_is_the_half_ellipsoid() {
     all_fixes();
@@ -404,4 +523,41 @@ fn a_reversed_dome_is_not_supported_yet() {
         matches!(err, Some(Error::Dome(DomeRefusal::ReverseNotSupported))),
         "{err:?}"
     );
+}
+
+/// A dome on the top of a pin standing in a closed cavity rises into the cavity (#32517): its cap
+/// was made the other way, into the pin. Dome itself still refuses a face of a closed cavity when
+/// it sews the cap on; a dome it builds there is the pin's and the cap's volume.
+#[test]
+fn a_dome_on_a_pin_in_a_closed_cavity_rises_into_the_cavity() {
+    all_fixes();
+    let hollow = boolean(
+        make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 20.0]).unwrap(),
+        make_box([-15.0, -15.0, 5.0], [30.0, 30.0, 10.0]).unwrap(),
+        BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let pin = make_cylinder([0.0, 0.0, 4.0], 4.0, 6.0).unwrap();
+    let b = boolean(hollow, pin, BooleanOp::Union).unwrap().unwrap();
+    let o = order(&b);
+    let top = flat_at(&b, &o, 10.0);
+    let before = volume(&b);
+    for shape in [DomeShape::Elliptical, DomeShape::Spherical] {
+        let apex = session::with_body("dome_cap", &b, |k, brep| {
+            let cap =
+                solidcore::topology::brep::dome::dome_cap(k, brep, o.faces[top], 1.5, shape, false);
+            Ok(cap.unwrap().unwrap().apex)
+        })
+        .unwrap();
+        assert!((apex[2] - 11.5).abs() < 1e-9, "{shape:?}: {apex:?}");
+        let grown = match shape {
+            DomeShape::Elliptical => 2.0 / 3.0 * PI * 16.0 * 1.5,
+            DomeShape::Spherical => PI * 1.5 / 6.0 * (3.0 * 16.0 + 1.5 * 1.5),
+        };
+        if let Ok(domed) = dome(&b, &o, top, 1.5, shape, false) {
+            let got = volume(&domed) - before;
+            assert!((got - grown).abs() < 1e-6 * grown, "{shape:?}: {got}");
+        }
+    }
 }

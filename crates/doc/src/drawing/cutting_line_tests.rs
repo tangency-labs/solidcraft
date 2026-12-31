@@ -163,6 +163,50 @@ fn an_aligned_sections_second_arm_turns_onto_the_first() {
     assert_eq!(full((0.0, 0.0), (1.0, 0.0), ArrowSide::Left).turn(), None);
 }
 
+/// A flip turns a line's arrows to its other side (#32740). A full or offset line keeps its points;
+/// a half line mirrors its last leg through its turn, so that it still turns away from its arrows.
+/// Flipped twice, a line is as it was, and its section looks the other way.
+#[test]
+fn a_flip_turns_the_arrows_and_mirrors_a_half_lines_last_leg() {
+    use ArrowSide::{Left, Right};
+    let across = full((-10.0, 5.0), (50.0, 5.0), Right);
+    let flipped = across.flipped().unwrap();
+    assert_eq!((flipped.points(), flipped.arrows()), (across.points(), Left));
+    assert_eq!(flipped.first_way().1, -across.first_way().1, "it looks the other way");
+    let half = line(SectionKind::Half, &[(-10.0, 10.0), (50.0, 10.0), (50.0, -10.0)], Left).unwrap();
+    let mirrored = half.flipped().unwrap();
+    assert_eq!(mirrored, line(SectionKind::Half, &[(-10.0, 10.0), (50.0, 10.0), (50.0, 30.0)], Right).unwrap());
+    let offset = line(SectionKind::Offset, &[(30.0, -10.0), (30.0, 10.0), (70.0, 10.0), (70.0, 30.0)], Right).unwrap();
+    assert_eq!((offset.flipped().unwrap().points(), offset.flipped().unwrap().arrows()), (offset.points(), Left));
+    for cut in [across, half, offset] {
+        assert_eq!(cut.flipped().and_then(|once| once.flipped()), Ok(cut.clone()), "twice: {cut:?}");
+    }
+}
+
+/// A full line switched to half turns at its middle, its second half turned a quarter turn away from
+/// its arrows; switched back, its first leg goes on through the turn as far again (#32740, Q6). Its
+/// first segment keeps its way, so its section looks the same way, and there and back gives the line
+/// it started from. A line that would be too short is refused in the rule's words; an offset or
+/// aligned line has no such switch.
+#[test]
+fn a_switch_between_full_and_half_turns_at_the_middle_and_back() {
+    use ArrowSide::{Left, Right};
+    use SectionKind::{Full, Half, Offset};
+    // Arrows to the right of a line drawn left to right point down: the turn goes up, and the other way.
+    for (arrows, end) in [(Right, (20.0, 20.0)), (Left, (20.0, -20.0))] {
+        let cut = full((0.0, 0.0), (40.0, 0.0), arrows);
+        let half = cut.switched(Half).unwrap();
+        assert_eq!(half, line(Half, &[(0.0, 0.0), (20.0, 0.0), end], arrows).unwrap());
+        assert_eq!(half.first_way(), cut.first_way(), "the section looks the same way");
+        assert_eq!(half.switched(Full), Ok(cut.clone()), "there and back");
+        assert_eq!(cut.switched(Full), Ok(cut.clone()), "the kind it is already");
+    }
+    let short = full((0.0, 0.0), (1.5e-6, 0.0), Right);
+    assert_eq!(short.switched(Half).unwrap_err().to_string(), "a cutting line's points are at least 0.000001 mm apart");
+    let offset = line(Offset, &[(30.0, -10.0), (30.0, 10.0), (70.0, 10.0), (70.0, 30.0)], Right).unwrap();
+    assert_eq!(offset.switched(Full).unwrap_err().to_string(), "only a full or a half section's cutting line switches between the two");
+}
+
 /// Every rule refuses with its own message, at and past its bounds; at a tolerance's exact value
 /// the line is kept ([`PARALLEL`] is 1e-9; the second vector of each is of length 1 exactly).
 #[test]
@@ -192,14 +236,14 @@ fn hostile_lines_are_refused() {
     assert_eq!(refused(Half, &[(0.0, 0.0), (1.0, 0.0), (0.5, 0.0)]), square);
     // It turns away from its arrows, so the quarter it takes is inside its corner: a right turn for arrows on its
     // left, a left turn for arrows on its right. Toward them, it would keep only that quarter.
-    let away = "a half section's cutting line turns away from its arrows";
+    let away = "a half section's cutting line must turn away from its arrows";
     assert_eq!(refused(Half, &[(-5.0, 20.0), (20.0, 20.0), (20.0, 45.0)]), away);
     assert_eq!(line(Half, &[(-5.0, 20.0), (20.0, 20.0), (20.0, -5.0)], ArrowSide::Right).unwrap_err().to_string(), away);
     assert_eq!(refused(Offset, &[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)]), "an offset section's cutting line has an even number of points, 4 or more");
     assert_eq!(refused(Offset, &[(0.0, 0.0), (1.0, 0.0)]), "an offset section's cutting line has an even number of points, 4 or more");
     assert_eq!(refused(Offset, &[(0.0, 0.0), (1.0, 0.0), (1.1, 1.0), (2.0, 1.0)]), "an offset section's cutting line turns only square corners");
     // A leg back the other way, or one off parallel by more than the tolerance (its step square).
-    let along = "an offset section's legs all run the same way as its first";
+    let along = "every leg of an offset section must run the same way as its first one";
     assert_eq!(refused(Offset, &[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]), along);
     assert!(line(Offset, &[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (2.0, 1.0)], Left).is_ok());
     let aligned = "an aligned section's arms meet at an angle, not straight on or folded back";
@@ -397,11 +441,11 @@ fn an_offset_section_closes_a_step_within_the_tolerance_at_every_part_size() {
     let parent = NamedView::Top.basis();
     let mut failures = Vec::new();
     let mut boxes: Vec<(f64, f64, f64)> = [1e-3, 1e-2, 0.1, 1.0, 10.0, 100.0, 1e3, 1e4].iter().map(|&k| (k, 0.5 * k, 0.2 * k)).collect();
-    let tol = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap().record().tolerance;
+    let tol = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap().try_record().unwrap().tolerance;
     boxes.extend([(1.0, 50.0 * tol, 1.0), (0.1, 10.0 * tol, 0.1)]);
     for (w, d, h) in boxes {
         let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(w, d, h)).unwrap_or_else(|e| panic!("box {w} x {d} x {h}: {e}"));
-        assert_eq!(body.record().tolerance, tol, "the record tolerance is one absolute length");
+        assert_eq!(body.try_record().unwrap().tolerance, tol, "the record tolerance is one absolute length");
         let block = crate::ModelBody::new("Block".into(), body, 1);
         let a = 0.2 * d;
         for jog in [MIN_LENGTH, 3e-6, 0.5 * tol, tol * (1.0 - 1e-3), tol, tol * (1.0 + 1e-3), 3e-5, 1e-4, 2e-4, 1e-3] {
@@ -445,7 +489,7 @@ fn a_cutting_lines_steps_are_closed_by_the_exact_body_never_a_mesh() {
     // at every part size.
     for k in [1e-3, 1.0, 1e4] {
         let block = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(k, 0.5 * k, 0.2 * k)).unwrap();
-        let tol = block.record().tolerance;
+        let tol = block.try_record().unwrap().tolerance;
         let block = crate::ModelBody::new("Block".into(), block, 1);
         assert_eq!(block.section_closing().unwrap(), tol, "box {k}");
     }
@@ -456,7 +500,7 @@ fn a_cutting_lines_steps_are_closed_by_the_exact_body_never_a_mesh() {
 #[test]
 fn a_closed_step_is_said_with_its_length_and_the_tolerance() {
     let block = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 5.0, 2.0)).unwrap();
-    let tol = block.record().tolerance;
+    let tol = block.try_record().unwrap().tolerance;
     let block = crate::ModelBody::new("Block".into(), block, 1);
     let stepped = |jog: f64| line(SectionKind::Offset, &[(-1.0, 1.0), (5.0, 1.0), (5.0, 1.0 + jog), (11.0, 1.0 + jog)], ArrowSide::Right).unwrap();
     let note = block.section_note(&stepped(1e-5)).unwrap().unwrap();
@@ -482,7 +526,7 @@ fn a_step_the_kernel_cannot_cut_on_a_large_part_is_refused_in_words() {
     // (size, leg, may the kernel's limit refuse it)
     for (size, leg, refusal_allowed) in [(1e4, 0.0, true), (1e3, 0.0, false), (1e4, 1e3, false)] {
         let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(size, size, size)).unwrap();
-        let tol = body.record().tolerance;
+        let tol = body.try_record().unwrap().tolerance;
         assert!(step > tol && step <= 10.0 * tol, "{tol}");
         assert_eq!(refusal_allowed, size >= 1e4 && leg == 0.0, "a refusal is for a 1e4 mm part with a leg on y = 0 only");
         let block = crate::ModelBody::new("Block".into(), body, 1);
@@ -520,7 +564,7 @@ fn a_step_the_kernel_cannot_cut_on_a_large_part_is_refused_in_words() {
 fn a_staircase_of_short_steps_says_the_step_it_adds_up_to() {
     let parent = NamedView::Top.basis();
     let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(1.0, 0.5, 0.2)).unwrap();
-    let tol = body.record().tolerance;
+    let tol = body.try_record().unwrap().tolerance;
     assert!((18e-6..27e-6).contains(&tol), "9e-6 and 18e-6 close, 27e-6 stays: {tol:e}");
     let block = crate::ModelBody::new("Block".into(), body, 1);
     let a = 0.1;

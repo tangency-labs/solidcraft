@@ -1,1 +1,0 @@
-split: a plane's trim of a surface intersection keeps only the stretch inside the plane's own domain and reports a stretch along a plane narrower than the tolerance once (#32270)

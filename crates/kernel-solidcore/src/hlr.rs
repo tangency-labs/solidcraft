@@ -22,6 +22,9 @@ pub struct Threads;
 impl Workers for Threads {
     #[cfg(not(target_arch = "wasm32"))]
     fn run(&self, count: usize, work: &(dyn Fn() + Sync)) -> bool {
+        // The kernels the caller asks, on its threads too.
+        let kernels = solidcraft_kernel_api::asked::thread_kernels();
+        let work = || kernels.within(work);
         std::thread::scope(|scope| {
             let started: Vec<_> =
                 (0..count).filter_map(|_| std::thread::Builder::new().name("solidcraft-hlr".into()).spawn_scoped(scope, work).ok()).collect();
@@ -147,6 +150,15 @@ pub fn prepare(b: &Brep, opts: &Options) -> Result<Prepared, HlrError> {
     k::prepare(b, &kernel_options(opts)).map_err(error)
 }
 
+/// The body `b` prepared for the silhouettes of `face` alone, with what was prepared of it before
+/// ([`solidcore_ops::hlr::prepare_face`]).
+///
+/// # Errors
+/// As [`prepare`], or a `face` the body does not have.
+pub fn prepare_face(b: &Brep, face: usize, prior: Option<&Prepared>, opts: &Options) -> Result<Prepared, HlrError> {
+    k::prepare_face(b, face, prior, &kernel_options(opts)).map_err(error)
+}
+
 /// [`prepare`], polling `cancel` ([`solidcore_ops::hlr::prepare_cancellable`]).
 ///
 /// # Errors
@@ -208,11 +220,45 @@ pub fn hidden_lines_on(
     cancel: &(dyn Fn() -> bool + Sync),
     workers: &dyn Workers,
 ) -> Result<Drawing, HlrError> {
+    hidden_lines_of_on(defs, scene, &[], view, opts, cancel, workers)
+}
+
+/// [`hidden_lines`] drawing the lines of only the placements `lines_of` marks (one flag per
+/// placement; empty marks every one), the others only hiding what lies behind them: their lines
+/// come back with no pieces or are left out, and the lines drawn are those of the whole drawing
+/// ([`solidcore_ops::hlr::hidden_lines_of_on`]).
+///
+/// # Errors
+/// As [`hidden_lines`], and a `lines_of` that is neither empty nor one flag per placement.
+pub fn hidden_lines_of(
+    defs: &[Prepared],
+    scene: &[Placement],
+    lines_of: &[bool],
+    view: &View,
+    opts: &Options,
+    cancel: &(dyn Fn() -> bool + Sync),
+) -> Result<Drawing, HlrError> {
+    hidden_lines_of_on(defs, scene, lines_of, view, opts, cancel, &Threads)
+}
+
+/// [`hidden_lines_of`] on the threads `workers` runs ([`solidcore_ops::hlr::hidden_lines_of_on`]).
+///
+/// # Errors
+/// As [`hidden_lines_of`].
+pub fn hidden_lines_of_on(
+    defs: &[Prepared],
+    scene: &[Placement],
+    lines_of: &[bool],
+    view: &View,
+    opts: &Options,
+    cancel: &(dyn Fn() -> bool + Sync),
+    workers: &dyn Workers,
+) -> Result<Drawing, HlrError> {
     let scene: Vec<k::Placement> = scene.iter().map(kernel_placement).collect();
     let k_view = kernel_view(view);
     let k_opts = kernel_options(opts);
     let k_workers = KernelWorkers(workers);
-    k::hidden_lines_on(defs, &scene, &k_view, &k_opts, cancel, &k_workers).map(drawing).map_err(error)
+    k::hidden_lines_of_on(defs, &scene, lines_of, &k_view, &k_opts, cancel, &k_workers).map(drawing).map_err(error)
 }
 
 /// The silhouettes of `def`'s curved faces placed by `p` and seen in `view`
@@ -301,5 +347,24 @@ mod tests {
         assert_eq!(got.report.edges, want.report.edges);
         let here = crate::record_reads().sites.into_iter().find(|s| s.file == file!() && s.line == line);
         assert!(here.is_some_and(|s| s.reads == 1), "the read is counted where it was asked");
+    }
+
+    /// A face asked for twice is prepared once, for clones too, and the whole record is used once
+    /// it is made. A mesh body has nothing to prepare.
+    #[test]
+    fn a_face_prepared_for_its_outline_is_kept_until_the_whole_is_made() {
+        use std::sync::Arc;
+        let solid = crate::box_solid(solidcore_record::Vec3::new(0.0, 0.0, 0.0), solidcore_record::Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let first = solid.outline_prepared_for(0).unwrap();
+        assert!(first.prepared_face(0) && !first.prepared_face(1));
+        assert!(Arc::ptr_eq(&first, &solid.clone().outline_prepared_for(0).unwrap()));
+        let both = solid.outline_prepared_for(1).unwrap();
+        assert!(both.prepared_face(0) && both.prepared_face(1) && !both.prepared_face(2));
+        let whole: *const super::Prepared = solid.outline_prepared().unwrap();
+        assert!(std::ptr::eq(whole, Arc::as_ptr(&solid.outline_prepared_for(2).unwrap())));
+        let corners = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)];
+        let corners = corners.map(|(x, y, z)| solidcore_record::Vec3::new(x, y, z));
+        let mesh = crate::meshbody::mesh_body(&corners, &[[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]]).unwrap();
+        assert!(mesh.is_mesh() && mesh.outline_prepared_for(0).is_none());
     }
 }

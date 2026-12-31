@@ -3,6 +3,7 @@
 //! approximation.
 
 use super::*;
+use crate::bridge::Continuity;
 use cad_geom::det::DetMath;
 
 /// The angle between two vectors, in degrees.

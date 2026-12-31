@@ -24,6 +24,7 @@ use std::sync::Arc;
 
 use serde_json::json;
 use solidcraft_engine::doc::Component;
+use solidcraft_engine::doc::ids::ObjectId;
 
 use crate::SolveApp;
 use crate::timeline_folders::Span;
@@ -57,7 +58,7 @@ pub(crate) struct Group {
 /// A feature folder, shown as one chip.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Folder {
-    pub id: u64,
+    pub id: ObjectId,
     /// Its features and its folders', by their index in the history; an empty folder's start
     /// and end are where it sits.
     pub start: usize,
@@ -75,7 +76,7 @@ pub(crate) enum Entry {
     Group(Group),
     Folder(Folder),
     /// The joints an open folder holds (an import's rigid group).
-    Joints(u64),
+    Joints(ObjectId),
     /// What the open run or folder at this depth holds came before.
     End(usize),
 }
@@ -99,6 +100,8 @@ pub(crate) struct History {
     marks: Arc<[Marks]>,
     /// Shown-feature slots matching `strip.from_view` (0..=2 in normal designs).
     from_view_slots: Vec<usize>,
+    /// Those of them whose feature made what is picked in the view (`strip.from_view[1]`).
+    picked_slots: Vec<usize>,
     pub folders: Arc<crate::timeline_folders::Folders>,
     pub view: Arc<View>,
     /// The component whose features the bar shows (`timeline_scope`); none for the whole design.
@@ -244,7 +247,7 @@ fn chains(components: &[Component]) -> HashMap<u64, Vec<u64>> {
 /// not, or a folder.
 pub(crate) trait Opens {
     fn run(&mut self, component: u64, start: usize, end: usize, deep: bool) -> bool;
-    fn folder(&mut self, id: u64) -> bool;
+    fn folder(&mut self, id: ObjectId) -> bool;
 }
 
 /// The entries for `n` features in `folders`, whose components have these chains (`chains[i]`
@@ -660,8 +663,17 @@ pub(crate) fn cached(app: &SolveApp, ui: &egui::Ui, strip: &Strip) -> History {
             }
         }
     };
+    let picked_slots = from_view_slots(&plan, &app.session.doc, [None, strip.from_view[1]]);
     let from_view_slots = from_view_slots(&plan, &app.session.doc, strip.from_view);
-    History { entries: plan.entries.clone(), marks, from_view_slots, folders: plan.folders.clone(), view: plan.view.clone(), within: plan.within }
+    History {
+        entries: plan.entries.clone(),
+        marks,
+        from_view_slots,
+        picked_slots,
+        folders: plan.folders.clone(),
+        view: plan.view.clone(),
+        within: plan.within,
+    }
 }
 
 /// What the History bar shows of the design's features this frame, built afresh without reading
@@ -670,12 +682,13 @@ pub(crate) fn cached(app: &SolveApp, ui: &egui::Ui, strip: &Strip) -> History {
 pub(crate) fn history(app: &SolveApp, strip: &Strip) -> History {
     let plan = build_plan(app, strip.marker);
     let marks: Arc<[Marks]> = if plan.has_folds { Arc::from(marks(app, strip, &plan.view)) } else { Arc::from([]) };
+    let picked_slots = from_view_slots(&plan, &app.session.doc, [None, strip.from_view[1]]);
     let from_view_slots = from_view_slots(&plan, &app.session.doc, strip.from_view);
-    History { entries: plan.entries, marks, from_view_slots, folders: plan.folders, view: plan.view, within: plan.within }
+    History { entries: plan.entries, marks, from_view_slots, picked_slots, folders: plan.folders, view: plan.view, within: plan.within }
 }
 
 /// The folders whose features hold feature `at`, at any depth.
-fn folders_holding(spans: &[Span], at: usize, out: &mut HashSet<u64>) {
+fn folders_holding(spans: &[Span], at: usize, out: &mut HashSet<ObjectId>) {
     for span in spans.iter().filter(|s| s.start <= at && at < s.end) {
         out.insert(span.id);
         folders_holding(&span.children, at, out);
@@ -694,7 +707,7 @@ struct Shown<'a> {
     /// The edited or picked component and those around it.
     focus: &'a [u64],
     /// The folders on the way to it.
-    folders: HashSet<u64>,
+    folders: HashSet<ObjectId>,
 }
 
 impl Opens for Shown<'_> {
@@ -707,7 +720,7 @@ impl Opens for Shown<'_> {
         is_open(self.app, &key(self.app, component, self.view.index(start)), unless_clicked)
     }
 
-    fn folder(&mut self, id: u64) -> bool {
+    fn folder(&mut self, id: ObjectId) -> bool {
         let unless_clicked = self.folders.contains(&id) || !self.app.preferences.history_bar_groups;
         crate::timeline_folders::is_open(self.app, id, unless_clicked)
     }
@@ -756,12 +769,13 @@ fn marks(app: &SolveApp, strip: &Strip, view: &View) -> Vec<Marks> {
 
 impl History {
     /// The marks a chip for features `start..end` shows: any of its features' (selected only
-    /// while it is folded).
+    /// while it is folded, also for a feature whose geometry is picked in the view).
     pub(crate) fn inside(&self, start: usize, end: usize, open: bool) -> Marks {
         let marks = self.marks.get(start..end).unwrap_or_default();
+        let held = |slots: &[usize]| slots.iter().any(|&slot| start <= slot && slot < end);
         Marks {
-            selected: !open && marks.iter().any(|m| m.selected),
-            hovered: self.from_view_slots.iter().any(|&slot| start <= slot && slot < end),
+            selected: !open && (marks.iter().any(|m| m.selected) || held(&self.picked_slots)),
+            hovered: held(&self.from_view_slots),
             error: marks.iter().any(|m| m.error),
             warning: marks.iter().any(|m| m.warning),
         }
@@ -850,7 +864,7 @@ fn group_menu(app: &mut SolveApp, response: &egui::Response, group: &Group, view
                     .filter_map(|i| features.get(i))
                     .map(|f| json!({"type":"feature","id":f.id}))
                     .collect();
-                app.tree.picked_joints.clear();
+                crate::browser::let_go_of_picks(app);
                 app.tree.picked_timeline_groups.clear();
                 let _ = app.run("select.set", json!({"items":items}));
             }
@@ -868,7 +882,7 @@ fn group_menu(app: &mut SolveApp, response: &egui::Response, group: &Group, view
 mod tests {
     use solidcraft_engine::doc::Component;
 
-    use super::{Entry, FOLD_DEPTH_MAX, FOLD_FROM, FOLD_MIN, Folder, Group, Opens, chains, entries};
+    use super::{Entry, FOLD_DEPTH_MAX, FOLD_FROM, FOLD_MIN, Folder, Group, ObjectId, Opens, chains, entries};
     use crate::timeline_folders::Span;
 
     /// Opens the runs of these components and these folders.
@@ -879,8 +893,8 @@ mod tests {
             self.0.contains(&component)
         }
 
-        fn folder(&mut self, id: u64) -> bool {
-            self.0.contains(&id)
+        fn folder(&mut self, id: ObjectId) -> bool {
+            id.number().is_some_and(|id| self.0.contains(&id))
         }
     }
 
@@ -889,11 +903,11 @@ mod tests {
     }
 
     fn folder(id: u64, start: usize, end: usize, depth: usize, open: bool) -> Entry {
-        Entry::Folder(Folder { id, start, end, depth, open })
+        Entry::Folder(Folder { id: ObjectId::numbered(id), start, end, depth, open })
     }
 
     fn span(id: u64, start: usize, end: usize, joints: usize, children: Vec<Span>) -> Span {
-        Span { id, start, end, joints, children }
+        Span { id: ObjectId::numbered(id), start, end, joints, children }
     }
 
     fn group(component: u64, start: usize, end: usize, depth: usize, open: bool) -> Entry {
@@ -985,7 +999,7 @@ mod tests {
 
         let open = entries(10, &chains, &folders, &mut Open(&[100]));
         let mut expected = vec![Entry::Feature(0), Entry::Feature(1), folder(100, 2, 8, 0, true), Entry::Feature(2), Entry::Feature(3)];
-        expected.extend([folder(101, 4, 6, 1, false), Entry::Feature(6), Entry::Feature(7), Entry::Joints(100), Entry::End(0)]);
+        expected.extend([folder(101, 4, 6, 1, false), Entry::Feature(6), Entry::Feature(7), Entry::Joints(ObjectId::numbered(100)), Entry::End(0)]);
         expected.extend([8, 9].map(Entry::Feature));
         expected.push(folder(102, 10, 10, 0, false));
         assert_eq!(open, expected);

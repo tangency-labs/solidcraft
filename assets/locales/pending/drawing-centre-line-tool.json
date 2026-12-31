@@ -20,9 +20,9 @@
     "ui.drawing_centre_line_tool.none": "لم يتم اختيار أي ثقب بعد.",
     "ui.drawing_centre_line_tool.not_round": "اختر دائرة أو قوسًا.",
     "ui.drawing_centre_line_tool.one": "ثقب واحد: اختر ثقبًا آخر لخط مركز.",
-    "ui.drawing_centre_line_tool.one_view": "اختر الثقوب في عرض واحد: هذا الثقب في عرض آخر.",
+    "ui.drawing_centre_line_tool.one_view": "اختر الثقوب في مسقط واحد: هذا الثقب في مسقط آخر.",
     "ui.drawing_centre_line_tool.overshoot": "التجاوز",
-    "ui.drawing_centre_line_tool.pick": "انقر على الثقوب في عرض رسم واحد. ثقبان يضيفان علامة مركز على كل منهما وخط مركز بينهما، وثلاثة أو أكثر دائرة خطوة.",
+    "ui.drawing_centre_line_tool.pick": "انقر على الثقوب في مسقط واحد. ثقبان يضيفان علامة مركز على كل منهما وخط مركز بينهما، وثلاثة أو أكثر دائرة خطوة.",
     "ui.drawing_panel.center_line": "خط المركز"
   },
   "he": {

@@ -1,1 +1,0 @@
-samples a cam profile's edges from a mesh

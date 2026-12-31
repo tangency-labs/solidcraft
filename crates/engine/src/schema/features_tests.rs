@@ -24,10 +24,12 @@ fn schemas_and_the_key_check_agree() {
             "angle",
             "axis",
             "bodies",
+            "body_features",
             "body_name",
             "body_names",
             "carry",
             "copy",
+            "follow_bodies",
             "leave",
             "matrix",
             "name",
@@ -54,6 +56,7 @@ fn schemas_and_the_key_check_agree() {
             "new_component",
             "operation",
             "participants",
+            "target_features",
             "targets",
             "touching",
             "width",
@@ -66,6 +69,7 @@ fn schemas_and_the_key_check_agree() {
             "body",
             "body_name",
             "body_names",
+            "close_ends",
             "component_name",
             "convention",
             "corner",
@@ -86,6 +90,7 @@ fn schemas_and_the_key_check_agree() {
             "new_component",
             "operation",
             "participants",
+            "profile_offset",
             "profiles",
             "side",
             "sketch",
@@ -93,6 +98,7 @@ fn schemas_and_the_key_check_agree() {
             "symmetric_offset",
             "taper",
             "taper2",
+            "target_features",
             "targets",
             "thickness",
             "thickness2",
@@ -136,6 +142,7 @@ fn schemas_and_the_key_check_agree() {
             "profiles",
             "sketch",
             "symmetric",
+            "target_features",
             "targets",
             "to",
             "touching",
@@ -159,6 +166,7 @@ fn schemas_and_the_key_check_agree() {
             "participants",
             "radius",
             "references",
+            "target_features",
             "targets",
         ],
     );
@@ -177,6 +185,7 @@ fn schemas_and_the_key_check_agree() {
             "operation",
             "participants",
             "radius",
+            "target_features",
             "targets",
         ],
     );
@@ -195,6 +204,7 @@ fn schemas_and_the_key_check_agree() {
             "new_component",
             "operation",
             "participants",
+            "target_features",
             "targets",
         ],
     );
@@ -216,6 +226,7 @@ fn schemas_and_the_key_check_agree() {
             "participants",
             "radius",
             "references",
+            "target_features",
             "targets",
             "top_diameter",
             "top_radius",
@@ -238,19 +249,23 @@ fn schemas_and_the_key_check_agree() {
             "path_body",
             "path_edges",
             "path_sketch",
+            "target_features",
             "targets",
             "wall",
         ],
     );
     assert_keys(
         input_schema_for::<BoundingSolidParams>(),
-        &["bodies", "body_name", "body_names", "component", "margin", "margins", "name", "participants"],
+        &["bodies", "body_features", "body_name", "body_names", "component", "margin", "margins", "name", "participants"],
     );
-    assert_keys(input_schema_for::<ScaleParams>(), &["about", "bodies", "factor", "factors", "name", "origin", "participants"]);
-    assert_keys(input_schema_for::<OffsetPlaneParams>(), &["base", "centred", "name", "offset", "participants", "through"]);
+    assert_keys(
+        input_schema_for::<ScaleParams>(),
+        &["about", "bodies", "body_features", "factor", "factors", "name", "origin", "participants", "size"],
+    );
+    assert_keys(input_schema_for::<OffsetPlaneParams>(), &["attachment", "base", "centred", "name", "offset", "participants", "reverse", "through"]);
     assert_keys(
         input_schema_for::<PlaneAtAngleParams>(),
-        &["angle", "axis", "base", "direction_only", "name", "participants", "pivot", "through_axis"],
+        &["angle", "attachment", "axis", "base", "direction_only", "name", "participants", "pivot", "reverse", "through_axis"],
     );
     assert_keys(
         input_schema_for::<MirrorParams>(),
@@ -274,6 +289,9 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<FilletParams>(),
         &[
+            "after",
+            "allow_errors",
+            "between_faces",
             "body",
             "body_name",
             "body_names",
@@ -303,7 +321,23 @@ fn schemas_and_the_key_check_agree() {
     );
     assert_keys(
         input_schema_for::<ChamferParams>(),
-        &["angle", "body", "body_name", "body_names", "distance", "distance2", "edges", "flip", "name", "participants", "tangent_chain"],
+        &[
+            "after",
+            "allow_errors",
+            "angle",
+            "body",
+            "body_name",
+            "body_names",
+            "corner",
+            "distance",
+            "distance2",
+            "edges",
+            "flip",
+            "name",
+            "overflow",
+            "participants",
+            "tangent_chain",
+        ],
     );
 }
 
@@ -326,6 +360,7 @@ fn combine_schema_and_the_key_check_agree() {
             "participants",
             "placement",
             "target",
+            "tool_features",
             "tools",
             "touching",
         ],
@@ -356,6 +391,7 @@ fn combine_schema_and_the_key_check_agree() {
             "participants",
             "series",
             "single_face_selection",
+            "start_on_face",
             "starts",
             "steep_flank",
             "tip",
@@ -473,6 +509,8 @@ fn strict_keeps_todays_errors() {
         ("solid.mirror", json!({"plane": "XY"})),
         ("solid.mirror", json!({"features": 5, "plane": "XY"})),
         ("solid.mirror", json!({"features": ["Nope"], "plane": "XY"})),
+        ("solid.mirror", json!({"features": [99, true], "plane": "XY"})),
+        ("solid.mirror", json!({"features": [99], "plane": "XY"})),
         ("solid.mirror", json!({"bodies": 5, "plane": "XY"})),
         ("solid.mirror", json!({"bodies": ["B", 1], "plane": "XY"})),
         ("solid.mirror", json!({"bodies": ["B"], "plane": true})),
@@ -526,7 +564,7 @@ fn strict_keeps_todays_errors() {
         ("solid.thread", json!({"face": [3, 0, 5], "steep_flank": "middle"})),
         ("solid.thread", json!({"face": [3, 0, 5], "steep_flank": "end"})),
         ("solid.thread", json!({"face": [3, 0, 5], "tip": "chamfer"})),
-        ("solid.thread", json!({"face": [3, 0, 5], "tip": "end"})),
+        ("solid.thread", json!({"face": [3, 0, 5], "tip": "middle"})),
         ("solid.thread", json!({"face": [3, 0, 5], "chamfer_angle": 30})),
         ("solid.thread", json!({"face": [3, 0, 5], "ease_in": 1})),
         ("solid.thread", json!({"face": [3, 0, 5], "ease_out": true})),
@@ -680,6 +718,7 @@ fn sweep_schemas_and_the_key_check_agree() {
         "path_sketch",
         "profiles",
         "sketch",
+        "target_features",
         "targets",
         "touching",
         "whole_curves",
@@ -693,6 +732,7 @@ fn sweep_schemas_and_the_key_check_agree() {
         "curves",
         "exact_regions",
         "name",
+        "omit_construction",
         "participants",
         "path",
         "path_body",
@@ -1018,6 +1058,13 @@ fn sweep_values_match_the_handler_readers() {
         (json!([0, 1]), false, false),
         (json!([0, 0, 1e9]), false, false),
         (json!({"direction": "x"}), false, false),
+        (json!({"faces": [[1, 2, 3], {"x": 0, "y": 1, "z": 0}], "body": "B"}), true, true),
+        (json!({"faces": [[1, 2, 3]], "body": "B", "angle": "30 deg"}), true, true),
+        (json!({"faces": {"faces": [[1, 2, 3]], "body": "B", "angle": 30}}), true, true),
+        (json!({"faces": [], "body": "B"}), false, false),
+        (json!({"faces": [[1, 2]], "body": "B"}), false, false),
+        (json!({"faces": [[1, 2, 3]]}), false, false),
+        (json!({"faces": [[1, 2, 3]], "body": "B", "angle": true}), false, false),
         (json!({}), false, false),
         (json!(5), false, false),
         (json!(true), false, false),
@@ -1092,6 +1139,10 @@ fn feature_result_serializes_like_the_old_reply() {
             component: None,
             notice: None,
             note: None,
+            picks: vec![],
+            sides: vec![],
+            broken: None,
+            error: None,
         };
         assert_eq!(serde_json::to_value(&new).ok(), Some(old));
     }
@@ -1148,13 +1199,15 @@ fn fillet_replies_match_its_output_schema() {
         assert!(r.get("param_warnings").is_none(), "{p}: {r}");
         r
     };
+    run(json!({"between_faces":[[5,15,10],[20,0,5]],"radius":2}));
     let boss = json!([[20, 10, 10], [25, 15, 10], [20, 20, 10], [15, 15, 10]]);
     run(
         json!({"edges": boss, "radius": 1, "turn": "mitre", "type": "constant", "fit": "exact", "corner": "rolling", "tangent_chain": true, "body": "B", "name": "Round"}),
     );
     run(json!({"edges": boss, "radius": "1 mm", "turn": "Swept"}));
     run(json!({"edges": boss, "radius": 1, "turn": "swept", "fit": "reduce"}));
-    let reduced = run(json!({"edges": [[20, 0, 10]], "radius": 15, "fit": "reduce"}));
+    // the boss's four top edges at 6, wider than its 5 high sides and 10 wide top: reduced
+    let reduced = run(json!({"edges": [[20, 10, 15], [25, 15, 15], [20, 20, 15], [15, 15, 15]], "radius": 6, "fit": "reduce"}));
     assert!(reduced.get("radius_applied").is_some_and(Value::is_number) && reduced.get("radii_applied").is_some_and(Value::is_array), "{reduced}");
     run(json!({"edges": [[20, 0, 10]], "radius": 1, "type": "chord"}));
     run(json!({"edges": [[20, 0, 10]], "type": "two_distance", "distance": 1, "distance2": "2 mm", "flip": true}));
@@ -1185,6 +1238,12 @@ fn chamfer_check_takes_what_the_schema_allows() {
         (json!({"edges": [[0, 0, 0]], "distance": 1, "angle": "30 deg", "flip": true, "tangent_chain": false, "body": "B", "name": "Bevel"}), true),
         (json!({"edges": [[0, 0, 0]], "distance": 1, "distance2": null, "angle": null, "flip": null, "body": null, "tangent_chain": null}), true),
         (json!({"edges": [[0, 0, 0]], "distance": 1, "distance2": 1, "angle": 30}), true),
+        (json!({"edges": [[0, 0, 0]], "distance": 1, "corner": "chamfer"}), true),
+        (json!({"edges": [[0, 0, 0]], "distance": 1, "overflow": "keep_edges"}), true),
+        (json!({"edges": [[0, 0, 0]], "distance": 1, "overflow": "keep"}), false),
+        (json!({"edges": [[0, 0, 0]], "distance": 1, "corner": null}), true),
+        (json!({"edges": [[0, 0, 0]], "distance": 1, "corner": "round"}), false),
+        (json!({"edges": [[0, 0, 0]], "distance": 1, "corner": 1}), false),
         (json!({"edges": [[0, 0, 0]]}), false),
         (json!({"distance": 1}), false),
         (json!({"edges": [], "distance": 1}), false),
@@ -1204,12 +1263,13 @@ fn chamfer_check_takes_what_the_schema_allows() {
 
 /// #12884: Chamfer replies with `FeatureResult`, with the keys it gave before, in each of its
 /// forms: one distance, two, a distance and an angle, flipped, an edge by index, and every
-/// optional key `null`. In Warn, without warnings, so its contract takes each call.
+/// optional key `null`. In Warn, without warnings, so its contract takes each call. Since #31962
+/// the reply also has `picks`, the edge each pick took.
 #[test]
 fn chamfer_replies_with_feature_result() {
     let schema = output_schema_for::<FeatureResult>();
     let schema = schema.as_value();
-    let before = BTreeSet::from(["feature", "name", "bodies", "created_bodies", "changed_bodies", "removed_bodies", "warning", "ms"]);
+    let before = BTreeSet::from(["feature", "name", "bodies", "created_bodies", "changed_bodies", "removed_bodies", "warning", "ms", "picks"]);
     // A 40 x 30 x 10 plate with a 10 x 10 x 5 boss on it, whose top edges `boss` are.
     let run = |p: Value| {
         let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
@@ -1228,7 +1288,10 @@ fn chamfer_replies_with_feature_result() {
     run(json!({"edges": boss, "distance": 1, "distance2": "0.5 mm", "flip": true, "tangent_chain": true, "body": "B", "name": "Bevel"}));
     run(json!({"edges": [[40, 15, 10]], "distance": "1 mm", "angle": "30 deg"}));
     run(json!({"edges": [{"body": "B", "index": 0}], "distance": 0.5, "tangent_chain": false}));
-    run(json!({"edges": [[20, 30, 10]], "distance": 1, "distance2": null, "angle": null, "flip": null, "body": null, "tangent_chain": null}));
+    run(
+        json!({"edges": [[20, 30, 10]], "distance": 1, "distance2": null, "angle": null, "flip": null, "body": null, "tangent_chain": null, "corner": null}),
+    );
+    run(json!({"edges": boss, "distance": 1, "corner": "chamfer"}));
 }
 
 /// #12893: Mirror's contract takes what its input schema allows: each call's check finds no issue
@@ -1319,7 +1382,7 @@ fn converted_primitives_and_body_commands_reply_with_feature_result() {
     let mut replies = vec![
         run(
             "solid.cylinder",
-            json!({"radius": 2, "diameter": 9, "height": 5, "base": [20, "0 mm", 0], "axis": " x ", "name": "Cyl", "body_name": "Cyl"}),
+            json!({"radius": 2, "diameter": 4, "height": 5, "base": [20, "0 mm", 0], "axis": " x ", "name": "Cyl", "body_name": "Cyl"}),
         ),
         run("solid.cylinder", json!({"diameter": 2, "height": 3, "base": [0, -20, 0], "axis": [0, 1, 0], "operation": "new body"})),
         run(
@@ -1334,7 +1397,7 @@ fn converted_primitives_and_body_commands_reply_with_feature_result() {
         run("solid.bounding_solid", json!({})),
         run("solid.bounding_solid", json!({"bodies": "Peg", "body_name": "PegBox"})),
         run("solid.scale", json!({"bodies": ["Cyl"], "factors": [1, 2, "1.5"], "origin": [20, 0, 0]})),
-        run("solid.scale", json!({"bodies": "Cyl", "factors": [1, 1, 2], "factor": 3})),
+        run("solid.scale", json!({"bodies": "Cyl", "factors": [1, 1, 2]})),
         run(
             "solid.scale",
             json!({"bodies": "Peg", "factor": "3 / 2", "origin": {"x": 0, "y": -30, "z": 0}, "name": "Grow", "participants": ["Cyl"]}),
@@ -1358,7 +1421,7 @@ fn converted_primitives_and_body_commands_reply_with_feature_result() {
     ));
     replies.push(run(
         "solid.cone",
-        json!({"radius": 2, "diameter": 9, "top_radius": 1, "top_diameter": 7, "height": 5, "base": [80, "0 mm", 0], "axis": [0, 1, 0]}),
+        json!({"radius": 2, "diameter": 4, "top_radius": 1, "top_diameter": 2, "height": 5, "base": [80, "0 mm", 0], "axis": [0, 1, 0]}),
     ));
     replies.push(run(
         "solid.cone",
@@ -1443,7 +1506,8 @@ fn revolve_replies_match_the_output_schema_and_forms_are_accepted() {
     }
     // Warn reports what the contract refuses and runs the call anyway.
     let typo = s.execute("solid.revolve", &json!({"axis": "y", "angel": 10})).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(typo["param_warnings"], json!(["unknown key `angel`"]));
+    // `angel` is `angle` with two neighbours swapped: one edit, so the check names it.
+    assert_eq!(typo["param_warnings"], json!(["unknown key `angel`; did you mean `angle`?"]));
     assert!(conforms(schema, schema, &typo), "{typo}");
 }
 
@@ -1474,8 +1538,6 @@ fn revolve_reply_keeps_its_old_shape_whatever_the_check() {
 #[test]
 fn revolve_wrong_typed_keys_are_reported() {
     for (key, value) in [
-        ("direction", json!("negative")),
-        ("direction", json!(true)),
         ("symmetric", json!("yes")),
         ("exact_regions", json!(1)),
         ("angle", json!("  ")),
@@ -1498,12 +1560,13 @@ fn revolve_wrong_typed_keys_are_reported() {
         let mut strict = revolve_rig(ParamCheck::Strict);
         assert!(strict.execute("solid.revolve", &p).is_err(), "{p}");
     }
-    // An angle of the wrong kind is refused by the handler too, never read as left out.
-    for (key, value) in [("angle", json!(true)), ("angle2", json!([]))] {
+    // An angle of the wrong kind, or a direction it does not know, is refused by the handler
+    // too, never read as left out.
+    for (key, value) in [("angle", json!(true)), ("angle2", json!([])), ("direction", json!("negative")), ("direction", json!(true))] {
         let p = json!({"axis": "y", "angle": 30, key: value});
         for level in [ParamCheck::Off, ParamCheck::Warn, ParamCheck::Strict] {
             let e = revolve_rig(level).execute("solid.revolve", &p).err().map(|e| e.to_string()).unwrap_or_default();
-            assert!(e.contains(&format!("`{key}`")), "{p}: {e}");
+            assert!(e.contains(&format!("`{key}`")) || e.contains(&format!("unknown {key} `")), "{p}: {e}");
         }
     }
 }
@@ -1593,12 +1656,14 @@ fn circular_pattern_schema_and_the_key_check_agree() {
             "angle",
             "axis",
             "bodies",
+            "body",
             "body_name",
             "body_name_start",
             "body_name_template",
             "body_names",
             "components",
             "count",
+            "faces",
             "features",
             "join",
             "name",
@@ -1732,6 +1797,7 @@ fn pattern_schemas_and_the_key_check_agree() {
             "alignment",
             "alignment2",
             "bodies",
+            "body",
             "body_name",
             "body_name_start",
             "body_name_template",
@@ -1747,6 +1813,7 @@ fn pattern_schemas_and_the_key_check_agree() {
             "distance2",
             "extent1",
             "extent2",
+            "faces",
             "features",
             "join",
             "name",
@@ -1777,6 +1844,7 @@ fn pattern_schemas_and_the_key_check_agree() {
             "components",
             "count",
             "distance",
+            "even_spacing",
             "features",
             "flip",
             "name",
@@ -1929,6 +1997,7 @@ fn the_pattern_checks_take_what_the_schemas_allow() {
         (with(row(), json!({"dir2": [0, 1, 0], "count2": 2, "spacing2": 8, "alignment2": "center", "reversed2": true})), true),
         (with(row(), json!({"dir2": null, "count2": null, "spacing2": null})), true),
         (with(without(row(), "spacing1"), json!({"distance1": "count_extent", "extent1": "80 mm"})), true),
+        (with(without(row(), "spacing1"), json!({"distance1": "count_total", "extent1": "59.74 mm"})), true),
         (with(without(row(), "count1"), json!({"distance1": "spacing_extent", "extent1": 80, "copy_at_end1": true})), true),
         (with(row(), json!({"dir2": [0, 1, 0], "distance2": "spacing_extent", "spacing2": 8, "extent2": 30, "copy_at_end2": false})), true),
         (with(row(), json!({"distance1": null, "distance2": null, "extent1": null, "copy_at_end1": null})), true),
@@ -1952,7 +2021,9 @@ fn the_pattern_checks_take_what_the_schemas_allow() {
         (with(row(), json!({"count2": false})), false),
         (with(row(), json!({"alignment2": "middle"})), false),
         (with(row(), json!({"reversed2": null})), false),
-        (with(row(), json!({"features": [5]})), false),
+        (with(row(), json!({"features": [5, "Hole1"]})), true),
+        (with(row(), json!({"features": [true]})), false),
+        (with(row(), json!({"features": [-1]})), false),
     ] {
         let issues = crate::schema::issues("solid.pattern.rectangular", &p);
         assert_eq!(issues.is_empty(), takes, "{p}: {issues:?}");
@@ -2085,6 +2156,23 @@ fn move_contract_accepts_transforms_and_reports_unknown_keys() {
     assert!(schema.contains(r#""exclusiveMinimum":0"#) && schema.contains(r#""maximum":0.001"#), "{schema}");
 }
 
+/// Copies asked for in a second direction with no `dir2` are left out, and the reply says so.
+#[test]
+fn a_second_count_without_its_direction_is_named() {
+    let pattern = |extra: serde_json::Value| {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "B"})).unwrap();
+        let mut p = json!({"bodies": ["B"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 20});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let reply = s.execute("solid.pattern.rectangular", &p).unwrap();
+        (reply["warning"].as_str().unwrap_or_default().contains("`count2` not used"), s.model.state().bodies.len())
+    };
+    assert_eq!(pattern(json!({"count2": "1 + 2", "spacing2": 20})), (true, 2));
+    assert_eq!(pattern(json!({"dir2": "y", "count2": 3, "spacing2": 20})), (true, 2));
+    assert_eq!(pattern(json!({"count2": 1, "spacing2": 20})), (false, 2));
+    assert_eq!(pattern(json!({"dir2": [0, 1, 0], "count2": 2, "spacing2": 20})), (false, 4));
+}
+
 /// Component copies, alone or with bodies split across frames, pass the strict contract and reply
 /// to the output schema.
 #[test]
@@ -2136,7 +2224,10 @@ fn the_shell_and_draft_schemas_and_the_key_check_agree() {
         input_schema_for::<ShellParams>(),
         &["body", "body_name", "body_names", "direction", "faces", "name", "participants", "tangent_chain", "thickness"],
     );
-    assert_keys(input_schema_for::<DraftParams>(), &["angle", "body", "body_name", "body_names", "faces", "name", "neutral", "participants", "pull"]);
+    assert_keys(
+        input_schema_for::<DraftParams>(),
+        &["angle", "body", "body_name", "body_names", "faces", "name", "neutral", "participants", "pull", "tangent"],
+    );
 }
 
 /// #12752: calls to Shell and Draft that fail today get the same message in strict. The faces
@@ -2148,7 +2239,7 @@ fn strict_keeps_the_shell_and_draft_errors() {
         ("solid.shell", json!({"faces": null, "thickness": 1})),
         ("solid.shell", json!({"faces": 5, "thickness": 1})),
         ("solid.shell", json!({"faces": [true], "thickness": 1})),
-        ("solid.shell", json!({"faces": vec![[0, 0, 0]; 1001], "thickness": 1})),
+        ("solid.shell", json!({"faces": vec![[0, 0, 0]; crate::schema::MAX_FACE_PICKS + 1], "thickness": 1})),
         ("solid.draft", json!({"angle": 3, "neutral": "XY"})),
         ("solid.draft", json!({"faces": [], "angle": 3, "neutral": "XY"})),
         ("solid.draft", json!({"faces": [[1, 2]], "angle": 3, "neutral": "XY"})),
@@ -2168,6 +2259,62 @@ fn strict_keeps_the_shell_and_draft_errors() {
         assert!(off.is_some(), "{id} {p} should fail today");
         assert_eq!(cube(ParamCheck::Strict).execute(id, &p).err().map(|e| e.to_string()), off, "{id} {p}");
     }
+}
+
+/// #28161: a finely faceted body has thousands of small faces in the region the user opens, and
+/// the report sent 2306 picks. Shell takes them: here 2306 different points on the cube's top
+/// face, with the check off and in strict. A list over the limit is refused with the number sent.
+#[test]
+fn shell_takes_the_2306_picked_faces_of_the_report() {
+    let picks: Vec<Value> = (0..2306).map(|i| json!([1.0 + f64::from(i % 50) * 0.36, 1.0 + f64::from(i / 50) * 0.36, 20])).collect();
+    assert!(picks.len() > 1000);
+    let p = json!({"faces": picks, "thickness": 2});
+    for level in [ParamCheck::Off, ParamCheck::Strict] {
+        cube(level).execute("solid.shell", &p).unwrap_or_else(|e| panic!("{level:?}: {e}"));
+    }
+    let sent = crate::schema::MAX_FACE_PICKS + 1;
+    let too_many = json!({"faces": vec![[10, 10, 20]; sent], "thickness": 2});
+    for level in [ParamCheck::Off, ParamCheck::Strict] {
+        let error = cube(level).execute("solid.shell", &too_many).err().map(|e| e.to_string());
+        assert_eq!(error.as_deref(), Some("invalid parameters for `solid.shell`: select 1…4096 faces, not 4097"), "{level:?}");
+    }
+}
+
+/// #28161: the face limit holds for distinct faces too, so the kernel never meets a longer list.
+/// A 5 mm slab whose front is a sawtooth of 4098 teeth has more than 4097 side faces; a pick on
+/// each of 4097 of them is refused by Shell and Offset Face with the engine's own message, before
+/// the rebuild. 4096 of those picks pass the `faces` check (the schema here: the rebuild of a
+/// shell of 4096 faces would take minutes).
+#[test]
+fn shell_and_offset_face_refuse_more_distinct_faces_than_the_kernel_takes() {
+    let teeth = 4098;
+    let mut outline: Vec<Value> = (0..=teeth).map(|i| json!([f64::from(i), f64::from(i % 2)])).collect();
+    outline.extend([json!([f64::from(teeth), 10]), json!([0, 10])]);
+    let mut s = Session { param_check: ParamCheck::Off, ..Session::default() };
+    for (id, p) in [
+        ("sketch.create", json!({"plane": "XY"})),
+        ("sketch.line", json!({"points": outline, "closed": true})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"distance": 5, "operation": "new", "body_name": "Saw"})),
+    ] {
+        s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+    }
+    let faces = s.model.state().body("Saw").map(|b| b.body.face_count());
+    assert!(faces.is_some_and(|n| n > crate::schema::MAX_FACE_PICKS + 1), "{faces:?}");
+    // The middle of each tooth's flank: a different face for each pick.
+    let picks = |n: usize| -> Vec<Value> { (0u32..).take(n).map(|i| json!([f64::from(i) + 0.5, 0.5, 2.5])).collect() };
+    let sent = crate::schema::MAX_FACE_PICKS + 1;
+    for (id, rest) in [("solid.shell", json!({"thickness": 0.2})), ("solid.offset_face", json!({"distance": 0.2}))] {
+        let mut p = rest.clone();
+        p["faces"] = Value::Array(picks(sent));
+        for level in [ParamCheck::Off, ParamCheck::Strict] {
+            s.param_check = level;
+            let error = s.execute(id, &p).err().map(|e| e.to_string());
+            assert_eq!(error, Some(format!("invalid parameters for `{id}`: select 1…4096 faces, not 4097")), "{id} {level:?}");
+        }
+    }
+    let most = serde_json::from_value::<crate::schema::types::FaceRefs>(Value::Array(picks(crate::schema::MAX_FACE_PICKS)));
+    assert_eq!(most.err().map(|e| e.to_string()), None);
 }
 
 /// #12752: keys of the wrong type that Shell and Draft ignore today (a `tangent_chain` that isn't
@@ -2211,6 +2358,8 @@ fn the_shell_and_draft_schemas_take_what_the_handlers_take() {
             with_key(&with_key(&draft(), "neutral", json!({"origin": [0, 0, 0], "normal": [0, 0, 1]})), "pull", json!([0, 0, 1])),
         ),
         ("solid.draft", &draft_schema, with_key(&draft(), "angle", json!("3 deg"))),
+        ("solid.draft", &draft_schema, with_key(&draft(), "tangent", json!(false))),
+        ("solid.draft", &draft_schema, with_key(&draft(), "tangent", json!("yes"))),
         ("solid.draft", &draft_schema, with_key(&draft(), "neutral", json!(1.5))),
         ("solid.draft", &draft_schema, json!({"faces": [[0, 10, 10]], "angle": 3})),
     ] {
@@ -2258,6 +2407,17 @@ fn mirror_placements_schema_and_contract_agree() {
         let issues = crate::schema::issues("solid.mirror", &p);
         assert_eq!(issues.is_empty(), takes, "{p}: {issues:?}");
         assert_eq!(conforms(schema, schema, &p), takes, "{p}");
+    }
+}
+
+#[test]
+fn thread_end_chamfer_matches_the_input_schema() {
+    let schema = input_schema_for::<ThreadParams>();
+    let schema = schema.as_value();
+    for (tip, valid) in [("end", true), ("middle", false)] {
+        let p = json!({"face": [3, 0, 5], "designation": "M6", "tip": tip, "offset": 2, "from": [3, 0, 10]});
+        assert_eq!(crate::schema::issues("solid.thread", &p).is_empty(), valid, "{p}");
+        assert_eq!(conforms(schema, schema, &p), valid, "{p}");
     }
 }
 

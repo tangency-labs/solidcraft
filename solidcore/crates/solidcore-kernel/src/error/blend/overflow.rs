@@ -41,8 +41,8 @@ impl OverflowInput {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum OverflowDrop {
-    /// An axial extent target, onto a continued cylindrical wall.
-    ContinuedCylinderExtent,
+    /// An axial extent target, onto a continued cylindrical or conical wall.
+    ContinuedConeExtent,
     /// The middle of the filleted edge, onto a fillet face cut at an open end.
     EdgeMiddleOntoFilletFace,
     /// An end of a piece of the body's edge an extension runs along, onto the edge's curve
@@ -55,8 +55,8 @@ pub enum OverflowDrop {
 impl OverflowDrop {
     pub(super) const fn what(self) -> &'static str {
         match self {
-            Self::ContinuedCylinderExtent => {
-                "an axial extent target does not drop onto the continued cylindrical wall"
+            Self::ContinuedConeExtent => {
+                "an axial extent target does not drop onto the continued cylindrical or conical wall"
             }
             Self::EdgeMiddleOntoFilletFace => {
                 "the filleted edge's middle does not drop onto a fillet face cut at an open end"

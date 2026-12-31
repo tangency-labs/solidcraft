@@ -1,0 +1,23 @@
+{
+  "en": {
+    "ui.split_face_missing_target": "A saved face could not be restored. Clear the face selection and pick the faces to split again."
+  },
+  "ar": {
+    "ui.split_face_missing_target": "تعذرت استعادة أحد الأوجه المحفوظة. امسح تحديد الأوجه واختر الأوجه المراد تقسيمها مجددًا."
+  },
+  "he": {
+    "ui.split_face_missing_target": "לא ניתן לשחזר פאה שמורה. נקה את בחירת הפאות ובחר שוב את הפאות לפיצול."
+  },
+  "it": {
+    "ui.split_face_missing_target": "Impossibile ritrovare una faccia salvata. Cancella la selezione e scegli di nuovo le facce da dividere."
+  },
+  "ja": {
+    "ui.split_face_missing_target": "保存した面を復元できませんでした。面の選択をクリアして、分割する面を選び直してください。"
+  },
+  "vi": {
+    "ui.split_face_missing_target": "Không thể khôi phục một mặt đã lưu. Hãy xóa lựa chọn mặt và chọn lại các mặt cần tách."
+  },
+  "zh": {
+    "ui.split_face_missing_target": "无法恢复一个已保存的面。请清除面选择，然后重新选择要分割的面。"
+  }
+}

@@ -1,4 +1,6 @@
 """check_panic_sites.py: site keys, proofs, the list ratchet (clippy messages are synthetic)."""
+import contextlib
+import io
 import json
 from pathlib import Path, PureWindowsPath
 import subprocess
@@ -259,12 +261,24 @@ class Main(unittest.TestCase):
             js = root / "clippy.json"
             js.write_text(json.dumps(remove(src)) + "\n")
             argv = ["x", tmp, "--clippy-json", str(js)]
-            self.assertEqual(c.main(argv + ["--update"]), 0)
-            self.assertEqual(c.main(argv), 0)
+
+            # main prints GitHub annotations: kept out of the job's log, where this fixture's
+            # `::error` for a file that does not exist read as a real finding
+            def run(args):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    code = c.main(args)
+                return code, out.getvalue()
+
+            self.assertEqual(run(argv + ["--update"])[0], 0)
+            self.assertEqual(run(argv)[0], 0)
             src2 = src.replace("v.remove(i);", "v.remove(i);\n    v.remove(0);")
             (root / LIB).write_text(src2)
             js.write_text("\n".join(json.dumps(remove(src2, k)) for k in (0, 1)) + "\n")
-            self.assertEqual(c.main(argv), 1)
+            code, out = run(argv)
+            self.assertEqual(code, 1)
+            self.assertIn("::error file=", out)
+            self.assertIn("new panic-prone call `remove(0)`", out)
 
 
 

@@ -69,8 +69,10 @@ use crate::nurbs::b_spline_surface::p1::{BSplineSurfaceForm, CanonicalSurfaceDat
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
+use crate::nurbs::srf_basic::{WEIGHT_MAX, WEIGHT_MIN};
 use crate::surface::ball_patch::BallPatch;
 use crate::surface::procedural_blend::corner::CornerDefinition;
+use crate::surface::surface::assert_valid::grid_has_non_monotonic_points_to_rounding;
 use crate::surface::surface::Surface;
 use crate::topology::brep::p7::{make_face_with_curves, FaceCurvesInput};
 use crate::topology::edgeuse::p1 as eu1;
@@ -524,13 +526,73 @@ fn ball_certified_root(f: &[BallImplicit; 3], half: f64) -> ([f64; 3], bool) {
     (x, inside)
 }
 
+/// Half-width of the box in which the ball centre is proved, at the supports' scale.
+fn ball_root_half(k: &Kernel, b: &Brep, faces: impl Iterator<Item = FaceId>) -> Result<f64> {
+    let mut size = 0.0;
+    for face in faces {
+        let bx = crate::query::face::p1::calculate_bounding_box(k, b, face, false)?;
+        size = max(size, (bx.max - bx.min).length());
+    }
+    Ok(1e-12 * max(size, 1.0))
+}
+
+/// Prove a common centre near the corner. Three offsets locate it. Each further sphere
+/// must contain the entire root box within its tolerance band.
+fn spherical_offsets_meet(
+    k: &Kernel,
+    b: &Brep,
+    vertex: Point3,
+    faces: &[Option<FaceId>],
+    offsets: &[BlendQuadric],
+    tol: f64,
+) -> Result<bool> {
+    let [first, second, third, rest @ ..] = offsets else {
+        return Ok(false);
+    };
+    let half = ball_root_half(k, b, faces.iter().take(3).copied().flatten())?;
+    let equations = [first, second, third].map(|offset| BallImplicit::new(offset, vertex));
+    k.work_counters.add_ball_certified_root();
+    let (root, proved) = ball_certified_root(&equations, half);
+    if !proved {
+        return Ok(false);
+    }
+    let bounds = ball_root_box(root, half);
+    for offset in rest {
+        k.check_cancelled(OP_CLASSIFY)?;
+        if !sphere_offset_contains_root(offset, vertex, bounds, tol) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn ball_root_box(root: [f64; 3], half: f64) -> [Ivl; 3] {
+    root.map(|value| Ivl::from(value) + Ivl::new(-half, half))
+}
+
+/// Bound the gap using the local position of the sphere centre, so translating the part
+/// does not widen the root box in world coordinates before subtracting the centre.
+fn sphere_offset_contains_root(
+    sphere: &BlendQuadric,
+    origin: Point3,
+    bounds: [Ivl; 3],
+    tol: f64,
+) -> bool {
+    let [x, y, z] = bounds;
+    let dx = Ivl::from(origin.x) - Ivl::from(sphere.point.x) + x;
+    let dy = Ivl::from(origin.y) - Ivl::from(sphere.point.y) + y;
+    let dz = Ivl::from(origin.z) - Ivl::from(sphere.point.z) + z;
+    let gap = (dx.square() + dy.square() + dz.square()).sqrt() - Ivl::from(sphere.radius);
+    gap.lo >= -tol && gap.hi <= tol
+}
+
 /// `SmBlendCorner::ClassifyBall` (the fork's 79d4763, a6243fa, 7048946, 278bf77): whether
 /// the filleted `vertex` is a Ball. Every edge there is blended (`n >= 3` solver edge uses,
 /// `all_eus` the corner's ring of `n`), each a constant circular round of the same radius
 /// (within the rounds' least tolerance), all convex or all concave, the `n` faces
 /// distinct: for three, each a plane or a natural quadric (a cylinder or sphere wider than
-/// the ball); for four or more, planes whose rounds' offset planes all pass through the
-/// point where the first three meet (`sm_BallPlanesMeet`, within the tolerance). The first
+/// the ball); for four or more, all planes or all spheres whose offsets pass through the
+/// point where the first three offsets meet, within the tolerance. The first
 /// three faces' normals at the vertex are independent, and the vertex is not set back
 /// (`set_back`, the fork's `IsSetBackVertex`). [`BlendCornerEvent::Ball`] where it is, else
 /// [`BlendCornerEvent::None`] (the corner hierarchy builds it).
@@ -598,11 +660,12 @@ pub fn classify_ball(
     }
 
     // n distinct faces: for three, each a plane or a natural quadric (a cylinder or sphere
-    // wider than the ball); for four or more, planes; the first three's normals at the
+    // wider than the ball); for four or more, planes or spheres; the first three's normals at the
     // vertex independent
     let faces = ring_faces(b, all_eus)?;
     let at = vertex::point(b, vertex)?;
     let mut normals = vec![Vec3::default(); n];
+    let mut spheres = Vec::new();
     for (ii, (face, normal)) in faces.iter().zip(normals.iter_mut()).enumerate() {
         let Some(face) = *face else {
             return none;
@@ -611,8 +674,15 @@ pub fn classify_ball(
             return none;
         }
         let quadric = ball_face_quadric(k, b, face, tol)?;
-        if quadric.kind == QuadricKind::None || (n > 3 && quadric.kind != QuadricKind::Plane) {
+        if quadric.kind == QuadricKind::None {
             return none;
+        }
+        if n > 3 {
+            match quadric.kind {
+                QuadricKind::Sphere => spheres.push(quadric),
+                QuadricKind::Plane => (),
+                _ => return none,
+            }
         }
         let Ok(n) = quadric.normal(at).unitize() else {
             return none; // a cone's apex
@@ -632,11 +702,13 @@ pub fn classify_ball(
         return none;
     }
     if n > 3 {
-        // the rounds' offset planes of their faces (round i rolls on faces i and i + 1), all
-        // through one point
+        if !spheres.is_empty() && spheres.len() != n {
+            return none;
+        }
+        // The offset of each support comes from its own round, including its direction.
         let mut on = Vec::with_capacity(n);
         let mut off_normal = Vec::with_capacity(n);
-        for (&id, face) in ids.iter().zip(faces.iter()) {
+        for (i, (&id, face)) in ids.iter().zip(faces.iter()).enumerate() {
             let fs = solvers.solver(id)?;
             let rail = fs.find_index_of_rail_on_face(b, *face)?;
             // both rails' offset surfaces were found above, for every round
@@ -649,12 +721,32 @@ pub fn classify_ball(
                 _ => return none,
             };
             let uv = off.surface.natural_uv_domain().evaluate(0.5, 0.5);
+            if let Some(sphere) = spheres.get_mut(i) {
+                k.check_cancelled(OP_CLASSIFY)?;
+                let foot = off.surface.base_surface().evaluate_point(k, uv)?;
+                let dist = off
+                    .surface
+                    .signed_offset_along(k, uv, sphere.normal(foot))?;
+                let offset = sphere.offset(dist, tol);
+                if offset.kind != sphere.kind || offset.side != sphere.side {
+                    return none;
+                }
+                *sphere = offset;
+                continue;
+            }
             on.push(off.surface.evaluate_point(k, uv)?);
             off_normal.push(
                 off.surface
                     .evaluate_normal(k, uv, Side::Left, Side::Left)?
                     .unitize()?,
             );
+        }
+        if !spheres.is_empty() {
+            return if spherical_offsets_meet(k, b, at, &faces, &spheres, tol)? {
+                Ok(BlendCornerEvent::Ball)
+            } else {
+                none
+            };
         }
         let (Some(&o0), Some(&o1), Some(&o2), Some(&m0), Some(&m1), Some(&m2)) = (
             on.first(),
@@ -678,7 +770,7 @@ pub fn classify_ball(
 
 /// `SmBlendCorner::BallCentre` (the fork's 4241a1b, 7048946, 278bf77): the ball's centre,
 /// where the first three faces' offsets by the radius meet (in closed form where two or
-/// three are planes, else the certified root), held for four or more planes to the others'
+/// three are planes, else the certified root), held for four or more supports to the others'
 /// offsets; its radius and the contacts `P_i` with the `n` faces; checked to be the ball of
 /// round 0's section at vertex 0 and the contacts to be the corner's vertices.
 fn ball_centre(
@@ -806,7 +898,7 @@ fn ball_centre(
         if ii < 3 && offset.kind == QuadricKind::Plane {
             planes += 1;
         }
-        if ii >= 3 && offset.kind != QuadricKind::Plane {
+        if ii >= 3 && !matches!(offset.kind, QuadricKind::Plane | QuadricKind::Sphere) {
             return Err(bad_input(
                 OP_CENTRE,
                 CornerInput::FaceNotAsClassified,
@@ -828,6 +920,7 @@ fn ball_centre(
     }
     let [f0, f1, f2] = f;
     let mut x = [0.0; 3];
+    let mut certified = None;
     if planes >= 2 {
         // the two offset planes' line, n_0 . x = -c_0 / 2 and n_1 . x = -c_1 / 2 (2 b = n)
         let n0 = Vec3::new(2.0 * f0.b[0], 2.0 * f0.b[1], 2.0 * f0.b[2]);
@@ -913,13 +1006,9 @@ fn ball_centre(
         }
     } else {
         // no closed form: the root certified within rounding of the part's size
-        let mut size = 0.0;
-        for &face in face_ids.iter().take(3) {
-            let bx = crate::query::face::p1::calculate_bounding_box(k, target, face, false)?;
-            size = max(size, (bx.max - bx.min).length());
-        }
+        let half = ball_root_half(k, target, face_ids.iter().take(3).copied())?;
         k.work_counters.add_ball_certified_root();
-        let (root, proved) = ball_certified_root(&f, 1e-12 * max(size, 1.0));
+        let (root, proved) = ball_certified_root(&f, half);
         if !proved {
             // classify_ball checked the normals' independence at the vertex, not at the
             // ball, and only to EFF_ZERO_SQRT: nearly dependent normals leave the box too
@@ -930,13 +1019,30 @@ fn ball_centre(
             ));
         }
         x = root;
+        certified = (n > 3).then(|| ball_root_box(root, half));
     }
     let centre = Point3::new(ball.x + x[0], ball.y + x[1], ball.z + x[2]);
     if centre.distance(ball) > tol {
         return Err(unbuildable(OP_CENTRE, CornerStep::BallCentreOffRound));
     }
-    // four or more planes: the others' offsets pass through it (n . x + c, n = 2 b)
+    // Four or more supports: the other offsets also pass through this centre.
     for o in offsets.iter().skip(3) {
+        if o.kind == QuadricKind::Sphere {
+            k.check_cancelled(OP_CENTRE)?;
+            let Some([x, y, z]) = certified else {
+                return Err(unbuildable(OP_CENTRE, CornerStep::BallCentreNotProved));
+            };
+            // The coordinates written to the result are also subject to the gap bound.
+            let bounds = [
+                x.hull(Ivl::from(centre.x) - Ivl::from(ball.x)),
+                y.hull(Ivl::from(centre.y) - Ivl::from(ball.y)),
+                z.hull(Ivl::from(centre.z) - Ivl::from(ball.z)),
+            ];
+            if !sphere_offset_contains_root(o, ball, bounds, tol) {
+                return Err(unbuildable(OP_CENTRE, CornerStep::BallContactOffOffset));
+            }
+            continue;
+        }
         let fo = BallImplicit::new(o, centre);
         let x0 = [0.0; 3];
         let dn = 2.0 * (fo.b[0] * fo.b[0] + fo.b[1] * fo.b[1] + fo.b[2] * fo.b[2]).sqrt();
@@ -1141,8 +1247,13 @@ impl FarSide {
     /// with a side so long that no pole makes it one is not one patch: the ball's triangle
     /// at a corner sharper than a regular tetrahedron's (three faces whose normals stand
     /// arccos(-1/3) apart) is the first.
+    ///
+    /// The middle's image is on that arc, and not on the rest of the circle, where it lies
+    /// farther along the ends' bisector than the ends do (`r (1 + cos)`). It is not the image
+    /// arc's own middle, so on an arc of more than a half turn it can still lie on the
+    /// bisector's side of the centre: that alone does not tell the two arcs apart.
     fn is_one_arc(&self) -> bool {
-        1.0 + self.cos > EFF_ZERO_SQRT && self.middle > 0.0
+        1.0 + self.cos > EFF_ZERO_SQRT && self.middle > self.r * (1.0 + self.cos)
     }
 }
 
@@ -1222,6 +1333,43 @@ fn fan_centre(dirs: &[Vec3; 3]) -> Option<Vec3> {
     inside.then_some(mid)
 }
 
+/// Whether the ball's triangle `dirs` is one patch, its pole at the first of them, whose net
+/// the kernel's own surface check takes ([`grid_has_non_monotonic_points_to_rounding`]).
+///
+/// The far side's image turns by the triangle's area on the unit sphere: 360 degrees less the
+/// sum of the angles the corner's three faces have at its vertex. As that nears a half turn
+/// the arc's middle control point runs away, and the net doubles back on itself before the
+/// arc stops being one ([`FarSide::is_one_arc`]). A face on such a patch fails the body's
+/// check, so the round was refused at every size.
+///
+/// # Errors
+///
+/// Those of the far side's unit vectors, of the net's construction (but
+/// [`BlendFailure::BallTriangleNotOnePatch`], the answer `false`) and of its check.
+fn is_sound_patch(dirs: &[Vec3; 3]) -> Result<bool> {
+    if !far_side(dirs, 0)?.is_some_and(|far| far.is_one_arc()) {
+        return Ok(false);
+    }
+    // (a triangle whose net has a weight no surface takes is no patch either)
+    let (net, _, _) = match ball_triangle_patch(Point3::ZERO, 1.0, dirs, 0, false) {
+        Ok(patch) => patch,
+        Err(e)
+            if matches!(
+                e.blend_failure(),
+                Some(BlendFailure::BallTriangleNotOnePatch { .. })
+            ) =>
+        {
+            return Ok(false);
+        }
+        Err(e) => return Err(e),
+    };
+    let (_, row, points) = net.control_points()?;
+    let points: Vec<Point3> = points.iter().map(|p| p.to_euclid()).collect();
+    Ok(!grid_has_non_monotonic_points_to_rounding(
+        &points, row, false, false,
+    )?)
+}
+
 /// The corner of three equal rounds as [`ball_corner_edge_geom`] makes it where its triangle
 /// is one patch: the ball of `radius` about `centre` between the contacts in the unit
 /// directions `dirs`, its pole at contact 0, carrying its sphere ([`BallPatch`]), its normal
@@ -1240,7 +1388,7 @@ pub fn ball_triangle_face(
     dirs: &[Vec3; 3],
     adds_material: bool,
 ) -> Result<Option<Surface>> {
-    if !far_side(dirs, 0)?.is_some_and(|far| far.is_one_arc()) {
+    if !is_sound_patch(dirs)? {
         return Ok(None);
     }
     for turn in 0..2 {
@@ -1332,7 +1480,8 @@ pub(crate) fn ball_triangle_patch(
         let i = if reverse_s { 4 - ii } else { ii };
         for j in 0..=2 {
             let wij = h4.at(i, j);
-            if wij <= EFF_ZERO {
+            // (the range a surface's weights must keep to, or its construction refuses the net)
+            if !(WEIGHT_MIN..=WEIGHT_MAX).contains(&wij) {
                 return Err(not_one_patch());
             }
             let off = (e1 * (2.0 * ut.at(i, j)) + e2 * (2.0 * vt.at(i, j)) + e3 * h3.at(i, j))
@@ -1423,15 +1572,22 @@ pub fn ball_corner_edge_geom(
             }
         }
     }
-    // Not the fork's (SolidCraft #19583): three contacts whose triangle is not one patch (a
-    // side too long, at a corner as sharp as a regular tetrahedron's or sharper) are fanned
-    // about the point of the ball equally far from the three, which faces the vertex: the
-    // three triangles (centre, i, i + 1), on the same sphere, each far side a shorter arc.
+    // Not the fork's (SolidCraft #19583): three contacts whose triangle is not one sound patch
+    // from contact 0 (a side too long, at a corner about as sharp as a regular tetrahedron's
+    // or sharper) are one patch from another contact where that is sound. Else they are
+    // fanned about the point of the ball equally far from the three, which faces the vertex:
+    // the three triangles (centre, i, i + 1), on the same sphere, each far side a shorter arc.
     // Only where that point lies inside the triangle (`fan_centre`): otherwise the triangle
-    // stays one, and its patch refuses it as before
+    // stays one, and its patch or the body's check refuses it as before
     if let ([first], &[(d0, p0), (d1, p1), (d2, p2)]) = (triangles.as_slice(), dirs.as_slice()) {
-        if far_side(&first.0, 0)?.is_some_and(|far| !far.is_one_arc()) {
-            if let Some(mid) = fan_centre(&[d0, d1, d2]) {
+        if !is_sound_patch(&first.0)? {
+            let from_1 = ([d1, d2, d0], [Some(p1), Some(p2), Some(p0)]);
+            let from_2 = ([d2, d0, d1], [Some(p2), Some(p0), Some(p1)]);
+            if is_sound_patch(&from_1.0)? {
+                triangles = vec![from_1];
+            } else if is_sound_patch(&from_2.0)? {
+                triangles = vec![from_2];
+            } else if let Some(mid) = fan_centre(&[d0, d1, d2]) {
                 let fan = [(d0, d1, p0, p1), (d1, d2, p1, p2), (d2, d0, p2, p0)];
                 triangles = fan
                     .iter()
@@ -1720,6 +1876,61 @@ mod tests {
         }
     }
 
+    /// The unit direction `from_z` degrees from +z, `about_z` degrees round it from +x.
+    fn turned(from_z: f64, about_z: f64) -> Vec3 {
+        let (a, b) = (from_z.to_radians(), about_z.to_radians());
+        Vec3::new(
+            det::sin(a) * det::cos(b),
+            det::sin(a) * det::sin(b),
+            det::cos(a),
+        )
+    }
+
+    /// Three contacts 100, 130 and 129 degrees apart hold a triangle of 327 degrees (its area on
+    /// the unit sphere, which its far side's image turns by), nearly the half sphere: no one
+    /// patch from any pole. From the first, the image of the far side's middle is on the
+    /// bisector's side of the circle's centre all the same, nearer than the far side's ends:
+    /// it was taken for an arc of the 33 degrees left over, and the patch for the corner's.
+    #[test]
+    fn an_arc_past_a_half_turn_is_not_taken_for_the_rest_of_its_circle() {
+        let [a, b, c] = [turned(0.0, 0.0), turned(100.0, 0.0), turned(130.0, 170.0)];
+        let far = far_side(&[a, b, c], 0).unwrap().unwrap();
+        assert!(
+            far.cos > 0.8 && far.middle > 0.0,
+            "{} {}",
+            far.cos,
+            far.middle
+        );
+        for dirs in [[a, b, c], [b, c, a], [c, a, b]] {
+            assert!(!far_side(&dirs, 0).unwrap().unwrap().is_one_arc());
+            assert!(!is_sound_patch(&dirs).unwrap());
+        }
+    }
+
+    /// One patch serves until its net doubles back on itself, a little short of the regular
+    /// tetrahedron's corner where the far side stops being one arc: at three equal sides of
+    /// 109.4 degrees (the limit is 109.47) the arc is still one and the net is not sound. An
+    /// eighth of a sphere, a box's corner, is far from it.
+    #[test]
+    fn a_patch_stops_being_sound_before_its_far_side_stops_being_one_arc() {
+        let near = equal_sides(109.4_f64.to_radians());
+        assert!(far_side(&near, 0).unwrap().unwrap().is_one_arc());
+        assert!(!is_sound_patch(&near).unwrap());
+        assert!(is_sound_patch(&equal_sides(90.0_f64.to_radians())).unwrap());
+    }
+
+    /// The faces at the thin end of a wedge, two walls 10 degrees apart and the top square to
+    /// both: their normals' triangle has two sides of 90 degrees and one of 170. With the pole
+    /// on the top the long side is the far one, a quarter turn from the pole all along, and
+    /// the patch is sound; with the pole on a wall it is not.
+    #[test]
+    fn a_wedges_corner_is_one_patch_from_its_top() {
+        let [top, a, b] = [turned(0.0, 0.0), turned(90.0, 0.0), turned(90.0, 170.0)];
+        assert!(is_sound_patch(&[top, a, b]).unwrap());
+        assert!(!is_sound_patch(&[a, b, top]).unwrap());
+        assert!(!is_sound_patch(&[b, top, a]).unwrap());
+    }
+
     /// A triangle too large for one patch, fanned about the point equally far from its three
     /// corners (+z for equal sides): each of the three triangles (centre, i, i + 1) is one
     /// patch, on the sphere, its corners the centre and the two contacts.
@@ -1782,6 +1993,31 @@ mod tests {
         assert!(fan_centre(&equal_sides(116.0_f64.to_radians())).is_some());
         let turned = equal_sides(116.0_f64.to_radians());
         assert!(fan_centre(&[turned[2], turned[1], turned[0]]).is_some());
+    }
+
+    #[test]
+    fn sphere_offset_gap_is_bounded_in_local_coordinates() {
+        for translation in [0.0, 1e12] {
+            let sphere = BlendQuadric {
+                kind: QuadricKind::Sphere,
+                point: Point3::new(translation, translation, 0.0),
+                radius: 5.0,
+                ..BlendQuadric::default()
+            };
+            let origin = Point3::new(translation + 2.75, translation + 3.75, 0.0);
+            assert!(sphere_offset_contains_root(
+                &sphere,
+                origin,
+                ball_root_box([0.25, 0.25, 0.0], 1e-10),
+                1e-8,
+            ));
+            assert!(!sphere_offset_contains_root(
+                &sphere,
+                origin,
+                ball_root_box([0.25, 0.25, f64::NAN], 1e-10),
+                1e-8,
+            ));
+        }
     }
 
     /// The octant of the unit sphere (contacts +x, +y, +z, pole at +x): every net point's

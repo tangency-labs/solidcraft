@@ -21,22 +21,13 @@ use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
 
 use crate::body::Body;
-use crate::bridge::{Continuity, Frame, bridge};
+use crate::bridge::{Frame, bridge};
 use crate::{KernelError, Result};
 
 /// The most stations a boundary of a patch may carry.
 const MAX_SAMPLES: usize = 512;
 
-/// One boundary of a patch: the stations along it, and how much of the surface it was taken from
-/// the patch repeats there.
-#[derive(Clone, Debug)]
-pub struct Boundary {
-    /// The stations along the boundary, in the order they run: the end of one boundary meets the
-    /// start of the next, and the last meets the first.
-    pub frames: Vec<Frame>,
-    /// How much of the neighbouring surface the patch repeats at this boundary.
-    pub order: Continuity,
-}
+pub use solidcraft_kernel_api::op_values::Boundary;
 
 /// A two-sided patch: one face that meets boundary `i` at the continuity its `order` asks for (G0 up
 /// to G3), with `samples` stations every boundary must carry and `crown` shaping the middle of the

@@ -51,7 +51,7 @@ struct SceneSourceKey {
     session_uid: u64,
     revision: u64,
     doc_ptr: usize,
-    doc_stamp: [u64; 6],
+    doc_stamp: [u64; 7],
     marker: Option<usize>,
     next_component_color_index: u64,
     appearances: solidcraft_doc::appearance::Appearances,
@@ -663,6 +663,16 @@ pub(crate) fn prepare_with_metadata(
     cancel: &solidcraft_render::job::CancelToken,
     retained: Option<&solidcraft_render::job::RetainedMetadata>,
 ) -> Result<Prepared> {
+    // A stale saved binding is refused with the body's name; this adds the setup it is saved in.
+    prepare_setup(s, params, command, cancel, retained).map_err(|e| super::with_setup_name(e, params.get("setup").and_then(Value::as_str)))
+}
+fn prepare_setup(
+    s: &Session,
+    params: &Value,
+    command: &str,
+    cancel: &solidcraft_render::job::CancelToken,
+    retained: Option<&solidcraft_render::job::RetainedMetadata>,
+) -> Result<Prepared> {
     cancel.check().map_err(job_error)?;
     let normalized = normalize_saved_job(s, params, command)?;
     let saved_hdr = normalized.as_ref().and_then(|normalized| normalized.hdr.as_ref());
@@ -743,7 +753,13 @@ pub(crate) fn prepare_with_metadata(
     }
     // Reject unavailable execution before capturing authoritative product meshes.
     // Runtime services are independent of the document and can be checked cold.
-    let host = s.render_job_host().ok_or_else(|| bad(command, "no image host is installed"))?;
+    let host = s.render_job_host().ok_or_else(|| {
+        crate::EngineError::Disabled(
+            command.into(),
+            "no image host is installed; this command requires an image host, which solidcraft-cli run and exec do not install; use a headless MCP session or solidcraft-cli render"
+                .into(),
+        )
+    })?;
     if !host.is_available() {
         return Err(bad(command, "image host is unavailable"));
     }
@@ -1347,6 +1363,8 @@ fn prepare_progressive(
     options.caustics = input.caustics;
     options.adaptive = input.adaptive;
     options.transmission_samples = input.transmission_samples.unwrap_or(1);
+    options.live_preview = s.render_jobs.live_preview;
+    options.no_previews = s.render_jobs.no_previews;
     options.validate().map_err(job_error)?;
     solidcraft_render::job::supersampled_dimensions(settings.width, settings.height, options.supersampling).map_err(job_error)?;
     if let Some(super::environment::Input::BuiltinHdr { id, .. }) = &input.environment

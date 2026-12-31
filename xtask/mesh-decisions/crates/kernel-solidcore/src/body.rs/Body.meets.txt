@@ -1,1 +1,0 @@
-decides whether bodies meet by meshes

@@ -385,22 +385,27 @@ mod tests {
         Resolved { target: target("/opt/viewer", args), command: vec!["/opt/viewer".into()] }
     }
 
+    // Give argv an absolute path on every platform, including the drive on Windows.
+    fn designs() -> std::path::PathBuf {
+        std::env::current_dir().unwrap().join("my designs")
+    }
+
     #[test]
     fn placeholders_become_one_argument_each_and_spaces_stay_inside_it() {
         let app = resolved_for(&["--title", "Part {name} ({format})", "--dir={dir}", "{file}"]);
-        let argv = argv(&app, Path::new("/tmp/my designs/Bracket v2-v1.sc"), "Bracket v2", "sc").unwrap();
-        assert_eq!(
-            argv,
-            ["/opt/viewer", "--title", "Part Bracket v2 (sc)", "--dir=/tmp/my designs", "/tmp/my designs/Bracket v2-v1.sc"].map(String::from)
-        );
+        let dir = designs();
+        let file = dir.join("Bracket v2-v1.sc");
+        let argv = argv(&app, &file, "Bracket v2", "sc").unwrap();
+        assert_eq!(argv, ["/opt/viewer", "--title", "Part Bracket v2 (sc)", &format!("--dir={}", dir.display()), &file.to_string_lossy()]);
     }
 
     #[test]
     fn a_value_after_an_option_is_written_joined_and_a_leading_name_is_refused() {
         // `--title={name}` starts with the option, so a design called -rf can't become a flag.
         let app = resolved_for(&["--title={name}", "{file}"]);
-        let argv = argv(&app, Path::new("/t/x.sc"), "-rf", "sc").unwrap();
-        assert_eq!(argv[1..], ["--title=-rf", "/t/x.sc"].map(String::from));
+        let file = designs().join("x.sc");
+        let argv = argv(&app, &file, "-rf", "sc").unwrap();
+        assert_eq!(argv[1..], ["--title=-rf", &file.to_string_lossy()]);
         assert!(target("/opt/viewer", &["--title={name}", "{file}"]).check().is_ok());
         for leading in ["{name}", "{name}.txt", "{name}={file}"] {
             let why = target("/opt/viewer", &["--title", leading]).check().unwrap_err();
@@ -422,25 +427,27 @@ mod tests {
             target: target("/Applications/Viewer.app", args),
             command: vec!["open".into(), "-a".into(), "/Applications/Viewer.app".into()],
         };
-        let file = Path::new("/t/x.sc");
-        let plain = argv(&bundle(&["{file}"]), file, "d", "sc").unwrap();
-        assert_eq!(plain, ["open", "-a", "/Applications/Viewer.app", "/t/x.sc"].map(String::from), "the file alone still opens as a document");
-        let titled = argv(&bundle(&["--title={name}", "{file}"]), file, "My part", "sc").unwrap();
-        assert_eq!(titled, ["open", "-a", "/Applications/Viewer.app", "/t/x.sc", "--args", "--title=My part"].map(String::from));
+        let file = designs().join("x.sc");
+        let plain = argv(&bundle(&["{file}"]), &file, "d", "sc").unwrap();
+        assert_eq!(plain, ["open", "-a", "/Applications/Viewer.app", &file.to_string_lossy()], "the file alone still opens as a document");
+        let titled = argv(&bundle(&["--title={name}", "{file}"]), &file, "My part", "sc").unwrap();
+        assert_eq!(titled, ["open", "-a", "/Applications/Viewer.app", &file.to_string_lossy(), "--args", "--title=My part"]);
     }
 
     #[test]
     fn what_is_put_in_is_not_read_for_placeholders_again() {
         let app = resolved_for(&["{name}-{file}"]);
-        let argv = argv(&app, Path::new("/t/x.3mf"), "{dir}", "3mf").unwrap();
-        assert_eq!(argv.last().map(String::as_str), Some("{dir}-/t/x.3mf"));
+        let file = designs().join("x.3mf");
+        let argv = argv(&app, &file, "{dir}", "3mf").unwrap();
+        assert_eq!(argv.last(), Some(&format!("{{dir}}-{}", file.display())));
     }
 
     #[test]
     fn no_shell_syntax_is_ever_interpreted() {
         let app = resolved_for(&["{file}; rm -rf ~", "$(id)", "`id`"]);
-        let argv = argv(&app, Path::new("/t/a b.stl"), "d", "stl").unwrap();
-        assert_eq!(argv[1..], ["/t/a b.stl; rm -rf ~", "$(id)", "`id`"].map(String::from));
+        let file = designs().join("a b.stl");
+        let argv = argv(&app, &file, "d", "stl").unwrap();
+        assert_eq!(argv[1..], [format!("{}; rm -rf ~", file.display()), "$(id)".into(), "`id`".into()]);
     }
 
     #[test]

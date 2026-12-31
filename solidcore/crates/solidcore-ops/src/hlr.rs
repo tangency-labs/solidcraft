@@ -261,7 +261,7 @@ fn kernel_body(b: &Brep, cancel: &dyn Fn() -> bool) -> Result<k::body::Brep, Hlr
         .map(|e| {
             Ok(k::body::Edge {
                 curve: curve(&e.curve)?,
-                nurbs: e.nurbs.as_ref().map(curve).transpose()?,
+                nurbs: e.nurbs.as_deref().map(curve).transpose()?,
                 interval: e.interval,
             })
         })
@@ -276,9 +276,9 @@ fn kernel_body(b: &Brep, cancel: &dyn Fn() -> bool) -> Result<k::body::Brep, Hlr
                 return Err(HlrError::Cancelled);
             }
             // A blend's label has no surface of its own: its face is drawn as its NURBS form.
-            let (label, form) = match (&f.surface, &f.nurbs) {
+            let (label, form) = match (&f.surface, f.nurbs.as_deref()) {
                 (Surface::Blend { .. } | Surface::Sweep { .. }, Some(net)) => (net, None),
-                (label, form) => (label, form.as_ref()),
+                (label, form) => (label, form),
             };
             Ok(k::body::Face {
                 surface: surface(label)?,
@@ -338,6 +338,21 @@ pub fn prepare_cancellable(
     k::prepare_cancellable(&kernel_body(b, cancel)?, opts, cancel)
 }
 
+/// The body `b` prepared for the silhouettes of `face` alone ([`k::prepare_face`]). `prior` is
+/// what was prepared of the same body with the same options before.
+///
+/// # Errors
+/// As [`prepare`], or a `face` the body does not have.
+pub fn prepare_face(
+    b: &Brep,
+    face: usize,
+    prior: Option<&Prepared>,
+    opts: &Options,
+) -> Result<Prepared, HlrError> {
+    crate::record_check::validate(b).map_err(|_| HlrError::Invalid("portable B-rep"))?;
+    k::prepare_face(&kernel_body(b, &|| false)?, face, prior, opts)
+}
+
 /// [`prepare_cancellable`], or `None` for a freeform face `opts` leaves out
 /// ([`k::prepare_unless_freeform`]).
 ///
@@ -379,8 +394,33 @@ pub fn hidden_lines_on(
     cancel: &(dyn Fn() -> bool + Sync),
     workers: &dyn Workers,
 ) -> Result<Drawing, HlrError> {
+    hidden_lines_of_on(defs, scene, &[], view, opts, cancel, workers)
+}
+
+/// [`hidden_lines_on`] drawing the lines of only the placements `lines_of` marks, the others
+/// only hiding what lies behind them ([`k::hidden_lines_of_on`]).
+///
+/// # Errors
+/// As [`hidden_lines`], and a `lines_of` that is neither empty nor one flag per placement.
+pub fn hidden_lines_of_on(
+    defs: &[Prepared],
+    scene: &[Placement],
+    lines_of: &[bool],
+    view: &View,
+    opts: &Options,
+    cancel: &(dyn Fn() -> bool + Sync),
+    workers: &dyn Workers,
+) -> Result<Drawing, HlrError> {
     let scene: Vec<k::Placement> = scene.iter().map(kernel_placement).collect();
-    let d = k::hidden_lines_on(defs, &scene, &kernel_view(view), opts, cancel, workers)?;
+    let d = k::hidden_lines_of_on(
+        defs,
+        &scene,
+        lines_of,
+        &kernel_view(view),
+        opts,
+        cancel,
+        workers,
+    )?;
     Ok(Drawing {
         lines: d
             .lines
@@ -873,7 +913,7 @@ mod tests {
     #[test]
     fn a_blend_face_whose_net_its_definition_does_not_certify_is_refused() {
         let (mut rec, face) = variable_round();
-        match rec.faces[face].nurbs.as_mut().unwrap() {
+        match rec.faces[face].nurbs.as_deref_mut().unwrap() {
             Surface::Spline { points, .. } => {
                 let row = points.len() / 2;
                 let col = points[row].len() / 2;

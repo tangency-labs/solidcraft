@@ -98,6 +98,7 @@ fn imported(session: &mut Session, step: String, name: &str) -> u64 {
     id
 }
 
+#[cfg(feature = "solidcore")]
 #[test]
 fn legacy_v9_imported_emboss_anchor_and_ordinary_face_paint_replay_without_renaming() {
     let mut s = Session::default();
@@ -134,6 +135,7 @@ fn legacy_v9_imported_emboss_anchor_and_ordinary_face_paint_replay_without_renam
         shell_piece_order: true,
         kernel_piece_order: true,
         least_face_piece_order: true,
+        guessed_side_names: false,
         touching: solidcraft_doc::Touching::OneBody,
         ..anchored
     };
@@ -273,6 +275,7 @@ fn certified_side_transfer_preserves_geometry_and_unsupported_taper_refuses_atom
     assert_eq!(s.undo.len(), history);
 }
 
+#[cfg(feature = "solidcore")]
 #[test]
 fn certified_import_payload_binding_roundtrip_clone_and_replacement_refusal() {
     let geometry = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 10., 10.).unwrap();
@@ -332,6 +335,7 @@ fn with_first_face_reversed(step: &str) -> String {
     format!("{}{turned}\n{}", &out[..end], &out[end..])
 }
 
+#[cfg(feature = "solidcore")]
 /// A sketch 0.30.1 put on a reversed plane face of an imported body opens where it was drawn (#15891).
 #[test]
 fn a_sketch_saved_by_0_30_1_on_a_reversed_imported_face_opens_where_it_was_drawn() {
@@ -372,6 +376,7 @@ fn a_sketch_saved_by_0_30_1_on_a_reversed_imported_face_opens_where_it_was_drawn
     assert!(plane.x.dist(drawn.x) < 1e-9 && plane.y.dist(drawn.y) < 1e-9, "axes {:?} {:?}, drawn {:?} {:?}", plane.x, plane.y, drawn.x, drawn.y);
 }
 
+#[cfg(feature = "solidcore")]
 #[test]
 fn imported_plate_keeps_decal_and_config_paint_after_hole_cut_join_and_split() {
     let png = |w: u32, h: u32| {

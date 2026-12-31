@@ -2,9 +2,9 @@ use serde_json::Value;
 use solidcraft_derive::json;
 
 use super::{
-    AxisAlignParams, CoincidentParams, CoincidentResult, CollinearParams, ConcentricParams, ConstraintResult, EqualParams, EqualResult, FixParams,
-    FixResult, HorizontalVerticalParams, MidpointParams, Operand, ParallelParams, PerpendicularParams, PointOperand, SketchKey, SymmetryParams,
-    SymmetryResult, TangentParams, TangentResult,
+    AxisAlignParams, AxisAlignResult, CoincidentParams, CoincidentResult, CollinearParams, ConcentricParams, ConstraintResult, EqualParams,
+    EqualResult, FixParams, FixResult, HorizontalVerticalParams, MidpointParams, Operand, ParallelParams, PerpendicularParams, PointOperand,
+    SketchKey, SymmetryParams, SymmetryResult, TangentParams, TangentResult,
 };
 use crate::Session;
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
@@ -211,12 +211,17 @@ fn the_types_read_each_key_as_the_handlers_do() {
     assert!(matches!(p.a, Some(Operand::Model(_))));
     let p: ParallelParams = parse(json!({})).unwrap();
     assert_eq!((p.a, p.b), (None, None), "left out: the handler's to refuse");
-    // Parallel, and only Parallel, also takes a planar model face: in a 3D sketch the plane a
-    // drawn 3D line is held parallel to (#10616). The handler checks the point.
+    // Parallel, Perpendicular and Tangent also take a planar model face: in a 3D sketch the plane
+    // a drawn 3D curve is held parallel, perpendicular or tangent to (#10616, #25294). The handler
+    // checks the point.
     let face = json!({"face": [0, 0, 10], "body": "Body1"});
     let p: ParallelParams = parse(json!({"a": "w1", "b": face})).unwrap();
     assert_eq!(p.b, Some(Operand::Face(face.clone())));
-    let e = parse::<PerpendicularParams>(json!({"a": "w1", "b": face})).map(|_| ()).unwrap_err();
+    let p: PerpendicularParams = parse(json!({"a": "w1", "b": face})).unwrap();
+    assert_eq!(p.b, Some(Operand::Face(face.clone())));
+    let p: TangentParams = parse(json!({"a": "w1", "b": face})).unwrap();
+    assert_eq!(p.b, Some(Operand::Face(face.clone())));
+    let e = parse::<CollinearParams>(json!({"a": "w1", "b": face})).map(|_| ()).unwrap_err();
     assert_eq!(whole_message(e), "`b` must be a curve id, or x / y for a sketch axis");
     let e = parse::<ParallelParams>(json!({"a": 5, "b": "y"})).map(|_| ()).unwrap_err();
     assert_eq!(whole_message(e), "`a` must be a curve id, or x / y for a sketch axis");
@@ -278,8 +283,8 @@ fn the_types_read_each_key_as_the_handlers_do() {
     let msg = |v: Value| whole_message(parse::<HorizontalVerticalParams>(v).map(|_| ()).unwrap_err());
     assert_eq!(msg(json!({"line": 5})), "`line` must be a curve id");
     assert_eq!(msg(json!({"points": "x", "line": 5})), "`line` must be a curve id");
-    assert_eq!(msg(json!({"points": ["a"]})), "`points` needs exactly two point references");
-    assert_eq!(msg(json!({"points": ["a", "b", "c"]})), "`points` needs exactly two point references");
+    assert_eq!(msg(json!({"points": ["a"]})), "`points` needs 2 to 200 distinct point references");
+    assert!(parse::<HorizontalVerticalParams>(json!({"points": ["a", "b", "c"]})).is_ok());
     assert_eq!(msg(json!({"points": ["a", 3]})), "`points` must be a point reference");
     assert_eq!(msg(json!({"points": ["a", {"midpoint": 3}]})), "`midpoint` must be a curve id");
     assert_eq!(msg(json!({"points": [{"edge": [0, 0, 0]}, "b"]})), "`points` must be a point reference");
@@ -522,4 +527,21 @@ fn model_edges_and_vertices_are_operands() {
     let r = assert_clean::<ConstraintResult>(&mut s, "sketch.constraint.parallel", json!({"a": "l1", "b": {"edge": [100, 25, 20], "body": "Body1"}}));
     assert_eq!(r["created"]["curves"].as_array().map(Vec::len), Some(1), "the projected edge is reported: {r}");
     assert_clean::<CoincidentResult>(&mut s, "sketch.constraint.coincident", json!({"a": "l1.end", "b": {"vertex": [100, 0, 20]}}));
+}
+
+#[test]
+fn alignment_schema_accepts_bounded_lists_and_reports_all_added_constraints() {
+    for cmd in ["sketch.constraint.horizontal_vertical", "sketch.constraint.horizontal", "sketch.constraint.vertical"] {
+        for count in [2, 3, 200] {
+            let points: Vec<_> = (0..count).map(|i| format!("p{i}")).collect();
+            assert!(issues(cmd, &json!({"points": points})).is_empty(), "{cmd}: {count}");
+        }
+        for count in [0, 1, 201] {
+            let points: Vec<_> = (0..count).map(|i| format!("p{i}")).collect();
+            assert!(!issues(cmd, &json!({"points": points})).is_empty(), "{cmd}: {count}");
+        }
+        let mut s = scene(ParamCheck::Strict);
+        let r = assert_clean::<AxisAlignResult>(&mut s, cmd, json!({"points": ["c1.center", "c2.center", {"midpoint": "l1"}]}));
+        assert_eq!(r["constraints"].as_array().unwrap().len(), 2);
+    }
 }

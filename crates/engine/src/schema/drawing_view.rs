@@ -12,12 +12,13 @@ use cad_values::Seg2;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use solidcraft_doc::drawing::cutting_line::{ArrowSide, SectionKind};
+use solidcraft_doc::drawing::cutting_line::{ArrowSide, CuttingLine, SectionKind};
 use solidcraft_doc::drawing::fold::Axonometry;
-use solidcraft_doc::drawing::view::{Beside, DetailBoundary, Diagonal, QuarterTurn, ViewPlace};
+use solidcraft_doc::drawing::view::{Beside, CutOnly, DetailBoundary, Diagonal, QuarterTurn, ViewPlace};
 use solidcraft_doc::drawing_view::{HiddenBody, MAX_JOINT_VALUES, MAX_POSE_JOINTS, Shows, TangentEdges, ViewDirection, ViewSettings};
 use solidcraft_geom::drawing_sheet::{Orientation, PaperSize, SheetSize};
 use solidcraft_geom::drawing_view::{NamedView, ProjectedSide, Scale};
+use solidcraft_geom::paper::annotate::EndStyle;
 use solidcraft_geom::paper::line::LineGroup;
 use solidcraft_geom::paper::{MAX_DASH_MM, ObjectKind};
 use solidcraft_geom::section::CurveAccuracy;
@@ -159,9 +160,10 @@ impl From<&HiddenBody> for HiddenBodyParam {
 }
 
 impl SnapshotParams {
-    pub fn settings(&self) -> ViewSettings {
+    /// The view's settings, looking along `view`: what its `view` names in the design.
+    pub fn settings(&self, view: ViewDirection) -> ViewSettings {
         ViewSettings {
-            view: self.view.0,
+            view,
             scale: self.scale.map(|s| s.0),
             visual_style: self.visual_style.0,
             reference_style: self.reference_style.0,
@@ -175,10 +177,35 @@ impl SnapshotParams {
 // Each parameter type below reads as the type it wraps, so the contract accepts exactly what the
 // view's settings do; it is there for its schema.
 
-/// Which way the view looks.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
-#[serde(transparent)]
-pub struct ViewParam(pub ViewDirection);
+/// Which way the view looks: a direction of its own, or the one a named view of the design has.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ViewParam {
+    Toward(ViewDirection),
+    /// The name of one of the design's named views, as `view.save` keeps them.
+    Saved(String),
+}
+
+impl Default for ViewParam {
+    fn default() -> Self {
+        ViewParam::Toward(ViewDirection::default())
+    }
+}
+
+impl<'de> Deserialize<'de> for ViewParam {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<ViewParam, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Saved {
+            saved: String,
+        }
+        let value = Value::deserialize(d)?;
+        if let Ok(Saved { saved }) = Saved::deserialize(&value) {
+            return Ok(ViewParam::Saved(saved));
+        }
+        let direction = ViewDirection::deserialize(value).map_err(|e| serde::de::Error::custom(format!("{e}, or {{saved: a named view's name}}")))?;
+        Ok(ViewParam::Toward(direction))
+    }
+}
 
 impl JsonSchema for ViewParam {
     fn schema_name() -> Cow<'static, str> {
@@ -188,10 +215,11 @@ impl JsonSchema for ViewParam {
         let names: Vec<Value> = NamedView::ALL.iter().filter_map(|v| serde_json::to_value(v).ok()).chain([json!("iso")]).collect();
         let vector = json!({"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3});
         json_schema!({
-            "description": "Which way the view looks: a named view (front when not given; iso is iso_front_right), or {direction, up, origin?}: the line of sight, the way up the paper (not along the direction) and the point the view's plane passes through (the world origin when not given).",
+            "description": "Which way the view looks: a named view (front when not given; iso is iso_front_right), or {direction, up, origin?}: the line of sight, the way up the paper (not along the direction) and the point the view's plane passes through (the world origin when not given); or {saved}: the way the design's named view of that name looks now, without its zoom or perspective.",
             "anyOf": [
                 {"type": "string", "enum": names},
-                {"type": "object", "properties": {"direction": vector, "up": vector, "origin": vector}, "required": ["direction", "up"], "additionalProperties": false}
+                {"type": "object", "properties": {"direction": vector, "up": vector, "origin": vector}, "required": ["direction", "up"], "additionalProperties": false},
+                {"type": "object", "properties": {"saved": {"type": "string"}}, "required": ["saved"], "additionalProperties": false}
             ]
         })
     }
@@ -287,6 +315,33 @@ impl JsonSchema for LineGroupParam {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({"description": "An ISO 128 line group, by its wide line in millimetres.", "type": "string", "enum": LineGroup::NAMES})
+    }
+}
+
+/// How dimension lines and leaders end, by name. Every command that takes one refuses anything
+/// else in these words, after the key.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EndStyleParam(pub EndStyle);
+
+impl<'de> Deserialize<'de> for EndStyleParam {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        serde_json::from_value(Value::deserialize(d)?).map(EndStyleParam).map_err(|_| {
+            let (last, rest) = EndStyle::NAMES.split_last().map_or(("", &[][..]), |(last, rest)| (*last, rest));
+            serde::de::Error::custom(format!("must be one of {} or {last}", rest.join(", ")))
+        })
+    }
+}
+
+impl JsonSchema for EndStyleParam {
+    fn schema_name() -> Cow<'static, str> {
+        "EndStyle".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "How dimension lines and leaders end: a filled, closed or open arrowhead, an oblique stroke, a dot, an open circle or none.",
+            "type": "string",
+            "enum": EndStyle::NAMES
+        })
     }
 }
 
@@ -528,16 +583,15 @@ impl JsonSchema for SheetParam {
     }
 }
 
-/// A saved view, by its id as `drawing.inspect` lists it.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ViewIdParam(pub u64);
+/// A view in the open drawing, by id, saved Browser name, printed label text, or structural label.
+/// Ids take priority; text is trimmed, case-sensitive, and unambiguous across all forms.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(transparent)]
+pub struct ViewIdParam(pub String);
 
-impl<'de> Deserialize<'de> for ViewIdParam {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        match Value::deserialize(d)? {
-            Value::String(s) => solidcraft_doc::ids::decode(&s).map(ViewIdParam).ok_or_else(|| serde::de::Error::custom("must be a view's id")),
-            _ => Err(serde::de::Error::custom("must be a view's id")),
-        }
+impl ViewIdParam {
+    pub(crate) fn resolve(&self, s: &crate::Session, cmd: &str) -> crate::Result<u64> {
+        crate::cmd::resolve_view_label(s, cmd, &self.0)
     }
 }
 
@@ -546,7 +600,7 @@ impl JsonSchema for ViewIdParam {
         "DrawingViewId".into()
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        json_schema!({"description": "A view's id: 13 characters of lowercase Crockford base32.", "type": "string", "pattern": "^[0-9a-hjkmnp-tv-z]{13}$"})
+        json_schema!({"description": "An existing view id (priority), saved Browser name, printed label text (e.g. B-B), or structural label (e.g. Section of Front) in the open drawing. Text is trimmed, case-sensitive, and must identify exactly one view across all forms.", "type": "string"})
     }
 }
 
@@ -580,6 +634,7 @@ impl JsonSchema for PlaceParam {
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct InspectParams {
+    /// An existing view id (priority), saved Browser name, printed label text, or structural label in the open drawing; text is trimmed, case-sensitive, and must identify exactly one view across all forms.
     pub view: ViewIdParam,
 }
 
@@ -588,13 +643,15 @@ pub struct InspectParams {
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct EditParams {
+    /// An existing view id (priority), saved Browser name, printed label text, or structural label in the open drawing; text is trimmed, case-sensitive, and must identify exactly one view across all forms.
     pub view: ViewIdParam,
     pub set: ViewSet,
 }
 
 /// The settings `drawing.view.edit` changes, each only when given. For those that can follow
-/// the view's parent, `null` means follow it (a base view's scale can't: it has no parent; a base
-/// view's line group follows its sheet's, then its drawing's).
+/// the view's parent, `null` means follow it (a base
+/// or flat pattern view's scale follows its sheet's, and can't when the sheet has none; a base view's
+/// line group follows its sheet's, then its drawing's).
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
@@ -636,6 +693,9 @@ pub struct ViewSet {
     /// The configuration of the design it draws.
     #[serde(deserialize_with = "super::present")]
     pub configuration: Option<Option<ConfigurationParam>>,
+    /// Whether it draws the design's modeled threads as thread symbols.
+    #[serde(deserialize_with = "super::present")]
+    pub thread_symbols: Option<Option<bool>>,
     /// How far the view's boundary grows from the model's box towards the box that also holds its
     /// reference parts, each side on its own: 0 to 100.
     #[serde(deserialize_with = "super::present")]
@@ -648,10 +708,27 @@ pub struct ViewSet {
     #[serde(deserialize_with = "super::present")]
     #[schemars(with = "f64")]
     pub rotation: Option<f64>,
+    /// Resolve a current flat bend or its longest straight outer edge once, saving only rotation.
+    #[serde(deserialize_with = "super::present")]
+    #[schemars(with = "FlatAlignment")]
+    pub align: Option<FlatAlignment>,
     /// A base view's direction.
     #[serde(deserialize_with = "super::present")]
     #[schemars(with = "ViewParam")]
     pub view: Option<ViewParam>,
+    /// A section view's cutting line, as `drawing.view.section` takes it: the cut moved or reshaped.
+    #[serde(deserialize_with = "super::present")]
+    #[schemars(with = "CuttingLineParam")]
+    pub line: Option<CuttingLineParam>,
+    /// Resolve once: a full section view's cutting line turned about its middle to lie horizontal or
+    /// vertical on the sheet, or moved across itself through its parent's centre, saving only `line`.
+    #[serde(deserialize_with = "super::present")]
+    #[schemars(with = "LineAlignment")]
+    pub line_align: Option<LineAlignment>,
+    /// Hatch thin faces in this section view instead of painting them solid. Not available for offset sections.
+    #[serde(deserialize_with = "super::present")]
+    #[schemars(with = "bool")]
+    pub hatch_thin_faces: Option<bool>,
     #[serde(deserialize_with = "super::present")]
     #[schemars(with = "PlaceParam")]
     pub place: Option<PlaceParam>,
@@ -712,6 +789,10 @@ pub struct LabelSet {
     #[serde(deserialize_with = "super::present")]
     #[schemars(with = "bool")]
     pub show_letter: Option<bool>,
+    /// A section view's only: its cutting line on its parent, arrows and letters with it.
+    #[serde(deserialize_with = "super::present")]
+    #[schemars(with = "bool")]
+    pub show_cutting_line: Option<bool>,
     /// Its scale, shown when it isn't its sheet's.
     #[serde(deserialize_with = "super::present")]
     #[schemars(with = "bool")]
@@ -729,10 +810,15 @@ pub struct LabelSet {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct LabelResult {
     pub letter: String,
+    /// The words before its letter as the sheet prints them: built-in words in the drawing's language.
     pub words: String,
+    /// The words before its scale, printed the same way.
     pub scale_words: String,
     pub name: String,
     pub show_letter: bool,
+    /// Whether its cutting line is drawn on its parent; left out for a view that isn't a section.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub show_cutting_line: Option<bool>,
     pub show_scale: bool,
     pub shown: bool,
     /// From the view's centre; none: above the view.
@@ -800,6 +886,8 @@ pub struct SettingsResult {
     /// The configuration of the design it draws: `"active"`, or `{"row": id}` for a row of the
     /// design's configuration table.
     pub configuration: ConfigurationResult,
+    /// Whether it draws the design's modeled threads as thread symbols.
+    pub thread_symbols: SettingResult<bool>,
 }
 
 /// A view's configuration as inspect shows it: the setting, and what it draws.
@@ -811,7 +899,7 @@ pub struct ConfigurationResult {
     /// matches it. Null when it draws none: the row is no longer in the design or can't be applied to
     /// it, or the design matches none of its rows.
     pub drawn: Option<DrawnRowResult>,
-    /// The features its row fails to build that the design builds, each as `name: error`, as
+    /// The features its row, or its thread symbols, fail to build that the design builds, each as `name: error`, as
     /// `config.activate` lists them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<String>,
@@ -921,6 +1009,12 @@ pub struct InspectResult {
     /// Whether a detail view draws its region's outline round itself.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub border: Option<bool>,
+    /// Whether thin faces are hatched, for section views that offer the choice.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hatch_thin_faces: Option<bool>,
+    /// For a section view that shows only its cut faces, where it puts them: `revolved` or `removed`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cut_only: Option<CutOnlyParam>,
     /// Which way it looks, as resolved through its parents.
     pub direction: ViewResult,
     pub place: PlaceParam,
@@ -1045,6 +1139,7 @@ pub struct StandardResult {
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct MoveParams {
+    /// An existing view id (priority), saved Browser name, printed label text, or structural label in the open drawing; text is trimmed, case-sensitive, and must identify exactly one view across all forms.
     pub view: ViewIdParam,
     /// The sheet, by id or name.
     #[serde(deserialize_with = "super::drawing_sheet::sheet_ref")]
@@ -1063,6 +1158,7 @@ pub struct MoveParams {
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct ViewMoveParams {
+    /// An existing view id (priority), saved Browser name, printed label text, or structural label in the open drawing; text is trimmed, case-sensitive, and must identify exactly one view across all forms.
     pub view: ViewIdParam,
     /// Where its centre is dragged to, in paper millimetres from the sheet's lower-left corner.
     pub to_mm: Point2,
@@ -1092,6 +1188,7 @@ pub struct ViewMoveResult {
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct CopyParams {
+    /// An existing view id (priority), saved Browser name, printed label text, or structural label in the open drawing; text is trimmed, case-sensitive, and must identify exactly one view across all forms.
     pub view: ViewIdParam,
     /// The sheet, by id or name.
     #[serde(deserialize_with = "super::drawing_sheet::sheet_ref")]
@@ -1120,8 +1217,9 @@ pub struct BaseParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ViewParam")]
     pub view: Option<ViewParam>,
-    /// Its scale (when not given, the largest preset at which it keeps the room two rows of dimensions
-    /// take to the sheet's drawing border and title block, or 1:1 with nothing to measure); saved either way.
+    /// Its scale. When not given, it follows the sheet's scale if the sheet has one; else it is the
+    /// largest preset at which it keeps the room two rows of dimensions take to the sheet's drawing
+    /// border and title block, or 1:1 with nothing to measure, and is saved.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ScaleParam")]
     pub scale: Option<ScaleParam>,
@@ -1180,6 +1278,10 @@ pub struct BaseParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ConfigurationParam")]
     pub configuration: Option<ConfigurationParam>,
+    /// Whether it draws the design's modeled threads as thread symbols (false when not given).
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub thread_symbols: Option<bool>,
 }
 
 /// What `drawing.view.projected` takes: its parent, the side of it it sits on, and where.
@@ -1187,6 +1289,7 @@ pub struct BaseParams {
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct ProjectedParams {
+    /// An existing view id (priority), saved Browser name, printed label text, or structural label in the open drawing; text is trimmed, case-sensitive, and must identify exactly one view across all forms.
     pub parent: ViewIdParam,
     pub side: SideParam,
     /// Where it sits (when not given, lined up with its parent, a gap past the parent's boundary).
@@ -1215,6 +1318,7 @@ pub enum AuxiliaryMode {
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct AuxiliaryParams {
+    /// An existing view id (priority), saved Browser name, printed label text, or structural label in the open drawing; text is trimmed, case-sensitive, and must identify exactly one view across all forms.
     pub parent: ViewIdParam,
     /// `folded` (when not given): the view looks square to the edge or along the normal of an
     /// edge-on face, as its parent folds. `along_reference`: the view looks along the edge (seen
@@ -1271,6 +1375,51 @@ pub struct FlatParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "TurnParam")]
     pub turn: Option<TurnParam>,
+    /// Resolve a current flat bend or its longest straight outer edge once; cannot be combined with turn.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "FlatAlignment")]
+    pub align: Option<FlatAlignment>,
+}
+
+/// Where `drawing.view.edit`'s `line_align` puts a full section view's cutting line (#33230).
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LineAlignment {
+    /// Horizontal on the sheet, turned about its middle.
+    Horizontal,
+    /// Vertical on the sheet, turned about its middle.
+    Vertical,
+    /// Through its parent view's centre, in the direction it has.
+    ParentCentre,
+}
+
+/// A flat view's resolve-once alignment. No flat reference is saved.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum FlatAlignment {
+    Edge(FlatEdgeAlignment),
+    Bend(FlatBendAlignment),
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FlatEdgeAlignment {
+    LongestEdge,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FlatBendAlignment {
+    /// A current bend number from sheet.flat_pattern, numbered from 1, not a persistent reference.
+    pub bend: usize,
+    pub to: FlatAlignmentAxis,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FlatAlignmentAxis {
+    Horizontal,
+    Vertical,
 }
 
 /// How far a flat pattern view is turned on its sheet, counter-clockwise.
@@ -1340,6 +1489,7 @@ impl JsonSchema for AxonometryParam {
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct ProjectionForParams {
+    /// An existing view id (priority), saved Browser name, printed label text, or structural label in the open drawing; text is trimmed, case-sensitive, and must identify exactly one view across all forms.
     pub parent: ViewIdParam,
     /// The point, in paper millimetres from the parent's centre: `[dx, dy]`, each at most 10000
     /// either way.
@@ -1381,6 +1531,7 @@ pub struct ProjectionForResult {
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct DetailParams {
+    /// An existing view id (priority), saved Browser name, printed label text, or structural label in the open drawing; text is trimmed, case-sensitive, and must identify exactly one view across all forms.
     pub parent: ViewIdParam,
     /// The region on the parent's plane, in model millimetres from its origin (give this or
     /// `boundary_mm`).
@@ -1434,13 +1585,48 @@ impl From<DetailBoundary> for DetailBoundaryResult {
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct SectionParams {
+    /// An existing view id (priority), saved Browser name, printed label text, or structural label in the open drawing; text is trimmed, case-sensitive, and must identify exactly one view across all forms.
     pub parent: ViewIdParam,
-    pub line: CuttingLineParam,
+    /// The cutting line on the parent's plane, in model millimetres from its origin (give this or
+    /// `line_mm`).
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "CuttingLineParam")]
+    pub line: Option<CuttingLineParam>,
+    /// The same line as drawn across the parent on its sheet, its points in paper millimetres (give
+    /// this or `line`).
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "CuttingLineParam")]
+    pub line_mm: Option<CuttingLineParam>,
     /// Where it sits: a point (when not given, where the projected view looking its way would sit,
     /// lined up with its parent, a gap past the parent's boundary).
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "PlaceParam")]
     pub place: Option<PlaceParam>,
+    /// Show only the hatched cut faces, with nothing of what lies behind them, for a line of kind
+    /// `full` (when not given, the whole part behind the cut). `revolved` turns them into the parent
+    /// view at the cutting line, and takes no `place`; `removed` puts them at `place`.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "CutOnlyParam")]
+    pub cut_only: Option<CutOnlyParam>,
+}
+
+/// Where a section that shows its cut faces alone puts them: `revolved` or `removed`.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(transparent)]
+pub struct CutOnlyParam(pub CutOnly);
+
+impl JsonSchema for CutOnlyParam {
+    fn schema_name() -> Cow<'static, str> {
+        "CutOnly".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "Where a section that shows its cut faces alone puts them: turned into its parent view at the cutting line, or at a place of its own.",
+            "type": "string",
+            "enum": CutOnly::ALL.map(CutOnly::name)
+        })
+    }
 }
 
 /// A section view's cutting line, as the drawing saves it.
@@ -1456,6 +1642,18 @@ pub struct CuttingLineParam {
     pub arrows: ArrowSideParam,
 }
 
+impl CuttingLineParam {
+    /// The line as the drawing saves it, or why it is refused: the one rule a new section view and
+    /// a moved cut both keep. A kind not cut yet ([`crate::drawing_view::not_cut_yet_kind`]) is
+    /// refused first, then the shape by [`CuttingLine::new`].
+    pub fn line(&self) -> std::result::Result<CuttingLine, String> {
+        if let Some(why) = crate::drawing_view::not_cut_yet_kind(self.kind.0) {
+            return Err(why.to_string());
+        }
+        CuttingLine::new(self.kind.0, self.points.iter().map(|point| point.0).collect(), self.arrows.0).map_err(|e| e.to_string())
+    }
+}
+
 /// A cutting line's shape.
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
 #[serde(transparent)]
@@ -1468,7 +1666,7 @@ impl JsonSchema for SectionKindParam {
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         let names: Vec<Value> = SectionKind::ALL.iter().filter_map(|k| serde_json::to_value(k).ok()).collect();
         json_schema!({
-            "description": "full: one straight cut (the only kind supported so far); half, offset and aligned are refused as not supported yet.",
+            "description": "full: one straight cut; half: a cut to the middle that turns away from its arrows; offset: a stepped cut; aligned is refused as not supported yet.",
             "type": "string",
             "enum": names
         })
@@ -1511,6 +1709,10 @@ pub struct CreateResult {
     /// It, when its boundary leaves the sheet's drawing space; it isn't moved back in.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outside: Vec<OutsideResult>,
+    /// A projected view lined up on the other side of its parent than the one asked for, or a flat pattern
+    /// view whose perforations have more holes than a sheet draws.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
@@ -1546,13 +1748,16 @@ pub struct OutsideResult {
 pub struct ExtentsResult {
     pub min: [f64; 2],
     pub max: [f64; 2],
-    /// How far the display mesh may lie inside a curved face: the largest display tolerance.
+    /// How far the display mesh may lie inside a curved face: the largest display tolerance. For cut
+    /// faces, how far a free-form edge may lie outside the box.
     pub error_mm: f64,
-    /// `approximate`: measured on the display mesh; `exact`: a flat pattern view's flat; `placeholder`:
-    /// nothing to measure, so the box is the placeholder's.
+    /// `approximate`: measured on the display mesh, or on cut faces with a free-form edge; `exact`: a
+    /// flat pattern view's flat, or cut faces; `placeholder`: nothing to measure, so the box is the
+    /// placeholder's.
     pub status: &'static str,
-    /// `display_mesh` or `flat_pattern`; with a placeholder, why: `past_walk_limit`, `no_bodies`,
-    /// `not_placed`, `nothing_chosen` or `no_flat`.
+    /// `display_mesh`, `flat_pattern` or `cut_faces`; with a placeholder, why: `past_walk_limit`,
+    /// `no_bodies`, `not_placed`, `nothing_chosen`, `no_flat`, `cut_away`, `not_cut`, `no_cut_faces`
+    /// or `tessellation_failed`.
     pub provenance: &'static str,
 }
 

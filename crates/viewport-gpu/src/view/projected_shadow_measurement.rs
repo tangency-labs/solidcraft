@@ -474,6 +474,8 @@ fn comparison_frame(scene: GpuScene, cam: &Camera, width: u32, height: u32, key:
         slot: Arc::new(std::sync::Mutex::new(Some(scene))),
         sketch_key: 0,
         sketch_slot: empty(),
+        grid_key: 0,
+        grid_slot: Default::default(),
         hl_key: 0,
         hl_slot: empty(),
         pv_key: 0,
@@ -491,7 +493,7 @@ fn comparison_frame(scene: GpuScene, cam: &Camera, width: u32, height: u32, key:
         images: Vec::new(),
         clouds: Vec::new(),
         analysis: [0.0; 8],
-        analysis_colors: [0.0; 36],
+        analysis_colors: [0.0; 44],
         access: None,
         outline: false,
         eye: [0.0; 4],
@@ -507,6 +509,7 @@ fn comparison_frame(scene: GpuScene, cam: &Camera, width: u32, height: u32, key:
         motions: Default::default(),
         ground: None,
         occlusion: false,
+        coarse_lod_px: None,
         edge_px: crate::view::EDGE_PX,
     }
 }

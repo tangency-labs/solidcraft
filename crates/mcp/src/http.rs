@@ -146,7 +146,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::{Headless, Server};
+    use crate::Server;
 
     struct HttpResponse {
         status: u16,
@@ -237,7 +237,7 @@ mod tests {
         let config = HttpConfig::new(token.clone());
         let stop = HttpStop::new(addr, Arc::clone(&config.shutdown));
         let server_thread = std::thread::spawn(move || {
-            let mut server = Server::new(Box::new(Headless::default()));
+            let mut server = Server::new(Box::new(crate::tests::plain_headless()));
             server.serve_http_listener(listener, config)
         });
 
@@ -291,7 +291,7 @@ mod tests {
         let config = HttpConfig::new(token);
         let stop = HttpStop::new(addr, Arc::clone(&config.shutdown));
         let server_thread = std::thread::spawn(move || {
-            let mut server = Server::new(Box::new(Headless::default()));
+            let mut server = Server::new(Box::new(crate::tests::plain_headless()));
             server.serve_http_listener(listener, config)
         });
 
@@ -346,6 +346,151 @@ mod tests {
         assert_eq!(measured["body_count"], 12, "{measured}");
         let vol = measured["total"]["volume_mm3"].as_f64().unwrap();
         assert!((vol - 12_000.0).abs() < 1e-3, "expected 12000 mm^3, got {vol}");
+
+        stop.stop();
+        server_thread.join().unwrap().unwrap();
+    }
+
+    /// A client of the server at `addr` that has said hello: its session's id.
+    fn connected(addr: SocketAddr, token: &str) -> String {
+        let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}});
+        let sid = post_mcp(addr, token, None, &init).header("mcp-session-id").unwrap().to_string();
+        assert_eq!(post_mcp(addr, token, Some(&sid), &json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).status, 202);
+        sid
+    }
+
+    /// A tool call's reply, and whether it says that another client changed the design.
+    fn told(addr: SocketAddr, token: &str, sid: &str, name: &str, arguments: &Value) -> (bool, Value) {
+        let req = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": name, "arguments": arguments}});
+        let rpc = post_mcp(addr, token, Some(sid), &req).json();
+        let told = rpc["result"]["content"].as_array().unwrap().iter().any(|c| c["text"] == crate::shared_design::NOTE);
+        (told, rpc)
+    }
+
+    /// #31720: an edit on a design another client changed says so, once, and only then.
+    #[test]
+    fn an_edit_after_another_clients_edit_says_so() {
+        solidcraft_engine_app::install();
+        let token = "another-client-token-0123456789";
+        let listener = bind_loopback(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let config = HttpConfig::new(token);
+        let stop = HttpStop::new(addr, Arc::clone(&config.shutdown));
+        let server_thread = std::thread::spawn(move || {
+            let mut server = Server::new(Box::new(crate::tests::plain_headless()));
+            server.serve_http_listener(listener, config)
+        });
+        let connect = || connected(addr, token);
+        let told = |sid: &str, name: &str, arguments: Value| {
+            let (told, rpc) = told(addr, token, sid, name, &arguments);
+            assert_ne!(rpc["result"]["isError"], true, "{rpc}");
+            told
+        };
+        let a_box = |x: i32| json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}});
+
+        let (a, b) = (connect(), connect());
+        assert!(!told(&a, "execute", a_box(0)), "nobody else has edited");
+        assert!(!told(&a, "execute", a_box(20)), "its own edit is no news");
+        assert!(told(&b, "execute", a_box(40)), "A's edits came since B connected");
+        assert!(!told(&b, "execute", a_box(60)), "told once");
+        // Reading the design first makes the note needless, and a measure alone does not.
+        assert!(!told(&a, "inspect_design", json!({})));
+        assert!(!told(&a, "execute", a_box(80)), "A read the design after B's edit");
+        assert!(!told(&b, "measure", json!({})), "only an edit carries the note");
+        assert!(told(&b, "execute", a_box(100)));
+        // Reads by one client are no change for the other.
+        assert!(told(&a, "execute", a_box(120)));
+        assert!(!told(&b, "execute", json!({"command": "document.revision", "params": {}})));
+        assert!(!told(&a, "execute", a_box(140)));
+        // Saved to another file: the next save goes there, with the same revision.
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!told(&b, "inspect_design", json!({})));
+        assert!(!told(&a, "execute", json!({"command": "file.save", "params": {"path": dir.path().join("a.sc")}})));
+        assert!(told(&b, "execute", json!({"command": "file.save_as", "params": {"path": dir.path().join("b.sc")}})));
+        assert!(told(&a, "execute", json!({"command": "file.save", "params": {}})), "saved to B's file");
+        // A command id in capitals is the same read, and so is one that names the design's own id.
+        assert!(!told(&b, "execute", json!({"command": "DOCUMENT.REVISION", "params": {}})));
+        assert!(!told(&b, "execute", a_box(160)));
+        assert!(!told(&a, "execute", json!({"command": "Document.Inspect", "document": dir.path().join("b.sc"), "params": {}})));
+        assert!(!told(&a, "execute", a_box(180)));
+        assert!(!told(&b, "inspect_design", json!({})));
+        // Another client's new design: an edit now lands in that one.
+        assert!(!told(&b, "execute", json!({"command": "file.new", "params": {}})));
+        assert!(told(&a, "execute", a_box(0)));
+        // One that connects now has nothing out of date.
+        let c = connect();
+        assert!(!told(&c, "execute", a_box(20)));
+        // But what comes after the server answered it is news, before its first call too.
+        let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}});
+        let d = post_mcp(addr, token, None, &init).header("mcp-session-id").unwrap().to_string();
+        assert!(told(&a, "execute", a_box(40)), "C's edit");
+        assert!(told(&d, "execute", a_box(60)), "A's edit came after D's session opened");
+
+        stop.stop();
+        server_thread.join().unwrap().unwrap();
+    }
+
+    /// The same with the server bridged to the app: an edit the app was still at work on when its
+    /// client got the reply counts once it is done, and so does a save to another file, which the
+    /// app's revision doesn't show (#31720).
+    #[test]
+    fn an_edit_over_the_bridge_after_another_clients_edit_says_so() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        solidcraft_engine_app::install();
+        let revision = Arc::new(AtomicU64::new(1));
+        let rev = Arc::clone(&revision);
+        let (app, _seen) = crate::tests::scripted_app(move |req| match (req["method"].as_str(), req["params"]["command"].as_str()) {
+            (Some("engine.execute"), Some("solid.fillet")) => crate::tests::running(),
+            (Some("engine.execute"), Some("solid.box")) => {
+                rev.fetch_add(1, Ordering::SeqCst);
+                json!({"ok": true, "result": {}})
+            }
+            (Some("engine.execute"), _) => json!({"ok": true, "result": {}}),
+            (Some("document.revision"), _) => json!({"ok": true, "result": {"document_id": "one", "revision": rev.load(Ordering::SeqCst)}}),
+            // The fillet is at work until the test gives it its revision.
+            (Some("control.pending"), _) if rev.load(Ordering::SeqCst) >= 100 => {
+                json!({"ok": true, "result": {"pending": 1, "method": "engine.execute", "done": true, "reply": {"ok": true, "result": {}}}})
+            }
+            (Some("control.pending"), _) => json!({"ok": true, "result": {"pending": 1, "method": "engine.execute", "done": false}}),
+            _ => json!({"ok": true, "result": {}}),
+        });
+        let token = "bridged-client-token-0123456789";
+        let listener = bind_loopback(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let config = HttpConfig::new(token);
+        let stop = HttpStop::new(addr, Arc::clone(&config.shutdown));
+        let server_thread = std::thread::spawn(move || {
+            let mut remote = crate::Remote::connect(&app).unwrap();
+            remote.set_waits(crate::tests::quick_waits(60, 60));
+            Server::new(Box::new(remote)).serve_http_listener(listener, config)
+        });
+        let ok = |sid: &str, name: &str, arguments: Value| {
+            let (told, rpc) = told(addr, token, sid, name, &arguments);
+            assert_ne!(rpc["result"]["isError"], true, "{rpc}");
+            told
+        };
+        let a_box = || json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10}});
+        let (a, b) = (connected(addr, token), connected(addr, token));
+        assert!(!ok(&a, "execute", a_box()));
+        assert!(ok(&b, "execute", a_box()));
+
+        // The app is still at work when A gets the reply; A asks `pending` for the result later.
+        assert!(!ok(&a, "execute", json!({"command": "document.revision", "params": {}})));
+        let (_, rpc) = told(addr, token, &a, "execute", &json!({"command": "solid.fillet", "params": {}}));
+        assert!(rpc.to_string().contains(crate::backend::STILL_RUNNING), "{rpc}");
+        revision.store(100, Ordering::SeqCst);
+        assert!(!ok(&a, "pending", json!({})), "its own edit is no news");
+        assert!(ok(&b, "execute", a_box()), "A's edit is done");
+        assert!(!ok(&b, "execute", a_box()), "told once");
+
+        // Saved to another file: the same design and revision.
+        assert!(ok(&a, "execute", json!({"command": "file.save_as", "params": {"path": "/designs/other.sc"}})));
+        assert!(ok(&b, "execute", a_box()), "the next save goes to A's file");
+        // A read that names the design by its id, and one of another tab.
+        assert!(!ok(&a, "execute", json!({"command": "document.revision", "document": "two", "params": {}})));
+        assert!(ok(&a, "execute", a_box()), "it read another design");
+        assert!(!ok(&b, "execute", json!({"command": "document.inspect", "document": "one", "params": {}})));
+        assert!(!ok(&b, "execute", a_box()));
 
         stop.stop();
         server_thread.join().unwrap().unwrap();

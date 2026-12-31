@@ -1,6 +1,6 @@
 //! Contracts and result types for the commands in `cmd/sketch_canvas.rs`: `canvas.insert`,
 //! `canvas.decal`, `canvas.edit`, `canvas.calibrate`, `canvas.straighten`, `canvas.delete` and
-//! `canvas.frame_sketch`, and for `canvas.to_sketch` in `cmd/canvas_sketch.rs`.
+//! `canvas.frame_sketch`, `canvas.check_dimensions`, and for `canvas.to_sketch` in `cmd/canvas_sketch.rs`.
 //!
 //! The handlers read their parameters from the raw JSON, so each key here reads as its handler
 //! reads it and fails with the handler's message. Whether an image can be read, a canvas exists
@@ -14,6 +14,7 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
+use solidcraft_doc::ids::ObjectId;
 
 use super::check::whole;
 use super::frame::SketchSolve;
@@ -162,9 +163,13 @@ pub struct CanvasEditParams {
     /// The image's new centre on its plane, in mm.
     #[serde(default)]
     pub center: Option<Point2>,
-    /// Its new width, in mm (above 0, below 1e7); its height follows the image.
+    /// Its new width, in mm (above 0, below 1e7); its height follows the image unless `height` is set.
     #[serde(default)]
     pub width: Option<CanvasWidth>,
+    /// Its new explicit height, in mm (above 0, below 1e7), for non-uniform stretching; or `null`
+    /// to clear it so the height follows the image's aspect again.
+    #[serde(default)]
+    pub height: Option<CanvasWidth>,
     /// Its new rotation on the plane, in degrees (a number of 1e9 or more is ignored).
     #[serde(default)]
     pub angle: Option<f64>,
@@ -224,6 +229,45 @@ pub struct CanvasFrameSketchParams {
     /// frame`.
     #[serde(default)]
     pub name: Option<String>,
+}
+
+/// A length the reviewer read between two traced lines. No length is inferred from pixels.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TracedLength {
+    /// Sketch line ids in station order.
+    pub from: String,
+    pub to: String,
+    /// Position of the value in the upright source image, from the top left, before canvas flips.
+    pub pixel: [u32; 2],
+    /// Positive length in millimetres.
+    pub mm: f64,
+    /// Must be true for each reading, including the overall length.
+    pub confirmed: bool,
+}
+
+/// Compare consecutive readings with the overall reading on the same image.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TracedDimensions {
+    /// Numeric id returned by canvas.insert.
+    pub canvas: u64,
+    /// Id of the model sketch on the canvas plane.
+    pub sketch: u64,
+    /// Two to 256 readings, with each starting on the preceding one's end line.
+    pub chain: Vec<TracedLength>,
+    /// From the first line to the last.
+    pub overall: TracedLength,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DimensionCheck {
+    /// The original readings and sources, ready to check again.
+    pub readings: TracedDimensions,
+    pub sum_mm: f64,
+    /// Only present when the sum disagrees with the overall length.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mismatch: Option<String>,
 }
 
 /// Scale a canvas so that two points on it are a known distance apart: the image is scaled about
@@ -437,6 +481,12 @@ fn canvas_or_absent(_: &mut SchemaGenerator) -> Schema {
     })
 }
 
+/// Why an image width is refused. A width of 0 or less is not positive; a positive one is refused
+/// only for lying outside 1e-6 to 1e7 mm. The handlers put the key before it.
+pub(crate) fn width_problem(width: f64) -> &'static str {
+    if width.is_finite() && width > 0.0 { "must be between 1e-6 and 1e7 (more than 1e-6, less than 1e7)" } else { "must be positive" }
+}
+
 /// An image width in mm: above 0 and below 1e7, as `cmd/sketch_canvas.rs` requires.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CanvasWidth(pub f64);
@@ -446,7 +496,8 @@ impl<'de> Deserialize<'de> for CanvasWidth {
         match Value::deserialize(d)? {
             Value::Number(n) => match n.as_f64() {
                 Some(w) if w > 1e-6 && w < 1e7 => Ok(CanvasWidth(w)),
-                _ => Err(D::Error::custom("must be positive")),
+                Some(w) => Err(D::Error::custom(width_problem(w))),
+                None => Err(D::Error::custom("must be positive")),
             },
             _ => Err(D::Error::custom("must be a number of mm")),
         }
@@ -655,7 +706,8 @@ fn calibrate_required(schema: &mut Schema) {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct CanvasPlaced {
     /// The new canvas's id.
-    pub canvas: u64,
+    #[schemars(with = "u64")]
+    pub canvas: ObjectId,
     /// Its name.
     pub name: String,
     /// The image's size in pixels as it shows, [width, height]: a photo's EXIF orientation applied.
@@ -686,7 +738,8 @@ pub struct CanvasFrame {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct CanvasEdited {
     /// The canvas's id.
-    pub canvas: u64,
+    #[schemars(with = "u64")]
+    pub canvas: ObjectId,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -696,7 +749,8 @@ pub struct CanvasEdited {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct CanvasCalibrated {
     /// The canvas's id.
-    pub canvas: u64,
+    #[schemars(with = "u64")]
+    pub canvas: ObjectId,
     /// Its width now, in mm.
     pub width: f64,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
@@ -708,7 +762,8 @@ pub struct CanvasCalibrated {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct CanvasStraightened {
     /// The canvas's id.
-    pub canvas: u64,
+    #[schemars(with = "u64")]
+    pub canvas: ObjectId,
     /// Its rotation on the plane now, in degrees: above -180, at most 180.
     pub angle: f64,
     /// How far it turned, in degrees, counter-clockwise; above -90, at most 90.
@@ -722,7 +777,8 @@ pub struct CanvasStraightened {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct CanvasDeleted {
     /// The id the canvas had.
-    pub deleted: u64,
+    #[schemars(with = "u64")]
+    pub deleted: ObjectId,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -732,7 +788,8 @@ pub struct CanvasDeleted {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct CanvasFramed {
     /// The canvas, by id.
-    pub canvas: u64,
+    #[schemars(with = "u64")]
+    pub canvas: ObjectId,
     /// The sketch holding the rectangle, by feature id: the one being edited, or the new one.
     pub sketch: u64,
     /// Its name.
@@ -755,7 +812,8 @@ pub struct CanvasTraced {
     /// Its name.
     pub name: String,
     /// The canvas that was traced, by id.
-    pub canvas: u64,
+    #[schemars(with = "u64")]
+    pub canvas: ObjectId,
     /// How many curves the sketch was given.
     pub curves: usize,
     /// How many outlines the image held.

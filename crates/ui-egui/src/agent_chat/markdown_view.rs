@@ -22,6 +22,7 @@ use solidcraft_theme::Tokens;
 pub(super) struct LinkInteraction {
     pub hovered: Option<EntityRef>,
     pub clicked: Option<EntityRef>,
+    pub focused: bool,
 }
 
 impl LinkInteraction {
@@ -32,6 +33,7 @@ impl LinkInteraction {
         if self.clicked.is_none() {
             self.clicked = other.clicked;
         }
+        self.focused |= other.focused;
     }
 }
 
@@ -58,6 +60,19 @@ fn blocks(ctx: &egui::Context, slot: usize, src: &str) -> Arc<Vec<Block>> {
     let parsed = Arc::new(markdown::parse(src));
     ctx.data_mut(|d| d.insert_temp(id, (key, parsed.clone())));
     parsed
+}
+
+/// Whether rendering `src` with [`show_with_entities`] produces any keyboard Tab stop
+/// (fenced code Copy button or hyperlink) when screen-reader label focus is off.
+pub(super) fn has_tab_stop(ctx: &egui::Context, slot: usize, src: &str) -> bool {
+    let has_link = |spans: &[Span]| spans.iter().any(|s| matches!(s, Span::Link { .. }));
+    blocks(ctx, slot, src).iter().any(|block| match block {
+        Block::Code { .. } => true,
+        Block::Paragraph(s) | Block::Quote(s) => has_link(s),
+        Block::List { items, .. } => items.iter().any(|item| has_link(item)),
+        Block::Table { rows, .. } => rows.iter().any(|row| row.iter().any(|cell| has_link(cell))),
+        Block::Heading { .. } | Block::Pre(_) | Block::Rule => false,
+    })
 }
 
 fn job(
@@ -249,7 +264,7 @@ fn spans_in(
     }
     let (pos, galley, response) =
         selectable_galley(ui, egui::Label::new(text).wrap_mode(if wrap { egui::TextWrapMode::Wrap } else { egui::TextWrapMode::Extend }), selected);
-    let mut out = LinkInteraction::default();
+    let mut out = LinkInteraction { focused: response.has_focus(), ..Default::default() };
     if !matches.is_empty() {
         let hovered = if response.hovered()
             && let Some(pointer) = ui.input(|i| i.pointer.hover_pos())
@@ -319,7 +334,10 @@ fn spans_in(
             for (label, url) in links {
                 // The text above already shows the label; the button says where it goes.
                 let to = format!("↗ {}", host(url));
-                ui.hyperlink_to(RichText::new(to).size(size - (t.font_button - t.font_body)), url).backing_on_hover_text(format!("{label}: {url}"));
+                let link = ui
+                    .hyperlink_to(RichText::new(to).size(size - (t.font_button - t.font_body)), url)
+                    .backing_on_hover_text(format!("{label}: {url}"));
+                out.focused |= link.has_focus();
             }
         });
     }
@@ -370,22 +388,45 @@ pub(super) fn show_with_entities(ui: &mut egui::Ui, slot: usize, src: &str, sele
                 ui.add_space(4.0);
                 selectable(ui, egui::Label::new(RichText::new(markdown::plain(s)).size(size).semibold().color(t.text)).wrap(), selected);
             }
-            Block::Code { text, .. } => {
-                crate::ui_kit::Container::show_backing(
+            Block::Code { lang, text } => {
+                let bar_h = ui.spacing().interact_size.y.max(t.font_small + 8.0);
+                let block_resp = crate::ui_kit::Container::show_backing(
                     ui,
                     egui::Frame::NONE.fill(t.field).corner_radius(t.radius_sm).inner_margin(Margin::same(6)),
                     |ui| {
                         ui.set_width(ui.available_width());
+                        // Reserve a header strip for the language tag and top-right Copy button so
+                        // the button never covers the first line of code when scrolled to the top.
+                        ui.horizontal(|ui| {
+                            ui.set_min_height(bar_h);
+                            if !lang.is_empty() {
+                                ui.label(RichText::new(lang).size(t.font_small).color(t.text_dim));
+                            }
+                        });
                         selectable(
                             ui,
                             egui::Label::new(RichText::new(text).monospace().size(size - (t.font_button - t.font_body)).color(t.text)).wrap(),
                             selected,
                         );
-                        if crate::ui_kit::button(ui, tr!("ui.agent_chat_copy"), crate::ui_kit::Button::Small).clicked() {
-                            ui.ctx().copy_text(text.clone());
-                        }
                     },
                 );
+                let inner = block_resp.response.rect.shrink(6.0);
+                let clip = ui.clip_rect();
+                let min_y = inner.min.y;
+                let max_y = (inner.max.y - bar_h).max(min_y);
+                let sticky_y = (clip.min.y + 4.0).max(min_y).min(max_y);
+                let btn_bottom = (sticky_y + bar_h).min(inner.max.y);
+                let btn_rect = egui::Rect::from_min_max(egui::pos2(inner.min.x, sticky_y), egui::pos2(inner.max.x, btn_bottom));
+                let mut copy_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt(("agent_chat_code_copy", slot, n))
+                        .max_rect(btn_rect)
+                        .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                );
+                copy_ui.set_clip_rect(clip.intersect(block_resp.response.rect));
+                if crate::ui_kit::button(&mut copy_ui, tr!("ui.agent_chat_copy"), crate::ui_kit::Button::Small).clicked() {
+                    ui.ctx().copy_text(text.clone());
+                }
             }
             Block::List { ordered, start, items } => {
                 for (i, item) in items.iter().enumerate() {

@@ -252,6 +252,357 @@ fn the_largest_gap_of_a_record_is_measured_past_its_tolerance() {
     );
 }
 
+/// A 10 x 20 x 30 box's record whose first face's first use has its pcurve moved off its edge by
+/// `bulge` s (1 - s)^2 mm, `s` running from 0 to 1 along the edge: the face is a plane and the edge
+/// a line, so the use's pcurve is a straight line in (u, v), and it is written again as the cubic
+/// whose control points are that line's points at thirds (the same curve at the same parameters),
+/// the second moved by `bulge` / 3 along u, whose axis is 1 mm long. A cubic's second control
+/// point carries the weight 3 s (1 - s)^2, and the plane is affine in (u, v), so the use's pcurve
+/// lifts onto its face that far from its edge at each parameter. The record, the edge and its
+/// tolerance.
+fn box_with_a_pcurve_off_its_edge(bulge: f64) -> (solidcore_record::brep::Brep, usize, f64) {
+    use solidcore_record::brep::{Curve, Curve2, Loop, Surface};
+    let (mut record, _) = make_box([0.0; 3], [10.0, 20.0, 30.0])
+        .unwrap()
+        .to_record()
+        .unwrap();
+    let Surface::Plane { u_axis, .. } = record.faces[0].surface else {
+        panic!("a box's face is a plane: {:?}", record.faces[0].surface)
+    };
+    let length = u_axis.iter().map(|x| x * x).sum::<f64>();
+    assert_eq!(length, 1.0, "a box's plane has a unit u axis: {u_axis:?}");
+    let Loop::Edges { edges } = &mut record.faces[0].loops[0] else {
+        panic!("a box's face has an edge loop")
+    };
+    let used = &mut edges[0];
+    let edge = used.edge as usize;
+    assert!(matches!(record.edges[edge].curve, Curve::Line { .. }));
+    let [t0, t1] = record.edges[edge].interval;
+    let Curve2::Spline { knots, points } = &*used.pcurve else {
+        panic!("a box's pcurve is a spline: {:?}", used.pcurve)
+    };
+    assert_eq!(
+        knots,
+        &[t0, t0, t1, t1],
+        "a straight pcurve on its edge's interval"
+    );
+    let (a, b) = (points[0], points[1]);
+    let at = |s: f64| [a[0] + s * (b[0] - a[0]), a[1] + s * (b[1] - a[1])];
+    let moved = at(1.0 / 3.0);
+    used.pcurve = Curve2::Spline {
+        knots: vec![t0, t0, t0, t0, t1, t1, t1, t1],
+        points: vec![a, [moved[0] + bulge / 3.0, moved[1]], at(2.0 / 3.0), b],
+    }
+    .into();
+    let tolerance = record.edges[edge].tolerance;
+    (record, edge, tolerance)
+}
+
+/// A record whose pcurve lies off its edge states the gap as the edge's tolerance, a proved bound
+/// of it over the whole edge, though the gap is largest where the record check does not look
+/// (#40487). The pcurve of [`box_with_a_pcurve_off_its_edge`] lifts `c` s (1 - s)^2 off its edge:
+/// 0 at both ends and c / 8 at the middle, the three places the check looks at, but c 4 / 27 at
+/// s = 1 / 3, where the derivative (1 - s)(1 - 3 s) is 0. The old raise to a hundredth over the
+/// largest sample, 1.01 c / 8, left the edge 15 % short of its gap. The bound covers the gap and is
+/// within the hundredth the old raise added over what it found. With at most 1.1 c / 8 asked,
+/// which holds the middle but not the gap, nothing is raised.
+#[test]
+fn a_gap_between_the_places_the_record_check_looks_at_is_stated_as_its_edge_s_tolerance() {
+    use crate::curve_gap::state_pcurve_gaps;
+    use crate::record_check::{agreement, Problem, Record};
+    let c = 8e-3;
+    let (record, edge, before) = box_with_a_pcurve_off_its_edge(c);
+    let (middle, peak) = (c / 8.0, 4.0 * c / 27.0);
+    assert!(
+        before < middle,
+        "the box's edge holds less than the middle's gap: {before}"
+    );
+    let off = agreement(&record).unwrap_err();
+    assert_eq!(
+        off.record,
+        Record::Use {
+            face: 0,
+            r#loop: 0,
+            position: 0
+        }
+    );
+    let Problem::Off { gap, .. } = off.problem else {
+        panic!("{off}")
+    };
+    assert!(
+        (gap - middle).abs() < 1e-12,
+        "the check sees the middle: {gap}"
+    );
+
+    let mut stated = record.clone();
+    assert_eq!(state_pcurve_gaps(&mut stated, 0.01), Ok(Some(1)));
+    let tolerance = stated.edges[edge].tolerance;
+    assert!(
+        (peak..1.01 * peak).contains(&tolerance),
+        "the edge holds its gap {peak}: {tolerance}"
+    );
+    agreement(&stated).unwrap();
+    // Only the edge and its vertices are raised.
+    let mut back = stated.clone();
+    back.edges[edge].tolerance = before;
+    for v in record.edges[edge].vertices {
+        back.vertices[v as usize].tolerance = record.vertices[v as usize].tolerance;
+    }
+    assert_eq!(back, record);
+
+    let mut short = record.clone();
+    assert_eq!(state_pcurve_gaps(&mut short, 1.1 * middle), Ok(None));
+    assert_eq!(
+        short, record,
+        "a record that cannot state its gap is left as it was"
+    );
+}
+
+/// The vertices of an edge raised to state its gap hold at least its new tolerance (#40487),
+/// within their limit: a thousand times the least tolerance the record states, at which the
+/// kernel's check takes a vertex only where it proves its ball clear. The edge of
+/// [`box_with_a_pcurve_off_its_edge`] lifts c 4 / 27 = 1.19e-3 mm off its edge at most, with
+/// c = 8e-3: the box's own tolerances leave its vertices room for it, a body tolerance of 2e-6 mm
+/// (a limit of 2e-3 mm) does too, and one of 1e-6 mm (1e-3 mm) does not, so the record is left
+/// as it was.
+#[test]
+fn the_vertices_of_an_edge_raised_to_state_its_gap_hold_its_tolerance() {
+    use crate::curve_gap::state_pcurve_gaps;
+    let (record, edge, _) = box_with_a_pcurve_off_its_edge(8e-3);
+    let ends = record.edges[edge].vertices;
+    let mut stated = record.clone();
+    assert_eq!(state_pcurve_gaps(&mut stated, 0.01), Ok(Some(1)));
+    let tolerance = stated.edges[edge].tolerance;
+    for v in ends {
+        let (was, now) = (
+            record.vertices[v as usize].tolerance,
+            stated.vertices[v as usize].tolerance,
+        );
+        assert!(was < tolerance, "vertex {v} held {was}");
+        assert_eq!(now, tolerance, "vertex {v}");
+    }
+
+    for (body, raised) in [(2e-6, true), (1e-6, false)] {
+        let mut small = record.clone();
+        small.tolerance = body;
+        let before = small.clone();
+        let answer = state_pcurve_gaps(&mut small, 0.01);
+        if raised {
+            assert_eq!(answer, Ok(Some(1)), "body tolerance {body}");
+            for v in ends {
+                assert_eq!(small.vertices[v as usize].tolerance, tolerance);
+            }
+        } else {
+            assert_eq!(answer, Ok(None), "body tolerance {body}");
+            assert_eq!(small, before, "body tolerance {body}: left as it was");
+        }
+    }
+}
+
+/// Two sheets that share a vertex and no edge meet there alone (#42380); a box, one sheet and two
+/// sheets clear of one another have no such place. The sheets are a box's bottom and top, with a
+/// corner of the one then put on a corner of the other.
+#[test]
+fn parts_that_share_a_vertex_and_no_edge_meet_there() {
+    use crate::record_check::parts_meeting_at_a_vertex;
+
+    all_fixes();
+    let (record, _) = make_box([0.0; 3], [20.0, 20.0, 10.0])
+        .unwrap()
+        .to_record()
+        .unwrap();
+    let corners = |f: usize| -> Vec<u32> {
+        let uses = |e: &&solidcore_record::brep::Edge| e.uses.iter().any(|u| u.face as usize == f);
+        record
+            .edges
+            .iter()
+            .filter(uses)
+            .flat_map(|e| e.vertices)
+            .collect()
+    };
+    let level = |z: f64| {
+        let flat = |f: &usize| {
+            let mut at = corners(*f)
+                .into_iter()
+                .map(|v| record.vertices[v as usize].point[2]);
+            at.all(|h| (h - z).abs() < 1e-9)
+        };
+        (0..record.faces.len()).find(flat).unwrap()
+    };
+    let (bottom, top) = (level(0.0), level(10.0));
+    let only = |faces: &[usize]| {
+        let mut r = record.clone();
+        for e in &mut r.edges {
+            e.uses.retain(|u| faces.contains(&(u.face as usize)));
+        }
+        r
+    };
+    assert_eq!(parts_meeting_at_a_vertex(&record), None);
+    assert_eq!(parts_meeting_at_a_vertex(&only(&[top])), None);
+    let mut two = only(&[bottom, top]);
+    assert_eq!(parts_meeting_at_a_vertex(&two), None);
+    let (from, to) = (corners(bottom)[0], corners(top)[0]);
+    for v in two.edges.iter_mut().flat_map(|e| &mut e.vertices) {
+        if *v == from {
+            *v = to;
+        }
+    }
+    assert_eq!(parts_meeting_at_a_vertex(&two), Some(to));
+}
+
+/// Patches along every free edge of a flat sheet only double it (#39294). Patches along some of
+/// its edges do not, nor does the patch that is an open box's missing top, nor one that joins two
+/// sheets in two planes; joined in one plane, both are doubled. The sheets are a box's faces with
+/// the other faces' uses of their edges taken away.
+#[test]
+fn patches_double_a_sheet_only_where_they_close_all_of_it_in_one_plane() {
+    use crate::record_check::sheet_doubled_by;
+    use solidcore_record::brep::Brep as Record;
+    use std::slice::from_ref;
+
+    all_fixes();
+    let (lo, hi) = ([0.0; 3], [20.0, 20.0, 10.0]);
+    let (record, _) = make_box(lo, hi).unwrap().to_record().unwrap();
+    let edges_of = |f: usize| -> Vec<usize> {
+        let used = |e: &usize| record.edges[*e].uses.iter().any(|u| u.face as usize == f);
+        (0..record.edges.len()).filter(used).collect()
+    };
+    let height = |e: usize| {
+        let ends = record.edges[e].vertices;
+        ends.map(|v| record.vertices[v as usize].point[2])
+    };
+    let level = |z: f64| {
+        (0..record.faces.len())
+            .find(|&f| {
+                let mut ends = edges_of(f).into_iter().flat_map(height);
+                ends.all(|h| (h - z).abs() < 1e-9)
+            })
+            .unwrap()
+    };
+    let (bottom, top) = (level(0.0), level(10.0));
+    let only = |faces: &[usize]| {
+        let mut r = record.clone();
+        for e in &mut r.edges {
+            e.uses.retain(|u| faces.contains(&(u.face as usize)));
+        }
+        r
+    };
+    let doubled = |r: &Record, patches: &[Vec<usize>]| sheet_doubled_by(r, patches, &[], lo, hi);
+
+    let (sheet, rim) = (only(&[top]), edges_of(top));
+    assert_eq!(rim.len(), 4);
+    let whole = doubled(&sheet, from_ref(&rim)).unwrap();
+    assert_eq!(whole, Some(vec![top]));
+    let halves = [rim[..2].to_vec(), rim[2..].to_vec()];
+    assert_eq!(doubled(&sheet, &halves).unwrap(), Some(vec![top]));
+    assert_eq!(doubled(&sheet, &halves[..1]).unwrap(), None);
+    assert_eq!(doubled(&sheet, &[]).unwrap(), None);
+
+    let walls: Vec<usize> = (0..record.faces.len()).filter(|&f| f != top).collect();
+    assert_eq!(doubled(&only(&walls), from_ref(&rim)).unwrap(), None);
+
+    let mut two = only(&[bottom, top]);
+    let rims = [edges_of(bottom), rim];
+    let lowest = bottom.min(top);
+    assert_eq!(doubled(&two, &rims).unwrap(), Some(vec![lowest]));
+    let across = rims.concat();
+    assert_eq!(across.len(), 8);
+    assert_eq!(doubled(&two, from_ref(&across)).unwrap(), None);
+    two.faces[bottom].surface = two.faces[top].surface.clone();
+    let both = Some(vec![lowest, bottom.max(top)]);
+    assert_eq!(doubled(&two, from_ref(&across)).unwrap(), both);
+
+    let past = vec![record.edges.len()];
+    assert!(matches!(
+        doubled(&sheet, from_ref(&past)),
+        Err(Error::Argument)
+    ));
+
+    // A rational biquadratic on the same square. Only the middle weight is two.
+    // Lifting its control point leaves all four sides flat but lifts the centre
+    // by 2/5 of the move. Neither the sheet nor its fill may hide such a bow.
+    let net = |lift: f64| {
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let mut homogeneous: Vec<Vec<_>> = [0.0, 10.0, 20.0]
+            .into_iter()
+            .map(|x| [0.0, 10.0, 20.0].map(|y| [x, y, 10.0, 1.0]).to_vec())
+            .collect();
+        homogeneous[1][1] = [20.0, 20.0, 2.0 * (10.0 + lift), 2.0];
+        let mut face = record.faces[top].clone();
+        face.surface = solidcore_record::brep::Surface::RationalSpline {
+            u_knots: knots.clone(),
+            v_knots: knots,
+            homogeneous,
+        };
+        face.nurbs = None;
+        face.domain = [[0.0, 1.0]; 2];
+        face
+    };
+    let mut flat = sheet.clone();
+    flat.faces[top] = net(0.0);
+    let mut bent = flat.clone();
+    bent.faces[top] = net(0.01);
+    let mut fill = sheet.clone();
+    fill.faces = vec![record.faces[top].clone()];
+    let check = |r: &Record, patches: &[Vec<usize>], fills: &[&Record]| {
+        sheet_doubled_by(r, patches, fills, lo, hi).unwrap()
+    };
+    let full = from_ref(&rims[1]);
+    assert_eq!(check(&flat, full, &[&fill]), Some(vec![top]));
+    assert_eq!(check(&flat, &halves[..1], &[&fill]), None);
+    assert_eq!(check(&flat, full, &[]), None);
+    assert_eq!(check(&bent, full, &[&fill]), None);
+    fill.faces = vec![record.faces[bottom].clone()];
+    assert_eq!(check(&flat, full, &[&fill]), None);
+    fill.faces = vec![net(0.0)];
+    assert_eq!(check(&flat, full, &[&fill]), Some(vec![top]));
+    let planar = fill.clone();
+    assert_eq!(check(&flat, &halves, &[&planar, &fill]), Some(vec![top]));
+    fill.faces.push(net(0.01));
+    assert_eq!(check(&flat, full, &[&fill]), None);
+    assert_eq!(check(&flat, &halves, &[&planar, &fill]), None);
+}
+
+/// A flat net is a plane also where its derivatives give no normal at the middle of its range
+/// (#39294): along u the quadratic x = 20 u (1 - u) turns back there, and the cubic
+/// x = 10 + 10 (2 u - 1)^3 comes to a stop on its way. With one control point off the plane the
+/// surface leaves it, and the sheet is not flat.
+#[test]
+fn a_flat_net_with_no_normal_in_its_middle_is_a_doubled_sheet() {
+    use crate::record_check::sheet_doubled_by;
+    use solidcore_record::brep::{Curve, Surface};
+
+    all_fixes();
+    let side = |y: f64| Curve::Spline {
+        knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: vec![[0.0, y, 10.0], [20.0, y, 10.0]],
+    };
+    let fill = crate::surface::ruled(&side(0.0), &side(20.0), false).unwrap();
+    assert_eq!(fill.faces.len(), 1);
+    let rim: Vec<usize> = (0..fill.edges.len()).collect();
+    for columns in [&[0.0, 10.0, 0.0][..], &[0.0, 20.0, 0.0, 20.0]] {
+        let doubled = |lift: f64| {
+            let mut points: Vec<Vec<_>> = columns
+                .iter()
+                .map(|&x| [0.0, 10.0, 20.0].map(|y| [x, y, 10.0]).to_vec())
+                .collect();
+            points[1][1][2] += lift;
+            let mut sheet = fill.clone();
+            sheet.faces[0].surface = Surface::Spline {
+                u_knots: [vec![0.0; columns.len()], vec![1.0; columns.len()]].concat(),
+                v_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                points,
+            };
+            sheet.faces[0].nurbs = None;
+            sheet.faces[0].domain = [[0.0, 1.0]; 2];
+            let (lo, hi) = ([0.0; 3], [20.0, 20.0, 10.0]);
+            sheet_doubled_by(&sheet, std::slice::from_ref(&rim), &[&fill], lo, hi).unwrap()
+        };
+        assert_eq!(doubled(0.0), Some(vec![0]), "{columns:?}");
+        assert_eq!(doubled(0.01), None, "{columns:?}");
+    }
+}
+
 #[test]
 fn a_box_has_no_flat_corners() {
     all_fixes();
@@ -379,6 +730,55 @@ fn a_local_check_names_the_edge_of_an_edge_use_owner() {
     assert!(!lines.is_empty(), "{local}");
     for l in lines {
         assert!(l.ends_with(&tag), "{l}");
+    }
+}
+
+/// The check of a body it takes ([`Body::check_scoped_taken`]), run on that body with no copy of
+/// it, reports what [`Body::check`] of the same body reports, on a valid body and on one that
+/// fails, its lines naming the same edges.
+#[test]
+fn a_taken_check_reports_what_the_check_on_a_copy_reports() {
+    use solidcore::geom::axis2_placement::Axis2Placement;
+    use solidcore::geom::vector3d::{Point3, Vec3};
+    all_fixes();
+    let valid = make_box([0.0; 3], [10.0; 3]).unwrap();
+    for level in [CheckLevel::Basic, CheckLevel::Geometry, CheckLevel::All] {
+        let taken = valid
+            .copy()
+            .unwrap()
+            .check_scoped_taken(level, crate::check::ValidityScope::Body)
+            .unwrap();
+        assert!(taken.is_valid(), "{level:?}: {taken}");
+    }
+    let b = make_box([0.0; 3], [10.0; 3]).unwrap();
+    let order = b.to_record().unwrap().1;
+    let moved = crate::order::edge(&order, 0).unwrap();
+    with_body("move an edge", &b, |k, br| {
+        let shift = Axis2Placement::from_stored(
+            Point3::new(0.01, 0.01, 0.01),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        );
+        br.edge_mut(moved)?
+            .curve
+            .as_mut()
+            .expect("a box edge has its curve")
+            .transform(k, &shift, None)?;
+        Ok(())
+    })
+    .unwrap();
+    for level in [CheckLevel::Basic, CheckLevel::Geometry, CheckLevel::All] {
+        // two copies of the body, numbered alike: one checked as `check` checks (on a copy of
+        // it), the other taken
+        let copied = b.copy().unwrap().check(level).unwrap();
+        let taken = b
+            .copy()
+            .unwrap()
+            .check_scoped_taken(level, crate::check::ValidityScope::Body)
+            .unwrap();
+        assert!(!copied.is_valid(), "{level:?}: {copied}");
+        assert_eq!(taken, copied, "{level:?}");
+        assert!(taken.text.contains("[edge "), "{level:?}: {taken}");
     }
 }
 
@@ -1386,7 +1786,8 @@ fn periodic_seam_completion_splits_real_boundaries_and_keeps_their_shell() {
                     intervals[i][1],
                 ],
                 points: pc[i].to_vec(),
-            },
+            }
+            .into(),
         })
         .collect();
     let source = Record {
@@ -1441,11 +1842,11 @@ fn periodic_seam_completion_splits_real_boundaries_and_keeps_their_shell() {
     // The inserted curve-on-surface must be stored as its exact iso B-spline,
     // retaining its own edge parameter rather than the surface's [0, h].
     assert!(matches!(
-        seam.nurbs.as_ref().unwrap_or(&seam.curve),
+        seam.nurbs.as_deref().unwrap_or(&seam.curve),
         Curve::Spline { .. } | Curve::RationalSpline { .. }
     ));
     if let Curve::Spline { knots, .. } | Curve::RationalSpline { knots, .. } =
-        seam.nurbs.as_ref().unwrap_or(&seam.curve)
+        seam.nurbs.as_deref().unwrap_or(&seam.curve)
     {
         // This clamped ruling's form must retain the seam parameter, not height.
         assert_eq!(knots.first(), Some(&seam.interval[0]));
@@ -1573,7 +1974,7 @@ fn periodic_seam_completion_replaces_a_seam_that_overshoots_the_cut() {
         .map(|(u, pcurve)| OrientedEdge {
             edge: u.0 as u32,
             forward: u.1,
-            pcurve,
+            pcurve: pcurve.into(),
         })
         .collect();
     let source = Record {
@@ -1753,7 +2154,7 @@ fn fitted_pcurve_sheet_completes(reversed: bool) {
         .map(|(i, pcurve)| OrientedEdge {
             edge: i as u32,
             forward: directions[i],
-            pcurve,
+            pcurve: pcurve.into(),
         })
         .collect();
     let source = Record {
@@ -1813,7 +2214,7 @@ fn fitted_pcurve_sheet_completes(reversed: bool) {
         for l in &face.loops {
             let Loop::Edges { edges } = l else { continue };
             for u in edges {
-                let points: Vec<[f64; 2]> = match &u.pcurve {
+                let points: Vec<[f64; 2]> = match &*u.pcurve {
                     Curve2::Spline { points, .. } => points.clone(),
                     Curve2::RationalSpline { homogeneous, .. } => homogeneous
                         .iter()
@@ -1948,7 +2349,8 @@ fn periodic_seam_completion_keeps_every_trim_over_its_edge_interval() {
             pcurve: Curve2::Spline {
                 knots: vec![t0, t0, t1, t1],
                 points: vec![[q as f64 + 0.5, v], [q as f64 + 1.5, v]],
-            },
+            }
+            .into(),
         }
     };
     // The bottom rim runs along u, the top rim against it, the wall on the left of both.
@@ -2023,7 +2425,7 @@ fn periodic_seam_completion_keeps_every_trim_over_its_edge_interval() {
         panic!("the wall's first loop is an edge loop");
     };
     let (Curve2::Spline { knots, .. } | Curve2::RationalSpline { knots, .. }) =
-        &mut edges[0].pcurve;
+        &mut *edges[0].pcurve;
     let (first, last) = (knots[0], knots[knots.len() - 1]);
     for t in knots.iter_mut().filter(|t| **t == last) {
         *t = 0.5 * (first + last);
@@ -2044,7 +2446,7 @@ fn periodic_seam_completion_keeps_every_trim_over_its_edge_interval() {
     };
     let edge_interval = completed.edges[edges[0].edge as usize].interval;
     let (Curve2::Spline { knots, .. } | Curve2::RationalSpline { knots, .. }) =
-        &mut edges[0].pcurve;
+        &mut *edges[0].pcurve;
     for t in knots.iter_mut().filter(|t| **t == edge_interval[0]) {
         *t += 5.5e-17;
     }
@@ -2186,7 +2588,7 @@ fn periodic_seams_complete_on_a_voided_solid() {
         for l in &mut face.loops {
             let Loop::Edges { edges } = l else { continue };
             for u in edges {
-                match &mut u.pcurve {
+                match &mut *u.pcurve {
                     Curve2::Spline { points, .. } => {
                         for p in points {
                             p[0] += period;

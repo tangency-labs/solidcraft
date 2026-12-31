@@ -45,6 +45,7 @@ default = ["solidcore"]
 solidcore = ["dep:solidcraft-kernel-solidcore"]
 # Solidcore's own profiler, written as JSON Lines through `write_kernel_profiles`.
 solidcore-profile = ["solidcore", "solidcraft-kernel-solidcore/solidcore-profile"]
+solidcore-attempts = ["solidcore", "solidcraft-kernel-solidcore/solidcore-attempts"]
 # Open CASCADE (OCCT) as a second kernel beside solidcore, for measurement only
 # (docs/kernel-support.md). Off by default; no build we ship, no release and no CI job turns it on.
 backend-occt = ["solidcore", "solidcraft-kernel-solidcore/backend-occt"]

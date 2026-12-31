@@ -496,6 +496,35 @@ impl crate::Document {
     }
 }
 
+impl crate::Document {
+    /// Writes out what this design works from its parameters in `parts` (its own part properties
+    /// and its components'), for a design that takes them without the parameters: a link. A
+    /// quantity that names a parameter becomes its value, and a part number built from an
+    /// expression becomes the number it builds. Left in, they would read the other design's
+    /// parameters: unknown there, or another size under the same name. A quantity that doesn't
+    /// evaluate here stays as it is.
+    pub fn settle_part_properties<'a>(&self, parts: impl IntoIterator<Item = &'a mut Metadata>) {
+        let values = std::cell::OnceCell::new();
+        for m in parts {
+            if let Some(e) = m.text(PART_NUMBER_EXPRESSION) {
+                if let Ok(number) = self.eval_words(e, values.get_or_init(|| self.param_values().0)) {
+                    m.0.insert(PART_NUMBER.to_string(), number.into());
+                }
+                m.0.remove(PART_NUMBER_EXPRESSION);
+            }
+            if let Some(e) = m.bom_quantity().filter(|e| !crate::expr::references(e).is_empty())
+                && let Ok(amount) = crate::bom::amount_with(self, &values, e)
+            {
+                let value = match amount {
+                    crate::bom::Amount::Pieces(n) => n.to_string(),
+                    crate::bom::Amount::Length(mm) => format!("{mm} mm"),
+                };
+                m.0.insert(BOM_QUANTITY.to_string(), value.into());
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::Owner::{Component, Design};

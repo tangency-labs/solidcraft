@@ -19,17 +19,25 @@
 //! G2 to both the round and the plane at that point. The patch passes from one to the other
 //! within 15% of each side from the corner (`solidcraft_geom::fill_matched::FADE_SHARE`) and
 //! is G2 along the rest of every seam.
+//!
+//! Between curvature-continuous rounds ([`crate::fillet_g2_with_g2_corners`]) the rounds are G2
+//! to the planes, so nothing disagrees at the hole's corners either, and solidcore's own setback
+//! corner fills the hole: its patches take the rounds' end sections' derivatives as their own
+//! rows and an interior map of least bending energy held to the faces, so they are G2 to every
+//! neighbour exactly (solidcore's `blend_setback`, tangency-labs/smlib#104). The patch fitted
+//! here is that corner's fallback only: a least-squares fit, it meets curvature only as closely
+//! as its rows' weights against its fairness let it, and between curvature rounds no grid it
+//! searched did (tangency-labs/solidcraft#34121: 1.61e-3 against 1e-3 at 64 spans, where the
+//! station cap stops a nine-sided hole).
 
 use solidcraft_geom::fill_matched::MatchedFill;
 
 use crate::body::Body;
 use crate::{KernelError, Result};
 
-/// A corner's default setback: this times its round's radius along each edge. It must reach
-/// past where the rounds meet without one (the radius, at a square corner), and SMLib's own
-/// patch bulges past the faces beyond about twice the radius; one and a half leaves the patch a
-/// side as long as the round's section is wide, with room either way.
-pub const DEFAULT_SETBACK_FACTOR: f64 = 1.5;
+/// A corner's default setback, this times its round's radius along each edge: kernel-api's, so
+/// every build names it.
+pub use solidcraft_kernel_api::op_values::DEFAULT_SETBACK_FACTOR;
 
 /// How far the patch's normal curvature across a seam may be from the face's, clear of the hole's
 /// corners: this share of the corner's round's curvature 1 / r, the jump a rolling ball makes.

@@ -1,1 +1,0 @@
-offset: a round past a turned wall keeps the wall's far rim however long the cylinder the wall was made with ran past it (#31932)

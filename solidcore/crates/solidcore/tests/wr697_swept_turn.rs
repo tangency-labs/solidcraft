@@ -167,6 +167,19 @@ fn auto_turn_asked(k: &mut Kernel, b: &mut Brep, at: &[[f64; 3]], radii: &[f64])
     s.auto_turn_asked()
 }
 
+/// Whether the session rounding the edges of `b` at `at` (radii `radii`, mitred turns) came to
+/// a Turn corner ([`FilletSession::met_a_turn`]).
+fn met_a_turn(k: &mut Kernel, b: &mut Brep, at: &[[f64; 3]], radii: &[f64]) -> bool {
+    let edges: Vec<EdgeId> = at.iter().map(|&p| pick(k, b, p)).collect();
+    let xs = vec![FilletSurfaceGeneratorType::Circular; edges.len()];
+    let mut s = FilletSession::new(k, b).unwrap();
+    s.prepare_per_edge_constant_radius(k, &edges, radii, &xs, 1, 1.0)
+        .unwrap();
+    s.set_turns(TurnChoice::Mitre);
+    let _ = s.do_fillet(k);
+    s.met_a_turn()
+}
+
 fn volume(k: &Kernel, b: &mut Brep) -> f64 {
     let store = AttributeStore::default();
     let attrs = PropertyAttributes {
@@ -847,6 +860,22 @@ fn a_moved_swept_torus_is_certified_again() {
         s.transform(&k, &place, None).unwrap();
         assert_eq!(s.procedural_blend().unwrap().recertify(&k).unwrap(), 0.0);
     }
+}
+
+/// A session reports whether it came to a Turn corner, the one corner whose making reads the
+/// turn choice, whatever that choice: two of a box's top edges meet at its corner with the
+/// upright edge there unrounded, a Turn; one top edge alone, or two opposite top edges, meet at
+/// no corner of two rounds, so a session with any other turns makes the same corners.
+#[test]
+fn a_session_reports_whether_it_came_to_a_turn_corner() {
+    let rounded = |at: &[[f64; 3]]| {
+        let mut k = all_fixes();
+        let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 10.0, 10.0).unwrap();
+        met_a_turn(&mut k, &mut b, at, &vec![1.0; at.len()])
+    };
+    assert!(rounded(&[[5.0, 0.0, 10.0], [0.0, 5.0, 10.0]]));
+    assert!(!rounded(&[[5.0, 0.0, 10.0]]));
+    assert!(!rounded(&[[5.0, 0.0, 10.0], [5.0, 10.0, 10.0]]));
 }
 
 /// T-5606: a session reports an Auto turn it built other than as the Mitre, and only then: the

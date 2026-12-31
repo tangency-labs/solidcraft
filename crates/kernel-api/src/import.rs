@@ -6,7 +6,7 @@
 //! over the kernel's body. Moved unchanged from solidcore's adapter (`step_in`),
 //! which re-exports them; reading a file and checking its parts stay the kernel's.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -32,6 +32,8 @@ pub struct StepNode {
     pub bodies: Vec<usize>,
     /// The STEP item (solid entity id) each of `bodies` was read from: which solid of the file
     /// a body is, whatever number a reader gives it. Empty in designs saved before it was kept.
+    /// A design's tree has `u64::MAX` for a body of another shape that stands in for one of several
+    /// of its part, with nothing to say for which.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub items: Vec<u64>,
     /// This product's solids that were not imported (the reader could not read them), each at
@@ -104,6 +106,12 @@ pub enum IssueKind {
     NeedsRepair,
     /// Something was repaired on the way (edges split at a pole, faces turned, gaps covered).
     Repaired,
+    /// The file's length unit is one the reader does not know: its sizes were taken as millimetres.
+    /// In an assembly of several files, [`ImportIssue::part`] names the part's file.
+    UnitAssumed,
+    /// The same of an assembly file ([`ImportIssue::part`]) whose parts are files of their own: the
+    /// places it puts them in were taken as millimetres, and their sizes do not depend on it.
+    PositionUnitAssumed,
     /// The file as a whole: its assembly structure, its limits, its entity ids.
     File,
 }
@@ -115,7 +123,8 @@ pub struct ImportIssue {
     /// The STEP item of the part (`None`: the file as a whole).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item: Option<u64>,
-    /// The part's name in the file (empty: it has none).
+    /// The part's name in the file (empty: it has none), or the name of the file the issue is about
+    /// when the import is made of several.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub part: String,
     /// For each place the file puts the part, the product names from the root to the product
@@ -236,6 +245,20 @@ impl<C: ImportCheckRun> ImportReport<C> {
     }
 }
 
+/// One record of a STEP work instruction. References are file-local entity numbers,
+/// never design IDs. A SET is reported in entity-number order, without implying precedence.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepTaskRecord {
+    pub id: u64,
+    pub kind: String,
+    pub text: BTreeMap<String, String>,
+    pub references: BTreeMap<String, Vec<u64>>,
+    /// Marks a link out of a loop back into its body, or a cycle without such a link.
+    pub cycle: Option<String>,
+    /// What could not be followed from this record.
+    pub issues: Vec<String>,
+}
+
 /// What a STEP import read: its bodies, product tree, warnings and the file's header. `B` is the
 /// kernel's body and `C` its check of the parts ([`ImportCheckRun`]).
 #[derive(Clone, Debug)]
@@ -247,6 +270,11 @@ pub struct StepImport<B, C> {
     pub warnings: Vec<String>,
     /// The same, by kind and part, with what came in of the file's parts: for a summary in words.
     pub report: ImportReport<C>,
+    /// The shapes of each part the file gives several of, with those it names as alternatives
+    /// left out; empty for a file that names none.
+    pub representations: Vec<PartShape>,
+    /// Work instructions as supplied, for inspection only. Empty for other imports.
+    pub step_tasks: Vec<StepTaskRecord>,
     /// FILE_SCHEMA (e.g. `AUTOMOTIVE_DESIGN`, `CONFIG_CONTROL_DESIGN`, `AP242_…`).
     pub schema: String,
     /// FILE_NAME originating system.
@@ -271,6 +299,56 @@ pub struct StepImport<B, C> {
     pub authorization: String,
 }
 
+/// Every node of the product tree `tree`, level by level.
+pub fn nodes(tree: &[StepNode]) -> Vec<&StepNode> {
+    let mut out: Vec<&StepNode> = tree.iter().collect();
+    let mut at = 0;
+    while let Some(node) = out.get(at) {
+        out.extend(&node.children);
+        at += 1;
+    }
+    out
+}
+
+impl<B, C> StepImport<B, C> {
+    /// Whether a design that kept the product tree `saved` of its import of the same file holds the
+    /// parts the file gives several shapes of in other shapes than this import: a body for each
+    /// shape, as before alternatives were read, or a mesh whose exact shape could not be read then.
+    /// A tree from before [`StepNode::items`] does not say, and a design that kept no tree is older
+    /// still, so both count as other shapes.
+    pub fn chose_other_shapes_than(&self, saved: &[StepNode]) -> bool {
+        if self.representations.is_empty() {
+            return false;
+        }
+        let shown: BTreeSet<u64> = self.representations.iter().flat_map(|s| s.items.iter().copied()).collect();
+        let held = |tree: &[StepNode]| -> Vec<Vec<u64>> {
+            let mut held: Vec<Vec<u64>> = nodes(tree).iter().map(|n| n.items.iter().copied().filter(|item| shown.contains(item)).collect()).collect();
+            held.iter_mut().for_each(|items| items.sort_unstable());
+            held.retain(|items| !items.is_empty());
+            held
+        };
+        let unlisted = saved.is_empty() || nodes(saved).iter().any(|n| n.items.len() != n.bodies.len());
+        unlisted || held(saved) != held(&self.tree)
+    }
+}
+
+/// One shape of a part the file gives several shapes of, such as its exact solid and a mesh of it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartShape {
+    /// The part's `PRODUCT_DEFINITION` (entity id): the same for each of its shapes.
+    pub definition: u64,
+    /// The part's name in the file.
+    pub part: String,
+    /// The shape's own name in the file (`LOD_1`); empty when it has none.
+    pub name: String,
+    /// It holds triangles only, no exact geometry.
+    pub tessellated: bool,
+    /// The part's bodies were read from it; `false`: it was left out.
+    pub used: bool,
+    /// The STEP items its bodies are read from.
+    pub items: Vec<u64>,
+}
+
 /// A body read from a STEP file. `B` is the kernel's body.
 #[derive(Clone, Debug)]
 pub struct ImportedBody<B> {
@@ -278,6 +356,10 @@ pub struct ImportedBody<B> {
     pub source_item: u64,
     /// Original STEP face entity of each kernel face, including seam pieces.
     pub face_origin: Vec<u64>,
+    /// The number each kernel face has when the body's shells are taken in the order the file
+    /// lists them, where the body has them in another one (a hollow of a surface model comes after
+    /// every solid's outer shell). A design names an import's faces by these numbers.
+    pub face_numbers: Option<Vec<usize>>,
     /// Solid name (the brep's label), else the product name.
     pub name: String,
     /// Original face label shared by every imported face, when meaningful and unambiguous.
@@ -385,7 +467,20 @@ impl<B> ImportHeals<B> {
             if let Some(b) = bodies.get_mut(h.index) {
                 b.body = h.body.clone();
                 b.face_origin.clone_from(&h.face_origin);
+                b.face_numbers = b.face_numbers.take().and_then(|n| h.face_source.iter().map(|&f| n.get(f).copied()).collect());
             }
         }
     }
+}
+
+/// Where a kernel keeps the imports it converted between runs, and who computed them: the
+/// application's store (the folder of its cached imports and the model cache's identity), which
+/// the kernel asks for bytes by key. Plain bytes in and out, so a build with no kernel names it too.
+pub trait ImportStore: Send + Sync {
+    /// Who computes what this store keeps: an entry is found only by the same identity.
+    fn identity(&self) -> &str;
+    /// The bytes kept under `key` (64 lowercase hex digits), if any.
+    fn read(&self, key: &str) -> Option<Vec<u8>>;
+    /// Keep `bytes` under `key`; a failure is only an import read again next time.
+    fn write(&self, key: &str, bytes: &[u8]);
 }

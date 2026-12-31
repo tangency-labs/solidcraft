@@ -510,7 +510,9 @@ fn a_live_gesture_projects_a_face_sketchs_links_once() {
 }
 
 /// A dragged fit point of a spline whose tangent handles nobody turned keeps it the natural
-/// curve: its handles follow (#6502). A turned handle stays where it was put.
+/// curve: its handles follow (#6502). Once a handle is turned, a dragged fit point carries both
+/// ends of its own tangent guide (an interior point's two arms, an end point's one) at the same
+/// offsets, so the curve keeps its shape there; the other fit points keep their handles.
 #[test]
 fn untouched_spline_handles_follow_a_dragged_fit_point() {
     let mut s = Session::default();
@@ -538,16 +540,41 @@ fn untouched_spline_handles_follow_a_dragged_fit_point() {
     for (h, n) in handles.iter().zip(&natural) {
         assert!(sk.points[*h].pos.dist(*n) < 1e-6, "an untouched handle follows the curve");
     }
-    // Turn the last handle; dragging a fit point now leaves every handle where it is.
+    // Turn the last handle: the spline is no longer the natural curve.
     let turned = sk.points[handles[3]].id.clone();
     let from = sk.points[handles[3]].pos;
     run(&mut s, "sketch.drag", json!({"entity": turned, "from": [from.x, from.y], "to": [from.x + 2.0, from.y + 3.0]}));
-    let before: Vec<_> = handles.iter().map(|h| sketch_of(&s).points[*h].pos).collect();
-    run(&mut s, "sketch.drag", json!({"entity": name, "from": [11, 10], "to": [12, 11], "live": true}));
-    let sk = sketch_of(&s);
-    for (h, b) in handles.iter().zip(&before) {
-        assert!(sk.points[*h].pos.dist(*b) < 1e-6, "a turned spline keeps its handles");
+    // Each tangent guide as shown: its fit point, and its handle and mirrored ends from there.
+    let guides = |s: &Session| {
+        let sk = sketch_of(s);
+        let ci = sk.curve_index(&id).expect("the spline");
+        crate::view::spline_tangent_guides(&sk, ci).iter().map(|g| (g.fit, g.handle - g.fit, g.mirror - g.fit)).collect::<Vec<_>>()
+    };
+    // An interior fit point (two arms) live, then the end point with the turned handle (one arm).
+    for (k, by, live) in [(1, cad_values::Vec2::new(1.0, 1.0), true), (3, cad_values::Vec2::new(1.0, -2.0), false)] {
+        let before = guides(&s);
+        let (at, point) = (before[k].0, sketch_of(&s).points[pts[k]].id.clone());
+        let to = at + by;
+        run(&mut s, "sketch.drag", json!({"entity": point, "from": [at.x, at.y], "to": [to.x, to.y], "live": live}));
+        let after = guides(&s);
+        assert!(after[k].0.dist(to) < 1e-6, "the fit point follows the cursor: {:?}", after[k].0);
+        for (j, (b, a)) in before.iter().zip(&after).enumerate() {
+            assert!(a.1.dist(b.1) < 1e-6 && a.2.dist(b.2) < 1e-6, "fit point {j}'s guide keeps both arms after dragging {k}: {b:?} -> {a:?}");
+            if j != k {
+                assert!(a.0.dist(b.0) < 1e-6, "fit point {j} stays where it is");
+            }
+        }
     }
+    // A fit point on a fixed line, dragged off it, slides along the line: its handle goes along.
+    run(&mut s, "sketch.line", json!({"points": [[-10, 0], [10, 0]], "ids": ["rail"], "infer": false}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["rail.start", "rail.end"]}));
+    let first = sketch_of(&s).points[pts[0]].id.clone();
+    run(&mut s, "sketch.constraint.coincident", json!({"a": first, "b": "rail"}));
+    let before = guides(&s);
+    run(&mut s, "sketch.drag", json!({"entity": first, "from": [0, 0], "to": [5, 3]}));
+    let after = guides(&s);
+    assert!(after[0].0.dist(cad_values::Vec2::new(5.0, 0.0)) < 1e-6, "the fit point slides along the line: {:?}", after[0].0);
+    assert!(after[0].1.dist(before[0].1) < 1e-6, "its handle keeps its arm: {:?} -> {:?}", before[0], after[0]);
 }
 
 /// #4069: dragging one member of a group, a point or a curve, live or not, moves the whole group
@@ -576,4 +603,28 @@ fn dragging_one_member_of_a_group_moves_the_whole_group_rigidly() {
         let start = pt(&s, "l1.start");
         assert!((start.x - 10.0).det_hypot(start.y - 5.0) > 1.0, "{entity}: the group moved");
     }
+}
+
+/// #33881: a circle and a small circle on it, both in a 9x circular pattern (a few hundred
+/// unknowns), its small circle's centre dragged 3 degrees round and 0.1 mm off the big circle
+/// in one live frame. The frame's dense arithmetic was charged one work unit an operation, so
+/// the cursor correction ran out of the frame's work inside its first step and the point did
+/// not move (`reached` 0, no retry). It reaches the circle as the same step does not live.
+#[test]
+fn a_live_frame_of_a_patterned_circle_on_a_circle_moves_its_point() {
+    let mut s = Session::default();
+    for (c, p) in [
+        ("sketch.create", json!({"plane": "XY"})),
+        ("sketch.circle.center", json!({"center": [0, 0], "radius": 9})),
+        ("sketch.circle.center", json!({"center": [0, 9], "radius": 2.6})),
+        ("sketch.constraint.coincident", json!({"a": "c2.center", "b": "c1"})),
+        ("sketch.dimension", json!({"entities": ["c1"], "value": 18})),
+        ("sketch.dimension", json!({"entities": ["c2"], "value": 5.2})),
+        ("sketch.pattern.circular", json!({"entities": ["c1", "c2", "origin"], "center": "origin", "count": 9, "angle": 360})),
+    ] {
+        run(&mut s, c, p);
+    }
+    let r = run(&mut s, "sketch.drag", json!({"entity": "c2.center", "to": [-0.48, 9.09], "live": true}));
+    let reached = r["reached"].as_f64().unwrap_or(0.0);
+    assert!(reached > 0.9, "the live frame reached {reached}: {r}");
 }
