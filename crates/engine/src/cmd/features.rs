@@ -2199,6 +2199,12 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
     // removed lands on a neighbour, and a script sees that here, at the step that did it (#31962).
     let picks = if existing { Vec::new() } else { edge_picks(s, id) };
     let warning = [warning, off_edge_warning(&picks)].into_iter().flatten().reduce(|a, b| format!("{a} {b}"));
+    // A join is asked to add to its target, so an extra body beside it is one to look at, not only
+    // to know of as a cut's pieces are: a script that goes on with the target alone leaves it out,
+    // and `run` prints warnings and no notes (#45011).
+    let joins = s.doc.feature(id).and_then(solidcraft_doc::feature_operation) == Some(solidcraft_doc::Operation::Join);
+    let extra = split.as_ref().filter(|_| joins).map(|split| format!("the join left more than one body. {split}"));
+    let warning = [warning, extra].into_iter().flatten().reduce(|a, b| format!("{a}; {b}"));
     let picks = picks
         .into_iter()
         .map(|p| crate::schema::features::PickedEdge {
