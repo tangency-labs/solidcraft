@@ -7,6 +7,7 @@
 use std::collections::BTreeSet;
 
 use solidcraft_doc::{Feature, FeatureKind, PlaneRef};
+use solidcraft_geom::prelude::*;
 
 use crate::Session;
 
