@@ -167,7 +167,13 @@ fn has_decimal_commas(line: &str) -> bool {
     let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
     let decimal = |field: &str| match field.split_once(',') {
         None => true,
-        Some((whole, fraction)) => !field.contains('.') && !fraction.contains(',') && digit(whole.chars().last()) && digit(fraction.chars().next()),
+        Some((whole, fraction)) => {
+            // `1e2,3` is two numbers: with a point there it would be none.
+            !field.contains('.')
+                && digit(whole.chars().last())
+                && digit(fraction.chars().next())
+                && field.replacen(',', ".", 1).parse::<f64>().is_ok()
+        }
     };
     line.contains(',') && fields().count() >= 3 && fields().all(decimal)
 }
@@ -316,6 +322,9 @@ mod tests {
             let c = read_point_cloud(text.as_bytes(), "a.xyz", 1.0, DEFAULT_MAX_POINTS).unwrap();
             assert_eq!(c.origin, Vec3::new(1.0, 2.0, 3.0), "{text:?}");
         }
+        // No number takes a decimal mark after its exponent, so that comma parts two numbers.
+        let c = read_point_cloud(b"1e2,3 4 5\n", "a.xyz", 1.0, DEFAULT_MAX_POINTS).unwrap();
+        assert_eq!(c.origin, Vec3::new(100.0, 3.0, 4.0));
     }
 
     #[test]
