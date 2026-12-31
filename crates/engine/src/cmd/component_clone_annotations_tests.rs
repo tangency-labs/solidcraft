@@ -56,6 +56,41 @@ fn near(a: Vec3, b: [f64; 3]) {
     assert!(a.dist(Vec3::new(b[0], b[1], b[2])) < 1e-6, "{a:?} != {b:?}");
 }
 
+/// A dimension of `kind` on `plane`.
+fn dimension(s: &mut Session, plane: u64, kind: &str, on: Value) {
+    run(s, "sketch.dimension", json!({"sketch": plane, "entities": on, "type": kind, "text_at": [-20, 4]}));
+}
+
+/// The dimensions of `component` as they measure now: the name of the plane and the text of each.
+fn measured(s: &mut Session, component: u64) -> Vec<(String, String)> {
+    let listed = run(s, "annotation.list", json!({}));
+    let items = listed["items"].as_array().unwrap().iter().filter(|i| i["kind"] == "dimension" && i["component"] == component);
+    let of = |i: &Value| {
+        let plane = s.doc.annotations.plane(i["plane"].as_u64().unwrap()).unwrap();
+        (plane.name.clone(), i["text"].as_str().unwrap().to_string())
+    };
+    items.map(of).collect()
+}
+
+/// The hole of [`plate`], 12 mm wide at (20, 20) of the part.
+fn hole(s: &mut Session, part: u64, body: &str) {
+    run(s, "component.activate", json!({"component": part}));
+    let hole = json!({"radius": 6, "height": 20, "base": [20, 20, -5], "axis": "Z", "operation": "cut", "targets": [body], "name": "Hole"});
+    run(s, "solid.cylinder", hole);
+    run(s, "component.activate", json!({"component": 0}));
+}
+
+/// Where the first circle of the sketch of `plane` is drawn.
+fn circle_at(s: &Session, plane: &AnnotationPlane) -> Vec3 {
+    let now = crate::cmd::annotation::plane_now(s, plane);
+    let centre = now.sketch.curves.iter().find_map(|curve| match curve.kind {
+        solidcraft_sketch::CurveKind::Circle { c, .. } => now.sketch.point(c),
+        _ => None,
+    });
+    let frame = s.doc.annotation_plane_frame(&s.doc.evaluation_values(), &s.model.state(), plane).unwrap();
+    frame.to_world(centre.unwrap())
+}
+
 /// Every annotation of the design is found on the model, and no letter is missing or repeated.
 fn all_found(s: &mut Session, count: usize) {
     let listed = run(s, "annotation.list", json!({}));
@@ -157,14 +192,17 @@ fn a_copy_takes_the_annotations_of_the_parts_inside_it_and_of_a_body_from_outsid
     run(&mut s, "component.activate", json!({"component": 0}));
     let front = plane(&mut s, part, "Front", json!({"view": "front"}));
     datum(&mut s, front, "A", json!({"face": [1, 1, 0]}));
+    dimension(&mut s, front, "vertical", json!([{"vertex": [0, 0, 0], "body": "Cube"}, {"vertex": [0, 0, 2], "body": "Cube"}]));
     let reply = run(&mut s, "component.paste_new", json!({"component": part, "translate": [20, 0, 0]}));
     assert_eq!((&reply["frozen_bodies"], &reply["notices"]), (&json!(["Cube"]), &json!([])), "{reply}");
-    all_found(&mut s, 2);
+    all_found(&mut s, 4);
+    let new = reply["component"].as_u64().unwrap();
+    assert_eq!(measured(&mut s, new), [("Front".to_string(), "2".to_string())]);
     near(picks(&s.doc.annotations.planes[1])[0].1, [21.0, 1.0, 0.0]);
 }
 
-/// What is on another part's body has nothing to be on in the copy, and a plane's dimensions are not copied: both stay,
-/// and the reply says so. The rest is copied.
+/// What is on another part's body, or measures to it, has nothing to be on in the copy: it stays, and the reply says so.
+/// So does a datum on such a dimension. The rest is copied.
 #[test]
 fn a_copy_names_the_annotations_that_stay_with_the_original() {
     let mut s = Session::default();
@@ -176,8 +214,9 @@ fn a_copy_names_the_annotations_that_stay_with_the_original() {
     frame(&mut s, front, "flatness", [330, 20, 8], &[]);
     let side = plane(&mut s, part, "Far side", json!({"face": [330, 20, 8]}));
     run(&mut s, "note.add", json!({"anchor": [30, 20, 8], "text": "Deburr", "plane": side}));
-    let corners = json!([{"vertex": [0, 0, 0], "body": "P"}, {"vertex": [0, 0, 8], "body": "P"}]);
-    run(&mut s, "sketch.dimension", json!({"sketch": front, "entities": corners, "type": "vertical", "text_at": [-20, 4]}));
+    dimension(&mut s, front, "vertical", json!([{"vertex": [0, 0, 0], "body": "P"}, {"vertex": [0, 0, 8], "body": "P"}]));
+    dimension(&mut s, front, "horizontal", json!([{"vertex": [60, 0, 8], "body": "P"}, {"vertex": [300, 0, 8], "body": "Far"}]));
+    datum(&mut s, front, "C", json!({"dimension": "k2"}));
 
     let reply = run(&mut s, "component.paste_new", json!({"component": part, "translate": [0, 60, 0]}));
     let new = reply["component"].as_u64().unwrap();
@@ -186,12 +225,14 @@ fn a_copy_names_the_annotations_that_stay_with_the_original() {
         stays("annotation plane Far side, with what is on it,"),
         stays("datum B on Front"),
         stays(&format!("the {} frame on Front", solidcraft_geom::gdt::Characteristic::Flatness.text())),
-        "the dimensions on Front stay with the original: a copy does not take them".to_string(),
+        stays("dimension k2 on Front"),
+        stays("datum C on Front"),
     ];
     want.sort();
     assert_eq!(reply["notices"], json!(want), "{reply}");
     let copy = planes(&s, new);
     assert_eq!((copy.len(), copy[0].datums.len(), copy[0].frames.len()), (1, 1, 0));
+    assert_eq!(measured(&mut s, new), [("Front".to_string(), "8".to_string())]);
     let note = s.doc.notes.iter().find(|n| n.component == new).unwrap();
     assert_eq!((note.text.as_str(), note.plane), ("Deburr", None));
 }
@@ -214,4 +255,228 @@ fn a_part_pasted_into_another_design_keeps_its_annotations() {
     near(target.doc.notes[0].anchor, [130.0, 20.0, 8.0]);
     let standard = |s: &Session, component: u64| s.doc.annotations.standard_in_use(component, &s.doc.units);
     assert_eq!(standard(&target, copy.component), standard(&s, part));
+}
+
+/// Datum B is on another part, so it stays: the copied frame that names it is named too. Datum C was deleted, so the
+/// original's frame misses it as the copy's does: no notice.
+#[test]
+fn a_copied_frame_whose_datum_stays_is_named() {
+    let mut s = Session::default();
+    let (part, _) = plate(&mut s, "Plate", "P", 0);
+    plate(&mut s, "Other", "Far", 300);
+    let front = plane(&mut s, part, "Front", json!({"view": "front"}));
+    datum(&mut s, front, "A", json!({"face": [30, 20, 0]}));
+    datum(&mut s, front, "B", json!({"face": [330, 20, 0]}));
+    datum(&mut s, front, "C", json!({"face": [0, 20, 4]}));
+    frame(&mut s, front, "surface_profile", [30, 20, 8], &["A", "B"]);
+    frame(&mut s, front, "surface_profile", [60, 20, 4], &["A", "C"]);
+    let c = s.doc.annotations.datum_lettered(part, "C").unwrap().id;
+    run(&mut s, "annotation.datum.delete", json!({"datum": c}));
+
+    let reply = run(&mut s, "component.paste_new", json!({"component": part, "translate": [0, 60, 0]}));
+    let profile = solidcraft_geom::gdt::Characteristic::SurfaceProfile.text();
+    let want = [
+        "datum B on Front stays with the original: what it is on could not be copied".to_string(),
+        format!("the {profile} frame on Front names datum B, which the copy does not have"),
+    ];
+    assert_eq!(reply["notices"], json!(want), "{reply}");
+    let copy = planes(&s, reply["component"].as_u64().unwrap());
+    assert_eq!((copy[0].datums.len(), copy[0].frames.len()), (1, 2));
+}
+
+/// Fill the design up to `planes` annotation planes and `notes` notes of its own.
+fn fill(s: &mut Session, planes: usize, notes: usize) {
+    plane(s, 0, "Own", json!({"view": "front"}));
+    run(s, "note.add", json!({"anchor": [0, 0, 0], "text": "Own"}));
+    let (own, note) = (s.doc.annotations.planes.last().unwrap().clone(), s.doc.notes.last().unwrap().clone());
+    let doc = s.doc_mut();
+    while doc.annotations.planes.len() < planes {
+        let id = doc.allocate_id().unwrap();
+        doc.annotations.planes.push(AnnotationPlane { id, ..own.clone() });
+    }
+    while doc.notes.len() < notes {
+        let id = doc.new_object_id().unwrap();
+        doc.notes.push(solidcraft_doc::notes::Note { id, ..note.clone() });
+    }
+}
+
+/// A design holds 1,000 annotation planes and 1,000 notes. With room for one more of each, a part is pasted with
+/// the first of its planes and notes, and the reply counts the rest.
+#[test]
+fn annotations_past_the_limit_of_a_design_stay_and_the_part_is_pasted() {
+    let mut s = Session::default();
+    let (part, _) = plate(&mut s, "Plate", "P", 0);
+    for name in ["First", "Second", "Third"] {
+        plane(&mut s, part, name, json!({"view": "front"}));
+    }
+    for text in ["One", "Two"] {
+        run(&mut s, "note.add", json!({"anchor": [30, 20, 8], "text": text, "component": part}));
+    }
+    fill(&mut s, 999, 999);
+    let reply = run(&mut s, "component.paste_new", json!({"component": part, "translate": [0, 60, 0]}));
+    let want = [
+        "1 note stays with the original: a design has at most 1000 notes",
+        "2 annotation planes stay with the original: a design has at most 1000 annotation planes",
+    ];
+    let mut notices: Vec<String> = serde_json::from_value(reply["notices"].clone()).unwrap();
+    notices.sort();
+    assert_eq!(notices, want, "{reply}");
+    let new = reply["component"].as_u64().unwrap();
+    let names: Vec<String> = planes(&s, new).into_iter().map(|p| p.name).collect();
+    let notes: Vec<&str> = s.doc.notes.iter().filter(|n| n.component == new).map(|n| n.text.as_str()).collect();
+    assert_eq!((names, notes), (vec!["First".to_string()], vec!["One"]));
+    assert_eq!((s.doc.annotations.planes.len(), s.doc.notes.len()), (1000, 1000));
+}
+
+/// #44672: Break Link brings in a linked part's datum, frame and the plane on its top on the part's body, also when the
+/// body was renamed in this design first.
+#[test]
+fn break_link_keeps_the_annotations_of_a_part_whose_body_was_renamed_here() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-annotation-rename-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("bracket.sc");
+    let mut part = Session::default();
+    let (inner, _) = plate(&mut part, "Bracket", "Plate", 0);
+    let front = plane(&mut part, inner, "Front", json!({"view": "front"}));
+    plane(&mut part, inner, "Top", json!({"face": [30, 20, 8]}));
+    datum(&mut part, front, "A", json!({"face": [30, 20, 0]}));
+    frame(&mut part, front, "flatness", [30, 20, 8], &[]);
+    run(&mut part, "file.save", json!({"path": path}));
+    for renamed in [None, Some("Base")] {
+        let mut s = Session::default();
+        let linked = run(&mut s, "component.insert_design", json!({"path": path, "name": "Linked"}))["component"].as_u64().unwrap();
+        if let Some(name) = renamed {
+            run(&mut s, "body.rename", json!({"body": "Plate", "name": name}));
+        }
+        let reply = run(&mut s, "component.break_link", json!({"component": linked}));
+        assert_eq!(reply["history"], true, "{renamed:?}: {reply}");
+        all_found(&mut s, 2);
+        let listed = run(&mut s, "annotation.plane.list", json!({}));
+        assert!(listed["planes"].as_array().unwrap().iter().all(|p| p["status"] == "ok"), "{renamed:?}: {listed}");
+        let body = renamed.unwrap_or("Plate");
+        let on: Vec<String> = s.doc.annotations.planes.iter().flat_map(|p| picks(p).into_iter().map(|(b, _)| b)).collect();
+        assert_eq!(on, [body, body], "{renamed:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Break Link into a design with no room for the note of a part inside the linked one: the history comes in, the note
+/// stays, and the reply says so.
+#[test]
+fn break_link_brings_the_history_in_where_a_note_has_no_room() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-annotation-limit-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("part.sc");
+    let mut part = Session::default();
+    let (inner, _) = plate(&mut part, "Inner", "P", 0);
+    run(&mut part, "note.add", json!({"anchor": [30, 20, 8], "text": "Deburr", "component": inner}));
+    run(&mut part, "file.save", json!({"path": path}));
+    for (notes, arrives) in [(999, true), (1000, false)] {
+        let mut s = Session::default();
+        let linked = run(&mut s, "component.insert_design", json!({"path": path, "name": "Part"}))["component"].as_u64().unwrap();
+        fill(&mut s, 1, notes);
+        let reply = run(&mut s, "component.break_link", json!({"component": linked}));
+        assert_eq!(reply["history"], true, "{notes} notes: {reply}");
+        let said = reply["notices"].to_string().contains("1 note stays with the original: a design has at most 1000 notes");
+        assert_eq!((s.doc.notes.iter().any(|n| n.text == "Deburr"), said), (arrives, !arrives), "{notes} notes: {reply}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The trace of an origin plane is copied by whatever name it was projected, and so are all bodies of a feature of the
+/// part.
+#[test]
+fn a_copy_has_what_was_projected_from_an_origin_plane_or_a_feature() {
+    for of in [json!({"plane": "XZ"}), json!({"plane": "xz"}), json!({"plane": "front"}), json!({"plane": "Top"}), json!({"feature": "Slab"})] {
+        let mut s = Session::default();
+        let part = run(&mut s, "component.create", json!({"name": "Plate", "parent": 0, "grounded": false}))["component"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 8, "body_name": "P", "operation": "new", "name": "Slab"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let side = plane(&mut s, part, "Side", json!({"view": "right"}));
+        run(&mut s, "sketch.project", json!({"sketch": side, "refs": [of.clone()]}));
+        let reply = run(&mut s, "component.paste_new", json!({"component": part, "translate": [0, 60, 0]}));
+        let [original, copy] = [part, reply["component"].as_u64().unwrap()].map(|c| planes(&s, c)[0].sketch.clone());
+        assert_eq!((original.links.len(), copy.links.len()), (1, 1), "{of}: {reply}");
+        assert_eq!(copy.curves.len(), original.curves.len(), "{of}");
+    }
+}
+
+/// The plate's height on a plane for a view, and the width of its hole on a plane on its top, each with a datum or a frame
+/// on it. The copy's measure the copy, are drawn on it, and follow it alone when it is changed.
+#[test]
+fn a_copy_has_its_own_dimensions_and_what_is_on_them() {
+    let mut s = Session::default();
+    let (part, _) = plate(&mut s, "Plate", "P", 0);
+    hole(&mut s, part, "P");
+    let front = plane(&mut s, part, "Front", json!({"view": "front"}));
+    let top = plane(&mut s, part, "Top", json!({"face": [50, 20, 8]}));
+    dimension(&mut s, front, "vertical", json!([{"vertex": [0, 0, 0], "body": "P"}, {"vertex": [0, 0, 8], "body": "P"}]));
+    dimension(&mut s, top, "diameter", json!([{"edge": [26, 20, 8], "body": "P"}]));
+    datum(&mut s, front, "A", json!({"face": [30, 20, 0]}));
+    datum(&mut s, front, "B", json!({"dimension": "k1"}));
+    let params = json!({"plane": top, "controls": {"dimension": "k1"}, "at": [30, 20], "characteristic": "position", "tolerance_mm": 0.05,
+                        "diameter": true, "datums": [{"letters": "A"}]});
+    run(&mut s, "annotation.frame.add", params);
+    all_found(&mut s, 5);
+    let sizes = |height: &str| [("Front".to_string(), height.to_string()), ("Top".to_string(), "⌀12".to_string())];
+    assert_eq!(measured(&mut s, part), sizes("8"));
+    let original = planes(&s, part);
+    near(circle_at(&s, &original[1]), [20.0, 20.0, 8.0]);
+
+    let reply = run(&mut s, "component.paste_new", json!({"component": part, "translate": [0, 60, 0]}));
+    assert_eq!(reply["notices"], json!([]), "{reply}");
+    let new = reply["component"].as_u64().unwrap();
+    all_found(&mut s, 10);
+    assert_eq!((planes(&s, part), measured(&mut s, part), measured(&mut s, new)), (original.clone(), sizes("8").to_vec(), sizes("8").to_vec()));
+    let copy = planes(&s, new);
+    for (plane, was) in copy.iter().zip(&original) {
+        let bodies = plane.sketch.linked_bodies();
+        assert!(!bodies.is_empty() && bodies.iter().all(|body| *body != "P"), "{}: {bodies:?}", plane.name);
+        let on = |plane: &AnnotationPlane| -> Vec<bool> {
+            let datums = plane.datums.iter().map(|d| &d.controls).chain(plane.frames.iter().map(|f| &f.controls));
+            datums.map(|on| matches!(on, ModelControls::Dimension { constraint } if constraint == "k1")).collect()
+        };
+        assert_eq!(on(plane), on(was), "{}", plane.name);
+    }
+    near(circle_at(&s, &copy[1]), [20.0, 80.0, 8.0]);
+
+    // A copy of the copy, and the copy alone made 12 mm high.
+    let again = run(&mut s, "component.paste_new", json!({"component": new, "translate": [0, 60, 0]}))["component"].as_u64().unwrap();
+    near(circle_at(&s, &planes(&s, again)[1]), [20.0, 140.0, 8.0]);
+    let copied_box = s.doc.features.iter().find(|f| f.component == new).unwrap().name.clone();
+    run(&mut s, "timeline.edit", json!({"feature": copied_box, "set": {"height": 12}}));
+    assert_eq!([part, new, again].map(|c| measured(&mut s, c)[0].1.clone()), ["8", "12", "8"]);
+
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    reopened.refresh();
+    all_found(&mut reopened, 15);
+    assert_eq!(measured(&mut reopened, new), sizes("12"));
+    run(&mut s, "component.delete", json!({"component": part}));
+    all_found(&mut s, 10);
+}
+
+/// Into a parent that lies on its side: the dimensions on a plane for a view and on a plane on a face measure the copy
+/// and lie on it.
+#[test]
+fn a_turned_copy_has_its_dimensions() {
+    let mut s = Session::default();
+    let (part, _) = plate(&mut s, "Plate", "P", 0);
+    hole(&mut s, part, "P");
+    let turned = run(&mut s, "component.create", json!({"name": "Turned", "parent": 0, "grounded": false}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let turn = json!({"occurrence": turned["occurrence"], "space": "world", "axis": [1, 0, 0], "angle": "90 deg", "origin": [0, 0, 0]});
+    run(&mut s, "occurrence.move", turn);
+    let front = plane(&mut s, part, "Front", json!({"view": "front"}));
+    let top = plane(&mut s, part, "Top", json!({"face": [50, 20, 8]}));
+    dimension(&mut s, front, "horizontal", json!([{"vertex": [0, 0, 0], "body": "P"}, {"vertex": [60, 0, 0], "body": "P"}]));
+    dimension(&mut s, top, "diameter", json!([{"edge": [26, 20, 8], "body": "P"}]));
+    dimension(&mut s, top, "aligned", json!([{"vertex": [0, 0, 8], "body": "P"}, {"vertex": [0, 40, 8], "body": "P"}]));
+    let reply = run(&mut s, "component.paste_new", json!({"component": part, "parent": turned["component"]}));
+    assert_eq!(reply["notices"], json!([]), "{reply}");
+    let new = reply["component"].as_u64().unwrap();
+    let want = [("Front", "60"), ("Top", "⌀12"), ("Top", "40")].map(|(plane, text)| (plane.to_string(), text.to_string()));
+    assert_eq!((measured(&mut s, part), measured(&mut s, new)), (want.to_vec(), want.to_vec()));
+    // The turn takes (x, y, z) to (x, -z, y).
+    near(circle_at(&s, &planes(&s, new)[1]), [20.0, -8.0, 20.0]);
+    all_found(&mut s, 6);
 }

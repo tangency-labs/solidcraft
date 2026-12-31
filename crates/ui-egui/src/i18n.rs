@@ -240,6 +240,15 @@ fn translated_detail(locale: Locale, text: &str, id: &str) -> Option<String> {
     Some(format!("{before}{}{after}", locale.text(id)))
 }
 
+/// Only the hint after the body's name is translated. The name itself may be
+/// identical to the English hint, and the kernel's explanation follows it.
+fn tessellation_hint(locale: Locale, text: &str) -> Option<String> {
+    let id = "diagnostic.body_tessellation_failed";
+    let english = Locale::new(&ENGLISH).text(id);
+    let (body, reason) = text.split_once(&format!(" — {english}"))?;
+    Some(format!("{} — {}{reason}", locale.given_name(body), locale.text(id)))
+}
+
 /// An airfoil error ends in the hint. The filename may itself contain the same words.
 fn airfoil_binary_hint(locale: Locale, text: &str) -> Option<String> {
     let id = "diagnostic.airfoil_binary_file";
@@ -501,10 +510,15 @@ fn mutual_trim_extension_gap(locale: Locale, text: &str) -> Option<String> {
     changed.then(|| parts.join("; "))
 }
 
-/// A Shell's note of a wall that runs out thin beside its opening (`doc::thin_wall_notice`),
-/// wherever it stands in `text`.
-fn thin_wall_beside_round(locale: Locale, text: &str) -> Option<String> {
-    let id = "diagnostic.shell_thin_beside_round";
+/// A Shell's notes of a wall that runs out thin beside its opening (`doc::thin_wall_notice`) and of metal
+/// over it (`doc::over_opening_notice`), wherever they stand in `text`: it can have both.
+fn shell_opening_notes(locale: Locale, text: &str) -> Option<String> {
+    let thin = shell_opening_note(locale, text, "diagnostic.shell_thin_beside_round");
+    let over = shell_opening_note(locale, thin.as_deref().unwrap_or(text), "diagnostic.shell_metal_over_opening");
+    over.or(thin)
+}
+
+fn shell_opening_note(locale: Locale, text: &str, id: &str) -> Option<String> {
     let english = Locale::new(&ENGLISH).text(id);
     let (start, end) = english.split_once("{point}")?;
     let (before, from) = text.split_once(start)?;
@@ -767,6 +781,9 @@ impl LocaleNames for Locale {
     }
 
     fn diagnostic(self, text: &str) -> String {
+        if let Some(message) = tessellation_hint(self, text) {
+            return message;
+        }
         if let Some(message) = airfoil_binary_hint(self, text) {
             return message;
         }
@@ -884,7 +901,7 @@ impl LocaleNames for Locale {
         if let Some(message) = boundary_turns_back(self, text) {
             return message;
         }
-        if let Some(message) = thin_wall_beside_round(self, text) {
+        if let Some(message) = shell_opening_notes(self, text) {
             return message;
         }
         if let Some(message) = curve_pick_error(self, text) {
@@ -952,6 +969,18 @@ pub fn tr_dyn(text: &str) -> String {
 pub fn tr_name(text: &str) -> String {
     solidcraft_ui_text::locale().given_name(text)
 }
+/// The name SolidCraft gives a drawing's sheet (`Sheet 1`), in the interface language; none for a
+/// name someone typed. Apart from [`default_name`], so a body someone called "Sheet 1" keeps it.
+pub fn default_sheet_name(name: &str) -> Option<String> {
+    let number = split_numbered_prefix(name, "Sheet ")?;
+    Some(tr!("ui.drawing_sheets.default_name", number = number))
+}
+/// A drawing sheet's name as the app shows it. The saved name stays as it is (#28975): files,
+/// scripts and a title block read that one, and so do the fields it is edited in. A sheet someone
+/// called "Body2" keeps that name, so this does not use [`tr_name`].
+pub fn tr_sheet_name(name: &str) -> String {
+    default_sheet_name(name).unwrap_or_else(|| solidcraft_ui_text::bidi::visual(name).into_owned())
+}
 /// A design's own name ([`LocaleNames::design_name`]).
 pub fn tr_design_name(text: &str) -> String {
     solidcraft_ui_text::locale().design_name(text)
@@ -984,6 +1013,9 @@ pub fn tr_engine_error(error: &str) -> String {
     // `EngineError::BadParams` carries `invalid parameters for `<command>`: ` in front.
     let text = error.strip_prefix("invalid parameters for `").and_then(|rest| rest.split_once("`: ")).map_or(error, |(_, text)| text);
     let locale = solidcraft_ui_text::locale();
+    if let Some(message) = tessellation_hint(locale, text) {
+        return message;
+    }
     if let Some(message) = translated_detail(locale, text, "error.emboss_plane_orientation") {
         return message;
     }
@@ -1004,6 +1036,12 @@ pub fn tr_engine_error(error: &str) -> String {
             "This geometry comes after the sketch in the timeline. Choose earlier geometry or use a later sketch.",
             "sketch.error.geometry_later_in_timeline",
         ),
+        ("a half section's cutting line must turn away from its arrows", "diagnostic.cutting_line_half_turn"),
+        ("every leg of an offset section must run the same way as its first one", "diagnostic.cutting_line_legs"),
+        ("`show_cutting_line` is a section view's: no other view has a cutting line", "diagnostic.cutting_line_no_other_view"),
+        ("only a section view has a cutting line to line up", "diagnostic.cutting_line_none_to_line_up"),
+        ("only a full section's straight cutting line can be lined up so far", "diagnostic.cutting_line_only_full_lines_up"),
+        ("`linear` is a radial diameter's", "diagnostic.drawing_dimension_linear_is_radial"),
     ] {
         if text == english {
             return tr_by_id(id).to_string();
@@ -1291,6 +1329,42 @@ mod tests {
     }
 
     #[test]
+    fn body_tessellation_failure_translates_the_hint_and_keeps_the_name_and_reason() {
+        use solidcraft_engine::{doc::ModelBody, kernel, kernel::api::record::Vec3, view};
+
+        install();
+        let _scope = scope("de");
+        let id = "diagnostic.body_tessellation_failed";
+        let english = Locale::for_language("en").text(id);
+        let body = ModelBody::new("Bob's plate".into(), kernel::box_solid(Vec3::ZERO, Vec3::new(2., 3., 4.)).unwrap(), 1);
+        let error = kernel::KernelError::Invalid("can't mesh\nthis face".into());
+        let message = view::tessellation_error(&body, &error);
+        let expected = |hint: &str| format!("Bob's plate — {hint} {}", error.to_string().replace('\n', " "));
+        assert_eq!(message, expected(english));
+        for language in ["de", "ja", "zh", "ko", "vi", "ar", "he"] {
+            let locale = Locale::for_language(language);
+            let translated = locale.text(id);
+            assert_ne!(english, translated, "{language}");
+            assert_eq!(locale.diagnostic(&message), expected(translated));
+        }
+        assert_eq!(super::tr_engine_error(&message), expected(Locale::for_language("de").text(id)));
+    }
+
+    #[test]
+    fn body_tessellation_shows_the_name_in_display_order_even_when_it_matches_the_hint() {
+        install();
+        let id = "diagnostic.body_tessellation_failed";
+        let english = Locale::for_language("en").text(id);
+        for (language, name, displayed) in [("he", "לוח עליון קטן", "קטן עליון לוח"), ("de", english, english)] {
+            let _scope = scope(language);
+            let message = format!("{name} — {english} missing boss boundary");
+            let expected = format!("{displayed} — {} missing boss boundary", Locale::for_language(language).text(id));
+            assert_eq!(super::tr_diagnostic(&message), expected);
+            assert_eq!(super::tr_engine_error(&message), expected);
+        }
+    }
+
+    #[test]
     fn flat_face_thread_hint_is_translated_in_command_and_timeline_errors() {
         install();
         let _scope = scope("de");
@@ -1334,6 +1408,32 @@ mod tests {
             }
             let _scope = scope("es");
             assert_eq!(super::tr_diagnostic(engine), Locale::for_language("es").text(id));
+        }
+    }
+
+    /// The refusals of a cutting line's options and of a linear diameter are in the interface language
+    /// (#32741), alone and after the command's prefix: each is the English text of its catalog message.
+    #[test]
+    fn cutting_line_and_linear_diameter_refusals_are_translated() {
+        install();
+        for (engine, id, command) in [
+            (
+                "`show_cutting_line` is a section view's: no other view has a cutting line",
+                "diagnostic.cutting_line_no_other_view",
+                "drawing.view.edit",
+            ),
+            ("only a section view has a cutting line to line up", "diagnostic.cutting_line_none_to_line_up", "drawing.view.edit"),
+            ("only a full section's straight cutting line can be lined up so far", "diagnostic.cutting_line_only_full_lines_up", "drawing.view.edit"),
+            ("`linear` is a radial diameter's", "diagnostic.drawing_dimension_linear_is_radial", "drawing.dimension.edit"),
+        ] {
+            assert_eq!(Locale::for_language("en").text(id), engine, "{id}");
+            for language in ["de", "ja", "zh", "ko", "vi", "ar", "he"] {
+                let _scope = scope(language);
+                let translated = Locale::for_language(language).text(id);
+                assert_ne!(translated, engine, "{language} {id}");
+                assert_eq!(super::tr_engine_error(engine), translated, "{language} {id}");
+                assert_eq!(super::tr_engine_error(&format!("invalid parameters for `{command}`: {engine}")), translated, "{language} {id}");
+            }
         }
     }
 
@@ -1655,6 +1755,21 @@ mod tests {
             }
         }
         assert!(found.is_empty(), "mojibake in assets/locales:\n{}", found.join("\n"));
+    }
+
+    /// A sheet SolidCraft named is shown in the interface language, and a name someone typed as
+    /// typed. A body or component called "Sheet 1" is not a sheet, so it keeps its name (#28975).
+    #[test]
+    fn default_sheet_names_are_translated_and_typed_ones_are_not() {
+        install();
+        for (language, want) in [("de", "Blatt 2"), ("fr", "Feuille 2"), ("ja", "シート2"), ("en", "Sheet 2"), ("en-GB", "Sheet 2")] {
+            let _language = scope(language);
+            assert_eq!(tr_sheet_name("Sheet 2"), want, "{language}");
+            for typed in ["Sheet", "Sheet A", "Sheet 2b", "sheet 2", "Front plate", "Body2", "Sketch1", "Untitled"] {
+                assert_eq!(tr_sheet_name(typed), typed, "{language}: typed");
+            }
+            assert_eq!(tr_name("Sheet 2"), "Sheet 2", "{language}: a body's name");
+        }
     }
 
     /// A name someone gave is shown in display order, like a catalog message: a multi-word
@@ -2032,6 +2147,23 @@ mod tests {
                 assert_eq!(translated, expected, "{language} {key}");
                 assert!(!translated.contains("also removed") && translated.contains('3'), "{language}: {translated}");
             }
+        }
+    }
+
+    /// #42675: a Shell can say that a wall is thin and that metal stands over the opening. Both notes are
+    /// translated, each with its own place.
+    #[test]
+    fn a_shells_two_opening_notes_are_both_translated() {
+        install();
+        use solidcraft_engine::doc::{over_opening_notice, thin_wall_notice};
+        let message = format!("{}; {}", thin_wall_notice([1.0, 2.0, 3.0].into()), over_opening_notice([-4.0, 5.5, 0.0].into()));
+        assert_eq!(Locale::for_language("en").diagnostic(&message), message);
+        for language in ["ar", "he", "ja", "vi", "zh"] {
+            let locale = Locale::for_language(language);
+            let thin = locale.format("diagnostic.shell_thin_beside_round", &[("point", "[1.000, 2.000, 3.000]")]);
+            let over = locale.format("diagnostic.shell_metal_over_opening", &[("point", "[-4.000, 5.500, 0.000]")]);
+            assert_eq!(locale.diagnostic(&message), format!("{thin}; {over}"), "{language}");
+            assert!(!over.contains("metal stands") && over.contains("5.500"), "{language}: {over}");
         }
     }
 
@@ -3375,6 +3507,8 @@ mod tests {
         // A Cable body's default name (`feature_name.Cable`) keeps its number, so Cable1 and Cable2
         // read apart, and a right-to-left one is put in display order once, as Extrude1 is.
         assert_eq!(fr.given_name("Cable2"), "Câble2");
+        // A move that makes a copy (#41276), apart from one that doesn't.
+        assert_eq!([de.given_name("Copy/Move2"), de.given_name("Move2")], ["Kopieren/Verschieben 2", "Verschieben 2"]);
         assert_eq!(de.given_name("Cable2"), "Kabel 2");
         assert_eq!(Locale::for_language("ja").given_name("Cable2"), "ケーブル2");
         assert_eq!(Locale::for_language("ar").given_name("Cable2"), "2 كابل");

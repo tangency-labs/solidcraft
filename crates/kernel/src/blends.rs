@@ -6,8 +6,8 @@
 //! G2 rounds: [`fillet_g2`], [`fillet_g2_corners`], [`fillet_g2_with_g2_corners_removing`]. Other
 //! sections: [`fillet_two_distances`], [`fillet_chord`]. Varying radii: [`fillet_variable`],
 //! [`fillet_variable_points`], [`fillet_variable_spline`], [`fillet_variable_spline_chain`],
-//! [`fillet_tapered`]. A radius per edge: [`fillet_radii`]. Corners cut off:
-//! [`chamfer_vertices`].
+//! [`fillet_variable_spline_chains`], [`fillet_tapered`]. A radius per edge: [`fillet_radii`].
+//! Corners cut off: [`chamfer_vertices`].
 
 use std::sync::Arc;
 
@@ -197,6 +197,23 @@ pub fn fillet_variable_spline_chain(body: &Body, edges: &[Vec3], start: Vec3, sp
     }
 }
 
+/// Fillet several chains of edges in one blend, each of `chains` with the radius `spline` along the
+/// whole of it from its end nearest `start`: chains that meet at a corner have their rounds joined
+/// there, which one blend after another cannot always do.
+///
+/// # Errors
+/// As [`fillet_variable_spline_chain`], for any of the chains, and an edge in two of them.
+pub fn fillet_variable_spline_chains(body: &Body, chains: &[Vec<Vec3>], start: Vec3, spline: &RadiusSpline) -> Result<Body> {
+    let op = OpKind::Fillet;
+    let ask = |k: &dyn HeldKernel, h: &dyn HeldBody| k.fillet_variable_chains(h, chains, start, spline);
+    if let Some(made) = held_body(body, op, || checks::fillet_variable_chains(chains, start, spline), ask) {
+        return made;
+    }
+    match which(op) {
+        Which::Solidcore => crate::held_kernel::reran(op.name(), || adapter::fillet_variable_spline_chains(body, chains, start, spline)),
+    }
+}
+
 /// Round the seam at `edges` (a chain of edges between the same two faces) of a body sewn from two
 /// with the rolling ball whose contact with one of the faces follows the hold line `hold`, a
 /// polyline on or near that face from one end of the seam to the other: the face sewn from body
@@ -306,12 +323,15 @@ mod tests {
         let start = Vec3::new(0.0, 0.0, 0.0);
         let want_variable = fillet_variable_spline(&solid, edge[0], start, &law).unwrap();
         let want_chain = fillet_variable_spline_chain(&solid, &edge, start, &law).unwrap();
+        let chains = [edge.to_vec()];
+        let want_chains = fillet_variable_spline_chains(&solid, &chains, start, &law).unwrap();
         let want_tapered = fillet_tapered(&solid, &edge, 2.0).unwrap();
         let want_chord = fillet_chord(&solid, &edge, 3.0).unwrap();
-        let (variable, chain, tapered, chord) = crate::held_kernel::with(Arc::new(LoopbackKernel), || {
+        let (variable, chain, chains, tapered, chord) = crate::held_kernel::with(Arc::new(LoopbackKernel), || {
             (
                 fillet_variable_spline(&held, edge[0], start, &law).unwrap(),
                 fillet_variable_spline_chain(&held, &edge, start, &law).unwrap(),
+                fillet_variable_spline_chains(&held, &chains, start, &law).unwrap(),
                 fillet_tapered(&held, &edge, 2.0).unwrap(),
                 fillet_chord(&held, &edge, 3.0).unwrap(),
             )
@@ -338,6 +358,7 @@ mod tests {
         for (what, got, want) in [
             ("fillet_variable", &variable, &want_variable),
             ("fillet_variable_chain", &chain, &want_chain),
+            ("fillet_variable_chains", &chains, &want_chains),
             ("fillet_tapered", &tapered.0, &want_tapered.0),
             ("fillet_chord", &chord, &want_chord),
             ("fillet_g2", &g2, &want_g2),

@@ -1,1 +1,0 @@
-boolean: a touch between a flat face and a round wall that lies within the tolerance is left out, so a very small face beside a round wall can be pulled past its rim; a few pulls that built before differ in the last digits

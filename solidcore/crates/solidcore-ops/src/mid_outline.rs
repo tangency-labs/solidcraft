@@ -47,6 +47,15 @@ pub enum ClosingWall {
         /// The radius.
         radius: f64,
     },
+    /// A cone.
+    Cone {
+        /// The apex.
+        apex: [f64; 3],
+        /// The axis, pointing from the apex into the cone (any nonzero length).
+        axis: [f64; 3],
+        /// The angle between the axis and the cone's side, radians.
+        half_angle: f64,
+    },
 }
 
 /// A straight edge two closing walls share, from one face of the wall to the other.
@@ -99,9 +108,10 @@ pub fn sides_of(corners: &[[f64; 2]], rims: &[RimPiece], slack: f64) -> Result<V
 }
 
 /// The exact loop of `outline` in the plane of `frame`: every stretch of it that comes from a
-/// cylinder of `walls` is that cylinder's section, a circular arc or an ellipse's exact arcs,
-/// ending where the edges in `edges` cross the plane or on the straight side beside it. `None`
-/// when no stretch is replaced, so the polygon is all that is known.
+/// cylinder or a cone of `walls` is that wall's section, a circular arc or an ellipse's exact
+/// arcs, ending where the edges in `edges` cross the plane or on the straight side beside it; an
+/// outline of flat walls alone, not placed, runs through the points their edges cross it at.
+/// `None` when nothing is replaced, so the polygon is all that is known.
 ///
 /// # Errors
 /// The kernel's refusal ([`crate::Error::Status`]) of fewer than three or too many corners, a
@@ -131,6 +141,15 @@ pub fn exact_outline(
                     axis_point: vec(axis_point),
                     axis: vec(axis),
                     radius,
+                },
+                ClosingWall::Cone {
+                    apex,
+                    axis,
+                    half_angle,
+                } => KernelClosingWall::Cone {
+                    apex: vec(apex),
+                    axis: vec(axis),
+                    half_angle,
                 },
             })
             .collect();
