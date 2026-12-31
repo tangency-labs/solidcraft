@@ -1709,13 +1709,15 @@ fn project_operands_with(s: &mut Session, p: &Value, cmd: &str, keys: &[&str], e
 
 /// A model's or other sketch's reference among a command's operands (#6348, #25898): an
 /// `{edge: [x,y,z], body?}`, `{vertex: [x,y,z], body?}`, another sketch's `{sketch, curve}` or
-/// `{sketch, point}`, or an origin axis `{axis: X|Y|Z}`.
+/// `{sketch, point}`, an origin axis `{axis: X|Y|Z}`, or an origin or construction plane
+/// `{plane: name or id}`, which stands for the line where it cuts the sketch (#7705).
 pub(crate) fn model_ref(v: &Value) -> bool {
     // Either case, as `source` takes it.
     v.get("edge").is_some()
         || v.get("vertex").is_some()
         || (v.get("sketch").is_some() && (v.get("curve").is_some() || v.get("point").is_some()))
         || v.get("axis").and_then(Value::as_str).is_some_and(|a| matches!(a, "X" | "Y" | "Z"))
+        || v.get("plane").is_some_and(Value::is_string)
 }
 
 /// What takes a point picked in the world into the frame sketch `id` reads the model in: the
@@ -1748,7 +1750,7 @@ fn project_ref(s: &Session, doc: &Document, id: u64, sk: &mut Sketch, v: &Value,
     // An edge of another component's copy follows that copy, as Project does.
     let (src, placement) = pick(s, doc, id, sk, v, cmd, false, PickedIn::Sketch)?;
     let what = src.describe();
-    let wants_curve = v.get("edge").is_some() || v.get("axis").is_some() || v.get("curve").is_some();
+    let wants_curve = ["edge", "axis", "curve", "plane"].iter().any(|key| v.get(*key).is_some());
     let link = if kind == LinkKind::Include
         && let Some(existing) = sk.links.iter().find(|l| {
             l.kind == LinkKind::Include
@@ -1767,8 +1769,8 @@ fn project_ref(s: &Session, doc: &Document, id: u64, sk: &mut Sketch, v: &Value,
     {
         return Ok(wire.id.clone());
     }
-    // An edge, another sketch's curve, or an axis stands for its curve (a point when it is seen end
-    // on), a vertex or another sketch's point for its point.
+    // An edge, another sketch's curve, a plane or an axis stands for its curve (a point when it is
+    // seen end on), a vertex or another sketch's point for its point.
     let curve = if wants_curve { sk.link_curves(&link).first().and_then(|c| sk.curves.get(*c)).map(|c| c.id.clone()) } else { None };
     curve
         .or_else(|| sk.link_points(&link).first().and_then(|q| sk.points.get(*q)).map(|q| q.id.clone()))
