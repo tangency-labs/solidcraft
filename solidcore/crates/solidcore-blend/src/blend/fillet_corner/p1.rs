@@ -2573,6 +2573,12 @@ impl FilletCorner {
                 .ok_or_else(|| no_fillet_geom(OP_DEGENERACY, fil_eu, SM_ERR_NULL_POINTER))?;
             let solver_id = pseudo.geom(fg)?.solver.ok_or_else(null)?;
             let fil_solver = solver(solver_id)?;
+            // Not upstream (#16948): a round that rides an edge up to the vertex has its position
+            // on both sides from its corner (`make_degenerate_corner_topology`): its rail's face
+            // is the one beyond the edge, whose parameters are neither side's
+            if crate::blend::ride_to_point::fades_out_at(fil_solver, corner_vertex) {
+                continue;
+            }
             let rail_index = fil_solver.find_index_of_rail_on_face(target, Some(face))?;
             let fil_edge = match fil_solver.edgeuse(0)? {
                 Some(eu) => eu1::edge(target, eu)?,
@@ -3120,9 +3126,11 @@ impl FilletCorner {
     /// ([`FilletCorner::seam_cap`]). The corner's edges run head to tail round the cap (the
     /// rib's two pieces through S, then the side edges); the loop is cut along the seam's
     /// line from S to W, where the seam meets the side edge running through it (that edge
-    /// split at W's drop): the part with the rib's piece on the end face lies on
+    /// split at W's drop; at an End on a ridge W is the vertex the two side edges share, and
+    /// neither is split): the part with the rib's piece on the end face lies on
     /// `end_surface`, the other on `wall_surface`. The seam's line is the segment S W
-    /// (both on the line through W parallel to the axis, the seam's own line). Each face is
+    /// (both on the line through W parallel to the axis, the seam's own line, or on the line
+    /// the ridge's two end faces share). Each face is
     /// made and oriented as [`FilletCorner::make_face_brep`] makes a one-surface face, its
     /// loop in the cap's sense; each keeps its definition (`keep_end_definition`) on its own
     /// boundary.
@@ -3212,14 +3220,31 @@ impl FilletCorner {
             }
             Ok(c)
         };
-        // the side edge through W, and W's parameter on it
+        // the side edge that ends at W (a ridge's: W is the corner's vertex), or the one W is
+        // inside, cut there into its head and tail
         let mut cut = None;
         for (i, &e) in loop_edges.iter().enumerate() {
             if env.pseudo.fillet_edge(e)?.edge_type == FilletEdgeType::FilletXSideFace {
                 continue;
             }
             let c = curve_of(e)?;
+            if let Some(w) = cap.seam_vertex {
+                if edge::end_vertex(env.pseudo.brep(), e)? == Some(w) {
+                    cut = Some((i, c, None));
+                    break;
+                }
+                continue;
+            }
             let ivl = c.natural_interval();
+            // a seam that meets the cap at an edge's end splits it between two edges (below): its
+            // drop there can round to inside the edge and cut a piece of no length off it
+            let ends = [
+                c.evaluate_point(env.k, ivl.min())?,
+                c.evaluate_point(env.k, ivl.max())?,
+            ];
+            if ends.iter().any(|p| p.distance(cap.seam_point) <= tol) {
+                continue;
+            }
             let d = c.drop_point(
                 env.k,
                 &ivl,
@@ -3234,12 +3259,25 @@ impl FilletCorner {
                 && d.parameter > ivl.min()
                 && d.parameter < ivl.max();
             if inside {
-                cut = Some((i, c, d.parameter));
+                let mut head = c.copy(env.k)?;
+                head.trim(
+                    env.k,
+                    &mut Extent1d::from_min_max(ivl.min(), d.parameter),
+                    TrimMode::Notify,
+                )?;
+                let mut tail = c;
+                tail.trim(
+                    env.k,
+                    &mut Extent1d::from_min_max(d.parameter, ivl.max()),
+                    TrimMode::Notify,
+                )?;
+                cut = Some((i, head, Some(tail)));
                 break;
             }
         }
-        // Not upstream (#34108): W is the corner's vertex, where a side edge ends (a notch
-        // between two end faces): the cap is split there, the side edge whole on W's one side
+        // Not upstream (#34108): W is where a side edge ends, the corner's vertex (a notch
+        // between two end faces) or the end of the first of two side edges (an end face that runs
+        // on into the next, `nx1_end::run_on`): the cap is split there, that edge whole on one side
         if cut.is_none() {
             for (i, &e) in loop_edges.iter().enumerate() {
                 if env.pseudo.fillet_edge(e)?.edge_type == FilletEdgeType::FilletXSideFace {
@@ -3249,37 +3287,14 @@ impl FilletCorner {
                     continue;
                 };
                 if env.pseudo.vertex_point(end)?.distance(cap.seam_point) <= tol {
-                    let c = curve_of(e)?;
-                    let t_end = c.natural_interval().max();
-                    cut = Some((i, c, t_end));
+                    cut = Some((i, curve_of(e)?, None));
                     break;
                 }
             }
         }
         // the seam does not meet the cap's side edges
-        let (cut_at, cut_curve, t_w) =
+        let (cut_at, head, tail) =
             cut.ok_or_else(|| patch_miss(OP, CornerPatchMiss::SeamPointOffSideEdges))?;
-        let ivl = cut_curve.natural_interval();
-        let at_end = t_w >= ivl.max();
-        let mut head = cut_curve.copy(env.k)?;
-        if !at_end {
-            head.trim(
-                env.k,
-                &mut Extent1d::from_min_max(ivl.min(), t_w),
-                TrimMode::Notify,
-            )?;
-        }
-        let tail = if at_end {
-            None
-        } else {
-            let mut tail = cut_curve;
-            tail.trim(
-                env.k,
-                &mut Extent1d::from_min_max(t_w, ivl.max()),
-                TrimMode::Notify,
-            )?;
-            Some(tail)
-        };
         let s_point = env.pseudo.vertex_point(cap.split_vertex)?;
         let w_point = head.evaluate_point(env.k, head.natural_interval().max())?;
         // first part: S, the edges up to the cut, the head, then W back to S; second: S to W,

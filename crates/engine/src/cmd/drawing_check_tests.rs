@@ -302,6 +302,31 @@ fn a_held_sheet_is_checked_as_it_shows_the_model() {
     assert_eq!(coverage_of(&now, bar)["state"], json!("not_covered"), "{now}");
 }
 
+/// A section view whose saved cutting line a model change leaves off its part shows the part uncut,
+/// and is listed with why until the line crosses it again.
+#[test]
+fn a_section_line_the_part_has_left_is_listed() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.change", json!({"name": "L", "expression": "100 mm"}));
+    run(&mut s, "solid.box", json!({"length": "L", "width": 60, "height": 10, "body_name": "Plate"}));
+    let sheet = run(&mut s, "drawing.create", json!({"omit_first_sheet_title_block": true}))["sheets"][0]["id"].clone();
+    let top = run(&mut s, "drawing.view.base", json!({"sheet": sheet, "view": "top", "scale": "1:1", "position_mm": [150, 100]}));
+    let line = json!({"kind": "full", "points": [[80, -10], [80, 70]], "arrows": "left"});
+    let section = run(&mut s, "drawing.view.section", json!({"parent": top["view"], "line": line, "place": {"at": [300.0, 200.0]}}))["view"].clone();
+    let listed = |s: &mut Session| of_kind(&checked(s, json!({})), "failed");
+    assert!(listed(&mut s).is_empty(), "{}", checked(&mut s, json!({})));
+    with_the_model(&mut s, |s| {
+        run(s, "parameters.change", json!({"name": "L", "expression": "50 mm"}));
+    });
+    assert_eq!(listed(&mut s), [named("view", &section)]);
+    let reply = checked(&mut s, json!({}));
+    assert!(reply.to_string().contains("the cutting line doesn't cross any part of the parent view"), "{reply}");
+    with_the_model(&mut s, |s| {
+        run(s, "parameters.change", json!({"name": "L", "expression": "100 mm"}));
+    });
+    assert!(listed(&mut s).is_empty(), "{}", checked(&mut s, json!({})));
+}
+
 /// A 100 x 60 x 10 mm plate, with length L, and front and left views separated by the default
 /// 20 mm gap. Both views fit on A3 even after their scale doubles.
 fn plate_views() -> (Session, Value, Value) {
@@ -563,18 +588,26 @@ fn each_status_gives_its_kind() {
         assert!(finding.is_none_or(|f| !f.why.is_empty() && f.sheet == ids::encode(7) && f.object == dimension), "{status:?}");
     }
     let failed = ViewState {
+        uncut_bodies: None,
         view: 9,
         status: ViewStatus::Failed("too many lines".into()),
         stats: None,
         why: None,
         label: None,
         hatches: Vec::new(),
+        unhatched: Vec::new(),
         records: None,
         left_out: None,
+        cuts_nothing: false,
     };
     let finding = view_finding(7, &failed).unwrap();
     assert_eq!((finding.kind, finding.why.as_str(), finding.object), (FindingKind::Failed, "too many lines", object_of(CheckedKind::View, 9)));
     assert!(view_finding(7, &ViewState { status: ViewStatus::Drawn, ..failed.clone() }).is_none());
+    // A section view that is drawn but leaves two cut bodies unhatched is listed once for each.
+    let whys = ["Cap isn't hatched: too many lines", "Pin isn't hatched: too many lines"];
+    let unhatched = ViewState { status: ViewStatus::Drawn, unhatched: whys.map(String::from).to_vec(), ..failed.clone() };
+    let listed: Vec<_> = unhatched_findings(7, &unhatched).map(|f| (f.kind, f.object, f.why)).collect();
+    assert_eq!(listed, whys.map(|why| (FindingKind::Failed, object_of(CheckedKind::View, 9), why.to_string())));
     // A drawn view that leaves its perforations' holes out (#38911) says so.
     let left_out =
         ViewState { status: ViewStatus::Drawn, left_out: Some(crate::drawing_scene::ViewOmission::Perforations("40 holes".into())), ..failed };
@@ -818,6 +851,74 @@ fn a_dimension_off_the_paper_is_listed() {
         let table = run(&mut s, "drawing.table.add", json!({"sheet": ids::encode(sheet), "kind": kind, "set": set}))["table"].clone();
         let reply = checked(&mut s, json!({}));
         assert!(of_kind(&reply, "outside_sheet").contains(&named("table", &table)), "{kind}: {reply}");
+    }
+}
+
+/// A sheet's drawing space, and the box round `table` on it as the sheet shows it.
+fn space_and_table(s: &mut Session, table: &Value) -> (Aabb2, Aabb2) {
+    let drawing = s.drawing(CHECK).unwrap().clone();
+    let sheet = drawing.sheets[0].id;
+    let shown = crate::drawing_scene::as_shown(s, &drawing, sheet).unwrap();
+    let placed = shown.objects.iter().find(|placed| placed.object == id(table)).unwrap().bounds_mm;
+    (Room::on(crate::drawing_view::paper(&drawing, sheet, CHECK).unwrap().as_ref(), CHECK).unwrap().space, placed)
+}
+
+/// The issue's case (#44556): a parts list in the corner of the frame grows with a long name. Once
+/// it reaches past the frame across from its corner it is listed, though it is still on the paper.
+#[test]
+fn a_parts_list_too_wide_for_the_frame_is_listed() {
+    for (letters, over) in [(20, false), (69, true)] {
+        let mut s = Session::default();
+        let name = "M".repeat(letters);
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 12, "body_name": name}));
+        run(&mut s, "component.from_bodies", json!({"bodies": [name]}));
+        run(&mut s, "component.metadata.set", json!({"component": name, "part_number": name}));
+        run(&mut s, "drawing.create", json!({"template": "iso-a3-assembly", "omit_first_sheet_title_block": true}));
+        let table = run(&mut s, "drawing.table.add", json!({"sheet": "Sheet 1", "kind": "parts_list"}))["table"].clone();
+        let (space, placed) = space_and_table(&mut s, &table);
+        assert_eq!((placed.min.x < space.min.x, placed.min.x > 0.0), (over, true), "{letters}: {placed:?}");
+        let reply = checked(&mut s, json!({}));
+        let expected = if over { vec![named("table", &table)] } else { Vec::new() };
+        assert_eq!(of_kind(&reply, "outside_sheet"), expected, "{letters}: {reply}");
+    }
+}
+
+/// A table is held to the frame on the two sides across from the corner it is placed by: past
+/// either it is listed, up to it it isn't. The sides at its corner are where they were put, so a
+/// table moved into the margin by hand isn't listed, as a view label isn't.
+#[test]
+fn a_table_is_held_to_the_frame_across_from_its_corner() {
+    let (mut s, _) = plate();
+    let (sheet, _) = drawn(&mut s);
+    for kind in ["parts_list", "revision"] {
+        let table = run(&mut s, "drawing.table.add", json!({"sheet": ids::encode(sheet), "kind": kind}))["table"].clone();
+        let (space, placed) = space_and_table(&mut s, &table);
+        let (free, size) = (space.size() - placed.size(), placed.size());
+        assert!(free.x > 10.0 && free.y > 10.0, "{space:?} {placed:?}");
+        let size_mm = s.drawing(CHECK).unwrap().sheets[0].sheet.size_mm().unwrap();
+        let paper = Aabb2 { min: Vec2::ZERO, max: size_mm };
+        let mut listed = |place: Value| {
+            run(&mut s, "drawing.table.edit", json!({"table": table, "set": {"place": place}}));
+            let (_, now) = space_and_table(&mut s, &table);
+            assert!(paper.contains(now.min) && paper.contains(now.max), "{place}: {now:?}");
+            of_kind(&checked(&mut s, json!({})), "outside_sheet").contains(&named("table", &table))
+        };
+        for (corner, right, up) in [("top_left", 1.0, -1.0), ("top_right", -1.0, -1.0), ("bottom_left", 1.0, 1.0), ("bottom_right", -1.0, 1.0)] {
+            // Moved by `x` and `y` away from its corner; negative is into the margin at the corner.
+            let mut at = |x: f64, y: f64| listed(json!({"anchor": {"corner": corner, "offset_mm": [right * x, up * y]}}));
+            let reached = [at(0.0, 0.0), at(free.x, free.y), at(free.x + 2.0, 0.0), at(0.0, free.y + 2.0), at(-2.0, 0.0), at(0.0, -2.0)];
+            assert_eq!(reached, [false, false, true, true, false, false], "{kind} {corner}");
+        }
+        // Placed by its top left.
+        let mut at = |x: f64, y: f64| listed(json!({"at": [x, y]}));
+        let reached = [
+            at(space.min.x, space.max.y),
+            at(space.max.x - size.x + 2.0, space.max.y),
+            at(space.min.x, space.min.y + size.y - 2.0),
+            at(space.min.x - 2.0, space.max.y + 2.0),
+        ];
+        assert_eq!(reached, [false, true, true, false], "{kind}");
+        run(&mut s, "drawing.table.delete", json!({"table": table}));
     }
 }
 
@@ -1787,4 +1888,159 @@ fn a_check_on_a_copy_draws_only_the_views_that_changed() {
 
     length(&mut s, front, [50.0, 0.0, 0.0]);
     assert_eq!(beside(&mut s).1, 0, "a dimension draws no view");
+}
+
+/// The assembly of #43638: a Base of aluminium and three steel Bolts, the first and its two copies; and a
+/// drawing of it, open, with a front view that shows configuration `shows` and a parts list. `Default`,
+/// which has all three, is active; `One bolt` leaves the copies out, `Two bolts` the first copy, `No bolts`
+/// all three, `Loose` the Base and the first copy, and `Same` none. The view, the list and the sheet.
+fn bolted(shows: &str) -> (Session, Value, Value, Value) {
+    let mut s = Session::default();
+    let bolt = run(&mut s, "component.create", json!({"name": "Bolt"}))["occurrence"].clone();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 100, "body_name": "Shank"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Shank"], "material": "Steel"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let base = run(&mut s, "component.create", json!({"name": "Base"}))["occurrence"].clone();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 20, "corner": [0, 0, -20], "operation": "new", "body_name": "Plate"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Plate"], "material": "Aluminum"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let [second, third] =
+        [20, 40].map(|x| run(&mut s, "occurrence.copy", json!({"component": "Bolt", "translate": [x, 0, 0]}))["occurrence"].clone());
+    run(&mut s, "config.configure", json!({"occurrences": [bolt, second, third, base]}));
+    let [first, second, third, base] = [bolt, second, third, base].map(|occurrence| format!("suppress_occurrence:{occurrence}"));
+    for (name, values) in [
+        ("One bolt", json!({&second: true, &third: true})),
+        ("Two bolts", json!({&second: true})),
+        ("No bolts", json!({&first: true, &second: true, &third: true})),
+        ("Loose", json!({&base: true, &second: true})),
+        ("Same", json!({})),
+    ] {
+        run(&mut s, "config.row", json!({"name": name, "values": values}));
+    }
+    run(&mut s, "config.activate", json!({"row": "Default"}));
+    let sheet = run(&mut s, "drawing.create", json!({}))["sheets"][0]["id"].clone();
+    let base = json!({"sheet": sheet, "view": "front", "scale": "1:1", "position_mm": [120, 200], "configuration": shows});
+    let view = run(&mut s, "drawing.view.base", base)["view"].clone();
+    let list = run(&mut s, "drawing.table.add", json!({"sheet": sheet, "kind": "parts_list"}))["table"].clone();
+    (s, view, list, sheet)
+}
+
+/// The `why` of the only `other_configuration` finding on `on`.
+fn other_why(reply: &Value, on: &Value) -> String {
+    let all = whys(reply, "other_configuration");
+    let on: Vec<&(String, String, String)> = all.iter().filter(|(_, id, _)| *id == on.as_str().unwrap()).collect();
+    assert_eq!(on.len(), 1, "{reply}");
+    on[0].2.clone()
+}
+
+/// With every view on the sheet of `One bolt` and `Default` active, the title block's mass and the list's
+/// quantity are `Default`'s, and each is listed with both numbers and what to do (#43638). Its material is
+/// the same in both and isn't listed. A view of the active configuration beside it, or that configuration
+/// made active, leaves nothing to list, and so does another sheet; a mass typed over isn't the design's.
+#[test]
+fn a_sheet_that_shows_only_another_configuration_says_which_numbers_arent_its() {
+    let (mut s, _, list, sheet) = bolted("One bolt");
+    let reply = checked(&mut s, json!({}));
+    let mut both = vec![named("title_block", &sheet), named("table", &list)];
+    both.sort();
+    assert_eq!(of_kind(&reply, "other_configuration"), both, "{reply}");
+    let advice = "activate `One bolt` before the drawing is printed or exported, or show in the views what is active";
+    let from = "from the active configuration `Default`, but every view on the sheet shows `One bolt`";
+    assert_eq!(other_why(&reply, &sheet), format!("its mass is \"0.37 kg\", {from}, where it is \"0.21 kg\": {advice}"));
+    let quantity = other_why(&reply, &list);
+    assert!(quantity.starts_with("its quantity in row ") && quantity.contains(" is \"3\", ") && quantity.contains("where it is \"1\""), "{quantity}");
+    let finding = |on: &Value| {
+        let of = |f: &&Value| f["kind"] == "other_configuration" && f["object"]["id"] == *on;
+        reply["findings"].as_array().unwrap().iter().find(of).unwrap().clone()
+    };
+    assert!(finding(&sheet)["cell"].is_string() && finding(&list)["item"].is_string(), "{reply}");
+    // One look changes nothing, and only the sheet asked for is told of.
+    assert_eq!(checked(&mut s, json!({})), reply);
+    let other = run(&mut s, "drawing.sheet.add", json!({"name": "Other"}))["sheet"].clone();
+    assert!(of_kind(&checked(&mut s, json!({"sheet": other})), "other_configuration").is_empty());
+
+    let cell = finding(&sheet)["cell"].as_str().unwrap().to_string();
+    run(&mut s, "drawing.sheet.set", json!({"sheet": sheet, "title_block_overrides": {cell: "0.21 kg"}}));
+    let typed = checked(&mut s, json!({}));
+    assert_eq!(of_kind(&typed, "other_configuration"), [named("table", &list)], "{typed}");
+    run(&mut s, "drawing.sheet.set", json!({"sheet": sheet, "title_block_overrides": null}));
+
+    let base = json!({"sheet": sheet, "view": "top", "scale": "1:1", "position_mm": [120, 80]});
+    let beside = run(&mut s, "drawing.view.base", base)["view"].clone();
+    let reply = checked(&mut s, json!({}));
+    assert!(of_kind(&reply, "other_configuration").is_empty(), "one view of the active configuration: {reply}");
+    run(&mut s, "drawing.view.edit", json!({"view": beside, "set": {"configuration": "One bolt"}}));
+    assert_eq!(of_kind(&checked(&mut s, json!({})), "other_configuration"), both);
+    with_the_model(&mut s, |s| run(s, "config.activate", json!({"row": "One bolt"})));
+    let reply = checked(&mut s, json!({}));
+    assert!(of_kind(&reply, "other_configuration").is_empty(), "the one shown is active: {reply}");
+}
+
+/// A configuration with the same numbers has nothing to list. Views of two others are listed with both
+/// names, where the number is neither's; and a list that lacks the part the views show says so (#43638).
+#[test]
+fn a_number_is_listed_only_where_no_configuration_shown_has_it() {
+    let (mut s, view, list, sheet) = bolted("Same");
+    let reply = checked(&mut s, json!({}));
+    assert!(of_kind(&reply, "other_configuration").is_empty(), "{reply}");
+
+    run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"configuration": "One bolt"}}));
+    let base = json!({"sheet": sheet, "view": "top", "scale": "1:1", "position_mm": [120, 80], "configuration": "Two bolts"});
+    let top = run(&mut s, "drawing.view.base", base)["view"].clone();
+    let why = other_why(&checked(&mut s, json!({})), &sheet);
+    assert!(why.contains("the views on the sheet show `One bolt`, `Two bolts`, where it is \"0.21 kg\" in `One bolt`, \"0.29 kg\" in `Two bolts`: activate the configuration this sheet is of"), "{why}");
+    run(&mut s, "drawing.view.edit", json!({"view": top, "set": {"configuration": "Same"}}));
+    let reply = checked(&mut s, json!({}));
+    assert!(of_kind(&reply, "other_configuration").is_empty(), "the numbers are those of `Same`, which a view shows: {reply}");
+
+    with_the_model(&mut s, |s| run(s, "config.activate", json!({"row": "No bolts"})));
+    let why = other_why(&checked(&mut s, json!({})), &list);
+    assert!(why.starts_with("it has no row for `Bolt`, which is in the views: it lists the active configuration `No bolts`"), "{why}");
+}
+
+/// A list is told of by its first row in the list's order that differs, whether the list has that row
+/// or not (#43667's review): `Loose` lacks the Base, the first row of `Same`, and has a Bolt less.
+#[test]
+fn a_list_is_told_of_by_its_first_row_that_differs() {
+    let (mut s, _, list, _) = bolted("Same");
+    with_the_model(&mut s, |s| run(s, "config.activate", json!({"row": "Loose"})));
+    let why = other_why(&checked(&mut s, json!({})), &list);
+    assert!(why.starts_with("it has no row for `Base`, which is in the views"), "{why}");
+}
+
+/// A list that gathers by part number keeps its row when a configuration puts another part of that
+/// number in the place of the first (#43667's review): the same numbers are no finding, and a
+/// different quantity is told with the one of the configuration shown, not as a row that isn't there.
+#[test]
+fn a_row_of_a_part_number_is_the_same_row_when_its_parts_change() {
+    let mut s = Session::default();
+    let [left, right] = [("Left", 0), ("Right", 30)].map(|(name, x)| {
+        let at = run(&mut s, "component.create", json!({"name": name}))["occurrence"].clone();
+        let shank = format!("Shank {name}");
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 100, "corner": [x, 0, 0], "operation": "new", "body_name": shank}));
+        run(&mut s, "material.assign", json!({"bodies": [shank], "material": "Steel"}));
+        run(&mut s, "component.metadata.set", json!({"component": name, "part_number": "B-1"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        at
+    });
+    run(&mut s, "config.configure", json!({"occurrences": [left, right]}));
+    let [left, right] = [left, right].map(|occurrence| format!("suppress_occurrence:{occurrence}"));
+    for (name, values) in [("Default", json!({&right: true})), ("Other", json!({&left: true})), ("Both", json!({&left: false, &right: false}))] {
+        run(&mut s, "config.row", json!({"name": name, "values": values}));
+    }
+    run(&mut s, "config.activate", json!({"row": "Default"}));
+    let sheet = run(&mut s, "drawing.create", json!({}))["sheets"][0]["id"].clone();
+    let base = json!({"sheet": sheet, "view": "front", "scale": "1:1", "position_mm": [120, 200], "configuration": "Other"});
+    let view = run(&mut s, "drawing.view.base", base)["view"].clone();
+    let list = run(&mut s, "drawing.table.add", json!({"sheet": sheet, "kind": "parts_list"}))["table"].clone();
+    let reply = checked(&mut s, json!({}));
+    assert!(of_kind(&reply, "other_configuration").is_empty(), "{reply}");
+    // From one part to both of that number, and from both to the one that isn't the first.
+    run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"configuration": "Both"}}));
+    let why = other_why(&checked(&mut s, json!({})), &list);
+    assert!(why.starts_with("its quantity in row 1 is \"1\", ") && why.contains("where it is \"2\""), "{why}");
+    with_the_model(&mut s, |s| run(s, "config.activate", json!({"row": "Both"})));
+    run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"configuration": "Other"}}));
+    let why = other_why(&checked(&mut s, json!({})), &list);
+    assert!(why.starts_with("its quantity in row 1 is \"2\", ") && why.contains("where it is \"1\""), "{why}");
 }

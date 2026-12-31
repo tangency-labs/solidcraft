@@ -7,6 +7,7 @@
 //! |------|----------|
 //! | [`find_surface_extension_dist_at_corner`] | `sm_FindSurfaceExtensionDistAtCorner` |
 //! | `finish_nx1_end` (crate) | tail of `SmFilletNx1Corner::MakeCornerTopology` |
+//! | `ridge::ridge_end` (private) | none (solidcore-native, SolidCraft #15509: two end faces that meet on a ridge) |
 //! | `rolled_rail_turns_back`, `rail_passes_side_edge_end` (crate) | none (solidcore-native) |
 //!
 //! Deviations: the solver is the caller's concrete solver object instead of a
@@ -27,6 +28,8 @@
 mod chord_end;
 mod foot;
 pub(crate) mod reach;
+mod ridge;
+mod run_on;
 
 use std::collections::BTreeMap;
 
@@ -447,6 +450,8 @@ pub fn find_surface_extension_dist_at_corner(
 /// law continued past its curve to an unusable radius (the corner may have narrowed the
 /// law to its setback, so the edge's end can be past the law's curve).
 ///
+/// Not upstream: of a chamfer whose two offsets each follow their own law, the larger one there.
+///
 /// [`FilletLaw::fillet_radius`]: crate::blend::fillet_executive::p1::FilletLaw::fillet_radius
 pub fn variable_radius_at_vertex(
     target: &Brep,
@@ -471,9 +476,15 @@ pub fn variable_radius_at_vertex(
     };
     // a copy: the evaluation may build the law's extension (`m_pExtendedLaw`), the solver's
     // own law keeps building it when it evaluates
-    vr.law
+    let radius = vr
+        .law
         .clone()
-        .fillet_radius(parameter, &vr.law_interval, vr.law_orientation)
+        .fillet_radius(parameter, &vr.law_interval, vr.law_orientation)?;
+    if vr.ratio.is_none() {
+        return Ok(radius);
+    }
+    let ([w0, w1], _) = vr.clone().offset_weights(parameter)?;
+    Ok(radius * w0.abs().max(w1.abs()))
 }
 
 /// Not upstream (solidcore-native, [`crate::blend::fillet_tangent_rollover`]): where a rail
@@ -2514,6 +2525,46 @@ impl FilletCorner {
             extend_edge,
             turned_back,
         )?;
+        // Not upstream (solidcore#3750): a round's End whose end face runs on smoothly into the next
+        // face before the rail across from the tangent seam ends: the rib runs from the tangent
+        // end on the end face to the seam between the two, and on the next face from there
+        let run_on = match (end_face, extend_edge) {
+            (Some(end_face), Some(tangent_seam))
+                if seam.is_none()
+                    && mixed
+                    && !self.roll_over
+                    && tangent_side[0] != tangent_side[1]
+                    && turned_back.iter().all(Option::is_none)
+                    && matches!(&*solver, SolverObject::ConstantRadius(_)) =>
+            {
+                let rail = usize::from(tangent_side[0]);
+                // (a failure in this decision leaves the End as it was)
+                crate::error::ignored(run_on::run_on_seam(
+                    k,
+                    target,
+                    solver.base(),
+                    filleted,
+                    vertex,
+                    end_face,
+                    tangent_seam,
+                    *need(sides.get(rail), "side index")?,
+                    crate::math::rad_to_deg(self.tangency_tol_radians),
+                    self.approx_tol_3d,
+                ))?
+                .flatten()
+                .map(|run_on| (rail, run_on))
+            }
+            _ => None,
+        };
+        let seam = match run_on {
+            Some((_, run_on)) => {
+                let se = run_on.seam;
+                // both faces are run on far enough to hold the split
+                ext_dist = ext_dist.max(2.0 * se.at.distance(se.split));
+                Some(se)
+            }
+            None => seam,
+        };
         // Not upstream (#34108): the End's side edges on two faces meeting at the vertex along
         // a notch edge: the rib is split where it crosses the notch's line, its cap along it.
         // A concave End's one-face cap builds there too, over a notch in the other side's wall
@@ -2597,8 +2648,46 @@ impl FilletCorner {
 
         let start = self.vertices.first().copied();
         let end = self.vertices.get(1).copied();
-        // the rib, or its two pieces through S (the piece at the tangent end on the end face,
-        // the other on the wall)
+        // Not upstream (SolidCraft #15509): neither end face ends both rails, since they meet on
+        // a ridge that runs on into the blend: the rib and the cap are on both (`ridge`)
+        let ridge = if seam.is_none()
+            && end_face.is_none()
+            && total == 4
+            && mixed
+            && same == [false, false]
+            && tangent_side == [false, false]
+            && seam_side == [false, false]
+            && turned_back.iter().all(Option::is_none)
+        {
+            ridge::ridge_end(
+                k,
+                target,
+                solver,
+                filleted,
+                sides,
+                vertex,
+                self.approx_tol_3d,
+            )?
+        } else {
+            None
+        };
+        if let Some(r) = ridge {
+            end_face = r.faces.first().copied();
+            extend_edge = Some(r.side_edge);
+            ext_dist = ext_dist.max(2.0 * r.reach);
+        }
+        // S, and the faces of the rib's pieces before and after it: at a seam the piece at the
+        // tangent end is on the end face, the other on the wall
+        let split = match (seam, ridge) {
+            // tangent_side[1]: the rib's end is the tangent end, its start on the wall
+            (Some(se), _) if tangent_side[1] => {
+                Some((se.split, se.wall, [Some(se.wall), end_face]))
+            }
+            (Some(se), _) => Some((se.split, se.wall, [end_face, Some(se.wall)])),
+            (None, Some(r)) => Some((r.split, r.faces[1], r.faces.map(Some))),
+            (None, None) => None,
+        };
+        // the rib, or its two pieces through S
         let mut split_vertex = None;
         // Not upstream (#33644): the rib of an end whose end face stops at a side edge's far
         // vertex W is split where it passes W: from the rail's end to there the round meets the
@@ -2616,25 +2705,19 @@ impl FilletCorner {
             }
         }
         let [short0, short1] = short_vertices;
-        let pieces = match seam {
-            Some(se) => {
+        let pieces = match split {
+            Some((point, wall, [first_face, second_face])) => {
                 let fs = pseudo.brep_mut().add_unlinked_vertex_record(Vertex {
-                    point: se.split,
+                    point,
                     tolerance: 0.0,
                     ..Vertex::default()
                 })?;
                 pseudo.insert_fillet_vertex(fs, FilletVertex::new(k, Some(corner)));
                 let record = pseudo.fillet_vertex_mut(fs)?;
-                record.set_point_class(PointClassType::Face, Some(EntityRef::Face(se.wall)));
+                record.set_point_class(PointClassType::Face, Some(EntityRef::Face(wall)));
                 record.set_fillet_vertex_type(FilletVertexType::Precomputed);
                 record.set_status(FilStatus::Processed);
                 split_vertex = Some(fs);
-                // tangent_side[1]: the rib's end is the tangent end, its start on the wall
-                let (first_face, second_face) = if tangent_side[1] {
-                    (Some(se.wall), end_face)
-                } else {
-                    (end_face, Some(se.wall))
-                };
                 vec![(start, Some(fs), first_face), (Some(fs), end, second_face)]
             }
             None => vec![(short0.or(start), short1.or(end), None)],
@@ -2995,10 +3078,11 @@ impl FilletCorner {
 
         // Not upstream (#10876): across the cliff's tangent seam the wall is continued as
         // itself, whether or not the end face is, so that it holds the rib's piece and the
-        // cap's past its own boundary (S is on its continuation, r2 - h past W)
-        if let Some(se) = seam {
+        // cap's past its own boundary (S is on its continuation, r2 - h past W). So is a
+        // ridge's second end face, past V.
+        if let Some((_, wall, _)) = split {
             let surface = need(
-                target.face(se.wall)?.surface.as_ref(),
+                target.face(wall)?.surface.as_ref(),
                 "the wall without surface",
             )?;
             let new_surface = surface
@@ -3010,7 +3094,7 @@ impl FilletCorner {
                 )?
                 .surface
                 .copy_and_add_analytics(k)?;
-            Self::add_extended_original_surface_with_map(extended_surfaces, se.wall, new_surface);
+            Self::add_extended_original_surface_with_map(extended_surfaces, wall, new_surface);
         }
 
         // When adding an endSurface to fill the 'hole',
@@ -3057,7 +3141,39 @@ impl FilletCorner {
             } else {
                 [None, None]
             };
-            let edge2 = if let Some(split) = cap_splits[1] {
+            // the cap's edge on the rail's face along the end face's foot and the next face's
+            let run_on_cap = match (run_on, end_face) {
+                (Some((rail, run_on)), Some(end_face)) => {
+                    let side = need(
+                        eu1::edge(target, *need(sides.get(rail), "side index")?)?,
+                        "cap side without edge",
+                    )?;
+                    let (ends, originals, faces) = if rail == 1 {
+                        ([v1, v2], [run_on.foot, side], [run_on.seam.wall, end_face])
+                    } else {
+                        ([v2, v0], [side, run_on.foot], [end_face, run_on.seam.wall])
+                    };
+                    let (middle, pieces) = run_on::cap_edges_past(
+                        k,
+                        pseudo,
+                        corner,
+                        run_on.seam.vertex,
+                        ends,
+                        originals,
+                        faces,
+                    )?;
+                    self.vertices.push(middle);
+                    if total <= 3 {
+                        topo_edges.extend(pieces.map(|e| Some(pseudo_edge(e))));
+                    }
+                    Some((rail, pieces))
+                }
+                _ => None,
+            };
+            let edge2 = if let Some((1, pieces)) = run_on_cap {
+                self.edges.extend(pieces);
+                pieces[1]
+            } else if let Some(split) = cap_splits[1] {
                 let original = need(eu1::edge(target, sides[1])?, "cap side without edge")?;
                 let pieces = split_rolled_cap(k, pseudo, corner, original, [v1, v2], split, true)?;
                 self.edges.extend(pieces);
@@ -3116,7 +3232,10 @@ impl FilletCorner {
                 edge2
             };
 
-            let edge1 = if let Some(split) = cap_splits[0] {
+            let edge1 = if let Some((0, pieces)) = run_on_cap {
+                self.edges.extend(pieces);
+                pieces[0]
+            } else if let Some(split) = cap_splits[0] {
                 let original = need(eu1::edge(target, sides[0])?, "cap side without edge")?;
                 let pieces = split_rolled_cap(k, pseudo, corner, original, [v2, v0], split, false)?;
                 self.edges.extend(pieces);
@@ -3245,6 +3364,20 @@ impl FilletCorner {
                     end_face,
                     wall: se.wall,
                     seam_point: se.at,
+                    seam_vertex: None,
+                });
+            }
+            if let Some(r) = ridge {
+                let fs = need(split_vertex, "the ridge's split vertex")?;
+                self.vertices.push(fs);
+                let [end_face, wall] = r.faces;
+                self.seam_cap = Some(crate::blend::fillet_corner::p3::SeamCap {
+                    split_vertex: fs,
+                    rail_vertex: v1,
+                    end_face,
+                    wall,
+                    seam_point: r.at,
+                    seam_vertex: Some(v2),
                 });
             }
 

@@ -83,7 +83,7 @@ pub(super) fn evaluation() -> String {
 }
 
 pub(super) fn identity() -> Value {
-    identity_for_route(solidcraft_kernel::active_backend(), &solidcraft_kernel::held_kernel::route().spelling())
+    identity_for_route(solidcraft_kernel::active_backend(), solidcraft_kernel::held_kernel::route_for_a_cache())
 }
 
 /// What a model kept for an opened design is keyed by ([`super::ImportCache::design_key`]): the
@@ -91,34 +91,27 @@ pub(super) fn identity() -> Value {
 /// kernels), never the version, commit or source of the build that computed it, so the next
 /// day's build takes it too, as a design's own saved model.
 pub(super) fn kept_identity() -> Value {
-    let route = solidcraft_kernel::held_kernel::route().spelling();
     let mut identity = vec![json!(FORMAT), json!(PRODUCER), json!(solidcraft_kernel::active_backend())];
-    if !route.is_empty() {
-        let spelled: Vec<String> = route.iter().map(|(op, k)| format!("{op}={k}")).collect();
-        identity.push(json!(format!("route:{}", spelled.join(","))));
-    }
+    identity.extend(solidcraft_kernel::held_kernel::route_for_a_cache().map(Value::from));
     Value::Array(identity)
 }
 
 /// Keep the normal import identity unchanged and separate caches from other kernels.
 #[cfg(test)]
 pub(super) fn identity_for_kernel(kernel: &str) -> Value {
-    identity_for_route(kernel, &std::collections::BTreeMap::new())
+    identity_for_route(kernel, None)
 }
 
 /// [`identity_for_kernel`] on a route that asks registered kernels for some operations (its
 /// spelling, `docs/design/kernel-layer.md` §8: "the route enters the evaluation cache key only
 /// when it isn't all-solidcore"): its bodies are those kernels', so its caches are its own. The
 /// all-solidcore route (empty) keeps the identity every cache has today.
-pub(super) fn identity_for_route(kernel: &str, route: &std::collections::BTreeMap<String, String>) -> Value {
+pub(super) fn identity_for_route(kernel: &str, route: Option<String>) -> Value {
     let mut identity = vec![json!(FORMAT), json!(PRODUCER), json!(env!("CARGO_PKG_VERSION")), json!(build())];
     if kernel != "solidcore" {
         identity.push(json!(kernel));
     }
-    if !route.is_empty() {
-        let spelled: Vec<String> = route.iter().map(|(op, k)| format!("{op}={k}")).collect();
-        identity.push(json!(format!("route:{}", spelled.join(","))));
-    }
+    identity.extend(route.map(Value::from));
     Value::Array(identity)
 }
 
@@ -232,7 +225,15 @@ pub(super) fn encode_model_with_budget(model: &SavedModel, document: &[u8], file
     if solidcraft_kernel::persistent_cache_backend().is_none() {
         return Err(invalid("model cache disabled after an explicit kernel override"));
     }
-    let encoded = Encoded::of(model, document)?;
+    let mut encoded = Encoded::of(model, document)?;
+    // A weld's bead that does not survive the round-trip costs that weld a build on opening, not a
+    // state of the model, and the other bodies no second encoding.
+    let rest = model.without_weld_beads(&encoded.unusable);
+    if let Some((_, kept)) = &rest {
+        log::info!("the model cache cannot hold every weld's beads: opening builds the others again");
+        encoded.keep(kept);
+    }
+    let model = rest.as_ref().map_or(model, |(rest, _)| rest);
     let total = encoded.slices.iter().fold(0usize, |n, s| n.saturating_add(s.len()));
     let max_payload = max_design();
     let cap = max_manifest().min(max_payload);
@@ -447,6 +448,8 @@ struct Encoded {
     /// body, its feature and the reason. A body that has one has no slice: [`NO_SLICE`] stands
     /// in its place, and no cache keeps it (#21610).
     failures: Vec<String>,
+    /// For each failure the first body that has it, by its place in the model encoded.
+    first_in: Vec<Option<usize>>,
     /// Per model body: whether it, or the part its display shows, is among the failures.
     unusable: Vec<bool>,
 }
@@ -712,6 +715,7 @@ impl Encoded {
         let mut unique_slices = Vec::with_capacity(encoded.len());
         let mut failed_unique = vec![false; encoded.len()];
         let mut failures = Vec::new();
+        let mut first_in = Vec::new();
         for (u, res) in encoded.into_iter().enumerate() {
             let detail = match res {
                 Some(Ok(EncodedBody { bytes, digest })) => {
@@ -767,6 +771,7 @@ impl Encoded {
             };
             log::info!("the model cache cannot hold a body: {refusal}");
             failures.push(refusal);
+            first_in.push(body_index);
             if let Some(failed) = failed_unique.get_mut(u) {
                 *failed = true;
             }
@@ -794,7 +799,24 @@ impl Encoded {
                 }
             }
         }
-        Ok(Encoded { slices, bodies: body_slices.iter().copied().zip(placed).collect(), parts: part_slices.to_vec(), failures, unusable })
+        let bodies = body_slices.iter().copied().zip(placed).collect();
+        Ok(Encoded { slices, bodies, parts: part_slices.to_vec(), failures, first_in, unusable })
+    }
+
+    /// Keep only the model's bodies at `kept` (its own and the beads that stay), in that order, with why any of
+    /// them failed and the slices they need.
+    fn keep(&mut self, kept: &[usize]) {
+        self.bodies = kept.iter().filter_map(|b| self.bodies.get(*b).copied()).collect();
+        self.unusable = kept.iter().filter_map(|b| self.unusable.get(*b).copied()).collect();
+        let failures = std::mem::take(&mut self.failures).into_iter().zip(std::mem::take(&mut self.first_in));
+        (self.failures, self.first_in) = failures.filter(|(_, first)| first.is_none_or(|b| kept.contains(&b))).unzip();
+        let shown = |part: usize| self.parts.get(part).copied();
+        let needed: std::collections::BTreeSet<usize> =
+            self.bodies.iter().flat_map(|(s, placed)| std::iter::once(*s).chain(placed.and_then(|(part, _)| shown(part)))).collect();
+        for (_, unneeded) in self.slices.iter_mut().enumerate().filter(|(s, _)| !needed.contains(s)) {
+            // (a new empty slice: the bytes may be shared with the last save, which keeps them)
+            *unneeded = std::sync::Arc::default();
+        }
     }
 
     /// The cache of a model with these `records`, whose bodies are these of the model's (indices
