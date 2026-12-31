@@ -937,7 +937,7 @@ pub(crate) fn command_begin(s: &Session, id: &str, params: &Value) {
     let ptr = std::sync::Arc::as_ptr(&s.doc) as usize;
     if ptr != j.last_doc {
         // The design changed outside commands (opened, a new tab, a dialog): what is it now?
-        j.rebase(&journal_base(s), ptr, Some(s.ids.seed()));
+        j.rebase(&journal_base(s), &s.doc, Some(s.ids.seed()));
     }
     j.run(id, params);
 }
@@ -972,7 +972,7 @@ pub(crate) fn accepted_command(
     if ptr != j.last_doc {
         let at_session = std::sync::Arc::ptr_eq(&s.doc, before);
         let base = if at_session { journal_base(s) } else { json!("unknown") };
-        j.rebase(&base, ptr, at_session.then(|| s.ids.seed()));
+        j.rebase(&base, before, at_session.then(|| s.ids.seed()));
     }
     j.run(id, params);
     j.done(&Ok(()), changed);
@@ -1027,7 +1027,7 @@ pub(crate) fn command_done(
             fields: [("run".to_string(), json!({ "pid": std::process::id(), "start": utc(state.started) }))].into_iter().collect(),
             attach: Vec::new(),
         };
-        write_report(state, kind, Some(&p), extra);
+        before.runs_on.run(|| write_report(state, kind, Some(&p), extra));
     }
 }
 
@@ -1046,7 +1046,7 @@ pub(crate) fn rebased(s: &Session, file: Option<&Path>, autosave: bool) {
         (None, _) if s.doc.features.is_empty() => json!("new"),
         _ => json!("unknown"),
     };
-    j.rebase(&base, std::sync::Arc::as_ptr(&s.doc) as usize, Some(s.ids.seed()));
+    j.rebase(&base, &s.doc, Some(s.ids.seed()));
 }
 
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
@@ -1142,7 +1142,8 @@ pub(crate) fn compute_begin(s: &mut Session, id: &str, params: &Value) -> Option
         trace.forget_replay();
     }
     let thread = std::thread::current().name().map(|name| limited(name, 63));
-    let record = json!({"base": trace.base, "commands": trace.commands, "running": command, "thread": thread}).to_string();
+    let record =
+        json!({"base": trace.base, "commands": trace.commands, "running": command, "thread": thread, "kernel": own_kernel(&s.doc)}).to_string();
     // One small file per active command keeps concurrent copies separate. A file cut short
     // during the write does not name a command that had yet to start.
     let Ok(mut file) = OpenOptions::new().write(true).create_new(true).open(&path) else {
@@ -1175,6 +1176,13 @@ pub(crate) fn compute_done(s: &mut Session, mut run: ComputeCommand, succeeded: 
 
 // ---------------------------------------------------------------------------------------------
 // The journal
+
+/// The kernel `doc` runs on when it has one of its own, as a report records it; `None` for a
+/// design on the program's, which the journal's first line names.
+fn own_kernel(doc: &Document) -> Option<Value> {
+    doc.runs_on.name()?;
+    serde_json::to_value(doc.runs_on.run(solidcraft_kernel::kernel_route)).ok()
+}
 
 struct Journal {
     path: Option<PathBuf>,
@@ -1222,7 +1230,7 @@ impl Journal {
             running: false,
             environment: None,
         };
-        j.rebase(&json!("new"), 0, None);
+        j.start_at(&json!("new"), 0, None, None);
         j
     }
 
@@ -1238,9 +1246,13 @@ impl Journal {
         self.write(&v.to_string());
     }
 
-    /// A new base: `base`, the design the commands after it start from, and `ids`, the session's
-    /// id seed there.
-    fn rebase(&mut self, base: &Value, doc: usize, ids: Option<u64>) {
+    /// A new base: `base`, the design `doc` the commands after it start from, and `ids`, the
+    /// session's id seed there. It names the kernel of a design that has one of its own.
+    fn rebase(&mut self, base: &Value, doc: &std::sync::Arc<Document>, ids: Option<u64>) {
+        self.start_at(base, std::sync::Arc::as_ptr(doc) as usize, ids, own_kernel(doc));
+    }
+
+    fn start_at(&mut self, base: &Value, doc: usize, ids: Option<u64>, kernel: Option<Value>) {
         if let Some(f) = &self.file
             && f.set_len(0).is_err()
         {
@@ -1256,6 +1268,9 @@ impl Journal {
         let mut line = json!({ "base": base, "generation": self.generation });
         if let Some(ids) = ids {
             line["ids"] = json!(ids);
+        }
+        if let Some(kernel) = kernel {
+            line["kernel"] = kernel;
         }
         self.record(&line);
         for line in [self.phase.clone(), self.environment.clone()].into_iter().flatten() {
@@ -1311,6 +1326,8 @@ struct JournalRead {
     generation: Option<u64>,
     /// The session's id seed at the base, when it was kept.
     ids: Option<u64>,
+    /// The kernel of the design at the base, when it had one of its own.
+    kernel: Option<Value>,
     /// Commands since the base that changed something or did nothing wrong, in order.
     replay: Vec<Value>,
     /// The command that was running, if one was.
@@ -1338,6 +1355,7 @@ struct UnfinishedCompute {
     commands: Vec<Value>,
     running: Value,
     thread: Option<String>,
+    kernel: Option<Value>,
 }
 
 impl JournalRead {
@@ -1366,6 +1384,7 @@ impl JournalRead {
         let Some((_, work)) = latest else { return };
         self.in_flight = Some(work.running);
         self.computing = true;
+        self.kernel = work.kernel;
         self.replay.clear();
         self.ids = None;
         self.base = json!("unknown");
@@ -1429,6 +1448,7 @@ fn read_journal_prefix(mut file: File, bytes: u64) -> JournalRead {
             r.base = b.clone();
             r.generation = v.get("generation").and_then(Value::as_u64);
             r.ids = v.get("ids").and_then(Value::as_u64);
+            r.kernel = v.get("kernel").cloned();
             r.replay.clear();
             r.recent.clear();
             running = None;
@@ -1811,8 +1831,8 @@ fn from_journal(j: JournalRead) -> Extra {
     if let Some((what, ms)) = j.stuck {
         fields.insert("window_stuck".into(), json!({ "in": what, "ms": ms }));
     }
-    // The kernel the run that crashed had, not this run's.
-    if let Some(kernel) = j.header.get("kernel") {
+    // The kernel of the design it worked on, else the one the run that crashed had, not this run's.
+    if let Some(kernel) = j.kernel.as_ref().or_else(|| j.header.get("kernel")) {
         fields.insert("kernel".into(), kernel.clone());
     }
     Extra {
@@ -1914,8 +1934,8 @@ fn write_report(state: &State, kind: &str, p: Option<&Panic>, extra: Extra) -> O
             for (k, v) in extra.fields {
                 r.entry(k).or_insert(v);
             }
-            // Which kernel made the bodies (the crashed run's, from its journal, when it was an
-            // earlier run), so triage replays on the route the report names.
+            // Which kernel made the bodies (the design's own; the crashed run's, from its journal,
+            // when it was an earlier run), so triage replays on the route the report names.
             r.entry("kernel").or_insert_with(|| serde_json::to_value(solidcraft_kernel::kernel_route()).unwrap_or(Value::Null));
         }
         let bytes = serde_json::to_vec_pretty(&report).ok()?;

@@ -22,7 +22,7 @@ committed, uncommitted and untracked files, and:
 
 - formats the code;
 - runs the quick checks of `cargo xtask ci` (assets, lists, skills, layers, ui-containers,
-  mesh-decisions, and `shared`, `licences --check` and `icons` for what the change can affect);
+  mesh-decisions, step-records, and `shared`, `licences --check` and `icons` for what the change can affect);
 - runs `cargo clippy --workspace --all-targets --profile ci -- -D warnings`, the same build as
   `cargo xtask ci`, so a change that breaks another crate still fails;
 - tests only the packages whose files changed, as `scripts/ci/affected.py --owners` maps them,
@@ -198,6 +198,8 @@ fixed sample (`a_sample_of_the_corpus_names_alike_every_build_and_fails_where_a_
 - `solidcraft-kernel`: `sweep_rails_tests::a_rail_along_a_dense_polyline_joins_its_runs_in_a_balanced_union`,
   the two `step_in::tests::a_coil_spring_wire_*`, `heal::tests::heal_and_offset_face_handle_more_than_max_points_split_edges`
 - `solidcraft-smlib`: `ssi_corpus::solidcore_global_intersect_at_1e_6`
+- `solidcraft-ui-egui`: `viewport::grid_tests::the_picture_is_the_same_without_the_grid_pieces_outside_it`
+  (96 pictures drawn in software)
 - `solidcraft-feature-forms`: `fitting::tests::a_form_fit_budget_error_names_a_tolerance_that_passes`
 - `solidcraft-sketch`: `construct_tests::fan_polygons_mirror_without_the_seed`,
   `construct_tests::fan_polygons_keep_every_triangle_on_dimension_edits`

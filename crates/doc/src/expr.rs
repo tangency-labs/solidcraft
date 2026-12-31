@@ -530,8 +530,8 @@ fn lex_spans(s: &str) -> Result<Vec<(Tok, usize, usize)>, DocError> {
         i = cs.iter().position(|(b, _)| *b > eq).unwrap_or(cs.len());
     }
     // So is one kept halved, `(name = expression) / 2` (a diameter kept as a radius, #34233):
-    // the bytes from the name to its `=` are left out.
-    let named = halved_definition(s).and_then(|_| {
+    // the bytes from the name to its `=` are left out. And one kept as a factor ([`sized_definition`]).
+    let named = halved_definition(s).or_else(|| sized_definition(s).map(|(name, rhs, _)| (name, rhs))).and_then(|_| {
         let open = s.len() - s.trim_start().len();
         let eq = s.get(open + 1..)?.find('=')? + open + 1;
         Some(open + 1..=eq)
@@ -904,7 +904,7 @@ pub fn rename_references<'a>(s: &str, lookup: &dyn Fn(&str) -> Option<&'a str>) 
 /// Render a diagnostic formula with its parameter names replaced. A definition or point
 /// member has additional user text, and an unknown function name is not safe to share.
 pub fn share_formula(s: &str, mut replace: impl FnMut(&str) -> String) -> Option<String> {
-    if definition(s).is_some() || halved_definition(s).is_some() {
+    if definition(s).is_some() || halved_definition(s).is_some() || sized_definition(s).is_some() {
         return None;
     }
     let spans = lex_spans(s).ok()?;
@@ -1199,7 +1199,23 @@ pub fn diametral_taper_ratio(expression: &str) -> Option<String> {
 /// `Document::define_inline` stores the parameter, the text evaluates as `(expression) / 2`, and
 /// is then kept as `(name) / 2`. `None` for anything else.
 pub fn halved_definition(s: &str) -> Option<(&str, &str)> {
-    let inner = s.trim().strip_prefix('(')?.strip_suffix(") / 2")?;
+    definition_inside(s.trim().strip_prefix('(')?.strip_suffix(") / 2")?)
+}
+
+/// A size typed as a definition and kept as the factor that reaches it from a size in mm,
+/// `(name = expression) / (40 mm)`, as a Scale to a size keeps it: the definition's name and
+/// expression, and the size in mm as written. The expression has its units written out. Until
+/// `Document::define_inline` stores the parameter, the text evaluates as `(expression) / (40 mm)`,
+/// and is then kept as `(name) / (40 mm)`. `None` for anything else.
+pub fn sized_definition(s: &str) -> Option<(&str, &str, &str)> {
+    let (inner, over) = s.trim().strip_prefix('(')?.strip_suffix(" mm)")?.rsplit_once(") / (")?;
+    over.parse::<f64>().ok()?;
+    let (name, rhs) = definition_inside(inner)?;
+    Some((name, rhs, over))
+}
+
+/// The definition `inner` is, as [`definition`] gives it, where every parenthesis in it closes.
+fn definition_inside(inner: &str) -> Option<(&str, &str)> {
     // The parenthesis the text starts with is the one `) / 2` closes. SolidCraft writes that
     // wrapper in ASCII; the typed text inside may use full-width parentheses, which the lexer
     // reads as ASCII ones (`ascii_form`), so they count here too.
@@ -3241,6 +3257,14 @@ mod tests {
         assert_eq!(ev("(D = \u{FF08}a + 4\u{FF09}) / 2").ok(), Some(4.0));
         assert_eq!(references("(D = a * 2) / 2"), ["a"]);
         assert_eq!(rename_reference("(a = a * 2) / 2", "a", "len"), "(a = len * 2) / 2");
+        // A size kept as a factor, with its units written out: 100 mm over 40 mm is 2.5.
+        let factor = |s: &str| eval_with(s, &look).and_then(|v| v.to_kind(Kind::Unitless));
+        assert_eq!(factor("(D = 100 mm) / (40 mm)").ok(), Some(2.5));
+        assert_eq!(sized_definition("(D = (a + 4) * 1 mm) / (40 mm)"), Some(("D", "(a + 4) * 1 mm", "40")));
+        assert_eq!(references("(D = a * 2) / (40 mm)"), ["a"]);
+        for bad in ["(D = 100 mm) / (a mm)", "(D = 100 mm) / (40 in)", "(D = 1) + (2 mm) / (40 mm)", "(2 = 8 mm) / (40 mm)"] {
+            assert!(sized_definition(bad).is_none() && factor(bad).is_err(), "{bad}");
+        }
         for bad in ["(D = 8) / 3", "(D = 8) + (1) / 2", "2 * (D = 8) / 2", "(2 = 8) / 2", "(D == 8) / 2"] {
             assert!(halved_definition(bad).is_none() && ev(bad).is_err(), "{bad}");
         }

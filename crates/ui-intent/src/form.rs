@@ -520,6 +520,8 @@ pub enum Accessory<'a> {
         items: Vec<CatalogItem>,
         selected: Option<&'a str>,
         chosen: &'a mut Option<String>,
+        /// Set when the row was chosen by a double-click.
+        activated: &'a mut bool,
         visible_rows: usize,
     },
     /// A named preset can be recalled, or the edited parameters saved over the selected entry.

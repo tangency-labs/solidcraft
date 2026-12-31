@@ -793,6 +793,37 @@ pub(crate) fn delete_checked_features(app: &mut SolveApp, ids: Vec<u64>, groups:
     }
 }
 
+/// How many names the Dependents button writes out; the others are counted.
+const DEPENDENTS_NAMED: usize = 8;
+
+/// The Dependents button (INSPECT ▸ HISTORY): name in the status line what uses the features
+/// `ids`, in timeline order (#6549). It reads the graph the 2D Timeline draws its outlines from,
+/// so both give the same answer and nothing is evaluated. Images that take their size from one of
+/// these features come last.
+pub(crate) fn show_dependents(app: &mut SolveApp, ids: &[u64]) {
+    let doc = &app.session.doc;
+    let graph = crate::timeline_2d::deps::DependencyGraph::from_doc(doc);
+    let using: std::collections::BTreeSet<u64> = ids.iter().filter_map(|id| graph.dependents_of(*id)).flatten().copied().collect();
+    let picked: Vec<String> = doc.features.iter().filter(|f| ids.contains(&f.id)).map(|f| crate::i18n::tr_name(&f.name)).collect();
+    let features = doc.features.iter().filter(|f| using.contains(&f.id) && !ids.contains(&f.id)).map(|f| f.name.as_str());
+    let sized_by = |sketch: u64| ids.contains(&sketch) || using.contains(&sketch);
+    let images = doc.canvases.iter().filter(|c| c.anchor.as_ref().is_some_and(|a| sized_by(a.sketch))).map(|c| c.name.as_str());
+    let mut names: Vec<String> = features.chain(images).map(crate::i18n::tr_name).collect();
+    let picked = picked.join(", ");
+    let text = if names.is_empty() {
+        tr!(app, "ui.dependents_none", name = &picked).to_string()
+    } else {
+        let more = names.len().saturating_sub(DEPENDENTS_NAMED);
+        names.truncate(DEPENDENTS_NAMED);
+        let mut list = names.join(", ");
+        if more > 0 {
+            list = format!("{list} {}", tr!(app, "delete.and_more", count = &more.to_string()));
+        }
+        tr!(app, "ui.dependents_used_by", name = &picked, list = &list).to_string()
+    };
+    app.set_localized_status(text, false);
+}
+
 /// `timeline.delete`'s parameters for these features and timeline folders.
 pub(crate) fn delete_params(features: &[u64], groups: &[ObjectId]) -> Value {
     if groups.is_empty() { json!({ "features": features }) } else { json!({ "features": features, "groups": groups }) }
@@ -988,6 +1019,9 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     // One feature's message: not offered for several.
     if !rule.many && feature_message(app, id).is_some() {
         let failed = app.session.model.result(id).is_some_and(|r| r.error.is_some());
+        if failed && solidcraft_engine::cmd::pick_history::inputs(feature).is_some() {
+            v.push(Item::action("ui.pickHistory", tr!(app, "cmd.timeline.inspect_pick"), "inspect").with(json!({ "feature": id })));
+        }
         let label = if failed { "Copy Error Message" } else { "Copy Warning Message" };
         v.push(Item::action("ui.copyMessage", label, "copy").with(json!({ "feature": id })));
     }
@@ -4359,6 +4393,51 @@ mod tests {
         std::sync::Arc::make_mut(&mut h.app.session.doc).marker = None;
         std::sync::Arc::make_mut(&mut h.app.session.doc).features[1].suppressed = true;
         check(&h, &ids, Some(Status::Warning), Some(a), "a suppressed feature has none");
+    }
+
+    #[test]
+    fn closing_pick_history_preserves_the_live_selection_and_undo() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("sketch.create", json!({"plane":"XY","name":"Outline"})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[0,0],[100,0],[100,40],[60,40],[60,70],[0,70]],"closed":true})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("solid.extrude", json!({"sketch":"Outline","distance":15,"operation":"new_body","name":"Plate","body_name":"Bracket"})).unwrap();
+        h.app.run("solid.fillet", json!({"edges":[[100,40,7],[60,40,7],[60,70,7],[0,70,7]],"radius":"5 mm","name":"Corner rounds"})).unwrap();
+        h.app.run("edit.checkpoint", json!({})).unwrap();
+        h.app.run("sketch.edit", json!({"sketch":"Outline"})).unwrap();
+        h.app.run("sketch.delete", json!({"entities":["l2","l3","l4","l5"]})).unwrap();
+        h.app.run("sketch.line", json!({"points":["l1.end",[100,70],"l6.start"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("timeline.rename", json!({"feature":"Plate","name":"Edited plate"})).unwrap();
+        h.frames(3);
+        let id = h.app.session.doc.find_feature("Corner rounds").unwrap().id;
+        h.app.session.selection = vec![solidcraft_engine::Sel::Feature { id }];
+        let item = super::feature_items(&h.app, id).into_iter().find(|i| i.id == "ui.pickHistory").unwrap();
+        let state = |h: &Harness| {
+            let s = &h.app.session;
+            (s.revision, s.selection.clone(), s.undo.len(), s.redo.len(), s.checkpoints().collect::<Vec<_>>())
+        };
+        let before = state(&h);
+        crate::context_menu::run_item(&mut h.app, &item, egui::Pos2::ZERO);
+        h.frames(2);
+        assert!(h.app.pick_history.is_some());
+        crate::test_support::click(&mut h, "dialog:pick_preview");
+        assert!(crate::scenario::handle_at("dialog:pick_history").is_some());
+        assert_eq!(state(&h), before);
+        // A dropdown owns the first Escape. The second closes only the comparison.
+        crate::test_support::click(&mut h, "dialog:Edge");
+        assert!(egui::Popup::is_any_open(&h.ctx));
+        h.step(&json!({"key":"Escape"})).unwrap();
+        h.frames(2);
+        assert!(!egui::Popup::is_any_open(&h.ctx));
+        assert!(h.app.pick_history.is_some());
+        assert!(crate::scenario::rect_of("dialog:pick_history").is_some());
+        assert_eq!(state(&h), before);
+        h.step(&json!({"key":"Escape"})).unwrap();
+        h.frames(2);
+        assert!(h.app.pick_history.is_none());
+        assert_eq!(state(&h), before);
     }
 
     #[test]
