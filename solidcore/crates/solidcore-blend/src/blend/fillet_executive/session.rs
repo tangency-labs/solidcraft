@@ -4375,7 +4375,7 @@ impl<'target> FilletSession<'target> {
             .create_fillet_brep(k, &mut self.objects, error_info);
         self.objects.band_cut_cache = None;
         res?;
-        for [width, asked] in self.objects.narrow_rims.drain(..) {
+        for [width, asked] in std::mem::take(&mut self.objects.narrow_rims) {
             note_narrow_rim_chamfer(width, asked);
         }
         self.note_rolled_chamfer_widths(k)
