@@ -4,8 +4,8 @@
 //!
 //! It is a placing tool (D08): the picked holes are on the sheet as they are clicked. Apply keeps
 //! them and starts the next line or circle; Finish does too, or with none started puts the tool
-//! away. The Holes selector is the shared `Control::Pick`: it shows how
-//! many holes are picked, waits for picks while the tool is in hand, and its × drops them.
+//! away. The Holes or edges selector is the shared `Control::Pick`: it shows how many holes or
+//! edges are picked, waits for picks while the tool is in hand, and its × drops them.
 
 use crate::SolveApp;
 use crate::dialogs::tool_body::ToolBody;
@@ -28,7 +28,9 @@ pub(crate) struct Rows<'a> {
     /// The last hole was refused: the result line says why.
     pub(crate) refused: bool,
     pub(crate) overshoot: &'a mut String,
-    /// Set when the Holes selector's × is pressed.
+    /// A pitch circle's radial lines start at its centre.
+    pub(crate) from_centre: &'a mut bool,
+    /// Set when the Holes or edges selector's × is pressed.
     pub(crate) clear: &'a mut bool,
 }
 
@@ -36,7 +38,7 @@ pub(crate) struct Rows<'a> {
 /// answer: Apply, Ok (Finish), Cancel (Escape or the close button), or none while the card stays
 /// open.
 pub(crate) fn placing(app: &mut SolveApp, ctx: &egui::Context, rows: Rows<'_>) -> Option<Action> {
-    let Rows { holes, edges, result, refused, overshoot, clear } = rows;
+    let Rows { holes, edges, result, refused, overshoot, from_centre, clear } = rows;
     // Labels are keys or English labels: the card's footer translates them, as a feature form's.
     let actions = ToolActions {
         accept: None,
@@ -53,7 +55,7 @@ pub(crate) fn placing(app: &mut SolveApp, ctx: &egui::Context, rows: Rows<'_>) -
         // The tool picks from the sheet while it is in hand, so the selector is always waiting.
         let mut pick = false;
         let holes_pick = Control::Pick {
-            label: tr!("Holes"),
+            label: tr!("ui.drawing_centre_line_tool.holes_or_edges"),
             text,
             active: true,
             filled: holes > 0,
@@ -64,10 +66,18 @@ pub(crate) fn placing(app: &mut SolveApp, ctx: &egui::Context, rows: Rows<'_>) -
             clear,
         };
         let line = if refused { "drawing:center_line:refused" } else { "drawing:center_line:result" };
-        body.fields(vec![
+        let mut fields = vec![
             Field::control("drawing:center_line:holes", holes_pick),
             Field::hint(line, result),
             Field::expr("drawing:center_line:overshoot", tr!("ui.drawing_centre_line_tool.overshoot"), overshoot, "2 mm"),
-        ]);
+        ];
+        // Straight edges never make a pitch circle.
+        if !edges {
+            fields.push(
+                Field::toggle("drawing:center_line:from_centre", tr!("ui.drawing_centre_line_tool.from_centre"), from_centre)
+                    .with_help(tr!("ui.drawing_centre_line_tool.from_centre_tip")),
+            );
+        }
+        body.fields(fields);
     })
 }
