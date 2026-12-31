@@ -101,7 +101,7 @@ pub fn text_step(text: &str, _applied: Option<&[String]>) -> crate::Result<Optio
     }
     let mut context = crate::Document::new("profile frames");
     context.next_id = design.occurrences.iter().map(|o| o.id).max().unwrap_or(0).saturating_add(1);
-    context.components = design.components;
+    context.components = design.components.into();
     context.components.retain(|c| c.id != 0);
     context.occurrences = design.occurrences;
     if context.place_unplaced_components().is_err() {
