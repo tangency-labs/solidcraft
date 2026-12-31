@@ -717,6 +717,8 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         flip: bool,
     ) -> Option<Result<crate::FaceOffset, BackendError>> {
         let face = usize::try_from(face).ok()?;
+        // solidcore's sides as they are, also on a whole sphere or torus, where they can differ from the
+        // front's (`CurveSide`): what a sketch saved must mean the same with and without the loopback.
         Some(crate::offset_on_face_to(Self::own(body)?, face, from, distance, toward, tolerance, flip).map_err(BackendError::from))
     }
 

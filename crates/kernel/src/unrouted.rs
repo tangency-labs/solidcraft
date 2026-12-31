@@ -1567,7 +1567,8 @@ mod tests {
     /// runs behind it: on a flat and a curved sheet and both turned over (Reverse Normal), a round bar, a
     /// hole, the mirror image of each, a cone and a ball. Worked out on the result: left is the
     /// front's normal x the curve's tangent, and the offset went to it or away from it. So a side saved
-    /// in a sketch means the same to every kernel, and changes over when the face is turned over.
+    /// in a sketch means the same to every kernel, and changes over when the face is turned over. A whole
+    /// sphere or torus that looks against its surface is solidcore's exception (`CurveSide`).
     #[test]
     fn the_sides_of_a_curve_are_seen_with_the_faces_front_up() {
         use solidcraft_kernel_api::op_values::{CurveSide, OffsetToward};
