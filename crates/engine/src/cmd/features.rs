@@ -2425,10 +2425,26 @@ pub(crate) fn carry_looks_to_late_pieces(s: &mut Session, before: &solidcraft_do
     !std::sync::Arc::ptr_eq(&design, &s.doc)
 }
 
+/// The bodies `reply` says a step made out of `body` take its physical material and appearance, as
+/// the pieces a cut leaves do; the pieces, each with `body`.
+pub(super) fn carry_looks_to_created(s: &mut Session, reply: &Value, body: &str) -> Vec<(String, String)> {
+    let pieces: Vec<(String, String)> = reply
+        .get("created_bodies")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|piece| *piece != body)
+        .map(|piece| (piece.to_string(), body.to_string()))
+        .collect();
+    carry_looks(s, &pieces);
+    pieces
+}
+
 /// Give each new piece a cut or intersect split off a body (`(piece, body)`) that body's
 /// physical material and appearance, so it is still made of what the body was. A piece that
 /// already has its own (kept under its name from before) keeps it.
-fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
+pub(super) fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
     let inherited_material = |doc: &solidcraft_doc::Document, from: &str| {
         doc.resolved_body_material(from).filter(|m| *m != solidcraft_doc::DEFAULT_MATERIAL).map(str::to_string)
     };
@@ -5980,7 +5996,10 @@ fn combine(s: &mut Session, p: &Value) -> Result<Value> {
     if bool_(p, "new_component").unwrap_or(false) {
         let name = str_(p, "component_name").map(str::to_string).unwrap_or_else(|| format!("{target} Combined"));
         let c = s.execute("component.create", &json!({"name": name, "activate": false}))?;
-        super::component::transfer_constructor_result(s, &json!({"bodies": [target], "component": c["component"]}))?;
+        // Every piece of it: a cut may leave the target in several bodies.
+        let mut bodies = vec![json!(target)];
+        bodies.extend(out["created_bodies"].as_array().into_iter().flatten().cloned());
+        super::component::transfer_constructor_result(s, &json!({"bodies": bodies, "component": c["component"]}))?;
         out["component"] = c["component"].clone();
     }
     Ok(out)
@@ -9413,16 +9432,7 @@ fn split_body(s: &mut Session, p: &Value) -> Result<Value> {
     let before = s.model.state();
     let reply = split_body_feature(s, p)?;
     if let Some(body) = str_(p, "body") {
-        let pieces: Vec<(String, String)> = reply
-            .get("created_bodies")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .filter(|piece| *piece != body)
-            .map(|piece| (piece.to_string(), body.to_string()))
-            .collect();
-        carry_looks(s, &pieces);
+        let pieces = carry_looks_to_created(s, &reply, body);
         carry_painted_faces(s, &before, &pieces, &[])?;
     }
     Ok(reply)
