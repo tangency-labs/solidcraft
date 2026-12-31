@@ -14513,7 +14513,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // So does an annotation plane's dimension the GD&T tool's Feature takes: its value text lies
     // over the model.
     let over_dimension = over_view.is_some_and(|p| crate::model_gdt::dimension_at(app, ui.ctx().viewport_id(), p).is_some());
-    let over_label = over_view.is_some_and(|p| crate::kept_measurements::label_at(app, p));
+    let over_label = over_view.is_some_and(|p| crate::kept_measurements::label_at(app, ui.ctx().viewport_id(), p));
     let cand = if hover_glyph.is_some() || over_dimension || over_label { None } else { cand };
     let cand = if resp.clicked() { cand.map(|(hit, sel)| clicked_pick(app, hit, sel)) } else { cand };
     // The view moved under a still pointer: the highlight under it stays on the face it

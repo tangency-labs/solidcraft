@@ -57,6 +57,45 @@ pub(crate) fn free_rect(view: Rect, obstacles: &[Rect]) -> Rect {
     found
 }
 
+/// The place nearest to `rect` where it is inside `space`, `gap` beside every one of `windows` and
+/// over none of `labels`. `None` where there is none in the columns beside the windows and its own.
+pub(crate) fn clear_place(rect: Rect, space: Rect, windows: &[Rect], labels: &[Rect], gap: f32) -> Option<Rect> {
+    let size = rect.size();
+    let last = space.max - size;
+    if !(rect.is_finite() && space.is_finite() && last.x >= space.left() && last.y >= space.top()) {
+        return None;
+    }
+    let start = rect.min.clamp(space.min, last);
+    let columns = windows.iter().flat_map(|w| [w.left() - gap - size.x, w.right() + gap]).filter(|x| (space.left()..=last.x).contains(x));
+    let covered = |at: Rect| {
+        let labels = labels.iter().filter(move |other| other.shrink(0.5).intersects(at));
+        windows.iter().filter(move |other| other.intersects(at)).chain(labels)
+    };
+    let mut best: Option<(f32, Rect)> = None;
+    for x in std::iter::once(start.x).chain(columns) {
+        for down in [true, false] {
+            let mut at = Rect::from_min_size(pos2(x, start.y), size);
+            // Each step passes at least the one it lay under.
+            while (space.top()..=last.y).contains(&at.top()) {
+                let next = if down {
+                    covered(at).map(|other| other.bottom() + 2.0).reduce(f32::max).map(|y| y.max(at.top() + 1.0))
+                } else {
+                    covered(at).map(|other| other.top() - 2.0 - size.y).reduce(f32::min).map(|y| y.min(at.top() - 1.0))
+                };
+                let Some(y) = next else {
+                    let far = at.min.distance_sq(rect.min);
+                    if best.is_none_or(|(least, _)| far < least) {
+                        best = Some((far, at));
+                    }
+                    break;
+                };
+                at = Rect::from_min_size(pos2(x, y), size);
+            }
+        }
+    }
+    best.map(|(_, at)| at)
+}
+
 /// How many [`free_rect`] answers are remembered (a frame asks for a few).
 const FREE_RECTS_KEPT: usize = 8;
 

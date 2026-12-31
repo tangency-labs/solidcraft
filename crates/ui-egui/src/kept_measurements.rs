@@ -69,7 +69,8 @@ pub struct Kept {
     /// The current row's resolved references, including every piece of a split face.
     lit: Option<(ObjectId, Vec<Sel>)>,
     /// Where each label was last in its view, so it waits there while its value is measured again.
-    places: HashMap<(Option<u64>, ObjectId), Rect>,
+    /// By its window and tile.
+    places: HashMap<(egui::ViewportId, Option<u64>, ObjectId), Rect>,
     /// How many measurings were started.
     #[cfg(test)]
     runs: usize,
@@ -599,27 +600,11 @@ fn place_label(ui: &egui::Ui, id: egui::Id, travel: Rect, rect: &mut Rect) -> Op
     })
 }
 
-/// Whether a label shown in this view lies at `p`: what is under it is not what the pointer means.
-pub(crate) fn label_at(app: &SolveApp, p: Pos2) -> bool {
-    let tile = app.viewport.tile;
-    visible(app) && app.kept_measurements.places.iter().any(|((of, _), rect)| *of == tile && rect.contains(p))
-}
-
-/// `rect` moved down until it covers none of `taken`, within `travel` for its corner; where it was
-/// when there is no room below.
-fn clear_of(taken: &[Rect], rect: Rect, travel: Rect) -> Rect {
-    let mut clear = rect;
-    // Each step goes below one more of them.
-    for _ in 0..=taken.len() {
-        let Some(under) = taken.iter().filter(|other| other.shrink(0.5).intersects(clear)).map(|other| other.bottom()).reduce(f32::max) else {
-            return clear;
-        };
-        clear = Rect::from_min_size(egui::pos2(clear.left(), under + 2.0), clear.size());
-        if clear.top() > travel.bottom() {
-            break;
-        }
-    }
-    rect
+/// Whether a label shown in this view of `window` lies at `p`: what is under it is not what the
+/// pointer means.
+pub(crate) fn label_at(app: &SolveApp, window: egui::ViewportId, p: Pos2) -> bool {
+    let view = (window, app.viewport.tile);
+    visible(app) && app.kept_measurements.places.iter().any(|((of, tile, _), rect)| (*of, *tile) == view && rect.contains(p))
 }
 
 /// Each kept measurement shown is drawn as what it measures, its label beside it as in Measure
@@ -631,7 +616,11 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, p
     if !visible(app) {
         return;
     }
-    let bounds = crate::shell::content_rect(app, proj.rect.intersect(painter.clip_rect())).shrink(6.0);
+    let view = proj.rect.intersect(painter.clip_rect());
+    let content = crate::shell::content_rect(app, view).shrink(6.0);
+    // Labels stay where they can be read and grabbed: beside the ribbon, the panels and the navigator.
+    let bounds = crate::shell::label_space(app, view).shrink(6.0);
+    let bounds = if bounds.is_positive() { bounds } else { content };
     if !bounds.is_positive() {
         return;
     }
@@ -657,7 +646,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, p
         let galley = painter.layout(text, egui::FontId::proportional(t.font_small), t.text, wrap);
         let size = galley.size() + vec2(12.0, 8.0);
         let drawing = measured.and_then(|m| m.drawings.get(&kept.id)?.as_ref());
-        let place = drawing.and_then(|drawing| measure_drawing::paint(painter, proj, drawing, size)).filter(|place| bounds.contains(place.at));
+        let place = drawing.and_then(|drawing| measure_drawing::paint(painter, proj, drawing, size)).filter(|place| content.contains(place.at));
         labels.push((kept, row, galley, size, place));
     }
     let mut corner = bounds.lerp_inside([0.82, 0.12]);
@@ -667,38 +656,48 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, p
         Some(Kind::Measure { labels, .. }) => labels.places().collect(),
         _ => Vec::new(),
     };
-    let tile = app.viewport.tile;
+    let windows: Vec<_> = app.viewport.dialog_rect.into_iter().collect();
+    let travel_of = |size: egui::Vec2| Rect::from_min_max(bounds.min, (bounds.max - size).max(bounds.min));
+    let saved = |kept: &KeptMeasurement, size| Some(Rect::from_min_size(travel_of(size).lerp_inside(kept.callout_position?), size));
+    // The ones with a place of their own come first, wherever they are in the list.
+    taken.extend(labels.iter().filter_map(|(kept, _, _, size, _)| saved(kept, *size)));
+    let clear = |rect: Rect, taken: &[Rect]| {
+        let rect = Rect::from_min_size(travel_of(rect.size()).clamp(rect.min), rect.size());
+        // Under the open window rather than over another label where both cannot be.
+        let place = |windows| crate::viewport_layout::clear_place(rect, bounds, windows, taken, 4.0);
+        place(&windows).or_else(|| place(&[])).unwrap_or(rect)
+    };
+    let view = (ui.ctx().viewport_id(), app.viewport.tile);
     let mut places = HashMap::new();
     // Painted last: no line to a value runs over another label.
     let mut callouts = Vec::new();
     for (kept, row, galley, size, place) in labels {
-        let travel = Rect::from_min_max(bounds.min, (bounds.max - size).max(bounds.min));
-        let own = match (&place, measured, app.kept_measurements.places.get(&(tile, kept.id))) {
-            (Some(place), ..) => {
-                clear_of(&taken, crate::canvas::label_in_sight(app, proj, Rect::from_min_size(travel.clamp(place.beside.min), size)), travel).min
-            }
-            (None, None, Some(before)) => before.min,
-            _ => {
-                let mut slot = egui::Align2::RIGHT_TOP.anchor_size(corner, size);
-                if slot.bottom() > bounds.bottom() {
-                    corner = egui::pos2(corner.x - width - 6.0, bounds.top());
-                    slot = egui::Align2::RIGHT_TOP.anchor_size(corner, size);
-                    width = 0.0;
+        let travel = travel_of(size);
+        let mut rect = saved(kept, size).unwrap_or_else(|| {
+            let own = match (&place, measured, app.kept_measurements.places.get(&(view.0, view.1, kept.id))) {
+                (Some(place), ..) => clear(place.beside, &taken),
+                (None, None, Some(before)) => Rect::from_min_size(travel.clamp(before.min), size),
+                _ => {
+                    let mut slot = egui::Align2::RIGHT_TOP.anchor_size(corner, size);
+                    if slot.bottom() > bounds.bottom() {
+                        corner = egui::pos2(corner.x - width - 6.0, bounds.top());
+                        slot = egui::Align2::RIGHT_TOP.anchor_size(corner, size);
+                        width = 0.0;
+                    }
+                    width = width.max(slot.width());
+                    corner = slot.right_bottom() + vec2(0.0, 4.0);
+                    clear(slot, &taken)
                 }
-                width = width.max(slot.width());
-                corner = slot.right_bottom() + vec2(0.0, 4.0);
-                slot.min
-            }
-        };
-        let min = kept.callout_position.map_or(own, |at| travel.lerp_inside(at));
-        let mut rect = Rect::from_min_size(travel.clamp(min), size);
-        // Its own place stays reserved while it is dragged, so no other label jumps there.
-        taken.push(Rect::from_min_size(own, size));
+            };
+            // Its own place stays reserved while it is dragged, so no other label jumps there.
+            taken.push(own);
+            own
+        });
         let id = egui::Id::unique(("kept_callout", &model, app.viewport.tile, kept.id));
         if let Some(position) = place_label(ui, id, travel, &mut rect) {
             moved = Some((kept.id, position));
         }
-        places.insert((tile, kept.id), rect);
+        places.insert((view.0, view.1, kept.id), rect);
         crate::scenario::publish_target(&format!("measure:callout:{}", kept.id), rect);
         let outline = egui::Stroke::new(1.0, t.accent);
         let leader = match &place {
@@ -715,7 +714,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, p
     for (rect, galley, outline, leader) in callouts {
         crate::viewport::draw_callout(painter, rect, galley, (t.panel, t.text), outline, leader);
     }
-    app.kept_measurements.places.retain(|(of, _), _| *of != tile);
+    app.kept_measurements.places.retain(|(of, tile, _), _| (*of, *tile) != view);
     app.kept_measurements.places.extend(places);
     if let Some((id, position)) = moved {
         if let Err(e) = change(app, "measurement.callout", json!({"measurement": id, "visible": true, "position": position})) {

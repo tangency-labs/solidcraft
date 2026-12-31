@@ -5,6 +5,26 @@ use cad_geom::det::DetMath;
 use serde_json::json;
 use solidcraft_viewport::StandardView;
 
+/// Beside one window is under the other: the place beside both, and none over a label.
+#[test]
+fn a_label_finds_the_nearest_place_under_no_window_and_over_no_label() {
+    let rect = |x0, y0, x1, y1| Rect::from_min_max(pos2(x0, y0), pos2(x1, y1));
+    let space = rect(4.0, 4.0, 796.0, 596.0);
+    let windows = [rect(270.0, 100.0, 570.0, 450.0), rect(8.0, 100.0, 256.0, 500.0)];
+    let label = rect(100.0, 200.0, 200.0, 226.0);
+    let clear = |label, windows: &[Rect], labels: &[Rect]| clear_place(label, space, windows, labels, 4.0);
+    let found = clear(label, &windows, &[]).unwrap();
+    assert!(space.contains_rect(found) && windows.iter().all(|w| !w.intersects(found)), "{found:?}");
+    assert_eq!(found, rect(100.0, 72.0, 200.0, 98.0), "above both is nearest");
+    assert_eq!(clear(label, &[], &[]), Some(label), "it stays where nothing covers it");
+    // Labels touch without covering each other. One beside both windows makes way for another.
+    let over = clear(label, &windows, &[rect(90.0, 60.0, 300.0, 99.0)]).unwrap();
+    assert_eq!(over, rect(100.0, 32.0, 200.0, 58.0));
+    assert_eq!(clear(rect(900.0, -50.0, 1000.0, -24.0), &[], &[]), Some(rect(696.0, 4.0, 796.0, 30.0)), "back in the view");
+    assert_eq!(clear(label, &[space.expand(9.0)], &[]), None);
+    assert_eq!(clear(rect(0.0, 0.0, 900.0, 20.0), &[], &[]), None, "wider than the space");
+}
+
 /// SolidCraft's default navigation bar measured on `canvas` with `caps`.
 fn default_bar(canvas: Rect, caps: crate::navigation::NavCaps) -> Rect {
     crate::navigation_slots::install();

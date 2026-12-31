@@ -4246,18 +4246,12 @@ fn label_in_view(proj: &Proj, moved: egui::Rect) -> egui::Rect {
     egui::Rect::from_min_size(min, moved.size())
 }
 
-/// `label` inside the view, and beside the open window or the Browser where it would be under one
-/// and there is room.
-pub(crate) fn label_in_sight(app: &SolveApp, proj: &Proj, label: egui::Rect) -> egui::Rect {
-    let covers = app.viewport.dialog_rect.into_iter().chain(crate::shell::left_panels(app));
-    covers.fold(label_in_view(proj, label), |label, cover| {
-        if !cover.intersects(label) {
-            return label;
-        }
-        let beside =
-            [cover.left() - 4.0 - label.width(), cover.right() + 4.0].map(|x| egui::Rect::from_min_size(egui::pos2(x, label.top()), label.size()));
-        beside.into_iter().find(|label| label_in_view(proj, *label) == *label).unwrap_or(label)
-    })
+/// `label` where it can be read: in the view's free part, and beside the open window where there is
+/// room.
+fn label_in_sight(app: &SolveApp, proj: &Proj, label: egui::Rect) -> egui::Rect {
+    let space = crate::shell::label_space(app, proj.rect).shrink(4.0);
+    let windows: Vec<_> = app.viewport.dialog_rect.into_iter().collect();
+    crate::viewport_layout::clear_place(label, space, &windows, &[], 4.0).unwrap_or_else(|| label_in_view(proj, label))
 }
 
 /// The value of a measurement shown on the model: a line between the ends of the shown distance

@@ -191,6 +191,23 @@ pub(crate) fn over_panel(app: &SolveApp, p: egui::Pos2) -> bool {
     panel && !in_front.into_iter().any(|r| r.contains(p))
 }
 
+/// The largest part of `view` that the ribbon, the panels, the navigator and the navigation bar
+/// leave free: where a label drawn over the model can be read and grabbed. Tool windows move, so
+/// they take nothing from it.
+pub(crate) fn label_space(app: &SolveApp, view: Rect) -> Rect {
+    let content = content_rect(app, view);
+    let docked = workspace_content(app, content);
+    // A free part of a turned rectangle or of nothing says nothing: the content stands in for it.
+    let docked = if docked.is_finite() && docked.is_positive() { docked } else { content };
+    let mut covers = left_panels(app);
+    covers.extend(&app.shell.cards);
+    if let Some(layout) = &app.viewport.layout {
+        covers.extend([layout.axis_view, layout.navigation]);
+    }
+    let free = crate::viewport_layout::free_rect(docked, &covers);
+    if free.is_finite() && free.is_positive() { free } else { docked }
+}
+
 /// The full workspace remains the anchor for independent controls.
 pub(crate) fn content_rect(app: &SolveApp, viewport: Rect) -> Rect {
     // The content kept from the last frame can lie outside a viewport that has shrunk or moved

@@ -22,11 +22,11 @@ A measurement of a whole body comes from the command: Measure picks no bodies, s
 
 Open **Measurements** to see each saved name, quantity and current value or state with Measure closed. Click a row to highlight its references. The Browser and **Kept** select the same measurement, even when two placements have measurements with the same name.
 
-Double-click a row or press F2 to open its name and **Pick again** in Measure. With Measure closed, select a row and press Delete to remove just that measurement. Undo restores it. You can also edit or delete a measurement from its row menu. When both lists are closed, the selection and highlight clear and measurements stop updating until you open either list again.
+Double-click a row or press F2 to open its name and **Pick again** in Measure. With Measure closed, select a row and press Delete to remove just that measurement. Undo restores it. You can also edit or delete a measurement from its row menu. When both lists are closed, the selection and highlight clear. Measurements that show in the view keep updating. If none shows, or **Measurements** is hidden or a sketch is open, they stop updating until you open either list again.
 
 ## In the view
 
-A kept measurement that shows is drawn as Measure draws the same value: a distance between its two ends, a diameter or a radius across the circle or the hole, a length beside the edge, an angle as an arc, an area on its face, with its name in front of the value. A volume has no such drawing and shows its label alone. It stays when Measure is closed. Drag the label to place it.
+A kept measurement that shows is drawn as Measure draws the same value: a distance between its two ends, a diameter or a radius across the circle or the hole, a length beside the edge, an angle as an arc, an area on its face, with its name in front of the value. A volume has no such drawing and shows its label alone. It stays when Measure is closed. Drag the label to place it. Labels stay clear of the ribbon, the panels, the navigator and the navigation bar, and of each other. In a smaller window a placed label moves in with the free part of the view.
 
 The eye of a row under **Measurements** in the Browser hides or shows one, and the eye of the folder all of them: the folder gives back the ones that showed. Hiding keeps the measurement and the place of its label. Each is one undo step and is saved with the design. While a value is measured again, and when it is not there now or lost, there is no drawing, and the label says so in place of the number.
 

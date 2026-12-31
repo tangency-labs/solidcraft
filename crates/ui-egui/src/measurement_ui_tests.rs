@@ -2650,3 +2650,114 @@ fn fifty_drawn_measurements_are_only_projected_when_the_view_turns() {
     assert_eq!(crate::kept_measurements::runs(&h), runs);
     assert!(line_joins(&mut h, [15.0, 20.0, 5.0], [25.0, 20.0, 5.0]), "and they turn with it");
 }
+
+/// What a label must stay clear of to be read and grabbed.
+fn over_labels(h: &Harness) -> Vec<egui::Rect> {
+    let layout = h.app.viewport.layout.as_ref().unwrap();
+    let mut over = crate::shell::left_panels(&h.app);
+    over.extend(&h.app.shell.cards);
+    over.extend([layout.axis_view, layout.navigation]);
+    over.retain(|r| r.is_positive());
+    assert!(!h.app.shell.cards.is_empty() && over.len() >= 4, "ribbon, Browser, navigator and navigation bar: {over:?}");
+    over
+}
+
+/// A new label lies clear of the ribbon, the Browser and the navigator, with a drawing and without,
+/// and dragging can't put it under them.
+#[test]
+fn kept_labels_can_be_read_and_grabbed_in_a_small_window() {
+    for size in [[1280, 720], [900, 600]] {
+        let mut h = plate_pin_and_stop();
+        h.call("ui.resize", json!({"width": size[0], "height": size[1]}));
+        let hole = vec![face_of(&h, "Plate", [25.0, 20.0, 5.0])];
+        let drawn = keep_row(&mut h, hole, "measure_item_0_0");
+        let volume = json!({"value": "volume", "items": [{"type": "body", "body": "Pin"}], "show_callout": true});
+        h.app.run("measurement.add", volume).unwrap();
+        let plain = h.app.session.doc.measurements[1].id;
+        // The hole under the ribbon, from where its label would lie there too.
+        let at = |h: &Harness| {
+            let view = h.app.viewport.rect.unwrap();
+            crate::viewport::projection(&h.app, view).to_screen(cad_values::Vec3::new(20.0, 20.0, 5.0)).unwrap()
+        };
+        let ribbon = |h: &Harness| h.app.shell.cards.iter().any(|card| card.shrink(20.0).contains(at(h)));
+        for down in 0..60 {
+            let target = [30.0, 18.0, 5.0 - 2.0 * f64::from(down)];
+            h.call("ui.camera", json!({"yaw": -1.05, "pitch": 0.62, "distance": 150, "target": target}));
+            h.frames(1);
+            if ribbon(&h) {
+                break;
+            }
+        }
+        assert!(ribbon(&h), "{size:?}: {:?} under {:?}", at(&h), h.app.shell.cards);
+        crate::kept_measurements::settle(&mut h);
+        assert!(crate::kept_measurements::drawing(&h, drawn).is_some() && crate::kept_measurements::drawing(&h, plain).is_none());
+        let view = h.app.viewport.rect.unwrap();
+        let clear = |h: &Harness, id, what: &str| {
+            let label = callout_rect(id).unwrap();
+            let over = over_labels(h);
+            assert!(view.contains_rect(label) && over.iter().all(|r| !r.intersects(label)), "{size:?} {what}: {label:?} under {over:?}");
+            label
+        };
+        for id in [drawn, plain] {
+            clear(&h, id, "new");
+            for (x, y) in [(view.center().x, view.top() + 20.0), (view.left() + 40.0, view.center().y), (view.right() - 20.0, view.top() + 60.0)] {
+                h.frames(20);
+                let from = clear(&h, id, "before a drag").center();
+                h.call("ui.drag", json!({"x0": from.x, "y0": from.y, "x1": x, "y1": y, "steps": 6}));
+                h.frames(2);
+                let to = clear(&h, id, "dragged").center();
+                assert!((to - from).length() > 5.0, "{size:?}: it was grabbed");
+            }
+            // One saved in another window, at any edge of it.
+            for position in [[0.0, 0.0], [0.82, 0.0], [1.0, 0.0], [0.0, 0.5], [1.0, 1.0]] {
+                h.app.run("measurement.callout", json!({"measurement": id, "visible": true, "position": position})).unwrap();
+                h.frames(2);
+                clear(&h, id, "saved");
+            }
+        }
+    }
+}
+
+/// A label keeps clear of one the user has placed, also of one that comes after it in the list, and
+/// of a label with no drawing.
+#[test]
+fn new_kept_labels_make_way_for_placed_ones() {
+    let mut h = plate_pin_and_stop();
+    let hole = vec![face_of(&h, "Plate", [25.0, 20.0, 5.0])];
+    let first = keep_row(&mut h, hole, "measure_item_0_0");
+    let mut labels = vec![first];
+    for body in ["Pin", "Stop"] {
+        let volume = json!({"value": "volume", "items": [{"type": "body", "body": body}], "show_callout": true});
+        h.app.run("measurement.add", volume).unwrap();
+        labels.push(h.app.session.doc.measurements.last().unwrap().id);
+    }
+    crate::kept_measurements::settle(&mut h);
+    let apart = |what: &str| {
+        let rects: Vec<_> = labels.iter().map(|id| callout_rect(*id).unwrap()).collect();
+        for (i, rect) in rects.iter().enumerate() {
+            assert!(rects.iter().skip(i + 1).all(|other| !other.shrink(0.5).intersects(*rect)), "{what}: {rects:?}");
+        }
+    };
+    apart("new");
+    // Each of the later ones dropped on the first one's place, which makes way.
+    for id in &labels[1..] {
+        h.frames(20);
+        let (from, to) = (callout_rect(*id).unwrap().center(), callout_rect(first).unwrap().center());
+        h.call("ui.drag", json!({"x0": from.x, "y0": from.y, "x1": to.x, "y1": to.y, "steps": 6}));
+        h.frames(2);
+        assert!((callout_rect(*id).unwrap().center() - to).length() < 2.0, "it stays where it was put");
+        apart("placed");
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.frames(2);
+    }
+    // The first one put where the others stand by themselves.
+    let to = callout_rect(labels[1]).unwrap().center();
+    let from = callout_rect(first).unwrap().center();
+    h.call("ui.drag", json!({"x0": from.x, "y0": from.y, "x1": to.x, "y1": to.y, "steps": 6}));
+    h.frames(2);
+    apart("the first one placed");
+    // Another window of the view has its own labels.
+    let at = callout_rect(first).unwrap().center();
+    assert!(crate::kept_measurements::label_at(&h.app, h.ctx.viewport_id(), at));
+    assert!(!crate::kept_measurements::label_at(&h.app, egui::ViewportId::from_hash_of("another"), at));
+}
