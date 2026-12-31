@@ -7,8 +7,7 @@
 //! The handlers read their parameters from the raw JSON, so each key here reads as its handler
 //! reads it and fails with the handler's message. Whether a body or a face exists, and whether a
 //! value evaluates and fits the surface, stay the handlers' to check. Where a handler ignores a
-//! key of the wrong type (a `chain` that isn't true or false, an item of `faces` that isn't a
-//! point, which the handlers skip), the contract refuses it.
+//! key of the wrong type (a `chain` that isn't true or false), the contract refuses it.
 
 use std::borrow::Cow;
 
@@ -49,8 +48,8 @@ fn body_name<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
 }
 
 /// Points on faces of one body, at most 10 000: the faces Unstitch takes out, Reverse Normal turns
-/// over or Fair Surface fairs. The handlers skip an item that isn't a point, and read `faces`
-/// that isn't a list as none; the contract refuses both.
+/// over or Fair Surface fairs. An item that isn't a point, or `faces` that isn't a list, is
+/// refused.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FacePoints(pub Vec<Value>);
 
@@ -270,8 +269,6 @@ fn thicken_thickness_schema(generator: &mut SchemaGenerator) -> Schema {
 }
 
 /// Points on the faces to offset, 1 to 10 000, with the handler's message for anything else.
-/// The handler skips an item that isn't a point and refuses the call only when none is left; the
-/// contract refuses any such item.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OffsetFaces(pub Vec<Value>);
 
@@ -626,7 +623,7 @@ fn up_to_schema(generator: &mut SchemaGenerator) -> Schema {
     });
     let plane = generator.subschema_for::<PlaneParam>();
     json_schema!({
-        "description": "Extend up to this instead of by `distance`: `bounds`, back to the surface's own bounds (natural mode only); `each_other`, two faces extended at each other (`edges` picks exactly two edges, the end edge of each of two faces at a corner they share, such as two law strips off a base's two edges at its corner: each face is continued in its own surface past its edge until it reaches the other's surface, both are cut where they meet and sewn, the joint running from the corner up to the shorter face's top and the taller keeping its part above it; natural, tangent or curvature mode, not law; refused with the reason when they don't meet past their end edges); a face, its surface extended; a whole body, where the surface first runs into any of its faces (natural or law mode: a law strip stops there; where the body is smaller than the extension, the surfaces of the faces it meets first are extended for the cut); or a plane.",
+        "description": "Extend up to this instead of by `distance`: `bounds`, back to the surface's own bounds (natural mode only); `each_other`, two faces extended at each other (`edges` picks exactly two edges, the end edge of each of two faces at a corner they share, such as two law strips off a base's two edges at its corner: each face is continued in its own surface past its edge until it reaches the other's surface, both are cut where they meet and sewn, the joint running from the corner up to the shorter face's top and the taller keeping its part above it; natural, tangent or curvature mode, not law; refused with the reason when they don't meet past their end edges); a face, its surface extended; a whole body, where the surface first runs into any of its faces (natural mode, or an Angle strip (mode `law`), which stops there; where the body is smaller than the extension, the surfaces of the faces it meets first are extended for the cut; where the extension passes a surface body beside its border, the surfaces of the faces it passes; the warning then names the end that stays open past the body, or says that the end could not be checked for it); or a plane.",
         "anyOf": [{"const": "bounds"}, {"const": "each_other"}, face, whole, plane]
     })
 }
@@ -1596,7 +1593,7 @@ fn patch_edges_schema(generator: &mut SchemaGenerator) -> Schema {
     })
 }
 
-/// A patch's `profiles_3d`: 1 to 128 indices of the sketch's planar 3D loops, as listed by
+/// A patch's `profiles_3d`: 1 to 128 indices of the sketch's closed 3D loops, as listed by
 /// `sketch.inspect`, read as `profiles_3d_param` reads it, with its messages.
 fn patch_profiles_3d<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
     let v = Value::deserialize(d)?;
@@ -1615,7 +1612,7 @@ fn patch_profiles_3d<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D
 
 fn patch_profiles_3d_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "description": "Indices of the sketch's planar 3D-sketch loops to patch, each in its own plane, as `sketch.inspect` lists them under `profiles_3d`: 1 to 128. Without `profiles`, the sketch's own-plane profiles stay untouched.",
+        "description": "Indices of the sketch's closed 3D-sketch loops to patch, as `sketch.inspect` lists them under `profiles_3d`: a planar loop in its own plane, one that lies in no plane (`planar: false`) with one smooth B-spline face on its curves. 1 to 128. Without `profiles`, the sketch's own-plane profiles stay untouched.",
         "type": "array",
         "items": {"type": "integer", "minimum": 0},
         "minItems": 1,
@@ -1668,10 +1665,15 @@ pub struct PatchResult {
     pub feature: FeatureResult,
     /// How much fuller a fitted patch's middle was made (the call's `crown`, 0 by default).
     pub crown: f64,
-    /// How the patch meets the faces beside its loop: `all` when it is not g0, and the edges
-    /// picked with their own `g`; `{}` when every edge is g0.
+    /// How the patch was asked to meet the faces beside its loop: `all` when it is not g0, and
+    /// the edges picked with their own `g`; `{}` when every edge is g0.
     #[schemars(schema_with = "patch_continuity_reply_schema")]
     pub continuity: solidcraft_doc::PatchContinuity,
+    /// The corners near which the patch is only tangent (g1) although g2 or higher was asked:
+    /// an edge asked only g0 curves differently there from the face beside the other edge. Left
+    /// out when there are none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tangent_corners: Option<usize>,
 }
 
 fn patch_continuity_reply_schema(generator: &mut SchemaGenerator) -> Schema {
@@ -1681,7 +1683,7 @@ fn patch_continuity_reply_schema(generator: &mut SchemaGenerator) -> Schema {
         "required": ["edge", "g"]
     });
     json_schema!({
-        "description": "How the patch meets the faces beside its loop: `all` when it is not g0, and the edges picked with their own `g`; `{}` when every edge is g0.",
+        "description": "How the patch was asked to meet the faces beside its loop: `all` when it is not g0, and the edges picked with their own `g`; `{}` when every edge is g0.",
         "type": "object",
         "properties": {"all": patch_word(), "edges": {"type": "array", "items": entry}}
     })

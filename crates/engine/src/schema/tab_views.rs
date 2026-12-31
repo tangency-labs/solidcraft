@@ -243,6 +243,18 @@ pub struct TabViewMoveParams {
     pub to: u64,
 }
 
+/// `tab.view.preview_selection`: a temporary model view with its own camera.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TabViewPreviewParams {
+    /// Placed body names. Omit to use the current selection, including nested occurrences.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bodies: Option<Vec<String>>,
+    /// Close the current preview without changing the model.
+    #[serde(default)]
+    pub close: bool,
+}
+
 /// `tab.view.reopen` and `tab.view.list` take no parameters.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]

@@ -10,9 +10,7 @@
 //! are too wide is halved: the pieces are matched better, and the coefficients close in on the
 //! polynomials, both by the square of the length.
 
-use super::{
-    bernstein_product, bezier_chain, bezier_part, bezier_segment, clamped, distinct_knots,
-};
+use super::{bernstein_product, bezier_chain, bezier_part, clamped, distinct_knots};
 use crate::blend::fillet_section::interval::Ivl;
 use crate::curve::curve::Curve;
 use crate::geom::extent1d::Extent1d;
@@ -20,6 +18,7 @@ use crate::geom::global_solver::SolverOperation;
 use crate::kernel::Kernel;
 use crate::nurbs::curve_enclosure::NurbsCurve;
 use crate::query::tangent_edge::curve_nurbs;
+use crate::surface::surface::composed_trim_gap::bezier_segment;
 use crate::{Result, SolidError};
 
 const OP: &str = "query::curve_surface_gap::setback";
