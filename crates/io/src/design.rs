@@ -1750,6 +1750,30 @@ pub fn read_design_kept_links_bytes(bytes: &[u8]) -> Result<Vec<KeptLink>> {
         .collect())
 }
 
+/// What the document of a design says of the kernel that can't build it.
+#[derive(serde::Deserialize)]
+struct KernelKept {
+    #[serde(default, deserialize_with = "solidcraft_doc::kernel_stamp::KeptOnSolidcore::if_readable")]
+    kept_on_solidcore: Option<solidcraft_doc::kernel_stamp::KeptOnSolidcore>,
+}
+
+/// What the design file at `path` says of a kernel that can't build it, read from `document.json`
+/// alone. `None` also for a file that can't be read so: opening it says why.
+pub fn read_kept_on_solidcore(path: &str) -> Option<solidcraft_doc::kernel_stamp::KeptOnSolidcore> {
+    read_document_part_file::<KernelKept>(path, None, |_| true).ok()??.kept_on_solidcore
+}
+
+/// [`read_kept_on_solidcore`] for the bytes of a design file.
+pub fn read_kept_on_solidcore_bytes(bytes: &[u8]) -> Option<solidcraft_doc::kernel_stamp::KeptOnSolidcore> {
+    crate::limits::check(crate::limits::Kind::Design, bytes.len() as u64).ok()?;
+    let kept: Option<KernelKept> = if is_design_container(bytes) {
+        read_package_document_part(&mut PackageReader::new(Cursor::new(bytes)).ok()?).ok()
+    } else {
+        serde_json::from_slice(bytes).ok()
+    };
+    kept?.kept_on_solidcore
+}
+
 /// Inspect a design's component link paths and authored content SHA-256 fingerprint in a single
 /// pass over its bytes.
 ///
@@ -1988,6 +2012,22 @@ pub fn read_stale_model(bytes: &[u8]) -> Option<solidcraft_doc::SavedModel> {
         return None;
     }
     DesignContainerReader::new(Cursor::new(bytes)).ok()?.stale_geometry()
+}
+
+/// The model a design file (`bytes`) keeps, this build's or another's, as the kernel this is called on
+/// computed it: what a rebuild on another kernel is compared with. `None` for a file that keeps none
+/// of that kernel, and for a signed one, whose signature does not cover it.
+pub fn read_kept_model(bytes: &[u8]) -> Option<solidcraft_doc::SavedModel> {
+    if !is_design_container(bytes) {
+        return None;
+    }
+    let mut reader = DesignContainerReader::new(Cursor::new(bytes)).ok()?;
+    if reader.has_provenance() || !reader.has_model_cache() {
+        return None;
+    }
+    let document = reader.reader.document(max_design()).ok()?;
+    let (manifest, _) = native_cache::read_manifest(&mut reader.reader, &document).ok()?;
+    native_cache::decode_geometry(&mut reader.reader, manifest).ok()
 }
 
 /// A design file read for opening ([`read_design_file_once`]): its document, the model it keeps,
@@ -5958,7 +5998,6 @@ mod tests {
         assert_eq!(native_cache::identity(), native_cache::identity_for_kernel(active));
         // A route that asks a registered kernel for an operation keeps caches of its own; the
         // all-solidcore route keeps today's identity.
-        let route: std::collections::BTreeMap<String, String> = [("fillet".to_owned(), "probe".to_owned())].into();
         // A design that runs on a kernel of its own names that one in its saved model, which a
         // design on solidcore then does not take.
         #[derive(Debug)]
@@ -5972,10 +6011,10 @@ mod tests {
         let on_own = Document { runs_on: solidcraft_doc::kernel_stamp::RunsOn::only(own), ..doc.clone() };
         let bytes = write_design_container_with_cache(&on_own, DesignCompression::Fast, None, Some(&native_geometry())).unwrap();
         let own_manifest: Value = serde_json::from_slice(&parts(&bytes)["cache/model.json"]).unwrap();
-        assert_eq!(own_manifest["kernel"], json!(format!("{active} route:*=own")));
+        assert_eq!(own_manifest["kernel"], json!(format!("{active} route:*=own alone")));
         assert!(read_design_geometry(&bytes).is_none(), "not solidcore's");
         assert!(on_own.runs_on.run(|| read_design_geometry(&bytes)).is_some(), "its own");
-        let routed = native_cache::identity_for_route("solidcore", &route);
+        let routed = native_cache::identity_for_route("solidcore", Some("route:fillet=probe".to_owned()));
         assert_ne!(routed, native_cache::identity_for_kernel("solidcore"));
         assert_eq!(routed.as_array().and_then(|a| a.last()), Some(&json!("route:fillet=probe")));
 
