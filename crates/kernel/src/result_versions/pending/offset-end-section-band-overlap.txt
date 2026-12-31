@@ -1,1 +1,0 @@
-offset: two rounds meeting an adjacent chamfer at radius equal to the chamfer distance (within tolerance of the end section) now hit the band-overlap check and build the closed mitred solid in turns instead of slipping between the interior and past-end checks and failing as non-closed (#35578)

@@ -1,1 +1,0 @@
-boolean: the end of a curve that only cuts off a corner gets no vertex on a coincident edge pair (#38274)

@@ -44,7 +44,7 @@ fn triangle_with_first_edge(traced: Curve) -> b::Brep {
         .map(|k| b::OrientedEdge {
             edge: k as u32,
             forward: true,
-            pcurve: Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![uv[k], uv[(k + 1) % 3]] },
+            pcurve: (Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![uv[k], uv[(k + 1) % 3]] }).into(),
         })
         .collect();
     let face = b::Face { nurbs: None, surface: plane(0.5), domain: [[0.0, 1.0], [0.0, 1.0]], loops: vec![b::Loop::Edges { edges: uses }] };
@@ -227,6 +227,89 @@ fn a_web_that_crosses_a_tube_and_ends_on_it_meets_it_twice_in_either_order() {
             at.sort_by(|l, r| l.0.total_cmp(&r.0));
             assert_eq!(at, [(-10.0, false), (10.0, false)]);
         }
+    }
+}
+
+/// #41870: the tube fits between the four sides. Each horizontal face therefore meets it
+/// in a full circle about z. A rim at one end comes after the crossing in tube-first order.
+#[test]
+fn a_tube_ending_on_a_box_keeps_its_rim_beside_the_crossing() {
+    use solidcore_record::{Plane, Seg2, Vec2, Vec3};
+    use std::f64::consts::TAU;
+
+    let block = crate::box_solid(Vec3::new(-30.0, -30.0, 0.0), Vec3::new(60.0, 60.0, 10.0)).unwrap();
+    for (radius, from, to) in [(9.5, 0.0, 20.0), (9.6, 0.0, 20.0), (10.0, 0.0, 20.0), (10.0, -5.0, 10.0), (10.0, -5.0, 15.0)] {
+        let round = Seg2::Arc { center: Vec2::new(0.0, 0.0), radius, start: 0.0, sweep: TAU };
+        let tube = crate::extrude_sheet(&Plane::XY, &[vec![round]], from, to).unwrap();
+        for (tube_first, a, b) in [(true, &tube, &block), (false, &block, &tube)] {
+            let edges = crate::intersection::meeting_edges(a, None, b, None, 1e-2).unwrap();
+            let case = format!("radius {radius}, z {from}..{to}, tube first {tube_first}");
+            assert_eq!(edges.len(), 2, "{case}");
+            assert!(!edges[0].on_own_edge, "{case}");
+            for z in [0.0, 10.0] {
+                let edge = edges.iter().find(|e| (e.points[0].z - z).abs() < 1e-8).unwrap_or_else(|| panic!("{case}: missing z = {z}"));
+                assert_eq!(edge.on_own_edge, tube_first && (z == from || z == to), "{case}");
+                let length = solidcore_ops::curve::arc_length(&edge.curve, Some(edge.interval)).unwrap();
+                assert!((length - TAU * radius).abs() < 1e-7, "{case}: {length}");
+                assert!(edge.points[0].dist(*edge.points.last().unwrap()) < 1e-8, "{case}");
+                let centre = Vec3::new(0.0, 0.0, z);
+                assert!(edge.points.iter().all(|p| (p.z - z).abs() < 1e-8 && (p.dist(centre) - radius).abs() < 1e-8), "{case}");
+            }
+        }
+    }
+}
+
+/// #43348: a tube of radius 28 centred at (10, 0) on a 60 x 60 x 10 box reaches past
+/// the box's side at x = 30. Both pick orders give the same arcs at z = 0 and z = 10,
+/// and the two upright lines at x = 30.
+#[test]
+fn a_tube_reaching_past_a_box_side_keeps_its_rim_in_either_order() {
+    use cad_geom::det::DetMath;
+    use solidcore_record::{Plane, Seg2, Vec2, Vec3};
+    use std::f64::consts::TAU;
+
+    let block = crate::box_solid(Vec3::new(-30.0, -30.0, 0.0), Vec3::new(30.0, 30.0, 10.0)).unwrap();
+    let round = Seg2::Arc { center: Vec2::new(10.0, 0.0), radius: 28.0, start: 0.0, sweep: TAU };
+    let tube = crate::extrude_sheet(&Plane::XY, &[vec![round]], 0.0, 20.0).unwrap();
+    let arc = 28.0 * (TAU - 2.0 * (20.0_f64 / 28.0).det_acos());
+    let mut expected = vec![10.0, 10.0, arc, arc];
+    expected.sort_by(f64::total_cmp);
+    for (tube_first, a, b) in [(true, &tube, &block), (false, &block, &tube)] {
+        let case = if tube_first { "tube first" } else { "box first" };
+        let edges = crate::intersection::meeting_edges(a, None, b, None, 1e-2).unwrap();
+        assert_eq!(edges.len(), 4, "{case}: {edges:?}");
+        let mut lengths: Vec<f64> = edges.iter().map(|e| solidcore_ops::curve::arc_length(&e.curve, Some(e.interval)).unwrap()).collect();
+        lengths.sort_by(f64::total_cmp);
+        for (got, want) in lengths.iter().zip(&expected) {
+            assert!((got - want).abs() < 1e-7, "{case}: {lengths:?} against {expected:?}");
+        }
+        for z in [0.0, 10.0] {
+            let edge =
+                edges.iter().find(|e| e.points.iter().all(|p| (p.z - z).abs() < 1e-8)).unwrap_or_else(|| panic!("{case}: missing arc at z = {z}"));
+            assert_eq!(edge.on_own_edge, tube_first && z == 0.0, "{case}, z = {z}");
+        }
+        let lines: Vec<_> = edges.iter().filter(|e| (e.points[0].z).abs() < 1e-8 && (e.points.last().unwrap().z - 10.0).abs() < 1e-8).collect();
+        assert_eq!(lines.len(), 2, "{case}: {edges:?}");
+        assert!(lines.iter().all(|e| (e.points[0].x - 30.0).abs() < 1e-8 && (e.points.last().unwrap().x - 30.0).abs() < 1e-8), "{case}");
+    }
+}
+
+/// The wall lies inside all four sides, so its foot and its crossing each run
+/// along the whole spline, from (-18, 2) to (18, -2) in the xy plane.
+#[test]
+fn a_wavy_wall_keeps_both_its_foot_and_its_crossing() {
+    use solidcore_record::{Plane, Vec3};
+    let fit: Vec<_> = (0..10).map(|i| [4.0 * f64::from(i) - 18.0, if i % 2 == 0 { 2.0 } else { -2.0 }]).collect();
+    let wall = crate::extrude_sheet_whole_curves(&Plane::XY, &[c1_pieces(&fit)], 0.0, 20.0, &|_, _| true).unwrap();
+    let block = crate::box_solid(Vec3::new(-30.0, -30.0, 0.0), Vec3::new(60.0, 60.0, 10.0)).unwrap();
+    let edges = crate::intersection::meeting_edges(&wall, None, &block, None, 1e-2).unwrap();
+    assert_eq!(edges.len(), 2);
+    for (e, z) in edges.iter().zip([10.0, 0.0]) {
+        assert_eq!(e.on_own_edge, z == 0.0);
+        let a = Vec3::new(-18.0, 2.0, z);
+        let b = Vec3::new(18.0, -2.0, z);
+        let (p, q) = (e.points[0], *e.points.last().unwrap());
+        assert!(p.dist(a).max(q.dist(b)).min(p.dist(b).max(q.dist(a))) < 1e-5);
     }
 }
 
