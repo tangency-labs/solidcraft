@@ -754,7 +754,7 @@ fn edges_used_up(rec: &Faces, picks: &[(usize, f64)], within: f64) -> Vec<UsedUp
     let ends = |e: usize| rec.rec.edges.get(e).map(|x| x.vertices);
     let at = |e: usize, v: u32| ends(e).is_some_and(|x| x.contains(&v));
     let mut found: Vec<UsedUp> = Vec::new();
-    for &(c, own) in picks {
+    for &(c, _) in picks {
         let Some([a, b]) = ends(c).filter(|[a, b]| a != b) else { continue };
         let others = |v: u32| -> Vec<(usize, f64)> { picks.iter().copied().filter(|&(e, _)| e != c && at(e, v)).collect() };
         let (corner, far, beside) = match (others(a), others(b)) {
@@ -777,39 +777,12 @@ fn edges_used_up(rec: &Faces, picks: &[(usize, f64)], within: f64) -> Vec<UsedUp
             _ => continue,
         };
         let (Some(from), Some(to)) = (rec.point(corner), rec.point(far)) else { continue };
-        // A hair of an edge beside it left by its own round is no ground for the next step: that one
-        // builds on the strip and gives a wrong part without a word (#45862).
-        if beside.iter().any(|&(e, _)| round_leaves_a_hair(rec, (c, own), (e, corner))) {
-            continue;
-        }
         if beside.iter().all(|&(e, radius)| round_takes_up(rec, &faces, [from, to], (e, radius), within) == Some(true)) {
             found.push(UsedUp { edge: c, beside, top });
         }
     }
     let shared = |u: &UsedUp| found.iter().any(|w| w.edge != u.edge && ends(w.edge).is_some_and(|x| x.iter().any(|&v| at(u.edge, v))));
     if found.iter().any(shared) { Vec::new() } else { found }
-}
-
-/// How far a round may leave its tangent plane over the strip it leaves of an edge beside it, for the
-/// strip to count as a hair ([`fillet_reach::leaves_a_hair`]), in mm. Second steps on such a strip came
-/// out wrong up to 1e-5 on blocks from 2 to 400 mm and right from there on; this is twice that.
-const HAIR_SAG: f64 = 2e-5;
-
-/// Whether the round of the pick `c` at its `radius` ends near the far end of the edge `e` beside it
-/// at the vertex `corner`, so that only a hair of `e` is left or missing. An edge it takes up whole
-/// counts too: nothing of it is left for a second step.
-fn round_leaves_a_hair(rec: &Faces, (c, radius): (usize, f64), (e, corner): (usize, u32)) -> bool {
-    let xyz = |p: Vec3| [p.x, p.y, p.z];
-    let far = rec.rec.edges.get(e).and_then(|x| x.vertices.into_iter().find(|&v| v != corner));
-    let (Some(from), Some(to), Some((start, end))) = (rec.point(corner), far.and_then(|v| rec.point(v)), rec.ends(c)) else { return false };
-    let normals: Vec<[f64; 3]> = rec.faces_of(c).iter().filter_map(|&f| rec.plane_normal(f as usize)).map(xyz).collect();
-    let Ok(normals) = normals.try_into() else { return false };
-    let (rounded, beside) = (end - start, to - from);
-    let Some(reach) = fillet_reach::reach_along(normals, xyz(rounded), xyz(beside), radius) else { return false };
-    let (Some(along), Some(across)) = (rounded.normalized(), beside.normalized()) else { return false };
-    let slant = along.cross(across).length();
-    let ends = [from, to].map(xyz);
-    fillet_reach::leaves_a_hair(ends, reach, slant, radius, HAIR_SAG)
 }
 
 /// Whether the round of the straight edge `e` at `radius` ends at the far end of the edge between
@@ -876,7 +849,7 @@ fn corners_used_up_in_turn(body: &Body, edges: &[Vec3], radii: &[f64], turn: Fil
     let _past = (solidcraft_smlib::overflow() == solidcraft_smlib::Overflow::KeepEdges).then(|| fillet_overflow_scope(FilletOverflow::RollPast));
     // Not traced: a problem report's kernel case is the fillet that was refused, the last call of the
     // trace that failed, not a step of this one.
-    let built = solidcraft_smlib::trace::scoped(None, || used_up_edges_first(body, &picks, &used, turn));
+    let built = solidcraft_smlib::trace::scoped(None, || used_up_edges_first(body, &rec, &picks, &used, turn));
     if cancelled() {
         return Err(crate::watch::cancelled_error("fillet"));
     }
@@ -904,15 +877,50 @@ struct LeftToRound {
 /// The two steps of [`corners_used_up_in_turn`]: the edges of `used` rounded together, then the rest
 /// of `picks` with the arcs between them. The history is over `body`; the round of an arc comes from
 /// the three edges of its corner, as the corner patch of a blend in one go does.
-fn used_up_edges_first(body: &Body, picks: &[(usize, f64)], used: &[UsedUp], turn: FilletTurn) -> Result<Option<Body>> {
+fn used_up_edges_first(body: &Body, rec: &Faces, picks: &[(usize, f64)], used: &[UsedUp], turn: FilletTurn) -> Result<Option<Body>> {
     let (first, rest): (Vec<(usize, f64)>, Vec<(usize, f64)>) = picks.iter().copied().partition(|(e, _)| used.iter().any(|u| u.edge == *e));
     let Some(between) = rounds_of(body, &first, turn)? else { return Ok(None) };
+    if !leaves_enough(rec, &between, &first, used).unwrap_or(false) {
+        return Ok(None);
+    }
     let Some(left) = left_to_round(&between, &rest, used) else { return Ok(None) };
     if cancelled() {
         return Ok(None);
     }
     let Some(made) = rounds_of(&between, &left.picks, turn)? else { return Ok(None) };
     Ok(rounded_over(body, picks, &left, made))
+}
+
+/// How far a round may leave the flat face beside it, in mm, over the strip its step leaves of an edge
+/// there for that strip to be a hair. The second step came out wrong on strips up to 1e-5, on blocks
+/// from 2 to 2000 mm, and right from there on; this is twice that.
+const HAIR_SAG: f64 = 2e-5;
+
+/// Whether the first step `between`, the edges of `used` rounded at their radii in `first`, leaves more
+/// than a hair of the edge beside each that has one there. A round of radius `r` leaves its flat side by `w² / 2r` over a
+/// strip `w` wide, and one built on a strip that thin gives a wrong part without a word (#45862). The
+/// strip is measured, so it doesn't matter which walls the first round rolled on. With two edges beside
+/// it the arc between them is rounded too, and that comes out right on a strip this thin. `None` where
+/// the strip can't be measured.
+fn leaves_enough(rec: &Faces, between: &Body, first: &[(usize, f64)], used: &[UsedUp]) -> Option<bool> {
+    use crate::history::EdgeOrigin;
+    let history = between.history()?;
+    let after = Faces::of(between).ok()?;
+    let along = |rec: &Faces, e: usize| rec.ends(e).map(|(from, to)| to - from);
+    for u in used.iter().filter(|u| u.top.is_none()) {
+        let (_, radius) = first.iter().find(|(e, _)| *e == u.edge)?;
+        let rounded = along(rec, u.edge)?.normalized()?;
+        for &(e, _) in &u.beside {
+            let whole = [EdgeOrigin::Edge { operand: 0, edge: e }];
+            for (piece, _) in history.edges.iter().enumerate().filter(|(_, p)| p.origins == whole) {
+                let width = along(&after, piece)?.cross(rounded).length();
+                if width * width <= 2.0 * radius * HAIR_SAG {
+                    return Some(false);
+                }
+            }
+        }
+    }
+    Some(true)
 }
 
 /// The edges of `between`, the body the edges of `used` were rounded on, that the second step rounds:
@@ -10384,6 +10392,64 @@ mod tests {
                         if (volume - want).abs() > 1e-4 * a * b * h {
                             wrong.push(format!("{a} x {b} x {h} at {radii:?}, {rigor:?}: {volume}, not {want}"));
                         }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The same corner with a round wall beside the edge that goes first (#45862): the right part or a
+    /// refusal. The block's side is a cylinder of radius `big` through the edges at the heights 0 and `h`.
+    /// The ball of the first round touches the flat face at `reach` from the edge and the wall from
+    /// inside; at the depth `t` its outline is its own circle down to where it touches the wall.
+    #[test]
+    fn a_hair_beside_a_round_wall_is_right_or_refused() {
+        let taken = |r: f64, t: f64| if t < r { r - (r * r - (r - t) * (r - t)).max(0.0).sqrt() } else { 0.0 };
+        let mut wrong = Vec::new();
+        for [a, b, h, big] in [[7.0, 8.0, 10.0, 60.0], [20.0, 30.0, 40.0, 300.0]] {
+            let half = h / 2.0;
+            let out = (big * big - half * half).sqrt();
+            let wall = |t: f64| out - (big * big - (t - half) * (t - half)).sqrt();
+            let slab = crate::box_solid(Vec3::new(0.0, out - big - 1.0, 0.0), Vec3::new(a, b, h)).unwrap();
+            let round = crate::cylinder(Vec3::new(-1.0, out, half), Vec3::X, big, a + 2.0).unwrap();
+            let body = crate::boolean(&slab, &round, crate::BoolOp::Intersect).unwrap().unwrap();
+            let picks = [Vec3::new(a / 2.0, 0.0, 0.0), Vec3::new(0.0, b / 2.0, 0.0)];
+            for off in [1e-4, 1e-3, 3e-3, 0.01, 0.1] {
+                let reach = b - off;
+                let (mut low, mut high) = (0.0, 2.0 * b);
+                for _ in 0..100 {
+                    let mid = (low + high) / 2.0;
+                    let apart = ((reach - out) * (reach - out) + (mid - half) * (mid - half)).sqrt();
+                    if apart + mid < big { low = mid } else { high = mid }
+                }
+                let radius: f64 = low;
+                let touch = half + big * (radius - half) / (big - radius);
+                let start = |t: f64| if t < touch { reach - radius + taken(radius, t) } else { wall(t) };
+                let mut cuts = [0.0, touch.clamp(0.0, h), a.min(h), h];
+                cuts.sort_by(f64::total_cmp);
+                let steps = 20_000;
+                let want: f64 = cuts
+                    .windows(2)
+                    .map(|cut| {
+                        let middle = (cut[1] - cut[0]) / 2.0;
+                        let at = |i: i32| {
+                            let turn = PI * (f64::from(i) + 0.5) / f64::from(steps);
+                            let t = cut[0] + middle * (1.0 - turn.det_cos());
+                            (a - taken(a, t)).max(0.0) * (b - start(t)).max(0.0) * middle * turn.det_sin()
+                        };
+                        (0..steps).map(at).sum::<f64>() * PI / f64::from(steps)
+                    })
+                    .sum();
+                for rigor in [crate::rigor::Rigor::Fast, crate::rigor::Rigor::Certified] {
+                    let made = crate::rigor::with_rigor(rigor, || fillet_each_removing(&body, &picks, &[radius, a], FilletTurn::Mitre));
+                    let Ok((made, _)) = made else {
+                        assert!(off < 0.1, "{a} x {b} x {h} at {radius}, {rigor:?} is refused");
+                        continue;
+                    };
+                    let volume = crate::measure(&made).unwrap().volume;
+                    if (volume - want).abs() > 1e-4 * a * b * h {
+                        wrong.push(format!("{a} x {b} x {h}, {off} short, {rigor:?}: {volume}, not {want}"));
                     }
                 }
             }
