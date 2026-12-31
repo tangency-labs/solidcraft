@@ -262,8 +262,15 @@ the edge's points where the two are more than the tolerance apart on the side th
 on. Faces that only touch never are, so a coil cut out of the rod it touches keeps the first
 reading. A cylinder's wall that leaves a plane at 0.0061° along the cylinder's axis crosses it in a
 hairpin, and where the crossing line's middle lay 0.013 mm from the hairpin's other branch, the
-walls within 2e-5 between them, an Intersect kept the whole cylinder. The sector's region gives the
-class: `region_keep` reads its void flag.
+walls within 2e-5 between them, an Intersect kept the whole cylinder. A coincidence read in the same
+way, where the steps never part the faces, gives way likewise to another point of the edge where they
+part by more than the tolerance (`coincidence_held`, `topology/edge.rs`), unless both faces lie on
+planes, which then lie on one plane. A plane tilted 0.0001 rad that cuts a cap 0.0001 deep off the top
+of a torus meets it in a loop 9 long and 0.05 wide, the two within 1e-5 of each other over about 0.4
+at each end of it; where the cap lies across the torus's seam, the loop is two edges between two
+vertices on the seam, each with its middle at an end, and the plane read as coincident there left the
+torus whole (`solidcore-ops` `boolean.rs`, `a_tilted_slab_cuts_a_thin_cap_off_the_top_of_a_torus`).
+The sector's region gives the class: `region_keep` reads its void flag.
 
 A sector whose faces coincide is the coincident case of §5.
 
@@ -1513,7 +1520,11 @@ What the port does today:
   in each piece the circle is cut in by its quarters and by the face's vertices, so that a wall
   kept over a narrow sector counts; a wall that dips to the circle between two of its vertices
   can still be passed over. The same holds for a torus's own seam beside a ball, whose cut out of
-  the ball ran out of steps at 1.05e-5.
+  the ball ran out of steps at 1.05e-5, and for the end of a cylinder's wall beside another
+  cylinder: the wall comes to that corner at its own radius, so the gap is the two walls' all
+  along, and a plain pin 1.05e-5 to 2e-5 clear of its hole was drawn on the hole's wall and
+  refused, or taken for part of the plate. So was a pin as much too thick for it. A corner beside
+  any other wall is left as it was, since the gap there can close right beside it.
   Left to the pieces below: a cone's or a cylinder's band split by a circle.
   A band can also come in more pieces (`piece_region`, `boolean/band_pieces.rs`). A torus's
   seam circle runs along its outer equator, where a coaxial cylinder comes nearest it, so there

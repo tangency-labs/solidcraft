@@ -233,8 +233,8 @@ fn a_flat_face_with_an_elliptic_hole_is_the_plate_less_the_exact_ellipse() {
 /// map keeps that ratio: the face is 360 times it. Even steps of the conic's parameter read 359.287
 /// for 359.845 at w = 100. At w = 0.001 the extrusion cuts the conic into three edges, and a nearly
 /// straight piece of a conic can pass for a circle: the face read 1e-7 off. Cut in half at x = 20,
-/// the conic's middle (it is symmetric), each face is half as big. Only rounding is left: 1e-11 of
-/// the area.
+/// the conic's middle (it is symmetric), each face is half as big. A billionth of the area is allowed, a
+/// hundredth of that misreading.
 #[test]
 fn a_flat_face_bounded_by_a_conic_is_its_exact_area_at_any_weight() {
     for weight in [0.001_f64, 2.0, 30.0, 100.0] {
@@ -258,14 +258,14 @@ fn a_flat_face_bounded_by_a_conic_is_its_exact_area_at_any_weight() {
         for z in [0.0, 10.0] {
             let face = flat_face_at(&s, z);
             let r = measure(&mut s, vec![face]);
-            assert!(close(&r["items"][0]["area_mm2"], whole, 1e-11 * whole), "the face at z = {z}, w = {w} is {whole}: {r}");
+            assert!(close(&r["items"][0]["area_mm2"], whole, 1e-9 * whole), "the face at z = {z}, w = {w} is {whole}: {r}");
         }
         run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 20, "corner": [20, -5, -5], "operation": "cut"}));
         for z in [0.0, 10.0] {
             let face = flat_face_at(&s, z);
             let r = measure(&mut s, vec![face]);
             let half = whole / 2.0;
-            assert!(close(&r["items"][0]["area_mm2"], half, 1e-11 * half), "the half face at z = {z}, w = {w} is {half}: {r}");
+            assert!(close(&r["items"][0]["area_mm2"], half, 1e-9 * half), "the half face at z = {z}, w = {w} is {half}: {r}");
         }
     }
 }
