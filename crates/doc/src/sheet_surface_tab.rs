@@ -170,17 +170,29 @@ impl SurfaceSheet {
         let others = self.others(|piece| matches!(piece, Piece::Panel(p) if p == i));
         self.clear_folded(i, &added, &others)?;
         self.set_panel_region(i, one, origins)?;
-        self.flat_apart()
+        self.flat_apart(i, &added)
     }
 
-    /// Flat, no piece of the sheet may run onto another.
-    fn flat_apart(&self) -> Result<()> {
+    /// Flat, what the tab adds (`added`, panel `i`'s chart) runs onto no other piece of the sheet:
+    /// the areas of what the flat's pieces cover of it add up to the area they cover together, as
+    /// no two of them overlap there. An overlap the flat has elsewhere (two flanges whose bends run
+    /// past each other's ends at a corner) was there before the tab, and is not the tab's.
+    fn flat_apart(&self, i: usize, added: &[Region2]) -> Result<()> {
         let dev = self.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
-        let pieces = crate::sheet_surface::pieces(&dev, &[], &[], &mut crate::sheet::FlatWork::new())?.geometry;
-        let regions: Vec<Region2> = pieces.into_iter().map(|(_, r)| r).collect();
-        let whole =
-            crate::sheet_surface::planar_union(crate::sheet_surface::Regions::unknown(regions.clone()), &mut crate::sheet::FlatWork::new())?.geometry;
-        if (area(&regions) - area(&whole)).abs() > 1e-6 * area(&regions).max(1.0) {
+        let back = dev.placements.get(i).copied().flatten().ok_or_else(|| DocError::Invalid(TAB_OFF_SHEET.into()))?.inverse();
+        let pieces = crate::sheet_surface::pieces(&dev, &[], &[], &mut FlatWork::new())?.geometry;
+        let reach: Vec<_> = added.iter().map(|r| crate::sheet_surface_cuts::loop_box(&r.outer)).collect();
+        let mut covered = Vec::new();
+        for (_, r) in &pieces {
+            let r = back.region(r);
+            if crate::sheet_surface::boxes_clear(&crate::sheet_surface_cuts::loop_box(&r.outer), &reach) {
+                continue;
+            }
+            covered.extend(solidcraft_kernel::planar_regions_boolean(std::slice::from_ref(&r), added, BoolOp::Intersect, 1e-9)?);
+        }
+        let whole = crate::sheet_surface::planar_union(crate::sheet_surface::Regions::unknown(covered.clone()), &mut FlatWork::new())?.geometry;
+        let all: f64 = pieces.iter().map(|(_, r)| r.area().abs()).sum();
+        if (area(&covered) - area(&whole)).abs() > 1e-6 * all.max(1.0) {
             return err(TAB_OVERLAPS);
         }
         Ok(())
@@ -224,7 +236,7 @@ impl SurfaceSheet {
                 }
             }
         }
-        let shrink = (t * 1e-3).max(1e-6);
+        let shrink = crate::sheet_surface_through::touch(t);
         let overlaps = |o: &solidcraft_geom::Aabb3| {
             let part = |lo: f64, hi: f64, olo: f64, ohi: f64| hi.min(ohi) - lo.max(olo) > shrink;
             part(b.min.x, b.max.x, o.min.x, o.max.x) && part(b.min.y, b.max.y, o.min.y, o.max.y) && part(b.min.z, b.max.z, o.min.z, o.max.z)
@@ -254,12 +266,7 @@ impl SurfaceSheet {
                 Some(body) => &*body,
                 None => &*tab.insert(slab_body(&frame, added)?),
             };
-            let meets = match solidcraft_kernel::boolean(tab, &theirs, BoolOp::Intersect) {
-                Ok(None) => false,
-                Ok(Some(common)) => solidcraft_kernel::measure_mass(&common).map_or(true, |m| m.volume > 0.0 && overlaps(&m.bbox)),
-                Err(_) => true,
-            };
-            if meets {
+            if !matches!(crate::sheet_surface_through::shared(tab, &theirs, shrink), Ok(None)) {
                 return err(TAB_OVERLAPS);
             }
         }
@@ -286,7 +293,7 @@ impl SurfaceSheet {
     /// - all of what it gives back rides with the panel, none of it cut away again;
     /// - it adds material;
     /// - folded, what it adds stays clear of the sheet's other pieces, and flat, no piece runs
-    ///   onto another.
+    ///   onto another where it adds material (see [`Self::flat_apart`]).
     fn fill_cuts(
         &mut self,
         i: usize,
@@ -391,7 +398,7 @@ impl SurfaceSheet {
             return err(TAB_ADDS_NOTHING);
         }
         self.clear_folded(i, &added, &others)?;
-        self.flat_apart()
+        self.flat_apart(i, &added)
     }
 }
 

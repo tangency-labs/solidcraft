@@ -681,6 +681,8 @@ pub struct Part {
     pub mass: Option<Result<Option<BodyMass>, String>>,
     /// What it is to a simulator (`body.collision`).
     pub collision: solidcraft_doc::CollisionShape,
+    /// Its material's name and contact properties, when the material has them.
+    pub contact: Option<(String, solidcraft_doc::ContactProperties)>,
     /// Whether it is a closed solid: an open surface has no inside to collide with.
     pub closed: bool,
 }
@@ -704,7 +706,7 @@ pub struct Structure {
     pub components: Vec<Component>,
     pub placements: Vec<ExportPlacement>,
     /// Each model body in its component's frame; empty when the writer does not hold the structure
-    /// or the placements are not all rigid ([`Structure::unplaced`]), when [`ExportModel::shown`] is read.
+    /// or the placements cannot be written ([`Structure::unplaced`]), when [`ExportModel::shown`] is read.
     pub parts: Vec<Part>,
     /// The occurrence paths the design's own walk reaches, and whether that walk reached them all.
     pub walked: std::collections::HashSet<Vec<u64>>,
@@ -713,8 +715,9 @@ pub struct Structure {
     pub shown: std::collections::HashMap<u64, Vec<Vec<u64>>>,
     /// The paths of the placements the view hides itself.
     pub hidden_placements: std::collections::HashSet<Vec<u64>>,
-    /// The name of the first placement that is not a rigid one (a mirror, or a number that is not
-    /// finite): the bodies are then written where the design shows them.
+    /// Why the placements cannot be written, naming the first that stops it (a mirror, a number
+    /// that is not finite, or a part two copies of a flexible subassembly show in different
+    /// places): the bodies are then written where the design shows them.
     pub unplaced: Option<String>,
 }
 
@@ -751,6 +754,10 @@ pub struct ExportJoint {
 pub struct ExportPhysics {
     pub joints: Vec<ExportJoint>,
     pub links: Vec<solidcraft_doc::joints::MotionLink>,
+    /// A placement (its path) whose link frame is moved to a point of its component's frame (mm):
+    /// its meshes, mass and joint frames are written about that point, its axes kept, so nothing
+    /// moves in the world.
+    pub base_frame: Option<(Vec<u64>, [f64; 3])>,
 }
 
 /// A design as [`export`] takes it.

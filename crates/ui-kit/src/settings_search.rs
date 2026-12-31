@@ -548,16 +548,27 @@ pub fn hidden_response(ui: &mut Ui) -> Response {
     child.allocate_response(Vec2::ZERO, Sense::hover())
 }
 
-pub fn run_hidden<R>(ui: &mut Ui, salt: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+#[inline(never)]
+pub(crate) fn begin_hidden(ui: &mut Ui, salt: &str) -> Ui {
     with(ui, |state| state.hiding = state.hiding.saturating_add(1));
-    let mut child = ui.new_child(
+    ui.new_child(
         UiBuilder::new()
             .invisible()
             .id_salt(("prefs-search-hidden", salt))
             .max_rect(Rect::from_min_size(egui::pos2(0.0, -10_000.0), vec2(480.0, 800.0))),
-    );
-    let result = add(&mut child);
+    )
+}
+
+#[inline(never)]
+pub(crate) fn end_hidden(ui: &mut Ui) {
     with(ui, |state| state.hiding = state.hiding.saturating_sub(1));
+}
+
+#[inline]
+pub fn run_hidden<R>(ui: &mut Ui, salt: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let mut child = begin_hidden(ui, salt);
+    let result = add(&mut child);
+    end_hidden(ui);
     result
 }
 
