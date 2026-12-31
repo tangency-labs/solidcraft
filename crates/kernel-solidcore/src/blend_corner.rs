@@ -387,12 +387,21 @@ fn between_rounds(h: &History, rounds: &[bool], edge: usize) -> bool {
     }
 }
 
+/// Does one of `rounds` border `edge` (its faces through `h`)? An edge whose faces are not on
+/// record counts as one no round borders.
+fn borders_round(h: &History, rounds: &[bool], edge: usize) -> bool {
+    h.edges.get(edge).is_some_and(|e| e.faces.iter().any(|f| rounds.get(*f).copied().unwrap_or(false)))
+}
+
 /// The later rounds of `picked` (the body's edges, `sizes` their radii, as the blend resolved
 /// them) when one of them reaches a corner where rounds that made the body meet: the blend to
 /// make in their place, and the new edges (in the body's edge order, with their radii) the
 /// body's record of rounds takes. `Ok(None)` when none does, or when the rounds are not on record
 /// down to that corner. A picked seam between earlier rounds is refused unless a new edge of
-/// the same radius meets it: it has no round of its own.
+/// the same radius meets it: the edge that runs into it is there to be picked, and the corner is
+/// blended again with it. Where rounds have used up every such edge (a plate whose rims are
+/// rounded by half its height: #11335) nothing else can be picked, so the seam is rounded as an
+/// edge of its own, as it is on a body that keeps no record of its rounds.
 ///
 /// The refusal holds for rounds the body was made by ([`RoundsOf::Made`], down from the body),
 /// not for rounds a move or a mirror carried ([`RoundsOf::Moved`]): a copy had no rounds on
@@ -458,7 +467,7 @@ pub(crate) type Found = Option<(Later, Vec<(usize, f64)>)>;
 
 /// [`later_corners`] over the rounds `levels` (latest first, from [`round_levels`]), the first
 /// `own` of them made on the body itself ([`own_levels`]): `None` when a picked seam between those
-/// rounds meets no new edge of its radius.
+/// rounds meets no new edge of its radius, though an edge that runs into it is left to pick.
 fn later_over(
     levels: &[(Rounds, History)],
     own: usize,
@@ -476,14 +485,24 @@ fn later_over(
     let corners: BTreeSet<u32> = new.iter().flat_map(|(e, _)| ends(*e)).collect();
     let seams: Vec<usize> =
         (0..topology.edge_count()).filter(|e| between_rounds(deepest, &rounds, *e) && ends(*e).iter().any(|v| corners.contains(v))).collect();
+    let mut alone = false;
     for (seam, size) in &seam_picks {
         let meets = new.iter().any(|(e, r)| r.to_bits() == size.to_bits() && ends(*e).iter().any(|v| ends(*seam).contains(v)));
         if !meets {
-            return Ok(None);
+            // An edge no round borders, at the seam's end: it is what runs into the corner.
+            let runs_in = |e: usize| ends(e).iter().any(|v| ends(*seam).contains(v)) && !borders_round(deepest, &rounds, e);
+            if (0..topology.edge_count()).any(runs_in) {
+                return Ok(None);
+            }
+            alone = true;
         }
     }
     if seams.is_empty() {
         return Ok(Some(None));
+    }
+    // What blends the corners again takes the new edges alone: it has no place for such a seam.
+    if alone {
+        return Ok(None);
     }
     // The latest round from which on every seam is between rounds on record.
     let Some(level) = levels.iter().position(|(_, h)| {
