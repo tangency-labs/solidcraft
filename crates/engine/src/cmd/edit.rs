@@ -2579,6 +2579,7 @@ fn heavy_fields(kind: &FeatureKind) -> &'static [(&'static str, &'static str)] {
             ("body_index", "the selected STEP body (choose it when importing)"),
             ("records", "the imported B-rep records (a linked design's bodies)"),
             ("link_faces", "the names a linked design gives its bodies' faces, by body (Update Links keeps them)"),
+            ("link_face_numbers", "the numbers a linked file's faces go by, by body (Update Links keeps them)"),
             ("link_threads", "the cosmetic threads carried with a linked design's bodies"),
         ],
         FeatureKind::MeshImport { .. } => &[("meshes", "the imported meshes")],
@@ -2697,6 +2698,9 @@ fn feature_info(s: &Session, f: &Feature, rolled_back: bool) -> Result<FeatureIn
         if matches!(f.kind, FeatureKind::Import { .. }) {
             if !std::mem::take(&mut light.link_faces).is_empty() {
                 emptied.push("link_faces");
+            }
+            if !std::mem::take(&mut light.link_face_numbers).is_empty() {
+                emptied.push("link_face_numbers");
             }
             if !std::mem::take(&mut light.link_threads).is_empty() {
                 emptied.push("link_threads");
@@ -3705,8 +3709,12 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     // New face points: their faces' names now. So are the points an edit sends even when they
     // equal the stored ones: that is how a broken reference is picked again (#16661), where
     // the stored name would be kept and fail the same way. An edit that sends no point (a new
-    // thickness) leaves the names alone.
-    if nf.kind.face_points() != f.kind.face_points() || f.kind.face_point_fields().iter().any(|path| sets_path(set, path)) {
+    // thickness) leaves the names alone, and so does a sweep's new angle to the faces it is square
+    // to, though it sends them too.
+    if nf.kind.face_points() != f.kind.face_points()
+        || !f.kind.same_sweep_faces(&nf.kind)
+        || f.kind.face_point_fields().iter().any(|path| sets_path(set, path))
+    {
         if nf.kind.face_points().is_empty() {
             nf.face_names.clear();
             nf.sheet_walls.clear();
@@ -3766,6 +3774,14 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     // A one-sided extrude made symmetric remembers the way it went, so what was picked on its
     // start cap is still found on the cap facing the same way.
     solidcraft_doc::keep_one_sided_direction(&s.model, &f, &mut nf);
+    // A ruled surface whose edges change remembers one staying edge's chain direction so adding,
+    // removing or reordering edges keeps the strip on the same side (#43662).
+    if matches!(nf.kind, FeatureKind::SurfaceRuled { .. }) && !sets_path(set, "chain_side") {
+        if sets_path(set, "edges") || sets_path(set, "body") {
+            s.flush_deferred_edits();
+        }
+        solidcraft_doc::keep_ruled_chain_side(&s.doc, &s.model.state_before(id), &f, &mut nf);
+    }
     let copy_sources = super::features::copy_sources_of(s, Some(id), &nf.kind);
     let previous_copy_sources: std::collections::HashMap<String, String> = if copy_sources.is_some() {
         super::features::copy_sources_of(s, Some(id), &f.kind)
@@ -4502,8 +4518,8 @@ fn select_sharp_edges(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(reply)
 }
 
-/// `select.edge_loop`: the loop of edges around one of an edge's faces, from the body's exact
-/// topology (#18094). See [`EdgeLoopParams`] for which face gives the loop.
+/// `select.edge_loop`: the loop of edges around one of an edge's faces, or round the opening of a
+/// sheet that a free edge bounds, from the body's exact topology (#18094, #18126). See [`EdgeLoopParams`] for which face gives the loop.
 fn select_edge_loop(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "select.edge_loop";
     let request: EdgeLoopParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
@@ -4527,12 +4543,11 @@ fn select_edge_loop(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(CMD, format!("`{name}` is a mesh body: it has no edge loops")));
     }
     let wanted = u32::try_from(edge).ok().filter(|_| edge < topology.edge_count()).ok_or_else(|| bad(CMD, format!("no edge {edge} of `{name}`")))?;
-    let face_loops: Vec<Vec<TopoLoop>> = (0..topology.face_count()).map(|f| topology.face_loops(f).unwrap_or_default()).collect();
+    let face_loops: BTreeMap<usize, Vec<TopoLoop>> = (0..topology.face_count()).map(|f| (f, topology.face_loops(f).unwrap_or_default())).collect();
     // Each face's loop that runs along the edge (a face holds an edge in one loop; a seam twice in it).
     let loops: Vec<(usize, &[(u32, bool)])> = face_loops
         .iter()
-        .enumerate()
-        .filter_map(|(f, face)| {
+        .filter_map(|(&f, face)| {
             face.iter().find_map(|l| match l {
                 TopoLoop::Edges(edges) if edges.iter().any(|(e, _)| *e == wanted) => Some((f, edges.as_slice())),
                 _ => None,
@@ -4546,15 +4561,20 @@ fn select_edge_loop(s: &mut Session, p: &Value) -> Result<Value> {
         None => loops
             .iter()
             .max_by_key(|(f, _)| {
-                let several_loops = face_loops.get(*f).is_some_and(|face| face.len() > 1);
+                let several_loops = face_loops.get(f).is_some_and(|face| face.len() > 1);
                 (body.body.planar_face(*f).is_some(), several_loops, std::cmp::Reverse(*f))
             })
             .ok_or_else(|| bad(CMD, format!("edge {edge} of `{name}` bounds no face")))?,
     };
     let (face, used) = *chosen;
+    // The free edge of a sheet: the opening it bounds, which runs on along the faces beside this
+    // one, is what gets closed; the face round it is still there by `face` (#18126).
+    let uses = edge_uses(&face_loops);
+    let opening = (request.face.is_none() && uses.get(&edge).is_some_and(|u| u.len() == 1))
+        .then(|| boundary_walks(&face_loops, &uses).into_iter().find(|walk| walk.contains(&edge)))
+        .flatten();
     let mut edges: Vec<usize> = Vec::new();
-    for (e, _) in used {
-        let e = *e as usize;
+    for e in opening.unwrap_or_else(|| used.iter().map(|(e, _)| *e as usize).collect()) {
         if !edges.contains(&e) {
             edges.push(e);
         }
@@ -4838,18 +4858,7 @@ fn select_boundary(s: &mut Session, p: &Value) -> Result<Value> {
         None => (0..topology.face_count()).collect(),
     };
     let face_loops: BTreeMap<usize, Vec<TopoLoop>> = set.iter().map(|&f| (f, topology.face_loops(f).unwrap_or_default())).collect();
-    // Every use of an edge in the set's loops: (face, loop, place in the loop). One use is the
-    // boundary; two are an edge between two faces of the set, or a seam of one face.
-    let mut uses: BTreeMap<usize, Vec<(usize, usize, usize)>> = BTreeMap::new();
-    for f in &set {
-        for (l, lp) in face_loops.get(f).map(Vec::as_slice).unwrap_or_default().iter().enumerate() {
-            if let TopoLoop::Edges(edges) = lp {
-                for (i, (e, _)) in edges.iter().enumerate() {
-                    uses.entry(*e as usize).or_default().push((*f, l, i));
-                }
-            }
-        }
-    }
+    let uses = edge_uses(&face_loops);
     let loops = boundary_walks(&face_loops, &uses);
     if loops.is_empty() {
         return Err(bad(CMD, if face_set { format!("the faces of `{name}` have no boundary") } else { format!("`{name}` has no free edges") }));
@@ -4880,6 +4889,22 @@ fn select_boundary(s: &mut Session, p: &Value) -> Result<Value> {
     let result =
         crate::schema::select::BoundaryResult { selected, body: name, edges, loops: kept.len(), holes_left: left.len(), param_warnings: Vec::new() };
     reply(CMD, result)
+}
+
+/// Every use of an edge in the loops of a face set: (face, loop, place in the loop). One use is
+/// the boundary; two are an edge between two faces of the set, or a seam of one face.
+fn edge_uses(face_loops: &BTreeMap<usize, Vec<TopoLoop>>) -> BTreeMap<usize, Vec<(usize, usize, usize)>> {
+    let mut uses: BTreeMap<usize, Vec<(usize, usize, usize)>> = BTreeMap::new();
+    for (f, loops) in face_loops {
+        for (l, lp) in loops.iter().enumerate() {
+            if let TopoLoop::Edges(edges) = lp {
+                for (i, (e, _)) in edges.iter().enumerate() {
+                    uses.entry(*e as usize).or_default().push((*f, l, i));
+                }
+            }
+        }
+    }
+    uses
 }
 
 /// The closed walks round the boundary of a face set: each boundary edge (one use in the set) is
@@ -6725,6 +6750,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("whole_curves").or_insert_with(|| json!(thin.whole_curves));
+        parameters.entry("close_ends").or_insert_with(|| json!(thin.close_ends));
     }
     if let FeatureKind::Sweep { whole_curves, .. } = &old.kind
         && cid == "solid.sweep"
@@ -7664,6 +7690,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     keep_to_snapped_face_on_the_same_pick(&old, &mut new);
     keep_to_guessed_end(&old, &mut new);
     solidcraft_doc::keep_one_sided_direction(&s.model, &old, &mut new);
+    solidcraft_doc::keep_ruled_chain_side(&s.doc, &s.model.state_before(old.id), &old, &mut new);
     // An old design's Through All keeps the side Direction names through an edit that stays
     // Through All, so the window's preview and arrow show the material that was there (#13198).
     if let (FeatureKind::Extrude { extent: before, .. }, FeatureKind::Extrude { extent: after, .. }) = (&old.kind, &mut new.kind) {

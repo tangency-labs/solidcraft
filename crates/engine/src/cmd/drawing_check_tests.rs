@@ -827,6 +827,74 @@ fn a_dimension_off_the_paper_is_listed() {
     }
 }
 
+/// A sheet's drawing space, and the box round `table` on it as the sheet shows it.
+fn space_and_table(s: &mut Session, table: &Value) -> (Aabb2, Aabb2) {
+    let drawing = s.drawing(CHECK).unwrap().clone();
+    let sheet = drawing.sheets[0].id;
+    let shown = crate::drawing_scene::as_shown(s, &drawing, sheet).unwrap();
+    let placed = shown.objects.iter().find(|placed| placed.object == id(table)).unwrap().bounds_mm;
+    (Room::on(crate::drawing_view::paper(&drawing, sheet, CHECK).unwrap().as_ref(), CHECK).unwrap().space, placed)
+}
+
+/// The issue's case (#44556): a parts list in the corner of the frame grows with a long name. Once
+/// it reaches past the frame across from its corner it is listed, though it is still on the paper.
+#[test]
+fn a_parts_list_too_wide_for_the_frame_is_listed() {
+    for (letters, over) in [(20, false), (69, true)] {
+        let mut s = Session::default();
+        let name = "M".repeat(letters);
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 12, "body_name": name}));
+        run(&mut s, "component.from_bodies", json!({"bodies": [name]}));
+        run(&mut s, "component.metadata.set", json!({"component": name, "part_number": name}));
+        run(&mut s, "drawing.create", json!({"template": "iso-a3-assembly", "omit_first_sheet_title_block": true}));
+        let table = run(&mut s, "drawing.table.add", json!({"sheet": "Sheet 1", "kind": "parts_list"}))["table"].clone();
+        let (space, placed) = space_and_table(&mut s, &table);
+        assert_eq!((placed.min.x < space.min.x, placed.min.x > 0.0), (over, true), "{letters}: {placed:?}");
+        let reply = checked(&mut s, json!({}));
+        let expected = if over { vec![named("table", &table)] } else { Vec::new() };
+        assert_eq!(of_kind(&reply, "outside_sheet"), expected, "{letters}: {reply}");
+    }
+}
+
+/// A table is held to the frame on the two sides across from the corner it is placed by: past
+/// either it is listed, up to it it isn't. The sides at its corner are where they were put, so a
+/// table moved into the margin by hand isn't listed, as a view label isn't.
+#[test]
+fn a_table_is_held_to_the_frame_across_from_its_corner() {
+    let (mut s, _) = plate();
+    let (sheet, _) = drawn(&mut s);
+    for kind in ["parts_list", "revision"] {
+        let table = run(&mut s, "drawing.table.add", json!({"sheet": ids::encode(sheet), "kind": kind}))["table"].clone();
+        let (space, placed) = space_and_table(&mut s, &table);
+        let (free, size) = (space.size() - placed.size(), placed.size());
+        assert!(free.x > 10.0 && free.y > 10.0, "{space:?} {placed:?}");
+        let size_mm = s.drawing(CHECK).unwrap().sheets[0].sheet.size_mm().unwrap();
+        let paper = Aabb2 { min: Vec2::ZERO, max: size_mm };
+        let mut listed = |place: Value| {
+            run(&mut s, "drawing.table.edit", json!({"table": table, "set": {"place": place}}));
+            let (_, now) = space_and_table(&mut s, &table);
+            assert!(paper.contains(now.min) && paper.contains(now.max), "{place}: {now:?}");
+            of_kind(&checked(&mut s, json!({})), "outside_sheet").contains(&named("table", &table))
+        };
+        for (corner, right, up) in [("top_left", 1.0, -1.0), ("top_right", -1.0, -1.0), ("bottom_left", 1.0, 1.0), ("bottom_right", -1.0, 1.0)] {
+            // Moved by `x` and `y` away from its corner; negative is into the margin at the corner.
+            let mut at = |x: f64, y: f64| listed(json!({"anchor": {"corner": corner, "offset_mm": [right * x, up * y]}}));
+            let reached = [at(0.0, 0.0), at(free.x, free.y), at(free.x + 2.0, 0.0), at(0.0, free.y + 2.0), at(-2.0, 0.0), at(0.0, -2.0)];
+            assert_eq!(reached, [false, false, true, true, false, false], "{kind} {corner}");
+        }
+        // Placed by its top left.
+        let mut at = |x: f64, y: f64| listed(json!({"at": [x, y]}));
+        let reached = [
+            at(space.min.x, space.max.y),
+            at(space.max.x - size.x + 2.0, space.max.y),
+            at(space.min.x, space.min.y + size.y - 2.0),
+            at(space.min.x - 2.0, space.max.y + 2.0),
+        ];
+        assert_eq!(reached, [false, true, true, false], "{kind}");
+        run(&mut s, "drawing.table.delete", json!({"table": table}));
+    }
+}
+
 /// A near-border radius and overall width fit with a negative offset. The same measurements
 /// with an explicit positive offset keep their placement, even when it takes them off the paper.
 #[test]

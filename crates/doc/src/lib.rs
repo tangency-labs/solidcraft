@@ -108,6 +108,7 @@ pub mod json_layout;
 pub mod kernel_stamp;
 pub mod library_origin;
 mod lineage;
+pub mod linked_face_numbers;
 pub mod lost_edge;
 pub mod markup_image;
 pub mod measured_face;
@@ -128,6 +129,7 @@ pub mod naming;
 pub mod occurrence_mirror;
 mod occurrence_tree;
 pub mod old_cap_names;
+pub mod old_profile_places;
 mod params;
 pub mod parting_draft;
 mod pattern_pieces;
@@ -367,6 +369,7 @@ pub use eval::hole_start;
 pub use eval::import_body_names;
 pub use eval::join_pieces_added;
 pub use eval::keep_one_sided_direction;
+pub use eval::keep_ruled_chain_side;
 pub use eval::living_hinge::HingeReport;
 pub use eval::living_hinge::MAX_CUT_SLOTS;
 pub use eval::living_hinge::SLOW_CUT_SLOTS;
@@ -519,6 +522,11 @@ pub enum DocError {
     /// more: the sketch fails, naming them as the user sees them. `feature` as for `Reselect`.
     #[error("{}", lost_projections_message(feature, links))]
     LostProjections { feature: String, links: Vec<LostProjection> },
+    /// A reference names a feature that was deleted: a `what` (say "construction point"), called
+    /// `name` when it was deleted (#28953). The feature using it fails, and another `pick` (say
+    /// "point") takes its place: no move in the timeline brings it back.
+    #[error("the {what} `{name}` was deleted; pick another {pick}")]
+    Deleted { what: &'static str, name: String, pick: &'static str },
     /// A loft connector's point on a section names a curve or an edge the section no longer has
     /// (deleted, or no longer part of the section): the loft fails rather than drop the
     /// connector, and the user moves or removes it (#16528). `connector` and `section` count from

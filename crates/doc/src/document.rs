@@ -706,6 +706,15 @@ impl RuledMode {
     }
 }
 
+/// One edge of a Ruled Surface's chain and the chain's traversal direction along it, saved when
+/// an edit changes `edges` so adding, removing or reordering edges keeps the strip on the same
+/// side (#43662).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct RuledChainSide {
+    pub point: Position,
+    pub tangent: Dir,
+}
+
 /// What a Surface Fillet does with the two surfaces it rounds between (#769).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1061,6 +1070,10 @@ pub struct ThinWall {
     /// the wall's sides. False for a wall along picked curves, and for walls saved before.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub outline: bool,
+    /// Which ends of the space inside a closed wall are closed by a plate as thick as the wall
+    /// (#8649). None, as walls saved before, leaves both open.
+    #[serde(default, skip_serializing_if = "ThinEnds::is_none")]
+    pub close_ends: ThinEnds,
 }
 
 /// One curve of a sweep's path: a curve of the feature's `path_sketch`, saved as its id alone,
@@ -1095,7 +1108,7 @@ impl From<&str> for PathEntry {
 }
 
 /// How a swept profile turns as it follows its path.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 #[serde(rename_all = "snake_case")]
 pub enum SweepOrientation {
     /// Square to the path, turning with it (a rotation-minimising frame).
@@ -1106,11 +1119,35 @@ pub enum SweepOrientation {
     /// Square to the path, its turn about the path fixed by this direction (in the feature's
     /// frame): the direction's projection onto the profile stays where it was at the start.
     Direction(Dir),
+    /// Square to the path, its turn about the path fixed by the faces the path lies on: the profile
+    /// keeps the angle to their normal it has at the start (`format/pending/sweep-square-to-faces.rs`).
+    Faces(SweepFaces),
+}
+
+/// The faces a sweep keeps its profile's angle to ([`SweepOrientation::Faces`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct SweepFaces {
+    pub body: BodyName,
+    /// A point on each face, in the feature's frame.
+    pub faces: Vec<FacePick>,
+    /// Turns the profile about the path's start from how it is drawn, right hand about the way
+    /// the path runs: the angle it then keeps to the faces. Without it, it stays as drawn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[walk(angle = "Angle to Faces")]
+    pub angle: Option<Expr>,
 }
 
 impl SweepOrientation {
     pub fn is_perpendicular(&self) -> bool {
         *self == SweepOrientation::Perpendicular
+    }
+
+    /// The faces the profile keeps its angle to, if it does.
+    pub fn faces(&self) -> Option<&SweepFaces> {
+        match self {
+            SweepOrientation::Faces(on) => Some(on),
+            _ => None,
+        }
     }
 }
 
@@ -1217,6 +1254,40 @@ impl ThinSide {
             "inside" | "side1" | "side_1" => Some(ThinSide::Inside),
             "outside" | "side2" | "side_2" => Some(ThinSide::Outside),
             "two_sides" | "both" => Some(ThinSide::TwoSides),
+            _ => None,
+        }
+    }
+}
+
+/// Which ends of a thin extrude are closed (#8649): the start is the end at the sketch (or where
+/// the extrude starts; with a second side, that side's end; the low end of a symmetric one), the
+/// far end the one the distance runs to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThinEnds {
+    #[default]
+    None,
+    Start,
+    End,
+    Both,
+}
+
+impl ThinEnds {
+    pub fn is_none(&self) -> bool {
+        *self == ThinEnds::None
+    }
+    pub fn start(self) -> bool {
+        matches!(self, ThinEnds::Start | ThinEnds::Both)
+    }
+    pub fn end(self) -> bool {
+        matches!(self, ThinEnds::End | ThinEnds::Both)
+    }
+    pub fn parse(s: &str) -> Option<ThinEnds> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "none" => Some(ThinEnds::None),
+            "start" => Some(ThinEnds::Start),
+            "end" => Some(ThinEnds::End),
+            "both" => Some(ThinEnds::Both),
             _ => None,
         }
     }
@@ -4774,6 +4845,11 @@ pub enum FeatureKind {
         /// when its part moves (#41126). Features saved before keep them in this feature's component.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         picks_on_bodies: bool,
+        /// One staying edge and the chain's traversal direction along it before an edit changed
+        /// `edges`, so adding, removing or reordering edges keeps the strip on the same side
+        /// (#43662). Missing on unedited and older features, which keep the natural chain side.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chain_side: Option<RuledChainSide>,
     },
     /// A surface body's boundary edges through `edges` extended outward: by `distance`, or up
     /// to `up_to`; the surface continued (`mode` natural) or a run-off face along each edge
@@ -7006,6 +7082,14 @@ impl FeatureKind {
         matches!(self, FeatureKind::ConstructionPlane { .. } | FeatureKind::ConstructionAxis { .. } | FeatureKind::ConstructionPoint { .. })
     }
 
+    /// The faces a Sweep or a Surface Sweep keeps its profile's angle to.
+    pub fn sweep_faces(&self) -> Option<&SweepFaces> {
+        match self {
+            FeatureKind::Sweep { orientation, .. } | FeatureKind::SurfaceSweep { orientation, .. } => orientation.faces(),
+            _ => None,
+        }
+    }
+
     /// The body and the points on its edges that a Sweep, Surface Sweep, Pipe or Pattern on Path follows as its
     /// path (`path_body` and `path_edges`, one point on each edge): `None` for a path of sketch
     /// curves. The feature's `edge_names` hold the persistent name of each of those edges.
@@ -8125,6 +8209,11 @@ pub struct Feature {
     /// each of its faces, and an edit elsewhere copied and compared them all (#37069).
     #[serde(default, skip_serializing_if = "no_link_faces")]
     pub link_faces: std::sync::Arc<Vec<Vec<String>>>,
+    /// The Import feature of a linked file whose faces have no names of their own (a STEP file):
+    /// the numbers its faces go by, by the file's body index, once an update has listed them in
+    /// another order (#39268). Empty, or an empty entry: each face goes by its place in the file.
+    #[serde(default, skip_serializing_if = "crate::linked_face_numbers::LinkedFaceNumbers::is_empty")]
+    pub link_face_numbers: crate::linked_face_numbers::LinkedFaceNumbers,
     /// Cosmetic threads carried with a linked Import, by the file's body index. Their
     /// coordinates are in the imported geometry's frame; evaluation assigns local identities.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -9045,6 +9134,16 @@ pub struct Document {
     /// Never saved; ignored by equality.
     #[serde(skip)]
     pub tangents_estimated: bool,
+    /// The features with a sketch profile picked by its place in the list, in a design saved by a build that
+    /// listed profiles of its size in an order this one can't tell ([`crate::old_profile_places`]): the open
+    /// says to check them. Never saved; ignored by equality.
+    #[serde(skip)]
+    pub unsure_picks: Vec<u64>,
+    /// Its modelled threads are drawn as symbols, in a drawing view's copy of the design (#30710): each sets
+    /// its face to the thread's size and cuts its chamfered ends as ever, but no groove, and is listed as a
+    /// cosmetic thread. Never saved; part of equality and of what a thread is evaluated from.
+    #[serde(skip)]
+    pub threads_as_symbols: bool,
     /// The joins that keep pieces which only touch in one body because an older build saved them so
     /// (#37253), by feature id: set with their [`Feature::touching`] as the design opens, and
     /// taken out when that is changed. One the user asked for one body is not among them. It changes no
@@ -9973,7 +10072,9 @@ impl Document {
             rounds_named_before: false,
             renamed_faces: Vec::new(),
             pieces_never_asked: false,
+            threads_as_symbols: false,
             tangents_estimated: false,
+            unsure_picks: Vec::new(),
             joins_saved_as_one: Default::default(),
             body_name_log: NameLog::default(),
             param_name_log: NameLog::default(),
@@ -10065,7 +10166,7 @@ impl Document {
 
     /// Rename body `old` to `new` where the design keeps things by body name outside its
     /// features: materials, print faces, appearances, plastic rules, configuration columns, offsets, components and the
-    /// browser's groups and order, intended contacts, and drawing references. (The features are the rename command's to change.)
+    /// browser's groups and order, intended contacts, annotations on the model, and drawing references. (The features are the rename command's to change.)
     ///
     /// A name the design numbered (`Body1`) is not used again after the rename: the design's
     /// counter starts over at every evaluation, so without this a design that is evaluated
@@ -10179,6 +10280,7 @@ impl Document {
                 f.body = new.to_string();
             }
         }
+        self.annotations.rename_bodies(&renames);
         // A weld's picks follow their part's new name: by the old one the weld was lost (item 20)
         for pick in self.welds.iter_mut().flat_map(|w| w.settings.picks.values_mut().flatten()) {
             if let Some(&new) = pick.body.as_deref().and_then(|b| renames.get(b)) {
@@ -10523,6 +10625,8 @@ impl Document {
             renamed_faces: _,
             pieces_never_asked: _,
             tangents_estimated: _,
+            unsure_picks: _,
+            threads_as_symbols,
             // Set with the joins' `touching`, which `features` compares.
             joins_saved_as_one: _,
             // which parts the built beads touch: read from the beads, never an edit
@@ -10654,6 +10758,7 @@ impl Document {
             && *format == other.format
             && *format_pending == other.format_pending
             && *certify_geometry == other.certify_geometry
+            && *threads_as_symbols == other.threads_as_symbols
             && *kernel == other.kernel
             && *runs_on == other.runs_on
             && *reserved_body_names == other.reserved_body_names
@@ -11575,6 +11680,20 @@ impl Document {
         }
     }
 
+    /// The name the feature `id` had when it was deleted (#28953). `None` while it is in the
+    /// design, and for an id that no feature of the design had.
+    pub fn deleted_feature_name(&self, id: u64) -> Option<&str> {
+        self.deleted_feature_names.get(&id).filter(|_| self.feature(id).is_none()).map(String::as_str)
+    }
+
+    /// The refusal of a reference to the feature `id`, a `what` that another `pick` replaces, once
+    /// it was deleted ([`DocError::Deleted`]). `None` unless `id` was deleted
+    /// ([`Self::deleted_feature_name`]): the caller's own refusal stands then.
+    pub fn deleted_reference(&self, id: u64, what: &'static str, pick: &'static str) -> Option<DocError> {
+        let name = self.deleted_feature_name(id)?.to_string();
+        Some(DocError::Deleted { what, name, pick })
+    }
+
     /// The one feature `keep` accepts that the text `r` names, for a feature of `component`. Every
     /// lookup of a typed name or a pick uses this one rule, in this order:
     /// - the exact name in `component`, since a name belongs to the component that holds the
@@ -11833,6 +11952,7 @@ impl Document {
             inactive_pattern_pieces: None,
             made_component: None,
             link_faces: Default::default(),
+            link_face_numbers: Default::default(),
             link_threads: Vec::new(),
             touching: Touching::Separate,
             keep_removed: false,
@@ -12493,12 +12613,13 @@ impl Document {
                             None => Ok(resolved),
                         }
                     }
-                    // A name that could not be resolved when an older design opened keeps id 0,
-                    // which no feature has (#1134): the reference dangles, as it always did.
-                    _ => {
+                    // A deleted plane is named as it was. A name that could not be resolved when an
+                    // older design opened keeps id 0, which no feature has (#1134): the reference
+                    // dangles, as it always did.
+                    _ => Err(self.deleted_reference(feature.0, "construction plane", "plane").unwrap_or_else(|| {
                         let shown = self.feature(feature.0).map(|f| f.name.clone()).unwrap_or_else(|| feature.to_string());
-                        Err(DocError::Unknown(format!("construction plane `{shown}`")))
-                    }
+                        DocError::Unknown(format!("construction plane `{shown}`"))
+                    })),
                 }
             }
             PlaneRef::Midplane { .. }

@@ -662,6 +662,10 @@ to prefer a line midpoint instead; hold Ctrl/Cmd or Alt/Option (the default supp
 to stop snapping for that gesture. Scripts pass `"x:<curve>+<curve>:x,y"` as a point
 argument, the same way `"mid:<line>"` and `"on:<curve>:x,y"` work.
 
+**Line** also snaps parallel or perpendicular to other lines. A line started at the end of a
+slanted line snaps straight on from it. A dashed guide and the constraint's icon show the snap, and
+the click adds the constraint: Parallel, Perpendicular or, straight on, Collinear.
+
 A **Line** can start and end anywhere on another line, and its end stays on that line. Where it
 meets the line at a right angle, the snap hint shows **⊥** beside the point-on-curve sign, and the
 click adds a Perpendicular constraint. A horizontal or vertical line gets that constraint instead.
@@ -984,6 +988,10 @@ Under-constrained geometry is blue and fully constrained geometry turns dark, an
 shows the remaining degrees of freedom. A constraint or dimension that would over-constrain the
 sketch is refused rather than applied. Drag a point to move it; the solver keeps every
 constraint while you drag.
+
+If sketch lines are hard to see on your screen, Preferences › Sketch › **Sketch line thickness**
+draws them up to three times as thick, in the open sketch and in finished ones. The colours come
+from the theme (Preferences › Appearance).
 
 A sketch's constraints can still come to conflict through a change elsewhere: a parameter, or an
 earlier sketch that projected geometry follows. While they do, the curves and points a failing

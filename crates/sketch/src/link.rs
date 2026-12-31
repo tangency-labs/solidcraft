@@ -21,6 +21,8 @@ use crate::model::{Curve, CurveKind, Result, Sketch, SketchBatch, SketchError, i
 /// Points of one link closer than this are merged into one point.
 const MERGE_TOL: f64 = 1e-7;
 
+#[path = "link_earlier.rs"]
+mod earlier;
 #[path = "link_kept.rs"]
 mod kept;
 #[path = "link_loops.rs"]
@@ -2417,6 +2419,17 @@ impl Sketch {
 
     /// [`Sketch::update_link_named_pieces`]; with `picked`, [`Sketch::relink`].
     fn update_link_from(&mut self, id: &str, geom: &[LinkGeom], names: &[String], pieces: &[(usize, usize)], picked: bool) -> Result<LinkUpdate> {
+        let before = self.curves_by_edge(id);
+        let update = self.read_link_from(id, geom, names, pieces, picked)?;
+        // An edge picked in place of the link's old one is another edge.
+        let replaced = picked && self.link(id).is_some_and(|l| matches!(l.source, LinkSource::Edge { .. }));
+        if update.rebuilt && !replaced {
+            self.note_earlier_curves(id, &before);
+        }
+        Ok(update)
+    }
+
+    fn read_link_from(&mut self, id: &str, geom: &[LinkGeom], names: &[String], pieces: &[(usize, usize)], picked: bool) -> Result<LinkUpdate> {
         // An exact Edge link predates per-curve edge names. One curve on each
         // reading covers that link's entire named edge, just as a face's pieces do.
         let edge = self
@@ -2596,8 +2609,10 @@ impl Sketch {
         if closed && lay.lone.is_empty() && !flat(&lay.curves, &lay.pts) && !loops::valid(&lay.curves, &lay.pts) {
             return Err(SketchError::Invalid("projected face boundaries cross, touch or have ambiguous topology; last geometry retained".into()));
         }
+        let before = self.curves_by_edge(id);
         self.rebuild_link(id, &lay, &points, &curves, None, &[], false, None)?;
         self.set_link_curve_edges(id, geom, names);
+        self.note_earlier_curves(id, &before);
         self.set_link_lost(id, false);
         Ok(LinkUpdate { rebuilt: true, dropped: Vec::new() })
     }

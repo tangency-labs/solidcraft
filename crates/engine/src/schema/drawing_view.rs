@@ -693,6 +693,9 @@ pub struct ViewSet {
     /// The configuration of the design it draws.
     #[serde(deserialize_with = "super::present")]
     pub configuration: Option<Option<ConfigurationParam>>,
+    /// Whether it draws the design's modeled threads as thread symbols.
+    #[serde(deserialize_with = "super::present")]
+    pub thread_symbols: Option<Option<bool>>,
     /// How far the view's boundary grows from the model's box towards the box that also holds its
     /// reference parts, each side on its own: 0 to 100.
     #[serde(deserialize_with = "super::present")]
@@ -883,6 +886,8 @@ pub struct SettingsResult {
     /// The configuration of the design it draws: `"active"`, or `{"row": id}` for a row of the
     /// design's configuration table.
     pub configuration: ConfigurationResult,
+    /// Whether it draws the design's modeled threads as thread symbols.
+    pub thread_symbols: SettingResult<bool>,
 }
 
 /// A view's configuration as inspect shows it: the setting, and what it draws.
@@ -894,7 +899,7 @@ pub struct ConfigurationResult {
     /// matches it. Null when it draws none: the row is no longer in the design or can't be applied to
     /// it, or the design matches none of its rows.
     pub drawn: Option<DrawnRowResult>,
-    /// The features its row fails to build that the design builds, each as `name: error`, as
+    /// The features its row, or its thread symbols, fail to build that the design builds, each as `name: error`, as
     /// `config.activate` lists them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<String>,
@@ -1273,6 +1278,10 @@ pub struct BaseParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ConfigurationParam")]
     pub configuration: Option<ConfigurationParam>,
+    /// Whether it draws the design's modeled threads as thread symbols (false when not given).
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub thread_symbols: Option<bool>,
 }
 
 /// What `drawing.view.projected` takes: its parent, the side of it it sits on, and where.

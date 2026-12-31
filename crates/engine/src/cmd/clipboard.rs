@@ -1069,6 +1069,8 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             // A copied Import of a linked design names its faces after that design's, as its original
             // does: the features pasted with it pick them by those names.
             nf.link_faces = f.link_faces.clone();
+            // And by the numbers an update of a linked file kept for them (#39268).
+            nf.link_face_numbers = f.link_face_numbers.clone();
             // A copied Import keeps its original's closed-surface-model reading (#35269).
             nf.closed_surface_models = f.closed_surface_models;
             // And its reading of units (#33773).
