@@ -14992,7 +14992,7 @@ fn every_region_of_an_outline_drawn_twice_saved_by_0_70_0_opens_with_its_body() 
     // Three times the area inside either drawing: both splines from the cubic pieces of the periodic
     // chord-length interpolation, and half the square of the farther one's distance from the origin
     // summed over 80,000 directions. The saved regions are cut where chords cross, 0.0003 mm³ short.
-    let (true_volume, volume) = (772.358_679_6, 772.358_355_717);
+    let (true_volume, volume) = (772.358_679_6_f64, 772.358_355_717_f64);
     assert!((true_volume - volume).abs() < 1e-3);
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/outline-drawn-twice-every-region-0.70.0.sc");
     // As a window opens it, so the rebuild compares what it makes with what was saved.
