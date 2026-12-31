@@ -3944,9 +3944,8 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
-    // An edited Patch of an older design names its edges by their curves from now on, where nothing
-    // holds one by its number (#37049).
-    nf.edges_along |= s.doc.can_name_patch_edges(&nf);
+    // An edit never changes how a Patch names its edges, but one given body edges numbers them (#37049).
+    nf.edges_along = f.edges_along && solidcraft_doc::names_edges_along(&nf.kind);
     let worked = super::working_features(s);
     let old_pattern_occurrences = match &f.kind {
         FeatureKind::Pattern { occurrences, .. } if !occurrences.is_empty() => occurrences.clone(),
@@ -8035,6 +8034,8 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         slot.sheet_by_order = new.sheet_by_order;
         // Every edit made this way sends the picks: the same ones keep a saved feature on its body.
         slot.exact_box_pick = old.exact_box_pick && old.kind.finds_body_as(&slot.kind);
+        // An edit never changes how a Patch names its edges, but one given body edges numbers them (#37049).
+        slot.edges_along = old.edges_along && solidcraft_doc::names_edges_along(&slot.kind);
         if slot.exact_box_pick {
             let before = s.model.state_before(id);
             let (refs, names) = solidcraft_doc::surface_edge_picks(&s.doc, &before, slot.component, &slot.kind, true, Some(&old));
@@ -8053,13 +8054,6 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         if params.get("touching").is_some_and(|v| !v.is_null()) {
             slot.touching = new.touching;
         }
-    }
-    // A Patch of an older design names its edges by their curves from now on, where nothing holds one
-    // by its number (#37049).
-    if trial.doc.feature(id).is_some_and(|patch| trial.doc.can_name_patch_edges(patch))
-        && let Some(patch) = trial.doc_mut().feature_mut(id)
-    {
-        patch.edges_along = true;
     }
     super::piece_names::touching_chosen(trial.doc_mut(), &old);
     if let (FeatureKind::CapturePosition { joints: old_joints, .. }, Some(FeatureKind::CapturePosition { joints: new_joints, .. })) =

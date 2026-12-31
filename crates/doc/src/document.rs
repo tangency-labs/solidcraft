@@ -8147,10 +8147,9 @@ pub struct Feature {
     pub network_face_history: bool,
     /// The edges of a Patch of a sketch are named by the sketch curves they run along
     /// (`F2:along:l3|F2:face:0`), and so are the walls Thicken makes on them (#37049): an edit of the
-    /// sketch can't give one the name of another. Set on such a Patch when it is made, and when it is
-    /// edited where nothing in the design holds one of its edges by a number
-    /// ([`Document::can_name_patch_edges`]). One without it (saved before then) numbers its edges by
-    /// where they lie, as older builds did.
+    /// sketch can't give one the name of another. Set on such a Patch when it is made, and taken off
+    /// when it is given body edges instead ([`crate::names_edges_along`]). One without it (saved before
+    /// then) numbers its edges by where they lie, as older builds did, however it is edited.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub edges_along: bool,
     /// A Stitch saved before #40540 (format 105 or older) names its faces from geometry

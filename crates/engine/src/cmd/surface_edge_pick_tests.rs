@@ -1235,11 +1235,10 @@ fn a_round_on_a_side_of_a_thickened_patch_stays_there_whichever_side_moves() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// A design without the mark, as releases up to 0.78.0 made it, keeps its names and what they find: the
-/// round of `w1` goes to the opposite side when `w4` moves. The patch edited keeps its numbers, as the
-/// round holds one of them.
+/// A design without the mark, as releases up to 0.78.0 made it, keeps its names and what they find, also when
+/// its patch is edited: the round of `w1` goes to the opposite side when `w4` moves.
 #[test]
-fn a_patch_saved_by_0_78_0_keeps_its_numbers_while_a_round_holds_one() {
+fn a_patch_saved_by_0_78_0_keeps_its_numbers() {
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/patch-round-0.78.0.sc");
     let mut s = window(&fixture);
     let told = s.settle_recheck(true).join(" ");
@@ -1248,7 +1247,7 @@ fn a_patch_saved_by_0_78_0_keeps_its_numbers_while_a_round_holds_one() {
     let held = ["F3:blend(F2:face:0~2)|F3:inner(F2:face:0)"];
     assert_eq!(kept(&s, "Fillet1").1, held);
     run(&mut s, "timeline.edit", json!({"feature": "Patch1", "set": {"crown": 0.1}}));
-    assert!(!s.doc.features.iter().any(|f| f.edges_along));
+    assert_eq!(marked(&s), 0);
     round_is_on(&mut s, 1).unwrap();
     side_moved_out(&mut s, 4);
     let made = rounds(&mut s);
@@ -1264,6 +1263,27 @@ fn plate_on_the_plane(s: &mut Session) {
     run(s, "sketch.circle.center", json!({"center": [8, 15], "radius": 3}));
     run(s, "sketch.finish", json!({}));
     run(s, "surface.patch", json!({"sketch": "S", "profiles": [0], "body_name": "P"}));
+}
+
+/// The patch thickened by 2 into body `T`.
+fn thickened(s: &mut Session) {
+    run(s, "surface.thicken", json!({"bodies": ["P"], "thickness": 2, "body_name": "T"}));
+}
+
+/// The top edge of the thickened plate's near side, at y = 0, rounded by 0.5.
+fn near_side_rounded(s: &mut Session) {
+    run(s, "solid.fillet", json!({"body": "T", "edges": [[20, 0, 2]], "radius": 0.5}));
+}
+
+/// The one round `T` has is on its near side, along the whole of its width `w`.
+fn assert_round_is_near(s: &mut Session, w: f64, what: &str) {
+    let made = rounds(s);
+    assert!(made.len() == 1 && (made[0].1[0] - w / 2.0).abs() < 1e-3 && made[0].1[1] < 0.5, "{what}: {made:?}");
+}
+
+/// How many features name their edges by what they run along.
+fn marked(s: &Session) -> usize {
+    s.doc.features.iter().filter(|f| f.edges_along).count()
 }
 
 /// The names of the faces of body `T`, sorted.
@@ -1285,15 +1305,14 @@ fn the_walls_of_a_thickened_patch_are_named_by_its_curves() {
         want.sort();
         want
     };
-    let thicken = |s: &mut Session| run(s, "surface.thicken", json!({"bodies": ["P"], "thickness": 2, "body_name": "T"}));
     let mut s = Session::default();
     plate_on_the_plane(&mut s);
-    thicken(&mut s);
+    thickened(&mut s);
     assert_eq!(walls(&mut s), named(3, &["l1", "l2", "l3", "l4", "c1"]));
     let mut s = Session::default();
     plate_on_the_plane(&mut s);
     run(&mut s, "solid.move", json!({"bodies": ["P"], "axis": [0, 0, 1], "angle": "90 deg", "translate": [5, 0, 0]}));
-    thicken(&mut s);
+    thickened(&mut s);
     assert_eq!(walls(&mut s), named(4, &["l1", "l2", "l3", "l4", "c1"]));
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
@@ -1307,7 +1326,7 @@ fn the_walls_of_a_thickened_patch_are_named_by_its_curves() {
     run(&mut s, "sketch.line3d", json!({"points": [[-20, -20, 0], [20, -20, 6], [20, 20, 0], [-20, 20, 6], [-20, -20, 0]]}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "surface.patch", json!({"sketch": "S", "profiles_3d": [0], "body_name": "P"}));
-    thicken(&mut s);
+    thickened(&mut s);
     assert_eq!(walls(&mut s), named(3, &["w1", "w2", "w3", "w4"]));
 }
 
@@ -1318,11 +1337,10 @@ fn the_walls_of_a_thickened_patch_are_named_by_its_curves() {
 fn a_round_on_a_thickened_patch_of_a_plane_sketch_follows_its_line() {
     let mut s = Session::default();
     plate_on_the_plane(&mut s);
-    run(&mut s, "surface.thicken", json!({"bodies": ["P"], "thickness": 2, "body_name": "T"}));
-    run(&mut s, "solid.fillet", json!({"body": "T", "edges": [[20, 0, 2]], "radius": 0.5}));
+    thickened(&mut s);
+    near_side_rounded(&mut s);
     set(&mut s, "W", "20 mm");
-    let made = rounds(&mut s);
-    assert!(made.len() == 1 && (made[0].1[0] - 10.0).abs() < 1e-3 && made[0].1[1] < 0.5, "{made:?}");
+    assert_round_is_near(&mut s, 20.0, "narrowed");
     set(&mut s, "W", "40 mm");
     run(&mut s, "sketch.edit", json!({"sketch": "S"}));
     run(&mut s, "sketch.delete", json!({"entities": ["l1"]}));
@@ -1332,27 +1350,135 @@ fn a_round_on_a_thickened_patch_of_a_plane_sketch_follows_its_line() {
     assert!(r["error"].as_str().is_some_and(|e| e.contains("no longer exists as it was picked")), "{r}");
 }
 
-/// A patch saved before, with nothing on it that holds a number of its edges, names them by their curves once
-/// it is edited, by a field or by OK in its window: a round made after that stays on its line.
+/// A patch saved before keeps its numbers when it is edited, by a field or by OK in its window, also where
+/// nothing in the design holds one of them: an assembly or a drawing file may. So does a copy of it pasted
+/// in the design, as a copy of one made now names its edges by their curves.
 #[test]
-fn an_older_patch_names_its_edges_once_edited_where_nothing_holds_a_number() {
-    let mut old = Session::default();
-    plate_on_the_plane(&mut old);
+fn an_older_patch_keeps_its_numbers_when_edited_and_when_copied() {
+    let mut new = Session::default();
+    plate_on_the_plane(&mut new);
+    let copied = |s: &mut Session| {
+        run(s, "timeline.copy", json!({"features": ["S", "Patch1"]}));
+        run(s, "timeline.paste", json!({"translate": [100, 0, 0]}));
+    };
     for by_window in [false, true] {
-        let mut s = saved_and_opened(&old, without_the_mark);
-        let marked = |s: &Session| s.doc.features.iter().find(|f| f.name == "Patch1").unwrap().edges_along;
-        assert!(!marked(&s));
+        let mut s = saved_and_opened(&new, without_the_mark);
+        thickened(&mut s);
+        let numbered = walls(&mut s);
+        assert!(numbered.contains(&"F3:blend(F2:face:0~3)".to_string()), "{numbered:?}");
         if by_window {
             redefine(&mut s, "Patch1", "surface.patch", &json!({"sketch": "S", "profiles": [0], "body_name": "P"}));
         } else {
             run(&mut s, "timeline.edit", json!({"feature": "Patch1", "set": {"crown": 0.1}}));
         }
-        assert!(marked(&s), "window {by_window}");
-        run(&mut s, "surface.thicken", json!({"bodies": ["P"], "thickness": 2, "body_name": "T"}));
-        run(&mut s, "solid.fillet", json!({"body": "T", "edges": [[20, 0, 2]], "radius": 0.5}));
-        set(&mut s, "W", "20 mm");
-        let made = rounds(&mut s);
-        assert!(made.len() == 1 && made[0].1[1] < 0.5, "window {by_window}: {made:?}");
+        assert_eq!(walls(&mut s), numbered, "window {by_window}");
+        copied(&mut s);
+        assert_eq!(marked(&s), 0, "window {by_window}");
+    }
+    copied(&mut new);
+    assert_eq!(marked(&new), 2);
+}
+
+/// A patch of a sketch given the rim of a tube instead, by its fields or by OK in its window, numbers its edges
+/// from then on. A round picked before asks for its edge and takes no other, until the change is undone. Picked
+/// again it holds a number, which it still has when the patch is of its sketch once more.
+#[test]
+fn a_patch_given_body_edges_numbers_its_edges_from_then_on() {
+    let rectangle = |s: &mut Session, name: &str| {
+        run(s, "sketch.create", json!({"plane": "XY", "name": name}));
+        run(s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 30], [0, 30]], "closed": true}));
+        run(s, "sketch.finish", json!({}));
+    };
+    let rim = json!([[20, 0, 10], [40, 15, 10], [20, 30, 10], [0, 15, 10]]);
+    let error = |s: &mut Session| run(s, "timeline.inspect", json!({"feature": "Fillet1"}))["error"].as_str().unwrap_or_default().to_string();
+    for by_window in [false, true] {
+        let mut s = Session::default();
+        rectangle(&mut s, "R");
+        run(&mut s, "surface.extrude", json!({"sketch": "R", "distance": 10, "body_name": "Tube"}));
+        rectangle(&mut s, "S");
+        run(&mut s, "surface.patch", json!({"sketch": "S", "body_name": "P"}));
+        thickened(&mut s);
+        near_side_rounded(&mut s);
+        assert_eq!(kept(&s, "Fillet1").1, ["F5:blend(F4:along:l1|F4:face:0)|F5:inner(F4:face:0)"]);
+        let given = |s: &mut Session, fields: Value, params: Value| {
+            if by_window {
+                redefine(s, "Patch1", "surface.patch", &params);
+            } else {
+                run(s, "timeline.edit", json!({"feature": "Patch1", "set": fields}));
+            }
+        };
+        let on_the_rim = |s: &mut Session| {
+            given(s, json!({"sketch": null, "body": "Tube", "edges": rim}), json!({"body": "Tube", "edges": rim, "body_name": "P"}));
+        };
+        on_the_rim(&mut s);
+        assert_eq!(marked(&s), 0, "window {by_window}");
+        assert!(error(&mut s).contains("no longer exists as it was picked"), "window {by_window}: {}", error(&mut s));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!((marked(&s), error(&mut s)), (1, String::new()), "window {by_window}");
+        assert_round_is_near(&mut s, 40.0, "undone");
+        on_the_rim(&mut s);
+        redefine(&mut s, "Fillet1", "solid.fillet", &json!({"body": "T", "edges": [[20, 0, 12]], "radius": 0.5}));
+        assert_eq!(kept(&s, "Fillet1").1, ["F5:blend(F4:face:0~2)|F5:inner(F4:face:0)"]);
+        assert_round_is_near(&mut s, 40.0, "picked again");
+        given(&mut s, json!({"sketch": 3, "body": null, "edges": []}), json!({"sketch": "S", "body_name": "P"}));
+        assert_eq!((marked(&s), error(&mut s)), (0, String::new()), "window {by_window}");
+        assert_round_is_near(&mut s, 40.0, "of its sketch again");
+    }
+}
+
+/// A drawing of the open design with a top view, and a note on the top edge of the thickened plate's right-hand side.
+fn right_side_noted(s: &mut Session) -> Value {
+    run(s, "drawing.create", json!({"name": "D1"}));
+    run(s, "drawing.view.base", json!({"view": "top", "sheet": "Sheet 1"}));
+    let edge = json!({"edge": {"view": "Top", "edge": [40, 15, 2]}});
+    run(s, "drawing.note.add", json!({"anchor": edge, "at": [20, 10], "content": "Side"}))["note"].clone()
+}
+
+/// Other files hold the walls of a part's thickened patch by name, where the part can't see it: an assembly links the
+/// part and has a round on the near wall and a drawing with a note on the right-hand one, and the part has a drawing
+/// file of its own with such a note. The part, opened alone, is narrowed from 40 to 20, and the round and the notes
+/// stay on their walls. (By the edges' numbers the round went to the hole's rim and both notes to the back wall, with
+/// nothing said.) They stay too when the patch was saved before it could name its edges and is then edited.
+#[test]
+fn an_assembly_and_a_drawing_file_keep_their_walls_of_a_thickened_patch() {
+    let dir = tempfile::tempdir().unwrap();
+    for older in [false, true] {
+        let (path, drawing) = (dir.path().join(format!("part-{older}.sc")), dir.path().join(format!("part-{older}.scdwg")));
+        let mut part = Session::default();
+        plate_on_the_plane(&mut part);
+        if older {
+            part = saved_and_opened(&part, without_the_mark);
+        }
+        thickened(&mut part);
+        run(&mut part, "file.save_as", json!({"path": path}));
+        let on_the_part = right_side_noted(&mut part);
+        run(&mut part, "drawing.save_file", json!({"drawing": "D1", "path": drawing}));
+
+        let mut assembly = Session::default();
+        run(&mut assembly, "component.insert_design", json!({"path": path, "name": "Part"}));
+        near_side_rounded(&mut assembly);
+        assert_round_is_near(&mut assembly, 40.0, "linked");
+        let on_the_link = right_side_noted(&mut assembly);
+
+        let mut part = window(&path);
+        part.settle_recheck(true);
+        let w = if older { 40.0 } else { 20.0 };
+        if older {
+            run(&mut part, "timeline.edit", json!({"feature": "Patch1", "set": {"crown": 0.1}}));
+        } else {
+            set(&mut part, "W", "20 mm");
+        }
+        run(&mut part, "file.save", json!({}));
+        let update = run(&mut assembly, "component.update_links", json!({}));
+        assert_eq!((&update["updated"], &update["warnings"]), (&json!(["Part"]), &json!([])), "older {older}");
+        assert_round_is_near(&mut assembly, w, &format!("updated, older {older}"));
+        assert_eq!(said(&mut assembly, "Fillet1"), "", "older {older}");
+        run(&mut part, "drawing.open_file", json!({"path": drawing}));
+        for (s, note) in [(&mut assembly, on_the_link), (&mut part, on_the_part)] {
+            let r = run(s, "drawing.note.inspect", json!({"note": note}));
+            let at: [f64; 2] = std::array::from_fn(|i| r["point"][i].as_f64().unwrap_or(f64::NAN));
+            assert!((at[0] - w).abs() < 1e-6 && (at[1] - 15.0).abs() < 1.0, "older {older}: {r}");
+        }
     }
 }
 

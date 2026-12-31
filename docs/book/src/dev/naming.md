@@ -70,7 +70,9 @@ curve the profile segment lies on exactly; nothing is sampled.
   sketch can't give one edge the name of another, and Thicken's walls are named after the curves
   too (`F3:blend(F2:along:l3|F2:face:0)`). `F2:along:l3` names no face. Several edges of one curve
   (a spline of a flat 3D loop, a curve cut in two) are still numbered, and so are the edges of a
-  Patch on body edges and those a later step makes.
+  Patch on body edges and those a later step makes. A Patch made before keeps its numbers, also when
+  it is edited: an assembly that links the design, or a drawing file of its own, may hold a name made
+  from them.
 - **Lumps.** When a cut leaves a body in pieces, the whole is named first, so pieces of one face in
   different bodies are told apart, and the bodies (`Bar`, `Bar (1)`) are assigned in the order of
   their least face name, not the kernel's shell order (which an upstream edit can swap; see

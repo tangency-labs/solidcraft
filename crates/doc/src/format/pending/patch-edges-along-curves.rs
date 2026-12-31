@@ -3,8 +3,10 @@
 //! makes there (`F3:blend(F2:along:l3|F2:face:0)`). Builds before told the edges apart by a number for
 //! where they lie (`F2:face:0~3`), which an edit of the sketch could give to another edge: a round
 //! moved to another side. A Patch saved without the field (every older design) keeps the numbers, as
-//! the names stored after it mean, so it builds as before and no step is needed. It gets the field
-//! when it is edited, where nothing in the design holds one of its edges by a number. The last
+//! the names stored after it mean, so it builds as before and no step is needed. It doesn't get the
+//! field when it is edited either: an assembly that links the design and a drawing file of its own
+//! hold names made from the numbers too, and the design can't see those files. A Patch with the field
+//! that is given body edges in place of its sketch loses it, as those edges are numbered. The last
 //! release opens a design that has the field with a warning about the newer format and ignores the
 //! field. It does not find an edge or a wall by such a name: a round there fails and asks for its edge
 //! again, an extension takes the edge at the picked point.
