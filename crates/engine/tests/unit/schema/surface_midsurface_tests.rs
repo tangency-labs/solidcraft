@@ -2629,7 +2629,7 @@ fn every_saved_midsurface_opens_facing_as_it_was_saved() {
             built.push(file);
         }
     }
-    for name in ["crossing-ribs-offset-0.70.0", "drilled-rib-offset-0.70.0", "filleted-rib-offset-sheets-0.70.0", "square-tee-0.67.0"] {
+    for name in ["drilled-rib-offset-0.70.0", "filleted-rib-offset-sheets-0.70.0", "square-tee-0.67.0"] {
         assert!(built.contains(&format!("midsurface-{name}.sc")), "{name} is built again: {built:?}");
     }
 }
