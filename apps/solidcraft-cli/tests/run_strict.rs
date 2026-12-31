@@ -483,6 +483,15 @@ fn a_failed_run_names_the_files_its_script_already_wrote() {
         assert_eq!(code, Some(1), "{args:?}: {stderr}");
         assert_eq!(named(&stderr), [file], "{args:?}: {stderr}");
     }
+
+    // A part file goes beside its design, which is not in the folder the run started in.
+    std::fs::create_dir(dir.0.join("models")).unwrap();
+    let lid = json!({"command": "component.create", "params": {"name": "Lid"}});
+    let save_part = json!({"command": "component.save_part", "params": {"component": "Lid"}});
+    script("part.json", json!([lid, build[1], save("models/box.sc"), save_part, no_sketch]));
+    let (code, stderr) = run(&["part.json"]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert_eq!(named(&stderr), ["box.sc", "Lid.scprt"], "{stderr}");
 }
 
 #[test]
