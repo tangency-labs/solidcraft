@@ -1,1 +1,0 @@
-blend: a fillet that runs out onto the flat between a bend up and a bend down moves it as far as one between two bends the same way, where the move was refused before

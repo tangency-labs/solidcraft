@@ -12,6 +12,85 @@ use crate::prism::profile::Seg2;
 use crate::surface::surface::Surface;
 use crate::surface::surface::SurfaceKind;
 
+/// The faces of a 10 x 20 x 30 block, each held as the bilinear net of its own plane, give the
+/// band their planes give; with one corner of the net lifted by a tenth of the zone they lose
+/// part of it, and lifted by ten zones they give none. The corners of a rectangle with one lifted
+/// by `h` have `h = p00 - p01 - p10 + p11` along any near normal, so one is at least `h / 4` off
+/// every plane; none is over `h` off the one taken. A direction on the edge of the band given is
+/// one the face is proved straight along within the zone.
+#[test]
+fn a_flat_net_gives_its_plane_s_band_less_what_it_is_off() {
+    use crate::geom::tol::ZONE_TOL_3D;
+    use crate::nurbs::b_spline_curve::ControlPointForm;
+    use crate::prism::measure::{face_run, face_straying, FaceRun};
+    let corners =
+        [[0.0, 0.0], [10.0, 0.0], [10.0, 20.0], [0.0, 20.0]].map(|[x, y]| Vec2::new(x, y));
+    let region = Region2 {
+        outer: Loop2 {
+            segs: (0..4)
+                .map(|i| Seg2::Line {
+                    a: corners[i],
+                    b: corners[(i + 1) % 4],
+                })
+                .collect(),
+        },
+        holes: Vec::new(),
+    };
+    let frame = Frame {
+        origin: [0.0, 0.0, 0.0],
+        x_axis: [1.0, 0.0, 0.0],
+        y_axis: [0.0, 1.0, 0.0],
+    };
+    let zone = ZONE_TOL_3D;
+    for share in [0.0, 0.1, 10.0] {
+        let mut k = Kernel::default();
+        let mut b =
+            crate::prism::extrude::extrude_region(&mut k, &frame, &region, 0.0, 30.0).unwrap();
+        for f in b.face_list().to_vec() {
+            let FaceRun::Plane { slope: plain, .. } = face_run(&k, &b, f, zone, false) else {
+                panic!("a block's face is a plane");
+            };
+            let old = b.face(f).unwrap().surface.clone().unwrap();
+            let SurfaceKind::Plane(plane) = old.kind() else {
+                panic!("a block's face is a plane");
+            };
+            let mut net = plane.base_with_nurb().unwrap().into_owned();
+            let points = net.control_point_net().unwrap().points;
+            let n = (points[1] - points[0])
+                .cross(points[2] - points[0])
+                .unitize()
+                .unwrap();
+            let lifted = points[0] + n * (share * zone);
+            net.set_control_point(ControlPointForm::NonRational, 0, 0, lifted, 1.0)
+                .unwrap();
+            let mut new = Surface::from(net);
+            new.set_owner(old.owner());
+            b.face_mut(f).unwrap().surface = Some(new);
+            assert_eq!(face_run(&k, &b, f, zone, false), FaceRun::Other);
+            let run = face_run(&k, &b, f, zone, true);
+            if share > 1.0 {
+                assert_eq!(run, FaceRun::Other);
+                continue;
+            }
+            let FaceRun::Plane { normal, slope, .. } = run else {
+                panic!("lifted by {share} of the zone: {run:?}");
+            };
+            let left = slope / plain;
+            assert!(
+                left > 1.0 - 2.0 * share - 1e-3 && left < 1.0 - 0.5 * share + 1e-3,
+                "lifted by {share} of the zone: {left}"
+            );
+            let across = normal
+                .cross(Vec3::new(normal.y, normal.z, normal.x))
+                .unitize()
+                .unwrap();
+            let d = normal * slope + across * (1.0 - slope * slope).sqrt();
+            let strays = face_straying(&k, &b, f, d).unwrap();
+            assert!(strays <= zone, "lifted by {share} of the zone: {strays}");
+        }
+    }
+}
+
 /// An extrusion's wall (here a free-form curve swept along z) is bounded by its direction
 /// against the prism's, whatever its generator: straight along z, and a degree off is not.
 #[test]

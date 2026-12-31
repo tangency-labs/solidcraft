@@ -23,6 +23,17 @@
 //! runs back against its input edge) so that its loop encloses its area the other way round.
 //! An edge turned over in a face that keeps some of itself is not joined (below).
 //!
+//! **What lies past a crossing.** Where two offsets cross, each ends on the other. The longer
+//! one can come out again: past the other's free edge, or through its unmoved face. That rest
+//! bounds the material too, but it lies past a face it has crossed, so it is no part of `O`.
+//! Its border shows it: there its own sheet runs on into the material with no other offset to
+//! end on. Such a rest is left out when each of its faces keeps a piece that is joined to no
+//! such border ([`loose_pieces`]), however large either is. Pieces whose borders all lie on
+//! free edges, mitres and crossings stay: a sheet narrowed to nothing at its waist falls into
+//! two. Where a face has only pieces with such a border (a whole face past the crossing, or a
+//! wall that crosses a less deep one and goes round it), what belongs to `O` is not decided, and
+//! the faces are not joined.
+//!
 //! **Not joined.** Where Stage S2 cannot build or certify `Σ` closed (a gap its closedness
 //! check finds, or a step of its own failing as the kernel's fault), or S3, S4 or the
 //! extraction fail as the kernel's fault, the faces are not joined:
@@ -54,11 +65,12 @@ use solidcore_kernel::geom::attribute::Behavior;
 use solidcore_kernel::geom::vector3d::{Point3, Vec3};
 use solidcore_kernel::kernel::Kernel;
 use solidcore_kernel::offset::construction::sheets::SheetClass;
+use solidcore_kernel::query::api_queries::edge_closest_point;
 use solidcore_kernel::topology::brep::p1 as bp1;
 use solidcore_kernel::topology::brep::p5 as bp5;
 use solidcore_kernel::topology::edgeuse::p1 as eu1;
 use solidcore_kernel::topology::face::p1 as face1;
-use solidcore_kernel::topology::{edge, Brep, EdgeId, FaceId, VertexId};
+use solidcore_kernel::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
 
 use super::arrangement::{build_arrangement, Arrangement};
 use super::extract::{
@@ -425,6 +437,7 @@ fn not_joined(stage: &'static str, source: Option<&Brep>, e: SolidError) -> Soli
             o,
             OffsetFailure::SheetFaceVanishes { .. }
                 | OffsetFailure::SheetOffsetEmpty { .. }
+                | OffsetFailure::SheetNotJoined { .. }
                 | OffsetFailure::ShellLeavesNoCavity { .. }
         ),
     });
@@ -734,6 +747,8 @@ fn d_side_source(raw: &RawOffsetSurface, sheet: SheetId, distance: f64) -> Optio
 #[derive(Clone, Copy, Debug)]
 struct KeptPiece {
     source: FaceId,
+    /// The `d`-side sheet it is a piece of.
+    sheet: SheetId,
     along_source: bool,
 }
 
@@ -776,17 +791,18 @@ fn d_side_pieces(
             if let Some((f, turned)) = d_side_source(raw, sid, distance) {
                 source = Some(f);
                 if sign == outward && !turned {
-                    agrees = Some(sign);
+                    agrees = Some((sign, sid));
                     break;
                 }
             }
         }
         match (source, agrees) {
-            (Some(f), Some(sign)) => {
+            (Some(f), Some((sign, sheet))) => {
                 kept.insert(
                     piece.face,
                     KeptPiece {
                         source: f,
+                        sheet,
                         along_source: (sign > 0) == (distance > 0.0),
                     },
                 );
@@ -800,10 +816,90 @@ fn d_side_pieces(
     Ok((kept, inverted))
 }
 
+/// What [`OffsetFailure::SheetNotJoined`] says of a kept piece that ends inside its own sheet on
+/// no other offset, and that [`loose_pieces`] cannot leave out.
+const RUNS_PAST: &str = "a face's offset runs on past the end of one it meets";
+
+/// The pieces of `kept` past a crossing (module docs, "What lies past a crossing"): those joined,
+/// across the edges the kept pieces share, to a border where a piece's sheet runs on into the
+/// material and no other kept piece ends, when each of their source faces also keeps a piece
+/// joined to no such border.
+///
+/// # Errors
+///
+/// [`OffsetFailure::SheetNotJoined`] naming the first face (in `kept`'s order) that has such a
+/// piece and no other; a cancellation (polled per edge); kernel topology errors.
+fn loose_pieces(
+    k: &Kernel,
+    arrangement: &Arrangement,
+    kept: &BTreeMap<FaceId, KeptPiece>,
+) -> Result<BTreeSet<FaceId>> {
+    let pieces: BTreeMap<FaceId, usize> = arrangement
+        .pieces
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.face, i))
+        .collect();
+    let covers = |f: FaceId, sheet: SheetId| {
+        let piece = pieces.get(&f).and_then(|&i| arrangement.pieces.get(i));
+        piece.is_some_and(|p| p.sheet_winding(sheet) == 1)
+    };
+    let mut loose: BTreeSet<FaceId> = BTreeSet::new();
+    let mut beside: BTreeMap<FaceId, BTreeSet<FaceId>> = BTreeMap::new();
+    for e in bp1::edges(&arrangement.complex, None)? {
+        k.check_cancelled(OP)?;
+        let on = edge::faces(&arrangement.complex, e, None)?;
+        let ends: BTreeSet<FaceId> = on
+            .iter()
+            .copied()
+            .filter(|f| kept.contains_key(f))
+            .collect();
+        for &f in ends.iter().filter(|_| ends.len() > 1) {
+            beside.entry(f).or_default().extend(ends.iter().copied());
+        }
+        let (Some(&f), 1) = (ends.first(), ends.len()) else {
+            continue;
+        };
+        let runs_on = kept
+            .get(&f)
+            .is_some_and(|own| on.iter().any(|&o| o != f && covers(o, own.sheet)));
+        if runs_on {
+            loose.insert(f);
+        }
+    }
+    let mut next: Vec<FaceId> = loose.iter().copied().collect();
+    while let Some(f) = next.pop() {
+        k.check_cancelled(OP)?;
+        for &o in beside.get(&f).into_iter().flatten() {
+            if loose.insert(o) {
+                next.push(o);
+            }
+        }
+    }
+    let stays: BTreeSet<FaceId> = kept
+        .iter()
+        .filter(|(f, _)| !loose.contains(f))
+        .map(|(_, p)| p.source)
+        .collect();
+    let mut sources = loose.iter().filter_map(|f| kept.get(f)).map(|p| p.source);
+    if let Some(face) = sources.find(|f| !stays.contains(f)) {
+        return Err(failed(OffsetFailure::SheetNotJoined {
+            defect: RUNS_PAST,
+            stage: EXTRACTION,
+            cause: None,
+            face: Some(face),
+            edge: None,
+            unextended: None,
+        }));
+    }
+    Ok(loose)
+}
+
 /// The `d` side of the thicken's material boundary as the offset sheet (module docs):
 ///
 /// 1. the `d`-side pieces of `∂M` are found, each with its source face, and checked: every face
-///    of `source` keeps a piece (i) and every kept piece faces as its sheet does (ii);
+///    of `source` keeps a piece (i) and every kept piece faces as its sheet does (ii); those
+///    past a crossing are left out ([`loose_pieces`]);
 /// 2. `∂M` is extracted (`extract_material_mapped`, `set_void_flags`) and every face but the
 ///    kept pieces removed;
 /// 3. an open result (an edge on one face) bounds no material: its one region is void, and
@@ -818,7 +914,8 @@ fn d_side_pieces(
 ///
 /// [`OffsetFailure::SheetOffsetEmpty`] when no piece is kept;
 /// [`OffsetFailure::SheetFaceVanishes`] naming the first face (in `source`'s face order) that
-/// keeps no piece or has a piece turned inside out; [`OffsetFailure::Defect`] for an
+/// keeps no piece or has a piece turned inside out; [`OffsetFailure::SheetNotJoined`] as
+/// [`loose_pieces`]; [`OffsetFailure::Defect`] for an
 /// arrangement whose pieces or faces do not match; kernel errors.
 pub fn extract_sheet(
     k: &mut Kernel,
@@ -830,7 +927,7 @@ pub fn extract_sheet(
     options: &ExtractOptions,
 ) -> Result<Brep> {
     k.check_cancelled(OP)?;
-    let (kept, inverted) = d_side_pieces(k, raw, arrangement, labelled, distance)?;
+    let (mut kept, inverted) = d_side_pieces(k, raw, arrangement, labelled, distance)?;
     if kept.is_empty() {
         return Err(failed(OffsetFailure::SheetOffsetEmpty { distance }));
     }
@@ -843,6 +940,10 @@ pub fn extract_sheet(
             }));
         }
     }
+
+    // Every face still keeps a piece: a face's pieces are left out only beside one that stays.
+    let loose = loose_pieces(k, arrangement, &kept)?;
+    kept.retain(|f, _| !loose.contains(f));
 
     let (mut brep, copy_map) = extract_material_mapped(k, arrangement, labelled)?;
     set_void_flags(k, &mut brep)?;
@@ -913,6 +1014,49 @@ pub fn extract_sheet(
     finish_extracted(k, &mut brep, *options, Some(&keep_edges))?;
     brep.refresh_cached_topology();
     Ok(brep)
+}
+
+/// Gives each edge of `made` that lies on an edge of `source` (its two ends and its middle within
+/// the bodies' tolerance) that edge's lasting attributes, as a kernel edit hands an entity's
+/// attributes to what it keeps of it.
+///
+/// # Errors
+///
+/// Those of the topology queries, of evaluating an edge's curve and of adding an attribute.
+pub fn carry_edge_attributes(k: &Kernel, source: &Brep, made: &mut Brep) -> Result<()> {
+    let tolerance = source.tolerance().max(made.tolerance());
+    let edges = made.edge_list().to_vec();
+    for e in edges {
+        let (Some(curve), Some(start), Some(end)) = (
+            edge::curve(made, e)?,
+            edge::start_vertex(made, e)?,
+            edge::end_vertex(made, e)?,
+        ) else {
+            continue;
+        };
+        let points = [
+            vertex::point(made, start)?,
+            curve.evaluate_point(k, edge::interval(made, e)?.mid())?,
+            vertex::point(made, end)?,
+        ];
+        let Some(&on) = source.edge_list().iter().find(|&&s| {
+            points.iter().all(|&p| {
+                edge_closest_point(k, source, s, p).is_ok_and(|c| c.closest.distance <= tolerance)
+            })
+        }) else {
+            continue;
+        };
+        for (_, a) in source.entity_attributes(EntityRef::Edge(on)) {
+            let has = made
+                .entity_attributes(EntityRef::Edge(e))
+                .iter()
+                .any(|(_, held)| held.attribute_id() == a.attribute_id());
+            if !has && !matches!(a.behavior(), Behavior::Temp) {
+                made.add_attribute(EntityRef::Edge(e), a.make_copy())?;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
