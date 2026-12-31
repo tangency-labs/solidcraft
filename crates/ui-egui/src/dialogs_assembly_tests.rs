@@ -6255,6 +6255,8 @@ fn measure_still_takes_sketch_curve_picks() {
 #[test]
 fn lateral_offset_controls_do_not_change_assembly_constraint_rules() {
     let mut harness = crate::scenario::Harness::new();
+    // Tall enough for the whole form with a message under it: a row scrolled out of view has no handle.
+    harness.call("ui.resize", json!({"width": 1280, "height": 1100}));
     *harness.app = two_boxes();
     harness.app.home.open = false;
     harness
