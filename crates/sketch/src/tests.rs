@@ -8937,3 +8937,31 @@ fn a_curve_a_side_ends_at_is_not_left_out_for_one_that_passes_beside_the_corner(
     let area: f64 = find_profiles(&sk).iter().map(|p| p.area).sum();
     assert!((area - (2.0 * 0.6 + 2.0 * 0.61)).abs() < 2e-4, "{area}");
 }
+
+/// Areas a rounding apart are of one size, and so are those between which a row of such steps leads; an area
+/// larger by more is not, though it is the next in the list.
+#[test]
+fn areas_a_rounding_apart_are_of_one_size() {
+    // Five rooms 10 deep over one bottom line, `wide` wide.
+    let rooms = |wide: [f64; 5]| {
+        let mut sk = Sketch::new();
+        let mut line = |a: (f64, f64), b: (f64, f64)| sk.add_line(v(a.0, a.1), v(b.0, b.1), None, None, None).unwrap();
+        let end: f64 = wide.iter().sum();
+        line((0.0, 0.0), (end, 0.0));
+        line((0.0, 10.0), (end, 10.0));
+        line((0.0, 0.0), (0.0, 10.0));
+        let mut x = 0.0;
+        for w in wide {
+            x += w;
+            line((x, 0.0), (x, 10.0));
+        }
+        let profiles = find_profiles(&sk);
+        assert_eq!(profiles.len(), 5);
+        crate::runs_of_one_size(&sk, &profiles)
+    };
+    // 0.8e-9 of the area between neighbours: the first and the third are 1.6e-9 apart.
+    let step = 8.0 * 0.8e-9;
+    let (middle_three, two) = (1..4, 2..4);
+    assert_eq!(rooms([9.0, 8.0 + 2.0 * step, 8.0 + step, 8.0, 7.0]), [middle_three]);
+    assert_eq!(rooms([9.0, 8.0 + 1e-6, 8.0, 8.0, 7.0]), [two], "a millionth wider is another size");
+}
