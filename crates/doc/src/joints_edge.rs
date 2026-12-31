@@ -240,6 +240,20 @@ pub fn edge_snap(doc: &Document, st: &ModelState, comp: u64, pick: Vec3, on: Opt
     Ok(Snap::Edge { pick, edge: b.picked_edge_name(i, local), face, corner, axis: None })
 }
 
+/// What the corner's other edge `name` of an edge snap is called in `now`, when in `old` it was
+/// called by the numbers of its faces (its body was past the naming limit) and `now` names them.
+/// The snap's one point lies on its first edge, so from `now` alone nobody could tell which end the
+/// number meant: the edge is the one that runs where it ran in `old`. `None` when there is none.
+pub fn renumbered_corner(old: &ModelState, now: &ModelState, name: &str) -> Option<String> {
+    let first = name.split('|').next()?;
+    let was = old.bodies.iter().find(|b| crate::naming::is_own_number(b, first))?;
+    let j = crate::naming::edge_names(was).iter().position(|n| n == name)?;
+    let at = solidcraft_kernel::edge_middle(&was.body, j).ok().flatten()?;
+    let b = now.body(&was.name)?;
+    let (_, i) = solidcraft_kernel::comb_edge_near(&b.body, at).ok().flatten().filter(|(away, _)| *away <= tol(b) * 0.05)?;
+    crate::naming::edge_names(b).into_iter().nth(i).filter(|n| !n.is_empty() && n != name)
+}
+
 /// Edge snap `snap` of component `comp` given z `z` (component coordinates) of its own: along the
 /// edge when the edge runs that way (so a hinge on it keeps turning about it), else fixed.
 pub fn edge_axis(doc: &Document, st: &ModelState, comp: u64, snap: Snap, z: Vec3) -> Snap {

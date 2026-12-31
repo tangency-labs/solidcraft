@@ -429,6 +429,11 @@ fn plan_with_stations(
             .iter()
             .find(|(f, _)| *f == fi)
             .map(|(_, why)| why.as_str());
+        let rim = if chord_seam(purpose, b, face).is_some() {
+            uv::domain(eval).period.iter().position(Option::is_some)
+        } else {
+            None
+        };
         let result = plan_or_fill_split(
             fi,
             kind(face.parameters()),
@@ -441,6 +446,7 @@ fn plan_with_stations(
             refused,
             purpose,
             halving,
+            rim,
         );
         // A point whose poles the kernel could not tell refuses the face: nothing is taken for
         // its answer. Read before the plan's own error, which may be a later symptom of it.
@@ -1163,6 +1169,35 @@ fn share_columns(
     moved
 }
 
+/// Without a requested side length the chord bounds the spacing around a cylinder,
+/// but imposes no spacing along its straight generators.
+/// Only a full wall bounded by circular rims and one straight seam qualifies.
+/// A shared line, a hole or an oblique cut keeps ordinary edge sizing.
+fn chord_seam(purpose: Purpose<'_>, b: &brep::Brep, face: &brep::Face) -> Option<usize> {
+    let Purpose::Mesh(Shape { curved: crate::CurvedFaces::Chord, side: None, size_at: None, .. }) = purpose else {
+        return None;
+    };
+    if !matches!(face.surface, brep::Surface::Cylinder { .. }) || face.loops.len() != 1 {
+        return None;
+    }
+    let mut seam = None;
+    for oe in face_edges(face) {
+        let i = oe.edge as usize;
+        let edge = b.edges.get(i)?;
+        match edge.curve {
+            Curve::Circle { .. } => {}
+            Curve::Line { .. } if matches!(edge.uses.as_slice(), [a, b] if a.face == b.face) => {
+                if seam.is_some_and(|other| other != i) {
+                    return None;
+                }
+                seam = Some(i);
+            }
+            _ => return None,
+        }
+    }
+    seam
+}
+
 /// Every face's surface, size and boundary and every edge's nodes, as [`plan_at`] reads them
 /// ([`Prepared`]), with chord tolerance `tol` and the facet angle `turn`, for `purpose`: on the
 /// mesh path every face, planar ones included, asks for the spec's side where its surface asks
@@ -1290,7 +1325,16 @@ pub(crate) fn prepare(
     // a curved face takes the curved face's size, so both meet at the same nodes.
     let edge_h: Vec<f64> = edge_faces
         .iter()
-        .map(|fs| {
+        .enumerate()
+        .map(|(ei, fs)| {
+            // A line used twice by the same wall is its seam. It has no neighbour
+            // asking for a shorter side and its endpoints represent it exactly.
+            if let [fi] = fs.as_slice()
+                && b.edges.get(ei).is_some_and(|e| matches!(e.curve, Curve::Line { .. }))
+                && faces.get(*fi).and_then(|f| chord_seam(purpose, b, f)) == Some(ei)
+            {
+                return f64::INFINITY;
+            }
             if fs.is_empty() {
                 rules.max_len
             } else {
@@ -1633,7 +1677,15 @@ fn boundary(
             // box takes what the body's own plan does: a pcurve that far off draws a face, not a hole.
             let accept = (whole * 10.0).max(1e-6) + edge.tolerance.max(0.0);
             let mut ep: Vec<Vec3> = n.points.clone();
-            let mut es: Vec<bool> = n.params.iter().map(|t| n.snapped.contains(t)).collect();
+            // Looked up by hash: an edge may have thousands of nodes, many of them snapped
+            // (#29441). Adding 0.0 makes -0.0 and 0.0 one key, as they are equal.
+            let snapped_at: std::collections::HashSet<u64> =
+                n.snapped.iter().map(|t| (t + 0.0).to_bits()).collect();
+            let mut es: Vec<bool> = n
+                .params
+                .iter()
+                .map(|t| snapped_at.contains(&(t + 0.0).to_bits()))
+                .collect();
             let mut eq: Vec<[f64; 2]> = Vec::with_capacity(ep.len());
             let pcurve = solidcore_convert::curve2(&oe.pcurve).evaluator();
             for (k, (t, p)) in n.params.iter().zip(&n.points).enumerate() {
@@ -1787,6 +1839,17 @@ fn boundary(
     // that edge too, the node takes the other's parameters, so the face's boundary passes one
     // point of its (u, v) twice (a pinch) and does not cross itself there. Its own pcurve puts it
     // within the chord tolerance of that point, not on it.
+    // The other nodes' parameters by their point, in loop order, gathered once: an edge may have
+    // thousands of snapped nodes (#29441). Only snapped nodes are moved below.
+    let point_key = |p: Vec3| [p.x, p.y, p.z].map(|x| (x + 0.0).to_bits());
+    let mut unsnapped: HashMap<[u64; 3], Vec<[f64; 2]>> = HashMap::new();
+    if snapped.iter().flatten().any(|f| *f) {
+        for (lp, flags) in out.loops.iter().zip(&snapped) {
+            for ((&p, &uv), _) in lp.pts.iter().zip(&lp.uv).zip(flags).filter(|(_, f)| !**f) {
+                unsnapped.entry(point_key(p)).or_default().push(uv);
+            }
+        }
+    }
     for (l, flags) in snapped.iter().enumerate() {
         for (k, _) in flags.iter().enumerate().filter(|(_, f)| **f) {
             let Some((&p, &q)) = out
@@ -1796,13 +1859,11 @@ fn boundary(
             else {
                 continue;
             };
-            let partner = out
-                .loops
-                .iter()
-                .zip(&snapped)
-                .flat_map(|(lp, fs)| lp.pts.iter().zip(&lp.uv).zip(fs))
-                .filter(|((r, _), f)| !**f && **r == p)
-                .map(|((_, w), _)| *w)
+            let partner = unsnapped
+                .get(&point_key(p))
+                .into_iter()
+                .flatten()
+                .copied()
                 .min_by(|a, b| det::hypot(a[0] - q[0], a[1] - q[1]).total_cmp(&det::hypot(b[0] - q[0], b[1] - q[1])));
             if let (Some(mut w), Some(slot)) = (partner, out.loops.get_mut(l).and_then(|lp| lp.uv.get_mut(k))) {
                 for (d, per) in dom.period.into_iter().enumerate() {
@@ -2505,8 +2566,12 @@ fn touch(
             {
                 continue;
             }
-            // Asked last: each walks a whole edge or loop, and few nodes come this near the chord.
-            if n.points.contains(&p) || (l == at.0 && inside_out(lp, at.1, k, tol)) {
+            // Asked last: it reads every node of the edge, and an edge split at its crossings
+            // may have thousands, against every node of the face (#29441).
+            if n.points.contains(&p) {
+                continue;
+            }
+            if l == at.0 && inside_out(lp, at.1, k, tol) {
                 continue;
             }
             best = Some((d, t, p));
@@ -3127,7 +3192,7 @@ fn stopped(n: &edges::Nodes) -> Option<String> {
 /// own within.
 fn capped_edge(edge: usize, n: &edges::Nodes) -> Option<crate::CappedEdge> {
     let (cap, sag, excess) = n.capped?;
-    Some(crate::CappedEdge { edge, cap, sag, excess, tol: n.tol, within: sag <= n.tol })
+    Some(crate::CappedEdge { edge, cap, sag, excess, tol: n.tol, within: n.held || sag <= n.tol })
 }
 
 /// The finest chord tolerance a narrow edge is sampled at, as a share of the tolerance (see
@@ -3780,7 +3845,7 @@ fn plan_or_fill(
     refused: Option<&str>,
     purpose: Purpose<'_>,
 ) -> Result<(Planned, PlanStats)> {
-    plan_or_fill_split(fi, kind, s, loops, lines, rules, size, reach, refused, purpose, &mut Halving::No)
+    plan_or_fill_split(fi, kind, s, loops, lines, rules, size, reach, refused, purpose, &mut Halving::No, None)
 }
 
 /// One face, planned by [`plan_face`]; a face it refuses because its loops cross in (u, v) is
@@ -3804,6 +3869,7 @@ fn plan_or_fill_split(
     refused: Option<&str>,
     purpose: Purpose<'_>,
     halving: &mut Halving,
+    rim: Option<usize>,
 ) -> Result<(Planned, PlanStats)> {
     let mut stats = PlanStats::default();
     let strict = match refused {
@@ -3821,6 +3887,7 @@ fn plan_or_fill_split(
             Lenient::No,
             purpose,
             halving,
+            rim,
         ),
     };
     if let Purpose::Mesh(_) = purpose {
@@ -3843,6 +3910,7 @@ fn plan_or_fill_split(
                 Lenient::Yes,
                 purpose,
                 halving,
+                rim,
             ) {
                 Ok(fp) => {
                     stats.lenient.push(RefusedFace {
@@ -4834,7 +4902,7 @@ fn plan_face(
     lenient: Lenient,
     purpose: Purpose<'_>,
 ) -> Result<Planned> {
-    plan_face_split(fi, kind, s, loops, lines, rules, size, reach, stats, lenient, purpose, &mut Halving::No)
+    plan_face_split(fi, kind, s, loops, lines, rules, size, reach, stats, lenient, purpose, &mut Halving::No, None)
 }
 
 /// One face: boundary loops in 3D (shared edge nodes) to parameters and triangles.
@@ -4858,6 +4926,7 @@ fn plan_face_split(
     lenient: Lenient,
     purpose: Purpose<'_>,
     halving: &mut Halving,
+    rim: Option<usize>,
 ) -> Result<Planned> {
     let tol = rules.tol;
     let least = match purpose {
@@ -4956,9 +5025,11 @@ fn plan_face_split(
     // The lenient fill is the constrained Delaunay alone: the caller names the face in the stats.
     // What limited the mesh path's shaping of the face, where it was shaped.
     let mut unshaped: Option<Vec<crate::ShapeLimit>> = None;
-    // An extruded spline side known to need them: its columns, on its edges' nodes alone.
-    let columns = match purpose {
-        Purpose::Mesh(shape) if shape.sides == Sides::Columns && ranges.len() == 1 && !seamed => {
+    // On a cylinder with matching rims the chord error of each column is
+    // exactly that of its rim segment. Other trims keep normal refinement.
+    let columns = match (purpose, rim) {
+        (_, Some(d)) if ranges.len() == 1 && !seamed => grid::columns(&uvs, &fixed, d),
+        (Purpose::Mesh(shape), None) if shape.sides == Sides::Columns && ranges.len() == 1 && !seamed => {
             knots::straight_side(s).and_then(|(_, d)| grid::columns(&uvs, &fixed, d))
         }
         _ => None,
@@ -5292,7 +5363,7 @@ fn plan_face_split(
                     // them, a strip thinner than its chords' sag stays turned over (#33085). Pinned
                     // by `a_rim_thinner_than_its_chords_sag_has_no_facet_turned_over_on_the_mesh_path`.
                     let mut asks = *halving;
-                    match plan_face_split(fi, kind, s, loops, lines, rules, size, reach, &mut named, lenient, anew, &mut asks) {
+                    match plan_face_split(fi, kind, s, loops, lines, rules, size, reach, &mut named, lenient, anew, &mut asks, rim) {
                         Ok(face @ Planned::Face(_)) => {
                             *stats = named;
                             return Ok(face);

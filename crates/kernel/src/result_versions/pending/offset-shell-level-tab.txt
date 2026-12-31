@@ -1,0 +1,1 @@
+offset: a shell keeps a tab narrower than twice the wall solid where the tab is level with the body's bottom or as high as its open top, instead of being refused for it (#38443)
