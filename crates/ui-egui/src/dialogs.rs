@@ -12435,6 +12435,7 @@ pub(crate) fn section_triad(app: &SolveApp, d: &Dialog) -> Option<crate::gizmo::
         frame: [x, y, n],
         axes: [false; 3],
         rings: [true, true, false],
+        ball: true,
     })
 }
 

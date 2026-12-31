@@ -745,9 +745,19 @@ view, as above, until you press Tab; on a plane you picked it starts parallel to
 passes through the last point you clicked, or through the sketch origin before the first. Press Tab to
 step it through XY, YZ and ZX: draw the segments that lie in one plane, press Tab where the path
 turns into the next, and carry on. They are the active component's planes, so in a component you
-turned they turn with it. The status bar and a label beside the cursor name the plane.
+turned they turn with it. The status bar and a label beside the cursor name the plane, and a
+see-through square round the point it passes through shows how it lies. The other 3D tools show the
+plane they draw in the same way.
 Once you have pressed Tab the plane stays as it is after each point and while you orbit, pan or
 zoom, until you press Tab again or start the tool again. In a flat sketch, and in every other tool, Tab does what it did before.
+
+For a plane at any other angle, tick **Rings to turn the plane** in the Sketch Palette while 3D Line
+runs. Two rings show at the last point: drag the red one to turn the plane about its own X, the
+green one about its Y, or type **X Angle** and **Y Angle** in the palette. A ring stops at every
+5° when it is close to it. The plane stays turned for the next points, and while you orbit, pan or
+zoom. Tab takes the turn away: the tool draws in the plane you chose with Tab before, or, if you chose
+none, in the one that faces the view now. A ring seen edge-on, as both are in the Top view at first,
+shows as a line: drag along it. The option is kept for the next time.
 
 **Fillet** rounds the corner where two 3D lines share an end point, for the bends of a tube or
 pipe path: pick the two lines and give the radius. Both lines are shortened and a 3D arc in

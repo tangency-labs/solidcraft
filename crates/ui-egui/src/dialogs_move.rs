@@ -2626,7 +2626,7 @@ pub fn triad(app: &SolveApp, d: &Dialog) -> Option<gizmo::Triad> {
             } else {
                 pivot(app, d).unwrap_or(j.pivot)
             };
-            Some(gizmo::Triad { center: base + world_t, translate, rotate, frame: j.frame, axes, rings })
+            Some(gizmo::Triad { center: base + world_t, translate, rotate, frame: j.frame, axes, rings, ball: true })
         }
         MoveConstraint::Free if coordinates::active(d) => coordinates::triad(app, d),
         // One arrow along the picked direction; none until it is picked.

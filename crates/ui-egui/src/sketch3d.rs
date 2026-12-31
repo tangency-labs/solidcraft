@@ -7,6 +7,8 @@
 //! A click of the 3D Line tool that snaps to nothing lands on its drawing plane: the plane
 //! through the last point taken (the sketch origin before the first) that Tab steps through XY,
 //! YZ and ZX. Until Tab is pressed it is parallel to the sketch plane.
+//! With the Sketch Palette's option on, two rings at the last point turn that plane about its own x
+//! and y ([`plane_rings`]); the turn stays for the next points until Tab takes it back.
 //! Near the X, Y or Z line through its last point (the axes of the sketch's 3D space), the 3D
 //! Line tool's next point snaps onto that line, and the segment is made with an Along Axis
 //! constraint on it. Points, vertices and edges under the cursor come first, and the
@@ -33,6 +35,7 @@
 use solidcraft_engine::geom::prelude::*;
 use std::cell::{Cell, RefCell};
 
+use cad_geom::plane_geom::{TurnedAxes, square_corners};
 use cad_values::{Plane, Vec2, Vec3};
 use egui::{Pos2, Rect, Shape, Stroke, vec2};
 use serde_json::{Value, json};
@@ -59,6 +62,10 @@ thread_local! {
     static HOVER_AT: Cell<(Option<Pos2>, bool)> = const { Cell::new((None, false)) };
     /// The drawing plane Tab chose for the 3D Line tool; none until Tab is pressed.
     static PLANE: Cell<Option<DrawPlane>> = const { Cell::new(None) };
+    /// How the 3D Line tool's rings have turned its drawing plane; none while it is not turned.
+    static TURN: Cell<Option<PlaneTurn>> = const { Cell::new(None) };
+    /// The turn a drag on a ring began with.
+    static TURN_FROM: Cell<Option<PlaneTurn>> = const { Cell::new(None) };
     /// The 3D Line tool's plane the status bar named last.
     static SAID: Cell<Option<DrawPlane>> = const { Cell::new(None) };
     /// The 3D Line segments whose end the axis snap put on an X, Y or Z line through their start:
@@ -71,7 +78,7 @@ thread_local! {
 }
 
 /// The 3D Line command: its tool draws in a plane that Tab steps through.
-const LINE3D: &str = "sketch.line3d";
+pub(crate) const LINE3D: &str = "sketch.line3d";
 
 /// The least cosine between a sketch plane's normal and an axis for the plane to count as
 /// square to that axis: a millionth of a radian, since cos t is about 1 - t*t/2. A plane that
@@ -132,6 +139,149 @@ impl DrawPlane {
     }
 }
 
+/// A drawing plane turned by its rings (#11935): the directions it had before, and the two angles
+/// in degrees, about its x and then about its y as the first turn left it. Two reach every plane.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PlaneTurn {
+    x: Vec3,
+    y: Vec3,
+    angles: [f64; 2],
+}
+
+impl PlaneTurn {
+    /// The plane's directions as the angles leave them, and those its rings turn about.
+    fn axes(&self) -> TurnedAxes {
+        TurnedAxes::new(self.x, self.y, self.angles.map(f64::to_radians))
+    }
+}
+
+/// The turn of the drawing plane while the 3D Line tool runs: the plane as it is, by no angle,
+/// until a ring or an angle has turned it.
+fn plane_turn(app: &SolveApp, proj: &Proj) -> Option<PlaneTurn> {
+    TURN.get().or_else(|| unturned_plane(app, LINE3D, proj).map(|(plane, _)| PlaneTurn { x: plane.x, y: plane.y, angles: [0.0; 2] }))
+}
+
+/// Turn the drawing plane to `turn`; by no angle it is the plane it was before, which follows the
+/// view or Tab again.
+fn set_turn(app: &mut SolveApp, turn: PlaneTurn) {
+    let was = TURN.get();
+    TURN.set((turn.angles != [0.0; 2]).then_some(turn));
+    HOVER_AT.set((HOVER_AT.get().0, true));
+    if was.is_some() != TURN.get().is_some() {
+        say_plane(app);
+    }
+}
+
+/// The two angles (degrees) the drawing plane is turned by, for the Sketch Palette.
+pub(crate) fn plane_angles() -> [f64; 2] {
+    TURN.get().map_or([0.0; 2], |turn| turn.angles)
+}
+
+/// The Sketch Palette's angles: turn the drawing plane by them.
+pub(crate) fn set_plane_angles(app: &mut SolveApp, angles: [f64; 2]) {
+    let Some(proj) = app.viewport.rect.map(|rect| crate::viewport::projection(app, rect)) else { return };
+    if let Some(turn) = plane_turn(app, &proj).filter(|_| angles.iter().all(|a| a.is_finite())) {
+        set_turn(app, PlaneTurn { angles, ..turn });
+    }
+}
+
+/// Show the rings or not; without them the plane is not turned.
+pub(crate) fn show_plane_rings(app: &mut SolveApp, on: bool) {
+    app.preferences.sketch_plane_rings = on;
+    if !on && TURN.take().is_some() {
+        HOVER_AT.set((HOVER_AT.get().0, true));
+        say_plane(app);
+    }
+}
+
+/// The rings that turn the 3D Line tool's drawing plane, about its x and its y, where the plane
+/// passes through the last point. None unless the Sketch Palette's option is on.
+fn plane_triad(app: &SolveApp, cmd: &str, proj: &Proj) -> Option<crate::gizmo::Triad> {
+    if !app.preferences.sketch_plane_rings || cmd != LINE3D || app.dialog.is_some() || !active(app) {
+        return None;
+    }
+    // While a ring is dragged both keep the place they had when the drag began: a ring drawn on a
+    // frame that turns with its own angle follows the pointer only half way.
+    let turn = TURN_FROM.get().or_else(|| plane_turn(app, proj))?;
+    Some(crate::gizmo::Triad {
+        center: drawing_plane(app, LINE3D, proj)?.0.origin,
+        translate: false,
+        rotate: true,
+        frame: turn.axes().about,
+        axes: [false; 3],
+        rings: [true, true, false],
+        ball: false,
+    })
+}
+
+/// The drawing plane of a design's 3D Line tool, kept with the tool while another design is open.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct KeptPlane {
+    chosen: Option<DrawPlane>,
+    turn: Option<PlaneTurn>,
+}
+
+/// Take the drawing plane of the design being left; a ring still held lets go.
+pub(crate) fn take_plane() -> KeptPlane {
+    TURN_FROM.set(None);
+    KeptPlane { chosen: PLANE.take(), turn: TURN.take() }
+}
+
+/// Give the design being shown its drawing plane back.
+pub(crate) fn put_plane(kept: KeptPlane) {
+    TURN_FROM.set(None);
+    PLANE.set(kept.chosen);
+    TURN.set(kept.turn);
+}
+
+/// Whether `pos` is on a ring of the drawing plane: a press there turns the plane, and draws nothing.
+pub(crate) fn on_plane_ring(app: &SolveApp, proj: &Proj, pos: Pos2) -> bool {
+    app.tool.as_ref().is_some_and(|t| on_ring_of(app, t.cmd, proj, pos))
+}
+
+/// [`on_plane_ring`] for the tool of `cmd`.
+fn on_ring_of(app: &SolveApp, cmd: &str, proj: &Proj, pos: Pos2) -> bool {
+    plane_triad(app, cmd, proj).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, pos))
+}
+
+/// Draw the drawing plane's rings and follow a drag on them, with the angle beside the pointer.
+pub(crate) fn plane_rings(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj) {
+    let id = egui::Id::unique("sc_sketch_plane_rings");
+    let Some(triad) = app.tool.as_ref().and_then(|t| plane_triad(app, t.cmd, proj)) else {
+        if TURN_FROM.take().is_some() {
+            crate::gizmo::cancel(ui.ctx(), id);
+        }
+        return;
+    };
+    let Some(drag) = crate::gizmo::show_sticky_rings(ui, painter, proj, id, &triad, 0.0) else { return };
+    let crate::gizmo::Change::Rotate { axis, angle } = drag.change else { return };
+    let from = if drag.started { plane_turn(app, proj) } else { TURN_FROM.get() };
+    // Tab, a restart of the tool or another design took the turn back while a ring was held: the
+    // rest of that drag turns nothing.
+    let Some(from) = from else {
+        crate::gizmo::cancel(ui.ctx(), id);
+        return;
+    };
+    TURN_FROM.set((!drag.done).then_some(from));
+    let mut turn = from;
+    if let Some(value) = turn.angles.get_mut(axis) {
+        // Any angle, held at a multiple of 5° within a degree of it (free with the modifier).
+        let to = value.to_radians() + angle;
+        let to = if crate::tool_modifiers::manipulator_free() { to } else { crate::gizmo::sticky_angle(to) };
+        // To a ten-thousandth of a degree, as the angle shows.
+        *value = (crate::gizmo::within_turn(to).to_degrees() * 1e4).round() / 1e4;
+        if let Some(p) = ui.input(|i| i.pointer.hover_pos()).filter(|_| !drag.done) {
+            let tk = Tokens::get();
+            let galley = painter.layout_no_wrap(format!("{value}°"), egui::FontId::monospace(tk.font_small), tk.text);
+            let rect = Rect::from_min_size(p + vec2(18.0, -18.0 - galley.size().y), galley.size()).expand(4.0);
+            painter.rect_filled(rect, 4.0, tk.panel);
+            painter.galley(rect.min + vec2(4.0, 4.0), galley, tk.text);
+        }
+    }
+    set_turn(app, turn);
+    ui.ctx().request_repaint();
+}
+
 /// The command whose tool `id` runs as. A sketch started by 3D Sketch opens with 3D Line in it, so
 /// Line there, from the ribbon, a menu or a key, is that tool again, with its drawing plane (#37399).
 /// A sketch on a picked plane keeps Line as it is, also with 3D Sketch on.
@@ -171,6 +321,9 @@ fn draw_plane_of(app: &SolveApp, cmd: &str) -> Option<DrawPlane> {
 
 /// What the status bar says of the 3D Line tool's drawing plane.
 fn plane_hint(app: &SolveApp) -> String {
+    if TURN.get().is_some() {
+        return tr!(app, "sketch.hint.line3d_turned_plane").into();
+    }
     match draw_plane(app) {
         Some(plane) => tr!(app, "sketch.hint.line3d_plane", plane = plane.name()),
         None => tr!(app, "sketch.hint.line3d_sketch_plane").into(),
@@ -180,6 +333,8 @@ fn plane_hint(app: &SolveApp) -> String {
 /// A tool was started: 3D Line begins in the plane it has before Tab is pressed, and says which.
 pub(crate) fn tool_started(app: &mut SolveApp) {
     PLANE.set(None);
+    TURN.set(None);
+    TURN_FROM.set(None);
     if app.tool.as_ref().is_some_and(|t| t.cmd == LINE3D) && active(app) {
         say_plane(app);
     }
@@ -201,7 +356,7 @@ pub(crate) fn follow_view(app: &mut SolveApp) {
 }
 
 /// Tab while the 3D Line tool is active in a 3D sketch, with the keyboard in no box and no shortcut
-/// being recorded: the next drawing plane. Everywhere else Tab is left as it is. Only Tab is taken:
+/// being recorded: the next drawing plane, or for a turned one the plane it was before. Everywhere else Tab is left as it is. Only Tab is taken:
 /// the other keys of the frame go on to their own handlers.
 pub(crate) fn tab_shortcut(app: &mut SolveApp, ctx: &egui::Context) {
     if !app.tool.as_ref().is_some_and(|t| t.cmd == LINE3D)
@@ -217,7 +372,11 @@ pub(crate) fn tab_shortcut(app: &mut SolveApp, ctx: &egui::Context) {
     }
     // egui would otherwise move the keyboard into the first panel control.
     ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
-    PLANE.set(Some(draw_plane(app).map_or(DrawPlane::Xy, DrawPlane::next)));
+    // A ring still held lets go, or its drag would turn the plane again.
+    TURN_FROM.set(None);
+    if TURN.take().is_none() {
+        PLANE.set(Some(draw_plane(app).map_or(DrawPlane::Xy, DrawPlane::next)));
+    }
     HOVER_AT.set((HOVER_AT.get().0, true));
     say_plane(app);
     ctx.request_repaint();
@@ -476,7 +635,18 @@ fn chained(cmd: &str) -> Option<Vec3> {
 /// On a sketch plane that was picked, 3D Line has Tab's plane, or else the sketch plane, through
 /// the last point of its chain. Every other tool there, the planar tools, and every tool of a 2D
 /// sketch have the sketch plane.
+///
+/// Once its rings have turned the plane, 3D Line has the turned one through that point.
 pub(crate) fn drawing_plane(app: &SolveApp, cmd: &str, proj: &Proj) -> Option<(Plane, &'static str)> {
+    let (mut plane, name) = unturned_plane(app, cmd, proj)?;
+    let Some(turn) = TURN.get().filter(|_| cmd == LINE3D && active(app)) else { return Some((plane, name)) };
+    let axes = turn.axes();
+    (plane.x, plane.y) = (axes.x, axes.y);
+    Some((plane, "Plane"))
+}
+
+/// [`drawing_plane`] without the turn by its rings.
+fn unturned_plane(app: &SolveApp, cmd: &str, proj: &Proj) -> Option<(Plane, &'static str)> {
     let st = crate::open_meshing::session_world(&app.session);
     let ss = app.session.active_sketch.and_then(|s| st.sketch(s))?;
     let view = &ss.sketch.view;
@@ -669,7 +839,11 @@ pub fn on_hover(app: &SolveApp, proj: &Proj, pos: Pos2) {
         // Another tool, or none: an end taken earlier is forgotten.
         BLEND_FIRST.with(|f| *f.borrow_mut() = None);
     }
-    let h = app.tool.as_ref().filter(|t| (takes(t.cmd) || lifts(t.cmd)) && active(app)).and_then(|t| tool_point(app, t.cmd, proj, pos));
+    let h = app
+        .tool
+        .as_ref()
+        .filter(|t| (takes(t.cmd) || lifts(t.cmd)) && active(app) && !on_plane_ring(app, proj, pos))
+        .and_then(|t| tool_point(app, t.cmd, proj, pos));
     HOVER.with(|x| *x.borrow_mut() = h);
     HOVER_AT.set((Some(pos), false));
 }
@@ -703,6 +877,9 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) -> 
     }
     if !takes(tool.cmd) || !active(app) {
         return false;
+    }
+    if on_ring_of(app, tool.cmd, proj, pos) {
+        return true;
     }
     let Some((p, snap)) = tool_point(app, tool.cmd, proj, pos) else { return true };
     if CHAIN.with(|c| c.borrow().0) != Some(tool.cmd) {
@@ -906,6 +1083,27 @@ fn make_line(app: &mut SolveApp, pts: &[Vec3]) {
     }
 }
 
+/// Half the side of the square that shows the drawing plane (screen px, where the plane faces the view).
+const PLANE_MARK_PX: f64 = 90.0;
+
+/// The corners in the world of the square that shows where `cmd`'s tool draws: in its
+/// [`drawing_plane`], round the point that plane passes through, and as large on screen at any zoom.
+pub(crate) fn plane_mark_corners(app: &SolveApp, cmd: &str, proj: &Proj) -> Option<[Vec3; 4]> {
+    let (plane, _) = drawing_plane(app, cmd, proj)?;
+    let half = crate::gizmo::mm_per_px(proj, plane.origin)? * PLANE_MARK_PX;
+    Some(square_corners(&plane, half))
+}
+
+/// Show the plane a dedicated 3D tool draws in (#41292), in the colours of the origin planes.
+/// Under the rubber band. A plane seen edge on shows as a line.
+fn plane_mark(app: &SolveApp, cmd: &str, painter: &egui::Painter, proj: &Proj, tk: &Tokens) {
+    let Some(corners) = plane_mark_corners(app, cmd, proj) else { return };
+    let quad: Option<Vec<Pos2>> = corners.into_iter().map(|p| proj.to_screen(p)).collect();
+    if let Some(quad) = quad {
+        painter.extend(crate::viewport::projected_polygon(&quad, tk.construction_plane, Stroke::new(1.0, tk.origin_plane_edge)));
+    }
+}
+
 /// Rubber band and snap marker of the curve being drawn in 3D (true: drawn here).
 pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) -> bool {
     if t.cmd == BLEND && active(app) {
@@ -929,6 +1127,9 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) -
     }
     // Drawn straight onto the view: its side's colours (#4146).
     let tk = Tokens::view();
+    if free_tool(t.cmd) {
+        plane_mark(app, t.cmd, painter, proj, &tk);
+    }
     let stroke = Stroke::new(1.5, tk.sketch_accent);
     // What is being drawn is as thick as the sketch's curves (#12374).
     let drawn = Stroke::new(crate::prefs::sketch_line_width(&app.preferences, 1.5), tk.sketch_accent);

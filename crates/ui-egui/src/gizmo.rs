@@ -65,11 +65,13 @@ pub struct Triad {
     pub axes: [bool; 3],
     /// Which rings show (with `rotate`).
     pub rings: [bool; 3],
+    /// Whether the centre ball shows.
+    pub ball: bool,
 }
 
 impl Triad {
     pub fn world(center: Vec3, translate: bool, rotate: bool) -> Triad {
-        Triad { center, translate, rotate, frame: DIRS, axes: [true; 3], rings: [true; 3] }
+        Triad { center, translate, rotate, frame: DIRS, axes: [true; 3], rings: [true; 3], ball: true }
     }
 
     /// In-plane directions of the ring about axis `i` (right-handed: e1 × e2 = axis).
@@ -112,7 +114,8 @@ struct State {
     /// Ring: last angle seen and the angle turned so far.
     last: f64,
     turned: f64,
-    /// A head-on arrow: where the press was, the arrow's screen direction and mm per pixel.
+    /// A head-on arrow or a ring seen edge-on: where the press was, the screen direction that
+    /// moves it on, and how far each pixel does (mm, or radians for a ring).
     head_on: Option<(Pos2, egui::Vec2, f64)>,
 }
 
@@ -159,7 +162,7 @@ pub fn handle_point(name: &str, by: Vec3, turn: f64) -> Option<Vec3> {
         "xz" => c + (fx + fz) * (0.35 * l),
         r if r.starts_with('r') => {
             let i = axis(&r[1..])?;
-            let (e1, e2) = Triad { center: c, translate: true, rotate: true, frame, axes: [true; 3], rings: [true; 3] }.basis(i);
+            let (e1, e2) = Triad { center: c, translate: true, rotate: true, frame, axes: [true; 3], rings: [true; 3], ball: true }.basis(i);
             let th = turn.to_radians();
             return Some(c + (e1 * th.det_cos() + e2 * th.det_sin()) * (RING * l) + by);
         }
@@ -219,6 +222,18 @@ pub(crate) fn on_plane(proj: &Proj, pos: Pos2, o: Vec3, n: Vec3) -> Option<Vec3>
     Some(ro + rd * ((o - ro).dot(n) / den))
 }
 
+/// Radians per unit of a drag's component along [`edge_on`]'s way, which is a ring's radius long: a
+/// drag by one radius turns the ring by one radian.
+const EDGE_ON_SCALE: f64 = 1.0 / (RING * LEN_PX * RING * LEN_PX);
+
+/// For a ring about the unit axis `n` seen edge-on, as a line: the way along the screen its near
+/// side goes when it turns on, as a wheel is rolled, as long as its radius there. The pointer's
+/// place on such a ring says nothing of the angle.
+fn edge_on(proj: &Proj, c: Vec3, view: Vec3, n: Vec3, l: f64) -> Option<egui::Vec2> {
+    let way = cad_geom::plane_geom::edge_on_travel(view, n)?;
+    Some(proj.to_screen(c + way * (RING * l))? - proj.to_screen(c)?)
+}
+
 /// Parameter along the line `o + d t` closest to the view ray through `pos`.
 fn along(proj: &Proj, pos: Pos2, o: Vec3, d: Vec3) -> Option<f64> {
     let (ro, r) = proj.ray(pos);
@@ -237,13 +252,15 @@ struct Shapes {
     arrows: Vec<(usize, Pos2, Pos2, Option<egui::Vec2>)>,
     planes: Vec<(usize, Ring<Pos2>)>,
     rings: Vec<(usize, Vec<Pos2>)>,
+    /// The centre, and whether its ball shows there.
     ball: Pos2,
+    has_ball: bool,
 }
 
 fn shapes(proj: &Proj, t: &Triad, l: f64) -> Option<Shapes> {
     let c = t.center;
     let ball = proj.to_screen(c)?;
-    let mut s = Shapes { arrows: Vec::new(), planes: Vec::new(), rings: Vec::new(), ball };
+    let mut s = Shapes { arrows: Vec::new(), planes: Vec::new(), rings: Vec::new(), ball, has_ball: t.ball };
     if t.translate {
         for (i, d) in t.frame.iter().enumerate().filter(|(i, _)| t.axes[*i]) {
             if let (Some(a), Some(b)) = (proj.to_screen(c + *d * (0.18 * l)), proj.to_screen(c + *d * l)) {
@@ -286,7 +303,7 @@ fn shapes(proj: &Proj, t: &Triad, l: f64) -> Option<Shapes> {
 }
 
 fn hit(s: &Shapes, p: Pos2) -> Option<Handle> {
-    if s.ball.distance(p) < HIT_TOLERANCE {
+    if s.has_ball && s.ball.distance(p) < HIT_TOLERANCE {
         return Some(Handle::Ball);
     }
     if let Some((i, ..)) = s.arrows.iter().find(|(_, a, b, _)| seg_dist(p, *a, *b) < 6.0) {
@@ -362,7 +379,9 @@ pub(crate) fn paint_preview(painter: &egui::Painter, proj: &Proj, t: &Triad) {
     for (i, a, b, _) in &sh.arrows {
         arrow(painter, *a, *b, col(*i), false);
     }
-    painter.circle(sh.ball, 6.0, BALL, Stroke::new(1.5, BALL_RIM));
+    if sh.has_ball {
+        painter.circle(sh.ball, 6.0, BALL, Stroke::new(1.5, BALL_RIM));
+    }
 }
 
 /// Hit-test before registering the dynamic egui drag widget or changing the camera.
@@ -472,7 +491,7 @@ fn show_with(
         "rx" => t.rotate && t.rings[0],
         "ry" => t.rotate && t.rings[1],
         "rz" => t.rotate && t.rings[2],
-        "ball" => true,
+        "ball" => t.ball,
         _ => {
             t.translate
                 && n.chars().all(|c| match c {
@@ -519,7 +538,9 @@ fn show_with(
         }
     }
     let bc = if hot(Handle::Ball) { tk.accent } else { BALL };
-    if scale {
+    if !sh.has_ball {
+        // Rings alone.
+    } else if scale {
         painter.rect_filled(Rect::from_center_size(sh.ball, vec2(12.0, 12.0)), 1.0, bc);
     } else {
         painter.circle(sh.ball, 6.0, bc, Stroke::new(1.5, BALL_RIM));
@@ -577,11 +598,14 @@ fn show_with(
                     Some(dir) => s.head_on = Some((from, dir, mm_per_px(proj, c)?)),
                     None => s.t0 = along(proj, from, c, t.frame[i])?,
                 },
-                Handle::Ring(i) => {
-                    let q = on_plane(proj, from, c, t.frame[i])? - c;
-                    let (e1, e2) = t.basis(i);
-                    s.last = solidcraft_kernel::form_maths::ring_angle(q, e1, e2);
-                }
+                Handle::Ring(i) => match edge_on(proj, c, view, t.frame[i], l) {
+                    Some(way) => s.head_on = Some((from, way, EDGE_ON_SCALE)),
+                    None => {
+                        let q = on_plane(proj, from, c, t.frame[i])? - c;
+                        let (e1, e2) = t.basis(i);
+                        s.last = solidcraft_kernel::form_maths::ring_angle(q, e1, e2);
+                    }
+                },
                 _ => s.grab = on_plane(proj, from, c, plane_normal(h))?,
             }
             started = true;
@@ -614,7 +638,9 @@ fn show_with(
             Change::Translate(t.frame[i] * snap(v, step, free))
         }
         Handle::Ring(i) => {
-            if let Some(q) = on_plane(proj, p, st.center, t.frame[i]).map(|q| q - st.center) {
+            if let Some((from, dir, scale)) = st.head_on {
+                st.turned = f64::from(solidcraft_kernel::form_maths::pixel_component((p - from).into(), dir.into())) * scale;
+            } else if let Some(q) = on_plane(proj, p, st.center, t.frame[i]).map(|q| q - st.center) {
                 let (e1, e2) = t.basis(i);
                 let th = solidcraft_kernel::form_maths::ring_angle(q, e1, e2);
                 let mut d = th - st.last;
