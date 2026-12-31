@@ -1311,19 +1311,22 @@ fn slab_and_turned_foot(up: f64) -> (Vec<solidcore_record::Vec3>, Vec<[u32; 3]>)
 /// at `a_faceted_body_splits_beside_a_foot_that_turns_by_a_hair`.
 fn check_turned_foot_parts([below, above]: &[(&str, Body); 2], up: f64, case: &str) {
     let wedge = 140.07 * up.abs() / 3.0;
-    // Up: below are the bottom, four sides, the flat top and the cut's cap; the slab's 8 corners
-    // and the foot's 5; the slab's 12 edges, the foot's 4 on the flat top and the 2 from the slab's
-    // corners to the foot where the flat top meets the raised facets. Above are the cap, the
-    // slivers of two sides, the two facets, the tower's five sides and its top; the foot's and the
-    // top's 5 corners each, the raised one, and the slab's 3 the cap reaches; the cap's 8 edges, 4
-    // at the raised corner, the foot's (4, 0) to (1, 4.99), and the tower's 5 upright and 5 top
-    // ones.
+    // Up: the foot's edge from (4, 0) to (1, 4.99) lies in the plane, so it parts the cut's cap in
+    // two, under the tower and under the raised facets. Below are the bottom, four sides, the flat
+    // top and the two caps; the slab's 8 corners and the foot's 5; the slab's 12 edges, the foot's
+    // 5 and the 2 from the slab's corners to the foot where the flat top meets the raised facets.
+    // Above are the two caps, the slivers of two sides, the two facets, the tower's five sides and
+    // its top; the foot's and the top's 5 corners each, the raised one, and the slab's 3 the caps
+    // reach; the 8 edges round the caps, the one between them, 4 at the raised corner, and the
+    // tower's 5 upright and 5 top ones. The wedge has no thickness at the edge between the caps, so
+    // it touches the tower along that edge alone: 14 - 23 + 12 = 3 for two solids with a shared
+    // edge.
     //
     // Down: below are the bottom, four sides, the two facets, the flat top and the cap; the same
     // 13 corners; the slab's 12 edges, the foot's 5, and 3 from the slab's corners to the foot.
     // Above is the tower, a five-sided prism.
     let want = if up > 0.0 {
-        [(4000.0, [7, 18, 13]), (274.8 + wedge, [11, 23, 14])]
+        [(4000.0, [8, 19, 13]), (274.8 + wedge, [12, 23, 14])]
     } else {
         [(4000.0 - wedge, [9, 20, 13]), (274.8, [7, 15, 10])]
     };
