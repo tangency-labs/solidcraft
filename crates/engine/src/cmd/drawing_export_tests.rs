@@ -3046,7 +3046,11 @@ fn every_word_a_drawing_prints_comes_from_its_language() {
     let d = s.drawing("test").unwrap().clone();
     let (sheet, source) = (ids::encode(d.sheets[0].id), ids::encode(d.sources[0].id));
     run(&mut s, "drawing.sheet.set", json!({"sheet": sheet, "documents": {"source": source, "component": 0}}));
-    run(&mut s, "drawing.table.add", json!({"sheet": sheet, "kind": "parts_list"}));
+    // With the columns that say which library its parts came from, which a new list doesn't have.
+    let list = run(&mut s, "drawing.table.add", json!({"sheet": sheet, "kind": "parts_list"}));
+    let mut columns = list["record"]["table"]["columns"].as_array().unwrap().clone();
+    columns.extend(solidcraft_doc::drawing::table::source_columns().map(|column| serde_json::to_value(column).unwrap()));
+    run(&mut s, "drawing.table.edit", json!({"table": list["table"], "set": {"columns": columns}}));
     run(&mut s, "drawing.table.add", json!({"sheet": sheet, "kind": "revision"}));
     run(&mut s, "drawing.revision.add", json!({"set": {"description": "First issue", "designer": "JS", "checker": "AB", "date": "2026-11-25"}}));
     let front = run(&mut s, "drawing.view.base", json!({"sheet": sheet, "scale": "1:2", "position_mm": [150.0, 150.0]}))["view"].clone();

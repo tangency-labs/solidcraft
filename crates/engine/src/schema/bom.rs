@@ -20,6 +20,7 @@ use solidcraft_doc::{BomType, ComponentNameSplit};
 
 use super::check::whole;
 use super::motion::require;
+use super::part_origin::PartOriginInfo;
 use super::types::{IdOrName, present};
 
 /// Let one occurrence count as another bill of materials type in every bill of materials, in
@@ -168,6 +169,13 @@ pub struct ComponentMetadataResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "name_split_schema")]
     pub name_split: Option<ComponentNameSplit>,
+    /// The published parts library it was inserted from. Left out when there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<PartOriginInfo>,
+    /// With `origin`: whether the linked file's bytes are no longer those that were inserted; null
+    /// when it isn't linked or the file can't be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_changed: Option<Option<bool>>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -403,6 +411,10 @@ pub struct BomParams {
     /// Measure each part: `mass_g` on its row, and `total_mass_g` (default false).
     #[serde(default, deserialize_with = "mass")]
     pub mass: Option<bool>,
+    /// Say where each row's parts came from: `source`, `source_version` and `license` (default
+    /// false).
+    #[serde(default, deserialize_with = "sources")]
+    pub sources: Option<bool>,
     /// Also write the bill of materials to this `.csv` or `.json` file (children as items 1.1,
     /// 1.2…).
     #[serde(default)]
@@ -456,6 +468,10 @@ fn group_children<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Er
 
 fn mass<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
     flag(d, "mass")
+}
+
+fn sources<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    flag(d, "sources")
 }
 
 fn show_purchased_contents<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
@@ -519,6 +535,9 @@ pub struct Bom {
     pub show_purchased_contents: bool,
     pub show_suppressed_parts: bool,
     pub mass: bool,
+    /// Given, as true, when `sources` was asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sources: Option<bool>,
     /// With `path`: the file written.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
@@ -575,6 +594,16 @@ pub struct BomRow {
     /// With `mass`: what one of the row's parts weighs, in grams; null when unknown.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mass_g: Option<Option<f64>>,
+    /// With `sources`: the installed parts library its parts were inserted from, by name; empty
+    /// when none is known, `; ` between several.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// With `sources`: that library's version.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_version: Option<String>,
+    /// With `sources`: the license that library states.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub license: Option<String>,
     /// When its definitions have a `bom_quantity`: what its placements add up to; null with
     /// `quantity_unknown`.
     #[serde(skip_serializing_if = "Option::is_none")]

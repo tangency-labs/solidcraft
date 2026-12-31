@@ -464,6 +464,43 @@ fn a_parts_library_unpacks_only_parts() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// What the index says of a library is saved with it, and what it doesn't say is left out; the zip
+/// can't bring a record of its own.
+#[test]
+fn installing_a_library_records_where_it_came_from() {
+    use solidcraft_engine::library_record::{FILE_NAME, LibraryRecord};
+    let dir = std::env::temp_dir().join(std::format!("sc-workshop-record-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.join("libraries");
+    let link = "solidcraft://workshop/part/tangency-labs/fasteners";
+    let mut item = run(signed(&index_json(&test_key().0)), link, None).unwrap();
+    let record = library::record_of(&item);
+    let good = dir.join("good.zip");
+    zip_with(&good, &[("Fasteners/M3/bolt.sc", b"{}")], None);
+    let install = |zip: &Path, version: &str| library::install_file(std::fs::File::open(zip).unwrap(), &root, &item.id, version, Some(&record));
+    let shown = install(&good, "1.2.0").unwrap();
+    assert_eq!(shown, root.join("tangency-labs.fasteners/1.2.0/Fasteners"), "the record is not a part of the library");
+    let saved = std::fs::read(root.join("tangency-labs.fasteners/1.2.0").join(FILE_NAME)).unwrap();
+    let saved: LibraryRecord = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(saved, record);
+    assert_eq!((saved.id.as_str(), saved.version.as_str(), saved.zip_sha256.as_str()), ("tangency-labs.fasteners", "1.2.0", SHA));
+    assert_eq!((saved.license.as_deref(), saved.tag.as_deref()), (Some("MIT"), Some("v1.2.0")));
+    assert_eq!(saved.repository.as_deref(), Some("https://github.com/tangency-labs/fasteners"));
+    let names = [FILE_NAME.to_string(), std::format!("Fasteners/{}", FILE_NAME.to_uppercase()), std::format!("{FILE_NAME}/a.sc")];
+    for (n, name) in names.iter().enumerate() {
+        let zip = dir.join(std::format!("own-{n}.zip"));
+        zip_with(&zip, &[("Fasteners/bolt.sc", b"{}"), (name.as_str(), b"{}")], None);
+        assert!(matches!(install(&zip, "2.0.0"), Err(Refusal::LibraryContents(_))), "{name}");
+        assert!(!root.join("tangency-labs.fasteners/2.0.0").exists(), "{name}: nothing is left");
+    }
+    item.file.url = "https://workshop.solidcraft.io/api/files/5/download".into();
+    item.licence = String::new();
+    let hosted = library::record_of(&item);
+    assert_eq!((hosted.repository, hosted.tag, hosted.license), (None, None, None), "not stated, so left out");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_link_from_the_browser_build_or_while_busy_opens_nothing() {
     let mut h = crate::scenario::Harness::new();

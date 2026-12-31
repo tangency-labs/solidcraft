@@ -35,7 +35,10 @@ in the Workshop's `docs/link-scheme.md`; the app's parser is `crates/ui-egui/src
      does for any plugin `.zip`.
    - A **parts library** unpacks into the data folder (`parts-libraries/<id>/<version>`) and the
      Parts Library panel shows it. A library zip with links, paths outside its folder, or programs
-     and scripts is refused whole.
+     and scripts is refused whole. What the index says of the library (id, name, version, author,
+     licence, the GitHub repository and tag when its zip is a GitHub release, and the zip's sha256) is
+     saved beside the files in `.solidcraft-library.json`, which inserting a design from the library
+     reads to note the part's origin. A zip that holds a file of that name is refused too.
 
 If SolidCraft is already running, a link opened from the browser goes to that window
 (`apps/solidcraft/src/single_instance.rs`) instead of starting a second copy.

@@ -342,14 +342,14 @@ pub(crate) fn install_test_catalogs() {
 #[cfg(test)]
 mod tests {
     use solidcraft_doc::drawing::SheetComponent;
-    use solidcraft_doc::drawing::table::{Kind, MassFormat, PartsList};
+    use solidcraft_doc::drawing::table::{Kind, MassFormat, PartsList, source_columns};
     use solidcraft_doc::drawing::template::{BUILT_INS, built_in};
     use solidcraft_doc::drawing::view::{DETAIL_WORDS, ViewLabel};
     use solidcraft_geom::title_block::{default_block, iso_7200_block};
 
     use super::*;
 
-    /// Every built-in message the built-in blocks, a new table, a new view label and the built-in
+    /// Every built-in message the built-in blocks, a new table, a parts list's source columns, a new view label and the built-in
     /// templates' cells name has its English here (G1): a message without it would print its id in
     /// the CLI. The app's tests keep this English equal to the catalog's and check every language has
     /// the words.
@@ -368,6 +368,7 @@ mod tests {
         let mut named: Vec<PaperText> = Vec::new();
         named.extend(default_block().cells.into_iter().chain(iso_7200_block().cells).filter_map(|cell| cell.label).map(|label| label.text));
         named.extend([list, Kind::Revision].iter().flat_map(|kind| kind.default_table().columns).map(|column| column.heading));
+        named.extend(source_columns().map(|column| column.heading));
         named.extend([label.words, label.scale_words, PaperText::built_in(DETAIL_WORDS)]);
         // Each template's note and document type, over its first sheet's cells.
         for name in BUILT_INS {
@@ -376,7 +377,7 @@ mod tests {
         }
         // Every cell of both built-in blocks has a label, however many cells they come to hold.
         let cells = default_block().cells.len() + iso_7200_block().cells.len();
-        assert_eq!(named.len(), cells + 12 + 3 + 10 * 2);
+        assert_eq!(named.len(), cells + 12 + 3 + 3 + 10 * 2);
         for text in &named {
             let id = text.message().unwrap_or_else(|| panic!("{text:?} is typed: a built-in word is a message"));
             assert!(english(id).is_some(), "{id} has no English");

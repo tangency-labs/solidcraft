@@ -4,7 +4,10 @@
 //! differs in one edit, so each is one undo step.
 use serde_json::{Map, Value, json};
 use solidcraft_engine::{
-    doc::{drawing::table::Kind, ids},
+    doc::{
+        drawing::table::{Kind, source_columns},
+        ids,
+    },
     geom::table::{BALLOONED, Heading, Table},
     paper_words,
 };
@@ -29,6 +32,8 @@ pub(super) struct Draft {
     padding_vertical: String,
     /// One per column of the saved list, in its order.
     columns: Vec<ColumnDraft>,
+    /// The list has the columns that say where its parts came from ([`source_columns`]).
+    sources: bool,
     /// The definition the fields make, or why they make none.
     checked: Result<Table, String>,
 }
@@ -51,6 +56,7 @@ impl Draft {
             padding_horizontal: saved.padding_horizontal_mm.to_string(),
             padding_vertical: saved.padding_vertical_mm.to_string(),
             columns,
+            sources: has_sources(saved),
             checked: Ok(saved.clone()),
         }
     }
@@ -67,13 +73,29 @@ impl Draft {
             column.printed = field.shown;
             column.width_mm = if field.width.trim().is_empty() { None } else { Some(millimetres(&field.width)?) };
         }
+        if self.sources != has_sources(&self.saved) {
+            let sources = source_columns();
+            let is_source = |name: &str| sources.iter().any(|source| source.name == name);
+            table.columns.retain(|column| !is_source(&column.name));
+            if !self.sources {
+                // What named the columns goes with them: the table's rules want its column there.
+                table.filter.text.retain(|filter| !is_source(&filter.column));
+                table.overrides.retain(|cell| !is_source(&cell.column));
+            }
+            if self.sources {
+                // Before the column only the editor reads, which stays the last.
+                let at = table.columns.iter().position(|column| column.name == BALLOONED).unwrap_or(table.columns.len());
+                table.columns.splice(at..at, sources);
+            }
+        }
         table.validate().map_err(|e| e.to_string())?;
         Ok(table)
     }
 
     /// What is typed, to tell a change: a few short strings, so a copy each frame costs little.
-    fn typed(&self) -> (usize, [String; 3], Vec<ColumnDraft>) {
-        (self.heading, [&self.row_height, &self.padding_horizontal, &self.padding_vertical].map(String::clone), self.columns.clone())
+    fn typed(&self) -> (usize, [String; 3], Vec<ColumnDraft>, bool) {
+        let lengths = [&self.row_height, &self.padding_horizontal, &self.padding_vertical].map(String::clone);
+        (self.heading, lengths, self.columns.clone(), self.sources)
     }
 
     /// What `drawing.table.edit` is given to make the saved list into `table`: the fields that differ.
@@ -94,8 +116,19 @@ impl Draft {
         if table.columns != self.saved.columns {
             set.insert("columns".into(), json!(table.columns));
         }
+        if table.filter != self.saved.filter {
+            set.insert("filter".into(), json!(table.filter));
+        }
+        if table.overrides != self.saved.overrides {
+            set.insert("overrides".into(), json!(table.overrides));
+        }
         set
     }
+}
+
+/// Whether `table` has all the columns that say where its parts came from.
+fn has_sources(table: &Table) -> bool {
+    source_columns().iter().all(|source| table.columns.iter().any(|column| column.name == source.name))
 }
 
 /// A typed length in millimetres ("9" or "9 mm"): a finite number only. The revision tag's card
@@ -151,6 +184,7 @@ pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context, selected: Option<u64
         padding_horizontal: &mut draft.padding_horizontal,
         padding_vertical: &mut draft.padding_vertical,
         columns,
+        sources: &mut draft.sources,
         hardware: &mut ticked,
         renumber: &mut renumber,
         refused: draft.checked.as_ref().err().map(String::as_str),

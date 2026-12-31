@@ -39,6 +39,8 @@ pub(crate) struct ListFields<'a> {
     pub(crate) padding_horizontal: &'a mut String,
     pub(crate) padding_vertical: &'a mut String,
     pub(crate) columns: Vec<ColumnFields<'a>>,
+    /// Whether the list has the columns that say where its parts came from.
+    pub(crate) sources: &'a mut bool,
     pub(crate) hardware: &'a mut bool,
     /// Set when Renumber is pressed: the caller numbers the list again.
     pub(crate) renumber: &'a mut bool,
@@ -61,7 +63,7 @@ pub(crate) fn placing(app: &mut SolveApp, ctx: &egui::Context, title: &str, hint
 /// The card for a placed list: `list`'s fields, then Cancel, Apply and OK (D08). The answer: the
 /// button pressed, if any.
 pub(crate) fn editing(app: &mut SolveApp, ctx: &egui::Context, title: &str, list: ListFields<'_>) -> Option<ui_kit::Action> {
-    let ListFields { model, heading, row_height, padding_horizontal, padding_vertical, columns, hardware, renumber, refused } = list;
+    let ListFields { model, heading, row_height, padding_horizontal, padding_vertical, columns, sources, hardware, renumber, refused } = list;
     let actions = ToolActions { secondary: Some(SecondaryAction::ApplyAndContinue("Apply")), ..ToolActions::confirm(refused.is_none()) };
     // Each column's field ids and test handles, by the column's own name.
     let names: Vec<[String; 4]> = columns
@@ -100,7 +102,8 @@ pub(crate) fn editing(app: &mut SolveApp, ctx: &egui::Context, title: &str, list
         let renumber_row = Field::action("renumber", tr!("ui.drawing_panel.renumber"), true, renumber)
             .with_help(tr!("ui.drawing_parts_list.renumber"))
             .target("drawing:parts_list:renumber");
-        list.push(Field::section("items", tr!("ui.drawing_panel.items"), true, vec![renumber_row]));
+        let sources = Field::toggle("sources", tr!("bom.sources"), sources).target("drawing:parts_list:sources");
+        list.push(Field::section("items", tr!("ui.drawing_panel.items"), true, vec![renumber_row, sources]));
         let padding = vec![
             Field::expr("padding_horizontal", tr!("ui.drawing_panel.padding_horizontal"), padding_horizontal, "")
                 .with_help(tr!("ui.drawing_panel.padding_horizontal_help"))

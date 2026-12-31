@@ -23,7 +23,7 @@ use super::fields::{FILE_NAME, TITLE};
 use crate::ids;
 
 /// The built-in paper messages and their English text: the labels of the built-in title blocks
-/// (`drawing.paper.cell.<cell>`), the headings of a new table (`drawing.paper.heading.<column>`), the
+/// (`drawing.paper.cell.<cell>`), a table's headings (`drawing.paper.heading.<column>`), the
 /// words a built-in template gives its cells (`drawing.paper.template.*`), the words of a new view
 /// label (`drawing.paper.view_label.*`), a callout's (`drawing.paper.callout.*`), a parts list's
 /// press-in hardware (`drawing.paper.hardware.*`), a flat pattern's bend notes (`drawing.paper.bend.*`)
@@ -66,6 +66,9 @@ pub const MESSAGES: &[(&str, &str)] = &[
     ("drawing.paper.heading.description", "DESCRIPTION"),
     ("drawing.paper.heading.designer", "DRAWN"),
     ("drawing.paper.heading.item", "ITEM"),
+    ("drawing.paper.heading.library_license", "LICENSE"),
+    ("drawing.paper.heading.library_source", "SOURCE"),
+    ("drawing.paper.heading.library_version", "SOURCE VERSION"),
     ("drawing.paper.heading.mass", "MASS"),
     ("drawing.paper.heading.material", "MATERIAL"),
     ("drawing.paper.heading.name", "NAME"),
