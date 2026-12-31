@@ -599,6 +599,31 @@ fn a_geodesic_from_a_point_is_the_helix_and_stops_at_the_box() {
     assert!(end.distance(Vec3::new(5.0, 0.0, 10.0)) <= 1e-6, "{end:?}");
 }
 
+/// On the cylinder of radius 9.348 the geodesic round it from the angle 1.0903 is the circle
+/// itself, also past a full turn: a knot line met again, a whole period on, is still read from
+/// the side the geodesic moves into.
+#[test]
+fn a_geodesic_round_a_cylinder_runs_on_past_a_full_turn() {
+    let mut k = Kernel::default();
+    let r = 9.348;
+    let b = create_cylinder(&mut k, Point3::ZERO, r, 23.619).unwrap();
+    let (s, dom) = face_of(&b, |s, d| {
+        s.drop_point::<NoObject>(&k, Vec3::new(r, 0.0, 5.0), d, &DropPointOptions::default())
+            .is_ok_and(|f| f.success && f.gap <= 1e-9)
+    });
+    let a: f64 = 1.0903;
+    let on_circle = |th: f64| Vec3::new(r * det::cos(th), r * det::sin(th), 0.0);
+    let tangent = Vec3::new(-det::sin(a), det::cos(a), 0.0);
+    // 1.08 turns
+    for length in [63.6] {
+        let g = geodesic_from(&k, &s, &dom, on_circle(a), tangent, length, 1e-6).unwrap();
+        assert!(g.worst <= 1e-6, "{length}: {}", g.worst);
+        let end = g.curve.evaluate_point(&k, length).unwrap();
+        let want = on_circle(a + length / r);
+        assert!(end.distance(want) <= 1e-6, "{length}: {end:?} vs {want:?}");
+    }
+}
+
 /// The circle at z = 5 round the cylinder of radius 5: the geodesic 2 across it at its point
 /// at angle `th` ends at `(5 cos th, 5 sin th, 5 +- 2)` (a ruling), and the circle's tangent
 /// carried there is still `(-sin th, cos th, 0)`, the offset circle's own direction.

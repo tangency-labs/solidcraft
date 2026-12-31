@@ -81,6 +81,9 @@ const MAX_CUTS: usize = 8;
 const NEWTON_CUTS: usize = 3;
 /// A knot line this small a fraction of a step from either end is not cut at.
 const CUT_MARGIN: f64 = 1e-9;
+/// How near a knot, as a fraction of the period, a parameter taken across a periodic seam is that
+/// knot: whole periods taken off a knot's copy leave it a rounding off.
+const KNOT_ROUNDING: f64 = 1e-12;
 
 /// The most times [`geodesic_from`] runs a geodesic that stopped at a side short of half its
 /// length again, twice as far as it got: each run at most halves the length, and 2^64 is past any
@@ -1070,7 +1073,18 @@ impl Shoot<'_> {
         let (inside, at) =
             self.domain
                 .contains_periodic_point(uv, self.periods.0, self.periods.1, 0.0);
-        inside.then_some(at)
+        // Exactly on the knot line: a rounding off it, the derivatives are read on whichever
+        // side that falls, not on the side the line moves into ([`Shoot::derivs`]).
+        let on_knot = |x: f64, knots: &[f64], period: f64| {
+            let near = |kn: &&f64| period > 0.0 && (x - **kn).abs() <= KNOT_ROUNDING * period;
+            knots.iter().find(near).copied().unwrap_or(x)
+        };
+        inside.then(|| {
+            Point2::new(
+                on_knot(at.x, &self.knots.0, self.periods.0),
+                on_knot(at.y, &self.knots.1, self.periods.1),
+            )
+        })
     }
 
     /// Whether the geodesics stop where they leave the box, across a side that is not a
