@@ -12,9 +12,10 @@
 //! What the trim takes off past an end is the blend's own only if its band comes to that end
 //! ([`comes_to_cut`]), and out of the band's reach only within its section ([`OwnEnd`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::trim_at_creases::{curve_plane_crossing, edge_unit_dir_leaving};
+use crate::blend::contact_crossings::void_faceuse;
 use crate::blend::edge_support::outward_normal_near;
 use crate::blend::fillet_overflow::{edge_curve, edge_on_surface, outward_plane, plane_of};
 use crate::blend::fillet_solver::p1::test_manifold_tangent_rollover;
@@ -24,16 +25,18 @@ use crate::curve::iso_curve::IsoCurve;
 use crate::error::Result;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
+use crate::geom::global_solver::SolverOperation;
 use crate::geom::tol::ANG_TOL_RAD;
 use crate::geom::vector2d::Point2;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
+use crate::nurbs::b_spline_curve::p2::BoundingBoxRequest;
 use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::surface::plane::Plane;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
-use crate::topology::{edge, face, vertex, Brep, EdgeId, FaceId, VertexId};
+use crate::topology::{edge, face, vertex, Brep, EdgeId, FaceId, ShellId, VertexId};
 
 /// How many side edges past the blended edge's end are followed on each of its faces for a
 /// valley ([`valley_at_a_side`]); the end's faces are looked at whole past that.
@@ -41,6 +44,14 @@ const SIDES: usize = 32;
 
 /// The spans a curved edge between two end faces is followed in.
 const EDGE_SPANS: u32 = 16;
+
+/// How often the faces over a blend's section are looked for again where the rails stand further
+/// apart at the height of those found.
+const PASSES: usize = 4;
+
+/// The least height of a cut over the faces under it that is looked for, in tolerances: more than
+/// the ten within which the sheet's end counts as on the cut.
+const CLEARANCE: f64 = 50.0;
 
 /// The spans a blend's section is read in across its width ([`strands`]).
 const STRANDS: u32 = 8;
@@ -50,15 +61,16 @@ const STRANDS: u32 = 8;
 pub(super) struct EndFaces {
     /// The faces, the end face first.
     pub faces: Vec<FaceId>,
-    /// The cut above them; `None` where the end face continued lies over them all, and cuts.
+    /// The cut above them; `None` where the end face continued lies over them all, and cuts, and
+    /// where a hollow of the body lies under them ([`holds_a_hollow`]).
     pub cut: Option<ValleyCut>,
 }
 
 /// Where the sheet of an end past a valley is cut.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct ValleyCut {
-    /// Whether both of the blend's rails run past every face there. Where one does not, the
-    /// sheet ends in the body. (One that ends between the faces and the cut needs no cut.)
+    /// Whether both of the blend's rails come to the cut. Where one ends before every cut over the
+    /// faces there, the sheet ends in the body.
     pub reached: bool,
     /// A point of the cut's plane, on the blended edge's line past its end.
     pub at: Point3,
@@ -539,8 +551,11 @@ fn faces_over(
 /// concave blend and for an end a wall stands on ([`Section::ends_on`]).
 ///
 /// The section's region is the triangle of the edge and the blend's two rails, which holds what
-/// a convex blend takes off. The cut's plane passes over every face there by the distance
-/// between the rails, so the sheet's end stands clear of all of them.
+/// a convex blend takes off. The cut's plane passes over the faces there by the distance between
+/// the rails, so the sheet's end stands clear of them. It is halved, as often as it takes, where the
+/// rails do not run on so far (those of a circle's edge that leaves little of its turn open) and
+/// where the blend, wider there, comes under higher faces. If it does at every height, the cut is
+/// the highest one the rails come to.
 ///
 /// # Errors
 /// Those of the topology walks, the evaluations and the intersections.
@@ -580,64 +595,216 @@ pub(super) fn end_faces(
             }
         }
     }
-    // the rails' points at a height, in the section plane
-    let feet = |height: f64| -> Result<Option<Vec<Point3>>> {
+    // the rails' points at a height, in the section plane, on their way out past the end: `from`
+    // are those at the edge's end. A rail on a circle comes back through the height on its far
+    // side, and only there where it is not traced far enough on this one
+    let feet = |height: f64, from: Option<&[Point3]>| -> Result<Option<Vec<Point3>>> {
         let at = section.origin + section.away * height;
         let plane = Surface::from(Plane::from_normal(at, section.away));
         let domain = plane.natural_uv_domain_with_nurb(k)?;
         let mut feet = Vec::new();
-        for &f in &supports {
-            let mut nearest: Option<Point3> = None;
+        for (side, &f) in supports.iter().enumerate() {
+            let mut nearest: Option<(Point3, &Curve)> = None;
             for (_, rail) in rails.iter().filter(|(on, _)| *on == f) {
                 let hit =
                     curve_plane_crossing(k, rail, &plane, &domain, at, section.away, at, tol)?;
                 if let Some(p) = hit {
-                    if nearest.is_none_or(|n| p.distance(at) < n.distance(at)) {
-                        nearest = Some(p);
+                    if nearest.is_none_or(|(n, _)| p.distance(at) < n.distance(at)) {
+                        nearest = Some((p, rail));
                     }
                 }
             }
-            let Some(p) = nearest else {
+            let Some((on_rail, rail)) = nearest else {
                 return Ok(None);
             };
-            feet.push(section.flat(p));
+            let p = section.flat(on_rail);
+            if let Some(&q) = from.and_then(|from| from.get(side)) {
+                let aside = p - q;
+                if aside.length() > height.abs() + tol
+                    && turned_back(k, rail, on_rail, aside, section.away, tol)?
+                {
+                    return Ok(None);
+                }
+            }
+            feet.push(p);
         }
         Ok(Some(feet))
     };
-    let Some(mut at_rails) = feet(0.0)? else {
+    let Some(at_end) = feet(0.0, None)? else {
         return Ok(None);
     };
+    // the section's rails with those of a height, each where it stands further from the edge, and
+    // whether one does
+    let widened = |rails: &[Point3], there: &[Point3]| -> (Vec<Point3>, bool) {
+        let off = |p: Point3| p.distance(section.origin);
+        let both = rails.iter().zip(there);
+        let wider = both.clone().any(|(&near, &far)| off(far) > off(near) + tol);
+        let furthest = both.map(|(&near, &far)| if off(far) > off(near) { far } else { near });
+        (furthest.collect(), wider)
+    };
+    let region = |rails: &[Point3]| [&[section.origin], rails].concat();
+    let mut at_rails = at_end.clone();
     let mut over = None;
     // at the vertex, then where the end's faces are: a varying round is wider or narrower there
-    for _ in 0..2 {
-        let mut region = vec![section.origin];
-        region.extend(at_rails.iter().copied());
-        let over_region = faces_over(k, target, &section, &region, end_face, &supports, tol)?;
+    for _ in 0..PASSES {
+        let over_region = faces_over(
+            k,
+            target,
+            &section,
+            &region(&at_rails),
+            end_face,
+            &supports,
+            tol,
+        )?;
         let Over::Faces(faces, top, rises) = over_region else {
             return Ok(None);
         };
         over = Some((faces, top, rises));
-        if let Some(there) = feet(top)? {
-            for (near, far) in at_rails.iter_mut().zip(there) {
-                if far.distance(section.origin) > near.distance(section.origin) {
-                    *near = far;
-                }
-            }
+        let Some(there) = feet(top, Some(&at_end))? else {
+            break;
+        };
+        let (rails, wider) = widened(&at_rails, &there);
+        at_rails = rails;
+        if !wider {
+            break;
         }
     }
     let (Some((faces, top, rises)), &[a, b]) = (over, at_rails.as_slice()) else {
         return Ok(None);
     };
-    let cut = if rises {
+    let hollow = || {
+        holds_a_hollow(
+            k,
+            target,
+            &section,
+            &region(&at_rails),
+            (fil_edge, end_face),
+            (sheet, sheet_faces),
+            top,
+            tol,
+        )
+    };
+    let cut = if rises && !hollow()? {
+        // as high as the rails run, but where the faces under the blend as wide as it is there
+        // stay below the cut; the highest of all where they do so nowhere
+        let apart = a.distance(b);
+        let mut lift = apart;
+        let mut highest = None;
+        loop {
+            if let Some(there) = feet(top + lift, Some(&at_end))? {
+                highest.get_or_insert(lift);
+                let (rails, _) = widened(&at_rails, &there);
+                let under = faces_over(
+                    k,
+                    target,
+                    &section,
+                    &region(&rails),
+                    end_face,
+                    &supports,
+                    tol,
+                );
+                if matches!(under, Ok(Over::Faces(_, t, _)) if t + CLEARANCE * tol <= top + lift) {
+                    highest = Some(lift);
+                    break;
+                }
+            }
+            lift *= 0.5;
+            if lift < CLEARANCE * tol {
+                break;
+            }
+        }
+        let reached = highest.is_some();
+        let over = highest.unwrap_or(apart);
         Some(ValleyCut {
-            reached: feet(top)?.is_some(),
-            at: section.origin + section.away * (top + a.distance(b)),
+            reached,
+            at: section.origin + section.away * (top + over),
             away: section.away,
         })
     } else {
         None
     };
     Ok(Some(EndFaces { faces, cut }))
+}
+
+/// Whether a rail that stands `aside` of its place at the edge's end, `away` from it, has turned
+/// back at its point `p`: it still moves aside while it falls, or back while it climbs.
+fn turned_back(
+    k: &Kernel,
+    rail: &Curve,
+    p: Point3,
+    aside: Vec3,
+    away: Vec3,
+    tol: f64,
+) -> Result<bool> {
+    let span = rail.natural_interval();
+    let foot = rail.drop_point(k, &span, p, None, tol, None, SolverOperation::Minimize)?;
+    if !foot.success {
+        return Ok(true);
+    }
+    let run = rail.evaluate(k, foot.parameter, 1, true, true)?;
+    Ok(run
+        .get(1)
+        .is_none_or(|along| along.dot(aside) * along.dot(away) < 0.0))
+}
+
+/// The shell of `f` on the side of the void; `None` for a face of a sheet inside the material.
+fn void_shell(b: &Brep, f: FaceId) -> Result<Option<ShellId>> {
+    Ok(match void_faceuse(b, f)? {
+        Some(side) => b.faceuse(side)?.shell,
+        None => None,
+    })
+}
+
+/// Whether a hollow of the body may lie wholly in what the blend takes off and reach past the end
+/// face continued: the box of its walls (a shell other than the end face's own) lies in that of the
+/// blend, and meets that of `region` (in the section plane) between the end face and the height
+/// `top`. Taken off with its surroundings, such a hollow would leave its walls outside the body. So
+/// the end is cut by its end face, and what lies past the valley stays where the end cannot be
+/// carried on to it ([`crate::blend::end_past_corner`]).
+#[allow(clippy::too_many_arguments)] // the End, as `end_faces` holds it
+fn holds_a_hollow(
+    k: &Kernel,
+    target: &Brep,
+    section: &Section,
+    region: &[Point3],
+    (fil_edge, end_face): (EdgeId, FaceId),
+    (sheet, sheet_faces): (&Brep, &[FaceId]),
+    top: f64,
+    tol: f64,
+) -> Result<bool> {
+    let box_of = |b: &Brep, f| crate::query::face::p1::calculate_bounding_box(k, b, f, false);
+    let own = void_shell(target, end_face)?;
+    let mut hollows: BTreeMap<ShellId, Extent3d> = BTreeMap::new();
+    for f in crate::topology::brep::p1::faces(target, None)? {
+        let Some(shell) = void_shell(target, f)?.filter(|&shell| Some(shell) != own) else {
+            continue;
+        };
+        let walls = hollows.entry(shell).or_default();
+        *walls = walls.union(&box_of(target, f)?);
+    }
+    if hollows.is_empty() {
+        return Ok(false);
+    }
+    let slope = section.slope(k, target, end_face)?;
+    let mut past = Extent3d::new();
+    for &q in region {
+        let from = slope.as_ref().map_or(0.0, |s| s.height(q)).min(0.0);
+        past.add_point(q + section.away * from);
+        past.add_point(q + section.away * top);
+    }
+    let only_box = BoundingBoxRequest {
+        normal: true,
+        ..BoundingBoxRequest::default()
+    };
+    let along =
+        crate::query::edge::calculate_bounding_box(k, target, fil_edge, only_box, false)?.normal;
+    let mut taken = along.map_or(past, |edge| past.union(&edge));
+    for &f in sheet_faces {
+        taken = taken.union(&box_of(sheet, f)?);
+    }
+    Ok(hollows
+        .values()
+        .any(|walls| walls.is_contained_by(&taken, tol) && !walls.are_disjoint(&past, tol)))
 }
 
 /// Whether a side edge of an end of a blend past it, followed from the edge's end `v` along

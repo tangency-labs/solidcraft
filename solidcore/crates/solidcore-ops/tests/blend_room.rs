@@ -7282,6 +7282,140 @@ fn a_varying_round_and_a_curved_edge_s_chamfer_end_past_a_ridge_inside_them() {
     assert!((got - want).abs() < 1e-3, "varying: {got} vs {want}");
 }
 
+/// Blends whose section grows on past their end, up to the far side of a fold there: varying rounds,
+/// the first three gaining more than they climb, so that their lines on the faces lean over 45
+/// degrees, and a chamfer on a small disc's rim beside a slope of 45 degrees. Each part is made in both orders, the fold cut
+/// before the blend and after it, where the blend has no fold to come to. Some of these were
+/// refused, and the others left a ledge under the fold.
+#[test]
+#[allow(clippy::disallowed_methods)] // places the test's own picks, not ops geometry
+fn a_blend_that_grows_past_its_end_takes_as_much_as_before_the_fold_is_cut() {
+    all_fixes();
+    let h = det::sqrt(0.5);
+    let both_orders = |what: &str,
+                       whole: &dyn Fn() -> Body,
+                       tool: &dyn Fn() -> Body,
+                       blended: &dyn Fn(&Body, bool)| {
+        let fold = |b| with_tool(b, tool(), BooleanOp::Subtract);
+        let first = fold(whole());
+        blended(&first, true);
+        let last = whole();
+        blended(&last, false);
+        let last = fold(last);
+        for b in [&first, &last] {
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+        }
+        let (got, want) = (volume(&first), volume(&last));
+        assert!((got - want).abs() < 1e-5, "{what}: {got} vs {want}");
+    };
+    // the round's radii at the foot and at z = 10, where the edge ends; the fold's distance from
+    // the edge and the slope past it, up to the top at 14
+    for (r0, r1, w, slope) in [
+        (2.0, 14.0, 1.0, 0.5),
+        (2.0, 14.0, 6.0, 1.0),
+        (2.0, 14.0, 6.0, 3.0),
+        (2.0, 9.0, 3.0, 1.0),
+        (2.0, 6.0, 1.0, 1.0),
+    ] {
+        let what = format!("round {r0} to {r1}, fold {w}, slope {slope}");
+        let across = [[0.0, 0.0, 10.0], [h, h, 0.0], [0.0, 0.0, 1.0]];
+        let cut = [
+            (-90.0, 0.0),
+            (w, 0.0),
+            (w + 4.0 / slope, 4.0),
+            (90.0, 4.0),
+            (90.0, 9.0),
+            (-90.0, 9.0),
+        ];
+        both_orders(
+            &what,
+            &|| prism(&[(0.0, 0.0), (40.0, 0.0), (40.0, 40.0), (0.0, 40.0)], 14.0),
+            &|| prism_in(across, &cut, -200.0, 400.0),
+            &|b, folded| {
+                let top = if folded { 10.0 } else { 14.0 };
+                let edge = edge_at(b, [0.0, 0.0, 5.0]);
+                let foot = vertex_at(b, [0.0, 0.0, 0.0]);
+                let radii = [r0, r0 + (r1 - r0) / 10.0 * top];
+                fillet_variable(b, edge, foot, 1, &[0.0, 0.0, 1.0, 1.0], &radii)
+                    .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            },
+        );
+    }
+    // the chamfer on the disc of the radius 5; the fold's distance and what rises past it
+    let r = 5.0;
+    for (s, w, y) in [
+        (2.0, 0.5, 4.0),
+        (2.0, 0.5, 3.0),
+        (1.0, 0.3, 3.0),
+        (2.5, 0.8, 3.5),
+    ] {
+        let what = format!("chamfer {s}, fold {w}, rise {y}");
+        let across = [[r, 0.0, 0.0], [-h, 0.0, -h], [0.0, 1.0, 0.0]];
+        let cut = [
+            (-90.0, -90.0),
+            (90.0, -90.0),
+            (90.0, y),
+            (w + y, y),
+            (w, 0.0),
+            (-90.0, 0.0),
+        ];
+        both_orders(
+            &what,
+            &|| make_cylinder([0.0, 0.0, -20.0], r, 20.0).unwrap(),
+            &|| prism_in(across, &cut, -200.0, 400.0),
+            &|b, _| {
+                let rim = edge_at(b, [r * det::cos(1.2), r * det::sin(1.2), 0.0]);
+                blend(b, Blend::Chamfer, &[rim], &[s], &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            },
+        );
+    }
+}
+
+/// A separate ring round the part is no hollow in it: a blend that ends under a fold takes as much
+/// off with it as without. (What it takes without is worked out in
+/// [`an_upright_edge_s_blend_ends_on_both_faces_of_a_fold_under_it`].)
+#[test]
+fn a_ring_round_the_part_does_not_stop_a_blend_under_a_fold() {
+    all_fixes();
+    let side = [
+        (40.0, 31.0),
+        (38.0, 30.0),
+        (0.0, 68.0),
+        (0.0, -30.0),
+        (40.0, -30.0),
+    ];
+    let xz = [[0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+    for kind in [Blend::Round, Blend::Chamfer] {
+        let taken = |ring: bool| {
+            let mut b = prism_in(xz, &side, -40.0, 40.0);
+            if ring {
+                let hole = make_cylinder([0.0, 0.0, -90.0], 70.0, 200.0).unwrap();
+                let disc = make_cylinder([0.0, 0.0, -80.0], 80.0, 180.0).unwrap();
+                b = with_tool(
+                    with_tool(disc, hole, BooleanOp::Subtract),
+                    b,
+                    BooleanOp::Union,
+                );
+            }
+            let whole = volume(&b);
+            let edge = edge_at(&b, [40.0, 0.0, 0.0]);
+            blend(&b, kind, &[edge], &[5.0], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{kind:?}, ring {ring}: {e:?}"));
+            assert!(
+                b.check(CheckLevel::All).unwrap().is_valid(),
+                "{kind:?}, ring {ring}"
+            );
+            whole - volume(&b)
+        };
+        let (with, without) = (taken(true), taken(false));
+        assert!(
+            (with - without).abs() < 1e-5,
+            "{kind:?}: {with} vs {without}"
+        );
+    }
+}
+
 /// `b` turned by `turn` about the unit axis (2, 3, 6) / 7 through the origin.
 #[allow(clippy::disallowed_methods)] // places a test part, not ops geometry
 fn turned(b: &Body, turn: f64) {
