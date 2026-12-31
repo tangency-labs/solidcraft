@@ -1,1 +1,0 @@
-make: a tapered extrusion whose rounded inside corner reaches the wall across, whose slot closes at its mouth, or whose round lips meet, splits or closes there, where its walls ran through each other; a web that closes along its length is refused (#38852)

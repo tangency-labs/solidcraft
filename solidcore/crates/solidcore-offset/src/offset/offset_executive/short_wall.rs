@@ -58,6 +58,11 @@
 //! between the two it is not out: N1' and N2' do not meet, and joining them cuts a corner off
 //! the void.
 //!
+//! **Both ends of a pocket's side beside one hole** (solidcraft#40746). A hole through the middle of
+//! a side leaves a short wall at either end. Where one of them closes and the hole comes back out
+//! past the other's corner, the first is left to the refusal only if that piece is in fact refused
+//! ([`cut_open`]).
+//!
 //! Deviations: none (no upstream counterpart). No recursion.
 
 use std::collections::BTreeSet;
@@ -73,6 +78,7 @@ use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::surface::implicit::AnalyticSupport;
 use crate::topology::edge;
+use crate::topology::edgeuse::p1 as eu;
 use crate::topology::face::p2 as face2;
 use crate::topology::topology_traverser::face_edges;
 use crate::topology::vertex;
@@ -1552,7 +1558,8 @@ fn meets_along(
 }
 
 /// Whether the inset by `d` of wall `p` is empty between the neighbours beyond its opposite
-/// edge uses `ua` and `ub` (the module notes), `parallel` the sine of the tangency tolerance.
+/// edge uses `ua` and `ub` (the module notes), `parallel` the sine of the tangency tolerance and
+/// `unmoved` the faces the offset leaves in place.
 ///
 /// # Errors
 ///
@@ -1564,6 +1571,7 @@ pub(super) fn closes(
     uses: [EdgeuseId; 2],
     d: f64,
     parallel: f64,
+    unmoved: &[FaceId],
 ) -> Result<bool> {
     let Some(Across {
         edges: [e1, e2],
@@ -1633,9 +1641,10 @@ pub(super) fn closes(
             return Ok(false);
         }
     }
-    // The walls beyond the two neighbours: where one of them comes back out past the pocket's
-    // other end, the outline is not made right with this wall left out either, so the offset is
-    // left to the refusal it has.
+    // The walls beyond the two neighbours: where the hole comes back out past the pocket's other
+    // end and that wall refuses the offset for it, this one is left to that refusal. Where the
+    // piece past that end is wall already, or an edge leads to it, nothing refuses the offset and
+    // this wall is taken out as ever: left in, it runs backwards (solidcraft#40746).
     for (e, f, hole) in [(e1, f1, n1), (e2, f2, n2)] {
         if !matches!(hole, Section::Circle { .. }) {
             continue;
@@ -1651,8 +1660,15 @@ pub(super) fn closes(
                 }
                 let Some(side) = of(n)? else { continue };
                 if Wall::new(short, [hole, side], [flat(q), flat(r)], parallel)
-                    .is_some_and(|w| w.comes_back_out(d, tol))
+                    .is_none_or(|w| !w.comes_back_out(d, tol))
                 {
+                    continue;
+                }
+                // (a wall of several faces is not judged)
+                let (Some(from), Some(to)) = (use_on(b, w, near)?, use_on(b, w, next)?) else {
+                    return Ok(false);
+                };
+                if cut_open(k, b, w, [from, to], d, parallel, unmoved)?.is_some() {
                     return Ok(false);
                 }
             }
@@ -1668,6 +1684,21 @@ fn span(b: &Brep, e: EdgeId, v: Vec3, origin: Point3) -> Result<Option<[f64; 2]>
         let end = start + along.dot(v) * length;
         [start.min(end), start.max(end)]
     }))
+}
+
+/// The use of edge `e` in the outer loops of face `f`; `None` where `e` is not on them.
+fn use_on(b: &Brep, f: FaceId, e: EdgeId) -> Result<Option<EdgeuseId>> {
+    let Some(fu) = face2::outer_faceuse(b, f)? else {
+        return Ok(None);
+    };
+    for &lu in &b.faceuse(fu)?.loopuses {
+        for u in eu::loopuse_edgeuses(b, lu)? {
+            if eu::edge(b, u)? == Some(e) {
+                return Ok(Some(u));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// The edges along `v` round the whole wall that face `f`, of section `wall`, is part of, each

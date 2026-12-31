@@ -295,6 +295,9 @@ pub enum OffsetFailure {
     /// changes. Also used for a planar shell opening whose opposing edge-tube rails
     /// meet: each rail advances by the wall thickness, so its largest wall is half
     /// their original separation. The same cylinder may border both rails.
+    /// Also a shell's flat strip between an open face and an inset one that runs backwards
+    /// past the largest wall, where the next inset does not meet the open face either
+    /// (solidcraft#37821).
     /// `largest` is how far the faces could move before the band closes: the
     /// fraction of the move at which its two edges meet, times the move (#19904).
     FaceCloses {
@@ -899,7 +902,8 @@ pub enum OffsetFailure {
     /// sides cross, on cylinders of radii `r_a` and `r_b` with parallel axes `d` apart, by a
     /// wall at which their insets (radii `r_a - distance` and `r_b - distance`) miss each other
     /// or touch along one line: the reflex edge where the sides cross has no offset, and the
-    /// hollow would split under the bosses' shared top, which the offset does not build. Every
+    /// hollow would split under the bosses' shared top, which the offset does not build. (Bosses
+    /// in a row, more than a tolerance past the touch, get a column each instead.) Every
     /// wall thinner than `below`, `(r_a + r_b - d) / 2`, keeps the insets crossing; `below`
     /// itself does not (the limit is open). Named only once the shell has been refused.
     BossInsetsPart {
@@ -1818,6 +1822,8 @@ impl core::fmt::Display for Unsoundness {
 }
 
 impl core::fmt::Display for OffsetFailure {
+    #[cold]
+    #[inline(never)]
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match *self {
             Self::Folds {
@@ -2433,6 +2439,8 @@ impl crate::SolidError {
     /// [`crate::SolidError::Failed`] for an offset routine that fails with `failure`.
     #[must_use]
     #[track_caller]
+    #[cold]
+    #[inline(never)]
     pub fn offset(operation: &'static str, failure: OffsetFailure) -> Self {
         Failure::new(operation, failure).into_error()
     }
@@ -2445,6 +2453,8 @@ impl crate::SolidError {
     #[cfg(test)]
     #[must_use]
     #[track_caller]
+    #[cold]
+    #[inline(never)]
     pub(crate) fn offset_stage_failed(operation: &'static str, status: i32) -> Self {
         Failure::new(operation, OffsetFailure::StageFailed)
             .with_status(status)

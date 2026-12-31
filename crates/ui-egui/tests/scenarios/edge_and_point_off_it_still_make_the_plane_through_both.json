@@ -11,7 +11,7 @@
     },
     {"start": "construct.plane"},
     {"click": {"world": [20, 0, 0]}},
-    {"click": {"world": [40, 30, 20]}},
+    {"click": {"world": [0, 30, 20]}},
     {"expect": {"dialog": "axis_point"}},
     {"widget": "OK"},
     {"expect": {"errors": 0, "features": 2}}

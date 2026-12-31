@@ -891,7 +891,7 @@ pub(crate) fn resolve_layout_files(manifest: &mut Value, read: &mut impl FnMut(&
             if total > MAX_LAYOUT_FILES_BYTES {
                 return Err(refuse("plugin layout files exceed 1 MiB in total".into()));
             }
-            let value: Value = serde_json::from_slice(&bytes).map_err(|e| refuse(e.to_string()))?;
+            let value: Value = serde_json::from_slice(crate::without_byte_order_mark(&bytes)).map_err(|e| refuse(e.to_string()))?;
             // Report a malformed layout against its file, before manifest deserialization.
             serde_json::from_value::<Layout>(value.clone()).map_err(|e| refuse(e.to_string()))?;
             files.insert(file.clone(), value.clone());

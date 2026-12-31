@@ -45,6 +45,13 @@ pub(crate) trait ContextualEnvironment: Sync {
         self.context(app).is_some()
     }
 
+    /// The kinds of thing a click in the view can take while it is open (bits of
+    /// [`crate::selection::Accept`]): what it leaves out neither lights up under the pointer nor
+    /// is picked ([`crate::pick_policy`]). Everything unless the environment says otherwise.
+    fn picks(&self, _app: &SolveApp) -> crate::selection::Accept {
+        crate::pick_policy::EVERYTHING
+    }
+
     /// The tab selected on entry: [`Self::tab`] unless the environment says otherwise.
     fn entry_tab(&self, _app: &SolveApp) -> &'static str {
         self.tab()
