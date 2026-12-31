@@ -167,6 +167,14 @@ pub(crate) fn rest_of_flat_ends(body: &Body, open: &[usize], wall: f64) -> Resul
     ops_as(CALL, &[], offset_error, || body.rest_of_flat_ends(&body.own_order(), open, wall))
 }
 
+/// Whether a curved wall of `body` runs smoothly on into a flat triangle
+/// ([`solidcore_ops::Body::flat_ends`]).
+pub(crate) fn flat_ends(body: &Body) -> Result<bool> {
+    const CALL: &str = "flat_ends";
+    require_finished(CALL, body)?;
+    ops_as(CALL, &[], offset_error, || body.flat_ends())
+}
+
 /// (#18568) A failure that does not say why: a bare status, solidcore's text, a result that is
 /// not a solid, or an offset refused as unsound.
 fn is_bare_failure(e: &Error) -> bool {

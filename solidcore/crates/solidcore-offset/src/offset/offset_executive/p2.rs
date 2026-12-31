@@ -7198,6 +7198,9 @@ fn run_shell_offset_closing(
             notifications.original_key_of,
             notifications.attributes,
         )?;
+        // (not upstream, solidcraft#42395) a flat triangle a curved wall runs smoothly on into
+        let one_wall =
+            kernel.joins_flat_ends() && super::flat_ends::join(kernel, &mut attributed, faces)?;
         // (not upstream, solidcore#3454) an edge whose inset passes the opening's plane:
         // the source is cut at that plane and each side's cavity made on its own
         if let Some(cavity) =
@@ -7251,7 +7254,7 @@ fn run_shell_offset_closing(
         let triangles = chart_planar_triangles(kernel, &mut source, &open)?;
         // Edges of the cavity may close on an opening's rim only; a closed shell has none,
         // so its cavity is built as that of a body drawn with planes.
-        let rim_triangles = triangles && !open.is_empty();
+        let rim_triangles = (triangles || one_wall) && !open.is_empty();
         // (a second run is made apart from the caller's stores, which the first one wrote to)
         let again = gaps != LoopGaps::default();
         // (not upstream, solidcraft#41917) a hole that parts the opening's plane, whose wall
@@ -7264,7 +7267,14 @@ fn run_shell_offset_closing(
                 return super::isolated::adopt(cavity, notifications);
             }
         }
-        (was_clipped || joined || trims.is_some() || sharpened || seams || triangles || again)
+        (was_clipped
+            || joined
+            || trims.is_some()
+            || sharpened
+            || seams
+            || triangles
+            || one_wall
+            || again)
             .then_some((source, open, rim_triangles, trims))
     } else {
         None

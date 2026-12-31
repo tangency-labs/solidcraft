@@ -1186,6 +1186,13 @@ impl OffsetExecutive {
                     // only where a face closes to nothing with it, which `close_loop_gaps`
                     // checks once every gap is closed. A local move can close a wall and
                     // an open inset can close an edge on both sides of the raised rim.
+                    // (#42395) The rim edge's two ends can have passed each other: its other
+                    // vertex is then at the gap's end. The gap is found from this edge or from
+                    // the one beside it (`trim_other_to_gap_end`), whichever comes first in
+                    // the loop, and the edge closes either way. Asked only of a shell with its
+                    // flat ends joined: every other one closes its edges as before.
+                    let passed = (self.recharted_shell_triangles && kernel.joins_flat_ends())
+                        .then_some(gap_end);
                     if close_edges
                         && self.squeeze_closed_edge(
                             kernel,
@@ -1196,7 +1203,7 @@ impl OffsetExecutive {
                             e,
                             at_start,
                             vertex_point,
-                            None,
+                            passed,
                             tol,
                             notifications,
                             closed_edges,
