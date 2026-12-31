@@ -19,7 +19,8 @@ pub enum Growth {
     /// a notch.
     Emptied,
     /// Faces the pick leaves standing with at most one other face to meet: the last side of a
-    /// wall whose top, ends and other side are picked.
+    /// wall whose top, ends and other side are picked, or the small end face that closed the
+    /// picked strip of a chamfer when the strip past it was deleted.
     Stranded,
     /// The rest of a boss or pocket that what is left of it cannot close round: a box boss
     /// short of a side or its top.
@@ -135,6 +136,11 @@ pub struct Ruled {
     /// A point on the face the directions are taken from, for the edges it borders; elsewhere
     /// the face beside the most picked edges (the first in face order on a tie).
     pub face: Option<Vec3>,
+    /// One chain edge and its prior traversal direction `(point, tangent)` saved when an edit
+    /// changes `edges`: if the current chain runs the opposite way along that edge, the stitched
+    /// sheet is turned over so downstream offsets and thickens stay on the same side (#43662).
+    /// `None` keeps the natural chain direction (every unedited or older feature).
+    pub chain_side: Option<(Vec3, Vec3)>,
 }
 
 /// How a surface continues past its edge.
@@ -309,10 +315,37 @@ pub enum ExtendNote {
         /// Why the end could not be measured, in the kernel's words.
         why: String,
     },
+    /// A face of a sheet of several went back to its surface's bounds but was not sewn back to
+    /// the faces it shared edges with, so it is left apart from them, its edges there open
+    /// (#34039).
+    BoundsLeftApart {
+        /// Why it was not sewn back.
+        why: BoundsApart,
+    },
+}
+
+/// Why faces of a sheet back on their surfaces' bounds are not sewn as they were
+/// ([`ExtendNote::BoundsLeftApart`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundsApart {
+    /// Their bounds no longer meet the faces beside them along the edges they shared.
+    Parted,
+    /// A face would lie along an edge of another face that is not where the two were sewn, nor
+    /// runs on from there.
+    LiesAlong,
+    /// A face of the sheet is held to the others by a corner alone, and sewing the faces back
+    /// along their edges would let it go.
+    HeldByACorner,
+    /// The kernel failed sewing them.
+    NotSewn {
+        /// Why, in the kernel's words.
+        why: String,
+    },
 }
 
 /// What a caller may want to say about a ruled surface that built (`ruled_surface_noted`): a strip
-/// that can't be the asked width out from its edge all along.
+/// that can't be the asked width out from its edge all along, or a saved side reference that could
+/// no longer be found on the chain.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum RuledNote {
@@ -326,6 +359,12 @@ pub enum RuledNote {
     /// The strip is flat and runs into itself further along: across the neck of a horseshoe.
     CrossesItself {
         /// The middle of the edge.
+        at: Vec3,
+    },
+    /// The edge saved to keep the strip's side after an edit could not be found on the chain, so
+    /// the strip fell back to its natural side (#43662).
+    SideNotFound {
+        /// The saved point that was looked for on the chain.
         at: Vec3,
     },
 }
