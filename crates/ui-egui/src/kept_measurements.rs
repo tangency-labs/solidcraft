@@ -838,14 +838,14 @@ fn list(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody, draft: &mu
     let can_copy = known.is_some_and(|rows| rows.len() == design.measurements.len());
     let mut copy = false;
     host.show([Field::action("measure_kept_copy", tr!("measure.kept_copy"), can_copy, &mut copy).target("measure:kept_copy")]);
-    if copy && let Some(text) = table(app) {
-        crate::edit_clipboard::leave_text(app, text);
-        app.set_localized_status(tr!("measure.kept_copied").to_owned(), false);
-    }
     let target = |i: usize| records.get(i).filter(|r| r.unique).map(|r| r.kept.id);
     let acted = acted.and_then(target);
     let clicked = clicked.and_then(target);
 
+    if copy && let Some(text) = table(app) {
+        crate::edit_clipboard::leave_text(app, text);
+        app.set_localized_status(tr!("measure.kept_copied").to_owned(), false);
+    }
     if let Some((kept, row)) = chosen_row {
         chosen_rows(app, d, host, draft, picks, kept, row.as_ref());
     }

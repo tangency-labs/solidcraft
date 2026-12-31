@@ -5,7 +5,7 @@
 use solidcraft_doc::{ModelBody, ModelState};
 use solidcraft_geom::Seg2Geom;
 use solidcraft_kernel::PlanarPiece;
-use solidcraft_kernel::api::{Loop2, Plane, Seg2};
+use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2};
 
 use crate::Sel;
 
@@ -20,6 +20,18 @@ const NOT_READ: &str = "the area inside the picked edges can't be found: one of 
 /// The area (mm²) inside the picked edges, or why they have none. `None` where that isn't the
 /// question: something else than edges is picked, or edges of several bodies or of a mesh.
 pub(super) fn area(st: &ModelState, sels: &[Sel]) -> Option<Result<f64, &'static str>> {
+    let (body, edges) = picked(st, sels)?;
+    Some(outline(body, &edges).and_then(|(_, outline)| inside(&outline)))
+}
+
+/// The flat region inside the picked edges with its plane, as [`area`] measures it.
+pub(super) fn region(st: &ModelState, sels: &[Sel]) -> Option<Result<(Plane, Region2), &'static str>> {
+    let (body, edges) = picked(st, sels)?;
+    Some(outline(body, &edges).map(|(plane, outer)| (plane, Region2 { outer, holes: Vec::new() })))
+}
+
+/// The one body the picked edges are of, and which they are.
+fn picked<'a>(st: &'a ModelState, sels: &[Sel]) -> Option<(&'a ModelBody, Vec<usize>)> {
     let mut picked: Option<&str> = None;
     let mut edges = Vec::new();
     for sel in sels {
@@ -31,10 +43,11 @@ pub(super) fn area(st: &ModelState, sels: &[Sel]) -> Option<Result<f64, &'static
         edges.push(*index);
     }
     let body = st.body(picked?).filter(|b| !b.body.is_mesh())?;
-    Some(inside(body, &edges))
+    Some((body, edges))
 }
 
-fn inside(body: &ModelBody, edges: &[usize]) -> Result<f64, &'static str> {
+/// The loop the edges make, on its plane.
+fn outline(body: &ModelBody, edges: &[usize]) -> Result<(Plane, Loop2), &'static str> {
     let topology = body.body.topology();
     let ends: Option<Vec<[u32; 2]>> = edges.iter().map(|&e| topology.edge_vertices(e)).collect();
     let ring = ends.and_then(|ends| ring(&ends)).ok_or(NOT_CLOSED)?;
@@ -57,7 +70,11 @@ fn inside(body: &ModelBody, edges: &[usize]) -> Result<f64, &'static str> {
             segs.extend(along.iter().rev().map(Seg2::reversed));
         }
     }
-    let signed = solidcraft_kernel::affine::loop_signed_area(&Loop2 { segs }).map_err(|_| NOT_READ)?;
+    Ok((plane, Loop2 { segs }))
+}
+
+fn inside(outline: &Loop2) -> Result<f64, &'static str> {
+    let signed = solidcraft_kernel::affine::loop_signed_area(outline).map_err(|_| NOT_READ)?;
     let area = signed.value.abs();
     // Very far from the origin rounding eats the figure: the kernel says by how much at most.
     if area.is_finite() && signed.bound <= 1e-6 * area { Ok(area) } else { Err(NOT_READ) }

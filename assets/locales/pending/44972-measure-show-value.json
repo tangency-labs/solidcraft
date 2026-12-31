@@ -1,0 +1,26 @@
+{
+  "en": {
+    "measure.show_help": "Click a value to show it on the model. Click it again to hide it."
+  },
+  "ar": {
+    "measure.show_help": "انقر قيمة لعرضها على النموذج. انقرها مرة أخرى لإخفائها."
+  },
+  "de": {
+    "measure.show_help": "Einen Wert anklicken, um ihn am Modell zu zeigen. Erneut anklicken, um ihn auszublenden."
+  },
+  "he": {
+    "measure.show_help": "לחיצה על ערך מציגה אותו על המודל. לחיצה נוספת מסתירה אותו."
+  },
+  "ja": {
+    "measure.show_help": "値をクリックすると、モデル上に表示します。もう一度クリックすると非表示になります。"
+  },
+  "ko": {
+    "measure.show_help": "값을 클릭하면 모델에 표시됩니다. 다시 클릭하면 숨겨집니다."
+  },
+  "vi": {
+    "measure.show_help": "Nhấp một giá trị để hiện nó trên mô hình. Nhấp lại để ẩn."
+  },
+  "zh": {
+    "measure.show_help": "点击某个值可在模型上显示。再次点击即可隐藏。"
+  }
+}

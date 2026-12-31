@@ -12,8 +12,8 @@
 
 use crate::ui_kit::BackingTooltipExt as _;
 use serde_json::{Value, json};
-use solidcraft_engine::Sel;
 use solidcraft_engine::doc::tolerance::DIAMETER_SIGN;
+use solidcraft_engine::{Reading, Sel};
 use solidcraft_ui_text::tr_by_id;
 
 use crate::SolveApp;
@@ -268,42 +268,40 @@ pub(crate) fn item_lines_with_units(app: &SolveApp, it: &Value, dual: bool) -> V
     item_values(app, it, dual).into_iter().map(|(line, _)| line).collect()
 }
 
-/// The rows of [`item_lines_with_units`], each with the `value` of `measurement.add` that keeps it
-/// (`None`: no kept measurement measures it, such as a perimeter or a position).
-pub(crate) fn item_values(app: &SolveApp, it: &Value, dual: bool) -> Vec<(String, Option<&'static str>)> {
+/// The rows of [`item_lines_with_units`], each with which value of the item it says
+/// (`None`: one with no place on the model to draw it, such as a position).
+pub(crate) fn item_values(app: &SolveApp, it: &Value, dual: bool) -> Vec<(String, Option<Reading>)> {
     let mm = |v: &Value| v.as_f64().map(|x| crate::prefs::show_measure(app, x, 1, dual)).unwrap_or_default();
     let component = |v: &Value| v.as_f64().map(|x| crate::prefs::show_mm(app, x, 1)).unwrap_or_default();
     let mut lines = Vec::new();
-    // A round edge's length is its circumference or its arc length; a round face has no length.
-    let length = it.get("length_mm").map(|_| "length");
     if it.get("diameter").is_some() {
-        lines.push((format!("{DIAMETER_SIGN}  {}", mm(&it["diameter"])), Some("diameter")));
-        lines.push((format!("R  {}", mm(&it["radius"])), Some("radius")));
+        lines.push((format!("{DIAMETER_SIGN}  {}", mm(&it["diameter"])), Some(Reading::Diameter)));
+        lines.push((format!("R  {}", mm(&it["radius"])), Some(Reading::Radius)));
         if it.get("circumference").is_some() {
-            lines.push((format!("{}  {}", tr!("Circumference"), mm(&it["circumference"])), length));
+            lines.push((format!("{}  {}", tr!("Circumference"), mm(&it["circumference"])), Some(Reading::Length)));
         } else if let Some(a) = it["angle_deg"].as_f64() {
-            lines.push((format!("{}  {}", tr!("Arc length"), mm(&it["arc_length"])), length));
-            lines.push((format!("{}  {a:.2}°", solidcraft_ui_text::tr_label("Angle")), Some("angle")));
+            lines.push((format!("{}  {}", tr!("Arc length"), mm(&it["arc_length"])), Some(Reading::Length)));
+            lines.push((format!("{}  {a:.2}°", solidcraft_ui_text::tr_label("Angle")), Some(Reading::Angle)));
         }
     }
     if let Some(sl) = it.get("slot") {
-        lines.push((format!("{}  {}", tr!("Slot width"), mm(&sl["width"])), None));
-        lines.push((format!("{}  {}", tr!("Centre to centre"), mm(&sl["center_distance"])), None));
-        lines.push((format!("{}  {}", tr!("Overall length"), mm(&sl["overall_length"])), None));
+        lines.push((format!("{}  {}", tr!("Slot width"), mm(&sl["width"])), Some(Reading::SlotWidth)));
+        lines.push((format!("{}  {}", tr!("Centre to centre"), mm(&sl["center_distance"])), Some(Reading::SlotCentres)));
+        lines.push((format!("{}  {}", tr!("Overall length"), mm(&sl["overall_length"])), Some(Reading::SlotLength)));
     }
     let round = it.get("diameter").is_some();
     match it["type"].as_str() {
-        Some("edge" | "sketch_curve") if !round => lines.push((format!("{}  {}", tr!("Length"), mm(&it["length_mm"])), Some("length"))),
+        Some("edge" | "sketch_curve") if !round => lines.push((format!("{}  {}", tr!("Length"), mm(&it["length_mm"])), Some(Reading::Length))),
         Some("face" | "profile") => {
             let area = crate::prefs::show_measure(app, it["area_mm2"].as_f64().unwrap_or(0.0), 2, dual);
-            lines.push((format!("{}  {area}", tr_by_id("Area")), Some("area")));
-            for (id, key) in [
-                ("measure.perimeter", "perimeter_mm"),
-                ("measure.perimeter_outer", "outer_perimeter_mm"),
-                ("measure.perimeter_inner", "inner_perimeter_mm"),
+            lines.push((format!("{}  {area}", tr_by_id("Area")), Some(Reading::Area)));
+            for (id, key, reading) in [
+                ("measure.perimeter", "perimeter_mm", Reading::Perimeter),
+                ("measure.perimeter_outer", "outer_perimeter_mm", Reading::OuterPerimeter),
+                ("measure.perimeter_inner", "inner_perimeter_mm", Reading::InnerPerimeter),
             ] {
                 if it.get(key).is_some() {
-                    lines.push((format!("{}  {}", tr_by_id(id), mm(&it[key])), None));
+                    lines.push((format!("{}  {}", tr_by_id(id), mm(&it[key])), Some(reading)));
                 }
             }
         }

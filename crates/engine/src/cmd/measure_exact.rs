@@ -234,6 +234,15 @@ pub(crate) struct Perimeter {
     pub(crate) total: f64,
     /// The outer loop's length and the summed length of the hole loops, on a flat face with holes.
     pub(crate) outer_inner: Option<(f64, f64)>,
+    pub(crate) edges: Vec<BorderEdge>,
+}
+
+/// An edge a perimeter counts: which one, whether it is one of the outer loop's (only a flat face
+/// with holes tells the two apart), and its points, which are all a mesh body's edge has.
+pub(crate) struct BorderEdge {
+    pub(crate) edge: usize,
+    pub(crate) outer: Option<bool>,
+    pub(crate) points: Vec<Vec3>,
 }
 
 /// The perimeter of the patch of faces `patch`: the length of its drawn border edges, each as
@@ -242,19 +251,24 @@ pub(crate) struct Perimeter {
 /// cylinder's side are neither.
 pub(crate) fn patch_perimeter(mesh: &Mesh, patch: &[usize], flat: bool, edge_len: impl Fn(usize) -> f64) -> Option<Perimeter> {
     let edges: Vec<usize> = border_edges(mesh, patch).into_iter().filter(|&edge| mesh.edge_visible(edge)).collect();
-    let lengths: Vec<f64> = edges.iter().map(|&edge| edge_len(edge)).collect();
-    let total: f64 = lengths.iter().sum();
-    if !(total > 0.0) {
-        return None;
+    let outer = flat.then(|| outer_loop(mesh, &edges)).flatten().unwrap_or_default();
+    let (mut total, mut of_outer) = (0.0, None);
+    let mut border = Vec::with_capacity(edges.len());
+    for (i, edge) in edges.into_iter().enumerate() {
+        let (length, outer) = (edge_len(edge), outer.get(i).copied());
+        total += length;
+        if let Some(outer) = outer {
+            *of_outer.get_or_insert(0.0) += if outer { length } else { 0.0 };
+        }
+        border.push(BorderEdge { edge, outer, points: mesh.edges.get(edge).cloned().unwrap_or_default() });
     }
-    let outer_inner = flat.then(|| outer_loop_length(mesh, &edges, &lengths)).flatten().map(|outer| (outer, total - outer));
-    Some(Perimeter { total, outer_inner })
+    (total > 0.0).then(|| Perimeter { total, outer_inner: of_outer.map(|outer| (outer, total - outer)), edges: border })
 }
 
-/// The length of the outer loop of a flat face's border `edges`, when they form several loops.
+/// Which of a flat face's border `edges` are its outer loop, when they form several loops.
 /// The outer loop is the one with the widest box: every hole lies inside the outer loop, so a
 /// hole's box fits in the outer loop's box, even when the hole's own length is the greater.
-fn outer_loop_length(mesh: &Mesh, edges: &[usize], lengths: &[f64]) -> Option<f64> {
+fn outer_loop(mesh: &Mesh, edges: &[usize]) -> Option<Vec<bool>> {
     let polylines: Vec<&Vec<Vec3>> = edges.iter().map(|&edge| mesh.edges.get(edge)).collect::<Option<_>>()?;
     let mut loop_of: Vec<usize> = (0..edges.len()).collect();
     // Two edges in one loop share an end: the tessellator ends every edge on its B-rep vertices'
@@ -288,7 +302,7 @@ fn outer_loop_length(mesh: &Mesh, edges: &[usize], lengths: &[f64]) -> Option<f6
         return None;
     }
     let (outer, _) = boxes.into_iter().map(|(id, (low, high))| (id, low.dist(high))).max_by(|a, b| a.1.total_cmp(&b.1))?;
-    Some(lengths.iter().zip(&roots).filter(|(_, r)| **r == outer).map(|(length, _)| *length).sum())
+    Some(roots.iter().map(|root| *root == outer).collect())
 }
 
 /// The loop `edge` belongs to, as the edge that stands for that loop.
