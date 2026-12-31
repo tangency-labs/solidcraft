@@ -105,6 +105,13 @@ pub enum Error {
         /// The result's vertex the operation takes away.
         at: [f64; 3],
     },
+    /// A difference or intersection of solids that keeps the vertex `at` of an operand, though it
+    /// lies on the side of the other that the operation takes away: an intersection of the
+    /// operands was missed (tangency-labs/solidcraft#41500).
+    KeptBeyond {
+        /// The operand's vertex on the result's boundary.
+        at: [f64; 3],
+    },
     /// An intersection of solids that came back as its first operand, though the result's vertex
     /// `at` lies outside the second: an intersection of the operands was missed
     /// (tangency-labs/solidcraft#31834).
@@ -1004,6 +1011,7 @@ impl Error {
             Error::UnionLostMaterial { .. } => "UnionLostMaterial",
             Error::ToolMissed { .. } => "ToolMissed",
             Error::FirstBodyKept { .. } => "FirstBodyKept",
+            Error::KeptBeyond { .. } => "KeptBeyond",
             Error::IntersectionLeavesTool { .. } => "IntersectionLeavesTool",
             Error::PieceLost { .. } => "PieceLost",
             Error::NotSolid => "NotSolid",
@@ -1144,6 +1152,7 @@ impl Error {
             | Error::UnionLostMaterial { .. }
             | Error::ToolMissed { .. }
             | Error::FirstBodyKept { .. }
+            | Error::KeptBeyond { .. }
             | Error::IntersectionLeavesTool { .. }
             | Error::PieceLost { .. }
             | Error::ResultBoundsNoMaterial
@@ -2453,6 +2462,10 @@ impl std::fmt::Display for Error {
             Error::UnionLostMaterial { at: [x, y, z] } => write!(
                 f,
                 "the union lost material: the operand's point ({x}, {y}, {z}) lies outside the result, though a union holds all of both operands: an intersection was missed"
+            ),
+            Error::KeptBeyond { at: [x, y, z] } => write!(
+                f,
+                "the result keeps the corner ({x}, {y}, {z}), which the other body takes away: an intersection was missed"
             ),
             Error::ToolMissed { at: [x, y, z] } => write!(
                 f,
@@ -4195,6 +4208,7 @@ mod remedy_tests {
             (Error::ToolMissed { at: p }, REPORT),
             // an intersection was missed: the kernel's fault
             (Error::FirstBodyKept { at: p }, REPORT),
+            (Error::KeptBeyond { at: p }, REPORT),
             (Error::IntersectionLeavesTool { at: p }, REPORT),
             // a piece was marked as void: the kernel's fault
             (Error::PieceLost { at: p }, REPORT),

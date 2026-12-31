@@ -227,7 +227,7 @@ impl PoleReadings {
 /// not compile, nor does a number that is not a single bit ([`Note::ALL`]). Notes last as long as
 /// one operation and are saved nowhere.
 ///
-/// Changes under way have taken numbers up to `1 << 28`: a new note takes `1 << 29` or above.
+/// Changes under way have taken numbers up to `1 << 29`: a new note takes `1 << 30` or above.
 #[derive(Clone, Copy, Debug)]
 #[repr(u32)]
 enum Note {
@@ -294,11 +294,13 @@ enum Note {
     PointPastTolerance = 1 << 27,
     /// A point between two crossings could take the place of both ([`ContactReading::Between`]).
     Between = 1 << 28,
+    /// A cap within the tolerance was kept a crossing for an edge that cuts it, or may (#41500).
+    CapKept = 1 << 29,
 }
 
 impl Note {
     /// Every note, for the check below: a new one is listed here too.
-    const ALL: [Self; 29] = [
+    const ALL: [Self; 30] = [
         Self::Coincident,
         Self::Touching,
         Self::Exact,
@@ -328,6 +330,7 @@ impl Note {
         Self::BandPiece,
         Self::PointPastTolerance,
         Self::Between,
+        Self::CapKept,
     ];
 }
 
@@ -478,6 +481,9 @@ pub struct ContactReadings {
     /// Whether two flat faces that touch along a thin strip are one patch ([`Self::one_patch`]).
     one_patch: bool,
     crossings: AddedCrossings,
+    /// Whether a cap that seems to be within the tolerance is a touch even so
+    /// ([`Self::closing_kept_caps`]).
+    kept_caps_closed: bool,
     /// Whether an end beside a corner is read as a crossing ([`Self::with_corner_ends`]).
     corner_ends: CornerEnds,
     /// What [`CornerEnds::Measured`] gave ([`Self::other_corner_ends`]), apart from `given`:
@@ -1212,6 +1218,37 @@ impl ContactReadings {
     #[must_use]
     pub fn split_at_tolerance(&self) -> bool {
         self.has(Note::SplitAtTolerance)
+    }
+}
+
+/// Whether a cap two faces enclose, proved to be within the tolerance of both with its middle on
+/// both, is a touch where it was kept a crossing (not upstream, tangency-labs/solidcraft#41500),
+/// and whether one was kept: where an edge of one of the faces cuts it, or may do.
+impl ContactReadings {
+    /// These readings with every such cap a touch at its middle. They
+    /// note into the same record.
+    #[must_use]
+    pub fn closing_kept_caps(&self) -> Self {
+        Self {
+            kept_caps_closed: true,
+            ..self.clone()
+        }
+    }
+
+    /// Whether such a cap is a touch ([`Self::closing_kept_caps`]); where it stays a
+    /// crossing, that is noted ([`Self::kept_a_cap`]).
+    pub(crate) fn closes_kept_cap(&self) -> bool {
+        if !self.kept_caps_closed {
+            self.keep(Note::CapKept);
+        }
+        self.kept_caps_closed
+    }
+
+    /// Whether such a cap stayed a crossing, so an operation that failed with these may succeed
+    /// with [`Self::closing_kept_caps`].
+    #[must_use]
+    pub fn kept_a_cap(&self) -> bool {
+        self.has(Note::CapKept)
     }
 }
 
@@ -5634,10 +5671,11 @@ mod tests {
                     readings.along_in_part(),
                     readings.had_line_beside(),
                     readings.took_a_walls_own_curve(),
+                    readings.kept_a_cap(),
                 ],
             )
         };
-        let none = [false; 8];
+        let none = [false; 9];
         assert_eq!(read(|_| ()), (vec![], none));
         assert_eq!(
             read(|r| r.note(true)),
@@ -5653,7 +5691,7 @@ mod tests {
         );
         let one_patch = ContactReadings::default().one_patch();
         assert!(one_patch.takes_one_patch() && !one_patch.touched_along_a_strip());
-        let taken: [Take; 8] = [
+        let taken: [Take; 9] = [
             ContactReadings::note_exact,
             ContactReadings::note_pair_turned,
             ContactReadings::note_hook_in_doubt,
@@ -5665,12 +5703,20 @@ mod tests {
             },
             ContactReadings::note_line_beside,
             ContactReadings::note_walls_own_curve,
+            |r| assert!(!r.closes_kept_cap()),
         ];
         for (at, take) in taken.into_iter().enumerate() {
             let mut alone = none;
             alone[at] = true;
             assert_eq!(read(take), (vec![], alone));
         }
+    }
+
+    /// A cap kept a crossing is a touch only with the readings that say so, which note nothing.
+    #[test]
+    fn a_kept_cap_is_a_touch_only_when_asked() {
+        let closing = ContactReadings::default().closing_kept_caps();
+        assert!(closing.closes_kept_cap() && !closing.kept_a_cap());
     }
 
     /// Only the first reading notes a point past its tolerance: a later try that reads such points

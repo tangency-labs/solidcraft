@@ -1,0 +1,1 @@
+boolean: an intersection of two bodies that touch by less than the tolerance no longer keeps one of them whole (#41500)

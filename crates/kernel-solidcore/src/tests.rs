@@ -2402,6 +2402,64 @@ fn the_other_readings_of_a_ball_do_not_try_its_loose_edges_again() {
     assert!(!others.is_empty() && others.iter().all(|n| *n == 1), "{runs:?}");
 }
 
+/// #41500: an imported block whose edges bow up to 0.02 mm off its faces, and a ball centred in its
+/// face y = 0 that passes the face x = 0 by 0.000002 mm, right at the edge between them. Half the
+/// ball lies in the block.
+#[test]
+fn a_ball_a_hair_past_a_bowed_edge_combines_with_the_block() {
+    let text = include_str!("../../engine/src/tests/fixtures/block-bowed-edges-ball-over-two-edges.step");
+    let block = step_import(text).unwrap().bodies.remove(0).body;
+    let ([x, y, z], r) = ([52.1664, 28.3672, 56.7392], 25.5);
+    let ball = sphere(Vec3::new(r - 0.000002, 0.0, z / 2.0), r).unwrap();
+    let half = 2.0 / 3.0 * PI * r * r * r;
+    for (op, want) in [(BoolOp::Intersect, half), (BoolOp::Cut, x * y * z - half), (BoolOp::Union, x * y * z + half)] {
+        // (each answer checked, as the app does)
+        let made = validating(Validation::EachFeature, || {
+            let made = boolean(&block, &ball, op)?.unwrap();
+            check_kept(&made).map(|()| made)
+        });
+        let made = made.0.unwrap_or_else(|e| panic!("{op:?}: {e}"));
+        let got = measure(&made).unwrap().volume;
+        assert!((got - want).abs() < 1e-5, "{op:?}: {got}, by formula {want}");
+    }
+}
+
+/// #41500: a ball that stands on a block, right over its edge, and sinks into it by less than the
+/// tolerance is joined to one body with the block's six faces and its own. Its cap taken as a
+/// touch would leave two bodies, so that is only tried where no other way joins them.
+#[test]
+fn a_ball_sunk_a_hair_into_a_block_at_its_edge_joins_it() {
+    let sizes = [100.0, 70.0, 50.0];
+    let block = box_solid(Vec3::ZERO, Vec3::new(sizes[0], sizes[1], sizes[2])).unwrap();
+    for deep in [0.000002, 0.0000005] {
+        let ball = sphere(Vec3::new(sizes[0], sizes[1] / 2.0, sizes[2] + 20.0 - deep), 20.0).unwrap();
+        let made = validating(Validation::EachFeature, || boolean(&block, &ball, BoolOp::Union)).0;
+        let made = made.unwrap().unwrap();
+        assert_eq!((made.lumps().unwrap().len(), made.face_count()), (1, 7), "{deep} deep");
+        let want = sizes.iter().product::<f64>() + 4.0 / 3.0 * PI * 8000.0;
+        let got = measure(&made).unwrap().volume;
+        assert!((got - want).abs() < 1e-5, "{deep} deep: {got}, by formula {want}");
+    }
+}
+
+/// #41500: the same ball 0.0001 mm further in and only 0.0000001 mm deep. Its cap is cut by the
+/// edge, and every combine that keeps the cap a crossing is refused; taken as a touch it builds.
+#[test]
+fn a_ball_that_rests_on_a_block_beside_its_edge_combines_with_it() {
+    let sizes = [100.0, 70.0, 50.0];
+    let block = box_solid(Vec3::ZERO, Vec3::new(sizes[0], sizes[1], sizes[2])).unwrap();
+    let ball = sphere(Vec3::new(sizes[0] - 0.0001, sizes[1] / 2.0, sizes[2] + 20.0 - 0.0000001), 20.0).unwrap();
+    let (whole, round) = (sizes.iter().product::<f64>(), 4.0 / 3.0 * PI * 8000.0);
+    for (a, b, op, want) in [(&block, &ball, BoolOp::Union, whole + round), (&block, &ball, BoolOp::Cut, whole), (&ball, &block, BoolOp::Cut, round)]
+    {
+        let made = validating(Validation::EachFeature, || boolean(a, b, op)).0;
+        let got = measure(&made.unwrap().unwrap()).unwrap().volume;
+        assert!((got - want).abs() < 1e-5, "{op:?}: {got}, by formula {want}");
+    }
+    let common = validating(Validation::EachFeature, || boolean(&block, &ball, BoolOp::Intersect)).0;
+    assert!(common.unwrap().is_none());
+}
+
 #[test]
 fn similar_spheres_meet() {
     // bherbruck/solidcraft#232: the contact test compared every pair of nearby triangles of the

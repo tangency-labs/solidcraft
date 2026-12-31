@@ -4000,6 +4000,16 @@ pub fn face_intersect_breps_cached(
                                 k.work_counters.add_cap_enclosure_proved_crossing();
                                 None
                             }
+                            // the faces lie within the tolerance of each other there, so a boolean
+                            // that is refused may take it as a touch (tangency-labs/solidcraft#41500)
+                            CapVerdict::CutByTrim(centre) => {
+                                k.work_counters.add_cap_enclosure_proved_crossing();
+                                k.contact_readings().closes_kept_cap().then_some(centre)
+                            }
+                            CapVerdict::TrimUndecided(centre) => {
+                                k.work_counters.add_cap_enclosure_undecided();
+                                k.contact_readings().closes_kept_cap().then_some(centre)
+                            }
                             CapVerdict::Undecided => {
                                 k.work_counters.add_cap_enclosure_undecided();
                                 None

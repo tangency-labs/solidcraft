@@ -1285,6 +1285,9 @@ pub fn settling_splits_held<T>(
                 let readings = c.borrow();
                 split.set(split.get() || readings.split_at_tolerance());
                 left_edge.set(left_edge.get() || readings.left_a_loose_edge());
+                if readings.kept_a_cap() {
+                    CAPS.with(|c| c.set((c.get().0, true)));
+                }
                 line_beside.set(line_beside.get() || readings.had_line_beside());
                 in_part.set(in_part.get() || readings.along_in_part());
                 past.set(past.get() || readings.point_past_tolerance());
@@ -1372,6 +1375,47 @@ pub fn settling_splits_held<T>(
     DETAIL.with(|d| d.replace(words));
     CODE.with(|c| c.set(code));
     first
+}
+
+/// `made`, an operation with all the ways it has to make its answer, or where that does not stand
+/// (`stands`) and a cap within the tolerance was kept a crossing in it: `closed`, the operation
+/// made once with every such cap taken as a touch ([`ContactReadings::closing_kept_caps`],
+/// tangency-labs/solidcraft#41500), where that answer stands. A ball can reach a millionth past a
+/// flat face right at its rim. It comes after every way of `made`, as one of those may build the
+/// same part in fewer pieces. Which answer is returned, and what `stands` is to be, are as for
+/// [`settling_by`]. In a later try of the operation ([`trying_again`]) `made` is the answer.
+pub fn settling_kept_caps<T>(
+    made: impl FnOnce() -> T,
+    closed: impl FnOnce() -> T,
+    stands: impl Fn(&T) -> bool,
+) -> T {
+    /// The thread's own, with what was noted since.
+    struct Restore(bool, bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CAPS.with(|c| c.set((self.0, self.1 || c.get().1)));
+        }
+    }
+    if TRYING_AGAIN.with(Cell::get) || CAPS.with(Cell::get).0 {
+        return made();
+    }
+    let (first, kept) = {
+        let (closing, before) = CAPS.with(|c| c.replace((false, false)));
+        let _restore = Restore(closing, before);
+        (made(), CAPS.with(Cell::get).1)
+    };
+    if !kept {
+        return first;
+    }
+    settling_by(
+        first,
+        || {
+            let (closing, before) = CAPS.with(|c| c.replace((true, false)));
+            let _restore = Restore(closing, before);
+            trying_again(closed)
+        },
+        stands,
+    )
 }
 
 /// The names of the fixes the kernel runs with now.
@@ -1816,6 +1860,9 @@ thread_local! {
     /// Whether the booleans of this thread's calls tell a cylinder from the flat face it is sunk
     /// a hair into ([`telling_sunk_cylinders`]).
     static SUNK_APART: Cell<bool> = const { Cell::new(false) };
+    /// Whether this thread's calls take a cap within the tolerance as a touch, and whether one was
+    /// kept a crossing ([`settling_kept_caps`]).
+    static CAPS: Cell<(bool, bool)> = const { Cell::new((false, false)) };
     /// How this thread's calls read contacts ([`settling_contacts`]).
     static CONTACTS: std::cell::RefCell<ContactReadings> =
         std::cell::RefCell::new(ContactReadings::default());
@@ -2325,7 +2372,12 @@ fn run_work(
     k.certify_geometry = certifies();
     k.trying_size = TRYING_SIZES.with(Cell::get);
     k.set_trims_meet_at_vertex(crate::blend::in_looser_try());
-    k.set_contact_readings(CONTACTS.with(|c| c.borrow().clone().with_grazes(&grazes())));
+    let readings = CONTACTS.with(|c| c.borrow().clone().with_grazes(&grazes()));
+    k.set_contact_readings(if CAPS.with(Cell::get).0 {
+        readings.closing_kept_caps()
+    } else {
+        readings
+    });
     k.set_sunk_cylinders_apart(SUNK_APART.with(Cell::get));
     // The call's fuel: a tank the kernel's checks spend, joined with the application's token
     // so that either stops it. Counting changes nothing the kernel computes.

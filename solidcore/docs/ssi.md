@@ -609,7 +609,12 @@ faces' UV domains with the curve angle tolerance, then for each curve:
   would join faces within tolerance of each other across a band tol / θ wide, wider than the cap,
   which the merge pairs as coincident. Where the sampled check decides, a piece of a longer closed loop
   stays a curve in a boolean's second try (`keep_pieces_of_longer_loops`, #39711): a seam can cut a cap's
-  worth off the tip of a loop of any length, and a point there leaves the rest of the loop open;
+  worth off the tip of a loop of any length, and a point there leaves the rest of the loop open.
+  A cap proved within the tolerance,
+  its middle on both faces, but cut by an edge of one of them (or not proved clear of their edges)
+  stays a crossing, and a boolean refused with it is tried once more with it as a touch
+  (`ContactReadings::closing_kept_caps`). A cap whose middle is off a face, as over a hole, or whose
+  height is not proved stays a crossing there too;
 - a degenerate curve (a touch point) is classified at its point on both faces and kept as a point when
   it is on or inside both;
 - every other curve is classified on each face (`curve_on_classify_mut`), with its UV curve when SSI
