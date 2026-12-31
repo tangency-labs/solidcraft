@@ -280,6 +280,40 @@ fn a_deleted_body_is_not_replaced_by_one_given_its_name() {
     assert_eq!((applied["selected"].as_u64(), applied["skipped"].as_u64()), (Some(2), Some(0)), "{applied}");
 }
 
+/// The bodies and placements a saved selection holds, read without selecting them, are those Select
+/// picks: a face is neither, a deleted component and a body whose name another one has now are gone.
+#[test]
+fn the_parts_of_a_saved_selection_are_the_bodies_and_placements_select_picks() {
+    let mut s = crate::session();
+    let placed = parts(&mut s);
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [60, 0, 0], "body_name": "Spare"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [70, 0, 0], "body_name": "Shim"}));
+    let items = json!([
+        {"type": "body", "name": "Shim"},
+        {"type": "occurrence", "path": [placed[0]]},
+        {"type": "face", "body": "Shim", "point": [72.0, 2.0, 4.0]},
+        {"type": "body", "name": "Board"},
+        {"type": "occurrence", "path": [placed[2]]},
+    ]);
+    run(&mut s, "named_selection.save", json!({"name": "Mixed", "items": items}));
+    let body = |name: &str| Sel::Body { name: name.into() };
+    let place = |k: usize| Sel::Occurrence { path: vec![placed[k]] };
+    run(&mut s, "select.set", json!({"items": [{"type": "body", "name": "Spare"}]}));
+    assert_eq!(s.named_selection_parts("Mixed"), [body("Shim"), place(0), body("Board"), place(2)]);
+    assert_eq!(s.selection, [body("Spare")], "reading selects nothing");
+    assert_eq!(s.named_selection_parts("No such name"), []);
+
+    let made_by = s.world_state().unwrap().body("Board").unwrap().feature;
+    run(&mut s, "timeline.delete", json!({"feature": made_by.to_string()}));
+    run(&mut s, "body.rename", json!({"body": "Spare", "name": "Board"}));
+    run(&mut s, "selection.delete", json!({"items": [{"type": "occurrence", "path": [placed[2]]}]}));
+    let left = s.named_selection_parts("Mixed");
+    assert_eq!(left, [body("Shim"), place(0)]);
+    run(&mut s, "named_selection.apply", json!({"selection": "Mixed"}));
+    s.selection.retain(|sel| !matches!(sel, Sel::Face { .. }));
+    assert_eq!(s.selection, left);
+}
+
 /// A saved pattern copy that a lower count removes, its name then given to another copy of the
 /// same pattern (made by the same feature): applying skips it rather than selecting that copy.
 /// Undo brings the copy back, and with it the selection.
