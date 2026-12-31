@@ -51,7 +51,7 @@ fn rip_edges(dev: &Development, panel: usize, joint: usize) -> Vec<Seg2> {
 /// A straight rip along a joint's anchors, `length` long, the sheet turning `turn` across it.
 fn rip_along(joint: &Joint, length: f64, turn: f64, lap: Lap) -> JointKind {
     let line = |a: &Anchor| vec![a.origin, a.origin + a.dir * length];
-    JointKind::Rip(Rip { edges: (line(&joint.a), line(&joint.b)), curves: (Vec::new(), Vec::new()), turns: vec![turn, turn], lap })
+    JointKind::Rip(Rip { edges: (line(&joint.a), line(&joint.b)), curves: (Vec::new(), Vec::new()), turns: vec![turn, turn], lap, source: None })
 }
 
 fn bend(angle: f64, datum: Datum, span: (f64, f64)) -> Bend {
@@ -968,7 +968,7 @@ fn half_round_sheet(exact: bool, lap: Lap) -> Sheet {
         joints: vec![Joint {
             a: Anchor { panel: 0, origin: Vec2::new(r, 23.0), dir: Vec2::new(-1.0, 0.0) },
             b: Anchor { panel: 1, origin: Vec2::ZERO, dir: Vec2::Y },
-            kind: JointKind::Rip(Rip { edges: (along, round), curves, turns: vec![-FRAC_PI_2; n], lap }),
+            kind: JointKind::Rip(Rip { edges: (along, round), curves, turns: vec![-FRAC_PI_2; n], lap, source: None }),
         }],
         corners: Vec::new(),
         cuts: Vec::new(),
@@ -1253,6 +1253,32 @@ fn a_free_end_follows_both_panels_outlines_through_the_bend() {
     // Leaving the plate's tangent line the end turns 9.30° off the side's slant.
     let turn = (0.75 * r / rn).det_atan() - (0.75f64).det_atan();
     assert!((turn.to_degrees() - 9.2992).abs() < 1e-3, "{}", turn.to_degrees());
+}
+
+/// A tapered end runs straight across the zone, from (−3, 4) on the plate's tangent line to
+/// (3, 4 − BA) on the flange's, whichever way the bend turns: one line, with no corner at the
+/// sharp's place mid-zone.
+#[test]
+fn a_tapered_free_end_runs_straight_across_the_zone() {
+    let ba = FRAC_PI_2 * (R + 0.44 * T);
+    for toward in [true, false] {
+        let mut sheet = slanted_bracket(Relief::Taper);
+        if let Some(Joint { kind: JointKind::Bend(b), .. }) = sheet.joints.first_mut() {
+            b.toward_material = toward;
+        }
+        let dev = match develop(&sheet, &[(0, Rigid2::IDENTITY)]) {
+            Ok(d) => d,
+            Err(e) => panic!("the bracket lays out (toward {toward}): {e:?}"),
+        };
+        let [zone] = dev.zones.as_slice() else { panic!("one zone: {dev:?}") };
+        // Turned away from the material the setback is R, not R + T.
+        let near_y = if toward { R + T } else { R };
+        let (from, to) = (Vec2::new(-3.0, near_y), Vec2::new(3.0, near_y - ba));
+        let ends: Vec<&Seg2> = zone.region.outer.segs.iter().filter(|s| s.start().x < 50.0 && s.end().x < 50.0).collect();
+        let [Seg2::Line { a, b }] = ends.as_slice() else { panic!("one line at the start (toward {toward}): {ends:?}") };
+        let (hi, lo) = if a.y > b.y { (a, b) } else { (b, a) };
+        assert!(hi.dist(from) < 1e-9 && lo.dist(to) < 1e-9, "toward {toward}: {hi:?} to {lo:?}");
+    }
 }
 
 /// The bracket of [`slanted_bracket`] with its plate's slanted side made a slit's, as where a

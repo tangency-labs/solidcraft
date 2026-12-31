@@ -1892,15 +1892,40 @@ impl crate::intersect::point_class::ClassGeometry<crate::topology::brep_cache::C
     }
 }
 
+/// (Not upstream, #42971) What [`is_inner_shell_of`] works out of a whole B-rep, kept from one
+/// question to the next: the search trees its rays walk, the length of a ray and whether the
+/// outer shell asked last is closed. Upstream keeps the trees on the B-rep
+/// (`SmSAGObject::CacheMakeOrValidate`). Good for one B-rep while its faces, edges and vertices
+/// stay as they are; the order of a region's shells may change, and so may the UV trim curves,
+/// which a solve makes where they are missing.
+pub struct NestingRays {
+    query: crate::query::brep::BrepQuery<'static>,
+    size: Option<f64>,
+    closed: Option<(ShellId, bool)>,
+}
+
+impl NestingRays {
+    /// For the shells of `b`. The trees are built for the first ray.
+    pub fn new(b: &Brep) -> Self {
+        Self {
+            query: crate::query::brep::BrepQuery::of_brep(b),
+            size: None,
+            closed: None,
+        }
+    }
+}
+
 /// `SmTopologySolver::BrepCurveSolve(pBrep, line, line.GetNaturalInterval(),
-/// SM_SO_INTERSECT, SM_SR_ALL, tol, 0.0, NULL, solutions)` on the B-rep's own cache.
+/// SM_SO_INTERSECT, SM_SR_ALL, tol, 0.0, NULL, solutions)` on the B-rep's own cache, which
+/// `query` keeps.
 fn ray_brep_solve(
     k: &Kernel,
     b: &mut Brep,
+    query: &crate::query::brep::BrepQuery<'_>,
     line: &crate::curve::curve::Curve,
     tol: f64,
 ) -> Result<crate::geom::solution_array::SolutionArray<crate::topology::brep_cache::CacheObject>> {
-    ray_brep_solve_counted(k, b, line, tol).map(|(solutions, _)| solutions)
+    ray_brep_solve_counted(k, b, query, line, tol).map(|(solutions, _)| solutions)
 }
 
 /// The solutions of a ray and how many object pairs the solve's local solvers solved
@@ -1915,6 +1940,7 @@ type RaySolve = (
 fn ray_brep_solve_counted(
     k: &Kernel,
     b: &mut Brep,
+    query: &crate::query::brep::BrepQuery<'_>,
     line: &crate::curve::curve::Curve,
     tol: f64,
 ) -> Result<RaySolve> {
@@ -1924,7 +1950,6 @@ fn ray_brep_solve_counted(
     use crate::intersect::topology_solver::p1::{CurveRef, TopologySolver};
     use crate::intersect::topology_solver::p2::TopologySolveOptions;
     use crate::topology::brep_cache::CacheObject;
-    let query = crate::query::brep::BrepQuery::of_brep(b);
     let cache = query.cache(k, b)?;
     let identity = query.effective_identity();
     let objects = crate::query::brep::LiveBrepObjects::new(b, &identity, Some(cache))?;
@@ -1965,6 +1990,44 @@ fn limit_crossing<O>(
         .iter()
         .skip(usize::from(start_kept))
         .any(|s| s.limit_root)
+}
+
+/// (Not upstream, SolidCraft#39525) Whether `start`, a point of face `f`, stands on a sliver:
+/// another face crosses the line through it along `direction` within
+/// [`NEAR_START`](crate::topology::topology_traverser::NEAR_START) tolerances of `f`, on either
+/// side. Two such faces may stand on the wrong side of each other, and a ray from between them
+/// then counts one shell too many or too few. A line that cannot be solved is on none.
+fn starts_on_sliver(
+    k: &Kernel,
+    b: &mut Brep,
+    query: &crate::query::brep::BrepQuery<'_>,
+    f: crate::FaceId,
+    start: crate::math::Vec3,
+    direction: crate::math::Vec3,
+    tol: f64,
+) -> Result<bool> {
+    use crate::curve::curve::Curve;
+    use crate::curve::line::{BoundedLineOptions, Line};
+    use crate::topology::brep_cache::CacheObject;
+    let reach = crate::topology::topology_traverser::NEAR_START * b.face(f)?.tolerance;
+    let line = Curve::from(Line::bounded(
+        start,
+        direction,
+        &crate::geom::extent1d::Extent1d::from_min_max(-reach, reach),
+        &BoundedLineOptions {
+            scale: 1.0,
+            dim: 3,
+            ..BoundedLineOptions::default()
+        },
+    ));
+    let Checked::Value(crossings) = checked(ray_brep_solve(k, b, query, &line, tol))? else {
+        return Ok(false);
+    };
+    Ok(crossings
+        .as_slice()
+        .iter()
+        .filter_map(|s| s.objects.get(1).copied().flatten())
+        .any(|o| matches!(o, CacheObject::Face(other) | CacheObject::Surface(other) if other != f)))
 }
 
 /// When a ray crosses two faces of disjoint shells whose separation along the ray exceeds
@@ -2094,7 +2157,9 @@ pub fn is_inner_shell_of_tri(
 /// (ND-1), against the whole B-rep; the first ray whose crossings are
 /// all simple face crossings decides, by the stack of shells it exits and enters. (Not
 /// upstream) A ray with a crossing past its start that is a limit root decides nothing, and
-/// the next sample is tried.
+/// the next sample is tried. (Not upstream, SolidCraft#39525) A face use's ray that starts close
+/// to another face ([`starts_on_sliver`]) answers only where no other ray does, as in
+/// [`crate::topology::topology_traverser::is_inner_shell`].
 /// Returns [`SM_TRUE`], [`SM_FALSE`] or [`SM_UNSURE`] (no ray decided).
 ///
 /// The random directions and the face samples' dithers come from one generator the call
@@ -2116,13 +2181,52 @@ pub fn is_inner_shell_of_tri(
 /// [`SolidError::NotFound`] for a dangling id; [`SolidError::InvalidInput`] where
 /// upstream dereferences null (a wire shell without edge or edge curve, a vertex shell
 /// without vertex, a crossing face without surface or face uses); the errors upstream
-/// does not ignore; an [`SolidError::Unported`] or cancelled call always propagates.
-#[allow(clippy::too_many_lines)] // one upstream routine
+/// does not ignore; an [`SolidError::Unported`] or cancelled call propagates. None but a
+/// cancelled call does once a ray that starts on a sliver has answered: that answer stands.
 pub fn is_inner_shell_of(
     k: &mut Kernel,
     b: &mut Brep,
     id: ShellId,
     outer: Option<ShellId>,
+) -> Result<i32> {
+    let mut rays = NestingRays::new(b);
+    is_inner_shell_of_kept(k, b, id, outer, &mut rays)
+}
+
+/// [`is_inner_shell_of`] for a caller that asks it of several shells of `b`: `rays` keeps what
+/// it needs of the whole B-rep, so that is worked out once and not for every ray.
+///
+/// # Errors
+///
+/// Those of [`is_inner_shell_of`].
+pub fn is_inner_shell_of_kept(
+    k: &mut Kernel,
+    b: &mut Brep,
+    id: ShellId,
+    outer: Option<ShellId>,
+    rays: &mut NestingRays,
+) -> Result<i32> {
+    // the first answer of a ray that starts on a sliver
+    let mut doubtful = None;
+    let asked = is_inner_shell_of_holding(k, b, id, outer, rays, &mut doubtful);
+    // a held answer stands where a later face's sample, ray or crossing fails: without the
+    // sliver's rays put last it was the answer, and no later face was asked
+    match (asked, doubtful) {
+        (Ok(SM_UNSURE), Some(held)) => Ok(held),
+        (Err(e), Some(held)) if !e.is_cancelled() => Ok(held),
+        (asked, _) => asked,
+    }
+}
+
+/// [`is_inner_shell_of`], with the answer of a ray that starts on a sliver left in `doubtful`.
+#[allow(clippy::too_many_lines)] // one upstream routine
+fn is_inner_shell_of_holding(
+    k: &mut Kernel,
+    b: &mut Brep,
+    id: ShellId,
+    outer: Option<ShellId>,
+    rays: &mut NestingRays,
+    doubtful: &mut Option<i32>,
 ) -> Result<i32> {
     use crate::curve::curve::Curve;
     use crate::curve::line::{BoundedLineOptions, Line};
@@ -2139,7 +2243,12 @@ pub fn is_inner_shell_of(
 
     // check state - if given pOptOuterShell needs to be a Faceuse_TYPE shell that is
     // closed
-    if let Some(outer) = outer {
+    let kept = |outer| rays.closed.filter(|(shell, _)| *shell == outer);
+    if let Some((_, is_closed)) = outer.and_then(kept) {
+        if !is_closed {
+            return Ok(SM_FALSE);
+        }
+    } else if let Some(outer) = outer {
         let mut is_closed = false;
         let outer_shell = b.shell(outer)?;
         if outer_shell.is_faceuse_shell() {
@@ -2168,26 +2277,31 @@ pub fn is_inner_shell_of(
                 Checked::Decides => return Ok(SM_UNSURE),
             }
         }
+        rays.closed = Some((outer, is_closed));
         if !is_closed {
             return Ok(SM_FALSE);
         }
     }
 
     // get size based on Approx Brep bounding box
-    let bbox = checked(qbrep::calculate_bounding_box(
-        k,
-        &mut *b,
-        BoundingBoxOptions {
-            approx: true,
-            ..BoundingBoxOptions::default()
-        },
-    ))?;
-    let mut bbox = match bbox {
-        Checked::Value(x) => x,
-        Checked::Decides => return Ok(SM_UNSURE),
+    let size = if let Some(size) = rays.size {
+        size
+    } else {
+        let bbox = checked(qbrep::calculate_bounding_box(
+            k,
+            &mut *b,
+            BoundingBoxOptions {
+                approx: true,
+                ..BoundingBoxOptions::default()
+            },
+        ))?;
+        let mut bbox = match bbox {
+            Checked::Value(x) => x,
+            Checked::Decides => return Ok(SM_UNSURE),
+        };
+        bbox.expand_absolute(1.0);
+        *rays.size.insert(2.0 * bbox.size().length())
     };
-    bbox.expand_absolute(1.0);
-    let size = 2.0 * bbox.size().length();
     let tol = EFF_ZERO * (1.0 + size);
 
     // search the faceuses of the shells for likely ray casts (those that hit only faces)
@@ -2207,10 +2321,13 @@ pub fn is_inner_shell_of(
     let cnt = if is_fu_shell { inner_faceuses.len() } else { 1 };
     let mut smp_pv: Vec<Vec3> = Vec::new();
     let mut ii = 0;
-    while ii < cnt && !found_solution {
+    // (a held answer of a sliver's ray stops nothing: a later face's ray may decide)
+    while ii < cnt && (!found_solution || doubtful.is_some()) {
         k.check_cancelled(OP_ISO)?;
         // sPV[0,2,4,...] = point to start ray for each SmpPoint,
         // sPV[1,3,5,...] = direction to run ray for each SmpPoint
+        // the face the rays start on
+        let mut source = None;
         if is_fu_shell {
             let fu = *inner_faceuses
                 .get(ii)
@@ -2220,6 +2337,7 @@ pub fn is_inner_shell_of(
                 fu_rec.face.ok_or_else(|| null("face use without face"))?,
                 fu_rec.orientation,
             );
+            source = Some(f);
             // SmFaceuse::GetPointsInFace (which resets its outputs first; a failure
             // here leaves them empty)
             let r = crate::topology::face::p2::points_in_face_drawing(k, b, f, smp_cnt, &mut rng);
@@ -2311,7 +2429,7 @@ pub fn is_inner_shell_of(
             ));
 
             // intersect line with Brep
-            let mut solutions = match checked(ray_brep_solve(k, b, &line, tol))? {
+            let mut solutions = match checked(ray_brep_solve(k, b, &rays.query, &line, tol))? {
                 Checked::Value(s) => s,
                 Checked::Decides => continue,
             };
@@ -2410,14 +2528,9 @@ pub fn is_inner_shell_of(
                 }
             }
 
-            // when the CurveClassification has only one interval then the ray moved into
-            // the infinite region and sailed on out into space - we're done
-            if curve_class.size() == 1 {
-                // shell is an inner shell of the infinite region
-                return Ok(if outer.is_none() { SM_TRUE } else { SM_FALSE });
-            }
-
-            // classify by the unbalanced ray/shell crossings
+            // classify by the unbalanced ray/shell crossings: none when the CurveClassification
+            // has only one interval, as the ray then moved into the infinite region and sailed
+            // on out into space
             let mut shell_stack: Vec<Option<ShellId>> = Vec::new();
 
             // for every classification but the first - it starts on the current faceuse
@@ -2486,30 +2599,29 @@ pub fn is_inner_shell_of(
                 }
             }
 
-            // check the stack to pick the return value
-            if shell_stack.is_empty() {
-                // this is an inner shell of the infinite region
-                return Ok(if outer.is_none() { SM_TRUE } else { SM_FALSE });
-            }
-
-            // when pOptOuterShell == NULL we were testing for an infinite region inner
-            // shell
-            let Some(outer) = outer else {
-                return Ok(SM_FALSE);
-            };
-
-            // when pOptOuterShell == sShellStack[0] then this was an inner shell of the
+            // the stack picks the return value: empty, this is an inner shell of the infinite
+            // region; when pOptOuterShell == sShellStack[0] then this was an inner shell of the
             // given outer shell
-            return Ok(if shell_stack.first().copied().flatten() == Some(outer) {
-                SM_TRUE
-            } else {
-                SM_FALSE
-            });
+            let inside = match (shell_stack.first(), outer) {
+                (None, outer) => outer.is_none(),
+                (Some(first), Some(outer)) => *first == Some(outer),
+                (Some(_), None) => false,
+            };
+            let answer = if inside { SM_TRUE } else { SM_FALSE };
+            if let Some(f) = source {
+                if starts_on_sliver(k, b, &rays.query, f, line_pnt, line_vec, tol)? {
+                    *doubtful = doubtful.or(Some(answer));
+                    found_solution = false;
+                    continue;
+                }
+            }
+            return Ok(answer);
         }
         ii += 1;
     }
 
-    // arrive here when no candidate ray produced a simple set of intersections
+    // arrive here when no candidate ray produced a simple set of intersections, but for those
+    // that start on a sliver
     Ok(SM_UNSURE)
 }
 
@@ -2517,6 +2629,81 @@ pub fn is_inner_shell_of(
 mod tests {
     use super::*;
     use crate::topology::Faceuse;
+
+    /// The super module's `ray_brep_solve_counted` on a new cache of `b`.
+    fn ray_brep_solve_counted(
+        k: &Kernel,
+        b: &mut Brep,
+        line: &crate::curve::curve::Curve,
+        tol: f64,
+    ) -> Result<RaySolve> {
+        let query = crate::query::brep::BrepQuery::of_brep(b);
+        super::ray_brep_solve_counted(k, b, &query, line, tol)
+    }
+
+    /// The super module's `ray_brep_solve` on a new cache of `b`.
+    fn ray_brep_solve(
+        k: &Kernel,
+        b: &mut Brep,
+        line: &crate::curve::curve::Curve,
+        tol: f64,
+    ) -> Result<crate::geom::solution_array::SolutionArray<crate::topology::brep_cache::CacheObject>>
+    {
+        ray_brep_solve_counted(k, b, line, tol).map(|(solutions, _)| solutions)
+    }
+
+    /// #42971: a block with three hollows (a box, a ball and a box with a loose box in it),
+    /// every pair of its shells asked both ways and against the infinite region. One
+    /// `NestingRays` for all questions answers each as new ones for each question do, also after
+    /// a region's shells are listed in another order, and the trees are those of the first ray.
+    #[test]
+    fn kept_nesting_rays_answer_as_new_ones() {
+        use crate::boolean::api_brep::{boolean_difference, boolean_union};
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::{create_box, create_sphere};
+        for size in [30.0, 100.0, 400.0] {
+            let mut k = Kernel::default();
+            let at = |x: f64, y: f64, z: f64| Point3::new(x, y, z) * (size / 10.0);
+            let cube = |k: &mut Kernel, p, d: f64| {
+                let d = d * size / 10.0;
+                create_box(k, p, d, d, d).unwrap()
+            };
+            let mut b = cube(&mut k, Point3::ZERO, 10.0);
+            let hollow = cube(&mut k, at(1.0, 1.0, 1.0), 2.0);
+            b = boolean_difference(&mut k, b, hollow).unwrap();
+            let ball = create_sphere(&mut k, at(7.0, 7.0, 7.0), 0.15 * size).unwrap();
+            b = boolean_difference(&mut k, b, ball).unwrap();
+            let room = cube(&mut k, at(5.0, 1.0, 1.0), 3.0);
+            b = boolean_difference(&mut k, b, room).unwrap();
+            let loose = cube(&mut k, at(6.0, 2.0, 2.0), 1.0);
+            b = boolean_union(&mut k, b, loose).unwrap();
+
+            let shells = crate::topology::brep::p1::shells(&mut k, &b, None).unwrap();
+            assert!(shells.len() >= 5, "{} shells", shells.len());
+            let mut rays = NestingRays::new(&b);
+            let (mut inside, mut trees) = (0, None);
+            for round in 0..2 {
+                for &s in &shells {
+                    for outer in std::iter::once(None).chain(shells.iter().copied().map(Some)) {
+                        if outer == Some(s) {
+                            continue;
+                        }
+                        let new = is_inner_shell_of(&mut k, &mut b, s, outer).unwrap();
+                        let kept =
+                            is_inner_shell_of_kept(&mut k, &mut b, s, outer, &mut rays).unwrap();
+                        assert_eq!(kept, new, "size {size}, shell {s:?} in {outer:?}");
+                        inside += u32::from(outer.is_some() && new == SM_TRUE);
+                    }
+                }
+                let now = std::ptr::from_ref(rays.query.cache(&k, &b).unwrap());
+                assert_eq!(*trees.get_or_insert(now), now, "round {round}");
+                for r in crate::topology::brep::p1::regions(&b, None).unwrap() {
+                    b.region_mut(r).unwrap().shells.reverse();
+                }
+            }
+            assert!(inside >= 8, "{inside} answers inside");
+        }
+    }
 
     /// A ray of `is_inner_shell_of` decides nothing when a crossing past its start is a
     /// limit root. Its start is the first solution where it is kept (a face use shell's
