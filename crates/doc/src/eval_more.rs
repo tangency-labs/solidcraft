@@ -1541,6 +1541,9 @@ fn rib_tool(
     // goes on by that much wherever that is in the wall at both of the rib's faces, from the
     // curve's end down into the floor, so no sliver of air is left at its corners (#29931).
     const PARTS: usize = 16;
+    // The most stretches a ray from the edge's own end meets at a corner of the part, one for each
+    // face there and the wall's own.
+    const CORNER_STRETCHES: usize = 4;
     // Whether the end's edge, `h` long, can go on by `run` from its point `p`: into the wall it
     // is on, not another one past a gap, and in it at both of the rib's faces.
     let runs_on = |p: Vec2, dir: Vec2, h: f64, run: Vec2| -> Result<bool> {
@@ -1571,15 +1574,33 @@ fn rib_tool(
         Ok(Some((p + dir * d, far)))
     };
     // Whether the line between two points the runs on ended at lies in the body. The first may be the
-    // edge's own end (at 0 along it), which is on the wall's face only to a hair.
+    // edge's own end (at 0 along it), which is on the wall's face only to a hair. Where that is at a
+    // corner of the part, the ray passes the corner within its tolerance and first meets a stretch
+    // of the body far shorter than `nudge` that ends where the wall itself begins: such stretches are
+    // passed over, each next one beginning within `nudge` of it. A stretch any longer has to go all
+    // the way, so what lies past a gap is never joined.
     let joined = |a: (f64, Vec2), b: (f64, Vec2)| -> Result<bool> {
         let l = a.1.dist(b.1);
         if l <= nudge {
             return Ok(true);
         }
         let (_, way) = cad_geom::vec_geom::end_directions(&[a.1, b.1], chord);
-        let slack = if a.0 <= 0.0 { nudge.max(0.05 * t) } else { nudge };
-        Ok(entry(a.1, way, l, 0.0)?.is_some_and(|(from, out)| from <= slack && out >= l - nudge))
+        let own_end = a.0 <= 0.0;
+        let (mut gone, mut slack) = (0.0, if own_end { nudge.max(0.05 * t) } else { nudge });
+        for _ in 0..CORNER_STRETCHES {
+            let Some((from, out)) = entry(a.1 + way * gone, way, l - gone, 0.0)? else { return Ok(false) };
+            if from > slack {
+                return Ok(false);
+            }
+            if gone + out >= l - nudge {
+                return Ok(true);
+            }
+            if !own_end || gone + out > nudge {
+                return Ok(false);
+            }
+            (gone, slack) = (gone + out, nudge);
+        }
+        Ok(false)
     };
     // The points along the wall beside the edge from `at` to `at + n * h`, each with how far along the
     // edge its run on starts, from the curve's side to the floor's, where the curve goes into that wall, or a wall on both sides of the curves ends on it.
