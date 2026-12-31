@@ -770,13 +770,13 @@ fn a_surface_a_trimmed_surface_points_at_is_not_a_root() {
 }
 
 /// A B-spline that is only the base of an offset surface (140, SURFACE in parameter 5) is not a
-/// root: it is not imported as an untrimmed face of its own.
+/// root: it is not imported as an untrimmed face of its own. The offset is, so the area is one
+/// patch's, not two.
 #[test]
 fn a_surface_an_offset_surface_points_at_is_not_a_root() {
     let ents = vec![bilinear_patch([0.0; 3], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]), (140, 0, "0,0,1,2,1".into())];
-    if let Ok(imp) = iges_import(&iges_file(&ents)) {
-        assert!(imported_area(&imp) < 1e-9, "the offset's base was imported: area {}", imported_area(&imp));
-    }
+    let imp = iges_import(&iges_file(&ents)).unwrap();
+    assert!(rel(imported_area(&imp), 100.0) < 1e-9, "the offset's base was imported too: area {}", imported_area(&imp));
 }
 
 /// A root surface of a kind the reader cannot take on its own is named in a warning.
@@ -1412,6 +1412,14 @@ fn separate_named_surfaces_keep_their_names() {
     ];
     let imp = iges_import(&iges_file(&ents)).unwrap();
     assert_eq!(imp.bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Sheer"]);
+    // An offset surface named by a property after its indicator, distance and base.
+    let ents = vec![
+        bilinear_patch([0.0; 3], [20.0, 0.0, 0.0], [20.0, 20.0, 0.0], [0.0, 20.0, 0.0]),
+        (140, 0, "0,0,1,2.,1,0,1,5".into()),
+        (406, 15, "1,4HSkin".into()),
+    ];
+    let imp = iges_import(&iges_file(&ents)).unwrap();
+    assert_eq!(imp.bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Skin"]);
     // The same two named alike take that name.
     let ents = vec![(t, form, format!("{a},0,1,5")), (t, form, format!("{b},0,1,5")), (406, 15, "1,5HPanel".into())];
     let imp = iges_import(&iges_file(&ents)).unwrap();
@@ -1689,4 +1697,105 @@ fn a_part_in_metres_that_can_be_measured_gets_no_size_warning() {
     let m = measure(&imp.bodies[0].body).unwrap();
     assert!(m.volume.is_finite() && rel(m.volume, 1e12) < 1e-6, "{}", m.volume);
     assert!(!imp.warnings.iter().any(|w| w.contains("too large")), "{:?}", imp.warnings);
+}
+
+/// An offset surface (140) of a flat 20 mm square B-spline (natural normal +z) by D = 2 is one
+/// 400 mm² face at z = 2 (#34069); by D = -2 at z = -2. IGES 5.3 §4.30: O = S + D N, N the unit
+/// natural normal; the offset indicator (here pointing the other way) takes no part.
+#[test]
+fn an_offset_of_a_flat_patch_is_the_patch_moved_along_its_normal() {
+    for (params, z) in [("0,0,1,2.,1", 2.0), ("0,0,1,-2.,1", -2.0), ("0,0,-1,2.,1", 2.0)] {
+        let ents = vec![bilinear_patch([0.0; 3], [20.0, 0.0, 0.0], [20.0, 20.0, 0.0], [0.0, 20.0, 0.0]), (140, 0, params.into())];
+        let imp = iges_import(&iges_file(&ents)).unwrap();
+        assert!(!imp.warnings.iter().any(|w| w.contains("not read")), "{params}: {:?}", imp.warnings);
+        let (area, z0, z1) = area_and_z(&imp);
+        assert!(rel(area, 400.0) < 1e-9, "{params}: area {area}");
+        assert!((z0 - z).abs() < 1e-9 && (z1 - z).abs() < 1e-9, "{params}: z from {z0} to {z1}");
+    }
+}
+
+/// A trimmed surface (144) over an offset surface is bounded by the file's own trim curves, here
+/// on the offset plane z = 2, and over a curved (twisted) base too, where an untrimmed offset is
+/// refused with a warning: its natural edges would be offset curves.
+#[test]
+fn a_trimmed_offset_uses_its_curves_and_a_bare_curved_offset_is_refused() {
+    let mut ents: Vec<(i64, i64, String)> =
+        vec![bilinear_patch([0.0; 3], [20.0, 0.0, 0.0], [20.0, 20.0, 0.0], [0.0, 20.0, 0.0]), (140, 0, "0,0,1,2.,1".into())];
+    let outer = trim_loop(
+        &mut ents,
+        3,
+        &[[5.0, 5.0, 2.0], [15.0, 5.0, 2.0], [15.0, 15.0, 2.0], [5.0, 15.0, 2.0]],
+        &[[0.25, 0.25], [0.75, 0.25], [0.75, 0.75], [0.25, 0.75]],
+        &[],
+    );
+    ents.push((144, 0, format!("3,1,0,{outer}")));
+    let imp = iges_import(&iges_file(&ents)).unwrap();
+    let (area, z0, z1) = area_and_z(&imp);
+    assert!(rel(area, 100.0) < 1e-9, "area {area}");
+    assert!((z0 - 2.0).abs() < 1e-9 && (z1 - 2.0).abs() < 1e-9, "z from {z0} to {z1}");
+
+    let ents = vec![bilinear_patch([0.0; 3], [20.0, 0.0, 0.0], [20.0, 20.0, 5.0], [0.0, 20.0, 0.0]), (140, 0, "0,0,1,2.,1".into())];
+    let warnings = match iges_import(&iges_file(&ents)) {
+        Ok(imp) => imp.warnings,
+        Err(e) => vec![e.to_string()],
+    };
+    assert!(warnings.iter().any(|w| w.contains("DE 3 (type 140 form 0)") && w.contains("planar base")), "{warnings:?}");
+}
+
+/// An offset (140) by 2 of a quarter cylinder of radius 10 written as a tabulated cylinder
+/// (122: a 90° arc swept 5 mm up z, natural normal outwards), placed by a mirror in x, is the
+/// mirrored quarter of radius 12: the trimmed surface bounded by curves at radius 12 is one face
+/// of area π/2 · 12 · 5. The mirror turns the base's natural normal, so the distance keeps the
+/// file's side only with its sign changed (#34069 review).
+#[test]
+fn an_offset_of_a_mirrored_tabulated_cylinder_goes_outwards() {
+    let ents: Vec<(i64, i64, String, i64)> = vec![
+        (100, 0, "0.,0.,0.,10.,0.,0.,10.".into(), 0),
+        (122, 0, "1,10.,0.,5.".into(), 0),
+        (124, 0, "-1.,0.,0.,0.,0.,1.,0.,0.,0.,0.,1.,0.".into(), 0),
+        (140, 0, "0,0,1,2.,3".into(), 5),
+        (100, 0, "0.,0.,0.,0.,12.,-12.,0.".into(), 0),
+        (110, 0, "-12.,0.,0.,-12.,0.,5.".into(), 0),
+        (100, 0, "5.,0.,0.,0.,12.,-12.,0.".into(), 0),
+        (110, 0, "0.,12.,5.,0.,12.,0.".into(), 0),
+        (102, 0, "4,9,11,13,15".into(), 0),
+        (142, 0, "0,7,0,17,2".into(), 0),
+        (144, 0, "7,1,0,19".into(), 0),
+    ];
+    let imp = iges_import(&iges_file_placed(&ents)).unwrap();
+    let (area, z0, z1) = area_and_z(&imp);
+    let quarter = std::f64::consts::FRAC_PI_2 * 12.0 * 5.0;
+    assert!(rel(area, quarter) < 1e-6, "area {area}, not {quarter}: {:?}", imp.warnings);
+    assert!(z0.abs() < 1e-9 && (z1 - 5.0).abs() < 1e-9, "z from {z0} to {z1}");
+}
+
+/// An offset surface that is its own base, the offset of another offset (two that are each
+/// other's base included), over a base that is missing, or by a distance that puts it out of
+/// range is refused with a warning that names it, never a panic or an unbounded recursion. With
+/// nothing read, the import's error names the first warning.
+#[test]
+fn an_offset_surface_with_a_bad_base_is_refused() {
+    let patch = || bilinear_patch([0.0; 3], [20.0, 0.0, 0.0], [20.0, 20.0, 0.0], [0.0, 20.0, 0.0]);
+    let cases: [(Vec<(i64, i64, String)>, &[&str]); 5] = [
+        (vec![(140, 0, "0,0,1,2.,1".to_string())], &["DE 1 (type 140 form 0)"]),
+        (vec![(140, 0, "0,0,1,2.,3".to_string()), (140, 0, "0,0,1,2.,1".to_string())], &["DE 1 (type 140 form 0)"]),
+        (vec![patch(), (140, 0, "0,0,1,2.,1".to_string()), (140, 0, "0,0,1,2.,3".to_string())], &["DE 5 (type 140 form 0)"]),
+        (vec![(140, 0, "0,0,1,2.,999".to_string())], &["DE 1 (type 140 form 0)"]),
+        // Read as written, then refused where its face is made: its points are out of range.
+        (vec![patch(), (140, 0, "0,0,1,1e308,1".to_string())], &["out of range"]),
+    ];
+    for (ents, named) in cases {
+        let r = std::panic::catch_unwind(|| iges_import(&iges_file(&ents)));
+        let Ok(r) = r else { panic!("panicked on {ents:?}") };
+        let warnings = match r {
+            Ok(imp) => {
+                assert!(imp.bodies.is_empty(), "{ents:?}: {:?}", imp.warnings);
+                imp.warnings
+            }
+            Err(e) => vec![e.to_string()],
+        };
+        for name in named {
+            assert!(warnings.iter().any(|w| w.contains(name)), "{ents:?}: {name} not in {warnings:?}");
+        }
+    }
 }
