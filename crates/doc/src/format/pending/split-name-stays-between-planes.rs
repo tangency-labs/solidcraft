@@ -13,4 +13,5 @@
 //!
 //! An older design has the first entry alone. It opens with the names it was saved with, and the sides of the
 //! piece that has the name are stored before the design is first edited, so no step is needed. The last release
-//! reads the first entry only, and names the pieces by it as before.
+//! opens a design that has these entries with a warning about the newer format. It reads the first entry only, and
+//! names the pieces by it as before.
