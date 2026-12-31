@@ -6001,7 +6001,8 @@ fn chamfers_of_a_slanted_end_take_the_corner_a_rounded_slope_left() {
                 let (_, brep) = kernel_copy(&b);
                 let (made, shells) = (brep.face_list().len(), brep.shells().len());
                 let valid = b.check(CheckLevel::All).unwrap().is_valid();
-                if (taken - want).abs() > 1e-5 * want || made != faces || shells != solid || !valid {
+                if (taken - want).abs() > 1e-5 * want || made != faces || shells != solid || !valid
+                {
                     wrong.push(format!(
                         "{what}: {taken:.6} for {want:.6}, {made} faces for {faces}, \
                          {shells} shells for {solid}, valid {valid}"
