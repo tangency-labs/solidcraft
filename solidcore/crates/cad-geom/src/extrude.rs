@@ -166,14 +166,14 @@ pub fn wall_samples(path: &[Vec2], width: f64, normal: bool) -> (f64, Vec<Vec2>)
 /// The points `half` to each side of every station of a wall, across its path: where a wall
 /// along the sketch normal looks beside an opening under its line.
 pub fn wall_side_samples(stations: &[Vec2], half: f64) -> Vec<[Vec2; 2]> {
-    let last = stations.len().saturating_sub(1);
+    let before = stations.first().into_iter().chain(stations);
+    let after = stations.iter().skip(1).chain(stations.last());
     stations
         .iter()
-        .enumerate()
-        .map(|(i, &q)| {
-            let (before, after) = (stations[i.saturating_sub(1)], stations[(i + 1).min(last)]);
-            let across =
-                Vec2Geom::normalized(after - before).map_or(Vec2::default(), |d| d.perp() * half);
+        .zip(before.zip(after))
+        .map(|(&q, (&before, &after))| {
+            let across = Vec2Geom::normalized(after - before)
+                .map_or_else(Vec2::default, |d| d.perp() * half);
             [q + across, q - across]
         })
         .collect()
