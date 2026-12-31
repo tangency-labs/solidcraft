@@ -1,0 +1,61 @@
+{
+  "en": {
+    "forms.join.angle_range": "Enter an angle from 0 to 90 degrees.",
+    "forms.join.help": "Joins neighboring triangles two by two into four-sided faces: the selected ones, or all of them when nothing is selected. The flattest pairs that come nearest to a rectangle go first. Triangles that meet at a larger angle than this stay apart, and so do triangles on two sides of a crease. Nor are two joined that would make a corner below 20° or above 160°. No point moves.",
+    "forms.join.join_triangles": "Join triangles",
+    "forms.join.result": "New four-sided faces: {faces}. Triangles left: {left}.",
+    "forms.join.triangles_required": "Join triangles needs faces with three sides: select some, or nothing for the whole Form."
+  },
+  "en-GB": {
+    "forms.join.help": "Joins neighbouring triangles two by two into four-sided faces: the selected ones, or all of them when nothing is selected. The flattest pairs that come nearest to a rectangle go first. Triangles that meet at a larger angle than this stay apart, and so do triangles on two sides of a crease. Nor are two joined that would make a corner below 20° or above 160°. No point moves."
+  },
+  "de": {
+    "forms.join.angle_range": "Geben Sie einen Winkel von 0 bis 90 Grad ein.",
+    "forms.join.help": "Verbindet benachbarte Dreiecke zu zweit zu vierseitigen Flächen: die ausgewählten oder alle, wenn nichts ausgewählt ist. Die flachsten Paare, die einem Rechteck am nächsten kommen, sind zuerst an der Reihe. Dreiecke, die in einem größeren Winkel als diesem aneinanderstoßen, bleiben getrennt, ebenso Dreiecke zu beiden Seiten eines Knicks. Auch zwei, die eine Ecke unter 20° oder über 160° ergäben, werden nicht verbunden. Kein Punkt bewegt sich.",
+    "forms.join.join_triangles": "Dreiecke verbinden",
+    "forms.join.result": "Neue vierseitige Flächen: {faces}. Übrige Dreiecke: {left}.",
+    "forms.join.triangles_required": "„Dreiecke verbinden“ braucht Flächen mit drei Seiten: Wählen Sie einige aus, oder nichts für die ganze Form."
+  },
+  "ar": {
+    "forms.join.angle_range": "أدخل زاوية من 0 إلى 90 درجة.",
+    "forms.join.help": "يضم كل مثلثين متجاورين في وجه رباعي الأضلاع: المثلثات المحددة، أو جميعها إذا لم يُحدد شيء. تأتي أولًا الأزواج الأكثر استواءً والأقرب إلى المستطيل. تبقى المثلثات التي تلتقي بزاوية أكبر من هذه منفصلة، وكذلك المثلثات على جانبي ثنية. ولا يُضم مثلثان ينتج عنهما ركن أصغر من 20° أو أكبر من 160°. لا تتحرك أي نقطة.",
+    "forms.join.join_triangles": "ضم المثلثات",
+    "forms.join.result": "أوجه رباعية جديدة: {faces}. مثلثات متبقية: {left}.",
+    "forms.join.triangles_required": "يحتاج ضم المثلثات إلى أوجه ثلاثية الأضلاع: حدد بعضها، أو لا تحدد شيئًا لاستخدام الشكل كله."
+  },
+  "he": {
+    "forms.join.angle_range": "הזינו זווית מ־0 עד 90 מעלות.",
+    "forms.join.help": "מאחד משולשים שכנים, שניים שניים, לפאות בעלות ארבע צלעות: את הנבחרים, או את כולם כשלא נבחר דבר. הזוגות השטוחים ביותר והקרובים ביותר למלבן מאוחדים ראשונים. משולשים שנפגשים בזווית גדולה מזו נשארים נפרדים, וכך גם משולשים משני צדי קפל. גם שניים שהיו יוצרים פינה קטנה מ־20° או גדולה מ־160° אינם מאוחדים. שום נקודה אינה זזה.",
+    "forms.join.join_triangles": "איחוד משולשים",
+    "forms.join.result": "פאות חדשות בעלות ארבע צלעות: {faces}. משולשים שנותרו: {left}.",
+    "forms.join.triangles_required": "איחוד משולשים זקוק לפאות בעלות שלוש צלעות: בחרו כמה מהן, או אל תבחרו דבר עבור כל הצורה החופשית."
+  },
+  "ja": {
+    "forms.join.angle_range": "0～90 度の角度を入力してください。",
+    "forms.join.help": "隣り合う三角形を 2 つずつ統合して四角形の面にします。選択した三角形が対象で、何も選択していない場合はすべてが対象です。平らで長方形に近い組から順に統合します。この角度より大きく折れている三角形と、折り目の両側の三角形は統合しません。20° 未満または 160° を超える角ができる組も統合しません。点は動きません。",
+    "forms.join.join_triangles": "三角形を統合",
+    "forms.join.result": "新しい四角形の面: {faces}。残りの三角形: {left}。",
+    "forms.join.triangles_required": "「三角形を統合」には三角形の面が必要です。いくつか選択するか、フォーム全体の場合は何も選択しないでください。"
+  },
+  "vi": {
+    "forms.join.angle_range": "Nhập góc từ 0 đến 90 độ.",
+    "forms.join.help": "Nối các tam giác cạnh nhau, từng đôi một, thành các mặt bốn cạnh: các tam giác đã chọn, hoặc tất cả khi không chọn gì. Những cặp phẳng nhất và gần giống hình chữ nhật nhất được nối trước. Các tam giác gặp nhau ở góc lớn hơn góc này vẫn tách rời, và các tam giác ở hai bên một nếp gấp cũng vậy. Hai tam giác tạo thành góc dưới 20° hoặc trên 160° cũng không được nối. Không điểm nào di chuyển.",
+    "forms.join.join_triangles": "Nối tam giác",
+    "forms.join.result": "Mặt bốn cạnh mới: {faces}. Tam giác còn lại: {left}.",
+    "forms.join.triangles_required": "Nối tam giác cần các mặt ba cạnh: chọn một số mặt, hoặc không chọn gì để dùng toàn bộ hình."
+  },
+  "zh": {
+    "forms.join.angle_range": "请输入 0 到 90 度之间的角度。",
+    "forms.join.help": "将相邻的三角形两两合并为四边形面：处理选定的三角形；未选择任何内容时处理全部。最平整、最接近矩形的一对优先合并。夹角大于此角度的三角形保持分开，折痕两侧的三角形也保持分开。会形成小于 20° 或大于 160° 的角的两个三角形也不合并。所有点都不移动。",
+    "forms.join.join_triangles": "合并三角形",
+    "forms.join.result": "新的四边形面：{faces}。剩余三角形：{left}。",
+    "forms.join.triangles_required": "“合并三角形”需要三条边的面：请选择一些，或不选择任何内容以处理整个形状。"
+  },
+  "ko": {
+    "forms.join.angle_range": "0도에서 90도 사이의 각도를 입력하세요.",
+    "forms.join.help": "이웃한 삼각형을 둘씩 합쳐 사각형 면으로 만듭니다. 선택한 삼각형이 대상이며, 아무것도 선택하지 않으면 전체가 대상입니다. 가장 평평하고 직사각형에 가까운 쌍부터 합칩니다. 이 각도보다 크게 꺾인 삼각형과 크리스 양쪽의 삼각형은 그대로 둡니다. 20°보다 작거나 160°보다 큰 모서리가 생기는 쌍도 합치지 않습니다. 점은 움직이지 않습니다.",
+    "forms.join.join_triangles": "삼각형 합치기",
+    "forms.join.result": "새 사각형 면: {faces}. 남은 삼각형: {left}.",
+    "forms.join.triangles_required": "삼각형 합치기에는 변이 세 개인 면이 필요합니다. 일부를 선택하거나, 폼 전체에 적용하려면 아무것도 선택하지 마세요."
+  }
+}

@@ -21,6 +21,8 @@ mod extrude;
 mod freeze_tests;
 #[cfg(test)]
 mod interpolate_tests;
+#[cfg(test)]
+mod join_tests;
 mod pipe;
 mod pull;
 mod refined_weld;
@@ -182,7 +184,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("dimensions?: [x,y,z] mm; segments?: [x,y,z]; radii?: [major,minor] or [outer,inner]; path?: [[x,y,z]] mm. Dimension changes preserve sculpted controls and target exact local CAD extents; tolerance?: fitting/qualification mm (Finish tolerance by default). Topology changes currently require an unedited primitive."),
     CommandSpec::new("form.prototype.topology", "Edit Form Topology", crate::checked!("form.prototype.topology", topology)).icon("edit")
         .noundo().doc_only().contract(&TOPOLOGY).output(output_schema_for::<params::Reply>)
-        .params("tool: extrude_faces|extrude_edges|delete_faces|delete_edges|add_face|dissolve|erase_and_fill|fill_hole|bridge|weld|unweld|thicken|spin_edge|subdivide|crease|uncrease; faces?, edges?, vertices?, displacement?, distance?. Crease uses distance as sharpness 0..10. Delete Edges takes edges and vertices: the faces beside each deleted edge merge, the edges between selected vertices go too, and a point left with two edges is removed; every changed face must end with four sides. On a refined Form without dissolved seams it takes only seams that refinement or Insert Edge added inside a face, not edges of the base cage or between extruded faces; the merged faces must make one rectangle, the surface keeps its shape, and a selected point must be left a corner of no face. Spin Edge takes edges between two four-sided faces of a base cage: each turns to the next pair of their six corners, anticlockwise as seen from outside, and its mirror image turns the other way; no point moves, points keep their numbers, three turns bring an edge and its two faces back, and the reply's spun_edges tells where the edges went, in their order. Refused are two edges of one face in one call (copies included), an edge on the open border, one that is its own mirror image, and one that would leave a point inside the Form with two edges. Add Face takes vertices only: 3 or 4 existing points in order around the new face, on a base cage. The face must share an edge with the Form and runs the way its neighbours do; it may not have its points on one line, give an edge a third face, lie on or fold back over an existing face, or touch the Form only at a point. With symmetry its mirror image or turned copies are added too. Bridge takes free edges of two openings, or one vertex on each, segments?: 1..64 rows of faces (1), offset?: whole points by which the pairing is turned (0) and blend?: 0..1, how far the rings between the rows follow the faces' direction at both openings (1; 0 is straight); the openings may differ in point count when both counts are even or both odd. Refined Fill accepts fill_mode: automatic|single|new_cap. Delete a derived cap by its sole face ID. Refined Fill, Erase and Fill and cap deletion accept tolerance? in mm. Weld joins the picked vertices into one; with within?: mm on a base cage it joins every two points on open rims at most that far apart instead (only the picked vertices when there are any), chains of such points as one, at their centroid, never a point inside the surface nor two points of one face; refused when nothing is that close, when a point would land where another point of one of its faces lies, or when the result is not a valid cage, and the reply's weld: {points, into} tells what joined. Weld with within needs symmetry off. With symmetry on, bridge and weld (points of a base cage) take the copies of their picks along: two boundaries on one side of the mirror plane are bridged with their mirror images, a boundary and its mirror image point to partner, and two boundaries that are their own copies with the shortest symmetric bridge; the copies get the rings at the mirrored or turned places, and an offset that leaves a bridge between boundaries that are their own or each other's copies without the symmetry is refused with the offsets that keep it; welded points that meet their own copies become one point on the plane or axis. Picks on both sides of the mirror plane that are not partners are refused. Atomic validated topology edit."),
+        .params("tool: extrude_faces|extrude_edges|delete_faces|delete_edges|add_face|dissolve|erase_and_fill|fill_hole|bridge|weld|unweld|thicken|spin_edge|join_triangles|subdivide|crease|uncrease; faces?, edges?, vertices?, displacement?, distance?. Crease uses distance as sharpness 0..10. Delete Edges takes edges and vertices: the faces beside each deleted edge merge, the edges between selected vertices go too, and a point left with two edges is removed; every changed face must end with four sides. On a refined Form without dissolved seams it takes only seams that refinement or Insert Edge added inside a face, not edges of the base cage or between extruded faces; the merged faces must make one rectangle, the surface keeps its shape, and a selected point must be left a corner of no face. Spin Edge takes edges between two four-sided faces of a base cage: each turns to the next pair of their six corners, anticlockwise as seen from outside, and its mirror image turns the other way; no point moves, points keep their numbers, three turns bring an edge and its two faces back, and the reply's spun_edges tells where the edges went, in their order. Refused are two edges of one face in one call (copies included), an edge on the open border, one that is its own mirror image, and one that would leave a point inside the Form with two edges. Join Triangles joins neighbouring triangles of a base cage two by two into four-sided faces, those of faces or all without any, the flattest and most rectangular pair first; angle?: 0..90 degrees (40) is the largest angle between two joined triangles; no point moves, points keep their numbers, and triangles stay apart across a crease, where the face would have a corner below 20 or above 160 degrees, and where a point inside the Form would keep two edges; the reply's joined: {faces, left} counts the new faces and the triangles that stay. Add Face takes vertices only: 3 or 4 existing points in order around the new face, on a base cage. The face must share an edge with the Form and runs the way its neighbours do; it may not have its points on one line, give an edge a third face, lie on or fold back over an existing face, or touch the Form only at a point. With symmetry its mirror image or turned copies are added too. Bridge takes free edges of two openings, or one vertex on each, segments?: 1..64 rows of faces (1), offset?: whole points by which the pairing is turned (0) and blend?: 0..1, how far the rings between the rows follow the faces' direction at both openings (1; 0 is straight); the openings may differ in point count when both counts are even or both odd. Refined Fill accepts fill_mode: automatic|single|new_cap. Delete a derived cap by its sole face ID. Refined Fill, Erase and Fill and cap deletion accept tolerance? in mm. Weld joins the picked vertices into one; with within?: mm on a base cage it joins every two points on open rims at most that far apart instead (only the picked vertices when there are any), chains of such points as one, at their centroid, never a point inside the surface nor two points of one face; refused when nothing is that close, when a point would land where another point of one of its faces lies, or when the result is not a valid cage, and the reply's weld: {points, into} tells what joined. Weld with within needs symmetry off. With symmetry on, bridge and weld (points of a base cage) take the copies of their picks along: two boundaries on one side of the mirror plane are bridged with their mirror images, a boundary and its mirror image point to partner, and two boundaries that are their own copies with the shortest symmetric bridge; the copies get the rings at the mirrored or turned places, and an offset that leaves a bridge between boundaries that are their own or each other's copies without the symmetry is refused with the offsets that keep it; welded points that meet their own copies become one point on the plane or axis. Picks on both sides of the mirror plane that are not partners are refused. Atomic validated topology edit."),
     CommandSpec::new("form.prototype.commit","Finish Form",crate::checked!("form.prototype.commit",commit)).icon("finish").contract(&COMMIT).output(output_schema_for::<Value>)
         .params("tolerance?: mm (default: the staged Finish tolerance, else the saved one, else 0.05 mm as the app uses); operation?: new|join|cut|intersect|new_component; new_component?: true makes the Form in its own component, false takes an edited one out of it; component_name?; targets?: body names; name?. Uses staged Finish options when omitted. Fit and sew CAD patches and save the editable Form feature."),
     CommandSpec::new("form.prototype.validate", "Check Form CAD", crate::checked!("form.prototype.validate", validate)).icon("inspect")
@@ -344,9 +346,9 @@ fn tool_preview(s: &mut Session, p: &Value) -> Result<Value> {
     next.symmetry_off = told["symmetry_off"] == true;
     let mut reply = next.inspect();
     // What Pull found (points that stay, the offset kept or not) is part of its preview too, and so
-    // are what Interpolate did, what a Weld within a distance joins and that Weld or Unweld turned
-    // symmetry off.
-    for key in ["pull", "interpolate", "weld", "symmetry_off"] {
+    // are what Interpolate did, what a Weld within a distance and Join Triangles join and that Weld or
+    // Unweld turned symmetry off.
+    for key in ["pull", "interpolate", "weld", "joined", "symmetry_off"] {
         if let Some(value) = told.get(key) {
             reply[key] = value.clone();
         }
@@ -1175,6 +1177,9 @@ fn topology(s: &mut Session, p: &Value) -> Result<Value> {
     if new_cap && args.tool != "fill_hole" {
         return Err(EngineError::Other("New cap is a Fill Hole mode".into()));
     }
+    if args.angle.is_some() && args.tool != "join_triangles" {
+        return Err(crate::params::bad("form.prototype.topology", "`angle` belongs to Join Triangles; only the join_triangles tool takes it"));
+    }
     if matches!(args.tool.as_str(), "extrude_faces" | "extrude_edges") && form(s)?.matching.is_some() {
         let state = match_state(s)?;
         let form = form(s)?;
@@ -1250,6 +1255,20 @@ fn topology(s: &mut Session, p: &Value) -> Result<Value> {
         form.replace_cage(cage, None)?;
         let mut reply = form.inspect();
         reply["spun_edges"] = json!(spun);
+        return Ok(reply);
+    }
+    if args.tool == "join_triangles" {
+        if form.hierarchy.is_some() {
+            return Err(EngineError::Other("Join Triangles requires a base cage without local refinement or dissolved seams".into()));
+        }
+        if !args.edges.is_empty() || !args.vertices.is_empty() {
+            return Err(EngineError::Other("Join Triangles takes only faces".into()));
+        }
+        let angle = args.angle.unwrap_or(solidcraft_feature_forms::join::FOLD);
+        let joined = form.cage.join_triangles(&args.faces, angle, form.symmetry.as_ref()).map_err(|e| EngineError::Other(e.to_string()))?;
+        form.replace_cage(joined.cage, None)?;
+        let mut reply = form.inspect();
+        reply["joined"] = json!(params::JoinedReply { faces: joined.faces, left: joined.left });
         return Ok(reply);
     }
     if refined_collapse {
@@ -1446,7 +1465,7 @@ fn topology(s: &mut Session, p: &Value) -> Result<Value> {
             let asked: String = args.tool.chars().take(40).collect();
             return Err(crate::params::bad(
                 "form.prototype.topology",
-                format!("`tool` `{asked}` is not one of extrude_faces, extrude_edges, delete_faces, delete_edges, add_face, dissolve, erase_and_fill, fill_hole, bridge, weld, unweld, thicken, spin_edge, subdivide, crease or uncrease"),
+                format!("`tool` `{asked}` is not one of extrude_faces, extrude_edges, delete_faces, delete_edges, add_face, dissolve, erase_and_fill, fill_hole, bridge, weld, unweld, thicken, spin_edge, join_triangles, subdivide, crease or uncrease"),
             ));
         }
     }

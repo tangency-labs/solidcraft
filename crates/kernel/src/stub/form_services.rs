@@ -158,6 +158,20 @@ pub mod form_cage {
         refused("Form smoothing")
     }
 
+    /// The shape of two triangles as one four-sided face.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct PairShape {
+        /// The angle between them, in radians.
+        pub fold: f64,
+        /// How far the worst corner is from a right angle, in radians.
+        pub skew: f64,
+    }
+
+    /// Refused: no kernel measures pairs of triangles.
+    pub fn pair_shapes(points: &[Vec3], pairs: &[[usize; 4]]) -> Result<Vec<Option<PairShape>>> {
+        refused("Form triangle pairs")
+    }
+
     /// Where interpolated points end.
     #[derive(Clone, Debug, PartialEq)]
     pub struct Interpolated {

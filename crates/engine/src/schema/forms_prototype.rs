@@ -352,6 +352,14 @@ pub struct WeldReply {
     pub points: usize,
     pub into: usize,
 }
+/// What Join Triangles made: `joined` in the reply of `form.prototype.topology` and of its preview.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct JoinedReply {
+    /// The new four-sided faces.
+    pub faces: usize,
+    /// The triangles that found no partner, of those that were to be joined.
+    pub left: usize,
+}
 /// What a Pull did: `pull` in the reply of `form.prototype.pull` and of its preview.
 #[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 pub struct PullReply {
@@ -779,6 +787,8 @@ pub struct Topology {
     /// Weld within a distance, in mm: every two points on open rims at most this far apart join
     /// (only the picked `vertices` when there are any), instead of the picked points into one.
     pub within: Option<f64>,
+    /// Join triangles: the largest angle between two triangles that are joined, 0 to 90 degrees (40).
+    pub angle: Option<f64>,
 }
 fn full_blend() -> f64 {
     1.0
@@ -968,6 +978,9 @@ pub struct Reply {
     /// Where the edges turned by Spin Edge went, in the order they were given.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spun_edges: Option<Vec<[usize; 2]>>,
+    /// What Join Triangles made.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub joined: Option<JoinedReply>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finish_options: Option<FinishOptions>,
     #[serde(skip_serializing_if = "Option::is_none")]

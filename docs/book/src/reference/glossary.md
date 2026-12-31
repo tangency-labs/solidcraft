@@ -784,6 +784,17 @@ a new row takes the next number at its level. A row listed under another reads a
 - **Elsewhere:** item number, item, find number, balloon number.
 - **For translators:** a label, not a quantity or a count; not a part number.
 
+### join triangles
+
+A Form edit that makes one four-sided face of two triangles that share an edge, for as many pairs as
+fit. No point moves.
+
+- **In SolidCraft:** `form.prototype.topology` with `tool: "join_triangles"`, `faces` and `angle`;
+  Edit Form › Topology tools › Join triangles.
+- **Don't use:** weld for this: Weld joins points and openings.
+- **Elsewhere:** tris to quads, untriangulate, quadrangulate.
+- **For translators:** two flat neighbours become one face. This is not joining bodies.
+
 ### kept measurement
 
 A measurement saved with the design by what it measures, not by its number, and measured again

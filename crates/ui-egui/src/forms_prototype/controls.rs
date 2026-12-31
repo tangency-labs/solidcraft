@@ -528,6 +528,7 @@ pub(super) fn topology(app: &mut SolveApp, ui: &mut egui::Ui) {
             ("add_face", "forms.prototype.add_face"),
             ("dissolve", "forms.prototype.dissolve"),
             ("spin_edge", "forms.spin.spin_edge"),
+            ("join_triangles", "forms.join.join_triangles"),
             ("fill_hole", "forms.prototype.fill_hole"),
             ("erase_and_fill", "forms.prototype.erase_and_fill"),
             ("bridge", "forms.prototype.bridge"),
@@ -1277,7 +1278,7 @@ mod tests {
         let opened = draw(&mut app, Vec::new());
         assert!((opened.right() - closed.right()).abs() < 1.0, "opening Topology must keep the card's width");
         let actions: std::collections::BTreeMap<_, _> = crate::scenario::rects("forms_topology_").into_iter().collect();
-        assert_eq!(actions.len(), 19);
+        assert_eq!(actions.len(), 20);
         assert!(actions.values().all(|rect| rect.left() >= opened.right() - 1.0 && rect.right() <= 1600.0));
         let first_row = actions.values().next().unwrap().top();
         assert!(actions.values().any(|rect| (rect.top() - first_row).abs() > 1.0));

@@ -15,6 +15,7 @@ pub mod interpolate;
 pub mod projection;
 pub mod pull;
 pub mod smooth;
+pub mod triangle_pair;
 
 /// Maximum number of authored path points accepted by a primitive cage.
 pub const MAX_PATH_POINTS: usize = 128;

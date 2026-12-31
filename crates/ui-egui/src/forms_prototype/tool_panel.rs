@@ -6,6 +6,7 @@ mod circular_panel;
 mod curve_panel;
 mod face_points_panel;
 mod interpolate_panel;
+mod join_panel;
 mod mirror_panel;
 mod pipe_panel;
 mod pull_panel;
@@ -27,6 +28,7 @@ pub(super) enum Mode {
     Fill,
     Flatten,
     Interpolate,
+    JoinTriangles,
     MakeCircular,
     MakeSymmetric,
     Match,
@@ -52,6 +54,7 @@ impl Mode {
             Self::Fill => "forms.prototype.fill_hole",
             Self::Flatten => "forms.prototype.flatten",
             Self::Interpolate => "forms.interpolate.interpolate",
+            Self::JoinTriangles => "forms.join.join_triangles",
             Self::MakeCircular => "forms.circular.make_circular",
             Self::MakeSymmetric => "forms.symmetry.make_symmetric",
             Self::Match => "forms.prototype.match",
@@ -107,6 +110,8 @@ pub(super) struct State {
     pull: Option<pull_panel::Inputs>,
     smooth: Option<smooth_panel::Inputs>,
     curve: Option<curve_panel::Inputs>,
+    /// Join triangles: the largest angle between two that are joined.
+    join_angle: String,
     /// Add face's picked points, in order around the new face.
     face_points: Vec<usize>,
     bridge: Option<bridge_panel::Inputs>,
@@ -191,6 +196,7 @@ pub(super) fn topology_mode(tool: &str) -> Option<Mode> {
         "unweld" => Some(Mode::Unweld),
         "collapse" => Some(Mode::Collapse),
         "erase_and_fill" => Some(Mode::EraseFill),
+        "join_triangles" => Some(Mode::JoinTriangles),
         _ => None,
     }
 }
@@ -233,10 +239,10 @@ fn form_state_unavailable(form: &solidcraft_engine::forms_prototype::Form, mode:
             return Some("forms.collapse.source_unavailable");
         }
     }
-    if form.hierarchy.is_some() && matches!(mode, Some(Mode::AddFace | Mode::Thicken | Mode::Weld)) {
+    if form.hierarchy.is_some() && matches!(mode, Some(Mode::AddFace | Mode::JoinTriangles | Mode::Thicken | Mode::Weld)) {
         return Some("forms.prototype.base_tool_required");
     }
-    if mode == Some(Mode::AddFace) && form.matching.is_some() {
+    if matches!(mode, Some(Mode::AddFace | Mode::JoinTriangles)) && form.matching.is_some() {
         return Some("forms.symmetry.detach_match");
     }
     if mode == Some(Mode::Unweld)
@@ -306,6 +312,9 @@ pub(super) fn unavailable(app: &SolveApp, mode: Mode) -> Option<&'static str> {
         && !app.forms_prototype.elements.iter().any(|element| matches!(element, Element::Edge(_) | Element::Vertex(_)))
     {
         return Some("forms.fill.select_rim");
+    }
+    if mode == Mode::JoinTriangles && !join_panel::has_triangle(app, &form.cage.faces) {
+        return Some("forms.join.triangles_required");
     }
     if mode == Mode::Thicken && controls::source_closed(app) == Some(true) {
         return Some("forms.prototype.open_surface_required");
@@ -524,6 +533,7 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
         pull: (mode == Mode::Pull).then(pull_panel::Inputs::new),
         smooth,
         curve: (mode == Mode::EditCurve).then(|| curve_panel::Inputs::new(form, &edges)).flatten(),
+        join_angle: solidcraft_feature_forms::join::FOLD.to_string(),
         face_points: Vec::new(),
         bridge: (mode == Mode::Bridge).then(bridge_panel::Inputs::new),
         surface_partition: form.profile.as_ref().map_or(app.preferences.forms_surface_partition, |p| p.partition),
@@ -619,6 +629,9 @@ fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value, String> {
     }
     if state.mode == Mode::Interpolate {
         return Ok(interpolate_panel::params(state));
+    }
+    if state.mode == Mode::JoinTriangles {
+        return join_panel::params(app, state);
     }
     if state.mode == Mode::EditCurve {
         return curve_panel::params(app, state);
@@ -1143,6 +1156,9 @@ fn show_body(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
     if state.mode == Mode::Bridge {
         bridge_panel::show(app, ui, state);
     }
+    if state.mode == Mode::JoinTriangles {
+        join_panel::show(app, ui, state);
+    }
     if state.local_bridge {
         ui.add(egui::Label::new(tr!(app, "forms.prototype.bridge_bakes_local")).wrap());
     }
@@ -1340,9 +1356,9 @@ fn update_request(state: &mut State, request: Result<serde_json::Value, String>,
     }
 }
 /// What a preview's reply tells about the tool's result, for the tools that show it: Pull,
-/// Interpolate and Weld's result, the curve of Edit by Curve.
+/// Interpolate, Weld and Join triangles' result, the curve of Edit by Curve.
 fn told(reply: &serde_json::Value) -> Option<serde_json::Value> {
-    ["pull", "interpolate", "weld", "edit_curve"].into_iter().find_map(|key| reply.get(key).cloned())
+    ["pull", "interpolate", "weld", "joined", "edit_curve"].into_iter().find_map(|key| reply.get(key).cloned())
 }
 /// The report of the preview on screen; none while its inputs are not the panel's.
 fn shown_report(state: &State) -> Option<&serde_json::Value> {
