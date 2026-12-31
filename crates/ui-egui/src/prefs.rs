@@ -8392,7 +8392,7 @@ mod tests {
                     let mut raw = [0_i16; 6];
                     raw[step.axis] = if step.positive { 300 } else { -300 };
                     hold(wizard, raw, 0.5);
-                    hold(wizard, [0; 6], 0.1);
+                    hold(wizard, [0; 6], 1.2);
                 }
                 assert!(matches!(wizard.result(), Some(Ok(_))), "the calibration reached its result screen");
             }
