@@ -1729,7 +1729,8 @@ A rational spine with a rational radius gives a real rational canal surface [35,
 rolling ball on a surface with rational offsets along a rational rail is rational [35, §4]; minimal
 degrees with the two rails as boundary are in [27], and the variable-radius cylinder and cone cases
 in [24]. A pair whose offsets happen to touch at one radius is not taken as exact unless proved for
-that radius. Between planes, the Gⁿ section is rational too (the feet are linear), and a Gⁿ section
+that radius: a singular quartic is kept where it lies on both offsets to rounding, and the round is
+traced where they touch only within the tolerance. Between planes, the Gⁿ section is rational too (the feet are linear), and a Gⁿ section
 with rotational symmetry is that section revolved; both are stored as rational surfaces. Between
 planes the chord is the plane through the feet, and the chord with a sagitta (§2.2) the circular
 cylinder through the feet's lines; both are exact, stored with bound 0.

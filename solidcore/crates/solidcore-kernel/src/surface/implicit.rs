@@ -2786,7 +2786,7 @@ fn curve_segments(curve: &BSplineCurve) -> Result<(Vec<CurveSegment>, Vec3)> {
 /// # Errors
 ///
 /// `SM_ERR` without NURB data; those of the Bezier decomposition.
-fn spine_on_offsets(
+pub fn spine_on_offsets(
     spine: &BSplineCurve,
     offsets: &[QuadricEquation; 2],
     sizes: [QuadricSizes; 2],

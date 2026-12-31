@@ -11,13 +11,14 @@ use crate::blend::fillet_geom::p1::{FilletBrep, FilletGeomId};
 use crate::blend::fillet_solver::p1::{FilletSolverOps, FilletSurfaceGeneratorType};
 use crate::blend::fillet_solver::p2::{eval_offset, store_parts};
 use crate::curve::curve::p1::GlobalPointSolveOptions;
-use crate::curve::curve::Curve;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::blend::{BlendFailure, BlendInput, NodalArc as NodalArcReason, WeightStep};
 use crate::error::{Result, SolidError};
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::intersect::surface_intersector::p1::{SrfIndex, TsectPnt};
 use crate::kernel::Kernel;
 use crate::math::{max2, min2, Point3, EFF_ZERO_SQRT, PI};
+use crate::surface::implicit::spine_on_offsets;
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::{edge, Brep};
 
@@ -28,7 +29,8 @@ use crate::topology::{edge, Brep};
 /// stored in `fillet_geom` (`None`: the solver's first) with its rails (the v = min and
 /// v = max isoparameter curves) and the spine as its centre line. The round is checked
 /// against the ball (its rails on their faces, every point at the radius from the spine)
-/// before it is kept.
+/// before it is kept. Returns whether it is: a nodal quartic whose leader is not on both offsets is
+/// not (not upstream), and the round is traced.
 ///
 /// # Errors
 ///
@@ -46,7 +48,7 @@ pub fn calc_rational_spine_fillet_geom(
     blend: &ExactBlend,
     tsects: &[TsectPnt],
     fillet_geom: Option<FilletGeomId>,
-) -> Result<()> {
+) -> Result<bool> {
     let (Some(first), Some(last)) = (tsects.first(), tsects.last()) else {
         return Err(SolidError::invalid_input(OP, "no points"));
     };
@@ -419,7 +421,26 @@ pub fn calc_rational_spine_fillet_geom(
     }
 
     let parts = rational_spine_parts(k, blend, segs, arc, tol)?;
-    store_parts(ops.solver(), pseudo, fillet_geom, parts)
+    // Not upstream (solidcore#3750): the class is read within the body's tolerance, and two offsets
+    // that touch only within it, not to rounding (a round's face run on past its own end is on its
+    // cylinder to 1e-13), have no node: the quartic lies on one and off the other, and is no exact
+    // spine. Nothing is stored then, and the round is traced
+    if blend.spine == BlendSpine::NodalQuartic {
+        let leader = parts.center_line.as_ref().map(Curve::kind);
+        let on = match leader {
+            Some(CurveKind::BSpline(leader)) => {
+                let offsets = [o0, o1].map(|o| (o.implicit(), o.implicit_term_sizes()));
+                let [(q0, sizes0), (q1, sizes1)] = offsets;
+                spine_on_offsets(leader, &[q0, q1], [sizes0, sizes1])?
+            }
+            _ => false,
+        };
+        if !on {
+            return Ok(false);
+        }
+    }
+    store_parts(ops.solver(), pseudo, fillet_geom, parts)?;
+    Ok(true)
 }
 
 /// Whether the nodal quartic `arc` passes its node between the parameters `a` and `b`, where it is
