@@ -42,8 +42,12 @@ curve the profile segment lies on exactly; nothing is sampled.
   faces around them that the others lack: `F2:top#[F2:side:l4,F4:side:l4]` is the piece of the
   block's top bounded by its left wall and the slot's left wall. That survives the slot moving,
   growing or shrinking. Pieces nothing around them tells apart are numbered (`#1`, `#2`): by what
-  they came from when that differs (the two halves of a circle's wall), else by where they lie,
-  along the axis they spread furthest along, and then unverified. Once a feature refers to such a
+  they came from when that differs (the two halves of a circle's wall), then, for the pieces of one
+  round wall (a cylinder or a cone) that stand in one row, by their order round its axis from the gap
+  in the wall (`wall_pieces_in_order`, on features made since #45240; it is exact, as moving, turning
+  or resizing the wall does not change it), else by where they lie, along the axis they spread
+  furthest along, and then unverified. A round wall that closes on itself has no first piece and is
+  numbered by where its pieces lie. Once a feature refers to such a
   piece (a picked face or edge, a plane or construction reference, a sketch link, an Align frame),
   the feature that numbered it keeps that direction (`piece_axes`, with the way three flat faces of
   the body pointed, so it turns with the body), and the numbers stay when a dimension makes another

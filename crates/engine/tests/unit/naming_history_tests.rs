@@ -5016,3 +5016,35 @@ fn a_fillet_beside_a_boss_stays_on_its_side_when_the_boss_moves_round_a_disc() {
         }
     }
 }
+
+/// #45240: a cut through a disc's rim leaves the disc's own wall in two pieces, numbered the same way. The
+/// fillet takes the sharp corner beside the cut away, so a point 0.05 inside that corner is empty.
+#[test]
+fn a_fillet_beside_a_round_cut_stays_on_its_side_when_the_cut_moves_round_a_disc() {
+    for side in [1.0, -1.0] {
+        let mut s = crate::session();
+        run(&mut s, "parameters.add", json!({"name": "a", "expression": "90 deg"}));
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 20, "height": 10, "axis": "Z", "operation": "new", "name": "Disc"}));
+        let base = json!(["20 mm * cos(a)", "20 mm * sin(a)", 0]);
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": base, "radius": 4, "height": 10, "axis": "Z", "operation": "cut", "targets": ["Body1"], "name": "Bite"}),
+        );
+        let [x, y] = rim_corner(90.0, 4.0, side);
+        run(&mut s, "solid.fillet", json!({"body": "Body1", "edges": [[x, y, 5]], "radius": 0.5, "tangent_chain": false, "name": "Round"}));
+        for to in [90.0, 60.0, 0.0, -45.0] {
+            run(&mut s, "parameters.change", json!({"name": "a", "expression": format!("{to} deg")}));
+            assert_eq!((error(&s, "Round"), warning(&s, "Round")), (None, None), "side {side}, to {to}");
+            let (mx, my) = (20.0 * f64::to_radians(to).det_cos(), 20.0 * f64::to_radians(to).det_sin());
+            let rounded = [1.0, -1.0].map(|corner| {
+                let [x, y] = rim_corner(to, 4.0, corner);
+                // Into the disc and away from the cut, each a unit vector.
+                let (dx, dy) = ((x - mx) / 4.0 - x / 20.0, (y - my) / 4.0 - y / 20.0);
+                let d = dx.hypot(dy);
+                !solid_at(&s, [x + 0.05 * dx / d, y + 0.05 * dy / d, 5.0])
+            });
+            assert_eq!(rounded, [side > 0.0, side < 0.0], "side {side}, to {to}");
+        }
+    }
+}
