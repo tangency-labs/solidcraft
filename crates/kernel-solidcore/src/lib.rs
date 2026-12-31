@@ -279,6 +279,9 @@ mod surface_trim;
 mod surface_untrim;
 pub mod surfaces;
 mod sweep_api;
+mod sweep_faces;
+#[cfg(test)]
+mod sweep_faces_tests;
 mod sweep_path;
 #[cfg(test)]
 mod sweep_rails_tests;
@@ -922,6 +925,7 @@ pub use surface_replace::replace_matched_face_with;
 pub use surface_ruled::Ruled;
 pub use surface_ruled::RuledCorners;
 pub use surface_ruled::RuledMode;
+pub use surface_ruled::ruled_chain_edge_direction;
 pub use surface_ruled::ruled_far_handles;
 pub use surface_ruled::ruled_surface;
 pub use surface_ruled::ruled_surface_noted;
@@ -1000,6 +1004,7 @@ pub use surfaces::{
     stitch_distance,
 };
 pub use surfaces::{loft_space_paired, loft_space_shown};
+pub use sweep_faces::{PATH_ON_FACES, sweep_over_faces, sweep_over_faces_point_path};
 pub use sweep_path::RailFit;
 pub use sweep_path::SweepOptions;
 pub use sweep_path::SweepOrientation;
