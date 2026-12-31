@@ -62,7 +62,7 @@ use solidcore_convert::brep::{to_record, Unsupported};
 use crate::body::{
     finish_under, finish_under_or_keep, level2, make_box, Body, Contract, Expect, Outward, Proof,
 };
-use crate::measure::{locate_points_with_tolerances, Located};
+use crate::measure::{locate_points_beside, locate_points_with_tolerances, Located};
 use crate::session::{
     combines, failed_so_far, failure_back, later_try, read_locked, run_on, run_taking,
     trying_again, BallReading,
@@ -1666,6 +1666,10 @@ struct WitnessCheck {
 /// answer that is the first operand whole.
 struct Witnesses(Vec<WitnessCheck>, Vec<([f64; 3], f64)>);
 
+/// Up to how many points [`Witnesses::refute_whole`] asks against the result's faces before it
+/// compares the volumes.
+const POINTS_ASKED_FIRST: usize = 64;
+
 /// The most vertices of an intersection that are asked whether the second operand holds them
 /// whatever faces it has ([`Witnesses::first_kept`]): a box's, few enough to cost nothing.
 const FEW_VERTICES: usize = 8;
@@ -1908,8 +1912,8 @@ impl Witnesses {
     /// ([`can_be_whole`]).
     ///
     /// # Errors
-    /// A cancellation while the operand's vertices are looked for or the volumes are measured.
-    fn refute_whole(&self, k: &Kernel, done: Done) -> KernelResult<Done> {
+    /// A cancellation or a spent work budget.
+    fn refute_whole(&self, k: &mut Kernel, done: Done) -> KernelResult<Done> {
         let Done::Body(result, outward) = done else {
             return Ok(done);
         };
@@ -1936,7 +1940,7 @@ impl Witnesses {
             let outside: Vec<(Point3, f64)> = check
                 .points
                 .iter()
-                .zip(locate_points_with_tolerances(k, &check.against, &wide))
+                .zip(locate_points_beside(k, &check.against, &wide)?)
                 .filter(|(_, l)| {
                     matches!(
                         l,
@@ -1948,16 +1952,27 @@ impl Witnesses {
                 })
                 .map(|(&(p, tol), _)| (p.into(), tol))
                 .collect();
+            if outside.is_empty() {
+                continue;
+            }
+            // (the operand itself is what the other check is held against)
+            let operand = self.0.iter().enumerate().find(|(m, _)| *m != n);
+            let another_volume = || match operand {
+                Some((_, c)) => hold_the_same(k, &result, &c.against).map(|same| !same),
+                None => Ok(false),
+            };
+            // Whichever costs less is asked first: two volumes cost far less than hundreds of
+            // points against hundreds of faces, and more than a small body's few points.
+            let volumes_first = outside.len() > POINTS_ASKED_FIRST;
+            if volumes_first && another_volume()? {
+                continue;
+            }
             // Kept is a point on a face of the result: a right result can have as many faces,
             // edges and vertices as the operand (a ring round a chamfered end), and none of the
             // operand's points outside the other. A read that fails is no evidence.
             if let Ok(Some(i)) = sm::first_on_boundary(k, &result, &outside) {
-                // (the operand itself is what the other check is held against)
-                let operand = self.0.iter().enumerate().find(|(m, _)| *m != n);
-                if let Some((_, c)) = operand {
-                    if !hold_the_same(k, &result, &c.against)? {
-                        continue;
-                    }
+                if !volumes_first && another_volume()? {
+                    continue;
                 }
                 if let Some((at, _)) = outside.get(i) {
                     return Ok(Done::Refused(Error::IntersectionKeptOutside {
@@ -2096,13 +2111,33 @@ impl Held {
     ///
     /// # Errors
     /// Those of [`Held::holds_all`].
-    fn refute(&self, k: &Kernel, done: Done) -> KernelResult<Done> {
+    fn refute(&self, k: &mut Kernel, done: Done) -> KernelResult<Done> {
         let Done::Body(result, outward) = done else {
             return Ok(done);
         };
         let points: Vec<([f64; 3], f64)> =
             self.points.iter().map(|&(p, tol, _)| (p, tol)).collect();
-        let located = locate_points_with_tolerances(k, &result, &points);
+        // A point the result has a vertex at is on its boundary, and is not located again. Most of
+        // a large tool's are.
+        let kept = vertex_places(&result)?;
+        let is_kept: Vec<bool> = points
+            .iter()
+            .map(|&(p, _)| kept.contains(&place(p)))
+            .collect();
+        let asked: Vec<([f64; 3], f64)> = points
+            .iter()
+            .zip(&is_kept)
+            .filter(|(_, &kept)| !kept)
+            .map(|(&point, _)| point)
+            .collect();
+        let mut answers = locate_points_beside(k, &result, &asked)?.into_iter();
+        let located = is_kept.iter().map_while(|&kept| {
+            if kept {
+                Some(Ok(Located::OnBoundary))
+            } else {
+                answers.next()
+            }
+        });
         let at: Vec<_> = points.iter().map(|&(p, tol)| (p.into(), tol)).collect();
         // a read that fails is no evidence
         let hollow = sm::held_between_voids_only(k, &result, &at).unwrap_or_default();
@@ -2131,6 +2166,22 @@ impl Held {
             _ => Done::Body(result, outward),
         })
     }
+}
+
+/// A point's coordinates as a key that only the very same point has.
+fn place(p: [f64; 3]) -> [u64; 3] {
+    p.map(f64::to_bits)
+}
+
+/// Where `b` has its vertices ([`place`]).
+fn vertex_places(b: &Brep) -> KernelResult<std::collections::HashSet<[u64; 3]>> {
+    b.vertex_list()
+        .iter()
+        .map(|&v| {
+            let p = b.vertex(v)?.point;
+            Ok(place([p.x, p.y, p.z]))
+        })
+        .collect()
 }
 
 /// The points of `b`'s boundary that [`Held`] and [`Witnesses`] look for, each with its zone
