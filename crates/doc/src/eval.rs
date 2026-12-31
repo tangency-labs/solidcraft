@@ -48368,6 +48368,28 @@ fn hole_end_name(st: &ModelState, name: &str, p: Vec3, axis: Vec3) -> Option<Str
     Some(end.unwrap_or_default())
 }
 
+/// A hole's face points ([`face_point_names`]), named on the bodies it drills (`drilled`, every body
+/// when empty or `*`) where one of theirs holds the point (#7520): a face of another body in the
+/// same plane, a hidden one the hole leaves alone, would otherwise take the name of the face that
+/// was picked. A To pick on a face of theirs that is to have no name ([`hole_end_name`]) has none:
+/// the hole must not follow a body it leaves alone.
+pub fn hole_face_names(doc: &Document, st: &ModelState, drilled: &[String], kind: &FeatureKind, comp: u64) -> Result<Vec<String>> {
+    let all = face_point_names(doc, st, kind, comp)?;
+    if drilled.is_empty() || drilled.iter().any(|b| b == "*") {
+        return Ok(all);
+    }
+    // With the sketches: holes at a sketch's points drill across it.
+    let bodies = st.bodies.iter().filter(|b| drilled.contains(&b.name)).cloned().collect();
+    let scoped = ModelState { bodies, sketches: st.sketches.clone(), ..ModelState::default() };
+    let Ok(own) = face_point_names(doc, &scoped, kind, comp) else { return Ok(all) };
+    let pts = kind.face_points();
+    let on_theirs = |slot: usize| pts.get(slot).is_some_and(|p| !slot_face_name(kind, slot, &scoped, *p).is_empty());
+    let pick = |(slot, (own, any)): (usize, (String, String))| {
+        if own.is_empty() && !(hole_to_slot(kind, slot) && on_theirs(slot)) { any } else { own }
+    };
+    Ok(own.into_iter().zip(all).enumerate().map(pick).collect())
+}
+
 /// The name of the face that face point `slot` of `kind` picks at `p` in `st`: for a face a
 /// Thread threads, the cylinder a pick on its rim lies on as well
 /// ([`crate::naming::cylinder_face_names_at`], #24989); for any other, the face holding `p`.

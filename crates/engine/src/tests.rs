@@ -17349,6 +17349,21 @@ fn hole_to_a_corner_or_an_edge_ends_level_with_it() {
     run(&mut s, "parameters.change", json!({"name": "H", "expression": "30 mm"}));
     let deep = (40.0 * 30.0 * 30.0 - volume(&mut s)) / (4.0 * PI);
     assert!((deep - 30.0).abs() < 1e-5, "{deep} mm deep, not 30");
+
+    // Only the box is drilled, to a point on its wall 0.1 mm above an edge, where the top of a block
+    // beside it lies: the hole stays level with the point when that block gets higher.
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "B", "expression": "5.1 mm"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Box"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 30, "height": "B", "corner": [-20, 0, -5], "operation": "new", "body_name": "Block"}));
+    let mut hole = down(json!([0, 15, 0.1]));
+    hole["participants"] = json!(["Box"]);
+    run(&mut s, "solid.hole", hole);
+    for (value, high) in [("5.1 mm", 5.1), ("8 mm", 8.0)] {
+        run(&mut s, "parameters.change", json!({"name": "B", "expression": value}));
+        let deep = (40.0 * 30.0 * 20.0 + 20.0 * 30.0 * high - volume(&mut s)) / (4.0 * PI);
+        assert!((deep - 19.9).abs() < 1e-5, "beside a block {high} mm high: {deep} mm deep, not 19.9");
+    }
 }
 
 /// A To point on a slanted floor under a roof: each hole ends where its axis meets the floor,

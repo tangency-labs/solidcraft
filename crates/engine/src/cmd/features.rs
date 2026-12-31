@@ -3249,25 +3249,13 @@ fn body_reachable(s: &Session, body_name: &str, path: &[u64]) -> Result<()> {
     Ok(())
 }
 
-/// A hole's face points, named on the bodies it drills where one of theirs holds the point
-/// (#7520): a face of another body in the same plane, a hidden one the hole leaves alone, would
-/// otherwise take the name of the face that was picked. Over every body, as before, elsewhere.
+/// A hole's face points, named on the bodies it drills first ([`solidcraft_doc::hole_face_names`]).
 fn hole_face_names(s: &Session, p: &Value, kind: &FeatureKind) -> Result<Vec<String>> {
     if matches!(kind, FeatureKind::Hole { from_position: true, .. } | FeatureKind::Hole { position_in_component: true, .. }) {
         return Ok(Vec::new());
     }
-    let st = s.model.state();
-    let all = solidcraft_doc::face_point_names(&s.doc, &st, kind, s.active_component)?;
     let drilled = string_list_or_default(p, "participants");
-    if drilled.is_empty() || drilled.iter().any(|b| b == "*") {
-        return Ok(all);
-    }
-    let mut scoped = solidcraft_doc::ModelState::default();
-    scoped.bodies = st.bodies.iter().filter(|b| drilled.contains(&b.name)).cloned().collect();
-    // With the sketches: holes at a sketch's points drill across it.
-    scoped.sketches.clone_from(&st.sketches);
-    let own = solidcraft_doc::face_point_names(&s.doc, &scoped, kind, s.active_component)?;
-    Ok(own.into_iter().zip(all).map(|(own, any)| if own.is_empty() { any } else { own }).collect())
+    Ok(solidcraft_doc::hole_face_names(&s.doc, &s.model.state(), &drilled, kind, s.active_component)?)
 }
 
 /// The body whose face `sketch` is attached to (on the face itself, not offset from it), when

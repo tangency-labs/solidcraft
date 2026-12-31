@@ -484,18 +484,7 @@ fn capture_pick_names(s: &mut Session, step_raw: &Map<String, Value>, f: &mut Fe
     if need_face_names {
         let names = match &f.kind {
             FeatureKind::Hole { from_position: true, .. } | FeatureKind::Hole { position_in_component: true, .. } => None,
-            FeatureKind::Hole { .. } => solidcraft_doc::face_point_names(&s.doc, &st, &f.kind, f.component).ok().map(|all| {
-                if f.participants.is_empty() || f.participants.iter().any(|b| b == "*") {
-                    return all;
-                }
-                let mut scoped = solidcraft_doc::ModelState::default();
-                scoped.bodies = st.bodies.iter().filter(|b| f.participants.contains(&b.name)).cloned().collect();
-                scoped.sketches.clone_from(&st.sketches);
-                match solidcraft_doc::face_point_names(&s.doc, &scoped, &f.kind, f.component) {
-                    Ok(own) => own.into_iter().zip(all).map(|(own, any)| if own.is_empty() { any } else { own }).collect(),
-                    Err(_) => all,
-                }
-            }),
+            FeatureKind::Hole { .. } => solidcraft_doc::hole_face_names(&s.doc, &st, &f.participants, &f.kind, f.component).ok(),
             FeatureKind::Emboss { face: Some(face), .. } => st.body(&face.body).and_then(|body| {
                 let frame = face.body_frame(&s.doc, body).ok()?;
                 let inverse = solidcraft_doc::mat_inverse(&frame)?;
