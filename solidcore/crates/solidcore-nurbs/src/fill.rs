@@ -214,7 +214,8 @@ pub fn loop_frame(fit: &[Vec3]) -> SplineResult<LoopFrame> {
     // alike in both by the first coordinate they differ in: the same point is chosen however the
     // loop is given, and as the loop moves, but for ties its symmetry makes. Each time all points
     // near the largest stay: compared two by two, a second point near both a first and a third that
-    // are not near each other would leave the choice to the point the loop starts with.
+    // are not near each other would leave the choice to the point the loop starts with. Points left
+    // after all five lie beside each other, and the axis runs between them: none comes first.
     let reach = fit.iter().map(|p| flat(p).len()).fold(0.0, f64::max);
     let near = 1e-9 * reach;
     let ranks: [&dyn Fn(&Vec3) -> f64; 5] = [&|p| flat(p).len(), &|p| (*p - o).dot(n), &|p| p.x, &|p| p.y, &|p| p.z];
@@ -223,7 +224,7 @@ pub fn loop_frame(fit: &[Vec3]) -> SplineResult<LoopFrame> {
         let most = far.iter().map(|p| rank(p)).fold(f64::NEG_INFINITY, f64::max);
         far.retain(|p| rank(p) >= most - near);
     }
-    let far = far.first().map_or(Vec3::ZERO, |p| flat(p));
+    let far = far.into_iter().map(flat).reduce(|a, p| a + p).unwrap_or(Vec3::ZERO);
     let x = far.normalized().ok_or_else(|| SplineError::Invalid("the loop has no extent in its plane".into()))?;
     let y = n.cross(x);
     Ok(LoopFrame { o, x, y, n, counter_clockwise })
@@ -876,7 +877,8 @@ mod tests {
     /// side of the loop. The kite's two far corners are as far out as each other, and on its slope
     /// their `x` is the same: rounding chose which one the first axis runs to. Of the arrow's three
     /// far corners the first two are each as far out as the last, within the 1e-9 allowed, but not as
-    /// each other: the start chose among them.
+    /// each other: the start chose among them. The house's far corner is cut by an edge of 2e-8, whose
+    /// points are alike within the 1e-9 in all: the start chose among them too.
     #[test]
     fn a_loops_frame_is_the_same_from_every_start_and_either_way_round() {
         let half = std::f64::consts::FRAC_1_SQRT_2;
@@ -886,33 +888,36 @@ mod tests {
         let (one, two) = (1.0 + 0.8e-9, 1.0 + 1.6e-9);
         let [a, b, c] = [[24.0, 7.0], [-15.0 * two, 20.0 * two], [-7.0 * one, -24.0 * one]];
         let arrow = [a, b, c, [-(a[0] + b[0] + c[0]), -(a[1] + b[1] + c[1])]];
+        let house = [[60.0, -1e-8], [60.0, 1e-8], [0.0, 20.0], [-10.0, 0.0], [0.0, -20.0]];
         // The kite's slope: its normal along (3, 2, 5), `v` level in x, `u = v × n`.
         let n = Vec3::new(3.0, 2.0, 5.0).normalized().unwrap();
         let v = n.cross(Vec3::new(1.0, 0.0, 0.0)).normalized().unwrap();
-        let planes = [
-            (quad, Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, half, half), Vec3::new(0.0, half, -half)),
-            (quad, Vec3::new(half, 0.0, half), Vec3::new(0.0, 1.0, 0.0), Vec3::new(half, 0.0, -half)),
-            (quad, Vec3::new(half, half, 0.0), Vec3::new(0.0, 0.0, 1.0), Vec3::new(half, -half, 0.0)),
-            (kite, v.cross(n), v, n),
-            (arrow, Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)),
+        let planes: [(&[[f64; 2]], Vec3, Vec3, Vec3); 6] = [
+            (&quad, Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, half, half), Vec3::new(0.0, half, -half)),
+            (&quad, Vec3::new(half, 0.0, half), Vec3::new(0.0, 1.0, 0.0), Vec3::new(half, 0.0, -half)),
+            (&quad, Vec3::new(half, half, 0.0), Vec3::new(0.0, 0.0, 1.0), Vec3::new(half, -half, 0.0)),
+            (&kite, v.cross(n), v, n),
+            (&arrow, Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)),
+            (&house, Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)),
         ];
         for (corners, u, v, normal) in planes {
-            let at = corners.map(|[x, y]| Vec3::new(3.7, -1.3, 2.9) + u * x + v * y);
+            let at: Vec<Vec3> = corners.iter().map(|[x, y]| Vec3::new(3.7, -1.3, 2.9) + u * *x + v * *y).collect();
+            let m = at.len();
             let frame = |start: usize, back: bool| {
-                let points: Vec<Vec3> = (0..96)
+                let points: Vec<Vec3> = (0..24 * m)
                     .map(|i| (i / 24, f64::from(i as u32 % 24) / 24.0))
-                    .map(|(k, t)| if back { ((start + 3 - k) % 4, 1.0 - t) } else { ((start + k) % 4, t) })
-                    .map(|(k, t)| at[k] + (at[(k + 1) % 4] - at[k]) * t)
+                    .map(|(k, t)| if back { ((start + m - 1 - k) % m, 1.0 - t) } else { ((start + k) % m, t) })
+                    .map(|(k, t)| at[k] + (at[(k + 1) % m] - at[k]) * t)
                     .collect();
                 loop_frame(&points).unwrap()
             };
             let first = frame(0, false);
             assert!((first.n - normal).len() < 1e-9, "{:?} for {normal:?}", first.n);
-            for start in 0..4 {
+            for start in 0..m {
                 for back in [false, true] {
                     let this = frame(start, back);
                     let apart = (this.n - first.n).len().max((this.x - first.x).len());
-                    assert!(apart < 1e-9, "from {start}, back {back}, on {normal:?}: {apart:e} apart");
+                    assert!(apart < 1e-12, "from {start}, back {back}, on {normal:?}: {apart:e} apart");
                     assert_eq!(this.counter_clockwise, first.counter_clockwise != back);
                 }
             }
