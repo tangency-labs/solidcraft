@@ -58,7 +58,7 @@ use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::tol::USE_DEFAULT;
-use crate::intersect::api_intersectors::intersect_curves;
+use crate::intersect::api_intersectors::{intersect_curves, CURVE_TOLERANCE};
 use crate::kernel::Kernel;
 use crate::math::{Point2, Point3, Vec3};
 use crate::nurbs::b_spline_curve::BSplineCurve;
@@ -858,16 +858,32 @@ fn sides_crossed<'a>(
 
 /// Check a rebuilt rectangular trim with the same boundary-crossing and validity
 /// checks as a grown geodesic trim. Uniform distance does not prove injectivity.
+/// The face fills `rect`, grown past its side `grown`, which was at the parameter `was`:
+/// each side carried on is one curve here, so what was added to it is checked against what
+/// was there ([`carried_side_crosses`]), as the geodesic trim's two edges are.
 ///
 /// # Errors
 ///
 /// `ExtendRefused` with [`ExtendRefusal::CrossesOutline`] where the boundary crosses
 /// itself; `Unsupported` for an invalid sheet; those of the loops and intersections.
-pub fn check_trim_outline(k: &mut Kernel, b: &mut Brep, f: FaceId) -> Result<()> {
+pub fn check_trim_outline(
+    k: &mut Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    rect: &Extent2d,
+    grown: BoxSide,
+    was: f64,
+) -> Result<()> {
     let outer = loops_of(k, b, f)?
         .into_iter()
         .next()
         .ok_or_else(|| SolidError::invalid_input(OP, "a face without loops"))?;
+    let carried = carried_corners(k, b, f, rect, grown, was)?;
+    for u in &outer {
+        if carried_side_crosses(k, &u.curve, &carried, was, b.tolerance())? {
+            return Err(too_long(ExtendRefusal::CrossesOutline));
+        }
+    }
     let fresh = (0..outer.len()).collect();
     let outer = outer
         .into_iter()
@@ -892,6 +908,114 @@ pub fn check_trim_outline(k: &mut Kernel, b: &mut Brep, f: FaceId) -> Result<()>
         ));
     }
     Ok(())
+}
+
+/// The two sides of face `f`'s rectangle `rect` that its growth past `grown` carried on: on
+/// each, the corner it had, with the grown side still at the parameter `was`, and the one it has.
+fn carried_corners(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    rect: &Extent2d,
+    grown: BoxSide,
+    was: f64,
+) -> Result<[[Point3; 2]; 2]> {
+    let s = b
+        .face(f)?
+        .surface
+        .as_ref()
+        .ok_or_else(|| SolidError::invalid_input(OP, "a face without a surface"))?;
+    let (lo, hi) = (rect.min(), rect.max());
+    let corner = |at: f64, beside: f64| {
+        let uv = if grown.is_u() {
+            Point2::new(at, beside)
+        } else {
+            Point2::new(beside, at)
+        };
+        s.evaluate_point(k, uv)
+    };
+    let (first, second) = if grown.is_u() {
+        (lo.y, hi.y)
+    } else {
+        (lo.x, hi.x)
+    };
+    let to = grown.at(rect);
+    Ok([
+        [corner(was, first)?, corner(to, first)?],
+        [corner(was, second)?, corner(to, second)?],
+    ])
+}
+
+/// How far a side must go between two of its points for them to be a crossing of its own, and
+/// not one place found twice: four times the distance the search takes two curves to meet
+/// within, which the two parts of a smooth side are to either side of the point they share.
+const APART: f64 = 4.0 * CURVE_TOLERANCE;
+
+/// The points of a side read between two of its parameters to tell whether it went [`APART`].
+const BETWEEN: u32 = 8;
+
+/// Whether `side`, one of the sides `carried` on ([`carried_corners`]) and on the surface's own
+/// parameter, crosses itself between the part it had and the part added past the parameter `was`,
+/// anywhere but at its own two ends (a side that closes). `false` for any other curve and for a
+/// straight one. A loop within the added part alone is not told, as a carried geodesic's is not.
+fn carried_side_crosses(
+    k: &Kernel,
+    side: &Curve,
+    carried: &[[Point3; 2]; 2],
+    was: f64,
+    tol: f64,
+) -> Result<bool> {
+    let span = side.natural_interval();
+    let (lo, hi) = (span.min(), span.max());
+    if !(was > lo && was < hi) || is_straight(side, tol)? {
+        return Ok(false);
+    }
+    let near = |p: Point3, q: Point3| (p - q).length() <= 10.0 * tol;
+    let ends = [side.evaluate_point(k, lo)?, side.evaluate_point(k, hi)?];
+    let joint = side.evaluate_point(k, was)?;
+    let grown_to = |end: Point3| {
+        carried
+            .iter()
+            .any(|[from, to]| near(joint, *from) && near(end, *to))
+    };
+    let part = |a: f64, z: f64| -> Result<Curve> {
+        let mut c = side.copy(k)?;
+        c.trim(k, &mut Extent1d::from_raw(a, z), TrimMode::Silent)?;
+        Ok(c)
+    };
+    let [first, last] = ends;
+    let (added, kept) = if grown_to(first) {
+        (part(lo, was)?, part(was, hi)?)
+    } else if grown_to(last) {
+        (part(was, hi)?, part(lo, was)?)
+    } else {
+        return Ok(false);
+    };
+    let found = match intersect_curves(k, &added, &kept, true) {
+        Ok(found) => found,
+        Err(e)
+            if matches!(
+                e.intersect_failure(),
+                Some(crate::error::intersect::IntersectFailure::NoIntersection)
+            ) =>
+        {
+            return Ok(false);
+        }
+        Err(e) => return Err(e),
+    };
+    let points = found.points.unwrap_or_default();
+    for ((met, out), back) in points.into_iter().zip(found.params1).zip(found.params2) {
+        if ends.iter().all(|end| near(met, *end)) {
+            continue;
+        }
+        for i in 1..BETWEEN {
+            let t = out + (back - out) * f64::from(i) / f64::from(BETWEEN);
+            if (side.evaluate_point(k, t)? - met).length() > APART {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Whether a new curve of the grown outer loop crosses another of its curves anywhere but at an

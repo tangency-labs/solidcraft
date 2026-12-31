@@ -617,7 +617,7 @@ fn one_face(
         if measure != Measure::AllAlong
             || surf.extends_uniformly(k, &dom, grow, how, distance, as_a_geodesic(b))?
         {
-            return Ok(surface_grown(
+            let made = surface_grown(
                 k,
                 b,
                 f,
@@ -628,8 +628,13 @@ fn one_face(
                 how,
                 distance,
                 keep_side_splits,
-            )?
-            .map(plain));
+            );
+            // a rectangle within its surface that is not built so is a trimmed face still, and
+            // grows its trim as every other does
+            if !settled(&made) && !surf.is_whole_box(k, &dom)? {
+                return Ok(curved_trim_grown(k, b, f, picked, how, distance, true)?.map(plain));
+            }
+            return Ok(made?.map(plain));
         }
         return all_along(
             k,
@@ -668,6 +673,23 @@ fn one_face(
         }
     }
     Ok(trim_grown(k, b, f, picked, distance)?.map(plain))
+}
+
+/// Whether [`surface_grown`]'s answer for a rectangle within its surface stands: the sheet, a
+/// growth that crosses the face's own outline (the grown trim is the same curves, and crosses
+/// it too), or a stop asked for.
+fn settled(made: &solidcore::Result<Result<Brep>>) -> bool {
+    match made {
+        Ok(
+            Ok(_)
+            | Err(Error::TooFar {
+                why: ExtendRefusal::CrossesOutline,
+                ..
+            }),
+        ) => true,
+        Ok(Err(_)) => false,
+        Err(e) => e.is_cancelled(),
+    }
 }
 
 /// [`one_face`] on a curved face that is its surface's whole box, side `grow` of which the
@@ -887,7 +909,10 @@ fn whole_box_side(
     }
     // An undecided rectangle within its surface is still the old trimmed-face construction, not
     // a new refusal from a classification the trimmed route never needed.
-    let within = |rect: &Extent2d, on: f64| -> solidcore::Result<Option<BoxSide>> {
+    // Every trim becomes the side it lies on, so each is held to the body's own tolerance, not to
+    // the ten a side of the surface's whole box is found within: a trim that leans off its side by
+    // more stays as it is, and the face grows as a trimmed one.
+    let within = |rect: &Extent2d| -> solidcore::Result<Option<BoxSide>> {
         // Leave every other trimmed construction on its existing route before asking
         // whether its boundary is rectangular (which need not be decidable there).
         let mut eligible = false;
@@ -900,7 +925,7 @@ fn whole_box_side(
         if !eligible {
             return Ok(None);
         }
-        let Ok(side) = grown_side(k, b, surf, rect, &edges, picked, on)? else {
+        let Ok(side) = grown_side(k, b, surf, rect, &edges, picked, b.tolerance())? else {
             return Ok(None);
         };
         let off = as_a_geodesic(b);
@@ -913,7 +938,7 @@ fn whole_box_side(
             Err(e) => e,
         }
     } else {
-        if let Some(grow) = within(dom, near(b))? {
+        if let Some(grow) = within(dom)? {
             return Ok(Ok((grow, *dom)));
         }
         Error::Unsupported(NOT_WHOLE_BOX)
@@ -921,10 +946,8 @@ fn whole_box_side(
     let cut = how == Continuity::Natural && surf.is_free_or_extruded() && trimmed_within(&refusal);
     if cut {
         if let Some(rect) = trimmed_rectangle(k, b, f, surf, &edges)? {
-            // (its cut edges become the rectangle's sides, so they are held to the body's own
-            // tolerance, not to the ten a side already the surface's own is found within)
             if rect != *dom {
-                if let Some(grow) = within(&rect, b.tolerance())? {
+                if let Some(grow) = within(&rect)? {
                     return Ok(Ok((grow, rect)));
                 }
             }
@@ -1206,10 +1229,11 @@ fn grown_sheet(
         let grown = grown.copy_and_add_analytics(k)?;
         sheet_on(k, grown, b.tolerance())?
     } else {
-        // Keep the B-spline's parameters and support. Only the selected boundary moves;
+        // Keep the B-spline's parameters and support. Only the selected boundary moves (the
+        // others lie on their sides within the body's tolerance: [`whole_box_side`]);
         // rebuilding its whole support would undo the earlier cuts on the other sides.
         let (mut r, nf) = sheet_on_box(k, grown, &face_dom, b.tolerance())?;
-        match check_trim_outline(k, &mut r, nf) {
+        match check_trim_outline(k, &mut r, nf, &face_dom, grow, grow.at(dom)) {
             Ok(()) => (r, nf),
             // (typed, as the geodesic trim's own refusals are: [`finish_curved_trim`])
             Err(e @ (SolidError::ExtendRefused { .. } | SolidError::Unsupported { .. })) => {
@@ -1642,6 +1666,7 @@ fn grows_its_trim(
 mod tests {
     use super::*;
     use solidcore::geom::axis2_placement::Axis2Placement;
+    use solidcore::geom::extent1d::Extent1d;
     use solidcore::geom::vector3d::Vec3;
     use solidcore::surface::cone::Cone;
     use solidcore::surface::surface::SurfaceKind;
@@ -1839,6 +1864,145 @@ mod tests {
                         "{row}: {before} -> {after}, added {added}"
                     );
                 }
+            }
+        }
+    }
+
+    /// The curve through the Bezier points `row` (x, y) over u from 0 to `to`, extruded from z = 0
+    /// at v = 0 to `high` at v = 1.
+    fn extruded_bezier(row: &[[f64; 2]], to: f64, high: f64) -> Surface {
+        use solidcore::nurbs::b_spline_surface::BSplineSurface;
+        use solidcore::nurbs::math::{CPoint, NOW};
+        use solidcore::nurbs::srf_basic::Surface as Net;
+
+        let rows = row
+            .iter()
+            .map(|&[x, y]| vec![CPoint::new(x, y, 0.0, NOW), CPoint::new(x, y, high, NOW)])
+            .collect();
+        let mut knots = vec![0.0; row.len()];
+        knots.extend(vec![to; row.len()]);
+        let net = Net::new(rows, row.len() - 1, 1, knots, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+        Surface::from(BSplineSurface::from_gw_nurb(&net))
+    }
+
+    /// The edge of `b`'s face through `p`.
+    fn kernel_edge_at(k: &Kernel, b: &Brep, p: Vec3) -> EdgeId {
+        *b.edge_list()
+            .iter()
+            .find(|&&e| edge_distance(k, b, e, p) < 1e-6)
+            .unwrap()
+    }
+
+    /// A side of a rectangle that would cross itself is refused as too far, typed, so a search for a
+    /// length tries a shorter one. The wall (u^2, u^3 - u, v), u 0 to 1.2, is cut to v 0.2 to 0.8
+    /// and grown past u = 0: at u = -1 it is back at (1, 0), where it was at u = 1. The curve is
+    /// 1.36 long from u = 0 to -1 (Simpson's rule on the speed (4 u^2 + (3 u^2 - 1)^2)^(1/2)), so
+    /// grown by 1.2 it stops short of itself, 0.6 by 1.2 more area, and by 2 it has crossed.
+    #[test]
+    fn a_rectangle_whose_side_would_cross_itself_is_too_far() {
+        // the blossoms of u^2 and u^3 - u at 0 and 1.2
+        let row = [[0.0, 0.0], [0.0, -0.4], [0.48, -0.8], [1.44, 0.528]];
+        let mut k = Kernel::default();
+        let surface = extruded_bezier(&row, 1.2, 1.0);
+        let dom = Extent2d::from_bounds(0.0, 0.2, 1.2, 0.8);
+        let (b, f) = sheet_on_box(&mut k, surface, &dom, 1e-6).unwrap();
+        let picked = kernel_edge_at(&k, &b, Vec3::new(0.0, 0.0, 0.5));
+        let natural = Continuity::Natural;
+        for measure in [Measure::ToTarget, Measure::AllAlong] {
+            let far = one_face(&mut k, &b, f, picked, natural, 2.0, measure, false).unwrap();
+            assert!(
+                matches!(
+                    far,
+                    Err(Error::TooFar {
+                        largest: None,
+                        why: ExtendRefusal::CrossesOutline
+                    })
+                ),
+                "{measure:?}: {:?}",
+                far.map(|_| ())
+            );
+            let short = one_face(&mut k, &b, f, picked, natural, 1.2, measure, false).unwrap();
+            let (short, note) = short.unwrap();
+            assert!(note.is_none(), "{measure:?}: {note:?}");
+            let (as_it_was, _) =
+                sheet_on_box(&mut k, extruded_bezier(&row, 1.2, 1.0), &dom, 1e-6).unwrap();
+            let old = Body::new(as_it_was).area(1e-8).unwrap();
+            let new = Body::new(short).area(1e-8).unwrap();
+            assert!(
+                (new - old - 0.72).abs() < 1e-6,
+                "{measure:?}: {old} -> {new}"
+            );
+        }
+    }
+
+    /// Growing a rectangle leaves its other trims within the body's tolerance of where they were.
+    /// The wall (10 u, 10 u^2, 10 v) is trimmed at v = 0.8 + `lean` u, the tolerance 1e-4, and its
+    /// side u = 1 moved 3 out. Level, the top is a side of the rectangle, which grows as one. With a
+    /// lean of 5e-5 it is 5e-4 higher at one end, five times the tolerance off the level line
+    /// through the other: the face is no rectangle, and the top must stay as it leans.
+    #[test]
+    fn a_trim_that_leans_past_the_tolerance_is_kept_when_the_wall_grows() {
+        use solidcore::curve::curve::Curve as KernelCurve;
+        use solidcore::nurbs::b_spline_curve::BSplineCurve;
+        use solidcore::nurbs::math::{CPoint, NOW};
+        use solidcore::topology::edge;
+
+        let tol = 1e-4;
+        for lean in [0.0, 5e-5] {
+            let mut k = Kernel::default();
+            let surface = extruded_bezier(&[[0.0, 0.0], [5.0, 0.0], [10.0, 10.0]], 1.0, 10.0);
+            let dom = Extent2d::from_bounds(0.0, 0.0, 1.0, 0.8 + lean);
+            let (mut b, f) = sheet_on_box(&mut k, surface.clone(), &dom, tol).unwrap();
+            let high = 8.0 + 10.0 * lean;
+            if lean > 0.0 {
+                // the top leans down to z = 8 at u = 0, and the side there ends where it does
+                let top = kernel_edge_at(&k, &b, Vec3::new(5.0, 2.5, high));
+                let left = kernel_edge_at(&k, &b, Vec3::new(0.0, 0.0, 4.0));
+                let points = [
+                    CPoint::new(0.0, 0.0, 8.0, NOW),
+                    CPoint::new(5.0, 0.0, 0.5 * (8.0 + high), NOW),
+                    CPoint::new(10.0, 10.0, high, NOW),
+                ];
+                let ends = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+                let leaning = BSplineCurve::from_data(3, 2, 5, 2, &points, &ends).unwrap();
+                let over = b.edge_mut(top).unwrap();
+                over.curve = Some(KernelCurve::from(leaning));
+                over.interval = Extent1d::from_raw(0.0, 1.0);
+                let up = &mut b.edge_mut(left).unwrap().interval;
+                *up = Extent1d::from_raw(up.min(), up.min() + (up.max() - up.min()) * 8.0 / high);
+                let corner = b.vertex_list().iter().copied().find(|&v| {
+                    let p = b.vertex(v).unwrap().point;
+                    p.x.abs() < 1e-6 && p.z > 7.0
+                });
+                b.vertex_mut(corner.unwrap()).unwrap().point = Vec3::new(0.0, 0.0, 8.0);
+                // the trims are those of the edges as they are now
+                let uses: Vec<_> = b.edgeuses().ids().collect();
+                for eu in uses {
+                    b.edgeuse_mut(eu).unwrap().uv_trim_curve = None;
+                }
+            }
+            let edges = face_p4::edges(&b, f, None, false, None).unwrap();
+            for &e in &edges {
+                edge::uv_trim_curve_of_surface(&k, &mut b, e, Some(f)).unwrap();
+            }
+            let picked = kernel_edge_at(&k, &b, Vec3::new(10.0, 10.0, 4.0));
+            let natural = Continuity::Natural;
+            let side =
+                whole_box_side(&k, &b, f, &surface, &dom, false, picked, natural, 3.0).unwrap();
+            assert_eq!(side.is_err(), lean > 0.0, "{lean}: {side:?}");
+            let measure = Measure::AllAlong;
+            let (grown, _) = one_face(&mut k, &b, f, picked, natural, 3.0, measure, false)
+                .unwrap()
+                .unwrap();
+            for i in 0..=8 {
+                let u = f64::from(i) / 8.0;
+                let was = Vec3::new(10.0 * u, 10.0 * u * u, 8.0 + 10.0 * lean * u);
+                let off = grown
+                    .edge_list()
+                    .iter()
+                    .map(|&e| edge_distance(&k, &grown, e, was))
+                    .fold(f64::INFINITY, f64::min);
+                assert!(off <= tol, "{lean}: the top moved {off} at u = {u}");
             }
         }
     }

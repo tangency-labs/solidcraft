@@ -518,7 +518,9 @@ one distance is again a line of the surface. Where the net proves that, exactly 
 body's tolerance (`surface/extend/uniform.rs`), a face cut to a smaller rectangle of the wall is
 extended the same way and no geodesic is marched: past the surface's own end
 (`Surface::can_extend_rectangular_side_within`), or first back over what a cut left of it
-(`Surface::grown_from_inside`). A net with one weight on every point is read as one without
+(`Surface::grown_from_inside`). The face is taken for that rectangle only where every trim lies
+within the body's tolerance of its side, and a side carried on is refused where its new part
+crosses the part it had (`trim_extend/curved.rs`). A net with one weight on every point is read as one without
 weights: a wall turned out of the axes is often written so. `Extended::runs_clear_of`
 (`surface/extend/clear.rs`) proves that a `Natural` extension has left a target behind for good:
 past its end every row only moves away from it.

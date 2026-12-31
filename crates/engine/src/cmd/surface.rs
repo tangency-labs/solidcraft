@@ -15785,6 +15785,11 @@ mod tests {
     /// #43241: two natural cubic walls over the reported fit points, z = 3..20,
     /// above a 40 by 40 floor. Their backward continuations meet near (2.51, 2.32).
     /// A supported trim has wall heights 20, not 17, and zero volume throughout.
+    /// The floor is left past both walls: by hand 1600 less what lies under wall A from the corner
+    /// (2.5117257, 2.3181154) to x = 40, 178.2679743, left of wall B from there to y = 40,
+    /// 156.8477284, and the corner's own rectangle, 5.8224700: 1259.0618273. (A natural cubic's
+    /// spans are P0 + (D0 - E) t + E t^3, E = h0 / (2 (h0 + h1)) ((h0 / h1) D1 - D0), and the same
+    /// from the other end; the areas are the integrals of y dx and x dy, by Simpson's rule.)
     /// A construction refusal must leave all three original sheets intact. The route
     /// and work regression is asserted separately in `solidcore-ops`' extension tests;
     /// this case exercises the command's preliminary extensions and subsequent cuts.
@@ -15817,6 +15822,8 @@ mod tests {
                 assert!((2.30..2.35).contains(&b.min.y) && (b.max.y - 40.0).abs() < 1e-6, "{b:?}");
                 assert!(floor.min.z.abs() < 1e-6 && floor.max.z.abs() < 1e-6, "{floor:?}");
                 assert!((floor.max.x - 40.0).abs() < 1e-6 && (floor.max.y - 40.0).abs() < 1e-6, "{floor:?}");
+                let kept = area(&s, "Floor");
+                assert!((kept - 1_259.061_827_3).abs() < 1e-3, "the floor is not cut along both walls: {kept}");
             }
             Err(e) => {
                 let error = e.to_string();
