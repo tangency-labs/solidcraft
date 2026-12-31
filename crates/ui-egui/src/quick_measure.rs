@@ -338,7 +338,7 @@ pub(crate) fn item_values(app: &SolveApp, it: &Value, dual: bool) -> Vec<(String
         // An open surface has no volume, so nothing to list.
         Some("body") => {
             if let Some(volume) = it["volume_mm3"].as_f64() {
-                lines.push(format!("{}  {}", tr_by_id("Volume"), crate::prefs::show_measure(app, volume, 3, dual)));
+                lines.push((format!("{}  {}", tr_by_id("Volume"), crate::prefs::show_measure(app, volume, 3, dual)), Some("volume")));
             }
         }
         _ => {}
