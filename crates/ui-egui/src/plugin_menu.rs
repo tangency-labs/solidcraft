@@ -2589,8 +2589,9 @@ fn selection_input(field: &Field, picks: &[Sel]) -> SelInput {
 /// The same accepted, bounded selection used when a form first opens.
 fn prefill_selection(field: &Field, picks: &mut Vec<Sel>, selected: &[Sel]) -> bool {
     let Kind::Selection { accept, max, .. } = field.kind else { return false };
-    // A point on another copy of a part fits snap points, but no plugin category takes it.
-    let takes = |s: &&Sel| crate::dialogs::fits(accept, s) && !matches!(s, Sel::PlacedSketchPoint { .. });
+    // A point on another copy of a part and a component's origin fit snap points, but no plugin
+    // category takes them.
+    let takes = |s: &&Sel| crate::dialogs::fits(accept, s) && !matches!(s, Sel::PlacedSketchPoint { .. } | Sel::ConstructionPoint { .. });
     picks.extend(selected.iter().filter(takes).take(max.unwrap_or(usize::MAX)).cloned());
     !picks.is_empty()
 }

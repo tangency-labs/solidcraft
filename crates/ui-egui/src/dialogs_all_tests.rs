@@ -967,7 +967,7 @@ fn representative(h: &Harness, command: &str) -> Dialog {
             } else {
                 vec![Sel::Body { name: name.into() }]
             }
-        } else if input.accept == crate::dialogs_assembly::SNAPS {
+        } else if input.is_joint_origin() || input.is_frame() {
             // A joint origin takes datums too now (PLANES, AXES), but a joint's two sides must
             // sit on different components: face snaps keep each side on its own component.
             vec![face_sel(s, point).unwrap()]
@@ -6921,7 +6921,8 @@ fn fields_of_one_purpose_take_the_same_picks() {
     use crate::selection::Purpose;
     /// The fields that differ, as `command: label`. This list only gets shorter: build a new field
     /// with its purpose's constructor (`SelInput::axis`, `SelInput::direction`, `SelInput::plane`,
-    /// `SelInput::point`, `SelInput::frame`) instead of adding it here.
+    /// `SelInput::point`, `SelInput::frame`, `SelInput::face_place`, `SelInput::round_face`,
+    /// `SelInput::joint_origin`) instead of adding it here.
     ///
     /// Why they differ, and what has to come first:
     /// - A line whose place counts as well is no direction: Axis Through Edge's Edge, Perpendicular
@@ -6933,10 +6934,17 @@ fn fields_of_one_purpose_take_the_same_picks() {
     /// - A sketch pattern's directions are lines of the sketch being edited.
     /// - Living Hinge's Anchor takes fewer kinds until its command keeps the point picked.
     /// - Split Body's planes are several origin and construction planes, and no face.
+    /// - A boss, a rest and a snap fit stand on a flat face. Trim's Keep and a helix's start and end
+    ///   take a place on a face, and no sketch point.
+    /// - Thread and Shaft Spline take the round face, and no edge of it.
     /// - Section Analysis takes axes, edges and points as well, and works its plane out of them.
     /// - Align's sides take no component for bodies, which follow a frame on their own component
-    ///   only, and no sketch point for components.
-    const EXCEPTIONS: [&str; 19] = [
+    ///   only, and no snap point in the Assemble Mode tab.
+    /// - Free Move's fields take more: a body, which has a frame of its own there, and a sketch point
+    ///   kept with its sketch.
+    /// - A pivot of Free Move or Rotate takes no component and no joint origin: a component's row in
+    ///   the Browser picks what moves there.
+    const EXCEPTIONS: [&str; 32] = [
         "construct.axis.edge: Edge",
         "construct.axis.normal_to_face: Face or plane",
         "construct.plane.axis_point: Axis",
@@ -6948,14 +6956,27 @@ fn fields_of_one_purpose_take_the_same_picks() {
         "inspect.section: Plane",
         "occurrence.align, frames: From",
         "occurrence.align, frames: To",
+        "plastic.boss: Position",
+        "plastic.rest: Position",
+        "plastic.snap_fit: Position",
         "scan.align: Direction",
         "scan.align: Primary plane",
+        "shaft_spline.insert: shaft_spline.pick_bore",
+        "shaft_spline.insert: shaft_spline.pick_shaft",
+        "sketch.helix, at a point: ui.helix_start_point",
         "sketch.pattern.rectangular: Direction",
         "sketch.pattern.rectangular: Direction 2",
         "solid.align, frames: From",
         "solid.align, frames: To",
         "solid.living_hinge: Anchor",
+        "solid.move, Coordinates: Pivot",
+        "solid.move, Coordinates: material.editor.reference",
+        "solid.move, Rotate: Pivot",
+        "solid.move: Pivot",
         "solid.split_body, keep one side: planes",
+        "solid.thread: Cylindrical face",
+        "surface.trim: Keep (points on it)",
+        "surface.trim: Keep of the other surface",
     ];
     let kinds = |purpose| match purpose {
         Purpose::Other => None,
@@ -6964,12 +6985,25 @@ fn fields_of_one_purpose_take_the_same_picks() {
         Purpose::Plane => Some(selection::PLANE_PICKS),
         Purpose::Point => Some(selection::POINT_PICKS),
         Purpose::Frame => Some(selection::FRAME_PICKS),
+        Purpose::FacePlace => Some(selection::FACE_PLACE_PICKS),
+        Purpose::RoundFace => Some(selection::ROUND_FACE_PICKS),
+        Purpose::JointOrigin => Some(crate::dialogs_assembly::SNAPS),
+        Purpose::Alignment => Some(crate::dialogs_assembly::ALIGNMENTS),
+        Purpose::MovePoint => Some(crate::dialogs_move::ORIGIN_POINTS),
     };
     let h = fixture();
     let mut fields: Vec<(String, SelInput)> = Vec::new();
     for spec in solidcraft_engine::command_specs() {
         let Some(d) = Dialog::for_command(&h.app, spec.id) else { continue };
         fields.extend(d.inputs.into_iter().map(|input| (format!("{}: {}", spec.id, input.label), input)));
+    }
+    // The commands whose window only `start` opens.
+    for command in ["solid.press_pull", "timeline.delete", "file.export_stl", "file.export_3mf", "file.export_urdf_options", "file.export_sdf"] {
+        assert!(Dialog::for_command(&h.app, command).is_none(), "{command} is covered above");
+        let mut h = fixture();
+        h.app.start(command);
+        let d = h.app.dialog.take().unwrap_or_else(|| panic!("{command} opens a window"));
+        fields.extend(d.inputs.into_iter().map(|input| (format!("{command}: {}", input.label), input)));
     }
     let mut axes: Vec<&str> = fields.iter().filter(|(_, input)| input.is_axis()).map(|(field, _)| field.as_str()).collect();
     axes.sort_unstable();
@@ -6978,8 +7012,8 @@ fn fields_of_one_purpose_take_the_same_picks() {
         ["construct.plane.at_angle: Axis", "solid.coil: Axis", "solid.pattern.circular: Axis", "solid.revolve: Axis", "surface.revolve: Axis"],
         "the axis fields a command's window opens with"
     );
-    // Fields a window shows for one of its types only.
-    for (mode, name) in crate::dialogs_move::TYPES.iter().enumerate() {
+    // Fields a window shows for one of its types only. Move/Copy opens with Free Move.
+    for (mode, name) in crate::dialogs_move::TYPES.iter().enumerate().skip(1) {
         fields.extend(crate::dialogs_move::inputs(mode).into_iter().map(|input| (format!("solid.move, {name}: {}", input.label), input)));
     }
     let mut pattern = Dialog::for_command(&h.app, "solid.pattern.rectangular").unwrap();
@@ -6988,7 +7022,25 @@ fn fields_of_one_purpose_take_the_same_picks() {
     let mut angle = Dialog::for_command(&h.app, "construct.plane.at_angle").unwrap();
     show_angle_pivot(&mut angle, true);
     fields.extend(angle.inputs.into_iter().map(|input| (format!("construct.plane.at_angle, axis direction only: {}", input.label), input)));
+    let mut attached = Dialog::for_command(&h.app, "construct.plane.offset").unwrap();
+    attached.add_attachment(crate::dialogs::attachment::Form::default());
+    fields.extend(attached.inputs.into_iter().skip(2).map(|input| (format!("construct.plane.offset, attached: {}", input.label), input)));
     fields.push(("solid.split_body, keep one side: planes".to_string(), split_trim::plane_input(true)));
+    let start = crate::dialogs_helix::point_input(crate::dialogs_helix::START_POINT);
+    fields.push((format!("sketch.helix, at a point: {}", start.label), start));
+    // A cam being edited has the fields of a new one, but no Tangent Chain on its profile and no
+    // snap points for its tip.
+    let (cam, edited) = (crate::dialogs_coupling::cam::inputs(false), crate::dialogs_coupling::cam::inputs(true));
+    let changed: Vec<&str> = cam.iter().zip(&edited).filter(|(new, edited)| new != edited).map(|(new, _)| new.label).collect();
+    assert_eq!(changed, ["Profile", "Tip (optional)"], "the fields of an edited cam that differ from a new one's");
+    for command in ["solid.align", "occurrence.align"] {
+        let mut align = Dialog::for_command(&h.app, command).unwrap();
+        crate::dialogs_align::frames::configure(&mut align, true);
+        fields.extend(align.inputs.into_iter().map(|input| (format!("{command}, frames: {}", input.label), input)));
+    }
+    for label in ["Pivot", "material.editor.reference"] {
+        fields.push((format!("solid.move, Coordinates: {label}"), crate::dialogs_move::coordinates::input(label)));
+    }
     let of = |purpose| {
         let mut of: Vec<&str> = fields.iter().filter(|(_, input)| input.purpose == purpose).map(|(field, _)| field.as_str()).collect();
         of.sort_unstable();
@@ -6999,9 +7051,13 @@ fn fields_of_one_purpose_take_the_same_picks() {
         [
             "construct.plane.square_to_line: Line",
             "frame.rotate_member: ui.rotate_member.parallel_to",
+            "occurrence.align, frames: align.from_u",
+            "occurrence.align, frames: align.to_u",
             "scan.align: Direction",
             "sketch.pattern.rectangular: Direction",
             "sketch.pattern.rectangular: Direction 2",
+            "solid.align, frames: align.from_u",
+            "solid.align, frames: align.to_u",
             "solid.pattern.rectangular: Direction",
             "solid.pattern.rectangular: Direction 2",
             "solid.split_face: Direction",
@@ -7043,6 +7099,7 @@ fn fields_of_one_purpose_take_the_same_picks() {
         of(Purpose::Point),
         [
             "construct.plane.at_angle, axis direction only: Pivot",
+            "construct.plane.offset, attached: ui.origin",
             "construct.plane.offset: Through point",
             "solid.cell_grid: Anchor",
             "solid.living_hinge: Anchor"
@@ -7050,27 +7107,99 @@ fn fields_of_one_purpose_take_the_same_picks() {
         "the fields for one point of the model"
     );
 
-    for command in ["solid.align", "occurrence.align"] {
-        let mut align = Dialog::for_command(&h.app, command).unwrap();
-        crate::dialogs_align::frames::configure(&mut align, true);
-        fields.extend(align.inputs.into_iter().map(|input| (format!("{command}, frames: {}", input.label), input)));
-    }
-    let mut frames: Vec<&str> = fields.iter().filter(|(_, input)| input.is_frame()).map(|(field, _)| field.as_str()).collect();
-    frames.sort_unstable();
     assert_eq!(
-        frames,
-        ["occurrence.align, frames: From", "occurrence.align, frames: To", "solid.align, frames: From", "solid.align, frames: To"],
+        of(Purpose::Frame),
+        [
+            "joint.as_built: Position",
+            "joint.create: Component 1",
+            "joint.create: Component 2",
+            "occurrence.align, frames: From",
+            "occurrence.align, frames: To",
+            "solid.align, frames: From",
+            "solid.align, frames: To",
+            "solid.move, Coordinates: Pivot",
+            "solid.move, Coordinates: material.editor.reference",
+        ],
         "the fields for a position and a direction"
     );
 
+    assert_eq!(
+        of(Purpose::FacePlace),
+        [
+            "plastic.boss: Position",
+            "plastic.rest: Position",
+            "plastic.snap_fit: Position",
+            "sheet.hardware: ui.hardware_place",
+            "sketch.helix, at a point: ui.helix_start_point",
+            "solid.hole: Face",
+            "surface.trim: Keep (points on it)",
+            "surface.trim: Keep of the other surface",
+        ],
+        "the fields for a place on a face"
+    );
+    assert_eq!(
+        of(Purpose::RoundFace),
+        [
+            "construct.axis.through_cylinder: Face",
+            "joint.cam: Roller (optional)",
+            "joint.gear: Gear 1 (optional)",
+            "joint.gear: Gear 2 (optional)",
+            "joint.rack_pinion: Pinion (optional)",
+            "shaft_spline.insert: shaft_spline.pick_bore",
+            "shaft_spline.insert: shaft_spline.pick_shaft",
+            "solid.thread: Cylindrical face",
+        ],
+        "the fields for a round face"
+    );
+    assert_eq!(
+        of(Purpose::JointOrigin),
+        [
+            "assembly.constraint.create: Reference 1",
+            "assembly.constraint.create: Reference 2",
+            "joint.origin: Snap",
+            "motion.study: Point",
+            "motion.trace: Point",
+        ],
+        "the fields for a joint's origin"
+    );
+
+    assert_eq!(
+        of(Purpose::Alignment),
+        ["joint.create: dialog.alignment_1_optional", "joint.create: dialog.alignment_2_optional"],
+        "the fields for a direction a joint's side is turned to"
+    );
+    assert_eq!(
+        of(Purpose::MovePoint),
+        [
+            "solid.move, Point to Point: From",
+            "solid.move, Point to Point: To",
+            "solid.move, Point to Position: Point",
+            "solid.move, Rotate: Pivot",
+            "solid.move: Pivot",
+        ],
+        "the fields for a point of Move/Copy"
+    );
+
+    // A face or an edge alone says no purpose (an annotation's feature), so a round face field
+    // is known by its constructor only.
     let named = |label: &str| label == "Axis" || label.starts_with("Direction") || label.to_lowercase().contains("plane");
     let differs = |input: &SelInput| match kinds(input.purpose) {
         Some(accept) => input.accept != accept,
         None => {
             named(input.label)
-                || [Purpose::Axis, Purpose::Direction, Purpose::Plane, Purpose::Point, Purpose::Frame]
-                    .into_iter()
-                    .any(|p| kinds(p) == Some(input.accept))
+                || [
+                    Purpose::Axis,
+                    Purpose::Direction,
+                    Purpose::Plane,
+                    Purpose::Point,
+                    Purpose::Frame,
+                    Purpose::FacePlace,
+                    Purpose::JointOrigin,
+                    Purpose::Alignment,
+                    Purpose::MovePoint,
+                ]
+                .into_iter()
+                .any(|p| kinds(p) == Some(input.accept))
         }
     };
     let found: std::collections::BTreeSet<&str> = fields.iter().filter(|(_, input)| differs(input)).map(|(field, _)| field.as_str()).collect();

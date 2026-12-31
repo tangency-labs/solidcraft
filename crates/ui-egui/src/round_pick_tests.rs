@@ -638,3 +638,144 @@ fn offset_plane_through_a_round_edge_goes_through_its_centre() {
     let solidcraft_engine::doc::construct::ConstructGeom::Plane(plane) = built else { panic!("{built:?}") };
     assert!((plane.origin.z - 20.0).abs() < 1e-6, "{p}: {:?}", plane.origin);
 }
+
+/// #39314: a field takes a pick or leaves it whichever way the pick comes, and holds the same for
+/// it: under the pointer (the hover and the click), selected before the dialog opened, or in a box.
+/// One pick differs for a reason: over a face a sketch point stands for its place on that face, and
+/// selected before it is the point itself, which Insert Hardware builds on. With no face under the
+/// pointer, as here, there is no place.
+#[test]
+fn every_way_into_a_field_takes_the_same_picks() {
+    use crate::dialogs::{Dialog, field_takes};
+    use crate::selection::SelInput;
+    let mut h = shaft();
+    let sketch = h.app.run("sketch.create", json!({"plane": "XY", "name": "Oval"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.point", json!({"point": [12, 7], "id": "mark"})).unwrap();
+    h.app.run("sketch.ellipse", json!({"center": [0, 80], "major": [10, 80], "minor_radius": 5})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.extrude", json!({"sketch": "Oval", "distance": 10, "operation": "new", "body_name": "Post"})).unwrap();
+    h.frames(2);
+    let (wall, rim, cap) = picks(&h);
+    let oval = {
+        let st = h.app.session.world_state().unwrap();
+        let edges = &st.body("Post").unwrap().mesh().edges;
+        let index = edges.iter().position(|e| e.len() > 2 && e.iter().all(|p| p.z > 9.0)).unwrap();
+        Sel::Edge { body: "Post".into(), index, point: crate::viewport::polyline_mid(&edges[index]) }
+    };
+    let origin = Sel::Vertex { body: String::new(), point: Vec3::ZERO };
+    let named_origin = Sel::ConstructionPoint { name: "O".into(), feature: None };
+    let copy = Sel::PlacedSketchPoint { sketch, id: "mark".into(), path: vec![1] };
+    let samples: [(&str, Hit, Sel); 11] = [
+        ("flat face", hit(&cap), cap),
+        ("round face", hit(&wall), wall),
+        ("circular edge", hit(&rim), rim),
+        ("elliptic edge", hit(&oval), oval),
+        ("plane", Hit::Plane { name: "XY".into(), point: Vec3::ZERO, feature: None }, Sel::Plane { name: "XY".into(), feature: None }),
+        ("axis", Hit::Axis { name: "Z".into(), feature: None }, Sel::Axis { name: "Z".into(), feature: None }),
+        (
+            "corner",
+            Hit::Vertex { body: "Post".into(), point: Vec3::new(10.0, 80.0, 0.0) },
+            Sel::Vertex { body: "Post".into(), point: Vec3::new(10.0, 80.0, 0.0) },
+        ),
+        ("origin", Hit::Vertex { body: String::new(), point: Vec3::ZERO }, origin),
+        ("origin by name", Hit::ConstructionPoint { name: "O".into(), feature: None }, named_origin),
+        (
+            "sketch point",
+            Hit::SketchPoint { sketch, id: "mark".into(), at: cad_values::Vec2::new(12.0, 7.0) },
+            Sel::SketchPoint { id: format!("{sketch}:mark") },
+        ),
+        ("sketch point on another copy", Hit::PlacedSketchPoint { sketch, id: "mark".into(), path: vec![1], at: Vec3::new(12.0, 7.0, 0.0) }, copy),
+    ];
+    let fields = [
+        ("axis", SelInput::axis("Axis")),
+        ("direction", SelInput::direction("Direction")),
+        ("plane", SelInput::plane("Plane")),
+        ("point", SelInput::point("Point")),
+        ("place on a face", SelInput::face_place("Face")),
+        ("round face", SelInput::round_face("Face")),
+        ("joint origin", SelInput::joint_origin("Snap")),
+        ("frame", SelInput::frame("From")),
+    ];
+    let s = &h.app.session;
+    let mut differ = Vec::new();
+    for (field, input) in fields {
+        let d = Dialog::new(Kind::Mirror, vec![input]);
+        for (name, hit, sel) in &samples {
+            let pointer = d.candidate(s, hit);
+            let given = field_takes::pick(s, &d.kind, &d.inputs[0], sel);
+            if pointer != given {
+                differ.push(format!("{field}, {name}: {pointer:?} under the pointer, {given:?} selected or boxed"));
+            }
+        }
+    }
+    let point = format!(
+        "place on a face, sketch point: None under the pointer, {:?} selected or boxed",
+        Some(Sel::SketchPoint { id: format!("{sketch}:mark") })
+    );
+    assert_eq!(differ, [point], "picks that one way takes and another leaves");
+}
+
+/// A post with an elliptic rim, which has no axis, as an edge pick.
+fn oval_rim(h: &mut Harness) -> Sel {
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Oval"})).unwrap();
+    h.app.run("sketch.ellipse", json!({"center": [0, 80], "major": [10, 80], "minor_radius": 5})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.extrude", json!({"sketch": "Oval", "distance": 10, "operation": "new", "body_name": "Post"})).unwrap();
+    h.frames(2);
+    let st = h.app.session.world_state().unwrap();
+    let edges = &st.body("Post").unwrap().mesh().edges;
+    let index = edges.iter().position(|e| e.len() > 2 && e.iter().all(|p| p.z > 9.0)).unwrap();
+    Sel::Edge { body: "Post".into(), index, point: crate::viewport::polyline_mid(&edges[index]) }
+}
+
+/// #39314: a box over an axis field takes the first edge that has an axis, as a click takes only
+/// such an edge. A box with none leaves the axis that is picked.
+#[test]
+fn a_box_over_an_axis_field_passes_over_edges_without_an_axis() {
+    let mut h = shaft();
+    let oval = oval_rim(&mut h);
+    let (_, rim, cap) = picks(&h);
+    for cmd in ["solid.revolve", "solid.pattern.circular", "construct.plane.at_angle", "surface.revolve"] {
+        h.app.start(cmd);
+        let mut d = h.app.dialog.clone().unwrap();
+        d.active = 1;
+        assert_eq!(d.candidate(&h.app.session, &hit(&oval)), None, "{cmd}: a click leaves the elliptic rim");
+        d.take_box(&h.app.session, vec![oval.clone(), rim.clone()], false);
+        assert_eq!(d.inputs[1].items, vec![rim.clone()], "{cmd}: the box takes the round rim");
+        for nothing in [&oval, &cap] {
+            d.take_box(&h.app.session, vec![nothing.clone()], false);
+            assert_eq!(d.inputs[1].items, vec![rim.clone()], "{cmd}: a box with no axis in it keeps the pick");
+        }
+        h.app.dialog = None;
+    }
+}
+
+/// #39314: a round edge selected before Offset Plane opens is the centre of its circle in Through
+/// point, as a click on it is: the shaft's top rim is centred on (40, 0, 10). A straight edge is no
+/// point. In Cell Grid and Living Hinge a selected edge still picks the body it is on.
+#[test]
+fn a_round_edge_selected_first_is_its_centre_in_a_point_field() {
+    let mut h = shaft();
+    h.app.run("solid.box", json!({"length": 20, "width": 10, "height": 6, "corner": [60, 0, 0], "body_name": "Block"})).unwrap();
+    h.frames(2);
+    let (_, rim, _) = picks(&h);
+    let straight = crate::dialogs::edge_sel(&h.app.session, Vec3::new(70.0, 0.0, 6.0)).unwrap();
+    let mut opened = |cmd: &str, label: &str, selected: &Sel| {
+        h.app.dialog = None;
+        h.app.session.selection = vec![selected.clone()];
+        let field = point_field(&mut h, cmd, label);
+        let d = h.app.dialog.as_ref().unwrap();
+        let at = |sel| crate::dialogs_cell_grid::anchor_point(&h.app, sel);
+        let clicked = d.candidate(&h.app.session, &hit(selected));
+        (d.inputs[field].items.clone(), clicked, d.inputs[field].items.first().and_then(at), d.items())
+    };
+    let (taken, clicked, centre, _) = opened("construct.plane.offset", "Through point", &rim);
+    assert_eq!(taken, Vec::from_iter(clicked), "as a click there");
+    assert!(centre.unwrap().dist(Vec3::new(40.0, 0.0, 10.0)) < 1e-6, "{centre:?}");
+    let (taken, clicked, ..) = opened("construct.plane.offset", "Through point", &straight);
+    assert_eq!((taken, clicked), (vec![], None));
+    for cmd in ["solid.cell_grid", "solid.living_hinge"] {
+        let (taken, _, _, all) = opened(cmd, "Anchor", &rim);
+        assert_eq!((taken, all), (vec![], vec![Sel::Body { name: "Shaft".into() }]), "{cmd}");
+    }
+}

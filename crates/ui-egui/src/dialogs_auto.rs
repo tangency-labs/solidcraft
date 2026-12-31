@@ -11,7 +11,7 @@
 //! for Automatic, which hands the choice back to the picks.
 
 use super::{
-    AXES, Accept, CURVES, Dialog, EDGES, FACES, Kind, PLANES, SelInput, apply_commands, axis_input_takes, finished_sketch_pick, fits,
+    AXES, Accept, CURVES, Dialog, EDGES, FACES, Kind, PLANES, SelInput, apply_commands, field_takes, finished_sketch_pick, fits,
     one_line_angle_plane, planar_face, selection,
 };
 use crate::SolveApp;
@@ -179,11 +179,11 @@ pub(super) fn candidate(s: &Session, h: &Hit) -> Option<Sel> {
 pub(super) fn start(app: &SolveApp, tool: &str) -> Option<Dialog> {
     let tool = solidcraft_engine::find_command(tool)?.id;
     // No method of Axis takes a curve that isn't straight, so a selected circle is no pick for it.
-    let sketch_picks = if tool == "construct.axis" { PICKS & !CURVES } else { PICKS };
+    let sketch_picks = SelInput::new(REFERENCES, if tool == "construct.axis" { PICKS & !CURVES } else { PICKS }, true);
     let selected = app.session.selected_items().unwrap_or_default();
     let picks: Vec<Sel> = selected
         .into_iter()
-        .filter_map(|sel| if fits(PICKS, &sel) { Some(sel) } else { finished_sketch_pick(&app.session, sketch_picks, &sel) })
+        .filter_map(|sel| if fits(PICKS, &sel) { Some(sel) } else { finished_sketch_pick(&app.session, &sketch_picks, &sel) })
         .take(MAX)
         .collect();
     Some(choose(app, tool, picks, None))
@@ -307,23 +307,15 @@ pub(super) fn sync(app: &SolveApp, d: &mut Dialog) {
 }
 
 /// Whether `inp` can hold `sel` too, as a pre-selection fills it.
-fn takes(s: &Session, inp: &SelInput, sel: &Sel) -> bool {
-    let planar_ok = match sel {
-        Sel::Face { body, index, .. } => inp.accept & FACES != 0 || planar_face(s, body, *index).is_some(),
-        _ => true,
-    };
-    (inp.multi || inp.items.is_empty())
-        && fits(inp.accept, sel)
-        && !inp.rejects(sel)
-        && planar_ok
-        && (!inp.is_axis() || axis_input_takes(s, inp, sel))
+fn takes(s: &Session, kind: &Kind, inp: &SelInput, sel: &Sel) -> bool {
+    (inp.multi || inp.items.is_empty()) && field_takes::takes(s, kind, inp, sel)
 }
 
 /// Put every one of `picks` in an input of `d` that takes it, the first way `good` accepts.
 fn place(s: &Session, d: &mut Dialog, picks: &[Sel], good: &dyn Fn(&Dialog) -> bool) -> bool {
     let Some((sel, rest)) = picks.split_first() else { return good(d) };
     for k in 0..d.inputs.len() {
-        if !d.inputs.get(k).is_some_and(|inp| takes(s, inp, sel)) {
+        if !d.inputs.get(k).is_some_and(|inp| takes(s, &d.kind, inp, sel)) {
             continue;
         }
         if let Some(inp) = d.inputs.get_mut(k) {

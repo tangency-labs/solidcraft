@@ -7,7 +7,9 @@ use solidcraft_engine::doc::construct::{AttachmentDirection, GeoRef, PlaneAttach
 use solidcraft_engine::doc::{Document, Mat};
 use solidcraft_ui_intent::form::Quantity;
 
-const POINT: Accept = selection::VERTICES | selection::POINTS | selection::CONSTRUCTION_POINTS | selection::SNAP_POINTS;
+/// What an attachment's Direction takes: a point to turn to, or a line or curve to run along.
+const TOWARD: Accept =
+    selection::VERTICES | selection::POINTS | selection::CONSTRUCTION_POINTS | selection::SNAP_POINTS | EDGES | AXES | selection::CURVES;
 const LABELS: [&str; 2] = ["ui.origin", "ui.direction"];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -140,7 +142,7 @@ impl Dialog {
 
     pub(super) fn add_attachment(&mut self, form: Form) {
         for (index, label) in LABELS.into_iter().enumerate() {
-            let mut input = SelInput::new(label, if index == 0 { POINT } else { POINT | EDGES | AXES | selection::CURVES }, false);
+            let mut input = if index == 0 { SelInput::point(label) } else { SelInput::new(label, TOWARD, false) };
             if let Some(r) = &form.refs[index] {
                 input.items.push(r.item.clone());
             }

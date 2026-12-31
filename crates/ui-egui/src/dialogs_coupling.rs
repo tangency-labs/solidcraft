@@ -13,10 +13,7 @@ use solidcraft_engine::doc::expr::Kind as ValueKind;
 
 use crate::SolveApp;
 use crate::dialogs_assembly::Asm;
-use crate::selection::{EDGES, FACES, SelInput};
-
-/// What a round-face input takes: a face, or an edge of one.
-const ROUND: crate::selection::Accept = FACES | EDGES;
+use crate::selection::SelInput;
 
 #[derive(Clone, Debug)]
 pub struct CouplingForm {
@@ -59,6 +56,16 @@ fn roles(command: &str) -> ([&'static str; 2], bool) {
     }
 }
 
+/// The pick fields of the coupling `id`, for a new one and for one being edited: a gear's or
+/// pinion's round face, whose radius it takes. A screw has none.
+pub(crate) fn inputs(id: &str) -> Vec<SelInput> {
+    match id {
+        "joint.gear" => vec![SelInput::round_face("Gear 1 (optional)"), SelInput::round_face("Gear 2 (optional)")],
+        "joint.rack_pinion" => vec![SelInput::round_face("Pinion (optional)")],
+        _ => vec![],
+    }
+}
+
 pub fn start(app: &SolveApp, id: &str) -> Option<(Asm, Vec<SelInput>)> {
     let s = &app.session;
     let (_, turn_b) = roles(id);
@@ -70,20 +77,16 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Asm, Vec<SelInput>)> {
             first(&turns),
             turns.get(1).map(|j| j.0).unwrap_or(0),
             [crate::dialogs::length_default(&app.session, "10"), crate::dialogs::length_default(&app.session, "20")],
-            vec![SelInput::new("Gear 1 (optional)", ROUND, false), SelInput::new("Gear 2 (optional)", ROUND, false)],
+            inputs(id),
         ),
-        "joint.rack_pinion" => (
-            "joint.rack_pinion",
-            first(&turns),
-            first(&b_list),
-            [crate::dialogs::length_default(&app.session, "10"), String::new()],
-            vec![SelInput::new("Pinion (optional)", ROUND, false)],
-        ),
+        "joint.rack_pinion" => {
+            ("joint.rack_pinion", first(&turns), first(&b_list), [crate::dialogs::length_default(&app.session, "10"), String::new()], inputs(id))
+        }
         "joint.screw" => {
             // A joint that turns and slides is a screw on its own.
             let both = turns.iter().find(|t| b_list.iter().any(|l| l.0 == t.0)).map(|t| t.0);
             let a = both.unwrap_or(first(&turns));
-            ("joint.screw", a, both.unwrap_or(first(&b_list)), [crate::dialogs::length_default(&app.session, "1.5"), String::new()], vec![])
+            ("joint.screw", a, both.unwrap_or(first(&b_list)), [crate::dialogs::length_default(&app.session, "1.5"), String::new()], inputs(id))
         }
         _ => return None,
     };

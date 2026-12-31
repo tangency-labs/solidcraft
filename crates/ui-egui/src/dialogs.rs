@@ -19,7 +19,8 @@ use solidcraft_engine::geom::Aabb3;
 
 use crate::SolveApp;
 use crate::selection::{
-    self, AXES, Accept, BODIES, CURVES, EDGES, FACES, PLANAR_FACES, PLANES, PROFILES, SelInput, SelectionExt as _, point_value as pt, polyline_mid,
+    self, AXES, Accept, BODIES, CURVES, EDGES, FACES, Objects, PLANAR_FACES, PLANES, PROFILES, SelInput, SelectionExt as _, point_value as pt,
+    polyline_mid,
 };
 use crate::tool_modifiers::{Audit, Scope, ToolModifiers};
 use crate::viewport::Hit;
@@ -30,6 +31,7 @@ pub(crate) mod attachment;
 mod auto;
 #[path = "dialogs_dense.rs"]
 mod dense;
+pub(crate) mod field_takes;
 mod pick_list;
 pub(crate) mod section;
 pub(crate) mod section_box;
@@ -287,9 +289,9 @@ const PROJECT_GEOMETRY: Accept = EDGES
 /// gives for it.
 const INTERSECT_GEOMETRY: Accept = EDGES | FACES | selection::SKETCH_LINES | PLANES | AXES;
 const RIB_AXIS_PICKS: Accept = AXES | EDGES | selection::SKETCH_LINES;
-/// What Align's From and To pick: model geometry, planes and the origin, and sketch points and
-/// circles (a frame the bodies follow, #6257).
-const ALIGN_PICKS: Accept = FACES | EDGES | selection::VERTICES | PLANES | selection::ORIGIN | selection::POINTS | CURVES;
+/// What Align's From and To pick: faces, edges, planes and the points of the model (#39319). The
+/// snap points come on top, except in the Assemble Mode tab.
+const ALIGN_PICKS: Accept = FACES | EDGES | PLANES | (selection::POINT_PICKS & !selection::SNAP_POINTS);
 const HOLE_TYPES: [&str; 3] = ["simple", "counterbore", "countersink"];
 const HOLE_LABELS: [&str; 3] = ["Simple", "Counterbore", "Countersink"];
 
@@ -892,11 +894,6 @@ crate::dialog_descriptor::dialog_descriptors! {
     }
 }
 
-/// The Single hole placement's input: places on planar faces. A pick on or near a sketch point
-/// that lies on the face (a circle's centre) is taken at that point, as Multiple picks it.
-/// Holes go on any face (flat or curved; the engine drills against the face's normal there).
-pub(crate) const HOLE_FACES: Accept = PLANAR_FACES | FACES | selection::POINTS;
-
 /// The Hole dialog's optional Target Bodies input (#25466): lets the user choose which bodies the
 /// hole cuts instead of leaving the choice to the command's automatic scope.
 fn hole_targets_input() -> SelInput {
@@ -904,9 +901,11 @@ fn hole_targets_input() -> SelInput {
 }
 
 /// The Single hole placement's inputs: the face, up to two reference edges (#37), and the optional
-/// bodies to cut (#25466).
+/// bodies to cut (#25466). Holes go on any face (flat or curved; the engine drills against the
+/// face's normal there). A pick on or near a sketch point that lies on the face (a circle's
+/// centre) is taken at that point, as Multiple picks it.
 fn single_hole_inputs() -> Vec<SelInput> {
-    let mut v = vec![SelInput::new("Face", HOLE_FACES, true)];
+    let mut v = vec![SelInput { multi: true, ..SelInput::face_place("Face") }];
     v.extend(crate::hole_refs::inputs());
     v.push(hole_targets_input());
     v
@@ -1659,9 +1658,15 @@ pub(crate) fn fits(a: Accept, s: &Sel) -> bool {
         Sel::Body { .. } => a & BODIES != 0,
         Sel::Plane { .. } => a & PLANES != 0,
         Sel::Axis { .. } => a & AXES != 0,
-        Sel::ConstructionPoint { .. } => a & selection::CONSTRUCTION_POINTS != 0,
+        Sel::ConstructionPoint { name, .. } => {
+            a & selection::CONSTRUCTION_POINTS != 0 || (a & (selection::ORIGIN | selection::SNAP_POINTS) != 0 && selection::is_origin(name))
+        }
         Sel::SketchCurve { .. } => a & (AXES | CURVES | selection::SKETCH_LINES) != 0,
         Sel::ExternalSketchCurve { .. } => a & selection::SKETCH_LINES != 0,
+        // The origin, and a point of no body: a snap point of a sketch curve, a place on one.
+        Sel::Vertex { body, .. } if body.is_empty() => {
+            a & (selection::VERTICES | selection::ORIGIN | selection::SNAP_POINTS | selection::CURVE_PLACES) != 0
+        }
         Sel::Vertex { .. } => a & selection::VERTICES != 0,
         Sel::PointCloudPoint { .. } => a & selection::CLOUD_POINTS != 0,
         Sel::CutFace { .. } | Sel::CutEdge { .. } | Sel::CutVertex { .. } => a & selection::CUT_FACES != 0,
@@ -1998,7 +2003,7 @@ impl Dialog {
             "face.delete" => Dialog::new(Kind::DeleteFaces { heal: true }, vec![SelInput::new("Faces", FACES, true).chains()]),
             "solid.boundary_fill" => Dialog::new(
                 Kind::BoundaryFill { operation: 0, cells: Vec::new(), of: Vec::new(), at: None },
-                vec![SelInput::new("Tools", FILL_TOOLS, true)],
+                vec![SelInput::new("Tools", selection::FILL_TOOLS, true)],
             ),
             "solid.align" | "occurrence.align" => {
                 // Align on the Assemble Mode tab (`occurrence.align`) places components. With none
@@ -2008,8 +2013,8 @@ impl Dialog {
                 // Anything selected first becomes the Components pick, as for Align from the model.
                 let picked = !s.selection.is_empty();
                 let objects_tip = crate::dialogs_align::objects_tip(components);
-                // Bodies also take sketch points and circles: a frame the bodies follow (#6257).
-                let picks = if components { FACES | EDGES | selection::VERTICES | PLANES | selection::ORIGIN } else { ALIGN_PICKS };
+                // Bodies also take sketch circles: a frame the bodies follow (#6257).
+                let picks = if components { ALIGN_PICKS } else { ALIGN_PICKS | CURVES };
                 // From the Assemble Mode tab the picks are the model's own faces, edges and corners,
                 // so a click on a face takes the face (flush and facing), not a snap point near it.
                 let picks = if id == "occurrence.align" { picks } else { picks | selection::SNAP_POINTS };
@@ -2453,6 +2458,17 @@ impl Dialog {
                 }
                 continue;
             }
+            // A sketch point selected in the view goes there as a click on it does, on a copy of its
+            // part too: From and To take sketch points on the Assemble tab, which has no snap points.
+            if matches!(d.kind, Kind::Align { .. })
+                && let Sel::ExternalSketchPoint { sketch, id } | Sel::PlacedSketchPoint { sketch, id, .. } = sel
+            {
+                let point = Sel::SketchPoint { id: format!("{sketch}:{id}") };
+                if let Some(inp) = d.inputs.iter_mut().skip(1).find(|i| i.items.is_empty() && fits(i.accept, &point)) {
+                    inp.items.push(if matches!(sel, Sel::PlacedSketchPoint { .. }) { sel.clone() } else { point });
+                }
+                continue;
+            }
             if matches!(d.kind, Kind::Align { components: true, .. }) || matches!(&d.kind, Kind::ScanAlign(f) if f.target_cloud.is_none()) {
                 let occ = match sel {
                     Sel::Occurrence { path } if !path.is_empty() => Some(Sel::Occurrence { path: path.clone() }),
@@ -2477,7 +2493,7 @@ impl Dialog {
                 && let Sel::Occurrence { path } = sel
                 && !path.is_empty()
                 && let Some(inp) = d.inputs.first_mut()
-                && (inp.accept == BODIES || inp.accept == selection::BODY_OR_FEATURE)
+                && matches!(inp.objects(), Some(Objects::Bodies | Objects::BodiesOrFeatures))
             {
                 if !inp.items.contains(sel) {
                     inp.items.push(sel.clone());
@@ -2577,31 +2593,24 @@ impl Dialog {
                 _ => false,
             };
             let as_clicked = (!not_taken && !d.inputs.iter().any(|i| fits(i.accept, selected)))
-                .then(|| d.inputs.iter().find_map(|i| finished_sketch_pick(s, i.accept, selected)))
+                .then(|| d.inputs.iter().find_map(|i| finished_sketch_pick(s, i, selected)))
                 .flatten();
             let curves_only = matches!(selected, Sel::ExternalSketchCurve { .. }) && d.inputs.iter().any(|i| i.accept & CURVES != 0);
             let sel = as_clicked.as_ref().unwrap_or(selected);
-            // Planar-only inputs take planar faces only.
-            let planar_ok = match sel {
-                Sel::Face { body, index, .. } if matches!(d.kind, Kind::Sketch) => sketch_plane_face(s, body, *index).is_some(),
-                Sel::Face { body, index, .. } => planar_face(s, body, *index).is_some(),
-                _ => true,
-            };
             let feature_body_ok = match sel {
                 Sel::Feature { id } => s.doc.feature(*id).is_some_and(|f| f.kind.can_supply_bodies()),
                 _ => true,
             };
             let takes = |i: &SelInput| {
-                fits(i.accept, sel)
-                    && (as_clicked.is_none() || (finished_sketch_pick(s, i.accept, selected).is_some() && (!curves_only || i.accept & CURVES != 0)))
+                field_takes::pick(s, &d.kind, i, sel).is_some()
+                    && (as_clicked.is_none() || (finished_sketch_pick(s, i, selected).is_some() && (!curves_only || i.accept & CURVES != 0)))
                     && (!i.is_axis() || id != "solid.coil")
                     && (i.multi || i.items.is_empty() || split_trim::adds_plane(&d.kind, i, sel))
-                    && (planar_ok || i.accept & FACES != 0 || !matches!(sel, Sel::Face { .. }))
-                    && (!i.is_axis() || axis_input_takes(s, i, sel))
                     && (feature_body_ok || i.accept & BODIES == 0 || i.accept & selection::FEATURES == 0)
-                    && !i.rejects(sel)
             };
             if let Some(inp) = d.inputs.iter_mut().find(|i| takes(i)) {
+                let centre = field_takes::centre(s, &d.kind, inp, sel);
+                let sel = centre.as_ref().unwrap_or(sel);
                 if matches!(d.kind, Kind::Split { trim: false, .. }) && inp.label == split_trim::SPLITTING_TOOL {
                     if !inp.items.is_empty() && !matches!(sel, Sel::Plane { .. }) {
                         continue;
@@ -3188,7 +3197,7 @@ impl Dialog {
     }
 
     fn pattern_uses_components(&self) -> bool {
-        is_pattern(&self.kind) && self.inputs.first().is_some_and(|i| i.accept == selection::OCCURRENCES)
+        is_pattern(&self.kind) && self.inputs.first().is_some_and(|i| i.objects() == Some(Objects::Components))
     }
 
     pub(crate) fn pattern_reference_input(&self, direction: usize) -> Option<usize> {
@@ -3202,7 +3211,7 @@ impl Dialog {
     /// A pattern copying picked faces: what they close in (a pocket, hole or boss). It has no
     /// To Object, skipped copies or Join.
     pub(crate) fn pattern_uses_faces(&self) -> bool {
-        is_pattern(&self.kind) && self.inputs.first().is_some_and(|i| i.accept == FACES)
+        is_pattern(&self.kind) && self.inputs.first().is_some_and(|i| i.objects() == Some(Objects::Faces))
     }
 
     pub(crate) fn pattern_skip_active(&self) -> bool {
@@ -3233,7 +3242,7 @@ impl Dialog {
     pub(crate) fn switch_pattern_to_features(&mut self, s: &Session, id: u64) -> bool {
         if self.active != 0
             || !is_pattern(&self.kind)
-            || !self.inputs.first().is_some_and(|i| i.accept == BODIES || i.accept == selection::OCCURRENCES)
+            || !self.inputs.first().is_some_and(|i| matches!(i.objects(), Some(Objects::Bodies | Objects::Components)))
             || !s.doc.feature(id).is_some_and(|f| !matches!(f.kind, FeatureKind::Sketch { .. }) && !f.kind.is_construction())
         {
             return false;
@@ -3248,7 +3257,7 @@ impl Dialog {
     fn set_pattern_object_type(&mut self, s: &Session, ty: usize) {
         // A pattern of components is spaced by distance, not up to a reference: leaving the
         // reference pick behind would show a picker that changes nothing.
-        if ty >= 2 && self.inputs.first().is_some_and(|i| i.accept != selection::OCCURRENCES && i.accept != FACES) {
+        if ty >= 2 && self.inputs.first().is_some_and(|i| !matches!(i.objects(), Some(Objects::Components | Objects::Faces))) {
             for direction in 0..PATTERN_REFERENCE_LABELS.len() {
                 if self.pattern_reference_input(direction).is_some() {
                     set_pattern_reference(self, direction, false);
@@ -3256,12 +3265,7 @@ impl Dialog {
             }
         }
         let Some(inp) = self.inputs.first_mut() else { return };
-        let cur = match inp.accept {
-            selection::FEATURES => 1,
-            selection::OCCURRENCES => 2,
-            FACES => 3,
-            _ => 0,
-        };
+        let cur = object_type(inp);
         if ty == cur {
             return;
         }
@@ -3611,7 +3615,7 @@ impl Dialog {
         // unresolved ID.
         if matches!(h, Hit::SketchPoint3d { .. })
             && !matches!(self.kind, Kind::OffsetPlane { .. } | Kind::Construct { .. } | Kind::Frame(_))
-            && inp.accept != crate::dialogs_move::PLACEMENT_POINTS
+            && !inp.is_move_point()
             && !crate::dialogs_move::coordinates::pick_active(self)
             && !crate::dialogs_weld::takes_points(self)
         {
@@ -3627,7 +3631,7 @@ impl Dialog {
             return offset_base_sketch(s, &sel).map(|_| sel);
         }
         // Features are also picked on the canvas: a face stands for the feature that made it.
-        if inp.accept == selection::FEATURES {
+        if inp.objects() == Some(Objects::Features) {
             return match h {
                 Hit::Face { body, index, point } => feature_of_face(s, body, *index, *point).map(|id| Sel::Feature { id }),
                 _ => None,
@@ -3658,18 +3662,10 @@ impl Dialog {
             return Some(Sel::Vertex { body: body.clone(), point: *point });
         }
         // The snap looked the face under the cursor up already, planar or not.
-        let sketch = matches!(self.kind, Kind::Sketch);
-        let sel = inp.accepts(h, s.active_sketch, |body, face| {
-            snap.and_then(|f| f.planar(body, face))
-                .unwrap_or_else(|| if sketch { sketch_plane_face(s, body, face) } else { planar_face(s, body, face) }.is_some())
-        })?;
-        if inp.rejects(&sel) {
-            return None;
-        }
-        let coil = matches!(self.kind, Kind::Primitive { cmd: "solid.coil", .. });
-        (!inp.is_axis() || if coil { coil_takes_as_axis(s, &sel) } else { axis_input_takes(s, inp, &sel) })
-            .then_some(sel)
-            .filter(|sel| crate::dialogs_assembly::alignment_accepts(s, self, sel))
+        let flat =
+            |body: &str, face: usize| snap.and_then(|f| f.planar(body, face)).unwrap_or_else(|| field_takes::flat_face(s, &self.kind, body, face));
+        let sel = inp.accepts(h, s.active_sketch, flat)?;
+        field_takes::takes_with(s, &self.kind, inp, &sel, flat).then_some(sel).filter(|sel| crate::dialogs_assembly::alignment_accepts(s, self, sel))
     }
 
     /// A round edge where a 3D point is wanted stands for its centre: a construction point's
@@ -3684,15 +3680,10 @@ impl Dialog {
         if a & EDGES != 0 || (a & selection::VERTICES == 0 && !places) {
             return None;
         }
-        let (centre, ..) = edge_circle(s, body, *index)?;
         if places {
-            return snap?.place_at(centre);
+            return snap?.place_at(edge_circle(s, body, *index)?.0);
         }
-        Some(if matches!(self.kind, Kind::Construct { .. } | Kind::OffsetPlane { .. }) {
-            Sel::Edge { body: body.clone(), index: *index, point: *mid }
-        } else {
-            Sel::Vertex { body: body.clone(), point: centre }
-        })
+        field_takes::circle_centre(s, &self.kind, &Sel::Edge { body: body.clone(), index: *index, point: *mid })
     }
 
     /// A shown region behind a face is still a profile pick. With automatic To Object
@@ -3974,7 +3965,7 @@ impl Dialog {
     pub fn refuse_sketch(&mut self, s: &Session, id: u64) -> bool {
         if self.active != 0
             || !is_pattern(&self.kind)
-            || !self.inputs.first().is_some_and(|i| i.accept == BODIES || i.accept == selection::FEATURES)
+            || !self.inputs.first().is_some_and(|i| matches!(i.objects(), Some(Objects::Bodies | Objects::Features)))
             || !s.doc.feature(id).is_some_and(|f| matches!(f.kind, FeatureKind::Sketch { .. }))
         {
             return false;
@@ -4249,8 +4240,9 @@ impl Dialog {
                 inp.items = inp.items.split_off(inp.items.len() - 1);
             }
         }
+        crate::dialogs_assembly::component_picked(self, &sel);
         let picked_at = self.active;
-        if !inp.multi && !inp.items.is_empty() && self.active + 1 < count {
+        if self.active_input().is_some_and(|inp| !inp.multi && !inp.items.is_empty()) && self.active + 1 < count {
             if self.attachment_pick(picked_at) {
                 // A local origin leads to the direction, even on a support with optional picks.
                 self.active += 1;
@@ -4385,9 +4377,15 @@ impl Dialog {
         if sels.is_empty() {
             return;
         }
+        // Nor does one with no axis in it, over an axis field.
+        if let Some(input) = self.active_input().filter(|input| input.is_axis())
+            && !sels.iter().any(|sel| field_takes::takes(s, &self.kind, input, sel))
+        {
+            return;
+        }
         if self.active == 1 && matches!(self.kind, Kind::Split { trim: false, .. }) {
             sels.retain(|sel| {
-                self.active_input().is_some_and(|input| fits(input.accept, sel) && !input.rejects(sel))
+                self.active_input().is_some_and(|input| field_takes::takes(s, &self.kind, input, sel))
                     && !matches!(sel, Sel::Body { name } if split_tool_body_refusal(&self.inputs, name).is_some())
             });
             let Some(tool) = sels.first() else { return };
@@ -4452,9 +4450,6 @@ impl Dialog {
         }
         let mut accepted = false;
         for x in sels {
-            if inp.rejects(&x) {
-                continue;
-            }
             if takes_components {
                 let occ = match x {
                     Sel::Occurrence { path } if !path.is_empty() => Some(Sel::Occurrence { path }),
@@ -4470,9 +4465,7 @@ impl Dialog {
                 continue;
             }
             let x = if measure { crate::viewport::measurement_selection(s, &x) } else { x };
-            if !fits(inp.accept, &x) {
-                continue;
-            }
+            let Some(x) = field_takes::pick(s, &self.kind, inp, &x) else { continue };
             retain_profile_list_sketch(&self.kind, inp, &x);
             accepted = true;
             if !inp.multi {
@@ -4581,7 +4574,7 @@ impl Dialog {
             if !inp.chained() || inp.items == inp.chain_written {
                 continue;
             }
-            let (tangent, loops, faces) = (inp.chain == Some(true), inp.open_loops, inp.accept == FACES);
+            let (tangent, loops, faces) = (inp.chain == Some(true), inp.open_loops, inp.objects() == Some(Objects::Faces));
             let listed = selection::ItemSet::of(&inp.items);
             let written = selection::ItemSet::of(&inp.chain_written);
             let gone = selection::ItemSet::of(inp.chain_written.iter().filter(|x| !listed.contains(x)));
@@ -5734,18 +5727,19 @@ fn profiles_used(s: &Session, sketch: u64) -> bool {
     s.doc.features.iter().any(|f| f.kind.profile_sels().iter().any(|(id, _)| *id == sketch))
 }
 
-/// The pick a click gives an input that takes `accept` for a curve or point of a finished sketch
+/// The pick a click gives `input` for a curve or point of a finished sketch
 /// that was selected before the window opened (`SelInput::accepts`): any curve where curves are
 /// taken, a straight one where axes are (a circle is no axis), and a point where sketch points
 /// are, but not as a face place (a Single hole's). A joint's alignment is no such axis: it takes a
 /// line only once its side is picked. An edit starts from what its feature saved, so a selected
 /// line or point fills none of its empty axis and point inputs.
-fn finished_sketch_pick(s: &Session, accept: Accept, sel: &Sel) -> Option<Sel> {
+fn finished_sketch_pick(s: &Session, input: &SelInput, sel: &Sel) -> Option<Sel> {
+    let accept = input.accept;
     let editing = REFILL.with(std::cell::Cell::get);
     match sel {
         Sel::ExternalSketchCurve { sketch, id }
             if accept & CURVES != 0
-                || (!editing && accept & AXES != 0 && accept != crate::dialogs_assembly::ALIGNMENTS && straight_sketch_curve(s, *sketch, id)) =>
+                || (!editing && accept & AXES != 0 && input.purpose != selection::Purpose::Alignment && straight_sketch_curve(s, *sketch, id)) =>
         {
             Some(selection::curve_pick(id, *sketch, s.active_sketch))
         }
@@ -6282,11 +6276,22 @@ pub(crate) fn point_tri_dist(p: Vec3, [a, b, c]: [Vec3; 3]) -> f64 {
 
 /// The pattern objects' label: features are picked in the timeline.
 fn objects_label(accept: Accept) -> &'static str {
-    match accept {
-        selection::FEATURES => "Features",
-        selection::OCCURRENCES => "Components",
-        FACES => "Faces",
+    match Objects::of(accept) {
+        Some(Objects::Features) => "Features",
+        Some(Objects::Components) => "Components",
+        Some(Objects::Faces) => "Faces",
         _ => "Objects",
+    }
+}
+
+/// The Object Type a pattern's or Mirror's objects have: `0` Bodies, `1` Features, `2` Components,
+/// `3` Faces.
+fn object_type(objects: &SelInput) -> usize {
+    match objects.objects() {
+        Some(Objects::Features) => 1,
+        Some(Objects::Components) => 2,
+        Some(Objects::Faces) => 3,
+        _ => 0,
     }
 }
 
@@ -6307,12 +6312,7 @@ fn object_type_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody, s: &Sess
     // components creates placements directly, while Edit Feature must redefine a timeline feature.
     let components = d.editing.is_none() || (!mirror && !edits_components(d, s));
     let Some(inp) = d.inputs.first() else { return };
-    let cur = match inp.accept {
-        selection::FEATURES => 1,
-        selection::OCCURRENCES => 2,
-        FACES => 3,
-        _ => 0,
-    };
+    let cur = object_type(inp);
     // Faces are copied by Rectangular and Circular Pattern only.
     let faces = matches!(d.kind, Kind::PatternRect { .. } | Kind::PatternCirc { .. });
     let offered: Vec<(usize, &str)> = [(0, "Bodies", true), (1, "Features", true), (2, "Components", components), (3, "Faces", faces)]
@@ -6707,26 +6707,36 @@ pub(crate) fn align_components(app: &SolveApp, d: &Dialog) -> Result<Vec<Vec<u64
     };
     let mut paths = occurrence_paths(s, sels(d, 0));
     let matching = crate::dialogs_align::frames::enabled(d);
-    if matching
-        && paths.is_empty()
-        && let Some(path) = sels(d, 1).first().and_then(|pick| crate::pick_frame::owner(s, pick))
-        && !path.is_empty()
-    {
-        paths.push(path);
-    }
+    // The placement of a pick on no body: a frame's, or a sketch or construction point's.
+    let owner = |i: usize| {
+        let pick = sels(d, i).first()?;
+        let point = matches!(pick, Sel::SketchPoint { .. } | Sel::PlacedSketchPoint { .. } | Sel::ConstructionPoint { feature: Some(_), .. });
+        crate::pick_frame::owner(s, pick).filter(|_| matching || point)
+    };
     if paths.is_empty() {
-        let body = body_of(1).ok_or("select components first")?;
-        // In Assemble mode the placement a drag on it moves, under the Drag choice: on
-        // Subassembly or Local joint a part inside a free subassembly, not the subassembly.
-        let path = if s.assembling() {
-            crate::occurrence_drag::scoped_placement_of(app, &body).ok().map(|(path, _)| path)
+        let placed = owner(1).filter(|path| !path.is_empty());
+        let path = if matching && placed.is_some() {
+            placed
         } else {
-            crate::occurrence_drag::placement_of(app, &body)
+            // A point moves what a face of its own part moves. A subassembly's own point is on the
+            // subassembly, also when only the parts inside it have bodies.
+            let own = match body_of(1) {
+                Some(body) => crate::occurrence_drag::own_path(s, &body),
+                None => placed.ok_or("select components first")?,
+            };
+            // In Assemble mode the placement a drag on it moves, under the Drag choice: on
+            // Subassembly or Local joint a part inside a free subassembly, not the subassembly.
+            if s.assembling() {
+                crate::occurrence_drag::scoped_placement_on(app, &own).map(|(path, _)| path)
+            } else {
+                crate::occurrence_drag::placement_on(app, &own)
+            }
         };
         paths.push(path.ok_or_else(|| tr!("ui.align_faces_not_a_part").to_string())?);
     }
-    if matching
-        && let Some(path) = sels(d, 2).first().and_then(|pick| crate::pick_frame::owner(s, pick))
+    // Cumulative snap refuses a To point on what moves in its own words.
+    if d.align_matches.is_none()
+        && let Some(path) = owner(2)
         && paths.iter().any(|m| path.starts_with(m))
     {
         return Err(tr!("ui.align_faces_same_part").into());
@@ -6975,7 +6985,7 @@ fn stored_input_reference_key(d: &Dialog, index: usize) -> Option<&'static str> 
             _ => (0..2).find(|&direction| d.pattern_reference_input(direction) == Some(index)).map(|direction| PATTERN_REFERENCES[direction]),
         };
     }
-    if !d.inputs.first().is_some_and(|i| i.accept == selection::FEATURES) {
+    if !d.inputs.first().is_some_and(|i| i.objects() == Some(Objects::Features)) {
         return None;
     }
     match (&d.kind, index) {
@@ -8833,14 +8843,11 @@ pub(crate) fn fill_cells(st: &solidcraft_engine::doc::ModelState, tools: &[Strin
         .collect()
 }
 
-/// What Boundary Fill's Tools take: bodies, upstream features, and planes that close them.
-const FILL_TOOLS: selection::Accept = BODIES | PLANES | selection::FEATURES;
-
 /// An input that takes bodies and nothing else a pick could be but a body's face, edge, vertex or
 /// component, which stand for their body there. Boundary Fill's Tools also take planes, and keep
 /// that.
 fn takes_only_bodies(i: &SelInput) -> bool {
-    i.accept == BODIES || i.accept == selection::BODY_OR_FEATURE || i.accept == FILL_TOOLS
+    matches!(i.objects(), Some(Objects::Bodies | Objects::BodiesOrFeatures | Objects::FillTools))
 }
 
 /// The origin and construction planes among the Boundary Fill tools, by name, as they lie.
@@ -8872,7 +8879,7 @@ pub(crate) fn plane_of_pick(s: &Session, name: &str, feature: Option<u64>) -> Op
 
 /// The point a construction point pick stands for: the picked feature's by its id when the pick
 /// carries one (#28984), else by name.
-fn point_of_pick(s: &Session, name: &str, feature: Option<u64>) -> Option<Vec3> {
+pub(crate) fn point_of_pick(s: &Session, name: &str, feature: Option<u64>) -> Option<Vec3> {
     let Some(id) = feature else { return point_by_name(s, name) };
     crate::open_meshing::session_world(s).construct.iter().find(|c| c.feature == id).and_then(|c| match &c.geom {
         solidcraft_engine::doc::construct::ConstructGeom::Point(p) => Some(*p),
@@ -16423,6 +16430,8 @@ enum Takes {
     Plane,
     /// One direction ([`SelInput::direction`]), but from these kinds.
     Direction(Accept),
+    /// One round face ([`SelInput::round_face`]).
+    RoundFace,
     /// These kinds, for no shared purpose.
     Kinds(Accept),
 }
@@ -16432,6 +16441,7 @@ impl Takes {
         match self {
             Takes::Plane => SelInput { multi: many, ..SelInput::plane(label) },
             Takes::Direction(accept) => SelInput { accept: *accept, multi: many, ..SelInput::direction(label) },
+            Takes::RoundFace => SelInput { multi: many, ..SelInput::round_face(label) },
             Takes::Kinds(accept) => SelInput::new(label, *accept, many),
         }
     }
@@ -16444,7 +16454,7 @@ impl Takes {
 /// An input that takes any number of picks fills a list parameter: everything picked goes into
 /// it, in the order it was picked. Only the average of points does, and its order means nothing.
 fn construct_picks(id: &str) -> Option<(&'static str, &'static str, &'static [(&'static str, Takes, &'static str, bool)])> {
-    use Takes::{Direction, Kinds, Plane};
+    use Takes::{Direction, Kinds, Plane, RoundFace};
     const POINT: Takes =
         Kinds(selection::VERTICES | selection::POINTS | selection::CONSTRUCTION_POINTS | selection::SNAP_POINTS | selection::CLOUD_POINTS);
     // Where the line lies counts as well, so it is no direction.
@@ -16452,9 +16462,7 @@ fn construct_picks(id: &str) -> Option<(&'static str, &'static str, &'static [(&
     const PATH: Takes = Kinds(EDGES | CURVES);
     const CURVE: Takes = Kinds(EDGES | CURVES | AXES);
     Some(match id {
-        "construct.axis.through_cylinder" => {
-            ("construct.axis.through_cylinder", "AXIS THROUGH CYLINDER", &[("Face", Kinds(FACES | EDGES), "face", false)])
-        }
+        "construct.axis.through_cylinder" => ("construct.axis.through_cylinder", "AXIS THROUGH CYLINDER", &[("Face", RoundFace, "face", false)]),
         "construct.axis.normal_to_face" => (
             "construct.axis.normal_to_face",
             "AXIS PERPENDICULAR TO FACE OR PLANE",

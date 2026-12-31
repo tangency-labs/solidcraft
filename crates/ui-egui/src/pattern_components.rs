@@ -5,7 +5,7 @@
 
 use crate::dialogs::tool_body::ToolBody;
 use crate::dialogs::{Dialog, Kind, pick_depth};
-use crate::selection::{BODIES, OCCURRENCES};
+use crate::selection::{OCCURRENCES, Objects};
 use crate::tool_form::Field;
 use solidcraft_engine::{Sel, Session};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -80,7 +80,7 @@ fn cached_whole(d: &mut Dialog, s: &Session) -> Vec<Vec<u64>> {
 /// Under a pattern's or Mirror's Object Type: when its bodies are whole components, say so and
 /// offer to pattern or mirror the components.
 pub(crate) fn offer_row(d: &mut Dialog, host: &mut impl ToolBody, s: &Session) {
-    if d.inputs.first().is_none_or(|i| i.accept != BODIES || i.items.is_empty()) {
+    if d.inputs.first().is_none_or(|i| i.objects() != Some(Objects::Bodies) || i.items.is_empty()) {
         return;
     }
     let placements = cached_whole(d, s);
@@ -159,7 +159,7 @@ pub(crate) fn start_with_components(d: &mut Dialog, s: &Session, preselection: &
             }
         }
     }
-    let Some(inp) = d.inputs.first_mut().filter(|i| i.accept == BODIES && i.items.is_empty()) else { return };
+    let Some(inp) = d.inputs.first_mut().filter(|i| i.objects() == Some(Objects::Bodies) && i.items.is_empty()) else { return };
     if placements.is_empty() {
         return;
     }

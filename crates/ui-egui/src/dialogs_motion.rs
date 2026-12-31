@@ -650,11 +650,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
                 preview: Box::default(),
             },
             // A point to plot, and the parts to check for collisions (each optional).
-            vec![
-                SelInput::new("Point", crate::dialogs_assembly::SNAPS, false),
-                SelInput::new("Components", BODIES, true),
-                SelInput::new("Against", BODIES, true),
-            ],
+            vec![SelInput::joint_origin("Point"), SelInput::new("Components", BODIES, true), SelInput::new("Against", BODIES, true)],
         ),
         "explode.create" => {
             (Mo::Explode { name: n("Exploded View", "explode.list"), scale: 1.0, preview: None, saved: None, shown: None, error: None }, vec![])

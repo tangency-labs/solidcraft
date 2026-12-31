@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use crate::gpu::{Frame, GpuScene, GpuTarget, SceneSlot};
 use crate::navigation::{CameraInput, NavCaps, orbit_drag};
-use crate::selection::{BoxSel, origin_quads, origin_size, ray_quad};
+use crate::selection::{BoxSel, Objects, origin_quads, origin_size, ray_quad};
 use crate::selection_mode::For;
 use crate::{SolveApp, icons};
 use solidcraft_theme::Tokens;
@@ -869,6 +869,12 @@ pub enum Hit {
         body: String,
         plane: u64,
         point: Vec3,
+    },
+    /// A named joint origin's triad, at its origin. Only a field for a frame is offered one
+    /// ([`crate::selection::SelInput::frame`]).
+    JointOrigin {
+        name: String,
+        at: Vec3,
     },
     /// An origin plane (XY, XZ, YZ) or a construction plane (by name, and its `feature` id).
     Plane {
@@ -8216,7 +8222,7 @@ fn snapping_mesh_corners(app: &SolveApp) -> bool {
 fn dialog_accepts_3d_curve_points(app: &SolveApp) -> bool {
     app.dialog.as_ref().is_none_or(|d| {
         matches!(d.kind, crate::dialogs::Kind::OffsetPlane { .. } | crate::dialogs::Kind::Construct { .. })
-            || d.active_input().is_some_and(|input| input.accept == crate::dialogs_move::PLACEMENT_POINTS)
+            || d.active_input().is_some_and(|input| input.is_move_point())
     })
 }
 
@@ -8589,6 +8595,7 @@ pub fn same_target(a: &Hit, b: &Hit) -> bool {
         (Hit::Plane { name: a, feature: f, .. }, Hit::Plane { name: b, feature: g, .. })
         | (Hit::Axis { name: a, feature: f }, Hit::Axis { name: b, feature: g })
         | (Hit::ConstructionPoint { name: a, feature: f }, Hit::ConstructionPoint { name: b, feature: g }) => a == b && f == g,
+        (Hit::JointOrigin { name: a, .. }, Hit::JointOrigin { name: b, .. }) => a == b,
         (Hit::PointCloudPoint { cloud: a, index: i, .. }, Hit::PointCloudPoint { cloud: b, index: j, .. }) => a == b && i == j,
         (Hit::MemberEnd { feature: f, line: l, end: e, .. }, Hit::MemberEnd { feature: g, line: m, end: k, .. }) => f == g && l == m && e == k,
         _ => false,
@@ -8863,9 +8870,10 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     }
     // Sketch points of the active sketch (of every shown sketch while a command takes points,
     // while idle or projecting, and while 3D drawing snaps to points on other visible sketches).
-    let accept = app.dialog.as_ref().and_then(|d| d.active_input()).map_or(0, |i| i.accept);
+    let input = app.dialog.as_ref().and_then(|d| d.active_input());
+    let accept = input.map_or(0, |i| i.accept);
     let wants_points = accept & crate::selection::POINTS != 0;
-    let move_points = accept == crate::dialogs_move::PLACEMENT_POINTS;
+    let move_points = input.is_some_and(|i| i.is_move_point());
     let refuses_origins = app.dialog.as_ref().is_some_and(|d| d.refuses_sketch_origins());
     let wire_nodes = picking_3d_curve_points(app);
     // An input that takes only points of other sketches (Project, #13246) is offered those and
@@ -9043,7 +9051,20 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     };
     let construction =
         construction_points_in(&shown_session).into_iter().map(|(name, feature, point)| (Hit::ConstructionPoint { name, feature }, point, 8.0));
-    for (hit, point, reach) in construction.chain(rings) {
+    // Named joint origins, on the dot of the triad drawn for each, for a field that takes them.
+    let origins: Vec<(Hit, Vec3, f32)> = if accept & crate::selection::JOINT_ORIGINS != 0 && !crate::render_workspace::active(app) {
+        crate::dialogs_assembly::origins_world(s)
+            .into_iter()
+            .filter(|(name, _)| crate::dialogs_assembly::origin_drawn(s, name))
+            .map(|(name, m)| {
+                let at = solidcraft_engine::doc::apply_point(&m, Vec3::ZERO);
+                (Hit::JointOrigin { name, at }, at, 8.0)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    for (hit, point, reach) in construction.chain(rings).chain(origins) {
         if let Some(sp) = proj.to_screen(point) {
             let dd = sp.distance(pos);
             let rank = (dd, prefer_free);
@@ -10802,6 +10823,7 @@ pub fn hit_sel(h: &Hit) -> Option<Sel> {
         Hit::Plane { name, feature, .. } => Sel::Plane { name: name.clone(), feature: *feature },
         Hit::Axis { name, feature } => Sel::Axis { name: name.clone(), feature: *feature },
         Hit::ConstructionPoint { name, feature } => Sel::ConstructionPoint { name: name.clone(), feature: *feature },
+        Hit::JointOrigin { name, .. } => Sel::JointOrigin { name: name.clone() },
         Hit::PointCloudPoint { cloud, index, point, .. } => Sel::PointCloudPoint { cloud: *cloud, index: *index, point: *point },
         // Only the Frame Member dialog's path takes one (`dialogs_frame::end_pick`).
         Hit::MemberEnd { .. } | Hit::Centreline { .. } | Hit::PatternOpening { .. } | Hit::TsplineMarker { .. } => return None,
@@ -10863,12 +10885,11 @@ pub(crate) fn sel_hit(app: &SolveApp, sel: &Sel) -> Option<Hit> {
             let at = crate::selection::line_midpoint(sk, sk.curve_index(id)?)?;
             Hit::SketchMidpoint { sketch, id: id.clone(), at }
         }
-        Sel::Body { .. }
-        | Sel::Feature { .. }
-        | Sel::Occurrence { .. }
-        | Sel::SketchConstraint { .. }
-        | Sel::Drawing { .. }
-        | Sel::JointOrigin { .. } => return None,
+        Sel::Body { .. } | Sel::Feature { .. } | Sel::Occurrence { .. } | Sel::SketchConstraint { .. } | Sel::Drawing { .. } => return None,
+        Sel::JointOrigin { name } => {
+            let (_, m) = crate::dialogs_assembly::origins_world(&app.session).into_iter().find(|(n, _)| n == name)?;
+            Hit::JointOrigin { name: name.clone(), at: solidcraft_engine::doc::apply_point(&m, Vec3::ZERO) }
+        }
     })
 }
 
@@ -11412,9 +11433,6 @@ pub(crate) fn dialog_pick_with_add(app: &mut SolveApp, hit: &Hit, sel: Sel, add:
             }
             _ => {}
         }
-    }
-    if crate::dialogs_move::coordinates::pick_active(&d) {
-        from_face = crate::dialogs_assembly::face_point_source(app, true, &sel);
     }
     let target = d.active;
     crate::dialogs::keep_picked_point(&mut d, hit, &sel);
@@ -17509,7 +17527,7 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
         // Bulk body selection follows the active component. A body kept lit so a sketch on it
         // stays clear is still outside that selection. Keep other dialogs and Move's reference
         // inputs free to pick across components.
-        let scoped_bodies = matches!(dialog_accept, None | Some(BODIES) | Some(crate::selection::BODY_OR_FEATURE))
+        let scoped_bodies = dialog_accept.is_none_or(|a| matches!(Objects::of(a), Some(Objects::Bodies | Objects::BodiesOrFeatures)))
             && app.dialog.as_ref().is_none_or(|d| matches!(d.kind, crate::dialogs::Kind::Move { .. }));
         let active_bodies = if scoped_bodies { active_body_names(app) } else { None };
         let measuring = measuring_mesh_edges(app);
@@ -18701,7 +18719,7 @@ pub(crate) fn standalone_points(app: &SolveApp) -> Vec<Vec3> {
 pub(crate) fn standalone_sketch_points(app: &SolveApp) -> Vec<(u64, Vec3)> {
     let st = crate::open_meshing::shown_world(app);
     let own: std::collections::HashSet<u64> = visible_sketches(app).into_iter().collect();
-    let move_points = app.dialog.as_ref().is_some_and(|d| d.inputs.iter().any(|input| input.accept == crate::dialogs_move::PLACEMENT_POINTS));
+    let move_points = app.dialog.as_ref().is_some_and(|d| d.inputs.iter().any(|input| input.is_move_point()));
     let mut out = Vec::new();
     for ss in &st.sketches {
         let sid = ss.feature;

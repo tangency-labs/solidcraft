@@ -275,6 +275,153 @@ fn a_component_moves_onto_another_components_origin() {
     }
 }
 
+/// Component "Arm", turned a quarter about X and moved by (50, 20, 10), which carries (x, y, z) to
+/// (x, -z, y) plus that move: its origin is at (50, 20, 10) and the joint origin "Seat", set at
+/// (3, 4, 5) on it, at (53, 15, 14). Component "Foot", a 4 x 4 x 4 box from its origin, is at
+/// (0, 0, 30). Gives their placements.
+fn arm_and_foot() -> (crate::scenario::Harness, u64, u64) {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let mut part = |name: &str, dims: [f64; 3]| {
+        h.app.run("component.create", json!({"name": name, "grounded": false})).unwrap();
+        let [length, width, height] = dims;
+        h.app.run("solid.box", json!({"length": length, "width": width, "height": height, "body_name": name})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.app.session.doc.occurrences.last().unwrap().id
+    };
+    let (arm, foot) = (part("Arm", [10.0, 8.0, 6.0]), part("Foot", [4.0, 4.0, 4.0]));
+    let seat = json!({"name": "Seat", "occurrence": arm, "frame": {"origin": [3, 4, 5], "x": [1, 0, 0], "z": [0, 0, 1]}});
+    h.app.run("joint.origin", seat).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": arm, "axis": [1, 0, 0], "angle": "90 deg", "origin": [0, 0, 0]})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": arm, "translate": [50, 20, 10]})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": foot, "translate": [0, 0, 30]})).unwrap();
+    (h, arm, foot)
+}
+
+/// Where `body` starts and ends in the world.
+fn corners(h: &crate::scenario::Harness, body: &str) -> [Vec3; 2] {
+    let b = crate::open_meshing::session_world(&h.app.session).body(body).unwrap().mesh().bounds();
+    [b.min, b.max]
+}
+
+/// A click on a component or a named joint origin in the Browser is a From, a To and a Point: its
+/// origin, where the design shows it. Selection keeps what it holds, and several To rows make a
+/// copy at each (#39314).
+#[test]
+fn browser_rows_of_components_and_joint_origins_are_points_of_a_move() {
+    let row = |id: u64| Sel::Occurrence { path: vec![id] };
+    let seat = Sel::JointOrigin { name: "Seat".into() };
+    let click = |h: &mut crate::scenario::Harness, label: &str| {
+        // Two clicks at one place in quick succession are a double-click.
+        h.frames(60);
+        h.step(&json!({"click": {"browser": label}})).unwrap();
+        h.frames(2);
+    };
+    let open = |mode: usize| {
+        let (mut h, arm, foot) = arm_and_foot();
+        h.app.session.selection = vec![row(foot)];
+        h.app.start("solid.move");
+        let mut d = h.app.dialog.take().unwrap();
+        switch_type(&h.app, &mut d, mode);
+        d.active = 1;
+        h.app.dialog = Some(d);
+        h.frames(2);
+        (h, arm, foot)
+    };
+    let picks = |h: &crate::scenario::Harness| h.app.dialog.as_ref().unwrap().inputs.iter().map(|i| i.items.clone()).collect::<Vec<_>>();
+    let apply = |h: &mut crate::scenario::Harness| {
+        let d = h.app.dialog.take().unwrap();
+        for (cmd, p) in crate::dialogs::apply_commands(&h.app, &d).unwrap() {
+            h.app.run(&cmd, p).unwrap();
+        }
+    };
+    // Foot's origin onto Arm's: by (50, 20, 10) - (0, 0, 30). Onto Seat: by (53, 15, 14) - (0, 0, 30).
+    for (label, at) in [("Arm:1", Vec3::new(50.0, 20.0, 10.0)), ("Seat", Vec3::new(53.0, 15.0, 14.0))] {
+        let (mut h, arm, foot) = open(POINT_TO_POINT);
+        click(&mut h, "Foot:1");
+        click(&mut h, label);
+        let pick = if label == "Seat" { seat.clone() } else { row(arm) };
+        assert_eq!(picks(&h), [vec![row(foot)], vec![row(foot)], vec![pick]], "{label}");
+        apply(&mut h);
+        let [low, high] = corners(&h, "Foot");
+        assert!(low.dist(at) < 1e-6 && high.dist(at + Vec3::new(4.0, 4.0, 4.0)) < 1e-6, "{label}: {low:?} {high:?}");
+    }
+    // From Seat to the design's origin: by (-53, -15, -14).
+    let (mut h, ..) = open(POINT_TO_POINT);
+    click(&mut h, "Seat");
+    h.app.dialog.as_mut().unwrap().inputs[2].items = vec![Sel::Vertex { body: String::new(), point: Vec3::ZERO }];
+    let p = params(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    let translate: [String; 3] = serde_json::from_value(p["translate"].clone()).unwrap();
+    near(Vec3::from(translate.map(|distance| len(&h.app, &distance).unwrap())), Vec3::new(-53.0, -15.0, -14.0));
+    // Point to Position: Foot's origin goes to the typed place, (1, 2, 3).
+    let (mut h, _, foot) = open(POINT_TO_POSITION);
+    click(&mut h, "Foot:1");
+    assert_eq!(picks(&h), [vec![row(foot)], vec![row(foot)]]);
+    if let Kind::Move { x, y, z, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+        (*x, *y, *z) = ("1 mm".into(), "2 mm".into(), "3 mm".into());
+    }
+    apply(&mut h);
+    near(corners(&h, "Foot")[0], Vec3::new(1.0, 2.0, 3.0));
+    // Two To rows: a copy at each, and Foot stays. A second click takes a row out again.
+    let (mut h, arm, foot) = open(POINT_TO_POINT);
+    let selected = h.app.session.selection.clone();
+    for label in ["Foot:1", "Arm:1", "Seat", "Foot:1", "Foot:1"] {
+        click(&mut h, label);
+    }
+    assert_eq!(picks(&h), [vec![row(foot)], vec![row(foot)], vec![row(arm), seat]]);
+    assert_eq!(h.app.session.selection, selected, "the rows were picks of the window alone");
+    assert!(several_destinations(h.app.dialog.as_ref().unwrap()));
+    apply(&mut h);
+    let world = crate::open_meshing::session_world(&h.app.session);
+    let mut lows: Vec<Vec3> = world.bodies.iter().filter(|b| b.name != "Arm").map(|b| b.mesh().bounds().min).collect();
+    lows.sort_by(|a, b| a.x.total_cmp(&b.x));
+    assert_eq!(lows.len(), 3, "{lows:?}");
+    for (low, at) in lows.into_iter().zip([Vec3::new(0.0, 0.0, 30.0), Vec3::new(50.0, 20.0, 10.0), Vec3::new(53.0, 15.0, 14.0)]) {
+        near(low, at);
+    }
+}
+
+/// The moved component's own origin and a joint origin on it go with the move made before in the
+/// same window, as its origin point does. Arm's placement, turned a quarter more about X and
+/// moved by (0, 0, 7), has its origin where that turn about the world's X puts (50, 20, 10):
+/// (50, -10, 20), plus the move, (50, -10, 27). A copy starts there too.
+#[test]
+fn a_moved_components_row_goes_with_the_move_made_so_far() {
+    let (mut h, arm, _) = arm_and_foot();
+    h.app.start("solid.move");
+    let mut d = h.app.dialog.clone().unwrap();
+    d.kind = kind(POINT_TO_POINT, &h.app.session.doc);
+    d.inputs = inputs(POINT_TO_POINT);
+    d.inputs[0].items = vec![Sel::Occurrence { path: vec![arm] }];
+    d.extra.insert("chain".into(), json!(rigid(Vec3::new(0.0, 0.0, 7.0), Vec3::ZERO, Vec3::X, std::f64::consts::FRAC_PI_2)));
+    let origin = Sel::ConstructionPoint { name: solidcraft_engine::origins::key(&[arm], "O"), feature: None };
+    // Seat (53, 15, 14) turns to (53, -14, 15), and moves to (53, -14, 22).
+    for (pick, at) in [
+        (origin, Vec3::new(50.0, -10.0, 27.0)),
+        (Sel::Occurrence { path: vec![arm] }, Vec3::new(50.0, -10.0, 27.0)),
+        (Sel::JointOrigin { name: "Seat".into() }, Vec3::new(53.0, -14.0, 22.0)),
+    ] {
+        d.inputs[1].items = vec![pick];
+        for copy in [true, false] {
+            d.extra.insert("copy".into(), json!(copy));
+            near(sel_point(&h.app, &d, d.inputs[1].items.first()).expect("a point"), at);
+        }
+    }
+    // Two To points make a copy at each: Seat, at (53, 15, 14), goes to both.
+    let ends = [Vec3::new(0.0, 0.0, 30.0), Vec3::new(20.0, 0.0, 0.0)];
+    d.inputs[2].items = ends.iter().map(|at| Sel::Vertex { body: String::new(), point: *at }).collect();
+    let made = commands(&h.app, &d).unwrap();
+    let copies: Vec<_> = made.iter().filter(|(cmd, p)| cmd == "solid.move" && p["copy"] == json!(true)).collect();
+    assert_eq!(copies.len(), 2, "{made:?}");
+    for ((_, p), at) in copies.into_iter().zip(ends) {
+        near(apply_point(&transform(&h.app, p).unwrap(), Vec3::new(53.0, 15.0, 14.0)), at);
+    }
+    // Another component's row stays where it stands.
+    d.inputs[0].items = vec![Sel::Occurrence { path: vec![h.app.session.doc.occurrences[1].id] }];
+    d.inputs[1].items = vec![Sel::Occurrence { path: vec![arm] }];
+    near(sel_point(&h.app, &d, d.inputs[1].items.first()).expect("a point"), Vec3::new(50.0, 20.0, 10.0));
+}
+
 #[test]
 fn editing_a_move_in_a_turned_component_keeps_world_distances() {
     let mut h = crate::scenario::Harness::new();
@@ -2439,6 +2586,172 @@ fn move_coordinates_browser_origins_preserve_orientation_and_prior_steps() {
     assert!((target[7].as_f64().unwrap() - 10.).abs() < 1e-8);
 }
 
+/// All that belongs to the component being moved goes with the steps already made in the window, as
+/// its corners and its origin do: 12 mm along X takes its plane at (0, 0, 5) to (12, 0, 5), its axis
+/// through (3, 4) to (15, 4), its point (7, 8, 9) to (19, 8, 9) and its sketch point (2, 6, 0) to
+/// (14, 6, 0). A plane of the design stays.
+#[test]
+fn what_belongs_to_the_moving_component_follows_the_steps_made_so_far() {
+    use coordinates::*;
+    let (mut h, part) = part_harness();
+    let fixed = h.app.run("construct.plane.offset", json!({"base":"XY","offset":5,"name":"Fixed"})).unwrap()["feature"].as_u64().unwrap();
+    h.app.run("component.activate", json!({"component":"Part"})).unwrap();
+    let plane = h.app.run("construct.plane.offset", json!({"base":"XY","offset":5,"name":"Level"})).unwrap()["feature"].as_u64().unwrap();
+    let ends = json!({"a":{"point":[3,4,0]},"b":{"point":[3,4,9]},"name":"Post"});
+    let axis = h.app.run("construct.axis.two_points", ends).unwrap()["feature"].as_u64().unwrap();
+    let mark = h.app.run("construct.point.vertex", json!({"point":{"point":[7,8,9]},"name":"Mark"})).unwrap()["feature"].as_u64().unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"S"})).unwrap();
+    h.app.run("sketch.point", json!({"point":[2,6],"id":"q"})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("component.activate", json!({"component":"root"})).unwrap();
+    let sketch = h.app.session.doc.find_feature("S").unwrap().id;
+
+    open_on_occurrence(&mut h.app, vec![part], false);
+    let mut d = h.app.dialog.take().unwrap();
+    *d.primary().unwrap().2 = "12 mm".into();
+    switch_type(&h.app, &mut d, ROTATE);
+    assert!(chain(&d).is_some());
+    let axis = Sel::Axis { name: "Post".into(), feature: Some(axis) };
+    let mark = Sel::ConstructionPoint { name: "Mark".into(), feature: Some(mark) };
+    let dot = Sel::ExternalSketchPoint { sketch, id: "q".into() };
+    near(sel_point(&h.app, &d, Some(&mark)).unwrap(), Vec3::new(19., 8., 9.));
+    near(sel_point(&h.app, &d, Some(&dot)).unwrap(), Vec3::new(14., 6., 0.));
+    let (on, along) = axis_line(&h.app, &d, &axis).unwrap();
+    near(Vec3::new(on.x, on.y, 0.), Vec3::new(15., 4., 0.));
+    assert!(along.cross(Vec3::Z).len() < 1e-9);
+
+    switch_type(&h.app, &mut d, FREE);
+    let at = |pick: &Sel| apply_point(&picked_frame(&h.app, &d, pick).unwrap(), Vec3::ZERO);
+    near(at(&Sel::Plane { name: "Level".into(), feature: Some(plane) }), Vec3::new(12., 0., 5.));
+    near(at(&Sel::Plane { name: "Fixed".into(), feature: Some(fixed) }), Vec3::new(0., 0., 5.));
+    near(at(&mark), Vec3::new(19., 8., 9.));
+    near(at(&dot), Vec3::new(14., 6., 0.));
+    let on = at(&axis);
+    near(Vec3::new(on.x, on.y, 0.), Vec3::new(15., 4., 0.));
+}
+
+/// Free Move's Pivot and Reference and the Joint window's two sides are the field Align's From and
+/// To are (#39314): each takes the same picks and reads the same position and direction in them. The
+/// part is turned a quarter about
+/// X, which takes (x, y, z) to (x, -z, y), then moved by (50, 20, 10). So its origin is at
+/// (50, 20, 10), the joint origin set at (3, 4, 5) on it at (53, 15, 14), the centre (55, 5, 10) of
+/// its top face at (105, 10, 15) and the middle (55, 0, 10) of an edge there at (105, 10, 10), and
+/// its Z points along -Y.
+#[test]
+fn free_move_takes_the_frames_align_takes() {
+    use coordinates::*;
+    let (mut h, part, other) = two_parts_and_a_root_body();
+    h.app.run("joint.origin", json!({"name":"Seat","occurrence":other,"frame":{"origin":[3,4,5],"x":[1,0,0],"z":[0,0,1]}})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence":other,"axis":[1,0,0],"angle":"90 deg","origin":[0,0,0]})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence":other,"translate":[50,20,10]})).unwrap();
+    open_on_occurrence(&mut h.app, vec![part], false);
+    let mut d = h.app.dialog.take().unwrap();
+    set(&mut h.app, &mut d, REFERENCE, CUSTOM);
+    let mut align = Dialog::for_command(&h.app, "occurrence.align").unwrap();
+    crate::dialogs_align::frames::configure(&mut align, true);
+    let mut joint = Dialog::for_command(&h.app, "joint.create").unwrap();
+
+    let s = &h.app.session;
+    let key = |item: &str| solidcraft_engine::origins::key(&[other], item);
+    let plane = |name: String| Sel::Plane { name, feature: None };
+    let axis = |name: String| Sel::Axis { name, feature: None };
+    let (down, at_component) = (-Vec3::Y, Vec3::new(50., 20., 10.));
+    for (pick, at, z) in [
+        (occurrence(&[other]), at_component, Some(down)),
+        (Sel::JointOrigin { name: "Seat".into() }, Vec3::new(53., 15., 14.), Some(down)),
+        (Sel::ConstructionPoint { name: key("O"), feature: None }, at_component, Some(down)),
+        (plane(key("XY")), at_component, Some(down)),
+        (axis(key("Z")), at_component, Some(down)),
+        (plane("XY".into()), Vec3::ZERO, Some(Vec3::Z)),
+        (axis("X".into()), Vec3::ZERO, Some(Vec3::X)),
+        (Sel::Vertex { body: String::new(), point: Vec3::ZERO }, Vec3::ZERO, Some(Vec3::Z)),
+        (crate::dialogs::face_sel(s, Vec3::new(105., 10., 15.)).unwrap(), Vec3::new(105., 10., 15.), Some(down)),
+        // Align turns an edge's frame to a face beside it, a joint and Free Move along the edge.
+        (crate::dialogs::edge_sel(s, Vec3::new(105., 10., 10.)).unwrap(), Vec3::new(105., 10., 10.), None),
+    ] {
+        for (window, fields) in [(&mut align, [1, 2]), (&mut d, [1, 2]), (&mut joint, [0, 1])] {
+            for i in fields {
+                window.active = i;
+                window.pick(s, pick.clone());
+                assert_eq!(items(window, i), std::slice::from_ref(&pick), "{} takes it", window.inputs[i].label);
+            }
+        }
+        let shared = crate::pick_frame::world(&h.app, &align.inputs[2], &pick);
+        // The side as `joint.create` gets it, where the joint holds it.
+        let side = crate::dialogs_assembly::snap_in(&h.app, &joint.inputs[0], &pick).unwrap().param;
+        let side = joints::resolve_for_align(&s.placed_document(), &s.model.state(), &s.joint_origin_for_alignment(&side).unwrap(), true).ok();
+        for m in [shared, picked_frame(&h.app, &d, &pick), side] {
+            let m = m.unwrap_or_else(|| panic!("no frame for {pick:?}"));
+            assert!(apply_point(&m, Vec3::ZERO).dist(at) < 1e-7, "{pick:?}: {m:?}");
+            assert!(z.is_none_or(|z| apply_vector(&m, Vec3::Z).dist(z) < 1e-7), "{pick:?}: {m:?}");
+        }
+    }
+}
+
+/// A face or a round edge of the moving part is read where the steps made so far show it: raised by
+/// its own height of 20 mm, the cube's bottom lies where its top was, and is still its bottom, its
+/// centre at (10, 10, 20) and its Z down. The lower rim of the pin beside it, 5 mm in radius about
+/// (40, 0) and as high, is centred at (40, 0, 20), its Z down too.
+#[test]
+fn free_move_reads_a_face_and_a_round_edge_where_the_steps_made_so_far_show_them() {
+    use coordinates::*;
+    let (mut h, part) = part_harness();
+    h.app.run("component.activate", json!({"component": "Part"})).unwrap();
+    h.app.run("solid.cylinder", json!({"base": [40, 0, 0], "radius": 5, "height": 20, "body_name": "Pin"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    open_on_occurrence(&mut h.app, vec![part], false);
+    let mut d = h.app.dialog.take().unwrap();
+    let up = Vec3::Z * 20.;
+    let Kind::Move { z, .. } = &mut d.kind else { panic!() };
+    *z = "20 mm".into();
+    switch_type(&h.app, &mut d, ROTATE);
+    switch_type(&h.app, &mut d, FREE);
+    assert!(chain(&d).is_some());
+    set(&mut h.app, &mut d, REFERENCE, CUSTOM);
+    let shown = |pick| match pick {
+        Sel::Face { body, index, point } => Sel::Face { body, index, point: point + up },
+        Sel::Edge { body, index, point } => Sel::Edge { body, index, point: point + up },
+        other => other,
+    };
+    let s = &h.app.session;
+    for (pick, at) in [
+        (crate::dialogs::face_sel(s, Vec3::new(10., 10., 0.)).unwrap(), Vec3::new(10., 10., 20.)),
+        (crate::dialogs::edge_sel(s, Vec3::new(45., 0., 0.)).unwrap(), Vec3::new(40., 0., 20.)),
+    ] {
+        let m = picked_frame(&h.app, &d, &shown(pick.clone())).unwrap();
+        near(apply_point(&m, Vec3::ZERO), at);
+        near(apply_vector(&m, Vec3::Z), -Vec3::Z);
+    }
+}
+
+/// With Free Move's Reference active, a click on a component's row and on a named joint origin's
+/// picks it there and leaves what moves alone (#39314).
+#[test]
+fn the_browser_fills_free_moves_reference() {
+    use coordinates::*;
+    let (mut h, part, other) = two_parts_and_a_root_body();
+    h.app.run("joint.origin", json!({"name":"Seat","occurrence":other,"frame":{"origin":[3,4,5],"x":[1,0,0],"z":[0,0,1]}})).unwrap();
+    h.app.ui.show_browser = true;
+    h.app.preferences.browser_components_open = true;
+    open_on_occurrence(&mut h.app, vec![part], false);
+    let mut d = h.app.dialog.take().unwrap();
+    set(&mut h.app, &mut d, REFERENCE, ORIGIN_PIVOT);
+    h.app.dialog = Some(d);
+    h.frames(3);
+    h.step(&json!({"click": {"handle": format!("row:occurrence:{other}")}})).unwrap();
+    h.frames(2);
+    assert_eq!(items(h.app.dialog.as_ref().unwrap(), 2), &[occurrence(&[other])]);
+    h.app.dialog.as_mut().unwrap().active = 2;
+    h.app.tree.search.show();
+    h.app.tree.search.text = "Seat".into();
+    h.frames(4);
+    h.step(&json!({"click": {"browser": "Seat"}})).unwrap();
+    h.frames(2);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(items(d, 2), &[Sel::JointOrigin { name: "Seat".into() }]);
+    assert_eq!(items(d, 0), &[occurrence(&[part])]);
+}
+
 #[test]
 fn move_coordinates_independent_handles_focus_only_a_parallel_field() {
     use coordinates::*;
@@ -2486,6 +2799,30 @@ fn move_coordinates_follow_part_arrow_moves_along_y_in_the_original_fields() {
     assert!((apply_point(&motion(&h.app, &d).unwrap(), Vec3::ZERO) - Vec3::Y * 10.).len() < 1e-8);
 }
 
+/// The box shows the angle a ring's turn changes. The angles turn a part about X, then Y, then Z.
+/// With Z Angle at 90° the axis of X Angle lies along the world's Y and the axis of Y Angle along
+/// its -X, so 30° on the X ring is -30° of Y Angle. With 30° each of these two rings changes several.
+#[test]
+fn move_coordinates_a_ring_shows_the_angle_its_turn_changes() {
+    use coordinates::*;
+    use gizmo::Handle;
+    let (mut h, part) = part_harness();
+    for (turned, shown) in [(0, [Some(3), Some(4), Some(5)]), (30, [None, None, Some(5)]), (90, [Some(4), Some(3), Some(5)])] {
+        open_on_occurrence(&mut h.app, vec![part], false);
+        let mut d = h.app.dialog.take().unwrap();
+        set(&mut h.app, &mut d, WORLD, ORIGIN_PIVOT);
+        let Kind::Move { rz, .. } = &mut d.kind else { panic!() };
+        *rz = format!("{turned} deg");
+        assert_eq!([0, 1, 2].map(|ring| handle_value_field(&h.app, &d, Handle::Ring(ring))), shown, "Z Angle {turned}");
+        if turned == 90 {
+            let change = Change::Rotate { axis: 0, angle: 30f64.to_radians() };
+            coordinates::drag(&h.app, &mut d, Drag { handle: Handle::Ring(0), change, started: true, done: true });
+            let made = angles(&h.app, &d).unwrap().map(f64::to_degrees);
+            assert!(made.iter().zip([0., -30., 90.]).all(|(a, b)| (a - b).abs() < 1e-8), "{made:?}");
+        }
+    }
+}
+
 #[test]
 fn move_coordinates_follow_part_ring_turns_about_the_rotated_u_axis() {
     use coordinates::*;
@@ -2502,7 +2839,8 @@ fn move_coordinates_follow_part_ring_turns_about_the_rotated_u_axis() {
         done,
     };
     coordinates::drag(&h.app, &mut d, turn(2, 90., true, true));
-    assert_eq!(handle_value_field(&h.app, &d, Handle::Ring(0)), Some(4));
+    // The first angle turns the part about its own U, wherever the later ones have taken it.
+    assert_eq!(handle_value_field(&h.app, &d, Handle::Ring(0)), Some(3));
     coordinates::drag(&h.app, &mut d, turn(0, 30., true, false));
     coordinates::drag(&h.app, &mut d, turn(0, 90., false, true));
     // W sent U to +Y. Turning about that axis sends W to +X and leaves U on +Y.
@@ -2510,6 +2848,58 @@ fn move_coordinates_follow_part_ring_turns_about_the_rotated_u_axis() {
     assert!((apply_vector(&m, Vec3::Z) - Vec3::X).len() < 1e-8);
     assert!((apply_vector(&m, Vec3::X) - Vec3::Y).len() < 1e-8);
     assert!((super::triad(&h.app, &d).unwrap().frame[2] - Vec3::X).len() < 1e-8);
+}
+
+/// A ring that follows the part turns along with it. The turn is still the pointer's whole way since
+/// the press, by the chosen steps.
+#[test]
+fn move_coordinates_follow_part_ring_turns_as_far_as_the_pointer() {
+    use coordinates::*;
+    for (steps, turned) in [(1, 23.), (2, 22.5)] {
+        let (mut h, _) = turning_box();
+        follow_part(&mut h, WORLD, steps);
+        turn_ring(&mut h, 2, 23.);
+        let shown = ang(&h.app, &shown_angles(&h)[2]).unwrap().to_degrees();
+        assert!((shown - turned).abs() < 0.01, "steps {steps}: {shown}");
+    }
+}
+
+/// The steps of a drag run along the arrow, also where the part's turn has taken it off the axes the
+/// fields are in.
+#[test]
+fn move_coordinates_follow_part_arrow_keeps_its_steps_along_the_turned_axis() {
+    use coordinates::*;
+    let (mut h, _) = turning_box();
+    follow_part(&mut h, WORLD, 2);
+    let Kind::Move { rz, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!() };
+    *rz = "30 deg".into();
+    h.frames(3);
+    let u = triad(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().frame[0];
+    let by = u * 8.;
+    let start = h.at(&json!({"gizmo": "x"})).unwrap();
+    let end = h.at(&json!({"gizmo": "x", "by": [by.x, by.y, by.z]})).unwrap();
+    h.frame_with(vec![pointer_at(start)]);
+    h.frame_with(vec![pointer_button(start, true)]);
+    h.frame_with(vec![pointer_at(end)]);
+    h.frame_with(vec![pointer_button(end, false)]);
+    let Kind::Move { x, y, z, .. } = &h.app.dialog.as_ref().unwrap().kind else { panic!() };
+    let at = Vec3::from([x, y, z].map(|v| len(&h.app, v).unwrap()));
+    let turned = Vec3::new(30f64.to_radians().det_cos(), 30f64.to_radians().det_sin(), 0.);
+    assert!((at - turned * 7.5).len() < 1e-6, "{at:?}");
+}
+
+/// Free Move in the frame `mode` with handles that follow the part, and its drag steps: 1 is
+/// continuous, 2 is 2.5 mm and 7.5 degrees.
+fn follow_part(h: &mut crate::scenario::Harness, mode: usize, steps: usize) {
+    let mut d = h.app.dialog.take().unwrap();
+    coordinates::set(&mut h.app, &mut d, mode, coordinates::ORIGIN_PIVOT);
+    for (key, value) in
+        [("move_handles", json!(3)), ("move_steps", json!(steps)), ("move_step_distance", json!("2.5 mm")), ("move_step_angle", json!("7.5 deg"))]
+    {
+        d.extra.insert(key.into(), value);
+    }
+    h.app.dialog = Some(d);
+    h.frames(3);
 }
 
 #[test]
@@ -3005,8 +3395,9 @@ fn box_and_sketch_line(point: Option<[f64; 2]>) -> crate::scenario::Harness {
     h
 }
 
-/// Free Move's Pivot doesn't take a sketch point (Point to Point's From and To do, #14473): one
-/// beside a line's woken middle no longer hides the middle, which a click there picks.
+/// A sketch point the field doesn't take, beside a line's woken middle, doesn't hide the middle,
+/// which a click there picks. Every point field of the window takes sketch points (#39319), so the
+/// Pivot is made one that doesn't.
 #[test]
 fn a_point_the_input_doesnt_take_leaves_the_woken_middle() {
     let mut h = box_and_sketch_line(Some([70.3, 0.0]));
@@ -3015,6 +3406,7 @@ fn a_point_the_input_doesnt_take_leaves_the_woken_middle() {
     d.kind = kind(FREE, &h.app.session.doc);
     d.inputs = inputs(FREE);
     d.inputs[0].items = vec![Sel::Body { name: "Body1".into() }];
+    d.inputs[1].accept = POINTS;
     d.active = 1;
     h.step(&json!({ "move": { "world": [65, 0, 0] } })).unwrap();
     let middle = Vec3::new(70.0, 0.0, 0.0);
@@ -5852,6 +6244,35 @@ fn the_rotate_pivot_takes_an_edge_end_and_middle_from_the_view() {
         let d = h.app.dialog.as_ref().unwrap();
         let got = sel_point(&h.app, d, d.inputs[2].items.first()).expect("a pivot");
         near(got, at);
+    }
+}
+
+/// Free Move's Pivot takes the points Rotate's does, a sketch point and a construction point too,
+/// and the move turns about the point clicked: a quarter turn about Z through (a, b, 0) takes the
+/// box's corner at the origin to (a + b, b - a, 0) (#39319).
+#[test]
+fn the_free_move_pivot_takes_the_points_rotates_pivot_takes() {
+    assert_eq!(inputs(FREE)[1].accept, inputs(ROTATE)[2].accept);
+    let mut h = box_and_sketch_line(Some([70.0, 25.0]));
+    h.app.run("construct.point.vertex", json!({"point": {"point": [70, -25, 0]}, "name": "Point1"})).unwrap();
+    for (at, corner) in [(Vec3::new(70.0, 25.0, 0.0), Vec3::new(95.0, -45.0, 0.0)), (Vec3::new(70.0, -25.0, 0.0), Vec3::new(45.0, -95.0, 0.0))] {
+        h.app.start("solid.move");
+        let mut d = h.app.dialog.take().unwrap();
+        d.kind = kind(FREE, &h.app.session.doc);
+        d.inputs = inputs(FREE);
+        d.inputs[0].items = vec![body("Body1")];
+        d.active = 1;
+        h.app.dialog = Some(d);
+        h.frames(2);
+        h.step(&json!({"click": {"world": [at.x, at.y, at.z]}})).unwrap();
+        h.frames(2);
+        let mut d = h.app.dialog.clone().unwrap();
+        assert!(matches!(items(&d, 1), [Sel::ExternalSketchPoint { .. } | Sel::ConstructionPoint { .. }]), "{:?}", items(&d, 1));
+        near(super::triad(&h.app, &d).unwrap().center, at);
+        if let Kind::Move { rz, .. } = &mut d.kind {
+            *rz = "90 deg".into();
+        }
+        near(apply_point(&made(&h.app, &d).unwrap(), Vec3::ZERO), corner);
     }
 }
 

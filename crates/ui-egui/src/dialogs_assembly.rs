@@ -27,7 +27,7 @@ use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
 use crate::preview::{Built, Colors};
 use crate::selection::{
-    AXES, BODIES, CONSTRUCTION_POINTS, EDGES, FACES, ORIGIN, PLANAR_FACES, PLANES, POINTS, PROFILES, SelInput, SelectionExt as _, VERTICES,
+    AXES, BODIES, CONSTRUCTION_POINTS, EDGES, FACES, ORIGIN, Objects, PLANAR_FACES, PLANES, POINTS, SelInput, SelectionExt as _, VERTICES,
     items as sel_items, point_value as pt, polyline_mid, same_item,
 };
 use solidcraft_theme::Tokens;
@@ -126,7 +126,9 @@ pub(crate) fn joint_choice(name: &str, kind: JointKind) -> String {
     format!("{name} ({})", solidcraft_ui_text::tr_label(kind_label(kind)))
 }
 
-/// What a joint origin input accepts: snaps on faces, edges and vertices, the world origin, a
+/// What a joint origin input accepts (Joint Origin, a trace's point, a constraint's reference; a
+/// joint's own sides are fields for a frame, [`SelInput::frame`], and take a component and a named
+/// joint origin besides): snaps on faces, edges and vertices, the world origin, a
 /// sketch point (so a joint can be placed on the design origin or a hole centre, like Fusion's),
 /// and the design's planes, axes and construction points.
 pub const SNAPS: crate::selection::Accept =
@@ -646,26 +648,26 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
             (
                 Asm::Joint(Box::new(form)),
                 vec![
-                    SelInput::new("Component 1", SNAPS, false),
-                    SelInput::new("Component 2", SNAPS, false),
-                    SelInput::new("dialog.alignment_1_optional", ALIGNMENTS, false),
-                    SelInput::new("dialog.alignment_2_optional", ALIGNMENTS, false),
+                    SelInput::frame("Component 1"),
+                    SelInput::frame("Component 2"),
+                    SelInput::alignment("dialog.alignment_1_optional"),
+                    SelInput::alignment("dialog.alignment_2_optional"),
                 ],
             )
         }
         "joint.as_built" => (
             Asm::Joint(Box::new(JointForm::new(true, &app.session.doc))),
-            vec![SelInput::new("Components", BODIES, true), SelInput::new("Position", SNAPS, false)],
+            vec![SelInput::new("Components", BODIES, true), SelInput::frame("Position")],
         ),
         "joint.origin" => {
-            (Asm::JointOrigin { name: String::new(), frame: false, between_faces: false, hover: None }, vec![SelInput::new("Snap", SNAPS, false)])
+            (Asm::JointOrigin { name: String::new(), frame: false, between_faces: false, hover: None }, vec![SelInput::joint_origin("Snap")])
         }
         "joint.rigid_group" => (Asm::RigidGroup { whole_components: Vec::new() }, vec![SelInput::new("Components", BODIES, true)]),
         "joint.drive" => {
             let joint = picked_drive_joint(app);
             (Asm::Drive { joint, values: current_values(s, joint), focus: true, drafts: Default::default() }, vec![])
         }
-        "motion.trace" => (Asm::Trace(Box::new(trace::form(s, picked_joint(app, false)))), vec![SelInput::new("Point", SNAPS, false)]),
+        "motion.trace" => (Asm::Trace(Box::new(trace::form(s, picked_joint(app, false)))), vec![SelInput::joint_origin("Point")]),
         "joint.motion_link" => {
             let moving = movable(s);
             let a = moving.first().copied().unwrap_or_default();
@@ -901,18 +903,17 @@ fn sync_joint_origin_inputs(app: &SolveApp, between_faces: bool, inputs: &mut Ve
     };
     if between_faces {
         let mut first = inputs.first().cloned().unwrap_or_else(|| SelInput::new("joint_origin.face_1", PLANAR_FACES, false));
-        first.label = "joint_origin.face_1";
-        first.accept = PLANAR_FACES;
+        first.take_role(SelInput::new("joint_origin.face_1", PLANAR_FACES, false));
         first.items.retain(planar);
         first.from_face.clear();
         let second = SelInput::new("joint_origin.face_2", PLANAR_FACES, false);
-        let snap = SelInput::new("joint_origin.snap_optional", SNAPS, false);
+        let snap = SelInput::joint_origin("joint_origin.snap_optional");
         *inputs = vec![first, second, snap];
         *active = inputs.iter().position(|i| i.items.is_empty()).unwrap_or(0);
     } else {
         let kept =
-            inputs.get(2).filter(|i| !i.items.is_empty()).or_else(|| inputs.first()).cloned().unwrap_or_else(|| SelInput::new("Snap", SNAPS, false));
-        let mut single = SelInput::new("Snap", SNAPS, false);
+            inputs.get(2).filter(|i| !i.items.is_empty()).or_else(|| inputs.first()).cloned().unwrap_or_else(|| SelInput::joint_origin("Snap"));
+        let mut single = SelInput::joint_origin("Snap");
         single.items = kept.items;
         single.from_face = kept.from_face;
         *inputs = vec![single];
@@ -929,7 +930,7 @@ fn sync_joint_side_inputs(app: &SolveApp, was: [bool; 2], f: &JointForm, inputs:
     let align: Vec<SelInput> = if inputs.len() >= old_base {
         inputs[old_base..].to_vec()
     } else {
-        vec![SelInput::new("dialog.alignment_1_optional", ALIGNMENTS, false), SelInput::new("dialog.alignment_2_optional", ALIGNMENTS, false)]
+        vec![SelInput::alignment("dialog.alignment_1_optional"), SelInput::alignment("dialog.alignment_2_optional")]
     };
     let mut rebuilt = Vec::new();
     let mut cursor = 0;
@@ -952,14 +953,14 @@ fn sync_joint_side_inputs(app: &SolveApp, was: [bool; 2], f: &JointForm, inputs:
                 }
                 rebuilt.push(f1);
                 rebuilt.push(SelInput::new(l2, PLANAR_FACES, false));
-                rebuilt.push(SelInput::new(ls, SNAPS, false));
+                rebuilt.push(SelInput::joint_origin(ls));
             }
         } else {
             let label = if row == 0 { "Component 1" } else { "Component 2" };
             if !was_between && let Some(old) = old_slice.first() {
                 rebuilt.push(old.clone());
             } else {
-                let mut single = SelInput::new(label, SNAPS, false);
+                let mut single = SelInput::frame(label);
                 if let Some(old) = old_slice.get(2).filter(|i| !i.items.is_empty()).or_else(|| old_slice.first()) {
                     single.items = old.items.clone();
                     single.from_face = old.from_face.clone();
@@ -1210,18 +1211,18 @@ pub fn edit_joint(app: &SolveApp, id: u64) -> Option<Dialog> {
             } else {
                 ("joint.side_2_face_1", "joint.side_2_face_2", "joint.side_2_snap")
             };
-            for (label, accept, pick) in [(l1, PLANAR_FACES, picks[0].clone()), (l2, PLANAR_FACES, picks[1].clone()), (ls, SNAPS, picks[2].clone())] {
-                let mut inp = SelInput::new(label, accept, false);
+            let wall = |label| SelInput::new(label, PLANAR_FACES, false);
+            for (mut inp, pick) in [wall(l1), wall(l2), SelInput::joint_origin(ls)].into_iter().zip(picks.clone()) {
                 inp.items = pick.into_iter().collect();
                 inputs.push(inp);
             }
         } else {
-            let mut inp = SelInput::new(if i == 0 { "Component 1" } else { "Component 2" }, SNAPS, false);
+            let mut inp = SelInput::frame(if i == 0 { "Component 1" } else { "Component 2" });
             inp.items = f.sides[i].iter().cloned().collect();
             inputs.push(inp);
         }
     }
-    inputs.extend([SelInput::new("dialog.alignment_1_optional", ALIGNMENTS, false), SelInput::new("dialog.alignment_2_optional", ALIGNMENTS, false)]);
+    inputs.extend([SelInput::alignment("dialog.alignment_1_optional"), SelInput::alignment("dialog.alignment_2_optional")]);
     f.kind = TYPES.iter().position(|t| JointKind::parse(t) == Some(j.kind)).unwrap_or(0);
     f.flip = j.flip;
     f.reverse = j.reverse;
@@ -1343,7 +1344,7 @@ pub fn edit_link(app: &SolveApp, index: usize) -> Option<Dialog> {
                 phase: 0.0,
                 editing: Some(index),
             })),
-            vec![SelInput::new("Gear 1 (optional)", FACES | EDGES, false), SelInput::new("Gear 2 (optional)", FACES | EDGES, false)],
+            crate::dialogs_coupling::inputs("joint.gear"),
         ),
         Coupling::RackPinion { radius, reverse } => (
             Asm::Coupling(Box::new(crate::dialogs_coupling::CouplingForm {
@@ -1358,7 +1359,7 @@ pub fn edit_link(app: &SolveApp, index: usize) -> Option<Dialog> {
                 phase: 0.0,
                 editing: Some(index),
             })),
-            vec![SelInput::new("Pinion (optional)", FACES | EDGES, false)],
+            crate::dialogs_coupling::inputs("joint.rack_pinion"),
         ),
         Coupling::Screw { pitch, reverse } => (
             Asm::Coupling(Box::new(crate::dialogs_coupling::CouplingForm {
@@ -1398,11 +1399,7 @@ pub fn edit_link(app: &SolveApp, index: usize) -> Option<Dialog> {
                     animate: false,
                     phase: 0.0,
                 })),
-                vec![
-                    SelInput::new("Profile", PROFILES | EDGES, true),
-                    SelInput::new("Roller (optional)", FACES | EDGES, false),
-                    SelInput::new("Tip (optional)", FACES | EDGES | VERTICES, false),
-                ],
+                crate::dialogs_coupling::cam::inputs(true),
             )
         }
     };
@@ -1641,7 +1638,9 @@ pub(crate) fn face_normal_near(m: &Mesh, f: u32, p: Vec3) -> Option<Vec3> {
 
 /// The hover label tag: "Plane" or "Axis" when picking planes or axes, else the snap kind's name.
 pub(crate) fn snap_tag(s: &SnapPt) -> &'static str {
-    if s.param.get("plane").is_some() {
+    if s.param.is_string() {
+        tr!("cmd.joint_origin")
+    } else if s.param.get("plane").is_some() {
         tr!("ui.plane")
     } else if s.param.get("axis").is_some() {
         tr!("ui.axis")
@@ -1768,6 +1767,9 @@ pub fn snap_of(s: &Session, sel: &Sel) -> Option<SnapPt> {
             let z = solidcraft_engine::doc::apply_vector(&t, local_dir).normalized().unwrap_or(Vec3::Z);
             ("", SnapPt { at, z, kind: SnapKind::EdgeMid, param: json!({"occurrence": occ, "axis": axis_name}) })
         }
+        // A whole frame by itself.
+        Sel::Occurrence { .. } | Sel::JointOrigin { .. } => return crate::pick_frame::attached(s, sel),
+        Sel::ConstructionPoint { name, .. } if s.origin_point(name).is_some() => return crate::pick_frame::attached(s, sel),
         Sel::ConstructionPoint { name, .. } => {
             let c = model_st.construct.iter().find(|c| c.name == *name)?;
             let p = match &c.geom {
@@ -1965,7 +1967,13 @@ pub(crate) fn woken_pick(app: &SolveApp, snaps: bool, sel: Sel) -> Sel {
 
 /// Whether a dialog's active input takes joint snaps (a joint's origin, a trace's point).
 pub(crate) fn takes_snaps(d: &Dialog) -> bool {
-    d.active_input().is_some_and(|i| i.accept == SNAPS)
+    d.active_input().is_some_and(|i| input_takes_snaps(&d.kind, i))
+}
+
+/// Whether an input of this dialog is a joint origin ([`SelInput::joint_origin`]), or a joint's own
+/// side. Align's fields for a frame are not: they take the face or edge itself, not a snap on it.
+fn input_takes_snaps(kind: &Kind, input: &SelInput) -> bool {
+    input.is_joint_origin() || (input.is_frame() && input.accept & crate::selection::SNAP_POINTS != 0 && matches!(kind, Kind::Assembly(_)))
 }
 
 /// The flat face or round edge of `body` whose centre is at `at`, if one is.
@@ -2106,7 +2114,9 @@ fn snap_hovered(app: &SolveApp, sel: &Sel) -> Option<SnapPt> {
         }
     }
     let authored = authored_hover(app, sel);
-    picked_snap(app, &authored).map(|snap| placed_snap(app, &authored, snap))
+    let snap = picked_snap(app, &authored)?;
+    // A named joint origin is hovered on its triad, which is drawn where the design has it.
+    Some(if matches!(sel, Sel::JointOrigin { .. }) { snap } else { placed_snap(app, &authored, snap) })
 }
 
 // ---- Offset X and Offset Y (#23822) ----
@@ -3342,7 +3352,7 @@ pub(crate) fn alignment_dialog(d: &Dialog) -> bool {
 fn alignment_primary_key(s: &Session, f: &JointForm, inputs: &[SelInput]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut key = std::collections::hash_map::DefaultHasher::new();
-    (s.revision, f.editing, f.primary_order, f.between_faces).hash(&mut key);
+    (s.revision, f.editing, f.primary_order, f.between_faces, f.sides.each_ref().map(Option::is_some)).hash(&mut key);
     for input in inputs.iter().take(f.alignment_base()) {
         format!("{:?}{:?}", input.items, input.from_face).hash(&mut key);
     }
@@ -3867,6 +3877,20 @@ pub(crate) fn body_of(sel: &Sel) -> Option<&str> {
     }
 }
 
+/// Edit Joint shows a side that sits on a point or a frame of its own as its component
+/// ([`side_pick`]). A click on that same component means its own origin, so the side counts as
+/// picked again although the pick shown stays the same.
+pub(crate) fn component_picked(d: &mut Dialog, sel: &Sel) {
+    let active = d.active;
+    if let Kind::Assembly(Asm::Joint(f)) = &mut d.kind
+        && f.editing.is_some()
+        && matches!(sel, Sel::Occurrence { .. })
+        && let Some(side) = (0..2).find(|side| !f.between_faces[*side] && f.side_start(*side) == active)
+    {
+        f.sides[side] = None;
+    }
+}
+
 /// Why the Joint dialog's picks, all in, make no joint: without it the preview and OK just go
 /// quiet, and no option seems to do anything (#1239). With it, the bodies Create Components from
 /// Bodies would part (none when that would not help). The usual case is every pick on one
@@ -3985,6 +4009,9 @@ pub(crate) fn neither_moves(doc: &solidcraft_engine::doc::Document, joint: &str,
 fn side_occurrence(s: &Session, pick: &Sel) -> Option<u64> {
     match pick {
         Sel::Plane { .. } | Sel::Axis { .. } => snap_of(s, pick)?.param.get("occurrence")?.as_u64(),
+        Sel::Occurrence { .. } | Sel::JointOrigin { .. } | Sel::ConstructionPoint { .. } => {
+            crate::pick_frame::owner(s, pick).map(|path| solidcraft_engine::doc::joints::origin_anchor(&s.doc, &path).0)
+        }
         _ => placement_of_body(s, body_of(pick)?).map(|path| solidcraft_engine::doc::joints::origin_anchor(&s.doc, &path).0),
     }
 }
@@ -4354,8 +4381,15 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
                 }
             };
             let (a, b) = (side_snap(f.primary_order[0], "component 1's joint origin")?, side_snap(f.primary_order[1], "component 2's joint origin")?);
-            let placed = |x: &SnapPt| (x.param.get("occurrence").cloned(), x.param.get("path").cloned());
-            if a.param.get("occurrence").is_some() && placed(&a) == placed(&b) {
+            // A named joint origin says its part by its name alone.
+            let placed = |x: &SnapPt| match x.param.as_str() {
+                Some(name) => {
+                    let path = crate::pick_frame::owner(s, &Sel::JointOrigin { name: name.into() }).unwrap_or_default();
+                    (path.last().map(|o| json!(o)), (!path.is_empty()).then(|| json!(path)))
+                }
+                None => (x.param.get("occurrence").cloned(), x.param.get("path").cloned()),
+            };
+            if placed(&a).0.is_some() && placed(&a) == placed(&b) {
                 return Err("the two origins are on the same component".into());
             }
             let (x, y) = (eval(&f.offset[0], ValueKind::Length)?, eval(&f.offset[1], ValueKind::Length)?);
@@ -4750,7 +4784,8 @@ pub fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &mut Dia
         _ => [false, false],
     };
     let planar_pair = center || between_origin || joint_between.iter().any(|b| *b);
-    let accepting = d.inputs.get(d.active).is_some_and(|i| i.accept == SNAPS || planar_pair && i.accept == PLANAR_FACES) || aligning;
+    let accepting =
+        d.inputs.get(d.active).is_some_and(|i| input_takes_snaps(&d.kind, i) || planar_pair && i.objects() == Some(Objects::FlatFaces)) || aligning;
     let under = app.viewport.hover.as_ref().and_then(|h| d.candidate(&app.session, h)).filter(|_| accepting);
     let center_frame = under
         .as_ref()
@@ -4819,7 +4854,7 @@ pub fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &mut Dia
         .inputs
         .iter()
         .enumerate()
-        .filter(|(_, i)| i.accept == SNAPS || planar_pair && i.accept == PLANAR_FACES)
+        .filter(|(_, i)| i.is_joint_origin() || i.is_frame() || planar_pair && i.objects() == Some(Objects::FlatFaces))
         .filter_map(|(n, i)| {
             let color = if between_origin || n < side_0_end { t.accent } else { t.warning };
             saved_sides
@@ -4954,6 +4989,12 @@ fn placed_snap(app: &SolveApp, sel: &Sel, mut snap: SnapPt) -> SnapPt {
                 let after = solidcraft_engine::doc::joints::occurrence_world(&interaction.document, occurrence);
                 let inverse = solidcraft_kernel::affine::inverse(&before).ok()?;
                 solidcraft_kernel::affine::then(&inverse, &after).ok()
+            })
+            .or_else(|| {
+                // A component or a joint origin on it: as that placement moves.
+                let path = crate::pick_frame::owner(&app.session, sel).filter(|path| !path.is_empty())?;
+                let (before, after) = (app.session.doc.path_placement(&path)?.1, interaction.document.path_placement(&path)?.1);
+                solidcraft_kernel::affine::then(&solidcraft_kernel::affine::inverse(&before).ok()?, &after).ok()
             });
         if let Some(frame) = frame {
             snap.at = solidcraft_engine::doc::apply_point(&frame, snap.at);
@@ -6379,7 +6420,14 @@ pub fn origins(app: &SolveApp, painter: &egui::Painter, proj: &Proj, frames: &Wo
             }
         }
         let picked = app.session.selection.iter().any(|s| matches!(s, Sel::JointOrigin { name: n } if n == name));
-        let rim = if picked { Stroke::new(2.5, t.sel_edge) } else { Stroke::new(1.5, t.text) };
+        let hovered = matches!(&app.viewport.hover, Some(crate::viewport::Hit::JointOrigin { name: n, .. }) if n == name);
+        let rim = if hovered {
+            Stroke::new(2.5, t.hover_profile_edge)
+        } else if picked {
+            Stroke::new(2.5, t.sel_edge)
+        } else {
+            Stroke::new(1.5, t.text)
+        };
         painter.circle(c, 4.5, t.panel, rim);
     }
 }
