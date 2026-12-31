@@ -5092,11 +5092,8 @@ pub(super) fn rename_made_bodies(s: &mut Session, fid: u64, pairs: &[(String, St
         s.doc = before;
         return false;
     }
-    // Nor is the body that takes the name hidden, locked, see-through or selected for the one that is gone.
     let copies = placed.iter().filter(|(_, own, ..)| taken.contains(own)).map(|(shown, ..)| shown.clone());
-    let shown: BTreeSet<String> = copies.chain(taken.iter().cloned()).collect();
-    s.selection.retain(|item| item.body_name().is_none_or(|name| !shown.contains(name)));
-    s.forget_display_of(&shown);
+    show_as_new(s, copies.chain(taken.iter().cloned()).collect());
     s.follow_body_renames_batch(&before, &st, &renames);
     s.refresh();
     if !placed.is_empty() {
@@ -5106,6 +5103,35 @@ pub(super) fn rename_made_bodies(s: &mut Session, fid: u64, pairs: &[(String, St
         }
     }
     true
+}
+
+/// Whether a step after feature `fid` names body `name`.
+pub(super) fn later_steps_name(s: &Session, fid: u64, name: &str) -> bool {
+    let Some(at) = s.doc.feature_index(fid) else { return false };
+    let renames = BTreeMap::from([(name.to_string(), String::new())]);
+    s.doc.features.iter().skip(at + 1).any(|f| {
+        f.participants.iter().any(|b| b.as_str() == name)
+            // Those outside `BODY_KEYS` too, such as the body whose edges a pipe runs along (`path_body`).
+            || f.kind.input_bodies().iter().any(|b| b == name)
+            || serde_json::to_value(&f.kind).is_ok_and(|mut kind| replace_body_names(&mut kind, &renames, false, 0))
+    })
+}
+
+/// Drop what is kept under `names`, of bodies that are gone and whose names new bodies take.
+pub(super) fn forget_gone_bodies(s: &mut Session, names: &BTreeSet<String>) {
+    if names.is_empty() {
+        return;
+    }
+    let placed = s.doc.body_frames_with_source(&s.model.state());
+    s.doc_mut().forget_bodies(names);
+    let copies = placed.iter().filter(|(_, own, ..)| names.contains(own)).map(|(shown, ..)| shown.clone());
+    show_as_new(s, copies.chain(names.iter().cloned()).collect());
+}
+
+/// A body that takes the name of one that is gone is not hidden, locked, see-through or selected for it.
+fn show_as_new(s: &mut Session, shown: BTreeSet<String>) {
+    s.selection.retain(|item| item.body_name().is_none_or(|name| !shown.contains(name)));
+    s.forget_display_of(&shown);
 }
 
 /// Whether sketch `id` fails on its new plane (`trial`) only for projections it lost, so the
