@@ -2,6 +2,7 @@
 //! and their path in the view. The engine works the numbers out (`inspect.measure` with `frame`);
 //! here they get their names, places and colours.
 
+use cad_geom::about_line::legs_between;
 use cad_values::Vec3;
 use egui::{Color32, Painter};
 use serde_json::Value;
@@ -93,23 +94,25 @@ pub(crate) fn legs(r: &Value, which: Shown, a: Vec3, b: Vec3) -> Vec<Leg> {
     };
     let ways: Vec<Vec3> = frame["directions"].as_array().into_iter().flatten().filter_map(vec3_of).collect();
     if let (Some(values), [x, y, _]) = (vec3_of(offset), ways.as_slice()) {
-        let first = a + *x * values.x;
-        let second = first + *y * values.y;
-        return [("x", "X", values.x, [a, first]), ("y", "Y", values.y, [first, second]), ("z", "Z", values.z, [second, b])]
+        return [("x", "X", values.x), ("y", "Y", values.y), ("z", "Z", values.z)]
             .into_iter()
+            .zip(legs_between(a, b, &[(*x, values.x), (*y, values.y)]))
             .zip(colors)
-            .map(|((key, name, value, ends), color)| leg(key, name, value, ends, color))
+            .map(|(((key, name, value), ends), color)| leg(key, name, value, ends, color))
             .collect();
     }
     let ([way], Some(along)) = (ways.as_slice(), offset["along"].as_f64()) else { return Vec::new() };
     let (along_name, [_, other, way_color]) = (tr!("measure.leg_along"), colors);
-    if let Some(square) = offset["square_to"].as_f64() {
-        let foot = a + *way * square;
-        return vec![leg("square", tr!("measure.leg_square"), square, [a, foot], way_color), leg("along", along_name, along, [foot, b], other)];
-    }
-    let Some(across) = offset["across"].as_f64() else { return Vec::new() };
-    let foot = a + *way * along;
-    vec![leg("along", along_name, along, [a, foot], way_color), leg("across", tr!("measure.leg_across"), across, [foot, b], other)]
+    // First along the plane's normal or the axis, then the rest.
+    let rows = if let Some(square) = offset["square_to"].as_f64() {
+        [("square", tr!("measure.leg_square"), square), ("along", along_name, along)]
+    } else if let Some(across) = offset["across"].as_f64() {
+        [("along", along_name, along), ("across", tr!("measure.leg_across"), across)]
+    } else {
+        return Vec::new();
+    };
+    let ends = legs_between(a, b, &[(*way, rows[0].2)]);
+    rows.into_iter().zip(ends).zip([way_color, other]).map(|(((key, name, value), ends), color)| leg(key, name, value, ends, color)).collect()
 }
 
 /// The name of the panel's row of the leg `key` along the frame called `name`.

@@ -9,7 +9,21 @@
     "measure.across": "Across {name}",
     "measure.leg_square": "Square",
     "measure.leg_along": "Along",
-    "measure.leg_across": "Across"
+    "measure.leg_across": "Across",
+    "measure.offsets_in_view_help": "Show the offsets next to the total distance in the view. With this off, pointing at an offset's row still shows it."
+  },
+  "ar": {
+    "measure.frame_error": "لا إزاحات: {reason}",
+    "measure.frame_world": "العالم",
+    "measure.offsets_along": "الإزاحات على طول",
+    "measure.offsets_along_help": "اختر مكوّنًا أو نقطة أصل أو أصل مفصل أو مستويًا أو وجهًا مسطحًا أو محورًا أو حافة مستقيمة أو وجهًا دائريًا في العرض أو المستعرض. تبقى المسافة كما هي.",
+    "measure.square_to": "عموديًا على {name}",
+    "measure.along": "على طول {name}",
+    "measure.across": "عرضًا على {name}",
+    "measure.leg_square": "عموديًا",
+    "measure.leg_along": "طولًا",
+    "measure.leg_across": "عرضًا",
+    "measure.offsets_in_view_help": "إظهار الإزاحات بجانب المسافة الكلية في العرض. عند إيقافه، تظهر الإزاحة أيضًا ما دام المؤشر على صفها."
   },
   "de": {
     "measure.frame_error": "Keine Abstände: {reason}",
@@ -21,6 +35,72 @@
     "measure.across": "Quer zu {name}",
     "measure.leg_square": "Senkrecht",
     "measure.leg_along": "Entlang",
-    "measure.leg_across": "Quer"
+    "measure.leg_across": "Quer",
+    "measure.offsets_in_view_help": "Die Abstände in der Ansicht neben dem Gesamtabstand zeigen. Ausgeschaltet erscheint ein Abstand weiterhin, solange der Zeiger auf seiner Zeile steht."
+  },
+  "he": {
+    "measure.frame_error": "אין היסטים: {reason}",
+    "measure.frame_world": "עולם",
+    "measure.offsets_along": "היסטים לאורך",
+    "measure.offsets_along_help": "בחר רכיב, ראשית, ראשית מפרק, מישור, פאה שטוחה, ציר, מקצוע ישר או פאה עגולה בתצוגה או בעץ התכן. המרחק נשאר כפי שהוא.",
+    "measure.square_to": "בניצב ל־{name}",
+    "measure.along": "לאורך {name}",
+    "measure.across": "לרוחב {name}",
+    "measure.leg_square": "בניצב",
+    "measure.leg_along": "לאורך",
+    "measure.leg_across": "לרוחב",
+    "measure.offsets_in_view_help": "הצגת ההיסטים לצד המרחק הכולל בתצוגה. כשהאפשרות כבויה, הצבעה על שורה של היסט עדיין מציגה אותו."
+  },
+  "ja": {
+    "measure.frame_error": "オフセットなし: {reason}",
+    "measure.frame_world": "ワールド",
+    "measure.offsets_along": "オフセット方向",
+    "measure.offsets_along_help": "ビューまたはブラウザで、コンポーネント、原点、ジョイント原点、平面、平らな面、軸、直線エッジ、丸面のいずれかを選択します。距離は変わりません。",
+    "measure.square_to": "{name} に直角",
+    "measure.along": "{name} に沿って",
+    "measure.across": "{name} を横切る方向",
+    "measure.leg_square": "直角",
+    "measure.leg_along": "沿って",
+    "measure.leg_across": "横切る方向",
+    "measure.offsets_in_view_help": "ビューで全体の距離の横にオフセットを表示します。オフのときも、オフセットの行にポインターを合わせるとそのオフセットが表示されます。"
+  },
+  "ko": {
+    "measure.frame_error": "오프셋 없음: {reason}",
+    "measure.frame_world": "월드",
+    "measure.offsets_along": "오프셋 방향",
+    "measure.offsets_along_help": "뷰 또는 브라우저에서 구성 요소, 원점, 관절 원점, 평면, 평평한 면, 축, 직선 모서리 또는 원형 면을 선택하세요. 거리는 그대로입니다.",
+    "measure.square_to": "{name}에 수직",
+    "measure.along": "{name}을(를) 따라",
+    "measure.across": "{name}을(를) 가로질러",
+    "measure.leg_square": "수직",
+    "measure.leg_along": "따라",
+    "measure.leg_across": "가로질러",
+    "measure.offsets_in_view_help": "뷰에서 전체 거리 옆에 오프셋을 표시합니다. 꺼져 있어도 오프셋 행을 가리키면 해당 오프셋이 표시됩니다."
+  },
+  "vi": {
+    "measure.frame_error": "Không có độ lệch: {reason}",
+    "measure.frame_world": "Thế giới",
+    "measure.offsets_along": "Độ lệch dọc theo",
+    "measure.offsets_along_help": "Chọn một thành phần, gốc tọa độ, gốc tọa độ khớp nối, mặt phẳng, bề mặt phẳng, trục, cạnh thẳng hoặc mặt tròn trong khung nhìn hoặc Trình duyệt. Khoảng cách không đổi.",
+    "measure.square_to": "Vuông góc với {name}",
+    "measure.along": "Dọc theo {name}",
+    "measure.across": "Ngang qua {name}",
+    "measure.leg_square": "Vuông góc",
+    "measure.leg_along": "Dọc theo",
+    "measure.leg_across": "Ngang",
+    "measure.offsets_in_view_help": "Hiện các độ lệch bên cạnh khoảng cách tổng thể trong khung nhìn. Khi tắt, trỏ vào hàng của một độ lệch vẫn hiện độ lệch đó."
+  },
+  "zh": {
+    "measure.frame_error": "无偏移：{reason}",
+    "measure.frame_world": "世界",
+    "measure.offsets_along": "偏移方向",
+    "measure.offsets_along_help": "在视图或浏览器中选择组件、原点、接头原点、平面、平坦的面、轴、直边或圆面。距离保持不变。",
+    "measure.square_to": "垂直于 {name}",
+    "measure.along": "沿 {name}",
+    "measure.across": "横向于 {name}",
+    "measure.leg_square": "垂直",
+    "measure.leg_along": "沿向",
+    "measure.leg_across": "横向",
+    "measure.offsets_in_view_help": "在视图中的总距离旁显示偏移。关闭后，将指针移到某个偏移的行上仍会显示该偏移。"
   }
 }

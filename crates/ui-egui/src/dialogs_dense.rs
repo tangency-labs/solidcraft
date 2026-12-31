@@ -2995,6 +2995,9 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             }
             if let Some((input, part)) = d.inputs.get_mut(crate::measure_frame::INPUT).zip(suggested) {
                 input.items = vec![part];
+                // As after a frame picked by hand, the next click measures again.
+                d.active = 0;
+                d.awaiting_pick = false;
                 host.request_repaint();
             }
             crate::kept_measurements::rows(app, d, host);
@@ -3359,7 +3362,7 @@ fn measure_rows(
         [
             Field::toggle("dual_units", tr!("measure.dual_units"), dual).target("measure:dual_units"),
             Field::toggle("axis_distances", tr!("measure.offsets_in_view"), &mut offsets_in_view)
-                .with_help(tr!("settings.measure_axis_distances_help"))
+                .with_help(tr!("measure.offsets_in_view_help"))
                 .target("measure:axis_distances"),
             Field::toggle("spacing", tr!("measure.spacing_option"), spacing).target("measure:spacing"),
             Field::toggle("enclosed", tr!("measure.enclosed_option"), enclosed).target("measure:enclosed"),

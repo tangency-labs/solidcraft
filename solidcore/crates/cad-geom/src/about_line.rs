@@ -16,6 +16,21 @@ pub fn off_line(p: Vec3, origin: Vec3, axis: Vec3) -> Vec3 {
     v - axis * v.dot(axis)
 }
 
+/// The way from `a` to `b` in straight legs, each with its two ends: as far along each of `steps`, a
+/// direction and a length, as it says, one after the other, then on to `b`.
+#[must_use]
+pub fn legs_between(a: Vec3, b: Vec3, steps: &[(Vec3, f64)]) -> Vec<[Vec3; 2]> {
+    let mut from = a;
+    let mut legs = Vec::with_capacity(steps.len() + 1);
+    for &(way, far) in steps {
+        let to = from + way * far;
+        legs.push([from, to]);
+        from = to;
+    }
+    legs.push([from, b]);
+    legs
+}
+
 /// Whether two lines, each a point and a unit direction, are one: their directions within `lean`
 /// (the sine of the angle between them, either way round) and the one's point within `off` of the
 /// other.
@@ -266,6 +281,20 @@ mod tests {
         assert!(near(under, v(7.0, 5.0, 2.0)) && near(past, v(7.0, 15.5, 2.0)));
         assert!(near(of(1.0).unwrap()[1], v(7.0, -5.5, 2.0)));
         assert!(of(5.0).is_none());
+    }
+
+    #[test]
+    fn a_way_goes_along_its_steps_and_then_to_its_end() {
+        let v = Vec3::new;
+        let (a, b) = (v(1.0, 2.0, 3.0), v(31.0, 42.0, 15.0));
+        assert_eq!(legs_between(a, b, &[]), [[a, b]]);
+        // 40 along +Y, 30 back along -X, then up.
+        let steps = [(v(0.0, 1.0, 0.0), 40.0), (v(-1.0, 0.0, 0.0), -30.0)];
+        let (first, second) = (v(1.0, 42.0, 3.0), v(31.0, 42.0, 3.0));
+        assert_eq!(
+            legs_between(a, b, &steps),
+            [[a, first], [first, second], [second, b]]
+        );
     }
 
     #[test]

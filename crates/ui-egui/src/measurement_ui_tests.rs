@@ -309,7 +309,11 @@ fn measure_offers_the_axes_of_the_part_both_faces_are_on() {
     shown_rows(&mut h, &[("ΔX", "2.000 mm"), ("ΔZ", "3.464 mm")]);
     // Drawn again at the size of the window, for the places of its buttons.
     h.frames(3);
+    // Taken while the field waits for a pick: the next click measures again all the same.
+    press(&mut h, "dialog:measure.offsets_along");
+    assert_eq!(h.app.dialog.as_ref().unwrap().active, 1);
     press(&mut h, "measure:part_axes");
+    assert_eq!(h.app.dialog.as_ref().unwrap().active, 0);
     let path = vec![made["occurrence"].as_u64().unwrap()];
     assert_eq!(frame_pick(&h), Some(Sel::Occurrence { path: path.clone() }));
     let name = h.app.session.occurrence_placement(&path).unwrap().name;
