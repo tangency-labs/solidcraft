@@ -881,6 +881,9 @@ text there and keeps the value box focused; a click on another point or line mak
 dimension a distance or angle instead; Tab leaves the picks waiting for a click to place the
 text.
 
+A single point has no size. If you click a line's end instead of the line and then empty space, the
+tool says so and lets go of the point, so you can click the line itself, away from its ends, next.
+
 To keep new values in the middle, turn on **Values in the middle** under **More** in the Sketch
 Palette. The value then goes halfway between the ends of its dimension line, or halfway round an
 angle or arc, and the cursor sets only how far out it goes. A radius or diameter still goes where
