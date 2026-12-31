@@ -1325,6 +1325,34 @@ fn older_designs_with_something_on_a_closed_splines_one_wall_keep_it() {
     }
 }
 
+/// What opening a design saved by 0.78.0 says and builds where a spline of two spans crosses itself within
+/// the first: eight such loops 40 mm apart, each with something on its one wall, as in
+/// `older_designs_with_something_on_a_closed_splines_one_wall_keep_it`. Prints it, for a run by hand.
+#[test]
+#[ignore = "prints what a design opens as, for a run by hand"]
+fn what_opens_of_a_loop_within_a_spline_of_two_spans() {
+    let file = "one-wall-spline-of-two-spans-0.78.0.sc";
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+    let print = |what: &str, s: &mut Session| {
+        for r in &s.model.results {
+            let said = r.error.as_ref().map_or_else(|| format!("{:?}", r.warning), |e| format!("FAILED: {e}"));
+            println!("KCI {what}: {}: {said}", r.name);
+        }
+        let m = run(s, "inspect.measure", json!({}));
+        for b in m["bodies"].as_array().unwrap() {
+            println!("KCI {what}: body {}: {} mm3, {} mm2, {} faces", b["name"], b["volume_mm3"], b["area_mm2"], b["faces"]);
+        }
+    };
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({"path": path}));
+    println!("KCI said on opening: {:?}", opened.settle_recheck(true));
+    print("opened", &mut opened);
+    let mut again = crate::session_new(solidcraft_doc::Document::from_json(&opened.doc.to_json()).unwrap());
+    print("built", &mut again);
+    crate::wait_for_kept_designs();
+}
+
 /// The wall in one face, red, with the rim rounded, 0.5 mm, saved by 0.78.0: it stays as it was, with
 /// nothing said.
 #[test]
