@@ -14834,6 +14834,202 @@ mod tests {
         assert!((area(&cold, "S") - want).abs() < 1e-6);
     }
 
+    /// A sheet 12 wide from x = 0, its end an arc from (10, -6) through (`middle`, 0) to (10, 6), or
+    /// straight where `middle` is 10, and 2 `start` wide at x = 0; and the body `B`: the `ribs`, each
+    /// a box from x to `to` and y0 to y1, joined with a wall at x = 40.
+    #[cfg(feature = "solidcore")]
+    fn sheet_before_a_ribbed_wall(start: f64, middle: f64, ribs: &[[f64; 4]]) -> Session {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"name": "SP", "plane": "XY"}));
+        run(&mut s, "sketch.line", json!({"points": [[10, 6], [0, start], [0, -start], [10, -6]]}));
+        if middle == 10.0 {
+            run(&mut s, "sketch.line", json!({"points": [[10, -6], [10, 6]]}));
+        } else {
+            run(&mut s, "sketch.arc.three_point", json!({"start": [10, -6], "through": [middle, 0], "end": [10, 6]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": "SP", "body_name": "P"}));
+        ribbed_wall(&mut s, ribs, [-5.0, 10.0]);
+        s
+    }
+
+    /// The body `B` of [`sheet_before_a_ribbed_wall`], from `level` on, `height` high.
+    #[cfg(feature = "solidcore")]
+    fn ribbed_wall(s: &mut Session, ribs: &[[f64; 4]], [level, height]: [f64; 2]) {
+        run(s, "solid.box", json!({"corner": [40, -90, level], "length": 5, "width": 180, "height": height, "operation": "new", "body_name": "B"}));
+        for [x, to, y0, y1] in ribs {
+            run(
+                s,
+                "solid.box",
+                json!({"corner": [x, y0, level], "length": to - x, "width": y1 - y0, "height": height, "operation": "join", "targets": ["B"]}),
+            );
+        }
+    }
+
+    /// The table and the script of #44888: a flat sheet 12 wide and 10 long is extended up to a wall
+    /// at x = 40 with a rib in front of it. It runs on beside the rib to the wall whatever the shape
+    /// of its end: 12 * 40 less the rib's width times its length to the wall. With its end a little
+    /// round it was cut off at the rib's front, 216 or 360, and nothing was said. So also for a rib
+    /// narrower than the end is round, a half circle for the end, a sheet that widens or narrows, and
+    /// a law extension, whose sides fan out square to the arc.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_sheet_with_a_rounded_end_runs_beside_a_rib_to_the_wall() {
+        let natural = |middle: f64| json!({"body": "P", "edges": [[middle, 0, 0]], "mode": "natural", "up_to": {"body": "B"}});
+        for (start, middle, rib, want) in [
+            // The table, row by row, and the script.
+            (6.0, 10.0, Some([18.0, 42.0, -1.25, 1.25]), 425.0),
+            (6.0, 10.3, Some([18.0, 42.0, -1.25, 1.25]), 425.0),
+            (6.0, 10.3, Some([30.0, 42.0, -1.25, 1.25]), 455.0),
+            (6.0, 11.0, Some([18.0, 42.0, -1.25, 1.25]), 425.0),
+            (6.0, 9.95, Some([18.0, 42.0, -1.25, 1.25]), 425.0),
+            (6.0, 9.95, Some([18.0, 42.0, 3.0, 5.5]), 425.0),
+            (6.0, 10.3, Some([18.0, 42.0, 3.0, 5.5]), 425.0),
+            (6.0, 10.3, None, 480.0),
+            (6.0, 10.3, Some([18.0, 42.0, -1.0, 1.0]), 436.0),
+            // A rib 0.1 wide, and a half circle for the end.
+            (6.0, 10.3, Some([18.0, 42.0, -0.05, 0.05]), 477.8),
+            (6.0, 16.0, Some([18.0, 42.0, -1.0, 1.0]), 436.0),
+            // 10 wide at x = 0, so 18 at the wall; 13 wide, so 9 there.
+            (5.0, 10.3, Some([18.0, 42.0, -1.0, 1.0]), 28.0 / 2.0 * 40.0 - 44.0),
+            (6.5, 10.3, Some([18.0, 42.0, -1.0, 1.0]), 22.0 / 2.0 * 40.0 - 44.0),
+        ] {
+            let mut s = sheet_before_a_ribbed_wall(start, middle, rib.as_ref().map_or(&[][..], std::slice::from_ref));
+            run(&mut s, "surface.extend", natural(middle));
+            let got = area(&s, "P");
+            assert!((got - want).abs() < 1e-3, "from {start}, end through {middle}, rib {rib:?}: {got} vs {want}");
+            assert!((bbox(&s, "P").max.x - 40.0).abs() < 1e-5, "{:?}", bbox(&s, "P"));
+            let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            assert!((area(&cold, "P") - want).abs() < 1e-3, "reopened: {}", area(&cold, "P"));
+        }
+        // By law at 0 degrees each line of the strip runs square to the arc, from its centre: with
+        // d from there to the wall and to x = 10, the fan is (d^2 - e^2) * 6 / e, and the sheet
+        // before it 120.
+        let mut s = sheet_before_a_ribbed_wall(6.0, 10.3, &[[18.0, 42.0, -1.0, 1.0]]);
+        run(&mut s, "surface.extend", json!({"body": "P", "edges": [[10.3, 0, 0]], "mode": "law", "angle": "0 deg", "up_to": {"body": "B"}}));
+        let e = (36.0 + 0.09) / 0.6 - 0.3;
+        let d = e + 30.0;
+        let want = 120.0 + (d * d - e * e) * 6.0 / e - 44.0;
+        assert!((area(&s, "P") - want).abs() < 1e-3, "law: {} vs {want}", area(&s, "P"));
+    }
+
+    /// What a rounded end (#44888) leaves as it was: where the sheet would go on behind part of the
+    /// body it stops at the front, x = 18, as one with a straight end does. A post with sheet behind
+    /// it, a rib with a wider head, and a rib that slants 4 in 24.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_sheet_with_a_rounded_end_still_stops_before_what_it_would_go_behind() {
+        let extend = |s: &mut Session, middle: f64, what: &str| {
+            run(s, "surface.extend", json!({"body": "P", "edges": [[middle, 0, 0]], "mode": "natural", "up_to": {"body": "B"}}));
+            assert!((area(s, "P") - 216.0).abs() < 1e-3, "end through {middle}, {what}: {}", area(s, "P"));
+        };
+        for middle in [10.0, 10.3, 11.0, 9.95] {
+            let mut s = sheet_before_a_ribbed_wall(6.0, middle, &[[18.0, 25.0, -1.0, 1.0]]);
+            extend(&mut s, middle, "post");
+            let mut s = sheet_before_a_ribbed_wall(6.0, middle, &[[20.0, 42.0, -1.0, 1.0], [18.0, 21.0, -3.0, 3.0]]);
+            extend(&mut s, middle, "head");
+            let mut s = sheet_before_a_ribbed_wall(6.0, middle, &[]);
+            run(&mut s, "sketch.create", json!({"name": "SR", "plane": {"origin": [0, 0, -5], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+            run(&mut s, "sketch.line", json!({"points": [[18, -1], [42, 3], [42, 5], [18, 1]], "closed": true}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "SR", "distance": 10, "operation": "join", "targets": ["B"]}));
+            extend(&mut s, middle, "slant");
+        }
+    }
+
+    /// #44888 on a sheet that is bent: round an axis along the way it is extended (radius 20), round
+    /// one across it (radius 60), and both ways (a sphere of radius 100), its end cut by an arc seen
+    /// from above that is straight, bulges out or curves in. The rib is y = -1 to 1 or 3 to 5, from
+    /// x = 18. The bent sheets' areas to the wall are 40 * 40 asin 0.3 and 12 * 60 asin(2/3), and the
+    /// rib's part 22 * 20 (asin(y1/20) - asin(y0/20)) and 2 * 60 (asin(2/3) - asin 0.3). On the sphere
+    /// the rib takes its part of the surface, the integral of 100 / sqrt(100^2 - x^2 - y^2) over
+    /// x = 18 to 40 and its width, from what the same sheet has with the wall alone.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_bent_sheet_with_a_rounded_end_runs_beside_a_rib_to_the_wall() {
+        #[derive(Clone, Copy, Debug)]
+        enum Bent {
+            Along,
+            Across,
+            Both,
+        }
+        let extended = |bent: Bent, middle: f64, ribs: &[[f64; 4]]| -> f64 {
+            let mut s = Session::default();
+            // The arc of the section: its plane, start, middle and end.
+            let (plane, start, through, end) = match bent {
+                Bent::Along => {
+                    let z = 364f64.sqrt() - 20.0;
+                    (json!({"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}), [-6.0, z], [0.0, 0.0], [6.0, z])
+                }
+                Bent::Across => {
+                    let at = |x: f64| [x, 60.0 - (3600.0 - x * x).sqrt()];
+                    (json!({"origin": [0, 6, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}), at(0.0), at(9.0), at(17.0))
+                }
+                Bent::Both => (json!({"origin": [0, 0, -100], "x_dir": [0, 0, 1], "y_dir": [0, 1, 0]}), [80.0, -60.0], [100.0, 0.0], [80.0, 60.0]),
+            };
+            run(&mut s, "sketch.create", json!({"name": "C", "plane": plane}));
+            run(&mut s, "sketch.arc.three_point", json!({"id": "a", "start": start, "through": through, "end": end}));
+            run(&mut s, "sketch.finish", json!({}));
+            match bent {
+                Bent::Along => run(&mut s, "surface.extrude", json!({"sketch": "C", "curves": ["a"], "distance": 14, "body_name": "P"})),
+                Bent::Across => run(&mut s, "surface.extrude", json!({"sketch": "C", "curves": ["a"], "distance": 12, "body_name": "P"})),
+                Bent::Both => run(
+                    &mut s,
+                    "surface.revolve",
+                    json!({"sketch": "C", "curves": ["a"], "axis": {"origin": [0, 0, -100], "dir": [0, 1, 0]}, "angle": "360 deg", "body_name": "P"}),
+                ),
+            };
+            // The end: on the bent sheets a cut across, on the sphere the whole outline.
+            let (from, to, keep) = match bent {
+                Bent::Both => ([10.0, -6.0], [10.0, 6.0], json!([0, 0, 0])),
+                _ => {
+                    let x = 10.0 - (middle - 10.0) * 3.0;
+                    ([x, -12.0], [x, 12.0], json!([1, 0, 0]))
+                }
+            };
+            run(&mut s, "sketch.create", json!({"name": "T", "plane": {"origin": [0, 0, -30], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+            if middle == 10.0 {
+                run(&mut s, "sketch.line", json!({"points": [from, to], "ids": ["t"]}));
+            } else {
+                run(&mut s, "sketch.arc.three_point", json!({"id": "t", "start": from, "through": [middle, 0], "end": to}));
+            }
+            if matches!(bent, Bent::Both) {
+                run(&mut s, "sketch.line", json!({"points": [[10, 6], [-5, 6], [-5, -6], [10, -6]]}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "surface.trim", json!({"body": "P", "curves": {"sketch": "T"}, "keep": keep}));
+            } else {
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "surface.extrude", json!({"sketch": "T", "curves": ["t"], "distance": 60, "body_name": "T"}));
+                run(&mut s, "surface.trim", json!({"body": "P", "tool": {"body": "T"}, "keep": keep}));
+            }
+            ribbed_wall(&mut s, ribs, [-60.0, 120.0]);
+            let z = match bent {
+                Bent::Along => 0.0,
+                Bent::Across => 60.0 - (3600.0 - middle * middle).sqrt(),
+                Bent::Both => (10_000.0 - middle * middle).sqrt() - 100.0,
+            };
+            run(&mut s, "surface.extend", json!({"body": "P", "edges": [[middle, 0, z]], "mode": "natural", "up_to": {"body": "B"}}));
+            area(&s, "P")
+        };
+        let ribs = [[18.0, 42.0, -1.0, 1.0], [18.0, 42.0, 3.0, 5.0]];
+        for (bent, bare, parts) in [
+            (Bent::Along, Some(487.508246), [44.018354, 44.929272]),
+            (Bent::Across, Some(525.403912), [51.004200, 51.004200]),
+            (Bent::Both, None, [46.106924, 46.147536]),
+        ] {
+            for middle in [10.0, 10.3, 9.7] {
+                let alone = extended(bent, middle, &[]);
+                if let Some(bare) = bare {
+                    assert!((alone - bare).abs() < 1e-3, "{bent:?}, end through {middle}, no rib: {alone} vs {bare}");
+                }
+                for (rib, part) in ribs.iter().zip(parts) {
+                    let got = extended(bent, middle, std::slice::from_ref(rib));
+                    assert!((got - (alone - part)).abs() < 1e-3, "{bent:?}, end through {middle}, rib {rib:?}: {got} vs {}", alone - part);
+                }
+            }
+        }
+    }
+
     /// Law extension of the quarter cylinder's top arc (radius 10, heights 0…20, 100π), 5 long:
     /// at 0° the cylinder continued, 125π = 392.699; at 30° a quarter of the cone frustum from
     /// radius 10 to 12.5 with slant 5, 100π + π/4 · 22.5 · 5 = 402.517, up to z = 20 + 5 cos 30°.
