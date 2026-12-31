@@ -4389,7 +4389,7 @@ mod tests {
             let found = solidcore_ops::carried_faces_ordered(&form.0, &form.1, *edge, radius).unwrap();
             let mut crossing = Vec::new();
             for c in &found {
-                crossing.push(solidcore_ops::raised_ordered(&form.0, &form.1, c, *edge).unwrap().crosses_smooth_boundary);
+                crossing.push(solidcore_ops::raised_ordered(&form.0, &form.1, c, *edge, false).unwrap().crosses_smooth_boundary);
             }
             assert_eq!(crossing.iter().filter(|&&c| c).count(), 1, "only the wall changes support: {crossing:?}");
             if level {
@@ -4414,7 +4414,7 @@ mod tests {
             // The neighbor that already builds: the contact never leaves either plane.
             let found = solidcore_ops::carried_faces_ordered(&form.0, &form.1, *edge, small).unwrap();
             for c in &found {
-                assert!(!solidcore_ops::raised_ordered(&form.0, &form.1, c, *edge).unwrap().crosses_smooth_boundary);
+                assert!(!solidcore_ops::raised_ordered(&form.0, &form.1, c, *edge, false).unwrap().crosses_smooth_boundary);
             }
             let (neighbor, _) = fillet_removing(&part, &foot, small, FilletTurn::Auto).unwrap();
             assert!(neighbor.validity().is_empty(), "{:?}", neighbor.validity());
