@@ -775,7 +775,7 @@ fn dimension_draft(
 ) -> Result<(String, String, DimensionDraft), String> {
     let sketch = app.session.active_sketch.ok_or("Edit a sketch to add a dimension")?;
     if entities.is_empty() || entities.len() > 3 || at.is_some_and(|at| !at.x.is_finite() || !at.y.is_finite()) {
-        return Err("Pick one edge, two entities, or three points, then place the dimension".into());
+        return Err(tr!("sketch.dimension_pick_hint").into());
     }
     let orientation = if entities.len() == 3 { DimensionOrientation::Auto } else { orientation };
     let radial_diameter = radial_curve_default(app, &entities).and(radial_diameter);

@@ -1736,7 +1736,8 @@ fn own_axis(app: &SolveApp, name: &str) -> Option<&'static str> {
 pub(crate) fn pick_axis_from_browser(app: &mut SolveApp, name: &str, feature: Option<u64>) -> bool {
     let Some(mut tool) = app.tool.take() else { return false };
     // A dimension measures the axis's projection against the other pick, as a click in the view does.
-    if matches!(tool.kind, Kind::Dimension) && matches!(name, "X" | "Y" | "Z") && tool.picks.len() < 2 {
+    // Three-point angle mode accepts only sketch points, so origin axes from the browser stay ignored.
+    if matches!(tool.kind, Kind::Dimension) && !tool.three_point_angle && matches!(name, "X" | "Y" | "Z") && tool.picks.len() < 2 {
         let id = json!({"axis": name}).to_string();
         // A value already typed into the open dimension is kept: the axis joins only before
         // anything is typed, as a second pick in the view does.

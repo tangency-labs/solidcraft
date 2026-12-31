@@ -6931,6 +6931,11 @@ fn three_point_angle_palette_option_picks_three_points_and_drives_angle() {
     h.step(&json!({"click": {"world": [30, 0, 0]}})).unwrap();
     h.frames(2);
     assert!(!crate::dim_view::editing());
+    // Clicking an origin axis in the browser while three-point angle mode is active must not
+    // add the axis as operand two or open a linear dimension draft.
+    assert!(!crate::tools::pick_axis_from_browser(&mut h.app, "X", None), "browser axis pick is rejected in three-point angle mode");
+    assert_eq!(h.app.tool.as_ref().map(|t| t.picks.len()), Some(1), "rejected browser axis leaves the first point pick intact");
+    assert!(!crate::dim_view::editing(), "rejected browser axis opens no live draft");
     h.step(&json!({"click": {"world": [0, 0, 0]}})).unwrap();
     h.frames(2);
     assert!(!crate::dim_view::editing(), "second click holds vertex and waits for third point");

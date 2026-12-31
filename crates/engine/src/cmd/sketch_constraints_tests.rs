@@ -1029,6 +1029,17 @@ fn three_points_define_an_angle_dimension_at_the_middle_point() {
     let b3 = run(&mut s3, "sketch.point", json!({"point": [20, 0]}))["created"]["points"][0].as_str().unwrap().to_owned();
     let d3 = run(&mut s3, "sketch.dimension", json!({"entities": [a3, v3, b3], "value": "270 deg"}));
     assert!((d3["measured"].as_f64().unwrap() - 270.0).abs() < 1e-5, "{d3}");
+
+    // Driven fallback on fixed points preserves the selected reflex sector without text_at.
+    let mut s4 = new_sketch();
+    let a4 = run(&mut s4, "sketch.point", json!({"point": [20, 0]}))["created"]["points"][0].as_str().unwrap().to_owned();
+    let v4 = run(&mut s4, "sketch.point", json!({"point": [0, 0]}))["created"]["points"][0].as_str().unwrap().to_owned();
+    let b4 = run(&mut s4, "sketch.point", json!({"point": [0, 20]}))["created"]["points"][0].as_str().unwrap().to_owned();
+    run(&mut s4, "sketch.constraint.fix", json!({"entities": [a4.clone(), v4.clone(), b4.clone()]}));
+    let d4 = run(&mut s4, "sketch.dimension", json!({"entities": [a4, v4, b4], "value": "270 deg", "if_redundant": "driven"}));
+    assert_eq!(d4["driven"], true, "{d4}");
+    assert_eq!(d4["redundant"], true, "{d4}");
+    assert!((d4["measured"].as_f64().unwrap() - 270.0).abs() < 1e-5, "expected 270 deg reflex fallback, got {d4}");
 }
 
 #[test]

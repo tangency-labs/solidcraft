@@ -6220,7 +6220,7 @@ fn dimension(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => Some(serde_json::from_value(v.clone()).map_err(|_| bad(cmd, "`tolerance` is {plus, minus}, {upper, lower} or {fit}"))?),
         None => None,
     };
-    let made = dimension_result(s, p)?;
+    let made = dimension_result(s, p, false)?;
     if let Some(tolerance) = tolerance {
         if made.constraint.is_some() {
             return Err(bad(cmd, "a 3D sketch dimension takes no tolerance yet"));
@@ -6321,7 +6321,7 @@ pub(super) fn taper_angle(sk: &Sketch, a: usize, b: usize) -> Result<(Constraint
 }
 
 /// [`dimension`]'s reply, as the typed value the output schema describes.
-fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
+fn dimension_result(s: &mut Session, p: &Value, force_alt: bool) -> Result<DimensionResult> {
     let cmd = "sketch.dimension";
     let p = &*super::sketch_3d::selected_points(s, p, cmd, &["entities"]);
     if let Some(reply) = super::sketch_3d::dimension_3d(s, p, cmd)? {
@@ -6443,6 +6443,7 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
     let mut axis = None;
     let mut scaled = None;
     let mut before = None;
+    let mut used_alt = false;
     let (mut residual, mut new_id) = (None, String::new());
     let start = s.doc.clone();
     let live_driven = (!s.model.results.is_empty()).then(|| s.model.state().driven_params());
@@ -6843,6 +6844,9 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
             driven = true;
         }
         if driven {
+            if force_alt && let Some((ka, ca)) = alt {
+                (k, cur) = (ka, ca);
+            }
             let dname = if let Some(n) = driven_name.as_deref() {
                 if let Some(why) = doc.flat_parameter_name_problem(n) {
                     return Err(bad(cmd, format!("name: {why}")));
@@ -6916,11 +6920,12 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
         if let Some(err) = errs.get(&pname) {
             return Err(bad(cmd, format!("value: {err}")));
         }
-        // An angle between two lines dimensions whichever of its two readings is nearer the value.
+        // An angle between two lines or three points dimensions whichever of its two readings is nearer the value.
         if let (Some((ka, ca)), Some(want)) = (alt, vals.get(&pname).and_then(|v| v.to_kind(Kind::Angle).ok()))
             && (want - ca).abs() < (want - cur).abs()
         {
             (k, cur) = (ka, ca);
+            used_alt = true;
         }
         // How far the value is from what the geometry measures now: zero for a dimension that
         // only restates what the sketch already has.
@@ -7053,7 +7058,7 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
             if !far_ids.is_empty() {
                 q["far"] = json!(far_ids);
             }
-            let mut out = dimension_result(s, &q)?;
+            let mut out = dimension_result(s, &q, used_alt)?;
             out.redundant = Some(true);
             out.determined_by = Some(by);
             return Ok(out);
