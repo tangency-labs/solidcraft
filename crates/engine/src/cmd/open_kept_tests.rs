@@ -4295,11 +4295,13 @@ fn level(s: &Session, name: &str) -> f64 {
     bounds.min.z
 }
 
-/// `s`'s design as a build before the sides were saved has it: no feature says any.
+/// `s`'s design as a build before the sides were saved has it: `Halfway` says none.
 fn without_sides(s: &Session) -> solidcraft_doc::Document {
     let mut doc = serde_json::to_value(&*s.doc).unwrap();
     for f in doc["features"].as_array_mut().unwrap() {
-        f.as_object_mut().unwrap().remove("sheet_sides");
+        if f["name"] == "Halfway" {
+            f.as_object_mut().unwrap().remove("sheet_sides");
+        }
     }
     serde_json::from_value(doc).unwrap()
 }
@@ -4316,7 +4318,8 @@ fn saved_facing_the_other_way(dir: &std::path::Path, s: &Session, name: &str) ->
             }
         }
     }
-    for body in saved.bodies.iter_mut().filter(|b| b.is_surface()) {
+    // The plate's sheet and its offset lie at x = 0 to 40.
+    for body in saved.bodies.iter_mut().filter(|b| b.is_surface() && b.exact_bounds().unwrap().max.x < 50.0) {
         let z = body.exact_bounds().unwrap().min.z;
         *body = solidcraft_kernel::reverse_faces(body, &[Vec3::new(20.0, 15.0, z)]).unwrap();
         if (z - 1.0).abs() > 1e-6 {
@@ -4385,6 +4388,54 @@ fn an_older_midsurface_edited_before_its_rebuild_ends_keeps_the_side_saved() {
         assert!((level(&opened, "Off") - want).abs() < 1e-6, "{command}: {}, not {want}: {said}", level(&opened, "Off"));
         opened.execute("edit.undo", &json!({})).unwrap();
         assert!((level(&opened, "Off") - want).abs() < 1e-6, "{command} undone: {}, not {want}", level(&opened, "Off"));
+    }
+    crate::wait_for_kept_designs();
+}
+
+/// The same design with a second Midsurface, `Walls`, that has its sides saved: the six walls of a sealed box,
+/// built apart, all facing into it. Sewn into a solid before the rebuild beside the window ends, they face out
+/// of it, and that is saved. The rebuild that turns the plate's sheet leaves those sides as the edit saved
+/// them, in the design and in the step that brings the edit back.
+#[test]
+fn a_midsurface_saved_with_its_sides_keeps_an_edit_made_before_the_rebuild_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = plate_midsurface_and_offset();
+    let want = 2.0 - level(&s, "Off");
+    for p in [
+        json!({"corner": [100, 0, 0], "length": 40, "width": 40, "height": 40, "body_name": "Box"}),
+        json!({"corner": [102, 2, 2], "length": 36, "width": 36, "height": 36, "operation": "cut", "targets": ["Box"]}),
+    ] {
+        s.execute("solid.box", &p).unwrap();
+    }
+    s.execute("surface.midsurface", &json!({"body": "Box", "max_thickness": "5 mm", "stitch": true, "body_name": "Shell", "name": "Walls"})).unwrap();
+    let sides = |s: &Session| serde_json::to_value(s.doc.find_feature("Walls").unwrap()).unwrap()["sheet_sides"].clone();
+    let out = sides(&s);
+    let into: Vec<&str> = out.as_array().unwrap().iter().map(|side| if side == "first" { "second" } else { "first" }).collect();
+    assert_eq!(into.len(), 6);
+    let mut doc = serde_json::to_value(&*s.doc).unwrap();
+    let walls = doc["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Walls").unwrap();
+    walls["sheet_sides"] = json!(into);
+    walls["stitch"] = json!(false);
+    let s = Session::opened(serde_json::from_value(doc).unwrap(), None);
+    assert_eq!(sides(&s), json!(into));
+    let path = saved_facing_the_other_way(dir.path(), &s, "two.sc");
+    for undone_first in [false, true] {
+        let mut opened = windowed();
+        opened.execute("doc.open", &json!({"path": path})).unwrap();
+        opened.execute("timeline.edit", &json!({"feature": "Walls", "set": {"stitch": true}})).unwrap();
+        assert_eq!(sides(&opened), out, "sewn");
+        if undone_first {
+            opened.execute("edit.undo", &json!({})).unwrap();
+        }
+        let said = opened.settle_recheck(true).join("\n");
+        assert!((level(&opened, "Off") - want).abs() < 1e-6, "{}, not {want}: {said}", level(&opened, "Off"));
+        if !undone_first {
+            assert_eq!(sides(&opened), out, "the rebuild taken: {said}");
+            opened.execute("edit.undo", &json!({})).unwrap();
+        }
+        assert_eq!(sides(&opened), json!(into), "undone");
+        opened.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(sides(&opened), out, "redone, undone first: {undone_first}");
     }
     crate::wait_for_kept_designs();
 }

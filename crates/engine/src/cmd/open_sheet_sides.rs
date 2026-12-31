@@ -76,11 +76,12 @@ pub(super) fn settle(s: &mut Session, saved: Option<&SavedModel>) {
     }
 }
 
-/// Take into `doc` the sides stored in `from`, the same design as it was settled beside the window, for each
-/// Midsurface of the same solid and pairs: one edited since, whose edit saved the sides this build made, too.
-pub(super) fn take(doc: &mut Document, from: &Document) -> bool {
+/// Take into `doc` the sides stored in `from`, the design `opened` as it was settled beside the window, for
+/// each Midsurface of the same solid and pairs that had none in `opened`: one edited since, whose edit saved the
+/// sides this build made, too. One saved with its sides keeps those an edit gave it.
+pub(super) fn take(doc: &mut Document, from: &Document, opened: &Document) -> bool {
     let mut taken = false;
-    for f in &from.features {
+    for f in from.features.iter().filter(|f| opened.feature(f.id).is_some_and(|was| unsaid(&was.kind))) {
         let FeatureKind::SurfaceMidsurface { body: on, faces: pairs, sheet_sides: settled, .. } = &f.kind else { continue };
         let same = |kind: &FeatureKind| matches!(kind, FeatureKind::SurfaceMidsurface { body, faces, sheet_sides, .. } if body == on && faces == pairs && sheet_sides != settled);
         if !settled.is_empty()
