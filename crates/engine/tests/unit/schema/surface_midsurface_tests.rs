@@ -2155,14 +2155,21 @@ fn plate_with_walls(plate: [f64; 2], cuts: &[Block], walls: &[Block]) -> Session
 /// `Part`'s midsurface has area `want`, is one body sewn into one shell that passes the kernel's
 /// check, and no joint is left unmade.
 fn assert_joined_whole(s: &mut Session, what: &str, extra: Value, want: f64) {
+    let warning = assert_one_shell(s, what, extra, want);
+    assert!(!warning.contains("was not made") && !warning.contains("was not moved"), "{what}: {warning}");
+}
+
+/// `Part`'s midsurface has area `want` and is one body sewn into one shell that passes the kernel's
+/// check. The build's warning.
+fn assert_one_shell(s: &mut Session, what: &str, extra: Value, want: f64) -> String {
     let (area, warning) = midsurface_area(s, "Part", extra);
     assert!((area - want).abs() < want * 1e-9, "{what}: {area}, not {want}: {warning}");
-    assert!(!warning.contains("was not made") && !warning.contains("was not moved"), "{what}: {warning}");
     let state = s.model.state();
     let mids: Vec<_> = state.bodies.iter().filter(|b| b.name.starts_with("Mid")).collect();
     let [mid] = mids.as_slice() else { panic!("{what}: {} bodies", mids.len()) };
     assert_eq!(mid.body.shell_count(), 1, "{what}");
     assert_eq!(solidcraft_kernel::failing_check(&mid.body), Ok(solidcraft_kernel::Checked::Passed), "{what}");
+    warning
 }
 
 /// A wall 4 thick whose underside is level with the plate's top (z = 4), 20 high, on y = 30: its
@@ -2419,22 +2426,38 @@ fn a_wall_level_with_the_plates_underside_is_sewn_at_every_piece_of_its_foot() {
 /// plate's top runs to x = 0 all along: at 1.5 with the tab under the wall and past it on both sides, or
 /// on one. With the tab up to the wall's near face alone, the sheet's near half starts at 1.5 and its far
 /// half at 0: the wall comes down at 0, joined to the far half all along, and the near half is joined
-/// from 1.5 on. Each in a mirror (y to 90 - y) too, which changes the wall's faces about, and turned.
+/// from 1.5 on. The far half starts at y = 30 and the tab stops at y = 28: those two sheets do not meet,
+/// though the tab stands on the underside both halves share, and the build says that and nothing else.
+/// Each in a mirror (y to 90 - y) too, which changes the wall's faces about, and turned.
 #[test]
 fn a_wall_over_a_tab_under_the_plates_end_steps_down_where_the_sheet_under_it_starts() {
-    let cases: [(&str, [f64; 2], f64, f64); 3] = [
-        ("past the wall on both sides", [10.0, 50.0], 8_100.0 - 40.0 * 1.5, 1.5),
-        ("past the wall on one side", [0.0, 50.0], 8_100.0 - 50.0 * 1.5, 1.5),
+    // The faces of the plate's far half and of the tab, as it is and mirrored, where they do not meet.
+    let apart = [([4, 8], [1, 5]), ([4, 9], [1, 7])];
+    let cases: [(&str, [f64; 2], f64, f64, bool); 3] = [
+        ("past the wall on both sides", [10.0, 50.0], 8_100.0 - 40.0 * 1.5, 1.5, true),
+        ("past the wall on one side", [0.0, 50.0], 8_100.0 - 50.0 * 1.5, 1.5, true),
         // (the near half goes 2 further, to y = 30)
-        ("up to the wall", [0.0, 28.0], 8_100.0 - 30.0 * 1.5, 0.0),
+        ("up to the wall", [0.0, 28.0], 8_100.0 - 30.0 * 1.5, 0.0, false),
     ];
-    for (what, [y0, y1], plate, start) in cases {
+    for (what, [y0, y1], plate, start, all_meet) in cases {
         let want = plate + (y1 - y0) * 22.0 + 110.0 * 20.0 + (90.0 - start) * 2.0;
-        for mirrored in [false, true] {
+        for (mirrored, (far, hanging)) in [false, true].into_iter().zip(apart) {
             let (tab, wall) = if mirrored { (90.0 - y1, 58.0) } else { (y0, 28.0) };
             let walls = [([0.0, tab, -20.0], [3.0, y1 - y0, 20.0]), ([-10.0, wall, 4.0], [110.0, 4.0, 20.0])];
             let part = || plate_with_walls([90.0, 90.0], &[], &walls);
-            assert_joined_in_every_turn(part, &format!("{what}, mirrored {mirrored}"), want);
+            let what = format!("{what}, mirrored {mirrored}");
+            if all_meet {
+                assert_joined_in_every_turn(part, &what, want);
+                continue;
+            }
+            let note = format!(
+                "Midsurface: the sheet of faces {far:?}: a joint with the sheet of faces {hanging:?} was not made: no edge of this sheet lies along it, so the two sheets may not meet"
+            );
+            assert_eq!(assert_one_shell(&mut part(), &what, json!({"min_aspect": 3}), want), note, "{what}");
+            for (axis, angle) in TURNS.into_iter().chain(TURNS_REFUSED) {
+                let what = format!("{what}, turned {angle} about {axis:?}");
+                assert_eq!(assert_one_shell(&mut turned(part(), axis, angle), &what, json!({"min_aspect": 3}), want), note, "{what}");
+            }
         }
     }
 }
