@@ -7531,6 +7531,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         {
             *normal = *kept;
         }
+        kind.keep_rib_curves(&old.kind);
         // A cut by sketch curves keeps how it cuts a spline through an edit: one saved with an
         // edge per span keeps them, and so what is built on them.
         if let (FeatureKind::SplitFace { sketch: Some(_), whole_curves: was, .. }, FeatureKind::SplitFace { whole_curves, .. }) =

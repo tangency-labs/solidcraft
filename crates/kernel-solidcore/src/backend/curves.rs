@@ -2,10 +2,10 @@
 //! made before the interface existed, its refusal's words kept whole.
 
 use solidcore_ops::eval_curve::ExactCurve;
-use solidcore_ops::{curve, curve_fit, curve_knots, fit_projection, pcurve, point_identity, rational_rim, spline, sweep};
+use solidcore_ops::{curve, curve_fit, curve_knots, curve_plane, fit_projection, pcurve, point_identity, rational_rim, spline, sweep};
 use solidcore_record::brep::{Curve, Curve2};
 use solidcore_record::curve_query::{
-    Crossing, CubicPiece, CurvePoint, CurveRayPoint, EllipseClosest, EllipseTarget, FitSplineBounds, PlanarBsplineClosest, PlaneSection,
+    Crossing, CubicPiece, CurvePoint, CurveRayPoint, CurvesPlane, EllipseClosest, EllipseTarget, FitSplineBounds, PlanarBsplineClosest, PlaneSection,
 };
 use solidcore_record::projection::PlanarSpline;
 use solidcore_record::{Plane, Seg2, Vec2, Vec3};
@@ -82,6 +82,10 @@ impl Curves for Solidcore {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<EllipseClosest, CurveRefused> {
         curve::ellipse_closest(ellipse, range, target, cancelled).map_err(refused)
+    }
+
+    fn growth_plane(&self, curves: &[Curve], facing: Option<Vec3>) -> Result<CurvesPlane, CurveRefused> {
+        curve_plane::growth_plane(curves, facing).map_err(refused)
     }
 
     fn plane_crossings(&self, curve: &Curve, interval: [f64; 2], plane: &Plane) -> Result<Vec<Vec2>, CurveRefused> {

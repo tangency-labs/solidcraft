@@ -1969,6 +1969,74 @@ fn inclined_rib_dialog_keeps_the_direction_and_releases_a_hidden_pick() {
     }
 }
 
+/// #36518: Curves takes model edges, and a Plane row comes with them. The first pick keeps Curves
+/// active, and one straight edge says it needs the plane. A 30 mm edge makes 30 x 5 x 2.
+#[test]
+fn rib_and_web_take_model_edges_and_keep_their_references() {
+    for command in ["solid.rib", "solid.web"] {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"corner":[0,0,0],"length":30,"width":4,"height":10})).unwrap();
+        let mut d = Dialog::for_command(&h.app, command).unwrap();
+        let labels = |d: &Dialog| d.inputs.iter().map(|i| i.label).collect::<Vec<_>>();
+        assert_eq!(labels(&d), ["Curves"]);
+        let edge = edge_sel(&h.app.session, Vec3::new(15.0, 0.0, 10.0)).unwrap();
+        d.pick(&h.app.session, edge.clone());
+        sync_rib_plane(&mut d, &h.app.session);
+        assert_eq!((labels(&d), d.active), (vec!["Curves", "Plane"], 0));
+        let Kind::Rib { depth, .. } = &mut d.kind else { panic!("rib dialog") };
+        *depth = "5 mm".into();
+        let (cmd, p) = apply_commands(&h.app, &d).unwrap().remove(0);
+        assert_eq!((cmd.as_str(), p["curves"][0]["type"].as_str()), (command, Some("edge")));
+        assert!(p.get("sketch").is_none() && p.get("plane").is_none(), "{p}");
+        let said = h.app.run(command, p).unwrap_err();
+        assert!(said.to_string().contains("run along one line"), "{said}");
+
+        d.inputs[1].items = vec![Sel::Plane { name: "XZ".into(), feature: None }];
+        let (_, p) = apply_commands(&h.app, &d).unwrap().remove(0);
+        let made = h.app.run(command, p).unwrap()["feature"].as_u64().unwrap();
+        let volume = |h: &Harness| solidcraft_engine::kernel::measure(&h.app.session.model.state().bodies[0].body).unwrap().volume;
+        assert!((volume(&h) - 1500.0).abs() < 1e-6, "{}", volume(&h));
+
+        // Edited with nothing changed, it sends the saved edge and plane as they are.
+        let saved = serde_json::to_value(&h.app.session.doc.feature(made).unwrap().kind).unwrap();
+        h.app.edit_feature(made);
+        h.frames(4);
+        let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!(labels(d), ["Curves", "Plane"]);
+        assert_eq!((d.inputs[0].items.len(), d.inputs[1].items.len()), (1, 1));
+        let p = apply_commands(&h.app, d).unwrap()[0].1["params"].clone();
+        assert_eq!(p["curves"][0], saved["along"]["curves"][0]["on"]);
+        assert_eq!(p["plane"], saved["along"]["plane"]);
+
+        // With no edge left there is no plane to pick.
+        let d = h.app.dialog.as_mut().unwrap();
+        d.extra.remove("curves");
+        clear_input(d, 0);
+        sync_rib_plane(d, &h.app.session);
+        assert_eq!(labels(d), ["Curves"]);
+    }
+}
+
+/// An edge a chamfer in front of the rib takes away is listed as missing, and OK asks before it goes.
+#[test]
+fn an_edited_rib_lists_its_missing_edge() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"corner":[0,0,0],"length":30,"width":4,"height":10})).unwrap();
+    let curves = json!([{"edge":[15,0,10]},{"edge":[30,2,10]}]);
+    let made = h.app.run("solid.rib", json!({"curves":curves,"direction":"normal","thickness":2,"depth":5})).unwrap()["feature"].as_u64().unwrap();
+    h.app.run("timeline.rollback", json!({"position":1})).unwrap();
+    h.app.run("solid.chamfer", json!({"edges":[[15,0,10]],"distance":1})).unwrap();
+    let _ = h.app.run("timeline.rollback", json!({"position":"end"}));
+    h.app.edit_feature(made);
+    h.frames(4);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!((d.missing_edges.as_slice(), d.listed), (&[Vec3::new(15.0, 0.0, 10.0)][..], Some(0)));
+    assert_eq!(d.inputs[0].items.len(), 1);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.dialog.as_ref().expect("the dialog stays open").error.as_deref(), Some(MISSING_EDGES));
+}
+
 form_case!(web, "solid.web", ["Direction", "Thickness", "Depth", "ui.start", "ui.end", "ui.rib_root_fillet"]);
 form_case!(emboss, "solid.emboss", ["Depth", "Type", "Offset X", "Offset Y", "Angle"]);
 form_case!(

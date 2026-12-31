@@ -52,13 +52,46 @@ pub(super) fn names_schema(description: &str, max: usize) -> Schema {
     })
 }
 
-/// Rib's and Web's `curves`: 1 to 1000 sketch curve ids.
-fn rib_curves<'de, D: Deserializer<'de>>(d: D) -> Result<Option<NameList>, D::Error> {
-    names_in(d, 1..=MAX_CURVES, "`curves` must list 1…1000 sketch curve ids")
+/// The refusal of a `curves` entry that is no curve id, edge or curve of a sketch, as the handler
+/// gives it.
+pub(crate) const RIB_CURVE_MESSAGE: &str = "each entry of `curves` must be a curve id, {edge: [x, y, z]} or {sketch, curve}";
+
+/// Rib's and Web's `curves`: 1 to 1000 sketch curve ids, model edges and curves of any sketch.
+#[derive(Debug)]
+pub struct WallCurves(pub Vec<Value>);
+
+fn rib_curves<'de, D: Deserializer<'de>>(d: D) -> Result<Option<WallCurves>, D::Error> {
+    let v = Value::deserialize(d)?;
+    if let Some(list) = v.as_array().filter(|list| list.iter().any(Value::is_object)) {
+        if list.len() > MAX_CURVES {
+            return Err(D::Error::custom(whole("`curves` must list 1…1000 curves")));
+        }
+        let curve = |entry: &Value| {
+            entry.is_string()
+                || matches!(entry.get("type").and_then(Value::as_str), Some("edge" | "sketch_curve"))
+                || entry.get("edge").is_some()
+                || entry.get("sketch").is_some() && entry.get("curve").is_some()
+        };
+        for entry in list {
+            if !curve(entry) {
+                return Err(D::Error::custom(whole(RIB_CURVE_MESSAGE)));
+            }
+            if entry.is_object() {
+                GeoRefParam::deserialize(entry).map_err(D::Error::custom)?;
+            }
+        }
+        return Ok(Some(WallCurves(list.clone())));
+    }
+    let names = names_in(v, 1..=MAX_CURVES, "`curves` must list 1…1000 sketch curve ids").map_err(D::Error::custom)?;
+    Ok(names.map(|names| WallCurves(names.0.into_iter().map(Value::from).collect())))
 }
 
-fn rib_curves_schema(_: &mut SchemaGenerator) -> Schema {
-    names_schema("The sketch's open curves, by id: 1 to 1000.", MAX_CURVES)
+fn rib_curves_schema(generator: &mut SchemaGenerator) -> Schema {
+    let entry = json!({"anyOf": [{"type": "string"}, generator.subschema_for::<GeoRefParam>()]});
+    json_schema!({
+        "description": "The sketch's open curves, by id: 1 to 1000. With no sketch, model edges {\"edge\": [x, y, z]} and curves of any sketch, 3D ones included, {\"sketch\": <sketch>, \"curve\": <id>}: all in one plane, and for a rib joined end to end.",
+        "anyOf": [{"type": "string"}, {"type": "array", "items": entry, "minItems": 1, "maxItems": MAX_CURVES}]
+    })
 }
 
 fn curves_required(schema: &mut Schema) {
@@ -119,7 +152,11 @@ pub struct RibParams {
     // refuses the call with its own message.
     #[serde(default, deserialize_with = "rib_curves")]
     #[schemars(schema_with = "rib_curves_schema")]
-    pub curves: Option<NameList>,
+    pub curves: Option<WallCurves>,
+    /// For walls along model edges or 3D curves: a plane or a flat face that the plane the walls grow
+    /// in is parallel to. Curves along one line need it. Default: the plane the curves lie in.
+    #[serde(default)]
+    pub plane: Option<GeoRefParam>,
     /// The wall's thickness: across the sketch plane, or across the curves with `direction:
     /// normal`, or perpendicular to the wall with `direction: custom`.
     pub thickness: LengthExpr,

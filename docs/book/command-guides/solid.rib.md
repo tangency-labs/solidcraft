@@ -2,7 +2,7 @@ Add a thin wall along an open sketch line, filled out to the faces of the part: 
 
 #### Before you start
 
-- You need a body and a sketch with an open line (or chain of lines) for the rib's outer edge. The line doesn't have to touch the part, but the rib must have faces to fill to.
+- You need a body and an open line (or chain of lines) for the rib to follow: lines of a sketch, edges of the model or curves of a 3D sketch. The line doesn't have to touch the part, but the rib must have faces to fill to.
 - For a gusset, sketch on a plane through the middle of the bracket, and draw the line across the corner from one leg to the other.
 - With Direction on In plane, the rib fills from the line toward the part inside the sketch plane, and Thickness is across that plane.
 
@@ -10,7 +10,8 @@ Add a thin wall along an open sketch line, filled out to the faces of the part: 
 
 | Choice in the dialog | Meaning | Example or reason to choose it |
 | --- | --- | --- |
-| Curves | The open sketch line or lines for the rib's edge. | A diagonal line across the inside corner of an L-bracket. |
+| Curves | The open sketch line or lines for the rib's edge, or model edges and 3D sketch curves joined end to end in one plane. | A diagonal line across the inside corner of an L-bracket. |
+| Plane | Shown when Curves holds a model edge or 3D sketch curve. The rib's own plane is parallel to the plane or flat face you pick here and runs through the curves. Needed when the curves run along one line. Leave it empty when they bend, as they then lie in one plane only. | The XZ plane, for a wall standing on an edge along X. |
 | Direction | **In plane** fills within the sketch plane. **Normal** grows along its normal. **Axis or edge** and **Vector** set a custom direction for a straight line. | In plane for a gusset. |
 | Operation | Join adds the walls to the part. New Body trims them to the supporting solids and keeps the result separate. | Use New Body for a removable divider. |
 | Thickness | How thick the rib is. It starts at 2 in the design's unit. | 0.25 in for a gusset on a 0.25 in bracket. |
@@ -24,6 +25,14 @@ Add a thin wall along an open sketch line, filled out to the faces of the part: 
 | Flip | Fill toward the other side of the line. | Turn it on if the preview fills away from the corner. |
 | Symmetric | Off: the rib fills to one side of the line (or, with Direction on Normal, one side of the sketch plane). On: it fills to both sides, each to the next face of the part or to Depth, so the line is the rib's middle. A side that meets no part gets no rib. Flip does nothing while it is on. | Turn it on for a web between two walls, with the line drawn midway between them. |
 | Extend ends (In plane only) | Applies to Automatic ends. Off: the rib ends where the line ends. On: the line's open ends run on to the next face of the part, so the rib can reach the wall even when the line stops short of it. A thin wall can be skipped, so check the preview. It isn't shown when Direction is Normal. | Turn it on for a rib that meets a curved wall, where it's hard to end the line exactly on the face. |
+
+#### Follow model edges
+
+Pick edges of a solid or surface in Curves instead of sketching over them. The rib follows them when the model changes. With no sketch to go by, it grows away from the material beside the edge, so enter a Depth for a wall that stands on the part. Turn on **Flip** to grow the other way.
+
+For example, take a divider 30 mm long. Pick its top edge in Curves and an upright plane along the edge in Plane, then enter 2 mm for Thickness and 5 mm for Depth. The wall stands 5 mm tall on the whole edge. Change the divider to 40 mm and the wall is 40 mm long too.
+
+If an edge goes away, the rib says which one. Edit it, take out the missing edge listed in red and pick another.
 
 #### Inclined walls
 

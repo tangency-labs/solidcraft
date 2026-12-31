@@ -1227,6 +1227,37 @@ pub enum RibGrowth {
     Reference { line: ObjectRef },
 }
 
+/// Edges and sketch curves a Rib or Web follows with no sketch of its own (#36518). Each is found
+/// again at each rebuild.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct RibAlong {
+    pub curves: Vec<RibCurve>,
+    /// A plane or flat face that the plane the walls grow in is parallel to. Curves along one line
+    /// need it: they lie in many planes. `None`: the one plane the curves lie in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plane: Option<ObjectRef>,
+}
+
+/// One curve of a [`RibAlong`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct RibCurve {
+    /// An edge of a body, or a curve of a sketch, such as one drawn in 3D.
+    pub on: ObjectRef,
+    /// The number its walls carry in the names of their faces (`side:e1`), from 1. It stays when
+    /// another curve is taken out.
+    pub number: u32,
+}
+
+impl RibCurve {
+    /// Whether `other` is the same edge, wherever along it each was picked, or the same sketch curve.
+    pub fn same_curve(&self, other: &RibCurve) -> bool {
+        match (&self.on.0, &other.on.0) {
+            (GeoRef::Edge { name: Some(a), .. }, GeoRef::Edge { name: Some(b), .. }) => a == b,
+            (a, b) => a == b,
+        }
+    }
+}
+
 /// Revolve axis.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -3129,8 +3160,14 @@ pub enum FeatureKind {
         /// Keep fitted walls separate from the solids that limit them.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         new_body: bool,
-        sketch: SketchId,
+        /// The sketch of `curves`. `None` only with `along`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sketch: Option<SketchId>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         curves: Vec<String>,
+        /// The edges and 3D curves the walls follow, in place of sketch curves.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        along: Option<RibAlong>,
         #[walk(length = "Thickness")]
         thickness: Expr,
         /// Depth from the curves; `None` = to the next face of the body.
@@ -6924,6 +6961,32 @@ impl FeatureKind {
     /// folder; every feature may read them by name).
     pub fn is_construction(&self) -> bool {
         matches!(self, FeatureKind::ConstructionPlane { .. } | FeatureKind::ConstructionAxis { .. } | FeatureKind::ConstructionPoint { .. })
+    }
+
+    /// An edit of the Rib or Web `was` into this one: a curve both follow keeps its number, so the
+    /// faces of its walls keep their names, and a new one takes a number neither had.
+    pub fn keep_rib_curves(&mut self, was: &FeatureKind) {
+        let (FeatureKind::Rib { along: Some(was), .. }, FeatureKind::Rib { along: Some(now), .. }) = (was, self) else { return };
+        let mut next = was.curves.iter().map(|c| c.number).max().unwrap_or(0);
+        for curve in &mut now.curves {
+            curve.number = match was.curves.iter().find(|c| c.same_curve(curve)) {
+                Some(kept) => kept.number,
+                None => {
+                    next = next.saturating_add(1);
+                    next
+                }
+            };
+        }
+    }
+
+    /// How many walls a Rib or a Web has: one for each curve of a Web. 0 for another feature.
+    pub(crate) fn rib_walls(&self) -> usize {
+        match self {
+            FeatureKind::Rib { web: true, along: Some(along), .. } => along.curves.len(),
+            FeatureKind::Rib { web: true, curves, .. } => curves.len(),
+            FeatureKind::Rib { .. } => 1,
+            _ => 0,
+        }
     }
 
     /// The body and the points on its edges that a Sweep, Surface Sweep, Pipe or Pattern on Path follows as its

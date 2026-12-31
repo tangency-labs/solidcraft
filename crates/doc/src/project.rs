@@ -2333,6 +2333,26 @@ pub(crate) fn through_points(fit: &[Vec3]) -> Result<Option<WireCurve>> {
     Ok(Some(WireCurve { curve: Curve::Spline { knots, points }, interval: [0.0, u] }))
 }
 
+/// The exact image of `piece` on `plane`, for a curve that reaches `size` from the origin; `None`
+/// where the kernel certifies none.
+pub(crate) fn exact_piece(piece: &WireCurve, plane: &Plane, size: f64) -> Result<Option<Vec<LinkGeom>>> {
+    let [start, end] = piece.interval.map(|t| solidcraft_kernel::curves::curve_point(&piece.curve, t));
+    let (Some(start), Some(end)) = (start, end) else { return Ok(None) };
+    let tol = (size * 1e-7).max(1e-9) * 10.0;
+    solidcraft_kernel::projection::projected_part(
+        &piece.curve,
+        piece.interval,
+        [start, end],
+        plane,
+        tol,
+        solidcraft_sketch::MAX_SPLINE_POINTS,
+        solidcraft_sketch::MAX_COORD,
+    )
+    .map_err(|e| DocError::Invalid(e.to_string()))?
+    .map(projection_links)
+    .transpose()
+}
+
 /// Project a 3D sketch wire onto `plane`, keeping its exact analytic or spline image when the
 /// kernel certifies every exact piece of the wire, and falling back to fitting its polyline
 /// otherwise.
@@ -2346,35 +2366,14 @@ fn project_sketch_wire(wire: &solidcraft_sketch::Wire, plane: &Plane) -> Result<
     let curves = wire_exact_curves(wire)?;
     if !curves.is_empty() {
         let size = wire.pts.iter().fold(1.0_f64, |m, p| m.max(p.len()));
-        let tol = (size * 1e-7).max(1e-9) * 10.0;
         let mut out = Vec::new();
         let mut all_exact = true;
         for piece in &curves {
-            let Some(start) = solidcraft_kernel::curves::curve_point(&piece.curve, piece.interval[0]) else {
+            let Some(geometry) = exact_piece(piece, plane, size)? else {
                 all_exact = false;
                 break;
             };
-            let Some(end) = solidcraft_kernel::curves::curve_point(&piece.curve, piece.interval[1]) else {
-                all_exact = false;
-                break;
-            };
-            match solidcraft_kernel::projection::projected_part(
-                &piece.curve,
-                piece.interval,
-                [start, end],
-                plane,
-                tol,
-                solidcraft_sketch::MAX_SPLINE_POINTS,
-                solidcraft_sketch::MAX_COORD,
-            )
-            .map_err(|e| DocError::Invalid(e.to_string()))?
-            {
-                Some(geometry) => out.extend(projection_links(geometry)?),
-                None => {
-                    all_exact = false;
-                    break;
-                }
-            }
+            out.extend(geometry);
         }
         if all_exact {
             return Ok(out);

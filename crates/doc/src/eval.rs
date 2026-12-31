@@ -12704,9 +12704,12 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
             reads.drawn_targets(st, f);
         }
         // And a rib, which is built against the bodies where its sketch is drawn (#17655).
-        FeatureKind::Rib { sketch, .. } => {
-            frame = doc.feature(sketch.0).map(|s| doc.component_transform(s.component));
+        FeatureKind::Rib { sketch, along, .. } => {
+            let component = sketch.map_or(Some(f.component), |sketch| doc.feature(sketch.0).map(|s| s.component));
+            frame = component.map(|component| doc.component_transform(component));
             reads.drawn_targets(st, f);
+            // One that follows edges can follow, and stand on, geometry of any component.
+            reads.all |= along.is_some();
         }
         // And an emboss with no picked face, whose tools are built where its sketch is drawn. It
         // keeps its targets in its own kind, not in `feature_op`, so they are read from there.
@@ -32102,10 +32105,10 @@ pub fn pattern_marker_info_within(
                     markers.push(copy.slot.marker(FeatureId(src.id), index, key.clone(), positions));
                 }
             }
-        } else if let FeatureKind::Rib { new_body: false, curves, web, .. } = &src.kind {
+        } else if let FeatureKind::Rib { new_body: false, .. } = &src.kind {
             // Walls have no individual marker identity. As in source_keys, count them
             // without resolving a reference that the join may have consumed.
-            let count = copies.len().saturating_mul(if *web { curves.len() } else { 1 });
+            let count = copies.len().saturating_mul(src.kind.rib_walls());
             unavailable_members = unavailable_members.saturating_add(count);
             budget(markers.len().checked_add(unavailable_members))?;
         } else {
@@ -37897,21 +37900,14 @@ fn replay_planned(
                 }
             }
             cut_slots = slot_stride.unwrap_or(1);
-        } else if let FeatureKind::Rib { new_body, growth, .. } = &src.kind {
+        } else if let FeatureKind::Rib { new_body, .. } = &src.kind {
             // A rib is built again at each copy of its sketch, against the bodies there (#4593):
             // its walls run until they meet the body, which may not lie the same way there. It
             // meets every body where its sketch's frame shows it (#17655).
             let shown = targets_as_shown(st, src, &["*".to_string()])?;
-            // The join can consume the edge defining the seed's direction. Resolve
-            // that vector once before the join, but stop each copy on today's bodies.
-            let direction = if let Some(growth @ crate::RibGrowth::Reference { .. }) = growth {
-                let before = inputs.before(sources, src)?;
-                let _frames = ToolFrames::install(doc, src, before);
-                let original = targets_as_shown(before, src, &["*".to_string()])?;
-                Some(more::rib_direction(doc, vals, &original, src.component, growth)?)
-            } else {
-                None
-            };
+            // The join can consume an edge the seed follows, or the one defining its direction.
+            // Find them once before the join, but stop each copy on today's bodies.
+            let picks = more::rib_picks(doc, vals, src, || inputs.before(sources, src))?;
             // A separate rib or web makes one fitted tool, even for crossing walls.
             // Reserve its slot even when all placements of this source are skipped.
             if *new_body {
@@ -37935,7 +37931,7 @@ fn replay_planned(
                 let m = transform(placement)?;
                 // A separate rib's or web's copy with nothing left to make is left out; its
                 // slot stays its own, so the other copies keep their names.
-                let walls = match more::rib_walls(doc, vals, &shown, src, Some(&m), &own, direction)? {
+                let walls = match more::rib_walls(doc, vals, &shown, src, Some(&m), &own, picks.as_ref())? {
                     Ok(walls) => walls,
                     Err(why) => {
                         buried.push((placement.slot.number, copies.len()));
@@ -39947,6 +39943,8 @@ pub(crate) mod loft_shape;
 mod net_edit;
 #[path = "eval_release.rs"]
 mod release;
+#[path = "eval_rib_along.rs"]
+mod rib_along;
 #[path = "eval_shaft_spline.rs"]
 mod shaft_spline;
 #[path = "eval_solid_sweep.rs"]
@@ -47133,7 +47131,8 @@ fn drawn_tools_change_bodies(kind: &FeatureKind) -> bool {
 fn tools_component(doc: &Document, f: &Feature) -> Option<u64> {
     match &f.kind {
         FeatureKind::Hole { points: Some(sp), .. } => doc.feature(sp.sketch.0).map(|s| s.component),
-        FeatureKind::Rib { sketch, .. } => doc.feature(sketch.0).map(|s| s.component),
+        FeatureKind::Rib { sketch: Some(sketch), .. } => doc.feature(sketch.0).map(|s| s.component),
+        FeatureKind::Rib { sketch: None, .. } => Some(f.component),
         // An Emboss with no picked face raises its profiles from its sketch's plane, in that
         // sketch's frame; one on a picked face places them on the face itself.
         FeatureKind::Emboss { sketch, face: None, .. } => doc.feature(sketch.0).map(|s| s.component),

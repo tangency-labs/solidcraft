@@ -1901,7 +1901,7 @@ impl Dialog {
                     end_offset: String::new(),
                     symmetric: false,
                 },
-                vec![SelInput::new("Curves", CURVES, true)],
+                vec![SelInput::new("Curves", CURVES | EDGES, true)],
             ),
             "solid.replace_face" => Dialog::new(
                 Kind::ReplaceFace,
@@ -4219,9 +4219,9 @@ impl Dialog {
         let chain = matches!(self.kind, Kind::Fillet { chain: true, .. });
         if is_fillet && !add {
             self.picked_edges.clear();
-            self.missing_edges.clear();
         }
         if self.active == 0 && !add {
+            self.missing_edges.clear();
             self.missing_bodies.clear();
         }
         // As a click there: bodies boxed into Target Bodies stop the window choosing its operation.
@@ -4450,7 +4450,7 @@ impl Dialog {
     /// Chamfer's edges (#26245), a pattern's or Mirror's bodies (#37850).
     fn missing_rows(&self, i: usize) -> usize {
         match (i, &self.kind) {
-            (0, Kind::Fillet { .. }) => self.missing_edges.len(),
+            (0, Kind::Fillet { .. } | Kind::Rib { .. }) => self.missing_edges.len(),
             (0, kind) if is_pattern(kind) && self.inputs.first().is_some_and(|inp| inp.accept & BODIES != 0) => self.missing_bodies.len(),
             _ => 0,
         }
@@ -4460,7 +4460,7 @@ impl Dialog {
     /// with missing picks goes when the last of them does.
     pub(crate) fn remove_missing(&mut self, row: usize) {
         if row < self.missing_rows(0) {
-            if matches!(self.kind, Kind::Fillet { .. }) {
+            if matches!(self.kind, Kind::Fillet { .. } | Kind::Rib { .. }) {
                 self.missing_edges.remove(row);
             } else {
                 self.missing_bodies.remove(row);
@@ -6679,8 +6679,12 @@ fn stored_input_reference_key(d: &Dialog, index: usize) -> Option<&'static str> 
     if matches!(d.kind, Kind::Primitive { cmd: "solid.coil", .. }) && index == 1 {
         return Some("axis");
     }
-    if matches!(d.kind, Kind::Rib { direction: 2, .. }) && index == 1 {
-        return Some("growth");
+    if let Kind::Rib { direction, .. } = d.kind {
+        return match d.inputs.get(index)?.label {
+            "Axis" if direction == 2 => Some("growth"),
+            RIB_PLANE => Some("plane"),
+            _ => None,
+        };
     }
     if matches!(d.kind, Kind::Split { trim: false, .. }) && index == 1 {
         return Some("split_tool_mode");
@@ -6924,6 +6928,7 @@ fn pick_text(
         } else if stored_reference.is_some()
             && (matches!(d.kind, Kind::OffsetPlane { .. } | Kind::PartingDraft { .. })
                 || (matches!(d.kind, Kind::AnglePlane { .. }) && i == 0)
+                || (matches!(d.kind, Kind::Rib { .. }) && inp.label == RIB_PLANE)
                 || stored_reference.is_some_and(|v| v.get("origin").is_some() && v.get("x_dir").is_some())
                     && matches!(d.kind, Kind::Draft { .. } | Kind::ReplaceFace | Kind::Surface(_)))
         {
@@ -7189,7 +7194,7 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
         let faces = if i == 0 && show_list { shell.as_deref() } else { None };
         let listing = (show_list && faces.is_none()).then(|| pick_list::Listing::get(d, s, i, inp));
         let gone = if show_list { missing } else { 0 };
-        let fillet = matches!(d.kind, Kind::Fillet { .. });
+        let fillet = matches!(d.kind, Kind::Fillet { .. } | Kind::Rib { .. });
         let item_at = |index: usize| {
             let index = index.checked_sub(gone)?;
             faces.and_then(|rows| rows.get(index)).or_else(|| listing.as_ref()?.item(index, &inp.items))
@@ -7687,7 +7692,7 @@ pub(crate) const MISSING_BODIES: &str = "some objects no longer exist";
 
 /// Why OK has to ask first: the dialog lists saved picks that no longer exist.
 fn missing_refusal(d: &Dialog) -> Option<&'static str> {
-    (d.missing_rows(0) > 0).then_some(if matches!(d.kind, Kind::Fillet { .. }) { MISSING_EDGES } else { MISSING_BODIES })
+    (d.missing_rows(0) > 0).then_some(if matches!(d.kind, Kind::Fillet { .. } | Kind::Rib { .. }) { MISSING_EDGES } else { MISSING_BODIES })
 }
 
 /// A missing saved edge's row in the Edges list: where it was picked, in the design's length unit.
@@ -7820,7 +7825,11 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
             let mut drop = false;
             let rect = if error == MISSING_EDGES {
                 let count = d.missing_edges.len().to_string();
-                let message = tr!("ui.fillet_missing_edges", count = &count);
+                let message = if matches!(d.kind, Kind::Rib { .. }) {
+                    tr!("ui.rib_missing_edges", count = &count)
+                } else {
+                    tr!("ui.fillet_missing_edges", count = &count)
+                };
                 render_region(
                     ui,
                     [
@@ -9529,6 +9538,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             let mut body = |ui: &mut egui::Ui, d: &mut Dialog| {
                 d.sync_fillet_chain(&app.session);
                 d.sync_input_chains(&app.session);
+                sync_rib_plane(d, &app.session);
                 let error = d.error.as_deref().or(app.preview.error.as_deref());
                 // Section Analysis saves numeric planes and slice widths. No expression
                 // survives for the command to turn into a parameter.
@@ -9541,6 +9551,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 value_fields = fields;
                 d.sync_fillet_chain(&app.session);
                 d.sync_input_chains(&app.session);
+                sync_rib_plane(d, &app.session);
                 // An Enter in this frame applies the mode just chosen with its direction.
                 crate::dialogs_cell_grid::sync_direction(app, d);
                 if cell_enter {
@@ -10478,12 +10489,104 @@ fn saved_rows(d: &Dialog, key: &str) -> Vec<(Sel, Value)> {
     list(&saved_rows_key(key)).into_iter().zip(list(key)).filter_map(|(shown, saved)| Some((serde_json::from_value(shown).ok()?, saved))).collect()
 }
 
+/// The row for the plane the walls of a Rib or Web along model edges grow in.
+const RIB_PLANE: &str = "Plane";
+/// Where an edited Rib or Web keeps the references of the edges and curves it follows ([`saved_rows`]).
+const RIB_CURVES: &str = "curves";
+
+/// Whether the picks of a Rib or Web are followed on their own (#36518): model edges and curves of
+/// 3D sketches lie in no sketch plane. Curves of a flat sketch make walls in its plane.
+fn rib_follows_model(d: &Dialog, s: &Session) -> bool {
+    let st = std::cell::OnceCell::new();
+    let in_space = |sel: &Sel| match sel {
+        Sel::Edge { .. } => true,
+        Sel::SketchCurve { id, sketch } => {
+            let st = st.get_or_init(|| crate::open_meshing::session_world(s));
+            sketch.or(s.active_sketch).and_then(|k| st.sketch(k)).is_some_and(|ss| ss.sketch.wire_index(id).is_some())
+        }
+        _ => false,
+    };
+    d.extra.contains_key(RIB_CURVES) || !d.missing_edges.is_empty() || selection::items(&d.inputs, 0).iter().any(in_space)
+}
+
+/// Offer the Plane of a Rib or Web while it follows model edges. The field picked into stays the
+/// active one: most chains lie in one plane and need no other.
+fn sync_rib_plane(d: &mut Dialog, s: &Session) {
+    if !matches!(d.kind, Kind::Rib { .. }) {
+        return;
+    }
+    let on = rib_follows_model(d, s);
+    if on != object_on(&d.inputs, RIB_PLANE) {
+        let picked = d.inputs.get(d.active).map(|i| i.label);
+        let fresh = || SelInput::new(RIB_PLANE, PLANES | PLANAR_FACES, false).tip("ui.rib_plane_tip");
+        d.mode_drafts.pick_as(&mut d.inputs, &mut d.active, RIB_PLANE, fresh, on);
+        d.active = d.inputs.iter().position(|i| Some(i.label) == picked).unwrap_or(0);
+    }
+}
+
+/// The edges and curves an edited Rib or Web follows, back in its rows. An edge that is gone is
+/// listed as missing, where it was picked.
+fn refill_rib_curves(s: &Session, d: &mut Dialog, along: &solidcraft_engine::doc::RibAlong) {
+    use solidcraft_engine::doc::construct::GeoRef;
+    // The references are in the world already (`for_feature_filled`).
+    let _world = WorldRefill::start();
+    let (mut picks, mut shown, mut saved) = (Vec::new(), Vec::new(), Vec::new());
+    for on in along.curves.iter().map(|c| &c.on.0) {
+        let pick = match on {
+            GeoRef::Edge { at, name: Some(name) } => {
+                let found = named_refill(s, None, name, *at, true);
+                if found.is_none() {
+                    d.missing_edges.push(*at);
+                }
+                found
+            }
+            _ => saved_pick(s, on),
+        };
+        if let Some(pick) = pick
+            && let (Ok(row), Ok(reference)) = (serde_json::to_value(&pick), serde_json::to_value(on))
+        {
+            picks.push(pick);
+            shown.push(row);
+            saved.push(reference);
+        }
+    }
+    d.extra.insert(RIB_CURVES.into(), Value::Array(saved));
+    d.extra.insert(saved_rows_key(RIB_CURVES), Value::Array(shown));
+    if !d.missing_edges.is_empty() {
+        d.listed = Some(0);
+    }
+    if let Some(input) = d.inputs.first_mut() {
+        input.items = picks;
+    }
+    sync_rib_plane(d, s);
+    if let Some(plane) = &along.plane
+        && let Some(input) = d.inputs.iter_mut().find(|i| i.label == RIB_PLANE)
+    {
+        let pick = match &plane.0 {
+            GeoRef::Face { at, name: Some(name), body } => named_refill(s, body.as_deref(), name, *at, false),
+            other => geo_sel(s, other),
+        };
+        input.items = pick.into_iter().collect();
+        d.extra.insert("plane".into(), json!(plane));
+    }
+}
+
+/// Edge `index` of `body`, picked at `point`, as a reference by its name. `None` for an edge that
+/// has none, a mesh body's.
+fn named_edge_ref(s: &Session, body: &str, index: usize, point: Vec3) -> Option<Value> {
+    let st = crate::open_meshing::session_world(s);
+    let body = st.body(body).filter(|b| !b.body.is_mesh())?;
+    let name = solidcraft_engine::doc::naming::edge_names(body).get(index).filter(|name| !name.is_empty())?.clone();
+    Some(json!({"type": "edge", "at": pt(point), "name": name}))
+}
+
 /// Whether input `index` still asks for a pick. A Construct input with no pick is filled by the
 /// saved reference the dialog submits for it (`feature_commands` reads it from `extra` under the
 /// input's key), so a reference that no selection chip can show does not ask for one (#28024).
 fn input_needs_pick(d: &Dialog, index: usize) -> bool {
     let Some(input) = d.inputs.get(index) else { return false };
-    if !input.items.is_empty() || crate::dialogs_move::optional_pivot(&d.kind, index) {
+    let optional = crate::dialogs_move::optional_pivot(&d.kind, index) || matches!(d.kind, Kind::Rib { .. }) && input.label == RIB_PLANE;
+    if !input.items.is_empty() || optional {
         return false;
     }
     // A list parameter takes everything picked: `feature_commands` never falls back for it.
@@ -13608,27 +13711,44 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             end_offset,
             symmetric,
         } => {
-            need(0, "open sketch curves")?;
-            let curves = sels(d, 0).curve_ids();
-            let sketch = picks_sketch(app, sels(d, 0), None).ok_or("the curves must be in one sketch")?;
-            let mut p = json!({"sketch": sketch, "curves": curves, "thickness": thickness, "flip": flip, "extend": *direction < 2 && *extend});
+            need(0, "open sketch curves or edges")?;
+            let row = |label: &str| d.inputs.iter().position(|i| i.label == label).map_or(&[][..], |i| sels(d, i)).first();
+            let mut p = json!({"thickness": thickness, "flip": flip, "extend": *direction < 2 && *extend});
+            if rib_follows_model(d, s) {
+                // An edited rib's edges still picked keep their saved references, so that the faces
+                // of their walls keep their names.
+                let mut saved = saved_rows(d, RIB_CURVES);
+                let refs = sels(d, 0)
+                    .iter()
+                    .map(|sel| match (saved.iter().position(|(shown, _)| shown == sel), sel) {
+                        (Some(row), _) => Ok(saved.remove(row).1),
+                        (None, Sel::Edge { body, index, point }) => {
+                            named_edge_ref(s, body, *index, *point).ok_or_else(|| tr!("ui.rib_curve_pick").to_string())
+                        }
+                        (None, _) => construct_ref(app, sel),
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                p["curves"] = json!(refs);
+                match (d.extra.get("plane"), row(RIB_PLANE)) {
+                    (Some(saved), _) => p["plane"] = saved.clone(),
+                    (None, Some(pick)) => p["plane"] = construct_ref(app, pick)?,
+                    (None, None) => {}
+                }
+            } else {
+                p["sketch"] = json!(picks_sketch(app, sels(d, 0), None).ok_or("the curves must be in one sketch")?);
+                p["curves"] = json!(sels(d, 0).curve_ids());
+            }
             match direction {
                 1 => p["direction"] = json!("normal"),
                 2 => {
-                    let pick = sels(d, 1).first().ok_or_else(|| tr!("ui.rib_direction_pick"))?;
+                    let pick = row("Axis").ok_or_else(|| tr!("ui.rib_direction_pick"))?;
                     p["direction"] = json!("custom");
                     // Reuse a named reference on an unchanged edit. Re-picking its
                     // old point alone could attach to another edge after a rebuild.
                     p["growth"] = match (d.extra.get("growth"), pick) {
                         (Some(saved), _) => saved.clone(),
                         (None, Sel::Edge { body, index, point }) => {
-                            let name = crate::open_meshing::session_world(s)
-                                .body(body)
-                                .filter(|b| !b.body.is_mesh())
-                                .and_then(|b| solidcraft_engine::doc::naming::edge_names(b).get(*index).cloned())
-                                .filter(|name| !name.is_empty())
-                                .ok_or_else(|| tr!("ui.rib_direction_pick"))?;
-                            json!({"type":"edge","at":pt(*point),"name":name})
+                            named_edge_ref(s, body, *index, *point).ok_or_else(|| tr!("ui.rib_direction_pick"))?
                         }
                         _ => construct_ref(app, pick)?,
                     };
@@ -14548,8 +14668,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             if cmd == "solid.pattern.rectangular" && !pattern_extra_applies(d, k) {
                 continue;
             }
-            // A saved rib direction belongs only to the matching axis pick.
-            if matches!(d.kind, Kind::Rib { .. }) && k == "growth" {
+            // A saved rib direction belongs only to the matching axis pick, and its saved curves and
+            // plane to the picks they are shown as.
+            if matches!(d.kind, Kind::Rib { .. }) && (matches!(k.as_str(), "growth" | "plane" | RIB_CURVES) || *k == saved_rows_key(RIB_CURVES)) {
                 continue;
             }
             // The coil's size choice and height are put in the parameters by the command's own rows.
@@ -16468,7 +16589,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
     let s = &app.session;
     let mut f = s.doc.feature(id)?.clone();
     pattern_to_world(s, &mut f);
-    if f.component != 0 && matches!(f.kind, FeatureKind::Rib { growth: Some(_), .. }) {
+    if f.component != 0 && matches!(&f.kind, FeatureKind::Rib { growth, along, .. } if growth.is_some() || along.is_some()) {
         f.kind.transform_geometry(&feature_frame(s, f.component));
     }
     // A reversed plane or axis (#30164) reopens as its method's own form, with Reverse ticked.
@@ -18474,6 +18595,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             pull,
             sketch,
             curves,
+            along,
             thickness,
             depth,
             fillet,
@@ -18504,7 +18626,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                         _ => saved_pick(s, &line.0),
                     };
                     if let Some(pick) = pick {
-                        d.inputs.get_mut(1)?.items = vec![pick];
+                        d.inputs.iter_mut().find(|i| i.label == "Axis")?.items = vec![pick];
                         d.extra.insert("growth".into(), json!(line));
                     }
                     2
@@ -18528,8 +18650,13 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 end_offset: end_offset.as_deref().map(|e| shown_expr(e, ValueKind::Length)).unwrap_or_default(),
                 symmetric: *symmetric,
             };
-            if let Some(inp) = d.inputs.first_mut() {
+            if let Some(sketch) = sketch
+                && let Some(inp) = d.inputs.first_mut()
+            {
                 inp.items = curves.iter().map(|id| crate::selection::curve_pick(id, sketch.0, s.active_sketch)).collect();
+            }
+            if let Some(along) = along {
+                refill_rib_curves(s, &mut d, along);
             }
             d
         }

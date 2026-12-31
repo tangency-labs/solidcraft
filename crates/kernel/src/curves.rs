@@ -10,12 +10,12 @@ use solidcraft_kernel_api::OpKind;
 use solidcraft_kernel_api::curves::{RationalCurveRef, RimPiece};
 use solidcraft_kernel_api::record::brep::{Curve, Curve2};
 use solidcraft_kernel_api::record::projection::PlanarSpline;
-use solidcraft_kernel_api::record::{Plane, Seg2, Vec2};
+use solidcraft_kernel_api::record::{Plane, Seg2, Vec2, Vec3};
 
 pub use solidcraft_kernel_api::curves::{BezierChain, CurveAt, CurveOrder, CurveRefused, CurveSample, EllipseArc, RimError};
 pub use solidcraft_kernel_api::record::curve_query::{
-    Crossing, CubicPiece, CubicStanding, CurvePoint, CurveRayPoint, EllipseClosest, EllipseTarget, FitSplineBounds, PlanarBsplineClosest, PlanePart,
-    PlaneSection,
+    Crossing, CubicPiece, CubicStanding, CurvePoint, CurveRayPoint, CurvesPlane, EllipseClosest, EllipseTarget, FitSplineBounds,
+    PlanarBsplineClosest, PlanePart, PlaneSection,
 };
 
 #[cfg(not(feature = "solidcore"))]
@@ -97,6 +97,17 @@ pub fn ellipse_closest(ellipse: &Curve, range: [f64; 2], target: &EllipseTarget)
     match which(OpKind::Curves) {
         #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.ellipse_closest(ellipse, range, target, &crate::watch::cancelled),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
+    }
+}
+
+/// The plane `curves` lie in, for walls to grow from them in it. It faces to the side of `facing`,
+/// a direction square to the plane asked for, which curves along one line need.
+pub fn growth_plane(curves: &[Curve], facing: Option<Vec3>) -> Result<CurvesPlane, CurveRefused> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.growth_plane(curves, facing),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
     }

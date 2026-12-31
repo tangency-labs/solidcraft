@@ -199,13 +199,14 @@ pub(super) fn eval(
             }
             Ok(())
         }
-        FeatureKind::Rib { growth, .. } => {
+        FeatureKind::Rib { growth, along, .. } => {
             // The rib is built against the bodies where its sketch is drawn: a body of another,
             // moved component is met where it is shown (#17655), whether it takes part or only
             // stops the wall.
             let shown = targets_as_shown(st, f, &["*".to_string()])?;
             let tools = rib_tools(doc, vals, &shown, f)?;
-            if growth.is_some() {
+            // Neither can be built again after the join, which can use up a picked edge.
+            if growth.is_some() || along.is_some() {
                 let mut bounds = Aabb3::EMPTY;
                 for tool in &tools {
                     bounds = bounds.union(&tool.body.exact_bounds()?);
@@ -640,8 +641,8 @@ pub(super) fn rib_copies_keep_sides(f: &Feature) -> bool {
 /// moves the rib's sketch first: a pattern's or mirror's copy of the rib is built again where
 /// the copy is, against the bodies there (#4593), as a hole is drilled again at each copy.
 /// `own` is what a copy keeps of the rib's own walls ([`rib_sides`]). A separate rib or web is one
-/// fitted tool, with no side of its own. `seed_direction` is the direction the rib's own walls grew
-/// in, already resolved, for a copy of a rib along a selected direction ([`rib_direction`]).
+/// fitted tool, with no side of its own. `picks` are the rib's own, already found, for a copy
+/// ([`rib_picks`]).
 ///
 /// A separate rib or web whose every wall lies entirely inside the part has nothing to make:
 /// `Ok(Err(why))`, so that a copy of it can be left out. A web with only some of its walls
@@ -653,15 +654,19 @@ pub(super) fn rib_walls(
     f: &Feature,
     at: Option<&crate::Mat>,
     own: &[WallSide],
-    seed_direction: Option<Vec3>,
+    picks: Option<&RibPicks>,
 ) -> Result<std::result::Result<Vec<Traced>, DocError>> {
-    let walls = walls_before_fitting(doc, vals, st, f, at, own, seed_direction)?;
+    let walls = walls_before_fitting(doc, vals, st, f, at, own, picks)?;
     let walls: Vec<Traced> = walls.into_iter().map(|(wall, _)| wall).collect();
     // Join deliberately runs a wall a little way into its supports. A removable
     // divider must end on those faces without losing any of its walls.
-    let FeatureKind::Rib { new_body: true, curves, .. } = &f.kind else { return Ok(Ok(walls)) };
+    let FeatureKind::Rib { new_body: true, curves, along, .. } = &f.kind else { return Ok(Ok(walls)) };
     check_tool_budget(&walls)?;
-    match fitted_rib_tool(st, walls.clone(), curves) {
+    let names: Vec<String> = match along {
+        Some(along) => along.curves.iter().map(|c| format!("e{}", c.number)).collect(),
+        None => curves.clone(),
+    };
+    match fitted_rib_tool(st, walls.clone(), &names) {
         Ok(tool) => Ok(Ok(vec![tool])),
         Err(why) => {
             for wall in &walls {
@@ -705,7 +710,7 @@ fn walls_before_fitting(
     f: &Feature,
     at: Option<&crate::Mat>,
     own: &[WallSide],
-    seed_direction: Option<Vec3>,
+    picks: Option<&RibPicks>,
 ) -> Result<Vec<(Traced, Option<WallSide>)>> {
     let FeatureKind::Rib {
         start_mode,
@@ -714,6 +719,7 @@ fn walls_before_fitting(
         end_offset,
         sketch,
         curves,
+        along,
         growth,
         thickness,
         depth,
@@ -730,7 +736,26 @@ fn walls_before_fitting(
     else {
         return Err(DocError::Invalid(format!("{} is not a rib", f.name)));
     };
-    let mut ss = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?.clone();
+    let count = along.as_ref().map_or(curves.len(), |a| a.curves.len());
+    if !(1..=1000).contains(&count) {
+        return Err(DocError::Invalid("a rib needs 1…1000 sketch curves".into()));
+    }
+    // The curves of each wall of a web, and of the one wall of a rib in the order they were picked.
+    let (mut ss, picked) = match (along, sketch) {
+        (Some(along), _) => {
+            let found = match picks.and_then(|p| p.followed.clone()) {
+                Some(found) => found,
+                None => super::rib_along::followed(doc, vals, st, f.component, along)?,
+            };
+            (found.solved, found.curves)
+        }
+        (None, Some(sketch)) => {
+            let ss = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?.clone();
+            (ss, curves.iter().map(|c| vec![c.clone()]).collect())
+        }
+        (None, None) => return Err(DocError::Invalid("the rib has neither a sketch nor edges to follow: pick its curves again".into())),
+    };
+    let curves: &Vec<String> = &picked.concat();
     // The sketch's normal as the copy carries it: a mirrored plane's own normal points the other
     // way, and a wall on both sides of the sketch would narrow the wrong way.
     let mut normal_there = None;
@@ -756,9 +781,6 @@ fn walls_before_fitting(
             .map(Some)?,
         None => None,
     };
-    if curves.is_empty() || curves.len() > 1000 {
-        return Err(DocError::Invalid("a rib needs 1…1000 sketch curves".into()));
-    }
     let read = |mode: RibEndMode, offset: &Option<crate::Expr>| -> Result<_> {
         let amount = match offset {
             Some(e) => val(vals, e, Kind::Length)?,
@@ -778,7 +800,7 @@ fn walls_before_fitting(
         if !*web && curves.len() != 1 {
             return Err(DocError::Invalid("a custom rib direction needs one straight line. Use Web for several lines".into()));
         }
-        let direction = match seed_direction {
+        let direction = match picks.and_then(|p| p.direction) {
             Some(dir) => dir,
             None => rib_direction(doc, vals, st, f.component, growth)?,
         };
@@ -816,7 +838,7 @@ fn walls_before_fitting(
     // A rib's curves are one chain in whatever order they were picked: listed end to end they
     // are read as listed, else along the chain they make (as a sweep's path is).
     let groups: Vec<Vec<String>> = if *web {
-        curves.iter().map(|c| vec![c.clone()]).collect()
+        picked
     } else if chain_points(&ss, curves).is_ok() {
         vec![curves.clone()]
     } else {
@@ -824,7 +846,7 @@ fn walls_before_fitting(
     };
     let mut tools = Vec::new();
     for (i, g) in groups.iter().enumerate() {
-        let path = rib_path(st, &ss, g, ends, *extend, *normal && draft.angle != 0.0)?;
+        let path = RibPath { on_bodies: along.is_some(), ..rib_path(st, &ss, g, ends, *extend, *normal && draft.angle != 0.0)? };
         tools.push(if *normal {
             let draft = RibDraft { both_sides: normal_there, ..draft };
             // The side the rib's own wall took, seen from the copy's sketch plane: a mirrored
@@ -846,6 +868,36 @@ fn walls_before_fitting(
         });
     }
     Ok(tools)
+}
+
+/// What a rib picked, as it was before the rib, for its copies: its own join can use up an edge it
+/// picked.
+pub(super) struct RibPicks {
+    /// The direction its walls grow in ([`rib_direction`]).
+    direction: Option<Vec3>,
+    /// The edges and curves they follow.
+    followed: Option<super::rib_along::Followed>,
+}
+
+/// The [`RibPicks`] of rib `src`, found in the model `before` it. `None` for a rib that picked nothing.
+pub(super) fn rib_picks<'a>(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    src: &Feature,
+    before: impl FnOnce() -> Result<&'a ModelState>,
+) -> Result<Option<RibPicks>> {
+    let FeatureKind::Rib { growth, along, .. } = &src.kind else { return Ok(None) };
+    let line = growth.as_ref().filter(|g| matches!(g, crate::RibGrowth::Reference { .. }));
+    if line.is_none() && along.is_none() {
+        return Ok(None);
+    }
+    let before = before()?;
+    let _frames = ToolFrames::install(doc, src, before);
+    let shown = targets_as_shown(before, src, &["*".to_string()])?;
+    Ok(Some(RibPicks {
+        direction: line.map(|line| rib_direction(doc, vals, &shown, src.component, line)).transpose()?,
+        followed: along.as_ref().map(|along| super::rib_along::followed(doc, vals, &shown, src.component, along)).transpose()?,
+    }))
 }
 
 /// A picked direction in the wall's frame. An oriented axis keeps its sense,
@@ -1138,6 +1190,9 @@ struct RibPath {
     adjusted: Option<Vec<(Seg2, usize)>>,
     extend: [bool; 2],
     fill: [bool; 2],
+    /// The curves are picked on the bodies themselves: material starts right at an edge on one side
+    /// of it, and the wall grows by default to the other.
+    on_bodies: bool,
 }
 
 fn exact_rib_segments(ss: &SolvedSketch, ids: &[String], link: f64, mut reversed: Option<&mut Vec<bool>>) -> Option<Vec<(Seg2, usize)>> {
@@ -1181,7 +1236,7 @@ fn rib_path(st: &ModelState, ss: &SolvedSketch, ids: &[String], ends: [(RibEndMo
     let fill = ends.map(|(mode, gap)| mode == RibEndMode::Auto || mode == RibEndMode::Support && gap == 0.);
     if ends.iter().all(|(mode, _)| matches!(mode, RibEndMode::Auto | RibEndMode::Sketch)) {
         let points = sample_chain(ss, ids, track_sources.then_some(&mut sources))?;
-        return Ok(RibPath { points, sources, adjusted: None, extend, fill });
+        return Ok(RibPath { points, sources, adjusted: None, extend, fill, on_bodies: false });
     }
     let mut reversed = Vec::new();
     let path = exact_rib_segments(ss, ids, 1e-5, track_sources.then_some(&mut reversed))
@@ -1211,7 +1266,7 @@ fn rib_path(st: &ModelState, ss: &SolvedSketch, ids: &[String], ends: [(RibEndMo
             sources.extend(std::iter::repeat_n((*index, reversed[*index]), chord_count(seg)));
         }
     }
-    Ok(RibPath { points, sources, adjusted: Some(adjusted), extend, fill })
+    Ok(RibPath { points, sources, adjusted: Some(adjusted), extend, fill, on_bodies: false })
 }
 
 /// Exact probes normally use the B-rep. Imported mesh bodies, and exact queries that
@@ -1412,7 +1467,7 @@ fn rib_tool(
     symmetric: bool,
     draft: RibDraft,
 ) -> Result<(Traced, Vec2)> {
-    let RibPath { points: mut pts, adjusted, extend, fill, .. } = path;
+    let RibPath { points: mut pts, adjusted, extend, fill, on_bodies, .. } = path;
     // The curves as drawn, from where `pts` starts, before its ends are run on.
     let drawn = pts.first().copied().zip(pts.last().copied());
     let meshes: Vec<_> = st.bodies.iter().map(|b| b.mesh()).collect();
@@ -1447,18 +1502,21 @@ fn rib_tool(
     // (the nearer body when both sides do, the curve's left when they are equally near: a curve
     // drawn down the middle of a tray must not go by the last digit), unless flipped.
     let mut n = chord.perp();
-    let probe = |side: Vec2| -> Result<(usize, f64)> {
-        let (mut reached, mut nearest) = (0usize, f64::INFINITY);
+    let probe = |side: Vec2| -> Result<(usize, f64, usize)> {
+        let (mut reached, mut nearest, mut buried) = (0usize, f64::INFINITY, 0usize);
         for q in along.iter().step_by((along.len() / 24).max(1)) {
             if let Some((h, _)) = entry(*q, side, reach * 2.0 + 1.0, 0.0)? {
                 reached += 1;
                 nearest = nearest.min(h);
+                buried += usize::from(h <= tol);
             }
         }
-        Ok((reached, nearest))
+        Ok((reached, nearest, buried))
     };
     let (ahead, behind) = (probe(n)?, probe(n * -1.0)?);
-    if behind.0 > ahead.0 || (behind.0 == ahead.0 && behind.1 < ahead.1 - tol) {
+    let back =
+        if on_bodies && ahead.2 != behind.2 { behind.2 < ahead.2 } else { behind.0 > ahead.0 || (behind.0 == ahead.0 && behind.1 < ahead.1 - tol) };
+    if back {
         n = n * -1.0;
     }
     if flip {
@@ -1972,7 +2030,7 @@ fn rib_tool_normal(
     draft: RibDraft,
     kept: Option<f64>,
 ) -> Result<(Traced, Option<f64>)> {
-    let RibPath { points: pts, sources, adjusted, .. } = path;
+    let RibPath { points: pts, sources, adjusted, on_bodies, .. } = path;
     let len: f64 = pts.windows(2).map(|w| w[0].dist(w[1])).sum();
     if !(len > 1e-9) {
         return Err(DocError::Invalid("a zero-length rib curve".into()));
@@ -2030,10 +2088,19 @@ fn rib_tool_normal(
         // Toward the material: the side of the sketch where the curves meet the bodies (unless flipped).
         // With bodies on both sides that is a tie the sketch's normal decides, which a copy
         // does not decide again (#37240).
+        let buried = |hits: &[(Vec3, f64, f64)]| hits.iter().filter(|(_, h, _)| *h <= tol).count();
+        let (in_front, behind) = if on_bodies { (buried(&front), buried(&back)) } else { (0, 0) };
         let mut sign = match kept {
             Some(side) => {
                 let (there, across) = if side > 0.0 { (&front, &back) } else { (&back, &front) };
                 if there.is_empty() && !across.is_empty() { -side } else { side }
+            }
+            None if in_front != behind => {
+                if in_front > behind {
+                    -1.0
+                } else {
+                    1.0
+                }
             }
             None if back.len() > front.len() => -1.0,
             None => 1.0,

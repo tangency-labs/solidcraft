@@ -831,6 +831,267 @@ fn inclined_rib_follows_an_edited_axis_and_a_saved_edge() {
     assert!(rel(base, 8000.) < 1e-6);
 }
 
+/// A divider 30 mm long along X, 4 mm thick and 10 mm high, its length the parameter `Long`.
+fn divider() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "parameters.change", json!({"name":"Long","expression":"30 mm"}));
+    run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":"Long","width":4,"height":10,"body_name":"Base"}));
+    s
+}
+
+/// Volume `name` gained over `before`, whether it is one valid lump, and the box it fills.
+fn grown(s: &Session, before: f64) -> (f64, solidcraft_geom::Aabb3) {
+    let st = s.model.state();
+    let body = &st.body("Base").unwrap().body;
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    assert_eq!(body.lumps().unwrap().len(), 1);
+    (solidcraft_kernel::measure(body).unwrap().volume - before, body.exact_bounds().unwrap())
+}
+
+fn along(s: &Session) -> solidcraft_doc::RibAlong {
+    let solidcraft_doc::FeatureKind::Rib { sketch: None, curves, along: Some(along), .. } = &s.doc.features.last().unwrap().kind else {
+        panic!("a rib along edges")
+    };
+    assert!(curves.is_empty());
+    along.clone()
+}
+
+/// #36518: a wall 5 mm tall and 2 mm wide on the top edge of a 30 mm long divider, with no sketch:
+/// 30 x 5 x 2. It stands on the edge's own length, so a divider of 40 mm has 40 x 5 x 2 of it.
+#[test]
+fn a_rib_on_a_model_edge_follows_the_edge_with_no_sketch() {
+    let mut s = divider();
+    let edge = json!({"curves":[{"edge":[15,0,10]}],"plane":"XZ","thickness":2,"depth":5});
+    run(&mut s, "solid.rib", edge.clone());
+    let (more, bounds) = grown(&s, 1200.);
+    assert!((more - 300.).abs() < 1e-6, "{more}");
+    for (got, want) in [(bounds.min, Vec3::new(0., -1., 0.)), (bounds.max, Vec3::new(30., 4., 15.))] {
+        assert!((got.x - want.x).abs() < 1e-6 && (got.y - want.y).abs() < 1e-6 && (got.z - want.z).abs() < 1e-6, "{got:?} for {want:?}");
+    }
+    assert!(!s.doc.features.iter().any(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Sketch { .. })));
+    assert!(matches!(&along(&s).curves[0].on.0, solidcraft_doc::construct::GeoRef::Edge { name: Some(_), .. }));
+
+    run(&mut s, "parameters.change", json!({"name":"Long","expression":"40 mm"}));
+    let (more, bounds) = grown(&s, 1600.);
+    assert!((more - 400.).abs() < 1e-6, "{more}");
+    assert!((bounds.max.x - 40.).abs() < 1e-6);
+
+    // The edge is followed in a reopened design as well.
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert!((grown(&s, 1600.).0 - 400.).abs() < 1e-6);
+    run(&mut s, "parameters.change", json!({"name":"Long","expression":"25 mm"}));
+    assert!((grown(&s, 1000.).0 - 250.).abs() < 1e-6);
+    // Undone with the length.
+    run(&mut s, "edit.undo", json!({}));
+    assert!((grown(&s, 1600.).0 - 400.).abs() < 1e-6);
+
+    // Without a plane one straight edge does not say which way the wall stands.
+    let mut s = divider();
+    let e = s.execute("solid.rib", &json!({"curves":[{"edge":[15,0,10]}],"thickness":2,"depth":5})).unwrap_err().to_string();
+    assert!(e.contains("run along one line") && e.contains("pick the plane"), "{e}");
+    // Nor does a plane the edge crosses: X stands square to the YZ plane.
+    let mut crossed = edge;
+    crossed["plane"] = json!("YZ");
+    let e = s.execute("solid.rib", &crossed).unwrap_err().to_string();
+    assert!(e.contains("90° off"), "{e}");
+    assert_eq!(s.doc.features.len(), 1);
+}
+
+/// The wall grows away from the material the edge bounds, whichever way the plane's normal points,
+/// and Flip turns it: on the bottom edge it hangs below the divider.
+#[test]
+fn a_wall_on_an_edge_grows_out_of_the_material() {
+    for plane in [json!("XZ"), json!({"plane":{"origin":[0,0,0],"normal":[0,1,0]}}), json!({"face":[15,4,5]})] {
+        let mut s = divider();
+        run(&mut s, "solid.rib", json!({"curves":[{"edge":[15,0,0]}],"plane":plane,"thickness":2,"depth":5}));
+        let (more, bounds) = grown(&s, 1200.);
+        assert!((more - 300.).abs() < 1e-6, "{plane}: {more}");
+        assert!((bounds.min.z + 5.).abs() < 1e-6 && (bounds.max.z - 10.).abs() < 1e-6, "{plane}: {bounds:?}");
+    }
+    for (z, low, high) in [(10., 0., 15.), (0., -5., 10.)] {
+        let mut s = divider();
+        let bend = json!([{"edge":[15,0,z]},{"edge":[30,2,z]}]);
+        run(&mut s, "solid.rib", json!({"curves":bend,"direction":"normal","thickness":2,"depth":5}));
+        // A bend of 30 and 4 mm: the 2 mm wide strip along its middle line covers 2 (30 + 4), its
+        // outer corner gaining the 1 x 1 the inner one loses.
+        let (more, bounds) = grown(&s, 1200.);
+        assert!((more - 340.).abs() < 1e-6, "{z}: {more}");
+        assert!((bounds.min.z - low).abs() < 1e-6 && (bounds.max.z - high).abs() < 1e-6, "{z}: {bounds:?}");
+    }
+}
+
+/// Edges in one plane name the plane themselves: a half round, and two walls of a web. A half ring
+/// from radius 9 to 11 has the area pi (121 - 81) / 2.
+#[test]
+fn walls_follow_an_arc_edge_and_a_web_several_edges() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.line", json!({"points":[[-10,0],[10,0]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center":[0,0],"start":[10,0],"end":[-10,0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance":10,"body_name":"Base"}));
+    run(&mut s, "solid.rib", json!({"curves":[{"edge":[0,10,10]}],"direction":"normal","thickness":2,"depth":5}));
+    let half = std::f64::consts::PI * 50. * 10.;
+    let ring = std::f64::consts::PI * 20. * 5.;
+    let more = grown(&s, half).0;
+    assert!(rel(more, ring) < 1e-6, "{more} for {ring}");
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":30,"width":20,"height":10,"body_name":"Base"}));
+    run(&mut s, "solid.web", json!({"curves":[{"edge":[15,0,10]},{"edge":[15,20,10]}],"direction":"normal","thickness":2,"depth":5}));
+    let more = grown(&s, 6000.).0;
+    assert!((more - 600.).abs() < 1e-6, "{more}");
+    // One edge moved to another height is in no plane with the first any more, and both are asked for.
+    let e =
+        s.execute("solid.web", &json!({"curves":[{"edge":[15,0,0]},{"edge":[0,10,10]}],"direction":"normal","thickness":2,"depth":5})).unwrap_err();
+    assert!(e.to_string().contains("do not lie in one plane"), "{e}");
+}
+
+/// Curves of a 3D sketch, as plain ids or with their sketch, with a model edge in the same chain:
+/// from the divider's end the line runs on for 20 mm.
+#[test]
+fn a_rib_follows_curves_of_a_3d_sketch_and_an_edge_in_one_chain() {
+    for with_edge in [false, true] {
+        let mut s = divider();
+        run(&mut s, "sketch.create3d", json!({"name":"Space"}));
+        run(&mut s, "sketch.line3d", json!({"points":[[0,0,10],[30,0,10]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let id = s.doc.features.last().unwrap().id;
+        let line = s.model.state().sketch(id).unwrap().sketch.wires[0].id.clone();
+        let params = if with_edge {
+            json!({"curves":[{"edge":[30,2,10]},{"sketch":"Space","curve":line}],"direction":"normal","thickness":2,"depth":5})
+        } else {
+            json!({"sketch":"Space","curves":[line],"plane":"XZ","thickness":2,"depth":5})
+        };
+        run(&mut s, "solid.rib", params);
+        let more = grown(&s, 1200.).0;
+        assert!((more - if with_edge { 340. } else { 300. }).abs() < 1e-6, "{with_edge}: {more}");
+        assert_eq!(along(&s).curves.len(), 1 + usize::from(with_edge));
+    }
+}
+
+#[test]
+fn a_rib_says_why_it_cannot_follow_the_picked_edges() {
+    let mut s = divider();
+    for (curves, said) in [
+        (json!([{"edge":[15,0,10]},{"edge":[15,4,10]}]), "not connected end to end"),
+        (json!([{"edge":[15,0,10]},{"edge":[30,2,10]},{"edge":[30,4,5]}]), "do not lie in one plane"),
+        (json!([{"edge":[15,0,10]},{"edge":[10,0,10]}]), "one edge or curve twice"),
+        (json!([{"face":[15,2,10]}]), "each entry of `curves`"),
+        (json!([{"edge":[15,0,10]},"l1"]), "sketch"),
+    ] {
+        for cmd in ["solid.rib", "solid.web"] {
+            let p = json!({"curves":curves,"direction":"normal","thickness":2,"depth":5});
+            // Two edges of one plane are two walls to a web.
+            if cmd == "solid.web" && said.starts_with("not connected") {
+                continue;
+            }
+            let e = s.execute(cmd, &p).unwrap_err().to_string();
+            assert!(e.contains(said), "{cmd} {curves}: {e}");
+        }
+    }
+    assert_eq!(s.doc.features.len(), 1);
+    let e = s.execute("solid.rib", &json!({"curves":["l1"],"plane":"XZ","thickness":2})).unwrap_err().to_string();
+    assert!(e.contains("sketch"), "{e}");
+}
+
+/// A chamfer put in front of the rib takes the edge it follows away. The rib says which edge, and
+/// does not take one near its old place; the other walls of the design stay.
+#[test]
+fn a_rib_whose_edge_is_gone_names_the_edge() {
+    let mut s = divider();
+    run(&mut s, "solid.rib", json!({"name":"Wall","curves":[{"edge":[15,0,10]},{"edge":[30,2,10]}],"direction":"normal","thickness":2,"depth":5}));
+    run(&mut s, "timeline.rollback", json!({"position":1}));
+    run(&mut s, "solid.chamfer", json!({"edges":[[15,0,10]],"distance":1}));
+    let _ = s.execute("timeline.rollback", &json!({"position":"end"}));
+    let id = s.doc.features.last().unwrap().id;
+    let results = &s.model.results;
+    let e = results.iter().find(|r| r.id == id).unwrap().error.clone().expect("the edge is gone");
+    assert!(e.contains("edge") && e.contains("pick"), "{e}");
+    // The chamfer cuts 1 x 1 / 2 off along 30 mm, and nothing else changes.
+    let left = body_volume(&s, "Base");
+    assert!((left - 1185.).abs() < 1e-6, "{left}");
+    // Picked again, along the edge the chamfer left on the front, the wall is back.
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature":"Wall","command":"solid.rib","params":
+        {"curves":[{"edge":[15,0,9]}],"plane":"XZ","thickness":2,"depth":5,"flip":false}}),
+    );
+    assert!(s.model.results.iter().all(|r| r.error.is_none()));
+}
+
+/// An edit counts nothing anew: a curve that stays keeps its number, so the faces of its wall keep
+/// their names, and a new one takes the next.
+#[test]
+fn an_edited_web_keeps_the_numbers_of_the_edges_that_stay() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":30,"width":20,"height":10,"body_name":"Base"}));
+    let edges =
+        |at: &[[f64; 3]]| json!({"curves": at.iter().map(|p| json!({"edge":p})).collect::<Vec<_>>(),"direction":"normal","thickness":2,"depth":5});
+    let (front, back, right) = ([15., 0., 10.], [15., 20., 10.], [30., 10., 10.]);
+    let numbers = |s: &Session| along(s).curves.iter().map(|c| c.number).collect::<Vec<_>>();
+    let mut p = edges(&[front, back]);
+    p["name"] = json!("Walls");
+    run(&mut s, "solid.web", p);
+    assert_eq!(numbers(&s), [1, 2]);
+    // The front edge goes, picked elsewhere along it the back one stays, and the right one is new.
+    run(&mut s, "timeline.redefine", json!({"feature":"Walls","command":"solid.web","params":edges(&[right, [7., 20., 10.]])}));
+    assert_eq!(numbers(&s), [3, 2]);
+    // Two walls along 20 and 30 mm that share the corner's quarter, 1 x 1 x 5.
+    let more = grown(&s, 6000.).0;
+    assert!((more - (2. * 5. * 50. - 5.)).abs() < 1e-6, "{more}");
+}
+
+/// The wall of a part that is moved and turned stands on its edge where it is shown, and its copies
+/// follow the rib's own edge although the wall has used it up.
+#[test]
+fn a_rib_on_an_edge_works_in_a_moved_part_and_in_copies() {
+    let (mut s, placed) = turned_part(false);
+    let at = |x: f64, y: f64, z: f64| {
+        let p = solidcraft_doc::apply_point(&placed, Vec3::new(x, y, z));
+        json!([p.x, p.y, p.z])
+    };
+    let part = s.doc.components.iter().find(|c| c.name == "Part").unwrap().id;
+    run(&mut s, "component.activate", json!({"component": part}));
+    run(&mut s, "solid.rib", json!({"curves":[{"edge":at(5., 0., 10.)}],"plane":{"face":at(5., 0., 5.)},"thickness":2,"depth":5}));
+    let got = body_volume(&s, "Stock");
+    assert!((got - 1100.).abs() < 1e-6, "{got}");
+
+    for (command, p) in [
+        ("solid.mirror", json!({"features":["Wall"],"plane":{"origin":[0,20,0],"normal":[0,1,0]}})),
+        ("solid.pattern.rectangular", json!({"features":["Wall"],"dir1":[0,1,0],"count1":2,"spacing1":20})),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":30,"width":40,"height":10,"body_name":"Base"}));
+        run(&mut s, "solid.rib", json!({"name":"Wall","curves":[{"edge":[15,0,10]}],"plane":"XZ","thickness":2,"depth":5}));
+        run(&mut s, command, p);
+        let more = grown(&s, 12000.).0;
+        assert!((more - 600.).abs() < 1e-6, "{command}: {more}");
+    }
+}
+
+/// Copied and pasted, the rib follows the edge of the pasted block, not that of the first: it goes
+/// along when that block moves.
+#[test]
+fn a_pasted_rib_follows_the_edge_of_the_pasted_body() {
+    let mut s = divider();
+    run(&mut s, "solid.rib", json!({"name":"Wall","curves":[{"edge":[15,0,10]}],"plane":"XZ","thickness":2,"depth":5}));
+    let names: Vec<String> = s.doc.features.iter().map(|f| f.name.to_string()).collect();
+    run(&mut s, "timeline.copy", json!({"features": names}));
+    run(&mut s, "timeline.paste", json!({}));
+    let block = s.doc.features[names.len()].name.to_string();
+    let params = json!({"corner":[0,50,0],"length":"Long","width":4,"height":10,"operation":"new"});
+    run(&mut s, "timeline.redefine", json!({"feature":block,"command":"solid.box","params":params}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results.iter().map(|r| &r.error).collect::<Vec<_>>());
+    let st = s.model.state();
+    for b in &st.bodies {
+        let got = solidcraft_kernel::measure(&b.body).unwrap().volume;
+        assert!((got - 1500.).abs() < 1e-6, "{}: {got}", b.name);
+    }
+    assert_eq!(st.bodies.len(), 2);
+}
+
 #[test]
 fn inclined_rib_rebuilds_an_older_model_instead_of_freezing_its_fallback() {
     let mut s = inclined_rib_plate();

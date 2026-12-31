@@ -1,11 +1,11 @@
 //! Curve queries as data: where a curve is nearest a point or a ray ([`CurvePoint`],
 //! [`CurveRayPoint`]), where two curves cross ([`Crossing`]), where a curve meets a plane
-//! ([`PlaneSection`], [`PlanePart`]), what an imported cubic Bézier stands as ([`CubicStanding`],
+//! ([`PlaneSection`], [`PlanePart`]), the plane several curves lie in ([`CurvesPlane`]), what an imported cubic Bézier stands as ([`CubicStanding`],
 //! [`CubicPiece`]) and what a fit spline's bounds certify ([`FitSplineBounds`]). Plain data: the
 //! queries themselves are the kernel's, through solidcore-ops' `curve` and `curve_fit`.
 use serde::{Deserialize, Serialize};
 
-use crate::{Vec2, Vec3};
+use crate::{Plane, Vec2, Vec3};
 
 /// The point of a free curve nearest a given point.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -45,6 +45,20 @@ pub struct Crossing {
     /// The second curve's point there: `on_a` within the tolerance in space; as seen along a
     /// direction, the point the second curve passes behind or in front of it.
     pub on_b: [f64; 3],
+}
+
+/// The plane that several curves lie in, for walls to grow from them in it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CurvesPlane {
+    /// The one plane they lie in, through the first curve's first point.
+    In(Plane),
+    /// They run along one line, which lies in many planes: a direction to face has to be given.
+    AlongOneLine,
+    /// No plane holds them all.
+    Apart,
+    /// Their plane, or the line they run along, is turned by this angle (radians) away from the
+    /// plane that faces the given direction.
+    Tilted(f64),
 }
 
 /// Where a curve meets a plane.
