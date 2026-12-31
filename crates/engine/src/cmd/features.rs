@@ -649,8 +649,11 @@ fn extrude_base(s: &Session, p: &Value) -> Option<(Vec3, Vec3)> {
         | ProfileSel::LinkedFaces { .. }
         | ProfileSel::DrawnMaterial
         | ProfileSel::DrawnMaterialFilled) => {
-            let indices = solidcraft_doc::profile_selection_indices(ss, &selection).ok()?;
-            ps.get(*indices.first()?)?.region.interior_point()
+            match solidcraft_doc::profile_selection_indices(ss, &selection) {
+                Ok(indices) => ps.get(*indices.first()?)?.region.interior_point(),
+                // A saved pick the feature still finds by the curves' chords (#31446).
+                Err(_) => solidcraft_doc::select_profiles(ss, &selection).ok()?.first()?.interior_point(),
+            }
         }
         // Where the feature builds, also after a change of the regions (#22548, #35262).
         selection @ (ProfileSel::WholeBoundaries { .. } | ProfileSel::SidedCurves { .. } | ProfileSel::Mixed { .. }) => {

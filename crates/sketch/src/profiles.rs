@@ -2413,6 +2413,33 @@ pub fn find_profiles_without_closing_lines(sk: &Sketch) -> Vec<Profile> {
     search_without_closing_lines(sk, MAX_EDGES, true, true, shown_area).profiles
 }
 
+/// The profiles of `sk` with every crossing of free-form curves taken from their chords, as releases
+/// up to 0.77 found them all; `None` where that search is the one [`find_profiles`] keeps. A pick
+/// saved then can list a curve once for each chord along its region, and an outline drawn twice a
+/// few micrometres apart has other regions, with other counts, by the curves themselves (#31446).
+pub fn find_profiles_by_chords(sk: &Sketch) -> Option<Vec<Profile>> {
+    let mut on_curves = false;
+    let since = island_cache::now();
+    let found: Vec<Arc<Island>> = islands(sk, &searched_curves(sk))
+        .iter()
+        .map(|group| {
+            let key = fingerprint(sk, group, MAX_EDGES);
+            let kept = island_cache::get(key).unwrap_or_else(|| Arc::new(island_drawn_once(sk, group, MAX_EDGES)));
+            if !kept.on_curves {
+                return kept;
+            }
+            on_curves = true;
+            // (the same group's other search is kept under the inverted fingerprint)
+            island_cache::get(!key).unwrap_or_else(|| {
+                let by_chords = Arc::new(island_drawn_once_by(sk, group, MAX_EDGES, Crossings::OfChords));
+                island_cache::put(!key, &by_chords, since);
+                by_chords
+            })
+        })
+        .collect();
+    on_curves.then(|| assemble(sk, &found, shown_area))
+}
+
 /// How far apart two areas may be that only rounding told apart when areas were summed about the origin:
 /// this share of the area, and [`FAR_ROUNDING`] of the square of its distance from there.
 const SAME_AREA: f64 = 1e-9;

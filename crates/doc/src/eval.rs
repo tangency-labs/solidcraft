@@ -17936,11 +17936,16 @@ pub(crate) fn selected_profiles<'a>(ss: &'a SolvedSketch, sel: &ProfileSel) -> R
         | ProfileSel::TextRegions { .. }
         | ProfileSel::LinkedFaces { .. }
         | ProfileSel::Mixed { .. }
-        | ProfileSel::SidedCurves { .. } => crate::profile_selection_indices_lenient(ss, sel)?
-            .0
-            .into_iter()
-            .map(|index| ps.get(index).map(Cow::Borrowed).ok_or_else(|| DocError::Invalid("profile index changed during resolution".into())))
-            .collect::<Result<Vec<_>>>()?,
+        | ProfileSel::SidedCurves { .. } => match crate::profile_selection_indices_lenient(ss, sel) {
+            Ok((indices, _)) => indices
+                .into_iter()
+                .map(|index| ps.get(index).map(Cow::Borrowed).ok_or_else(|| DocError::Invalid("profile index changed during resolution".into())))
+                .collect::<Result<Vec<_>>>()?,
+            Err(error) => match crate::profile_refs::picked_by_chords(ss, sel) {
+                Some((picked, _)) => picked.into_iter().map(Cow::Owned).collect(),
+                None => return Err(error),
+            },
+        },
         ProfileSel::Points { points } => {
             let mut v = Vec::new();
             let mut taken = std::collections::BTreeSet::new();

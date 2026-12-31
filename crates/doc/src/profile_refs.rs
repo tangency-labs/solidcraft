@@ -462,7 +462,23 @@ pub fn profile_fallback_notes(ss: &SolvedSketch, selection: &ProfileSel) -> Vec<
     {
         return Vec::new();
     }
-    profile_selection_indices_lenient(ss, selection).map(|(_, notes)| notes).unwrap_or_default()
+    match profile_selection_indices_lenient(ss, selection) {
+        Ok((_, notes)) => notes,
+        Err(_) => picked_by_chords(ss, selection).map(|(_, notes)| notes).unwrap_or_default(),
+    }
+}
+
+/// The profiles a saved pick names among the regions the curves' chords alone bound, and the notes
+/// of [`profile_selection_indices_lenient`] there: for a pick that names none of `ss.profiles`. An
+/// outline drawn twice a few micrometres apart, saved with every region picked, was found by its
+/// chords, and is no longer when the regions come from the curves themselves (#31446). `None` where
+/// the chords bound the same regions, or the pick is not found there either.
+pub(crate) fn picked_by_chords(ss: &SolvedSketch, selection: &ProfileSel) -> Option<(Vec<solidcraft_sketch::Profile>, Vec<String>)> {
+    let profiles = solidcraft_sketch::find_profiles_by_chords(&ss.sketch)?;
+    let then = SolvedSketch { profiles, ..ss.clone() };
+    let (indices, notes) = profile_selection_indices_lenient(&then, selection).ok()?;
+    let picked = indices.iter().map(|&i| then.profiles.get(i).cloned()).collect::<Option<Vec<_>>>()?;
+    (!picked.is_empty()).then_some((picked, notes))
 }
 
 /// The profiles a solid feature takes when `profiles` is left out: even-odd nesting over what was

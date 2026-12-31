@@ -14983,6 +14983,36 @@ fn a_pick_of_crossing_splines_saved_by_0_69_0_opens_as_saved() {
     }
 }
 
+/// A closed spline drawn twice 0.003 to 0.02 mm apart, extruded with every region picked by number:
+/// 0.70.0 saved `outline-drawn-twice-every-region-0.70.0.sc` so. Its pick lists a curve once for
+/// each chord along a region, and the regions the curves themselves bound have other counts, so the
+/// body was gone when the design opened (#31446).
+#[test]
+fn every_region_of_an_outline_drawn_twice_saved_by_0_70_0_opens_with_its_body() {
+    // Three times the area inside either drawing: both splines from the cubic pieces of the periodic
+    // chord-length interpolation, and half the square of the farther one's distance from the origin
+    // summed over 80,000 directions. The saved regions are cut where chords cross, 0.0003 mm³ short.
+    let (true_volume, volume) = (772.358_679_6, 772.358_355_717);
+    assert!((true_volume - volume).abs() < 1e-3);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/outline-drawn-twice-every-region-0.70.0.sc");
+    // As a window opens it, so the rebuild compares what it makes with what was saved.
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.is_empty(), "{said}");
+    let holds = |s: &Session, volume: f64| {
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        let bodies = &s.model.state().bodies;
+        assert_eq!(bodies.len(), 1);
+        let got = solidcraft_kernel::measure(&bodies[0].body).unwrap().volume;
+        assert!((got - volume).abs() < 1e-6, "{got}, not {volume}");
+    };
+    holds(&s, volume);
+    // The body is built again from the pick, not only kept as saved.
+    run(&mut s, "timeline.edit", json!({"feature": "Extrude1", "set": {"extent.distance": "6"}}));
+    holds(&s, 2.0 * volume);
+}
+
 /// The letters "vS" overlapping: their outlines are lines and parabolas, and extruded with
 /// nothing picked they are one body of the outlines' joint area times 3. Whether a region was a
 /// letter's counter was asked at a point on a side it shares with its neighbours, so round-off
