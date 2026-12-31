@@ -177,6 +177,7 @@ fn a_name_means_one_kind_of_file() {
             "Obj: obj",
             "Osd: osd",
             "Rhino: 3dm",
+            "Scad: scad",
             "Sdf: sdf",
             "Step: step stp",
             "StlAscii: stl-ascii stla",

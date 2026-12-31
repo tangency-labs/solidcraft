@@ -71,7 +71,23 @@ fn max_part() -> usize {
     max_design()
 }
 fn max_expanded() -> usize {
-    max_step_part().saturating_add(max_design())
+    expanded_in(in_force())
+}
+fn in_force() -> crate::limits::FileLimits {
+    crate::limits::FileLimits { step: max_step_part() as u64, design: max_design() as u64 }
+}
+fn expanded_in(limits: crate::limits::FileLimits) -> usize {
+    usize::try_from(limits.step.saturating_add(limits.design)).unwrap_or(usize::MAX)
+}
+fn part_limit_in(name: &str, limits: crate::limits::FileLimits) -> usize {
+    let limit = if name == FORM_DRAFT_ENTRY {
+        MAX_FORM_DRAFT_BYTES as u64
+    } else if name.ends_with(".step") || name.ends_with(".records") || name.ends_with(".mesh") {
+        limits.step
+    } else {
+        limits.design
+    };
+    usize::try_from(limit).unwrap_or(usize::MAX)
 }
 const MESH_MAGIC: &[u8; 8] = b"SCMESH01";
 const SHADED_MESH_MAGIC: &[u8; 8] = b"SCMESH02";
@@ -217,6 +233,33 @@ const LIMITS: Limits = Limits {
 /// is still written in full, never refused (data loss), and the caller says it is over the limit.
 const SAVE_LIMITS: Limits = Limits { max_expanded: || usize::MAX, part_limit: |_| usize::MAX, ..LIMITS };
 
+thread_local! {
+    /// The limits [`exceeds_expanded_limits`] checks against while it reads a directory.
+    static CHECKED_AGAINST: std::cell::Cell<crate::limits::FileLimits> = const { std::cell::Cell::new(crate::limits::FileLimits::DEFAULT) };
+}
+
+fn checked_expanded() -> usize {
+    expanded_in(CHECKED_AGAINST.with(std::cell::Cell::get))
+}
+
+fn checked_part_limit(name: &str) -> usize {
+    part_limit_in(name, CHECKED_AGAINST.with(std::cell::Cell::get))
+}
+
+/// [`WRITTEN_LIMITS`] opening against the limits [`exceeds_expanded_limits`] is given.
+const CHECKED_LIMITS: Limits = Limits { max_expanded: checked_expanded, part_limit: checked_part_limit, ..WRITTEN_LIMITS };
+
+/// Whether the directory of container `bytes` exceeds a part or total opening limit of `limits`,
+/// as [`DesignContainerReader::exceeds_expanded_open_limit`] reports for the limits in force. False
+/// when the bytes can't be read as a container at all.
+pub fn exceeds_expanded_limits(bytes: &[u8], limits: crate::limits::FileLimits) -> bool {
+    let before = CHECKED_AGAINST.with(|checked| checked.replace(limits));
+    let exceeds =
+        Reader::with_open_limits(Cursor::new(bytes), WRITTEN_LIMITS, Some(CHECKED_LIMITS)).is_ok_and(|reader| reader.exceeds_expanded_open_limit);
+    CHECKED_AGAINST.with(|checked| checked.set(before));
+    exceeds
+}
+
 /// [`LIMITS`] for reading back a container this process just wrote: no open-size check, since the
 /// bytes don't come from outside and a save may be over that limit (#18686).
 const WRITTEN_LIMITS: Limits = Limits { check_size: |_| Ok(()), ..SAVE_LIMITS };
@@ -300,15 +343,7 @@ impl std::ops::DerefMut for PackageWriter {
 /// The uncompressed size a part may have. STEP, import record and mesh blobs may be larger than
 /// the design file because they are stored compressed when they would not fit otherwise.
 fn part_limit(name: &str) -> usize {
-    if name == FORM_DRAFT_ENTRY {
-        MAX_FORM_DRAFT_BYTES
-    } else if name.ends_with(".step") || name.ends_with(".records") {
-        max_step_part()
-    } else if name.ends_with(".mesh") {
-        max_mesh_part()
-    } else {
-        max_part()
-    }
+    part_limit_in(name, in_force())
 }
 
 impl PackageWriter {
@@ -775,11 +810,14 @@ fn write_container(
     native_cache::take_last_cache_refusal();
     native_cache::take_last_cache_partial();
     let cache = match geometry {
-        Some(g) => match native_cache::encode_model_with_budget(g, &metadata, writer.file_space(2, budget), writer.expanded_space(2)) {
-            Ok(cache) => Some(cache),
-            Err(_) if crate::safe_write::cancelled() => return Err(cancelled()),
-            Err(_) => None,
-        },
+        // Named after the kernel the design runs on.
+        Some(g) => {
+            match doc.runs_on.run(|| native_cache::encode_model_with_budget(g, &metadata, writer.file_space(2, budget), writer.expanded_space(2))) {
+                Ok(cache) => Some(cache),
+                Err(_) if crate::safe_write::cancelled() => return Err(cancelled()),
+                Err(_) => None,
+            }
+        }
         None => None,
     };
     if let Some((manifest, data)) = cache {
@@ -1690,12 +1728,18 @@ fn design_format_tag<'de, D: serde::Deserializer<'de>>(input: D) -> std::result:
     <String as serde::Deserialize>::deserialize(input).map(Some)
 }
 
+/// Whether a document with this format tag is a design. The design reader also accepts untagged
+/// format 1 documents.
+fn check_design_format(tag: Option<&str>) -> Result<()> {
+    if tag.is_some_and(|tag| solidcraft_doc::format::version_of(tag).is_none_or(|n| n == 0)) {
+        return Err(invalid("this file is not a SolidCraft design"));
+    }
+    Ok(())
+}
+
 impl ComponentLinks {
     fn checked(self) -> Result<Self> {
-        // The design reader also accepts untagged format 1 documents.
-        if self.format.as_deref().is_some_and(|tag| solidcraft_doc::format::version_of(tag).is_none_or(|n| n == 0)) {
-            return Err(invalid("this file is not a SolidCraft design"));
-        }
+        check_design_format(self.format.as_deref())?;
         Ok(self)
     }
 
@@ -1704,7 +1748,8 @@ impl ComponentLinks {
     }
 }
 
-fn read_package_component_links(reader: &mut PackageReader<impl Read + Seek>) -> Result<ComponentLinks> {
+/// What `T` takes of a package's document; serde skips the rest.
+fn read_package_document_part<T: serde::de::DeserializeOwned>(reader: &mut PackageReader<impl Read + Seek>) -> Result<T> {
     reader.read_part_with("document.json", max_design(), |part, _| serde_json::from_reader(BufReader::new(part)).map_err(invalid))
 }
 
@@ -1717,7 +1762,7 @@ pub fn read_design_link_paths_bytes(bytes: &[u8]) -> Result<Vec<String>> {
 fn component_links_bytes(bytes: &[u8]) -> Result<ComponentLinks> {
     crate::limits::check(crate::limits::Kind::Design, bytes.len() as u64).map_err(invalid)?;
     if is_design_container(bytes) {
-        read_package_component_links(&mut PackageReader::new(Cursor::new(bytes))?)
+        read_package_document_part(&mut PackageReader::new(Cursor::new(bytes))?)
     } else {
         serde_json::from_slice(bytes).map_err(invalid)
     }
@@ -1738,6 +1783,30 @@ pub fn read_design_kept_links_bytes(bytes: &[u8]) -> Result<Vec<KeptLink>> {
         .filter(|link| !link.path.is_empty())
         .map(|link| KeptLink { path: link.path, file_sha256: link.file_sha256, importer: link.importer.is_some() })
         .collect())
+}
+
+/// What the document of a design says of the kernel that can't build it.
+#[derive(serde::Deserialize)]
+struct KernelKept {
+    #[serde(default, deserialize_with = "solidcraft_doc::kernel_stamp::KeptOnSolidcore::if_readable")]
+    kept_on_solidcore: Option<solidcraft_doc::kernel_stamp::KeptOnSolidcore>,
+}
+
+/// What the design file at `path` says of a kernel that can't build it, read from `document.json`
+/// alone. `None` also for a file that can't be read so: opening it says why.
+pub fn read_kept_on_solidcore(path: &str) -> Option<solidcraft_doc::kernel_stamp::KeptOnSolidcore> {
+    read_document_part_file::<KernelKept>(path, None, |_| true).ok()??.kept_on_solidcore
+}
+
+/// [`read_kept_on_solidcore`] for the bytes of a design file.
+pub fn read_kept_on_solidcore_bytes(bytes: &[u8]) -> Option<solidcraft_doc::kernel_stamp::KeptOnSolidcore> {
+    crate::limits::check(crate::limits::Kind::Design, bytes.len() as u64).ok()?;
+    let kept: Option<KernelKept> = if is_design_container(bytes) {
+        read_package_document_part(&mut PackageReader::new(Cursor::new(bytes)).ok()?).ok()
+    } else {
+        serde_json::from_slice(bytes).ok()
+    };
+    kept?.kept_on_solidcore
 }
 
 /// Inspect a design's component link paths and authored content SHA-256 fingerprint in a single
@@ -1783,34 +1852,94 @@ pub fn inspect_design_links_and_content_sha256(bytes: &[u8]) -> (Result<Vec<Stri
 /// container payloads. Paths a design names must pass the design-path policy first. Skip a
 /// document that would exceed the remaining scan budget and return `None`.
 pub fn read_design_link_paths_file(path: &str, from: Option<&str>, scan_left: &mut u64) -> Result<Option<Vec<String>>> {
-    let mut charge = |length| {
+    let links: Option<ComponentLinks> = read_document_part_file(path, from, |length| {
         let Some(left) = scan_left.checked_sub(length) else { return false };
         *scan_left = left;
         true
-    };
+    })?;
+    links.map(ComponentLinks::paths).transpose()
+}
+
+/// What `T` takes of the document of the design file at `path`, which the design at `from` names,
+/// with nothing else of the file read. `None`: `charge`, asked with the document's length, said
+/// no.
+fn read_document_part_file<T: serde::de::DeserializeOwned>(path: &str, from: Option<&str>, mut charge: impl FnMut(u64) -> bool) -> Result<Option<T>> {
     crate::vfs::check_design_path(path, from).map_err(invalid)?;
     let mut source = open_regular_file(path)?;
-    let links: ComponentLinks = if is_container_source(&mut source)? {
+    if is_container_source(&mut source)? {
         let mut reader = PackageReader::new(source)?;
         if !charge(reader.part_length("document.json")?) {
             return Ok(None);
         }
-        read_package_component_links(&mut reader)?
-    } else {
-        let length = source.seek(SeekFrom::End(0)).map_err(invalid)?;
-        crate::limits::check(crate::limits::Kind::Design, length).map_err(invalid)?;
-        if !charge(length) {
-            return Ok(None);
-        }
-        source.seek(SeekFrom::Start(0)).map_err(invalid)?;
-        let mut source = source.take(length + 1);
-        let links = serde_json::from_reader(BufReader::new(&mut source)).map_err(invalid)?;
-        if source.limit() != 1 {
-            return Err(invalid("design length changed while checking links"));
-        }
-        links
-    };
-    links.paths().map(Some)
+        return read_package_document_part(&mut reader).map(Some);
+    }
+    let length = source.seek(SeekFrom::End(0)).map_err(invalid)?;
+    crate::limits::check(crate::limits::Kind::Design, length).map_err(invalid)?;
+    if !charge(length) {
+        return Ok(None);
+    }
+    source.seek(SeekFrom::Start(0)).map_err(invalid)?;
+    let mut source = source.take(length + 1);
+    let part = serde_json::from_reader(BufReader::new(&mut source)).map_err(invalid)?;
+    if source.limit() != 1 {
+        return Err(invalid("design length changed while checking links"));
+    }
+    Ok(Some(part))
+}
+
+/// A component of a design that is a link, as [`read_design_linked_components_file`] reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkedComponent {
+    /// The file the link names, as the design stores it (relative to its own folder once saved).
+    /// Empty for a design that came from the session and has no file.
+    pub path: String,
+    /// The file is a design, not a STEP file or one an importer read.
+    pub design: bool,
+    /// The selected row of that design's configurations, by id.
+    pub configuration: Option<u64>,
+    /// The components the link keeps for the ones of its design: the component in this design,
+    /// by the linked design's component id. `None`: the link keeps no components.
+    pub components: Option<std::collections::BTreeMap<u64, u64>>,
+}
+
+/// The linked components of the design file at `path`, which the design at `from` names, by
+/// component id. Only the links are read, no geometry, as in [`read_design_link_paths_file`].
+pub fn read_design_linked_components_file(path: &str, from: Option<&str>) -> Result<std::collections::BTreeMap<u64, LinkedComponent>> {
+    #[derive(serde::Deserialize)]
+    struct Tree {
+        #[serde(default)]
+        components: std::collections::BTreeMap<u64, u64>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Link {
+        path: String,
+        #[serde(default)]
+        step_names: Option<serde::de::IgnoredAny>,
+        #[serde(default)]
+        importer: Option<serde::de::IgnoredAny>,
+        #[serde(default)]
+        configuration: Option<u64>,
+        #[serde(default)]
+        tree: Option<Tree>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Links {
+        #[serde(default, deserialize_with = "design_format_tag")]
+        format: Option<String>,
+        #[serde(default)]
+        links: std::collections::BTreeMap<u64, Link>,
+    }
+    let read: Option<Links> = read_document_part_file(path, from, |_| true)?;
+    let read = read.ok_or_else(|| invalid("the design's links were not read"))?;
+    check_design_format(read.format.as_deref())?;
+    Ok(read
+        .links
+        .into_iter()
+        .map(|(id, link)| {
+            let design = link.step_names.is_none() && link.importer.is_none();
+            (id, LinkedComponent { path: link.path, design, configuration: link.configuration, components: link.tree.map(|tree| tree.components) })
+        })
+        .collect())
 }
 
 pub(super) fn read(bytes: &[u8]) -> Result<Document> {
@@ -1918,6 +2047,22 @@ pub fn read_stale_model(bytes: &[u8]) -> Option<solidcraft_doc::SavedModel> {
         return None;
     }
     DesignContainerReader::new(Cursor::new(bytes)).ok()?.stale_geometry()
+}
+
+/// The model a design file (`bytes`) keeps, this build's or another's, as the kernel this is called on
+/// computed it: what a rebuild on another kernel is compared with. `None` for a file that keeps none
+/// of that kernel, and for a signed one, whose signature does not cover it.
+pub fn read_kept_model(bytes: &[u8]) -> Option<solidcraft_doc::SavedModel> {
+    if !is_design_container(bytes) {
+        return None;
+    }
+    let mut reader = DesignContainerReader::new(Cursor::new(bytes)).ok()?;
+    if reader.has_provenance() || !reader.has_model_cache() {
+        return None;
+    }
+    let document = reader.reader.document(max_design()).ok()?;
+    let (manifest, _) = native_cache::read_manifest(&mut reader.reader, &document).ok()?;
+    native_cache::decode_geometry(&mut reader.reader, manifest).ok()
 }
 
 /// A design file read for opening ([`read_design_file_once`]): its document, the model it keeps,
@@ -2202,11 +2347,13 @@ fn records_whole(text: &[u8], records: &solidcraft_kernel::ImportRecords) -> Res
     Ok(())
 }
 
-/// The import records parts of one design being read. Parts are named by their content, so
+/// The STEP and records parts of one design being read. Parts are named by their content, so
 /// several imports may name one part. Each part is read the first time an import names it, and
-/// every import that names it shares those records. The parts kept hold at most
+/// every import that names it shares the same text or records. The records hold at most
 /// [`MAX_RECORD_BODIES`] bodies together.
 struct RecordsParts {
+    /// One UTF-8 source per STEP part, regardless of how many imports use it.
+    steps: BTreeMap<String, Arc<str>>,
     /// Each part read so far, by name, with its records or why they do not read.
     read: BTreeMap<String, std::result::Result<Arc<solidcraft_kernel::ImportRecords>, String>>,
     /// The bodies of the parts kept so far.
@@ -2245,7 +2392,14 @@ fn resolve_import_blobs<R: Read + Seek>(
     let step_name = step_name.ok_or_else(|| invalid("missing `step_blob` reference"))?;
     match mode {
         BlobReadMode::Full => {
-            *step = std::str::from_utf8(read_inflated_blob(reader, step_name, "step")?).map_err(invalid)?.into();
+            // Charge every reference against the resolved budget, even when its text is shared.
+            let bytes = read_inflated_blob(reader, step_name, "step")?;
+            if let Some(text) = records_parts.steps.get(step_name) {
+                *step = Arc::clone(text);
+            } else {
+                *step = std::str::from_utf8(bytes).map_err(invalid)?.into();
+                records_parts.steps.insert(step_name.to_owned(), Arc::clone(step));
+            }
         }
         BlobReadMode::WrittenStructureOnly => {
             reader.check_blob_named(step_name, "step")?;
@@ -2281,7 +2435,7 @@ fn resolve_mesh_blob<R: Read + Seek>(reader: &mut PackageReader<R>, mesh: &mut M
 
 impl RecordsParts {
     fn new(newer: bool, limit: usize) -> Self {
-        Self { read: BTreeMap::new(), bodies: 0, limit, newer }
+        Self { steps: BTreeMap::new(), read: BTreeMap::new(), bodies: 0, limit, newer }
     }
 
     /// The records of the part named `name`.
@@ -4600,6 +4754,65 @@ mod tests {
         Ok(())
     }
 
+    /// W206: a weld's bead that cannot be stored is left out, and nothing is encoded again for it: a part, the
+    /// bead that fails and a sound one are three encodings. The part and the sound bead are kept, and the
+    /// model's own states lack nothing to tell of.
+    #[test]
+    fn a_bead_that_cannot_be_stored_encodes_nothing_twice_w558() -> Result<()> {
+        use solidcraft_doc::weld_beads::SavedBeads;
+        let cube = |size: f64| solidcraft_kernel::box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(size, 20., 30.));
+        let bead = |weld, body| SavedBeads { weld, bodies: vec![body], notices: Vec::new(), region: Vec::new(), touches: Default::default() };
+        let model = saved_model(vec![cube(10.)?]).with_weld_beads(vec![bead(1, unencodable_box()), bead(2, cube(5.)?)]);
+        take_last_cache_partial();
+        let before = native_cache::ENCODED_UNIQUE.with(std::cell::Cell::get);
+        let (manifest, _) = native_cache::encode_model(&model, b"{}", usize::MAX)?;
+        assert_eq!(native_cache::ENCODED_UNIQUE.with(std::cell::Cell::get) - before, 3);
+        assert!(take_last_cache_partial().is_none(), "no state of the model is left out");
+        let manifest: Value = serde_json::from_slice(&manifest).map_err(invalid)?;
+        assert_eq!(manifest["model"]["features"][0]["state"], json!(0));
+        assert_eq!([&manifest["bodies"], &manifest["slices"]].map(|l| l.as_array().map(Vec::len)), [Some(2); 2]);
+        let beads = manifest["model"]["weld_beads"].as_array().ok_or_else(|| invalid("beads"))?;
+        assert_eq!(beads.iter().map(|b| (&b["weld"], &b["bodies"])).collect::<Vec<_>>(), [(&json!(2), &json!([1]))]);
+        Ok(())
+    }
+
+    /// A weld of two beads, one that cannot be stored: the sound one is left out with it, and its bytes, kept
+    /// for the next save, stay whole. The second save, of the same model, writes the same; a third one,
+    /// with that bead a body of its own, takes the kept bytes and they open as the solid they were.
+    #[test]
+    fn a_bead_left_out_of_one_save_is_whole_in_the_next() -> Result<()> {
+        use solidcraft_doc::weld_beads::SavedBeads;
+        let cube = |size: f64| solidcraft_kernel::box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(size, 20., 30.));
+        let saved = |model: &solidcraft_doc::SavedModel| -> Result<(usize, (Vec<u8>, Vec<u8>))> {
+            let before = native_cache::ENCODED_UNIQUE.with(std::cell::Cell::get);
+            let written = native_cache::encode_model(model, b"{}", usize::MAX)?;
+            Ok((native_cache::ENCODED_UNIQUE.with(std::cell::Cell::get) - before, written))
+        };
+        let (part, sound) = (cube(10.)?, cube(5.)?);
+        let beads = SavedBeads {
+            weld: 1,
+            bodies: vec![unencodable_box(), sound.clone()],
+            notices: Vec::new(),
+            region: Vec::new(),
+            touches: Default::default(),
+        };
+        let model = saved_model(vec![part.clone()]).with_weld_beads(vec![beads]);
+        let (first, written) = saved(&model)?;
+        let manifest: Value = serde_json::from_slice(&written.0).map_err(invalid)?;
+        assert_eq!((first, manifest["bodies"].as_array().map(Vec::len)), (3, Some(1)), "the part alone is stored");
+        let (second, again) = saved(&model)?;
+        assert_eq!(second, 1, "only the bead that cannot be stored is tried again");
+        assert!(again == written, "and the same bytes are written");
+
+        let alone = saved_model(vec![part, sound]);
+        assert_eq!(saved(&alone)?.0, 0, "both are kept from the save before");
+        let bytes = write_design_container_with_cache(&document(), DesignCompression::Fast, None, Some(&alone))?;
+        let opened = DesignContainerReader::new(Cursor::new(&bytes))?.geometry().ok_or_else(|| invalid("missing cache"))?;
+        let volumes: Vec<_> = opened.bodies.iter().map(|b| b.volume_at(1e-9).unwrap_or(0.).round()).collect();
+        assert_eq!(volumes, [6000., 3000.]);
+        Ok(())
+    }
+
     #[test]
     fn a_second_save_encodes_only_the_bodies_changed_since_the_first() -> Result<()> {
         use cad_values::Vec3;
@@ -5820,8 +6033,23 @@ mod tests {
         assert_eq!(native_cache::identity(), native_cache::identity_for_kernel(active));
         // A route that asks a registered kernel for an operation keeps caches of its own; the
         // all-solidcore route keeps today's identity.
-        let route: std::collections::BTreeMap<String, String> = [("fillet".to_owned(), "probe".to_owned())].into();
-        let routed = native_cache::identity_for_route("solidcore", &route);
+        // A design that runs on a kernel of its own names that one in its saved model, which a
+        // design on solidcore then does not take.
+        #[derive(Debug)]
+        struct Own;
+        impl solidcraft_kernel::api::HeldKernel for Own {
+            fn backend(&self) -> solidcraft_kernel::api::BackendId {
+                solidcraft_kernel::api::BackendId("own")
+            }
+        }
+        let own = solidcraft_kernel::held_kernel::WorkKernel::only(std::sync::Arc::new(Own));
+        let on_own = Document { runs_on: solidcraft_doc::kernel_stamp::RunsOn::only(own), ..doc.clone() };
+        let bytes = write_design_container_with_cache(&on_own, DesignCompression::Fast, None, Some(&native_geometry())).unwrap();
+        let own_manifest: Value = serde_json::from_slice(&parts(&bytes)["cache/model.json"]).unwrap();
+        assert_eq!(own_manifest["kernel"], json!(format!("{active} route:*=own alone")));
+        assert!(read_design_geometry(&bytes).is_none(), "not solidcore's");
+        assert!(on_own.runs_on.run(|| read_design_geometry(&bytes)).is_some(), "its own");
+        let routed = native_cache::identity_for_route("solidcore", Some("route:fillet=probe".to_owned()));
         assert_ne!(routed, native_cache::identity_for_kernel("solidcore"));
         assert_eq!(routed.as_array().and_then(|a| a.last()), Some(&json!("route:fillet=probe")));
 
@@ -6362,6 +6590,61 @@ mod tests {
             .iter()
             .map(|f| if let FeatureKind::Import { records, .. } = &f.kind { records.as_ref().map(|r| r.as_arc()) } else { None })
             .collect()
+    }
+
+    #[test]
+    fn imports_naming_one_step_part_share_its_text() {
+        let mut doc = document();
+        let mut other = doc.features[0].kind.clone();
+        let FeatureKind::Import { step, .. } = &mut other else { panic!("expected an import") };
+        *step = "ISO-10303-21;\n/* different */\nEND-ISO-10303-21;".into();
+        doc.add_feature(other, None).unwrap();
+
+        let bytes = write_design_container(&doc).unwrap();
+        let mut entries = parts(&bytes);
+        for newer in [false, true] {
+            if newer {
+                mark_newer(&mut entries);
+            }
+            let opened = crate::read_design(&package(&entries)).unwrap();
+            assert_eq!(opened.newer_file.is_some(), newer);
+            let steps: Vec<_> = opened
+                .features
+                .iter()
+                .filter_map(|f| match &f.kind {
+                    FeatureKind::Import { step, .. } => Some(step),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(steps.len(), 3);
+            assert!(Arc::ptr_eq(steps[0], steps[1]));
+            assert_ne!(steps[0], steps[2]);
+            if !newer {
+                assert_eq!(write_design_container(&opened).unwrap(), bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn imports_naming_one_step_part_still_count_each_reference() {
+        let mut doc = Document::new("Repeated STEP");
+        let mut import = document().features[0].kind.clone();
+        let FeatureKind::Import { step, .. } = &mut import else { panic!("expected an import") };
+        *step = padded_step(32 << 10, false).into();
+        for _ in 0..4 {
+            doc.add_feature(import.clone(), None).unwrap();
+        }
+        let fits = write_design_container(&doc).unwrap();
+        doc.add_feature(import, None).unwrap();
+        let over = write_design_container(&doc).unwrap();
+
+        // The resolved budget is the sum of the STEP and design limits.
+        crate::limits::test_cap::set(Some(64 << 10));
+        let at_limit = crate::read_design(&fits);
+        let above = crate::read_design(&over);
+        crate::limits::test_cap::set(None);
+        assert_eq!(at_limit.unwrap().features.len(), 4);
+        assert!(above.unwrap_err().to_string().contains("resolved payloads too large"));
     }
 
     /// Imports with the same records name one records part, since parts are named by their
@@ -8059,6 +8342,7 @@ mod tests {
             od: Some(3.0),
             lengths: None,
             section: None,
+            support: None,
             accepted: None,
         });
         let plain = crate::write_design(&doc).unwrap();
@@ -8531,6 +8815,13 @@ mod tests {
         let modified = writer.finish().unwrap().into_inner();
         let restored = crate::read_design(&modified).unwrap();
         assert_eq!(restored.to_json(), doc.to_json());
+    }
+
+    #[test]
+    fn a_container_is_checked_against_the_limits_given() {
+        let bytes = write_design_container(&Document::new("Given limits")).unwrap();
+        assert!(exceeds_expanded_limits(&bytes, crate::limits::FileLimits { step: 1, design: 1 }));
+        assert!(!exceeds_expanded_limits(&bytes, crate::limits::FileLimits::from_mb(64, 64)));
     }
 
     #[test]
