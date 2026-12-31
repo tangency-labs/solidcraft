@@ -1,7 +1,8 @@
 //! How far one curve strays from another curve or from a surface: the largest distance found,
 //! where it is, the sampled pairs a comb is drawn from, and, where it applies, a certified bound.
 //! And how far a curve strays from lying at a given distance from another (an offset's check,
-//! [`distance_deviation`]): measured at the stations only.
+//! [`distance_deviation`]), and whether one edge's stretch of a curve runs along another's
+//! ([`runs_along`]): measured at the stations only.
 //!
 //! Not upstream. `samples` stations at even steps of the first curve's natural interval, its
 //! ends included; each station's point dropped onto the other curve (its whole natural
@@ -22,6 +23,7 @@
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::query::QueryFailure;
 use crate::error::{Result, SolidError};
+use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::tol::ZONE_TOL_3D;
@@ -124,6 +126,55 @@ fn curve_pairs(k: &Kernel, a: &Curve, b: &Curve, samples: usize) -> Result<Vec<(
         }
     }
     Ok(comb)
+}
+
+/// The stations [`runs_along`] reads, as fractions of the stretch: its middle, its ends and
+/// halfway between.
+const ALONG: [f64; 5] = [0.5, 0.0, 0.25, 0.75, 1.0];
+
+/// The middle of the stretch `part_over` of curve `part` where that stretch runs along the stretch
+/// `on_over` of curve `on`; `None` where it does not. It does where its ends, its middle and the
+/// points halfway between are within `tol` of `on`, and within a quarter of its own size (its
+/// middle's distance from the farthest of them) too: a stretch shorter than `tol` that only starts
+/// where `on` ends is as near to it and does not run along it. Measured at those points, not proved
+/// between them.
+///
+/// # Errors
+///
+/// `InvalidInput` for a `tol` that is not finite and positive; those of the evaluations and the
+/// drops.
+pub fn runs_along(
+    k: &Kernel,
+    part: (&Curve, &Extent1d),
+    on: (&Curve, &Extent1d),
+    tol: f64,
+) -> Result<Option<Point3>> {
+    if !(tol.is_finite() && tol > 0.0) {
+        return Err(invalid("a tolerance finite and positive"));
+    }
+    let (curve, over) = part;
+    let mut points = Vec::new();
+    for s in ALONG {
+        points.push(curve.evaluate_point(k, over.evaluate(s))?);
+    }
+    let Some(&middle) = points.first() else {
+        return Ok(None);
+    };
+    let size = points
+        .iter()
+        .map(|p| p.distance(middle))
+        .fold(0.0, f64::max);
+    let near = tol.min(0.25 * size);
+    for p in points {
+        k.check_cancelled(OP)?;
+        let foot =
+            on.0.drop_point(k, on.1, p, None, tol, None, SolverOperation::Minimize)?;
+        #[allow(clippy::neg_cmp_op_on_partial_ord)] // a NaN distance is not near
+        if !(foot.success && foot.distance <= near) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(middle))
 }
 
 /// How far a curve strays from lying at a given distance from another ([`distance_deviation`]).

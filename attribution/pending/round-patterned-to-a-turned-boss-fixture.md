@@ -1,0 +1,1 @@
+| crates/engine/src/tests/fixtures/round-patterned-to-a-turned-boss-0.72.0.sc | SolidCraft contributors | Original synthetic plate with a straight and a turned boss and a patterned round, made for issue #40579 and saved by the SolidCraft 0.72.0 release CLI; no user part, no third-party geometry; saved-design test fixture | MIT OR Apache-2.0 |

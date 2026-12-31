@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.midplane_other_bisector": "Other bisector"
+  },
+  "ar": {
+    "ui.midplane_other_bisector": "المنصف الآخر"
+  },
+  "de": {
+    "ui.midplane_other_bisector": "Andere Winkelhalbierende"
+  },
+  "he": {
+    "ui.midplane_other_bisector": "חוצה הזווית האחר"
+  },
+  "ja": {
+    "ui.midplane_other_bisector": "もう一方の二等分面"
+  },
+  "ko": {
+    "ui.midplane_other_bisector": "다른 이등분면"
+  },
+  "vi": {
+    "ui.midplane_other_bisector": "Mặt phân giác còn lại"
+  },
+  "zh": {
+    "ui.midplane_other_bisector": "另一个平分面"
+  }
+}
