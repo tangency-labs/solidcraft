@@ -1478,6 +1478,9 @@ mod tests {
         ] {
             assert!(command_score(query, label) >= 600, "{query}: {label}");
         }
+        // One fold takes off the accent and then the letter's own stroke or join: design names are
+        // folded once, not twice as above.
+        assert_eq!(fold("ǿ ǽ Ǿ"), "o ae o");
         // Marks that make another letter still count.
         assert_eq!(command_score("か", "が"), 0);
         assert_eq!(command_score("и", "й"), 0);
