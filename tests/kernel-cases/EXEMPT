@@ -13,11 +13,13 @@ annotation.begin                  model annotations: no geometry, tested in crat
 annotation.cancel                 model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.check                  model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.check.audit            model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.check.compare          model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.choices                model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.datum.add              model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.datum.delete           model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.datum.edit             model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.datum.inspect          model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.datum_system.list      model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.finish                 model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.frame.add              model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.frame.delete           model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
@@ -79,9 +81,11 @@ browser.find                      the browser tree: search by name; crates/engin
 browser.group                     the browser tree: order, groups and folding
 browser.isolate                   visibility only: crates/engine/src/cmd/browser.rs tests
 browser.move                      the browser tree: order, groups and folding
+browser.name_order                display order only, tested in crates/ui-egui/src/occurrence_ui_tests.rs
 browser.opacity                   display only: crates/engine/src/cmd/browser.rs tests
 browser.order                     the browser tree: order, groups and folding
 browser.rename_group              the browser tree: order, groups and folding
+browser.see_through               display only: crates/engine/src/cmd/browser.rs tests
 browser.show_all                  visibility only: crates/engine/src/cmd/browser.rs tests
 browser.show_hidden_at            visibility only: crates/engine/src/cmd/browser.rs tests
 browser.swap_visibility           visibility only: crates/engine/src/cmd/browser.rs tests (swap_visibility_*)
@@ -194,6 +198,7 @@ drawing.create                    a drawing: its tests in crates/engine/src/cmd/
 drawing.delete                    a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.dimension.add             a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.dimension.attach          a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
+drawing.dimension.compare         read-only comparison of native dimensions tested in crates/engine/src/cmd/drawing_dimension_tests.rs
 drawing.dimension.edit            a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.dimension.from_model      a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.dimension.inspect         a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
@@ -428,6 +433,7 @@ inspect.machinability             read-only query: tested in crates/engine/tests
 inspect.overhang                  display analysis: tested in crates/engine/tests/unit/schema/surface_analysis_tests.rs
 inspect.overhang.report           read-only query: tested in crates/engine/tests/unit/schema/surface_analysis_tests.rs
 inspect.parameter_variants        inspect: independent rebuilds and regressions in crates/engine/tests/unit/cmd/parameter_sweep_tests.rs
+inspect.section.curves            exact read query: crates/engine/src/cmd/section_curves_tests.rs closed-form areas, frames, sampling and bad inputs
 inspect.section.measure           exact read query: solidcore-kernel prism::section_measure, solidcore-ops prism tests and crates/engine/src/tests.rs section measure
 inspect.silhouette                display analysis: outline
 inspect.socket_reach              read-only clearance query: tested in crates/engine/src/cmd/clearance_tests.rs
@@ -500,6 +506,7 @@ motion.export                     writes a study's results to a file
 motion.export_animation           writes an animation
 motion.list                       a listing of motion studies
 motion.load_case                  read-only part loads over a simulated motion; hand-checked cases in crates/engine/src/cmd/motion_load_case_tests.rs
+motion.motor_check                read-only motors and their supply over a simulated motion; hand-worked cases in crates/engine/src/cmd/motion_motor_check_tests.rs
 motion.simulate                   read-only sampled rigid-body motion; six analytical, unchanged-design and refusal cases in crates/engine/src/cmd/motion_simulate_tests.rs
 named_selection.apply             selection only: crates/engine/tests/unit/cmd/named_selection_tests.rs
 named_selection.delete            selection only: crates/engine/tests/unit/cmd/named_selection_tests.rs
@@ -652,6 +659,7 @@ route.check                       a motion analysis report: crates/engine/src/cm
 route.create                      saved assembly route and anchor identity: crates/engine/src/cmd/motion_tests.rs
 route.delete                      saved assembly route lifecycle: crates/engine/src/cmd/motion_tests.rs
 route.edit                        saved assembly route lifecycle: crates/engine/src/cmd/motion_tests.rs
+route.guide                       reads a saved support from a placed edge: crates/engine/src/cmd/motion_tests.rs: a_guide_is_read_off_a_rounded_corner
 route.list                        saved assembly route and anchor diagnostics: crates/engine/src/cmd/motion_tests.rs
 scan.align                        rigid 3-2-1 scan placement; tested in crates/feature-mesh-fit/src/scan_frame.rs, crates/feature-mesh-fit/src/ops/scan_align.rs, crates/engine/src/cmd/scan_align.rs and crates/ui-egui/src/dialogs_scan_align.rs
 select.all                        the selection
@@ -664,6 +672,7 @@ select.invert                     the selection
 select.mode                       the selection: engine cmd/edit_tests.rs, ui-egui selection_mode_tests.rs
 select.parallel_edges             the selection; crates/engine/src/cmd/edit_tests.rs
 select.same_look                  the selection
+select.same_surface               the selection; crates/engine/src/cmd/edit_tests.rs
 select.set                        the selection
 select.sharp_edges                the selection; crates/engine/src/cmd/edit_tests.rs
 selection.delete                  deletes what is selected through the commands that own each kind
@@ -798,6 +807,7 @@ sketch.slot.arc_center            2D sketch only (the sketch solver and engine t
 sketch.slot.arc_three_point       2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.slot.center_point          2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.snap                       2D sketch only (the sketch solver and engine tests); no kernel operation
+sketch.snap.hold                  2D sketch only (the window's drawing snap); no kernel operation
 sketch.snap.next                  2D sketch only (the window's drawing snap); no kernel operation
 sketch.snap.previous              2D sketch only (the window's drawing snap); no kernel operation
 sketch.solve                      2D sketch only (the sketch solver and engine tests); no kernel operation
@@ -806,6 +816,7 @@ sketch.spline.control_polygon     2D sketch only (crates/engine/src/cmd/sketch_c
 sketch.spline.fit_tolerance       2D sketch only (crates/engine/tests/unit/cmd/sketch_fit_tolerance_tests.rs: the 800-point contour fits within the tolerance and a closed contour extrudes to its body); no new kernel operation
 sketch.spline.handles             2D sketch only (crates/engine/src/cmd/sketch_create.rs: fit_spline_handles_are_visible_lines_and_accept_existing_constraints); no kernel operation
 sketch.spline.insert_point        2D sketch only (the sketch solver and engine tests); no kernel operation
+sketch.spline.rebuild             2D sketch only (crates/engine/tests/unit/cmd/sketch_rebuild_tests.rs: the 201-point spline is rebuilt within 0.01 mm; solidcore-ops tests/rebuild_within.rs certifies the bound); kernel refit through curve_fit::rebuild_spline
 sketch.spline.remove_point        2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.spline.reset_handles       2D sketch only (crates/engine/src/cmd/sketch_create.rs: blend_tests::reset_tangent_handles_gives_back_the_spline_through_its_fit_points); no kernel operation
 sketch.spline.reverse             2D sketch only (the sketch solver and engine tests); no kernel operation
@@ -898,6 +909,7 @@ tab.window.set_options            changes pop-out presentation settings; no geom
 timeline.dependents               a listing of dependents
 timeline.export_script            writes the history as a script
 timeline.inspect                  a listing of the timeline
+timeline.inspect_pick             where a pick lay at a checkpoint: no new geometry; crates/engine/src/cmd/edit_tests.rs
 timeline.play                     plays the history back in the view: no new geometry
 timeline.rename                   a feature name
 timeline.rename_group             a group name
@@ -906,6 +918,8 @@ timeline.roll_to_start            a marker move; tested in crates/engine/src/cmd
 timeline.step_back                a marker move; tested in crates/engine/src/cmd/edit_tests.rs
 timeline.step_forward             a marker move; tested in crates/engine/src/cmd/edit_tests.rs
 timeline.use_rebuilt              shows the body the history builds: no new geometry; tested in crates/engine/src/cmd/open_kept_tests.rs
+tolerance.study.evaluate          read-only sums and limits of given dimensions, no geometry: tested in crates/engine/tests/unit/cmd/tolerance_study_tests.rs
+tolerance.study.simulate          read-only random draws and counts of given dimensions, no geometry: tested in crates/engine/tests/unit/cmd/tolerance_simulation_tests.rs
 ui.appBarCustomize                the view: opens the app bar tray (validation only when called programmatically); tested in crates/engine/src/cmd/edit_tests.rs
 ui.appBarReset                    the view: restores the app bar's default layout; tested in crates/engine/src/cmd/edit_tests.rs
 ui.assistant                      the view: camera, layout, display
@@ -961,6 +975,8 @@ view.reset_home                   the view: crates/engine/src/cmd/browser.rs and
 view.review                       the view: crates/ui-egui/src/review_pins_tests.rs
 view.ribbon_tabs_only             the view: camera, layout, display
 view.right                        the view: camera, layout, display
+view.roll_left                    the view: camera only: crates/engine/src/cmd/view_navigation.rs and crates/ui-egui/src/navigation.rs
+view.roll_right                   the view: camera only: crates/engine/src/cmd/view_navigation.rs and crates/ui-egui/src/navigation.rs
 view.save                         the view: camera, layout, display
 view.scale_bar                    display-only preference: crates/engine/src/cmd/view_navigation.rs and crates/ui-egui/src/scale_bar.rs
 view.set_compass                  per-view UI visibility, no geometry

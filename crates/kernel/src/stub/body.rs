@@ -51,6 +51,9 @@ use super::{NO_KERNEL, unanswered};
 use crate::{KernelError, Result};
 use solidcraft_kernel_api::continuity::{ContinuityReport, ContinuityTolerances, EdgePick};
 
+/// Each edge's faces and polyline.
+type EdgeSamples = Vec<(Vec<u32>, Vec<Vec3>)>;
+
 /// The stub's refusal of `what`: the operation's failure, in the stub's words.
 pub(crate) fn refused<T>(what: &str) -> Result<T> {
     Err(KernelError::Failed(format!("{what}: {NO_KERNEL}")))
@@ -301,6 +304,12 @@ impl Body {
         unanswered("Body::outline_prepared", None)
     }
 
+    /// The record prepared for the silhouettes of one face: only a kernel prepares one.
+    #[must_use]
+    pub fn outline_prepared_for(&self, _face: usize) -> Option<std::sync::Arc<crate::hlr::Prepared>> {
+        unanswered("Body::outline_prepared_for", None)
+    }
+
     /// Whether the body's kernel reads it as it will for measuring and every step after: a body
     /// another kernel holds is that kernel's to read, so there is nothing to read here.
     ///
@@ -516,6 +525,12 @@ impl Body {
         unanswered("Body::edge_faces_and_points", Vec::new())
     }
 
+    /// As [`Body::edge_faces_and_points`], within a limit of points; none (counted) in the stub build.
+    #[must_use]
+    pub fn bounded_edge_faces_and_points(&self, _left: usize, _cancelled: impl Fn() -> bool) -> Option<Arc<EdgeSamples>> {
+        unanswered("Body::bounded_edge_faces_and_points", None)
+    }
+
     /// The edge nearest `p` and how far it is.
     ///
     /// # Errors
@@ -599,6 +614,14 @@ impl Body {
     /// Always, in the stub build: it measures no face.
     pub fn faces_within(&self, _p: Vec3, _reach: f64) -> Result<Vec<(usize, f64)>> {
         refused("the faces within reach of a point")
+    }
+
+    /// For each point, the faces of `among` within `reach` of it.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it measures no face.
+    pub fn faces_within_each(&self, _points: &[Vec3], _among: &[usize], _reach: f64) -> Result<Vec<Vec<usize>>> {
+        refused("the faces within reach of points")
     }
 
     /// Every edge within `reach` of `p`, by its exact distance to the edge's own curve.
@@ -703,6 +726,20 @@ impl Body {
     /// answers for a body another kernel holds.
     #[must_use]
     pub fn edges_may_reach(&self, _p: Vec3, _reach: f64) -> bool {
+        true
+    }
+
+    /// Whether a circular edge of the body, or the centre of one, may lie within `reach` of `p`:
+    /// always `true`, as [`Body::edges_may_reach`].
+    #[must_use]
+    pub fn circle_edges_may_reach(&self, _p: Vec3, _reach: f64) -> bool {
+        true
+    }
+
+    /// Whether a cylindrical wall of the body may lie within `reach` of `p`: always `true`, as
+    /// [`Body::edges_may_reach`].
+    #[must_use]
+    pub fn cylinder_walls_may_reach(&self, _p: Vec3, _reach: f64) -> bool {
         true
     }
 
@@ -1135,6 +1172,14 @@ impl Body {
     /// # Errors
     /// Always, in the stub build.
     pub fn closest_on_faces(&self, _pairs: &[(usize, [f64; 3])]) -> Result<Vec<Option<MembersClosest>>> {
+        refused("closest on faces")
+    }
+
+    /// The point of each pair's face nearest the pair's point, with the face's normal there.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn closest_on_faces_with_normals(&self, _pairs: &[(usize, Vec3)]) -> Result<Vec<Option<(Vec3, Option<Vec3>)>>> {
         refused("closest on faces")
     }
 
@@ -1634,6 +1679,10 @@ impl Body {
     /// # Errors
     /// Always, in the stub build: it intersects no bodies.
     pub fn meets(&self, _other: &Body) -> Result<bool> {
+        refused("whether two bodies meet")
+    }
+
+    pub fn apart_by(&self, _other: &Body, _reach: f64) -> Result<bool> {
         refused("whether two bodies meet")
     }
 

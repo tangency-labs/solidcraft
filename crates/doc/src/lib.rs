@@ -18,6 +18,7 @@ pub mod bore_start;
 mod browser_tree;
 pub mod newer_file;
 pub mod pbr_appearance;
+pub mod placement_order;
 pub use body_transfer::carried_between;
 pub use body_transfer::valid_transfer_matrix;
 pub use body_transfer::validate_body_transfer;
@@ -31,6 +32,7 @@ pub use clipboard::clone_expression;
 pub use clipboard::copied_topology;
 pub use clipboard::named_on_copied_bodies;
 pub use clipboard::plane_expressions;
+pub use clipboard::remap_link_clone;
 pub use clipboard::remap_plane_clone;
 pub use clipboard::remap_topology;
 pub use clipboard::remap_topology_faces;
@@ -106,6 +108,7 @@ pub mod json_layout;
 pub mod kernel_stamp;
 pub mod library_origin;
 mod lineage;
+pub mod linked_face_numbers;
 pub mod lost_edge;
 pub mod markup_image;
 pub mod measured_face;
@@ -126,6 +129,7 @@ pub mod naming;
 pub mod occurrence_mirror;
 mod occurrence_tree;
 pub mod old_cap_names;
+pub mod old_profile_places;
 mod params;
 pub mod parting_draft;
 mod pattern_pieces;
@@ -133,7 +137,9 @@ pub use pattern_pieces::{PatternPieces, names_follow_copies, pattern_pieces, pat
 pub mod persistent_name;
 pub mod physical_material;
 mod pick_distances;
+mod piece_axes;
 mod piece_names;
+pub use piece_axes::{NumberedPieces, PieceAxis, counted_along, has_numbered_pieces, numbered_pieces_of};
 pub mod plugin_data;
 pub mod point_cloud;
 mod point_cloud_complex;
@@ -207,6 +213,7 @@ mod shell_outward;
 mod size_places;
 pub mod sketch_equation;
 pub mod sketch_pmi;
+mod sketch_point_users;
 pub use sheet_bend_hold::BendHold;
 pub use sheet_plain_threads::plain_threaded_holes;
 pub use sheet_surface_bead::MAX_BEADS;
@@ -272,6 +279,7 @@ pub use assembly::WorldNames;
 pub use assembly::apply_point;
 pub use assembly::apply_vector;
 pub use assembly::capture_sketch_plane_placement;
+pub use assembly::created_within;
 pub use assembly::eval_captured_joint;
 pub use assembly::exact_placement;
 pub use assembly::is_composed_placement;
@@ -292,6 +300,7 @@ pub use assembly::{ROTATION_TOLERANCE, check_box_turn, is_turn, nearest_rotation
 pub use components::Components;
 pub use document::*;
 pub use eval::BodyStep;
+pub use eval::BoundarySide;
 pub use eval::EdgeMeasure;
 pub use eval::EdgeRef;
 pub use eval::EvalCache;
@@ -362,6 +371,7 @@ pub use eval::hole_start;
 pub use eval::import_body_names;
 pub use eval::join_pieces_added;
 pub use eval::keep_one_sided_direction;
+pub use eval::keep_ruled_chain_side;
 pub use eval::living_hinge::HingeReport;
 pub use eval::living_hinge::MAX_CUT_SLOTS;
 pub use eval::living_hinge::SLOW_CUT_SLOTS;
@@ -390,6 +400,7 @@ pub use eval::revolve_extent_for_handle;
 pub use eval::revolve_extent_with_convention;
 pub use eval::revolve_to_plane_point;
 pub use eval::same_extrude_from_face;
+pub use eval::same_loft_sections;
 pub use eval::saved_edge_path_names;
 pub use eval::second_side;
 pub use eval::select_profiles;
@@ -428,6 +439,7 @@ pub use eval::{BlendPick, blend_picks};
 pub use eval::{HOLE_ALLOWANCE_MODELLED, HoleDrilled, hole_bolt_follows, hole_recess_text};
 pub use eval::{KeptEvaluation, STEP_EVALUATION_BYTES, StepEvaluationLedger, step_evaluation_bytes};
 pub use eval::{LooseLettersText, loose_letters_parts};
+pub use eval::{PatternArc, PatternGuide, PatternRun, PatternTurn, pattern_guide_within};
 #[doc(hidden)]
 pub use eval::{SpoiledImports, with_spoiled_imports};
 pub use eval::{ThreadStartAsk, thread_start_in};
@@ -513,6 +525,11 @@ pub enum DocError {
     /// more: the sketch fails, naming them as the user sees them. `feature` as for `Reselect`.
     #[error("{}", lost_projections_message(feature, links))]
     LostProjections { feature: String, links: Vec<LostProjection> },
+    /// A reference names a feature that was deleted: a `what` (say "construction point"), called
+    /// `name` when it was deleted (#28953). The feature using it fails, and another `pick` (say
+    /// "point") takes its place: no move in the timeline brings it back.
+    #[error("the {what} `{name}` was deleted; pick another {pick}")]
+    Deleted { what: &'static str, name: String, pick: &'static str },
     /// A loft connector's point on a section names a curve or an edge the section no longer has
     /// (deleted, or no longer part of the section): the loft fails rather than drop the
     /// connector, and the user moves or removes it (#16528). `connector` and `section` count from
