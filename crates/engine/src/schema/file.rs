@@ -212,6 +212,12 @@ pub struct ExportStepParams {
     /// and PMI records are the same in each. Default: 1.
     #[serde(default)]
     pub ap242_edition: Option<StepEditionParam>,
+    /// Write the identification colours given to components, bodies and features
+    /// (`appearance.identification_color`) as the STEP colours of what they mark, by the order of
+    /// Component Colors. What has none keeps its finish, and the design is not changed. Whether
+    /// the view shows Component Colors does not matter. Default: false, the usual finish.
+    #[serde(default)]
+    pub identification_colors: Option<bool>,
     /// Read the final AP242 file before replacing the destination. Refuse duplicate
     /// uncertainty names within a context or an inconclusive check. Default: false.
     #[serde(default)]
@@ -962,6 +968,11 @@ pub struct ExportParams {
     /// for the other formats.
     #[serde(default)]
     pub stamp: Option<bool>,
+    /// STEP (SolidCraft's own writer) only: write the identification colours given to components,
+    /// bodies and features as the STEP colours of what they mark, as `file.export_step` has it.
+    /// Default: false, the usual finish; refused for the other formats.
+    #[serde(default)]
+    pub identification_colors: Option<bool>,
     /// STEP and IGES (SolidCraft's own writers) only: the curves of sketches to write beside the
     /// bodies, as `file.export_step` has it: true for every sketch the view shows, or the sketches
     /// by name or id. In IGES each sketch is one named group, where the design shows it. Default:
@@ -1049,6 +1060,21 @@ pub(crate) fn refuses_visible_only(format: Format) -> bool {
 
 fn export_required(schema: &mut Schema) {
     super::motion::require(schema, "path");
+}
+
+/// `identification_colors` as the export commands read it: STEP with SolidCraft's own writer only.
+pub(crate) fn identification_colors(value: Option<&Value>, format: Format, writer: Option<ExportWriter>) -> Result<bool, &'static str> {
+    match value {
+        None | Some(Value::Null | Value::Bool(false)) => Ok(false),
+        Some(Value::Bool(true)) if !format.takes("identification_colors") => {
+            Err("`identification_colors` is for STEP: the other formats keep the usual finish")
+        }
+        Some(Value::Bool(true)) if writer == Some(ExportWriter::Cadmpeg) => {
+            Err("`identification_colors` is for SolidCraft's own STEP writer, not cadmpeg's")
+        }
+        Some(Value::Bool(true)) => Ok(true),
+        Some(_) => Err("`identification_colors` must be true or false"),
+    }
 }
 
 /// `stamp` as `file.export` reads it: STEP with SolidCraft's own writer only.
@@ -1200,6 +1226,7 @@ impl<'de> Deserialize<'de> for ExportParams {
             pose: None,
             tendons: None,
             stamp: None,
+            identification_colors: None,
             sketch_curves: None,
             sketch_curves_only: None,
             model_threads: None,
@@ -1304,6 +1331,8 @@ impl<'de> Deserialize<'de> for ExportParams {
             .transpose()?;
         out.writer = export_writer(m.get("writer"), format).map_err(refuse::<D::Error>)?;
         out.stamp = step_stamp(m.get("stamp"), format, out.writer).map_err(refuse::<D::Error>)?;
+        let marks = identification_colors(m.get("identification_colors"), format, out.writer).map_err(refuse::<D::Error>)?;
+        out.identification_colors = marks.then_some(true);
         let curves = sketch_curves(m.get("sketch_curves"), format, out.writer).map_err(refuse::<D::Error>)?;
         let bodies_chosen = out.visible_only == Some(true) || out.bodies.as_ref().is_some_and(|b| !b.0.is_empty());
         let alone = curves_alone(m.get("sketch_curves_only"), curves.is_some(), bodies_chosen).map_err(refuse::<D::Error>)?;

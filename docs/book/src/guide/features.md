@@ -109,7 +109,9 @@ the body's, and a body's over its component's. For a single colour across a body
 select **Show one color** after choosing the colour. Clear the checkbox to see individual colours again.
 
 The design saves these colours. Turn off **Component Colors** to see the usual appearances.
-Identification colours leave physical materials, renders and exports unchanged.
+Identification colours leave physical materials, renders and exports unchanged. A STEP file can hold
+them in place of the usual appearances when you ask for it: see
+[Import and export](files.md).
 
 **Extract to File** saves the marks on the bodies, features and subcomponents that move
 to the new file. The assembly's root colour stays in the assembly. After extraction or

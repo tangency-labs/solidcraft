@@ -164,6 +164,13 @@ Each sketch is one named set of curves where the design has it, and a design wit
 too. Construction curves are left out. The details are in
 [`docs/formats/sketch-curves.md`](https://github.com/tangency-labs/solidcraft/blob/main/docs/formats/sketch-curves.md).
 
+To send a machinist the marks you made with **Identification Color**, such as a pocket in red, check
+**Use identification colors** under File › Export › CAD & 2D › STEP options. The file then holds the marks
+as ordinary STEP colours, so the recipient sees them as the part's own colours. A feature's mark wins
+over its body's and a body's over its component's, as in the view. What has no mark keeps its usual
+appearance. The option starts off for each export, and showing or hiding **Component Colors** does not
+change the file. In a script, pass `"identification_colors": true` to `file.export_step`.
+
 When you insert a STEP assembly with `file.insert_step`, the file becomes a component in the
 design. Exporting the whole design adds a level above that component. To keep the same assembly
 depth across repeated imports and exports, call `file.export_step` with

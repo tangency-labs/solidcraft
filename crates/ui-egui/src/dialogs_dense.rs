@@ -1182,7 +1182,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         Kind::SaveMesh(k) => enter |= crate::dialogs_save_mesh::rows(app, host, k, &mut d.inputs),
         Kind::UrdfExport(f) => enter |= crate::dialogs_urdf::rows(host, f),
         Kind::SdfExport(f) => crate::dialogs_sdf::rows(host, f),
-        Kind::StepExport { named_selections, pmi, edition, sketch_curves } => {
+        Kind::StepExport { named_selections, pmi, edition, sketch_curves, identification_colors } => {
             let mut fields = Vec::new();
             if app.session.named_face_selections().next().is_some() {
                 fields.push(
@@ -1206,6 +1206,15 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             fields.push(Field::choice("step_edition", tr!(app, "step_export.edition"), edition, &editions).target("dialog:step:edition"));
             fields.push(Field::content("step_edition_help", crate::tool_form::Content::Note(tr!(app, "step_export.edition_help"))));
             fields.extend(sketch_curves_fields(app, sketch_curves));
+            let marked = app.session.doc.has_identification_colors();
+            *identification_colors &= marked;
+            let help = if marked { tr!(app, "step_export.identification_colors_help") } else { tr!(app, "step_export.identification_colors_none") };
+            fields.push(
+                Field::toggle("identification_colors", tr!(app, "step_export.identification_colors"), identification_colors)
+                    .enabled(marked)
+                    .target("dialog:step:identification_colors"),
+            );
+            fields.push(Field::content("step_identification_help", crate::tool_form::Content::Note(help)));
             enter |= render(host, fields);
             if *pmi {
                 crate::step_pmi_preview::rows(app, host);

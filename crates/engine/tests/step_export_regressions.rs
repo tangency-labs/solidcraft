@@ -824,3 +824,293 @@ fn a_linked_solidworks_files_bodies_keep_their_own_settings() {
         let _ = std::fs::remove_file(&path);
     }
 }
+
+/// One body of a STEP file as it reads back: its name, volume and colour, and each face's area with
+/// the colour it is shown in, sorted.
+#[derive(Clone, Debug, PartialEq)]
+struct ReadBody {
+    name: String,
+    volume: String,
+    color: Option<[u8; 3]>,
+    faces: Vec<(String, Option<[u8; 3]>)>,
+}
+
+impl ReadBody {
+    fn areas(&self, color: Option<[u8; 3]>) -> Vec<&str> {
+        self.faces.iter().filter(|(_, shown)| *shown == color).map(|(area, _)| area.as_str()).collect()
+    }
+}
+
+/// A file `name` in a new folder of its own: tests run side by side, and a STEP file says its name.
+fn own_path(name: &str) -> String {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let folder = export_path(&NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed).to_string());
+    std::fs::create_dir_all(&folder).unwrap();
+    std::path::Path::new(&folder).join(name).to_string_lossy().into_owned()
+}
+
+fn remove_own(path: &str) {
+    if let Some(folder) = std::path::Path::new(path).parent() {
+        let _ = std::fs::remove_dir_all(folder);
+    }
+}
+
+/// `text` opened as a design: its bodies where they are placed.
+fn read_bodies(text: &str) -> Vec<ReadBody> {
+    let to8 = |color: [f32; 3]| color.map(|channel| (channel * 255.0).round() as u8);
+    let path = own_path("read-back.step");
+    std::fs::write(&path, text).unwrap();
+    let mut s = crate::session();
+    s.execute("doc.open", &json!({"path": path})).unwrap();
+    remove_own(&path);
+    let painted = s.doc.painted(&s.world_state().unwrap());
+    let mut read: Vec<ReadBody> = painted
+        .bodies
+        .iter()
+        .map(|b| {
+            let color = b.body.color().map(to8);
+            let own = |face: usize| b.body.paint().and_then(|p| p.faces.iter().find(|f| f.face == face)).map(|f| to8(f.color));
+            let area = |face: usize| format!("{:.1}", b.body.face_area(face).unwrap().unwrap());
+            let mut faces: Vec<_> = (0..b.body.face_count()).map(|face| (area(face), own(face).or(color))).collect();
+            faces.sort();
+            ReadBody { name: b.name.clone(), volume: format!("{:.3}", measure(&b.body).unwrap().volume), color, faces }
+        })
+        .collect();
+    read.sort_by(|a, b| a.name.cmp(&b.name));
+    read
+}
+
+/// The STEP text `s` writes with `params`, and the reply.
+fn step_text(s: &mut Session, command: &str, mut params: Value) -> (String, Value) {
+    let path = own_path("identification.step");
+    params["path"] = json!(path);
+    let reply = s.execute(command, &params).unwrap_or_else(|e| panic!("{command} {params}: {e}"));
+    let text = std::fs::read_to_string(&path).unwrap();
+    remove_own(&path);
+    (text, reply)
+}
+
+/// How many of each record that is not about looks a STEP file holds.
+fn shape_records(text: &str) -> std::collections::BTreeMap<String, usize> {
+    let looks = ["COLOUR", "STYLE", "FILL_AREA", "PRESENTATION", "DRAUGHTING", "RENDERING", "TRANSPARENT", "CURVE_FONT"];
+    let mut records = std::collections::BTreeMap::new();
+    for line in text.lines().filter_map(|line| line.trim_start().strip_prefix('#')) {
+        let Some((_, record)) = line.split_once('=') else { continue };
+        let kind = record.trim_start().split('(').next().unwrap_or_default().to_string();
+        if !looks.iter().any(|look| kind.contains(look)) {
+            *records.entry(kind).or_default() += 1;
+        }
+    }
+    records
+}
+
+const BLUE: Option<[u8; 3]> = Some([0x12, 0x45, 0x78]);
+const RED: Option<[u8; 3]> = Some([255, 0, 0]);
+
+/// #45755: a blue box marked red is blue in a STEP file, whatever the view shows, and red with
+/// `identification_colors`, in every edition and form of the file. Nothing else in the file and
+/// nothing in the design changes.
+#[test]
+fn a_step_file_has_the_identification_color_only_when_asked() {
+    let mut s = crate::session();
+    let script = json!([
+        {"command": "solid.box", "params": {"length": 40, "width": 30, "height": 10, "body_name": "Box"}},
+        {"command": "appearance.assign", "params": {"bodies": ["Box"], "color": "#124578"}},
+        {"command": "appearance.identification_color", "params": {"body": "Box", "color": "#ff0000"}},
+    ]);
+    run(&mut s, script);
+    let without_color = |text: &str| text.lines().filter(|line| !line.contains("COLOUR_RGB(")).collect::<Vec<_>>().join("\n");
+    let forms = [json!({}), json!({"ap242_edition": 2}), json!({"ap242_edition": 3}), json!({"ap242_edition": 4}), json!({"structure": "products"})];
+    let mut files = Vec::new();
+    for shown in [true, false] {
+        s.execute("inspect.colored_components", &json!({"enabled": shown})).unwrap();
+        let (design, undo) = (s.doc.to_json(), s.undo.len());
+        for (command, params) in forms.iter().map(|p| ("file.export_step", p)).chain([("file.export", &forms[0])]) {
+            let mut with = |value: Value| {
+                let mut params = params.clone();
+                params["identification_colors"] = value;
+                step_text(&mut s, command, params).0
+            };
+            let (off, on) = (with(json!(false)), with(json!(true)));
+            assert_eq!(with(Value::Null), off);
+            assert_eq!(step_text(&mut s, command, params.clone()).0, off, "{command} {params}: off is the default");
+            let (blue, red) = (read_bodies(&off), read_bodies(&on));
+            assert_eq!((blue.len(), blue[0].areas(BLUE).len(), blue[0].color), (1, 6, BLUE), "{command} {params}");
+            assert_eq!((red.len(), red[0].areas(RED).len(), red[0].color), (1, 6, RED), "{command} {params}");
+            assert_eq!((&red[0].volume, &red[0].name), (&blue[0].volume, &blue[0].name));
+            assert_eq!(without_color(&on), without_color(&off), "{command} {params}: only the colour differs");
+            files.push((off, on));
+        }
+        assert_eq!((s.doc.to_json(), s.undo.len()), (design, undo), "the design and its undo list stay as they are");
+        assert_eq!(s.colored_components.is_some(), shown, "so does the view");
+    }
+    let (shown, hidden) = files.split_at(files.len() / 2);
+    assert_eq!(shown, hidden, "the view does not change the file");
+}
+
+/// #45755: a marked pocket in a blue plate, one wall of it parted by a later slot, and a second
+/// body without a mark: the faces left of the pocket are red, the slot is not, and the second
+/// body keeps its finish and the look of its one painted face.
+#[test]
+fn a_step_file_marks_what_is_left_of_a_pocket_and_nothing_else() {
+    let mut s = crate::session();
+    let script = json!([
+        {"command": "solid.box", "params": {"length": 40, "width": 30, "height": 10, "body_name": "Plate"}},
+        {"command": "appearance.assign", "params": {"bodies": ["Plate"], "color": "#124578"}},
+        {"command": "solid.box", "params": {"length": 20, "width": 10, "height": 4, "corner": [10, 10, 6], "operation": "cut", "targets": ["Plate"]}},
+    ]);
+    run(&mut s, script);
+    let pocket = s.doc.features.last().unwrap().id;
+    let script = json!([
+        {"command": "appearance.identification_color", "params": {"feature": pocket, "color": "#ff0000"}},
+        {"command": "solid.box", "params": {"length": 4, "width": 15, "height": 5, "corner": [18, 15, 5], "operation": "cut", "targets": ["Plate"]}},
+        {"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "corner": [100, 0, 0], "body_name": "Second"}},
+        {"command": "appearance.assign", "params": {"bodies": ["Second"], "color": "#00ff00"}},
+        {"command": "appearance.assign", "params": {"faces": [[105, 5, 10]], "color": "#ffff00"}},
+    ]);
+    run(&mut s, script);
+    for params in [json!({}), json!({"structure": "products"})] {
+        let mut asked = params.clone();
+        asked["identification_colors"] = json!(true);
+        let (off, _) = step_text(&mut s, "file.export_step", params);
+        let (on, _) = step_text(&mut s, "file.export_step", asked);
+        let (finish, marked) = (read_bodies(&off), read_bodies(&on));
+        assert_eq!(finish.len(), 2);
+        assert_eq!(finish[0].areas(BLUE).len(), finish[0].faces.len(), "{:?}", finish[0]);
+        // The floor without the slot, three whole walls and the two pieces of the fourth.
+        assert_eq!(marked[0].areas(RED), ["180.0", "32.0", "32.0", "40.0", "40.0", "80.0"], "{:?}", marked[0]);
+        assert_eq!(marked[0].areas(BLUE).len(), finish[0].faces.len() - 6, "{:?}", marked[0]);
+        assert_eq!(marked[0].color, BLUE);
+        assert_eq!(marked[1], finish[1], "the second body");
+        assert_eq!((marked[1].color, marked[1].areas(Some([255, 255, 0])).len()), (Some([0, 255, 0]), 1));
+        assert_eq!(marked[0].volume, finish[0].volume);
+        assert_eq!(shape_records(&on), shape_records(&off));
+    }
+
+    // What an imported file painted stays under a mark on another body, and lies under one on its own.
+    let (file, _) = step_text(&mut s, "file.export_step", json!({}));
+    let path = own_path("painted.step");
+    std::fs::write(&path, file).unwrap();
+    let mut s = crate::session();
+    s.execute("doc.open", &json!({"path": path})).unwrap();
+    remove_own(&path);
+    let names: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+    let [plate, second] = ["Plate", "Second"].map(|end| names.iter().find(|name| name.contains(end)).unwrap().clone());
+    s.execute("appearance.identification_color", &json!({"body": plate, "color": "#ff0000"})).unwrap();
+    let marked = read_bodies(&step_text(&mut s, "file.export_step", json!({"identification_colors": true})).0);
+    assert_eq!(marked[0].areas(RED).len(), marked[0].faces.len());
+    assert_eq!((marked[1].color, marked[1].areas(Some([255, 255, 0])).len()), (Some([0, 255, 0]), 1));
+    s.execute("appearance.identification_color", &json!({"body": second, "color": "#ff0000"})).unwrap();
+    let marked = read_bodies(&step_text(&mut s, "file.export_step", json!({"identification_colors": true})).0);
+    assert_eq!(marked[1].areas(RED).len(), 6, "{:?}", marked[1]);
+}
+
+/// #45755: a part placed twice is marked at both placements and stays one part in the file. The
+/// mark of a feature wins over its body's, that over the component's and the assembly's, unless
+/// one of those shows one color. The colours Component Colors picks by itself are not written.
+#[test]
+fn a_step_assembly_has_the_marks_of_its_parts_at_every_placement() {
+    let mut s = crate::session();
+    let assembly = s.execute("component.create", &json!({"name": "Assembly"})).unwrap()["component"].as_u64().unwrap();
+    let part = s.execute("component.create", &json!({"name": "Part", "grounded": false})).unwrap();
+    let part = part["component"].as_u64().unwrap();
+    let script = json!([
+        {"command": "solid.box", "params": {"length": 40, "width": 30, "height": 10, "body_name": "Plate"}},
+        {"command": "appearance.assign", "params": {"bodies": ["Plate"], "color": "#124578"}},
+        {"command": "solid.box", "params": {"length": 20, "width": 10, "height": 4, "corner": [10, 10, 6], "operation": "cut", "targets": ["Plate"]}},
+    ]);
+    run(&mut s, script);
+    let pocket = s.doc.features.last().unwrap().id;
+    s.execute("occurrence.copy", &json!({"component": part, "translate": [0, 100, 0]})).unwrap();
+    s.execute("inspect.colored_components", &json!({"enabled": true})).unwrap();
+    let on = json!({"identification_colors": true});
+
+    let (off, _) = step_text(&mut s, "file.export_step", json!({}));
+    let (automatic, reply) = step_text(&mut s, "file.export_step", on.clone());
+    assert_eq!(automatic, off, "no automatic colour is written");
+    assert!(reply["warnings"].to_string().contains("nothing in the design has an identification color"), "{reply}");
+    assert!(step_text(&mut s, "file.export", on.clone()).1["warnings"].to_string().contains("identification color"));
+
+    let (grey, green, body) = (Some([1, 2, 3]), Some([0, 255, 0]), Some([9, 9, 9]));
+    // Each mark given on top of those before it, and then the colour of the body and of the pocket.
+    for (mark, shown, floor) in [
+        (json!({"component": assembly, "color": [1, 2, 3]}), grey, grey),
+        (json!({"component": part, "color": [0, 255, 0]}), green, green),
+        (json!({"feature": pocket, "color": "#ff0000"}), green, RED),
+        (json!({"body": "Plate", "color": [9, 9, 9]}), body, RED),
+        (json!({"component": assembly, "color": [1, 2, 3], "uniform": true}), grey, grey),
+    ] {
+        let name = s.world_state().unwrap().bodies[0].name.clone();
+        let mark = if mark.get("body").is_some() { json!({"body": name, "color": mark["color"]}) } else { mark };
+        s.execute("appearance.identification_color", &mark).unwrap();
+        let plain = step_text(&mut s, "file.export_step", json!({})).0;
+        assert_eq!(plain, off, "{mark}");
+        for params in [json!({}), json!({"structure": "products"}), json!({"bodies": [name]})] {
+            let mut asked = params.clone();
+            asked["identification_colors"] = json!(true);
+            let finish = step_text(&mut s, "file.export_step", params.clone()).0;
+            let text = step_text(&mut s, "file.export_step", asked).0;
+            assert_eq!(shape_records(&text), shape_records(&finish), "{mark} {params}");
+            let (read, unmarked) = (read_bodies(&text), read_bodies(&finish));
+            assert_eq!(read.len(), if params.get("bodies").is_some() { 1 } else { 2 });
+            for (one, before) in read.iter().zip(&unmarked) {
+                assert_eq!((&one.name, &one.volume), (&before.name, &before.volume));
+                assert_eq!(before.areas(BLUE).len(), before.faces.len());
+                assert_eq!(one.color, shown, "{mark} {params}");
+                let pocket_faces = one.areas(floor).len();
+                assert_eq!(pocket_faces, if floor == shown { one.faces.len() } else { 5 }, "{mark} {params}: {one:?}");
+            }
+        }
+        if mark.get("component") == Some(&json!(part)) {
+            assert_eq!(off.matches("MANIFOLD_SOLID_BREP(").count(), 1, "one part, placed twice");
+        }
+    }
+}
+
+/// #45755: a marked face is as see-through as its body, and so is a marked body as its finish.
+#[test]
+fn identification_colors_in_a_step_file_keep_the_bodys_opacity() {
+    let mut s = crate::session();
+    let script = json!([
+        {"command": "solid.box", "params": {"length": 40, "width": 30, "height": 10, "body_name": "Pane"}},
+        {"command": "appearance.assign", "params": {"bodies": ["Pane"], "color": "#124578", "opacity": 0.5}},
+        {"command": "solid.hole", "params": {"position": [20, 15, 10], "diameter": 8, "depth": 3}},
+    ]);
+    run(&mut s, script);
+    let hole = s.doc.features.last().unwrap().id;
+    for (mark, colours) in [(json!({"feature": hole, "color": "#ff0000"}), 2), (json!({"body": "Pane", "color": "#00ff00"}), 2)] {
+        s.execute("appearance.identification_color", &mark).unwrap();
+        let (text, _) = step_text(&mut s, "file.export_step", json!({"identification_colors": true}));
+        assert_eq!(text.matches("COLOUR_RGB(").count(), colours, "{mark}: {text}");
+        let read = step_import(&text).unwrap();
+        let paint = read.bodies[0].body.paint().unwrap();
+        assert!((paint.opacity - 0.5).abs() < 1e-3, "{paint:?}");
+        assert_eq!(paint.faces.len(), 2, "the floor and the wall of the hole");
+        assert!(paint.faces.iter().all(|face| (face.opacity - 0.5).abs() < 1e-3 && face.color == [1.0, 0.0, 0.0]), "{paint:?}");
+    }
+}
+
+/// #45755: a format or writer without the option refuses it, and no file is written.
+#[test]
+fn identification_colors_are_refused_where_they_are_not_written() {
+    let mut s = crate::session();
+    run(&mut s, json!([{"command": "solid.box", "params": {"length": 40, "width": 30, "height": 10}}]));
+    for (command, name, more, why) in [
+        ("file.export", "a.stl", json!({"identification_colors": true}), "is for STEP"),
+        ("file.export", "a.igs", json!({"identification_colors": true}), "is for STEP"),
+        ("file.export", "a.step", json!({"identification_colors": true, "writer": "cadmpeg"}), "own STEP writer"),
+        ("file.export", "a.step", json!({"identification_colors": "yes"}), "must be true or false"),
+        ("file.export_step", "a.step", json!({"identification_colors": 1}), "must be true or false"),
+    ] {
+        let path = own_path(name);
+        let mut params = more.clone();
+        params["path"] = json!(path);
+        let error = s.execute(command, &params).unwrap_err().to_string();
+        assert!(error.contains(why), "{command} {more}: {error}");
+        assert!(!std::path::Path::new(&path).exists());
+        remove_own(&path);
+    }
+    let path = own_path("a.stl");
+    s.execute("file.export", &json!({"path": path, "identification_colors": false})).unwrap();
+    remove_own(&path);
+}

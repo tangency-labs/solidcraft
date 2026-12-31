@@ -803,6 +803,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 edition: usize,
                 /// Write the curves of the visible sketches beside the bodies.
                 sketch_curves: bool,
+                /// Write the identification colours as the colours of what they mark.
+                identification_colors: bool,
             },
             IgesExport {
                 /// Write the curves of the visible sketches beside the bodies.
@@ -12160,8 +12162,8 @@ pub(crate) fn run_dialog(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
             return Err(tr!(app, "a file operation is in progress").to_string());
         }
         match d.kind {
-            Kind::StepExport { named_selections, pmi, edition, sketch_curves } => {
-                crate::toolbar::export_step(app, named_selections, pmi, edition, sketch_curves);
+            Kind::StepExport { named_selections, pmi, edition, sketch_curves, identification_colors } => {
+                crate::toolbar::export_step(app, named_selections, pmi, edition, sketch_curves, identification_colors);
             }
             Kind::IgesExport { sketch_curves } => crate::toolbar::export_iges(app, sketch_curves),
             _ => {}

@@ -1,0 +1,47 @@
+{
+  "en": {
+    "step_export.identification_colors": "Use identification colors",
+    "step_export.identification_colors_help": "Writes the identification colors given to components, bodies and features as ordinary STEP colors, with SolidCraft’s own writer. The recipient sees them as the part’s own colors. Everything else keeps its usual appearance, and the design is not changed.",
+    "step_export.identification_colors_none": "This design has no identification colors. Right-click a body, feature or component and choose Identification Color to give it one."
+  },
+  "en-GB": {
+    "step_export.identification_colors": "Use identification colours",
+    "step_export.identification_colors_help": "Writes the identification colours given to components, bodies and features as ordinary STEP colours, with SolidCraft’s own writer. The recipient sees them as the part’s own colours. Everything else keeps its usual appearance, and the design is not changed.",
+    "step_export.identification_colors_none": "This design has no identification colours. Right-click a body, feature or component and choose Identification Colour to give it one."
+  },
+  "ar": {
+    "step_export.identification_colors": "استخدام ألوان التمييز",
+    "step_export.identification_colors_help": "يكتب ألوان التمييز المعيّنة للمكوّنات والأجسام والميزات كألوان STEP عادية باستخدام أداة الكتابة الخاصة بـ SolidCraft. يراها المستلم كألوان القطعة نفسها. يحتفظ كل ما عداها بمظهره المعتاد، ولا يتغير التصميم.",
+    "step_export.identification_colors_none": "لا يحتوي هذا التصميم على ألوان تمييز. انقر بزر الفأرة الأيمن على جسم أو ميزة أو مكوّن واختر «لون التمييز» لتعيين لون له."
+  },
+  "de": {
+    "step_export.identification_colors": "Kennfarben verwenden",
+    "step_export.identification_colors_help": "Schreibt die Kennfarben von Komponenten, Körpern und Features als normale STEP-Farben, mit dem eigenen Exportmodul von SolidCraft. Beim Empfänger erscheinen sie als Farben des Teils. Alles andere behält sein übliches Erscheinungsbild, und die Konstruktion bleibt unverändert.",
+    "step_export.identification_colors_none": "Diese Konstruktion hat keine Kennfarben. Klicken Sie mit der rechten Maustaste auf einen Körper, ein Feature oder eine Komponente und wählen Sie „Kennfarbe“, um eine zu vergeben."
+  },
+  "he": {
+    "step_export.identification_colors": "שימוש בצבעי זיהוי",
+    "step_export.identification_colors_help": "כותב את צבעי הזיהוי שניתנו לרכיבים, לגופים ולפיצ'רים כצבעי STEP רגילים, בעזרת הכותב של SolidCraft. הנמען רואה אותם כצבעי החלק עצמו. כל השאר שומר על המראה הרגיל שלו, והתכן אינו משתנה.",
+    "step_export.identification_colors_none": "אין בתכן הזה צבעי זיהוי. לחצו לחיצה ימנית על גוף, פיצ'ר או רכיב ובחרו ״צבע זיהוי״ כדי לתת לו צבע."
+  },
+  "ja": {
+    "step_export.identification_colors": "識別色を使用",
+    "step_export.identification_colors_help": "コンポーネント、ボディ、フィーチャーに設定した識別色を、SolidCraft 独自のライターで通常の STEP の色として書き込みます。受け取った側には部品そのものの色として表示されます。それ以外は通常の外観のままで、デザインは変更されません。",
+    "step_export.identification_colors_none": "このデザインには識別色がありません。ボディ、フィーチャー、またはコンポーネントを右クリックし、［識別色］を選択して設定してください。"
+  },
+  "ko": {
+    "step_export.identification_colors": "식별 색상 사용",
+    "step_export.identification_colors_help": "구성 요소, 바디, 피처에 지정한 식별 색상을 SolidCraft 자체 작성기로 일반 STEP 색상으로 기록합니다. 받는 사람에게는 부품 자체의 색상으로 표시됩니다. 나머지는 평소 외관을 유지하며 디자인은 변경되지 않습니다.",
+    "step_export.identification_colors_none": "이 디자인에는 식별 색상이 없습니다. 바디, 피처 또는 구성 요소를 마우스 오른쪽 버튼으로 클릭하고 식별 색상을 선택하여 지정하세요."
+  },
+  "vi": {
+    "step_export.identification_colors": "Dùng màu nhận dạng",
+    "step_export.identification_colors_help": "Ghi màu nhận dạng đã gán cho cụm chi tiết, thân khối và tính năng thành màu STEP thông thường, bằng trình ghi riêng của SolidCraft. Người nhận sẽ thấy chúng như màu của chính chi tiết. Mọi thứ khác giữ vẻ ngoài thường lệ và thiết kế không thay đổi.",
+    "step_export.identification_colors_none": "Thiết kế này không có màu nhận dạng. Nhấp chuột phải vào một thân khối, tính năng hoặc cụm chi tiết rồi chọn Màu nhận dạng để gán màu."
+  },
+  "zh": {
+    "step_export.identification_colors": "使用标识颜色",
+    "step_export.identification_colors_help": "使用 SolidCraft 自带的写入器，将为组件、实体和特征指定的标识颜色写为普通 STEP 颜色。接收方会将其视为零件本身的颜色。其他部分保持原有外观，设计不会改变。",
+    "step_export.identification_colors_none": "此设计没有标识颜色。右键单击实体、特征或组件，然后选择“标识颜色”进行指定。"
+  }
+}

@@ -29,7 +29,7 @@ pub(super) static KIND: WriteKind = WriteKind {
     reply: "Step",
     label: "STEP",
     extension: "step",
-    takes: &["instance_suffix", "sketch_curves", "stamp", "visible_only", "writer"],
+    takes: &["identification_colors", "instance_suffix", "sketch_curves", "stamp", "visible_only", "writer"],
     thumbnail: false,
     writer: &Writer,
     cadmpeg: Some(Cadmpeg::Step),

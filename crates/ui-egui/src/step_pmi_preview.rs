@@ -41,8 +41,8 @@ impl Asked {
     /// The run STEP options needs now: none without the dialog or with the PMI left out.
     fn of(app: &SolveApp) -> Option<Self> {
         let Some(Kind::StepExport { named_selections, pmi: true, sketch_curves, .. }) = app.dialog.as_ref().map(|d| &d.kind) else { return None };
-        // The edition declared changes nothing the file holds.
-        let options = StepOptions::of(app, *named_selections, true, 0, *sketch_curves);
+        // The edition declared changes nothing the file holds, and colours change no PMI.
+        let options = StepOptions::of(app, *named_selections, true, 0, *sketch_curves, false);
         Some(Self { session: app.session.uid, revision: app.session.revision, options, language: app.preferences.language.clone() })
     }
 }

@@ -1039,7 +1039,11 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
         }
         "export_step_options" => {
             let pmi = step_pmi_default(app);
-            export_options(app, "step", crate::dialogs::Kind::StepExport { named_selections: false, pmi, edition: 0, sketch_curves: false });
+            export_options(
+                app,
+                "step",
+                crate::dialogs::Kind::StepExport { named_selections: false, pmi, edition: 0, sketch_curves: false, identification_colors: false },
+            );
         }
         "export_iges_options" => export_options(app, "igs", crate::dialogs::Kind::IgesExport { sketch_curves: false }),
         "export_iges" => FileAction::Export("igs").run(app),
@@ -1361,13 +1365,14 @@ pub(crate) struct StepOptions {
     visible_only: bool,
     instance_suffix: bool,
     sketch_curves: bool,
+    identification_colors: bool,
 }
 
 impl StepOptions {
     /// The dialog's choices with the preferences every STEP export follows.
-    pub(crate) fn of(app: &SolveApp, named_selections: bool, pmi: bool, edition: usize, sketch_curves: bool) -> Self {
+    pub(crate) fn of(app: &SolveApp, named_selections: bool, pmi: bool, edition: usize, sketch_curves: bool, identification_colors: bool) -> Self {
         let (visible_only, instance_suffix) = (app.preferences.export_visible_only, app.preferences.step_export_instance_suffix);
-        Self { named_selections, pmi, edition, visible_only, instance_suffix, sketch_curves }
+        Self { named_selections, pmi, edition, visible_only, instance_suffix, sketch_curves, identification_colors }
     }
 
     /// `file.export_step`'s parameters for the design of `session`, without the path.
@@ -1378,6 +1383,9 @@ impl StepOptions {
         }
         if self.sketch_curves {
             params["sketch_curves"] = json!(true);
+        }
+        if self.identification_colors {
+            params["identification_colors"] = json!(true);
         }
         if self.named_selections {
             params["named_selections"] = json!(true);
@@ -1411,16 +1419,17 @@ fn export_options(app: &mut SolveApp, ext: &'static str, kind: crate::dialogs::K
 }
 
 /// Only SolidCraft's STEP writer supports named faces and GD&T, both in a flat file, a later
-/// AP242 `edition` (an index into [`STEP_EDITIONS`]) and the curves of sketches. Leave the user's
-/// usual writer and assembly structure alone when the options are as they start.
-pub(crate) fn export_step(app: &mut SolveApp, named_selections: bool, pmi: bool, edition: usize, sketch_curves: bool) {
-    if !named_selections && !pmi && edition == 0 && !sketch_curves {
+/// AP242 `edition` (an index into [`STEP_EDITIONS`]), the curves of sketches and the identification
+/// colours. Leave the user's usual writer and assembly structure alone when the options are as they
+/// start.
+pub(crate) fn export_step(app: &mut SolveApp, named_selections: bool, pmi: bool, edition: usize, sketch_curves: bool, identification_colors: bool) {
+    if !named_selections && !pmi && edition == 0 && !sketch_curves && !identification_colors {
         return export_as(app, "step", None);
     }
     let name = export_filename(app, "step");
     app.pick_save(&name, &["step"], move |app, path| {
         if let Some(path) = path {
-            let params = StepOptions::of(app, named_selections, pmi, edition, sketch_curves).params(&app.session);
+            let params = StepOptions::of(app, named_selections, pmi, edition, sketch_curves, identification_colors).params(&app.session);
             crate::file_load::export_command(app, &path, "file.export_step", params, true, crate::file_load::ExportReport::File);
         }
     });
@@ -4944,6 +4953,42 @@ mod header_report_tests {
             let text = export(&mut h, "export_step_options", Some(edition));
             assert!(text.contains(declared) && text.contains("MANIFOLD_SOLID_BREP("), "{edition}: {text}");
         }
+    }
+
+    /// #45755: STEP options › Use identification colors is greyed out until something has one, starts
+    /// off each time and writes the marks when ticked, with the writer that has them also when
+    /// exports go through cadmpeg.
+    #[test]
+    fn step_options_write_the_identification_colors_only_when_ticked() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let target = h.dir.join("box.step").to_string_lossy().into_owned();
+        let chosen = target.clone();
+        h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(chosen.clone())))));
+        h.app.run("solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Box"})).unwrap();
+        h.app.run("appearance.assign", json!({"bodies":["Box"],"color":"#124578"})).unwrap();
+        let export = |h: &mut crate::scenario::Harness, tick: bool| {
+            run_file_row(&mut h.app, "export_step_options");
+            h.frames(3);
+            if tick {
+                h.step(&json!({"click":{"handle":"dialog:step:identification_colors"}})).unwrap();
+            }
+            h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+            h.frames(3);
+            h.settle();
+            std::fs::read_to_string(&target).unwrap()
+        };
+        let red = |text: &str| text.contains("1.,0.,0.") && text.contains("COLOUR_RGB(");
+        let plain = export(&mut h, false);
+        assert_eq!(export(&mut h, true), plain, "greyed out: a click leaves it off");
+        h.app.run("appearance.identification_color", json!({"body":"Box","color":"#ff0000"})).unwrap();
+        assert_eq!(export(&mut h, false), plain, "a mark alone changes nothing");
+        let marked = export(&mut h, true);
+        let colours = |text: &str| text.lines().filter(|line| line.contains("COLOUR_RGB(")).map(str::to_owned).collect::<Vec<_>>();
+        assert!(colours(&marked) != colours(&plain) && colours(&marked).iter().all(|line| red(line)), "{:?}", colours(&marked));
+        assert_eq!(export(&mut h, false), plain, "it starts off each time");
+        h.app.preferences.cadmpeg_export = true;
+        assert_eq!(export(&mut h, true), marked);
     }
 
     /// #40200: STEP options and IGES options › Sketch curves starts off, and the file is then the one
