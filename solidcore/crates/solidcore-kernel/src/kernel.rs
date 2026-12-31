@@ -223,7 +223,7 @@ impl PoleReadings {
 /// not compile, nor does a number that is not a single bit ([`Note::ALL`]). Notes last as long as
 /// one operation and are saved nowhere.
 ///
-/// Changes under way have taken numbers up to `1 << 27`: a new note takes `1 << 28` or above.
+/// Changes under way have taken numbers up to `1 << 28`: a new note takes `1 << 29` or above.
 #[derive(Clone, Copy, Debug)]
 #[repr(u32)]
 enum Note {
@@ -288,11 +288,13 @@ enum Note {
     /// Two points were a little farther apart than their tolerances, or one farther off a surface
     /// than its own ([`ContactReadings::points_by_tolerance`]).
     PointPastTolerance = 1 << 27,
+    /// An edge was left whole at a vertex beside its end (#41625).
+    LeftWhole = 1 << 28,
 }
 
 impl Note {
     /// Every note, for the check below: a new one is listed here too.
-    const ALL: [Self; 28] = [
+    const ALL: [Self; 29] = [
         Self::Coincident,
         Self::Touching,
         Self::Exact,
@@ -321,6 +323,7 @@ impl Note {
         Self::WallsOwnCurve,
         Self::BandPiece,
         Self::PointPastTolerance,
+        Self::LeftWhole,
     ];
 }
 
@@ -493,6 +496,8 @@ pub struct ContactReadings {
     traces_turned_walls: bool,
     /// Whether the pieces of a thin band are left to the radial sectors ([`Self::by_sectors`]).
     by_sectors: bool,
+    /// Whether an edge is split beside its end ([`Self::splitting_beside_ends`]).
+    split_beside_ends: bool,
 }
 
 /// Whether an edge's two crossings of a face it grazes share a vertex wherever one vertex can hold
@@ -1254,6 +1259,39 @@ impl ContactReadings {
     #[must_use]
     pub fn left_a_loose_edge(&self) -> bool {
         self.loose_edges.left.load(Ordering::Relaxed)
+    }
+}
+
+/// Whether a boolean splits an edge where another edge crosses it at a vertex that stands beside its
+/// end, more than the tolerance and less than ten times the tolerance away (not upstream,
+/// tangency-labs/solidcraft#41625). Left whole, the edge runs on past a vertex other edges end at,
+/// and a boolean may be refused for it; another may build only so.
+impl ContactReadings {
+    /// These readings with an edge split also where another edge crosses it at a vertex that stands
+    /// beside its end, within ten times the tolerance of it. They note into the same record.
+    #[must_use]
+    pub fn splitting_beside_ends(&self) -> Self {
+        Self {
+            split_beside_ends: true,
+            ..self.clone()
+        }
+    }
+
+    /// Whether an edge that such a vertex stands on is split there
+    /// ([`Self::splitting_beside_ends`]); where it is not, that is noted
+    /// ([`Self::left_whole_beside_end`]).
+    pub(crate) fn splits_beside_end(&self) -> bool {
+        if !self.split_beside_ends {
+            self.keep(Note::LeftWhole);
+        }
+        self.split_beside_ends
+    }
+
+    /// Whether an edge was left whole that [`Self::splitting_beside_ends`] splits, so an operation
+    /// that failed with these may succeed with those.
+    #[must_use]
+    pub fn left_whole_beside_end(&self) -> bool {
+        self.has(Note::LeftWhole)
     }
 }
 
@@ -5592,10 +5630,11 @@ mod tests {
                     readings.along_in_part(),
                     readings.had_line_beside(),
                     readings.took_a_walls_own_curve(),
+                    readings.left_whole_beside_end(),
                 ],
             )
         };
-        let none = [false; 8];
+        let none = [false; 9];
         assert_eq!(read(|_| ()), (vec![], none));
         assert_eq!(
             read(|r| r.note(true)),
@@ -5607,7 +5646,7 @@ mod tests {
         );
         let one_patch = ContactReadings::default().one_patch();
         assert!(one_patch.takes_one_patch() && !one_patch.touched_along_a_strip());
-        let taken: [Take; 8] = [
+        let taken: [Take; 9] = [
             ContactReadings::note_exact,
             ContactReadings::note_pair_turned,
             ContactReadings::note_hook_in_doubt,
@@ -5619,6 +5658,7 @@ mod tests {
             },
             ContactReadings::note_line_beside,
             ContactReadings::note_walls_own_curve,
+            |r| assert!(!r.splits_beside_end()),
         ];
         for (at, take) in taken.into_iter().enumerate() {
             let mut alone = none;

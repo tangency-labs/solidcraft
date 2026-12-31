@@ -1029,6 +1029,16 @@ along a slab's edge at 5° and a rod/round curve across it at 40° end 9.3e-5 ap
 point (1e-5 / sin 5° = 1.1e-4). The two crossings of the sphere's circles by the box edge, 1.5e-4
 apart, are crossed at sines of 0.26 and more: 3.9e-5 each, two points.
 
+Two proto vertices can stand nearer each other than an edge is split from its end: a split keeps ten
+times the edge definition's tolerance (5e-5 where that is 5e-6) from either end, so as not to leave
+scraps. A cylinder as wide as a bar, its axis 3e-5 below the bar's top, touches the bar's side that
+far below the corner its circle runs on to: other edges end there, and the circle was left whole. The
+cut and the intersection were refused, and the join failed its check. Such an edge is noted, and an
+operation whose answer does not stand is done again with it split there
+(`ContactReadings::splitting_beside_ends`, tried by `settling_splits` in solidcore-ops). It is not
+split so at first: a boolean that stands with the edge whole keeps its answer. An overlap that ends
+that near an edge's end is still refused.
+
 A self-loop that runs from a corner, where a line edge of each operand cross, to a point not proved
 apart from it is that corner. A bar goes through a slab's lower edge, which is rounded at r = 8. The
 bar's own lower edge is chamfered, and the two undersides lie on one plane. The round meets the

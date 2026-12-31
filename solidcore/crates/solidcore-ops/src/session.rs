@@ -1226,10 +1226,13 @@ pub fn noting_grazes<T>(attempt: impl FnOnce() -> T) -> (T, bool) {
 /// tolerance ([`ContactReadings::on_loose_edges`]): an edge read from a file can lie 0.04 beside its
 /// face, and two bodies' walls can run a hair apart. Then it is tried without the crossings of two
 /// faces that run beside an edge both bodies share, where there were some
-/// ([`ContactReadings::without_lines_beside`], tangency-labs/solidcraft#41733).
-/// Before both, it is tried with the sections of turned spline walls traced where one was taken as
-/// the wall's own curve ([`ContactReadings::tracing_turned_walls`], tangency-labs/solidcraft#41915).
-/// In a later try of the operation ([`trying_again`]) none of the three is tried again.
+/// ([`ContactReadings::without_lines_beside`], tangency-labs/solidcraft#41733), and then with an edge
+/// split at a vertex that stands beside its end, where one was left whole there
+/// ([`ContactReadings::splitting_beside_ends`], tangency-labs/solidcraft#41625): a cylinder can touch
+/// a bar's side a few tolerances below the bar's top edge.
+/// Before all three, it is tried with the sections of turned spline walls traced where one was taken
+/// as the wall's own curve ([`ContactReadings::tracing_turned_walls`], tangency-labs/solidcraft#41915).
+/// In a later try of the operation ([`trying_again`]) none of the four is tried again.
 ///
 /// An answer that still does not stand is tried with a flat face and a cylinder's face apart where
 /// they were taken as coincident and only stay together along a strip
@@ -1247,9 +1250,9 @@ pub fn noting_grazes<T>(attempt: impl FnOnce() -> T) -> (T, bool) {
 /// tangency-labs/solidcraft#40612). That comes last of these, as it leaves out a thin wedge that
 /// another of them may keep; tries that callers make around this one come after it. It is not tried in a later try either.
 ///
-/// `stands` and `whole` are asked only where a contact was in doubt, an edge was split so, a
-/// vertex was moved so, such a crossing was kept, two faces were taken so, a point was so, two faces
-/// touched so or a wall's own curve was taken.
+/// `stands` and `whole` are asked only where a contact was in doubt, an edge was split so or left
+/// whole so, a vertex was moved so, such a crossing was kept, two faces were taken so, a point was
+/// so, two faces touched so or a wall's own curve was taken.
 /// Both are to be `true` for stopped work, which is then passed on and not tried again.
 pub fn settling_splits<T>(
     attempt: impl FnMut() -> T,
@@ -1276,6 +1279,7 @@ pub fn settling_splits_held<T>(
     let past = Cell::new(false);
     let strip = Cell::new(false);
     let own_curve = Cell::new(false);
+    let left_whole = Cell::new(false);
     let first = settling_contacts_held(
         || {
             let answer = attempt();
@@ -1288,6 +1292,7 @@ pub fn settling_splits_held<T>(
                 past.set(past.get() || readings.point_past_tolerance());
                 strip.set(strip.get() || readings.touched_along_a_strip());
                 own_curve.set(own_curve.get() || readings.took_a_walls_own_curve());
+                left_whole.set(left_whole.get() || readings.left_whole_beside_end());
             });
             answer
         },
@@ -1299,6 +1304,7 @@ pub fn settling_splits_held<T>(
         &split,
         &left_edge,
         &line_beside,
+        &left_whole,
         &in_part,
         &past,
         &strip,
@@ -1340,6 +1346,7 @@ pub fn settling_splits_held<T>(
         ),
         (left_edge.get(), ContactReadings::on_loose_edges),
         (line_beside.get(), ContactReadings::without_lines_beside),
+        (left_whole.get(), ContactReadings::splitting_beside_ends),
     ];
     for (noted, readings) in last {
         if noted && !stood && !TRYING_AGAIN.with(Cell::get) && !grazes().are_shared() {
