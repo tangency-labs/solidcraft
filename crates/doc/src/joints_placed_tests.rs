@@ -593,6 +593,8 @@ thread_local! {
     pub(super) static PASSES: Cell<usize> = const { Cell::new(0) };
     /// How many lookups the walks of `occurrence_worlds` made in them, without poses.
     pub(super) static PROBES: Cell<usize> = const { Cell::new(0) };
+    /// How many occurrences were put in lists made to look occurrences up by id or component.
+    pub(super) static INDEXED: Cell<usize> = const { Cell::new(0) };
 }
 
 struct Rng(u64);
@@ -736,8 +738,8 @@ fn old_comparisons(doc: &Document) -> usize {
     old
 }
 
-/// The steps `occurrence_worlds` takes for `doc`, counted as it runs: one for each occurrence it
-/// puts in its lookups, then one for each lookup its walks make.
+/// The steps `occurrence_worlds` takes for `doc`, counted as it runs: one for each occurrence its
+/// lookups are made of, then one for each lookup its walks make.
 fn new_steps(doc: &Document) -> usize {
     PASSES.with(|passes| passes.set(0));
     PROBES.with(|probes| probes.set(0));
@@ -766,7 +768,7 @@ fn the_design_is_searched_once_and_the_steps_drop_by_a_large_factor() {
     let doc = three_levels(1000);
     worlds_same_as_old(&doc);
     let (old, new) = (old_comparisons(&doc), new_steps(&doc));
-    // One step for each occurrence put in the lookups, then one lookup for each of its 1, 2 or 3
+    // One step for each occurrence the lookups are made of, then one lookup for each of its 1, 2 or 3
     // levels.
     assert_eq!(new, 1000 + 20 + 2 * 100 + 3 * 880);
     assert!(old > 100 * new, "{old} steps before, {new} after");
@@ -907,4 +909,47 @@ fn a_drive_step_without_pattern_copies_looks_at_no_occurrence_for_their_sources(
         VISITED.with(Cell::get)
     };
     assert_eq!([10, 1000].map(looked), [0, 0]);
+}
+
+/// A solve and the list of where every part is look up the occurrences they need in the design's
+/// own list: they put none in a list of their own, however many parts stand beside the moving ones.
+#[test]
+fn a_drive_step_makes_no_list_of_the_parts_that_do_not_move() {
+    let indexed = |idle: u64| {
+        let mut doc = hinge_beside(idle);
+        INDEXED.with(|indexed| indexed.set(0));
+        drive_step(&mut doc, 0.25);
+        occurrence_worlds(&doc);
+        INDEXED.with(Cell::get)
+    };
+    assert_eq!([10, 1000].map(indexed), [0, 0]);
+}
+
+/// The lookups find what a search of the design finds: the first occurrence with an id, the first
+/// of a component, or none, in designs in order of id and in any other, with ids and components
+/// that come twice.
+#[test]
+fn the_lookups_find_the_first_a_search_of_the_design_finds() {
+    let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+    let mut in_order = 0;
+    for round in 0..600 {
+        let mut doc = random_design(&mut rng, true, false);
+        match round % 3 {
+            0 => doc.occurrences.sort_by_key(|o| o.id),
+            1 => (1..doc.occurrences.len()).for_each(|i| doc.occurrences.swap(i, rng.below(i as u64 + 1) as usize)),
+            _ => {}
+        }
+        let index = Index::of(&doc);
+        in_order += usize::from(index.ids.sorted.is_none());
+        let same = |found: Option<&Occurrence>, searched: Option<&Occurrence>| match (found, searched) {
+            (Some(found), Some(searched)) => std::ptr::eq(found, searched),
+            (found, searched) => found.is_none() && searched.is_none(),
+        };
+        for key in (0..=45).chain([100, u64::MAX]) {
+            assert!(same(index.at(key), doc.occurrences.iter().find(|o| o.id == key)), "round {round}, id {key}");
+            assert!(same(index.first(key), doc.occurrence_of(key)), "round {round}, component {key}");
+        }
+        worlds_same_as_old(&doc);
+    }
+    assert!((200..600).contains(&in_order), "{in_order} of 600 in order of id");
 }
