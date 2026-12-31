@@ -102,18 +102,43 @@ fn free_rect_search(view: Rect, obstacles: &[Rect]) -> Rect {
     best
 }
 
+/// The view navigator to place: its type, and the corner and size its menu sets.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Navigator {
+    pub style: crate::prefs::NavigatorStyle,
+    pub position: crate::prefs::NavigatorPosition,
+    pub size: crate::prefs::NavigatorSize,
+}
+
+impl Navigator {
+    /// The side of the square kept for it.
+    pub(crate) fn extent(self) -> f32 {
+        super::viewport::axis_view_size(self.style, self.size)
+    }
+
+    /// The next smaller one, where this one has no room.
+    fn smaller(self) -> Option<Self> {
+        self.size.smaller().map(|size| Self { size, ..self })
+    }
+
+    /// At Normal size in the top right corner.
+    #[cfg(test)]
+    pub(crate) fn normal(style: crate::prefs::NavigatorStyle) -> Self {
+        Self { style, position: Default::default(), size: Default::default() }
+    }
+}
+
 impl Layout {
     /// Place independent controls within the whole contour. No placement step
     /// changes camera state or reduces the rendering/picking domain.
     pub(crate) fn host_at(
         viewport: Rect,
         usable: &crate::panel_runtime::HostUsableRegion,
-        style: crate::prefs::NavigatorStyle,
-        position: crate::prefs::NavigatorPosition,
+        navigator: Navigator,
         corner: egui::Vec2,
         navigation: Rect,
     ) -> Self {
-        Self::host_with_axis_at(viewport, usable, style, position, corner, navigation, true)
+        Self::host_with_axis_at(viewport, usable, navigator, corner, navigation, true)
     }
 
     #[cfg(test)]
@@ -125,19 +150,18 @@ impl Layout {
         navigation: Rect,
         show_axis: bool,
     ) -> Self {
-        Self::host_with_axis_at(viewport, usable, style, crate::prefs::NavigatorPosition::TopRight, corner, navigation, show_axis)
+        Self::host_with_axis_at(viewport, usable, Navigator::normal(style), corner, navigation, show_axis)
     }
 
     pub(crate) fn host_with_axis_at(
         viewport: Rect,
         usable: &crate::panel_runtime::HostUsableRegion,
-        style: crate::prefs::NavigatorStyle,
-        position: crate::prefs::NavigatorPosition,
+        navigator: Navigator,
         corner: egui::Vec2,
         navigation: Rect,
         show_axis: bool,
     ) -> Self {
-        Self::host_impl(viewport, usable, style, position, corner, navigation, show_axis, None)
+        Self::host_impl(viewport, usable, navigator, corner, navigation, show_axis, None)
     }
 
     #[cfg(test)]
@@ -149,27 +173,24 @@ impl Layout {
         navigation: Rect,
         show_axis: bool,
     ) -> Self {
-        Self::host_with_retained_confirm_at(viewport, usable, style, crate::prefs::NavigatorPosition::TopRight, confirm, navigation, show_axis)
+        Self::host_with_retained_confirm_at(viewport, usable, Navigator::normal(style), confirm, navigation, show_axis)
     }
 
     pub(crate) fn host_with_retained_confirm_at(
         viewport: Rect,
         usable: &crate::panel_runtime::HostUsableRegion,
-        style: crate::prefs::NavigatorStyle,
-        position: crate::prefs::NavigatorPosition,
+        navigator: Navigator,
         confirm: Rect,
         navigation: Rect,
         show_axis: bool,
     ) -> Self {
-        Self::host_impl(viewport, usable, style, position, egui::Vec2::ZERO, navigation, show_axis, Some(confirm))
+        Self::host_impl(viewport, usable, navigator, egui::Vec2::ZERO, navigation, show_axis, Some(confirm))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn host_impl(
         viewport: Rect,
         usable: &crate::panel_runtime::HostUsableRegion,
-        style: crate::prefs::NavigatorStyle,
-        position: crate::prefs::NavigatorPosition,
+        navigator: Navigator,
         corner: egui::Vec2,
         navigation: Rect,
         show_axis: bool,
@@ -206,8 +227,8 @@ impl Layout {
             obstacles.push(logical_rect(confirm));
         }
         let before_axis = resolve_usable_region(usable.domain, &obstacles).ok();
-        let extent = super::viewport::axis_view_size(style);
-        let preferred_center = match position {
+        let extent = navigator.extent();
+        let preferred_center = match navigator.position {
             NavigatorPosition::TopLeft => Point { x: viewport.left() + extent / 2.0 + clearance, y: viewport.top() + extent / 2.0 + clearance },
             NavigatorPosition::TopRight => Point { x: viewport.right() - extent / 2.0 - clearance, y: viewport.top() + extent / 2.0 + clearance },
             NavigatorPosition::BottomLeft => Point { x: viewport.left() + extent / 2.0 + clearance, y: viewport.bottom() - extent / 2.0 - clearance },
@@ -221,6 +242,12 @@ impl Layout {
             .and_then(|region| region.place_footprint(Size { width: extent, height: extent }, preferred_center, clearance))
             .map(egui_rect)
             .unwrap_or(Rect::NOTHING);
+        if show_axis
+            && !axis_view.is_positive()
+            && let Some(smaller) = navigator.smaller()
+        {
+            return Self::host_impl(viewport, usable, smaller, corner, navigation, show_axis, retained_confirm);
+        }
         if axis_view.is_positive() {
             obstacles.push(logical_rect(axis_view));
         }
@@ -307,21 +334,20 @@ impl Layout {
         corner: egui::Vec2,
         navigation: Rect,
     ) -> Self {
-        Self::with_content_at(viewport, content, docks, scale, style, crate::prefs::NavigatorPosition::TopRight, corner, navigation)
+        Self::with_content_at(viewport, content, docks, scale, Navigator::normal(style), corner, navigation)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn with_content_at(
         viewport: Rect,
         content: Rect,
         docks: &[Rect],
         scale: f32,
-        style: crate::prefs::NavigatorStyle,
-        position: crate::prefs::NavigatorPosition,
+        navigator: Navigator,
         corner: egui::Vec2,
         navigation: Rect,
     ) -> Self {
         use crate::prefs::NavigatorPosition;
+        let Navigator { style, position, .. } = navigator;
         let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
         let mut obstacles: Vec<_> = docks.iter().copied().filter(|r| r.is_finite()).map(|r| r.expand(4.0)).collect();
         // Navigation is anchored to the viewport, never to transient dialog space.
@@ -346,7 +372,7 @@ impl Layout {
             }
         };
         let confirm = below_bar(confirm);
-        let axis_size = super::viewport::axis_view_size(style);
+        let axis_size = navigator.extent();
         let axis_left = |size| if position.is_left() { available.left() } else { available.right() - size };
         let axis_view = if position.is_top() {
             // The axis view starts below the pair while it shares the top right corner.
@@ -406,6 +432,11 @@ impl Layout {
             }
             axis_view
         };
+        if !axis_view.is_positive()
+            && let Some(smaller) = navigator.smaller()
+        {
+            return Self::with_content_at(viewport, content, docks, scale, smaller, corner, navigation);
+        }
         let within = viewport;
         // Only the panels decide where the middle of the view is; the controls below are drawn
         // over the view and would otherwise push the model into a corner of it.
