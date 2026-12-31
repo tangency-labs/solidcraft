@@ -9328,7 +9328,7 @@
   "ui.viewport_status_minimum_radius": "Radio mínimo",
   "ui.viewport_status_pairs": "{count} pares",
   "ui.viewport_status_section_hatch": "Sombreado de sección: {setting}",
-  "ui.viewport_status_section_plane": "Plano de sección",
+  "ui.viewport_status_section_plane": "Plano actual",
   "ui.viewport_status_section_tilted": "Sección inclinada ({offset})",
   "ui.viewport_status_stripes": "{count} franjas",
   "ui.viewport_status_summary_clear": "Limpiar resumen",
