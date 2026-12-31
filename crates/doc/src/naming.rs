@@ -2426,15 +2426,15 @@ pub fn face_spots_of(b: &ModelBody, faces: &[usize]) -> Vec<Option<FaceSpot>> {
     let inside = points_inside(b, &left);
     points.extend(alone(b, &inside, b.body.tolerance()));
     let over = std::cell::OnceCell::new();
+    let inside: HashMap<usize, Vec3> = inside.into_iter().collect();
     for face in left {
-        if !points.contains_key(&face)
-            && let Some(point) = point_over(b, face, over.get_or_init(|| points_over(b)))
-        {
+        if points.contains_key(&face) {
+            continue;
+        }
+        let inside = inside.get(&face).copied();
+        if let Some(point) = point_over(b, face, inside, over.get_or_init(|| points_over(b))).or(inside) {
             points.insert(face, point);
         }
-    }
-    for (face, point) in inside {
-        points.entry(face).or_insert(point);
     }
     faces.iter().zip(surfaces).map(|(face, surface)| Some(FaceSpot { point: *points.get(face)?, surface })).collect()
 }
@@ -2471,19 +2471,27 @@ fn points_over(b: &ModelBody) -> Vec<solidcraft_kernel::api::AreaSample> {
     b.body.area_samples(b.body.size() / ACROSS, MOST, solidcraft_kernel::api::AreaPart::ALL).map(|made| made.points).unwrap_or_default()
 }
 
-/// Of the points `over` the faces of `b`, the one that stands for the most of face `face` among those
-/// where the exact body finds that face alone, else the middle one of those a pick finds it at: of a
-/// small corner patch the points of its edges alone can lie on it (#44686), its corners first.
-fn point_over(b: &ModelBody, face: usize, over: &[solidcraft_kernel::api::AreaSample]) -> Option<Vec3> {
+/// A point of face `face` that picks it where the kernel's point `inside` it isn't on that face alone.
+/// Of the points `over` the faces of `b`, the one that stands for the most of the face among those
+/// where the exact body finds it alone. Else a point where it is the face a pick finds: `inside` (a
+/// strip narrower than the body's tolerance), one of the points over it, or the middle one of those on
+/// its edges (of a small corner patch these alone can lie on it, #44686; the first is a corner).
+fn point_over(b: &ModelBody, face: usize, inside: Option<Vec3>, over: &[solidcraft_kernel::api::AreaSample]) -> Option<Vec3> {
     let mut own: Vec<_> = over.iter().filter(|p| p.face == face).collect();
     own.sort_by(|p, q| q.area.total_cmp(&p.area));
-    let own: Vec<(usize, Vec3)> = own.into_iter().map(|p| (face, p.point.into())).collect();
-    let alone = alone(b, &own, b.body.tolerance()).first().map(|(_, p)| *p);
-    alone.or_else(|| {
-        let points: Vec<Vec3> = own.into_iter().map(|(_, p)| p).collect();
+    let at: Vec<(usize, Vec3)> = own.iter().map(|p| (face, p.point.into())).collect();
+    if let Some((_, point)) = alone(b, &at, b.body.tolerance()).first() {
+        return Some(*point);
+    }
+    let picks = |points: Vec<Vec3>| -> Vec<Vec3> {
         let found = b.body.faces_at_points(&points).unwrap_or_default();
-        let picks: Vec<Vec3> = points.into_iter().zip(found).filter(|(_, found)| *found == Some(face)).map(|(p, _)| p).collect();
-        picks.get(picks.len() / 2).copied()
+        points.into_iter().zip(found).filter(|(_, found)| *found == Some(face)).map(|(p, _)| p).collect()
+    };
+    let (within, edges): (Vec<_>, Vec<_>) = own.into_iter().partition(|p| p.area > 0.0);
+    let first = inside.into_iter().chain(within.into_iter().map(|p| p.point.into())).collect();
+    picks(first).first().copied().or_else(|| {
+        let edges = picks(edges.into_iter().map(|p| p.point.into()).collect());
+        edges.get(edges.len() / 2).copied()
     })
 }
 
