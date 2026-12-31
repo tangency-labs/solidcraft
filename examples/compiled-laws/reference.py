@@ -29,6 +29,22 @@ def radial_integral(R, A, k, phase, N=1024, L=61):
                                for i in range(L))
     return M.fsum(row(j) for j in range(N+1)) * (2/N)/3 * (M.tau/L)/3
 
+def latitude_volume(R, A, k, phase, elevation, bands, steps=4096):
+    """Integrate the azimuth average of r cubed over unit height."""
+    def row(i):
+        z = 2*i/steps - 1
+        base = R + elevation*(1-z*z)*M.cos(2*bands*M.asin(z))
+        weight = 1 if i in (0, steps) else (4 if i % 2 else 2)
+        return weight*(base**3 + 1.5*base*A*A*(1-z*z)**k)
+    return M.tau*2*M.fsum(row(i) for i in range(steps+1))/(9*steps)
+
+
+def reference(name, p):
+    if name == "S4":
+        return latitude_volume(*p)
+    return (torus if name.startswith("T") else sphere)(*p[:3])
+
+
 def compare(label, reference, integral):
     if not M.isclose(reference, integral, rel_tol=1e-10, abs_tol=1e-7):
         raise ValueError((label, reference, integral))
@@ -39,5 +55,7 @@ if __name__ == "__main__":
     for name, p in cases.items():
         if name.startswith("T"):
             compare(name, torus(*p[:3]), tube_integral(*p))
+        elif name == "S4":
+            compare(name, latitude_volume(*p), latitude_volume(*p, steps=8192))
         else:
             compare(name, sphere(*p[:3]), radial_integral(*p))

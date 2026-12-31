@@ -603,6 +603,7 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
         FeatureKind::Cylinder { .. } => "cylinder",
         FeatureKind::Form { .. } => "surface_patch",
         FeatureKind::Sphere { .. } => "sphere",
+        FeatureKind::LawSurface { .. } => "surface_patch",
         FeatureKind::Torus { .. } => "torus",
         FeatureKind::Cone { .. } => "cone",
         FeatureKind::Wedge { .. } => "wedge",

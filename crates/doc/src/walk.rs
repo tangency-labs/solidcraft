@@ -37,10 +37,14 @@ pub(crate) trait Walk {
 impl Walk for String {}
 impl Walk for std::sync::Arc<str> {}
 impl Walk for bool {}
+impl Walk for u16 {}
 impl Walk for u64 {}
 impl Walk for i8 {}
 impl Walk for f64 {}
 impl Walk for usize {}
+// Formula parameters are literal local dimensions and counts. The feature
+// walks its separate centre expression for placement and dependencies.
+impl Walk for cad_geom::law::Recipe {}
 impl Walk for cad_values::Region2 {}
 impl Walk for crate::PatternAddress {
     fn walk_refs<'a>(&'a self, visit: &mut dyn FnMut(RefItem<'a>)) {

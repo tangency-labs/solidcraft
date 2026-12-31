@@ -637,6 +637,75 @@ pub struct WedgeParams {
     pub common: FeatureCommon,
 }
 
+/// A compiled formula in millimetres and radians, fitted to a closed spline body.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct LawSurfaceParams {
+    /// The formula and its versioned parameters. Radii must stay positive and a ring must clear its axis.
+    #[schemars(schema_with = "law_recipe_schema")]
+    pub recipe: cad_geom::law::Recipe,
+    /// Cubic spans per axis. Torus counts must be multiples of four. Sphere counts must match.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "[u16; 2]")]
+    pub spans: Option<[u16; 2]>,
+    /// The centre. Default: the origin.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "PointExpr3")]
+    pub center: Option<PointExpr3>,
+    /// How the fitted body combines with existing bodies. Default: new.
+    #[serde(default)]
+    pub operation: Option<OperationParam>,
+    /// A cut only: each body the cut takes material from also gives a new body of that
+    /// material, the first named `body_name` where the command takes one. Default: false.
+    #[serde(default)]
+    pub keep_removed: Option<bool>,
+    /// True: as `operation: new_component`. False, in `timeline.redefine`: take the feature out
+    /// of the component it started.
+    #[serde(default)]
+    pub new_component: Option<bool>,
+    /// With `new_component`: the component's name. Default: `Component1`, `Component2`…
+    #[serde(default)]
+    pub component_name: Option<String>,
+    /// The bodies a join, cut or intersect works on. Default: every body in the active
+    /// component (an intersect removes those the fitted body doesn't meet).
+    /// Ignored when `participants` lists bodies.
+    #[serde(default)]
+    pub targets: Option<StringList>,
+    /// Upstream features whose live created or modified bodies are dynamically targeted by this
+    /// join, cut, or intersect alongside `targets`.
+    #[serde(default)]
+    pub target_features: Option<super::types::FeatureRefList>,
+    /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
+    /// the model rebuilds, hidden or not, without a default of its own: the window's All.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub all_bodies_touched: Option<bool>,
+    #[serde(flatten, deserialize_with = "feature_common")]
+    pub common: FeatureCommon,
+}
+
+fn law_recipe_schema(_: &mut SchemaGenerator) -> Schema {
+    let radius = json!({"type":"number","exclusiveMinimum":0,"maximum":1000000});
+    let frequency = json!({"type":"integer","minimum":1,"maximum":32});
+    let phase = json!({"type":"number","minimum":-1000000,"maximum":1000000,"description":"Phase in radians"});
+    let length = json!({"type":"number","description":"Signed amplitude in millimetres"});
+    json_schema!({
+        "oneOf": [
+            {"type":"object","additionalProperties":false,
+             "required":["family","major","minor","amplitude","n","m","phase"],
+             "properties":{"family":{"const":"torus.v1"},"major":radius,"minor":radius,"amplitude":length,
+                           "n":frequency,"m":{"type":"integer","minimum":-32,"maximum":32},"phase":phase}},
+            {"type":"object","additionalProperties":false,
+             "required":["family","radius","amplitude","k","phase"],
+             "properties":{"family":{"const":"sphere.v1"},"radius":radius,"amplitude":length,"k":frequency,"phase":phase}},
+            {"type":"object","additionalProperties":false,
+             "required":["family","radius","amplitude","k","phase","elevation","bands"],
+             "properties":{"family":{"const":"latitude.v1"},"radius":radius,"amplitude":length,"k":frequency,"phase":phase,
+                           "elevation":length,"bands":{"type":"integer","minimum":1,"maximum":16}}}
+        ]
+    })
+}
+
 /// Add a torus primitive, around the Z axis.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]

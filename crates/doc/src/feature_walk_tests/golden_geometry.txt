@@ -65,6 +65,9 @@ cylinder_references
 sphere
   moves: center[0], center[1], center[2]
   placement: sph.x, sph.y, sph.z
+law_surface
+  moves: center[0], center[1], center[2]
+  placement: law.x, law.y, law.z
 torus
   moves: center[0], center[1], center[2]
   placement: tor.x, tor.y, tor.z

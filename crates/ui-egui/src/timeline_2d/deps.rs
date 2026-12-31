@@ -631,6 +631,7 @@ fn creates_body(f: &Feature) -> bool {
             | FeatureKind::Cylinder { .. }
             | FeatureKind::Sphere { .. }
             | FeatureKind::Torus { .. }
+            | FeatureKind::LawSurface { .. }
             | FeatureKind::Cone { .. }
             | FeatureKind::Wedge { .. }
             | FeatureKind::Pipe { .. }

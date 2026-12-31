@@ -3,29 +3,39 @@ import argparse
 import json
 from pathlib import Path
 import subprocess
+import time
 
-from reference import sphere, torus
+from reference import reference
 
 
-def run(exe, root, name, params):
+def make_recipe(name, params):
     ring = name.startswith("T")
     keys = ("major", "minor", "amplitude", "n", "m", "phase") if ring else (
         "radius", "amplitude", "k", "phase"
     )
+    if name == "S4":
+        keys += ("elevation", "bands")
     recipe = dict(zip(keys, params, strict=True))
-    recipe["family"] = "torus.v1" if ring else "sphere.v1"
-    volume = (torus if ring else sphere)(*params[:3])
+    recipe["family"] = "latitude.v1" if name == "S4" else ("torus.v1" if ring else "sphere.v1")
+    return recipe
+
+
+def run(exe, root, name, params):
+    recipe = make_recipe(name, params)
+    volume = reference(name, params)
     case = root / name
     case.mkdir()
     data = json.dumps(recipe, allow_nan=False)
     (case / "recipe.json").write_text(data + "\n", encoding="utf-8")
+    started = time.monotonic()
     with (case / "run.log").open("w", encoding="utf-8") as log:
         result = subprocess.run(
             [exe, data, str(volume)], cwd=case, stdout=log, stderr=subprocess.STDOUT,
             check=False,
         )
-    print(name, result.returncode, flush=True)
-    return {"case": name, "reference_mm3": volume, "exit": result.returncode}
+    elapsed = time.monotonic() - started
+    print(name, result.returncode, f"{elapsed:.2f}s", flush=True)
+    return {"case": name, "reference_mm3": volume, "exit": result.returncode, "seconds": elapsed}
 
 
 def main():

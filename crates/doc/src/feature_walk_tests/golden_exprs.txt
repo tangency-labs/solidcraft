@@ -208,6 +208,8 @@ sphere
   inputs:
     Radius = sph.radius (Length)
   expressions: sph.radius, sph.x, sph.y, sph.z
+law_surface
+  expressions: law.x, law.y, law.z
 torus
   inputs:
     Major radius = tor.major (Length)

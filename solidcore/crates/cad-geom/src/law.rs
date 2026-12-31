@@ -1,6 +1,9 @@
 //! Compiled surface charts in local millimetres. Angles are radians.
 //! One formula supplies scalar, second derivative and interval evaluation.
 
+mod fit;
+pub use fit::{SplineFace, fit};
+
 use crate::{
     det,
     interval::{Ivl, sin_cos_certified},
@@ -231,6 +234,22 @@ pub enum Recipe {
         /// Phase in radians.
         phase: f64,
     },
+    /// Azimuth harmonic plus an independent latitude ripple.
+    #[serde(rename = "latitude.v1")]
+    Latitude {
+        /// Base radius in millimetres.
+        radius: f64,
+        /// Azimuth amplitude in millimetres.
+        amplitude: f64,
+        /// Azimuth harmonic degree.
+        k: u8,
+        /// Azimuth phase in radians.
+        phase: f64,
+        /// Equatorial amplitude of the latitude ripple in millimetres.
+        elevation: f64,
+        /// Number of periods from south to north.
+        bands: u8,
+    },
 }
 
 /// Only validated recipes can be evaluated. Sphere faces are +X,-X,+Y,-Y,+Z,-Z.
@@ -262,7 +281,25 @@ impl Recipe {
                 amplitude,
                 k,
                 phase,
+            }
+            | Self::Latitude {
+                radius,
+                amplitude,
+                k,
+                phase,
+                ..
             } => {
+                if let Self::Latitude {
+                    elevation, bands, ..
+                } = self
+                {
+                    if !(radius - amplitude.abs() - elevation.abs() > 1e-5) || bands == 0 {
+                        return Err(Error::Parameters);
+                    }
+                    if bands > 16 {
+                        return Err(Error::Budget);
+                    }
+                }
                 if face >= 6 || k == 0 {
                     return Err(Error::Parameters);
                 }
@@ -311,30 +348,58 @@ impl Patch for Chart {
                 amplitude,
                 k,
                 phase,
+            }
+            | Recipe::Latitude {
+                radius,
+                amplitude,
+                k,
+                phase,
+                ..
             } => {
                 let one = c(1.);
                 let zero = c(0.);
                 let scale = (one + u.square() + v.square()).inv_root()?;
-                let d = match self.1 {
-                    0 => [one, u, v],
-                    1 => [c(-1.), zero - u, v],
-                    2 => [zero - u, one, v],
-                    3 => [u, c(-1.), v],
-                    4 => [u, v, one],
-                    _ => [zero - u, v, c(-1.)],
-                }
-                .map(|x| x * scale);
-                let [x, y, _] = d;
+                let d = cube(self.1, u, v, one, zero).map(|x| x * scale);
+                let [x, y, z] = d;
                 let (mut a, mut b) = (one, zero);
                 for _ in 0..k {
                     (a, b) = (a * x - b * y, a * y + b * x)
                 }
                 let (s, p) = c(phase).trig();
-                let r = c(radius) + c(amplitude) * (a * p - b * s);
+                let mut r = c(radius) + c(amplitude) * (a * p - b * s);
+                if let Recipe::Latitude {
+                    elevation, bands, ..
+                } = self.0
+                {
+                    // T_bands(cos(2 latitude)) avoids asin at either pole.
+                    let envelope = one - z.square();
+                    let t = c(2.) * envelope - one;
+                    let (mut prev, mut current) = (one, t);
+                    for _ in 1..bands {
+                        (prev, current) = (current, c(2.) * t * current - prev);
+                    }
+                    r = r + c(elevation) * envelope * current;
+                }
                 d.map(|x| r * x)
             }
         })
     }
+}
+
+// Use the same frame for evaluation and exact integer corner identities.
+fn cube<T: Copy + Sub<Output = T>>(face: u8, u: T, v: T, one: T, zero: T) -> [T; 3] {
+    match face {
+        0 => [one, u, v],
+        1 => [zero - one, zero - u, v],
+        2 => [zero - u, one, v],
+        3 => [u, zero - one, v],
+        4 => [u, v, one],
+        _ => [zero - u, v, zero - one],
+    }
+}
+
+fn control(j: [Jet; 3], du: f64, dv: f64) -> [f64; 3] {
+    j.map(|x| x.value + du * x.u + dv * x.v + du * dv * x.uv)
 }
 
 /// Unit normal in increasing chart orientation.
@@ -356,7 +421,7 @@ pub fn hermite(p: &impl Patch, cell: [[f64; 2]; 2]) -> Result<[[[f64; 3]; 4]; 4]
             let j = p.derivatives(u, v)?;
             let du = if u == a { s } else { -s };
             let dv = if v == c { t } else { -t };
-            Ok(j.map(|x| x.value + du * x.u + dv * x.v + du * dv * x.uv))
+            Ok(control(j, du, dv))
         };
         Ok([column(a, c)?, column(a, d)?, column(b, c)?, column(b, d)?])
     };
@@ -390,7 +455,7 @@ pub fn visit_grid(
     let [nu, nv] = counts;
     let faces = match recipe {
         Recipe::Torus { .. } => 1,
-        Recipe::Sphere { .. } if nu == nv => 6,
+        Recipe::Sphere { .. } | Recipe::Latitude { .. } if nu == nv => 6,
         _ => return Err(Error::Parameters),
     };
     if nu == 0 || nv == 0 || u64::from(nu) * u64::from(nv) * u64::from(faces) > 65536 {
@@ -580,6 +645,14 @@ mod tests {
                 k: 8,
                 phase: 0.,
             },
+            Recipe::Latitude {
+                radius: 25.,
+                amplitude: 5.,
+                k: 5,
+                phase: 0.,
+                elevation: 3.,
+                bands: 5,
+            },
         ];
         for recipe in cases {
             let counts = match recipe {
@@ -715,5 +788,34 @@ mod tests {
         let (s, c) = (Jet::from(3.) * u - Jet::from(2.) * v).trig();
         assert_eq!([s.u, s.v, c.uu, c.uv, c.vv], [3., -2., -9., 6., -4.]);
         assert_eq!((u * v).uv, 1.);
+    }
+
+    #[test]
+    fn elevation_tapers_at_both_poles() {
+        let recipe = Recipe::Latitude {
+            radius: 25.,
+            amplitude: 5.,
+            k: 5,
+            phase: 0.,
+            elevation: 3.,
+            bands: 5,
+        };
+        for face in 0..6 {
+            check(&recipe.chart(face).unwrap());
+        }
+        for (face, sign) in [(4, 1.), (5, -1.)] {
+            let p = recipe.chart(face).unwrap().derivatives(0., 0.).unwrap();
+            close(p[2].value, sign * 25.);
+            close(p[2].u, 0.);
+            close(p[2].v, 0.);
+            close(normal(p).unwrap()[2], sign);
+        }
+        for t in [-1_f64, -0.7, 0., 0.31, 1.] {
+            let lat = t.atan();
+            let expected =
+                25. + 5. * lat.cos().powi(5) + 3. * lat.cos().powi(2) * (10. * lat).cos();
+            let [x, _, z] = recipe.chart(0).unwrap().point(0., t).unwrap();
+            close(x.hypot(z), expected);
+        }
     }
 }

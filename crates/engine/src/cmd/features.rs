@@ -42,6 +42,7 @@ const HOLE_CONTRACT: TypedContract<HoleParams> = TypedContract::new();
 const REVOLVE_CONTRACT: TypedContract<RevolveParams> = TypedContract::new();
 const CYLINDER_CONTRACT: TypedContract<CylinderParams> = TypedContract::new();
 const SPHERE_CONTRACT: TypedContract<SphereParams> = TypedContract::new();
+const LAW_CONTRACT: TypedContract<crate::schema::features::LawSurfaceParams> = TypedContract::new();
 const TORUS_CONTRACT: TypedContract<TorusParams> = TypedContract::new();
 const CONE_CONTRACT: TypedContract<ConeParams> = TypedContract::new();
 const WEDGE_CONTRACT: TypedContract<WedgeParams> = TypedContract::new();
@@ -209,6 +210,15 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&SPHERE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(concat!("radius | diameter: expr; center?: [x,y,z] (numbers in mm or length expressions; default: the origin); operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, keep_removed?: bool (as solid.extrude's), targets?: [body]", feature_common_doc!(all_bodies_touched))),
+    CommandSpec::new("solid.law_surface", "Law Surface", crate::checked!("solid.law_surface", prim_law)).begins_edit()
+        .contract(&LAW_CONTRACT)
+        .output(output_schema_for::<FeatureResult>)
+        .params(concat!(
+            "recipe: torus.v1, sphere.v1 or latitude.v1 parameters in mm and radians. ",
+            "spans?: [u,v] (defaults to [96,64] for rings or [32,32] per sphere chart, at most 65536 cells in total). ",
+            "center?: [x,y,z] (default origin), operation?: new|join|cut|intersect|new_component, targets?: [body]",
+            feature_common_doc!(all_bodies_touched),
+        )),
     CommandSpec::new("solid.torus", "Torus", crate::checked!("solid.torus", prim_torus)).begins_edit()
         .at("SOLID", "CREATE")
         .icon("torus")
@@ -1858,6 +1868,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
             | FeatureKind::Cylinder { .. }
             | FeatureKind::Sphere { .. }
             | FeatureKind::Torus { .. }
+            | FeatureKind::LawSurface { .. }
             | FeatureKind::Cone { .. }
             | FeatureKind::Wedge { .. }
     );
@@ -4236,6 +4247,23 @@ fn prim_sphere_body(s: &mut Session, p: &Value) -> Result<Value> {
     check_expr(s, &radius, Kind::Length, cmd, "radius")?;
     let center = point_param(s, p, "center", cmd)?.unwrap_or_else(|| point_expr(Vec3::ZERO));
     add_feature(s, p, FeatureKind::Sphere { center, radius, operation: operation(p, cmd)? })
+}
+
+fn prim_law(s: &mut Session, p: &Value) -> Result<Value> {
+    super::extrude_component::construct(s, p, "solid.law_surface", prim_law_body)
+}
+
+fn prim_law_body(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "solid.law_surface";
+    let args: crate::schema::features::LawSurfaceParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let recipe = args.recipe;
+    recipe.chart(0).map_err(|e| bad(cmd, format!("invalid law recipe: {e:?}")))?;
+    let spans = args.spans.unwrap_or(match recipe {
+        cad_geom::law::Recipe::Torus { .. } => [96, 64],
+        _ => [32, 32],
+    });
+    let center = point_param(s, p, "center", cmd)?.unwrap_or_else(|| point_expr(Vec3::ZERO));
+    add_feature(s, p, FeatureKind::LawSurface { center, recipe, spans, operation: operation(p, cmd)? })
 }
 
 fn prim_torus(s: &mut Session, p: &Value) -> Result<Value> {
@@ -6889,6 +6917,7 @@ fn circular_pattern_belongs_to(s: &Session, p: &Value, kind: &FeatureKind, featu
             | FeatureKind::Cylinder { operation, .. }
             | FeatureKind::Sphere { operation, .. }
             | FeatureKind::Torus { operation, .. }
+            | FeatureKind::LawSurface { operation, .. }
             | FeatureKind::Cone { operation, .. }
             | FeatureKind::Wedge { operation, .. } => (operation, &[][..]),
             // A hole is a cut with no target field, only participants. One with a To Object or

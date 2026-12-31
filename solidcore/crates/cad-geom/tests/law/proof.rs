@@ -1,0 +1,311 @@
+//! A posteriori certificate for the actual double-knot control nets.
+//! All polynomial computations on stored binary coefficients are outward
+//! rounded. No assumption about floating-point accuracy of the fitter.
+use cad_geom::{
+    interval::Ivl as I,
+    law::{Chart, Error, Patch, Scalar, fit},
+};
+use std::{
+    array::from_fn,
+    ops::{Add, Mul, Sub},
+};
+
+const Z: I = I::new(0., 0.);
+const ONE: I = I::new(1., 1.);
+// Reserve a nanometre for canonicalization. The adapter snaps a
+// boundary control by at most 1e-7 mm. Positive basis weights sum to one.
+const TARGET: f64 = 0.004999;
+
+// Univariate Taylor coefficients f^(j)/j! over a parameter box.
+#[derive(Clone, Copy)]
+struct Series([I; 5]);
+
+impl From<f64> for Series {
+    fn from(x: f64) -> Self {
+        Self([x.into(), Z, Z, Z, Z])
+    }
+}
+impl Add for Series {
+    type Output = Self;
+    fn add(self, b: Self) -> Self {
+        Self(from_fn(|i| self.0[i] + b.0[i]))
+    }
+}
+impl Sub for Series {
+    type Output = Self;
+    fn sub(self, b: Self) -> Self {
+        Self(from_fn(|i| self.0[i] - b.0[i]))
+    }
+}
+impl Mul for Series {
+    type Output = Self;
+    fn mul(self, b: Self) -> Self {
+        Self(from_fn(|i| {
+            (0..=i).fold(Z, |s, j| s + self.0[j] * b.0[i - j])
+        }))
+    }
+}
+impl Series {
+    fn compose(mut self, f: [I; 5]) -> Self {
+        self.0[0] = Z;
+        f.into_iter().rev().fold(Self::from(0.), |mut acc, a| {
+            acc = acc * self;
+            acc.0[0] = a;
+            acc
+        })
+    }
+}
+impl Scalar for Series {
+    fn trig(self) -> (Self, Self) {
+        let (s, c) = self.0[0].trig();
+        (
+            self.compose([
+                s,
+                c,
+                (Z - s) * I::from(0.5),
+                (Z - c) / I::from(6.),
+                s / I::from(24.),
+            ]),
+            self.compose([
+                c,
+                Z - s,
+                (Z - c) * I::from(0.5),
+                s / I::from(6.),
+                c / I::from(24.),
+            ]),
+        )
+    }
+    fn inv_root(self) -> Result<Self, Error> {
+        let x = self.0[0];
+        let a = x.inv_root()?;
+        let b = a / x;
+        let c = b / x;
+        let d = c / x;
+        Ok(self.compose([
+            a,
+            b * I::from(-0.5),
+            c * I::from(0.375),
+            d * I::from(-0.3125),
+            d / x * I::from(35. / 128.),
+        ]))
+    }
+}
+
+type Point = [I; 3];
+type Block = [[Point; 4]; 4];
+type Domain = [[I; 2]; 2];
+fn lerp(a: I, b: I, t: I) -> I {
+    a + (b - a) * t
+}
+
+// Insert a double knot once. Take the actual knot ratio, which may
+// differ from 1/2 even on a mathematically uniform grid.
+fn extract(k: &[f64], row: &[Point]) -> Vec<Point> {
+    let mut out = row[..2].to_vec();
+    for i in (2..row.len() - 2).step_by(2) {
+        let [a, b, c] = [k[i + 1], k[i + 2], k[i + 4]].map(I::from);
+        assert!(a.hi < b.lo && b.hi < c.lo && k[i + 2] == k[i + 3]);
+        let t = (b - a) / (c - a);
+        out.extend([
+            row[i],
+            from_fn(|j| lerp(row[i][j], row[i + 1][j], t)),
+            row[i + 1],
+        ]);
+    }
+    out.extend_from_slice(&row[row.len() - 2..]);
+    out
+}
+
+// Bound a cubic from its values at 0, 1/4, 3/4, 1 by solving for its
+// four Bernstein coefficients. Repeat along the other axis.
+fn controls([a, b, c, d]: [I; 4]) -> [I; 4] {
+    let p = I::from(64.) * b - I::from(27.) * a - d;
+    let q = I::from(64.) * c - I::from(27.) * d - a;
+    [
+        a,
+        (I::from(3.) * p - q) / I::from(72.),
+        (I::from(3.) * q - p) / I::from(72.),
+        d,
+    ]
+}
+
+fn curve([a, b, c, d]: [Point; 4], t: I) -> Point {
+    let s = ONE - t;
+    from_fn(|i| {
+        s * s * (s * a[i] + I::from(3.) * t * b[i]) + t * t * (I::from(3.) * s * c[i] + t * d[i])
+    })
+}
+
+fn fourth(chart: Chart, dom: Domain, axis: usize) -> Point {
+    let [u, v] = from_fn(|i| {
+        let [a, b] = dom[i];
+        Series([a.hull(b), if i == axis { b - a } else { Z }, Z, Z, Z])
+    });
+    chart.formula(u, v).unwrap().map(|x| I::from(x.0[4].mag()))
+}
+
+// The 1D interpolation nodal product is z(z-3/16), z=t(1-t),
+// hence bounded by 1/64. The Lebesgue constant is at most 2:
+// on the middle interval the two negative end weights sum to >= -1/3,
+// on the outer intervals the lone negative weight is >= -1/6.
+// Apply (1-Lu) + Lu(1-Lv) to the residual. The spline's fourth
+// partials vanish on each closed polynomial piece.
+fn bound(chart: Chart, dom: Domain, net: &Block) -> f64 {
+    let nodes = [0., 0.25, 0.75, 1.].map(I::from);
+    let [[a, b], [c, d]] = dom;
+    let errors = nodes.map(|u| {
+        nodes.map(|v| {
+            let p = chart.formula(lerp(a, b, u), lerp(c, d, v)).unwrap();
+            let q = curve(net.map(|row| curve(row, v)), u);
+            [0, 1, 2].map(|i| p[i] - q[i])
+        })
+    });
+    let m = fourth(chart, dom, 0);
+    let n = fourth(chart, dom, 1);
+    let mut sq = Z;
+    for i in 0..3 {
+        let rows = errors.map(|row| controls(row.map(|p| p[i])));
+        let mut max = Z;
+        for j in 0..4 {
+            for x in controls(rows.map(|r| r[j])) {
+                max = max.hull(x);
+            }
+        }
+        let r = I::from(max.mag()) + (m[i] + I::from(2.) * n[i]) * I::from(1. / 64.);
+        sq = sq + r.square();
+    }
+    sq.sqrt_ulp().hi
+}
+
+fn split([a, b, c, d]: [Point; 4]) -> [[Point; 4]; 2] {
+    let mid = |x: Point, y: Point| from_fn(|i| (x[i] + y[i]) * I::from(0.5));
+    let (p, q, r) = (mid(a, b), mid(b, c), mid(c, d));
+    let (s, t) = (mid(p, q), mid(q, r));
+    let m = mid(s, t);
+    [[a, p, s, m], [m, t, r, d]]
+}
+
+// Each partial lies in the hull of its forward differences (times a
+// positive constant). Test against the radial direction at the *fitted*
+// point. On the torus subtract the closest point on the major circle.
+fn outward(net: &Block, major: Option<f64>) -> bool {
+    let hull = |a: Point, b: Point| from_fn(|k| a[k].hull(b[k]));
+    let p = net.iter().flatten().copied().fold(net[0][0], hull);
+    let mut radial = p;
+    if let Some(r) = major {
+        let len = (p[0].square() + p[1].square()).sqrt_ulp();
+        if !len.is_positive() {
+            return false;
+        }
+        let s = ONE - I::from(r) / len;
+        radial = [s * p[0], s * p[1], p[2]];
+    }
+    let diff = |a: Point, b: Point| from_fn(|i| b[i] - a[i]);
+    let mut du = diff(net[0][0], net[1][0]);
+    let mut dv = diff(net[0][0], net[0][1]);
+    for i in 0..3 {
+        for j in 0..4 {
+            du = hull(du, diff(net[i][j], net[i + 1][j]));
+            dv = hull(dv, diff(net[j][i], net[j][i + 1]));
+        }
+    }
+    let dot = (0..3).fold(Z, |s, i| {
+        let (j, k) = ((i + 1) % 3, (i + 2) % 3);
+        s + radial[i] * (du[j] * dv[k] - du[k] * dv[j])
+    });
+    dot.is_positive() && dot.is_finite()
+}
+
+fn certify(
+    chart: Chart,
+    major: Option<f64>,
+    dom: Domain,
+    net: &Block,
+    depth: u8,
+    count: &mut usize,
+) -> f64 {
+    *count += 1;
+    let r = bound(chart, dom, net);
+    assert!(r.is_finite() && *count <= 500_000);
+    if r <= TARGET && outward(net, major) {
+        return r;
+    }
+    assert!(depth < 5, "unresolved {dom:?} at {r}");
+    let halves = dom.map(|[a, b]| {
+        let m = (a + b) * I::from(0.5);
+        [[a, m], [m, b]]
+    });
+    let rows = net.map(split);
+    let mut max = 0_f64;
+    for j in 0..2 {
+        let cols: [[[Point; 4]; 2]; 4] = from_fn(|k| split(rows.map(|row| row[j][k])));
+        for i in 0..2 {
+            let child = from_fn(|k| cols.map(|c| c[i][k]));
+            max = max.max(certify(
+                chart,
+                major,
+                [halves[0][i], halves[1][j]],
+                &child,
+                depth + 1,
+                count,
+            ));
+        }
+    }
+    max
+}
+
+#[test]
+fn certify_fitted_positions() {
+    super::cases(|recipe, counts, sectors| {
+        let major = match recipe {
+            cad_geom::law::Recipe::Torus { major, .. } => Some(major),
+            _ => None,
+        };
+        let mut boxes = 0;
+        let mut max = 0_f64;
+        for (face, f) in fit(recipe, counts).unwrap().into_iter().enumerate() {
+            let chart = recipe
+                .chart(if sectors == 1 { face as u8 } else { 0 })
+                .unwrap();
+            let rows: Vec<_> = f
+                .points
+                .iter()
+                .map(|row| {
+                    let pts: Vec<_> = row
+                        .iter()
+                        .map(|p| p.map(|x| I::from(x) + I::new(-1e-7, 1e-7)))
+                        .collect();
+                    extract(&f.v_knots, &pts)
+                })
+                .collect();
+            let cols: Vec<_> = (0..rows[0].len())
+                .map(|j| {
+                    let col: Vec<_> = rows.iter().map(|r| r[j]).collect();
+                    extract(&f.u_knots, &col)
+                })
+                .collect();
+            let axis = |k: &[f64], s: usize, i: usize| {
+                [k[3 + 2 * i], k[4 + 2 * i]].map(|x| {
+                    if sectors == 1 {
+                        I::from(x) * I::from(2.) - ONE
+                    } else {
+                        let tau = std::f64::consts::TAU;
+                        (I::from(s as f64) + I::from(x)) * I::checked(tau, tau) * I::from(0.25)
+                    }
+                })
+            };
+            for i in 0..usize::from(counts[0]) / sectors {
+                for j in 0..usize::from(counts[1]) / sectors {
+                    let dom = [
+                        axis(&f.u_knots, face / sectors, i),
+                        axis(&f.v_knots, face % sectors, j),
+                    ];
+                    let net = from_fn(|a| from_fn(|b| cols[3 * j + b][3 * i + a]));
+                    max = max.max(certify(chart, major, dom, &net, 0, &mut boxes));
+                }
+            }
+        }
+        eprintln!("{recipe:?} position upper bound {max:e} mm over {boxes} boxes");
+        assert!(max <= TARGET);
+    });
+}

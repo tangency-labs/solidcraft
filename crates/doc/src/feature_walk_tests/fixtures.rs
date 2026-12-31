@@ -156,6 +156,8 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
                 "references": [{"edge": o, "distance": "cyl.reference1"}, {"edge": o, "distance": "cyl.reference2"}]}),
         ),
         ("sphere", json!({"type": "sphere", "center": ["sph.x", "sph.y", "sph.z"], "radius": "sph.radius"})),
+        ("law_surface", json!({"type":"law_surface","center":["law.x","law.y","law.z"],"spans":[32,32],
+            "recipe":{"family":"sphere.v1","radius":25,"amplitude":5,"k":5,"phase":0}})),
         ("torus", json!({"type": "torus", "center": ["tor.x", "tor.y", "tor.z"], "major": "tor.major", "minor": "tor.minor"})),
         (
             "cone",

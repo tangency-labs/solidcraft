@@ -8177,6 +8177,7 @@ fn mirror_source_holds_torus(doc: &Document, f: &Feature, st: &ModelState) -> bo
                 g.kind,
                 FeatureKind::Revolve { .. }
                     | FeatureKind::Torus { .. }
+                    | FeatureKind::LawSurface { .. }
                     | FeatureKind::Sweep { .. }
                     | FeatureKind::Pipe { .. }
                     | FeatureKind::Combine { .. }
@@ -9733,6 +9734,14 @@ fn hole_extra(st: &ModelState, f: &Feature, size: f64, reach: f64, read: &[usize
     h.finish()
 }
 
+fn law_body(center: Vec3, recipe: cad_geom::law::Recipe, spans: [u16; 2]) -> Result<Body> {
+    let body = kernel::law_surface(recipe, spans)?;
+    if center == Vec3::ZERO {
+        return Ok(body);
+    }
+    Ok(kernel::transform(&body, center, Vec3::ZERO, Vec3::Z, 0.0)?)
+}
+
 /// A primitive or a coil of its own section: tools from numbers alone. A coil sweeping a
 /// sketch's profile reads that sketch.
 /// A Wedge feature's body: its corner, its size (length, width, height) and the x and z spans of
@@ -9750,6 +9759,7 @@ fn numeric_tool(kind: &FeatureKind) -> bool {
             | FeatureKind::Cylinder { .. }
             | FeatureKind::Sphere { .. }
             | FeatureKind::Torus { .. }
+            | FeatureKind::LawSurface { .. }
             | FeatureKind::Cone { .. }
             | FeatureKind::Wedge { .. }
             | FeatureKind::Coil { sketch: None, axis_ref: None, .. }
@@ -10832,6 +10842,7 @@ fn local_geometric_naming(f: &Feature) -> bool {
             | FeatureKind::Cylinder { .. }
             | FeatureKind::Sphere { .. }
             | FeatureKind::Torus { .. }
+            | FeatureKind::LawSurface { .. }
             | FeatureKind::Coil { .. }
             | FeatureKind::Combine { .. }
             | FeatureKind::MeshImport { .. }
@@ -18238,6 +18249,7 @@ fn takes_material(doc: &Document, f: &Feature, depth: usize) -> bool {
         | FeatureKind::Cylinder { operation, .. }
         | FeatureKind::Sphere { operation, .. }
         | FeatureKind::Torus { operation, .. }
+        | FeatureKind::LawSurface { operation, .. }
         | FeatureKind::Cone { operation, .. }
         | FeatureKind::Wedge { operation, .. }
         | FeatureKind::Loft { operation, .. }
@@ -18705,6 +18717,7 @@ pub fn keeps_removed_material(kind: &FeatureKind) -> bool {
         | FeatureKind::Cylinder { operation, .. }
         | FeatureKind::Sphere { operation, .. }
         | FeatureKind::Torus { operation, .. }
+        | FeatureKind::LawSurface { operation, .. }
         | FeatureKind::Cone { operation, .. }
         | FeatureKind::Wedge { operation, .. }
         | FeatureKind::Loft { operation, .. }
@@ -18743,6 +18756,7 @@ pub fn feature_operation(f: &Feature) -> Option<Operation> {
         | FeatureKind::Cylinder { operation, .. }
         | FeatureKind::Sphere { operation, .. }
         | FeatureKind::Torus { operation, .. }
+        | FeatureKind::LawSurface { operation, .. }
         | FeatureKind::Cone { operation, .. }
         | FeatureKind::Wedge { operation, .. }
         | FeatureKind::Loft { operation, .. }
@@ -19324,6 +19338,7 @@ fn overlap_check(f: &Feature) -> &'static str {
         FeatureKind::Cylinder { .. } => "check that the cylinder overlaps",
         FeatureKind::Sphere { .. } => "check that the sphere overlaps",
         FeatureKind::Torus { .. } => "check that the torus overlaps",
+        FeatureKind::LawSurface { .. } => "check that the fitted solid overlaps",
         FeatureKind::Cone { .. } => "check that the cone overlaps",
         FeatureKind::Wedge { .. } => "check that the wedge overlaps",
         FeatureKind::Thicken { .. } => "check that the thickened surface overlaps",
@@ -29510,6 +29525,9 @@ fn feature_tools_with_constructor(
             let b = kernel::sphere(point(vals, center)?, val(vals, radius, Kind::Length)?)?;
             Ok(vec![crate::lineage::sphere_tool(b)])
         }
+        FeatureKind::LawSurface { center, recipe, spans, .. } => {
+            Ok(unnamed(vec![law_body(point(vals, center)?, *recipe, *spans)?]))
+        }
         FeatureKind::Torus { center, major, minor, .. } => {
             Ok(unnamed(vec![kernel::torus(point(vals, center)?, val(vals, major, Kind::Length)?, val(vals, minor, Kind::Length)?)?]))
         }
@@ -30956,6 +30974,7 @@ pub(crate) fn feature_op(f: &Feature) -> (Operation, Vec<String>) {
         | FeatureKind::Cylinder { operation, .. }
         | FeatureKind::Sphere { operation, .. }
         | FeatureKind::Torus { operation, .. }
+        | FeatureKind::LawSurface { operation, .. }
         | FeatureKind::Cone { operation, .. }
         | FeatureKind::Wedge { operation, .. } => (*operation, Vec::new()),
         FeatureKind::Hole { .. } => (Operation::Cut, Vec::new()),
@@ -43980,6 +43999,7 @@ fn eval_feature_kind(
                 | FeatureKind::Cylinder { operation: Operation::NewBody, .. }
                 | FeatureKind::Sphere { operation: Operation::NewBody, .. }
                 | FeatureKind::Torus { operation: Operation::NewBody, .. }
+                | FeatureKind::LawSurface { operation: Operation::NewBody, .. }
                 | FeatureKind::Cone { operation: Operation::NewBody, .. }
                 | FeatureKind::Wedge { operation: Operation::NewBody, .. }
         ) {
@@ -46076,6 +46096,10 @@ fn eval_feature_kind(
             let b = kernel::sphere(point(vals, center)?, val(vals, radius, Kind::Length)?)?;
             warn_empty_cut(st, f, *operation, "a body", warning, |st| apply_traced(doc, st, f, vec![crate::lineage::sphere_tool(b)], *operation, &[]))
         }
+        FeatureKind::LawSurface { center, recipe, spans, operation } => {
+            let b = law_body(point(vals, center)?, *recipe, *spans)?;
+            warn_empty_cut(st, f, *operation, "a body", warning, |st| apply_op(doc, st, f, vec![b], *operation, &[]))
+        }
         FeatureKind::Torus { center, major, minor, operation } => {
             let b = kernel::torus(point(vals, center)?, val(vals, major, Kind::Length)?, val(vals, minor, Kind::Length)?)?;
             warn_empty_cut(st, f, *operation, "a body", warning, |st| apply_op(doc, st, f, vec![b], *operation, &[]))
@@ -48037,6 +48061,7 @@ fn drawn_tools_change_bodies(kind: &FeatureKind) -> bool {
         | FeatureKind::Cylinder { operation, .. }
         | FeatureKind::Sphere { operation, .. }
         | FeatureKind::Torus { operation, .. }
+        | FeatureKind::LawSurface { operation, .. }
         | FeatureKind::Cone { operation, .. }
         | FeatureKind::Wedge { operation, .. }
         | FeatureKind::Extrude { operation, .. }

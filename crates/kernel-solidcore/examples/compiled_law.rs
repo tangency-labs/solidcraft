@@ -1,26 +1,16 @@
 //! Diagnostic for the fitted route. Run in a fresh output directory.
 //! Arguments are a versioned JSON recipe and its independent reference volume.
-use cad_geom::{
-    bezier::{HPoint, SpaceBezier},
-    law::{Error, Recipe, visit_grid},
-};
-use solidcraft_kernel_solidcore::{self as kernel, EdgeSpec, FaceSpec, SurfSpec};
+use cad_geom::law::Recipe;
+use solidcraft_kernel_solidcore as kernel;
 use std::{env, fs, io::Write};
 
-fn span(row: [[f64; 3]; 4]) -> Result<SpaceBezier, Error> {
-    SpaceBezier::new(&row.map(|x| HPoint::weighted(x.into(), 1.))).ok_or(Error::Parameters)
-}
-fn face(net: [[[f64; 3]; 4]; 4]) -> Result<FaceSpec, Error> {
-    let [a, b, c, d] = net;
-    let rows = vec![span(a)?, span(b)?, span(c)?, span(d)?];
-    let [[a0, _, _, a3], [b0, _, _, b3], [c0, _, _, c3], [d0, _, _, d3]] = net;
-    let edge = |s| EdgeSpec::Rational(Box::new(s));
-    let boundary = vec![edge(span([a0, b0, c0, d0])?), edge(span(d)?), edge(span([a3, b3, c3, d3])?).reversed(), edge(span(a)?).reversed()];
-    Ok(FaceSpec { loops: vec![boundary], surface: SurfSpec::Patch { rows }, probe: None })
-}
 fn verify(body: &kernel::Body, expected: f64) -> Result<(), String> {
+    let faults = body.validity();
+    if body.is_surface() || body.shell_count() != 1 || !faults.is_empty() {
+        return Err(format!("expected one closed solid, got {} shells and faults {faults:?}", body.shell_count()));
+    }
     let mass = kernel::measure_mass(body).map_err(|e| format!("{e:?}"))?;
-    println!("volume_mm3={}", mass.volume);
+    println!("faces={} shells={} volume_mm3={}", body.face_count(), body.shell_count(), mass.volume);
     if !mass.volume.is_finite() || (mass.volume / expected - 1.).abs() > 0.001 {
         return Err("volume outside CAD tolerance".into());
     }
@@ -35,18 +25,14 @@ fn main() -> Result<(), String> {
     }
     let counts = match recipe {
         Recipe::Torus { .. } => [96, 64],
-        Recipe::Sphere { .. } => [32, 32],
+        _ => [32, 32],
     };
-    let mut faces = Vec::new();
-    visit_grid(recipe, counts, |_, _, net| {
-        faces.push(face(net)?);
-        Ok(())
-    })
-    .map_err(|e| format!("{e:?}"))?;
-    eprintln!("Sewing {} faces", faces.len());
-    let body = kernel::sew(&faces).map_err(|e| format!("{e:?}"))?;
-    eprintln!("Measuring sewn body");
-    verify(&body, expected)?;
+    let body = kernel::law_surface(recipe, counts).map_err(|e| format!("{e:?}"))?;
+    let expected_faces = if matches!(recipe, Recipe::Torus { .. }) { 16 } else { 6 };
+    if body.face_count() != expected_faces {
+        return Err(format!("expected {expected_faces} fitted faces, got {}", body.face_count()));
+    }
+    eprintln!("Fitted {} faces", body.face_count());
     for path in ["model.igs", "model.step"] {
         eprintln!("Writing {path}");
         let step = path.ends_with(".step");
@@ -58,6 +44,11 @@ fn main() -> Result<(), String> {
         }
         .map_err(|e| format!("{path} {e:?}"))?;
         fs::File::create_new(path).and_then(|mut f| f.write_all(text.as_bytes())).map_err(|e| e.to_string())?;
+    }
+    eprintln!("Measuring sewn body");
+    verify(&body, expected)?;
+    for path in ["model.igs", "model.step"] {
+        let step = path.ends_with(".step");
         eprintln!("Reopening {path}");
         let data = fs::read_to_string(path).map_err(|e| e.to_string())?;
         let read = if step { kernel::step_import(&data) } else { kernel::iges_import(&data) }.map_err(|e| format!("{path} {e:?}"))?;

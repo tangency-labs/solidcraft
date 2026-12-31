@@ -1947,6 +1947,16 @@ pub enum FeatureKind {
         #[serde(default)]
         operation: Operation,
     },
+    /// A versioned compiled formula. Rebuild its fitted faces from the recipe and span counts.
+    LawSurface {
+        #[serde(with = "point_expr")]
+        #[walk(placement)]
+        center: PointExpr,
+        recipe: cad_geom::law::Recipe,
+        spans: [u16; 2],
+        #[serde(default)]
+        operation: Operation,
+    },
     /// A cone or a truncated cone (#5641): the base circle's centre `base`, its `radius`, the
     /// radius of the top circle `height` along `axis` (`top_radius`, 0 for a full cone).
     Cone {
@@ -7092,6 +7102,7 @@ impl FeatureKind {
             FeatureKind::Cylinder { .. } => "CylinderFeature",
             FeatureKind::Sphere { .. } => "SphereFeature",
             FeatureKind::Torus { .. } => "TorusFeature",
+            FeatureKind::LawSurface { .. } => "LawSurfaceFeature",
             FeatureKind::Cone { .. } => "ConeFeature",
             FeatureKind::Wedge { .. } => "WedgeFeature",
             FeatureKind::Combine { .. } => "CombineFeature",
@@ -7218,6 +7229,7 @@ impl FeatureKind {
             FeatureKind::Cylinder { .. } => "cylinder",
             FeatureKind::Sphere { .. } => "sphere",
             FeatureKind::Torus { .. } => "torus",
+            FeatureKind::LawSurface { .. } => "law_surface",
             FeatureKind::Cone { .. } => "cone",
             FeatureKind::Wedge { .. } => "wedge",
             FeatureKind::Combine { .. } => "combine",
@@ -7471,6 +7483,7 @@ impl FeatureKind {
             FeatureKind::Cylinder { .. } => DefaultFeatureKind::Cylinder,
             FeatureKind::Sphere { .. } => DefaultFeatureKind::Sphere,
             FeatureKind::Torus { .. } => DefaultFeatureKind::Torus,
+            FeatureKind::LawSurface { .. } => DefaultFeatureKind::LawSurface,
             FeatureKind::Cone { .. } => DefaultFeatureKind::Cone,
             FeatureKind::Wedge { .. } => DefaultFeatureKind::Wedge,
             FeatureKind::Combine { .. } => DefaultFeatureKind::Combine,
@@ -7744,6 +7757,7 @@ define_default_feature_kinds!(
     Cylinder => ("Cylinder", "feature_name.Cylinder", Some("ui.cylinder")),
     Sphere => ("Sphere", "feature_name.Sphere", Some("ui.sphere")),
     Torus => ("Torus", "feature_name.Torus", Some("ui.torus")),
+    LawSurface => ("Law Surface", "feature_name.LawSurface", None),
     Cone => ("Cone", "feature_name.Cone", Some("ui.cone")),
     Wedge => ("Wedge", "feature_name.Wedge", Some("ui.wedge")),
     Combine => ("Combine", "feature_name.Combine", Some("ui.combine")),
