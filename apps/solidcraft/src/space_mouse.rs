@@ -763,19 +763,21 @@ fn hid_api() -> hidapi::HidResult<HidApi> {
 
 /// An open 3D-mouse interface: the device, how its reports are laid out, and its vendor and
 /// product ids.
-#[cfg(any(target_os = "windows", target_os = "macos", test))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", test))]
 struct Candidate<D> {
     device: D,
     layout: Layout,
-    ids: (u16, u16),
+    /// None where the system doesn't say (Linux without a `HID_ID`).
+    ids: Option<(u16, u16)>,
     /// The device's manufacturer and product strings ([`device_strings`]).
     #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
     strings: Vec<String>,
 }
 
-/// Input reports read with a timeout in milliseconds: hidapi's devices, and the tests' simulated
-/// ones. `Ok(0)` is a timeout; an error means the device is gone.
-#[cfg(any(target_os = "windows", target_os = "macos", test))]
+/// Input reports read with a timeout in milliseconds: hidapi's devices, Linux's hidraw nodes (which
+/// never wait), and the tests' simulated ones. `Ok(0)` is nothing to read; an error means the device
+/// is gone.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", test))]
 trait ReportSource {
     fn read_report(&self, report: &mut [u8], timeout_ms: i32) -> Result<usize, String>;
 }
@@ -788,12 +790,12 @@ impl ReportSource for hidapi::HidDevice {
 }
 
 /// What following the candidates tells the reader.
-#[cfg(any(target_os = "windows", target_os = "macos", test))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", test))]
 enum Followed<'a> {
     /// This device is the one read now, so its calibration applies. With the buttons it last
     /// reported down, when it reported them while another was read: they are its baseline, so a
     /// press that makes it the device in use counts as a press, not as a button already held.
-    Device((u16, u16), Option<u32>),
+    Device(Option<(u16, u16)>, Option<u32>),
     /// An input report from it.
     Report(&'a Layout, &'a [u8]),
     /// It is gone.
@@ -802,78 +804,126 @@ enum Followed<'a> {
 
 /// Whether a report shows its device in use: an axis off zero or a button down. A cap at rest
 /// sends zeros at most, and an idle 3Dconnexion Universal Receiver sends nothing at all.
-#[cfg(any(target_os = "windows", target_os = "macos", test))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", test))]
 fn shows_use(layout: Layout, report: &[u8]) -> bool {
     layout.decode(report).is_some_and(|decoded| decoded.axes.iter().flatten().any(|axis| *axis != 0) || decoded.buttons.is_some_and(|down| down != 0))
 }
 
-/// Reads every candidate and follows the one in use (#3988). The first is followed from the start,
-/// as when it was the only one read. Another takes over once it shows use while the followed one
-/// has shown none for `STALE_AFTER`, so two devices moved together don't hand the reading back
-/// and forth. An idle Universal Receiver opens fine and never fails; read on its own it kept a
-/// SpaceMouse next to it from ever being read. A candidate that fails is dropped. If it was the
-/// followed one, the reading is reset and the next takes over. Returns when none is left.
-#[cfg(any(target_os = "windows", target_os = "macos", test))]
-fn follow<D: ReportSource>(mut candidates: Vec<Candidate<D>>, now: impl Fn() -> Instant, mut emit: impl FnMut(Followed<'_>)) {
-    let Some(first) = candidates.first() else { return };
-    emit(Followed::Device(first.ids, None));
-    let mut followed = 0;
-    // When the followed device last showed use.
-    let mut used_at: Option<Instant> = None;
-    // The buttons each candidate last reported down, by index, as long as it has reported them.
-    let mut buttons: Vec<Option<u32>> = candidates.iter().map(|_| None).collect();
-    let mut report = [0_u8; REPORT_BUFFER_BYTES];
-    while !candidates.is_empty() {
+/// The candidates being read, and which of them is the one in use (#3988). The first is followed
+/// from the start, as when it was the only one read. Another takes over once it shows use while the
+/// followed one has shown none for `STALE_AFTER`, so two devices moved together don't hand the
+/// reading back and forth. An idle Universal Receiver opens fine and never fails; read on its own it
+/// kept a SpaceMouse next to it from ever being read. A candidate that fails is dropped. If it was
+/// the followed one, the reading is reset and the next takes over.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", test))]
+struct Following<D> {
+    candidates: Vec<Candidate<D>>,
+    followed: usize,
+    /// When the followed device last showed use.
+    used_at: Option<Instant>,
+    /// The buttons each candidate last reported down, by index, as long as it has reported them.
+    buttons: Vec<Option<u32>>,
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", test))]
+impl<D: ReportSource> Following<D> {
+    fn new() -> Self {
+        Self { candidates: Vec::new(), followed: 0, used_at: None, buttons: Vec::new() }
+    }
+
+    /// Takes another candidate in; when there was none, it is the one followed.
+    fn add(&mut self, candidate: Candidate<D>, emit: &mut impl FnMut(Followed<'_>)) {
+        if self.candidates.is_empty() {
+            self.followed = 0;
+            self.used_at = None;
+            emit(Followed::Device(candidate.ids, None));
+        }
+        self.candidates.push(candidate);
+        self.buttons.push(None);
+    }
+
+    /// Reads at most one report from each candidate, and returns whether any had one.
+    fn pass(&mut self, report: &mut [u8], now: &impl Fn() -> Instant, emit: &mut impl FnMut(Followed<'_>)) -> bool {
         // One device is waited on as before; several take turns, briefly, so none waits behind
         // an idle one. Reports queue in the system meanwhile, so none is lost.
-        let timeout_ms = if candidates.len() == 1 { 100 } else { 10 };
+        let timeout_ms = if self.candidates.len() == 1 { 100 } else { 10 };
+        let mut heard = false;
         let mut index = 0;
-        while let Some(candidate) = candidates.get(index) {
-            match candidate.device.read_report(&mut report, timeout_ms) {
+        while let Some(candidate) = self.candidates.get(index) {
+            match candidate.device.read_report(report, timeout_ms) {
                 Ok(0) => {}
                 Ok(size) => {
+                    heard = true;
                     let bytes = report.get(..size).unwrap_or_default();
-                    let before = buttons.get(index).copied().flatten();
-                    if let (Some(seen), Some(down)) = (buttons.get_mut(index), candidate.layout.decode(bytes).and_then(|decoded| decoded.buttons)) {
+                    let before = self.buttons.get(index).copied().flatten();
+                    if let (Some(seen), Some(down)) =
+                        (self.buttons.get_mut(index), candidate.layout.decode(bytes).and_then(|decoded| decoded.buttons))
+                    {
                         *seen = Some(down);
                     }
                     if shows_use(candidate.layout, bytes) {
                         let at = now();
-                        if index != followed && used_at.is_none_or(|used| at.duration_since(used) >= STALE_AFTER) {
-                            let (vendor, product) = candidate.ids;
+                        if index != self.followed && self.used_at.is_none_or(|used| at.duration_since(used) >= STALE_AFTER) {
+                            let (vendor, product) = candidate.ids.unwrap_or_default();
                             log::info!("3D mouse: reading {vendor:04x}:{product:04x}, the device in use");
-                            followed = index;
+                            self.followed = index;
                             emit(Followed::Device(candidate.ids, before));
                         }
-                        if index == followed {
-                            used_at = Some(at);
+                        if index == self.followed {
+                            self.used_at = Some(at);
                         }
                     }
-                    if index == followed {
+                    if index == self.followed {
                         emit(Followed::Report(&candidate.layout, bytes));
                     }
                 }
                 Err(error) => {
                     log::info!("3D mouse disconnected: {error}");
-                    candidates.remove(index);
-                    if index < buttons.len() {
-                        buttons.remove(index);
+                    self.candidates.remove(index);
+                    if index < self.buttons.len() {
+                        self.buttons.remove(index);
                     }
-                    if index == followed {
+                    if index == self.followed {
                         emit(Followed::Gone);
-                        followed = 0;
-                        used_at = None;
-                        if let Some(next) = candidates.first() {
-                            emit(Followed::Device(next.ids, buttons.first().copied().flatten()));
+                        self.followed = 0;
+                        self.used_at = None;
+                        if let Some(next) = self.candidates.first() {
+                            emit(Followed::Device(next.ids, self.buttons.first().copied().flatten()));
                         }
-                    } else if index < followed {
-                        followed -= 1;
+                    } else if index < self.followed {
+                        self.followed -= 1;
                     }
                     continue;
                 }
             }
             index += 1;
         }
+        heard
+    }
+}
+
+/// Reads every candidate and follows the one in use ([`Following`]). Returns when none is left.
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+fn follow<D: ReportSource>(candidates: Vec<Candidate<D>>, now: impl Fn() -> Instant, mut emit: impl FnMut(Followed<'_>)) {
+    let mut following = Following::new();
+    for candidate in candidates {
+        following.add(candidate, &mut emit);
+    }
+    let mut report = [0_u8; REPORT_BUFFER_BYTES];
+    while !following.candidates.is_empty() {
+        following.pass(&mut report, &now, &mut emit);
+    }
+}
+
+/// The device being read is this one now ([`Followed::Device`]).
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", test))]
+fn follow_device(ctx: &Context, shared: &Mutex<Reading>, ids: Option<(u16, u16)>, buttons: Option<u32>) {
+    connected(ctx, shared, Source::Hid(ids));
+    // Taken over from another device: what it reported meanwhile is its baseline.
+    if let Some(buttons) = buttons
+        && let Ok(mut reading) = shared.lock()
+    {
+        reading.set_buttons(ButtonSet::from_mask(buttons));
     }
 }
 
@@ -923,7 +973,7 @@ fn reader(ctx: Context, shared: Arc<Mutex<Reading>>, bridge: crate::nav_bridge::
                     let info = device.get_device_info().ok()?;
                     let layout = device_layout(&device, info.vendor_id())?;
                     let strings = device_strings(&device);
-                    Some(Candidate { device, layout, ids: (info.vendor_id(), info.product_id()), strings })
+                    Some(Candidate { device, layout, ids: Some((info.vendor_id(), info.product_id())), strings })
                 };
                 #[cfg(target_os = "windows")]
                 {
@@ -942,13 +992,7 @@ fn reader(ctx: Context, shared: Arc<Mutex<Reading>>, bridge: crate::nav_bridge::
         follow(open, Instant::now, |event| match event {
             Followed::Device(ids, buttons) => {
                 strings = names.iter().find(|(known, _)| *known == ids).map_or(&[][..], |(_, strings)| strings.as_slice());
-                connected(&ctx, &shared, Source::Hid(Some(ids)));
-                // Taken over from another device: what it reported meanwhile is its baseline.
-                if let Some(buttons) = buttons
-                    && let Ok(mut reading) = shared.lock()
-                {
-                    reading.set_buttons(ButtonSet::from_mask(buttons));
-                }
+                follow_device(&ctx, &shared, ids, buttons);
             }
             Followed::Report(..) if bridge.claims(strings) => {}
             Followed::Report(layout, report) => publish(&ctx, &shared, *layout, report),
@@ -1145,26 +1189,29 @@ const UNREADABLE_RETRY: Duration = Duration::from_secs(30);
 #[cfg(target_os = "linux")]
 const SMED_ANSWER: Duration = Duration::from_secs(1);
 
-/// When the direct device last failed to open, and which node has had its failure said out loud: a
-/// device that is there but unreadable (no permission) does not keep the choice from a daemon that
+/// When the direct device last failed to open, and which nodes have had their failure said out loud:
+/// a device that is there but unreadable (no permission) does not keep the choice from a daemon that
 /// works, and the warning about the udev rule is made once per node, not every retry.
 #[cfg(target_os = "linux")]
 #[derive(Default)]
 struct Unreadable {
     at: Option<Instant>,
-    said: Option<std::path::PathBuf>,
+    said: std::collections::BTreeSet<std::path::PathBuf>,
 }
 
 #[cfg(target_os = "linux")]
 impl Unreadable {
-    /// `path` could not be opened. Whether to say so: not if this node's failure was already said.
+    /// No device opened, `path` among them. Whether to say so: not if this node's failure was already
+    /// said.
     fn failed(&mut self, path: &std::path::Path) -> bool {
         self.at = Some(Instant::now());
-        let new = self.said.as_deref() != Some(path);
-        if new {
-            self.said = Some(path.to_owned());
-        }
-        new
+        self.say(path)
+    }
+
+    /// Whether to say that `path` could not be opened, without holding it against the direct reader:
+    /// another device did open.
+    fn say(&mut self, path: &std::path::Path) -> bool {
+        self.said.insert(path.to_owned())
     }
 
     /// A device opened: nothing is held against it, and another node's failure is news again.
@@ -1173,7 +1220,7 @@ impl Unreadable {
     }
 }
 
-/// Whether the direct reader can be chosen: a device was found, and it did not just fail to open
+/// Whether the direct reader can be chosen: a device was found, and none just failed to open
 /// (`since_failed`, how long ago, if it did): without that a device that is there but unreadable
 /// (no permission) would keep winning and a working spacenavd would never be tried.
 #[cfg(target_os = "linux")]
@@ -1221,7 +1268,8 @@ fn choose(wanted: SpaceMouseDriver, spacenavd: bool, direct: bool) -> Option<Pic
 /// What the reader looks at, so that a test can stand in for the machine.
 #[cfg(target_os = "linux")]
 trait System {
-    fn find(&self) -> Option<hidraw::Device>;
+    /// Every 3D mouse there is, readable or not.
+    fn find(&self) -> Vec<hidraw::Device>;
     fn daemon_exists(&self) -> bool;
     fn daemon_connect(&self) -> Option<std::os::unix::net::UnixStream>;
     fn smed_exists(&self) -> bool;
@@ -1248,13 +1296,42 @@ struct Times {
     smed_answer: Duration,
 }
 
+/// Opens `devices`, leaving out those that can't be: one without permission doesn't keep the others
+/// from being read. `reading` says whether any is read already.
+#[cfg(target_os = "linux")]
+fn open_devices<S: System>(system: &S, devices: Vec<hidraw::Device>, reading: bool, unreadable: &mut Unreadable) -> Vec<Candidate<hidraw::Node>> {
+    let (mut open, mut failed) = (Vec::new(), Vec::new());
+    for device in devices {
+        match system.open(&device.path) {
+            Ok(file) => open.push((device, file)),
+            Err(error) => failed.push((device.path, error)),
+        }
+    }
+    let none = open.is_empty() && !reading;
+    if !open.is_empty() && !reading {
+        unreadable.opened();
+    }
+    for (path, error) in failed {
+        let say = if none { unreadable.failed(&path) } else { unreadable.say(&path) };
+        if say {
+            log::warn!("3D mouse: cannot open {}: {error}. A udev rule granting the logged-in user access is needed.", path.display());
+        }
+    }
+    open.into_iter()
+        .map(|(device, file)| {
+            log::info!("3D mouse: reading {}", device.path.display());
+            Candidate { device: hidraw::Node::new(device.path, file), layout: device.layout, ids: device.ids, strings: Vec::new() }
+        })
+        .collect()
+}
+
 /// The machine itself.
 #[cfg(target_os = "linux")]
 struct Machine;
 
 #[cfg(target_os = "linux")]
 impl System for Machine {
-    fn find(&self) -> Option<hidraw::Device> {
+    fn find(&self) -> Vec<hidraw::Device> {
         hidraw::find()
     }
 
@@ -1293,12 +1370,14 @@ impl System for Machine {
 /// and, for the daemon's stream, at least every 250 ms while records keep arriving, so the wait is
 /// bounded whatever the cap is doing.
 /// Reads the 3D mouse through spacenavd or `/dev/hidrawN`, as `Drivers::choice` says (Automatic
-/// is the device itself when it opens, else spacenavd, whose `spnavcfg` settings, swapped and
-/// inverted axes, sensitivity, dead zones, apply then as in other programs). Both reads wake up when idle to see whether the choice changed, which then
-/// moves to the other reader without a restart. hidraw is opened non-blocking and ends with an
-/// error when the device is unplugged. Opening needs permission: most distributions grant it to
-/// the logged-in user for devices that carry the `uaccess` udev tag, which a rule for the 3D mouse
-/// has to add. Ends when `Drivers::quit` is set.
+/// is the device itself when one opens, else spacenavd, whose `spnavcfg` settings, swapped and
+/// inverted axes, sensitivity, dead zones, apply then as in other programs). Read directly, every
+/// 3D mouse that opens is read and the one in use followed ([`Following`]). Both reads wake up when
+/// idle to see whether the choice changed, which then moves to the other reader without a restart.
+/// hidraw is opened non-blocking and ends with an error when the device is unplugged; one plugged
+/// in meanwhile is picked up. Opening needs permission: most distributions grant it to the
+/// logged-in user for devices that carry the `uaccess` udev tag, which a rule for the 3D mouse has
+/// to add. Ends when `Drivers::quit` is set.
 #[cfg(target_os = "linux")]
 fn reader<S: System>(ctx: Context, shared: Arc<Mutex<Reading>>, drivers: Arc<Drivers>, system: S) {
     let times = system.times();
@@ -1310,12 +1389,12 @@ fn reader<S: System>(ctx: Context, shared: Arc<Mutex<Reading>>, drivers: Arc<Dri
     // looked at again after a wait, or at once when it restarts.
     let mut smed_empty: Option<Instant> = None;
     while !drivers.quit.load(Ordering::Relaxed) {
-        let device = system.find();
+        let devices = system.find();
         let present = DriversPresent {
             smed: system.smed_exists(),
             spacenavd: system.daemon_exists(),
-            direct: device.is_some(),
-            denied: unreadable.at.is_some() && device.is_some(),
+            direct: !devices.is_empty(),
+            denied: unreadable.at.is_some() && !devices.is_empty(),
         };
         drivers.publish(present);
         let wanted = drivers.choice();
@@ -1387,7 +1466,7 @@ fn reader<S: System>(ctx: Context, shared: Arc<Mutex<Reading>>, drivers: Arc<Dri
             }
             if looked.elapsed() >= times.look_every {
                 looked = Instant::now();
-                let now_device = system.find();
+                let now_devices = system.find();
                 let now_smed = system.smed_exists();
                 smed_gone |= !now_smed;
                 // smed started (its socket appeared since this read began): it is read instead, where it
@@ -1409,13 +1488,13 @@ fn reader<S: System>(ctx: Context, shared: Arc<Mutex<Reading>>, drivers: Arc<Dri
                 let now_present = DriversPresent {
                     smed: now_smed,
                     spacenavd: system.daemon_exists(),
-                    direct: now_device.is_some(),
+                    direct: !now_devices.is_empty(),
                     // Not while the device itself is what is being read: it opened.
-                    denied: pick != Some(Pick::Direct) && failed_at.is_some() && now_device.is_some(),
+                    denied: pick != Some(Pick::Direct) && failed_at.is_some() && !now_devices.is_empty(),
                 };
                 drivers.publish(now_present);
                 if switch_back(wanted, pick, now_present, failed_at.map(|at| at.elapsed()), times.unreadable_retry, || {
-                    let opened = now_device.as_ref().is_some_and(|device| system.open(&device.path).is_ok());
+                    let opened = now_devices.iter().any(|device| system.open(&device.path).is_ok());
                     if !opened {
                         failed_at = Some(Instant::now());
                     }
@@ -1426,8 +1505,8 @@ fn reader<S: System>(ctx: Context, shared: Arc<Mutex<Reading>>, drivers: Arc<Dri
             }
             drivers.choice() != wanted
         };
-        match (pick, daemon, device) {
-            (Some(Pick::Spacenavd), Some(daemon), _) => {
+        match (pick, daemon) {
+            (Some(Pick::Spacenavd), Some(daemon)) => {
                 log::info!("3D mouse: reading spacenavd, which applies the spnavcfg settings");
                 if let Err(error) = daemon.set_read_timeout(Some(times.wake)) {
                     log::warn!("3D mouse: spacenavd reads cannot time out ({error}); a change of driver waits for the next event");
@@ -1445,23 +1524,33 @@ fn reader<S: System>(ctx: Context, shared: Arc<Mutex<Reading>>, drivers: Arc<Dri
                 // open) is kept for the next choice.
                 unreadable.at = failed_at;
             }
-            (Some(Pick::Direct), _, Some(device)) => match system.open(&device.path) {
-                Ok(file) => {
-                    unreadable.opened();
-                    log::info!("3D mouse: reading {}", device.path.display());
-                    connected(&ctx, &shared, Source::Hid(device.ids));
-                    hidraw::read_reports(file, |report| publish(&ctx, &shared, device.layout, report), &mut stop);
+            (Some(Pick::Direct), _) => {
+                let open = open_devices(&system, devices, false, &mut unreadable);
+                if !open.is_empty() {
+                    let mut scanned = Instant::now();
+                    hidraw::follow_reports(
+                        open,
+                        |event| match event {
+                            Followed::Device(ids, buttons) => follow_device(&ctx, &shared, ids, buttons),
+                            Followed::Report(layout, report) => publish(&ctx, &shared, *layout, report),
+                            Followed::Gone => reset(&ctx, &shared),
+                        },
+                        |is_read| {
+                            if stop() {
+                                return None;
+                            }
+                            if scanned.elapsed() < times.look_every {
+                                return Some(Vec::new());
+                            }
+                            // A device plugged in since, or one that now has permission.
+                            scanned = Instant::now();
+                            let new = system.find().into_iter().filter(|device| !is_read(&device.path)).collect();
+                            Some(open_devices(&system, new, true, &mut unreadable))
+                        },
+                    );
                     reset(&ctx, &shared);
                 }
-                Err(error) => {
-                    if unreadable.failed(&device.path) {
-                        log::warn!(
-                            "3D mouse: cannot open {}: {error}. A udev rule granting the logged-in user access is needed.",
-                            device.path.display()
-                        );
-                    }
-                }
-            },
+            }
             _ => {}
         }
         if smed_restarted {
@@ -2108,7 +2197,7 @@ mod tests {
                     steps: std::cell::RefCell::new(steps.iter().map(|(ms, bytes)| (*ms, bytes.to_vec())).collect()),
                 },
                 layout,
-                ids: (0x256f, *product),
+                ids: Some((0x256f, *product)),
                 strings: Vec::new(),
             })
             .collect();
@@ -2117,7 +2206,8 @@ mod tests {
             candidates,
             || clock.get(),
             |event| match event {
-                Followed::Device((_, product), buttons) => {
+                Followed::Device(ids, buttons) => {
+                    let (_, product) = ids.unwrap_or_default();
                     read = product;
                     seen.push(Seen::Device(product));
                     seen.extend(buttons.map(Seen::Baseline));
@@ -2889,6 +2979,10 @@ mod tests {
         use std::path::{Path, PathBuf};
 
         pub const IDS: (u16, u16) = (0x046d, 0xc62b);
+        /// A second 3D mouse, listed before the first as a Universal Receiver was.
+        pub const RECEIVER_IDS: (u16, u16) = (0x256f, 0xc652);
+        const DEVICE: &str = "/dev/hidraw-fake";
+        const RECEIVER: &str = "/dev/hidraw-receiver";
 
         #[derive(Default)]
         pub struct World {
@@ -2898,6 +2992,10 @@ mod tests {
             pub device_end: Option<UnixStream>,
             pub daemon_end: Option<UnixStream>,
             pub opens: u32,
+            /// The receiver: plugged in, whether it may be opened, and its end of the reader's node.
+            pub receiver: bool,
+            pub receiver_openable: bool,
+            pub receiver_end: Option<UnixStream>,
             pub connects: u32,
             /// smed's socket is there, and its end of the connection the reader made to it.
             pub smed: bool,
@@ -2978,8 +3076,13 @@ mod tests {
                 Some(ours)
             }
 
-            fn find(&self) -> Option<hidraw::Device> {
-                self.world().device.then(|| hidraw::Device { path: PathBuf::from("/dev/hidraw-fake"), layout: Layout::default(), ids: Some(IDS) })
+            fn find(&self) -> Vec<hidraw::Device> {
+                let world = self.world();
+                [(world.receiver, RECEIVER, RECEIVER_IDS), (world.device, DEVICE, IDS)]
+                    .into_iter()
+                    .filter(|(there, ..)| *there)
+                    .map(|(_, path, ids)| hidraw::Device { path: PathBuf::from(path), layout: Layout::default(), ids: Some(ids) })
+                    .collect()
             }
 
             fn daemon_exists(&self) -> bool {
@@ -2997,15 +3100,20 @@ mod tests {
                 Some(ours)
             }
 
-            fn open(&self, _: &Path) -> std::io::Result<Box<dyn std::io::Read>> {
+            fn open(&self, path: &Path) -> std::io::Result<Box<dyn std::io::Read>> {
                 let mut world = self.world();
                 world.opens += 1;
-                if !world.openable {
+                let receiver = path == Path::new(RECEIVER);
+                if !(if receiver { world.receiver_openable } else { world.openable }) {
                     return Err(std::io::ErrorKind::PermissionDenied.into());
                 }
                 let (ours, theirs) = UnixStream::pair().unwrap();
                 ours.set_nonblocking(true).unwrap();
-                world.device_end = Some(theirs);
+                if receiver {
+                    world.receiver_end = Some(theirs);
+                } else {
+                    world.device_end = Some(theirs);
+                }
                 Ok(Box::new(ours))
             }
 
@@ -3697,6 +3805,77 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(reader.key().as_deref(), Some("spacenavd"));
         assert_eq!(fake.world().opens, 0, "the device was never opened");
+    }
+
+    /// The SpaceMouse pushes along X until the reader is reading it and has the push.
+    #[cfg(target_os = "linux")]
+    fn push_until_read(reader: &machine::Running) {
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(end) = reader.fake.world().device_end.as_mut() {
+                std::io::Write::write_all(end, PUSH_X).ok();
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            let reading = *reader.shared.lock().unwrap();
+            if reading.device == Some(Source::Hid(Some(machine::IDS))) && reading.axes.translation[0] == 100 {
+                return;
+            }
+            assert!(Instant::now() < until, "the SpaceMouse is not read: {:?}", reading.device.map(Source::key));
+        }
+    }
+
+    /// A receiver with nothing paired is listed first, opens and sends nothing: the SpaceMouse after
+    /// it is read as soon as it moves, and the receiver again once the SpaceMouse is unplugged.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_idle_first_node_does_not_keep_a_later_spacemouse_from_being_read() {
+        use machine::{Fake, Running};
+        let fake = Fake::default();
+        {
+            let mut world = fake.world();
+            (world.receiver, world.receiver_openable, world.device, world.openable) = (true, true, true, true);
+        }
+        let reader = Running::start(SpaceMouseDriver::Automatic, fake.clone());
+        reader.reads("hid 256f:c652");
+        push_until_read(&reader);
+        fake.unplug();
+        reader.reads("hid 256f:c652");
+        assert_eq!(fake.world().opens, 2, "each node was opened once");
+    }
+
+    /// A node the user may not open doesn't keep the others from being read, nor send the choice to
+    /// spacenavd.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_node_without_permission_does_not_block_a_later_one() {
+        use machine::{Fake, Running};
+        let fake = Fake::default();
+        {
+            let mut world = fake.world();
+            (world.receiver, world.device, world.openable, world.daemon) = (true, true, true, true);
+        }
+        let reader = Running::start(SpaceMouseDriver::Automatic, fake.clone());
+        reader.reads("hid 046d:c62b");
+        push_until_read(&reader);
+        let present = reader.drivers.present();
+        assert!(present.direct && !present.denied, "{present:?}");
+        assert_eq!(fake.world().connects, 0, "spacenavd was not needed");
+    }
+
+    /// A SpaceMouse plugged in while another node is being read is picked up without a restart.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_spacemouse_plugged_in_later_is_read() {
+        use machine::{Fake, Running};
+        let fake = Fake::default();
+        {
+            let mut world = fake.world();
+            (world.receiver, world.receiver_openable, world.openable) = (true, true, true);
+        }
+        let reader = Running::start(SpaceMouseDriver::Automatic, fake.clone());
+        reader.reads("hid 256f:c652");
+        fake.world().device = true;
+        push_until_read(&reader);
     }
 
     /// The failure of a device to open is said once per node, and forgotten when one opens.
