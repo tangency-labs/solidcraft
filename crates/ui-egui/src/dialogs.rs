@@ -7845,13 +7845,15 @@ fn missing_pick(error: &str) -> bool {
 
 /// A refusal that is guidance, not a failure of the design, so the dialog offers nothing to
 /// report (#10181): the command is not available here, the pick is in the sketch already, or
-/// Frame Member took back a pick that would make it fail, or every body is hidden (#26199).
+/// Frame Member took back a pick that would make it fail, or every body is hidden (#26199), or no
+/// part generator is installed (#45612).
 fn context_refusal(app: &SolveApp, d: &Dialog, error: &str) -> bool {
     already_linked(error)
         || command_disabled(app, d, error)
         || crate::dialogs_frame::refused_pick(error)
         || feature_pick_refusal(error)
         || crate::op_auto::no_shown_body(error)
+        || crate::dialogs_generator::none_installed(app, error)
 }
 
 /// A body-or-feature input's refusal of a feature that produces no bodies or comes at or after the
