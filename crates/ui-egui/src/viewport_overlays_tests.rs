@@ -70,6 +70,32 @@ fn details_descriptions_are_pure_and_live_edits_preserve_custom_companions() {
     assert_eq!(h.app.session.analysis, before, "drawing never snaps arbitrary vectors to an axis");
 }
 
+/// A limit given as an expression goes on following its parameter after another setting of the
+/// card is changed; a limit edited on the card is the number typed.
+#[test]
+fn thickness_details_keep_a_limit_that_follows_a_parameter() {
+    use crate::ui_kit::DetailValue as V;
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+    h.app.run("parameters.add", json!({"name": "wall", "expression": "2 mm"})).unwrap();
+    h.app.run("inspect.thickness", json!({"min": "wall", "max": "wall * 3", "edge_margin": "wall / 4"})).unwrap();
+    let limits = |h: &Harness| match h.app.session.analysis {
+        Some(solidcraft_engine::SurfaceAnalysis::Thickness { min, max, edge_margin, .. }) => (min, max, edge_margin),
+        _ => panic!("the analysis stays on"),
+    };
+    let edit = |h: &mut Harness, id: &str, value: V| {
+        let effect = h.app.session.status_items().remove(0);
+        let params = crate::viewport_details::edit_params(&h.app, &effect, id, &value).unwrap();
+        h.app.run(&effect.command, params).unwrap();
+    };
+    edit(&mut h, "focus", V::Check(true));
+    h.app.run("parameters.change", json!({"name": "wall", "expression": "4 mm"})).unwrap();
+    assert_eq!(limits(&h), (4.0, Some(12.0), 1.0), "all three still follow");
+    edit(&mut h, "max", V::Length { value: 20.0, units: "mm".into(), decimals: 2 });
+    h.app.run("parameters.change", json!({"name": "wall", "expression": "2 mm"})).unwrap();
+    assert_eq!(limits(&h), (2.0, Some(20.0), 0.5), "the typed limit stays, the others follow");
+}
+
 /// Thickness Analysis's card edits its thinnest and thickest wall, in mm whatever the design's
 /// unit, and keeps the other: a bare number would be read in the design's unit.
 #[test]
@@ -208,6 +234,41 @@ fn section_details_live_fields_reconstruct_arbitrary_plane_without_losing_compan
     h.app.run("inspect.section", params).unwrap();
     assert_eq!(h.app.session.section.len(), 1);
     assert!((plane(&h).1 - flipped.1).len() < 1e-9);
+}
+
+/// The Section card saves its edit to the saved section on show, which stays on the plane it follows.
+#[test]
+fn section_details_keep_a_saved_section_on_the_plane_it_follows() {
+    use crate::ui_kit::DetailValue as V;
+    let mut h = Harness::new();
+    h.app.run("parameters.add", json!({"name":"station","expression":"10 mm"})).unwrap();
+    h.app.run("parameters.add", json!({"name":"gap","expression":"2 mm"})).unwrap();
+    h.app.run("construct.plane.offset", json!({"name":"Datum","base":"XY","offset":"station"})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"Datum","offset":"gap","follow":true,"save":"Cut"})).unwrap();
+    let edit = |h: &mut Harness, id: &str, value: V| {
+        let effect = h.app.session.status_items().remove(0);
+        let params = crate::viewport_details::edit_params(&h.app, &effect, id, &value).unwrap();
+        h.app.run("inspect.section", params).unwrap();
+    };
+    let offset = |h: &Harness| h.app.session.doc.saved_sections[0].planes[0].attachment.as_ref().map(|a| a.offset.clone());
+    let height = |h: &Harness| h.app.session.section[0].origin.z;
+    let start = height(&h);
+    edit(&mut h, "hatch", V::Check(false));
+    assert_eq!(offset(&h).as_deref(), Some("gap"), "hatch lines");
+    assert!(!h.app.session.section_hatch);
+    assert!((height(&h) - start).abs() < 1e-9);
+    let flip = h.app.session.section[0].normal.z < 0.0;
+    edit(&mut h, "flip", V::Check(!flip));
+    assert_eq!(offset(&h).as_deref(), Some("gap"), "flip");
+    assert!((height(&h) - start).abs() < 1e-9);
+    assert_eq!(h.app.session.section[0].normal.z < 0.0, !flip);
+    h.app.run("parameters.change", json!({"name":"gap","expression":"4 mm"})).unwrap();
+    assert!((height(&h) - start).abs() > 1.0, "the typed offset still drives the cut");
+    // A new distance replaces the typed offset; the cut still follows its plane.
+    edit(&mut h, "offset", V::Length { value: 25.0, units: "mm".into(), decimals: 2 });
+    assert!((height(&h) - 25.0).abs() < 1e-9);
+    h.app.run("parameters.change", json!({"name":"station","expression":"13 mm"})).unwrap();
+    assert!((height(&h) - 28.0).abs() < 1e-9, "{}", height(&h));
 }
 
 #[test]
@@ -4312,6 +4373,37 @@ fn an_analysis_takes_its_direction_from_the_selection_and_reverses_it() {
         h.app.session.selection = vec![axis, plane];
         refused(&mut h, &press);
         near(direction(&h), [1.0, 0.0, 0.0]);
+    }
+}
+
+/// At 100 mm radius the 0.01° arc stays within 0.000000381 mm of its chord. Even when
+/// drawn straight, it gives the same Z axis as a quarter turn.
+#[test]
+fn an_analysis_uses_the_circle_axis_even_for_a_short_arc() {
+    use solidcraft_engine::status_items::StatusSetting;
+    use solidcraft_kernel::EdgeCurveKind;
+
+    for angle in ["0.01 deg", "90 deg"] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("sketch.create", json!({"plane":"XZ","name":"Profile"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[90,0],"p1":[100,10]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("solid.revolve", json!({"sketch":"Profile","axis":"Z","angle":angle,"body_name":"Ring"})).unwrap();
+        let state = h.app.session.world_state().unwrap();
+        let ring = state.body("Ring").unwrap();
+        let index = (0..ring.body.edge_count())
+            .find(|&i| matches!(ring.body.edge_curve_kind(i), EdgeCurveKind::Circle { radius, .. } if (radius - 100.0).abs() < 1e-9))
+            .expect("outer circular edge");
+        let point = ring.mesh().edges[index][0];
+        h.app.run("inspect.accessibility", json!({"direction":[1,0,0]})).unwrap();
+        let key = crate::viewport_status::identity(&h.app.session.status_items()[0]);
+        h.app.session.selection = vec![Sel::Edge { body: "Ring".into(), index, point }];
+        for (action, want) in [("direction_selection", [0.0, 0.0, 1.0]), ("direction_reverse", [0.0, 0.0, -1.0])] {
+            crate::viewport_details::dispatch(&mut h.app, &h.ctx, &key, crate::ui_kit::DetailEvent::Action(action.into()));
+            let StatusSetting::Accessibility { direction } = h.app.session.status_items().remove(0).setting else { panic!("expected Accessibility") };
+            assert_eq!(direction, want, "{angle} {action}");
+        }
     }
 }
 

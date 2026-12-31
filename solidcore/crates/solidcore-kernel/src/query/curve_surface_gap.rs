@@ -7797,6 +7797,190 @@ pub(crate) fn moved_pair_data(
     }))
 }
 
+/// Not upstream (tangency-labs/solidcraft#34228): a bound, up to rounding, on how far a curve and a
+/// surface after a move of matrix `m` lie from the exact image of the ones before it, at equal
+/// parameters, over `range` and over the UV trim `uv`, which is on both surfaces: the larger of
+/// the curve's and the surface's. `None` where the two have other knots, degrees or weights, or
+/// a part is not enclosed.
+///
+/// Surfaces: with the nets' knots and weights equal, both nets have at each parameter one
+/// rational basis, so the net after is within the largest control point distance
+/// ([`moved_points_room`]) of the image of the net before. (The trim's own rounding, a line's,
+/// moves the point on both nets alike.) Each surface lies within its residual
+/// ([`bisection_residual`]) of its net, and both residuals are counted, but for two cylinders,
+/// cones, spheres or tori of the same radii and semi-angle ([`same_analytic_shape`]): their
+/// point is one function of those numbers and of the net's parametrisation in the frame that
+/// the move carries over, so it lies off the net alike before and after, and only what the
+/// bound after exceeds the bound before by is counted. Their evaluations round differently in
+/// the two frames, by some ulps of the coordinates, and that is not counted: for these surfaces
+/// the room says which trims are worth keeping and proves nothing of them. What a kept trim
+/// covers is proved on the data after the move (`cover_moved_trims`).
+///
+/// Curves: the same by their control points, with what each lies off its data. Two lines are
+/// taken at the ends of `range` instead, because a line's data may span a domain far longer than
+/// its edge, whose ends round by far more than the edge does. The exact lines are affine in the
+/// parameter, and so is the difference of one and the image of the other, whose length is then
+/// at most the larger of its values at the two ends ([`moved_line_point_room`]).
+///
+/// # Errors
+///
+/// The kernel's unported and cancelled statuses.
+pub(crate) fn moved_pair_image_room(
+    k: &Kernel,
+    before: (&Surface, &Curve),
+    after: (&Surface, &Curve),
+    uv: &Curve,
+    range: [f64; 2],
+    m: [[f64; 4]; 4],
+) -> Result<Option<f64>> {
+    use crate::curve::curve::CurveKind;
+    let [lo, hi] = range;
+    if !(lo.is_finite() && hi.is_finite() && lo < hi) {
+        return Ok(None);
+    }
+    k.check_cancelled(OP)?;
+    let ((s0, c0), (s1, c1)) = (before, after);
+    let Some(norm) = affine_linear_norm_upper(m).map(Ivl::from) else {
+        return Ok(None);
+    };
+    let curve = if let (CurveKind::Line(_), CurveKind::Line(_)) = (c0.kind(), c1.kind()) {
+        let mut worst = 0.0_f64;
+        for t in range {
+            let Some(room) = moved_line_point_room(k, c0, c1, t, norm, m)? else {
+                return Ok(None);
+            };
+            worst = worst.max(room);
+        }
+        worst
+    } else {
+        let (Some((a0, e0)), Some((a1, e1))) =
+            (exact_curve_data(c0, false)?, exact_curve_data(c1, false)?)
+        else {
+            return Ok(None);
+        };
+        if a0.p != a1.p || a0.n != a1.n || a0.u != a1.u {
+            return Ok(None);
+        }
+        let Some(points) = moved_points_room(&a0.pw, &a1.pw, a0.n, m) else {
+            return Ok(None);
+        };
+        (Ivl::from(points) + norm * Ivl::from(e0) + Ivl::from(e1)).hi
+    };
+    let Some((wn, _)) = exact_curve_data(uv, true)? else {
+        return Ok(None);
+    };
+    let mut probes = Vec::new();
+    for i in 0..TRIM_PROBES {
+        let t = if i + 1 == TRIM_PROBES {
+            hi
+        } else {
+            lo + (hi - lo) * (i as f64) / ((TRIM_PROBES - 1) as f64)
+        };
+        let p = uv.evaluate_point(k, t)?;
+        probes.push(Point2::new(p.x, p.y));
+    }
+    let (Some(net0), Some(net1)) = (
+        NetSurface::of_exact(k, s0, &probes)?,
+        NetSurface::of_exact(k, s1, &probes)?,
+    ) else {
+        return Ok(None);
+    };
+    let (n0, n1) = (&net0.net, &net1.net);
+    if net0.offset.is_some()
+        || net1.offset.is_some()
+        || (n0.p, n0.q, n0.nu, n0.nv) != (n1.p, n1.q, n1.nu, n1.nv)
+        || n0.u != n1.u
+        || n0.v != n1.v
+        || !trim_within_knots(&wn, n1)
+    {
+        return Ok(None);
+    }
+    let Some(net) = n0
+        .nu
+        .checked_mul(n0.nv)
+        .and_then(|count| moved_points_room(&n0.pw, &n1.pw, count, m))
+    else {
+        return Ok(None);
+    };
+    let window = nurbs_uv_box(&wn);
+    let (Some(r0), Some(r1)) = (
+        bisection_residual(k, s0, &net0, window)?,
+        bisection_residual(k, s1, &net1, window)?,
+    ) else {
+        return Ok(None);
+    };
+    let (r0, r1) = (Ivl::from(r0), Ivl::from(r1));
+    let off_net = if same_analytic_shape(s0, s1) {
+        Ivl::from((r1 - r0).hi.max(0.0))
+    } else {
+        norm * r0 + r1
+    };
+    let surface = Ivl::from(net) + off_net;
+    let room = surface.hi.max(curve);
+    Ok(room.is_finite().then_some(room))
+}
+
+/// Whether `a` and `b` are both cylinders, cones, spheres or tori, of the same radii and
+/// semi-angle to the last bit. A cone's semi-angle may have the other sign: a mirrored frame's
+/// axis runs against the image of the old one.
+fn same_analytic_shape(a: &Surface, b: &Surface) -> bool {
+    use crate::surface::implicit::AnalyticSupport as Support;
+    let same = |x: f64, y: f64| x.to_bits() == y.to_bits();
+    match (Support::of(a), Support::of(b)) {
+        (Some(Support::Cylinder { radius: x, .. }), Some(Support::Cylinder { radius: y, .. }))
+        | (Some(Support::Sphere { radius: x, .. }), Some(Support::Sphere { radius: y, .. })) => {
+            same(x, y)
+        }
+        (
+            Some(Support::Cone {
+                base_radius: x,
+                semi_angle_deg: ax,
+                ..
+            }),
+            Some(Support::Cone {
+                base_radius: y,
+                semi_angle_deg: ay,
+                ..
+            }),
+        ) => same(x, y) && same(ax.abs(), ay.abs()),
+        (
+            Some(Support::Torus {
+                major_radius: x,
+                minor_radius: mx,
+                ..
+            }),
+            Some(Support::Torus {
+                major_radius: y,
+                minor_radius: my,
+                ..
+            }),
+        ) => same(x, y) && same(mx, my),
+        _ => false,
+    }
+}
+
+/// [`moved_pair_image_room`]'s distance at `t` between the exact line `c1` and the image by `m`
+/// (of norm at most `norm`) of the exact line `c0`, enclosed; `None` where an end is not.
+fn moved_line_point_room(
+    k: &Kernel,
+    c0: &Curve,
+    c1: &Curve,
+    t: f64,
+    norm: Ivl,
+    m: [[f64; 4]; 4],
+) -> Result<Option<f64>> {
+    let (q0, q1) = (c0.evaluate_point(k, t)?, c1.evaluate_point(k, t)?);
+    let (Some(e0), Some(e1)) = (c0.point_error_bound(t), c1.point_error_bound(t)) else {
+        return Ok(None);
+    };
+    let Some(points) = moved_points_room(&[q0.x, q0.y, q0.z, 1.0], &[q1.x, q1.y, q1.z, 1.0], 1, m)
+    else {
+        return Ok(None);
+    };
+    let slack = Ivl::from(3.0).sqrt() * (norm * Ivl::from(e0) + Ivl::from(e1));
+    Ok(Some((Ivl::from(points) + slack).hi))
+}
+
 /// Not upstream (#19910): an upper bound on the spectral norm of the upper 3x3 block `L` of
 /// `m` ([`moved_pair_data`]): `‖L‖² = λmax(LᵀL) <= 1 + ‖LᵀL - I‖`, and the spectral norm of
 /// the symmetric `LᵀL - I` is at most its Frobenius norm, enclosed. `None` unless finite.
@@ -8101,9 +8285,13 @@ pub fn trim_same_parameter_gap_bound_within(
 /// and the net's distance to the surface added as [`structured_pair_bound`] adds them. Where
 /// that bound is at most `enough` it is the answer, as [`trim_same_parameter_gap_bound_within`]
 /// takes any bound at most `enough`; so is one past it, at most `over`, that is within `floor`
-/// of a gap past `enough` the parts' ends show, less those same slacks (#36256: the bisection
-/// stops within the larger of `floor` and [`CLOSE_RELATIVE`] of the gap). A gap shown past
-/// `over` is infinite, as there. Elsewhere (no such structure, or a bound that has not closed)
+/// of a gap the parts' ends show, less those same slacks (#36256: the bisection
+/// stops within the larger of `floor` and [`CLOSE_RELATIVE`] of the gap). The gap shown may be
+/// under `enough` then (#37028): a trim is fitted to the zone it is proved against, so its largest
+/// gap can lie nearer to `enough` than the roundings of any bound on it (5e-12 mm against 1e-11 on
+/// a cone of radius 1200; the bisection left such a rim without a bound after 32,761 pieces). That
+/// is for a caller with room for the bound, `over` more than `floor` past `enough`. A gap
+/// shown past `over` is infinite, as there. Elsewhere (no such structure, or a bound that has not closed)
 /// the answer is [`trim_same_parameter_gap_bound_within`]'s, with [`MAX_PIECES`] as its budget.
 /// The composed bound costs a few polynomial products per piece, where the bisection
 /// evaluates the pair's derivatives on hundreds of pieces for a gap near `enough`.
@@ -8178,8 +8366,13 @@ fn near_answer(
     if shown.lo > over {
         return Some(f64::INFINITY);
     }
-    // (a bound past `over` is of no use to the caller: the bisection may still prove one under it)
-    let closed = shown.lo > enough && bound <= over && (Ivl::from(bound) - shown).hi <= floor;
+    // (a bound past `over` is of no use to the caller: the bisection may still prove one under it.
+    // Nor is one past `enough` for a gap that may be under it, where `over` leaves it no room: the
+    // caller asks yes or no against one limit, with a line's slack taken off one and added to the
+    // other, and only the bisection may still say yes)
+    let undecided = shown.lo <= enough;
+    let room = (Ivl::from(over) - Ivl::from(enough)).lo > floor;
+    let closed = bound <= over && (Ivl::from(bound) - shown).hi <= floor && (room || !undecided);
     (bound <= enough || closed).then_some(bound)
 }
 
@@ -10105,7 +10298,8 @@ mod tests {
 
     use crate::surface::surface::composed_trim_gap::{
         bezier_segment, binomial, composed_inputs, composed_piece_bound, coordinate, fit_in_span,
-        net_patch, refined_ratio_bound, split_bezier, NEAR_MAX_DEGREE,
+        net_patch, refined_ratio_bound, run_on_difference, run_on_slack, split_bezier,
+        NEAR_MAX_DEGREE,
     };
 
     /// A line `lift` above a box's top face, inside it: its gap to the top face's plane is
@@ -13269,6 +13463,31 @@ mod tests {
         (cn, wn, net.net)
     }
 
+    /// The image of a pair under a mirror is measured only over a proper range: an edge whose
+    /// interval is empty, inside out or not a number is not compared, and does not panic.
+    #[test]
+    fn a_moved_pair_with_a_bad_range_is_not_compared() {
+        let (k, trims) = cylinder_trims();
+        let (s, curve, trim, range) = &trims[0];
+        let same = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let room =
+            |range| moved_pair_image_room(&k, (s, curve), (s, curve), trim, range, same).unwrap();
+        assert!(room(*range).is_some_and(|room| room < 1e-9));
+        for bad in [
+            [range[1], range[0]],
+            [range[0], range[0]],
+            [f64::NAN, range[1]],
+            [range[0], f64::INFINITY],
+        ] {
+            assert!(room(bad).is_none(), "{bad:?}");
+        }
+    }
+
     /// #20373: a circle's trims in the UV of its plane caps, with the edge's knots and
     /// weights, and on its cylinder's side, the iso line along the whole side, are bounded by
     /// their control points at once: the bound is the structured one, far below the `1e-5`
@@ -14322,6 +14541,295 @@ mod tests {
         }
     }
 
+    /// #37028: [`run_on_slack`] is at least the distance between a patch's polynomial run on past
+    /// a knot and the next patch, worked out here from both patches' points: past either end of a
+    /// span, along `u` and along `v`, on a rational net with a crease at its knot. On a polynomial
+    /// net with one it is that distance but for the roundings: the distance is the step in slope
+    /// times the overshoot, a convex function across the knot line, so largest on the first or
+    /// the last line of points, which the slack takes. On a polynomial net with one slope across
+    /// the knot it is the overshoot squared times the bend, under 1e-18 for the 5e-11 here. A piece inside its patch costs nothing. One further past its span, or past a
+    /// knot with its other coordinate past its own span too, is left to be moved.
+    #[test]
+    fn a_patch_run_on_past_a_knot_is_no_further_from_the_next_than_the_slack() {
+        let over = 5e-11;
+        let crease = [
+            [[0.0, 0.0, 1.0], [0.0, 1.0, 1.0]],
+            [[1.0, 1.0, 0.8], [1.2, 2.0, 0.9]],
+            [[2.0, 0.5, 1.1], [2.0, 1.0, 1.0]],
+            [[2.5, 2.0, 0.9], [3.0, 1.5, 1.3]],
+            [[5.0, 1.0, 1.2], [5.0, 0.0, 0.7]],
+        ];
+        // (spans 1 and 2 long: one slope where the step past the knot is twice the step to it)
+        let plain = crease.map(|r| r.map(|[x, z, _]| [x, z, 1.0]));
+        let mut smooth = plain;
+        smooth[3] = std::array::from_fn(|j| {
+            let (at, before) = (plain[2][j], plain[1][j]);
+            let past = |d: usize| at[d] + 2.0 * (at[d] - before[d]);
+            [past(0), past(1), 1.0]
+        });
+        let long = vec![0.0, 0.0, 0.0, 1.0, 1.0, 3.0, 3.0, 3.0];
+        let short = vec![0.0, 0.0, 1.0, 1.0];
+        let origin = [Ivl::from(0.0); 3];
+        for (points, creased, rational) in [
+            (crease, true, true),
+            (plain, true, false),
+            (smooth, false, false),
+        ] {
+            for c in 0..2 {
+                let at = |i: usize, j: usize| {
+                    let [x, z, w] = points[i][j];
+                    [x * w, 3.0 * j as f64 * w, z * w, w]
+                };
+                let (shape, u, v): ([usize; 4], _, _) = if c == 0 {
+                    ([2, 1, 5, 2], long.clone(), short.clone())
+                } else {
+                    ([1, 2, 2, 5], short.clone(), long.clone())
+                };
+                let [p, q, nu, nv] = shape;
+                let pw = (0..nu)
+                    .flat_map(|i| (0..nv).map(move |k| if c == 0 { (i, k) } else { (k, i) }))
+                    .flat_map(|(i, j)| at(i, j))
+                    .collect();
+                let net = Nurbs {
+                    p,
+                    q,
+                    nu,
+                    nv,
+                    u,
+                    v,
+                    pw,
+                };
+                let knots = [distinct_knots(&net.u), distinct_knots(&net.v)];
+                // (a patch's polynomial at `t` across the knot and `s` along it)
+                let on = |patch: [usize; 2], t: f64, s: f64| {
+                    let points = net_patch(&net, &knots, patch[0], patch[1]).unwrap();
+                    let [a, b] = [knots[c][patch[c]], knots[c][patch[c] + 1]];
+                    let t = (t - a) / (b - a);
+                    let across = [(1.0 - t) * (1.0 - t), 2.0 * t * (1.0 - t), t * t];
+                    let mut h = [0.0; 4];
+                    for (i, x) in across.iter().enumerate() {
+                        for (j, y) in [1.0 - s, s].iter().enumerate() {
+                            let at = if c == 0 { 2 * i + j } else { 3 * j + i };
+                            for (h, w) in h.iter_mut().zip(points[at]) {
+                                *h += x * y * w.mid();
+                            }
+                        }
+                    }
+                    [h[0] / h[3], h[1] / h[3], h[2] / h[3]]
+                };
+                let piece = |t: [f64; 2], s: [f64; 2]| -> Vec<[Ivl; 3]> {
+                    (0..2)
+                        .map(|i| {
+                            let uv = if c == 0 { [t[i], s[i]] } else { [s[i], t[i]] };
+                            [uv[0], uv[1], 1.0].map(Ivl::from)
+                        })
+                        .collect()
+                };
+                let slack = |t, s| run_on_slack(&piece(t, s), &net, &knots, origin);
+                for (t, from, to, past) in [
+                    ([0.5, 1.0 + over], 0, 1, 1.0 + over),
+                    ([1.0 - over, 2.5], 1, 0, 1.0 - over),
+                ] {
+                    let (a, b, slack) = slack(t, [0.0, 1.0]).unwrap();
+                    let patch = |j: usize| if c == 0 { [j, 0] } else { [0, j] };
+                    assert_eq!([a, b], patch(from));
+                    let mut most = 0.0_f64;
+                    for i in 0..=20 {
+                        let s = f64::from(i) / 20.0;
+                        let (x, y) = (on(patch(from), past, s), on(patch(to), past, s));
+                        let d: f64 = (0..3).map(|d| (x[d] - y[d]) * (x[d] - y[d])).sum();
+                        most = most.max(d.sqrt());
+                    }
+                    // (the two points' roundings: some units of 5 in the last place)
+                    let rounding = 1e-14;
+                    if creased {
+                        assert!(most > 1e-11, "{most:e}");
+                        assert!(most <= slack + rounding, "{slack:e} for {most:e}");
+                        assert!(
+                            rational || slack <= most + rounding,
+                            "{slack:e} for {most:e}"
+                        );
+                    } else {
+                        assert!(most <= rounding && slack <= 1e-18, "{slack:e} for {most:e}");
+                    }
+                }
+                assert_eq!(slack([0.5, 1.0], [0.2, 0.9]).unwrap().2, 0.0);
+                assert_eq!(slack([0.5, 1.0 + 1e-9], [0.2, 0.9]), None);
+                assert_eq!(slack([0.5, 1.0 + over], [0.2, 1.0 + over]), None);
+                // (past the net's own end there is no next patch)
+                assert_eq!(slack([0.5, 1.0], [-over, 0.9]).unwrap().2, 0.0);
+            }
+        }
+    }
+
+    /// #37028: [`run_on_difference`] far past a knot, up to a whole span, where every part of it
+    /// counts. Each net below has two spans, 1 and 2 long, and is off by more than the bound would
+    /// be without one part: the step in slope (`crease`), the bend of the two patches (`smooth`, one
+    /// slope across the knot), the weights' step (`weights`, whose homogeneous points have one slope
+    /// and only the weights a step), the division by the weight (`light`, the crease with every
+    /// weight 0.1), or the growth of a cubic's bend past its own span (`cubic`, whose second
+    /// differences change sign, with a straight next patch). From any reference point it holds, and
+    /// 100 m from the origin, with the reference there too, it is the same.
+    #[test]
+    fn every_part_of_a_patchs_run_on_past_a_knot_counts() {
+        let crease = vec![
+            [0.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [2.0, 0.5, 1.0],
+            [2.5, 2.0, 1.0],
+            [5.0, 1.0, 1.0],
+        ];
+        // (the point past the knot at one slope: twice the step before it, the span twice as long)
+        let mut smooth = crease.clone();
+        smooth[3] = [4.0, -0.5, 1.0];
+        let light = crease.iter().map(|p| p.map(|x| 0.1 * x)).collect();
+        // (homogeneous: `x w` and `z w` go on at one slope, `w` drops from 1 to a half)
+        let weights = vec![
+            [8.0, 3.0, 1.0],
+            [9.0, 3.5, 1.0],
+            [10.0, 4.0, 1.0],
+            [12.0, 5.0, 0.5],
+            [5.6, 2.4, 0.4],
+        ];
+        let cubic = vec![
+            [0.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [2.0, 1.0, 1.0],
+            [3.0, 2.0, 1.0],
+            [5.0, 4.0, 1.0],
+            [7.0, 6.0, 1.0],
+            [9.0, 8.0, 1.0],
+        ];
+        for (name, points, p, over) in [
+            ("crease", crease, 2, 0.2),
+            ("smooth", smooth, 2, 0.2),
+            ("light", light, 2, 0.2),
+            ("weights", weights, 2, 0.1),
+            ("cubic", cubic, 3, 1.8),
+        ] {
+            let made = |away: f64| {
+                let mut u = vec![0.0; p + 1];
+                u.extend(vec![1.0; p]);
+                u.extend(vec![3.0; p + 1]);
+                let row = |y: f64| {
+                    move |&[x, z, w]: &[f64; 3]| [x + away * w, (y + away) * w, z + away * w, w]
+                };
+                let net = Nurbs {
+                    p,
+                    q: 1,
+                    nu: points.len(),
+                    nv: 2,
+                    u,
+                    v: vec![0.0, 0.0, 1.0, 1.0],
+                    pw: points
+                        .iter()
+                        .flat_map(|h| [row(0.0)(h), row(3.0)(h)])
+                        .flatten()
+                        .collect(),
+                };
+                let knots = [distinct_knots(&net.u), distinct_knots(&net.v)];
+                (net, knots)
+            };
+            let (net, knots) = made(0.0);
+            // (a patch's polynomial at `u`, along the first line)
+            let on = |a: usize, u: f64| {
+                let points = net_patch(&net, &knots, a, 0).unwrap();
+                let t = (u - knots[0][a]) / (knots[0][a + 1] - knots[0][a]);
+                let mut h = [0.0; 4];
+                for i in 0..=p {
+                    let power = |x: f64, n: usize| (0..n).fold(1.0, |y, _| y * x);
+                    let b = binomial(p, i).unwrap() * power(t, i) * power(1.0 - t, p - i);
+                    for (h, x) in h.iter_mut().zip(points[2 * i]) {
+                        *h += b * x.mid();
+                    }
+                }
+                [h[0] / h[3], h[1] / h[3], h[2] / h[3]]
+            };
+            let mut most = 0.0_f64;
+            for i in 0..=40 {
+                let u = 1.0 + over * f64::from(i) / 40.0;
+                let (x, y) = (on(0, u), on(1, u));
+                let d: f64 = (0..3).map(|d| (x[d] - y[d]) * (x[d] - y[d])).sum();
+                most = most.max(d.sqrt());
+            }
+            assert!(most > 0.05, "{name}: {most:e}");
+            let bound = |away: f64, reference: [f64; 3]| {
+                let (net, knots) = made(away);
+                let reference = reference.map(|x| Ivl::from(x + away));
+                run_on_difference(&net, &knots, reference, [0, 0], (0, true), over).unwrap()
+            };
+            for reference in [[0.0; 3], [1.5, 1.0, -2.0]] {
+                let near = bound(0.0, reference);
+                assert!(near >= most, "{name}: {near:e} under {most:e}");
+                let far = bound(1e5, reference);
+                assert!(
+                    (far - near).abs() <= 1e-6 * near,
+                    "{name}: {far:e}, {near:e}"
+                );
+            }
+        }
+    }
+
+    /// #37028: an edge whose trim crosses a knot of a large spline surface, its gap just under the
+    /// cutoff, is bounded at most at the cutoff without bisecting it. The surface is cubic in `u`
+    /// with one slope at its knot 1, about 2 m long, and straight in `v`; its rows are `10` apart,
+    /// so along the trim `u = t`, `v = 1/4 + t/10` it is the row plus `10 v` in `y`, a cubic on the
+    /// row's knots. The edge is that cubic `4.99e-8` mm up in `z`: its gap at every parameter, but
+    /// for the rounding of coordinates up to 2000 mm. The trim's own knots lie elsewhere, so its
+    /// piece is cut at the surface's knot only to a rounding; moved into its patch by a share of
+    /// the span, it cost some `3e-9` mm, thirty times the room left. Against a cutoff of the gap
+    /// itself no bound in doubles is on either side for sure (they are some `1e-11` mm wide here),
+    /// so the bound within `floor` of the gap is the answer, not a bisection that rounds as much.
+    #[test]
+    fn a_gap_just_under_the_cutoff_on_a_large_surface_is_bounded_across_its_knot() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+        let k = Kernel::default();
+        let gap = 4.99e-8;
+        let u = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0];
+        let greville = |u: &[f64], i: usize| (u[i + 1] + u[i + 2] + u[i + 3]) / 3.0;
+        // (`x` even along `u`, `z` waved)
+        let row: Vec<[f64; 2]> = [0.0, 90.0, 160.0, 120.0, 30.0, -40.0]
+            .iter()
+            .enumerate()
+            .map(|(i, &z)| [1000.0 * greville(&u, i), z])
+            .collect();
+        let net = row
+            .iter()
+            .map(|&[x, z]| [0.0, 10.0].map(|y| CPoint::new(x, y, z, 1.0)).to_vec())
+            .collect();
+        let s = NurbSurface::new(net, 3, 1, u.clone(), vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+        let s = Surface::from(BSplineSurface::from_nurb(s, false));
+        let v = |t: f64| 0.25 + 0.1 * t;
+        let edge = row
+            .iter()
+            .enumerate()
+            .map(|(i, &[x, z])| CPoint::new(x, 10.0 * v(greville(&u, i)), z + gap, 1.0))
+            .collect();
+        let edge = NurbCurve::new(edge, 3, u).unwrap();
+        let edge = Curve::from(BSplineCurve::from_nurb(edge, 3, false));
+        let at = vec![0.0, 0.0, 0.0, 0.0, 0.3, 0.7, 1.1, 1.7, 2.0, 2.0, 2.0, 2.0];
+        let trim = (0..at.len() - 4)
+            .map(|i| greville(&at, i))
+            .map(|t| CPoint::new(t, v(t), 0.0, 1.0))
+            .collect();
+        let trim = NurbCurve::new(trim, 3, at).unwrap();
+        let trim = Curve::from(BSplineCurve::from_nurb(trim, 2, false));
+        for (enough, most) in [(5e-8, 5e-8), (gap, gap + 1e-9)] {
+            let before = k.work_counters.same_parameter_bisections();
+            let cut = [enough, 5e-5];
+            let g = trim_same_parameter_gap_bound_near(&k, &s, &edge, &trim, [0.0, 2.0], 1e-9, cut)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                k.work_counters.same_parameter_bisections(),
+                before,
+                "bisected: {g:e} for {enough:e}"
+            );
+            assert!(gap - 1e-12 <= g && g <= most, "{g:e} for {enough:e}");
+        }
+    }
+
     /// An edge further off its spline face than `enough`, where no composed bound applies (degree
     /// 57 on a patch of degrees 9 by 9, past [`NEAR_MAX_DEGREE`]), is bisected. The pieces that
     /// cannot widen the bound are not cut, and it is the bound of a bisection without a budget,
@@ -14427,8 +14935,9 @@ mod tests {
 
     /// #36256: a composed bound of 4 that shows a gap of 4, for a curve 0.25 off its data and a
     /// net 0.75 off its surface: the gap is between 3 and 5. A bound of 5 is the answer where
-    /// `enough` takes it or `floor` covers the 2 between the two, infinity where 3 is past
-    /// `over`, and everything else is left to the bisection.
+    /// `enough` takes it or `floor` covers the 2 between the two (#37028: also for an `enough`
+    /// between them, where `over` is more than `floor` past it), infinity where 3 is past `over`, and everything else is left to the
+    /// bisection.
     #[test]
     fn the_slacks_of_a_pair_count_against_the_gap_shown() {
         let composed = ComposedGap {
@@ -14440,7 +14949,9 @@ mod tests {
             (0.1, 5.1, 10.0, five),
             (2.1, 2.9, 10.0, five),
             (1.9, 2.9, 10.0, None),
-            (2.1, 3.1, 10.0, None),
+            (2.1, 3.1, 10.0, five),
+            (1.9, 3.1, 10.0, None),
+            (2.1, 3.1, 5.1, None),
             (2.1, 1.0, 4.9, None),
             (0.1, 1.0, 3.1, None),
             (0.1, 1.0, 2.9, infinite),
@@ -14455,9 +14966,12 @@ mod tests {
     }
 
     /// #36256: a trim that runs past a knot inside its net by 1e-11 of the span, on a flat net 1 m
-    /// long a span, its edge 1e-7 over the trim's image. The piece is moved into the span, which
-    /// may move its image by the net's speed bound (2000 mm) times the overrun: that is added to
-    /// the bound and taken off the gap shown, so the two hold the gap between them.
+    /// long a span, its edge 1e-7 over the trim's image. Halfway up the net the piece stays where
+    /// it is (#37028, [`run_on_slack`]): the two patches are one plane at one speed, so the bound
+    /// and the gap shown are the gap. Where it runs past the net's upper end too, by as much, it is
+    /// moved into the span, which may move its image by the net's speed bound (2000 mm) times the
+    /// overrun: that is added to the bound and taken off the gap shown, so the two hold the gap
+    /// between them.
     #[test]
     fn a_piece_moved_into_its_span_shows_no_more_than_the_gap() {
         let k = Kernel::default();
@@ -14476,16 +14990,26 @@ mod tests {
             pw,
         };
         let (end, gap) = (1.0 + 1e-11, 1e-7);
-        let trim = segment([[0.5, 0.5, 0.0, 1.0], [end, 0.5, 0.0, 1.0]]);
-        let curve = segment([[500.0, 5.0, gap, 1.0], [1000.0 * end, 5.0, gap, 1.0]]);
         let refine = Refine {
             target: 0.0,
             floor: 0.0,
             pieces: 4,
         };
-        let g = composed_trim_gap_bound_with(&k, &curve, &trim, &net, [0.0, 1.0], Some(refine))
-            .unwrap()
-            .unwrap();
+        let at = |v: f64| {
+            let trim = segment([[0.5, v, 0.0, 1.0], [end, v, 0.0, 1.0]]);
+            let y = 10.0 * v;
+            let curve = segment([[500.0, y, gap, 1.0], [1000.0 * end, y, gap, 1.0]]);
+            composed_trim_gap_bound_with(&k, &curve, &trim, &net, [0.0, 1.0], Some(refine))
+                .unwrap()
+                .unwrap()
+        };
+        // (coordinates up to 1000 mm: a rounding is 1.1e-13)
+        let g = at(0.5);
+        assert!(
+            gap - 1e-12 <= g.shown && g.shown <= gap && gap <= g.bound && g.bound <= gap + 1e-12,
+            "{g:?}"
+        );
+        let g = at(end);
         let moved = 1e-8;
         assert!(
             0.5 * gap <= g.shown && g.shown <= gap - moved && gap + moved <= g.bound,

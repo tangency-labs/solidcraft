@@ -59,7 +59,7 @@ fn construction(s: &Session) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     for j in &s.doc.assembly.joints {
-        format!("{} {:?} {:?} {:?} {} {} {} {}", j.id, j.kind, j.a, j.b, j.flip, j.offset, j.angle, j.suppressed).hash(&mut h);
+        format!("{} {:?} {:?} {:?} {} {} {} {} {}", j.id, j.kind, j.a, j.b, j.flip, j.reverse, j.offset, j.angle, j.suppressed).hash(&mut h);
     }
     format!("{:?}", s.doc.assembly.rigid_groups).hash(&mut h);
     format!("{:?}", s.doc.assembly.origins).hash(&mut h);
