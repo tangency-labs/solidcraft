@@ -266,12 +266,14 @@ impl View {
 
     def test_kernel_dependencies_and_ci_keep_the_strict_rule(self):
         for path in ("solidcore/crates/a/src/lib.rs", "Cargo.lock", "solidcore/Cargo.lock", ".github/workflows/ci.yml", "scripts/ci/x.py", "xtask/src/main.rs",
-                     ".config/nextest.toml", ".cargo/config.toml", "rust-toolchain.toml", "Cargo.toml", "crates/engine/Cargo.toml", "crates/engine/build.rs"):
+                     ".config/nextest.toml", ".cargo/config.toml", "rust-toolchain.toml", "Cargo.toml", "crates/engine/Cargo.toml", "crates/engine/build.rs",
+                     "crates/kernel-solidcore/src/body.rs", "crates/kernel/src/modelling.rs", "crates/kernel-api/src/lib.rs", "crates/smlib/src/lib.rs",
+                     "vendor/winit/src/lib.rs"):
             self.assertTrue(main_merge.STRICT.search(path), path)
-        for path in ("crates/kernel-solidcore/src/body.rs", "crates/ui-egui/src/navigation.rs", "docs/control-protocol.md", "crates/engine/src/rebuild.rs"):
+        for path in ("crates/engine/src/cmd/kernel.rs", "crates/ui-egui/src/navigation.rs", "docs/control-protocol.md", "crates/engine/src/rebuild.rs"):
             self.assertFalse(main_merge.STRICT.search(path), path)
-        os.makedirs("scripts/ci")
-        base, _, head = self.join(path="scripts/ci/view.rs")
+        os.makedirs("crates/kernel-solidcore/src")
+        base, _, head = self.join(path="crates/kernel-solidcore/src/view.rs")
         self.assertEqual(main_merge.merge_kind(base, head), (None, False))
 
     PAD = [f"let p{i} = {i};" for i in range(6)]
@@ -335,6 +337,40 @@ impl View {
         kind, _ = self.by_hand(above + "#[test]\n" + test, above + new + "#[test]\n" + test, above + "// main\n#[test]\n" + test,
                                above + "// main\n#[test]\n" + new + test)
         self.assertEqual(kind, (None, False))
+
+    A, Z = "fn a() {\n    one();\n}\n\n", "fn z() {\n    nine();\n}\n"
+    NEW, TEST = "fn n() {\n    three();\n}\n\n", "fn t() {\n    two();\n}\n\n"
+
+    def between(self, new, main, joined):
+        """Whether it carries by its own lines when the change adds `new` and main adds `main` at the same place, joined by hand to `joined`."""
+        kind, change = self.by_hand(self.A + self.Z, self.A + new + self.Z, self.A + main + self.Z, self.A + joined + self.Z)
+        self.assertIn(kind, ((change, True), (None, False)), "git must not be able to make this join by itself")
+        return kind[1]
+
+    def test_a_function_beside_main_s_new_test_is_carried(self):
+        self.assertTrue(self.between(self.NEW, "#[test]\n" + self.TEST, self.NEW + "#[test]\n" + self.TEST))
+
+    def test_a_function_put_under_main_s_new_attribute_in_a_conflict_is_not_carried(self):
+        self.assertFalse(self.between(self.NEW, "#[test]\n" + self.TEST, "#[test]\n" + self.NEW + self.TEST))
+
+    def test_nor_under_an_attribute_over_several_lines_or_a_comment(self):
+        attribute = '#[cfg(any(\n    unix,\n    feature = "a"\n))]\n// Main says why.\n'
+        self.assertFalse(self.between(self.NEW, attribute + self.TEST, attribute + self.NEW + self.TEST))
+
+    def test_the_change_s_attribute_put_over_main_s_new_test_is_not_carried(self):
+        # `#[cfg(unix)]` was meant for z. Over main's test it would switch that one off elsewhere.
+        self.assertFalse(self.between("#[cfg(unix)]\n", "#[test]\n" + self.TEST, "#[cfg(unix)]\n#[test]\n" + self.TEST))
+
+    def test_the_change_s_attribute_kept_on_its_function_is_carried(self):
+        self.assertTrue(self.between("#[cfg(unix)]\n", "static M: u8 = 1;\n", "static M: u8 = 1;\n#[cfg(unix)]\n"))
+
+    def test_what_an_attribute_belongs_to(self):
+        lines = ["#[ignore]", "", "// why", "#[cfg(any(", '    feature = "a)",', "))]", "@decorator", "*x = 1;"]
+        self.assertEqual(main_merge.code_below(lines, 1), "*x = 1;")
+        self.assertIsNone(main_merge.code_below(lines, 8))
+        self.assertEqual(main_merge.attribute_above(lines, 3), "#[ignore]")
+        self.assertEqual(main_merge.attribute_above(lines, 6), "))]")
+        self.assertIsNone(main_merge.attribute_above(lines, 8))
 
     def test_a_join_edited_by_hand_under_a_clean_merge_stops_the_chain(self):
         base, _, middle = self.join(lambda t: t.replace("        spin(app);\n", "        spin(app);\n        spin(app);\n"))

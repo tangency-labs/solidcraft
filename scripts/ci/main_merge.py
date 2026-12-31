@@ -20,7 +20,8 @@ passed already when any of these holds:
     merge-tree` of its two parents, without a conflict, gives HEAD's tree: main changed lines near
     the change's own). Either way nobody resolved a conflict or added anything in the merge.
     Or, for a change to the app only, its own lines are the same: per file the same added and
-    removed lines in the same order, each block in the same function or item (see own_lines); and
+    removed lines in the same order, each block in the same function or item and under or over the same
+    attribute (see own_lines); and
     HEAD is git's own merge everywhere but inside the conflicts git left (see only_in_conflicts),
     so that a person can have worked nowhere else. What no rule can tell is the order in which main's
     lines and the change's meet inside one conflict: the quick compile and the merge batch's tests
@@ -81,7 +82,7 @@ def automatic_merge(change, merged, head):
 
 # A change that touches any of these carries only with an equal patch id: the kernel, the dependencies, what gets
 # built, CI itself.
-STRICT = re.compile(r"^(solidcore|scripts|xtask|\.github|\.cargo|\.config)/|(^|/)(Cargo\.(lock|toml)|build\.rs)$|^rust-toolchain")
+STRICT = re.compile(r"^(solidcore|crates/(kernel[^/]*|smlib)|vendor|scripts|xtask|\.github|\.cargo|\.config)/|(^|/)(Cargo\.(lock|toml)|build\.rs)$|^rust-toolchain")
 # git's own function patterns for the languages it knows; without them a method's heading is only its `impl`.
 ATTRIBUTES = "*.rs diff=rust\n*.py diff=python\n"
 ITEM = re.compile(r"((pub(\([^)]*\))?|async|const|unsafe|default|extern( \"[^\"]*\")?)\s+)*(fn|impl|mod|trait|struct|enum|union|class|def|macro_rules!)\b")
@@ -109,9 +110,34 @@ def enclosing(lines, at, first):
     return out
 
 
+# The last line of an attribute or a decorator: it belongs to the code under it. A `)` or `]` alone may end one of several lines.
+ATTRIBUTE = re.compile(r"#!?\[|@|.*\)\]$|[)\]]$")
+COMMENT = re.compile(r"$|//|/\*|\*( |/|$)|#(?!!?\[)")
+
+
+def attribute_above(lines, at):
+    """The attribute that ends right above line number `at`, over blank lines and comments, or None."""
+    text = next((t for t in (line.strip() for line in reversed(lines[:at])) if not COMMENT.match(t)), "")
+    return text if ATTRIBUTE.match(text) else None
+
+
+def code_below(lines, at):
+    """The first line from number `at` on that is no attribute, comment or blank line: what an attribute above `at` belongs to."""
+    depth = 0
+    for text in (line.strip() for line in lines[at:]):
+        if COMMENT.match(text):
+            continue
+        if depth <= 0 and not re.match(r"#!?\[|@", text):
+            return text
+        bare = re.sub(r'"[^"]*"', "", text)
+        depth += sum(bare.count(c) for c in "([{") - sum(bare.count(c) for c in ")]}")
+    return None
+
+
 def own_lines(a, b, attributes):
     """What `git diff a b` adds and removes, without main's lines beside it: {path: (modes, status, blobs of a binary file, blocks)}. A block is a run of
-    removed and added lines with git's heading for it (the function or item) and the items around that. None when the
+    removed and added lines with git's heading for it (the function or item), the items around that, the attribute right
+    above it and, when it ends with an attribute itself, the code that one belongs to. None when the
     change is not one to the app alone."""
     def run(*args):
         out = subprocess.run(["git", "-c", f"core.attributesFile={attributes}", *args], capture_output=True, check=True).stdout
@@ -140,7 +166,10 @@ def own_lines(a, b, attributes):
             for sign, number in (("-", m[1]), ("+", m[2])):
                 first = next((line[1:] for line in body if line[0] == sign and line[1:].strip()), None)
                 if first is not None:
-                    around.append((sign, enclosing(sides[sign], int(number) - 1, first)))
+                    top, own = int(number) - 1, [line[1:] for line in body if line[0] == sign]
+                    ends = attribute_above(own, len(own))
+                    around.append((sign, enclosing(sides[sign], top, first), attribute_above(sides[sign], top),
+                                   ends and code_below(sides[sign], top + len(own))))
             # `mod x;` above the block is a neighbour, not where the block is.
             blocks.append(("" if m[3].endswith(";") else m[3], around, body))
         files[path] = (old_mode, new_mode, status, whole, blocks)
