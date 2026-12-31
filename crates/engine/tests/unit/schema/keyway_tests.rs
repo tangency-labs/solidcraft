@@ -110,4 +110,11 @@ fn the_reply_matches_its_schema() {
     let r = s.execute("keyway.insert", &json!({"shaft_face": [2.5, 0, 5], "width": 1.5, "shaft_depth": 0.8, "length": 10})).unwrap();
     assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
     assert!(r["size"].is_null() && r["size_range"].is_null() && r["key_height"].is_null() && r["hub_depth"].is_null(), "{r}");
+
+    // Retained failure (`set_keep_failed_features(true)`): unresolved pick omits planned numbers and still conforms.
+    let mut s = crate::session();
+    s.set_keep_failed_features(true);
+    let r = s.execute("keyway.insert", &json!({"shaft_face": [0, 0, 0], "length": 25})).unwrap();
+    assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
+    assert!(r.get("error").and_then(Value::as_str).is_some() && r.get("diameter").is_none(), "{r}");
 }

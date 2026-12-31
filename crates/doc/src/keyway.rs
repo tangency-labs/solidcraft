@@ -319,6 +319,19 @@ pub fn plan(n: &KeyNumbers) -> Result<KeyPlan, KeyRefusal> {
                 ),
             ));
         }
+        // At depth `t1` below the cylinder's surface, the cylinder chord across the floor is
+        // `2 * sqrt(t1 * (d - t1))`: a keyseat wider than that chord cannot reach full width.
+        if width * width >= 4.0 * depth * (shaft.diameter - depth) {
+            let key = if n.shaft_depth.is_some() && n.width.is_none() { "shaft_depth" } else { width_key };
+            return Err(refused(
+                key,
+                format!(
+                    "`{key}` makes the keyseat {} mm wide, wider than the shaft at {} mm depth: increase `shaft_depth` or reduce `width`",
+                    show_mm(width),
+                    show_mm(depth)
+                ),
+            ));
+        }
     }
     if let Some(bore) = n.bore
         && width >= bore.diameter

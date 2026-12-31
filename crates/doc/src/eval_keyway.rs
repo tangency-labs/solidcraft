@@ -70,14 +70,11 @@ pub(super) fn eval(vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelSt
 }
 
 /// The size of the round face of the kind asked for (a `bore`'s wall, else the outside of a shaft) nearest
-/// `p` on the model `st`: what the command reads before the feature is added. None where no such face lies.
-pub fn keyway_face_at(st: &ModelState, p: Vec3, bore: bool) -> Option<RoundSize> {
-    st.bodies
-        .iter()
-        .filter_map(|b| kernel::cylinder_face_at(&b.body, p))
-        .filter(|c| c.internal == bore)
-        .min_by(|a, b| a.off(p).total_cmp(&b.off(p)))
-        .map(|c| RoundSize { diameter: 2.0 * c.radius, length: c.end - c.start })
+/// `p` on the model `st`, preferring `component` just as [`seat_at`] does on rebuild: what the command reads
+/// before the feature is added. None where no such face lies.
+pub fn keyway_face_at(st: &ModelState, component: u64, p: Vec3, bore: bool) -> Option<RoundSize> {
+    let (_, c) = round_face_at(st, component, p, bore)?;
+    (c.internal == bore).then_some(RoundSize { diameter: 2.0 * c.radius, length: c.end - c.start })
 }
 
 /// Where a slot is cut: the body, the frame at the round face's free end and the face's radius.

@@ -124,11 +124,12 @@ pub struct KeywayNumbers {
 }
 
 /// What `keyway.insert` returns: a feature command's reply (the one Keyway feature and the bodies it changed),
-/// with the Keyway's numbers.
+/// with the Keyway's numbers (omitted only when the feature was kept in a failed state via
+/// `Session::set_keep_failed_features` because a picked face was not found).
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct KeywayAdded {
     #[serde(flatten)]
     pub feature: FeatureResult,
-    #[serde(flatten)]
-    pub numbers: KeywayNumbers,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub numbers: Option<KeywayNumbers>,
 }

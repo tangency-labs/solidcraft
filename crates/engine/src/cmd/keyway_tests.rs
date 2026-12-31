@@ -601,3 +601,35 @@ fn refusals_name_the_parameter_and_hostile_parameters_never_panic() {
     }
     assert!(panicked.is_empty(), "{}", panicked.join("\n"));
 }
+
+#[test]
+fn shallow_chord_inch_formula_and_active_component_preflight_agree_with_rebuild() {
+    // Custom shallow keyseat whose requested width exceeds the cylinder chord at that depth is refused.
+    let mut s = Session::default();
+    shaft(&mut s, 20.0, 40.0);
+    let words = refused(&mut s, json!({"shaft_face": [10, 0, 5], "width": 10, "shaft_depth": 0.1, "length": 25}));
+    assert!(words.starts_with("`width`") && words.contains("wider than the shaft"), "{words}");
+    let words = refused(&mut s, json!({"shaft_face": [10, 0, 5], "shaft_depth": 0.1, "length": 25}));
+    assert!(words.starts_with("`shaft_depth`") && words.contains("wider than the shaft"), "{words}");
+
+    // Inch design with unitless parameter formula evaluates identically in preflight and rebuild.
+    let mut s = Session::default();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "parameters.add", json!({"name": "n", "expression": "1", "unit": ""}));
+    run(&mut s, "solid.cylinder", json!({"diameter": "20 mm", "height": "40 mm", "body_name": "Shaft"}));
+    let r = run(&mut s, CMD, json!({"shaft_face": [10, 0, 5], "width": "n / 4", "shaft_depth": "3.5 mm", "length": "25 mm", "ends": "square"}));
+    assert_close("inch formula reply width", r["width"].as_f64().unwrap(), 6.35);
+    assert_close("inch formula volume", volume(&mut s, "Shaft"), shaft_volume_after_cut(20.0, 40.0, 6.35, 3.5, 25.0, 0));
+
+    // Coaxial shafts in two components: preflight and rebuild both pick the active component's shaft.
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "ActiveShaft"}));
+    shaft(&mut s, 22.0, 40.0);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.create", json!({"name": "OtherShaft"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 22.2, "height": 40.0, "body_name": "Outer"}));
+    run(&mut s, "component.activate", json!({"component": "ActiveShaft"}));
+    let r = run(&mut s, CMD, json!({"shaft_face": [11.1, 0, 20], "length": 25}));
+    assert_eq!(r["size"], "6x6", "{r}");
+    assert_close("active component diameter", r["diameter"].as_f64().unwrap(), 22.0);
+}

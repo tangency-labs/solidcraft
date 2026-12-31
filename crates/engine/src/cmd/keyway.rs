@@ -28,6 +28,7 @@ const CMD: &str = "keyway.insert";
 const CONTRACT: TypedContract<KeywayParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("keyway.insert", "Keyway", crate::checked!("keyway.insert", keyway))
+    .icon("shaft_spline")
     .contract(&CONTRACT)
     .output(output_schema_for::<KeywayAdded>)
     .params(
@@ -96,7 +97,11 @@ fn worked_out(s: &Session, p: &Value, key: &str, kind: Kind) -> Result<Option<(E
         crate::cmd::features::typed_value(&s.doc, &e, Kind::Unitless)
     } else {
         let typed = s.doc.with_design_unit(&e, kind);
-        crate::cmd::features::typed_value(&s.doc, &typed, kind).map(|v| if kind == Kind::Angle { v.to_degrees() } else { v })
+        if kind == Kind::Length {
+            crate::cmd::features::built_length(s, &typed)
+        } else {
+            crate::cmd::features::typed_value(&s.doc, &typed, kind).map(|v| if kind == Kind::Angle { v.to_degrees() } else { v })
+        }
     };
     let v = v.map_err(|err| bad(CMD, format!("{key}: {err}")))?;
     Ok(Some((e, v)))
@@ -202,7 +207,10 @@ fn keyway(s: &mut Session, p: &Value) -> Result<Value> {
     // Where one is not, the rebuild says what is wrong with the pick.
     let (shaft_face, bore_face) = {
         let state = s.model.state();
-        (shaft.map(|at| solidcraft_doc::keyway_face_at(&state, at, false)), bore.map(|at| solidcraft_doc::keyway_face_at(&state, at, true)))
+        (
+            shaft.map(|at| solidcraft_doc::keyway_face_at(&state, s.active_component, at, false)),
+            bore.map(|at| solidcraft_doc::keyway_face_at(&state, s.active_component, at, true)),
+        )
     };
     let known = shaft_face.is_none_or(|f| f.is_some()) && bore_face.is_none_or(|f| f.is_some());
     numbers.shaft = shaft_face.flatten();
