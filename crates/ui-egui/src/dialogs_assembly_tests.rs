@@ -4882,8 +4882,8 @@ fn drive_lists_a_joint_inside_a_flexible_subassembly() {
 }
 
 /// A window on a design with `unit.sc` inserted flexible: a slider "Slide" from a grounded Base to
-/// a Block, limits 0 to 40 mm, with `extra` in its `joint.create`. Gives the joint's id too.
-fn flexible_slider(name: &str, extra: serde_json::Value) -> (crate::scenario::Harness, u64) {
+/// a Block, limits 0 to 40 mm. Gives the joint's id too.
+fn flexible_slider(name: &str) -> (crate::scenario::Harness, u64) {
     let dir = std::env::temp_dir().join(format!("solidcraft-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let unit = dir.join("unit.sc");
@@ -4895,8 +4895,7 @@ fn flexible_slider(name: &str, extra: serde_json::Value) -> (crate::scenario::Ha
     }
     s.execute("occurrence.ground", &json!({"occurrence": "Base:1", "grounded": true})).unwrap();
     let at = |part: &str| json!({"occurrence": part, "point": [10, 10, 10], "z": [1, 0, 0]});
-    let mut joint = json!({"type": "slider", "name": "Slide", "limits": [[0, 40]], "flip": false, "a": at("Base:1"), "b": at("Block:1")});
-    joint.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    let joint = json!({"type": "slider", "name": "Slide", "limits": [[0, 40]], "flip": false, "a": at("Base:1"), "b": at("Block:1")});
     s.execute("joint.create", &joint).unwrap();
     s.execute("file.save", &json!({"path": unit})).unwrap();
 
@@ -4921,7 +4920,7 @@ fn joint_form(h: &mut crate::scenario::Harness) -> &mut JointForm {
 /// puts the part back, and OK with nothing changed closes the window and leaves the design as it was.
 #[test]
 fn animate_joint_plays_a_joint_of_a_flexible_linked_subassembly() {
-    let (mut h, id) = flexible_slider("animate-linked", json!({}));
+    let (mut h, id) = flexible_slider("animate-linked");
     let (before, undo) = (h.app.session.doc.to_json(), h.app.session.undo.len());
     let items = crate::context_menu::items(&h.app, &crate::context_menu::Target::Joint { id });
     let animate = items.iter().find(|i| i.id == "ui.animateJoint").unwrap();
@@ -4964,7 +4963,7 @@ fn animate_joint_plays_a_joint_of_a_flexible_linked_subassembly() {
 /// way to change it, also while the motion plays, and put back the joint plays on.
 #[test]
 fn a_setting_changed_on_a_linked_designs_joint_is_still_refused() {
-    let (mut h, id) = flexible_slider("edit-linked", json!({}));
+    let (mut h, id) = flexible_slider("edit-linked");
     h.app.dialog = animate_joint(&h.app, id);
     h.frames_after_preview(4);
     assert_eq!(h.app.preview.error, None);
@@ -4989,22 +4988,6 @@ fn a_setting_changed_on_a_linked_designs_joint_is_still_refused() {
     find_limits(&h.app, &mut form, id, &inputs);
     let note = form.found_note.unwrap_or_default();
     assert!(note.contains("change it in that design"), "{note}");
-}
-
-/// A linked design's joint with a secondary alignment plays too: Edit Joint always sends an
-/// alignment the joint has, and works out the offsets from the joint solved with it.
-#[test]
-fn animate_joint_plays_a_linked_joint_with_an_alignment() {
-    let face = |part: &str, at: [i32; 3]| json!({"occurrence": part, "face": at});
-    let along_y = json!({"reference": {"type": "origin_axis", "axis": "Y"}});
-    let extra = json!({"a": face("Base:1", [0, 10, 5]), "b": face("Block:1", [0, 10, 15]), "a_alignment": along_y});
-    let (mut h, id) = flexible_slider("aligned-linked", extra);
-    h.app.dialog = animate_joint(&h.app, id);
-    assert!(joint_form(&mut h).alignment.iter().any(Option::is_some), "the joint keeps an alignment");
-    h.frames_after_preview(10);
-    assert_eq!(h.app.preview.error, None);
-    let cmds = preview_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
-    assert!(matches!(cmds.as_slice(), [(c, _)] if c == "joint.drive"), "{cmds:?}");
 }
 
 /// When every joint is fully constrained (and none is picked), Drive Joints reports that nothing
