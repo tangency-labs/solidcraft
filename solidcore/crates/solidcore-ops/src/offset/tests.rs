@@ -5757,6 +5757,150 @@ fn a_dome_split_through_its_axis_shells_the_same_in_any_pick_order() {
     }
 }
 
+/// A pin of radius `r` and height 10 closed by a half ball, the pin turned `turn` degrees about its
+/// axis first, so that the seam of its side lies there and the ball's at 0.
+#[allow(clippy::disallowed_methods)] // the test's own input, not ops geometry
+fn turned_pin(r: f64, turn: f64) -> Body {
+    let side = make_cylinder([0.0; 3], r, 10.0).unwrap();
+    let (s, c) = det::sin_cos(turn * PI / 180.0);
+    side.transform(&[
+        [c, s, 0.0, 0.0],
+        [-s, c, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ])
+    .unwrap();
+    let ball = make_sphere([0.0, 0.0, 10.0], r).unwrap();
+    crate::boolean::boolean(side, ball, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap()
+}
+
+/// The upright plane that runs `degrees` from the X axis, `off` beside the pin's axis.
+#[allow(clippy::disallowed_methods)] // the test's own input, not ops geometry
+fn upright_plane(degrees: f64, off: f64) -> ([f64; 3], [f64; 3], [f64; 3]) {
+    let (s, c) = det::sin_cos(degrees * PI / 180.0);
+    ([-s * off, c * off, 0.0], [c, s, 0.0], [0.0, 0.0, 1.0])
+}
+
+/// What is wrong with the pin `b` of radius `r` shelled `t` inward and open at its whole dome,
+/// the dome's faces picked from the `first` on; `None` where it keeps its rim: the side's offset
+/// meets the ball h = sqrt(r^2 - (r - t)^2) above the edge, and the ball is kept outside the
+/// offset up to there, 2 pi h^3 / 3 of it. Cut off flat where the dome begins, that part is gone.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn wrong_rim(b: &Body, r: f64, t: f64, first: usize) -> Option<String> {
+    let o = order(b);
+    let mut dome = past_the_side(b, &o);
+    let count = dome.len();
+    dome.rotate_left(first % count);
+    let inner = r - t;
+    let flat = PI * (r * r * 10.0 - inner * inner * (10.0 - t));
+    let h = (r * r - inner * inner).sqrt();
+    let want = flat + 2.0 * PI * h * h * h / 3.0;
+    if let Err(e) = shell(b, &o, &dome, -t) {
+        return Some(format!("{count} pieces, refused: {e:?}"));
+    }
+    let failures = b.check(crate::CheckLevel::All).unwrap().failures;
+    let v = volume(b);
+    let right = b.is_manifold_solid().unwrap() && failures == 0 && rel(v, want) < 1e-9;
+    (!right).then(|| format!("{count} pieces, {v}, not {want} (flat {flat}), {failures} failures"))
+}
+
+/// The dome split upright through the axis and beside it, at angles all round, shells like the
+/// whole one (#36820). With the wall half the radius or more the inner side meets the ball as far
+/// from the edge as its pole is. The seams of the side and of the ball and the two ends of the
+/// split cut the rim in up to four pieces, and one across from another was taken for an edge in
+/// the way: the rim was cut off flat.
+#[test]
+fn a_dome_split_upright_at_any_angle_keeps_its_rim() {
+    all_fixes();
+    let mut wrong = Vec::new();
+    let mut tried = 0;
+    for (r, t) in [(4.0, 2.0), (4.0, 1.0), (10.0, 5.1)] {
+        for turn in [0.0, 35.0, 90.0] {
+            for degrees in [
+                0.0, 1.0, 20.0, 35.0, 45.0, 60.0, 90.0, 91.0, 110.0, 135.0, 160.0, 179.0,
+            ] {
+                for first in 0..2 {
+                    let b = dome_split(turned_pin(r, turn), upright_plane(degrees, 0.0));
+                    tried += 1;
+                    if let Some(what) = wrong_rim(&b, r, t, first) {
+                        wrong.push(format!("r {r} wall {t}, side turned {turn}, split at {degrees}, from {first}: {what}"));
+                    }
+                }
+            }
+        }
+    }
+    for off in [0.01, 0.05, 0.2, 0.5, 1.0, -0.05, -0.5] {
+        for degrees in [0.0, 45.0, 70.0, 90.0, 135.0] {
+            for first in 0..2 {
+                let b = dome_split(turned_pin(4.0, 35.0), upright_plane(degrees, off));
+                tried += 1;
+                if let Some(what) = wrong_rim(&b, 4.0, 2.0, first) {
+                    wrong.push(format!(
+                        "split {off} beside the axis at {degrees}, from {first}: {what}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {tried}:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// The dome in three pieces and in four, and one whose side wall is split upright too or alone
+/// (#36820): each is the same solid, so each keeps the same rim.
+#[test]
+fn a_dome_in_more_pieces_or_on_a_split_wall_keeps_its_rim() {
+    all_fixes();
+    let mut wrong = Vec::new();
+    let mut tried = 0;
+    for turn in [0.0, 35.0] {
+        for degrees in [0.0, 30.0, 45.0, 90.0] {
+            for (what, planes) in [
+                ("three", vec![(degrees, 0.7), (degrees, -0.7)]),
+                ("four", vec![(degrees, 0.0), (degrees + 70.0, 0.0)]),
+                ("square", vec![(degrees, 0.0), (degrees + 90.0, 0.0)]),
+            ] {
+                let mut b = turned_pin(4.0, turn);
+                for (at, off) in planes {
+                    b = dome_split(b, upright_plane(at, off));
+                }
+                tried += 1;
+                if let Some(why) = wrong_rim(&b, 4.0, 2.0, 0) {
+                    wrong.push(format!("{what}, side turned {turn}, at {degrees}: {why}"));
+                }
+            }
+            for dome_too in [false, true] {
+                let (at, u, v) = upright_plane(degrees, 0.0);
+                // a point of the side 20 degrees past the plane
+                let (_, [c, s, _], _) = upright_plane(degrees + 20.0, 0.0);
+                let on_side = [4.0 * c, 4.0 * s, 5.0];
+                let mut b = split_by_plane(&turned_pin(4.0, turn), on_side, (at, u, v));
+                if dome_too {
+                    b = dome_split(b, upright_plane(degrees + 50.0, 0.0));
+                }
+                tried += 1;
+                if let Some(why) = wrong_rim(&b, 4.0, 2.0, 0) {
+                    wrong.push(format!(
+                        "wall split, the dome too: {dome_too}, side turned {turn}, at {degrees}: {why}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {tried}:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
 /// The capsule's dome split at z = 11 and cut off flat at z = 12, shelled 1 inward and open at
 /// both bands and the flat (#33991). The side's offset meets the dome's sphere at z = 13, above
 /// the flat: the bands joined do not reach the crossing either, so they stay two faces and the
