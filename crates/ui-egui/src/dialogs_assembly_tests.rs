@@ -4881,6 +4881,129 @@ fn drive_lists_a_joint_inside_a_flexible_subassembly() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A window on a design with `unit.sc` inserted flexible: a slider "Slide" from a grounded Base to
+/// a Block, limits 0 to 40 mm, with `extra` in its `joint.create`. Gives the joint's id too.
+fn flexible_slider(name: &str, extra: serde_json::Value) -> (crate::scenario::Harness, u64) {
+    let dir = std::env::temp_dir().join(format!("solidcraft-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let unit = dir.join("unit.sc");
+    let mut s = solidcraft_engine_app::session();
+    for (part, size, z) in [("Base", [60, 20, 10], 0), ("Block", [20, 20, 10], 10)] {
+        s.execute("component.create", &json!({"name": part})).unwrap();
+        s.execute("solid.box", &json!({"length": size[0], "width": size[1], "height": size[2], "corner": [0, 0, z]})).unwrap();
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+    }
+    s.execute("occurrence.ground", &json!({"occurrence": "Base:1", "grounded": true})).unwrap();
+    let at = |part: &str| json!({"occurrence": part, "point": [10, 10, 10], "z": [1, 0, 0]});
+    let mut joint = json!({"type": "slider", "name": "Slide", "limits": [[0, 40]], "flip": false, "a": at("Base:1"), "b": at("Block:1")});
+    joint.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    s.execute("joint.create", &joint).unwrap();
+    s.execute("file.save", &json!({"path": unit})).unwrap();
+
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("component.insert_design", json!({"path": unit, "flexible": true})).unwrap();
+    let id = h.app.session.doc.assembly.joints[0].id;
+    let _ = std::fs::remove_dir_all(&dir);
+    (h, id)
+}
+
+/// The open Edit Joint window's form.
+fn joint_form(h: &mut crate::scenario::Harness) -> &mut JointForm {
+    match &mut h.app.dialog.as_mut().unwrap().kind {
+        Kind::Assembly(Asm::Joint(f)) => f,
+        other => panic!("expected a joint dialog, not {other:?}"),
+    }
+}
+
+/// #45568: Animate Joint plays a joint that a flexible subassembly has from its linked design, as
+/// `joint.drive` moves it. It showed the refusal of `joint.edit` instead, and nothing moved. Stop
+/// puts the part back, and OK with nothing changed closes the window and leaves the design as it was.
+#[test]
+fn animate_joint_plays_a_joint_of_a_flexible_linked_subassembly() {
+    let (mut h, id) = flexible_slider("animate-linked", json!({}));
+    let (before, undo) = (h.app.session.doc.to_json(), h.app.session.undo.len());
+    let items = crate::context_menu::items(&h.app, &crate::context_menu::Target::Joint { id });
+    let animate = items.iter().find(|i| i.id == "ui.animateJoint").unwrap();
+    crate::context_menu::run_item(&mut h.app, animate, Pos2::ZERO);
+    assert!(joint_form(&mut h).animate);
+    let mut steps = std::collections::BTreeSet::new();
+    for _ in 0..60 {
+        h.frames_after_preview(1);
+        assert_eq!(h.app.preview.error, None);
+        steps.insert((joint_form(&mut h).phase * 48.0).round() as i64);
+    }
+    assert!(steps.len() > 10, "it plays: {} steps", steps.len());
+
+    // Half a round into the motion the joint is at its maximum, and the Block has moved there.
+    joint_form(&mut h).phase = 0.5;
+    let cmds = preview_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(cmds.iter().map(|(c, _)| c.as_str()).collect::<Vec<_>>(), ["joint.drive"], "{cmds:?}");
+    let mut played = h.app.session.scratch();
+    played.execute(&cmds[0].0, &cmds[0].1).unwrap();
+    let at = |s: &Session| {
+        let world = s.world_state().unwrap();
+        world.bodies.iter().map(|b| b.mesh_bounds().min.x).collect::<Vec<_>>()
+    };
+    let (rest, moved) = (at(&h.app.session), at(&played));
+    assert!((moved[0] - rest[0]).abs() < 1e-6 && (moved[1] - rest[1] - 40.0).abs() < 1e-6, "{rest:?} {moved:?}");
+
+    joint_form(&mut h).animate = false;
+    h.frames_after_preview(3);
+    assert!(h.app.preview.error.is_none() && !h.app.preview.active, "stopped: the part is back, nothing is refused");
+    h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+    h.frames_after_preview(4);
+    assert!(h.app.dialog.is_none(), "OK closes it");
+    assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), (before, undo), "nothing was changed");
+}
+
+/// The linked design keeps the joint's own settings: one changed in Edit Joint is refused with the
+/// way to change it, also while the motion plays, and put back the joint plays on.
+#[test]
+fn a_setting_changed_on_a_linked_designs_joint_is_still_refused() {
+    let (mut h, id) = flexible_slider("edit-linked", json!({}));
+    h.app.dialog = animate_joint(&h.app, id);
+    h.frames_after_preview(4);
+    assert_eq!(h.app.preview.error, None);
+    let changes: [(&str, fn(&mut JointForm) -> &mut String, &str); 4] = [
+        ("Maximum", |f| &mut f.limits[0].2, "30 mm"),
+        ("Offset X", |f| &mut f.offset[0], "5 mm"),
+        ("Offset Z", |f| &mut f.offset[2], "5 mm"),
+        ("Name", |f| &mut f.name, "Rail"),
+    ];
+    for (what, field, value) in changes {
+        let was = std::mem::replace(field(joint_form(&mut h)), value.into());
+        h.frames_after_preview(6);
+        let error = h.app.preview.error.clone().unwrap_or_default();
+        assert!(error.contains("change it in that design"), "{what}: {error}");
+        *field(joint_form(&mut h)) = was;
+        h.frames_after_preview(6);
+        assert_eq!(h.app.preview.error, None, "{what} put back");
+    }
+    // Find Limits fills in limits for the joint to keep, so it is refused as well.
+    let inputs = h.app.dialog.as_ref().unwrap().inputs.clone();
+    let mut form = joint_form(&mut h).clone();
+    find_limits(&h.app, &mut form, id, &inputs);
+    let note = form.found_note.unwrap_or_default();
+    assert!(note.contains("change it in that design"), "{note}");
+}
+
+/// A linked design's joint with a secondary alignment plays too: Edit Joint always sends an
+/// alignment the joint has, and works out the offsets from the joint solved with it.
+#[test]
+fn animate_joint_plays_a_linked_joint_with_an_alignment() {
+    let face = |part: &str, at: [i32; 3]| json!({"occurrence": part, "face": at});
+    let along_y = json!({"reference": {"type": "origin_axis", "axis": "Y"}});
+    let extra = json!({"a": face("Base:1", [0, 10, 5]), "b": face("Block:1", [0, 10, 15]), "a_alignment": along_y});
+    let (mut h, id) = flexible_slider("aligned-linked", extra);
+    h.app.dialog = animate_joint(&h.app, id);
+    assert!(joint_form(&mut h).alignment.iter().any(Option::is_some), "the joint keeps an alignment");
+    h.frames_after_preview(10);
+    assert_eq!(h.app.preview.error, None);
+    let cmds = preview_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert!(matches!(cmds.as_slice(), [(c, _)] if c == "joint.drive"), "{cmds:?}");
+}
+
 /// When every joint is fully constrained (and none is picked), Drive Joints reports that nothing
 /// can be driven; when a suppressed joint is picked, it says it is suppressed.
 #[test]

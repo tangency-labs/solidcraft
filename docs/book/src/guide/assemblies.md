@@ -932,7 +932,7 @@ with its components.
   moves the whole occurrence. You cannot join two components of one rigid occurrence.
 - A **flexible** occurrence (**Make Flexible**, `component.link_mode {component, occurrence,
   flexible: true}`) has the joints of the linked design as joints of this design. **Drive
-  Joints** and motion studies then move its components. Each flexible occurrence has its own
+  Joints**, **Animate Joint** and motion studies then move its components. Each flexible occurrence has its own
   pose. For example, two occurrences of one gas strut can have different lengths. **Make
   Rigid** removes the joints and shows the saved pose again. It does not need the file of the
   linked design.
