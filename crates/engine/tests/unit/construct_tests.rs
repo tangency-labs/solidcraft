@@ -1993,7 +1993,7 @@ fn plane_tangent_at_a_point_off_its_faces_is_refused() {
 /// A tangent plane on a cylinder side saved as a piece of it still touches the side once an
 /// edit makes the side whole again and also moves it off the saved point. A post of diameter
 /// `d` (10 mm) has a round cut across its side: the cut and the cylinder's seam leave two pieces
-/// that the same faces bound, so only a number tells them apart (`side:c1#1`). Another post has
+/// that the same faces bound, so only a number tells them apart (`side:c1#2`). Another post has
 /// two notches that split its side into pieces the notches' faces tell apart (`side:c1#[…]`).
 /// At 7 mm neither cut reaches the side, which is one face again, and the saved point lies
 /// 1.5 mm off it. Each plane touches the whole side where the saved point is nearest, at the
@@ -2034,7 +2034,9 @@ fn plane_tangent_to_a_side_piece_made_whole_again_follows_the_new_radius() {
     run(&mut s, "construct.plane.tangent", json!({"face": {"face": [0, 5, 5]}, "name": "T"}));
     run(&mut s, "construct.plane.tangent", json!({"face": {"face": [35, 0, 5]}, "name": "N"}));
     let saved = s.doc.to_json();
-    assert!(saved.contains(":side:c1#1\""), "the round post's side is a numbered piece: {saved}");
+    // Counted round the post from the end of the cut, counterclockwise: the short piece up to the seam is the
+    // first, the one with the pick the second (#45240).
+    assert!(saved.contains(":side:c1#2\""), "the round post's side is a numbered piece: {saved}");
     assert!(saved.contains(":side:c1#[F"), "the notched post's side is a piece told apart by the notches: {saved}");
     let t = plane(&s, "T");
     assert!(parallel(t.normal(), Vec3::Y) && on_plane(&t, Vec3::new(2.0, 5.0, 9.0)), "{t:?}");
