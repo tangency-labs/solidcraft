@@ -2,10 +2,13 @@
 //! to write ([`ExportBody`], [`ExportProduct`]), the file's header ([`StepHeader`]), the text and
 //! the written identity of each body's faces, edges and vertices ([`StepExport`]), and the AP242
 //! semantic PMI written on them ([`StepPmi`] and its parts), with the like round features a
-//! pattern size counts ([`RoundFeature`]). The kernel writes the entities; which
+//! pattern size counts ([`RoundFeature`]), and the curves written beside the bodies or without any
+//! ([`CurveSet`]: a sketch's). The kernel writes the entities; which
 //! annotation becomes which record is decided above it.
 
+pub use solidcore_record::curve_set::{CurveSet, SetCurve};
 pub use solidcore_record::step::protocol::Ap242Edition;
+use std::collections::BTreeSet;
 
 /// A whole round hole or boss of a body, as a PMI size of several like features (`4X Ø6`) counts
 /// them: its faces (the body's face indices, ascending), its axis and its size.
@@ -268,11 +271,54 @@ impl StepPmi {
     }
 }
 
+/// The file's own `DATUM` (its entity id) behind each letter of a [`ReadPmi`]: two parts of an
+/// assembly may each have a datum A, so the letters alone don't say which one a tolerance names.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PmiDatumIds {
+    /// The datum each of [`StepPmi::datums`] establishes, in their order; none when the file gives
+    /// its datum feature letters but no `DATUM`.
+    pub datums: Vec<Option<u64>>,
+    /// The datum each of [`StepPmi::dimensions`] establishes, in their order; none for most.
+    pub dimensions: Vec<Option<u64>>,
+    /// The datums each of [`StepPmi::tolerances`] names, in their order and that of its `datums`.
+    pub tolerances: Vec<Vec<u64>>,
+    /// Every datum the file ties to a shape aspect of any kind, also one that was left out of
+    /// [`StepPmi`]; a tolerance may name a datum that is not here, by its letters alone.
+    pub established: BTreeSet<u64>,
+}
+
 /// The semantic PMI read from a STEP file, over the bodies it was imported with.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ReadPmi {
     /// Items are indices into the bodies given to the read and their records.
     pub pmi: StepPmi,
+    /// Which of the file's datums the records of `pmi` establish and name.
+    pub datum_ids: PmiDatumIds,
     /// One line for each record left out, saying which and why.
     pub not_read: Vec<String>,
+}
+
+/// Evidence for reviewing a drawn annotation. All numbers are STEP entity ids in one file.
+/// A text carries the id of the record that supplied it. Nothing here is an authored value.
+#[derive(Debug, Default)]
+pub struct CalloutEvidence {
+    pub item: u64,
+    pub name: String,
+    pub occurrences: Vec<u64>,
+    pub kinds: Vec<String>,
+    pub texts: Vec<CalloutText>,
+    pub planes: Vec<u64>,
+    pub faces: Vec<u64>,
+    pub semantic: Vec<u64>,
+    pub missing: Vec<u64>,
+}
+
+/// A decoded literal or validation string, with the drawing record it describes.
+#[derive(Debug)]
+pub struct CalloutText {
+    pub owner: u64,
+    pub record: u64,
+    pub placement: Option<u64>,
+    pub source: &'static str,
+    pub text: String,
 }

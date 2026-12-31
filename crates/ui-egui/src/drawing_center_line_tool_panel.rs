@@ -19,13 +19,17 @@ const CARD: &str = "drawing:center_line";
 
 /// What the card shows, borrowed from the tool's draft.
 pub(crate) struct Rows<'a> {
-    /// How many holes are picked.
+    /// How many holes, or edges, are picked.
     pub(crate) holes: usize,
+    /// The picks are straight edges, not holes.
+    pub(crate) edges: bool,
     /// What they are on the sheet, or why the last hole was refused.
     pub(crate) result: &'a str,
     /// The last hole was refused: the result line says why.
     pub(crate) refused: bool,
     pub(crate) overshoot: &'a mut String,
+    /// A pitch circle's radial lines start at its centre.
+    pub(crate) from_centre: &'a mut bool,
     /// Set when the Holes selector's × is pressed.
     pub(crate) clear: &'a mut bool,
 }
@@ -34,7 +38,7 @@ pub(crate) struct Rows<'a> {
 /// answer: Apply, Ok (Finish), Cancel (Escape or the close button), or none while the card stays
 /// open.
 pub(crate) fn placing(app: &mut SolveApp, ctx: &egui::Context, rows: Rows<'_>) -> Option<Action> {
-    let Rows { holes, result, refused, overshoot, clear } = rows;
+    let Rows { holes, edges, result, refused, overshoot, from_centre, clear } = rows;
     // Labels are keys or English labels: the card's footer translates them, as a feature form's.
     let actions = ToolActions {
         accept: None,
@@ -44,7 +48,8 @@ pub(crate) fn placing(app: &mut SolveApp, ctx: &egui::Context, rows: Rows<'_>) -
         applying: false,
     };
     let card = Card { key: CARD, command: "drawing.center_line.add", title: tr!("ui.drawing_panel.center_line"), actions };
-    let count = solidcraft_ui_text::format("ui.drawing_centre_line_tool.holes", &[("count", &holes.to_string())]);
+    let count_key = if edges { "ui.drawing_centre_line_tool.edges" } else { "ui.drawing_centre_line_tool.holes" };
+    let count = solidcraft_ui_text::format(count_key, &[("count", &holes.to_string())]);
     let text = if holes == 0 { tr!("dialog.select") } else { count.as_str() };
     drawing_tool_panel::show(app, ctx, card, |_, body| {
         // The tool picks from the sheet while it is in hand, so the selector is always waiting.
@@ -54,17 +59,25 @@ pub(crate) fn placing(app: &mut SolveApp, ctx: &egui::Context, rows: Rows<'_>) -
             text,
             active: true,
             filled: holes > 0,
-            tip: tr!("ui.drawing_centre_line_tool.pick"),
+            tip: tr!("ui.drawing_centre_line_tool.pick_any"),
             clear_tip: "",
             handles: ["dialog:Holes", "dialog:Holes:clear"],
             pick: &mut pick,
             clear,
         };
         let line = if refused { "drawing:center_line:refused" } else { "drawing:center_line:result" };
-        body.fields(vec![
+        let mut fields = vec![
             Field::control("drawing:center_line:holes", holes_pick),
             Field::hint(line, result),
             Field::expr("drawing:center_line:overshoot", tr!("ui.drawing_centre_line_tool.overshoot"), overshoot, "2 mm"),
-        ]);
+        ];
+        // Straight edges never make a pitch circle.
+        if !edges {
+            fields.push(
+                Field::toggle("drawing:center_line:from_centre", tr!("ui.drawing_centre_line_tool.from_centre"), from_centre)
+                    .with_help(tr!("ui.drawing_centre_line_tool.from_centre_tip")),
+            );
+        }
+        body.fields(fields);
     })
 }

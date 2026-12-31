@@ -15,6 +15,7 @@
 
 use std::borrow::Cow;
 
+use cad_geom::arc_start::ArcStart;
 use cad_values::Vec2;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
@@ -679,8 +680,47 @@ impl JsonSchema for ArcEnd {
     }
 }
 
+/// How `sketch.arc.tangent`'s arc leaves the curve it starts on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ArcDirection {
+    /// Straight on, held by a tangent constraint.
+    #[default]
+    Tangent,
+    /// Square to the line, a quarter turn to its left, held by a perpendicular constraint.
+    Left,
+    /// Square to the line, a quarter turn to its right, held by a perpendicular constraint.
+    Right,
+}
+
+impl ArcDirection {
+    pub(crate) fn read(value: Option<&Value>) -> Result<Self, &'static str> {
+        match value {
+            None | Some(Value::Null) => Ok(Self::Tangent),
+            Some(Value::String(way)) if way == "tangent" => Ok(Self::Tangent),
+            Some(Value::String(way)) if way == "left" => Ok(Self::Left),
+            Some(Value::String(way)) if way == "right" => Ok(Self::Right),
+            _ => Err("`direction` must be tangent, left or right"),
+        }
+    }
+
+    pub(crate) fn start(self) -> ArcStart {
+        match self {
+            Self::Tangent => ArcStart::Tangent,
+            Self::Left => ArcStart::Left,
+            Self::Right => ArcStart::Right,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ArcDirection {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Self::read(Some(&Value::deserialize(d)?)).map_err(|why| D::Error::custom(whole(why)))
+    }
+}
+
 /// Draw an arc that leaves the end of a line, arc or spline tangent to it, and ends at `end`,
-/// held by a tangent constraint.
+/// held by a tangent constraint; or, from a line, square to it, held by a perpendicular one.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = arc_tangent_required)]
 pub struct ArcTangentParams {
@@ -692,9 +732,13 @@ pub struct ArcTangentParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ArcEnd")]
     pub end: Option<ArcEnd>,
-    /// The curve to be tangent to. Default: the first drawn curve that ends at `start`.
+    /// The curve to be tangent (or square) to. Default: the first drawn curve that ends at `start`.
     #[serde(default)]
     pub curve: Option<String>,
+    /// How the arc leaves that curve, as the curve runs into `start`: `tangent`, straight on, or
+    /// `left` or `right`, square to it (from a line only). Default: tangent.
+    #[serde(default)]
+    pub direction: Option<ArcDirection>,
     /// The sketch (default: the one being edited).
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
@@ -704,6 +748,64 @@ fn arc_tangent_required(schema: &mut Schema) {
     for key in ["start", "end"] {
         require(schema, key);
     }
+}
+
+/// What the Line tool draws with each click.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SegmentKind {
+    /// A straight line.
+    Line,
+    /// An arc, by the way the pointer leaves the chain's last point.
+    Arc,
+}
+
+impl SegmentKind {
+    pub(crate) fn read(value: Option<&Value>) -> Result<Option<Self>, &'static str> {
+        match value {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(kind)) if kind == "line" => Ok(Some(Self::Line)),
+            Some(Value::String(kind)) if kind == "arc" => Ok(Some(Self::Arc)),
+            _ => Err("`kind` must be line or arc"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SegmentKind {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match Self::read(Some(&Value::deserialize(d)?)) {
+            Ok(Some(kind)) => Ok(kind),
+            Ok(None) => Err(D::Error::custom("must be line or arc")),
+            Err(why) => Err(D::Error::custom(whole(why))),
+        }
+    }
+}
+
+/// Switch the window's Line tool between lines and arcs, until switched again, while its chain
+/// is being drawn and its option for arcs by pointer direction is on. Changes nothing in the
+/// design; to draw such an arc in a call, use `sketch.arc.tangent` with `direction`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SegmentKindParams {
+    /// What to draw from here on. Default: the other of the two.
+    #[serde(default)]
+    pub kind: Option<SegmentKind>,
+}
+
+/// What `sketch.line.segment_kind` returns. The window switches its Line tool; the design is not
+/// changed and nothing is added to undo.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SegmentKindResult {
+    /// What was asked for; left out when the call asked for the other of the two.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<SegmentKind>,
+    /// Whether the window's Line tool switched; left out where there is no window. False when the
+    /// tool draws that already, or when there is nothing to switch (the status line says why).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switched: Option<bool>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
 }
 
 /// A diameter, as `sketch.circle.two_tangent` reads it without a `radius`: a finite number.
@@ -770,7 +872,7 @@ impl<'de> Deserialize<'de> for TwoTangentCircleParams {
         if let Some(keys) = value.as_object_mut() {
             keys.remove(if radius { "diameter" } else { "radius" });
         }
-        serde_path_to_error::deserialize(&value).map(TwoTangentCircleParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(TwoTangentCircleParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -946,7 +1048,7 @@ impl<'de> Deserialize<'de> for ArcSlotCenterParams {
         if let Some(keys) = value.as_object_mut().filter(|o| o.contains_key("sweep")) {
             keys.remove("end");
         }
-        serde_path_to_error::deserialize(&value).map(ArcSlotCenterParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(ArcSlotCenterParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -1098,7 +1200,7 @@ impl<'de> Deserialize<'de> for EllipseParams {
         if let Some(keys) = value.as_object_mut() {
             keys.remove(if radius { "minor" } else { "minor_radius" });
         }
-        serde_path_to_error::deserialize(&value).map(EllipseParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(EllipseParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -1348,6 +1450,7 @@ pub struct ControlKnotsSplineParams {
     #[schemars(with = "SplinePoints")]
     pub points: Option<SplinePoints>,
     /// The degree: 1 to 9.
+    #[schemars(range(min = 1, max = 9))]
     pub degree: u8,
     /// The clamped knot vector: points + degree + 1 non-decreasing numbers, the first and last
     /// degree + 1 equal to the domain's ends, no interior knot repeated more than degree times.
@@ -1672,7 +1775,7 @@ fn text_path<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct TextKeys {
-    /// The words, at most 4096 characters, `\n` breaking lines; not blank. Not with
+    /// The words, at most 1000 characters, `\n` breaking lines; not blank. Not with
     /// `text_expression`. When editing, kept when left out.
     #[serde(default, deserialize_with = "text_words", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "text_words_schema")]
@@ -1702,8 +1805,9 @@ pub struct TextKeys {
     #[schemars(schema_with = "text_angle_schema")]
     pub angle: Option<Value>,
     /// An installed font's family or full name, or a .ttf or .otf file path (`~` and `%VAR%`
-    /// expand); empty: the built-in Liberation Sans. Default: the built-in font. When editing,
-    /// kept when left out.
+    /// expand). Use `=LabelFont` to follow a text parameter naming an installed family.
+    /// Empty selects the built-in Liberation Sans (the default). Omit to keep the current
+    /// choice when editing. Choosing a literal font removes the parameter reference.
     #[serde(default, deserialize_with = "text_font", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "string_schema")]
     pub font: Option<String>,
@@ -1712,7 +1816,7 @@ pub struct TextKeys {
     #[serde(default, deserialize_with = "text_color", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "text_color_schema")]
     pub color: Option<Option<[u8; 3]>>,
-    /// An installed family's bold face. Default: false. When editing, kept when left out.
+    /// An installed family's bold face (without one, the letters are drawn heavier). Default: false. When editing, kept when left out.
     #[serde(default, deserialize_with = "text_bold", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub bold: Option<bool>,
@@ -1761,7 +1865,7 @@ fn read_text_keys<E: serde::de::Error>(value: &Value) -> Result<TextKeys, E> {
     if given("text") && given("text_expression") {
         return Err(E::custom(whole("give `text` or `text_expression`, not both")));
     }
-    serde_path_to_error::deserialize(value).map_err(|e| E::custom(located(&e)))
+    super::path_de::deserialize_value(value).map_err(|e| E::custom(located(&e)))
 }
 
 /// Make text in the sketch being edited: outlines that stay linked to their words and style, so a
@@ -1885,7 +1989,7 @@ impl<'de> Deserialize<'de> for EditTextParams {
                 }
                 let edits = edits
                     .iter()
-                    .map(|e| serde_path_to_error::deserialize::<_, TextEdit>(e).map_err(|e| D::Error::custom(whole(parse_issue(&e).message))))
+                    .map(|e| super::path_de::deserialize_value::<TextEdit>(e).map_err(|e| D::Error::custom(whole(parse_issue(&e).message))))
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(EditTextParams { edits: Some(edits), single: None, live })
             }
@@ -1921,7 +2025,7 @@ impl JsonSchema for EditTextParams {
     }
 }
 
-/// The expressions behind a text's numbers and words.
+/// The expressions behind a text's numbers, words and font family.
 #[derive(Debug, Default, Serialize, JsonSchema)]
 pub struct TextExpressions {
     /// `at`'s x.
@@ -1945,6 +2049,9 @@ pub struct TextExpressions {
     /// The words (`text_expression`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// The name of the text parameter supplying the font family, without the leading `=`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub font: Option<String>,
 }
 
 /// One text made or changed.

@@ -1,1 +1,0 @@
-blend: a fillet of parallel edges of a convex flat-faced solid that share no face, at a radius where their rounds run into each other, is refused as too large (#36665)

@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.annotation.check.audit": "Find Missing Annotation Checks"
+  },
+  "ar": {
+    "cmd.annotation.check.audit": "البحث عن فحوص التعليقات التوضيحية المفقودة"
+  },
+  "de": {
+    "cmd.annotation.check.audit": "Fehlende Anmerkungsprüfungen finden"
+  },
+  "he": {
+    "cmd.annotation.check.audit": "איתור בדיקות חסרות של הערות"
+  },
+  "ja": {
+    "cmd.annotation.check.audit": "未実施の注記検査を検索"
+  },
+  "ko": {
+    "cmd.annotation.check.audit": "누락된 주석 검사 찾기"
+  },
+  "vi": {
+    "cmd.annotation.check.audit": "Tìm các phép kiểm tra chú thích còn thiếu"
+  },
+  "zh": {
+    "cmd.annotation.check.audit": "查找缺失的标注检查"
+  }
+}

@@ -77,6 +77,7 @@ impl Design {
             features,
             edits,
             failures: failed.into_iter().map(|f| Failure { feature: f.id, name: f.name, message: f.message }).collect(),
+            warnings: doc.newer_file.iter().flat_map(|file| file.warnings()).collect(),
         })
     }
 

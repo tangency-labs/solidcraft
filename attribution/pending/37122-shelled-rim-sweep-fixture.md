@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/shelled-rim-sweep-0.69.0.sc` | SolidCraft | the design of issue #36175, made for the report: a shelled block with a rectangle swept along its inner rim, saved with SolidCraft 0.69.0 | MIT OR Apache-2.0 |
