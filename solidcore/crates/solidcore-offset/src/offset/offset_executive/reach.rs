@@ -4976,15 +4976,56 @@ fn joined_nets_piece(
     let Some(distance) = net::joined_row_distance(a, b, joined, at)? else {
         return Ok(Some(PieceBound::Unknown));
     };
+    Ok(Some(row_piece((p, at_middle), at, dt, distance)))
+}
+
+/// The bound over a piece whose new edge is a row `distance` from `at`, the edge point at the
+/// piece's middle: `distance` and how far the piece's points `p` lie from `at`, by the mean-value
+/// form.
+fn row_piece((p, at_middle): (Dv, Dv), at: Vec3, dt: Ivl, distance: f64) -> PieceBound {
     let along = net::length_bound([
         at_middle.x.v - Ivl::from(at.x) + p.x.d * dt,
         at_middle.y.v - Ivl::from(at.y) + p.y.d * dt,
         at_middle.z.v - Ivl::from(at.z) + p.z.d * dt,
     ]);
-    Ok(Some(PieceBound::Value {
+    PieceBound::Value {
         upper: round_up(distance + along),
         lower: distance,
         crosses: false,
+    }
+}
+
+/// [`joined_nets_piece`] for a plane and a net that runs on into it along a boundary row
+/// ([`net::row_joined_to_plane`]): a letter's straight stem and its curve, both moved
+/// (solidcraft#13103). `row` carries the row from piece to piece.
+///
+/// # Errors
+///
+/// A cancel.
+fn joined_plane_piece(
+    k: &Kernel,
+    over: (Dv, Dv),
+    mid: (Dv, Dv),
+    dt: Ivl,
+    (plane, n): (Tangent, &net::Net),
+    row: &std::cell::Cell<Option<usize>>,
+    tolerance: f64,
+) -> Result<Option<PieceBound>> {
+    let middle = mid.0;
+    let at = Vec3::new(middle.x.v.mid(), middle.y.v.mid(), middle.z.v.mid());
+    let side = if let Some(side) = row.get() {
+        side
+    } else {
+        let flat = (plane.point, plane.raw);
+        let Some(side) = net::row_joined_to_plane(k, n, flat, at, tolerance)? else {
+            return Ok(None);
+        };
+        row.set(Some(side));
+        side
+    };
+    Ok(Some(match n.row_near(side, at)? {
+        Some(distance) => row_piece((over.0, middle), at, dt, distance),
+        None => PieceBound::Unknown,
     }))
 }
 
@@ -7205,8 +7246,17 @@ pub fn local_extension_reach_across(
                 (&Exact::Plane(plane), Exact::Net(n)) | (Exact::Net(n), &Exact::Plane(plane)) => {
                     let guess = std::cell::Cell::new(None);
                     let followed = n.is_closed() || !not_followed.contains(&e);
+                    let row = std::cell::Cell::new(None);
                     let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
-                        Ok(plane_net_piece(over, mid, dt, plane, n, &guess, followed))
+                        let found = plane_net_piece(over, mid, dt, plane, n, &guess, followed);
+                        // an offset that runs on into the plane meets it along its row, where
+                        // no section has an isolated root
+                        if !(matches!(found, PieceBound::Unknown) && n.is_offset()) {
+                            return Ok(found);
+                        }
+                        let joined =
+                            joined_plane_piece(k, over, mid, dt, (plane, n), &row, tolerance)?;
+                        Ok(joined.unwrap_or(found))
                     };
                     let pair =
                         EdgeQuantity::Meeting(own_face.min(other_face), own_face.max(other_face));
@@ -8411,7 +8461,18 @@ fn corner(
                                 nearest = Some(nearest.map_or(reach, |d| d.min(reach)));
                             }
                         }
-                        nearest
+                        // (solidcraft#13103) or two offsets that run on into each other
+                        match nearest {
+                            None => net::plane_and_joined_nets_meet(
+                                m,
+                                n,
+                                x.point,
+                                x.raw,
+                                p,
+                                at.tolerance,
+                            )?,
+                            found => found,
+                        }
                     };
                     Some(meeting.ok_or_else(refuse)?)
                 }
@@ -8689,7 +8750,14 @@ fn corner_with_net(
                     CornerMeeting::Uncertified
                 }
             }
-            None => CornerMeeting::Uncertified,
+            // (solidcraft#13103) an offset's row stored nowhere: where it crosses one plane, if
+            // that is on the other
+            None => {
+                match net::planes_and_row_meet(n, [a, b].map(|t| (t.point, t.raw)), p, tolerance)? {
+                    Some(reach) => CornerMeeting::Within(reach),
+                    None => CornerMeeting::Uncertified,
+                }
+            }
         },
     )
 }

@@ -62,7 +62,7 @@ use crate::blend::fillet_section::certificate::{
     curve_derivs_over, knot_cuts, nurbs_partials_over_box, nurbs_partials_over_piece,
     nurbs_partials_over_piece_about, partials_hull, NurbsCurve,
 };
-use crate::blend::fillet_section::interval::{round_up, Ivl};
+use crate::blend::fillet_section::interval::{round_down, round_up, Ivl};
 use crate::blend::fillet_section::station::{nurbs_partials, span, Nurbs};
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::{Result, SolidError};
@@ -1903,7 +1903,7 @@ impl Net {
     /// # Errors
     ///
     /// A cancel.
-    fn row_near(&self, side: usize, p: Vec3) -> Result<Option<f64>> {
+    pub(super) fn row_near(&self, side: usize, p: Vec3) -> Result<Option<f64>> {
         let (Some((fixed, along_u, _)), Some(t)) = (self.row(side), self.row_foot(side, p)?) else {
             return Ok(None);
         };
@@ -1964,6 +1964,17 @@ impl Net {
         normal: Vec3,
         p: Vec3,
     ) -> Result<Option<f64>> {
+        Ok(self
+            .row_meets_at(side, origin, normal, p)?
+            .map(|x| length_bound(sub(x, point(p)))))
+    }
+
+    /// The crossing [`Net::row_meets`] measures, enclosed.
+    ///
+    /// # Errors
+    ///
+    /// A cancel.
+    fn row_meets_at(&self, side: usize, origin: Vec3, normal: Vec3, p: Vec3) -> Result<Option<I3>> {
         let Some((fixed, along_u, (r0, r1))) = self.row(side) else {
             return Ok(None);
         };
@@ -2034,7 +2045,7 @@ impl Net {
         } else {
             self.jet_as_built(Ivl::from(fixed), t, p)?
         };
-        Ok(built.map(|g| length_bound(sub(g.p, point(p)))))
+        Ok(built.map(|g| g.p))
     }
 
     /// The sides (`BoxSide::ALL` order) whose boundary row on the net itself (not its offset,
@@ -2253,6 +2264,53 @@ pub(super) fn joined_rows(
     Ok(None)
 }
 
+/// The boundary row (`BoxSide::ALL` order) along which the net `n`, as given, an offset or not,
+/// runs on into the plane `(origin, normal)` at the point `p` of the B-rep: on the net itself it
+/// passes `p` within `tolerance` ([`Net::base_rows_at`]), and as given all of it is within
+/// `tolerance` of the plane, proved by halves as [`rows_coincide`] does. `None` where no row is
+/// proved so: the net or the plane moved alone, or the two meet at an angle.
+///
+/// # Errors
+///
+/// A cancel.
+pub(super) fn row_joined_to_plane(
+    k: &Kernel,
+    n: &Net,
+    (origin, normal): (Vec3, Vec3),
+    p: Vec3,
+    tolerance: f64,
+) -> Result<Option<usize>> {
+    let across = point(normal);
+    let enough = round_down(tolerance * normal.length());
+    'side: for side in n.base_rows_at(p, tolerance)? {
+        let mut pieces = vec![(0.0_f64, 1.0_f64)];
+        let mut seen = 0_usize;
+        while let Some((s0, s1)) = pieces.pop() {
+            k.check_cancelled(super::LOCAL_OP)?;
+            seen += 1;
+            let m = 0.5 * (s0 + s1);
+            let (Some((middle, _)), Some((_, rate))) = (
+                n.row_at(side, Ivl::from(m), false)?,
+                n.row_at(side, Ivl::new(s0, s1), false)?,
+            ) else {
+                continue 'side;
+            };
+            let half = round_up((s1 - m).max(m - s0));
+            let height = dot(sub(middle, point(origin)), across);
+            if (height + dot(rate, across) * Ivl::new(-half, half)).mag() <= enough {
+                continue;
+            }
+            if height.mag() > enough || seen >= ROW_PIECES || !(s0 < m && m < s1) {
+                continue 'side;
+            }
+            pieces.push((m, s1));
+            pieces.push((s0, m));
+        }
+        return Ok(Some(side));
+    }
+    Ok(None)
+}
+
 /// An upper bound on the distance from `p` of the row the nets `a` and `b` join along
 /// (`rows`, [`joined_rows`]), taken on each of the two and the larger kept.
 ///
@@ -2306,6 +2364,81 @@ pub(super) fn quadric_and_joined_nets_meet(
                 if reach.is_finite() {
                     nearest = Some(nearest.map_or(reach, |r| r.min(reach)));
                 }
+            }
+        }
+    }
+    Ok(nearest)
+}
+
+/// Where the plane `(origin, normal)` and the nets `a` and `b` meet, near the vertex `p`, for nets
+/// that join along a boundary row there, each an offset or not: as
+/// [`quadric_and_joined_nets_meet`], with the plane in the quadric's place. Two walls of an
+/// extruded outline that run on into each other (a letter's curves) are such nets once both are
+/// moved, and the plane is the outline's: they are tangent along the row, so
+/// [`plane_and_nets_meet`] has no isolated root, and an offset's row is no stored one
+/// ([`Net::shared_rows`]). The crossings of the two rows, each proved on its own
+/// ([`Net::row_meets_at`]), must be one point within `tolerance`. Of several such points, the
+/// nearest (tangency-labs/solidcraft#13103).
+///
+/// # Errors
+///
+/// A cancel.
+pub(super) fn plane_and_joined_nets_meet(
+    a: &Net,
+    b: &Net,
+    origin: Vec3,
+    normal: Vec3,
+    p: Vec3,
+    tolerance: f64,
+) -> Result<Option<f64>> {
+    let crossings = |n: &Net| -> Result<Vec<I3>> {
+        let mut found = Vec::new();
+        for side in n.base_rows_at(p, tolerance)? {
+            found.extend(n.row_meets_at(side, origin, normal, p)?);
+        }
+        Ok(found)
+    };
+    let (on_a, on_b) = (crossings(a)?, crossings(b)?);
+    let mut nearest: Option<f64> = None;
+    for &x in &on_a {
+        for &y in &on_b {
+            if length_bound(sub(x, y)) <= tolerance {
+                let reach = length_bound(sub(x, point(p))).max(length_bound(sub(y, point(p))));
+                if reach.is_finite() {
+                    nearest = Some(nearest.map_or(reach, |r| r.min(reach)));
+                }
+            }
+        }
+    }
+    Ok(nearest)
+}
+
+/// Where two planes, each `(origin, normal)`, and the net `n` meet, near the vertex `p`, for a net
+/// that runs on into one of them along a boundary row, an offset or not: a letter's straight stem
+/// beside its curve, both moved, and the outline's plane. The planes' line runs along the net
+/// there, so [`line_meets`] has no root to isolate. Where the row crosses one plane
+/// ([`Net::row_meets_at`]) and the crossing is proved within `tolerance` of the other, that is the
+/// corner. Of several, the nearest (tangency-labs/solidcraft#13103).
+///
+/// # Errors
+///
+/// A cancel.
+pub(super) fn planes_and_row_meet(
+    n: &Net,
+    [a, b]: [(Vec3, Vec3); 2],
+    p: Vec3,
+    tolerance: f64,
+) -> Result<Option<f64>> {
+    let mut nearest: Option<f64> = None;
+    for side in n.base_rows_at(p, tolerance)? {
+        for ((origin, normal), (on, across)) in [(a, b), (b, a)] {
+            let Some(x) = n.row_meets_at(side, origin, normal, p)? else {
+                continue;
+            };
+            let height = dot(sub(x, point(on)), point(across)).mag();
+            let reach = length_bound(sub(x, point(p)));
+            if round_up(height) <= round_down(tolerance * across.length()) && reach.is_finite() {
+                nearest = Some(nearest.map_or(reach, |r| r.min(reach)));
             }
         }
     }
