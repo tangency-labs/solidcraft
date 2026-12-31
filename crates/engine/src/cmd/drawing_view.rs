@@ -45,6 +45,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use cad_geom::section_line::{self, LineUp};
 use cad_values::Plane;
 use cad_values::Vec2;
 use serde::Serialize;
@@ -59,7 +60,7 @@ use solidcraft_doc::drawing::dimension::{
     AngleLine, CentreEnd, CentrePoint, Dimension, DimensionKind, LabelKind, MAX_DECIMALS, ModelPoint, Reference, reading_label,
 };
 use solidcraft_doc::drawing::fold::{Axonometry, FoldFor, FoldRefusal, FoldSide, auxiliary_side};
-use solidcraft_doc::drawing::gdt::{AxisPick, Controls, FeatureFrame};
+use solidcraft_doc::drawing::gdt::{Controls, FeatureFrame};
 use solidcraft_doc::drawing::measure::{self, AngleFrom, LinearDirection, Measured, Reading};
 use solidcraft_doc::drawing::note::Note;
 use solidcraft_doc::drawing::symbol::PlacedSymbol;
@@ -96,15 +97,16 @@ use crate::drawing_view::{
 };
 use crate::params::bad;
 use crate::schema::drawing_view::{
-    AccuracyResult, AlongParam, AngleFromParam, AuxiliaryMode, AuxiliaryParams, AxonometryParam, BaseParams, BoxResult, ChoicesResult,
-    ConfigurationParam, ConfigurationResult, CopyParams, CreateResult, CutOnlyParam, DPI_RANGE, DetailBoundaryParam, DetailParams, DrawnJointResult,
-    DrawnRowResult, EditParams, EditResult, ExplodedParam, ExtentsResult, FlatAlignment, FlatAlignmentAxis, FlatParams, FromResult, HiddenBodyParam,
-    InspectParams, InspectResult, LabelResult, LabelSet, LineResult, LinesStatusResult, MeasureParam, MeasurementResult, MoveParams, OutsideResult,
-    OverlaysResult, PathSegResult, PictureResult, PieceResult, PlaceParam, PoseParam, PoseResult, PositionResult, ProjectedParams,
-    ProjectionForParams, ProjectionForResult, ScaleResult, SceneResult, SectionParams, SettingResult, SettingsResult, SnapshotParams, SnapshotResult,
-    SourceResult, StandardParams, StandardResult, StudyPoseParam, StudyStepResult, ThreadPieceResult, ThreadResult, ToSheetResult, ViewBodyResult,
-    ViewLineParam, ViewMoveParams, ViewMoveResult, ViewResult, ViewSet,
+    AccuracyResult, AlongParam, AngleFromParam, ArrowSideParam, AuxiliaryMode, AuxiliaryParams, AxonometryParam, BaseParams, BoxResult,
+    ChoicesResult, ConfigurationParam, ConfigurationResult, CopyParams, CreateResult, CutOnlyParam, CuttingLineParam, DPI_RANGE, DetailBoundaryParam,
+    DetailParams, DrawnJointResult, DrawnRowResult, EditParams, EditResult, ExplodedParam, ExtentsResult, FlatAlignment, FlatAlignmentAxis,
+    FlatParams, FromResult, HiddenBodyParam, InspectParams, InspectResult, LabelResult, LabelSet, LineAlignment, LineResult, LinesStatusResult,
+    MeasureParam, MeasurementResult, MoveParams, OutsideResult, OverlaysResult, PathSegResult, PictureResult, PieceResult, PlaceParam, PoseParam,
+    PoseResult, PositionResult, ProjectedParams, ProjectionForParams, ProjectionForResult, ScaleResult, SceneResult, SectionKindParam, SectionParams,
+    SettingResult, SettingsResult, SnapshotParams, SnapshotResult, SourceResult, StandardParams, StandardResult, StudyPoseParam, StudyStepResult,
+    ThreadPieceResult, ThreadResult, ToSheetResult, ViewBodyResult, ViewLineParam, ViewMoveParams, ViewMoveResult, ViewParam, ViewResult, ViewSet,
 };
+use crate::schema::types::Point2;
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
 
@@ -159,10 +161,15 @@ const MAX_GAP_RATIO: f64 = 2.0;
 /// How far a new projected view's boundary is from its parent's, in paper millimetres, until a
 /// drawing style gives it; and how far apart the standard views go on a sheet with no room for dimensions.
 const DEFAULT_GAP_MM: f64 = 20.0;
+/// Two views' unit axes no further apart than this are the same axes ([`seen_by`]): twice the 1e-6 rad by which
+/// the camera's Top and Bottom stop short of straight down and up (`Camera::set_view`).
+const SAME_AXES: f64 = 2e-6;
 /// Why an axonometry is refused on a view that isn't pictorial.
 const ONLY_PICTORIAL: &str = "only a pictorial view has an axonometry";
 /// Why a region or a border is refused on a view that isn't a detail.
 const ONLY_DETAIL: &str = "only a detail view has a region and a border";
+/// Why a sheet metal body is refused on a view that isn't a flat pattern's.
+const ONLY_FLAT: &str = "only a flat pattern view shows one sheet metal body's flat";
 
 pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snapshot", crate::checked!("drawing.view.snapshot", snapshot))
     .icon("export")
@@ -170,7 +177,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
     .contract(&CONTRACT)
     .output(output_schema_for::<SnapshotResult>)
     .params(concat!(
-        "view?: front (default), back, top, bottom, left, right, iso (= iso_front_right), iso_front_left, iso_back_right, iso_back_left, or {direction, up, origin?}; ",
+        "view?: front (default), back, top, bottom, left, right, iso (= iso_front_right), iso_front_left, iso_back_right, iso_back_left, {direction, up, origin?}, or {saved: name}, the way the design's named view of that name (view.list) looks now, without its zoom or perspective; ",
         "scale?: \"paper:model\" such as \"1:2\" (default: the largest preset scale at which it keeps the room two rows of dimensions take to the sheet's drawing border); ",
         "position_mm?: [x, y] for the view's centre on the sheet (default the sheet's centre); ",
         "sheet?: {size: {standard: a3} or {custom: {sides_mm: [w, h]}}, orientation?: landscape|portrait, dpi?: 25..2400} (default A3 landscape, 300 dpi); ",
@@ -195,8 +202,8 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
         .contract(&INSPECT_CONTRACT)
         .output(output_schema_for::<InspectResult>)
         .params(concat!(
-            "view: a saved view's id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority) → {view, sheet, kind: base|projected|flat, source, parent?, side?, axonometry? (a pictorial view's), boundary? and border? (a detail view's region on its parent's plane, and whether it draws the region's outline round itself), direction, place: {at: [x, y]} or {aligned: n}, settings: {scale, visual_style, reference_style, reference_hides_model, tangent_edges, occurrences (null: every body), exploded (\"assembled\" or {view: id}), pose (\"designed\", {joints: [...]} as saved, in radians and mm, or {study: {id, step}}; with drawn?, skipped? and study? for a position of its own), overlays (the other positions it draws over its own in phantom lines: a list of positions as pose shows one, with drawn: what each draws), configuration (\"active\" or {row: id}, with drawn: {id, name} or null, and errors?), hide: {value, from: this|parent|default, parent?, set}, hide_bodies: as hide, [{path, body}] or null, shows: as hide, all|design}, unmatched?: [the hide_bodies entries that name no body the design places there now, as {path, body}: renamed or deleted since], bodies: [{path, body, drawn}: every body its design places, before source, hide and hide_bodies, and whether the view draws it now (false for one the design hides when shows: design)], reference_shown_percent, boundary_mm: {min, max} on the sheet (a 20 x 20 mm placeholder round the view's centre when there's nothing to measure), extents: {min, max, error_mm, status: approximate|exact (a flat pattern view's, and cut faces)|placeholder, provenance (a placeholder's reason: past_walk_limit, no_bodies, not_placed, nothing_chosen, no_exploded_view, not_posed, no_configuration, not_configured, no_flat, cut_away, not_cut, no_cut_faces or tessellation_failed; a flat pattern view's: flat_pattern; a section's of its cut faces alone: cut_faces)} in model mm on the view's plane, linked? (a projected view's display settings: true, false or \"partly\"), dimensions: [its dimensions' ids, in id order], balloons: [its balloons' ids, in id order], centre_marks: [its manual marks' ids], centre_lines: [its manual lines' ids], centre_circles: [its pitch circles' ids], choices: {visual_style, scale}}. Read-only; ",
-            "a view of another configuration evaluates a copy of the design; ",
+            "view: a saved view's id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority) → {view, sheet, kind: base|projected|flat, source, parent?, side?, axonometry? (a pictorial view's), boundary? and border? (a detail view's region on its parent's plane, and whether it draws the region's outline round itself), direction, place: {at: [x, y]} or {aligned: n}, settings: {scale, visual_style, reference_style, reference_hides_model, tangent_edges, occurrences (null: every body), exploded (\"assembled\" or {view: id}), pose (\"designed\", {joints: [...]} as saved, in radians and mm, or {study: {id, step}}; with drawn?, skipped? and study? for a position of its own), overlays (the other positions it draws over its own in phantom lines: a list of positions as pose shows one, with drawn: what each draws), configuration (\"active\" or {row: id}, with drawn: {id, name} or null, and errors?), thread_symbols (whether it draws modeled threads as symbols), hide: {value, from: this|parent|default, parent?, set}, hide_bodies: as hide, [{path, body}] or null, shows: as hide, all|design}, unmatched?: [the hide_bodies entries that name no body the design places there now, as {path, body}: renamed or deleted since], bodies: [{path, body, drawn}: every body its design places, before source, hide and hide_bodies, and whether the view draws it now (false for one the design hides when shows: design)], reference_shown_percent, boundary_mm: {min, max} on the sheet (a 20 x 20 mm placeholder round the view's centre when there's nothing to measure), extents: {min, max, error_mm, status: approximate|exact (a flat pattern view's, and cut faces)|placeholder, provenance (a placeholder's reason: past_walk_limit, no_bodies, not_placed, nothing_chosen, no_exploded_view, not_posed, no_configuration, not_configured, no_flat, cut_away, not_cut, no_cut_faces or tessellation_failed; a flat pattern view's: flat_pattern; a section's of its cut faces alone: cut_faces)} in model mm on the view's plane, linked? (a projected view's display settings: true, false or \"partly\"), dimensions: [its dimensions' ids, in id order], balloons: [its balloons' ids, in id order], centre_marks: [its manual marks' ids], centre_lines: [its manual lines' ids], centre_circles: [its pitch circles' ids], choices: {visual_style, scale}}. Read-only; ",
+            "a view of another configuration or with thread symbols evaluates a copy of the design; ",
             "the design is unchanged. ",
             "A section view (kind: section) also reports hatch_thin_faces unless it is an offset section, and cut_only (revolved|removed) when it shows its cut faces alone.",
         )),
@@ -208,8 +215,8 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
         .output(output_schema_for::<EditResult>)
         .params(concat!(
             "view: a saved view's id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); ",
-            "set: {align?: {bend: number, to: horizontal|vertical} or longest_edge (flat views only, resolve once to ordinary rotation, cannot accompany rotation); scale?, visual_style?, reference_style?, reference_hides_model?, tangent_edges?, line_group?: an ISO 128 line group by its wide line (0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2), source?: {occurrences: [[ids…]]}, hide?: [[ids…]], hide_bodies?: [{path, body}], shows?: all|design (design is refused on a view of a linked design or a flat pattern view) as drawing.view.snapshot's, exploded?, pose?, overlays?, configuration?: as drawing.view.base's: each a value, or null to follow the parent (a base or flat pattern view's scale follows its sheet's, and it keeps a scale when its sheet has none; a base view's line group follows its sheet's, then its drawing's); reference_shown_percent?; view?: a base view's direction; line?: a section view's cutting line, as drawing.view.section takes it and checked for kind and shape by the same rules, but a line that misses the part is kept, so a drag can cross empty paper (the cut moves; the view stays where it is placed, keeps its letter and looks the new line's arrows' way); place?: {at: [x, y]} or {aligned: n}; linked?: a projected view's display settings all following its parent (true) or all its own, as they are now (false); axonometry?: a pictorial view's, as drawing.view.projected takes it; boundary? or boundary_mm?: a detail view's region, as drawing.view.detail takes it; border?: whether a detail view draws its region's outline round itself; name?: what the view is called wherever the app names it, one line of at most 256 bytes, printed as the view's label's name line when the label has none of its own (\"\" for the name the app gives it)} → {view, changed: [fields], followers: [the views projected from it whose settings changed with it], outside?: [it and the views lined up with it, when it moved or changed size and their boundary leaves the sheet's drawing space or lies over its title block, none moved back in]}. One undo step; ",
-            "no model is evaluated, but to check a new source, hide or hide_bodies, a view of another configuration evaluates a copy of the design; ",
+            "set: {align?: {bend: number, to: horizontal|vertical} or longest_edge (flat views only, resolve once to ordinary rotation, cannot accompany rotation); scale?, visual_style?, reference_style?, reference_hides_model?, tangent_edges?, line_group?: an ISO 128 line group by its wide line (0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2), source?: {occurrences: [[ids…]]}, hide?: [[ids…]], hide_bodies?: [{path, body}], shows?: all|design (design is refused on a view of a linked design or a flat pattern view) as drawing.view.snapshot's, exploded?, pose?, overlays?, configuration?, thread_symbols?: as drawing.view.base's: each a value, or null to follow the parent (a base or flat pattern view's scale follows its sheet's, and it keeps a scale when its sheet has none; a base view's line group follows its sheet's, then its drawing's); reference_shown_percent?; view?: a base view's direction, as drawing.view.snapshot's; line?: a section view's cutting line, as drawing.view.section takes it and checked for kind and shape by the same rules, but a line that misses the part is kept, so a drag can cross empty paper (the cut moves; the view stays where it is placed, keeps its letter and looks the new line's arrows' way); line_align?: horizontal|vertical (a full section's line turned about its middle to lie so on the sheet, its length and sense kept) or parent_centre (moved across itself through its parent's centre), resolved once into line (give one); place?: {at: [x, y]} or {aligned: n}; linked?: a projected view's display settings all following its parent (true) or all its own, as they are now (false); axonometry?: a pictorial view's, as drawing.view.projected takes it; boundary? or boundary_mm?: a detail view's region, as drawing.view.detail takes it; border?: whether a detail view draws its region's outline round itself; name?: what the view is called wherever the app names it, one line of at most 256 bytes, printed as the view's label's name line when the label has none of its own (\"\" for the name the app gives it); body?: the sheet metal body whose flat a flat pattern view shows, by name (refused while a dimension or a hardware callout on the view reads the flat it shows now)} → {view, changed: [fields], followers: [the views projected from it whose settings changed with it], outside?: [it and the views lined up with it, when it moved or changed size and their boundary leaves the sheet's drawing space or lies over its title block, none moved back in]}. One undo step; ",
+            "no model is evaluated, but to check a new source, hide or hide_bodies, a view of another configuration or with thread symbols evaluates a copy of the design; ",
             "the design is unchanged. ",
             "Use set.hatch_thin_faces (boolean, default false) to hatch thin faces of a section view. Offset sections keep solid fill.",
         )),
@@ -261,8 +268,8 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
             "view?: as drawing.view.snapshot's (front by default); ",
             "scale?: \"paper:model\" (default: the sheet's scale when it has one, which the view then follows, else the largest preset scale at which it keeps the room two rows of dimensions take to the sheet's drawing border and title block, centred where it goes, or 1:1 with nothing to measure, and saved); ",
             "position_mm?: [x, y] for its centre (default the sheet's centre; with its scale fitted, the middle of the room above, below or beside the title block when that holds it at a larger preset); ",
-            "visual_style?, reference_style?, reference_hides_model?, reference_shown_percent?, tangent_edges?, source?: {occurrences: [[ids…]]}, hide?: [[ids…]], hide_bodies?: [{path, body}], shows?: all|design (as drawing.view.snapshot's), exploded?: \"assembled\" (default) or an exploded view of the design by its name or id, pose?: \"designed\" (default), [{joint: id or name, values: [as joint.drive takes them]}] or {study: id or name, step: a whole step of its timeline}, overlays?: up to 8 other positions, each as pose takes one, drawn over its own in narrow phantom lines (the parts each moves, visible lines only), configuration?: \"active\" (default) or a row of the design's configuration table by its name or id: settings it sets itself (each left out follows the default) → {view, sheet, scale: {text, factor, fitted}, boundary_mm, outside?: [it, when its boundary leaves the sheet's drawing space or lies over its title block]}. A view of the drawing's design. One undo step; ",
-            "a view of another configuration evaluates a copy of the design; ",
+            "visual_style?, reference_style?, reference_hides_model?, reference_shown_percent?, tangent_edges?, source?: {occurrences: [[ids…]]}, hide?: [[ids…]], hide_bodies?: [{path, body}], shows?: all|design (as drawing.view.snapshot's), exploded?: \"assembled\" (default) or an exploded view of the design by its name or id, pose?: \"designed\" (default), [{joint: id or name, values: [as joint.drive takes them]}] or {study: id or name, step: a whole step of its timeline}, overlays?: up to 8 other positions, each as pose takes one, drawn over its own in narrow phantom lines (the parts each moves, visible lines only), configuration?: \"active\" (default) or a row of the design's configuration table by its name or id, thread_symbols?: true draws the design's modeled threads as thread symbols, from a copy of the design with them uncut (default false; not in a shaded or flat pattern view): settings it sets itself (each left out follows the default) → {view, sheet, scale: {text, factor, fitted}, boundary_mm, outside?: [it, when its boundary leaves the sheet's drawing space or lies over its title block]}. A view of the drawing's design. One undo step; ",
+            "a view of another configuration or with thread symbols evaluates a copy of the design; ",
             "the design is unchanged.",
         )),
     CommandSpec::new(PROJECTED, "Projected View", crate::checked!("drawing.view.projected", projected)).begins_edit()
@@ -277,7 +284,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
             "place?: {at: [x, y]} or {aligned: n}, n the view centre's own x (left, right) or y (above, below) on the sheet in mm, not a distance from the parent, with a warning when it lands on the other side (a side's default: lined up with its parent, its boundary 20 mm past the parent's; a diagonal's: at the point that puts its boundary 20 mm past the parent's on both axes; a diagonal takes {at} only); ",
             "axonometry?: a pictorial view's (ISO 5456-3): \"isometric\" (default), \"dimetric\" (its depth at half: for a parent of main importance) or {scales: [x, y, depth]}, its parent's paper x, paper y and depth in that proportion (a trimetric view; each squared at most the other two squared together), refused with a side → {view, sheet: its parent's, scale: its parent's, boundary_mm, outside?, warnings?}. Its scale and display settings follow its parent; ",
             "drawing.view.edit sets its own. No view is made from a pictorial or flat pattern view yet. One undo step; ",
-            "a view of another configuration evaluates a copy of the design; ",
+            "a view of another configuration or with thread symbols evaluates a copy of the design; ",
             "the design is unchanged.",
         )),
     CommandSpec::new(PROJECTION_FOR, "Projected View at Point", crate::checked!("drawing.view.projection_for", projection_for))
@@ -307,7 +314,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
             "toward?: [dx, dy], the side of the parent it sits on, a direction on the parent's paper (default: the side away from the middle of what the parent shows); ",
             "place?: {at: [x, y]} (default: unfolded from its parent, so each point lines up with the parent across the fold line, and moved along its side until its boundary is 20 mm past the parent's; where that shares paper with another view on the sheet or leaves its drawing space, moved on along its side, away from the parent and never along the fold line, past the views in its way, 20 mm past each; with no clear place that way it stays where it unfolds, for drawing.check to list) → {view, sheet: its parent's, scale: its parent's, boundary_mm, outside?}. It saves only its side, not the edge or face; ",
             "its scale and display settings follow its parent. Refused: an edge that isn't straight or that the parent shows end-on, a face that isn't flat or that the parent doesn't show edge-on (with its angle), a side along the fold line, a pictorial or flat pattern parent. One undo step; ",
-            "a view of another configuration evaluates a copy of the design; ",
+            "a view of another configuration or with thread symbols evaluates a copy of the design; ",
             "the design is unchanged.",
         )),
     CommandSpec::new(FLAT, "Flat Pattern View", crate::checked!("drawing.view.flat", flat)).begins_edit()
@@ -324,6 +331,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
             "align?: {bend: number, to: horizontal|vertical} or longest_edge: resolve the current numbered bend or longest exact straight outer edge once, choosing the nearest half-turn-equivalent pose; saves ordinary rotation only, and cannot accompany turn; ",
             "turn?: 0 (default), 90, 180 or 270 degrees counter-clockwise → {view, sheet, scale: {text, factor, fitted}, boundary_mm, outside?}. The flat pattern as sheet.flat_pattern reports it: its outlines, cut-outs and pockets (engraved text) as visible lines, pockets not in its top face as hidden lines, bends up as chain lines (long dash, dot) and bends down as double-chain lines (long dash, two dots), narrow. Refused as sheet.flat_pattern refuses the body. One undo step; ",
             "no model is evaluated.",
+            " Its slits (cuts with no width, such as a tear relief's) are drawn as visible lines, its roll_lines as narrow solid lines, and its beads' centre lines and footprints as narrow dashed lines, whichever side they stand out of.",
             " Its perforations' holes are drawn as visible circles too, cut into the solid or not. They join the sheet after everything else on it, 3 records each, view by view from the top of the sheet down: a view whose holes don't all fit in what is left of the sheet's 100000 records leaves out all of its own, and drawing.check and the view's reason in drawing.scene and drawing.export then say how many, as do this reply's warnings when no sheet could take them.",
         )),
     CommandSpec::new(DETAIL, "Detail View", crate::checked!("drawing.view.detail", detail))
@@ -375,7 +383,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
 
 fn snapshot(s: &mut Session, p: &Value) -> Result<Value> {
     let request: SnapshotParams = crate::schema::read(CMD, p)?;
-    let settings = request.settings();
+    let settings = request.settings(direction_of(s, &request.view, CMD)?);
     let basis = settings.validate().map_err(|e| bad(CMD, e.to_string()))?;
     if !(request.sheet.dpi.is_finite() && DPI_RANGE.contains(&request.sheet.dpi)) {
         return Err(bad(CMD, format!("sheet.dpi is a number from {} to {}", DPI_RANGE.start(), DPI_RANGE.end())));
@@ -608,11 +616,11 @@ pub(super) fn check_drawn<'a>(
 }
 
 /// Why view `view` of `record` doesn't draw the first body of `references` it leaves out, in words
-/// ([`left_out`]); nothing when it draws them all, or for a view that can't be resolved, which its own
+/// ([`left_out_named`]); nothing when it draws them all, or for a view that can't be resolved, which its own
 /// reply reports. The view is resolved once, however many references there are.
 fn not_drawn<'a>(s: &Session, record: &Drawing, view: u64, references: impl IntoIterator<Item = Reference<'a>>) -> Option<String> {
     let resolved = crate::drawing_view::drawn_view(s, record, view).ok()?;
-    let left = references.into_iter().find_map(|r| crate::drawing_view::left_out(&resolved, r.path(), r.body()))?;
+    let left = references.into_iter().find_map(|r| crate::drawing_view::left_out_named(s, &resolved, r.path(), r.body()))?;
     Some(match left {
         LeftOut::Hidden { by, set_by } => format!("its hide leaves out occurrence path {by:?}{}", set_on(set_by)),
         LeftOut::NotChosen { set_by } => format!("its source draws only the occurrences it chose{}", set_on(set_by)),
@@ -835,6 +843,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
             pose,
             overlays,
             configuration,
+            thread_symbols: setting(resolved.thread_symbols, own.thread_symbols, |b| b),
         },
         unmatched,
         bodies,
@@ -867,6 +876,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
             scale_words: crate::paper_words::resolve(&d.language, &label.scale_words).into_owned(),
             name: label.name.clone(),
             show_letter: label.show_letter,
+            show_cutting_line: matches!(view.kind, ViewKind::Section { .. }).then_some(label.show_cutting_line),
             show_scale: label.show_scale,
             shown: label.shown,
             offset: label.offset,
@@ -887,6 +897,9 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
 fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     let mut request: EditParams = crate::schema::read(EDIT, p)?;
     let id = request.view.resolve(s, EDIT)?;
+    if let Some(body) = &request.set.body {
+        check_flat_body(s, id, body)?;
+    }
     if let Some(align) = request.set.align.take() {
         if request.set.rotation.is_some() {
             return Err(bad(EDIT, "give `align` or `rotation`, not both"));
@@ -895,8 +908,14 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         let ViewKind::Flat { body, turn, .. } = &view.kind else {
             return Err(bad(EDIT, "alignment belongs to a flat pattern view"));
         };
-        let shown = super::sheet::flat_sheet(s, Some(body), EDIT)?;
+        let shown = super::sheet::flat_sheet(s, Some(request.set.body.as_ref().unwrap_or(body)), EDIT)?;
         request.set.rotation = Some(flat_alignment(&shown, align, *turn, view.rotation, EDIT)?);
+    }
+    if let Some(to) = request.set.line_align.take() {
+        if request.set.line.is_some() {
+            return Err(bad(EDIT, "give `line_align` or `line`, not both"));
+        }
+        request.set.line = Some(aligned_line(s, id, to)?);
     }
     if let Some(Some(shows)) = request.set.shows
         && shows.0 == Shows::Design
@@ -930,6 +949,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         None
     };
     let found = Found {
+        view: set.view.as_ref().map(|view| direction_of(s, view, EDIT)).transpose()?,
         boundary,
         exploded: set.exploded.as_ref().map(|chosen| chosen.as_ref().map(|chosen| exploded_of(s, chosen, EDIT)).transpose()).transpose()?,
         pose: set.pose.as_ref().map(|chosen| chosen.as_ref().map(|chosen| pose_of(s, chosen, EDIT)).transpose()).transpose()?,
@@ -954,7 +974,13 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let descendants: Vec<u64> = s.drawing(EDIT)?.with_projected(&BTreeSet::from([id])).into_iter().filter(|v| *v != id).collect();
     let apart = found.exploded.is_some() || found.pose.is_some() || found.overlays.is_some() || found.configuration.is_some();
-    if apart || set.visual_style.is_some() || set.reference_style.is_some() || set.linked.is_some() || set.shows.is_some() {
+    if apart
+        || set.visual_style.is_some()
+        || set.reference_style.is_some()
+        || set.linked.is_some()
+        || set.shows.is_some()
+        || set.thread_symbols.is_some()
+    {
         let mut staged = Drawing::clone(s.drawing(EDIT)?);
         change(&mut staged, id, set, &found)?;
         check_apart(&staged, std::iter::once(id).chain(descendants.iter().copied()), EDIT)?;
@@ -972,11 +998,19 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         || set.shows.is_some()
         || set.reference_shown_percent.is_some()
         || set.axonometry.is_some()
+        || set.body.is_some()
         || found.boundary.is_some()
         || apart;
     let resolve = |d: &Drawing, ids: &[u64]| ids.iter().map(|id| d.resolve_view(*id).ok()).collect::<Vec<Option<ResolvedView>>>();
     let before = resolve(s.drawing(EDIT)?, &descendants);
-    let changed = s.edit_drawing(EDIT, |d| change(d, id, &request.set, &found))?;
+    let slide = if set.line.is_some() { picture_slid(s, id, |d| change(d, id, set, &found).map(drop))? } else { None };
+    let changed = s.edit_drawing(EDIT, |d| {
+        let changed = d.keeping_children(id, |d| change(d, id, &request.set, &found))?;
+        if let Some(by) = slide {
+            d.slide_placed_on(id, by);
+        }
+        Ok(changed)
+    })?;
     let after = resolve(s.drawing(EDIT)?, &descendants);
     let followers = descendants.iter().zip(before.iter().zip(&after)).filter(|(_, (b, a))| b != a).map(|(id, _)| ids::encode(*id)).collect();
     // It and the views lined up with it, when it moved or changed size, as the other commands that
@@ -989,6 +1023,34 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let reply = EditResult { view: ids::encode(id), changed, followers, outside, param_warnings: Vec::new() };
     serde_json::to_value(reply).map_err(|e| crate::EngineError::Other(e.to_string()))
+}
+
+/// How far `edit`, a new cutting line, slides the picture of section view `id` on the sheet: the cut
+/// picture's middle stays on the view's place, so a line slid past a part of the model leaves the rest of
+/// the picture somewhere else, and what is placed on it must go with it ([`Drawing::slide_placed_on`],
+/// #32741). It stays by the same point of the model: a flip mirrors it with the picture
+/// ([`Drawing::keeping_children`]) about the view's centre, and a revolved section's picture is at its
+/// cutting line instead, so the way starts where the turn has put that point. A section turned to look
+/// along another line shows other points: what is placed on it keeps its place from the picture's middle,
+/// which only a revolved section's picture moves. The view keeps its place, as whoever put it there left
+/// it. None when nothing is placed on the view, there is nothing to measure before or after, or the picture
+/// stays. It cuts the section twice, so only when something would move.
+fn picture_slid(s: &Session, id: u64, edit: impl FnOnce(&mut Drawing) -> Result<()>) -> Result<Option<Vec2>> {
+    let was = s.drawing(EDIT)?;
+    let mut now = Drawing::clone(was);
+    if !now.slide_placed_on(id, Vec2::ZERO) {
+        return Ok(None);
+    }
+    edit(&mut now)?;
+    let on = |d: &Drawing| crate::drawing_view::view_on_sheet(s, d, id, false, EDIT).ok();
+    let Some((was, now)) = on(was).zip(on(&now)) else { return Ok(None) };
+    let (before, after) = (was.frame.basis(), now.frame.basis());
+    let turned_round = |p: Vec2| after.dir_to_local(before.dir_to_world(p));
+    let middle = before.to_world(was.middle);
+    let stood = was.frame.to_paper(middle);
+    let same_way = cad_geom::affine::directions_parallel(before.normal().into(), after.normal().into(), cad_geom::affine::PARALLEL_ANGLE);
+    let by = if same_way { now.frame.to_paper(middle) - turned_round(stood) } else { now.frame.to_paper(after.to_world(now.middle)) - stood };
+    Ok((by.len() > EPS).then_some(by))
 }
 
 /// The display settings a linked view takes from its parent: every inheritable one but the scale,
@@ -1014,11 +1076,35 @@ fn find<'a>(d: &'a Drawing, id: u64, cmd: &str) -> Result<&'a View> {
     d.view(id).ok_or_else(|| bad(cmd, format!("the drawing has no view {}", ids::encode(id))))
 }
 
-/// What an edit's choices name in the design, found there before it changes anything: its exploded
-/// view ([`exploded_of`]), its position ([`pose_of`]), its overlays ([`overlays_of`]) and its
-/// configuration ([`configuration_of`]), each `None` when the edit leaves it.
+/// Whether flat pattern view `id` can show the flat of `body` in place of the one it shows now: `body`
+/// has a flat, and nothing on the view reads a place of the other flat, which this one doesn't have.
+fn check_flat_body(s: &Session, id: u64, body: &str) -> Result<()> {
+    let d = s.drawing(EDIT)?;
+    let ViewKind::Flat { body: now, .. } = &find(d, id, EDIT)?.kind else { return Err(bad(EDIT, ONLY_FLAT)) };
+    super::sheet::flat_sheet(s, Some(body), EDIT)?;
+    let dimensions = d.dimensions.iter().filter(|dimension| dimension.view == id && dimension.kind.flat_body().is_some()).count();
+    let callouts = d.notes.iter().filter(|note| note.anchor.view() == Some(id) && note.hardware.is_some()).count();
+    if body != now && dimensions + callouts > 0 {
+        let what = match (dimensions, callouts) {
+            (_, 0) => "dimensions",
+            (0, _) => "hardware callouts",
+            _ => "dimensions and hardware callouts",
+        };
+        return Err(bad(
+            EDIT,
+            format!("the {what} on this view read the flat of `{now}`: delete them first, or add another flat pattern view for `{body}`"),
+        ));
+    }
+    Ok(())
+}
+
+/// What an edit's choices name in the design, found there before it changes anything: a base view's
+/// direction ([`direction_of`]), its exploded view ([`exploded_of`]), its position ([`pose_of`]), its
+/// overlays ([`overlays_of`]) and its configuration ([`configuration_of`]), each `None` when the
+/// edit leaves it.
 #[derive(Default)]
 struct Found {
+    view: Option<ViewDirection>,
     /// A detail's region, on its parent's plane ([`detail_region`]).
     boundary: Option<DetailBoundary>,
     exploded: Option<Option<Exploded>>,
@@ -1092,6 +1178,9 @@ fn change(d: &mut Drawing, id: u64, set: &ViewSet, found: &Found) -> Result<Vec<
     if let Some(shows) = set.shows {
         own.shows = shows.map(|shows| shows.0);
     }
+    if let Some(symbols) = set.thread_symbols {
+        own.thread_symbols = symbols;
+    }
     if let Some(exploded) = found.exploded {
         own.exploded = exploded;
     }
@@ -1110,9 +1199,13 @@ fn change(d: &mut Drawing, id: u64, set: &ViewSet, found: &Found) -> Result<Vec<
     if let Some(name) = &set.name {
         view.name = name.trim().to_string();
     }
-    if let Some(direction) = set.view {
+    if let Some(direction) = found.view {
         let ViewKind::Base { view: looking, .. } = &mut view.kind else { return Err(bad(EDIT, own_direction)) };
-        *looking = direction.0;
+        *looking = direction;
+    }
+    if let Some(chosen) = &set.body {
+        let ViewKind::Flat { body, .. } = &mut view.kind else { return Err(bad(EDIT, ONLY_FLAT)) };
+        body.clone_from(chosen);
     }
     if let Some(line) = &set.line {
         let what = before.kind.name();
@@ -1151,6 +1244,9 @@ fn change(d: &mut Drawing, id: u64, set: &ViewSet, found: &Found) -> Result<Vec<
     // Placed apart, it needs a letter; then its label is typed over.
     d.give_letter(id).map_err(|e| bad(EDIT, e.to_string()))?;
     if let Some(parts) = &set.label {
+        if parts.show_cutting_line.is_some() && !d.view(id).is_some_and(|view| matches!(view.kind, ViewKind::Section { .. })) {
+            return Err(bad(EDIT, "`show_cutting_line` is a section view's: no other view has a cutting line"));
+        }
         let label = d.views.get_mut(at).map(Arc::make_mut).and_then(|view| view.label.as_mut());
         type_over(label.ok_or_else(|| bad(EDIT, "it has no label: a view placed apart from its projection place has one"))?, parts);
     }
@@ -1170,52 +1266,12 @@ fn change(d: &mut Drawing, id: u64, set: &ViewSet, found: &Found) -> Result<Vec<
     Ok(changed)
 }
 
-/// The notes, balloons, feature control frames, datum features, weld annotations and placed symbols on view `id` of
-/// `d`, turned `degrees` anticlockwise about its centre with it: their places (and a face's leader
-/// end) are paper offsets from that centre, so they stay where they were on its picture. A note or a
-/// symbol on the sheet stays.
+/// What is placed on view `id` of `d`, turned `degrees` anticlockwise about its centre with it, so it
+/// stays where it was on its picture ([`Drawing::move_placed_on`]).
 fn turn_placed_on(d: &mut Drawing, id: u64, degrees: f64) {
-    if degrees == 0.0 {
-        return;
-    }
-    let (sin, cos) = turn_sin_cos(degrees);
-    let turned = |[x, y]: [f64; 2]| [x * cos - y * sin, x * sin + y * cos];
-    for note in d.notes.iter_mut().filter(|note| note.anchor.view() == Some(id)) {
-        let note = Arc::make_mut(note);
-        note.at = turned(note.at);
-    }
-    for balloon in d.balloons.iter_mut().filter(|balloon| balloon.view == id) {
-        let balloon = Arc::make_mut(balloon);
-        balloon.at = turned(balloon.at);
-        if let Some(tip) = balloon.tip {
-            balloon.tip = Some(turned(tip));
-        }
-    }
-    // A face's leader ends at a place on paper from the view's centre too.
-    let turned_end = |controls: &mut Controls| {
-        if let Controls::Face { end, .. } | Controls::Axis(AxisPick::Face { end, .. }) = controls {
-            *end = turned(*end);
-        }
-    };
-    for frame in d.feature_frames.iter_mut().filter(|frame| frame.view == id) {
-        let frame = Arc::make_mut(frame);
-        frame.at = turned(frame.at);
-        turned_end(&mut frame.controls);
-    }
-    for datum in d.datum_features.iter_mut().filter(|datum| datum.view == id) {
-        let datum = Arc::make_mut(datum);
-        datum.at = turned(datum.at);
-        turned_end(&mut datum.controls);
-    }
-    for weld in d.weld_annotations.iter_mut().filter(|weld| weld.view == id) {
-        let weld = Arc::make_mut(weld);
-        weld.at = turned(weld.at);
-        turned_end(&mut weld.controls);
-    }
-    // A placed symbol's place on a view is a paper offset from its centre too; its own angle stays.
-    for placed in d.placed_symbols.iter_mut().filter(|placed| placed.anchor.view() == Some(id)) {
-        let placed = Arc::make_mut(placed);
-        placed.at = turned(placed.at);
+    if degrees != 0.0 {
+        let (sin, cos) = turn_sin_cos(degrees);
+        d.move_placed_on(id, |[x, y]| [x * cos - y * sin, x * sin + y * cos]);
     }
 }
 
@@ -1247,7 +1303,13 @@ fn type_over(label: &mut ViewLabel, parts: &LabelSet) {
             *words = PaperText::typed(given);
         }
     }
-    for (flag, given) in [(&mut label.show_letter, parts.show_letter), (&mut label.show_scale, parts.show_scale), (&mut label.shown, parts.shown)] {
+    let flags = [
+        (&mut label.show_letter, parts.show_letter),
+        (&mut label.show_cutting_line, parts.show_cutting_line),
+        (&mut label.show_scale, parts.show_scale),
+        (&mut label.shown, parts.shown),
+    ];
+    for (flag, given) in flags {
         if let Some(given) = given {
             *flag = given;
         }
@@ -1277,6 +1339,11 @@ fn changed_fields(a: &View, b: &View) -> Vec<String> {
     };
     let new_boundary = detail(a).map(|d| d.0) != detail(b).map(|d| d.0);
     let new_border = detail(a).map(|d| d.1) != detail(b).map(|d| d.1);
+    let body = |view: &View| match &view.kind {
+        ViewKind::Flat { body, .. } => Some(body.clone()),
+        _ => None,
+    };
+    let new_body = body(a) != body(b);
     let fields = [
         ("scale", x.scale != y.scale),
         ("visual_style", x.visual_style != y.visual_style),
@@ -1292,12 +1359,14 @@ fn changed_fields(a: &View, b: &View) -> Vec<String> {
         ("pose", x.pose != y.pose),
         ("overlays", x.overlays != y.overlays),
         ("configuration", x.configuration != y.configuration),
+        ("thread_symbols", x.thread_symbols != y.thread_symbols),
         ("reference_shown_percent", a.reference_shown_percent != b.reference_shown_percent),
-        ("view", a.kind != b.kind && !new_line && !new_axonometry && !new_boundary && !new_border),
+        ("view", a.kind != b.kind && !new_line && !new_axonometry && !new_boundary && !new_border && !new_body),
         ("line", new_line),
         ("axonometry", new_axonometry),
         ("boundary", new_boundary),
         ("border", new_border),
+        ("body", new_body),
         ("place", a.place != b.place),
         ("label", a.label != b.label),
         ("rotation", a.rotation != b.rotation),
@@ -1727,6 +1796,7 @@ fn copy_to_sheet(s: &mut Session, p: &Value) -> Result<Value> {
                         pose: Some(resolved.pose.value.clone()).filter(|pose| *pose != Pose::Designed),
                         overlays: Some(resolved.overlays.value.clone()).filter(|overlays| !overlays.is_empty()),
                         configuration: Some(resolved.configuration.value).filter(|row| *row != ViewConfiguration::Active),
+                        thread_symbols: Some(resolved.thread_symbols.value).filter(|symbols| *symbols),
                     };
                     // Its automatic marks keep the kinds its parents gave them, as their own.
                     if let Some(rule) = view.centre_marks.as_mut().filter(|rule| rule.kinds.is_none()) {
@@ -1937,7 +2007,7 @@ fn base(s: &mut Session, p: &Value) -> Result<Value> {
     s.drawn(&record, source).map_err(|why| bad(BASE, why.to_string()))?;
     let chosen = request.source.as_ref().map(|chosen| chosen.occurrences.as_slice());
     check_paths(s, chosen, request.hide.as_deref().unwrap_or_default(), &[], BASE)?;
-    let direction = request.view.unwrap_or_default().0;
+    let direction = direction_of(s, &request.view.unwrap_or_default(), BASE)?;
     let mut position = request.position_mm.map_or(middle, |p| p.0);
     let id = record.allocate_id(&mut s.ids).map_err(|e| bad(BASE, e.to_string()))?;
     let settings = ViewOverrides {
@@ -1955,6 +2025,7 @@ fn base(s: &mut Session, p: &Value) -> Result<Value> {
         pose: request.pose.as_ref().map(|chosen| pose_of(s, chosen, BASE)).transpose()?,
         overlays: request.overlays.as_deref().map(|chosen| overlays_of(s, chosen, BASE)).transpose()?,
         configuration: request.configuration.as_ref().map(|chosen| configuration_of(s, chosen, BASE)).transpose()?,
+        thread_symbols: request.thread_symbols,
     };
     let place = ViewPlace::At([position.x, position.y]);
     let kind = ViewKind::Base { source, view: direction };
@@ -2366,7 +2437,7 @@ fn plan_standard(s: &mut Session, record: &Drawing, request: StandardParams) -> 
     }
     let (sheet, middle) = sheet_named(record, &request.sheet, STANDARD)?;
     let source = record.sources.first().map(|source| source.id).ok_or_else(|| bad(STANDARD, "the drawing draws no design"))?;
-    let direction = request.view.unwrap_or_default().0;
+    let direction = direction_of(s, &request.view.unwrap_or_default(), STANDARD)?;
     let with_iso = request.iso.unwrap_or(true);
     let (top_side, right_side) = match record.projection {
         Projection::Third => (ProjectedSide::Above, ProjectedSide::Right),
@@ -3054,6 +3125,26 @@ fn detail_region(
     Ok(region)
 }
 
+/// Section view `id`'s full cutting line lined up as `to` says on its parent's sheet
+/// ([`section_line::lined_up`]), as `set.line` takes it.
+fn aligned_line(s: &mut Session, id: u64, to: LineAlignment) -> Result<CuttingLineParam> {
+    let record = s.drawing(EDIT)?.clone();
+    let ViewKind::Section { parent, line } = &find(&record, id, EDIT)?.kind else {
+        return Err(bad(EDIT, "only a section view has a cutting line to line up"));
+    };
+    let &[a, b] = line.points() else {
+        return Err(bad(EDIT, "only a full section's straight cutting line can be lined up so far"));
+    };
+    let map = paper_map_of(s, &record, *parent, EDIT)?;
+    let to = match to {
+        LineAlignment::Horizontal => LineUp::Horizontal,
+        LineAlignment::Vertical => LineUp::Vertical,
+        LineAlignment::ParentCentre => LineUp::Through(record.view_centre(*parent).map_err(|e| bad(EDIT, e.to_string()))?),
+    };
+    let points = section_line::lined_up(&map, [a, b], to).map(Point2).to_vec();
+    Ok(CuttingLineParam { kind: SectionKindParam(line.kind()), points, arrows: ArrowSideParam(line.arrows()) })
+}
+
 /// View `view` of `d`'s map from its plane to its sheet, as `s` measures it.
 fn paper_map_of(s: &mut Session, d: &Drawing, view: u64, cmd: &str) -> Result<Similarity2> {
     let resolved = d.resolve_view(view).map_err(|e| bad(cmd, e.to_string()))?;
@@ -3253,6 +3344,33 @@ fn to_sheet_answer(view: u64, sheet: u64, views: &[u64], outside: Vec<(u64, OnSh
 /// The named view that is exactly `basis`, if one is.
 fn named(basis: &Plane) -> Option<NamedView> {
     NamedView::ALL.iter().copied().find(|v| v.basis() == *basis)
+}
+
+/// The direction a command's `view` gives. A named view is read as it is now: the drawing keeps the
+/// direction, so a later change to the named view leaves the drawing as it is.
+fn direction_of(s: &Session, view: &ViewParam, cmd: &str) -> Result<ViewDirection> {
+    match view {
+        ViewParam::Toward(direction) => Ok(*direction),
+        ViewParam::Saved(name) => {
+            let saved = s.doc.named_views.iter().find(|v| v.name == *name).ok_or_else(|| bad(cmd, format!("no named view `{name}`")))?;
+            seen_by(&super::browser::camera_of(saved)).map_err(|e| bad(cmd, format!("named view `{name}`: {e}")))
+        }
+    }
+}
+
+/// The direction `camera` looks along, its roll included. One within [`SAME_AXES`] of a named
+/// direction, turned or not, is that direction exactly: a camera's angles round and stop just short
+/// of the poles, and a view drawn that far off its axes would not be the standard view it was saved
+/// from.
+fn seen_by(camera: &solidcraft_viewport::Camera) -> std::result::Result<ViewDirection, Invalid> {
+    use cad_geom::loop_flatten::within;
+
+    let (_, up, back) = camera.basis();
+    let seen = ViewDirection::Looking(Looking { direction: (back * -1.0).into(), up: up.into(), origin: [0.0; 3] });
+    let basis = seen.basis()?;
+    let same = |b: Plane| within(b.x, basis.x, SAME_AXES) && within(b.y, basis.y, SAME_AXES);
+    let named = seen.named_and_angle().map(|(view, degrees)| ViewDirection::rotated(view, degrees));
+    Ok(named.filter(|named| named.basis().is_ok_and(same)).unwrap_or(seen))
 }
 
 /// `basis` as a base view saves it: by name when it is exactly a named view's, so nothing rounds;

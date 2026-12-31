@@ -333,8 +333,21 @@ pub fn form_revision(session: &Session) -> Option<FormRevision> {
 
 /// Encode one coherent autosave for a host that supplies its own file storage.
 pub fn capture_bytes(session: &Session) -> Result<Vec<u8>> {
+    capture_bytes_reusing(session, None)
+}
+
+/// [`capture_bytes`] copying an unchanged import from `previous`, an earlier autosave, instead of
+/// deflating it again. The copy reads back as the same design either way, and any earlier autosave
+/// will do: a part is copied only when it holds the same content.
+pub fn capture_bytes_reusing(session: &Session, previous: Option<&[u8]>) -> Result<Vec<u8>> {
     let draft = capture_draft(session);
-    encode(&session.design(), draft, None)
+    encode(&session.design(), draft, previous)
+}
+
+/// Whether an autosave of this design is worth keeping for the next one to copy from: an import's
+/// STEP is the slowest part to deflate, and it rarely changes.
+pub fn holds_import(doc: &Document) -> bool {
+    doc.features.iter().any(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Import { .. }))
 }
 
 /// Write the accepted Form without history for a preview on an isolated host.
@@ -349,13 +362,19 @@ fn capture_draft(s: &Session) -> Option<Draft> {
 }
 
 fn base_is_dirty(s: &Session) -> bool {
-    s.document_differs() || s.visibility != s.saved_visibility || s.moved_uncaptured()
+    s.document_differs() || s.visibility_differs() || s.moved_uncaptured()
 }
 
 /// `previous`: the copy this one replaces, whose unchanged import parts are copied as they are
 /// stored instead of deflated again; the bytes are the same either way.
 fn encode(doc: &Document, draft: Option<Draft>, previous: Option<&[u8]>) -> Result<Vec<u8>> {
     let draft = draft.map(Draft::encode).transpose()?;
+    let mut doc = std::borrow::Cow::Borrowed(doc);
+    if let Some((kernel, kept)) = solidcraft_doc::kernel_stamp::of_a_copy(&doc) {
+        let copy = doc.to_mut();
+        (copy.kernel, copy.kept_on_solidcore) = (kernel, kept);
+    }
+    let doc = &*doc;
     Ok(match previous {
         Some(previous) => solidcraft_io::write_recovery_container_reusing(doc, draft.as_deref(), previous)?,
         None => solidcraft_io::write_recovery_container(doc, draft.as_deref())?,
@@ -401,7 +420,13 @@ pub(crate) fn restore_validating(doc: Document, draft: Option<&[u8]>, path: Opti
     restore_draft(Session::opened_at_validating(doc, None, path, validation), draft)
 }
 
-pub(crate) fn restore_draft(mut session: Session, draft: Option<&[u8]>) -> Result<Session> {
+/// The design of `session`, just opened, with the Form that was being edited, on the design's kernel.
+pub(crate) fn restore_draft(session: Session, draft: Option<&[u8]>) -> Result<Session> {
+    let runs_on = session.doc.runs_on.clone();
+    runs_on.run(|| restore_draft_there(session, draft))
+}
+
+fn restore_draft_there(mut session: Session, draft: Option<&[u8]>) -> Result<Session> {
     let base_dirty = if let Some(bytes) = draft {
         let (form, dirty) = Draft::restore(&session, bytes)?;
         session.active_component = form.authoring_component;
@@ -757,11 +782,9 @@ impl Snapshot {
             design.to_mut().linked_bodies_left_out = true;
         }
         let path = file(&self.dir, &self.id, solidcraft_io::DESIGN_EXT);
-        // An import's STEP is the slowest part to deflate and rarely changes: the copy this one
-        // replaces holds it as this writer stores it, so it is read here (on the writer's thread)
-        // and its part copied. The first copy has none to read.
-        let imported = design.features.iter().any(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Import { .. }));
-        let previous = imported.then(|| solidcraft_io::read_container_bytes(&path.to_string_lossy())).flatten();
+        // The copy this one replaces holds an unchanged import as this writer stores it, so it is
+        // read here (on the writer's thread) and its part copied. The first copy has none to read.
+        let previous = holds_import(&design).then(|| solidcraft_io::read_container_bytes(&path.to_string_lossy())).flatten();
         let bytes = encode(&design, self.draft, previous.as_deref())?;
         drop(previous);
         solidcraft_io::write_atomic(&path, &bytes, false).map_err(io)?;
@@ -830,9 +853,16 @@ impl Autosaver {
     /// Autosave now if the design has unsaved changes not written yet (and drop the entry when
     /// nothing is unsaved), waiting for the write. Returns whether it wrote.
     pub fn save(&mut self, s: &Session) -> Result<bool> {
-        self.finish(s, true)?;
+        // A write still running that fails does not stand in for this one, due now.
+        let earlier = self.finish(s, true);
         self.requested = false;
-        let Some(snapshot) = self.begin(s) else { return Ok(false) };
+        let Some(snapshot) = self.begin(s) else {
+            // Nothing more to write. A clean design needs no copy, however the last write ended.
+            if s.is_dirty() {
+                earlier?;
+            }
+            return Ok(false);
+        };
         self.write(s, snapshot)?;
         Ok(true)
     }
@@ -1157,6 +1187,37 @@ mod tests {
         recovered.execute("doc.recover", &json!({"dir": d.join("recovery").to_string_lossy(), "id": id})).unwrap();
         recovered.execute("file.save", &json!({})).unwrap();
         assert!(!recovered.is_dirty());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// An autosave that failed on its worker, not collected yet when the design is saved or the
+    /// app quits, does not stand in for the write due now.
+    #[test]
+    fn a_save_after_a_failed_background_write_still_brings_the_entry_up_to_date() {
+        let failed_write = |a: &mut Autosaver, s: &Session| {
+            let (tx, done) = std::sync::mpsc::channel();
+            tx.send(Err(EngineError::Other("autosave: the drive is full".into()))).unwrap();
+            a.writing = Some(Writing { source: a.snapshot(s).source, done });
+        };
+        let d = dir("failed-write");
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let mut a = Autosaver::new(&d, Duration::ZERO).unwrap();
+        assert!(a.save(&s).unwrap());
+
+        // Quitting: the design as it is now is written.
+        s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        failed_write(&mut a, &s);
+        assert!(a.save(&s).unwrap());
+        assert_eq!(load(&d, &a.id).unwrap().0.features.len(), s.doc.features.len());
+
+        // Saved to its file: no entry is left to offer at the next launch.
+        s.execute("parameters.add", &json!({"name": "width", "expression": "1 mm"})).unwrap();
+        failed_write(&mut a, &s);
+        s.execute("file.save_as", &json!({"path": d.join("part.sc").to_string_lossy()})).unwrap();
+        assert!(!a.save(&s).unwrap());
+        assert!(!d.join(format!("{}.json", a.id)).exists(), "a saved design has no entry");
+        a.discard();
         fs::remove_dir_all(&d).unwrap();
     }
 
@@ -2185,6 +2246,16 @@ mod tests {
         kept.discard();
         fresh.discard();
         let _ = fs::remove_dir_all(&d);
+        // A host with its own storage (the web app) passes the earlier copy itself.
+        let fresh = capture_bytes(&s).unwrap();
+        let planted = recompressed(&fresh);
+        assert_ne!(stored(&planted), stored(&fresh), "the planted part is stored otherwise");
+        let reused = capture_bytes_reusing(&s, Some(&planted)).unwrap();
+        assert_eq!(stored(&reused), stored(&planted), "the part was copied from the earlier copy");
+        for previous in [&fresh[..], &fresh[..fresh.len() / 2], b"PK\x03\x04 cut short", b""] {
+            assert_eq!(capture_bytes_reusing(&s, Some(previous)).unwrap(), fresh, "the same bytes as with nothing to copy from");
+        }
+        assert!(holds_import(&s.doc) && !holds_import(&Document::new("Empty")));
     }
 
     /// One timed copy: `remove` takes away the copy it replaces first (each copy before #29329).

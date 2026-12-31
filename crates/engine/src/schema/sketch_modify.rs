@@ -1695,6 +1695,11 @@ pub struct TrimResult {
     /// no longer follow the pattern's quantity or spacing. Left out when there is none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub released_patterns: Vec<String>,
+    /// The features the cut left on one piece of the line, and what each has now: a Frame Member that
+    /// does not follow the other pieces, or gets new members on them, and an edge flange or hem on
+    /// the side of a sheet. Left out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// Everything the call added to the sketch: `{points, curves, constraints, dimensions}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created: Option<Created>,
@@ -1718,6 +1723,11 @@ pub struct TrimPathResult {
     /// no longer follow the pattern's quantity or spacing. Left out when there is none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub released_patterns: Vec<String>,
+    /// The features the cut left on one piece of the line, and what each has now: a Frame Member that
+    /// does not follow the other pieces, or gets new members on them, and an edge flange or hem on
+    /// the side of a sheet. Left out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// `true` for a `dry_run`, which changed nothing; left out otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dry_run: Option<bool>,
@@ -1740,6 +1750,11 @@ pub struct BreakResult {
     /// no longer follow the pattern's quantity or spacing. Left out when there is none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub released_patterns: Vec<String>,
+    /// The features the cut left on one piece of the line, and what each has now: a Frame Member that
+    /// does not follow the other pieces, or gets new members on them, and an edge flange or hem on
+    /// the side of a sheet. Left out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// Everything the call added to the sketch: `{points, curves, constraints, dimensions}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created: Option<Created>,
@@ -1759,6 +1774,10 @@ pub struct ExtendResult {
     pub moved: String,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,
+    /// The curves of the offsets whose copy was extended: each offset was released, and its curves
+    /// keep their distance from their sources. Left out when none was.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offset_released: Vec<String>,
     /// The projected curve the extended copy follows when the model changes (it stays, hidden, in
     /// its link).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1836,6 +1855,9 @@ pub struct ChamferResult {
     /// The offsets whose corners were cut, released into ordinary curves: their curve ids.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub offset_released: Vec<String>,
+    /// Says which projected curves had their link broken. Left out when none had.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,
     /// Everything the call added to the sketch: `{points, curves, constraints, dimensions}`.
@@ -1950,6 +1972,10 @@ pub struct MoveResult {
     /// Everything the call added to the sketch: `{points, curves, constraints, dimensions}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created: Option<Created>,
+    /// Names the picked pattern copies that stayed where their pattern puts them while the rest
+    /// moved, and how to move them. Left out when none stayed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1962,6 +1988,10 @@ pub struct ScaleResult {
     pub curves: Vec<String>,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,
+    /// Names the picked pattern copies that stayed where their pattern puts them while the rest
+    /// moved, and how to move them. Left out when none stayed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1977,6 +2007,10 @@ pub struct TransformResult {
     pub released: Vec<Value>,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,
+    /// Names the picked pattern copies that stayed where their pattern puts them while the rest
+    /// moved, and how to move them. Left out when none stayed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
