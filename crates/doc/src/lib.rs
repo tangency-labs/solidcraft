@@ -242,6 +242,7 @@ pub use surface_sheets::SurfaceSheets;
 pub mod stitch_text;
 mod surface_sheets;
 mod symmetric_thicken_skin_names;
+mod taken_faces;
 mod tangent_draft;
 pub mod text_params;
 pub mod thread_forms;

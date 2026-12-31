@@ -704,6 +704,21 @@ impl Writer {
         if !earlier.is_empty() {
             record["earlier"] = json!(earlier);
         }
+        // The bodies faces were on before the one they are on (`taken_faces`), each kept name with its ways.
+        type Ways<'a> = Vec<(&'a String, &'a std::collections::BTreeSet<crate::taken_faces::Way>)>;
+        let taken: Vec<_> = names.info.iter().map(|i| b.names.taken(&i.taken)).enumerate().filter(|(_, taken)| !taken.is_empty()).collect();
+        if !taken.is_empty() {
+            let taken: Vec<(usize, Ways)> = taken.iter().map(|(face, taken)| (*face, taken.iter().collect())).collect();
+            record["taken"] = json!(taken);
+        }
+        let exact = names.info.iter().enumerate().filter_map(|(face, i)| {
+            let exact = i.exact.as_deref()?;
+            Some((face, crate::history_names::ExactFace { taken: b.names.taken(&exact.taken).into_owned(), ..exact.clone() }))
+        });
+        let exact: Vec<(usize, crate::history_names::ExactFace)> = exact.collect();
+        if !exact.is_empty() {
+            record["exact"] = json!(exact);
+        }
         self.names.push(record);
         self.names_index.insert(id, self.names.len() - 1);
         self.names.len() - 1
@@ -1277,6 +1292,9 @@ impl Model {
             if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { draft: Some(_), .. })) {
                 records["rib_draft_records"] = json!(1);
             }
+            if doc.features.iter().any(crate::taken_faces::takes_bodies) && !self.taken_faces_missing {
+                records["taken_face_records"] = json!(1);
+            }
             if has_rim_source(doc) && !self.rim_anchors_missing {
                 records["rim_anchor_records"] = json!(1);
             }
@@ -1450,6 +1468,19 @@ impl SavedModel {
                 let earlier: Vec<(usize, std::collections::BTreeMap<String, bool>)> = decode(earlier).map_err(|_| bad("saved model: names"))?;
                 for (face, had) in earlier {
                     info.get_mut(face).ok_or_else(|| bad("saved model: names"))?.earlier = had;
+                }
+            }
+            if let Some(taken) = n.get("taken") {
+                type Ways = Vec<(String, std::collections::BTreeSet<crate::taken_faces::Way>)>;
+                let taken: Vec<(usize, Ways)> = decode(taken).map_err(|_| bad("saved model: names"))?;
+                for (face, ways) in taken {
+                    info.get_mut(face).ok_or_else(|| bad("saved model: names"))?.taken = ways.into_iter().collect();
+                }
+            }
+            if let Some(exact) = n.get("exact") {
+                let exact: Vec<(usize, crate::history_names::ExactFace)> = decode(exact).map_err(|_| bad("saved model: names"))?;
+                for (face, exact) in exact {
+                    info.get_mut(face).ok_or_else(|| bad("saved model: names"))?.exact = Some(Box::new(exact));
                 }
             }
             names.push(Arc::new(Names::new(faces, info)));
@@ -2452,6 +2483,9 @@ impl SavedModel {
         if let (Some(heals), Some(out)) = (self.records.get("import_heals"), records.as_object_mut()) {
             out.insert("import_heals".into(), heals.clone());
         }
+        if let Some(version) = self.records.get("taken_face_records") {
+            records["taken_face_records"] = version.clone();
+        }
         if let Some(version) = self.records.get("rim_anchor_records") {
             records["rim_anchor_records"] = version.clone();
         }
@@ -2547,6 +2581,13 @@ impl Model {
         self.rim_anchors_missing
     }
 
+    /// Whether faces of this model may not say which body they were on before a feature took that
+    /// body into another, as those a file kept from a build that did not ask. An identification
+    /// colour of such a body shows on them once the design is evaluated from nothing.
+    pub fn lacks_taken_faces(&self) -> bool {
+        self.taken_faces_missing
+    }
+
     /// [`Model::adopt`] of the model another build computed for exactly this document (the
     /// cache's own key holds the document's bytes): its fingerprints are that build's way of
     /// writing the same features (a field added since, a hash worked out otherwise), so they are
@@ -2610,6 +2651,8 @@ impl Model {
         // Another build's model is still shown as saved while it rebuilds. An extension held by an
         // edge's number stays so meanwhile ([`Document::with_settled_sheet_picks`]).
         let rim_anchors_missing = has_rim_source(doc) && saved.records.get("rim_anchor_records").and_then(Json::as_u64) != Some(1);
+        let taken_faces_missing =
+            doc.features.iter().any(crate::taken_faces::takes_bodies) && saved.records.get("taken_face_records").and_then(Json::as_u64) != Some(1);
         if rim_anchors_missing && fingerprints_match {
             return Err(bad("saved model: sheet rim anchors need reevaluation"));
         }
@@ -2957,6 +3000,7 @@ impl Model {
             resolved_joints,
             poses,
             rim_anchors_missing,
+            taken_faces_missing,
             ..Model::default()
         };
         if !evaluate_missing && !skip_unkept_eval && (unkept > 0 || posed) {
