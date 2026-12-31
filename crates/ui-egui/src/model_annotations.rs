@@ -473,7 +473,7 @@ pub(crate) fn paint_box(
 
 /// The panel margin around a box at `scale` points per paper mm, which also counts as the box
 /// for picking: 3 points at the smallest size.
-fn pad(scale: f32) -> f32 {
+pub(crate) fn pad(scale: f32) -> f32 {
     3.0 * scale / BASE_PIXELS_PER_MM
 }
 
@@ -525,6 +525,12 @@ pub(crate) fn drawn_at(at: Pos2) -> Option<u64> {
 #[cfg(test)]
 pub(crate) fn drawn_rect(id: u64) -> Option<Rect> {
     DRAWN.with(|d| d.borrow().iter().find(|(_, drawn, _)| *drawn == id).map(|(_, _, rect)| *rect))
+}
+
+/// Where frame or datum `id`'s box was drawn last (screen), in each tile that shows it.
+#[cfg(test)]
+pub(crate) fn drawn_rects(id: u64) -> Vec<Rect> {
+    DRAWN.with(|d| d.borrow().iter().filter(|(_, drawn, _)| *drawn == id).map(|(_, _, rect)| *rect).collect())
 }
 
 /// The frame or datum whose box is drawn under `at` (screen), the top one where boxes overlap.
