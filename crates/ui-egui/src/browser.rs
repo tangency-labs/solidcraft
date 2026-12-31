@@ -26,7 +26,7 @@ mod features;
 mod placement_order;
 mod point_clouds;
 pub use point_clouds::CloudPanel;
-pub(crate) use point_clouds::point_cloud_tracks;
+pub(crate) use point_clouds::{find_strays, point_cloud_tracks, spacing_found};
 
 /// Offer the order if any one list in this assembly can change.
 pub(crate) fn placement_order(app: &SolveApp, path: &[u64]) -> Option<solidcraft_engine::doc::placement_order::Order> {

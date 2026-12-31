@@ -129,6 +129,7 @@ pub mod planar_shapes;
 pub mod plane_geom;
 pub mod plate_layout;
 pub mod plate_samples;
+pub mod point_spacing;
 pub mod polyline;
 pub mod process_drift;
 pub mod process_spread;

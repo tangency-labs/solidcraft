@@ -434,6 +434,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 app.tree.cloud_panel = Some(crate::browser::CloudPanel::new(app, c));
             }
         }
+        "pointcloud.spacing" => {
+            if let Some(c) = p.get("cloud").and_then(ObjectId::from_json) {
+                crate::browser::find_strays(app, c);
+            }
+        }
         "scan.align" if item.params.is_some() => {
             if let Some(c) = p.get("cloud").and_then(ObjectId::from_json) {
                 app.dialog = Some(crate::dialogs_scan_align::start_for_cloud(&app.session, c));

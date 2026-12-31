@@ -43,6 +43,13 @@ pub(crate) struct Ask {
     pub changes_of: Option<String>,
 }
 
+impl Ask {
+    /// How many points `filters` keep, and nothing to draw.
+    pub(super) fn count(filters: Vec<Filter>) -> Ask {
+        Ask { property: String::new(), span: [0.0; 2], loupe: [0.0; 2], bins: 0, paint: Paint::One, filters, changes_of: None }
+    }
+}
+
 /// A track's answer.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Answer {
@@ -51,6 +58,8 @@ pub(crate) struct Answer {
     pub(super) changes: Arc<Vec<f64>>,
     /// The least and the greatest value the property takes over what is kept.
     pub extent: Option<[f64; 2]>,
+    /// How many points the view shows, for [`Ask::count`].
+    pub(super) shown: Option<usize>,
 }
 
 /// The cloud's data as far as the tracks are concerned: its points, cells, columns and placement.
@@ -81,6 +90,9 @@ struct Prepared {
 impl Prepared {
     fn answer(&mut self, ask: &Ask) -> Answer {
         let c = &self.cloud;
+        if ask.bins == 0 {
+            return Answer { shown: Some(c.shown_count(&ask.filters)), ..Answer::default() };
+        }
         let geometry = self.geometry.get_or_insert_with(|| Arc::new(Geometry::of(c))).clone();
         let (colour, colours, ramp) = match &ask.paint {
             // Coloured by its own property, each value has its colour: the bars are one slot,
@@ -111,7 +123,7 @@ impl Prepared {
                 .clone(),
             None => Arc::default(),
         };
-        Answer { overview, loupe, changes, extent }
+        Answer { overview, loupe, changes, extent, shown: None }
     }
 }
 

@@ -2,7 +2,7 @@ use solidcraft_derive::json;
 
 use super::{
     PointCloudDeleteParams, PointCloudDeleteResult, PointCloudEditParams, PointCloudEditResult, PointCloudInsertParams, PointCloudInsertResult,
-    PointCloudListParams, PointCloudListResult, PointCloudReloadParams, PointCloudReloadResult,
+    PointCloudListParams, PointCloudListResult, PointCloudReloadParams, PointCloudReloadResult, PointCloudSpacingParams, PointCloudSpacingResult,
 };
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
 use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
@@ -32,6 +32,7 @@ fn schemas_and_the_key_check_agree() {
         ],
     );
     assert_keys(input_schema_for::<PointCloudReloadParams>(), &["cloud"]);
+    assert_keys(input_schema_for::<PointCloudSpacingParams>(), &["cloud", "neighbours"]);
     assert_keys(input_schema_for::<PointCloudDeleteParams>(), &["cloud"]);
     assert_keys(input_schema_for::<PointCloudListParams>(), &[]);
 }
@@ -45,6 +46,10 @@ fn strict_keeps_todays_errors() {
     // The file is there, so a call that reaches reading it fails on what it asks for, not on it.
     assert_strict_keeps_todays_errors(&[
         ("pointcloud.reload", json!({"cloud": [1]})),
+        ("pointcloud.spacing", json!({"cloud": [1]})),
+        ("pointcloud.spacing", json!({"cloud": 1, "neighbours": 2})),
+        ("pointcloud.spacing", json!({"cloud": 1, "neighbours": 51})),
+        ("pointcloud.spacing", json!({"cloud": 1, "neighbours": 8.5})),
         ("pointcloud.delete", json!({"cloud": [1]})),
         ("pointcloud.delete", json!({"cloud": {"name": "scan"}})),
         ("pointcloud.edit", json!({"cloud": [1]})),
@@ -176,5 +181,26 @@ fn a_listed_cloud_and_a_deleted_one_match_their_schemas() {
     let schema = schema.as_value();
     assert!(conforms(schema, schema, &deleted), "{deleted} doesn't match {schema}");
     assert_eq!(s.execute("pointcloud.list", &json!({})).unwrap()["clouds"], json!([]), "it is gone");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Both shapes of the answer: with a limit, and with the message that nothing stands out.
+#[test]
+fn the_spacing_of_a_cloud_matches_its_schema() {
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
+    let dir = std::env::temp_dir().join(format!("solidcraft-pointcloud-spacing-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let schema = output_schema_for::<PointCloudSpacingResult>();
+    let schema = schema.as_value();
+    for (name, stray, above) in [("strays", "5 5 30\n", json!(1)), ("grid", "", json!(null))] {
+        let grid: String = (0..100).map(|i| format!("{} {} 0\n", i % 10, i / 10)).collect();
+        let path = dir.join(format!("{name}.xyz"));
+        std::fs::write(&path, grid + stray).unwrap();
+        let id = s.execute("pointcloud.insert", &json!({"path": path})).unwrap()["cloud"].clone();
+        let reply = s.execute("pointcloud.spacing", &json!({"cloud": id, "neighbours": 8})).unwrap();
+        assert!(conforms(schema, schema, &reply), "{reply} doesn't match {schema}");
+        assert!(reply.get("param_warnings").is_none(), "{reply}");
+        assert_eq!((&reply["above_limit"], reply["suggested_limit_mm"].is_null()), (&above, above.is_null()), "{reply}");
+    }
     let _ = std::fs::remove_dir_all(dir);
 }

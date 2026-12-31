@@ -897,7 +897,13 @@ fn point_cloud_points_pick_in_view_pick_viewport_and_construct_tools() {
         height_range: None,
         visible: true,
         complex: Complex {
-            columns: vec![Column { name: "score".into(), on: On::Point, integer: false, values: Floats(vec![1.0, 0.8, 0.9, 0.9].into()) }],
+            columns: vec![Column {
+                name: "score".into(),
+                on: On::Point,
+                integer: false,
+                neighbours: None,
+                values: Floats(vec![1.0, 0.8, 0.9, 0.9].into()),
+            }],
             ..Default::default()
         },
         color_property: None,

@@ -4930,7 +4930,7 @@ mod tests {
             complex: Complex {
                 columns: ["nx", "ny", "nz"]
                     .into_iter()
-                    .map(|name| Column { name: name.into(), on: On::Point, integer: false, values: values.clone() })
+                    .map(|name| Column { name: name.into(), on: On::Point, integer: false, neighbours: None, values: values.clone() })
                     .collect(),
                 ..Complex::default()
             },
@@ -7084,7 +7084,13 @@ mod tests {
             complex: Complex {
                 segments: Indices(vec![0, 1].into()),
                 triangles: Indices(vec![0, 1, 2].into()),
-                columns: vec![Column { name: "nz".into(), on: On::Point, integer: false, values: Floats(vec![1.0, 1.0, 1.0].into()) }],
+                columns: vec![Column {
+                    name: "nz".into(),
+                    on: On::Point,
+                    integer: false,
+                    neighbours: None,
+                    values: Floats(vec![1.0, 1.0, 1.0].into()),
+                }],
                 names: Vec::new(),
             },
             color_property: None,
@@ -7175,7 +7181,8 @@ mod tests {
             said
         };
         let Complex { segments, triangles, .. } = triangle_scan(7, 1.0).complex;
-        let quality = |on: On, count: usize| Column { name: "quality".into(), on, integer: false, values: Floats(vec![2.0; count].into()) };
+        let quality =
+            |on: On, count: usize| Column { name: "quality".into(), on, integer: false, neighbours: None, values: Floats(vec![2.0; count].into()) };
         let names = vec![Names { property: "role".into(), values: vec![(0, "wall".into())] }];
         let on_all = vec![quality(On::Point, 3), quality(On::Segment, 1), quality(On::Triangle, 1), quality(On::Triangle, 1)];
         for (shape, complex, columns) in [
@@ -7739,7 +7746,7 @@ mod tests {
     #[test]
     fn a_point_cloud_complex_whose_counts_overflow_its_length_is_refused() {
         use solidcraft_doc::point_cloud::{Column, Complex, Floats, Indices, MAX_CELLS, MAX_COLUMNS, MAX_POINTS, On};
-        let column = Column { name: "nz".into(), on: On::Point, integer: false, values: Floats::default() };
+        let column = Column { name: "nz".into(), on: On::Point, integer: false, neighbours: None, values: Floats::default() };
         let saved = Complex {
             segments: Indices(vec![0, 1].into()),
             triangles: Indices(vec![0, 1, 2].into()),

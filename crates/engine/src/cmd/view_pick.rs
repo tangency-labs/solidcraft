@@ -494,7 +494,13 @@ pub(crate) mod tests {
             height_range: None,
             visible: true,
             complex: Complex {
-                columns: vec![Column { name: "intensity".into(), on: On::Point, integer: false, values: Floats(vec![1.0, 0.5, 0.9].into()) }],
+                columns: vec![Column {
+                    name: "intensity".into(),
+                    on: On::Point,
+                    integer: false,
+                    neighbours: None,
+                    values: Floats(vec![1.0, 0.5, 0.9].into()),
+                }],
                 ..Default::default()
             },
             color_property: None,
@@ -645,7 +651,13 @@ pub(crate) mod tests {
             height_range: None,
             visible: true,
             complex: Complex {
-                columns: vec![Column { name: "part".into(), on: On::Point, integer: true, values: Floats(vec![1.0, 1.0, 2.0].into()) }],
+                columns: vec![Column {
+                    name: "part".into(),
+                    on: On::Point,
+                    integer: true,
+                    neighbours: None,
+                    values: Floats(vec![1.0, 1.0, 2.0].into()),
+                }],
                 names: vec![Names { property: "part".into(), values: vec![(1, "front".into()), (2, "back".into())] }],
                 ..Default::default()
             },

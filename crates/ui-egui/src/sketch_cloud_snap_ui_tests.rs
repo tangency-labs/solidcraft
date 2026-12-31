@@ -205,7 +205,7 @@ fn a_filtered_sample_takes_no_snap() {
     use solidcraft_engine::doc::point_cloud::{Column, Complex, Filter, Floats, Keep, On};
     let mut c = cloud(true);
     c.complex = Complex {
-        columns: vec![Column { name: "intensity".into(), on: On::Point, integer: false, values: Floats(vec![0.2].into()) }],
+        columns: vec![Column { name: "intensity".into(), on: On::Point, integer: false, neighbours: None, values: Floats(vec![0.2].into()) }],
         ..Default::default()
     };
     c.filters.push(Filter { property: "intensity".into(), keep: Keep::Range { range: [0.5, 1.0] } });

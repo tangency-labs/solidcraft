@@ -15,6 +15,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::canvas::base64_decode;
 use crate::ids::ObjectId;
 pub use crate::point_cloud_complex::{Column, Complex, Filter, Floats, Indices, Keep, MAX_CELLS, MAX_COLUMNS, MAX_NAMES, Names, On};
+pub use crate::point_cloud_spacing::{DEFAULT_NEIGHBOURS, NEIGHBOURS, SPACING};
 use crate::{DocError, IDENTITY, Mat, Result};
 
 /// Most points one cloud may hold.
@@ -413,6 +414,12 @@ impl PointCloud {
         let filters = self.filters.iter().take(VIEW_FILTERS);
         ViewFilter { entries: filters.filter_map(|f| self.source(&f.property, On::Point).map(|s| (s, self.view_keep(f)))).collect() }
     }
+    /// How many points the view shows with `filters` in the place of the cloud's own.
+    pub fn shown_count(&self, filters: &[Filter]) -> usize {
+        let entries = filters.iter().take(VIEW_FILTERS).filter_map(|f| self.source(&f.property, On::Point).map(|s| (s, self.view_keep(f)))).collect();
+        let filter = ViewFilter { entries };
+        (0..self.len()).filter(|i| self.world_point(*i).is_some_and(|p| filter.keeps(*i, p))).count()
+    }
     /// The corners of the box around the points, in the cloud's placement (mm), or `None` for
     /// an empty cloud.
     pub fn local_bounds(&self) -> Option<(Vec3, Vec3)> {
@@ -762,10 +769,10 @@ fn check_all_inner(clouds: &[PointCloud], check_complex: bool) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn cloud(points: Vec<f32>, colors: Vec<u8>) -> PointCloud {
+    pub(crate) fn cloud(points: Vec<f32>, colors: Vec<u8>) -> PointCloud {
         PointCloud {
             id: ObjectId::numbered(7),
             name: "Scan".into(),
@@ -817,7 +824,13 @@ mod tests {
     fn the_ramp_spans_what_is_shown_unless_set_and_isolated_points_are_counted() {
         let mut c = cloud(vec![0.0; 9], Vec::new());
         c.complex.segments = Indices(vec![0, 1].into());
-        c.complex.columns.push(Column { name: "t".into(), on: On::Point, integer: false, values: Floats(vec![0.0, 10.0, 20.0].into()) });
+        c.complex.columns.push(Column {
+            name: "t".into(),
+            on: On::Point,
+            integer: false,
+            neighbours: None,
+            values: Floats(vec![0.0, 10.0, 20.0].into()),
+        });
         (c.color_by, c.color_property) = (ColorBy::Property, Some("t".into()));
         assert_eq!(c.color_range(), Some([0.0, 20.0]), "the whole span");
         c.filters = vec![Filter { property: "t".into(), keep: Keep::Range { range: [5.0, 50.0] } }];

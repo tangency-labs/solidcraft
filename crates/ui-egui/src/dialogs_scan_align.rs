@@ -45,6 +45,8 @@ pub struct ScanAlignForm {
     pub flip_normal: bool,
     /// Reverse the projected in-plane direction (`X`) while keeping a right-handed frame.
     pub flip_direction: bool,
+    /// Leave the picked points of the cloud out that its filters hide now (stray points).
+    pub shown_only: bool,
     /// Occurrences selected in mesh mode, retained when a point cloud is active.
     mesh_draft: Option<SelInput>,
     /// Cached non-mutating preview result keyed by `(doc_revision, input_hash)`.
@@ -101,8 +103,15 @@ pub(crate) fn start(s: &Session) -> Dialog {
 }
 
 fn build_dialog(target_cloud: Option<ObjectId>) -> Dialog {
-    let form =
-        ScanAlignForm { target_cloud, target_frame: "world".into(), flip_normal: false, flip_direction: false, mesh_draft: None, cached: None };
+    let form = ScanAlignForm {
+        target_cloud,
+        target_frame: "world".into(),
+        flip_normal: false,
+        flip_direction: false,
+        shown_only: false,
+        mesh_draft: None,
+        cached: None,
+    };
     let mut inputs = Vec::with_capacity(4);
     if target_cloud.is_none() {
         inputs.push(SelInput::new(MESH_OCCURRENCES, BODIES, true).tip("scan_align.mesh_occurrences_tip").follows_control());
@@ -173,6 +182,9 @@ pub(crate) fn build_params(app: &SolveApp, d: &Dialog, form: &ScanAlignForm, pre
             return Err(tr!("scan_align.err_pick_target").to_string());
         }
         p["cloud"] = json!(cid);
+        if form.shown_only {
+            p["shown_only"] = json!(true);
+        }
     } else {
         let items = d.inputs.first().map_or(&[][..], |i| i.items.as_slice());
         let paths = occurrence_paths(&app.session, items);
@@ -255,6 +267,7 @@ fn cache_key(app: &SolveApp, d: &Dialog, form: &ScanAlignForm) -> u64 {
     form.target_frame.hash(&mut h);
     form.flip_normal.hash(&mut h);
     form.flip_direction.hash(&mut h);
+    form.shown_only.hash(&mut h);
     for inp in &d.inputs {
         inp.items.len().hash(&mut h);
         for sel in &inp.items {
@@ -352,6 +365,11 @@ pub(crate) fn fields(host: &mut impl ToolBody, app: &SolveApp, d: &mut Dialog) {
         Field::toggle("flip_direction", flip_d_lbl, &mut form_box.flip_direction).with_help(tr!("scan_align.flip_direction_tip")),
     ]);
 
+    // What the cloud's filters hide can stay out of the fit.
+    if form_box.target_cloud.is_some() {
+        host.show([Field::toggle("shown_only", tr!("scan_align.shown_only"), &mut form_box.shown_only).with_help(tr!("scan_align.shown_only_tip"))]);
+    }
+
     // 4. Sync input rows if target kind changed, then evaluate cached non-mutating preview.
     let (form_snapshot, prev_key) = (form_box.clone(), form_box.cached.as_ref().map(|(k, _)| *k));
     if let Some(has_cloud) = switched_cloud {
@@ -380,6 +398,9 @@ pub(crate) fn fields(host: &mut impl ToolBody, app: &SolveApp, d: &mut Dialog) {
                 let residuals = tr!("scan_align.plane_residuals", count = &sol.plane.sample_count.to_string(), rms = &rms, max = &max);
                 let residual = if sol.plane.is_planar { Field::hint("residuals", &residuals) } else { Field::warning("residuals", &residuals) };
                 host.show([residual]);
+            }
+            if let Some(count) = sol.left_out.filter(|n| *n > 0) {
+                host.show([Field::hint("left_out", &tr!("scan_align.left_out", count = &count.to_string()))]);
             }
             if sol.origin.off_plane_distance_mm > 1e-4 {
                 let off = crate::length_input::model_drag(&app.session.doc, sol.origin.off_plane_distance_mm, 0.001, 3);
@@ -705,6 +726,45 @@ end_header
         let d = h.app.dialog.as_ref().unwrap();
         let Kind::ScanAlign(form) = &d.kind else { panic!("expected ScanAlign") };
         assert!(form.cached.as_ref().is_some_and(|(_, r)| r.is_ok()), "the preview of several origin points");
+        let _ = std::fs::remove_dir_all(tmp_dir);
+    }
+
+    /// #39298: with Use shown points only, a picked point the cloud's filter hides stays out of the
+    /// plane, and the window says so; off, as it is at first, nothing changes.
+    #[test]
+    fn use_shown_points_only_leaves_a_hidden_pick_out_of_the_plane() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        let tmp_dir = unique_tmp_dir("shown_only");
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let path = tmp_dir.join("scan.xyz");
+        std::fs::write(&path, "0 0 0\n30 0 0\n30 20 0\n0 20 0\n15 10 9\n").unwrap();
+        let id = ObjectId::from_json(&h.app.run("pointcloud.insert", json!({"path": path.to_string_lossy()})).unwrap()["cloud"]).unwrap();
+        h.app.run("pointcloud.edit", json!({"cloud": id, "filters": [{"property": "z", "range": [0, 1]}]})).unwrap();
+        h.app.start("scan.align");
+        h.frames(2);
+        let pick = |i: usize| Sel::PointCloudPoint { cloud: id, index: i, point: h.app.session.doc.point_clouds[0].world_point(i).unwrap() };
+        let (plane, direction, origin) = ((0..5).map(pick).collect(), vec![pick(0), pick(1)], vec![pick(0)]);
+        let d = h.app.dialog.as_mut().unwrap();
+        for (input, items) in d.inputs.iter_mut().zip([plane, direction, origin]) {
+            input.items = items;
+        }
+        h.frames(3);
+        let fitted = |h: &Harness| {
+            let Kind::ScanAlign(form) = &h.app.dialog.as_ref().unwrap().kind else { panic!("expected ScanAlign") };
+            let result = form.cached.as_ref().unwrap().1.as_ref().unwrap();
+            (result.plane.sample_count, result.left_out)
+        };
+        assert_eq!(fitted(&h), (5, None));
+        assert!(h.widget("Hidden points left out: 1").is_none());
+        h.step(&json!({"widget": "Use shown points only"})).unwrap();
+        h.frames(3);
+        assert_eq!(fitted(&h), (4, Some(1)));
+        assert!(h.widget("Hidden points left out: 1").is_some());
+        // OK gives the command the switch too.
+        let d = h.app.dialog.as_ref().unwrap();
+        let Kind::ScanAlign(form) = &d.kind else { panic!("expected ScanAlign") };
+        assert_eq!(command(&h.app, d, form).unwrap().1["shown_only"], true);
         let _ = std::fs::remove_dir_all(tmp_dir);
     }
 

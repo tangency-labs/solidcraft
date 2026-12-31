@@ -445,6 +445,7 @@ pub(crate) use plugin::shared_corners as plugin_shared_corners;
 mod plugin_storage;
 mod point_cloud;
 mod point_cloud_deviation;
+mod point_cloud_spacing;
 mod pulleys;
 #[cfg(test)]
 mod pulleys_tests;
@@ -1111,6 +1112,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(canvas_sketch::COMMANDS.iter());
     v.extend(point_cloud::COMMANDS.iter());
     v.extend(point_cloud_deviation::COMMANDS.iter());
+    v.extend(point_cloud_spacing::COMMANDS.iter());
     v.extend(scan_align::COMMANDS.iter());
     v.extend(sketch_3d::COMMANDS.iter());
     v.extend(sketch_3d::ink::COMMANDS.iter());

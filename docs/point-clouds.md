@@ -113,6 +113,54 @@ it shows the property's whole span, with the part the track shows framed.
   end grows the range, the band slides it, a lower end wipes it. The track follows it, and an
   automatic colour range follows it too. Touching the range stops it.
 
+## Stray points
+
+A scan often has a few points that do not belong to the part: a reflection, dust, the table. A
+handful of them can decide the result of a comparison or a fit.
+
+**Find Stray Points**, on the cloud's menu and on the Edit Point Cloud card, gives every point the
+property **Spacing**: the mean distance to its nearest neighbours, in mm. The cloud is coloured by it.
+The card then says how many points stand out and offers **Hide Stray Points**, which adds a filter on
+Spacing with its limit already set. Move the limit on the filter's track if you want another one.
+Nothing is deleted: remove the filter and every point is back. While filters are set, the card says how
+many points they hide (`6 of 3,208 points hidden`).
+
+- **The suggested limit** lies in the first clear gap: above twice the median spacing, where the next
+  larger spacing is at least 1.5 times the one before. It is the geometric mean of the two.
+  Without such a gap nothing is suggested ("Nothing stands out. Set the limit yourself."), and
+  **Filter by Spacing** adds a filter that keeps every point, for you to set.
+- **A coarsely scanned area looks like stray points.** When the limit would hide more than 5 % of the
+  cloud, the card asks before anything is hidden: "500 of 8,285 points would be hidden. Is one area
+  scanned more coarsely?"
+- **What it does not find.** Many stray points close together are each other's neighbours: hide them with
+  a filter on `x`, `y` or `z`. Nor does it find stray points very close to the surface.
+- **Reloading** works the property out again for the points as they are then. The filter keeps its limit.
+- The spacing is worked out on the measured points, never on a mesh, beside the window; **Cancel** stops
+  it. A million points take a few seconds, in the browser build about 7 seconds.
+- The property is saved with the design. Where the file has a property of that name already, it is
+  called `Spacing (2)`.
+
+By command, `pointcloud.spacing` with `neighbours` from 3 to 50 (8 unless said):
+
+```json
+{"command": "pointcloud.spacing", "params": {"cloud": "plate6", "neighbours": 8}}
+```
+
+gives
+
+```json
+{"cloud": 1, "property": "Spacing", "neighbours": 8, "median_mm": 1.2071, "suggested_limit_mm": 3.57, "points": 3208, "above_limit": 6}
+```
+
+`suggested_limit_mm` and `above_limit` are `null` when nothing stands out, and `warnings` says so. To hide
+the points, give the filter to `pointcloud.edit`; to leave them out of a comparison or an alignment, use
+`shown_only`:
+
+```json
+{"command": "pointcloud.edit", "params": {"cloud": "plate6", "filters": [{"property": "Spacing", "range": [0, 3.57]}]}}
+{"command": "pointcloud.deviation", "params": {"cloud": "plate6", "body": "Box", "shown_only": true}}
+```
+
 ## Size
 
 A cloud keeps at most `max_points` points (5,000,000 unless asked, at most 20,000,000); a larger
@@ -229,6 +277,12 @@ preview moves the point cloud, click the points where the preview shows them to 
 origin picks. Align Scan uses their positions in the original cloud to calculate the alignment.
 Scripted `view.pick` calls use the stored point cloud placement, even while the preview is open.
 
+**Use shown points only** leaves out the picked points of the cloud that its filters hide, such as
+[stray points](#stray-points) picked before they were hidden, and the window says how many it left out.
+It is off at first. For `scan.align` it is `shown_only: true`: it looks at the points in `plane` and
+`origin` that have the exact coordinates of one of the cloud's points, and the result gives `left_out`
+and `left_out_by`. A hidden point given as an end of the direction, or as the only origin, is refused.
+
 ## Commands
 
 - `pointcloud.insert` — `path`; `name?`, `units?`, `up?` (`z` or `y`), `max_points?`, `center?` (move the middle of
@@ -241,6 +295,8 @@ Scripted `view.pick` calls use the stored point cloud placement, even while the 
   `color?`, `color_range?`, `filters?`, `units?`, `up?`, `matrix?` (a rigid placement, as
   `occurrence.move` takes it).
 - `pointcloud.reload` — `cloud`; reads its file again (see [Reloading](#reloading)).
+- `pointcloud.spacing` — `cloud`; `neighbours?` (3 to 50, default 8): finds stray points (see
+  [Stray points](#stray-points)).
 - `pointcloud.delete`.
 - `pointcloud.deviation` — `cloud` or `mesh`, `body`; `faces?`, `tolerance?` (mm, default 0.1),
   `max_samples?`, `shown_only?`, `signed?`, `worst?`, `per_point?` (see [Deviation from a body](#deviation-from-a-body)).

@@ -8,7 +8,9 @@
 
 use serde_json::{Value, json};
 use solidcraft_engine::doc::ids::ObjectId;
-use solidcraft_engine::doc::point_cloud::{COORDINATES, ColorBy, Filter, Keep, MAX_FILTERS, Names, PLAIN, PointCloud, UNITS, Up, byte, label_color};
+use solidcraft_engine::doc::point_cloud::{
+    COORDINATES, ColorBy, Column, Filter, Keep, MAX_FILTERS, Names, PLAIN, PointCloud, UNITS, Up, byte, label_color,
+};
 use solidcraft_engine::view::POINT_CLOUDS_FOLDER;
 
 use super::{Actions, Row, Rows, Spec, is_open, node_row, rows_start_open, toggle, toggle_folder};
@@ -38,6 +40,16 @@ pub struct CloudPanel {
     dots: Option<([usize; 3], usize)>,
     tracks: Tracks,
     pub play: Option<Play>,
+    strays: Option<Strays>,
+}
+
+/// What Find Stray Points found, until the spacing is worked out anew: the card offers its limit.
+#[derive(Clone, Copy, Debug)]
+struct Strays {
+    /// The numbers of the property it is about.
+    values: usize,
+    /// The suggested limit (mm) and how many points lie above it.
+    limit: Option<(f64, usize)>,
 }
 
 /// A range filter moving on its own: the part of it touched last moves forward (its upper end
@@ -108,6 +120,7 @@ impl CloudPanel {
             dots: None,
             tracks: Tracks::default(),
             play: None,
+            strays: None,
         }
     }
     /// The cloud's automatic height range, worked out again only when its points or placement
@@ -143,6 +156,76 @@ impl CloudPanel {
     pub fn playing(&self, cloud: ObjectId, k: usize) -> Option<[f64; 2]> {
         self.play.as_ref().filter(|p| self.cloud == cloud && p.filter == k).map(|p| p.now)
     }
+}
+
+/// Which numbers a column holds: another array when it was worked out anew.
+fn values_of(c: &Column) -> usize {
+    std::sync::Arc::as_ptr(&c.values.0).cast::<f32>() as usize
+}
+
+/// Find Stray Points on the cloud's menu and card: `pointcloud.spacing` beside the window, with a
+/// card that shows how far it is and cancels it. Over as many neighbours as before.
+pub(crate) fn find_strays(app: &mut SolveApp, cloud: ObjectId) {
+    let mut request = crate::file_load::Request::new("", crate::file_load::Kind::CloudSpacing);
+    request.options.insert("cloud".into(), json!(cloud));
+    if let Some((_, neighbours)) = app.session.doc.point_clouds.iter().find(|c| c.id == cloud).and_then(PointCloud::spacing) {
+        request.options.insert("neighbours".into(), json!(neighbours));
+    }
+    // An error is said in the status line, as for any file operation.
+    let _ = crate::file_load::begin_request(app, request);
+}
+
+/// `pointcloud.spacing` gave `result`: the cloud's card offers the limit it suggests. Asked for by
+/// the person (`open`), the card opens when it is closed.
+pub(crate) fn spacing_found(app: &mut SolveApp, result: &Value, open: bool) {
+    let Some(id) = ObjectId::from_json(&result["cloud"]) else { return };
+    let Some(values) = app.session.doc.point_clouds.iter().find(|c| c.id == id).and_then(|c| c.spacing()).map(|(c, _)| values_of(c)) else {
+        return;
+    };
+    let limit = result["suggested_limit_mm"].as_f64().zip(result["above_limit"].as_u64().and_then(|n| usize::try_from(n).ok()));
+    if open && app.tree.cloud_panel.as_ref().is_none_or(|p| p.cloud != id) {
+        app.tree.cloud_panel = Some(CloudPanel::new(app, id));
+    }
+    if let Some(panel) = app.tree.cloud_panel.as_mut().filter(|p| p.cloud == id) {
+        panel.strays = Some(Strays { values, limit });
+    }
+}
+
+/// `n` with a comma between its thousands, as the counts of points are said.
+fn grouped(n: usize) -> String {
+    let digits = n.to_string();
+    let first = digits.len() % 3;
+    let (head, rest) = digits.split_at(first);
+    let rest = rest.as_bytes().chunks(3).map(String::from_utf8_lossy);
+    (!head.is_empty()).then(|| head.into()).into_iter().chain(rest).collect::<Vec<_>>().join(",")
+}
+
+/// A limit that hides more than one point in this many may be hiding a part of the scan.
+const COARSE: usize = 20;
+
+/// What Find Stray Points found, and the button that hides the points above its limit: the filter
+/// to add. Nothing once the spacing is filtered, or was worked out anew since.
+fn strays_offer(ui: &mut egui::Ui, doc: &solidcraft_engine::doc::Document, c: &PointCloud, strays: Option<Strays>) -> Option<Filter> {
+    let (spacing, _) = c.spacing()?;
+    let strays = strays.filter(|s| s.values == values_of(spacing))?;
+    if c.filters.iter().any(|f| f.property == spacing.name) || c.filters.len() >= MAX_FILTERS {
+        return None;
+    }
+    let (text, button, range) = match strays.limit {
+        None => (tr!("ui.point_cloud_no_strays").to_string(), tr!("ui.point_cloud_spacing_filter"), spacing.span().map(|[_, hi]| [0.0, hi])?),
+        Some((limit, above)) => {
+            let (count, total) = (grouped(above), grouped(c.len()));
+            let text = if above.saturating_mul(COARSE) > c.len() {
+                tr!("ui.point_cloud_strays_coarse", count = &count, total = &total)
+            } else {
+                let limit = crate::length_input::model_drag(doc, limit, 0.01, 2);
+                tr!("ui.point_cloud_strays_found", count = &count, total = &total, limit = &limit)
+            };
+            (text, tr!("ui.point_cloud_hide_strays"), [0.0, limit])
+        }
+    };
+    ui_kit::text(ui, &text, ui_kit::Text::Note("point_cloud_strays"));
+    ui_kit::button(ui, button, ui_kit::Button::Normal).clicked().then(|| Filter { property: spacing.name.clone(), keep: Keep::Range { range } })
 }
 
 /// The ways the card colours the points, as the dropdown lists them.
@@ -262,6 +345,7 @@ pub fn items(app: &SolveApp, id: ObjectId) -> Vec<Item> {
     let visible = app.session.doc.point_clouds.iter().find(|c| c.id == id).is_some_and(|c| c.visible);
     vec![
         Item::action("ui.editPointCloud", "Edit Point Cloud", "edit").with(json!({ "cloud": id })),
+        Item::action("pointcloud.spacing", "Find Stray Points", "inspect").with(json!({ "cloud": id })),
         Item::action("scan.align", "Align Scan", "align").with(json!({ "cloud": id })),
         Item::sep(),
         Item::action("pointcloud.delete", "Delete", "delete").with(json!({ "cloud": id })),
@@ -278,6 +362,7 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
     };
     let mut edit: Option<Value> = None;
     let mut reload = false;
+    let mut find = false;
     let title = tr!("browser.edit_point_cloud_title", name = &c.name);
     let auto = if c.color_by == ColorBy::Height { m.auto_range(&c) } else { None };
     let dots = m.dots(&c);
@@ -431,6 +516,13 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
             // Filters: only what every one of them keeps is shown.
             let mut filters = c.filters.clone();
             let mut changed = false;
+            find = ui_kit::button(ui, tr!("ui.point_cloud_find_strays"), ui_kit::Button::Normal)
+                .on_hover_text(tr!("ui.point_cloud_find_strays_tip"))
+                .clicked();
+            if let Some(f) = strays_offer(ui, &app.session.doc, &c, m.strays) {
+                filters.push(f);
+                changed = true;
+            }
             let mut removed = None;
             for (k, f) in c.filters.iter().enumerate() {
                 let span = c.span(&f.property);
@@ -535,6 +627,13 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
                     }
                 }
             }
+            if !drawn.is_empty()
+                && let Some(shown) = m.tracks.answer(ui.ctx(), &c, &format!("point_cloud_{}_shown", c.id), Ask::count(drawn.clone())).and_then(|a| a.shown)
+            {
+                let hidden = c.len().saturating_sub(shown);
+                let text = tr!("ui.point_cloud_hidden", count = &grouped(hidden), total = &grouped(c.len()));
+                ui_kit::text(ui, &text, ui_kit::Text::Note("point_cloud_hidden"));
+            }
             if let Some(k) = removed {
                 filters.remove(k);
                 changed = true;
@@ -590,6 +689,10 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
         }
     }
     app.tree.cloud_panel = if closed || action == ui_kit::Action::Cancel { None } else { Some(m) };
+    // Once the card is back in its place: the browser build works it out here, and tells the card.
+    if find {
+        find_strays(app, c.id);
+    }
 }
 
 #[cfg(test)]
@@ -693,6 +796,105 @@ mod tests {
         let path = dir.join("layers.ply");
         std::fs::write(&path, ply).unwrap();
         path
+    }
+
+    /// A cloud of `points` in a design of its own, with its card open.
+    fn card_of(name: &str, points: &str) -> (crate::scenario::Harness, super::ObjectId, std::path::PathBuf) {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let dir = std::env::temp_dir().join(format!("solidcraft-browser-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{name}.xyz"));
+        std::fs::write(&path, points).unwrap();
+        let id = super::ObjectId::from_json(&h.app.run("pointcloud.insert", json!({"path": path.to_string_lossy()})).unwrap()["cloud"]).unwrap();
+        h.app.tree.cloud_panel = Some(super::CloudPanel::new(&h.app, id));
+        h.frames(4);
+        (h, id, dir)
+    }
+
+    /// #39298: the card finds the stray points, says how many before it hides any, offers the filter
+    /// with its limit, counts what is hidden, and shows them again without the filter.
+    #[test]
+    fn the_card_finds_stray_points_and_hides_them_when_asked() {
+        // A 1 mm grid of 60 × 60 points and six points far off it.
+        let mut points: String = (0..3600).map(|i| format!("{} {} 0\n", i % 60, i / 60)).collect();
+        points += "30 30 26\n-15 12 5\n80 10 8\n20 -22 4\n30 90 12\n10 5 -19\n";
+        let (mut h, id, dir) = card_of("strays", &points);
+        assert!(h.app.tree.cloud_panel.as_ref().unwrap().strays.is_none() && h.widget("Hide Stray Points").is_none());
+        let steps = h.app.session.undo.len();
+        h.step(&json!({"widget": "Find Stray Points"})).unwrap();
+        h.frames(3);
+        let c = h.app.session.doc.point_clouds[0].clone();
+        assert_eq!((c.color_property.as_deref(), c.filters.len(), h.app.session.undo.len()), (Some("Spacing"), 0, steps + 1));
+        let limit = h.app.tree.cloud_panel.as_ref().unwrap().strays.unwrap().limit.unwrap();
+        assert_eq!(limit.1, 6);
+        let said = crate::length_input::model_drag(&h.app.session.doc, limit.0, 0.01, 2);
+        assert!(h.widget(&format!("6 of 3,606 points stand out: their spacing is over {said}.")).is_some());
+
+        h.step(&json!({"widget": "Hide Stray Points"})).unwrap();
+        // The count comes from the tracks' thread.
+        let began = std::time::Instant::now();
+        while h.widget("6 of 3,606 points hidden").is_none() {
+            assert!(began.elapsed() < std::time::Duration::from_secs(120), "the card says how many points are hidden");
+            h.frames(1);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let c = &h.app.session.doc.point_clouds[0];
+        assert_eq!((c.filters[0].property.as_str(), c.filters[0].range()), ("Spacing", Some([0.0, limit.0])));
+        assert!(h.widget("Hide Stray Points").is_none(), "they are hidden");
+        assert_eq!(h.app.session.undo.len(), steps + 2, "finding them and hiding them are two undo steps");
+        h.app.run("pointcloud.edit", json!({"cloud": id, "filters": null})).unwrap();
+        h.frames(3);
+        assert!(h.widget("6 of 3,606 points hidden").is_none() && h.widget("Hide Stray Points").is_some());
+        // Worked out by an agent meanwhile, the card's offer is not of the numbers the cloud has now.
+        h.app.run("pointcloud.spacing", json!({"cloud": id, "neighbours": 4})).unwrap();
+        h.frames(3);
+        assert!(h.widget("Hide Stray Points").is_none());
+        // The cloud's menu does the same, and opens the card.
+        h.app.tree.cloud_panel = None;
+        let item = super::items(&h.app, id).into_iter().find(|i| i.id == "pointcloud.spacing").unwrap();
+        assert_eq!(item.params, Some(json!({"cloud": id})));
+        super::find_strays(&mut h.app, id);
+        let began = std::time::Instant::now();
+        while !h.app.file_load.idle() {
+            assert!(began.elapsed() < std::time::Duration::from_secs(120));
+            h.frames(1);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        h.frames(3);
+        assert!(h.app.tree.cloud_panel.as_ref().is_some_and(|p| p.cloud == id && p.strays.is_some()));
+        assert_eq!(h.app.session.doc.point_clouds[0].spacing().map(|(_, n)| n), Some(4), "over as many neighbours as before");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_card_asks_about_a_coarse_area_and_leaves_the_limit_to_the_user_without_strays() {
+        // Half of the area 4 times coarser: 500 of 8,285 points.
+        let mut half: String = (0..173 * 45).map(|i| format!("{} {} 0\n", i % 173, i / 173)).collect();
+        half.extend((0..500).map(|i| format!("{} {} 0\n", i % 25 * 4, 48 + i / 25 * 4)));
+        let (mut h, _, dir) = card_of("coarse", &half);
+        h.step(&json!({"widget": "Find Stray Points"})).unwrap();
+        h.frames(3);
+        assert!(h.widget("500 of 8,285 points would be hidden. Is one area scanned more coarsely?").is_some());
+        assert!(h.app.session.doc.point_clouds[0].filters.is_empty(), "it says so before anything is hidden");
+        let _ = std::fs::remove_dir_all(dir);
+
+        let grid: String = (0..900).map(|i| format!("{} {} 0\n", i % 30, i / 30)).collect();
+        let (mut h, _, dir) = card_of("grid", &grid);
+        h.step(&json!({"widget": "Find Stray Points"})).unwrap();
+        h.frames(3);
+        assert!(h.widget("Nothing stands out. Set the limit yourself.").is_some() && h.widget("Hide Stray Points").is_none());
+        h.step(&json!({"widget": "Filter by Spacing"})).unwrap();
+        h.frames(2);
+        let c = &h.app.session.doc.point_clouds[0];
+        assert_eq!((c.filters.len(), c.shown_count(&c.filters)), (1, 900), "a filter that keeps every point, to set by hand");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn counts_are_said_with_their_thousands_apart() {
+        let said = [0, 7, 999, 1000, 3208, 123_456, 20_000_000].map(super::grouped);
+        assert_eq!(said, ["0", "7", "999", "1,000", "3,208", "123,456", "20,000,000"]);
     }
 
     /// Filters are told by place: one gone from under a play moves the next into its place, which

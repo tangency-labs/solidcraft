@@ -45,7 +45,7 @@ fn columns_of(e: &Element, on: On, taken: &[usize]) -> Vec<(usize, Column)> {
         .enumerate()
         .filter(|(i, _)| !taken.contains(i))
         .filter_map(|(i, p)| match p.kind {
-            Kind::Scalar(s) => Some((i, Column { name: p.name.clone(), on, integer: integer(s), values: Floats::default() })),
+            Kind::Scalar(s) => Some((i, Column { name: p.name.clone(), on, integer: integer(s), neighbours: None, values: Floats::default() })),
             Kind::List(..) => None,
         })
         .collect()
