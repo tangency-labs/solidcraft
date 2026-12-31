@@ -11587,7 +11587,7 @@ fn offset_planes_and_mirrors_keep_their_face_when_edited() {
     use crate::dialogs::{Kind, apply_commands};
     use solidcraft_engine::doc::{FeatureKind, PlaneRef};
     let made = [
-        ("construct.plane.offset", json!({"base": {"face": [20, 15, 20]}, "offset": 5, "name": "Edited"})),
+        ("construct.plane.offset", json!({"base": {"face": [20, 15, 20]}, "offset": "5 mm", "name": "Edited"})),
         ("solid.mirror", json!({"bodies": ["Body2"], "plane": {"face": [40, 15, 10]}, "name": "Edited"})),
     ];
     let moves =
@@ -11639,6 +11639,38 @@ fn offset_planes_and_mirrors_keep_their_face_when_edited() {
             ok(&mut app, &d);
             assert!(held(&app).0 != before.0, "{what}: the face picked now");
         }
+    }
+}
+
+/// #44890: OK on an unchanged Offset Plane whose distance is a bare number writes the unit it is read
+/// in and leaves the plane where it is, in a millimetre design, in one switched to inches after the
+/// plane was made, and in one made in inches.
+#[test]
+fn an_offset_plane_with_a_bare_distance_stays_where_it_is_when_edited() {
+    use solidcraft_engine::doc::construct::ConstructGeom;
+    let units = |unit: &str| json!({"command":"document.units","params":{"units":unit}});
+    let solid = json!({"command":"solid.box","params":{"length":"40 mm","width":"30 mm","height":"20 mm","operation":"new"}});
+    let plane = json!({"command":"construct.plane.offset","params":{"base":{"face":[20,15,20]},"offset":5,"name":"Edited"}});
+    let designs = [
+        ("mm", vec![solid.clone(), plane.clone()]),
+        ("inches later", vec![solid.clone(), plane.clone(), units("in")]),
+        ("inches", vec![units("in"), solid, plane]),
+    ];
+    for (what, steps) in designs {
+        let mut app = app_with(serde_json::Value::Array(steps));
+        let id = app.session.doc.find_feature("Edited").unwrap().id;
+        let height = |app: &crate::SolveApp| {
+            let state = app.session.model.state();
+            let made = state.construct.iter().find(|c| c.feature == id).unwrap_or_else(|| panic!("{what}: no plane"));
+            let ConstructGeom::Plane(plane) = &made.geom else { panic!("{what}: not a plane") };
+            plane.origin.z
+        };
+        let before = height(&app);
+        assert!(before > 24.0, "{what}: {before}");
+        let d = crate::dialogs::for_feature(&app, id, None).unwrap();
+        let (redefine, params) = crate::dialogs::apply_commands(&app, &d).unwrap().remove(0);
+        app.session.execute(&redefine, &params).unwrap();
+        assert!((height(&app) - before).abs() < 1e-9, "{what}: {before} -> {}", height(&app));
     }
 }
 

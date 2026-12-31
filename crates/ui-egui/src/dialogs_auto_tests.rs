@@ -363,7 +363,7 @@ fn automatic_leaves_an_offset_plane_of_a_placed_part_as_it_is() {
     h.app.home.open = false;
     let part = h.app.run("component.create", json!({"name":"Part","grounded":false})).unwrap()["occurrence"].clone();
     h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"operation":"new"})).unwrap();
-    let made = json!({"base":{"face":[40,15,10]},"offset":5,"name":"Datum"});
+    let made = json!({"base":{"face":[40,15,10]},"offset":"5 mm","name":"Datum"});
     let datum = h.app.run("construct.plane.offset", made).unwrap()["feature"].as_u64().unwrap();
     h.app.run("component.activate", json!({"component":"root"})).unwrap();
     h.app.run("occurrence.move", json!({"occurrence":part,"translate":[0,300,0],"axis":[0,0,1],"angle":"90 deg"})).unwrap();
