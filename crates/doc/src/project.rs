@@ -3954,6 +3954,7 @@ pub fn resolve_face_indices(
         source: LinkSource::Face { body: body.name.clone(), at: point },
         moved: false,
         face_index: if indices.len() == 1 { indices.first().copied() } else { None },
+        side_faces: [None; 2],
         edge_index: None,
         vertex_index: None,
         edge_names,
