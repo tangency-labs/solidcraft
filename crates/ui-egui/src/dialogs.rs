@@ -7998,7 +7998,7 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
                 return;
             }
             rect
-        } else if matches!(d.kind, Kind::MeshCombine { allow_long: false, .. }) && error.contains(solidcraft_engine::doc::kernel::TAKES_LONG) {
+        } else if asks_to_go_on(&d.kind, &error) {
             // A question, not a failure: go on for as long as it takes, or change the picks.
             let mut go_on = false;
             let rect = render_region(
@@ -8537,6 +8537,11 @@ fn reveal_refusal(on_ok: bool, typing: bool, shown: Option<&str>, error: &str) -
 /// A refusal as the dialog shows it: without the engine's "invalid parameters for `id`: "
 /// prefix (the dialog already names the command), and in the interface language when the
 /// message is in the catalogs.
+/// Whether `error` is the question if a calculation that can take very long is to go on.
+fn asks_to_go_on(kind: &Kind, error: &str) -> bool {
+    matches!(kind, Kind::MeshCombine { allow_long: false, .. }) && error.contains(solidcraft_engine::doc::kernel::TAKES_LONG)
+}
+
 fn shown_error(error: &str) -> String {
     let msg = error.strip_prefix("invalid parameters for `").and_then(|rest| rest.split_once("`: ")).map_or(error, |(_, msg)| msg);
     crate::i18n::tr_diagnostic(solidcraft_ui_text::tr_label(msg))
@@ -10156,6 +10161,8 @@ fn complete_dialog(app: &mut SolveApp, ctx: &egui::Context, mut d: Dialog, compl
         // Not computing again: the computation ended, applied or refused (saying why).
         if app.applying.is_none() {
             let outcome = match &d.error {
+                // Its panel asks whether to go on: nothing failed.
+                Some(why) if !applied && asks_to_go_on(&d.kind, why) => crate::operations::Outcome::Cancelled,
                 Some(why) if !applied => crate::operations::Outcome::Failed(why.clone()),
                 _ => crate::operations::Outcome::Done,
             };
