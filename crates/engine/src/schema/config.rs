@@ -980,6 +980,10 @@ pub struct ConfigRebuildAll {
 pub struct ConfigTableReply {
     #[serde(flatten)]
     pub table: ConfigTable,
+    /// From `config.column`, when it deletes the column of an input that is gone: what went with it,
+    /// and the cells that still read the input. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
