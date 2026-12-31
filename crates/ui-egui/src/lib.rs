@@ -535,6 +535,7 @@ pub(crate) mod verify_job;
 pub use solidcraft_ui_kit::start_page;
 pub mod starting;
 mod status_bar;
+mod step_pmi_preview;
 pub(crate) mod surface_types_view;
 #[cfg(test)]
 mod sweep_dialog_tests;
@@ -1168,6 +1169,8 @@ pub struct SolveApp {
     drawing_check: Option<drawing_check_job::Checking>,
     /// A dropped check's worker, still running.
     drawing_check_dropped: Option<std::sync::mpsc::Receiver<drawing_check_job::Checked>>,
+    /// What STEP options says the file will leave out ([`step_pmi_preview`]).
+    step_pmi_preview: step_pmi_preview::Preview,
     /// A drawing being read for the Insert SVG/DXF window, on a worker (see
     /// [`dialogs_insert_drawing`]); the operations panel shows it while it runs.
     pub(crate) insert_read: Option<dialogs_insert_drawing::InsertRead>,
@@ -1820,6 +1823,7 @@ impl SolveApp {
             drawing_jobs: Vec::new(),
             drawing_check: None,
             drawing_check_dropped: None,
+            step_pmi_preview: Default::default(),
             insert_read: None,
             dropped_pick: None,
             starting_drop: false,
@@ -6928,6 +6932,7 @@ impl SolveApp {
         thickness_job::tick(self, ctx);
         kept_measurements::tick(self);
         drawing_check_job::tick(self, ctx);
+        step_pmi_preview::tick(self, ctx);
         timeline::tick_import_checks(self, ctx);
         timeline::tick_open_rebuild(self, ctx);
         timeline::tick_last_edited(self);

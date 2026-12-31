@@ -143,6 +143,10 @@ A STEP export by SolidCraft's own writer warns about each body with edges shorte
 holds the exact shape, but a slicer that meshes it may leave gaps beside edges that short. For 3D
 printing, export the body as 3MF.
 
+With the PMI included, STEP options shows before the export how many datums, tolerances and dimensions
+the file will hold, and lists each item it will leave out with the reason. To ask the same from a script,
+call `file.export_step` with `{"pmi": true, "dry_run": true}`: it answers without writing a file.
+
 A STEP or IGES file can also hold the curves of your sketches, such as a rim line or a cable path.
 Check **Sketch curves** under File › Export › CAD & 2D › STEP options or IGES options, or pass
 `"sketch_curves": true` to `file.export`; a list such as `["Rim line"]` writes only those sketches.
