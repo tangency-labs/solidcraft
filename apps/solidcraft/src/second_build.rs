@@ -114,7 +114,7 @@ mod tests {
     use solidcraft_engine::Session;
     use solidcraft_engine::io::limits::{self, FileLimits};
     use solidcraft_engine::io::vfs::{self, NetworkPolicy};
-    use solidcraft_engine::kernel::api::{BackendError, BackendId, HeldBody, HeldKernel, Primitive};
+    use solidcraft_engine::kernel::api::{BackendError, BackendId, HeldBody, HeldKernel, Primitive, StoredBody};
     use solidcraft_engine::kernel::held_kernel::with_for_designs;
     use solidcraft_engine::kernel_trial_apart::build_designs_apart;
     use solidcraft_engine::sketch::limits::{self as sketch_limits, DEFAULT_POINTS};
@@ -153,6 +153,10 @@ mod tests {
         fn primitive(&self, p: &Primitive) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
             let set = (sketch_limits::max_points(), limits::preferred(), vfs::network_policy());
             if set == set_by_the_person() { ProbeKernel.primitive(p) } else { Some(Err(BackendError::Failed(format!("set otherwise: {set:?}")))) }
+        }
+
+        fn restore(&self, stored: &StoredBody) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+            ProbeKernel.restore(stored)
         }
     }
 
