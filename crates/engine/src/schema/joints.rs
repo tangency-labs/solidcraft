@@ -3318,7 +3318,9 @@ impl<'de> Deserialize<'de> for ReachParams {
         let eye_distance = match m.get("eye_distance").filter(|v| !v.is_null()) {
             None => None,
             Some(v) => Some(
-                v.as_f64().filter(|e| *e > 0.0 && *e < 1e9).ok_or_else(|| D::Error::custom(whole("`eye_distance` must be a length in mm over 0")))?,
+                v.as_f64()
+                    .filter(|e| *e > 0.0 && *e <= cad_geom::sight_line::FARTHEST_EYE)
+                    .ok_or_else(|| D::Error::custom(whole("`eye_distance` must be a length in mm over 0")))?,
             ),
         };
         let joints = given(&m, "joints", JointKeyList::read)?;

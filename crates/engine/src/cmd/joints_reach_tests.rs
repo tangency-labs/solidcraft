@@ -984,6 +984,43 @@ fn a_reach_a_contact_stops_goes_on_with_the_joints_that_move_neither_part() {
     assert!((place(&s, "C", centre).y - 25.0).abs() < 1e-6, "and C rides along with B, no further along the cross slide");
 }
 
+/// #31869: in a perspective view the joints a contact leaves free go on as long as the part shows nearer to
+/// the pointer, also where its distance from the line of sight grows. A stops B 15 mm short of the point. The
+/// eye, 100 mm from the point, looks along the cross slide and a twentieth to the side, so each mm C goes on
+/// leaves it 0.05 mm farther off the line, and showing smaller. Measured in millimetres from the line that
+/// went back to where the contact was, 12 mm along the cross slide of the 30 asked for, on every frame.
+#[test]
+fn a_reach_seen_in_perspective_goes_on_past_a_contact_while_it_shows_nearer() {
+    let centre = Vec3::new(25.0, 25.0, 5.0);
+    let mut s = blocks_on_a_rail_with_a_cross_slide();
+    run(&mut s, "joint.limits", json!({"joint": "Cross", "index": 0, "min": 0, "max": 60}));
+    let to = place(&s, "C", centre) + Vec3::new(-25.0, 30.0, 0.0);
+    let sight = cad_geom::sight_line::Sight::new(Vec3::new(-1.0, 20.0, 0.0), Some(100.0)).unwrap();
+    let ask = json!({"point": pt(to), "along": [-1, 20, 0], "eye_distance": 100});
+    let r = reach(&mut s, "C", centre, ask);
+    assert!(r["stopped_by_contact"].is_object(), "{r}");
+    let c = place(&s, "C", centre);
+    assert!((c.x - 15.0).abs() < 1e-3, "A stopped B 10 mm along the rail: {c:?}");
+    assert!(c.y > to.y - 0.01, "C went on along the cross slide: {c:?}");
+    // Where the contact stopped both joints: 10 of the rail's 25 mm, and as much of the cross slide's.
+    let stopped = Vec3::new(15.0, to.y - 18.0, to.z) - to;
+    let shows = |d: Vec3| sight.weighed(d, 0.0).len();
+    assert!(sight.off(c - to) > sight.off(stopped) + 0.5 && shows(c - to) < shows(stopped) - 0.5, "{c:?}");
+}
+
+/// The eye of a camera may stand as far as the camera's own limit, 1e15 mm, from what it looks at.
+#[test]
+fn a_reach_takes_an_eye_as_far_as_a_camera_may_stand() {
+    for eye in [2e9, 1e15] {
+        let mut s = blocks_on_a_rail(true);
+        let centre = Vec3::new(25.0, 5.0, 5.0);
+        let to = place(&s, "B", centre) - Vec3::new(5.0, 0.0, 0.0);
+        let r = reach(&mut s, "B", centre, json!({"point": pt(to), "along": [0, 0, -1], "eye_distance": eye}));
+        assert_eq!(r["reached"], true, "{eye}: {r}");
+        assert!((place(&s, "B", centre).x - to.x).abs() < 1e-3, "{eye}");
+    }
+}
+
 /// A quiet frame of a drag that a contact stops, with no joint free to go on (the rail moves B):
 /// the step past the contact solves the design the drive left and changes nothing, so the reach
 /// ends on that solve rather than solving the same design again. Its reply is a solve's of the

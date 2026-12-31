@@ -71,6 +71,14 @@ impl Reach {
         let d = at - self.to;
         self.along.map_or_else(|| d.len(), |v| v.off(d))
     }
+
+    /// How far (mm, at the target's distance from the eye) a point at `at` shows from the target: in a
+    /// perspective view what the reach brings down, where [`Self::miss`] may grow as the point goes
+    /// farther from the eye. Everywhere else it is that distance.
+    pub fn shown_miss(&self, at: Vec3) -> f64 {
+        let d = at - self.to;
+        self.along.map_or(d, |v| v.weighed(d, 0.0)).len()
+    }
 }
 
 /// Which joints of an occurrence's chain a reach moves: `joint.reach`'s `scope`, and what a drag

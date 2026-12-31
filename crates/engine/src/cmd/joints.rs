@@ -4167,7 +4167,11 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
     let eye = match p.get("eye_distance").filter(|v| !v.is_null()) {
         None => None,
         Some(_) if along.is_none() => return Err(bad(cmd, "`eye_distance` goes with `along`, the way the view looks")),
-        Some(v) => Some(v.as_f64().filter(|e| *e > 0.0 && *e < 1e9).ok_or_else(|| bad(cmd, "`eye_distance` must be a length in mm over 0"))?),
+        Some(v) => Some(
+            v.as_f64()
+                .filter(|e| *e > 0.0 && *e <= cad_geom::sight_line::FARTHEST_EYE)
+                .ok_or_else(|| bad(cmd, "`eye_distance` must be a length in mm over 0"))?,
+        ),
     };
     let along = along.and_then(|v| cad_geom::sight_line::Sight::new(v, eye));
     if axis.is_some() && z.is_none() {
@@ -4387,7 +4391,7 @@ fn reach_on_past_a_contact(
 ) -> (Vec<u64>, Option<BudgetStop>, Option<joints::Solution>) {
     let miss = |s: &Session| {
         let placed = if asked.path.is_empty() { None } else { s.doc.path_placement(&asked.path).map(|(_, m)| m) };
-        asked.miss(solidcraft_doc::apply_point(&placed.unwrap_or_else(|| joints::occurrence_world(&s.doc, asked.occurrence)), asked.point))
+        asked.shown_miss(solidcraft_doc::apply_point(&placed.unwrap_or_else(|| joints::occurrence_world(&s.doc, asked.occurrence)), asked.point))
     };
     // Where every copy of the two is, with all that is inside it: a set may hold a subassembly, and a
     // joint inside it moves part of what touches.

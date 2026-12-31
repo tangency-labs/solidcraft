@@ -20,6 +20,9 @@ pub fn weighed_along(d: Vec3, sight: Vec3, weight: f64) -> Vec3 {
 /// it stands from the target: nearer still, or behind the eye, there is no place on the screen to go by.
 const NEAREST: f64 = 0.05;
 
+/// The farthest (mm) an eye may stand from its target: past the 1e15 mm a camera may stand from what it looks at.
+pub const FARTHEST_EYE: f64 = 1e16;
+
 /// The line a target is seen along: the way a view looks through the pointer.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sight {
@@ -35,6 +38,12 @@ impl Sight {
     pub fn new(dir: Vec3, eye: Option<f64>) -> Option<Self> {
         let in_front = eye.is_none_or(|e| e.is_finite() && e > 0.0);
         sight(dir).filter(|_| in_front).map(|dir| Self { dir, eye })
+    }
+
+    /// The line from the eye of a view, at `eye`, along `dir` to `target`, which lies on it: with the eye's
+    /// distance in a perspective view, without it where every line of sight runs the same way.
+    pub fn from_eye(eye: Vec3, dir: Vec3, target: Vec3, perspective: bool) -> Option<Self> {
+        Self::new(dir, perspective.then(|| target.dist(eye)))
     }
 
     /// How large a miss `d` shows against one as far from the eye as the target, and how fast that changes
@@ -103,6 +112,20 @@ mod tests {
                 && Sight::new(Vec3::X, Some(0.0)).is_none()
                 && Sight::new(Vec3::X, Some(f64::NAN)).is_none()
         );
+    }
+
+    /// A view's line of sight holds how far its eye is from the target only where that changes how large
+    /// things show.
+    #[test]
+    fn a_line_from_the_eye_holds_its_distance_in_perspective() {
+        let (eye, target) = (Vec3::new(1.0, 2.0, 50.0), Vec3::new(1.0, 2.0, -30.0));
+        let line = |perspective| {
+            Sight::from_eye(eye, Vec3::new(0.0, 0.0, -3.0), target, perspective).unwrap()
+        };
+        assert_eq!((line(true).eye, line(false).eye), (Some(80.0), None));
+        assert_eq!(line(true).dir, Vec3::new(0.0, 0.0, -1.0));
+        // An eye in the target sees nothing of it.
+        assert!(Sight::from_eye(target, Vec3::X, target, true).is_none());
     }
 
     /// The rate of a weighed miss is the derivative of the miss, in both kinds of view.
