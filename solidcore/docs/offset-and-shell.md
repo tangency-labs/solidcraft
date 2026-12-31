@@ -966,7 +966,11 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   `a_thin_shell_of_an_off_centre_reducer_builds`.
 
 Without `extend_convex_edges` the rounded offset closes convex edges with cylinders and vertices
-with spheres (`edgeuse_offset`, `vertex_offset`, `offset_geometry_creation.rs`).
+with spheres (`edgeuse_offset`, `vertex_offset`, `offset_geometry_creation.rs`). A vertex bounded
+by three arcs gets the largest of them revolved about that arc's own centre
+(`BSplineSurface::create_sphere_from_arcs`), so its form is a sphere to its rounding even where the
+arcs' centres are apart by theirs (an edge's round on a slanted side can end a few 1e-12 off the
+corner), and the sphere read off the form agrees with it.
 
 ## 6. Local operations: moved faces and drafts
 
@@ -1483,6 +1487,12 @@ round of radius r between two walls inset by t leaves an inside radius r − t. 
 is positive but below the fillet builder's minimum (`is_radius_supported`, eight body
 tolerances), `sharpen_inside_rounds` in `offset/offset_faces.rs` can meet the walls at a
 sharp edge. This changes the inside shape. The outer round keeps its original radius.
+The shell says so: `SimpleShell::sharp_inside` gives each such outer round a point on it (none
+where none is found), r − t and the minimum, for the attempt whose body is returned
+(`ShellNotes` carries it to the caller). A round with r ≤ t, to the rounding of the two
+numbers, is not named: its inside corner is sharp in any shell
+(`a_shell_names_the_rounds_whose_inside_corner_it_left_sharp`,
+`a_shell_made_on_a_retry_names_its_sharp_inside_corner_once`, `solidcore-ops/src/offset/tests.rs`).
 
 The radius comes from a cylinder or an exact round with a line or circle spine. Both
 tangent supports must move and give straight lines in section. A line spine needs
