@@ -1030,9 +1030,9 @@ fn same_bodies(what: &str, got: &[(f64, u64)], want: &[(f64, u64)]) {
 }
 
 /// The regions of the spline (0, 0), (80, 40), (-50, 40), (30, 0) and the line that closes it, 10 mm
-/// thick: under the crossing (five faces) and the loop above it (three). From the curve's integral.
+/// thick: under the crossing (five faces) and the loop above it (four). From the curve's integral.
 const UNDER_THE_CROSSING: (f64, u64) = (1222.089663, 5);
-const LOOP_ABOVE_IT: (f64, u64) = (3622.089663, 3);
+const LOOP_ABOVE_IT: (f64, u64) = (3622.089663, 4);
 
 /// #41751: extruding a sketch whose spline crosses itself makes both of its regions, and each is
 /// picked by a point in it, by its curves or by its place in the list, the larger first. The one
@@ -1141,6 +1141,155 @@ fn designs_0_74_0_saved_with_one_region_of_a_self_crossing_spline_open_as_saved(
             assert!(made.len() == 1 && made[0].0 > circle && made[0].0 < whole && made[0].1 < 10, "{made:?}");
         }
     }
+    crate::wait_for_kept_designs();
+}
+
+/// #45052's closed spline of one span: a drop with one sharp corner, at (100, 0).
+const DROP: [[f64; 2]; 4] = [[100.0, 0.0], [160.0, 50.0], [160.0, 0.0], [100.0, 0.0]];
+
+/// A sketch S of the closed control spline `points`, extruded 10 mm with `extra`.
+fn closed_spline(points: &[[f64; 2]], extra: Value) -> Session {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    let command = if points.len() > 4 { "sketch.spline.control_point_5" } else { "sketch.spline.control_point" };
+    run(&mut s, command, json!({"points": points}));
+    run(&mut s, "sketch.finish", json!({}));
+    let mut extrude = json!({"sketch": "S", "distance": 10, "body_name": "P"});
+    for (key, value) in extra.as_object().into_iter().flatten() {
+        extrude[key.as_str()] = value.clone();
+    }
+    run(&mut s, "solid.extrude", extrude);
+    s
+}
+
+/// #45052: the upright edge at the corner of a closed spline of one span is between two walls, and is
+/// rounded and chamfered, whichever way round the spline is drawn. The wall was one face with the edge
+/// on both its sides, and both were refused. 4496.030 and 4429.220 mm³ are the area inside the curve
+/// (450 mm²) less what the arc that touches both its ends cuts off; the others are what 0.78.0 gives
+/// with the spline broken in two in the sketch.
+#[test]
+fn the_corner_of_a_closed_spline_is_rounded_and_chamfered_either_way_round() {
+    let mut quintic = vec![[100.0, 0.0], [130.0, 45.0], [160.0, 60.0], [185.0, 20.0], [165.0, -10.0], [100.0, 0.0]];
+    let mut drop = DROP.to_vec();
+    let corner = json!([[100, 0, 5]]);
+    for way in ["as drawn", "turned"] {
+        for (what, points, step, want) in [
+            ("the drop", &drop, None, (4500.0, 4)),
+            ("round 0.5", &drop, Some(("solid.fillet", json!({"edges": corner, "radius": 0.5}))), (4496.029838, 5)),
+            ("round 2", &drop, Some(("solid.fillet", json!({"edges": corner, "radius": 2}))), (4429.220030, 5)),
+            ("chamfer 0.5", &drop, Some(("solid.chamfer", json!({"edges": corner, "distance": 0.5}))), (4499.192099, 5)),
+            ("round the rim", &drop, Some(("solid.fillet", json!({"edges": [[137.8, 21.0, 10]], "radius": 0.5}))), (4494.428098, 6)),
+            ("degree 5", &quintic, None, (15704.365079, 4)),
+            ("degree 5, round 0.5", &quintic, Some(("solid.fillet", json!({"edges": corner, "radius": 0.5}))), (15702.935451, 5)),
+        ] {
+            let mut s = closed_spline(points, json!({}));
+            if let Some((command, params)) = step {
+                run(&mut s, command, params);
+            }
+            same_bodies(&format!("{what}, {way}"), &measured(&mut s), &[want]);
+        }
+        drop.reverse();
+        quintic.reverse();
+    }
+}
+
+/// Such a spline whose ends meet at angles from 5° to 178°, its two walls and a round of 0.5 mm. The
+/// ends leave (100, 0) at half the angle to either side of X, 80 mm to the next point: an area of
+/// 960 mm² times the sine of the angle. At 5° the one wall was refused. Below about 12° the round is
+/// refused beside two walls too.
+#[test]
+fn a_closed_spline_is_two_walls_at_any_corner() {
+    for degrees in [5.0_f64, 11.0, 30.0, 60.0, 90.0, 120.0, 150.0, 170.0, 178.0] {
+        let half = (degrees * 0.5).to_radians();
+        let (x, y) = (100.0 + 80.0 * half.det_cos(), 80.0 * half.det_sin());
+        let mut points = vec![[100.0, 0.0], [x, y], [x, -y], [100.0, 0.0]];
+        let volume = 9600.0 * degrees.to_radians().det_sin();
+        for way in ["as drawn", "turned"] {
+            let mut s = closed_spline(&points, json!({}));
+            same_bodies(&format!("{degrees}, {way}"), &measured(&mut s), &[(volume, 4)]);
+            if degrees > 12.0 {
+                run(&mut s, "solid.fillet", json!({"edges": [[100, 0, 5]], "radius": 0.5}));
+                let got = measured(&mut s);
+                assert!(got.len() == 1 && got[0].0 < volume + 1e-5 && got[0].0 > volume - 7.0 && got[0].1 == 5, "{degrees}, {way}: {got:?}");
+            }
+            points.reverse();
+        }
+    }
+}
+
+/// #45052 for the other features of the drop: an extrusion that tapers in, which 0.78.0 refused, a
+/// revolve and a surface have the two walls as well.
+#[test]
+fn a_closed_spline_tapers_in_revolves_and_extrudes_as_a_surface_with_two_walls() {
+    let mut points = DROP.to_vec();
+    for way in ["as drawn", "turned"] {
+        let mut s = closed_spline(&points, json!({"taper": -5}));
+        same_bodies(&format!("tapered in, {way}"), &measured(&mut s), &[(4051.548871, 4)]);
+        let mut s = closed_spline(&points, json!({}));
+        run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "Y", "angle": 90, "operation": "new"}));
+        same_bodies(&format!("revolved, {way}"), &measured(&mut s), &[(4500.0, 4), (88862.192202, 4)]);
+        let mut s = closed_spline(&points, json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "S", "distance": 10}));
+        let m = run(&mut s, "inspect.measure", json!({}));
+        let sheet = m["bodies"].as_array().unwrap().iter().find(|b| b["volume_mm3"].is_null()).unwrap_or_else(|| panic!("{m}"));
+        let area = sheet["area_mm2"].as_f64().unwrap();
+        assert!((area - 1049.041031).abs() < 1e-3 && sheet["faces"] == 2, "{way}: {sheet}");
+        points.reverse();
+    }
+}
+
+/// The corner of the loop a spline makes where it crosses itself is rounded too (#45052). To 0.77.0 the
+/// loop was chords, whose round was 3621.725 mm³; in 0.78.0 it was one wall, and refused.
+#[test]
+fn the_corner_of_a_loop_where_a_spline_crosses_itself_is_rounded() {
+    let mut s = crate::session();
+    closed_cubic(&mut s, "S", 0.0, [[0.0, 0.0], [80.0, 40.0], [-50.0, 40.0], [30.0, 0.0]]);
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "profiles": [{"point": [15, 20]}], "distance": 10, "body_name": "B"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[15, 60.0 / 7.0, 5]], "radius": 0.5}));
+    same_bodies("the loop", &measured(&mut s), &[(3621.882464, 5)]);
+}
+
+/// Designs of the drop saved by the release CLIs open as saved and say what came out differently; Undo
+/// shows them rebuilt:
+/// - `fillet-closed-spline-corner-0.77.0.sc`: a wall of chords with the corner rounded, 0.5 mm. The
+///   round is there again, exact; 0.78.0 lost it (#45052).
+/// - `fillet-closed-spline-rim-0.78.0.sc`: the wall in one face, red, with the rim rounded, 0.5 mm. The
+///   round still goes all the way round.
+#[test]
+fn designs_saved_with_a_closed_splines_wall_keep_their_rounds() {
+    for (file, was, rebuilt) in [
+        ("fillet-closed-spline-corner-0.77.0.sc", (4495.787213, 296), (4496.029838, 5)),
+        ("fillet-closed-spline-rim-0.78.0.sc", (4494.428098, 4), (4494.428098, 6)),
+    ] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut opened = crate::session();
+        opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+        run(&mut opened, "doc.open", json!({"path": path}));
+        same_bodies(&format!("{file} at once"), &measured(&mut opened), &[was]);
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("P came out differently"), "{file}: {said}");
+        same_bodies(&format!("{file} as saved"), &measured(&mut opened), &[was]);
+        run(&mut opened, "edit.undo", json!({}));
+        same_bodies(&format!("{file} rebuilt"), &measured(&mut opened), &[rebuilt]);
+        for r in &opened.model.results {
+            assert!(r.error.is_none(), "{file}: {}: {:?}", r.name, r.error);
+        }
+    }
+    crate::wait_for_kept_designs();
+}
+
+/// `plane-closed-spline-wall-0.78.0.sc`: a pocket cut from a plane that touches the drop's one wall. The
+/// wall is two faces now, so the plane's pick is gone: the body stays as it was saved, and the open says so.
+#[test]
+fn a_design_0_78_0_saved_with_a_plane_on_a_closed_splines_wall_keeps_its_body_and_says_so() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/plane-closed-spline-wall-0.78.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let said = opened.settle_recheck(true).join(" ");
+    let kept = measured(&mut opened);
+    assert!(kept.len() == 1 && (kept[0].0 - 4490.595646).abs() < 1e-3, "{kept:?} after {said}");
+    assert!(said.contains("Touch") || said.contains("came out differently"), "{said}");
     crate::wait_for_kept_designs();
 }
 
