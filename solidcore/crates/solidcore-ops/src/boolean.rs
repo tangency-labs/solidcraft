@@ -2809,7 +2809,6 @@ mod tests {
     use super::*;
     use crate::session::{self, set_failure_hook, Failure};
     use crate::{make_cylinder, CheckLevel};
-    use solidcore::math::det;
     use solidcore_record::brep::Brep as Record;
 
     std::thread_local! {
@@ -3817,6 +3816,7 @@ mod tests {
     /// A first try that fails part way leaves the kernel saying a boolean is under way, and
     /// solves on a surface go by that: the second try starts without it, as a call does.
     #[test]
+    #[allow(clippy::disallowed_methods)]
     fn a_second_seam_try_starts_with_no_boolean_under_way() {
         all_fixes();
         // the notch 1e-5 beside the seam of a half torus, on the side the seam rules decide
@@ -3824,7 +3824,11 @@ mod tests {
         let torus = crate::make_torus([0.0; 3], 500.0, 0.5).unwrap();
         let below = make_box([-501.0, -501.0, -1.0], [1002.0, 1002.0, 1.0]).unwrap();
         let half = boolean(torus, below, BooleanOp::Subtract).unwrap().unwrap();
-        let base = [500.5 * det::cos(angle), 500.5 * det::sin(angle), 0.0];
+        let (sin, cos) = (
+            solidcore::math::det::sin(angle),
+            solidcore::math::det::cos(angle),
+        );
+        let base = [500.5 * cos, 500.5 * sin, 0.0];
         let notch = make_cylinder(base, 0.06, 0.25).unwrap();
         let under_way = Mutex::new(Vec::new());
         let done = run_on("seam_tries", &[("half", &half), ("notch", &notch)], |k| {
