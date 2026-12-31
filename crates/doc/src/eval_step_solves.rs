@@ -20,6 +20,9 @@ pub(super) struct StepSolves {
     start: Document,
     /// The occurrences the markers move, which a solve may leave where they are.
     moved: BTreeSet<u64>,
+    /// The joints that hold from a marker on, as [`super::late_joints`] lists them. `start` has them
+    /// suppressed, as it has the ones the user suppressed, which no marker starts.
+    late: Vec<(u64, usize, Vec<u64>)>,
     steps: Vec<Step>,
 }
 
@@ -175,19 +178,25 @@ pub(super) struct Follower {
 
 impl Follower {
     /// For an evaluation whose steps start from `start` on the empty state `first`, its markers
-    /// moving `moved`. `None` for a design with welds: the parts they join come from a table that
-    /// is filled in beside the design ([`Document::weld_touches`]).
-    pub(super) fn new(last: Option<Arc<StepSolves>>, start: &Document, moved: &BTreeSet<u64>, first: &Arc<ModelState>) -> Option<Self> {
+    /// moving `moved` and starting the joints `late`. `None` for a design with welds: the parts
+    /// they join come from a table that is filled in beside the design ([`Document::weld_touches`]).
+    pub(super) fn new(
+        last: Option<Arc<StepSolves>>,
+        start: &Document,
+        moved: &BTreeSet<u64>,
+        late: &[(u64, usize, Vec<u64>)],
+        first: &Arc<ModelState>,
+    ) -> Option<Self> {
         if !start.welds.is_empty() {
             return None;
         }
-        let same = last.as_ref().filter(|last| last.moved == *moved).and_then(|last| same_inputs(&last.start, start));
+        let same = last.as_ref().filter(|last| last.moved == *moved && last.late == *late).and_then(|last| same_inputs(&last.start, start));
         let steps = match last {
             Some(last) if same.is_some() => Arc::try_unwrap(last).map_or_else(|last| last.steps.clone(), |last| last.steps),
             _ => Vec::new(),
         };
         Some(Follower {
-            solves: StepSolves { start: start.clone(), moved: moved.clone(), steps },
+            solves: StepSolves { start: start.clone(), moved: moved.clone(), late: late.to_vec(), steps },
             done: 0,
             following: same.is_some(),
             same_parameters: same == Some(Same::All),

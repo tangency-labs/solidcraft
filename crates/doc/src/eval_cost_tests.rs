@@ -13039,6 +13039,23 @@ fn a_change_the_joints_read_solves_along_the_timeline_again() {
     }
 }
 
+/// A joint that holds from the drag's marker on is left out of the solves before it, as a suppressed
+/// one is of all of them. Suppressing it, or switching it on, is a change all the same.
+#[test]
+fn a_joint_held_from_the_marker_is_told_from_a_suppressed_one() {
+    let mut s = DraggedBesideLoop::new();
+    s.doc.assembly.joints[2].starts_at = Some(s.doc.features.last().unwrap().id);
+    s.solves("first");
+    s.drag_to(2);
+    assert!(s.solves("drag") <= 2);
+    for (suppressed, up) in [(false, 15.0), (true, 0.0), (false, 15.0)] {
+        s.doc.assembly.joints[2].suppressed = suppressed;
+        let what = format!("suppressed: {suppressed}");
+        s.solves(&what);
+        assert!((s.at(s.slid).dist(Vec3::ZERO) - up).abs() < 1e-9, "{what}: the slider's part is at {:?}", s.at(s.slid));
+    }
+}
+
 /// A joint on a plane that stands off by the drag's own distance follows the drag, though its
 /// solves are before the marker.
 #[test]

@@ -15872,6 +15872,7 @@ impl Model {
                         // A window opening the design can show what is built so far.
                         watched.offer_with(i + 1, || {
                             if let Some(s) = stepper.as_mut() {
+                                s.reach(&state);
                                 s.flush(&state);
                             }
                             let preview_doc = stepper.as_ref().map_or(doc, CaptureStepper::doc);
@@ -16598,7 +16599,7 @@ impl CaptureStepper {
     /// keep this one's. The evaluation then says which state it has reached ([`Self::reach`]).
     fn follow_solves(&mut self, last: Option<Arc<step_solves::StepSolves>>, first: &Arc<ModelState>) {
         if self.has_active_joints {
-            self.follower = step_solves::Follower::new(last, &self.doc, &self.moved_occs, first);
+            self.follower = step_solves::Follower::new(last, &self.doc, &self.moved_occs, &self.late, first);
         }
     }
 
