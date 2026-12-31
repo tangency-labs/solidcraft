@@ -626,6 +626,40 @@ mod tests {
         assert!(s.scratch().execute("parts.insert", &pin_recipe).is_ok());
     }
 
+    /// The Torx screws appear in the gallery with their name, standard and sizes, are found by
+    /// "torx", their standard and their driver's other name, and have a picture.
+    #[test]
+    fn hexalobular_screws_appear_in_gallery() {
+        let mut s = solidcraft_engine_app::session();
+        let lib = dialogs_parts::families(&s.execute("parts.library", &json!({})).unwrap());
+        for (id, name, standard, range, searches) in [
+            (
+                "socket_head_cap_screw_hexalobular",
+                "Socket head cap screw, hexalobular (Torx)",
+                "ISO 14579",
+                "M2 – M20",
+                &["M6 iso14579", "torx M6", "M6 hexalobular cap"][..],
+            ),
+            ("pan_head_screw_hexalobular", "Pan head screw, hexalobular (Torx)", "ISO 14583", "M2 – M10", &["M6 iso14583", "M6 torx pan head"][..]),
+            (
+                "countersunk_screw_hexalobular",
+                "Countersunk screw, hexalobular (Torx)",
+                "ISO 14581",
+                "M2 – M10",
+                &["M6 iso14581", "M6 torx countersunk"][..],
+            ),
+        ] {
+            let f = lib.iter().find(|f| f.id == id).unwrap_or_else(|| panic!("{id} in gallery"));
+            assert!(in_system(f, 0) && in_system(f, 1) && !in_system(f, 2), "{id}");
+            assert_eq!((dialogs_parts::family_name(f).as_str(), pill_standard(&f.standard), size_range(f).as_str()), (name, standard, range), "{id}");
+            for search in searches {
+                assert_eq!(match_family(f, search), Some(Some("M6".into())), "{id}: {search}");
+            }
+            let recipe = dialogs_parts::picture_recipe(f).unwrap_or_else(|| panic!("{id} picture recipe"));
+            assert!(s.scratch().execute("parts.insert", &recipe).is_ok(), "{id}");
+        }
+    }
+
     /// The large and extra large washers and the coupling nut appear in the gallery with their name,
     /// standard and sizes, are found by both standards' names, and have a picture.
     #[test]
