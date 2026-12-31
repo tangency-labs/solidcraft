@@ -12,6 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use solidcore::math::det::hypot;
 use solidcore_record::Vec3;
 use solidcore_record::step::drawing::{DataKind, Drawing, DrawingData, Drawings, Drawn};
 use solidcore_record::step::model::Frame;
@@ -630,10 +631,10 @@ impl Extent {
     fn add(&mut self, c: P3, a: P3, b: P3) {
         let [ax, ay, az] = a;
         let [bx, by, bz] = b;
-        self.space.add(c, [ax.hypot(bx), ay.hypot(by), az.hypot(bz)]);
+        self.space.add(c, [hypot(ax, bx), hypot(ay, by), hypot(az, bz)]);
         if let Some(Frame { origin, x, y, .. }) = self.plane {
             let from = sub(c, origin);
-            self.flat.add([dot(from, x), dot(from, y)], [dot(a, x).hypot(dot(b, x)), dot(a, y).hypot(dot(b, y))]);
+            self.flat.add([dot(from, x), dot(from, y)], [hypot(dot(a, x), dot(b, x)), hypot(dot(a, y), dot(b, y))]);
         }
     }
 
