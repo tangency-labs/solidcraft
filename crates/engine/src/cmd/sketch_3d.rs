@@ -1062,8 +1062,8 @@ pub(super) fn join_in(sk: &mut solidcraft_sketch::Sketch, doc: &solidcraft_doc::
 /// the plane of the two lines ([`solidcraft_sketch::Sketch::fillet_drawn_lines`]). The first
 /// arc carries the radius dimension, with a parameter of its own, and the others are equal to
 /// it. `None` when no corner names two drawn 3D lines, for the planar command (which refuses
-/// every other 3D curve).
-pub(super) fn fillet_3d(s: &mut Session, p: &Value, cmd: &str, radius: &str, corners: &[Value]) -> Result<Option<FilletResult>> {
+/// every other 3D curve). A curvature-continuous round (`lead_in`) is not made in 3D yet.
+pub(super) fn fillet_3d(s: &mut Session, p: &Value, cmd: &str, radius: &str, corners: &[Value], lead_in: bool) -> Result<Option<FilletResult>> {
     if s.sheet_sketching() {
         return Ok(None);
     }
@@ -1081,6 +1081,9 @@ pub(super) fn fillet_3d(s: &mut Session, p: &Value, cmd: &str, radius: &str, cor
     }
     if pairs.iter().all(Option::is_none) {
         return Ok(None);
+    }
+    if lead_in {
+        return Err(bad(cmd, "not supported yet: a curvature-continuous round of 3D lines; use `type` constant"));
     }
     if let Some((other, _)) = corners.iter().zip(&pairs).find(|(_, pair)| pair.is_none()) {
         let spatial = ["a", "b"].iter().any(|k| text(other, k).is_some_and(|id| sk.is_spatial_corner_curve(id)));
@@ -1490,6 +1493,9 @@ pub(super) fn dimension_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Opti
             ([a, b], None, None) if matches!(ty.as_str(), "auto" | "angle") && sk.is_drawn_line(a) && sk.is_drawn_line(b) => {
                 sk.angle_kind(a, b).ok_or_else(|| bad(cmd, "an angle needs two drawn 3D lines"))?
             }
+            ([a, b], None, None) if matches!(ty.as_str(), "auto" | "distance") && sk.line_distance_kind(a, b).is_some() => {
+                sk.line_distance_kind(a, b).ok_or_else(|| bad(cmd, "a distance from a line needs a point and a straight line"))?
+            }
             ([arc], None, None) if matches!(ty.as_str(), "auto" | "radius") => WireConstraintKind::Radius { arc: arc.clone(), value: 0.0 },
             ([arc], None, None) if ty == "diameter" => WireConstraintKind::Diameter { arc: arc.clone(), value: 0.0 },
             ([arc], None, None) if matches!(ty.as_str(), "arc_length" | "arclength") => {
@@ -1498,7 +1504,7 @@ pub(super) fn dimension_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Opti
             _ => {
                 return Err(bad(
                     cmd,
-                    "3D dimensions: a drawn 3D line (length; distance_x/y/z for its run along an axis), two points at least one a 3D point (distance, or distance_x/y/z; the other may be an included model point or a 2D point), two drawn 3D lines (angle), a drawn 3D arc (radius, diameter or arc_length), or a 3D point or line and a plane (xy/yz/xz, a construction plane's name, or {face: [x,y,z], body?})",
+                    "3D dimensions: a drawn 3D line (length; distance_x/y/z for its run along an axis), two points at least one a 3D point (distance, or distance_x/y/z; the other may be an included model point or a 2D point), a point and a straight line, at least one of them 3D (distance; either may be included or 2D), two drawn 3D lines (angle), a drawn 3D arc (radius, diameter or arc_length), or a 3D point or line and a plane (xy/yz/xz, a construction plane's name, or {face: [x,y,z], body?})",
                 ));
             }
         }
