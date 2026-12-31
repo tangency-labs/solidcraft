@@ -15484,6 +15484,43 @@ fn a_new_hole_goes_into_the_part_it_cuts_under_the_place_picked() {
     assert!(failed.is_empty(), "{} of {total} rows (cut, lid, opening, named, active):\n{}", failed.len(), failed.join("\n"));
 }
 
+/// #44929: a part placed twice, named by its own name or by the feature that made it. A hole picked
+/// on the second placement, or on a Lid over it, is saved in the part's own frame from there.
+#[test]
+fn a_hole_picked_on_the_second_placement_goes_in_there() {
+    for by_feature in [false, true] {
+        for lid in [false, true] {
+            let mut s = Session::default();
+            run(&mut s, "component.create", json!({"name": "Pin", "grounded": false}));
+            let plate = json!({"length": 40, "width": 30, "height": 10, "operation": "new", "body_name": "Plate"});
+            let made = run(&mut s, "solid.box", plate)["feature"].clone();
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            run(&mut s, "occurrence.copy", json!({"component": "Pin", "translate": [100, 0, 0]}));
+            if lid {
+                let top = run(&mut s, "component.create", json!({"name": "Lid", "grounded": false}));
+                run(
+                    &mut s,
+                    "solid.box",
+                    json!({"length": 40, "width": 30, "height": 5, "corner": [0, 0, 40], "operation": "new", "body_name": "Lid"}),
+                );
+                run(&mut s, "component.activate", json!({"component": "root"}));
+                run(&mut s, "occurrence.move", json!({"occurrence": top["occurrence"], "translate": [100, 0, -30]}));
+            }
+            let z = if lid { 15 } else { 10 };
+            let mut hole = json!({"position": [120, 15, z], "diameter": 6, "depth": z - 3, "name": "H"});
+            hole[if by_feature { "target_features" } else { "targets" }] = json!([if by_feature { made } else { json!("Plate") }]);
+            run(&mut s, "solid.hole", hole);
+            let what = format!("by feature {by_feature}, lid {lid}");
+            let f = s.doc.find_feature("H").unwrap();
+            let solidcraft_doc::FeatureKind::Hole { position, .. } = &f.kind else { panic!("a hole") };
+            assert!(position.0.dist(Vec3::new(20.0, 15.0, f64::from(z))) < 1e-6, "{what}: saved at {:?}", position.0);
+            // Down to 3 mm above the underside, straight.
+            let want = 12000.0 - std::f64::consts::PI * 9.0 * 7.0;
+            assert!((body_volume(&s, "Plate") - want).abs() < 1e-3, "{what}: {} instead of {want}", body_volume(&s, "Plate"));
+        }
+    }
+}
+
 /// #44852: a key of another part stands in a bore, 1 mm below its mouth, one side through the
 /// bore's axis: a hole at the mouth still goes straight in, though that side is the nearest flat.
 #[test]

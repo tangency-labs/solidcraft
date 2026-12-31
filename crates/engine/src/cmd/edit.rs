@@ -7125,10 +7125,11 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     // The Hole window has no depth origin yet: an edit that gives none keeps a hole measured from
-    // its position (#21556).
+    // its position (#21556). Reference edges put it on its face, which it is then measured from.
     if let FeatureKind::Hole { measure_from: solidcraft_doc::HoleMeasure::Position, .. } = &old.kind
         && cid == "solid.hole"
         && let Some(parameters) = params.as_object_mut()
+        && parameters.get("references").and_then(Value::as_array).is_none_or(Vec::is_empty)
     {
         parameters.entry("measure_from").or_insert_with(|| json!("position"));
     }

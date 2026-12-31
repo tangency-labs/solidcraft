@@ -696,9 +696,7 @@ fn editing_a_hole_picked_on_a_moved_lid_it_does_not_cut_keeps_it_there() {
 /// - the bodies cut named, or left to the hole's component;
 /// - made before the parts were placed, or after.
 ///
-/// A Decoy made first has the Block's face in its own frame and stands elsewhere. Not here: a new
-/// hole over an opening (#44852), and a new hole picked on a Lid placed unlike the Block, which is
-/// drilled off the place picked.
+/// A Decoy made first has the Block's face in its own frame and stands elsewhere.
 #[test]
 fn editing_a_hole_keeps_its_place_however_its_parts_stand() {
     use solidcraft_engine::doc::{IDENTITY, Mat, apply_point};
@@ -817,6 +815,55 @@ fn editing_a_hole_keeps_its_place_however_its_parts_stand() {
         })
         .collect();
     assert!(failed.is_empty(), "{} of 30 rows:\n{}", failed.len(), failed.join("\n"));
+}
+
+/// #44929: a hole picked on a Lid while it stood in place, cutting the Block under it, and the Lid
+/// slid since. OK in Edit Hole changes neither the saved place nor where its depths start, nor what is
+/// cut: a countersink stays above the Block. The Block is named, or given by the feature that made it.
+#[test]
+fn editing_a_hole_picked_on_a_lid_that_slid_since_changes_nothing() {
+    use solidcraft_engine::kernel::measure;
+    let slab = |name: &str, height: f64, z: f64| json!({"length": 120, "width": 120, "height": height, "corner": [-60, -60, z], "operation": "new", "body_name": name});
+    for by_feature in [false, true] {
+        for shape in [json!({"type": "countersink", "cs_diameter": 8}), json!({"depth": 10})] {
+            let what = format!("by feature {by_feature} {shape}");
+            let mut h = Harness::new();
+            h.app.set_origin_shown(false);
+            h.app.run("component.create", json!({"name": "Base", "grounded": false})).unwrap();
+            let block = h.app.run("solid.box", slab("Block", 10.0, 0.0)).unwrap()["feature"].clone();
+            h.app.run("component.activate", json!({"component": "root"})).unwrap();
+            let lid = h.app.run("component.create", json!({"name": "Lid", "grounded": false})).unwrap()["occurrence"].clone();
+            h.app.run("solid.box", slab("LidBody", 5.0, 10.0)).unwrap();
+            h.app.run("component.activate", json!({"component": "root"})).unwrap();
+            let mut hole = shape.clone();
+            hole["position"] = json!([22, 13, 15]);
+            hole["diameter"] = json!(6);
+            hole[if by_feature { "target_features" } else { "participants" }] = json!([if by_feature { block } else { json!("Block") }]);
+            let id = h.app.run("solid.hole", hole).unwrap()["feature"].as_u64().unwrap();
+            h.app.run("occurrence.move", json!({"occurrence": lid, "translate": [7, 0, 0]})).unwrap();
+            h.settle();
+            let saved = |h: &Harness| {
+                let f = h.app.session.doc.feature(id).unwrap();
+                let FeatureKind::Hole { position, measure_from, .. } = &f.kind else { panic!("a hole") };
+                (position.0, *measure_from, f.participants.clone(), f.participant_features.clone())
+            };
+            let volumes = |h: &Harness| {
+                let st = h.app.session.model.state();
+                st.bodies.iter().map(|b| measure(&b.body).unwrap().volume).collect::<Vec<_>>()
+            };
+            let (was, stood) = (saved(&h), volumes(&h));
+            h.step(&json!({"call": "ui.editFeature", "params": {"feature": id}})).unwrap();
+            h.frames(3);
+            h.step(&json!({"key": "Enter"})).unwrap();
+            assert!(h.app.dialog.is_none(), "{what}: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+            let now = saved(&h);
+            assert!(now.0.dist(was.0) < 1e-6, "{what}: OK keeps the place {:?}, not {:?}", was.0, now.0);
+            assert_eq!((&now.1, &now.2, &now.3), (&was.1, &was.2, &was.3), "{what}");
+            for (a, b) in stood.iter().zip(volumes(&h)) {
+                assert!((a - b).abs() < 1e-6, "{what}: {stood:?} -> {:?}", volumes(&h));
+            }
+        }
+    }
 }
 
 /// #44846: a hole the design's root makes through two parts, over an opening in the second one, with

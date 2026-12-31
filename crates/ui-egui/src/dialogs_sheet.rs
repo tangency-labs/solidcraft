@@ -2477,10 +2477,10 @@ fn hardware_commands(
                     None => by_sketch.push((sketch, vec![point.to_string()])),
                 }
             }
-            Sel::Face { body, point, .. } => places.push(match crate::dialogs::single_point_at(app, extra, *point) {
+            Sel::Face { point, .. } => places.push(match crate::dialogs::single_point_at(app, extra, *point) {
                 Some((sketch, id)) => json!({"sketch": sketch, "points": [id], "single": true}),
-                // Still at its saved place over an opening: read in the frame of the body it cuts.
-                None => match extra.get("place_body").filter(|place| body.is_empty() && place["point"] == pt(*point)) {
+                // Still at its saved place, on no face of the body it cuts: read in that body's frame.
+                None => match extra.get("place_body").filter(|place| place["point"] == pt(*point)) {
                     Some(place) => json!({"position": pt(*point), "body": place["body"]}),
                     None => json!({"position": pt(*point)}),
                 },

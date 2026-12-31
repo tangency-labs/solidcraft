@@ -14860,10 +14860,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                             params["targets"] = json!([]);
                         }
                     }
-                    // Still at the saved place over an opening, and still cutting that body.
+                    // Still at the saved place, on no face of the body it cuts, and still cutting it.
                     if params.get("position").is_some()
-                        && let [Sel::Face { body, point, .. }] = sels(d, 0)
-                        && body.is_empty()
+                        && let [Sel::Face { point, .. }] = sels(d, 0)
                         && let Some(place) = d.extra.get("place_body").filter(|place| place["point"] == pt3(*point))
                     {
                         let cut = resolve_sel_body_names(&s.doc, &s.model.state(), &targets_input.items);
@@ -16097,12 +16096,17 @@ fn hole_cut_body(s: &Session, f: &solidcraft_engine::doc::Feature, p: Vec3) -> O
     Some((body.name.clone(), body.definition_name().to_string()))
 }
 
-/// For a hole shown at its place alone (`pick`, the saved place `p`; no face says which body it is
-/// on), the body it cuts there: sent along while that place stays, so OK reads the place in that
-/// body's frame, not in the one of the component the hole was made in. `None` when it names no body.
+/// For a hole whose saved place `p` is on no face of a body it cuts (`pick` is the place alone, or
+/// another part's face there), the body it cuts there: sent along while that place stays, so OK
+/// reads the place in that body's frame and leaves it as it is. `None` when it names no body.
 fn hole_place_body(s: &Session, f: &solidcraft_engine::doc::Feature, pick: &Sel, p: Vec3) -> Option<Value> {
-    let Sel::Face { body, point, .. } = pick else { return None };
-    if !body.is_empty() || (f.participants.is_empty() && f.participant_features.is_empty()) {
+    let Sel::Face { body: on, point, .. } = pick else { return None };
+    if f.participants.is_empty() && f.participant_features.is_empty() {
+        return None;
+    }
+    let cut = solidcraft_engine::doc::hole_target_names(&s.model.state(), f);
+    let world = crate::open_meshing::session_world(s);
+    if world.body(on).is_some_and(|b| cut.iter().any(|name| name == b.definition_name())) {
         return None;
     }
     let (body, definition) = hole_cut_body(s, f, p)?;
