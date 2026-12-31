@@ -4039,6 +4039,8 @@ struct Picture {
     ground_ao_key: Option<(u64, u64, bool, u32, bool)>,
     /// The frame's own ground ([`Frame::ground`]) the receiver was last built for.
     ground_ao_for: Option<GroundAo>,
+    /// Bumped whenever the ground AO receiver geometry is rebuilt, for AO map caching.
+    ground_ao_gen: u64,
     /// This view's cached projected coverage, independent of its viewing camera.
     shadow: Option<ground_shadow::Resources>,
     shadow_key: Option<u64>,
@@ -6126,6 +6128,7 @@ impl Renderer {
                 .and_then(|ground| upload(device, "sc_ground_ao", &ground.vertices_with_radius(preview, cb.ao_radius), TRI_SIZE));
             res.pic.ground_ao_key = Some(ground_key);
             res.pic.ground_ao_for = cb.ground;
+            res.pic.ground_ao_gen = res.pic.ground_ao_gen.wrapping_add(1);
         }
         res.prepare_shadow(device, queue, encoder, cb);
         queue.write_buffer(
@@ -6147,7 +6150,31 @@ impl Renderer {
                 .into_iter()
                 .flatten()
                 .collect();
-        res.ao.prepare(device, encoder, cb.ao_radius, cb.size_px, res.target.reversed_depth(), &layers, res.timer.as_ref());
+        let ao_key = (!used_history && res.refused_upload.is_none()).then(|| {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            res.pic_slot.hash(&mut h);
+            cb.key.hash(&mut h);
+            cb.pv_key.hash(&mut h);
+            cb.pv_hide.hash(&mut h);
+            cb.product.hash(&mut h);
+            res.tess.is_some().hash(&mut h);
+            res.target.reversed_depth().hash(&mut h);
+            cb.ao_radius.to_bits().hash(&mut h);
+            cb.ao_samples.hash(&mut h);
+            cb.size_px.map(f32::to_bits).hash(&mut h);
+            cb.view_proj.map(|col| col.map(f32::to_bits)).hash(&mut h);
+            cb.turned_depth.map(|d| d.map(f32::to_bits)).hash(&mut h);
+            cb.clip.map(|p| p.map(f32::to_bits)).hash(&mut h);
+            cb.back.map(f32::to_bits).hash(&mut h);
+            cb.eye.map(f32::to_bits).hash(&mut h);
+            cb.moving.as_ref().map(|m| (m.key, m.transform.map(|c| c.map(f32::to_bits)))).hash(&mut h);
+            cb.motions.key().hash(&mut h);
+            res.pic.ground_ao_gen.hash(&mut h);
+            effective_lod_px(cb, cfg!(target_arch = "wasm32")).map(f32::to_bits).hash(&mut h);
+            h.finish()
+        });
+        res.ao.prepare(device, encoder, cb.ao_radius, cb.size_px, res.target.reversed_depth(), ao_key, &layers, res.timer.as_ref());
         // Images: upload new or changed textures, drop removed ones, rebuild the quads.
         res.prepare_images(device, queue, cb);
         res.clouds.prepare(device, queue, &res.cloud_pipes, &cb.clouds);
@@ -12114,5 +12141,58 @@ mod glass_tests {
         assert_eq!(lit_style_line(halo), (PaletteIndex(5), lifted_width(6.0, [[0.0; 3]; 2])), "a lifted halo, faces unknown");
         let only_lit = spilled_lines(&sc, Spill { lit: true, ..Spill::default() }).expect("they spill");
         assert!(only_lit.1.is_empty(), "lit hidden edges that fit stay in their segment buffer");
+    }
+
+    /// #45926: still-view highlight and hover_body redraws reuse the cached blurred AO map without
+    /// rerunning the AO passes, while camera or scene changes invalidate the cache.
+    #[test]
+    fn still_view_highlight_redraws_reuse_cached_ao_map() {
+        let (_, device, queue) = match crate::open_headless(crate::test_env::policy()) {
+            Ok(opened) => opened,
+            Err(error) if crate::test_env::skip_unless_required(crate::test_env::required(), &error) => return,
+            Err(error) => panic!("required GPU unavailable: {error}"),
+        };
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut renderer = Renderer::new(
+            &device,
+            GpuTarget { format, depth: Some(crate::depth_format(&device, true)), samples: 1, tess: false, oit: false, edges: false },
+            None,
+        );
+        let mut scene = GpuScene::default();
+        let gray = scene.color([200, 200, 200, 255]);
+        scene.tri([-4.0, -4.0, 0.0], [0.0, 0.0, 1.0], gray);
+        scene.tri([4.0, -4.0, 0.0], [0.0, 0.0, 1.0], gray);
+        scene.tri([0.0, 4.0, 0.0], [0.0, 0.0, 1.0], gray);
+
+        let mut frame = test_frame(scene.clone(), 1.0);
+        frame.ao_radius = 2.0;
+        let _ = render_frame(&mut renderer, &device, &queue, &frame, true);
+        assert_eq!(renderer.ao.passes(), 1, "initial frame computes AO once");
+
+        // Changing hl_key, hover_body, or selection_all on a still view reuses the cached AO map.
+        frame.hl_key = 42;
+        frame.hover_body = Some("Body1".into());
+        let _ = render_frame(&mut renderer, &device, &queue, &frame, true);
+        assert_eq!(renderer.ao.passes(), 1, "hover_body/hl_key change reuses cached AO");
+
+        frame.hl_key = 43;
+        frame.hover_body = Some("Body2".into());
+        frame.selection_all = true;
+        let _ = render_frame(&mut renderer, &device, &queue, &frame, true);
+        assert_eq!(renderer.ao.passes(), 1, "selection_all change reuses cached AO");
+
+        // Moving the camera invalidates the AO cache and recomputes AO.
+        frame.view_proj[3][0] += 0.1;
+        let _ = render_frame(&mut renderer, &device, &queue, &frame, true);
+        assert_eq!(renderer.ao.passes(), 2, "camera move recomputes AO");
+
+        // Disabling AO drops the cache; re-enabling recomputes AO.
+        frame.ao_radius = 0.0;
+        let _ = render_frame(&mut renderer, &device, &queue, &frame, true);
+        assert_eq!(renderer.ao.passes(), 2, "disabling AO runs no AO passes");
+
+        frame.ao_radius = 2.0;
+        let _ = render_frame(&mut renderer, &device, &queue, &frame, true);
+        assert_eq!(renderer.ao.passes(), 3, "re-enabling AO recomputes AO");
     }
 }

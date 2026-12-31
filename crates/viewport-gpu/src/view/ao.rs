@@ -112,6 +112,9 @@ pub(super) struct Resources {
     pub layout: wgpu::BindGroupLayout,
     pub maps: Maps,
     size: [u32; 2],
+    cache_key: Option<u64>,
+    #[cfg(test)]
+    passes: u64,
     prepass: OpaquePipelines,
     term: wgpu::RenderPipeline,
     blur: wgpu::RenderPipeline,
@@ -306,9 +309,25 @@ impl Resources {
         let term = screen("sc_ao_term", "fs_ao_term_screen");
         let blur = screen("sc_ao_blur", "fs_ao_blur");
         let maps = maps(device, &layout, [1, 1]);
-        Self { layout, maps, size: [1, 1], prepass, term, blur }
+        Self {
+            layout,
+            maps,
+            size: [1, 1],
+            cache_key: None,
+            #[cfg(test)]
+            passes: 0,
+            prepass,
+            term,
+            blur,
+        }
     }
 
+    #[cfg(test)]
+    pub(super) fn passes(&self) -> u64 {
+        self.passes
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
@@ -316,20 +335,31 @@ impl Resources {
         radius: f32,
         size_px: [f32; 2],
         reversed: bool,
+        cache_key: Option<u64>,
         layers: &[(&wgpu::BindGroup, &Batches)],
         timer: Option<&super::pass_times::PassTimer>,
     ) {
         let enabled = radius.is_finite() && radius > 0.0;
         // Bound memory at large window sizes; normalized coordinates also handle downsampling.
         let size = target_size(enabled, size_px, device.limits().max_texture_dimension_2d);
-        if size != self.size {
+        let resized = size != self.size;
+        if resized {
             self.maps = maps(device, &self.layout, size);
             self.size = size;
+            self.cache_key = None;
         }
         // The blur reads the frame's uniform through the first scene's bind (the model's).
         let Some(&(first, _)) = layers.first().filter(|_| enabled) else {
+            self.cache_key = None;
             return;
         };
+        if !resized && cache_key.is_some() && self.cache_key == cache_key {
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.passes = self.passes.saturating_add(1);
+        }
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("sc_ao_prepass"),
             color_attachments: &[
@@ -386,6 +416,7 @@ impl Resources {
         pass.set_bind_group(0, first, &[]);
         pass.set_bind_group(2, &self.maps.blur_bind, &[]);
         pass.draw(0..3, 0..1);
+        self.cache_key = cache_key;
     }
 }
 

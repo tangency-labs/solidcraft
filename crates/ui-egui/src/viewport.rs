@@ -2431,13 +2431,16 @@ impl AoPace {
 
 /// Whether a still view is slow to draw again with ambient occlusion, for the design in it.
 ///
-/// Most frames of a still view show the picture drawn last; only a new highlight, or a part being
-/// dragged, has it drawn again. The time that takes can hold up a later frame than the next one,
-/// as the window queues a few. So a few frames follow each redraw, until one of them came late.
+/// Highlight redraws on a still view reuse the cached AO map, so only a part being dragged
+/// recomputes AO while the view is still. The time that takes can hold up a later frame than the
+/// next one, as the window queues a few. So a few frames follow each dragged redraw, until one of
+/// them came late.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct AoStillPace {
     /// What was drawn last: the keys of the scene and of its highlight.
     picture: (u64, u64),
+    /// Whether the last still frame dragged a part (which invalidates the cached AO map).
+    dragged: bool,
     /// When the last frame since a redraw was drawn (s), and how many are still to follow.
     following: Option<(f64, u8)>,
     /// Slow redraws in a row.
@@ -2488,11 +2491,13 @@ fn shades_contacts(app: &mut SolveApp, ctx: &egui::Context, moving: bool, pictur
     }
     let design = app.session.uid;
     let last = std::mem::replace(&mut app.viewport.ao_still_pace.picture, picture);
-    if last.0 != picture.0 {
-        // The time a new scene takes to build is not the shading's.
+    app.viewport.ao_still_pace.dragged = !moving && dragged;
+    if last.0 != picture.0 || !dragged {
+        // A new scene's build time is not the shading's, and non-dragged highlight redraws reuse
+        // the cached AO map without recomputing it.
         app.viewport.ao_still_pace.following = None;
     }
-    let redrawn = last.0 == picture.0 && (last.1 != picture.1 || (dragged && ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO)));
+    let redrawn = last.0 == picture.0 && dragged && ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
     if moving {
         let now = ctx.input(|i| i.time);
         let changed = app.viewport.ss_view.1 == now;
@@ -2504,7 +2509,7 @@ fn shades_contacts(app: &mut SolveApp, ctx: &egui::Context, moving: bool, pictur
         return draws;
     }
     app.viewport.ao_pace.moved_at = None;
-    // A still view is drawn again with every sample.
+    // A still view is drawn again with every sample; only dragged geometry recomputes AO.
     if !left_out_still(app, ctx) && app.viewport.ao_still_pace.drawn(design, redrawn, clock) {
         ctx.request_repaint();
     }
@@ -2523,11 +2528,12 @@ fn pointer_rests_in(ctx: &egui::Context) -> Option<f64> {
     (still < SS_SETTLE).then_some(SS_SETTLE - still)
 }
 
-/// Whether a still view leaves ambient occlusion out for now: the pointer moves, and frames with it
-/// have proved slow for this design. Slow with an orbit's few samples is slow with all of them.
+/// Whether a still view leaves ambient occlusion out for now: a part is being dragged while the
+/// pointer moves, and frames with AO have proved slow for this design. Pure hover/selection
+/// redraws reuse the cached AO map, so they keep AO without flickering.
 fn left_out_still(app: &SolveApp, ctx: &egui::Context) -> bool {
     let slow = [app.viewport.ao_pace.off_for, app.viewport.ao_still_pace.off_for].contains(&Some(app.session.uid));
-    slow && pointer_rests_in(ctx).is_some()
+    app.viewport.ao_still_pace.dragged && slow && pointer_rests_in(ctx).is_some()
 }
 
 fn ao_samples(app: &mut SolveApp, ctx: &egui::Context, view_proj: [[f32; 4]; 4], size_px: [f32; 2]) -> u32 {
@@ -22887,62 +22893,68 @@ mod tests {
         }
     }
 
-    /// A still view that is slow to draw again under a moving pointer leaves ambient occlusion out
-    /// until the pointer rests, by the time frames take alone; a quick one always keeps it.
+    /// A still view that is slow to draw again while dragging a part leaves ambient occlusion out
+    /// until the pointer rests, by the time frames take alone; pure hover/selection redraws reuse
+    /// the cached AO map and keep ambient occlusion on without flickering.
     #[test]
     fn slow_redraws_leave_ambient_occlusion_out_of_a_still_view_until_the_pointer_rests() {
         let mut app = pole_revolve_app();
         let ctx = egui::Context::default();
         assert!(ao_radius(&app) > 0.0);
-        // One frame at `time` with the pointer at `x` and the highlight `lit`: whether it has the
-        // shading, whether a screenshot may be taken, and when the next frame is due.
-        let frame = |app: &mut SolveApp, time: f64, x: Option<f32>, lit: u64| {
+        // One frame at `time` with the pointer at `x`, highlight `lit`, and drag flag `dragged`:
+        // whether it has the shading, whether a screenshot may be taken, and when the next frame is due.
+        let frame = |app: &mut SolveApp, time: f64, x: Option<f32>, lit: u64, dragged: bool| {
             let events = x.map(|x| egui::Event::PointerMoved(egui::pos2(x, 100.0))).into_iter().collect();
             let mut on = (false, false);
             let mut out = ctx.run_ui(egui::RawInput { time: Some(time), events, ..Default::default() }, |ui| {
-                on = (shades_contacts(app, ui.ctx(), false, (1, lit), false, time), !left_out_still(app, ui.ctx()));
+                on = (shades_contacts(app, ui.ctx(), false, (1, lit), dragged, time), !left_out_still(app, ui.ctx()));
             });
             let due = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
             out.textures_delta.clear();
             (on.0, on.1, due)
         };
         for k in 0..70u8 {
-            assert!(frame(&mut app, 1.0 + 0.016 * f64::from(k), Some(10.0 + f32::from(k)), k.min(60).into()).0, "quick redraws keep it: {k}");
+            assert!(frame(&mut app, 1.0 + 0.016 * f64::from(k), Some(10.0 + f32::from(k)), k.min(60).into(), true).0, "quick redraws keep it: {k}");
         }
-        // Slow frames that show the picture drawn last say nothing about the shading.
+        // Slow frames while merely hovering (not dragging) reuse the cached AO map and never turn it off.
         for k in 0..20u8 {
-            assert!(frame(&mut app, 3.0 + 0.2 * f64::from(k), Some(80.0 + f32::from(k)), 60).0, "nothing redrawn: {k}");
+            assert!(frame(&mut app, 3.0 + 0.2 * f64::from(k), Some(80.0 + f32::from(k)), 60 + u64::from(k), false).0, "hover keeps cached AO: {k}");
         }
-        // The pointer lights up another face now and then. The next two frames are queued at once
+        // Dragging a part moves geometry and recomputes AO. The next two frames are queued at once
         // and the third waits for that redraw; then quick ones show the same picture.
         let mut slow = Vec::new();
         for k in 0..8u8 {
             let (at, lit) = (10.0 + f64::from(k), 100 + u64::from(k));
-            slow.push(frame(&mut app, at, Some(200.0 + f32::from(k)), lit).0);
+            slow.push(frame(&mut app, at, Some(200.0 + f32::from(k)), lit, true).0);
             for later in [0.016, 0.032, 0.45, 0.466, 0.482, 0.498, 0.514, 0.53] {
-                frame(&mut app, at + later, None, lit);
+                frame(&mut app, at + later, None, lit, true);
             }
         }
         let off = usize::from(AO_SLOW_FRAMES);
         assert!(slow[..off].iter().all(|&on| on) && slow[off..].iter().all(|&on| !on), "{slow:?}");
-        let (on, shot, due) = frame(&mut app, 20.0, Some(300.0), 7);
+        let (on, shot, due) = frame(&mut app, 20.0, Some(300.0), 7, true);
         assert!(!on && !shot && due <= std::time::Duration::from_secs_f64(SS_SETTLE + 0.02), "a frame is due when the pointer has rested: {due:?}");
+        // Even once marked slow for the design, moving the pointer over Browser/viewport items
+        // without dragging keeps AO enabled because the still-view AO map is cached.
+        let (hover_on, hover_shot, _) = frame(&mut app, 20.02, Some(305.0), 8, false);
+        assert!(hover_on && hover_shot, "hovering without dragging must not flicker AO off");
         // The pointer's speed is smoothed, so it counts as moving for a few frames more.
         for k in 0..8u8 {
-            frame(&mut app, 20.05 + 0.05 * f64::from(k), None, 7);
+            frame(&mut app, 20.05 + 0.05 * f64::from(k), None, 7, true);
         }
-        let (on, shot, _) = frame(&mut app, 21.0, None, 7);
+        let (on, shot, _) = frame(&mut app, 21.0, None, 7, true);
         assert!(on && shot, "back once the pointer rests");
-        assert!(!frame(&mut app, 21.1, Some(320.0), 7).0, "decided for this design");
+        assert!(!frame(&mut app, 21.1, Some(320.0), 7, true).0, "decided for this design while dragging");
         app.viewport.ao_still_pace = AoStillPace::default();
-        assert!(frame(&mut app, 21.2, Some(330.0), 7).0);
+        assert!(frame(&mut app, 21.2, Some(330.0), 7, true).0);
         app.viewport.ao_pace.off_for = Some(app.session.uid);
-        assert!(!frame(&mut app, 21.3, Some(340.0), 7).0, "slow in an orbit is slow here too");
+        assert!(!frame(&mut app, 21.3, Some(340.0), 7, true).0, "slow in an orbit is slow while dragging too");
+        assert!(frame(&mut app, 21.35, Some(345.0), 9, false).0, "slow in an orbit still keeps cached AO on hover");
         app.ui.visual_style = solidcraft_engine::schema::view_navigation::VisualStyle::ShadedWithFaintTangents.index();
-        assert!(!frame(&mut app, 21.4, Some(350.0), 7).0);
+        assert!(!frame(&mut app, 21.4, Some(350.0), 7, true).0);
         assert!(draws_silhouettes(&app), "faint tangents keep outlines while ambient occlusion is suspended");
         app.preferences.ambient_occlusion = false;
-        assert!(!frame(&mut app, 30.0, None, 7).0);
+        assert!(!frame(&mut app, 30.0, None, 7, false).0);
     }
 
     #[test]
