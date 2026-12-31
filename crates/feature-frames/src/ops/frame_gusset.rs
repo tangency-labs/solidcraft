@@ -147,15 +147,30 @@ fn covered(support: &Support, contact: &geometry::Contact) -> Result<bool> {
     Ok(uncovered.is_finite() && uncovered <= contact.maximum_uncovered)
 }
 
-/// The most boundary pieces of both supports that [`largest_fit`] searches: it repeats the contact
+/// The most boundary pieces of both supports that [`largest_sizes`] searches: it repeats the contact
 /// check about a hundred times.
 const FIT_PIECES: usize = 256;
 /// The smallest leg and thickness, and the step the suggested sizes are given in, mm.
 const FIT_STEP: f64 = 0.01;
 
 /// The sizes that are too large for the supports, each with the largest that fits: "First Leg
-/// 25 mm". `None` when smaller legs and a thinner plate don't help, as where the faces don't reach the joint or the offset is past their end.
+/// 25 mm". `None` as for [`largest_sizes`].
 fn largest_fit(supports: [&Support; 2], wanted: Dimensions, placement: Placement) -> Option<String> {
+    let best = largest_sizes(supports, wanted, placement)?;
+    let sizes: Vec<String> =
+        [("First Leg", wanted.leg1, best.leg1), ("Second Leg", wanted.leg2, best.leg2), ("Thickness", wanted.thickness, best.thickness)]
+            .into_iter()
+            .filter(|(_, wanted, best)| best < wanted)
+            .map(|(name, _, best)| format!("{name} {best} mm"))
+            .collect();
+    (!sizes.is_empty()).then(|| format!("the largest that fits here: {}", sizes.join(", ")))
+}
+
+/// The wanted sizes with each leg and the thickness made no larger than fits on the supports:
+/// `wanted` itself where it all fits. `None` when smaller legs and a thinner plate don't help, as
+/// where the faces don't reach the joint or the offset is past their end.
+#[must_use]
+pub fn largest_sizes(supports: [&Support; 2], wanted: Dimensions, placement: Placement) -> Option<Dimensions> {
     let pieces: usize = supports.iter().flat_map(|s| &s.0.regions).flat_map(Region2::loops).map(|l| l.segs.len()).sum();
     if pieces > FIT_PIECES {
         return None;
@@ -182,13 +197,7 @@ fn largest_fit(supports: [&Support; 2], wanted: Dimensions, placement: Placement
     if plan.profile.is_err() || ![0, 1].into_iter().all(|side| lies(side, &plan.contacts)) {
         return None;
     }
-    let sizes: Vec<String> =
-        [("First Leg", wanted.leg1, best.leg1), ("Second Leg", wanted.leg2, best.leg2), ("Thickness", wanted.thickness, best.thickness)]
-            .into_iter()
-            .filter(|(_, wanted, best)| best < wanted)
-            .map(|(name, _, best)| format!("{name} {best} mm"))
-            .collect();
-    (!sizes.is_empty()).then(|| format!("the largest that fits here: {}", sizes.join(", ")))
+    Some(best)
 }
 
 /// The largest size from `least` to `wanted` that `fits`, where every smaller one fits too: `wanted`

@@ -183,11 +183,33 @@ fn a_shell_open_at_the_end_of_a_slot_is_built() {
     assert!((got - 4174.8995).abs() < 0.01, "{got}");
 }
 
+/// `shell-cross-hole-at-rim-0.73.0.sc`, saved by SolidCraft 0.73.0 (`solidcraft-cli run --save`): a bar of
+/// radius 20 and height 30 with a hole of radius 4 across it, 12 off its axis and 28 up, so that it cuts
+/// the rim, shelled by 2 with the larger part of the top open (#40796). 0.73.0 left out the wall round
+/// the hole: 9168.653. Opened, it is shown as saved and said to come out differently; undo shows it with
+/// that wall, 9943.204 by integrating the sections, level by level.
+#[test]
+fn a_shell_0_73_0_left_without_its_wall_round_a_hole_at_the_rim_says_so_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-cross-hole-at-rim-0.73.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let got = volume(&mut s);
+    assert!((got - 9_168.653).abs() < 1e-2, "as saved: {got}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("A came out differently"), "{said}");
+    let got = volume(&mut s);
+    assert!((got - 9_168.653).abs() < 1e-2, "kept: {got}");
+    run(&mut s, "edit.undo", json!({}));
+    let got = volume(&mut s);
+    assert!((got - 9_943.204).abs() < 1e-2, "rebuilt: {got}");
+}
+
 /// `shell-lost-hollow-under-bosses-0.73.0.sc`, saved by SolidCraft 0.73.0 (`solidcraft-cli run --save`):
 /// the block of #40635 with three bosses in a row and a pocket cut up from below, shelled by 2.01 with
-/// its bottom open. 0.73.0 took out 46 mm3 of a hollow of 10,438.98 and said nothing. This build refuses
-/// the shell. Opened, the block is shown as saved, the shell is said not to build, and the block is kept;
-/// Undo shows it without the shell, 21,744.184 mm3 by hand.
+/// its bottom open. 0.73.0 took out 46 mm3 of a hollow of 10,438.98 and said nothing. Each boss gets a
+/// hollow of its own now (#18284), so the shell builds whole. Opened, the block is shown as saved, the
+/// block is said to come out differently, and the block is kept; Undo shows the rebuild. By hand that is
+/// the block without the shell less the whole hollow: 21,744.184 - 10,438.98 = 11,305.204 mm3.
 #[test]
 fn a_shell_left_solid_under_bosses_by_0_73_0_is_said_and_kept() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-lost-hollow-under-bosses-0.73.0.sc");
@@ -196,10 +218,52 @@ fn a_shell_left_solid_under_bosses_by_0_73_0_is_said_and_kept() {
     let got = volume(&mut s);
     assert!((got - 21_698.074).abs() < 1e-3, "as saved: {got}");
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("Shell1 can't be rebuilt in this version") && said.contains("The body as it was saved is kept"), "{said}");
+    assert!(said.contains("Block came out differently") && said.contains("The body as it was saved is kept"), "{said}");
     let got = volume(&mut s);
     assert!((got - 21_698.074).abs() < 1e-3, "kept: {got}");
     run(&mut s, "edit.undo", json!({}));
     let got = volume(&mut s);
-    assert!((got - 21_744.184).abs() < 1e-3, "without the shell: {got}");
+    assert!((got - (21_744.184 - 10_438.98)).abs() < 0.01, "rebuilt: {got}");
+}
+
+/// `shell-rounded-tank-floor-too-high-0.76.0.sc`, saved by SolidCraft 0.76.0 (`solidcraft-cli run
+/// --save`): a cylinder of radius 30, 15 high, its top edge rounded 12, shelled 8 with its top open
+/// (#43217). By hand the hollow is 324 π x 7. 0.76.0 left it 324 π x 4 and said nothing: 33,035.430.
+/// This build refuses the shell. Opened, the tank is shown as saved, the shell is said not to
+/// build, and the tank is kept; Undo shows it without the shell, 37,106.934 mm3 by hand.
+#[test]
+fn a_tank_shelled_with_its_floor_too_high_by_0_76_0_is_said_and_kept() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-rounded-tank-floor-too-high-0.76.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let got = volume(&mut s);
+    assert!((got - 33_035.430).abs() < 1e-2, "as saved: {got}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Shell1 can't be rebuilt in this version") && said.contains("The body as it was saved is kept"), "{said}");
+    let got = volume(&mut s);
+    assert!((got - 33_035.430).abs() < 1e-2, "kept: {got}");
+    run(&mut s, "edit.undo", json!({}));
+    let got = volume(&mut s);
+    assert!((got - 37_106.934).abs() < 1e-2, "without the shell: {got}");
+}
+
+/// `shell-domed-tank-floor-too-high-0.76.0.sc`, saved by SolidCraft 0.76.0 (`solidcraft-cli run
+/// --save`): a cylinder of radius 18 and height 6 under a ball of the same radius, cut flat at
+/// z = 16 and shelled 6.4 from there (#43217). 0.76.0 left 14,489.662 mm3, the hollow's floor at
+/// 12.4 and not at 6.4. Opened, the tank is shown as saved and said to come out differently; Undo
+/// shows the rebuild, 12,227.715 by hand.
+#[test]
+fn a_domed_tank_shelled_with_its_floor_too_high_by_0_76_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-domed-tank-floor-too-high-0.76.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let got = volume(&mut s);
+    assert!((got - 14_489.662).abs() < 1e-2, "as saved: {got}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Tank") && said.contains("came out differently"), "{said}");
+    let got = volume(&mut s);
+    assert!((got - 14_489.662).abs() < 1e-2, "kept: {got}");
+    run(&mut s, "edit.undo", json!({}));
+    let got = volume(&mut s);
+    assert!((got - 12_227.715).abs() < 1e-2, "rebuilt: {got}");
 }

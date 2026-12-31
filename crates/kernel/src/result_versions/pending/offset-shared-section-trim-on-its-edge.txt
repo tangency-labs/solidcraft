@@ -1,1 +1,0 @@
-offset: where two rounds put back after a moved face share an edge, it is trimmed on the second round within its tolerance
