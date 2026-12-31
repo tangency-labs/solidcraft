@@ -320,6 +320,8 @@ fn a_screenshot_is_cut_to_the_view_and_attached() {
     let at = top_middle(&h);
     mark(&mut h, at, "Look here");
     let id = listed(&h)[0].id;
+    // The request leaves the queue after 150 ms; the frames below take longer on a busy machine.
+    let _clock = crate::test_support::stop_wall_clock();
     crate::test_support::click(&mut h, "review:screenshot");
     let shot = h.app.review.shot.expect("a frame was asked for");
     assert_eq!(shot.markup, id);
