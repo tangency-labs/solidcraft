@@ -1,8 +1,7 @@
 //! The bead's faces as the sewing takes them: a leg's piece on its part's own plane or cylinder,
 //! a strip of the bead's face ruled between two of its curves, and a flat end.
 
-use cad_geom::det::DetMath;
-use solidcraft_geom::prelude::*;
+use cad_geom::stock_surf::runs_about;
 use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::{EdgeSpec, FaceSpec, SurfSpec};
 
@@ -16,16 +15,7 @@ const MARGIN: f64 = 0.05;
 /// about `outward`. `None` for a loop with no area.
 pub(crate) fn orient(edges: Vec<EdgeSpec>, outward: Vec3) -> Option<Vec<EdgeSpec>> {
     let points: Vec<Vec3> = edges.iter().flat_map(points_of).collect();
-    let mean = points.iter().fold(Vec3::ZERO, |sum, p| sum + *p) / points.len().max(1) as f64;
-    let mut area = Vec3::ZERO;
-    for (i, p) in points.iter().enumerate() {
-        let next = points.get(i + 1).or(points.first())?;
-        area += (*p - mean).cross(*next - mean);
-    }
-    if !(area.len() > 1e-12) {
-        return None;
-    }
-    if area.dot(outward) >= 0.0 {
+    if runs_about(&points, outward)? {
         return Some(edges);
     }
     Some(edges.iter().rev().map(EdgeSpec::reversed).collect())
@@ -33,31 +23,20 @@ pub(crate) fn orient(edges: Vec<EdgeSpec>, outward: Vec3) -> Option<Vec<EdgeSpec
 
 /// A face of the bead lying on a part's own surface `surf`, bounded by `edges`; `inside` is a
 /// point near the face's middle. The bead's material is on the far side of the part's surface,
-/// so the face looks into the part.
+/// so the face looks into the part. `None` on a ball, a cone or a ring: there it is laid in rows
+/// ([`ruled`]).
 pub(crate) fn stock_face(surf: &Surf, edges: Vec<EdgeSpec>, inside: Vec3) -> Option<FaceSpec> {
     let p = surf.onto(inside);
     let outward = -surf.normal(p)?;
     let edges = orient(edges, outward)?;
     match *surf {
         Surf::Plane { .. } => Some(FaceSpec { loops: vec![edges], surface: SurfSpec::Plane, probe: None }),
-        Surf::Cylinder { origin, axis, radius, .. } => {
-            let v = p - origin;
-            let h = v.dot(axis);
-            let e1 = (v - axis * h).normalized()?;
-            let e2 = axis.cross(e1);
-            // How far round the axis the face reaches, either way from its middle.
-            let (mut lo, mut hi) = (0.0_f64, 0.0_f64);
-            for q in edges.iter().flat_map(points_of) {
-                let w = q - origin;
-                let angle = w.dot(e2).det_atan2(w.dot(e1));
-                lo = lo.min(angle);
-                hi = hi.max(angle);
-            }
+        Surf::Round { .. } => None,
+        Surf::Cylinder { origin, axis, .. } => {
             // The surface starts on a ruling a little before the face, as the sewing's own
             // cylinder faces start on their first edge.
-            let (sin, cos) = (lo - MARGIN).det_sin_cos();
-            let a = origin + axis * h + (e1 * cos + e2 * sin) * radius;
-            let surface = SurfSpec::Revolved { a, b: a + axis * radius.max(10.0), axis_origin: origin, axis, angle: hi - lo + 2.0 * MARGIN };
+            let ([a, b], angle) = surf.patch(p, edges.iter().flat_map(points_of), MARGIN)?;
+            let surface = SurfSpec::Revolved { a, b, axis_origin: origin, axis, angle };
             Some(FaceSpec { loops: vec![edges], surface, probe: Some((p, outward)) })
         }
     }
@@ -69,6 +48,12 @@ pub(crate) fn stock_face(surf: &Surf, edges: Vec<EdgeSpec>, inside: Vec3) -> Opt
 pub(crate) fn strip(a: &EdgeSpec, b: &EdgeSpec, probe: Vec3, outward: Vec3) -> Option<FaceSpec> {
     let ((a0, a1), (b0, b1)) = (ends(a)?, ends(b)?);
     let edges = vec![a.clone(), EdgeSpec::Line { a: a1, b: b1 }, b.reversed(), EdgeSpec::Line { a: b0, b: a0 }];
+    ruled(a, b, edges, probe, outward)
+}
+
+/// The face ruled between the curves `a` and `b`, bounded by `edges`; `probe` and `outward` as
+/// [`strip`]'s.
+pub(crate) fn ruled(a: &EdgeSpec, b: &EdgeSpec, edges: Vec<EdgeSpec>, probe: Vec3, outward: Vec3) -> Option<FaceSpec> {
     Some(FaceSpec { loops: vec![orient(edges, outward)?], surface: SurfSpec::Ruled { a: a.clone(), b: b.clone() }, probe: Some((probe, outward)) })
 }
 
@@ -80,6 +65,8 @@ pub(crate) fn cap(edges: Vec<EdgeSpec>, outward: Vec3) -> Option<FaceSpec> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
+    use solidcraft_geom::prelude::*;
 
     #[test]
     fn a_loop_is_turned_to_run_counter_clockwise_about_the_way_out() {

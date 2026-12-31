@@ -1,0 +1,42 @@
+{
+  "en": {
+    "move.zero_fields": "Zero fields",
+    "move.zero_fields_hint": "Keep the preview and pivot in place. Start the next move and turn at zero. Use numbers without parameters.",
+    "move.zero_fields_parameter": "After zeroing the fields, enter numbers only. To use a parameter, start a separate move."
+  },
+  "ar": {
+    "move.zero_fields": "تصفير الحقول",
+    "move.zero_fields_hint": "أبقِ المعاينة ونقطة الارتكاز في مكانهما. ابدأ الإزاحة والدوران التاليين من الصفر. استخدم أرقامًا بلا معلمات.",
+    "move.zero_fields_parameter": "بعد تصفير الحقول، أدخل أرقامًا فقط. لاستخدام معلمة، ابدأ حركة منفصلة."
+  },
+  "de": {
+    "move.zero_fields": "Felder nullen",
+    "move.zero_fields_hint": "Vorschau und Drehpunkt bleiben erhalten. Die nächste Verschiebung und Drehung beginnt bei null. Nur Zahlen ohne Parameter verwenden.",
+    "move.zero_fields_parameter": "Nach dem Nullen der Felder sind nur Zahlen möglich. Für einen Parameter eine separate Bewegung starten."
+  },
+  "he": {
+    "move.zero_fields": "איפוס שדות",
+    "move.zero_fields_hint": "התצוגה המקדימה ונקודת הציר נשארות במקומן. ההזזה והסיבוב הבאים מתחילים מאפס. יש להשתמש במספרים ללא פרמטרים.",
+    "move.zero_fields_parameter": "לאחר איפוס השדות אפשר להזין מספרים בלבד. כדי להשתמש בפרמטר יש להתחיל הזזה נפרדת."
+  },
+  "ja": {
+    "move.zero_fields": "入力欄をゼロにする",
+    "move.zero_fields_hint": "プレビューと回転中心を保持し、次の移動と回転をゼロから始めます。パラメーターを使わずに数値を入力してください。",
+    "move.zero_fields_parameter": "入力欄をゼロにした後は数値のみ入力できます。パラメーターを使うには、別の移動を開始してください。"
+  },
+  "ko": {
+    "move.zero_fields": "필드를 0으로 설정",
+    "move.zero_fields_hint": "미리보기와 회전 중심을 유지하고 다음 이동과 회전을 0부터 시작합니다. 매개변수 없이 숫자를 사용하세요.",
+    "move.zero_fields_parameter": "필드를 0으로 설정한 후에는 숫자만 입력할 수 있습니다. 매개변수를 사용하려면 별도의 이동을 시작하세요."
+  },
+  "vi": {
+    "move.zero_fields": "Đặt các trường về 0",
+    "move.zero_fields_hint": "Giữ nguyên hình xem trước và tâm xoay. Bắt đầu lần di chuyển và xoay tiếp theo từ 0. Dùng số, không dùng tham số.",
+    "move.zero_fields_parameter": "Sau khi đặt các trường về 0, chỉ nhập số. Để dùng tham số, hãy bắt đầu một lần di chuyển riêng."
+  },
+  "zh": {
+    "move.zero_fields": "将字段归零",
+    "move.zero_fields_hint": "保持预览和旋转中心不变，下一次移动和旋转从零开始。请使用数值，不使用参数。",
+    "move.zero_fields_parameter": "字段归零后只能输入数值。如需使用参数，请另行开始移动。"
+  }
+}
