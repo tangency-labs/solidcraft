@@ -12828,10 +12828,17 @@ Shape { geometry Box { size 2 2 2 } }",
             ("file.export", json!({"path": stl})),
             ("inspect.minimum_radius", json!({})),
             ("selection.get", json!({})),
+            ("view.save", json!({"name": "Here", "camera": {"target": [0, 0, 0], "yaw": 0, "pitch": 0, "distance": 100}})),
         ] {
             let refused = provisional.execute(command, &params).unwrap_err().to_string();
             assert!(refused.contains(crate::PROVISIONAL_REFUSAL), "{command}: {refused}");
         }
+        // A view command that changes the design waits, or its change goes with the design shown
+        // (#45421). Those are the ones that make an undo step.
+        for spec in crate::cmd::command_specs().into_iter().filter(|spec| spec.id.starts_with("view.")) {
+            assert_eq!(crate::waits_for_rebuild(spec.id), spec.undoable, "{}", spec.id);
+        }
+        assert!(provisional.execute("view.apply", &json!({"view": "front"})).is_ok(), "looking at it is fine");
         assert!(!copy.exists() && !stl.exists());
         assert_eq!(provisional.world_state().unwrap().bodies.len(), shown);
     }

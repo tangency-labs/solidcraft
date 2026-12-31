@@ -3206,9 +3206,12 @@ pub fn thickness_far(min: f64, max: Option<f64>) -> f64 {
 /// Whether the command `id` waits for the rebuild of a [`Session::provisional`] design (it is
 /// refused there with [`PROVISIONAL_REFUSAL`], and the app runs it once the rebuild is in): every
 /// command but the view's, what the document says of itself, and those that put another design
-/// in its place.
+/// in its place. A view command that changes the design waits too: the rebuilt design replaces the
+/// one shown, and the change would be lost with it (#45421).
 pub fn waits_for_rebuild(id: &str) -> bool {
-    !(id.starts_with("view.")
+    let kept_in_the_design =
+        matches!(id, "view.save" | "view.rename" | "view.delete" | "view.set_home" | "view.reset_home" | "view.frame" | "view.plane_size");
+    !((id.starts_with("view.") && !kept_in_the_design)
         || matches!(id, "doc.info" | "document.inspect" | "document.revision" | "engine.commands" | "file.new" | "doc.open" | "doc.recover"))
 }
 
@@ -3487,8 +3490,8 @@ impl Session {
     }
 
     /// Why a command is refused in a [`Session::provisional`] design, or `None` when it may run.
-    /// Only looking at it runs: the view's commands, what the document says of itself, and the
-    /// commands that put another design in its place. Everything else (an edit, a save, an
+    /// Only looking at it runs: the view's commands that change nothing in the design, what the
+    /// document says of itself, and the commands that put another design in its place. Everything else (an edit, a save, an
     /// export, a pick, a measurement, a plugin) would act on bodies this build did not compute.
     pub(crate) fn provisional_refusal(&self, spec: &CommandSpec) -> Option<EngineError> {
         if !self.provisional {
