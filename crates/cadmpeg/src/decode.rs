@@ -96,13 +96,35 @@ pub(crate) fn decode_with_fcstd_depth(
 
     let depth = if id == "fcstd" { fcstd_depth } else { DecodeDepth::Design };
     let options = DecodeOptions { demand: depth.into(), policy, strictness: Default::default() };
-    let decoded = codec.decode(&mut Cursor::new(bytes), &options).map_err(|e| {
-        ExchangeError::Unreadable(match e {
-            DecodeFailure::Codec(e) => format!("{name}: could not read this {id} file: {e}"),
-            other => format!("{name}: {other}"),
-        })
+    let decoded = codec.decode(&mut Cursor::new(bytes), &options).map_err(|error| match error {
+        DecodeFailure::Codec(codec) => decode_error(name, &id, codec, bytes, &options.policy),
+        other => ExchangeError::Unreadable(format!("{name}: {other}")),
     })?;
     Ok((id, decoded))
+}
+
+pub(crate) fn decode_error(name: &str, id: &str, codec: cadmpeg_core::CodecError, bytes: &[u8], policy: &DecodePolicy) -> ExchangeError {
+    use cadmpeg_core::decode::{LimitScope, ResourceDimension, ResourceFailure};
+    let detail = format!("{name}: could not read this {id} file: {codec}");
+    if let cadmpeg_core::CodecError::ResourceLimit(limit) = codec
+        && limit.dimension == ResourceDimension::RetainedBytes
+        && limit.reason == ResourceFailure::BudgetExceeded
+        && limit.scope == LimitScope::Session
+    {
+        let required = limit.used.saturating_add(limit.additional);
+        // Ask the codec for the allowance with just the policy cap raised. Its other
+        // bound depends on the input length, even when the policy cap was hit first.
+        let mut raised = *policy;
+        raised.limits.max_retained_bytes = required;
+        let arena = DecodeArena::new();
+        if limit.limit == policy.limits.max_retained_bytes
+            && DecodeContext::from_root_bytes(bytes, &arena, &raised).is_ok_and(|(ctx, _)| ctx.retained_bytes_available() >= required)
+        {
+            return ExchangeError::ImportMemory { detail, required };
+        }
+        return ExchangeError::Unreadable(format!("{detail}. The import setting cannot raise the memory allowance for this input size."));
+    }
+    ExchangeError::Unreadable(detail)
 }
 
 /// Mark hidden the shapes of FreeCAD's binders (a `ShapeBinder` or `SubShapeBinder`: a reference
@@ -226,6 +248,11 @@ pub(crate) fn fold_freecad_bodies(ir: &mut CadIr) {
     }
 }
 
+/// What an import of file `name` says when the file holds drawings: they do not come in.
+pub(crate) fn drawings_note(name: &str, ir: &CadIr) -> Option<String> {
+    (!ir.model.drawings.is_empty()).then(|| format!("{name}: the file's drawings are not imported, only its parts"))
+}
+
 /// Validate the neutral model `ir` decoded from `bytes` (file `name`, `format`), as cadmpeg's
 /// own conversion does, adding its findings to `warnings`. The loose edges and points a body
 /// with faces also lists (a FreeCAD compound that holds a solid and, again, some of the solid's
@@ -257,9 +284,8 @@ pub(crate) fn validated(name: &str, format: &str, ir: &mut CadIr, bytes: &[u8], 
             )
         }));
     }
-    if !ir.model.drawings.is_empty() {
-        warnings.push(format!("{name}: the file's drawings are not imported, only its parts"));
-    }
+    // First: the window names only the first warning, and this one says that something is missing.
+    warnings.splice(0..0, drawings_note(name, ir));
     let validation = check(ir)?;
     warnings.extend(validation.findings.iter().map(|f| format!("{}: {}", f.severity, f.message)));
     if !validation.is_ok() {

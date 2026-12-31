@@ -400,9 +400,10 @@ fn a_linked_joint_that_moves_nothing_is_refused_past_its_value() {
     run(&mut s, "joint.create", json!({"type": "revolute", "a": at(e), "b": at(f), "name": "Follower"}));
     run(&mut s, "joint.motion_link", json!({"a": "Loose", "b": "Follower", "ratio": 1}));
     let sweep = |to: f64| json!({"occurrence": "D", "joint": "Loose", "from": 0, "to": to, "step": 15, "clearance": 100});
-    run(&mut s, SWEEP, sweep(0.0));
-    let refused = s.execute(SWEEP, &sweep(30.0)).unwrap_err().to_string();
-    assert!(refused.contains("cannot be driven to 15") && refused.contains("moves nothing"), "{refused}");
+    for to in [0.0, 30.0] {
+        let refused = s.execute(SWEEP, &sweep(to)).unwrap_err().to_string();
+        assert!(refused.contains("moves nothing"), "to {to}: {refused}");
+    }
 }
 
 /// A whole turn brings the part back where it is: the position was reached, though the drive to it
@@ -413,4 +414,16 @@ fn a_whole_turn_is_swept_to_its_end() {
     let b = occurrence(&s, "B");
     let r = run(&mut s, SWEEP, json!({"occurrence": b, "joint": "Hinge", "from": -360, "to": 360, "step": 90}));
     assert_eq!(r["steps"], 9, "{r}");
+}
+
+/// A suppressed driver linked to a grounded joint with ratio 2 reaches a full turn of the follower
+/// at 180 degrees: probing further moves the grounded joint, so the endpoint counts as reached.
+#[test]
+fn a_full_turn_through_a_motion_link_is_swept_to_its_end() {
+    let mut s = hinge_beside_a_loose_one();
+    run(&mut s, "joint.edit", json!({"joint": "Loose", "suppressed": true}));
+    run(&mut s, "joint.motion_link", json!({"a": "Loose", "b": "Hinge", "ratio": 2}));
+    let b = occurrence(&s, "B");
+    let r = run(&mut s, SWEEP, json!({"occurrence": b, "joint": "Loose", "from": 0, "to": 180, "step": 90}));
+    assert_eq!(r["steps"], 3, "{r}");
 }

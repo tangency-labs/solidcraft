@@ -182,10 +182,13 @@ impl LogicalSelection {
                     Pick::Edge => matches!(element, Element::Edge(_)),
                     Pick::Face => matches!(element, Element::Face(_) | Element::Surface),
                 };
-                filter
-                    && self.allowed.contains(element)
-                    && (!matches!(element, Element::Face(_) | Element::Surface) || self.valid_faces.contains(element))
+                filter && self.admits(*element)
             })
+    }
+    /// Whether a click could select `element`, whatever the filter: a face only with its own
+    /// native face in the fit.
+    pub(super) fn admits(&self, element: Element) -> bool {
+        self.allowed.contains(&element) && (!matches!(element, Element::Face(_) | Element::Surface) || self.valid_faces.contains(&element))
     }
 }
 
@@ -200,6 +203,7 @@ pub(super) fn validate_display_mesh(mesh: &Mesh) -> Result<(), String> {
         || mesh.edge_faces.len() > MAX_DISPLAY_POINTS
         || mesh.seams.len() > MAX_DISPLAY_POINTS
         || mesh.smooth_edges.len() > MAX_DISPLAY_POINTS
+        || mesh.tangent_edges.len() > MAX_DISPLAY_POINTS
         || mesh.sharp_edges.len() > MAX_DISPLAY_POINTS
     {
         return Err("Form display geometry budget exceeded".into());

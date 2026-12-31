@@ -641,11 +641,10 @@ pub(crate) fn certify_body(
     // moved values
     let (rk, gk) = (format!("{prefix}record"), format!("{prefix}geometry"));
     let (head, slot) = if blinded { (1, 1) } else { (0, 0) };
-    let record = out
-        .values
-        .get(&rk)
-        .map(|r| if blinded { blind_record(r) } else { r.clone() })
-        .unwrap_or_default();
+    let record =
+        out.values
+            .get(&rk)
+            .map_or_default(|r| if blinded { blind_record(r) } else { r.clone() });
     let geometry = out.values.get(&gk).cloned().unwrap_or_default();
     let graph = out
         .ints

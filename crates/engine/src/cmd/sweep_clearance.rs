@@ -105,8 +105,8 @@ fn design_parts(doc: &Document) -> usize {
 enum Motion {
     /// Along a unit direction.
     Slide { occurrence: u64, direction: Vec3 },
-    /// By driving a joint.
-    Joint { id: u64 },
+    /// By driving a joint (with the sweep step in degrees or mm for probing coincident poses).
+    Joint { id: u64, step: f64 },
 }
 
 /// A copy of the design with the occurrence at position `x` of its travel.
@@ -130,7 +130,7 @@ fn pose(s: &Session, motion: &Motion, x: f64, cache: &Arc<Mutex<PairCache>>) -> 
                 }
             }
         }
-        Motion::Joint { id } => {
+        Motion::Joint { id, step } => {
             // Contact sets would stop the drive short of the position asked for.
             t.doc_mut().assembly.contact_enabled = false;
             let r = t.execute("joint.drive", &json!({"joint": id, "value": x, "quiet": true}))?;
@@ -149,28 +149,18 @@ fn pose(s: &Session, motion: &Motion, x: f64, cache: &Arc<Mutex<PairCache>>) -> 
                 return Err(bad(CMD, format!("the joint cannot be driven to {x}: {why}")));
             }
             // Nor is a position reached when nothing moved toward it and no reason is given (motion
-            // links between chains joined to nothing grounded).
-            if r.get("moved").and_then(Value::as_bool) == Some(false) && !stands_at(s, *id, x) {
-                return Err(bad(CMD, format!("the joint cannot be driven to {x}: driving it moves nothing")));
+            // links between chains joined to nothing grounded). A position that lands back at the
+            // start (such as a full turn through a motion link) is real if probing further moves a part.
+            if r.get("moved").and_then(Value::as_bool) == Some(false) {
+                let angle = s.doc.assembly.joints.iter().find(|j| j.id == *id).is_some_and(|j| j.kind.is_angle(0));
+                let (from_v, step_v) = if angle { (x.to_radians(), step.to_radians()) } else { (x, *step) };
+                if !super::motion::drive_can_move_anything(s, *id, 0, from_v, step_v, false) {
+                    return Err(bad(CMD, format!("the joint cannot be driven to {x}: driving it moves nothing")));
+                }
             }
         }
     }
     Ok(t)
-}
-
-/// Whether joint `id` already has its first coordinate at `x` (degrees or mm; for an angle, give
-/// or take whole turns): a drive there rightly moves nothing.
-fn stands_at(s: &Session, id: u64, x: f64) -> bool {
-    let Some(joint) = s.doc.assembly.joints.iter().find(|j| j.id == id) else { return false };
-    let values = super::joints::active_joint_values(&s.doc);
-    let now = values.get(&id).unwrap_or(&joint.values).first().copied().unwrap_or(0.0);
-    let off = if joint.kind.is_angle(0) {
-        let turn = (x - now.to_degrees()).rem_euclid(360.0);
-        turn.min(360.0 - turn)
-    } else {
-        (x - now).abs()
-    };
-    off <= 1e-6
 }
 
 /// `t`, a copy of `s` posed by [`pose`], to keep for later without the bodies placed for it. A
@@ -243,7 +233,7 @@ fn each_meeting(swept: &HashMap<String, Aabb3>, moving: &[String], candidates: &
 /// distances and overlaps; every distance, however far).
 fn measure(t: &mut Session, pairs: &[(String, String)]) -> Result<HashMap<(String, String), Seen>> {
     let list: Vec<Value> = pairs.iter().map(|(a, b)| json!([a, b])).collect();
-    let reply = super::clearance::clearance(t, &json!({"pairs": list, "clearance": MAX_CLEARANCE}))?;
+    let reply = super::clearance::check_clearance(t, &json!({"pairs": list, "clearance": MAX_CLEARANCE}))?;
     let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
     let mut seen: HashMap<(String, String), Seen> = HashMap::new();
     let point = |v: Option<&Value>| -> Option<Vec3> {
@@ -582,7 +572,8 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
     if positions.len() > MAX_STEPS {
         return Err(bad(CMD, format!("at most {MAX_STEPS} positions: raise `step` or bring `from` and `to` closer")));
     }
-    let cache: Arc<Mutex<PairCache>> = Arc::default();
+    // The sweep's own pair cache, which keeps the bodies' triangle sets too until the sweep ends.
+    let cache: Arc<Mutex<PairCache>> = Arc::new(Mutex::new(PairCache::keeping_sets()));
     let cancelled = || solidcraft_kernel::watch::current().is_some_and(|w| w.cancelled());
 
     let occurrence = super::joints::occurrence_id(s, p.get("occurrence"), CMD)?;
@@ -596,7 +587,7 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
             let direction = solidcraft_doc::unit_direction(direction).ok_or_else(|| bad(CMD, "`direction` must not be zero"))?;
             Motion::Slide { occurrence, direction }
         }
-        (false, true) => Motion::Joint { id: super::joints::joint_id(s, p.get("joint"), CMD)? },
+        (false, true) => Motion::Joint { id: super::joints::joint_id(s, p.get("joint"), CMD)?, step },
         _ => return Err(bad(CMD, "give exactly one of `direction` (a translation) and `joint` (a joint to drive)")),
     };
 

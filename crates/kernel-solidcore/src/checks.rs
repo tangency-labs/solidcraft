@@ -89,6 +89,17 @@ pub fn fillet_variable_chain(edges: &[Vec3], start: Vec3, spline: &crate::Radius
     Ok(())
 }
 
+/// A fillet of each of `chains` with the radius `spline` along it from `start`: refused unless its inputs are ones solidcore takes.
+///
+/// # Errors
+/// [`KernelError::Invalid`] naming the input refused.
+pub fn fillet_variable_chains(chains: &[Vec<Vec3>], start: Vec3, spline: &crate::RadiusSpline) -> Result<()> {
+    if chains.is_empty() {
+        return Err(KernelError::Invalid("at least one edge must be picked".into()));
+    }
+    chains.iter().try_for_each(|edges| fillet_variable_chain(edges, start, spline))
+}
+
 /// A fillet of `edges` `chord` wide: refused unless its inputs are ones solidcore takes.
 ///
 /// # Errors

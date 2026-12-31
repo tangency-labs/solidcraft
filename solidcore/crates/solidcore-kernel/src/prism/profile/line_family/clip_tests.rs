@@ -2029,3 +2029,376 @@ fn near_line((c, d): Segment, a: Vec2, b: Vec2) -> bool {
     let off = |q: Vec2| (b - a).perp().dot(q - a).abs() / b.dist(a);
     off(c) < TOL && off(d) < TOL
 }
+
+fn regular_polygon_hole(center: Vec2, radius: f64, sides: usize) -> Loop2 {
+    use crate::math::det;
+    let mut pts = Vec::with_capacity(sides);
+    for i in 0..sides {
+        let angle = TAU * (i as f64) / (sides as f64);
+        pts.push((
+            center.x + radius * det::cos(angle),
+            center.y + radius * det::sin(angle),
+        ));
+    }
+    polygon(&pts)
+}
+
+#[test]
+fn perforated_plate_with_100_round_holes_hatches_within_work_budget() {
+    // Reproduces issue #40218: 200 x 200 mm plate with a 10 x 10 grid of 6 mm
+    // diameter holes (18-sided polygons as flattened at FLATTEN_MM = 0.05) spaced 18 mm apart.
+    let mut holes = Vec::with_capacity(100);
+    let mut centers = Vec::with_capacity(100);
+    let radius = 3.0;
+    let start = 19.0;
+    for row in 0..10 {
+        for col in 0..10 {
+            let center = p(start + f64::from(col) * 18.0, start + f64::from(row) * 18.0);
+            centers.push(center);
+            holes.push(regular_polygon_hole(center, radius, 18));
+        }
+    }
+    let region = Region2 {
+        outer: rectangle(0.0, 0.0, 200.0, 200.0),
+        holes,
+    };
+    // Offset origin slightly off the exact 45-degree corner (200, 200), matching
+    // a drawing view placed on a sheet (where cos(pi/4) - sin(pi/4) doesn't straddle 0).
+    let pos_family = [LineFamily {
+        angle: FRAC_PI_4,
+        origin: p(0.3, 0.0),
+        delta_x: 0.0,
+        delta_y: 2.5,
+        dashes: vec![],
+    }];
+    let neg_family = [LineFamily {
+        angle: FRAC_PI_4,
+        origin: p(0.3, 0.0),
+        delta_x: 0.0,
+        delta_y: -2.5,
+        dashes: vec![],
+    }];
+    let marks = clip(&pos_family, &region).expect("100-hole plate must hatch within budget");
+    let neg_marks = clip(&neg_family, &region).expect("negative delta_y must also hatch");
+    assert_eq!(marks.len(), neg_marks.len());
+    assert!(
+        marks.len() > 200,
+        "expected hundreds of clipped hatch segments"
+    );
+    let total_length: f64 = marks
+        .iter()
+        .map(|m| match *m {
+            Mark::Line { a, b } => {
+                // Midpoint of every hatch stroke must lie strictly outside every hole's incircle.
+                let mid = p((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+                let inradius = radius * crate::math::det::cos(PI / 18.0) - 1e-6;
+                for &c in &centers {
+                    assert!(
+                        mid.dist(c) >= inradius,
+                        "hatch segment midpoint {mid:?} fell inside hole at {c:?}"
+                    );
+                }
+                a.dist(b)
+            }
+            Mark::Dot { .. } => panic!("continuous family must not produce dots"),
+        })
+        .sum();
+    // Analytic expectation: (plate area - 100 * 18-gon area) / 2.5 mm spacing.
+    let hole_area = 0.5 * 18.0 * radius * radius * crate::math::det::sin(TAU / 18.0);
+    let expected_length = (200.0 * 200.0 - 100.0 * hole_area) / 2.5;
+    assert!(
+        (total_length - expected_length).abs() < 200.0,
+        "total hatch length {total_length} deviated too far from area/spacing {expected_length}"
+    );
+}
+
+#[test]
+fn high_vertex_single_loop_hatches_within_work_budget() {
+    // 2,000-sided polygon exceeds 2,000,000 work steps under O(m^2) simple() checks.
+    let region = Region2 {
+        outer: regular_polygon_hole(p(100.0, 100.0), 80.0, 2000),
+        holes: vec![],
+    };
+    let pattern = [LineFamily {
+        angle: FRAC_PI_4,
+        origin: p(0.3, 0.0),
+        delta_x: 0.0,
+        delta_y: 5.0,
+        dashes: vec![],
+    }];
+    let marks = clip(&pattern, &region).expect("2,000-vertex single loop must hatch within budget");
+    assert!(marks.len() > 20);
+}
+
+#[test]
+fn sweep_validation_handles_vertical_edges_shared_x_concave_outer_and_invalid_holes() {
+    // Multiple rectangular holes sharing exact x-coordinates (vertical edges aligned).
+    let aligned_holes = Region2 {
+        outer: rectangle(0.0, 0.0, 40.0, 40.0),
+        holes: vec![
+            rectangle(10.0, 5.0, 20.0, 15.0),
+            rectangle(10.0, 25.0, 20.0, 35.0),
+            rectangle(25.0, 5.0, 35.0, 35.0),
+        ],
+    };
+    let (line, _) = horizontal(&aligned_holes, 10.0);
+    assert_spans(&line, &[(0.0, 10.0), (20.0, 25.0), (35.0, 40.0)]);
+
+    // Concave U-shaped outer polygon: hole in solid arm succeeds, hole in pocket fails.
+    let u_outer = polygon(&[
+        (0.0, 0.0),
+        (30.0, 0.0),
+        (30.0, 30.0),
+        (20.0, 30.0),
+        (20.0, 10.0),
+        (10.0, 10.0),
+        (10.0, 30.0),
+        (0.0, 30.0),
+    ]);
+    let hole_in_arm = Region2 {
+        outer: u_outer.clone(),
+        holes: vec![rectangle(2.0, 15.0, 8.0, 25.0)],
+    };
+    let (line, _) = horizontal(&hole_in_arm, 20.0);
+    assert_spans(&line, &[(0.0, 2.0), (8.0, 10.0), (20.0, 30.0)]);
+
+    let hole_in_pocket = Region2 {
+        outer: u_outer,
+        holes: vec![rectangle(12.0, 15.0, 18.0, 25.0)],
+    };
+    let err = PreparedRegion::new(&hole_in_pocket, &mut Budget::default()).unwrap_err();
+    assert_eq!(err, Invalid("hole is not strictly inside outer boundary"));
+
+    // Nested holes (including shared x alignment).
+    let nested = Region2 {
+        outer: rectangle(0.0, 0.0, 40.0, 40.0),
+        holes: vec![
+            rectangle(5.0, 5.0, 35.0, 35.0),
+            rectangle(10.0, 10.0, 20.0, 20.0),
+        ],
+    };
+    let err = PreparedRegion::new(&nested, &mut Budget::default()).unwrap_err();
+    assert_eq!(err, Invalid("holes must not overlap or nest"));
+
+    // Holes touching along a shared vertical edge.
+    let touching_edge = Region2 {
+        outer: rectangle(0.0, 0.0, 40.0, 40.0),
+        holes: vec![
+            rectangle(5.0, 5.0, 15.0, 15.0),
+            rectangle(15.0, 5.0, 25.0, 15.0),
+        ],
+    };
+    let err = PreparedRegion::new(&touching_edge, &mut Budget::default()).unwrap_err();
+    assert_eq!(err, Invalid("region boundaries touch or intersect"));
+
+    // Holes touching at a single vertex.
+    let touching_vertex = Region2 {
+        outer: rectangle(0.0, 0.0, 40.0, 40.0),
+        holes: vec![
+            rectangle(5.0, 5.0, 15.0, 15.0),
+            rectangle(15.0, 15.0, 25.0, 25.0),
+        ],
+    };
+    let err = PreparedRegion::new(&touching_vertex, &mut Budget::default()).unwrap_err();
+    assert_eq!(err, Invalid("region boundaries touch or intersect"));
+
+    // Self-intersecting bowtie outer loop.
+    let bowtie = Region2 {
+        outer: polygon(&[(0.0, 0.0), (10.0, 10.0), (10.0, 0.0), (0.0, 10.0)]),
+        holes: vec![],
+    };
+    let err = PreparedRegion::new(&bowtie, &mut Budget::default()).unwrap_err();
+    assert_eq!(err, Invalid("boundary is not a simple loop"));
+}
+
+#[test]
+fn signed_zero_collinear_leftmost_vertex_and_mixed_zero_events_match_positive_zero() {
+    // Valid loop with a collinear `-0.0` vertex on the leftmost edge must match its `+0.0` twin.
+    let neg_zero_outer = Region2 {
+        outer: polygon(&[
+            (0.0, 0.0),
+            (10.0, 0.0),
+            (10.0, 10.0),
+            (0.0, 10.0),
+            (-0.0, 5.0),
+        ]),
+        holes: vec![],
+    };
+    let pos_zero_outer = Region2 {
+        outer: polygon(&[
+            (0.0, 0.0),
+            (10.0, 0.0),
+            (10.0, 10.0),
+            (0.0, 10.0),
+            (0.0, 5.0),
+        ]),
+        holes: vec![],
+    };
+    let (neg_line, _) = horizontal(&neg_zero_outer, 5.0);
+    let (pos_line, _) = horizontal(&pos_zero_outer, 5.0);
+    assert_eq!(neg_line.spans(), pos_line.spans());
+    assert_spans(&neg_line, &[(0.0, 10.0)]);
+
+    // Mixed-sign zero End (`-0.0`) and Start (`+0.0`) at a shared vertex must still detect touch.
+    for x_left in [-0.0, 0.0] {
+        let touching_tip = Region2 {
+            outer: rectangle(-20.0, -20.0, 20.0, 20.0),
+            holes: vec![
+                polygon(&[(-10.0, 0.0), (x_left, 5.0), (-10.0, 10.0)]),
+                polygon(&[(0.0, 5.0), (10.0, 0.0), (10.0, 10.0)]),
+            ],
+        };
+        let err = PreparedRegion::new(&touching_tip, &mut Budget::default()).unwrap_err();
+        assert_eq!(err, Invalid("region boundaries touch or intersect"));
+    }
+
+    // Mixed-sign zero Vertical (`-0.0`) and Start (`+0.0`) at x = 0 must still detect touch.
+    for x_vert in [-0.0, 0.0] {
+        let touching_vertical = Region2 {
+            outer: rectangle(-20.0, -20.0, 20.0, 20.0),
+            holes: vec![
+                polygon(&[(-10.0, 0.0), (x_vert, 0.0), (x_vert, 10.0), (-10.0, 10.0)]),
+                polygon(&[(0.0, 5.0), (10.0, 2.0), (10.0, 8.0)]),
+            ],
+        };
+        let err = PreparedRegion::new(&touching_vertical, &mut Budget::default()).unwrap_err();
+        assert_eq!(err, Invalid("region boundaries touch or intersect"));
+    }
+}
+
+#[test]
+fn prepare_family_matches_line_by_line_clip_parameter_across_regions() {
+    use super::phase::Dyadic;
+
+    // Diverse regions exercising horizontal/vertical edges, holes, collinear shelves,
+    // ULP-perturbed corners, rotated polygons, and canonical circles.
+    let u_outer = polygon(&[
+        (0.0, 0.0),
+        (30.0, 0.0),
+        (30.0, 30.0),
+        (20.0, 30.0),
+        (20.0, 10.0),
+        (10.0, 10.0),
+        (10.0, 30.0),
+        (0.0, 30.0),
+    ]);
+    let cases = vec![
+        (
+            "perforated_plate",
+            perforated_plate(),
+            vec![
+                (0.0, Vec2::ZERO, 2.5),
+                (0.0, Vec2::ZERO, -2.5),
+                (FRAC_PI_4, Vec2::ZERO, 5.0),
+                (FRAC_PI_4, Vec2::ZERO, -5.0),
+                (FRAC_PI_2, p(3.0, -1.0), 3.0),
+            ],
+        ),
+        (
+            "concave_u_with_hole",
+            Region2 {
+                outer: u_outer,
+                holes: vec![rectangle(2.0, 15.0, 8.0, 25.0)],
+            },
+            vec![
+                (0.0, Vec2::ZERO, 5.0),
+                (0.0, Vec2::ZERO, -5.0),
+                (FRAC_PI_4, p(0.3, 0.0), 3.0),
+            ],
+        ),
+        (
+            "stepped_bore_wall",
+            Region2 {
+                outer: stepped_bore_wall(false),
+                holes: vec![],
+            },
+            vec![
+                (2.356194490192345, Vec2::ZERO, 1.5),
+                (2.356194490192345, Vec2::ZERO, -1.5),
+            ],
+        ),
+        (
+            "grid_of_octagonal_holes",
+            Region2 {
+                outer: rectangle(0.0, 0.0, 60.0, 60.0),
+                holes: (0..3)
+                    .flat_map(|r| {
+                        (0..3).map(move |c| {
+                            regular_polygon_hole(
+                                p(10.0 + f64::from(c) * 20.0, 10.0 + f64::from(r) * 20.0),
+                                4.0,
+                                8,
+                            )
+                        })
+                    })
+                    .collect(),
+            },
+            vec![
+                (FRAC_PI_4, p(0.3, 0.0), 2.5),
+                (FRAC_PI_4, p(0.3, 0.0), -2.5),
+                (0.37, p(-1.0, 2.0), 3.0),
+            ],
+        ),
+        (
+            "canonical_annulus",
+            Region2 {
+                outer: Loop2::circle(p(2.0, -1.0), 5.0),
+                holes: vec![Loop2::circle(p(2.0, -1.0), 3.0)],
+            },
+            vec![(0.0, Vec2::ZERO, 1.0), (FRAC_PI_4, p(0.2, 0.1), -1.0)],
+        ),
+    ];
+
+    for (name, region, families) in cases {
+        let prepared = PreparedRegion::new(&region, &mut Budget::default()).unwrap();
+        for (angle, origin, delta_y) in families {
+            let frame = Frame::new(origin, Vec2::from_angle(angle)).unwrap();
+            let mut fam_budget = Budget::default();
+            let mut ref_budget = Budget::default();
+            let mut prepared_family = prepared
+                .prepare_family(frame, delta_y > 0.0, &mut fam_budget)
+                .unwrap();
+            let ref_bounds = prepared.normal_bounds(&frame, &mut ref_budget).unwrap();
+            assert_eq!(
+                prepared_family.normal_bounds(),
+                ref_bounds,
+                "{name}: normal_bounds mismatch for angle={angle}, delta_y={delta_y}"
+            );
+            let (lo, hi) = ref_bounds;
+            let a = lo / delta_y;
+            let b = hi / delta_y;
+            let start = (a.min(b).floor() - 1.0) as i64;
+            let end = (a.max(b).ceil() + 1.0) as i64;
+            let spacing = Dyadic::from_f64(delta_y, &mut Budget::default()).unwrap();
+            for k in start..=end {
+                let offset = spacing
+                    .mul_index(k, &mut Budget::default())
+                    .unwrap()
+                    .param(&mut Budget::default())
+                    .unwrap();
+                let fam_res = prepared_family.clip_parameter(offset, &mut fam_budget);
+                let ref_res = prepared.clip_parameter(&frame, offset, &mut ref_budget);
+                match (fam_res, ref_res) {
+                    (Ok(fam_line), Ok(ref_line)) => {
+                        assert_eq!(
+                            fam_line.spans(),
+                            ref_line.spans(),
+                            "{name}: span mismatch at k={k}, angle={angle}, delta_y={delta_y}"
+                        );
+                    }
+                    (Err(fe), Err(re)) => {
+                        assert_eq!(
+                            fe, re,
+                            "{name}: error mismatch at k={k}, angle={angle}, delta_y={delta_y}"
+                        );
+                    }
+                    (fam_res, ref_res) => {
+                        panic!(
+                            "{name}: outcome mismatch at k={k}, angle={angle}, delta_y={delta_y}: family={fam_res:?} vs ref={ref_res:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
