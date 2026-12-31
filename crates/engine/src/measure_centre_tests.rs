@@ -2500,6 +2500,15 @@ fn sketch_curves_regions_slots_and_rings_draw_their_values() {
     let line = json!({"type": "sketch_curve", "id": line});
     let MeasureDrawing::Beside { from, to, out: None } = drawing(&s, &[&line], Reading::Length) else { panic!("beside the line") };
     assert!(joins(from, to, [0.0, -20.0, 0.0], [30.0, -20.0, 0.0]), "{from:?} {to:?}");
+    // A spline and a conic, whose Length rows Measure lists too: along the curve, end to end.
+    let spline = run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, -60], [10, -55], [20, -60]]}));
+    let conic = run(&mut s, "sketch.conic", json!({"start": [40, -60], "apex": [50, -40], "end": [60, -60], "rho": 0.5}));
+    for (made, from, to) in [(spline, 0.0, 20.0), (conic, 40.0, 60.0)] {
+        let curve = json!({"type": "sketch_curve", "id": made["curves"][0]});
+        let MeasureDrawing::Edges { lines, at } = drawing(&s, &[&curve], Reading::Length) else { panic!("along {made}") };
+        let [line] = lines.as_slice() else { panic!("{lines:?}") };
+        assert!(joins(line[0], line[line.len() - 1], [from, -60.0, 0.0], [to, -60.0, 0.0]) && line.contains(&at), "{line:?}");
+    }
     run(&mut s, "sketch.finish", json!({}));
     let st = s.model.state();
     let region = |area: f64| {
