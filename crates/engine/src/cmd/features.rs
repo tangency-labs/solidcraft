@@ -4689,6 +4689,20 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
             );
             meeting.push((*i, *dir));
         }
+        // How many edges leave the point, two that carry straight on counted as one.
+        let chains_leaving = |meeting: &[(usize, Option<Vec3>)]| {
+            let mut left: Vec<Option<Vec3>> = meeting.iter().map(|(_, dir)| *dir).collect();
+            let mut chains = 0usize;
+            while let Some(dir) = left.pop() {
+                chains += 1;
+                if let Some(dir) = dir
+                    && let Some(j) = left.iter().position(|o| o.is_some_and(|other| other.dot(dir) < -0.7))
+                {
+                    left.swap_remove(j);
+                }
+            }
+            chains
+        };
         let mut chains = chains_leaving(&meeting);
         // The display mesh told the tangent joins by its facets' normals, which a face a fraction
         // of a micrometre wide does not give: ask the exact faces before refusing (#33718).
@@ -4822,21 +4836,6 @@ fn tell_moved_picks(reply: &mut Value, moved: &[MovedPick], picked: usize) {
     if let Some(reply) = reply.as_object_mut() {
         reply.insert("warning".into(), Value::String(warning));
     }
-}
-
-/// How many edges leave a point where `meeting` meet, two that carry straight on counted as one.
-fn chains_leaving(meeting: &[(usize, Option<Vec3>)]) -> usize {
-    let mut left: Vec<Option<Vec3>> = meeting.iter().map(|(_, dir)| *dir).collect();
-    let mut chains = 0usize;
-    while let Some(dir) = left.pop() {
-        chains += 1;
-        if let Some(dir) = dir
-            && let Some(j) = left.iter().position(|o| o.is_some_and(|other| other.dot(dir) < -0.7))
-        {
-            left.swap_remove(j);
-        }
-    }
-    chains
 }
 
 /// The middle of edge `i` of `b` on its exact curve.
