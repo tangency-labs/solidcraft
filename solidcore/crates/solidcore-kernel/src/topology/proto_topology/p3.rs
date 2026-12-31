@@ -176,7 +176,6 @@ use crate::math::{max2, min2, Point2, Point3, Vec3, BIG_DOUBLE, EFF_ZERO};
 use crate::nurbs::b_spline_curve::p2::BoundingBoxRequest;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::knots::Side;
-use crate::nurbs::math::gamma;
 use crate::query::face::p2 as face_p2;
 use crate::surface::implicit::AnalyticSupport;
 use crate::surface::surface::p6::COINCIDENT_TANGENT_SINE;
@@ -4529,14 +4528,7 @@ fn line_edge_feet<O: ClassObject>(
     // (a NaN share stays one, and is within nothing)
     Ok(Some(points.map(|p| {
         let share = (p - start).dot(along) / square;
-        let share = if share < 0.0 {
-            0.0
-        } else if share > 1.0 {
-            1.0
-        } else {
-            share
-        };
-        start + along * share
+        start + along * share.clamp(0.0, 1.0)
     })))
 }
 
@@ -4572,6 +4564,7 @@ impl FlatFace {
     /// rounds by `γ_1` and the dot product by `γ_3` of its length per component, and the normal is
     /// unit within `γ_8`: all are added to the distance. A value that is not finite is not within.
     fn within(&self, p: Point3, reach: f64) -> bool {
+        use crate::nurbs::math::gamma;
         let w = p - self.origin;
         let rounding = gamma(16) * (p.length() + self.origin.length() + w.length());
         w.dot(self.unit_normal).abs() * (1.0 + gamma(8)) + 2.0 * rounding <= reach
