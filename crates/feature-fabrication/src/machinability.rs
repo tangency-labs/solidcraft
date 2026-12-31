@@ -201,7 +201,7 @@ struct Slab {
 
 /// How a face turns toward or away from a direction.
 #[derive(Clone, Copy)]
-enum Skin {
+pub(crate) enum Skin {
     /// A plane: its outward unit normal.
     Plane(Vec3),
     /// A cylinder: a point and unit direction of its axis, its radius, and `1` where the
@@ -223,7 +223,7 @@ impl Skin {
 }
 
 /// The skin of a face on `surface` that its shell uses along its natural normal when `forward`.
-fn skin_of(surface: &Surface, forward: bool) -> Option<Skin> {
+pub(crate) fn skin_of(surface: &Surface, forward: bool) -> Option<Skin> {
     if let Surface::Cylinder { frame, radius } = surface {
         let (origin, axis) = frame_axis(frame)?;
         if !(radius.is_finite() && *radius > 0.0) {

@@ -388,6 +388,7 @@ mod free_occurrences;
 mod gear_profile;
 mod gears;
 mod generator;
+mod groove_insert;
 mod hole_callout;
 pub(crate) mod inspect;
 mod intended_contacts;
@@ -1167,6 +1168,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(hole_stacks::COMMANDS.iter());
     v.extend(loft_handles::COMMANDS.iter());
     v.extend(holes::COMMANDS.iter());
+    v.extend(groove_insert::COMMANDS.iter());
     v.extend(machinability::COMMANDS.iter());
     v.extend(undercuts::COMMANDS.iter());
     v.extend(fastener_rationalize::COMMANDS.iter());
