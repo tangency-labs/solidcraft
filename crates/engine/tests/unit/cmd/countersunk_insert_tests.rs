@@ -151,3 +151,23 @@ fn a_cap_screw_or_nut_picked_anywhere_on_a_cone_sits_on_its_outer_rim_facing_out
         }
     }
 }
+
+/// One hole named twice in one `at` list, on a cone and on the bore's wall at that end, takes one
+/// part either way round: the seat on the cone's outer rim holds the cone's own stretch of the
+/// axis, which meets the bore's. The cones at the two ends of the hole, with the bore between them,
+/// take one part each.
+#[test]
+fn a_hole_named_on_its_cone_and_on_its_bore_takes_one_part_and_each_end_its_own() {
+    // Halfway up each cone (r = 4.8), and on the bore (r = 3.3) at z = 12 and z = 5, off the seams.
+    let (top, bottom) = ([22.88, 18.84, 18.5], [22.88, 18.84, 1.5]);
+    let (bore_high, bore_low) = ([21.98, 17.64, 12.0], [21.98, 17.64, 5.0]);
+    for chamfer in [true, false] {
+        let base = opened_plate(chamfer);
+        for (at, parts) in [(vec![top, bore_high], 1), (vec![bore_high, top], 1), (vec![bottom, bore_low], 1), (vec![top, bottom], 2)] {
+            let mut s = base.scratch();
+            let r = run(&mut s, "parts.insert", json!({"family": "hex_nut", "size": "M6", "at": at, "name": "Nut"}));
+            let placed = r["occurrences"].as_array().map_or(0, Vec::len);
+            assert_eq!(placed, parts, "{at:?}, chamfer {chamfer}: {r}");
+        }
+    }
+}

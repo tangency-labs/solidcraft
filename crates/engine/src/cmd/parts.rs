@@ -4246,7 +4246,11 @@ fn countersink_mouth_in(scene: Option<&HoleScene>, a: Vec3) -> Option<(HoleWall,
             let Some((cone, _)) = solidcraft_kernel::cone_face(&b.body, face) else { continue };
             let out = Vec3::from(cone.axis);
             let centre = cone.axis_point + out * cone.end;
-            let wall = HoleWall { at: centre, seat: centre, axis: Some(out), ends: None, open: true, radius: 0.0, face: None, flat_support: None };
+            // The cone's own stretch of the axis, from its narrow rim (the bore's end) to its wide one:
+            // a pick on the bore's wall names the same hole, one on the cone at the hole's other end does not
+            // ([`HoleWall::same_hole`]).
+            let ends = Some([cone.axis_point + out * cone.start, centre]);
+            let wall = HoleWall { at: centre, seat: centre, axis: Some(out), ends, open: true, radius: 0.0, face: None, flat_support: None };
             hits.push((dist, wall, body_paths.get(&b.name).cloned().unwrap_or_default()));
         }
     }
