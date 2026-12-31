@@ -901,6 +901,12 @@ pub fn rename_references<'a>(s: &str, lookup: &dyn Fn(&str) -> Option<&'a str>) 
     rename_where(s, lookup, is_reference)
 }
 
+/// [`rename_references`], or `None` where the result would be longer than `longest` bytes. It is
+/// given up as soon as that shows, so no longer text is ever built.
+pub fn rename_references_within<'a>(s: &str, lookup: &dyn Fn(&str) -> Option<&'a str>, longest: usize) -> Option<String> {
+    rename_where_within(s, lookup, is_reference, longest)
+}
+
 /// Render a diagnostic formula with its parameter names replaced. A definition or point
 /// member has additional user text, and an unknown function name is not safe to share.
 pub fn share_formula(s: &str, mut replace: impl FnMut(&str) -> String) -> Option<String> {
@@ -935,7 +941,18 @@ pub fn rename_word(s: &str, old: &str, new: &str) -> String {
 
 /// `s` with each identifier `old` that `rename` (tokens, its index, `old`) picks replaced by `new`.
 fn rename_where<'a>(s: &str, lookup: &dyn Fn(&str) -> Option<&'a str>, rename: impl Fn(&[Tok], usize, &str) -> bool) -> String {
-    let Ok(spans) = lex_spans(s) else { return s.to_string() };
+    rename_where_within(s, lookup, rename, usize::MAX).unwrap_or_else(|| s.to_string())
+}
+
+/// [`rename_where`], or `None` where the result would be longer than `longest` bytes.
+fn rename_where_within<'a>(
+    s: &str,
+    lookup: &dyn Fn(&str) -> Option<&'a str>,
+    rename: impl Fn(&[Tok], usize, &str) -> bool,
+    longest: usize,
+) -> Option<String> {
+    let fits = |len: usize| len <= longest;
+    let Ok(spans) = lex_spans(s) else { return fits(s.len()).then(|| s.to_string()) };
     let toks: Vec<Tok> = spans.iter().map(|(t, _, _)| t.clone()).collect();
     let mut out = String::with_capacity(s.len());
     let mut last = 0;
@@ -951,12 +968,15 @@ fn rename_where<'a>(s: &str, lookup: &dyn Fn(&str) -> Option<&'a str>, rename: i
             if after_number && joins_number(new, s.get(*a..*b).unwrap_or_default(), s.get(*b..).unwrap_or_default()) {
                 out.push(' ');
             }
+            if !fits(out.len().saturating_add(new.len())) {
+                return None;
+            }
             out.push_str(new);
             last = *b;
         }
     }
     out.push_str(s.get(last..).unwrap_or_default());
-    out
+    fits(out.len()).then_some(out)
 }
 
 /// Whether the name `new`, written where `old` was straight after a number and before `rest`,
@@ -3254,6 +3274,17 @@ mod tests {
         for bad in ["servo.", "servo..width", ".servo.width", "servo.missing"] {
             assert!(eval_with(bad, &|_| Err(DocError::Expr("unknown".into()))).is_err());
         }
+    }
+
+    /// The length asked for is the result's, to the byte, and a text left as it is counts too.
+    #[test]
+    fn a_rename_that_grows_past_the_length_given_is_none() {
+        let within = |s: &str, longest| rename_references_within(s, &|name| (name == "a").then_some("width"), longest);
+        assert_eq!(within("a + 2a", 14).as_deref(), Some("width + 2width"));
+        assert_eq!(within("a + 2a", 13), None);
+        assert_eq!(within("a + 1", 8), None, "what follows the last name counts");
+        assert_eq!((within("b", 1).as_deref(), within("bb", 1)), (Some("b"), None));
+        assert_eq!((within("1 $ a", 5).as_deref(), within("1 $ a", 4)), (Some("1 $ a"), None), "text that doesn't lex is kept");
     }
 
     #[test]

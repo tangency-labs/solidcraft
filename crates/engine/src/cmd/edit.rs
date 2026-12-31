@@ -6061,15 +6061,16 @@ fn distances_read_anew(doc: &Document, old: &Feature, kept: &[Option<usize>]) ->
 
 /// `own` with the names in `anew` ([`distances_read_anew`]) replaced, also those in what one was replaced by.
 fn read_anew(own: &solidcraft_doc::Expr, anew: &HashMap<String, String>) -> solidcraft_doc::Expr {
-    // Distances that each read the one before twice double in length each time: one longer than this
-    // keeps the name, and the edit is refused for it.
+    // Distances that each read the one before twice double in length each time: one that would be longer
+    // than this stays as it is, with the name in it, and the edit is refused for that name.
     const LONGEST: usize = 10_000;
     let mut read = own.to_string();
     for _ in 0..anew.len() {
-        if read.len() > LONGEST || !solidcraft_doc::expr::references(&read).iter().any(|name| anew.contains_key(name)) {
+        if !solidcraft_doc::expr::references(&read).iter().any(|name| anew.contains_key(name)) {
             break;
         }
-        read = solidcraft_doc::expr::rename_references(&read, &|name| anew.get(name).map(String::as_str));
+        let Some(next) = solidcraft_doc::expr::rename_references_within(&read, &|name| anew.get(name).map(String::as_str), LONGEST) else { break };
+        read = next;
     }
     read.into()
 }

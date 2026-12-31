@@ -9428,3 +9428,26 @@ fn an_edit_that_gives_no_input_names_leaves_each_reader_on_its_edge() {
     run(&mut s, "timeline.edit", json!({"feature": "Bands", "set": {"edges": edges}}));
     assert_eq!(param(&mut s, "reader"), 20.0, "{:?}", segment_names(&mut s));
 }
+
+/// Distances of a Surface Offset written into the ones that read them come to 10,000 characters at
+/// most. One that would be a character longer is left with the name, which the edit is then refused
+/// for, and no longer text is built on the way: ten names that each stand for the next one eight
+/// times over would come to 8^10 of them.
+#[test]
+fn a_distance_read_anew_is_never_longer_than_the_limit() {
+    use std::collections::HashMap;
+
+    let read = |own: &str, anew: &HashMap<String, String>| super::read_anew(&own.into(), anew).to_string();
+    let digits = |n: usize| HashMap::from([("a".to_string(), "1".repeat(n))]);
+    assert_eq!(read("a", &digits(10_000)), "1".repeat(10_000));
+    assert_eq!(read("a", &digits(10_001)), "a");
+    // one name read twice in one round
+    assert_eq!(read("a+ a", &digits(4_999)).len(), 10_000);
+    assert_eq!(read("a + a", &digits(4_999)), "a + a");
+
+    let next = |i: usize| vec![format!("d{}", i + 1); 8].join("+");
+    let chain: HashMap<String, String> = (0..10).map(|i| (format!("d{i}"), next(i))).collect();
+    let got = read("d0", &chain);
+    // 8 names after a round, then 64 and 512; the 4,096 of the next would be over the limit
+    assert_eq!((got.len(), got.matches("d3").count()), (512 * 3 - 1, 512), "{got}");
+}
