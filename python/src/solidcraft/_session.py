@@ -109,13 +109,18 @@ class Session(Tools):
         return out
 
     def _inertia(self) -> dict[str, list]:
-        """Each body's inertia tensor, for the names one placement only has."""
+        """Each body's inertia per unit mass, for the names one placement only has."""
         try:
             rows = self._command("component.properties", {"component": "root"}, {}).get("bodies", [])
         except (SolidCraftError, AttributeError):
             return {}
         names = [b.get("name") for b in rows]
-        return {b["name"]: b["inertia_g_mm2"] for b in rows if b.get("inertia_g_mm2") and names.count(b.get("name")) == 1}
+        # The tensor scales with the mass, which a material or ``body.mass`` changes without moving anything.
+        return {
+            b["name"]: [[x / b["mass_g"] for x in row] for row in b["inertia_g_mm2"]]
+            for b in rows
+            if b.get("inertia_g_mm2") and b.get("mass_g") and names.count(b.get("name")) == 1
+        }
 
     def mark(self) -> None:
         """Start :meth:`changes` from now."""

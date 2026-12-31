@@ -218,6 +218,10 @@ def test_changes_reports_holes_moved_apart_symmetrically(d):
     d.mark()
     d.cmd.parameters.change(name="s", expression="13 mm * 2")
     assert d.changes().startswith("no geometry changed"), d.changes()
+    # A mass of its own scales the inertia and moves nothing.
+    d.mark()
+    d.cmd.body.mass(body="Plate", mass=2.0)
+    assert d.changes().startswith("no geometry changed"), d.changes()
 
 
 def test_changes_compares_centres_of_mass_before_rounding_them():
