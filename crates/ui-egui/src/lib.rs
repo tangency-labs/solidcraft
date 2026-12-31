@@ -8754,6 +8754,7 @@ const STARTED_WITH_VALUES: &[&str] = &[
     "view.scale_bar",
     "view.set_home",
     "view.shots_strip",
+    "weld.part.edit",
     "weld.rename",
 ];
 
