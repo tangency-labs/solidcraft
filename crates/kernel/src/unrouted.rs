@@ -1202,11 +1202,14 @@ mod tests {
         assert!((report.movement - 0.5).abs() < 1e-9 && report.energy_before > 1e-3 && report.energy_after < 1e-12, "{report:?}");
         out.push(("fair", 150.0, [2, 1], faired));
 
-        // A 10 mm square 2 mm beside another, and a 3 x 10 strip on its far side. Matched, the
-        // square reaches over the gap to the other one's edge at x = 0: 12 x 10.
+        // A 10 mm square 2 mm beside another, and a wall 3 high standing on its far side. Matched, the
+        // square reaches over the gap to the other one's edge at x = 0: 12 x 10. The wall stays, or not.
         let target = given(&|| flat([-10.0, 0.0], [0.0, 10.0], 0.0));
         let strip = given(&|| {
-            crate::stitch(&[&flat([2.0, 0.0], [12.0, 10.0], 0.0), &flat([12.0, 0.0], [15.0, 10.0], 0.0)], 1e-6).expect("two squares, sewn")
+            let at = solidcraft_kernel_api::record::Vec2::new;
+            let foot = vec![Seg2::Line { a: at(12.0, 0.0), b: at(12.0, 10.0) }];
+            let wall = crate::extrude_sheet(&Plane::XY, &[foot], 0.0, 3.0).expect("a wall");
+            crate::stitch(&[&flat([2.0, 0.0], [12.0, 10.0], 0.0), &wall], 1e-6).expect("the square and the wall, sewn")
         });
         let (on, edge) = ([v(7.0, 5.0, 0.0)], [v(0.0, 5.0, 0.0)]);
         for (what, keep_others, by_hand, faces) in [("match", true, 150.0, [2, 1]), ("match, its face alone", false, 120.0, [1, 1])] {
