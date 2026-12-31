@@ -2639,6 +2639,26 @@ fn a_kept_mass_in_use_follows_the_placements_a_configuration_leaves_out() {
     assert_total(&mut s, 125.6);
 }
 
+/// What uses a kept surface area, volume or centre of bodies says so once one of them is left out of
+/// the mass, instead of keeping the number it had.
+#[test]
+fn a_kept_value_in_use_has_no_number_once_its_body_is_left_out() {
+    for (value, one) in [("surface_area", "1 mm"), ("volume", "1 mm^2"), ("center_of_volume", "1")] {
+        let mut s = two_blocks();
+        let both = json!([{"type": "body", "body": "Lower"}, {"type": "body", "body": "Upper"}]);
+        run(&mut s, "measurement.add", json!({"name": "Both", "value": value, "items": both}));
+        let name = if value == "center_of_volume" { "Both.z" } else { "Both" };
+        let gauge = json!({"length": format!("{name} / ({one})"), "width": 5, "height": 5, "corner": [0, -20, 0], "operation": "new_body", "body_name": "Gauge", "name": "Gauge"});
+        run(&mut s, "solid.box", gauge);
+        assert_eq!(errors(&s), Vec::<String>::new(), "{value}");
+        run(&mut s, "body.mass", json!({"bodies": ["Upper"], "include": false}));
+        let e = errors(&s).join("\n");
+        assert!(e.starts_with("Gauge: ") && e.contains("left out of the mass"), "{value}: {e:?}, {:?}", kept(&mut s)[0]);
+        run(&mut s, "body.mass", json!({"bodies": ["Upper"], "include": true}));
+        assert_eq!(errors(&s), Vec::<String>::new(), "{value}");
+    }
+}
+
 /// Two blocks of one component, one of them moved and turned in it, as an import or an older design
 /// has them: 10 mm apart where the design shows them, and so they are for a parameter. As they were
 /// made the two faces meet.
@@ -2774,4 +2794,26 @@ fn an_inertia_about_a_construction_axis_is_measured_after_the_axis() {
     let row = run(&mut s, "measurement.add", given);
     assert_eq!(row["parameter"]["after"], "Spin", "{row}");
     run(&mut s, "timeline.edit", json!({"feature": "Post", "set": {"height": "J / (1 g*mm)"}}));
+}
+
+/// A text can show a coordinate of a kept centre, each of the three, and follows it and its name. The
+/// coordinate of anything else stays the text that was typed.
+#[test]
+fn a_text_shows_the_coordinates_of_a_kept_centre() {
+    let mut s = two_blocks();
+    run(&mut s, "measurement.add", json!({"name": "Balance", "value": "center_of_volume", "items": [{"type": "component"}]}));
+    let words = |s: &Session, name: &str| s.doc.text_value(name, &s.doc.param_values().0).unwrap();
+    for (name, text) in
+        [("across", "'X ' + Balance.x"), ("deep", "'Y ' + number(Balance.y, 1)"), ("high", "'Z ' + Balance.z"), ("typed", "'P ' + p1.x")]
+    {
+        s.doc_mut().set_text_param(name, text, None).unwrap();
+    }
+    s.refresh();
+    let all = |s: &Session| ["across", "deep", "high", "typed"].map(|name| words(s, name));
+    assert_eq!(all(&s), ["X 20 mm", "Y 10.0", "Z 10 mm", "'P ' + p1.x"]);
+    run(&mut s, "parameters.change", json!({"name": "long", "expression": "60 mm"}));
+    assert_eq!(all(&s)[0], "X 30 mm");
+    run(&mut s, "parameters.rename", json!({"name": "Balance", "new_name": "Mid"}));
+    assert_eq!(all(&s), ["X 30 mm", "Y 10.0", "Z 10 mm", "'P ' + p1.x"]);
+    assert_eq!(s.doc.text_param("across").unwrap().text, "'X ' + Mid.x");
 }

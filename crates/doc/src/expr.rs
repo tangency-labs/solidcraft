@@ -965,23 +965,20 @@ fn rename_where<'a>(s: &str, lookup: &dyn Fn(&str) -> Option<&'a str>, rename: i
     for (i, (t, a, b)) in spans.iter().enumerate() {
         // A name with dots is renamed whole, or not at all.
         let member = member_name(&toks, i).and_then(|(name, end)| Some((lookup(&name)?, spans.get(end - 1)?.2)));
-        if let Some((new, end)) = member {
-            out.push_str(s.get(last..*a).unwrap_or_default());
-            out.push_str(new);
-            last = end;
-        } else if let Tok::Id(id) = t
-            && let Some(new) = lookup(id)
-            && rename(toks.as_slice(), i, id.as_str())
-        {
+        let renamed = member.or_else(|| match t {
+            Tok::Id(id) => lookup(id).filter(|_| rename(toks.as_slice(), i, id.as_str())).map(|new| (new, *b)),
+            _ => None,
+        });
+        if let Some((new, b)) = renamed {
             out.push_str(s.get(last..*a).unwrap_or_default());
             // Written straight after a number, a name that starts like an exponent would join it:
             // `2x` with `x` renamed to `e3` would read as 2000. A space keeps the product.
             let after_number = i.checked_sub(1).and_then(|k| spans.get(k)).is_some_and(|(t, _, end)| matches!(t, Tok::Num(_)) && end == a);
-            if after_number && joins_number(new, s.get(*a..*b).unwrap_or_default(), s.get(*b..).unwrap_or_default()) {
+            if after_number && joins_number(new, s.get(*a..b).unwrap_or_default(), s.get(b..).unwrap_or_default()) {
                 out.push(' ');
             }
             out.push_str(new);
-            last = *b;
+            last = b;
         }
     }
     out.push_str(s.get(last..).unwrap_or_default());
@@ -1170,7 +1167,13 @@ pub(crate) fn is_name_shaped(s: &str) -> bool {
 /// The spelling of a parameter path. No parameter takes the two coordinate suffixes, independent
 /// of the contents of a design: they belong to sketch points, and to the centres kept with it.
 pub(crate) fn parameter_path(s: &str) -> bool {
-    !s.ends_with(".x") && !s.ends_with(".y") && s.split('.').all(is_name_shaped)
+    !s.ends_with(".x") && !s.ends_with(".y") && is_dotted_name(s)
+}
+
+/// The spelling of a name in an expression: a parameter's path, or that of a coordinate or a number
+/// of a kept measurement (`Balance.x`).
+pub(crate) fn is_dotted_name(s: &str) -> bool {
+    s.split('.').all(is_name_shaped)
 }
 
 /// A value typed as a definition, `name = expression` (or `#name = expression`, #2371): the name
@@ -3158,6 +3161,10 @@ mod tests {
     #[test]
     fn a_rename_keeps_the_new_name_apart_from_the_number_before_it() {
         assert_eq!(rename_reference("2x", "x", "e3"), "2 e3");
+        // A coordinate goes with its measurement, whole.
+        let centre = |to: &'static str| move |name: &str| (name == "Balance.x").then_some(to);
+        assert_eq!(rename_references("2Balance.x + 1", &centre("e3.x")), "2 e3.x + 1");
+        assert_eq!(rename_references("2Balance.x + Balance.x", &centre("Mid.x")), "2Mid.x + Mid.x");
         assert_eq!(rename_reference("2x + 1.5x", "x", "E3"), "2 E3 + 1.5 E3");
         assert_eq!(rename_reference("2x+1", "x", "e"), "2 e+1");
         assert_eq!(rename_reference("2 1/8x-1", "x", "e"), "2 1/8 e-1");

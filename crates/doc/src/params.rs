@@ -3006,15 +3006,15 @@ impl Document {
     /// dimension, favourite and comment that refers to it follows. Returns how many
     /// references were updated.
     pub fn rename_param(&mut self, old: &str, new: &str) -> Result<usize> {
-        // A newer feature input is restored verbatim on save. Renaming a parameter
-        // it uses would leave a dangling reference or silently bind it to a reused name.
-        if old != new.trim()
-            && let Some(feature) = self.unread_input_feature(old)
-        {
-            return Err(DocError::Invalid(format!("update SolidCraft before renaming `{old}`: an unread input of feature `{feature}` may use it")));
-        }
         let (old, new) = self.measured_stems(old, new);
         let pairs = self.renamed_names(&old, &new);
+        // A newer feature input is restored verbatim on save. Renaming a parameter
+        // it uses would leave a dangling reference or silently bind it to a reused name.
+        if old != new
+            && let Some((name, feature)) = pairs.iter().find_map(|(name, _)| Some((name, self.unread_input_feature(name)?)))
+        {
+            return Err(DocError::Invalid(format!("update SolidCraft before renaming `{name}`: an unread input of feature `{feature}` may use it")));
+        }
         self.rename_param_with(&old, &new, &|e| expr::rename_references(e, &|name| renamed_to(&pairs, name)))
     }
 

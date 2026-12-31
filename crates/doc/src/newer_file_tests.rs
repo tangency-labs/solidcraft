@@ -383,3 +383,36 @@ fn an_unknown_equation_field_stays_with_its_curve_when_the_list_moves() {
         assert_eq!(later(&opened), [(second, Value::Null), (first, json!("in"))], "{tag}, {others} other curves");
     }
 }
+
+/// An input this version can't read keeps the names it was saved with, so a kept centre whose
+/// coordinate it uses can't be renamed, by any of its names (#44982). One it doesn't use can.
+#[test]
+fn a_kept_centre_an_unread_input_uses_keeps_its_name() {
+    let mut original = design();
+    let pad = original.features[1].id;
+    for (n, name) in ["Balance", "Other"].into_iter().enumerate() {
+        original.measurements.push(crate::measurements::KeptMeasurement {
+            id: crate::ids::ObjectId::numbered(900 + n as u64),
+            name: name.into(),
+            value: "center_of_mass".into(),
+            items: vec![crate::measurements::MeasuredItem { kind: "component".into(), ..Default::default() }],
+            about: None,
+            param: Some(name.into()),
+            after: Some(pad),
+            show_callout: false,
+            callout_position: None,
+        });
+    }
+    let mut file = saved(&original);
+    file["format"] = json!(newer());
+    file["features"][1]["future_input"] = json!("Balance.y / 2");
+    let mut opened = Document::from_json(&file.to_string()).unwrap();
+    let before = opened.to_json();
+    for (old, new) in [("Balance", "Centre"), ("Balance.x", "Centre.x"), ("Balance.y", "Centre.y")] {
+        let e = opened.rename_param(old, new).unwrap_err().to_string();
+        assert!(e.contains("unread input of feature `Pad`"), "{old}: {e}");
+    }
+    assert_eq!(opened.to_json(), before);
+    opened.rename_param("Other.x", "Second.x").unwrap();
+    assert_eq!(opened.measurements[1].param.as_deref(), Some("Second"));
+}

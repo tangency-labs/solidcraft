@@ -263,10 +263,10 @@ impl KeptMeasurement {
         rest.is_empty() || rest.strip_prefix('.').is_some_and(|part| self.parts().iter().any(|(p, _)| *p == part))
     }
 
-    /// Whether what its bodies weigh, or the components placed in what it measures, changes it.
+    /// Whether what its bodies weigh, whether they are left out of the mass, or the components
+    /// placed in what it measures, changes it.
     pub(crate) fn weighs(&self) -> bool {
-        let physical = matches!(self.value.as_str(), "mass" | "center_of_mass" | "inertia" | "principal_moments" | "radii_of_gyration");
-        physical || self.items.iter().any(|i| i.kind == "component")
+        crate::measured_mass::is_physical(&self.value, &self.items) || self.items.iter().any(|i| i.kind == "component")
     }
 
     /// Take the fixed point or axis its inertia is about along with the item measured first, whose

@@ -221,7 +221,8 @@ fn terms(s: &str) -> Result<Vec<(Term, usize, usize)>> {
             let start = i;
             i = word_end(&cs, i);
             let word = s.get(at(start)..at(i)).unwrap_or_default().to_string();
-            if !crate::expr::parameter_path(&word) {
+            // (a coordinate is one of a kept centre: `builds_text` asks the design)
+            if !crate::expr::is_dotted_name(&word) {
                 return Err(DocError::Expr(format!("invalid text parameter path `{word}`")));
             }
             let open = skip_blanks(&cs, i);
@@ -308,7 +309,7 @@ fn number_call(s: &str, cs: &[(usize, char)], i: usize) -> Result<(Term, usize)>
     if !cs.get(i).is_some_and(|x| x.1 == ')') {
         return Err(usage());
     }
-    let bare = !crate::expr::CONSTANTS.contains(&arg.as_str()) && crate::expr::parameter_path(&arg);
+    let bare = !crate::expr::CONSTANTS.contains(&arg.as_str()) && crate::expr::is_dotted_name(&arg);
     let at = (at(first), at(last));
     let term = if bare { Term::Number { name: arg, at, decimals } } else { Term::NumberExpr { expr: arg, at, decimals } };
     Ok((term, i + 1))
