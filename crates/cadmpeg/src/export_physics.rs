@@ -46,7 +46,8 @@ use cadmpeg_ir::design::dimension::Dimension;
 use cadmpeg_ir::design::feature::{Feature, FeatureDefinition, FeatureOperation};
 use cadmpeg_ir::design::ids::FeatureId;
 use cadmpeg_ir::design::ops::shared::{
-    AxisLimits, Bounds, Coupling as Coupled, Joint as DesignJoint, JointConnector, JointKind as DesignKind, JointMotion, JointOffset,
+    AxisLimits, Bounds, Coupling as Coupled, DriveAxis, DriveMode, Joint as DesignJoint, JointConnector, JointDrive, JointKind as DesignKind,
+    JointMotion, JointOffset,
 };
 use cadmpeg_ir::design::selection::{Anchor, Members, OccurrencePath, PathStep, PickContext, PickTarget, Picked, Picks, Selection, StepRef};
 use cadmpeg_ir::design::units::Quantity;
@@ -58,7 +59,7 @@ use cadmpeg_ir::references::InstanceTarget;
 use cadmpeg_ir::scalar::{Angle, FiniteReal, Length, NonNegativeReal, PositiveReal};
 use cadmpeg_ir::transform::Transform;
 use cadmpeg_ir::units::{FinitePoint3, UnitVector3};
-use solidcraft_doc::joints::{Coupling, Joint, JointKind, MotionLink};
+use solidcraft_doc::joints::{Coupling, Joint, JointDynamics, JointKind, MotionLink};
 use solidcraft_doc::{IDENTITY, Mat};
 
 use crate::{BodyMass, CouplingForm, ExportPhysics, ExportPlacement, Side, Simulation};
@@ -75,7 +76,20 @@ pub(crate) struct Physics {
     /// Solver settings: the mimic constraints, each as PhysX's and, between joints of one kind, as
     /// Newton's with MuJoCo's equality parameters.
     pub settings: Vec<SolverSettings>,
+    /// The design's joints written.
+    pub written: Vec<Written>,
     pub warnings: Vec<String>,
+}
+
+/// A joint of the design that was written.
+pub(crate) struct Written {
+    /// The design's joint.
+    pub joint: u64,
+    pub feature: FeatureId,
+    /// The joint its limits come from through a motion link, when it saves none.
+    pub limits_from: Option<u64>,
+    /// A motion link that was written, as a mimic or a coupling joint, drives it.
+    pub linked: bool,
 }
 
 /// An id of this design's model, as [`crate::export_build`] makes them.
@@ -154,6 +168,108 @@ fn motion(motion: JointMotion, limits: Vec<AxisLimits>) -> DesignKind {
     DesignKind::Motion { motion, axes: None, offset: JointOffset { x: None, y: None, z: None, angle: None }, limits, drives: Vec::new() }
 }
 
+/// The CADIR drive of a revolute (`turns`) or slider joint's saved dynamics `d`, in canonical
+/// units (mm, kg, rad, s) from SI: its output is limited by the joint's effort.
+fn drive(d: &JointDynamics, turns: bool) -> Option<JointDrive> {
+    let saved = d.drive?;
+    // Torques and their gains carry m², forces m, positions m: canonical mm.
+    let (gain, force, position) = if turns { (1e6, 1e6, 1.0) } else { (1.0, 1e3, 1e3) };
+    let axis = if turns { DriveAxis::Rotation { axis: FrameAxis::Z } } else { DriveAxis::Translation { axis: FrameAxis::Z } };
+    Some(JointDrive {
+        axis,
+        mode: DriveMode::Force,
+        target_position: FiniteReal::new(saved.target * position),
+        target_velocity: None,
+        stiffness: NonNegativeReal::new(saved.stiffness * gain),
+        damping: NonNegativeReal::new(saved.damping * gain),
+        max_force: d.effort.and_then(|e| NonNegativeReal::new(e * force)),
+    })
+}
+
+/// The solver settings of a revolute (`turns`) or slider joint's saved dynamics `d` on its written
+/// joint `joint`, in canonical units from SI: `PhysxJointAPI`'s armature and speed limit, and the
+/// saved friction (a torque or a force) as `PhysxJointAxisAPI`'s static and dynamic friction
+/// effort, which carry an effort, unlike `PhysxJointAPI`'s friction coefficient; and the same
+/// with the passive damping as Newton's `NewtonJointAPI`, which Newton reads in place of PhysX's
+/// attributes. Empty when it saves none of them.
+fn joint_settings(key: usize, joint: &FeatureId, d: &JointDynamics, turns: bool) -> Result<Vec<SolverSettings>, String> {
+    let real = |value: f64, dimension: Quantity| FiniteReal::new(value).map(|value| SolverValue::Real { value, dimension });
+    let (armature, speed, friction, damping) = if turns {
+        (
+            d.armature.and_then(|a| real(a * 1e6, Quantity::of(2, 1, 0, 0))),
+            d.velocity.and_then(|v| real(v, Quantity::of(0, 0, 1, -1))),
+            d.friction.and_then(|f| real(f * 1e6, Quantity::of(2, 1, 0, -2))),
+            d.damping.and_then(|c| real(c * 1e6, Quantity::of(2, 1, -1, -1))),
+        )
+    } else {
+        (
+            d.armature.and_then(|a| real(a, Quantity::of(0, 1, 0, 0))),
+            d.velocity.and_then(|v| real(v * 1e3, Quantity::of(1, 0, 0, -1))),
+            d.friction.and_then(|f| real(f * 1e3, Quantity::of(1, 1, 0, -2))),
+            d.damping.and_then(|c| real(c, Quantity::of(0, 1, 0, -1))),
+        )
+    };
+    let newton = vec![
+        ("newton:armature".to_owned(), armature.clone()),
+        ("newton:damping".to_owned(), damping),
+        ("newton:friction".to_owned(), friction.clone()),
+        ("newton:velocityLimit".to_owned(), speed.clone()),
+    ];
+    let values = |pairs: Vec<(String, Option<SolverValue>)>| -> BTreeMap<String, SolverValue> {
+        pairs.into_iter().filter_map(|(k, v)| Some((k, v?))).collect()
+    };
+    let target = InstanceTarget::new(SolverTarget::Joint { joint: joint.clone() });
+    let mut out = Vec::new();
+    let joint_values = values(vec![("physxJoint:armature".into(), armature), ("physxJoint:maxJointVelocity".into(), speed)]);
+    if !joint_values.is_empty() {
+        out.push(SolverSettings {
+            id: id::<SolverSettingsId>("joint-settings", key)?,
+            solver: "physx".into(),
+            schema: "PhysxJointAPI".into(),
+            target: target.clone(),
+            values: joint_values,
+        });
+    }
+    let axis = if turns { "angular" } else { "linear" };
+    let axis_values = values(vec![
+        (format!("physxJointAxis:{axis}:staticFrictionEffort"), friction.clone()),
+        (format!("physxJointAxis:{axis}:dynamicFrictionEffort"), friction),
+    ]);
+    if !axis_values.is_empty() {
+        out.push(SolverSettings {
+            id: id::<SolverSettingsId>("joint-axis-settings", key)?,
+            solver: "physx".into(),
+            schema: format!("PhysxJointAxisAPI:{axis}"),
+            target: target.clone(),
+            values: axis_values,
+        });
+    }
+    let newton_values = values(newton);
+    if !newton_values.is_empty() {
+        out.push(SolverSettings {
+            id: id::<SolverSettingsId>("joint-newton-settings", key)?,
+            solver: "newton".into(),
+            schema: "NewtonJointAPI".into(),
+            target,
+            values: newton_values,
+        });
+    }
+    Ok(out)
+}
+
+/// Joint `j` as feature `key` holds it: its kind, with its limits and drive, and the solver
+/// settings of its saved dynamics. `None` for a joint OpenUSD has no form of, with a warning.
+pub(crate) fn joint_record(key: usize, j: &Joint, warnings: &mut Vec<String>) -> Result<Option<(DesignKind, Vec<SolverSettings>)>, String> {
+    let Some(kind) = design_kind(j, warnings) else { return Ok(None) };
+    let settings = if matches!(j.kind, JointKind::Revolute | JointKind::Slider) {
+        let dynamics = j.dynamics.first().copied().flatten().unwrap_or_default().sane();
+        joint_settings(key, &id::<FeatureId>("joint", key)?, &dynamics, j.kind == JointKind::Revolute)?
+    } else {
+        Vec::new()
+    };
+    Ok(Some((kind, settings)))
+}
+
 /// `min..max` as limits of quantities `value` makes, when both are finite and in order.
 fn bounds<Q>((min, max): (f64, f64), value: impl Fn(f64) -> Option<Q>) -> Option<Bounds<Q>> {
     if !(min.is_finite() && max.is_finite() && min <= max) {
@@ -176,6 +292,14 @@ pub(crate) fn build(
 ) -> Result<Physics, String> {
     let mut out = Physics::default();
     let all = &physics.joints;
+    // The base frame's point: what the placement's frame moves by (mm), for its mass and joints.
+    let shift = |path: &[u64]| -> Mat {
+        let mut m = IDENTITY;
+        if let Some((_, [x, y, z])) = physics.base_frame.as_ref().filter(|(p, _)| p.as_slice() == path) {
+            m[3] = [-x, -y, -z, 1.0];
+        }
+        m
+    };
     // The mimic constraints, worked out before the joints so a follower's limits come from them.
     let mimics = match simulation.couplings {
         CouplingForm::Mimic => mimics(physics, simulation.follower_margin, &mut out.warnings),
@@ -218,8 +342,8 @@ pub(crate) fn build(
             }
             _ => j,
         };
-        let Some(kind) = design_kind(j, &mut out.warnings) else { continue };
-        let sides = match (connectors(e), end(&e.a), end(&e.b)) {
+        let Some((kind, settings)) = joint_record(out.joints.len(), j, &mut out.warnings)? else { continue };
+        let sides = match (connectors(e, &shift(&e.a.path), &shift(&e.b.path)), end(&e.a), end(&e.b)) {
             (Some([fa, fb]), Some(a), Some(b)) if e.a.occurrence != e.b.occurrence => {
                 connector(a, fa).zip(connector(b, fb)).map(|(ca, cb)| ([ca, cb], (last(a), last(b))))
             }
@@ -233,7 +357,11 @@ pub(crate) fn build(
             continue;
         };
         let joint = feature(out.joints.len(), root, j.name.clone(), kind, connectors)?;
+        out.settings.extend(settings);
         written.insert(j.id, (joint.id.clone(), j.kind));
+        let own_limits = e.joint.limits.first().copied().flatten().is_some();
+        let leader = mimics.iter().find(|m| m.follower == j.id && m.limits.is_some() && !own_limits).map(|m| m.leader);
+        out.written.push(Written { joint: j.id, feature: joint.id.clone(), limits_from: leader, linked: false });
         out.joints.push(joint);
         edge_of.insert(j.id, edges.len());
         edges.push((a, b, j.name.clone()));
@@ -283,7 +411,7 @@ pub(crate) fn build(
             starts_asleep: false,
         });
         let bodies: Vec<solidcraft_geom::inertia::BodyMass> = bodies.iter().map(|m| (m.mass, m.centre, m.inertia)).collect();
-        let Some(inertial) = solidcraft_geom::inertia::combine(&bodies, &IDENTITY) else { continue };
+        let Some(inertial) = solidcraft_geom::inertia::combine(&bodies, &shift(path)) else { continue };
         // kg m² back to kg mm².
         let tensor = inertial.inertia.map(|row| row.map(|x| x * 1e6));
         let inertia = principal(tensor).and_then(|(moments, axes)| match moments.map(|m| NonNegativeReal::new(m.max(0.0))) {
@@ -302,14 +430,13 @@ pub(crate) fn build(
     }
     let (found, roots) = articulations(&edges, &anchored, simulation.floating_base, &mut out.warnings)?;
     out.articulations = found;
-    // Each coupling joint joins the parts its two joints turn or slide: each joint's moving side
-    // (the side not grounded, as the assembly solver moves it). It runs outside the
-    // articulations, so it adds no edge.
     // A mimic holds only between two joints of one articulation (PhysX's rule): a link whose
     // joints are in different articulations, or in none, is written as a PhysX coupling joint
     // beside them instead, where it has one.
     let articulation_of = |joint: u64| edge_of.get(&joint).and_then(|&k| roots.get(k)).cloned().flatten();
     let mut apart: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    // The joints a link that is written drives.
+    let mut linked: std::collections::HashSet<u64> = std::collections::HashSet::new();
     for m in &mimics {
         let (Some((follower, _)), Some((leader, _))) = (written.get(&m.follower), written.get(&m.leader)) else {
             out.warnings.push(format!("the motion link to `{}`: its joints are not both written: left out of the physics", m.name));
@@ -327,6 +454,7 @@ pub(crate) fn build(
             (Some(f), Some(l)) if f == l => {
                 let settings = m.settings(out.settings.len(), follower, leader)?;
                 out.settings.extend(settings);
+                linked.insert(m.follower);
             }
             _ => {
                 out.warnings.push(format!(
@@ -337,6 +465,9 @@ pub(crate) fn build(
             }
         }
     }
+    // Each coupling joint joins the parts its two joints turn or slide: each joint's moving side
+    // (the side not grounded, as the assembly solver moves it). It runs outside the
+    // articulations, so it adds no edge.
     let coupled_joints = simulation.couplings == CouplingForm::Joint;
     for (n, link) in physics.links.iter().enumerate().filter(|(_, l)| coupled_joints || apart.contains(&l.b)) {
         let name = |id: u64| all.iter().find(|e| e.joint.id == id).map_or_else(|| format!("#{id}"), |e| e.joint.name.replace('/', "_"));
@@ -376,6 +507,21 @@ pub(crate) fn build(
         let kind = DesignKind::Coupling { coupling: coupled, joints: selection };
         let joint = feature(out.joints.len(), root, format!("{}_{}", name(link.a), name(link.b)), kind, [a, b])?;
         out.joints.push(joint);
+        linked.insert(link.b);
+    }
+    for w in &mut out.written {
+        w.linked = linked.contains(&w.joint);
+    }
+    if let Some(on) = simulation.self_collision {
+        for (k, a) in out.articulations.iter().enumerate() {
+            out.settings.push(SolverSettings {
+                id: id::<SolverSettingsId>("articulation-settings", k)?,
+                solver: "physx".into(),
+                schema: "PhysxArticulationAPI".into(),
+                target: InstanceTarget::new(SolverTarget::Articulation { articulation: a.id.clone() }),
+                values: BTreeMap::from([("physxArticulation:enabledSelfCollisions".to_string(), SolverValue::Bool { value: on })]),
+            });
+        }
     }
     if !simulation.scene {
         return Ok(out);
@@ -710,10 +856,11 @@ fn fallback_coupling(link: &MotionLink, written: &HashMap<u64, (FeatureId, Joint
 }
 
 /// The two connector frames of `j`, each in its placement's component frame: A's frame with its
-/// lateral offset, and B's frame with the mate taken off, so the two coincide at the joint's zero.
-fn connectors(e: &crate::ExportJoint) -> Option<[Transform; 2]> {
+/// lateral offset, and B's frame with the mate taken off, so the two coincide at the joint's zero;
+/// each taken by its side's base-frame shift (`shift_a`, `shift_b`).
+fn connectors(e: &crate::ExportJoint, shift_a: &Mat, shift_b: &Mat) -> Option<[Transform; 2]> {
     let [a, b] = e.frames.as_ref()?;
-    Some([transform(a)?, transform(b)?])
+    Some([transform(&solidcraft_doc::mat_mul(shift_a, a))?, transform(&solidcraft_doc::mat_mul(shift_b, b))?])
 }
 
 /// The CADIR form of `j`'s kind, about its frames' z axis, or `None` with a warning when it has
@@ -727,25 +874,41 @@ fn design_kind(j: &Joint, warnings: &mut Vec<String>) -> Option<DesignKind> {
         limit(i).and_then(|l| bounds(l, Length::new)).map(|limits| AxisLimits::Translation { axis: FrameAxis::Z, limits: Some(limits), rest: None })
     };
     let limited = j.limits.iter().any(Option::is_some);
-    let mut unlimited = |kind: &str| {
-        if limited {
+    // What a joint of more than one value loses: its dynamics, and its limits unless the form `holds_limits`.
+    let mut loses = |kind: &str, holds_limits: bool| {
+        if limited && !holds_limits {
             warnings.push(format!("joint `{}`: OpenUSD writes a {kind} joint without limits: its limits are left out", j.name));
+        }
+        if j.dynamics.iter().flatten().any(|d| *d != JointDynamics::default()) {
+            warnings.push(format!(
+                "joint `{}`: OpenUSD writes a {kind} joint without dynamics: its saved drive, armature, damping, friction, effort and speed are left out",
+                j.name
+            ));
         }
     };
     Some(match j.kind {
         JointKind::Rigid => motion(JointMotion::Rigid, Vec::new()),
-        JointKind::Revolute => motion(JointMotion::Revolute { axis: FrameAxis::Z }, rotation(0).into_iter().collect()),
-        JointKind::Slider => motion(JointMotion::Slider { axis: FrameAxis::Z }, translation(0).into_iter().collect()),
+        JointKind::Revolute | JointKind::Slider => {
+            let turns = j.kind == JointKind::Revolute;
+            let (motion, limits) = if turns {
+                (JointMotion::Revolute { axis: FrameAxis::Z }, rotation(0).into_iter().collect())
+            } else {
+                (JointMotion::Slider { axis: FrameAxis::Z }, translation(0).into_iter().collect())
+            };
+            let dynamics = j.dynamics.first().copied().flatten().unwrap_or_default().sane();
+            let drives = drive(&dynamics, turns).into_iter().collect();
+            DesignKind::Motion { motion, axes: None, offset: JointOffset { x: None, y: None, z: None, angle: None }, limits, drives }
+        }
         JointKind::Cylindrical => {
-            unlimited("cylindrical");
+            loses("cylindrical", true);
             motion(JointMotion::Cylindrical { axis: FrameAxis::Z }, rotation(0).into_iter().chain(translation(1)).collect())
         }
         JointKind::Planar => {
-            unlimited("planar");
+            loses("planar", false);
             motion(JointMotion::Planar { axis: FrameAxis::Z }, Vec::new())
         }
         JointKind::Ball => {
-            unlimited("ball");
+            loses("ball", false);
             motion(JointMotion::Ball, Vec::new())
         }
         other => {
