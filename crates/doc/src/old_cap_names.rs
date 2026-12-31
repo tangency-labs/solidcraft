@@ -72,7 +72,7 @@ pub(crate) fn mark(doc: &mut Document) {
 
 impl Document {
     /// Whether an open has names an older build gave to settle: of the pieces joins split bodies
-    /// into, of the caps of two-sided extrudes, or of the faces of rounds.
+    /// into, of the caps of two-sided extrudes, of contour flanges' panels, or of the faces of rounds.
     pub fn has_names_to_settle(&self) -> bool {
         self.pieces_named_before || self.rounds_named_before || self.features.iter().any(|f| !f.old_cap_names.is_empty())
     }
@@ -81,9 +81,15 @@ impl Document {
 /// `doc` with the old names of its features given as today, each looked up in `model`, its
 /// evaluation, on the bodies the feature was made on. So are those of a feature that is suppressed or
 /// fails, so that an edit made before it builds has nothing to tell either. A name that does not say
-/// its cap there, or of an extrude that did not build, stays as it is and listed. `None` when that
-/// changes nothing.
+/// its cap there, or of an extrude that did not build, stays as it is and listed. So are the old
+/// names of contour flanges' panels ([`crate::old_panel_names::renamed`]). `None` when that changes
+/// nothing.
 pub fn renamed(doc: &Document, model: &Model) -> Option<Document> {
+    let panels = crate::old_panel_names::renamed(doc, model);
+    caps_renamed(panels.as_ref().unwrap_or(doc), model).or(panels)
+}
+
+fn caps_renamed(doc: &Document, model: &Model) -> Option<Document> {
     if doc.features.iter().all(|f| f.old_cap_names.is_empty()) {
         return None;
     }
@@ -112,14 +118,20 @@ fn feature_renamed(f: &Feature, model: &Model) -> Option<Feature> {
     let before = model.state_before(f.id);
     let builds = built(model, f.id).is_some();
     let _old = reading(&f.old_cap_names);
-    let (mut kept, mut v) = (BTreeSet::new(), serde_json::to_value(f).ok()?);
+    // The names of a contour flange's panels are no caps' and stay listed.
+    let is_panel = |name: &String| crate::old_panel_names::is_panel_name(name);
+    let mut kept: BTreeSet<String> = f.old_cap_names.iter().filter(|name| is_panel(name)).cloned().collect();
+    if kept.len() == f.old_cap_names.len() {
+        return None;
+    }
+    let mut v = serde_json::to_value(f).ok()?;
     let faces = f.kind.face_points();
     let mut rename = |name: &mut String, pick: Option<Vec3>| {
         let known = strip_edge_number(name);
         let mut parts: Vec<String> = split_top_level_bars(known).into_iter().map(str::to_string).collect();
         let mut any = false;
         for part in &mut parts {
-            if !f.old_cap_names.contains(part) {
+            if !f.old_cap_names.contains(part) || is_panel(part) {
                 continue;
             }
             let shared = |state: &ModelState| state.bodies.iter().any(|b| crate::name_lookup::shares_cap_name(b, part));
