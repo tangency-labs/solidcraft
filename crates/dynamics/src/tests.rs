@@ -894,6 +894,16 @@ fn profiles_give_consistent_derivatives() {
     assert!((ramp.eval(0.5).0 - 1.25).abs() < 1e-12);
     let table = Profile::Table { points: vec![(0.0, 1.0), (1.0, 3.0), (2.0, 0.0)] };
     assert_eq!(table.eval(-1.0), (1.0, 0.0, 0.0));
+    assert_eq!(table.eval(0.0), (1.0, 2.0, 0.0));
+    assert_eq!(table.eval(1.0), (3.0, -3.0, 0.0));
+    assert_eq!(table.eval(2.0), (0.0, -3.0, 0.0));
+    let eased = Profile::Eased { points: vec![(1.0, 2.0), (3.0, 6.0)], blends: vec![[0.0, 3.0, -2.0]] };
+    assert_eq!(eased.eval(0.0), (2.0, 0.0, 0.0));
+    assert_eq!(eased.eval(1.0), (2.0, 0.0, 6.0));
+    assert_eq!(eased.eval(3.0), (6.0, 0.0, -6.0));
+    assert_eq!(eased.eval(4.0), (6.0, 0.0, 0.0));
+    let hold = Profile::Table { points: vec![(0.0, 7.0)] };
+    assert_eq!(hold.eval(0.0), (7.0, 0.0, 0.0));
     assert_eq!(table.eval(0.5), (2.0, 2.0, 0.0));
     assert_eq!(table.eval(1.5), (1.5, -3.0, 0.0));
     assert_eq!(table.eval(9.0), (0.0, 0.0, 0.0));
@@ -941,6 +951,105 @@ fn driven_speed_counts_whole_turns() {
 }
 
 #[test]
+fn rk4_lands_on_the_last_drive_key_before_projecting_velocity() {
+    let drag = 3.0;
+    for duration in [0.3, 0.7, 1.3, 1.5] {
+        let mut model = rotors(&[(500.0, Vec3::ZERO)]);
+        let at = Coord::new(0, 0);
+        model.forces.push(Force::JointSpring { at, stiffness: 0.0, damping: drag, rest: 0.0 });
+        model.drives.push(Drive { at, motion: Profile::Table { points: vec![(0.0, 0.0), (duration, TAU)] } });
+        let traj = ok(simulate(&model, &Settings::rk4(duration, 0.001, duration / 256.0)));
+        assert_eq!(traj.samples.len(), 257);
+        let speed = TAU / duration;
+        for s in &traj.samples {
+            let w = s.bodies.first().map_or(f64::NAN, |b| b.angular_velocity.z);
+            assert!((w - speed).abs() < 1e-9, "t={}: {w} vs {speed}", s.time);
+            assert!(s.drives.first().is_some_and(|e| (e - drag * speed).abs() < 1e-6));
+        }
+    }
+}
+
+#[test]
+fn a_driven_rotor_dissipates_nothing_after_its_last_key() {
+    // At 1 rad/s the damper takes 3 µJ in one second. A hold adds no work,
+    // whether the last drive key is reported or falls between output times.
+    let at = Coord::new(0, 0);
+    for end in [0.0, 1.0] {
+        let start = end - 1.0;
+        for motion in [
+            Profile::Table { points: vec![(start, 0.0), (end, 1.0)] },
+            Profile::Eased { points: vec![(start, 0.0), (end, 1.0)], blends: vec![[0.0, 3.0, -2.0]] },
+        ] {
+            let table = matches!(motion, Profile::Table { .. });
+            let mut model = rotors(&[(500.0, Vec3::ZERO)]);
+            model.forces.push(Force::JointSpring { at, stiffness: 0.0, damping: 3.0, rest: 0.0 });
+            model.drives.push(Drive { at, motion });
+            for interval in [0.5, 0.75] {
+                for settings in [Settings::rk4(1.5, 0.1, interval), Settings::adaptive(1.5, interval, 1e-9, 1e-9)] {
+                    let traj = ok(simulate(&model, &settings));
+                    let last = traj.samples.last().unwrap();
+                    let expected = if table { 3.0 * end } else { 3.6 * end };
+                    let tolerance = if table || end == 0.0 { 1e-9 } else { 0.001 };
+                    assert!((last.energy.dissipated - expected).abs() < tolerance, "{end} {table} {interval} {:?}", last.energy);
+                    for s in &traj.samples {
+                        let body = s.bodies.first().unwrap();
+                        if s.time == end {
+                            assert!((body.angular_velocity.z - if table { 1.0 } else { 0.0 }).abs() < 1e-9);
+                            if table {
+                                // The sample still sees the incoming damping torque.
+                                assert!((s.drives[0] - 3.0).abs() < 1e-9);
+                            } else {
+                                assert!((body.angular_acceleration.z + 6.0).abs() < 1e-8);
+                            }
+                        } else if s.time > end {
+                            assert!(body.angular_velocity.z.abs() < 1e-9);
+                            assert!((s.energy.dissipated - last.energy.dissipated).abs() < 1e-9);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn monitor_sees_internal_key_separation_and_can_cancel_before_the_next_sample() {
+    // Two coupled shafts return to zero together, but only one is ordered
+    // through a quarter turn at the intermediate key.
+    let mut model = rotors(&[(500.0, Vec3::ZERO), (500.0, Vec3::X)]);
+    let driver = Coord::new(0, 0);
+    let follower = Coord::new(1, 0);
+    model.links.push(Link { driver, follower, ratio: 1.0, offset: Some(0.0) });
+    model.drives.push(Drive { at: driver, motion: Profile::Constant { value: 0.0 } });
+    model.drives.push(Drive {
+        at: follower,
+        motion: Profile::Eased { points: vec![(0.0, 0.0), (0.5, TAU / 4.0), (1.0, 0.0)], blends: vec![[0.0, 3.0, -2.0]; 2] },
+    });
+    let settings = Settings::rk4(1.0, 0.01, 1.0);
+    let mut seen = Vec::new();
+    let traj = ok(simulate_monitored(&model, &settings, &mut |t, error| {
+        seen.push((t, error));
+        true
+    }));
+    assert_eq!(seen.len(), traj.stats.steps + 1);
+    assert_eq!(traj.samples.len(), 2);
+    assert!(traj.stats.max_constraint_error < 1e-6);
+    assert!(seen.iter().any(|&(t, error)| t == 0.5 && error > 0.01));
+    let cancelled = simulate_monitored(&model, &settings, &mut |_, error| error <= 0.01);
+    assert!(matches!(cancelled, Err(DynamicsError::Cancelled)));
+}
+
+#[test]
+fn final_sample_is_unique_and_keeps_real_partial_intervals() {
+    let model = rotors(&[(500.0, Vec3::ZERO)]);
+    for (duration, count) in [(0.23, 8), (0.23000001, 9)] {
+        let traj = ok(simulate(&model, &Settings::rk4(duration, 0.001, 0.23 / 7.0)));
+        assert_eq!(traj.samples.len(), count);
+        assert_eq!(traj.samples.last().map(|s| s.time), Some(duration));
+    }
+}
+
+#[test]
 fn torsion_spring_period() {
     // ω = √(k/I) = √(5e5 / 500) rad/s; released from 0.3 rad.
     let (inertia, k) = (500.0_f64, 5e5_f64);
@@ -967,6 +1076,63 @@ fn torsion_spring_period() {
     let last = traj.samples.last().map(|s| s.energy).unwrap_or_default();
     assert!(last.total() < 0.2 * e0 && last.dissipated > 0.8 * e0);
     assert!(traj.samples.iter().all(|s| (s.energy.balance() - e0).abs() < 1e-7 * e0));
+}
+
+#[test]
+fn drive_work_is_continuous_across_a_change_of_acceleration() {
+    // At the key, a wheel coasting at 2 rad/s starts braking uniformly.
+    // Whether the key is on the output grid or between steps, the work is
+    // the change in kinetic energy and the sample at the key shows braking.
+    for key in [0.5, 0.5137] {
+        let inertia = 500.0;
+        let mut model = rotors(&[(inertia, Vec3::ZERO)]);
+        let motion = Profile::Eased { points: vec![(0.0, 0.0), (key, 2.0 * key), (1.0, 1.0 + key)], blends: vec![[1.0, 0.0, 0.0], [2.0, -1.0, 0.0]] };
+        model.drives.push(Drive { at: Coord::new(0, 0), motion });
+        let mut settings = Settings::rk4(1.0, 0.003, 0.01);
+        for integrator in [settings.integrator, Integrator::Adaptive { rel_tol: 1e-8, abs_tol: 1e-8, min_step: 1e-8, max_step: 0.01 }] {
+            settings.integrator = integrator;
+            let traj = ok(simulate(&model, &settings));
+            assert_eq!(traj.samples.len(), 101);
+            for s in &traj.samples {
+                let v = 2.0 * ((1.0 - s.time) / (1.0 - key)).min(1.0);
+                let work = 0.5 * inertia * (v * v - 4.0);
+                assert!((s.energy.input - work).abs() < 1e-6, "t={}, key {key}: {} vs {work}", s.time, s.energy.input);
+                let torque = if s.time < key { 0.0 } else { -2.0 * inertia / (1.0 - key) };
+                assert!(s.drives.first().is_some_and(|e| (e - torque).abs() < 1e-6));
+            }
+        }
+    }
+}
+
+#[test]
+fn four_gears_reflect_output_damping_and_all_inertias_at_the_drive() {
+    // Pitch radii 20, 30, 40, 50. Each inertia and the output damper are
+    // reflected to the input by the square of the corresponding speed ratio.
+    let mut model = rotors(&[(100.0, Vec3::ZERO), (200.0, Vec3::X * 50.0), (300.0, Vec3::X * 120.0), (400.0, Vec3::X * 210.0)]);
+    for (i, ratio) in [-2.0 / 3.0, -3.0 / 4.0, -4.0 / 5.0].into_iter().enumerate() {
+        model.links.push(Link { driver: Coord::new(i, 0), follower: Coord::new(i + 1, 0), ratio, offset: None });
+    }
+    let duration = 1.3;
+    let angle = 2.0 * TAU;
+    let inertia = 100.0 + 200.0 * 4.0 / 9.0 + 300.0 / 4.0 + 400.0 * 0.16;
+    let drag = 2000.0;
+    let motion = Profile::Eased { points: vec![(0.0, 0.0), (duration, angle)], blends: vec![[0.0, 3.0, -2.0]] };
+    model.drives.push(Drive { at: Coord::new(0, 0), motion });
+    model.forces.push(Force::JointSpring { at: Coord::new(3, 0), stiffness: 0.0, damping: drag, rest: 0.0 });
+    let traj = ok(simulate(&model, &Settings::rk4(duration, 0.001, duration / 256.0)));
+    for s in &traj.samples {
+        let u = s.time / duration;
+        let speed = angle * 6.0 * u * (1.0 - u) / duration;
+        let accel = angle * 6.0 * (1.0 - 2.0 * u) / (duration * duration);
+        let torque = inertia * accel + 0.16 * drag * speed;
+        assert!(s.drives.first().is_some_and(|e| (e - torque).abs() < 1e-6), "t={}: expected {torque}, got {:?}", s.time, s.drives);
+        assert!(s.bodies.last().is_some_and(|b| (b.angular_velocity.z + 0.4 * speed).abs() < 1e-9));
+    }
+    // Both ends are at rest. The input work is the integral of damping times speed squared.
+    let work = 0.16 * drag * angle * angle * 1.2 / duration;
+    let energy = traj.samples.last().map(|s| s.energy).unwrap_or_default();
+    assert!((energy.input - work).abs() < work * 1e-8);
+    assert!((energy.dissipated - work).abs() < work * 1e-8);
 }
 
 #[test]

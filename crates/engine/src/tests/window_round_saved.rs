@@ -60,7 +60,7 @@ fn a_window_s_top_and_bottom_rounded_in_one_fillet_match_a_fillet_each() {
 /// 0.69.0 refused that as running into the material, so the wall was saved with the edge sharp:
 /// 3 x 60 x 60 less the window's 30 x (2.6 x 30.52 + 0.4 x 30.62). This build makes the round, cut
 /// off by the window's walls (`blend-into-square-wall-runs.txt`). Opened, the wall is shown as
-/// saved, the rebuild says it came out differently and keeps it, and Undo shows it rounded.
+/// saved, the rebuild says so and shows it rounded, and Undo shows it as saved.
 #[test]
 fn a_window_round_refused_by_0_69_0_builds_when_opened() {
     let sharp = 3.0 * 60.0 * 60.0 - 30.0 * (2.6 * 30.52 + 0.4 * 30.62);
@@ -69,9 +69,9 @@ fn a_window_round_refused_by_0_69_0_builds_when_opened() {
     run(&mut opened, "doc.open", json!({"path": path}));
     assert!((volume(&mut opened) - sharp).abs() < 1e-7, "as 0.69.0 saved it: {} against {sharp}", volume(&mut opened));
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Wall came out differently") && said.contains("Undo"), "{said}");
-    assert!((volume(&mut opened) - sharp).abs() < 1e-7, "kept as saved: {}", volume(&mut opened));
-    run(&mut opened, "edit.undo", json!({}));
+    crate::tests::rebuilt_then_undone(&mut opened, &said, "Wall");
+    assert!((volume(&mut opened) - sharp).abs() < 1e-7, "Undo: as saved: {}", volume(&mut opened));
+    run(&mut opened, "edit.redo", json!({}));
     let want = sharp - round_removed(2.8);
     assert!((volume(&mut opened) - want).abs() < 1e-6, "rounded: {} against {want}", volume(&mut opened));
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);

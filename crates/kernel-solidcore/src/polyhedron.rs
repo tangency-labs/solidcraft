@@ -85,7 +85,20 @@ pub fn convex_polyhedron(hs: &[HalfSpace]) -> Result<Body> {
 /// by face in the body's face order: a half-space that bounds no face of it has none.
 pub(crate) fn convex_polyhedron_sides(hs: &[HalfSpace]) -> Result<(Body, Vec<usize>)> {
     let (verts, faces) = combinatorics(hs)?;
-    let body = crate::smlib_sweeps::body_from_record(&polyhedron_record(hs, &verts, &faces)?, "polyhedron")?;
+    polyhedron_body(hs, &verts, faces)
+}
+
+/// [`convex_polyhedron_sides`] of half-spaces given about `origin` (`n · (x − origin) <= d`), so that a
+/// polyhedron far from the world's origin is told by its own size.
+pub(crate) fn convex_polyhedron_sides_about(origin: Vec3, hs: &[HalfSpace]) -> Result<(Body, Vec<usize>)> {
+    let (verts, faces) = combinatorics(hs)?;
+    let verts: Vec<Vec3> = verts.into_iter().map(|v| origin + v).collect();
+    polyhedron_body(hs, &verts, faces)
+}
+
+/// The body of the polyhedron [`combinatorics`] found, and the half-space each of its faces lies on.
+fn polyhedron_body(hs: &[HalfSpace], verts: &[Vec3], faces: Vec<(usize, Vec<usize>)>) -> Result<(Body, Vec<usize>)> {
+    let body = crate::smlib_sweeps::body_from_record(&polyhedron_record(hs, verts, &faces)?, "polyhedron")?;
     if body.record().faces.len() != faces.len() {
         return Err(KernelError::Failed("polyhedron: the solid made has other faces than its planes".into()));
     }
@@ -214,6 +227,16 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     }
     let (made, walls) = crate::offset_backend::shell_with_walls(b, open, thickness)?;
     Ok((made.inherit_split_lines(&[b]).with_shell_planar_sources(b, thickness, open)?, walls))
+}
+
+/// Hollow a body with walls of `thickness` grown out of its faces, the faces where they were the
+/// walls' inside, open at the faces under `open` (SMLib's shell). The result's history is over
+/// `[b, b]`: the walls' outside and what is left of the opened faces come from the first, the
+/// walls' inside from the second. With each place in a hollow of `b` where the wall is thicker than asked.
+pub(crate) fn shell_outward(b: &Body, open: &[Vec3], thickness: f64) -> Result<(Body, Vec<solidcraft_kernel_api::ThickWall>)> {
+    let _span = solidcraft_profile::span("kernel", "shell_outward");
+    let (made, walls) = crate::offset_backend::shell_outward(b, open, thickness)?;
+    Ok((made.inherit_split_lines(&[b]), walls))
 }
 
 /// Grow the closed solid `b` by `distance` along its faces' outward normals (negative: shrink it),

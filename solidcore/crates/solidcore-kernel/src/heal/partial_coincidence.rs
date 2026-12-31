@@ -3157,6 +3157,25 @@ fn plan_trim_pole_cuts(
     }
 }
 
+/// Whether the check may report a span of the UV trim `trim` on `surface` that reads as one
+/// point (`SmBSplineCurve::Test #15`): the check's measure without its second look at the span's
+/// own images, which only passes a trim. `true` where the trim cannot be measured.
+///
+/// # Errors
+///
+/// The kernel's cancelled status.
+fn may_read_as_a_point(
+    k: &Kernel,
+    trim: &BSplineCurve,
+    surface: &crate::surface::surface::Surface,
+) -> Result<bool> {
+    let check_tol = crate::geom::tol::ZONE_TOL_3D / 10.0;
+    match trim.trim_has_internal_pole(k, Some(surface), check_tol) {
+        Err(e) if !e.is_cancelled() => Ok(true),
+        read => read,
+    }
+}
+
 /// Repairs 2D UV trims that fail `SmBSplineCurve::Test #15` (degenerate Bézier pole spans
 /// produced by trimming just before/after an internal knot) without growing tolerances.
 fn repair_trim_pole_spans_on_valid_edges(
@@ -3198,7 +3217,14 @@ fn repair_trim_pole_spans_on_valid_edges(
             let Some(edge_curve) = b.edge(e)?.curve.clone() else {
                 continue;
             };
+            // (a cut is kept only where fewer trims read as a point to the check, and planning one
+            // proves enclosures: 17 s for two spans the check passed, in an imported part)
+            let use_local_check = b.naming() != NamingScheme::Unknown;
+            if use_local_check && !may_read_as_a_point(k, bs, &surf)? {
+                continue;
+            }
             let e_ivl = edge::interval(b, e)?;
+            k.work_counters.add_trim_pole_cut_plan();
             let Some(cur_curve) = plan_trim_pole_cuts(
                 k,
                 &surf,
@@ -3214,7 +3240,6 @@ fn repair_trim_pole_spans_on_valid_edges(
             else {
                 continue;
             };
-            let use_local_check = b.naming() != NamingScheme::Unknown;
             let before_local = if use_local_check {
                 let rep = check_brep_local(k, b, CheckLevel::Level2, &[f], &[e])?;
                 let before_15 = rep.failures().filter(|r| r.test_index == 15).count();
@@ -3709,6 +3734,53 @@ mod tests {
             let planned = super::plan_trim_pole_cuts(&k, &plane, &trim, &edge, [0.0, 1.0], limits)
                 .expect("ok");
             assert_eq!(planned.is_some(), expect_cut, "still span {still}");
+        }
+    }
+
+    /// A box's UV trim with a span of 0.5e-6 or 1.5e-6 mm in its middle: the check (at 1e-6 mm)
+    /// reads the first as one point, and it is cut out; it passes the second, though the cut
+    /// itself takes spans up to 2e-6 mm, so no cut is planned for it, nor for any of the box's
+    /// other trims. (Planning the cuts of two such spans took most of the 17 s an imported part
+    /// took to open, and both were thrown away.)
+    #[test]
+    fn a_trim_span_the_check_passes_is_not_planned_to_be_cut() {
+        use crate::topology::edgeuse::p1 as eu1;
+        for (span, cut) in [(0.5e-6, true), (1.5e-6, false)] {
+            let mut k = Kernel::default();
+            let mut b = crate::primitive::api_primitives::create_box(
+                &mut k,
+                Point3::ZERO,
+                10.0,
+                10.0,
+                10.0,
+            )
+            .unwrap();
+            let eu = b
+                .edgeuses()
+                .ids()
+                .find(|&e| matches!(eu1::uv_trim_curve(&b, e), Ok((Some(_), Some(h))) if h == e))
+                .unwrap();
+            let line = eu1::uv_trim_curve(&b, eu).unwrap().0.unwrap();
+            let ivl = line.natural_interval();
+            let at = [0.0, 0.5, 0.5 + span / 10.0, 1.0].map(|s| ivl.evaluate(s));
+            let points: Vec<CPoint> = at
+                .iter()
+                .map(|&t| line.evaluate_point(&k, t).unwrap())
+                .map(|p| CPoint::new(p.x, p.y, 0.0, 1.0))
+                .collect();
+            let knots = [at[0], at[0], at[1], at[2], at[3], at[3]];
+            let trim = BSplineCurve::from_data(2, 3, 5, 1, &points, &knots).unwrap();
+            let arg = eu1::UvTrimCurveArg::New(Box::new(Curve::from(trim)));
+            eu1::set_uv_trim_curve(&mut b, eu, arg, 0.0, true, None).unwrap();
+            let mut healed = super::Healed::default();
+            let repaired =
+                super::repair_trim_pole_spans_on_valid_edges(&mut k, &mut b, &mut healed).unwrap();
+            assert_eq!(repaired, cut, "a span of {span:e}");
+            assert_eq!(healed.partial_rebuilt_trims, usize::from(cut));
+            assert_eq!(k.work_counters.trim_pole_cut_plans(), u64::from(cut));
+            let after = eu1::uv_trim_curve(&b, eu).unwrap().0.unwrap();
+            let points = super::b_spline_of(after).unwrap().number_control_points();
+            assert_eq!(points.unwrap(), if cut { 3 } else { 4 });
         }
     }
 
