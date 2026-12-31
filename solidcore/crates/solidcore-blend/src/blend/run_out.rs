@@ -686,14 +686,13 @@ impl RunOut {
     /// face that shows the end wall's bend, where the blend crosses one on that face alone.
     #[must_use]
     pub fn backing_slabs(&self) -> Vec<BackingSlab> {
-        let mut slabs = self.slabs(2.0 * self.reach);
-        if let ([first, second], 2) = (self.across_seam, slabs.len()) {
-            if first != second {
-                slabs = slabs.split_off(usize::from(second));
-                slabs.truncate(1);
-            }
+        let slabs = self.slabs(2.0 * self.reach);
+        let [first, second] = self.across_seam;
+        if first == second {
+            return slabs;
         }
-        slabs
+        let shown = slabs.into_iter().zip(self.across_seam);
+        shown.filter_map(|(s, shows)| shows.then_some(s)).collect()
     }
 
     /// [`RunOut::backing_slabs`] only as deep as the blend needs (tangency-labs/solidcraft#38494):
