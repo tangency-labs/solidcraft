@@ -5027,6 +5027,58 @@ fn space_loft_blend_note(e: DocError) -> Result<String> {
     }
 }
 
+/// Whether surface loft `loft` faces its walls the other way now than when it was blended through
+/// sampled points and numbered its one wall (#22855). [`loft_blend`] runs from section to section along
+/// u and along each section's curves along v, so its wall faced the way to the next section crossed
+/// with the first section's direction, whatever `faced` says. A loft built from the sections' own
+/// curves faces as `faced` has it: that direction crossed with the first sketch's normal, or out of
+/// closed sections. A later step that turns a wall over turned the old one too, so it changes nothing
+/// here. `None` where that can't be told: another feature, a loft saved before `faced` (it may have had
+/// walls of the older plain loft), one along a centerline, sections from edges or 3D sketches (the
+/// blend could turn those), a second section that isn't all on one side of the first one's plane, or
+/// a loft whose wall may not leave the section it is faced at towards the next one ([`leaves_ahead`]).
+pub(crate) fn blended_loft_wall_turned(doc: &Document, st: &ModelState, component: u64, loft: u64) -> Option<bool> {
+    let FeatureKind::SurfaceLoft { sections, faced: true, centerline: None, omit_construction, continuity, crown, .. } = &doc.feature(loft)?.kind
+    else {
+        return None;
+    };
+    if sections.iter().any(|sec| sec.body.is_some() || section_in_space(st, sec)) {
+        return None;
+    }
+    let chain = |sec: &SheetSection| planar_loft_section_in(doc, loft_section_sketch(doc, st, sec).ok()?, component, sec, *omit_construction).ok();
+    let sections = sections.iter().map(chain).collect::<Option<Vec<_>>>()?;
+    let [(first, start), (next, end), ..] = sections.as_slice() else { return None };
+    let points =
+        |ss: &SolvedSketch, chain: &[Seg2]| -> Vec<Vec3> { chain.iter().flat_map(|seg| seg.polyline(1e-2)).map(|p| ss.plane.to_world(p)).collect() };
+    let (from, to) = (points(first, start), points(next, end));
+    let ahead = cad_geom::facing::all_ahead(&first.plane, &to, 1e-6)?;
+    if !leaves_ahead([&first.plane, &next.plane], [&from, &to], sections.len(), *continuity, *crown) {
+        return None;
+    }
+    let closed = sections.iter().all(|(_, chain)| kernel::loft_section_closed(chain));
+    let backwards = closed && cad_values::Loop2 { segs: start.clone() }.signed_area() < 0.0;
+    Some(ahead != backwards)
+}
+
+/// Whether the wall of a loft surely leaves its first and its last section towards the section next to
+/// it, whichever of the two it is faced at. An end above g0 does, square to its plane, and so do the
+/// straight ways between two sections with both ends at g0. An end at g0 across from one of order `n`
+/// and weight `w` leaves with `(n + 1) D - n w |D| N` for the way `D` to the joined point and the
+/// normal `N` towards it: on a flat, wide loft that starts off backwards. Past two sections it runs as
+/// the skin bends, which isn't told here.
+fn leaves_ahead(planes: [&Plane; 2], points: [&[Vec3]; 2], sections: usize, continuity: [kernel::Continuity; 2], crown: [f64; 2]) -> bool {
+    let [a, b] = continuity.map(kernel::Continuity::order);
+    let (order, weight) = match (a, b) {
+        (0, 0) => return sections == 2,
+        (0, n) => (n as f64, 1.0 + crown[1]),
+        (n, 0) => (n as f64, 1.0 + crown[0]),
+        _ => return true,
+    };
+    let share = order * weight / (order + 1.0);
+    let ([pa, pb], [from, to]) = (planes, points);
+    sections == 2 && cad_geom::facing::runs_off(pa, from, to, share) && cad_geom::facing::runs_off(pb, to, from, share)
+}
+
 /// A multi-section blend: every section as frames, a body's end held past G0 read off the face its
 /// edge chain bounds, and the first and last leaving with `continuity` where the caller asks for it.
 fn loft_blend(
