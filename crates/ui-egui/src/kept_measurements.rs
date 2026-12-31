@@ -415,7 +415,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, p
     if !visible(app) {
         return;
     }
-    let bounds = crate::shell::content_rect(app, proj.rect.intersect(painter.clip_rect())).shrink(6.0);
+    let bounds = crate::shell::free_workspace_rect(app, proj.rect.intersect(painter.clip_rect())).shrink(6.0);
     if !bounds.is_positive() {
         return;
     }

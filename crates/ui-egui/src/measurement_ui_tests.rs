@@ -1190,6 +1190,39 @@ fn keep_is_off_and_says_why_for_what_a_design_cant_keep() {
     }
 }
 
+#[test]
+fn kept_callouts_start_and_stay_below_the_ribbon() {
+    let mut h = plate_pin_and_stop();
+    keep_the_three(&mut h);
+    let ids = [0, 2].map(|i| h.app.session.doc.measurements[i].id);
+    h.app.run("measurement.edit", json!({"measurement":ids[0], "name":"Clearance"})).unwrap();
+    for id in ids {
+        h.app.run("measurement.callout", json!({"measurement":id, "visible":true})).unwrap();
+    }
+    h.app.dialog = None;
+    let label = |id| crate::scenario::rect_of(&format!("measure:callout:{id}")).unwrap();
+    for (width, height) in [(1280, 720), (900, 600)] {
+        h.call("ui.resize", json!({"width":width, "height":height}));
+        crate::kept_measurements::settle(&mut h);
+        let ribbon = crate::scenario::rect_of("ribbon:card").unwrap();
+        let [gap, diameter] = ids.map(label);
+        assert!(!gap.intersects(diameter));
+        for (index, id) in [0, 2].into_iter().zip(ids) {
+            let rect = label(id);
+            assert!(rect.top() >= ribbon.bottom(), "{width}×{height}: {rect:?} behind {ribbon:?}");
+            let from = rect.center();
+            assert!(!crate::shell::covered(&h.app, from));
+            h.call("ui.drag", json!({"x0":from.x, "y0":from.y, "x1":from.x, "y1":ribbon.center().y, "steps":6}));
+            crate::kept_measurements::settle(&mut h);
+            assert_eq!(h.app.session.doc.measurements[index].callout_position.unwrap()[1], 0.0);
+            assert!(label(id).top() >= ribbon.bottom());
+            h.app.run("edit.undo", json!({})).unwrap();
+            crate::kept_measurements::settle(&mut h);
+            assert_eq!(ids.map(label), [gap, diameter]);
+        }
+    }
+}
+
 /// #39287: the callout survives closing Measure. A drag edits the presentation
 /// once, and neither hiding nor reopening the saved record discards its position.
 #[test]
