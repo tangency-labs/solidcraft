@@ -12889,6 +12889,199 @@ fn joint_test_capture(doc: &mut Document, joints: &[u64]) {
     doc.add_feature(FeatureKind::CapturePosition { moves: Vec::new(), joints }, Some("Capture")).unwrap();
 }
 
+/// How many blocks are added to the jointed parts of [`DraggedBesideLoop`], each solving the joints.
+const LOOPED_BLOCKS: usize = 12;
+
+/// Two parts joined by two rigid joints, which close a loop, a part 15 mm along a slider, and a
+/// loose part that a Capture Position at the end of the timeline moves, as a drag in Assemble mode
+/// does (#43617).
+struct DraggedBesideLoop {
+    doc: Document,
+    model: Model,
+    /// The part the two joints place.
+    joined: u64,
+    /// The part on the slider.
+    slid: u64,
+    loose: u64,
+}
+
+impl DraggedBesideLoop {
+    fn new() -> Self {
+        use crate::joints::{Joint, JointKind, JointOrigin, Snap};
+        let mut doc = Document::new("a part dragged beside a loop of joints");
+        let comps = ["Base", "Joined", "Slid", "Loose"].map(|n| doc.add_component(Some(n), 0).unwrap());
+        let occs = comps.map(|comp| doc.occurrences.iter().find(|o| o.component == comp).unwrap().id);
+        for o in &mut doc.occurrences {
+            o.grounded = o.id == occs[0];
+            // A captured drag keeps where its part started.
+            o.base_transform = (o.id == occs[3]).then_some(IDENTITY);
+        }
+        let small = ["10 mm", "10 mm", "10 mm"];
+        for comp in comps {
+            joint_test_block(&mut doc, comp, Vec3::ZERO, small, Operation::NewBody, None);
+        }
+        let top = |occ| JointOrigin::new(occ, Snap::FaceCenter { pick: Vec3::new(5.0, 5.0, 10.0), face: None, x: None, mesh_centre: false });
+        for id in [1, 2] {
+            let rigid = Joint { kind: JointKind::Rigid, values: Vec::new(), limits: Vec::new(), ..joint_test_slider(id, top(occs[0]), top(occs[1])) };
+            doc.assembly.joints.push(rigid);
+        }
+        doc.assembly.joints.push(joint_test_slider(3, joint_test_frame(occs[0]), joint_test_frame(occs[2])));
+        for j in &mut doc.assembly.joints {
+            (j.captured, j.base_values) = (None, None);
+        }
+        for k in 0..LOOPED_BLOCKS {
+            let corner = Vec3::new(20.0 * (k + 1) as f64, 0.0, -50.0);
+            joint_test_block(&mut doc, comps[k % 2], corner, small, Operation::NewBody, None);
+        }
+        let moved = CapturedOccurrenceMove {
+            occurrence: occs[3],
+            space: MoveSpace::Local,
+            translate: ["1 mm".into(), "0".into(), "0".into()],
+            origin: None,
+            rotate_axis: None,
+            angle: None,
+            rotation: None,
+            path: None,
+        };
+        doc.add_feature(FeatureKind::CapturePosition { moves: vec![moved], joints: Vec::new() }, Some("Drag")).unwrap();
+        DraggedBesideLoop { doc, model: Model::new(), joined: occs[1], slid: occs[2], loose: occs[3] }
+    }
+
+    /// The next step of the drag puts the loose part at `x`.
+    fn drag_to(&mut self, x: usize) {
+        let marker = self.doc.features.last_mut().unwrap();
+        let FeatureKind::CapturePosition { moves, .. } = &mut marker.kind else { panic!("the marker is last") };
+        moves[0].translate[0] = format!("{x} mm").into();
+    }
+
+    /// Evaluates the design and returns how often the joints were solved. The parts must stand to
+    /// the bit where an evaluation from nothing puts them.
+    fn solves(&mut self, what: &str) -> usize {
+        let solves = counted(|| self.model.evaluate(&self.doc)).step_joint_solves;
+        let mut fresh = Model::new();
+        fresh.evaluate(&self.doc);
+        let errors = |m: &Model| m.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>();
+        assert!(errors(&self.model).is_empty() && errors(&fresh).is_empty(), "{what}: {:?}", errors(&self.model));
+        assert_eq!(self.model.resolved_occurrences(), fresh.resolved_occurrences(), "{what}");
+        solves
+    }
+
+    fn at(&self, occ: u64) -> Vec3 {
+        apply_point(&self.model.resolved_occurrences()[&occ], Vec3::ZERO)
+    }
+}
+
+#[test]
+fn dragging_a_loose_part_solves_the_joints_before_its_marker_once() {
+    let mut s = DraggedBesideLoop::new();
+    assert!(s.solves("first") >= LOOPED_BLOCKS, "the joints are solved along the timeline");
+    let joined = s.at(s.joined);
+    assert!(joined.dist(Vec3::ZERO) > 1.0, "the joints place the part: {joined:?}");
+    for x in 2..6 {
+        s.drag_to(x);
+        let solves = s.solves("drag");
+        assert!(solves <= 2, "step to {x} mm: {solves} solves");
+        assert!(s.at(s.loose).dist(Vec3::new(x as f64, 0.0, 0.0)) < 1e-9, "the loose part is at {:?}", s.at(s.loose));
+        assert!(s.at(s.joined).dist(joined) < 1e-9);
+        assert_eq!(s.solves("the same design again"), 0);
+    }
+}
+
+/// Every change of what the solves along the timeline read has them made again, and setting it
+/// back does too.
+#[test]
+fn a_change_the_joints_read_solves_along_the_timeline_again() {
+    type Edit = fn(&mut DraggedBesideLoop);
+    let first_block_of = |doc: &Document, occ: u64| {
+        let comp = doc.occurrences.iter().find(|o| o.id == occ).unwrap().component;
+        doc.features.iter().find(|f| f.component == comp).unwrap().id
+    };
+    let edits: [(&str, Edit); 5] = [
+        ("a joint value", |s| s.doc.assembly.joints[2].values = vec![20.0]),
+        ("a joint suppressed", |s| s.doc.assembly.joints[2].suppressed = true),
+        ("the fixed part moved", |s| s.doc.occurrences.iter_mut().find(|o| o.grounded).unwrap().transform[3][1] = 7.0),
+        ("a part's shape", |s| {
+            if let FeatureKind::Box { height, .. } = &mut s.doc.features[0].kind {
+                *height = "14 mm".into();
+            }
+        }),
+        ("a linked design", |s| {
+            let link = s.doc.links.values_mut().next().unwrap();
+            link.file_sha256 = Some("content-v1:after".into());
+            let feature = link.feature;
+            if let FeatureKind::Box { length, .. } = &mut s.doc.feature_mut(feature).unwrap().kind {
+                *length = "12 mm".into();
+            }
+        }),
+    ];
+    for (what, edit) in edits {
+        let mut s = DraggedBesideLoop::new();
+        let feature = first_block_of(&s.doc, s.joined);
+        let comp = s.doc.feature(feature).unwrap().component;
+        let link = DesignLink { path: "joined.sc".into(), feature, file_sha256: Some("content-v1:before".into()), ..Default::default() };
+        s.doc.links.insert(comp, link);
+        s.solves(what);
+        s.drag_to(2);
+        assert!(s.solves(what) <= 2, "{what}: the drag before it");
+        let (before, places) = (s.doc.clone(), s.model.resolved_occurrences().clone());
+
+        edit(&mut s);
+        let solves = s.solves(what);
+        assert!(solves >= LOOPED_BLOCKS, "{what}: {solves} solves after the change");
+        assert_ne!(*s.model.resolved_occurrences(), places, "{what}: the change moves a part");
+
+        s.doc = before;
+        let solves = s.solves(what);
+        assert!(solves >= LOOPED_BLOCKS, "{what}: {solves} solves after it was undone");
+        assert_eq!(*s.model.resolved_occurrences(), places, "{what}: undone");
+        s.drag_to(3);
+        assert!(s.solves(what) <= 2, "{what}: the drag after it");
+    }
+}
+
+/// A joint on a plane that stands off by the drag's own distance follows the drag, though its
+/// solves are before the marker.
+#[test]
+fn a_joint_that_reads_the_dragged_distance_is_solved_at_every_step() {
+    use crate::joints::{JointOrigin, Snap};
+    let mut s = DraggedBesideLoop::new();
+    let distance = s.doc.features.last().unwrap().param_names[0].clone();
+    assert!(!distance.is_empty(), "the marker's moves are parameters");
+    let plane = PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "XY".into() }), distance: distance.as_str().into() };
+    s.doc.assembly.joints[2].a = JointOrigin::new(0, Snap::Plane { plane: Box::new(plane), pick: None, x: None });
+    s.solves("first");
+    for x in 2..5 {
+        let before = s.at(s.slid);
+        s.drag_to(x);
+        let solves = s.solves("drag");
+        assert!(solves >= LOOPED_BLOCKS, "step to {x} mm: {solves} solves");
+        assert!((s.at(s.slid).dist(before) - 1.0).abs() < 1e-9, "the slider's part follows by 1 mm, from {before:?} to {:?}", s.at(s.slid));
+    }
+}
+
+/// The parts a weld ties come from a table filled in beside the design, so nothing tells that they
+/// are the same: a design with welds is solved every time.
+#[test]
+fn a_design_with_welds_is_solved_at_every_step_of_a_drag() {
+    let mut s = DraggedBesideLoop::new();
+    s.doc.welds.push(crate::weld::WeldRecord {
+        id: 900,
+        number: 1,
+        label: None,
+        settings: crate::weld::WeldSettings::default(),
+        symbol: None,
+        symbol_place: None,
+        suppressed: false,
+        symbol_deleted: false,
+    });
+    s.solves("first");
+    for x in 2..4 {
+        s.drag_to(x);
+        let solves = s.solves("drag");
+        assert!(solves >= LOOPED_BLOCKS, "step to {x} mm: {solves} solves");
+    }
+}
+
 /// A joint side on a plane or axis made every change of any body, also in parts no joint touches,
 /// solve all joints again. The sides that stay where they are on their part no longer do, the parts
 /// stand where solving at every step puts them, and a side that can change is still followed.

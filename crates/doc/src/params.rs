@@ -20,6 +20,21 @@ use crate::{DocError, Document, FeatureKind, MAX_PARAMS, Result};
 /// Most rows a refused import names one by one.
 const MOST_ROWS_NAMED: usize = 10;
 
+thread_local! {
+    /// Whether this thread read the named inputs of a design's features ([`reads_named_inputs`]).
+    static NAMED_INPUTS_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// What `f` gives, and whether it read any named input of a design's features: every way to a
+/// parameter's value walks them ([`Document::walk_named_inputs`]).
+pub(crate) fn reads_named_inputs<R>(f: impl FnOnce() -> R) -> (R, bool) {
+    let outer = NAMED_INPUTS_READ.replace(false);
+    let made = f();
+    let read = NAMED_INPUTS_READ.get();
+    NAMED_INPUTS_READ.set(outer || read);
+    (made, read)
+}
+
 /// Whether an expression of a feature is one of its inputs, which become model parameters named
 /// in walk order (`dN`), or a coordinate of a primitive's placement point, which gets no name and
 /// keeps bare numbers in mm whatever the design's units.
@@ -2327,6 +2342,7 @@ impl Document {
     /// Each named feature input, in the order [`Self::param_defs`] lists them: its name,
     /// expression and kind.
     fn walk_named_inputs<'a>(&'a self, visit: &mut dyn FnMut(&'a str, &'a Expr, Kind)) {
+        NAMED_INPUTS_READ.set(true);
         for f in &self.features {
             if f.param_names.is_empty() {
                 continue;
