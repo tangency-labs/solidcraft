@@ -1254,6 +1254,39 @@ pub enum Toward {
     },
 }
 
+/// Whether the plane through `origin` square to `normal` never meets the cylinder of `radius`
+/// about the axis through `centre` square to `x_axis` and `y_axis`
+/// (`query::api_queries::plane_clear_of_cylinder`). False for a coordinate that is not finite.
+#[must_use]
+pub fn plane_clear_of_cylinder(
+    origin: [f64; 3],
+    normal: [f64; 3],
+    centre: [f64; 3],
+    [x_axis, y_axis]: [[f64; 3]; 2],
+    radius: f64,
+    length: f64,
+    margin: f64,
+) -> bool {
+    let finite = |p: [f64; 3]| p.iter().all(|x| x.is_finite());
+    if ![origin, normal, centre, x_axis, y_axis]
+        .into_iter()
+        .all(finite)
+    {
+        return false;
+    }
+    let at = |[x, y, z]: [f64; 3]| Point3::new(x, y, z);
+    let along = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
+    q::plane_clear_of_cylinder(
+        at(origin),
+        along(normal),
+        at(centre),
+        [along(x_axis), along(y_axis)],
+        radius,
+        length,
+        margin,
+    )
+}
+
 /// The least length an extension from the points `from` (on the edges it grows past) runs to
 /// reach `toward` from each: the farthest of them from it, a path on a surface being never
 /// shorter than the straight distance (`query::api_queries::farthest_from_plane`,

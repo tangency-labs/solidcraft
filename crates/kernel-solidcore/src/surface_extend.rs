@@ -92,7 +92,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::extend::{ExtendRefusal, PastCorner};
-use solidcore_ops::measure::Toward;
+use solidcore_ops::measure::{Toward, plane_clear_of_cylinder};
 use solidcore_ops::ruled_strip::{Reach, Refused, far_tolerance, ruling_angle};
 use solidcore_ops::seam_ends::{direction_from_vertex, inward_part, seam_direction};
 use solidcore_record::Vec3;
@@ -2651,6 +2651,20 @@ pub(crate) fn was_stopped(_e: &KernelError) -> bool {
     stopped()
 }
 
+/// Whether every face of `r` lies on a cylinder that the plane of `tool` never meets: parallel to
+/// its axis and farther from it than its radius, so that no natural extension reaches it. A plane
+/// that leans off the axis at all over `longest` is not counted. False for any other face or tool.
+fn misses_every_round(r: &brep::Brep, tool: &SplitTool, longest: f64) -> bool {
+    let SplitTool::Plane(plane) = tool else { return false };
+    let (origin, normal) = (plane.origin, plane.normal());
+    !r.faces.is_empty()
+        && r.faces.iter().all(|f| {
+            let brep::Surface::Cylinder { frame, radius } = &f.surface else { return false };
+            let (origin, normal) = ([origin.x, origin.y, origin.z], [normal.x, normal.y, normal.z]);
+            plane_clear_of_cylinder(origin, normal, frame.origin, [frame.x_axis, frame.y_axis], *radius, longest, r.tolerance.max(1e-6))
+        })
+}
+
 /// The faces extended past the target and cut back where the target meets them ([`cut_back`]):
 /// of the shells that grew, the pieces the faces themselves lie in; a shell apart kept whole. The
 /// extension is first built a little past the least length that can reach the target
@@ -2674,6 +2688,20 @@ pub(crate) fn was_stopped(_e: &KernelError) -> bool {
 /// length named is what the others leave open, not where the sheet closes.)
 fn up_to(body: &Body, at: &[Vec3], picked: &[(usize, usize)], tool: &SplitTool, mode: ExtendMode) -> Result<Body> {
     let longest = body.size().max(1e-6) * REACH;
+    // A plane that the rounds never meet, however far they go, is told before the search builds
+    // extension after extension to find that out (#45053): refused as the search would refuse it.
+    if mode == ExtendMode::Natural && misses_every_round(body.record(), tool, longest) {
+        let grown_at;
+        let at = if body.face_count() == 1 {
+            at
+        } else {
+            grown_at = grown_middles(body.record(), picked, &grown(body, body.record(), picked)?.faces)?;
+            &grown_at
+        };
+        if let Err(r) = within_a_turn(body, at, longest) {
+            return Err(short_of(r, "target"));
+        }
+    }
     let first = first_length(body, body.record(), picked.iter().map(|(e, _)| *e), toward_tool(tool), longest);
     // the cut's first refusal (the target misses the extension), said where no length reaches it
     let mut missed = None;
@@ -5824,6 +5852,29 @@ mod tests {
         let tube = crate::extrude_sheet(&Plane::XY, &[circle], 0.0, 20.0).unwrap();
         let cut = SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 0.0, 0.0), Vec3::X).unwrap());
         crate::trim_keep(&tube, &cut, TrimKeep::Side(Vec3::new(10.0, 0.0, 10.0))).unwrap()
+    }
+
+    /// #45053: the half tube of radius 10 about Z never meets the planes y = ±20 or x = -12,
+    /// however far it goes round: refused as wrapping past a full turn, naming the 10 π that fits,
+    /// without the hundred and more extensions the search built (53 s). A plane it does meet,
+    /// y = 9, is still reached, and one at the radius is left to the search.
+    #[test]
+    fn up_to_a_plane_a_round_never_meets_is_refused_without_the_search() {
+        let tube = half_tube();
+        let at = [Vec3::new(0.0, 10.0, 10.0)];
+        let picked = picked_edges(tube.record(), tube.size(), &at).unwrap();
+        let plane = |o: Vec3, n: Vec3| SplitTool::Plane(Plane::from_normal(o, n).unwrap());
+        for (o, n) in [(Vec3::new(0.0, 20.0, 0.0), Vec3::Y), (Vec3::new(0.0, -20.0, 0.0), Vec3::Y), (Vec3::new(-12.0, 0.0, 0.0), Vec3::X)] {
+            let tool = plane(o, n);
+            assert!(misses_every_round(tube.record(), &tool, 1e6));
+            let e = up_to(&tube, &at, &picked, &tool, ExtendMode::Natural).unwrap_err().to_string();
+            assert!(e.contains("can't reach the target") && e.contains("wrap round its surface past a full turn"), "{e}");
+            let fits = solidcraft_kernel_api::fit::named_fit(&e).unwrap_or_else(|| panic!("{e}"));
+            assert!((10.0 * PI - fits).abs() < 1e-3, "{e}");
+        }
+        assert!(!misses_every_round(tube.record(), &plane(Vec3::new(0.0, 10.0, 0.0), Vec3::Y), 1e6));
+        assert!(!misses_every_round(tube.record(), &plane(Vec3::new(-20.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.01)), 1e6));
+        assert!(!misses_every_round(tube.record(), &plane(Vec3::new(-5.0, 0.0, 0.0), Vec3::X), 1e6));
     }
 
     /// #38414: the half tube has the half turn its trim took away, 10 π = 31.416, before its side
