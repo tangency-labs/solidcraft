@@ -6,8 +6,8 @@
 //!
 //! In Assemble mode the part that moves does not depend on the active component: it is the
 //! outermost placement on the grabbed body's path from the design root that is not grounded
-//! ([`assemble_placement_of`]). Only with Drag set to Active component's parts is that path taken
-//! from the active placement on ([`active_placement_of`]). A press on a part that can't move (grounded all the way down, or
+//! ([`assemble_placement_on`]). Only with Drag set to Active component's parts is that path taken
+//! from the active placement on ([`active_placement_on`]). A press on a part that can't move (grounded all the way down, or
 //! a plain body that is in no component) says why in the status line and draws no selection box.
 //!
 //! Floating chains move together whichever member is grabbed. Parts held by joints to something
@@ -69,19 +69,17 @@ pub(crate) enum Stuck {
     JoinedOutside(String),
 }
 
-/// The placement an Assemble-mode drag on `body` moves, with the placements that move with it
-/// (`Session::drag_group`): the outermost one on the body's path from the design root that is
-/// not grounded, whichever component is active. A part inside a grounded assembly moves inside
-/// it; a free assembly moves whole.
-pub(crate) fn assemble_placement_of(app: &SolveApp, body: &str) -> Result<(Vec<u64>, Vec<Vec<u64>>), Stuck> {
-    outermost_free(app, &body_path(app, body), 0)
+/// The exact path of the placement `body` is in. Empty for a body in no component.
+pub(crate) fn own_path(s: &solidcraft_engine::Session, body: &str) -> Vec<u64> {
+    s.doc.body_frames(&s.model.state()).into_iter().find(|f| f.0 == body).map(|f| f.2).unwrap_or_default()
 }
 
-/// The exact path of the placement `body` sits in, from the design root; empty for a body in no
-/// component.
-fn body_path(app: &SolveApp, body: &str) -> Vec<u64> {
-    let s = &app.session;
-    s.doc.body_frames(&s.model.state()).into_iter().find(|f| f.0 == body).map(|f| f.2).unwrap_or_default()
+/// The placement an Assemble-mode drag on something placed at `path` moves, with the placements
+/// that move with it (`Session::drag_group`): the outermost one on that path from the design root
+/// that is not grounded, whichever component is active. A part inside a grounded assembly moves
+/// inside it; a free assembly moves whole.
+fn assemble_placement_on(app: &SolveApp, path: &[u64]) -> Result<(Vec<u64>, Vec<Vec<u64>>), Stuck> {
+    outermost_free(app, path, 0)
 }
 
 /// The outermost placement of `path` below its first `inside` ones that is not grounded, with the
@@ -101,17 +99,17 @@ fn outermost_free(app: &SolveApp, path: &[u64], inside: usize) -> Result<(Vec<u6
     Err(grounded.map_or(Stuck::PlainBody, Stuck::Grounded))
 }
 
-/// The placement a drag on `body` moves with Drag set to Active component's parts: the outermost
+/// The placement a drag on `body`, placed at `path`, moves with Drag set to Active component's parts: the outermost
 /// one inside the active placement that is not grounded, so a subassembly placed in the active
 /// component moves as one group whichever of its parts is grabbed. With the design itself active
-/// it is [`assemble_placement_of`]'s.
-fn active_placement_of(app: &SolveApp, body: &str) -> Result<(Vec<u64>, Vec<Vec<u64>>), Stuck> {
-    let (path, active) = (body_path(app, body), active_path(app));
+/// it is [`assemble_placement_on`]'s.
+fn active_placement_on(app: &SolveApp, path: &[u64], body: &str) -> Result<(Vec<u64>, Vec<Vec<u64>>), Stuck> {
+    let active = active_path(app);
     if !active.is_empty() && (path.len() <= active.len() || !path.starts_with(&active)) {
-        let part = app.session.occurrence_placement(&path).map_or_else(|_| body.to_string(), |placement| placement.name);
+        let part = app.session.occurrence_placement(path).map_or_else(|_| body.to_string(), |placement| placement.name);
         return Err(Stuck::OutsideActive(part));
     }
-    let (found, group) = outermost_free(app, &path, active.len())?;
+    let (found, group) = outermost_free(app, path, active.len())?;
     // Joints can carry along parts outside the active component, or that component itself: those
     // stay, so what hangs on them does.
     // By component, not by path: a group names its other members by their first placement, which is
@@ -143,27 +141,35 @@ pub(crate) fn within_active(app: &SolveApp, path: &[u64]) -> Option<Vec<u64>> {
         .map(<[u64]>::to_vec)
 }
 
-/// [`assemble_placement_of`] under the window's Drag choice, for a drag or an Alt-turn on a part.
+/// [`scoped_placement`] for a drag or an Alt-turn on `body`.
+pub(crate) fn scoped_placement_of(app: &SolveApp, body: &str) -> Result<(Vec<u64>, Vec<Vec<u64>>), Stuck> {
+    scoped_placement(app, &own_path(&app.session, body), body)
+}
+
+/// [`scoped_placement`] for something placed at `own` that is no body, where one can move.
+pub(crate) fn scoped_placement_on(app: &SolveApp, own: &[u64]) -> Option<(Vec<u64>, Vec<Vec<u64>>)> {
+    scoped_placement(app, own, "").ok()
+}
+
+/// [`assemble_placement_on`] under the window's Drag choice, for the part `body` placed at `own`.
 /// Whole assembly takes it as it is. Subassembly and Local joint keep the subassembly the part
 /// sits in where it is: where that placement is one above the part's own (a free subassembly
 /// around it), the part's own placement moves instead, with what its joints carry along
 /// (`Session::drag_group`); held there, the press is left to `joint_drag` and [`refuse`], as any
 /// held part's is. Active component's parts looks inside the active placement alone
-/// ([`active_placement_of`]).
-pub(crate) fn scoped_placement_of(app: &SolveApp, body: &str) -> Result<(Vec<u64>, Vec<Vec<u64>>), Stuck> {
+/// ([`active_placement_on`]).
+fn scoped_placement(app: &SolveApp, own: &[u64], body: &str) -> Result<(Vec<u64>, Vec<Vec<u64>>), Stuck> {
     if crate::drag_scope::follows_active(app) {
-        return active_placement_of(app, body);
+        return active_placement_on(app, own, body);
     }
-    let found = assemble_placement_of(app, body)?;
+    let found = assemble_placement_on(app, own)?;
     if crate::drag_scope::reach_scope(app) == solidcraft_engine::doc::joints::ReachScope::Chain {
         return Ok(found);
     }
-    let s = &app.session;
-    let own = body_path(app, body);
     if found.0.len() >= own.len() {
         return Ok(found);
     }
-    s.drag_group(&own).map(|group| (own, group)).map_err(|why| Stuck::Held(why.to_string()))
+    app.session.drag_group(own).map(|group| (own.to_vec(), group)).map_err(|why| Stuck::Held(why.to_string()))
 }
 
 /// The active component's exact placement path: the one activated, or its first; empty with the
@@ -179,11 +185,15 @@ pub(crate) fn active_path(app: &SolveApp) -> Vec<u64> {
         .unwrap_or_else(|| s.doc.first_path(s.active_component))
 }
 
-/// The placement a drag on `body` moves outside Assemble mode (and what Ground acts on): the one
-/// on its path just inside the active placement.
+/// The placement a drag on `body` moves outside Assemble mode (and what Ground acts on):
+/// [`placement_on`] its path.
 pub(crate) fn placement_of(app: &SolveApp, body: &str) -> Option<Vec<u64>> {
-    let s = &app.session;
-    let (_, _, path, _) = s.doc.body_frames(&s.model.state()).into_iter().find(|f| f.0 == body)?;
+    placement_on(app, &own_path(&app.session, body))
+}
+
+/// The placement on `path` just inside the active placement. `None` for the active placement
+/// itself and for anything outside it.
+pub(crate) fn placement_on(app: &SolveApp, path: &[u64]) -> Option<Vec<u64>> {
     let active = active_path(app);
     if path.len() <= active.len() || !path.starts_with(&active) {
         return None;

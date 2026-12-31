@@ -6939,7 +6939,7 @@ fn fields_of_one_purpose_take_the_same_picks() {
     /// - The Joint window's own fields are built by hand until they take a position with a direction.
     /// - Section Analysis takes axes, edges and points as well, and works its plane out of them.
     /// - Align's sides take no component for bodies, which follow a frame on their own component
-    ///   only, and no sketch point for components.
+    ///   only, and no snap point in the Assemble Mode tab.
     const EXCEPTIONS: [&str; 31] = [
         "construct.axis.edge: Edge",
         "construct.axis.normal_to_face: Face or plane",
