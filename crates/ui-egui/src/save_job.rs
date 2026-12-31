@@ -195,6 +195,8 @@ impl CableWork {
         match self {
             Self::None => false,
             Self::Applying => true,
+            // Even a plain save takes a pending rebuild, invalidating the draft's picks.
+            Self::Draft if session.rechecking() => true,
             Self::Draft => match params.get("path").and_then(Value::as_str).filter(|p| !p.trim().is_empty()) {
                 Some(path) => session.path.as_deref().is_none_or(|old| !solidcraft_engine::io::vfs::same_path_text(old, path)),
                 None => command == "file.save_as",
@@ -740,11 +742,11 @@ fn classify_save_all_tab(
     seen_paths: &[String],
 ) -> Option<Result<(), &'static str>> {
     // The session alone can still look clean until the confirmed change lands.
-    if cable == CableWork::Applying {
-        return Some(Err("cable"));
-    }
-    if !session.is_dirty() || session.unchanged_import() {
+    if cable != CableWork::Applying && (!session.is_dirty() || session.unchanged_import()) {
         return None;
+    }
+    if cable.blocks_save(session, "file.save", &Value::Null) {
+        return Some(Err("cable"));
     }
     if let Some(reason) = solidcraft_engine::save_all_skip_reason(session) {
         return Some(Err(reason));

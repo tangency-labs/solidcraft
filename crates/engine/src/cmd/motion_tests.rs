@@ -5330,6 +5330,34 @@ fn route_check_installed_needs_the_flexible_routes_own_geometry() {
 }
 
 #[test]
+fn route_check_installed_refuses_an_anchor_posed_only_during_the_drive() {
+    let dir = out_dir("route-flexible-hinge");
+    let path = dir.join("hinge.sc");
+    run(&mut video_hinge(), "file.save", json!({"path": path}));
+    let mut s = Session::default();
+    let top = run(&mut s, "component.insert_design", json!({"path": path, "flexible": true}))["occurrence"].as_u64().unwrap();
+    let arm = occ(&s, "Arm");
+    let anchors = json!([{"occurrence": "root", "point": [18, 8, 16]}, {"occurrence": [top, arm], "point": [18, 8, 6]}]);
+    run(&mut s, "route.create", json!({"name": "Wire", "anchors": anchors, "lengths": [10], "od": 1}));
+    run(&mut s, "route.accept", json!({"route": "Wire"}));
+    let before = (s.doc.clone(), s.undo.len(), s.redo.len());
+    let home = run(&mut s, "route.check", json!({"route": "Wire", "installed": true, "current_pose": true}));
+    assert_eq!(home["shape"]["samples"][0]["result"], "solved", "{home}");
+
+    // The tip turns about (0, 8) to (0, 26, 6). Only the flexible copy moves:
+    // the check that follows it needs sqrt(18² + 18² + 10²) mm, not the design's 10.
+    let mut sweep = json!({"route": "Wire", "joint": "Swing", "from": 0, "to": 90, "samples": 2});
+    let shown = run(&mut s, "route.check", sweep.clone());
+    assert!((shown["lengths_mm"][1].as_f64().unwrap() - 748.0_f64.sqrt()).abs() < 1e-6, "{shown}");
+    assert_eq!(shown["shape"]["samples"][1]["result"], "too_short", "{shown}");
+    sweep["installed"] = json!(true);
+    let why = s.execute("route.check", &sweep).unwrap_err().to_string();
+    assert!(why.contains("anchor 1") && why.contains("component.link_mode"), "{why}");
+    assert_eq!((s.doc.clone(), s.undo.len(), s.redo.len()), before);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn route_check_cannot_follow_a_saved_installation_missing_a_span_or_an_anchor() {
     let mut s = Session::default();
     let anchors = json!([{"occurrence": "root", "point": [0, 0, 0]}, {"occurrence": "root", "point": [30, 0, 0]}]);

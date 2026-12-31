@@ -643,6 +643,8 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let at = match saved {
             Some(route) if params.installed => {
+                // A flexible link can first move an anchor or guide off the design pose during the drive.
+                super::routes::check_preview_pose(&t, route, cmd)?;
                 // Use the body's placement, including the clamp axes and the guide's offset.
                 // Only the joints follow the motion's history, not the cable.
                 let placed = route.placed_anchors(&t.doc)?;

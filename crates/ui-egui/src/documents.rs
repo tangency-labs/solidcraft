@@ -146,6 +146,14 @@ pub(crate) fn cable_applying(app: &SolveApp, i: usize) -> bool {
     cable_work(app, i) == CableWork::Applying
 }
 
+/// A client switching the visible tab would cancel an Apply even if it kept the design open.
+pub(crate) fn check_cable_switch(app: &SolveApp) -> Result<(), String> {
+    if cable_applying(app, app.docs.active) {
+        return Err(tr!(app, "ui.cable.finish_first").to_owned());
+    }
+    Ok(())
+}
+
 pub(crate) fn finish_cable_first(app: &mut SolveApp) {
     app.set_localized_status(tr!(app, "ui.cable.finish_first").to_owned(), true);
 }
@@ -2788,6 +2796,7 @@ pub(crate) fn open_beside(app: &mut SolveApp, id: &str) -> Result<Beside, String
         ));
     }
     room_beside(app)?;
+    check_cable_switch(app)?;
     let left = tab_id_mut(app, app.docs.active);
     let kept = left_open(app);
     let level = app.session.param_check;
@@ -3145,8 +3154,8 @@ pub(crate) fn reuse_path_read_only(app: &mut SolveApp, path: &str, read_only: bo
     }
     // A queued Open can find a tab just opened behind this one. Switching to
     // it here would cancel the Apply that kept the first Open behind.
-    if index != app.docs.active && cable_applying(app, app.docs.active) {
-        return Err(tr!(app, "ui.cable.finish_first").to_owned());
+    if index != app.docs.active {
+        check_cable_switch(app)?;
     }
     let writable_again = set_tab_read_only(app, index, read_only, on_disk);
     switch(app, index);
@@ -3485,6 +3494,7 @@ pub(crate) fn run_in_new_tab(app: &mut SolveApp, id: &str, params: Value) -> Res
             }
         };
     }
+    check_cable_switch(app)?;
     let before = app.docs.active;
     open_tab(app, Session::default())?;
     crate::prefs::apply_new_design(app);
@@ -3617,6 +3627,7 @@ pub(crate) fn command(app: &mut SolveApp, id: &str, p: &Value) -> Result<Value, 
         if app.docs.group.is_some() || app.docs.save_prompt_busy() {
             return Err("finish the save prompt before showing another design".into());
         }
+        check_cable_switch(app)?;
         switch(app, at);
         if app.docs.active != at {
             return Err("document.activate: the design could not be shown".into());
@@ -3655,9 +3666,8 @@ pub fn export(session: &mut Session) -> Result<Value, String> {
 /// without asking. An active design with unsaved changes stays open instead (`kept_open`), except
 /// where a page embeds the app: that page keeps the designs. A text that does not read changes nothing.
 pub fn import(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
-    if app.file_picker_busy() || app.file_load.busy() || app.docs.save_prompt_busy() {
-        return Err("a file is being opened or saved, or designs are being closed: try again".into());
-    }
+    check_noninteractive_idle(app)?;
+    check_cable_switch(app)?;
     let text = p.get("text").and_then(Value::as_str).ok_or("missing `text` (the design's JSON)")?;
     let mut doc = solidcraft_engine::io::read_design(text.as_bytes()).map_err(|e| e.to_string())?;
     if let Some(name) = p.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()) {
@@ -10741,6 +10751,43 @@ mod tests {
             assert!(!h.app.home.open && !h.app.session.is_dirty());
             assert_eq!(solidcraft_engine::io::read_design(&std::fs::read(path).unwrap()).unwrap().cable_routes.len(), 1);
         }
+    }
+
+    #[test]
+    fn a_client_cannot_switch_away_from_a_confirmed_cable() {
+        let mut h = design_open();
+        let other = h.app.session.document_id.clone();
+        let text = h.app.session.doc.to_json();
+        open_tab(&mut h.app, Session::default()).unwrap();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+        h.app.run("file.save_as", json!({"path":h.dir.join("Harness.sc")})).unwrap();
+        let uid = h.app.session.uid;
+        let undo = h.app.session.undo.len();
+        pending_cable_apply(&mut h);
+        let new = json!({"command":"file.new","params":{}});
+        for (method, params) in [
+            ("document.import", json!({"text":text})),
+            ("engine.execute", new.clone()),
+            ("command", json!({"command":"file.new","params":{"new_tab":true}})),
+            ("engine.batch", json!({"commands":[new]})),
+            ("engine.script", json!([new])),
+            ("engine.execute", json!({"command":"document.activate","params":{"document_id":other}})),
+            ("engine.execute", json!({"command":"view.previous_tab"})),
+        ] {
+            let (request, reply) = crate::control::ControlRequest::new(method, params);
+            h.app.run_control(&h.ctx, request);
+            let result = reply.try_recv().unwrap();
+            assert_eq!(h.app.session.uid, uid, "{method}: {result}");
+            assert_eq!(result["error"], tr!(h.app, "ui.cable.finish_first"), "{method}: {result}");
+            assert!(cable_applying(&h.app, 1) && h.app.docs.count() == 2);
+        }
+        h.frames(3);
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+        assert_eq!(h.app.session.doc.cable_routes.len(), 1);
+        let reply = h.call_queued("document.import", json!({"text":text})).0;
+        assert_eq!(reply["ok"], true, "{reply}");
+        let kept = h.app.docs.background().find(|s| s.uid == uid).unwrap();
+        assert!(kept.is_dirty() && kept.doc.cable_routes.len() == 1);
     }
 
     #[test]

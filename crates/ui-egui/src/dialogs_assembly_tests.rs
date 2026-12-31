@@ -405,10 +405,18 @@ fn cable_route_keeps_its_draft_until_cancel_when_an_open_rebuild_finishes() {
     h.frames(240);
     assert_eq!(h.app.cable_route.as_ref().unwrap().anchors.len(), 1);
     assert!(h.app.session.rechecking());
+    // Even saving to the same path would take the rebuild under the draft.
+    let save = h.app.run("file.save", json!({}));
+    h.frames(2);
+    assert!(h.app.cable_route.is_some(), "save lost the picked anchor: {save:?}");
+    assert_eq!(save.unwrap_err(), crate::tr!(h.app, "ui.cable.finish_first"));
+    assert_eq!(h.app.cable_route.as_ref().unwrap().anchors.len(), 1);
+    assert!(h.app.session.rechecking());
     crate::cable_route::cancel(&mut h.app);
     h.frames(120);
     assert!(!h.app.session.rechecking());
     assert!(h.app.session.doc.cable_routes.is_empty() && !h.app.session.is_dirty());
+    h.app.run("file.save", json!({})).unwrap();
 }
 
 #[test]

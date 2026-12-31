@@ -3277,7 +3277,8 @@ impl SolveApp {
                     let from_assistant = self.agent_chat.following_document || agent_chat::dispatching_turn(self).is_some();
                     if from_assistant && !self.preferences.agent_follow_opened_tabs {
                         documents::cycle_background(self, id == "view.next_tab");
-                    } else {
+                    } else if self.docs.count() > 1 {
+                        documents::check_cable_switch(self)?;
                         documents::cycle(self, id == "view.next_tab");
                     }
                 }
