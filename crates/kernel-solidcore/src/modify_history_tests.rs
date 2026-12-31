@@ -1197,7 +1197,9 @@ fn a_face_moved_on_its_own_solid_keeps_the_solid_beside_it() {
 
 /// Two solids that share a wall have two faces there, and a pick on it means the first of the two. A
 /// saved design keeps the one it had: each solid is sewn alone (#40899), and the pick still finds the
-/// face it finds in the body sewn in one go, as every stitch did before.
+/// face it found when every stitch sewed all of them in one go. The sheets named here are what that
+/// stitch picked, read off `main` at a54fc1a01b with the sheets listed first to last and last to
+/// first; it refused the smaller cube's sheets listed last to first, so either face will do there.
 #[test]
 fn a_pick_on_a_shared_wall_means_the_face_it_means_sewn_in_one_go() {
     let block = |[x, y, z]: [f64; 3], [l, w, h]: [f64; 3]| box_solid(Vec3::new(x, y, z), Vec3::new(x + l, y + w, z + h)).unwrap();
@@ -1206,10 +1208,10 @@ fn a_pick_on_a_shared_wall_means_the_face_it_means_sewn_in_one_go() {
     let floors = [block([0.0; 3], [20.0, 25.0, 6.0]), block([0.0, 0.0, 6.0], [20.0, 25.0, 9.0])];
     let three = [block([0.0; 3], [20.0, 25.0, 5.0]), block([0.0, 0.0, 5.0], [20.0, 25.0, 7.0]), block([0.0, 0.0, 12.0], [20.0, 25.0, 3.0])];
     for (what, solids, walls) in [
-        ("cubes", &cubes[..], &[Vec3::new(10.0, 5.0, 5.0)][..]),
-        ("a small one", &small[..], &[Vec3::new(10.0, 2.5, 2.5)][..]),
-        ("floors", &floors[..], &[Vec3::new(10.0, 12.5, 6.0)][..]),
-        ("three", &three[..], &[Vec3::new(10.0, 12.5, 5.0), Vec3::new(10.0, 12.5, 12.0)][..]),
+        ("cubes", &cubes[..], &[(Vec3::new(10.0, 5.0, 5.0), [Some(8), Some(3)])][..]),
+        ("a small one", &small[..], &[(Vec3::new(10.0, 2.5, 2.5), [Some(8), None])][..]),
+        ("floors", &floors[..], &[(Vec3::new(10.0, 12.5, 6.0), [Some(0), Some(0)])][..]),
+        ("three", &three[..], &[(Vec3::new(10.0, 12.5, 5.0), [Some(11), Some(17)]), (Vec3::new(10.0, 12.5, 12.0), [Some(6), Some(0)])][..]),
     ] {
         for last_first in [false, true] {
             let mut sheets: Vec<Body> = solids.iter().flat_map(|s| crate::unstitch(s, &[]).unwrap().0).collect();
@@ -1218,15 +1220,15 @@ fn a_pick_on_a_shared_wall_means_the_face_it_means_sewn_in_one_go() {
             }
             let sheets: Vec<&Body> = sheets.iter().collect();
             let apart = crate::surfaces::stitch_at_requested_tolerance(&sheets, 1e-4).unwrap();
-            let whole = crate::surfaces::stitch(&sheets, 1e-4).unwrap();
             assert_eq!(apart.material_region_count(), solids.len(), "{what}, last first {last_first}");
-            let faces = |b: &Body| b.history().unwrap().faces.iter().map(|f| f.origins.clone()).collect::<Vec<_>>();
-            let (listed, before) = (faces(&apart), faces(&whole));
-            for &at in walls {
-                let on = |b: &Body| b.faces_within(at, 1e-6).unwrap().len();
-                assert_eq!((on(&apart), on(&whole)), (2, 2), "{what}, last first {last_first}, {at}");
-                let picked = |b: &Body, of: &[Vec<FaceOrigin>]| of[b.face_within(at, 1e-6).unwrap().unwrap()].clone();
-                assert_eq!(picked(&apart, &listed), picked(&whole, &before), "{what}, last first {last_first}, {at}");
+            for &(at, picked) in walls {
+                assert_eq!(apart.faces_within(at, 1e-6).unwrap().len(), 2, "{what}, last first {last_first}, {at}");
+                let face = apart.face_within(at, 1e-6).unwrap().unwrap();
+                let from = &apart.history().unwrap().faces[face].origins;
+                let [FaceOrigin::Face { operand, face: 0 }] = from.as_slice() else { panic!("{from:?}") };
+                if let Some(picked) = picked[usize::from(last_first)] {
+                    assert_eq!(*operand, picked, "{what}, last first {last_first}, {at}");
+                }
             }
         }
     }
