@@ -3673,7 +3673,8 @@ mod imp {
     /// A loft spaced by points on its sections that is not sound gives way to the older spacing's
     /// where that one is ([`first_sound`]). A wall that runs through itself is made again (#38194)
     /// only where the loft was given with that wall before, or neither spacing's is sound: a sound
-    /// loft of either spacing is never replaced by one made again.
+    /// loft of either spacing is never replaced by one made again. Walls asked for between the
+    /// sections ([`LoftWalls::BetweenSections`]) are made that way or refused.
     fn loft_through(
         sections: &[(Plane, Vec<Piece>)],
         first: usize,
@@ -3687,6 +3688,10 @@ mod imp {
             let options = solidcore_ops::sweep::LoftOptions { homogeneous_spacing, walls, ..options };
             loft_through_spaced(sections, first, curves, degree, (leaves, ends), connected, options)
         };
+        // (walls kept between the sections are spaced by the sections' planes)
+        if options.walls == LoftWalls::BetweenSections {
+            return Ok(build(options.homogeneous_spacing, options.walls)?);
+        }
         if options.homogeneous_spacing || !curves_spacing_matters(curves) {
             return Ok(build(options.homogeneous_spacing, LoftWalls::MadeAgain)?);
         }

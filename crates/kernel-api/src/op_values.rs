@@ -433,6 +433,10 @@ pub struct LoftShape {
     /// #38790, so a loft made then keeps its shape, but one moved by a hair can come out as another.
     /// Closed sections are matched the old way whatever it says.
     pub steady_halves: bool,
+    /// The walls hardly pass the two sections beside them, where one curve through all sections can
+    /// swing far out (#41931); their curvature can jump at a section. For sections on parallel
+    /// planes in order, with both ends as they come.
+    pub walls_between_sections: bool,
 }
 
 impl Default for LoftShape {
@@ -446,6 +450,7 @@ impl Default for LoftShape {
             homogeneous_spacing: false,
             control_point_ends: false,
             steady_halves: false,
+            walls_between_sections: false,
         }
     }
 }

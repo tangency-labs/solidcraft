@@ -2787,7 +2787,8 @@ pub struct LoftOptions {
     /// sections on parallel planes are started alike either way (the kernel's
     /// `sweep::skin_ends::SectionMatch::Turns`).
     pub turns_matched: bool,
-    /// What becomes of a loft whose wall runs through itself: made again by default.
+    /// How the walls run between the sections, and what becomes of a loft whose wall runs through
+    /// itself: made again by default.
     pub walls: LoftWalls,
 }
 

@@ -13784,6 +13784,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             if let Some(keep) = d.extra.get("keep_circle_starts").and_then(Value::as_bool) {
                 p["keep_circle_starts"] = json!(keep);
             }
+            // Keep walls between sections, likewise.
+            if let Some(keep) = d.extra.get("walls_between_sections").and_then(Value::as_bool) {
+                p["walls_between_sections"] = json!(keep);
+            }
             ("solid.loft", p)
         }
         Kind::Sweep { operation, opts } => {
@@ -18462,7 +18466,19 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             d
         }
-        FeatureKind::Loft { sections, operation, rails, rail_fit, centerline, connectors, leave, continuity, keep_circle_starts, .. } => {
+        FeatureKind::Loft {
+            sections,
+            operation,
+            rails,
+            rail_fit,
+            centerline,
+            connectors,
+            leave,
+            continuity,
+            keep_circle_starts,
+            walls_between_sections,
+            ..
+        } => {
             // A section on a flat 3D sketch loop (#32026) has no profile pick to show: the dialog
             // would drop it on OK, so the loft is not edited here (timeline.redefine edits it).
             if sections.iter().any(|sec| !sec.loop_3d.is_empty()) {
@@ -18496,6 +18512,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             crate::loft_handles::restore(&mut d.extra, connectors, leave);
             if *keep_circle_starts {
                 d.extra.insert("keep_circle_starts".into(), json!(true));
+            }
+            if *walls_between_sections {
+                d.extra.insert("walls_between_sections".into(), json!(true));
             }
             d
         }

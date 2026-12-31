@@ -770,7 +770,7 @@ fn rails_as_built(doc: &Document, st: &ModelState, rails: &[crate::SweepRail], c
 /// `at`, when given, asks for a new connector through that point ([`LoftHandles::proposed`]).
 pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, component: u64, at: Option<&LoftHandleAt>) -> Result<LoftHandles> {
     match kind {
-        FeatureKind::Loft { sections, rails, centerline, connectors, leave, continuity, measured_spacing, .. } => {
+        FeatureKind::Loft { sections, rails, centerline, connectors, leave, continuity, walls_between_sections, measured_spacing, .. } => {
             if sections.iter().any(|s| s.point.is_some()) {
                 return Err(DocError::Invalid("a loft to a point has no connectors or end arrows".into()));
             }
@@ -813,6 +813,8 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
                 // An end's continuity (#20545) is measured against its section's extrusion, not
                 // against the loft without it.
                 LeaveRefused::both("an end angle or strength needs both ends of the loft at g0")
+            } else if *walls_between_sections {
+                LeaveRefused::both("a loft that keeps its walls between its sections takes no end angle or strength yet")
             } else if holes {
                 LeaveRefused { angle: Some("a loft through sections with holes takes no end angle yet".into()), strength: None }
             } else {

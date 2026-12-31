@@ -2743,6 +2743,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 crate::dialogs_surface::loft_continuity_rows(host, "lf", continuity, None);
             }
             keep_circle_starts_row(host, &mut d.extra);
+            walls_between_sections_row(host, &mut d.extra);
         }
         Kind::Sweep { operation, opts } => {
             crate::dialogs_sweep::orientation_row(host, opts, "sw");
@@ -3082,6 +3083,20 @@ fn keep_circle_starts_row(host: &mut impl ToolBody, extra: &mut serde_json::Map<
     if keep != before {
         // Unticked is said as such: an edit that does not name the choice keeps the saved one.
         extra.insert("keep_circle_starts".into(), json!(keep));
+    }
+}
+
+/// Keep walls between sections, on a loft: ticked, the loft saves `walls_between_sections: true` and
+/// each wall hardly swings out past the two sections beside it; unticked, the default, the walls follow one
+/// smooth curve through every section.
+fn walls_between_sections_row(host: &mut impl ToolBody, extra: &mut serde_json::Map<String, Value>) {
+    let mut keep = extra.get("walls_between_sections").and_then(Value::as_bool).unwrap_or(false);
+    let before = keep;
+    let help = tr!("ui.loft_walls_between_sections_tip");
+    render(host, [Field::toggle("lf_walls_between_sections", "ui.loft_walls_between_sections", &mut keep).with_help(help)]);
+    if keep != before {
+        // Unticked is said as such, as for the circles' start points.
+        extra.insert("walls_between_sections".into(), json!(keep));
     }
 }
 

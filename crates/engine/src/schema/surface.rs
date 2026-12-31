@@ -1421,6 +1421,12 @@ pub struct SolidLoftParams {
     /// twist the walls. By default a circle on a parallel plane starts in line with the one before.
     #[serde(default)]
     pub keep_circle_starts: Option<bool>,
+    /// Make each wall follow the two sections beside it far more closely, for three or more sections on parallel
+    /// planes in order. Its curvature can jump at a section. By default the walls follow one smooth
+    /// curve through every section, which can swing out past them. Omit with rails, a centerline, an
+    /// apex, a continuity above g0 or a change to an end's angle or strength.
+    #[serde(default)]
+    pub walls_between_sections: Option<bool>,
     /// How the loft meets the straight extrusion of each end section. The default g0 meets it,
     /// g1 matches the tangent plane, g2 also the curvature and g3 also its rate of change.
     /// Use g0 with rails, an apex, a centerline, connectors or a change to an end's angle or strength.

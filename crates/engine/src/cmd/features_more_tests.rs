@@ -15818,6 +15818,50 @@ fn a_loft_between_turned_circles_keeps_their_start_points_when_asked() {
     assert!(s.execute("solid.loft", &json!({"sections": sections, "keep_circle_starts": "yes"})).is_err());
 }
 
+/// Keep walls between sections (#41931) on a loft through circles of radius 4, 9 and 8 at the heights
+/// 0, 10 and 30. The radius over the height is then a cubic between each two circles. Its slope is 0 at
+/// the middle one, where the loft goes from wider to narrower, and `(3 d - 0) / 2` at an end, `d` the
+/// slope of the straight line there: 0.75 and -0.075. The volume is pi times the integral of the
+/// radius squared, by Simpson's rule outside the kernel. Off, the walls are other ones, the choice is
+/// saved only when on, and a redefine that does not name it keeps it. An end above g0 is refused by the
+/// choice's name.
+#[test]
+fn a_loft_keeps_its_walls_between_its_sections_when_asked() {
+    let mut s = crate::schema::tests::session_at(crate::schema::ParamCheck::Strict);
+    for (name, offset, radius) in [("Low", 0, 4), ("Mid", 10, 9), ("High", 30, 8)] {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": offset, "name": name}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": radius}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let sections = json!([{"sketch": "Low"}, {"sketch": "Mid"}, {"sketch": "High"}]);
+    let saved = |s: &Session| s.doc.find_feature("Leg").map(|f| serde_json::to_value(&f.kind).unwrap()).unwrap();
+    run(&mut s, "solid.loft", json!({"sections": sections, "name": "Leg"}));
+    let swings = volume(&mut s);
+    assert!(saved(&s).get("walls_between_sections").is_none(), "off is not saved: {}", saved(&s));
+    run(&mut s, "edit.undo", json!({}));
+
+    run(&mut s, "solid.loft", json!({"sections": sections, "walls_between_sections": true, "name": "Leg"}));
+    let truth = 6_349.607_551_855;
+    assert!(rel(swings, truth) > 1e-3, "the other walls differ: {swings}");
+    assert!(rel(volume(&mut s), truth) < 1e-6, "{} against {truth}", volume(&mut s));
+    assert_eq!(saved(&s)["walls_between_sections"], json!(true));
+    run(&mut s, "timeline.redefine", json!({"feature": "Leg", "command": "solid.loft", "params": {"sections": sections}}));
+    assert!(rel(volume(&mut s), truth) < 1e-6, "a redefine keeps the choice: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+
+    let refused =
+        s.execute("solid.loft", &json!({"sections": sections, "walls_between_sections": true, "continuity": ["g1", "g0"]})).unwrap_err().to_string();
+    assert!(refused.contains("switch off Keep walls between sections"), "{refused}");
+    // Its ends show no angle or strength to drag, with the reason.
+    let handles = |s: &mut Session, on: bool| {
+        run(s, "solid.loft.handles", json!({"params": {"sections": sections, "walls_between_sections": on}}))["ends"][0]["strength_refused"].clone()
+    };
+    assert!(handles(&mut s, true).as_str().is_some_and(|why| why.contains("keeps its walls between its sections")));
+    assert!(handles(&mut s, false).is_null());
+    assert!(s.execute("solid.loft", &json!({"sections": sections, "walls_between_sections": "yes"})).is_err());
+}
+
 /// Where the choice above does not go with the loft, the loft is built as without it: along 1 to 4
 /// straight guide rails the two circles of radius 5 make the cylinder, 250π. Circles drawn half a
 /// turn apart cannot be ruled start to start, every line would go through one point: the refusal

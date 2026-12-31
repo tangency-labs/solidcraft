@@ -5768,6 +5768,195 @@ fn a_loft_between_circles_that_neither_folds_nor_pinches_is_as_it_was() {
     assert!((v - truth).abs() < 1e-6 * truth, "{v} against {truth}");
 }
 
+/// A loft with its walls kept between its sections ([`LoftWalls::BetweenSections`]).
+fn loft_between_sections(sections: &[Vec<Curve>], degree: u32) -> Result<Body, Error> {
+    use solidcore_ops::sweep::{loft_with, LoftOptions, LoftWalls};
+    rig_fixes();
+    let options = LoftOptions {
+        walls: LoftWalls::BetweenSections,
+        ..LoftOptions::default()
+    };
+    loft_with(sections, degree, true, options)
+}
+
+/// tangency-labs/solidcraft#41931: the loft of the test above, asked for with its walls between the
+/// sections, is the solid of revolution [`hermite_revolution`], with one circle on each plane and with
+/// a bore half as wide, which takes a quarter of it. So is one through three circles, which is
+/// asked for at degree 2.
+#[test]
+fn a_loft_keeps_its_walls_between_circles_where_asked() {
+    let up = [0.0, 0.0, 1.0];
+    for (z, r, degree) in [
+        (
+            &[0.0, 10.0, 20.0, 21.0, 31.0][..],
+            &[10.0, 3.0, 8.0, 10.0, 8.0][..],
+            3,
+        ),
+        (&[0.0, 10.0, 30.0][..], &[4.0, 9.0, 8.0][..], 2),
+    ] {
+        for (bore, part) in [(false, 1.0), (true, 0.75)] {
+            let sections: Vec<Vec<Curve>> = z
+                .iter()
+                .zip(r)
+                .map(|(&z, &r)| {
+                    let at = |r: f64| circle([0.0, 0.0, z], up, [1.0, 0.0, 0.0], r);
+                    let mut loops = vec![at(r)];
+                    loops.extend(bore.then(|| at(0.5 * r)));
+                    loops
+                })
+                .collect();
+            let b = loft_between_sections(&sections, degree).unwrap();
+            assert!(b.check(CheckLevel::All).unwrap().is_valid());
+            let (v, truth) = (b.volume(1e-9).unwrap(), part * hermite_revolution(z, r));
+            assert!(
+                (v - truth).abs() < 1e-6 * truth,
+                "bore {bore}: {v} against {truth}"
+            );
+        }
+    }
+}
+
+/// A rectangle `w` by `d` with its corners rounded by `r`, at height `z`, turned `turn` degrees.
+fn turned_rounded_rectangle([w, d, r]: [f64; 3], z: f64, turn: f64) -> Vec<Curve> {
+    let (sin, cos) = turn.to_radians().sin_cos();
+    let at = |x: f64, y: f64| [x * cos - y * sin, x * sin + y * cos, z];
+    let (a, b) = (0.5 * w - r, 0.5 * d - r);
+    let corners = [(a, -b, -90.0), (a, b, 0.0), (-a, b, 90.0), (-a, -b, 180.0)];
+    let on = |(x, y, _): (f64, f64, f64), angle: f64| {
+        let (sin, cos) = angle.to_radians().sin_cos();
+        at(x + r * cos, y + r * sin)
+    };
+    (0..4)
+        .flat_map(|i| {
+            let (corner, next) = (corners[i], corners[(i + 1) % 4]);
+            let (sin, cos) = (corner.2 + turn).to_radians().sin_cos();
+            [
+                Curve::Arc {
+                    center: at(corner.0, corner.1),
+                    axis: [0.0, 0.0, 1.0],
+                    reference: [cos, sin, 0.0],
+                    radius: r,
+                    start: 0.0,
+                    end: PI / 2.0,
+                },
+                Curve::Line {
+                    start: on(corner, corner.2 + 90.0),
+                    end: on(next, next.2),
+                },
+            ]
+        })
+        .collect()
+}
+
+/// tangency-labs/solidcraft#41931: four rounded rectangles, each convex, the upper two turned 15
+/// degrees. The curve through all four swings out past them, and at z = 30 leaves a dent of about 0.1
+/// in the outline beside a corner. With the walls between the sections the outline is convex to 0.005.
+///
+/// The volume was calculated apart from the kernel. A slice between two heights is a sum of the
+/// sections with weights: the cubic of [`hermite_revolution`], with the derivative at an inner
+/// section `e (h a + g b) / (g + h)`, `a` and `b` the steps below and above it over their heights and
+/// `g` and `h` how fast the farthest control point moves in them. `e` is one less the largest `|a| |b| -
+/// a . b` of a control point over the largest `|a| |b|`: 0.8749 and 0.5947. No step is steep enough to
+/// lengthen it. The slice's area is Green's integral over the summed arcs (the rational quarter circle in its own
+/// parameter) and lines, by Gauss's rule of 16 points in each, and in each height.
+#[test]
+fn a_loft_between_turned_rounded_rectangles_gets_no_dent_where_its_walls_stay_between() {
+    let sections: Vec<Vec<Curve>> = [
+        ([20.0, 12.0, 3.0], 0.0, 0.0),
+        ([18.0, 11.0, 3.0], 12.0, 0.0),
+        ([12.0, 7.5, 3.0], 24.0, 15.0),
+        ([11.0, 6.5, 3.0], 36.0, 15.0),
+    ]
+    .map(|(size, z, turn)| turned_rounded_rectangle(size, z, turn))
+    .to_vec();
+    // how far the outline at z = 30 lies inside a chord of it, seen from 0 to 108 degrees
+    let dent = |b: &Body| {
+        let outline: Vec<[f64; 2]> = (0..54)
+            .map(|i| {
+                let (sin, cos) = (2.0 * f64::from(i)).to_radians().sin_cos();
+                let (mut lo, mut hi) = (2.0, 14.0);
+                for _ in 0..15 {
+                    let mid = 0.5 * (lo + hi);
+                    let class = b.classify_point([mid * cos, mid * sin, 30.0]).unwrap();
+                    if class == solidcore_ops::PointClass::Inside {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                [lo * cos, lo * sin]
+            })
+            .collect();
+        let mut deepest = 0.0_f64;
+        for span in 2..24 {
+            for chord in outline.windows(span + 1) {
+                let ([x, y], [u, v]) = (chord[0], chord[span]);
+                let (dx, dy) = (u - x, v - y);
+                for q in chord {
+                    let inside = (dy * (x - q[0]) - dx * (y - q[1])) / dx.hypot(dy);
+                    deepest = deepest.max(inside);
+                }
+            }
+        }
+        deepest
+    };
+    let swings = loft(&sections, 3, true).unwrap();
+    assert!(dent(&swings) > 0.05, "{}", dent(&swings));
+    let b = loft_between_sections(&sections, 3).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    assert!(dent(&b) < 0.005, "{}", dent(&b));
+    let (v, truth) = (b.volume(1e-9).unwrap(), 4_994.157_376_446);
+    assert!((v - truth).abs() < 1e-7 * truth, "{v} against {truth}");
+}
+
+/// tangency-labs/solidcraft#41931: a rounded rectangle that gets narrower first and shallower after.
+/// Below the middle section its depth is 12 at both ends, so no wall belongs past y = 6 there. The
+/// curve through all three swings out by more than 0.3. No point goes on in its own direction at the middle
+/// section, so the walls between the sections stand upright there and stay within 6. The volume is
+/// calculated as in the test above, `e` being 0.
+#[test]
+fn a_loft_that_narrows_one_way_after_the_other_stays_between_its_sections() {
+    let sections: Vec<Vec<Curve>> = [
+        ([20.0, 12.0, 1.0], 0.0),
+        ([12.0, 12.0, 1.0], 12.0),
+        ([12.0, 6.0, 1.0], 24.0),
+    ]
+    .map(|(size, z)| turned_rounded_rectangle(size, z, 0.0))
+    .to_vec();
+    let passes = |b: &Body, y: f64| {
+        (1..12).any(|z| {
+            b.classify_point([0.0, y, f64::from(z)]).unwrap() == solidcore_ops::PointClass::Inside
+        })
+    };
+    assert!(passes(&loft(&sections, 2, true).unwrap(), 6.3));
+    let b = loft_between_sections(&sections, 2).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    assert!(!passes(&b, 6.0001) && passes(&b, 5.99));
+    let (v, truth) = (b.volume(1e-9).unwrap(), 3_543.398_223_686);
+    assert!((v - truth).abs() < 1e-7 * truth, "{v} against {truth}");
+}
+
+/// Walls between sections need the sections on parallel planes in order: a tilted one and one out of
+/// order are refused for that. Two sections have one wall between them either way.
+#[test]
+fn a_loft_whose_walls_stay_between_its_sections_needs_them_stacked() {
+    let up = [0.0, 0.0, 1.0];
+    let at = |z: f64, n: [f64; 3]| vec![circle([0.0, 0.0, z], n, [1.0, 0.0, 0.0], 5.0)];
+    let tilted = [0.0, -0.5_f64.sqrt(), 0.5_f64.sqrt()];
+    for (what, last) in [("tilted", at(30.0, tilted)), ("out of order", at(10.0, up))] {
+        let refused = loft_between_sections(&[at(0.0, up), at(20.0, up), last], 3).unwrap_err();
+        let text = format!("{refused:?}");
+        assert!(text.contains("parallel plane"), "{what}: {text}");
+    }
+    let two = [
+        turned_rounded_rectangle([20.0, 12.0, 3.0], 0.0, 0.0),
+        turned_rounded_rectangle([12.0, 8.0, 3.0], 10.0, 0.0),
+    ];
+    let [kept, plain] = [loft_between_sections(&two, 1), loft(&two, 1, true)]
+        .map(|b| b.unwrap().volume(1e-9).unwrap());
+    assert_eq!(kept, plain);
+}
+
 /// A square bore half as wide as the square block round it, both on the same three planes, the
 /// block's middle moving far sideways. The skin spaced by the sections' motion or by the planes
 /// passes an end plane or turns inside out, so both walls are made again. Leaning each by its

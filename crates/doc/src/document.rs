@@ -2481,6 +2481,11 @@ pub enum FeatureKind {
         /// between circles drawn a quarter turn apart is a hyperboloid.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         keep_circle_starts: bool,
+        /// The walls hardly pass the two sections beside them (Keep walls between sections;
+        /// `format/pending/loft-walls-between-sections.rs`). Off, as lofts saved before it: they follow
+        /// one smooth curve through every section, which can swing out past them.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        walls_between_sections: bool,
         /// Along three or more guide rails the walls lean beside a section that is not square to
         /// the loft, as designs saved before that was mended built them, so their result stays as
         /// it was (`format/pending/loft-rails-leaning.rs`). Off for a new loft, and after

@@ -28984,6 +28984,19 @@ fn feature_tools_with_constructor(
                 })
                 .collect()
         }
+        // The walls between the sections come from the sections alone (#41931).
+        FeatureKind::Loft { walls_between_sections: true, sections, rails, centerline, leave, continuity, .. }
+            if !rails.is_empty()
+                || centerline.is_some()
+                || *continuity != [kernel::Continuity::G0; 2]
+                || crate::LoftEndLeave::any_set(leave)
+                || sections.iter().any(|s| s.point.is_some()) =>
+        {
+            Err(DocError::Invalid(
+                "not supported yet: Keep walls between sections on a loft with guide rails, a centerline, a point as a section, or an end with a continuity, angle or strength: remove those, or switch off Keep walls between sections"
+                    .into(),
+            ))
+        }
         FeatureKind::Loft { sections, rails, rail_fit, centerline, connectors, leave, continuity, rails_leaning, .. }
             if sections.iter().any(|s| s.point.is_some()) =>
         {
@@ -29272,6 +29285,7 @@ fn feature_tools_with_constructor(
             leave,
             continuity,
             keep_circle_starts,
+            walls_between_sections,
             rails_leaning,
             measured_spacing,
             measured_ends,
@@ -29445,6 +29459,7 @@ fn feature_tools_with_constructor(
                     align_circle_seams: !keep_starts,
                     homogeneous_spacing: !*measured_spacing,
                     control_point_ends: !*measured_ends,
+                    walls_between_sections: *walls_between_sections,
                     ..loft_shape::kernel_shape(connectors, leave, &shaped)?
                 };
                 if rails.is_empty() {
@@ -53178,6 +53193,7 @@ mod blend_failing_edge_diagnostic_tests {
                     leave: Default::default(),
                     continuity,
                     keep_circle_starts: false,
+                    walls_between_sections: false,
                     operation: crate::Operation::NewBody,
                     targets: Vec::new(),
                     target_features: Vec::new(),

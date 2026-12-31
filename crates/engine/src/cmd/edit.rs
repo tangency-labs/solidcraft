@@ -6868,6 +6868,13 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         parameters.entry("keep_circle_starts").or_insert_with(|| json!(true));
     }
+    // And so does one that does not name walls_between_sections.
+    if let FeatureKind::Loft { walls_between_sections: true, .. } = &old.kind
+        && cid == "solid.loft"
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("walls_between_sections").or_insert_with(|| json!(true));
+    }
     // A surface loft saved with sampled ends (before #20545's square ends) keeps them while its
     // continuity stays as it was, so its result does not move; one that picks other continuity
     // gets square ends, as a new one does.

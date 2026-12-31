@@ -92,7 +92,7 @@ use solidcore_ops::split::{split_faces, Tool};
 use solidcore_ops::stitch::{merge_faces, stitch, stitch_imported};
 use solidcore_ops::sweep::{
     extrude, loft_with, revolve, screw_sweep, sweep_placed, sweep_stations, Affine, Curve,
-    DraftCorner, Ends, LoftOptions, SweepFrame,
+    DraftCorner, Ends, LoftOptions, LoftWalls, SweepFrame,
 };
 use solidcore_ops::untrim::{untrim_face, Holes};
 use solidcore_ops::{make_sphere, offset, session, Body, FailureCode, Order};
@@ -1017,7 +1017,11 @@ fn call_with_copy(
                 homogeneous_spacing: p["homogeneous_spacing"].as_bool().unwrap_or(false),
                 align_circle_seams: p["align_circle_seams"].as_bool().unwrap_or(true),
                 turns_matched: p["turns_matched"].as_bool().unwrap_or(false),
-                ..LoftOptions::default()
+                walls: match p["walls"].as_str() {
+                    None => LoftWalls::default(),
+                    Some("between_sections") => LoftWalls::BetweenSections,
+                    Some(_) => return Err(bad("walls")),
+                },
             };
             made(loft_with(&sections, degree, cap, options))
         }

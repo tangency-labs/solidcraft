@@ -741,6 +741,7 @@ fn solid_loft_contract_describes_sections_guides_and_operations() {
             "sections",
             "targets",
             "touching",
+            "walls_between_sections",
         ],
     );
     let schema = input_schema_for::<SolidLoftParams>();
@@ -756,6 +757,7 @@ fn solid_loft_contract_describes_sections_guides_and_operations() {
         solid_loft(json!({"connectors": [[{"curve": "c", "at": 0}, {"curve": "c", "at": 1}]], "leave": [null, {"angle": 35, "strength": 1.5}]})),
         solid_loft(json!({"continuity": ["G1", "g3"], "leave": null, "connectors": null, "rails": null, "centerline": null})),
         solid_loft(json!({"keep_circle_starts": true})),
+        solid_loft(json!({"walls_between_sections": true})),
         solid_loft(json!({"operation": "join", "touching": "one_body", "all_bodies_touched": true})),
         solid_loft(json!({"operation": "subtract", "targets": "Pin", "keep_removed": true, "participants": ["Pin"]})),
         solid_loft(json!({"operation": "intersect", "targets": ["Pin"], "body_names": "Stem"})),

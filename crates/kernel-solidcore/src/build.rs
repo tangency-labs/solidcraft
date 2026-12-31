@@ -1460,10 +1460,12 @@ fn refuse_shape_unjoined(joins: LoftJoins, shape: &LoftShape) -> Result<()> {
     Ok(())
 }
 
-/// How solidcore skins a loft of `shape`: how its sections are spaced, and whether each full circle
-/// is lined up with the circle before.
+/// How solidcore skins a loft of `shape`: how its sections are spaced, whether each full circle
+/// is lined up with the circle before, and whether its walls stay between the sections.
 fn skin_options(shape: &LoftShape) -> solidcore_ops::sweep::LoftOptions {
+    use solidcore_ops::sweep::LoftWalls;
     solidcore_ops::sweep::LoftOptions {
+        walls: if shape.walls_between_sections { LoftWalls::BetweenSections } else { LoftWalls::default() },
         align_circle_seams: shape.align_circle_seams,
         homogeneous_spacing: shape.homogeneous_spacing,
         ..Default::default()

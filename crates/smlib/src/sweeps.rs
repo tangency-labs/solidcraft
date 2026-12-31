@@ -374,6 +374,9 @@ impl Brep {
             if options.turns_matched {
                 call["turns_matched"] = json!(true);
             }
+            if options.walls == solidcore_ops::sweep::LoftWalls::BetweenSections {
+                call["walls"] = json!("between_sections");
+            }
             call
         });
         r
