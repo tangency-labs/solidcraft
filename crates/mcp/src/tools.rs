@@ -524,6 +524,26 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "height": {"type": "integer", "minimum": 16, "maximum": 4096, "description": "Render height in pixels per view (default 400)"},
                     "grid": {"type": "boolean", "description": "Include the ground grid (default false)"},
                     "axes": {"type": "boolean", "description": "Include the origin axes for XYZ orientation (default true)"},
+                    "labels": {
+                        "type": "string",
+                        "enum": ["bodies"],
+                        "description": "Optional body callouts: \"bodies\" draws each shown body's name on every captured view and lists labelled, unlabelled and hidden bodies in each view's summary entry",
+                    },
+                    "isolate": {
+                        "type": "array",
+                        "description": "Show only these items across all captured views (as browser.visibility with isolate: true): body names, or occurrence paths ([ids]), not both",
+                        "items": {},
+                    },
+                    "hide": {
+                        "type": "array",
+                        "description": "Hide these items across all captured views (as browser.visibility with visible: false): body (or other Browser item) names and occurrence paths ([ids]). Applied after `isolate`",
+                        "items": {},
+                    },
+                    "opacity": {
+                        "type": "array",
+                        "description": "Draw these items see-through across all captured views, each entry as browser.opacity's parameters, e.g. [{percent: 25, bodies: [\"Shell\"]}] (paths: [[ids]] for placements; 0 hides them)",
+                        "items": {"type": "object"},
+                    },
                 }),
                 &[],
             ),
@@ -640,6 +660,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "exact_brep": {"type": "boolean", "description": "usd: write each body's exact shape beside its mesh (default: true for interchange, false for distribution)"},
                     "base_frame": string("usd physics: a joint origin on a part placed in the design itself; that part's link is written about the origin's point, its axes kept (default: the part's own frame)"),
                     "self_collision": {"type": "boolean", "description": "usd physics: whether an articulation's links collide with each other (default: not written, the simulator decides)"},
+                    "read_back": {"type": "boolean", "description": "usd physics: read the written file again and say in joint_settings which joint values it holds (default false)"},
                     "floating_base": {"type": "boolean", "description": "usd physics: leave grounded parts free, not fixed to the world; the articulation stays rooted there (default false)"},
                     "physics_scene": {"type": "boolean", "description": "usd physics: write a physics scene (default true)"},
                     "couplings": {"type": "string", "enum": ["joints", "mimic"], "description": "usd physics: motion links as PhysX gear and rack-and-pinion joints beside the articulation (joints, the default) or as mimic constraints on the driven joints, which Newton and Isaac Sim read (mimic)"},
@@ -672,7 +693,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              the default writer fails round-trip verification. Returns `ok: true` only when every check passes.",
             object(
                 json!({
-                    "path": string("Output STEP file path (e.g. output.step), inside the server's allowed folders"),
+                    "path": string("Output STEP file path (e.g. output.step), in any folder the agent may use"),
                     "body": string("Optional body name to export (default: all bodies; strict single-solid check unless allow_multiple: true)"),
                     "canonical_pose": {"type": "boolean", "description": "Center bbox at origin and align Lx >= Ly >= Lz with a proper rotation (det=+1) for export without mutating the live model (default false)"},
                     "flip_z": {"type": "boolean", "description": "With canonical_pose: true, also rotate 180 deg about X so a mounting face sits on the bottom (default false)"},
@@ -1032,8 +1053,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              titled \"Open .ext files with …\" list them). \
              A KiCad board takes the options `thickness`, `components`, `copper`, `solder_mask`, `silkscreen`, `holes`, `color`, `representation` and `component_bodies`, the same as \
              `execute` with `doc.open` takes; a component model that could not be read is named in the reply's warnings, with why. A model is \
-             read from the board's folder or from KiCad's own 3D model library on this machine; a model in another folder outside the agent's \
-             folders is refused with the folder named, and the user allows it with `--allow-path`.",
+             read from the board's folder or from KiCad's own 3D model library on this machine; an agent limited to some folders \
+             is refused a model outside them, with the folder and how the user allows it named.",
             object(
                 open_properties(json!({
                     "path": string("Path to a .sc (or .solidcraft), .step/.stp (or packed: .stpZ, .step.gz), .stpx, .3mf, .stl, .obj, .glb, .gltf, OpenUSD (.usd, .usda, .usdc, .usdz) or KiCad board (.kicad_pcb, or the project's .kicad_pro) file"),
@@ -1052,9 +1073,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             "Save the design",
             "Save the design to `path` or its current file (a design opened as .solidcraft keeps that name). New designs are .sc files. The default is a design container; a .json path selects plain JSON. Set format to container or json to override the path. \
              For `cache_level`, `compression`, `linked_bodies` and `preview`, call `execute` with `file.save`. \
-             By default the path must lie in one of the agent's folders: the folder of a design opened or saved in this session (not its hidden files), \
-             SolidCraft's recovery folder, or a folder this server was started with `--allow-path DIR`. For a folder outside them, ask the user \
-             to add `--allow-path` and that folder to this server's arguments in their MCP client configuration.",
+             The path can be in any folder the user can write to, unless the user limited the agent to some folders: \
+             a path outside them is refused, and the refusal says how the user allows it.",
             object(
                 json!({
                     "path": string("Path to save to, e.g. part.sc (default: the current file)"),
@@ -1644,6 +1664,7 @@ pub fn call_tool_with_context(b: &mut dyn Backend, name: &str, args: &Value, opt
         args
     });
     let args = read.as_ref().unwrap_or(args);
+    crate::let_go_if_named(args);
     let empty = Map::new();
     let a = args.as_object().unwrap_or(&empty);
     // A script's steps come one by one, and what they did is taken back from here.
@@ -2775,6 +2796,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
                     "follower_margin",
                     "link_names",
                     "self_collision",
+                    "read_back",
                     "base_frame",
                     "tendons",
                 ],
@@ -3211,6 +3233,7 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
                     "follower_margin",
                     "link_names",
                     "self_collision",
+                    "read_back",
                     "base_frame",
                     "tendons",
                 ],
@@ -3544,6 +3567,7 @@ fn script_file(a: &Map<String, Value>) -> Result<Option<Vec<Value>>, String> {
     if steps.is_empty() {
         return Err(format!("script file `{path}` has no steps"));
     }
+    steps.iter().for_each(crate::let_go_if_named);
     Ok(Some(steps))
 }
 
@@ -5341,7 +5365,9 @@ fn compare_picture(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -
 /// Reading back a file the app writes for this server. An app a server follows without
 /// `--allow-path` judges the write with its open design's folder, which this server does not know
 /// (`Backend::design_path`), so for the reads made through this the file counts too (#39798). Its
-/// folder does not, and a server with `--allow-path` keeps to its own folders.
+/// folder does not, and a server with `--allow-path` keeps to its own folders. The server of the app's
+/// Assistant, which the app starts with the Assistant's own working folder, is as one that follows: the
+/// app adds the open design's folder to its requests as well.
 ///
 /// Where the path leads is taken before the app is asked to write, and only a file there counts: a
 /// link put in its place afterwards is refused, not followed. Read only what the app confirmed.
@@ -5349,7 +5375,11 @@ pub(crate) struct ReadBack(Option<std::path::PathBuf>);
 
 impl ReadBack {
     pub(crate) fn before_writing(b: &dyn Backend, path: &str) -> ReadBack {
-        let scope = vfs::current_scope().filter(|s| !b.in_process() && s.follows_open_design());
+        let assistants = |s: &vfs::PathScope| {
+            let work = solidcraft_engine::recovery::assistant_dir();
+            vfs::destination(&work.to_string_lossy()).is_some_and(|work| s.roots().contains(&work))
+        };
+        let scope = vfs::current_scope().filter(|s| !b.in_process() && (s.follows_open_design() || assistants(s)));
         ReadBack(scope.and_then(|s| vfs::destination(path).filter(|file| !s.contains(file))))
     }
 
