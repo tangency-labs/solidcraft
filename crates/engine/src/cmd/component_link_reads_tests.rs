@@ -626,8 +626,8 @@ mod digests_keep {
     use solidcraft_derive::json;
 
     use super::super::{
-        DIGESTS_SIZE, DigestCache, DigestEntry, FILE_DIGEST_TEST_LOCK, FILE_HASH_COMPUTED, FileDigests, LruCache, absolute, clear_file_digests,
-        digests_cache, file_digests, forget_written_digests,
+        DIGESTS_SIZE, DigestCache, DigestEntry, FILE_DIGEST_TEST_LOCK, FILE_HASH_COMPUTED, FileDigests, LruCache, Others, absolute,
+        clear_file_digests, digests_cache, file_digests, forget_written_digests,
     };
     use super::{run, save_box};
     use crate::Session;
@@ -705,9 +705,9 @@ mod digests_keep {
 
     fn digests(content: u64, any: bool) -> FileDigests {
         if any {
-            FileDigests { content: None, whole: Some(format!("{content:016x}")) }
+            FileDigests { content: None, whole: Some(format!("{content:016x}")), others: Others::None }
         } else {
-            FileDigests { content: Some(format!("content-v1:{content:016x}")), whole: None }
+            FileDigests { content: Some(format!("content-v1:{content:016x}")), whole: None, others: Others::None }
         }
     }
 
@@ -885,7 +885,7 @@ mod digests_keep {
         let mut cache = new_cache();
         for (name, stamp) in names.iter().zip(stamps) {
             for any in [false, true] {
-                let digests = FileDigests { content: None, whole: Some(name.to_string_lossy().into_owned()) };
+                let digests = FileDigests { content: None, whole: Some(name.to_string_lossy().into_owned()), others: Others::None };
                 cache.entries.insert((name.clone(), any), DigestEntry { stamp, bytes_hash: 0, digests, link_paths: None });
             }
         }
@@ -908,6 +908,26 @@ mod digests_keep {
         old.generation = u64::MAX;
         old_forget(&mut old);
         assert_eq!(old.generation, 0);
+    }
+
+    /// A save over a file that a linked STEP file takes a part from forgets the linked file too, by the
+    /// name or the length of the part's file; one whose part's file is another stays.
+    #[test]
+    fn a_written_part_file_takes_the_file_that_uses_it_along() {
+        let at = |len: u64| (UNIX_EPOCH, len);
+        let [part, gone, other] = ["part.stp", "gone.stp", "other.stp"].map(|n| absolute(&Path::new("edge-36646").join(n)));
+        let mut cache = new_cache();
+        for (name, file) in [("a", (part.clone(), Some(at(7)))), ("b", (gone.clone(), None)), ("c", (other, Some(at(9))))] {
+            let digests = FileDigests { content: None, whole: Some(name.into()), others: Others::Read(vec![file]) };
+            cache.entries.insert((name.into(), false), DigestEntry { stamp: at(100), bytes_hash: 0, digests, link_paths: None });
+        }
+        let kept = |cache: &DigestCache| ["a", "b", "c"].map(|name| cache.entries.peek(&(name.into(), false)).is_some());
+        cache.forget_written(&[(part, 1)]);
+        assert_eq!(kept(&cache), [false, true, true]);
+        cache.forget_written(&[(gone, 1)]);
+        assert_eq!(kept(&cache), [false, false, true]);
+        cache.forget_written(&[(PathBuf::from("hard-link.stp"), 9)]);
+        assert_eq!(kept(&cache), [false; 3]);
     }
 
     fn order<V>(cache: &LruCache<u32, V>) -> Vec<u32> {

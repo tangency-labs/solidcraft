@@ -9,14 +9,14 @@
 //! and only what needs it is missing.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use solidcraft_kernel::api::record::step::p21::links::{self, Links, Member, Target};
 use solidcraft_kernel::api::record::step::p21::{self, Exchange};
 use solidcraft_kernel::{guard, watch};
 
 use crate::safe_zip::checked_path;
-use crate::step_files::{Files, Refused};
+use crate::step_files::{Asked, Files, Refused};
 use crate::step_links::Progress;
 use crate::step_xml::{Named, shown_path};
 use crate::{IoError, Result, limits, step_package, step_text, step_xml};
@@ -87,6 +87,9 @@ pub struct Resolved<'a> {
     /// That the text holds a copy of what the links lead to. Nothing is wrong with the file, so this is
     /// for the import's reply and never for the feature it makes.
     pub copied: Option<String>,
+    /// The files on the disk the text also depends on: every one a link was looked for in, found or
+    /// not, as it was just before.
+    pub others: Vec<Asked>,
 }
 
 /// The path a link in the file at `from` names, below the same folder or in the same archive, and
@@ -179,6 +182,9 @@ struct Following<'a> {
     bytes: usize,
     entities: usize,
     missed: BTreeMap<Missed, Named>,
+    /// The places in `loaded` of the files a link that is followed leads through.
+    led: BTreeSet<usize>,
+    others: Vec<Asked>,
 }
 
 fn cancelled() -> IoError {
@@ -215,6 +221,7 @@ impl Following<'_> {
         if self.by_path.len() >= MAX_FILES {
             return Err(IoError::Invalid(format!("the file links to more than {MAX_FILES} other STEP files")));
         }
+        self.others.extend(self.files.on_disk(path));
         let found = match self.files.read(path) {
             Err((why, detail)) => Err((why.into(), detail)),
             Ok(bytes) if step_package::is_packed(&bytes) => Err((Missed::Broken, Some("it is a packed file".into()))),
@@ -234,6 +241,7 @@ impl Following<'_> {
     /// The instance `resource`, named in the file `at`, stands for.
     fn follow(&mut self, mut at: usize, resource: &str) -> Result<std::result::Result<(usize, u64), Why>> {
         let mut resource = resource.to_owned();
+        let mut way = Vec::new();
         for _ in 0..MAX_STEPS {
             let from = self.loaded.get(at).map(|file| file.path.clone()).unwrap_or_default();
             let (path, name) = match target(&from, &resource) {
@@ -244,13 +252,17 @@ impl Following<'_> {
                 Ok(at) => at,
                 Err(why) => return Ok(Err(why)),
             };
+            way.push(at);
             let Some(file) = self.loaded.get(at) else { return Ok(Err((Missed::Missing, None))) };
             let next = match file.links.anchors.get(&name) {
                 None => return Ok(Err((Missed::NoName, None))),
                 Some(None) => return Ok(Err((Missed::Twice, None))),
                 Some(Some(Target::Value)) => return Ok(Err((Missed::Value, None))),
                 Some(Some(Target::Resource(next))) => next,
-                Some(Some(Target::Entity(id))) if file.exchange.get(*id).is_some() => return Ok(Ok((at, *id))),
+                Some(Some(Target::Entity(id))) if file.exchange.get(*id).is_some() => {
+                    self.led.extend(way);
+                    return Ok(Ok((at, *id)));
+                }
                 Some(Some(Target::Entity(id))) => match file.links.references.get(id) {
                     None => return Ok(Err((Missed::NoName, Some(format!("it stands for #{id}, which the file does not have"))))),
                     Some(None) => return Ok(Err((Missed::Twice, None))),
@@ -270,10 +282,15 @@ impl Following<'_> {
         }
     }
 
-    /// Follow every link of every file, those of the files found on the way too.
-    fn run(&mut self) -> Result<()> {
-        let mut at = 0;
-        while let Some(file) = self.loaded.get(at) {
+    /// Follow every link of the file opened, and of each file one of them leads to. A file that was
+    /// only looked into, as one without the name asked for, gives nothing, so its links do not count.
+    /// The places in `loaded` of those files.
+    fn run(&mut self) -> Result<Vec<usize>> {
+        let mut reached = vec![0];
+        let mut next = 0;
+        while let Some(at) = reached.get(next).copied()
+            && let Some(file) = self.loaded.get(at)
+        {
             let references = file.links.references.clone();
             // The file's own instance goes before a link by the same number.
             let own: Vec<bool> = references.keys().map(|id| file.exchange.get(*id).is_some()).collect();
@@ -287,6 +304,9 @@ impl Following<'_> {
                 };
                 match found {
                     Ok(target) => {
+                        if !reached.contains(&target.0) {
+                            reached.push(target.0);
+                        }
                         if let Some(file) = self.loaded.get_mut(at) {
                             file.bound.insert(id, target);
                         }
@@ -298,9 +318,9 @@ impl Following<'_> {
                     }
                 }
             }
-            at += 1;
+            next += 1;
         }
-        Ok(())
+        Ok(reached)
     }
 }
 
@@ -320,7 +340,7 @@ pub fn has_links(bytes: &[u8]) -> bool {
 /// # Errors
 /// The work was cancelled, or all the files together are over the limits of one STEP file.
 pub fn resolve<'a>(bytes: &'a [u8], files: Files<'_>, at: &str) -> Result<Resolved<'a>> {
-    let as_it_is = |linked, warnings| Resolved { bytes: Cow::Borrowed(bytes), linked, warnings, copied: None };
+    let as_it_is = |linked, warnings| Resolved { bytes: Cow::Borrowed(bytes), linked, warnings, copied: None, others: Vec::new() };
     // Only a file with the section has links: the others are not copied to find that out.
     if !has_links(bytes) {
         return Ok(as_it_is(false, Vec::new()));
@@ -338,13 +358,15 @@ pub fn resolve<'a>(bytes: &'a [u8], files: Files<'_>, at: &str) -> Result<Resolv
         bytes: limits::max_step_bytes().saturating_sub(bytes.len()),
         entities: p21::MAX_ENTITIES,
         missed: BTreeMap::new(),
+        led: BTreeSet::new(),
+        others: Vec::new(),
     };
     if let Err((_, why)) = following.load(at.to_owned(), text)? {
         let why = why.map(|why| format!(": {why}")).unwrap_or_default();
         return Ok(as_it_is(true, vec![format!("the links to other STEP files were not followed{why}")]));
     }
     following.by_path.insert(at.to_owned(), Ok(0));
-    following.run()?;
+    let reached = following.run()?;
 
     let members: Vec<Member<'_>> =
         following.loaded.iter().map(|f| Member { text: &f.text, links: &f.links, exchange: &f.exchange, bound: &f.bound }).collect();
@@ -370,7 +392,7 @@ pub fn resolve<'a>(bytes: &'a [u8], files: Files<'_>, at: &str) -> Result<Resolv
     if !warnings.is_empty() {
         warnings.push("What needs a link that leads nowhere is missing from the import".into());
     }
-    let values: usize = following.loaded.iter().map(|f| f.links.values).sum();
+    let values: usize = reached.iter().filter_map(|at| following.loaded.get(*at)).map(|f| f.links.values).sum();
     if values > 0 {
         warnings.push(format!("{} to a value, which is not read", counted(values, "link leads", "links lead")));
     }
@@ -379,7 +401,8 @@ pub fn resolve<'a>(bytes: &'a [u8], files: Files<'_>, at: &str) -> Result<Resolv
         warnings.push(format!("{parts} in no link and was left out"));
     }
     let mut others = Named::default();
-    following.loaded.iter().skip(1).for_each(|file| others.add(|| format!("`{}`", shown_path(&file.path))));
+    let led = following.led.iter().filter(|at| **at > 0).filter_map(|at| following.loaded.get(*at));
+    led.for_each(|file| others.add(|| format!("`{}`", shown_path(&file.path))));
     let copied = (others.count > 0).then(|| {
         format!(
             "The design holds a copy of what it took from {}: {others}. It does not follow later changes of {}, and a STEP export writes one file without the links",
@@ -387,7 +410,7 @@ pub fn resolve<'a>(bytes: &'a [u8], files: Files<'_>, at: &str) -> Result<Resolv
             if others.count == 1 { "that file" } else { "those files" },
         )
     });
-    Ok(Resolved { bytes: Cow::Owned(joined.text.into_bytes()), linked: true, warnings, copied })
+    Ok(Resolved { bytes: Cow::Owned(joined.text.into_bytes()), linked: true, warnings, copied, others: following.others })
 }
 
 #[cfg(test)]
@@ -478,6 +501,18 @@ mod tests {
         }
     }
 
+    /// A link that leads nowhere brings in nothing of the file it was looked for in: not what that file
+    /// takes from another one, which is not even read.
+    #[test]
+    fn a_file_that_gives_nothing_brings_in_no_others() {
+        let b = file("REFERENCE;\n#2=<c.stp#C>;\nENDSEC;\n", "#1=PRODUCT_DEFINITION('b','',$,$);\n#3=USES(#2);\n");
+        let c = file("ANCHOR;\n<C>=#1;\nENDSEC;\n", "#1=PRODUCT_DEFINITION('c','',$,$);\n#2=MANIFOLD_SOLID_BREP('c',$);\n");
+        let (ex, warnings, copied) = read("#2=<b.stp#B>;\n", &[("top/b.stp", &b), ("top/c.stp", &c)]);
+        assert_eq!(ex.entities.values().map(|e| e.name()).collect::<Vec<_>>(), ["OWN"]);
+        assert!(warnings.len() == 2 && warnings[0].contains("the file has nothing by that name"), "{warnings:?}");
+        assert_eq!(copied, None, "nothing was taken");
+    }
+
     /// A long way of names that is no circle ends too: at the 64th name, not at the 65th.
     #[test]
     fn a_link_is_followed_through_64_names_at_most() {
@@ -495,7 +530,7 @@ mod tests {
     fn a_file_without_links_is_handed_on_as_it_is() {
         for text in [file("", "#1=A();\n"), file("ANCHOR;\n<x>=#1;\nENDSEC;\n", "#1=A();\n"), "nothing".into()] {
             let resolved = resolve(text.as_bytes(), Files::None, "").unwrap();
-            assert!(matches!(resolved, Resolved { bytes: Cow::Borrowed(_), linked: false, ref warnings, copied: None } if warnings.is_empty()));
+            assert!(matches!(resolved, Resolved { bytes: Cow::Borrowed(_), linked: false, ref warnings, copied: None, .. } if warnings.is_empty()));
         }
         // A damaged section does not keep the file's own bodies out.
         let damaged = file("REFERENCE;\n#2=nowhere;\nENDSEC;\n", "#1=A();\n");

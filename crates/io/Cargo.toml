@@ -94,6 +94,8 @@ gethostname = { workspace = true }
 # A temporary file in its target folder; also a rename that never replaces a file (src/safe_write.rs, create_atomic).
 tempfile = { workspace = true }
 same-file = { workspace = true }
+# Opens the files a STEP file links to from its folder (src/step_files.rs), safe API.
+cap-std = { workspace = true }
 # Whether the process named in a lock is still running (src/design_lock.rs); the workspace's
 # MIT-licensed process lookup, safe API.
 sysinfo = { workspace = true }

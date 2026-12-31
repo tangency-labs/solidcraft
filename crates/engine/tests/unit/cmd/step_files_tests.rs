@@ -213,6 +213,61 @@ fn a_link_that_leads_nowhere_leaves_out_its_part_alone() {
     }
 }
 
+/// A link that was made to a plain file follows it once it takes its parts from others, and then follows
+/// those: Update Links sees one of them change, go and come back, though the file it links stays as it
+/// was, also in a design saved and opened again.
+#[test]
+fn a_linked_file_that_takes_parts_from_others_follows_them() {
+    let dir = folder("linked", &[(MAIN, cube(5.0, "pin"))]);
+    let (mut s, _) = inserted(&dir.path(MAIN));
+    assert_eq!(shown(&s), [(0.0, 125.0)]);
+    assert_eq!(s.doc.links.len(), 1, "a plain file is linked");
+    for (name, bytes) in cubes(3.0, false) {
+        let path = dir.0.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+    let updated = |s: &mut Session| run(s, "component.update_links", json!({}));
+    let changed = |s: &mut Session| run(s, "component.links", json!({}))["links"][0]["changed"].clone();
+    updated(&mut s);
+    assert_eq!(shown(&s), [(0.0, 8.0), (10.0, 27.0)]);
+    assert_eq!(updated(&mut s)["updated"], json!([]), "nothing changed");
+    let right = dir.path("right/part.stp");
+    for (size, volumes) in [(Some(4.0), vec![(0.0, 8.0), (10.0, 64.0)]), (None, vec![(0.0, 8.0)]), (Some(3.0), vec![(0.0, 8.0), (10.0, 27.0)])] {
+        match size {
+            Some(size) => std::fs::write(&right, cube(size, "pin")).unwrap(),
+            None => std::fs::remove_file(&right).unwrap(),
+        }
+        assert_eq!(changed(&mut s), json!(true), "{size:?}");
+        let saved = solidcraft_io::write_design_container(&s.doc).unwrap();
+        let mut opened = crate::session_new(solidcraft_io::read_design(&saved).unwrap());
+        for s in [&mut s, &mut opened] {
+            let reply = updated(s);
+            assert_eq!(shown(s), volumes, "{size:?}: {reply}");
+            assert_eq!(size.is_none(), warnings(&reply).contains("the file was not found"), "{reply}");
+            assert_eq!(updated(s)["updated"], json!([]), "{size:?}: nothing changed since");
+            assert_eq!(changed(s), json!(false), "{size:?}");
+        }
+    }
+}
+
+/// A file whose link leads to a file without the name asked for takes nothing from there, nor from a
+/// third file that one links to: opened and inserted.
+#[test]
+fn a_file_that_does_not_give_the_part_brings_in_no_third_one() {
+    let mut files = cubes(3.0, false);
+    files[0].1 = pair("left/part.stp#pin", "right/part.stp#gone", false);
+    files[2].1 = pair("../third.stp#pin", "../third.stp#pin", false);
+    files.push(("third.stp", cube(4.0, "pin")));
+    let dir = folder("third", &files);
+    let (s, reply) = inserted(&dir.path(MAIN));
+    assert_eq!(shown(&s), [(0.0, 8.0)], "{reply}");
+    let mut s = Session::default();
+    let reply = run(&mut s, "doc.open", json!({"path": dir.path(MAIN)}));
+    assert_eq!(shown(&s), [(0.0, 8.0)], "{reply}");
+    assert!(warnings(&reply).contains("nothing by that name"), "{reply}");
+}
+
 /// Several files that could each be the main one are listed, never guessed at, and `root` picks one.
 #[test]
 fn the_main_file_of_an_archive_is_chosen_not_guessed() {
@@ -257,6 +312,12 @@ fn a_packed_step_xml_takes_its_parts_from_the_archive() {
     let said = alone.map_or_else(|e| e.to_string(), |reply| reply.to_string());
     assert!(said.contains("could be read from the archive") && said.contains("not found: `block.stp`"), "{said}");
     assert!(shown(&s).is_empty());
+    // A part that is there but needs a file that is not: that one is named.
+    let needs = pair("missing.stp#pin", "missing.stp#pin", false);
+    let xml = step_xml("milli metre", &[("Block", "block.stp", &[])], "").into_bytes();
+    std::fs::write(dir.path("needs.stpA"), packed(&[("block.stp", needs), ("main.stpx", xml)])).unwrap();
+    let refused = s.execute("file.insert_step", &json!({"path": dir.path("needs.stpA")})).unwrap_err().to_string();
+    assert!(refused.contains("missing.stp") && refused.contains("is not in the archive"), "{refused}");
 }
 
 /// A watch that asks to stop at once.

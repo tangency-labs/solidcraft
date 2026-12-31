@@ -4695,7 +4695,7 @@ mod header_report_tests {
         crate::keymap::press(&mut h.app, "Alt+Shift+F7", false);
         h.frames(3);
         h.settle();
-        assert_eq!(offered.borrow().last().cloned(), Some(("Bracket.step".to_string(), vec!["step".to_string()])));
+        assert_eq!(offered.borrow().last().cloned(), Some(("Bracket.step".to_string(), vec!["step".to_string(), "stpz".to_string()])));
         let step = std::fs::read(h.dir.join("Bracket.step")).unwrap();
         assert!(step.starts_with(b"ISO-10303-21;"), "a STEP file is written");
 

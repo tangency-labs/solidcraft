@@ -114,13 +114,13 @@ impl Format {
     pub const FREECAD: Format = Format(&super::freecad::KIND);
 
     /// From a file name or extension (`part.stl`, `step`, `stp`…). A STEP file packed with GZip has
-    /// both its endings (`part.step.gz`).
+    /// both its endings (`part.step.gz`, `step.gz`).
     ///
     /// # Errors
     /// No format is written under that name.
     pub fn from_name(name: &str) -> Result<Format> {
         let name = name.to_ascii_lowercase();
-        let both = name.strip_suffix(".gz").map_or(&*name, |rest| if rest.contains('.') { rest } else { &name });
+        let both = name.strip_suffix(".gz").unwrap_or(&name);
         let last = both.rsplit('.').next().unwrap_or(both);
         let ext = if both.len() < name.len() && matches!(last, "step" | "stp") {
             format!("{last}.gz")

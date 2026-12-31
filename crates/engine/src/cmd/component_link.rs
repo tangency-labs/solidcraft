@@ -1625,7 +1625,8 @@ fn read_step_once(
     let probe = DesignLink { step_names: Some(step_names.to_string()), ..Default::default() };
     let ((_, feature, ..), ..) = source_bodies(file, &bytes, &probe, mode, validation, false, false).map_err(|e| e.to_string())?;
     let solidcraft_io::StepFeature { name, kind, body_names, invisible, warnings, import } = feature;
-    Ok((name, kind, body_names, invisible, warnings, import, FileDigests::of_with_whole(&bytes, false, true)))
+    let digests = FileDigests::of_linked_step(file, &bytes).unwrap_or_else(|| FileDigests::of_with_whole(&bytes, false, true));
+    Ok((name, kind, body_names, invisible, warnings, import, digests))
 }
 
 /// [`left_out_bodies`] for a linked STEP file at `file`: read again as Update Links reads it
@@ -2411,7 +2412,8 @@ fn read_and_inspect_native_link(file: &Path, own: Option<&str>, need_whole: bool
             let (paths_res, content_res) = solidcraft_io::inspect_design_links_and_content_sha256(&bytes);
             let paths = paths_res.ok();
             let content = content_res.ok().map(|d| format!("{CONTENT_DIGEST_PREFIX}{d}"));
-            let digests = FileDigests::from_content_and_bytes(content, &bytes, need_whole);
+            let linked = FileDigests::of_linked_step(file, &bytes);
+            let digests = linked.unwrap_or_else(|| FileDigests::from_content_and_bytes(content, &bytes, need_whole));
             if let Some(stamp) = stamp
                 && (paths.is_some() || digests.content.is_some() || !solidcraft_io::is_design_path(&abs.to_string_lossy()))
             {
@@ -2423,10 +2425,12 @@ fn read_and_inspect_native_link(file: &Path, own: Option<&str>, need_whole: bool
             let (paths_res, content_res) = solidcraft_io::inspect_design_links_and_content_sha256(&bytes);
             let paths = paths_res.ok();
             let content = content_res.ok().map(|d| format!("{CONTENT_DIGEST_PREFIX}{d}"));
-            let digests = FileDigests::from_content_and_bytes(content, &bytes, need_whole);
+            let linked = FileDigests::of_linked_step(file, &bytes);
+            let digests = linked.unwrap_or_else(|| FileDigests::from_content_and_bytes(content, &bytes, need_whole));
             (paths, digests)
         }
     };
+    let bytes_hash = sha256.source_hash(bytes_hash);
     let has_links = link_paths.as_ref().is_some_and(|paths| paths.iter().any(|path| !path.is_empty()));
     // A design's links must not lead back to this design: the link then keeps its bodies.
     if let Some(paths) = link_paths {
@@ -2528,14 +2532,56 @@ fn content_fingerprint(bytes: &[u8]) -> Option<String> {
 struct FileDigests {
     /// `None` for an importer's file, a STEP file, or a design that can't be read.
     content: Option<String>,
-    /// Whole-file SHA-256; `Some` whenever `content` is `None` or a legacy digest was requested.
+    /// Whole-file SHA-256; `Some` whenever `content` is `None` or a legacy digest was requested. Of a
+    /// STEP file that takes parts from others, that of all of them joined.
     whole: Option<String>,
+    others: Others,
+}
+
+/// The other files a STEP file takes parts from: what it gives changes with them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum Others {
+    /// Any other file, which is all there is to read.
+    #[default]
+    None,
+    /// Every file that was looked for, as it was then.
+    Read(Vec<solidcraft_io::step_files::Asked>),
+    /// They could not be followed.
+    Unknown,
+}
+
+/// The hash a read of a source is remembered by: of its bytes (`bytes_hash`) and, for a STEP file that
+/// takes parts from others, of `joined`, the digest of all of them.
+fn source_hash(bytes_hash: u64, joined: Option<&str>) -> u64 {
+    joined.map_or(bytes_hash, |joined| digest(&(bytes_hash, joined)))
 }
 
 impl FileDigests {
     fn from_content_and_bytes(content: Option<String>, bytes: &[u8], need_whole: bool) -> Self {
         let whole = if content.is_none() || need_whole { Some(DesignLink::file_digest(bytes)) } else { None };
-        FileDigests { content, whole }
+        FileDigests { content, whole, others: Others::None }
+    }
+
+    /// The digests of `bytes`, read from `file`, with the files it takes parts from. `None` for a file
+    /// that takes none.
+    fn of_linked_step(file: &Path, bytes: &[u8]) -> Option<Self> {
+        if !solidcraft_io::step_anchors::has_links(bytes) {
+            return None;
+        }
+        let shown = file.to_string_lossy();
+        let files = solidcraft_io::step_files::Files::Beside(&shown);
+        Some(match solidcraft_io::step_anchors::resolve(bytes, files, &files.main_file()) {
+            Ok(joined) if joined.linked => {
+                FileDigests { content: None, whole: Some(DesignLink::file_digest(&joined.bytes)), others: Others::Read(joined.others) }
+            }
+            Ok(_) => Self::of(bytes, true),
+            Err(_) => FileDigests { others: Others::Unknown, ..Self::of(bytes, true) },
+        })
+    }
+
+    /// [`source_hash`] of the file these are of.
+    fn source_hash(&self, bytes_hash: u64) -> u64 {
+        source_hash(bytes_hash, self.whole.as_deref().filter(|_| matches!(self.others, Others::Read(_))))
     }
 
     /// The digests of `bytes`; `any`: an importer's file, which has no content fingerprint.
@@ -2685,6 +2731,20 @@ struct DigestEntry {
     link_paths: Option<Vec<String>>,
 }
 
+impl DigestEntry {
+    /// Whether a file with this `stamp` now is still the one the entry is about, and so are the files
+    /// it takes parts from.
+    fn is_current(&self, stamp: (std::time::SystemTime, u64), own: Option<&str>) -> bool {
+        let same = |(file, then): &solidcraft_io::step_files::Asked| solidcraft_io::vfs::design_path_stamp(&file.to_string_lossy(), own) == *then;
+        self.stamp == stamp
+            && match &self.digests.others {
+                Others::None => true,
+                Others::Read(files) => files.iter().all(same),
+                Others::Unknown => false,
+            }
+    }
+}
+
 struct DigestCache {
     generation: u64,
     entries: LruCache<(PathBuf, bool), DigestEntry>,
@@ -2713,7 +2773,7 @@ fn lookup_cached_sha256(file: &Path, own: Option<&str>, any: bool, need_whole: b
     let stamp = solidcraft_io::vfs::design_path_stamp(&file.to_string_lossy(), own);
     if let Some(stamp) = stamp
         && let Some(entry) = cache.entries.get(&(file.to_path_buf(), any))
-        && entry.stamp == stamp
+        && entry.is_current(stamp, own)
         && (!need_whole || entry.digests.has_whole())
     {
         return Some(DigestLookup::Hit(entry.digests.clone()));
@@ -2739,7 +2799,7 @@ fn lookup_cached_for_bytes(
     };
     if let Some(stamp) = publish_stamp
         && let Some(entry) = cache.entries.get(&(file.to_path_buf(), any))
-        && entry.stamp == stamp
+        && entry.is_current(stamp, own)
         && entry.bytes_hash == bytes_hash
         && (!need_whole || entry.digests.has_whole())
     {
@@ -2773,7 +2833,8 @@ fn compute_file_sha256(file: &Path, own: Option<&str>, any: bool, need_whole: bo
     FILE_HASH_COMPUTED.with(|n| n.set(n.get() + 1));
     let bytes = read_link(file, own, any).ok()?;
     let bytes_hash = digest(bytes.as_slice());
-    Some((FileDigests::of_with_whole(&bytes, any, need_whole), bytes_hash))
+    let linked = if any { None } else { FileDigests::of_linked_step(file, &bytes) };
+    Some((linked.unwrap_or_else(|| FileDigests::of_with_whole(&bytes, any, need_whole)), bytes_hash))
 }
 
 /// The digests of the file at `file` now, `None` when it can't be read. `component.links` asks
@@ -2845,11 +2906,16 @@ impl DigestCache {
     /// stored, either has a written length, and goes here, or has another length than its file has
     /// now, and misses on its next lookup as it would after a clear. The entries under a written
     /// path go too. Files no save wrote keep the time and length check they had before. The
-    /// generation still moves on, so a read that overlapped the save publishes nothing.
+    /// generation still moves on, so a read that overlapped the save publishes nothing. The same goes
+    /// for the files a STEP file takes parts from.
     fn forget_written(&mut self, written: &[(PathBuf, u64)]) {
         self.generation = self.generation.wrapping_add(1);
         let paths: Vec<PathBuf> = written.iter().map(|(path, _)| absolute(path)).collect();
-        self.entries.retain(|(file, _), entry| !(paths.contains(file) || written.iter().any(|&(_, len)| len == entry.stamp.1)));
+        let is_written = |file: &PathBuf, len: Option<u64>| paths.contains(file) || written.iter().any(|&(_, now)| Some(now) == len);
+        self.entries.retain(|(file, _), entry| {
+            let others = if let Others::Read(files) = &entry.digests.others { files.as_slice() } else { &[] };
+            !(is_written(file, Some(entry.stamp.1)) || others.iter().any(|(file, then)| is_written(file, then.map(|(_, len)| len))))
+        });
     }
 }
 
@@ -2924,7 +2990,9 @@ fn source_bodies(
     if mode.flat_names {
         feature.body_names = solidcraft_io::flat_body_names(&feature.import, &feature.body_names);
     }
-    remember_read(file, None, Some(names.as_str()), mode, digest(bytes), &feature, &[], &[], &Default::default(), &[], &[]);
+    let joined = resolved.linked.then(|| DesignLink::file_digest(&resolved.bytes));
+    let hash = source_hash(digest(bytes), joined.as_deref());
+    remember_read(file, None, Some(names.as_str()), mode, hash, &feature, &[], &[], &Default::default(), &[], &[]);
     Ok((
         (feature.name.clone(), feature, Vec::new(), Default::default(), Vec::new(), Vec::new(), Vec::new()),
         tree::SourceTree::default(),
@@ -9781,7 +9849,7 @@ fn list_links(s: &mut Session, p: &Value) -> Result<Value> {
                 if current_generation == stat_generation
                     && let Some(stamp) = stamp
                     && let Some(entry) = cache.entries.get(&(abs.clone(), any))
-                    && entry.stamp == stamp
+                    && entry.is_current(stamp, own)
                     && (!need_whole || entry.digests.has_whole())
                 {
                     digests_map.insert((abs, any), Some(entry.digests.clone()));

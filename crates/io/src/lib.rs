@@ -5240,6 +5240,10 @@ mod tests {
         assert!(dwg.contains("this is a DWG file") && dwg.contains("STEP") && dwg.contains("DXF"), "{dwg}");
         assert!(matches!(export(&m.state(), &["nope".into()], Format::STEP, "t"), Err(IoError::Empty)));
         assert_eq!(Format::from_name("a.STP").unwrap(), Format::STEP);
+        for name in ["step.gz", "STP.GZ", "a.step.gz", "a.b.stp.gz", "stpz"] {
+            assert_eq!(Format::from_name(name).unwrap(), Format::STEP, "{name}");
+        }
+        assert!(["gz", "a.gz", "a.stl.gz", "step.gz.gz", "mystep.gz"].iter().all(|name| Format::from_name(name).is_err()));
         assert!(is_step_path("/x/Part.STEP") && is_step_path("a.stp") && !is_step_path("a.step.json") && !is_step_path("step"));
         let f = step_import_feature(s.as_bytes(), "/tmp/My Part.step").unwrap();
         // Named after the exported product (the export was called `t`).

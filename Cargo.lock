@@ -7263,6 +7263,7 @@ version = "0.77.0"
 dependencies = [
  "cad-geom",
  "cad-values",
+ "cap-std",
  "cavalier_contours",
  "chardetng",
  "ciborium",

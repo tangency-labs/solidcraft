@@ -382,9 +382,16 @@ struct Lexer<'a> {
     counted: Cell<(usize, usize)>,
     // Depth and part limits have historically been Syntax errors. Never recover them.
     limit_hit: bool,
-    /// The entity references met, when [`links`] asks for them: where each is in the text, and
-    /// its id.
-    refs: Option<Vec<(std::ops::Range<usize>, u64)>>,
+    /// The entity references met, when [`links`] asks for them.
+    refs: Option<Vec<Reference>>,
+}
+
+/// An entity reference in a text.
+struct Reference {
+    at: std::ops::Range<usize>,
+    id: u64,
+    /// The comma it follows in its list, with nothing but white space and comments between.
+    comma: Option<usize>,
 }
 
 /// Why a text was refused. Its message is the one `parse` returned as a string before it had
@@ -697,6 +704,10 @@ impl Lexer<'_> {
             return self.fail("parameters nested too deeply");
         }
         self.count_param()?;
+        let comma = self
+            .i
+            .checked_sub(1)
+            .filter(|i| self.s.get(*i) == Some(&b','));
         self.ws()?;
         let Some(c) = self.peek() else {
             return self.fail("unexpected end of file");
@@ -735,7 +746,8 @@ impl Lexer<'_> {
                     return self.fail("bad entity reference");
                 };
                 if let Some(refs) = &mut self.refs {
-                    refs.push((st - 1..self.i, id));
+                    let at = st - 1..self.i;
+                    refs.push(Reference { at, id, comma });
                 }
                 Ok(Param::Ref(id))
             }

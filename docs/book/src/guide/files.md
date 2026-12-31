@@ -209,8 +209,9 @@ unsaved design, and inserting it adds its bodies to the current design. With **S
 files**, the parts are written as `.sc` designs, and the top one of these is opened or inserted.
 
 A **STEP package** (`.stpA`) and a **packed STEP XML file** (`.stpxZ`) hold several files: one main file
-and the parts it needs. SolidCraft opens the file that the package's `stpa.ini` names, or the only one
-that no other file in the package refers to. When several files could be the main one, SolidCraft asks
+and the parts it needs. SolidCraft opens the file that the package's `stpa.ini` names, else the file
+`ISO-10303.p21`, else the only STEP file, else the only one that no other file in the package refers to.
+When several files could be the main one, SolidCraft asks
 which to open (from a command, name it with `root`). Everything is read from the package itself,
 nothing beside it.
 

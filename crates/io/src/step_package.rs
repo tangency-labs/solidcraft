@@ -185,7 +185,7 @@ pub fn open<'a>(bytes: &'a [u8], root: Option<&str>) -> Result<Opened<'a>, Error
 
 /// Which of the STEP files `step`, in the archive's order, is the main one: see [`open`].
 fn main_file(step: &[String], files: &BTreeMap<String, Vec<u8>>, index: Option<&[u8]>) -> Result<String, Error> {
-    let named = index.map(root_names).unwrap_or_default();
+    let named = index.map(root_names).transpose()?.unwrap_or_default();
     if !named.is_empty() {
         let mut held: Vec<String> = named.iter().filter(|name| files.contains_key(*name)).cloned().collect();
         return match (held.pop(), held.is_empty()) {
@@ -218,32 +218,41 @@ fn main_file(step: &[String], files: &BTreeMap<String, Vec<u8>>, index: Option<&
 
 /// The main files an archive's `stpa.ini` names, each once: `Names = "a.stpx" "sub/b.stpx"` under
 /// `[root files]`, with `;` before a comment.
-fn root_names(index: &[u8]) -> Vec<String> {
+fn root_names(index: &[u8]) -> Result<Vec<String>, Error> {
     let text = String::from_utf8_lossy(index);
-    let (mut here, mut names) = (false, Vec::new());
+    let (mut here, mut names, mut known) = (false, Vec::new(), BTreeSet::new());
     for line in text.trim_start_matches('\u{feff}').lines().map(str::trim) {
+        if solidcraft_kernel::watch::cancelled() {
+            return Err(Error::Cancelled);
+        }
         if let Some(section) = line.strip_prefix('[') {
             here = section.split(']').next().is_some_and(|name| name.trim().eq_ignore_ascii_case("root files"));
         } else if let Some((key, value)) = line.split_once('=').filter(|_| here)
             && key.trim().eq_ignore_ascii_case("names")
         {
+            let mut quoted = false;
+            let comment = value.find(|c| {
+                quoted ^= c == '"';
+                c == ';' && !quoted
+            });
+            let value = value.get(..comment.unwrap_or(value.len())).unwrap_or(value);
             // Every second piece is between quotes; a name without them is taken too.
             let pieces = value.split('"').enumerate();
             let given: Vec<&str> = if value.contains('"') {
                 pieces.filter(|(i, _)| i % 2 == 1).map(|(_, name)| name.trim()).collect()
             } else {
-                value.split(';').next().unwrap_or_default().split_whitespace().collect()
+                value.split_whitespace().collect()
             };
             for name in given.into_iter().filter(|name| !name.is_empty()) {
                 let name = name.replace('\\', "/");
                 let name = name.strip_prefix("./").unwrap_or(&name).to_owned();
-                if !names.contains(&name) {
+                if known.insert(name.clone()) {
                     names.push(name);
                 }
             }
         }
     }
-    names
+    Ok(names)
 }
 
 fn no_step_file(other: &[safe_zip::File]) -> Error {
@@ -571,6 +580,10 @@ mod tests {
         assert_eq!(index("[root files]\nNames = \"c.stp\"\n").unwrap_err(), Error::IndexNamesNone { named: vec!["c.stp".into()], files: names() });
         assert_eq!(index("[root files]\nNames = \"b.stp\" \"a.stp\"").unwrap_err(), Error::SeveralRoots(vec!["b.stp".into(), "a.stp".into()]));
         assert_eq!(index("[root files]\nNames = b.stp ; the lid").unwrap(), "b.stp");
+        assert_eq!(index("[root files]\nNames = b.stp ; before that \"a.stp\"").unwrap(), "b.stp");
+        assert_eq!(index("[root files]\nNames = \"b.stp\" ; before that \"a.stp\"").unwrap(), "b.stp");
+        let named = index("[root files]\nNames = \"a;b.stp\" \"c.stp\" \"a;b.stp\"").unwrap_err();
+        assert_eq!(named, Error::IndexNamesNone { named: vec!["a;b.stp".into(), "c.stp".into()], files: names() });
         assert_eq!(index("[root files]\nNames =").unwrap_err(), Error::SeveralRoots(names()), "an index that names nothing");
         assert_eq!(open(STEP, Some("a.stp")).unwrap_err(), Error::NoArchive);
         assert_eq!(open(&gz(STEP), Some("a.stp")).unwrap_err(), Error::NoArchive);
@@ -587,6 +600,20 @@ mod tests {
             self.looks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= self.after
         }
         fn progress(&self, _: &'static str, _: usize, _: usize) {}
+    }
+
+    /// Many names are read in one pass, each once and in their order, and a cancelled read ends on the way.
+    #[test]
+    fn a_long_index_is_read_once_and_can_be_cancelled() {
+        let mut text = String::from("[root files]\n");
+        (0..20_000).chain(0..20_000).for_each(|n| text.push_str(&format!("Names = {n}.stp\n")));
+        let names = root_names(text.as_bytes()).unwrap();
+        assert_eq!(names.len(), 20_000);
+        assert!(names.iter().enumerate().all(|(n, name)| *name == format!("{n}.stp")));
+        let watch = std::sync::Arc::new(StopAt { after: 3, looks: Default::default() });
+        let stopped = solidcraft_kernel::watch::watching(watch.clone(), || root_names(text.as_bytes()));
+        assert_eq!(stopped.unwrap_err(), Error::Cancelled);
+        assert_eq!(watch.looks.load(std::sync::atomic::Ordering::Relaxed), 4);
     }
 
     /// 8 MB that pack to a few KB stop on the way, not when they are all there.

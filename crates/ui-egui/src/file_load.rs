@@ -2880,7 +2880,10 @@ fn show_root_question(app: &mut SolveApp, ctx: &egui::Context) {
         question.request.options.insert("root".into(), json!(root));
         question.request.serial = crate::operations::serial();
         // A full queue says so on the status line.
+        #[cfg(not(target_arch = "wasm32"))]
         let _ = queue(app, question.request);
+        #[cfg(target_arch = "wasm32")]
+        let _ = begin_request(app, question.request);
     }
 }
 

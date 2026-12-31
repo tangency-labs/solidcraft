@@ -145,6 +145,41 @@ fn a_missing_link_takes_only_what_needs_it() {
     assert_eq!(items(7), Param::List(Vec::new()));
 }
 
+/// A comment beside the item that goes does not hide its comma, and a comment that holds one is none.
+#[test]
+fn an_item_goes_with_its_comma_past_comments() {
+    for (list, left) in [
+        ("#2/*c*/,#4", vec![4]),
+        ("#4,/*c*/#2", vec![4]),
+        ("#4/*,*/,/*,*/ #2 /*,*/", vec![4]),
+        ("/*,*/#2,#4", vec![4]),
+        ("#2,/*c*/#2,#4", vec![4]),
+        ("#4,#2/*c*/,#2 , #4", vec![4, 4]),
+        ("/*,*/#2/*,*/", vec![]),
+    ] {
+        let root = file(
+            "REFERENCE;\n#2=<gone.stp#pin>;\nENDSEC;\n",
+            &format!("#4=FREE();\n#5=SHAPE_REPRESENTATION('',({list}),#4);\n"),
+        );
+        let j = joined(&[&root], &[&[]]);
+        let ex = parse(&j.text).unwrap_or_else(|e| panic!("{list}: {e}: {}", j.text));
+        let want = left.into_iter().map(Param::Ref).collect();
+        assert_eq!(ex.get(5).unwrap().params()[1], Param::List(want), "{list}");
+    }
+}
+
+/// The one representation an instance takes is no item of a list: without it the instance goes.
+#[test]
+fn an_instance_goes_with_the_one_representation_it_takes() {
+    let root = file(
+        "REFERENCE;\n#2=<gone.stp#pin>;\nENDSEC;\n",
+        "#1=SHAPE_DEFINITION_REPRESENTATION(#4,#2);\n#4=FREE();\n\
+         #5=CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#4,#2);\n#6=NEEDS(#1);\n",
+    );
+    let j = joined(&[&root], &[&[]]);
+    assert_eq!(names(&j.text), [(4, "FREE".to_owned())]);
+}
+
 #[test]
 fn an_instance_of_the_wrong_type_is_named_and_left_out() {
     let root = file(
@@ -180,19 +215,39 @@ fn products_of_a_linked_file_that_no_link_uses_stay_out() {
         "#1=PRODUCT_DEFINITION('used','',$,$);\n#2=PRODUCT_DEFINITION('inside','',$,$);\n#3=PRODUCT_DEFINITION('spare','',$,$);\n\
          #4=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','','',#1,#2,$);\n\
          #5=PRODUCT_DEFINITION_SHAPE('','',#3);\n#6=SHAPE_DEFINITION_REPRESENTATION(#5,#7);\n\
-         #7=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#8),$);\n#8=MANIFOLD_SOLID_BREP('spare',$);\n\
+         #7=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#8,#16),$);\n#8=MANIFOLD_SOLID_BREP('spare',#13);\n\
+         #13=CLOSED_SHELL('',(#14,#17));\n#14=ADVANCED_FACE('',(),$,.T.);\n#15=STYLED_ITEM('',(),#8);\n\
          #9=PRODUCT_DEFINITION_SHAPE('','',#2);\n#10=SHAPE_DEFINITION_REPRESENTATION(#9,#11);\n\
-         #11=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#12),$);\n#12=MANIFOLD_SOLID_BREP('inside',$);\n",
+         #11=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#12),$);\n#12=MANIFOLD_SOLID_BREP('inside',#18);\n\
+         #16=MANIFOLD_SOLID_BREP('both',$);\n#17=ADVANCED_FACE('both',(),$,.T.);\n\
+         #18=CLOSED_SHELL('',(#17));\n#19=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#16),$);\n\
+         #20=SHAPE_REPRESENTATION_RELATIONSHIP('','',#11,#19);\n",
     );
     let j = joined(&[&root, &other], &[&[(2, 1, 1)], &[]]);
     assert_eq!(j.products_left_out, 1);
     let ex = parse(&j.text).unwrap();
-    for id in [101, 102, 104, 109, 110, 111, 112] {
+    // Body 16 and face 17 are in what stays too; body 8 goes with its shell, its face and its look.
+    for id in [101, 102, 104, 109, 110, 111, 112, 116, 117, 118, 119] {
         assert!(ex.get(id).is_some(), "#{id}");
     }
-    for id in [103, 105, 106, 107] {
+    for id in [103, 105, 106, 107, 108, 113, 114, 115] {
         assert!(ex.get(id).is_none(), "#{id}");
     }
+}
+
+/// Only what the links lead to is taken: a file they do not reach adds nothing, though it is there and
+/// has a link of its own.
+#[test]
+fn a_file_no_link_leads_to_adds_nothing() {
+    let root = file("REFERENCE;\n#2=<b.stp#pin>;\nENDSEC;\n", "#1=FREE();\n");
+    let b = file("REFERENCE;\n#2=<c.stp#pin>;\nENDSEC;\n", "#1=USES(#2);\n");
+    let c = file(
+        "",
+        "#1=PRODUCT_DEFINITION('c','',$,$);\n#2=MANIFOLD_SOLID_BREP('c',$);\n",
+    );
+    let j = joined(&[&root, &b, &c], &[&[], &[(2, 2, 1)], &[]]);
+    assert_eq!(names(&j.text), [(1, "FREE".to_owned())]);
+    assert_eq!(j.products_left_out, 0);
 }
 
 #[test]

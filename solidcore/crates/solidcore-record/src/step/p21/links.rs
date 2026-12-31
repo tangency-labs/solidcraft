@@ -22,7 +22,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use super::{Entity, Error, Exchange, Lexer, Param, Progress};
+use super::{Entity, Error, Exchange, Lexer, Param, Progress, Reference};
 
 /// What an anchor names.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -330,9 +330,12 @@ fn wanted(name: &str, index: usize) -> Option<(Fits, &'static str)> {
     }
 }
 
-/// Whether the attribute `index` of a record `name` is a list that means the same with one item
-/// less.
-fn may_lose_items(name: &str, index: usize) -> bool {
+/// Whether `param`, the attribute `index` of a record `name`, is a list that means the same with one
+/// item less. The one representation a `SHAPE_DEFINITION_REPRESENTATION` takes is no list.
+fn may_lose_items(name: &str, index: usize, param: &Param) -> bool {
+    if !matches!(param, Param::List(_)) {
+        return false;
+    }
     match index {
         1 => name.ends_with("REPRESENTATION"),
         2 => matches!(
@@ -341,6 +344,26 @@ fn may_lose_items(name: &str, index: usize) -> bool {
         ),
         _ => false,
     }
+}
+
+/// A shell or a face, of which bodies are made.
+fn is_part_of_a_body(e: &Entity) -> bool {
+    e.records.iter().any(|r| {
+        r.name.ends_with("_SHELL")
+            || r.name.ends_with("_FACE")
+            || matches!(r.name.as_str(), "FACE_SURFACE" | "FACE")
+    })
+}
+
+/// Whether an entity only says how others look: it does not use them.
+fn is_presentation(e: &Entity) -> bool {
+    e.records.iter().any(|r| {
+        r.name.ends_with("STYLED_ITEM")
+            || matches!(
+                r.name.as_str(),
+                "PRESENTATION_LAYER_ASSIGNMENT" | "INVISIBILITY"
+            )
+    })
 }
 
 /// The attribute `index` of the first of `names` that `e` has, when it is a reference.
@@ -367,6 +390,9 @@ struct Joining<'a> {
     members: &'a [Member<'a>],
     /// What is added to the ids of each member.
     offsets: Vec<u64>,
+    /// Whether the root's links, or those of a file they lead to, lead to each member. Nothing is
+    /// taken from the others.
+    reached: Vec<bool>,
     unfit: BTreeMap<(usize, u64), Unfit>,
 }
 
@@ -401,6 +427,7 @@ impl<'a> Joining<'a> {
         let mut joining = Self {
             members,
             offsets,
+            reached: reached(members),
             unfit: BTreeMap::new(),
         };
         joining.unfit = joining.find_unfit();
@@ -419,13 +446,19 @@ impl<'a> Joining<'a> {
         }
     }
 
+    /// The member the instance `id` of `member` stands for is in, and its id there. `None` for a
+    /// link that is left out.
+    fn place(&self, member: usize, id: u64) -> Option<(usize, u64)> {
+        match self.link(member, id) {
+            Stands::Own => Some((member, id)),
+            Stands::In(to, target) if !self.unfit.contains_key(&(member, id)) => Some((to, target)),
+            Stands::In(..) | Stands::Lost => None,
+        }
+    }
+
     /// The id `id` of `member` has in the joined file. `None` for a link that is left out.
     fn joined_id(&self, member: usize, id: u64) -> Option<u64> {
-        let (member, id) = match self.link(member, id) {
-            Stands::Own => (member, id),
-            Stands::In(to, target) if !self.unfit.contains_key(&(member, id)) => (to, target),
-            Stands::In(..) | Stands::Lost => return None,
-        };
+        let (member, id) = self.place(member, id)?;
         Some(id.saturating_add(*self.offsets.get(member)?))
     }
 
@@ -433,9 +466,15 @@ impl<'a> Joining<'a> {
         self.members.get(member)?.exchange.get(id)
     }
 
-    fn entities(&self) -> impl Iterator<Item = (usize, u64, &'a Entity)> + use<'a> {
-        let members = self.members;
-        members.iter().enumerate().flat_map(|(at, m)| {
+    fn is_reached(&self, member: usize) -> bool {
+        self.reached.get(member).copied().unwrap_or_default()
+    }
+
+    /// The instances of the members that are reached.
+    fn entities(&self) -> impl Iterator<Item = (usize, u64, &'a Entity)> + '_ {
+        let members = self.members.iter().enumerate();
+        let reached = members.filter(|(at, _)| self.is_reached(*at));
+        reached.flat_map(|(at, m)| {
             m.exchange
                 .entities
                 .iter()
@@ -480,6 +519,9 @@ impl<'a> Joining<'a> {
     fn targets(&self) -> BTreeSet<u64> {
         let mut targets = BTreeSet::new();
         for (member, m) in self.members.iter().enumerate() {
+            if !self.is_reached(member) {
+                continue;
+            }
             targets.extend(
                 m.bound
                     .keys()
@@ -580,8 +622,9 @@ impl<'a> Joining<'a> {
                 }
                 let mut lists_a_body = false;
                 let mut items = Vec::new();
-                for r in e.records.iter().filter(|r| may_lose_items(&r.name, 1)) {
-                    if let Some(list) = r.params.get(1) {
+                for r in &e.records {
+                    let list = r.params.get(1);
+                    if let Some(list) = list.filter(|list| may_lose_items(&r.name, 1, list)) {
                         each_ref(list, &mut |item| {
                             let (at, item) = match self.link(member, item) {
                                 Stands::In(to, target) => (to, target),
@@ -616,6 +659,54 @@ impl<'a> Joining<'a> {
         with_body
     }
 
+    /// The bodies that only the representations `dropped` list, with the shells and faces that are in
+    /// no other: left in, they would be read as bodies of no product.
+    fn bodies_only_in(&self, dropped: &BTreeSet<u64>, targets: &BTreeSet<u64>) -> BTreeSet<u64> {
+        let mut out = BTreeSet::new();
+        if dropped.is_empty() {
+            return out;
+        }
+        // How often each body, shell and face is referred to, and the ones each of them, and each
+        // representation that is dropped, refers to.
+        let mut uses = BTreeMap::<u64, usize>::new();
+        let mut parts = BTreeMap::<u64, Vec<u64>>::new();
+        let is_piece = |e: &Entity| is_body(e) || is_part_of_a_body(e);
+        for (member, id, e) in self.entities().filter(|(_, _, e)| !is_presentation(e)) {
+            let Some(joined) = self.joined_id(member, id) else {
+                continue;
+            };
+            let mut pieces = Vec::new();
+            for param in e.records.iter().flat_map(|r| &r.params) {
+                each_ref(param, &mut |id| {
+                    let found = self.place(member, id);
+                    let found = found.and_then(|(to, target)| self.entity(to, target));
+                    if found.is_some_and(is_piece) {
+                        pieces.extend(self.joined_id(member, id));
+                    }
+                });
+            }
+            for piece in &pieces {
+                *uses.entry(*piece).or_default() += 1;
+            }
+            if !pieces.is_empty() && (is_piece(e) || dropped.contains(&joined)) {
+                parts.insert(joined, pieces);
+            }
+        }
+        let mut todo: Vec<u64> = dropped.iter().copied().collect();
+        while let Some(at) = todo.pop() {
+            for piece in parts.remove(&at).unwrap_or_default() {
+                let Some(left) = uses.get_mut(&piece) else {
+                    continue;
+                };
+                *left = left.saturating_sub(1);
+                if *left == 0 && !targets.contains(&piece) && out.insert(piece) {
+                    todo.push(piece);
+                }
+            }
+        }
+        out
+    }
+
     /// The instances left out: `seeds`, the ones that need a link that is left out, and the ones
     /// that need those.
     fn left_out(&self, seeds: BTreeSet<u64>) -> BTreeSet<u64> {
@@ -627,7 +718,7 @@ impl<'a> Joining<'a> {
             };
             for record in &entity.records {
                 for (index, param) in record.params.iter().enumerate() {
-                    if may_lose_items(&record.name, index) {
+                    if may_lose_items(&record.name, index, param) {
                         continue;
                     }
                     each_ref(param, &mut |id| match self.joined_id(member, id) {
@@ -664,7 +755,8 @@ impl<'a> Joining<'a> {
         watch: Option<&dyn Progress>,
         out: &mut String,
     ) -> Result<(), Error> {
-        let Some(m) = self.members.get(member) else {
+        let reached = self.members.get(member).filter(|_| self.is_reached(member));
+        let Some(m) = reached else {
             return Ok(());
         };
         let mut lx = lexer(m.text.as_bytes());
@@ -703,7 +795,14 @@ impl<'a> Joining<'a> {
                 };
                 let _ = write!(out, "#{joined}=");
                 let mut at = start;
-                for (range, id) in refs {
+                for Reference {
+                    at: range,
+                    id,
+                    comma,
+                } in refs
+                {
+                    // A comma that went with the item before is not there any more.
+                    let comma = comma.filter(|comma| *comma >= at);
                     out.push_str(m.text.get(at..range.start).unwrap_or_default());
                     at = range.end;
                     match self
@@ -714,14 +813,17 @@ impl<'a> Joining<'a> {
                             let _ = write!(out, "#{id}");
                         }
                         // An item of a list that may lose it, with the comma before or after it.
-                        None if out.trim_end().ends_with(',') => {
-                            out.truncate(out.trim_end().len() - 1);
-                        }
                         None => {
-                            let rest = m.text.get(at..).unwrap_or_default();
-                            let after = rest.trim_start();
-                            if after.starts_with(',') {
-                                at += rest.len() - after.len() + 1;
+                            if let Some(comma) = comma {
+                                let since = m.text.get(comma + 1..range.start).unwrap_or_default();
+                                out.truncate(out.len().saturating_sub(since.len() + 1));
+                                out.push_str(since);
+                            } else {
+                                let mut after = lexer(m.text.as_bytes());
+                                after.i = at;
+                                if after.eat(b',')? {
+                                    at = after.i;
+                                }
                             }
                         }
                     }
@@ -731,6 +833,21 @@ impl<'a> Joining<'a> {
             }
         }
     }
+}
+
+/// Which of `members` the links of the first lead to, or those of a member they lead to.
+fn reached(members: &[Member<'_>]) -> Vec<bool> {
+    let mut reached = vec![false; members.len()];
+    let mut todo = vec![0];
+    while let Some(at) = todo.pop() {
+        let (Some(known), Some(member)) = (reached.get_mut(at), members.get(at)) else {
+            continue;
+        };
+        if !std::mem::replace(known, true) {
+            todo.extend(member.bound.values().map(|(to, _)| *to));
+        }
+    }
+    reached
 }
 
 /// One exchange file of `members`, the first of them the root: see the module's description.
@@ -746,8 +863,9 @@ pub fn join(members: &[Member<'_>], watch: Option<&dyn Progress>) -> Result<Join
     let targets = joining.targets();
     let unused = joining.unused_definitions(&targets);
     let products_left_out = unused.len();
-    let bodies = joining.unused_bodies(&targets, &unused);
-    let left_out = joining.left_out(unused.into_iter().chain(bodies).collect());
+    let dropped = joining.unused_bodies(&targets, &unused);
+    let bodies = joining.bodies_only_in(&dropped, &targets);
+    let left_out = joining.left_out(unused.into_iter().chain(dropped).chain(bodies).collect());
     let mut text = root
         .text
         .get(..root.links.header_end)

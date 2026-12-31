@@ -462,8 +462,9 @@ pub(super) fn add(
     if stop.is_stopped() || solidcraft_doc::progress::cancelled() {
         return Err(failed("the import was cancelled".into()));
     }
-    let unread = files.unread();
+    let mut unread = files.unread();
     if contents.iter().all(|(_, keys)| keys.is_empty()) {
+        unread.append(&mut files.said);
         return Err(failed(nothing_read(&unread, matches!(from, Files::Packed(_)))));
     }
     // A file read to see whether a shape is whole there is in no part when another shape was taken.

@@ -8667,7 +8667,8 @@ pub struct DesignLink {
     pub step_names: Option<String>,
     /// The source fingerprint as this design last read it. `content-v1:` prefixes a SHA-256
     /// of the source's authored parts. An unprefixed SHA-256 covers the whole file
-    /// ([`Self::file_digest`]), as saved by older links or when only that digest is available.
+    /// ([`Self::file_digest`]), as saved by older links or when only that digest is available;
+    /// for a STEP file that takes parts from others, the text of all of them joined.
     /// Links made before either fingerprint have none and are taken as up to date.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_sha256: Option<String>,
