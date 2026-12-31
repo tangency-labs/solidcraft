@@ -43,12 +43,12 @@ impl GestureStart {
 
     /// Keep only the first of the steps made since: it goes back to before the gesture.
     pub(crate) fn fold(&self, undo: &mut Vec<Snapshot>) {
-        undo.truncate(self.first(undo) + 1);
+        fold_into(undo, self.first(undo) + 1);
     }
 
     /// Drop the steps made since: what they did belongs to the step on top at the start.
     pub(crate) fn join(&self, undo: &mut Vec<Snapshot>) {
-        undo.truncate(self.first(undo));
+        fold_into(undo, self.first(undo));
     }
 
     /// The first step made since, if there is one.
@@ -80,6 +80,19 @@ impl PartialEq for GestureStart {
     }
 }
 
+/// Keep the first `keep` steps: what the later ones did belongs to the last one kept. That one stays
+/// a plugin's own, for the plugin to undo, only when the plugin made every step it takes in.
+pub(crate) fn fold_into(undo: &mut Vec<Snapshot>, keep: usize) {
+    if undo.len() <= keep {
+        return;
+    }
+    let owner = keep.checked_sub(1).and_then(|last| undo.get(last..)).and_then(Snapshot::shared_owner);
+    undo.truncate(keep);
+    if let Some(step) = undo.last_mut() {
+        step.plugin_owner = owner;
+    }
+}
+
 /// Merge the undo steps made since `start_doc` (with the history at `start`) into one, labelled
 /// `label`; how many steps it took in (0: none were made, the history no longer reaches that far, or
 /// they changed several parts of the design, whose steps are each undone in their own part).
@@ -107,7 +120,7 @@ pub(crate) fn merge_undo(undo: &mut Vec<Snapshot>, start_doc: &Arc<Document>, st
     let grouped: usize = undo[first..].iter().map(|s| s.steps).sum();
     // The merged step brings back the section as it was before the first step that changed it.
     let section = undo.get(first..).and_then(|merged| merged.iter().find_map(|s| s.section.clone()));
-    undo.truncate(first + 1);
+    fold_into(undo, first + 1);
     if let Some(s) = undo.get_mut(first) {
         s.label = label.to_string();
         s.steps = grouped.max(1);
@@ -140,6 +153,34 @@ mod tests {
         assert_eq!(ids(&undo), ids(&steps[2..3]), "joined to the step before it");
         start.fold(&mut undo);
         assert_eq!(ids(&undo), ids(&steps[2..3]), "a gesture that made no step folds nothing");
+    }
+
+    /// A gesture's one step, and a step that takes in later ones, stay a plugin's own only when the
+    /// plugin made them all: it may take back its own work, never the user's.
+    #[test]
+    fn a_folded_gesture_belongs_to_a_plugin_only_when_it_made_every_step() {
+        let owned = |owner: Option<&str>| {
+            let mut step = step();
+            step.plugin_owner = owner.map(String::from);
+            step
+        };
+        let owners = |undo: &[Snapshot]| undo.iter().map(|step| step.plugin_owner.clone()).collect::<Vec<_>>();
+        let sample = Some("sample".to_string());
+        for (second, kept) in [(None, None), (Some("other"), None), (Some("sample"), sample.clone())] {
+            let mut undo = vec![owned(None), owned(Some("sample")), owned(second)];
+            GestureStart::of(&undo[..1]).fold(&mut undo);
+            assert_eq!(owners(&undo), [None, kept.clone()], "folded, second step by {second:?}");
+            let mut undo = vec![owned(None), owned(Some("sample")), owned(second)];
+            GestureStart::of(&undo[..2]).join(&mut undo);
+            assert_eq!(owners(&undo), [None, kept.clone()], "joined, second step by {second:?}");
+            let mut undo = vec![owned(None), owned(Some("sample")), owned(second)];
+            let before = undo[0].id;
+            crate::hole_params::one_step(&mut undo, Some(before));
+            assert_eq!(owners(&undo), [None, kept], "a hole and its parameters, second step by {second:?}");
+        }
+        let mut undo = vec![owned(Some("sample"))];
+        GestureStart::of(&undo).fold(&mut undo);
+        assert_eq!(owners(&undo), [sample], "nothing was folded into it");
     }
 
     /// An open card whose starting step was undone folds the steps it makes after that.

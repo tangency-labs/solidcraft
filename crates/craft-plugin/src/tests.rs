@@ -2853,6 +2853,80 @@ fn panel_icons_collect_svg_paths_and_allow_up_to_package_path_limit() {
 }
 
 #[test]
+fn command_namespace_patterns_validate_segments_and_count_manifest_items() {
+    let mut value = manifest();
+    value["capabilities"] = json!(["commands@0.1", "command-namespaces@0.1"]);
+    for pattern in ["drawing.*", "drawing.sheet.*", "a_b-c.2.*"] {
+        value["runtime"]["commands"] = json!([pattern]);
+        assert!(parse(&value).is_ok(), "{pattern}");
+    }
+    for pattern in ["*", ".*", "drawing*", "drawing.*.edit", "drawing.**", "drawing..*", ".drawing.*", "Drawing.*"] {
+        value["runtime"]["commands"] = json!([pattern]);
+        assert!(matches!(parse(&value), Err(HostError::InvalidManifest { field, .. }) if field == "runtime.commands"), "{pattern}");
+    }
+    value["runtime"]["commands"] = json!(vec!["drawing.*"; 128]);
+    assert!(parse(&value).is_ok());
+    value["runtime"]["commands"] = json!(vec!["drawing.*"; 129]);
+    assert!(matches!(parse(&value), Err(HostError::InvalidManifest { field, .. }) if field == "runtime.commands"));
+}
+
+#[test]
+fn command_namespace_patterns_require_the_capability() {
+    let mut value = manifest();
+    value["runtime"]["commands"] = json!(["drawing.*"]);
+    let error = parse(&value).unwrap_err().to_string();
+    assert!(error.contains("command-namespaces@0.1"), "{error}");
+    assert!(check_capabilities(&["command-namespaces@0.1".into()], "SolidCraft").is_ok());
+}
+
+#[test]
+fn own_undo_capability_is_additive_and_versioned() {
+    assert!(check_capabilities(&["commands@0.1".into(), "undo-own@0.1".into()], "Craft").is_ok());
+    assert!(matches!(check_capabilities(&["undo-own@0.2".into()], "Craft"), Err(HostError::UnsupportedCapability { .. })));
+}
+
+#[test]
+fn timers_require_panels_and_background_timers_remain_refused() {
+    let mut value = panel_manifest();
+    value["capabilities"].as_array_mut().unwrap().push(json!("timer@0.1"));
+    assert!(parse(&value).is_ok());
+    value["runtime"]["role"] = json!("background");
+    assert!(matches!(parse(&value), Err(HostError::UnsupportedCapability { reason, .. }) if reason.contains("background")));
+    value["runtime"].as_object_mut().unwrap().remove("role");
+    value["runtime"].as_object_mut().unwrap().remove("ui");
+    value["capabilities"] = json!(["commands@0.2", "timer@0.1"]);
+    assert!(matches!(parse(&value), Err(HostError::UnsupportedCapability { reason, .. }) if reason.contains("panel")));
+    value["capabilities"] = json!(["commands@0.2", "timer@0.2"]);
+    assert!(matches!(parse(&value), Err(HostError::UnsupportedCapability { .. })));
+}
+
+#[test]
+fn panel_on_show_requires_a_capability_and_a_read_command() {
+    let mut value = panel_manifest();
+    value["runtime"]["ui"]["panels"][0]["on_show"] = json!("make");
+    value["runtime"]["entries"] = json!([{"name":"make","effect":"read"}]);
+    assert!(matches!(parse(&value), Err(HostError::InvalidManifest { field, reason })
+        if field == "runtime.ui.panels.on_show" && reason.contains("panel-on-show@0.1")));
+    value["capabilities"] = json!(["commands@0.2", "ui@0.1", "panel-on-show@0.1"]);
+    assert!(parse(&value).is_ok());
+    value["runtime"]["entries"][0]["effect"] = json!("edit");
+    assert!(parse(&value).is_err());
+    value["runtime"]["ui"]["panels"][0]["on_show"] = json!("missing");
+    assert!(parse(&value).is_err());
+    value["capabilities"] = json!(["commands@0.2", "ui@0.1", "panel-on-show@0.2"]);
+    assert!(matches!(parse(&value), Err(HostError::UnsupportedCapability { .. })));
+}
+
+#[test]
+fn panel_on_show_accepts_a_numeric_patch_version() {
+    let mut value = panel_manifest();
+    value["runtime"]["ui"]["panels"][0]["on_show"] = json!("make");
+    value["runtime"]["entries"] = json!([{"name":"make","effect":"read"}]);
+    value["capabilities"] = json!(["commands@0.2", "ui@0.1", "panel-on-show@0.1.0"]);
+    assert!(parse(&value).is_ok());
+}
+
+#[test]
 fn entry_review_metadata_is_optional_bounded_and_round_trips() {
     let mut value = manifest();
     let legacy = parse(&value).unwrap().runtime.unwrap().entries.remove(0);

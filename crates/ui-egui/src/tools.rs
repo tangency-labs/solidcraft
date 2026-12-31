@@ -22,6 +22,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "annotation.datum_system.list",
+            reason: "lists the datum systems the saved tolerance frames use, and changes nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "annotation.zone.check",
             reason: "reads measured points a program gives it, and changes nothing",
         })
@@ -33,6 +39,18 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
         })
     },
     || Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive { command: "assembly.clash_review.list", reason: "lists records" }),
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "view.roll_left",
+            reason: "turns the view one step and opens nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "view.roll_right",
+            reason: "turns the view one step and opens nothing",
+        })
+    },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "annotation.check.audit",
@@ -59,8 +77,32 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "inspect.section.curves",
+            reason: "a query for scripts and agents: it returns the cut's curves, and has no button or dialog",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "browser.name_order",
+            reason: "sorts Browser rows using the placement path and direction supplied by the menu",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "browser.see_through",
+            reason: "switches how the selected parts are drawn",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "canvas.check_dimensions",
             reason: "adds up the lengths a program gives it and changes nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "motion.motor_check",
+            reason: "checks the motors of a motion run against the numbers it is given and changes nothing in the design",
         })
     },
     || {
@@ -131,8 +173,26 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "drawing.dimension.compare",
+            reason: "compares the dimensions given with the model and changes nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "occurrence.rename",
             reason: "takes the placement and its new name as parameters",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "select.same_surface",
+            reason: "changes the selection at once, from the faces selected or named",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "tolerance.study.simulate",
+            reason: "draws samples of a study a program gives it, and changes nothing",
         })
     },
     || {
@@ -2374,6 +2434,7 @@ pub(crate) fn pointer_ring_shown(t: &Tool, at: Pos2) -> bool {
 
 /// Highlight an affected sketch curve with the viewport's normal selection style.
 pub(crate) fn highlight_curve(
+    app: &SolveApp,
     sk: &solidcraft_engine::sketch::Sketch,
     ci: usize,
     plane: &cad_values::Plane,
@@ -2382,7 +2443,7 @@ pub(crate) fn highlight_curve(
     budget: &mut solidcraft_engine::render::SamplingBudget,
 ) {
     let tk = solidcraft_theme::Tokens::view();
-    paint_curve(sk, ci, plane, painter, proj, Stroke::new(3.5, tk.sel_edge), budget);
+    paint_curve(sk, ci, plane, painter, proj, Stroke::new(crate::prefs::sketch_highlight_width(&app.preferences, 3.5), tk.sel_edge), budget);
 }
 
 /// Highlight an affected sketch point or center with the viewport's normal selection style.
@@ -2585,6 +2646,8 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
     // Drawn straight onto the view: its side's colours (#4146).
     let tk = solidcraft_theme::Tokens::view();
     let stroke = Stroke::new(1.5, tk.sketch_accent);
+    // What is being drawn is as thick as the sketch's curves (#12374).
+    let drawn = Stroke::new(crate::prefs::sketch_line_width(&app.preferences, 1.5), tk.sketch_accent);
     if let Some((hp, snap)) = &t.hover
         && let Some(sp) = to(*hp)
     {
@@ -2607,7 +2670,7 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
     }
     if matches!(t.kind, Kind::Pick(_) | Kind::Dimension) {
         let mut display_budget = solidcraft_engine::render::SamplingBudget::new(32_768, 65_536);
-        let curve_stroke = Stroke::new(3.5, tk.sel_edge);
+        let curve_stroke = Stroke::new(crate::prefs::sketch_highlight_width(&app.preferences, 3.5), tk.sel_edge);
         for id in &t.picks {
             // A 3D wire and a point on one live in space, not on the sketch plane: drawn here
             // only, so the pick numbers (which do not place them) stay as they are.
@@ -2620,7 +2683,7 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
                 continue;
             }
             match held_pick(app, t, &ss.sketch, &ss.plane, proj, id) {
-                Some(HeldPick::Curve(ci)) => highlight_curve(&ss.sketch, ci, &ss.plane, painter, proj, &mut display_budget),
+                Some(HeldPick::Curve(ci)) => highlight_curve(app, &ss.sketch, ci, &ss.plane, painter, proj, &mut display_budget),
                 Some(HeldPick::At(sp)) => highlight_point(painter, sp),
                 Some(HeldPick::Axis { origin, dir }) => {
                     let span = app.cam.half_height() * 2.0;
@@ -2653,7 +2716,7 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
     let h = crate::sketch_dims::shown(app, t, hover);
     if let Some(corners) = polygon_outline(t, h, crate::sketch_dims::locked_value(app, t, "Sides").unwrap_or(6.0)) {
         let outline: Vec<_> = corners.iter().map(|c| ss.plane.to_world(*c)).collect();
-        paint_sketch_path(&outline, crate::sketch_palette::mode(app), 0.0, painter, proj, stroke);
+        paint_sketch_path(&outline, crate::sketch_palette::mode(app), 0.0, painter, proj, drawn);
         crate::scenario::publish_count("polygon_preview_edges", (corners.len() - 1) as f64);
         if t.cmd == "sketch.polygon.edge" {
             return;
@@ -2667,12 +2730,12 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
         crate::sketch_dims::locked_value(app, t, "Rho"),
         crate::sketch_dims::locked_value(app, t, "Width"),
     ) {
-        paint_preview_curve(curve, &ss.plane, painter, proj, stroke, crate::sketch_palette::mode(app));
+        paint_preview_curve(curve, &ss.plane, painter, proj, drawn, crate::sketch_palette::mode(app));
         return;
     }
     let pts: Vec<Vec2> = t.pts.iter().map(|p| p.0).collect();
     let line = |a: Vec2, b: Vec2| {
-        paint_sketch_path(&[ss.plane.to_world(a), ss.plane.to_world(b)], crate::sketch_palette::mode(app), 0.0, painter, proj, stroke);
+        paint_sketch_path(&[ss.plane.to_world(a), ss.plane.to_world(b)], crate::sketch_palette::mode(app), 0.0, painter, proj, drawn);
     };
     match (t.cmd, pts.as_slice()) {
         ("sketch.line", [.., last]) => {
@@ -2688,7 +2751,7 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
         ("sketch.rectangle.rounded", [a]) => {
             let r = crate::sketch_dims::rounded_radius(app, t, *a, h);
             let outline: Vec<_> = rounded_outline(*a, h, r).into_iter().map(|q| ss.plane.to_world(q)).collect();
-            paint_sketch_path(&outline, crate::sketch_palette::mode(app), 0.0, painter, proj, stroke);
+            paint_sketch_path(&outline, crate::sketch_palette::mode(app), 0.0, painter, proj, drawn);
         }
         ("sketch.rectangle.three_point", [a, b]) if crate::sketch_dims::square_rectangle(t) => {
             if let Some(corners) = solidcraft_engine::kernel::affine::rectangle_three_point([a.x, a.y], [b.x, b.y], [h.x, h.y], true) {

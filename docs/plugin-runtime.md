@@ -412,3 +412,29 @@ two edits grouped into one undo step, measured volume, undo/redo and cold reopen
 the package; guest traps, fuel/memory exhaustion, forbidden calls, stale approval, disabled plugins,
 and caller path scopes. The desktop tests cover worker scheduling and rejection of stale results.
 The PR records actual validation results; this guide is not a claim that a particular build passed.
+
+## Timers while a panel is open
+
+The additive `timer@0.1` capability requires `ui@0.1` (or a later supported UI version).
+It is listed with the other requested capabilities on installation. Older hosts refuse it
+with the existing unsupported-capability message; existing plugins are unchanged.
+
+Import `craft:plugin/timer@0.2.0` to call `after(ms, entry)` once or `every(ms, entry)`
+repeatedly. The delay must be at least 250 ms, and a plugin may have at most eight active
+timers. The entry must be a declared `read` entry. An entry has one timer: a new call for it
+replaces the old one. `cancel(entry)` stops it, and does nothing for an entry without a timer.
+All three return a plugin result.
+A host-confirmed open panel is required; an active workspace alone is insufficient.
+Closing the last panel, disabling the plugin, or revoking its approval cancels its timers.
+Background-role manifests requesting timers remain refused.
+
+Callbacks receive the listener event envelope and run under the listener budget (100 ms,
+bounded fuel, and 16 MiB memory). They can read and update their own panel data, but cannot
+edit the design, write files, change panel visibility, or set or cancel timers.
+Each timer has at most one pending call, and the window rests until the earliest one is due.
+Repeats skip missed intervals rather than catching up. If the design or a panel changes while
+a one-time callback runs, its result is thrown away and it is called again, so it can run more
+than once before its result shows. A callback that fails isn't repeated.
+No timer or callback is saved in the design or undo history.
+An entry used only as a timer target should set `"host_ui": false`, so it gets no menu or ribbon
+button of its own; it stays callable by its timers.

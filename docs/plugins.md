@@ -25,6 +25,36 @@ are lists. Entries may declare named menu or ribbon slots; each app decides
 which slots exist and draws forms from the input schemas. Plugins ship no UI
 code. SolidCraft retains approval, cancellation and plugin preferences.
 
+## Command namespace permissions
+
+Declare `command-namespaces@0.1` alongside `commands@0.2` to use namespace
+patterns in `runtime.commands`, for example:
+
+```json
+"commands": ["drawing.*", "sketch.constraint.*", "model.faces"]
+```
+
+A pattern contains one or more nonempty command-name segments followed by `.*`.
+A bare `*`, an empty segment, or an asterisk elsewhere is refused. The limit of
+128 items counts patterns and exact names as written, rather than their expansion.
+Hosts without this capability refuse the package with the existing unsupported
+capability message.
+
+During install, including a dry run, the host expands each pattern against its
+registered command IDs, excluding commands plugins may never call. A pattern
+matching no commands is refused and the error names it. The install review shows
+each pattern and its command count, with a collapsed list of covered IDs. Exact
+names retain their existing presentation. The approval stores the expanded exact
+names: commands added in a later app version require reinstalling or updating the
+plugin. Updates expand again, and the review shows what the plugin can call that it
+could not before, and the reverse. Read entries still cannot run edit commands.
+
+A pattern doesn't ask for command groups. It leaves out the commands of a group that
+`runtime.permissions.command_groups` doesn't name, and the review lists them: `sketch.*`
+covers `sketch.export_dxf` only for a plugin that also asks for `file`. In the same way
+`storage.*` needs the storage capability. A pattern left with nothing is refused, and so
+is an exact name whose group isn't asked for.
+
 ## Design revisions and notifications
 
 Declare `design@0.1` alongside `commands@0.2` to import the optional
@@ -1968,17 +1998,18 @@ beside the built-in tools, so an agent can find and use what a plugin offers wit
   and `{plugin, entry, refused_command}` for a read entry.
 - **An approved folder the agent can't reach is refused as that.** A run started by an agent or over
   MCP uses the plugin's approved folders only where the caller may go too (its `--allow-path` folders,
-  or **Preferences > Assistant > Allowed folders**). Outside them a plugin tool's error says that the
+  or **Preferences > Assistant > Allowed folders** for a model used through an API). Outside them a plugin tool's error says that the
   approval is there and how to allow the folder; approving the plugin again changes nothing. A direct
   `plugin.run` call (without `named`) is refused as well, but gives the plugin runtime's own error text.
 - **Marked as plugin tools.** Each definition has a `plugin` field
   (`{id, name, version, entry, kind, effect}`), and its description starts "Plugin tool" and puts
   the plugin's own description between `<plugin-text>` and `</plugin-text>`, as text to read, not
   instructions to follow.
-- **The assistant asks first.** In the assistant chat a plugin tool call goes through the same
-  approval as every other tool call, and it always asks, whatever the permission mode or an earlier
-  **Always allow**: running a plugin's code needs your go each time. An importer tool, and any
-`file.import` or `doc.open` that would run an importer plugin, asks the same way.
+- **The assistant asks first for a model used through an API.** In the assistant chat its plugin tool
+  calls always ask, whatever the permission mode or an earlier **Always allow**: running a plugin's
+  code needs your go each time. An importer tool, and any `file.import` or `doc.open` that would run
+  an importer plugin, asks the same way. An agent installed on your computer is asked only with
+  **Ask first**.
 
 - **Described like commands.** `engine.describe` (MCP `describe_command`) of `<plugin>.<entry>`
   returns the entry with the same schema as `tools/list` (`tool.input`): a command entry as the

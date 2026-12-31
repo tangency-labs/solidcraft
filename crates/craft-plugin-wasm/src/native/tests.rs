@@ -4018,6 +4018,27 @@ fn screens_refuse_even_inert_optional_interfaces() {
 }
 
 #[test]
+fn timer_import_checks_capability_delay_and_host_call_budget() {
+    let mut denied = state(App::default());
+    assert!(matches!(timer::Host::after(&mut denied, 250, "make".into()), Err(PluginError::PermissionDenied(_))));
+    let mut short = state(App::default());
+    short.granted_capabilities.push("timer@0.1".into());
+    short.panels = panel_manifest().runtime.unwrap().ui;
+    assert!(matches!(timer::Host::every(&mut short, 249, "make".into()), Err(PluginError::InvalidInput(_))));
+    let mut budget = state(App::default());
+    budget.granted_capabilities.push("timer@0.1".into());
+    budget.panels = panel_manifest().runtime.unwrap().ui;
+    budget.max_calls = 0;
+    assert!(matches!(timer::Host::after(&mut budget, 250, "make".into()), Err(PluginError::LimitExceeded(_))));
+    let mut closed = state(App::default());
+    closed.granted_capabilities.push("timer@0.1".into());
+    closed.panels = panel_manifest().runtime.unwrap().ui;
+    assert!(matches!(timer::Host::every(&mut closed, 250, "make".into()), Err(PluginError::PermissionDenied(_))));
+    let mut undeclared = state(App::default());
+    assert!(matches!(timer::Host::cancel(&mut undeclared, "make".into()), Err(PluginError::PermissionDenied(_))));
+}
+
+#[test]
 fn panel_describe_is_cached_per_component_and_preserves_entry_fuel_budget() {
     let (package, version) = API.split_once('@').unwrap();
     let base = include_str!("../ui_fixture.wat")

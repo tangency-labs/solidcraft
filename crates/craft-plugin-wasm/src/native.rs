@@ -44,6 +44,14 @@ include!(concat!(env!("OUT_DIR"), "/folders.rs"));
 
 mod folder_access;
 
+mod timer_bindings {
+    wasmtime::component::bindgen!({
+        path: "../craft-plugin/wit", world: "timer-host",
+        with: { "craft:plugin/types": super::bindings::craft::plugin::types },
+    });
+}
+use timer_bindings::craft::plugin::timer;
+
 // A separate package lets both frozen 0.1 and current 0.2 components negotiate capabilities.
 mod host_bindings {
     wasmtime::component::bindgen!({ path: "../craft-plugin/wit-host", world: "host-query" });
@@ -64,6 +72,9 @@ struct ExecutionLimits {
 }
 
 fn link_host_query<H: PluginHost + 'static>(linker: &mut Linker<State<H>>, granted: &[String]) -> wasmtime::Result<()> {
+    if granted.iter().any(|capability| craft_plugin::capability_interfaces(capability).contains(&"timer")) {
+        timer_bindings::TimerHost::add_to_linker::<_, wasmtime::component::HasSelf<_>>(linker, |s| s)?;
+    }
     if granted.iter().any(|capability| craft_plugin::capability_interfaces(capability).contains(&"capabilities")) {
         host_bindings::HostQuery::add_to_linker::<_, wasmtime::component::HasSelf<_>>(linker, |s| s)?;
         linker.instance("craft:host/limits@0.1.0")?.func_wrap("get", |mut context: wasmtime::StoreContextMut<'_, State<H>>, (): ()| {
@@ -713,6 +724,40 @@ impl<H: PluginHost> control::Host for State<H> {
         cancelled
     }
 }
+impl<H: PluginHost> timer::Host for State<H> {
+    fn after(&mut self, ms: u64, entry: String) -> std::result::Result<(), PluginError> {
+        self.schedule_timer(ms, entry, false)
+    }
+    fn every(&mut self, ms: u64, entry: String) -> std::result::Result<(), PluginError> {
+        self.schedule_timer(ms, entry, true)
+    }
+    fn cancel(&mut self, entry: String) -> std::result::Result<(), PluginError> {
+        self.check_timer()?;
+        self.host.cancel_timer(&entry).map_err(|error| self.fail(error))
+    }
+}
+impl<H: PluginHost> State<H> {
+    fn check_timer(&mut self) -> std::result::Result<(), PluginError> {
+        self.check()?;
+        if !self.granted_capabilities.iter().any(|capability| {
+            capability.split_once('@').is_some_and(|(name, version)| name == "timer" && craft_plugin::capability_version(version) == Some((0, 1)))
+        }) || self.panels.is_none()
+        {
+            return Err(self.fail(HostError::PermissionDenied { permission: "timer@0.1 is not declared".into() }));
+        }
+        Ok(())
+    }
+    fn schedule_timer(&mut self, ms: u64, entry: String, repeating: bool) -> std::result::Result<(), PluginError> {
+        self.check_timer()?;
+        if ms < 250 || !craft_plugin::valid_id(&entry) {
+            return Err(
+                self.fail(HostError::InvalidInput { field: "timer".into(), reason: "timers need at least 250 ms and a valid read entry".into() })
+            );
+        }
+        self.host.schedule_timer(ms, &entry, repeating).map_err(|error| self.fail(error))
+    }
+}
+
 impl<H: PluginHost> forms::Host for State<H> {
     fn open(&mut self, entry: String, params: String) -> std::result::Result<(), PluginError> {
         self.check()?;
