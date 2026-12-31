@@ -154,9 +154,9 @@ pub static COMMANDS: &[CommandSpec] = &[
             "path_body?: body name; ",
             "path_edges?: [points on its edges] (the path is a chain of that body's edges, instead of a sketch's curves); ",
             "orientation?: perpendicular (default: square to the path, turning with it) | parallel (as drawn: the profile moves without turning; the path must keep crossing its plane) | [x,y,z] (square to the path, its turn about the path fixed by this direction) | {faces: [points on faces], body: name, angle?: angle expr} (square to the path, its turn about the path fixed by the faces of that body the path lies on: the profile keeps the angle to their normal it has at the start, turned by `angle` there (default 0, right hand about the path); refused where the path is more than 0.01 mm off the faces, runs along the edge between two of them, or crosses a sharp one at a slant); ",
-            "twist?: angle expr (the profile turns this much about the path over its length; within 4 turns); ",
+            "twist?: angle expr (the profile turns this much about the path over its length; within 50 turns); ",
             "scale?: expr (the profile's scale at the end, linear along the path; 0.01…100); ",
-            "rails?: [{sketch?: sketch (default path_sketch), curves: [curve ids in order]}] (guide rails, one or two, each meeting every plane square to the path once along it, from the end nearest the path's start: one rail turns the profile so its point where the rail starts stays on the rail and scales it with the rail's distance from the path; two rails carry it between them, its points where they start staying on both; rails take the default orientation, no twist and no scale, and a path without sharp corners); ",
+            "rails?: [{sketch?: sketch (default path_sketch), curves: [curve ids in order; a piece {edge: [x,y,z], body?} is an edge of a body, included in a new 3D sketch as a linked curve]}] (guide rails, one or two, each meeting every plane square to the path once along it, from the end nearest the path's start: one rail turns the profile so its point where the rail starts stays on the rail and scales it with the rail's distance from the path; two rails carry it between them, its points where they start staying on both; rails take the default orientation, no twist and no scale, and a path without sharp corners); ",
             "rail_fit?: scale (default: the profile grows and shrinks evenly) | stretch (only across to the rail, between the rails); ",
             "whole_curves?: bool (default true: each run of spans of one spline or ellipse, and of lines in one straight line, is one wall, as solid.extrude's walls are; false: a wall per segment, as sweeps saved before it keep; a twist, scale, rails, a direction or faces sweep as before either way); ",
             "operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, keep_removed?: bool (as solid.extrude's), targets?",
@@ -169,9 +169,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
             "sections: [{sketch, profiles?} | {sketch, profiles_3d: [index]} (one flat loop of a 3D sketch, as sketch.inspect lists them: the loop's own curves in its own plane, with the loops inside it as holes; a section on a sketch with no profile in its plane and one flat 3D loop takes that loop; not with connectors, end angles or an apex) | {sketch, point: id, tip?: pointed|tangent} (the loft closes at the sketch point: pointed, the default, in an apex; tangent in a dome that reaches the point tangent to the plane through it parallel to the profile's sketch plane, not with rails) | {face: [x,y,z], body?} (a planar face of a body: its outline, which follows the face)] (2…50, in order; matching hole counts, no holes at an apex); ",
-            "rails?: [{sketch, curves: [ids in order]}] (1…16 guide rails from the first section to the last, through every section's outline: the loft follows them between the sections, passing through every rail; not with sections that have holes; to an apex too); ",
+            "rails?: [{sketch, curves: [ids in order; a piece {edge: [x,y,z], body?} is an edge of a body, included in a new 3D sketch as a linked curve]}] (1…16 guide rails from the first section to the last, through every section's outline: the loft follows them between the sections, passing through every rail; not with sections that have holes; to an apex too); ",
             "rail_fit?: scale|stretch (one or two rails; with three or more it has no effect: each section is warped between them to pass through them all; default scale: with one rail the sections grow evenly with the rail's distance from their middle, with two with the distance between the rails; stretch: only that way. A side whose edge lies in one plane in every section (within 1e-9 of the loft's size; a half body's face on its symmetry plane, a flat bottom) stays in that plane when one of one or two rails lies in it (planes in at most two directions): the sections are sized along and across the plane instead of turned: with one rail as rail_fit says (scale: the rail's size both ways; stretch: each way its share of the stretch toward the rail), with two rails each way by their distance that way, and rail_fit only decides a way the two rails do not set; where that sizing cannot keep every such plane and follow the rails the sections turn as described: a rail crossing a kept plane, two rails almost level (under 1/1000 of their distance) along a way they move apart, two kept planes almost parallel (within 1e-6 rad) or crossing at under about 1e-3 rad (for a section the rails grow k times, under about 1e-3 times the square root of k) that the rails size differently across and along them, or a section whose sizing would round past 1e-9 of the loft's size (the loft within about 1e-6 rad of square to a kept plane; one rail running ahead of the other, along the line the kept planes run along, by more than about a million times the distance between the section's two guided points across that line; rails that grow the section about a million times or more)); ",
-            "centerline?: {sketch, curves: [ids in order]} (one chain of lines, arcs and splines meeting tangent, crossing or ending on the plane of every section, in the sections' order; it need not pass through the profiles: the loft follows it like a sweep along its path, the sections between staying square to it while they blend from one profile to the next; not with rails, an apex or sections that have holes); ",
+            "centerline?: {sketch, curves: [ids in order]} or {curves: [{edge: [x,y,z], body?}]} (one chain of lines, arcs and splines meeting tangent, crossing or ending on the plane of every section, in the sections' order; it need not pass through the profiles: the loft follows it like a sweep along its path, the sections between staying square to it while they blend from one profile to the next; not with rails, an apex or sections that have holes); ",
             "connectors?: [[{curve: id, at: 0…1}, …]] (at most 64, each one point on every section in order, on a curve of that section's sketch at the fraction of the curve's own parameter: the walls join these points; the vertices between pair as without them; not on sections with holes, an apex or a centerline); ",
             "leave?: [null | {angle?: degrees within 85 either way (default 0, positive turns outwards), strength?: above 0 and below 3 (default 1)}, same for the last section] (how the loft leaves its first section and arrives at its last against the loft without it; not with rails, an apex or a centerline); ",
             "keep_circle_starts?: bool (default false: a section that is one full circle, after a full circle on a parallel section, starts at the angle the circle before starts at, so where a circle was drawn from does not twist the walls; true keeps each circle's start where it was drawn from, so a ruled loft between circles drawn a quarter turn apart is a hyperboloid); ",
@@ -5733,7 +5733,16 @@ fn separate_placements(
             "`{from}` was one of several placements of a part. Combining it made it independent: a copy at its placement, `{to}`, unlinked from the part. The other placements keep their link and places."
         );
         let id = s.doc_mut().new_object_id()?;
-        s.doc_mut().notes.push(solidcraft_doc::notes::Note { id, anchor: *anchor, text, hidden: false, component: 0, plane: None, color: None });
+        s.doc_mut().notes.push(solidcraft_doc::notes::Note {
+            id,
+            anchor: *anchor,
+            text,
+            hidden: false,
+            component: 0,
+            plane: None,
+            color: None,
+            requirement: false,
+        });
     }
     Ok((target, tools, done))
 }
@@ -5873,6 +5882,7 @@ pub(crate) fn place_used_parts_apart(
             component: 0,
             plane: None,
             color: None,
+            requirement: false,
         });
         apart.push(PlacedApart { placements, said: IndependentPlacement { part: part_name, copy: copy_name, component: copy, combine, body } });
     }
@@ -11096,6 +11106,9 @@ fn sweep(s: &mut Session, p: &Value) -> Result<Value> {
 /// The sweep `p` asks for, in the active component.
 fn sweep_body(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.sweep";
+    // A body's edges picked as pieces of a rail come in as linked curves of a 3D sketch (#15267).
+    let given = super::edge_rail::included(s, p, cmd)?;
+    let p = &*given;
     let face = p.get("face").filter(|v| !v.is_null());
     if face.is_some() && (p.get("sketch").is_some_and(|v| !v.is_null()) || p.get("profiles").is_some()) {
         return Err(bad(cmd, "a sweep's profile is either a face or a sketch, not both"));
@@ -11224,7 +11237,7 @@ fn path_edge_points(p: &Value, cmd: &str) -> Result<Vec<Position>> {
 }
 
 /// A sweep's `orientation`, `twist` and `scale` (solid.sweep and surface.sweep), checked: an
-/// orientation the sweep knows, a twist within four turns, an end scale within 0.01…100.
+/// orientation the sweep knows, a twist within 50 turns, an end scale within 0.01…100.
 pub(super) fn sweep_options(s: &Session, p: &Value, cmd: &str) -> Result<(SweepOrientation, Option<Expr>, Option<Expr>)> {
     let orientation = match p.get("orientation") {
         None | Some(Value::Null) => SweepOrientation::Perpendicular,
@@ -11247,7 +11260,7 @@ pub(super) fn sweep_options(s: &Session, p: &Value, cmd: &str) -> Result<(SweepO
             let t = expr(p, "twist").ok_or_else(|| bad(cmd, "`twist` must be an angle or an expression"))?;
             let v = typed_value(&s.doc, &t, Kind::Angle).map_err(|e| bad(cmd, format!("twist: {e}")))?;
             if !(v.is_finite() && v.abs() <= solidcraft_kernel::SweepOptions::MAX_TWIST) {
-                return Err(bad(cmd, "`twist` must be within four turns (1440 deg)"));
+                return Err(bad(cmd, "`twist` must be within 50 turns (18000 deg)"));
             }
             Some(t)
         }
@@ -11627,6 +11640,8 @@ pub(crate) fn loft_face_form(sec: &Value) -> Result<Option<(Vec3, Option<&str>)>
 pub(super) fn loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKind> {
     let cmd = "solid.loft";
     let list = loft_sections_form(p.get("sections"))?;
+    let given = super::edge_rail::included(s, p, cmd)?;
+    let p = &*given;
     let mut sections = Vec::new();
     let mut face_points: Vec<Vec3> = Vec::new();
     for sec in list {

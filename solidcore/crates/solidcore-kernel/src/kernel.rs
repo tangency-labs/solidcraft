@@ -143,6 +143,11 @@ pub enum ContactReading {
     Coincident,
     /// Each such contact is a line along which the surfaces touch.
     Touching,
+    /// Contacts as [`ContactReading::Measured`], and two walls crossing at an angle a hair into
+    /// each other give their patches the class of the material inside the other wall
+    /// (`boolean::wall_strips`, tangency-labs/solidcraft#31835). The other readings leave such a
+    /// patch to the radial sector.
+    CrossedStrips,
     /// As [`ContactReading::Measured`], and a screw-swept wall that only touches a cylinder on its
     /// axis meets it along the one exact helix (`surface::procedural_sweep::cylinder_section`,
     /// tangency-labs/solidcraft#36481), where the general intersection traces hundreds of short
@@ -1062,6 +1067,11 @@ impl ContactReadings {
         });
     }
 
+    /// Notes two walls that cross at an angle a hair into each other, left unread.
+    pub(crate) fn note_crossed_strips(&self) {
+        self.keep(Note::Crossed);
+    }
+
     /// Whether a screw-swept wall that only touches a cylinder is to be given its exact helix.
     pub(crate) fn takes_exact(&self) -> bool {
         self.reading == ContactReading::Exact
@@ -1090,12 +1100,13 @@ impl ContactReadings {
     }
 
     /// The readings that would have read some contact otherwise than it was measured: none where
-    /// no contact was in doubt.
+    /// no contact was in doubt and no walls crossed so.
     pub fn others(&self) -> impl Iterator<Item = ContactReading> {
         [
             (Note::Touching, ContactReading::Coincident),
             (Note::Coincident, ContactReading::Touching),
             (Note::Between, ContactReading::Between),
+            (Note::Crossed, ContactReading::CrossedStrips),
         ]
         .map(|(note, other)| self.has(note).then_some(other))
         .into_iter()
@@ -1779,6 +1790,8 @@ impl InsetCrossings {
 pub struct ShortWalls {
     left_alone: Cell<bool>,
     met: Cell<bool>,
+    stayed: Cell<bool>,
+    none_stay: Cell<bool>,
 }
 
 impl ShortWalls {
@@ -1791,6 +1804,27 @@ impl ShortWalls {
     /// Notes that one was taken out.
     pub fn note(&self) {
         self.met.set(true);
+    }
+
+    /// Notes that one stayed because a wall beside it goes first (solidcraft#38534).
+    pub fn note_stayed(&self) {
+        self.stayed.set(true);
+    }
+
+    /// Whether one stayed so since this was last asked.
+    pub fn take_stayed(&self) -> bool {
+        self.stayed.replace(false)
+    }
+
+    /// Whether such a wall is taken out although a wall beside it goes first.
+    #[must_use]
+    pub fn none_stay(&self) -> bool {
+        self.none_stay.get()
+    }
+
+    /// Takes them out whatever goes first beside them from here on, or not.
+    pub fn set_none_stay(&self, none: bool) {
+        self.none_stay.set(none);
     }
 
     /// Leaves them alone from here on, or not. Whether one was taken out since this was last
