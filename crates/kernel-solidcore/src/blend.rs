@@ -1067,30 +1067,36 @@ fn carried_on_round_of(
         }
     }
     // Such a face, or the one across the edge, with a boss on it: the round as it is without the boss,
-    // joined to the body (solidcraft#42637). Where that builds none, the faces are carried on as before.
+    // joined to the body (solidcraft#42637). The faces say whether it applies; where it does, a face
+    // carried on instead leaves a ledge, so what this can't build is refused, with its own reason.
     if rolls && bosses == Bosses::TakenOff && beside == Beside::Read {
         let lost = std::cell::Cell::new(None);
+        let refused = std::cell::RefCell::new(None);
         let steps = CarryOn { body, faces: Some((&rec, e)), beside: Some(BossesBeside { edge: e, reach, lost: &lost }) };
-        let round = |bare: &Body| match plain(bare) {
-            Err(refused) if !cancelled() => {
-                let past = carried_on_round_of(bare, pick, reach, (rolls, past_turn, beside), Bosses::Stay, plain)?;
-                past.ok_or(refused)
-            }
-            made => made,
+        // the body without them as any body whose round runs off its face ([`concave_rolling_round`])
+        let round = |bare: &Body| {
+            plain(bare).or_else(|e| or_refused(e, || carried_on_round_of(bare, pick, reach, (rolls, past_turn, beside), Bosses::Stay, plain)))
+        };
+        let rounded = |bare: &Traced| {
+            bare.blended(&[pick], &[e], round).inspect_err(|why| {
+                refused.replace(Some(why.clone()));
+            })
         };
         let made = attempts::run_opt("app.carried_on.without_bosses", || {
-            Ok::<_, KernelError>(
-                solidcore_ops::round_without_bosses(&steps, &Traced::asked(body), &found, body.size(), |bare| {
-                    bare.blended(&[pick], &[e], round).ok()
-                })
-                .ok()
-                .flatten(),
-            )
-        })?;
+            match solidcore_ops::round_without_bosses(&steps, &Traced::asked(body), &found, body.size(), rounded) {
+                Ok(solidcore_ops::OverHoles::Built(c)) => Ok(Some(c)),
+                Ok(solidcore_ops::OverHoles::Refused) => Err(lost
+                    .take()
+                    .map_or_else(|| KernelError::Failed("the round would fill a hole in the boss beside its edge".into()), feature_lost)),
+                Ok(solidcore_ops::OverHoles::No) => Ok(None),
+                // the round's own refusal, which may name a size that builds
+                Err(f) => Err(refused.take().unwrap_or_else(|| carried_on_failure(failed_step(f)))),
+            }
+        });
         if cancelled() {
             return Err(crate::watch::cancelled_error("blend"));
         }
-        if let Some(c) = made {
+        if let Some(c) = made? {
             return Ok(Some(carried_over_body(c, body, e)));
         }
     }
@@ -4723,6 +4729,53 @@ mod tests {
             assert!((m.volume - before - want).abs() < 1e-5 * want, "a floor of {f}: added {} for {want}", m.volume - before);
             assert_eq!(m.shells, 1, "a floor of {f}");
             assert!(crate::validity(&made).ok(), "a floor of {f}");
+        }
+    }
+
+    /// The last part of [`a_round_past_the_end_of_a_narrow_floor_leaves_no_ledge_under_a_low_boss`], not
+    /// bored, with more on its boss: a cap wider than the boss, an arm out past the floor's front edge,
+    /// both, and a cover that stands over the boss without touching it, on a post of its own out of the
+    /// round's way. The round is what it is with all of that joined after it: nothing of what hangs over
+    /// is lost, and nothing is left where the boss was cut off.
+    #[test]
+    fn a_round_past_the_end_of_a_narrow_floor_keeps_what_hangs_over_a_boss() {
+        use solidcore_record::{Loop2, Plane, Region2, Vec2};
+        let join = |a: &Body, b: &Body| crate::boolean(a, b, crate::BoolOp::Union).unwrap().unwrap();
+        let rounded = |b: &Body| fillet_removing(b, &[Vec3::new(0.0, 17.0, 0.0)], 5.735, FilletTurn::Mitre).unwrap().0;
+        let pin = |from: f64, to: f64, radius: f64| {
+            let foot = Plane { origin: Vec3::new(1.204, 20.0, from), x: Vec3::X, y: Vec3::new(0.0, 1.0, 0.0) };
+            crate::extrude(&foot, &[Region2 { outer: Loop2::circle(Vec2::new(0.0, 0.0), radius), holes: vec![] }], 0.0, to - from).unwrap().remove(0)
+        };
+        let block = |min: [f64; 3], max: [f64; 3]| {
+            let foot = Plane { origin: Vec3::new(0.0, 0.0, min[2]), x: Vec3::X, y: Vec3::new(0.0, 1.0, 0.0) };
+            let corners = [[min[0], min[1]], [max[0], min[1]], [max[0], max[1]], [min[0], max[1]]].map(|[x, y]| Vec2::new(x, y));
+            crate::extrude(&foot, &[Region2 { outer: Loop2::polygon(&corners), holes: vec![] }], 0.0, max[2] - min[2]).unwrap().remove(0)
+        };
+        let section = [[-15.0, -5.0], [3.209, -5.0], [3.209, 0.0], [0.0, 0.0], [-1.5628, 4.4757], [-15.0, 4.4757]].map(|[u, v]| Vec2::new(u, v));
+        let side = Plane { origin: Vec3::new(0.0, 40.0, 0.0), x: Vec3::X, y: Vec3::Z };
+        let plate = crate::extrude(&side, &[Region2 { outer: Loop2::polygon(&section), holes: vec![] }], 0.0, 40.0).unwrap().remove(0);
+        let boss = || pin(-1.0, 0.5114, 0.592);
+        let cap = || pin(0.5114, 0.8114, 1.0);
+        let arm = || block([1.204, 19.8, 0.4], [4.4, 20.2, 0.6]);
+        // it stands on the part's front, and reaches back over the boss
+        let cover = || {
+            join(
+                &block([3.0, 19.0, -4.0], [6.0, 21.0, -3.0]),
+                &join(&block([5.0, 19.0, -4.0], [6.0, 21.0, 3.0]), &block([0.6, 19.0, 2.5], [6.0, 21.0, 3.0])),
+            )
+        };
+        for (what, over) in
+            [("nothing", vec![]), ("a cap", vec![cap()]), ("an arm", vec![arm()]), ("both", vec![cap(), arm()]), ("a cover", vec![cover()])]
+        {
+            let with = |b: &Body| over.iter().fold(join(b, &boss()), |b, o| join(&b, o));
+            let want = crate::measure(&with(&rounded(&plate))).unwrap();
+            let body = with(&plate);
+            let made = rounded(&body);
+            let m = crate::measure(&made).unwrap();
+            assert!((m.volume - want.volume).abs() < 1e-7 * want.volume, "{what}: {} for {}", m.volume, want.volume);
+            assert!((m.area - want.area).abs() < 1e-6 * want.area, "{what}: area {} for {}", m.area, want.area);
+            assert_eq!(m.shells, 1, "{what}");
+            assert!(crate::validity(&made).ok(), "{what}");
         }
     }
 

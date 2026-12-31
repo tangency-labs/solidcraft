@@ -14120,6 +14120,9 @@ pub struct Raised {
     pub rims: Vec<usize>,
     /// Its feet's outlines there.
     pub feet: Vec<solidcore_record::Region2>,
+    /// The same, each as the lines and circular arcs it is made of where it is
+    /// ([`solidcore::blend::carried_face::Raised::exact_feet`]).
+    pub exact_feet: Vec<solidcore_record::Region2>,
     /// The bores' outlines there.
     pub bores: Vec<solidcore_record::Region2>,
     /// The outlines of the bores that open on the face itself and run square into it.
@@ -14264,6 +14267,11 @@ pub fn raised_ordered(
                 rims,
                 feet: raised
                     .feet
+                    .iter()
+                    .map(solidcore_convert::record_region2)
+                    .collect(),
+                exact_feet: raised
+                    .exact_feet
                     .iter()
                     .map(solidcore_convert::record_region2)
                     .collect(),
