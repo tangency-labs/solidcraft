@@ -1,0 +1,1 @@
+blend: a fillet or chamfer that runs over a hole's rim or a corner's apex and ends at a mitre of two chamfers builds at its size, where fit reduce made it smaller (tangency-labs/solidcore#3497)

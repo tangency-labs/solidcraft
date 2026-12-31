@@ -13,7 +13,7 @@ use solidcraft_engine::Session;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::{
     AxisRef, Direction, DomeShape, FeatureKind, FilletStyle, HoleKind, Operation, PatternAddress, PatternDistance, PatternKind, PatternMember,
-    PlaneRef, ProfileSel, RibEndMode, RibGrowth, ThinSide,
+    PlaneRef, ProfileSel, RibEndMode, RibGrowth, ThinEnds, ThinSide,
 };
 use solidcraft_engine::geom::Aabb3;
 
@@ -245,6 +245,9 @@ pub fn extrude_taper_shown(direction: usize, thin: bool, symmetric_offset: bool)
 /// Thin Extrude wall locations, as `solid.extrude` names them, and their labels.
 const WALL_SIDES: [&str; 4] = ["center", "inside", "outside", "two_sides"];
 const WALL_LABELS: [&str; 4] = ["Center", "Inside", "Outside", "Two Sides"];
+/// Which ends of a thin wall are closed, as `solid.extrude` names them, and their labels' ids.
+const WALL_ENDS: [&str; 4] = ["none", "start", "end", "both"];
+const WALL_END_LABELS: [&str; 4] = ["ui.extrude_ends_none", "ui.extrude_ends_start", "ui.extrude_ends_far", "ui.extrude_ends_both"];
 /// What a section plane keeps: the side against its normal, the other side, or a slice about it.
 const SECTION_KEEP: [&str; 3] = ["This side", "Other side", "Slice"];
 /// Split Body's choices of what a face tool cuts with, as message ids, in the order of
@@ -429,6 +432,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 wall_side: usize,
                 /// The thickness outside, with Two Sides.
                 wall2: String,
+                /// The closed ends: an index into [`WALL_ENDS`].
+                wall_ends: usize,
             },
             Revolve {
                 angle: String,
@@ -1921,6 +1926,7 @@ impl Dialog {
                     wall: length_default(s, "2"),
                     wall_side: 0,
                     wall2: length_default(s, "1"),
+                    wall_ends: 0,
                 },
                 vec![SelInput::new("Profiles", EXTRUDE_ACCEPT, true)],
             )
@@ -2055,7 +2061,12 @@ impl Dialog {
             }
             id if construct_picks(id).is_some() => {
                 let (command, title, picks) = construct_picks(id)?;
-                let inputs = picks.iter().map(|(label, accept, _, many)| SelInput::new(label, *accept, *many)).collect();
+                let mut inputs: Vec<_> = picks.iter().map(|(label, accept, _, many)| SelInput::new(label, *accept, *many)).collect();
+                if command == "construct.axis.normal_to_face"
+                    && let Some(point) = inputs.get_mut(1)
+                {
+                    point.tip = Some("dialog.axis_normal_point_tip");
+                }
                 let keys = picks.iter().map(|(_, _, key, _)| *key).collect();
                 let along = command == "construct.point.along_path";
                 let t = along.then(|| "0.5".to_string());
@@ -3879,6 +3890,27 @@ impl Dialog {
         true
     }
 
+    /// A sketch pattern clicked in the Browser or History while Profiles is waiting: the profiles
+    /// its sources and copies make are added to those picked, as a box round them adds them
+    /// (#18704). False when the active input takes no profiles, or the pattern makes none.
+    pub(crate) fn pick_sketch_pattern(&mut self, s: &Session, sketch: u64, pattern: &str) -> bool {
+        if self.active_input().is_none_or(|input| input.accept & PROFILES == 0) {
+            return false;
+        }
+        let profiles = pattern_profiles(s, sketch, pattern);
+        if profiles.is_empty() {
+            return false;
+        }
+        // Also what Invert goes by, as for the whole sketch.
+        if matches!(self.kind, Kind::Extrude { .. }) {
+            self.profile_invert_sketch = Some(sketch);
+        }
+        self.take_box(s, profiles, true);
+        self.focus = true;
+        self.error = None;
+        true
+    }
+
     /// A sketch clicked (in the view, the Browser or the History) while a pattern or Mirror waits
     /// for its bodies or features: a sketch is neither, so the dialog says what to do instead of
     /// taking nothing in silence (#10057). False when the click is not one of those.
@@ -5052,6 +5084,18 @@ pub(crate) fn sketch_profiles(s: &Session, id: u64) -> Vec<Sel> {
         .sketch(id)
         .map(|ss| drawn_profiles(ss).into_iter().map(|index| Sel::Profile { sketch: id, index }).collect())
         .unwrap_or_default()
+}
+
+/// The Profiles picks a pattern of sketch `id` stands for: every profile whose outline is made of
+/// the pattern's sources and copies alone, leaving out the islands inside their holes.
+fn pattern_profiles(s: &Session, id: u64, pattern: &str) -> Vec<Sel> {
+    let world = crate::open_meshing::session_world(s);
+    let Some(ss) = world.sketch(id) else { return Vec::new() };
+    let Some(pattern) = ss.sketch.patterns.iter().find(|p| p.id == pattern) else { return Vec::new() };
+    let curves: std::collections::BTreeSet<&String> = pattern.entities.iter().chain(pattern.instances.iter().flat_map(|i| &i.curves)).collect();
+    let (indices, own): (Vec<usize>, Vec<_>) =
+        ss.profiles.iter().enumerate().filter(|(_, p)| p.outer_curves.iter().all(|c| curves.contains(c))).map(|(i, p)| (i, p.clone())).unzip();
+    outermost_profiles(&own).filter_map(|i| indices.get(i)).map(|&index| Sel::Profile { sketch: id, index }).collect()
 }
 
 /// The profiles of `ss` that make up what was drawn, as `profiles: "all"` takes it (#15521):
@@ -7057,7 +7101,13 @@ fn pick_text(
         tr!("dialog.select").to_owned()
     };
     let selected_text = text.strip_prefix("↖ ").unwrap_or(&text);
-    let prompt = if filled { selected_text } else { empty_field_prompt(d, inp).unwrap_or(selected_text) };
+    let prompt = if filled {
+        selected_text
+    } else if through_middle(s, d, i) {
+        tr!("dialog.middle_of_face")
+    } else {
+        empty_field_prompt(d, inp).unwrap_or(selected_text)
+    };
     let input_hint =
         || inp.tip.map_or_else(|| format!("{} (click to pick into this input)", hint(inp)), |id| solidcraft_ui_text::tr_by_id(id).to_string());
     let help = if let Some(reference) = stored_reference {
@@ -7370,6 +7420,16 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
         let field = crate::tool_form::Field::accessory(&id, crate::tool_form::Accessory::GeometryPick(&pick, &mut outcome));
         let field = if let Some(tip) = inp.tip { field.with_help(solidcraft_ui_text::tr_by_id(tip)) } else { field };
         crate::tool_form::render(ui, [field]);
+        if i == 0
+            && let Some(total) = shell_count
+        {
+            // A body pick can scope the faces without opening another face.
+            let picked = inp.items.iter().filter(|item| matches!(item, Sel::Face { .. })).count();
+            if total > picked {
+                let message = tr!("dialog.shell_chain_faces", picked = &picked.to_string(), extra = &(total - picked).to_string());
+                crate::tool_form::render(ui, [crate::tool_form::Field::hint("shell_chain_faces", &message)]);
+            }
+        }
         let single = if inp.multi { None } else { inp.items.first() };
         surrender |= events.note((i, inp.label), &outcome, single, gone, |row| item_at(row).cloned());
     }
@@ -8900,7 +8960,8 @@ fn update_measure(app: &SolveApp, d: &mut Dialog) {
     }
 }
 
-/// Which distance of a pair the Measure panel shows (and the canvas draws).
+/// Which distance of a pair, or which size of a single circle, the Measure panel shows (and the
+/// canvas draws).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shown {
     /// Centre to centre, or from a round item's axis.
@@ -8909,6 +8970,10 @@ pub enum Shown {
     Min,
     /// Farthest points.
     Max,
+    /// A single circle's diameter, across it through its centre.
+    Diameter,
+    /// A single circle's radius, from its centre to the rim.
+    Radius,
 }
 
 /// A finite `[x, y, z]` of plain numbers.
@@ -8926,11 +8991,38 @@ pub(crate) fn shown_distance(r: &Value, show: Option<Shown>) -> Option<(Shown, f
             Shown::Centre => ("center_distance", "center_from", "center_to"),
             Shown::Min => ("distance_mm", "from", "to"),
             Shown::Max => ("max", "max_from", "max_to"),
+            Shown::Diameter | Shown::Radius => return None,
         };
         Some((which, r.get(d)?.as_f64()?, vec3_of(r.get(from)?)?, vec3_of(r.get(to)?)?))
     };
     let default = if r.get("measure").and_then(Value::as_str) == Some("center") { Shown::Centre } else { Shown::Min };
     show.and_then(get).or_else(|| get(default)).or_else(|| get(Shown::Min))
+}
+
+/// The plane, centred on it, and the radius of the one whole circle a measurement is of (a round
+/// edge, a sketch circle), as `inspect.measure` gives them from the exact curve. None for a pair,
+/// an arc or a round face.
+pub(crate) fn measured_circle(r: &Value) -> Option<(cad_values::Plane, f64)> {
+    let [item] = r.get("items")?.as_array()?.as_slice() else { return None };
+    if item.get("round").and_then(Value::as_str) != Some("circle") {
+        return None;
+    }
+    let plane = cad_values::Plane::from_normal(vec3_of(item.get("center")?)?, vec3_of(item.get("axis")?)?)?;
+    let radius = item.get("radius")?.as_f64()?;
+    (radius.is_finite() && radius > 0.0).then_some((plane, radius))
+}
+
+/// The size chosen of a single measured circle, as [`shown_distance`] gives a pair's distance:
+/// which one, its value and its two ends, the last on the rim. None until one is chosen.
+pub(crate) fn shown_circle(r: &Value, show: Option<Shown>) -> Option<(Shown, f64, Vec3, Vec3)> {
+    let which = show.filter(|which| matches!(which, Shown::Diameter | Shown::Radius))?;
+    let (plane, radius) = measured_circle(r)?;
+    // Halfway between the plane's axes: none of the standard views looks along it.
+    let rim = |radius: f64| plane.to_world(cad_values::Vec2::new(radius, radius) * std::f64::consts::FRAC_1_SQRT_2);
+    Some(match which {
+        Shown::Diameter => (which, 2.0 * radius, rim(-radius), rim(radius)),
+        _ => (which, radius, plane.origin, rim(radius)),
+    })
 }
 
 /// A new To Object target of a new extrude sets the distance to how far it is, so the length
@@ -10780,8 +10872,8 @@ pub(crate) struct ModeDrafts {
     start_offset: String,
     /// Path Pattern: the length of the Distance Type not shown (a pitch or an extent).
     path_length_other: Option<String>,
-    /// Scale To size: the picks `present` was measured for.
-    scale_picks: Option<Vec<Sel>>,
+    /// Scale To size: the design's revision and the picks `present` was measured for.
+    scale_measured: Option<(u64, Vec<Sel>)>,
     /// The axes of Scale's To size whose size was typed: they keep it whatever is picked next.
     scale_typed: [bool; 3],
     /// Coil: the height of the measure not shown (centre line or overall).
@@ -10953,6 +11045,23 @@ pub(crate) fn set_combine_offset_faces(inputs: &mut Vec<SelInput>, active: &mut 
             }
         }
         _ => {}
+    }
+}
+
+/// Whether input `i` is the Point of an axis square to a flat face, left empty: the axis then goes
+/// through the middle of that face (#11065). An edited axis that has a saved point keeps it.
+fn through_middle(s: &Session, d: &Dialog, i: usize) -> bool {
+    if i != 1 || !matches!(d.kind, Kind::Construct { command: "construct.axis.normal_to_face", .. }) {
+        return false;
+    }
+    if !sels(d, 1).is_empty() || d.extra.contains_key("point") {
+        return false;
+    }
+    match sels(d, 0).first() {
+        Some(Sel::Face { body, index, .. }) => !is_mesh_body(s, body) && planar_face(s, body, *index).is_some(),
+        Some(_) => false,
+        // An edited axis whose saved face no chip can show.
+        None => d.extra.contains_key("face"),
     }
 }
 
@@ -12945,6 +13054,29 @@ fn scale_pick(s: &Session, x: &Sel) -> Option<Value> {
     })
 }
 
+/// The point a saved Scale grows about, as its Base point pick: the corner, face, edge or point it
+/// kept, or the fixed point of an older design. `None` for one about the bodies' centre, and for a
+/// corner or face that is no longer there.
+fn scale_base_sel(s: &Session, f: &solidcraft_engine::doc::Feature) -> Option<Sel> {
+    use solidcraft_engine::doc::construct::GeoRef;
+    let FeatureKind::Scale { about, origin, .. } = &f.kind else { return None };
+    let fixed = |point: Vec3| Sel::Vertex { body: String::new(), point };
+    let mut pick = match about {
+        Some(solidcraft_engine::doc::ScaleAbout::Centre) => return None,
+        Some(solidcraft_engine::doc::ScaleAbout::Pick { at }) => match at {
+            GeoRef::Face { at, .. } => face_sel(s, *at)?,
+            GeoRef::Edge { at, .. } => edge_sel_on(s, None, *at)?,
+            other => point_sel(s, other)?,
+        },
+        None => fixed(origin.0),
+    };
+    // A fixed point is shown where it is in the design; lookups above take stored coordinates.
+    if let Sel::Vertex { point, .. } = &mut pick {
+        *point = solidcraft_engine::doc::apply_point(&feature_frame(s, f.component), *point);
+    }
+    Some(pick)
+}
+
 /// A Pipe's or a Pattern on Path's path into its command's parameters (#16084): a chain of a
 /// body's edges (`path_body`, `path_edges`), or the curves of one sketch (`path_sketch`, `path`).
 fn put_path(app: &SolveApp, picks: &[Sel], p: &mut Value) -> Result<(), String> {
@@ -13057,6 +13189,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             wall,
             wall_side,
             wall2,
+            wall_ends,
             ..
         } => {
             need(0, if *thin { "curves or profiles" } else { "profiles or a planar face" })?;
@@ -13139,7 +13272,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 && areas.iter().all(|(id, _)| areas.first().is_some_and(|(first, _)| first == id));
             if *thin && one_sketch_of_areas {
                 let (sketch, indices) = profiles();
-                let mut wall_params = json!({"sketch": sketch, "thin": true, "profiles": indices, "thickness": wall, "side": WALL_SIDES.get(*wall_side).copied().unwrap_or("center")});
+                let mut wall_params = json!({"sketch": sketch, "thin": true, "profiles": indices, "thickness": wall, "side": WALL_SIDES.get(*wall_side).copied().unwrap_or("center"), "close_ends": WALL_ENDS.get(*wall_ends).copied().unwrap_or("none")});
                 if *wall_side == 3 {
                     wall_params["thickness2"] = json!(wall2);
                 }
@@ -13170,7 +13303,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                     Some(id) if has_all(id) => id,
                     _ => picks_sketch(app, sels(d, 0), None).ok_or("the curves must be in one sketch")?,
                 };
-                let mut wall_params = json!({"sketch": sketch, "thin": true, "curves": curves, "thickness": wall, "side": WALL_SIDES.get(*wall_side).copied().unwrap_or("center")});
+                let mut wall_params = json!({"sketch": sketch, "thin": true, "curves": curves, "thickness": wall, "side": WALL_SIDES.get(*wall_side).copied().unwrap_or("center"), "close_ends": WALL_ENDS.get(*wall_ends).copied().unwrap_or("none")});
                 if *wall_side == 3 {
                     wall_params["thickness2"] = json!(wall2);
                 }
@@ -13327,7 +13460,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 if let Some(corner) = dense::chamfer_corner_param(&d.extra, *ctype == 0) {
                     p["corner"] = json!(corner);
                 }
-                // an edited chamfer's own choice (a new one has none here)
+                // Keep Edges, or an edited chamfer's own choice (a new one has none until asked)
                 if let Some(overflow) = d.extra.get("overflow") {
                     p["overflow"] = overflow.clone();
                 }
@@ -13839,6 +13972,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 // A saved reference that no chip can show is still the input's value
                 // (`stored_input_reference_key`): it is kept until a new pick replaces it.
                 let Some(sel) = sels(d, i).first() else {
+                    if through_middle(&app.session, d, i) {
+                        continue;
+                    }
                     let Some(saved) = d.extra.get(*key) else { return Err(format!("pick the {}", input.to_lowercase())) };
                     p.insert((*key).to_string(), saved.clone());
                     continue;
@@ -14222,13 +14358,27 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             // them in place, not away from the origin. A face stands for its centre: a hole's or
             // shaft's round end, a flat face's middle. A pick that gives no point (a sphere's or
             // torus's face) is refused, not swapped for another point the user didn't pick.
+            // The saved point Edit Feature shows: left as it is, its saved reference stands (#44231).
+            let saved = {
+                // Looked up as the field was filled, so a moved component's face is found again.
+                let _refill = Refill::start();
+                d.editing.and_then(|(id, _)| s.doc.feature(id)).and_then(|f| scale_base_sel(s, f))
+            };
             match sels(d, 1).first() {
+                Some(x) if saved.as_ref() == Some(x) => {}
                 Some(x) => {
                     if matches!(x, Sel::Face { .. }) && crate::dialogs_assembly::snap_of(s, x).is_none() {
                         return Err("This face has no centre to scale about: pick a flat or round face, a vertex or a point".into());
                     }
                     p["about"] = scale_pick(s, x).ok_or("Pick a vertex, a face or a point to scale about")?;
                     // An edited Scale from before kept a fixed point: the pick replaces it.
+                    if d.extra.contains_key("origin") {
+                        p["origin"] = Value::Null;
+                    }
+                }
+                // The saved point taken away with the field's cross: about the bodies' centre.
+                None if saved.is_some() => {
+                    p["about"] = json!("centre");
                     if d.extra.contains_key("origin") {
                         p["origin"] = Value::Null;
                     }
@@ -16957,6 +17107,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 wall: thin.as_ref().map_or_else(|| length_default(s, "2"), |t| t.thickness.to_string()),
                 wall_side: thin.as_ref().map_or(0, |t| WALL_SIDES.iter().position(|w| ThinSide::parse(w) == Some(t.side)).unwrap_or(0)),
                 wall2: thin.as_ref().and_then(|t| t.thickness2.as_deref().map(str::to_string)).unwrap_or_else(|| length_default(s, "1")),
+                wall_ends: thin.as_ref().map_or(0, |t| WALL_ENDS.iter().position(|e| ThinEnds::parse(e) == Some(t.close_ends)).unwrap_or(0)),
             };
             d.extra.insert("convention".into(), json!(extent.convention));
             if extent.extend_to_face {
@@ -18806,6 +18957,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             if let Some(inp) = d.inputs.first_mut() {
                 inp.items = body_and_feature_sels(bodies, body_features);
             }
+            if let Some(inp) = d.inputs.get_mut(1) {
+                inp.items = scale_base_sel(s, &f).into_iter().collect();
+            }
             // It keeps what it scales about: the bodies' centre, its reference, or a fixed point.
             match about {
                 Some(solidcraft_engine::doc::ScaleAbout::Centre) => {
@@ -18845,7 +18999,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             crate::dialogs_shaft_spline::reopen(&mut d, s, &f);
             d
         }
-        FeatureKind::BoundingSolid { bodies, body_features, contents, margin, margins } => {
+        FeatureKind::BoundingSolid { bodies, body_features, contents, margin, margins, .. } => {
             let mut d = start("solid.bounding_solid")?;
             d.kind = Kind::simple_restore(&f.kind)?;
             // A margin for each side (set by a command), while the Margin field is left alone.
@@ -21499,6 +21653,34 @@ mod construct_ask_tests {
     fn cylinder(h: &mut Harness) {
         h.step(&json!({"call": "engine.execute", "params": {"command": "solid.cylinder", "params": {"diameter": 20, "height": 20}}})).unwrap();
         h.step(&json!({"call": "ui.view", "params": {"view": "iso"}})).unwrap();
+    }
+
+    /// #11065: Axis Perpendicular To Face with only a flat face picked is an axis through its middle,
+    /// and says so in the empty Point; a round face still asks for the point.
+    #[test]
+    fn an_axis_square_to_a_flat_face_needs_no_point() {
+        let mut h = Harness::new();
+        cylinder(&mut h);
+        let mut d = Dialog::for_command(&h.app, "construct.axis.normal_to_face").unwrap();
+        let face = |app: &SolveApp, at: Vec3| {
+            let state = app.session.world_state().unwrap();
+            let body = state.bodies.first().unwrap();
+            let index = solidcraft_engine::doc::appearance::face_index_at(body, at).unwrap();
+            Sel::Face { body: body.name.to_string(), index, point: at }
+        };
+        d.inputs[0].items = vec![face(&h.app, Vec3::new(10.0, 0.0, 10.0))];
+        assert!(!through_middle(&h.app.session, &d, 1) && feature_commands(&h.app, &d, false).is_err(), "a round face asks for the point");
+        d.inputs[0].items = vec![face(&h.app, Vec3::new(3.0, 4.0, 20.0))];
+        assert!(through_middle(&h.app.session, &d, 1));
+        let commands = feature_commands(&h.app, &d, false).unwrap();
+        let [(command, params)] = &commands[..] else { panic!("{commands:?}") };
+        assert!(params.get("point").is_none(), "{params}");
+        h.app.run(command, params.clone()).unwrap();
+        // The edit shows the face, and its Point stays empty.
+        let id = h.app.session.doc.features.last().unwrap().id;
+        let edited = for_feature(&h.app, id, None).unwrap();
+        assert!(!edited.inputs[0].items.is_empty() && edited.inputs[1].items.is_empty() && !edited.extra.contains_key("point"));
+        assert!(through_middle(&h.app.session, &edited, 1));
     }
 
     fn status_error(app: &SolveApp) -> Option<String> {

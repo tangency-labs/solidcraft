@@ -232,7 +232,7 @@ pub struct WallColumn {
     /// the wall's place in [`Self::half_spaces`].
     pub into_walls: Vec<(EdgeId, usize)>,
     /// Not the fork's: the rounds made earlier along the walls of [`Self::half_spaces`], each
-    /// where it ends beside a picked edge. A blend that stays within them ends on them
+    /// where it ends beside a picked edge. A round, and a chamfer that stays within them, ends on them
     /// ([`EarlierRound::ends_blend`]), so the walls' material carried on is given the same rounds.
     pub rounds: Vec<EarlierRound>,
 }
@@ -274,11 +274,13 @@ pub struct Stock {
 const ROUND_ROOM: f64 = 4.0;
 
 impl EarlierRound {
-    /// Whether a blend of `size` at the picked edge, a round or a chamfer by one distance, ends
-    /// on this round: its line on the face the walls stand on is no further from that edge than
-    /// the round took the foot off. A blend past that ends on the wall.
+    /// Whether a blend of `size` at the picked edge ends on this round. A round always does, and
+    /// on the wall as well where its line on the face the walls stand on is further from that edge
+    /// than the round took the foot off: the end of such a round away from the walls is parted
+    /// between the two (`nx1_end/run_on.rs`). A chamfer by one distance past that ends on the wall
+    /// alone.
     pub fn ends_blend(&self, size: f64, round: bool, tolerance: f64) -> bool {
-        self.set_back(size, round) <= self.off + tolerance
+        round || self.set_back(size, round) <= self.off + tolerance
     }
 
     /// Whether such a blend's line stays clear of the round's end, by more than `tolerance`: the
@@ -1196,6 +1198,48 @@ fn meets_along(
     (t >= -tolerance && t <= (end - start).length() + tolerance).then_some(along)
 }
 
+/// Not the fork's (SolidCraft #42122): whether an earlier blend took the end `at` of the foot `g`
+/// off on its way to an edge of `picked`: from there curved faces alone follow each other along
+/// `f` to that edge. A foot whose trace ends elsewhere (at the top of a rib below the picked
+/// edge), or where a planar wall stands on (a chamfer there), never ran to it.
+fn trace_to_picked(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    g: EdgeId,
+    mut at: VertexId,
+    picked: &[EdgeId],
+) -> Result<bool> {
+    let on_face = face4::edges(b, f, None, false, None)?;
+    let mut from = g;
+    for _ in &on_face {
+        let mut next = None;
+        for &e in &on_face {
+            if e != from && !picked.contains(&e) {
+                if let Some([s, t]) = ends(b, e)?.filter(|vs| vs.contains(&at)) {
+                    next = Some((e, if s == at { t } else { s }));
+                }
+            }
+        }
+        let Some((e, far)) = next else {
+            return Ok(false);
+        };
+        let Some(blend) = edge::faces(b, e, None)?.into_iter().find(|&n| n != f) else {
+            return Ok(false);
+        };
+        if outward_plane(k, b, blend).is_ok() {
+            return Ok(false);
+        }
+        for &q in picked {
+            if ends(b, q)?.is_some_and(|vs| vs.contains(&far)) {
+                return Ok(true);
+            }
+        }
+        (from, at) = (e, far);
+    }
+    Ok(false)
+}
+
 /// Not the fork's: what lies between the end of a wall's foot and a picked edge
 /// ([`earlier_blend`]).
 enum Between {
@@ -1698,6 +1742,8 @@ fn half_space_column(
                     rounds.push(round);
                 }
                 Between::Other | Between::Nothing if short > REACH * size => continue,
+                // a foot that ends elsewhere, at the top of a rib below the picked edge, never ran to it
+                Between::Nothing if !trace_to_picked(k, b, f, g, v, picked)? => continue,
                 // a blend within what that face took off the foot may end on it, and the wall
                 // behind it is not where it ends
                 Between::Other if size <= off + tolerance => return Ok(None),
