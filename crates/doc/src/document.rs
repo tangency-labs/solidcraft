@@ -12051,6 +12051,12 @@ impl Document {
     }
 
     pub(crate) fn referenced_names(&self) -> std::collections::HashSet<String> {
+        self.names_referenced(|sketch| sketch.text_exprs().into_iter().flat_map(|(_, e)| expr::references(e)).collect())
+    }
+
+    /// [`Self::referenced_names`], with what `texts` says the texts, points and equation curves of
+    /// a sketch read.
+    pub(crate) fn names_referenced(&self, texts: fn(&Sketch) -> Vec<String>) -> std::collections::HashSet<String> {
         let mut used = std::collections::HashSet::new();
         for rule in &self.configs.rules {
             used.extend(rule.parameter_references());
@@ -12071,7 +12077,7 @@ impl Document {
             }
             if let FeatureKind::Sketch { sketch, .. } = &f.kind {
                 used.extend(sketch.dimension_params().into_iter().cloned());
-                used.extend(sketch.text_exprs().into_iter().flat_map(|(_, e)| expr::references(e)));
+                used.extend(texts(sketch));
                 // The words of a text read parameters in their own syntax (`'Size ' + number(w)`).
                 used.extend(sketch.text_word_exprs().into_iter().flat_map(|e| crate::text_params::references(e)));
             }

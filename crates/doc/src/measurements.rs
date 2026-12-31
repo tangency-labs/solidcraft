@@ -6,17 +6,17 @@
 //! Each is a read-only parameter too (#14145), measured at one place of the timeline: just after
 //! the step [`KeptMeasurement::after`]. Only the steps after that one read it, so what a step
 //! makes never changes the number it was made with. [`crate::Model::evaluate`] measures the ones
-//! the design uses as it gets there, through the engine's [`set_gauge`]; [`MeasuredNow`] holds
-//! what it found beside the design, never in its file.
+//! the design uses as it gets there ([`crate::measured_at`]); [`MeasuredNow`] holds what it found
+//! beside the design, never in its file.
 
 use std::collections::{BTreeMap, HashSet};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
+use crate::Document;
 use crate::expr::{Kind, Value};
 use crate::ids::ObjectId;
-use crate::{Document, ModelState};
 
 /// Most measurements a design keeps.
 pub const MAX_MEASUREMENTS: usize = 1000;
@@ -115,26 +115,6 @@ impl KeptMeasurement {
 /// mm³), or why there is none.
 pub type Gauged = std::result::Result<f64, String>;
 
-/// Measures kept measurements in the model as it is after the last of the steps given: each
-/// feature's id with the model just after it, in the timeline's order. One answer for each.
-pub type Gauge = fn(&Document, &[&KeptMeasurement], &[(u64, Arc<ModelState>)]) -> Vec<Gauged>;
-
-static GAUGE: OnceLock<Gauge> = OnceLock::new();
-
-/// Set what measures kept measurements: the engine above this crate, which has the one way to find
-/// what was picked and to measure it. The first one set stays.
-pub fn set_gauge(gauge: Gauge) {
-    let _ = GAUGE.set(gauge);
-}
-
-/// Measure `kept` after the last of `steps`.
-pub(crate) fn gauge(doc: &Document, kept: &[&KeptMeasurement], steps: &[(u64, Arc<ModelState>)]) -> Vec<Gauged> {
-    let mut found = GAUGE.get().map(|gauge| gauge(doc, kept, steps)).unwrap_or_default();
-    found.resize_with(kept.len(), || Err("it could not be measured".into()));
-    // A number that is none is a reason.
-    found.into_iter().map(|n| n.and_then(|v| if v.is_finite() { Ok(v) } else { Err("it could not be measured".into()) })).collect()
-}
-
 /// What the kept measurements a design uses measured when it was evaluated last. Never saved, and
 /// no part of what the design is: a copy of the design starts with the same numbers and goes its
 /// own way. An entry stands only while its measurement still measures the same thing.
@@ -227,7 +207,7 @@ impl Document {
 
     /// Whether the kept measurements the design uses measure the same things in `other`, under the
     /// same names.
-    pub(crate) fn same_measured_inputs(&self, other: &Document) -> bool {
+    pub fn same_measured_inputs(&self, other: &Document) -> bool {
         self.measurements == other.measurements || {
             let (a, b) = (self.measured_in_use(), other.measured_in_use());
             a.len() == b.len() && a.iter().zip(&b).all(|(a, b)| a.param == b.param && a.measures_as(b))

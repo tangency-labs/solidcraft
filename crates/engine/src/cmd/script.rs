@@ -1518,13 +1518,15 @@ fn timeline_steps(
         omitted.push("exploded views".to_string());
     }
 
-    // Comments and favourites of feature inputs and dimensions.
-    for (name, comment) in &doc.param_comments {
+    // Comments and favourites of feature inputs and dimensions. A kept measurement is left out, so
+    // nothing has its parameter's name.
+    let made = |name: &String| doc.measured_param(name).is_none();
+    for (name, comment) in doc.param_comments.iter().filter(|(name, _)| made(name)) {
         out.push(step("parameters.comment", json!({"name": name, "comment": comment})));
     }
     let users: BTreeSet<&str> =
         doc.params.iter().filter(|p| !p.model).map(|p| p.name.as_str()).chain(doc.text_params.iter().map(|p| p.name.as_str())).collect();
-    for name in doc.favorites.iter().filter(|n| !users.contains(n.as_str())) {
+    for name in doc.favorites.iter().filter(|n| !users.contains(n.as_str()) && made(n)) {
         out.push(step("parameters.favorite", json!({"name": name, "favorite": true})));
     }
 

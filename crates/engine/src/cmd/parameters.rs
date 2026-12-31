@@ -988,7 +988,9 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
         (_, Some(f)) => f.to_ascii_lowercase(),
         _ => "all".to_string(),
     };
-    let live_driven = super::measurements::with_measured_values(s, s.model.state().driven_params());
+    let unused = super::measurements::unused_values(s);
+    let mut live_driven = s.model.state().driven_params();
+    live_driven.extend(unused.iter().filter_map(|(name, v)| Some((name.clone(), *v.as_ref().ok()?))));
     let mut rows: Vec<solidcraft_doc::ParamRow> = s
         .doc
         .param_rows_with(Some(&live_driven))
@@ -998,6 +1000,12 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
             "user" | "sketch" | "driven" | "measured" | "feature" => r.source == filter,
             "model" => r.source != "user",
             _ => true,
+        })
+        .map(|mut r| {
+            if let (None, Some(Err(why))) = (&r.error, unused.get(&r.name)) {
+                r.error = Some(why.clone());
+            }
+            r
         })
         .collect();
     // Favourites first; otherwise the table order (user, sketch, feature).

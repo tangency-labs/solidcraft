@@ -947,7 +947,7 @@ fn center_of_mass(s: &mut Session, p: &Value) -> Result<Value> {
         // A perforated sheet's holes are not in its B-rep: as Measure, take them off what it measures.
         let perforated = definitions.surface_sheets.iter().any(|sheet| sheet.body == b.definition_name() && !sheet.perforations.is_empty());
         let measured = if perforated {
-            super::inspect::measure_body(b, Some(&definitions)).map(|m| (m.volume, m.centroid))
+            solidcraft_doc::measure_sel::measure_body(b, Some(&definitions)).map(|m| (m.volume, m.centroid)).map_err(EngineError::from)
         } else if b.has_cached_measure() {
             b.measure().map(|m| (m.volume, m.centroid)).map_err(EngineError::from)
         } else {

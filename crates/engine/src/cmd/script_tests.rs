@@ -393,6 +393,24 @@ fn export_reports_kept_measurements_alongside_mass_and_contact_properties() {
     assert!(replay(&export["script"]).doc.measurements.is_empty());
 }
 
+/// The comment and the favourite of a kept measurement's parameter stay out of the script with it:
+/// their steps would name a parameter the replayed design doesn't have (#14145).
+#[test]
+fn export_leaves_out_the_comment_and_favourite_of_a_measured_parameter() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "body_name": "Block"}));
+    run(&mut s, "measurement.add", json!({"name": "Size", "value": "volume", "items": [{"type": "body", "body": "Block"}]}));
+    let input = s.doc.features[0].param_names[0].clone();
+    for name in ["Size", &input] {
+        run(&mut s, "parameters.comment", json!({"name": name, "comment": format!("about {name}")}));
+        run(&mut s, "parameters.favorite", json!({"name": name, "favorite": true}));
+    }
+    let export = run(&mut s, "timeline.export_script", json!({}));
+    let t = replay(&export["script"]);
+    assert_eq!(t.doc.param_comments.keys().collect::<Vec<_>>(), [&input]);
+    assert_eq!(t.doc.favorites.iter().collect::<Vec<_>>(), [&input]);
+}
+
 #[test]
 fn omitted_print_faces_are_reported_without_changing_the_design() {
     let mut s = Session::default();

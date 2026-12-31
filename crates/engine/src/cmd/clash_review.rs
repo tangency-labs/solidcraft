@@ -142,7 +142,7 @@ impl<'a> Bodies<'a> {
         // Remade under its name by Convert to Sheet Metal, or saved without its feature.
         let remade = |i: &usize| {
             self.path(*i) == seen.path
-                && self.st.bodies.get(*i).is_some_and(|b| seen.feature == 0 || super::markups::converted(&self.s.doc, b, seen.feature))
+                && self.st.bodies.get(*i).is_some_and(|b| seen.feature == 0 || solidcraft_doc::marked::converted(&self.s.doc, b, seen.feature))
         };
         if let Some(i) = self.by_name.get(seen.body.as_str()).copied().filter(remade) {
             return Some(i);
@@ -163,7 +163,7 @@ impl<'a> Bodies<'a> {
             return Missing::Gone;
         }
         let (what, active) = (format!("the body `{}`", seen.body), doc.configs.active.as_deref());
-        if let Some(why) = super::markups::hidden_why(&self.s.doc, &[seen.feature], active, &what, &super::markups::MARKUP) {
+        if let Some(why) = solidcraft_doc::marked::hidden_why(&self.s.doc, &[seen.feature], active, &what, &super::markups::MARKUP) {
             return Missing::Hidden(why);
         }
         if configuration != active {

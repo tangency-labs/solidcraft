@@ -1287,6 +1287,23 @@ fn a_kept_measurement_says_what_it_is_in_expressions() {
     assert_painted(&mut h, &["0.100 mm", "Stop_gap in expressions: 0.300 mm, measured after Stop"], &[]);
 }
 
+/// A measurement that is lost now, and still was there at its step, says both: why it is lost, and
+/// what expressions read (#14145).
+#[test]
+fn a_lost_kept_measurement_still_says_what_expressions_read() {
+    let mut h = plate_pin_and_stop();
+    keep_the_three(&mut h);
+    let id = h.app.session.doc.measurements[1].id;
+    press(&mut h, &format!("dialog:list:kept_{id}"));
+    // The end of the plate it measures from is inside the plate now.
+    let longer = json!({"corner": [60, 0, 0], "length": 0.1, "width": 40, "height": 10, "operation": "join", "targets": ["Plate"]});
+    h.app.run("solid.box", longer).unwrap();
+    crate::kept_measurements::settle(&mut h);
+    let text = painted_text(&mut h);
+    let note = text.iter().find(|t| t.contains("Stop_gap in expressions, measured after Stop"));
+    assert!(note.is_some_and(|t| t.lines().count() == 2 && t.contains("Plate")), "{text:?}");
+}
+
 /// Nothing is measured while nobody looks: not with the list folded, and not once Measure is closed.
 #[test]
 fn kept_measurements_are_measured_only_while_their_list_is_open() {

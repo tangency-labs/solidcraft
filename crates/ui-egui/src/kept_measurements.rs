@@ -342,8 +342,13 @@ fn readout(app: &SolveApp, kept: &KeptMeasurement, row: Option<&Value>, chosen: 
         }),
         note: row.and_then(|row| {
             let why = row["why"].as_str().map(crate::i18n::tr_diagnostic);
-            // One that is not there now can still have been there at its step.
-            why.or_else(|| parameter_note(app, row, chosen))
+            // One that is not there now can still have been there at its step, and expressions read
+            // it: said beside why it is lost.
+            let read = parameter_note(app, row, chosen).filter(|_| why.is_none() || row["parameter"]["value"].is_number());
+            match (why, read) {
+                (Some(why), Some(read)) => Some(format!("{why}\n{read}")),
+                (why, read) => why.or(read),
+            }
         }),
         ..Default::default()
     }

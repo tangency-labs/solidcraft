@@ -5838,7 +5838,7 @@ fn param_names(f: &Feature) -> Vec<String> {
     if let FeatureKind::Sketch { sketch, .. } = &f.kind {
         names.extend(sketch.dimension_params().into_iter().cloned());
         names.extend(sketch.patterns.iter().flat_map(|p| p.expressions.values()).flat_map(|e| expr::references(e)));
-        names.extend(sketch.text_exprs().into_iter().flat_map(|(_, e)| expr::references(e)));
+        names.extend(crate::params::text_reads(sketch));
         names.extend(sketch.text_word_exprs().into_iter().flat_map(|e| crate::text_params::references(e)));
     }
     if let FeatureKind::CapturePosition { joints, .. } = &f.kind {
@@ -14351,7 +14351,7 @@ impl Model {
         };
         let known: Vec<Option<f64>> = kept.iter().map(|m| same(m)).collect();
         let rest: Vec<_> = kept.iter().zip(&known).filter(|(_, n)| n.is_none()).map(|(m, _)| *m).collect();
-        let mut found = if rest.is_empty() { Vec::new() } else { crate::measurements::gauge(doc, &rest, &steps) }.into_iter();
+        let mut found = if rest.is_empty() { Vec::new() } else { crate::measured_at::gauge(doc, &rest, &steps) }.into_iter();
         for (m, n) in rest.iter().zip(found.as_slice()) {
             match n {
                 Ok(n) => self.gauged.insert(m.id, ((*m).clone(), Arc::downgrade(&state), *n)),

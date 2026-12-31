@@ -3918,6 +3918,25 @@ fn keeping_a_measurement_preserves_cpu_reflection_bindings() {
     assert!(!same(&h), "another material");
 }
 
+/// A measurement an expression reads is part of the model: picked again on something else, it builds
+/// other bodies, also where nothing else in the design changed (#14145).
+#[test]
+fn a_used_measurement_picked_again_is_another_model_source() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":10,"width":20,"height":3,"body_name":"Target"})).unwrap();
+    let span = |a: [f64; 3], b: [f64; 3]| json!([{"type":"face","body":"Target","at":a}, {"type":"face","body":"Target","at":b}]);
+    let (length, width) = (span([0.0, 10.0, 1.5], [10.0, 10.0, 1.5]), span([5.0, 0.0, 1.5], [5.0, 20.0, 1.5]));
+    let id = h.app.run("measurement.add", json!({"name":"Span","value":"distance","items":length})).unwrap()["id"].clone();
+    let source = h.app.session.doc.clone();
+    h.app.run("measurement.edit", json!({"measurement":id,"items":width})).unwrap();
+    assert!(setups::same_model_source(&h.app, &Arc::downgrade(&source)), "nothing reads it");
+    let bar = json!({"corner":[0,40,0],"length":"Span","width":2,"height":2,"operation":"new_body","body_name":"Bar"});
+    h.app.run("solid.box", bar).unwrap();
+    let source = h.app.session.doc.clone();
+    h.app.run("measurement.edit", json!({"measurement":id,"items":length})).unwrap();
+    assert!(!setups::same_model_source(&h.app, &Arc::downgrade(&source)), "the bar is as long as the other side now");
+}
+
 #[test]
 fn nested_parameter_groups_and_namespace_renames_handle_cpu_reflection_bindings() {
     use solidcraft_engine::render::job::ReflectionMode;

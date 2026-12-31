@@ -847,7 +847,7 @@ fn faces_measure_between_their_exact_half_cylinders() {
         }
     }
     // A failed face solve must report its error instead of substituting display triangles.
-    let _failing = crate::cmd::measure_sel::forced::fail();
+    let _failing = solidcraft_doc::measure_sel::forced::fail();
     let error = s
         .execute(
             "inspect.measure",
@@ -936,7 +936,7 @@ fn edges_the_exact_solve_cant_answer_still_measure_marked_approximate() {
     let b = body(&s);
     let items = vec![json!({"type": "edge", "body": b, "point": [20, 0, 5]}), json!({"type": "edge", "body": b, "point": [35, 0, 5]})];
     let r = {
-        let _failing = crate::cmd::measure_sel::forced::fail();
+        let _failing = solidcraft_doc::measure_sel::forced::fail();
         measure(&mut s, items.clone())
     };
     assert!(close(&r["distance_mm"], 15.0, 0.1), "{r}");
@@ -1001,7 +1001,7 @@ fn a_point_measures_to_the_exact_faces_of_a_whole_body() {
     }
     // Where the kernel's solve can't answer, the mesh does, and the reply says so.
     let r = {
-        let _failing = crate::cmd::measure_sel::forced::fail();
+        let _failing = solidcraft_doc::measure_sel::forced::fail();
         measure(&mut s, vec![construction.clone(), body("Ball")])
     };
     assert!(close(&r["distance_mm"], 20.0, 0.05) && r["closest_exact"] == false, "{r}");

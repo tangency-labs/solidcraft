@@ -200,3 +200,59 @@ fn hostile_edits_are_refused_without_panicking() {
     let options = solidcraft_exchange::Options::default().with_edits(vec![cut]);
     assert_eq!(to_json(&design.snapshot(&options).unwrap()).unwrap(), to_json(&design.snapshot(&options).unwrap()).unwrap());
 }
+
+/// The hole's diameter, kept as a measurement, is the length of a later box: the numbers are there
+/// although nothing but the design is loaded, and they follow the hole when a parameter moves it.
+#[test]
+fn a_kept_measurement_drives_a_later_feature() {
+    let mut doc = holed_doc();
+    let hole = doc.features[1].id;
+    doc.set_param("Bore", "3", Some("mm"), None).unwrap();
+    match &mut doc.features[1].kind {
+        solidcraft_doc::FeatureKind::Cylinder { radius, .. } => *radius = "Bore".into(),
+        other => panic!("{other:?}"),
+    }
+    let mut model = solidcraft_doc::Model::new();
+    model.evaluate(&doc);
+    let state = model.state();
+    let plate = &state.bodies[0];
+    let on_wall = cad_values::Vec3::new(13.0, 10.0, 5.0);
+    let (wall, _) = plate.body.nearest_face(on_wall).map(|(d, f)| (f, d)).unwrap();
+    let item = solidcraft_doc::measurements::MeasuredItem {
+        kind: "face".into(),
+        body: plate.name.clone(),
+        maker: plate.feature,
+        name: solidcraft_doc::naming::face_names(plate)[wall].clone(),
+        at: Some(on_wall.into()),
+        ..Default::default()
+    };
+    doc.measurements.push(solidcraft_doc::measurements::KeptMeasurement {
+        id: solidcraft_doc::ids::ObjectId::numbered(900),
+        name: "Hole".into(),
+        value: "diameter".into(),
+        items: vec![item],
+        param: Some("Hole".into()),
+        after: Some(hole),
+    });
+    doc.add_feature(
+        solidcraft_doc::FeatureKind::Box {
+            corner: solidcraft_doc::point_expr(cad_values::Vec3::new(50.0, 0.0, 0.0)),
+            length: "2 * Hole".into(),
+            width: "10".into(),
+            height: "5".into(),
+            operation: solidcraft_doc::Operation::NewBody,
+            centred: false,
+            turn: None,
+        },
+        None,
+    )
+    .unwrap();
+    let design = open(&bytes(&doc)).unwrap();
+    let length = |options: &Options| {
+        let (lo, hi) = bbox(&design.snapshot(options).unwrap().bodies[1]);
+        hi[0] - lo[0]
+    };
+    assert!((length(&Options::default()) - 12.0).abs() < 1e-9);
+    let wider = Options::default().with_override("Bore", solidcraft_exchange::Override::Expression("4 mm".into()));
+    assert!((length(&wider) - 16.0).abs() < 1e-9);
+}

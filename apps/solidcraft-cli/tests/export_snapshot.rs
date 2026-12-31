@@ -95,6 +95,42 @@ fn export_snapshot_writes_the_design_at_the_values_given() {
     assert_eq!(std::fs::read(&first).unwrap(), std::fs::read(dir.0.join("exact.json")).unwrap());
 }
 
+/// Each command is a process of its own, where opening the design is the first thing that works it
+/// out: a feature that reads a kept measurement (#14145) has its number there too, in the snapshot
+/// and in a script run on the design.
+#[test]
+fn a_new_process_measures_what_the_design_reads() {
+    let dir = Scratch::new();
+    let run = |name: &str, commands: Value, extra: &[&std::ffi::OsStr]| {
+        let script = dir.0.join(name);
+        std::fs::write(&script, json!({ "commands": commands }).to_string()).unwrap();
+        let out = cli().arg("run").arg(&script).args(extra).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    };
+    let design = dir.0.join("driven.sc");
+    let made = json!([
+        {"command": "parameters.add", "params": {"name": "w", "expression": "20 mm"}},
+        {"command": "solid.box", "params": {"length": "w", "width": 20, "height": 10}},
+        {"command": "measurement.add", "params": {"name": "Long", "value": "length", "items": [{"type": "edge", "body": "Body1", "at": [10, 0, 0]}]}},
+        {"command": "solid.box", "params": {"length": "2 * Long", "width": 5, "height": 5, "corner": [0, 50, 0], "operation": "new"}},
+    ]);
+    run("made.json", made, &["--quiet".as_ref(), "--save".as_ref(), design.as_os_str()]);
+    let out = dir.0.join("out.json");
+    let longest = |extra: &[&str]| {
+        let o = export(&design, &out, extra);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let snapshot: Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+        snapshot["bodies"][1]["positions"].as_array().unwrap().iter().map(|p| p[0].as_f64().unwrap()).fold(f64::MIN, f64::max)
+    };
+    assert!((longest(&[]) - 40.0).abs() < 1e-9);
+    assert!((longest(&["--param", "w=35"]) - 70.0).abs() < 1e-9);
+    // The same in a session, which works the design out as it opens it.
+    let o = cli().args(["exec", "--in"]).arg(&design).args(["inspect.measure", r#"{"bodies": ["Body2"]}"#]).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let measured: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert!((measured["total"]["volume_mm3"].as_f64().unwrap() - 1000.0).abs() < 1e-6, "{measured}");
+}
+
 #[test]
 fn export_snapshot_refuses_what_it_cannot_write() {
     let dir = Scratch::new();

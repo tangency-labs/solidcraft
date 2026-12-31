@@ -3724,6 +3724,36 @@ mod tests {
         assert_eq!(read(&d.to_json()).unwrap(), d);
     }
 
+    /// A kept measurement's name is taken for the inputs a file names none of (#14145).
+    #[test]
+    fn unnamed_inputs_leave_a_kept_measurement_its_name() {
+        let mut d = Document::new("measured");
+        let kind = crate::FeatureKind::Box {
+            corner: ["0".into(), "0".into(), "0".into()],
+            length: "10".into(),
+            width: "10".into(),
+            height: "10".into(),
+            operation: crate::Operation::NewBody,
+            centred: false,
+            turn: None,
+        };
+        let id = d.add_feature(kind, Some("Box")).unwrap();
+        d.measurements.push(crate::measurements::KeptMeasurement {
+            id: crate::ids::ObjectId::numbered(77),
+            name: "d1".into(),
+            value: "volume".into(),
+            items: Vec::new(),
+            param: Some("d1".into()),
+            after: Some(id),
+        });
+        d.features[0].param_names.clear();
+        let mut one = d.clone();
+        one.name_feature_inputs(id);
+        d.name_all_feature_inputs();
+        assert_eq!(d.features[0].param_names.first().map(String::as_str), Some("d2"));
+        assert_eq!(d, one);
+    }
+
     #[test]
     fn large_unnamed_timeline_loads_with_unique_inputs() {
         let mut d = Document::new("large input repair");
