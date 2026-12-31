@@ -1,0 +1,28 @@
+{
+  "es": {
+    "cmd.drawing.dimension.compare": "Comparar cota del dibujo con el modelo",
+    "cmd.motion_motor_check": "Comprobar motor y alimentación",
+    "cmd.tolerance.study.evaluate": "Evaluar estudio de tolerancias",
+    "cmd.tolerance.study.simulate": "Simular estudio de tolerancias",
+    "diagnostic.check_picked_area": "{steps}: comprueba qué área usa: puede que no sea la misma que antes. Este diseño lo guardó una versión antigua que numeraba de otra forma las áreas del mismo tamaño.",
+    "diagnostic.check_picked_areas": "{steps}: comprueba qué áreas usan estos pasos: puede que no sean las mismas que antes. Este diseño lo guardó una versión antigua que numeraba de otra forma las áreas del mismo tamaño.",
+    "diagnostic.check_picked_areas_more": "{steps} y {count} más: comprueba qué áreas usan estos pasos: puede que no sean las mismas que antes. Este diseño lo guardó una versión antigua que numeraba de otra forma las áreas del mismo tamaño.",
+    "diagnostic.history_left": "{body} se movió sin su historial: {why}",
+    "diagnostic.history_left_shared": "{body} se movió sin su historial: {feature} también construye o modifica {other}",
+    "diagnostic.history_stays_suppressed": "{feature} está suprimida y se queda donde está",
+    "diagnostic.history_stays_used": "{feature} se queda donde está: {by} también la usa",
+    "measure.length_limit": "Mide hasta {limit} curvas a la vez.",
+    "measure.total_length": "Longitud total",
+    "prefs.unlock_opened_assemblies": "Abrir los ensamblajes con sus piezas desbloqueadas",
+    "prefs.unlock_opened_assemblies_tip": "Las piezas de un ensamblaje STEP, IGES u otro CAD que abras se pueden arrastrar de inmediato: se abre en modo Ensamblar y Terminar ensamblaje vuelve al modelado. Desactivado: quedan bloqueadas juntas hasta que elijas Desbloquear contenido en el ensamblaje. Los archivos que insertes en un diseño siempre entran bloqueados.",
+    "ui.3d_mouse_axes_off_note": "El perfil del controlador del ratón 3D desactiva estos movimientos: {motions}. Para usar estas filas, activa los movimientos en los ajustes del controlador (por ejemplo, 3Dconnexion Settings) mientras SolidCraft es la aplicación activa.",
+    "ui.agent_chat_vertex_history": "Esto es solo una posición anterior. Elige un vértice del modelo actual.",
+    "ui.mouse_gestures_exported": "Gestos del ratón exportados",
+    "ui.mouse_gestures_imported": "Gestos del ratón importados",
+    "ui.mouse_gestures_invalid_file": "Archivo de gestos del ratón no válido",
+    "ui.sweep_angle_to_faces": "Ángulo con las caras",
+    "ui.sweep_angle_to_faces_tip": "Gira el perfil alrededor del inicio de la trayectoria según como está dibujado. Mantiene el ángulo que tiene entonces con las caras.",
+    "ui.sweep_faces_tip": "Las caras sobre las que se apoya la trayectoria, todas de un mismo cuerpo. El perfil mantiene su ángulo con ellas a lo largo de toda la trayectoria.",
+    "ui.sweep_square_to_faces": "Perpendicular a las caras"
+  }
+}
