@@ -106,7 +106,7 @@ pub fn terminals(
         }
     }
     let senses = senses_at_middle(body, order, &middles)?;
-    let mut out = Vec::new();
+    let mut kinds = Vec::new();
     for (i, edges) in faces {
         let senses = senses.get(edges).ok_or(Error::Exception)?;
         // a face with an edge whose sense is unread, or tangent, is neither
@@ -118,28 +118,44 @@ pub fn terminals(
             },
             _ => continue,
         };
-        let Some(measured) = given(body.face_centroid(order, i, AREA_ACCURACY))? else {
-            continue;
-        };
-        if measured.area > max_area {
-            continue;
-        }
-        let Some(point) = given(body.face_internal_point(order, i))? else {
-            continue;
-        };
-        let Some(normal) = given(body.face_normal_at_point(order, i, point))?.flatten() else {
-            continue;
-        };
-        out.push(Terminal {
-            face: i,
-            kind,
-            centroid: measured.centroid,
-            point,
-            normal: normal.value,
-            area: measured.area,
-        });
+        kinds.push((i, kind));
     }
-    Ok(out)
+    // each question asked of all the faces in one call: a call copies the whole body, so one
+    // call a face takes a time that grows with the square of the pins (#41984)
+    let asked: Vec<usize> = kinds.iter().map(|&(i, _)| i).collect();
+    let measured = body.face_centroids(order, &asked, AREA_ACCURACY)?;
+    let mut small = Vec::new();
+    for ((i, kind), measured) in kinds.into_iter().zip(measured) {
+        if let Some(measured) = given(measured)?.filter(|m| m.area <= max_area) {
+            small.push((i, kind, measured));
+        }
+    }
+    if small.is_empty() {
+        return Ok(Vec::new());
+    }
+    let asked: Vec<usize> = small.iter().map(|&(i, ..)| i).collect();
+    let points = body.face_internal_points_of(order, &asked)?;
+    let inside: Vec<_> = small
+        .into_iter()
+        .zip(points)
+        .filter_map(|(face, point)| Some((face, point?)))
+        .collect();
+    let queries: Vec<(usize, [f64; 3])> = inside.iter().map(|&((i, ..), p)| (i, p)).collect();
+    let normals = body.face_normals_at_points(order, &queries)?;
+    Ok(inside
+        .into_iter()
+        .zip(normals)
+        .filter_map(|(((face, kind, measured), point), normal)| {
+            Some(Terminal {
+                face,
+                kind,
+                centroid: measured.centroid,
+                point,
+                normal: normal?.value,
+                area: measured.area,
+            })
+        })
+        .collect())
 }
 
 /// What the kernel answers of one face: `None` where it refuses that face, which leaves only the

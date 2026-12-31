@@ -217,7 +217,7 @@ fn each_meeting(swept: &HashMap<String, Aabb3>, moving: &[String], candidates: &
 /// distances and overlaps; every distance, however far).
 fn measure(t: &mut Session, pairs: &[(String, String)]) -> Result<HashMap<(String, String), Seen>> {
     let list: Vec<Value> = pairs.iter().map(|(a, b)| json!([a, b])).collect();
-    let reply = super::clearance::clearance(t, &json!({"pairs": list, "clearance": MAX_CLEARANCE}))?;
+    let reply = super::clearance::check_clearance(t, &json!({"pairs": list, "clearance": MAX_CLEARANCE}))?;
     let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
     let mut seen: HashMap<(String, String), Seen> = HashMap::new();
     let point = |v: Option<&Value>| -> Option<Vec3> {
@@ -1071,7 +1071,7 @@ struct Followed {
 
 /// The least volume (mm³) that counts as two bodies sharing volume, for bodies of the sizes of
 /// `a` and `b`: below it a face the slide runs along is contact, not overlap.
-fn shared_volume_floor(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> f64 {
+pub(super) fn shared_volume_floor(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> f64 {
     1e-9 * a.size().max(b.size()).max(1.0).det_powi(3)
 }
 
@@ -1096,7 +1096,7 @@ fn parts_share_volume(parts: &[solidcraft_kernel::Body], b: &solidcraft_kernel::
 }
 
 /// The volume (mm³) `a` and `b` share; one the kernel could not check counts only above `floor`.
-fn shared_volume(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, floor: f64) -> std::result::Result<f64, String> {
+pub(super) fn shared_volume(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, floor: f64) -> std::result::Result<f64, String> {
     match super::interference::measure_overlap(
         a,
         b,

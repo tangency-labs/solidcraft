@@ -292,3 +292,29 @@ pub(crate) fn pick_covered_plate_center(command: &str, through: bool) -> Harness
     h.call("ui.click", json!({"x":x,"y":y,"shift":true}));
     h
 }
+
+/// A body with a readable record whose backend cannot make its display triangles.
+pub(crate) fn untessellatable_body(name: &str, model: &solidcraft_engine::doc::ModelBody) -> solidcraft_engine::doc::ModelBody {
+    use solidcraft_engine::kernel::{Body, api};
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct Broken(api::record::brep::Brep);
+    impl api::HeldBody for Broken {
+        fn backend(&self) -> api::BackendId {
+            api::BackendId("test")
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn export(&self) -> Result<api::Exported, api::BackendError> {
+            Ok(api::Exported { record: self.0.clone(), history: None })
+        }
+        fn tessellate(&self, _: f64, _: Option<f64>) -> Option<Result<api::HeldMesh, api::BackendError>> {
+            Some(Err(api::BackendError::Failed("missing boss boundary".into())))
+        }
+    }
+
+    let broken = Body::held(Arc::new(Broken(model.body.try_record().unwrap().clone())));
+    solidcraft_engine::doc::ModelBody::new(name.into(), broken, 2)
+}
