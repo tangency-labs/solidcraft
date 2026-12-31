@@ -1,6 +1,10 @@
 //! Where a dimension drawn over the model puts its marks: the line in the model, and its handle
 //! and grips on the screen. Points in the model are `[x, y, z]`; points on the screen `[x, y]`.
 
+use cad_values::Vec2;
+
+use crate::polyline::point_segment_distance;
+use crate::vec_geom::Vec2Geom;
 use crate::vector::{EFF_ZERO_SQ, cross, dot, non_negative_sqrt, scaled, sub, unit};
 
 /// The unit direction from `inner` out to `outer`, across the plane whose normal is `normal`
@@ -91,9 +95,49 @@ pub fn nearest_within(
         .map(|(i, _)| i)
 }
 
+/// Whether `crossing`, where two lines of an angle meet, lies on one of them. `ends` holds the
+/// ends of the first line, then those of the second.
+#[must_use]
+pub fn crosses_on_a_line(crossing: Vec2, ends: [Vec2; 4]) -> bool {
+    let [a0, a1, b0, b1] = ends;
+    [(a0, a1), (b0, b1)]
+        .into_iter()
+        .any(|(p, q)| point_segment_distance(crossing, p, q) <= 1e-6 * p.dist(q))
+}
+
+/// Where a label at `at` beside two lines stands once their ends went from `was` to `now`: it
+/// moves as the end that moved least, so it stays while one line turns and goes along when both
+/// move.
+#[must_use]
+pub fn label_beside(at: Vec2, was: [Vec2; 4], now: [Vec2; 4]) -> Vec2 {
+    let moves = was.into_iter().zip(now).map(|(was, now)| now - was);
+    let least = moves.min_by(|p, q| p.len2().total_cmp(&q.len2()));
+    at + least.unwrap_or(Vec2::ZERO)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_label_beside_two_lines_moves_as_the_end_that_moved_least() {
+        let v = Vec2::new;
+        let was = [v(0.0, 0.0), v(0.0, 60.0), v(20.0, 0.0), v(30.0, 60.0)];
+        let at = v(8.0, -12.0);
+        let turned = [was[0], was[1], was[2], v(21.0, 61.0)];
+        assert_eq!(label_beside(at, was, turned), at, "one line turned");
+        let along = was.map(|p| p + v(100.0, 7.0));
+        assert_eq!(label_beside(at, was, along), v(108.0, -5.0));
+    }
+
+    #[test]
+    fn a_crossing_is_on_a_line_only_within_its_ends() {
+        let v = Vec2::new;
+        let ends = [v(0.0, 0.0), v(0.0, 60.0), v(20.0, 0.0), v(30.0, 60.0)];
+        assert!(!crosses_on_a_line(v(0.0, -120.0), ends));
+        assert!(crosses_on_a_line(v(0.0, 0.0), ends), "an end is on it");
+        assert!(crosses_on_a_line(v(25.0, 30.0), ends));
+    }
 
     #[test]
     fn outward_drops_the_normal() {

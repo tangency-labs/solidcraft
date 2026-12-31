@@ -1,0 +1,1 @@
+offset: Offset Face moves the walls of a rounded boss together where the line of tangency meets a curved base (#40085)
