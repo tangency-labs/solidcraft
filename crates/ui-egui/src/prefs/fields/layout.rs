@@ -13,6 +13,9 @@ macro_rules! layout_preferences {
             /// Each body row in the Browser folds open on the timeline features that built it, in
             /// timeline order (#11945). Off by default: body rows have no fold arrow, as before.
             browser_body_features: bool = false, PAGE_LAYOUT;
+            /// Draw a colour-coded vertical tab beside each Browser item, shared by each component
+            /// and its nested rows (#27671). Off by default.
+            browser_color_tabs: bool = false, PAGE_LAYOUT;
             /// Every component placement in the browser starts open, as before #9274, instead of closed
             /// until the user opens it. Off by default.
             browser_components_open: bool = false, PAGE_LAYOUT;
@@ -36,10 +39,18 @@ macro_rules! layout_preferences {
             /// With the History in the Browser, each component lists its features straight under its
             /// row, after its folders, instead of in a History folder. Off by default: the folder.
             browser_history_without_folder: bool = false, PAGE_LAYOUT;
+            /// Draw faint vertical indentation guide lines along nested Browser rows under each
+            /// parent's fold arrow (#27671). Off by default.
+            browser_indent_guides: bool = false, PAGE_LAYOUT;
+            /// A body or component picked in the 3D view opens the Browser's rows down to it (#3005).
+            /// Off, a pick leaves the rows as they are, so the tree does not jump while many are picked
+            /// (#42105); the closed row that holds the pick is still marked. On by default.
+            browser_open_to_pick: bool = true, PAGE_LAYOUT;
             /// Folders in the Browser start closed, and placements too whatever "Components start open"
             /// says, and they open only on request (#8768): with their arrow, Expand All or Find in
             /// Browser, which opens just the rows down to its body and closes again the ones the last find
-            /// opened. A pick in the 3D view still opens the Browser down to what it picked (#3005, #25420):
+            /// opened. A pick in the 3D view still opens the Browser down to what it picked (#3005, #25420),
+            /// unless `browser_open_to_pick` is off:
             /// this only decides how rows are first drawn. Off by default: folders start open and
             /// placements as "Components start open" says.
             browser_rows_start_closed: bool = false, PAGE_LAYOUT;

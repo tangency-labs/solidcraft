@@ -247,15 +247,27 @@ fn viewport_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
     // A picture of the user's behind the model.
     let label = tr!(app, "prefs.background_image");
     ui_kit::row(ui, label, |ui| {
-        if ui_kit::button(ui, tr!(app, "prefs.background_choose"), ui_kit::Button::Normal).clicked() {
-            app.pick_open_for(&["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff"], |app, path| {
-                if let Some(path) = path {
+        let response = ui_kit::button(ui, tr!(app, "prefs.background_choose"), ui_kit::Button::Normal);
+        crate::scenario::publish_target("prefs:background_choose", response.rect);
+        if response.clicked() {
+            let session = app.prefs_window.session();
+            app.pick_open_for(&["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff"], move |app, path| {
+                if let Some(path) = path.filter(|_| app.prefs_window.session() == session) {
                     app.preferences.background_image = path;
                 }
             });
         }
         if !app.preferences.background_image.is_empty() && ui_kit::button(ui, app.tr_label("Reset"), ui_kit::Button::Ghost).clicked() {
             app.preferences.background_image.clear();
+        }
+    });
+    // The lines across a weld's bead, or its outline alone.
+    let label = tr!(app, "prefs.appearance.weld_lines");
+    ui_kit::row(ui, label, |ui| {
+        let labels = [tr!(app, "prefs.appearance.weld_lines_shown"), tr!(app, "prefs.appearance.weld_lines_hidden")];
+        let mut selected = usize::from(!app.preferences.weld_section_lines);
+        if ui_kit::settings_segments(ui, label, &mut selected, &labels) {
+            app.preferences.weld_section_lines = selected == 0;
         }
     });
     // The logo in the theme's own logo colours or in its accent.
@@ -269,6 +281,19 @@ fn viewport_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
     });
     // The width of the edge under the pointer (#22042): 2 pt as before, up to 6 for a thicker hover.
     setting::hover_edge_width(app, ui);
+    // The colour of weld beads without one of their own: weld blue, or the user's.
+    let label = tr!(app, "prefs.weld_bead_colour");
+    ui_kit::settings_row_help(ui, label, tr!(app, "prefs.weld_bead_colour_help"), |ui| {
+        let mut rgb = app.preferences.weld_bead_colour.unwrap_or(solidcraft_engine::doc::weld_process::BLUE);
+        let response = ui_kit::color_field(ui, &mut rgb);
+        crate::scenario::publish_target("prefs:weld_bead_colour", response.rect);
+        if response.changed() {
+            app.preferences.weld_bead_colour = Some(rgb);
+        }
+        if app.preferences.weld_bead_colour.is_some() && ui_kit::button(ui, app.tr_label("Reset"), ui_kit::Button::Ghost).clicked() {
+            app.preferences.weld_bead_colour = None;
+        }
+    });
 }
 
 /// Renders the Layout & Panels preferences page, configuring interface density, window layout, dock placement, and timeline display style.
@@ -725,6 +750,18 @@ pub(super) fn layout(app: &mut SolveApp, ui: &mut egui::Ui) {
                         key: "browser_body_features",
                         value: |p| &mut p.browser_body_features,
                     },
+                    Check {
+                        label: msg!("prefs.browser_indent_guides"),
+                        help: msg!("prefs.browser_indent_guides_note"),
+                        key: "browser_indent_guides",
+                        value: |p| &mut p.browser_indent_guides,
+                    },
+                    Check {
+                        label: msg!("prefs.browser_color_tabs"),
+                        help: msg!("prefs.browser_color_tabs_note"),
+                        key: "browser_color_tabs",
+                        value: |p| &mut p.browser_color_tabs,
+                    },
                 ],
             );
         });
@@ -970,8 +1007,9 @@ fn check_row(ui: &mut egui::Ui, label: &str, help: &str, value: &mut bool, key: 
 /// Choose a font file for the interface, or go back to the built-in font.
 fn font_file_buttons(app: &mut SolveApp, ui: &mut egui::Ui) {
     if ui_kit::button(ui, tr!(app, "prefs.choose_font"), ui_kit::Button::Normal).clicked() {
-        app.pick_open_for(&["ttf", "otf", "ttc"], |app, path| {
-            if let Some(path) = path {
+        let session = app.prefs_window.session();
+        app.pick_open_for(&["ttf", "otf", "ttc"], move |app, path| {
+            if let Some(path) = path.filter(|_| app.prefs_window.session() == session) {
                 if crate::fonts::ui_font(&path).is_some() {
                     app.preferences.ui_font = path;
                 } else {

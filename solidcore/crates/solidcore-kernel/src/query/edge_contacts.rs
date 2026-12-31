@@ -132,7 +132,9 @@ pub fn side_edges(k: &Kernel, b: &mut Brep, tol: f64) -> Result<Vec<SideEdge>> {
         return Ok(out);
     }
     for e in get_edges(b)? {
-        let Some(curve) = edge::curve(b, e)? else {
+        // the evaluation copy carries the edge's tolerance: a borrowed curve with an owner (a
+        // coped tube's end) cannot reach it, and its line test then fails
+        let Some(curve) = edge::evaluation_curve(b, e)? else {
             continue;
         };
         if curve.is_line(k, 9, tol)?.is_none() {

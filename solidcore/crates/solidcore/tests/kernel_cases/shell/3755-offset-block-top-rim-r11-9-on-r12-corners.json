@@ -1,0 +1,104 @@
+{
+  "area": "shell",
+  "bodies": {
+    "b18": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [
+        "b18"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b19"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b19"
+      ],
+      "op": "offset_faces",
+      "outputs": [
+        "b20"
+      ],
+      "params": {
+        "distance": 22.0,
+        "faces": {
+          "kind": "face",
+          "picked": [
+            {
+              "at": [],
+              "index": 17
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "case": "3755-offset-block-top-rim-r11-9-on-r12-corners",
+  "expected": {
+    "body_count": 1,
+    "faces": 18,
+    "method": "A = 42*44 - (4 - pi)*12^2 = 1724.389342; V0 = 56 A - (1 - pi/4) 11.9^2 * 76 - 4 (pi/2) M (Pappus, M the moment of the rim's corner profile about the corner axis) = 92472.392105; V = V0 + 22 A = 130408.957632; top at z 78",
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#33549"
+    ],
+    "volume_mm3": 130408.957632,
+    "what": "Offset Face 22 on the top of a 42 x 44 x 56 block whose vertical edges are rounded R12 and whose top rim is rounded R11.9: corner tori of major radius 0.1; the rim and the corners follow the top"
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "outcome": {
+    "ran": true,
+    "raw_counts": {
+      "edges": 40,
+      "faces": 18,
+      "vertices": 24
+    }
+  },
+  "records": "3755-offset-block-top-rim-r11-9-on-r12-corners.bodies.json.gz",
+  "result": [
+    {
+      "body": "Body1",
+      "made": "b20"
+    }
+  ],
+  "rig": {
+    "error": null,
+    "known_failing": null,
+    "measured": {
+      "area_mm2": 14421.578242238575,
+      "body_count": 1,
+      "edges": 40,
+      "faces": 18,
+      "vertices": 24,
+      "volume_mm3": 130408.95763159214
+    },
+    "refused_with": null,
+    "status": "pass"
+  },
+  "sources": [
+    "tangency-labs/solidcraft#33549"
+  ],
+  "traced_ops": [
+    "extrude",
+    "tagged",
+    "blend_dropping",
+    "tagged",
+    "blend_dropping",
+    "tagged",
+    "merge_faces_keeping_edges",
+    "tagged",
+    "offset_faces"
+  ],
+  "ungraded": [],
+  "what": "Offset Face 22 on the top of a 42 x 44 x 56 block whose vertical edges are rounded R12 and whose top rim is rounded R11.9: corner tori of major radius 0.1; the rim and the corners follow the top",
+  "why_not": []
+}

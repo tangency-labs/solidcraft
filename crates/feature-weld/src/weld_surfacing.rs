@@ -52,7 +52,8 @@ pub enum SurfacingRefusal {
     Invalid(&'static str),
     /// The layers would close up on themselves (a bore narrower than they are thick). `fits` is the
     /// thickest that built, for all the layers together.
-    #[error("layers this thick close up on the picked faces; at most {fits} in all fits")]
+    // shown rounded down, so the size named builds (SU17: 3.9990234375 is "3.99")
+    #[error("layers this thick close up on the picked faces; at most {} mm in all fits", (.fits * 100.0).floor() / 100.0)]
     TooThick { fits: f64 },
     /// The region meets none of the picked faces.
     #[error("the region lies off the picked faces")]
@@ -127,7 +128,7 @@ pub struct SurfacingRegion<'a> {
 }
 
 /// Something about a surfacing weld the user should know, though it builds.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum SurfacingNotice {
     /// The edges asked for were refused by the kernel, in its words; they stay square.
     EdgesSquare { why: String },
@@ -283,7 +284,7 @@ fn snapped(prism: Body, outer: &Body, t: f64, settings: &WeldSettings, level: Le
     let tol = profiles::zone_tolerance()?;
     let within = settings.tolerance(Joint::Surfacing, Deviation::Drift, Sizes { t, ..Sizes::default() }, level).map_or(tol, |b| b.silent.max(tol));
     let b = prism.exact_bounds()?;
-    let mid = [(b.min.x + b.max.x) / 2.0, (b.min.y + b.max.y) / 2.0, (b.min.z + b.max.z) / 2.0];
+    let mid: [f64; 3] = ((b.min + b.max) / 2.0).into();
     let mut at = Vec::new();
     for f in 0..prism.face_count() {
         if let Some(c) = prism.closest_to_point(&[f], &[], mid)? {
@@ -304,11 +305,7 @@ fn snapped(prism: Body, outer: &Body, t: f64, settings: &WeldSettings, level: Le
 /// The prism of `region` standing square to its plane through all of `layers`.
 fn region_prism(region: SurfacingRegion, layers: &Body) -> Result<Body> {
     let b = layers.exact_bounds()?;
-    let far = (b.max.x - b.min.x).abs()
-        + (b.max.y - b.min.y).abs()
-        + (b.max.z - b.min.z).abs()
-        + [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z].iter().fold(0.0_f64, |m, c| m.max(c.abs()))
-        + 1.0;
+    let far = cad_geom::space_points::reach_through(b.min, b.max) + 1.0;
     Ok(solidcraft_kernel::extrude_planar_regions(region.plane, region.regions, -far, far)?)
 }
 

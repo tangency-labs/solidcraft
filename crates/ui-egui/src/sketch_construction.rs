@@ -3,7 +3,9 @@
 use cad_values::Vec2;
 use egui::Stroke;
 use serde_json::{Value, json};
-use solidcraft_engine::cmd::{construction_line_choice, construction_line_mode, construction_line_solutions, construction_segment};
+use solidcraft_engine::cmd::{
+    construction_line_choice, construction_line_mode, construction_line_solutions, construction_line_takes_bounds, construction_segment,
+};
 use solidcraft_engine::geom::prelude::*;
 
 use crate::SolveApp;
@@ -59,6 +61,12 @@ pub fn claim_typed_length(app: &SolveApp, ctx: &egui::Context) {
 /// The construction line methods that take a length, and so can draw a Normal segment (#10258).
 pub(crate) fn takes_length(mode: &str) -> bool {
     matches!(mode, "horizontal" | "vertical" | "angle" | "parallel" | "perpendicular")
+}
+
+/// The methods that the Sketch Palette's Line Type icons serve: those with a length, and the
+/// common tangent, which any type but Infinite ends at its two touching points (#11053).
+pub(crate) fn has_line_type(mode: &str) -> bool {
+    takes_length(mode) || construction_line_takes_bounds(mode)
 }
 
 /// Whether the tool draws a segment rather than an infinite line: a line type other than
@@ -269,12 +277,20 @@ fn params(app: &SolveApp, t: &Tool, pointer: &(Vec2, Option<String>), preview: b
             p["offset"] = json!(expression);
         }
     }
+    if segment(t) && construction_line_takes_bounds(mode) {
+        p["bounded"] = json!(true);
+    }
     // An infinite line is always construction, so the line type only counts for a segment. A
     // centerline is made from a normal segment once it exists (`place_point`).
-    if p.get("length").is_some() && matches!(t.line_type, 0 | 2) {
+    if is_segment(&p) && matches!(t.line_type, 0 | 2) {
         p["construction"] = json!(false);
     }
     Some(p)
+}
+
+/// Whether these parameters make a segment: a line with a length, or a bounded common tangent.
+fn is_segment(p: &Value) -> bool {
+    p.get("length").is_some() || p.get("bounded").is_some()
 }
 
 pub fn on_click(app: &mut SolveApp, tool: &mut Tool, hits: &[Hit], at: Option<(Vec2, Option<String>)>) {
@@ -337,13 +353,13 @@ pub fn place_point(app: &mut SolveApp, t: &mut Tool, at: (Vec2, Option<String>))
         return;
     }
     let Some(p) = params(app, t, &at, false) else { return };
-    let centerline = t.line_type == 2 && p.get("length").is_some();
+    let centerline = t.line_type == 2 && is_segment(&p);
     if let Ok(reply) = app.run(t.cmd, p) {
         if centerline {
             // Part of the line's own undo step, as the palette's drawing line type is.
-            let depth = app.session.undo.len();
+            let start = crate::undo_merge::GestureStart::of(&app.session.undo);
             let _ = app.session.execute("sketch.centerline", &json!({ "curves": reply["curves"], "value": true }));
-            app.session.undo.truncate(depth);
+            start.join(&mut app.session.undo);
         }
         if !t.pts.is_empty() && length_box_at_start(mode) {
             app.set_tool_hint(hint(t.cmd));
@@ -381,36 +397,46 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
     let center = ss.plane.to_local(app.cam.target);
     let extent = app.cam.half_height().max(1.0) * 20.0;
     let length = p.get("length").and_then(Value::as_f64);
+    let bounded = p.get("bounded").is_some();
     // A segment shows only itself, as the Line tool does: before its start there is no line yet,
     // just the point the click puts down (#15066). An infinite line shows itself whole.
     let waiting = segment(t) && takes_length(mode) && length.is_none();
     // Drawn in the line type it will get: a construction segment dashed, a normal one solid.
-    let style = match (length, t.line_type) {
-        (Some(_), 0 | 2) => t.line_type,
-        (Some(_), _) => 1,
-        (None, _) => 3,
+    let style = match (is_segment(&p), t.line_type) {
+        (true, 0 | 2) => t.line_type,
+        (true, _) => 1,
+        (false, _) => 3,
     };
     let mut ends = Vec::new();
     for (i, line) in lines.iter().enumerate().filter(|_| !waiting) {
         let selected = chosen == Some(i);
         // A length previews the segment the click will create, on the pointer's side.
         // The whole line is dashed from its own point, so its dashes stay put while the view pans.
-        let (points, phase) = match length {
-            Some(length) if selected => {
-                let (a, b) = construction_segment(*line, length, Some(pointer.0));
-                ends = vec![a, b];
+        // A bounded common tangent shows every solution between its own two touching points.
+        let span = match (length, line.contact) {
+            (Some(length), _) if selected => Some(construction_segment(*line, length, Some(pointer.0))),
+            (_, Some(contact)) if bounded => Some((line.start, contact)),
+            _ => None,
+        };
+        let (points, phase) = match span {
+            Some((a, b)) => {
+                if selected {
+                    ends = vec![a, b];
+                }
                 ([ss.plane.to_world(a), ss.plane.to_world(b)], 0.0)
             }
-            _ => {
+            None => {
                 let origin = line.start + line.direction * (center - line.start).dot(line.direction);
                 let first = origin - line.direction * extent;
                 let phase = (first - line.start).dot(line.direction) / line.direction.len().max(1e-12);
                 ([ss.plane.to_world(first), ss.plane.to_world(origin + line.direction * extent)], phase)
             }
         };
-        let stroke =
-            Stroke::new(if selected { 2.0 } else { 1.0 }, if selected { tokens.preview_new } else { tokens.sketch_accent.gamma_multiply(0.35) });
-        crate::tools::paint_sketch_path(&points, if selected { style } else { 3 }, phase, painter, proj, stroke);
+        let stroke = Stroke::new(
+            crate::prefs::sketch_line_width(&app.preferences, if selected { 2.0 } else { 1.0 }),
+            if selected { tokens.preview_new } else { tokens.sketch_accent.gamma_multiply(0.35) },
+        );
+        crate::tools::paint_sketch_path(&points, if selected || bounded { style } else { 3 }, phase, painter, proj, stroke);
     }
     // After a segment's first click, its end's coordinates in grey beside the pointer, as the Line
     // tool shows them (#15618).
@@ -447,13 +473,8 @@ fn readout(app: &SolveApp, painter: &egui::Painter, proj: &Proj, at: egui::Pos2,
     if !app.preferences.sketch_cursor_coordinates {
         return;
     }
-    let shown = painter.text(
-        crate::tool_cursor::readout_at(painter, proj.rect, at),
-        egui::Align2::LEFT_TOP,
-        crate::sketch_cursor_readout::text(app, point),
-        egui::FontId::proportional(solidcraft_theme::Tokens::get().font_small),
-        solidcraft_theme::Tokens::view().text_dim,
-    );
+    let start = crate::tool_cursor::readout_at(painter, proj.rect, at);
+    let shown = crate::sketch_cursor_readout::paint(painter, start, crate::sketch_cursor_readout::text(app, point));
     crate::scenario::publish_rect("viewport:readout", shown);
 }
 

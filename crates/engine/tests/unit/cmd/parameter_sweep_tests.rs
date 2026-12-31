@@ -146,9 +146,166 @@ fn variants_refuse_unknown_names_and_unbounded_or_ambiguous_input() {
         json!({"variants": [candidate.clone(), {"name": " Wide ", "set": {"span": 70}}]}),
         json!({"variants": [candidate, {"name": "Unknown", "set": {"missing": 2}}]}),
         json!({"variants": [{"name": "Blank", "set": {"span": " "}}]}),
+        json!({"variants": [{"name": "Nothing to change"}]}),
+        json!({"variants": [{"name": "Empty", "suppress": {}}]}),
+        json!({"variants": [{"name": "Unknown feature", "suppress": {"Missing": true}}]}),
+        json!({"variants": [{"name": "Not a switch", "suppress": {"Box1": "yes"}}]}),
         json!({"variants": [{"name": "Extra", "set": {"span": 60}, "typo": true}]}),
     ] {
         assert!(s.execute("inspect.parameter_variants", &p).is_err(), "{p}");
     }
     assert_eq!(s.doc.param("span").map(|p| p.expr.as_str()), Some("40 mm"));
+}
+
+/// #27925: a variant switches features on and off in its copy, alone or with parameters, and says
+/// whether a feature that is off in the design would build.
+#[test]
+fn variants_switch_features_on_and_off_in_their_copy() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "span", "expression": "40 mm"}));
+    run(&mut s, "solid.box", json!({"length": "span", "width": 10, "height": 5, "corner": [0, 0, 0]}));
+    let edge = json!([[0, 0, 2.5]]);
+    let small = run(&mut s, "solid.fillet", json!({"edges": edge, "radius": 1}))["feature"].as_u64().expect("a fillet");
+    run(&mut s, "timeline.suppress", json!({"feature": small, "suppressed": true}));
+    run(&mut s, "timeline.rename", json!({"feature": small, "name": "Small round"}));
+    let peg = run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [100, 0, 0], "operation": "new"}))["feature"].clone();
+    let inspect = json!({"measure": false});
+    let before = run(&mut s, "document.inspect", inspect.clone());
+
+    let mut by_id = serde_json::Map::new();
+    by_id.insert(peg.to_string(), json!(true));
+    let r = run(
+        &mut s,
+        "inspect.parameter_variants",
+        json!({"variants": [
+            {"name": "Round on", "suppress": {"Small round": false}},
+            {"name": "Peg off", "suppress": by_id},
+            {"name": "Both, wide", "set": {"span": 60}, "suppress": {"Small round": false, peg.to_string(): true}},
+            {"name": "As it is", "suppress": {"Small round": true}},
+        ]}),
+    );
+    // A round of 1 mm on an edge 5 mm high takes (1 - pi / 4) x 5 mm3 off.
+    let round = (1.0 - std::f64::consts::FRAC_PI_4) * 5.0;
+    let volume = |m: &Value| m["volume_mm3"].as_f64().unwrap_or_default();
+    assert!((volume(&r["baseline"]) - 2008.0).abs() < 0.01, "{r}");
+    for (i, expected, bodies) in [(0, 2008.0 - round, 2), (1, 2000.0, 1), (2, 3000.0 - round, 1), (3, 2008.0, 2)] {
+        let v = &r["results"][i];
+        assert_eq!(v["ok"], true, "{v}");
+        assert!((volume(&v["metrics"]) - expected).abs() < 0.01, "{expected}: {v}");
+        assert_eq!(v["metrics"]["bodies"], bodies, "{v}");
+    }
+
+    let after = run(&mut s, "document.inspect", inspect);
+    for field in ["params", "bodies", "timeline", "undo", "redo"] {
+        assert_eq!(before[field], after[field], "{field}");
+    }
+    // One feature under its name and its id.
+    let twice = json!({"variants": [{"name": "Twice", "suppress": {"Small round": true, small.to_string(): false}}]});
+    assert!(s.execute("inspect.parameter_variants", &twice).is_err());
+}
+
+/// #27925: a feature that is off in the design and would fail is reported for its variant, with no
+/// metrics; the next variant still runs.
+#[test]
+fn variants_report_a_feature_that_fails_once_switched_on() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "tall", "expression": "2 mm"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 10, "height": 5, "corner": [0, 0, 0]}));
+    let peg =
+        run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": "tall", "corner": [100, 0, 0], "operation": "new"}))["feature"].clone();
+    run(&mut s, "timeline.suppress", json!({"feature": peg, "suppressed": true}));
+    run(&mut s, "parameters.change", json!({"name": "tall", "expression": "0 mm"}));
+    let on: serde_json::Map<String, Value> = [(peg.to_string(), json!(false))].into_iter().collect();
+    let r = run(
+        &mut s,
+        "inspect.parameter_variants",
+        json!({"variants": [{"name": "No height", "suppress": on}, {"name": "With height", "set": {"tall": 3}, "suppress": on}]}),
+    );
+    assert_eq!(r["results"][0]["ok"], false, "{r}");
+    assert_eq!(r["results"][0]["diagnostics"]["failed"][0]["feature"], peg, "{r}");
+    assert!(r["results"][0].get("metrics").is_none(), "{r}");
+    assert_eq!(r["results"][1]["ok"], true, "{r}");
+    assert_eq!(r["results"][1]["metrics"]["bodies"], 2, "{r}");
+    assert_eq!(s.doc.features.iter().filter(|f| f.suppressed).count(), 1);
+
+    // Behind the history marker it isn't built, so switching it on is an error; off is as it is.
+    run(&mut s, "timeline.rollback", json!({"position": 1}));
+    let off: serde_json::Map<String, Value> = [(peg.to_string(), json!(true))].into_iter().collect();
+    let r =
+        run(&mut s, "inspect.parameter_variants", json!({"variants": [{"name": "Behind", "suppress": on}, {"name": "Stays off", "suppress": off}]}));
+    assert_eq!(r["results"][0]["ok"], false, "{r}");
+    assert!(r["results"][0]["error"].as_str().is_some_and(|e| e.contains("history marker")), "{r}");
+    assert_eq!(r["results"][1]["ok"], true, "{r}");
+}
+
+/// #27925: a configuration rule that a variant's parameter switches is applied, and what the
+/// variant says about the same feature wins over it.
+#[test]
+fn a_variants_own_switch_wins_over_a_configuration_rule() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "span", "expression": "40 mm"}));
+    run(&mut s, "solid.box", json!({"length": "span", "width": 10, "height": 5, "corner": [0, 0, 0]}));
+    let peg = run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [100, 0, 0], "operation": "new"}))["feature"].clone();
+    run(&mut s, "config.row", json!({"name": "Only"}));
+    run(
+        &mut s,
+        "config.rule",
+        json!({"rule": {"id": "long", "name": "Long", "condition": {"type": "parameter", "parameter": "span", "operator": "gt", "expression": "50"},
+            "effect": {"type": "drive_suppression", "feature": peg, "value": true}}}),
+    );
+    let on: serde_json::Map<String, Value> = [(peg.to_string(), json!(false))].into_iter().collect();
+    let r = run(
+        &mut s,
+        "inspect.parameter_variants",
+        json!({"variants": [{"name": "The rule", "set": {"span": 60}}, {"name": "Against it", "set": {"span": 60}, "suppress": on}]}),
+    );
+    assert_eq!(r["results"][0]["metrics"]["bodies"], 1, "{r}");
+    assert_eq!(r["results"][1]["metrics"]["bodies"], 2, "{r}");
+}
+
+#[test]
+fn a_selected_variant_exports_both_mesh_formats_without_editing_the_design() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "span", "expression": "40 mm"}));
+    run(&mut s, "solid.box", json!({"length": "span", "width": 10, "height": 5}));
+    // Removed when the test ends, also when an assertion fails.
+    let dir = tempfile::Builder::new().prefix("solidcraft-variant-export-").tempdir_in(solidcraft_io::vfs::temp_dir()).unwrap();
+    let stl = dir.path().join("wide.stl");
+    let three_mf = dir.path().join("wide.3mf");
+    let unknown = json!({
+        "variants": [{"name": "Wide", "set": {"span": 60}}],
+        "export": {"variant": "Missing", "paths": [&stl, &three_mf]}
+    });
+    assert!(s.execute("inspect.parameter_variants", &unknown).is_err());
+    let r = run(
+        &mut s,
+        "inspect.parameter_variants",
+        json!({
+            "variants": [{"name": "Small", "set": {"span": 20}}, {"name": "Wide", "set": {"span": 60}}],
+            "export": {"variant": "Wide", "paths": [&stl, &three_mf]}
+        }),
+    );
+    assert!(r["results"][0].get("export").is_none(), "{r}");
+    let files = r["results"][1]["export"]["files"].as_array().unwrap();
+    assert_eq!(files.len(), 2, "{r}");
+    for (path, reply) in [stl, three_mf].iter().zip(files) {
+        let bytes = std::fs::read(path).unwrap();
+        assert_eq!(reply["bytes"].as_u64(), Some(bytes.len() as u64), "{reply}");
+        assert_eq!(solidcraft_io::mesh_import_feature(&bytes, &path.to_string_lossy()).unwrap().body_names.len(), 1);
+    }
+    assert_eq!(s.doc.param("span").map(|p| p.expr.as_str()), Some("40 mm"));
+}
+
+/// Comparing variants only reads; exporting the selected one writes its files, so a `dry_run`
+/// batch refuses it as it refuses `file.export`.
+#[test]
+fn parameter_variants_write_files_only_when_they_export() {
+    use solidcraft_engine::control_pending::{effect, reads_only};
+    let call = |params: Value| json!({"command": "inspect.parameter_variants", "params": params});
+    let variants = json!([{"name": "Wide", "set": {"w": 40}}]);
+    for p in [call(json!({"variants": variants})), call(json!({"variants": variants, "export": null}))] {
+        assert!(reads_only("engine.execute", &p), "{p}");
+    }
+    let p = call(json!({"variants": variants, "export": {"variant": "Wide", "paths": ["/tmp/wide.stl"]}}));
+    assert_eq!(effect("engine.execute", &p), solidcraft_control::Effect::WritesFile, "{p}");
 }

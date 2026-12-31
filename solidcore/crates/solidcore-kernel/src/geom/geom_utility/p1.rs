@@ -1419,6 +1419,13 @@ pub fn transform_point_to_start_plane(
     let contained = sweep_ivl_deg.contains_periodic_value(angle_deg, 360.0, -1.0);
     let inside = contained.contained;
     let mut angle_deg = contained.periodic_value;
+    // The start-plane solve needs a representative inside the exact sweep,
+    // even when containment accepts an angle just outside it within tolerance.
+    // Keep this local: analytic trims must retain their near-seam endpoints.
+    if sweep_ivl_deg.length() >= 360.0 && !sweep_ivl_deg.contains_value(angle_deg, 0.0) {
+        angle_deg = Extent1d::from_min_max(sweep_ivl_deg.min(), sweep_ivl_deg.min() + 360.0)
+            .periodic_wrap(angle_deg);
+    }
 
     // watchout for periodicity
     if !inside && angle_deg < 0.0 {
@@ -2639,6 +2646,19 @@ mod tests {
         assert_eq!(r.angles_deg, vec![0.0, 360.0]);
         let r = transform_point_to_start_plane(v(0., 0., 1.), &a2p, &sweep, 1e-6, true).unwrap();
         assert_eq!(r.angles_deg, vec![0.0, 360.0]);
+    }
+
+    #[test]
+    fn start_plane_keeps_near_seam_angles_inside_the_exact_sweep() {
+        let a2p = Axis2Placement::new(Vec3::ZERO, Vec3::X, Vec3::Y);
+        let sweep = Extent1d::from_min_max(90.0, 450.0);
+        // (epsilon, 1, 0) is just clockwise from 90 degrees, so its
+        // representative in [90, 450] is just below 450 degrees.
+        let r =
+            transform_point_to_start_plane(v(1e-8, 1., 0.), &a2p, &sweep, 1e-12, false).unwrap();
+        assert!(r.inside);
+        assert_eq!(r.angles_deg.len(), 1);
+        assert!(r.angles_deg[0] > 449.9999 && r.angles_deg[0] < 450.0);
     }
 
     #[test]

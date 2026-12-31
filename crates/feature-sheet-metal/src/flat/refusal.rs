@@ -31,6 +31,9 @@ pub enum Refusal {
     Rule(RuleRefusal),
     /// The fold takes one place in space for each of the flat's pieces: how many it has.
     Roots(usize),
+    /// A test has switched the flat off ([`super::the_flat_fails_from_now_on`]).
+    #[cfg(feature = "test-support")]
+    SwitchedOff,
 }
 
 /// Why a panel is not laid out.
@@ -109,6 +112,10 @@ pub enum JointRefusal {
     /// A zone's end that follows its panels' outlines where no cubic pieces are proved to follow
     /// an outline's image in the zone within the tolerance.
     OutlineFit,
+    /// What a panel's outline leaves out under a bend (a hole there, or a notch in from the
+    /// sharp) where no cubic pieces are proved to follow its image in the zone within the
+    /// tolerance.
+    CutFit,
     /// An anchor with no frame on its panel's surface.
     NoFrame,
 }
@@ -158,6 +165,8 @@ impl std::fmt::Display for Refusal {
             Refusal::TooLarge => write!(f, "past the development's work limit"),
             Refusal::Rule(why) => write!(f, "rule: {why:?}"),
             Refusal::Roots(n) => write!(f, "{n} pieces need {n} roots"),
+            #[cfg(feature = "test-support")]
+            Refusal::SwitchedOff => write!(f, "a test has switched the flat off"),
         }
     }
 }

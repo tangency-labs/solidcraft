@@ -1,1 +1,0 @@
-split: the surface check measures a row of control points by its size, not by its distance from the origin, so a collapsed row far from the origin is found and a small row near it is not (#33735 entry 128)

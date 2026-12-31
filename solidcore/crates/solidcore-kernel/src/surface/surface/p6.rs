@@ -175,6 +175,8 @@ pub(crate) struct ContinuityMemo(
     PolarMemo,
     BaseTreeMemo,
     ClosedMemo,
+    SphereSpanMemo,
+    CollapsedSideMemo,
 );
 
 /// What [`base_is_closed`](super::p7::base_is_closed) is asked: the kernel inputs
@@ -192,8 +194,12 @@ pub(crate) struct ClosedMemoKey {
 /// What [`base_is_closed`](super::p7::base_is_closed) answered.
 pub(crate) type ClosedAnswer = (bool, Option<ContinuityType>);
 
-/// How many answers one surface's [`ClosedMemo`] keeps (the oldest goes first).
-const CLOSED_MEMO_ANSWERS: usize = 8;
+/// What [`offset_surface`](crate::surface::offset_surface) asks the net it evaluates of one side of
+/// its domain: the domain's bits, and the side as its place among the four.
+pub(crate) type CollapsedSideKey = ([u64; 4], u8);
+
+/// How many answers one surface's [`AnswerMemo`] keeps (the oldest goes first).
+const MEMO_ANSWERS: usize = 8;
 
 /// Not upstream: the answers of [`base_is_closed`](super::p7::base_is_closed) for a
 /// surface's value. A boolean's imprint asks whether a face's surface is closed for every
@@ -205,20 +211,35 @@ const CLOSED_MEMO_ANSWERS: usize = 8;
 /// `&mut` replaces it with an empty one, and a hit gives what a fresh computation gives.
 /// Only the kinds whose closure reads their own value alone are kept
 /// ([`closed_memo_key`]).
-#[derive(Default)]
-pub(crate) struct ClosedMemo(OnceLock<Arc<Mutex<ClosedAnswers>>>);
+pub(crate) type ClosedMemo = AnswerMemo<ClosedMemoKey, ClosedAnswer>;
 
-/// The answers one [`ClosedMemo`] keeps, oldest first.
-type ClosedAnswers = Vec<(ClosedMemoKey, ClosedAnswer)>;
+/// Not upstream (solidcraft#41299): whether a side of the surface's own net is one point
+/// ([`collapsed_on_side`](crate::offset::construction::sheets::collapsed_on_side)). An offset of
+/// the surface asks at every point it evaluates on such a side, and the answer took about half the
+/// time of a shell of a part whose faces run to a point. It is a function of the net, the domain and
+/// the side, and follows the rules of [`ClosedMemo`].
+pub(crate) type CollapsedSideMemo = AnswerMemo<CollapsedSideKey, bool>;
 
-impl core::fmt::Debug for ClosedMemo {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        // the memo is not part of the surface's observable state
-        f.write_str("ClosedMemo")
+/// The answers `A` to questions `K` about a surface's value, by the rules [`ClosedMemo`] states.
+pub(crate) struct AnswerMemo<K, A>(OnceLock<Arc<Answers<K, A>>>);
+
+/// The answers one [`AnswerMemo`] keeps, oldest first.
+type Answers<K, A> = Mutex<Vec<(K, A)>>;
+
+impl<K, A> Default for AnswerMemo<K, A> {
+    fn default() -> Self {
+        Self(OnceLock::new())
     }
 }
 
-impl ClosedMemo {
+impl<K, A> core::fmt::Debug for AnswerMemo<K, A> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // the memo is not part of the surface's observable state
+        f.write_str("AnswerMemo")
+    }
+}
+
+impl<K: PartialEq, A: Copy> AnswerMemo<K, A> {
     /// An empty memo of its own.
     pub(crate) const fn new() -> Self {
         Self(OnceLock::new())
@@ -243,7 +264,7 @@ impl ClosedMemo {
     }
 
     /// The answer kept for `key`.
-    pub(crate) fn get(&self, key: &ClosedMemoKey) -> Option<ClosedAnswer> {
+    pub(crate) fn get(&self, key: &K) -> Option<A> {
         let slot = self.0.get()?;
         let kept = slot
             .lock()
@@ -252,7 +273,7 @@ impl ClosedMemo {
     }
 
     /// Keeps `answer`, the answer to `key`.
-    pub(crate) fn put(&self, key: ClosedMemoKey, answer: ClosedAnswer) {
+    pub(crate) fn put(&self, key: K, answer: A) {
         let slot = self.0.get_or_init(Arc::default);
         let mut kept = slot
             .lock()
@@ -260,7 +281,7 @@ impl ClosedMemo {
         if kept.iter().any(|(k, _)| *k == key) {
             return;
         }
-        if kept.len() >= CLOSED_MEMO_ANSWERS {
+        if kept.len() >= MEMO_ANSWERS {
             // (the oldest answer goes first; rebuilt from an iterator, which cannot panic,
             // where `Vec::remove` can)
             *kept = core::mem::take(&mut *kept).into_iter().skip(1).collect();
@@ -303,6 +324,83 @@ pub(crate) fn closed_memo_key(
     })
 }
 
+/// The bits of a sphere span certificate's inputs: the UV span's and the 3D span's
+/// Hermite data, then the tolerance (the intersector's `sphere_span_image`).
+pub(crate) type SphereSpanKey = [u64; 25];
+
+/// A sphere span certificate as its owner encodes it: this layer keeps it without reading
+/// it.
+pub(crate) type SphereSpanValue = [u64; 2];
+
+/// How many certificates one surface's [`SphereSpanMemo`] keeps; past it, none is added.
+const SPHERE_SPAN_MEMO_ENTRIES: usize = 4096;
+
+/// Not upstream: the certificates of spans on a sphere (the intersector's
+/// `sphere_span_image`), by their inputs' bits, each as an opaque [`SphereSpanValue`] its
+/// owner encodes and decodes. A trace certifies a span when it steps (`test_span_accuracy`)
+/// and again when it checks the span it kept (`span_keeps_accuracy`), and a bead's cut
+/// certified about one span in five twice. The certificate reads the sphere's net and its
+/// inputs alone, so it follows the rules of the surface's continuity memo: an exact copy
+/// shares it, a [`Clone`] starts an empty one and an edit through `&mut` replaces it with
+/// an empty one, and a hit is what certifying again gives.
+#[derive(Default)]
+pub(crate) struct SphereSpanMemo(OnceLock<Arc<Mutex<SphereSpans>>>);
+
+/// The certificates one [`SphereSpanMemo`] keeps.
+type SphereSpans = std::collections::HashMap<SphereSpanKey, SphereSpanValue>;
+
+impl core::fmt::Debug for SphereSpanMemo {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // the memo is not part of the surface's observable state
+        f.write_str("SphereSpanMemo")
+    }
+}
+
+impl SphereSpanMemo {
+    /// An empty memo of its own.
+    pub(crate) const fn new() -> Self {
+        Self(OnceLock::new())
+    }
+
+    /// A memo shared with this one (for an exact copy of the surface).
+    pub(crate) fn share(&self) -> Self {
+        let slot = Arc::clone(self.0.get_or_init(Arc::default));
+        let shared = OnceLock::new();
+        let _ = shared.set(slot);
+        Self(shared)
+    }
+
+    /// The certificate kept for `key`.
+    pub(crate) fn get(&self, key: &SphereSpanKey) -> Option<SphereSpanValue> {
+        let slot = self.0.get()?;
+        let kept = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        kept.get(key).copied()
+    }
+
+    /// Keeps `image`, the certificate of `key`, while the memo has room.
+    pub(crate) fn put(&self, key: SphereSpanKey, image: SphereSpanValue) {
+        let slot = self.0.get_or_init(Arc::default);
+        let mut kept = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if kept.len() < SPHERE_SPAN_MEMO_ENTRIES {
+            kept.insert(key, image);
+        }
+    }
+
+    /// The certificates it keeps.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.0.get().map_or(0, |slot| {
+            slot.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len()
+        })
+    }
+}
+
 /// One memoised computation: its key and its arrays.
 #[derive(Debug)]
 struct ContinuityMemoEntry {
@@ -325,6 +423,8 @@ impl ContinuityMemo {
             PolarMemo::new(),
             BaseTreeMemo::new(),
             ClosedMemo::new(),
+            SphereSpanMemo::new(),
+            CollapsedSideMemo::new(),
         )
     }
 
@@ -333,13 +433,32 @@ impl ContinuityMemo {
         let slot = Arc::clone(self.0.get_or_init(Arc::default));
         let shared = OnceLock::new();
         let _ = shared.set(slot);
-        Self(shared, self.1.share(), self.2.share(), self.3.share())
+        Self(
+            shared,
+            self.1.share(),
+            self.2.share(),
+            self.3.share(),
+            self.4.share(),
+            self.5.share(),
+        )
     }
 
     /// The surface's closure memo ([`ClosedMemo`]), shared, started afresh and replaced
     /// with this one.
     pub(crate) const fn closed(&self) -> &ClosedMemo {
         &self.3
+    }
+
+    /// The surface's memo of its net's sides ([`CollapsedSideMemo`]), shared, started afresh and
+    /// replaced with this one.
+    pub(crate) const fn collapsed_sides(&self) -> &CollapsedSideMemo {
+        &self.5
+    }
+
+    /// The surface's sphere span memo ([`SphereSpanMemo`]), shared, started afresh and
+    /// replaced with this one.
+    pub(crate) const fn sphere_spans(&self) -> &SphereSpanMemo {
+        &self.4
     }
 
     /// The surface's polar box memo, shared, started afresh and replaced with this one.

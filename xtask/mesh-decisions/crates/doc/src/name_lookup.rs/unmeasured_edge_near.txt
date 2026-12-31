@@ -1,0 +1,1 @@
+keeps a saved point by the display polyline as main did when the exact edge query has no distance (such as at a seam or pole) or fails, except when the work stops or is cancelled (review of #35001)
