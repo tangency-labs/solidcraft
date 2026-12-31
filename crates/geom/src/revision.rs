@@ -25,7 +25,7 @@ use std::collections::{BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::cell::{self, CellAlign, Content, PaperText, Part, Source, check_label, check_text};
+use crate::cell::{self, CellAlign, Content, PADDING_MM, PaperText, Part, Source, check_label, check_text};
 use crate::drawing_view::is_paper_coordinate;
 use crate::table::{self, Column, Heading, RowKind, Table};
 
@@ -438,6 +438,8 @@ pub fn table() -> Table {
         columns: Field::ALL.into_iter().map(column).collect(),
         heading: Heading::Top,
         row_height_mm: 7.0,
+        padding_horizontal_mm: PADDING_MM,
+        padding_vertical_mm: PADDING_MM,
         cap_mm: 2.5,
         outline_line_mm: 0.7,
         cell_line_mm: 0.35,
