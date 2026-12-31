@@ -72,8 +72,8 @@ fn a_blind_holes_cone_0_69_0_ran_through_the_underside_is_trimmed_when_opened() 
 /// boss's side and top. That built with the hole beside the boss, at X = 80. Then X was set to 50,
 /// where the hole runs through the boss: 0.70.0 refused the Delete Face and saved the part with its
 /// boss, 80000 + 4 · 256π - 12 · 100π. Opened, that is shown at once. The rebuild takes the boss off
-/// and keeps the hole, 80000 - 800π, says the plate came out differently and keeps the saved one,
-/// and Undo shows the rebuild.
+/// and keeps the hole, 80000 - 800π, and says that the plate is shown as rebuilt. Undo shows it as it
+/// was saved.
 #[test]
 fn a_boss_round_a_hole_0_70_0_would_not_delete_comes_off_when_opened() {
     use std::f64::consts::PI;
@@ -85,9 +85,9 @@ fn a_boss_round_a_hole_0_70_0_would_not_delete_comes_off_when_opened() {
     assert!(s.model.results.iter().any(|r| r.error.is_some()), "0.70.0 refused the Delete Face");
     assert!(rel(volume(&mut s), bossed) < 1e-6, "shown as 0.70.0 saved it: {}", volume(&mut s));
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("Plate came out differently"), "{said}");
-    assert!(rel(volume(&mut s), bossed) < 1e-6, "kept as saved: {}", volume(&mut s));
-    run(&mut s, "edit.undo", json!({}));
+    assert!(said.contains(" failed when this design was saved") && said.contains("Plate is shown as rebuilt"), "{said}");
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     assert!(rel(volume(&mut s), plain) < 1e-6, "the rebuild: {} vs {plain}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(rel(volume(&mut s), bossed) < 1e-6, "as it was saved: {}", volume(&mut s));
 }
