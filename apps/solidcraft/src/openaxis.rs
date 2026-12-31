@@ -971,7 +971,7 @@ mod tests {
 
     /// A focused app with a document open and the device-app setting on.
     fn focused_app() -> (SolveApp, Context) {
-        let mut app = SolveApp::new(solidcraft_engine::Session::default(), solidcraft_ui_egui::Services::default());
+        let mut app = SolveApp::new(solidcraft_engine_app::session(), solidcraft_ui_egui::Services::default());
         app.home.open = false;
         app.preferences.nav_bridge_enabled = true;
         let ctx = Context::default();
