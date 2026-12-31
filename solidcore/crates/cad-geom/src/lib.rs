@@ -193,6 +193,7 @@ pub mod turned_wall;
 pub mod values;
 pub mod vec_geom;
 pub mod vector;
+pub mod view_light;
 pub mod view_orientation;
 pub mod view_part;
 pub mod wide_ring;
