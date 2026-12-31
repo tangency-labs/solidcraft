@@ -353,7 +353,7 @@ impl SelInput {
     /// faces and edges (Rotate's Pivot, From, To, Point)? They are still built by hand, so their
     /// kinds tell.
     pub(crate) fn is_move_point(&self) -> bool {
-        self.accept == crate::dialogs_move::PLACEMENT_POINTS
+        matches!(self.accept, crate::dialogs_move::PLACEMENT_POINTS | crate::dialogs_move::ORIGIN_POINTS)
     }
 
     /// Give this field the role of `role`, its label, purpose and kinds together, and keep its
