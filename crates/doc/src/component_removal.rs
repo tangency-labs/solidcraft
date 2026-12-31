@@ -5,8 +5,10 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cad_values::Vec3;
+use serde_json::Value;
 use solidcraft_geom::prelude::*;
 
+use crate::motion::ContactSide;
 use crate::{DocError, Document, FeatureKind, Mat, ModelBody, Result};
 
 /// What [`Document::remove_component_tree`] removed.
@@ -612,5 +614,51 @@ impl Document {
             self.remove_configuration_joints(&removed);
         }
         joints
+    }
+
+    /// Contacts, clash reviews and named selections keep a body by the name its placement shows it
+    /// under. After placements are deleted, those on a body that went (`gone`) are marked gone, so
+    /// a placement given the same name later is not taken for it, and those on a body that now has
+    /// another name (`moved`, old name to new) follow it.
+    pub fn follow_placed_bodies(&mut self, gone: &BTreeSet<String>, moved: &BTreeMap<String, String>) {
+        let contacts = self.assembly.intended_contacts.iter_mut().flat_map(|c| [&mut c.a, &mut c.b]);
+        let review = &mut self.assembly.clash_review;
+        for side in contacts.chain(review.decisions.iter_mut().flat_map(|d| [&mut d.a, &mut d.b])) {
+            let ContactSide::Body(name) = side else { continue };
+            if let Some(new) = moved.get(name.as_str()) {
+                name.clone_from(new);
+            } else if gone.contains(name.as_str()) {
+                *side = ContactSide::GoneBody(std::mem::take(name));
+            }
+        }
+        // A saved finding must use the same side as its decision, even when the next
+        // placement takes the deleted one's name. Never move an already missing body.
+        for seen in review.findings.iter_mut().flat_map(|f| [&mut f.a, &mut f.b]).filter(|seen| !seen.gone) {
+            if let Some(new) = moved.get(&seen.body) {
+                let source = seen.source.take().unwrap_or_else(|| seen.body.clone());
+                seen.source = (source != *new).then_some(source);
+                seen.body.clone_from(new);
+            } else if gone.contains(&seen.body) {
+                seen.gone = true;
+            }
+        }
+        for item in self.named_selections.iter_mut().flat_map(|x| x.items.iter_mut()) {
+            let key = match item.get("type").and_then(Value::as_str) {
+                Some("body") => "name",
+                Some("face" | "edge") => "body",
+                _ => continue,
+            };
+            // An item already gone keeps the name it had, whichever body has it now.
+            if item.get("gone").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
+            let Some(item) = item.as_object_mut() else { continue };
+            let Some(name) = item.get(key).and_then(Value::as_str) else { continue };
+            if let Some(new) = moved.get(name) {
+                item.insert(key.into(), Value::from(new.as_str()));
+            } else if gone.contains(name) {
+                item.insert("gone".into(), Value::Bool(true));
+            }
+        }
     }
 }

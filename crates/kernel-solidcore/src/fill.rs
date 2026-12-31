@@ -179,6 +179,104 @@ pub fn patch_parts<'a>(bodies: &[&'a Body], at: &[Vec3]) -> Result<Vec<&'a Body>
     })
 }
 
+/// [`patch_edges_across`] on picks that may lie on several closed loops apart from each other: one
+/// patch for each loop, in the order of the loops' first picks (#15922). `spec`'s edges with a
+/// continuity of their own go to the loop they are on, and its crown is each loop's own; points to
+/// pass through name no loop, so with several loops they are refused. `patch` fills one loop as
+/// [`patch_edges_across`] does and `sew` sews surfaces together: the caller's own, so that the
+/// kernel that holds the bodies makes each step.
+///
+/// # Errors
+/// Those of `patch` and `sew`, and points to pass through with several loops.
+pub fn patch_loops_across_with(
+    bodies: &[&Body],
+    at: &[Vec3],
+    spec: &PatchSpec,
+    patch: impl Fn(&[&Body], &[Vec3], &PatchSpec) -> Result<(Body, PatchReport)>,
+    sew: impl Fn(&[&Body]) -> Result<Body>,
+) -> Result<Vec<(Body, PatchReport)>> {
+    // One loop first, so what is one loop to the fill stays one.
+    let refused = match patch(bodies, at, spec) {
+        Ok(made) => return Ok(vec![made]),
+        Err(refused) => refused,
+    };
+    let Some(groups) = separate_loops(bodies, at, &spec.edges, sew)? else { return Err(refused) };
+    if !spec.points.is_empty() {
+        return Err(KernelError::Invalid("points to pass through need a patch on one loop of edges: patch the other loops on their own".into()));
+    }
+    groups.into_iter().map(|(at, edges)| patch(bodies, &at, &PatchSpec { edges, ..spec.clone() })).collect()
+}
+
+/// The picks of one loop, and its edges with a continuity of their own.
+type LoopPicks = (Vec<Vec3>, Vec<(Vec3, Continuity)>);
+
+/// The picks `at` and the edges `own`, parted where their edges have no vertex in common, in the
+/// order of `at`; `None` where they are all of one piece, or a pick is on no edge (the fill then
+/// says so). An edge of `own` that no part holds goes to the first, where the fill refuses it.
+fn separate_loops(
+    bodies: &[&Body],
+    at: &[Vec3],
+    own: &[(Vec3, Continuity)],
+    sew: impl Fn(&[&Body]) -> Result<Body>,
+) -> Result<Option<Vec<LoopPicks>>> {
+    let Some(&first) = bodies.first().filter(|_| (2..=10_000).contains(&at.len()) && own.len() <= 10_000) else { return Ok(None) };
+    let sewn = match loop_owners(bodies, at) {
+        Some(owners) => {
+            let parts: Vec<&Body> = owners.iter().filter_map(|k| bodies.get(*k).copied()).collect();
+            Some(sew(&parts)?)
+        }
+        None => None,
+    };
+    let body = sewn.as_ref().unwrap_or(first);
+    body.require_brep("patch")?;
+    let record = crate::native::shared_brep_record(body)?;
+    let reach = pick_reach(body);
+    let ends = |p: Vec3| nearest_rim_edge(&record, p, reach).and_then(|(_, e)| record.edges.get(e)).map(|e| e.vertices);
+    // Each part's vertices beside its picks; a pick that touches several parts makes them one.
+    let mut parts: Vec<(Vec<u32>, LoopPicks)> = Vec::new();
+    for p in at {
+        let Some(vertices) = ends(*p) else { return Ok(None) };
+        let mut joined: Option<usize> = None;
+        let mut k = 0;
+        while k < parts.len() {
+            if !parts.get(k).is_some_and(|(v, _)| vertices.iter().any(|x| v.contains(x))) {
+                k += 1;
+                continue;
+            }
+            match joined {
+                None => {
+                    joined = Some(k);
+                    k += 1;
+                }
+                Some(to) => {
+                    let (v, (picks, _)) = parts.remove(k);
+                    if let Some((kept, (at, _))) = parts.get_mut(to) {
+                        kept.extend(v);
+                        at.extend(picks);
+                    }
+                }
+            }
+        }
+        match joined.and_then(|k| parts.get_mut(k)) {
+            Some((v, (picks, _))) => {
+                v.extend(vertices);
+                picks.push(*p);
+            }
+            None => parts.push((vertices.to_vec(), (vec![*p], Vec::new()))),
+        }
+    }
+    if parts.len() < 2 {
+        return Ok(None);
+    }
+    for (p, g) in own {
+        let k = ends(*p).and_then(|ends| parts.iter().position(|(v, _)| ends.iter().any(|x| v.contains(x)))).unwrap_or(0);
+        if let Some((_, (_, edges))) = parts.get_mut(k) {
+            edges.push((*p, *g));
+        }
+    }
+    Ok(Some(parts.into_iter().map(|(_, picks)| picks).collect()))
+}
+
 /// How far from an edge of `body` a pick may lie and still be that edge's: the features before
 /// the patch may build the edge a little away from where it was when the design was saved.
 fn pick_reach(body: &Body) -> f64 {
