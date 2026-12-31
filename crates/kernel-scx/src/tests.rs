@@ -2,8 +2,11 @@
 
 use std::f64::consts::FRAC_1_SQRT_2;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use cad_geom::det::DetMath as _;
+use scx_boolean::{BooleanError, BooleanOp};
+use scx_brep::Document;
 use solidcraft_kernel_api::history::{Change, EdgeOrigin, FaceOrigin};
 use solidcraft_kernel_api::neutral::{BodyKind, EdgeCarrier, Model, SurfaceCarrier};
 use solidcraft_kernel_api::op_values::SEAM_ANGLE;
@@ -11,7 +14,7 @@ use solidcraft_kernel_api::{
     BackendError, BoolOp, HandedOver, HeldBody, HeldKernel, HeldLoop, HeldShell, NeutralBody, Primitive, StoredBody, Vec3, watch,
 };
 
-use crate::{NAME, RELEASE, ScxBody, ScxKernel, store};
+use crate::{NAME, RELEASE, ScxBody, ScxKernel, store, with_cx};
 
 /// How far a coordinate of these bodies, tens of millimetres across, may be out by rounding.
 const ROUNDING: f64 = 1e-12;
@@ -477,6 +480,60 @@ fn cancelled_work_makes_nothing() {
         fn progress(&self, _: &'static str, _: usize, _: usize) {}
     }
     watch::watching(Arc::new(Stopped), || assert!(matches!(refused(SPHERE), BackendError::Cancelled(_))));
+}
+
+/// A cancel that comes from another thread, this long after a call began. It never answers
+/// `cancelled`, so only a kernel that asked to be told of it stops.
+struct StopsAfter(Duration);
+
+impl watch::Watch for StopsAfter {
+    fn cancelled(&self) -> bool {
+        false
+    }
+    fn on_cancel(&self, hook: &Arc<dyn Fn() + Send + Sync>) {
+        let (after, hook) = (self.0, Arc::downgrade(hook));
+        std::thread::spawn(move || {
+            std::thread::sleep(after);
+            if let Some(hook) = hook.upgrade() {
+                hook();
+            }
+        });
+    }
+    fn progress(&self, _: &'static str, _: usize, _: usize) {}
+}
+
+/// Twelve bars cut across by twelve others, 144 crossings in one call, with a cancel after a tenth
+/// of the time the whole cut takes: scx itself ends the call as cancelled, without a result. On a
+/// busy machine the cancel can come too late to find the call at work; then it is tried again.
+#[test]
+fn a_cancel_ends_a_call_that_is_under_way() {
+    const BARS: usize = 12;
+    let bars = |bar: fn(f64) -> Primitive| {
+        let join = |a: Arc<dyn HeldBody>, i: usize| ScxKernel.boolean(&*a, &*made(bar(3.0 * i as f64)), BoolOp::Union).unwrap().unwrap().unwrap();
+        let all = (1..BARS).fold(made(bar(0.0)), join);
+        assert_eq!(all.topology().unwrap().unwrap().faces.len(), 6 * BARS);
+        all
+    };
+    let rows = bars(|at| Primitive::Box { a: v(0.0, at, 0.0), b: v(36.0, at + 1.0, 1.0) });
+    let columns = bars(|at| Primitive::Box { a: v(at + 1.0, -1.0, -1.0), b: v(at + 2.0, 36.0, 2.0) });
+    // The faces the cut leaves, or whether scx says it was cancelled, and what the adapter makes of it.
+    let cut = || {
+        let mut scx_says = None;
+        let adapter_says = with_cx("cut", &Document::default(), |cx| {
+            let done = scx_boolean::boolean(ours(&*rows).brep(), ours(&*columns).brep(), BooleanOp::Subtract, cx);
+            scx_says = Some(done.map(|done| done.body.faces().len()).map_err(|e| matches!(e, BooleanError::Cancelled)));
+            Ok(())
+        });
+        (scx_says, adapter_says)
+    };
+
+    let begun = Instant::now();
+    assert_eq!(cut(), (Some(Ok(6 * BARS * (BARS + 1))), Ok(())));
+    let watch = Arc::new(StopsAfter(begun.elapsed() / 10));
+
+    let ended = (0..10).map(|_| watch::watching(watch.clone(), cut)).find(|(scx_says, _)| *scx_says == Some(Err(true)));
+    let (_, adapter_says) = ended.expect("a cancel ends the call");
+    assert!(matches!(adapter_says, Err(BackendError::Cancelled(_))), "{adapter_says:?}");
 }
 
 /// One scx release for all of it, the one a stored body is marked with.
