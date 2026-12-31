@@ -108,7 +108,7 @@ pub enum RibGrowthParam {
 pub(crate) const RIB_PULL_MESSAGE: &str = "`pull` must be X, Y, Z or a non-zero [x, y, z]";
 
 /// Read an axis with the same error message for `pull` as the command.
-fn rib_pull<'de, D: Deserializer<'de>>(d: D) -> Result<Option<AxisDir>, D::Error> {
+pub(super) fn rib_pull<'de, D: Deserializer<'de>>(d: D) -> Result<Option<AxisDir>, D::Error> {
     Option::<Value>::deserialize(d)?
         .as_ref()
         .map(crate::cmd::axis_dir_form)
@@ -321,9 +321,7 @@ fn fill_tools_schema(_: &mut SchemaGenerator) -> Schema {
     names_schema("The tool bodies whose surfaces bound the cells, by name: 1 to 64.", MAX_TOOLS)
 }
 
-/// Boundary Fill's `cells`: 1 to 1000 points, each inside one cell to fill. The handler skips an
-/// item that isn't a point and refuses the call only when none is left; the contract refuses
-/// any such item.
+/// Boundary Fill's `cells`: 1 to 1000 points, each inside one cell to fill.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FillCells(pub Vec<Value>);
 

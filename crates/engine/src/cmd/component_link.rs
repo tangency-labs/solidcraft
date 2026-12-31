@@ -21,6 +21,7 @@ use std::sync::Mutex;
 use serde_json::{Value, json};
 use solidcraft_doc::config::RowKey;
 use solidcraft_doc::ids::ObjectId;
+use solidcraft_doc::linked_face_numbers::{FaceNumbers, Numbered};
 use solidcraft_doc::{DesignLink, Document, FeatureKind, LinkedBodyProperties, MeshData, UserMaterial};
 
 use super::CommandSpec;
@@ -47,7 +48,9 @@ mod link_reads_cache;
 pub(super) use extract::extract as extract_component;
 pub(super) use extract::extract_for_split;
 pub(super) use extract::file_in_use;
+pub(super) use extract::references;
 pub(super) use extract::same_shape;
+pub(super) use extract::touched;
 pub(crate) use extract::unlinked;
 #[path = "component_link_tree.rs"]
 mod tree;
@@ -176,7 +179,8 @@ pub static COMMANDS: &[CommandSpec] = &[
          (renamed `w_2` when this design has a `w`); the component keeps its id, name, placements (all of them stay placements \
          of this one component), joints and the looks given here; links inside that design are broken the same way, so nothing \
          stays linked; the design's drawings keep their dimensions, balloons and annotations on the part's edges and \
-         faces, and warnings name a drawing with references the history doesn't build. A design that can't be read \
+         faces, and warnings name a drawing with references the history doesn't build or on a body in a subcomponent \
+         the part places more than once. A design that can't be read \
          (missing, unreadable, not allowed) or whose history can't come in keeps its \
          bodies as they are, without history, and warnings say which file and why; a STEP file or a file an importer read has \
          no history and keeps its bodies. A link that keeps the design's components is the exception: its components \
@@ -222,7 +226,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&LINKS_CONTRACT)
         .output(output_schema_for::<LinksResult>)
         .params(
-        "→ linked components: component, name, path, importer? ({format, plugin?, version?}: `step`, `kicad` (a board SolidCraft read, with no plugin) or the importer plugin that read the file; for a plugin also available (it is installed and on), installed_version (when it differs or it can't be used) and needs (which plugin and version the link needs and why it can't be used)), configuration (selected row id, omitted when following the saved source state), file (resolved), found (null when the file is on a network location not allowed, \
+        "component?: id or name (default: every linked component): only the design file this one is made in; for a component a linked design \
+         keeps, that is the file it is linked to there, at any depth, or else the design that holds it \
+         → linked components: component, name, path, importer? ({format, plugin?, version?}: `step`, `kicad` (a board SolidCraft read, with no plugin) or the importer plugin that read the file; for a plugin also available (it is installed and on), installed_version (when it differs or it can't be used) and needs (which plugin and version the link needs and why it can't be used)), configuration (selected row id, omitted when following the saved source state), file (resolved), found (null when the file is on a network location not allowed, \
          or names a device: it is not looked for), changed (whether the file is no longer what this design last read: Update Links \
          reads it again; null when not found or the link is older than this record), structure (whether the link keeps the linked \
          design's components as components inside the linked one), flexible (its flexible occurrences, by id), then host (the \
@@ -1379,6 +1385,13 @@ pub(super) fn read_left_out_bodies_with_repairs(
         warnings.extend(repair_notes);
         if changed {
             warnings.extend(feature.warnings.iter().cloned());
+            if step_file {
+                warnings.extend(features_on_numbered_faces(doc, link.feature, None).into_iter().map(|(_, on)| {
+                    format!(
+                        "{on} refers to faces of {name} by their place in its linked STEP file, which changed since this design was saved: check it"
+                    )
+                }));
+            }
             warnings.push(if step_file {
                 format!("{name}: its linked STEP file changed since this design was saved; its bodies are the new ones, and Update Links records that this design read it")
             } else {
@@ -1467,6 +1480,8 @@ pub(super) fn read_left_out_bodies_with_repairs(
                         f.complex_unit_factors = matches!(f.kind, FeatureKind::Import { records: None, .. });
                     }
                     f.link_faces = faces.into();
+                    // The version these numbers were for is not at hand to match the faces to.
+                    f.link_face_numbers = Default::default();
                     update_source_names = true;
                 }
             }
@@ -1895,7 +1910,7 @@ struct LinkReadKey {
 
 /// Bounded LRU negative cache of linked designs that deterministically failed evaluation (a
 /// failing feature or failing link-parameter override). Keyed by exact file path, file byte
-/// SHA-256, configuration, validation mode, tolerance-heal preference, and rigor policy, and only
+/// SHA-256, configuration, validation mode, tolerance-heal preference, rigor policy, and kernel, and only
 /// populated for designs with no links of their own (`doc.links.is_empty()`), so any file edit or
 /// nested link fix invalidates immediately (#27285).
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -1906,6 +1921,7 @@ struct FailedDesignKey {
     validation: solidcraft_kernel::Validation,
     heals: bool,
     follow_designs: bool,
+    made_by: solidcraft_doc::kernel_stamp::KernelKey,
 }
 
 #[derive(Clone)]
@@ -1944,6 +1960,7 @@ fn failed_design_key(
         validation,
         heals: solidcraft_kernel::heals_tolerance_defects(),
         follow_designs: solidcraft_kernel::rigor::for_design(false) == solidcraft_kernel::rigor::Rigor::Fast,
+        made_by: solidcraft_doc::kernel_stamp::KernelKey::here(),
     })
 }
 
@@ -3206,7 +3223,8 @@ fn saved_errored_feature(doc: &Document, saved: &solidcraft_doc::SavedModel, val
 /// ([`solidcraft_doc::Model::adopt_for_link_recovery`]). `None` when the file keeps no such model, one saved
 /// while its checks ran, one this build cannot take, or one with a failing feature of its own.
 fn saved_by_another_build(bytes: &[u8], validation: solidcraft_kernel::Validation) -> Option<Session> {
-    let (doc, stale) = solidcraft_io::read_design_with_stale_model(bytes)?;
+    let (mut doc, stale) = solidcraft_io::read_design_with_stale_model(bytes)?;
+    doc.runs_on = solidcraft_doc::kernel_stamp::RunsOn::as_here();
     if stale.is_unchecked() {
         return None;
     }
@@ -3215,6 +3233,7 @@ fn saved_by_another_build(bytes: &[u8], validation: solidcraft_kernel::Validatio
     part.model.results.iter().all(|r| r.error.is_none()).then_some(part)
 }
 
+/// `doc`, the design `source` holds, evaluated for the design that links it, on that one's kernel.
 fn evaluate_parsed_design(
     source: &Source,
     bytes: &[u8],
@@ -3274,10 +3293,11 @@ fn evaluate_parsed_design(
     let fresh = kept.is_none();
     #[cfg(test)]
     REUSED.with(|n| n.set(n.get() + usize::from(!fresh)));
-    let (doc, saved) = match kept {
+    let (mut doc, saved) = match kept {
         Some((doc, model, _)) => (doc, Some(model)),
         None => (doc, saved),
     };
+    doc.runs_on = solidcraft_doc::kernel_stamp::RunsOn::as_here();
     // A design in memory has no file: its own links stay as they are, as they do in the session
     // that holds it.
     let path = file.map(|f| f.display().to_string());
@@ -3310,6 +3330,8 @@ fn evaluate_parsed_design(
         to_check.retain(|note| !note.contains(super::KEPT_AS_ONE));
     }
     to_check.extend(super::kept_body::settle_linked(&mut part, bytes));
+    // Nothing here compares the part with the model an older build saved in its file.
+    to_check.extend(super::open_saved_model::picks_to_check(&part, None));
     // What to check is said at each read, so an evaluation that says it is not kept.
     if fresh
         && to_check.is_empty()
@@ -4903,8 +4925,13 @@ pub(super) fn with_before_settle_reread<T>(hook: impl FnOnce() + 'static, run: i
 /// one the link last read are read again here, as Update Links reads them. A link whose file
 /// changed, cannot be read, or has no recorded digest stays as it was, so Update Links handles it
 /// with its warnings and undo step. Neither an unsaved change nor a step to undo: the design looks
-/// as the linked designs say.
-pub(super) fn settle_old_links(s: &mut Session) {
+/// as the linked designs say. A change the open itself left unsaved (a body kept as it was saved)
+/// stays unsaved.
+///
+/// Returns a warning for the open's reply when a link could not be read. As in Update Links, the
+/// others are still settled then; but when the update as a whole fails, or is cancelled, the design
+/// is put back as it was opened. The next open tries again.
+pub(super) fn settle_old_links(s: &mut Session) -> Option<String> {
     let own = s.path.as_deref();
     let comps: Vec<u64> = s
         .doc
@@ -4924,11 +4951,67 @@ pub(super) fn settle_old_links(s: &mut Session) {
         .map(|(c, _)| *c)
         .collect();
     if comps.is_empty() || comps.len() > 10_000 {
-        return;
+        return None;
     }
-    if update_links_inner(s, &json!({"components": comps}), true).is_ok() {
-        s.mark_saved();
+    let unsaved = s.is_dirty();
+    let before = s.before_change();
+    let mut failed = Vec::new();
+    let done = update_links_inner(s, &json!({"components": comps}), true, &mut failed);
+    if solidcraft_doc::progress::cancelled() {
+        s.put_back(before);
+        return None;
     }
+    let unread: Vec<String> = match done {
+        Ok(reply) => {
+            if !unsaved {
+                s.mark_saved();
+            }
+            let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+            reply["failed"].as_array().into_iter().flatten().map(|f| format!("{}: {}", text(&f["name"]), text(&f["error"]))).collect()
+        }
+        Err(e) => {
+            let unread = unsettled_links(s, &comps, &failed, e);
+            s.put_back(before);
+            unread
+        }
+    };
+    if unread.is_empty() {
+        return None;
+    }
+    // The status line shows the message whole: a design with hundreds of such links names a few.
+    const NAMED: usize = 5;
+    let mut links = unread.iter().take(NAMED).map(String::as_str).collect::<Vec<_>>().join("; ");
+    if unread.len() > NAMED {
+        links.push_str(&format!("; … (+{})", unread.len() - NAMED));
+    }
+    Some(solidcraft_ui_text::format_with_shared_english("document.old_links_not_read", &[("links", &links)]))
+}
+
+/// Which links the failed update `e` of the links `comps` is about, each once and with the reason:
+/// those it could not read (`failed`), then the others. Read from `s` as the update left it.
+fn unsettled_links(s: &Session, comps: &[u64], failed: &[LinkFailure], e: EngineError) -> Vec<String> {
+    let why = match e {
+        // The update fails for any link of the design whose bodies can't be built, read again or not.
+        EngineError::Other(_) if s.doc.links.values().any(|l| s.model.result(l.feature).is_some_and(|r| r.error.is_some())) => {
+            return unread_or_broken_links(s, failed);
+        }
+        EngineError::BadParams { msg, .. } => msg,
+        e => e.to_string(),
+    };
+    let rest = comps.iter().filter(|c| failed.iter().all(|f| f.component != **c));
+    failed.iter().map(|f| format!("{}: {}", f.name, f.error)).chain(rest.map(|c| format!("{}: {why}", component_name(s, *c)))).collect()
+}
+
+/// The links an update could not read (`failed`), then the others whose bodies can't be built,
+/// each with the reason.
+fn unread_or_broken_links(s: &Session, failed: &[LinkFailure]) -> Vec<String> {
+    let broken = s.doc.links.iter().filter(|(c, _)| failed.iter().all(|f| f.component != **c));
+    let broken = broken.filter_map(|(c, link)| Some(format!("{}: {}", component_name(s, *c), s.model.result(link.feature)?.error.as_ref()?)));
+    failed.iter().map(|f| format!("{}: {}", f.name, f.error)).chain(broken).collect()
+}
+
+fn component_name(s: &Session, id: u64) -> String {
+    s.doc.components.iter().find(|c| c.id == id).map_or_else(|| id.to_string(), |c| c.name.clone())
 }
 
 /// Take the linked design's properties (`source`, its `metadata`, which Insert Design seeds a new
@@ -5228,7 +5311,7 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
                         return None;
                     }
                     let stored = link_target(&resolve(s.path.as_deref(), &link.path));
-                    (same_link_target(&stored, &target)
+                    (same_link_target(s.path.as_deref(), &stored, &target)
                         && link.importer.as_ref().map(|i| (&i.format, linked_options(&i.options)))
                             == importer.as_ref().map(|i| (&i.id, linked_options(&options))))
                     .then_some((id, stored))
@@ -5970,6 +6053,9 @@ struct ApplyContext<'a> {
     /// Import feature, renames): renamed here once the refresh has them.
     rename_queue: &'a mut Vec<(usize, u64, Vec<(usize, String)>)>,
     tie_queue: &'a mut Vec<(usize, String, Vec<TieNumberedJointSide>)>,
+    /// The features on a face the update changed, as (link's slot, feature, its name, what to say):
+    /// said once the model is built, unless the feature fails and says why itself (#39268).
+    face_queue: &'a mut Vec<(usize, u64, String, String)>,
     realigned_features: &'a mut std::collections::HashSet<u64>,
     post_entries: &'a mut Vec<PostRefreshEntry>,
     read_components: &'a mut Vec<u64>,
@@ -6113,12 +6199,16 @@ fn apply_evaluated_link(
     // shifts a tie-numbered face, or turns a linked face or makes it of another radius or kind (the
     // linked design may have given its name to another face), is said instead of passing unnoticed.
     let tie_before = if same { Vec::new() } else { snapshot_linked_joints_in(ctx.s, occurrences.as_ref(), comp, link.feature, true) };
-    if !same {
-        for name in numbered_references(ctx.s, occurrences.as_ref(), comp, link.feature) {
+    // A STEP file names no faces: the ones that are still there keep their numbers below.
+    let unnamed = eval.faces.iter().all(Vec::is_empty) && kept.is_none_or(|k| k.iter().all(Vec::is_empty));
+    if !same && !unnamed {
+        for name in numbered_references(ctx.s, occurrences.as_ref(), comp, link.feature, None) {
             ctx.link_warnings[slot].push(format!(
                 "{name} refers to faces of {cname} by their place in the linked file, which this update can change: check it, and pick its faces again so it follows them by name"
             ));
         }
+    }
+    if !same {
         for name in tie_numbered_origin_references(ctx.s, occurrences.as_ref(), comp, link.feature) {
             ctx.link_warnings[slot].push(format!(
                 "{name} refers to a positional tie-numbered face of {cname}, which can shift when sibling faces are added or removed: check it, and pick its face again"
@@ -6145,6 +6235,8 @@ fn apply_evaluated_link(
     }
     let built = built_link_bodies(ctx.s, link.feature);
     let import = ctx.kept_imports.last().cloned();
+    // Taken now: below, the feature gets the new file's settings.
+    let old_read = ctx.s.doc.feature(link.feature).and_then(OldLinkRead::of);
     let same_place = |old: usize, new: usize| {
         let was = built.as_ref().and_then(|(state, slots)| state.bodies.get(*slots.get(&old)?));
         let now = import.as_ref().and_then(|import| import.bodies.get(new));
@@ -6210,6 +6302,41 @@ fn apply_evaluated_link(
         // A link made before the design's face names were kept gets them here.
         f.link_faces = eval.faces.into();
     }
+    if !same && unnamed {
+        let moved = import.as_ref().and_then(|import| {
+            let was = OldLinkBodies::of(built.as_ref(), old, old_read.as_ref())?;
+            carry_face_numbers(ctx.s, link.feature, &was, old, &old_names, import)
+        });
+        if moved.is_none()
+            && let Some(f) = ctx.s.doc_mut().feature_mut(link.feature)
+        {
+            f.link_face_numbers = Default::default();
+        }
+        let by_place = format!("refers to faces of {cname} by their place in the linked file, which this update can change: check it");
+        let is_changed = format!("uses a face of {cname} that is changed or gone in the new file: check that it is still where it belongs");
+        let said = match &moved {
+            Some(moved) => vec![(Some(&moved.changed), is_changed), (Some(&moved.unmatched), by_place)],
+            None => vec![(None, by_place)],
+        };
+        let mut named = std::collections::HashSet::new();
+        for (faces, why) in said {
+            let numbers = faces.map(|faces| faces.iter().flat_map(|(_, numbers)| numbers.iter().copied()).collect());
+            for name in numbered_references(ctx.s, occurrences.as_ref(), comp, link.feature, numbers.as_ref()) {
+                ctx.link_warnings[slot].push(format!("{name} {why}"));
+            }
+            for (id, name) in features_on_numbered_faces(&ctx.s.doc, link.feature, faces.map(Vec::as_slice)) {
+                named.insert(id);
+                ctx.face_queue.push((slot, id, name, why.clone()));
+            }
+        }
+        // The edge is gone although both its faces are there: a round can find another edge of one.
+        for (id, name) in features_on_parted_faces(&ctx.s.doc, link.feature, moved.as_ref().map_or(&[], |moved| &moved.parted)) {
+            if named.insert(id) {
+                let why = format!("uses an edge of {cname} that is gone in the new file: check that it is still where it belongs");
+                ctx.face_queue.push((slot, id, name, why));
+            }
+        }
+    }
     if realigned.is_some() || (!same && old_names.is_empty()) {
         ctx.realigned_features.insert(link.feature);
     }
@@ -6250,10 +6377,12 @@ fn apply_evaluated_link(
 /// bodies, the names of their faces, the properties they inherit and, for a link that keeps its
 /// design's components, where the design has them and what it calls them.
 fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
-    update_links_inner(s, p, false)
+    update_links_inner(s, p, false, &mut Vec::new())
 }
 
-fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Result<Value> {
+/// `failed` takes the links that could not be read, for a caller that gets an error: the reply has
+/// them otherwise.
+fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool, failed: &mut Vec<LinkFailure>) -> Result<Value> {
     let cmd = "component.update_links";
     let only = match (p.get("component"), p.get("components")) {
         (Some(_), Some(_)) => return Err(bad(cmd, "give `component` or `components`, not both")),
@@ -6633,13 +6762,13 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
 
     // Phase 3: apply all mutations in exact deterministic order without refreshing inside the loop.
     let mut link_warnings: Vec<Vec<String>> = vec![Vec::new(); count];
-    let mut failed: Vec<LinkFailure> = Vec::new();
     let mut read_components: Vec<u64> = Vec::new();
     let mut kept_imports: Vec<std::sync::Arc<solidcraft_kernel::StepImport>> = Vec::new();
     let mut rebind_queue: Vec<(usize, u64, Option<std::sync::Arc<solidcraft_doc::ModelState>>)> = Vec::new();
     let mut image_queue: Vec<(u64, ImagesOnFaces)> = Vec::new();
     let mut rename_queue: Vec<(usize, u64, Vec<(usize, String)>)> = Vec::new();
     let mut tie_queue: Vec<(usize, String, Vec<TieNumberedJointSide>)> = Vec::new();
+    let mut face_queue: Vec<(usize, u64, String, String)> = Vec::new();
     let mut realigned_features: std::collections::HashSet<u64> = std::collections::HashSet::new();
     let mut post_entries: Vec<PostRefreshEntry> = Vec::new();
     let mut needs_first_refresh = false;
@@ -6739,6 +6868,7 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
                     image_queue: &mut image_queue,
                     rename_queue: &mut rename_queue,
                     tie_queue: &mut tie_queue,
+                    face_queue: &mut face_queue,
                     realigned_features: &mut realigned_features,
                     post_entries: &mut post_entries,
                     read_components: &mut read_components,
@@ -6916,6 +7046,7 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
                     image_queue: &mut image_queue,
                     rename_queue: &mut rename_queue,
                     tie_queue: &mut tie_queue,
+                    face_queue: &mut face_queue,
                     realigned_features: &mut realigned_features,
                     post_entries: &mut post_entries,
                     read_components: &mut read_components,
@@ -6929,8 +7060,8 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
         }
     }
     solidcraft_doc::progress::item(None);
-    // None could be read: nothing to take back either.
-    if post_entries.is_empty() && !failed.is_empty() {
+    // None could be read: nothing to take back either. Opening a design has each from the reply.
+    if post_entries.is_empty() && !failed.is_empty() && !only_if_unchanged {
         if let Some(paths) = failed[0].cycle.clone() {
             return Err(EngineError::LinkCycle { paths });
         }
@@ -6970,6 +7101,11 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
                 queued.iter().map(|(_, feature, before, after)| (*feature, &**before, &**after)).collect();
             for ((slot, ..), notes) in queued.iter().zip(doc.rebind_linked_faces_batch(&links)) {
                 link_warnings[*slot].extend(notes);
+            }
+            // What else names a face the part names otherwise now, though it is the same face in
+            // the same place (a feature of the part made again as it was), takes its new name.
+            for &(feature, before, after) in &links {
+                doc.follow_renamed_linked_faces(feature, before, after);
             }
             rebind_modified_doc = doc != *s.doc;
         }
@@ -7099,7 +7235,19 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
     }
 
     if let Some(e) = s.doc.links.values().find_map(|l| s.model.result(l.feature).and_then(|r| r.error.clone())) {
+        // Those it could not read are named with it, as when none could be read.
+        if !failed.is_empty() && !only_if_unchanged {
+            return Err(bad(cmd, unread_or_broken_links(s, failed).join("; ")));
+        }
         return Err(EngineError::Other(e));
+    }
+    for (slot, feature, name, why) in face_queue {
+        // A sketch attached to such a face is named already, as its attachment was renewed.
+        let attached = format!("feature {name} refers to a linked face");
+        let warnings = &mut link_warnings[slot];
+        if s.model.result(feature).is_some_and(|r| r.error.is_none()) && !warnings.iter().any(|w| w.starts_with(&attached)) {
+            warnings.push(format!("{name} {why}"));
+        }
     }
     for (slot, cname, tie_before) in tie_queue {
         link_warnings[slot].extend(tie_numbered_joint_warnings(s, &cname, &tie_before));
@@ -7147,7 +7295,7 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
         s.forget_deleted_bodies(bodies_before.difference(&now).cloned().collect());
     }
     crate::plugin::record_link_reads(s, &read_components);
-    reply(cmd, UpdateLinksResult { updated, unchanged, warnings, failed, param_warnings: Vec::new() })
+    reply(cmd, UpdateLinksResult { updated, unchanged, warnings, failed: std::mem::take(failed), param_warnings: Vec::new() })
 }
 
 /// What an Import feature's bodies are made from: its STEP text and its records.
@@ -7352,14 +7500,291 @@ fn part_within(s: &Session, index: Option<&OccurrenceComponents>, part: u64, com
     }
 }
 
+/// How a design read the version of a linked file it holds.
+struct OldLinkRead {
+    body_index: Option<usize>,
+    mode: solidcraft_kernel::StepReadMode,
+    tree: Vec<solidcraft_kernel::StepNode>,
+}
+
+impl OldLinkRead {
+    fn of(f: &solidcraft_doc::Feature) -> Option<Self> {
+        match &f.kind {
+            FeatureKind::Import { body_index, components, .. } => {
+                Some(Self { body_index: *body_index, mode: f.step_read_mode(), tree: components.clone() })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The bodies the last version of a linked file made, to match the faces of the new version to.
+enum OldLinkBodies<'a> {
+    /// The model has them.
+    Built(&'a solidcraft_doc::ModelState, &'a std::collections::HashMap<usize, usize>),
+    /// The model has none now (the Import is suppressed, say): read from what the design holds.
+    Read(std::sync::Arc<solidcraft_kernel::StepImport>),
+}
+
+impl<'a> OldLinkBodies<'a> {
+    fn of(
+        built: Option<&'a (std::sync::Arc<solidcraft_doc::ModelState>, std::collections::HashMap<usize, usize>)>,
+        old: &ImportSource,
+        read: Option<&OldLinkRead>,
+    ) -> Option<Self> {
+        if let Some((state, slots)) = built {
+            return Some(Self::Built(state, slots));
+        }
+        match &old.1 {
+            Some(records) => solidcraft_kernel::records_import_shared(records).ok(),
+            None if old.0.is_empty() => None,
+            None => {
+                let read = read?;
+                solidcraft_kernel::step_import_of_design(&old.0, None, read.body_index, read.mode, &read.tree).ok()
+            }
+        }
+        .map(Self::Read)
+    }
+
+    /// The places in the file of the bodies it made, in order.
+    fn slots(&self) -> Vec<usize> {
+        match self {
+            Self::Built(_, slots) => {
+                let mut slots: Vec<usize> = slots.keys().copied().collect();
+                slots.sort_unstable();
+                slots
+            }
+            Self::Read(import) => (0..import.bodies.len()).collect(),
+        }
+    }
+
+    /// The body at `slot` in the file, and the number each of its faces goes by.
+    fn body(&self, slot: usize, was: &FaceNumbers, feature: u64) -> Option<Numbered<'_>> {
+        match self {
+            Self::Built(state, slots) => {
+                let body = state.bodies.get(*slots.get(&slot)?)?;
+                let names = solidcraft_doc::naming::face_names(body);
+                let (face, within) = (format!("F{feature}:face:"), format!("F{feature}:within:"));
+                let numbers = names.iter().map(|n| n.strip_prefix(&face).or_else(|| n.strip_prefix(&within))?.parse().ok()).collect();
+                Some(Numbered { body: &body.body, numbers, within: names.iter().any(|n| n.starts_with(&within)) })
+            }
+            Self::Read(import) => {
+                let read = import.bodies.get(slot)?;
+                let listed = read.face_numbers.as_deref();
+                let numbers = (0..read.body.face_count()).map(|k| Some(was.number(listed, k))).collect();
+                Some(Numbered { body: &read.body, numbers, within: listed.is_some() })
+            }
+        }
+    }
+}
+
+/// Faces of a linked file by body name and number.
+type NumberedFaces = Vec<(String, Vec<usize>)>;
+
+/// What [`carry_face_numbers`] could not leave as it was.
+#[derive(Default)]
+struct MovedFaces {
+    /// The faces that are not the ones they were, or are gone.
+    changed: NumberedFaces,
+    /// The faces of the bodies whose faces could not be matched: they go by their place again.
+    unmatched: NumberedFaces,
+    /// The faces that shared an edge and are both still there without one, in pairs by body name.
+    parted: Vec<(String, Vec<(usize, usize)>)>,
+}
+
+/// Give the faces of `import`, the new version of Import `feature`'s linked file, the numbers the
+/// same faces had in the version before, `source` ([`solidcraft_doc::linked_face_numbers`]). A
+/// body is the one that keeps its name of `old_names`; one the file renamed is the one its faces
+/// lie on, or the only one left. `None` when no faces could be matched.
+fn carry_face_numbers(
+    s: &mut Session,
+    feature: u64,
+    was: &OldLinkBodies<'_>,
+    source: &ImportSource,
+    old_names: &[String],
+    import: &solidcraft_kernel::StepImport,
+) -> Option<MovedFaces> {
+    use solidcraft_doc::linked_face_numbers::{Carried, LinkedFaceNumbers, carry, file_digest};
+    let f = s.doc.feature(feature)?;
+    // Numbers saved beside another version of the file say nothing about this one.
+    let held = if f.link_face_numbers.is_empty() { &[][..] } else { f.link_face_numbers.for_file(&file_digest(&source.0, source.1.as_deref())?) };
+    let unmoved = FaceNumbers::default();
+    let slots: std::collections::HashMap<&str, usize> =
+        old_names.iter().enumerate().rev().filter(|(_, n)| !n.is_empty()).map(|(k, n)| (n.as_str(), k)).collect();
+    let mut partner: Vec<Option<usize>> = (0..import.bodies.len())
+        .map(|k| if old_names.is_empty() { Some(k) } else { f.body_names.get(k).and_then(|n| slots.get(n.as_str()).copied()) })
+        .collect();
+    let old_body = |slot: usize| was.body(slot, held.get(slot).unwrap_or(&unmoved), feature);
+    // `None`: stopped part way. `Some(None)`: the faces can't be matched.
+    let carried_on = |pairs: &[(usize, usize)]| -> Option<Vec<Option<Carried>>> {
+        solidcraft_kernel::map_on_threads(pairs, 16, |(k, old)| {
+            let new = import.bodies.get(*k)?;
+            carry(&old_body(*old)?, held.get(*old).unwrap_or(&unmoved), &new.body, new.face_numbers.as_deref())
+        })
+        .into_iter()
+        .collect()
+    };
+    // The bodies a name does not settle: each goes with the one that shares the most faces with it.
+    let taken: std::collections::HashSet<usize> = partner.iter().flatten().copied().collect();
+    let mut gone: Vec<usize> = was.slots().into_iter().filter(|slot| !taken.contains(slot)).collect();
+    let is_left = |partner: &[Option<usize>]| -> Vec<usize> { (0..partner.len()).filter(|k| partner[*k].is_none()).collect() };
+    let left = is_left(&partner);
+    let mut near = Vec::new();
+    for old in &gone {
+        let Some(Numbered { body, .. }) = old_body(*old) else { continue };
+        near.extend(left.iter().filter(|k| import.bodies.get(**k).is_some_and(|new| same_place(body, &new.body))).map(|k| (*k, *old)));
+    }
+    let kept: Vec<((usize, usize), usize)> = near
+        .iter()
+        .copied()
+        .zip(carried_on(&near)?)
+        .filter_map(|(pair, carried)| {
+            let numbered = old_body(pair.1)?.numbers.iter().flatten().count();
+            Some((pair, numbered.saturating_sub(carried?.changed.len()))).filter(|(_, kept)| *kept > 0)
+        })
+        .collect();
+    for ((k, old), score) in &kept {
+        let best = kept.iter().all(|((other_k, other_old), other)| (other_k == k) == (other_old == old) || other < score);
+        if best {
+            partner[*k] = Some(*old);
+            gone.retain(|slot| slot != old);
+        }
+    }
+    if let ([k], [old]) = (is_left(&partner).as_slice(), gone.as_slice()) {
+        partner[*k] = Some(*old);
+        gone.clear();
+    }
+
+    let mut moved = MovedFaces::default();
+    let old_name = |slot: usize| old_names.get(slot).cloned().unwrap_or_default();
+    let mut first_free = 0;
+    for slot in was.slots() {
+        let Some(Numbered { numbers: by_face, .. }) = old_body(slot) else { continue };
+        let numbers: Vec<usize> = by_face.into_iter().flatten().collect();
+        let next = held.get(slot).map_or(0, |numbers| numbers.next);
+        first_free = numbers.iter().map(|n| n.saturating_add(1)).fold(next.max(first_free), usize::max);
+        if gone.contains(&slot) {
+            moved.changed.push((old_name(slot), numbers));
+        }
+    }
+    let pairs: Vec<(usize, usize)> = partner.iter().enumerate().filter_map(|(k, old)| Some((k, (*old)?))).collect();
+    let mut carried: std::collections::HashMap<usize, Option<Carried>> = pairs.iter().map(|(k, _)| *k).zip(carried_on(&pairs)?).collect();
+    let mut numbers = Vec::with_capacity(partner.len());
+    for (k, old) in partner.iter().enumerate() {
+        let Some((old, Numbered { numbers: by_face, .. })) = old.and_then(|old| Some((old, old_body(old)?))) else {
+            // A body no version had. What named a face of one that is gone must not find it here.
+            let count = import.bodies.get(k).map_or(0, |b| b.body.face_count());
+            numbers.push(if gone.is_empty() { FaceNumbers::default() } else { FaceNumbers::fresh(count, first_free) });
+            continue;
+        };
+        let (faces, list) = match carried.remove(&k).flatten() {
+            Some(carried) => {
+                numbers.push(carried.numbers);
+                if !carried.parted.is_empty() {
+                    let (name, before) = (f.body_names.get(k).cloned().unwrap_or_default(), old_name(old));
+                    if before != name {
+                        moved.parted.push((before, carried.parted.clone()));
+                    }
+                    moved.parted.push((name, carried.parted));
+                }
+                (carried.changed, &mut moved.changed)
+            }
+            None => {
+                numbers.push(held.get(old).cloned().unwrap_or_default());
+                (by_face.into_iter().flatten().collect(), &mut moved.unmatched)
+            }
+        };
+        if !faces.is_empty() {
+            let (name, before) = (f.body_names.get(k).cloned().unwrap_or_default(), old_name(old));
+            if before != name {
+                list.push((before, faces.clone()));
+            }
+            list.push((name, faces));
+        }
+    }
+    let numbers = if numbers.iter().all(|n| *n == unmoved) {
+        LinkedFaceNumbers::default()
+    } else {
+        let FeatureKind::Import { step, records, .. } = &f.kind else { return None };
+        LinkedFaceNumbers { file: file_digest(step, records.as_deref())?, bodies: numbers }
+    };
+    if f.link_face_numbers != numbers
+        && let Some(f) = s.doc_mut().feature_mut(feature)
+    {
+        f.link_face_numbers = numbers;
+    }
+    Some(moved)
+}
+
+/// The numbers of the faces of Import `feature` that `text` names (`F<feature>:face:<k>`, or
+/// `F<feature>:within:<k>` for one of a hollow, alone or within the name of an edge or a piece).
+fn face_numbers_in(text: &str, feature: u64) -> impl Iterator<Item = usize> + '_ {
+    let stems = [format!("F{feature}:face:"), format!("F{feature}:within:")];
+    let at: Vec<(usize, usize)> = stems.iter().flat_map(|stem| text.match_indices(stem).map(|(at, stem)| (at, stem.len()))).collect();
+    at.into_iter().filter_map(move |(at, stem)| {
+        // `BF2:face:1` is a face of the body `BF2`.
+        let whole = !text.get(..at)?.ends_with(|c: char| c.is_alphanumeric());
+        let rest = text.get(at + stem..)?;
+        let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+        rest.get(..digits)?.parse().ok().filter(|_| whole)
+    })
+}
+
+/// The features of `doc` that name a face of Import `feature` by its number: one of the numbers
+/// `changed` gives by body, or any when it is `None`. A feature limited to other bodies is left out.
+fn features_on_numbered_faces(doc: &Document, feature: u64, changed: Option<&[(String, Vec<usize>)]>) -> Vec<(u64, String)> {
+    if changed.is_some_and(<[_]>::is_empty) {
+        return Vec::new();
+    }
+    doc.features
+        .iter()
+        .filter(|f| f.id != feature && !matches!(f.kind, FeatureKind::Import { .. } | FeatureKind::MeshImport { .. }))
+        .filter(|f| {
+            let Ok(text) = serde_json::to_string(f) else { return false };
+            face_numbers_in(&text, feature).any(|number| {
+                changed.is_none_or(|changed| {
+                    changed
+                        .iter()
+                        .any(|(body, numbers)| numbers.contains(&number) && (f.participants.is_empty() || f.participants.iter().any(|p| p == body)))
+                })
+            })
+        })
+        .map(|f| (f.id, f.name.clone()))
+        .collect()
+}
+
+/// The features of `doc` that name an edge of Import `feature` by the numbers of its two faces,
+/// one of the pairs `parted` gives by body. A feature limited to other bodies is left out.
+fn features_on_parted_faces(doc: &Document, feature: u64, parted: &[(String, Vec<(usize, usize)>)]) -> Vec<(u64, String)> {
+    if parted.is_empty() {
+        return Vec::new();
+    }
+    let names_one = |f: &solidcraft_doc::Feature| {
+        let Ok(text) = serde_json::to_string(f) else { return false };
+        text.split('"').filter(|name| name.contains('|')).any(|edge| {
+            let faces: Vec<usize> = face_numbers_in(edge, feature).collect();
+            parted.iter().any(|(body, pairs)| {
+                (f.participants.is_empty() || f.participants.iter().any(|p| p == body))
+                    && pairs.iter().any(|(a, b)| faces.contains(a) && faces.contains(b))
+            })
+        })
+    };
+    doc.features.iter().filter(|f| f.id != feature && names_one(f)).map(|f| (f.id, f.name.clone())).collect()
+}
+
 /// The joints and joint origins on occurrences of `comp` that name its linked faces by their
-/// place in the file (`F<feature>:face:<k>`, made before the design's own names were kept), which
-/// an update can give to another face.
-fn numbered_references(s: &Session, index: Option<&OccurrenceComponents>, comp: u64, feature: u64) -> Vec<String> {
-    let numbered = format!("F{feature}:face:");
+/// number ([`face_numbers_in`]): one of `numbers`, or any when it is `None`. An update can give
+/// the number to another face.
+fn numbered_references(
+    s: &Session,
+    index: Option<&OccurrenceComponents>,
+    comp: u64,
+    feature: u64,
+    numbers: Option<&std::collections::BTreeSet<usize>>,
+) -> Vec<String> {
     let on = |o: &solidcraft_doc::joints::JointOrigin| {
         part_within(s, index, o.part(), comp)
-            && o.snap.face_names().iter().any(|n| n.trim_start_matches(solidcraft_doc::naming::LEGACY_MARK).starts_with(&numbered))
+            && o.snap.face_names().iter().any(|n| face_numbers_in(n, feature).any(|k| numbers.is_none_or(|numbers| numbers.contains(&k))))
     };
     let joints = s.doc.assembly.joints.iter().filter(|j| on(&j.a) || on(&j.b)).map(|j| format!("joint {}", j.name));
     let origins = s.doc.assembly.origins.iter().filter(|o| on(&o.origin)).map(|o| format!("joint origin {}", o.name));
@@ -8174,6 +8599,7 @@ fn remove_stale_body_properties(doc: &mut Document, feature: u64, removed: &[Str
     doc.identification.bodies.retain(|name, _| !stale.contains(name.as_str()));
     doc.appearances.faces.retain(|face| !stale.contains(face.body.as_str()));
     doc.collision_shapes.retain(|name, _| !stale.contains(name.as_str()));
+    doc.body_visual_styles.retain(|name, _| !stale.contains(name.as_str()));
     doc.massless_bodies.retain(|name| !stale.contains(name.as_str()));
     doc.body_masses.retain(|name, _| !stale.contains(name.as_str()));
     doc.print_faces.retain(|name, _| !stale.contains(name.as_str()));
@@ -8826,7 +9252,8 @@ fn relink_placement(
     // is there stays as it is. The placement comes rigid unless asked for flexible: the joints
     // and the pose it had for itself were its old design's.
     let there = s.doc.links.values().any(|other| {
-        selected_configuration(other) == configuration && same_link_target(&link_target(&resolve(s.path.as_deref(), &other.path)), &link_target(file))
+        selected_configuration(other) == configuration
+            && same_link_target(s.path.as_deref(), &link_target(&resolve(s.path.as_deref(), &other.path)), &link_target(file))
     });
     let mut insert = json!({
         "path": given, "parent": parent, "reuse": true,
@@ -9280,6 +9707,10 @@ fn take_design(
         f.kind = sf.kind;
         f.complex_unit_factors = matches!(f.kind, FeatureKind::Import { records: None, .. });
         f.link_faces = faces.into();
+        if geometry_changed {
+            // Another design's faces: the numbers were for the ones before.
+            f.link_face_numbers = Default::default();
+        }
     }
     warnings.extend(lost_body_overrides(&s.doc, link.feature, &removed, &other_bodies, &names_before, &link.inherited));
     remove_stale_body_properties(s.doc_mut(), link.feature, &removed, &other_bodies);
@@ -9476,16 +9907,125 @@ enum ListEntry {
     },
 }
 
+/// How many linked designs one inside the other `component.links` follows to a component's file.
+const MAX_NESTED_LINKS: usize = 64;
+
+/// The design file that `component`, which the link of `keeper` keeps for one of its design's own
+/// components, is made in: the file it is linked to in that design or in one further down, or
+/// else the design that holds it. The designs on the way are read for their links alone. A file
+/// on the way that may not or can't be read is an error; the last one is only looked for.
+fn nested_link(s: &Session, component: u64, keeper: u64) -> Result<LinkInfo> {
+    let kept_for = |components: &std::collections::BTreeMap<u64, u64>, here: u64| components.iter().find(|(_, c)| **c == here).map(|(id, _)| *id);
+    let own = s.path.as_deref();
+    let name = s.doc.components.iter().find(|c| c.id == component).map(|c| c.name.clone());
+    let link = s.doc.links.get(&keeper).ok_or_else(|| bad("component.links", format!("component {keeper} is no longer linked")))?;
+    // The component's id in the design at `path`, a link of the design at `from`.
+    let mut there = link.tree.as_ref().filter(|_| link.is_design()).and_then(|tree| kept_for(&tree.components, component));
+    let mut from = own.map(str::to_string);
+    let mut path = link.path.clone();
+    let mut structure = true;
+    let mut configuration = link.configuration;
+    let importer = link_source(s, link);
+    let mut depth = 0;
+    while let Some(id) = there
+        && !path.is_empty()
+    {
+        depth += 1;
+        if depth > MAX_NESTED_LINKS {
+            return Err(EngineError::Other(format!(
+                "more than {MAX_NESTED_LINKS} linked designs, one inside the other: the last one read is {path}"
+            )));
+        }
+        let file = resolve(from.as_deref(), &path);
+        let shown = file.to_string_lossy().into_owned();
+        if let (_, Some(why), _) = link_stat(&file, from.as_deref()) {
+            return Err(EngineError::Other(why.reason));
+        }
+        let mut links =
+            solidcraft_io::read_design_linked_components_file(&shown, from.as_deref()).map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
+        links.retain(|_, link| link.design && !link.path.is_empty());
+        if let Some(linked) = links.remove(&id) {
+            (path, structure, configuration, there) = (linked.path, linked.components.is_some(), linked.configuration, None);
+        } else if let Some((linked, inside)) =
+            links.into_values().find_map(|link| link.components.as_ref().and_then(|c| kept_for(c, id)).map(|inside| (link, inside)))
+        {
+            (path, configuration, there) = (linked.path, linked.configuration, Some(inside));
+        } else {
+            break;
+        }
+        from = Some(shown);
+    }
+    let from = from.as_deref();
+    let file = resolve(from, &path);
+    let shown = file.to_string_lossy().into_owned();
+    if path.is_empty() {
+        return Err(EngineError::Other("the linked design that holds this component has no file".into()));
+    }
+    let kept = stored(own, &file);
+    Ok(match link_refusal(from, &path) {
+        Some(solidcraft_io::vfs::Remote::Network(host)) => LinkInfo::Network {
+            component,
+            configuration,
+            importer,
+            name,
+            path: kept,
+            file: shown,
+            found: None,
+            state: LinkState::NotAllowed,
+            reason: format!("on the network location \\\\{host}, which is not allowed"),
+            host,
+        },
+        Some(solidcraft_io::vfs::Remote::Device) => LinkInfo::Device {
+            component,
+            configuration,
+            importer,
+            name,
+            path: kept,
+            file: shown,
+            found: None,
+            state: LinkState::Unreadable,
+            reason: "names a device, not a file".into(),
+        },
+        None => {
+            let (found, why, _) = link_stat(&file, from);
+            let (state, reason) = why.map(|why| (why.state, why.reason)).unzip();
+            LinkInfo::Looked {
+                component,
+                configuration,
+                importer,
+                name,
+                path: kept,
+                file: shown,
+                found,
+                changed: None,
+                structure,
+                flexible: Vec::new(),
+                state,
+                reason,
+            }
+        }
+    })
+}
+
 /// `component.links`: every linked component with its design file, whether the file is there and
-/// still what this design last read, and how the link keeps the design.
-fn list_links(s: &mut Session, _p: &Value) -> Result<Value> {
+/// still what this design last read, and how the link keeps the design. With `component`, the
+/// design file of that one alone ([`nested_link`] for one a linked design keeps).
+fn list_links(s: &mut Session, p: &Value) -> Result<Value> {
+    let only = p.get("component").map(|_| component_key(s, p, "component", "component.links")).transpose()?;
+    if let Some(component) = only
+        && !s.doc.links.contains_key(&component)
+        && let Some(keeper) = s.doc.link_keeping_component(component)
+    {
+        let links = vec![nested_link(s, component, keeper)?];
+        return reply("component.links", LinksResult { links, param_warnings: Vec::new() });
+    }
     let own = s.path.as_deref();
     let comp_names: std::collections::HashMap<u64, String> = s.doc.components.iter().map(|c| (c.id, c.name.clone())).collect();
     let mut entries: Vec<ListEntry> = Vec::with_capacity(s.doc.links.len());
     let mut unique_shown: Vec<String> = Vec::new();
     let mut seen_shown = std::collections::HashSet::new();
 
-    for (&c, l) in &s.doc.links {
+    for (&c, l) in s.doc.links.iter().filter(|(c, _)| only.is_none_or(|only| only == **c)) {
         let name = comp_names.get(&c).cloned();
         // A design that came from this session has no file: it is not looked for.
         if l.path.is_empty() {
@@ -9765,7 +10305,11 @@ fn list_links(s: &mut Session, _p: &Value) -> Result<Value> {
             }
         })
         .collect();
-    s.last_link_stamps = recorded_stamps;
+    if only.is_some() {
+        s.last_link_stamps.append(&mut recorded_stamps);
+    } else {
+        s.last_link_stamps = recorded_stamps;
+    }
     for (component, path, digest, read) in observations {
         crate::plugin::record_link_change(s, component, path, digest, read);
     }
@@ -11497,6 +12041,113 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A feature of a linked part deleted and made again as it was: after Update Links what this
+    /// design put on its faces and edges finds them where they were, as its joints do (#43702): a
+    /// fillet on the boss's rim, a sketch on its top, a hole in it and an extrude up to it, its rim
+    /// projected into a sketch, a drawing's dimension of its foot. Made again 5 mm taller, its top
+    /// and its wall are not those faces any more: those references are lost, as before, and Undo
+    /// brings them back.
+    #[test]
+    fn references_stay_on_a_linked_feature_made_again_as_it_was() {
+        use std::f64::consts::PI;
+        let dir = std::env::temp_dir().join(format!("solidcraft-link-remade-references-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("base.sc");
+        let boss = |s: &mut Session, height: f64| {
+            run(s, "solid.cylinder", json!({"radius": 8, "height": height, "base": [30, 20, 10], "operation": "join", "name": "Boss"}));
+        };
+        let mut part = Session::default();
+        run(&mut part, "solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+        boss(&mut part, 20.0);
+        run(&mut part, "file.save", json!({"path": path}));
+
+        let mut s = Session::default();
+        let comp = run(&mut s, "component.insert_design", json!({"path": path, "name": "Base"}))["component"].as_u64().unwrap();
+        let occurrence = s.doc.occurrences.iter().find(|o| o.component == comp).unwrap().id;
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 40, "name": "Rim"}));
+        run(&mut s, "sketch.project", json!({"refs": {"edge": [38, 20, 30]}}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Rim", "distance": 5, "operation": "new", "body_name": "Disc"}));
+        run(&mut s, "sketch.create", json!({"plane": {"face": [30, 20, 30]}, "project_edges": true, "name": "OnTop"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [30, 25], "radius": 1}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "OnTop", "distance": 2, "operation": "new", "body_name": "Knob"}));
+        let fillet = run(&mut s, "solid.fillet", json!({"edges": [[38, 20, 30]], "radius": 1}))["feature"].as_u64().unwrap();
+        let hole = run(&mut s, "solid.hole", json!({"position": [30, 20, 30], "diameter": 6, "depth": 5}))["feature"].as_u64().unwrap();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 50, "name": "Above"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [35, 20], "radius": 1}));
+        run(&mut s, "sketch.finish", json!({}));
+        let to = json!({"sketch": "Above", "to": [35, 20, 30], "direction": "negative", "operation": "new", "body_name": "Post"});
+        run(&mut s, "solid.extrude", to);
+        run(&mut s, "drawing.create", json!({"name": "Drawing"}));
+        run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1"}));
+        let foot = json!({"view": "Top", "kind": {"radial": {"edge": {"point": [38, 20, 10], "path": [occurrence]}, "diameter": true}}});
+        run(&mut s, "drawing.dimension.add", foot);
+        run(&mut s, "drawing.close", json!({}));
+
+        // The plate and boss (24000 + 1280 pi), less the hole (pi 3 x 3 x 5) and what the fillet
+        // takes from the rim: its section, a 1 mm square less a quarter disc (1 - pi / 4), turned
+        // about the axis at its centroid, 2 / (3 (4 - pi)) out from the round's centre at 7 mm.
+        let rounded = 2.0 * PI * (7.0 + 2.0 / (3.0 * (4.0 - PI))) * (1.0 - PI / 4.0);
+        let plate = 24000.0 + 1280.0 * PI - 45.0 * PI - rounded;
+        // The rim's disc, 5 mm thick, the knob of radius 1 and 2 mm on the top, and the post of
+        // radius 1 from 50 down to the top at 30.
+        let expected = [("Disc", 320.0 * PI), ("Knob", 2.0 * PI), ("Plate", plate), ("Post", 20.0 * PI)];
+        let volumes = |s: &mut Session| -> Vec<(String, f64)> {
+            let m = run(s, "inspect.measure", json!({}));
+            let mut all: Vec<_> =
+                m["bodies"].as_array().unwrap().iter().map(|b| (b["name"].as_str().unwrap().to_owned(), b["volume_mm3"].as_f64().unwrap())).collect();
+            all.sort_by(|a, b| a.0.cmp(&b.0));
+            all
+        };
+        let check = |got: &[(String, f64)], case: &str| {
+            assert_eq!(got.len(), expected.len(), "{case}: {got:?}");
+            for ((name, v), (want, w)) in got.iter().zip(expected) {
+                assert_eq!(name, want, "{case}: {got:?}");
+                assert!((v - w).abs() <= 1e-6 * w, "{case}: {name} is {v}, not {w}");
+            }
+        };
+        let lost = |s: &mut Session| {
+            run(s, "drawing.open", json!({"drawing": "Drawing"}));
+            let out = run(s, "drawing.check", json!({}));
+            run(s, "drawing.close", json!({}));
+            out["findings"].as_array().into_iter().flatten().filter(|f| f["kind"] == "lost").count()
+        };
+        let failing = |s: &Session| -> Vec<String> { s.model.results.iter().filter(|r| r.error.is_some()).map(|r| r.name.clone()).collect() };
+        check(&volumes(&mut s), "before");
+        assert_eq!(lost(&mut s), 0, "before");
+        let rim = s.doc.feature(fillet).unwrap().edge_names.clone();
+        // A label may read like a face's name without being one: the hole called after its face.
+        let top = s.doc.feature(hole).unwrap().face_names[0].clone();
+        run(&mut s, "timeline.rename", json!({"feature": hole, "name": top}));
+
+        run(&mut part, "timeline.delete", json!({"feature": "Boss"}));
+        boss(&mut part, 20.0);
+        run(&mut part, "file.save", json!({}));
+        let update = run(&mut s, "component.update_links", json!({}));
+        assert_eq!(update["updated"], json!(["Base"]), "{update}");
+        assert_eq!(update["warnings"], json!([]), "{update}");
+        assert_ne!(s.doc.feature(fillet).unwrap().edge_names, rim, "the boss made again has the old face names: this tests nothing");
+        assert_ne!(s.doc.feature(hole).unwrap().face_names[0], top, "the hole's face has its new name");
+        assert_eq!(s.doc.feature(hole).unwrap().name, top, "the hole keeps the name it was given");
+        assert_eq!(failing(&s), Vec::<String>::new());
+        check(&volumes(&mut s), "made again as it was");
+        assert_eq!(lost(&mut s), 0, "made again as it was");
+
+        run(&mut part, "timeline.delete", json!({"feature": "Boss"}));
+        boss(&mut part, 25.0);
+        run(&mut part, "file.save", json!({}));
+        run(&mut s, "component.update_links", json!({}));
+        assert_eq!(failing(&s), ["Rim", "Extrude1", "OnTop", "Extrude2", "Fillet1", top.as_str(), "Extrude3"], "taller");
+        assert_eq!(lost(&mut s), 1, "taller");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(failing(&s), Vec::<String>::new());
+        check(&volumes(&mut s), "undone");
+        assert_eq!(lost(&mut s), 0, "undone");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A sketch on a feature of a linked part stays too when that feature is deleted and made again as
     /// it was: the outline it projected from the face takes the face's new name with its plane, so
     /// the sketch and what is extruded from it are as they were (#43684). Also when the part changed
@@ -11562,11 +12213,85 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Two sketches on one face of a linked feature, one with a dimension to its outline, both stay
-    /// when the feature is made again as it was. When a slot then cuts the face in two, an extruded
-    /// outline is the piece the sketch was put on, never the other one (#43684).
+    /// An outline drawn from a linked face never goes to the face beside it: where another one of the
+    /// same plane has come under the place that was picked, or the face has become another size, the
+    /// outline is lost and says so, as in 0.77.0, and what is extruded from it is not built (#43684).
     #[test]
-    fn sketches_take_the_outline_of_their_own_piece_of_a_linked_feature_made_again() {
+    fn an_outline_does_not_go_to_the_face_that_took_the_place_of_its_own() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-link-outline-beside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Two bosses of one height, by where each starts and how wide it is.
+        let bosses = |s: &mut Session, at: [(f64, f64); 2]| {
+            for (k, (x, width)) in at.into_iter().enumerate() {
+                let boss =
+                    json!({"length": width, "width": 10, "height": 10, "corner": [x, 10, 10], "operation": "join", "name": format!("Boss {k}")});
+                run(s, "solid.box", boss);
+            }
+        };
+        // Beside the pick, through the boss the sketch is on.
+        let hole = |s: &mut Session| {
+            run(s, "solid.cylinder", json!({"radius": 1, "height": 40, "base": [22, 12, -5], "operation": "cut", "name": "Hole"}));
+        };
+        let made = [(20.0, 10.0), (40.0, 14.0)];
+        for (case, again, [holed, holed_again], stays) in [
+            ("as they were", made, [false, false], true),
+            ("with its hole as it was", made, [true, true], true),
+            ("the other one under the pick", [(2.0, 10.0), (18.0, 14.0)], [false, false], false),
+            ("a wider one", [(18.0, 14.0), (40.0, 14.0)], [false, false], false),
+            ("a narrower one inside its place", [(22.0, 6.0), (40.0, 14.0)], [false, false], false),
+            ("its hole gone", made, [true, false], false),
+            ("a hole added", made, [false, true], false),
+        ] {
+            let path = dir.join(format!("{}.sc", case.replace(' ', "-")));
+            let mut part = Session::default();
+            run(&mut part, "solid.box", json!({"length": 60, "width": 30, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+            bosses(&mut part, made);
+            if holed {
+                hole(&mut part);
+            }
+            run(&mut part, "file.save", json!({"path": path}));
+
+            let mut s = Session::default();
+            run(&mut s, "component.insert_design", json!({"path": path, "name": "Base"}));
+            run(&mut s, "sketch.create", json!({"plane": {"face": [25, 15, 20]}, "name": "Outline"}));
+            run(&mut s, "sketch.finish", json!({}));
+            let extrude =
+                run(&mut s, "solid.extrude", json!({"sketch": "Outline", "distance": 3, "operation": "new_body"}))["feature"].as_u64().unwrap();
+            let volume = |s: &Session| {
+                let state = s.model.state();
+                state.bodies.iter().find(|b| b.feature == extrude).map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume)
+            };
+            let before = volume(&s).unwrap();
+            assert!(holed || (before - 300.0).abs() < 1e-6, "{case}: 10 x 10 x 3 as it is made, not {before}");
+
+            if holed {
+                run(&mut part, "timeline.delete", json!({"feature": "Hole"}));
+            }
+            run(&mut part, "timeline.delete", json!({"feature": "Boss 1"}));
+            run(&mut part, "timeline.delete", json!({"feature": "Boss 0"}));
+            bosses(&mut part, again);
+            if holed_again {
+                hole(&mut part);
+            }
+            run(&mut part, "file.save", json!({}));
+            let update = run(&mut s, "component.update_links", json!({}));
+            if stays {
+                assert!((volume(&s).unwrap() - before).abs() < 1e-6, "{case}: {update}");
+                assert_eq!(update["warnings"], json!([]), "{case}");
+            } else {
+                assert_eq!(volume(&s), None, "{case}: built on another face");
+                assert!(update["warnings"].to_string().contains("is lost"), "{case}: {update}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two sketches on one face of a linked feature, one with a dimension to its outline, both stay
+    /// when the feature is made again as it was. When a slot also cuts the face in two in one update,
+    /// neither piece is the face the outline was: it is lost and says so, as in 0.77.0 (#43684).
+    #[test]
+    fn sketches_keep_the_outline_of_a_linked_feature_made_again_until_it_is_cut() {
         use cad_values::Vec3;
 
         let dir = std::env::temp_dir().join(format!("solidcraft-link-remade-outline-{}", std::process::id()));
@@ -11620,8 +12345,10 @@ mod tests {
         let slot = json!({"length": 30, "width": 4, "height": 5, "corner": [15, 18, 16], "operation": "cut", "name": "Slot"});
         run(&mut part, "solid.box", slot);
         run(&mut part, "file.save", json!({}));
-        run(&mut s, "component.update_links", json!({}));
-        same(bounds(&s, outline, "cut in two"), [Vec3::new(22.0, 22.0, 20.0), Vec3::new(38.0, 28.0, 23.0)], "cut in two");
+        let update = run(&mut s, "component.update_links", json!({}));
+        assert!(update["warnings"].to_string().contains("is lost"), "cut in two: {update}");
+        assert!(feature_error(&s, outline).is_some(), "cut in two: {update}");
+        assert!(!s.model.state().bodies.iter().any(|b| b.feature == outline), "cut in two: built on a piece");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -11747,6 +12474,442 @@ mod tests {
         assert!(reply["warnings"].to_string().contains("PinInHole"), "{reply}");
         assert_eq!(list["errors"][0]["name"], "PinInHole", "{list}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A folder of its own for a test, and the path of the supplier's STEP file in it.
+    fn step_dir(what: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("solidcraft-step-faces-{what}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let step = dir.join("part.step");
+        (dir, step)
+    }
+
+    /// Write the part `build` makes to `step`, over the version before.
+    fn write_step(step: &Path, build: &dyn Fn(&mut Session)) {
+        let mut part = Session::default();
+        build(&mut part);
+        run(&mut part, "file.export", json!({"path": step}));
+    }
+
+    fn step_box(s: &mut Session, length: f64) {
+        run(s, "solid.box", json!({"length": length, "width": 24, "height": 10, "corner": [0, 0, 0], "body_name": "Part"}));
+    }
+
+    /// `text` with its one shell's faces listed in the order `order` gives.
+    fn faces_in_order(text: &str, order: &[usize]) -> String {
+        let shell = text.find("CLOSED_SHELL").unwrap();
+        let open = shell + text[shell..].find('(').unwrap() + 1;
+        let open = open + text[open..].find('(').unwrap() + 1;
+        let close = open + text[open..].find(')').unwrap();
+        let faces: Vec<&str> = text[open..close].split(',').map(str::trim).collect();
+        assert_eq!(faces.len(), order.len(), "{faces:?}");
+        let listed: Vec<&str> = order.iter().map(|k| faces[*k]).collect();
+        format!("{}{}{}", &text[..open], listed.join(","), &text[close..])
+    }
+
+    fn total_volume(s: &mut Session) -> f64 {
+        run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap()
+    }
+
+    /// Whether each of `points` is in the material of a body.
+    fn in_material(s: &mut Session, points: &[[f64; 3]]) -> Vec<bool> {
+        let st = s.model.state();
+        let inside = |p: &[f64; 3]| st.bodies.iter().any(|b| matches!(b.body.classify_point((*p).into()), Ok(solidcraft_kernel::PointClass::Inside)));
+        points.iter().map(inside).collect()
+    }
+
+    /// #39268: the supplier's new STEP file has the same box with its faces in another order. The
+    /// round stays on the edge it was picked on and the sketch on its face, whatever the order is,
+    /// through one update after another, and nothing is said.
+    #[test]
+    fn features_on_a_linked_step_file_stay_put_when_its_faces_come_in_another_order() {
+        let (dir, step) = step_dir("order");
+        write_step(&step, &|p| step_box(p, 40.0));
+        let text = std::fs::read_to_string(&step).unwrap();
+        let mut s = Session::default();
+        let feature = run(&mut s, "file.insert_step", json!({"path": step}))["feature"].as_u64().unwrap();
+        run(&mut s, "solid.fillet", json!({"edges": [[40, 0, 5]], "radius": 4}));
+        run(&mut s, "sketch.create", json!({"plane": {"face": [10, 12, 10]}, "name": "OnTop"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, 5], "p1": [15, 15]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "OnTop", "distance": 3}));
+        let before = total_volume(&mut s);
+        let round = 9600.0 - 16.0 * (1.0 - std::f64::consts::FRAC_PI_4) * 10.0;
+        assert!((before - round - 300.0).abs() < 1e-3, "{before}");
+        let mut orders: Vec<Vec<usize>> = (1..6).map(|by| (0..6).map(|k| (k + by) % 6).collect()).collect();
+        orders.extend([vec![5, 4, 3, 2, 1, 0], vec![1, 0, 3, 2, 5, 4], vec![2, 0, 1, 5, 3, 4], vec![0, 1, 2, 3, 4, 5]]);
+        let mut renumbered = 0;
+        for order in &orders {
+            std::fs::write(&step, faces_in_order(&text, order)).unwrap();
+            let update = run(&mut s, "component.update_links", json!({}));
+            assert_eq!(update["updated"].as_array().unwrap().len(), 1, "{order:?}: {update}");
+            assert_eq!(update["warnings"], json!([]), "{order:?}: {update}");
+            assert!((total_volume(&mut s) - before).abs() < 1e-3, "{order:?}: {}", total_volume(&mut s));
+            // Outside by the rounded corner, inside at the sharp one and in the block on top.
+            assert_eq!(in_material(&mut s, &[[39.5, 0.5, 5.0], [0.5, 0.5, 5.0], [10.0, 10.0, 12.0]]), [false, true, true], "{order:?}");
+            renumbered += usize::from(!s.doc.feature(feature).unwrap().link_face_numbers.is_empty());
+        }
+        assert!(renumbered >= 5, "the files must bring the faces in other orders: {renumbered}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #39268, the reporter's first case: the same box from other features, saved and opened in
+    /// between. Undo brings the design back as it was before the update.
+    #[test]
+    fn a_round_on_a_linked_step_box_stays_through_save_open_update_and_undo() {
+        let (dir, step) = step_dir("saved");
+        write_step(&step, &|p| step_box(p, 40.0));
+        let design = dir.join("link.sc");
+        let mut s = Session::default();
+        run(&mut s, "file.insert_step", json!({"path": step}));
+        run(&mut s, "solid.fillet", json!({"edges": [[40, 0, 5]], "radius": 4}));
+        let before = total_volume(&mut s);
+        run(&mut s, "file.save", json!({"path": design}));
+        write_step(&step, &|p| {
+            step_box(p, 60.0);
+            run(p, "solid.box", json!({"length": 20, "width": 24, "height": 10, "corner": [40, 0, 0], "operation": "cut"}));
+        });
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": design}));
+        let opened = s.doc.clone();
+        let update = run(&mut s, "component.update_links", json!({}));
+        assert_eq!(update["warnings"], json!([]), "{update}");
+        assert!((total_volume(&mut s) - before).abs() < 1e-3, "{}", total_volume(&mut s));
+        assert_eq!(in_material(&mut s, &[[39.5, 0.5, 5.0]]), [false]);
+        // The numbers are saved: opened again the design builds the same.
+        run(&mut s, "file.save", json!({"cache": false}));
+        let mut again = Session::default();
+        run(&mut again, "doc.open", json!({"path": design}));
+        assert!((total_volume(&mut again) - before).abs() < 1e-3, "{}", total_volume(&mut again));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.features, opened.features);
+        assert!((total_volume(&mut s) - before).abs() < 1e-3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #39268, the reporter's second case: one more rounded corner far from the picks. The shell
+    /// still opens the bottom, and a round stays at x = 60, y = 0.
+    #[test]
+    fn a_shell_and_a_round_stay_when_a_linked_step_part_gets_another_rounded_corner() {
+        let bracket = |p: &mut Session| {
+            run(p, "solid.box", json!({"length": 60, "width": 40, "height": 20, "body_name": "Bracket"}));
+            run(p, "solid.hole", json!({"position": [30, 20, 20], "diameter": 10}));
+        };
+        for (what, command, params, points, inside) in [
+            ("shell", "solid.shell", json!({"faces": [[10, 10, 0]], "thickness": 2}), [[30.0, 5.0, 0.5], [59.5, 20.0, 10.0]], [false, true]),
+            ("round", "solid.fillet", json!({"edges": [[60, 0, 10]], "radius": 3}), [[59.8, 0.2, 10.0], [59.8, 39.8, 19.8]], [false, true]),
+        ] {
+            let (dir, step) = step_dir(what);
+            write_step(&step, &bracket);
+            let mut s = Session::default();
+            run(&mut s, "file.insert_step", json!({"path": step}));
+            run(&mut s, command, params);
+            assert_eq!(in_material(&mut s, &points), inside, "{what} before");
+            write_step(&step, &|p| {
+                bracket(p);
+                run(p, "solid.fillet", json!({"edges": [[0, 0, 10]], "radius": 6}));
+            });
+            let update = run(&mut s, "component.update_links", json!({}));
+            assert_eq!(update["warnings"], json!([]), "{what}: {update}");
+            assert_eq!(in_material(&mut s, &points), inside, "{what} after");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// #39268: a longer box still takes the round at its end along, and the reply names the
+    /// feature, whose wall is not the one it was. A round on walls that stayed is not named.
+    #[test]
+    fn a_round_follows_a_linked_step_box_that_got_longer_and_is_named() {
+        let (dir, step) = step_dir("longer");
+        write_step(&step, &|p| step_box(p, 60.0));
+        let mut s = Session::default();
+        run(&mut s, "file.insert_step", json!({"path": step}));
+        run(&mut s, "solid.fillet", json!({"edges": [[60, 0, 5]], "radius": 4, "name": "AtTheEnd"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 5]], "radius": 4, "name": "AtTheStart"}));
+        write_step(&step, &|p| step_box(p, 80.0));
+        let update = run(&mut s, "component.update_links", json!({}));
+        let said = update["warnings"].to_string();
+        assert!(said.contains("AtTheEnd uses a face of") && !said.contains("AtTheStart"), "{update}");
+        assert_eq!(in_material(&mut s, &[[79.5, 0.5, 5.0], [0.5, 0.5, 5.0], [79.5, 23.5, 5.0]]), [false, false, true]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #39268: the new file has no more face where the round was. The round fails and the reply
+    /// names it. It does not move to another edge, also not when a later file has a face there.
+    #[test]
+    fn a_round_whose_linked_step_face_is_gone_fails_and_is_named() {
+        let (dir, step) = step_dir("gone");
+        let slotted = |p: &mut Session| {
+            step_box(p, 40.0);
+            run(p, "solid.box", json!({"length": 10, "width": 24, "height": 4, "corner": [15, 0, 6], "operation": "cut"}));
+        };
+        write_step(&step, &slotted);
+        let mut s = Session::default();
+        run(&mut s, "file.insert_step", json!({"path": step}));
+        let round = run(&mut s, "solid.fillet", json!({"edges": [[15, 12, 6]], "radius": 1, "name": "InTheSlot"}))["feature"].as_u64().unwrap();
+        assert_eq!(feature_error(&s, round), None);
+        write_step(&step, &|p| step_box(p, 40.0));
+        let update = run(&mut s, "component.update_links", json!({}));
+        assert!(feature_error(&s, round).is_some(), "the round found another edge: {update}");
+        assert!(update["warnings"].to_string().contains("InTheSlot"), "{update}");
+        write_step(&step, &|p| {
+            step_box(p, 40.0);
+            run(p, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [2, 2, 10], "operation": "join"}));
+        });
+        run(&mut s, "component.update_links", json!({}));
+        assert!(feature_error(&s, round).is_some(), "a new face took the number of the one that went");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #39268: the block got longer and a step is cut into it whose wall stands where the block
+    /// ended. That wall lies on the old end, but it is not the end: the reply names what is on it.
+    /// The Chamfer's edge, the end's lowest, is gone, and the foot of the step is no place for it
+    /// without a word.
+    #[test]
+    fn features_on_an_end_that_is_a_step_wall_in_the_new_linked_step_file_are_named() {
+        let chamfer = ("solid.chamfer", json!({"edges": [[40, 12, 0]], "distance": 2, "name": "OnTheEnd"}));
+        let draft = ("solid.draft", json!({"faces": [[40, 12, 5]], "neutral": "XY", "angle": "3 deg", "name": "OnTheEnd"}));
+        // The upright edge of the end is an edge of the step's wall too, so a round stays there.
+        let fillet = ("solid.fillet", json!({"edges": [[40, 0, 5]], "radius": 2, "name": "OnTheEnd"}));
+        let offset = ("solid.offset_face", json!({"faces": [[40, 12, 5]], "distance": 1, "name": "OnTheEnd"}));
+        for (command, params) in [chamfer, draft, fillet, offset] {
+            let (dir, step) = step_dir("step");
+            write_step(&step, &|p| step_box(p, 40.0));
+            let mut s = Session::default();
+            run(&mut s, "file.insert_step", json!({"path": step}));
+            run(&mut s, command, params);
+            write_step(&step, &|p| {
+                step_box(p, 54.0);
+                run(p, "solid.box", json!({"length": 14, "width": 24, "height": 6, "corner": [40, 0, 4], "operation": "cut"}));
+            });
+            let update = run(&mut s, "component.update_links", json!({}));
+            assert!(update["warnings"].to_string().contains("OnTheEnd"), "{command}: {update}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// #39268: the new file rounds an edge. A shell open at one of its two faces stays and nothing is
+    /// said. A round picked on that very edge has lost it, and the reply names it: whatever edge it
+    /// finds instead is not the one it was put on.
+    #[test]
+    fn a_round_on_an_edge_the_new_linked_step_file_rounds_itself_is_named_and_a_shell_beside_it_is_not() {
+        for (command, params, named) in [
+            ("solid.shell", json!({"faces": [[20, 12, 10]], "thickness": 1, "name": "Own"}), false),
+            ("solid.fillet", json!({"edges": [[40, 12, 10]], "radius": 1, "name": "Own"}), true),
+        ] {
+            let (dir, step) = step_dir("own-round");
+            write_step(&step, &|p| step_box(p, 40.0));
+            let mut s = Session::default();
+            run(&mut s, "file.insert_step", json!({"path": step}));
+            run(&mut s, command, params);
+            write_step(&step, &|p| {
+                step_box(p, 40.0);
+                run(p, "solid.fillet", json!({"edges": [[40, 12, 10]], "radius": 3}));
+            });
+            let update = run(&mut s, "component.update_links", json!({}));
+            let said = update["warnings"].to_string();
+            assert_eq!(said.contains("Own"), named, "{command}: {update}");
+            if !named {
+                assert_eq!(update["warnings"], json!([]), "{command}: {update}");
+                assert_eq!(in_material(&mut s, &[[20.0, 12.0, 9.5], [20.0, 12.0, 0.5]]), [false, true]);
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// #39268: a hole is gone and another one, of another size and elsewhere, is the only new face of
+    /// the file. The hole's number may go to it, but never without a word: the reply names the round
+    /// on the rim of the one that is gone.
+    #[test]
+    fn a_round_on_a_hole_that_is_gone_is_named_when_another_hole_is_the_only_new_linked_step_face() {
+        let drilled = |x: f64, y: f64, diameter: f64| {
+            move |p: &mut Session| {
+                run(p, "solid.box", json!({"length": 60, "width": 40, "height": 20, "corner": [0, 0, 0], "body_name": "Part"}));
+                run(p, "solid.hole", json!({"position": [x, y, 20], "diameter": diameter}));
+            }
+        };
+        let (dir, step) = step_dir("other-hole");
+        let text = |step: &Path| std::fs::read_to_string(step).unwrap();
+        for order in [[0, 1, 2, 3, 4, 5, 6], [6, 5, 4, 3, 2, 1, 0]] {
+            write_step(&step, &drilled(15.0, 12.0, 10.0));
+            let mut s = Session::default();
+            run(&mut s, "file.insert_step", json!({"path": step}));
+            run(&mut s, "solid.fillet", json!({"edges": [[20, 12, 20]], "radius": 1, "name": "OnTheRim"}));
+            write_step(&step, &drilled(45.0, 28.0, 6.0));
+            std::fs::write(&step, faces_in_order(&text(&step), &order)).unwrap();
+            let update = run(&mut s, "component.update_links", json!({}));
+            assert!(update["warnings"].to_string().contains("OnTheRim"), "{order:?}: {update}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #39268: a hole that moved and a new slot take no edge from the faces they are in: a shell and
+    /// a round there stay and nothing is said.
+    #[test]
+    fn a_moved_hole_and_a_new_slot_in_a_linked_step_file_leave_the_features_beside_them_unnamed() {
+        let part = |hole: f64, slot: bool| {
+            move |p: &mut Session| {
+                run(p, "solid.box", json!({"length": 60, "width": 40, "height": 20, "corner": [0, 0, 0], "body_name": "Part"}));
+                run(p, "solid.hole", json!({"position": [hole, 20, 20], "diameter": 10}));
+                if slot {
+                    run(p, "solid.box", json!({"length": 6, "width": 20, "height": 4, "corner": [45, 10, 16], "operation": "cut"}));
+                }
+            }
+        };
+        let (dir, step) = step_dir("quiet");
+        write_step(&step, &part(20.0, false));
+        let mut s = Session::default();
+        run(&mut s, "file.insert_step", json!({"path": step}));
+        run(&mut s, "solid.fillet", json!({"edges": [[60, 0, 10]], "radius": 3}));
+        run(&mut s, "solid.shell", json!({"faces": [[5, 5, 0]], "thickness": 2}));
+        for (hole, slot) in [(28.0, false), (28.0, true)] {
+            write_step(&step, &part(hole, slot));
+            let update = run(&mut s, "component.update_links", json!({}));
+            assert_eq!(update["warnings"], json!([]), "hole at {hole}, slot {slot}: {update}");
+            assert_eq!(in_material(&mut s, &[[59.8, 0.2, 10.0], [10.0, 20.0, 0.5], [10.0, 20.0, 19.5]]), [false, false, true]);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #39268: the new file has the same part under another name, its faces in another order. The
+    /// shell still opens the bottom and nothing is said.
+    #[test]
+    fn a_shell_stays_when_the_linked_step_body_is_renamed_too() {
+        let (dir, step) = step_dir("renamed");
+        let part = |name: &'static str| {
+            move |p: &mut Session| {
+                run(p, "solid.box", json!({"length": 60, "width": 40, "height": 20, "corner": [0, 0, 0], "body_name": name}));
+                run(p, "solid.hole", json!({"position": [30, 20, 20], "diameter": 10}));
+            }
+        };
+        write_step(&step, &part("Part"));
+        let mut s = Session::default();
+        run(&mut s, "file.insert_step", json!({"path": step}));
+        run(&mut s, "solid.shell", json!({"faces": [[10, 10, 0]], "thickness": 2}));
+        let points = [[30.0, 5.0, 0.5], [30.0, 5.0, 19.5], [59.5, 20.0, 10.0], [0.5, 20.0, 10.0], [30.0, 0.5, 10.0], [30.0, 39.5, 10.0]];
+        let open_below = [false, true, true, true, true, true];
+        assert_eq!(in_material(&mut s, &points), open_below);
+        let before = total_volume(&mut s);
+        write_step(&step, &part("Part rev B"));
+        let text = std::fs::read_to_string(&step).unwrap();
+        for order in [[6, 5, 4, 3, 2, 1, 0], [3, 4, 5, 6, 0, 1, 2]] {
+            std::fs::write(&step, faces_in_order(&text, &order)).unwrap();
+            let update = run(&mut s, "component.update_links", json!({}));
+            assert_eq!(update["warnings"], json!([]), "{order:?}: {update}");
+            assert_eq!(in_material(&mut s, &points), open_below, "{order:?}");
+            assert!((total_volume(&mut s) - before).abs() < 1e-3, "{order:?}: {}", total_volume(&mut s));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #39268: two bodies, both renamed and listed the other way round. Each is known by where its
+    /// faces are. Bodies somewhere else get numbers no face had.
+    #[test]
+    fn renamed_linked_step_bodies_are_told_apart_by_their_faces() {
+        let (dir, step) = step_dir("two-renamed");
+        let blocks = |names: [&'static str; 2], corners: [[f64; 3]; 2]| {
+            move |p: &mut Session| {
+                for (name, corner) in names.iter().zip(corners) {
+                    run(p, "solid.box", json!({"length": 40, "width": 24, "height": 10, "corner": corner, "operation": "new", "body_name": name}));
+                }
+            }
+        };
+        // The name of the face at `at` of a body as the file has it.
+        let named = |s: &Session, at: [f64; 3]| -> String {
+            let feature = s.doc.links.values().next().unwrap().feature;
+            let st = s.model.result(feature).unwrap().state.clone();
+            st.bodies.iter().find_map(|b| Some(solidcraft_doc::naming::face_names(b)[b.body.face_at_point(at.into()).ok()??].clone())).unwrap()
+        };
+        let (left, right) = ([0.0, 0.0, 0.0], [0.0, 60.0, 0.0]);
+        let on = [[40.0, 12.0, 5.0], [20.0, 12.0, 10.0], [40.0, 72.0, 5.0], [20.0, 60.0, 5.0], [20.0, 72.0, 0.0]];
+        write_step(&step, &blocks(["Left", "Right"], [left, right]));
+        let mut s = Session::default();
+        run(&mut s, "file.insert_step", json!({"path": step}));
+        run(&mut s, "solid.fillet", json!({"edges": [[40, 60, 5]], "radius": 4, "name": "OnRight"}));
+        let before = on.map(|at| named(&s, at));
+        write_step(&step, &blocks(["Right B", "Left B"], [right, left]));
+        let text = std::fs::read_to_string(&step).unwrap();
+        std::fs::write(&step, faces_in_order(&text, &[5, 4, 3, 2, 1, 0])).unwrap();
+        let update = run(&mut s, "component.update_links", json!({}));
+        assert_eq!(on.map(|at| named(&s, at)), before);
+        // The round names its body, which is gone by that name: it fails and is named.
+        assert!(update["warnings"].to_string().contains("OnRight"), "{update}");
+        write_step(&step, &blocks(["Left C", "Right C"], [[500.0, 0.0, 0.0], [500.0, 60.0, 0.0]]));
+        run(&mut s, "component.update_links", json!({}));
+        for at in on {
+            let now = named(&s, [at[0] + 500.0, at[1], at[2]]);
+            assert!(!before.contains(&now), "{now}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The numbers saved beside another version of the file, as 0.71.0 leaves them, are not used:
+    /// each face goes by its place in the file the design holds.
+    #[test]
+    fn linked_face_numbers_of_another_file_version_are_ignored() {
+        let (dir, step) = step_dir("other-version");
+        write_step(&step, &|p| step_box(p, 40.0));
+        let text = std::fs::read_to_string(&step).unwrap();
+        let mut s = Session::default();
+        let feature = run(&mut s, "file.insert_step", json!({"path": step}))["feature"].as_u64().unwrap();
+        std::fs::write(&step, faces_in_order(&text, &[5, 4, 3, 2, 1, 0])).unwrap();
+        run(&mut s, "component.update_links", json!({}));
+        let names = |s: &Session| solidcraft_doc::naming::face_names(&s.model.state().bodies[0]).to_vec();
+        let by_place: Vec<String> = (0..6).map(|k| format!("F{feature}:face:{k}")).collect();
+        assert_ne!(names(&s), by_place);
+        assert!(!s.doc.feature(feature).unwrap().link_face_numbers.is_empty());
+        let newer = faces_in_order(&text, &[1, 2, 3, 4, 5, 0]);
+        if let Some(FeatureKind::Import { step, .. }) = s.doc_mut().feature_mut(feature).map(|f| &mut f.kind) {
+            *step = newer.into();
+        }
+        s.refresh();
+        assert_eq!(names(&s), by_place);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Remove History puts the finished body in the import's place, with its own faces in its own
+    /// order: the numbers of the linked file go.
+    #[test]
+    fn remove_history_drops_the_linked_face_numbers() {
+        let (dir, step) = step_dir("no-history");
+        write_step(&step, &|p| step_box(p, 40.0));
+        let text = std::fs::read_to_string(&step).unwrap();
+        let mut s = Session::default();
+        let inserted = run(&mut s, "file.insert_step", json!({"path": step}));
+        let feature = inserted["feature"].as_u64().unwrap();
+        run(&mut s, "solid.fillet", json!({"edges": [[40, 0, 5]], "radius": 4}));
+        std::fs::write(&step, faces_in_order(&text, &[5, 4, 3, 2, 1, 0])).unwrap();
+        run(&mut s, "component.update_links", json!({}));
+        assert!(!s.doc.feature(feature).unwrap().link_face_numbers.is_empty());
+        let comp = s.doc.links.iter().find(|(_, l)| l.feature == feature).map(|(c, _)| *c).unwrap();
+        run(&mut s, "component.break_link", json!({"component": comp}));
+        let before = total_volume(&mut s);
+        let body = s.model.state().bodies[0].name.clone();
+        run(&mut s, "body.remove_history", json!({"body": body}));
+        assert!((total_volume(&mut s) - before).abs() < 1e-3);
+        assert!(s.doc.features.iter().all(|f| f.link_face_numbers.is_empty()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A sketch on a linked design's face known only by its number (an older design): nothing
+    /// matches those faces, so the update asks to check it, also when the face is where it was.
+    #[test]
+    fn a_sketch_on_a_numbered_face_of_a_linked_design_is_still_named() {
+        let (dir, step) = step_dir("named-design");
+        let path = step.with_file_name("plate.solidcraft");
+        let mut part = plate(&path);
+        let mut s = pinned(&path, true);
+        run(&mut s, "sketch.create", json!({"plane": {"face": [-20, 10, 5]}, "name": "OnPlate"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-25, 5], "p1": [-15, 15]}));
+        run(&mut s, "sketch.finish", json!({}));
+        // The names come in with an unchanged part; the sketch keeps the number.
+        run(&mut s, "component.update_links", json!({}));
+        run(&mut part, "parameters.change", json!({"name": "hx", "expression": "20 mm"}));
+        run(&mut part, "file.save", json!({}));
+        let update = run(&mut s, "component.update_links", json!({}));
+        assert!(update["warnings"].to_string().contains("OnPlate refers to a linked face by its place in the file"), "{update}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Two arms jointed top face to bottom face, both occurrences of one linked arm design: when
@@ -13432,7 +14595,7 @@ mod tests {
 
     #[test]
     fn update_links_in_a_scope_reads_no_nested_link_outside_it() {
-        let dir = std::env::temp_dir().join(format!("solidcraft-par-links-scope-update-{}", std::process::id()));
+        let dir = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-par-links-scope-update-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let subs = save_scoped_subs(&dir, 10.0);
         let assembly = || {
@@ -15252,6 +16415,28 @@ mod tests {
         assert_eq!(saved_errored_feature(&doc, &suppressed_saved, validation).as_deref(), Some("cannot build feature"));
     }
 
+    /// A linked design is built on the kernel of the design that links it, whatever the program
+    /// runs on, and one that fails there is not reported as failed to a design on another: the
+    /// probe makes no ball, solidcore does.
+    #[test]
+    fn a_linked_design_is_built_on_the_kernel_of_the_design_that_links_it() {
+        let _lock = FAILED_DESIGN_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        clear_failed_design_reads();
+        let mut part = Session::default();
+        run(&mut part, "solid.sphere", json!({"radius": 5}));
+        let bytes = solidcraft_io::write_design(&part.doc).unwrap();
+        let source = Source::File(std::env::temp_dir().join(format!("solidcraft-linked-ball-{}.sc", std::process::id())));
+        let read = || design_bodies(&source, &bytes, None, Default::default(), false, false).map(drop);
+        let probe = solidcraft_kernel::held_kernel::WorkKernel::only(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel));
+        let refused = probe.run(read).unwrap_err().to_string();
+        assert!(refused.contains("has a feature that fails") && refused.contains("probe"), "{refused}");
+        read().unwrap();
+        FAILED_CACHE_HITS.with(|n| n.replace(0));
+        assert_eq!(probe.run(read).unwrap_err().to_string(), refused);
+        assert_eq!(FAILED_CACHE_HITS.with(std::cell::Cell::get), 1, "remembered for the kernel it failed on");
+        clear_failed_design_reads();
+    }
+
     /// `--release` A+B benchmark comparing cold full evaluation of a multi-feature errored linked
     /// `.sc` design against (B1) saved-cache fast-fail and (B2) repeated negative-cache hits.
     #[test]
@@ -16987,9 +18172,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         save_box(&dir.join("a.sc"), 5.0);
         save_box(&dir.join("b.sc"), 6.0);
-        assert!(super::super::design_link::same_link_target(&dir.join("a.sc"), &dir.join("a.sc")));
-        assert!(!super::super::design_link::same_link_target(&dir.join("a.sc"), &dir.join("b.sc")));
-        assert!(!super::super::design_link::same_link_target(&dir.join("a.sc"), &dir.join("sub").join("a.sc")));
+        assert!(super::super::design_link::same_link_target(None, &dir.join("a.sc"), &dir.join("a.sc")));
+        assert!(!super::super::design_link::same_link_target(None, &dir.join("a.sc"), &dir.join("b.sc")));
+        assert!(!super::super::design_link::same_link_target(None, &dir.join("a.sc"), &dir.join("sub").join("a.sc")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -16997,7 +18182,7 @@ mod tests {
     /// its folder is allowed, judged against the open design (not the subassembly's folder).
     #[test]
     fn stale_nested_importer_outside_open_design_is_not_hashed() {
-        let dir = std::env::temp_dir().join(format!("solidcraft-nested-importer-hash-{}", std::process::id()));
+        let dir = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-nested-importer-hash-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let sub_dir = dir.join("sub");
         let host_dir = dir.join("host");
