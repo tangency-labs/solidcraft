@@ -5971,6 +5971,7 @@ fn chords_only_near_each_other_still_meet_their_crossings() {
             own: Vec::new(),
             bound: 0.,
             own_eps: 1e-6,
+            behind: Vec::new(),
             samples: vec![(range[0], screen(range[0])), (range[1], screen(range[1]))],
             sags: vec![sag],
             splits: Vec::new(),
@@ -7186,6 +7187,7 @@ fn first_edge_track(def: &Prepared) -> Track<'_> {
         own: e.faces.clone(),
         bound: 0.,
         own_eps: 1e-6,
+        behind: Vec::new(),
         samples: Vec::new(),
         sags: Vec::new(),
         splits: Vec::new(),
@@ -7573,6 +7575,7 @@ fn a_crowded_cell_finds_what_testing_every_pair_finds() {
                     own: Vec::new(),
                     bound: 0.,
                     own_eps: 1e-6,
+                    behind: Vec::new(),
                     samples: (0..=n)
                         .map(|k| range[0] + (range[1] - range[0]) * k as f64 / n as f64)
                         .map(|t| (t, view.screen(curve.at(t))))
@@ -7637,6 +7640,7 @@ fn chords_long_for_the_finer_grid_are_tested_as_before() {
                 own: Vec::new(),
                 bound: 0.,
                 own_eps: 1e-6,
+                behind: Vec::new(),
                 samples: vec![
                     (0., view.screen(curve.at(0.))),
                     (1., view.screen(curve.at(1.))),
@@ -7716,6 +7720,7 @@ fn curves_lying_on_each_other_are_split_as_one_curve_is() {
                     own: Vec::new(),
                     bound: 0.,
                     own_eps: 1e-6,
+                    behind: Vec::new(),
                     samples: (0..=n)
                         .map(|k| range[0] + (range[1] - range[0]) * k as f64 / n as f64)
                         .map(|t| (t, view.screen(curve.at(t))))
@@ -7788,6 +7793,7 @@ fn the_pair_budget_counts_the_places_listed() {
             own: Vec::new(),
             bound: 0.,
             own_eps: 1e-6,
+            behind: Vec::new(),
             samples: vec![
                 (0., view.screen(curve.at(0.))),
                 (1., view.screen(curve.at(1.))),
@@ -7974,6 +7980,7 @@ fn crossings_past_with_wide_and_collinear_splines_matches_brute_force() {
                     own: Vec::new(),
                     bound: 0.,
                     own_eps: 1e-6,
+                    behind: Vec::new(),
                     samples: Vec::new(),
                     sags: Vec::new(),
                     splits: Vec::new(),
@@ -8626,6 +8633,7 @@ fn edge_on_cylinder_caps_project_as_analytic_lines() {
         own: Vec::new(),
         bound: 0.,
         own_eps: 1e-6,
+        behind: Vec::new(),
         samples: vec![(0., [15., 0.]), (20. * std::f64::consts::PI, [15., 0.])],
         sags: vec![0.],
         splits: Vec::new(),
@@ -8685,6 +8693,7 @@ fn edge_on_cylinder_caps_project_as_analytic_lines() {
             own: Vec::new(),
             bound: 0.,
             own_eps: 1e-6,
+            behind: Vec::new(),
             samples: Vec::new(),
             sags: Vec::new(),
             splits: Vec::new(),
@@ -9264,6 +9273,7 @@ fn a_long_pair_of_crossings_thins_only_when_the_curves_stay_together() {
                 own: Vec::new(),
                 bound: 0.,
                 own_eps: 1e-6,
+                behind: Vec::new(),
                 samples: (0..=n)
                     .map(|k| (k as f64, view.screen(curve.at(k as f64))))
                     .collect(),
