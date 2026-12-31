@@ -1682,14 +1682,20 @@ fn lines_of_within(
                         acc: s.acc,
                         own: f.group.clone(),
                         bound: *bound,
-                        own_eps: match s.acc {
-                            CurveAccuracy::Sampled {
-                                max_sample_deviation_mm: dev,
-                            } => (1e-9 * ctx.scale)
-                                .max(1e-6 * size)
-                                .max(far)
-                                .max(2. * (2. * size * dev).sqrt()),
-                            _ => (1e-9 * ctx.scale).max(1e-6 * size).max(far),
+                        // An outline on an edge lies off its face as far as the edge does, as a
+                        // traced one's chords do up to their deviation.
+                        own_eps: {
+                            let base = (1e-9 * ctx.scale).max(1e-6 * size).max(far);
+                            let left = |dev: f64| 2. * (2. * size * dev).sqrt();
+                            match s.acc {
+                                CurveAccuracy::Sampled {
+                                    max_sample_deviation_mm: dev,
+                                } => base.max(left(dev + s.off)),
+                                CurveAccuracy::Bounded {
+                                    max_deviation_mm: tol,
+                                } => base.max(10. * tol).max(left(s.off)),
+                                CurveAccuracy::Analytic => base.max(left(s.off)),
+                            }
                         },
                         samples: Vec::new(),
                         sags: Vec::new(),
@@ -2141,6 +2147,36 @@ fn trace_silhouette_set(
         stopped.get()
     };
     silhouette::silhouettes(&parts, f.analytic, dl, &mut sils, &stop);
+    // A spline face's outline along its own edge is that edge's curve. It is drawn beside an edge
+    // that is drawn too, as any outline on an edge is (a cylinder's on its tangent edges): the
+    // ray from an outline passes its own face by, where one from the edge can be undecided.
+    for (j, f) in members.iter().filter_map(|j| Some((j, def.faces.get(*j)?))) {
+        if !matches!(f.surface, S3::Nurbs(_)) {
+            continue;
+        }
+        for e in &def.edges {
+            if stop() {
+                break;
+            }
+            if !e.faces.contains(j) {
+                continue;
+            }
+            let beyond = e.faces.iter().find(|&other| other != j);
+            let beyond = beyond.and_then(|&other| def.faces.get(other));
+            let beyond = beyond.map(|f| (&f.surface, &*f.trim));
+            let (ranges, off) =
+                silhouette::outline_on_edge(&e.curve, &f.surface, &f.trim, beyond, dl);
+            if !ranges.is_empty() {
+                sils.push(silhouette::Sil {
+                    curve: e.curve.clone(),
+                    acc: e.acc,
+                    ranges,
+                    turns: Vec::new(),
+                    off,
+                });
+            }
+        }
+    }
     if !def.silhouette_clips.is_empty() {
         for sil in &mut sils {
             if let C3::Line { a, b } = sil.curve {
@@ -4128,7 +4164,8 @@ fn crossings_past_of(
     let rows_found: Vec<Vec<Crossing>> = found.into_iter().map(|(found, _)| found).collect();
     // Curves that nearly coincide in projection (two fitted copies of one intersection, say)
     // cross each other again and again within their tolerance; visibility changes only where
-    // the coincidence starts or ends, so such a pair keeps only its outermost crossings.
+    // the coincidence starts or ends, so of every run of crossings between which they stay
+    // together only the outermost are kept.
     //
     // Each pair's crossings are gathered in the order found (row by row), into one of
     // [`PAIR_GROUPS`] groups by pair, every group on its own worker. Which order the pairs come in
@@ -4182,42 +4219,74 @@ fn crossings_past_of(
                     return Err(HlrError::Cancelled);
                 }
                 list.sort_by(|a, b| (a.1 as f64 + a.2).total_cmp(&(b.1 as f64 + b.2)));
-                // Collapse only when the curves stay within their sag of each other between every
-                // pair of consecutive crossings (one curve seen twice); a curve that weaves across
-                // another keeps all its crossings.
-                let together = list.windows(2).all(|w| {
-                    let (Some(x), Some(y)) = (w.first(), w.get(1)) else {
-                        return false;
-                    };
-                    let (Some(ta), Some(tb)) = (tracks_ro.get(x.0), tracks_ro.get(x.3)) else {
-                        return false;
-                    };
-                    let mid = 0.5
-                        * (sample_param(tracks_ro, x.0, x.1, x.2)
-                            + sample_param(tracks_ro, y.0, y.1, y.2));
-                    let Some(pa) = ctx.scene.get(ta.placement) else {
-                        return false;
-                    };
-                    let q = ctx.view.screen(pa.apply(ta.c3().at(mid)));
+                // The curves are together from one crossing to the next where they stay within
+                // their sag of each other between the two (one curve seen twice); a curve that
+                // weaves across another keeps its crossings. One that leaves the other and comes
+                // back is together with it in runs: a closed round's rail lies on a part of a
+                // circle on its way out and again at its end.
+                let place = |t: usize, x: f64| {
+                    let tr = tracks_ro.get(t)?;
+                    let p = ctx.scene.get(tr.placement)?;
+                    Some(ctx.view.screen(p.apply(tr.c3().at(x))))
+                };
+                let together = |x: &Crossing, y: &Crossing| -> Option<bool> {
+                    let (sx, sy) = (
+                        sample_param(tracks_ro, x.0, x.1, x.2),
+                        sample_param(tracks_ro, y.0, y.1, y.2),
+                    );
+                    let q = place(x.0, 0.5 * (sx + sy))?;
+                    let away = |p: [f64; 2]| det::hypot(p[0] - q[0], p[1] - q[1]);
                     let reach = 4. * (sag(x.0) + sag(x.3)) + tol;
-                    // Only the other curve's chords between its two crossings (and one either side).
-                    let (j0, j1) = (x.4.min(y.4).saturating_sub(1), x.4.max(y.4) + 2);
-                    tb.samples
-                        .get(j0..j1.min(tb.samples.len()))
-                        .is_some_and(|run| {
-                            run.windows(2).any(|w| match (w.first(), w.get(1)) {
-                                (Some(a), Some(b)) => point_segment(q, a.1, b.1) <= reach,
-                                _ => false,
-                            })
-                        })
-                });
-                if together {
-                    let (Some(first), Some(last)) = (list.first().copied(), list.last().copied())
-                    else {
-                        continue;
+                    let on = |w: &[(f64, [f64; 2])]| match w {
+                        [a, b] => point_segment(q, a.1, b.1) <= reach,
+                        _ => false,
                     };
-                    list = vec![first, last];
-                }
+                    // The other curve's chords between its two crossings and one either side, then on
+                    // from there as far as the first curve goes: one that turns back on itself on
+                    // screen between them (a rail's near and far halves) runs on past both.
+                    let samples = &tracks_ro.get(x.3)?.samples;
+                    let (j0, j1) = (x.4.min(y.4).saturating_sub(1), x.4.max(y.4) + 2);
+                    let j1 = j1.min(samples.len());
+                    let far = 2. * away(place(x.0, sx)?).max(away(place(x.0, sy)?));
+                    let runs_on = |chords: &mut dyn Iterator<Item = &[(f64, [f64; 2])]>| {
+                        let mut gone = 0.;
+                        chords
+                            .take_while(|w| {
+                                let near = gone <= far;
+                                if let [a, b] = w {
+                                    gone += det::hypot(a.1[0] - b.1[0], a.1[1] - b.1[1]);
+                                }
+                                near
+                            })
+                            .any(on)
+                    };
+                    Some(
+                        samples.get(j0..j1)?.windows(2).any(on)
+                            || runs_on(&mut samples.get(j1.saturating_sub(1)..)?.windows(2))
+                            || runs_on(&mut samples.get(..=j0)?.windows(2).rev()),
+                    )
+                };
+                list = list
+                    .chunk_by(|x, y| together(x, y) == Some(true))
+                    .flat_map(|run| {
+                        if run.len() <= 8 {
+                            return run.to_vec();
+                        }
+                        // The outermost along either curve: they differ where one turns back.
+                        let along = |i: &usize| run.get(*i).map_or(0., |c| c.4 as f64 + c.5);
+                        let by = |a: &usize, b: &usize| along(a).total_cmp(&along(b));
+                        let ends: std::collections::BTreeSet<usize> = [
+                            Some(0),
+                            run.len().checked_sub(1),
+                            (0..run.len()).min_by(by),
+                            (0..run.len()).max_by(by),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                        ends.iter().filter_map(|i| run.get(*i).copied()).collect()
+                    })
+                    .collect();
             }
             kept.extend(list);
         }
@@ -4627,7 +4696,12 @@ fn cover(
             );
         }
     }
-    let reach = segs.iter().map(|s| s.4).fold(0., f64::max) * 2. + tol;
+    // Curves whose crossings are left out ([`crossings_past_of`]) are one line on paper: they lie
+    // within four times their sags. An exact curve's sag is at most 1e-7 of the scene
+    // ([`screen_samples`]), so that is no more than `close`; a sampled curve, whose sag may be far
+    // more, gets that much and no more.
+    let close = 1e-6 * ctx.scale.max(1.);
+    let reach = segs.iter().map(|s| s.4).fold(0., f64::max) * 2. + close + tol;
     if segs.is_empty() {
         return Ok(());
     }
@@ -4679,7 +4753,9 @@ fn cover(
                 .iter()
                 .filter_map(|i| segs.get(*i))
                 .any(|(k, state, a, b, sag)| {
-                    hides(key, own, *k, *state) && point_segment(q, *a, *b) <= tol + sag + slack
+                    let sags = sag + slack;
+                    hides(key, own, *k, *state)
+                        && point_segment(q, *a, *b) <= tol + sags + (3. * sags).min(close)
                 })
         };
     // Lines in parallel: a piece's flag depends on the chords alone, never on other flags.
