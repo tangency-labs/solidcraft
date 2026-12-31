@@ -490,7 +490,7 @@
     "what": "two 40x30x10 boxes with R2 vertical corner fillets, the second shifted 1e-4 mm in x (a rounded-rectangle sketch extruded for B, a filleted box for A), cut A - B (A is the target): a sliver 1e-4 thick, on the x=0 side"
   },
   "expressible": true,
-  "gallery_note": "The kernel returns one body of the right volume, but with 8 faces, 18 edges and 12 vertices instead of 10, 24 and 16: the two 1e-4 wide faces on y=0 and y=30 are absorbed into edge tolerances of 4e-5 and 5e-5, for a body tolerance of 1e-5. The case is listed in known_failing.json; the render draws the edges above 2e-5 in black.",
+  "gallery_note": "Builds: one manifold solid of exact volume 0.03 mm3 with all 10 faces, 24 edges and 16 vertices, keeping both 1e-4 wide planar strips on y=0 and y=30 with no edge tolerance above the input round's 4e-5.",
   "operation_expressible": true,
   "records": "3012-filleted-boxes-1e-4-apart-cut.bodies.json.gz",
   "result": [

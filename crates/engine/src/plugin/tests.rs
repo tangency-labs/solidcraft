@@ -1567,7 +1567,7 @@ fn file_commands_name_files_in_granted_folders_by_the_grants_name() {
         for path in ["grant:outbox/nul.step", "grant:outbox/part.step:stream"] {
             let refused = host.run_command("file.export_step", &json!({"path": path}));
             assert!(
-                matches!(&refused, Err(HostError::PermissionDenied { permission }) if permission.contains("not allowed for this agent")),
+                matches!(&refused, Err(HostError::PermissionDenied { permission }) if permission.contains("not allowed for this plugin")),
                 "{path}: {refused:?}"
             );
         }
@@ -2624,6 +2624,101 @@ mod native {
         fixture
     }
     #[test]
+    fn panel_on_show_populates_initial_data_and_failure_keeps_it_open() {
+        let fixture = panel_fixture();
+        let path = fixture.0.join("sample/plugin.json");
+        let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        manifest["capabilities"] = json!(["commands@0.2", "ui@0.1", "panel-on-show@0.1"]);
+        manifest["runtime"]["ui"]["panels"][0]["on_show"] = json!("make");
+        std::fs::write(&path, manifest.to_string()).unwrap();
+        let mut session = Session::default();
+        fixture.install(&mut session, json!({}));
+        sync_panels(&mut session);
+        let token = session.design_token();
+        panel_shown(&mut session, "sample", "jobs");
+        assert!(session.plugin_state.listener_failures.is_empty(), "{:?}", session.plugin_state.listener_failures);
+        session.merge_plugin_panel_data();
+        assert_eq!(session.plugin_panels()[0].data.get("/jobs/0/state"), Some(&ui::UiValue::Text("ready".into())));
+        assert!(session.plugin_panels()[0].visible);
+        assert_eq!(session.design_token(), token);
+        let wasm = fixture.0.join("sample/plugin.wasm");
+        let source = include_str!("../../../craft-plugin-wasm/src/ui_fixture.wat");
+        let (package, version) = API.split_once('@').unwrap();
+        let source = source
+            .replace("__PACKAGE__", package)
+            .replace("__VERSION__", version)
+            .replace("__COMMAND__", "inspect.measure")
+            .replace("__COMMAND_LEN__", "15")
+            .replace("__ARGS__", "{}")
+            .replace("__ARGS_LEN__", "2")
+            .replace("      call $box", "      unreachable");
+        std::fs::write(wasm, wat::parse_str(source).unwrap()).unwrap();
+        fixture.install(&mut session, json!({}));
+        sync_panels(&mut session);
+        panel_shown(&mut session, "sample", "jobs");
+        assert!(session.plugin_state.listener_failures.contains_key("sample"));
+        assert!(session.plugin_panels()[0].visible);
+    }
+
+    /// Opening a panel runs its entry only for a plugin the user approved: not once the approval is
+    /// revoked, nor for a package changed since, which the approval does not cover.
+    #[test]
+    fn panel_on_show_runs_nothing_without_an_approval_of_this_package() {
+        let fixture = panel_fixture();
+        let path = fixture.0.join("sample/plugin.json");
+        let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        manifest["capabilities"] = json!(["commands@0.2", "ui@0.1", "panel-on-show@0.1"]);
+        manifest["runtime"]["ui"]["panels"][0]["on_show"] = json!("make");
+        std::fs::write(&path, manifest.to_string()).unwrap();
+        let shown = |session: &mut Session| {
+            panel_shown(session, "sample", "jobs");
+            assert!(session.plugin_state.listener_failures.is_empty(), "{:?}", session.plugin_state.listener_failures);
+            let ran = !session.plugin_state.listener_data.is_empty();
+            session.merge_plugin_panel_data();
+            ran || session.plugin_panels().iter().any(|panel| !panel.data.values().is_empty())
+        };
+        let mut session = Session::default();
+        fixture.install(&mut session, json!({}));
+        sync_panels(&mut session);
+        session.execute("plugin.revoke", &json!({"id":"sample"})).unwrap();
+        assert!(!shown(&mut session), "revoked");
+        let changed = Grants { package_hash: Some("another package".into()), ..Default::default() };
+        session.plugin_state.grants.insert("sample".into(), changed);
+        assert!(!shown(&mut session), "approved for another package");
+        fixture.install(&mut session, json!({}));
+        sync_panels(&mut session);
+        assert!(shown(&mut session), "approved again");
+    }
+
+    #[test]
+    fn removed_panel_opening_hooks_clear_retained_failures() {
+        for remove_panel in [false, true] {
+            let fixture = panel_fixture();
+            let path = fixture.0.join("sample/plugin.json");
+            let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            manifest["capabilities"] = json!(["commands@0.2", "ui@0.1", "panel-on-show@0.1"]);
+            manifest["runtime"]["ui"]["panels"][0]["on_show"] = json!("make");
+            std::fs::write(&path, manifest.to_string()).unwrap();
+            let mut session = Session::default();
+            let installed = std::path::PathBuf::from(fixture.install(&mut session, json!({}))).join("plugin.json");
+            session.plugin_state.listener_entry_failures.insert("sample".into(), BTreeMap::from([("on_show:jobs".into(), "old failure".into())]));
+            session.plugin_state.listener_failures.insert("sample".into(), "on_show:jobs: old failure".into());
+            design_notifications(&mut session, None, false, &[]);
+            assert!(session.plugin_state.listener_entry_failures["sample"].contains_key("on_show:jobs"));
+            assert!(session.plugin_state.listener_failures.contains_key("sample"));
+            if remove_panel {
+                manifest["runtime"]["ui"]["panels"] = json!([]);
+            } else {
+                manifest["runtime"]["ui"]["panels"][0].as_object_mut().unwrap().remove("on_show");
+            }
+            std::fs::write(&installed, manifest.to_string()).unwrap();
+            design_notifications(&mut session, None, false, &[]);
+            assert!(!session.plugin_state.listener_entry_failures.contains_key("sample"));
+            assert!(!session.plugin_state.listener_failures.contains_key("sample"));
+        }
+    }
+
+    #[test]
     fn design_listener_updates_only_its_open_panel() {
         let fixture = panel_fixture();
         let path = fixture.0.join("sample/plugin.json");
@@ -3176,6 +3271,16 @@ mod native {
         let mut session = Session::default();
         let error = run_workspace_hook(&mut session, read_package(&f.path()).unwrap(), "manufacture", true).unwrap_err();
         fixed(&error.to_string(), "workspace hook");
+
+        let path = f.0.join("sample/plugin.json");
+        let mut m: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        m["capabilities"].as_array_mut().unwrap().push(json!("panel-on-show@0.1"));
+        m["runtime"]["ui"]["panels"][0]["on_show"] = json!("make");
+        std::fs::write(&path, m.to_string()).unwrap();
+        f.install(&mut session, json!({}));
+        sync_panels(&mut session);
+        panel_shown(&mut session, "sample", "jobs");
+        fixed(&session.plugin_state.listener_failures["sample"], "panel opening hook");
 
         let f = Fixture::new("(loop $forever br $forever)");
         let mut m = manifest();
@@ -4606,6 +4711,51 @@ mod native {
                 );
                 assert!(!saved.exists(), "a read-only grant writes nothing");
             }
+        }
+    }
+
+    /// #43666: a file outside the plugin's folders is refused in words for the person who runs it,
+    /// and in the agent's words when an agent does. Either way nothing is written.
+    #[test]
+    fn a_plugins_refused_file_is_explained_to_whoever_runs_it() {
+        for agent in [false, true] {
+            let f = Fixture::new("call $box");
+            let outbox = f.0.join("outbox");
+            std::fs::create_dir_all(&outbox).unwrap();
+            let target = f.0.join("elsewhere.sc");
+            let args = json!({"path": target.to_string_lossy().replace('\\', "/")}).to_string();
+            let command = "file.save_as";
+            let call = format!("      i32.const 2048 i32.const {} i32.const 3072 i32.const {} i32.const 0 call $run\n", command.len(), args.len());
+            let source = component_template()
+                .replace("      call $box\n      call $box\n", &call)
+                .replace("\"file.export\"", &format!("\"{command}\")\n    (data (i32.const 3072) \"{}\"", args.replace('"', "\\22")));
+            std::fs::write(f.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+            let mut m = manifest();
+            m["runtime"]["commands"] = json!([command]);
+            m["runtime"]["permissions"] = json!({"command_groups":["file"],"files":[{"name":"outbox","read":true,"write":true}]});
+            std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
+            let mut s = Session::default();
+            s.execute("solid.box", &json!({"length":2,"width":3,"height":4})).unwrap();
+            s.plugin_state.grants.insert(
+                "sample".into(),
+                Grants {
+                    package_hash: Some(read_package(&f.path()).unwrap().approval),
+                    command_groups: BTreeSet::from(["file".into()]),
+                    folders: vec![FileGrant { name: "outbox".into(), folder: outbox.clone(), read: true, write: true }],
+                    fuel: None,
+                    memory_mib: None,
+                    input_folder: false,
+                },
+            );
+            let scope = agent.then(|| solidcraft_io::vfs::PathScope::new([f.0.clone()]));
+            let error = solidcraft_io::vfs::scoped(scope, || f.run(&mut s)).unwrap_err().to_string();
+            if agent {
+                assert!(error.contains("outside the folders this agent may use"), "{error}");
+            } else {
+                assert!(error.contains("outside the folders this plugin may use") && error.contains("Preferences > Plugins"), "{error}");
+                assert!(error.contains("outbox") && !error.contains("--allow-path") && !error.contains(r"\\?\"), "{error}");
+            }
+            assert!(!target.exists());
         }
     }
 
@@ -9594,8 +9744,15 @@ fn precompile_refuses_unknown_plugin() {
 fn listener_panel_authority_refuses_other_panels_and_design_edits() {
     let mut host = panel_host();
     host.session.plugin_state.listener_design = Some(Some(host.session.design_token()));
+    host.session.plugin_state.on_show_panel = Some("jobs".into());
+    let package = host.session.plugin_state.panels.get_mut("sample").unwrap();
+    let mut other = package.declarations.panels[0].clone();
+    other.id = "other".into();
+    package.declarations.panels.push(other);
+    package.data.insert("other".into(), ui::PanelData::default());
     let before = host.session.doc.to_json();
     host.begin_transaction().unwrap();
+    assert!(host.ui_set_data("other", &[ui::Datum { path: "/value".into(), value: ui::UiValue::Flag(true) }]).is_err());
     assert!(host.ui_set_data("another-plugins-panel", &[ui::Datum { path: "/value".into(), value: ui::UiValue::Flag(true) }]).is_err());
     host.ui_set_data("jobs", &[ui::Datum { path: "/value".into(), value: ui::UiValue::Flag(true) }]).unwrap();
     assert!(host.run_command("solid.box", &json!({"length":1,"width":1,"height":1})).is_err());
