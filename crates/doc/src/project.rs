@@ -9563,6 +9563,62 @@ mod projection_cache_tests {
         }
     }
 
+    /// Each edge's curve, its interval on it included, is the one its vertices are the ends of, and a
+    /// body another kernel holds gives the same to the last bit, with no record made of it (#42580). A
+    /// circle stays a circle by its angle. A traced intersection curve and a mesh body give none.
+    #[test]
+    #[cfg(feature = "solidcore")]
+    fn an_edges_curve_is_read_from_the_kernel_that_holds_its_body() {
+        use crate::kernel::{BoolOp, boolean, cylinder};
+        use crate::sheet_surface_shadow::tests::sampled_once::{Gives, hold_giving};
+        use solidcraft_kernel::api::record::brep::Curve;
+        let named = |body: &crate::kernel::Body| crate::ModelBody::new("Part".into(), body.clone(), 1);
+        let shaft = cylinder(Vec3::new(0.0, 0.0, -20.0), Vec3::Z, 5.0, 40.0).unwrap();
+        let across = cylinder(Vec3::new(-20.0, 0.0, 0.0), Vec3::X, 3.0, 40.0).unwrap();
+        let drilled = boolean(&shaft, &across, BoolOp::Cut).unwrap().unwrap();
+        let mut bodies: Vec<(&str, crate::kernel::Body)> = outlined_bodies().into_iter().map(|of| (of.what, of.body)).collect();
+        bodies.push(("a shaft drilled across", drilled));
+        let (mut lines, mut circles, mut splines, mut traced) = (0, 0, 0, 0);
+        for (what, body) in &bodies {
+            let own = named(body);
+            let held = hold_giving(body, Gives { record: false, ..Gives::ALL });
+            let read = named(&held);
+            let before = held.held_record_reads();
+            for e in 0..body.edge_count() {
+                let curves = edge_curves(Some(&own), e);
+                assert_eq!(edge_curves(Some(&read), e), curves, "{what}, edge {e}");
+                let [WireCurve { curve, interval }] = curves.as_slice() else {
+                    let given = body.edge_exact(e).unwrap().curve;
+                    assert!(curves.is_empty() && matches!(given, Curve::SurfaceIntersection { .. }), "{what}, edge {e}: {given:?}");
+                    traced += 1;
+                    continue;
+                };
+                match curve {
+                    Curve::Line { .. } => lines += 1,
+                    Curve::Circle { .. } => {
+                        // Every round edge here is a whole circle.
+                        assert!((interval[1] - interval[0] - std::f64::consts::TAU).abs() < 1e-9, "{what}, edge {e}: {interval:?}");
+                        circles += 1;
+                    }
+                    Curve::Spline { .. } | Curve::RationalSpline { .. } => splines += 1,
+                    other => panic!("{what}, edge {e}: {other:?}"),
+                }
+                let ends = body.topology().edge_vertices(e).unwrap().map(|v| body.vertex_point(v as usize).unwrap());
+                for (t, end) in interval.iter().zip(ends) {
+                    let at = solidcraft_kernel::curves::curve_point(curve, *t).unwrap();
+                    assert!(at.dist(end) < 1e-6, "{what}, edge {e} at {t}: {at:?}, not {end:?}");
+                }
+            }
+            assert!(edge_curves(Some(&read), body.edge_count()).is_empty(), "{what}: past the last edge");
+            assert_eq!(held.held_record_reads(), before, "{what}: {:?}", crate::kernel::record_reads().sites);
+        }
+        assert!(lines > 0 && circles > 0 && splines > 0 && traced > 0, "{lines} lines, {circles} circles, {splines} splines, {traced} traced");
+        let at = [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z];
+        let mesh = solidcraft_kernel::mesh_body(&at, &[[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]]).unwrap();
+        assert!(edge_curves(Some(&named(&mesh)), 0).is_empty());
+        assert!(edge_curves(None, 0).is_empty());
+    }
+
     #[test]
     fn projection_cache_uses_weak_body_keys_and_enforces_byte_budget() {
         // 1. Entries in global `CACHE` must hit while the model lives and drop the body cleanly
