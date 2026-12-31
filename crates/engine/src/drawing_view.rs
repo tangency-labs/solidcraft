@@ -542,6 +542,8 @@ pub struct Choice {
     pose: Vec<(u64, Vec<u64>)>,
     study: Option<StudyStep>,
     study_evaluates: bool,
+    /// Its modelled threads as thread symbols (#30710).
+    thread_symbols: bool,
 }
 
 /// Position `pose` as a key holds it: its joints' values as their bits, by joint, or its study step.
@@ -564,7 +566,7 @@ impl Choice {
             ViewConfiguration::Active => None,
             ViewConfiguration::Row(row) => Some(row),
         };
-        Choice { configuration, exploded: view.exploded.value, pose, study, study_evaluates: false }
+        Choice { configuration, exploded: view.exploded.value, pose, study, study_evaluates: false, thread_symbols: view.thread_symbols.value }
     }
 
     /// The same choice in position `pose` instead of its own: the key of the session an overlay of a
@@ -576,17 +578,18 @@ impl Choice {
 
     /// Whether it draws the design as it places its parts, as the default choice does.
     pub fn is_placed(&self) -> bool {
-        self.configuration.is_none() && self.exploded == Exploded::Assembled && self.pose.is_empty() && self.study.is_none()
+        self.configuration.is_none() && self.exploded == Exploded::Assembled && self.pose.is_empty() && self.study.is_none() && !self.thread_symbols
     }
 
     /// Whether making its copy evaluates the design, so only its view's job makes it, off the window's
     /// thread ([`crate::drawing_scene::Job::run`]). A row of the configuration table or a motion
     /// study with configuration/parameter keyframes does: on a key ([`ViewSessions::choice`]) it
-    /// changes configuration or parameter values and rebuilds the design. A plain position,
+    /// changes configuration or parameter values and rebuilds the design. So do thread symbols, whose
+    /// copy is built without the threads' grooves. A plain position,
     /// joint-only study, or exploded view doesn't: it only moves parts already built (0.02-0.38 ms
     /// a copy on the test assemblies), so any reader makes it, the window's frame paths included.
     pub fn evaluates(&self) -> bool {
-        self.row().is_some() || self.study_evaluates
+        self.row().is_some() || self.study_evaluates || self.thread_symbols
     }
 
     /// The row of the configuration table its copy is put in, if any; on a key, see
@@ -596,8 +599,9 @@ impl Choice {
     }
 }
 
-/// A copy of the design a view draws from ([`copy_for`]), and the features its configuration row fails
-/// to build that the design builds, each as `name: error`, as `config.activate` says them.
+/// A copy of the design a view draws from ([`copy_for`]), and the features it fails to build, in its
+/// configuration row or with its threads as symbols, that the design builds, each as `name: error`,
+/// as `config.activate` says them.
 pub struct ViewCopy {
     pub session: Session,
     pub failing: Vec<String>,
@@ -624,12 +628,13 @@ impl<'a> ViewSessions<'a> {
     /// The key of the session saved view `view` draws from: what it draws ([`Choice::of`]), less a row
     /// that is the design's active row while the design still matches it ([`ViewSessions::matches`]),
     /// which draws the design itself, with no copy. A row that isn't the active one, or that the design
-    /// no longer has, never asks. Every map of views by what they draw is keyed by it.
+    /// no longer has, never asks. Thread symbols count only where the design has a modelled thread. Every map of views by what they draw is keyed by it.
     pub fn choice(&self, view: &ResolvedView) -> Choice {
         let choice = Choice::of(view);
         let own = |row: &u64| self.placed.doc.configs.active_row().is_some_and(|active| active.id == *row) && self.matches();
         let study_evaluates = choice.study.and_then(|at| at.drawn(&self.placed.doc.assembly.studies)).is_some_and(|(m, _)| m.has_model_keys());
-        Choice { configuration: choice.configuration.filter(|row| !own(row)), study_evaluates, ..choice }
+        let thread_symbols = choice.thread_symbols && self.placed.doc.has_modelled_threads();
+        Choice { configuration: choice.configuration.filter(|row| !own(row)), study_evaluates, thread_symbols, ..choice }
     }
 
     /// Whether the design is still in its active row ([`solidcraft_doc::Document::configuration_matches`]):
@@ -714,7 +719,8 @@ impl<'a> ViewSessions<'a> {
     }
 }
 
-/// A copy of `placed` as a view drawing `choice` draws it: its configuration row put on it as
+/// A copy of `placed` as a view drawing `choice` draws it: with thread symbols, its modelled threads
+/// only listed, not cut ([`solidcraft_doc::Document::threads_as_symbols`]); its configuration row put on it as
 /// `config.activate` puts one ([`crate::cmd::put_row`]: the row's values and rules, the design
 /// evaluated), then its position's joints driven to their values as `joint.drive` drives them (the
 /// limits, closed loops, motion links and contact sets alike), or to a study step's as `motion.play`
@@ -730,13 +736,16 @@ pub fn copy_for(placed: &Session, choice: &Choice) -> std::result::Result<ViewCo
     let mut copy = placed.scratch();
     copy.clear_pending_moves();
     // The configuration first: the position and the explode start from the geometry it builds.
-    let mut failing = Vec::new();
+    if choice.thread_symbols {
+        copy.doc_mut().threads_as_symbols = true;
+    }
     if let Some(row) = choice.configuration {
         copy.doc.configs.row(RowKey::Id(row)).ok_or(Unmeasured::NoConfiguration)?;
         // Whatever keeps it off is said as `NotConfigured`: the message, and the command it names, are dropped.
-        let put = crate::cmd::put_row(&mut copy, RowKey::Id(row), crate::drawing_scene::CMD, crate::cmd::Failures::Refuse)
+        crate::cmd::put_row(&mut copy, RowKey::Id(row), crate::drawing_scene::CMD, crate::cmd::Failures::Refuse)
             .map_err(|_| Unmeasured::NotConfigured)?;
-        failing = put.new_errors;
+    } else if choice.thread_symbols {
+        copy.refresh();
     }
     // A study sets the values it keys, and the joints' other values follow the solve; joint values
     // set every value they give.
@@ -775,7 +784,25 @@ pub fn copy_for(placed: &Session, choice: &Choice) -> std::result::Result<ViewCo
             }
         }
     }
+    // Read off the copy as it is handed out: a study's step may have set right what the row or the
+    // symbols broke.
+    let rebuilt = choice.thread_symbols || choice.configuration.is_some();
+    let failing = if rebuilt { new_failures(&placed.model.results, &copy.model.results) } else { Vec::new() };
     Ok(ViewCopy { session: copy, failing })
+}
+
+/// Whether the design source `source` of drawing `d` names, this one or a linked one that is read, has a
+/// modelled thread a view can draw as a symbol.
+pub fn has_modelled_threads(s: &Session, d: &Drawing, source: u64) -> bool {
+    s.drawn(d, source).is_ok_and(|from| from.doc.has_modelled_threads())
+}
+
+/// Each feature that fails in `now` with an error it doesn't have in `before`, as `name: error`.
+fn new_failures(before: &[solidcraft_doc::FeatureResult], now: &[solidcraft_doc::FeatureResult]) -> Vec<String> {
+    use crate::schema::parameters::FailedFeature;
+    let had: BTreeMap<u64, String> = before.iter().filter_map(|r| Some((r.id, FailedFeature::message(r)?))).collect();
+    let failing = now.iter().filter_map(|r| Some((r, FailedFeature::message(r)?)));
+    failing.filter(|(r, error)| had.get(&r.id) != Some(error)).map(|(r, error)| format!("{}: {error}", r.name)).collect()
 }
 
 /// The joints position `pose` names that `s`'s design no longer has, in its order. A view draws with
@@ -802,14 +829,19 @@ fn position_reason(s: &Session, pose: &Pose, what: &str) -> Option<String> {
 }
 
 /// What the sheet says beside saved view `view`, drawn from `s` (#13048), as a drawn note says why:
-/// that its configuration row rebuilds with `failing` features that the design builds ([`ViewCopy`]),
+/// that its configuration row, or the design with its threads as symbols, rebuilds with `failing`
+/// features that the design builds ([`ViewCopy`]),
 /// and that its position, or one of its overlays, names joints or a motion study `s`'s design no
 /// longer has ([`position_reason`]).
 pub fn state_reason(s: &Session, view: &ResolvedView, failing: &[String]) -> Option<String> {
     let configuration = match view.configuration.value {
         ViewConfiguration::Row(id) if !failing.is_empty() => {
             let row = s.doc.configs.row(RowKey::Id(id)).map_or("", |row| row.name.as_str());
-            Some(format!("its configuration `{row}` rebuilds with {} failing feature{}", failing.len(), plural(failing.len())))
+            let symbols = if view.thread_symbols.value { ", with its threads as symbols," } else { "" };
+            Some(format!("its configuration `{row}`{symbols} rebuilds with {} failing feature{}", failing.len(), plural(failing.len())))
+        }
+        _ if view.thread_symbols.value && !failing.is_empty() => {
+            Some(format!("with its threads as symbols it rebuilds with {} failing feature{}", failing.len(), plural(failing.len())))
         }
         _ => None,
     };
@@ -919,6 +951,7 @@ pub struct OnSheet {
 
 /// Centre references still read the design's active geometry and placement. Other view states
 /// must omit them rather than put that geometry on a different configuration or position.
+/// A view with thread symbols keeps them: its bodies stand where the design's do.
 pub fn unsupported_centre_view(d: &Drawing, id: u64) -> Option<&'static str> {
     let view = d.resolve_view(id).ok()?;
     if d.own_source() != Some(view.source) {
@@ -1024,6 +1057,8 @@ pub fn not_drawable_apart(view: &ResolvedView) -> Option<&'static str> {
         Some("not supported yet: a shaded view in a position of its own")
     } else if view.configuration.value != ViewConfiguration::Active {
         Some("not supported yet: a shaded view of a configuration of its own")
+    } else if view.thread_symbols.value {
+        Some("not supported yet: a shaded view with its threads as symbols")
     } else {
         None
     }
@@ -1044,6 +1079,8 @@ pub fn not_drawable_flat(view: &ResolvedView) -> Option<&'static str> {
         Some("a flat pattern view has no overlays: it draws one body's flat")
     } else if view.configuration.value != ViewConfiguration::Active {
         Some("not supported yet: a flat pattern view of a configuration of its own")
+    } else if view.thread_symbols.value {
+        Some("a flat pattern view draws its body's flat, which shows no threads")
     } else if view.shows.value == Shows::Design {
         Some("a flat pattern view draws its body's flat whatever the browser shows: it can't show only what the design shows")
     } else {

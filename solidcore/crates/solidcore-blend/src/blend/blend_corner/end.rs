@@ -163,6 +163,9 @@ pub struct EndRefusal {
     /// The typed reason, where the refusal has one the executive notes with it (not the
     /// fork's): an application reads it to answer the refusal.
     pub reason: Option<crate::blend::fillet_executive::NoRoomReason>,
+    /// Not the fork's: the face the round ends on, where that face is too narrow beside the
+    /// blended edge for the round to end on it (SolidCraft #10971).
+    pub narrow_end_face: Option<FaceId>,
 }
 
 /// The face of `eu`; [`edge_use_without_face`] without one.
@@ -324,6 +327,58 @@ pub fn end_at_smooth_vertex(
         !found.is_empty()
             && !blend_face_closes_at(k, target, vertex, fil_eu, all_eus, tan_tol_deg)?,
     )
+}
+
+/// How far, in degrees, the edges at a smooth vertex may bend and still run on as one: the angle
+/// two tangent curves are taken as tangent within ([`DEFAULT_ANGLE_TOL`]).
+///
+/// [`DEFAULT_ANGLE_TOL`]: crate::nurbs::crv_common::DEFAULT_ANGLE_TOL
+const RUNS_ON_STRAIGHT_DEG: f64 = crate::nurbs::crv_common::DEFAULT_ANGLE_TOL;
+
+/// Not the fork's (tangency-labs/solidcore#3497): whether `corner` is an End at a smooth vertex
+/// ([`end_at_smooth_vertex`]) whose edge bends there: it runs on into the next edge within the
+/// corner's tangency tolerance, but not straight on ([`RUNS_ON_STRAIGHT_DEG`]). Its blend is cut
+/// square to its edge at the bend, which leaves the sliver the blend's own surface would still
+/// take off past it.
+///
+/// # Errors
+/// `SM_ERR_NULL_POINTER` without the corner's vertex or edge uses; those of
+/// [`continuing_edges`] and of the edges' end tangents.
+pub(crate) fn ends_square_at_a_bend(
+    k: &Kernel,
+    target: &mut Brep,
+    corner: &FilletCorner,
+) -> Result<bool> {
+    if corner.blend.map(|b| b.end) != Some(super::BlendEnd::AtSmooth) {
+        return Ok(false);
+    }
+    let fil_eu = corner
+        .solver_eus
+        .as_deref()
+        .and_then(<[EdgeuseId]>::first)
+        .copied()
+        .ok_or_else(|| filleted_eus_not_given(corner))?;
+    let all = corner
+        .all_eus
+        .as_ref()
+        .ok_or_else(|| bad_input(OP, CornerInput::RingNotSet, None))?;
+    let vertex = corner_vertex(corner)?;
+    let tol = rad_to_deg(corner.tangency_tol_radians);
+    let next = continuing_edges_inner(k, target, vertex, fil_eu, all, tol, &[], false, true, true)?;
+    let fil_edge = edge_of(target, fil_eu)?;
+    let Some(leave) = leaving_vertex(k, target, fil_edge, vertex)? else {
+        return Ok(true);
+    };
+    for e in next {
+        if let Some(on) = leaving_vertex(k, target, e, vertex)? {
+            // the sine: the cosine of so small an angle is one
+            let bend = leave.cross(on).length();
+            if leave.dot(on) < 0.0 && bend <= det::sin(RUNS_ON_STRAIGHT_DEG * (PI / 180.0)) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Not the fork's: whether a face C of the blended edge (of `fil_eu`) closes to a point at
@@ -1853,6 +1908,7 @@ fn run_on_into_the_part(
         fit,
         edge: eu1::edge(target, fil_eu)?,
         reason: None,
+        narrow_end_face: None,
     }))
 }
 
@@ -2718,6 +2774,7 @@ fn refuse_end_overflowing_side_edge(
         fit,
         edge: eu1::edge(target, fil_eu)?,
         reason: Some(crate::blend::fillet_executive::NoRoomReason::EndOverflowsSideEdge),
+        narrow_end_face: None,
     })
 }
 
@@ -3246,11 +3303,15 @@ fn end_refusal_past_side_edge(
     if !past {
         return Ok(None);
     }
+    let fil_faces = [face_of(target, fil_eu)?, radial_face(target, fil_eu)?];
     Ok(Some(EndRefusal {
         comment: describe_end_past_side_edge(fit),
         fit,
         edge: eu1::edge(target, fil_eu)?,
         reason: None,
+        narrow_end_face: [face_of(target, side_eu)?, radial_face(target, side_eu)?]
+            .into_iter()
+            .find(|f| !fil_faces.contains(f)),
     }))
 }
 
@@ -3386,6 +3447,7 @@ pub fn turn_refusal_past_side_edge(
         fit,
         edge: Some(edge),
         reason: Some(crate::blend::fillet_executive::NoRoomReason::EndOverflowsSideEdge),
+        narrow_end_face: None,
     }))
 }
 
@@ -3881,6 +3943,7 @@ fn calc_end_cap_edges(
                 fit: 0.0,
                 edge: eu1::edge(target, blended)?,
                 reason: None,
+                narrow_end_face: None,
             }));
         }
         // Not the fork's (#2406): the rail's end on the side face's own edge at the
@@ -4291,6 +4354,7 @@ fn runs_on_across_seam(
         fit: 0.0,
         edge: eu1::edge(target, fil_eu)?,
         reason: None,
+        narrow_end_face: None,
     }))
 }
 
@@ -4321,7 +4385,8 @@ fn on_concave_rim(
 /// side edge's line past the edge's end, or, in a cliff overflow (`cliff_overflow`), off
 /// the fillet — is, in a cliff overflow, left open (`note_open_end`, the end rib deleted),
 /// else refused naming the radius at which the rail reaches the side edge's far end
-/// ([`EndRefusal`]). Not the fork's (#24779): a concave round's End of mixed convexity whose
+/// ([`EndRefusal`]). Not the fork's (solidcore#3497): in a cliff overflow, an End on more than
+/// one end face runs on past them, its rails not trimmed. Not the fork's (#24779): a concave round's End of mixed convexity whose
 /// side edge is one of `concave_rims`, the rims of a cliff overflow's concave overflow trim
 /// (whose walls continued trim the blend over them), is left open the same way, whether its
 /// rail passes over that edge or touches it, not refused.
@@ -4494,6 +4559,17 @@ pub fn calc_end_edge_geom(
         (false, _, Some(rib)) if rib_is_side => edge_ends(pseudo, rib)?,
         _ => return Ok(EndEdges::Built),
     };
+    // Not the fork's (tangency-labs/solidcore#3497): in a cliff overflow the trim at creases
+    // cuts the fillet off instead, where it meets each end face as where it meets any face past
+    // a cliff, so the fillet runs on past them: neither rail is trimmed at its side edge.
+    if on_end_faces && cliff_overflow {
+        for fv in [start_fv, end_fv] {
+            pseudo
+                .fillet_vertex_mut(fv)?
+                .set_status(FilStatus::NoIntRailEu);
+        }
+        return Ok(EndEdges::Built);
+    }
     // on end faces there is no end rib, which the open end and the merge delete
     let rib_of = |end_rib: Option<EdgeId>| {
         end_rib.ok_or_else(|| {
@@ -4997,6 +5073,7 @@ fn refuse_mixed_end_past_smooth_side_edge(
             fit,
             edge: eu1::edge(target, fil_eu)?,
             reason: None,
+            narrow_end_face: None,
         }));
     }
     Ok(None)
@@ -5939,6 +6016,7 @@ fn cap_end_whose_rail_misses_side_edge(
             fit: radius - width,
             edge: eu1::edge(target, fil_eu)?,
             reason: None,
+            narrow_end_face: None,
         }));
     }
 

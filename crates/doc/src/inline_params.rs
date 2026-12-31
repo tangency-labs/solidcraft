@@ -49,13 +49,13 @@ struct Found {
 
 impl Found {
     /// If `text` is a definition, note it and leave the name in its place: `(name) / 2` for one
-    /// kept halved, a diameter kept as a radius (#34233).
+    /// kept halved, a diameter kept as a radius (#34233), and `(name) / (40 mm)` for a size kept as
+    /// a factor, whose parameter is a length.
     fn take(&mut self, text: &mut String, reads: Reads) {
-        let (name, rhs, halved) = match (expr::definition(text), expr::halved_definition(text)) {
-            (Some((name, rhs)), _) => (name, rhs, false),
-            (None, Some((name, rhs))) => (name, rhs, true),
-            (None, None) => return,
-        };
+        let Some((name, rhs)) = defined(text) else { return };
+        let halved = expr::halved_definition(text).is_some();
+        let over = expr::sized_definition(text).map(|(_, _, over)| over);
+        let reads = if over.is_some() { Reads::Typed(Kind::Length) } else { reads };
         if rhs.is_empty() {
             self.problem.get_or_insert_with(|| format!("`{name} =` needs a value after the `=`"));
             return;
@@ -80,18 +80,27 @@ impl Found {
             }
             None => self.defs.push(Pending { name: name.clone(), expression, unit }),
         }
-        *text = if halved { format!("({name}) / 2") } else { name };
+        *text = match over {
+            Some(over) => format!("({name}) / ({over} mm)"),
+            None if halved => format!("({name}) / 2"),
+            None => name,
+        };
     }
 
     /// [`Found::take`] for an expression field.
     fn take_expr(&mut self, e: &mut expr::Expr, reads: Reads) {
-        if expr::definition(e.as_str()).is_none() && expr::halved_definition(e.as_str()).is_none() {
+        if defined(e.as_str()).is_none() {
             return;
         }
         let mut text = e.as_str().to_string();
         self.take(&mut text, reads);
         *e = text.into();
     }
+}
+
+/// The name and expression of the definition `text` is, also of one kept halved or as a factor.
+fn defined(text: &str) -> Option<(&str, &str)> {
+    expr::definition(text).or_else(|| expr::halved_definition(text)).or_else(|| expr::sized_definition(text).map(|(name, rhs, _)| (name, rhs)))
 }
 
 /// A bare number in the design's length unit, as a typed length reads it.
@@ -116,7 +125,7 @@ impl Document {
     pub fn define_inline(&mut self) -> Result<Vec<Defined>> {
         // Where a definition is refused: a parameter's expression defines nothing else (the
         // parameters command renames the parameter instead), nor does a configuration row.
-        let defines = |t: &str| expr::definition(t).or_else(|| expr::halved_definition(t)).map(|(n, _)| n.to_string());
+        let defines = |t: &str| defined(t).map(|(n, _)| n.to_string());
         if let Some((p, other)) = self.params.iter().filter(|p| !p.model).find_map(|p| defines(&p.expr).map(|n| (p, n))) {
             return Err(DocError::Invalid(format!(
                 "the expression of `{}` cannot define another parameter `{other}`: add `{other}` as a parameter of its own",

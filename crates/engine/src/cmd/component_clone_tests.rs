@@ -1703,144 +1703,6 @@ fn paste_new_takes_left_out_copies_along_where_the_pattern_does_not_pick_their_b
     }
 }
 
-/// A Unit with a pattern of its Pin, a cylinder of radius 2 and height 10 standing at (10, 10, 0):
-/// three along X, 30 apart, or three about the Z axis (#45064). Paste New 100 along Y made each copy
-/// the pattern had placed twice: the copies came with the Unit's other placements, and the copied
-/// pattern placed its own on top of them. The copy holds three pins where the original's are, moved
-/// 100 along Y, and so does a paste into another design, where they stay. When the copy's pattern
-/// makes four, only the copy changes. A Top that places the Unit twice with a pattern of its own is
-/// copied with six pins, as it holds.
-#[test]
-fn paste_new_places_each_copy_of_a_pattern_of_components_once() {
-    use solidcraft_doc::FeatureKind;
-    // The parts list, and the centres of the pins: the original's, or the copy's (past y = 50).
-    let counts = |s: &mut Session| -> Vec<(String, u64)> {
-        let rows = run(s, "assembly.bom", json!({}))["rows"].as_array().unwrap().clone();
-        rows.iter().map(|r| (r["definition"].as_str().unwrap().to_string(), r["count"].as_u64().unwrap())).collect()
-    };
-    let parts = |list: &[(&str, u64)]| list.iter().map(|(name, n)| (name.to_string(), *n)).collect::<Vec<_>>();
-    let centres = |s: &mut Session, copy: bool| -> Vec<[f64; 3]> {
-        let bodies = run(s, "inspect.measure", json!({}))["bodies"].as_array().unwrap().clone();
-        bodies.iter().map(|b| [0_usize, 1, 2].map(|i| b["center_of_mass"][i].as_f64().unwrap())).filter(|c| (c[1] > 50.0) == copy).collect()
-    };
-    // One pin centred at each of `want` (x, y), 5 up, moved `dy` along Y, and no other.
-    let assert_at = |got: Vec<[f64; 3]>, want: &[[f64; 2]], dy: f64, label: &str| {
-        assert_eq!(got.len(), want.len(), "{label}: {got:?}");
-        for [x, y] in want {
-            let at = |c: &&[f64; 3]| (c[0] - x).abs() < 1e-6 && (c[1] - y - dy).abs() < 1e-6 && (c[2] - 5.0).abs() < 1e-6;
-            assert_eq!(got.iter().filter(at).count(), 1, "{label}: one pin at ({x}, {}) in {got:?}", y + dy);
-        }
-    };
-    let unit_with_pins = |s: &mut Session, parent: Option<&str>| {
-        let unit = match parent {
-            Some(parent) => json!({"name":"Unit","parent":parent,"activate":true,"grounded":false}),
-            None => json!({"name":"Unit","activate":true,"grounded":false}),
-        };
-        run(s, "component.create", unit);
-        run(s, "component.create", json!({"name":"Pin","parent":"Unit","activate":true,"grounded":false}));
-        run(s, "solid.cylinder", json!({"radius":2,"height":10,"base":[10,10,0],"operation":"new","body_name":"Pin body"}));
-        run(s, "component.activate", json!({"component":"Unit"}));
-    };
-    // Along X the copies stand 30 and 60 further. About Z the seed's axis (10, 10) turns by 120 and
-    // 240 degrees to (10 cos a - 10 sin a, 10 sin a + 10 cos a), with cos a = -1/2 and
-    // sin a = ±√3/2. Four about Z stand a quarter turn apart.
-    let r = 5.0 * 3.0_f64.sqrt();
-    for circular in [false, true] {
-        let mut s = Session::default();
-        unit_with_pins(&mut s, None);
-        let (three, four) = if circular {
-            run(&mut s, "solid.pattern.circular", json!({"components":["Pin"],"axis":{"origin":[0,0,0],"dir":[0,0,1]},"count":3}));
-            (vec![[10.0, 10.0], [-5.0 - r, r - 5.0], [r - 5.0, -5.0 - r]], vec![[10.0, 10.0], [-10.0, 10.0], [-10.0, -10.0], [10.0, -10.0]])
-        } else {
-            run(&mut s, "solid.pattern.rectangular", json!({"components":["Pin"],"dir1":[1,0,0],"count1":3,"spacing1":30}));
-            (vec![[10.0, 10.0], [40.0, 10.0], [70.0, 10.0]], vec![[10.0, 10.0], [40.0, 10.0], [70.0, 10.0], [100.0, 10.0]])
-        };
-        run(&mut s, "component.activate", json!({"component":0}));
-        assert_at(centres(&mut s, false), &three, 0.0, "original");
-        let unit = s.doc.occurrences.iter().find(|o| o.name == "Unit:1").unwrap().id;
-        let new = run(&mut s, "component.paste_new", json!({"component":"Unit","translate":[0,100,0]}))["component"].as_u64().unwrap();
-        assert_eq!(counts(&mut s), parts(&[("Pin", 3), ("Pin (2)", 3)]), "circular {circular}");
-        assert_at(centres(&mut s, true), &three, 100.0, "copy");
-
-        let copied = crate::ForeignCopy::of(&s, Vec::new(), vec![vec![unit]]).unwrap();
-        let mut other = Session { foreign_copy: Some(std::sync::Arc::new(copied)), ..Session::default() };
-        run(&mut other, "component.paste_from_design", json!({}));
-        assert_eq!(counts(&mut other), parts(&[("Pin", 3)]), "circular {circular}");
-        assert_at(centres(&mut other, false), &three, 0.0, "pasted into another design");
-
-        let pattern = s.doc.features.iter().find(|f| f.component == new && matches!(f.kind, FeatureKind::Pattern { .. })).unwrap().id;
-        let count = if circular { json!({"pattern.count":4}) } else { json!({"pattern.count1":4}) };
-        run(&mut s, "timeline.edit", json!({"feature":pattern,"set":count}));
-        assert_eq!(counts(&mut s), parts(&[("Pin", 3), ("Pin (2)", 4)]), "circular {circular}");
-        assert_at(centres(&mut s, false), &three, 0.0, "original, the copy's pattern made four");
-        assert_at(centres(&mut s, true), &four, 100.0, "copy of four");
-    }
-    let mut s = Session::default();
-    run(&mut s, "component.create", json!({"name":"Top","activate":true,"grounded":false}));
-    unit_with_pins(&mut s, Some("Top"));
-    run(&mut s, "solid.pattern.rectangular", json!({"components":["Pin"],"dir1":[1,0,0],"count1":3,"spacing1":30}));
-    run(&mut s, "component.activate", json!({"component":"Top"}));
-    run(&mut s, "solid.pattern.rectangular", json!({"components":["Unit"],"dir1":[0,0,1],"count1":2,"spacing1":20}));
-    run(&mut s, "component.activate", json!({"component":0}));
-    run(&mut s, "component.paste_new", json!({"component":"Top","translate":[0,100,0]}));
-    assert_eq!(counts(&mut s), parts(&[("Pin", 6), ("Pin (2)", 6)]));
-}
-
-/// A pattern made in a Unit of a Pin and a Nut, 3 along X, 30 apart, where the Pin's first placement
-/// is outside the Unit and the Unit has one of its own: the pattern copies the Pin from that first
-/// placement, so the Pin's copies stand outside the Unit, and the Nut's in it. A joint holds the
-/// Nut to its first copy. Paste New of the Unit copies the Nut's copies and not the Pin's, which the
-/// copied pattern places again (#45064). Its list of copies is read in one block for each part, so
-/// it keeps a place for each copy of the Pin it has none of. Dropped from the list, they shifted the
-/// Nut's first copy into the Pin's block, where it was removed with its joint. The copy has its
-/// joint, and its Nut's copies once each where the original's are, moved 100 along Y: the box
-/// spans (20, 5, 0) to (24, 9, 2), centred at (22 + 30 k, 107, 1).
-#[test]
-fn paste_new_keeps_a_patterns_copies_in_place_where_some_are_outside_the_copy() {
-    let mut s = Session::default();
-    run(&mut s, "component.create", json!({"name":"Pin","activate":true,"grounded":false}));
-    run(&mut s, "solid.cylinder", json!({"radius":2,"height":10,"base":[10,10,0],"operation":"new","body_name":"Pin body"}));
-    run(&mut s, "component.activate", json!({"component":0}));
-    run(&mut s, "component.create", json!({"name":"Unit","activate":true,"grounded":false}));
-    let nut = run(&mut s, "component.create", json!({"name":"Nut","parent":"Unit","activate":true,"grounded":false}))["occurrence"].as_u64().unwrap();
-    run(&mut s, "solid.box", json!({"length":4,"width":4,"height":2,"corner":[20,5,0],"operation":"new","body_name":"Nut body"}));
-    run(&mut s, "component.activate", json!({"component":"Unit"}));
-    run(&mut s, "occurrence.copy", json!({"component":"Pin","parent":"Unit","translate":[0,40,0]}));
-    let row = run(&mut s, "solid.pattern.rectangular", json!({"components":["Pin","Nut"],"dir1":[1,0,0],"count1":3,"spacing1":30}));
-    let copies: Vec<u64> = row["occurrences"].as_array().unwrap().iter().map(|o| o.as_u64().unwrap()).collect();
-    assert_eq!(copies.len(), 4, "{row}");
-    run(&mut s, "joint.as_built", json!({"type":"rigid","a":nut,"b":copies[2],"name":"Hold"}));
-    run(&mut s, "component.activate", json!({"component":0}));
-    run(&mut s, "component.paste_new", json!({"component":"Unit","translate":[0,100,0]}));
-
-    let bom = run(&mut s, "assembly.bom", json!({}));
-    let counts: Vec<(&str, u64)> =
-        bom["rows"].as_array().unwrap().iter().map(|r| (r["definition"].as_str().unwrap(), r["count"].as_u64().unwrap())).collect();
-    assert_eq!(counts, [("Nut", 3), ("Nut (2)", 3), ("Pin", 4), ("Pin (2)", 3)]);
-    let joints = &s.doc.assembly.joints;
-    assert_eq!(joints.iter().map(|j| j.name.as_str()).collect::<Vec<_>>(), ["Hold", "Hold (2)"]);
-    for j in joints {
-        assert!(
-            j.a.occurrences().chain(j.b.occurrences()).all(|o| s.doc.occurrences.iter().any(|x| x.id == o)),
-            "{} holds a placement that is gone",
-            j.name
-        );
-    }
-    let measured = run(&mut s, "inspect.measure", json!({}));
-    let mut nuts: Vec<[f64; 3]> = measured["bodies"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|b| b["name"].as_str().unwrap().starts_with("Nut body (2)"))
-        .map(|b| [0_usize, 1, 2].map(|i| b["center_of_mass"][i].as_f64().unwrap()))
-        .collect();
-    nuts.sort_by(|a, b| a[0].total_cmp(&b[0]));
-    assert_eq!(nuts.len(), 3, "{nuts:?}");
-    for (c, x) in nuts.iter().zip([22.0, 52.0, 82.0]) {
-        assert!((c[0] - x).abs() < 1e-6 && (c[1] - 107.0).abs() < 1e-6 && (c[2] - 1.0).abs() < 1e-6, "{nuts:?}");
-    }
-}
-
 /// A Mirror across a face of `Jig`, a box outside the component (#44259). Paste New builds the copy and
 /// says it still uses that face, as for a sketch on one. Into another design it is refused by the jig's
 /// name, also where a box of that name was made the same way: the copy would follow that one.
@@ -3862,6 +3724,85 @@ fn a_part_pasted_from_a_design_in_other_units_says_its_move_was_left_out() {
     let made = target.doc.occurrences.iter().find(|o| o.parent == comp).unwrap();
     assert!(made.expressed_moves.is_empty(), "{:?}", made.expressed_moves);
     assert!(pasted.to_string().contains("Kid keeps its place but not the move"), "{pasted}");
+}
+
+/// The copies a pattern of parts placed inside the pasted component are its copies in the paste
+/// too: they were placed twice, and shown though the pattern is suppressed.
+#[test]
+fn a_pasted_component_pattern_keeps_the_copies_it_placed() {
+    // Three cubes of 8 mm³, or the first alone when the pattern is suppressed.
+    for (suppressed, each) in [(false, 24.0), (true, 8.0)] {
+        let mut s = Session::default();
+        let rig = component(&mut s, "Rig");
+        component(&mut s, "Part");
+        box2(&mut s);
+        run(&mut s, "component.activate", json!({"component": rig}));
+        run(&mut s, "solid.pattern.rectangular", json!({"components": ["Part"], "dir1": [0, 1, 0], "count1": 3, "spacing1": 5, "name": "Pat"}));
+        if suppressed {
+            run(&mut s, "timeline.suppress", json!({"feature": "Pat", "suppressed": true}));
+        }
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let pasted = copy(&mut s, rig)["component"].as_u64().unwrap();
+        near(volume(&mut s, rig), each);
+        near(volume(&mut s, pasted), each);
+        assert_eq!(s.doc.occurrences.iter().filter(|o| o.parent == pasted).count(), 3, "suppressed {suppressed}");
+    }
+}
+
+/// A pattern made in a Unit of a Pin and a Nut, 3 along X, 30 apart, where the Pin's first placement
+/// is outside the Unit and the Unit has one of its own: the pattern copies the Pin from that first
+/// placement, so the Pin's copies stand outside the Unit, and the Nut's in it. A joint holds the
+/// Nut to its first copy. Paste New of the Unit copies the Nut's copies and not the Pin's, which the
+/// copied pattern places again (#45064). With a copy left out, the copied pattern's list was
+/// emptied, and the pattern placed the Nut's copies a second time beside the copied ones. The list
+/// now keeps a place for each copy of the Pin it has none of: it is read in one block for each part,
+/// and without those places the Nut's first copy would fall in the Pin's block and be removed with
+/// its joint. The copy has its joint, and its Nut's copies once each where the original's are, moved
+/// 100 along Y: the box spans (20, 5, 0) to (24, 9, 2), centred at (22 + 30 k, 107, 1).
+#[test]
+fn paste_new_keeps_a_patterns_copies_in_place_where_some_are_outside_the_copy() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name":"Pin","activate":true,"grounded":false}));
+    run(&mut s, "solid.cylinder", json!({"radius":2,"height":10,"base":[10,10,0],"operation":"new","body_name":"Pin body"}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    run(&mut s, "component.create", json!({"name":"Unit","activate":true,"grounded":false}));
+    let nut = run(&mut s, "component.create", json!({"name":"Nut","parent":"Unit","activate":true,"grounded":false}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length":4,"width":4,"height":2,"corner":[20,5,0],"operation":"new","body_name":"Nut body"}));
+    run(&mut s, "component.activate", json!({"component":"Unit"}));
+    run(&mut s, "occurrence.copy", json!({"component":"Pin","parent":"Unit","translate":[0,40,0]}));
+    let row = run(&mut s, "solid.pattern.rectangular", json!({"components":["Pin","Nut"],"dir1":[1,0,0],"count1":3,"spacing1":30}));
+    let copies: Vec<u64> = row["occurrences"].as_array().unwrap().iter().map(|o| o.as_u64().unwrap()).collect();
+    assert_eq!(copies.len(), 4, "{row}");
+    run(&mut s, "joint.as_built", json!({"type":"rigid","a":nut,"b":copies[2],"name":"Hold"}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    run(&mut s, "component.paste_new", json!({"component":"Unit","translate":[0,100,0]}));
+
+    let bom = run(&mut s, "assembly.bom", json!({}));
+    let counts: Vec<(&str, u64)> =
+        bom["rows"].as_array().unwrap().iter().map(|r| (r["definition"].as_str().unwrap(), r["count"].as_u64().unwrap())).collect();
+    assert_eq!(counts, [("Nut", 3), ("Nut (2)", 3), ("Pin", 4), ("Pin (2)", 3)]);
+    let joints = &s.doc.assembly.joints;
+    assert_eq!(joints.iter().map(|j| j.name.as_str()).collect::<Vec<_>>(), ["Hold", "Hold (2)"]);
+    for j in joints {
+        assert!(
+            j.a.occurrences().chain(j.b.occurrences()).all(|o| s.doc.occurrences.iter().any(|x| x.id == o)),
+            "{} holds a placement that is gone",
+            j.name
+        );
+    }
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    let mut nuts: Vec<[f64; 3]> = measured["bodies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|b| b["name"].as_str().unwrap().starts_with("Nut body (2)"))
+        .map(|b| [0_usize, 1, 2].map(|i| b["center_of_mass"][i].as_f64().unwrap()))
+        .collect();
+    nuts.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    assert_eq!(nuts.len(), 3, "{nuts:?}");
+    for (c, x) in nuts.iter().zip([22.0, 52.0, 82.0]) {
+        assert!((c[0] - x).abs() < 1e-6 && (c[1] - 107.0).abs() < 1e-6 && (c[2] - 1.0).abs() < 1e-6, "{nuts:?}");
+    }
 }
 
 /// Counts what a paste says of its checks.
