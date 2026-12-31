@@ -12,14 +12,15 @@ use crate::ui_kit::{Container, Surface};
 use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use egui::{Color32, Pos2, Stroke, vec2};
-use solidcraft_engine::Sel;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::{ObjectEnd, PatternDistance};
 use solidcraft_engine::geom::Mesh;
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_engine::{MeasureDrawing, Sel};
 
 use crate::SolveApp;
-use crate::dialogs::{Dialog, Kind};
+use crate::dialogs::{Dialog, Kind, Shown};
+use crate::measure_drawing::end_dot;
 use crate::viewport::{Proj, projected_polygon};
 use solidcraft_theme::Tokens;
 
@@ -717,7 +718,7 @@ fn quick_measure_paths(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Pa
     if !ui.input(|i| i.pointer.primary_down()) {
         labels.grab = None;
     }
-    measure_line(app, ui, painter, proj, &r, None, &mut labels, false);
+    measure_line(app, ui, painter, proj, &r, (None, None), &mut labels, false);
     app.quick_measure.labels = labels;
 }
 
@@ -776,13 +777,13 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         return;
     }
     draw_normal_arrows(app, painter, proj, &d);
-    if let Kind::Measure { result, show, labels, dual_units, .. } = &mut d.kind {
+    if let Kind::Measure { result, show, drawn, labels, dual_units, .. } = &mut d.kind {
         labels.start_frame();
         if !ui.input(|i| i.pointer.primary_down()) {
             labels.grab = None;
         }
         if let Some(r) = result {
-            measure_line(app, ui, painter, proj, r, *show, labels, *dual_units);
+            measure_line(app, ui, painter, proj, r, (*show, drawn.as_ref()), labels, *dual_units);
             app.dialog = Some(d);
             return;
         }
@@ -1538,7 +1539,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     // small ([`arrow_ends`]): the dot on the edge goes under them, not over their heads.
     let dot_under = matches!(d.kind, Kind::Fillet { .. }) && dir.is_some();
     if dot_under {
-        measure_end(painter, bs);
+        end_dot(painter, bs);
     }
     // A chamfer of two distances: Distance 2 gets its own arrow along the other face.
     let faces = chamfer_face_dirs(app, d, base);
@@ -2019,7 +2020,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
                 arrow(painter, bs, bt, ink);
             }
             if clear == 0.0 && !dot_under {
-                measure_end(painter, bs);
+                end_dot(painter, bs);
                 dot_drawn = true;
             }
             handles.push(arrow_grab(bs, ts, scale));
@@ -4153,6 +4154,11 @@ impl MeasureLabels {
         self.drawn.iter().chain(&self.gap_drawn).flatten().any(|r| r.contains(p))
     }
 
+    /// Where the labels were in the last frame, for what else is written in the view to stay clear.
+    pub(crate) fn places(&self) -> impl Iterator<Item = egui::Rect> {
+        self.drawn.iter().chain(&self.gap_drawn).flatten().copied()
+    }
+
     /// How far label `i` was dragged (zero: in its own place).
     pub(crate) fn offset(&self, i: usize) -> egui::Vec2 {
         let offset = if i < PAIR_LABELS { self.offset.get(i) } else { self.gap_offset.get(i - PAIR_LABELS) };
@@ -4227,72 +4233,88 @@ fn drag_label(ui: &mut egui::Ui, labels: &mut MeasureLabels, i: usize, rect: egu
 
 /// `rect` moved by a dragged label's `offset`, kept inside the view so it can be dragged back.
 fn moved_label(proj: &Proj, rect: egui::Rect, offset: egui::Vec2) -> egui::Rect {
-    if offset == egui::Vec2::ZERO {
-        return rect;
-    }
-    let bounds = proj.rect.shrink(4.0);
-    let moved = rect.translate(offset);
-    let min = egui::pos2(
-        moved.left().clamp(bounds.left(), (bounds.right() - rect.width()).max(bounds.left())),
-        moved.top().clamp(bounds.top(), (bounds.bottom() - rect.height()).max(bounds.top())),
-    );
-    egui::Rect::from_min_size(min, rect.size())
+    if offset == egui::Vec2::ZERO { rect } else { label_in_view(proj, rect.translate(offset)) }
 }
 
-/// The measured distance: a line between the ends of the shown measure (the centres for
-/// centre to centre, the closest or farthest points) with its length. Its labels can be dragged
-/// away from the part; a moved one keeps a leader to what it measures.
+/// The label `moved`, pushed back inside the view where it left it.
+fn label_in_view(proj: &Proj, moved: egui::Rect) -> egui::Rect {
+    let bounds = proj.rect.shrink(4.0);
+    let min = egui::pos2(
+        moved.left().clamp(bounds.left(), (bounds.right() - moved.width()).max(bounds.left())),
+        moved.top().clamp(bounds.top(), (bounds.bottom() - moved.height()).max(bounds.top())),
+    );
+    egui::Rect::from_min_size(min, moved.size())
+}
+
+/// `label` where it can be read: in the view's free part, and beside the open window where there is
+/// room.
+fn label_in_sight(app: &SolveApp, proj: &Proj, label: egui::Rect) -> egui::Rect {
+    let space = crate::shell::label_space(app, proj.rect).shrink(4.0);
+    let windows: Vec<_> = app.viewport.dialog_rect.into_iter().collect();
+    crate::viewport_layout::clear_place(label, space, &windows, &[], 4.0).unwrap_or_else(|| label_in_view(proj, label))
+}
+
+/// The value of a measurement shown on the model: a line between the ends of the shown distance
+/// (the centres for centre to centre, the closest or farthest points), or any other value as what
+/// it is (#44972, `drawn`), with its label. The labels can be dragged away from the part; a moved
+/// one keeps a leader to what it measures.
 fn measure_line(
     app: &SolveApp,
     ui: &mut egui::Ui,
     painter: &egui::Painter,
     proj: &Proj,
     r: &serde_json::Value,
-    show: Option<crate::dialogs::Shown>,
+    (show, drawn): (Option<Shown>, Option<&crate::dialogs::Drawn>),
     labels: &mut MeasureLabels,
     dual: bool,
 ) {
     let t = Tokens::get();
-    if let Some(sp) = r.get("spacing").filter(|sp| sp.is_object()) {
-        measure_spacing(app, ui, painter, proj, sp, labels, dual);
+    let Some(which) = crate::dialogs::current_shown(r, show) else {
+        // Nothing chosen to show draws the spacing. Nothing shown by choice draws nothing.
+        if show != Some(Shown::Nothing)
+            && let Some(sp) = r.get("spacing").filter(|sp| sp.is_object())
+        {
+            measure_spacing(app, ui, painter, proj, sp, labels, dual);
+        }
         return;
-    }
-    let Some((_, d, a, b)) = crate::dialogs::shown_distance(r, show) else { return };
-    if !a.is_finite() || !b.is_finite() || !d.is_finite() {
-        return;
-    }
-    let (Some(sa), Some(sb)) = (proj.to_screen(a), proj.to_screen(b)) else { return };
-    if !sa.is_finite() || !sb.is_finite() {
-        return;
-    }
-    painter.line_segment([sa, sb], Stroke::new(2.0, t.manipulator));
-    for s in [sa, sb] {
-        measure_end(painter, s);
-    }
-    let mid = sa + (sb - sa) * 0.5;
-    let galley = painter.layout_no_wrap(
-        crate::prefs::show_measure(app, d, 1, dual),
-        egui::FontId::proportional(solidcraft_theme::Tokens::get().font_label),
-        t.text,
-    );
-    let own = egui::Rect::from_min_size(mid + vec2(10.0, -14.0), galley.size() + vec2(10.0, 6.0));
+    };
+    // Only a distance has two numbered ends and offsets along the axes.
+    let line;
+    let (text, drawing, ends) = match crate::dialogs::shown_distance(r, Some(which)).filter(|(of, ..)| *of == which) {
+        Some((_, d, a, b)) => {
+            if !d.is_finite() {
+                return;
+            }
+            line = MeasureDrawing::Span { from: a, to: b };
+            (crate::prefs::show_measure(app, d, 1, dual), &line, Some((a, b)))
+        }
+        None => {
+            let Some(drawing) = drawn.filter(|drawn| drawn.of == which).and_then(|drawn| drawn.drawing.as_ref()) else { return };
+            let Some(text) = crate::dialogs::shown_text(app, r, which, dual) else { return };
+            (text, drawing, None)
+        }
+    };
+    let galley = painter.layout_no_wrap(text, egui::FontId::proportional(t.font_label), t.text);
+    let Some(place) = crate::measure_drawing::paint(painter, proj, drawing, galley.size() + vec2(10.0, 6.0)) else { return };
+    let crate::measure_drawing::Place { at, beside, leads } = place;
+    // Close up, what is measured can be near the view's edge or past it: the label stays in the view,
+    // and is dragged from where it shows.
+    let own = if ends.is_some() { beside } else { label_in_sight(app, proj, beside) };
     let rect = moved_label(proj, own, labels.offset(0));
-    pick_numbers(painter, sa, sb, rect);
+    let on_screen = ends.and_then(|(a, b)| Some((proj.to_screen(a)?, proj.to_screen(b)?)));
+    if let Some((sa, sb)) = on_screen {
+        pick_numbers(painter, sa, sb, rect);
+    }
     crate::scenario::publish_target("measure:label", rect);
-    if app.preferences.measure_axis_distances {
+    if let Some((a, b)) = ends.filter(|_| app.preferences.measure_axis_distances) {
         measure_components(app, ui, painter, proj, a, b, rect, labels, dual);
     }
-    if rect != own {
-        painter.line_segment([mid, rect.clamp(mid)], Stroke::new(1.0, t.manipulator));
+    if leads || rect != beside {
+        painter.line_segment([at, rect.clamp(at)], Stroke::new(1.0, t.manipulator));
     }
     painter.rect(rect, t.radius_sm.saturating_sub(1), t.overlay, t.control_border_stroke(t.border), egui::StrokeKind::Inside);
     painter.galley(rect.min + vec2(5.0, 3.0), galley, t.text);
     drag_label(ui, labels, 0, rect);
-}
-
-/// The dot at an end of a measured line, and on the edge under a fillet's or chamfer's arrow.
-fn measure_end(painter: &egui::Painter, at: Pos2) {
-    painter.circle(at, 3.5, Tokens::get().manipulator, Stroke::new(1.0, Color32::WHITE));
 }
 
 /// The spacing of three or more round items (#10170): a line between each neighbouring pair of
@@ -4322,7 +4344,7 @@ fn measure_spacing(
         let colour = if odd(g) { t.warning } else { t.manipulator };
         painter.line_segment([sa, sb], Stroke::new(2.0, colour));
         for s in [sa, sb] {
-            measure_end(painter, s);
+            end_dot(painter, s);
         }
         // The first centre of each gap takes its item's number; a row's last centre, which
         // starts no gap, takes its own below.
@@ -5422,6 +5444,7 @@ pub(crate) fn arrow_wide(painter: &egui::Painter, a: Pos2, b: Pos2, col: Color32
 mod tests {
     use super::*;
     use cad_geom::det::DetMath;
+    use solidcraft_engine::Reading;
 
     #[test]
     fn a_new_handle_takes_only_an_unclaimed_press_on_its_own_layer() {
@@ -5510,6 +5533,63 @@ mod tests {
         assert_eq!(nearest_on_polyline(&edge, p(4.0, 2.0)), Some(p(4.0, 0.0)));
         assert_eq!(nearest_on_polyline(&edge, p(15.0, 1.0)), Some(p(10.0, 0.0)));
         assert_eq!(nearest_on_polyline(&edge, p(-3.0, -1.0)), Some(p(0.0, 0.0)));
+    }
+
+    /// A circle's rim 5 points from the right edge of a view 800 wide: its label has no room past the
+    /// rim and rests inside the view. A pull of 50 to the left moves it by 50 from there, and its
+    /// leader still starts at the rim.
+    #[test]
+    fn a_circles_label_at_the_views_edge_follows_a_pull_from_where_it_rests() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.cylinder", serde_json::json!({"radius": 2, "height": 5, "base": [0, 0, 0], "body_name": "Pin"})).unwrap();
+        let items = serde_json::json!([{"type": "edge", "body": "Pin", "point": [2, 0, 5]}]);
+        let r = h.app.run("inspect.measure", serde_json::json!({ "items": items })).unwrap();
+        for reading in [Reading::Diameter, Reading::Radius] {
+            let show = Shown::Item(0, reading);
+            let picks = [Sel::Edge { body: "Pin".into(), index: 0, point: Vec3::new(2.0, 0.0, 5.0) }];
+            let drawing = h.app.session.measure_drawing(&picks, reading);
+            let Some(MeasureDrawing::Across { to: rim, .. }) = drawing else { panic!("{drawing:?}") };
+            let drawn = crate::dialogs::Drawn { of: show, drawing };
+            let view = egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+            let mut cam = solidcraft_viewport::Camera::default().looking_from(Vec3::Z);
+            let proj = |cam: solidcraft_viewport::Camera| Proj { cam, vp: cam.view_proj(4.0 / 3.0, 100.0), rect: view, bounds: None };
+            // Move the view until the rim is at x = 795.
+            let (at, right) = (proj(cam).to_screen(rim).unwrap(), cam.basis().0);
+            let px = f64::from(proj(cam).to_screen(rim + right).unwrap().x - at.x);
+            cam.target += right * (f64::from(at.x - 795.0) / px);
+            let proj = proj(cam);
+            let rim = proj.to_screen(rim).unwrap();
+            assert!((rim.x - 795.0).abs() < 0.01, "{rim:?}");
+
+            let ctx = egui::Context::default();
+            let mut labels = MeasureLabels::default();
+            let mut frame = |events: Vec<egui::Event>| {
+                let input = egui::RawInput { screen_rect: Some(view), events, ..Default::default() };
+                let mut output = ctx.run_ui(input, |ui| {
+                    let painter = ui.painter().clone();
+                    measure_line(&h.app, ui, &painter, &proj, &r, (Some(show), Some(&drawn)), &mut labels, false);
+                });
+                output.textures_delta.clear();
+                let leader = output.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::LineSegment { points, stroke } if stroke.width == 1.0 => Some(*points),
+                    _ => None,
+                });
+                (crate::scenario::rect_of("measure:label").unwrap(), leader.unwrap())
+            };
+            let button =
+                |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            frame(vec![]);
+            let (rest, leader) = frame(vec![]);
+            assert!((rest.right() - 796.0).abs() < 0.01 && leader[0].distance(rim) < 0.01, "in the view: {rest:?}, {leader:?}");
+            let from = rest.center();
+            frame(vec![egui::Event::PointerMoved(from), button(from, true)]);
+            let to = from - vec2(50.0, 0.0);
+            frame(vec![egui::Event::PointerMoved(to)]);
+            frame(vec![button(to, false)]);
+            let (moved, leader) = frame(vec![]);
+            assert!((moved.min - rest.min - vec2(-50.0, 0.0)).length() < 0.01, "pulled by 50: {rest:?} to {moved:?}");
+            assert!(leader[0].distance(rim) < 0.01 && leader[1].distance(moved.clamp(rim)) < 0.01, "{leader:?} from {rim:?} to {moved:?}");
+        }
     }
 
     #[test]

@@ -75,6 +75,30 @@ impl Timeline {
         Timeline { made, steps }
     }
 
+    /// An active transfer already moved the selected placement's reference to its destination.
+    /// A reference still at the source belongs to a sibling, even if it is now the only one.
+    pub(super) fn transferred_from(&self, doc: &solidcraft_doc::Document, component: u64, name: &str, maker: u64) -> bool {
+        // Under the name and maker it has at that step: a conversion before it gave it new ones.
+        let left = std::cell::RefCell::new(None);
+        self.follow((name, maker), |step, body| {
+            if let Some(FeatureKind::BodyTransfer { from, bodies, .. }) = doc.feature(step.feature).map(|f| &f.kind)
+                && *from == component
+                && bodies.iter().any(|b| b.0 == body.0)
+                && find(&step.before, body).is_some()
+            {
+                *left.borrow_mut() = Some((step.feature, body.0.to_string()));
+            }
+            None
+        });
+        let Some((transfer, body)) = left.into_inner() else { return false };
+        // A later transfer brought it back and is off now: the reference came back with that one,
+        // and the body is where it was before.
+        let after = doc.features.iter().skip_while(|f| f.id != transfer).skip(1);
+        let off = after.filter(|f| self.steps.iter().all(|step| step.feature != f.id));
+        let mut back = off.filter_map(|f| if let FeatureKind::BodyTransfer { to, bodies, .. } = &f.kind { Some((to, bodies)) } else { None });
+        !back.any(|(to, bodies)| *to == component && bodies.iter().any(|b| b.0 == body))
+    }
+
     /// The body `maker` made under `name`, as the timeline leaves it.
     pub(super) fn now(&self, name: &str, maker: u64) -> BodyNow {
         self.follow((name, maker), moved)

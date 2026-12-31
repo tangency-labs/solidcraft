@@ -842,6 +842,24 @@ fn a_kept_measurement_finds_its_body_again_when_another_took_its_name() {
     }
 }
 
+#[test]
+fn a_cached_angle_between_coincident_placements_cannot_validate_a_duplicate_edge() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name":"Part"}));
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Cube"}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    run(&mut s, "occurrence.copy", json!({"component":"Part","translate":[0,0,0]}));
+    let world = s.world_state().unwrap();
+    let edge = |i: usize| json!({"type":"edge","body":world.bodies[i].name,"at":[5,0,0]});
+    let good = run(&mut s, "measurement.add", json!({"value":"angle","items":[edge(0),edge(1)]}));
+    assert_eq!(good["exact"], true);
+    assert_eq!(good["deg"].as_f64(), Some(0.0));
+    let same = json!([edge(0), edge(0)]);
+    refusal(&mut s, "measurement.add", json!({"value":"angle","items":same}));
+    refusal(&mut s, "measurement.edit", json!({"measurement":good["id"],"items":same}));
+    assert_eq!(kept(&mut s), [good]);
+}
+
 /// Two placements of one component are two things: each measurement stays with the placement it
 /// was picked in, follows it where it moves, and is lost with it.
 #[test]
@@ -940,6 +958,76 @@ fn a_kept_measurement_in_a_subassembly_placed_twice_stays_with_its_placement() {
     assert_numbers(&mut s, &[10.0, 40.0]);
 }
 
+/// Out of the root into a component and back, with the way back off: the body is in the component.
+#[test]
+fn a_kept_measurement_is_found_where_the_transfer_back_is_suppressed() {
+    let mut s = plate_pin_and_stop();
+    run(&mut s, "measurement.add", json!({"value": "volume", "items": [{"type": "body", "body": "Pin"}]}));
+    let volume = numbers(&mut s)[0].0.unwrap();
+    let made = run(&mut s, "component.from_bodies", json!({"bodies": ["Pin"]}));
+    assert_numbers(&mut s, &[volume]);
+    run(&mut s, "component.move_bodies", json!({"bodies": ["Pin"], "component": 0}));
+    assert!(kept(&mut s)[0]["items"][0].get("occurrence").is_none());
+    let back = s.doc.features.last().unwrap().id;
+    run(&mut s, "timeline.suppress", json!({"feature": back, "suppressed": true}));
+    assert_numbers(&mut s, &[volume]);
+    let occurrence = s.doc.occurrences.iter().find(|o| json!(o.component) == made["components"][0]["component"]).unwrap().id;
+    assert_eq!(kept(&mut s)[0]["items"][0]["occurrence"], json!([occurrence]));
+    run(&mut s, "timeline.suppress", json!({"feature": back, "suppressed": false}));
+    assert_numbers(&mut s, &[volume]);
+}
+
+/// Of two placements of a part made into sheet metal, one gives its body away and goes: the other
+/// one's measurement is not that body's.
+#[test]
+fn a_kept_measurement_never_takes_a_converted_body_that_left_from_another_placement() {
+    let mut s = Session::default();
+    let comp = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 2, "body_name": "Plate", "name": "Plate"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.copy", json!({"component": comp["component"], "translate": [0, 0, 50]}));
+    let first = comp["occurrence"].as_u64().unwrap();
+    let second = s.doc.occurrences.iter().map(|o| o.id).max().unwrap();
+    run(&mut s, "measurement.add", json!({"value": "volume", "items": [{"type": "body", "body": "Plate"}]}));
+    assert_eq!(kept(&mut s)[0]["items"][0]["occurrence"], json!([first]));
+    run(&mut s, "component.activate", json!({"component": comp["component"]}));
+    run(&mut s, "sheet.convert", json!({"body": "Plate", "face": [30, 20, 2]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let volume = numbers(&mut s)[0].0.unwrap();
+    let sheet = s.model.state().bodies[0].name.clone();
+    run(&mut s, "component.move_bodies", json!({"bodies": [sheet], "component": 0, "from_path": [second]}));
+    assert_eq!(numbers(&mut s)[0], (None, "lost".to_string()));
+    run(&mut s, "selection.delete", json!({"occurrences": [second]}));
+    assert_eq!(numbers(&mut s)[0], (None, "lost".to_string()), "volume {volume}");
+}
+
+/// Where a label stands changes no geometry and moves no part.
+#[test]
+fn moving_a_kept_label_neither_evaluates_the_design_nor_solves_its_joints() {
+    let mut s = plate_pin_and_stop();
+    run(&mut s, "measurement.add", json!({"value": "volume", "items": [{"type": "body", "body": "Pin"}]}));
+    let made = run(&mut s, "component.from_bodies", json!({"bodies": ["Plate", "Pin"]}));
+    assert_eq!(made["components"].as_array().map(Vec::len), Some(2));
+    run(&mut s, "joint.create", json!({"type": "rigid", "a": {"face": [5, 5, 10]}, "b": {"face": [20, 20, 15]}}));
+    let volume = numbers(&mut s)[0].0.unwrap();
+    let id = s.doc.measurements[0].id;
+    let (model, world) = (s.model.state(), s.world_state().unwrap());
+    super::super::joints::solve_counts::take();
+    for params in [
+        json!({"measurement": id, "visible": true}),
+        json!({"measurement": id, "visible": true, "position": [0.2, 0.7]}),
+        json!({"measurement": id, "visible": false}),
+    ] {
+        run(&mut s, "measurement.callout", params);
+        assert!(std::sync::Arc::ptr_eq(&world, &s.world_state().unwrap()), "the placed parts are kept as they are");
+    }
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc.measurements[0].show_callout);
+    assert_numbers(&mut s, &[volume]);
+    assert!(std::sync::Arc::ptr_eq(&model, &s.model.state()));
+    assert_eq!(super::super::joints::solve_counts::take(), (0, 0));
+}
+
 /// Bodies made into components keep the measurements kept before.
 #[test]
 fn a_kept_measurement_survives_its_bodies_becoming_components() {
@@ -966,6 +1054,19 @@ fn a_kept_measurement_survives_its_bodies_becoming_components() {
     let rows = kept(&mut s);
     assert_eq!(rows.iter().map(|m| m["state"].as_str().unwrap()).collect::<Vec<_>>(), ["ok", "ok", "ok", "lost"], "{rows:?}");
     assert!(rows[2]["items"][0].get("occurrence").is_none(), "{}", rows[2]);
+    // Suppression is independent of undo. The sibling comes back in its own placement even
+    // when the design is opened without the transfer's undo step.
+    let transfer = s.doc.features.last().unwrap().id;
+    let bytes = solidcraft_io::write_design_container(&s.doc).unwrap();
+    let mut reopened = Session::new(solidcraft_io::read_design(&bytes).unwrap());
+    assert_eq!(kept(&mut reopened)[3]["state"], "lost");
+    run(&mut reopened, "timeline.suppress", json!({"feature":transfer,"suppressed":true}));
+    let restored = kept(&mut reopened);
+    assert_eq!(restored[3]["state"], "ok", "{restored:?}");
+    assert_eq!(restored[3]["items"][0]["occurrence"], json!([second]));
+    run(&mut reopened, "timeline.suppress", json!({"feature":transfer,"suppressed":false}));
+    assert_eq!(kept(&mut reopened)[3]["state"], "lost");
+
     // The step that moved the body taken back: where it was picked.
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(kept(&mut s)[2]["items"][0]["occurrence"], json!([first]));
@@ -1236,6 +1337,11 @@ fn each_value_of_a_kept_measurement_is_measured_and_says_whether_it_is_exact() {
     }
     let names: Vec<Value> = kept(&mut s).iter().take(5).map(|m| m["name"].clone()).collect();
     assert_eq!(names, ["Distance 1", "Distance 2", "Distance 3", "Distance 4", "Centre distance 1"]);
+
+    // The radii are exact, but the full turns and axial limits come from the display mesh.
+    let max = run(&mut s, "measurement.add", json!({"value": "max_distance", "items": [pin, hole]}));
+    assert_eq!(max["exact"], false, "{max}");
+    assert_eq!(kept(&mut s).last().unwrap()["exact"], false);
 
     // The farthest distance is read off points of the display mesh.
     let r = run(&mut s, "measurement.add", json!({"value": "max_distance", "items": [side, face("Stop", [70.3, 20.0, 5.0])]}));

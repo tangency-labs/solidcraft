@@ -17,6 +17,8 @@ as OK.
 
 **1. Extrude.** Click **Extrude**, then the sketch's profile: a preview appears with an arrow.
 Drag the arrow, or type the distance (12) and press Enter.
+Tick **Follow Sketch** to take everything drawn in the sketch, also what you draw later; without it
+the feature keeps the profiles you picked. Revolve has it too.
 
 <video src="../media/features/extrude.mp4" autoplay loop muted playsinline controls width="100%" aria-label="Extruding the sketch's profile: clicking it, dragging the arrow, then typing 12 and pressing Enter"></video>
 
@@ -112,12 +114,17 @@ Select an edge for its length, a circle for its diameter (⌀) and radius (R), a
 perimeter, or a point for its position. Select two items for their distance or angle. Click the
 readout to copy it. For a distance, the click also shows or hides the X, Y and Z offsets.
 
-The Measure tool (**I**) does more. With its **Spacing of several holes** option ticked, three or more round edges or
+The Measure tool (**I**) does more. Click a result to show it on the model, and click it again to
+hide it: a diameter or radius across the circle, arc or hole, a length as a dimension line beside a
+straight edge or on the lit curve, an angle as an arc where the two directions meet, and an area on
+its lit face. Drag its label to move it out of the way. With its **Spacing of several holes** option ticked, three or more round edges or
 holes measure together: the gap between each neighbouring pair in order along the row, the span,
 whether the spacing is even (and the gap that differs when a hole is left out), and for a bolt
 circle its pitch-circle diameter and the angle between holes.
 
-Press **Keep** next to a result in Measure to keep it with the design. **Kept** below the results
+Press **Keep** next to a result in Measure to keep it with the design. It is drawn on the model with
+its name from then on, also with Measure closed. The eyes under **Measurements** in the Browser hide
+or show one or all of them. **Kept** below the results
 lists what the design keeps and measures it again after every change, so you need not pick the same
 faces twice. Click a row to see what it measures, rename it or pick something else. A value that
 can't be measured any more says why and shows no number.

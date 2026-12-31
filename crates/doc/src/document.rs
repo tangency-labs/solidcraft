@@ -9348,6 +9348,8 @@ pub enum DesignPart {
     Browser,
     /// [`Document::drawings`].
     Drawings,
+    /// [`Document::measurements`].
+    Measurements,
 }
 
 /// Every field, by [`Document::same_apart_from`] with nothing left out.
@@ -10578,7 +10580,7 @@ impl Document {
             && *named_views == other.named_views
             && *named_selections == other.named_selections
             && *saved_sections == other.saved_sections
-            && *measurements == other.measurements
+            && (leave(DesignPart::Measurements) || *measurements == other.measurements)
             && *plane_extents == other.plane_extents
             && *notes == other.notes
             && *annotations == other.annotations
@@ -10723,6 +10725,12 @@ impl Document {
             }
         }
         *self == normalized
+    }
+
+    /// Only kept measurements changed, such as where a label stands: they read the model and never
+    /// change it. The same whole-Document proof as [`Document::differs_only_in_render`].
+    pub fn differs_only_in_measurements(&self, previous: &Document) -> bool {
+        self.measurements != previous.measurements && self.same_apart_from(previous, &[DesignPart::Measurements])
     }
 
     /// Only drawings changed: nothing to evaluate, as a drawing reads the model and never changes

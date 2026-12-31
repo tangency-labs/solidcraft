@@ -2307,6 +2307,8 @@ fn a_kept_measurement_takes_no_way_out_of_a_search_that_stopped_short() {
             about: None,
             param: None,
             after: None,
+            show_callout: false,
+            callout_position: None,
         });
         let all = d.occurrences.iter().map(|o| o.id).collect();
         super::tree::reroute_measurements(&mut d, 1, &[20].into(), &[(0, 2, 3)], &all, &all);

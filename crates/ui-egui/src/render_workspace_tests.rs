@@ -3902,6 +3902,12 @@ fn keeping_a_measurement_preserves_cpu_reflection_bindings() {
     h.app.run("edit.undo", json!({})).unwrap();
     h.app.run("edit.undo", json!({})).unwrap();
     assert!(same(&h), "undone");
+    h.app.run("design_notes.add", json!({"text":"Check volume"})).unwrap();
+    assert!(h.app.session.redo.is_empty());
+    assert!(same(&h), "new edit discarded the undone measurement");
+    setups::sync_revision(&mut h.app);
+    let noted = image_request(&h.app).expect("a note after undo must preserve the reflection binding");
+    assert_eq!(noted["raytrace"]["reflections"], baseline["raytrace"]["reflections"]);
     assert!(keep(&mut h) > first, "an undone id is not given again");
     assert!(same(&h), "kept again");
     setups::sync_revision(&mut h.app);

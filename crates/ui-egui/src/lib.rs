@@ -148,6 +148,7 @@ mod export_held_tests;
 pub(crate) mod feature_dims;
 mod feature_edit;
 mod finish_field;
+mod follow_sketch;
 #[cfg(test)]
 mod font_literals_tests;
 pub(crate) mod font_preview;
@@ -224,6 +225,7 @@ mod look_at_tests;
 mod manage_dialogs_tests;
 mod material_card_review;
 mod material_editor;
+mod measure_drawing;
 #[cfg(test)]
 mod patch_dialog_tests;
 
@@ -6916,7 +6918,7 @@ impl SolveApp {
         also_export::tick(self, ctx);
         verify_job::tick(self);
         thickness_job::tick(self, ctx);
-        kept_measurements::tick(self);
+        kept_measurements::tick(self, ctx);
         drawing_check_job::tick(self, ctx);
         timeline::tick_import_checks(self, ctx);
         timeline::tick_open_rebuild(self, ctx);

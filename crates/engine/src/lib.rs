@@ -104,7 +104,6 @@ pub use cmd::CommandSpec;
 pub use cmd::FromSelection;
 pub use cmd::LinkProblem;
 pub use cmd::LinkState;
-pub use cmd::NotKept;
 pub use cmd::OpenSteps;
 pub use cmd::PlaneNow as AnnotationPlaneNow;
 pub use cmd::ThicknessJob;
@@ -141,6 +140,7 @@ pub use cmd::sketch_join_target;
 pub use cmd::sketch_selection;
 pub use cmd::standard_view;
 pub use cmd::use_import_cache_dir;
+pub use cmd::{MEASUREMENTS_FOLDER, MeasureDrawing, NotKept, Reading};
 pub use cmd::{use_step_import_store, wait_for_kept_designs};
 pub use edit_start::EditStart;
 pub use edit_start::RefreshedSketchModel;
@@ -1999,6 +1999,8 @@ pub struct Session {
     /// the undo steps, as the revision counter is. A failed command and a preview on a scratch
     /// copy finish nothing in this session, so the ids they drew stay free.
     pub(crate) issued_ids: u64,
+    // Like issued_ids, survives undo and discarding the redo stack.
+    last_measurement_id: Option<u64>,
     /// Tells this document from every other one opened or started in this process: new for each
     /// `Session::new` (so for each New, Open and Recover), the same for the life of the document.
     /// Not saved.
@@ -3555,6 +3557,7 @@ impl Session {
             source_path: None,
             ids: solidcraft_doc::ids::IdSource::from_entropy(),
             issued_ids,
+            last_measurement_id: None,
             uid: NEXT_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             checkpoint_list: NEXT_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             disk: None,
@@ -6501,6 +6504,7 @@ impl Session {
                 || self.doc.differs_only_in_browser(&before.doc)
                 || self.doc.differs_only_in_user_parameter_groups(&before.doc)
                 || self.doc.differs_only_in_drawings(&before.doc)
+                || self.doc.differs_only_in_measurements(&before.doc)
                 || self.doc.differs_only_in_sketch_colors(&before.doc)
                 || self.sections_only_change(&before.doc)
                 || self.cable_routes_only_change(&before.doc))
@@ -7931,6 +7935,12 @@ impl Session {
             if let Some(section) = staged_section {
                 drawing_scene::finish_new_section(self, *section);
             }
+            if self.doc.next_id > self.issued_ids
+                && let Some(id) = self.doc.measurements.last().and_then(|m| m.id.number())
+                && id.checked_add(1) == Some(self.doc.next_id)
+            {
+                self.last_measurement_id = Some(id);
+            }
             self.issued_ids = self.issued_ids.max(self.doc.next_id);
         }
         // What undo or redo offered from its step was for the evaluation just made.
@@ -8399,6 +8409,7 @@ impl Session {
             source_path: self.path.clone().or_else(|| self.source_path.clone()),
             ids: self.ids.clone(),
             issued_ids: self.issued_ids,
+            last_measurement_id: self.last_measurement_id,
             uid: self.uid,
             checkpoint_list: self.checkpoint_list,
             disk: self.disk,
@@ -8714,6 +8725,7 @@ impl Session {
             source_path: self.path.clone().or_else(|| self.source_path.clone()),
             ids: self.ids.clone(),
             issued_ids: self.issued_ids,
+            last_measurement_id: self.last_measurement_id,
             uid: self.uid,
             checkpoint_list: self.checkpoint_list,
             disk: None,
@@ -9666,6 +9678,7 @@ impl Session {
         self.design_state = computed.design_state;
         self.design_revision = computed.design_revision;
         self.ids = computed.ids;
+        self.last_measurement_id = self.last_measurement_id.max(computed.last_measurement_id);
         self.issued_ids = self.issued_ids.max(computed.issued_ids).max(self.doc.next_id);
         self.model = computed.model;
         self.kept_watch.take_new(&computed.kept_watch);

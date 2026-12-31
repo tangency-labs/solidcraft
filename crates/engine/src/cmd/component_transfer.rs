@@ -135,14 +135,10 @@ fn transfer(s: &mut Session, named: &Named, to: u64, frames: &UniqueFrames, meas
     if let Some(feature) = s.doc_mut().feature_mut(id) {
         feature.component = to;
     }
-    // What was measured of the body where it leaves from is where it arrives. Another placement of
-    // the component it leaves has the body no more.
+    // Only the source placement follows the transfer. Leave siblings on their original paths
+    // so they can be measured there again when the transfer is suppressed.
     measurements::follow(s, measured, |item, was| {
-        if was.body != name {
-            return;
-        }
-        if was.path != source.0 {
-            item.gone = true;
+        if was.body != name || was.path != source.0 {
             return;
         }
         item.component = to;

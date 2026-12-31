@@ -2094,7 +2094,7 @@ fn swap_for_link(s: &mut Session, sc: &Scope, file: &Path) -> Result<Swapped> {
         }
     }
     let before = Before::take(s)?;
-    let measured = measurements::standing(s);
+    let (measured, waiting) = measurements::standing_for_link(s, &sc.inside, &sc.own);
     // The bodies the link has in the same frame, for what the design keeps on their faces: the component's own,
     // not its subcomponents'. (One whose offset moves it is refused below: the design would look different.)
     let in_frame = |b: &&ModelBody| sc.bodies.contains(&b.name) && s.doc.model_body_component(b) == comp;
@@ -2119,6 +2119,7 @@ fn swap_for_link(s: &mut Session, sc: &Scope, file: &Path) -> Result<Swapped> {
     s.doc_mut().links.insert(comp, DesignLink { path: file.to_string_lossy().into_owned(), feature: id, source_names, ..Default::default() });
     s.refresh();
     rename_joint_faces(s, &state, id, &sc.own);
+    measurements::defer_link(s, &waiting, comp, id);
     let from = s.doc.links.get(&comp).map(|link| LinkBodies::of(&part, s, link)).unwrap_or_default();
     rename_measured_bodies(s, &state, &measured, &|b| sc.has(&b.name), &|b| b.feature == id, &sc.own, &from);
     if let Some(e) = s.model.result(id).and_then(|r| r.error.clone()) {
@@ -2226,7 +2227,7 @@ pub(super) fn replace_with_link(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, format!("{} is not the same as {lname}", sc.name)));
         }
         let before = Before::take(s)?;
-        let measured = measurements::standing(s);
+        let (measured, waiting) = measurements::standing_for_link(s, &sc.inside, &sc.own);
         let from = LinkBodies::of(&part, s, &link);
         clear_history(s, &sc);
         let d = s.doc_mut();
@@ -2256,6 +2257,7 @@ pub(super) fn replace_with_link(s: &mut Session, p: &Value) -> Result<Value> {
         }
         s.refresh();
         rename_joint_faces(s, &state, link.feature, &sc.own);
+        measurements::defer_link(s, &waiting, linked, link.feature);
         warnings.extend(before.check(s, cmd, &sc.name, HistoryChange::Removed)?);
         replaced.push(sc.name.clone());
         left.push((state, measured, sc, from));
@@ -2705,6 +2707,7 @@ fn history_brought_in(
     rename_joint_faces_on(&mut next, &old_state, &|b| ids.contains(&b.feature), &own, false);
     rename_picks_of_linked_bodies(&mut next, &old_state, &old_bodies, &ids);
     rename_measured_bodies(&mut next, &old_state, &measured, &linked, &|b| ids.contains(&b.feature), &own, &LinkBodies::default());
+    measurements::wait_for_history(&mut next, comp, link.feature, &copied);
     {
         let (world, state) = (s.world_state().map_err(text)?, next.model.state());
         let now = state.bodies.iter().filter(|b| ids.contains(&b.feature)).collect();
@@ -6878,6 +6881,137 @@ mod tests {
             run(&mut s, "edit.undo", json!({}));
             assert_same(&mut s);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unavailable_measurements_follow_extraction_and_replacement_when_the_source_returns() {
+        let dir = folder("suppressed-measurements");
+        let file = dir.join("part.sc");
+        let mut s = Session::default();
+        let comp = run(&mut s, "component.create", json!({"name":"Part"}))["component"].clone();
+        run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Base"}));
+        run(&mut s, "solid.box", json!({"corner":[20,0,0],"length":2,"width":3,"height":4,"operation":"new_body","body_name":"Extra"}));
+        let maker = s.doc.features.last().unwrap().id;
+        run(&mut s, "component.activate", json!({"component":0}));
+        run(&mut s, "measurement.add", json!({"value":"volume","items":[{"type":"body","body":"Extra"}]}));
+        run(&mut s, "measurement.add", json!({"value":"area","items":[{"type":"face","body":"Extra","at":[21,1,4]}]}));
+        run(&mut s, "timeline.suppress", json!({"feature":maker,"suppressed":true}));
+        let waiting = |s: &mut Session| {
+            let rows = run(s, "measurement.list", json!({}));
+            for i in 0..2 {
+                assert_eq!(rows["measurements"][i]["state"], "not_now", "{rows}");
+            }
+        };
+        waiting(&mut s);
+        let mut other = Session::new((*s.doc).clone());
+        run(&mut s, "component.extract", json!({"component":comp,"path":file}));
+        waiting(&mut s);
+        run(&mut other, "component.replace_with_link", json!({"component":comp,"path":file}));
+        waiting(&mut other);
+        let mut part = Session::default();
+        run(&mut part, "doc.open", json!({"path":file}));
+        run(&mut part, "timeline.suppress", json!({"feature":maker,"suppressed":false}));
+        run(&mut part, "file.save", json!({}));
+        for assembly in [s, other] {
+            let bytes = solidcraft_io::write_design_container(&assembly.doc).unwrap();
+            let mut opened = Session::new(solidcraft_io::read_design(&bytes).unwrap());
+            waiting(&mut opened);
+            run(&mut opened, "component.update_links", json!({}));
+            assert_eq!(kept_numbers(&mut opened), [Some(24.0), Some(6.0)]);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `Extra` in a part of its own inside another one, measured and then off. Its maker, and both
+    /// components.
+    fn waiting_part(s: &mut Session) -> (u64, Value, Value) {
+        let unit = run(s, "component.create", json!({"name":"Unit","grounded":false}));
+        run(s, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Base"}));
+        let part = run(s, "component.create", json!({"name":"Part","grounded":false}));
+        run(s, "solid.box", json!({"length":5,"width":5,"height":5,"corner":[0,20,0],"operation":"new_body","body_name":"Core"}));
+        run(s, "solid.box", json!({"corner":[20,0,0],"length":2,"width":3,"height":4,"operation":"new_body","body_name":"Extra"}));
+        let maker = s.doc.features.last().unwrap().id;
+        run(s, "component.activate", json!({"component":0}));
+        run(s, "measurement.add", json!({"value":"volume","items":[{"type":"body","body":"Extra"}]}));
+        run(s, "measurement.add", json!({"value":"area","items":[{"type":"face","body":"Extra","at":[21,1,4]}]}));
+        run(s, "measurement.add", json!({"value":"length","items":[{"type":"edge","body":"Extra","at":[21,0,4]}]}));
+        assert_eq!(kept_numbers(s), [Some(24.0), Some(6.0), Some(2.0)]);
+        run(s, "timeline.suppress", json!({"feature":maker,"suppressed":true}));
+        all_wait(s, 3);
+        (maker, unit["component"].clone(), part["component"].clone())
+    }
+
+    #[track_caller]
+    fn all_wait(s: &mut Session, count: usize) {
+        let list = run(s, "measurement.list", json!({}));
+        let rows = list["measurements"].as_array().unwrap();
+        assert!(rows.len() == count && rows.iter().all(|row| row["state"] == "not_now"), "{list}");
+    }
+
+    fn edit_file(file: &std::path::Path, edit: impl FnOnce(&mut Session)) {
+        let mut part = Session::default();
+        run(&mut part, "doc.open", json!({"path":file}));
+        edit(&mut part);
+        run(&mut part, "file.save", json!({}));
+    }
+
+    /// The part goes into its file, then the unit with the part's link into another one.
+    #[test]
+    fn a_waiting_measurement_goes_along_when_the_design_around_its_link_is_extracted() {
+        let dir = folder("waiting-in-a-unit");
+        let (part_file, unit_file) = (dir.join("part.sc"), dir.join("unit.sc"));
+        let mut s = Session::default();
+        let (maker, unit, part) = waiting_part(&mut s);
+        run(&mut s, "component.extract", json!({"component":part,"path":part_file}));
+        all_wait(&mut s, 3);
+        run(&mut s, "component.extract", json!({"component":unit,"path":unit_file}));
+        all_wait(&mut s, 3);
+        edit_file(&part_file, |part| {
+            run(part, "timeline.suppress", json!({"feature":maker,"suppressed":false}));
+        });
+        edit_file(&unit_file, |unit| {
+            run(unit, "component.update_links", json!({}));
+        });
+        run(&mut s, "component.update_links", json!({}));
+        assert_eq!(kept_numbers(&mut s), [Some(24.0), Some(6.0), Some(2.0)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_waiting_measurement_waits_for_the_history_that_break_link_brings_in() {
+        let dir = folder("waiting-broken-link");
+        for (name, inner) in [("unit.sc", false), ("part.sc", true)] {
+            let mut s = Session::default();
+            let (_, unit, part) = waiting_part(&mut s);
+            let comp = if inner { part } else { unit };
+            run(&mut s, "component.extract", json!({"component":comp,"path":dir.join(name)}));
+            all_wait(&mut s, 3);
+            let out = run(&mut s, "component.break_link", json!({"component":comp}));
+            assert_eq!(out["history"], true, "{out}");
+            all_wait(&mut s, 3);
+            let copy = s.doc.features.iter().find(|f| f.suppressed).unwrap().id;
+            run(&mut s, "timeline.suppress", json!({"feature":copy,"suppressed":false}));
+            assert_eq!(kept_numbers(&mut s), [Some(24.0), Some(6.0), Some(2.0)], "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_waiting_measurement_comes_back_in_a_link_that_keeps_the_components() {
+        let dir = folder("waiting-structure");
+        let file = dir.join("unit.sc");
+        let mut s = Session::default();
+        let (maker, unit, _) = waiting_part(&mut s);
+        run(&mut s, "component.extract", json!({"component":unit,"path":file,"structure":true}));
+        all_wait(&mut s, 3);
+        edit_file(&file, |unit| {
+            run(unit, "timeline.suppress", json!({"feature":maker,"suppressed":false}));
+        });
+        run(&mut s, "component.update_links", json!({}));
+        assert_eq!(kept_numbers(&mut s), [Some(24.0), Some(6.0), Some(2.0)]);
+        let placed = s.doc.measurements[0].items[0].path.clone();
+        assert_eq!(placed.len(), 2, "in the part inside the unit: {placed:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

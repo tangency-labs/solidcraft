@@ -486,10 +486,14 @@ fn next_id_change_keeps_source(session: &solidcraft_engine::Session, source: &so
         return false;
     }
     let added_group = later.user_parameter_groups.allocated_group_id(last_id) && !earlier.user_parameter_groups.allocated_group_id(last_id);
-    // An id is never given twice: a measurement deleted or taken back since still has it in the
-    // step of the history that has the measurement.
+    // A new edit after undo discards the redo step but retains the issued-ID floor.
     let measures = |d: &Document| d.measurements.iter().any(|m| m.id.number() == Some(last_id));
-    let added_measurement = || !measures(earlier) && (measures(later) || session.undo.iter().chain(&session.redo).any(|step| measures(&step.doc)));
+    let added_measurement = || {
+        !measures(earlier)
+            && (measures(later)
+                || session.issued_for_measurement(last_id)
+                || session.undo.iter().chain(&session.redo).any(|step| measures(&step.doc)))
+    };
     if !added_group && !added_measurement() {
         return false;
     }

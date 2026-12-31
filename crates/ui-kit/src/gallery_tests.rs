@@ -1713,6 +1713,10 @@ pub const ELEMENTS: &[Element] = &[
     element!("text", "dialog:report:gallery", Some("dialog:report:gallery"), |ui, _| {
         text(ui, "Validation report with retained units: 10 mm", Text::Report("gallery", false));
     }),
+    element!("line_picker", "dialog:list:gallery", Some("dialog:list:gallery"), |ui, _| {
+        // Its fill reaches into the margin a card has around its lines.
+        egui::Frame::NONE.inner_margin(egui::Margin::same(8)).show(ui, |ui| line_picker(ui, "gallery", "R  2.00 mm", true));
+    }),
     element!("shell_search_field", |ui, s| {
         shell_search_field(ui, ui.scope_id().with("shell_search"), &mut s.value, "Search");
     }),

@@ -1,0 +1,53 @@
+{
+  "en": {
+    "browser.measurements": "Measurements",
+    "measure.center_distance": "Center distance",
+    "measure.duplicate_id": "More than one measurement has this ID.",
+    "measure.farthest_distance": "Farthest distance"
+  },
+  "ar": {
+    "browser.measurements": "القياسات",
+    "measure.center_distance": "المسافة بين المركزين",
+    "measure.duplicate_id": "هناك أكثر من قياس له هذا المعرّف.",
+    "measure.farthest_distance": "أقصى مسافة"
+  },
+  "de": {
+    "browser.measurements": "Messungen",
+    "measure.center_distance": "Mittenabstand",
+    "measure.duplicate_id": "Mehrere Messungen haben diese ID.",
+    "measure.farthest_distance": "Größter Abstand"
+  },
+  "en-GB": {
+    "measure.center_distance": "Centre distance"
+  },
+  "he": {
+    "browser.measurements": "מדידות",
+    "measure.center_distance": "מרחק בין מרכזים",
+    "measure.duplicate_id": "לכמה מדידות יש אותו מזהה.",
+    "measure.farthest_distance": "מרחק מרבי"
+  },
+  "ja": {
+    "browser.measurements": "測定",
+    "measure.center_distance": "中心間距離",
+    "measure.duplicate_id": "複数の測定に同じ ID が使われています。",
+    "measure.farthest_distance": "最大距離"
+  },
+  "ko": {
+    "browser.measurements": "측정",
+    "measure.center_distance": "중심 간 거리",
+    "measure.duplicate_id": "여러 측정에 같은 ID가 사용되었습니다.",
+    "measure.farthest_distance": "최대 거리"
+  },
+  "vi": {
+    "browser.measurements": "Phép đo",
+    "measure.center_distance": "Khoảng cách giữa hai tâm",
+    "measure.duplicate_id": "Nhiều phép đo có cùng ID này.",
+    "measure.farthest_distance": "Khoảng cách lớn nhất"
+  },
+  "zh": {
+    "browser.measurements": "测量",
+    "measure.center_distance": "中心距",
+    "measure.duplicate_id": "多项测量使用了相同的 ID。",
+    "measure.farthest_distance": "最大距离"
+  }
+}

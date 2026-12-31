@@ -1716,6 +1716,9 @@ struct LinkedImage {
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct SourceProperties {
+    /// Identity before a flat link renamed and combined the design's placements.
+    #[serde(default)]
+    origin: Option<solidcraft_doc::measurements::MeasuredSource>,
     material: String,
     definition: Option<UserMaterial>,
     /// The material's contact properties in the linked design (`material.contact`).
@@ -3833,6 +3836,13 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
         }
         shown_hidden = Some(part.design_hidden());
     }
+    let mut paths = std::collections::HashMap::new();
+    if source.is_empty() && !doc.occurrences.is_empty() {
+        for (shown, _, _, path, _) in doc.body_frames_with_source(&part.model.state()) {
+            paths.insert(shown, path);
+        }
+    }
+    let flat = source.is_empty();
     let mut properties: Vec<SourceProperties> = sources
         .iter()
         .zip(&faces)
@@ -3867,7 +3877,26 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
             let folder = part.doc.model_body_group_path(source);
             let massless = !part.doc.adds_mass(key);
             let mass = part.doc.body_mass(key);
-            SourceProperties { material, definition, contact, appearance, faces, threads: Vec::new(), hidden, hidden_at, folder, massless, mass }
+            // With the design's components kept, one body here stands for it in all its placements.
+            let origin = Some(solidcraft_doc::measurements::MeasuredSource {
+                maker: source.feature,
+                body: key.to_string(),
+                path: if flat { paths.get(&source.name).cloned().unwrap_or_default() } else { Vec::new() },
+            });
+            SourceProperties {
+                origin,
+                material,
+                definition,
+                contact,
+                appearance,
+                faces,
+                threads: Vec::new(),
+                hidden,
+                hidden_at,
+                folder,
+                massless,
+                mass,
+            }
         })
         .collect();
     let mut counts = std::collections::HashMap::new();
@@ -4613,6 +4642,38 @@ fn prune_removed_hidden_bodies(
     }
 }
 
+/// Only a unique source placement can restore a measurement. Multiple imported pieces of
+/// one source body do not identify the original solid.
+fn resume_linked_measurements(s: &mut Session, feature: u64, sources: &[SourceProperties], slots: &[(String, usize)]) -> bool {
+    let waiting = |item: &solidcraft_doc::measurements::MeasuredItem| item.maker == feature && item.deferred.is_some();
+    if !s.doc.measurements.iter().flat_map(|m| m.all_items()).any(waiting) {
+        return false;
+    }
+    let mut bodies = std::collections::HashMap::new();
+    for (name, slot) in slots {
+        if let Some(origin) = sources.get(*slot).and_then(|source| source.origin.as_ref()) {
+            bodies.entry(origin).and_modify(|body| *body = None).or_insert(Some(name));
+        }
+    }
+    let mut measurements = s.doc.measurements.clone();
+    let mut changed = false;
+    for item in measurements.iter_mut().flat_map(|m| m.all_items_mut()).filter(|item| waiting(item)) {
+        let Some(mut origin) = item.deferred.clone() else { continue };
+        // A link that keeps the design's components has one body for all its placements.
+        if s.doc.links.get(&item.component).is_some_and(|link| link.tree.is_some()) {
+            origin.path.clear();
+        }
+        if let Some(Some(local)) = bodies.get(&origin) {
+            changed |= super::measurements::resume_linked(&s.doc, item, local);
+        }
+    }
+    if changed {
+        s.doc_mut().measurements = measurements;
+        super::measurements::follow_steps(s);
+    }
+    changed
+}
+
 /// Apply properties after evaluation has resolved body-name collisions. Last inherited
 /// values are kept independently for material and appearance, so overriding one does not
 /// stop updates of the other. Session::execute makes this part of the command's undo step.
@@ -4649,6 +4710,7 @@ fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourcePr
     prune_candidates.extend(link_inherited_linked_copies(&s.doc));
     let Some(link) = s.doc.links.get(&component).cloned() else { return Ok(false) };
     let body_slots = linked_body_slots(s, link.feature);
+    changed |= resume_linked_measurements(s, link.feature, sources, &body_slots);
     let mut inherited = link.inherited.clone();
     inherited.resize(sources.len(), LinkedBodyProperties::default());
     let threads = if sources.iter().any(|source| !source.threads.is_empty()) {

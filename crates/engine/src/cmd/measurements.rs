@@ -5,16 +5,15 @@
 //! code ([`super::markups::stand`]): by the lasting name, then the point picked, with exact
 //! geometry. It looks in the bodies as their own components have them, so a moved component keeps
 //! its measurements, and then takes the placement it was picked in, so two placements of one
-//! component stay two things. The numbers are `inspect.measure`'s. Nothing is measured until
-//! `measurement.list` asks, so the measurements cost an edit nothing, and it measures again only
-//! what changed or moved ([`MeasuredCache`]).
+//! component stay two things. The numbers are `inspect.measure`'s. Adding or editing a measurement
+//! reads its row. Other design edits leave the work to `measurement.list` ([`MeasuredCache`]).
 //!
 //! A kept measurement is a read-only parameter too (#14145). As one it is measured by the same
 //! code ([`gauge`]), in the model just after one step of the timeline, and only when an expression
 //! uses it. That step is the earliest from which the number stays as it is ([`step_of`]), so
 //! everything after it can use the number.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use serde_json::{Value, json};
@@ -33,9 +32,9 @@ use super::measured_mass::{self, is_physical};
 use crate::params::bad;
 use crate::schema::inspect::MeasuredItems;
 use crate::schema::measurements::{
-    MeasurementAddParams, MeasurementDeleteParams, MeasurementDeleted, MeasurementEditParams, MeasurementItem, MeasurementItemKind, MeasurementList,
-    MeasurementListParams, MeasurementParameter, MeasurementParameterValue, MeasurementPart, MeasurementPick, MeasurementRow,
-    MeasurementState as State, MeasurementValue as Measure,
+    MeasurementAddParams, MeasurementCallout, MeasurementCalloutParams, MeasurementDeleteParams, MeasurementDeleted, MeasurementEditParams,
+    MeasurementItem, MeasurementItemKind, MeasurementList, MeasurementListParams, MeasurementParameter, MeasurementParameterValue, MeasurementPart,
+    MeasurementPick, MeasurementRow, MeasurementState as State, MeasurementValue as Measure,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Sel, Session};
@@ -43,6 +42,7 @@ use crate::{EngineError, Result, Sel, Session};
 const ADD: TypedContract<MeasurementAddParams> = TypedContract::new();
 const LIST: TypedContract<MeasurementListParams> = TypedContract::new();
 const EDIT: TypedContract<MeasurementEditParams> = TypedContract::new();
+const CALLOUT: TypedContract<MeasurementCalloutParams> = TypedContract::new();
 const DELETE: TypedContract<MeasurementDeleteParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
@@ -50,19 +50,25 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("measure")
         .contract(&ADD)
         .output(output_schema_for::<MeasurementRow>)
-        .params("name?; value: distance|center_distance|max_distance|angle (of two items), diameter|radius|length|area|volume|angle (of one), mass|volume|surface_area|center_of_mass|center_of_volume|inertia|principal_moments|radii_of_gyration (of bodies or one component, as component.properties gives them) or second_moments_of_area (of a flat face, with an edge along it the X axis); items: one or two of {type: face|edge|body, body, at?: [x,y,z] on the face or edge, index?}, any number of bodies for a mass and so on, or one {type: component, component?: id or name (default: the whole design), occurrence?: [placement ids]}; about?: of inertia, a point, {point} or {axis} as in component.properties (default: the centre of mass) → the measurement, as measurement.list gives it"),
+        .params("name?; value: distance|center_distance|max_distance|angle (of two items), diameter|radius|length|area|volume|angle (of one), mass|volume|surface_area|center_of_mass|center_of_volume|inertia|principal_moments|radii_of_gyration (of bodies or one component, as component.properties gives them) or second_moments_of_area (of a flat face, with an edge along it the X axis); items: one or two of {type: face|edge|body, body, at?: [x,y,z] on the face or edge, index?}, any number of bodies for a mass and so on, or one {type: component, component?: id or name (default: the whole design), occurrence?: [placement ids]}; about?: of inertia, a point, {point} or {axis} as in component.properties (default: the centre of mass); show_callout?: bool (show it in the view, and the Measurements folder with it; default false) → the measurement, as measurement.list gives it"),
     CommandSpec::new("measurement.list", "List Kept Measurements", crate::checked!("measurement.list", list))
         .icon("list")
         .contract(&LIST)
         .output(output_schema_for::<MeasurementList>)
         .noundo()
         .read_only()
-        .params("→ measurements: [{id, name, value, state: ok|not_now|lost|unchecked, mm? or deg? or mm2? or mm3? or g? or g_mm2? or parts?: [{part, value, unit}], about?, exact?, from?, to?, why?, parameter?: {name, after, value or values: [{name, value}]}, items: [{type, body, index?, at?, name?, occurrence?, state}]}], measured in the design as it is shown now"),
+        .params("→ measurements: [{id, name, value, state: ok|not_now|lost|unchecked, show_callout?, callout_position?, mm? or deg? or mm2? or mm3? or g? or g_mm2? or parts?: [{part, value, unit}], about?, exact?, from?, to?, why?, parameter?: {name, after, value or values: [{name, value}]}, items: [{type, body, index?, at?, name?, occurrence?, state}]}], measured in the design as it is shown now"),
     CommandSpec::new("measurement.edit", "Edit Kept Measurement", crate::checked!("measurement.edit", edit))
         .icon("edit")
         .contract(&EDIT)
         .output(output_schema_for::<MeasurementRow>)
         .params("measurement: id; name?: the new name; items?, about?: what to measure from now on, as in measurement.add → the measurement, as measurement.list gives it"),
+    CommandSpec::new("measurement.callout", "Set Measurement Callout", crate::checked!("measurement.callout", callout))
+        .icon("measure")
+        .contract(&CALLOUT)
+        .output(output_schema_for::<MeasurementCallout>)
+        .doc_only()
+        .params("measurement: id; visible: bool; position?: [x,y] in view fractions (0 to 1) → measurement, visible, position?"),
     CommandSpec::new("measurement.delete", "Delete Kept Measurement", crate::checked!("measurement.delete", delete))
         .icon("delete")
         .contract(&DELETE)
@@ -73,6 +79,10 @@ pub static COMMANDS: &[CommandSpec] = &[
 
 /// Most things one measurement measures: bodies, of which a mass can have many.
 const MAX_ITEMS: usize = 1000;
+
+/// The Browser's Measurements folder (`Visibility::hidden_folders`): hidden, it keeps every callout
+/// out of the view and changes none of them.
+pub const MEASUREMENTS_FOLDER: &str = "c0/measurements";
 
 /// How what a measurement measures is looked for, and how a reason speaks of it.
 const MEASURED: Words = Words { renamed: false, on_it: "", done: "measured", gone: "no longer exists" };
@@ -241,6 +251,7 @@ impl Scene {
         let mut there = all().filter(|p| moved(p) && Some(shared(p)) == most);
         if let (Some(found), None) = (there.next(), there.next())
             && item.path.get(shared(found)..).is_some_and(|rest| the_only_way(doc, rest))
+            && !self.timeline.transferred_from(doc, item.component, &item.body, item.maker)
         {
             return Ok(found);
         }
@@ -297,6 +308,12 @@ struct Spot<'a> {
 
 /// Find `item` in the model as it is now, or say why it can't be.
 fn find<'a>(doc: &Document, scene: &'a Scene, item: &MeasuredItem) -> std::result::Result<Spot<'a>, (State, String)> {
+    if item.deferred.is_some() && doc.links.get(&item.component).is_some_and(|link| link.feature == item.maker) {
+        return Err((State::NotNow, format!("the body `{}` is not available in the linked design now", item.body)));
+    }
+    if item.deferred.is_some() {
+        return Err((State::Lost, format!("the link that supplied `{}` no longer exists", item.body)));
+    }
     let body = scene.timeline.now(&item.body, item.maker);
     let anchor =
         anchor(item, &body.name, body.maker).ok_or_else(|| (State::Unchecked, format!("what was picked on `{}` can't be read", item.body)))?;
@@ -403,12 +420,42 @@ pub(super) struct Stood {
 
 /// Where each item of the kept measurements stands, in their order (`None`: it does not now).
 pub(super) fn standing(s: &Session) -> Vec<Option<Stood>> {
+    standing_with(s, |_, _| {})
+}
+
+/// Where each available pick stands and where to split the path of a temporarily unavailable
+/// one at the new link. An already lost pick must never be revived by the import.
+pub(super) fn standing_for_link(s: &Session, inside: &BTreeSet<u64>, own: &BTreeSet<u64>) -> (Vec<Option<Stood>>, Waiting) {
+    let mut waiting = BTreeMap::new();
+    let stood = standing_with(s, |index, item| {
+        if inside.contains(&item.maker)
+            && let Some(at) = item.path.iter().position(|o| own.contains(o))
+        {
+            // One that waits for a link inside goes along as what that link will bring back.
+            let mut item = item.clone();
+            let body = item.deferred.as_ref().map(|source| source.body.clone());
+            if body.is_none_or(|body| resume_linked(&s.doc, &mut item, &body)) {
+                waiting.insert(index, (at + 1, item));
+            }
+        }
+    });
+    (stood, waiting)
+}
+
+fn standing_with(s: &Session, mut unavailable: impl FnMut(usize, &MeasuredItem)) -> Vec<Option<Stood>> {
     if s.doc.measurements.is_empty() {
         return Vec::new();
     }
     let Ok(scene) = Scene::new(s) else { return Vec::new() };
-    let stood = |item: &MeasuredItem| {
-        let spot = find(&s.doc, &scene, item).ok()?;
+    let stood = |(index, item): (usize, &MeasuredItem)| {
+        let spot = match find(&s.doc, &scene, item) {
+            Ok(spot) => spot,
+            Err((State::NotNow, _)) => {
+                unavailable(index, item);
+                return None;
+            }
+            Err(_) => return None,
+        };
         let names = match item.kind.as_str() {
             "face" => solidcraft_doc::naming::face_names(spot.body).to_vec(),
             "edge" => markups::edge_face_names(spot.body),
@@ -424,7 +471,96 @@ pub(super) fn standing(s: &Session) -> Vec<Option<Stood>> {
             frame: spot.placed.frame,
         })
     };
-    s.doc.measurements.iter().flat_map(|m| m.all_items()).map(stood).collect()
+    s.doc.measurements.iter().flat_map(|m| m.all_items()).enumerate().map(stood).collect()
+}
+
+/// The picks a link is to bring back, by their place among all: where to split each one's path,
+/// and the pick.
+pub(super) type Waiting = BTreeMap<usize, (usize, MeasuredItem)>;
+
+/// `item`, which waits for a linked body, on that body, `local` here. `false`, and nothing changed,
+/// where the link does not say which placement it is in.
+pub(super) fn resume_linked(doc: &solidcraft_doc::Document, item: &mut MeasuredItem, local: &str) -> bool {
+    let Some(source) = &item.deferred else { return false };
+    // A link that keeps the design's components has the body in the one it is in there. Any other
+    // has it in the linked component itself.
+    if let Some(tree) = doc.links.get(&item.component).and_then(|link| link.tree.as_ref()) {
+        let Some(inside) = source.path.iter().map(|o| tree.occurrences.get(o).copied()).collect::<Option<Vec<_>>>() else { return false };
+        if !stand_inside(doc, item, inside) {
+            return false;
+        }
+    }
+    item.resume_linked_body(local);
+    true
+}
+
+/// Put `item` in the placement `inside` the one it is in.
+fn stand_inside(doc: &solidcraft_doc::Document, item: &mut MeasuredItem, inside: Vec<u64>) -> bool {
+    let Some(last) = inside.last() else { return true };
+    let Some(occurrence) = doc.occurrences.iter().find(|o| o.id == *last) else { return false };
+    (item.component, item.placed) = (occurrence.component, occurrence.name.clone());
+    item.path.extend(inside);
+    true
+}
+
+/// The history a link's bodies are made by came in its place: a pick that waited for the link's
+/// Import `import` waits for the copied feature that makes its body.
+pub(super) fn wait_for_history(s: &mut Session, component: u64, import: u64, copied: &super::component_clone::Copied) {
+    let maps = &copied.config_maps;
+    let waits = |item: &MeasuredItem| item.component == component && item.maker == import && item.deferred.is_some();
+    let waited: Vec<ObjectId> = s.doc.measurements.iter().filter(|m| m.all_items().any(waits)).map(|m| m.id).collect();
+    if waited.is_empty() {
+        return;
+    }
+    let mut measurements = s.doc.measurements.clone();
+    for item in measurements.iter_mut().flat_map(|m| m.all_items_mut()).filter(|item| waits(item)) {
+        let mut found = item.clone();
+        let Some(source) = found.deferred.take() else { continue };
+        let Some(&maker) = maps.features.get(&source.maker) else { continue };
+        let Some(inside) = source.path.iter().map(|o| copied.occurrences.get(o).copied()).collect::<Option<Vec<_>>>() else { continue };
+        let faces = found.name.split('|').filter(|name| !name.is_empty());
+        let faces = faces.map(|name| super::component_clone_assembly::face_name(name, &maps.features, &maps.bodies));
+        let Some(mut faces) = faces.collect::<Option<Vec<_>>>() else { continue };
+        faces.sort_unstable();
+        if !stand_inside(&s.doc, &mut found, inside) {
+            continue;
+        }
+        found.name = faces.join("|");
+        found.body = maps.bodies.get(&source.body).cloned().unwrap_or(source.body);
+        found.maker = maker;
+        *item = found;
+    }
+    s.doc_mut().measurements = measurements;
+    // Such a parameter was measured after the Import: now after the last step in its place.
+    let Some(last) = s.doc.features.iter().rev().map(|f| f.id).find(|id| maps.features.values().any(|new| new == id)) else { return };
+    let mut next = (*s.doc).clone();
+    for m in next.measurements.iter_mut().filter(|m| m.param.is_some() && waited.contains(&m.id)) {
+        m.after = Some(last);
+    }
+    if next.check_driven_timeline().is_ok() {
+        *s.doc_mut() = next;
+    }
+}
+
+/// Keep the placement outside the link here and the remaining path in the source design.
+pub(super) fn defer_link(s: &mut Session, waiting: &Waiting, component: u64, import: u64) {
+    if waiting.is_empty() {
+        return;
+    }
+    let mut measurements = s.doc.measurements.clone();
+    for (index, item) in measurements.iter_mut().flat_map(|m| m.all_items_mut()).enumerate() {
+        let Some((split, pick)) = waiting.get(&index) else { continue };
+        *item = pick.clone();
+        item.deferred = Some(solidcraft_doc::measurements::MeasuredSource {
+            maker: item.maker,
+            body: item.body.clone(),
+            path: item.path.split_off((*split).min(item.path.len())),
+        });
+        item.placed = placed_name(s, &item.path);
+        item.component = component;
+        item.maker = import;
+    }
+    s.doc_mut().measurements = measurements;
 }
 
 /// Let `change` say of each item of the kept measurements that `stood` somewhere before a command
@@ -451,7 +587,7 @@ pub(super) fn follow(s: &mut Session, stood: &[Option<Stood>], mut change: impl 
 /// A command that made what is measured with another step (a link in place of a part's history)
 /// took the step a parameter was measured after: it is measured after the new one. Not where that
 /// comes after a step that uses it, which then says what is missing.
-fn follow_steps(s: &mut Session) {
+pub(super) fn follow_steps(s: &mut Session) {
     let current = s.model.results.len() == s.doc.features.len() && s.model.results.iter().zip(s.doc.features.iter()).all(|(r, f)| r.id == f.id);
     if !current {
         return;
@@ -495,6 +631,8 @@ fn row(s: &Session, scene: &Scene, kept: &KeptMeasurement) -> Result<Measurement
     let mut row = MeasurementRow {
         id: kept.id,
         name: kept.name.clone(),
+        show_callout: kept.show_callout,
+        callout_position: kept.callout_position,
         value: kept.value.clone(),
         state: State::Ok,
         mm: None,
@@ -581,9 +719,18 @@ impl MeasuredCache {
 #[derive(PartialEq, Eq, Hash)]
 struct MeasuredKey {
     value: String,
-    /// Each item's kind, point picked (its bits), the index of the face or edge that is now, and its
-    /// body's geometry key.
-    items: Vec<(String, Option<[u64; 3]>, Option<u64>, u64)>,
+    items: Vec<MeasuredPick>,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct MeasuredPick {
+    // measure_items removes duplicate picks by world body and index. Two occurrences can
+    // have identical geometry at the same place and still be two different picks.
+    body: String,
+    kind: String,
+    at: Option<[u64; 3]>,
+    index: Option<u64>,
+    geometry: u64,
 }
 
 /// What `kept` found at `items` is remembered by (`None`: it is measured each time). A volume is,
@@ -597,7 +744,7 @@ fn measured_key(scene: &Scene, kept: &KeptMeasurement, items: &[Stand]) -> Optio
     let of = |(item, found): (&MeasuredItem, &Stand)| {
         let geometry = scene.world.body(&found.row.body)?.geometry_key()?;
         let index = found.pick.as_ref().ok()?.get("index").and_then(Value::as_u64);
-        Some((item.kind.clone(), item.at.map(|p| p.map(f64::to_bits)), index, geometry))
+        Some(MeasuredPick { body: found.row.body.clone(), kind: item.kind.clone(), at: item.at.map(|p| p.map(f64::to_bits)), index, geometry })
     };
     Some(MeasuredKey { value: kept.value.clone(), items: kept.items.iter().zip(items).map(of).collect::<Option<_>>()? })
 }
@@ -1052,6 +1199,11 @@ pub enum NotKept {
 }
 
 impl Session {
+    /// Whether a kept measurement accounts for this issued ID even after undo and a new edit.
+    pub fn issued_for_measurement(&self, id: u64) -> bool {
+        self.last_measurement_id == Some(id)
+    }
+
     /// Why `measurement.add` can't keep the picked `sel` (`None`: it can).
     pub fn measurement_refusal(&self, sel: &Sel) -> Option<NotKept> {
         match sel {
@@ -1174,7 +1326,17 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let items = capture(s, &scene, given.value, &given.items, CMD)?;
     let about = about(s, &scene, given.value, &items, given.about.as_ref(), CMD)?;
     let value = serde_json::to_value(given.value).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
-    let mut kept = KeptMeasurement { id: ObjectId::numbered(0), name, value, items, about, param: None, after: None };
+    let mut kept = KeptMeasurement {
+        id: ObjectId::numbered(0),
+        name,
+        value,
+        items,
+        about,
+        param: None,
+        after: None,
+        show_callout: given.show_callout,
+        callout_position: None,
+    };
     let mut row = measured(s, &scene, &kept, CMD)?;
     // What can't be a parameter is kept all the same: the row says why.
     if let Ok(after) = step_of(s, &kept) {
@@ -1185,6 +1347,9 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     row.id = kept.id;
     d.measurements.push(kept.clone());
     row.parameter = Some(parameter(s, &mut Steps::default(), &kept, row.exact));
+    if given.show_callout {
+        s.visibility.hidden_folders.retain(|key| key != MEASUREMENTS_FOLDER);
+    }
     reply(row, CMD)
 }
 
@@ -1312,6 +1477,22 @@ fn refuse_used(s: &Session, name: &str, what: &str, cmd: &str) -> Result<()> {
     let features: Vec<String> = ids.iter().filter_map(|id| s.doc.feature(*id)).map(|f| format!("`{}`", f.name)).collect();
     let of = if features.is_empty() { String::new() } else { format!(" (in {})", features.join(", ")) };
     Err(bad(cmd, format!("`{name}` is used by {list}{of}, so it can't {what}")))
+}
+
+// A display change works even for a missing reference. Never resolve geometry on a drag.
+fn callout(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "measurement.callout";
+    let given: MeasurementCalloutParams = read(p, CMD)?;
+    let i = index_of(s, given.measurement, CMD)?;
+    if given.position.is_some_and(|xy| xy.iter().any(|v| !(0.0..=1.0).contains(v))) {
+        return Err(bad(CMD, "both coordinates of the callout position must be between 0 and 1"));
+    }
+    let kept = s.doc_mut().measurements.get_mut(i).ok_or_else(|| bad(CMD, "no such measurement"))?;
+    kept.show_callout = given.visible;
+    if given.position.is_some() {
+        kept.callout_position = given.position;
+    }
+    reply(MeasurementCallout { measurement: kept.id, visible: kept.show_callout, position: kept.callout_position }, CMD)
 }
 
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {

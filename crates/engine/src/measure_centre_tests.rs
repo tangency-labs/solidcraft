@@ -10,7 +10,7 @@ use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
 
-use crate::Session;
+use crate::{MeasureDrawing, Reading, Sel, Session};
 
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
     match s.execute(id, &p) {
@@ -2306,4 +2306,259 @@ fn an_axis_and_a_sketch_line_measure_to_the_exact_wall_rim_and_body() {
             assert!(close(&r["min"], gap, 1e-7), "{r}");
         }
     }
+}
+
+/// A 60 × 40 × 10 plate with a Ø10 hole through (20, 20) and the vertical corner at (60, 40)
+/// rounded to R5: every reading of #44972 has a place on it.
+fn marked_plate(s: &mut Session) {
+    run(s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "body_name": "Plate"}));
+    run(s, "solid.cylinder", json!({"radius": 5, "height": 12, "base": [20, 20, -1], "operation": "cut"}));
+    run(s, "solid.fillet", json!({"edges": [[60, 40, 5]], "radius": 5}));
+}
+
+/// How `reading` of the picked `items` is drawn.
+fn drawing(s: &Session, items: &[&Value], reading: Reading) -> MeasureDrawing {
+    let sels: Vec<Sel> = items.iter().map(|item| serde_json::from_value((*item).clone()).unwrap()).collect();
+    s.measure_drawing(&sels, reading).unwrap_or_else(|| panic!("{reading:?} of {items:?} has no drawing"))
+}
+
+fn near(a: Vec3, b: [f64; 3]) -> bool {
+    a.dist(Vec3::from(b)) < 1e-9
+}
+
+/// The two ends of a line, in either order.
+fn joins(from: Vec3, to: Vec3, a: [f64; 3], b: [f64; 3]) -> bool {
+    (near(from, a) && near(to, b)) || (near(from, b) && near(to, a))
+}
+
+#[test]
+fn a_straight_edges_length_is_drawn_end_to_end_off_the_material() {
+    let mut s = Session::default();
+    marked_plate(&mut s);
+    let long = edge(&s, |p| p.y.abs() < 1e-9 && (p.z - 10.0).abs() < 1e-9);
+    let MeasureDrawing::Beside { from, to, out } = drawing(&s, &[&long], Reading::Length) else { panic!("beside the edge") };
+    assert!(joins(from, to, [0.0, 0.0, 10.0], [60.0, 0.0, 10.0]), "{from:?} {to:?}");
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    assert!(near(out.unwrap(), [0.0, -half, half]), "between the front's and the top's normals: {out:?}");
+}
+
+#[test]
+fn a_rounded_corners_arc_draws_each_of_its_values() {
+    let mut s = Session::default();
+    marked_plate(&mut s);
+    let arc = edge(&s, |p| (p.z - 10.0).abs() < 1e-9 && ((p - Vec3::new(55.0, 35.0, 10.0)).len() - 5.0).abs() < 1e-6);
+    let measured = measure(&mut s, vec![arc.clone()]);
+    assert!(close(&measured["radius"], 5.0, 1e-9) && close(&measured["angle_deg"], 90.0, 1e-9) && close(&measured["arc_length"], 2.5 * PI, 1e-9));
+    let half = 5.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let (middle, far) = ([55.0 + half, 35.0 + half, 10.0], [55.0 - half, 35.0 - half, 10.0]);
+    let MeasureDrawing::Across { from, to } = drawing(&s, &[&arc], Reading::Diameter) else { panic!("across") };
+    assert!(near(from, far) && near(to, middle), "through the centre onto the arc: {from:?} {to:?}");
+    let MeasureDrawing::Across { from, to } = drawing(&s, &[&arc], Reading::Radius) else { panic!("across") };
+    assert!(near(from, [55.0, 35.0, 10.0]) && near(to, middle), "{from:?} {to:?}");
+    let MeasureDrawing::Arc { mark, radius: Some(radius), .. } = drawing(&s, &[&arc], Reading::Angle) else { panic!("an arc") };
+    assert!(near(mark.centre, [55.0, 35.0, 10.0]) && (radius - 5.0).abs() < 1e-9 && (mark.angle - PI / 2.0).abs() < 1e-9, "{mark:?}");
+    assert!(joins(mark.at(0.0, radius), mark.at(1.0, radius), [60.0, 35.0, 10.0], [55.0, 40.0, 10.0]), "{mark:?}");
+    let MeasureDrawing::Edges { lines, at } = drawing(&s, &[&arc], Reading::Length) else { panic!("the edge") };
+    assert!(at.dist(Vec3::from(middle)) < 1e-6, "halfway along it: {at:?}");
+    let on = |p: &Vec3| (p.dist(Vec3::new(55.0, 35.0, 10.0)) - 5.0).abs() < 1e-9;
+    assert!(lines.len() == 1 && lines[0].iter().all(on) && joins(lines[0][0], *lines[0].last().unwrap(), [60.0, 35.0, 10.0], [55.0, 40.0, 10.0]));
+}
+
+#[test]
+fn a_hole_walls_size_is_drawn_across_it_level_with_the_pick() {
+    let mut s = Session::default();
+    marked_plate(&mut s);
+    let mut wall = hole(&s, 5.0);
+    for z in [2.0, 8.0] {
+        wall["point"] = json!([25.0, 20.0, z]);
+        let MeasureDrawing::Across { from, to } = drawing(&s, &[&wall], Reading::Diameter) else { panic!("across") };
+        assert!(near(from, [15.0, 20.0, z]) && near(to, [25.0, 20.0, z]), "both ends on the wall: {from:?} {to:?}");
+        let MeasureDrawing::Across { from, to } = drawing(&s, &[&wall], Reading::Radius) else { panic!("across") };
+        assert!(near(from, [20.0, 20.0, z]) && near(to, [25.0, 20.0, z]), "{from:?} {to:?}");
+        // Its circumference is the rim nearest the pick, all of it.
+        let MeasureDrawing::Edges { lines, .. } = drawing(&s, &[&wall], Reading::Length) else { panic!("the rim") };
+        let level = if z < 5.0 { 0.0 } else { 10.0 };
+        assert!(lines.iter().flatten().all(|p| (p.dist(Vec3::new(20.0, 20.0, level)) - 5.0).abs() < 1e-9), "{lines:?}");
+        let drawn: f64 = lines.iter().map(|line| line.windows(2).map(|w| w[0].dist(w[1])).sum::<f64>()).sum();
+        assert!((drawn - 10.0 * PI).abs() < 0.05, "{drawn}");
+    }
+}
+
+#[test]
+fn a_part_walls_sweep_is_drawn_on_the_arc_that_ends_it() {
+    let mut s = Session::default();
+    marked_plate(&mut s);
+    // The rounded corner's wall, not the hole's: both have a radius of 5.
+    let point = Vec3::new(55.0, 35.0, 8.0) + Vec3::new(0.6, 0.8, 0.0) * 5.0;
+    let index = solidcraft_doc::appearance::face_index_at(s.model.state().body("Plate").unwrap(), point).unwrap();
+    let mut wall = json!({"type": "face", "body": "Plate", "index": index, "point": point});
+    for (z, level) in [(8.0, 10.0), (1.0, 0.0)] {
+        wall["point"] = json!([58.0, 39.0, z]);
+        let MeasureDrawing::Arc { mark, radius: Some(radius), .. } = drawing(&s, &[&wall], Reading::Angle) else { panic!("an arc") };
+        assert!(near(mark.centre, [55.0, 35.0, level]) && (mark.angle - PI / 2.0).abs() < 1e-9, "{mark:?}");
+        assert!(joins(mark.at(0.0, radius), mark.at(1.0, radius), [60.0, 35.0, level], [55.0, 40.0, level]), "{mark:?}");
+    }
+}
+
+/// Three quarters of a disc with a block across the rim at both ends: every rim is in pieces.
+#[test]
+fn a_part_walls_sweep_is_drawn_where_its_rims_are_cut_into_pieces() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 10, "body_name": "Disc"}));
+    run(&mut s, "solid.box", json!({"corner": [0, -20, -1], "length": 20, "width": 20, "height": 12, "operation": "cut"}));
+    for z in [-2, 10] {
+        run(&mut s, "solid.box", json!({"corner": [-15, 3, z], "length": 10, "width": 2, "height": 2, "operation": "join"}));
+    }
+    let body = s.model.state().bodies[0].name.clone();
+    for (z, level) in [(9.0, 10.0), (1.0, 0.0)] {
+        let st = s.model.state();
+        let index = solidcraft_doc::appearance::face_index_at(st.body(&body).unwrap(), Vec3::new(0.0, 10.0, z)).unwrap();
+        let wall = json!({"type": "face", "body": body, "index": index, "point": [0.0, 10.0, z]});
+        let made = run(&mut s, "inspect.measure", json!({"items": [wall]}));
+        assert!((made["items"][0]["angle_deg"].as_f64().unwrap() - 270.0).abs() < 0.1, "{made}");
+        let MeasureDrawing::Arc { mark, radius: Some(radius), .. } = drawing(&s, &[&wall], Reading::Angle) else { panic!("an arc") };
+        assert!(near(mark.centre, [0.0, 0.0, level]) && (mark.angle - 1.5 * PI).abs() < 1e-9, "{mark:?}");
+        assert!(joins(mark.at(0.0, radius), mark.at(1.0, radius), [10.0, 0.0, level], [0.0, -10.0, level]), "{mark:?}");
+    }
+}
+
+#[test]
+fn an_angle_stands_where_the_two_picks_meet_or_at_the_first() {
+    let mut s = Session::default();
+    marked_plate(&mut s);
+    let at = |mut face: Value, p: [f64; 3]| {
+        face["point"] = json!(p);
+        face
+    };
+    let top = at(flat(&s, |p| (p.z - 10.0).abs() < 1e-9), [40.0, 10.0, 10.0]);
+    let front = at(flat(&s, |p| p.y.abs() < 1e-9), [30.0, 0.0, 4.0]);
+    let back = at(flat(&s, |p| (p.y - 40.0).abs() < 1e-9), [30.0, 40.0, 4.0]);
+    let MeasureDrawing::Arc { mark, radius: None, meets: true } = drawing(&s, &[&top, &front], Reading::Angle) else { panic!("an arc") };
+    assert!(near(mark.centre, [35.0, 0.0, 10.0]) && (mark.angle - PI / 2.0).abs() < 1e-9, "at the common edge: {mark:?}");
+    assert!(near(mark.from, [0.0, 1.0, 0.0]) && near(mark.direction(mark.angle), [0.0, 0.0, -1.0]), "along the two faces: {mark:?}");
+    // Two parallel faces, back to back: at the first pick, and half a turn.
+    let MeasureDrawing::Arc { mark, meets: false, .. } = drawing(&s, &[&front, &back], Reading::Angle) else { panic!("an arc") };
+    assert!(near(mark.centre, [30.0, 0.0, 4.0]) && (mark.angle - PI).abs() < 1e-9, "{mark:?}");
+    // Two edges that share a corner, and two that pass each other.
+    let long = edge(&s, |p| p.y.abs() < 1e-9 && (p.z - 10.0).abs() < 1e-9);
+    let left = edge(&s, |p| p.x.abs() < 1e-9 && (p.z - 10.0).abs() < 1e-9);
+    let below = edge(&s, |p| p.x.abs() < 1e-9 && p.z.abs() < 1e-9);
+    let MeasureDrawing::Arc { mark, meets: true, .. } = drawing(&s, &[&long, &left], Reading::Angle) else { panic!("an arc") };
+    assert!(near(mark.centre, [0.0, 0.0, 10.0]) && near(mark.from, [1.0, 0.0, 0.0]) && near(mark.across, [0.0, 1.0, 0.0]), "{mark:?}");
+    let MeasureDrawing::Arc { mark, meets: false, .. } = drawing(&s, &[&long, &below], Reading::Angle) else { panic!("an arc") };
+    assert!(mark.centre.y.abs() < 1e-9 && (mark.centre.z - 10.0).abs() < 1e-9, "on the first edge: {mark:?}");
+}
+
+/// Two sides that lean 1° to each other meet 40 / tan 1° = 2292 mm away: the arc stays at the
+/// first pick and turns through the angle measured.
+#[test]
+fn an_angle_whose_sides_meet_far_off_stays_at_the_first_pick() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let lean = 60.0 * 1f64.to_radians().det_tan();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [60, 0], [60, 40.0 + lean], [0, 40], [0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10}));
+    let mut front = flat(&s, |p| p.y.abs() < 1e-9);
+    front["point"] = json!([30.0, 0.0, 5.0]);
+    let back = flat(&s, |p| p.y > 39.0);
+    let measured = measure(&mut s, vec![front.clone(), back.clone()]);
+    let MeasureDrawing::Arc { mark, meets: false, .. } = drawing(&s, &[&front, &back], Reading::Angle) else { panic!("an arc") };
+    assert!(near(mark.centre, [30.0, 0.0, 5.0]), "{mark:?}");
+    assert!(close(&measured["angle_deg"], 179.0, 1e-9) && close(&measured["angle_deg"], mark.angle.to_degrees(), 1e-9), "{measured} {mark:?}");
+}
+
+#[test]
+fn an_area_is_led_to_a_point_of_the_face_and_its_perimeters_follow_their_edges() {
+    let mut s = Session::default();
+    marked_plate(&mut s);
+    let top = flat(&s, |p| (p.z - 10.0).abs() < 1e-9);
+    let measured = measure(&mut s, vec![top.clone()]);
+    assert!(close(&measured["items"][0]["area_mm2"], 2316.095, 5e-4), "{measured}");
+    let MeasureDrawing::Face { fill, at } = drawing(&s, &[&top], Reading::Area) else { panic!("the face") };
+    let clear = |p: Vec3| p.dist(Vec3::new(20.0, 20.0, 10.0)) > 5.0 && p.x > 0.0 && p.x < 60.0 && p.y > 0.0 && p.y < 40.0;
+    assert!((at.z - 10.0).abs() < 1e-9 && clear(at), "on the face, not in the hole: {at:?}");
+    assert!(!fill.is_empty() && fill.iter().flatten().all(|p| (p.z - 10.0).abs() < 1e-9));
+    let length = |reading| {
+        let MeasureDrawing::Edges { lines, at } = drawing(&s, &[&top], reading) else { panic!("edges") };
+        assert!(lines.iter().flatten().all(|p| (p.z - 10.0).abs() < 1e-9) && (at.z - 10.0).abs() < 1e-9);
+        lines.iter().map(|line| line.windows(2).map(|w| w[0].dist(w[1])).sum::<f64>()).sum::<f64>()
+    };
+    let (outer, inner) = (190.0 + 2.5 * PI, 10.0 * PI);
+    assert!((length(Reading::OuterPerimeter) - outer).abs() < 0.01 && (length(Reading::InnerPerimeter) - inner).abs() < 0.05);
+    assert!((length(Reading::Perimeter) - outer - inner).abs() < 0.05);
+}
+
+/// The area inside the four edges round an opening, where there is no face: 60 × 40 less the hole's
+/// corner. The plate's own outline stands for one here, with its rounded corner.
+#[test]
+fn the_area_inside_a_loop_is_led_to_a_point_inside_it() {
+    let mut s = Session::default();
+    marked_plate(&mut s);
+    let on = |p: Vec3| p.z.abs() < 1e-9;
+    let round = |p: Vec3| on(p) && (p.dist(Vec3::new(55.0, 35.0, 0.0)) - 5.0).abs() < 1e-6;
+    let edges = [
+        edge(&s, |p| on(p) && p.y.abs() < 1e-9),
+        edge(&s, |p| on(p) && (p.x - 60.0).abs() < 1e-9),
+        edge(&s, round),
+        edge(&s, |p| on(p) && (p.y - 40.0).abs() < 1e-9),
+        edge(&s, |p| on(p) && p.x.abs() < 1e-9),
+    ];
+    let edges: Vec<&Value> = edges.iter().collect();
+    let MeasureDrawing::Face { at, fill } = drawing(&s, &edges, Reading::Area) else { panic!("the inside") };
+    assert!(at.z.abs() < 1e-9 && at.x > 0.0 && at.x < 60.0 && at.y > 0.0 && at.y < 40.0 && !fill.is_empty(), "{at:?}");
+    let MeasureDrawing::Edges { lines, at } = drawing(&s, &edges, Reading::Perimeter) else { panic!("the loop") };
+    assert!(lines.len() == 5 && near(at, [30.0, 0.0, 0.0]), "in the middle of the longest edge: {at:?}");
+}
+
+#[test]
+fn sketch_curves_regions_slots_and_rings_draw_their_values() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let line = run(&mut s, "sketch.line", json!({"points": [[0, -20], [30, -20]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.slot.center_to_center", json!({"p0": [0, 40], "p1": [20, 40], "width": 6}));
+    run(&mut s, "sketch.circle.center", json!({"center": [100, 0], "radius": 10}));
+    let sid = s.active_sketch.unwrap();
+    let line = json!({"type": "sketch_curve", "id": line});
+    let MeasureDrawing::Beside { from, to, out: None } = drawing(&s, &[&line], Reading::Length) else { panic!("beside the line") };
+    assert!(joins(from, to, [0.0, -20.0, 0.0], [30.0, -20.0, 0.0]), "{from:?} {to:?}");
+    // A spline and a conic, whose Length rows Measure lists too: along the curve, end to end.
+    let spline = run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, -60], [10, -55], [20, -60]]}));
+    let conic = run(&mut s, "sketch.conic", json!({"start": [40, -60], "apex": [50, -40], "end": [60, -60], "rho": 0.5}));
+    for (made, from, to) in [(spline, 0.0, 20.0), (conic, 40.0, 60.0)] {
+        let curve = json!({"type": "sketch_curve", "id": made["curves"][0]});
+        let MeasureDrawing::Edges { lines, at } = drawing(&s, &[&curve], Reading::Length) else { panic!("along {made}") };
+        let [line] = lines.as_slice() else { panic!("{lines:?}") };
+        assert!(joins(line[0], line[line.len() - 1], [from, -60.0, 0.0], [to, -60.0, 0.0]) && line.contains(&at), "{line:?}");
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let st = s.model.state();
+    let region = |area: f64| {
+        let index = st.sketch(sid).unwrap().profiles.iter().position(|p| (p.area - area).abs() < 1e-6).unwrap();
+        json!({"type": "profile", "sketch": sid, "index": index})
+    };
+    let slot = region(120.0 + 9.0 * PI);
+    let line = |reading| match drawing(&s, &[&slot], reading) {
+        MeasureDrawing::Span { from, to } => [from, to],
+        other => panic!("{other:?}"),
+    };
+    let [a, b] = line(Reading::SlotWidth);
+    assert!(joins(a, b, [10.0, 37.0, 0.0], [10.0, 43.0, 0.0]), "{a:?} {b:?}");
+    let [a, b] = line(Reading::SlotCentres);
+    assert!(joins(a, b, [0.0, 40.0, 0.0], [20.0, 40.0, 0.0]), "{a:?} {b:?}");
+    let [a, b] = line(Reading::SlotLength);
+    assert!(joins(a, b, [-3.0, 40.0, 0.0], [23.0, 40.0, 0.0]), "{a:?} {b:?}");
+    let disc = region(100.0 * PI);
+    let MeasureDrawing::Face { at, .. } = drawing(&s, &[&disc], Reading::Area) else { panic!("the region") };
+    assert!(at.dist(Vec3::new(100.0, 0.0, 0.0)) < 10.0, "{at:?}");
+
+    let mut s = Session::default();
+    run(&mut s, "solid.torus", json!({"major": 20, "minor": 4, "operation": "new", "body_name": "Ring"}));
+    let ring = json!({"type": "face", "body": "Ring", "index": 0, "point": [0.0, 24.0, 0.0]});
+    let MeasureDrawing::Across { from, to } = drawing(&s, &[&ring], Reading::Radius) else { panic!("across") };
+    assert!(near(from, [0.0, 20.0, 0.0]) && near(to, [0.0, 24.0, 0.0]), "the tube's: {from:?} {to:?}");
+    // A place and a body have nothing to draw.
+    let corner = json!({"type": "vertex", "body": "Ring", "point": [0.0, 24.0, 0.0]});
+    let sels: Vec<Sel> = vec![serde_json::from_value(corner).unwrap()];
+    assert_eq!(s.measure_drawing(&sels, Reading::Length), None);
 }
