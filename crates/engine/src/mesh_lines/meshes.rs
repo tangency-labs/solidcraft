@@ -778,6 +778,7 @@ mod tests {
 
     /// A scene's mesh buffers may take half the memory the computer has free, never less than
     /// 512 MiB, and 512 MiB where the free memory can't be read (#33179).
+    #[cfg(feature = "solidcore")]
     #[test]
     fn the_mesh_budget_follows_the_free_memory() {
         let budget = |free: Option<u64>| solidcraft_kernel::with_available_memory_for_test(free, mesh_budget);

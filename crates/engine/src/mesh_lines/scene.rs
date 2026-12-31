@@ -1299,6 +1299,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "solidcore")]
     fn sheets(meshes: Vec<Mesh>) -> Scene {
         let place = |mesh: usize| Placement {
             mesh,
@@ -1323,6 +1324,7 @@ mod tests {
     /// A mesh the scene has room for but whose index the free memory has none for is refused, saying
     /// so, before the memory is taken; with more memory free it draws. A view of no more triangles
     /// than were always drawn is never refused for it (#33179).
+    #[cfg(feature = "solidcore")]
     #[test]
     fn an_index_the_free_memory_has_no_room_for_is_refused() {
         let with = |free: u64, scene: &Scene, always: usize| {
@@ -1355,6 +1357,7 @@ mod tests {
 
     /// Scenes indexed at the same time never plan with the same free memory, and each gives its part
     /// back (#33179).
+    #[cfg(feature = "solidcore")]
     #[test]
     fn scenes_indexed_at_the_same_time_share_the_free_memory() {
         solidcraft_kernel::with_available_memory_for_test(Some(1000), || {
@@ -1374,6 +1377,7 @@ mod tests {
 
     /// A scene refused for its memory while another holds it waits for that one and is indexed then,
     /// as it is on its own. One too large on its own is still refused (#33179).
+    #[cfg(feature = "solidcore")]
     #[test]
     fn a_scene_refused_beside_another_is_tried_again_alone() {
         let index = |free: u64, memory: &Memory| {
@@ -1402,6 +1406,7 @@ mod tests {
 
     /// Bodies whose indexes don't fit in memory side by side are indexed a few at a time, and give
     /// the same lines; the index already made of the first ones counts (#33179).
+    #[cfg(feature = "solidcore")]
     #[test]
     fn bodies_are_indexed_as_many_at_a_time_as_fit() {
         assert_eq!(together([5, 5, 5].into_iter(), 10), 2);
@@ -1426,6 +1431,7 @@ mod tests {
     /// The indexes kept from the last draw are not counted against the memory free now, which they
     /// are already gone from: when one of two bodies changes, the view draws wherever the changed
     /// body alone fits (#33179).
+    #[cfg(feature = "solidcore")]
     #[test]
     fn an_index_kept_from_the_last_draw_takes_no_room() {
         const STEP: u64 = 64 << 10;
