@@ -493,17 +493,17 @@ pub struct ProjectToSurfaceParams {
     pub past_edge: Option<bool>,
 }
 
-/// `sketch.project_to_surface`'s `direction`: `sketch`, `curve` or `face_normal`, any case.
+/// `sketch.project_to_surface`'s `direction`: `sketch`, `curve`, `face_normal`, `x`, `y` or `z`, any case.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SurfaceDirectionParam(pub Value);
 
 impl<'de> Deserialize<'de> for SurfaceDirectionParam {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let v = Value::deserialize(d)?;
-        if matches!(&v, Value::String(d) if ["sketch", "curve", "face_normal"].iter().any(|w| d.eq_ignore_ascii_case(w))) {
+        if matches!(&v, Value::String(d) if ["sketch", "curve", "face_normal", "x", "y", "z"].iter().any(|w| d.eq_ignore_ascii_case(w))) {
             Ok(SurfaceDirectionParam(v))
         } else {
-            Err(D::Error::custom(whole("`direction` must be sketch, curve or face_normal")))
+            Err(D::Error::custom(whole("`direction` must be sketch, curve, face_normal, x, y or z")))
         }
     }
 }
@@ -514,9 +514,9 @@ impl JsonSchema for SurfaceDirectionParam {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "sketch (any case, the default): along the active sketch's normal; curve: along the normal of the sketch each curve is drawn in; face_normal: square to the face, each point to its nearest point on the face's surface (a solid's or a surface's face).",
+            "description": "sketch (any case, the default): along the active sketch's normal; curve: along the normal of the sketch each curve is drawn in; face_normal: square to the face, each point to its nearest point on the face's surface (a solid's or a surface's face); x, y or z: parallel to that axis of the design, onto a solid's face.",
             "type": "string",
-            "pattern": "^([sS][kK][eE][tT][cC][hH]|[cC][uU][rR][vV][eE]|[fF][aA][cC][eE]_[nN][oO][rR][mM][aA][lL])$"
+            "pattern": "^([sS][kK][eE][tT][cC][hH]|[cC][uU][rR][vV][eE]|[fF][aA][cC][eE]_[nN][oO][rR][mM][aA][lL]|[xXyYzZ])$"
         })
     }
 }

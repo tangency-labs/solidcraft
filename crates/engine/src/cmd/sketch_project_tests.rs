@@ -4013,7 +4013,7 @@ fn project_to_surface_along_the_curves_sketch() {
     let error = s.execute("sketch.project_to_surface", &json!({"curves": curves, "face": [0, 20, 20]})).unwrap_err().to_string();
     assert!(error.contains("no curve on the face"), "{error}");
     let error = s.execute("sketch.project_to_surface", &json!({"curves": curves, "face": [0, 20, 20], "direction": "up"})).unwrap_err().to_string();
-    assert!(error.contains("`direction` must be sketch, curve or face_normal"), "{error}");
+    assert!(error.contains("`direction` must be sketch, curve, face_normal, x, y or z"), "{error}");
 
     let r = run(&mut s, "sketch.project_to_surface", json!({"curves": curves, "face": [0, 20, 20], "direction": "curve"}));
     let links = r["links"].as_array().unwrap();
@@ -4414,6 +4414,33 @@ fn project_to_surface_along_the_face_normal_and_from_a_3d_curve() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("no sketch plane to project along"), "{error}");
+}
+
+/// Project to Surface along an axis of the design moves each point parallel to it: a circle of
+/// radius 5 at z = 3 over a sphere of radius 10, along X, lands on the sphere with its z and its y
+/// kept (a point with y and z kept has x = ±sqrt(91 - y²) on the sphere).
+#[test]
+fn project_to_surface_along_an_axis_keeps_the_other_coordinates() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"radius": 10, "body_name": "Sp"}));
+    let circle = run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 3, "name": "C"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5, "id": "c1"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create3d", json!({"name": "P"}));
+    let tol = 4.0 * 35.0 * 1e-6;
+    let r = run(
+        &mut s,
+        "sketch.project_to_surface",
+        json!({"curves": [{"sketch": circle, "curve": "c1"}], "face": [0, 0, 10], "body": "Sp", "direction": "x"}),
+    );
+    let link = r["links"][0]["link"].as_str().unwrap().to_string();
+    let st = s.model.state();
+    let sk = &st.sketch(s.active_sketch.unwrap()).unwrap().sketch;
+    let pts: Vec<cad_values::Vec3> = sk.link_wires(&link).iter().filter_map(|w| sk.wires.get(*w)).flat_map(|w| w.pts.clone()).collect();
+    assert!(pts.len() > 8, "{r}");
+    for p in &pts {
+        assert!((p.len() - 10.0).abs() < tol && (p.z - 3.0).abs() < tol && p.y.abs() <= 5.0 + tol, "{p:?}");
+    }
 }
 
 /// Project to Surface along the face's normal keeps to the face itself, not its whole surface:

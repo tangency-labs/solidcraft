@@ -1371,6 +1371,9 @@ fn resolve_uncached(
                 }
                 SurfaceDirection::Curve => Some(ss.plane.normal()),
                 SurfaceDirection::FaceNormal => None,
+                SurfaceDirection::X => Some(Vec3::X),
+                SurfaceDirection::Y => Some(Vec3::Y),
+                SurfaceDirection::Z => Some(Vec3::Z),
             };
             let target = st.bodies.get(bi).filter(|b| !b.body.is_mesh());
             if target.is_some() && path.is_empty() {

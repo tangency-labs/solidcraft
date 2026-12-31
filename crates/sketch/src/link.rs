@@ -47,6 +47,12 @@ pub enum SurfaceDirection {
     /// The face's own normal: each point of the curve goes to its foot on the face's surface,
     /// its nearest point there.
     FaceNormal,
+    /// The X axis of the design: each point of the curve moves parallel to it to the face.
+    X,
+    /// The Y axis of the design.
+    Y,
+    /// The Z axis of the design.
+    Z,
 }
 
 impl SurfaceDirection {
