@@ -3404,6 +3404,51 @@ impl Body {
         Ok(found)
     }
 
+    /// For each of `points`, in order, the faces within `reach` of it by the exact distance to the
+    /// trimmed face, in face order: [`Body::faces_within`] for many points at once. Only a face
+    /// whose box ([`Body::face_boxes`]) comes within reach of a point is measured from it, all of
+    /// them in one kernel call. Only the faces `among` are looked at.
+    ///
+    /// # Errors
+    /// For a mesh body or one the kernel can't take, and when a distance can't be measured.
+    pub fn faces_within_each(&self, points: &[Vec3], among: &[usize], reach: f64) -> Result<Vec<Vec<usize>>> {
+        let mut wanted = vec![false; self.face_count()];
+        for face in among {
+            if let Some(slot) = wanted.get_mut(*face) {
+                *slot = true;
+            }
+        }
+        let is_wanted = |face: usize| wanted.get(face) == Some(&true);
+        if self.held_body().is_some() {
+            return points
+                .iter()
+                .map(|p| Ok(self.faces_within(*p, reach)?.into_iter().map(|(face, _)| face).filter(|face| is_wanted(*face)).collect()))
+                .collect();
+        }
+        let boxes = self.face_boxes().ok_or_else(|| KernelError::Invalid("faces near points: no exact faces".into()))?;
+        let near = |p: &Vec3| -> Vec<usize> {
+            boxes.iter().enumerate().filter(|(face, b)| is_wanted(*face) && b.distance_to(*p) <= reach).map(|(face, _)| face).collect()
+        };
+        let mut found: Vec<Vec<usize>> = points.iter().map(near).collect();
+        let pairs: Vec<(usize, [f64; 3])> =
+            points.iter().zip(&found).flat_map(|(p, faces)| faces.iter().map(|face| (*face, [p.x, p.y, p.z]))).collect();
+        if pairs.is_empty() {
+            return Ok(found);
+        }
+        let mut measured = self.closest_on_faces(&pairs)?.into_iter();
+        let mut failed = false;
+        for faces in &mut found {
+            faces.retain(|_| match measured.next().flatten() {
+                Some(closest) => closest.distance <= reach,
+                None => {
+                    failed = true;
+                    false
+                }
+            });
+        }
+        if failed { Err(KernelError::Failed("faces near points: a distance can't be measured".into())) } else { Ok(found) }
+    }
+
     /// Every face within `reach` of `p`, by its exact distance to the trimmed face, in face
     /// order. A point on an edge or corner is within reach of each face that meets there. A mesh
     /// body holds no B-rep face, so none. The kernel also answers the nearest face, and faces it
@@ -6680,6 +6725,18 @@ impl Body {
         let (body, order) = &*form;
         let found = crate::watch::under_stop(|| body.closest_on_faces(order, pairs)).map_err(|e| ops_failure("closest on faces", e))?;
         Ok(found.into_iter().map(|c| c.map(members_closest)).collect())
+    }
+
+    /// What the face of each of `balls` is like in it: its normal, how far its borders are and how
+    /// much its normal turns there ([`solidcore_ops::Body::faces_in_balls`]).
+    ///
+    /// # Errors
+    /// [`KernelError::Failed`] for a mesh body, a face it does not have or numbers that are none;
+    /// the kernel's failure reading a face, and a stop.
+    pub fn faces_in_balls(&self, balls: &[solidcore_ops::measure::FaceBall]) -> Result<Vec<Option<solidcore_ops::measure::FaceInBall>>> {
+        let form = self.exact_form("faces in balls")?;
+        let (body, order) = &*form;
+        crate::watch::under_stop(|| body.faces_in_balls(order, balls)).map_err(|e| ops_failure("faces in balls", e))
     }
 
     /// The point of each pair's face nearest the pair's point ([`Body::closest_on_faces`]) with the
