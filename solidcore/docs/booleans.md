@@ -673,6 +673,25 @@ incidences are decided once need it [8, 9]. This holds for a sheet too: the loos
 face, not on its boundary (`solidcore-ops` `split/tests.rs`,
 `a_faceted_body_splits_beside_a_foot_that_turns_by_a_hair`).
 
+**A crossing narrower than the tolerance.** Where narrow facets of a wall fan out from a corner, a
+plane that cuts the wall close to that corner crosses each of them over a short way: 2.9e-7 and
+2.3e-7 on two facets half a millimetre wide at their foot, 24 below, cut 1.3e-5 under the corner, at
+a tolerance of 5e-7. Such a piece runs inside its face from one edge to another. Its ends are one
+place, and it was dropped as a point: by the classification's clean-up, before a proto edge was made
+of it, or with the proto edge. But the facets beyond it are cut at its two ends, so the loop of the
+crossing was open there, and the boolean was refused: "no radial sector of the edge takes the new
+edge use" or "a separate piece of one body was put on the wrong side of the other". A piece that
+crosses a face from one edge to another is kept however short it is
+(`CurveInterval::crosses_a_face`, `self_loop_crosses_a_face`), and its two vertices are glued along
+it after the imprint, as those of any edge shorter than their tolerance are
+(`glue_coincident_brep_vertices`). On the side of the corner a facet is then left between two edges
+that are one; a split takes it away as a boolean of solids does
+(`collapse_proved_coincident_two_edge_faces`). Whether the loops close is decided by which faces
+are crossed and not by a length [8, 9]. That holds for a piece of a longer curve only. The line of two
+planes is cut to the bounds of both faces first, and one that is shorter than the tolerance within
+them, past a corner of a facet's bounds, is a point already (`Plane::intersect_with_plane`): such a
+facet still leaves the loop open.
+
 Two edges that coincide, one of each body, are one proto edge. The crossing of the one's face with
 the face beside the other runs there too, off the one by up to its tolerance. Where the gaps come
 near the tolerance (a tool swept along a pocket's curved rim) a stretch of that crossing leaves the
