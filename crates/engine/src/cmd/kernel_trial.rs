@@ -268,10 +268,9 @@ impl Session {
         }
         if let Some(trial) = &mut self.kernel_trial
             && let Some(build) = &mut trial.build
+            && (!build.is_of(doc) || (busy && build.runs()))
         {
-            if !build.is_of(doc) || (busy && build.runs()) {
-                trial.build = None;
-            }
+            trial.build = None;
         }
     }
 
