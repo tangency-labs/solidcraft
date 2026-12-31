@@ -262,10 +262,14 @@ fn reads_only(id: &str) -> bool {
                 | "plugin.check"
                 | "plugin.tools"
                 | "doc.info"
+                | "drawing.dimension.compare"
                 | "library.entry.status"
                 | "library.entry.picks"
                 | "motion.load_case"
+                | "motion.motor_check"
                 | "canvas.check_dimensions"
+                | "tolerance.study.evaluate"
+                | "tolerance.study.simulate"
         )
 }
 
@@ -1117,6 +1121,9 @@ mod tests {
         assert_eq!(exec("motion.load_case", p.clone()), Verdict::Run { change: false });
         let own = request_as("engine.execute", &json!({"command": "motion.load_case", "params": p}), 5, Reach::OwnFiles);
         assert_eq!(own, Verdict::Run { change: false });
+        // The same goes for a motor check (#44185).
+        assert_eq!(exec("motion.motor_check", json!({"simulation": {"duration": 1}})), Verdict::Run { change: false });
+        assert!(matches!(exec("motion.motor_check", json!({"output_path": "check.csv"})), Verdict::Ask(_)));
     }
 
     /// A change to a library place names its folder, so it asks first; listing only reads, and
@@ -1410,6 +1417,7 @@ mod tests {
             "select.mode",
             "select.parallel_edges",
             "select.same_look",
+            "select.same_surface",
             "select.set",
             "select.sharp_edges",
             "tab.view.activate",
@@ -1475,6 +1483,8 @@ mod tests {
             "view.render_stage",
             "view.review",
             "view.right",
+            "view.roll_left",
+            "view.roll_right",
             "view.set_compass",
             "view.shots_strip",
             "view.spin",

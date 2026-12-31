@@ -13,14 +13,16 @@
 //! replaces the move still waiting, so a drag computes where it ends rather than every slot it
 //! crossed. A parameter changed in the Parameters dialog and a configuration activated in the
 //! configurations table compute the same way (#6777), and so does a dimension's value typed in
-//! its box, which waits closed for the outcome (#29138), and a part drag's release, whose last
-//! frame stays shown until then ([`crate::joint_drag::Released`]).
+//! its box, which waits closed for the outcome (#29138), a feature's value changed on the model
+//! ([`crate::feature_dims`], #13480), and a part drag's release, whose last frame stays shown until
+//! then ([`crate::joint_drag::Released`]).
 //!
 //! Break Link opens the linked file as a design of its own, which running it again here would
 //! open and evaluate again on the window thread (#37964). Its worker hands back the finished
 //! commands instead ([`computes_whole`]), and the window takes them as a dialog's OK does. So does
 //! Auto Constrain, whose time goes into solving the sketch and not into features (#40053). A paste of
-//! components does the same: its checks of the copy would run here again ([`crate::paste_job`]).
+//! components or features does the same: its checks of the copy would run here again
+//! ([`crate::paste_job`]).
 //!
 //! A delete first checks what it takes with it and what it would make fail (#2678): the
 //! timeline's Delete asks `timeline.dependents`, Delete on the selection runs `selection.delete`
@@ -32,6 +34,9 @@ use serde_json::Value;
 
 use crate::SolveApp;
 
+/// Sets a parameter or a feature's value.
+const CHANGE: &str = "parameters.change";
+
 /// The web app's worker that evaluates history commands ahead of the page
 /// ([`solidcraft_engine::browser_ahead`]): the browser's stand-in for the desktop's thread.
 #[cfg(target_arch = "wasm32")]
@@ -40,6 +45,14 @@ pub trait BrowserAheadHost {
     /// `done` (`None` when it could not answer: the page then evaluates the command itself).
     /// False when it could not be sent.
     fn submit_ahead(&self, request: Vec<u8>, done: std::sync::mpsc::Sender<Option<solidcraft_engine::Evaluated>>) -> bool;
+
+    /// Return the comparison itself. Dropping its panel cancels this job alone.
+    fn submit_pick(
+        &self,
+        request: Vec<u8>,
+        done: std::sync::mpsc::Sender<solidcraft_engine::browser_ahead::PickAnswer>,
+        progress: std::sync::Arc<solidcraft_engine::doc::progress::Progress>,
+    ) -> bool;
 }
 
 /// A command computing off the window thread.
@@ -524,7 +537,17 @@ impl SolveApp {
             self.deferred_queue.push((id.to_string(), params, serial));
             return Ok(Value::Null);
         }
-        crate::paste_job::prepare(self, serial);
+        // A paste pastes what was copied when it was asked for; what is copied by now stays copied.
+        let copied = crate::paste_job::prepare(self, serial);
+        let r = self.start_heavy(id, params, serial);
+        if let Some(copied) = copied {
+            self.session.replace_copied_features(copied);
+        }
+        r
+    }
+
+    /// Start a command whose turn it is: left computing (`Ok(Null)`), or run at once.
+    fn start_heavy(&mut self, id: &str, params: Value, serial: u64) -> Result<Value, String> {
         let start = if computes_whole(id) { self.begin_whole(id, &params, serial)? } else { self.begin_deferred(id, &params, serial) };
         match start {
             Start::Later(job) => {
@@ -768,7 +791,11 @@ impl SolveApp {
         let (id, params) = std::mem::take(&mut job.command);
         let params = crate::joint_drag::params_now(self, serial, params);
         let evaluated = job.evaluated.take().flatten().filter(|_| job.revision == self.session.revision);
+        let param_changes = (id == CHANGE).then(|| params.clone());
         let r = self.run_evaluated(&id, params, evaluated.as_ref(), job.kept.take());
+        if let Some(params) = param_changes {
+            crate::params_dialog::deferred_change_finished(self, &params, r.as_ref().err().map(String::as_str));
+        }
         self.heavy_finished(serial, &r);
         let outcome = match r {
             Ok(_) => crate::operations::Outcome::Done,
@@ -777,11 +804,37 @@ impl SolveApp {
         crate::operations::ended(self, &format!("history:{serial}"), outcome);
     }
 
+    /// Whether a changed value is still computing, or waits its turn.
+    fn change_is_on_its_way(&self) -> bool {
+        self.deferred.as_ref().is_some_and(|job| job.command.0 == CHANGE) || self.deferred_queue.iter().any(|(id, _, _)| id == CHANGE)
+    }
+
+    /// Land the values changed and not in yet, with what was asked for before them, waiting for the
+    /// rest of their evaluation: a save writes the design with them, as it did when they computed
+    /// on the window thread. During a file operation, which refuses commands, they land after it.
+    pub(crate) fn land_changes(&mut self) {
+        while self.change_is_on_its_way() && !self.file_operation_runs() {
+            let ahead = (self.deferred.as_ref().map(|job| job.serial), self.deferred_queue.len());
+            match self.deferred.as_ref().map(|job| (job.serial, job.whole.is_some())) {
+                Some((_, true)) => return,
+                Some((serial, false)) => self.finish_heavy(serial),
+                None => _ = self.start_next_queued(),
+            }
+            if ahead == (self.deferred.as_ref().map(|job| job.serial), self.deferred_queue.len()) {
+                return;
+            }
+        }
+    }
+
     /// Start the next command waiting its turn, when none computes. True when it was a paste and is in.
     fn start_next_queued(&mut self) -> bool {
         // One computed whole waits in the queue while it could not land; the others go past it.
         let next = self.deferred_queue.iter().position(|(id, _, _)| !self.whole_waits(id));
         let Some(next) = next.filter(|_| self.deferred.is_none()) else { return false };
+        // A quick one would be refused during a file operation: it lands after.
+        if self.file_operation_runs() && self.deferred_queue.get(next).is_some_and(|(id, _, _)| id == CHANGE) {
+            return false;
+        }
         let (id, params, serial) = self.deferred_queue.remove(next);
         let param_changes = (id == "parameters.change").then(|| params.clone());
         let r = self.run_heavy_as(&id, params, serial);
@@ -805,8 +858,10 @@ impl SolveApp {
         crate::paste_job::forget_dropped(self);
         crate::joint_drag::forget_dropped(self);
         // A drag's release would be refused while a file dialog is open or a file is read or
-        // written, and its part go back: it lands after, or before the save that follows.
-        if self.released.as_ref().is_some_and(|r| self.deferred.as_ref().is_some_and(|job| r.is(job.serial))) && self.file_operation_runs() {
+        // written, and its part go back: it lands after, or before the save that follows. So does a
+        // changed value.
+        let waits = |job: &Deferred| job.command.0 == CHANGE || self.released.as_ref().is_some_and(|r| r.is(job.serial));
+        if self.deferred.as_ref().is_some_and(waits) && self.file_operation_runs() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
             return;
         }
@@ -837,8 +892,8 @@ impl SolveApp {
                     // What was hidden, turned or picked meanwhile is no change of the design.
                     Some(Ok(prepared)) => {
                         prepared.keep_live_selection(&self.session);
-                        if crate::paste_job::runs(&id) {
-                            // A paste selects what it pasted, whatever was picked before.
+                        if crate::paste_job::selects(&id) {
+                            // Such a paste selects what it pasted, whatever was picked before.
                             prepared.whatever_is_selected(&self.session);
                         }
                         // One of the copies computed with it was taken out of the queue.
