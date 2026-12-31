@@ -258,6 +258,11 @@ pub(crate) mod sketch_constraints {
     mod perf;
 }
 #[path = "."]
+pub(crate) mod sketch_touched_face {
+    #[path = "sketch_touched_face_tests.rs"]
+    mod tests;
+}
+#[path = "."]
 pub(crate) mod sketch_create {
     #[path = "sketch_fit_tolerance_tests.rs"]
     mod fit_tolerance_tests;

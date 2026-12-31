@@ -3631,13 +3631,19 @@ fn resolve_named_face(
     Ok(resolved)
 }
 
+/// Whether `edge` of `body` has one face on both its sides ([`order::face_edges`]).
+fn is_slit(body: &crate::ModelBody, edge: usize) -> bool {
+    body.body.topology().edge_face_pair(edge).is_some_and(|[a, b]| a == b)
+}
+
 fn projection_face_edges(body: &crate::ModelBody, mesh: &Mesh, index: u32, plane: &Plane) -> Result<Vec<usize>> {
     let shell_plane = body
         .body
         .face_sources()
         .and_then(|sources| sources.get(index as usize))
         .is_some_and(|source| matches!(source, Some(solidcraft_kernel::FaceSource::ShellPlanar { .. })));
-    if shell_plane { order::raw_face_edges(mesh, index, plane) } else { order::face_edges(mesh, index, plane) }
+    let slit = |edge: usize| is_slit(body, edge);
+    if shell_plane { order::raw_face_edges(mesh, index, plane, &slit) } else { order::face_edges(mesh, index, plane, &slit) }
 }
 
 fn certified_planar_construction(body: &crate::ModelBody, index: usize) -> bool {
@@ -3790,7 +3796,7 @@ pub fn resolve_face_indices(
                 plane,
             )?
         } else {
-            order::family_edges(&mesh, &selected, plane)?
+            order::family_edges(&mesh, &selected, plane, &|edge| is_slit(body, edge))?
         };
         let edges: Vec<usize> = edges.into_iter().filter(|e| !skip.contains(e)).collect();
         if kind == LinkKind::Include
