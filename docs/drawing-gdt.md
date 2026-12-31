@@ -179,6 +179,11 @@ by rule. The five follow from the shapes alone and quote no clause of a standard
 its part stood (`plane_placement`) saved it on a part standing turned. Its dimensions can measure wrong
 lengths. They are not changed: make the plane and its dimensions again.
 
+Annotations that cover one another on a plane that is shown are listed under `advisories` as `overlap`, apart from
+the findings: they are hard to read, not wrong. `annotation.arrange` with the plane, or with a saved view, gives
+them places apart from each other and lists what still overlaps when there is no room.
+`annotation.frame.add` and `annotation.datum.add` without `at` take a free place beside the feature.
+
 Not covered yet: a datum on a hole's wall and a frame on the same hole's diameter
 dimension are told apart by what was picked, so `self_datum` doesn't list that pair.
 

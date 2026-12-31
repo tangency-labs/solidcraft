@@ -6171,3 +6171,228 @@ fn drawn_pmi_reports_conflicting_text_on_a_complex_occurrence() {
     assert_eq!(literal["record"], 202);
     assert_eq!(literal["text"], "10");
 }
+
+/// A plate with four holes, and on a plane from above three annotations of each hole (its diameter, a
+/// position frame on it and a datum feature on its wall), all twelve in one spot.
+fn twelve_in_one_spot() -> (Session, u64) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 120, "width": 80, "height": 10, "body_name": "Plate"}));
+    let holes = [[20.0, 20.0], [100.0, 20.0], [20.0, 60.0], [100.0, 60.0]];
+    for [x, y] in holes {
+        run(&mut s, "solid.cylinder", json!({"radius": 6, "height": 12, "base": [x, y, -1], "operation": "cut", "targets": ["Plate"]}));
+    }
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "top"}}))["plane"].as_u64().unwrap();
+    for [x, y] in holes {
+        let entities = json!([{"edge": [x + 6.0, y, 10], "body": "Plate"}]);
+        run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": entities, "type": "diameter", "text_at": [60, 40]}));
+        let size = s.doc.annotations.plane(plane).unwrap().sketch.constraints.iter().rfind(|c| c.kind.is_dimension()).unwrap().id.clone();
+        run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": [x + 6.0, y, 5]}, "at": [60, 40]}));
+        let frame = json!({"plane": plane, "controls": {"dimension": size}, "at": [60, 40], "characteristic": "position", "tolerance_mm": 0.1, "diameter": true, "datums": []});
+        run(&mut s, "annotation.frame.add", frame);
+    }
+    (s, plane)
+}
+
+/// Where the annotations of each plane are, by kind and id.
+fn annotation_places(s: &Session) -> Vec<(String, [f64; 2])> {
+    let planes = s.doc.annotations.planes.iter();
+    let places = planes.flat_map(|p| {
+        let frames = p.frames.iter().map(|f| (format!("frame {}", f.id), f.at));
+        let datums = p.datums.iter().map(|d| (format!("datum {}", d.id), d.at));
+        let sizes = p.sketch.constraints.iter().filter(|c| c.kind.is_dimension());
+        frames.chain(datums).chain(sizes.map(|c| (format!("dimension {} {}", p.id, c.id), c.text.map_or([f64::NAN; 2], Into::into))))
+    });
+    places.collect()
+}
+
+/// The annotations with every place of theirs taken out.
+fn without_places(s: &Session) -> solidcraft_doc::annotations::Annotations {
+    let mut annotations = s.doc.annotations.clone();
+    for plane in &mut annotations.planes {
+        plane.frames.iter_mut().for_each(|f| f.at = [0.0; 2]);
+        plane.datums.iter_mut().for_each(|d| d.at = [0.0; 2]);
+        plane.sketch.constraints.iter_mut().for_each(|c| c.text = None);
+    }
+    annotations
+}
+
+fn overlapping(s: &mut Session) -> Vec<Value> {
+    let checked = run(s, "annotation.check", json!({}));
+    checked["advisories"].as_array().into_iter().flatten().filter(|a| a["kind"] == "overlap").cloned().collect()
+}
+
+/// Annotations put in one spot get places of their own (#44981): none covers another one's box, leader end or
+/// dimension line, only their places change, and it is one step to undo.
+#[test]
+fn arranging_a_plane_leaves_no_annotation_over_another_and_changes_only_places() {
+    let (mut s, plane) = twelve_in_one_spot();
+    let found = overlapping(&mut s);
+    assert_eq!(found.len(), 11, "each but the first covers one before it: {found:?}");
+    assert!(found[0]["fix"].as_str().unwrap().contains(&format!("annotation.arrange {{plane: {plane}}}")), "{found:?}");
+    let (before, places, step) = (without_places(&s), annotation_places(&s), step_text(&mut s));
+
+    let shown = run(&mut s, "annotation.arrange", json!({"plane": plane, "dry_run": true}));
+    assert_eq!((shown["changed"].as_u64(), shown["dry_run"].as_bool()), (Some(12), Some(true)), "{shown}");
+    assert_eq!(annotation_places(&s), places, "a dry run changes nothing");
+
+    let arranged = run(&mut s, "annotation.arrange", json!({"plane": plane}));
+    assert_eq!((arranged["arranged"].clone(), arranged["overlaps"].clone()), (shown["arranged"].clone(), json!([])));
+    assert_eq!(arranged["arranged"].as_array().unwrap().len(), 12);
+    assert_eq!(overlapping(&mut s), Vec::<Value>::new());
+    assert_eq!(crate::cmd::annotation_arrange::crossing_leaders(&s, plane), 0);
+    assert_eq!(crate::cmd::annotation_arrange::covered_when_all_is_seen(&s, plane), 0);
+    assert_eq!(without_places(&s), before, "values, datums and faces stay");
+    assert_eq!(step_text(&mut s), step, "the exported PMI is the same");
+    // Off the part, each beside its hole: the two of one side make room for each other.
+    for f in &s.doc.annotations.plane(plane).unwrap().frames {
+        assert!(f.at[0] < 0.0 || f.at[0] > 120.0, "to the left or right of the plate: {:?}", f.at);
+    }
+
+    let there = annotation_places(&s);
+    let again = run(&mut s, "annotation.arrange", json!({"plane": plane}));
+    assert_eq!((again["changed"].as_u64(), annotation_places(&s)), (Some(0), there.clone()), "a second run changes nothing");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(annotation_places(&s), places, "one undo step gives every place back");
+}
+
+/// The STEP file of `s` with its PMI, but for the lines that name the file and its time.
+fn step_text(s: &mut Session) -> String {
+    let dir = std::env::temp_dir().join(format!("solidcraft-pmi-arrange-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("part.step");
+    run(s, "file.export_step", json!({"path": path.to_string_lossy(), "pmi": true}));
+    let text = std::fs::read_to_string(&path).unwrap();
+    text.split_once("DATA;").unwrap().1.to_owned()
+}
+
+/// The places follow from what there is, not from where it stood; and what belongs to one hole stands together.
+#[test]
+fn an_arrangement_does_not_depend_on_the_old_places_and_stacks_what_is_on_one_hole() {
+    let (mut s, plane) = twelve_in_one_spot();
+    run(&mut s, "annotation.arrange", json!({"plane": plane}));
+    let there = annotation_places(&s);
+    let frames: Vec<u64> = s.doc.annotations.plane(plane).unwrap().frames.iter().map(|f| f.id).collect();
+    for (i, id) in frames.iter().enumerate() {
+        run(&mut s, "annotation.frame.edit", json!({"frame": id, "set": {"at": [200 - 13 * i as i64, 7 * i as i64]}}));
+    }
+    run(&mut s, "annotation.arrange", json!({"plane": plane}));
+    assert_eq!(annotation_places(&s), there);
+    let on = s.doc.annotations.plane(plane).unwrap();
+    for (frame, datum) in on.frames.iter().zip(&on.datums) {
+        let apart = cad_geom::det::hypot(frame.at[0] - datum.at[0], frame.at[1] - datum.at[1]);
+        assert!(apart < 35.0, "frame {:?} and datum {:?} of one hole", frame.at, datum.at);
+    }
+}
+
+/// Only the chosen annotations move, round the others; one whose face is gone stays where it is.
+#[test]
+fn arranging_some_annotations_goes_around_the_rest() {
+    let (mut s, plane) = twelve_in_one_spot();
+    run(&mut s, "annotation.arrange", json!({"plane": plane}));
+    let on = s.doc.annotations.plane(plane).unwrap();
+    let (one, other) = (on.frames[0].id, on.frames[3].clone());
+    run(&mut s, "annotation.frame.edit", json!({"frame": one, "set": {"at": other.at}}));
+    let before = annotation_places(&s);
+    let arranged = run(&mut s, "annotation.arrange", json!({"items": [{"frame": one}]}));
+    assert_eq!((arranged["changed"].as_u64(), arranged["overlaps"].clone()), (Some(1), json!([])), "{arranged}");
+    let after = annotation_places(&s);
+    let moved: Vec<&str> = before.iter().zip(&after).filter(|(a, b)| a != b).map(|(a, _)| a.0.as_str()).collect();
+    assert_eq!(moved, [format!("frame {one}")]);
+
+    for params in [
+        json!({}),
+        json!({"plane": plane, "view": "Main"}),
+        json!({"view": "Main"}),
+        json!({"plane": 999}),
+        json!({"items": [{"frame": 999}]}),
+        json!({"items": [{"plane": plane, "dimension": "none"}]}),
+        json!({"items": [{"plane": plane}]}),
+    ] {
+        refused(&mut s, "annotation.arrange", params);
+    }
+    assert_eq!(annotation_places(&s), after);
+}
+
+/// A front and a side plane seen in one saved view: their annotations don't overlap there, and each stays on
+/// its plane. Where there is no room the reply says what still overlaps, and nothing is left out.
+#[test]
+fn arranging_a_saved_view_keeps_the_annotations_of_its_planes_apart_in_it() {
+    let mut s = model_fixture();
+    let camera = json!({"target": [40, 20, 15], "yaw": -0.785, "pitch": 0.615, "distance": 260, "fov": 0.6});
+    run(&mut s, "view.save", json!({"name": "Both", "camera": camera}));
+    let [front, side] = ["front", "right"].map(|view| run(&mut s, "annotation.plane.add", json!({"on": {"view": view}}))["plane"].as_u64().unwrap());
+    for (plane, face, mm) in [(front, [20, 0, 25], 0.1), (front, [60, 0, 5], 0.2), (side, [80, 10, 25], 0.1), (side, [80, 30, 5], 0.2)] {
+        let frame = json!({"plane": plane, "controls": {"face": face}, "at": [10, 10], "characteristic": "flatness", "tolerance_mm": mm});
+        run(&mut s, "annotation.frame.add", frame);
+    }
+    let on = |s: &Session| -> Vec<(u64, usize)> { s.doc.annotations.planes.iter().map(|p| (p.id, p.frames.len())).collect() };
+    let planes = on(&s);
+    let arranged = run(&mut s, "annotation.arrange", json!({"view": "Both"}));
+    assert_eq!((arranged["arranged"].as_array().unwrap().len(), arranged["overlaps"].clone()), (4, json!([])), "{arranged}");
+    assert_eq!(on(&s), planes);
+    let again = run(&mut s, "annotation.arrange", json!({"view": "Both"}));
+    assert_eq!(again["changed"], json!(0), "{again}");
+
+    // More than the view can hold.
+    for i in 0..150 {
+        let frame =
+            json!({"plane": front, "controls": {"face": [10 + i % 60, 0, 27]}, "at": [10, 10], "characteristic": "flatness", "tolerance_mm": 0.1});
+        run(&mut s, "annotation.frame.add", frame);
+    }
+    let full = run(&mut s, "annotation.arrange", json!({"view": "Both"}));
+    assert_eq!(full["arranged"].as_array().unwrap().len(), 154);
+    assert!(!full["overlaps"].as_array().unwrap().is_empty(), "{full}");
+    assert!(s.doc.annotations.planes.iter().flat_map(|p| &p.frames).all(|f| f.at.iter().all(|x| x.abs() < 300.0)), "{full}");
+    assert_eq!(on(&s), [(front, 152), (side, 2)]);
+}
+
+/// The window shows a saved view in parallel projection or in perspective, whichever it is set to and not as it was
+/// saved: in both none covers another, no leaders cross and no panel is over one (#44981).
+#[test]
+fn a_saved_view_is_arranged_for_both_projections_the_window_can_show_it_in() {
+    for fov in [0.0, 0.6] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 50, "body_name": "Block"}));
+        let camera = json!({"target": [62, 30, 22], "yaw": -0.7, "pitch": 0.5, "distance": 330, "fov": fov});
+        run(&mut s, "view.save", json!({"name": "Shop", "camera": camera}));
+        let [front, side] =
+            ["front", "right"].map(|view| run(&mut s, "annotation.plane.add", json!({"on": {"view": view}}))["plane"].as_u64().unwrap());
+        for (plane, frames, datum) in [(front, [[10, 0, 10], [90, 0, 10]], [20, 0, 40]), (side, [[100, 10, 10], [100, 50, 10]], [100, 30, 40])] {
+            for (face, mm) in frames.into_iter().zip([0.05, 0.1]) {
+                let frame = json!({"plane": plane, "controls": {"face": face}, "at": [50, 25], "characteristic": "flatness", "tolerance_mm": mm});
+                run(&mut s, "annotation.frame.add", frame);
+            }
+            run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": datum}, "at": [50, 25]}));
+        }
+        let arranged = run(&mut s, "annotation.arrange", json!({"view": "Shop"}));
+        assert_eq!((arranged["changed"].clone(), arranged["overlaps"].clone()), (json!(6), json!([])), "{arranged}");
+        let faults = crate::cmd::annotation_arrange::faults_in_view(&s, "Shop");
+        assert_eq!(faults, [[0; 3]; 2], "saved with {fov}: covered, crossing and under a panel, as saved and in the other projection: {arranged}");
+        let again = run(&mut s, "annotation.arrange", json!({"view": "Shop"}));
+        assert_eq!(again["changed"], json!(0), "{again}");
+    }
+}
+
+/// A new annotation without a place gets a free one beside what it is on (#44981), under what the same
+/// feature already has; one with a place gets that one, also over another.
+#[test]
+fn a_new_annotation_without_a_place_gets_a_free_one() {
+    let mut s = model_fixture();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let flat = |face: [i32; 3]| json!({"plane": plane, "controls": {"face": face}, "characteristic": "flatness", "tolerance_mm": 0.1});
+    let mut ids = Vec::new();
+    for face in [[20, 0, 25], [20, 0, 25], [60, 20, 30], [80, 20, 15]] {
+        ids.push(run(&mut s, "annotation.frame.add", flat(face))["id"].as_u64().unwrap());
+    }
+    run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": [60, 20, 0]}}));
+    assert_eq!(overlapping(&mut s), Vec::<Value>::new());
+    let at = |s: &Session, id: u64| s.doc.annotations.frame(id).unwrap().1.at;
+    let (one, two) = (at(&s, ids[0]), at(&s, ids[1]));
+    assert!(cad_geom::det::hypot(one[0] - two[0], one[1] - two[1]) < 25.0, "both on one face stand together: {one:?} {two:?}");
+
+    let mut given = flat([80, 20, 15]);
+    given["at"] = json!(one);
+    let over = run(&mut s, "annotation.frame.add", given)["id"].as_u64().unwrap();
+    assert_eq!(at(&s, over), one);
+    assert_eq!(overlapping(&mut s).len(), 1);
+}

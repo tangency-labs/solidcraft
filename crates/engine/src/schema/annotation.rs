@@ -152,8 +152,9 @@ pub(super) fn filters_schema(_: &mut SchemaGenerator) -> Schema {
 pub struct FrameAddParams {
     pub plane: u64,
     pub controls: ModelControlsParam,
-    /// The frame's lower-left corner, in mm on the plane.
-    pub at: [f64; 2],
+    /// The frame's lower-left corner, in mm on the plane (default: a free place beside what it is on).
+    #[serde(default)]
+    pub at: Option<[f64; 2]>,
     pub characteristic: CharacteristicParam,
     pub tolerance_mm: f64,
     /// A diameter (⌀) zone.
@@ -223,8 +224,9 @@ pub struct FrameParams {
 pub struct DatumAddParams {
     pub plane: u64,
     pub controls: ModelControlsParam,
-    /// The middle of the box's lower side, in mm on the plane.
-    pub at: [f64; 2],
+    /// The middle of the box's lower side, in mm on the plane (default: a free place beside what it is on).
+    #[serde(default)]
+    pub at: Option<[f64; 2]>,
     /// One or two capitals without I, O and Q, not used in the component (default: the next free).
     #[serde(default)]
     pub letters: Option<String>,
@@ -568,7 +570,7 @@ impl CheckKind {
 }
 
 /// The record a finding names.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct CheckedRecord {
     /// `plane`, `frame`, `datum`, `dimension` or `bend_note`.
     pub kind: String,
@@ -621,4 +623,120 @@ pub struct CheckResult {
     /// What the rules couldn't judge (left out when there is none).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unchecked: Vec<UncheckedResult>,
+    /// What reads badly, though nothing in it is wrong (left out when there is none).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub advisories: Vec<AdvisoryResult>,
+}
+
+/// What an advisory of `annotation.check` is about. A closed list, apart from the findings: nothing in one
+/// is wrong.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AdvisoryKind {
+    /// An annotation and another one of its plane, of which one covers the other.
+    Overlap,
+}
+
+/// One advisory of `annotation.check`, as a finding is given.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct AdvisoryResult {
+    pub kind: AdvisoryKind,
+    pub object: CheckedRecord,
+    pub plane: u64,
+    pub component: u64,
+    /// What reads badly.
+    pub why: String,
+    /// What would tidy it, with the command that does it.
+    pub fix: String,
+}
+
+/// What `annotation.arrange` takes: a plane, a saved view, or some annotations with or without a view.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct ArrangeParams {
+    /// Every annotation of this plane, for the plane seen square on.
+    #[serde(default)]
+    pub plane: Option<u64>,
+    /// The annotations of each plane this saved view shows, for that view.
+    #[serde(default)]
+    pub view: Option<String>,
+    /// Only these annotations.
+    #[serde(default)]
+    pub items: Option<Vec<ArrangeItem>>,
+    /// Only answer where they would go.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// One annotation: `{frame}` or `{datum}` by its id, or `{plane, dimension}`, a dimension by its plane and its
+/// constraint id.
+#[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum ArrangeItem {
+    Frame { frame: u64 },
+    Datum { datum: u64 },
+    Dimension { plane: u64, dimension: String },
+}
+
+/// Where one annotation goes: a frame's lower-left corner, the middle of a datum feature's lower side, or the
+/// middle of a dimension's value, in mm on its plane.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct ArrangedResult {
+    /// `frame`, `datum` or `dimension`.
+    pub kind: String,
+    /// Its id; a dimension's constraint id.
+    pub id: Value,
+    pub plane: u64,
+    pub from: [f64; 2],
+    pub to: [f64; 2],
+}
+
+/// What of an annotation another one's box covers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CoversWord {
+    /// Its box.
+    Box,
+    /// The point its leader ends at.
+    LeaderEnd,
+    /// Its dimension line.
+    DimensionLine,
+}
+
+/// Two annotations of which one's box covers something of the other.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct OverlapResult {
+    /// The one whose box covers something.
+    pub object: CheckedRecord,
+    /// What it reads: a frame's text, a datum feature's letters or a dimension's value and tolerance.
+    pub text: String,
+    pub plane: u64,
+    pub covers: CoversWord,
+    /// The one it covers something of.
+    pub of: CheckedRecord,
+    pub of_text: String,
+    pub of_plane: u64,
+}
+
+/// How many annotations overlap in another saved view.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct ViewOverlaps {
+    pub view: String,
+    pub overlaps: usize,
+}
+
+/// What `annotation.arrange` returns.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct ArrangeResult {
+    /// Each annotation it gives a place, also when that is the one it had.
+    pub arranged: Vec<ArrangedResult>,
+    /// How many of them get another place.
+    pub changed: usize,
+    /// What still covers something, because there is no room for all of them.
+    pub overlaps: Vec<OverlapResult>,
+    /// The other saved views in which something overlaps with these places (left out when there is none).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub other_views: Vec<ViewOverlaps>,
+    pub dry_run: bool,
 }

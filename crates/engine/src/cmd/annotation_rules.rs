@@ -185,6 +185,16 @@ pub(super) fn fix(kind: CheckKind) -> String {
 impl Element {
     const UNKNOWN: Element = Element { shape: Shape::Unknown, place: None };
 
+    /// Whether annotations on the two belong in one stack: they are on one feature ([`Element::is`]), or one is on
+    /// the wall or round edge whose diameter the other is.
+    pub(super) fn stands_with(&self, other: &Element) -> bool {
+        let sized = |size: &Element, on: &Element| match (&size.place, &on.place) {
+            (Some(Place::Dimension { measured, .. }), Some(Place::Model(part))) => measured.as_slice() == std::slice::from_ref(part),
+            _ => false,
+        };
+        self.is(other) || sized(self, other) || sized(other, self)
+    }
+
     /// The same face, edge or dimension as `other`, or another dimension of the same wall, round edge
     /// or pair of flat faces, on this plane or another.
     fn is(&self, other: &Element) -> bool {

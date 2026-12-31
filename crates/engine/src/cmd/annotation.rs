@@ -88,7 +88,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("component?: id → planes: [{plane, component, name, on, status (ok|lost), why?, frames, datums, dimensions, hidden}]. Read-only."),
     CommandSpec::new(FRAME_ADD, "Add Model Feature Control Frame", crate::checked!("annotation.frame.add", frame_add))
         .at("SOLID", "INSPECT").icon("drawing_gdt").contract(&FRAME_ADD_CONTRACT).output(output_schema_for::<ItemResult>)
-        .params("plane: id; controls: {face: a face} | {edge: an edge, along?: 0..1} | {dimension: a size dimension's constraint id on the plane}; at: [x, y] the frame's lower-left corner, mm on the plane; characteristic; tolerance_mm; diameter?; material?: none|maximum|least; projected_height_mm?; datums?: [{letters, material?}] letters of the component's datum features; filters?: [{kind: gaussian, owner: feature|tolerance, parameters: [{mm: length}|{um: length}|{count: integer}]}] cut-off length first, for flatness on a face; dry_run? → the frame, its text, references and status. As drawing.gdt.frame.add: the component's standard (annotation.standard) and the pick decide what is allowed (annotation.choices). One undo step."),
+        .params("plane: id; controls: {face: a face} | {edge: an edge, along?: 0..1} | {dimension: a size dimension's constraint id on the plane}; at?: [x, y] the frame's lower-left corner, mm on the plane (default: a free place beside what it is on, clear of the plane's other annotations); characteristic; tolerance_mm; diameter?; material?: none|maximum|least; projected_height_mm?; datums?: [{letters, material?}] letters of the component's datum features; filters?: [{kind: gaussian, owner: feature|tolerance, parameters: [{mm: length}|{um: length}|{count: integer}]}] cut-off length first, for flatness on a face; dry_run? → the frame, its text, references and status. As drawing.gdt.frame.add: the component's standard (annotation.standard) and the pick decide what is allowed (annotation.choices). One undo step."),
     CommandSpec::new(FRAME_EDIT, "Edit Model Feature Control Frame", crate::checked!("annotation.frame.edit", frame_edit))
         .icon("edit").contract(&FRAME_EDIT_CONTRACT).output(output_schema_for::<ChangeResult>)
         .params("frame: id; set: {controls?, at?, characteristic?, tolerance_mm?, diameter?, material?, projected_height_mm? (0 removes it), datums?, filters? ([] removes them)}; dry_run? → what changed. The frame after the change keeps the add rules. One undo step if changed."),
@@ -100,7 +100,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("frame: id → the saved record, its text, the faces and edges it references by persistent name, its status (a lost reference reads lost and is kept) and why it needs attention. Read-only."),
     CommandSpec::new(DATUM_ADD, "Add Model Datum Feature", crate::checked!("annotation.datum.add", datum_add))
         .at("SOLID", "INSPECT").icon("drawing_datum").contract(&DATUM_ADD_CONTRACT).output(output_schema_for::<ItemResult>)
-        .params("plane: id; controls (as annotation.frame.add); at: [x, y] the middle of the box's lower side, mm on the plane; letters?: one or two capitals without I, O and Q, not used in the component (default: the next free letter); dry_run? → the datum feature. One undo step."),
+        .params("plane: id; controls (as annotation.frame.add); at?: [x, y] the middle of the box's lower side, mm on the plane (default: a free place, as annotation.frame.add); letters?: one or two capitals without I, O and Q, not used in the component (default: the next free letter); dry_run? → the datum feature. One undo step."),
     CommandSpec::new(DATUM_EDIT, "Edit Model Datum Feature", crate::checked!("annotation.datum.edit", datum_edit))
         .icon("edit").contract(&DATUM_EDIT_CONTRACT).output(output_schema_for::<ChangeResult>)
         .params("datum: id; set: {controls?, at?, letters?}; dry_run? → what changed, and needs_attention: the frames that name its old letters, which no datum has now. Frames are never changed by it. One undo step if changed."),
@@ -297,7 +297,13 @@ fn plane_list(s: &mut Session, p: &Value) -> Result<Value> {
 /// `controls` as the record saves it, read on `plane`: refused when it names nothing, or not one
 /// thing, or a dimension that isn't a size dimension on the plane. A point is looked for on the parts
 /// where `placed`, the design or the design as it is shown, has them.
-fn read_controls(s: &Session, placed: &Document, plane: &AnnotationPlane, controls: &ModelControlsParam, cmd: &str) -> Result<ModelControls> {
+pub(super) fn read_controls(
+    s: &Session,
+    placed: &Document,
+    plane: &AnnotationPlane,
+    controls: &ModelControlsParam,
+    cmd: &str,
+) -> Result<ModelControls> {
     let controls = match controls {
         ModelControlsParam::Face(face) => {
             let named = placed.face_reference(&s.model, &face.pick, &face.path).map_err(|e| bad(cmd, e.to_string()))?;
@@ -367,19 +373,25 @@ fn frame_add(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let datums = datums(s, plane.component, &request.datums, FRAME_ADD)?;
     let id = s.doc.next_item_id()?;
-    let frame = ModelFrame {
+    let mut frame = ModelFrame {
         id,
         controls,
-        at: request.at,
+        at: request.at.unwrap_or_default(),
         characteristic: request.characteristic.0,
         zone,
         datums,
         filters: request.filters,
         checks: Vec::new(),
     };
-    frame.frame(standard_of(s, plane.component)).validate().map_err(|e| bad(FRAME_ADD, e.0))?;
+    let written = frame.frame(standard_of(s, plane.component));
+    written.validate().map_err(|e| bad(FRAME_ADD, e.0))?;
+    if request.at.is_none() {
+        let size = crate::drawing_scene::gdt::frame_items(&written).map_err(|e| bad(FRAME_ADD, e.0))?.size_mm;
+        let free = super::annotation_arrange::free_place(s, &plane, KindParam::Frame, size, &frame.controls, None);
+        frame.at = free.ok_or_else(|| bad(FRAME_ADD, "no place found for it: give `at`"))?;
+    }
     let mut probe = s.doc.annotations.clone();
-    probe.plane_mut(plane.id).ok_or_else(|| bad(FRAME_ADD, "the plane no longer exists"))?.frames.push(frame.clone());
+    probe.plane_mut(plane.id).ok_or_else(|| bad(FRAME_ADD, "the plane no longer exists"))?.frames.push(frame);
     probe.validate().map_err(|e| bad(FRAME_ADD, e.to_string()))?;
     if request.dry_run {
         let mut reply = frame_reply(s, &probe, id)?;
@@ -588,7 +600,15 @@ fn datum_add(s: &mut Session, p: &Value) -> Result<Value> {
     };
     check_free_letters(s, plane.component, &letters, None, DATUM_ADD)?;
     let id = s.doc.next_item_id()?;
-    let datum = ModelDatum { id, controls, at: request.at, letters };
+    let at = match request.at {
+        Some(at) => at,
+        None => {
+            let size = super::annotation_arrange::datum_size(standard_of(s, plane.component), &letters);
+            let free = size.and_then(|size| super::annotation_arrange::free_place(s, &plane, KindParam::Datum, size, &controls, None));
+            free.ok_or_else(|| bad(DATUM_ADD, "no place found for it: give `at`"))?
+        }
+    };
+    let datum = ModelDatum { id, controls, at, letters };
     let mut probe = s.doc.annotations.clone();
     probe.plane_mut(plane.id).ok_or_else(|| bad(DATUM_ADD, "the plane no longer exists"))?.datums.push(datum);
     probe.validate().map_err(|e| bad(DATUM_ADD, e.to_string()))?;

@@ -347,6 +347,32 @@ dimensions do:
 - **Notes** keep the 3D Notes style: a screen-facing callout. A note with a linked anchor follows its face.
 - **State** uses shapes, never colour alone (D26): Ok ✓, Ambiguous ⚠, Lost ✕.
 
+### 5.4 Places apart from each other (#44981)
+
+- **Nothing moves by itself.** `annotation.arrange` gives the annotations of a plane, of a saved view or of a list
+  new places, in this order:
+  1. no box covers another box, a leader's end or a dimension line;
+  2. boxes stand outside the part where there is room;
+  3. leaders are short and don't cross;
+  4. the size, the frames and the datum feature of one feature stand in one stack;
+  5. rows and columns are evenly spaced.
+- **For which view:** text keeps its size on screen, so whether two boxes overlap depends on how the plane is looked
+  at. A plane is arranged for itself seen square on, with the part and the annotations around it fitted to a window of
+  640 by 400 points; in a larger window its texts take up less of the view. A saved view is arranged for its camera in a
+  window 640 points high, from where on its texts grow with the window: together for all planes it shows, clear of the
+  panels as far as there is room, and for up to three other saved views that show them. The window shows a saved view in
+  the projection it is set to, so it is arranged for both, parallel and perspective; where there isn't room for both, the
+  one it was saved in counts. The reply names each other view in which some overlap.
+- **The same design gets the same places**, in the window and in a script, and wherever the annotations were before:
+  nothing in it is random, and a second run changes nothing.
+- **No room:** the reply lists what still overlaps. Nothing is hidden or made smaller.
+- **A new frame or datum feature** without a place gets a free one beside its feature. In the window it is one that
+  can be seen in the view as it is.
+- **After a change of the part** `annotation.check` lists what overlaps on a plane that is shown under `advisories`,
+  with `annotation.arrange` as the fix. That is no finding: nothing in the design is wrong.
+- The geometry (free places, leaders that cross, stacks) is `cad_geom::label_layout` and `cad_geom::label_value`;
+  SolidCraft only says what is drawn where.
+
 ## 6. Authoring UX
 
 Everything is a command. Tools are thin. **Programmatic calls never open dialogs**: a script, MCP call or CLI
@@ -367,6 +393,7 @@ Everything is a command. Tools are thin. **Programmatic calls never open dialogs
 | `annotation.standard { component, standard }` | ISO or ASME for a component |
 | `annotation.choices` | As `drawing.gdt.choices`: the options a pick allows, with the reason each one is refused |
 | `annotation.list { component?, plane?, kind? }` | The read API jubaumann23 and tholutz asked for. Each item comes with its kind, value, tolerance, modifiers, datum references, the persistent face and edge names (as `model.faces` gives them) and its status |
+| `annotation.arrange { plane or view or items, dry_run? }` | Gives annotations places where none covers another (§5.4). Lists each with its old and new place, and what still overlaps |
 | `annotation.move_to_model { drawing, frame or datum }` | S2: turns a #26104 drawing frame or datum into a model one |
 | `note.*` | **Existing.** Adds `component` and an optional linked anchor |
 | `weld.*` | **Existing.** Changing a weld changes its symbol. The placement command comes with AlexanderMech's weld-symbol PR (proposed name `weld.symbol.place { weld, plane?, offset?, along? }`) |
@@ -388,11 +415,16 @@ sketch dimension interaction.
   drawing dimensions use. Faces parallel to the plane cannot be measured on it. The tool then says "this plane sees
   these faces flat: pick a plane that sees them edge-on" and offers to make one. It never guesses.
 - **Datum Feature** and **Feature Control Frame:** the #26104 flow and panel, unchanged: pick, place, then fill in.
-  The pick is a face or edge in 3D, or a size dimension on the plane. The panel is the same code, and the same
-  searchable comboboxes with symbols and greyed-out reasons. OK and Apply run `annotation.*.add` or `.edit`.
+  The pick is a face or edge in 3D, or a size dimension on the plane. Once the pick is made, the annotation is
+  offered at a free place beside it, which OK or a click on that place takes; a click elsewhere puts it there. The
+  panel is the same code, and the same searchable comboboxes with symbols and greyed-out reasons. OK and Apply run
+  `annotation.*.add` or `.edit`.
 - **Selection:**
   - A click selects.
   - A double-click edits in place: a value for a dimension, the panel for a frame or datum.
+  - **Arrange Annotations**, in the menu of an annotation plane and a saved view (**Arrange This Annotation** on a
+    frame, a datum feature or a dimension), shows the new places in the view, turned to the saved view when it is
+    arranged for one. OK takes them, one undo step.
   - Dragging moves the text or the frame on its plane, through `sketch.dimension_text` or `annotation.*.edit` with
     `at`.
   - Delete deletes.

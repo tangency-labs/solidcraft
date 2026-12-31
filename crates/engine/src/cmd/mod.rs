@@ -57,6 +57,7 @@ macro_rules! planned {
 
 pub mod also_export;
 pub(crate) mod annotation;
+mod annotation_arrange;
 mod annotation_audit;
 pub(crate) mod annotation_check;
 pub(crate) mod annotation_mode;
@@ -155,6 +156,7 @@ mod thread_engagement;
 pub use annotation::PlaneNow;
 pub use annotation::plane_now as annotation_plane_now;
 pub use annotation::view_plane as annotation_view_plane;
+pub use annotation_arrange::{FreePlaceOn, FreePlaceView, annotation_free_place};
 pub(crate) use bom::SAME_AS_COMPONENT;
 pub(crate) use bom::occurrence_bom_type;
 pub(crate) use bom::record_item_numbers;
@@ -1159,6 +1161,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(bend_notes::COMMANDS.iter());
     v.extend(design_notes::COMMANDS.iter());
     v.extend(annotation::COMMANDS.iter());
+    v.extend(annotation_arrange::COMMANDS.iter());
     v.extend(annotation_audit::COMMANDS.iter());
     v.extend(annotation_check::COMMANDS.iter());
     v.extend(annotation_mode::COMMANDS.iter());
