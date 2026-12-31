@@ -1455,6 +1455,42 @@ fn an_ordinate_set_reads_each_hole_and_follows_a_model_edit() {
     assert_eq!((crossed["status"].as_str(), read(&crossed)), (Some("ok"), vec!["15.00".to_string()]), "{crossed}");
 }
 
+/// In metres a 4 mm hole reads ⌀0.004, as its callout does, and not ⌀0.00 (#43636): its tolerance has
+/// as many decimals, an ordinate at its origin still reads 0, one 4 mm before it reads -0.004, and a
+/// second unit too coarse for it shows its first digit. In millimetres nothing changes.
+#[test]
+fn a_small_hole_in_metres_reads_its_size_as_its_callout_does() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"}));
+    run(&mut s, "solid.hole", json!({"position": [4, 20, 30], "diameter": 4, "name": "Hole"}));
+    let (mut s, view) = drawn_from(s, NamedView::Top);
+    let rim = json!({"body": "Box", "index": round_index(&s, [4.0, 20.0, 30.0], 2.0)});
+    let hole = add(&mut s, view, json!({"radial": {"edge": rim}}));
+    reads(&hole, 4.0, "⌀4.00");
+    let kind = json!({"ordinate": {"origin": {"centre": rim}, "targets": [[0, 0, 30], {"centre": rim}, [80, 0, 30]], "direction": "horizontal"}});
+    let set = add(&mut s, view, kind);
+    let read = |reply: &Value| reply["members"].as_array().unwrap().iter().map(|m| m["text"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(read(&set), ["-4.00", "0.00", "76.00"]);
+
+    run(&mut s, "drawing.set", json!({"units": "m"}));
+    let id = hole["dimension"].clone();
+    reads(&run(&mut s, INSPECT, json!({"dimension": id})), 4.0, "⌀0.004");
+    let callout = run(&mut s, "drawing.hole_callout", json!({"feature": 2}));
+    assert_eq!(callout["text"], json!("⌀0.004 THRU"), "{callout}");
+    assert_eq!(read(&run(&mut s, INSPECT, json!({"dimension": set["dimension"]}))), ["-0.004", "0.00", "0.08"]);
+
+    edit(&mut s, &id, json!({"tolerance": {"plus": 0.001, "minus": 0.001}}));
+    reads(&run(&mut s, INSPECT, json!({"dimension": id})), 4.0, "⌀0.004 ±0.001");
+    edit(&mut s, &id, json!({"tolerance": null, "alternate_unit": {"unit": "in", "decimals": 0, "place": "brackets"}}));
+    reads(&run(&mut s, INSPECT, json!({"dimension": id})), 4.0, "⌀0.004 [0.2 in]");
+    // What the sheet prints is what was read.
+    let sheet = sheet_now(&s);
+    let hole = ids::decode(id.as_str().unwrap()).unwrap();
+    let group = sheet.scene.groups.iter().find(|g| g.object == hole).unwrap();
+    let printed = group.items.iter().any(|item| matches!(item, solidcraft_geom::paper::Item::Text(run) if run.text.contains("0.004")));
+    assert!(printed, "{:?}", group.items);
+}
+
 /// A corner 30 mm above the origin has a zero horizontal ordinate. On paper the origin's
 /// leader and 0 cover that distance, and the corner 80 mm along still gets its own leader.
 #[test]
@@ -7742,6 +7778,35 @@ fn a_flat_pattern_view_dimensions_its_flat() {
             let found = s.execute("drawing.scene.line", &at).unwrap();
             assert!(found["flat"]["place"].get("edge").is_some(), "{scale} {turn}: {found} at {p}");
         }
+    }
+}
+
+/// A flat with tear reliefs, whose cuts the view draws (#39391), measures its edges and bend line as before:
+/// a cut is no edge of it, though each lies in line with a side of the flange. By hand
+/// ([`crate::cmd::drawing_view::tests::torn_sheet`]): the sheet is 40 across, the flange 40 − 2 · 10 = 20, and
+/// its free edge is 13 + π/2 (1 + 0.5) / 2 = 14.178097 from the bend line. Saved and opened again, each reads
+/// and lies the same.
+#[test]
+fn a_flat_with_tear_reliefs_keeps_its_dimensions() {
+    let mut s = crate::cmd::drawing_view::tests::torn_sheet(10.0, 10.0);
+    let reply = run(&mut s, "drawing.view.flat", json!({"sheet": "Sheet 1", "scale": "2:1", "position_mm": [200, 150]}));
+    let view = ids::decode(reply["view"].as_str().unwrap()).unwrap();
+    let free = 71.0 + std::f64::consts::PI * 0.75;
+    let mut added = Vec::new();
+    for (a, b, want) in [
+        (json!({"edge": [30, 0]}), json!({"edge": [30, 40]}), 40.0),
+        (json!({"edge": [66, 10]}), json!({"edge": [66, 30]}), 20.0),
+        (json!({"edge": [free, 20]}), json!({"bend": 1}), 13.0 + std::f64::consts::PI * 0.375),
+    ] {
+        let made = add_flat(&mut s, view, json!({"flat_distance": {"a": a, "b": b}}));
+        assert!(made["status"] == "ok" && (value_of(&made) - want).abs() < 1e-6, "{want}: {made}");
+        added.push(made["dimension"].clone());
+    }
+    let drawing = s.open_drawing.unwrap();
+    let mut opened = reopened(&mut s, drawing, "torn-flat-dimensions.sc");
+    for d in &added {
+        let [was, now] = [&mut s, &mut opened].map(|s| run(s, INSPECT, json!({"dimension": d})));
+        assert_eq!((&was["value"], &was["layout"], &was["status"]), (&now["value"], &now["layout"], &now["status"]), "{d}");
     }
 }
 
