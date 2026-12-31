@@ -94,7 +94,7 @@ struct Command {
 }
 
 /// `run`'s lines in the usage.
-const USAGE_RUN: &str = "  solidcraft-cli run <script.json|-|design.sc|part.step> [--in design.sc|part.step] [--out FILE]... [--save FILE] [--quiet] [--results] [--timings] [--profile] [--profile-out trace.json] [--json-out FILE] [--allow-errors] [--fail-on-import-warnings] [--fail-on-missing-fonts] [--validation each_step|each_feature|off]\n                     [--param-check off|warn|strict] [--quality standard|fine|finest | --chord MM] [--flat-faces shaped|compact] [--curved-faces shaped|chord]\n                     [--purpose interchange|distribution] [--script-relative]\n                     [--param NAME=EXPR]... [--params-file FILE.json]\n  solidcraft-cli run --in <design.sc|part.step> [--out FILE]...\n      (missing sketch fonts warn on stderr; --fail-on-missing-fonts exits 1 before --out or --save, even with --allow-errors)\n      (--fail-on-import-warnings exits 1 on any STEP, mesh or point cloud input warning before running a script\n       or writing the design, exports or report, even with --allow-errors)\n      (a timeline feature that fails fails the run and nothing is written; --allow-errors writes anyway)\n      (a body the kernel cannot measure is left out of the totals, so they are not the whole part: the run names it\n       on stderr and fails, as a failed feature does; --allow-errors exits 0 anyway)\n      (a step of the script that fails stops the run, with --allow-errors too: nothing is written, and --results\n       gives {results: those of the steps before it, error: {step, command, error}}, to --json-out FILE as well)\n      (-: read the command script or recipe as JSON from stdin)\n      (--quality: how closely an STL, OBJ or 3MF --out follows curved faces, as file.export's quality: a chord of\n       2e-4, 5e-5 or 1e-5 of each body's size, never under 1 µm, default standard)\n      (--chord MM: instead of --quality, one chord tolerance in mm (0.001 to 1000) for every body in a mesh --out;\n       refused with --quality)\n      (--flat-faces compact: the faces on a plane of an STL, OBJ or 3MF --out meshed from their boundary alone, so a box is 12\n       triangles; --curved-faces chord: the curved faces refined to the chord alone, not shaped to a 25° smallest angle; as\n       file.export's flat_faces and curved_faces, default shaped for both; a --out in another format is written as before,\n       and with no mesh --out at all either is refused)\n      (--purpose distribution: an OpenUSD --out for viewers, such as a .usdz for AR Quick Look on an iPhone: meshes only,\n       the pictures shown on the model, Y up; interchange, the default, is for CAD: exact shapes beside the meshes, Z up;\n       as file.export's purpose; refused when no --out is OpenUSD)\n      (--validation: when SMLib's full check runs on the features computed (diagnostics.validation), default each_feature)\n      (--param-check checks each step against its command's contract: warn reports on stderr, strict stops the run)\n      (--param NAME=EXPR sets an existing parameter as parameters.change does, before the script's own commands run and without\n       touching the file; repeat it to set several, applied in the order given. --params-file FILE.json holds {\"NAME\": \"EXPR\", ...},\n       applied before any --param. The first step that sets a parameter the script adds itself (parameters.add) takes the value\n       given instead, so a script can be a template; its later parameters.change steps still apply. A script given as --in is\n       refused. An unknown name, a missing `=` or a bad expression fails the run. Also taken by eval and snapshot)\n      (--script-relative runs command file paths from the positional script's folder; command-line file paths\n       stay relative to the caller's folder, which remains the default for scripts without this option)\n      (--timings prints {timings: [{index, command, ms}], total_ms} for a script, with --results its results too;\n       --profile adds each command's profile: {boolean_ms, tessellate_ms, other_ms}, the kernel's share)\n      (--profile also records where the time goes, SMLib's calls, kernel operations, features, commands and import stages,\n       and prints the table to stderr: count, total, self time and longest per span; --profile-out FILE writes the spans\n       as a Chrome trace for chrome://tracing or ui.perfetto.dev; SOLIDCRAFT_PROFILE=1 does the same for any command)\n";
+const USAGE_RUN: &str = "  solidcraft-cli run <script.json|-|design.sc|part.step> [--in design.sc|part.step] [--out FILE]... [--save FILE] [--quiet] [--results] [--timings] [--profile] [--profile-out trace.json] [--json-out FILE] [--allow-errors] [--fail-on-import-warnings] [--fail-on-missing-fonts] [--validation each_step|each_feature|off]\n                     [--param-check off|warn|strict] [--quality standard|fine|finest | --chord MM] [--flat-faces shaped|compact] [--curved-faces shaped|chord]\n                     [--purpose interchange|distribution] [--script-relative]\n                     [--param NAME=EXPR]... [--params-file FILE.json]\n  solidcraft-cli run --in <design.sc|part.step> [--out FILE]...\n      (missing sketch fonts warn on stderr; --fail-on-missing-fonts exits 1 before --out or --save, even with --allow-errors)\n      (--fail-on-import-warnings exits 1 on any STEP, mesh or point cloud input warning before running a script\n       or writing the design, exports or report, even with --allow-errors)\n      (a timeline feature that fails fails the run and nothing is written for --out or --save; --allow-errors writes them\n       anyway. A file the script's own steps wrote, as file.save does, is already written: the error names it)\n      (a body the kernel cannot measure is left out of the totals, so they are not the whole part: the run names it\n       on stderr and fails, as a failed feature does; --allow-errors exits 0 anyway)\n      (a step of the script that fails stops the run, with --allow-errors too: nothing is written for --out or --save, the\n       error names the files the steps before it reported, and --results gives {results: those of the steps before it,\n       error: {step, command, error}}, to --json-out FILE as well)\n      (-: read the command script or recipe as JSON from stdin)\n      (--quality: how closely an STL, OBJ or 3MF --out follows curved faces, as file.export's quality: a chord of\n       2e-4, 5e-5 or 1e-5 of each body's size, never under 1 µm, default standard)\n      (--chord MM: instead of --quality, one chord tolerance in mm (0.001 to 1000) for every body in a mesh --out;\n       refused with --quality)\n      (--flat-faces compact: the faces on a plane of an STL, OBJ or 3MF --out meshed from their boundary alone, so a box is 12\n       triangles; --curved-faces chord: the curved faces refined to the chord alone, not shaped to a 25° smallest angle; as\n       file.export's flat_faces and curved_faces, default shaped for both; a --out in another format is written as before,\n       and with no mesh --out at all either is refused)\n      (--purpose distribution: an OpenUSD --out for viewers, such as a .usdz for AR Quick Look on an iPhone: meshes only,\n       the pictures shown on the model, Y up; interchange, the default, is for CAD: exact shapes beside the meshes, Z up;\n       as file.export's purpose; refused when no --out is OpenUSD)\n      (--validation: when SMLib's full check runs on the features computed (diagnostics.validation), default each_feature)\n      (--param-check checks each step against its command's contract: warn reports on stderr, strict stops the run)\n      (--param NAME=EXPR sets an existing parameter as parameters.change does, before the script's own commands run and without\n       touching the file; repeat it to set several, applied in the order given. --params-file FILE.json holds {\"NAME\": \"EXPR\", ...},\n       applied before any --param. The first step that sets a parameter the script adds itself (parameters.add) takes the value\n       given instead, so a script can be a template; its later parameters.change steps still apply. A script given as --in is\n       refused. An unknown name, a missing `=` or a bad expression fails the run. Also taken by eval and snapshot)\n      (--script-relative runs command file paths from the positional script's folder; command-line file paths\n       stay relative to the caller's folder, which remains the default for scripts without this option)\n      (--timings prints {timings: [{index, command, ms}], total_ms} for a script, with --results its results too;\n       --profile adds each command's profile: {boolean_ms, tessellate_ms, other_ms}, the kernel's share)\n      (--profile also records where the time goes, SMLib's calls, kernel operations, features, commands and import stages,\n       and prints the table to stderr: count, total, self time and longest per span; --profile-out FILE writes the spans\n       as a Chrome trace for chrome://tracing or ui.perfetto.dev; SOLIDCRAFT_PROFILE=1 does the same for any command)\n";
 /// `eval`'s lines in the usage.
 const USAGE_SKILL: &str = "  solidcraft-cli skill [NAME [FILE]]\n      (the guides for AI agents that ship in this build, the ones the MCP server's skill_reference serves. An agent that\n       writes command scripts for run reads the solidcraft-modeling guide and its reference.md before its first command.\n       Alone: each guide, when to use it and its files. NAME prints that guide's SKILL.md; FILE names another of its\n       files, such as reference.md)\n";
 
@@ -835,7 +835,7 @@ pub fn load(path: &str) -> Result<Session, String> {
 /// session keeps.
 fn load_checked(path: &str, check: solidcraft_engine::schema::ParamCheck) -> Result<Session, String> {
     let options = InputOptions { check, validation: solidcraft_engine::kernel::Validation::default(), fail_on_import_warnings: false };
-    load_with(path, options, Next::Other).map(|(s, _)| s)
+    load_with(path, options, Next::Other, &mut Vec::new()).map(|(s, _)| s)
 }
 
 /// Options for the input file, before any positional script or parameter overrides.
@@ -857,9 +857,10 @@ enum Next {
 }
 
 /// `load_checked` with the command's input options. `next` is what the caller does first. With the
-/// session, what came out differently in its design ([`note_rebuilt_differently`]).
-fn load_with(path: &str, options: InputOptions, next: Next) -> Result<(Session, Vec<String>), String> {
-    let (mut s, other_build, said) = read_input(path, options)?;
+/// session, what came out differently in its design ([`note_rebuilt_differently`]). The files a
+/// command script's own steps wrote are added to `written`, also when a later step fails.
+fn load_with(path: &str, options: InputOptions, next: Next, written: &mut Vec<String>) -> Result<(Session, Vec<String>), String> {
+    let (mut s, other_build, said) = read_input(path, options, written)?;
     settle_import_checks_before(&mut s, next);
     // The reader's own warnings stopped the load in `read_input`. SMLib's check of the parts
     // ends only here, after the read: a part it fails is said with or without the option, and
@@ -910,7 +911,7 @@ fn read_session(
     check: solidcraft_engine::schema::ParamCheck,
     validation: solidcraft_engine::kernel::Validation,
 ) -> Result<Session, String> {
-    read_input(path, InputOptions { check, validation, fail_on_import_warnings: false }).map(|(s, ..)| s)
+    read_input(path, InputOptions { check, validation, fail_on_import_warnings: false }, &mut Vec::new()).map(|(s, ..)| s)
 }
 
 /// Say on stderr, one line each, what came out differently in the design `s` as this build
@@ -940,10 +941,11 @@ fn report_rebuilt_differently(out: &mut Value, differs: &[String]) {
 
 /// The session the input file at `path` gives, and the model another build saved in it, which the
 /// session does not use: `None` for a file without one, such as one this build saved, a signed one
-/// or plain JSON. Last, the import warnings it printed.
+/// or plain JSON. Last, the import warnings it printed. `written` is [`load_with`]'s.
 fn read_input(
     path: &str,
     InputOptions { check, validation, fail_on_import_warnings }: InputOptions,
+    written: &mut Vec<String>,
 ) -> Result<(Session, Option<solidcraft_engine::doc::SavedModel>, Vec<String>), String> {
     // Designs with a newer format or cyclic links still open. Keep stdout for the caller.
     let warn = |warning: &str| solidcraft_engine::note!("{path}: warning: {warning}");
@@ -989,7 +991,7 @@ fn read_input(
     } else {
         script_path(path)?;
         let script = script_of(serde_json::from_slice(&bytes).map_err(|e| format!("{path}: {e}"))?)?;
-        run_script_warning(&mut s, path, &script)?;
+        run_script_warning(&mut s, path, &script, written)?;
     }
     Ok((s, None, Vec::new()))
 }
@@ -1054,8 +1056,78 @@ fn print_import_check_warnings(path: &str, s: &Session, said: &[String], repaire
 
 /// Run `script`, read from `path`, on `s`. Each step's warnings go to stderr as the step
 /// completes (its `param_warnings` at the warn level), even when a later step fails (stdout stays the caller's).
-fn run_script_warning(s: &mut Session, path: &str, script: &Value) -> Result<Vec<Value>, String> {
-    run_script_noting(s, path, script, &mut Vec::new())
+/// The files its steps wrote are added to `written`.
+fn run_script_warning(s: &mut Session, path: &str, script: &Value, written: &mut Vec<String>) -> Result<Vec<Value>, String> {
+    let mut notes = StepNotes::default();
+    let result = run_script_noting(s, path, script, &mut notes);
+    written.append(&mut notes.written);
+    result
+}
+
+/// What a command keeps of its script's steps as they complete, so it has it when a later one fails.
+#[derive(Default)]
+struct StepNotes {
+    /// What each `component.update_links` step warned about ([`note_lost_references`]).
+    lost: Vec<String>,
+    /// The files the steps wrote ([`note_written_files`]).
+    written: Vec<String>,
+}
+
+/// The command that step `step` of `script` names, by its own id; empty when it names none.
+fn step_command(script: &Value, step: usize) -> &str {
+    let step = solidcraft_engine::script_steps(script).ok().and_then(|steps| steps.get(step));
+    let id = step.and_then(|step| step.get("command").or_else(|| step.get("id"))).and_then(Value::as_str).unwrap_or_default();
+    solidcraft_engine::find_command(id).map_or(id, |command| command.id)
+}
+
+/// The files that `command`'s result `r` says it wrote, added to `written` as full paths, each
+/// once. An export answers with the `path` it wrote, any other writer with its `path` and size in
+/// `bytes`, and a set (OBJ, URDF) with all its `files`; the few that answer otherwise are named
+/// here. `file.save_all`, `file.export_parts` and `component.split_all` list such answers, and a
+/// save's `also_exported` lists the files beside the design, each with an `error` when it failed.
+fn note_written_files(command: &str, r: &Value, written: &mut Vec<String>) {
+    if r.get("dry_run").and_then(Value::as_bool) == Some(true) {
+        return;
+    }
+    let text = |of: &Value, key: &str| of.get(key).and_then(Value::as_str).map(str::to_string);
+    let list = |key: &str| r.get(key).and_then(Value::as_array).into_iter().flatten();
+    let path_alone = command.split('.').skip(1).any(|part| part.starts_with("export"))
+        || matches!(command, "assembly.bom" | "component.split_all" | "drawing.template.import");
+    let other_key = match command {
+        // Their `path` is the link's, from the design's folder.
+        "component.extract" | "component.save_part" => "file",
+        "diagnostics.profile" => "trace",
+        "inspect.compare_picture" => "overlay",
+        _ => "output_path",
+    };
+    let mut paths: Vec<String> = list("files").filter_map(Value::as_str).map(str::to_string).collect();
+    // A set's own `path` is one of its `files`, or their folder.
+    let set = !paths.is_empty();
+    for one in std::iter::once(r).chain(list("saved")).chain(list("files")).chain(list("parts")) {
+        if !set && (path_alone || one.get("bytes").is_some_and(Value::is_u64)) {
+            paths.extend(text(one, "path"));
+        }
+        let beside = one.get("also_exported").and_then(Value::as_array).into_iter().flatten();
+        paths.extend(beside.filter(|file| file.get("error").is_none_or(Value::is_null)).filter_map(|file| text(file, "path")));
+    }
+    paths.extend(text(r, other_key));
+    for path in paths {
+        // In full: with `--script-relative` a step's path is not relative to the caller's folder.
+        let path = std::path::absolute(&path).map_or(path, |full| full.to_string_lossy().into_owned());
+        if !written.contains(&path) {
+            written.push(path);
+        }
+    }
+}
+
+/// `error`, which stopped a run before its `--out` and `--save` files, with the files the script's
+/// own steps had written by then, the input design among them when a `file.save` step saved over it
+/// (#45529).
+fn naming_written(error: String, written: &[String]) -> String {
+    if written.is_empty() {
+        return error;
+    }
+    format!("{error}\nFiles the script's own steps had already written, as the steps reported them:\n  {}", written.join("\n  "))
 }
 
 /// Whether a command id might read or restore undo/redo step evaluations.
@@ -1074,9 +1146,9 @@ fn script_may_undo(script: &Value) -> bool {
     list.iter().any(|step| step.get("command").or_else(|| step.get("id")).and_then(Value::as_str).is_none_or(command_may_undo))
 }
 
-/// [`run_script_warning`], also keeping in `lost` what each `component.update_links` step
+/// [`run_script_warning`], also keeping in `notes` what each `component.update_links` step
 /// warned about (a feature that newly fails after the update, as `<feature>: <error>`).
-fn run_script_noting(s: &mut Session, path: &str, script: &Value, lost: &mut Vec<String>) -> Result<Vec<Value>, String> {
+fn run_script_noting(s: &mut Session, path: &str, script: &Value, notes: &mut StepNotes) -> Result<Vec<Value>, String> {
     let prev = s.keep_step_evaluations();
     if !script_may_undo(script) {
         s.set_keep_step_evaluations(false);
@@ -1084,7 +1156,8 @@ fn run_script_noting(s: &mut Session, path: &str, script: &Value, lost: &mut Vec
     let result = s
         .run_script_each(script, &mut |step, r| {
             print_step_warnings(path, step, r);
-            note_lost_references(r, lost);
+            note_lost_references(r, &mut notes.lost);
+            note_written_files(step_command(script, step), r, &mut notes.written);
         })
         .map_err(|e| e.to_string());
     s.set_keep_step_evaluations(prev);
@@ -1441,14 +1514,14 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     let script = path.is_some_and(|p| p == "-" || is_script(p));
     let profile = script && args.iter().any(|a| a == "--profile" || a == "--profile-out");
     let timings = profile || args.iter().any(|a| a == "--timings");
-    let mut lost = Vec::new();
+    let mut notes = StepNotes::default();
     let (mut s, results, differs) = if want_results || timings {
         // Collect every command's result or time (scripts only), then process requested files too.
         let (mut s, for_script, differs) = match base {
             // A command script as `--in` runs as it loads, before any override could be set.
             Some(b) if !overrides.is_empty() && is_script(b) => return Err(overrides_need_design("run")),
             Some(b) => {
-                let (mut s, differs) = load_with(b, input, Next::Other)?;
+                let (mut s, differs) = load_with(b, input, Next::Other, &mut notes.written).map_err(|e| naming_written(e, &notes.written))?;
                 let rest = apply_known_overrides("run", &mut s, &overrides)?;
                 (s, rest, differs)
             }
@@ -1461,7 +1534,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         s.param_check = check;
         let needs = if want_results { "--results needs a script" } else { "--timings needs a script" };
         let script = path.ok_or(needs)?;
-        let mut v = script_of(read_script_json(script)?)?;
+        let mut v = read_script_json(script).and_then(script_of).map_err(|e| naming_written(e, &notes.written))?;
         override_script("run", &mut v, &for_script, base.is_some())?;
         let prev_keep = s.keep_step_evaluations();
         if !script_may_undo(&v) {
@@ -1470,11 +1543,12 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         let run = s
             .run_script_kept(&v, timings.then_some(profile), &mut |step, r| {
                 print_step_warnings(script, step, r);
-                note_lost_references(r, &mut lost);
+                note_lost_references(r, &mut notes.lost);
+                note_written_files(step_command(&v, step), r, &mut notes.written);
             })
             .map_err(|e| e.to_string());
         s.set_keep_step_evaluations(prev_keep);
-        let run = run?;
+        let run = run.map_err(|e| naming_written(e, &notes.written))?;
         let mut out = match run.timings {
             Some(mut t) => {
                 if want_results && let Some(o) = t.as_object_mut() {
@@ -1492,18 +1566,20 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             if let Some(o) = out.as_object_mut() {
                 o.insert("error".into(), failure.to_json());
             }
-            print_json(&out, json_out)?;
-            return Err(failure.into_error().to_string());
+            print_json(&out, json_out).map_err(|e| naming_written(e, &notes.written))?;
+            return Err(naming_written(failure.into_error().to_string(), &notes.written));
         }
         (s, Some(out), differs)
     } else {
-        let (s, differs) = open_overriding(base, path, input, "run", &overrides, &mut lost, Next::Other)?;
+        let (s, differs) =
+            open_overriding(base, path, input, "run", &overrides, &mut notes, Next::Other).map_err(|e| naming_written(e, &notes.written))?;
         (s, None, differs)
     };
+    let StepNotes { mut lost, written } = notes;
     // The checks of what the script imported end before anything is checked, written or
     // measured, as those of the design it opened did (`load_with`).
     settle_import_checks(&mut s);
-    check_sketches(&s, args)?;
+    check_sketches(&s, args).map_err(|e| naming_written(e, &written))?;
     // A feature that fails leaves the bodies as they were before it (a parameter change can
     // break a feature without failing the command that made it): writing them would hand out
     // the wrong part with success, so fail the run unless asked to write it anyway.
@@ -1516,7 +1592,8 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         lost.clear();
     }
     if !allow_errors {
-        timeline_ok(&s, saves_only, &lost, "so nothing was written (--allow-errors writes the bodies anyway)")?;
+        timeline_ok(&s, saves_only, &lost, "so nothing was written for --out or --save (--allow-errors writes the bodies anyway)")
+            .map_err(|e| naming_written(e, &written))?;
     }
     for out in flags(args, "--out") {
         let mut params = json!({"path": out});
@@ -1660,32 +1737,35 @@ fn run_from_script_directory(args: &[String]) -> Result<(), String> {
 /// design doesn't have, or any when there is no design, is a parameter the script sets itself: the
 /// script runs with the value given instead (#22309). `next` is what the command does first with
 /// the design it opens ([`Next`]), when nothing else runs on it before. With the session, what came
-/// out differently in the design it opened ([`note_rebuilt_differently`]).
+/// out differently in the design it opened ([`note_rebuilt_differently`]). `notes` keeps what the
+/// steps said, also when one fails.
 fn open_overriding(
     base: Option<&str>,
     path: Option<&String>,
     input: InputOptions,
     cmd: &str,
     overrides: &[(String, String)],
-    lost: &mut Vec<String>,
+    notes: &mut StepNotes,
     next: Next,
 ) -> Result<(Session, Vec<String>), String> {
     // Overrides or a script after the load change the bodies before the command reads them.
-    let load = |p: &str, then_more: bool| load_with(p, input, if then_more || !overrides.is_empty() { Next::Other } else { next });
+    let load = |p: &str, then_more: bool, written: &mut Vec<String>| {
+        load_with(p, input, if then_more || !overrides.is_empty() { Next::Other } else { next }, written)
+    };
     let InputOptions { check, validation, .. } = input;
     match (base, path) {
         // A command script as `--in` runs as it loads, before any override could be set.
         (Some(b), _) if !overrides.is_empty() && is_script(b) => Err(overrides_need_design(cmd)),
         (Some(b), Some(p)) => {
-            let (mut s, differs) = load(b, true)?;
+            let (mut s, differs) = load(b, true, &mut notes.written)?;
             let rest = apply_known_overrides(cmd, &mut s, overrides)?;
             let mut script = script_of(read_script_json(p)?)?;
             override_script(cmd, &mut script, &rest, true)?;
-            run_script_noting(&mut s, p, &script, lost)?;
+            run_script_noting(&mut s, p, &script, notes)?;
             Ok((s, differs))
         }
         (Some(b), None) => {
-            let (mut s, differs) = load(b, false)?;
+            let (mut s, differs) = load(b, false, &mut notes.written)?;
             apply_overrides(cmd, &mut s, overrides)?;
             Ok((s, differs))
         }
@@ -1697,7 +1777,7 @@ fn open_overriding(
             let mut s = Session::new_design("Untitled");
             s.param_check = check;
             s.set_validation(validation);
-            run_script_noting(&mut s, "-", &script, lost)?;
+            run_script_noting(&mut s, "-", &script, notes)?;
             Ok((s, Vec::new()))
         }
         (None, Some(p)) if !overrides.is_empty() && is_script(p) => {
@@ -1706,11 +1786,11 @@ fn open_overriding(
             let mut s = Session::new_design("Untitled");
             s.param_check = check;
             s.set_validation(validation);
-            run_script_noting(&mut s, p, &script, lost)?;
+            run_script_noting(&mut s, p, &script, notes)?;
             Ok((s, Vec::new()))
         }
         (None, Some(p)) => {
-            let (mut s, differs) = load(p, false)?;
+            let (mut s, differs) = load(p, false, &mut notes.written)?;
             apply_overrides(cmd, &mut s, overrides)?;
             Ok((s, differs))
         }
@@ -2190,7 +2270,7 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
         },
         "eval",
         &overrides,
-        &mut Vec::new(),
+        &mut StepNotes::default(),
         Next::Measure,
     )?;
     let m = s.execute("inspect.measure", &json!({})).map_err(|e| e.to_string())?;
@@ -2478,7 +2558,7 @@ fn cmd_snapshot(args: &[String]) -> Result<(), String> {
         },
         "snapshot",
         &overrides,
-        &mut Vec::new(),
+        &mut StepNotes::default(),
         Next::Other,
     )?;
     // How the bodies are drawn and where the model is cut, through the commands the app's
@@ -3239,8 +3319,8 @@ mod tests {
     use solidcraft_engine::Session;
 
     use super::{
-        MCP_SWITCH_FLAGS, MCP_VALUED_FLAGS, SCRIPT_ON_A_DESIGN, eval_problems, export_chord, export_purpose, known_args, measure_ok, one_positional,
-        parse_exec_args, parse_mcp_http_args, read_session, says_design, skipped_body_lines,
+        MCP_SWITCH_FLAGS, MCP_VALUED_FLAGS, SCRIPT_ON_A_DESIGN, eval_problems, export_chord, export_purpose, known_args, measure_ok, naming_written,
+        note_written_files, one_positional, parse_exec_args, parse_mcp_http_args, read_session, says_design, skipped_body_lines, step_command,
     };
 
     #[test]
@@ -3673,6 +3753,58 @@ mod tests {
         let mut whole = solidcraft_engine_app::session();
         whole.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30, "body_name": "Block"})).unwrap();
         assert!(eval_problems(&whole, &json!({"body_count": 1, "total": {"volume_mm3": 6000.0}})).is_empty());
+    }
+
+    /// #45529: only what a step's result says was written counts, each file once and in full: not
+    /// the file a step read, a dry run's names, nor an export beside a save that failed.
+    #[test]
+    fn a_steps_result_gives_the_files_it_wrote() {
+        let full = |path: &str| std::path::absolute(path).unwrap().to_string_lossy().into_owned();
+        let mut written = Vec::new();
+        for (command, r, files) in [
+            ("file.insert_step", json!({"path": "in.step", "feature": 1, "bodies": ["Body1"]}), &[][..]),
+            (
+                "file.save",
+                json!({"path": "a.sc", "bytes": 10, "also_exported": [
+                    {"format": "stl", "path": "a.stl"},
+                    {"format": "step", "path": "a.step", "error": "a folder has that name"},
+                ]}),
+                &["a.sc", "a.stl"],
+            ),
+            ("file.save", json!({"path": full("a.sc"), "bytes": 12}), &[]),
+            (
+                "file.save_all",
+                json!({"saved": [{"path": "all.sc", "bytes": 9, "also_exported": [{"format": "3mf", "path": "all.3mf"}]}],
+                    "skipped": [{"path": "kept.sc", "reason": "read_only"}]}),
+                &["all.sc", "all.3mf"],
+            ),
+            ("file.package", json!({"path": "pack.sc", "bytes": 10}), &["pack.sc"]),
+            ("file.export_obj", json!({"path": "b.obj", "bytes": 10, "files": ["b.mtl", "b.obj"]}), &["b.mtl", "b.obj"]),
+            ("file.export_sdf", json!({"path": "robot", "format": "Sdf", "files": ["robot/model.sdf"]}), &["robot/model.sdf"]),
+            ("file.export_parts", json!({"folder": "parts", "dry_run": true, "files": [{"name": "P", "path": "parts/dry.step"}]}), &[]),
+            (
+                "file.export_parts",
+                json!({"folder": "parts", "dry_run": false, "files": [{"name": "P", "path": "parts/p.step", "bytes": 9}]}),
+                &["parts/p.step"],
+            ),
+            ("sheet.export_dxf", json!({"files": [{"body": "Lid", "path": "lid.dxf", "bends": 2}]}), &["lid.dxf"]),
+            ("sketch.export_dxf", json!({"path": "s.dxf"}), &["s.dxf"]),
+            ("parameters.export", json!({"format": "csv", "path": null, "text": ""}), &[]),
+            ("assembly.bom", json!({"path": "bom.csv", "format": "csv", "rows": []}), &["bom.csv"]),
+            ("component.split_all", json!({"parts": [{"component": 1, "name": "P", "path": "P.scprt"}], "assembly": "asm.scasm"}), &["P.scprt"]),
+            ("component.extract", json!({"path": "Lid.sc", "file": "linked/Lid.sc"}), &["linked/Lid.sc"]),
+            ("component.save_part", json!({"path": "Lid.scprt", "file": "linked/Lid.scprt"}), &["linked/Lid.scprt"]),
+            ("motion.simulate", json!({"steps": 4, "output_path": "run.json"}), &["run.json"]),
+            ("edit.undo", json!(null), &[]),
+        ] {
+            let before = written.len();
+            note_written_files(command, &r, &mut written);
+            let expected: Vec<String> = files.iter().map(|file| full(file)).collect();
+            assert_eq!(written[before..], expected, "{command}: {r}");
+        }
+        assert_eq!(naming_written("stopped".into(), &[]), "stopped");
+        let script = json!({"commands": [{"command": "solid.box"}, {"id": "File.Save"}, {}]});
+        assert_eq!([0, 1, 2, 3].map(|step| step_command(&script, step)), ["solid.box", "file.save", "", ""]);
     }
 
     fn strs(items: &[&str]) -> Vec<String> {
