@@ -107,6 +107,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "split_folder?: folder path with `split_to_files` (default: the file's directory); ",
             "overwrite?: bool with `split_to_files` (default false: refuse when a target `.sc` already exists); ",
             "structure?: bool with `split_to_files` (default true: each linked assembly keeps its components, as component.insert_design with structure; false: each linked assembly is one component holding all its bodies); refused without `split_to_files`); ",
+            "unlocked?: bool for an imported assembly (default false: a rigid group holds its parts where the file has them; true: nothing holds them, as after component.unlock, so each can be moved at once; ignored for other files and with `split_to_files`); ",
             "reuse_import?: bool (STEP/IGES: reuse an unchanged import from the local saved-model cache, default true; false recomputes without reading or writing the cache; → import_reused: bool, content_sha256: exact source digest. A design whose file keeps no model this build takes: false rebuilds it without reading or writing the model this build kept for it); ",
             "history?: features|solids for a FreeCAD file (see file.insert_step); ",
             "reader?: solidcraft|cadmpeg for a STEP, IGES, FreeCAD or Rhino file (see file.insert_step); ",
@@ -2160,6 +2161,8 @@ struct RefusedModels {
     folders: Vec<String>,
     /// A plugin a person runs was refused, not an agent (#43666).
     plugin: bool,
+    /// How the refused agent's user allows a folder.
+    allow: &'static str,
 }
 
 impl RefusedModels {
@@ -2171,12 +2174,12 @@ impl RefusedModels {
         }
         let folders = self.folders.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", ");
         let (who, how) = if self.plugin {
-            ("plugin", "to choose another folder, install the plugin again in Preferences > Plugins, then open the board again")
+            ("plugin", "to choose another folder, install the plugin again in Preferences > Plugins")
         } else {
-            ("agent", "allow a folder with `--allow-path <folder>` in the MCP server's arguments, then open the board again")
+            ("agent", self.allow)
         };
         let text = format!("component models in {folders} are outside the folders this {who} may use, so those components have no model");
-        Some(if again { format!("{text}: {how}") } else { text })
+        Some(if again { format!("{text}: {how}, then open the board again") } else { text })
     }
 }
 
@@ -2209,6 +2212,7 @@ fn board_from_bytes(board_path: String, bytes: Vec<u8>, options: &solidcraft_io:
                 && let Ok(mut refused) = refused_folders.try_borrow_mut()
             {
                 refused.plugin |= solidcraft_io::vfs::outside_plugin_scope(&e);
+                refused.allow = solidcraft_io::vfs::current_scope().map_or("", |scope| scope.how_to_allow());
                 let folder = folder.display().to_string();
                 if !refused.folders.contains(&folder) {
                     refused.folders.push(folder);
@@ -2833,6 +2837,11 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     if !solidcraft_io::is_mesh_path(path) && p.get("origin").is_some_and(|v| !v.is_null()) {
         return Err(bad("doc.open", "`origin` applies to 3MF, STL, OBJ and glTF files only"));
     }
+    let unlocked = match p.get("unlocked") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(unlocked)) => *unlocked,
+        _ => return Err(bad("doc.open", "`unlocked` must be a boolean")),
+    };
     let geometry = usd_geometry(p, path, "doc.open")?;
     if solidcraft_io::is_drawing_path(path) {
         return open_drawing_file(s, p, path);
@@ -2949,6 +2958,12 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // The design is the file: its component is the one being worked in.
         if let Some(c) = r["component"].as_u64() {
+            if unlocked {
+                import::release_contents(&mut fresh, c);
+                if let Some(reply) = r.as_object_mut() {
+                    reply.remove("rigid_members");
+                }
+            }
             fresh.active_component = c;
             fresh.active_occurrence_path = Some(fresh.doc.first_path(c));
         }
@@ -3081,12 +3096,18 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     let compare = !rebuild && !kept_taken;
     // Nor with a model saved while its checks ran ([`solidcraft_doc::SavedModel::is_unchecked`]).
     linked.extend(solidcraft_doc::occurrence_mirror::moving_after_open(&opened.doc, Some(&opened.model.state())));
+    // Which steps the file's model says enough of is asked of that model also where it is compared
+    // beside the window, or was before this build kept its own.
+    if !opened.doc.unsure_picks.is_empty() {
+        read_stale(&mut file.stale, &mut unread);
+    }
     let saved = file.stale.as_ref().filter(|m| compare && !m.is_unchecked());
     // Without one, the sketches are compared with those the file stores; not before the rebuild, which
     // compares them itself.
     if saved.is_none() && !rebuild {
         linked.extend(super::open_saved_model::stored_sketches_differing(&opened));
     }
+    linked.extend(super::open_saved_model::picks_to_check(&opened, file.stale.as_ref()));
     let (mut reply, as_saved) = opened_design(s, opened, path, read_only, disk, checked, linked, saved)?;
     if let Some(warning) = super::component_link::settle_old_links(s) {
         match reply.get_mut("warnings").and_then(Value::as_array_mut) {
@@ -3991,6 +4012,10 @@ fn write_design(
     if !host_saving(s) && solidcraft_io::safe_write::is_read_only_on_disk(std::path::Path::new(path)) {
         return Err(EngineError::Other(format!("{path}: the file is read-only on disk; save it to another file with file.save_as")));
     }
+    // Nor is a drawing file kept beside the design, which the save writes too.
+    if !host_saving(s) {
+        super::drawing_file::check_writable(s, path)?;
+    }
     // A check that stops at a link graph limit does not refuse the save; the reply says so, as
     // opening the saved file will.
     let mut link_warning = None;
@@ -4158,8 +4183,7 @@ fn temp_folder_save_warning(temp: &std::path::Path) -> String {
     format!(
         "Saved in the system's temporary folder ({}), where it is not kept safe: the system may delete files there \
          (on Windows, Storage Sense and Disk Cleanup do), and a later agent session cannot reach this server's own folder in it. \
-         Save the design in a folder of the user's to keep it: one this server was started with `--allow-path DIR`, \
-         or the folder of a design the user opened.",
+         Save the design in a folder of the user's to keep it.",
         temp.display()
     )
 }
@@ -4662,8 +4686,12 @@ impl Session {
         // With a model of the older build in the file, the caller compares the two
         // ([`Session::rebuilt_differently`]), but not one saved while its checks ran.
         let moved = super::open_saved_model::stored_sketches_differing(&opened);
-        if !moved.is_empty() && solidcraft_io::read_stale_model(bytes).is_none_or(|model| model.is_unchecked()) {
-            warnings.extend(moved);
+        if !moved.is_empty() || !opened.doc.unsure_picks.is_empty() {
+            let stale = solidcraft_io::read_stale_model(bytes);
+            warnings.extend(super::open_saved_model::picks_to_check(&opened, stale.as_ref()));
+            if stale.is_none_or(|model| model.is_unchecked()) {
+                warnings.extend(moved);
+            }
         }
         Ok((opened, warnings))
     }
@@ -8677,7 +8705,7 @@ mod tests {
             let warnings = open(model);
             assert!(warnings.iter().any(|w| w.contains(why)), "{model}: {warnings:?}");
             if why.starts_with("outside") {
-                assert!(warnings.iter().any(|w| w.contains("--allow-path <folder>")), "the refusal names how to allow it: {warnings:?}");
+                assert!(warnings.iter().any(|w| w.contains("--allow-path DIR")), "the refusal names how to allow it: {warnings:?}");
             }
         }
         // A plugin a person runs has no server arguments: the advice is the plugin's (#43666).
@@ -12371,7 +12399,7 @@ Shape { geometry Box { size 2 2 2 } }",
         let agent = vfs::scoped(Some(vfs::PathScope::new([dir.clone()])), || s.execute("file.save", &json!({"path": path}))).unwrap();
         assert!(warned(&agent), "{agent}");
         let w = agent["warnings"][0].as_str().unwrap();
-        assert!(w.contains("--allow-path") && w.contains("Storage Sense"), "{w}");
+        assert!(w.contains("in a folder of the user's") && w.contains("Storage Sense"), "{w}");
         assert!(std::path::Path::new(&path).is_file(), "the design is saved all the same");
         s.execute("solid.sphere", &json!({"diameter": 6})).unwrap();
         let user = s.execute("file.save", &json!({})).unwrap();

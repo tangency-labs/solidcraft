@@ -259,6 +259,12 @@ occurrence for each place. The imported assembly is rigid: moving its component 
 and its parts don't move on their own. Right-click the component and choose **Placement → Unlock Contents** to
 joint the parts one by one. Undo removes a whole import in one step.
 
+To look inside assemblies by pulling their parts aside, turn on Preferences › Design › **Open
+assemblies with their parts unlocked**. An assembly you open then starts in
+[Assemble mode](assemblies.md) with nothing holding its parts: drag a part or a sub-assembly, and
+press **Ctrl+Z** to put it back. **Finish Assemble** goes back to modelling. It is off by default,
+and a file you insert into a design still comes in locked.
+
 Body folders travel through STEP as presentation layers. A STEP export puts each body in a folder
 on a layer named after the folder's path: a body in the folder Rails inside the folder Frame is
 on the layer `Frame/Rails`. A body in no folder is on no layer. When you insert or open a STEP

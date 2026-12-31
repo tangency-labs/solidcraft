@@ -6727,6 +6727,18 @@ impl Body {
         Ok(found.into_iter().map(|c| c.map(members_closest)).collect())
     }
 
+    /// What the face of each of `balls` is like in it: its normal, how far its borders are and how
+    /// much its normal turns there ([`solidcore_ops::Body::faces_in_balls`]).
+    ///
+    /// # Errors
+    /// [`KernelError::Failed`] for a mesh body, a face it does not have or numbers that are none;
+    /// the kernel's failure reading a face, and a stop.
+    pub fn faces_in_balls(&self, balls: &[solidcore_ops::measure::FaceBall]) -> Result<Vec<Option<solidcore_ops::measure::FaceInBall>>> {
+        let form = self.exact_form("faces in balls")?;
+        let (body, order) = &*form;
+        crate::watch::under_stop(|| body.faces_in_balls(order, balls)).map_err(|e| ops_failure("faces in balls", e))
+    }
+
     /// The point of each pair's face nearest the pair's point ([`Body::closest_on_faces`]) with the
     /// face's outward unit normal there ([`solidcore_ops::Body::face_normals_at_points`]), in order:
     /// two kernel calls, each reading the whole body once, however many pairs. No normal where the
