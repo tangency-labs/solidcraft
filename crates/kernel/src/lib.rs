@@ -68,9 +68,9 @@ use solidcraft_kernel_solidcore::{
     face_split_extended_with, fillet_g2_with_g2_corners, fillet_max, fillet_max_each, fillet_max_each_by, fillet_max_why, foot_blend_body,
     half_space_body_sized_with, half_space_part_with, half_space_with, heal_curve_cusps, heal_tolerance_defects, intersect_prism_with,
     loft_regions_joined, loft_sheet_space_with_rails, loft_sheet_with_rails_joined, loft_sheet_with_rails_legacy_sides, loft_with_rails_joined,
-    match_surface_with_warning, native, neutral, offset_solid, patch_edges_crowned, patch_edges_with, point_path, replace_matched_face_with,
-    ruled_surface, sew_touching, stitch_split_with, sweep_path, sweep_path_with, thicken_opposite_sides_with, trim, trim_sheet_keep_with,
-    tspline_sheet, walls_of_loft,
+    match_surface_with_warning, native, neutral, offset_solid, patch_edges_crowned, patch_edges_with, plain_blend, point_path,
+    replace_matched_face_with, ruled_surface, sew_blend, sew_touching, stitch_split_with, sweep_path, sweep_path_with, thicken_opposite_sides_with,
+    trim, trim_sheet_keep_with, tspline_sheet, walls_of_loft,
 };
 /// Bodies through the exact exchange and back, for measuring it (the CLI's `exact_corpus` example).
 #[cfg(feature = "solidcore")]
@@ -170,11 +170,6 @@ pub use unrouted::{
     split_at_facing_side, split_body_not_continued, split_by_plane, split_sheet_where_it_cuts, stitch_split, stop_at_bodies, sweep_smooth,
     thicken_opposite_sides, thicken_tapered, touch_on_plane, trim_dropped_keep, trim_sheet_keep, untrim, wall_to_next,
 };
-
-/// Steps of the router's own [`blend_between`]: named here without `pub`, so the app reaches the
-/// blend only through it.
-#[cfg(feature = "solidcore")]
-use solidcraft_kernel_solidcore::{plain_blend, sew_blend};
 
 pub mod affine;
 #[cfg(feature = "solidcore")]

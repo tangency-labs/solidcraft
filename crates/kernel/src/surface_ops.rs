@@ -407,8 +407,8 @@ pub fn blend_between(
             return Ok((blend, gap));
         }
         // Sewn as solidcore's blend is, by the same kernel; the plain fit is solidcore's.
-        let plain = || crate::plain_blend(a, picks_a, b, picks_b, orders, crown, align, seam, samples);
-        return crate::sew_blend((a, picks_a), (b, picks_b), (blend, gap), plain, self::stitch);
+        let plain = || adapter::plain_blend(a, picks_a, b, picks_b, orders, crown, align, seam, samples);
+        return adapter::sew_blend((a, picks_a), (b, picks_b), (blend, gap), plain, self::stitch);
     }
     crate::held_kernel::reran("blend", || adapter::blend_between(a, picks_a, b, picks_b, orders, crown, align, seam, samples, stitch))
 }
