@@ -361,17 +361,21 @@ enum SharpCuts {
     /// Turns at the ends, against [`bounded_scale`].
     Ends,
     /// Turns at the ends and inside, against the check's own threshold ([`bounded_radius_tol`])
-    /// for the curve turned any way ([`ANY_WAY`]).
+    /// for the curve turned any way ([`any_way_size`]).
     Turns,
     /// The larger of the two: a curve that clears it takes no cuts of either kind.
     Either,
 }
 
-/// How much larger than a curve's bounding box, by the diagonal, the box of the curve turned
-/// another way can be: the square root of 3. No two points of the curve are farther apart than the
-/// diagonal, so no side of the turned box is longer. The check's threshold grows with the box, and a
-/// body is made in one place and set in another.
-const ANY_WAY: f64 = 1.732_050_807_568_877_2;
+/// The longest diagonal the bounding box of a curve can have when the curve is turned, from the
+/// sides of its box as it lies: their sum. Along a unit direction `u` the curve is at most
+/// `|u.x| a + |u.y| b + |u.z| c` wide. The squares of three such widths, square to each other, add
+/// to at most `(a + b + c)^2` (Cauchy-Schwarz). That is never more than the square root of 3 times
+/// the diagonal, and no more than the diagonal itself for a curve along one axis. The check's
+/// threshold grows with the box, and a body is made in one place and set in another.
+fn any_way_size(sides: Vec3) -> f64 {
+    sides.x + sides.y + sides.z
+}
 
 /// The most turns [`BSplineCurve::split_sharp_turns`] cuts out from inside one curve: a bound
 /// on its work, past which the curve is used as given.
@@ -2238,7 +2242,7 @@ impl BSplineCurve {
     }
 
     /// Not upstream (#42492): [`BSplineCurve::split_sharp_ends`], and where that makes no cuts
-    /// or its pieces would not pass turned another way ([`ANY_WAY`]), the same with a turn too
+    /// or its pieces would not pass turned another way ([`any_way_size`]), the same with a turn too
     /// sharp inside the curve cut out as well: the longest piece with
     /// the turn in its middle that clears its own threshold ([`BSplineCurve::cut_sharp_turn`]),
     /// at most [`SHARP_TURN_CUTS`] of them. The second reading takes the radius as test 14 of
@@ -2316,12 +2320,13 @@ impl BSplineCurve {
         else {
             return Ok(SmallRadius::Unread);
         };
-        let (size_xyz, size_t) = (bbox.size().length(), domain.length());
-        let (speed, sep) = bounded_scale(size_xyz, size_t);
+        let (sides, size_t) = (bbox.size(), domain.length());
+        let (speed, sep) = bounded_scale(sides.length(), size_t);
+        let turned = bounded_radius_tol(any_way_size(sides), size_t);
         let tol = match cuts {
             SharpCuts::Ends => speed,
-            SharpCuts::Turns => ANY_WAY * bounded_radius_tol(size_xyz, size_t),
-            SharpCuts::Either => speed.max(ANY_WAY * bounded_radius_tol(size_xyz, size_t)),
+            SharpCuts::Turns => turned,
+            SharpCuts::Either => speed.max(turned),
         };
         let (ok, solutions) = global_property_analysis(
             k,

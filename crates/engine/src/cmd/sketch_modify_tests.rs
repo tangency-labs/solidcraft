@@ -12127,11 +12127,12 @@ fn closed_control_point_spline_draws_and_extrudes_to_one_profile() {
 /// The outline is the 2 x 1 rectangle with the cubic x = 3t - t^3, y = h t^3 for its lower side.
 /// It was drawn with h = 0.5, which builds, and its last control point then moved to h = 0.01,
 /// where the cubic turns tightest just inside its end and 0.69.0 refused the extrude. It builds now
-/// (#42492): the design opens with its plate and its error as they were saved, says that the plate
-/// came out differently and keeps it. Undo shows the plate with the 1 mm of the outline that stands
-/// out of it, 2 - h/4 mm^2 in area: the rectangle less the integral of y dx, h (3/4 - 3/6).
+/// (#42492): the design opens with its plate and its error as they were saved. The recheck then says
+/// that `Letter` can be built and shows the plate with the 1 mm of the outline that stands out of it,
+/// 2 - h/4 mm^2 in area: the rectangle less the integral of y dx, h (3/4 - 3/6). Undo shows the plate
+/// as it was saved.
 #[test]
-fn an_outline_turning_sharply_beside_its_end_refused_by_0_69_0_opens_as_saved() {
+fn an_outline_turning_sharply_beside_its_end_refused_by_0_69_0_is_rebuilt() {
     let plate = 24.0;
     let rebuilt = plate + (2.0 - 0.01 / 4.0);
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/extrude-sharp-beside-an-end-refused-0.69.0.sc");
@@ -12141,10 +12142,10 @@ fn an_outline_turning_sharply_beside_its_end_refused_by_0_69_0_opens_as_saved() 
     run(&mut opened, "doc.open", json!({"path": path}));
     assert!((volume(&mut opened) - plate).abs() < 1e-9 && refused(&opened), "shown as 0.69.0 saved it: {}", volume(&mut opened));
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Plate came out differently") && said.contains("Undo"), "{said}");
-    assert!((volume(&mut opened) - plate).abs() < 1e-9, "kept as saved: {}", volume(&mut opened));
-    run(&mut opened, "edit.undo", json!({}));
+    assert!(said.contains("Letter failed when this design was saved") && said.contains("Undo"), "{said}");
     assert!((volume(&mut opened) - rebuilt).abs() < 1.7e-5 && !refused(&opened), "rebuilt: {}", volume(&mut opened));
+    run(&mut opened, "edit.undo", json!({}));
+    assert!((volume(&mut opened) - plate).abs() < 1e-9, "Undo, as saved: {}", volume(&mut opened));
 }
 
 /// `extrude-sharp-beside-an-end-built-after-0.72.0.sc` was saved by a development build after 0.72.0
