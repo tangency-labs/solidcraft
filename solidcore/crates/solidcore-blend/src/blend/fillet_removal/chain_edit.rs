@@ -14,6 +14,7 @@ use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::SolverOperation;
+use crate::geom::vector2d::Point2;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3, EFF_ZERO};
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
@@ -146,6 +147,104 @@ fn retained_sides(
         });
     }
     Ok((joins, sides))
+}
+
+/// How far a trim may stray from one parameter of its surface, relative to that parameter's span,
+/// to be read as a circle there; where that circle runs in space is then checked.
+const ONE_PARAMETER: f64 = 1e-6;
+
+/// The places a circle is compared with its edge at.
+const PLACES: u32 = 8;
+
+/// Holds the circular edge `e` as the circle its support `f` has at its place: the same points at
+/// the support's own parameters, with a straight trim there. A circle fitted to an edge, or kept
+/// as a spline, runs at parameters of its own, and its trim is then no straight line to carry on.
+/// An edge that does not run within its tolerance along a circle at one parameter of a cylinder,
+/// cone, sphere or torus `f` stays as it is.
+///
+/// # Errors
+/// The kernel's errors reading and replacing the curve.
+pub(super) fn hold_as_support_circle(
+    k: &mut Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    f: FaceId,
+) -> Result<()> {
+    if !matches!(
+        face_surface(b, f)?.kind(),
+        SurfaceKind::Cone(_)
+            | SurfaceKind::Sphere(_)
+            | SurfaceKind::Torus(_)
+            | SurfaceKind::SurfOfRevolution(_)
+    ) {
+        return Ok(());
+    }
+    let tol = edge::tolerance(b, e)?;
+    for use_id in b.edge(e)?.edgeuses.clone() {
+        if eu::face(b, use_id)? != Some(f) {
+            continue;
+        }
+        get_or_create_uv_trim_curve(k, b, use_id, false, false, true)?.status?;
+        let (Some(uv), Some(holder)) = eu::uv_trim_curve(b, use_id)? else {
+            return Ok(());
+        };
+        let span = edge::interval(b, e)?;
+        let (mut from, mut to) = (
+            uv.evaluate_point(k, span.min())?,
+            uv.evaluate_point(k, span.max())?,
+        );
+        let surface = face_surface(b, f)?;
+        let domain = surface.natural_uv_domain_with_nurb(k)?;
+        let (axis, fixed, first, last) =
+            if (to.y - from.y).abs() <= ONE_PARAMETER * domain.v_interval().length() {
+                let v = domain.clamp_point(Point2::new(from.x, from.y)).y;
+                (from.y, to.y) = (v, v);
+                (SurfParamType::V, v, from.x, to.x)
+            } else if (to.x - from.x).abs() <= ONE_PARAMETER * domain.u_interval().length() {
+                let u = domain.clamp_point(Point2::new(from.x, from.y)).x;
+                (from.x, to.x) = (u, u);
+                (SurfParamType::U, u, from.y, to.y)
+            } else {
+                return Ok(());
+            };
+        let mut circle = surface
+            .create_iso_parametric_curve(k, axis, fixed, tol, None, false)?
+            .curve;
+        if !matches!(circle.kind(), CurveKind::Ellipse(c) if c.is_circle()) {
+            return Ok(());
+        }
+        let whole = circle.natural_interval();
+        let (low, high) = if first < last {
+            (first, last)
+        } else {
+            circle.reverse_parameterization(k, &whole)?;
+            let turned = whole.min() + whole.max();
+            (turned - first, turned - last)
+        };
+        let own = Extent1d::from_raw(low, high);
+        // the same circle, from vertex to vertex
+        let old = edge_curve(b, e)?;
+        for i in 0..=PLACES {
+            let p = circle.evaluate_point(k, own.evaluate(f64::from(i) / f64::from(PLACES)))?;
+            let foot = old.drop_point(k, &span, p, None, tol, None, SolverOperation::Minimize)?;
+            if !foot.success || foot.distance > tol {
+                return Ok(());
+            }
+        }
+        let trim = Curve::from(Line::create_line_segment(2, from, to, Some(&own))?);
+        install_curve(k, b, e, Some(circle))?;
+        edge::set_interval(b, e, &own)?;
+        eu::set_uv_trim_curve(
+            b,
+            holder,
+            UvTrimCurveArg::New(Box::new(trim)),
+            0.0,
+            true,
+            None,
+        )?;
+        return Ok(());
+    }
+    Ok(())
 }
 
 /// The point lies on the current curve or on its analytic continuation at the
