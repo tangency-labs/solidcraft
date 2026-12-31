@@ -4,6 +4,7 @@ use crate::det::DetMath;
 use crate::vector::{add, cross, dot, length, length_and_unit, length_squared, scaled, sub, unit};
 
 mod fit;
+pub mod pivot;
 
 pub use fit::{CylinderFit, fit_along};
 
@@ -120,6 +121,40 @@ pub fn wall_point(
         add(axis_point, scaled(axis, along_on)),
         scaled(radial, radius / r_len),
     ))
+}
+
+/// For a point `p` on the unit `axis` of the cylinder of `radius` through `axis_point`, between
+/// `start` and `end` along it: how far `p` is from the nearer of the two rims' centres, and a point
+/// of the wall beside it, as [`wall_point`] gives one. `None` when `p` lies more than `tolerance`
+/// off the axis or beyond an end, or when the wall has no point to give.
+#[must_use]
+pub fn rim_centred_near(
+    p: [f64; 3],
+    axis_point: [f64; 3],
+    axis: [f64; 3],
+    radius: f64,
+    [start, end]: [f64; 2],
+    tolerance: f64,
+) -> Option<(f64, [f64; 3])> {
+    let v = sub(p, axis_point);
+    let along = dot(v, axis);
+    let off = length(sub(v, scaled(axis, along)));
+    let inside = along >= start - tolerance && along <= end + tolerance;
+    if !(off <= tolerance && inside) {
+        return None;
+    }
+    // Any direction square to the axis will do: the wall is as far away in each.
+    let least = if axis[0].abs() < 0.9 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let beside = add(
+        add(axis_point, scaled(axis, along)),
+        unit(cross(axis, least))?,
+    );
+    let wall = wall_point(beside, axis_point, axis, radius, start, end)?;
+    Some(((along - start).abs().min((end - along).abs()), wall))
 }
 
 /// The point of the circle of `radius` round `axis` (any length) about `centre` that lies
@@ -322,6 +357,42 @@ pub fn hull_round_axis(
     (b[1] - b[0] < std::f64::consts::PI && b.iter().all(|v| v.is_finite())).then_some(b)
 }
 
+/// Whether the plane through `point` with normal `normal` is made, where it cuts a cylinder's
+/// wall, of lines that run square through that wall: the plane is square to the axis (its normal
+/// runs along `axis`), or it holds the axis (its normal is square to `axis`, and `origin`, a
+/// point of the axis, lies within `near` of it). Directions are read within `angle` radians.
+/// False for a normal or an axis of no length, and for numbers that are not finite.
+#[must_use]
+pub fn plane_square_through_wall(
+    point: [f64; 3],
+    normal: [f64; 3],
+    origin: [f64; 3],
+    axis: [f64; 3],
+    angle: f64,
+    near: f64,
+) -> bool {
+    let (Some((_, n)), Some((_, a))) = (length_and_unit(normal), length_and_unit(axis)) else {
+        return false;
+    };
+    // A plane square to the axis is told by its normal alone: a point that is no number would pass.
+    let numbers = [angle, near];
+    if !point
+        .iter()
+        .chain(&origin)
+        .chain(&numbers)
+        .all(|v| v.is_finite())
+    {
+        return false;
+    }
+    // The cosine and the sine of the angle between the normal and the axis.
+    let (along, off) = (
+        dot(n, a).abs(),
+        length_and_unit(cross(n, a)).map_or(0.0, |x| x.0),
+    );
+    let slack = angle.det_sin();
+    off <= slack || (along <= slack && dot(sub(origin, point), n).abs() <= near)
+}
+
 /// The angle of `off` (square to the axis) from the unit `radial` towards the unit `tangent`, on
 /// the turn about the angle `near`: within a half turn of it.
 fn angle_near(off: [f64; 3], radial: [f64; 3], tangent: [f64; 3], near: f64) -> f64 {
@@ -340,6 +411,209 @@ mod tests {
     use super::*;
 
     const Z: [f64; 3] = [0.0, 0.0, 1.0];
+
+    const PIN: pivot::PinInBore = pivot::PinInBore {
+        pin_radius: 4.9,
+        pin_half_length: 15.0,
+        bore_radius: 5.0,
+        plate_half_thickness: 5.0,
+    };
+
+    #[test]
+    fn pivot_first_contact_between_clear_samples() {
+        use crate::interval::{Ivl, sin_cos_certified};
+        use pivot::Contact;
+
+        let path = Ivl::new(0.0, 1.0);
+        let pi = std::f64::consts::PI;
+        let pi = Ivl::checked(pi, pi);
+        let swing = |t: Ivl| {
+            let (sine, _) = sin_cos_certified(pi * t);
+            // On [0, pi] this also bounds a span too wide for quadrant reduction.
+            Ivl::new(sine.lo.max(0.0), sine.hi.min(1.0)) * (pi / Ivl::from(150.0))
+        };
+        for t in [0.0, 1.0] {
+            let gap = PIN.rim_margin(swing(Ivl::from(t))).unwrap().margin;
+            assert!(gap.lo > 0.09999999 && gap.hi < 0.10000001);
+        }
+        let middle = PIN.rim_margin(swing(Ivl::from(0.5))).unwrap().margin;
+        assert!(middle.lo > -0.005809 && middle.hi < -0.005808);
+        let samples = |t: Ivl| (t.lo == t.hi).then(|| swing(t));
+        assert!(matches!(
+            PIN.first_contact(path, 1e-7, 256, samples),
+            Ok(Contact::Unverified(t)) if t == path
+        ));
+
+        let Contact::First { travel, bounds } = PIN
+            .first_contact(path, 1e-7, 256, |t| Some(swing(t)))
+            .unwrap()
+        else {
+            panic!("the outward swing must reach the rim");
+        };
+        // Solve sqrt(50) cos(theta + pi/4) = 4.9, then invert the rising sine.
+        let angle = crate::det::acos(4.9 / 50.0_f64.sqrt()) - std::f64::consts::FRAC_PI_4;
+        let first = crate::det::asin(angle / 1.2_f64.to_radians()) / std::f64::consts::PI;
+        assert!(travel.lo <= first && first <= travel.hi && travel.hi - travel.lo <= 1e-7);
+        assert!(bounds.tilt.lo <= angle && angle <= bounds.tilt.hi);
+        assert!(bounds.margin.lo <= 0.0 && bounds.margin.hi >= 0.0);
+        for ((rim, pin), point) in bounds.rim.into_iter().zip(bounds.pin).zip([5.0, 0.0, 5.0]) {
+            assert_eq!(rim, Ivl::from(point));
+            assert!(pin.lo <= point && point <= pin.hi);
+        }
+        assert!(matches!(
+            PIN.first_contact(path, 1e-7, 256, |t| Some(swing(t).mul_f64(0.5))),
+            Ok(Contact::Clear)
+        ));
+    }
+
+    #[test]
+    fn pivot_signed_turns_and_finite_witnesses() {
+        use crate::interval::Ivl;
+        use pivot::Contact;
+
+        // A different aspect ratio, a non-unit range and a turn towards -X.
+        let pin = pivot::PinInBore {
+            pin_radius: 2.0,
+            pin_half_length: 8.0,
+            bore_radius: 2.5,
+            plate_half_thickness: 3.0,
+        };
+        let path = Ivl::new(2.0, 4.0);
+        let turn = |t: Ivl| Some((t - Ivl::from(2.0)).mul_f64(-0.1));
+        let Contact::First { travel, bounds } = pin.first_contact(path, 1e-8, 200, turn).unwrap()
+        else {
+            panic!("the turn must reach the negative rim");
+        };
+        let angle = crate::det::acos(2.0 / 15.25_f64.sqrt()) - crate::det::atan2(3.0, 2.5);
+        let first = 2.0 + angle * 10.0;
+        assert!(travel.lo <= first && first <= travel.hi && travel.hi - travel.lo <= 1e-8);
+        assert_eq!(bounds.rim, [-2.5, 0.0, 3.0].map(Ivl::from));
+        let [x, _, z] = pin.rim_margin(Ivl::from(-0.1)).unwrap().pin.map(Ivl::mid);
+        let (s, c) = crate::det::sin_cos(-0.1);
+        assert!(((x * c - z * s).abs() - 2.0).abs() < 1e-12);
+        assert!((x * s + z * c).abs() < 8.0);
+        assert!(((x + 2.5) * s + (z - 3.0) * c).abs() < 1e-12);
+        assert!(matches!(
+            pin.first_contact(path, 1e-8, 2, turn),
+            Ok(Contact::Unverified(t)) if t == path
+        ));
+        assert!(matches!(
+            pin.first_contact(Ivl::new(3.9, 4.0), 1e-8, 2, turn),
+            Ok(Contact::Initial(at)) if at.margin.hi < 0.0
+        ));
+    }
+
+    #[test]
+    fn pivot_keeps_the_clear_prefix_when_the_endpoint_bound_is_wider() {
+        use crate::interval::Ivl;
+        use pivot::{Contact, Refusal};
+
+        // At t/16 radians the first quarter is clear, and the pin overlaps at t = 1/2.
+        // Only the point query there gives a coarser enclosure than the span does.
+        let path = Ivl::new(0.0, 1.0);
+        let tilt = |t: Ivl| t.mul_f64(1.0 / 16.0);
+        let end = Ivl::from(0.5);
+        let wide = Ivl::new(0.0, 0.9);
+        assert!(PIN.rim_margin(tilt(Ivl::new(0.0, 0.25))).unwrap().margin.lo > 0.0);
+        assert!(PIN.rim_margin(tilt(end)).unwrap().margin.hi < 0.0);
+        assert_eq!(PIN.rim_margin(wide).unwrap_err(), Refusal::OutsideRimModel);
+
+        let search = |last| {
+            PIN.first_contact(path, 0.3, 32, |t| {
+                Some(if t == end { last } else { tilt(t) })
+            })
+        };
+        assert!(matches!(
+            search(wide).unwrap(),
+            Contact::Unverified(rest) if rest == Ivl::new(0.25, 1.0)
+        ));
+        assert_eq!(search(Ivl::whole()).unwrap_err(), Refusal::Tilt);
+        assert_eq!(
+            PIN.first_contact(path, 0.3, 32, |_| Some(wide))
+                .unwrap_err(),
+            Refusal::OutsideRimModel
+        );
+    }
+
+    #[test]
+    fn pivot_refuses_invalid_or_unproved_geometry() {
+        use crate::interval::Ivl;
+        use pivot::{Contact, PinInBore, Refusal};
+
+        let zero = Ivl::from(0.0);
+        let path = Ivl::new(0.0, 1.0);
+        let flush = PinInBore {
+            pin_radius: 5.0,
+            ..PIN
+        };
+        assert!(matches!(
+            flush.first_contact(path, 0.01, 1, |_| Some(zero)),
+            Ok(Contact::Initial(at)) if at.margin == zero
+        ));
+        for value in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let bad = PinInBore {
+                pin_radius: value,
+                ..PIN
+            };
+            assert_eq!(bad.rim_margin(zero).unwrap_err(), Refusal::Dimensions);
+            assert_eq!(
+                PIN.first_contact(path, value, 2, |_| Some(zero))
+                    .unwrap_err(),
+                Refusal::Travel
+            );
+        }
+        for tilt in [Ivl::whole(), Ivl::new(1.0, 0.0), Ivl::from(f64::NAN)] {
+            assert_eq!(PIN.rim_margin(tilt).unwrap_err(), Refusal::Tilt);
+        }
+        let short = PinInBore {
+            pin_half_length: 5.05,
+            ..PIN
+        };
+        assert!(short.rim_margin(zero).is_ok());
+        assert_eq!(
+            short.rim_margin(Ivl::from(0.02)).unwrap_err(),
+            Refusal::OutsideRimModel
+        );
+        assert_eq!(
+            PIN.rim_margin(Ivl::from(0.9)).unwrap_err(),
+            Refusal::OutsideRimModel
+        );
+    }
+
+    /// A point on the axis names the rim nearer to it, and a point of the wall next to that rim;
+    /// a point beside the axis, one beyond an end and one that is no number name none.
+    #[test]
+    fn a_point_on_the_axis_finds_the_nearer_rim_and_a_point_of_the_wall() {
+        let near = |p| rim_centred_near(p, [12.0, 12.0, 0.0], Z, 4.2, [0.0, 12.0], 1e-3);
+        for (z, distance, wall_z) in [(0.0, 0.0, 0.1), (12.0, 0.0, 11.9), (5.0, 5.0, 5.0)] {
+            let (d, w) = near([12.0, 12.0, z]).unwrap();
+            assert!((d - distance).abs() < 1e-12, "{d} at {z}");
+            let r = length([w[0] - 12.0, w[1] - 12.0, 0.0]);
+            assert!(
+                (r - 4.2).abs() < 1e-12 && (w[2] - wall_z).abs() < 1e-12,
+                "{w:?} at {z}"
+            );
+        }
+        for p in [
+            [12.01, 12.0, 0.0],
+            [12.0, 12.0, -0.01],
+            [12.0, 12.0, 12.01],
+            [f64::NAN, 12.0, 0.0],
+        ] {
+            assert!(near(p).is_none(), "{p:?}");
+        }
+        // along X the wall's point is taken square to the other axis
+        let (_, w) = rim_centred_near(
+            [3.0, 0.0, 0.0],
+            [0.0; 3],
+            [1.0, 0.0, 0.0],
+            2.0,
+            [0.0, 3.0],
+            1e-3,
+        )
+        .unwrap();
+        assert!((length([0.0, w[1], w[2]]) - 2.0).abs() < 1e-12, "{w:?}");
+    }
 
     fn section(radius: f64, height: f64, step: f64) -> Vec<[f64; 3]> {
         (0..24)
@@ -522,6 +796,32 @@ mod tests {
         for x in [3.0, 4.0] {
             assert!(!band(Z, 3.0, 4.0).excludes_box([x, 0.0, 0.0], [x, 0.0, 0.0]));
         }
+    }
+
+    #[test]
+    fn a_plane_square_to_the_axis_or_holding_it_runs_square_through_the_wall() {
+        let square = |point, normal| {
+            plane_square_through_wall(point, normal, [1.0, 2.0, 3.0], Z, 1e-4, 1e-6)
+        };
+        // Square to the axis, wherever it lies, its normal either way and of any length.
+        assert!(square([9.0, 9.0, 9.0], [0.0, 0.0, -2.0]));
+        // Holding the axis: x = 1, and the plane x - y = -1 through (1, 2, z).
+        assert!(square([1.0, 0.0, 0.0], [1.0, 0.0, 0.0]));
+        assert!(square([0.0, 1.0, 0.0], [1.0, -1.0, 0.0]));
+        // Along the axis but 1 beside it, and leaning between the two.
+        assert!(!square([2.0, 2.0, 0.0], [1.0, 0.0, 0.0]));
+        assert!(!square([1.0, 2.0, 3.0], [1.0, 0.0, 1.0]));
+        // Nothing to read.
+        assert!(!square([0.0; 3], [0.0; 3]));
+        assert!(!square([f64::NAN; 3], [1.0, 0.0, 0.0]));
+        assert!(!square([f64::NAN; 3], Z));
+        assert!(!square([0.0, f64::INFINITY, 0.0], Z));
+        let level =
+            |origin, angle, near| plane_square_through_wall([0.0; 3], Z, origin, Z, angle, near);
+        assert!(level([0.0; 3], 1e-4, 1e-6));
+        assert!(!level([f64::NAN; 3], 1e-4, 1e-6));
+        assert!(!level([0.0; 3], f64::NAN, 1e-6));
+        assert!(!level([0.0; 3], 1e-4, f64::NAN));
     }
 
     #[test]

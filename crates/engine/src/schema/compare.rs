@@ -32,7 +32,9 @@ pub struct CompareParams {
     #[serde(default, deserialize_with = "spacing")]
     #[schemars(schema_with = "spacing_schema")]
     pub spacing: Option<f64>,
-    /// The most samples per body: 10 000 to 50 million (default 8 million).
+    /// About the most samples per body: 10 000 to 50 million (default 2 million, 8 million for a
+    /// mesh body). On a B-rep it counts the samples that stand for an area; those of the faces'
+    /// edges come on top.
     #[serde(default, deserialize_with = "max_points")]
     #[schemars(schema_with = "max_points_schema")]
     pub max_points: Option<f64>,
@@ -175,9 +177,10 @@ pub struct Comparison {
     pub only_in_b: SideTotal,
     /// Regions beyond `max_regions`, counted but not measured.
     pub unlisted_regions: usize,
-    /// What makes the comparison less certain: a body with faces that don't mesh (the comparison
-    /// reads its surface without them), a cut that couldn't be made or was stopped (after 30 s or
-    /// at its work budget), a body that encloses no volume.
+    /// What makes the comparison less certain: a body with faces that couldn't be read (the
+    /// comparison reads its surface without them), points that couldn't be measured or whose side the
+    /// kernel couldn't tell, a cut that couldn't be made or was stopped (after 30 s or at its work
+    /// budget), a body that encloses no volume.
     pub warnings: Vec<String>,
     /// How the surfaces were sampled.
     pub sampling: Sampling,
@@ -222,7 +225,8 @@ pub struct Deviation {
     pub at: [f64; 3],
     /// The area further than the tolerance (mm²).
     pub area_beyond_mm2: f64,
-    /// The area sampled (mm²).
+    /// The area sampled (mm²): the sum of what the samples stand for, an estimate of the surface's
+    /// area (`area_mm2` of `a` and `b` is the measured one).
     pub area_mm2: f64,
     /// How many samples.
     pub points: usize,
@@ -248,13 +252,13 @@ pub struct Region {
     /// that lie there, or estimated by sampling (`measured_by: "sampled"`) if that cut failed,
     /// ran past its work budget, or timed out; `null` when it isn't measured.
     pub volume_mm3: Option<f64>,
-    /// `boolean` when measured on the cut, `sampled` when estimated from mesh line sampling after
-    /// a cut failure/limit, else `not measured`.
+    /// `boolean` when measured on the cut, `sampled` when estimated along lines through the
+    /// region after a cut failure/limit, else `not measured`.
     pub measured_by: MeasuredBy,
     /// Why it isn't measured (the cut was cancelled or wasn't asked for; a body encloses no volume;
     /// no piece fell here; or sampling found no volume after a cut failure); `null` when it is.
     pub not_measured: Option<String>,
-    /// Its surface on both bodies (mm²).
+    /// Its surface on both bodies (mm²), estimated from the samples in it.
     pub area_mm2: f64,
     pub area_a_mm2: f64,
     pub area_b_mm2: f64,
@@ -270,7 +274,8 @@ pub struct Region {
     pub faces_a: Vec<u32>,
     /// The faces of `b` it lies on.
     pub faces_b: Vec<u32>,
-    /// The lines through it the surfaces were sampled along.
+    /// The lines through it its volume was sampled along (none, `lines: 0`, where the exact cut
+    /// measured it on two B-reps).
     pub resolution: Resolution,
 }
 
@@ -296,7 +301,7 @@ pub struct Bounds {
     pub max: [f64; 3],
 }
 
-/// The lines through a region the surfaces were sampled along.
+/// The lines through a region its volume was sampled along.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct Resolution {
     /// The axis they run along: `X`, `Y` or `Z`.
@@ -304,7 +309,8 @@ pub struct Resolution {
     /// Their spacing across the other two axes (mm).
     pub line_spacing_mm: [f64; 2],
     pub lines: usize,
-    /// Lines that crossed a gap in a surface and were left out.
+    /// Lines that crossed a gap in a surface, or that a body's faces could not be crossed along,
+    /// and were left out.
     pub skipped_lines: usize,
 }
 
@@ -321,8 +327,8 @@ pub struct SideTotal {
 pub struct Sampling {
     /// The sample spacing used (mm).
     pub spacing_mm: f64,
-    /// How closely the meshes follow the surfaces (mm): a quarter of the tolerance.
-    pub chord_mm: f64,
-    pub triangles_a: usize,
-    pub triangles_b: usize,
+    /// How many points of each surface were read: of a B-rep's exact faces, or of a mesh body's
+    /// own triangles.
+    pub points_a: usize,
+    pub points_b: usize,
 }

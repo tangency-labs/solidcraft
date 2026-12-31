@@ -244,6 +244,18 @@ impl Scale {
         Ok(Scale { paper, model })
     }
 
+    /// A scale someone typed, read as [`FromStr`] reads one, each of its numbers with a decimal point or
+    /// a decimal comma (`1:2,5`), as a numeric keypad types either and a comma drawing prints it
+    /// (#22084). A number with both, or with two commas, is none.
+    ///
+    /// # Errors
+    /// Text that isn't a scale, or one out of range ([`Scale::new`]).
+    pub fn typed(text: &str) -> Result<Scale> {
+        let mark = |number: &str| if number.contains('.') { number.to_string() } else { number.replacen(',', ".", 1) };
+        let marked: Vec<String> = text.split_inclusive([':', '/']).map(mark).collect();
+        marked.concat().parse()
+    }
+
     /// Paper millimetres per model millimetre.
     pub fn factor(self) -> f64 {
         self.paper / self.model
