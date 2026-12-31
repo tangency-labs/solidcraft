@@ -106,7 +106,7 @@ fn support_hits(geo: &Geometry, shape: &Shape, infinite: bool, budget: &mut usiz
                 if !infinite && !cad_geom::sketch::segs_may_meet(seg, &reach, 1e-6) {
                     continue;
                 }
-                out.extend(support::hits_for(cmd, shape, seg, budget)?);
+                out.extend(support::hits_for(cmd, shape, seg, budget, solidcraft_sketch::intersections)?);
             }
         }
         Geometry::Rational(curve) => match *shape {

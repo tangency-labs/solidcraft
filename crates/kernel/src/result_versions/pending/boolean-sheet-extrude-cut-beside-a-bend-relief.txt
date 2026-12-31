@@ -1,1 +1,0 @@
-boolean: an extrude cut in a sheet metal part that takes the metal beside a bend relief leaves the relief open, as other cuts do (#43134)
