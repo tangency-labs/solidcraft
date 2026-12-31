@@ -527,11 +527,8 @@ mod tests {
     ///
     /// With the floor by 0 they are moved apart, which is said, uncut (20 + 45 + 45 long), and cross. With
     /// the floor by 2 the three are joined: the walls begin on y = 2, the floor is 20 - (a + b) / c - 4 s / c
-    /// long, and no part of the joined sheet lies in what a face sweeps as it moves. Uncut the
-    /// walls would be (45 c - a s - 2) / c and (45 c - b s - 2) / c long. By 4 and 1 the wall by 4 stops at the
-    /// crossing, e = (45 c - 4 s - y) / c = 1.326 before its end, the rest being inside what the other
-    /// sweeps; the wall by 1 is left out over e / cos 20° = 1.411, until it is past the end of what
-    /// the first one sweeps, and its last 0.444 is a piece of its own. So 2.737 of 99.274 are left out, and
+    /// long, and the walls run up from there, uncut to (45 c - a s - 2) / c and (45 c - b s - 2) / c. By 4
+    /// and 1 both end where they cross, (y - 2) / c long, so 96.093 of 99.274 are left in one sheet, and
     /// nothing crosses.
     #[test]
     fn walls_moved_by_their_own_distances_cross_where_those_say() {
@@ -551,16 +548,15 @@ mod tests {
             assert_eq!(said, if joined { vec![] } else { vec![OffsetKeptApart::SIDES_DIFFER] }, "{what}");
             let at = ((b - a) / (2.0 * c), (20.0 * c - a - b) / (2.0 * s));
             let lengths = if joined {
-                let uncut = (2.0 * y - (a + b) * s - 2.0 * floor) / c + 20.0 - (a + b) / c - 2.0 * floor * s / c;
-                let e = (y - a.max(b) * s - at.1) / c;
-                if meet { uncut - e * (1.0 + 1.0 / 20f64.to_radians().det_cos()) } else { uncut }
+                let ends = if meet { 2.0 * at.1 } else { 2.0 * y - (a + b) * s };
+                (ends - 2.0 * floor) / c + 20.0 - (a + b) / c - 2.0 * floor * s / c
             } else {
                 20.0 + 90.0
             };
             let area = measure(&out).unwrap().area;
             assert!(rel(area, 40.0 * lengths) < 1e-9, "{what}: {area} for {}", 40.0 * lengths);
             if joined {
-                assert_eq!(out.shell_count(), if meet { 2 } else { 1 }, "{what}");
+                assert_eq!((out.shell_count(), out.face_count()), (1, 3), "{what}");
             }
             let cross = offsets_that_cross(&u, &out).unwrap();
             assert_eq!(cross.is_some(), meet && !joined, "{what}: {cross:?}");
@@ -605,6 +601,32 @@ mod tests {
             assert!(rel(m.area, want) < 1e-9 && (m.bbox.max.y - top).abs() < 1e-6, "{what}: {} against {want}, up to {}", m.area, m.bbox.max.y);
             assert_eq!(out.face_count(), 3, "{what}");
             offsets_of(&out, &[0, 1, 2]);
+        }
+    }
+
+    /// #43256 with a distance per face (#34044): the floor of the sheet above moved by f and its walls by
+    /// a and b cross at x = (b - a) / (2 cos 10°), y = (20 cos 10° - a - b) / (2 sin 10°), and both end
+    /// there whichever is longer and whichever moves further: the floor is
+    /// 20 - (a + b + 2 f sin 10°) / cos 10° wide and each wall runs from the height f up to the crossing.
+    #[test]
+    fn walls_that_cross_by_their_own_distances_end_there_whatever_their_lengths() {
+        let (s, c) = (10f64.to_radians().det_sin(), 10f64.to_radians().det_cos());
+        for (right, left) in [(45.0, 45.0), (45.0, 48.0), (48.0, 45.0), (45.0, 200.0)] {
+            let sheet = leaning_walls(20.0, 10.0, right, left);
+            let wall = |side: f64, long: f64| face_at(&sheet, Vec3::new(side * (10.0 - long / 2.0 * s), long / 2.0 * c, 20.0));
+            let faces = [face_at(&sheet, Vec3::new(0.0, 0.0, 20.0)), wall(1.0, right), wall(-1.0, left)];
+            for (f, a, b) in [(2.0, 4.0, 1.0), (2.0, 1.0, 4.0), (1.0, 2.0, 4.0)] {
+                let what = format!("walls {right} and {left} long, by {f}, {a}, {b}");
+                let (out, notes) = offset_surface_each(&sheet, &faces, &[f, a, b], 0.01, OffsetCorners::Extended).unwrap();
+                assert!(notes.is_empty(), "{what}: {notes:?}");
+                let top = (20.0 * c - a - b) / (2.0 * s);
+                let want = 40.0 * (20.0 - (a + b + 2.0 * f * s) / c + 2.0 * (top - f) / c);
+                let m = measure(&out).unwrap();
+                assert!(rel(m.area, want) < 1e-9, "{what}: {} against {want}", m.area);
+                assert!((m.bbox.max.y - top).abs() < 1e-6 && (m.bbox.min.y - f).abs() < 1e-6, "{what}: {:?}", m.bbox);
+                assert_eq!((out.shell_count(), out.face_count()), (1, 3), "{what}");
+                assert_eq!(offsets_that_cross(&sheet, &out).unwrap(), None, "{what}");
+            }
         }
     }
 
@@ -659,6 +681,33 @@ mod tests {
         let last = f64::sqrt((40.0 - end.0) * (40.0 - end.0) + (80.0 - end.1) * (80.0 - end.1));
         let want = 40.0 * (45.0 + 20.0 + 60.0 + last);
         assert!(rel(measure(&out).unwrap().area, want) < 1e-9, "{} against {want}", measure(&out).unwrap().area);
+    }
+
+    /// The same with a distance per face (#34044): the floor by 2, the short wall by 4, the longer by 1 and
+    /// the face past the crossing by 2. They move apart, each by its own distance: the short wall's
+    /// foot comes to y = -4 sin 10°, the lowest point.
+    #[test]
+    fn a_face_past_the_crossing_moves_the_faces_apart_by_their_own_distances() {
+        let (s, c) = (10f64.to_radians().det_sin(), 10f64.to_radians().det_cos());
+        let end = (60.0 * s - 10.0, 60.0 * c);
+        let sheet = extruded(&[vec![(10.0 - 45.0 * s, 45.0 * c), (10.0, 0.0), (-10.0, 0.0), end, (40.0, 80.0)]]);
+        let middle = |a: (f64, f64), b: (f64, f64)| face_at(&sheet, Vec3::new((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0, 20.0));
+        let faces = [
+            middle((-10.0, 0.0), (10.0, 0.0)),
+            middle((10.0, 0.0), (10.0 - 45.0 * s, 45.0 * c)),
+            middle((-10.0, 0.0), end),
+            middle(end, (40.0, 80.0)),
+        ];
+        let (out, notes) = offset_surface_each(&sheet, &faces, &[2.0, 4.0, 1.0, 2.0], 0.01, OffsetCorners::Extended).unwrap();
+        let [note] = notes.as_slice() else { panic!("{notes:?}") };
+        let mut named = note.faces.clone();
+        named.sort_unstable();
+        assert_eq!(named, [0, 1, 2, 3]);
+        assert!(note.to_string().contains("runs through another face's offset and out past that face"), "{note}");
+        let last = f64::sqrt((40.0 - end.0) * (40.0 - end.0) + (80.0 - end.1) * (80.0 - end.1));
+        let m = measure(&out).unwrap();
+        assert!(rel(m.area, 40.0 * (45.0 + 20.0 + 60.0 + last)) < 1e-9 && out.face_count() == 4, "{}", m.area);
+        assert!((m.bbox.min.y + 4.0 * s).abs() < 1e-6, "{:?}", m.bbox);
     }
 
     /// Curved and closed (#40106): an outline of two rounds of radius 10 and, between them, two
