@@ -1162,6 +1162,8 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         }
         crate::command_sketch::offer_row(app, d, host);
     }
+    crate::dialogs_assembly::joint_error_rows(app, d, host);
+    crate::snap_wake::rows(app, d, host);
     // A loft's sections, as its picks make them, to move about or reverse (#34781).
     crate::loft_sections::rows(app, d, host);
     host.advance_focus(d);
@@ -1204,7 +1206,10 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             fields.push(Field::choice("step_edition", tr!(app, "step_export.edition"), edition, &editions).target("dialog:step:edition"));
             fields.push(Field::content("step_edition_help", crate::tool_form::Content::Note(tr!(app, "step_export.edition_help"))));
             fields.extend(sketch_curves_fields(app, sketch_curves));
-            enter |= render(host, fields)
+            enter |= render(host, fields);
+            if *pmi {
+                crate::step_pmi_preview::rows(app, host);
+            }
         }
         Kind::IgesExport { sketch_curves } => enter |= render(host, sketch_curves_fields(app, sketch_curves)),
         Kind::Package(f) => crate::dialogs_package::rows(host, f),
@@ -2745,7 +2750,8 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             keep_circle_starts_row(host, &mut d.extra);
         }
         Kind::Sweep { operation, opts } => {
-            crate::dialogs_sweep::orientation_row(host, opts, "sw");
+            let picks = crate::dialogs_sweep::Picks { inputs: &mut d.inputs, active: &mut d.active, drafts: &mut d.mode_drafts };
+            enter |= crate::dialogs_sweep::orientation_row(host, opts, picks, "sw");
             crate::op_auto::component_op_row(host, "sw_op", operation, &mut d.op_auto);
             let operation = *operation;
             enter |= crate::dialogs_new_component::name_row(d, host);
@@ -2759,6 +2765,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             if handles {
                 crate::dialogs_move::ask_handles(d);
             }
+            enter |= crate::dialogs_move::contact::rows(app, d, host);
             enter |= crate::dialogs_move::pivot_rows(host, &d.kind, &d.inputs, &mut d.extra);
             crate::dialogs_move::direction_rows(host, app, d);
             crate::dialogs_move::kept_axis_note(host, &d.inputs, &d.extra);
@@ -3067,6 +3074,9 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 render(host, [crate::tool_form::Field::hint("section_edit", tr!("section.edit_hint"))]);
             } else if *add && !app.session.section.is_empty() {
                 render(host, [crate::tool_form::Field::hint("section_add", tr!("section.add_hint"))]);
+            }
+            if *add && edit.is_none() && !boxed {
+                render(host, [section::apply_hint()]);
             }
             saved_section_rows(app, d, host);
             if super::section_box::by_plane(&d.kind) {

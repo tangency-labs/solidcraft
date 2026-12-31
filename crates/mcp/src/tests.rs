@@ -3035,6 +3035,19 @@ fn execute_delta_reports_what_each_step_did() {
     assert!(changed.get("bbox").is_none(), "the box is where it was: {d}");
     assert!(rel(d["total"]["volume_mm3"].as_f64().unwrap(), 12000.0 - hole) < 1e-6, "{d}");
 
+    // Moving the hole keeps the volume, area, box and counts: only the centre of mass says so.
+    let r = tool(
+        &mut s,
+        "execute",
+        json!({"command": "timeline.edit", "params": {"feature": "Hole1", "set": {"position": [30, 10, 10]}}, "delta": true}),
+    );
+    let d = &r["delta"];
+    let changed = &d["bodies"]["changed"][0];
+    assert_eq!(changed["name"], "Body1", "{d}");
+    assert!(changed.get("volume_change_mm3").is_none() && changed.get("bbox").is_none(), "{d}");
+    let x = (12000.0 * 20.0 - hole * 30.0) / (12000.0 - hole);
+    assert!((changed["center_of_mass"][0].as_f64().unwrap() - x).abs() < 1e-4, "{d}");
+
     let r = tool(&mut s, "execute", json!({"command": "inspect.measure", "params": {}, "delta": true}));
     assert!(r.get("delta").is_none(), "a read keeps no undo step and gets no delta: {r}");
 
@@ -9802,6 +9815,75 @@ fn notifications_cancelled_ends_an_endless_script_and_rolls_back() {
     assert_eq!(measured["body_count"], 0, "the box is undone: {measured}");
 }
 
+/// Over `--http` the calls of every client wait for the one running, so a cancel has to reach it
+/// while it runs (stdio's reader does the same).
+#[test]
+fn notifications_cancelled_ends_an_endless_script_over_http() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use solidcraft_mcp_server::{HttpConfig, HttpStop};
+
+    let token = "http-cancel-token-0123456789abcdef";
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let config = HttpConfig::new(token);
+    let stop = HttpStop::new(addr, Arc::clone(&config.shutdown));
+    let server_thread = std::thread::spawn(move || server().serve_http_listener(listener, config));
+    let post = |session: Option<&str>, body: &Value| {
+        let payload = body.to_string();
+        let session = session.map_or_else(String::new, |id| format!("Mcp-Session-Id: {id}\r\n"));
+        let mut stream = TcpStream::connect(addr).unwrap();
+        write!(
+            stream,
+            "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\n\
+             Accept: application/json\r\n{session}Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        )
+        .unwrap();
+        stream
+    };
+    let read = |stream: TcpStream| {
+        let mut reader = BufReader::new(stream);
+        let (mut head, mut body) = (String::new(), String::new());
+        while reader.read_line(&mut head).unwrap() > 2 && !head.ends_with("\r\n\r\n") {}
+        reader.read_to_string(&mut body).unwrap();
+        (head, body)
+    };
+    let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": PROTOCOL_VERSION}});
+    let (head, _) = read(post(None, &init));
+    let session = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("mcp-session-id:").map(|v| v.trim().to_string())).unwrap();
+
+    let call = json!({"name": "run_script", "arguments": {"source": "while (true) {}", "timeout_ms": 20000}});
+    let running = post(Some(&session), &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": call}));
+    let done = AtomicBool::new(false);
+    let started = std::time::Instant::now();
+    let reply = std::thread::scope(|scope| {
+        // Sent until answered: one that lands before the server has the call changes nothing.
+        scope.spawn(|| {
+            let cancel = json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 2}});
+            let mut sent = Vec::new();
+            while !done.load(Ordering::SeqCst) && sent.len() < 20 {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                sent.push(post(Some(&session), &cancel));
+            }
+        });
+        let (_, body) = read(running);
+        done.store(true, Ordering::SeqCst);
+        body
+    });
+    stop.stop();
+    server_thread.join().unwrap().unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(15), "{:?}: {reply}", started.elapsed());
+    let reply: Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+    let body: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(body["error"]["type"], "cancelled", "{body}");
+}
+
 /// #40374 with #39579: Stop in the middle of a dry run goes back to the checkpoint held at its
 /// start, and holds it no longer.
 #[test]
@@ -10944,6 +11026,8 @@ fn bridged_calls_without_document_act_on_the_tab_this_client_turned_to() {
     let targets = Arc::new(Mutex::new(Vec::<Value>::new()));
     let (app, targeted) = (window.clone(), targets.clone());
     let (addr, _seen) = scripted_app(move |req| {
+        // The app goes away during this one: its connection closes with no reply.
+        assert_ne!(req["params"]["action"], "new", "no reply");
         targeted.lock().unwrap().push(req["params"]["document"].clone());
         let mut w = app.lock().unwrap();
         let (open, shown, made) = &mut *w;
@@ -10977,6 +11061,7 @@ fn bridged_calls_without_document_act_on_the_tab_this_client_turned_to() {
                 json!({"ok": true, "result": {"document_id": shown.clone()}})
             }
             (Some("engine.execute"), Some("file.save")) => json!({"ok": true, "result": {"saved": on}}),
+            (Some("ui.documents"), _) => json!({"ok": false, "error": "no design tab at index 9: 2 open (indices start at 0)"}),
             (Some("document.revision"), _) => json!({"ok": true, "result": {"document_id": shown.clone(), "revision": 1}}),
             (Some("document.selection"), _) => json!({"ok": true, "result": {"selection": null, "document_id": on, "revision": 1}}),
             _ => json!({"ok": true, "result": {}}),
@@ -10997,6 +11082,16 @@ fn bridged_calls_without_document_act_on_the_tab_this_client_turned_to() {
 
     // Naming `document` still targets that tab.
     assert_eq!(tool(&mut s, "save", json!({"document": "first"}))["saved"], "first");
+
+    // A refused switch turned to no tab: the client's tab stays its own.
+    let refused = raw_tool(&mut s, "documents", json!({"action": "switch", "index": 9}));
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    assert_eq!(tool(&mut s, "save", json!({}))["saved"], "made-1");
+
+    // With no reply the app may have turned: the client follows the tab shown.
+    let lost = raw_tool(&mut s, "documents", json!({"action": "new"}));
+    assert_eq!(lost["result"]["isError"], true, "{lost}");
+    assert_eq!(tool(&mut s, "save", json!({}))["saved"], "first");
 
     // An open's reply names no tab, and the file may open behind the tab shown: the client
     // follows the tab shown again, as before, rather than guess.
@@ -12019,6 +12114,108 @@ fn conjure_capture_views_cross_section_and_checkpoints() {
     }
     let vol_restored = tool(&mut s, "measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
     assert!((vol_restored - 6000.0).abs() < 1e-2, "restore_checkpoint must restore 30x20x10 box: {vol_restored}");
+}
+
+#[test]
+fn capture_views_forwards_opt_in_labels_and_visibility_overrides() {
+    // 1. Invalid `labels` fails fast at schema validation before looping views.
+    let mut s = conjure_server(false);
+    let _ = call(&mut s, 1, "tools/list", json!({}));
+    let bad = raw_tool(&mut s, "capture_views", json!({"labels": "invalid"}));
+    assert_eq!(bad["error"]["code"], -32602, "{bad}");
+    assert!(bad["error"]["message"].as_str().is_some_and(|t| t.contains("capture_views: `labels`")), "{bad}");
+
+    // 2. Deterministic mock backend verifies forwarding of labels/hide/isolate/opacity,
+    // surfacing of labelled/unlabelled/hidden, null-control omission, and camera restoration.
+    let render_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let render_calls_srv = render_calls.clone();
+    let camera_restores = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let camera_restores_srv = camera_restores.clone();
+    let initial_cam = json!({"eye": [40.0, -30.0, 25.0], "target": [0.0, 0.0, 0.0], "up": [0.0, 0.0, 1.0], "fov": 0.56});
+    let cam_for_srv = initial_cam.clone();
+
+    let (addr, _guard) = scripted_app(move |request| {
+        let method = request["method"].as_str().unwrap_or("");
+        let params = request["params"].clone();
+        if method == "control.capabilities" {
+            return json!({"ok": true, "result": {"screenshot_labels": ["bodies"], "screenshot_shown": ["isolate", "hide", "opacity"]}});
+        }
+        if method == "ui.camera" {
+            if params.as_object().is_some_and(|m| !m.is_empty()) {
+                camera_restores_srv.lock().unwrap().push(params.clone());
+            }
+            return json!({"ok": true, "result": cam_for_srv});
+        }
+        if method == "ui.view" {
+            return json!({"ok": true, "result": {}});
+        }
+        if method == "ui.render" {
+            render_calls_srv.lock().unwrap().push(params.clone());
+            if let Some(path) = params["path"].as_str() {
+                let _ = std::fs::write(path, b"\x89PNG\r\n\x1a\nfake");
+            }
+            let mut res = json!({"renderer": "mock"});
+            if params.get("labels").and_then(Value::as_str) == Some("bodies") {
+                res["labels"] = json!("bodies");
+                res["labelled"] = json!(["BoxA"]);
+                res["unlabelled"] = json!([]);
+                res["hidden"] = json!(["BoxB"]);
+            }
+            return json!({"ok": true, "result": res});
+        }
+        json!({"ok": true, "result": {}})
+    });
+    let remote = crate::Remote::connect_with_token(&addr, Some("0123456789abcdef0123456789abcdef")).unwrap();
+    let mut ms = Server::new(Box::new(remote)).with_options(crate::Options {
+        core_tools: true,
+        conjure: true,
+        conjure_text_only: false,
+        ..Default::default()
+    });
+    let _ = call(&mut ms, 1, "tools/list", json!({}));
+
+    // Null control: omitting overrides produces no label metadata and forwards no override keys.
+    let plain = raw_tool(&mut ms, "capture_views", json!({"views": ["iso"]}));
+    assert_ne!(plain["result"]["isError"], true, "{plain}");
+    let plain_summary: Value = serde_json::from_str(plain["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(plain_summary["views"][0].get("labelled").is_none(), "{plain_summary}");
+
+    // Opt-in overrides forwarded and label metadata surfaced per view.
+    let styled = raw_tool(
+        &mut ms,
+        "capture_views",
+        json!({
+            "views": ["top", "iso"],
+            "labels": "bodies",
+            "isolate": ["BoxA"],
+            "hide": ["BoxB"],
+            "opacity": [{"percent": 25, "bodies": ["BoxA"]}],
+        }),
+    );
+    assert_ne!(styled["result"]["isError"], true, "{styled}");
+    let styled_summary: Value = serde_json::from_str(styled["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(styled_summary["views"][0]["labelled"], json!(["BoxA"]), "{styled_summary}");
+    assert_eq!(styled_summary["views"][0]["hidden"], json!(["BoxB"]), "{styled_summary}");
+    assert_eq!(styled_summary["views"][1]["labelled"], json!(["BoxA"]), "{styled_summary}");
+
+    let calls = render_calls.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert!(
+        calls[0].get("labels").is_none() && calls[0].get("hide").is_none() && calls[0].get("isolate").is_none() && calls[0].get("opacity").is_none()
+    );
+    for c in &calls[1..] {
+        assert_eq!(c["labels"], json!("bodies"), "{c}");
+        assert_eq!(c["isolate"], json!(["BoxA"]), "{c}");
+        assert_eq!(c["hide"], json!(["BoxB"]), "{c}");
+        assert_eq!(c["opacity"], json!([{"percent": 25, "bodies": ["BoxA"]}]), "{c}");
+    }
+    let restores = camera_restores.lock().unwrap();
+    assert_eq!(restores.len(), 2, "{restores:?}");
+    for r in restores.iter() {
+        for key in ["eye", "target", "up", "fov"] {
+            assert_eq!(r[key], initial_cam[key], "{r}");
+        }
+    }
 }
 
 #[test]

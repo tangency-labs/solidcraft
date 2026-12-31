@@ -26,7 +26,7 @@ use solidcraft_kernel_api::record::{Plane, Region2, Seg2, Vec3};
 use solidcraft_kernel_api::{
     BackendError, BackendId, BoolOp, ClassifiedPoint, EdgeExact, Exported, ExtrudeSides, FaceExact, FaceHit, HeldBody, HeldCurve, HeldCurveKind,
     HeldEdge, HeldFace, HeldHistory, HeldKernel, HeldLoop, HeldMass, HeldMesh, HeldPlane, HeldRegion, HeldShell, HeldSplitTool, HeldSurface,
-    HeldTopology, Primitive, StoredBody, UnitNormal, Validity,
+    HeldTopology, KernelForm, Note, Place, PlaceOn, Primitive, StoredBody, UnitNormal, Validity,
 };
 
 /// The probe kernel's name.
@@ -46,14 +46,22 @@ pub struct ProbeBox {
     exports: AtomicUsize,
     /// The history of the operation that made it, when one did ([`HeldBody::history`]).
     history: Option<HeldHistory>,
+    /// What its kernel says about it ([`HeldBody::notes`]).
+    notes: Vec<Note>,
 }
 
 impl ProbeBox {
+    /// This box, with `notes` for the user to read.
+    #[must_use]
+    pub fn noting(self, notes: Vec<Note>) -> ProbeBox {
+        ProbeBox { notes, ..self }
+    }
+
     /// The box from `min` to `max`. `None` unless every coordinate is finite and `min` is below
     /// `max` on each axis.
     pub fn new(min: [f64; 3], max: [f64; 3]) -> Option<ProbeBox> {
         let ok = (0..3).all(|k| min[k].is_finite() && max[k].is_finite() && min[k] < max[k]);
-        ok.then(|| ProbeBox { min, max, exports: AtomicUsize::new(0), history: None })
+        ok.then(|| ProbeBox { min, max, exports: AtomicUsize::new(0), history: None, notes: Vec::new() })
     }
 
     /// How many times the router asked this body for its record ([`HeldBody::export`]).
@@ -229,6 +237,10 @@ impl HeldBody for ProbeBox {
         Some(false)
     }
 
+    fn notes(&self) -> Vec<Note> {
+        self.notes.clone()
+    }
+
     fn topology(&self) -> Option<Result<HeldTopology, BackendError>> {
         let all = edges();
         let edge_of = |p: usize, q: usize| all.iter().position(|e| *e == [p, q] || *e == [q, p]);
@@ -286,6 +298,11 @@ impl HeldBody for ProbeBox {
     fn store(&self) -> Option<Result<StoredBody, BackendError>> {
         let bytes = self.min.iter().chain(&self.max).flat_map(|x| x.to_le_bytes()).collect();
         Some(Ok(StoredBody { version: VERSION.to_owned(), bytes }))
+    }
+
+    fn write_form(&self) -> Option<Result<KernelForm, BackendError>> {
+        let text = self.min.iter().chain(&self.max).map(f64::to_string).collect::<Vec<_>>().join(" ");
+        Some(Ok(KernelForm { kernel: NAME.to_owned(), version: VERSION.to_owned(), text }))
     }
 
     fn face_exact(&self, face: u64) -> Option<Result<FaceExact, BackendError>> {
@@ -538,9 +555,47 @@ fn cut(body: &ProbeBox, k: usize, at: f64) -> Option<[ProbeBox; 2]> {
 #[derive(Debug, Default)]
 pub struct ProbeKernel;
 
+/// The probe kernel with something to say: every box it makes has this note, at one corner.
+#[derive(Debug)]
+pub struct NotingKernel(pub &'static str);
+
+impl HeldKernel for NotingKernel {
+    fn backend(&self) -> BackendId {
+        BackendId(NAME)
+    }
+
+    fn primitive(&self, p: &Primitive) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        let Primitive::Box { a, b } = p else { return None };
+        let at = vec![Place { on: PlaceOn::Made, point: Some(*b), edge: None, face: None }];
+        let made = ProbeBox::new([a.x, a.y, a.z], [b.x, b.y, b.z])?.noting(vec![Note { text: self.0.into(), at }]);
+        Some(Ok(std::sync::Arc::new(made)))
+    }
+}
+
+/// The probe kernel with a fault, for a test of what notices it: every box it makes is this much (mm)
+/// longer along Z than asked for.
+#[derive(Debug)]
+pub struct TallKernel(pub f64);
+
+impl HeldKernel for TallKernel {
+    fn backend(&self) -> BackendId {
+        BackendId(NAME)
+    }
+
+    fn primitive(&self, p: &Primitive) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        let Primitive::Box { a, b } = p else { return None };
+        let made = ProbeBox::new([a.x, a.y, a.z], [b.x, b.y, b.z + self.0])?;
+        Some(Ok(std::sync::Arc::new(made)))
+    }
+}
+
 impl HeldKernel for ProbeKernel {
     fn backend(&self) -> BackendId {
         BackendId(NAME)
+    }
+
+    fn version(&self) -> Option<String> {
+        Some(VERSION.to_owned())
     }
 
     fn primitive(&self, p: &Primitive) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
@@ -576,6 +631,15 @@ impl HeldKernel for ProbeKernel {
         let values: Vec<f64> = stored.bytes.as_chunks::<8>().0.iter().map(|c| f64::from_le_bytes(*c)).collect();
         let body = match values[..] {
             [a, b, c, d, e, f] if stored.bytes.len() == 48 => ProbeBox::new([a, b, c], [d, e, f]),
+            _ => None,
+        };
+        Some(body.map(|b| std::sync::Arc::new(b) as std::sync::Arc<dyn HeldBody>).ok_or_else(|| BackendError::Invalid("not a probe box".into())))
+    }
+
+    fn read_form(&self, form: &KernelForm) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        let values: Option<Vec<f64>> = form.text.split(' ').map(|x| x.parse().ok()).collect();
+        let body = match values.as_deref() {
+            Some(&[a, b, c, d, e, f]) => ProbeBox::new([a, b, c], [d, e, f]),
             _ => None,
         };
         Some(body.map(|b| std::sync::Arc::new(b) as std::sync::Arc<dyn HeldBody>).ok_or_else(|| BackendError::Invalid("not a probe box".into())))

@@ -1993,7 +1993,7 @@ fn clear_failed_design_reads() {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct SelectedConfiguration {
+pub(super) struct SelectedConfiguration {
     /// The source's configuration row, when the link selects one.
     row: Option<u64>,
     identity: Option<u64>,
@@ -2007,7 +2007,7 @@ fn configuration_mismatch(doc: &Document, row: u64) -> &'static str {
     if doc.configs.rows.iter().any(|r| r.id == row) { "was replaced" } else { "was deleted from the source design" }
 }
 
-fn selected_configuration(link: &DesignLink) -> Option<SelectedConfiguration> {
+pub(super) fn selected_configuration(link: &DesignLink) -> Option<SelectedConfiguration> {
     let parameters = LinkParameters::intern(&link.parameters);
     (link.configuration.is_some() || parameters.is_some()).then_some(SelectedConfiguration {
         row: link.configuration,
@@ -3330,6 +3330,8 @@ fn evaluate_parsed_design(
         to_check.retain(|note| !note.contains(super::KEPT_AS_ONE));
     }
     to_check.extend(super::kept_body::settle_linked(&mut part, bytes));
+    // Nothing here compares the part with the model an older build saved in its file.
+    to_check.extend(super::open_saved_model::picks_to_check(&part, None));
     // What to check is said at each read, so an evaluation that says it is not kept.
     if fresh
         && to_check.is_empty()
@@ -5609,7 +5611,7 @@ fn cad_file_refusal(given: &str) -> EngineError {
 }
 
 /// The options a link keeps: none (null) when an importer was given none.
-fn linked_options(options: &Value) -> &Value {
+pub(super) fn linked_options(options: &Value) -> &Value {
     if options.as_object().is_some_and(|o| o.is_empty()) { &Value::Null } else { options }
 }
 
