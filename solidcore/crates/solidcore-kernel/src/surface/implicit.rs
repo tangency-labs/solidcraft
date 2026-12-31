@@ -5549,56 +5549,33 @@ impl AnalyticSupport {
     /// rows, or does not prove to be that cylinder ([`Self::build`], on the form
     /// [`with_straight_rulings`] writes: a sweep's walls come at a raised degree).
     ///
-    /// A cylinder's sweep turns counter-clockwise about its axis, and the axis read off the rows
-    /// runs as the generators do, which can be against the arc: the height interval then comes
-    /// out backwards and nothing is proved. Only then is the same cylinder tried about the
-    /// reversed axis, so a form the first reading proves keeps it.
-    ///
     /// # Errors
     ///
     /// Only an unported path or a stop asked for, from [`Self::build`].
     pub fn short_arc_cylinder(k: &Kernel, form: &BSplineSurface) -> Result<Option<Surface>> {
         let straight = with_straight_rulings(form);
         let form = straight.as_ref().unwrap_or(form);
-        let Some(read) = Self::cylinder_from_rows(form) else {
-            return Ok(None);
-        };
-        for cylinder in [Some(read), read.about_reversed_axis()]
-            .into_iter()
-            .flatten()
-        {
-            match cylinder.build(k, form.copy()) {
-                Ok(cylinder) => return Ok(Some(cylinder)),
-                Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                Err(_) => {}
-            }
+        match Self::cylinder_from_rows(form).map(|a| a.build(k, form.copy())) {
+            Some(Ok(cylinder)) => Ok(Some(cylinder)),
+            Some(Err(e)) if e.is_unported_or_cancelled() => Err(e),
+            _ => Ok(None),
         }
-        Ok(None)
     }
 
-    /// This cylinder with its axis run the other way: the same points, its angles counted in
-    /// the other direction. `None` for another kind.
-    fn about_reversed_axis(&self) -> Option<Self> {
-        let Self::Cylinder { placement, radius } = *self else {
-            return None;
-        };
-        let (origin, x, y) = placement.canonical();
-        Some(Self::Cylinder {
-            placement: Axis2Placement::from_stored(origin, x, -y),
-            radius,
-        })
-    }
-
-    /// [`Self::short_arc_cylinder`]'s numbers, not proved.
+    /// [`Self::short_arc_cylinder`]'s numbers, not proved. A cylinder's sweep turns
+    /// counter-clockwise about its axis, so the axis runs that way about the arc's first leg, which
+    /// can be against the generators.
     fn cylinder_from_rows(form: &BSplineSurface) -> Option<Self> {
         let (net, _, _) = euclidean_net(form).ok()?;
         let first = *net.first()?.first()?;
         let along_u = *net.last()?.first()? - first;
         let along_v = *net.first()?.last()? - first;
         // the generators run one way or the other; read across them no row is an arc
-        [(along_u, along_v), (along_v, along_u)]
+        let leg_v = *net.first()?.get(1)? - first;
+        let leg_u = *net.get(1)?.first()? - first;
+        [(along_u, along_v, leg_v), (along_v, along_u, leg_u)]
             .into_iter()
-            .find_map(|(generator, across)| {
+            .find_map(|(generator, across, leg)| {
                 let axis = generator.unitize().ok()?;
                 let x = (across - axis * across.dot(axis)).unitize().ok()?;
                 let nominal = Self::Cylinder {
@@ -5612,8 +5589,10 @@ impl AnalyticSupport {
                 let (origin, axis) = (placement.origin(), placement.z_axis());
                 let radial = first - origin;
                 let x = (radial - axis * radial.dot(axis)).unitize().ok()?;
+                let y = axis.cross(x);
+                let y = if leg.dot(y) < 0.0 { -y } else { y };
                 Some(Self::Cylinder {
-                    placement: Axis2Placement::from_stored(origin, x, axis.cross(x)),
+                    placement: Axis2Placement::from_stored(origin, x, y),
                     radius,
                 })
             })
@@ -6378,9 +6357,7 @@ mod tests {
 
     /// A cylinder of radius 37 and height 19 over 3 degrees, off the origin, is found whichever
     /// way its arc turns and its generators run, at degree 1 or 3 along them and with u and v
-    /// exchanged. The rows' own reading proves it exactly where the generators run along the
-    /// axis the arc turns counter-clockwise about; the reversed axis takes the rest. Its axis is
-    /// +Z for a counter-clockwise arc and -Z for a clockwise one either way.
+    /// exchanged. Its axis is +Z for a counter-clockwise arc and -Z for a clockwise one either way.
     #[test]
     fn a_short_cylinder_is_found_with_its_generators_against_its_arc() {
         use crate::nurbs::math::CPoint;
@@ -6423,11 +6400,6 @@ mod tests {
                 for (degree, swap) in [(1, false), (1, true), (3, false), (3, true)] {
                     let case = format!("turn {turn}, along {along}, degree {degree}, swap {swap}");
                     let source = form(turn, along, degree, swap, 0.0);
-                    let straight = with_straight_rulings(&source);
-                    let rows = straight.as_ref().unwrap_or(&source);
-                    let read = AnalyticSupport::cylinder_from_rows(rows).unwrap();
-                    let proved = read.build(&k, rows.copy()).is_ok();
-                    assert_eq!(proved, turn * along > 0.0, "{case}");
                     let found = AnalyticSupport::short_arc_cylinder(&k, &source)
                         .unwrap()
                         .unwrap_or_else(|| panic!("{case}: no cylinder"));
