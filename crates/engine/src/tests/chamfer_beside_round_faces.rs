@@ -424,15 +424,16 @@ fn a_chamfer_longer_than_the_round_face_beside_it_is_refused() {
 /// #41301: a chamfer as wide as the whole round face, its size typed to two decimals, so that it ends
 /// 0.0035 mm past that face on the flat the face runs into, is built, within a thousandth of the
 /// volume asked: 0.73.0 built it so. On a second block of that kind 0.73.0 took off 6.7 times the
-/// chamfer asked, 0.0037 mm past the face; that one is refused. The volume asked is the triangle
-/// between the edge and the chamfer's ends, on the bottom and on the next flat, and the bulge.
+/// chamfer asked, 0.0037 mm past the face, and later it was refused; it is built like the first since
+/// #45289. The volume asked is the triangle between the edge and the chamfer's ends, on the bottom
+/// and on the next flat, and the bulge.
 #[test]
-fn a_chamfer_a_hair_wider_than_a_round_face_is_built_where_it_was_right() {
+fn a_chamfer_a_hair_wider_than_a_round_face_is_built_at_the_size_asked() {
     // the edge, the side the round face runs into, where, the block's height and length, a point on the
     // round face, and the chamfer's distances along that face and along the bottom
-    for (edge, side, end, top, long, through, sizes, right) in [
-        (21.895168465f64, 26.761854854f64, 9.345279338f64, 16.506266658, 10.12, [25.472283276, 4.077004423], [10.54f64, 4.14], true),
-        (30.435852059, 35.109306794, 10.547313395, 30.545545106, 34.13, [33.888617714, 4.779146463], [11.54, 2.23], false),
+    for (edge, side, end, top, long, through, sizes) in [
+        (21.895168465f64, 26.761854854f64, 9.345279338f64, 16.506266658, 10.12, [25.472283276, 4.077004423], [10.54f64, 4.14]),
+        (30.435852059, 35.109306794, 10.547313395, 30.545545106, 34.13, [33.888617714, 4.779146463], [11.54, 2.23]),
     ] {
         let mut s = Session::default();
         run(&mut s, "sketch.create", json!({"name": "S", "plane": "XY"}));
@@ -442,14 +443,7 @@ fn a_chamfer_a_hair_wider_than_a_round_face_is_built_where_it_was_right() {
         run(&mut s, "solid.extrude", json!({"sketch": "S", "profiles": "all", "distance": long, "operation": "new", "body_name": "P"}));
         let before = volume(&mut s);
         let asked = json!({"edges": [[edge, 0, long / 2.0]], "distance": sizes[0], "distance2": sizes[1]});
-        let made = s.execute("solid.chamfer", &asked);
-        if !right {
-            let said = made.unwrap_err().to_string();
-            assert!(said.contains("does not come out at the size asked"), "{said}");
-            assert!((volume(&mut s) - before).abs() < 1e-9, "the part is as it was");
-            continue;
-        }
-        made.unwrap();
+        run(&mut s, "solid.chamfer", asked);
         // the round face is tangent to the side at its end: its radius from its two ends
         let over = side - edge;
         let (r, width) = ((over * over + end * end) / (2.0 * over), (over * over + end * end).sqrt());
