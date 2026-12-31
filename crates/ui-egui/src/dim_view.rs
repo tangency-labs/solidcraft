@@ -1052,17 +1052,20 @@ fn editor_expression(app: &SolveApp, sketch: Option<u64>, param: &str) -> Option
     Some(saved_reading(doc, param, expr))
 }
 
-/// A length saved with no unit is in millimetres, but Enter reads the box in the design's unit:
-/// where that would change the value, the box says mm.
+/// A length saved with no unit is in its parameter's unit, but Enter reads the box in the design's
+/// unit: where that could change the value, the box says which unit it is.
 fn saved_reading(doc: &solidcraft_engine::doc::Document, param: &str, expr: &str) -> String {
     use solidcraft_engine::doc::expr::{Kind, is_literal, unit_info};
-    let length = doc.param(param).and_then(|p| unit_info(&p.unit)).is_some_and(|(k, _)| k == Kind::Length);
-    if !length || crate::length_input::expression(doc, expr, Kind::Length) == expr.trim() {
-        expr.to_string()
-    } else if is_literal(expr) {
-        crate::length_input::stored(doc, expr)
-    } else {
-        format!("({}) * 1 mm", expr.trim())
+    let saved = doc.param(param).map(|p| p.unit.trim()).filter(|u| unit_info(u).is_some_and(|(k, _)| k == Kind::Length));
+    match saved {
+        Some(unit) if crate::length_input::expression(doc, expr, Kind::Length) != expr.trim() => {
+            if is_literal(expr) {
+                format!("{} {unit}", expr.trim())
+            } else {
+                format!("({}) * 1 {unit}", expr.trim())
+            }
+        }
+        _ => expr.to_string(),
     }
 }
 

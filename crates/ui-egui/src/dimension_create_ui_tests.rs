@@ -7095,15 +7095,18 @@ fn the_dimension_tool_offers_the_naming_options_in_the_sketch_panel() {
 }
 
 /// A value typed in a millimetre design is saved as a bare number. After a change to inches,
-/// opening it and pressing Enter keeps its size.
+/// opening it and pressing Enter keeps its size, also when the dimension has a unit of its own.
 #[test]
 fn enter_on_a_saved_millimetre_value_keeps_its_size_in_an_inch_design() {
-    for (typed, mm) in [("20", 20.0), ("12 + 8", 20.0)] {
+    for (typed, unit, mm) in [("20", None, 20.0), ("12 + 8", None, 20.0), ("2", Some("cm"), 20.0)] {
         let mut h = line([20., 0.]);
         place(&mut h, &[[10., 0.]], [10., 8.]);
         type_value(&mut h, typed);
         h.step(&json!({"key":"Enter"})).unwrap();
         assert_eq!(h.app.session.doc.param("d1").unwrap().expr, typed, "{:?}", h.app.status);
+        if let Some(unit) = unit {
+            h.app.run("parameters.change", json!({"name":"d1","expression":typed,"unit":unit})).unwrap();
+        }
         h.app.run("document.units", json!({"units":"in"})).unwrap();
         h.frames(4);
         let at = crate::dim_view::text_at("d1").expect("drawn");
@@ -7111,6 +7114,7 @@ fn enter_on_a_saved_millimetre_value_keeps_its_size_in_an_inch_design() {
         h.frames(4);
         h.step(&json!({"key":"Enter"})).unwrap();
         h.frames(4);
+        assert!(!crate::dim_view::editing(), "{typed}: the value is taken, {:?}", h.app.status);
         let doc = &h.app.session.doc;
         let value = doc.eval("d1", solidcraft_engine::doc::expr::Kind::Length).unwrap();
         assert!((value - mm).abs() < 1e-9, "{typed}: {value} mm, saved as `{}`", doc.param("d1").unwrap().expr);
