@@ -901,9 +901,9 @@ pub(crate) fn constraint(app: &SolveApp, d: &Dialog) -> MoveConstraint {
     };
     let doc_ptr = std::sync::Arc::as_ptr(&app.session.doc) as usize;
     let revision = app.session.revision;
-    if let Some(cached) = CONSTRAINT_CACHE.with(|c| {
-        c.borrow().as_ref().filter(|e| e.doc_ptr == doc_ptr && e.revision == revision && e.key == key).map(|e| e.result.clone())
-    }) {
+    if let Some(cached) = CONSTRAINT_CACHE
+        .with(|c| c.borrow().as_ref().filter(|e| e.doc_ptr == doc_ptr && e.revision == revision && e.key == key).map(|e| e.result.clone()))
+    {
         return cached;
     }
     let result = match &key {
