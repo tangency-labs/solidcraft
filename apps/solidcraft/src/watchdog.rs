@@ -175,7 +175,9 @@ fn now_millis() -> u64 {
 /// Whether this launch should be watched: not with `SOLIDCRAFT_WATCHDOG=0`, nor for a launch
 /// that only prints something or is a helper, nor with the control channel unless `1` asks.
 pub fn wanted(args: &[OsString], mode: Option<&str>, control_env: bool) -> bool {
-    let info = args.iter().any(|a| matches!(a.to_str(), Some("--version" | "-V" | "--help" | "-h" | "--crash-log" | "--gpu-probe" | WATCH_ARG)));
+    let info = args.iter().any(|a| {
+        matches!(a.to_str(), Some("--version" | "-V" | "--help" | "-h" | "--crash-log" | "--gpu-probe" | crate::second_build::ARG | WATCH_ARG))
+    });
     match mode.map(str::trim) {
         Some("0") => false,
         Some("1") => !info,

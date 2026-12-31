@@ -4247,6 +4247,7 @@ fn a_design_moves_to_the_designs_kernel_once_idle_with_nothing_selected() {
         solidcraft_engine::kernel::held_kernel::with_for_designs(kernel, || read.execute("doc.open", &json!({"path": path}))).unwrap();
         read
     };
+    solidcraft_engine::kernel_trial_apart::build_designs_apart(solidcraft_engine::kernel_trial_apart::on_a_thread_for_tests());
     let mut w = Win::new();
     w.app.home.open = false;
     w.app.session.replace_design(read(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel)));

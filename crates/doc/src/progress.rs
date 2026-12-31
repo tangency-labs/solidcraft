@@ -114,6 +114,11 @@ impl Progress {
     pub fn features(&self) -> (usize, usize) {
         (self.done.load(Ordering::Relaxed), self.total.load(Ordering::Relaxed))
     }
+    /// Say how far an evaluation is that runs in another process.
+    pub fn set_features(&self, done: usize, total: usize) {
+        self.done.store(done, Ordering::Relaxed);
+        self.total.store(total, Ordering::Relaxed);
+    }
     /// Ask the watched evaluation to offer the model as far as it is built, now and then.
     pub fn want_partial(&self) {
         self.partial_wanted.store(true, Ordering::Relaxed);

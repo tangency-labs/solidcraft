@@ -7074,6 +7074,7 @@ dependencies = [
  "solidcraft-engine",
  "solidcraft-engine-app",
  "solidcraft-gpu",
+ "solidcraft-kernel-probe",
  "solidcraft-look",
  "solidcraft-mcp",
  "solidcraft-space-mouse",

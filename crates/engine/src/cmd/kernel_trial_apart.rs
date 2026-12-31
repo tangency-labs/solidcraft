@@ -1,0 +1,262 @@
+//! The second build of [`super::kernel_trial`] runs in a process of its own: what it takes of memory
+//! goes back to the system with it, and nothing it does can end the window's. The window's program starts
+//! itself again for it ([`build_designs_apart`]), and the two talk over that process's input and output
+//! alone: no file is written, and nothing of the design stands in the command line.
+//!
+//! Each message is a letter, a length and that many bytes. The window sends what is asked ([`ASKED`]) and
+//! the design without its bodies ([`DESIGN`]). The answer is how far the build is ([`PROGRESS`], any number
+//! of times), then one of [`BUILT`], [`CANT`] and [`NOTHING`]. The window keeps its end open until it has the
+//! answer: once that closes, the window let the build go or is gone itself, and the process ends.
+
+use std::io::{self, Read, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use solidcraft_doc::kernel_stamp::{Finding, RunsOn};
+use solidcraft_doc::progress::{Progress, watch};
+use solidcraft_doc::{Document, Model};
+use solidcraft_kernel::Validation;
+use solidcraft_kernel::held_kernel::WorkKernel;
+
+use super::open_on_kernel::failing;
+use crate::Session;
+
+const ASKED: u8 = b'A';
+const DESIGN: u8 = b'D';
+const PROGRESS: u8 = b'P';
+/// Whether building the design changed what it stores, then the design with its bodies.
+const BUILT: u8 = b'B';
+/// The steps the kernel can't build.
+const CANT: u8 = b'C';
+/// Why there is no answer.
+const NOTHING: u8 = b'N';
+
+/// How often the process says how far it is.
+const SAID_EVERY: Duration = Duration::from_millis(250);
+
+/// A process under way.
+pub struct Apart {
+    pub input: Box<dyn Write + Send>,
+    pub output: Box<dyn Read + Send>,
+    /// Ends it without waiting for that.
+    pub end: Arc<dyn Fn() + Send + Sync>,
+    /// Ends it and waits for that, once dropped.
+    pub held: Box<dyn Send>,
+}
+
+/// Starts the process that answers [`answer`] for the kernel given.
+pub type StartApart = dyn Fn(&WorkKernel) -> io::Result<Apart> + Send + Sync;
+
+static START: RwLock<Option<Arc<StartApart>>> = RwLock::new(None);
+
+/// For a program with a window, at its start: the process its second builds run in. A program that names
+/// none makes no second build.
+pub fn build_designs_apart(start: Arc<StartApart>) {
+    *START.write().unwrap_or_else(PoisonError::into_inner) = Some(start);
+}
+
+pub(super) fn starter() -> Option<Arc<StartApart>> {
+    let named = START.read().unwrap_or_else(PoisonError::into_inner).clone();
+    #[cfg(test)]
+    let named = named.or_else(|| Some(on_a_thread_for_tests()));
+    named
+}
+
+/// What the build is to be told beside the design.
+#[derive(Serialize, Deserialize)]
+struct Ask {
+    kernel: String,
+    version: Option<String>,
+    validation: Validation,
+    heals: bool,
+    /// The steps that fail on solidcore too: no reason to leave the kernel.
+    failing: Vec<u64>,
+}
+
+/// What came of it.
+pub(super) enum Answer {
+    Built { doc: Option<Document>, model: Model },
+    Cant(Vec<Finding>),
+}
+
+fn send(to: &mut impl Write, what: u8, parts: &[&[u8]]) -> io::Result<()> {
+    let length: usize = parts.iter().map(|part| part.len()).sum();
+    to.write_all(&[what])?;
+    to.write_all(&(length as u64).to_le_bytes())?;
+    for part in parts {
+        to.write_all(part)?;
+    }
+    to.flush()
+}
+
+fn receive(from: &mut impl Read) -> io::Result<(u8, Vec<u8>)> {
+    let (mut what, mut length) = ([0u8; 1], [0u8; 8]);
+    from.read_exact(&mut what)?;
+    from.read_exact(&mut length)?;
+    let length = u64::from_le_bytes(length);
+    if length > solidcraft_io::limits::max_design_bytes() as u64 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "a message longer than a design may be"));
+    }
+    let mut bytes = Vec::new();
+    from.take(length).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != length {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok((what[0], bytes))
+}
+
+fn invalid(why: impl ToString) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, why.to_string())
+}
+
+/// Builds `design` on `kernel` in the process `start` starts, which ends with `watched` cancelled.
+/// `here` is what solidcore builds of it.
+///
+/// # Errors
+/// Why there is no answer: the process fell over or was ended, or the model can't be handed back.
+pub(super) fn built(
+    start: &StartApart,
+    kernel: &WorkKernel,
+    design: &Document,
+    here: &Model,
+    validation: Validation,
+    watched: &Progress,
+) -> io::Result<Answer> {
+    let ask = Ask {
+        kernel: kernel.name().to_owned(),
+        version: kernel.version(),
+        validation,
+        heals: solidcraft_kernel::heals_tolerance_defects(),
+        failing: failing(here).into_iter().map(|step| step.feature).collect(),
+    };
+    let (ask, given) = (serde_json::to_vec(&ask)?, solidcraft_io::write_design_container_as_is(design).map_err(invalid)?);
+    let Apart { mut input, mut output, end, held } = start(kernel)?;
+    if let Some(watch) = solidcraft_kernel::watch::current() {
+        watch.on_cancel(&end);
+    }
+    let answer = (|| -> io::Result<(u8, Vec<u8>)> {
+        send(&mut input, ASKED, &[&ask])?;
+        send(&mut input, DESIGN, &[&given])?;
+        drop(given);
+        loop {
+            match receive(&mut output)? {
+                (PROGRESS, said) => {
+                    let (done, total) = serde_json::from_slice(&said)?;
+                    watched.set_features(done, total);
+                }
+                answer => return Ok(answer),
+            }
+        }
+    })();
+    // Its memory goes back before the bodies are read here.
+    drop((input, output, held));
+    match answer? {
+        (BUILT, said) => read_built(kernel, design, validation, &said),
+        (CANT, said) => Ok(Answer::Cant(serde_json::from_slice(&said)?)),
+        (NOTHING, why) => Err(io::Error::other(String::from_utf8_lossy(&why))),
+        (what, _) => Err(invalid(format!("an unknown message {what}"))),
+    }
+}
+
+fn read_built(kernel: &WorkKernel, design: &Document, validation: Validation, said: &[u8]) -> io::Result<Answer> {
+    let (changed, container) = said.split_first().ok_or(io::ErrorKind::UnexpectedEof)?;
+    let on = RunsOn::only(kernel.clone());
+    on.clone().run(|| {
+        let (doc, saved) = solidcraft_io::read_design_with_model(container).map_err(invalid)?;
+        let saved = saved.ok_or_else(|| invalid("the design came back without its bodies"))?;
+        let doc = Document { runs_on: on, ..if *changed == 0 { design.clone() } else { doc } };
+        let model = Model::adopt(&doc, &saved).map_err(invalid)?;
+        if model.validation() != validation || model.heals() != solidcraft_kernel::heals_tolerance_defects() {
+            return Err(invalid("the design was built with other settings"));
+        }
+        Ok(Answer::Built { doc: (*changed != 0).then_some(doc), model })
+    })
+}
+
+/// For the process: builds the design `input` gives on `kernel`, the designs' own, and says on `output`
+/// what came of it. `asked` is given the input once the design is read, to find out that the window is gone.
+///
+/// # Errors
+/// The window is gone, or asks what this program doesn't understand.
+pub fn answer<R: Read>(
+    mut input: R,
+    output: impl Write + Send,
+    kernel: Option<WorkKernel>,
+    progress: Arc<Progress>,
+    asked: impl FnOnce(R),
+) -> io::Result<()> {
+    let (ASKED, ask) = receive(&mut input)? else { return Err(invalid("nothing was asked")) };
+    let (DESIGN, design) = receive(&mut input)? else { return Err(invalid("no design was given")) };
+    asked(input);
+    let ask: Ask = serde_json::from_slice(&ask)?;
+    let output = Mutex::new(output);
+    let say = |what: u8, parts: &[&[u8]]| send(&mut *output.lock().unwrap_or_else(PoisonError::into_inner), what, parts);
+    let Some(kernel) = kernel.filter(|kernel| kernel.name() == ask.kernel && kernel.version() == ask.version) else {
+        return say(NOTHING, &[b"this program has another kernel for designs"]);
+    };
+    let (over, ended) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        let (say, progress) = (&say, &progress);
+        scope.spawn(move || {
+            let mut last = (0, 0);
+            while ended.recv_timeout(SAID_EVERY) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                let now = progress.features();
+                if now != last {
+                    last = now;
+                    let _ = serde_json::to_vec(&now).map(|now| say(PROGRESS, &[&now]));
+                }
+            }
+        });
+        let build = || solidcraft_kernel::alone(|| watch(progress.clone(), || build(&kernel, &ask, &design)));
+        let end = catch_unwind(AssertUnwindSafe(build)).unwrap_or_else(|_| Err("the build fell over".into()));
+        drop(over);
+        match end {
+            Ok(Made::Built { changed, container }) => say(BUILT, &[&[u8::from(changed)], &container]),
+            Ok(Made::Cant(steps)) => say(CANT, &[&serde_json::to_vec(&steps)?]),
+            Err(why) => say(NOTHING, &[why.as_bytes()]),
+        }
+    })
+}
+
+enum Made {
+    Built { changed: bool, container: Vec<u8> },
+    Cant(Vec<Finding>),
+}
+
+fn build(kernel: &WorkKernel, ask: &Ask, design: &[u8]) -> Result<Made, String> {
+    if solidcraft_kernel::heals_tolerance_defects() != ask.heals {
+        solidcraft_kernel::set_heals_tolerance_defects(ask.heals);
+    }
+    let on = RunsOn::only(kernel.clone());
+    on.clone().run(|| {
+        let read = solidcraft_io::read_design(design).map_err(|e| e.to_string())?;
+        let design = Document { runs_on: on, ..read };
+        let mut there = Session::opened_validating(design.clone(), None, ask.validation);
+        let mut steps = failing(&there.model);
+        steps.retain(|step| !ask.failing.contains(&step.feature));
+        if !steps.is_empty() {
+            return Ok(Made::Cant(steps));
+        }
+        // The first asking waits for the checks of its imports; one that healed a part changes the model.
+        let saved = there.model.saved(&there.doc).or_else(|| there.settle_import_checks().then(|| there.model.saved(&there.doc)).flatten());
+        let saved = saved.ok_or("the model can't be handed over")?;
+        let compression = solidcraft_io::DesignCompression::Fast;
+        let container = solidcraft_io::write_design_container_with_cache(&there.doc, compression, None, Some(&saved)).map_err(|e| e.to_string())?;
+        Ok(Made::Built { changed: *there.doc != design, container })
+    })
+}
+
+/// For the tests of a window: the build on a thread of this process, over pipes, as the tests' kernels
+/// are known in this process alone.
+#[doc(hidden)]
+pub fn on_a_thread_for_tests() -> Arc<StartApart> {
+    Arc::new(|kernel| {
+        let ((asked, input), (output, said)) = (io::pipe()?, io::pipe()?);
+        let progress = Arc::new(Progress::default());
+        let (kernel, watched) = (kernel.clone(), progress.clone());
+        solidcraft_kernel::kernel_thread("kernel-trial-apart").spawn(move || answer(asked, said, Some(kernel), watched, drop))?;
+        Ok(Apart { input: Box::new(input), output: Box::new(output), end: Arc::new(move || progress.cancel()), held: Box::new(()) })
+    })
+}

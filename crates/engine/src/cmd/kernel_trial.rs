@@ -3,7 +3,8 @@
 //! shape, the designs' kernel builds it as it is then, beside the window: a design somebody only looks
 //! at costs nothing. Comes it out there as it is, the design moves to that kernel; else it stays on solidcore and
 //! says why ([`solidcraft_doc::kernel_stamp::RunsOn::instead_of`]). Nothing waits for it: not the window,
-//! not an edit, and not a save, which saves the design as it runs then. The build keeps to one thread
+//! not an edit, and not a save, which saves the design as it runs then. The build has a process of its own
+//! ([`super::kernel_trial_apart`]), keeps to one thread
 //! ([`solidcraft_kernel::alone`]) and gives way to what the person has built ([`Session::rest_kernel_trial`]).
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -12,12 +13,13 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use solidcraft_doc::display_quality::DisplayQuality;
-use solidcraft_doc::kernel_stamp::RunsOn;
+use solidcraft_doc::kernel_stamp::{InsteadOf, RunsOn};
 use solidcraft_doc::progress::{Progress, watch};
 use solidcraft_doc::{Document, Model, ModelState};
 use solidcraft_kernel::held_kernel::WorkKernel;
 
 use super::kernel_answers::{Asked, Built};
+use super::kernel_trial_apart::{self as apart, Answer, StartApart};
 use super::open_on_kernel::instead_of_moving;
 use super::open_saved_model::{edited, taken_ahead};
 use crate::Session;
@@ -38,6 +40,8 @@ pub(crate) struct KernelTrial {
     since: web_time::Instant,
     /// The build under way; `None` until the window is idle.
     build: Option<Build>,
+    /// The design there was not enough free memory to build: tried again once it is changed.
+    too_large: Option<Arc<Document>>,
 }
 
 struct Build {
@@ -77,7 +81,7 @@ impl Drop for Build {
 impl KernelTrial {
     pub(super) fn on(kernel: WorkKernel, s: &Session) -> KernelTrial {
         let (opened, shapes) = (s.doc.clone(), s.model.state());
-        KernelTrial { kernel, seen: opened.clone(), opened, shapes, altered: false, since: web_time::Instant::now(), build: None }
+        KernelTrial { kernel, seen: opened.clone(), opened, shapes, altered: false, since: web_time::Instant::now(), build: None, too_large: None }
     }
 
     /// Whether the person altered a shape since the design was opened: a body more or less, or another
@@ -115,6 +119,7 @@ impl Build {
                 (self.1)();
             }
         }
+        let start = apart::starter()?;
         let (progress, over) = (Arc::new(Progress::default()), Arc::new(AtomicBool::new(false)));
         let (send, outcome) = std::sync::mpsc::channel();
         let (watched, kernel, of, here, validation) = (progress.clone(), trial.kernel.clone(), s.doc.clone(), s.model.clone(), s.validation());
@@ -128,7 +133,7 @@ impl Build {
                 return;
             }
             let running = watched.clone();
-            let end = watch(running, || outcome_of(&kernel, Built(&opened, &shapes), &of, &here, validation, quality, &watched));
+            let end = watch(running, || outcome_of(&*start, &kernel, Built(&opened, &shapes), &of, &here, validation, quality, &watched));
             if let Some(end) = end.filter(|_| !watched.is_cancelled()) {
                 // The window let the build go: nobody asks.
                 let _ = send.send(end);
@@ -168,6 +173,16 @@ impl Build {
     }
 }
 
+/// Whether twice what a build of a design with the bodies of `state` takes at its most fits into the
+/// `free` memory; not where nobody knows how much is free. A build takes what the program takes by
+/// itself, and [`TIMES_THE_BODIES`] what the bodies it ends with do.
+fn room_for(state: &ModelState, free: Option<u64>) -> bool {
+    const THE_PROGRAM: u64 = 256 << 20;
+    const TIMES_THE_BODIES: u64 = 8;
+    let takes = (state.retained_bytes() as u64).saturating_mul(TIMES_THE_BODIES).saturating_add(THE_PROGRAM);
+    free.is_some_and(|free| free >= takes.saturating_mul(2))
+}
+
 type Job = Box<dyn FnOnce() + Send>;
 
 /// Runs `job` on the one thread these builds share, after those asked for before it: two windows never
@@ -192,7 +207,9 @@ fn beside(job: Job) -> Result<(), String> {
 
 /// What becomes of `of`, which the window shows on solidcore as `here`, built on `kernel`; `None` where
 /// it was stopped. What an earlier build found of the design as it was `opened` is not found again.
+#[allow(clippy::too_many_arguments)]
 fn outcome_of(
+    start: &StartApart,
     kernel: &WorkKernel,
     opened: Built<'_>,
     of: &Document,
@@ -206,21 +223,30 @@ fn outcome_of(
     if let Some(instead) = asked.known() {
         return Some(Outcome::Stays(RunsOn::solidcore_instead(instead)));
     }
+    let answer = apart::built(start, kernel, of, here, validation, watched);
+    if watched.is_cancelled() {
+        return None;
+    }
     let on = RunsOn::only(kernel.clone());
-    let end = on.clone().run(|| {
-        let design = Document { runs_on: on, ..of.clone() };
-        let there = Session::opened_validating(design.clone(), None, validation);
-        if watched.is_cancelled() {
-            return None;
+    let end = match answer {
+        Err(why) => {
+            log::warn!("the design's build on {} beside the window gave no answer: {why}", kernel.name());
+            None
         }
-        if let Some(stays) = instead_of_moving(kernel, &there, here) {
-            return Some(Outcome::Stays(stays));
+        Ok(Answer::Cant(steps)) => {
+            let instead = InsteadOf { kernel: kernel.name(), version: kernel.version(), known: false, steps, bodies: Vec::new() };
+            Some(Outcome::Stays(RunsOn::solidcore_instead(instead)))
         }
-        let ahead = taken_ahead(there.doc.clone(), &there.model);
-        ahead.as_ref().unwrap_or(&there.model).state().warm_display_at(quality, || !watched.is_cancelled());
-        let doc = (*there.doc != design).then(|| (*there.doc).clone());
-        Some(Outcome::Moves(Box::new(Moved { doc, model: there.model.clone(), ahead })))
-    });
+        Ok(Answer::Built { doc, model }) => on.clone().run(|| {
+            let there = Arc::new(doc.clone().unwrap_or_else(|| Document { runs_on: on, ..of.clone() }));
+            if let Some(stays) = instead_of_moving(kernel, &there, &model, here) {
+                return Some(Outcome::Stays(stays));
+            }
+            let ahead = taken_ahead(there, &model);
+            ahead.as_ref().unwrap_or(&model).state().warm_display_at(quality, || !watched.is_cancelled());
+            Some(Outcome::Moves(Box::new(Moved { doc, model, ahead })))
+        }),
+    };
     // Not in the run above: the cache keeps its entries by the kernel the thread runs on, and they are
     // looked for on solidcore.
     if let Some(Outcome::Stays(stays)) = &end
@@ -301,6 +327,16 @@ impl Session {
             return altered;
         }
         if trial.build.is_none() {
+            if trial.too_large.as_ref().is_some_and(|doc| Arc::ptr_eq(doc, &self.doc)) {
+                self.kernel_trial = Some(trial);
+                return false;
+            }
+            if !room_for(&self.model.state(), solidcraft_kernel::available_memory_bytes()) {
+                log::info!("the design is not built on its kernel beside the window: too little memory is free");
+                trial.too_large = Some(self.doc.clone());
+                self.kernel_trial = Some(trial);
+                return false;
+            }
             trial.build = Build::start(&trial, self, quality, wake);
             if trial.build.is_none() {
                 return false;

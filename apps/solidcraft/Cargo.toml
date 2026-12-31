@@ -201,5 +201,6 @@ smed-client = { workspace = true }
 # solidcraft_engine_app::install() first.
 
 # Protocol-to-UI regression coverage belongs in the app, above both layer-five crates.
+solidcraft-kernel-probe = { workspace = true }
 solidcraft-mcp = { workspace = true }
 solidcraft-ui-kit = { workspace = true, features = ["test-support"] }
