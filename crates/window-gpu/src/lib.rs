@@ -6,6 +6,7 @@
 //! window's frame rate (#9118), and the blur behind panels, which composes the frame itself
 //! (#8876). [`painter::Painter`] is egui-wgpu 0.37's painter with those (and two small fixes, its
 //! docs list them), and [`runner`] runs the windows on it, in every graphics mode of the desktop app.
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub use egui_wgpu;
 pub use egui_wgpu::wgpu;

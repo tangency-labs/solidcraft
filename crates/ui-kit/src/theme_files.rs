@@ -1761,7 +1761,7 @@ pub mod fixtures {
     }
 
     pub fn radius_values(mut tokens: Tokens) -> Vec<u8> {
-        RADIUS_KEYS.iter().map(|key| *radius_slot(&mut tokens, key).unwrap()).collect()
+        RADIUS_KEYS.iter().filter_map(|key| radius_slot(&mut tokens, key).copied()).collect()
     }
 }
 

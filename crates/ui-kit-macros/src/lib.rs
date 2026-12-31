@@ -15,6 +15,7 @@
 //! A generic parameter is pinned with `#[plugin(T = f64)]`. There is nothing else to write: the
 //! props, their schema and the docs come from the parameter names, the kit's own types and the
 //! function's doc comment.
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 use proc_macro::TokenStream;
 use proc_macro2::Span;

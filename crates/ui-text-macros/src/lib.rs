@@ -30,6 +30,7 @@
 //! With the place goes the fingerprint of the ids it was counted in
 //! (`solidcraft_ui_text::numbered::fingerprint`, computed here by a copy of it: this crate
 //! depends on no other of the workspace), so a table made for another list of ids refuses it.
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

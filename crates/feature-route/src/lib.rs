@@ -1,5 +1,6 @@
 //! Measurements on the anchors of SolidCraft cable and hose routes. The engine places the
 //! anchors and checks against parts; this crate computes only on the placed points.
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 use cad_geom::det::DetMath;
 

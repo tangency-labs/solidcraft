@@ -7,6 +7,7 @@
 //! `en` and is the fallback for a message a translation lacks. With nothing installed (or no `en`
 //! catalog among them) every id reads as itself, the language is `en` and no other language is
 //! supported.
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 use std::borrow::Cow;
 use std::cell::Cell;

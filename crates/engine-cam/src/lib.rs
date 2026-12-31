@@ -7,6 +7,7 @@
 //! cam feature crate (`solidcraft_feature_cam`). This command validates parameters, runs its planner,
 //! builds the exact closed spline sketch atomically, optionally extrudes and bores the solid, and
 //! returns the kinematic and B-rep measurement report.
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 use serde_json::{Value, json};
 use solidcraft_feature_cam::{

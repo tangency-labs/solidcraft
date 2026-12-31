@@ -19,6 +19,7 @@
 //!
 //! Steps are JSON-level (the file's shape) and return the app's own error type; every error this
 //! crate makes is a [`FormatError`], which the app's error type takes `From`.
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 use serde_json::Value;
 

@@ -4,6 +4,7 @@
 //! a program that forgets the call fails at once instead of quietly running without those
 //! commands. Test binaries get the call for free: a crate that lists this one under
 //! `[dev-dependencies]` with the `test-support` feature has [`install`] run when the binary loads.
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 use solidcraft_engine::doc::{Document, SavedModel};
 use solidcraft_engine::{CommandSpec, Session};

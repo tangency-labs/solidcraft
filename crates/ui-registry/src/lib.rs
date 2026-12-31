@@ -5,6 +5,7 @@
 //! frame loop calls [`clear_handles`] as each frame starts. The registry holds no app types, so
 //! any UI component can publish without depending on the app. It is per thread, and lookups
 //! search from the end: when a name is published more than once in a frame, the latest wins.
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 use std::cell::RefCell;
 use std::sync::Arc;

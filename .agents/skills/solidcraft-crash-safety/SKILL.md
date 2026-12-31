@@ -8,10 +8,11 @@ description: "Use when writing or reviewing non-test Rust in SolidCraft, handlin
 People trust SolidCraft with their designs. This outranks feature work.
 
 ## In non-test code
-- No `unwrap()`, `expect()`, `panic!`, `unreachable!`, `todo!` or `unimplemented!`. Every production crate root carries `#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]`; `cargo xtask ci` runs clippy with `-D warnings`.
-- No `unsafe` (`unsafe_code = "forbid"`). The exceptions, in the app crate and in `crates/threedx-client` (which deny it instead), have no safe API:
-  - macOS only: `crates/threedx-client/src/macos.rs` (loads the 3Dconnexion driver's client framework at run time and calls through its function pointers), two functions in `apps/solidcraft/src/open_documents.rs` (macOS hands Finder files only to an Objective-C method), and `apps/solidcraft/src/native_crash_macos.rs` (the signal handler that records crashes inside native code, as `native_crash.rs` does on Windows)
-  - Windows only: `apps/solidcraft/src/native_crash.rs` (the exception filter that records crashes inside native code such as graphics drivers), `apps/solidcraft/src/native_frame.rs` (the window procedure that answers the resize-border hit test of the window without OS decorations, and gives its class the icon the taskbar falls back on) and `apps/solidcraft/src/space_mouse/windows_hid.rs` (asks Plug and Play which HID interfaces are 3D mice, so no other device is sent anything)
+- No `unwrap()`, `expect()`, `panic!`, `unreachable!`, `todo!` or `unimplemented!`. Every crate in `crates/` has the `#![deny(clippy::unwrap_used, ...)]` line for these six in `src/lib.rs`; copy it into a new crate. `cargo xtask layers` checks the line and `cargo xtask ci` runs clippy with `-D warnings`.
+- No `unsafe` (`unsafe_code = "forbid"`). The exceptions have no safe API; the module or its crate's Cargo.toml says why, and the crate denies `unsafe_code` instead:
+  - macOS: `crates/threedx-client/src/macos.rs`, `crates/bookmarks/src/macos.rs`, `apps/solidcraft-quicklook`, and in `apps/solidcraft/src` `open_documents.rs` (two functions), `native_crash_macos.rs`, `native_titlebar_macos.rs`
+  - Windows, in `apps/solidcraft/src`: `native_crash.rs`, `native_frame.rs`, `cli_close.rs`, `cli_console.rs`, `local_zone.rs`, `space_mouse/windows_hid.rs`
+  - tests only: `crates/engine-app/src/lib.rs` (`test-support` runs `install` when a test binary loads)
 - Errors are `Result<T, E>` through the crate's error type and `?`. An unfinished feature returns an error ("not supported yet: ..."); it never panics.
 - Input-derived numbers are hostile (command parameters, design files, control-channel input): `get()` not `[i]`, finite checks, caps on sizes and loop counts.
 - Kernel calls run under `solidcraft_kernel::guard` (`crates/kernel`), which turns a panic into an internal error. Only `crates/kernel` uses `solidcore` beyond `solidcore-record`.

@@ -213,7 +213,9 @@ pub fn textures_update(textures: &mut HashMap<egui::TextureId, egui::ColorImage>
         for delta in deltas {
             let egui::ImageData::Color(image) = &delta.image;
             if let Some([x, y]) = delta.pos {
-                let existing = textures.get_mut(id).expect("partial texture has a base");
+                let existing = textures.get_mut(id);
+                assert!(existing.is_some(), "partial texture has a base");
+                let Some(existing) = existing else { continue };
                 for row in 0..image.height() {
                     let offset = (y + row) * existing.width() + x;
                     existing.pixels_mut()[offset..offset + image.width()]

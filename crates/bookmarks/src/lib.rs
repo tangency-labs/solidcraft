@@ -16,6 +16,7 @@
 //!
 //! Only the `mas` feature on macOS makes real bookmarks. Everywhere else every call does nothing
 //! and [`restore`] answers that access is there, as it always is without a sandbox.
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
