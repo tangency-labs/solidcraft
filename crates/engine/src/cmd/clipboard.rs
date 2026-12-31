@@ -1069,6 +1069,8 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             // A copied Import of a linked design names its faces after that design's, as its original
             // does: the features pasted with it pick them by those names.
             nf.link_faces = f.link_faces.clone();
+            // And by the numbers an update of a linked file kept for them (#39268).
+            nf.link_face_numbers = f.link_face_numbers.clone();
             // A copied Import keeps its original's closed-surface-model reading (#35269).
             nf.closed_surface_models = f.closed_surface_models;
             // And its reading of units (#33773).
@@ -1120,6 +1122,11 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         // Moved away from the bodies it is held to, it may lie over others it leaves alone.
         if translate.is_some_and(|t| t != Vec3::ZERO) && !left.is_empty() {
             notices.push(format!("{new_name} changes only the bodies {} does: {}", f.name, short_list(&left)));
+        }
+        // Picks pasted with it keep their numbers, so the copy counts its pieces as it does (#38805).
+        if let Some(nf) = doc.feature_mut(id).filter(|_| !f.piece_axes.is_empty()) {
+            nf.piece_axes = f.piece_axes.clone();
+            nf.piece_axes.iter_mut().for_each(|kept| kept.remap(&sketches, &bodies));
         }
         // An import has no point or plane of its own for `translate` to move (#44028).
         if translate.is_some_and(|t| t != Vec3::ZERO) && matches!(f.kind, FeatureKind::Import { .. } | FeatureKind::MeshImport { .. }) {
