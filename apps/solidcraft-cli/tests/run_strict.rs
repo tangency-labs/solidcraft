@@ -401,7 +401,7 @@ fn a_failing_feature_fails_the_run_and_writes_nothing() {
 /// were left out. A run whose script wrote nothing names none.
 #[test]
 fn a_failed_run_names_the_files_its_script_already_wrote() {
-    const NAMED: &str = "The script's own steps had already written:";
+    const NAMED: &str = "Files the script's own steps had already written, as the steps reported them:";
     let dir = Scratch::new();
     let script = |name: &str, commands: Value| {
         std::fs::write(dir.0.join(name), json!({"commands": commands}).to_string()).unwrap();
@@ -425,11 +425,16 @@ fn a_failed_run_names_the_files_its_script_already_wrote() {
         let output = cli().current_dir(&dir.0).arg("run").args(args).output().unwrap();
         (output.status.code(), String::from_utf8_lossy(&output.stderr).replace("\r\n", "\n"))
     };
+    // Each file is given in full: its name, with the folder checked here.
     let named = |stderr: &str| -> Vec<String> {
-        stderr
-            .split_once(NAMED)
-            .map(|(_, files)| files.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect())
-            .unwrap_or_default()
+        let files = stderr.split_once(NAMED).map(|(_, files)| files).unwrap_or_default();
+        let files = files.lines().map(str::trim).filter(|line| !line.is_empty()).map(std::path::Path::new);
+        files
+            .map(|file| {
+                assert!(file.is_absolute() && file.exists(), "{stderr}");
+                file.file_name().unwrap().to_string_lossy().into_owned()
+            })
+            .collect()
     };
     let design = dir.0.join("design.sc");
     for extra in [&[][..], &["--results"][..]] {
@@ -444,9 +449,9 @@ fn a_failed_run_names_the_files_its_script_already_wrote() {
         };
 
         let stderr = failing("unsaved.json");
-        assert!(stderr.contains("nothing was written to --out or --save") && !stderr.contains(NAMED), "{stderr}");
+        assert!(stderr.contains("nothing was written for --out or --save") && !stderr.contains(NAMED), "{stderr}");
         let stderr = failing("copy.json");
-        assert!(stderr.contains("Fillet1") && stderr.contains("nothing was written to --out or --save"), "{stderr}");
+        assert!(stderr.contains("Fillet1") && stderr.contains("nothing was written for --out or --save"), "{stderr}");
         assert_eq!(named(&stderr), ["good.step", "copy.sc"], "{stderr}");
         let stderr = failing("step.json");
         assert!(stderr.contains("no sketch `Nope`"), "{stderr}");
@@ -462,6 +467,21 @@ fn a_failed_run_names_the_files_its_script_already_wrote() {
         let (code, stderr) = run(&[&["alone.json"][..], extra].concat());
         assert_eq!(code, Some(1), "{stderr}");
         assert_eq!(named(&stderr), ["alone.sc"], "{stderr}");
+    }
+
+    // A script as `--in` wrote its file before the positional one is found unreadable, and a
+    // report that can't be written doesn't hide what the steps wrote.
+    std::fs::write(dir.0.join("cut-off.json"), "{").unwrap();
+    script("first.json", json!([build[1], save("first.sc")]));
+    std::fs::create_dir(dir.0.join("report.json")).unwrap();
+    for (args, file) in [
+        (&["cut-off.json", "--in", "first.json"][..], "first.sc"),
+        (&["cut-off.json", "--in", "first.json", "--timings"], "first.sc"),
+        (&["step.json", "--in", "design.sc", "--results", "--json-out", "report.json"], "early.sc"),
+    ] {
+        let (code, stderr) = run(args);
+        assert_eq!(code, Some(1), "{args:?}: {stderr}");
+        assert_eq!(named(&stderr), [file], "{args:?}: {stderr}");
     }
 }
 
