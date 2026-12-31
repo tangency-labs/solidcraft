@@ -2461,6 +2461,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
         for (k, v) in extra.iter().filter(|(k, _)| {
             !(cmd == "surface.ruled" && k.as_str() == "direction")
                 && k.as_str() != crate::dialogs_new_component::NAME
+                && k.as_str() != crate::dialog_pulled_parameter::PULLED
                 && k.as_str() != KEPT_TOOL
                 && !TRIM_SAVED_KEEPS.contains(&k.as_str())
                 && !replaced(k)
