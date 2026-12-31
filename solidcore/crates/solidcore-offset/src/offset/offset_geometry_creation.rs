@@ -81,8 +81,17 @@
 //!   of that drop's own passages the one farthest from the curve's ends, `middle_passage`),
 //!   not whichever rounding leaves nearest the base vertex. `extend_trim_edges` knows where
 //!   the edge itself runs on the curve it continued, and that span's middle is taken, not a
-//!   drop, whose solve can give a point of another turn only (#38395). Solidcore-native, no fork
-//!   commit.
+//!   drop, whose solve can give a point of another turn only (#38395). In a local operation `d` is
+//!   no face's own move, and the vertex itself is dropped onto the curve (solidcraft#38616).
+//!   Solidcore-native, no fork commit.
+//! - **An open edge's cuts, on its own turn.** Where a neighbour's surface cuts a continued circle,
+//!   it does so on every turn, at one point but for rounding. `extend_trim_edges` knows where the edge
+//!   itself runs, and in a local operation on an open sheet each end takes the passage nearest its own
+//!   end along the curve (`on_own_turn`), a free edge the nearest of all its cuts so.
+//!   Upstream takes whichever is a rounding nearer the base vertex, and the two ends could be on
+//!   different turns: the free arc of a flat face beside a deleted round came back as the rest of its
+//!   circle (solidcraft#38616). A closed body, a shell and a thickening end their edges as before.
+//!   Solidcore-native, no fork commit.
 //! - **An edge between coplanar planes, at its vertex's image.** `trim_extended_edge` takes
 //!   the vertex's image as an end candidate, as for a lamina edge, for an edge between two
 //!   planar faces on one plane whose tangent neighbours at the vertex run between the same
@@ -1052,6 +1061,11 @@ pub trait OffsetExecutive<O> {
     /// Whether a local operation replaces this original face's support.
     fn moves_face_surface(&self, face: O) -> bool {
         let _ = face;
+        false
+    }
+    /// Not upstream (solidcraft#38616): whether a local operation runs on a body with a free edge, whose
+    /// open edges end on their own turn; `false` unless the adapter says so.
+    fn moves_open_sheet(&self) -> bool {
         false
     }
     /// Whether the executive has certified an exact thread move.
@@ -2630,6 +2644,116 @@ fn middle_passage(
         }
     }
     Ok(taken.map(|(_, t)| t))
+}
+
+/// How close, relative to itself, [`way_along`] measures: what it decides between is a way of less than
+/// half a turn and one of more, or the two cuts of one plane, so a thousandth is ample.
+const WAY_ACCURACY: f64 = 1e-3;
+
+/// How long `curve` is from its parameter `from` to `to`, whichever comes first.
+///
+/// # Errors
+///
+/// Those of [`Curve::length`].
+fn way_along(k: &Kernel, curve: &Curve, from: f64, to: f64) -> Result<f64> {
+    if from == to {
+        return Ok(0.0);
+    }
+    let between = Extent1d::from_min_max(smos_min(from, to), smos_max(from, to));
+    curve.length(k, &between, WAY_ACCURACY)
+}
+
+/// Not upstream (solidcraft#38616): where `curve` passes its point at `t`, a candidate for the end of
+/// an open edge that it continues, on the edge's own turn: of every parameter where it passes the point,
+/// within `same_tol`, the one nearest `own_end` along the curve. The edge itself runs over `own` and ends
+/// at `own_end`. The point stays as it is; only the turn changes, and a `t` already on the edge's own
+/// turn comes back as given, to the last digit: the solve's own rounding is no other turn.
+///
+/// A neighbour's surface cuts a continued circle once on every turn ([`passages_on_one_turn`] says why
+/// it has several), at one point but for rounding. The solver gives all of those cuts, some or one of
+/// them, as it takes them for one point, and the search, which goes by the distance from the base
+/// vertex, took any it was given. With the two ends on different turns the edge came back as the rest of
+/// its circle, or the circle several times over. So the passage wanted is solved for, not chosen from
+/// the candidates.
+///
+/// On a circle the nearest is the edge's own. The cut that ends the edge moves with a face, parallel
+/// to itself, and a plane's cut across a circle runs from the point where the plane first touches to
+/// the one opposite, half of it round at the most, where the edge would have closed or come all the way
+/// round. So an end moves by less than half a turn, and every other passage of the same point, whole
+/// turns on, is more than half a turn away.
+///
+/// The curve is searched from `own_end` outwards, a piece as long as the edge each way at a time. An
+/// open edge is shorter than a turn, so a point no farther than half the edge from its end is on its
+/// own turn already, and no passage in a piece farther out is nearer than one found.
+///
+/// # Errors
+///
+/// Those of the evaluations, of the point solves and of [`way_along`].
+fn on_own_turn(
+    k: &Kernel,
+    curve: &Curve,
+    t: f64,
+    own: &Extent1d,
+    own_end: f64,
+    same_tol: f64,
+) -> Result<f64> {
+    let away = (t - own_end).abs();
+    if away <= 0.5 * own.length() {
+        return Ok(t);
+    }
+    let point = curve.evaluate_point(k, t)?;
+    let whole = curve.natural_interval();
+    // (an edge is continued by ten of its lengths each way, 21 in all; where a curve is longer than
+    // that beside its edge, in no more than 64 pieces)
+    let step = smos_max(own.length(), whole.length() / 64.0);
+    if step <= 0.0 {
+        return Ok(t);
+    }
+    let options = GlobalPointSolveOptions::<NoObject>::default();
+    // (past the candidate itself there is nothing nearer)
+    let mut from = 0.0;
+    while from < away {
+        let to = from + step;
+        let mut found: Vec<f64> = Vec::new();
+        for (low, high) in [
+            (own_end + from, own_end + to),
+            (own_end - to, own_end - from),
+        ] {
+            let (low, high) = (smos_max(low, whole.min()), smos_min(high, whole.max()));
+            if low >= high {
+                continue;
+            }
+            let feet = curve.global_point_solve(
+                k,
+                &Extent1d::from_min_max(low, high),
+                SolverOperation::Minimize,
+                point,
+                same_tol,
+                SolutionRequested::All,
+                &options,
+            )?;
+            for foot in feet.as_slice() {
+                let at = foot.start.param(0)?;
+                if distance(curve.evaluate_point(k, at)?, point) <= same_tol {
+                    found.push(at);
+                }
+            }
+        }
+        let mut nearest: Option<(f64, f64)> = None;
+        for at in found {
+            let way = way_along(k, curve, own_end, at)?;
+            if nearest.is_none_or(|(least, _)| way < least) {
+                nearest = Some((way, at));
+            }
+        }
+        if let Some((_, at)) = nearest {
+            // (the candidate itself, found again: no turn lies between the two)
+            let itself = way_along(k, curve, at, t)? <= 2.0 * same_tol;
+            return Ok(if itself { t } else { at });
+        }
+        from = to;
+    }
+    Ok(t)
 }
 
 /// Not upstream (WR-673, #2174): whether the point of `curve` at `t` is the first trim
@@ -8015,8 +8139,14 @@ impl OffsetGeometryCreation {
             // their corner, which the validity check refuses as a cusp. A sheet's free edges
             // at the vertex change none of this (#23139: a cut of a lofted sheet that ends on
             // the sheet's border): they bound one face each and end at the image themselves.
+            // In a local operation the offset distance is a length of the body's size, not how far
+            // a face moves (solidcraft#38616): an image that far along the normal can lie past the
+            // axis of a round the normal points to, nearest the far side of its arc. There the
+            // vertex itself is dropped: a face's offset at `V` stands square to `V`'s normal, and a
+            // face that stays holds `V`.
+            let lamina = brep.edge_is_lamina(base_edge)?;
             let vertex_image = !tan_eus.is_empty()
-                && (brep.edge_is_lamina(base_edge)?
+                && (lamina
                     || Self::runs_on_between_planes(
                         brep,
                         base_edge,
@@ -8027,7 +8157,11 @@ impl OffsetGeometryCreation {
                     || self.smooth_vertex(k, brep, executive, base_vertex, tan_tol_deg)?);
             if vertex_image {
                 let tol_3d = brep.brep_tolerance(base_edge)?;
-                let image = self.offset_vertex_image(k, brep, base_edgeuse, base_vertex)?;
+                let image = if lamina && executive.is_local_operation() {
+                    brep.vertex_point(base_vertex)?
+                } else {
+                    self.offset_vertex_image(k, brep, base_edgeuse, base_vertex)?
+                };
                 let on_curve = Self::point_solve(
                     k,
                     brep,
@@ -8838,8 +8972,51 @@ impl OffsetGeometryCreation {
                 }
             }
 
+            // Not upstream (solidcraft#38616): in a local operation on an open sheet an open edge's end
+            // stays on the edge's own turn of a curve that comes round ([`on_own_turn`]). The curve
+            // runs the way the edge does, so the edge use starts at the span's upper end where it runs
+            // against its edge. (A range of values is a piece of curve, not a point.) Only there:
+            // applied to every offset, it refused the shell of a block whose variable round narrows to
+            // near the wall's thickness.
+            let own_end = match own_span {
+                Some(own) if executive.moves_open_sheet() && !brep.edge_is_closed(base_edge)? => {
+                    let along = brep.edgeuse_orientation(base_edgeuse)? != OrientType::Opposite;
+                    Some(if (i == 0) == along {
+                        own.min()
+                    } else {
+                        own.max()
+                    })
+                }
+                _ => None,
+            };
+            if let (Some(own), Some(own_end)) = (own_span, own_end) {
+                let same_tol = 10.0 * self.this_approx_tol_3d;
+                let curve = curve_of(brep, curve_3d)?;
+                for sol in solutions.as_mut_slice() {
+                    if sol.solution_type != SolutionType::RangeOfValues {
+                        let t = sol.start.param(0)?;
+                        sol.start.parameters[0] =
+                            on_own_turn(k, curve, t, &own, own_end, same_tol)?;
+                    }
+                }
+            }
+
             // search every solution for the one closest to the BaseVertex to use as the trimPoint
             let base_point = brep.vertex_point(base_vertex)?;
+            // Not upstream (solidcraft#38616): for a free edge in a local operation the closest is
+            // the one nearest the edge's own end along the curve. An ellipse cut off its axes
+            // continues as its mirror image, not as itself, so its cut a turn on is another point and
+            // can lie nearer the base vertex in space than its own does, but not along the curve, a
+            // turn away. Of the two cuts a plane makes on one turn the own one is nearest too: as
+            // the plane moves they part, or run towards each other, by the same angle each. (Any
+            // other edge keeps the distance: two faces say where it ends, or its vertex moves too.)
+            let from_own_end = own_end.filter(|_| lamina);
+            let moved = |t: f64, point: Point3| -> Result<f64> {
+                match from_own_end {
+                    Some(own_end) => way_along(k, curve_of(brep, curve_3d)?, own_end, t),
+                    None => Ok(distance(point, base_point)),
+                }
+            };
             // Not upstream (WR-673, #2174; the fork's
             // tangency-labs/smlib@7ee0876): an open edge's second trim point is where its
             // other vertex goes, never the first trim point again reached round a closed 3D
@@ -8922,7 +9099,7 @@ impl OffsetGeometryCreation {
                     }
 
                     // search for the best solution
-                    let dist_moved = distance(pnt, base_point);
+                    let dist_moved = moved(t, pnt)?;
                     if open_second && dist_moved < again_dist && (at_first(t)? || first_again(t)?) {
                         again_dist = dist_moved;
                     }
@@ -8939,7 +9116,7 @@ impl OffsetGeometryCreation {
                 if sol.solution_type == SolutionType::RangeOfValues {
                     let t = sol.end.param(0)?;
                     let pnt = curve_of(brep, curve_3d)?.evaluate_point(k, t)?;
-                    let dist_moved = distance(pnt, base_point);
+                    let dist_moved = moved(t, pnt)?;
 
                     if dist_moved < found_dist && !at_first(t)? && !first_again(t)? {
                         found_param = t;
@@ -15612,6 +15789,102 @@ mod tests {
         let other_interval = line(ivl.min(), ivl.max() + 1.0);
         assert!(reseated_b_splines(&k, &[&whole, &other_interval], at).is_none());
         assert!(reseated_b_splines(&k, &[&whole, &rim(2, 0.0, 360.0)], ivl.min()).is_none());
+    }
+
+    /// Arcs of radius 18 over 90, 240 and 330 degrees, each continued ten of its lengths each way as
+    /// `ExtendTrimEdges` does it, so round its circle five times or more, and cut anew 20 degrees before
+    /// or past each of its two ends. Each cut is met again on every turn, and whichever of its passages
+    /// is given, alone, the one on the arc's own turn is found: the two leave an arc as long as 18 times
+    /// its angle, the arc's own and 20 degrees more or less at each end, 18 x 50 degrees = 15.708 mm for
+    /// the shortest and 18 x 330 = 103.673 mm for the longest. (330 and 40 more would be past a whole
+    /// turn, and is left out.)
+    #[test]
+    fn a_continued_arcs_cuts_are_taken_on_its_own_turn() {
+        let k = Kernel::default();
+        for turn in [90.0_f64, 240.0, 330.0] {
+            let arc = BSplineCurve::create_circle_segment(
+                3,
+                &Axis2Placement::default(),
+                18.0,
+                0.0,
+                turn,
+                NurbCircleParam::Quadratic,
+            )
+            .unwrap();
+            let own = arc.natural_interval();
+            let reach = 10.0 * own.length();
+            let continued = arc
+                .create_extended_curve(own.min() - reach, ContinuityType::G1G2, true)
+                .unwrap()
+                .unwrap()
+                .create_extended_curve(own.max() + reach, ContinuityType::G1G2, true)
+                .unwrap()
+                .unwrap();
+            let curve = Curve::from(continued);
+            let whole = curve.natural_interval();
+            // where the curve comes past the angle `degrees`: how far a point is to the left of that
+            // ray changes sign there, sampled every 5 degrees or so and halved to the point itself
+            let passages_of = |degrees: f64| {
+                let (sin, cos) = det::sin_cos(degrees.to_radians());
+                let left = |t: f64| {
+                    let p = curve.evaluate_point(&k, t).unwrap();
+                    cos * p.y - sin * p.x
+                };
+                let step = own.length() * 5.0 / turn;
+                let mut passages = Vec::new();
+                let mut t = whole.min();
+                while t + step <= whole.max() {
+                    let (mut low, mut high) = (t, t + step);
+                    t = high;
+                    if !(left(low) < 0.0 && left(high) >= 0.0) {
+                        continue;
+                    }
+                    for _ in 0..80 {
+                        let mid = 0.5 * (low + high);
+                        if left(mid) < 0.0 {
+                            low = mid;
+                        } else {
+                            high = mid;
+                        }
+                    }
+                    passages.push(high);
+                }
+                passages
+            };
+            // an end far inside the edge, on its own turn already, comes back to the last digit (a
+            // turn on, the point of a longer arc would be nearer)
+            if turn < 180.0 {
+                let inside = own.max() - 0.9 * own.length();
+                let same = on_own_turn(&k, &curve, inside, &own, own.max(), 1e-5).unwrap();
+                assert!(same == inside, "{turn}: {same}, not {inside}");
+            }
+            for (first, last) in [(-20.0, 20.0), (-20.0, -20.0), (20.0, 20.0), (20.0, -20.0)] {
+                let left = turn + last - first;
+                if left >= 360.0 {
+                    continue;
+                }
+                let mut cuts = Vec::new();
+                for (degrees, own_end) in [(first, own.min()), (turn + last, own.max())] {
+                    let passages = passages_of(degrees);
+                    assert!(passages.len() > 4, "{turn}: {passages:?}");
+                    let taken: Vec<f64> = passages
+                        .iter()
+                        .map(|&t| on_own_turn(&k, &curve, t, &own, own_end, 1e-5).unwrap())
+                        .collect();
+                    for t in &taken {
+                        assert!((t - taken[0]).abs() < 1e-6, "{turn}: {taken:?}");
+                    }
+                    cuts.push(taken[0]);
+                }
+                let between = Extent1d::from_min_max(cuts[0], cuts[1]);
+                let length = curve.length(&k, &between, 1e-9).unwrap();
+                let expected = 18.0 * left.to_radians();
+                assert!(
+                    (length - expected).abs() < 1e-6,
+                    "{turn} from {first} to {last}: {length}, not {expected}"
+                );
+            }
+        }
     }
 
     /// A quarter circle of radius 18 continued ten of its lengths each way, as
