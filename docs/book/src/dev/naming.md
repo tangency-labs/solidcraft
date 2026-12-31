@@ -42,10 +42,16 @@ curve the profile segment lies on exactly; nothing is sampled.
   faces around them that the others lack: `F2:top#[F2:side:l4,F4:side:l4]` is the piece of the
   block's top bounded by its left wall and the slot's left wall. That survives the slot moving,
   growing or shrinking. Pieces nothing around them tells apart are numbered (`#1`, `#2`): by what
-  they came from when that differs (the two halves of a circle's wall), else in kernel order and
-  then unverified. A shell's inner wall over a piece of a face that an earlier feature split names
-  that piece inside its parentheses (`F3:inner(F2:top#[F4:side:l1])`), and is a piece of the wall
-  over the whole face (`F3:inner(F2:top)`), as a piece of the wall split after the shell
+  they came from when that differs (the two halves of a circle's wall), else by where they lie,
+  along the axis they spread furthest along, and then unverified. Once a feature refers to such a
+  piece (a picked face or edge, a plane or construction reference, a sketch link, an Align frame),
+  the feature that numbered it keeps that direction (`piece_axes`, with the way three flat faces of
+  the body pointed, so it turns with the body), and the numbers stay when a dimension makes another
+  axis the longest. The axis is chosen anew where the body has no two flat faces that are not
+  parallel, where the numbers follow no single axis, and where all of those faces turned but not
+  together. A shell's inner wall over a piece of a face that an earlier feature split names that
+  piece inside its parentheses (`F3:inner(F2:top#[F4:side:l1])`), and is a piece of the wall over
+  the whole face (`F3:inner(F2:top)`), as a piece of the wall split after the shell
   (`F3:inner(F2:top)#[F5:side:l1]`) is.
 - **Merged faces.** A face made of several (a join flush with the body) takes the name of the face
   they are all pieces of, else the target's; it answers to the others' names too (aliases).
@@ -175,6 +181,25 @@ face (`naming::named_face_point`: the incentre of the face's roomiest triangle, 
 surface of a plane, cylinder, cone, sphere or torus), which the feature stores like a picked one,
 with the name it then gets as before. Nothing new is stored in the design. `model.faces` lists
 that point for every face.
+
+### Walls made from a projected edge
+
+A sketch curve holds at most 500 points, so a long projected edge (the outline a round leaves on a
+face) is held in pieces, cut where the points run out. When the edge moves, its pieces are laid out
+anew under ids of their own, as many as before or not. The sketch then records which curves took the
+place of which (`Sketch::earlier_curves`; all pieces of an edge carry its exact name in the link's
+`curve_edges`). A side built from a new curve keeps the names it would have had from the ones that
+are gone as earlier names (`FaceInfo::earlier`), and so do the rounds on it and the inside of a shell
+along it. The new ids stay the names, so a reference saved after the move is found as well.
+
+- One side that took the place alone is the face the earlier name named.
+- One of several is a piece of it: an edge saved on such a side is all the edges they have now, and
+  a single one left is reported as found by geometry.
+- A fillet or chamfer without its tangent chain is on the picked piece alone, which no new piece is:
+  it asks for its edge again.
+
+Lofted sides, and pieces of a face told apart by such a side (`F2:top#[F6:side:s1]`), keep no earlier
+names, and one of several edges along such a side (`F6:side:s1|F6:top~1`) is not found by one.
 
 ### Profiles picked by their curves
 
