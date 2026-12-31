@@ -8082,7 +8082,7 @@ pub fn model_bounds(app: &SolveApp) -> solidcraft_engine::geom::Aabb3 {
     let bodies = joint_motions::bodies_bounds(app).unwrap_or_else(|| body_tree(app, &body_bounds(app, &st)).union);
     let mut b = bodies.union(&sketch_bounds(app, &st));
     for c in solidcraft_engine::view::shown_point_clouds(&app.session) {
-        for p in c.world_corners().into_iter().flatten() {
+        for p in crate::point_clouds::shown(app, c).world_corners().into_iter().flatten() {
             b.add(p);
         }
     }
@@ -8216,7 +8216,7 @@ fn snapping_mesh_corners(app: &SolveApp) -> bool {
 fn dialog_accepts_3d_curve_points(app: &SolveApp) -> bool {
     app.dialog.as_ref().is_none_or(|d| {
         matches!(d.kind, crate::dialogs::Kind::OffsetPlane { .. } | crate::dialogs::Kind::Construct { .. })
-            || d.active_input().is_some_and(|input| input.accept == crate::dialogs_move::PLACEMENT_POINTS)
+            || d.active_input().is_some_and(|input| crate::dialogs_move::takes_placement_points(input.accept))
     })
 }
 
@@ -8311,7 +8311,7 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
         c.id.hash(&mut h);
         (std::sync::Arc::as_ptr(c.points.values()).cast::<f32>() as usize).hash(&mut h);
         [c.origin.x, c.origin.y, c.origin.z].map(f64::to_bits).hash(&mut h);
-        for col in &crate::point_clouds::previewed(app, c).transform {
+        for col in &crate::point_clouds::shown(app, c).transform {
             for v in col {
                 v.to_bits().hash(&mut h);
             }
@@ -8865,7 +8865,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // while idle or projecting, and while 3D drawing snaps to points on other visible sketches).
     let accept = app.dialog.as_ref().and_then(|d| d.active_input()).map_or(0, |i| i.accept);
     let wants_points = accept & crate::selection::POINTS != 0;
-    let move_points = accept == crate::dialogs_move::PLACEMENT_POINTS;
+    let move_points = crate::dialogs_move::takes_placement_points(accept);
     let refuses_origins = app.dialog.as_ref().is_some_and(|d| d.refuses_sketch_origins());
     let wire_nodes = picking_3d_curve_points(app);
     // An input that takes only points of other sketches (Project, #13246) is offered those and
@@ -9630,7 +9630,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             return None;
         }
         let playing = |k: usize| app.tree.cloud_panel.as_ref().and_then(|p| p.playing(raw_cloud.id, k));
-        let placed = crate::point_clouds::previewed(app, raw_cloud);
+        let placed = crate::point_clouds::shown(app, raw_cloud);
         let cloud = crate::point_clouds::as_drawn(&placed, playing);
         let px = ((cloud.point_size as f32) * 0.5 + 2.0).max(6.0);
         let (a, b) = crate::pick_index::reach(proj, pos, px);
@@ -10876,8 +10876,8 @@ pub(crate) fn sel_hit(app: &SolveApp, sel: &Sel) -> Option<Hit> {
 /// under the pointer in the view. Bodies, components and features light up as their Browser
 /// and timeline rows do instead (`build_highlight`).
 fn list_hover(app: &mut SolveApp) {
-    if let Some((_, item)) = app.dialog.as_ref().and_then(|d| d.list_hover.as_ref()) {
-        app.viewport.hover = sel_hit(app, item);
+    if let Some((input, item)) = app.dialog.as_ref().and_then(|d| d.list_hover.as_ref()) {
+        app.viewport.hover = sel_hit(app, &crate::dialogs_move::row_item(app, *input, item));
         app.viewport.hover_profile_behind = false;
     }
 }
@@ -18311,6 +18311,8 @@ fn points_2d(app: &SolveApp, painter: &egui::Painter, proj: &Proj, navigating: b
         for x in items {
             let point = match x {
                 Sel::Vertex { body, point } | Sel::CutVertex { body, point, .. } if app.display_opacity(body) > 0.0 => Some(*point),
+                // A point Move/Copy picked a cloud by stands for the whole cloud, which moves.
+                Sel::PointCloudPoint { .. } if crate::dialogs_move::stands_for_cloud(app, x) => None,
                 Sel::PointCloudPoint { cloud, index, point } => match &preview_cloud {
                     Some(c) if c.id == *cloud => c.world_point(*index),
                     _ => Some(*point),
@@ -18701,7 +18703,7 @@ pub(crate) fn standalone_points(app: &SolveApp) -> Vec<Vec3> {
 pub(crate) fn standalone_sketch_points(app: &SolveApp) -> Vec<(u64, Vec3)> {
     let st = crate::open_meshing::shown_world(app);
     let own: std::collections::HashSet<u64> = visible_sketches(app).into_iter().collect();
-    let move_points = app.dialog.as_ref().is_some_and(|d| d.inputs.iter().any(|input| input.accept == crate::dialogs_move::PLACEMENT_POINTS));
+    let move_points = app.dialog.as_ref().is_some_and(|d| d.inputs.iter().any(|input| crate::dialogs_move::takes_placement_points(input.accept)));
     let mut out = Vec::new();
     for ss in &st.sketches {
         let sid = ss.feature;
