@@ -27766,6 +27766,133 @@ fn a_foot_round_follows_a_slot_rim_round_that_ends_on_the_wall() {
     }
 }
 
+/// [`rounded_slot_mouth`] with a narrow slot: the slot's side x = 0 stops at y = `inner`, and the
+/// slot's next wall, the plane y = `inner`, goes on from there square to it, as high as the wall.
+fn narrow_slot_mouth(upright: f64, lean: f64, hand: f64, inner: f64) -> Body {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+
+    let prism = |corners: &[[f64; 2]], along: f64, length: f64| {
+        let profile: Vec<Curve> = (0..corners.len())
+            .map(|i| {
+                let [a, b] = [corners[i], corners[(i + 1) % corners.len()]];
+                Curve::Line {
+                    start: [0.0, a[0], a[1]],
+                    end: [0.0, b[0], b[1]],
+                }
+            })
+            .collect();
+        let along = [along, 0.0, 0.0];
+        extrude(&profile, along, length, 0.0, DraftCorner::default(), true).unwrap()
+    };
+    let beside = [
+        [-20.0, -10.0],
+        [20.0, -10.0],
+        [20.0, 10.0],
+        [10.0 * lean, 10.0],
+        [0.0, 0.0],
+        [-20.0, 0.0],
+    ];
+    let behind = [[inner, -10.0], [20.0, -10.0], [20.0, 10.0], [inner, 10.0]];
+    let b = boolean(
+        prism(&beside, hand, 20.0),
+        prism(&behind, -hand, 10.0),
+        BooleanOp::Union,
+    );
+    let b = b.unwrap().unwrap();
+    let edge = edge_at(&b, [0.0, 5.0 * lean, 5.0]);
+    blend(&b, Blend::Round, &[edge], &[upright], &[], Corners::Filled).unwrap();
+    b
+}
+
+/// What a round of `r` on the rim of [`narrow_slot_mouth`] takes off: what it takes off beside a
+/// wide slot ([`slot_rim_round_takes_off`]) less what of that lies behind the slot's next wall run
+/// on, y > `inner`. At the depth `t` and `u` from the slot's side the round ends at
+/// `-lean t + square arc(upright, u)`, `arc(a, u) = a - sqrt((2 a - u) u)` up to `u = a` and none
+/// past it, and `u` runs to `arc(r, t)`. Over `u` the integral is in closed form, over `t`
+/// Simpson's rule.
+fn narrow_slot_rim_round_takes_off(upright: f64, lean: f64, inner: f64, r: f64) -> f64 {
+    let arc = |radius: f64, u: f64| radius - det::sqrt((2.0 * radius - u) * u);
+    // the integral of `arc(upright, .)` from 0 to `u`
+    let under_arc = |u: f64| {
+        let u = u.min(upright);
+        let x = u - upright;
+        let half = 0.5 * upright * upright;
+        upright * u - 0.5 * x * det::sqrt((2.0 * upright - u) * u)
+            - half * (det::asin(x / upright) + 0.5 * PI)
+    };
+    let square = det::sqrt(1.0 + lean * lean);
+    let from = (inner - square * upright) / -lean;
+    let n = 2000;
+    let step = (r - from) / f64::from(n);
+    let behind: f64 = (0..=n)
+        .map(|i| {
+            let t = from + step * f64::from(i);
+            let weight = match i {
+                i if i == 0 || i == n => 1.0,
+                i if i % 2 == 1 => 4.0,
+                _ => 2.0,
+            };
+            // up to where the end reaches the wall behind, or all of the round's width
+            let short = (inner + lean * t) / square;
+            let width = arc(r, t.min(r));
+            let u = if short > 0.0 {
+                width.min(arc(upright, short.min(upright)))
+            } else {
+                width
+            };
+            weight * ((-lean * t - inner) * u + square * under_arc(u))
+        })
+        .sum::<f64>()
+        * step
+        / 3.0;
+    slot_rim_round_takes_off(upright, lean, r) - behind
+}
+
+/// tangency-labs/solidcore#3750: the rim of a narrow slot rounded alone. The round's line on the
+/// slot's side passes the slot's inner corner before it gets to the round's end, which leans back
+/// under the wall, so the round ends on the slot's next wall as well: on the upright's round and,
+/// wider than that, on the wall's front, up to where they meet the next wall run on. The inner
+/// corner's edge is gone between there and the round, which parts the slot's side in two.
+#[test]
+fn a_slot_rim_round_past_the_slot_s_inner_corner_ends_on_the_next_wall() {
+    rig_fixes();
+    let lean = -0.75;
+    for (upright, inner, r) in [
+        // on the upright's round and the next wall
+        (2.0, 3.0, 1.0),
+        (0.5, 0.7, 0.3),
+        // on the wall's front too
+        (2.0, 3.0, 3.0),
+        (0.5, 0.7, 0.6),
+        // where the next wall holds the end of the upright's round
+        (0.5, 1.0, 4.0),
+    ] {
+        for hand in [-1.0, 1.0] {
+            let what = format!("upright {upright} inner {inner} r {r} hand {hand}");
+            let b = narrow_slot_mouth(upright, lean, hand, inner);
+            let before = volume(&b);
+            assert_eq!(
+                faces_edges_vertices(&b.to_record().unwrap().0),
+                (11, 27, 18)
+            );
+            let rim = edge_at(&b, [0.0, -10.0, 0.0]);
+            let out = blend(&b, Blend::Round, &[rim], &[r], &[], Corners::Filled);
+            assert_eq!(out.expect(&what).dropped, [false], "{what}");
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+            let record = b.to_record().unwrap().0;
+            assert_eq!(record.shells.len(), 1, "{what}");
+            assert_eq!(faces_edges_vertices(&record), (13, 33, 22), "{what}");
+            assert_eq!(faces_on_cylinders_of(&record, r), 1, "{what}");
+            let removed = before - volume(&b);
+            let expected = narrow_slot_rim_round_takes_off(upright, lean, inner, r);
+            assert!(
+                (removed - expected).abs() < 1e-7 * expected,
+                "{what}: took {removed}, expected {expected}"
+            );
+        }
+    }
+}
+
 /// The slot of tangency-labs/solidcore#3750's plate is narrow: its side, the plane of the rim's
 /// round on the slot, stops at the slot's inner corner before the round's end on the upright's
 /// round run on. Such a round is not divided at the seam, and its rim alone builds as it did.
