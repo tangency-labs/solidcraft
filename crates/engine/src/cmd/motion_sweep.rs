@@ -15,12 +15,12 @@ use solidcraft_doc::joints::{Joint, JointKind};
 
 use super::analysis::{MAX_BUDGET_S, checked_pairs, part_place, set_aside_intended};
 use super::contact_sweep::{
-    ContactGeometry, Gap, GapAccuracy, GapWork, GivenUp, MAX_INTERSECTIONS, MemberKey, member_pair, out_of_intersections, ran_out,
+    ContactGeometry, Gap, GapAccuracy, GapWork, GivenUp, MAX_INTERSECTIONS, MemberKey, SharedVolumeError, member_pair, out_of_intersections, ran_out,
 };
 use super::{drive_with_contact, joint_id, value};
 use crate::cmd::joints::coupling_words;
 use crate::params::{bad, bool_, num};
-use crate::schema::joint_sweep::{NearestGap, SampleGap, SweepResult, SweepSample};
+use crate::schema::joint_sweep::{NearestGap, SampleGap, SweepResult, SweepSample, UncheckedPair};
 use crate::schema::motion::{FindLimitsResult, FoundLimits, Overlap, PartPlace, Stop, Why};
 use crate::{EngineError, Result, Session};
 
@@ -47,7 +47,8 @@ pub const SWEEP_DOC: &str = "joint: id|name; from, to: its value the sweep runs 
      exclude_pairs [a, b, reason] or saved in the design with assembly.intended_contact.add: not checked, so they never stop it), \
      budget_s, budget_exceeded, budget_ran_out: \"time\" | \"samples\" | \"bisections\" (a contact reported \
      less refined than `refine`) | \"intersections\" | \"work\" | null (with any stop, time, samples, intersections or work can also \
-     mean a pair touching at the start was not checked exactly and may go in before it), applied. The parts are tested at the samples and through the bisection; the motion is on a copy (closed loops \
+     mean a pair touching at the start was not checked exactly and may go in before it), unchecked_pairs? (pairs touching at `from` \
+     left unchecked by the exact check: [{a, b, bodies: [a_body, b_body], why}], why \"cap\" or the kernel error), applied. The parts are tested at the samples and through the bisection; the motion is on a copy (closed loops \
      follow, contact sets do not stop it)";
 
 pub const FIND_LIMITS_DOC: &str = "joint: id|name; index? (one value; default every value); refine?, step?, occurrences?, \
@@ -76,8 +77,9 @@ const KEPT_STEPS: usize = 64;
 const MAX_EXACT_BOOLEANS: usize = 48;
 
 /// Where a pair touching at a sweep's start was found to begin passing into the other (`run`):
-/// the placement and value, and the budget that left it short of `refine`, if one did.
-type Onset = (Arc<Document>, f64, Option<&'static str>);
+/// the placement and value, the budget that left it short of `refine` if one did, and the
+/// unchecked pair detail when an exact intersection failed during halving.
+type Onset = (Arc<Document>, f64, Option<&'static str>, Option<UncheckedPair>);
 /// Most gap work over a whole sweep (see `ContactGeometry::gaps`).
 const MAX_WORK: usize = 500_000_000;
 /// Most gap work each side of a limit search takes. A 32-bit build, the web, takes half
@@ -106,6 +108,8 @@ struct Sweep {
     report_gaps: bool,
     /// The gap work it may take.
     budget: usize,
+    /// Cap on fallback exact intersections when no `deadline` is set.
+    fallback_cap: usize,
     /// When it stops, done or not (`budget_s`).
     deadline: Option<web_time::Instant>,
     /// The value's own limit left out (the copy only).
@@ -127,6 +131,8 @@ struct Swept {
     turning: Vec<[String; 2]>,
     /// The budget that ran out (`time`, `samples`, `bisections`, `intersections`, `work`).
     ran_out: Option<&'static str>,
+    /// Pairs touching at the start whose exact intersection check was left undone.
+    unchecked_pairs: Vec<UncheckedPair>,
     /// Pairs of parts passing into each other at the start deeper than a touch: (a, b, mm).
     overlapping: Vec<(String, String, f64)>,
     pairs: usize,
@@ -255,7 +261,7 @@ pub(super) fn sweep(s: &mut Session, p: &Value) -> Result<Value> {
     // Pairs declared intended, for the session or saved in the design (#32248), never stop it:
     // listed apart, with why.
     let intended = set_aside_intended(s, &mut geometry);
-    let sweep = Sweep { id, index, from, to, step, refine, report_gaps, budget, deadline, free: false };
+    let sweep = Sweep { id, index, from, to, step, refine, report_gaps, budget, fallback_cap: MAX_INTERSECTIONS, deadline, free: false };
     let r = run(s, geometry, sweep, GivenUp::new(), cmd)?;
 
     let applied = apply && !Arc::ptr_eq(&r.doc, &s.doc);
@@ -318,6 +324,7 @@ pub(super) fn sweep(s: &mut Session, p: &Value) -> Result<Value> {
         budget_s,
         budget_exceeded: r.ran_out.is_some(),
         budget_ran_out: r.ran_out,
+        unchecked_pairs: r.unchecked_pairs,
         applied,
         min_gap,
         param_warnings: Vec::new(),
@@ -384,7 +391,19 @@ pub(super) fn find_limits(s: &mut Session, p: &Value) -> Result<Value> {
             if !angle && !paired {
                 return Ok(None);
             }
-            let sweep = Sweep { id, index, from: c, to, step, refine, report_gaps: false, budget: FIND_WORK, deadline: None, free: true };
+            let sweep = Sweep {
+                id,
+                index,
+                from: c,
+                to,
+                step,
+                refine,
+                report_gaps: false,
+                budget: FIND_WORK,
+                fallback_cap: MAX_INTERSECTIONS,
+                deadline: None,
+                free: true,
+            };
             let mut swept = run(s, geometry.clone(), sweep, std::mem::take(&mut given_up), cmd)?;
             given_up = std::mem::take(&mut swept.given_up);
             Ok::<_, EngineError>(Some(swept))
@@ -456,7 +475,7 @@ pub(super) fn find_limits(s: &mut Session, p: &Value) -> Result<Value> {
 /// of `geometry` at each sample, and bisect the first contact. The pairs in `given_up` are measured
 /// on their triangles from the start.
 fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, given_up: GivenUp, cmd: &str) -> Result<Swept> {
-    let Sweep { id, index, from, to, step, refine, report_gaps, budget, deadline, free } = sw;
+    let Sweep { id, index, from, to, step, refine, report_gaps, budget, fallback_cap, deadline, free } = sw;
     let (dofs, angle) =
         s.doc.assembly.joints.iter().find(|j| j.id == id).map(|j| (j.kind.dofs().len(), j.kind.is_angle(index))).ok_or_else(|| bad(cmd, "joint"))?;
     let shown = |v: f64| if angle { v.to_degrees() } else { v };
@@ -530,10 +549,11 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, given_up: GivenUp,
     // A pair touching at the start whose depth bracket does not decide (a face without a depth
     // enclosure, or a depth within the bracket's width of the margin) is decided by the exact shared
     // volume of its bodies, the intersection `overlaps` and `exact_onset` use, at most
-    // MAX_INTERSECTIONS of them in a sweep. Its volume at the start, worked out once (NaN: the
-    // intersection failed); a pair with no depth bound at all is worked out here, so that one
-    // already inside the other is known before the first sample.
-    let fallback_booleans = std::cell::Cell::new(MAX_INTERSECTIONS);
+    // `fallback_cap` (`MAX_INTERSECTIONS`) of them in a sweep without `budget_s` (with `budget_s`,
+    // as many as the time allows: the deadline is looked at before each sample). Its volume at the
+    // start, worked out once (NaN: the intersection failed); a pair with no depth bound at all is
+    // worked out here, so that one already inside the other is known before the first sample.
+    let fallback_booleans = std::cell::Cell::new(if deadline.is_some() { usize::MAX } else { fallback_cap });
     let start_volume: std::cell::RefCell<BTreeMap<usize, f64>> = std::cell::RefCell::default();
     let volume_at = |i: usize, doc: &Document| -> f64 {
         let mut booleans = fallback_booleans.get();
@@ -706,20 +726,50 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, given_up: GivenUp,
     // status, since the pair not checked could go in before it; with no onset, the stop (or the
     // sweep's end) was not checked against every pair.
     let cut_short = |by_time: bool| if by_time { Some("time") } else { exact_failed.get() };
-    let mut booleans = MAX_EXACT_BOOLEANS;
-    let mut exact_onset = |t: &mut Session, i: usize, steps: &[(Arc<Document>, f64)], gap: Option<usize>| -> Result<Option<Onset>> {
+    // With `budget_s` (`deadline`), lift the exact-intersection cap too: the deadline stops the
+    // exact check before each pair and before each halving (#33065).
+    let max_booleans = if deadline.is_some() { usize::MAX } else { MAX_EXACT_BOOLEANS };
+    let mut booleans = max_booleans;
+    let mut unchecked_pairs: Vec<UncheckedPair> = Vec::new();
+    let mut exact_onset = |t: &mut Session,
+                           i: usize,
+                           steps: &[(Arc<Document>, f64)],
+                           gap: Option<usize>,
+                           cut_by_time: &mut bool,
+                           unchecked: &mut Vec<UncheckedPair>|
+     -> Result<Option<Onset>> {
         let (Some((a, b)), Some(first), Some(last)) = (resting.members(i), steps.first(), steps.last()) else { return Ok(None) };
         // As it started: its exact volume is the same at both ends.
         if resting.pair_chord(i) <= 0.0 || resting.turned_in_place(i, &first.0, &last.0, touch) {
             return Ok(None);
         }
         let pair = resting.only(i);
-        let mut shared = |doc: &Document| pair.shared_volume(doc, &a.0, &b.0, &mut booleans, MAX_EXACT_BOOLEANS).ok();
+        let to_unchecked = |err: SharedVolumeError| match err {
+            SharedVolumeError::Cap { bodies, .. } => UncheckedPair { a: a.1.clone(), b: b.1.clone(), bodies, why: "cap".into() },
+            SharedVolumeError::Kernel { bodies, message } => UncheckedPair { a: a.1.clone(), b: b.1.clone(), bodies, why: message },
+        };
+        let mut shared = |doc: &Document| pair.shared_volume_checked(doc, &a.0, &b.0, &mut booleans, max_booleans);
         // A failure before the step is found leaves this pair's onset unknown (`exact_failed`); one
         // in the halving below only leaves it short, after a placement known clear.
-        let (Some(at_start), Some(at_end)) = (shared(&first.0), shared(&last.0)) else {
-            unknown("intersections");
+        let at_start = match shared(&first.0) {
+            Ok(v) => v,
+            Err(err) => {
+                unchecked.push(to_unchecked(err));
+                unknown("intersections");
+                return Ok(None);
+            }
+        };
+        if out_of_time() {
+            *cut_by_time = true;
             return Ok(None);
+        }
+        let at_end = match shared(&last.0) {
+            Ok(v) => v,
+            Err(err) => {
+                unchecked.push(to_unchecked(err));
+                unknown("intersections");
+                return Ok(None);
+            }
         };
         let size = resting.pair_size(i);
         let deeper = at_start + 1e-6 * size * size * size;
@@ -730,11 +780,20 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, given_up: GivenUp,
         let (mut below, mut above) = (0, steps.len().saturating_sub(1));
         let clear = |k: usize| steps.get(k).map(|(doc, v)| (doc.clone(), *v));
         while above.saturating_sub(below) > 1 {
+            if out_of_time() {
+                *cut_by_time = true;
+                return Ok(None);
+            }
             let mid = (below + above) / 2;
-            match steps.get(mid).and_then(|(doc, _)| shared(doc)) {
-                Some(v) if v > deeper => above = mid,
-                Some(_) => below = mid,
-                None => {
+            let Some((doc, _)) = steps.get(mid) else {
+                unknown("intersections");
+                return Ok(None);
+            };
+            match shared(doc) {
+                Ok(v) if v > deeper => above = mid,
+                Ok(_) => below = mid,
+                Err(err) => {
+                    unchecked.push(to_unchecked(err));
                     unknown("intersections");
                     return Ok(None);
                 }
@@ -747,21 +806,21 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, given_up: GivenUp,
         let (Some(mut lo), Some(mut hi)) = (clear(below), clear(above)) else { return Ok(None) };
         for _ in 0..MAX_BISECTIONS {
             if pair.travel(&lo.0, &hi.0)? <= refine {
-                return Ok(Some((lo.0, lo.1, None)));
+                return Ok(Some((lo.0, lo.1, None, None)));
             }
             if out_of_time() {
-                return Ok(Some((lo.0, lo.1, Some("time"))));
+                return Ok(Some((lo.0, lo.1, Some("time"), None)));
             }
             let mid = (lo.1 + hi.1) / 2.0;
             t.doc = lo.0.clone();
             drive_to(t, mid)?;
             match shared(&t.doc) {
-                Some(v) if v > deeper => hi = (t.doc.clone(), mid),
-                Some(_) => lo = (t.doc.clone(), mid),
-                None => return Ok(Some((lo.0, lo.1, Some("intersections")))),
+                Ok(v) if v > deeper => hi = (t.doc.clone(), mid),
+                Ok(_) => lo = (t.doc.clone(), mid),
+                Err(err) => return Ok(Some((lo.0, lo.1, Some("intersections"), Some(to_unchecked(err))))),
             }
         }
-        Ok(Some((lo.0, lo.1, Some(OUT_OF_BISECTIONS))))
+        Ok(Some((lo.0, lo.1, Some(OUT_OF_BISECTIONS), None)))
     };
     // Keep the earliest and latest reached poses for the exact onset search, only
     // while a pair with a curved face touches at the start.
@@ -856,10 +915,13 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, given_up: GivenUp,
                                 cut_by_time = true;
                                 break;
                             }
-                            if let Some(o) = exact_onset(&mut t, j, &placements, gap)?
+                            if let Some(o) = exact_onset(&mut t, j, &placements, gap, &mut cut_by_time, &mut unchecked_pairs)?
                                 && onset.as_ref().is_none_or(|(_, first)| (o.1 - first.1) * sign < 0.0)
                             {
                                 onset = Some((j, o));
+                            }
+                            if cut_by_time {
+                                break;
                             }
                         }
                     }
@@ -867,10 +929,13 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, given_up: GivenUp,
                 // The meshes' bracket not halved to `refine` ("bisections") says less than a pair
                 // left unchecked, and nothing once an exact onset has replaced that bracket.
                 let open = ran.is_none() || ran == Some(OUT_OF_BISECTIONS);
-                if let Some((j, (doc, v, short))) = onset {
+                if let Some((j, (doc, v, short, short_pair))) = onset {
                     (lo_doc, lo_v, refined_to) = (doc, v, Some(v));
                     if open {
                         ran = cut_short(cut_by_time).or(short);
+                    }
+                    if let Some(pair) = short_pair {
+                        unchecked_pairs.push(pair);
                     }
                     // That pair, and where it is nearest there: with no cutoff and a work count of
                     // its own (one pair, within the budget), so it is found even when the sweep's
@@ -955,13 +1020,16 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, given_up: GivenUp,
                 cut_by_time = true;
                 break;
             }
-            if let Some(o) = exact_onset(&mut t, i, &placements, gap)?
+            if let Some(o) = exact_onset(&mut t, i, &placements, gap, &mut cut_by_time, &mut unchecked_pairs)?
                 && onset.as_ref().is_none_or(|(_, first)| (o.1 - first.1) * sign < 0.0)
             {
                 onset = Some((i, o));
             }
+            if cut_by_time {
+                break;
+            }
         }
-        if let Some((i, (doc, v, short))) = onset
+        if let Some((i, (doc, v, short, short_pair))) = onset
             && let (Some((a, b)), Some(bodies)) = (resting.members(i), resting.pair_bodies(i))
         {
             t.doc = doc;
@@ -973,6 +1041,9 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, given_up: GivenUp,
             refined_to = Some(v);
             if ran.is_none() {
                 ran = cut_short(cut_by_time).or(short);
+            }
+            if let Some(pair) = short_pair {
+                unchecked_pairs.push(pair);
             }
         } else if ran.is_none() {
             ran = cut_short(cut_by_time);
@@ -1001,6 +1072,7 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, given_up: GivenUp,
         touching_parts,
         turning,
         ran_out: ran,
+        unchecked_pairs,
         overlapping: overlapping.into_values().collect(),
         pairs,
         gap_accuracy: work.accuracy,
@@ -1045,6 +1117,7 @@ fn unchecked(from: f64, ran: Option<&'static str>, geometry: &ContactGeometry, w
         touching_parts: Vec::new(),
         turning: Vec::new(),
         ran_out: ran,
+        unchecked_pairs: Vec::new(),
         overlapping: Vec::new(),
         pairs: geometry.pair_count(),
         gap_accuracy,
@@ -1070,5 +1143,48 @@ mod tests {
             sweep.ran_out = finished;
             assert_eq!(sweep.limit_stop(), Some((-1.99, contact.clone())), "{finished:?}");
         }
+    }
+
+    #[test]
+    fn budget_s_lifts_the_fallback_intersection_cap() {
+        use solidcraft_derive::json;
+
+        let mut s = Session::default();
+        for (name, corner) in [("Wall", [0.0, 0.0, 0.0]), ("Slide", [100.0, 20.0, 20.0])] {
+            s.execute("component.activate", &json!({"component": "root"})).unwrap();
+            s.execute("component.create", &json!({"name": name, "grounded": false})).unwrap();
+            s.execute("solid.box", &json!({"length": 100.0, "width": 100.0, "height": 100.0, "corner": corner})).unwrap();
+        }
+        let at = json!({"occurrence": 0, "point": [0, 0, 0], "z": [1, 0, 0]});
+        s.execute("joint.as_built", &json!({"type": "slider", "a": 0, "b": "Slide", "at": at, "name": "Rail"})).unwrap();
+        let id = s.doc.assembly.joints.iter().find(|j| j.name == "Rail").unwrap().id;
+        let geometry = ContactGeometry::of_sets(&s, &[]).unwrap();
+        let touch = 100.0 * 3.0_f64.sqrt() * 1e-6;
+
+        // Without `budget_s` (`deadline: None`), `fallback_cap: 1` runs out on the first undecided
+        // sample (`at_start` + `volume_at` need 2 fallback intersections) and stops on `"intersections"`.
+        let capped = Sweep {
+            id,
+            index: 0,
+            from: 0.0,
+            to: -3.0 * touch,
+            step: Some(0.5 * touch),
+            refine: 1e-3,
+            report_gaps: false,
+            budget: MAX_WORK,
+            fallback_cap: 1,
+            deadline: None,
+            free: false,
+        };
+        let without_budget = run(&s, geometry.clone(), capped, GivenUp::new(), "joint.sweep").unwrap();
+        assert_eq!(without_budget.ran_out, Some("intersections"));
+        assert!(matches!(without_budget.stop, Some((_, Stop::Other(Why::Budget)))));
+
+        // With `budget_s` (`deadline: Some(..)`), the fallback intersection cap is lifted so the
+        // same sweep completes and finds the contact instead of stopping on `"intersections"`.
+        let timed = Sweep { budget: usize::MAX, deadline: Some(web_time::Instant::now() + std::time::Duration::from_secs(60)), ..capped };
+        let with_budget = run(&s, geometry, timed, GivenUp::new(), "joint.sweep").unwrap();
+        assert_eq!(with_budget.ran_out, None);
+        assert!(matches!(with_budget.stop, Some((_, Stop::Contact { .. }))));
     }
 }

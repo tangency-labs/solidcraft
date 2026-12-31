@@ -184,3 +184,66 @@ fn sweep_joint_replies_with_its_schema() {
         sweep(&mut s, p);
     }
 }
+
+/// #33065: `unchecked_pairs` is an additive output field (not required, omitted when empty) whose
+/// items `{a, b, bodies, why}` conform to `SweepResult`'s output schema both for `"cap"` and for
+/// kernel error messages.
+#[test]
+fn unchecked_pairs_match_the_output_schema() {
+    let schema = output_schema_for::<SweepResult>();
+    let schema = schema.as_value();
+    assert!(schema["properties"].get("unchecked_pairs").is_some(), "output schema must declare unchecked_pairs: {schema}");
+    let required: Vec<&str> = schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    assert!(!required.contains(&"unchecked_pairs"), "unchecked_pairs must stay optional/additive: {schema}");
+
+    let mut s = crate::session();
+    s.param_check = ParamCheck::Warn;
+    for (id, p) in [
+        ("component.activate", json!({"component": "root"})),
+        ("component.create", json!({"name": "Base", "grounded": true})),
+        ("solid.box", json!({"length": 400, "width": 60, "height": 10, "corner": [-200, -30, -10], "operation": "new", "body_name": "Rail"})),
+        ("solid.box", json!({"length": 10, "width": 60, "height": 40, "corner": [60, -30, 0], "operation": "new", "body_name": "Stop"})),
+        ("component.activate", json!({"component": "root"})),
+        ("component.create", json!({"name": "Carriage", "grounded": false})),
+        ("solid.box", json!({"length": 60, "width": 60, "height": 5, "corner": [-30, -30, 20], "operation": "new", "body_name": "Plate"})),
+    ] {
+        s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+    }
+    for i in 0..6 {
+        for j in 0..6 {
+            let x = -25.0 + 10.0 * f64::from(i);
+            let y = -25.0 + 10.0 * f64::from(j);
+            s.execute(
+                "solid.cylinder",
+                &json!({"diameter": 4, "height": 20, "base": [x, y, 0], "operation": "new", "body_name": format!("Pin_{i}_{j}")}),
+            )
+            .unwrap_or_else(|e| panic!("cylinder {i},{j}: {e}"));
+        }
+    }
+    s.execute("component.activate", &json!({"component": "root"})).unwrap();
+    let at = |o: &str| json!({"occurrence": o, "point": [0, 0, 0], "z": [1, 0, 0]});
+    s.execute("joint.create", &json!({"type": "slider", "a": at("Base"), "b": at("Carriage"), "flip": true, "name": "X"})).unwrap();
+
+    let capped = s
+        .execute("joint.sweep", &json!({"joint": "X", "from": 0, "to": 50, "step": 2, "occurrences": ["Carriage:1"], "against": ["Base:1"]}))
+        .unwrap();
+    assert!(conforms(schema, schema, &capped), "{capped} doesn't match {schema}");
+    assert!(capped.get("param_warnings").is_none(), "{capped}");
+    assert_eq!(capped["budget_ran_out"].as_str(), Some("intersections"), "{capped}");
+    assert!(capped["unchecked_pairs"].as_array().is_some_and(|u| !u.is_empty()), "{capped}");
+
+    // A kernel error message in `why` also conforms to the output schema.
+    let mut with_kernel_msg = capped.clone();
+    with_kernel_msg["unchecked_pairs"][0]["why"] = json!("boolean intersection failed");
+    assert!(conforms(schema, schema, &with_kernel_msg), "{with_kernel_msg} doesn't match {schema}");
+
+    let timed = s
+        .execute(
+            "joint.sweep",
+            &json!({"joint": "X", "from": 0, "to": 50, "step": 2, "occurrences": ["Carriage:1"], "against": ["Base:1"], "budget_s": 60}),
+        )
+        .unwrap();
+    assert!(conforms(schema, schema, &timed), "{timed} doesn't match {schema}");
+    assert!(timed.get("param_warnings").is_none(), "{timed}");
+    assert!(timed["budget_ran_out"].is_null() && timed.get("unchecked_pairs").is_none(), "{timed}");
+}
