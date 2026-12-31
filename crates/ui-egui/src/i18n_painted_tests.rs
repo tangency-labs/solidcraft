@@ -205,6 +205,23 @@ fn the_sweep_reports_english_only_where_a_translation_exists() {
     assert_eq!(english_leaks("ru", &["ASSEMBLY".to_string()].into(), &english, &BTreeSet::new()), ["ASSEMBLY"]);
 }
 
+/// The Back link on Home shows the same name as the tab, even for an unnamed design.
+#[test]
+fn home_translates_the_default_design_name_and_keeps_a_chosen_name() {
+    let mut h = Harness::new();
+    h.app.preferences.language = "fr".into();
+    h.app.home.show(0);
+    for (path, name, expected) in
+        [(None, "Untitled", "Revenir à Sans titre"), (None, "Wedge2", "Revenir à Wedge2"), (Some("parts/Wedge2.sc"), "Untitled", "Revenir à Wedge2")]
+    {
+        h.app.session.path = path.map(str::to_owned);
+        h.app.session.doc_mut().name = name.into();
+        h.frames(2);
+        let texts = painted(&mut h);
+        assert!(texts.contains(expected), "{expected}: {texts:?}");
+    }
+}
+
 /// #42127: a design saved as `Wedge2` keeps that name in its tab and in the Browser's top row, also
 /// where a feature `Wedge2` in it has a translated one; a design never named is still translated.
 #[test]

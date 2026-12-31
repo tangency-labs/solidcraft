@@ -137,7 +137,7 @@ pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context, selected: Option<u64
         Ok(_) => {
             close_panel(app);
         }
-        Err(error) => app.set_status(error, true),
+        Err(error) => super::say_refused(app, "drawing.revision.tag.edit", &error),
     }
 }
 
@@ -171,6 +171,6 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
     }
     app.drawing_workspace.revision_tag = Some(draft);
     if clicked && let Err(error) = app.run("drawing.revision.tag.add", params) {
-        app.set_status(error, true);
+        super::say_refused(app, "drawing.revision.tag.add", &error);
     }
 }

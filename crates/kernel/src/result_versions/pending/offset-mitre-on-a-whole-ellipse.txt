@@ -1,0 +1,1 @@
+offset: the mitre at a sharp corner of a round pipe lies on one whole ellipse, not on halves cut where the pipes touch (#40910)

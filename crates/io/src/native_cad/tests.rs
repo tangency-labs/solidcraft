@@ -38,6 +38,10 @@ const KNOB_FCSTD: &[u8] = include_bytes!("fixtures/knob.FCStd");
 /// FreeCAD 26.3).
 const PLATE_FCSTD: &[u8] = include_bytes!("fixtures/plate.FCStd");
 
+/// A PartDesign body whose history ends in a Thickness, which is not rebuilt, with its three
+/// sketches (fixtures/make_shelled_fcstd.py).
+const SHELLED_FCSTD: &[u8] = include_bytes!("fixtures/shelled.FCStd");
+
 /// Two PartDesign bodies that each start from a BaseFeature, a copy of a Part box, saved from
 /// FreeCAD's window: "Bracket" copies the hidden 40 × 20 × 10 mm box "Blank", with a 10 × 10 mm
 /// square padded 25 mm through the base and a 6 mm circle pocketed 4 mm into its top; "Stock"
@@ -1880,6 +1884,28 @@ fn a_file_with_no_face_gives_its_sketches_alone() {
     assert!(native_cad_shapeless_sketches(BLOCK_3DM, "block.3dm").is_none());
 }
 
+/// A FreeCAD file's design is read once: what was read for the rebuild gives the sketches too,
+/// the same as a reading of their own gives, whether the rebuild came out or not. A second rebuild
+/// from one reading is refused: the first let go of the shapes it needs.
+#[test]
+fn a_freecad_history_read_once_gives_the_rebuild_and_the_sketches() {
+    let named = |d: Result<NativeDesign, String>| d.map(|d| (d.doc.features.iter().map(|f| f.name.clone()).collect::<Vec<_>>(), d.warnings));
+    for (bytes, file, rebuilds, alone) in [
+        (BRACKET_FCSTD, "bracket.FCStd", true, false),
+        (SHELLED_FCSTD, "shelled.FCStd", false, false),
+        (SKETCH_ONLY_FCSTD, "sketch_only.FCStd", false, true),
+        (BLOCK_3DM, "block.3dm", false, false),
+    ] {
+        let mut history = native_cad_history(bytes, file);
+        assert_eq!(history.design(bytes, file).is_ok(), rebuilds, "{file}");
+        assert!(history.design(bytes, file).is_err(), "{file}");
+        let sketches = history.into_sketches();
+        assert_eq!(sketches.alone, alone, "{file}");
+        assert_eq!(sketches.read.is_ok(), file != "block.3dm", "{file}");
+        assert_eq!(named(sketches.read), named(native_cad_sketches(bytes, file)), "{file}");
+    }
+}
+
 /// A polar pattern's pitch becomes our angle only where it means the same: four copies 90° apart
 /// are a whole turn, four 30° apart the 90° from the first to the last; four 120° apart, or a hair
 /// under (which the written angle's rounding takes to a whole turn, spread 90° apart), have none.
@@ -1909,4 +1935,209 @@ fn a_dialog_that_goes_by_the_last_extension_lists_creo_versions() {
     }
     assert_eq!(dialog_last_extensions("step"), ["step"]);
     assert_eq!(dialog_last_extensions("step.gz"), ["gz"], "all such a dialog sees of part.step.gz");
+}
+
+// Small FreeCAD files to compare import routes with, face by face (#42580). Beside each lies the
+// list of its faces, worked out by hand from the script that made it, not read from an import.
+macro_rules! listed {
+    ($name:literal) => {
+        ListedFile {
+            file: concat!($name, ".FCStd"),
+            bytes: include_bytes!(concat!("fixtures/", $name, ".FCStd")),
+            faces: include_str!(concat!("fixtures/", $name, ".faces.json")),
+        }
+    };
+}
+
+/// A FreeCAD file and its list of faces.
+struct ListedFile {
+    file: &'static str,
+    bytes: &'static [u8],
+    faces: &'static str,
+}
+
+/// A colour as the list has it, or none.
+fn listed_colour(face: &serde_json::Value) -> Option<[f32; 3]> {
+    Some(serde_json::from_value::<[u8; 3]>(face.get("colour")?.clone()).unwrap().map(|c| f32::from(c) / 255.0))
+}
+
+/// Why face `i` of `body` is not the listed `face`: its surface, area, centre or colour, or a
+/// listed point it does not run through.
+fn face_misses(body: &solidcraft_kernel::Body, i: usize, face: &serde_json::Value) -> Option<String> {
+    use solidcraft_geom::prelude::*;
+    use solidcraft_kernel::FaceSurface;
+    let number = |k: &str| face[k].as_f64().unwrap();
+    let vector = |v: &serde_json::Value| cad_values::Vec3::from(serde_json::from_value::<[f64; 3]>(v.clone()).unwrap());
+    let along = |a: cad_values::Vec3, b: cad_values::Vec3| (a - b).len() < 1e-9;
+    let surface = solidcraft_kernel::face_surface(body, i);
+    let as_listed = match (face["surface"].as_str().unwrap(), surface) {
+        // Its place is its centre's.
+        ("plane", Some(FaceSurface::Plane { normal, .. })) => along(normal.vec(), vector(&face["normal"])),
+        ("cylinder", Some(FaceSurface::Cylinder { origin, axis, radius })) => {
+            let (axis, listed) = (axis.vec(), vector(&face["axis"]));
+            let off = origin - vector(&face["axis_through"]);
+            (radius - number("radius")).abs() < 1e-6
+                && (along(axis, listed) || along(axis * -1.0, listed))
+                && (off - listed * off.dot(listed)).len() < 1e-6
+        }
+        // A flat face the file holds as a spline may stay one, but it has to be flat.
+        ("plane", None) if face["held_as"] == "spline" => {
+            body.face_plane_normal(i).unwrap().is_some_and(|n| along(cad_values::Vec3::from(n.value), vector(&face["normal"])))
+        }
+        ("other", None) => true,
+        _ => false,
+    };
+    if !as_listed {
+        return Some(format!("surface {surface:?}"));
+    }
+    let Ok(Some((area, centre))) = body.face_centroid(i) else { return Some("no area".into()) };
+    if (area - number("area")).abs() > 1e-6 * number("area") {
+        return Some(format!("area {area}"));
+    }
+    if (centre - vector(&face["centre"])).len() > 1e-5 {
+        return Some(format!("centre {centre:?}"));
+    }
+    for p in face["points"].as_array().into_iter().flatten().map(vector) {
+        if !body.faces_within(p, 1e-6).unwrap().iter().any(|(f, _)| *f == i) {
+            return Some(format!("does not run through {p:?}"));
+        }
+    }
+    let painted = body.paint().and_then(|p| p.faces.iter().find(|f| f.face == i)).map(|f| f.color).or_else(|| body.color());
+    let same = match (painted, listed_colour(face)) {
+        (Some(got), Some(want)) => got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1.0 / 510.0),
+        (got, want) => got == want,
+    };
+    (!same).then(|| format!("colour {painted:?}"))
+}
+
+/// The ways in which `bodies` are not the listed ones: a volume, a face more or less, and every
+/// listed face none of theirs is, with what its nearest face is instead. A listed body is
+/// compared with the one whose faces lie nearest its own, so their order does not matter.
+fn differences(listed: &ListedFile, bodies: &[solidcraft_kernel::Body]) -> Vec<String> {
+    use solidcraft_geom::prelude::*;
+    let list: serde_json::Value = serde_json::from_str(listed.faces).unwrap();
+    let want = list["bodies"].as_array().unwrap();
+    let mut out = Vec::new();
+    if bodies.len() != want.len() {
+        out.push(format!("{} bodies, not {}", bodies.len(), want.len()));
+    }
+    let mut free: Vec<usize> = (0..bodies.len()).collect();
+    for (n, body) in want.iter().enumerate() {
+        let faces = body["faces"].as_array().unwrap();
+        let misses = |b: usize| {
+            let found: Vec<Vec<Option<String>>> =
+                faces.iter().map(|f| (0..bodies[b].face_count()).map(|i| face_misses(&bodies[b], i, f)).collect()).collect();
+            let mut out = Vec::new();
+            let mut used = std::collections::BTreeSet::new();
+            for (f, tried) in faces.iter().zip(&found) {
+                match tried.iter().enumerate().find(|(i, why)| why.is_none() && !used.contains(i)) {
+                    Some((i, _)) => {
+                        used.insert(i);
+                    }
+                    None => {
+                        let at: [f64; 3] = serde_json::from_value(f["centre"].clone()).unwrap();
+                        let near = (0..bodies[b].face_count())
+                            .filter_map(|i| Some((i, (bodies[b].face_centroid(i).ok()??.1 - cad_values::Vec3::from(at)).len())))
+                            .min_by(|a, b| a.1.total_cmp(&b.1));
+                        let why = near.and_then(|(i, _)| tried[i].clone()).unwrap_or_else(|| "no face".into());
+                        out.push(format!("body {n}: {} at {at:?}, area {}: {why}", f["surface"], f["area"]));
+                    }
+                }
+            }
+            if bodies[b].face_count() != faces.len() {
+                out.push(format!("body {n}: {} faces, not {}", bodies[b].face_count(), faces.len()));
+            }
+            let volume = body["volume"].as_f64().unwrap();
+            match solidcraft_kernel::measure(&bodies[b]) {
+                Ok(m) if (m.volume - volume).abs() <= 1e-6 * volume => {}
+                m => out.push(format!("body {n}: volume {:?}, not {volume}", m.map(|m| m.volume))),
+            }
+            out
+        };
+        // How far each listed face's centre is from the nearest of the body's, added up.
+        let away = |b: usize| -> f64 {
+            let centres: Vec<_> = (0..bodies[b].face_count()).filter_map(|i| Some(bodies[b].face_centroid(i).ok()??.1)).collect();
+            let from = |f: &serde_json::Value| cad_values::Vec3::from(serde_json::from_value::<[f64; 3]>(f["centre"].clone()).unwrap());
+            faces.iter().map(|f| centres.iter().map(|c| (*c - from(f)).len()).fold(f64::MAX, f64::min)).sum()
+        };
+        let Some(k) = (0..free.len()).min_by(|&a, &b| away(free[a]).total_cmp(&away(free[b]))) else { continue };
+        out.extend(misses(free.remove(k)));
+    }
+    out
+}
+
+/// What `reader` makes of `listed`, less the hidden shapes the import leaves out, against its list.
+fn read_differences(listed: &ListedFile, reader: crate::StepReader) -> Vec<String> {
+    let sf = read(listed.bytes, listed.file, reader);
+    let solidcraft_doc::FeatureKind::Import { skip, .. } = &sf.kind else { panic!("not an Import feature") };
+    let bodies: Vec<_> = sf.import.bodies.iter().zip(0u64..).filter(|(_, n)| !skip.contains(n)).map(|(b, _)| b.body.clone()).collect();
+    differences(listed, &bodies)
+}
+
+const WINDOWED_PLATE: ListedFile = listed!("windowed_plate");
+const HALF_ROUND: ListedFile = listed!("half_round");
+const DISH: ListedFile = listed!("dish");
+const TROUGH: ListedFile = listed!("trough");
+const PAINTED_BOX: ListedFile = listed!("painted_box");
+const TURNED_HOLES: ListedFile = listed!("turned_holes");
+const STALE_HOLES: ListedFile = listed!("stale_holes");
+
+/// #42580: every face of every comparison file comes in over STEP as listed: a face with two inner
+/// loops, a cylinder used on both sides of its seam, a paraboloid, an offset surface, holes in
+/// their place, and in a part and two instances of it an orange, a black and four blue faces.
+#[test]
+fn freecad_comparison_files_come_in_over_step_as_listed() {
+    for listed in [&PAINTED_BOX, &WINDOWED_PLATE, &HALF_ROUND, &DISH, &TROUGH, &TURNED_HOLES, &STALE_HOLES] {
+        assert_eq!(read_differences(listed, crate::StepReader::SolidCraft), Vec::<String>::new(), "{}", listed.file);
+    }
+}
+
+/// #42580: read straight from the file's geometry, the faces both routes can hold are as listed.
+#[test]
+fn freecad_comparison_files_come_in_without_step_as_listed() {
+    for listed in [&WINDOWED_PLATE, &HALF_ROUND, &TURNED_HOLES, &STALE_HOLES] {
+        assert_eq!(read_differences(listed, crate::StepReader::Cadmpeg), Vec::<String>::new(), "{}", listed.file);
+    }
+}
+
+/// #42580: a swept parabola and an offset surface are read over STEP only. Without STEP the import
+/// says which faces it left out, and the flat ones beside them are as listed.
+#[test]
+fn a_face_only_the_step_route_can_hold_is_left_out_with_a_warning() {
+    for (listed, flat) in [(&DISH, 1), (&TROUGH, 4)] {
+        let sf = read(listed.bytes, listed.file, crate::StepReader::Cadmpeg);
+        assert!(sf.warnings.iter().any(|w| w.contains("left out") && w.contains("not supported yet")), "{}: {:?}", listed.file, sf.warnings);
+        let [body] = sf.import.bodies.as_slice() else { panic!("{}: one body", listed.file) };
+        let list: serde_json::Value = serde_json::from_str(listed.faces).unwrap();
+        let planes: Vec<_> = list["bodies"][0]["faces"].as_array().unwrap().iter().filter(|f| f["surface"] == "plane").collect();
+        assert_eq!((body.closed, body.body.face_count(), planes.len()), (false, flat, flat), "{}", listed.file);
+        for face in planes {
+            let misses: Vec<_> = (0..flat).map(|i| face_misses(&body.body, i, face)).collect();
+            assert!(misses.contains(&None), "{}: {face}: {misses:?}", listed.file);
+        }
+    }
+}
+
+/// #42580: the painted box has its colours without STEP too.
+#[test]
+fn a_freecad_parts_colours_come_in_without_step() {
+    assert_eq!(read_differences(&PAINTED_BOX, crate::StepReader::Cadmpeg), Vec::<String>::new());
+}
+
+/// #42580: holes drawn on a turned sketch are rebuilt where FreeCAD has them, not a quarter turn
+/// off, where the volume, area, extent and centroid would be the same.
+#[test]
+fn a_rebuilt_history_has_the_holes_of_a_turned_sketch_in_place() {
+    let d = native_cad_design(TURNED_HOLES.bytes, TURNED_HOLES.file).unwrap();
+    assert_eq!(types(&d), ["Sketch", "ExtrudeFeature", "Sketch", "ExtrudeFeature"]);
+    assert_eq!(differences(&TURNED_HOLES, &design::evaluate(&d.doc).unwrap()), Vec::<String>::new());
+}
+
+/// #4553: a history that rebuilds holes elsewhere than the file's solid has them is not taken for
+/// it, though the volume, extent and centroid agree.
+#[test]
+fn a_rebuilt_history_with_the_holes_elsewhere_is_refused() {
+    if let Ok(d) = native_cad_design(STALE_HOLES.bytes, STALE_HOLES.file) {
+        assert_eq!(differences(&STALE_HOLES, &design::evaluate(&d.doc).unwrap()), Vec::<String>::new());
+    }
 }
