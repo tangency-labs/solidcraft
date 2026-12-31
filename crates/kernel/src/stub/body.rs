@@ -729,6 +729,20 @@ impl Body {
         true
     }
 
+    /// Whether a circular edge of the body, or the centre of one, may lie within `reach` of `p`:
+    /// always `true`, as [`Body::edges_may_reach`].
+    #[must_use]
+    pub fn circle_edges_may_reach(&self, _p: Vec3, _reach: f64) -> bool {
+        true
+    }
+
+    /// Whether a cylindrical wall of the body may lie within `reach` of `p`: always `true`, as
+    /// [`Body::edges_may_reach`].
+    #[must_use]
+    pub fn cylinder_walls_may_reach(&self, _p: Vec3, _reach: f64) -> bool {
+        true
+    }
+
     /// Whether this body is `source` where the rigid motion `m` puts it. The stub reads no record
     /// to compare, so `false` (counted), the answer for a shape that was changed.
     #[must_use]
@@ -825,6 +839,14 @@ impl Body {
     pub fn vertex_point(&self, vertex: usize) -> Option<Vec3> {
         let id = self.numbered()?.1.vertex_id(vertex)?;
         self.held.vertex_point(id)?.ok().map(Vec3::from)
+    }
+
+    /// How many corners face `face` has where face `other_face` of `other` has the same ones within
+    /// `tol`. `None` always, in the stub build: it numbers no body's record ([`Body::try_record`]),
+    /// so it knows no face's own edges.
+    #[must_use]
+    pub fn face_corners_match(&self, _face: usize, _other: &Body, _other_face: usize, _tol: f64) -> Option<usize> {
+        None
     }
 
     /// Its pieces.

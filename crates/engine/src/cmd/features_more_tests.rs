@@ -8,7 +8,7 @@ use solidcraft_doc::kernel::{Body, EdgeInfo};
 use solidcraft_doc::{ModelBody, ModelState};
 use std::cell::Cell;
 
-use super::{edge_floor, edge_mid};
+use super::{circle_pick, edge_floor, edge_mid};
 use crate::Session;
 
 #[test]
@@ -15213,6 +15213,170 @@ fn bench_edge_mid_sampled_bodies() {
     }
 }
 
+// `snap_point`'s `circle_center` asks a body for its circles, which makes its exact kernel form,
+// only when the point may reach one. The circle it finds is the one asking every body found.
+
+/// `circle_pick` as it was when it asked every body.
+fn circle_pick_before(st: &ModelState, at: Vec3) -> Result<Option<(Vec3, Vec3)>, String> {
+    use solidcraft_doc::kernel::{FaceSurface, circle_edge_at, face_edge_indices, face_surface, rim_circle};
+    let mut on_edge: Option<(f64, &Body, usize)> = None;
+    for b in &st.bodies {
+        if let Some((e, d)) = circle_edge_at(&b.body, at, solidcraft_doc::pick_reach(b), &[]).map_err(|e| e.to_string())?
+            && on_edge.is_none_or(|(x, ..)| d < x)
+        {
+            on_edge = Some((d, &b.body, e));
+        }
+    }
+    let mut found = on_edge.map(|(_, b, e)| (b, e));
+    for b in &st.bodies {
+        if found.is_some() {
+            break;
+        }
+        let walls = solidcraft_doc::appearance::faces_within(b, at, solidcraft_doc::pick_reach(b));
+        let walls = walls.into_iter().filter(|&f| matches!(face_surface(&b.body, f), Some(FaceSurface::Cylinder { .. })));
+        let rims: Vec<usize> = walls.flat_map(|f| face_edge_indices(&b.body, f)).collect();
+        if !rims.is_empty() {
+            found = circle_edge_at(&b.body, at, f64::MAX, &rims).map_err(|e| e.to_string())?.map(|(e, _)| (&b.body, e));
+        }
+    }
+    let Some((b, e)) = found else { return Ok(None) };
+    let rim = rim_circle(b, e).map_err(|e| e.to_string())?.ok_or("that circle lies between two round faces and faces out of its body neither way")?;
+    Ok(Some((rim.center, rim.axis.vec())))
+}
+
+/// `circle_pick` at `at`, checked bit for bit against asking every body. That search runs after it.
+fn same_circle_as_before(st: &ModelState, at: Vec3) -> Option<(Vec3, Vec3)> {
+    let bits = |r: &Result<Option<(Vec3, Vec3)>, String>| r.clone().map(|c| c.map(|(centre, axis)| (bits(Some(centre)), bits(Some(axis)))));
+    let after = circle_pick(st, at, &|_| true);
+    let before = circle_pick_before(st, at);
+    assert_eq!(bits(&after), bits(&before), "circle_pick at {at:?}");
+    after.ok().flatten()
+}
+
+/// A 10 x 6 x 4 plate with a bore of radius 1 through it at (3, 3), and `count` copies of it placed
+/// lazily as [`grid`] places its boxes.
+#[cfg(feature = "solidcore")]
+fn bored_grid(count: usize) -> (ModelState, Vec<[[f64; 4]; 4]>) {
+    let drill = solidcraft_kernel::cylinder(Vec3::new(3.0, 3.0, -1.0), Vec3::Z, 1.0, 6.0).unwrap();
+    let plate = solidcraft_kernel::boolean(&block([0.0; 3], [10.0, 6.0, 4.0]), &drill, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap();
+    let places: Vec<_> = (0..count).map(|i| placement(0.1 * i as f64, 0.05 * i as f64, grid_corner(i))).collect();
+    let copies: Vec<Body> = places.iter().map(|m| placed(&plate, *m)).collect();
+    assert!(copies.iter().all(Body::has_pending_lazy_record), "a plate placed rigidly is placed lazily");
+    (state(copies), places)
+}
+
+/// The point `p` of a part, where `m` places it.
+#[cfg(feature = "solidcore")]
+fn at_place(m: &[[f64; 4]; 4], p: [f64; 3]) -> Vec3 {
+    let on = |k: usize| m[0][k] * p[0] + m[1][k] * p[1] + m[2][k] * p[2] + m[3][k];
+    Vec3::new(on(0), on(1), on(2))
+}
+
+#[cfg(feature = "solidcore")]
+#[test]
+fn circle_pick_leaves_far_parts_unmoved_and_finds_the_bore() {
+    // On the bore's top rim, at the rim's centre, and on the bore's wall nearer the top: the top
+    // rim, whose centre is (3, 3, 4), facing up out of the plate.
+    for pick in [[4.0, 3.0, 4.0], [3.0, 3.0, 4.0], [4.0, 3.0, 2.5]] {
+        let (st, places) = bored_grid(60);
+        let m = &places[23];
+        let (centre, axis) = circle_pick(&st, at_place(m, pick), &|_| true).unwrap().unwrap();
+        assert!(centre.dist(at_place(m, [3.0, 3.0, 4.0])) < 1e-9, "{pick:?}: {centre:?}");
+        assert!(axis.dist(at_place(m, [0.0, 0.0, 1.0]) - at_place(m, [0.0; 3])) < 1e-9, "{pick:?}: {axis:?}");
+        let moved = st.bodies.iter().filter(|b| !b.body.has_pending_lazy_record()).count();
+        assert!((1..=3).contains(&moved), "{pick:?}: {moved} of 60 plates read");
+        same_circle_as_before(&st, at_place(m, pick));
+    }
+}
+
+#[cfg(feature = "solidcore")]
+#[test]
+fn circle_pick_finds_the_circle_asking_every_body_found() {
+    let mut rng = Rng(0x2821_2005);
+    let (mut found, mut none) = (0, 0);
+    for _ in 0..3 {
+        // Built again each round, so the placed copies start unmoved.
+        let (grid, places) = bored_grid(12);
+        let st = state(parts().into_iter().chain(grid.bodies.iter().map(|b| b.body.clone())).collect());
+        let points = sampled_points(&state(parts()));
+        for k in 0..60_usize {
+            let m = &places[rng.index(places.len())];
+            let turn = std::f64::consts::TAU * rng.unit();
+            let (s, c) = turn.det_sin_cos();
+            // From on the circle or the wall to past the reach (0.2 % of the body's size).
+            let off = [1e-6, 0.01, 0.03, 0.5][k / 6 % 4];
+            let at = match k % 6 {
+                0 => at_place(m, [3.0 + c, 3.0 + s, 4.0]) + rng.point(-off, off),
+                1 => at_place(m, [3.0, 3.0, 0.0]) + rng.point(-off, off),
+                2 => at_place(m, [3.0 + c, 3.0 + s, rng.within(0.0, 4.0)]) + rng.point(-off, off),
+                3 => near_one_of(&points, &mut rng, off),
+                4 => Vec3::new(25.0, 3.0, 0.0) + rng.point(-off, off),
+                _ => rng.point(-80.0, 80.0),
+            };
+            if same_circle_as_before(&st, at).is_some() {
+                found += 1;
+            } else {
+                none += 1;
+            }
+        }
+    }
+    assert!(found > 60 && none > 30, "{found} picks on a circle, {none} on none");
+    // Two bodies with the same circle: the first keeps it. A point not finite asks every body.
+    let pin = || solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 2.0, 5.0).unwrap();
+    assert!(same_circle_as_before(&state(vec![pin(), pin()]), Vec3::new(2.0, 0.0, 5.0)).is_some());
+    for at in [Vec3::new(f64::NAN, 0.0, 0.0), Vec3::new(0.0, f64::INFINITY, 0.0), Vec3::new(1e300, 0.0, 0.0)] {
+        same_circle_as_before(&state(vec![pin(), pin()]), at);
+    }
+}
+
+/// A cylinder of radius 3 and height 5 as an import may leave it: its top rim and the end of its
+/// seam lie 0.1 below the end of its wall, which their tolerance says.
+#[cfg(feature = "solidcore")]
+fn loose_rimmed_pin() -> Body {
+    use cad_values::brep::Curve;
+    let mut record = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 3.0, 5.0).unwrap().record().clone();
+    let mut lowered = 0;
+    for e in &mut record.edges {
+        match &mut e.curve {
+            Curve::Circle { frame, .. } if frame.origin[2] > 4.0 => {
+                frame.origin[2] = 4.9;
+                let Some(Curve::RationalSpline { knots, homogeneous }) = e.nurbs.as_deref() else { panic!("a rim has a form") };
+                let homogeneous = homogeneous.iter().map(|&[x, y, _, w]| [x, y, 4.9 * w, w]).collect();
+                e.nurbs = Some(Curve::RationalSpline { knots: knots.clone(), homogeneous }.into());
+            }
+            Curve::Line { start, end } => {
+                assert_eq!((start[2], end[2], e.interval), (0.0, 1.0, [0.0, 5.0]));
+                end[2] = 4.9 / 5.0;
+            }
+            _ => continue,
+        }
+        e.tolerance = 0.11;
+        lowered += 1;
+    }
+    assert_eq!(lowered, 2);
+    for v in record.vertices.iter_mut().filter(|v| v.point[2] > 4.0) {
+        v.point[2] = 4.9;
+        v.tolerance = 0.11;
+    }
+    Body::from_record(record).unwrap()
+}
+
+#[cfg(feature = "solidcore")]
+#[test]
+fn circle_pick_on_a_wall_past_its_loose_rim_finds_the_rim() {
+    let far = placement(0.0, 0.0, [40.0, 7.0, 1.0]);
+    for st in [state(vec![loose_rimmed_pin()]), state(vec![block([-30.0; 3], [-20.0; 3]), placed(&loose_rimmed_pin(), far)])] {
+        for turn in 0..16 {
+            let (s, c) = (std::f64::consts::TAU * f64::from(turn) / 16.0).det_sin_cos();
+            let on_wall = [3.0 * c, 3.0 * s, 4.97];
+            let at = if st.bodies.len() == 1 { Vec3::from(on_wall) } else { at_place(&far, on_wall) };
+            let pin = st.bodies.last().unwrap();
+            assert!(!pin.body.edges_may_reach(at, 2.0 * solidcraft_doc::pick_reach(pin)), "the wall runs on past the reach of its edges");
+            assert!(same_circle_as_before(&st, at).is_some(), "no rim at turn {turn} of 16");
+        }
+    }
+}
+
 // Refs #8842: the annular end of a revolved tube must accept a sketch.
 #[test]
 fn revolved_tube_end_accepts_an_exact_face_sketch() {
@@ -15309,72 +15473,91 @@ fn is_the_pyramid_of_the_drafted_post(post: &ModelBody) {
     assert!(post.body.validity().is_empty(), "{:?}", post.body.validity());
 }
 
-/// Whether the draft `Taper` built at 20°, the pyramid checked, rather than being refused.
-fn taper_built_the_pyramid(s: &Session, post: &str) -> bool {
-    let id = s.doc.features.iter().find(|f| f.name == "Taper").map(|f| f.id).expect("the draft");
-    let built = s.model.result(id).expect("the draft's result").error.is_none();
-    if built {
-        is_the_pyramid_of_the_drafted_post(s.model.state().body(post).unwrap());
-    }
-    built
-}
-
-/// A draft the kernel refuses at a face says which: the four walls of a post 10 × 10 × 50
-/// drafted 20° about its bottom meet before the top, and the kernel names the -X wall, whose
-/// edge closes to nothing. The error lists it (body, face, name, the feature that made it, its
-/// kind and why) and keeps the kernel call's failure code; nothing changes. A kernel that builds
-/// the draft makes the pyramid the walls close to.
+/// The four walls of that post drafted 20° are refused, or are that pyramid.
 #[test]
-fn a_draft_refused_at_a_face_lists_the_face_and_keeps_its_code() {
-    use solidcraft_doc::{RefusedHead, RefusedKind, RefusedWhy};
+fn a_draft_whose_walls_meet_below_the_top_is_refused_or_the_pyramid() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 50, "body_name": "Post"}));
-    let (features, volume) = (s.doc.features.len(), body_volume(&s, "Post"));
-    let draft = json!({"faces": [[10, 5, 25], [0, 5, 25], [5, 10, 25], [5, 0, 25]], "angle": "20 deg", "neutral": "XY", "body": "Post"});
-    let e = match s.execute("solid.draft", &draft) {
-        Ok(_) => return is_the_pyramid_of_the_drafted_post(s.model.state().body("Post").unwrap()),
-        Err(e) => e,
-    };
-    let refused = e.refused_faces().unwrap_or_else(|| panic!("no faces listed: {e}"));
-    assert_eq!(refused.body, "Post");
+    let draft = json!({"faces": POST_WALLS, "angle": "20 deg", "neutral": "XY", "body": "Post"});
+    match s.execute("solid.draft", &draft) {
+        Ok(_) => is_the_pyramid_of_the_drafted_post(s.model.state().body("Post").unwrap()),
+        Err(e) => assert!(e.refused_faces().is_some(), "no faces listed: {e}"),
+    }
+}
+
+/// A point on each wall of [`post_with_a_boss`].
+const POST_WALLS: [[f64; 3]; 4] = [[10.0, 5.0, 25.0], [0.0, 5.0, 25.0], [5.0, 10.0, 25.0], [5.0, 0.0, 25.0]];
+
+/// A post 10 × 10 × 50 with a round boss of radius 2, 5 high, on the middle of its top.
+///
+/// Its walls drafted 20° about the bottom have no right shape, in any kernel: they meet
+/// `5 / tan 20°` = 13.737 above the base, so the top the boss stands on is gone and the boss would
+/// hang in the air at 50. The bare post would be a pyramid. Drafted 2° it builds: at 50 the walls
+/// are `50 tan 2°` = 1.746 in, which leaves a top 6.508 wide for the boss of 4.
+fn post_with_a_boss(s: &mut Session) {
+    run(s, "solid.box", json!({"length": 10, "width": 10, "height": 50, "body_name": "Post"}));
+    let boss = json!({"radius": 2, "height": 5, "base": [5, 5, 50], "axis": [0, 0, 1], "operation": "join", "targets": ["Post"]});
+    run(s, "solid.cylinder", boss);
+}
+
+/// That the refused 20° draft of [`post_with_a_boss`] lists one of its four walls, as one whose edge
+/// closes to nothing, on `body` and made by `feature`. All four close alike: which one is named is the
+/// kernel's choice.
+fn lists_one_wall_of_the_post(s: &Session, refused: &solidcraft_doc::RefusedFaces, body: &str, feature: &str) {
+    use solidcraft_doc::{RefusedHead, RefusedKind, RefusedWhy};
+    assert_eq!(refused.body, body);
+    let RefusedHead::Draft { degrees } = refused.head else { panic!("{:?}", refused.head) };
+    assert!((degrees - 20.0).abs() < 1e-9, "{degrees}");
     let [group] = refused.groups.as_slice() else { panic!("{refused:?}") };
     assert_eq!(group.why, RefusedWhy::EdgeVanishes);
     let [face] = group.faces.as_slice() else { panic!("{refused:?}") };
-    assert_eq!((face.name.as_str(), face.feature.as_deref(), face.kind), ("F1:-x", Some("Box1"), RefusedKind::Wall));
-    let RefusedHead::Draft { degrees } = refused.head else { panic!("{:?}", refused.head) };
-    assert!((degrees - 20.0).abs() < 1e-9, "{degrees}");
+    assert!(["F1:-x", "F1:+x", "F1:-y", "F1:+y"].contains(&face.name.as_str()), "{refused:?}");
+    assert_eq!((face.feature.as_deref(), face.kind), (Some(feature), RefusedKind::Wall));
     let state = s.model.state();
-    let names = solidcraft_doc::naming::face_names(state.body("Post").unwrap());
-    assert_eq!(names.get(face.face).map(String::as_str), Some("F1:-x"), "the face index is the record's");
+    let names = solidcraft_doc::naming::face_names(state.body(body).unwrap());
+    assert_eq!(names.get(face.face), Some(&face.name), "the face index is the record's");
+}
+
+/// The list of the refused draft `Taper`.
+fn listed_by_taper(s: &Session) -> std::sync::Arc<solidcraft_doc::RefusedFaces> {
+    let id = s.doc.features.iter().find(|f| f.name == "Taper").map(|f| f.id).expect("the draft");
+    s.model.result(id).and_then(|r| r.refused_faces.clone()).unwrap_or_else(|| panic!("the 20° draft lists no face"))
+}
+
+/// A draft the kernel refuses at a face says which: the four walls of [`post_with_a_boss`]
+/// drafted 20° about its bottom meet before the top, and the kernel names one of them, whose
+/// edge closes to nothing. The error lists it (body, face, name, the feature that made it, its
+/// kind and why) and keeps the kernel call's failure code; nothing changes.
+#[test]
+fn a_draft_refused_at_a_face_lists_the_face_and_keeps_its_code() {
+    let mut s = Session::default();
+    post_with_a_boss(&mut s);
+    let (features, volume) = (s.doc.features.len(), body_volume(&s, "Post"));
+    let draft = json!({"faces": POST_WALLS, "angle": "20 deg", "neutral": "XY", "body": "Post"});
+    let e = s.execute("solid.draft", &draft).unwrap_err();
+    let refused = e.refused_faces().unwrap_or_else(|| panic!("no faces listed: {e}"));
+    lists_one_wall_of_the_post(&s, refused, "Post", "Box1");
     assert!(e.error_code().is_some_and(|c| c.class == "refusal"), "{:?}", e.error_code());
     assert_eq!((s.doc.features.len(), body_volume(&s, "Post")), (features, volume), "nothing changes");
 }
 
 /// The same refusal reached by redefining a built draft (`timeline.redefine`, the marker at the
-/// end, as a script or an agent edits it): the post drafted 5° builds, and redefined to 20° the
-/// error lists the -X wall with its code, as the draft's own command does (the redefine runs the
-/// constructor in the draft's place, which refuses it there); the 5° draft stays.
+/// end, as a script or an agent edits it): the post drafted 2° builds, and redefined to 20° the
+/// error lists a wall with its code, as the draft's own command does (the redefine runs the
+/// constructor in the draft's place, which refuses it there); the 2° draft stays.
 #[test]
 fn a_draft_redefined_to_a_refused_angle_lists_the_face() {
-    use solidcraft_doc::RefusedWhy;
     let mut s = Session::default();
-    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 50, "body_name": "Post"}));
-    let faces = json!([[10, 5, 25], [0, 5, 25], [5, 10, 25], [5, 0, 25]]);
-    run(&mut s, "solid.draft", json!({"faces": faces, "angle": "5 deg", "neutral": "XY", "body": "Post", "name": "Taper"}));
+    post_with_a_boss(&mut s);
+    run(&mut s, "solid.draft", json!({"faces": POST_WALLS, "angle": "2 deg", "neutral": "XY", "body": "Post", "name": "Taper"}));
     let (features, volume) = (s.doc.features.len(), body_volume(&s, "Post"));
     let redefine =
-        json!({"feature": "Taper", "command": "solid.draft", "params": {"faces": faces, "angle": "20 deg", "neutral": "XY", "body": "Post"}});
-    let e = match s.execute("timeline.redefine", &redefine) {
-        Ok(_) => return is_the_pyramid_of_the_drafted_post(s.model.state().body("Post").unwrap()),
-        Err(e) => e,
-    };
+        json!({"feature": "Taper", "command": "solid.draft", "params": {"faces": POST_WALLS, "angle": "20 deg", "neutral": "XY", "body": "Post"}});
+    let e = s.execute("timeline.redefine", &redefine).unwrap_err();
     let refused = e.refused_faces().unwrap_or_else(|| panic!("no faces listed: {e}"));
-    let [group] = refused.groups.as_slice() else { panic!("{refused:?}") };
-    assert_eq!(group.why, RefusedWhy::EdgeVanishes);
-    let [face] = group.faces.as_slice() else { panic!("{refused:?}") };
-    assert_eq!((face.name.as_str(), face.feature.as_deref()), ("F1:-x", Some("Box1")));
+    lists_one_wall_of_the_post(&s, refused, "Post", "Box1");
     assert!(e.error_code().is_some_and(|c| c.class == "refusal"), "{:?}", e.error_code());
-    assert_eq!((s.doc.features.len(), body_volume(&s, "Post")), (features, volume), "the 5° draft stays");
+    assert_eq!((s.doc.features.len(), body_volume(&s, "Post")), (features, volume), "the 2° draft stays");
 }
 
 /// #29568 with a refusal that names its faces: with "Certify geometry" off, the live preview's
@@ -15386,13 +15569,10 @@ fn a_fast_preview_draft_refusal_keeps_its_faces_and_is_retried_certified() {
     solidcraft_kernel::rigor::following_designs(|| {
         let mut s = Session::default();
         assert!(!s.doc.certify_geometry);
-        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 50, "body_name": "Post"}));
-        let draft = json!({"faces": [[10, 5, 25], [0, 5, 25], [5, 10, 25], [5, 0, 25]], "angle": "20 deg", "neutral": "XY", "body": "Post"});
+        post_with_a_boss(&mut s);
+        let draft = json!({"faces": POST_WALLS, "angle": "20 deg", "neutral": "XY", "body": "Post"});
         let cmds = vec![("solid.draft".to_string(), draft)];
-        let fast = match s.preview_world_evaluated(&cmds) {
-            Ok((_, made)) => return is_the_pyramid_of_the_drafted_post(made.0.state().body("Post").unwrap()),
-            Err(fast) => fast,
-        };
+        let Err(fast) = s.preview_world_evaluated(&cmds) else { panic!("the fast preview refuses the draft") };
         assert!(fast.is_unretried(), "{fast}");
         let listed = fast.refused_faces().cloned().unwrap_or_else(|| panic!("no faces listed: {fast}"));
         let mut certified = s.scratch();
@@ -15405,46 +15585,31 @@ fn a_fast_preview_draft_refusal_keeps_its_faces_and_is_retried_certified() {
 }
 
 /// A refused face is listed by the feature that made it under that feature's name now: the post's
-/// draft, refused once its angle parameter goes to 20°, lists the -X wall under Box1, and after
+/// draft, refused once its angle parameter goes to 20°, lists a wall under Box1, and after
 /// Box1 is renamed Base, under Base (a rename that changes no error's words still evaluates again
 /// where a list names the renamed feature).
 #[test]
 fn a_refused_face_is_listed_under_the_new_name_of_the_feature_that_made_it() {
     let mut s = Session::default();
-    run(&mut s, "parameters.add", json!({"name": "A", "expression": "5 deg"}));
-    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 50, "body_name": "Post"}));
-    let faces = json!([[10, 5, 25], [0, 5, 25], [5, 10, 25], [5, 0, 25]]);
-    run(&mut s, "solid.draft", json!({"faces": faces, "angle": "A", "neutral": "XY", "body": "Post", "name": "Taper"}));
+    run(&mut s, "parameters.add", json!({"name": "A", "expression": "2 deg"}));
+    post_with_a_boss(&mut s);
+    run(&mut s, "solid.draft", json!({"faces": POST_WALLS, "angle": "A", "neutral": "XY", "body": "Post", "name": "Taper"}));
     let _ = s.execute("parameters.change", &json!({"name": "A", "expression": "20 deg"}));
-    if taper_built_the_pyramid(&s, "Post") {
-        return;
-    }
-    let made_by = |s: &Session| {
-        let id = s.doc.features.iter().find(|f| f.name == "Taper").map(|f| f.id).expect("the draft");
-        let listed = s.model.result(id).and_then(|r| r.refused_faces.clone()).unwrap_or_else(|| panic!("the 20° draft lists no face"));
-        listed.groups.iter().flat_map(|g| &g.faces).map(|f| f.feature.clone()).collect::<Vec<_>>()
-    };
-    let before = made_by(&s);
-    assert!(!before.is_empty() && before.iter().all(|f| f.as_deref() == Some("Box1")), "{before:?}");
+    lists_one_wall_of_the_post(&s, &listed_by_taper(&s), "Post", "Box1");
     run(&mut s, "timeline.rename", json!({"feature": "Box1", "name": "Base"}));
-    let after = made_by(&s);
-    assert!(!after.is_empty() && after.iter().all(|f| f.as_deref() == Some("Base")), "{after:?}");
+    lists_one_wall_of_the_post(&s, &listed_by_taper(&s), "Post", "Base");
 }
 
 /// A saved design keeps a refused face's list: the model cache leaves a failure that lists faces
 /// out, so opening runs that feature again (as it does a repair's), and the post's 20° draft
-/// lists the -X wall again, with the same error, where a saved failure would have come back bare.
+/// lists a wall again, with the same error, where a saved failure would have come back bare.
 #[test]
 fn a_reopened_design_lists_the_faces_its_refused_draft_refused() {
     let mut s = Session::default();
-    run(&mut s, "parameters.add", json!({"name": "A", "expression": "5 deg"}));
-    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 50, "body_name": "Post"}));
-    let faces = json!([[10, 5, 25], [0, 5, 25], [5, 10, 25], [5, 0, 25]]);
-    run(&mut s, "solid.draft", json!({"faces": faces, "angle": "A", "neutral": "XY", "body": "Post", "name": "Taper"}));
+    run(&mut s, "parameters.add", json!({"name": "A", "expression": "2 deg"}));
+    post_with_a_boss(&mut s);
+    run(&mut s, "solid.draft", json!({"faces": POST_WALLS, "angle": "A", "neutral": "XY", "body": "Post", "name": "Taper"}));
     let _ = s.execute("parameters.change", &json!({"name": "A", "expression": "20 deg"}));
-    if taper_built_the_pyramid(&s, "Post") {
-        return;
-    }
     let id = s.doc.features.iter().find(|f| f.name == "Taper").map(|f| f.id).expect("the draft");
     let before = s.model.result(id).cloned().expect("the draft's result");
     let listed = before.refused_faces.clone().unwrap_or_else(|| panic!("the 20° draft lists no face: {:?}", before.error));
@@ -15462,21 +15627,13 @@ fn a_reopened_design_lists_the_faces_its_refused_draft_refused() {
 #[test]
 fn a_refused_face_is_listed_on_the_new_name_of_its_body() {
     let mut s = Session::default();
-    run(&mut s, "parameters.add", json!({"name": "A", "expression": "5 deg"}));
-    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 50, "body_name": "Post"}));
-    let faces = json!([[10, 5, 25], [0, 5, 25], [5, 10, 25], [5, 0, 25]]);
-    run(&mut s, "solid.draft", json!({"faces": faces, "angle": "A", "neutral": "XY", "body": "Post", "name": "Taper"}));
+    run(&mut s, "parameters.add", json!({"name": "A", "expression": "2 deg"}));
+    post_with_a_boss(&mut s);
+    run(&mut s, "solid.draft", json!({"faces": POST_WALLS, "angle": "A", "neutral": "XY", "body": "Post", "name": "Taper"}));
     let _ = s.execute("parameters.change", &json!({"name": "A", "expression": "20 deg"}));
-    if taper_built_the_pyramid(&s, "Post") {
-        return;
-    }
-    let on = |s: &Session| {
-        let id = s.doc.features.iter().find(|f| f.name == "Taper").map(|f| f.id).expect("the draft");
-        s.model.result(id).and_then(|r| r.refused_faces.as_ref().map(|l| l.body.clone())).unwrap_or_else(|| panic!("the 20° draft lists no face"))
-    };
-    assert_eq!(on(&s), "Post");
+    lists_one_wall_of_the_post(&s, &listed_by_taper(&s), "Post", "Box1");
     run(&mut s, "body.rename", json!({"body": "Post", "name": "Column"}));
-    assert_eq!(on(&s), "Column");
+    lists_one_wall_of_the_post(&s, &listed_by_taper(&s), "Column", "Box1");
 }
 
 /// A wedge whose top face slopes across the axis of a Ø4.2 x 15 hole at the origin, the hole
@@ -15763,6 +15920,27 @@ mod dome_emboss {
         assert!(added > 0.0, "{added}");
         let tag = s.model.results.last().and_then(|r| r.result_tag()).unwrap_or_default();
         assert!(tag.iter().any(|(family, _)| *family == "offset"), "{tag:?}");
+    }
+
+    /// A cut through two bodies names the boolean family in its saved tag, as a cut through one
+    /// does: each body is cut on a thread of its own, and what the threads used is the feature's.
+    #[test]
+    fn a_cut_through_two_bodies_names_the_boolean_family() {
+        for bodies in [1, 2] {
+            let mut s = Session::default();
+            for (i, name) in ["A", "B"].into_iter().take(bodies).enumerate() {
+                let corner = [0.0, 0.0, 20.0 * i as f64];
+                let box_ = json!({"corner": corner, "length": 20, "width": 20, "height": 10, "operation": "new", "body_name": name});
+                run(&mut s, "solid.box", box_);
+            }
+            let bore = json!({"base": [10, 10, -5], "axis": [0, 0, 1], "radius": 3, "height": 50, "operation": "cut"});
+            run(&mut s, "solid.cylinder", bore);
+            let want = bodies as f64 * (4000.0 - 90.0 * std::f64::consts::PI);
+            let got = volume(&mut s);
+            assert!((got - want).abs() < 1e-3, "{bodies} bodies: {got}, by hand {want}");
+            let tag = s.model.results.last().and_then(|r| r.result_tag()).unwrap_or_default();
+            assert!(tag.iter().any(|(family, _)| *family == "boolean"), "{bodies} bodies: {tag:?}");
+        }
     }
 
     /// Over the pole, the dome's emboss is refused by name.

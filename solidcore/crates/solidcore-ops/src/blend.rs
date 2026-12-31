@@ -5623,11 +5623,14 @@ fn blend_impl_tried(
             made,
         }))
     };
-    // a round over a hole or boss inside its band: refused where it would lose it
-    // ([`band_features`], solidcraft#33635-#33637, #36692)
+    // a round (or concave chamfer, solidcraft#43467) over a hole or boss inside its band:
+    // refused where it would lose a hole, and restores a boss protruding from a fill
+    // ([`band_features`], solidcraft#33635-#33637, #36692, #43467)
     let over = || {
-        if matches!(kind, Blend::Round | Blend::Curvature | Blend::Chord)
-            && setbacks.is_empty()
+        if matches!(
+            kind,
+            Blend::Round | Blend::Curvature | Blend::Chord | Blend::Chamfer
+        ) && setbacks.is_empty()
             && edge_turns.is_empty()
             && sizes.iter().all(|&s| s.is_finite() && s > 0.0)
         {
@@ -5640,7 +5643,20 @@ fn blend_impl_tried(
                 edges,
                 sizes,
                 options,
-                |copy, copy_order| build(copy, Some(copy_order), sizes),
+                |copy, copy_order| {
+                    if kind == Blend::Chamfer {
+                        held_or_one_offset(
+                            kind,
+                            copy,
+                            !options.square_wall_runs,
+                            |size| builds_at(copy, Some(copy_order), sizes, size, build),
+                            || build(copy, Some(copy_order), sizes),
+                            || round_the_rim(copy, Some(copy_order), sizes),
+                        )
+                    } else {
+                        build(copy, Some(copy_order), sizes)
+                    }
+                },
             )
         } else {
             Ok(None)
@@ -17997,21 +18013,43 @@ fn chamfer_sides_tried(
     };
     // (not upstream) beside a round face, at the size asked wherever it fits
     let sized = in_turn == InTurn::No && sides_ok(edges, along, distance, second);
+    let run_plain = |body: &Body, order: Option<&crate::Order>| {
+        if sized {
+            let asked = sized_cut::Asked {
+                body,
+                order,
+                edges,
+                along,
+                size: side_size(distance, second),
+                contract,
+            };
+            match sized_cut::at_the_size_asked(asked, executives) {
+                Err(refused) => Err(sized_cut::why_refused(asked, refused)?),
+                made => made,
+            }
+        } else {
+            executives(body, order)
+        }
+    };
     let made = if sized {
-        let asked = sized_cut::Asked {
+        let opts = BlendOptions {
+            contract,
+            ..BlendOptions::default()
+        };
+        match band_features::chamfer_sides_over(
             body,
             order,
             edges,
-            along,
-            size: side_size(distance, second),
-            contract,
-        };
-        match sized_cut::at_the_size_asked(asked, executives) {
-            Err(refused) => Err(sized_cut::why_refused(asked, refused)?),
-            made => made,
+            side_size(distance, second),
+            opts,
+            |copy, copy_order| run_plain(copy, Some(copy_order)),
+        ) {
+            Ok(Some(())) => Ok(()),
+            Err(e) => Err(e),
+            Ok(None) => run_plain(body, order),
         }
     } else {
-        executives(body, order)
+        run_plain(body, order)
     };
     match made {
         Err(refused) if equal && in_turn == InTurn::No => {
@@ -18134,7 +18172,8 @@ fn chamfer_sides_by_executives(
 }
 
 /// [`chamfer_sides_by_executives`] built once: [`chamfer_sides_once`], outside a turn held or with
-/// one offset ([`held_or_one_offset`]).
+/// one offset ([`held_or_one_offset`]), each of those tried first where it is by an angle
+/// ([`tried_first`]).
 #[allow(clippy::too_many_arguments)]
 fn chamfer_sides_impl_in(
     body: &Body,
@@ -18146,10 +18185,16 @@ fn chamfer_sides_impl_in(
     contract: Contract,
     in_turn: InTurn,
 ) -> Result<()> {
-    let once = || {
+    let once = |trial: Option<&Trial>| {
         chamfer_sides_once(
-            body, order, edges, along, distance, second, contract, in_turn,
+            body, order, edges, along, distance, second, contract, in_turn, trial,
         )
+    };
+    // by an angle the attempt is a trial first; the step round the rim takes distances alone and
+    // gives nothing for an angle
+    let attempt = || match second {
+        ChamferSecond::Angle(_) => tried_first(body, once),
+        ChamferSecond::Distance(_) => once(None),
     };
     match in_turn {
         InTurn::No => held_or_one_offset(
@@ -18157,7 +18202,7 @@ fn chamfer_sides_impl_in(
             body,
             true,
             |_| Ok(false),
-            once,
+            attempt,
             || {
                 let sizes = apex_cone::Sizes::Sides {
                     along,
@@ -18169,8 +18214,35 @@ fn chamfer_sides_impl_in(
                 Ok(made.map(|_| ()))
             },
         ),
-        InTurn::Yes => once(),
+        InTurn::Yes => once(None),
     }
+}
+
+/// A try of a chamfer whose bands held at every station by an angle are sampled, not proved
+/// (`Kernel::trying_size`): one with such a band builds to its end and is not kept.
+#[derive(Default)]
+struct Trial {
+    /// Whether such a chamfer built.
+    built: std::cell::Cell<bool>,
+}
+
+/// `once`, a chamfer by an angle, as a [`Trial`], and where that built a band held at every
+/// station by the angle, `once` again with the bands proved, which is the one kept. The proof of
+/// one band can take a minute and passes where a later step then refuses the chamfer; sampled,
+/// the chamfer comes to that step in under a second (solidcraft#20162). A chamfer without such a
+/// band is the same either way: the trial's is kept, built once. Where the caller only tries sizes
+/// ([`crate::session::trying_sizes`]) nothing is proved, and `once` is all there is.
+fn tried_first(body: &Body, once: impl Fn(Option<&Trial>) -> Result<()>) -> Result<()> {
+    if crate::session::tries_sizes() {
+        return once(None);
+    }
+    let edits = body.edits_now();
+    let trial = Trial::default();
+    once(Some(&trial))?;
+    if trial.built.get() {
+        return crate::body::expecting_unchanged(body, edits, || once(None));
+    }
+    Ok(())
 }
 
 /// COMPROMISE (T-7073): `attempt`, and where it failed after chamfering an open chain, a creased
@@ -18455,7 +18527,7 @@ fn sides_ok(edges: &[usize], along: Along<'_>, distance: f64, second: ChamferSec
     !edges.is_empty() && along_ok && size_ok(distance) && second_ok
 }
 
-/// [`chamfer_sides_impl`]'s one attempt.
+/// [`chamfer_sides_impl`]'s one attempt, or a `trial` of it.
 #[allow(clippy::too_many_arguments)]
 fn chamfer_sides_once(
     body: &Body,
@@ -18466,6 +18538,7 @@ fn chamfer_sides_once(
     second: ChamferSecond,
     contract: Contract,
     in_turn: InTurn,
+    trial: Option<&Trial>,
 ) -> Result<()> {
     if !sides_ok(edges, along, distance, second) {
         return Err(Error::Argument);
@@ -18524,7 +18597,8 @@ fn chamfer_sides_once(
     }
     let size = side_size(distance, second);
     let sized = (distance, second, size);
-    let run = |length| chamfer_sides_session(body, order, edges, along, sized, contract, length);
+    let run =
+        |length| chamfer_sides_session(body, order, edges, along, sized, contract, length, trial);
     let reaches = vec![size.right_wedge_reach(); edges.len()];
     let refused = match run(PieceLength::Short) {
         // once more with the edge whole, as in [`blend_session`] (solidcraft#32172)
@@ -18638,7 +18712,9 @@ fn narrow_angle_fit(
 }
 
 /// [`chamfer_sides_impl`]'s kernel session on `body`, the pieces of `length` taken off the seams
-/// that split the chain.
+/// that split the chain. As a `trial`, one that builds with a band held at every station by an
+/// angle is noted there and `body` left as it was.
+#[allow(clippy::too_many_arguments)]
 fn chamfer_sides_session(
     body: &Body,
     order: Option<&crate::Order>,
@@ -18647,9 +18723,13 @@ fn chamfer_sides_session(
     (distance, second, size): (f64, ChamferSecond, ChamferSize),
     contract: Contract,
     length: PieceLength,
+    trial: Option<&Trial>,
 ) -> Result<()> {
+    use solidcore::blend::fillet_executive::session::open_chains_held_stationwise;
     ConcaveTrim::run_or_retry(|trim| {
-        with_body("chamfer_sides", body, |k, b| {
+        let made = with_body("chamfer_sides", body, |k, b| {
+            k.trying_size |= trial.is_some();
+            let held_before = open_chains_held_stationwise();
             let edge_order = order.map_or_else(|| b.edge_list(), |o| o.edges.as_slice());
             let picked = match each_once(edge_order, edges) {
                 Ok(p) => p,
@@ -18719,8 +18799,24 @@ fn chamfer_sides_session(
                 };
                 return Ok(Err(e));
             }
-            done(k, b, expect, contract)
-        })?
+            let made = done(k, b, expect, contract)?;
+            if let (Some(trial), Ok(())) = (trial, &made) {
+                if open_chains_held_stationwise() != held_before {
+                    trial.built.set(true);
+                    // refused, so the body is put back
+                    return Ok(Err(Error::Refused {
+                        operation: "chamfer_sides",
+                        reason: "only tried",
+                    }));
+                }
+            }
+            Ok(made)
+        });
+        // only tried: it builds
+        if trial.is_some_and(|t| t.built.get()) {
+            return Ok(());
+        }
+        made?
     })
 }
 
