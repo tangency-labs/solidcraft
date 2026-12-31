@@ -59,6 +59,7 @@ pub(crate) mod tests;
 // The contracts, by command file.
 pub mod align;
 pub mod annotation;
+pub mod annotation_audit;
 pub mod annotation_review;
 pub mod annotation_zone;
 pub mod annotation_zone_check;
@@ -155,6 +156,7 @@ pub mod markups;
 pub mod mass_properties;
 pub mod material_properties;
 pub mod materials;
+pub mod measurements;
 pub mod mesh;
 pub mod metadata;
 pub mod model_select;

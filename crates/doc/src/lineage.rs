@@ -10,6 +10,7 @@
 //! sweep, the cap they are). Naming (`history_names`) reads it; nothing here samples geometry.
 
 use solidcraft_geom::prelude::*;
+use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
 use cad_values::{Plane, Region2, Seg2, Vec2, Vec3};
@@ -34,7 +35,8 @@ pub(crate) enum Operand {
     /// wall of the face it offsets (`F<feature>:inner(<name>)`).
     Inner(String),
     /// A body the feature built: each face's role (`side:<curve>`, `top`, `+x`, …; the first is
-    /// its name, the others aliases), empty where the role is not known exactly.
+    /// its name, the others aliases, or roles it had before, see [`earlier_role`]), empty where the
+    /// role is not known exactly.
     Made(Vec<Vec<String>>),
     /// A moved copy of a body another feature (`feature`) builds, instance `instance` of a
     /// pattern or mirror of that feature: its faces named by their roles in that feature
@@ -47,13 +49,27 @@ pub(crate) enum Operand {
     /// A body the feature made on the way to its result (a cut body before it falls into lumps),
     /// named as a whole first so pieces of one face in different results are told apart.
     Stage(Box<Stage>),
+    /// The two halves of a sheet a combined mirror doubled (see [`sheet_lineage`]): its faces
+    /// named explicitly, each as the original or the copy half had it.
+    Halves { faces: Arc<Vec<Option<FaceName>>> },
     /// The faces a sheet's build made (see [`sheet_lineage`]), by face: each named by its role
     /// (see [`GrownFace`]), after the faces of `body` (a body of the model before the feature, by
     /// name) it was grown from where it was, as a shell's inner wall is after the face it offsets.
-    /// Empty where not known.
+    /// Where `names` is given, the faces of the body before it was grown from are named by it
+    /// instead (see [`Operand::Halves`]). Empty where not known.
     /// `unnamed_before` lists the faces builds before named from geometry (see
     /// `HoleRecord::unnamed_before`): that name stays a former name of each.
-    Grown { body: Option<String>, faces: Vec<Option<GrownFace>>, unnamed_before: Vec<usize> },
+    Grown { body: Option<String>, faces: Vec<Option<GrownFace>>, names: Option<Arc<Vec<Option<FaceName>>>>, unnamed_before: Vec<usize> },
+}
+
+/// A face's name and what else it answers to, carried as given (see [`Operand::Halves`]).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FaceName {
+    pub name: String,
+    pub aliases: Vec<String>,
+    pub synonyms: Vec<String>,
+    pub verified: bool,
+    pub former: Option<String>,
 }
 
 /// A face a feature grew (see [`Operand::Grown`]): `F<feature>:<role>`, and `:<name>` after it,
@@ -404,7 +420,7 @@ impl Lineage {
         for operand in &mut self.operands {
             match operand.as_ref() {
                 Operand::Made(roles) => {
-                    let roles = roles.iter().map(|names| names.iter().map(|role| format!("{prefix}:{role}")).collect()).collect();
+                    let roles = roles.iter().map(|names| names.iter().map(|role| with_prefix(prefix, role)).collect()).collect();
                     *operand = Arc::new(Operand::Made(roles));
                 }
                 Operand::Stage(stage) => {
@@ -499,7 +515,7 @@ impl Traced {
         if let (Some(prefix), Some(lineage)) = (prefix, self.lineage.as_mut()) {
             for operand in &mut lineage.operands {
                 if let Operand::Made(roles) = operand.as_ref() {
-                    let roles = roles.iter().map(|names| names.iter().map(|role| format!("{prefix}:{role}")).collect()).collect();
+                    let roles = roles.iter().map(|names| names.iter().map(|role| with_prefix(prefix, role)).collect()).collect();
                     *operand = Arc::new(Operand::Made(roles));
                 }
             }
@@ -706,13 +722,15 @@ pub(crate) struct ProfileRoles<'a> {
     /// The other names each cap answers to: the name the cap had before the extrude's direction
     /// changed, so a reference picked under it still finds it, and the end it closes.
     pub cap_synonyms: [Vec<String>; 2],
-    /// A thin wall: its sides lie off the sketch curves, and are named by the curve they run
-    /// beside.
+    /// A thin wall, or a profile moved by a Profile Offset: its sides lie off the sketch curves,
+    /// and are named by the curve they run beside or were moved from.
     pub thin: Option<&'a ThinWallRoles>,
 }
 
 /// What names the sides of a thin extrude's wall: the curves it follows and how far its sides lie
-/// from them (the thickness either side).
+/// from them (the thickness either side). Or, with `moved` alone, the sides of an extrude whose
+/// profile was moved.
+#[derive(Default)]
 pub(crate) struct ThinWallRoles {
     pub curves: Vec<String>,
     pub distances: [f64; 2],
@@ -721,13 +739,39 @@ pub(crate) struct ThinWallRoles {
     /// `wall:<curve>:left` or `:right` as a line's or an arc's offset is. Empty for walls that
     /// keep a face per piece (saved before whole curves), whose pieces stay unnamed.
     pub owners: Vec<(cad_values::Seg2, usize, bool)>,
+    /// A profile moved by a Profile Offset (`solidcraft_sketch::offset_regions`): each piece of it
+    /// with a piece of the drawn profile it was moved from, whose curve names its side. A piece
+    /// not listed was added by the move and is unnamed. `None` for a profile left as drawn.
+    pub moved: Option<Vec<(cad_values::Seg2, cad_values::Seg2)>>,
+}
+
+/// The drawn pieces `segment`, a piece of a moved profile run either way, was moved from: `moved`
+/// lists them in pairs ([`solidcraft_sketch::OffsetRegions::drawn`]).
+pub(crate) fn drawn_pieces(moved: &[(cad_values::Seg2, cad_values::Seg2)], segment: &cad_values::Seg2) -> impl Iterator<Item = cad_values::Seg2> {
+    let (one, back) = (*segment, segment.reversed());
+    moved.iter().filter(move |(s, _)| *s == one || *s == back).map(|(_, drawn)| *drawn)
+}
+
+impl ThinWallRoles {
+    /// The drawn pieces whose curves name the side of `segment`, a piece of the profile extruded:
+    /// itself, or the pieces it was moved from.
+    pub fn drawn(&self, segment: &cad_values::Seg2) -> Vec<cad_values::Seg2> {
+        let Some(moved) = &self.moved else { return vec![*segment] };
+        drawn_pieces(moved, segment).collect()
+    }
+
+    /// [`Self::drawn`] for a profile that may have no such roles.
+    pub fn drawn_of(roles: Option<&ThinWallRoles>, segment: &cad_values::Seg2) -> Vec<cad_values::Seg2> {
+        roles.map_or_else(|| vec![*segment], |roles| roles.drawn(segment))
+    }
 }
 
 impl<'a> ProfileRoles<'a> {
     /// The roles of the faces of a body built from the profile, whose history (over no
     /// operands: it was built, not changed) is `history`. A face swept from profile segments is
-    /// `side:<curve>` of the sketch curve each lies on exactly; a cap is its cap's role. Unknown
-    /// (empty) where a segment lies on no single sketch curve, or the history is not a builder's.
+    /// `side:<curve>` of the sketch curve each lies on exactly; a cap is its cap's role. The side of
+    /// a projected curve that took the place of others has theirs as earlier roles
+    /// ([`EarlierRoles`]). Unknown (empty) where a segment lies on no single sketch curve, or the history is not a builder's.
     pub fn of(&self, history: &History) -> Option<Vec<Vec<String>>> {
         self.on(self.sketch.map(crate::config::ExactSketchCurves::new), history)
     }
@@ -742,9 +786,19 @@ impl<'a> ProfileRoles<'a> {
         // Every curve the segment is drawn on (one, or several coincident or collinear ones).
         let curve = |segment: usize| -> Vec<String> {
             let (Some(curves), Some(segment)) = (curves.as_ref(), segments.get(segment)) else { return Vec::new() };
-            let mut drawn: Vec<String> = curves.find_all_along(segment).into_iter().map(|id| format!("side:{id}")).collect();
-            if drawn.is_empty() {
-                drawn.extend(curves.find_free_form(segment).map(|id| format!("side:{id}")));
+            let mut drawn: Vec<String> = Vec::new();
+            // With no curve to match, what a side was moved from is not looked for.
+            let pieces = if curves.is_empty() { Vec::new() } else { ThinWallRoles::drawn_of(self.thin, segment) };
+            for piece in pieces {
+                let mut found = curves.find_all_along(&piece);
+                if found.is_empty() {
+                    found.extend(curves.find_free_form(&piece));
+                }
+                for role in found.into_iter().map(|id| format!("side:{id}")) {
+                    if !drawn.contains(&role) {
+                        drawn.push(role);
+                    }
+                }
             }
             match self.thin {
                 // A thin wall's side beside its curve (the other side may lie on it).
@@ -761,6 +815,7 @@ impl<'a> ProfileRoles<'a> {
                 _ => drawn,
             }
         };
+        let earlier = self.sketch.map(|s| EarlierRoles::of(&s.sketch));
         let roles = history
             .faces
             .iter()
@@ -787,6 +842,7 @@ impl<'a> ProfileRoles<'a> {
                         }
                     }
                 }
+                roles.extend(earlier.as_ref().map(|e| e.roles(&roles)).unwrap_or_default());
                 roles
             })
             .collect();
@@ -846,6 +902,68 @@ impl<'a> ProfileRoles<'a> {
     }
 }
 
+/// How a role is written that a face had when the sketch curve it stands on was held in others
+/// ([`solidcraft_sketch::Sketch::earlier_curves`]): the face alone took that one's place, or it is
+/// one of several that did. No face is named by such a role.
+const TOOK_PLACE: &str = "earlier:";
+const TOOK_PLACE_WITH_OTHERS: &str = "earlier-piece:";
+
+/// The earlier role `role` holds and whether the face alone took its place; `None` for any other.
+pub(crate) fn earlier_role(role: &str) -> Option<(&str, bool)> {
+    let alone = role.strip_prefix(TOOK_PLACE).map(|r| (r, true));
+    alone.or_else(|| role.strip_prefix(TOOK_PLACE_WITH_OTHERS).map(|r| (r, false)))
+}
+
+/// Role `role` as `<prefix>:<role>`: an earlier one stays one ([`earlier_role`]).
+fn with_prefix(prefix: &str, role: &str) -> String {
+    match earlier_role(role) {
+        Some((role, alone)) => format!("{}{prefix}:{role}", if alone { TOOK_PLACE } else { TOOK_PLACE_WITH_OTHERS }),
+        None => format!("{prefix}:{role}"),
+    }
+}
+
+/// The roles the sides of a sketch's curves had before the curves took the place of others.
+struct EarlierRoles<'a> {
+    sketch: &'a solidcraft_sketch::Sketch,
+    /// How many curves took the place of each earlier one.
+    shared: BTreeMap<&'a str, usize>,
+}
+
+impl<'a> EarlierRoles<'a> {
+    fn of(sketch: &'a solidcraft_sketch::Sketch) -> Self {
+        let mut shared = BTreeMap::new();
+        for id in sketch.earlier_curves.values().flatten() {
+            *shared.entry(id.as_str()).or_insert(0) += 1;
+        }
+        // A curve the sketch has gives its id to its own side alone.
+        if !shared.is_empty() {
+            for curve in sketch.curves.iter() {
+                shared.remove(curve.id.as_str());
+            }
+        }
+        EarlierRoles { sketch, shared }
+    }
+
+    /// The earlier roles of a face with `roles` (`side:<curve>`, `wall:<curve>:left`).
+    fn roles(&self, roles: &[String]) -> Vec<String> {
+        let mut earlier = Vec::new();
+        for role in roles.iter().filter(|_| !self.shared.is_empty()) {
+            let (made, curve, side) = match (role.strip_prefix("side:"), role.strip_prefix("wall:").and_then(|r| r.rsplit_once(':'))) {
+                (Some(curve), _) => ("side", curve, ""),
+                (None, Some((curve, "left"))) => ("wall", curve, ":left"),
+                (None, Some((curve, "right"))) => ("wall", curve, ":right"),
+                _ => continue,
+            };
+            for id in self.sketch.earlier_curves.get(curve).into_iter().flatten() {
+                let Some(count) = self.shared.get(id.as_str()) else { continue };
+                let took = if *count == 1 { TOOK_PLACE } else { TOOK_PLACE_WITH_OTHERS };
+                earlier.push(format!("{took}{made}:{id}{side}"));
+            }
+        }
+        earlier
+    }
+}
+
 /// How a surface built from chains of sketch segments (Surface Extrude, Revolve, Sweep) names
 /// its walls: each `side:<curve>` of the sketch curve its segment lies on exactly, segments
 /// numbered through the chains in order. It has no caps.
@@ -864,6 +982,7 @@ impl ChainRoles<'_> {
     fn of(&self, history: &History) -> Vec<Vec<String>> {
         let segments: Vec<&cad_values::Seg2> = self.chains.iter().flatten().collect();
         let curves = crate::config::ExactSketchCurves::new(self.sketch);
+        let earlier = EarlierRoles::of(&self.sketch.sketch);
         history
             .faces
             .iter()
@@ -881,6 +1000,7 @@ impl ChainRoles<'_> {
                         None => return Vec::new(),
                     }
                 }
+                roles.extend(earlier.roles(&roles));
                 roles
             })
             .collect()
@@ -1403,6 +1523,7 @@ pub(crate) fn built_history(moved: &Body, built: &Body) -> Option<History> {
 pub(crate) struct SheetBefore<'a> {
     pub name: &'a str,
     pub body: &'a Body,
+    pub model: &'a crate::ModelBody,
     pub faces: usize,
     pub parts: &'a [Option<crate::sheet_surface_convert::SheetFace>],
     pub made: Option<&'a Lineage>,
@@ -1417,13 +1538,57 @@ impl<'a> SheetBefore<'a> {
             Made::Traced(l) => Some(l.as_ref()),
             Made::Unknown => return None,
         };
-        Some(SheetBefore { name: &mb.name, body: &mb.body, faces: mb.body.face_count(), parts, made })
+        Some(SheetBefore { name: &mb.name, body: &mb.body, model: mb, faces: mb.body.face_count(), parts, made })
     }
 
     /// `mb`, a body of the model before the feature, as the feature found it.
     pub(crate) fn found(mb: &'a crate::ModelBody, parts: &'a [Option<crate::sheet_surface_convert::SheetFace>]) -> SheetBefore<'a> {
-        SheetBefore { name: &mb.name, body: &mb.body, faces: mb.body.face_count(), parts, made: None }
+        SheetBefore { name: &mb.name, body: &mb.body, model: mb, faces: mb.body.face_count(), parts, made: None }
     }
+}
+
+/// The names of a doubled sheet's faces before a later build rebuilt it, from the source body the
+/// mirror doubled: each face of the original or copy half after that source face, the copy's
+/// carrying the mirror's instance suffix. None where the source names or the mapping is not known.
+fn halves_names(model: &crate::ModelBody, mirror: &crate::sheet_surface_convert::MirrorJoin) -> Option<Arc<Vec<Option<FaceName>>>> {
+    if !mirror.names.is_empty() {
+        return Some(Arc::new(mirror.names.clone()));
+    }
+    let origin = model.names.origin.as_ref()?;
+    if origin.feature.id != mirror.feature {
+        return None;
+    }
+    let source = origin.before.body(&model.name)?;
+    let names = crate::naming::names(source);
+    let suffix = format!("@F{}.{}", mirror.feature, mirror.instance);
+    let mut out = Vec::with_capacity(mirror.faces.len());
+    for face in &mirror.faces {
+        let Some(face) = face else {
+            out.push(None);
+            continue;
+        };
+        let info = names.info.get(face.source)?;
+        let name = names.faces.get(face.source)?;
+        out.push(Some(if face.copy {
+            let add = |s: &str| format!("{s}{suffix}");
+            FaceName {
+                name: format!("{name}{suffix}"),
+                aliases: info.aliases.iter().map(|a| add(a)).collect(),
+                synonyms: info.synonyms.iter().map(|a| add(a)).collect(),
+                verified: info.verified,
+                former: info.former.as_ref().map(|f| add(f)),
+            }
+        } else {
+            FaceName {
+                name: name.clone(),
+                aliases: info.aliases.clone(),
+                synonyms: info.synonyms.clone(),
+                verified: info.verified,
+                former: info.former.clone(),
+            }
+        }));
+    }
+    Some(Arc::new(out))
 }
 
 /// The lineage of `body`, a sheet's body as `sheet` built it (see `SurfaceSheet::build`), which
@@ -1445,6 +1610,17 @@ pub(crate) fn sheet_lineage(before: Option<SheetBefore<'_>>, sheet: &crate::Surf
     if parts.len() != body.face_count() {
         return None;
     }
+    // A sheet a combined mirror doubled: its parts belong to the doubled build, not to the
+    // joined body the model keeps. They are named from the two halves' source names, and their
+    // faces map to the joined body's through the mirror's record.
+    let mirror = sheet.mirror_join.as_ref().filter(|j| before.as_ref().is_some_and(|b| b.parts.len() == j.faces.len()));
+    // A face index of the doubled build as a face of the joined body the model keeps.
+    let joined_face = |j: usize| -> Option<usize> {
+        match mirror {
+            Some(m) => m.faces.get(j).and_then(|f| f.as_ref()).and_then(|f| f.joined),
+            None => Some(j),
+        }
+    };
     // Which faces of the body before meet at an edge, worked out where a face is named after one
     // (see [`sheet_role`]): whether one of the faces `x` meets one of `y`.
     let before_body = before.as_ref().map(|b| b.body);
@@ -1455,18 +1631,32 @@ pub(crate) fn sheet_lineage(before: Option<SheetBefore<'_>>, sheet: &crate::Surf
                 .map(|b| crate::history_names::face_pairs(History::identity(b).edges.iter().map(|e| e.faces.iter().copied())))
                 .unwrap_or_default()
         });
-        pairs.iter().any(|&(p, q)| (x.contains(&p) && y.contains(&q)) || (x.contains(&q) && y.contains(&p)))
+        let has = |set: &[usize], face: usize| set.iter().any(|&j| joined_face(j) == Some(face));
+        pairs.iter().any(|&(p, q)| (has(x, p) && has(y, q)) || (has(x, q) && has(y, p)))
     };
     // The body before, as an operand: as the feature found it, or as it made it so far.
     let (first, prev): (Option<Lineage>, &[Option<SheetFace>]) = match before {
         None => (None, Default::default()),
         Some(b) => {
-            if b.parts.len() != b.faces {
+            if mirror.is_none() && b.parts.len() != b.faces {
                 return None;
             }
-            let lineage = match b.made {
-                Some(l) => l.clone(),
-                None => {
+            let lineage = match (mirror, b.made) {
+                (Some(m), _) => {
+                    let names = halves_names(b.model, m)?;
+                    let faces = (0..b.parts.len())
+                        .map(|face| FaceProv { origins: vec![FaceOrigin::Face { operand: 0, face }], change: Change::Kept })
+                        .collect();
+                    Lineage {
+                        history: History { operands: 1, faces, edges: Vec::new() },
+                        operands: vec![Arc::new(Operand::Halves { faces: names })],
+                        cap_pieces: Vec::new(),
+                        pieces: None,
+                        placed: Vec::new(),
+                    }
+                }
+                (None, Some(l)) => l.clone(),
+                (None, None) => {
                     let faces =
                         (0..b.faces).map(|face| FaceProv { origins: vec![FaceOrigin::Face { operand: 0, face }], change: Change::Kept }).collect();
                     Lineage {
@@ -1569,51 +1759,80 @@ pub(crate) fn sheet_lineage(before: Option<SheetBefore<'_>>, sheet: &crate::Surf
     let Some(first) = first else {
         return Some(Lineage {
             history,
-            operands: vec![Arc::new(Operand::Grown { body: None, faces: grown, unnamed_before })],
+            operands: vec![Arc::new(Operand::Grown { body: None, faces: grown, names: None, unnamed_before })],
             cap_pieces,
             pieces: None,
             placed: Vec::new(),
         });
     };
+    // A doubled sheet's faces before the mirror: the grown faces stay on the indices of the
+    // doubled build, named by the explicit names of its halves.
+    let grown_names = match first.operands.first().map(|o| o.as_ref()) {
+        Some(Operand::Halves { faces }) => Some(faces.clone()),
+        _ => None,
+    };
     // A face grown from faces of the body as the feature found it is named after their names;
     // where the feature made that body so far, after the faces of the model before them.
     let mut body_name: Option<String> = None;
-    let mut found = |faces: &[usize]| {
-        let mut kept = Vec::with_capacity(faces.len());
-        for &j in faces {
-            let Some([FaceOrigin::Face { operand, face }]) = first.history.faces.get(j).map(|f| f.origins.as_slice()) else { continue };
-            let Some(Operand::Body(name)) = first.operands.get(*operand).map(|o| o.as_ref()) else { continue };
-            if body_name.get_or_insert_with(|| name.clone()) == name {
-                kept.push(*face);
+    if grown_names.is_some() {
+        for (i, slot) in grown.iter_mut().enumerate() {
+            let Some(g) = slot else { continue };
+            let edge = !g.across.is_empty();
+            if edge && (g.on.is_empty() || g.across.is_empty()) {
+                if parts
+                    .get(i)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|p| matches!(&p.part, SheetPart::Rim { edge: crate::sheet_surface_convert::RimEdge::Converted { .. }, .. }))
+                {
+                    *slot = None;
+                    continue;
+                }
+                g.on.clear();
+                g.across.clear();
             }
         }
-        kept
-    };
-    for (i, slot) in grown.iter_mut().enumerate() {
-        let Some(g) = slot else { continue };
-        g.edge = found(g.edge.as_slice());
-        if let Some(faces) = g.earlier.as_mut().map(EarlierName::faces) {
-            *faces = found(faces.as_slice());
+    } else {
+        let mut found = |faces: &[usize]| {
+            let mut kept = Vec::with_capacity(faces.len());
+            for &j in faces {
+                let Some([FaceOrigin::Face { operand, face }]) = first.history.faces.get(j).map(|f| f.origins.as_slice()) else { continue };
+                let Some(Operand::Body(name)) = first.operands.get(*operand).map(|o| o.as_ref()) else { continue };
+                if body_name.get_or_insert_with(|| name.clone()) == name {
+                    kept.push(*face);
+                }
+            }
+            kept
+        };
+        for (i, slot) in grown.iter_mut().enumerate() {
+            let Some(g) = slot else { continue };
+            g.edge = found(g.edge.as_slice());
+            if let Some(faces) = g.earlier.as_mut().map(EarlierName::faces) {
+                *faces = found(faces.as_slice());
+            }
+            let (on, across) = (found(g.on.as_slice()), found(g.across.as_slice()));
+            // After an edge only where both its sides are found. A converted rim with missing
+            // source faces must not become an unqualified, apparently exact generated role.
+            let edge = !g.across.is_empty();
+            if edge
+                && (on.is_empty() || across.is_empty())
+                && parts
+                    .get(i)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|p| matches!(&p.part, SheetPart::Rim { edge: crate::sheet_surface_convert::RimEdge::Converted { .. }, .. }))
+            {
+                *slot = None;
+                continue;
+            }
+            (g.on, g.across) = if edge && (on.is_empty() || across.is_empty()) { (Vec::new(), Vec::new()) } else { (on, across) };
         }
-        let (on, across) = (found(g.on.as_slice()), found(g.across.as_slice()));
-        // After an edge only where both its sides are found. A converted rim with missing
-        // source faces must not become an unqualified, apparently exact generated role.
-        let edge = !g.across.is_empty();
-        if edge
-            && (on.is_empty() || across.is_empty())
-            && parts
-                .get(i)
-                .and_then(Option::as_ref)
-                .is_some_and(|p| matches!(&p.part, SheetPart::Rim { edge: crate::sheet_surface_convert::RimEdge::Converted { .. }, .. }))
-        {
-            *slot = None;
-            continue;
-        }
-        (g.on, g.across) = if edge && (on.is_empty() || across.is_empty()) { (Vec::new(), Vec::new()) } else { (on, across) };
     }
     history.substitute(0, &first.history).ok()?;
     let mut operands = first.operands.clone();
-    operands.push(Arc::new(Operand::Grown { body: body_name, faces: grown, unnamed_before }));
+    if grown_names.is_some() {
+        operands.push(Arc::new(Operand::Grown { body: None, faces: grown, names: grown_names, unnamed_before }));
+    } else {
+        operands.push(Arc::new(Operand::Grown { body: body_name, faces: grown, names: None, unnamed_before }));
+    }
     (history.operands == operands.len()).then_some(Lineage { history, operands, cap_pieces, pieces: None, placed: Vec::new() })
 }
 
