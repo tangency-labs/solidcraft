@@ -341,6 +341,8 @@ pub(crate) fn view_frame(
         slot: model.1.clone(),
         sketch_key: 0,
         sketch_slot: none(),
+        grid_key: 0,
+        grid_slot: Default::default(),
         hl_key: highlight.0,
         hl_slot: highlight.1.clone(),
         pv_key: 0,

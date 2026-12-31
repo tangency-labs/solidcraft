@@ -634,7 +634,11 @@ pub(super) fn placed(body: &Body, m: &M4) -> crate::Result<Body> {
     if *m == IDENTITY {
         return Ok(body.clone());
     }
-    let moved = crate::ops::transform_matrix(body, *m)?.without_history();
+    let mut moved = crate::ops::transform_matrix(body, *m)?.without_history();
+    // A scaled copy is a new body, with no note of what the read left out.
+    if let Some(note) = body.import_note.as_deref() {
+        moved = moved.with_import_note(note.to_owned());
+    }
     // A move keeps which shell encloses the others: a part whose SMLib form has that order proven
     // gives its copy the form at once, on this worker, rather than have it proven again by casting
     // rays when the copy is first sent to SMLib.
@@ -1028,10 +1032,20 @@ fn surface_part(ex: &Exchange, item: u64, units: Units, refused: Failure) -> std
         // (Not where it has perforated faces: sewing so many faces takes minutes.)
         if open_shell
             && perforated.is_empty()
-            && let Ok((part, None)) = stitched_part(&pieces, faces.len(), &refused.msg)
+            && let Ok((mut part, None)) = stitched_part(&pieces, faces.len(), &refused.msg)
             && part.closed
         {
-            notes.extend(not_sewn(&pieces, &part));
+            let apart: Vec<Note> = not_sewn(&pieces, &part).collect();
+            // All its faces, sewn into a solid the check passes: the part itself, not surfaces of
+            // it (#17730).
+            if apart.is_empty() && pieces.len() == faces.len() {
+                part.refused = None;
+                notes.push(Note::Repaired(format!(
+                    "its {} faces sewn into a closed solid: they meet, but the file writes an edge where two of them meet once for each",
+                    faces.len()
+                )));
+            }
+            notes.extend(apart);
             notes.extend(repaired_alone(&faces, &part.face_origin));
             return Ok((part, notes));
         }
