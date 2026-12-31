@@ -31,7 +31,8 @@ pub(crate) fn in_own_order(mut record: Brep, own: &Topology, faces: &[u32], edge
     loops(&mut record, own, &ids)?;
     let part = record.canonical().map_err(|e| bad(format!("does not take the original's order: {e}")))?;
     if part.faces != faces || part.edges != edges || ends(&record_topology(&part.brep)) != ends(own) {
-        return Err(bad("is not numbered as the original: an edge runs the other way, or ends at another vertex".into()));
+        let why = "an edge runs the other way or ends at another vertex, or a face's loops are listed otherwise";
+        return Err(bad(format!("is not numbered as the original: {why}")));
     }
     Ok(part.brep)
 }
@@ -149,12 +150,10 @@ fn loops(record: &mut Brep, own: &Topology, ids: &Ids<'_>) -> Result<()> {
                 _ => None,
             })
             .collect();
-        // A loop of a single point last: a face's first loop is one of edges.
-        let (rings, points): (Vec<_>, Vec<_>) = loops.iter().partition(|l| matches!(l, TopoLoop::Edges(_)));
-        if points.len() > 1 {
+        if loops.iter().filter(|l| matches!(l, TopoLoop::Vertex(_))).count() > 1 {
             return Err(bad(format!("has two loops of a single point on the original's face {f}, which cannot be told apart")));
         }
-        for (now, l) in (0..).zip(rings.into_iter().chain(points)) {
+        for (now, l) in (0..).zip(listed(loops)) {
             let found = match l {
                 TopoLoop::Vertex(_) => walks.iter().position(Option::is_none).map(|k| (k, 0)),
                 TopoLoop::Edges(uses) => {
@@ -186,6 +185,16 @@ fn loops(record: &mut Brep, own: &Topology, ids: &Ids<'_>) -> Result<()> {
     Ok(())
 }
 
+/// A face's loops in the order its record lists them: as they are, but for a loop of a single point
+/// that comes first, which goes behind the loops of edges. A record's first loop is one of edges.
+fn listed(loops: &[TopoLoop]) -> Vec<&TopoLoop> {
+    let mut listed: Vec<&TopoLoop> = loops.iter().collect();
+    if matches!(loops.first(), Some(TopoLoop::Vertex(_))) {
+        listed.sort_by_key(|l| matches!(l, TopoLoop::Vertex(_)));
+    }
+    listed
+}
+
 /// Whether the canonical walk goes round each face forwards: as the first shell to list it uses it.
 fn sides(t: &Topology) -> HashMap<u32, bool> {
     let mut first = HashMap::new();
@@ -211,12 +220,20 @@ fn start(walk: &[(u32, bool)], want: &[(u32, bool)]) -> Option<usize> {
     (0..walk.len()).find(|&from| walk.get(from) == want.first() && round(from))
 }
 
-/// Each vertex a topology names, by what it is the end of: the edges, the loops of a single point
-/// and the free points.
-fn ends(t: &Topology) -> (usize, Vec<[u32; 2]>, Vec<Option<u32>>, Vec<u32>) {
-    let single = |loops: &Vec<TopoLoop>| loops.iter().find_map(|l| if let TopoLoop::Vertex(v) = l { Some(*v) } else { None });
+/// What a topology numbers beside its faces and edges: how many vertices, the ends of each edge, each
+/// face's loops in the order of its record as the canonical walk meets them, and the free points.
+fn ends(t: &Topology) -> (usize, Vec<[u32; 2]>, Vec<Vec<TopoLoop>>, Vec<u32>) {
+    let side = sides(t);
+    let faces = (0..).zip(&t.faces).map(|(f, loops)| {
+        let along = side.get(&f) != Some(&false);
+        let walk = |l: &TopoLoop| match l {
+            TopoLoop::Edges(uses) => TopoLoop::Edges(walked(uses.iter().copied(), along)),
+            TopoLoop::Vertex(v) => TopoLoop::Vertex(*v),
+        };
+        listed(loops).into_iter().map(walk).collect()
+    });
     let free = t.shell_members.iter().filter_map(|s| if let TopoShell::Vertex { vertex } = s { Some(*vertex) } else { None });
-    (t.vertices, t.edges.iter().map(|e| e.vertices).collect(), t.faces.iter().map(single).collect(), free.collect())
+    (t.vertices, t.edges.iter().map(|e| e.vertices).collect(), faces.collect(), free.collect())
 }
 
 #[cfg(test)]
@@ -312,6 +329,36 @@ mod tests {
             let along = |b: &Brep| b.edges.iter().map(|e| e.curve.clone()).collect::<Vec<_>>();
             assert_eq!((on(&got), along(&got)), (on(&record), along(&record)), "{what}");
         }
+    }
+
+    /// A block's face with two holes and a point on it, whose loops are listed edges, point, edges,
+    /// edges: a use is asked for by the number of its loop, so the point keeps its place. Only a
+    /// topology that starts with the point has it last, as a record starts with a loop of edges.
+    #[test]
+    fn a_point_among_a_face_s_loops_keeps_its_place() {
+        let hole = |x: f64| cylinder(v(x, 5.0, -1.0), v(0.0, 0.0, 1.0), 1.0, 6.0).unwrap();
+        let block = box_solid(v(0.0, 0.0, 0.0), v(10.0, 10.0, 4.0)).unwrap();
+        let mut plain = cut(&cut(&block, &hole(3.0)), &hole(7.0)).record().clone();
+        let face = plain.faces.iter().position(|f| f.loops.len() == 3).unwrap();
+        let Loop::Edges { edges: outer } = &plain.faces[face].loops[0] else { panic!("a loop of edges") };
+        let corner = plain.edges[outer[0].edge as usize].vertices[0];
+        let height = plain.vertices[corner as usize].point[2];
+        let vertex = plain.vertices.len() as u32;
+        plain.vertices.push(Vertex { point: [5.0, 1.0, height], tolerance: plain.tolerance });
+        let with_the_point_at = |place: usize| {
+            let mut record = plain.clone();
+            record.faces[face].loops.insert(place, Loop::Vertex { vertex });
+            record.canonical().unwrap().brep
+        };
+        let (record, last) = (with_the_point_at(1), with_the_point_at(3));
+        let own = record_topology(&record);
+        assert!(matches!(own.faces[face][..], [TopoLoop::Edges(_), TopoLoop::Vertex(_), TopoLoop::Edges(_), TopoLoop::Edges(_)]));
+        let (other, faces, edges) = relisted(&record);
+        assert_eq!(in_own_order(other.clone(), &own, &faces, &edges).unwrap(), record);
+        assert_ne!(ends(&record_topology(&last)), ends(&own), "the last check tells the two orders apart");
+        let mut first = own;
+        first.faces[face].swap(0, 1);
+        assert_eq!(in_own_order(other, &first, &faces, &edges).unwrap(), last);
     }
 
     #[test]
