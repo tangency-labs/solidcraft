@@ -1053,6 +1053,43 @@ fn intersect_cuts_a_body_with_the_sketch_plane() {
     assert_eq!(si["profiles"].as_array().unwrap().len(), 1);
 }
 
+/// #40752: Intersect takes a construction plane and an axis. On a sketch on XZ, a plane 10 above
+/// XY crosses it in the line z = 10, linked to the plane; the Y axis crosses it at the origin,
+/// one linked point; the Z axis lies in it, a linked line along it.
+#[test]
+fn intersect_takes_a_construction_plane_and_an_axis() {
+    let mut s = Session::default();
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Plane1"}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    let worlds = |s: &mut Session, ids: &serde_json::Value| -> Vec<[f64; 3]> {
+        let si = inspect(s);
+        ids.as_array()
+            .unwrap()
+            .iter()
+            .map(|id| {
+                let p = si["points"].as_array().unwrap().iter().find(|p| p["id"] == *id).unwrap();
+                let w = p["world"].as_array().unwrap();
+                [0, 1, 2].map(|i| w[i].as_f64().unwrap())
+            })
+            .collect()
+    };
+    let r = run(&mut s, "sketch.intersect", json!({"refs": [{"plane": "Plane1"}]}));
+    assert_eq!(r["created"]["curves"].as_array().unwrap().len(), 1, "{r}");
+    let ends = worlds(&mut s, &r["created"]["points"]);
+    assert_eq!(ends.len(), 2, "{ends:?}");
+    assert!(ends.iter().all(|p| p[1].abs() < 1e-9 && (p[2] - 10.0).abs() < 1e-9), "{ends:?}");
+    assert!((ends[0][0] - ends[1][0]).abs() > 1.0, "{ends:?}");
+    let r = run(&mut s, "sketch.intersect", json!({"refs": [{"axis": "Y"}]}));
+    assert!(r["created"]["curves"].as_array().unwrap().is_empty(), "{r}");
+    let at = worlds(&mut s, &r["created"]["points"]);
+    assert_eq!(at.len(), 1, "{at:?}");
+    assert!(at[0].iter().all(|c| c.abs() < 1e-9), "{at:?}");
+    let r = run(&mut s, "sketch.intersect", json!({"refs": [{"axis": "Z"}]}));
+    assert_eq!(r["created"]["curves"].as_array().unwrap().len(), 1, "{r}");
+    let ends = worlds(&mut s, &r["created"]["points"]);
+    assert!(ends.iter().all(|p| p[0].abs() < 1e-9 && p[1].abs() < 1e-9), "{ends:?}");
+}
+
 /// Four vertical R5 rounds leave four straight sides and four quarter circles at z = 5.
 /// Resolving all record faces together exercises the batched multi-face Intersect path.
 #[test]
@@ -10369,6 +10406,41 @@ fn intersect_freeform_hull_by_face_and_body_reaches_its_source_profiles() {
     }
 }
 
+/// A projected edge is made again from the model at every solve: a fillet or a chamfer of two
+/// projected edges reported success, the edges came back whole and the new arc or line lay across
+/// their corner. Their link is broken first, so the corner stays.
+#[test]
+fn a_fillet_or_chamfer_of_projected_edges_breaks_their_link_and_stays() {
+    // The volume of a 5 mm pad on the top face less the two corners cut off it.
+    for (cmd, key, size, cut) in
+        [("sketch.fillet", "radius", 3, 9.0 * (1.0 - std::f64::consts::FRAC_PI_4)), ("sketch.chamfer.equal_distance", "distance", 3, 4.5)]
+    {
+        let mut s = Session::default();
+        let (sid, bottom, right) = top_face_sketch(&mut s);
+        let si = inspect(&mut s);
+        let others: Vec<String> =
+            linked_curves(&si).iter().filter_map(|c| c["id"].as_str().map(str::to_string)).filter(|id| *id != bottom && *id != right).collect();
+        let first = run(&mut s, cmd, json!({"a": bottom, "b": right, key: size}));
+        let warning = first["warning"].as_str().unwrap();
+        assert!(warning.contains(&format!("`{bottom}`")) && warning.contains("no longer follow"), "{cmd}: {warning}");
+        let second = run(&mut s, cmd, json!({"a": others[0], "b": others[1], key: size}));
+        assert!(second.get("warning").is_none(), "{cmd}: {second}");
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "solid.extrude",
+            json!({"sketch": sid, "profiles": [{"point": [20, 15]}], "distance": 5, "operation": "new_body", "body_name": "Pad"}),
+        );
+        for width in ["40 mm", "60 mm"] {
+            run(&mut s, "parameters.change", json!({"name": "width", "expression": width}));
+            let measured = run(&mut s, "inspect.measure", json!({}));
+            let pad = measured["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "Pad").unwrap()["volume_mm3"].as_f64().unwrap();
+            let want = 6000.0 - 2.0 * 5.0 * cut;
+            assert!((pad - want).abs() < 1e-6 * want, "{cmd}, block {width}: {pad} mm³, not {want}");
+        }
+    }
+}
+
 /// The volumes of `Lid` and `Plug` in a design of `src/tests/fixtures`, computed again.
 fn lid_and_plug(file: &str) -> [f64; 2] {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
@@ -10481,14 +10553,25 @@ fn offset_of_intersected_tilted_rod_and_loft_follows_size_changes() {
     let got_4 = body_volume(&mut s, "Plate");
     assert!((got_4 - expected_4).abs() < 0.2, "r=4: got {got_4}, want {expected_4}");
 
-    // A design saved before splines had face names (0.72.0): nothing says which of the two splines is
-    // which once they have another number of points, so the plate is refused, not guessed.
+    // A design saved before splines had face names (0.72.0): opening learns each spline's exact
+    // face name at the saved geometry (#43660), so resizing the rod follows cleanly.
     let mut legacy_doc = (*s.doc).clone();
     legacy_doc.sketch_mut(sk_id).unwrap().links[0].curve_edges.clear();
     let mut legacy = Session::new(solidcraft_doc::Document::from_json(&legacy_doc.to_json()).unwrap());
+    assert!(!legacy.is_dirty(), "learning face names on open leaves no unsaved change");
     assert!((body_volume(&mut legacy, "Plate") - got_4).abs() < 1e-9, "opened as it was saved");
     let r_legacy = run(&mut legacy, "parameters.change", json!({"name":"r","expression":"5"}));
-    assert!(r_legacy["errors"].as_array().is_some_and(|e| !e.is_empty()), "legacy r=5: {r_legacy}");
+    assert!(r_legacy["errors"].as_array().is_none_or(Vec::is_empty), "legacy r=5: {r_legacy}");
+    let expected_5 = steiner_plate_volume(5.0, tilt, 1.0, 2.0);
+    let got_legacy_5 = body_volume(&mut legacy, "Plate");
+    assert!((got_legacy_5 - expected_5).abs() < 0.2, "legacy r=5: got {got_legacy_5}, want {expected_5}");
+    // The same curves, in the same order, as the design that was saved with the names.
+    let mut named = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    run(&mut named, "parameters.change", json!({"name":"r","expression":"5"}));
+    let drawn = |s: &Session| s.model.state().sketch(sk_id).unwrap().sketch.curves.iter().map(|c| c.id.clone()).collect::<Vec<_>>();
+    assert_eq!(drawn(&legacy), drawn(&named), "legacy r=5");
+    run(&mut legacy, "edit.undo", json!({}));
+    assert!(!legacy.is_dirty(), "undoing the resize leaves no unsaved change");
 
     for (param, expr, r_val) in [("r", "4.01", 4.01), ("r", "5", 5.0), ("len", "110", 5.0)] {
         let out = run(&mut s, "parameters.change", json!({"name": param, "expression": expr}));
