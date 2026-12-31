@@ -10538,7 +10538,9 @@ fn remembered_extra_keys(kind: &Kind) -> &'static [&'static str] {
         Some("solid.extrude") => &["convention"],
         Some("solid.revolve") => &["angle2", "direction"],
         Some("solid.shell") => &["direction", "tangent_chain"],
-        Some("solid.fillet") => &["type", "fit", "corner", "radius2", "mid", "radii", "swap_ends", "smooth"],
+        // A spline's radii are read with its knots; Turns and Keep Edges are `turn` and `overflow`.
+        Some("solid.fillet") => &["type", "fit", "corner", "radius2", "mid", "radii", "knots", "swap_ends", "smooth", "turn", "overflow"],
+        Some("solid.chamfer") => &["corner"],
         Some("solid.mirror") => &["combine", "as", "follow"],
         Some("solid.pattern.rectangular") => {
             &["alignment", "reversed", "alignment2", "reversed2", "distance1", "distance2", "copy_at_end1", "copy_at_end2", "join"]
@@ -17398,6 +17400,10 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             };
             let chamfer = matches!(f.kind, FeatureKind::Chamfer { .. });
             let mut d = start(if chamfer { "solid.chamfer" } else { "solid.fillet" })?;
+            // What the last dialog applied is not this feature's: its own options are filled in below.
+            for key in remembered_extra_keys(&d.kind) {
+                d.extra.remove(*key);
+            }
             if !radius.is_empty() {
                 d.kind = fillet_kind(&shown_expr(radius, ValueKind::Length), chamfer);
             }
