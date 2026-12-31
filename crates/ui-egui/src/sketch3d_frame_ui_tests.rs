@@ -1748,6 +1748,49 @@ fn perpendicular_takes_a_preselected_3d_line_and_a_planar_face() {
     );
     let d = wire_direction(&h, sketch, &line);
     assert!(d.x.abs() < 1e-6 && d.y.abs() < 1e-6 && d.z.abs() > 0.999, "line perpendicular to top face: {d:?}");
+    let id = sk.wire_constraints.iter().find(|c| c.kind.wires().contains(&line.as_str())).unwrap().id.clone();
+    h.frames(2);
+    assert!(crate::sketch_tools::glyph_positions().iter().any(|(g, _)| g == &id), "the line shows the constraint's mark");
+}
+
+/// A click on an origin axis holds the line to the axis, not to the origin plane behind it, which
+/// gave the opposite of what was asked, and the line shows the constraint's mark (#39709).
+#[test]
+fn a_click_on_an_origin_axis_holds_a_3d_line_to_the_axis() {
+    for cmd in ["sketch.constraint.parallel", "sketch.constraint.perpendicular"] {
+        let (mut h, sketch) = box_and_3d_sketch("AxisClick");
+        let line = h.app.run("sketch.line3d", json!({"points":[[-20, 5, 4], [-12, 9, 9]]})).unwrap()["curves"][0].as_str().unwrap().to_string();
+        h.app.set_origin_shown(true);
+        h.app.preferences.origin_axes_across_view = true;
+        h.call("ui.view", json!({"view":"home"}));
+        h.call("ui.view", json!({"view":"fit"}));
+        h.frames(3);
+        h.app.start(cmd);
+        h.frames(2);
+        h.step(&json!({"click": {"world": [-16.0, 7.0, 6.5]}})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.tool.as_ref().map(|t| t.picks.clone()), Some(vec![line.clone()]), "{cmd}: {:?}", h.app.status);
+        h.step(&json!({"click": {"world": [0.0, 0.0, 12.0]}})).unwrap();
+        h.frames(3);
+        let d = wire_direction(&h, sketch, &line);
+        let expected = if cmd == "sketch.constraint.parallel" { 1.0 } else { 0.0 };
+        assert!((d.z.abs() - expected).abs() < 1e-6, "{cmd}: {d:?}, {:?}", h.app.status);
+        let marked = |h: &crate::scenario::Harness| {
+            let state = crate::open_meshing::session_world(&h.app.session);
+            let on_line: Vec<String> = state
+                .sketch(sketch)
+                .unwrap()
+                .sketch
+                .wire_constraints
+                .iter()
+                .filter(|c| c.kind.wires().contains(&line.as_str()))
+                .map(|c| c.id.clone())
+                .collect();
+            let glyphs = crate::sketch_tools::glyph_positions();
+            (on_line.len(), on_line.iter().all(|id| glyphs.iter().any(|(g, _)| g == id)))
+        };
+        assert_eq!(marked(&h), (1, true), "{cmd}");
+    }
 }
 
 #[test]
@@ -2116,6 +2159,38 @@ fn tab_overrides_the_plane_facing_the_view_until_the_tool_starts_again() {
     h.app.start("sketch.line3d");
     h.frames(2);
     assert_eq!(plane_name(&h), Some("XY"));
+}
+
+/// #37399: Line, started again from the Sketch tab or with its key in a sketch started by 3D
+/// Sketch, is the 3D Line tool the sketch opened with: it names its plane, and Tab steps it.
+#[test]
+fn line_restarted_in_a_3d_sketch_is_3d_line_with_its_plane_and_tab() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.call("ui.view", json!({"view":"top"}));
+    h.frames(3);
+    h.app.start("sketch.create3d");
+    h.settle();
+    let running = |h: &crate::scenario::Harness| h.app.tool.as_ref().map(|t| t.cmd);
+    let named = |h: &crate::scenario::Harness, plane: &str| Some(tr!(h.app, "sketch.hint.line3d_plane", plane = plane).to_string());
+    for restart in [json!({"click": {"handle": "button:sketch.line"}}), json!({"key": "L"})] {
+        h.step(&json!({"key": "Escape"})).unwrap();
+        assert_eq!(running(&h), None, "Escape leaves the tool");
+        h.app.ui.tab = "SKETCH".into();
+        h.frames(4);
+        let shown = crate::scenario::handle_at("button:sketch.line").is_some();
+        assert!(shown, "tab {}, context {:?}, tabs {:?}", h.app.ui.tab, h.app.ui.ribbon_context, crate::workspace::visible_tabs(&h.app));
+        h.step(&restart).unwrap();
+        h.frames(2);
+        assert_eq!(running(&h), Some("sketch.line3d"), "{restart}");
+        // Seen from the top, the plane facing the view is XY, and Tab goes on to YZ.
+        assert_eq!((plane_name(&h), status(&h)), (Some("XY"), named(&h, "XY")), "{restart}");
+        h.step(&json!({"key": "Tab"})).unwrap();
+        assert_eq!((plane_name(&h), status(&h)), (Some("YZ"), named(&h, "YZ")), "{restart}");
+    }
+    // Line's button and key still end the tool they started.
+    assert!(crate::toolbar::end_running_command(&mut h.app, "sketch.line"));
+    assert_eq!(running(&h), None);
 }
 
 /// `sketch3d-0.69.0.sc` was saved by SolidCraft 0.69.0: `Sketch1`, started by 3D Sketch, with two 3D

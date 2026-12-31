@@ -50,6 +50,20 @@ fn a_box_s_edges_are_right_angles_and_g0_only() {
     }
 }
 
+/// Asking for continuity explicitly still checks the entire edge. Two faces
+/// of a box meet at a right angle along the whole edge.
+#[test]
+fn an_explicit_continuity_report_checks_tangency_even_with_certification_off() {
+    let b = make_box([0.0, 0.0, 0.0], [10.0, 20.0, 30.0]).unwrap();
+    let (_, order) = b.to_record().unwrap();
+    let report = solidcore_ops::session::certifying(false, || {
+        b.continuity_report(&order, &[0], 3, tolerances())
+    })
+    .unwrap();
+    assert_eq!(report.seams.len(), 1);
+    assert_eq!(report.seams[0].g1_all_along, G1AllAlong::NotTangent);
+}
+
 #[test]
 fn a_round_s_rails_are_tangent_with_a_curvature_jump_of_its_inverse_radius() {
     let b = make_box([0.0, 0.0, 0.0], [40.0, 30.0, 20.0]).unwrap();

@@ -158,7 +158,7 @@ impl Document {
             .map(|id| {
                 let p = placed(id)?;
                 let basis = p.anchor.view().and_then(|v| drawing.resolve_view(v).ok().map(|r| r.basis));
-                Ok(p.anchor.end(&mut lookup, basis.as_ref()))
+                Ok(p.anchor.end(&mut lookup, drawing, basis.as_ref()))
             })
             .collect()
     }
@@ -188,9 +188,7 @@ impl Drawing {
         self.check_anchor(&p.anchor)?;
         let [x, y] = p.at;
         require(is_paper_coordinate(x) && is_paper_coordinate(y), || format!("its place is at most {MAX_SIDE_MM} mm on paper"))?;
-        require(SCALE.contains(&p.scale), || format!("its scale is {} to {}", SCALE.start(), SCALE.end()))?;
-        // Past `MAX_REAL` the file's own number check refuses the drawing on reading, so it is refused here.
-        require(p.angle.is_finite() && p.angle.abs() <= MAX_REAL, || format!("its angle is at most {MAX_REAL} radians each way"))?;
+        check_scale_and_angle(p.scale, p.angle)?;
         let prompts = symbol.prompts();
         for (key, answer) in &p.answers {
             require(prompts.contains(key.as_str()), || format!("it answers `{key}`, which symbol `{}` doesn't prompt for", symbol.name))?;
@@ -198,6 +196,14 @@ impl Drawing {
         }
         Ok(())
     }
+}
+
+/// A placement's `scale`, and its `angle` in radians, as the placements' rules take them: what a
+/// change to either is checked by before it is sent.
+pub fn check_scale_and_angle(scale: f64, angle: f64) -> Result<()> {
+    require(SCALE.contains(&scale), || format!("its scale is {} to {}", SCALE.start(), SCALE.end()))?;
+    // Past `MAX_REAL` the file's own number check refuses the drawing on reading, so it is refused here.
+    require(angle.is_finite() && angle.abs() <= MAX_REAL, || format!("its angle is at most {MAX_REAL} radians each way"))
 }
 
 fn check_symbol(s: &Symbol) -> Result<()> {
