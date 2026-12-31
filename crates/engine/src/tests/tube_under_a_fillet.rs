@@ -2181,23 +2181,33 @@ fn a_hole_through_a_leaning_wall_continues_straight_through_its_foot_blend() {
         run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0], [30, 18], [top_y, 18], [15, 10], [0, 10], [0, 0]]}));
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "solid.extrude", json!({"sketch": "A", "distance": 30, "operation": "new", "body_name": "P"}));
-        let cut_hole = |s: &mut Session| match hole {
-            HoleKind::Round => {
-                run(
-                    s,
-                    "solid.cylinder",
-                    json!({"base": [15, -20, 12], "axis": [0, 1, 0], "radius": 1, "height": 60, "operation": "cut", "targets": ["P"]}),
-                );
+        let cut_hole = |s: &mut Session| {
+            let before_cut = sound_volume(s, "P");
+            match hole {
+                HoleKind::Round => {
+                    run(
+                        s,
+                        "solid.cylinder",
+                        json!({"base": [15, -20, 12], "axis": [0, 1, 0], "radius": 1, "height": 60, "operation": "cut", "targets": ["P"]}),
+                    );
+                }
+                HoleKind::Square => {
+                    run(
+                        s,
+                        "solid.box",
+                        json!({"corner": [14, -20, 11], "length": 2, "width": 60, "height": 2, "operation": "cut", "targets": ["P"]}),
+                    );
+                }
+                HoleKind::Slot => {
+                    // x_dir = +X, y_dir = +Z has normal -Y, so starting at Y = 40 extrudes across Y = 40..-20.
+                    run(s, "sketch.create", json!({"plane": {"origin": [0, 40, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "H"}));
+                    run(s, "sketch.slot.overall", json!({"p0": [13.2, 12], "p1": [16.8, 12], "width": 1.6}));
+                    run(s, "sketch.finish", json!({}));
+                    run(s, "solid.extrude", json!({"sketch": "H", "distance": 60, "operation": "cut", "targets": ["P"]}));
+                }
             }
-            HoleKind::Square => {
-                run(s, "solid.box", json!({"corner": [14, -20, 11], "length": 2, "width": 60, "height": 2, "operation": "cut", "targets": ["P"]}));
-            }
-            HoleKind::Slot => {
-                run(s, "sketch.create", json!({"plane": {"origin": [0, -20, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "H"}));
-                run(s, "sketch.slot.overall", json!({"p0": [13.2, 12], "p1": [16.8, 12], "width": 1.6}));
-                run(s, "sketch.finish", json!({}));
-                run(s, "solid.extrude", json!({"sketch": "H", "distance": 60, "operation": "cut", "targets": ["P"]}));
-            }
+            let after_cut = sound_volume(s, "P");
+            assert!(after_cut < before_cut - 1.0, "hole cut must remove material: before={before_cut:.3}, after={after_cut:.3}");
         };
         if hole_first {
             cut_hole(&mut s);

@@ -446,7 +446,7 @@ fn lean(k: &Kernel, b: &Brep, f: FaceId, up: Vec3) -> Result<f64> {
 /// countersink, whose mouth is carried straight up along `up` by `#40756`), or when that
 /// direction runs nearly parallel to the support face.
 fn hole_wall_direction(k: &Kernel, b: &Brep, walls: &[FaceId], up: Vec3) -> Result<Option<Vec3>> {
-    use crate::blend::carried_face::wall_support;
+    use crate::blend::carried_face::{plane_normal, wall_support};
     use crate::surface::implicit::AnalyticSupport;
     use crate::surface::surface::SurfaceKind;
 
@@ -477,9 +477,10 @@ fn hole_wall_direction(k: &Kernel, b: &Brep, walls: &[FaceId], up: Vec3) -> Resu
                 axis = Some(dir);
             }
             Some(AnalyticSupport::Plane { placement, .. }) => {
-                if let Ok(n) = placement.z_axis().unitize() {
-                    normals.push(n);
-                }
+                let Ok(n) = placement.z_axis().unitize() else {
+                    return Ok(None);
+                };
+                normals.push(n);
             }
             Some(
                 AnalyticSupport::Cone { .. }
@@ -489,17 +490,12 @@ fn hole_wall_direction(k: &Kernel, b: &Brep, walls: &[FaceId], up: Vec3) -> Resu
                 return Ok(None);
             }
             None => {
-                let domain = face::p2::uv_domain(b, wall)?;
-                let min = domain.min();
-                let size = domain.size();
-                for &(fu, fv) in &[(0.25, 0.25), (0.75, 0.25), (0.5, 0.75)] {
-                    let uv = crate::math::Point2::new(min.x + size.x * fu, min.y + size.y * fv);
-                    if let Ok(n) = surface.evaluate_normal(k, uv, Side::Right, Side::Right) {
-                        if let Ok(n) = n.unitize() {
-                            normals.push(n);
-                        }
-                    }
-                }
+                // Only accept planar NURBS/B-spline walls proven planar by their control net;
+                // never guess a prismatic direction from sampled normals.
+                let Some(n) = plane_normal(k, b, wall, b.tolerance())? else {
+                    return Ok(None);
+                };
+                normals.push(n);
             }
         }
     }
@@ -524,6 +520,9 @@ fn hole_wall_direction(k: &Kernel, b: &Brep, walls: &[FaceId], up: Vec3) -> Resu
         };
         dir
     };
+    if normals.iter().any(|n| n.dot(dir).abs() > 1e-4) {
+        return Ok(None);
+    }
     let signed = if dir.dot(up) < 0.0 { -dir } else { dir };
     if signed.dot(up) <= 1e-3 {
         return Ok(None);
