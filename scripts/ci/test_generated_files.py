@@ -95,56 +95,54 @@ class GeneratedFiles(unittest.TestCase):
     def commits(self):
         return self.git("main.git", "log", "--format=%s", "main").splitlines()
 
-    def test_the_lists_land_without_the_slow_page(self):
-        done = self.run_script("lists")
+    def test_everything_lands_in_one_commit(self):
+        done = self.run_script()
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-        self.assertEqual(self.calls(), ["licences", "fold-pending"])
+        self.assertEqual(self.calls(), ["features", "licences", "fold-pending"])
+        self.assertEqual(self.on_main("docs/features.md"), "features\n")
         self.assertEqual(self.on_main("THIRD-PARTY-LICENSES.txt"), "licences of lock 0\n")
         self.assertEqual(self.on_main("ATTRIBUTION.md"), "rows\na new row\n")
         self.assertEqual(self.git("main.git", "ls-tree", "-r", "--name-only", "main", "attribution"), "")
-        self.assertEqual(self.on_main("docs/features.md"), "old\n")
+        self.assertEqual(len(self.commits()), 2)
 
-    def test_the_lists_are_made_again_when_main_moved(self):
-        done = self.run_script("lists", MOVE_ON="licences", MOVE_MAIN="1")
+    def test_a_lost_push_does_not_build_the_page_again(self):
+        # main moves after the first try has read it, so that try's push is refused.
+        done = self.run_script(MOVE_ON="licences", MOVE_MAIN="1")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-        self.assertEqual(self.calls(), ["licences", "fold-pending"] * 2)
+        self.assertEqual(self.calls(), ["features"] + ["licences", "fold-pending"] * 2)
+        self.assertEqual(self.on_main("docs/features.md"), "features\n")
         # Of the lock file that landed in between, not the one the first try read.
         self.assertEqual(self.on_main("THIRD-PARTY-LICENSES.txt"), "licences of lock 1\n")
-
-    def test_the_page_is_built_once_and_lands_on_a_main_that_moved(self):
-        done = self.run_script("features", MOVE_ON="features", MOVE_MAIN="1")
-        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-        self.assertEqual(self.calls(), ["features"])
-        self.assertEqual(self.on_main("docs/features.md"), "features\n")
         self.assertEqual(self.on_main("Cargo.lock"), "lock 1\n")
         self.assertEqual(self.commits()[1:], ["Someone else's merge", "start"])
-        self.assertEqual(self.on_main("THIRD-PARTY-LICENSES.txt"), "old\n")
+
+    def test_the_page_lands_on_a_main_that_moved_during_its_build(self):
+        done = self.run_script(MOVE_ON="features", MOVE_MAIN="1")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(self.calls(), ["features", "licences", "fold-pending"])
+        self.assertEqual(self.on_main("docs/features.md"), "features\n")
+        self.assertEqual(self.on_main("THIRD-PARTY-LICENSES.txt"), "licences of lock 1\n")
+        self.assertEqual(self.commits()[1:], ["Someone else's merge", "start"])
 
     def test_nothing_changed_pushes_nothing(self):
-        for part in ("lists", "features"):
-            self.assertEqual(self.run_script(part).returncode, 0)
+        self.assertEqual(self.run_script().returncode, 0)
         before = self.commits()
-        for part in ("lists", "features"):
-            done = self.run_script(part)
-            self.assertEqual(done.returncode, 0, done.stderr)
-            self.assertIn("unchanged", done.stdout)
+        done = self.run_script()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("unchanged", done.stdout)
         self.assertEqual(self.commits(), before)
 
     def test_a_main_that_moves_every_time_fails(self):
-        done = self.run_script("lists", MOVE_ON="licences", MOVE_MAIN="9", GENERATED_TRIES="2")
+        done = self.run_script(MOVE_ON="licences", MOVE_MAIN="9", GENERATED_TRIES="2")
         self.assertEqual(done.returncode, 1)
         self.assertIn("::error::", done.stdout)
+        self.assertEqual(self.calls().count("features"), 1)
         self.assertEqual(self.calls().count("licences"), 2)
 
     def test_a_failed_task_fails_and_pushes_nothing(self):
-        for part, task in (("lists", "licences"), ("lists", "fold-pending"), ("features", "features")):
-            self.assertNotEqual(self.run_script(part, FAIL=task).returncode, 0, task)
+        for task in ("features", "licences", "fold-pending"):
+            self.assertNotEqual(self.run_script(FAIL=task).returncode, 0, task)
         self.assertEqual(self.commits(), ["start"])
-
-    def test_an_unknown_part_is_refused(self):
-        for args in ([], ["all"]):
-            self.assertEqual(self.run_script(*args).returncode, 2)
-        self.assertEqual(self.calls(), [])
 
 
 if __name__ == "__main__":
