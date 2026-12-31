@@ -14,7 +14,7 @@ Add a thin wall along an open sketch line, filled out to the faces of the part: 
 | Direction | **In plane** fills within the sketch plane. **Normal** grows along its normal. **Axis or edge** and **Vector** set a custom direction for a straight line. | In plane for a gusset. |
 | Operation | Join adds the walls to the part. New Body trims them to the supporting solids and keeps the result separate. | Use New Body for a removable divider. |
 | Thickness | How thick the rib is. It starts at 2 in the design's unit. | 0.25 in for a gusset on a 0.25 in bracket. |
-| Depth | How far the rib fills from the line. Empty means to the next face of the part. | Leave it empty for a gusset. |
+| Depth | How far the rib fills from the line. Empty means to the next face of the part. With Direction on Normal, a hole right through that face which is narrower than the rib doesn't count: the rib ends on the face around it. This holds when the hole is centred on the line. The check samples the line and one point on each side, so a hole that is offset across the line may still stop the rib short. | Leave it empty for a gusset. |
 | Start and End | Choose where the chain stops without changing the sketch. Automatic follows Extend ends. Sketch end keeps the original endpoint. | Set both to Distance to shorten a divider. |
 | Start offset and End offset | Distance trims inward along the path. A negative value extends the wall along its end tangent. The trims must leave part of the path. | With a 40 mm path, enter 3 mm and 5 mm to leave a 32 mm wall. |
 | Start gap and End gap | To support runs along the tangent to the nearest solid. Leave the gap blank for contact or enter a nonnegative clearance. | Enter 1 mm to stop just short of the support. |

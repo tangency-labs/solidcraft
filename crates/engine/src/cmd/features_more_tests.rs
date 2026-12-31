@@ -2622,6 +2622,39 @@ fn rib_along_the_sketch_normal_stops_at_a_thin_plate() {
     assert!(rel(added, 32.0 * 3.8) < 1e-6, "{added}");
 }
 
+/// Two 40 x 40 x 5 plates, 10 apart, a small hole through the upper one under the line of a wall
+/// 2 thick. The wall ends on the upper plate, as beside the hole, whether the hole lies on one of
+/// the points it looks from (x = 20) or between two (17.3), and with no second plate too (#45094).
+#[test]
+fn a_wall_along_the_normal_does_not_run_through_a_small_hole() {
+    let hole = std::f64::consts::PI * 0.09;
+    for command in ["solid.rib", "solid.web"] {
+        for (x, behind) in [(17.3, true), (20.0, true), (20.0, false), (10.0, true)] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [0, 0, 0], "body_name": "Base"}));
+            run(&mut s, "solid.cylinder", json!({"radius": 0.3, "height": 20, "base": [x, 20, -5], "operation": "cut", "targets": ["Base"]}));
+            if behind {
+                run(
+                    &mut s,
+                    "solid.box",
+                    json!({"length": 40, "width": 40, "height": 5, "corner": [0, 0, -15], "operation": "new", "body_name": "Behind"}),
+                );
+            }
+            run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 15, "name": "R"}));
+            run(&mut s, "sketch.line", json!({"points": [[10, 20], [30, 20]], "ids": ["l1"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, command, json!({"sketch": "R", "curves": ["l1"], "thickness": 2, "direction": "normal"}));
+            // 20 long, 2 thick, 10 from the sketch to the plate, and what fills the hole 1 deep.
+            let filled = if x == 10.0 { 0.5 * hole } else { hole };
+            let expected = 8000.0 - 5.0 * hole + 400.0 + filled;
+            assert!(rel(body_volume(&s, "Base"), expected) < 1e-9, "{command} {x}: {}, not {expected}", body_volume(&s, "Base"));
+            if behind {
+                assert!(rel(body_volume(&s, "Behind"), 8000.0) < 1e-9, "{command} {x}");
+            }
+        }
+    }
+}
+
 /// Two 100 x 40 x 5 plates, at z = -15…-10 and z = 10…15, and a 20 mm line from (10, 0) to
 /// (30, 0) on XY with a 2 mm `solid.rib` or `solid.web` along the normal, named `Wall`.
 fn normal_wall_between_plates(command: &str, more: &Value) -> Session {
