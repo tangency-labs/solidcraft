@@ -824,8 +824,9 @@ the rib, N and the curve K ∩ F; N is gone between the rail and that curve, and
 K, F ∩ K leaves N tangent to it and so does the round's section, each bending towards the other, so
 they cross once, and T is found by halving. This holds for a round whose rail on S ends on F's foot
 too. Not built: a wall K that is no plane, an end face that is no cylinder, and a K that already cuts
-the seam's line before the round does. Test: `solidcore-ops/tests/blend.rs`
-`a_slot_rim_round_past_the_slot_s_inner_corner_ends_on_the_next_wall`.
+the seam's line before the round does. Tests: `solidcore-ops/tests/blend.rs`
+`a_slot_rim_round_past_the_slot_s_inner_corner_ends_on_the_next_wall` and, with the round along the
+foot of F after it, `a_foot_round_at_a_narrow_slot_ends_on_the_slot_s_next_wall`.
 
 **An End at the sharp closing corner of a wall.** The trace runs on past both ends of its edge. Along
 the rim of one wall that closes on itself in a sharp corner it runs round again, so the round and
