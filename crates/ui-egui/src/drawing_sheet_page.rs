@@ -287,7 +287,7 @@ impl SheetInks {
 fn seen_on(own: LayerColours, paper: Color32) -> LayerColours {
     let mut seen = own;
     if lightness(paper) < 0.5 {
-        for layer in Layer::ALL {
+        for &layer in Layer::ALL {
             let hidden = own.get(layer).is_some_and(|rgb| (lightness(crate::theme::model_color(rgb)) - lightness(paper)).abs() < 2.0 * STAND_OFF);
             if hidden {
                 seen.set(layer, None);

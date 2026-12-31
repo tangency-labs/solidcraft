@@ -309,7 +309,7 @@ pub enum Layer {
 
 impl Layer {
     /// Every layer, in the order a drawing lists them.
-    pub const ALL: [Layer; 17] = [
+    pub const ALL: &'static [Layer] = &[
         Layer::Pen(Pen::Visible),
         Layer::Pen(Pen::Hidden),
         Layer::Pen(Pen::Tangent),
@@ -346,7 +346,7 @@ impl Layer {
 
     /// The layer named `name`.
     pub fn named(name: &str) -> Option<Layer> {
-        Layer::ALL.into_iter().find(|layer| layer.name() == name)
+        Layer::ALL.iter().copied().find(|layer| layer.name() == name)
     }
 
     /// Its place in [`Layer::ALL`].
@@ -424,7 +424,7 @@ impl TryFrom<BTreeMap<String, [u8; 3]>> for LayerColours {
 
 impl From<LayerColours> for BTreeMap<String, [u8; 3]> {
     fn from(colours: LayerColours) -> Self {
-        Layer::ALL.into_iter().filter_map(|layer| Some((layer.name().to_string(), colours.get(layer)?))).collect()
+        Layer::ALL.iter().copied().filter_map(|layer| Some((layer.name().to_string(), colours.get(layer)?))).collect()
     }
 }
 

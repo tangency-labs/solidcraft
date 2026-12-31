@@ -1983,7 +1983,7 @@ pub(super) fn paper_scene_schema<S: JsonSchema>(generator: &mut SchemaGenerator,
             "width_mm": {"type": "number", "exclusiveMinimum": 0},
             "pattern": dashes,
             // The layer it is on, where its group's kind and its dashes don't say (#33220).
-            "layer": {"enum": solidcraft_geom::paper::line::Layer::ALL.map(solidcraft_geom::paper::line::Layer::name)}
+            "layer": {"enum": solidcraft_geom::paper::line::Layer::ALL.iter().map(|layer| layer.name()).collect::<Vec<_>>()}
         },
         "required": ["kind", "path", "closed", "width_mm"],
         "additionalProperties": false

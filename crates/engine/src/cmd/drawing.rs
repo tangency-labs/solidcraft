@@ -166,7 +166,7 @@ pub(super) fn line_weights(cmd: &str, weights: &mut LineWeights, given: &Value) 
 /// as three sRGB bytes or `null` for the colour it has without one; `null` for the whole object clears
 /// every layer. Layers it doesn't name are kept.
 pub(super) fn line_colours(cmd: &str, colours: &mut LayerColours, given: &Value) -> Result<()> {
-    let layers = || Layer::ALL.map(Layer::name).join(", ");
+    let layers = || Layer::ALL.iter().map(|layer| layer.name()).collect::<Vec<_>>().join(", ");
     match given {
         Value::Null => {
             *colours = LayerColours::default();

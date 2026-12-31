@@ -242,7 +242,7 @@ fn layer_rows(ui: &mut egui::Ui, drawing: &Drawing, inks: &SheetInks, settings: 
     ];
     ui_kit::table_fitted(ui, "drawing_layers", &columns, "", |ui, table| {
         table.headers(ui, |_, _| false);
-        for layer in Layer::ALL {
+        for &layer in Layer::ALL {
             let label = solidcraft_ui_text::tr_by_id(layer_label(layer));
             table.row(ui, layer.name(), false, |row| {
                 row.cell(|ui| ui_kit::text(ui, label, ui_kit::Text::Cell));
