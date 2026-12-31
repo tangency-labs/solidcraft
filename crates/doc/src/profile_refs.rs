@@ -481,6 +481,23 @@ pub(crate) fn picked_by_chords(ss: &SolvedSketch, selection: &ProfileSel) -> Opt
     (!picked.is_empty()).then_some((picked, notes))
 }
 
+/// The profiles of `ss`, in order, that show what a feature builds from a saved pick which names
+/// none of them and is found by the curves' chords instead (#31446): those with their inside in a
+/// region the pick names there. `None` for a pick that still names a profile of `ss`, or one the
+/// chords don't find either.
+pub fn profiles_picked_by_chords(ss: &SolvedSketch, selection: &ProfileSel) -> Option<Vec<usize>> {
+    if !matches!(
+        selection,
+        ProfileSel::Curves { .. } | ProfileSel::WholeBoundaries { .. } | ProfileSel::SidedCurves { .. } | ProfileSel::Mixed { .. }
+    ) || profile_selection_indices_lenient(ss, selection).is_ok()
+    {
+        return None;
+    }
+    let (picked, _) = picked_by_chords(ss, selection)?;
+    let inside = profiles_inside(ss, &picked);
+    (!inside.is_empty()).then_some(inside)
+}
+
 /// The profiles a solid feature takes when `profiles` is left out: even-odd nesting over what was
 /// drawn, so a loop inside an outline is its hole and a loop inside that hole is material again
 /// (#5172), and a gap that crossing loops close off without holding it stays out (#19963) unless an

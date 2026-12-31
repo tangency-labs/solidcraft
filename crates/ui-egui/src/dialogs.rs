@@ -15922,6 +15922,10 @@ const AXIS_PICK: &str =
 
 /// Which profiles of a sketch a profile selection means.
 pub(crate) fn profile_indices(ss: &solidcraft_engine::doc::SolvedSketch, sel: &ProfileSel) -> Vec<usize> {
+    // A saved pick the feature finds by the curves' chords shows the regions it covers today (#31446).
+    if let Some(found) = solidcraft_engine::doc::profiles_picked_by_chords(ss, sel) {
+        return found;
+    }
     let ps = &ss.profiles;
     let mut indices: Vec<usize> = match sel {
         ProfileSel::All => (0..ps.len()).collect(),

@@ -1006,11 +1006,27 @@ pub(super) fn stable_profiles(s: &Session, kind: &mut FeatureKind, exact: bool) 
     let st = s.model.state();
     for (sketch, sel) in kind.profile_sels_mut() {
         let Some(ss) = st.sketch(sketch) else { continue };
+        if let Some(saved) = saved_pick_by_chords(s, sketch, ss, sel) {
+            *sel = saved;
+            continue;
+        }
         stable_one(s, sketch, ss, sel, exact)?;
         // Once the whole pick is known: an outline that is picked too is not beside it (#41528).
         solidcraft_doc::keep_outlines_beside(ss, sel);
     }
     Ok(())
+}
+
+/// The pick the feature being redefined was saved with, where its sketch's regions no longer have it
+/// and it is found by the curves' chords (#31446), and `sel` lists the profiles an editor shows for
+/// it: a pick sent back unchanged stays as it was saved, so the feature builds the same body.
+fn saved_pick_by_chords(s: &Session, sketch: u64, ss: &solidcraft_doc::SolvedSketch, sel: &ProfileSel) -> Option<ProfileSel> {
+    let ProfileSel::Indices { indices } = sel else { return None };
+    let old = s.redefining.and_then(|id| s.doc.feature(id))?;
+    let mut sent = indices.clone();
+    sent.sort_unstable();
+    let shown = |saved: &ProfileSel| solidcraft_doc::profiles_picked_by_chords(ss, saved).is_some_and(|shown| shown == sent);
+    old.kind.profile_sels().into_iter().find(|(of, saved)| *of == sketch && shown(saved)).map(|(_, saved)| saved.clone())
 }
 
 /// A patch's 3D loops, given by index, are kept by their curves too, so they stay the same loops
