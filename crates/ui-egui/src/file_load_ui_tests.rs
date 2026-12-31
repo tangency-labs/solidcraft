@@ -4130,3 +4130,33 @@ fn a_design_opened_by_a_relative_path_is_kept_by_its_whole_path() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A design still to be built on the designs' own kernel moves there once the window is idle and
+/// nothing is selected: its faces may be numbered otherwise there, and a pick made before would name
+/// another one.
+#[test]
+fn a_design_moves_to_the_designs_kernel_once_idle_with_nothing_selected() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("block.sc").to_string_lossy().into_owned();
+    let mut from = Session::default();
+    from.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30, "body_name": "Block"})).unwrap();
+    from.execute("file.save", &json!({"path": path})).unwrap();
+    // As the loader's thread reads it, where a build names the probe for designs.
+    let mut read = Session::default();
+    read.open_stale = Some(Box::new(|_| {}));
+    let probe = std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel);
+    solidcraft_engine::kernel::held_kernel::with_for_designs(probe, || read.execute("doc.open", &json!({"path": path}))).unwrap();
+    let mut w = Win::new();
+    w.app.home.open = false;
+    w.app.session.replace_design(read);
+    w.app.session.selection = vec![solidcraft_engine::Sel::Body { name: "Block".into() }];
+    for _ in 0..400 {
+        w.frame(vec![]);
+    }
+    assert!(w.app.session.kernel_trial_pending());
+    assert_eq!(w.app.session.doc.runs_on.name(), Some("solidcore"), "it waits for the selection");
+    w.app.session.selection.clear();
+    frames_until(&mut w, "the design moves", |app| !app.session.kernel_trial_pending());
+    assert_eq!(w.app.session.doc.runs_on.name(), Some("probe"));
+    assert!(!w.app.session.is_dirty());
+}
