@@ -3749,7 +3749,7 @@ mod prefs_writer_tests {
     }
 
     fn new_app() -> solidcraft_ui_egui::SolveApp {
-        solidcraft_ui_egui::SolveApp::new(solidcraft_engine::Session::default(), solidcraft_ui_egui::Services::default())
+        solidcraft_ui_egui::SolveApp::new(solidcraft_engine_app::session(), solidcraft_ui_egui::Services::default())
     }
 
     #[test]
@@ -4130,7 +4130,7 @@ mod viewport_tests {
             let ctx = egui::Context::default();
             solidcraft_ui_egui::fonts::setup_bundled_fonts(&ctx);
             ctx.set_zoom_factor(zoom);
-            let mut app = super::SolveApp::new(super::Session::default(), Default::default());
+            let mut app = super::SolveApp::new(solidcraft_engine_app::session(), Default::default());
             app.integrated_titlebar = true;
             app.preferences.language = "en".into();
             for (command, params) in [
@@ -4306,7 +4306,7 @@ mod msaa_tests {
         use serde_json::json;
 
         for saved in [None, Some(json!(null)), Some(json!({})), Some(json!({"window_system": 7})), Some(json!({"window_system": "unknown"}))] {
-            let mut app = super::SolveApp::new(super::Session::default(), super::Services::default());
+            let mut app = super::SolveApp::new(solidcraft_engine_app::session(), super::Services::default());
             app.preferences.window_system = "wayland".into();
             super::restore_graphics_preferences(&mut app, saved.as_ref());
             assert_eq!(app.preferences.window_system, "auto", "{saved:?}");
