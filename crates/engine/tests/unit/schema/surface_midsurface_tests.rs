@@ -2390,6 +2390,59 @@ fn a_slot_through_the_plate_and_the_foot_of_its_wall_is_joined_beside_it() {
     assert_joined_in_every_turn(|| part(&[40.0], 70.0), "stopping on the plate", 7_900.0 + 1_600.0 - 20.0 + 2.0 * 60.0);
 }
 
+/// Walls 4 thick and 24 high whose underside is level with the plate's (z = 0), not its top: past the
+/// plate and over a slot each keeps its full height, and over the plate it goes down to the plate's
+/// sheet at z = 2, 22 high. Past both ends over one slot and three, the foot is on the plate in two and
+/// four pieces, each moved whole, and the plate's halves are sewn to each other at all of them; from
+/// past one end over a slot and stopping on the plate, the slot stays a hole. Each in every turn.
+#[test]
+fn a_wall_level_with_the_plates_underside_is_sewn_at_every_piece_of_its_foot() {
+    let wall = |x1: f64| ([-10.0, 28.0, 0.0], [x1 + 10.0, 4.0, 24.0]);
+    let slots = [slot_at(40.0), slot_at(20.0), slot_at(62.0)];
+    for (what, slots, x1, want) in [
+        ("over a slot", &slots[..1], 100.0, 7_900.0 + 110.0 * 24.0 - 80.0 * 2.0),
+        ("over three slots", &slots[..], 100.0, 7_500.0 + 110.0 * 24.0 - 60.0 * 2.0),
+        ("stopping on the plate", &slots[..1], 70.0, 7_900.0 + 80.0 * 24.0 - 60.0 * 2.0),
+    ] {
+        assert_joined_in_every_turn(|| plate_with_walls([90.0, 90.0], slots, &[wall(x1)]), what, want);
+    }
+}
+
+/// Such a wall that also lies on another along part of a side. Ending on the face x = 60 of a wall 14
+/// high, its end goes 2 further, to x = 62, from z = 2 to 14: 10 x 24, 60 x 22 and 2 x 12, beside the
+/// plate and 90 x 12. Its foot past the plate standing from x = -10 to -5 on a second plate, 2 thick
+/// with its top at z = 0, goes 1 down there, to that one's sheet (25 x 90), and stays at z = 0 for the 5
+/// between the two: 110 x 24 less 90 x 2 and 5 x 1 more. Along the plate's side y = 0, its outer face one
+/// with the plate's, the plate's sheet ends on its halfway plane y = 2. And with both faces drafted, 4.8
+/// thick at the bottom and 3.2 at the top: its halfway plane is still y = 30.
+#[test]
+fn a_wall_level_with_the_plates_underside_steps_onto_the_others_it_meets() {
+    let square = [90.0, 90.0];
+    let past = ([-10.0, 28.0, 0.0], [110.0, 4.0, 24.0]);
+    let cases: [(&str, &[Block], f64); 3] = [
+        (
+            "ending on a lower wall",
+            &[([60.0, 0.0, 0.0], [4.0, 90.0, 14.0]), ([-10.0, 28.0, 0.0], [70.0, 4.0, 24.0])],
+            8_100.0 + 90.0 * 12.0 + 10.0 * 24.0 + 60.0 * 22.0 + 2.0 * 12.0,
+        ),
+        ("on a lower plate", &[past, ([-30.0, 0.0, -2.0], [25.0, 90.0, 2.0])], 8_100.0 + 25.0 * 90.0 + 110.0 * 24.0 - 90.0 * 2.0 + 5.0),
+        ("along the plate's side", &[([-10.0, 0.0, 0.0], [110.0, 4.0, 24.0])], 90.0 * 88.0 + 110.0 * 24.0 - 90.0 * 2.0),
+    ];
+    for (what, walls, want) in cases {
+        assert_joined_whole(&mut plate_with_walls(square, &[], walls), what, json!({"min_aspect": 3}), want);
+    }
+    let side = json!({"origin": [-10, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]});
+    let mut drafted = design(&[
+        ("solid.box", json!({"corner": [0, 0, 0], "length": 90, "width": 90, "height": 4, "body_name": "Part"})),
+        ("sketch.create", json!({"name": "SWall", "plane": side})),
+        ("sketch.line", json!({"points": [[27.6, 0], [32.4, 0], [31.6, 24], [28.4, 24]], "closed": true})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "SWall", "distance": 110, "operation": "new", "body_name": "Wall"})),
+        ("solid.combine", json!({"target": "Part", "tools": ["Wall"], "operation": "join"})),
+    ]);
+    assert_joined_whole(&mut drafted, "drafted", json!({}), 8_100.0 + 110.0 * 24.0 - 90.0 * 2.0);
+}
+
 /// The middles of the open edges of `Mid` that lie on another open one, each once, along x, then y, then
 /// z, and the length of them all.
 fn doubled(s: &Session) -> (Vec<Vec3>, f64) {
@@ -2826,20 +2879,18 @@ fn a_part_that_stays_up_to_a_corner_the_plates_end_runs_on_from_leaves_the_other
 }
 
 /// Two walls of different thickness go down from the plate's end x = 0, 4 thick from y = 60 on and
-/// 3 up to y = 20, with nothing under the plate between them. Up to y = 30 the plate's sheet is
-/// moved to the halfway plane of one of them, x = 2 or 1.5 (which one is the order of the pairs), and
-/// a wall on y = 30 past that end steps down at the same x.
+/// 3 up to y = 20, with nothing under the plate between them. There the plate's end closes it, though
+/// the walls' outer faces are one with it, and its sheet keeps that end, x = 0. A wall on y = 30 past
+/// the end steps down at the same x.
 #[test]
 fn a_wall_steps_down_where_the_plates_sheet_ends_between_two_end_walls() {
     let walls = [([0.0, 60.0, -20.0], [4.0, 30.0, 20.0]), ([0.0, 0.0, -20.0], [3.0, 20.0, 20.0]), ([-10.0, 28.0, 4.0], [110.0, 4.0, 20.0])];
     let (area, warning) = midsurface_area(&mut plate_with_walls([90.0, 90.0], &[], &walls), "Part", json!({}));
-    // The plate's sheet starts at x = 2 over the 30 of the one end wall and at 1.5 over the 20 of the
-    // other. Halfway between them, at y = 40, the line of its end changes. The wall along x divides it
-    // at y = 30: the part from there to 40 is beside neither end wall and keeps the plate's end, x = 0;
-    // the 20 past it start at 2, and the 10 on the other side at `end`. The two end walls are 22 high; the
-    // wall is 110 x 20 and 2 more from `end` to 90.
-    let want = |end: f64| 8_100.0 - 30.0 * 2.0 - 20.0 * 1.5 - 20.0 * 2.0 - 10.0 * end + 50.0 * 22.0 + 110.0 * 20.0 + 2.0 * (90.0 - end);
-    assert!((area - want(2.0)).abs() < 1e-6 || (area - want(1.5)).abs() < 1e-6, "{area}, not {} or {}: {warning}", want(2.0), want(1.5));
+    // The plate's sheet starts at x = 2 over the 30 of the one end wall, at 1.5 over the 20 of the
+    // other and at 0 over the 40 between them. The two end walls are 22 high; the wall is 110 x 20 and
+    // 2 more over the plate's 90.
+    let want = 8_100.0 - 30.0 * 2.0 - 20.0 * 1.5 + 50.0 * 22.0 + 110.0 * 20.0 + 2.0 * 90.0;
+    assert!((area - want).abs() < 1e-6, "{area}, not {want}: {warning}");
 }
 
 /// The wall past both ends of its plate (10480 mm²) comes out the same turned and far from the
