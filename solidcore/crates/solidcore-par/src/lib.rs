@@ -84,10 +84,10 @@ pub fn is_alone() -> bool {
 /// within [`alone`].
 #[cfg(not(target_arch = "wasm32"))]
 fn cores() -> usize {
+    static CORES: OnceLock<usize> = OnceLock::new();
     if is_alone() {
         return 1;
     }
-    static CORES: OnceLock<usize> = OnceLock::new();
     *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, usize::from))
 }
 
@@ -254,6 +254,7 @@ pub fn map<T: Sync, R: Send>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicU32;
 
     /// Within `alone` a call's copies and items all run on the calling thread, and only there.
     #[test]
@@ -275,7 +276,6 @@ mod tests {
         );
         assert!(!is_alone());
     }
-    use std::sync::atomic::AtomicU32;
 
     #[test]
     fn every_copy_runs_once() {
