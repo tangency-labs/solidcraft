@@ -98,6 +98,7 @@ fn measured() -> (Drawing, [u64; 3]) {
             from_model: None,
             tolerance_from: None,
             text_height: None,
+            text_direction: None,
             length_format: None,
             alternate_unit: None,
             first_end: None,
@@ -196,7 +197,7 @@ fn broken_views_keep_linear_and_angle_dimensions_and_refuse_unmapped_dimension_k
     assert_eq!(Drawing::from_json(&drawing.to_json().unwrap()).unwrap(), drawing);
     let mut radial = drawing.clone();
     let angle = radial.dimensions.iter().position(|dimension| matches!(dimension.kind, DimensionKind::Angle { .. })).unwrap();
-    Arc::make_mut(&mut radial.dimensions[angle]).kind = DimensionKind::Radial { edge: edge("F3:hole"), diameter: false };
+    Arc::make_mut(&mut radial.dimensions[angle]).kind = DimensionKind::Radial { edge: edge("F3:hole"), diameter: false, linear: None };
     let why = radial.validate().unwrap_err().to_string();
     assert!(why.contains("a radial, sphere, cone, chain, baseline or ordinate dimension on a broken view"), "{why}");
 }
@@ -496,7 +497,7 @@ fn an_angle_between_lines_reads_the_same_whichever_way_they_run() {
 fn a_radial_dimension_saves_its_edge_and_whether_it_is_a_diameter() {
     let (mut d, _) = measured();
     let (view, id) = (d.views[0].id, d.allocate_id(&mut IdSource::seeded(SEED + 1)).unwrap());
-    let radial = |diameter| DimensionKind::Radial { edge: edge("F3:hole|F1:front"), diameter };
+    let radial = |diameter| DimensionKind::Radial { edge: edge("F3:hole|F1:front"), diameter, linear: None };
     let kind = radial(true);
     d.add_dimensions([Arc::new(Dimension {
         id,
@@ -512,6 +513,7 @@ fn a_radial_dimension_saves_its_edge_and_whether_it_is_a_diameter() {
         from_model: None,
         tolerance_from: None,
         text_height: None,
+        text_direction: None,
         length_format: None,
         alternate_unit: None,
         first_end: None,
@@ -532,6 +534,90 @@ fn a_radial_dimension_saves_its_edge_and_whether_it_is_a_diameter() {
         format!("damaged drawing: dimension {radial_id}: an edge's name in a reference is 1 to {MAX_NAME_LEN} bytes, without control characters");
     assert_eq!(refused(&d, |v| dim(v, &radial_id)["kind"]["radial"]["edge"]["name"] = json!("")), names);
     assert!(refused(&d, |v| dim(v, &radial_id)["kind"]["radial"]["reading"] = json!("true")).starts_with("damaged drawing: "));
+}
+
+/// A diameter shown as a linear dimension saves the way it runs, and reads back the same. Only a
+/// diameter is shown so, never `aligned` (a circle has no segment to align with), and a way to
+/// run along keeps a direction's rules.
+#[test]
+fn a_linear_diameter_saves_its_way_and_keeps_its_rules() {
+    let (mut d, _) = measured();
+    let (view, id) = (d.views[0].id, d.allocate_id(&mut IdSource::seeded(SEED + 1)).unwrap());
+    let edge = edge("F3:hole|F1:front");
+    let kind = DimensionKind::Radial { edge, diameter: true, linear: Some(LinearDirection::Vertical) };
+    d.add_dimensions([Arc::new(Dimension {
+        id,
+        view,
+        kind,
+        offset_mm: 5.0,
+        text: TextPlace::Centred,
+        decimals: 1,
+        override_text: None,
+        tolerance: None,
+        last_good: None,
+        from_model: None,
+        tolerance_from: None,
+        text_height: None,
+        text_direction: None,
+        alternate_unit: None,
+        length_format: None,
+        first_end: None,
+        second_end: None,
+        extension_from_point: false,
+        role: Default::default(),
+    })]);
+    d.validate().unwrap();
+    let radial_id = ids::encode(id);
+    let mut v = file(&d);
+    assert_eq!(dim(&mut v, &radial_id)["kind"]["radial"]["linear"], json!("vertical"));
+    assert_eq!(Drawing::from_json(&v.to_string()).unwrap(), d);
+    let at = |what: &str| format!("damaged drawing: dimension {radial_id}: {what}");
+    let radius = refused(&d, |v| dim(v, &radial_id)["kind"]["radial"]["diameter"] = json!(false));
+    assert_eq!(radius, at("a radius is never shown as a linear dimension: only a diameter is"));
+    let aligned = refused(&d, |v| dim(v, &radial_id)["kind"]["radial"]["linear"] = json!("aligned"));
+    let no_segment = "a linear diameter runs horizontal, vertical or along a way: a circle has no segment to align with";
+    assert_eq!(aligned, at(no_segment));
+    let zero = refused(&d, |v| dim(v, &radial_id)["kind"]["radial"]["linear"] = json!({"along": [0.0, 0.0]}));
+    assert_eq!(zero, at("the direction to measure along is zero or not finite"));
+}
+
+/// A dimension's own text direction is saved and read back; one saved without it follows its
+/// drawing (none of its own), and a direction it doesn't know is refused.
+#[test]
+fn a_dimensions_own_text_direction_is_saved_and_an_old_one_follows_its_drawing() {
+    let (mut d, _) = measured();
+    let (view, id) = (d.views[0].id, d.allocate_id(&mut IdSource::seeded(SEED + 1)).unwrap());
+    d.add_dimensions([Arc::new(Dimension {
+        id,
+        view,
+        kind: DimensionKind::Radial { edge: edge("F3:hole|F1:front"), diameter: true, linear: None },
+        offset_mm: 5.0,
+        text: TextPlace::Centred,
+        decimals: 1,
+        override_text: None,
+        tolerance: None,
+        last_good: None,
+        from_model: None,
+        tolerance_from: None,
+        text_height: None,
+        text_direction: Some(TextDirection::Unidirectional),
+        alternate_unit: None,
+        length_format: None,
+        first_end: None,
+        second_end: None,
+        extension_from_point: false,
+        role: Default::default(),
+    })]);
+    d.validate().unwrap();
+    let key = ids::encode(id);
+    let mut v = file(&d);
+    assert_eq!(dim(&mut v, &key)["text_direction"], json!("unidirectional"));
+    assert_eq!(Drawing::from_json(&v.to_string()).unwrap(), d);
+    dim(&mut v, &key).as_object_mut().unwrap().remove("text_direction");
+    let old = Drawing::from_json(&v.to_string()).unwrap();
+    assert_eq!(old.dimension(id).and_then(|r| r.text_direction), None, "follows its drawing");
+    assert_eq!(dim(&mut file(&old), &key).get("text_direction"), None, "none of its own, not written");
+    assert!(refused(&d, |v| dim(v, &key)["text_direction"] = json!("sideways")).starts_with("damaged drawing"));
 }
 
 /// A chain saves its points in order and its direction, and keeps its rules on reading: 3 to
@@ -561,6 +647,7 @@ fn a_chain_saves_its_points_in_order_and_keeps_its_rules() {
         from_model: None,
         tolerance_from: None,
         text_height: None,
+        text_direction: None,
         length_format: None,
         alternate_unit: None,
         first_end: None,
@@ -626,6 +713,7 @@ fn a_baseline_set_saves_its_origin_and_targets_and_keeps_its_rules() {
         from_model: None,
         tolerance_from: None,
         text_height: None,
+        text_direction: None,
         length_format: None,
         alternate_unit: None,
         first_end: None,
@@ -694,6 +782,7 @@ fn an_ordinate_set_saves_its_origin_and_targets_and_keeps_its_rules() {
         from_model: None,
         tolerance_from: None,
         text_height: None,
+        text_direction: None,
         length_format: None,
         alternate_unit: None,
         first_end: None,
@@ -753,6 +842,7 @@ fn a_cylinder_sphere_or_cone_dimension_saves_its_face() {
             from_model: None,
             tolerance_from: None,
             text_height: None,
+            text_direction: None,
             length_format: None,
             alternate_unit: None,
             first_end: None,
@@ -879,16 +969,82 @@ fn a_spheres_label_is_sr_or_s_diameter() {
 }
 
 /// A length reads its sign, with a hyphen-minus as the drawing's other numbers (#15539), but one
-/// that reads zero at its decimals reads 0, never -0: -0, and a hair below zero, in millimetres and
-/// in inches.
+/// that reads zero reads 0, never -0: -0, and a hair below zero, in millimetres and in inches. Past a
+/// hair it keeps its sign and takes the decimals that show it.
 #[test]
 fn a_length_that_reads_zero_has_no_sign() {
     assert_eq!(reading_label(LabelKind::Length, -20.0, "mm", 2), "-20.00");
     assert_eq!(reading_label(LabelKind::Length, -0.006, "mm", 2), "-0.01", "rounds away from zero");
-    for (value, units, decimals, zero) in [(-0.0, "mm", 2, "0.00"), (-0.004, "mm", 2, "0.00"), (-0.4, "mm", 0, "0"), (-1e-6, "in", 2, "0.00")] {
+    for (value, units, decimals, zero) in [(-0.0, "mm", 2, "0.00"), (-0.00004, "mm", 2, "0.00"), (-0.00004, "m", 0, "0"), (-1e-6, "in", 2, "0.00")] {
         assert_eq!(reading_label(LabelKind::Length, value, units, decimals), zero, "{value} {units}");
+        assert_eq!(reading_label(LabelKind::Length, -value, units, decimals), zero, "{} {units}", -value);
     }
-    assert_eq!(reading_label(LabelKind::Length, 0.004, "mm", 2), "0.00");
+    assert_eq!(reading_label(LabelKind::Length, -0.004, "mm", 2), "-0.004");
+    assert_eq!(reading_label(LabelKind::Length, -4.0, "m", 2), "-0.004");
+}
+
+/// A length that would read 0 at its decimals takes the ones that show its first digit, in the
+/// drawing's number style, as a hole callout's does (#43636). One that shows a digit already keeps
+/// its text, and so do an angle, a fraction, and a length 6 decimals can't show.
+#[test]
+fn a_small_length_takes_the_decimals_that_show_it() {
+    use crate::display_units::DecimalMarker;
+
+    for (kind, mm, units, decimals, text) in [
+        (LabelKind::Diameter, 4.0, "m", 2, "⌀0.004"),
+        (LabelKind::Radius, 2.0, "m", 2, "R0.002"),
+        (LabelKind::Length, 0.1, "in", 2, "0.004"),
+        (LabelKind::Length, 0.004, "mm", 2, "0.004"),
+        (LabelKind::Length, 0.4, "mm", 0, "0.4"),
+        // Half-way, which rounds to an even 0; and a first digit at the last decimal but one.
+        (LabelKind::Length, 5.0, "m", 2, "0.005"),
+        (LabelKind::Length, 0.5, "mm", 0, "0.5"),
+        (LabelKind::Length, 1.0, "m", 2, "0.001"),
+        (LabelKind::Length, 0.0995, "mm", 0, "0.10"),
+        (LabelKind::Length, 0.01, "m", 2, "0.00001"),
+        // As they were.
+        (LabelKind::Length, 6.0, "m", 2, "0.01"),
+        (LabelKind::Length, 0.6, "mm", 0, "1"),
+        (LabelKind::Length, 60.0, "m", 2, "0.06"),
+        (LabelKind::Length, 0.0004, "m", 2, "0.00"),
+        (LabelKind::Angle, 1e-5, "mm", 2, "0.00°"),
+    ] {
+        assert_eq!(reading_label(kind, mm, units, decimals), text, "{mm} mm in {units} at {decimals}");
+    }
+    let sixteenths = LengthFormat::FractionalInch { denominator: 16 };
+    assert_eq!(reading_label_in(LabelKind::Length, 0.1, "in", 2, sixteenths), "0", "a fraction");
+    let number = NumberFormat { marker: DecimalMarker::Comma, trailing_zeros: false, ..NumberFormat::default() };
+    let styled = |mm: f64| profiled_label(LabelKind::Length, mm, "m", 2, LengthFormat::Decimal, number);
+    assert_eq!((styled(4.0).as_str(), styled(0.0)), ("0,004", styled(0.000_01)));
+}
+
+/// The tolerance beside a small length has at least its decimals, and what the paper allows is read
+/// from the number it shows, not from the 0 it would have shown (#43636). Limits have their own.
+#[test]
+fn a_small_lengths_tolerance_is_written_beside_the_number_it_shows() {
+    let (drawing, added) = measured();
+    let mut d = drawing.dimension(added[0]).unwrap().clone();
+    let point = NumberFormat::default();
+    let text = |d: &Dimension, mm: f64| {
+        let shown = profiled_label(LabelKind::Length, mm, "m", d.decimals, LengthFormat::Decimal, point);
+        let measured = Measured { value: mm, foreshortened: false };
+        let (text, _, warnings) =
+            resolve_display(d, d.tolerance.as_ref(), Some(measured), Some(LabelKind::Length), Some(&shown), "", "m", LengthFormat::Decimal);
+        (text.unwrap(), warnings)
+    };
+    let allowed = |d: &Dimension, mm: f64| limits_shown_mm(d, d.tolerance.as_ref(), mm, "m", LengthFormat::Decimal, &point).unwrap();
+    let is = |(low, high): (f64, f64), (lower, upper): (f64, f64)| (low - lower).abs() < 1e-9 && (high - upper).abs() < 1e-9;
+    d.decimals = 2;
+    d.tolerance = Some(DimensionTolerance::PlusMinus { plus: 1.0, minus: 1.0 });
+    // The measurement is inside 0.004 ±0.001, so there is nothing to warn of.
+    assert_eq!(text(&d, 4.0), ("0.004 ±0.001".into(), Vec::new()));
+    assert!(is(allowed(&d, 4.0), (3.0, 5.0)), "{:?}", allowed(&d, 4.0));
+    d.tolerance = Some(DimensionTolerance::PlusMinus { plus: 10.0, minus: 10.0 });
+    assert_eq!(text(&d, 4.0).0, "0.004 ±0.010", "as many as the number");
+    assert_eq!(text(&d, 40.0).0, "0.04 ±0.01", "one that showed a digit is as it was");
+    d.tolerance = Some(DimensionTolerance::Limits { upper: 40.0, lower: 0.0 });
+    assert_eq!(text(&d, 4.0).0, "0.04/0.00", "a limit of nothing stays 0");
+    assert!(is(allowed(&d, 4.0), (0.0, 40.0)), "{:?}", allowed(&d, 4.0));
 }
 
 /// A dimension between two cylinders' silhouettes saves each one's face and side, and its
@@ -915,6 +1071,7 @@ fn a_silhouettes_dimension_saves_each_face_and_side() {
         from_model: None,
         tolerance_from: None,
         text_height: None,
+        text_direction: None,
         length_format: None,
         alternate_unit: None,
         first_end: None,
@@ -1980,6 +2137,7 @@ fn a_line_intersection_point_saves_validates_and_exposes_both_references() {
         from_model: None,
         tolerance_from: None,
         text_height: None,
+        text_direction: None,
         first_end: None,
         second_end: None,
         extension_from_point: false,
@@ -2226,6 +2384,9 @@ fn a_second_unit_writes_the_length_again_after_or_under_it() {
     let comma = NumberFormat { marker: DecimalMarker::Comma, ..point };
     assert_eq!(second(25.0, "mm", &inch(Brackets), &comma).as_deref(), Some("0,984"), "the drawing's decimal mark");
     assert_eq!(second(-0.0001, "mm", &inch(Brackets), &point).as_deref(), Some("0.000"), "at the origin, not -0");
+    assert_eq!(second(0.0, "mm", &inch(Brackets), &point).as_deref(), Some("0.000"), "at the origin");
+    assert_eq!(second(0.01, "mm", &inch(Brackets), &point).as_deref(), Some("0.0004"), "a small one shows its first digit (#43636)");
+    assert_eq!(second(-0.01, "mm", &inch(Brackets), &point).as_deref(), Some("\u{2212}0.0004"), "before it");
     assert!(second(-25.4, "mm", &inch(Brackets), &point).is_some_and(|text| text.ends_with("1.000") && text != "1.000"), "before it");
     for value in [f64::NAN, f64::INFINITY] {
         assert_eq!(second(value, "mm", &inch(Brackets), &point), None, "{value}");
@@ -2330,7 +2491,8 @@ fn a_printed_length_reads_back_as_it_was_rounded() {
     near(decimal(25.44, "mm", 1), 25.4);
     near(decimal(25.44, "mm", 2), 25.44);
     near(decimal(25.44, "in", 2), 25.4);
-    near(decimal(-0.04, "mm", 1), 0.0);
+    near(decimal(-0.00004, "mm", 1), 0.0);
+    near(decimal(-0.04, "mm", 1), -0.04);
     near(length_shown_mm(25.9, "in", 3, LengthFormat::FractionalInch { denominator: 16 }, &point), 25.4);
     assert!(decimal(f64::NAN, "mm", 1).is_nan());
 }
@@ -2488,6 +2650,7 @@ fn a_pitch_dimension_saves_its_circle_by_id_and_whether_it_is_a_diameter() {
         first_end: None,
         second_end: None,
         extension_from_point: false,
+        text_direction: None,
     })]);
     d.validate().unwrap();
     let (circle_id, pitch_id) = (ids::encode(circle), ids::encode(id));
@@ -2586,6 +2749,7 @@ fn a_centres_dimension_saves_its_ends_by_id_and_refuses_a_slanted_line() {
         first_end: None,
         second_end: None,
         extension_from_point: false,
+        text_direction: None,
     })]);
     d.validate().unwrap();
     let (mark_id, line_id, centres_id) = (ids::encode(mark), ids::encode(line), ids::encode(id));
@@ -2659,6 +2823,7 @@ fn a_chain_saves_a_centre_point_by_id_and_a_linear_corner_refuses_one() {
         first_end: None,
         second_end: None,
         extension_from_point: false,
+        text_direction: None,
     };
     d.add_dimensions([Arc::new(record)]);
     d.validate().unwrap();
@@ -2716,6 +2881,7 @@ fn a_centre_angle_saves_its_radii_by_circle_and_hole() {
         first_end: None,
         second_end: None,
         extension_from_point: false,
+        text_direction: None,
     })]);
     d.validate().unwrap();
     let (circle_id, angle_id) = (ids::encode(circle), ids::encode(id));

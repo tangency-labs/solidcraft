@@ -222,6 +222,11 @@ pub struct CornerTouches {
 /// blends must be built in. The blends of such a pair have no wall in common. Two edges with a
 /// common end and a face between them are of one group: their blends meet on that face.
 ///
+/// `sides`, where it is not empty, says of each edge whether it is an inside one. An inside and an
+/// outside edge at one vertex are then a pair whatever they share: an inside edge that runs
+/// straight on into the outside edge above it has one wall in common with it, and their blends lie
+/// on opposite sides of that wall, one above the vertex and one below it.
+///
 /// # Errors
 /// The kernel's, reading the edges' ends, faces and end tangents.
 pub fn corner_touches(
@@ -229,6 +234,7 @@ pub fn corner_touches(
     b: &Brep,
     edges: &[EdgeId],
     tangency: f64,
+    sides: &[bool],
 ) -> Result<CornerTouches> {
     let mut at: HashMap<VertexId, Vec<usize>> = HashMap::new();
     let mut faces = Vec::new();
@@ -249,8 +255,10 @@ pub fn corner_touches(
                 else {
                     continue;
                 };
-                if fe.iter().any(|x| ff.contains(x))
-                    || vertex::are_edges_tangent(k, b, v, e, f, rad_to_deg(tangency))?
+                let one_side = sides.get(i) == sides.get(j);
+                if one_side
+                    && (fe.iter().any(|x| ff.contains(x))
+                        || vertex::are_edges_tangent(k, b, v, e, f, rad_to_deg(tangency))?)
                 {
                     dsu.union_keep_first(i, j);
                 } else {
