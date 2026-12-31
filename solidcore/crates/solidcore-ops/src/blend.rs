@@ -143,6 +143,7 @@ use crate::session::{answer, measure_body, measure_body_taken, read_body, read_h
 use crate::tangent::Chain;
 use crate::{Error, FitKind, RefusedAt, Result, RoomReason, Unblendable, UncertifiedWhy};
 
+mod apart_joined;
 mod apex_cone;
 mod attempt_features;
 mod ball_filled;
@@ -9287,6 +9288,51 @@ fn blend_routes(
                     ends: picked_ends.as_ref(),
                 };
                 taken_whole::at_open_limit(body, order, kind, edges, &each, options, asked)
+            }) {
+                Ok(Some(made)) => Ok(Blended {
+                    dropped: vec![false; edges.len()],
+                    holes: Vec::new(),
+                    made,
+                }),
+                Err(e) if ends_the_work(&e) => Err(e),
+                Ok(None) | Err(_) => {
+                    crate::session::note_back(note);
+                    crate::session::failure_back(failed);
+                    Err(refused)
+                }
+            }
+        }
+        other => other,
+    };
+    let blended = match blended {
+        // (not upstream, tangency-labs/solidcraft#42849) concave rounds on runs of edges apart from
+        // each other whose ends cross at an opening between them: each run alone, the bodies united
+        // ([`apart_joined::rounds_apart_joined`]). After every route above, so whatever one of them
+        // builds keeps its result
+        Err(refused)
+            if in_turn == InTurn::No
+                && kind == Blend::Round
+                && edges.len() >= 2
+                && corners == Corners::Filled
+                && setbacks.is_empty()
+                && edge_turns.is_empty()
+                && !any_swept(turn, edge_turns)
+                && matches!(
+                    refused,
+                    Error::FaceClosesToPoint { .. }
+                        | Error::TooLarge {
+                            why: Some(RoomReason::EndOverflowsSideEdge),
+                            ..
+                        }
+                )
+                // a size only tried to see what fits: a build more for each run would make a
+                // refusal wait for its answer
+                && !estimated_sizes() =>
+        {
+            let note = crate::session::note();
+            let failed = crate::session::failed_so_far();
+            match crate::attempts::run_opt("ops.blend.apart_joined", || {
+                apart_joined::rounds_apart_joined(body, order, edges, &each, options, split)
             }) {
                 Ok(Some(made)) => Ok(Blended {
                     dropped: vec![false; edges.len()],

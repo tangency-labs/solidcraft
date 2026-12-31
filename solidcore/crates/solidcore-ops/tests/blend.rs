@@ -40024,6 +40024,104 @@ fn a_round_run_on_across_a_pocket_stays_inside_the_outer_wall() {
     }
 }
 
+/// tangency-labs/solidcraft#42849: a block with a pocket 10 wide and 4 deep with a round end, and
+/// a bore of radius 2 along the pocket's middle, 0.2 into its floor, the bore's two edges on the
+/// floor rounded at 0.5. Returns it with the edges at the foot of the pocket at y > 0 and at y < 0.
+fn pocket_foot_parted_by_a_bore() -> (Body, [Vec<usize>; 2]) {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    all_fixes();
+    let cut = |b: Body, tool: Body| boolean(b, tool, BooleanOp::Subtract).unwrap().unwrap();
+    let b = make_box([-10.0, -10.0, -4.0], [30.0, 20.0, 10.0]).unwrap();
+    let pocket = boolean(
+        make_box([0.0, -5.0, -4.0], [20.0, 10.0, 4.0]).unwrap(),
+        make_cylinder([0.0, 0.0, -4.0], 5.0, 4.0).unwrap(),
+        BooleanOp::Union,
+    )
+    .unwrap()
+    .unwrap();
+    let along_x = Curve::Arc {
+        center: [-10.0, 0.0, 1.8],
+        axis: [1.0, 0.0, 0.0],
+        reference: [0.0, 0.0, 1.0],
+        radius: 2.0,
+        start: 0.0,
+        end: 2.0 * PI,
+    };
+    let bore = extrude(
+        &[along_x],
+        [1.0, 0.0, 0.0],
+        30.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let b = cut(cut(b, pocket), bore);
+    let lip = (4.0_f64 - 1.8 * 1.8).sqrt();
+    let lips = [
+        nearest_edge(&b, [5.0, lip, 0.0]),
+        nearest_edge(&b, [5.0, -lip, 0.0]),
+    ];
+    blend(&b, Blend::Round, &lips, &[0.5], &[], Corners::Filled).unwrap();
+    let side = |s: f64| {
+        let foot = nearest_edge(&b, [8.0, s * 5.0, 0.0]);
+        let angle = 10.0_f64.to_radians();
+        tangent_chain(&b, None, &[foot], &[], angle)
+            .unwrap()
+            .members
+    };
+    let sides = [side(1.0), side(-1.0)];
+    (b, sides)
+}
+
+/// tangency-labs/solidcraft#42849: the round of 2 at the pocket's foot on each side of the bore
+/// builds alone, and the two together, whose ends cross where the bore meets the pocket's round
+/// end, were refused.
+///
+/// A round at a foot only adds material, so the part with both is what is in either one-sided
+/// part, V = V(+y) + V(-y) - V(both have it). What both have is measured on their intersection,
+/// not on the union the blend is built with. The part is the same on both sides of y = 0, and the
+/// rounds cross only at the pocket's end, so past the slab |y| < 1 each side is its round alone.
+#[test]
+fn rounds_at_a_pockets_foot_that_cross_at_a_bore_build_together() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    let (plain, [left, right]) = pocket_foot_parted_by_a_bore();
+    let rounded = |edges: &[usize], r: f64| {
+        let b = plain.copy().unwrap();
+        blend(&b, Blend::Round, edges, &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{edges:?} at {r}: {e:?}"));
+        b.check_solid().unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        assert_eq!(b.solid_count().unwrap(), 1);
+        b
+    };
+    let together: Vec<usize> = left.iter().chain(&right).copied().collect();
+    let the_other_way: Vec<usize> = right.iter().chain(&left).copied().collect();
+    // 1.5 built before: the ends do not reach each other
+    for (r, cross) in [(1.5, false), (2.0, true)] {
+        let (a, b) = (rounded(&left, r), rounded(&right, r));
+        let apart = volume(&a) + volume(&b);
+        let common = boolean(a.copy().unwrap(), b, BooleanOp::Intersect)
+            .unwrap()
+            .unwrap();
+        let shared = volume(&common) - volume(&plain);
+        assert_eq!(shared > 1e-4, cross, "{r}: {shared}");
+        assert!(shared < 0.01, "{r}: {shared}");
+        let expected = apart - volume(&common);
+        for edges in [&together, &the_other_way] {
+            let both = rounded(edges, r);
+            let v = volume(&both);
+            assert!((v - expected).abs() < 1e-5, "{r}: {v} vs {expected}");
+            let past = |b: &Body| {
+                let half = make_box([-20.0, 1.0, -10.0], [60.0, 20.0, 30.0]).unwrap();
+                let past = boolean(b.copy().unwrap(), half, BooleanOp::Intersect);
+                volume(&past.unwrap().unwrap())
+            };
+            assert!((past(&both) - past(&a)).abs() < 1e-5, "{r}");
+        }
+    }
+}
+
 /// The ring of [`ring_with_step_and_pocket`] with a rib joined across the step's floor edge
 /// between the bore and the pocket (x 1 to 4, y 7 to 7.5, z -10 to -3: into the step's wall
 /// and floor, standing 3 or more above the floor): the edge is cut in two spans between the
