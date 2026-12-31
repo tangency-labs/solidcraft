@@ -13,10 +13,12 @@
 //!
 //! That piece is the picked one on every later rebuild, wherever the point lies by then: in it, in another
 //! piece, or in none, which fails only where no piece is saved. Where its side is in several pieces by then and
-//! the faces don't tell one of them, it is the one of them at the point, and else the first of them. (Where the split
-//! keeps one piece, it fails then if the point is in none.) While a plane looks the other way than it is saved,
-//! and where no piece is on that side, the point decides among all pieces. What is saved stays then. When the
-//! point is taken away, what is before the `picked` entry holds again.
+//! the faces don't tell one of them, it is the one of them at the point, and else the first of them, one with any
+//! of the faces before the others. (Where the split keeps one piece, it fails then if the point is in none.)
+//!
+//! While a plane looks the other way than it is saved, and where the piece is gone (none is on that side, or none
+//! there has any of the faces), the point decides among all pieces, and the split fails where it is in none. What
+//! is saved stays then. When the point is taken away, what is before the `picked` entry holds again.
 //!
 //! A split by a face (other than by its plane, `tool_plane`), a surface, a solid or sketch curves (other than one
 //! line continued past the body) saves nothing of its point: the point decides on every rebuild, as before.
