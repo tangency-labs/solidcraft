@@ -71,6 +71,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "motion.motor_check",
+            reason: "checks the motors of a motion run against the numbers it is given and changes nothing in the design",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "inspect.undercuts",
             reason: "it only reads a body and returns a report, called with its parameters",
         })
@@ -139,6 +145,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "occurrence.rename",
             reason: "takes the placement and its new name as parameters",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "tolerance.study.simulate",
+            reason: "draws samples of a study a program gives it, and changes nothing",
         })
     },
     || {
