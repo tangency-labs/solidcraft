@@ -1023,16 +1023,37 @@ impl ManifoldKernelAdapter<'_> {
         let Some(pair) = pairs.first() else {
             return Ok(());
         };
-        Context::with_notification_context(k, |k, context| {
-            let mut env = crate::topology::edge::NotifyEnv {
-                records: &mut self.records,
-                attributes,
-                context: Some(context),
-                key_of: &|e| self.keys.object(other, e),
-            };
-            crate::boolean::api_brep::glue_pair(k, b, pair, &mut env)
-        })??;
-        b.refresh_cached_topology();
+        // A pair that can't be glued is left as it was, and the merge goes on as without this
+        // step. The observers hear of a gluing only once it is kept.
+        let records = self.records.undo_point();
+        let saved_attributes = attributes.clone();
+        let ub = k.upstream_ub_passed.clone();
+        let (glued, _) = b.with_undo_log(
+            |b| {
+                Context::with_notification_context(k, |k, context| {
+                    let scope = context.open_candidate();
+                    let mut env = crate::topology::edge::NotifyEnv {
+                        records: &mut self.records,
+                        attributes: &mut *attributes,
+                        context: Some(&mut *context),
+                        key_of: &|e| self.keys.object(other, e),
+                    };
+                    let glued = crate::boolean::api_brep::glue_pair(k, b, pair, &mut env);
+                    context.close_candidate(scope, glued.is_ok());
+                    glued
+                })?
+            },
+            Result::is_ok,
+        );
+        self.records.settle_undo(records, glued.is_ok());
+        if glued.is_err() {
+            *attributes = saved_attributes;
+            k.upstream_ub_passed = ub;
+        }
+        // (a port defect or a cancellation goes on)
+        if crate::error::native_failure(glued)?.is_some() {
+            b.refresh_cached_topology();
+        }
         Ok(())
     }
 
