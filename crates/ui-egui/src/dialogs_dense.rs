@@ -2992,7 +2992,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::Gusset(k) => enter |= crate::dialogs_gusset::rows(app, host, k),
         Kind::FramePlate(k) => enter |= crate::dialogs_frame_plate::rows(app, host, k),
         Kind::Assembly(k) => enter |= crate::dialogs_assembly::rows(app, host, k, &mut d.inputs, &mut d.active),
-        Kind::Measure { result, of, show, dual_units, part_axes, spacing, enclosed, labels, .. } => {
+        Kind::Measure { result, of, show, dual_units, part_axes, spacing, enclosed, labels, holes, .. } => {
             let mut quick = app.preferences.quick_measure;
             render(
                 host,
@@ -3009,6 +3009,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             if labels.hovered_axis != drawn {
                 host.request_repaint();
             }
+            holes.rows(app, host);
             if let Some(params) = kept {
                 crate::kept_measurements::keep(app, d, params);
             }
