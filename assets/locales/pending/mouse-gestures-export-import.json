@@ -5,9 +5,9 @@
     "ui.mouse_gestures_invalid_file": "Invalid mouse gestures file"
   },
   "ar": {
-    "ui.mouse_gestures_exported": "تم تصدير إيماءات الماوس",
-    "ui.mouse_gestures_imported": "تم استيراد إيماءات الماوس",
-    "ui.mouse_gestures_invalid_file": "ملف إيماءات الماوس غير صالح"
+    "ui.mouse_gestures_exported": "تم تصدير إيماءات الفأرة",
+    "ui.mouse_gestures_imported": "تم استيراد إيماءات الفأرة",
+    "ui.mouse_gestures_invalid_file": "ملف إيماءات الفأرة غير صالح"
   },
   "de": {
     "ui.mouse_gestures_exported": "Mausgesten exportiert",

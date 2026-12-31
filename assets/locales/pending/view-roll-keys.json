@@ -1,7 +1,7 @@
 {
   "ar": {
-    "cmd.view_roll_left": "تدوير العرض لليسار",
-    "cmd.view_roll_right": "تدوير العرض لليمين"
+    "cmd.view_roll_left": "دوران العرض لليسار",
+    "cmd.view_roll_right": "دوران العرض لليمين"
   },
   "de": {
     "cmd.view_roll_left": "Ansicht nach links rollen",

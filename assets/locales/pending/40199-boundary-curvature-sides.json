@@ -3,7 +3,7 @@
     "ui.boundary_curve_meets": "Meets the face beside it with a gap of {gap}, an angle of {angle} and a curvature difference of {curvature}."
   },
   "ar": {
-    "ui.boundary_curve_meets": "يلتقي بالسطح المجاور بفجوة {gap} وزاوية {angle} وفرق انحناء {curvature}."
+    "ui.boundary_curve_meets": "يلتقي بالوجه المجاور بفجوة {gap} وزاوية {angle} وفرق انحناء {curvature}."
   },
   "de": {
     "ui.boundary_curve_meets": "Trifft die Nachbarfläche mit einem Spalt von {gap}, einem Winkel von {angle} und einem Krümmungsunterschied von {curvature}."

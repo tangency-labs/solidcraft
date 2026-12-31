@@ -14,8 +14,8 @@
     "prefs.delete_check_to_marker": "فحص الحذف حتى علامة السجل فقط",
     "prefs.delete_check_to_marker_tip": "عند إرجاع السجل إلى الخلف، يعيد الحذف بناء الميزات اللاحقة لمعرفة ما سيفشل منها، وقد يستغرق ذلك دقائق في تصميم كبير. عند التفعيل: تُفحص الميزات السابقة للعلامة فقط، وتُظهر اللاحقة أي فشل عند تقديم العلامة.",
     "prefs.delete_checks": "الحذف",
-    "prefs.delete_names_unchecked": "السؤال أولاً عندما لا تُفحص الميزات اللاحقة",
-    "prefs.delete_names_unchecked_tip": "قبل حذف كهذا، تُذكر الميزات اللاحقة التي لم تُفحص. عند الإيقاف: لا يُطرح السؤال إلا إذا كان معروفاً أن شيئاً سيُحذف أو سيفشل."
+    "prefs.delete_names_unchecked": "السؤال أولًا عندما لا تُفحص الميزات اللاحقة",
+    "prefs.delete_names_unchecked_tip": "قبل حذف كهذا، تُذكر الميزات اللاحقة التي لم تُفحص. عند الإيقاف: لا يُطرح السؤال إلا إذا كان معروفًا أن شيئًا سيُحذف أو سيفشل."
   },
   "de": {
     "delete.unchecked_after_marker": "Nicht geprüft, weil sie nach der Verlaufsmarke kommen: {names}",

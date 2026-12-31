@@ -3,7 +3,7 @@
     "ui.surface_sweep_profile_tip": "Profiles or curves of one sketch, or edges of a body that all lie round one flat face. The sweep follows the edges when the body changes."
   },
   "ar": {
-    "ui.surface_sweep_profile_tip": "ملفات تعريف أو منحنيات من رسم واحد، أو حواف جسم تقع كلها حول وجه مستوٍ واحد. يتبع السطح الحواف عندما يتغير الجسم."
+    "ui.surface_sweep_profile_tip": "مقاطع أو منحنيات من رسم واحد، أو حواف جسم تقع كلها حول وجه مستوٍ واحد. يتبع الكنس الحواف عندما يتغير الجسم."
   },
   "de": {
     "ui.surface_sweep_profile_tip": "Profile oder Kurven einer Skizze oder Körperkanten, die alle um eine ebene Fläche liegen. Die Fläche folgt den Kanten, wenn sich der Körper ändert."

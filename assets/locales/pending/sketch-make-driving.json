@@ -5,7 +5,7 @@
   },
   "ar": {
     "sketch.make_driving": "اجعل هذا البُعد قائدًا بدلًا من {name}",
-    "sketch.make_driving_tip": "يتحكم البُعد الجديد في الرسم التخطيطي. يصبح البُعد القديم مرجعيًا."
+    "sketch.make_driving_tip": "يتحكم البُعد الجديد في الرسم. ويصبح البُعد القديم مرجعيًا."
   },
   "de": {
     "sketch.make_driving": "Statt {name} steuernd machen",

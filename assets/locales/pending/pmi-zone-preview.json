@@ -2,8 +2,8 @@
   "ar": {
     "ui.model_zone.angle": "الزاوية",
     "ui.model_zone.direction": "الاتجاه",
-    "ui.model_zone.enlarged": "عُرض النطاق بعرض مضاعف {factor}×",
-    "ui.model_zone.exploded": "أعد تجميع الجزء لعرض نطاق التفاوت.",
+    "ui.model_zone.enlarged": "النطاق معروض أعرض {factor}×",
+    "ui.model_zone.exploded": "نطاق التفاوت مخفي ما دام هذا الجزء معروضًا مفككًا.",
     "ui.model_zone.free": "حر",
     "ui.model_zone.held": "مقيد بواسطة {datums}",
     "ui.model_zone.missing": "محيط الوجه غير متاح.",
