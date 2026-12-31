@@ -868,7 +868,9 @@ fn rolled_off_other_face(body: &Body, rec: &Faces, e: usize, c_face: usize, carr
     // the end of the blend meets what is left past the edge's ends across it.
     let mut on_other = Vec::new();
     for (bf, prov) in rh.faces.iter().enumerate() {
-        if !prov.origins.iter().any(|o| matches!(o, FaceOrigin::Edge { operand: 0, .. })) {
+        // The blend's faces are those the body didn't have: one can name no origin at all, not even
+        // the edge it comes from, as beside a rib whose floor goes on behind it (#43616).
+        if prov.origins.iter().any(|o| matches!(o, FaceOrigin::Face { operand: 0, .. })) {
             continue;
         }
         for u in rf.uses(bf) {
