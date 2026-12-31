@@ -605,7 +605,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "bodies: [names]; ",
             "translate?: [x,y,z] (length exprs or numbers, applied after rotation); ",
             "axis?: [x,y,z] (default: world Z with origin, else the body's component's Z, world Z at the root); ",
-            "about?: {edge|face: [x,y,z], body?} | {axis: construction axis name or id} (the edge, round face or construction axis the turn is about, kept as a reference so the turn follows it when an earlier step moves it; axis gives the turn's sense about an edge or face and must point the way a construction axis does, and with origin the line used when the reference is not found); ",
+            "about?: {edge|face: [x,y,z], body?} | {axis: construction axis name or id} (the edge, round face or construction axis the turn is about, kept as a reference so the turn follows it when an earlier step moves it; axis gives the turn's sense about an edge or face and must point the way a construction axis does, and with origin the line used when the reference is not found; a construction axis is not kept for a body moved in place at a second placement of its component: that turn keeps the given line, and `warning` says so); ",
             "angle?: angle expr; ",
             "origin?: [x,y,z] (length exprs or numbers in world coordinates; default: the body's component's origin, the world origin at the root); ",
             "follow_bodies?: bool (with origin and angle: origin belongs to the bodies, so the turn keeps its place relative to the centre of their bounding box when an earlier step moves them; not used with about, with an origin written with parameters, or when components, placements or bodies of several frames move); ",
@@ -6551,6 +6551,15 @@ fn move_follows(
     Ok(solidcraft_doc::bodies_centre(&s.model.state(), &names, None).ok().map(|centre| (at - centre).into()))
 }
 
+/// What a `solid.move`'s reply, or an edit's, warns of when its turn keeps the line it was given
+/// and not the construction axis it was picked on. The window shows it on the status line.
+pub const TURN_KEEPS_LINE: &str = "This turn does not follow the construction axis, because the body was picked at a second placement of its component. It keeps the line the axis is on now.";
+
+/// [`TURN_KEEPS_LINE`] in the reply's warning.
+pub(super) fn append_line_kept(reply: &mut Value) {
+    append_reply_warning(reply, TURN_KEEPS_LINE);
+}
+
 fn move_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.move";
     let bodies = string_list(cmd, p, "bodies")?;
@@ -6621,7 +6630,10 @@ fn move_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
     );
     // A Move that was refused leaves no hold for a later refresh.
     s.hold_after_body_move.clear();
-    let reply = reply?;
+    let mut reply = reply?;
+    if p.get(crate::frames::LINE_KEPT).is_some() || crate::frames::line_is_kept() {
+        append_line_kept(&mut reply);
+    }
     if copy && !sources.is_empty() {
         copy_keeps_appearance(s, &reply, &sources, cmd)?;
         super::print_face::copies_keep_print_faces(s, &reply, &sources);

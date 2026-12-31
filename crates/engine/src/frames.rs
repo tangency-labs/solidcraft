@@ -1529,28 +1529,43 @@ pub fn mapped() -> bool {
 
 thread_local! {
     static COPY_FRAMES: std::cell::RefCell<Option<Value>> = const { std::cell::RefCell::new(None) };
+    /// Whether the Move being run keeps its given line and not its construction axis ([`LINE_KEPT`]).
+    static LINE_IS_KEPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Keep captured placements outside the public command parameters while the command runs.
-/// Split moves pass their own captures directly to the body handler instead.
+/// The key the mapping leaves in a Move's parameters in place of an `about` it took out, so the
+/// reply can say so.
+pub(crate) const LINE_KEPT: &str = "_line_kept";
+
+/// Keep captured placements, and [`LINE_KEPT`], outside the public command parameters while the
+/// command runs. Split moves pass their own directly to the body handler instead.
 pub(crate) fn copy_context(id: &str, mapped: Option<&mut Value>) -> CopyContext {
+    let mut line_kept = false;
     let frames = mapped.and_then(|p| {
         let p = match id {
             "solid.move" => p,
             "timeline.redefine" if p.get("command").and_then(Value::as_str) == Some("solid.move") => p.get_mut("params")?,
             _ => return None,
         };
-        p.as_object_mut()?.remove("_copy_frames")
+        let p = p.as_object_mut()?;
+        line_kept = p.remove(LINE_KEPT).is_some();
+        p.remove("_copy_frames")
     });
-    CopyContext(COPY_FRAMES.with(|slot| slot.replace(frames)))
+    CopyContext(COPY_FRAMES.with(|slot| slot.replace(frames)), LINE_IS_KEPT.with(|kept| kept.replace(line_kept)))
 }
 
-pub(crate) struct CopyContext(Option<Value>);
+pub(crate) struct CopyContext(Option<Value>, bool);
 
 impl Drop for CopyContext {
     fn drop(&mut self) {
         COPY_FRAMES.with(|slot| slot.replace(self.0.take()));
+        LINE_IS_KEPT.with(|kept| kept.set(self.1));
     }
+}
+
+/// Whether the Move being run, or edited, keeps its given line ([`LINE_KEPT`]).
+pub(crate) fn line_is_kept() -> bool {
+    LINE_IS_KEPT.with(std::cell::Cell::get)
 }
 
 pub(crate) fn take_copy_frames() -> Option<Value> {
@@ -2509,7 +2524,7 @@ fn map_local_with_input(
     };
     // A Move in place turns the body in its first placement's frame, and finds a construction axis
     // from there on each rebuild. Picked at another placement, the turn is about the line as seen
-    // from that one: it keeps the line it is given, and not the axis (#44741).
+    // from that one: it keeps the line it is given, and not the axis, and the reply says so (#44741).
     let elsewhere = id == "solid.move"
         && obj.get("copy").and_then(Value::as_bool) != Some(true)
         && obj.contains_key("about")
@@ -2523,6 +2538,7 @@ fn map_local_with_input(
     let obj = if elsewhere {
         let mut without = obj.clone();
         without.remove("about");
+        without.insert(LINE_KEPT.into(), Value::Bool(true));
         given_line = without;
         &given_line
     } else {

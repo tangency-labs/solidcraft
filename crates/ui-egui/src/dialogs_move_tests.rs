@@ -6444,3 +6444,25 @@ fn an_arrow_drag_keeps_the_digits_of_a_typed_distance() {
     let Kind::Move { x, .. } = &d.kind else { panic!("not a move") };
     assert_eq!(x, "5.2345 mm");
 }
+
+/// A turn in place about a construction axis, picked at a second placement of its part, keeps its
+/// line and not the axis: the status line says so, translated (#44741).
+#[test]
+fn a_turn_that_does_not_follow_its_axis_says_so_on_the_status_line() {
+    use crate::i18n::LocaleNames as _;
+    use solidcraft_engine::cmd::TURN_KEEPS_LINE;
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 6, "height": 4})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    let second = h.app.run("occurrence.copy", json!({"component": "Part", "translate": [100, 0, 0]})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("construct.axis.two_points", json!({"a": {"point": [50, 0, 0]}, "b": {"point": [50, 0, 10]}, "name": "Post"})).unwrap();
+    let body = h.app.session.occurrence_bodies(&[second], true).unwrap().remove(0);
+    let turn = json!({"bodies": [body], "origin": [50, 0, 0], "axis": [0, 0, 1], "angle": "180 deg", "about": {"axis": "Post"}});
+    h.app.run("solid.move", turn).unwrap();
+    let said = h.app.status.as_ref().map(|(text, _, error)| (text.clone(), *error));
+    assert_eq!(said, Some((crate::i18n::tr_diagnostic(TURN_KEEPS_LINE), false)));
+    let locale = solidcraft_ui_text::Locale::for_language;
+    assert_eq!(locale("en").text("diagnostic.turn_keeps_line"), TURN_KEEPS_LINE);
+    assert_ne!(locale("de").diagnostic(TURN_KEEPS_LINE), TURN_KEEPS_LINE);
+}

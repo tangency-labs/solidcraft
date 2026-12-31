@@ -1,0 +1,26 @@
+{
+  "en": {
+    "diagnostic.turn_keeps_line": "This turn does not follow the construction axis, because the body was picked at a second placement of its component. It keeps the line the axis is on now."
+  },
+  "de": {
+    "diagnostic.turn_keeps_line": "Diese Drehung folgt der Konstruktionsachse nicht, weil der Körper an einer zweiten Platzierung seiner Komponente gewählt wurde. Sie behält die Linie, auf der die Achse jetzt liegt."
+  },
+  "ar": {
+    "diagnostic.turn_keeps_line": "لا يتبع هذا الدوران المحور الإنشائي، لأن الجسم اختير عند موضع ثانٍ لمكوّنه. ويحتفظ بالخط الذي يقع عليه المحور الآن."
+  },
+  "he": {
+    "diagnostic.turn_keeps_line": "הסיבוב הזה אינו עוקב אחר ציר העזר, כי הגוף נבחר במיקום שני של הרכיב שלו. הוא שומר על הקו שבו הציר נמצא כעת."
+  },
+  "ja": {
+    "diagnostic.turn_keeps_line": "ボディがコンポーネントの 2 つ目の配置で選択されたため、この回転は構築軸に追従しません。軸が現在ある線を保持します。"
+  },
+  "ko": {
+    "diagnostic.turn_keeps_line": "바디를 컴포넌트의 두 번째 배치에서 선택했으므로 이 회전은 구성 축을 따라가지 않습니다. 축이 현재 놓인 선을 유지합니다."
+  },
+  "vi": {
+    "diagnostic.turn_keeps_line": "Phép xoay này không đi theo trục dựng hình, vì thân khối được chọn tại vị trí đặt thứ hai của thành phần chứa nó. Phép xoay giữ nguyên đường mà trục đang nằm trên đó."
+  },
+  "zh": {
+    "diagnostic.turn_keeps_line": "此旋转不会跟随构造轴，因为实体是在其组件的第二个放置位置选取的。它保持该轴当前所在的直线。"
+  }
+}

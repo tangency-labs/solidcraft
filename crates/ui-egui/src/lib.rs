@@ -2978,6 +2978,12 @@ impl SolveApp {
             {
                 self.set_status(note, false);
             }
+            // A turn that keeps its line and not the axis it was picked on looks right until the axis
+            // moves (#44741).
+            let keeps_line = solidcraft_engine::cmd::TURN_KEEPS_LINE;
+            if matches!(id, "solid.move" | "timeline.redefine") && v["warning"].as_str().is_some_and(|w| w.contains(keeps_line)) {
+                self.set_status(keeps_line, false);
+            }
             if matches!(id, "form.prototype.weld" | "form.prototype.unweld" | "form.prototype.tool.apply") && v["symmetry_off"] == true {
                 self.set_status(tr!(self, "forms.symmetry.turned_off").to_owned(), false);
             }

@@ -1178,7 +1178,9 @@ fn a_turn_in_place_picked_at_a_second_placement_turns_about_the_axis_seen_there(
     // Half a turn about x = 50 takes the second placement's block, x 100 to 110, to -10 to 0. The
     // block is one body of the part, so at the first placement it goes 100 mm less: -110 to -100.
     let (mut s, _, [first, second]) = block_placed_twice(50);
-    run(&mut s, "solid.move", about_post(&second, 50, "180 deg", false));
+    let reply = run(&mut s, "solid.move", about_post(&second, 50, "180 deg", false));
+    let says = |reply: &Value| reply["warning"].as_str().is_some_and(|w| w.contains(crate::cmd::TURN_KEEPS_LINE));
+    assert!(says(&reply), "the reply says that the turn doesn't follow the axis: {reply}");
     let b = world_box(&s, &second);
     assert!(same_box(b, (Vec3::new(-10.0, -6.0, 0.0), Vec3::new(0.0, 0.0, 4.0))), "{b:?}");
     let b = world_box(&s, &first);
@@ -1188,6 +1190,14 @@ fn a_turn_in_place_picked_at_a_second_placement_turns_about_the_axis_seen_there(
     wrong["about"] = json!({"axis": "Nothing"});
     let e = s.execute("solid.move", &wrong).unwrap_err().to_string();
     assert!(e.contains("no axis `Nothing`"), "{e}");
+    // Picked at the first placement the turn follows the axis, and there is nothing to say. An edit
+    // that picks the block at the second one says it too.
+    let (mut s, _, [first, second]) = block_placed_twice(50);
+    let reply = run(&mut s, "solid.move", about_post(&first, 50, "180 deg", false));
+    assert_eq!(reply["warning"], Value::Null, "{reply}");
+    let edit = json!({"feature": reply["feature"], "command": "solid.move", "params": about_post(&second, 50, "180 deg", false)});
+    let reply = run(&mut s, "timeline.redefine", edit);
+    assert!(says(&reply), "{reply}");
 }
 
 #[test]

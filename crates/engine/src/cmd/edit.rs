@@ -8016,6 +8016,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     if !rolled_back && spec.id == "solid.thread" {
         super::features::append_thread_advice(s, &mut result);
     }
+    if !rolled_back && spec.id == "solid.move" && crate::frames::line_is_kept() {
+        super::features::append_line_kept(&mut result);
+    }
     if !rolled_back && spec.id == "solid.pattern.circular" {
         super::features::append_circular_pattern_advice(s, &params, &mut result);
     }
