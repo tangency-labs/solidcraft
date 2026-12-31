@@ -2337,17 +2337,37 @@ mod tests {
 
     /// The design `name` that a release saved, opened: in a window, which shows the file's own model
     /// while the design is built, or without one. Each feature builds, and no body of the file's
-    /// model is kept in the design in place of what its features build, nor said to differ.
-    fn opened_as_designed(name: &str, windowed: bool) -> (Session, Value) {
+    /// model is kept in the design in place of what its features build. The open says that each of
+    /// `differing` came out differently, and how, that each of `new`, with its volume, is not in that
+    /// model, and nothing of any other body.
+    fn opened_as_designed(name: &str, windowed: bool, differing: &[(&str, &str)], new: &[&str]) -> (Session, Value) {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(name);
         let mut s = Session::default();
         if windowed {
             s.open_stale = Some(Box::new(|_| {}));
         }
         let opened = run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
-        let rebuilt = s.settle_recheck(true).join(" ");
-        let said = opened["warnings"].to_string();
-        assert!(!said.contains("came out differently") && rebuilt.is_empty(), "windowed: {windowed}: {opened} {rebuilt}");
+        let names_a_body = |w: &String| w.contains("came out differently") || w.contains("was not in the design");
+        let rebuilt = s.settle_recheck(true);
+        assert!(rebuilt.iter().all(names_a_body) && (windowed || rebuilt.is_empty()), "windowed: {windowed}: {opened} {rebuilt:?}");
+        let warnings = opened["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str().map(str::to_string));
+        let mut said: Vec<String> = warnings.filter(names_a_body).chain(rebuilt).collect();
+        let differing = differing.iter().map(|(body, how)| {
+            format!(
+                "{body} came out differently when this version of SolidCraft rebuilt the design ({how}; \
+                 volume 0.000 mm³ saved, 0.000 mm³ rebuilt): it is shown as rebuilt"
+            )
+        });
+        let new = new.iter().map(|body| {
+            format!(
+                "{body} was not in the design when it was saved: this version of SolidCraft builds it from the same steps. \
+                 It is shown; if it should not be there, remove it"
+            )
+        });
+        let mut want: Vec<String> = differing.chain(new).collect();
+        said.sort();
+        want.sort();
+        assert_eq!(said, want, "windowed: {windowed}: {opened}");
         assert!(s.model.results.iter().all(|r| r.error.is_none()), "windowed: {windowed}: {:?}", s.model.results);
         assert!(!s.doc.features.iter().any(|f| f.name.contains("Saved Model")), "windowed: {windowed}: {:?}", s.doc.features);
         (s, opened)
@@ -12303,13 +12323,15 @@ mod tests {
     /// with its two faces offset by 2 and 4 in one feature, opened by the 0.69.2 release CLI, which
     /// reads only the first distance, and saved after it changed the distance of `Changed` to 5.
     /// That edit moved both faces by 5: `Changed` opens as 10 · (25 + 25) = 500 with a warning and
-    /// its list gone, not as 10 · (24 + 22) = 460. `Kept` it left alone: 460, its list kept and
-    /// nothing said of it; the model in the file is 0.69.2's, which has it 10 · (22 + 22) = 440, and
-    /// isn't kept as saved.
+    /// its list gone, not as 10 · (24 + 22) = 460. `Kept` it left alone: 460, its list kept. The
+    /// model in the file is 0.69.2's, which has it 10 · (22 + 22) = 440, both faces by 2. That isn't
+    /// kept as saved, and the open says that `Kept` came out differently (its corner at (122, -2) is at
+    /// (124, -2) now), and nothing of `Changed`, which is as saved.
     #[test]
     fn a_surface_offset_whose_distance_0_69_2_changed_drops_its_list() {
         for windowed in [false, true] {
-            let (s, opened) = opened_as_designed("surface-offset-each-changed-0.69.2.sc", windowed);
+            let differing = [("Kept", "its corner at (122.000, -2.000, 0.000) moved or is gone")];
+            let (s, opened) = opened_as_designed("surface-offset-each-changed-0.69.2.sc", windowed, &differing, &[]);
             let said = opened["warnings"].to_string();
             assert!(said.contains("Changed: changed in an older SolidCraft") && said.contains("(2 mm, 4 mm)"), "{opened}");
             assert!(!said.contains("Kept: changed"), "{opened}");
@@ -12337,12 +12359,14 @@ mod tests {
     /// smooth ones at two distances can't be: with their own distances put back both are refused.
     /// That build showed them at 2, so here they are 10 · (20 + 12 · π/2) = 200 + 60π, with a
     /// warning and their lists gone. `Kept` it left alone: 10 · (20 + 14 · π/2) = 200 + 70π, where
-    /// the model it saved has 200 + 60π.
+    /// the model it saved has 200 + 60π. There both faces are at 2 and meet, one sheet; at 2 and 4,
+    /// apart, there is a step of 2 between them, so they are two, and the open says so of `Kept` alone.
     #[test]
     fn a_surface_offset_whose_settings_0_69_2_changed_still_builds() {
         let pi = std::f64::consts::PI;
         let [cold, _] = [false, true].map(|windowed| {
-            let (s, opened) = opened_as_designed("surface-offset-settings-changed-0.69.2.sc", windowed);
+            let differing = [("Kept", "7 edges saved, 8 rebuilt, 6 vertices saved, 8 rebuilt, 1 shells saved, 2 rebuilt")];
+            let (s, opened) = opened_as_designed("surface-offset-settings-changed-0.69.2.sc", windowed, &differing, &[]);
             let said = opened["warnings"].to_string();
             for name in ["Chain", "Corners"] {
                 assert!(said.contains(&format!("{name}: changed in an older SolidCraft")), "{name}: {opened}");
@@ -12383,10 +12407,16 @@ mod tests {
     ///   stay. That release saved the names of their distance and tolerance alone. `Second` is the
     ///   earlier one in the timeline and would now get d4 and d5, the lowest free names, and the box be
     ///   6 + 10 mm long (400 mm³). Each has its own back: 3 + 10 mm, 325 mm³.
+    /// - The model that release saved has `First` with both faces by 1 mm and `Second` by 2 mm, and no
+    ///   `Box`, whose length read the `d5` it didn't have. The open names those three, not `Quarter`.
     #[test]
     fn distances_per_face_keep_their_size_and_name_after_0_74_0_changed_the_units() {
         for windowed in [false, true] {
-            let (s, opened) = opened_as_designed("surface-offset-each-units-0.74.0.sc", windowed);
+            let differing = [
+                ("First", "its corner at (21.000, -1.000, 0.000) moved or is gone"),
+                ("Second", "its corner at (22.000, -2.000, 0.000) moved or is gone"),
+            ];
+            let (s, opened) = opened_as_designed("surface-offset-each-units-0.74.0.sc", windowed, &differing, &["Box (325.000 mm³)"]);
             for (name, want) in [("Quarter", 440.0), ("First", 440.0), ("Second", 480.0)] {
                 assert!((area(&s, name) - want).abs() < 1e-9, "{name}: {} for {want}", area(&s, name));
             }
@@ -12415,9 +12445,13 @@ mod tests {
     /// - `Direct`, `d4 / 2`, and `Through`, a parameter that is `d4 / 2`, were 5 mm (460) and would be 2.5
     ///   (435). They are dropped, with a warning each: both faces move by 1 mm as in that release, 420.
     /// - `Box`, `d4 + 5 mm` long, was 15 mm and is 10 there and here (250 mm³), and a warning says so.
+    /// - The model that release saved has every face by 1 mm, so the open names `Named` and `Own` as
+    ///   coming out differently, and no other body.
     #[test]
     fn distances_per_face_that_read_a_name_0_74_0_gave_away_are_dropped() {
-        let (s, opened) = opened_as_designed("surface-offset-each-name-taken-0.74.0.sc", false);
+        let moved = "its corner at (21.000, -1.000, 0.000) moved or is gone";
+        let differing = [("Named", moved), ("Own", moved)];
+        let (s, opened) = opened_as_designed("surface-offset-each-name-taken-0.74.0.sc", false, &differing, &[]);
         let said = opened["warnings"].to_string();
         for (name, want, dropped) in [("Named", 510.0, false), ("Direct", 420.0, true), ("Through", 420.0, true), ("Own", 440.0, false)] {
             assert!((area(&s, name) - want).abs() < 1e-9, "{name}: {} for {want}", area(&s, name));
