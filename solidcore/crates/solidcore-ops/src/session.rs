@@ -413,9 +413,14 @@ fn with_readings<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
 /// way. A coil's wall that only touches a cylinder is first given the exact helix they meet along
 /// ([`ContactReading::Exact`], tangency-labs/solidcraft#36481); where that answer does not stand,
 /// the operation runs again as if that had not been given, and what it answers then is settled as
-/// above. The first answer that stands is returned, and the first of all (not the exact helix's)
-/// where none does, with its failure's words and code for [`take_failure_detail`] and
-/// [`take_failure_code`].
+/// above. Where a point between two crossings of an edge and a face joined the nearer of them, it
+/// runs again with that point in the place of both ([`ContactReading::Between`],
+/// tangency-labs/solidcraft#38419). The first answer that stands is returned, and the first of all
+/// (not the exact helix's) where none does, with its failure's words and code for
+/// [`take_failure_detail`] and [`take_failure_code`].
+/// So too where two walls cross at an angle a hair into each other: only the second attempt
+/// reads their patches by a point inside the other wall (tangency-labs/solidcraft#31835), so
+/// whatever builds without that stays as it is.
 ///
 /// Where a curve of one body dips through a plane of the other no deeper than about the tolerance,
 /// the dip is first taken for a touch, and where no answer above stands the operation runs once
@@ -1650,6 +1655,7 @@ fn take() -> Kernel {
 fn start_clean(k: &mut Kernel) {
     *k.blend_station_memo.borrow_mut() = StationMemo::default();
     k.context.set_doing_boolean(false);
+    k.trying_size = false;
 }
 
 /// A call's kernel, fit to use again, back among the idle ones (dropped when [`most_idle`] wait

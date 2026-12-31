@@ -285,7 +285,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&EXPORT_STEP_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::file::StepExportResult>)
-        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); visible_only?: bool (default false: true writes only the bodies the view shows, leaving hidden bodies out, and a design with components keeps the components of the bodies shown, unless structure is products; refused with bodies, and when no body is visible); structure?: products (one product per placed body under one assembly, without instance_suffix: false) or component (use the sole top-level occurrence as the root, with no root bodies, translation, rotation, bodies selection or body hidden under visible_only); both omit face names, named selections and PMI; face_names?: {body: {persistent_face_name: export_name}}; persistent_face_names?: bool (default false; true: every face not in face_names is named by its persistent name, the one model.faces lists); named_selections?: bool (default false; true: use saved face-only selections as names and write a flat STEP file, refusing missing faces or conflicting names); for other named-face exports, a design with components and several bodies lists the placed bodies for flat export; stamp?: bool (default false: the header as before; true: the design's provenance stamp as extra FILE_DESCRIPTION strings, solidcraft:design-hash=<hex> and the like, for file.verify_export, and stamp in the reply); sketch_curves?: bool or [sketches by name or id] (default false: no curves; true: also the curves of every sketch the view shows, beside the given bodies only of sketches placed with them; named sketches are written shown or not; each sketch is one GEOMETRIC_CURVE_SET with its name at its place in the assembly, without construction curves and points, exact but for the curves that warnings name with their deviation; a design without bodies then exports too); instance_suffix?: bool (default true: keep :1, :2 occurrence index suffixes in STEP assembly exports; false: omit the :n suffix to preserve clean base names); check_uncertainty?: bool (default false: check for repeated uncertainty names in each AP242 context before replacing the file); ap242_edition?: 1|2|3|4 (default 1: the edition of AP242 the file declares, for a receiver that asks for Edition 2 (2020), 3 (2022) or 4 (2025); the model and PMI records are the same); dry_run?: bool (default false; true, with pmi: true: answers which PMI the file would leave out and why, writes no file and needs no path) → {path, bytes, format, ap242_edition?, warnings?, skipped?, pmi?}, or with dry_run {dry_run, format, pmi, ap242_edition?, warnings?, skipped?}: STEP, whatever the path's extension, but .stpx is refused: it names STEP as XML, which is not written"),
+        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); visible_only?: bool (default false: true writes only the bodies the view shows, leaving hidden bodies out, and a design with components keeps the components of the bodies shown, unless structure is products; refused with bodies, and when no body is visible); structure?: products (one product per placed body under one assembly, without instance_suffix: false) or component (use the sole top-level occurrence as the root, with no root bodies, translation, rotation, bodies selection or body hidden under visible_only); both omit face names, named selections and PMI; face_names?: {body: {persistent_face_name: export_name}}; persistent_face_names?: bool (default false; true: every face not in face_names is named by its persistent name, the one model.faces lists); named_selections?: bool (default false; true: use saved face-only selections as names and write a flat STEP file, refusing missing faces or conflicting names); for other named-face exports, a design with components and several bodies lists the placed bodies for flat export; stamp?: bool (default false: the header as before; true: the design's provenance stamp as extra FILE_DESCRIPTION strings, solidcraft:design-hash=<hex> and the like, for file.verify_export, and stamp in the reply); sketch_curves?: bool or [sketches by name or id] (default false: no curves; true: also the curves of every sketch the view shows, beside the given bodies only of sketches placed with them; named sketches are written shown or not; each sketch is one GEOMETRIC_CURVE_SET with its name at its place in the assembly, without construction curves and points, exact but for the curves that warnings name with their deviation; a design without bodies then exports too); instance_suffix?: bool (default true: keep :1, :2 occurrence index suffixes in STEP assembly exports; false: omit the :n suffix to preserve clean base names); check_uncertainty?: bool (default false: check for repeated uncertainty names in each AP242 context before replacing the file); ap242_edition?: 1|2|3|4 (default 1: the edition of AP242 the file declares, for a receiver that asks for Edition 2 (2020), 3 (2022) or 4 (2025); the model and PMI records are the same); units?: mm|cm|m|in|ft (default mm, whatever the design's units: the unit the file states its lengths in; the model is the same size); dry_run?: bool (default false; true, with pmi: true: answers which PMI the file would leave out and why, writes no file and needs no path) → {path, bytes, format, ap242_edition?, units?, warnings?, skipped?, pmi?}, or with dry_run {dry_run, format, pmi, ap242_edition?, warnings?, skipped?}: STEP, whatever the path's extension, but .stpx is refused: it names STEP as XML, which is not written"),
     CommandSpec::new("file.stl_to_step", "Convert STL to STEP", crate::checked!("file.stl_to_step", stl_to_step))
         .any_part()
         .icon("export")
@@ -5140,6 +5140,11 @@ impl Session {
         if !kept_faces.is_empty() {
             design.to_mut().kept_faces.extend(kept_faces);
         }
+        // Nor is which bodies behind it were hidden, once they are not built.
+        let kept_pieces = self.kept_pieces_to_save();
+        if kept_pieces != design.kept_pieces {
+            design.to_mut().kept_pieces = kept_pieces;
+        }
         // A sketch edited with the timeline rolled to it: the file holds the position the edit
         // returns to, not the temporary rollback (#14010).
         if let Some(marker) = self.sketch_restore_marker() {
@@ -7011,15 +7016,20 @@ fn export_with_plugin(s: &mut Session, cmd: &str, path: &str, exporter: &crate::
 fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "file.export_step";
     let asked = crate::schema::file::step_edition(p.get("ap242_edition")).map_err(|e| bad(cmd, e))?;
-    let mut reply = export_step_edition(s, cmd, p, asked.unwrap_or_default())?;
+    let units = crate::schema::file::step_units(p.get("units")).map_err(|e| bad(cmd, e))?;
+    let form = solidcraft_io::StepForm { edition: asked.unwrap_or_default(), length_unit: units.unwrap_or_default() };
+    let mut reply = export_step_form(s, cmd, p, form)?;
     if let Some(edition) = asked {
         reply["ap242_edition"] = json!(edition.number());
+    }
+    if let Some(unit) = units {
+        reply["units"] = json!(unit.symbol());
     }
     Ok(reply)
 }
 
-/// [`export_step`], the file declaring `edition`.
-fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraft_kernel::Ap242Edition) -> Result<Value> {
+/// [`export_step`], the file written as `form` says.
+fn export_step_form(s: &mut Session, cmd: &str, p: &Value, form: solidcraft_io::StepForm) -> Result<Value> {
     let dry_run = match p.get("dry_run") {
         None | Some(Value::Null) => false,
         Some(value) => value.as_bool().ok_or_else(|| bad(cmd, "`dry_run` must be true or false"))?,
@@ -7044,7 +7054,7 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
     let stamp = crate::schema::file::step_stamp(p.get("stamp"), Format::STEP, None).map_err(|e| bad(cmd, e))?.unwrap_or(false);
     let check_uncertainty = match p.get("check_uncertainty") {
         None | Some(Value::Null | Value::Bool(false)) => None,
-        Some(Value::Bool(true)) => Some(edition),
+        Some(Value::Bool(true)) => Some(form.edition),
         Some(_) => return Err(bad(cmd, "`check_uncertainty` must be true or false")),
     };
     let delivery = StepDelivery { stamp, check_uncertainty };
@@ -7088,7 +7098,7 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
                 ));
             }
             let instance_suffix = step_instance_suffix(p, cmd, Format::STEP)?;
-            let options = StepAssemblyOptions { instance_suffix, edition };
+            let options = StepAssemblyOptions { instance_suffix, form };
             return export_step_assembly(s, cmd, path, delivery, StepAssemblyRoot::Component, options, written.curves.as_ref());
         }
         Some(v) => return Err(bad(cmd, format!("`structure` must be products or component, not {v}"))),
@@ -7122,6 +7132,7 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
                 skipped: skipped_from_warnings(&warnings),
                 warnings,
                 ap242_edition: None,
+                units: None,
                 pmi: pmi_written(s, report, gone),
                 param_warnings: Vec::new(),
             };
@@ -7137,7 +7148,7 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
             persistent,
             &name,
             &s.doc.metadata,
-            edition,
+            form,
             &now,
             &sketches,
             &s.doc.units,
@@ -7149,7 +7160,7 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
     }
     // Nothing here needs a flat file: a design with components exports as a STEP assembly.
     if !products && names.is_empty() && !persistent && !only_curves && !s.doc.occurrences.is_empty() {
-        let options = StepAssemblyOptions { instance_suffix, edition };
+        let options = StepAssemblyOptions { instance_suffix, form };
         if !bodies.is_empty() {
             return export_chosen_step(s, cmd, path, delivery, &bodies, options, written.curves.as_ref());
         }
@@ -7176,9 +7187,9 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
     let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
     let proof_notes = if only_curves { Vec::new() } else { prove_for_export(s, &bodies)? };
     let (bytes, mut warnings) = if products {
-        solidcraft_io::export_step_products_with_curves(&state, &bodies, &sets, &name, &s.doc.metadata, edition)?
+        solidcraft_io::export_step_products_with_curves(&state, &bodies, &sets, &name, &s.doc.metadata, form)?
     } else {
-        solidcraft_io::export_named_step_with_curves(&state, &bodies, &sets, &names, persistent, &name, &s.doc.metadata, edition)?
+        solidcraft_io::export_named_step_with_curves(&state, &bodies, &sets, &names, persistent, &name, &s.doc.metadata, form)?
     };
     warnings.extend(said);
     delivery.write(s, cmd, path, bytes, warnings, proof_notes)
@@ -7191,7 +7202,15 @@ fn pmi_written(s: &Session, report: solidcraft_io::PmiReport, gone: Vec<String>)
     not_written.extend(gone);
     // Notes are personal documentation (#1631), not PMI, so none is written; the reply says
     // how many were left out, so an instruction kept as a note is never dropped unseen (#34415).
-    match s.doc.notes.len() {
+    // Those that are part of the requirements (#36559) are not written yet either, and counted
+    // on their own line.
+    let required = s.doc.notes.iter().filter(|n| n.requirement).count();
+    match required {
+        0 => {}
+        1 => not_written.push("1 requirement note: requirement notes are not written to STEP".to_owned()),
+        n => not_written.push(format!("{n} requirement notes: requirement notes are not written to STEP")),
+    }
+    match s.doc.notes.len() - required {
         0 => {}
         1 => not_written.push("1 note: notes are not written to STEP".to_owned()),
         n => not_written.push(format!("{n} notes: notes are not written to STEP")),
@@ -10924,6 +10943,71 @@ Shape { geometry Box { size 2 2 2 } }",
         for edition in [json!(0), json!(5), json!("3"), json!(3.5), json!(true)] {
             let error = flat.execute("file.export_step", &json!({"path": path, "ap242_edition": edition})).unwrap_err().to_string();
             assert!(error.contains("`ap242_edition` must be 1, 2, 3 or 4"), "{edition}: {error}");
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    /// #34015: `units` is the unit the file states its lengths in, in every kind of STEP file the
+    /// command writes, and each opens as the same model. The block is the issue's: 60 x 40 x 25 less
+    /// a hole of radius 5 through it, 60000 - 625 pi mm3. Left out, the file is in millimetres, also
+    /// when the design is in inches.
+    #[test]
+    fn step_export_writes_the_length_unit_asked_for_and_keeps_the_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("part.step");
+        let block = |s: &mut Session| {
+            s.execute("solid.box", &json!({"length": 60, "width": 40, "height": 25, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+            s.execute("solid.cylinder", &json!({"base": [30, 20, 0], "diameter": 10, "height": 25, "operation": "cut"})).unwrap();
+        };
+        let mut flat = Session::default();
+        block(&mut flat);
+        let plane = flat.execute("annotation.plane.add", &json!({"on": {"view": "front"}})).unwrap()["plane"].clone();
+        flat.execute("annotation.datum.add", &json!({"plane": plane, "controls": {"face": [40, 20, 0]}, "at": [0, -10]})).unwrap();
+        let mut placed = Session::default();
+        placed.execute("component.create", &json!({"name": "Arm"})).unwrap();
+        block(&mut placed);
+        let want = 60_000.0 - 625.0 * std::f64::consts::PI;
+        for (assembly, params) in [
+            (false, json!({})),
+            (false, json!({"persistent_face_names": true})),
+            (false, json!({"structure": "products"})),
+            (false, json!({"pmi": true, "ap242_edition": 3})),
+            (true, json!({})),
+            (true, json!({"structure": "component"})),
+            (true, json!({"bodies": ["Block"]})),
+        ] {
+            let s = if assembly { &mut placed } else { &mut flat };
+            let mut write = |units: Value| {
+                let mut p = params.clone();
+                p["path"] = json!(path);
+                if !units.is_null() {
+                    p["units"] = units.clone();
+                }
+                let reply = s.execute("file.export_step", &p).unwrap();
+                assert_eq!(reply.get("units"), Some(&units).filter(|u| !u.is_null()), "{p}: {reply}");
+                std::fs::read_to_string(&path).unwrap()
+            };
+            let default = write(Value::Null);
+            assert!(default == write(json!("mm")), "{params}: millimetres are what is written unless asked otherwise");
+            for units in ["mm", "cm", "m", "in", "ft"] {
+                let text = write(json!(units));
+                assert_eq!(text == default, units == "mm", "{params} {units}");
+                assert_eq!(text.contains("CONVERSION_BASED_UNIT('INCH'"), units == "in", "{params} {units}");
+                assert_eq!(text.contains("CONVERSION_BASED_UNIT('FOOT'"), units == "ft", "{params} {units}");
+                let read = solidcraft_kernel::step_import(&text).unwrap();
+                assert!(read.warnings.is_empty() && read.bodies.len() == 1, "{params} {units}: {:?}", read.warnings);
+                let volume = solidcraft_kernel::measure(&read.bodies[0].body).unwrap().volume;
+                assert!((volume - want).abs() < 1e-6 * want, "{params} {units}: {volume} for {want}");
+            }
+        }
+        flat.execute("document.units", &json!({"units": "in"})).unwrap();
+        flat.execute("file.export_step", &json!({"path": path})).unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("CONVERSION_BASED_UNIT('INCH'"));
+        // Any other unit is refused and leaves the file there as it was.
+        let before = std::fs::read(&path).unwrap();
+        for units in [json!("inch"), json!("IN"), json!("um"), json!(25.4), json!(true)] {
+            let error = flat.execute("file.export_step", &json!({"path": path, "units": units})).unwrap_err().to_string();
+            assert!(error.contains("`units` must be mm, cm, m, in or ft"), "{units}: {error}");
         }
         assert_eq!(std::fs::read(&path).unwrap(), before);
     }

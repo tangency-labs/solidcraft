@@ -5676,10 +5676,11 @@ mod tests {
 
     /// A loose tolerance hides no change of a face whose edges lie where they were (#38810), and
     /// makes none up. The saved body of `boundary-crown-in-plate-faces-reordered-loose.sc`, a dome
-    /// (crown 0.01) in a plate, states 0.678 mm. A build before #38273 made it: this one gives the
-    /// same shape a tight tolerance, and its two faces in another order, which is no difference. A
-    /// dome is `crown` times the loop's size high, so with a crown of 0.008 it is a fifth lower,
-    /// 0.12 mm of 0.60: far less than the 0.678 mm, and with too little area to tell.
+    /// (crown 0.01) in a plate, states 0.678 mm. That is what a build before #38273 stated for it;
+    /// the dome is this build's, which gives the same shape a tight tolerance, and its two faces in
+    /// another order, which is no difference. A dome is `crown` times the loop's size high, so with
+    /// a crown of 0.008 it is a fifth lower, 0.12 mm of 0.60: far less than the 0.678 mm, and with
+    /// too little area to tell.
     #[test]
     fn a_loose_tolerance_hides_no_changed_face_and_makes_none_up() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/boundary-crown-in-plate-faces-reordered-loose.sc");

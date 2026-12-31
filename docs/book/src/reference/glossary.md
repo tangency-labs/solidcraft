@@ -1021,6 +1021,22 @@ library can't be changed.
 - **Elsewhere:** material library, material database, appearance library.
 - **For translators:** a collection of materials; not a code library or a book library.
 
+### Merge Edge
+
+A Form edit that makes two open rims of a cage one: the points pair one to one along the rims,
+and each pair becomes one point.
+
+A rim is a whole opening or a stretch of one. Both rims are on the edited Form, or the second is
+on another Form, which then joins the edited one.
+
+- **In SolidCraft:** `form.prototype.merge_edge` with `first`, `second`, `other` and `keep`;
+  **Merge Edge** in the Forms panel's topology section; the reply's `merge_edge` reports `merged`,
+  `gap`, `flipped`, `second` and `copies`.
+- **Don't use:** zip, join edges, sew (for this command).
+- **Elsewhere:** merge edges, weld edges.
+- **For translators:** not Weld, which joins two Forms at whole openings; not Bridge, which builds
+  new faces between two rims; not Collapse, which merges two points.
+
 ### modeling track
 
 The part of the 2D Timeline that lists a design's features in timeline order, with a row for each
@@ -1035,9 +1051,12 @@ component.
 
 A short text pinned to a point of the model, drawn in the view as a callout that always faces
 the screen. It is for the people working on the design (a reminder, a review comment) and is saved
-with it; it is not printed on a drawing.
+with it; it is not printed on a drawing. A model note can be marked as part of the requirements: it
+is then an instruction for whoever makes or checks the part, a requirement note. Every other model
+note is a personal note.
 
-- **In SolidCraft:** Inspect › Add Note, and Add Note Here in the view's right-click menu;
+- **In SolidCraft:** Inspect › Add Note, with its Part of the requirements switch, and Add Note
+  Here in the view's right-click menu;
   `note.add`, `note.update`, `note.delete` and `note.list`; a design's `notes`.
 - **Don't use:** annotation (the wider kind of thing that includes dimensions and symbols);
   drawing note (see note).
@@ -1340,6 +1359,20 @@ design's parameters.
 - **Don't use:** amount, count (for a quantity).
 - **Elsewhere:** quantity, BOM quantity, base quantity.
 - **For translators:** not a count of placements (`count`).
+
+### cable branch
+
+A cable route that starts at an anchor of another route, its trunk, as a wire that leaves a harness.
+
+It takes that anchor as its own first one, so the two stay joined as the design moves. The *split*
+is the place where they part. Each route's length is its own cable only; the conductor length
+runs from the start of the harness, along every trunk before the branch, to the branch's end.
+
+- **In SolidCraft:** `from` of `route.create` and `route.edit`; `branch` in the reply of
+  `route.check`; `conductor_length_mm` in `route.list`.
+- **Don't use:** child route (for a branch), fork.
+- **Elsewhere:** breakout, branch, harness leg.
+- **For translators:** not a branch of a design's version history.
 
 ### reference edge
 

@@ -172,8 +172,10 @@ pub struct PlacedOverlap {
     pub a_part: PartPlace,
     pub b_part: PartPlace,
     /// `unintended`, or `intended: ` and why: `declared (reason)` (`exclude_pairs` with a
-    /// reason), `combined by <feature>` (a Combine takes both bodies) or `thread engagement (M6)`.
-    /// An unintended overlap is a mistake to fix: move, resize or combine the bodies.
+    /// reason), `combined by <feature>` (a Combine takes both bodies), `thread engagement (M6)`
+    /// or `cable branch junction (<parent> anchor <n>)` (a branched cable meeting its parent or
+    /// sibling at their shared split anchor). An unintended overlap is a mistake to fix: move,
+    /// resize or combine the bodies.
     pub intent: String,
 }
 

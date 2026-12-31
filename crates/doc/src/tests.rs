@@ -9988,6 +9988,7 @@ fn shared_records_in_feature_import_wire_format_digest_and_ptr_eq() {
         copy_of: None,
         sheet: false,
         unchecked_faces: Vec::new(),
+        own_form: None,
     };
     let raw = solidcraft_kernel::ImportRecords::new(vec![body.clone()], Vec::new(), vec!["note".into()], "FreeCAD".into());
     let shared = SharedRecords::new(raw.clone());
@@ -11554,6 +11555,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
             end_offset: None,
             whole_curves: true,
             symmetric: false,
+            thickness_side: crate::RibThicknessSide::Center,
             copies_keep_side: true,
         },
         Some("Rib"),
@@ -11619,6 +11621,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
                 end_offset: None,
                 whole_curves: false,
                 symmetric: false,
+                thickness_side: crate::RibThicknessSide::Center,
                 copies_keep_side: true,
             },
             Some("RibLegacy"),
@@ -11661,6 +11664,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
                 end_offset: None,
                 whole_curves: true,
                 symmetric: false,
+                thickness_side: crate::RibThicknessSide::Center,
                 copies_keep_side: true,
             },
             Some("Web"),
@@ -11700,6 +11704,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
                 end_offset: None,
                 whole_curves: true,
                 symmetric: false,
+                thickness_side: crate::RibThicknessSide::Center,
                 copies_keep_side: true,
             },
             Some("ShallowRib"),
