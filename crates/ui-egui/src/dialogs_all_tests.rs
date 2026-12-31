@@ -2010,11 +2010,67 @@ fn rib_and_web_take_model_edges_and_keep_their_references() {
 
         // With no edge left there is no plane to pick.
         let d = h.app.dialog.as_mut().unwrap();
-        d.extra.remove("curves");
         clear_input(d, 0);
         sync_rib_plane(d, &h.app.session);
         assert_eq!(labels(d), ["Curves"]);
     }
+}
+
+/// An edited rib along an edge takes a line of a flat sketch in its place, as a new rib does: in
+/// the plane of the sketch, whether the edge is cleared or its row is taken out.
+#[test]
+fn an_edited_rib_goes_from_an_edge_to_a_sketch_line() {
+    for cleared in [true, false] {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"corner":[0,0,0],"length":30,"width":4,"height":10})).unwrap();
+        h.app.run("sketch.create", json!({"name":"Flat","plane":"XZ"})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[0,20],[30,20]],"ids":["l1"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let sketch = h.app.session.doc.features.last().unwrap().id;
+        let made = h.app.run("solid.rib", json!({"curves":[{"edge":[15,0,10]}],"plane":"XZ","thickness":2,"depth":5})).unwrap();
+        h.app.edit_feature(made["feature"].as_u64().unwrap());
+        h.frames(4);
+        let d = h.app.dialog.as_mut().unwrap();
+        if cleared {
+            clear_input(d, 0);
+        } else {
+            d.inputs[0].items.clear();
+        }
+        d.inputs[0].items.push(Sel::SketchCurve { id: "l1".into(), sketch: Some(sketch) });
+        sync_rib_plane(d, &h.app.session);
+        assert_eq!(d.inputs.iter().map(|i| i.label).collect::<Vec<_>>(), ["Curves"]);
+        let p = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1["params"].clone();
+        assert_eq!((&p["sketch"], &p["curves"]), (&json!(sketch), &json!(["l1"])), "cleared: {cleared}");
+        assert!(p.get("plane").is_none(), "{p}");
+    }
+}
+
+/// A notch leaves two pieces of an edge, and the rib of a moved part follows the second. With the
+/// notch suppressed the rib is found on the whole edge, and so is its row in the window, where the
+/// part is shown.
+#[test]
+fn an_edited_rib_finds_the_edge_of_a_moved_part() {
+    let mut h = Harness::new();
+    let part = h.app.run("component.create", json!({"name":"Part","grounded":false})).unwrap();
+    h.app.run("solid.box", json!({"corner":[0,0,0],"length":30,"width":4,"height":10,"body_name":"Base"})).unwrap();
+    h.app.run("solid.box", json!({"name":"Notch","corner":[14,-1,5],"length":2,"width":3,"height":6,"operation":"cut"})).unwrap();
+    let made = h.app.run("solid.rib", json!({"curves":[{"edge":[23,0,10]}],"plane":{"face":[23,0,3]},"thickness":2,"depth":5})).unwrap();
+    let made = made["feature"].as_u64().unwrap();
+    h.app.run("component.activate", json!({"component":"root"})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence":part["occurrence"],"translate":[100,50,20]})).unwrap();
+    h.app.run("component.capture_position", json!({})).unwrap();
+    h.app.run("timeline.suppress", json!({"features":["Notch"],"suppressed":true})).unwrap();
+    // The rib itself is fine: 30 x 5 x 2 on the 30 x 4 x 10 block.
+    let volume = solidcraft_engine::kernel::measure(&h.app.session.model.state().bodies[0].body).unwrap().volume;
+    assert!((volume - 1500.0).abs() < 1e-6, "{volume}");
+    h.app.edit_feature(made);
+    h.frames(4);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.missing_edges, []);
+    let [Sel::Edge { point, .. }] = d.inputs[0].items.as_slice() else { panic!("the edge: {:?}", d.inputs[0].items) };
+    assert!(point.dist(Vec3::new(123.0, 50.0, 30.0)) < 1e-6, "{point:?}");
+    let [Sel::Face { point, .. }] = d.inputs[1].items.as_slice() else { panic!("the face: {:?}", d.inputs[1].items) };
+    assert!(point.dist(Vec3::new(123.0, 50.0, 23.0)) < 1e-6, "{point:?}");
 }
 
 /// An edge a chamfer in front of the rib takes away is listed as missing, and OK asks before it goes.

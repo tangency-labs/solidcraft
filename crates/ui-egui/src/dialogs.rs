@@ -7518,6 +7518,11 @@ pub(crate) fn clear_input(d: &mut Dialog, i: usize) {
     if matches!(d.kind, Kind::LivingHinge(_)) && i == 2 {
         d.extra.remove("anchor");
     }
+    // Curves of a Rib or Web picked after this are new ones: they follow no saved edge.
+    if matches!(d.kind, Kind::Rib { .. }) && i == 0 {
+        d.extra.remove(RIB_CURVES);
+        d.extra.remove(&saved_rows_key(RIB_CURVES));
+    }
     crate::dialogs_cell_grid::input_touched(&d.kind, &mut d.extra, i);
     clear_hole_saved_targets(d, i);
     if d.listed == Some(i) {
@@ -10508,7 +10513,9 @@ fn rib_follows_model(d: &Dialog, s: &Session) -> bool {
         }
         _ => false,
     };
-    d.extra.contains_key(RIB_CURVES) || !d.missing_edges.is_empty() || selection::items(&d.inputs, 0).iter().any(in_space)
+    let picks = selection::items(&d.inputs, 0);
+    let kept = || saved_rows(d, RIB_CURVES).iter().any(|(shown, _)| picks.contains(shown));
+    !d.missing_edges.is_empty() || picks.iter().any(in_space) || kept()
 }
 
 /// Offer the Plane of a Rib or Web while it follows model edges. The field picked into stays the
@@ -10530,13 +10537,13 @@ fn sync_rib_plane(d: &mut Dialog, s: &Session) {
 /// listed as missing, where it was picked.
 fn refill_rib_curves(s: &Session, d: &mut Dialog, along: &solidcraft_engine::doc::RibAlong) {
     use solidcraft_engine::doc::construct::GeoRef;
-    // The references are in the world already (`for_feature_filled`).
+    // The references are in the world already (`for_feature_filled`), so they are looked up there.
     let _world = WorldRefill::start();
     let (mut picks, mut shown, mut saved) = (Vec::new(), Vec::new(), Vec::new());
     for on in along.curves.iter().map(|c| &c.on.0) {
         let pick = match on {
             GeoRef::Edge { at, name: Some(name) } => {
-                let found = named_refill(s, None, name, *at, true);
+                let found = shown_refill(s, None, name, *at, true);
                 if found.is_none() {
                     d.missing_edges.push(*at);
                 }
@@ -10565,7 +10572,7 @@ fn refill_rib_curves(s: &Session, d: &mut Dialog, along: &solidcraft_engine::doc
         && let Some(input) = d.inputs.iter_mut().find(|i| i.label == RIB_PLANE)
     {
         let pick = match &plane.0 {
-            GeoRef::Face { at, name: Some(name), body } => named_refill(s, body.as_deref(), name, *at, false),
+            GeoRef::Face { at, name: Some(name), body } => shown_refill(s, body.as_deref(), name, *at, false),
             other => geo_sel(s, other),
         };
         input.items = pick.into_iter().collect();
@@ -15616,6 +15623,24 @@ pub(crate) fn face_sel_on(s: &Session, only: Option<&str>, p0: Vec3) -> Option<S
 /// Keep the resolved index: a face point can lie on a boundary shared with another face.
 pub(crate) fn named_refill(s: &Session, body: Option<&str>, name: &str, point: Vec3, edge: bool) -> Option<Sel> {
     named_refill_in(s, body, name, point, edge, false)
+}
+
+/// [`named_refill`] for a `point` where the design shows it, on the bodies as they are shown.
+fn shown_refill(s: &Session, body: Option<&str>, name: &str, point: Vec3, edge: bool) -> Option<Sel> {
+    use solidcraft_engine::doc::naming;
+
+    let st = crate::open_meshing::session_world(s);
+    if edge {
+        let hits = st.bodies.iter().filter(|b| body.is_none_or(|name| b.name == name));
+        let hits = hits.filter_map(|b| naming::locate_edge(b, name, point).ok().map(|hit| (b, hit)));
+        let (b, hit) = hits.min_by(|(_, a), (_, b)| a.point.dist(point).total_cmp(&b.point.dist(point)))?;
+        return Some(Sel::Edge { body: b.name.clone(), index: hit.edge, point: hit.point });
+    }
+    if let Some((b, (index, point))) = body.and_then(|n| st.body(n)).and_then(|b| naming::face_on_body(b, name, point).map(|hit| (b, hit))) {
+        return Some(Sel::Face { body: b.name.clone(), index, point });
+    }
+    let hit = naming::locate_face(&st, name, point)?;
+    Some(Sel::Face { body: st.bodies.get(hit.body)?.name.clone(), index: hit.face, point: hit.point })
 }
 
 /// A saved face pick names its body independently; never fall back to another body.
