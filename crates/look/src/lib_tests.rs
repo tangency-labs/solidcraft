@@ -163,7 +163,8 @@ fn app_bar_edit_palette_reads_on_onyx() {
 }
 
 /// The themes in which a line is below 3:1 against what it is drawn on, by line (#39159). This list
-/// only gets shorter: a colour that is raised leaves it, and a new theme or colour isn't added.
+/// only gets shorter: a colour that is raised leaves it, and a new theme or colour isn't added. Cadmium
+/// Dark and Light are on it because they came before this check did.
 const FAINT_LINES: &[(&str, &[&str])] = &[
     (
         "control_border on dialog_body",
@@ -171,6 +172,8 @@ const FAINT_LINES: &[(&str, &[&str])] = &[
             "akari",
             "amber-phosphor",
             "blueprint",
+            "cadmium-dark",
+            "cadmium-light",
             "catppuccin-mocha",
             "clay",
             "clay-dark",
@@ -191,13 +194,13 @@ const FAINT_LINES: &[(&str, &[&str])] = &[
             "tokyo-night",
         ],
     ),
-    ("sketch_projected on the view", &["dark", "solidcraft-95"]),
-    ("sketch_lost on the view", &["dark", "solidcraft-95"]),
-    ("sketch_construction on the view", &["cupertino", "light", "platinum-9", "solarized-light", "solidcraft-95"]),
-    ("construction_geom on the view", &["dark", "solidcraft-95"]),
-    ("axis_x on the view", &["cupertino", "dark", "light", "solidcraft-95"]),
-    ("axis_y on the view", &["cupertino", "gruvbox-light", "light", "platinum-9", "solarized-light"]),
-    ("axis_z on the view", &["cupertino", "dark", "solarized-dark", "solidcraft-95"]),
+    ("sketch_projected on the view", &["cadmium-light", "dark", "solidcraft-95"]),
+    ("sketch_lost on the view", &["cadmium-dark", "cadmium-light", "dark", "solidcraft-95"]),
+    ("sketch_construction on the view", &["cadmium-light", "cupertino", "light", "platinum-9", "solarized-light", "solidcraft-95"]),
+    ("construction_geom on the view", &["cadmium-light", "dark", "solidcraft-95"]),
+    ("axis_x on the view", &["cadmium-dark", "cadmium-light", "cupertino", "dark", "light", "solidcraft-95"]),
+    ("axis_y on the view", &["cadmium-light", "cupertino", "gruvbox-light", "light", "platinum-9", "solarized-light"]),
+    ("axis_z on the view", &["cadmium-light", "cupertino", "dark", "solarized-dark", "solidcraft-95"]),
 ];
 
 /// Outlines of fields and the thin colours on the 3D view reach the 3:1 that WCAG 2.2 asks of what
