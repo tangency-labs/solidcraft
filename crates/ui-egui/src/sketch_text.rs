@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use solidcraft_engine::{
     Sel,
     doc::{Document, expr::Kind as ValueKind},
-    sketch::{LinkKind, LinkSource, TextAlign, TextStyle, TextVerticalAlign},
+    sketch::{LinkKind, LinkSource, MissingCharacters, TextAlign, TextStyle, TextVerticalAlign},
 };
 
 use crate::SolveApp;
@@ -24,6 +24,8 @@ const LABELS: [&str; FIELDS] = ["X", "Y", "Height", "Angle", "Letter Spacing", "
 const KINDS: [ValueKind; FIELDS] =
     [ValueKind::Length, ValueKind::Length, ValueKind::Length, ValueKind::Angle, ValueKind::Length, ValueKind::Unitless];
 const FIELDS: usize = 6;
+/// The first field after the position: these carry over to the next text.
+const HEIGHT: usize = 2;
 /// The field shown in degrees, and the one without a unit.
 const ANGLE: usize = 3;
 const LINE_SPACING: usize = 5;
@@ -77,11 +79,73 @@ pub struct Tx {
     tried: Option<Value>,
     /// The source the live preview made: a design that shows it was changed by the dialog itself.
     shown: Option<Source>,
+    /// The Text tool put this text down: Apply is offered, and the next text starts like it.
+    placed: bool,
+    /// Apply kept the last text: no text is edited until a click places the next one.
+    waiting: bool,
+}
+
+impl Tx {
+    /// The Text tool placed this dialog's text (not Edit Text on a text already there).
+    pub(crate) fn placed(&self) -> bool {
+        self.placed
+    }
+
+    /// Apply kept the last text and the dialog waits for the click that places the next one.
+    pub(crate) fn waiting(&self) -> bool {
+        self.waiting
+    }
+
+    /// Start a text just placed with what the dialog showed: everything but where it stands
+    /// (its position, and the curve the last text followed). A font that was just `refused` stays
+    /// out: the text keeps the one it was placed in.
+    fn carry(&mut self, last: &Tx, refused: Option<&str>) {
+        self.text.clone_from(&last.text);
+        if refused != Some(last.font.as_str()) {
+            self.font.clone_from(&last.font);
+        }
+        self.color = last.color;
+        self.style.bold = last.style.bold;
+        self.style.italic = last.style.italic;
+        self.style.align = last.style.align;
+        self.style.vertical_align = last.style.vertical_align;
+        for (value, last) in self.values.iter_mut().zip(&last.values).skip(HEIGHT) {
+            value.clone_from(last);
+        }
+    }
+}
+
+/// The font and height of the text placed last (this session): the next one starts with them.
+#[derive(Clone, Debug)]
+pub(crate) struct LastText {
+    /// Empty: the built-in font.
+    font: String,
+    /// In mm.
+    height: f64,
+    /// The expression the height followed.
+    height_expr: Option<String>,
+}
+
+impl LastText {
+    /// The fonts and heights to try in turn: another design may not know the parameter behind the
+    /// height, or read it as no height at all, and the font can be gone (uninstalled, its file
+    /// moved). The last one, the built-in font at the size in mm, always works.
+    fn choices(&self) -> Vec<(&str, Value)> {
+        let mut fonts = vec![self.font.as_str()];
+        if !self.font.is_empty() {
+            fonts.push("");
+        }
+        let heights: Vec<Value> = self.height_expr.iter().map(|e| json!(e)).chain([json!(self.height)]).collect();
+        fonts.into_iter().flat_map(|font| heights.iter().map(move |height| (font, height.clone()))).collect()
+    }
 }
 
 /// A text source as the dialog sees it: text (`=` and its expression when the words follow one),
 /// font (empty: built-in), its values, its style and the expressions behind its values.
 type Source = (String, String, Option<[u8; 3]>, [f64; FIELDS], TextStyle, [Option<String>; FIELDS]);
+
+/// The Text tool's command.
+const TOOL: &str = "sketch.text";
 
 /// What the Text tool puts down, ready to be typed over.
 const PLACEHOLDER: &str = "Text";
@@ -333,6 +397,8 @@ pub(crate) fn sync_path(d: &mut Dialog) {
         k.style.path = picked;
         k.picking = false;
     }
+    // The next click places the next text; it picks no path.
+    k.picking &= !k.waiting;
     if !k.picking {
         d.active = NO_INPUT;
     }
@@ -373,6 +439,8 @@ fn kind_for(app: &SolveApp, entity: &str) -> Option<Kind> {
         folded: false,
         tried: None,
         shown: None,
+        placed: false,
+        waiting: false,
     };
     // The canvas already shows the fields as they open.
     tx.tried = edit_params(app, &tx).ok();
@@ -396,30 +464,78 @@ pub(crate) fn open(app: &mut SolveApp, entity: &str) {
             app.dialog = Some(dialog(tx));
             app.tool = None;
         }
-        _ => app.set_status("Choose an outline belonging to sketch text", true),
+        _ => app.set_status(tr!(app, "sketch.text_choose_outline"), true),
     }
 }
 
 /// The Text tool's click: put a placeholder text down at `at` (sketch coordinates) and open
 /// Edit Text on it, its text selected so that typing replaces it. Cancel takes it away again;
-/// OK keeps it as one undo step.
+/// OK keeps it as one undo step. It starts with the font and height of the text placed last;
+/// the first one is `height` high in the built-in font. After Apply the open dialog goes on with
+/// the new text and keeps all its settings.
 pub(crate) fn place(app: &mut SolveApp, at: cad_values::Vec2, height: f64) {
     let Some(checkpoint) = app.session.execute("edit.checkpoint", &json!({})).ok().and_then(|r| r["checkpoint"].as_u64()) else { return };
-    let placed = app.run("sketch.text", json!({"text": PLACEHOLDER, "at": [at.x, at.y], "height": height}));
+    let open = if waiting(app) { app.dialog.take() } else { None };
+    let last = app.last_text.clone();
+    let choices = last.as_ref().map_or_else(|| vec![("", json!(height))], LastText::choices);
+    let mut placed = Err(String::new());
+    let mut font = "";
+    // A refusal on the way stays in the status line: it says why the font or height is another.
+    for (name, height) in choices {
+        font = name;
+        placed = app.run("sketch.text", json!({"text": PLACEHOLDER, "at": [at.x, at.y], "height": height, "font": name}));
+        if placed.is_ok() {
+            break;
+        }
+    }
+    let refused = last.as_ref().map(|last| last.font.as_str()).filter(|name| *name != font);
     let curve = placed.as_ref().ok().and_then(|v| v["curves"].get(0)?.as_str().map(str::to_owned));
     match curve.and_then(|curve| kind_for(app, &curve)) {
         Some(Kind::Text(mut tx)) => {
             tx.start = Some(checkpoint);
             tx.folded = true;
-            app.dialog = Some(dialog(tx));
+            tx.placed = true;
+            app.dialog = Some(match open {
+                Some(mut d) => {
+                    if let Kind::Text(last) = &d.kind {
+                        tx.carry(last, refused);
+                    }
+                    d.inputs = inputs_for(&tx);
+                    d.kind = Kind::Text(tx);
+                    d.active = NO_INPUT;
+                    d
+                }
+                None => dialog(tx),
+            });
             app.tool = None;
         }
         _ => {
             let forget = placed.is_err();
             let _ = app.session.execute("edit.restore_checkpoint", &json!({"checkpoint": checkpoint, "forget": forget}));
-            app.set_status(placed.err().unwrap_or_else(|| "the text could not be placed".into()), true);
+            app.set_status(placed.err().unwrap_or_else(|| tr!(app, "sketch.text_not_placed").into()), true);
+            // Still waiting for a click that places it.
+            app.dialog = open;
         }
     }
+}
+
+/// Apply kept the text: the dialog stays open with its settings, and the Text tool takes the
+/// click that places the next one. The text kept is an undo step of its own.
+pub(crate) fn place_next(app: &mut SolveApp, k: &mut Tx) {
+    closed(app, k, true);
+    // As saved: a value typed as `name = value` made its parameter, and the next text follows it.
+    if let Some((text, font, color, original, _, exprs)) = source(app, k.sketch, &k.link) {
+        let (scale, unit) = crate::prefs::unit_scale(&app.session.doc.units);
+        k.values = fields(&original, &exprs, unit, scale);
+        (k.text, k.font, k.color) = (text, font, color);
+    }
+    k.link.clear();
+    k.style.path = None;
+    k.style.reverse = false;
+    k.waiting = true;
+    crate::sketch_tools::clear_snap();
+    app.tool = crate::tools::Tool::for_command(TOOL);
+    app.set_tool_hint(crate::tools::hint(TOOL));
 }
 
 /// Run one of the dialog's changes: the undo history keeps one step for the whole dialog (the
@@ -440,6 +556,9 @@ fn folded<T>(app: &mut SolveApp, k: &mut Tx, run: impl FnOnce(&mut SolveApp) -> 
 /// no text (an empty one, a half-typed value) leave the last good preview.
 /// A changed preview returns its result for the dialog's error row; unchanged fields keep it.
 pub(crate) fn preview(app: &mut SolveApp, k: &mut Tx) -> Option<Result<(), String>> {
+    if k.waiting {
+        return None;
+    }
     let Ok(params) = edit_params(app, k) else { return None };
     if k.tried.as_ref() == Some(&params) {
         return None;
@@ -485,17 +604,29 @@ fn value_of_definition(v: &mut Value) {
 }
 
 /// OK: the fields' final edit (which also brings the features after the sketch up to date), in
-/// the dialog's one undo step.
+/// the dialog's one undo step. With no text placed since Apply there is nothing left to do.
 pub(crate) fn apply(app: &mut SolveApp, k: &mut Tx) -> Result<(), String> {
+    if k.waiting {
+        return Ok(());
+    }
     let params = edit_params(app, k)?;
     folded(app, k, |app| app.run("sketch.edit_text", params))?;
     k.shown = source(app, k.sketch, &k.link);
+    if k.placed
+        && let Some((_, font, _, [_, _, height, ..], _, [_, _, height_expr, ..])) = &k.shown
+    {
+        app.last_text = Some(LastText { font: font.clone(), height: *height, height_expr: height_expr.clone() });
+    }
     Ok(())
 }
 
 /// The dialog closed: applied, its changes stay; otherwise the design goes back to how it was
-/// before them (a placed text goes away).
+/// before them (a placed text goes away). Texts kept with Apply stay either way, and the tool
+/// waiting to place the next one ends with the dialog.
 pub(crate) fn closed(app: &mut SolveApp, k: &mut Tx, applied: bool) {
+    if k.waiting && placing(app) {
+        app.tool = None;
+    }
     if let Some(checkpoint) = k.start.take() {
         let _ = app.session.execute("edit.restore_checkpoint", &json!({"checkpoint": checkpoint, "forget": applied}));
     }
@@ -506,10 +637,24 @@ pub(crate) fn editing(app: &SolveApp) -> bool {
     matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Text(_)))
 }
 
+/// Is it open after Apply, waiting for the click that places the next text?
+pub(crate) fn waiting(app: &SolveApp) -> bool {
+    matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Text(k)) if k.waiting)
+}
+
+/// Is the Text tool running?
+fn placing(app: &SolveApp) -> bool {
+    app.tool.as_ref().is_some_and(|tool| tool.cmd == TOOL)
+}
+
 /// Keep the dialog in step with the design: false once its text is gone (sketch finished, the
 /// text deleted or undone). Other design changes leave it open; when the saved source itself
-/// changed (undo, a script), fields the user has not touched follow it.
+/// changed (undo, a script), fields the user has not touched follow it. While it waits for the
+/// next text it lasts as long as the Text tool does: Esc ends both.
 pub(crate) fn refresh(app: &SolveApp, k: &mut Tx) -> bool {
+    if k.waiting {
+        return app.session.active_sketch == Some(k.sketch) && placing(app);
+    }
     let Some(current) = source(app, k.sketch, &k.link) else { return false };
     // What the live preview made is the dialog's own doing.
     if k.shown.as_ref() == Some(&current) {
@@ -557,11 +702,36 @@ pub(crate) fn refresh(app: &SolveApp, k: &mut Tx) -> bool {
     true
 }
 
-/// Whether the font (or built-in font when empty) has a bold face.
-fn font_has_bold_face(name: &str) -> bool {
-    let trimmed = name.trim();
-    let font = if trimmed.is_empty() { None } else { Some(trimmed) };
-    solidcraft_engine::sketch::font_data_styled(font, true, false).is_ok()
+/// What the rows under the font say of the characters it lacks: those that installed fonts have, with the fonts, then
+/// those that none has. A font that has only some of them is named with those.
+fn missing_characters_rows(missing: &MissingCharacters) -> Vec<String> {
+    // A space shows as its code: by itself it would read as nothing.
+    let shown = |ch: &char| if ch.is_whitespace() { format!("U+{:04X}", u32::from(*ch)) } else { ch.to_string() };
+    let spaced = |characters: &[char]| characters.iter().map(shown).collect::<Vec<_>>().join(" ");
+    let listed = |characters: &[char], more: bool| spaced(characters) + if more { " …" } else { "" };
+    let Some(fonts) = &missing.fonts else {
+        let characters = listed(&missing.characters, missing.more);
+        return vec![tr!("sketch_text.missing_characters", characters = characters.as_str())];
+    };
+    let (found, nowhere): (Vec<char>, Vec<char>) = missing.characters.iter().copied().partition(|ch| fonts.iter().any(|(_, has)| has.contains(ch)));
+    let mut rows = Vec::new();
+    if !found.is_empty() {
+        let named = |(name, has): &(String, Vec<char>)| if has.len() == found.len() { name.clone() } else { format!("{name} ({})", spaced(has)) };
+        let (characters, fonts) = (listed(&found, missing.more), fonts.iter().map(named).collect::<Vec<_>>().join(", "));
+        rows.push(tr!("sketch_text.missing_characters_fonts", characters = characters.as_str(), fonts = fonts.as_str()));
+    }
+    if !nowhere.is_empty() {
+        let characters = listed(&nowhere, missing.more && found.is_empty());
+        rows.push(tr!("sketch_text.missing_characters_no_font", characters = characters.as_str()));
+    }
+    rows
+}
+
+/// The expression that builds the words, when the text is one: `=` starts it. An untouched text keeps what it was, so
+/// a typed text that happens to start with `=` stays typed.
+fn words_expression(k: &Tx) -> Option<&str> {
+    let untouched = k.text == k.initial_text;
+    k.text.trim_start().strip_prefix(FORMULA).filter(|_| !untouched || k.initial_formula)
 }
 
 /// The dialog's rows; true when Enter was pressed in a value field or in the text (Shift+Enter
@@ -592,11 +762,6 @@ pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Tx, doc: &Document, inputs:
     let parameter = Document::font_parameter(&k.font);
     let resolved = parameter.and_then(|name| doc.text_font(name, &doc.param_values().0).ok());
     let family = if parameter.is_some() { resolved.as_deref() } else { Some(k.font.trim()) };
-    // If the new family lacks bold, keep the style and let the user clear it after the command's refusal.
-    let bold_enabled = (parameter.is_some() && k.style.bold) || family.is_some_and(font_has_bold_face);
-    if !bold_enabled {
-        k.style.bold = false;
-    }
     let mut automatic = k.color.is_none();
     let mut rgb = k.color.unwrap_or_else(|| {
         let ink = crate::brush_3d::ink_color(None);
@@ -604,9 +769,14 @@ pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Tx, doc: &Document, inputs:
     });
     let mut color_activated = false;
 
-    let font_note = family
-        .filter(|_| !k.text.trim_start().starts_with(FORMULA))
-        .and_then(|name| solidcraft_engine::sketch::sketch_text_font_note((!name.is_empty()).then_some(name), &k.text, k.style.bold, k.style.italic));
+    // The font the words are drawn in. A parameter whose font can't be read has none to ask about.
+    let font = family.filter(|_| words_expression(k).is_none()).map(|name| (!name.is_empty()).then_some(name));
+    let missing = font.and_then(|font| solidcraft_engine::sketch::sketch_text_missing_characters(font, &k.text, k.style.bold, k.style.italic));
+    if missing.as_ref().is_some_and(|missing| missing.fonts.is_none()) {
+        host.request_frame_after(std::time::Duration::from_millis(100));
+    }
+    let missing_rows = missing.as_ref().map(missing_characters_rows).unwrap_or_default();
+    let font_note = font.and_then(|font| solidcraft_engine::sketch::sketch_text_font_note(font, &k.text, k.style.bold, k.style.italic));
     let font_status = font_note.as_ref().and_then(|note| {
         if !note.missing_scripts.is_empty() {
             let scripts = note.missing_scripts.join(", ");
@@ -652,6 +822,9 @@ pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Tx, doc: &Document, inputs:
     if let Some((id, text)) = &font_status {
         fields.push(Field::status(id, text));
     }
+    for (id, text) in ["font_missing_characters", "font_missing_characters_more"].into_iter().zip(&missing_rows) {
+        fields.push(Field::status(id, text));
+    }
     fields.extend([
         Field::control(
             "style",
@@ -659,8 +832,7 @@ pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Tx, doc: &Document, inputs:
                 label: "Style",
                 bold: &mut k.style.bold,
                 italic: &mut k.style.italic,
-                bold_enabled,
-                names: [tr!("sketch_text.bold"), tr!("sketch_text.italic"), tr!("sketch_text.no_bold")],
+                names: [tr!("sketch_text.bold"), tr!("sketch_text.italic")],
             },
         ),
         Field::control(
@@ -749,7 +921,7 @@ pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Tx, doc: &Document, inputs:
 struct InstalledFontIndex {
     names: Arc<Vec<String>>,
     #[cfg(not(target_arch = "wasm32"))]
-    faces: std::collections::HashMap<String, (std::path::PathBuf, u32)>,
+    faces: std::collections::HashMap<String, solidcraft_engine::sketch::InstalledFamily>,
 }
 
 static INSTALLED_FONT_INDEX: OnceLock<InstalledFontIndex> = OnceLock::new();
@@ -765,12 +937,8 @@ fn start_family_scan(ctx: &egui::Context) {
             let ctx = ctx.clone();
             let spawned = std::thread::Builder::new().name("font list".into()).spawn(move || {
                 let entries = solidcraft_engine::sketch::installed_family_faces();
-                let mut names = Vec::with_capacity(entries.len());
-                let mut faces = std::collections::HashMap::with_capacity(entries.len());
-                for entry in entries {
-                    faces.insert(entry.name.clone(), (entry.path, entry.index));
-                    names.push(entry.name);
-                }
+                let names = entries.iter().map(|entry| entry.name.clone()).collect();
+                let faces = entries.into_iter().map(|entry| (entry.name.clone(), entry)).collect();
                 let _ = INSTALLED_FONT_INDEX.set(InstalledFontIndex { names: Arc::new(names), faces });
                 ctx.request_repaint();
             });
@@ -793,11 +961,22 @@ pub(crate) fn families(ctx: &egui::Context) -> Option<Arc<Vec<String>>> {
     INSTALLED_FONT_INDEX.get().map(|index| index.names.clone())
 }
 
-/// O(1) lookup of an installed family's preferred upright regular `(path, face_index)` captured
-/// during [`families`]'s single background scan.
+/// O(1) lookup of an installed family and its preferred upright regular face, captured during
+/// [`families`]'s single background scan.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn family_face(name: &str) -> Option<(std::path::PathBuf, u32)> {
-    INSTALLED_FONT_INDEX.get()?.faces.get(name).cloned()
+pub(crate) fn installed_family(name: &str) -> Option<&'static solidcraft_engine::sketch::InstalledFamily> {
+    INSTALLED_FONT_INDEX.get()?.faces.get(name)
+}
+
+/// How the font lists show `family`: by the font's own name in the app's language when it has one
+/// (`SimSun` is 宋体 in Chinese). Anything that isn't an installed family is shown as it is, and
+/// designs and settings always keep the name given here, so they read the same everywhere.
+pub(crate) fn shown_family(family: &str) -> &str {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(installed) = installed_family(family) {
+        return installed.name_in(solidcraft_ui_text::language());
+    }
+    family
 }
 
 /// Does the font search name a font file rather than filter the list?
@@ -856,18 +1035,14 @@ fn edit_params(app: &SolveApp, k: &Tx) -> Result<Value, String> {
         TextVerticalAlign::Middle => "middle",
         TextVerticalAlign::Bottom => "bottom",
     };
-    let bold = k.style.bold && (Document::font_parameter(&k.font).is_some() || font_has_bold_face(&k.font));
     let mut params = json!({
         "link": k.link, "at": [sent_x, sent_y], "height": sent_height,
-        "bold": bold, "italic": k.style.italic, "align": align,
+        "bold": k.style.bold, "italic": k.style.italic, "align": align,
         "vertical_align": vertical_align,
         "letter_spacing": letter_spacing, "line_spacing": line_spacing,
         "path": k.style.path.clone().unwrap_or_default(), "reverse": k.style.reverse,
     });
-    // `=` starts the words' expression; an untouched text keeps what it was, so a typed text that
-    // happens to start with `=` stays typed.
-    let untouched = k.text == k.initial_text;
-    match k.text.trim_start().strip_prefix(FORMULA).filter(|_| !untouched || k.initial_formula) {
+    match words_expression(k) {
         Some(e) => params["text_expression"] = json!(e.trim()),
         None => params["text"] = json!(k.text),
     }
@@ -1600,6 +1775,194 @@ mod tests {
         assert!(texts(&h).is_empty());
     }
 
+    /// The repository's second font, as a file path.
+    const SECOND_FONT: &str = concat!(env!("OUT_DIR"), "/package-inputs/assets/fonts/biz-udp-gothic/BIZUDPGothic-Regular.ttf");
+
+    fn set_font(h: &mut Harness, font: &str) {
+        match h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            Some(Kind::Text(k)) => k.font = font.into(),
+            _ => panic!("Edit Text is not open"),
+        }
+        h.frames(2);
+    }
+
+    /// The words, font and height of the active sketch's texts, in the order they were placed.
+    fn looks(h: &Harness) -> Vec<(String, Option<String>, f64)> {
+        let look = |source: &LinkSource| match source {
+            LinkSource::Text { text, font, height, .. } => (text.clone(), font.clone(), *height),
+            other => panic!("{other:?}"),
+        };
+        texts(h).iter().map(look).collect()
+    }
+
+    /// #36875: a new text starts with the font and height of the one placed before it, whatever
+    /// the zoom; Cancel and an edit of a text already there leave what is remembered alone.
+    #[test]
+    fn the_next_text_starts_with_the_font_and_height_used_last() {
+        let (mut h, _) = text_tool();
+        h.step(&json!({"click":{"sketch":[5,5]}})).unwrap();
+        h.frames(2);
+        let first = looks(&h);
+        assert_eq!(first[0].1, None, "the first text of a session is in the built-in font");
+        assert!((first[0].2 - 3.5).abs() > 0.1, "3.5 mm is not the height the view gives: {}", first[0].2);
+        replace(&mut h, "dialog:Height", "3.5");
+        set_font(&mut h, SECOND_FONT);
+        ok(&mut h);
+        assert!(!editing(&h.app));
+        // Another zoom would give another height.
+        h.app.cam.distance = 200.0;
+        h.frames(2);
+        let font = Some(SECOND_FONT.to_string());
+        h.step(&json!({"start":"sketch.text"})).unwrap();
+        h.step(&json!({"click":{"sketch":[-5,-5]}})).unwrap();
+        h.frames(2);
+        assert_eq!(looks(&h)[1], (PLACEHOLDER.to_string(), font.clone(), 3.5));
+        assert_eq!(tx(&h.app).font, SECOND_FONT, "the dialog shows it");
+        // A text that was cancelled was not used.
+        replace(&mut h, "dialog:Height", "9");
+        h.frames(2);
+        h.step(&json!({"widget":"Cancel"})).unwrap();
+        h.frames(2);
+        assert_eq!(looks(&h).len(), 1);
+        // Neither is an edit of a text already there.
+        let sid = h.app.session.active_sketch.unwrap();
+        let id = h.app.session.doc.sketch(sid).unwrap().curves[0].id.clone();
+        h.app.session.selection = vec![Sel::SketchCurve { id, sketch: None }];
+        h.app.start("sketch.edit_text");
+        h.frames(3);
+        replace(&mut h, "dialog:Height", "8");
+        ok(&mut h);
+        assert_eq!(looks(&h)[0].2, 8.0);
+        h.step(&json!({"start":"sketch.text"})).unwrap();
+        h.step(&json!({"click":{"sketch":[-5,-5]}})).unwrap();
+        h.frames(2);
+        assert_eq!(looks(&h)[1], (PLACEHOLDER.to_string(), font, 3.5));
+    }
+
+    /// #36875: a height that followed a parameter follows it in the next text too; where the
+    /// parameter or the font is missing (another design, a font uninstalled) the text is still
+    /// placed, with the size it had and the built-in font.
+    #[test]
+    fn a_remembered_font_or_parameter_that_is_gone_does_not_stop_the_next_text() {
+        let (mut h, _) = text_tool();
+        h.app.run("parameters.add", json!({"name":"LabelHeight","expression":"4 mm"})).unwrap();
+        h.step(&json!({"click":{"sketch":[5,5]}})).unwrap();
+        h.frames(2);
+        replace(&mut h, "dialog:Height", "LabelHeight");
+        ok(&mut h);
+        h.step(&json!({"start":"sketch.text"})).unwrap();
+        h.step(&json!({"click":{"sketch":[-5,-5]}})).unwrap();
+        h.frames(2);
+        assert!(matches!(&texts(&h)[1], LinkSource::Text { height, exprs, .. } if *height == 4.0 && exprs.height.as_deref() == Some("LabelHeight")));
+        h.step(&json!({"widget":"Cancel"})).unwrap();
+        h.frames(2);
+
+        h.app.last_text = Some(LastText { font: "No Such Font 36875".into(), height: 2.5, height_expr: Some("NoSuchParameter".into()) });
+        let undo = h.app.session.undo.len();
+        h.step(&json!({"start":"sketch.text"})).unwrap();
+        h.step(&json!({"click":{"sketch":[-5,-5]}})).unwrap();
+        h.frames(2);
+        assert!(editing(&h.app));
+        assert_eq!(looks(&h)[1], (PLACEHOLDER.to_string(), None, 2.5));
+        ok(&mut h);
+        assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+
+        // `Width - 1` is 11.7 mm in the design it came from and nothing in one drawn in inches:
+        // the size stays, and so does the font.
+        h.app.run("parameters.add", json!({"name":"Width","expression":"12.7 mm"})).unwrap();
+        h.app.run("document.units", json!({"units":"in"})).unwrap();
+        h.app.last_text = Some(LastText { font: SECOND_FONT.into(), height: 11.7, height_expr: Some("Width - 1".into()) });
+        h.step(&json!({"start":"sketch.text"})).unwrap();
+        h.step(&json!({"click":{"sketch":[-5,5]}})).unwrap();
+        h.frames(2);
+        assert_eq!(looks(&h)[2], (PLACEHOLDER.to_string(), Some(SECOND_FONT.to_string()), 11.7));
+
+        // A font that goes away after Apply does not come back with the dialog's other settings.
+        h.step(&json!({"text":"B"})).unwrap();
+        h.step(&json!({"click":{"handle":"dialog:apply"}})).unwrap();
+        h.frames(2);
+        let gone = "No Such Font 36875";
+        h.app.last_text = Some(LastText { font: gone.into(), height: 2.5, height_expr: None });
+        set_font(&mut h, gone);
+        h.step(&json!({"click":{"sketch":[-5,-8]}})).unwrap();
+        h.frames(2);
+        assert_eq!(tx(&h.app).font, "");
+        assert!(h.app.dialog.as_ref().unwrap().error.is_none());
+        assert_eq!((looks(&h)[3].0.as_str(), &looks(&h)[3].1), ("B", &None));
+    }
+
+    /// #36875: Apply keeps the text and the dialog, and the next click places another text with
+    /// the same settings, its words selected. Each text is an undo step of its own.
+    #[test]
+    fn apply_keeps_the_text_and_the_next_click_places_another() {
+        let (mut h, undo) = text_tool();
+        h.step(&json!({"click":{"sketch":[5,5]}})).unwrap();
+        h.step(&json!({"text":"12"})).unwrap();
+        replace(&mut h, "dialog:Height", "3");
+        replace(&mut h, "dialog:Angle", "30");
+        set_font(&mut h, SECOND_FONT);
+        assert!(h.widget("Done").is_some(), "a window with Apply ends the run with Done");
+        h.step(&json!({"click":{"handle":"dialog:apply"}})).unwrap();
+        h.frames(2);
+        assert!(waiting(&h.app) && placing(&h.app), "the dialog stays open and the next click places a text");
+        assert_eq!(texts(&h).len(), 1);
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+        assert!(!h.app.session.model.is_stale());
+
+        h.step(&json!({"click":{"sketch":[-5,-5]}})).unwrap();
+        h.frames(2);
+        assert!(editing(&h.app) && !waiting(&h.app) && h.app.tool.is_none());
+        let font = Some(SECOND_FONT.to_string());
+        assert_eq!(looks(&h)[1], ("12".to_string(), font.clone(), 3.0));
+        let place = |source: &LinkSource| match source {
+            LinkSource::Text { at, angle, .. } => (*at, angle.to_degrees()),
+            other => panic!("{other:?}"),
+        };
+        let (at, angle) = place(&texts(&h)[1]);
+        assert!(at.dist(cad_values::Vec2::new(-5.0, -5.0)) < 1e-9 && (angle - 30.0).abs() < 1e-9, "{at:?} {angle}");
+        // Typing replaces the words; Done keeps this one and closes.
+        h.step(&json!({"text":"1"})).unwrap();
+        h.frames(2);
+        ok(&mut h);
+        assert!(!editing(&h.app) && h.app.tool.is_none());
+        assert_eq!(looks(&h), [("12".to_string(), font.clone(), 3.0), ("1".to_string(), font.clone(), 3.0)]);
+        assert_eq!(h.app.session.undo.len(), undo + 2);
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(looks(&h), [("12".to_string(), font, 3.0)]);
+    }
+
+    /// #36875: after Apply, Esc, Cancel or another tool ends the run: the dialog and the Text tool
+    /// go together and the texts applied stay. Cancel on the next text takes only that one away.
+    #[test]
+    fn ending_after_apply_keeps_the_applied_text() {
+        for end in ["Escape", "Enter", "Cancel", "tool", "place"] {
+            let (mut h, undo) = text_tool();
+            h.step(&json!({"click":{"sketch":[5,5]}})).unwrap();
+            h.step(&json!({"text":"A"})).unwrap();
+            h.frames(2);
+            h.step(&json!({"click":{"handle":"dialog:apply"}})).unwrap();
+            h.frames(2);
+            assert!(waiting(&h.app), "{end}");
+            match end {
+                "Escape" | "Enter" => h.step(&json!({"key":end})).unwrap(),
+                "Cancel" => h.step(&json!({"widget":"Cancel"})).unwrap(),
+                "tool" => h.app.start("sketch.line"),
+                _ => {
+                    h.step(&json!({"click":{"sketch":[-5,-5]}})).unwrap();
+                    h.frames(2);
+                    assert_eq!(texts(&h).len(), 2);
+                    h.step(&json!({"widget":"Cancel"})).unwrap();
+                }
+            }
+            h.frames(3);
+            assert!(!editing(&h.app), "{end}: the dialog is closed");
+            assert_eq!(h.app.tool.as_ref().map(|t| t.cmd), (end == "tool").then_some("sketch.line"), "{end}");
+            assert!(matches!(texts(&h).as_slice(), [LinkSource::Text { text, .. }] if text == "A"), "{end}");
+            assert_eq!(h.app.session.undo.len(), undo + 1, "{end}");
+            assert!(h.app.session.active_sketch.is_some(), "{end}: the sketch stays open");
+        }
+    }
+
     #[test]
     fn cancelling_a_placed_text_takes_it_away_with_its_history() {
         let (mut h, undo) = text_tool();
@@ -1977,21 +2340,18 @@ mod tests {
         assert_eq!(tx(&h.app).values[5], "1.25");
     }
 
-    /// #9940: built-in font has no bold face; Bold toggle is disabled so clicking it
-    /// does not set bold or trigger errors, and alignment and other options succeed.
+    /// #5004: the built-in font has no bold face, and Bold makes its letters heavier.
     #[test]
-    fn bold_in_a_font_without_a_bold_face_is_disabled() {
+    fn bold_in_a_font_without_a_bold_face_is_drawn_heavier() {
         let (mut h, link, _) = setup();
         let before = (h.app.session.doc.to_json(), h.app.session.undo.len());
         h.app.start("sketch.edit_text");
         h.frames(3);
-        assert!(!font_has_bold_face(&tx(&h.app).font));
         assert!(!tx(&h.app).style.bold);
-        // Clicking disabled bold does not toggle it, preview stays clean without errors.
         h.step(&json!({"click":{"handle":"dialog:Bold"}})).unwrap();
         h.frames(2);
-        assert!(!tx(&h.app).style.bold);
-        assert!(!style_of(&h, &link).bold);
+        assert!(tx(&h.app).style.bold);
+        assert!(style_of(&h, &link).bold, "the preview is bold");
         assert!(h.app.dialog.as_ref().unwrap().error.is_none());
         // Changing alignment succeeds without error.
         h.step(&json!({"click":{"handle":"dialog:Align center"}})).unwrap();
@@ -1999,7 +2359,8 @@ mod tests {
         assert_eq!(tx(&h.app).style.align, TextAlign::Center);
         ok(&mut h);
         assert!(!editing(&h.app));
-        assert_eq!(style_of(&h, &link).align, TextAlign::Center);
+        let style = style_of(&h, &link);
+        assert!(style.bold && style.align == TextAlign::Center, "{style:?}");
         assert_eq!(h.app.session.undo.len(), before.1 + 1);
     }
 
@@ -2055,5 +2416,62 @@ mod tests {
         let sk = h.app.session.doc.sketch(sid).unwrap();
         assert!(matches!(&sk.link(&link).unwrap().source, LinkSource::Text { text, font: None, .. } if text == "नमस्ते"));
         assert!(!h.app.session.world_state().unwrap().sketch(sid).unwrap().profiles.is_empty());
+    }
+
+    /// #33849: Edit Text names a character the font lacks while it is typed, not only the command's warning.
+    #[test]
+    fn edit_text_names_the_characters_the_font_lacks() {
+        let (mut h, link, _) = setup();
+        h.app.start("sketch.edit_text");
+        h.frames(3);
+        // Which installed fonts have it is this computer's: any of the three messages names the character.
+        let shown = |h: &Harness| {
+            let missing = solidcraft_engine::sketch::sketch_text_missing_characters(None, "A\u{2161}", false, false)?;
+            h.widget(missing_characters_rows(&missing).first()?)
+        };
+        let named = |h: &mut Harness| {
+            (0..200).any(|_| {
+                h.frames(1);
+                shown(h).is_some() || {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    false
+                }
+            })
+        };
+        assert!(shown(&h).is_none(), "nothing is missing from the text yet");
+        replace(&mut h, "dialog:Text", "A\u{2161}");
+        assert!(named(&mut h), "the row under the font names the character");
+        replace(&mut h, "dialog:Text", "AB");
+        h.frames(3);
+        assert!(shown(&h).is_none(), "the row goes away with the character");
+        ok(&mut h);
+        assert_eq!(words_of(&h, &link), "AB");
+
+        // Saved words that start with `=` are words, not an expression, until they are edited.
+        h.app.run("sketch.edit_text", json!({"link": link, "text": "=\u{2161}"})).unwrap();
+        select_text(&mut h, &link);
+        h.app.start("sketch.edit_text");
+        assert!(named(&mut h), "the row names a character of saved words that start with =");
+        replace(&mut h, "dialog:Text", "='\u{2161}'");
+        h.frames(3);
+        assert!(shown(&h).is_none(), "an expression isn't the words it makes");
+    }
+
+    #[test]
+    fn the_missing_characters_row_names_each_font_with_what_it_has() {
+        crate::i18n::install();
+        let note = |fonts| missing_characters_rows(&MissingCharacters { characters: vec!['▶', 'Ⅱ'], more: false, fonts });
+        assert_eq!(note(None), ["This font lacks ▶ Ⅱ"]);
+        assert_eq!(note(Some(Vec::new())), ["This font lacks ▶ Ⅱ. No installed font was found with it; choose a font file"]);
+        assert_eq!(note(Some(vec![("Arrows".into(), vec!['▶', 'Ⅱ'])])), ["This font lacks ▶ Ⅱ. Found in: Arrows"]);
+        let two = note(Some(vec![("Arrows".into(), vec!['▶']), ("Numerals".into(), vec!['Ⅱ'])]));
+        assert_eq!(two, ["This font lacks ▶ Ⅱ. Found in: Arrows (▶), Numerals (Ⅱ)"]);
+        // What no font has is said apart from what one has.
+        assert_eq!(
+            note(Some(vec![("Arrows".into(), vec!['▶'])])),
+            ["This font lacks ▶. Found in: Arrows", "This font lacks Ⅱ. No installed font was found with it; choose a font file"]
+        );
+        let space = MissingCharacters { characters: vec![' ', '▶'], more: true, fonts: None };
+        assert_eq!(missing_characters_rows(&space), ["This font lacks U+0020 ▶ …"]);
     }
 }

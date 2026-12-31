@@ -1,6 +1,7 @@
 //! The largest size of a blend that builds, searched by building candidates
 //! ([`largest_that_fits`]): for an application's "reduce to fit", whose blend refuses a size as
-//! too large and names, where it can, the largest it estimates fits.
+//! too large and names, where it can, the largest it estimates fits. [`largest_that_serves`] also
+//! asks something of the body it returns (that it can be measured).
 //!
 //! The application builds each candidate and says how it failed ([`FitRefusal`]); this module
 //! holds the grid, the order of the candidates and the budget. It reads no clock, so the size
@@ -114,6 +115,33 @@ pub fn largest_that_fits<B, E>(
     budget: usize,
     blend: impl Fn(f64) -> Result<B, E>,
     refusal: impl Fn(&E) -> FitRefusal,
+) -> Result<FitSearch<B, E>, E> {
+    largest_that_serves(size, hint, budget, blend, refusal, |_| Ok(true))
+}
+
+/// [`largest_that_fits`], whose body must also serve (`serves`: SolidCraft asks that it can be
+/// measured, tangency-labs/solidcraft#38667). A size that builds a body that does not serve
+/// failed, as one whose blend failed; it says nothing of the sizes under it, so it is not a
+/// refusal as too large either.
+///
+/// Only a body the search is about to return is asked, so a search whose largest size serves
+/// asks once and builds nothing more. Where that one does not serve, the search goes down from it
+/// 1, 2, 4, ... steps at a time (at most half way to 0) until a size builds and serves, then
+/// bisects between that and the least size known not to: a size a few steps under the largest is
+/// found in about twice the logarithm of that distance. What it spends counts towards `budget`.
+/// Where no size it tries serves, or the budget is spent, the largest that builds is found, as
+/// [`largest_that_fits`] finds it: a body that does not serve is still the blend asked for.
+///
+/// # Errors
+/// The failure of the first candidate `refusal` calls [`FitRefusal::Stop`]; those of `serves`
+/// (a cancelled evaluation).
+pub fn largest_that_serves<B, E>(
+    size: f64,
+    hint: Option<f64>,
+    budget: usize,
+    blend: impl Fn(f64) -> Result<B, E>,
+    refusal: impl Fn(&E) -> FitRefusal,
+    serves: impl Fn(&B) -> Result<bool, E>,
 ) -> Result<FitSearch<B, E>, E> {
     if !(size.is_finite() && size > 1e-6) {
         return Ok(FitSearch {
@@ -234,15 +262,44 @@ pub fn largest_that_fits<B, E>(
             }
         }
     }
-    let found = best.map(|b| (lo as f64 * q, b));
-    let smallest_refused = if found.is_some() {
-        None
-    } else {
-        smallest_refused
+    let Some(built) = best else {
+        return Ok(FitSearch {
+            found: None,
+            smallest_refused,
+            tried,
+        });
     };
+    let mut found = (lo as f64 * q, built);
+    if !serves(&found.1)? {
+        // Sizes n·q again: `over` does not serve, `under` does once `served` (0 before).
+        let (mut over, mut under, mut served) = (lo, 0u64, false);
+        let mut step = 1u64;
+        while over - under > 1 && tried < budget {
+            let n = if served {
+                under + (over - under) / 2
+            } else {
+                let n = over.saturating_sub(step).max(over / 2);
+                step = step.saturating_mul(2);
+                n
+            };
+            tried += 1;
+            let body = match blend(n as f64 * q) {
+                Ok(b) => serves(&b)?.then_some(b),
+                Err(e) if refusal(&e) == FitRefusal::Stop => return Err(e),
+                Err(_) => None,
+            };
+            match body {
+                Some(b) => {
+                    found = (n as f64 * q, b);
+                    (under, served) = (n, true);
+                }
+                None => over = n,
+            }
+        }
+    }
     Ok(FitSearch {
-        found,
-        smallest_refused,
+        found: Some(found),
+        smallest_refused: None,
         tried,
     })
 }

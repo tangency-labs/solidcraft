@@ -32,12 +32,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("import")
         .contract(&MESH_CONVERT_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("body?: mesh body name (default: the selected mesh body); tolerance?: length expression (default 0.05 mm); method?: standard (default) or reconstruct (the mesh painted into faces, each fitted a plane, cylinder, cone, sphere or torus; others stay facets); repair?: bool (default false: repair the mesh first without moving it, filling holes over their own corners, putting doubled, flipped and stray facets right and leaving edges of more than two triangles with two; refused, naming the edges left, when it cannot close the mesh, before either method): rebuild a closed mesh as an editable solid — supported straight-extrusion parts and planar shoulders as planar and cylindrical faces, other closed meshes as the faceted solid their triangles describe — with a parametric timeline feature in the mesh body's owning component (the active component must be that component or an ancestor; otherwise activate the named component first); the active component is unchanged; for meshes over the conversion triangle limit, run Reduce Mesh (mesh.reduce) on the source and convert the reduced copy; name?"),
+        .params("body?: mesh body name (default: the selected mesh body); tolerance?: length expression (default 0.05 mm); method?: standard (default) or reconstruct (the mesh painted into faces, each fitted a plane, cylinder, cone, sphere or torus; others stay facets); repair?: bool (default false: repair the mesh first without moving it, filling holes over their own corners, putting doubled, flipped and stray facets right and leaving edges of more than two triangles with two; refused, naming the edges left, when it cannot close the mesh, before either method); replace_source?: bool (default true: the solid takes the mesh body's place and name; false keeps the mesh and adds the solid beside it as `<mesh> Solid`): rebuild a closed mesh as an editable solid — supported straight-extrusion parts and planar shoulders as planar and cylindrical faces, other closed meshes as the faceted solid their triangles describe — with a parametric timeline feature in the mesh body's owning component (the active component must be that component or an ancestor; otherwise activate the named component first); the active component is unchanged; for meshes over the conversion triangle limit, run Reduce Mesh (mesh.reduce) on the source and convert the reduced mesh; name?"),
     CommandSpec::new("mesh.reduce", "Reduce Mesh", crate::checked!("mesh.reduce", reduce))
         .icon("mesh_reduce")
         .contract(&MESH_REDUCE_CONTRACT)
         .output(output_schema_for::<MeshReduceResult>)
-        .params("body?: mesh body name (default: selected body); exactly one of triangle_count: positive integer or percentage: retained percent strictly between 0 and 100; name?: feature name. Creates a separate mesh in the source component, preserving the original. Reports actual triangle count and warns when the target cannot be reached."),
+        .params("body?: mesh body name (default: selected body); exactly one of triangle_count: positive integer or percentage: retained percent strictly between 0 and 100; replace_source?: bool (default false); name?: feature name. Creates a separate mesh in the source component, preserving the original; with replace_source it takes the source body's place and name instead (its placement and component stay) and the source stays in the timeline only. Reports actual triangle count and warns when the target cannot be reached."),
     CommandSpec::new("mesh.section_stack", "Section Stack", crate::checked!("mesh.section_stack", section_stack))
         .icon("fit_section")
         .enabled(not_in_sketch)
@@ -482,10 +482,26 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     let active_component = std::mem::replace(&mut s.active_component, owner);
     let active_occurrence_path = s.active_occurrence_path.take();
     let repair = bool_(p, "repair").unwrap_or(false);
-    let result = add_feature(s, p, FeatureKind::MeshConvert { body: body.into(), tolerance, method, repair, parts_apart: false });
+    let keep_mesh = !bool_(p, "replace_source").unwrap_or(true);
+    let result = add_feature(
+        s,
+        p,
+        FeatureKind::MeshConvert { body: body.clone().into(), tolerance, method, repair, keep_mesh, named_by_inputs: true, parts_apart: false },
+    );
     s.active_component = active_component;
     s.active_occurrence_path = active_occurrence_path;
-    result
+    let result = result?;
+    if keep_mesh {
+        carry_to_copy(s, &result, &body);
+    }
+    Ok(result)
+}
+
+/// A solid or a reduced mesh made beside its source is made of what the source is and looks like it.
+fn carry_to_copy(s: &mut Session, reply: &Value, source: &str) {
+    let made = reply.get("created_bodies").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+    let copies: Vec<(String, String)> = made.map(|copy| (copy.to_string(), source.to_string())).collect();
+    super::features::carry_looks(s, &copies);
 }
 
 fn reduce(s: &mut Session, p: &Value) -> Result<Value> {
@@ -525,15 +541,24 @@ fn reduce(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let active_component = std::mem::replace(&mut s.active_component, owner);
     let active_occurrence_path = s.active_occurrence_path.take();
-    let result = add_feature(s, p, FeatureKind::MeshReduce { body: body.into(), triangle_count, percentage });
+    let replace_source = bool_(p, "replace_source").unwrap_or(false);
+    let result = add_feature(s, p, FeatureKind::MeshReduce { body: body.clone().into(), triangle_count, percentage, replace_source });
     s.active_component = active_component;
     s.active_occurrence_path = active_occurrence_path;
     let mut result = result?;
-    let name = result["created_bodies"]
-        .as_array()
-        .and_then(|names| names.first())
-        .and_then(Value::as_str)
-        .ok_or_else(|| bad(cmd, "reduction did not create a body"))?;
+    if !replace_source {
+        carry_to_copy(s, &result, &body);
+    }
+    // A reduction that replaces its source keeps the source's name and creates no body.
+    let name = if replace_source {
+        body.as_str()
+    } else {
+        result["created_bodies"]
+            .as_array()
+            .and_then(|names| names.first())
+            .and_then(Value::as_str)
+            .ok_or_else(|| bad(cmd, "reduction did not create a body"))?
+    };
     let achieved = s
         .model
         .state()
@@ -551,6 +576,7 @@ fn reduce(s: &mut Session, p: &Value) -> Result<Value> {
 /// facets (the faces its triangles are grouped in) are its faces. `None` for a B-rep body, whose
 /// faces are found on its exact geometry, or a mesh with no triangle.
 pub(crate) fn nearest_facet(b: &solidcraft_doc::ModelBody, p: cad_values::Vec3) -> Option<(u32, f64)> {
+    use solidcraft_geom::prelude::*;
     if !b.body.is_mesh() {
         return None;
     }
@@ -558,7 +584,7 @@ pub(crate) fn nearest_facet(b: &solidcraft_doc::ModelBody, p: cad_values::Vec3) 
     let mut near: Option<(u32, f64)> = None;
     for (t, f) in m.triangles.iter().zip(&m.tri_face) {
         let Some([a, bb, c]) = m.tri(t) else { continue };
-        let d = point_triangle_dist(p, a, bb, c);
+        let d = cad_geom::simplify::closest_on_triangle(p, a, bb, c).dist(p);
         if near.is_none_or(|(_, nd)| d < nd) {
             near = Some((*f, d));
         }
@@ -592,15 +618,10 @@ pub(crate) fn facet_edges(b: &solidcraft_doc::ModelBody, facet: u32) -> Vec<Vec<
     cad_geom::retained_triangle::mesh_facet_edges(&b.mesh(), facet)
 }
 
-/// The distance from `p` to the triangle abc (to its nearest side for a degenerate one: infinite).
-pub(crate) fn point_triangle_dist(p: cad_values::Vec3, a: cad_values::Vec3, b: cad_values::Vec3, c: cad_values::Vec3) -> f64 {
-    use solidcraft_geom::prelude::*;
-    let n = (b - a).cross(c - a);
-    let Some(nn) = n.normalized() else { return f64::INFINITY };
-    let h = (p - a).dot(nn);
-    let q = p - nn * h;
-    let inside = [(a, b), (b, c), (c, a)].iter().all(|(u, v)| (*v - *u).cross(q - *u).dot(n) >= -1e-12);
-    if inside { h.abs() } else { [(a, b), (b, c), (c, a)].iter().map(|(u, v)| p.dist_to_segment(*u, *v)).fold(f64::INFINITY, f64::min) }
+/// A mesh body's own triangles, which are its surface, for comparing it with another body
+/// (`inspect.compare`). `None` for a B-rep body, which the comparison reads on its exact faces.
+pub(crate) fn own_triangles(b: &solidcraft_doc::ModelBody) -> Option<std::sync::Arc<solidcraft_geom::Mesh>> {
+    b.body.is_mesh().then(|| b.mesh())
 }
 
 #[cfg(test)]

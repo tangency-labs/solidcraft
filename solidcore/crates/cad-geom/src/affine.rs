@@ -50,6 +50,19 @@ pub const fn translation_of(d: [f64; 3]) -> Matrix {
     m
 }
 
+/// The map that takes the X, Y and Z axes to `axes`, in that order, and the origin to `origin`,
+/// whatever their numbers.
+#[must_use]
+#[inline]
+pub const fn from_axes([x, y, z]: [[f64; 3]; 3], origin: [f64; 3]) -> Matrix {
+    [
+        [x[0], x[1], x[2], 0.0],
+        [y[0], y[1], y[2], 0.0],
+        [z[0], z[1], z[2], 0.0],
+        [origin[0], origin[1], origin[2], 1.0],
+    ]
+}
+
 /// The translation by `by`.
 ///
 /// # Errors
@@ -212,6 +225,15 @@ pub fn turned_about_axis(
         && still(q)
         && (apart(off_from, pf) - apart(off_to, pf)).abs() <= tol
         && (apart(off_from, qf) - apart(off_to, qf)).abs() <= tol
+}
+
+/// Whether `to` leaves the point `at` of a body's own frame where `from` puts it, within `tol`: a
+/// ball about that point fills the same space under both rigid placements, however it is turned.
+/// `false` for a number that is not finite.
+#[must_use]
+pub fn turned_about_point(from: &Matrix, to: &Matrix, at: [f64; 3], tol: f64) -> bool {
+    tol.is_finite()
+        && vector::length(vector::sub(apply_point(from, at), apply_point(to, at))) <= tol
 }
 
 /// Whether every coordinate is finite.
@@ -1275,6 +1297,47 @@ pub fn canonical_pose_matrix(min: [f64; 3], max: [f64; 3], flip_z: bool) -> [[f6
     ]
 }
 
+/// Cofactor-scaled inverse-transpose of the linear 3×3 map given by `columns` (up to positive
+/// scale), in row-vector convention so [`apply_point`] transforms a surface normal consistently
+/// with the linear map `p ↦ p.x * columns[0] + p.y * columns[1] + p.z * columns[2]`.
+///
+/// Uses per-column normalization so extreme aspect ratios and tiny mirrored scales never overflow
+/// or underflow. Returns the zero matrix for non-finite or singular inputs.
+#[must_use]
+pub fn normal_matrix(columns: [[f64; 3]; 3]) -> Matrix {
+    let zero = [[0.0; 4]; 4];
+    let [c0, c1, c2] = columns;
+    if !finite3(c0) || !finite3(c1) || !finite3(c2) {
+        return zero;
+    }
+    let (s0, s1, s2) = (
+        vector::max_dimension(c0),
+        vector::max_dimension(c1),
+        vector::max_dimension(c2),
+    );
+    if s0 == 0.0 || s1 == 0.0 || s2 == 0.0 {
+        return zero;
+    }
+    let c0 = c0.map(|v| v / s0);
+    let c1 = c1.map(|v| v / s1);
+    let c2 = c2.map(|v| v / s2);
+    let tp = vector::triple_product(c0, c1, c2);
+    if !tp.is_finite() || tp == 0.0 {
+        return zero;
+    }
+    let s = tp.signum();
+    let s_min = s0.min(s1).min(s2);
+    let r0 = vector::scaled(vector::cross(c1, c2), s * (s_min / s0));
+    let r1 = vector::scaled(vector::cross(c2, c0), s * (s_min / s1));
+    let r2 = vector::scaled(vector::cross(c0, c1), s * (s_min / s2));
+    [
+        [r0[0], r0[1], r0[2], 0.0],
+        [r1[0], r1[1], r1[2], 0.0],
+        [r2[0], r2[1], r2[2], 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
 #[cfg(test)]
 mod eased_pose_tests {
     use super::*;
@@ -1406,6 +1469,28 @@ mod turned_about_axis_tests {
         ));
     }
 
+    /// Any turn about a point leaves it where it was, whatever its axis; a turn about another point
+    /// and a shift move it, and a number that is not finite is no answer.
+    #[test]
+    fn only_a_turn_about_the_point_keeps_it() {
+        let at = [5.0, -2.0, 1.0];
+        for dir in [[0.0, 0.0, 1.0], [1.0, -2.0, 0.5]] {
+            let about_point = rotation(at, dir, 2.0);
+            let about_origin = rotation([0.0; 3], dir, 2.0);
+            assert!(about_point.is_ok_and(|m| turned_about_point(&IDENTITY, &m, at, 1e-12)));
+            assert!(about_origin.is_ok_and(|m| !turned_about_point(&IDENTITY, &m, at, 1e-3)));
+        }
+        let shifted = translation([0.01, 0.0, 0.0]);
+        assert!(shifted.is_ok_and(|m| !turned_about_point(&IDENTITY, &m, at, 1e-3)));
+        assert!(!turned_about_point(
+            &IDENTITY,
+            &IDENTITY,
+            [f64::NAN; 3],
+            1e-3
+        ));
+        assert!(!turned_about_point(&IDENTITY, &IDENTITY, at, f64::INFINITY));
+    }
+
     /// Both placements may move the body: only how the second differs from the first counts.
     #[test]
     fn a_common_placement_cancels() {
@@ -1454,5 +1539,23 @@ mod turned_about_axis_tests {
         assert!(cone_meridian([0.0, 0.0, 1.0], 0.0, [1.0, 0.0, 0.0], 1e-9).is_none());
         let reach = bounds_reach([0.0; 3], [0.0; 3], [3.0, 4.0, 0.0]).unwrap();
         assert!((reach - 5.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn normal_matrix_handles_anisotropic_reflection_and_singular() {
+        let nm = normal_matrix([[2.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+        let n = vector::unit(apply_point(&nm, [1.0, 1.0, 0.0])).unwrap();
+        let want = vector::unit([0.5, 1.0, 0.0]).unwrap();
+        assert!(vector::length_squared(vector::sub(n, want)) < 1e-24);
+
+        let reflected = normal_matrix([[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+        let nr = vector::unit(apply_point(&reflected, [1.0, 0.0, 0.0])).unwrap();
+        assert!(vector::length_squared(vector::sub(nr, [-1.0, 0.0, 0.0])) < 1e-24);
+
+        assert_eq!(normal_matrix([[0.0; 3]; 3]), [[0.0; 4]; 4]);
+        assert_eq!(
+            normal_matrix([[f64::NAN, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]),
+            [[0.0; 4]; 4]
+        );
     }
 }

@@ -1,1 +1,0 @@
-make: a profile is refused as having no area only at or under the square of the kernel's zone tolerance, not under a fixed 1e-9 mm², so a profile twice the tolerance across goes on to the build (#32258)
