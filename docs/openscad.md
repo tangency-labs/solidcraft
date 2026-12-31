@@ -28,7 +28,8 @@ OpenSCAD has no sketch constraints, so the export finds out what the sketch's le
 it solves the sketch again with each of them changed. In an extruded profile of straight lines and
 whole circles, corners and centres that move by the dimension, or by whole halves of it, are written
 with it (`square([d1, d2])`). Everything else stays a number at the value it has now: a corner an
-angle places, an outline with arcs or splines, a sketch with free corners or with geometry projected
+angle places, a dimension whose parameter also sets an angle, a point or a pattern of the sketch, or
+another dimension that corners do not go straight with, an outline with arcs or splines, a sketch with free corners or with geometry projected
 from the model, and the profile of a revolve. A circle with a radius or
 diameter dimension keeps the dimension. A dimension whose expression OpenSCAD cannot work out
 (`sinh(n) * wall`, a point's coordinate) is written as the number it has now, and does not follow its

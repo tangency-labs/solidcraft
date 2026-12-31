@@ -1103,6 +1103,43 @@ fn a_sketch_follows_its_dimensions_or_stays_numbers() {
     assert!(text.contains("[0, 0], [40, 0], [40, 23.094010768]"), "{text}");
 }
 
+/// A width stays a number where its parameter turns a side too, read by the angle itself, by the dimension's own
+/// name or through another parameter: at 45 degrees the height is as large as the width, and at no other width.
+/// So does a width whose parameter also sets a slanted side, which the corner bends with.
+#[test]
+fn a_length_whose_parameter_sets_more_than_it_stays_a_number() {
+    let turned = |width: &str| format!("45 deg + ({width} / 1 mm - 40) * 1 deg");
+    for angle in [Some(turned("wide")), Some("tilt".to_string()), None] {
+        let mut s = crate::session();
+        run(&mut s, "parameters.add", json!({"name": "wide", "expression": "40 mm"}));
+        run(&mut s, "parameters.add", json!({"name": "tilt", "expression": turned("wide")}));
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 40]], "closed": true}));
+        run(&mut s, "sketch.constraint.coincident", json!({"a": "l1.start", "b": "origin"}));
+        run(&mut s, "sketch.constraint.horizontal", json!({"line": "l1"}));
+        run(&mut s, "sketch.constraint.vertical", json!({"line": "l2"}));
+        let width = run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": "wide"}));
+        let angle = angle.unwrap_or_else(|| turned(width["param"].as_str().unwrap()));
+        run(&mut s, "sketch.dimension", json!({"entities": ["l1", "l3"], "type": "angle", "value": angle}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Sketch1", "distance": 5}));
+        let (text, _) = written(&mut s, "turned");
+        assert!(text.contains("[0, 0], [40, 0], [40, 40]"), "the angle is {angle}:\n{text}");
+    }
+
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "wide", "expression": "40 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [70, 40]], "closed": true}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "l1.start", "b": "origin"}));
+    run(&mut s, "sketch.constraint.horizontal", json!({"line": "l1"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": "wide"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": "wide + 10 mm"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l2.start", "l2.end"], "type": "horizontal", "value": 30}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Sketch1", "distance": 5}));
+    let (text, _) = written(&mut s, "slanted");
+    assert!(text.contains("[0, 0], [40, 0], [70, 40]"), "{text}");
+}
+
 /// The bore of a ring is as large as a circle beside it by a constraint: it follows that circle's
 /// dimension, though the ring's outer circle has the same middle, and the outer one its own.
 #[test]

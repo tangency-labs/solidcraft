@@ -193,13 +193,19 @@ impl FeatureKind {
         });
         inputs.extend(placement);
         if let FeatureKind::Sketch { sketch, .. } = self {
-            inputs.extend(sketch.patterns.iter().filter_map(|p| p.count_expression.as_deref()));
-            inputs.extend(sketch.patterns.iter().flat_map(|p| p.expressions.values().map(String::as_str)));
-            inputs.extend(sketch.patterns.iter().flat_map(|p| p.kind.row_expressions().map(String::as_str)));
-            inputs.extend(sketch.groups.iter().flat_map(|g| g.patterns.iter()).flat_map(|gp| gp.expressions().map(String::as_str)));
+            inputs.extend(pattern_expressions(sketch));
         }
         inputs
     }
+}
+
+/// Every expression of the patterns in a sketch: their counts, spacings, angles and extents.
+pub(crate) fn pattern_expressions(sketch: &solidcraft_sketch::Sketch) -> Vec<&str> {
+    let mut all: Vec<&str> = sketch.patterns.iter().filter_map(|p| p.count_expression.as_deref()).collect();
+    all.extend(sketch.patterns.iter().flat_map(|p| p.expressions.values().map(String::as_str)));
+    all.extend(sketch.patterns.iter().flat_map(|p| p.kind.row_expressions().map(String::as_str)));
+    all.extend(sketch.groups.iter().flat_map(|g| g.patterns.iter()).flat_map(|gp| gp.expressions().map(String::as_str)));
+    all
 }
 
 /// Metadata for a named driven sketch dimension exposed as a read-only parameter (#14426).

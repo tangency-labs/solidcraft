@@ -191,6 +191,8 @@ struct Writer<'a> {
     bare: expr::Defaults,
     /// The parameters: their values and what stands for them.
     known: BTreeMap<String, (Value, Scad)>,
+    /// The parameters as the design has them: the expression of each name.
+    written: BTreeMap<&'a str, &'a str>,
     /// The parameters each variable is made of, itself among them, and those each module of code
     /// reads, by their places in the file. A module of facets reads none: it follows nothing.
     variables: BTreeMap<String, BTreeSet<usize>>,
@@ -224,6 +226,7 @@ pub fn write_openscad(doc: &Document, model: &Model, only: &[String]) -> Result<
         doc,
         bare: expr::Defaults { len: doc.evaluation_values().get(DESIGN_LEN).map_or(1.0, |v| v.v), ..expr::Defaults::default() },
         known: BTreeMap::new(),
+        written: doc.params.iter().map(|p| (p.name.as_str(), p.expr.as_str())).collect(),
         variables: BTreeMap::new(),
         reads: BTreeMap::new(),
         modules: Vec::new(),
@@ -507,7 +510,37 @@ fn whole_circle(l: &Loop2) -> Option<(Vec2, f64)> {
     csg::whole_circle(l.segs.iter().map(arc).collect::<Option<Vec<_>>>()?)
 }
 
+/// Those of the lengths `names` whose parameters set nothing else in the sketch: nothing that reads `others`, and no
+/// length that is not among them. `behind` holds the parameters behind each length of the sketch.
+fn alone<'n>(mut names: BTreeSet<&'n String>, behind: &BTreeMap<&'n String, BTreeSet<String>>, others: &BTreeSet<String>) -> BTreeSet<&'n String> {
+    let mut others = others.clone();
+    others.extend(behind.iter().filter(|(name, _)| !names.contains(*name)).flat_map(|(_, reads)| reads.iter().cloned()));
+    loop {
+        let shared: Vec<&String> = names.iter().copied().filter(|name| behind.get(name).is_some_and(|reads| !reads.is_disjoint(&others))).collect();
+        if shared.is_empty() {
+            return names;
+        }
+        for name in shared {
+            names.remove(name);
+            others.extend(behind.get(name).into_iter().flatten().cloned());
+        }
+    }
+}
+
 impl Writer<'_> {
+    /// The names that these expressions read, directly or through the parameters they name.
+    fn read_by<'e>(&self, expressions: impl IntoIterator<Item = &'e str>) -> BTreeSet<String> {
+        let mut found = BTreeSet::new();
+        let mut next: Vec<String> = expressions.into_iter().flat_map(expr::references).collect();
+        while let Some(name) = next.pop() {
+            let more = self.written.get(name.as_str()).map(|e| expr::references(e)).unwrap_or_default();
+            if found.insert(name) {
+                next.extend(more);
+            }
+        }
+        found
+    }
+
     /// The parameters as assignments, each after those it reads, with the names in it. Each
     /// expression is searched for names once, and each parameter written once.
     fn parameters(&mut self) -> Result<Vec<(String, String)>> {
@@ -973,16 +1006,17 @@ impl Writer<'_> {
                 marks.push((at, points, circle));
             }
         }
-        let mut names: BTreeSet<&String> = BTreeSet::new();
+        // A trial changes one length alone. Where its parameter also sets something that no trial changes (an angle, a
+        // point, a pattern), more moves with the parameter than the trial shows, so that length stays a number.
+        let lengths = sketch.constraints.iter().filter(|c| !c.driven && !c.kind.is_angle()).filter_map(|c| c.param.as_ref());
+        let behind: BTreeMap<&String, BTreeSet<String>> = lengths.clone().map(|name| (name, self.read_by([name.as_str()]))).collect();
+        let angles = sketch.constraints.iter().filter(|c| !c.driven && c.kind.is_angle()).filter_map(|c| c.param.as_deref());
+        let points = sketch.points.iter().filter_map(|p| p.exprs.as_deref()).flat_map(|e| e.list());
+        let placed = points.chain(sketch.equations.iter().flat_map(|e| e.list())).map(|(_, e)| e.as_str());
+        let others = self.read_by(angles.chain(placed).chain(crate::params::pattern_expressions(sketch)));
         let length = |name: &String| vals.get(name).filter(|v| v.kind() == Some(Kind::Length) && v.v.abs() > 1e-6).map(|v| v.v);
-        let tried: Vec<(&String, f64)> = sketch
-            .constraints
-            .iter()
-            .filter(|c| !c.driven && !c.kind.is_angle())
-            .filter_map(|c| c.param.as_ref())
-            .filter(|name| self.known.contains_key(*name) && names.insert(name))
-            .filter_map(|name| Some((name, length(name)?)))
-            .collect();
+        let mut names = alone(lengths.clone().filter(|&name| self.known.contains_key(name) && length(name).is_some()).collect(), &behind, &others);
+        let tried: Vec<(&String, f64)> = lengths.filter(|&name| names.remove(name)).filter_map(|name| Some((name, length(name)?))).collect();
         if tried.is_empty() || tried.len() > DIMENSIONS_TRIED {
             return Ok(Places::default());
         }
@@ -1013,15 +1047,23 @@ impl Writer<'_> {
         };
         let Some(now) = read(sketch) else { return Ok(Places::default()) };
         let mut kept: Vec<(&String, f64, Vec<[f64; 3]>)> = Vec::new();
+        // The lengths that corners go straight with, those that move none of them included.
+        let mut straight: BTreeSet<&String> = BTreeSet::new();
         for (name, value) in tried {
             let far = step_of(0.25, value);
             let (Some(more), Some(less)) = (with(&[(name, 1.0 + far)])?, with(&[(name, 0.8)])?) else { continue };
             let halves = csg::halves_moved(&now, &more, far * value);
             let lands = |to: &[[f64; 3]], by: f64| csg::all_near(&csg::moved_by_halves(&now, &[(&halves, by * value)]), to, 1e-6);
-            if lands(&more, far) && lands(&less, -0.2) && halves.iter().flatten().any(|h| *h != 0.0) {
-                kept.push((name, value, halves));
+            if lands(&more, far) && lands(&less, -0.2) {
+                straight.insert(name);
+                if halves.iter().flatten().any(|h| *h != 0.0) {
+                    kept.push((name, value, halves));
+                }
             }
         }
+        // A corner that bends with a length left out bends with the parameters behind it, whatever else follows them.
+        let straight = alone(straight, &behind, &others);
+        kept.retain(|(name, ..)| straight.contains(name));
         // All of them larger at once, neighbours by different parts so that they don't make up for each other.
         let part = |i: usize| if i.is_multiple_of(2) { 0.1 } else { 0.2 };
         let changes: Vec<(&String, f64)> = kept.iter().enumerate().map(|(i, (name, value, _))| (*name, 1.0 + step_of(part(i), *value))).collect();
