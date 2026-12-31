@@ -47,6 +47,47 @@ fn capture_cache_counters() -> &'static CaptureCacheCounters {
 }
 
 #[derive(Clone, PartialEq)]
+struct CanvasRenderKey {
+    id: solidcraft_doc::ids::ObjectId,
+    name: String,
+    data_ptr: usize,
+    data_len: usize,
+    orientation: u8,
+    plane: solidcraft_doc::PlaneRef,
+    center: [u64; 2],
+    width: u64,
+    height: Option<u64>,
+    angle: u64,
+    opacity: u64,
+    flip: bool,
+    visible: bool,
+    component: u64,
+    anchor: Option<solidcraft_doc::canvas::CanvasAnchor>,
+}
+
+impl CanvasRenderKey {
+    fn of(c: &solidcraft_doc::canvas::Canvas) -> Self {
+        Self {
+            id: c.id,
+            name: c.name.clone(),
+            data_ptr: c.bytes().as_ptr() as usize,
+            data_len: c.bytes().len(),
+            orientation: c.orientation,
+            plane: c.plane.clone(),
+            center: [c.center.x.to_bits(), c.center.y.to_bits()],
+            width: c.width.to_bits(),
+            height: c.height.map(f64::to_bits),
+            angle: c.angle.to_bits(),
+            opacity: c.opacity.to_bits(),
+            flip: c.flip,
+            visible: c.visible,
+            component: c.component,
+            anchor: c.anchor.clone(),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq)]
 struct SceneSourceKey {
     session_uid: u64,
     revision: u64,
@@ -57,6 +98,7 @@ struct SceneSourceKey {
     appearances: solidcraft_doc::appearance::Appearances,
     materials: std::collections::BTreeMap<String, String>,
     user_materials: Vec<solidcraft_doc::UserMaterial>,
+    canvases: Vec<CanvasRenderKey>,
     plugin_screens: std::collections::BTreeMap<String, solidcraft_doc::config::ConfigFaceTarget>,
     body_components: std::collections::BTreeMap<String, u64>,
     body_offsets: std::collections::BTreeMap<String, solidcraft_doc::Mat>,
@@ -93,6 +135,7 @@ impl SceneSourceKey {
             appearances: s.doc.appearances.clone(),
             materials: s.doc.materials.clone(),
             user_materials: s.doc.user_materials.clone(),
+            canvases: s.doc.canvases.iter().map(CanvasRenderKey::of).collect(),
             plugin_screens: s.doc.plugin_screens.clone(),
             body_components: s.doc.body_components.clone(),
             body_offsets: s.doc.body_offsets.clone(),
@@ -1050,8 +1093,13 @@ fn prepare_setup(
             "Fully metallic surfaces can look dark without an environment or added lights. Add an environment or a light to show reflections.".into(),
         );
     }
-    // Live plugin screens show their pictures in a ray-traced image; the raster executor takes no maps.
-    let textures = if input.integrator == Integrator::Raytrace { crate::render_screens::apply(s, &mut scene, textures, command)? } else { textures };
+    // Face decals and live plugin screens show their pictures in a ray-traced image; the raster executor takes no maps.
+    let textures = if input.integrator == Integrator::Raytrace {
+        let textures = crate::render_decals::apply(s, &mut scene, textures, command)?;
+        crate::render_screens::apply(s, &mut scene, textures, command)?
+    } else {
+        textures
+    };
     let request = ImageRequest {
         studio_weights: validate_studio_weights(input.studio_weights, command)?,
         environment: None,
@@ -1449,8 +1497,13 @@ fn prepare_progressive(
             command,
             input.texture_filtering,
         )?;
-        // Live plugin screens show their pictures in a progressive (path traced) image.
-        let textures = if input.progressive { crate::render_screens::apply(s, &mut scene, textures, command)? } else { textures };
+        // Face decals and live plugin screens show their pictures in a progressive (path traced) image.
+        let textures = if input.progressive {
+            let textures = crate::render_decals::apply(s, &mut scene, textures, command)?;
+            crate::render_screens::apply(s, &mut scene, textures, command)?
+        } else {
+            textures
+        };
         // Normalize capacities after scene mutations (staging, screens) so misses match cached hits byte-for-byte.
         scene = scene.clone();
         if let Some(stamps) = external_stamps
