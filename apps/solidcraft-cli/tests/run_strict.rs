@@ -396,6 +396,75 @@ fn a_failing_feature_fails_the_run_and_writes_nothing() {
     }
 }
 
+/// #45529: `file.save` and `file.export` steps write as they run, so a run that then fails names
+/// their files, the `--in` design it saved over among them, and says only `--out` and `--save`
+/// were left out. A run whose script wrote nothing names none.
+#[test]
+fn a_failed_run_names_the_files_its_script_already_wrote() {
+    const NAMED: &str = "The script's own steps had already written:";
+    let dir = Scratch::new();
+    let script = |name: &str, commands: Value| {
+        std::fs::write(dir.0.join(name), json!({"commands": commands}).to_string()).unwrap();
+    };
+    let build = [
+        json!({"command": "parameters.add", "params": {"name": "r", "expression": "2 mm"}}),
+        json!({"command": "solid.box", "params": {"length": 20, "width": 20, "height": 10}}),
+        json!({"command": "solid.fillet", "params": {"edges": [[20, 20, 5]], "radius": "r"}}),
+    ];
+    let break_it = json!({"command": "parameters.change", "params": {"name": "r", "expression": "500 mm"}});
+    let save = |path: &str| json!({"command": "file.save", "params": {"path": path}});
+    let no_sketch = json!({"command": "solid.extrude", "params": {"sketch": "Nope"}});
+    script("build.json", json!(build));
+    script("over.json", json!([break_it, {"command": "file.save"}]));
+    script("copy.json", json!([{"command": "file.export", "params": {"path": "good.step"}}, break_it, save("copy.sc")]));
+    script("unsaved.json", json!([break_it]));
+    script("step.json", json!([save("early.sc"), no_sketch]));
+    script("alone.json", json!([build[0], build[1], build[2], save("alone.sc"), break_it]));
+
+    let run = |args: &[&str]| {
+        let output = cli().current_dir(&dir.0).arg("run").args(args).output().unwrap();
+        (output.status.code(), String::from_utf8_lossy(&output.stderr).replace("\r\n", "\n"))
+    };
+    let named = |stderr: &str| -> Vec<String> {
+        stderr
+            .split_once(NAMED)
+            .map(|(_, files)| files.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect())
+            .unwrap_or_default()
+    };
+    let design = dir.0.join("design.sc");
+    for extra in [&[][..], &["--results"][..]] {
+        let (code, stderr) = run(&["build.json", "--save", "design.sc", "--quiet"]);
+        assert_eq!(code, Some(0), "{stderr}");
+        let good = std::fs::read(&design).unwrap();
+        let failing = |script: &str| {
+            let (code, stderr) = run(&[&[script, "--in", "design.sc", "--out", "part.step"][..], extra].concat());
+            assert_eq!(code, Some(1), "{script} {extra:?}: {stderr}");
+            assert!(!dir.0.join("part.step").exists(), "{script} {extra:?}");
+            stderr
+        };
+
+        let stderr = failing("unsaved.json");
+        assert!(stderr.contains("nothing was written to --out or --save") && !stderr.contains(NAMED), "{stderr}");
+        let stderr = failing("copy.json");
+        assert!(stderr.contains("Fillet1") && stderr.contains("nothing was written to --out or --save"), "{stderr}");
+        assert_eq!(named(&stderr), ["good.step", "copy.sc"], "{stderr}");
+        let stderr = failing("step.json");
+        assert!(stderr.contains("no sketch `Nope`"), "{stderr}");
+        assert_eq!(named(&stderr), ["early.sc"], "{stderr}");
+        assert_eq!(std::fs::read(&design).unwrap(), good, "no step saved over the design yet");
+
+        // With no path the save replaces the design given as `--in`.
+        let stderr = failing("over.json");
+        assert_eq!(named(&stderr), ["design.sc"], "{stderr}");
+        assert_ne!(std::fs::read(&design).unwrap(), good);
+
+        // A script on its own, which without `--results` runs as it loads.
+        let (code, stderr) = run(&[&["alone.json"][..], extra].concat());
+        assert_eq!(code, Some(1), "{stderr}");
+        assert_eq!(named(&stderr), ["alone.sc"], "{stderr}");
+    }
+}
+
 #[test]
 fn allow_errors_writes_anyway_and_a_saved_design_keeps_failing() {
     let dir = Scratch::new();
