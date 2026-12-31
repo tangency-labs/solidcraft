@@ -91,7 +91,8 @@ fn a_mesh_split_on_its_flat_top_saved_by_0_78_0_loses_the_sliver_beside_the_foot
         for (name, volume, counts) in [("Tower", 4000.0, slab), ("Tower (1)", wedge, piece), ("Tower (2)", 274.8, [7, 10])] {
             let b = bodies.iter().find(|b| b["name"] == name).unwrap_or_else(|| panic!("{when}, no {name}: {m}"));
             assert!((b["volume_mm3"].as_f64().unwrap() - volume).abs() < 1e-7 * 89.97, "{when}, {name}, not {volume}: {b}");
-            assert_eq!([&b["faces"], &b["vertices"]], counts, "{when}, {name}: {b}");
+            let kernel = &b["kernel"];
+            assert_eq!([&kernel["faces"], &kernel["vertices"]], counts, "{when}, {name}: {b}");
         }
     };
     run(&mut s, "doc.open", json!({"path": path}));
