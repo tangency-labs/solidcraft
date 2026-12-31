@@ -551,6 +551,7 @@ fn idle(s: &mut Session) {
     s.settle_kernel_trial(true);
 }
 
+#[cfg(feature = "solidcore")]
 /// A window shows a saved design at once, from the model in its file. The designs' kernel builds it once
 /// a change alters its shape, and no save waits for it. The design moves there unless it is changed
 /// meanwhile, the build is cancelled, or it doesn't come out there.
@@ -629,6 +630,18 @@ fn a_window_shows_a_design_before_it_is_built_on_the_designs_kernel() {
     drop(go);
     idle(&mut s);
     assert_eq!((on(&s), s.doc.runs_on.instead_of().is_some()), ((Some("solidcore"), false, true), true));
+
+    // Where too little memory is free it isn't built, and asked again only once it is changed.
+    let mut s = open();
+    add(&mut s, 100.0);
+    solidcraft_kernel::with_available_memory_for_test(Some(64 << 20), || idle_frame(&mut s));
+    s.settle_kernel_trial(true);
+    assert_eq!((s.kernel_trial_progress().is_some(), on(&s)), (false, (Some("solidcore"), true, true)));
+    idle_frame(&mut s);
+    assert!(s.kernel_trial_progress().is_none(), "the same design");
+    add(&mut s, 200.0);
+    idle(&mut s);
+    assert_eq!((on(&s), lengths(&s)), ((Some("probe"), false, true), vec![10.0, 5.0, 5.0]));
 
     let mut s = open();
     add(&mut s, 100.0);
@@ -890,4 +903,78 @@ fn a_fillet_is_reduced_on_the_designs_own_kernel() {
         let name = loopback.name();
         assert_eq!(rounded(RunsOn::only(loopback), commands, &round), (own, Some(name)));
     }
+}
+
+/// Old designs that keep a rule or a pick of the version that saved them come out as they were saved
+/// where designs run on another kernel: opened by a command, and in a window once they are changed and the
+/// second build is taken up. The loopback stands in for that kernel. It reads no body solidcore saved, so
+/// what those bodies tell of the old rule has to come from the design, or the design stays on solidcore.
+#[cfg(feature = "kernel-loopback")]
+#[test]
+fn a_design_with_an_old_rule_comes_out_as_saved_where_designs_run_on_another_kernel() {
+    const SAVED: [&str; 22] = [
+        "boss-from-a-leaning-hole-0.70.0.sc",
+        "fillet-tube-rim-pieces-0.69.0.sc",
+        "frame-coped-auto-0.69.0.sc",
+        "sheet-notch-later-sketch-0.69.0.sc",
+        "variable-fillet-half-bores-0.69.0.sc",
+        "variable-round-on-an-arc-0.67.1.sc",
+        "boss-foot-round-reduce-0.69.0.sc",
+        "boss-foot-round-reduce-radius-parameter-0.69.0.sc",
+        "reduced-tunnel-round-0.7-offset-top-0.69.0.sc",
+        "reduced-tunnel-round-offset-bottom-0.69.0.sc",
+        "reduced-tunnel-round-offset-side-0.69.0.sc",
+        "reduced-tunnel-round-offset-top-0.69.0.sc",
+        "dome-in-a-copy-0.69.0.sc",
+        "offset-dome-twice-0.73.0.sc",
+        "offset-face-in-a-copy-0.69.0.sc",
+        "surface-offset-in-a-copy-0.73.0.sc",
+        "thickened-large-disc-shelled-0.69.0.sc",
+        "section-offset-0.68.0-resaved-0.73.0.sc",
+        "section-offset-0.68.0.sc",
+        "section-ring-0.68.0.sc",
+        "spoked-wheel-19-0.69.0.sc",
+        "stitched-floors-one-over-0.71.0.sc",
+    ];
+    let loopback = || -> std::sync::Arc<dyn solidcraft_kernel::api::HeldKernel> { std::sync::Arc::new(solidcraft_kernel::loopback::LoopbackKernel) };
+    // Name, volume (of a sheet: area) and bounds of each body but the box added here.
+    let sizes = |s: &mut Session| -> Vec<(String, [f64; 7])> {
+        let state = s.model.state();
+        let of = |b: &solidcraft_doc::ModelBody| {
+            let m = run(s, "inspect.measure", json!({"bodies": [b.name]}));
+            let size = m["bodies"][0]["volume_mm3"].as_f64().or_else(|| m["bodies"][0]["area_mm2"].as_f64()).unwrap();
+            let at = b.body.exact_bounds().unwrap();
+            (b.name.clone(), [size, at.min.x, at.min.y, at.min.z, at.max.x, at.max.y, at.max.z])
+        };
+        state.bodies.iter().filter(|b| b.name != "Added").map(of).collect()
+    };
+    let mut wrong = Vec::new();
+    for file in SAVED {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file).to_string_lossy().into_owned();
+        let mut plain = Session::default();
+        run(&mut plain, "doc.open", json!({"path": path}));
+        let saved = sizes(&mut plain);
+        let mut check = |s: &mut Session, how: &str| {
+            let now = sizes(s);
+            let same = |a: &[f64; 7], b: &[f64; 7]| a.iter().zip(b).all(|(a, b)| (a - b).abs() <= 1e-6 * a.abs().max(1.0));
+            let same = now.len() == saved.len() && now.iter().zip(&saved).all(|(now, was)| now.0 == was.0 && same(&now.1, &was.1));
+            println!("{file}, {how}: on {:?}, as saved: {same}, instead of: {:?}", s.doc.runs_on.name(), s.doc.runs_on.instead_of());
+            if !same {
+                wrong.push(format!("{file}, {how}: {now:?}, saved {saved:?}"));
+            }
+        };
+        let mut s = Session::default();
+        solidcraft_kernel::held_kernel::with_for_designs(loopback(), || run(&mut s, "doc.open", json!({"path": path})));
+        check(&mut s, "by command");
+        let mut s = opened_in_a_window(&path, loopback());
+        while s.rechecking() {
+            s.begin_recheck();
+            s.settle_recheck(true);
+        }
+        check(&mut s, "in a window");
+        run(&mut s, "solid.box", json!({"corner": [9000, 9000, 9000], "length": 5, "width": 5, "height": 5, "body_name": "Added"}));
+        idle(&mut s);
+        check(&mut s, "in a window, changed");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

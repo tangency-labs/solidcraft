@@ -13993,6 +13993,13 @@ impl Model {
         self.results.iter().any(|r| r.unkept)
     }
 
+    /// About what the bodies after every feature hold in memory, each counted once.
+    pub fn bodies_bytes(&self) -> usize {
+        let mut counted = std::collections::HashSet::new();
+        let bodies = self.results.iter().flat_map(|r| r.state.retained_bodies());
+        bodies.filter(|b| counted.insert(b.body.shape_keys())).map(|b| b.body.retained_bytes()).sum()
+    }
+
     /// The final model state. The welds' beads are not in it: they are shown apart, in the
     /// Welds folder ([`crate::weld_beads`]).
     pub fn state(&self) -> Arc<ModelState> {

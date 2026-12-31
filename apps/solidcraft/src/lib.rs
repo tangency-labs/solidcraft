@@ -54,6 +54,7 @@ mod open_documents;
 mod open_with;
 mod openaxis;
 mod own_runner;
+mod second_build;
 mod settings_file;
 mod settings_writer;
 mod single_instance;
@@ -2028,6 +2029,11 @@ pub fn run() -> eframe::Result {
         let adapter = graphics().and_then(|v| v.get("adapter").and_then(serde_json::Value::as_str).map(str::to_string));
         gpu_probe::child(&rest, adapter.as_deref(), |backend| wgpu_options(startup::cpu_renderer_env(backend), backend));
     }
+    // `solidcraft --second-build`: the process a design is built in a second time (`second_build`).
+    // No window, no crash handler, nothing written either.
+    if std::env::args_os().nth(1).is_some_and(|a| a == second_build::ARG) {
+        second_build::child();
+    }
     // One engine binary serves the window and the CLI: each package's `solidcraft-cli` starts this
     // program with `--cli` (packaging/*/package.*). The CLI never enters the watchdog: it has no
     // window to lose and no design to restore. On Windows it loads none of the window's libraries
@@ -2063,6 +2069,8 @@ pub fn run() -> eframe::Result {
     solidcraft_engine::kernel::rigor::follow_designs();
     // The kernel SOLIDCRAFT_KERNEL names, of those this build has (none in shipped builds).
     solidcraft_cli::install_kernel();
+    // Where designs have a kernel of their own, one on solidcore is built there beside the window.
+    solidcraft_engine::kernel_trial_apart::build_designs_apart(second_build::starter());
     // Designs that hold STEP files open from the converted imports this build kept.
     solidcraft_engine::use_step_import_store();
     // A large importer plugin compiles once per version, not at the first file of every session.

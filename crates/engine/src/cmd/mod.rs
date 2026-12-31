@@ -412,6 +412,7 @@ pub(crate) use mesh::nearest_facet;
 pub(crate) mod cap_names;
 mod kernel_answers;
 pub(crate) mod kernel_trial;
+pub mod kernel_trial_apart;
 mod metadata;
 pub mod mode;
 mod model_select;

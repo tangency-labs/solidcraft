@@ -59,7 +59,7 @@ impl Kind {
 }
 
 /// The largest STEP/import file and the largest design file, in bytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FileLimits {
     pub step: u64,
     pub design: u64,
@@ -136,8 +136,9 @@ thread_local!(static READING_BACK: std::cell::Cell<bool> = const { std::cell::Ce
 /// written to check that it opens again; the limits for opening a file don't apply to that, as a
 /// save is never refused for its size (#18686): a design over them opens where the limit is
 /// raised. Not the [`ceiling`] either: in the browser that is the default limit. The bytes are the
-/// ones this save just wrote, so what they expand to is already bounded.
-pub(crate) fn reading_back<T>(f: impl FnOnce() -> T) -> T {
+/// ones this save just wrote, so what they expand to is already bounded. So it is with a design that one
+/// process of this program hands to another: a build's result is never refused for its size.
+pub fn reading_back<T>(f: impl FnOnce() -> T) -> T {
     let before = READING_BACK.with(|r| r.replace(true));
     let out = f();
     READING_BACK.with(|r| r.set(before));

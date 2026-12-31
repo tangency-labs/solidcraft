@@ -4113,7 +4113,7 @@ impl Session {
         model.set_validation(self.validation());
         // A live preview that takes the rebuild (#33240) goes on as a preview.
         model.set_preview_as(&self.model);
-        self.model = model;
+        let old = std::mem::replace(&mut self.model, model);
         #[cfg(test)]
         let before = self.model.recomputed;
         let offered = self.model.primed_count();
@@ -4131,6 +4131,7 @@ impl Session {
         }
         self.background_checks = background;
         self.model.unprime_after(offered);
+        super::kernel_trial::free_beside(old);
         #[cfg(test)]
         TAKING.with(|n| n.set(self.model.recomputed - before));
     }

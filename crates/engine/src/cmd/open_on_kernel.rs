@@ -130,15 +130,15 @@ pub(super) fn shown_first<T: Built, E>(path: &str, mut open: impl FnMut(RunsOn) 
 }
 
 /// What a design solidcore built as `here` runs on, where it can't move to `kernel`, on which it is
-/// `there`; `None` where it can.
-pub(super) fn instead_of_moving(kernel: &WorkKernel, there: &Session, here: &Model) -> Option<RunsOn> {
-    let steps = failing(&there.model);
+/// `doc`, built as `there`; `None` where it can.
+pub(super) fn instead_of_moving(kernel: &WorkKernel, doc: &Document, there: &Model, here: &Model) -> Option<RunsOn> {
+    let steps = failing(there);
     let trial = Trial(InsteadOf { kernel: kernel.name(), version: kernel.version(), known: false, steps, bodies: Vec::new() });
-    trial.settle(here, &there.doc, &there.model, || None::<SavedModel>)
+    trial.settle(here, doc, there, || None::<SavedModel>)
 }
 
 /// The steps that failed in `model`, on the kernel it was built on.
-fn failing(model: &Model) -> Vec<Finding> {
+pub(super) fn failing(model: &Model) -> Vec<Finding> {
     let failed = model.results.iter().filter(|r| !r.skipped);
     failed.filter_map(|r| Some(Finding { feature: r.id, name: r.name.clone(), why: r.error.clone()? })).collect()
 }

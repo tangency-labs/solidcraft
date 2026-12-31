@@ -1445,7 +1445,7 @@ pub fn remote(path: &str) -> Option<Remote> {
 /// names `\\host\share\part.solidcraft` reaches nothing on the network until the user allows that
 /// host, since on Windows merely asking whether the file exists connects to the host and sends
 /// it the user's sign-in.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NetworkPolicy {
     /// Every host (a managed organisation that keeps its designs on file servers).
     pub allow_all: bool,
