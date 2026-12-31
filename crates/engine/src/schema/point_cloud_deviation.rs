@@ -56,6 +56,9 @@ pub struct PointCloudDeviationKeys {
     /// `true` adds `distances`: one entry per sampled point in order, null for a failure. Default: false.
     #[serde(default)]
     pub per_point: Option<bool>,
+    /// For a point cloud, apply visibility and up to four point filters before sampling. Default false.
+    #[serde(default)]
+    pub shown_only: Option<bool>,
 }
 
 /// `pointcloud.deviation` parameters: [`PointCloudDeviationKeys`] with exactly one of `cloud` and
@@ -66,11 +69,14 @@ pub struct PointCloudDeviationParams(pub PointCloudDeviationKeys);
 impl<'de> Deserialize<'de> for PointCloudDeviationParams {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let value = Value::deserialize(d)?;
-        let keys: PointCloudDeviationKeys = serde_path_to_error::deserialize(&value).map_err(|e| D::Error::custom(located(&e)))?;
+        let keys: PointCloudDeviationKeys = super::path_de::deserialize_value(&value).map_err(|e| D::Error::custom(located(&e)))?;
         // As the handler counts them: a key given as `null` is given.
         let both = value.get("cloud").is_some() && value.get("mesh").is_some();
         if both || (keys.cloud.is_none() && keys.mesh.is_none()) {
             return Err(D::Error::custom(whole("give exactly one of `cloud` and `mesh`")));
+        }
+        if keys.mesh.is_some() && keys.shown_only == Some(true) {
+            return Err(D::Error::custom(whole("`shown_only` needs a point cloud")));
         }
         Ok(PointCloudDeviationParams(keys))
     }
@@ -86,7 +92,10 @@ impl JsonSchema for PointCloudDeviationParams {
 }
 
 fn one_source(schema: &mut Schema) {
-    schema.insert("anyOf".into(), serde_json::json!([{"required": ["cloud"]}, {"required": ["mesh"]}]));
+    schema.insert(
+        "anyOf".into(),
+        serde_json::json!([{"required": ["cloud"]}, {"required": ["mesh"], "properties": {"shown_only": {"enum": [false, null]}}}]),
+    );
     schema.insert("not".into(), serde_json::json!({"required": ["cloud", "mesh"]}));
 }
 
@@ -196,6 +205,15 @@ pub struct PointCloudDeviationResult {
     pub sample_step: usize,
     /// How many points were taken to measure.
     pub sampled: usize,
+    /// With shown_only, points excluded before sampling, regardless of max_samples.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_out: Option<usize>,
+    /// With shown_only, active point filter names or visibility if the cloud or its folder is hidden.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_out_by: Option<Vec<String>>,
+    /// Source point indices in distances order with shown_only and per_point.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_indices: Option<Vec<usize>>,
     /// How many of them were measured.
     pub measured: usize,
     /// How many of them could not be measured: `sampled` = `measured` + `failed`.

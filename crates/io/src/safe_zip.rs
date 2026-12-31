@@ -39,12 +39,17 @@ pub enum Error {
     TooLarge { limit: u64 },
 }
 
+/// Longest path [`checked_path`] takes, in bytes.
+pub const MAX_PATH_BYTES: usize = 4096;
+/// Most names in a path [`checked_path`] takes, that of the file with those of its folders.
+pub const MAX_PATH_PARTS: usize = 64;
+
 /// The checked relative path of an entry name: `a/b/c`, never absolute, never `..`, `.` or empty
 /// parts, no backslashes, drive letters or control characters. Directory names keep no trailing `/`.
 /// A package folder read as its `.zip` would be (`plugin.check`) goes through it too, so a folder
 /// and its `.zip` get the same answer.
 pub fn checked_path(name: &str) -> Result<String, &'static str> {
-    if name.len() > 4096 || name.split('/').count() > 64 {
+    if name.len() > MAX_PATH_BYTES || name.split('/').count() > MAX_PATH_PARTS {
         return Err("a path that is too long or too deep");
     }
     if name.is_empty() {
@@ -80,7 +85,7 @@ pub fn checked_path(name: &str) -> Result<String, &'static str> {
 // Keep directory components once, rather than storing a full path for every prefix.
 // This bounds memory by the names in the archive, including deeply nested paths.
 #[derive(Default)]
-struct Names(BTreeMap<String, Name>);
+pub(crate) struct Names(BTreeMap<String, Name>);
 struct Name {
     spelling: String,
     directory: bool,
@@ -88,7 +93,7 @@ struct Name {
     children: BTreeMap<String, Name>,
 }
 impl Names {
-    fn insert(&mut self, path: &str, directory: bool) -> Result<(), &'static str> {
+    pub(crate) fn insert(&mut self, path: &str, directory: bool) -> Result<(), &'static str> {
         let mut names = &mut self.0;
         let mut parts = path.split('/').peekable();
         while let Some(part) = parts.next() {
