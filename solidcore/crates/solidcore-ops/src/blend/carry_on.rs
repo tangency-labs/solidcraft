@@ -240,6 +240,17 @@ fn v(a: [f64; 3]) -> Vec3 {
     Vec3::new(a[0], a[1], a[2])
 }
 
+fn span_along(plane: &Plane, bounds: &Aabb3, margin: f64) -> [f64; 2] {
+    solidcore::blend::carried_face::span_along(
+        [plane.origin.x, plane.origin.y, plane.origin.z],
+        [plane.x.x, plane.x.y, plane.x.z],
+        [plane.y.x, plane.y.y, plane.y.z],
+        [bounds.min.x, bounds.min.y, bounds.min.z],
+        [bounds.max.x, bounds.max.y, bounds.max.z],
+        margin,
+    )
+}
+
 /// A body with a blend's material joined to it, that material where it was taken on its own, and
 /// whether the body's history runs through the steps.
 type Joined<B, E> = Result<(B, Option<B>, bool), StepFailure<E>>;
@@ -718,7 +729,8 @@ fn opened<O: CarryOnOps>(
         };
         for (plane, outline) in &raised.open_aside {
             let one = std::slice::from_ref(outline);
-            let leaning = ops.extrude(plane, one, room.below, room.room);
+            let [from, to] = span_along(plane, &bounds, room.room);
+            let leaning = ops.extrude(plane, one, from, to);
             let mut leaning = leaning.map_err(failed(what))?;
             for foot in feet.iter().filter(|_| !apart) {
                 let mut rest = Vec::new();
@@ -920,6 +932,54 @@ pub fn carry_on<O: CarryOnOps>(
                 .map_err(failed(what))?
                 .ok_or_else(nothing(what))
         })?;
+        // A hole leaning off the face's normal (as through a leaning wall,
+        // tangency-labs/solidcraft#45474) was stripped from `sheet` so thickening does not bend
+        // it; cut its true column along its own axis out of the kept region instead.
+        let mut aside = Vec::new();
+        if !raised.open_aside.is_empty() {
+            let what = "keeping the leaning holes open";
+            let feet = if raised.aside_feet.is_empty() {
+                Vec::new()
+            } else {
+                let whole: Vec<Region2> = raised
+                    .aside_feet
+                    .iter()
+                    .map(|foot| Region2 {
+                        outer: foot.outer.clone(),
+                        holes: Vec::new(),
+                    })
+                    .collect();
+                ops.extrude(&plane, &whole, room.below, room.room)
+                    .map_err(failed(what))?
+            };
+            for (aside_plane, outline) in &raised.open_aside {
+                let [from, to] = span_along(aside_plane, &bounds, room.thickness);
+                let mut leaning = ops
+                    .extrude(aside_plane, std::slice::from_ref(outline), from, to)
+                    .map_err(failed(what))?;
+                for foot in &feet {
+                    let mut rest = Vec::new();
+                    for column in &leaning {
+                        let less = ops
+                            .boolean(column, foot, CarryOnBool::Cut)
+                            .map_err(failed(what))?;
+                        rest.extend(less);
+                    }
+                    leaning = rest;
+                }
+                aside.extend(leaning);
+            }
+        }
+        let cut_aside = |mut target: O::Body| -> Result<O::Body, StepFailure<O::Error>> {
+            let what = "keeping the leaning holes open";
+            for column in &aside {
+                target = ops
+                    .boolean(&target, column, CarryOnBool::Cut)
+                    .map_err(failed(what))?
+                    .ok_or_else(nothing(what))?;
+            }
+            Ok(target)
+        };
         // What the fill adds within `keep`, joined to the body, and that material.
         let within = |kept: Result<Option<O::Body>, O::Error>| -> Joined<O::Body, O::Error> {
             let what = "keeping the added material within the face's outline";
@@ -957,6 +1017,7 @@ pub fn carry_on<O: CarryOnOps>(
                 .boolean(&prism, &beyond, CarryOnBool::Union)
                 .map_err(failed(what))?
                 .ok_or_else(nothing(what))?;
+            let keep = cut_aside(keep)?;
             within(ops.boolean(&fill, &keep, CarryOnBool::Intersect)).or_else(|first| {
                 let joined =
                     blended_within(ops, body, &slab, &rounded, &keep, room.block).ok_or(first)?;
@@ -972,6 +1033,7 @@ pub fn carry_on<O: CarryOnOps>(
             if c.fills_past {
                 return Err(first);
             }
+            let prism = cut_aside(prism)?;
             within(either_way(ops, &fill, &prism, CarryOnBool::Intersect)).map_err(|_| first)
         })?;
         if !ops

@@ -291,6 +291,36 @@ pub fn keep_room(fill_min: [f64; 3], fill_max: [f64; 3], size: f64) -> KeepRoom 
     }
 }
 
+/// Extent of the box `[fill_min, fill_max]` along the normal (`x × y`) of the plane through
+/// `origin`, expanded by `margin` on both sides, so an extrusion in that plane clears the box
+/// even when a hole lies far from `origin`.
+#[must_use]
+pub fn span_along(
+    origin: [f64; 3],
+    x: [f64; 3],
+    y: [f64; 3],
+    fill_min: [f64; 3],
+    fill_max: [f64; 3],
+    margin: f64,
+) -> [f64; 2] {
+    let axis = Vec3::new(x[0], x[1], x[2]).cross(Vec3::new(y[0], y[1], y[2]));
+    let xs = [fill_min[0], fill_max[0]];
+    let ys = [fill_min[1], fill_max[1]];
+    let zs = [fill_min[2], fill_max[2]];
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &px in &xs {
+        for &py in &ys {
+            for &pz in &zs {
+                let d = Vec3::new(px - origin[0], py - origin[1], pz - origin[2]);
+                let t = d.dot(axis);
+                lo = lo.min(t);
+                hi = hi.max(t);
+            }
+        }
+    }
+    [lo - margin, hi + margin]
+}
+
 /// The space behind the other face of a carried-on edge ([`behind_other`]): `outline` in the
 /// frame (`x`, `y`) from the edge's start, extruded along the edge from `along[0]` to `along[1]`.
 #[derive(Clone, Debug, PartialEq)]
@@ -1384,17 +1414,20 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
         let mut under = under_mouths.iter().filter(|h| {
             halfway.iter().any(|o| still(h, o, shallow)) && mouth.holds(middle(h)) == Some(true)
         });
-        // the axis tells a small lean however shallow the hole is, up to the angle `still` lets by
-        // over half the depth
+        // Any prismatic hole leaning off the face's normal (as through a leaning wall,
+        // tangency-labs/solidcraft#45474) continues along its own axis rather than square to the
+        // face; strip its mouth from the thickened face sheet so `carry_on` opens it along that
+        // axis too.
         let leans = hole_axis(k, b, piece, rim)?.filter(|a| {
             let aside = a.cross(up).length();
-            aside > SQUARE && aside <= 2.0 * BORE_ASIDE
+            aside > SQUARE && a.dot(up) > 1e-3
         });
         let outer = match leans {
             None => None,
             Some(axis) => aside_outline(k, b, piece, rim, axis, tol)?,
         };
         if let Some(aside) = outer {
+            out.rims.extend(rim.iter().map(|&(e, _)| e));
             out.open_aside.push(aside);
             continue;
         }
@@ -1704,7 +1737,13 @@ fn hole_axis(
                     AnalyticSupport::Cylinder { placement, .. }
                     | AnalyticSupport::Cone { placement, .. },
                 ) => placement.z_axis(),
-                _ => return Ok(None),
+                _ => {
+                    if let Some(n) = plane_normal(k, b, wall, b.tolerance())? {
+                        flat.push(n);
+                        continue;
+                    }
+                    return Ok(None);
+                }
             };
             if axis.is_some_and(|a| a.cross(here).length() > SQUARE) {
                 return Ok(None);

@@ -103,7 +103,8 @@ fn a_chamfer_over_a_hole_that_nicks_the_wall_is_built() {
 /// the floor, a bore of radius 0.25 from 5 below the floor up through the wall, and a chamfer of
 /// 3, which filled the bore under the floor with no error. Opened, it is shown as saved. The
 /// rebuild says it came out differently and keeps the saved one. Undo shows the rebuild: the
-/// chamfer refused, and the part as it was before it.
+/// chamfer now builds cleanly with the vertical bore kept open all the way through the floor,
+/// tube, chamfer, and leaning wall (exact closed-form volume).
 #[test]
 fn a_chamfer_0_70_0_filled_a_bore_with_says_so_when_opened() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-filled-tube-bore-0.70.0.sc");
@@ -121,9 +122,33 @@ fn a_chamfer_0_70_0_filled_a_bore_with_says_so_when_opened() {
     assert!((volume(&mut s) - saved).abs() < 1e-9, "kept as saved");
     run(&mut s, "edit.undo", json!({}));
     let errors: Vec<&String> = s.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
-    assert_eq!(errors.len(), 1, "the chamfer is refused: {errors:?}");
-    let rebuilt = volume(&mut s);
-    assert!((rebuilt - before).abs() < 1e-5, "{rebuilt} against {before}");
+    assert!(errors.is_empty(), "the chamfer now builds with the bore open: {errors:?}");
+    let rebuilt = sound_volume(&s, "Tube");
+    // Exact volume of block + equal 3 mm chamfer along 40 mm (540 / sqrt(10)), less the vertical
+    // r = 0.25 bore from z = 5 to z = 22 (the 0.2 mm tube lies wholly inside the chamfer).
+    let root10 = 10.0_f64.sqrt();
+    let yw = -10.0 - 3.0 / root10;
+    let zw = 10.0 + 9.0 / root10;
+    let strips = 20_000_u32;
+    let r = 0.25_f64;
+    let bore_removed: f64 = (0..strips)
+        .map(|i| {
+            let dy = -r + 2.0 * r * (f64::from(i) + 0.5) / f64::from(strips);
+            let y = -11.0 + dy;
+            let z_wall = 10.0 + 3.0 * (-10.0 - y);
+            let z_top = if y <= yw { 10.0 + (y + 13.0) / (yw + 13.0) * (zw - 10.0) } else { z_wall };
+            let chord = 2.0 * (r * r - dy * dy).max(0.0).sqrt();
+            chord * ((z_top - 5.0) + (22.0 - z_wall)) * (2.0 * r / f64::from(strips))
+        })
+        .sum();
+    let exact = 444.0 * 40.0 + 540.0 / root10 - bore_removed;
+    assert!((rebuilt - exact).abs() < 1e-4, "rebuilt {rebuilt:.6} vs exact {exact:.6} (saved {saved:.6})");
+    // Verify the bore stays open from below the floor all the way through the chamfer and wall.
+    let state = s.world_state().unwrap();
+    let body = &state.body("Tube").unwrap().body;
+    for z in [7.5, 10.1, 11.5, 16.0] {
+        assert_eq!(body.classify_point(Vec3::new(14.0, -11.0, z)), Ok(solidcraft_kernel::PointClass::Outside), "bore must stay open at z = {z}");
+    }
 }
 
 /// #38286: a G2 fillet of 1.656 along the foot of a leaning wall, beside a plain hole of radius
@@ -2027,4 +2052,85 @@ fn a_fillet_over_a_short_tube_beside_a_slot_keeps_the_hole_or_is_refused() {
     let refused = s.execute("solid.fillet", &fillet).expect_err("the ends would stand upright");
     assert!(refused.to_string().contains("would remove the hole inside its band"), "{refused}");
     assert!((volume(&mut s) - before).abs() < 1e-9);
+}
+
+/// #45474: a hole through a leaning wall continues straight along its own walls through a foot
+/// fillet or chamfer, rather than bending square to the leaning wall. Both orders (hole first vs
+/// blend first) produce the same volume and face count across lean angles (over and away),
+/// radii, chamfers, square holes, and obround slots.
+#[test]
+fn a_hole_through_a_leaning_wall_continues_straight_through_its_foot_blend() {
+    #[derive(Clone, Copy)]
+    enum HoleKind {
+        Round,
+        Square,
+        Slot,
+    }
+    let measure = |s: &mut Session| -> (f64, u64) {
+        let vol = sound_volume(s, "P");
+        let m = run(s, "inspect.measure", json!({}));
+        let faces = m["bodies"][0]["faces"].as_u64().unwrap();
+        (vol, faces)
+    };
+    let build = |top_y: f64, hole: HoleKind, blend_cmd: &str, blend_params: &serde_json::Value, hole_first: bool| -> (f64, u64) {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "A"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0], [30, 18], [top_y, 18], [15, 10], [0, 10], [0, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "A", "distance": 30, "operation": "new", "body_name": "P"}));
+        let cut_hole = |s: &mut Session| match hole {
+            HoleKind::Round => {
+                run(
+                    s,
+                    "solid.cylinder",
+                    json!({"base": [15, -20, 12], "axis": [0, 1, 0], "radius": 1, "height": 60, "operation": "cut", "targets": ["P"]}),
+                );
+            }
+            HoleKind::Square => {
+                run(s, "solid.box", json!({"corner": [14, -20, 11], "length": 2, "width": 60, "height": 2, "operation": "cut", "targets": ["P"]}));
+            }
+            HoleKind::Slot => {
+                run(s, "sketch.create", json!({"plane": {"origin": [0, -20, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "H"}));
+                run(s, "sketch.slot.overall", json!({"p0": [13.2, 12], "p1": [16.8, 12], "width": 1.6}));
+                run(s, "sketch.finish", json!({}));
+                run(s, "solid.extrude", json!({"sketch": "H", "distance": 60, "operation": "cut", "targets": ["P"]}));
+            }
+        };
+        if hole_first {
+            cut_hole(&mut s);
+            run(&mut s, blend_cmd, blend_params.clone());
+        } else {
+            run(&mut s, blend_cmd, blend_params.clone());
+            cut_hole(&mut s);
+        }
+        measure(&mut s)
+    };
+
+    let fillet = |r: f64| ("solid.fillet", json!({"edges": [[28, 15, 10]], "radius": r, "body": "P"}));
+    let chamfer = |d: f64| ("solid.chamfer", json!({"edges": [[28, 15, 10]], "distance": d, "body": "P"}));
+
+    let cases: &[(&str, f64, HoleKind, (&str, serde_json::Value), Option<(f64, u64)>)] = &[
+        ("14deg-over-r5", 13.0, HoleKind::Round, fillet(5.0), Some((13_064.832, 10))),
+        ("14deg-over-r4", 13.0, HoleKind::Round, fillet(4.0), None),
+        ("14deg-over-r3", 13.0, HoleKind::Round, fillet(3.0), None),
+        ("14deg-over-square-r5", 13.0, HoleKind::Square, fillet(5.0), None),
+        ("14deg-over-slot-r5", 13.0, HoleKind::Slot, fillet(5.0), None),
+        ("14deg-over-chamfer4", 13.0, HoleKind::Round, chamfer(4.0), None),
+        ("7deg-over-r5", 14.0, HoleKind::Round, fillet(5.0), None),
+        ("27deg-over-r5", 11.0, HoleKind::Round, fillet(5.0), None),
+        ("upright-r5", 15.0, HoleKind::Round, fillet(5.0), Some((12_710.528, 10))),
+        ("7deg-away-r5", 16.0, HoleKind::Round, fillet(5.0), None),
+        ("14deg-away-r5", 17.0, HoleKind::Round, fillet(5.0), None),
+        ("27deg-away-r5", 19.0, HoleKind::Round, fillet(5.0), None),
+    ];
+    for (label, top_y, hole, (cmd, params), exact) in cases {
+        let (got_v, got_f) = build(*top_y, *hole, cmd, params, true);
+        let (want_v, want_f) = build(*top_y, *hole, cmd, params, false);
+        assert!((got_v - want_v).abs() < 1e-4, "{label}: hole-first volume {got_v:.6} vs truth {want_v:.6} (diff {:+.6})", got_v - want_v);
+        assert_eq!(got_f, want_f, "{label}: hole-first faces {got_f} vs truth {want_f}");
+        if let Some((ev, ef)) = exact {
+            assert!((got_v - ev).abs() < 2e-3, "{label}: {got_v:.6} vs {ev:.6}");
+            assert_eq!(got_f, *ef, "{label}: faces {got_f} vs {ef}");
+        }
+    }
 }
