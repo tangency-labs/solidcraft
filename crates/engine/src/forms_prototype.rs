@@ -228,10 +228,10 @@ impl Form {
         mut evaluate: impl FnMut(&crate::doc::forms::Definition) -> Result<DimensionShape>,
     ) -> Result<()> {
         if let Some(pipe) = &self.pipe {
-            let settings = if pipe.generator.is_some() {
-                "use Extrude settings to regenerate from its source profile"
-            } else {
-                "use Pipe settings to regenerate its source path"
+            let settings = match pipe.generator {
+                Some(crate::doc::forms::Generator::Extrude(_)) => "use Extrude settings to regenerate from its source profile",
+                Some(crate::doc::forms::Generator::Revolve(_)) => "use Revolve settings to regenerate from its source profile",
+                None => "use Pipe settings to regenerate its source path",
             };
             return Err(error(settings));
         }
@@ -1051,6 +1051,11 @@ impl Form {
         let next = candidate.hierarchy.take().ok_or_else(|| error("missing uncapped Form source"))?;
         self.adopt_hierarchy(next, true)
     }
+    /// Delete Edges on a refined Form, with the rules of `Hierarchy::delete_edges`.
+    pub fn delete_logical_edges(&mut self, edges: &[[usize; 2]], points: &[usize]) -> Result<()> {
+        let h = self.hierarchy.as_ref().ok_or_else(|| error("missing refined Form"))?;
+        self.adopt_hierarchy(h.delete_edges(edges, points).map_err(error)?, true)
+    }
     pub fn dissolve_logical_edges(&mut self, edges: &[[usize; 2]]) -> Result<()> {
         let h = self.hierarchy.clone().map_or_else(|| solidcraft_feature_forms::hierarchy::Hierarchy::new(self.cage.clone()), Ok).map_err(error)?;
         self.adopt_hierarchy(h.dissolve_edges(edges).map_err(error)?, true)
@@ -1609,7 +1614,13 @@ pub(crate) fn checked_finish_options(
 
 /// Derived exact curves for an insertion marker, prepared on a worker. The
 /// original Match is recomputed before extracting its saved-basis curves.
+///
+/// Worked out on the design's own kernel, also on a thread of its own.
 pub fn insertion_curves(session: &crate::Session, tolerance: f64, edges: &[[usize; 2]]) -> Result<Vec<crate::doc::forms::EdgeCurve>> {
+    session.doc.runs_on.run(|| insertion_curves_on_its_kernel(session, tolerance, edges))
+}
+
+fn insertion_curves_on_its_kernel(session: &crate::Session, tolerance: f64, edges: &[[usize; 2]]) -> Result<Vec<crate::doc::forms::EdgeCurve>> {
     let form = session.forms_prototype.as_ref().ok_or_else(|| error("no Form is being edited"))?;
     let mut source = form.definition();
     if let Some(matching) = &source.matching {

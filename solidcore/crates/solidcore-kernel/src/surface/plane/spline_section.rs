@@ -1,7 +1,15 @@
 //! Plane sections of a loft between translated spline profiles. If each row has a constant signed
 //! height and the heights have opposite signs, the plane equation on the net
 //! is linear in the loft parameter and independent of the profile parameter.
-//! The isocurve keeps the knots of the profile, including across joined spans.
+//! The isocurve keeps the knots of the profile, including across joined spans. Where two
+//! breaks of the profile are so close that the piece between them is shorter than a curve can be,
+//! that piece is left out ([`without_short_pieces`]) and the section is the profile's own curve
+//! before it and its own curve after it.
+//! A wall that isn't level has its net rounded, so its rows are a rounding off a constant
+//! height ([`ROUNDING`]): the isocurve stands for the section as long as no point of the
+//! section lies farther from it than a small share of the tolerance ([`ISO_SHARE`]), and as
+//! an edge can carry it: a profile with a kink, with a bend the check of an edge's curve
+//! refuses or of very many spans ([`MOST_SPANS`]) goes the general way.
 //!
 //! [`rulings`] is the other way round: the two rows are one profile moved along a
 //! straight line that runs along the plane, so the section is that line at each
@@ -14,11 +22,14 @@ use super::p2::{ClipPurpose, PlaneOwner};
 use super::Plane;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::{Result, SolidError};
+use crate::geom::assert_array::ObjectKey;
 use crate::geom::expansion as exact;
 use crate::geom::extent2d::Extent2d;
+use crate::geom::tol::ZONE_TOL_3D;
 use crate::geom::vector3d::Point3;
 use crate::kernel::{Dip, Kernel};
 use crate::math::{det, EFF_ZERO, EFF_ZERO_SQRT};
+use crate::nurbs::b_spline_curve::p3::COSINE_TOL;
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::{BSplineSurface, IsoCurveOptions, SurfParamType};
 use crate::nurbs::crv_basic::Curve as NurbCurve;
@@ -39,7 +50,51 @@ fn height(plane: &Plane, p: CPoint) -> Option<Vec<f64>> {
     Some(exact::add(&xy, &component(p.z, o.z, n.z)?))
 }
 
-fn iso_parameter(spline: &BSplineSurface, plane: &Plane) -> Option<(SurfParamType, f64, bool)> {
+/// How far off its row's height, or off the translate, a control point may be, over the largest
+/// coordinate of the net and the plane: what a turn of the net and of the plane leaves of each
+/// (a few roundings apiece). More than that is a wall of another shape.
+const ROUNDING: f64 = 64.0 * f64::EPSILON;
+
+/// The share of the section's tolerance the isocurve may lie off the section by: the rounding
+/// of a turned net is far below it unless its rulings run almost along the plane.
+const ISO_SHARE: f64 = 0.01;
+
+/// The most spans a profile may have for its rounded wall's isocurve to stand for the section.
+/// The walk that tells whether a point is inside a loop
+/// ([`crate::query::r#loop::contains_uv_point`]) takes 20 steps along an edge at the least,
+/// however many waves the edge has: with fewer steps than spans it can pass over a whole wave
+/// and take a point beside it for one outside.
+const MOST_SPANS: usize = 20;
+
+/// An isocurve that is a section ([`iso_parameter`]).
+struct Iso {
+    direction: SurfParamType,
+    t: f64,
+    /// Whether the spline has several spans along its rulings.
+    multi_span: bool,
+    /// Whether the net is one profile and its translates to the last digit, each at one height.
+    exact: bool,
+    /// How many spans the profile has.
+    profile_spans: usize,
+}
+
+/// The largest size of `x`'s sum, `0.0` where it is exactly nothing.
+fn size(x: &[f64]) -> f64 {
+    if exact::is_zero(x) {
+        0.0
+    } else {
+        exact::to_f64(x).abs()
+    }
+}
+
+/// The isocurve of `spline` that is its section by `plane`. `None` where the net is not one profile and
+/// its translates, each at one height over the plane, the first and the last either side of it,
+/// or where a point of the section may lie farther than `allowed` from the isocurve.
+///
+/// Every control height of row `r` is within `e` of the first one `h_r`, so every point of the
+/// row is (the weights are one). A ruling between rows `r` and `r + 1` then meets the plane
+/// within `e / (|h_r+1 - h_r| - 2 e)` of its length from the isocurve.
+fn iso_parameter(spline: &BSplineSurface, plane: &Plane, allowed: f64) -> Option<Iso> {
     let net = spline.gw_nurb()?;
     let (direction, knots, rows, last) = match (net.p(), net.n(), net.q(), net.m()) {
         (1, rows, degree, last) if rows >= 1 && degree > 1 => {
@@ -112,24 +167,59 @@ fn iso_parameter(spline: &BSplineSurface, plane: &Plane) -> Option<(SurfParamTyp
             return None;
         }
     }
-    for row in 0..rows {
-        let h_row = heights.get(row)?;
-        let shift = displacement(at(row, 0)?, at(row + 1, 0)?);
-        for i in 1..=last {
+    // How far the control points of a row lie off its height, and the net off the translates.
+    let origin = plane.position().origin();
+    let mut reach = origin.x.abs().max(origin.y.abs()).max(origin.z.abs());
+    let mut uneven = 0.0_f64;
+    for (row, h_row) in heights.iter().enumerate() {
+        for i in 0..=last {
             let p = at(row, i)?;
-            let q = at(row + 1, i)?;
-            if (q.w != NOW && q.w != 1.0)
-                || q.z == NOZ
-                || !exact::is_zero(&exact::sub(&height(plane, p)?, h_row))
-                || !displacement(p, q)
-                    .iter()
-                    .zip(&shift)
-                    .all(|(delta, reference)| exact::is_zero(&exact::sub(delta, reference)))
-            {
-                return None;
-            }
+            reach = reach.max(p.x.abs()).max(p.y.abs()).max(p.z.abs());
+            uneven = uneven.max(size(&exact::sub(&height(plane, p)?, h_row)));
         }
     }
+    let rounding = ROUNDING * reach;
+    let mut exact = uneven <= 0.0;
+    for row in 0..rows {
+        let shift = displacement(at(row, 0)?, at(row + 1, 0)?);
+        let mut skew = 0.0_f64;
+        for i in 1..=last {
+            for (delta, reference) in displacement(at(row, i)?, at(row + 1, i)?)
+                .iter()
+                .zip(&shift)
+            {
+                skew = skew.max(size(&exact::sub(delta, reference)));
+            }
+        }
+        exact &= skew <= 0.0;
+        let ruling: f64 = shift.iter().map(|x| size(x)).sum::<f64>() + 3.0 * skew;
+        let rise = size(&exact::sub(heights.get(row + 1)?, heights.get(row)?));
+        let clear = rise - 2.0 * uneven;
+        let near =
+            uneven.max(skew) <= rounding && clear > 0.0 && uneven * ruling <= allowed * clear;
+        if !near {
+            return None;
+        }
+    }
+    // The first and the last row lie wholly either side of the plane.
+    if !(size(first_h) > uneven && size(last_h) > uneven) {
+        return None;
+    }
+    let profile_knots = if direction == SurfParamType::U {
+        net.v_knots()
+    } else {
+        net.u_knots()
+    };
+    let found = |t: f64| Iso {
+        direction,
+        t,
+        multi_span,
+        exact,
+        profile_spans: profile_knots
+            .windows(2)
+            .filter(|w| matches!(w, [a, b] if a < b))
+            .count(),
+    };
     let lo = *span_knots.first()?;
     let hi = *span_knots.last()?;
     for row in 0..rows {
@@ -140,12 +230,12 @@ fn iso_parameter(spline: &BSplineSurface, plane: &Plane) -> Option<(SurfParamTyp
         let k0 = *span_knots.get(row)?;
         let k1 = *span_knots.get(row + 1)?;
         if sa == 0 {
-            return (k0 > lo && k0 < hi).then_some((direction, k0, multi_span));
+            return (k0 > lo && k0 < hi).then(|| found(k0));
         }
         if sa * sb == -1 {
             let fraction = exact::to_f64(a) / exact::to_f64(&exact::sub(a, b));
             let t = (k1 - k0).mul_add(fraction, k0);
-            return (t > k0 && t < k1).then_some((direction, t, multi_span));
+            return (t > k0 && t < k1).then(|| found(t));
         }
     }
     None
@@ -197,6 +287,153 @@ fn section_uv_curves(
     Ok(Some((spline_uv, plane_uv)))
 }
 
+/// How close all the control points of a piece lie where the check of a B-spline curve refuses it
+/// (`BSplineCurve::has_internal_pole` as the check calls it).
+const PIECE_TOL: f64 = ZONE_TOL_3D / 10.0;
+
+/// What is left of an isocurve without its pieces that are too short to be curves.
+struct Parts {
+    /// The isocurve itself, or its parts before, between, and after the pieces left out.
+    curves: Vec<Curve>,
+    /// Whether it still has a piece that only a trace can do without.
+    traced: bool,
+}
+
+/// `curve` without its pieces too short to be curves. Each lies between two full breaks (knots as
+/// often as the degree), a hair apart, where the curve runs straight on. The parts on either side
+/// keep every knot and control point, so they are the isocurve itself, at its own parameters: a
+/// trim on the wall or the plane that follows it still does. Between two parts there is a gap as
+/// long as the piece, which must be within `tolerance`.
+///
+/// A piece where the two breaks turn a corner together stays. One that does not lie between two
+/// full breaks, or is longer than `tolerance`, is for a trace.
+fn without_short_pieces(curve: BSplineCurve, tolerance: f64) -> Result<Parts> {
+    let mut curves = Vec::new();
+    let mut traced = false;
+    if let Some(nurb) = curve.gw_nurb() {
+        let (points, knots, degree) = (nurb.cpts(), nurb.knots(), nurb.degree());
+        // the first control point of the part being read, and of the next span to look at
+        let (mut start, mut next) = (0, 0);
+        while let Some(first) = short_piece(points, knots, degree, next) {
+            let last = first + degree;
+            next = first + 1;
+            match piece_between_breaks(points, knots, degree, first) {
+                Some(Piece::Straight(gap)) if gap <= tolerance => {
+                    curves.extend(part(points, knots, degree, start, first)?);
+                    (start, next) = (last, last);
+                }
+                Some(Piece::Corner) => {}
+                Some(Piece::Straight(_)) | None => traced = true,
+            }
+        }
+        if start > 0 {
+            let end = points.len().saturating_sub(1);
+            curves.extend(part(points, knots, degree, start, end)?);
+        }
+    }
+    if curves.is_empty() {
+        curves.push(Curve::from(curve));
+    }
+    Ok(Parts { curves, traced })
+}
+
+/// A short piece between two full breaks.
+enum Piece {
+    /// The curve runs straight on across it; the distance between its ends.
+    Straight(f64),
+    /// The curve turns there.
+    Corner,
+}
+
+/// The short piece with the control points `first..=first + degree`, where it lies between two
+/// full breaks with a span on either side.
+fn piece_between_breaks(
+    points: &[CPoint],
+    knots: &[f64],
+    degree: usize,
+    first: usize,
+) -> Option<Piece> {
+    let last = first + degree;
+    let at = |i: usize| points.get(i).map(|p| p.to_euclid());
+    let (start, end) = (*knots.get(last)?, *knots.get(last + 1)?);
+    let full = |copies: &[f64], t: f64| copies.iter().all(|&copy| copy == t);
+    let breaks = *knots.get(first)? < start
+        && full(knots.get(first + 1..=last)?, start)
+        && full(knots.get(last + 1..=last + degree)?, end)
+        && *knots.get(last + 1 + degree)? > end;
+    if !breaks {
+        return None;
+    }
+    let (before, from) = (at(first.checked_sub(1)?)?, at(first)?);
+    let (to, after) = (at(last)?, at(last + 1)?);
+    let straight = match ((from - before).unitize(), (after - to).unitize()) {
+        (Ok(arriving), Ok(leaving)) => arriving.dot(leaving) > COSINE_TOL,
+        _ => false,
+    };
+    Some(if straight {
+        Piece::Straight(from.distance(to))
+    } else {
+        Piece::Corner
+    })
+}
+
+/// The part of a curve with the control points `start..=end`, each of the two an end of the curve
+/// or at a full break of it. `None` for less than a span.
+fn part(
+    points: &[CPoint],
+    knots: &[f64],
+    degree: usize,
+    start: usize,
+    end: usize,
+) -> Result<Option<Curve>> {
+    let (Some(own), Some(spans)) = (points.get(start..=end), knots.get(start..=end + degree + 1))
+    else {
+        return Ok(None);
+    };
+    if end < start + degree {
+        return Ok(None);
+    }
+    let mut spans = spans.to_vec();
+    // a break holds the knot as often as the degree, an end once more
+    if start > 0 {
+        if let (Some(outer), Some(&t)) = (spans.first_mut(), knots.get(start + degree)) {
+            *outer = t;
+        }
+    }
+    if end + 1 < points.len() {
+        if let (Some(outer), Some(&t)) = (spans.last_mut(), knots.get(end + 1)) {
+            *outer = t;
+        }
+    }
+    let nurb = NurbCurve::new(own.to_vec(), degree, spans)?;
+    Ok(Some(Curve::from(BSplineCurve::from_nurb(nurb, 3, false))))
+}
+
+/// The first control point, from `from` on, of a knot span whose control points all lie within
+/// [`PIECE_TOL`] of it.
+fn short_piece(points: &[CPoint], knots: &[f64], degree: usize, from: usize) -> Option<usize> {
+    (from..points.len()).find(|&first| {
+        let last = first + degree;
+        let spans = matches!((knots.get(last), knots.get(last + 1)), (Some(a), Some(b)) if a < b);
+        spans
+            && points.get(first..=last).is_some_and(|piece| {
+                let mut piece = piece.iter().map(|p| p.to_euclid());
+                piece
+                    .next()
+                    .is_some_and(|from| piece.all(|p| from.closer_than(PIECE_TOL, p)))
+            })
+    })
+}
+
+/// Whether `curve` passes the check of an edge's curve: no kink, no point it stands still at and
+/// no bend too sharp for its length. The general way cuts a section at those.
+fn makes_an_edge(k: &Kernel, curve: &Curve) -> Result<bool> {
+    let CurveKind::BSpline(spline) = curve.kind() else {
+        return Ok(false);
+    };
+    spline.assert_valid(k, None, true, ObjectKey(0))
+}
+
 pub(crate) fn intersect(
     k: &Kernel,
     spline: &BSplineSurface,
@@ -205,9 +442,20 @@ pub(crate) fn intersect(
     plane_domain: &Extent2d,
     tolerance: f64,
 ) -> Result<Option<SurfaceIntersection>> {
-    let Some((direction, t, multi_span)) = iso_parameter(spline, plane) else {
+    let allowed = ISO_SHARE * tolerance.min(k.tolerances.zone_tol_3d);
+    let Some(Iso {
+        direction,
+        t,
+        multi_span,
+        exact,
+        profile_spans,
+    }) = iso_parameter(spline, plane, allowed)
+    else {
         return Ok(None);
     };
+    if !exact && (profile_spans > MOST_SPANS || k.contact_readings().traces_turned_walls()) {
+        return Ok(None);
+    }
     let interval = if direction == SurfParamType::U {
         domain.u_interval()
     } else {
@@ -230,18 +478,35 @@ pub(crate) fn intersect(
             uv_iso_curve: false,
         },
     )?;
-    let clip = plane.clip_curve(
-        k,
-        plane_domain,
-        &Curve::from(iso.curve),
-        tolerance,
-        ClipPurpose::Section,
-    )?;
-    if !clip.proper_crossings || clip.curves.is_empty() {
+    let Parts { curves, traced } = without_short_pieces(iso.curve, tolerance)?;
+    // A part ends at a break, a hair from the next one: a trim found by dropping it onto the wall
+    // can start on the piece left out. Both its trims are known.
+    let known_trims = multi_span || curves.len() > 1;
+    let mut clipped = Vec::new();
+    for curve in curves {
+        let clip = plane.clip_curve(k, plane_domain, &curve, tolerance, ClipPurpose::Section)?;
+        if !clip.proper_crossings {
+            return Ok(None);
+        }
+        clipped.extend(clip.curves);
+    }
+    if clipped.is_empty() {
         return Ok(None);
     }
     let mut result = SurfaceIntersection::default();
-    for curve in clip.curves {
+    for curve in clipped {
+        // A short piece that could not be left out: the general intersector's trace merges it
+        // (`SurfaceIntersector::collapse_pole_spans`, at the same tolerance).
+        if traced {
+            if let CurveKind::BSpline(piece) = curve.kind() {
+                if piece.has_internal_pole(k, PIECE_TOL)? {
+                    return Ok(None);
+                }
+            }
+        }
+        if !exact && !makes_an_edge(k, &curve)? {
+            return Ok(None);
+        }
         let Some(bound) = plane
             .curve_deviation(&curve)
             .filter(|&gap| gap <= tolerance)
@@ -253,7 +518,7 @@ pub(crate) fn intersect(
         } else {
             TsectCurveType::Crossing
         };
-        let (uv1, uv2) = if multi_span {
+        let (uv1, uv2) = if known_trims {
             if kind == TsectCurveType::Touching {
                 return Ok(None);
             }
@@ -270,6 +535,9 @@ pub(crate) fn intersect(
         result.deviations.push(bound);
         result.surface1_uv_curves.push(uv1);
         result.surface2_uv_curves.push(uv2);
+    }
+    if !exact {
+        k.contact_readings().note_walls_own_curve();
     }
     Ok(Some(result))
 }

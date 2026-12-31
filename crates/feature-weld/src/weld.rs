@@ -14,6 +14,8 @@ pub const MAX_NAME_LEN: usize = 1 << 20;
 /// The longest id or system name a point's [`PickSource`] holds, in bytes.
 pub const MAX_SOURCE_BYTES: usize = 256;
 pub const MAX_PICKS: usize = 256;
+/// The most layers a surfacing weld is built in.
+pub(crate) const MAX_LAYERS: f64 = 20.0;
 pub const TYPES: &[&str] = &["fillet", "butt", "edge", "plug", "spot", "seam", "stud", "surfacing", "tack"];
 /// Pick groups. `backing` is the face of a backing strip a butt weld's root lies on (T50): one face
 /// pick, only with a backing root ([`BACKING_ROOTS`]). `start` is the face of a part at the end of

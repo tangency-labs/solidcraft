@@ -6,7 +6,8 @@
 
 use serde_json::{Value, json};
 use solidcraft_engine::doc::drawing::{Drawing, Updates};
-use solidcraft_engine::geom::{cell::Projection, paper::line::LineGroup};
+use solidcraft_engine::geom::paper::line::{LineGroup, LineWeights, Pen, Pens};
+use solidcraft_engine::geom::{cell::Projection, date::DateFormat};
 
 use crate::SolveApp;
 use crate::ui_kit;
@@ -23,6 +24,9 @@ pub(crate) struct Settings {
     pub(super) owner: (u64, u64),
     /// What is typed in the font list's search field.
     font_filter: String,
+    /// The text typed in each line weight's field, in [`Pen::ALL`]'s order, and the weights it was
+    /// filled from: filled again when the drawing's weights change (a change here, an undo, a redo).
+    weights: ([String; 9], Option<LineWeights>),
     /// The engine's note on why the drawing's text is set in the built-in font, with the font it
     /// was made for: made again only when the drawing's font changes (a pick, an undo, a redo).
     font_note: Option<(String, Note)>,
@@ -102,7 +106,7 @@ pub(crate) fn available(app: &SolveApp) -> bool {
 /// The window for the drawing open now; none without one.
 pub(super) fn open(app: &SolveApp) -> Option<Settings> {
     let drawing = app.session.drawing(COMMAND).ok().filter(|_| super::active(app))?;
-    Some(Settings { owner: (app.session.uid, drawing.id), font_filter: String::new(), font_note: None })
+    Some(Settings { owner: (app.session.uid, drawing.id), font_filter: String::new(), weights: Default::default(), font_note: None })
 }
 
 /// Draw the window when it is open, and run the change a row asked for. Called once per frame.
@@ -116,6 +120,9 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let mut change = None;
     let closed = ui_kit::Window::new(egui::Id::unique("sc_drawing_settings"), "settings", tr!("cmd.drawing_set")).show_body(ctx, |ui| {
         change = rows(ui, &drawing, &mut settings.font_filter, note.as_deref());
+        if let Some(weights) = weight_rows(ui, &drawing, &mut settings.weights) {
+            change = Some(("line_weights", weights));
+        }
     });
     if let Some((key, value)) = change {
         apply(app, &mut settings, key, value);
@@ -136,7 +143,7 @@ fn apply(app: &mut SolveApp, settings: &mut Settings, key: &str, value: Value) {
                 settings.font_note = Some((font.to_string(), Note::Ready(reply["font_note"].as_str().map(str::to_string))));
             }
         }
-        Err(error) => app.set_status(error, true),
+        Err(error) => super::say_refused(app, COMMAND, &error),
     }
 }
 
@@ -178,6 +185,23 @@ fn rows(ui: &mut egui::Ui, drawing: &Drawing, font_filter: &mut String, note: Op
     }
     help(ui, label, "ui.drawing_settings.language_help");
 
+    let label = tr!("ui.drawing_settings.dates");
+    // The computer's own order, as every drawing had before formats, comes last.
+    let older = drawing.dates == DateFormat::Computer;
+    let formats: Vec<DateFormat> = DateFormat::ALL.into_iter().chain([DateFormat::Computer]).collect();
+    let name = |format: DateFormat| format.pattern().unwrap_or(tr!("ui.drawing_settings.dates_computer"));
+    let selected = formats.iter().position(|format| *format == drawing.dates);
+    let options = || {
+        let key = |format: &DateFormat| serde_json::to_value(format).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+        formats.iter().map(|format| (key(format), name(*format).to_string())).collect::<Vec<_>>()
+    };
+    if let Some(index) = pick(ui, label, "drawing_settings_dates", name(drawing.dates), options, selected)
+        && let Some(format) = formats.get(index)
+    {
+        change = Some(("dates", json!(format)));
+    }
+    help(ui, label, if older { "ui.drawing_settings.dates_computer_help" } else { "ui.drawing_settings.dates_help" });
+
     let label = tr!("ui.drawing_settings.updates");
     let updates = [(Updates::Automatic, "ui.drawing_panel.auto", "automatic"), (Updates::Deferred, "ui.drawing_settings.deferred", "deferred")];
     if let Some(updates) = segments(ui, label, "updates", drawing.updates, &updates) {
@@ -190,6 +214,62 @@ fn rows(ui: &mut egui::Ui, drawing: &Drawing, font_filter: &mut String, note: Op
     ui.separator();
     ui_kit::text(ui, tr!("ui.drawing_settings.drawing_immediate"), ui_kit::Text::Note("drawing_settings_immediate"));
     change
+}
+
+/// The line weights' rows (#25625): one field per layer, its weight in millimetres, or empty for the
+/// line group's width, which its hint shows. Enter in a field sets that layer alone: the
+/// `line_weights` value `drawing.set` takes, `null` for an emptied field. A field that can't be read
+/// is sent as typed, so the engine's refusal says why on the status line.
+fn weight_rows(ui: &mut egui::Ui, drawing: &Drawing, typed: &mut ([String; 9], Option<LineWeights>)) -> Option<Value> {
+    // Only a field whose saved weight changed is refilled, so text typed in another and not yet
+    // entered stays. A saved weight fills its field in full (`0.3556 mm`, not rounded), so entering
+    // it unchanged saves the same width.
+    if typed.1 != Some(drawing.line_weights) {
+        for (text, pen) in typed.0.iter_mut().zip(Pen::ALL) {
+            let saved = drawing.line_weights.get(pen);
+            if typed.1.is_none_or(|was| was.get(pen) != saved) {
+                *text = saved.map(|weight| format!("{} mm", weight.get())).unwrap_or_default();
+            }
+        }
+        typed.1 = Some(drawing.line_weights);
+    }
+    ui.separator();
+    ui_kit::text(ui, tr!("ui.drawing_settings.line_weights"), ui_kit::Text::Note("drawing_settings_line_weights"));
+    let group = Pens::from(drawing.line_group);
+    let mut change = None;
+    for (text, pen) in typed.0.iter_mut().zip(Pen::ALL) {
+        let label = solidcraft_ui_text::tr_by_id(layer_label(pen));
+        let width = format!("{} mm", trimmed(group.width_mm(pen)));
+        let hint = tr!("ui.drawing_settings.line_weight_hint", width = width.as_str());
+        let entered = ui_kit::row(ui, label, |ui| ui_kit::hint_field(ui, text, &hint));
+        if entered {
+            let value = if text.trim().is_empty() { Value::Null } else { json!(text.trim()) };
+            change = Some(json!({ pen.name(): value }));
+        }
+    }
+    help(ui, tr!("ui.drawing_settings.line_weights"), "ui.drawing_settings.line_weights_help");
+    change
+}
+
+/// A width in millimetres as short as it reads, for a hint: `0.5`, `0.35`, `0.13`.
+fn trimmed(mm: f64) -> String {
+    let text = format!("{mm:.3}");
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// The message id of a layer's label in the window.
+fn layer_label(pen: Pen) -> &'static str {
+    match pen {
+        Pen::Visible => "ui.drawing_settings.layer_visible",
+        Pen::Hidden => "ui.drawing_settings.layer_hidden",
+        Pen::Tangent => "ui.drawing_settings.layer_tangent",
+        Pen::Centre => "ui.drawing_settings.layer_centre",
+        Pen::Dimension => "ui.drawing_settings.layer_dimension",
+        Pen::SectionLine => "ui.drawing_settings.layer_section_line",
+        Pen::Hatching => "ui.drawing_settings.layer_hatching",
+        Pen::SectionOutline => "ui.drawing_settings.layer_section_outline",
+        Pen::Sketch => "ui.drawing_settings.layer_sketch",
+    }
 }
 
 /// A row of segments over `choices` (value, message id, handle suffix): the value picked, when it
@@ -237,16 +317,20 @@ fn pick(
 fn font_row(ui: &mut egui::Ui, drawing: &Drawing, filter: &mut String, note: Option<&str>) -> Option<String> {
     let label = tr!("ui.drawing_settings.font");
     let builtin = tr!("sketch_text.builtin_font", family = solidcraft_engine::sketch::DEFAULT_FONT_FAMILY);
-    let current = if drawing.font.trim().is_empty() { builtin.clone() } else { drawing.font.clone() };
+    let current = if drawing.font.trim().is_empty() { builtin.as_str() } else { crate::sketch_text::shown_family(&drawing.font) };
     let families = crate::sketch_text::families(ui.ctx());
     let mut options = vec![ui_kit::SearchOption { value: "", label: &builtin, handle: Some(FONT_BUILT_IN) }];
     if let Some(list) = &families {
-        options.extend(list.iter().map(|family| ui_kit::SearchOption { value: family, label: family, handle: None }));
+        options.extend(list.iter().map(|family| ui_kit::SearchOption {
+            value: family,
+            label: crate::sketch_text::shown_family(family),
+            handle: None,
+        }));
     }
     let loading = families.is_none().then(|| tr!("sketch_text.loading_fonts"));
     let chosen = ui_kit::row(ui, label, |ui| {
-        let mut preview = crate::font_preview::FontDropdownPreview::new(ui.ctx(), crate::font_preview::BuiltinFont::Sketch);
-        ui_kit::searchable_dropdown_with_painter(ui, "drawing_settings_font", &current, filter, &options, None, loading, &mut preview)
+        let mut preview = crate::font_preview::FontDropdownPreview::new(ui.ctx(), crate::font_preview::BuiltinFont::Sketch, drawing.font.trim());
+        ui_kit::searchable_dropdown_with_painter(ui, "drawing_settings_font", current, filter, &options, None, loading, &mut preview)
     });
     if let Some(note) = note {
         let note = crate::i18n::tr_diagnostic(note);
