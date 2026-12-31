@@ -1713,6 +1713,33 @@ fn entering_again_keeps_the_tab_the_first_edit_opened() {
     assert_eq!(f.app.docs.count(), 1);
 }
 
+/// A double-click on a linked component's name in the Browser opens its design in another tab and
+/// starts no rename, which would be out of reach there. With `double_click_components` off the
+/// design stays closed, so the name is renamed as any other component's.
+#[test]
+fn a_double_click_on_a_linked_components_name_renames_it_only_when_its_design_stays_closed() {
+    for opens in [true, false] {
+        let mut f = assembly(&format!("name-{opens}"));
+        let mut h = crate::scenario::Harness::new();
+        *h.app = std::mem::replace(&mut f.app, SolveApp::new(Session::default(), Default::default()));
+        h.app.home.open = false;
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+        h.app.preferences.double_click_components = opens;
+        h.settle();
+        let label = h.app.session.doc.occurrence_of(f.plate).unwrap().name.clone();
+        let name = crate::scenario::rect_of(&format!("row_label:{label}")).unwrap().center();
+        h.call("ui.click", json!({"x": name.x, "y": name.y, "double": true}));
+        h.frames(2);
+        settle(&mut h.app);
+        assert_eq!(showing(&h.app, &f.plate_file), opens);
+        let renaming = matches!(h.app.menu.rename.as_ref().map(|r| &r.what), Some(crate::context_menu::RenameWhat::Component(c)) if *c == f.plate);
+        assert_eq!(renaming, !opens, "design opened: {opens}");
+        if !opens {
+            assert_eq!(h.app.session.active_component, f.plate);
+        }
+    }
+}
+
 #[test]
 fn turned_off_or_unsaved_double_clicking_a_linked_component_does_what_it_did() {
     let mut f = assembly("off");

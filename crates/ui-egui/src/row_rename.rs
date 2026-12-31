@@ -1,7 +1,8 @@
 //! Renaming a tree row in the row itself, the same way in the browser and in the History on the
 //! left. A slower second click on a row's name (the same row clicked again, plainly, after the
 //! double-click delay) is held back for that delay and then renames, so the first click of a
-//! double-click never starts a rename and a double-click keeps editing or opening the row. The
+//! double-click never starts this rename and a double-click keeps editing or opening the row (on a
+//! component's name in the browser it activates the component and renames it at once). The
 //! History calls [`slow_click`] (the browser's panel holds the same gesture), and both trees call
 //! [`editor`], so the editor's look cannot drift apart.
 use egui::{Rect, pos2};
