@@ -41,7 +41,8 @@ impl LinkedDesigns for RobotDesigns {
             return Err(format!("{shown}: it links back to a design being expanded, which would never end"));
         }
         let bytes = read_link(&file, from, false).map_err(|e| e.to_string())?;
-        let (doc, saved) = parse_design_bytes(&Source::File(file.clone()), &bytes).map_err(|e| e.to_string())?;
+        let (mut doc, saved) = parse_design_bytes(&Source::File(file.clone()), &bytes).map_err(|e| e.to_string())?;
+        doc.runs_on = solidcraft_doc::kernel_stamp::RunsOn::as_here();
         let selected = selected_configuration(link);
         if let Some(selected) = selected
             && let Some(row) = selected.row

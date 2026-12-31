@@ -4314,6 +4314,34 @@ pub fn beside_a_round_face(b: &Brep, edge: EdgeId) -> Result<bool> {
     Ok(round && faces.len() == 2)
 }
 
+/// Whether the chamfer of `size`, the first size along `first`, on `edge` with a round face beside it
+/// has both its ends on the faces' curves, each carried on, and no offsets from them that hold it.
+/// Larger ones, which run on past the round face, can have them again.
+///
+/// # Errors
+/// The kernel's errors from the topology walks and the section.
+pub fn held_by_no_offsets(
+    k: &Kernel,
+    b: &mut Brep,
+    edge: EdgeId,
+    first: FaceId,
+    size: ChamferSize,
+) -> Result<bool> {
+    if !beside_a_round_face(b, edge)? {
+        return Ok(false);
+    }
+    let Some(s) = edge_section(k, b, edge, first)? else {
+        return Ok(false);
+    };
+    Ok(s.wedge > 0.0
+        && s.wedge < crate::math::PI
+        && chamfer_section::ends(s.wedge, s.bends, size).is_some()
+        && !matches!(
+            chamfer_section::offsets(s.wedge, s.bends, size)?,
+            chamfer_section::Section::Fits(_)
+        ))
+}
+
 /// The chamfer of `size`, the first size along `first`, on the convex straight `edge` with a round
 /// face beside it: where it lies, and the cut that makes it (solidcraft#40686). `None` where this
 /// is not such an edge.

@@ -12,7 +12,8 @@ use solidcraft_kernel_api::op_values::{
 use solidcraft_kernel_api::picks::EdgeSought;
 use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::{
-    BoolOp, ChamferSide, Continuity, DomeShape, DraftCorner, FilletTurn, FirstFace, FurtherSide, Mesh, RailFit, ShortSides, TrimKeep,
+    BoolOp, ChamferSide, Continuity, DomeShape, DraftCorner, FilletTurn, FirstFace, FurtherSide, Mesh, RailFit, ShortSides, SweepOrientation,
+    TrimKeep,
 };
 
 use super::body::{Body, SplitTool, refused};
@@ -2061,11 +2062,11 @@ pub fn shell(_b: &Body, _open: &[Vec3], _thickness: f64) -> Result<Body> {
     refused("shell")
 }
 
-/// [`shell`], with each place where it left the wall thicker than asked.
+/// [`shell`], with what it made otherwise than asked.
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn shell_with_walls(_b: &Body, _open: &[Vec3], _thickness: f64) -> Result<(Body, Vec<crate::ThickWall>)> {
+pub fn shell_noted(_b: &Body, _open: &[Vec3], _thickness: f64) -> Result<(Body, crate::ShellNotes)> {
     refused("shell")
 }
 
@@ -2484,6 +2485,23 @@ pub fn sweep_sheet_points_with(_plane: &Plane, _chains: &[Vec<Seg2>], _path: &[V
     refused("sweep sheet points with")
 }
 
+/// The orientation of a sweep along `path` that keeps its profile at a fixed angle to the faces
+/// `faces` of `body`, on which the path has to lie.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn sweep_over_faces(_body: &Body, _faces: &[usize], _path: &[PathSeg], _twist: f64) -> Result<SweepOrientation> {
+    refused("sweep over faces")
+}
+
+/// `sweep_over_faces` along a path through 3D sketch curves.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn sweep_over_faces_point_path(_body: &Body, _faces: &[usize], _path: &PointPath, _twist: f64) -> Result<SweepOrientation> {
+    refused("sweep over faces point path")
+}
+
 /// `sweep_sheet_with` with each run of segments that `one_curve` says are pieces of one curve
 /// swept into one wall (`adapter::sweep_sheet_whole_curves`).
 ///
@@ -2833,6 +2851,18 @@ pub fn patch_edges_across(
     _spec: &solidcraft_kernel_api::op_values::PatchSpec,
 ) -> Result<(Body, solidcraft_kernel_api::op_values::PatchReport)> {
     refused("patch edges across")
+}
+
+/// A patch on each closed loop of the edges at `at`, as `spec` asks, with what each fill achieved.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn patch_loops_across(
+    _bodies: &[&Body],
+    _at: &[Vec3],
+    _spec: &solidcraft_kernel_api::op_values::PatchSpec,
+) -> Result<Vec<(Body, solidcraft_kernel_api::op_values::PatchReport)>> {
+    refused("patch loops across")
 }
 
 /// A patch on the loop of edges at `at` as `spec` asks, with what the general fill achieved.

@@ -942,7 +942,7 @@ fn straight_over_mouths_of(
         let on_carried = |carried: &Body| straight_over_mouths_of(carried, blend(carried)?, picks, (contact, beside), blend, left);
         let traced = |carried: &Traced| carried.blended(&[*pick], &[e], on_carried);
         for c in &found {
-            if let Some(b) = carried_on_found(body, (&[*c], &rec, e), (contact.reach(), PastTurn::SameSection, beside), traced)?
+            if let Some(b) = carried_on_found(body, (&[*c], &rec, e), (contact.reach(), PastTurn::SameSection, beside, false), traced)?
                 && mouths_run_on(body, *pick, contact, &b)?.is_none()
             {
                 return Ok(Some(b));
@@ -981,7 +981,7 @@ fn mouths_run_on(body: &Body, pick: Vec3, contact: Reaches, made: &Body) -> Resu
         return Ok(None);
     }
     let rec = Faces::of(body)?;
-    let steps = CarryOn { body, faces: Some((&rec, e)), beside: None };
+    let steps = CarryOn { body, faces: Some((&rec, e)), beside: None, rolls: false };
     let mut whole = Vec::new();
     for c in found {
         if !solidcore_ops::CarryOnOps::raised(&steps, &c)?.short {
@@ -1018,11 +1018,12 @@ fn carried_on_round(
     let blend = |carried: &Traced| carried.blended(&[pick], &[e], &blend);
     // A face that ends before the round does, with a hole in it or beside it: the round as it is
     // without the hole, less the hole (solidcraft#39498).
+    let mut keep_found = found;
     if rolls {
         let lost = std::cell::Cell::new(None);
         let bosses = (beside != Beside::Unread).then_some(BossesBeside { edge: e, reach, lost: &lost });
-        let steps = CarryOn { body, faces: Some((&rec, e)), beside: bosses };
-        match solidcore_ops::blend_over_holes(&steps, &Traced::asked(body), &found, body.size(), &blend) {
+        let steps = CarryOn { body, faces: Some((&rec, e)), beside: bosses, rolls: true };
+        match solidcore_ops::blend_over_holes(&steps, &Traced::asked(body), &keep_found, body.size(), &blend) {
             Ok(solidcore_ops::OverHoles::Built(c)) => {
                 return Ok(Some(carried_over_body(c, body, e)));
             }
@@ -1030,19 +1031,34 @@ fn carried_on_round(
             Ok(solidcore_ops::OverHoles::No) => {}
             Err(f) => return Err(carried_on_failure(failed_step(f))),
         }
+        // Try faces that hold the round without cutting it off square into a flat ledge first (so
+        // carrying a split floor lets the round roll over a low wall), and fall back to
+        // `wholly_past_ledge` faces (e.g. a low rib on a split floor where the rolled round stops
+        // before the slot, or a curved/notched top #39163); `carry_on` rejects any straight-ledge
+        // face whose outline actually clips the built round (#41569).
+        let (mut no_ledge, mut past_ledge) = (Vec::with_capacity(keep_found.len()), Vec::new());
+        for c in keep_found {
+            if c.other.is_some() && c.turn.is_none() && c.other_turns.is_none() && solidcore_ops::CarryOnOps::raised(&steps, &c)?.wholly_past_ledge {
+                past_ledge.push(c);
+                continue;
+            }
+            no_ledge.push(c);
+        }
+        no_ledge.extend(past_ledge);
+        keep_found = no_ledge;
     }
     // A ball that needs the ends of both faces: the face to carry on is the one that leaves no ledge,
     // and with none the round is refused before anything is built (solidcraft#43591).
-    let found = if rolls {
-        solidcore_ops::carried_without_ledge(ops, order, e, reach, found)
+    let keep_found = if rolls {
+        solidcore_ops::carried_without_ledge(ops, order, e, reach, keep_found)
             .map_err(|err| crate::body::ops_failure("measuring the ends of the two faces", err))?
     } else {
-        found
+        keep_found
     };
-    if found.is_empty() {
+    if keep_found.is_empty() {
         return Ok(None);
     }
-    carried_on_found(body, (&found, &rec, e), (reach, past_turn, beside), blend)
+    carried_on_found(body, (&keep_found, &rec, e), (reach, past_turn, beside, rolls), blend)
 }
 
 thread_local! {
@@ -1137,13 +1153,13 @@ fn builds_without<T>(body: &Body, holes: &[solidcore_ops::OpenHole], blend: impl
 fn carried_on_found(
     body: &Body,
     (found, rec, e): (&[solidcore_ops::CarriedFace], &Faces, usize),
-    (reach, past_turn, beside): (f64, PastTurn, Beside),
+    (reach, past_turn, beside, rolls): (f64, PastTurn, Beside, bool),
     blend: impl Fn(&Traced) -> Result<Traced>,
 ) -> Result<Option<Body>> {
     let asked = Traced::asked(body);
     let lost = std::cell::Cell::new(None);
     let bosses = (beside != Beside::Unread).then_some(BossesBeside { edge: e, reach, lost: &lost });
-    let steps = CarryOn { body, faces: Some((rec, e)), beside: bosses };
+    let steps = CarryOn { body, faces: Some((rec, e)), beside: bosses, rolls };
     let refused = std::cell::RefCell::new(None);
     let keeping = std::cell::Cell::new(beside == Beside::Unread);
     // whether a face was passed over because the round on it would remove a boss or a hole
@@ -1228,7 +1244,7 @@ fn carried_on_loop(body: &Body, picks: &[Vec3], reach: f64, blend: impl Fn(&Body
     let (ops, order) = &*form;
     let Ok(Some(plan)) = solidcore_ops::carried_loop_ordered(ops, order, &picked, reach) else { return Ok(None) };
     let rec = Faces::of(body)?;
-    let steps = CarryOn { body, faces: Some((&rec, first)), beside: None };
+    let steps = CarryOn { body, faces: Some((&rec, first)), beside: None, rolls: false };
     let blend = |carried: &Traced| carried.blended(picks, &at, &blend);
     match solidcore_ops::carry_on_loop(&steps, &Traced::asked(body), &plan, body.size(), blend) {
         Ok(Some(b)) => Ok(Some(over_body_alone(b.body, b.from, body, &picked))),
@@ -1305,6 +1321,7 @@ struct CarryOn<'a> {
     body: &'a Body,
     faces: Option<(&'a Faces, usize)>,
     beside: Option<BossesBeside<'a>>,
+    rolls: bool,
 }
 
 /// The picked edge, how far its round reaches, and the first hole or boss the result lost.
@@ -1379,7 +1396,12 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
             None => Ok(solidcore_ops::Raised::default()),
         };
         match raised {
-            Ok(raised) => Ok(raised),
+            Ok(mut raised) => {
+                if !self.rolls {
+                    raised.straight_ledge_edge = false;
+                }
+                Ok(raised)
+            }
             Err(solidcore_ops::Error::Cancelled) => Err(crate::watch::cancelled_error("blend")),
             Err(e @ (solidcore_ops::Error::Reentered | solidcore_ops::Error::OutOfFuel { .. })) => {
                 Err(crate::body::ops_failure("taking the flat face's sheet", e))
@@ -1471,10 +1493,15 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
 
     fn carried_face_survives(&self, c: &solidcore_ops::CarriedFace, joined: &Traced, history: bool) -> Result<bool> {
         if history {
-            return Ok(joined
-                .body
-                .history()
-                .is_some_and(|h| h.faces.iter().any(|f| f.origins.contains(&crate::history::FaceOrigin::Face { operand: 0, face: c.face }))));
+            let Some(h) = joined.body.history() else { return Ok(false) };
+            if h.faces.iter().any(|f| f.origins.contains(&crate::history::FaceOrigin::Face { operand: 0, face: c.face })) {
+                return Ok(true);
+            }
+            let raised = solidcore_ops::CarryOnOps::raised(self, c)?;
+            return Ok(h
+                .faces
+                .iter()
+                .any(|f| raised.faces.iter().any(|&face| f.origins.contains(&crate::history::FaceOrigin::Face { operand: 0, face }))));
         }
         let what = "checking the carried face";
         let jform = joined.body.ops_body_result(what, || KernelError::Invalid("a mesh body has no faces".into()))?;
@@ -1540,7 +1567,7 @@ fn filled_past_rim_steps(body: &Body, picks: &[Vec3], reach: f64, blend: impl Fn
     let (ops, order) = &*form;
     let plan = solidcore_ops::fill_past_rim_ordered(ops, order, &picked, reach);
     let Ok(Some(plan)) = plan else { return Ok(None) };
-    let steps = CarryOn { body, faces: None, beside: None };
+    let steps = CarryOn { body, faces: None, beside: None, rolls: false };
     let blend = |carried: &Traced| carried.blended(picks, &picked, &blend);
     solidcore_ops::fill_past_rim(&steps, &Traced::asked(body), &plan, blend)
         .map(|joined| joined.map(|b| over_body_alone(b.body, b.from, body, &picked)))
@@ -1949,38 +1976,83 @@ pub fn fillet_max(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) ->
 /// the radius is the largest whose rounds stay on
 /// the faces on both sides of their edges, if one builds.
 pub fn fillet_max_why(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn, hint: Option<f64>) -> Result<FitSearch> {
-    fillet_max_why_removing(body, edges, radius, turn, hint).map(|(search, _)| search)
+    let at = |picks: &[Vec3], r: f64| fillet_turning_removing(body, picks, r, turn);
+    fillet_max_why_removing(body, edges, radius, hint, &Tried::new(&at, None)).map(|(search, _)| search)
+}
+
+/// Rounds the picks given at one radius: the body, and the picks whose edges a larger, overflowing
+/// round removed whole.
+pub type RoundAt<'a> = &'a dyn Fn(&[Vec3], f64) -> Result<(Body, Vec<Vec3>)>;
+
+/// Rounds each edge of a reduced fillet at its own radius: the body, and the picks whose edges are
+/// gone, `None` from a kernel that does not say.
+pub type RoundEach<'a> = &'a dyn Fn(&[f64]) -> Result<(Body, Option<Vec<Vec3>>)>;
+
+/// The kernel's rounds a search builds its candidates with, and how many it may still build.
+struct Tried<'a> {
+    at: RoundAt<'a>,
+    /// `None`: each search has its own budget ([`FIT_CANDIDATES`]) and nothing else.
+    left: Option<std::cell::Cell<usize>>,
+}
+
+impl<'a> Tried<'a> {
+    fn new(at: RoundAt<'a>, most: Option<usize>) -> Self {
+        Self { at, left: most.map(std::cell::Cell::new) }
+    }
+
+    /// `picks` rounded at `radius`, counted.
+    fn round(&self, picks: &[Vec3], radius: f64) -> Result<(Body, Vec<Vec3>)> {
+        self.count();
+        (self.at)(picks, radius)
+    }
+
+    fn count(&self) {
+        if let Some(left) = &self.left {
+            left.set(left.get().saturating_sub(1));
+        }
+    }
+
+    /// The most candidates the next search builds.
+    fn budget(&self) -> usize {
+        self.left.as_ref().map_or(FIT_CANDIDATES, |left| left.get().min(FIT_CANDIDATES))
+    }
 }
 
 /// [`fillet_max_why`], with the picks whose edges a larger, overflowing round removed whole at the
-/// radius found.
-fn fillet_max_why_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn, hint: Option<f64>) -> Result<(FitSearch, Vec<Vec3>)> {
+/// radius found, each size rounded by `rounds`.
+fn fillet_max_why_removing(body: &Body, edges: &[Vec3], radius: f64, hint: Option<f64>, rounds: &Tried<'_>) -> Result<(FitSearch, Vec<Vec3>)> {
     let _span = solidcraft_profile::span("kernel", "fillet_max");
     // What each size that built removed, where it did: the search keeps the body alone.
     let removed = std::cell::RefCell::new(Vec::new());
     let blend = |r: f64| -> Result<Body> {
-        let (rounded, gone) = fillet_turning_removing(body, edges, r, turn)?;
+        let (rounded, gone) = rounds.round(edges, r)?;
         if !gone.is_empty() {
             removed.borrow_mut().push((r, gone));
         }
         Ok(rounded)
     };
     let search = attempts::run("app.fit.fillet_max", || -> Result<FitSearch> {
-        let widest = largest_that_measures(body, radius, hint, blend)?;
+        let widest = largest_that_measures_within(body, radius, hint, blend, rounds.budget())?;
+        // With no rounds left to try it is not known whether these only cut across: the second search
+        // below then tries none, and this body, with its radius, is kept.
         let off = match &widest.found {
-            Some((r, rounded)) => leaves_a_sliver(body, rounded)? && cuts_across(body, edges, rounded, *r, solidcore_ops::fit_step(radius), blend)?,
+            Some((r, rounded)) => {
+                leaves_a_sliver(body, rounded)?
+                    && (rounds.budget() == 0 || cuts_across(body, edges, rounded, *r, solidcore_ops::fit_step(radius), blend)?)
+            }
             None => false,
         };
         if !off {
             return Ok(widest);
         }
-        let beside = largest_that_measures(body, radius, hint, |r| {
+        let on_both_sides = |r: f64| {
             let rounded = blend(r)?;
             match contact(body, edges, &rounded)? {
                 Some(Contact::BothSides) => Ok(rounded),
                 _ => Err(too_large("the round runs off the faces beside its edge")),
             }
-        })?;
+        };
+        let beside = largest_that_measures_within(body, radius, hint, on_both_sides, rounds.budget())?;
         let tried = widest.tried + beside.tried;
         let kept = if beside.found.is_some() { beside } else { widest };
         Ok(FitSearch { tried, ..kept })
@@ -2370,7 +2442,12 @@ pub type FitSearch = solidcraft_kernel_api::op_values::FitSearch<Body, KernelErr
 /// Where no smaller size measures either, or `body` itself can't be measured, so that no blend of
 /// it says anything of its size, the largest that builds is the one found.
 fn largest_that_measures(body: &Body, size: f64, hint: Option<f64>, blend: impl Fn(f64) -> Result<Body>) -> Result<FitSearch> {
-    solidcore_ops::with_estimated_sizes(|| largest_that_serves_within(size, hint, blend, FIT_CANDIDATES, |made| measures(body, made)))
+    largest_that_measures_within(body, size, hint, blend, FIT_CANDIDATES)
+}
+
+/// [`largest_that_measures`] with a budget of `budget` candidates.
+fn largest_that_measures_within(body: &Body, size: f64, hint: Option<f64>, blend: impl Fn(f64) -> Result<Body>, budget: usize) -> Result<FitSearch> {
+    solidcore_ops::with_estimated_sizes(|| largest_that_serves_within(size, hint, blend, budget, |made| measures(body, made)))
 }
 
 /// Whether `made`, a blend of `body`, can be measured, or `body` itself can't be, so that the
@@ -2493,32 +2570,76 @@ pub fn fillet_max_each(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
 /// As [`fillet_max_each`].
 pub fn fillet_max_each_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn, hint: Option<f64>) -> Result<Option<Reduced>> {
     let _span = solidcraft_profile::span("kernel", "fillet_max_each");
+    let at = |picks: &[Vec3], r: f64| fillet_turning_removing(body, picks, r, turn);
+    let each = |radii: &[f64]| fillet_each_removing(body, edges, radii, turn).map(|(b, gone)| (b, Some(gone)));
     // A search of sizes: its refusals name solidcore's estimates ([`largest_that_measures`]).
-    attempts::run("app.fit.fillet_max_each", || solidcore_ops::with_estimated_sizes(|| fillet_max_each_estimated(body, edges, radius, turn, hint)))
+    attempts::run("app.fit.fillet_max_each", || {
+        solidcore_ops::with_estimated_sizes(|| fillet_max_each_estimated(body, edges, radius, hint, &Tried::new(&at, None), &each))
+    })
+}
+
+/// [`fillet_max_each_removing`] with another kernel's rounds: the same search, each size rounded by
+/// `at` and the radii it ends on by `each`, with at most `most` rounds built or refused in all (one
+/// of them kept for `each`). Where
+/// they are spent it ends on the largest radius built so far, or finds none. A cancel ends it before
+/// the next round, with the stop as its error.
+///
+/// # Errors
+/// As [`fillet_max_each`].
+pub fn fillet_max_each_by(
+    body: &Body,
+    edges: &[Vec3],
+    radius: f64,
+    hint: Option<f64>,
+    most: usize,
+    at: RoundAt<'_>,
+    each: RoundEach<'_>,
+) -> Result<Option<Reduced>> {
+    let _span = solidcraft_profile::span("kernel", "fillet_max_each");
+    fillet_max_each_estimated(body, edges, radius, hint, &Tried::new(at, Some(most.saturating_sub(1))), each)
 }
 
 /// A reduced fillet: the radius per edge, the body and the picks whose edges are gone.
-type Reduced = (Vec<f64>, Body, Vec<Vec3>);
+pub type Reduced = (Vec<f64>, Body, Vec<Vec3>);
 
 /// [`fillet_max_each_removing`], under [`solidcore_ops::with_estimated_sizes`].
-fn fillet_max_each_estimated(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn, hint: Option<f64>) -> Result<Option<Reduced>> {
+fn fillet_max_each_estimated(
+    body: &Body,
+    edges: &[Vec3],
+    radius: f64,
+    hint: Option<f64>,
+    rounds: &Tried<'_>,
+    each: RoundEach<'_>,
+) -> Result<Option<Reduced>> {
     const MAX_GROUPS: usize = 8;
     const MAX_SEARCHES: usize = 2;
     let one = || -> Result<Option<Reduced>> {
-        let (search, gone) = fillet_max_why_removing(body, edges, radius, turn, hint)?;
+        let (search, gone) = fillet_max_why_removing(body, edges, radius, hint, rounds)?;
         Ok(search.found.map(|(r, b)| (vec![r; edges.len()], b, gone)))
     };
     let Some(groups) = interacting_groups(body, edges).filter(|g| g.len() > 1 && g.len() <= MAX_GROUPS) else { return one() };
     let mut radii = vec![radius; edges.len()];
     let mut searches = 0;
+    let mut removed = Vec::new();
     for g in &groups {
+        if crate::watch::cancelled() {
+            return Err(search_cancelled());
+        }
+        if rounds.budget() == 0 {
+            return one();
+        }
         let pts: Vec<Vec3> = g.iter().filter_map(|i| edges.get(*i).copied()).collect();
-        let r = match attempts::run("app.fit.group_probe", || fillet_turning(body, &pts, radius, turn)) {
-            Ok(_) => continue,
+        let r = match attempts::run("app.fit.group_probe", || rounds.round(&pts, radius)) {
+            Ok((_, gone)) => {
+                removed.extend(gone);
+                continue;
+            }
             Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) if searches < MAX_SEARCHES => {
                 searches += 1;
                 let named = if let KernelError::TooLarge(why) = &e { named_fit(why) } else { None };
-                match fillet_max_why(body, &pts, radius, turn, named)?.found {
+                let (search, gone) = fillet_max_why_removing(body, &pts, radius, named, rounds)?;
+                removed.extend(gone);
+                match search.found {
                     Some((r, _)) => r,
                     None => return one(),
                 }
@@ -2532,9 +2653,15 @@ fn fillet_max_each_estimated(body: &Body, edges: &[Vec3], radius: f64, turn: Fil
             }
         }
     }
-    match fillet_each_removing(body, edges, &radii, turn) {
-        Ok((b, gone)) => Ok(Some((radii, b, gone))),
-        Err(KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. }) => one(),
+    if crate::watch::cancelled() {
+        return Err(search_cancelled());
+    }
+    rounds.count();
+    match each(&radii) {
+        // The groups share no face, so each one's own rounds removed what the rounds of all do.
+        Ok((b, gone)) => Ok(Some((radii, b, gone.unwrap_or(removed)))),
+        // Refused by a kernel that rounds no edges at radii of their own.
+        Err(KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. } | KernelError::Refused { .. }) => one(),
         Err(e) => Err(e),
     }
 }
