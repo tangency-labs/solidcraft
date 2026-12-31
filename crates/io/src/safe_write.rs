@@ -6,7 +6,7 @@
 //! rename can replace it: a file saved with a backup is backed up first and then written in place
 //! ([`replace_in_place`]), and any other write is refused.
 
-use crate::design_lock::{FileStamp, changed_since};
+use crate::design_lock::{FileStamp, path_changed_since};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -551,6 +551,8 @@ fn replace_in_place(path: &Path, bytes: &[u8], stop: Option<Step>, expected: Opt
     if stop == Some(Step::BackupWritten) {
         return Ok(f);
     }
+    // Asked again: writing and flushing the whole backup can take a while.
+    check_expected(path, expected)?;
     if let Err(e) = overwrite(&mut f, bytes, true) {
         return Err(match overwrite(&mut f, &old, false) {
             Err(_) => std::io::Error::new(e.kind(), format!("{e}; the previous version is kept in {}", backup_path(path).display())),
@@ -600,7 +602,9 @@ fn overwrite(f: &mut fs::File, bytes: &[u8], report: bool) -> std::io::Result<()
 }
 
 /// `expected`: the version the save may replace (`None`: any). It is checked before the backup is
-/// replaced, so a refused save leaves that as it was too, and again right before the file is.
+/// replaced, so a save refused there leaves that as it was too, and again right before the file is.
+/// A save refused by that last check has already renewed the backup. The older one is not put back:
+/// the other program may be another SolidCraft, which has just made its own.
 fn write_steps(
     path: &Path,
     bytes: &[u8],
@@ -735,14 +739,28 @@ pub fn is_changed_on_disk(error: &std::io::Error) -> bool {
 /// Refuse to go on when `path` is no longer the file stamped `expected` (`None`: any file will do).
 fn check_expected(path: &Path, expected: Option<&FileStamp>) -> std::io::Result<()> {
     match expected {
-        Some(known) if changed_since(&path.to_string_lossy(), known) => Err(std::io::Error::other(ChangedOnDisk)),
+        Some(known) if path_changed_since(path, known) => Err(std::io::Error::other(ChangedOnDisk)),
         _ => Ok(()),
     }
+}
+
+/// A failed write to a name Windows keeps for a device (`NUL`, `COM1:`) says so, before the
+/// system's own words, which speak of another disk drive. Not for `NUL.step`: Windows 11 writes
+/// an ordinary file of that name, so its save failed for another reason.
+fn explain_device(error: std::io::Error, path: &Path, windows: bool) -> std::io::Error {
+    let text = path.to_string_lossy();
+    let name = text.rsplit(['/', '\\']).next().unwrap_or("");
+    let plain_file = name.contains('.') && !name.contains(':');
+    if !windows || plain_file || !crate::vfs::device_name(name) {
+        return error;
+    }
+    std::io::Error::new(error.kind(), format!("Windows keeps the name `{name}` for a device: give the file another name ({error})"))
 }
 
 /// The bare "Permission denied (os error 13)" of a refused save becomes a [`WriteDenied`] naming
 /// the file. A refusal already explained (the Windows one) and any other error stay as they are.
 fn explain_denied(error: std::io::Error, path: &Path) -> std::io::Error {
+    let error = explain_device(error, path, cfg!(windows));
     if error.kind() == std::io::ErrorKind::PermissionDenied && error.raw_os_error().is_some() {
         log::debug!("save of {} refused: {error}", path.display());
         return std::io::Error::new(std::io::ErrorKind::PermissionDenied, WriteDenied { path: path.to_path_buf() });
@@ -772,8 +790,13 @@ pub fn is_read_only_on_disk(path: &Path) -> bool {
 /// since, even while `bytes` were being made or written, nothing is replaced and the error is one
 /// [`is_changed_on_disk`] knows. `None` replaces whatever is there.
 pub fn write_design_atomic(path: &Path, bytes: &[u8], expected: Option<&FileStamp>) -> std::io::Result<Option<FileStamp>> {
+    write_expected_atomic(path, bytes, true, expected)
+}
+
+/// [`write_design_atomic`], with a `backup` or without.
+pub fn write_expected_atomic(path: &Path, bytes: &[u8], backup: bool, expected: Option<&FileStamp>) -> std::io::Result<Option<FileStamp>> {
     let mut stamp = None;
-    write_atomic_with(path, bytes, true, expected, |file| stamp = FileStamp::from_file(file))?;
+    write_atomic_with(path, bytes, backup, expected, |file| stamp = FileStamp::from_file(file))?;
     Ok(stamp.map(|s| s.with_bytes(bytes)))
 }
 
@@ -1998,6 +2021,50 @@ mod tests {
         }
     }
 
+    /// A design's file written in place is not replaced either when another program writes it after
+    /// the first check, while the backup is made.
+    #[test]
+    fn a_design_saved_in_place_is_checked_again_once_its_backup_is_made() {
+        /// The other program: writes the file as the save commits, after its first check.
+        struct Meanwhile(PathBuf);
+        impl solidcraft_kernel::watch::Watch for Meanwhile {
+            fn cancelled(&self) -> bool {
+                false
+            }
+            fn begin_commit(&self) -> bool {
+                fs::write(&self.0, b"theirs").unwrap();
+                true
+            }
+            fn progress(&self, _: &'static str, _: usize, _: usize) {}
+        }
+        let d = fresh_dir("expected-in-place");
+        let path = d.join("a.sc");
+        write_design_atomic(&path, b"one", None).unwrap();
+        let known = write_design_atomic(&path, b"two", None).unwrap().unwrap();
+        let watch = std::sync::Arc::new(Meanwhile(path.clone()));
+        let refused = without_deleting(|| solidcraft_kernel::watch::watching(watch, || write_design_atomic(&path, b"mine", Some(&known))));
+        assert_eq!(fs::read(&path).unwrap(), b"theirs");
+        assert!(is_changed_on_disk(&refused.unwrap_err()));
+        assert_eq!(fs::read(backup_path(&path)).unwrap(), b"two", "the backup is whole: the version this save was made from");
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    /// The file checked is the one replaced, also where a link leads to a name that is not UTF-8.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_design_linked_to_a_name_that_is_not_utf8_is_checked_too() {
+        use std::os::unix::ffi::OsStrExt;
+        let d = fresh_dir("expected-not-utf8");
+        let (link, target) = (d.join("a.sc"), d.join(std::ffi::OsStr::from_bytes(b"\xff.sc")));
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let known = write_design_atomic(&link, b"one", None).unwrap().unwrap();
+        fs::write(&target, b"theirs").unwrap();
+        let refused = write_design_atomic(&link, b"mine", Some(&known));
+        assert_eq!(fs::read(&target).unwrap(), b"theirs");
+        assert!(is_changed_on_disk(&refused.unwrap_err()));
+        fs::remove_dir_all(d).unwrap();
+    }
+
     /// A network share (SMB on macOS) refuses the drive flush `sync_all` asks for with "Operation
     /// not supported" (os error 45). The file is then flushed the plain way and the save goes on;
     /// any other failure still fails the save.
@@ -2809,6 +2876,32 @@ mod rename_retry_tests {
         assert!(stale_temps(&path).is_empty());
         fs::set_permissions(&path, writable).unwrap();
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// A save to a device's name fails with a message about the name; any other failure, and any
+    /// other system, keeps the system's own words.
+    #[test]
+    fn a_failed_save_to_a_device_name_says_so() {
+        let failed = |path: &str, windows| super::explain_device(std::io::Error::other("disk words"), Path::new(path), windows).to_string();
+        for (path, name) in [("NUL", "NUL"), (r"C:\work\NUL:", "NUL:"), ("C:/work/com1", "com1"), ("NUL:x.step", "NUL:x.step")] {
+            let text = failed(path, true);
+            assert!(text.contains(&format!("keeps the name `{name}` for a device")) && text.contains("disk words"), "{text}");
+            assert_eq!(failed(path, false), "disk words");
+        }
+        // A file in such a folder, and a name an ordinary file can have on Windows 11.
+        for path in [r"C:\nul\plate.step", "NUL.step"] {
+            assert_eq!(failed(path, true), "disk words");
+        }
+    }
+
+    /// The same through a real save on Windows.
+    #[cfg(windows)]
+    #[test]
+    fn a_save_to_nul_is_refused_with_its_name() {
+        for name in ["NUL", "NUL:"] {
+            let text = write_atomic(Path::new(name), b"x", false).unwrap_err().to_string();
+            assert!(text.contains(&format!("keeps the name `{name}` for a device")), "{text}");
+        }
     }
 
     /// A save Windows refuses because the design is read-only leaves its backup as it was: still

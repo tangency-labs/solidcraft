@@ -243,7 +243,8 @@ pub fn detect(p: &Probe) -> InstallKind {
             if installed || under("ProgramFiles") || under("ProgramW6432") || under("ProgramFiles(x86)") {
                 return InstallKind::WindowsMsi;
             }
-            if exe.parent().is_some_and(|d| (p.exists)(&d.join("solidcraft-cli.exe"))) {
+            // The CLI may still be under the name an update moved it to, when it could not be put back.
+            if exe.parent().is_some_and(|d| ["solidcraft-cli.exe", "solidcraft-cli.exe.old"].iter().any(|cli| (p.exists)(&d.join(cli)))) {
                 return InstallKind::WindowsPortable;
             }
             InstallKind::WindowsExe
@@ -811,9 +812,9 @@ pub struct Updater {
     /// A release given by `SOLIDCRAFT_UPDATE_FEED` (a file), for tests and screenshots.
     feed: Option<PathBuf>,
     /// The one-click update in progress (`install`).
-    job: Option<(Receiver<Result<install::Outcome, String>>, Arc<install::Progress>)>,
+    job: Option<(Receiver<Result<install::Outcome, install::Stopped>>, Arc<install::Progress>)>,
     /// The last one-click update's result.
-    pub installed: Option<Result<install::Outcome, String>>,
+    pub installed: Option<Result<install::Outcome, install::Stopped>>,
     /// A program for the host to start as SolidCraft exits (restart, installer).
     launch: Option<(PathBuf, Vec<String>)>,
     /// The host should drop process-local graphics fallback overrides for this restart.
@@ -1147,7 +1148,7 @@ pub fn start_install(app: &mut SolveApp, ctx: &egui::Context) {
         });
         if let Err(e) = spawned {
             app.updater.job = None;
-            app.updater.installed = Some(Err(e.to_string()));
+            app.updater.installed = Some(Err(e.to_string().into()));
         }
     }
     #[cfg(target_arch = "wasm32")]
@@ -1170,8 +1171,8 @@ fn poll_install(app: &mut SolveApp) {
     };
     app.updater.job = None;
     // Cancel already cleared the job in the UI; ignore a late "cancelled" result so Offer returns
-    // without an error banner (#8908).
-    if matches!(&result, Err(e) if e == "cancelled" || e.contains("cancelled")) {
+    // without an error banner (#8908). One that names files left behind is always shown.
+    if matches!(&result, Err(e) if e.left.is_empty() && e.contains("cancelled")) {
         app.updater.installed = None;
         return;
     }
@@ -1181,7 +1182,7 @@ fn poll_install(app: &mut SolveApp) {
             // Windows the installer is followed by the new version (see install::relaunch_after).
             let launch = match std::env::current_exe() {
                 #[cfg(windows)]
-                Ok(exe) => install::relaunch_after(program, args, &exe, &install::install_result_file(&exe)),
+                Ok(exe) => install::relaunch_after(program, args, &exe, &install::install_result_file(&exe), std::process::id()),
                 _ => (program.clone(), args.clone()),
             };
             hand_off(app, launch);
@@ -1305,6 +1306,17 @@ pub fn restart_graphics(app: &mut SolveApp) {
 /// Whether the pending launch applies graphics settings, consumed by the native host.
 pub fn take_graphics_restart(app: &mut SolveApp) -> bool {
     std::mem::take(&mut app.updater.graphics_restart) && app.updater.launch.is_some()
+}
+
+/// For the Windows host, as SolidCraft closes and its window still shows: the command that runs the
+/// downloaded installer, if that is what comes next. Windows opens the installer's permission
+/// prompt behind other windows unless it is started by the program in front. The command waits for
+/// this process to end ([`install::relaunch_after`]). Every other start is left to [`take_launch`].
+pub fn take_installer(app: &mut SolveApp) -> Option<(PathBuf, Vec<String>)> {
+    if app.updater.graphics_restart || !matches!(app.updater.installed, Some(Ok(install::Outcome::Installer(..)))) {
+        return None;
+    }
+    app.updater.launch.take()
 }
 
 /// For the host, as SolidCraft exits: the program to start (the new version, an installer).
@@ -1463,7 +1475,12 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     }
                 }
                 (_, Some(Err(e)), _) => {
-                    ui_kit::text(ui, &tr!("update.install_failed", error = e), ui_kit::Text::Report("failed", true));
+                    let said = if e.left.is_empty() {
+                        tr!("update.install_failed", error = &e.why)
+                    } else {
+                        tr!("update.install_failed_left", error = &e.why, files = &e.left.join(", "))
+                    };
+                    ui_kit::text(ui, &said, ui_kit::Text::Report("failed", true));
                 }
                 _ => {}
             }
