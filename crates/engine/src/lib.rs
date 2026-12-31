@@ -9092,6 +9092,7 @@ impl Session {
             computed.path.clone_from(&self.path);
             computed.plugin_state.defer_user_settings();
             self.plugin_state.user.dialog_folders = None;
+            let start = Snapshot::of(&computed, "");
             let clock = timing::Clock::start();
             let mut state = (computed, Vec::with_capacity(steps.len()), Vec::with_capacity(steps.len()), Vec::new(), 0usize);
 
@@ -9150,6 +9151,7 @@ impl Session {
                     computed,
                     steps: prepared_steps,
                     editor_original: None,
+                    start,
                     editor_rollback: None,
                     step_undo: None,
                 },
