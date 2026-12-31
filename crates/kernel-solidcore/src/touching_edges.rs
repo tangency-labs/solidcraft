@@ -7,7 +7,7 @@ use solidcraft_geom::prelude::*;
 
 use crate::body::Body;
 use crate::history::EdgeOrigin;
-use crate::swept_face::{solids_apart, stopped, unless_stopped};
+use crate::swept_face::{Together, solids_apart, stopped, unless_stopped};
 use crate::{KernelError, Result};
 
 /// Where along an edge it is compared with another one, as parts of its interval.
@@ -171,7 +171,7 @@ pub(crate) fn blended_on_each_solid(
         return Err(KernelError::TooLarge(if another { format!("{why}; {ANOTHER_TAKES_IT}") } else { why }));
     }
     let solids: Vec<Body> = solids.into_iter().map(|(solid, _)| solid).collect();
-    let Some((made, history)) = solids_apart(&solids, &blended)? else { return Err(by_themselves()) };
+    let Together::Made(made, history) = solids_apart(&solids, &blended)? else { return Err(by_themselves()) };
     let made = made.with_checked_history(history, &crate::record::counts(&[body]));
     Ok(Some((made, asked.iter().zip(&dropped).map(|(asked, gone)| *asked > 0 && asked == gone).collect())))
 }

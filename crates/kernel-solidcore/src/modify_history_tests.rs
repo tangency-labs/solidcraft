@@ -1173,7 +1173,7 @@ fn a_face_moved_on_its_own_solid_keeps_the_solid_beside_it() {
     assert_eq!(b.material_region_count(), 2);
     let facing = |n: Vec3| (0..6).find(|&f| b.planar_face(f).unwrap().normal().dot(n) > 0.9).unwrap();
     let moved = |face: usize, by: f64| {
-        crate::swept_face::each_solid_alone(&b, &[face], |solid, own| {
+        crate::swept_face::each_solid_alone("offset faces", &b, &[face], |solid, own| {
             Ok(crate::offset_backend::offset_faces_numbered(solid, own, by)?.map(|(moved, _)| moved))
         })
     };
@@ -1185,7 +1185,8 @@ fn a_face_moved_on_its_own_solid_keeps_the_solid_beside_it() {
         r.history().unwrap().check(&r, &[&b]).unwrap();
     }
     let shared = facing(Vec3::new(1.0, 0.0, 0.0));
-    assert!(moved(shared, 2.5).unwrap().is_none());
+    let e = moved(shared, 2.5).map(|_| ()).unwrap_err().to_string();
+    assert!(e.contains("goes into another solid of this body"), "{e}");
     // drawn back it leaves a gap between the two
     let r = moved(shared, -2.5).unwrap().unwrap();
     assert!((volume(&r) - 1750.0).abs() < 1e-6, "{}", volume(&r));

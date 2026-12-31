@@ -488,3 +488,28 @@ fn a_round_too_large_for_one_of_two_stitched_halves_says_how_the_other_takes_it(
     run(&mut s, "solid.combine", json!({"target": "Sewn", "tools": ["Sewn (1)"], "operation": "join"}));
     assert_volume(&mut s, want, "split, rounded and joined");
 }
+
+/// A post of radius 5 and height 20 in a ring of radius 15 and height 10, one body of two solids. The
+/// post's wall moved out by 1 would stand in the ring, so the move is refused and says why; it used to
+/// move in instead, to 7288.49 mm³. In by 1 it leaves a gap: 2500 pi less 9 pi x 20 is 2320 pi.
+#[test]
+fn a_wall_moved_into_the_solid_round_it_says_what_is_in_the_way() {
+    use std::f64::consts::PI;
+    let mut s = Session::default();
+    for (name, radii, height) in [("Ring", &[15.0, 5.0][..], 10.0), ("Post", &[5.0][..], 20.0)] {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": name}));
+        for r in radii {
+            run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": r}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": name, "distance": height, "operation": "new", "body_name": name}));
+    }
+    sew(&mut s, &["Ring", "Post"], 7);
+    assert_volume(&mut s, 2500.0 * PI, "sewn");
+    let wall = |by: f64| json!({"body": "Sewn", "faces": [[5.0, 0.0, 15.0]], "distance": by});
+    let e = s.execute("solid.offset_face", &wall(1.0)).unwrap_err().to_string();
+    assert!(e.contains("the face goes into another solid of this body, one it touches"), "{e}");
+    assert_volume(&mut s, 2500.0 * PI, "refused");
+    run(&mut s, "solid.offset_face", wall(-1.0));
+    assert_volume(&mut s, 2320.0 * PI, "moved in");
+}

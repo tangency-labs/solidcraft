@@ -1062,7 +1062,9 @@ fn offset_picked(b: &Body, (sb, order): (&Brep, Option<Order>), picked: PickedFa
         if !crate::swept_face::tells_the_solid(NAME, b, &picked.input, at)? {
             return Ok(None);
         }
-        crate::swept_face::each_solid_alone(b, &picked.input, |solid, own| Ok(offset_faces_numbered(solid, own, distance)?.map(|(moved, _)| moved)))
+        crate::swept_face::each_solid_alone(NAME, b, &picked.input, |solid, own| {
+            Ok(offset_faces_numbered(solid, own, distance)?.map(|(moved, _)| moved))
+        })
     };
     let run = tagged.offset_faces_by_index(&picked.smlib, distance);
     let past = run.as_ref().is_err_and(went_past);
@@ -1149,7 +1151,7 @@ pub fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: V
         if !crate::swept_face::tells_the_solid(NAME, b, &[chosen], &[at])? {
             return Ok(None);
         }
-        crate::swept_face::each_solid_alone(b, &[chosen], |solid, own| match solid.face_within(at, tolerance)? {
+        crate::swept_face::each_solid_alone(NAME, b, &[chosen], |solid, own| match solid.face_within(at, tolerance)? {
             Some(face) if own == [face] => transform_face(solid, at, translate, origin, axis, angle).map(Some),
             _ => Ok(None),
         })

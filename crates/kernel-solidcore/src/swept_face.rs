@@ -178,8 +178,13 @@ pub(crate) type Alone<'a> = &'a dyn Fn() -> Result<Option<Body>>;
 /// the proof is missing.
 ///
 /// # Errors
-/// A stop.
-pub(crate) fn each_solid_alone(body: &Body, faces: &[usize], on_one: impl Fn(&Body, &[usize]) -> Result<Option<Body>>) -> Result<Option<Body>> {
+/// The moved face goes into another solid of the body, or a stop.
+pub(crate) fn each_solid_alone(
+    op: &str,
+    body: &Body,
+    faces: &[usize],
+    on_one: impl Fn(&Body, &[usize]) -> Result<Option<Body>>,
+) -> Result<Option<Body>> {
     if faces.is_empty() || body.is_mesh() || body.held_body().is_some() || body.material_region_count() < 2 {
         return Ok(None);
     }
@@ -205,49 +210,64 @@ pub(crate) fn each_solid_alone(body: &Body, faces: &[usize], on_one: impl Fn(&Bo
     if found != faces.len() {
         return Ok(None);
     }
-    let Some((made, history)) = solids_apart(&solids, &moved)? else { return Ok(None) };
-    Ok(Some(crate::offset_backend::moved_faces(made, history, body, faces)))
+    match solids_apart(&solids, &moved)? {
+        Together::Made(made, history) => Ok(Some(crate::offset_backend::moved_faces(*made, history, body, faces))),
+        Together::Overlap => Err(KernelError::Invalid(format!(
+            "{op}: moved this far, the face goes into another solid of this body, one it touches; to make them overlap, split the body into its solids, move the face, then join them again"
+        ))),
+        Together::Unproved => Ok(None),
+    }
+}
+
+/// What [`solids_apart`] makes of the solids of a body.
+pub(crate) enum Together {
+    /// One body again, and its history over the body they were.
+    Made(Box<Body>, Option<History>),
+    /// Two of them share space.
+    Overlap,
+    /// Not proved that no two of them do.
+    Unproved,
 }
 
 /// `solids`, the pieces of one body with a history over it each, as one body again after those at
-/// `changed` were changed by themselves, and its history over that body. `None` where it is not
-/// proved that no two of them share space.
+/// `changed` were changed by themselves, where it is proved that no two of them share space.
 ///
 /// # Errors
 /// A stop.
-pub(crate) fn solids_apart(solids: &[Body], changed: &BTreeSet<usize>) -> Result<Option<(Body, Option<History>)>> {
+pub(crate) fn solids_apart(solids: &[Body], changed: &BTreeSet<usize>) -> Result<Together> {
     for &k in changed {
         for (other, solid) in solids.iter().enumerate().filter(|(other, _)| *other != k && !(changed.contains(other) && *other < k)) {
-            let Some(one) = solids.get(k) else { return Ok(None) };
-            if !share_no_space(one, solid)? {
-                log::debug!("solids {k} and {other}, each changed on its own, are not proved apart");
-                return Ok(None);
+            let Some(one) = solids.get(k) else { return Ok(Together::Unproved) };
+            let apart = share_no_space(one, solid)?;
+            if apart != Some(true) {
+                log::debug!("solids {k} and {other}, each changed on its own, are not proved apart: {apart:?}");
+                return Ok(if apart.is_some() { Together::Overlap } else { Together::Unproved });
             }
         }
     }
-    let Some(Some(made)) = unless_stopped(crate::ops::join_apart(solids))? else { return Ok(None) };
+    let Some(Some(made)) = unless_stopped(crate::ops::join_apart(solids))? else { return Ok(Together::Unproved) };
     // (over the solids, then over the one body they all are of)
     let mut history = made.history().cloned();
     for (k, solid) in solids.iter().enumerate().rev() {
         history = history.zip(solid.history()).and_then(|(h, inner)| crate::boolean_record::composed(h.substituted(k, inner)));
     }
     let history = history.and_then(|h| crate::boolean_record::composed(h.renumbered(&vec![Some(0); solids.len()], 1)));
-    Ok(Some((made, history)))
+    Ok(Together::Made(Box::new(made), history))
 }
 
-/// Whether the solids `a` and `b` share no space, though they may touch. Where the test of their
+/// Whether the solids `a` and `b` share no space, though they may touch; `None` where it is not known. Where the test of their
 /// faces does not decide (walls that lie on each other along a slanted cut), their booleans are
 /// asked: nothing is in both, and `a` less `b` holds as much as `a`. The same is asked the other way
 /// round only where one of these is refused ([`Said::apart`]).
 ///
 /// # Errors
 /// A stop.
-fn share_no_space(a: &Body, b: &Body) -> Result<bool> {
+fn share_no_space(a: &Body, b: &Body) -> Result<Option<bool>> {
     let apart = crate::distance::interiors_disjoint(a, b);
     if stopped() {
         return Err(crate::watch::cancelled_error("offset faces"));
     }
-    if let Some(apart) = apart {
+    if apart.is_some() {
         return Ok(apart);
     }
     let volume = |b: &Body| unless_stopped(b.measured_volume());
@@ -267,7 +287,7 @@ fn share_no_space(a: &Body, b: &Body) -> Result<bool> {
             break;
         }
     }
-    Ok(said.apart())
+    Ok((said.overlap() || said.apart()).then(|| said.apart()))
 }
 
 /// What the booleans of two solids said of whether they are apart, each asked once or, the other
@@ -1158,8 +1178,8 @@ mod tests {
         let one = block(0.0);
         for (x, apart) in [(10.0, true), (9.999, false), (5.0, false), (25.0, true)] {
             let other = block(x);
-            assert_eq!(share_no_space(&one, &other).unwrap(), apart, "{x}");
-            assert_eq!(share_no_space(&other, &one).unwrap(), apart, "{x}, asked the other way round");
+            assert_eq!(share_no_space(&one, &other).unwrap(), Some(apart), "{x}");
+            assert_eq!(share_no_space(&other, &one).unwrap(), Some(apart), "{x}, asked the other way round");
         }
     }
 }
