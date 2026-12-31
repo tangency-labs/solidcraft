@@ -8178,6 +8178,47 @@ mod tests {
         assert!(wide.is_empty(), "{}", wide.join("\n"));
     }
 
+    /// The Layout page's window preview keeps each panel's name inside its panel, in every language.
+    #[test]
+    fn the_layout_previews_labels_fit_their_panels_in_every_language() {
+        crate::i18n::install();
+        let ctx = crate::fonts::test_context();
+        let state = crate::ui_kit::LayoutPreview { compact: false, labels: true, history_in_browser: false };
+        let mut cut = Vec::new();
+        for catalog in crate::i18n::LOCALES {
+            let _language = solidcraft_ui_text::scope(catalog.id);
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.set_width(255.0);
+                crate::ui_kit::layout_preview(ui, state, "");
+            });
+            out.textures_delta.clear();
+            let mut labels = 0;
+            for clipped in &out.shapes {
+                if let egui::Shape::Text(text) = &clipped.shape {
+                    labels += 1;
+                    let ink = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+                    if ink.left() < clipped.clip_rect.left() || ink.right() > clipped.clip_rect.right() {
+                        cut.push(format!("{} \"{}\" {ink:?} in {:?}", catalog.id, text.galley.job.text, clipped.clip_rect));
+                    }
+                }
+            }
+            assert_eq!(labels, 3, "{}", catalog.id);
+            // Nor does a tree row's mark cross a name.
+            for clipped in &out.shapes {
+                let egui::Shape::Text(text) = &clipped.shape else { continue };
+                let ink = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+                for line in &out.shapes {
+                    if let egui::Shape::LineSegment { points: [a, b], .. } = &line.shape
+                        && ink.intersects(egui::Rect::from_two_pos(*a, *b))
+                    {
+                        cut.push(format!("{} \"{}\" {ink:?} crossed at {a:?}", catalog.id, text.galley.job.text));
+                    }
+                }
+            }
+        }
+        assert!(cut.is_empty(), "{}", cut.join("\n"));
+    }
+
     /// The circles' tooltips come from the one function the rows' labels come from, after a
     /// reassignment, for both kinds of driver mapping (and none), and an inverted axis reads the same.
     #[test]
