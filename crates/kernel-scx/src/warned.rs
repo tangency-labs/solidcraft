@@ -45,7 +45,6 @@ pub(crate) enum Said {
     /// Nothing: the body is the one asked for.
     #[cfg_attr(not(test), expect(dead_code, reason = "for the operations with quiet warnings of their own"))]
     Quiet,
-    #[cfg_attr(not(test), expect(dead_code, reason = "for the operations with warnings of their own"))]
     Note(Note),
 }
 

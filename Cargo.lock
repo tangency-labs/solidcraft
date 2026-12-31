@@ -5951,6 +5951,32 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eb2188005a1dc0c31c8960a1f2500773c6f9ed5b15701b99f31d6deacac86e35"
 
 [[package]]
+name = "scx-blend"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e73fc1336b8bb3d52831f2531f2a5e414ff1967c403ba90f7284c4e47369832b"
+dependencies = [
+ "scx-algo",
+ "scx-base",
+ "scx-bodyq",
+ "scx-boolean",
+ "scx-brep",
+ "scx-check",
+ "scx-curve",
+ "scx-local",
+ "scx-make",
+ "scx-mass",
+ "scx-num",
+ "scx-nurbs",
+ "scx-nurbs-surface",
+ "scx-planar",
+ "scx-repair",
+ "scx-ssi",
+ "scx-stitch",
+ "scx-surface",
+]
+
+[[package]]
 name = "scx-bodyq"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6104,6 +6130,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "scx-local"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e735f1086451b5b072c453c7cccd641280161ad1d674d3a550a89d0c803912f5"
+dependencies = [
+ "scx-algo",
+ "scx-base",
+ "scx-bodyq",
+ "scx-boolean",
+ "scx-brep",
+ "scx-check",
+ "scx-curve",
+ "scx-make",
+ "scx-num",
+ "scx-nurbs",
+ "scx-nurbs-surface",
+ "scx-planar",
+ "scx-ssi",
+ "scx-stitch",
+ "scx-surface",
+]
+
+[[package]]
 name = "scx-make"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6188,6 +6237,33 @@ dependencies = [
  "scx-base",
  "scx-num",
  "scx-nurbs",
+]
+
+[[package]]
+name = "scx-offset"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fe6ae02f2dcb950d1714e76804d40e93c0d04d1c74441cc945242b1382e700e5"
+dependencies = [
+ "scx-algo",
+ "scx-base",
+ "scx-blend",
+ "scx-bodyq",
+ "scx-boolean",
+ "scx-brep",
+ "scx-check",
+ "scx-curve",
+ "scx-local",
+ "scx-make",
+ "scx-mass",
+ "scx-num",
+ "scx-nurbs",
+ "scx-nurbs-surface",
+ "scx-planar",
+ "scx-ssi",
+ "scx-stitch",
+ "scx-surface",
+ "scx-taper",
 ]
 
 [[package]]
@@ -6329,6 +6405,25 @@ dependencies = [
  "scx-num",
  "scx-nurbs",
  "scx-nurbs-surface",
+]
+
+[[package]]
+name = "scx-taper"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a1606eb83ff3878620e1252dd8be3bed85a4b4e341d2310042339fc6f456209e"
+dependencies = [
+ "scx-base",
+ "scx-boolean",
+ "scx-brep",
+ "scx-curve",
+ "scx-make",
+ "scx-num",
+ "scx-nurbs",
+ "scx-nurbs-surface",
+ "scx-planar",
+ "scx-ssi",
+ "scx-surface",
 ]
 
 [[package]]
@@ -7710,8 +7805,10 @@ dependencies = [
  "scx-boolean",
  "scx-brep",
  "scx-cadir",
+ "scx-local",
  "scx-make",
  "scx-num",
+ "scx-offset",
  "scx-planar",
  "scx-record",
  "scx-repair",

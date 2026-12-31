@@ -3,14 +3,18 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::f64::consts::PI;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use cad_values::Vec3;
+use cad_geom::det::DetMath as _;
+use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::api::asked::{self, Fallback};
+use solidcraft_kernel::api::neutral::SurfaceCarrier;
 use solidcraft_kernel::api::record::brep::{Brep, Surface};
-use solidcraft_kernel::api::{BackendError, BackendId, HeldBody, HeldKernel, Primitive};
+use solidcraft_kernel::api::{BackendError, BackendId, HandedOver, HeldBody, HeldKernel, Item, NeutralBody, NotKeptReason, Primitive};
 use solidcraft_kernel::held_kernel::WorkKernel;
-use solidcraft_kernel::{Body, BoolOp, KernelError, boolean, box_solid, cylinder, measure_mass, sphere, torus, wedge};
+use solidcraft_kernel::{
+    Body, BoolOp, KernelError, boolean, box_solid, chamfer, cylinder, draft, fillet, measure_mass, revolve, sphere, torus, wedge,
+};
 use solidcraft_kernel_scx::{NAME, ScxKernel, samples};
 
 /// The product's linear tolerance, mm.
@@ -422,4 +426,257 @@ fn what_scx_says_of_a_join_reaches_the_feature() {
     let said = joined(10.0);
     assert!(matches!(said.as_slice(), [one] if one.contains("may come apart")), "{said:?}");
     assert_eq!(joined(5.0), Vec::<String>::new());
+}
+
+struct Drafted {
+    what: &'static str,
+    build: Build,
+    /// The same solid made another way for scx to draft, where it doesn't read solidcore's `build`.
+    for_scx: Option<Build>,
+    /// Points on the faces tilted.
+    faces: Vec<Vec3>,
+    volume: f64,
+    area: f64,
+    faces_left: usize,
+    edges_left: usize,
+}
+
+/// Bodies with faces leaning in by 1 in 10 going up from z = 0, with the volume and area worked out
+/// by hand.
+fn drafts() -> [Drafted; 5] {
+    let slab = || box_solid(Vec3::ZERO, v(10.0, 20.0, 30.0));
+    let rod = || cylinder(Vec3::ZERO, Vec3::Z, 4.0, 5.0);
+    // The length of a leaning line for 1 up, and the height over a round's centre at which a round
+    // of radius 1 meets a wall leaning by 1 in 10.
+    let slant = 1.01_f64.sqrt();
+    let meets = 0.1 / slant;
+    // That round between the cone and the top, 5 high: its centre's radius and its foot.
+    let (centre, foot) = (3.6 - slant, 4.0 + meets);
+    let at_foot = 4.0 - 0.1 * foot;
+    let turned = PI / 2.0 - 0.1_f64.det_atan();
+    let cap = (turned - meets / slant) / 2.0;
+    // The rod with its rim rounded, turned from its half section: scx doesn't read the surface
+    // solidcore's own round is handed over as, and solidcore doesn't draft beside this one.
+    let turned_rod = || {
+        let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
+        let rim = Seg2::Arc { center: Vec2::new(3.0, 4.0), radius: 1.0, start: 0.0, sweep: PI / 2.0 };
+        let outer = Loop2 {
+            segs: vec![line((0.0, 0.0), (4.0, 0.0)), line((4.0, 0.0), (4.0, 4.0)), rim, line((3.0, 5.0), (0.0, 5.0)), line((0.0, 5.0), (0.0, 0.0))],
+        };
+        let upright = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+        revolve(&upright, &[Region2 { outer, holes: Vec::new() }], Vec2::ZERO, Vec2::Y, 2.0 * PI).map(|mut made| made.pop().unwrap())
+    };
+    [
+        Drafted {
+            what: "one side of a box 10 by 20 by 30",
+            build: slab,
+            for_scx: None,
+            faces: vec![v(10.0, 10.0, 15.0)],
+            volume: 5100.0,
+            area: 1450.0 + 600.0 * slant,
+            faces_left: 6,
+            edges_left: 12,
+        },
+        Drafted {
+            what: "its four sides",
+            build: slab,
+            for_scx: None,
+            faces: vec![v(10.0, 10.0, 15.0), v(0.0, 10.0, 15.0), v(5.0, 0.0, 15.0), v(5.0, 20.0, 15.0)],
+            volume: 3660.0,
+            area: 256.0 + 1440.0 * slant,
+            faces_left: 6,
+            edges_left: 12,
+        },
+        Drafted {
+            what: "a rod of radius 4, 5 high",
+            build: rod,
+            for_scx: None,
+            faces: vec![v(4.0, 0.0, 2.5)],
+            volume: PI * 5.0 / 3.0 * (16.0 + 14.0 + 12.25),
+            area: PI * (16.0 + 12.25 + 37.5 * slant),
+            faces_left: 3,
+            edges_left: 3,
+        },
+        Drafted {
+            what: "a hole of radius 3 through a block 10 high, wider going up",
+            build: || {
+                let block = box_solid(v(-10.0, -10.0, 0.0), v(10.0, 10.0, 10.0))?;
+                Ok(boolean(&block, &cylinder(v(0.0, 0.0, -1.0), Vec3::Z, 3.0, 12.0)?, BoolOp::Cut)?.unwrap())
+            },
+            for_scx: None,
+            faces: vec![v(3.0, 0.0, 5.0)],
+            volume: 4000.0 - PI * 10.0 / 3.0 * (9.0 + 12.0 + 16.0),
+            area: 1600.0 - 25.0 * PI + 70.0 * PI * slant,
+            faces_left: 7,
+            edges_left: 15,
+        },
+        Drafted {
+            what: "the rod with its top rim rounded by 1, the round following",
+            build: rod_with_a_round_rim,
+            for_scx: Some(turned_rod),
+            faces: vec![v(4.0, 0.0, 2.5)],
+            // The cone up to the round's foot, and over it discs of radius centre + √(1 - w²) at the
+            // height w over the round's centre.
+            volume: PI * (64.0 - at_foot * at_foot * at_foot) / 0.3
+                + PI * (centre * centre * (1.0 - meets) + 2.0 * centre * cap + (1.0 - meets) - (1.0 - meets * meets * meets) / 3.0),
+            area: PI * (16.0 + (4.0 + at_foot) * foot * slant + centre * centre) + 2.0 * PI * (centre * turned + 1.0 - meets),
+            faces_left: 4,
+            edges_left: 5,
+        },
+    ]
+}
+
+/// scx drafts solidcore's bodies, taken over through the neutral model: solidcore measures the result
+/// at the volume and area worked out by hand, the same as of its own draft, with the same names on the
+/// same faces where both drafted the same body.
+#[test]
+fn a_draft_on_scx_is_the_one_by_hand_and_solidcores() {
+    for case in drafts() {
+        let what = case.what;
+        let tilted = |body: &Body| draft(body, &case.faces, &Plane::XY, Vec3::Z, 0.1_f64.det_atan());
+        let given = WorkKernel::solidcore().run(case.build).unwrap();
+        let own = WorkKernel::solidcore().run(|| tilted(&given)).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let to_scx = case.for_scx.map_or_else(|| given.clone(), |build| WorkKernel::solidcore().run(build).unwrap());
+        let made = asked::with_fallback(Fallback::Refuse, || asked::with(Arc::new(ScxKernel), || tilted(&to_scx)));
+        let made = made.unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(made.held_body().map(|h| h.backend().0), Some(NAME), "{what}");
+        assert_eq!((made.face_count(), made.edge_count()), (case.faces_left, case.edges_left), "{what}");
+        for (kernel, body) in [("scx", &made), ("solidcore", &own)] {
+            assert!(body.validity().is_empty(), "{what}, {kernel}: {:?}", body.validity());
+            let mass = measure_mass(body).unwrap();
+            assert!((mass.volume - case.volume).abs() <= LINEAR * case.area, "{what}, {kernel}: volume {} for {}", mass.volume, case.volume);
+            assert!((mass.area - case.area).abs() <= LINEAR * case.area, "{what}, {kernel}: area {} for {}", mass.area, case.area);
+        }
+        if case.for_scx.is_none() {
+            assert_eq!(names(&made), names(&own), "{what}");
+        }
+    }
+}
+
+/// What solidcore wrote of one body and what scx's reader said to it.
+#[derive(Debug)]
+struct Handed {
+    given: NeutralBody,
+    read: Result<HandedOver, BackendError>,
+}
+
+/// scx's reader, keeping what it is given and what it answers.
+#[derive(Debug, Default)]
+struct Listening(Mutex<Option<Handed>>);
+
+impl HeldKernel for Listening {
+    fn backend(&self) -> BackendId {
+        BackendId(NAME)
+    }
+
+    fn from_neutral(&self, given: &NeutralBody) -> Option<Result<HandedOver, BackendError>> {
+        let read = ScxKernel.from_neutral(given)?;
+        *self.0.lock().unwrap() = Some(Handed { given: given.clone(), read: read.clone() });
+        Some(read)
+    }
+
+    fn draft(&self, _: &dyn HeldBody, _: &[Vec3], _: &Plane, _: Vec3, _: f64) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Some(Err(BackendError::Unsupported("only the reading is asked for".into())))
+    }
+}
+
+/// scx giving this one body for whatever primitive it is asked for.
+#[derive(Debug)]
+struct Given(Arc<dyn HeldBody>);
+
+impl HeldKernel for Given {
+    fn backend(&self) -> BackendId {
+        BackendId(NAME)
+    }
+
+    fn primitive(&self, _: &Primitive) -> Option<Made> {
+        Some(Ok(self.0.clone()))
+    }
+}
+
+/// `body` as solidcore hands it to scx. A body remembers what a kernel made of it, a refusal too, so this
+/// is for one that wasn't handed over before.
+fn handed(body: &Body) -> Handed {
+    let scx = Arc::new(Listening::default());
+    let asked: Arc<dyn HeldKernel> = scx.clone();
+    asked::with_fallback(Fallback::Refuse, || asked::with(asked, || draft(body, &[Vec3::ZERO], &Plane::XY, Vec3::Z, 0.1))).unwrap_err();
+    scx.0.lock().unwrap().take().expect("the body was not handed over")
+}
+
+/// A rod whose rim solidcore rounded, by the ball's radius.
+fn rod_with_a_round_rim() -> solidcraft_kernel::Result<Body> {
+    fillet(&cylinder(Vec3::ZERO, Vec3::Z, 4.0, 5.0)?, &[v(4.0, 0.0, 5.0)], 1.0)
+}
+
+/// A rod that solidcore rounded isn't drafted by scx, whose reader refuses the round: to turn red
+/// when it is read, and the rod is then drafted as [`drafts`] has it, without one of its own for scx.
+#[test]
+fn a_rod_rounded_by_solidcore_is_not_read_by_scx_yet() {
+    let rod = WorkKernel::solidcore().run(rod_with_a_round_rim).unwrap();
+    let tilted = asked::with_fallback(Fallback::Refuse, || {
+        asked::with(Arc::new(ScxKernel), || draft(&rod, &[v(4.0, 0.0, 2.5)], &Plane::XY, Vec3::Z, 0.1_f64.det_atan()))
+    });
+    assert!(matches!(&tilted, Err(KernelError::Refused { op, kernel, .. }) if op == "draft" && kernel == NAME), "{tilted:?}");
+    let another = WorkKernel::solidcore().run(rod_with_a_round_rim).unwrap();
+    let refused = handed(&another).read.unwrap_err().into_kind();
+    assert!(matches!(&refused, BackendError::Unsupported(why) if why.contains("cadir_unsupported")), "{refused:?}");
+}
+
+/// Which of solidcore's everyday rounds and chamfers scx reads: those along a straight edge, which are
+/// cylinders, and a rim's chamfer, a cone. A round about a circle and a corner's ball are handed over
+/// by their definitions, whole, and scx's reader takes no definition yet.
+/// This test and the one above turn red when scx can read these faces: the cases then get their volumes.
+#[test]
+fn scx_reads_solidcores_straight_rounds_and_no_rims_or_corners_yet() {
+    /// A block 20 by 10 by 5.
+    fn block() -> solidcraft_kernel::Result<Body> {
+        box_solid(Vec3::ZERO, v(20.0, 10.0, 5.0))
+    }
+    // What a ball of radius 1 leaves standing of the square it rounds.
+    let corner = 1.0 - PI / 4.0;
+    let all_round = [v(10.0, 0.0, 5.0), v(10.0, 10.0, 5.0), v(0.0, 5.0, 5.0), v(20.0, 5.0, 5.0)];
+    // (the body, the definitions in it, its volume where scx reads it)
+    let cases: [(_, solidcraft_kernel::Result<Body>, _, _); 8] = WorkKernel::solidcore().run(|| {
+        let bored = || -> solidcraft_kernel::Result<Body> {
+            Ok(boolean(&block()?, &cylinder(v(10.0, 5.0, -2.0), Vec3::Z, 2.0, 9.0)?, BoolOp::Cut)?.unwrap())
+        };
+        let on_it = || -> solidcraft_kernel::Result<Body> {
+            Ok(boolean(&block()?, &cylinder(v(10.0, 5.0, 2.0), Vec3::Z, 2.0, 6.0)?, BoolOp::Union)?.unwrap())
+        };
+        let rod = || cylinder(Vec3::ZERO, Vec3::Z, 4.0, 5.0);
+        [
+            ("a block's edge", block().and_then(|b| fillet(&b, &all_round[..1], 1.0)), 0, 1000.0 - 20.0 * corner),
+            // Over the centres the block is a smaller one at each height: its sides go in by t with
+            // 1 - t = sqrt(1 - w w), and t is `corner` on the mean, its square 5/3 - pi/2.
+            ("a block's top edges", block().and_then(|b| fillet(&b, &all_round, 1.0)), 0, 1000.0 - 60.0 * corner + 4.0 * (5.0 / 3.0 - PI / 2.0)),
+            ("a block's corner", block().and_then(|b| fillet(&b, &[v(10.0, 0.0, 5.0), v(0.0, 5.0, 5.0), v(0.0, 0.0, 2.5)], 1.0)), 1, 0.0),
+            ("a rod's rim", rod_with_a_round_rim(), 1, 0.0),
+            ("a rod's two rims", rod().and_then(|b| fillet(&b, &[v(4.0, 0.0, 5.0), v(4.0, 0.0, 0.0)], 1.0)), 2, 0.0),
+            ("a hole's rim", bored().and_then(|b| fillet(&b, &[v(12.0, 5.0, 5.0)], 1.0)), 1, 0.0),
+            ("a boss's foot", on_it().and_then(|b| fillet(&b, &[v(12.0, 5.0, 5.0)], 1.0)), 1, 0.0),
+            ("a rod's rim cut off", rod().and_then(|b| chamfer(&b, &[v(4.0, 0.0, 5.0)], 1.0)), 0, 64.0 * PI + 37.0 * PI / 3.0),
+        ]
+    });
+    let mut wrong = Vec::new();
+    for (what, body, definitions, volume) in cases {
+        let handed = handed(&body.unwrap_or_else(|e| panic!("{what}: {e}")));
+        let defined = handed.given.model.surfaces.iter().filter(|s| matches!(s.carrier, SurfaceCarrier::Defined(_))).count();
+        // The circles at a round's ends are nets in solidcore's record too, and are named as that.
+        let whole = handed.given.not_kept.iter().all(|lost| matches!((&lost.item, &lost.reason), (Item::Edge(_), NotKeptReason::FormParameters)));
+        if defined != definitions || !whole {
+            wrong.push(format!("{what}: {defined} definitions, not kept: {:?}", handed.given.not_kept));
+        }
+        match handed.read {
+            Ok(read) if definitions == 0 => {
+                let body = WorkKernel::only(Arc::new(Given(read.body))).run(|| box_solid(Vec3::ZERO, v(1.0, 1.0, 1.0)));
+                let mass = measure_mass(&body.unwrap_or_else(|e| panic!("{what}: {e}"))).unwrap();
+                if (mass.volume - volume).abs() > LINEAR * mass.area || !read.not_kept.is_empty() {
+                    wrong.push(format!("{what}: volume {} for {volume}, not kept: {:?}", mass.volume, read.not_kept));
+                }
+            }
+            Err(e) if definitions > 0 && matches!(e.kind(), BackendError::Unsupported(why) if why.contains("cadir_unsupported")) => {}
+            other => wrong.push(format!("{what}: {:?}", other.map(|read| read.faces.len()))),
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

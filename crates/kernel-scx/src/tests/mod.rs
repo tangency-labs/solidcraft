@@ -2,6 +2,7 @@
 
 mod bodies;
 mod booleans;
+mod draft;
 mod drawn;
 mod histories;
 mod neutral;

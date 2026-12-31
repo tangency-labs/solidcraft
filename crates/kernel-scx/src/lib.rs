@@ -2,7 +2,7 @@
 //! bodies held for SolidCraft, and scx's operations handed to the router.
 //!
 //! [`ScxKernel`] makes a box, a cylinder, a sphere and a torus, reads another kernel's body from the
-//! neutral model, and joins, cuts and intersects solids so far; the other operations come one
+//! neutral model, joins, cuts and intersects solids, and drafts faces so far; the other operations come one
 //! family at a time (<https://github.com/tangency-labs/solidcraft/issues/42580>), and what it does
 //! not make it declines, so the router counts it or refuses it. A body stays scx's own
 //! ([`ScxBody`]). Nothing here makes a record: solidcore reads one from the neutral model where
@@ -25,6 +25,7 @@
 mod body;
 mod boolean;
 mod call;
+mod draft;
 mod drawn;
 mod frame;
 mod history;
@@ -41,7 +42,7 @@ mod warned;
 
 use std::sync::Arc;
 
-use solidcraft_kernel_api::{BackendError, BackendId, BoolOp, HandedOver, HeldBody, HeldKernel, NeutralBody, Primitive, StoredBody};
+use solidcraft_kernel_api::{BackendError, BackendId, BoolOp, HandedOver, HeldBody, HeldKernel, NeutralBody, Plane, Primitive, StoredBody, Vec3};
 
 pub use body::ScxBody;
 
@@ -72,6 +73,10 @@ impl HeldKernel for ScxKernel {
     fn boolean(&self, a: &dyn HeldBody, b: &dyn HeldBody, op: BoolOp) -> Option<Result<Option<Arc<dyn HeldBody>>, BackendError>> {
         let made = ours(a).and_then(|a| boolean::make(a, ours(b)?, op));
         Some(made.map(|left| left.map(|body| Arc::new(body) as Arc<dyn HeldBody>)))
+    }
+
+    fn draft(&self, body: &dyn HeldBody, faces: &[Vec3], neutral: &Plane, pull: Vec3, angle: f64) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Some(held(ours(body).and_then(|body| draft::make(body, faces, neutral, pull, angle))))
     }
 
     fn from_neutral(&self, given: &NeutralBody) -> Option<Result<HandedOver, BackendError>> {
