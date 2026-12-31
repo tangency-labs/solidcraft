@@ -7619,6 +7619,7 @@ dependencies = [
  "chardetng",
  "ciborium",
  "coset",
+ "dhat",
  "ed25519-dalek",
  "encoding_rs",
  "flate2",

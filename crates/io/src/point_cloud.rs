@@ -4,6 +4,7 @@
 //! semicolons between the values; an ASC file is the same text). A file with more points than asked for is thinned
 //! evenly (every n-th point). The points are kept relative to the first one, in single precision.
 
+use cad_geom::min_spacing::MinSpacing;
 use cad_values::Vec3;
 use solidcraft_doc::point_cloud::{MAX_COORD, MAX_POINTS};
 
@@ -55,10 +56,107 @@ struct Keep {
     max: usize,
 }
 
+/// A file's point in millimetres, or `None` when it is not a number or out of range.
+fn scaled_point([x, y, z]: [f64; 3], scale: f64) -> Option<Vec3> {
+    let p = Vec3::new(x, y, z) * scale;
+    [p.x, p.y, p.z].iter().all(|v| v.is_finite() && v.abs() <= MAX_COORD).then_some(p)
+}
+
+/// A point as the cloud stores it, from the first one kept.
+fn stored(p: Vec3, origin: Vec3) -> [f32; 3] {
+    let d = p - origin;
+    [d.x as f32, d.y as f32, d.z as f32]
+}
+
+/// How a file is thinned as it is read.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Thin {
+    /// The most points kept. A file with more keeps every n-th, unless a spacing thins it.
+    pub max: usize,
+    /// Millimetres in one of the file's units.
+    scale: f64,
+    /// The least distance between two points kept (mm).
+    pub spacing: Option<f64>,
+}
+
+impl From<&crate::formats::ReadOptions> for Thin {
+    fn from(o: &crate::formats::ReadOptions) -> Self {
+        Thin { max: o.max_points.clamp(1, MAX_POINTS), scale: o.mm_per_unit, spacing: o.spacing }
+    }
+}
+
+/// By count alone.
+impl From<usize> for Thin {
+    fn from(max: usize) -> Self {
+        Thin { max: max.max(1), scale: 1.0, spacing: None }
+    }
+}
+
+impl Thin {
+    /// Does a file of `points` have to be counted before it is read, to know which are kept?
+    pub fn counts(&self, points: u64) -> bool {
+        self.spacing.is_none() && points > self.max as u64
+    }
+    /// One point in how many is kept of `eligible`; 1 with a spacing, which goes by distance.
+    pub fn stride(&self, eligible: u64) -> u64 {
+        if self.spacing.is_some() { 1 } else { eligible.div_ceil(self.max.max(1) as u64).max(1) }
+    }
+    /// Chooses among `eligible` points, taken one by one in the file's order.
+    pub fn picker(&self, eligible: u64) -> Result<Picker> {
+        let apart = match self.spacing {
+            None => None,
+            // From the first point, the others are at most twice the largest coordinate away.
+            Some(s) => Some(MinSpacing::new(s, 2.0 * MAX_COORD).ok_or_else(|| IoError::Invalid("the spacing must be a positive length".into()))?),
+        };
+        Ok(Picker { thin: *self, stride: self.stride(eligible), seen: 0, origin: None, apart })
+    }
+}
+
+/// What becomes of a point of the file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Pick {
+    Keep,
+    /// Thinned out.
+    Drop,
+    /// Has no position the cloud can hold. Only a spacing asks: by count, the reader passes such
+    /// a point on and it is left out later.
+    Unread,
+}
+
+/// Chooses which of a file's points are kept. It depends on the points and their order alone.
+pub(crate) struct Picker {
+    thin: Thin,
+    stride: u64,
+    seen: u64,
+    origin: Option<Vec3>,
+    apart: Option<MinSpacing>,
+}
+
+impl Picker {
+    pub fn take(&mut self, point: [f64; 3]) -> Result<Pick> {
+        let Some(apart) = &mut self.apart else {
+            self.seen += 1;
+            return Ok(if (self.seen - 1).is_multiple_of(self.stride) { Pick::Keep } else { Pick::Drop });
+        };
+        let Some(p) = scaled_point(point, self.thin.scale) else { return Ok(Pick::Unread) };
+        // The distances are those of the points as they are stored.
+        if !apart.offer(stored(p, *self.origin.get_or_insert(p))) {
+            return Ok(Pick::Drop);
+        }
+        if apart.kept().len() > self.thin.max {
+            return Err(IoError::Invalid(format!(
+                "more than {} points are left at a spacing of {} mm; use a larger spacing, or raise `max_points`",
+                self.thin.max,
+                self.thin.spacing.unwrap_or_default()
+            )));
+        }
+        Ok(Pick::Keep)
+    }
+}
+
 impl Keep {
-    fn scaled_point(&self, [x, y, z]: [f64; 3]) -> Option<Vec3> {
-        let p = Vec3::new(x, y, z) * self.scale;
-        [p.x, p.y, p.z].iter().all(|v| v.is_finite() && v.abs() <= MAX_COORD).then_some(p)
+    fn scaled_point(&self, p: [f64; 3]) -> Option<Vec3> {
+        scaled_point(p, self.scale)
     }
 
     fn push(&mut self, coordinates: [f64; 3], rgb: Option<[u8; 3]>) {
@@ -71,8 +169,7 @@ impl Keep {
             return;
         }
         let o = *self.origin.get_or_insert(p);
-        let d = p - o;
-        self.out.points.extend([d.x as f32, d.y as f32, d.z as f32]);
+        self.out.points.extend(stored(p, o));
         if self.colored {
             self.out.colors.extend(rgb.unwrap_or([255; 3]));
         }
@@ -86,20 +183,21 @@ pub fn read_point_cloud(bytes: &[u8], file: &str, scale: f64, max_points: usize)
     crate::formats::read_cloud(bytes, file, &crate::formats::ReadOptions { mm_per_unit: scale, max_points, ..Default::default() })
 }
 
-/// Reads the points of a file, with their properties beside them, keeping at most so many.
-pub(crate) type CloudTable = fn(&[u8], usize) -> Result<crate::ply_complex::PlyCloud>;
+/// Reads the points of a file, with their properties beside them, thinned as asked.
+pub(crate) type CloudTable = fn(&[u8], Thin) -> Result<crate::ply_complex::PlyCloud>;
 
-/// The cloud of a file whose lengths are `scale` millimetres each, at most `max_points` of it:
-/// its points as `table` reads them, or lines of numbers without one.
-pub(crate) fn read_with(bytes: &[u8], scale: f64, max_points: usize, table: Option<CloudTable>) -> Result<CloudFile> {
-    let max = max_points.clamp(1, MAX_POINTS);
-    let mut keep = Keep { scale, origin: None, out: CloudFile::default(), colored: false, bad: 0, max };
-    let table = table.map(|read| read(bytes, max)).transpose()?;
-    let stride;
+/// The cloud of a file, in the units and thinned as `options` say: its points as `table` reads
+/// them, or lines of numbers without one.
+pub(crate) fn read_with(bytes: &[u8], options: &crate::formats::ReadOptions, table: Option<CloudTable>) -> Result<CloudFile> {
+    let thin = Thin::from(options);
+    let mut keep = Keep { scale: thin.scale, origin: None, out: CloudFile::default(), colored: false, bad: 0, max: thin.max };
+    let table = table.map(|read| read(bytes, thin)).transpose()?;
+    let (stride, thinned);
     if let Some(r) = table {
         // Points without a position were left out before thinning: they count as unread.
         keep.bad += r.skipped;
         stride = r.vertices.saturating_sub(r.skipped).div_ceil(r.positions.len().max(1) as u64).max(1);
+        thinned = r.vertices.saturating_sub(r.skipped) > r.positions.len() as u64;
         keep.colored = r.colors.is_some();
         let colors = r.colors.unwrap_or_default();
         let mut read = Vec::with_capacity(r.positions.len());
@@ -122,7 +220,7 @@ pub(crate) fn read_with(bytes: &[u8], scale: f64, max_points: usize, table: Opti
         keep.out.source_points = r.vertices;
         keep.out.complex = complex;
     } else {
-        stride = read_xyz(bytes, &mut keep)?;
+        (stride, thinned) = read_xyz(bytes, &mut keep, thin)?;
     }
     let mut out = keep.out;
     if out.points.is_empty() {
@@ -131,7 +229,11 @@ pub(crate) fn read_with(bytes: &[u8], scale: f64, max_points: usize, table: Opti
     if keep.bad > 0 {
         out.warnings.push(format!("{} point(s) could not be read and were left out", keep.bad));
     }
-    if stride > 1 {
+    if let Some(spacing) = thin.spacing {
+        if thinned {
+            out.warnings.push(format!("{} of the file's {} points kept (at least {spacing} mm apart)", out.points.len() / 3, out.source_points));
+        }
+    } else if stride > 1 {
         out.warnings.push(format!("{} of the file's {} points kept (one in {stride})", out.points.len() / 3, out.source_points));
     }
     out.origin = keep.origin.unwrap_or(Vec3::ZERO);
@@ -155,8 +257,8 @@ fn numbers(line: &str, out: &mut Vec<f64>) -> bool {
     true
 }
 
-/// Read an XYZ file into `keep`; returns the thinning stride.
-fn read_xyz(bytes: &[u8], keep: &mut Keep) -> Result<u64> {
+/// Read an XYZ file into `keep`; returns the thinning stride, and whether points were thinned out.
+fn read_xyz(bytes: &[u8], keep: &mut Keep, thin: Thin) -> Result<(u64, bool)> {
     let text = String::from_utf8_lossy(bytes);
     let text = text.trim_start_matches('\u{feff}');
     // An ESRI grid is an ASC file too, but one of heights in rows: read as points it is nonsense.
@@ -167,17 +269,16 @@ fn read_xyz(bytes: &[u8], keep: &mut Keep) -> Result<u64> {
     let mut v = Vec::with_capacity(16);
     // Count point rows when the physical lines could exceed the cap. A PTS count line,
     // comments, blank lines and invalid rows are not part of the sampling stride.
-    let stride = if crate::text_lines(text).nth(keep.max).is_some() {
-        let points =
-            crate::text_lines(text).filter(|line| numbers(line, &mut v) && v.len() >= 3 && keep.scaled_point([v[0], v[1], v[2]]).is_some()).count();
-        points.div_ceil(keep.max).max(1) as u64
+    let long = thin.spacing.is_none() && crate::text_lines(text).nth(keep.max).is_some();
+    let points = if long {
+        crate::text_lines(text).filter(|line| numbers(line, &mut v) && v.len() >= 3 && keep.scaled_point([v[0], v[1], v[2]]).is_some()).count() as u64
     } else {
         1
     };
+    let mut picker = thin.picker(points)?;
     // Where the colour is: after x, y, z (6 numbers), or after an intensity too (7, as PTS).
     let mut rgb_at: Option<Option<usize>> = None;
-    let mut data = 0u64;
-    let mut eligible = 0u64;
+    let (mut data, mut thinned) = (0u64, false);
     for line in crate::text_lines(text) {
         if !numbers(line, &mut v) {
             if !line.trim().is_empty() && !line.trim_start().starts_with('#') && !line.trim_start().starts_with("//") {
@@ -203,8 +304,8 @@ fn read_xyz(bytes: &[u8], keep: &mut Keep) -> Result<u64> {
             _ => None,
         });
         keep.colored = at.is_some();
-        eligible += 1;
-        if !(eligible - 1).is_multiple_of(stride) {
+        if picker.take([v[0], v[1], v[2]])? != Pick::Keep {
+            thinned = true;
             continue;
         }
         let rgb = at.and_then(|i| {
@@ -214,7 +315,7 @@ fn read_xyz(bytes: &[u8], keep: &mut Keep) -> Result<u64> {
         keep.push([v[0], v[1], v[2]], rgb);
     }
     keep.out.source_points = data;
-    Ok(stride)
+    Ok((thin.stride(points), thinned))
 }
 
 #[cfg(test)]
@@ -222,6 +323,72 @@ mod tests {
     use solidcraft_doc::point_cloud::On;
 
     use super::*;
+
+    fn read_spaced(bytes: &[u8], file: &str, scale: f64, max_points: usize, spacing: f64) -> Result<CloudFile> {
+        let options = crate::formats::ReadOptions { mm_per_unit: scale, max_points, spacing: Some(spacing), ..Default::default() };
+        crate::formats::read_cloud(bytes, file, &options)
+    }
+
+    fn xs(c: &CloudFile) -> Vec<f64> {
+        c.points.chunks(3).map(|p| (c.origin.x + f64::from(p[0])).round()).collect()
+    }
+
+    /// Four points a unit apart, then two ten apart: at 2 mm every other one of the four goes and
+    /// the sparse ones stay, with their own colours and numbers, the same from each format.
+    #[test]
+    fn a_spacing_thins_the_dense_part_alone_in_every_format() {
+        let at = [0, 1, 2, 3, 13, 23];
+        let head = "element vertex 6\nproperty float x\nproperty float y\nproperty float z\nproperty int n\n";
+        let rows: String = at.iter().map(|x| format!("{x} 0 0 {}\n", x * 7)).collect();
+        let ply = format!("ply\nformat ascii 1.0\n{head}end_header\n{rows}");
+        let pcd = format!(
+            "VERSION .7\nFIELDS x y z n\nSIZE 4 4 4 4\nTYPE F F F I\nCOUNT 1 1 1 1\nWIDTH 6\nHEIGHT 1\nVIEWPOINT 0 0 0 1 0 0 0\nPOINTS 6\nDATA ascii\n{rows}"
+        );
+        // A PTS file's count and a line of words are no points.
+        let pts: String = "6\n".to_string() + &at.iter().map(|x| format!("{x} 0 0 5 {x} 0 0\n")).collect::<String>() + "the end\n";
+        for (text, name) in [(&ply, "a.ply"), (&pcd, "a.pcd"), (&pts, "a.pts")] {
+            let c = read_spaced(text.as_bytes(), name, 1.0, 4, 2.0).unwrap();
+            assert_eq!((xs(&c), c.source_points), (vec![0.0, 2.0, 13.0, 23.0], 6), "{name}");
+            assert!(c.warnings.iter().any(|w| w.contains("4 of the file's 6 points kept (at least 2 mm apart)")), "{name}: {:?}", c.warnings);
+            if name == "a.pts" {
+                assert_eq!(c.colors.chunks(3).map(|c| c[0]).collect::<Vec<_>>(), [0, 2, 13, 23]);
+            } else {
+                assert_eq!(&*c.complex.column("n", On::Point).unwrap().values.0, &[0.0, 14.0, 91.0, 161.0], "{name}");
+            }
+            // The spacing is millimetres, whatever the file's unit.
+            assert_eq!(read_spaced(text.as_bytes(), name, 10.0, 6, 2.0).unwrap().points.len(), 18, "{name}");
+            // One more than the limit is left: refused, never thinned again by count.
+            let e = read_spaced(text.as_bytes(), name, 1.0, 3, 2.0).unwrap_err().to_string();
+            assert!(e.contains("more than 3 points") && e.contains("2 mm"), "{name}: {e}");
+            assert!(read_spaced(text.as_bytes(), name, 1.0, 6, f64::NAN).is_err(), "{name}");
+        }
+    }
+
+    /// Edges and faces stay while every vertex does, and go when one is thinned out, wherever in
+    /// the file they are; a vertex that can't be read takes only what ends on it.
+    #[test]
+    fn a_spacing_that_drops_a_vertex_leaves_the_edges_out() {
+        let vertices = |far: &str| format!("0 0 0\n1 0 0\n{far} 0 0\n9 0 0\n");
+        let vertex = "element vertex 4\nproperty float x\nproperty float y\nproperty float z\n";
+        let edge = "element edge 2\nproperty int vertex1\nproperty int vertex2\nproperty int role\n";
+        let edges = "0 1 5\n2 3 6\n";
+        let file = |far: &str, edges_first: bool| {
+            let v = vertices(far);
+            let (h, b) =
+                if edges_first { (format!("{edge}{vertex}"), format!("{edges}{v}")) } else { (format!("{vertex}{edge}"), format!("{v}{edges}")) };
+            format!("ply\nformat ascii 1.0\n{h}end_header\n{b}")
+        };
+        for first in [false, true] {
+            let all = read_spaced(file("5", first).as_bytes(), "a.ply", 1.0, 4, 1.0).unwrap();
+            assert_eq!((all.points.len(), all.complex.segments.0.len(), all.warnings.len()), (12, 4, 0), "{:?}", all.warnings);
+            let thin = read_spaced(file("5", first).as_bytes(), "a.ply", 1.0, 4, 2.0).unwrap();
+            assert_eq!(xs(&thin), [0.0, 5.0, 9.0]);
+            assert!(thin.complex.segments.0.is_empty() && thin.complex.columns.is_empty());
+            assert!(thin.warnings.iter().any(|w| w.starts_with("2 edge(s) and face(s) left out")), "{:?}", thin.warnings);
+            let unread = read_spaced(file("1e30", first).as_bytes(), "a.ply", 1.0, 4, 1.0).unwrap();
+            assert_eq!((xs(&unread), &*unread.complex.segments.0), (vec![0.0, 1.0, 9.0], &[0, 1][..]));
+        }
+    }
 
     fn ply_points(n: usize) -> Vec<u8> {
         let mut b = format!(

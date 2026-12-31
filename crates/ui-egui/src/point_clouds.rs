@@ -16,6 +16,8 @@ use crate::SolveApp;
 use crate::browser::point_cloud_tracks::{Ask, Paint, Tracks};
 use crate::viewport::Proj;
 
+// What a large cloud is said to take is what its records take.
+const _: () = assert!(solidcraft_engine::doc::point_cloud::SHOWN_BYTES == solidcraft_viewport_gpu::view::CELL_SIZE);
 // The shaders apply as many filters as the rule for the points shown reads.
 const _: () = assert!(FILTERS == VIEW_FILTERS);
 
