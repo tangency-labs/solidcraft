@@ -3274,7 +3274,6 @@ impl SolveApp {
         }
         // A frame stuck in it names it (#29140).
         let _named = crate::frame_watch::background_request(&self.frame_watch, &req);
-        let control_copy_uids: Vec<u64> = self.control_answering.iter().filter_map(file_copy_uid).collect();
         let (open_documents, shown_document_id, open_paths) = self.snapshot_background_docs();
         let viewport_dark = self.viewport_dark();
         let show_grid = self.ui.show_grid;
@@ -3863,7 +3862,14 @@ fn offload_background_chat_control(
             return Some(req);
         };
         let label = label_for(&bg.preferences.language, "ui.render");
-        let job = ControlJob { label, req, work: Work::Answer { inspection: None, writes_file, file_copy_uid: None }, done, started: crate::now_ms(), steps: None };
+        let job = ControlJob {
+            label,
+            req,
+            work: Work::Answer { inspection: None, writes_file, file_copy_uid: None },
+            done,
+            started: crate::now_ms(),
+            steps: None,
+        };
         match within_wait_duration(apply_off_thread, &job.done) {
             Some(reply) => answered_on(&mut slot.session, bg.inspection_versions, bg.preferences, job, reply),
             None => {
