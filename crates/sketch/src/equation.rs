@@ -13,6 +13,7 @@ use cad_values::{Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{CurveKind, Result, Sketch, SketchError};
+use crate::wire_solve::{WireConstraint, WireConstraintKind};
 
 /// Longest formula or range expression an equation curve takes (characters).
 pub const MAX_EQUATION_TEXT: usize = 1024;
@@ -351,33 +352,71 @@ impl Sketch {
 
     /// Give a 3D equation curve new points (its formulas were edited), keeping its id: the drawn
     /// curve's fit points are replaced (however many the new formulas need) and its polyline is
-    /// made from them again. What a 3D constraint joins to its start or end stays joined there,
-    /// as on a plane equation curve ([`Sketch::replace_equation_curve`]); with another number of
-    /// points, the ones in between are made again and the constraints on the old ones go (#45626).
+    /// made from them again. What a 3D constraint joins to its start or end stays joined there
+    /// (#45626).
     pub fn replace_equation_wire(&mut self, wire: &str, at: &[Vec3], mut equation: EquationCurve) -> Result<()> {
         let index = self.wire_index(wire).ok_or_else(|| SketchError::Invalid("unknown 3D curve".into()))?;
-        let Some(count) = self.wires.get(index).filter(|w| w.link.is_none()).map(|w| w.fit.len()) else {
+        let Some(old) = self.wires.get(index).filter(|w| w.link.is_none()).map(|w| w.fit.clone()) else {
             return Err(SketchError::Invalid("a linked 3D curve is not an equation curve".into()));
         };
         self.set_equation_wire_fit(index, at)?;
-        if count != at.len() {
-            // A 3D constraint names a fit point by its index, and the end has another one now.
-            let (old_end, end) = (count.saturating_sub(1), at.len().saturating_sub(1));
-            self.wire_constraints.retain_mut(|c| {
-                c.kind.named_points_mut().into_iter().filter(|p| p.wire == wire).all(|p| match p.index {
-                    0 => true,
-                    i if i == old_end => {
-                        p.index = end;
-                        true
-                    }
-                    _ => false,
-                })
-            });
-        }
+        self.renumber_equation_wire_constraints(wire, &old, at);
         equation.curve = wire.to_string();
         self.equations.retain(|e| e.curve != wire);
         self.equations.push(equation);
         Ok(())
+    }
+
+    /// The 3D constraints on equation curve `wire`, whose fit points were `old` and are `at` now.
+    /// They name a fit point by its index: those on the start and the end keep to them. With
+    /// another number of points, the ones in between are made again and the constraints on the
+    /// old ones go, as on a plane equation curve ([`Sketch::replace_equation_curve`]).
+    fn renumber_equation_wire_constraints(&mut self, wire: &str, old: &[Vec3], at: &[Vec3]) {
+        let closed = |fit: &[Vec3]| fit.len() > 2 && fit.first() == fit.last();
+        // A closed curve's end is its start, so what is joined there stays at the start when the
+        // curve opens; the new end is free, as a plane curve's is.
+        let opens = closed(old) && !closed(at);
+        let old_end = old.len().saturating_sub(1);
+        let end = if opens { 0 } else { at.len().saturating_sub(1) };
+        let mut kept: Vec<WireConstraint> = Vec::with_capacity(self.wire_constraints.len());
+        for mut c in std::mem::take(&mut self.wire_constraints) {
+            let mut on_end = false;
+            let holds = c.kind.named_points_mut().into_iter().filter(|p| p.wire == wire).all(|p| match p.index {
+                0 => true,
+                i if i == old_end => {
+                    p.index = end;
+                    on_end = true;
+                    true
+                }
+                _ => old.len() == at.len(),
+            });
+            if !holds {
+                continue;
+            }
+            if opens && on_end {
+                // On the start now: between the two ends it says nothing any more, and a joint to
+                // both of them would be there twice.
+                let one_point = match &c.kind {
+                    WireConstraintKind::Coincident { a, b }
+                    | WireConstraintKind::Symmetric { a, b, .. }
+                    | WireConstraintKind::Distance { a, b, .. }
+                    | WireConstraintKind::AxisDistance { a, b, .. } => a == b,
+                    _ => false,
+                };
+                if one_point || kept.iter().any(|k| k.kind.same_as(&c.kind) || k.kind.same_dimension(&c.kind)) {
+                    continue;
+                }
+            }
+            // A Fix holds the point where the formulas put it, not where they had it.
+            if let WireConstraintKind::Fix { p, at: held, .. } = &mut c.kind
+                && p.wire == wire
+                && let Some(now) = at.get(p.index)
+            {
+                *held = *now;
+            }
+            kept.push(c);
+        }
+        self.wire_constraints = kept;
     }
 
     /// Move a 3D equation curve's fit points to `at`, one per fit point: the polyline follows

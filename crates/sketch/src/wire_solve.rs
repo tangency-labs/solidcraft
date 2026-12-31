@@ -790,7 +790,7 @@ impl WireConstraintKind {
 
     /// A dimension of the same kind on the same geometry (a second one could only conflict or
     /// repeat it).
-    fn same_dimension(&self, o: &WireConstraintKind) -> bool {
+    pub(crate) fn same_dimension(&self, o: &WireConstraintKind) -> bool {
         use WireConstraintKind::*;
         let pair = |a: &WirePoint, b: &WirePoint, c: &WirePoint, d: &WirePoint| (a == c && b == d) || (a == d && b == c);
         match (self, o) {
