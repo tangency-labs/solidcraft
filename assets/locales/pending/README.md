@@ -19,6 +19,5 @@ conflict.
   `cargo xtask lists` fail otherwise. To change an existing message, edit the catalog itself.
 - Don't sort or fold anything. The app, `cargo xtask i18n` and the tests read these files as part of
   the catalogs, so your strings work in your own pull request.
-- After a merge, the Generated files workflow runs `cargo xtask fold-pending` on `main`: it adds the
-  messages to the catalogs (sorted, one per line) and deletes the files. Never run it in a pull
-  request.
+- For each release, `cargo xtask fold-pending` adds the messages to the catalogs (sorted, one per
+  line) and deletes the files. Never run it in another pull request.
