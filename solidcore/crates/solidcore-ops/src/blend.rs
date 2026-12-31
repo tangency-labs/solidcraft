@@ -4987,7 +4987,7 @@ pub fn blend_with_turns(
 /// same `options` (its contract: the rigor the blend asked is built at); else it names none
 /// (size 0). [`with_estimated_sizes`] skips that build.
 #[allow(clippy::too_many_arguments)]
-fn blend_impl(
+fn blend_impl_asked(
     body: &Body,
     order: Option<&crate::Order>,
     kind: Blend,
@@ -19770,3 +19770,200 @@ mod overflow_contract_tests;
 
 #[cfg(test)]
 mod turned_corner_tests;
+
+
+/// The asked edges that are pieces of one edge: two of them meeting at a vertex where no other edge
+/// does. `join_edges_at` joins such pieces where they run on into each other, as one crease cut in
+/// two does (the speedcube's fillet: four creases, each cut near its crossing). The round of the
+/// joined edge is one face, where the round of each piece would be a face of its own. The body is
+/// joined in place; the asked edges, as the joined body numbers them, and their sizes are returned
+/// with the joined body's order. `None` when nothing joins, or the asks carry turns or setbacks
+/// (those would need their own remapping).
+fn join_asked_pieces(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    sizes: &[f64],
+    edge_turns: &[EdgeTurn],
+    setbacks: &[SetBack],
+) -> Result<Option<(crate::Order, Vec<usize>, Vec<f64>, Vec<usize>)>> {
+    if !edge_turns.is_empty() || !setbacks.is_empty() || edges.len() < 2 {
+        return Ok(None);
+    }
+    let owned;
+    let order = match order {
+        Some(o) => o,
+        None => {
+            owned = body.own_order();
+            &owned
+        }
+    };
+    let asked = edges.to_vec();
+    let vertices = measure_body("blend_join_asked_pieces", body, |_, b| {
+        let native = b.edge_list().to_vec();
+        let mut found = Vec::new();
+        for (i, &v) in b.vertex_list().to_vec().iter().enumerate() {
+            let on = asked
+                .iter()
+                .filter(|&&e| {
+                    native.get(e).is_some_and(|&ke| {
+                        edge::start_vertex(b, ke).ok().flatten() == Some(v)
+                            || edge::end_vertex(b, ke).ok().flatten() == Some(v)
+                    })
+                })
+                .count();
+            if on == 2 && vertex::edges(b, v, None)?.len() == 2 {
+                found.push(i);
+            }
+        }
+        Ok(found)
+    })?;
+    if vertices.is_empty() {
+        return Ok(None);
+    }
+    // where each asked piece is, on the body before it joins
+    let mids = measure_body("blend_join_midpoints", body, |k, b| {
+        let native = b.edge_list().to_vec();
+        let mut out: Vec<Vec<[f64; 3]>> = Vec::new();
+        for &e in &asked {
+            let Some(&ke) = native.get(e) else {
+                out.push(Vec::new());
+                continue;
+            };
+            let Some(curve) = edge::curve(b, ke)? else {
+                out.push(Vec::new());
+                continue;
+            };
+            let iv = b.edge(ke)?.interval;
+            let p = curve.evaluate_point(k, iv.min() + (iv.max() - iv.min()) / 2.0)?;
+            out.push(vec![[p.x, p.y, p.z]]);
+        }
+        Ok(out)
+    })?;
+    if mids.iter().any(|m| m.len() != 1) {
+        return Ok(None);
+    }
+    let Ok((joined, _history)) = crate::stitch::join_edges_at(body, order, &vertices) else {
+        return Ok(None);
+    };
+    let joined_order = joined.own_order();
+    // which edge of the joined body each asked piece now lies on (`usize::MAX`: none)
+    let targets = mids.clone();
+    let homes = measure_body("blend_join_homes", &joined, |k, b| {
+        let native = b.edge_list().to_vec();
+        let mut home = Vec::new();
+        for m in &targets {
+            let m = solidcore::Point3::new(m[0][0], m[0][1], m[0][2]);
+            let mut best = usize::MAX;
+            for (j, &ke) in native.iter().enumerate() {
+                let Some(curve) = edge::curve(b, ke)? else {
+                    continue;
+                };
+                let iv = b.edge(ke)?.interval;
+                let near = distance_to_curve(k, &curve, iv.min(), iv.max(), m);
+                if near < 1e-4 {
+                    best = j;
+                    break;
+                }
+            }
+            home.push(best);
+        }
+        Ok(home)
+    })?;
+    let mut new_edges = Vec::new();
+    let mut new_sizes = Vec::new();
+    for (i, &j) in homes.iter().enumerate() {
+        if j == usize::MAX {
+            return Ok(None);
+        }
+        if new_edges.contains(&j) {
+            continue;
+        }
+        new_edges.push(j);
+        if sizes.len() == edges.len() {
+            new_sizes.push(sizes[i]);
+        }
+    }
+    if sizes.len() != edges.len() {
+        new_sizes = sizes.to_vec();
+    }
+    let back: Vec<usize> = homes
+        .iter()
+        .map(|j| new_edges.iter().position(|x| x == j).unwrap_or(0))
+        .collect();
+    body.take_from(&joined);
+    Ok(Some((joined_order, new_edges, new_sizes, back)))
+}
+
+/// The least distance from `m` to `curve` over its parameters `[lo, hi]`: the nearest of 256
+/// samples, refined by ternary search on either side of it. `f64::INFINITY` where a sample fails.
+fn distance_to_curve(
+    k: &mut Kernel,
+    curve: &solidcore::curve::curve::Curve,
+    lo: f64,
+    hi: f64,
+    m: solidcore::Point3,
+) -> f64 {
+    const N: usize = 256;
+    let at = |k: &mut Kernel, t: f64| -> f64 {
+        curve
+            .evaluate_point(k, t)
+            .map_or(f64::INFINITY, |p| (p - m).length())
+    };
+    let step = (hi - lo) / N as f64;
+    let mut best_t = lo;
+    let mut best = f64::INFINITY;
+    for q in 0..=N {
+        let t = lo + step * q as f64;
+        let d = at(k, t);
+        if d < best {
+            best = d;
+            best_t = t;
+        }
+    }
+    let (mut a, mut b) = ((best_t - step).max(lo), (best_t + step).min(hi));
+    for _ in 0..60 {
+        let (m1, m2) = (a + (b - a) / 3.0, b - (b - a) / 3.0);
+        if at(k, m1) < at(k, m2) {
+            b = m2;
+        } else {
+            a = m1;
+        }
+    }
+    best.min(at(k, (a + b) / 2.0))
+}
+
+/// [`blend_impl_asked`] with pieces of one crease joined first ([`join_asked_pieces`]): the round is
+/// built on the joined edges, and each asked piece reports the flag of the edge it joined into.
+fn blend_impl(
+    body: &Body,
+    order: Option<&crate::Order>,
+    kind: Blend,
+    edges: &[usize],
+    sizes: &[f64],
+    edge_turns: &[EdgeTurn],
+    setbacks: &[SetBack],
+    corners: Corners,
+    options: BlendOptions,
+) -> Result<Blended> {
+    let Some((joined_order, new_edges, new_sizes, back)) =
+        join_asked_pieces(body, order, edges, sizes, edge_turns, setbacks)?
+    else {
+        return blend_impl_asked(
+            body, order, kind, edges, sizes, edge_turns, setbacks, corners, options,
+        );
+    };
+    let mut made = blend_impl_asked(
+        body,
+        Some(&joined_order),
+        kind,
+        &new_edges,
+        &new_sizes,
+        &[],
+        setbacks,
+        corners,
+        options,
+    )?;
+    made.dropped = back.iter().map(|&i| made.dropped[i]).collect();
+    Ok(made)
+}

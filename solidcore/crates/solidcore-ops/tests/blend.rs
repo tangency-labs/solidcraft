@@ -52948,6 +52948,77 @@ fn four_crease_rounds_shrink_to_the_crossing_of_two_crossed_cylinders() {
     );
 }
 
+/// Faces of `body`, as its kernel copy lists them.
+fn face_count(body: &Body) -> usize {
+    let (_, brep) = kernel_copy(body);
+    brep.face_list().len()
+}
+
+/// The four creases of [`crossed_cylinders`] rounded at once make one fillet face each: four new
+/// faces. Each round is split in two at the pole (edge 8 of the fillet's result, about 2.6 mm from
+/// it), so the kernel builds eight.
+#[test]
+fn four_crease_rounds_make_four_faces_not_eight() {
+    all_fixes();
+    let (body, creases) = crossed_cylinders();
+    let before = face_count(&body);
+    let made = blend(
+        &body,
+        Blend::Round,
+        &creases,
+        &[5.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap_or_else(|error| panic!("{error:?}"));
+    assert_eq!(made.dropped, vec![false; 4]);
+    let added = face_count(&body) - before;
+    assert_eq!(added, 4, "four rounds should add four faces, added {added}");
+}
+
+/// The four creases of [`crossed_cylinders`] as the speedcube's fillet gets them: each crease cut
+/// 1.88 mm from the pole (the piece by the pole is about 2.66 mm long), so eight pieces. Their
+/// round at 5 must make one face per crease, four faces, not eight.
+#[test]
+fn four_crease_rounds_split_at_the_pole_make_four_faces() {
+    use solidcore_ops::trim::split_edges_at;
+
+    all_fixes();
+    let (body, creases) = crossed_cylinders();
+    // a point on crease arm `(sx, sz)` at x = sx * s and z = sz * s, on the cylinders
+    let on_arm = |sx: f64, sz: f64, s: f64| {
+        [sx * s, det::sqrt(18.0 * 18.0 - s * s), sz * s]
+    };
+    let arms = [(1.0, 1.0), (-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0)];
+    let order = body.own_order();
+    let cuts: Vec<(usize, [f64; 3])> = creases
+        .iter()
+        .zip(arms)
+        .map(|(&e, (sx, sz))| (e, on_arm(sx, sz, 1.88)))
+        .collect();
+    let (split, _) = split_edges_at(&body, &order, &cuts)
+        .unwrap()
+        .expect("each crease cut");
+    let before = face_count(&split);
+    let pieces: Vec<usize> = arms
+        .iter()
+        .flat_map(|&(sx, sz)| [0.9, 5.5].map(|s| edge_at(&split, on_arm(sx, sz, s))))
+        .collect();
+    assert_eq!(pieces.len(), 8);
+    let made = blend(
+        &split,
+        Blend::Round,
+        &pieces,
+        &[5.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap_or_else(|error| panic!("{error:?}"));
+    assert_eq!(made.dropped, vec![false; 8]);
+    let added = face_count(&split) - before;
+    assert_eq!(added, 4, "eight pieces of four creases added {added} faces");
+}
+
 /// #35160, the issue's second case: one diagonal of [`crossed_cylinders`] rounded at 5, then the
 /// other as a second blend at 3 and at 5. The second round's edge runs on a curve that goes past
 /// the edge's end to the crossing; its knot there is no through point of the trace. This failed
