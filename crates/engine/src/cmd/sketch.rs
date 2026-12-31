@@ -131,7 +131,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .from_selection(super::model_selection::sketch_plane)
         .contract(&CREATE_CONTRACT)
         .output(output_schema_for::<CreateResult>)
-        .params("plane: XY|XZ|YZ (sketch x, y along world +X, +Y on XY; +X, -Z on XZ; +Y, +Z on YZ) | construction plane name or id | {origin?: [x,y,z] in mm, default [0,0,0], each a number or a length expression (an origin whose expressions name parameters is kept, and the sketch follows them when they change), x_dir, y_dir} (in world coordinates unless frame says otherwise; a named plane is the active component's own) | {face: [world x,y,z], body?: exact world body, index?: face index, path?: complete occurrence ids, fixed?: bool}; new face attachments require a unique certified source (a flat face of a sheet metal body attaches to its panel instead, in the flat pattern's coordinates), fixed:true explicitly freezes the selected plane; offset?: expr, flip?: bool | \"x\" | \"y\" (not on a face: sketch the plane from its other side, so the normal and the default extrude direction are reversed; a half turn about the plane's own x or y axis, true picks the one keeping the sketch's y axis upward; offset still moves along the unflipped normal), frame?: world (default) | component (which coordinates an explicit plane is in; the reply's `frame` says which, with a `note` when the active component is moved or turned), view?: open Model view id (defaults to focused or most recent Model), project_edges?: bool, activate_part?: bool (default false; on a face of a body of another component than the active one: activate that component at the picked placement first, as component.activate would, and make the sketch there; it stays active afterwards and the reply's `activated` names it), name?. The new sketch is left open for editing: the drawing commands work in it until sketch.finish or sketch.cancel"),
+        .params("plane: XY|XZ|YZ (sketch x, y along world +X, +Y on XY; +X, -Z on XZ; +Y, +Z on YZ) | construction plane name or id | {origin?: [x,y,z] in mm, default [0,0,0], each a number or a length expression (an origin whose expressions name parameters is kept, and the sketch follows them when they change), x_dir, y_dir} (in world coordinates unless frame says otherwise; a named plane is the active component's own) | {face: [world x,y,z], body?: exact world body, index?: face index, path?: complete occurrence ids, fixed?: bool}; new face attachments require a unique certified source (a flat face of a sheet metal body attaches to its panel instead, in the flat pattern's coordinates), fixed:true explicitly freezes the selected plane; attachment?: {origin?: point ref, along?: line ref or toward?: point ref, axis?: x|y, offset?: [dx,dy,dz], rotation?: [rx,ry,rz]} in local axes after flip; offset?: expr, flip?: bool | \"x\" | \"y\" (not on a face: sketch the plane from its other side, so the normal and the default extrude direction are reversed; a half turn about the plane's own x or y axis, true picks the one keeping the sketch's y axis upward; offset still moves along the unflipped normal), frame?: world (default) | component (which coordinates an explicit plane is in; the reply's `frame` says which, with a `note` when the active component is moved or turned), view?: open Model view id (defaults to focused or most recent Model), project_edges?: bool, activate_part?: bool (default false; on a face of a body of another component than the active one: activate that component at the picked placement first, as component.activate would, and make the sketch there; it stays active afterwards and the reply's `activated` names it), name?. The new sketch is left open for editing: the drawing commands work in it until sketch.finish or sketch.cancel"),
     CommandSpec::new("sketch.edit", "Edit Sketch", crate::checked!("sketch.edit", edit_sketch)).begins_edit()
         .noundo().icon("sketch")
         .contract(&EDIT_CONTRACT).output(output_schema_for::<EditResult>)
@@ -1731,6 +1731,7 @@ pub(crate) fn author_path_for_rebind(s: &Session, feature: &solidcraft_doc::Feat
         loop {
             match plane {
                 PlaneRef::Offset { base, .. }
+                | PlaneRef::Attached { base, .. }
                 | PlaneRef::ThroughPoint { base, .. }
                 | PlaneRef::AtAngle { base, .. }
                 | PlaneRef::Flipped { base, .. } => plane = base,
@@ -1973,6 +1974,16 @@ fn create_sketch_on(s: &mut Session, p: &Value, mut plane: PlaneRef, frame: Opti
     Ok(out)
 }
 
+/// Evaluate the local attachment in the same placement on create and redefine.
+pub(super) fn resolve_attached_frame(s: &Session, plane: &PlaneRef) -> Result<cad_values::Plane> {
+    let model = s.model.state();
+    let doc = s.design_document();
+    let frame = s.active_component_frame();
+    let mut state = solidcraft_doc::state_in_frame_at(&doc, &model, s.active_component, frame)?;
+    plane.frame_attachment(&doc, &mut state, s.active_component, &frame)?;
+    Ok(doc.resolve_plane_in(&s.doc.evaluation_values(), plane, 0, s.active_component, Some(&state))?)
+}
+
 /// `flip` of `sketch.create`: `None` keeps the plane's own side, otherwise the axis to turn
 /// about (`true`: about y when the plane's y axis points upward, so it stays up, else about x).
 pub(super) fn flip_param(s: &Session, p: &Value, plane: &PlaneRef, cmd: &str) -> Result<Option<bool>> {
@@ -2039,6 +2050,12 @@ pub(super) fn sketch_on_plane_with_translation(
         super::component::to_active_frame(s, &mut kind);
     }
     let comp = s.active_component;
+    if p.get("attachment").is_some_and(|v| !v.is_null())
+        && let FeatureKind::Sketch { plane, .. } = &mut kind
+    {
+        super::construct::attach(s, p, "sketch.create", plane)?;
+        resolve_attached_frame(s, plane)?;
+    }
     let id = s.doc_mut().add_feature_in(kind, name, comp)?;
     s.active_sketch = Some(id);
     if !s.selection.is_empty() {
@@ -3350,16 +3367,26 @@ pub(super) fn drawn_unit(doc: &solidcraft_doc::Document, e: &str) -> String {
     if solidcraft_doc::expr::references(e).is_empty() { "mm".into() } else { solidcraft_doc::expr::length_unit_or_mm(&doc.units).to_string() }
 }
 
+/// The size `e` of a shape as its dimension keeps it: when it names a parameter, so that the shape
+/// follows it, or defines one (`r = 5 mm`, #4071), which the design then stores. Any other text is
+/// just the number it comes to. A drawing sheet (`paper`) defines no parameters of the design.
+fn driving_size(e: String, cmd: &str, paper: bool) -> Result<Option<String>> {
+    let defines = solidcraft_doc::expr::definition(&e).is_some();
+    if defines && paper {
+        return Err(bad(cmd, "a sheet dimension cannot define source parameters; use a paper expression or a read-only source parameter"));
+    }
+    Ok((defines || !solidcraft_doc::expr::references(&e).is_empty()).then_some(e))
+}
+
 /// A length `key` typed as an expression over the design's parameters: what it comes to, and
-/// the expression when it names a parameter (then a dimension driven by them). A bare number
-/// reads in the design's unit, and an expression naming no parameter is just the number.
+/// the expression when a dimension is to keep it ([`driving_size`]). A bare number reads in the
+/// design's unit.
 pub(super) fn length_expr(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<(f64, Option<String>)> {
     let given = req_expr(cmd, p, key)?;
     crate::cmd::features::typed(given.as_str()).map_err(|e| bad(cmd, format!("{key}: {e}")))?;
     let e = s.doc.with_design_unit(given.as_str(), Kind::Length);
     let v = drawn_value(&s.doc, &e, Kind::Length, s.sheet_sketching()).map_err(|e| bad(cmd, format!("{key}: {e}")))?;
-    let driven = !solidcraft_doc::expr::references(&e).is_empty();
-    Ok((v, driven.then_some(e)))
+    Ok((v, driving_size(e, cmd, s.sheet_sketching())?))
 }
 
 /// A slot's `width`, read as [`circle_size`] reads a circle's radius (#15857): a number, or an
@@ -3374,8 +3401,7 @@ pub(super) fn slot_width(s: &Session, p: &Value, cmd: &str) -> Result<(f64, Opti
             crate::cmd::features::typed(given.as_str()).map_err(|e| bad(cmd, format!("width: {e}")))?;
             let e = s.doc.with_design_unit(given.as_str(), Kind::Length);
             let w = drawn_value(&s.doc, &e, Kind::Length, s.sheet_sketching()).map_err(|e| bad(cmd, format!("width: {e}")))?;
-            let driven = !solidcraft_doc::expr::references(&e).is_empty();
-            (w, driven.then_some(e))
+            (w, driving_size(e, cmd, s.sheet_sketching())?)
         }
         // A value that is there but is no number is not a missing one.
         Some(v) if !v.is_null() && num(p, "width").is_none() => return Err(bad(cmd, format!("`width` {}", number_problem(Some(v))))),

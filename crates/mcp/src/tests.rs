@@ -136,6 +136,35 @@ fn a_headless_server_holds_work_while_its_design_is_not_saved() {
 /// the path is spelled for that file: with `.` in it, and on Windows with `/` for `\` or in other
 /// letter case, as the desktop app finds an open tab by path.
 #[test]
+fn a_headless_picture_never_takes_a_designs_place() {
+    use crate::Backend;
+    let dir = std::env::temp_dir().join(format!("solidcraft-mcp-render-design-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let design = dir.join("part.sc");
+    std::fs::write(&design, b"the design").unwrap();
+    let mut h = Headless::new(app_session());
+    let refused = h.call("ui.render", json!({"path": design.to_str().unwrap(), "width": 64, "height": 48})).unwrap_err();
+    assert!(refused.contains("would replace it"), "{refused}");
+    assert_eq!(std::fs::read(&design).unwrap(), b"the design");
+    // A `.json` file that cannot be read may be a design, so it is kept too.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let locked = dir.join("locked.json");
+        std::fs::write(&locked, b"{}").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads it all the same, and there is nothing to show then.
+        if std::fs::read(&locked).is_err() {
+            let refused = h.call("ui.render", json!({"path": locked.to_str().unwrap(), "width": 64, "height": 48})).unwrap_err();
+            assert!(refused.contains("would replace it"), "{refused}");
+        }
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(std::fs::read(&locked).unwrap(), b"{}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn headless_document_by_path_matches_any_spelling_of_its_own_file() {
     use crate::Backend;
     let dir = std::env::temp_dir().join(format!("solidcraft-mcp-own-path-{}", std::process::id()));
@@ -1075,6 +1104,24 @@ fn export_tool_writes_the_curves_of_sketches() {
     assert_eq!(r["completed"], 1, "{r}");
     assert_eq!(holds("alone.step"), (false, true));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `export` passes `face_ids` to `file.export`, called directly and as a batch step (#30354).
+#[test]
+fn export_tool_numbers_the_faces_of_a_glb() {
+    let mut s = server();
+    tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10}}));
+    let path = std::env::temp_dir().join(format!("solidcraft-mcp-face-ids-{}.glb", std::process::id()));
+    let numbered = || std::fs::read(&path).unwrap().windows(8).any(|w| w == b"_FACE_ID");
+    let asked = json!({"path": path.to_string_lossy(), "face_ids": true});
+    tool(&mut s, "export", asked.clone());
+    assert!(numbered());
+    tool(&mut s, "export", json!({"path": path.to_string_lossy()}));
+    assert!(!numbered());
+    let r = tool(&mut s, "batch", json!({"commands": [{"command": "export", "params": asked}]}));
+    assert_eq!(r["completed"], 1, "{r}");
+    assert!(numbered());
+    let _ = std::fs::remove_file(&path);
 }
 
 /// `format` accepts every format the extension does: iges, igs and stp were refused (#11806).
@@ -3607,11 +3654,38 @@ fn a_scratch_picture_can_be_saved_and_leaves_nothing_behind() {
     assert!(!folder.exists(), "{}", folder.display());
 }
 
+/// #42749: a call names the scratch folder however deep in its arguments, and in whatever case.
+#[test]
+fn a_folder_named_anywhere_in_a_calls_arguments_is_found() {
+    let dir = std::path::Path::new("temp").join("solidcraft-mcp-12-ab34");
+    let names = |args: Value| crate::names_folder(&args, &dir);
+    assert!(names(json!({"path": "C:\\Temp\\solidcraft-mcp-12-ab34\\part.png"})));
+    assert!(names(json!({"commands": [{"command": "file.save_as", "params": {"path": "c:/temp/SOLIDCRAFT-MCP-12-AB34/part.sc"}}]})));
+    assert!(names(json!({"script": "save('/tmp/solidcraft-mcp-12-ab34/part.sc')"})));
+    assert!(!names(json!({"path": "C:\\Temp\\solidcraft-mcp-13-ab34\\part.png", "width": 320})));
+    assert!(!names(json!({"source": "model"})));
+    assert!(!names(json!(null)));
+}
+
 /// A picture the app is still drawing when its call returns keeps its folder: the app saves it
 /// there when it finishes, and `pending` gives that result (#40683). It goes with the next picture
 /// that succeeds; one whose call failed for good goes at once.
+///
+/// Run in a child process of its own: every test in one process shares the list of late pictures, and
+/// a picture that succeeds in another test would clear it.
 #[test]
 fn a_picture_still_being_drawn_keeps_its_folder_until_a_later_one_succeeds() {
+    const CHILD: &str = "SOLIDCRAFT_MCP_LATE_PICTURE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::a_picture_still_being_drawn_keeps_its_folder_until_a_later_one_succeeds", "--test-threads=1"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
+        return;
+    }
     solidcraft_engine_app::install();
     use crate::backend::STILL_RUNNING;
     use solidcraft_engine::io::vfs;

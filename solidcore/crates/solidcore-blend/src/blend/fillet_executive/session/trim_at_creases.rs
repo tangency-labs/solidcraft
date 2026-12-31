@@ -101,6 +101,7 @@ use crate::geom::global_solver::SolverOperation;
 use crate::geom::object::ObjectRef;
 use crate::geom::solution_array::{ObjectKind, SolutionObject, SolutionType};
 use crate::geom::tol::{brep_zone_tol_3d, SmallTopoType};
+use crate::intersect::api_intersectors::intersect_faces_read_only;
 use crate::intersect::point_class::PointClassType;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3, BIG_DOUBLE};
@@ -4509,6 +4510,18 @@ impl FilletSession<'_> {
             }
         }
 
+        // Not the fork's (solidcore#3497): a blend that runs on past an End on more than one end
+        // face can reach another beyond it, where no corner joins the two
+        if !self.executive.merged_ends_overflow.is_empty()
+            && blends_reach_each_other(k, &sheet, &piece_round, on_tol)?
+        {
+            return refuse_no_room(
+                note,
+                NoRoomReason::OverflowWithGlobalMerge,
+                "Fillet Error: two blends that run on past their ends reach each other (not supported together)",
+            );
+        }
+
         // the support faces continued to the kept rails that run past them into the
         // material
         let sheet_edges = crate::topology::brep::p1::edges(&sheet, None)?;
@@ -5328,6 +5341,45 @@ impl FilletSession<'_> {
             )
         })
     }
+}
+
+/// Whether two faces of the trimmed `sheet` meet, within `tol`, that share no vertex. Each blend
+/// takes off what lies between its sheet and its edge, so where two sheets cross, what lies under
+/// both would be taken off twice, in a body that still passes the checks of its topology. Faces
+/// that share a vertex are joined there, by a corner or along the blend; pieces of one blend
+/// (`round_of`), cut apart by what stands between them, lie on one sheet and do not cross.
+///
+/// # Errors
+/// Those of the face boxes and the face intersection.
+fn blends_reach_each_other(
+    k: &Kernel,
+    sheet: &Brep,
+    round_of: &BTreeMap<FaceId, usize>,
+    tol: f64,
+) -> Result<bool> {
+    let mut faces = Vec::new();
+    for f in crate::topology::brep::p1::faces(sheet, None)? {
+        let bounds = crate::query::face::p1::calculate_bounding_box(k, sheet, f, false)?;
+        let vertices = face::p4::vertices(sheet, f, None, false, None)?;
+        faces.push((f, bounds, vertices));
+    }
+    for (i, (f, bounds, vertices)) in faces.iter().enumerate() {
+        for (g, other, others) in faces.iter().skip(i + 1) {
+            let one_blend = round_of.get(f).is_some() && round_of.get(f) == round_of.get(g);
+            if one_blend
+                || bounds.are_disjoint(other, tol)
+                || vertices.iter().any(|v| others.contains(v))
+            {
+                continue;
+            }
+            k.check_cancelled(OP)?;
+            let met = intersect_faces_read_only(k, sheet, *f, sheet, *g, true)?;
+            if !met.curves.is_empty() || met.points.is_some_and(|p| !p.is_empty()) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Curved faces of `target` that bound a convex planar chamfer sheet face `s` as solid

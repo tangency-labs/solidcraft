@@ -184,16 +184,13 @@
       }
     },
     {
-      "code": {
-        "call": "SmApiShellBrepFull",
-        "kind": 203,
-        "operation": "offset::offset_executive::step_gaps"
-      },
-      "error": "the offset is refused: an edge of its offset closes to nothing: a vertex moves onto or past the edge's other end: ",
       "inputs": [
         "b10"
       ],
       "op": "shell",
+      "outputs": [
+        "b11"
+      ],
       "params": {
         "open_faces": {
           "kind": "face",
@@ -221,38 +218,22 @@
       "rel": 1e-08
     },
     "volume_mm3": 5540.663481548614,
-    "what": "a 32.5 mm square closed on its left by an arc bulging 10 (radius 18.203, centre (8.203, 16.25)), extruded 20, the arc face's bottom edge rounded r3, shelled 1.5 mm with the top open. SMLib refuses it as 'an edge of the wall closes to nothing (a thin crest)', though no part of the body is under 20 mm thick; with the round at r3 a wall of 1 or 0.375 mm builds and 0.75 or 0.5 mm fails with a bare status 1001; rounds of r1, 3.5 and 4 build at 1.5 mm, r2 and 2.5 do not, and the same plate with straight sides in place of the arc builds (robustness fuzzer seed 288)"
+    "what": "a 32.5 mm square closed on its left by an arc bulging 10 (radius 18.203, centre (8.203, 16.25)), extruded 20, the arc face's bottom edge rounded r3, shelled 1.5 mm with the top open (robustness fuzzer seed 288)"
   },
   "expressible": true,
   "gallery_note": "The round runs past the plate's corners and ends on each straight side in a flat with three edges, 1.05 mm wide and 0.19 mm high. The 1.5 mm wall uses these flats up: inside, the floor, the round and the side wall meet in one point.",
   "operation_expressible": true,
-  "outcome": {
-    "engine_error": "step 7 (solid.shell): invalid input: shell: a wall of 1.5 mm does not fit: an edge of the wall closes to nothing, where the wall is as thick as the part is there (a thin crest or ridge, for example); a wall of 0.375 mm builds",
-    "kernel_error": "the offset is refused: an edge of its offset closes to nothing: a vertex moves onto or past the edge's other end: ",
-    "ran": false
-  },
   "records": "25734-shell-d-plate-with-a-round-along-its-arc-bottom-edge.bodies.json.gz",
-  "result": [],
-  "rig": {
-    "error": "step 7 (solid.shell): invalid input: shell: a wall of 1.5 mm does not fit: an edge of the wall closes to nothing, where the wall is as thick as the part is there (a thin crest or ridge, for example); a wall of 0.375 mm builds",
-    "known_failing": null,
-    "measured": null,
-    "refused_with": null,
-    "status": "fail"
-  },
+  "result": [
+    {
+      "body": "Body1",
+      "made": "b11"
+    }
+  ],
   "sources": [
     "tangency-labs/solidcraft#25734"
   ],
-  "traced_ops": [
-    "extrude",
-    "copy",
-    "tagged",
-    "blend_dropping",
-    "copy",
-    "tagged",
-    "shell"
-  ],
   "ungraded": [],
-  "what": "a 32.5 mm square closed on its left by an arc bulging 10 (radius 18.203, centre (8.203, 16.25)), extruded 20, the arc face's bottom edge rounded r3, shelled 1.5 mm with the top open. SMLib refuses it as 'an edge of the wall closes to nothing (a thin crest)', though no part of the body is under 20 mm thick; with the round at r3 a wall of 1 or 0.375 mm builds and 0.75 or 0.5 mm fails with a bare status 1001; rounds of r1, 3.5 and 4 build at 1.5 mm, r2 and 2.5 do not, and the same plate with straight sides in place of the arc builds (robustness fuzzer seed 288)",
+  "what": "a 32.5 mm square closed on its left by an arc bulging 10 (radius 18.203, centre (8.203, 16.25)), extruded 20, the arc face's bottom edge rounded r3, shelled 1.5 mm with the top open (robustness fuzzer seed 288)",
   "why_not": []
 }
