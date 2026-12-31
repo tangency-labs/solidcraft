@@ -11,7 +11,13 @@
 use std::f64::consts::PI;
 
 use super::*;
-use crate::test_corpus::{area, entry, operand, raw_counts, rel, rig, rig_fixes, valid};
+use crate::boolean::{boolean, BooleanOp};
+use crate::stitch::{gather, stitch};
+use crate::test_corpus::{
+    area, entry, kernel_order, operand, raw_counts, rel, rig, rig_fixes, valid,
+};
+use crate::trim::remove_faces;
+use crate::{make_box, make_cylinder, make_sphere, make_torus};
 
 const SHEET: &str = "surfaces/cov-untrim-sheet-hole-in-place";
 const BLOCK: &str = "surfaces/cov-untrim-solid-top-face-copied-out";
@@ -83,7 +89,7 @@ fn two_notches_with_a_rounded_outer_trim() {
         );
         let mut wall = Body::new(sheet_on(&mut k, Surface::from(plane), 1e-5).unwrap().0);
         for x in [2800.0, 5800.0] {
-            let tool = crate::make_box(
+            let tool = make_box(
                 [x * scale, 0.0, 0.0],
                 [400.0 * scale, width, 1800.0 * scale],
             )
@@ -224,7 +230,7 @@ fn a_notched_cylinder_keeps_its_angular_span() {
 
     let (b, o) = operand(QUARTER, "b10");
     let quarter = untrim_face(&b, &o, 0, Holes::All, Outer::Span, false).unwrap();
-    let cutter = crate::make_box([3.0, -11.0, -1.0], [3.0, 22.0, 6.0]).unwrap();
+    let cutter = make_box([3.0, -11.0, -1.0], [3.0, 22.0, 6.0]).unwrap();
     let cut = trim_sheet_by_solid(&quarter, &cutter, SolidKeep::Side([0.0; 3])).unwrap();
     let removed = 5.0 * 10.0 * (0.3_f64.acos() - 0.6_f64.acos());
     one_face("notched cylinder", &cut, 100.0 * PI - removed);
@@ -426,4 +432,173 @@ fn a_surface_full_cannot_grow_is_refused_with_why() {
         grown_or_refused(Err(SolidError::cancelled("closed_whole"))),
         Err(SolidError::Cancelled { .. })
     ));
+}
+
+/// `solid` less a bore of radius 2 up from `z` on the z axis, blind, and the skin round it: every
+/// face but the bore's wall and floor, a sheet open at the bore's mouth alone. Each with its order.
+fn bored(solid: Body, z: f64) -> [(Body, Order); 2] {
+    let bore = make_cylinder([0.0, 0.0, z], 2.0, 30.0).unwrap();
+    let holed = boolean(solid, bore, BooleanOp::Subtract).unwrap().unwrap();
+    let order = kernel_order(&holed);
+    // the bore's floor is 4 pi, its wall the one cylinder; every other face is larger
+    let inside: Vec<usize> = (0..order.faces.len())
+        .filter(|&f| {
+            let g = holed.lock();
+            let wall = face_p2::surface(&g, order.faces[f]).unwrap().unwrap();
+            let wall = matches!(wall.kind(), SurfaceKind::Cone(_));
+            drop(g);
+            wall || holed.face_area(&order, f, 1e-8).unwrap() < 4.1 * PI
+        })
+        .collect();
+    assert_eq!(inside.len(), 2, "the bore's wall and floor");
+    let skin = remove_faces(&holed, &order, &inside).unwrap();
+    let of_skin = kernel_order(&skin);
+    [(holed, order), (skin, of_skin)]
+}
+
+/// The one face of `b` with a hole.
+fn holed_face(b: &Body, o: &Order) -> usize {
+    let g = b.lock();
+    let holed: Vec<usize> = (0..o.faces.len())
+        .filter(|&f| face_p2::loops(&g, o.faces[f], false, None).unwrap().len() == 2)
+        .collect();
+    let [f] = holed[..] else {
+        panic!("one face with a hole: {holed:?}");
+    };
+    f
+}
+
+/// Valid by the kernel and as a record (whose closed shells each bound two regions), of area
+/// `want_area` and holding `want_volume` of material.
+fn closed(what: &str, b: &Body, want_area: f64, want_volume: f64) {
+    valid(what, b);
+    b.to_record().unwrap_or_else(|e| panic!("{what}: {e}"));
+    let (a, v) = (area(b), b.volume(1e-9).unwrap());
+    assert!(rel(a, want_area) < 1e-9, "{what}: area {a} vs {want_area}");
+    assert!(
+        (v - want_volume).abs() < 1e-8 * want_area,
+        "{what}: volume {v} vs {want_volume}"
+    );
+}
+
+/// A skin's only opening taken away (tangency-labs/solidcraft#41746) closes it round an empty
+/// space, and a stitch of it fills that. The box 20 x 20 x 10 has area 2 (400 + 200 + 200) and
+/// volume 4000; the ball r 10 has 400 pi and 4000 pi / 3; the ring of radii 10 and 5 has
+/// 4 pi^2 10 5 and 2 pi^2 10 5^2. The ball's and the ring's one face closes so by itself too,
+/// copied out of the bored solid.
+#[test]
+fn a_skins_last_opening_goes() {
+    rig_fixes();
+    let block = make_box([-10.0, -10.0, 0.0], [20.0, 20.0, 10.0]).unwrap();
+    let ball = make_sphere([4.0, 0.0, 0.0], 10.0).unwrap();
+    let ring = make_torus([9.0, 0.0, 0.0], 10.0, 5.0).unwrap();
+    for (what, solid, z, want_area, want_volume) in [
+        ("box", block, 5.0, 1600.0, 4000.0),
+        ("ball", ball, 0.0, 400.0 * PI, 4000.0 * PI / 3.0),
+        ("ring", ring, 0.0, 200.0 * PI * PI, 500.0 * PI * PI),
+    ] {
+        let [(holed, order), (skin, of_skin)] = bored(solid, z);
+        let f = holed_face(&skin, &of_skin);
+        let whole = untrim_face(&skin, &of_skin, f, Holes::All, false, true).unwrap();
+        closed(what, &whole, want_area, 0.0);
+        assert_eq!(
+            whole.counts().unwrap()[0],
+            skin.counts().unwrap()[0],
+            "{what}: faces"
+        );
+        let (filled, shut) = stitch(whole, 1e-6).unwrap();
+        assert!(shut, "{what}");
+        closed(
+            &format!("{what}, stitched"),
+            &filled,
+            want_area,
+            want_volume,
+        );
+        if what != "box" {
+            let f = holed_face(&holed, &order);
+            let alone = untrim_face(&holed, &order, f, Holes::All, false, false).unwrap();
+            closed(&format!("{what}'s face alone"), &alone, want_area, 0.0);
+        }
+    }
+}
+
+/// What lies in the skin when it closes, and beside it, stays what it was: a ball r 2 inside
+/// (area 16 pi), a cube of side 3 outside (54) and a 2 x 2 sheet inside. The space between them
+/// stays empty. The ball and the cube are solids, then closed sheets with nothing inside.
+#[test]
+fn a_closing_skin_fills_and_empties_nothing() {
+    rig_fixes();
+    let block = make_box([-10.0, -10.0, 0.0], [20.0, 20.0, 10.0]).unwrap();
+    let [_, (skin, _)] = bored(block, 5.0);
+    let ball = make_sphere([5.0, 5.0, 5.0], 2.0).unwrap();
+    let cube = make_box([30.0, 0.0, 0.0], [3.0, 3.0, 3.0]).unwrap();
+    let small = make_box([-6.0, -6.0, 4.0], [2.0, 2.0, 2.0]).unwrap();
+    let sheet = remove_faces(&small, &kernel_order(&small), &[1, 2, 3, 4, 5]).unwrap();
+    for solid in [true, false] {
+        if !solid {
+            for b in [&ball, &cube] {
+                let mut g = b.lock();
+                for r in regions(&g, None).unwrap() {
+                    g.region_mut(r).unwrap().set_is_void(1);
+                }
+            }
+        }
+        let all = gather(&[&skin, &ball, &cube, &sheet]).unwrap();
+        let order = kernel_order(&all);
+        let f = holed_face(&all, &order);
+        let made = untrim_face(&all, &order, f, Holes::All, false, true).unwrap();
+        // the box's 6 faces, the ball's one, the cube's 6, the sheet
+        assert_eq!(made.counts().unwrap()[0], 14);
+        if solid {
+            // (no record holds solids and closed sheets in one body)
+            valid("solids in and beside the skin", &made);
+        } else {
+            let want = 1600.0 + 16.0 * PI + 54.0 + 4.0;
+            closed("sheets in and beside the skin", &made, want, 0.0);
+        }
+        let g = made.lock();
+        let mut shells_and_void: Vec<_> = regions(&g, None)
+            .unwrap()
+            .into_iter()
+            .map(|r| g.region(r).unwrap())
+            .map(|r| (r.shells.len(), r.is_void() != 0))
+            .collect();
+        shells_and_void.sort_unstable();
+        // the ball's inside and the cube's; the space around it all, beside the skin and the
+        // cube; the skin's inside, beside the skin, the ball and the sheet
+        let want = [(1, !solid), (1, !solid), (2, true), (3, true)];
+        assert_eq!(shells_and_void, want);
+    }
+}
+
+/// Two openings of one skin, on two of its faces: the first taken away leaves a sheet still open
+/// at the other, the second closes it.
+#[test]
+fn a_skin_closes_with_its_second_opening() {
+    rig_fixes();
+    let block = make_box([-10.0, -10.0, 0.0], [20.0, 20.0, 10.0]).unwrap();
+    let below = make_cylinder([5.0, 5.0, -5.0], 1.0, 8.0).unwrap();
+    let block = boolean(block, below, BooleanOp::Subtract).unwrap().unwrap();
+    let above = make_cylinder([-5.0, -5.0, 7.0], 1.0, 8.0).unwrap();
+    let block = boolean(block, above, BooleanOp::Subtract).unwrap().unwrap();
+    let order = kernel_order(&block);
+    let inside: Vec<usize> = (0..order.faces.len())
+        .filter(|&f| block.face_area(&order, f, 1e-8).unwrap() < 100.0)
+        .collect();
+    assert_eq!(inside.len(), 4, "two walls and two floors");
+    let mut skin = remove_faces(&block, &order, &inside).unwrap();
+    for (regions_left, want) in [(1, 1600.0 - PI), (2, 1600.0)] {
+        let order = kernel_order(&skin);
+        let f = (0..order.faces.len())
+            .find(|&f| {
+                face_p2::loops(&skin.lock(), order.faces[f], false, None)
+                    .unwrap()
+                    .len()
+                    == 2
+            })
+            .unwrap();
+        skin = untrim_face(&skin, &order, f, Holes::All, false, true).unwrap();
+        closed("skin", &skin, want, 0.0);
+        assert_eq!(regions(&skin.lock(), None).unwrap().len(), regions_left);
+    }
 }

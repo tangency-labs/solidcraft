@@ -452,6 +452,16 @@ pub(super) fn ffmul(f: &CurveFunction, g: &CurveFunction) -> Result<CurveFunctio
     as_function(&c)
 }
 
+/// The sum `Σ k_i f_i` of functions on any knots of one range ([`combo`]).
+pub(super) fn fsum(terms: &[(f64, &CurveFunction)]) -> Result<CurveFunction> {
+    let curves = terms
+        .iter()
+        .map(|(k, f)| Ok((*k, as_curve(f)?)))
+        .collect::<Result<Vec<_>>>()?;
+    let terms: Vec<(f64, &Curve)> = curves.iter().map(|(k, c)| (*k, c)).collect();
+    as_function(&combo(&terms)?)
+}
+
 /// The cross product of two vector splines ([`cross_crv_4d`]), weight 0.
 pub(super) fn cross(a: &Curve, b: &Curve) -> Result<Curve> {
     piecewise(&[a, b], |x| cross_crv_4d(first(x)?, second(x)?))
@@ -887,7 +897,8 @@ fn check_order(order: usize) -> Result<()> {
 }
 
 /// The field from its `N^h_u` and `N^h_uu` (unsigned), signed by `sense`; `N^h_us` the
-/// hodograph of the signed `N^h_u`.
+/// hodograph of the signed `N^h_u`. A plane, a cylinder, a cone and a sphere are each one analytic
+/// surface ([`CrossField::analytic`]); a tensor surface and a general revolution need not be.
 fn field(
     kind: FieldKind,
     e: Curve,
@@ -896,6 +907,10 @@ fn field(
     sense: Sense,
     order: usize,
 ) -> Result<CrossField> {
+    let analytic = matches!(
+        kind,
+        FieldKind::Plane | FieldKind::Ruled | FieldKind::Sphere
+    );
     if order == 0 {
         return Ok(CrossField {
             kind,
@@ -903,6 +918,7 @@ fn field(
             n_u: None,
             n_uu: None,
             n_us: None,
+            analytic,
         });
     }
     let nu = scaled(nu, sense.factor())?;
@@ -917,6 +933,7 @@ fn field(
         n_u: Some(nu),
         n_uu,
         n_us,
+        analytic,
     })
 }
 
@@ -1024,6 +1041,7 @@ pub fn iso(
             n_u: None,
             n_uu: None,
             n_us: None,
+            analytic: false,
         });
     }
     let h1 = h1
@@ -1156,7 +1174,9 @@ pub fn sphere(e: &Curve, center: Vec3, sense: Sense, order: usize) -> Result<Cro
 /// The field of a surface of revolution about the axis through `point` along `axis` along the
 /// curve `e` lying on it: rotation about the axis, `N^h_u = ±(a × r̃, 0)`,
 /// `N^h_uu = (a × (a × r̃), 0)`. The caller checks the on-surface predicate and
-/// [`crosses_parallels`] first.
+/// [`crosses_parallels`] first. The profile may be a spline whose bend jumps, so the field does not count
+/// as one analytic surface: the caller says so where it is ([`CrossField::analytic`]), as on a cylinder,
+/// a cone or a torus.
 pub fn revolution(
     e: &Curve,
     point: Vec3,
@@ -1207,7 +1227,8 @@ pub fn sample_sites(knots: &[f64], degree: usize) -> Result<Vec<f64>> {
 /// curve's weight and its derivative there), each interpolated on `knots` with degree `degree`
 /// ([`interp_given_params`]; one station per control point, each at its Greville abscissa,
 /// [`sample_sites`]; module notes). The stations' derivatives are the caller's, already signed
-/// into the face. Exact at the stations only.
+/// into the face. Exact at the stations only. The caller says where the neighbour is one analytic surface
+/// ([`CrossField::analytic`]).
 ///
 /// Refused: knots that do not span the curve's parameter range exactly, stations that are not at
 /// the knots' [`sample_sites`] one for one, and the interpolation's own refusals.
@@ -1227,6 +1248,7 @@ pub fn sampled(
             n_u: None,
             n_uu: None,
             n_us: None,
+            analytic: false,
         });
     }
     let (a, b) = eh.param_bounds();
@@ -1277,6 +1299,7 @@ pub fn sampled(
         n_u: Some(n_u),
         n_uu,
         n_us,
+        analytic: false,
     })
 }
 
