@@ -19,7 +19,6 @@
 pub mod cancel;
 mod construct;
 mod construction_freedom;
-mod corners;
 mod curves;
 mod decompose;
 mod dims;
@@ -69,7 +68,6 @@ mod wire_solve;
 
 pub use construction_freedom::ConstructionParts;
 pub use construction_freedom::drawing_dof;
-pub use corners::turned_corners;
 pub use curves::MAX_SPLINE_POINTS;
 pub use curves::ToleranceFit;
 pub use curves::arc_middle;
@@ -337,6 +335,7 @@ pub use solver::solve_after_value_edit;
 pub use solver::solve_holding;
 pub use solver::solve_with;
 pub use solver::tangent_read_from_gap;
+pub use solver::turned_corners;
 pub use solver::turns_a_corner;
 pub use symmetry_seed::MirrorTarget;
 pub use symmetry_seed::axis_supports;

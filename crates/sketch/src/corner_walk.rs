@@ -88,6 +88,40 @@ pub fn turns_a_corner(solved: &Sketch, before: &[Vec2]) -> bool {
     now.len() == before.len() && any_turned(&corners(solved), &now, before)
 }
 
+/// The driving dimensions whose value `solved` has other than `stored`, each as its parameter's
+/// name (its id when it has none).
+fn changed_dimensions(solved: &Sketch, stored: &Sketch) -> Vec<String> {
+    solved
+        .constraints
+        .iter()
+        .zip(&stored.constraints)
+        .filter(|(c, d)| !c.driven && c.id == d.id)
+        .filter_map(|(c, d)| {
+            let (new, old) = (c.kind.value()?, d.kind.value()?);
+            (new.is_finite() && old.is_finite() && new != old).then(|| c.param.clone().unwrap_or_else(|| c.id.clone()))
+        })
+        .collect()
+}
+
+/// What a value edit turned over, for a note on the sketch: the dimensions it changed and where each
+/// corner that turned is now. `None` when no dimension changed, no corner turned, or the two are not
+/// the same points and constraints.
+pub fn turned_corners(solved: &Sketch, stored: &Sketch) -> Option<(Vec<String>, Vec<Vec2>)> {
+    let same = solved.points.len() == stored.points.len()
+        && solved.constraints.len() == stored.constraints.len()
+        && solved.points.iter().zip(&stored.points).all(|(p, q)| p.id == q.id)
+        && solved.constraints.iter().zip(&stored.constraints).all(|(c, d)| c.id == d.id);
+    let dimensions = if same { changed_dimensions(solved, stored) } else { Vec::new() };
+    if dimensions.is_empty() {
+        return None;
+    }
+    let places = |sk: &Sketch| -> Vec<Vec2> { sk.points.iter().map(|p| p.pos).collect() };
+    let (now, before) = (places(solved), places(stored));
+    let turned = corners(solved).into_iter().filter(|c| any_turned(std::slice::from_ref(c), &now, &before));
+    let at: Vec<Vec2> = turned.filter_map(|[(p, _), _]| now.get(p).copied()).collect();
+    (!at.is_empty()).then_some((dimensions, at))
+}
+
 /// `sk` is `start` (the stored sketch, solved for the values `old`, with its new values) solved in
 /// one jump. When that turned a corner, solve the edit again on the way there (see the module) and
 /// put that in `sk`. `None`, and `sk` as it was, when no corner turned or the walk doesn't arrive
