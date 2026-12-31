@@ -2506,6 +2506,47 @@ fn a_hole_past_a_side_beside_a_bore_at_the_rim_keeps_both_walls_or_is_refused() 
     }
 }
 
+/// The part of the test before this one with a square channel across it in place of the bore: 8 wide
+/// about y = `c`, 6 deep from the open top. Each is the right part or refused.
+///
+/// The cavity: the disc of radius 40.9 up to 4.1 under the channel's floor; over that, the parts of
+/// the disc 4.1 beside the channel, to the open top on the side the top is open and to a wall under
+/// it on the other; less the rectangle and the two pieces of the disc of radius 7.1 round the hole
+/// and the slot.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_hole_past_a_side_beside_a_channel_at_the_rim_keeps_both_walls_or_is_refused() {
+    all_fixes();
+    let (radius, height, wall) = (45.0, 30.0, 4.1);
+    let (r, side) = (radius - wall, 4.0 + wall);
+    for (c, builds) in [(32.0, true), (33.3, false), (34.0, false)] {
+        let mut b = turned_cylinder([0.0; 3], radius, height);
+        b = less(b, make_cylinder([-1.8, 3.3, -1.0], 3.0, 32.0).unwrap());
+        b = less(b, make_box([0.0, 0.0, -1.0], [7.0, 6.0, 32.0]).unwrap());
+        let corner = [-2.0 * radius, c - 4.0, height - 6.0];
+        b = less(b, make_box(corner, [4.0 * radius, 8.0, 15.0]).unwrap());
+        let before = volume(&b);
+        let holes = 15.2 * 14.2 + disc_segment(7.1, 2.3) + disc_segment(7.1, 6.8);
+        let hollow = PI * r * r * (height - 6.0 - 2.0 * wall)
+            + (6.0 + wall) * disc_short_of(r, c - side)
+            + 6.0 * disc_short_of(r, -c - side)
+            - holes * (height - wall);
+        let o = order(&b);
+        let open = face(&b, &o, |x| x.min().z > height - 1e-8 && x.min().y < 0.0);
+        match shell(&b, &o, &[open], -wall) {
+            Ok(_) => {
+                let (got, want) = (volume(&b), before - hollow);
+                assert!(rel(got, want) < 1e-6, "{c}: {got} {want}");
+                assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0, "{c}");
+            }
+            Err(e) => {
+                assert!(!builds, "{c}: {e:?}");
+                assert!(rel(volume(&b), before) < 1e-12, "{c}: changed");
+            }
+        }
+    }
+}
+
 /// solidcraft#37123 with a second wall that closes: a 60 x 60 x 12 plate with a hole of radius
 /// 7.84 about (-5.28, -0.33) and a slot, x -13.01 to -7.75 and y 3.03 to 7.48. Inset by 3.87 the
 /// hole's circle, of radius 11.71, comes back out past the slot's side y = 7.48 beside the wall
