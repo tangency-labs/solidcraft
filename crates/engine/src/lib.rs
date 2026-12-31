@@ -7632,8 +7632,9 @@ impl Session {
         }
         let scope = crash::Scope::enter();
         self.refreshed_doc = None;
-        if spec.undoable && (outermost || !frames::inner_undoable()) {
-            // Before the edit: a command may evaluate its own.
+        if (spec.undoable || spec.starts_edit(params)) && (outermost || !frames::inner_undoable()) {
+            // Before the edit: a command may evaluate its own, and one that only starts an edit
+            // (`sketch.edit`) rolls the history back, past what was built after it.
             self.gone_corners.note(&self.doc, &self.model);
         }
         let before_inspection_picks = outermost.then(|| (self.control_nets.clone(), self.comb.clone()));
@@ -7858,11 +7859,11 @@ impl Session {
                     if self.gone_corners.settle(&mut edited) {
                         self.forget_document_caches();
                         self.doc = edited;
-                        // Every point stands where it stood: the results from before the edit are also
-                        // those of that design with its places written down, so what the edit left
-                        // alone isn't evaluated again.
+                        // Every point stands where it stood: where no warning changes by it either, the
+                        // results from before the edit are also those of that design with its places
+                        // written down, so what the edit left alone isn't evaluated again.
                         let mut settled = before.doc.clone();
-                        if self.model.is_current(&before.doc) && self.gone_corners.settle(&mut settled) {
+                        if self.model.is_current(&before.doc) && self.gone_corners.keeps_results(&settled) && self.gone_corners.settle(&mut settled) {
                             self.model.refingerprint(&settled);
                         }
                     }

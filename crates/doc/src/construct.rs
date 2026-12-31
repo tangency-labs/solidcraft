@@ -1301,8 +1301,18 @@ fn construction_refs_mut(kind: &mut FeatureKind) -> Vec<&mut GeoRef> {
 /// nearest one for them once they are gone ([`GoneCorner::Nearest`]), as the design was opened.
 #[derive(Clone, Default)]
 pub struct GoneCorners {
-    /// Each such feature as it is saved, and with its places written down.
-    settled: BTreeMap<u64, (FeatureKind, FeatureKind)>,
+    settled: BTreeMap<u64, Settled>,
+}
+
+/// A feature of [`GoneCorners`].
+#[derive(Clone)]
+struct Settled {
+    /// As it is saved.
+    saved: FeatureKind,
+    /// With its places written down.
+    placed: FeatureKind,
+    /// Whether it evaluates to the same with its places written down, its warning too.
+    same_result: bool,
 }
 
 impl GoneCorners {
@@ -1314,14 +1324,16 @@ impl GoneCorners {
             let mut kind = f.kind.clone();
             let mut refs = construction_refs_mut(&mut kind);
             refs.retain(|g| matches!(g, GeoRef::Vertex { gone: Some(GoneCorner::Nearest), .. }));
-            if refs.is_empty() || self.settled.get(&f.id).is_some_and(|(saved, _)| *saved == f.kind) {
+            if refs.is_empty() || self.settled.get(&f.id).is_some_and(|s| s.saved == f.kind) {
                 continue;
             }
             let Some(r) = model.result(f.id).filter(|r| r.error.is_none() && !(r.skipped || r.stale || r.is_unkept())) else { continue };
             // A result of these very inputs says so when a corner is gone. Without that every corner is
             // where its edges meet, as `settle_corner` would find by searching all bodies for them.
             let says_gone = r.whole_warning().as_deref().is_some_and(|w| w.contains(CORNER_GONE));
-            if !says_gone && *current.get_or_insert_with(|| model.is_current(doc)) {
+            let current = *current.get_or_insert_with(|| model.is_current(doc));
+            let mut same_result = current;
+            if !says_gone && current {
                 for g in refs {
                     if let GeoRef::Vertex { edges: Some(_), gone, .. } = g {
                         *gone = None;
@@ -1333,23 +1345,36 @@ impl GoneCorners {
                 let ctx = Ctx { doc, vals: &vals, st: &st, depth: 0, component: f.component };
                 for g in refs {
                     settle_corner(&ctx, g);
+                    // With a vertex at the pick and one of its edges gone it needs no stand-in: the
+                    // warning goes, or becomes another one.
+                    same_result &= !(says_gone && matches!(g, GeoRef::Vertex { gone: None, .. }));
                 }
             }
-            self.settled.insert(f.id, (f.kind.clone(), kind));
+            self.settled.insert(f.id, Settled { saved: f.kind.clone(), placed: kind, same_result });
         }
+    }
+
+    fn settled(&self, f: &crate::Feature) -> Option<&Settled> {
+        self.settled.get(&f.id).filter(|s| s.saved == f.kind)
+    }
+
+    /// Whether every feature of `doc` evaluates to the same once [`Self::settle`] has written its
+    /// places into it.
+    #[must_use]
+    pub fn keeps_results(&self, doc: &Document) -> bool {
+        doc.features.iter().filter_map(|f| self.settled(f)).all(|s| s.same_result)
     }
 
     /// Writes the places noted into `edited`, the design after an edit: from here on a corner that is
     /// gone stays at its place, or asks to be picked again. One that is where its edges meet needs no
     /// stand-in any more. A feature that was picked anew is left as it is. Whether `edited` was changed.
     pub fn settle(&self, edited: &mut std::sync::Arc<Document>) -> bool {
-        let settled = |f: &crate::Feature| self.settled.get(&f.id).filter(|(saved, _)| *saved == f.kind).map(|(_, settled)| settled);
-        if self.settled.is_empty() || !edited.features.iter().any(|f| settled(f).is_some_and(|kind| *kind != f.kind)) {
+        if self.settled.is_empty() || !edited.features.iter().any(|f| self.settled(f).is_some_and(|s| s.placed != f.kind)) {
             return false;
         }
         for f in &mut std::sync::Arc::make_mut(edited).features {
-            if let Some(kind) = settled(f) {
-                f.kind = kind.clone();
+            if let Some(s) = self.settled(f) {
+                f.kind = s.placed.clone();
             }
         }
         true

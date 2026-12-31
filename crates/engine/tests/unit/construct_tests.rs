@@ -2766,6 +2766,57 @@ fn the_first_edit_of_an_older_design_evaluates_no_point_on_a_corner_again() {
     assert_eq!(feature_notes(&s, pins[1]), (None, None));
 }
 
+/// The edge names and the stand-in of the corner that point `id` was picked on.
+fn picked_corner(s: &mut Session, id: u64) -> (&mut Vec<String>, &mut Option<GoneCorner>) {
+    match &mut s.doc_mut().feature_mut(id).unwrap().kind {
+        crate::doc::FeatureKind::ConstructionPoint { def: PointDef::At { point: GeoRef::Vertex { edges: Some(edges), gone, .. } } } => (edges, gone),
+        kind => panic!("{kind:?}"),
+    }
+}
+
+/// A corner of an older design with one of its edges gone, while a vertex still stands at the pick: the
+/// first edit takes its stand-in off, and with it the warning that the corner is gone, as evaluating
+/// the design afresh does.
+#[test]
+fn the_first_edit_of_an_older_design_takes_off_a_warning_that_is_over() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Box"}));
+    let id = pin_corner_at(&mut s, "Pin", [40.0, 30.0, 20.0]);
+    let (edges, gone) = picked_corner(&mut s, id);
+    edges[0] = "F999:gone".into();
+    *gone = Some(GoneCorner::Nearest);
+    s.refresh();
+    let warning = feature_notes(&s, id).0.unwrap_or_default();
+    assert!(warning.contains("is gone: it keeps its place at"), "{warning:?}");
+    run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 5, "width": 5, "height": 5, "name": "Far"}));
+    assert_eq!(*picked_corner(&mut s, id).1, None);
+    let (warning, error) = feature_notes(&s, id);
+    assert_eq!(error, None);
+    assert!(!warning.as_deref().is_some_and(|w| w.contains("is gone")), "{warning:?}");
+    assert!(near(point(&s, "Pin"), Vec3::new(40.0, 30.0, 20.0)), "{:?}", point(&s, "Pin"));
+    let mut afresh = crate::session_new((*s.doc).clone());
+    run(&mut afresh, "timeline.compute_all", json!({}));
+    assert_eq!(feature_notes(&afresh, id), (warning, error));
+}
+
+/// Edit Sketch rolls an older design back to the sketch before its first edit: a corner built after the
+/// sketch is noted before that, so it follows the sketch as one picked today does.
+#[test]
+fn a_corner_of_an_older_design_is_noted_before_its_sketch_is_edited() {
+    let mut s = crate::session();
+    drawn_block(&mut s);
+    let id = pin_corner(&mut s, [40, 30, 10]);
+    *picked_corner(&mut s, id).1 = Some(GoneCorner::Nearest);
+    s.refresh();
+    run(&mut s, "sketch.edit", json!({"sketch": "S"}));
+    run(&mut s, "sketch.delete", json!({"entities": ["a", "b", "c"]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [55, 0], [55, 30], [0, 30]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(*picked_corner(&mut s, id).1, None);
+    assert_eq!(feature_notes(&s, id), (None, None));
+    assert!(near(point(&s, "P"), Vec3::new(55.0, 30.0, 10.0)), "{:?}", point(&s, "P"));
+}
+
 /// A slot moved past another one: every point on its corners goes with it or asks to be picked again,
 /// and none lands on a corner of the other slot or of the bar.
 #[test]
