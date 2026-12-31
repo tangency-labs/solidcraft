@@ -24,6 +24,7 @@ use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_doc::config::Column;
 use solidcraft_doc::construct::GeoRef;
+use solidcraft_doc::measurements::KeptMeasurement;
 use solidcraft_doc::metadata::{DESCRIPTION, FINISH, MATERIAL, PART_NUMBER, PART_NUMBER_EXPRESSION, REVISION};
 use solidcraft_doc::{DesignLink, Document, FeatureKind, Metadata, ModelBody, ModelState, ObjectRef, PlaneRef};
 
@@ -653,6 +654,23 @@ fn rename_measured_bodies(
             item.at = own.and_then(|at| timeline.made_at(&item.body, item.maker, at)).map(|at| [at.x, at.y, at.z]);
         }
     });
+}
+
+/// Kept measurements of the bodies of the link of `comp`, whose Import is `feature`, follow them when
+/// the link keeps its design's components from now on or no more: each `stood` where it was before,
+/// in `old`. One whose body the file has otherwise now keeps its record and is looked for by that, as
+/// after any other reading of the link.
+pub(super) fn follow_link_mode(s: &mut Session, old: &ModelState, stood: &[Option<measurements::Stood>], comp: u64, feature: u64) {
+    let own = s.doc.occurrences.iter().filter(|o| o.component == comp).map(|o| o.id).collect();
+    let before = s.doc.clone();
+    let of_link = |b: &ModelBody| b.feature == feature;
+    rename_measured_bodies(s, old, stood, &of_link, &of_link, &own, &LinkBodies::default());
+    let lost = |m: &KeptMeasurement, was: &KeptMeasurement| m.id == was.id && m.all_items().zip(was.all_items()).any(|(m, was)| m.gone && !was.gone);
+    if s.doc.measurements.iter().zip(&before.measurements).any(|(m, was)| lost(m, was)) {
+        for (m, was) in s.doc_mut().measurements.iter_mut().zip(&before.measurements).filter(|(m, was)| lost(m, was)) {
+            *m = was.clone();
+        }
+    }
 }
 
 /// The edge `edge` of `a` on `b`, where it is there: the one edge of `b` that goes through the middle
@@ -7267,6 +7285,107 @@ mod tests {
         assert_eq!(kept_numbers(&mut s), all);
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(kept_numbers(&mut s), all);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A 40 × 20 × 10 mm block in a part turned a quarter about Z inside a unit, its inertia kept about
+    /// the part's X axis, and about that axis' point: a fixed place, in the part's coordinates. The
+    /// maker of the block, the unit and the part.
+    fn turned_part(s: &mut Session) -> (u64, Value, Value) {
+        let unit = run(s, "component.create", json!({"name": "Unit", "grounded": false}));
+        run(s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Base"}));
+        let part = run(s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 50, 0], "operation": "new_body", "body_name": "Core"}));
+        run(s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "operation": "new_body", "body_name": "Slab"}));
+        let maker = s.doc.features.last().unwrap().id;
+        run(s, "component.activate", json!({"component": 0}));
+        run(s, "occurrence.move", json!({"occurrence": unit["occurrence"], "translate": [5, 0, 0], "capture": true}));
+        let turn = json!({"occurrence": part["occurrence"], "translate": [50, 20, 0], "axis": [0, 0, 1], "angle": "90 deg", "capture": true});
+        run(s, "occurrence.move", turn);
+        let (at, along) = part_axis(s);
+        let block = json!([{"type": "body", "body": "Slab"}]);
+        run(s, "measurement.add", json!({"value": "inertia", "items": block, "about": {"axis": {"origin": at, "dir": along}}}));
+        run(s, "measurement.add", json!({"value": "inertia", "items": block, "about": at}));
+        run(s, "measurement.add", json!({"value": "mass", "items": block}));
+        assert_inertia(s, "before");
+        (maker, unit["component"].clone(), part["component"].clone())
+    }
+
+    /// Where the design shows the corner of the slab and its long edge.
+    fn part_axis(s: &Session) -> ([f64; 3], [f64; 3]) {
+        let world = s.world_state().unwrap();
+        let bounds = world.bodies.iter().find(|b| b.name.contains("Slab")).unwrap().body.exact_bounds().unwrap();
+        // Turned, its 40 mm go along Y from the corner at the largest X.
+        ([bounds.max.x, bounds.min.y, bounds.min.z], [0.0, 1.0, 0.0])
+    }
+
+    /// Each inertia is m (20² + 10²) / 3 about the long edge of the block, whatever it weighs.
+    #[track_caller]
+    fn assert_inertia(s: &mut Session, when: &str) {
+        let list = run(s, "measurement.list", json!({}));
+        let rows = list["measurements"].as_array().unwrap();
+        let mass = rows[2]["g"].as_f64().unwrap_or_else(|| panic!("{when}: {list}"));
+        let want = mass * (400.0 + 100.0) / 3.0;
+        let near = |v: &Value| v.as_f64().is_some_and(|v| (v - want).abs() < 1e-6 * want);
+        assert!(near(&rows[0]["g_mm2"]), "{when}: not {want}: {}", rows[0]);
+        assert!(near(&rows[0]["parameter"]["value"]), "{when}, as a parameter: not {want}: {}", rows[0]);
+        // (about the point, Iyy is the one along the design's Y)
+        assert!(near(&rows[1]["parts"][1]["value"]), "{when}: not {want}: {}", rows[1]);
+        let shown = &rows[0]["about"]["at"];
+        let off = (0..3).map(|i| (shown[i].as_f64().unwrap() - part_axis(s).0[i]).abs()).fold(0.0, f64::max);
+        assert!(off < 1e-6, "{when}: {}", rows[0]);
+    }
+
+    /// The point and axis of a kept inertia stay beside the block when its component becomes part of a
+    /// link, which has its bodies in one component or keeps the design's, and when the link is broken.
+    #[test]
+    fn a_kept_inertia_about_a_fixed_axis_goes_into_a_link_and_back() {
+        let dir = folder("kept-inertia-in-a-link");
+        let mut s = Session::default();
+        let (_, unit, _) = turned_part(&mut s);
+        let (file, mut replaced) = (dir.join("before.sc"), s.scratch());
+        run(&mut s.scratch(), "component.extract", json!({"component": unit, "path": file}));
+        run(&mut replaced, "component.replace_with_link", json!({"component": unit, "path": file}));
+        assert_inertia(&mut replaced, "replaced with a link");
+        for structure in [false, true] {
+            let mut s = s.scratch();
+            run(&mut s, "component.extract", json!({"component": unit, "path": dir.join(format!("unit-{structure}.sc")), "structure": structure}));
+            assert_inertia(&mut s, if structure { "in a link with its components" } else { "in a link" });
+            for structure in [!structure, structure] {
+                run(&mut s, "component.link_mode", json!({"component": unit, "structure": structure}));
+                assert_inertia(&mut s, if structure { "its components kept from now on" } else { "its components kept no more" });
+            }
+            run(&mut s, "component.break_link", json!({"component": unit}));
+            assert_inertia(&mut s, "the link broken");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// So it is for a block that is off when its component becomes a link, and is on again in the file
+    /// or once the link is broken.
+    #[test]
+    fn a_waiting_inertia_about_a_fixed_axis_comes_back_where_it_was() {
+        let dir = folder("waiting-inertia");
+        for (n, (structure, break_it)) in [(false, false), (true, false), (false, true)].into_iter().enumerate() {
+            let when = format!("structure {structure}, broken {break_it}");
+            let file = dir.join(format!("unit-{n}.sc"));
+            let mut s = Session::default();
+            let (maker, unit, _) = turned_part(&mut s);
+            run(&mut s, "timeline.suppress", json!({"feature": maker, "suppressed": true}));
+            run(&mut s, "component.extract", json!({"component": unit, "path": file, "structure": structure}));
+            all_wait(&mut s, 3);
+            if break_it {
+                run(&mut s, "component.break_link", json!({"component": unit}));
+                let copy = s.doc.features.iter().find(|f| f.suppressed).unwrap().id;
+                run(&mut s, "timeline.suppress", json!({"feature": copy, "suppressed": false}));
+            } else {
+                edit_file(&file, |unit| {
+                    run(unit, "timeline.suppress", json!({"feature": maker, "suppressed": false}));
+                });
+                run(&mut s, "component.update_links", json!({}));
+            }
+            assert_inertia(&mut s, &when);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

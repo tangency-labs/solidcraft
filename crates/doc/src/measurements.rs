@@ -269,6 +269,15 @@ impl KeptMeasurement {
         physical || self.items.iter().any(|i| i.kind == "component")
     }
 
+    /// Take the fixed point or axis its inertia is about along with the item measured first, whose
+    /// component's coordinates it is in ([`MeasuredAbout::at`]): `delta` is from the ones of the
+    /// component the item was in to those of the one it is in now.
+    pub fn carry_about(&mut self, delta: &crate::Mat) {
+        let Some(about) = self.about.as_mut().filter(|_| !crate::is_identity(delta)) else { return };
+        about.at = about.at.map(|at| crate::apply_point(delta, at.into()).into());
+        about.along = about.along.map(|along| crate::apply_vector(delta, along.into()).into());
+    }
+
     /// Whether `other` gives the same numbers of the same model.
     pub(crate) fn measures_as(&self, other: &KeptMeasurement) -> bool {
         self.value == other.value && self.after == other.after && self.items == other.items && self.about == other.about

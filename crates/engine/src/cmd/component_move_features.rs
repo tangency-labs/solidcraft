@@ -354,17 +354,25 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
         let last = path.last().and_then(|id| s.doc.occurrences.iter().find(|o| o.id == *id));
         last.map(|o| o.name.clone()).unwrap_or_default()
     };
-    for item in doc.measurements.iter_mut().flat_map(|m| m.all_items_mut()) {
-        let Some(maker) = moved.iter().find(|f| f.id == item.maker) else { continue };
-        let delta = mat_mul(&to_dest, &s.doc.component_transform(maker.component));
-        if let Some(at) = item.at.as_mut().filter(|_| !is_identity(&delta)) {
-            *at = solidcraft_doc::apply_point(&delta, (*at).into()).into();
+    for kept in &mut doc.measurements {
+        // What an inertia is about is in the coordinates of the item measured first.
+        let mut about = None;
+        for (n, item) in kept.all_items_mut().enumerate() {
+            let Some(maker) = moved.iter().find(|f| f.id == item.maker) else { continue };
+            let delta = mat_mul(&to_dest, &s.doc.component_transform(maker.component));
+            if let Some(at) = item.at.as_mut().filter(|_| !is_identity(&delta)) {
+                *at = solidcraft_doc::apply_point(&delta, (*at).into()).into();
+            }
+            if item.component == maker.component
+                && let Some(path) = carried_path(&s.doc, &item.path, maker.component, dest)
+            {
+                item.placed = placed_name(&path);
+                (item.component, item.path) = (dest, path);
+                about = about.or(Some(delta).filter(|_| n == 0));
+            }
         }
-        if item.component == maker.component
-            && let Some(path) = carried_path(&s.doc, &item.path, maker.component, dest)
-        {
-            item.placed = placed_name(&path);
-            (item.component, item.path) = (dest, path);
+        if let Some(delta) = about {
+            kept.carry_about(&delta);
         }
     }
     let sketches: Vec<_> = doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::Sketch { .. })).map(|f| f.id).collect();

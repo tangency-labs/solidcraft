@@ -2511,3 +2511,100 @@ fn fifty_kept_properties_cost_an_edit_nothing_and_are_worked_out_together() {
     assert_eq!(measured(), 1, "the one in use");
     assert_near(&holes_at(&mut s, "Upper", 3.0), &[30.0]);
 }
+
+/// The numbers of the parameter of the kept measurement `name`, or why it has none.
+fn read_as_parameter(s: &mut Session, name: &str) -> std::result::Result<Vec<f64>, String> {
+    let row = kept(s).into_iter().find(|m| m["name"] == name).unwrap_or_else(|| panic!("no {name}"));
+    let parameter = &row["parameter"];
+    match parameter["values"].as_array() {
+        Some(values) if !values.is_empty() => values.iter().map(|v| v["value"].as_f64().ok_or_else(|| parameter["why"].to_string())).collect(),
+        _ => parameter["value"].as_f64().map(|v| vec![v]).ok_or_else(|| parameter["why"].to_string()),
+    }
+}
+
+/// [`two_blocks`] and a component `Part` a quarter turn about Z and 100 mm along X away.
+fn two_blocks_beside_a_part() -> (Session, Value, Value) {
+    let mut s = two_blocks();
+    let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let turn = json!({"occurrence": part["occurrence"], "translate": [100, 0, 0], "axis": [0, 0, 1], "angle": "90 deg", "capture": true});
+    run(&mut s, "occurrence.move", turn);
+    (s, part["component"].clone(), part["occurrence"].clone())
+}
+
+/// The point and the axis an inertia of a body is about stay beside the body when it goes into a
+/// component that stands and is turned elsewhere: the block of 62.8 g has m (20² + 10²) / 3 about
+/// the edge at its corner, before and after, in the list and as a parameter.
+#[test]
+fn a_kept_inertia_about_a_fixed_axis_stays_when_its_body_changes_component() {
+    let line = 62.8 * (20.0 * 20.0 + 10.0 * 10.0) / 3.0;
+    #[track_caller]
+    fn check(s: &mut Session, line: f64, when: &str) {
+        for name in ["Edge", "Corner"] {
+            assert!((figures(s, name)[0] - line).abs() < 1e-6 * line, "{when}, {name}: {:?} is not {line}", figures(s, name));
+            let about = kept(s).into_iter().find(|m| m["name"] == name).unwrap()["about"].clone();
+            assert!(close(&about["at"], [0.0; 3]) && (name == "Corner" || close(&about["along"], [1.0, 0.0, 0.0])), "{when}: {about}");
+        }
+        let edge = read_as_parameter(s, "Edge");
+        assert!(edge.as_ref().is_ok_and(|v| (v[0] - line).abs() < 1e-6 * line), "{when}, as a parameter: {edge:?}");
+    }
+    for (command, what) in
+        [("component.move_features", json!({"features": ["Lower block"]})), ("component.move_bodies", json!({"bodies": ["Lower"]}))]
+    {
+        let (mut s, part, occurrence) = two_blocks_beside_a_part();
+        for (name, about) in [("Edge", json!({"axis": "X"})), ("Corner", json!([0, 0, 0]))] {
+            let given = json!({"name": name, "value": "inertia", "items": [{"type": "body", "body": "Lower"}], "about": about});
+            run(&mut s, "measurement.add", given);
+        }
+        check(&mut s, line, "before");
+        let mut p = what.clone();
+        p["component"] = part;
+        run(&mut s, command, p);
+        check(&mut s, line, command);
+        // It is the body's own from then on: it goes with the component.
+        run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "translate": [0, 0, 7], "capture": true}));
+        assert!((figures(&mut s, "Edge")[0] - line).abs() < 1e-6 * line, "{command}: {:?}", figures(&mut s, "Edge"));
+        run(&mut s, "edit.undo", json!({}));
+        if command == "component.move_bodies" {
+            let step = s.doc.features.last().unwrap().id;
+            run(&mut s, "timeline.suppress", json!({"features": [step], "suppressed": true}));
+            check(&mut s, line, "the move suppressed");
+            run(&mut s, "timeline.suppress", json!({"features": [step], "suppressed": false}));
+        }
+        run(&mut s, "edit.undo", json!({}));
+        check(&mut s, line, "undone");
+    }
+}
+
+/// A construction axis and an edge of another body can be left behind: the list still measures about
+/// them, where they are. A parameter is worked out before components are placed, so it says why it
+/// has no number instead of taking the axis for one of the other component.
+#[test]
+fn a_kept_inertia_about_an_axis_left_in_another_component_is_no_parameter() {
+    let (mut s, part, _) = two_blocks_beside_a_part();
+    run(&mut s, "construct.axis.two_points", json!({"a": {"point": [0, 0, 0]}, "b": {"point": [5, 0, 0]}, "name": "Spin"}));
+    for (name, about) in [("Spin", json!({"axis": "Spin"})), ("Rim", json!({"axis": {"edge": [20, 0, 20], "body": "Upper"}}))] {
+        let given = json!({"name": format!("About {name}"), "value": "inertia", "items": [{"type": "body", "body": "Lower"}], "about": about});
+        run(&mut s, "measurement.add", given);
+    }
+    // About the upper edge at Y 0, Z 20 it is m (20² + 10²) / 12 and m (10² + 15²) for the way to it.
+    let want = [62.8 * 500.0 / 3.0, 62.8 * (500.0 / 12.0 + 325.0)];
+    let check = |s: &mut Session, when: &str| {
+        for (name, want) in ["About Spin", "About Rim"].iter().zip(want) {
+            assert!((figures(s, name)[0] - want).abs() < 1e-6 * want, "{when}, {name}: {:?} is not {want}", figures(s, name));
+        }
+    };
+    check(&mut s, "before");
+    run(&mut s, "component.move_features", json!({"component": part, "features": ["Lower block"]}));
+    check(&mut s, "the block moved");
+    for name in ["About Spin", "About Rim"] {
+        let why = read_as_parameter(&mut s, name).unwrap_err();
+        assert!(why.contains("another component"), "{name}: {why}");
+    }
+    run(&mut s, "component.move_features", json!({"component": part, "features": ["Spin", "Upper block"]}));
+    check(&mut s, "all moved");
+    for (name, want) in ["About Spin", "About Rim"].iter().zip(want) {
+        let got = read_as_parameter(&mut s, name).unwrap();
+        assert!((got[0] - want).abs() < 1e-6 * want, "{name}: {got:?}");
+    }
+}

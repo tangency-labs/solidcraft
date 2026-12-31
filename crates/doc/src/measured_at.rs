@@ -16,7 +16,7 @@ use crate::measure_sel::{self, Between, Item, MeasureError, OnMesh, Pick};
 use crate::measured_body::Timeline;
 use crate::measured_mass::{self, Weighed};
 use crate::measurements::{Gauged, KeptMeasurement, MAX_ITEMS, MAX_MEASUREMENTS, MeasuredItem};
-use crate::{Document, IDENTITY, Mat, ModelBody, ModelState};
+use crate::{Document, FeatureKind, IDENTITY, Mat, ModelBody, ModelState, mat_inverse, mat_mul};
 
 /// How what a measurement measures is looked for, and how a reason speaks of it.
 const MEASURED: Words = Words { renamed: false, on_it: "", done: "measured", gone: "no longer exists" };
@@ -122,8 +122,7 @@ impl Scene {
         if self.step || path.is_empty() {
             return Ok(IDENTITY);
         }
-        let places = self.places.get_or_init(|| self.design.placements());
-        let found = places.iter().find(|(c, p, _)| *c == component && p == path).map(|(.., m)| *m);
+        let found = self.places().iter().find(|(c, p, _)| *c == component && p == path).map(|(.., m)| *m);
         found.ok_or_else(|| "the component it measures is not placed now".into())
     }
 
@@ -135,13 +134,46 @@ impl Scene {
 
     /// The axis of the straight edge or the round face `item`, in the coordinates measured in.
     pub fn axis_of(&self, doc: &Document, item: &MeasuredItem) -> std::result::Result<(Vec3, Vec3), String> {
-        let spot = find(doc, self, item).map_err(|(_, why)| why)?;
+        self.axis_on(&find(doc, self, item).map_err(|(_, why)| why)?, item)
+    }
+
+    /// [`Self::axis_of`] what was found at `spot`.
+    pub(crate) fn axis_on(&self, spot: &Spot<'_>, item: &MeasuredItem) -> std::result::Result<(Vec3, Vec3), String> {
         let index = spot.index.ok_or("a body has no axis")?;
         let line =
             if item.kind == "edge" { crate::construct::line_of_edge(spot.body, index) } else { crate::construct::line_of_face(spot.body, index) };
         let (origin, along) = line.map_err(|e| e.to_string())?;
         let frame = if self.step { self.design.model_body_offset(spot.body).copied().unwrap_or(IDENTITY) } else { spot.placed.frame };
         Ok((crate::apply_point(&frame, origin), crate::apply_vector(&frame, along)))
+    }
+
+    /// The coordinates of the component of the feature `feature` to the ones measured in, for what
+    /// is measured in `component` at the placement `path`. Or why they can't be told.
+    pub(crate) fn place_of_feature(&self, doc: &Document, feature: u64, (component, path): (u64, &[u64])) -> std::result::Result<Mat, String> {
+        let own = doc.feature(feature).map_or(component, |f| f.component);
+        if own == component {
+            return self.place(component, path);
+        }
+        if self.step {
+            return Err(in_another_component(&doc.feature_label(feature)));
+        }
+        // The placement of its component that shares most of the way from the top, when only one does.
+        let shared = |p: &[u64]| p.iter().zip(path).take_while(|(a, b)| a == b).count();
+        let all = || self.places().iter().filter(|(c, ..)| *c == own);
+        let most = all().map(|(_, p, _)| shared(p)).max();
+        let mut there = all().filter(|(_, p, _)| Some(shared(p)) == most);
+        match (there.next(), there.next()) {
+            (Some((.., place)), None) => Ok(*place),
+            (None, _) => Err(format!("the component of {}, which it is about, is not placed now", doc.feature_label(feature))),
+            _ => {
+                Err(format!("the component of {}, which it is about, is placed more than once: which one can't be told", doc.feature_label(feature)))
+            }
+        }
+    }
+
+    /// Each placement in the design as it is shown.
+    fn places(&self) -> &[(u64, Vec<u64>, Mat)] {
+        self.places.get_or_init(|| self.design.placements())
     }
 
     /// The placement of `body` that `item` was picked in, or where that stands now.
@@ -184,6 +216,57 @@ impl Scene {
         }
         Err((Standing::NotNow, format!("{what} is not placed now: the feature that places it, or the active configuration, leaves it out")))
     }
+}
+
+/// How the steps that move a body to another component take what stands beside it along: the
+/// coordinates of `from` to those of `there`, where `body` is after the first `steps` features of
+/// `doc`. By the later ones and the suppressed ones, which it has yet to go through; else by those
+/// it went through. `None`: no such steps lead there.
+pub(crate) fn taken_along(doc: &Document, steps: usize, body: &ModelBody, from: u64, there: u64) -> Option<Mat> {
+    let moves = |done: bool| {
+        doc.features.iter().enumerate().filter_map(move |(i, f)| match &f.kind {
+            FeatureKind::BodyTransfer { bodies, from, to, transform } if (i < steps && !f.suppressed) == done => {
+                bodies.iter().any(|b| b.as_ref() as &str == body.name).then_some((*from, *to, *transform))
+            }
+            _ => None,
+        })
+    };
+    // A step moves the body as it was made: where its component had it is no part of `transform`.
+    let from_there = |transform: &Mat, offset: Option<&Mat>| offset.map_or(Some(*transform), |o| Some(mat_mul(transform, &mat_inverse(o)?)));
+    let (mut at, mut way, mut offset) = (there, IDENTITY, doc.model_body_offset(body));
+    let mut found = (there == from).then_some(IDENTITY);
+    for (before, to, transform) in moves(false) {
+        if before != at {
+            continue;
+        }
+        way = mat_mul(&from_there(&transform, offset.take())?, &way);
+        at = to;
+        if at == from {
+            found = Some(way);
+        }
+    }
+    if let Some(way) = found {
+        return mat_inverse(&way);
+    }
+    let done: Vec<_> = moves(true).collect();
+    let (mut at, mut way) = (there, IDENTITY);
+    for (n, (before, to, transform)) in done.iter().enumerate().rev() {
+        if *to != at {
+            continue;
+        }
+        let offset = doc.body_offsets.get(&body.name).filter(|_| n == 0);
+        way = mat_mul(&way, &from_there(transform, offset)?);
+        at = *before;
+        if at == from {
+            return Some(way);
+        }
+    }
+    None
+}
+
+/// Why what a moment is about, called `what`, can't be used after a step of the timeline.
+pub(crate) fn in_another_component(what: &str) -> String {
+    format!("it is about {what}, which is in another component, and components are placed after every step of the timeline")
 }
 
 /// The placements `placed` has of each body, by its own name.

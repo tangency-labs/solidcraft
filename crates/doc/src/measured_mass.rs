@@ -13,9 +13,9 @@ use solidcraft_kernel::api::record::Vec3;
 use crate::component_properties::{self, About, AboutFigures, Measured, NotMeasured, Placement, measure_bodies, unit_mass};
 use crate::construct::ConstructGeom;
 use crate::measure_sel::MeasureError;
-use crate::measured_at::{Scene, Stand};
+use crate::measured_at::{Scene, Stand, find, in_another_component, taken_along};
 use crate::measurements::{KeptMeasurement, MeasuredAbout, MeasuredItem};
-use crate::{Document, IDENTITY, ModelState, apply_point, apply_vector};
+use crate::{Document, IDENTITY, Mat, ModelState, apply_point, apply_vector, mat_mul};
 
 /// Whether `value` of `items` is measured here, and not of the picked shapes alone: a volume of one
 /// body is measured so too, and the same.
@@ -175,31 +175,62 @@ fn weigh_now(scene: &Scene, kept: &KeptMeasurement, moments: bool, stands: &[Sta
 /// The point or the line the moments are about, in the coordinates measured in.
 pub fn line_or_point(doc: &Document, scene: &Scene, kept: &KeptMeasurement, about: &MeasuredAbout) -> std::result::Result<About, String> {
     let Some(first) = kept.items.first() else { return Err("it measures nothing".into()) };
-    let frame = scene.place(first.component, &first.path)?;
-    let point = |p: [f64; 3]| apply_point(&frame, Vec3::from(p));
+    let base = base(doc, scene, first)?;
     let line = |origin: Vec3, along: Vec3| {
         let direction = solidcraft_kernel::affine::unit_axis_direction(along.into(), solidcraft_geom::EPS);
         let direction = direction.filter(|_| origin.is_finite()).ok_or("the axis it is about has no direction")?;
         Ok(About::Axis { origin, direction: direction.into() })
     };
-    let axis = |origin: Vec3, along: Vec3| line(apply_point(&frame, origin), apply_vector(&frame, along));
     match (about.kind.as_str(), about.at, about.along, &about.item, about.feature) {
-        ("point", Some(at), ..) => Ok(About::Point(point(at))),
-        ("axis", Some(at), Some(along), ..) => axis(at.into(), along.into()),
+        ("point", Some(at), ..) => Ok(About::Point(apply_point(&base.fixed, at.into()))),
+        ("axis", Some(at), Some(along), ..) => line(apply_point(&base.fixed, at.into()), apply_vector(&base.fixed, along.into())),
         ("item", .., Some(item), _) => {
-            let (origin, along) = scene.axis_of(doc, item)?;
+            let spot = find(doc, scene, item).map_err(|(_, why)| why)?;
+            if scene.step && spot.placed.component != base.component {
+                return Err(in_another_component(&format!("`{}`", spot.placed.body)));
+            }
+            let (origin, along) = scene.axis_on(&spot, item)?;
             line(origin, along)
         }
-        ("construction_point" | "construction_axis", .., Some(feature)) => {
+        (kind @ ("construction_point" | "construction_axis"), .., Some(feature)) => {
+            let label = || doc.feature_label(feature);
             let geom = scene.own.construct.iter().find(|c| c.feature == feature).map(|c| &c.geom);
-            match geom {
-                Some(ConstructGeom::Point(p)) => Ok(About::Point(point((*p).into()))),
-                Some(ConstructGeom::Axis { origin, dir }) => axis(*origin, *dir),
-                _ => Err(format!("{}, which it is about, is not in the model there", doc.feature_label(feature))),
+            let geom = geom.ok_or_else(|| format!("{}, which it is about, is not in the model there", label()))?;
+            let place = scene.place_of_feature(doc, feature, (base.component, &base.path))?;
+            match (kind, geom.placed(&place)) {
+                ("construction_point", ConstructGeom::Point(p)) => Ok(About::Point(p)),
+                ("construction_axis", ConstructGeom::Axis { origin, dir }) => line(origin, dir),
+                _ => Err(format!("{}, which it is about, is another kind of construction geometry now", label())),
             }
         }
         _ => Err("this version can't measure about that: update SolidCraft".into()),
     }
+}
+
+/// Where the first of the measured items is.
+struct Base {
+    component: u64,
+    path: Vec<u64>,
+    /// The coordinates a fixed point of the measurement is kept in, the item's component's, to the
+    /// ones measured in.
+    fixed: Mat,
+}
+
+fn base(doc: &Document, scene: &Scene, first: &MeasuredItem) -> std::result::Result<Base, String> {
+    let kept_in = || scene.place(first.component, &first.path);
+    // (a component is where it is kept, and so is a body as long as it is not there)
+    let Some(spot) = Some(first).filter(|i| i.kind != "component").and_then(|i| find(doc, scene, i).ok()) else {
+        return Ok(Base { component: first.component, path: first.path.clone(), fixed: kept_in()? });
+    };
+    let there = spot.placed;
+    let design = scene.design();
+    let along = taken_along(design, design.marker.unwrap_or(design.features.len()), spot.body, first.component, there.component);
+    let fixed = match (along, scene.step) {
+        (Some(along), _) => mat_mul(&scene.place(there.component, &there.path)?, &along),
+        (None, false) => kept_in()?,
+        (None, true) => return Err("its body is in another component at that step, and components are placed after every step".into()),
+    };
+    Ok(Base { component: there.component, path: there.path.clone(), fixed })
 }
 
 /// The bodies of the component `item`, and of everything placed in it, by the names `state` has.

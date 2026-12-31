@@ -24,7 +24,7 @@ use solidcraft_doc::measured_at::{NOT_EXACT, Scene, Stand, Standing, find, gauge
 use solidcraft_doc::measured_body::Timeline;
 use solidcraft_doc::measured_mass::{self, is_physical};
 use solidcraft_doc::measurements::{Gauged, KeptMeasurement, MAX_ITEMS, MAX_MEASUREMENT_NAME_CHARS, MAX_MEASUREMENTS, MeasuredAbout, MeasuredItem};
-use solidcraft_doc::{Mat, ModelBody, ModelState, marked};
+use solidcraft_doc::{Mat, ModelBody, ModelState, marked, mat_inverse, mat_mul};
 use solidcraft_geom::Vec3Geom;
 use solidcraft_kernel::api::record::Vec3;
 
@@ -126,6 +126,8 @@ pub(super) struct Stood {
     /// The body as the design showed it there, and its own coordinates to the world's.
     pub(super) shown: ModelBody,
     pub(super) frame: Mat,
+    /// Where the component the item is kept in was placed.
+    place: Option<Mat>,
 }
 
 /// Where each item of the kept measurements stands, in their order (`None`: it does not now).
@@ -141,11 +143,18 @@ pub(super) fn standing_for_link(s: &Session, inside: &BTreeSet<u64>, own: &BTree
         if inside.contains(&item.maker)
             && let Some(at) = item.path.iter().position(|o| own.contains(o))
         {
+            let into_link = || {
+                let design = s.placed_document();
+                let (_, link) = design.stored_path_placement(item.path.get(..=at)?)?;
+                let (_, place) = design.stored_path_placement(&item.path)?;
+                Some(mat_mul(&mat_inverse(&link)?, &place))
+            };
+            let into_link = into_link();
             // One that waits for a link inside goes along as what that link will bring back.
             let mut item = item.clone();
             let body = item.deferred.as_ref().map(|source| source.body.clone());
             if body.is_none_or(|body| resume_linked(&s.doc, &mut item, &body)) {
-                waiting.insert(index, (at + 1, item));
+                waiting.insert(index, Waits { split: at + 1, item, into_link });
             }
         }
     });
@@ -179,14 +188,48 @@ fn standing_with(s: &Session, mut unavailable: impl FnMut(usize, &MeasuredItem))
             path: spot.placed.path.clone(),
             shown: scene.world.body(&spot.placed.world)?.clone(),
             frame: spot.placed.frame,
+            place: scene.place(item.component, &item.path).ok(),
         })
     };
     s.doc.measurements.iter().flat_map(|m| m.all_items()).enumerate().map(stood).collect()
 }
 
-/// The picks a link is to bring back, by their place among all: where to split each one's path,
-/// and the pick.
-pub(super) type Waiting = BTreeMap<usize, (usize, MeasuredItem)>;
+/// The picks a link is to bring back, by their place among all.
+pub(super) type Waiting = BTreeMap<usize, Waits>;
+
+/// A pick a link is to bring back.
+pub(super) struct Waits {
+    /// Where to split its path.
+    split: usize,
+    item: MeasuredItem,
+    /// The coordinates of the component it is kept in to those of the one that becomes the link.
+    into_link: Option<Mat>,
+}
+
+/// The component `item` is kept in and where that is placed, in `design`.
+fn kept_in(design: &solidcraft_doc::Document, item: &MeasuredItem) -> Option<(u64, Mat)> {
+    design.stored_path_placement(&item.path).map(|(_, place)| (item.component, place))
+}
+
+/// A command put what `kept` measures first into another component: the point or axis its inertia is
+/// about, which is kept in that one's coordinates, stays where it is. `was`: the component before,
+/// and where that was placed.
+pub(super) fn keep_about(design: &solidcraft_doc::Document, kept: &mut KeptMeasurement, was: Option<(u64, Mat)>) {
+    let Some((component, was)) = was.filter(|_| kept.about.is_some()) else { return };
+    let now = kept.items.first().filter(|first| first.component != component).and_then(|first| kept_in(design, first));
+    if let Some(back) = now.and_then(|(_, now)| mat_inverse(&now)) {
+        kept.carry_about(&mat_mul(&back, &was));
+    }
+}
+
+/// Let `change` change the items of `kept`, whose fixed point or axis stays where it is
+/// ([`keep_about`]). Whether it changed one.
+pub(super) fn change_items(design: &solidcraft_doc::Document, kept: &mut KeptMeasurement, mut change: impl FnMut(&mut MeasuredItem) -> bool) -> bool {
+    let was = kept.items.first().and_then(|first| kept_in(design, first));
+    let changed = kept.all_items_mut().fold(false, |changed, item| change(item) | changed);
+    keep_about(design, kept, was);
+    changed
+}
 
 /// `item`, which waits for a linked body, on that body, `local` here. `false`, and nothing changed,
 /// where the link does not say which placement it is in.
@@ -223,23 +266,31 @@ pub(super) fn wait_for_history(s: &mut Session, component: u64, import: u64, cop
         return;
     }
     let mut measurements = s.doc.measurements.clone();
-    for item in measurements.iter_mut().flat_map(|m| m.all_items_mut()).filter(|item| waits(item)) {
+    let brought_back = |item: &MeasuredItem| {
         let mut found = item.clone();
-        let Some(source) = found.deferred.take() else { continue };
-        let Some(&maker) = maps.features.get(&source.maker) else { continue };
-        let Some(inside) = source.path.iter().map(|o| copied.occurrences.get(o).copied()).collect::<Option<Vec<_>>>() else { continue };
+        let source = found.deferred.take()?;
+        let &maker = maps.features.get(&source.maker)?;
+        let inside = source.path.iter().map(|o| copied.occurrences.get(o).copied()).collect::<Option<Vec<_>>>()?;
         let faces = found.name.split('|').filter(|name| !name.is_empty());
         let faces = faces.map(|name| super::component_clone_assembly::face_name(name, &maps.features, &maps.bodies));
-        let Some(mut faces) = faces.collect::<Option<Vec<_>>>() else { continue };
+        let mut faces = faces.collect::<Option<Vec<_>>>()?;
         faces.sort_unstable();
         if !stand_inside(&s.doc, &mut found, inside) {
-            continue;
+            return None;
         }
         found.name = faces.join("|");
         found.body = maps.bodies.get(&source.body).cloned().unwrap_or(source.body);
         found.maker = maker;
-        *item = found;
+        Some(found)
+    };
+    let design = s.placed_document();
+    for kept in measurements.iter_mut().filter(|m| waited.contains(&m.id)) {
+        change_items(&design, kept, |item| {
+            let found = Some(&*item).filter(|item| waits(item)).and_then(brought_back);
+            found.map(|found| *item = found).is_some()
+        });
     }
+    drop(design);
     s.doc_mut().measurements = measurements;
     // Such a parameter was measured after the Import: now after the last step in its place.
     let Some(last) = s.doc.features.iter().rev().map(|f| f.id).find(|id| maps.features.values().any(|new| new == id)) else { return };
@@ -258,17 +309,26 @@ pub(super) fn defer_link(s: &mut Session, waiting: &Waiting, component: u64, imp
         return;
     }
     let mut measurements = s.doc.measurements.clone();
-    for (index, item) in measurements.iter_mut().flat_map(|m| m.all_items_mut()).enumerate() {
-        let Some((split, pick)) = waiting.get(&index) else { continue };
-        *item = pick.clone();
-        item.deferred = Some(solidcraft_doc::measurements::MeasuredSource {
-            maker: item.maker,
-            body: item.body.clone(),
-            path: item.path.split_off((*split).min(item.path.len())),
-        });
-        item.placed = placed_name(s, &item.path);
-        item.component = component;
-        item.maker = import;
+    let mut index = 0;
+    for kept in &mut measurements {
+        // (a fixed point goes with the first of them)
+        if let Some(delta) = waiting.get(&index).filter(|_| !kept.items.is_empty()).and_then(|first| first.into_link) {
+            kept.carry_about(&delta);
+        }
+        for item in kept.all_items_mut() {
+            let waits = waiting.get(&index);
+            index += 1;
+            let Some(waits) = waits else { continue };
+            *item = waits.item.clone();
+            item.deferred = Some(solidcraft_doc::measurements::MeasuredSource {
+                maker: item.maker,
+                body: item.body.clone(),
+                path: item.path.split_off(waits.split.min(item.path.len())),
+            });
+            item.placed = placed_name(s, &item.path);
+            item.component = component;
+            item.maker = import;
+        }
     }
     s.doc_mut().measurements = measurements;
 }
@@ -280,14 +340,25 @@ pub(super) fn follow(s: &mut Session, stood: &[Option<Stood>], mut change: impl 
         return;
     }
     let mut measurements = s.doc.measurements.clone();
-    for (item, was) in measurements.iter_mut().flat_map(|m| m.all_items_mut()).zip(stood) {
-        let Some(was) = was else { continue };
-        let path = item.path.clone();
-        change(item, was);
-        if item.path != path {
-            item.placed = placed_name(s, &item.path);
+    let design = s.placed_document();
+    let mut stood = stood.iter();
+    for kept in &mut measurements {
+        let component = kept.items.first().map(|first| first.component);
+        let mut place = None;
+        for (n, item) in kept.all_items_mut().enumerate() {
+            let Some(was) = stood.next().and_then(Option::as_ref) else { continue };
+            if n == 0 {
+                place = was.place;
+            }
+            let path = item.path.clone();
+            change(item, was);
+            if item.path != path {
+                item.placed = placed_name(s, &item.path);
+            }
         }
+        keep_about(&design, kept, component.zip(place));
     }
+    drop(design);
     if measurements != s.doc.measurements {
         s.doc_mut().measurements = measurements;
         follow_steps(s);
