@@ -14374,8 +14374,9 @@ mod window_rim {
     }
 
     /// A small slot in the flat between the window and the flat's end stands inside the band of the
-    /// round that rolls over: its edge rounds alone, but not together with the window's rim, and
-    /// the part is then left as it was.
+    /// round that rolls over: its edge rounds alone, but not together with the window's rim, whose
+    /// band would take the slot's edge with it. The refusal says that the two bands overlap, and the
+    /// part is then left as it was.
     #[test]
     fn a_slot_inside_the_band_that_rolls_off_the_flat_is_still_refused() {
         fixes();
@@ -14399,7 +14400,14 @@ mod window_rim {
         radii.push(0.2);
         let got = blend(&b, Blend::Round, &edges, &radii, &[], Corners::Filled);
         assert!(
-            matches!(got, Err(Error::NoRoom)),
+            matches!(
+                got,
+                Err(Error::NoRoomBecause {
+                    kind: FitKind::Radius,
+                    why: RoomReason::BandsOverlap,
+                    ..
+                })
+            ),
             "a slot inside the band: {got:?}"
         );
         assert_eq!(b.volume(1e-9).unwrap().to_bits(), before.to_bits());
