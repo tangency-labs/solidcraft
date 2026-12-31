@@ -6439,7 +6439,7 @@ fn flat_lines(s: &Session, id: u64) -> Vec<(Vec<cad_values::Seg2>, bool, f64, Op
     let d = s.drawing("test").unwrap();
     let built = crate::drawing_scene::build(s, d, d.view(id).unwrap().sheet).unwrap();
     let stroke = |item: &solidcraft_geom::paper::Item| match item {
-        solidcraft_geom::paper::Item::Stroke { path, closed, width_mm, pattern } => {
+        solidcraft_geom::paper::Item::Stroke { path, closed, width_mm, pattern, .. } => {
             Some((path.clone(), *closed, *width_mm, pattern.as_ref().map(|p| p.lengths_mm.clone())))
         }
         _ => None,

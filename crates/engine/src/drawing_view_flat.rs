@@ -253,7 +253,7 @@ pub fn flat_group(flat: &Flat, frame: &ViewFrame, object: u64, pens: impl Into<P
             LineKind::Hidden => pens.width_mm(Pen::Hidden),
             _ => bend_mm,
         };
-        (!path.is_empty()).then_some(Item::Stroke { path, closed: mark.closed, width_mm, pattern })
+        (!path.is_empty()).then_some(Item::Stroke { path, closed: mark.closed, width_mm, pattern, layer: None })
     });
     Group { object, kind: ObjectKind::View, items: loops.chain(bends).chain(marks).collect() }
 }
