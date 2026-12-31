@@ -22,6 +22,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "annotation.datum_system.list",
+            reason: "lists the datum systems the saved tolerance frames use, and changes nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "annotation.zone.check",
             reason: "reads measured points a program gives it, and changes nothing",
         })
@@ -33,6 +39,18 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
         })
     },
     || Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive { command: "assembly.clash_review.list", reason: "lists records" }),
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "view.roll_left",
+            reason: "turns the view one step and opens nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "view.roll_right",
+            reason: "turns the view one step and opens nothing",
+        })
+    },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "annotation.check.audit",
@@ -47,14 +65,44 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "annotation.check.compare",
+            reason: "compares two saved reports a program gives it and changes nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "assembly.clash_review.set",
             reason: "takes both parts and the decision as parameters",
         })
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "inspect.section.curves",
+            reason: "a query for scripts and agents: it returns the cut's curves, and has no button or dialog",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "browser.name_order",
+            reason: "sorts Browser rows using the placement path and direction supplied by the menu",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "browser.see_through",
+            reason: "switches how the selected parts are drawn",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "canvas.check_dimensions",
             reason: "adds up the lengths a program gives it and changes nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "motion.motor_check",
+            reason: "checks the motors of a motion run against the numbers it is given and changes nothing in the design",
         })
     },
     || {
@@ -101,8 +149,26 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "route.guide",
+            reason: "takes the cable, the edge and the radius as parameters",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "sketch.line.segment_kind",
             reason: "it switches the Line tool that is already out between lines and arcs",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "sketch.spline.rebuild",
+            reason: "it has no window: the spline and its counts come with the call",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "timeline.inspect_pick",
+            reason: "it only reads a checkpoint, called with its parameters; its window is a report",
         })
     },
     || {
@@ -113,8 +179,32 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "drawing.dimension.compare",
+            reason: "compares the dimensions given with the model and changes nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "occurrence.rename",
             reason: "takes the placement and its new name as parameters",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "select.same_surface",
+            reason: "changes the selection at once, from the faces selected or named",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "tolerance.study.simulate",
+            reason: "draws samples of a study a program gives it, and changes nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "sketch.snap.hold",
+            reason: "it holds the snap of the sketch tool that is already out",
         })
     },
 ];
@@ -845,6 +935,8 @@ fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                 .or_else(model)
                 .or_else(|| foreign_point.filter(|_| projects).and_then(|h| foreign_pick(app, &[h], tool.cmd)))
                 .or_else(|| if projects { foreign_pick(app, &hits, tool.cmd) } else { None })
+                // A plane seen edge-on, a line in the view, as the line where it cuts the sketch (#7705).
+                .or_else(|| plane_line_pick(app, &tool, proj, pos, &hits))
                 .or_else(plane_pick)
                 // An origin axis that is not the sketch's own x or y, for Symmetry (#24314): only
                 // where nothing else is picked. Seen from the top it lies under a body's edge over
@@ -947,6 +1039,11 @@ fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                         }
                         _ => None,
                     })
+                })
+                // A plane seen edge-on waits in the same way (#7705).
+                .or_else(|| {
+                    let line = if tool.picks.len() < 2 { plane_line_pick(app, &tool, proj, pos, &hits) } else { None };
+                    line.map(|id| (id, false, false))
                 });
             let fresh = |tool: &Tool, id: &String| !tool.picks.contains(id) && tool.picks.len() < 2;
             // Where on a circle or arc it was clicked chooses its near or far edge (#26202): only
@@ -1568,6 +1665,40 @@ fn axis_pick(app: &SolveApp, tool: &Tool, name: &str) -> Option<String> {
 /// touching it (#15461).
 pub(crate) fn takes_axis_curve(command: &str) -> bool {
     matches!(command, "sketch.constraint.tangent" | "sketch.constraint.collinear")
+}
+
+/// Whether `tool` takes a plane seen edge-on for the line where it cuts the sketch (#7705): a
+/// dimension, and the constraints that hold something to a line whatever its length.
+pub(crate) fn takes_plane_line(tool: &Tool) -> bool {
+    tool.kind == Kind::Dimension
+        || takes_axis_curve(tool.cmd)
+        || matches!(
+            tool.cmd,
+            "sketch.constraint.coincident" | "sketch.constraint.parallel" | "sketch.constraint.perpendicular" | "sketch.constraint.symmetry"
+        )
+}
+
+/// The plane seen edge-on under the cursor as `tool`'s pick: its reference, which the command
+/// turns into the line where it cuts the sketch. A plane seen at any other angle is an area, not a
+/// line, and stays out of the way of a click on what lies over it. In a 3D sketch these tools take
+/// the plane itself ([`plane_pick_open`]), so none is given there.
+fn plane_line_pick(app: &SolveApp, tool: &Tool, proj: &Proj, pos: Pos2, hits: &[Hit]) -> Option<String> {
+    if !takes_plane_line(tool) {
+        return None;
+    }
+    let st = crate::open_meshing::session_world(&app.session);
+    if st.sketch(app.session.active_sketch?)?.sketch.view.three_d {
+        return None;
+    }
+    let (_, ray) = proj.ray(pos);
+    hits.iter().find_map(|h| match h {
+        Hit::Plane { name, feature, .. }
+            if crate::dialogs::plane_of_pick(&app.session, name, *feature).is_some_and(|plane| crate::viewport::edge_on(plane.normal(), ray)) =>
+        {
+            crate::sketch_tools::model_ref(app, h).map(|r| r.to_string())
+        }
+        _ => None,
+    })
 }
 
 /// The constraints that hold a drawn 3D line to the direction of an origin axis.
@@ -2309,6 +2440,7 @@ pub(crate) fn pointer_ring_shown(t: &Tool, at: Pos2) -> bool {
 
 /// Highlight an affected sketch curve with the viewport's normal selection style.
 pub(crate) fn highlight_curve(
+    app: &SolveApp,
     sk: &solidcraft_engine::sketch::Sketch,
     ci: usize,
     plane: &cad_values::Plane,
@@ -2317,7 +2449,7 @@ pub(crate) fn highlight_curve(
     budget: &mut solidcraft_engine::render::SamplingBudget,
 ) {
     let tk = solidcraft_theme::Tokens::view();
-    paint_curve(sk, ci, plane, painter, proj, Stroke::new(3.5, tk.sel_edge), budget);
+    paint_curve(sk, ci, plane, painter, proj, Stroke::new(crate::prefs::sketch_highlight_width(&app.preferences, 3.5), tk.sel_edge), budget);
 }
 
 /// Highlight an affected sketch point or center with the viewport's normal selection style.
@@ -2385,7 +2517,8 @@ enum HeldPick {
     /// A place on screen: a point of the sketch, a line's middle, a body's vertex or its edge where
     /// it was picked, or another sketch's point.
     At(Pos2),
-    /// A whole axis: a world axis (`{"axis":"X"}`) or the sketch's own `x` or `y`.
+    /// A whole axis: a world axis (`{"axis":"X"}`) or the sketch's own `x` or `y`; or the line
+    /// where a plane (`{"plane":"XZ"}`) cuts the sketch.
     Axis { origin: cad_values::Vec3, dir: cad_values::Vec3 },
 }
 
@@ -2416,6 +2549,12 @@ fn held_pick(app: &SolveApp, t: &Tool, sk: &solidcraft_engine::sketch::Sketch, p
         // A body's edge, picked at its middle.
         Some(edge) => return external_pick_screen_pos(app, edge, proj).map(HeldPick::At),
         None => {}
+    }
+    if let Some(name) = v.get("plane").and_then(Value::as_str) {
+        // By its id or its name, as `Sel::pick_key` writes it.
+        let cut = crate::dialogs::plane_of_pick(&app.session, name, name.parse().ok())?;
+        let (origin, dir) = solidcraft_kernel::datum::planes_meet(plane, &cut).ok()?;
+        return Some(HeldPick::Axis { origin, dir });
     }
     let world = |dir| Some(HeldPick::Axis { origin: cad_values::Vec3::ZERO, dir });
     match v.get("axis").and_then(Value::as_str) {
@@ -2513,6 +2652,8 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
     // Drawn straight onto the view: its side's colours (#4146).
     let tk = solidcraft_theme::Tokens::view();
     let stroke = Stroke::new(1.5, tk.sketch_accent);
+    // What is being drawn is as thick as the sketch's curves (#12374).
+    let drawn = Stroke::new(crate::prefs::sketch_line_width(&app.preferences, 1.5), tk.sketch_accent);
     if let Some((hp, snap)) = &t.hover
         && let Some(sp) = to(*hp)
     {
@@ -2535,7 +2676,7 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
     }
     if matches!(t.kind, Kind::Pick(_) | Kind::Dimension) {
         let mut display_budget = solidcraft_engine::render::SamplingBudget::new(32_768, 65_536);
-        let curve_stroke = Stroke::new(3.5, tk.sel_edge);
+        let curve_stroke = Stroke::new(crate::prefs::sketch_highlight_width(&app.preferences, 3.5), tk.sel_edge);
         for id in &t.picks {
             // A 3D wire and a point on one live in space, not on the sketch plane: drawn here
             // only, so the pick numbers (which do not place them) stay as they are.
@@ -2548,7 +2689,7 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
                 continue;
             }
             match held_pick(app, t, &ss.sketch, &ss.plane, proj, id) {
-                Some(HeldPick::Curve(ci)) => highlight_curve(&ss.sketch, ci, &ss.plane, painter, proj, &mut display_budget),
+                Some(HeldPick::Curve(ci)) => highlight_curve(app, &ss.sketch, ci, &ss.plane, painter, proj, &mut display_budget),
                 Some(HeldPick::At(sp)) => highlight_point(painter, sp),
                 Some(HeldPick::Axis { origin, dir }) => {
                     let span = app.cam.half_height() * 2.0;
@@ -2581,7 +2722,7 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
     let h = crate::sketch_dims::shown(app, t, hover);
     if let Some(corners) = polygon_outline(t, h, crate::sketch_dims::locked_value(app, t, "Sides").unwrap_or(6.0)) {
         let outline: Vec<_> = corners.iter().map(|c| ss.plane.to_world(*c)).collect();
-        paint_sketch_path(&outline, crate::sketch_palette::mode(app), 0.0, painter, proj, stroke);
+        paint_sketch_path(&outline, crate::sketch_palette::mode(app), 0.0, painter, proj, drawn);
         crate::scenario::publish_count("polygon_preview_edges", (corners.len() - 1) as f64);
         if t.cmd == "sketch.polygon.edge" {
             return;
@@ -2595,12 +2736,12 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
         crate::sketch_dims::locked_value(app, t, "Rho"),
         crate::sketch_dims::locked_value(app, t, "Width"),
     ) {
-        paint_preview_curve(curve, &ss.plane, painter, proj, stroke, crate::sketch_palette::mode(app));
+        paint_preview_curve(curve, &ss.plane, painter, proj, drawn, crate::sketch_palette::mode(app));
         return;
     }
     let pts: Vec<Vec2> = t.pts.iter().map(|p| p.0).collect();
     let line = |a: Vec2, b: Vec2| {
-        paint_sketch_path(&[ss.plane.to_world(a), ss.plane.to_world(b)], crate::sketch_palette::mode(app), 0.0, painter, proj, stroke);
+        paint_sketch_path(&[ss.plane.to_world(a), ss.plane.to_world(b)], crate::sketch_palette::mode(app), 0.0, painter, proj, drawn);
     };
     match (t.cmd, pts.as_slice()) {
         ("sketch.line", [.., last]) => {
@@ -2616,7 +2757,7 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
         ("sketch.rectangle.rounded", [a]) => {
             let r = crate::sketch_dims::rounded_radius(app, t, *a, h);
             let outline: Vec<_> = rounded_outline(*a, h, r).into_iter().map(|q| ss.plane.to_world(q)).collect();
-            paint_sketch_path(&outline, crate::sketch_palette::mode(app), 0.0, painter, proj, stroke);
+            paint_sketch_path(&outline, crate::sketch_palette::mode(app), 0.0, painter, proj, drawn);
         }
         ("sketch.rectangle.three_point", [a, b]) if crate::sketch_dims::square_rectangle(t) => {
             if let Some(corners) = solidcraft_engine::kernel::affine::rectangle_three_point([a.x, a.y], [b.x, b.y], [h.x, h.y], true) {
