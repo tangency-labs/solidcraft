@@ -285,42 +285,29 @@ fn symmetry_about_an_origin_axis_outside_the_sketch_plane_keeps_one_profile() {
     assert!(areas.len() == 1 && (areas[0] - 234.0).abs() < 1e-6, "reopened, one 18 x 13 profile: {areas:?}");
 }
 
-/// The other constraints and a dimension that take an origin axis leave its line out of the
-/// profile too (#45719).
+/// The same with whole lines mirrored (`mode` lines), which leaves their ends free (#45719).
 #[test]
-fn an_origin_axis_given_to_a_constraint_or_a_dimension_is_a_construction_line() {
-    let axis = json!({"axis": "Z"});
-    for (cmd, params) in [
-        ("sketch.constraint.parallel", json!({"a": "loose", "b": axis})),
-        ("sketch.constraint.perpendicular", json!({"a": "loose", "b": axis})),
-        ("sketch.constraint.collinear", json!({"a": "loose", "b": axis})),
-        ("sketch.constraint.coincident", json!({"a": "loose.start", "b": axis})),
-        ("sketch.constraint.tangent", json!({"a": "round", "b": axis})),
-        ("sketch.dimension", json!({"entities": ["loose.start", axis], "value": 40})),
-    ] {
-        let mut s = outline_off_the_z_axis();
-        run(&mut s, "sketch.line", json!({"points": [[70, 40], [74, 55]], "infer": false, "ids": ["loose"]}));
-        run(&mut s, "sketch.circle.center", json!({"center": [30, 80], "radius": 5, "id": "round"}));
-        run(&mut s, cmd, params);
-        assert_eq!(origin_axis_lines(&sketch(&s), "Z"), [true], "{cmd}");
-        // The outline (22 x 13) and the circle.
-        assert_eq!(profile_areas(&mut s).len(), 2, "{cmd}");
-    }
+fn mirroring_two_lines_about_an_origin_axis_outside_the_sketch_plane_keeps_one_profile() {
+    let mut s = outline_off_the_z_axis();
+    run(&mut s, "sketch.constraint.symmetry", json!({"a": "left", "b": "right", "line": {"axis": "Z"}, "mode": "lines"}));
+    let sk = sketch(&s);
+    assert!((pt(&sk, "right.start").x - 9.0).abs() < 1e-7 && (pt(&sk, "right.end").x - 9.0).abs() < 1e-7, "right is mirrored to x = 9");
+    assert_eq!(origin_axis_lines(&sk, "Z"), [true]);
+    assert_eq!(profile_areas(&mut s).len(), 1);
 }
 
-/// Project still brings an origin axis in as a normal line unless it is asked for construction.
+/// Only Symmetry's mirror line is construction. The line Coincident brings an origin axis in as can
+/// be a side of the outline: here it closes an open U of 20 x 10 whose ends are put on the axis.
 #[test]
-fn project_brings_an_origin_axis_in_as_a_normal_line() {
-    for construction in [false, true] {
-        let mut s = outline_off_the_z_axis();
-        let mut params = json!({"refs": [{"axis": "Z"}]});
-        if construction {
-            params["construction"] = json!(true);
-        }
-        run(&mut s, "sketch.project", params);
-        assert_eq!(origin_axis_lines(&sketch(&s), "Z"), [construction]);
-        assert_eq!(profile_areas(&mut s).len(), if construction { 1 } else { 2 });
+fn an_origin_axis_line_from_coincident_still_closes_an_outline() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": 14}));
+    run(&mut s, "sketch.line", json!({"points": [[2, 0], [20, 0], [20, 10], [2, 10]], "infer": false, "ids": ["low", "side", "high"]}));
+    for end in ["low.start", "high.end"] {
+        run(&mut s, "sketch.constraint.coincident", json!({"a": end, "b": {"axis": "Z"}}));
     }
+    let areas = profile_areas(&mut s);
+    assert!(areas.len() == 1 && (areas[0] - 200.0).abs() < 1e-6, "one 20 x 10 profile: {areas:?}");
 }
 
 /// A line dimensioned to an origin axis is their distance, not the line's length, and the

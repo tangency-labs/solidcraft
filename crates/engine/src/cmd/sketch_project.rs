@@ -1751,7 +1751,6 @@ fn project_ref(s: &Session, doc: &Document, id: u64, sk: &mut Sketch, v: &Value,
     let (src, placement) = pick(s, doc, id, sk, v, cmd, false, PickedIn::Sketch)?;
     let what = src.describe();
     let wants_curve = ["edge", "axis", "curve", "plane"].iter().any(|key| v.get(*key).is_some());
-    let axis = matches!(src, LinkSource::Axis { .. });
     let link = if kind == LinkKind::Include
         && let Some(existing) = sk.links.iter().find(|l| {
             l.kind == LinkKind::Include
@@ -1769,11 +1768,6 @@ fn project_ref(s: &Session, doc: &Document, id: u64, sk: &mut Sketch, v: &Value,
         && let Some(wire) = sk.link_wires(&link).first().and_then(|wire| sk.wires.get(*wire))
     {
         return Ok(wire.id.clone());
-    }
-    // An axis is a reference, not part of the outline: its line stays out of profiles, as the lines
-    // for the sketch's own axes and for Mirror's axis do (#45719).
-    if axis {
-        mark_construction(sk, &link);
     }
     // An edge, another sketch's curve, a plane or an axis stands for its curve (a point when it is
     // seen end on), a vertex or another sketch's point for its point.
