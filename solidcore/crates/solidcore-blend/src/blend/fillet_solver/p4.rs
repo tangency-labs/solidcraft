@@ -476,8 +476,14 @@ impl FilletSolver {
 
         // :1582-1867 build the ordered sTsectPnts on one of the two edge uses
         let edge_closed = st.edge_curve.is_closed(cx.k, &st.ivl, 0.0)?;
-        let sides = c1_sides_to_sort_on(ops, edge_closed);
-        for (tried, which_surf) in sides.into_iter().enumerate() {
+        // Not upstream (#16948): the points are sorted along an edge use's trim curve by their
+        // parameters on that side. On the side that rides an edge up to a point those are the
+        // edge's pipe's, not the face's: the other side alone sorts them
+        let rides = crate::blend::ride_to_point::riding_side(ops.solver());
+        let sides = c1_sides_to_sort_on(ops, edge_closed)
+            .into_iter()
+            .enumerate();
+        for (tried, which_surf) in sides.filter(|&(_, side)| rides != Some(side)) {
             st.tsect_pnts.clear();
             // :1587-1752 trim curve, closed test, split parameter, G1 points, rail ends
             let Some(pass) = c1_collect_points(ops, &mut cx, &mut st, which_surf, tried == 0)?
@@ -1003,7 +1009,8 @@ fn c1_collect_points(
     let mut trim_ends = [None; 2];
     for (s, ends) in trim_ends.iter_mut().enumerate() {
         // a side rolled onto an edge has its feet on the edge's pipe, whose parameters the
-        // trim curve is not in: it names nothing there (#41649)
+        // trim curve is not in: it names nothing there (#41649). One that rides an edge up to a
+        // point (#16948) is such a side too
         if rolled_onto_edge(ops, s) {
             continue;
         }

@@ -357,7 +357,7 @@ pub(super) fn eval(
             // into the result as the others' are.
             let transferred = mb.transferred || mb.component != f.component;
             let baked = transferred && doc.model_body_offset(&mb).is_some();
-            let (sewn, distance) = {
+            let (sewn, sources, distance) = {
                 let placed: Vec<Option<kernel::Body>> = idx
                     .iter()
                     .map(|&i| match st.bodies.get(i).filter(|_| baked || i != first) {
@@ -376,19 +376,22 @@ pub(super) fn eval(
                     })?;
                 let distance = kernel::stitch_distance(&refs, tol);
                 // The kernel's history is over the bodies in this order, each as it was sewn, so a
-                // face keeps the name it had on its own body (#20633).
-                let sources: Vec<Traced> = idx
-                    .iter()
-                    .zip(placed)
-                    .filter_map(|(&i, p)| {
-                        let kept = st.bodies.get(i)?.traced();
-                        Some(match p {
-                            Some(moved) => Traced::step(moved, &[&kept]),
-                            None => kept,
+                // face keeps the name it had on its own body (#20633). A Stitch saved before #40540
+                // (`Feature::geometry_face_names`, #44858) is named from geometry, as its stored
+                // names mean.
+                let sources = (!f.geometry_face_names).then(|| {
+                    idx.iter()
+                        .zip(placed)
+                        .filter_map(|(&i, p)| {
+                            let kept = st.bodies.get(i)?.traced();
+                            Some(match p {
+                                Some(moved) => Traced::step(moved, &[&kept]),
+                                None => kept,
+                            })
                         })
-                    })
-                    .collect();
-                (Traced::step(sewn, &sources.iter().collect::<Vec<_>>()), distance)
+                        .collect::<Vec<Traced>>()
+                });
+                (sewn, sources, distance)
             };
             let mut consumed = vec![false; st.bodies.len()];
             for &i in &idx {
@@ -417,12 +420,15 @@ pub(super) fn eval(
                 }
                 None => (mb.name, mb.feature),
             };
-            let open = sewn.body.open_edge_count()?;
+            let open = sewn.open_edge_count()?;
             if open > 0 && !*allow_open {
                 append_warning(warning, format!("Stitch result `{name}` remains open (boundary edges: {open})."));
-                note_shared_edges(&sewn.body, distance, warning)?;
+                note_shared_edges(&sewn, distance, warning)?;
             }
-            let mut out = ModelBody::traced_new(name, sewn, creator);
+            let mut out = match sources {
+                Some(sources) => ModelBody::traced_new(name, Traced::step(sewn, &sources.iter().collect::<Vec<_>>()), creator),
+                None => ModelBody::new(name, sewn, creator),
+            };
             // Sewn closed, the result is a solid unless the Stitch keeps it a surface body.
             out.sheet = *stays_surface;
             out.component = mb.component;
@@ -946,7 +952,16 @@ pub(super) fn eval(
                         }
                         (out, Vec::new())
                     } else {
-                        (kernel::extend_surface(sheet, &edges, &at(kernel::ExtendLimit::UpToBody(&shown.body)))?, Vec::new())
+                        let (out, notes) = kernel::extend_surface_noted(sheet, &edges, &at(kernel::ExtendLimit::UpToBody(&shown.body)))?;
+                        for n in &notes {
+                            if let kernel::ExtendNote::EndUnchecked { why } | kernel::ExtendNote::EndsPastBody { unchecked: Some(why), .. } = n {
+                                log::warn!("Surface Extend `{}`: the end could not all be measured against `{name}`: {why}", f.name);
+                            }
+                            if let Some(said) = ends_past_body(n, name) {
+                                append_warning(warning, said);
+                            }
+                        }
+                        (out, notes)
                     }
                 }
                 Some(crate::ExtendTo::Face(t)) => {
@@ -1357,8 +1372,8 @@ pub(super) fn eval(
         }
         FeatureKind::SurfaceExtrude { sketch, profiles, curves, extent, to_next, whole_curves, omit_construction } => {
             let ss = constructor_profile_in_frame(doc, super::require_sketch(doc, st, sketch.0, "sketch")?, f)?;
-            if extent.through_all || extent.through_all2 || extent.to2.is_some() || extent.from.is_some() || extent.symmetric_offset {
-                return Err(DocError::Invalid("not supported yet: a surface extrude through all, from an object, or with symmetric offset".into()));
+            if extent.through_all || extent.through_all2 || extent.to2.is_some() || extent.symmetric_offset {
+                return Err(DocError::Invalid("not supported yet: a surface extrude through all, or with symmetric offset".into()));
             }
             // A surface extrude says To Next by its own flag, never the solid extrude's extent one.
             if extent.to_next {
@@ -1373,7 +1388,12 @@ pub(super) fn eval(
             if *to_next && extent.to.is_some() {
                 return Err(DocError::Invalid("a surface extrude goes To Next or To Object, not both".into()));
             }
-            let off = extent.start_offset.as_deref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
+            let from = if extent.from.is_some() {
+                sheet_from(doc, vals, f, st, &ss, &sheet_chains(&ss, profiles.as_ref(), curves, *omit_construction)?, extent)?
+            } else {
+                0.0
+            };
+            let off = from + extent.start_offset.as_deref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
             // A taper of 0 is the straight sheet, as it is a straight solid extrude.
             let taper = extent.taper.as_deref().map(|e| val(vals, e, Kind::Angle)).transpose()?.filter(|t| *t != 0.0);
             if let Some(taper) = taper {
@@ -2266,6 +2286,40 @@ impl OneCurve<'_> {
     }
 }
 
+/// The level a surface extrude From Object starts at, found as a solid extrude's is
+/// (`from_object`). A wall starts on a plane parallel to the sketch, so a face or plane at a
+/// slant to it, and a face that is not flat, are refused.
+fn sheet_from(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    f: &Feature,
+    st: &ModelState,
+    ss: &SolvedSketch,
+    chains: &[Vec<Seg2>],
+    extent: &crate::Extent,
+) -> Result<f64> {
+    let regions: Vec<Region2> = chains.iter().map(|c| Region2 { outer: cad_values::Loop2 { segs: c.clone() }, holes: Vec::new() }).collect();
+    let tst = state_in_frame_pinned_to(doc, st, f.component, &extent.picked_placements)?;
+    // The face names follow `face_points`: To, then From.
+    let name = f.face_names.get(usize::from(extent.named_picks()[0])).map(String::as_str);
+    let ctx = crate::construct::Ctx { doc, vals, st: &tst, depth: 0, component: f.component };
+    let from = from_object(&ctx, name, extent, &ss.plane, profiles_middle(&ss.plane, &regions), &regions)?;
+    if from.slanted.is_some() {
+        return Err(DocError::Invalid(
+            "not supported yet: a surface extrude from a face or plane at a slant to the sketch; pick one parallel to the sketch or a point".into(),
+        ));
+    }
+    let curved = from.face.filter(|&face| square_face_level(&tst, face, &ss.plane).is_none()).is_some_and(|(bi, fi)| {
+        tst.bodies.get(bi).is_some_and(|b| !matches!(kernel::face_surface(&b.body, fi), Some(kernel::FaceSurface::Plane { .. })))
+    });
+    if curved {
+        return Err(DocError::Invalid(
+            "not supported yet: a surface extrude from a curved face; pick a flat face or plane parallel to the sketch, or a point".into(),
+        ));
+    }
+    Ok(from.level)
+}
+
 /// A surface extrude that ends at the face, vertex or point at `to` (To Object), starting `start`
 /// along the sketch normal. A point, a vertex or a flat face square to the extrusion sets the
 /// length, moved past it by the To offset. Any other face (curved, or flat at a slant): the walls
@@ -2859,6 +2913,63 @@ pub fn boundary_notice(note: &kernel::BoundaryNote) -> String {
             "Boundary Surface: the surface turns back over itself near {label}, so Stitch refuses it: \
              try another tangent strength or continuity there"
         ),
+    }
+}
+
+/// One side of a boundary surface that was asked to be tangent to the faces beside it or to have
+/// their curvature, and how it meets them ([`Model::boundary_sides`]).
+pub struct BoundarySide {
+    /// The curve's label, as messages name it: `U1`, `V2`.
+    pub curve: String,
+    /// The body its edges are picked on.
+    pub body: String,
+    /// What was asked for there.
+    pub continuity: kernel::Continuity,
+    /// The body the surface is, or went into with Join: the seams' places are in its frame.
+    pub made: String,
+    /// The seam along each of its edges between the surface's corners, as `inspect.continuity`
+    /// reports one.
+    pub report: kernel::ContinuityReport,
+}
+
+impl Model {
+    /// How the boundary surface feature `id` made meets the faces beside its sides with tangent or
+    /// curvature continuity (#40199): the gap, the angle and the curvature difference along each,
+    /// measured on the surface as built, at `inspect.continuity`'s stations and tolerances. The
+    /// curves are resolved again on the bodies as they are just before the feature. Empty for any
+    /// other feature, one that failed, is suppressed or rolled back, and a boundary with no such
+    /// side.
+    pub fn boundary_sides(&self, doc: &Document, id: u64) -> Result<Vec<BoundarySide>> {
+        let (Some(at), Some(result)) = (doc.features.iter().position(|f| f.id == id), self.result(id)) else { return Ok(Vec::new()) };
+        let Some(f) = doc.features.get(at) else { return Ok(Vec::new()) };
+        let FeatureKind::SurfaceNetwork { u, v, operation, .. } = &f.kind else { return Ok(Vec::new()) };
+        if !result.stands() || u.iter().chain(v).all(|c| c.continuity == kernel::Continuity::G0) {
+            return Ok(Vec::new());
+        }
+        let made = if *operation == crate::Operation::Join {
+            // joined into the body of the first curve picked on a body's edges
+            u.iter().chain(v).find_map(|c| c.body.as_ref()).and_then(|name| result.state.body(name))
+        } else {
+            result.state.bodies.iter().find(|b| b.feature == id)
+        };
+        let Some(made) = made else { return Ok(Vec::new()) };
+        let st = self.state_before(id);
+        let vals = doc.evaluation_values();
+        let mut doubts = Doubts::default();
+        let us = network_sources(doc, &vals, &st, f, u, ("U", 0), &mut doubts)?;
+        let vs = network_sources(doc, &vals, &st, f, v, ("V", u.iter().map(|c| c.edges.len()).sum()), &mut doubts)?;
+        let (us, vs) = (network_curves(&us), network_curves(&vs));
+        let mut out = Vec::new();
+        for (curve, given) in us.iter().chain(&vs).zip(u.iter().chain(v)) {
+            if curve.continuity == kernel::Continuity::G0 {
+                continue;
+            }
+            let tolerances = kernel::ContinuityTolerances::default();
+            let Some(report) = kernel::boundary_side_seams(&made.body, curve, kernel::DEFAULT_SAMPLES, tolerances)? else { continue };
+            let body = given.body.as_ref().map(ToString::to_string).unwrap_or_default();
+            out.push(BoundarySide { curve: curve.label.clone(), body, continuity: curve.continuity, made: made.name.clone(), report });
+        }
+        Ok(out)
     }
 }
 
@@ -5261,6 +5372,37 @@ fn tangent_bends(n: &kernel::ExtendNote) -> Option<String> {
     }
 }
 
+/// What a Surface Extend up to the whole body `target` says where it ends past that body
+/// ([`kernel::ExtendNote::EndsPastBody`]): a point of the end that stays free and how far from the
+/// body it runs at the least, since only places along it are measured: in whole thousandths of a mm,
+/// left out under one. Where not all of the end could be measured, that too. Or that none of it could
+/// ([`kernel::ExtendNote::EndUnchecked`]). The kernel's reasons are left to the log. Nothing of
+/// another note.
+fn ends_past_body(n: &kernel::ExtendNote, target: &str) -> Option<String> {
+    let (at, farthest, edges, whole) = match n {
+        kernel::ExtendNote::EndsPastBody { at, farthest, edges, unchecked } => (at, farthest, edges, unchecked.is_none()),
+        kernel::ExtendNote::EndUnchecked { .. } => {
+            return Some(format!(
+                "Surface Extend: the extension was not checked for ending past `{target}` (its end could not be measured against that body): \
+                 look along it for an edge that stays open"
+            ));
+        }
+        _ => return None,
+    };
+    // Rounded down, where a measuring error of 1e-6 mm under a whole thousandth counts as that one.
+    let far = (farthest * 1000.0 + 1e-3).floor() / 1000.0;
+    let far = if far > 0.0 { format!(", at least {} mm from the body at its farthest", super::show_mm(far)) } else { String::new() };
+    let place = match edges {
+        0 | 1 => format!("near {} mm", seam_point(*at)),
+        n => format!("at {n} edges{}, the first near {} mm", if whole { "" } else { " or more" }, seam_point(*at)),
+    };
+    let rest = if whole { "" } else { ". Its end could not all be measured against that body: look along it for other open edges" };
+    Some(format!(
+        "Surface Extend: the extension ends past `{target}` {place}: it stops on the surface of `{target}`, extended{far}, and its edge stays \
+         open there{rest}"
+    ))
+}
+
 /// What Surface Extend says of an extension that runs through other faces of its own sheet at
 /// `at`, points in the sheet's frame, to a thousandth of a mm: the first three places, and how
 /// many more there are. Nothing where there is none.
@@ -5539,6 +5681,48 @@ mod tests {
         let mut alone = None;
         say_distance_notes(&[other.clone(), n], 20.0, "Extend1", &mut alone);
         assert_eq!(alone, Some(format!("{}; {sentence}", middle_only(&other, 20.0).unwrap_or_default())));
+    }
+
+    /// An extension that ends past the body it extends up to is said with the target's name, a point
+    /// of its free end and how far from the body that end runs at the least; with several free ends
+    /// their number. The distance is of the places measured, so it is rounded down and never told as
+    /// the most: 0.353553, measured in a triangular hole where the end runs 0.414214 from the body, is
+    /// "at least 0.353"; 5 less an error of 1e-9 is 5; less than a thousandth is not told. An end
+    /// measured in part says so, and one that could not be measured is said to be unchecked, both
+    /// without the kernel's words. Another note says nothing of it.
+    #[test]
+    fn an_extension_that_ends_past_its_target_says_where() {
+        let past = |farthest, edges, unchecked| kernel::ExtendNote::EndsPastBody { at: Vec3::new(45.0, 17.5, -0.0001), farthest, edges, unchecked };
+        let note = |edges| past(5.0004, edges, None);
+        let end = "it stops on the surface of `F`, extended, at least 5 mm from the body at its farthest, and its edge stays open there";
+        assert_eq!(ends_past_body(&note(1), "F"), Some(format!("Surface Extend: the extension ends past `F` near [45, 17.5, 0] mm: {end}")));
+        assert_eq!(
+            ends_past_body(&note(2), "F"),
+            Some(format!("Surface Extend: the extension ends past `F` at 2 edges, the first near [45, 17.5, 0] mm: {end}"))
+        );
+        for (farthest, said) in
+            [(0.353553, "extended, at least 0.353 mm from"), (5.0 - 1e-9, "extended, at least 5 mm from"), (0.0002, "extended, and its")]
+        {
+            let w = ends_past_body(&past(farthest, 1, None), "F").unwrap_or_default();
+            assert!(w.contains(said) && !w.contains("up to"), "{farthest}: {w}");
+        }
+        let rest = "Its end could not all be measured against that body: look along it for other open edges";
+        for (edges, place) in [(1, "near"), (2, "at 2 edges or more, the first near")] {
+            let part = past(5.0004, edges, Some("SMLib stop: no point found".into()));
+            let said = format!("Surface Extend: the extension ends past `F` {place} [45, 17.5, 0] mm: {end}. {rest}");
+            assert_eq!(ends_past_body(&part, "F"), Some(said));
+        }
+        assert_eq!(ends_past_body(&kernel::ExtendNote::TangentFollowsSurface, "F"), None);
+        let unchecked = kernel::ExtendNote::EndUnchecked { why: "SMLib stop: no point found".into() };
+        assert_eq!(
+            ends_past_body(&unchecked, "F").as_deref(),
+            Some(
+                "Surface Extend: the extension was not checked for ending past `F` (its end could not be measured against that body): \
+                 look along it for an edge that stays open"
+            )
+        );
+        assert_eq!(tangent_bends(&unchecked), None);
+        assert_eq!(tangent_bends(&note(1)), None);
     }
 
     /// #40871: a ruled strip wider than its edge's tightest bend says so, with the widest that

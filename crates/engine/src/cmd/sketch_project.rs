@@ -815,8 +815,7 @@ fn sketch_plane_with(
     match doc.feature(id).map(|f| &f.kind) {
         Some(FeatureKind::Sketch { plane, sketch }) => {
             let component = doc.sketch_component(id);
-            let plane = doc.resolve_plane_in(vals, plane, 0, component, Some(st))?;
-            Ok(solidcraft_doc::project::translated_sketch_plane(plane, sketch)?)
+            Ok(doc.resolve_sketch_plane_in(vals, plane, sketch, component, Some(st))?)
         }
         _ => match doc.annotations.plane(id) {
             // An annotation plane is evaluated after the timeline: `st` is the whole model.
@@ -918,9 +917,10 @@ fn state_for_sketch_scoped<'a>(
 /// name, component, occurrence path and frame.
 pub(super) type PlacedBodies = Vec<(String, String, u64, Vec<u64>, solidcraft_doc::Mat)>;
 
-/// Sketch links and 3D constraints' faces, combine tools and Split Body's other surface bodies keep a
-/// further placement's body by the name the world gives it (`Block (Part:2)`, #9957), which a rename
-/// of the body or of its component changes: each reference naming one of
+/// Sketch links and 3D constraints' faces, combine tools, Split Body's other surface bodies and a
+/// Bounding Solid's bodies keep a further placement's body by the name the world gives it
+/// (`Block (Part:2)`, #9957), which a rename of the body or of its component changes: each
+/// reference naming one of
 /// `before` (the placed bodies before the rename) now names what that body is called in `doc`.
 /// `renamed` is the body renamed (old name, new name), if one was.
 pub(super) fn follow_placed_renames(doc: &mut Document, st: &solidcraft_doc::ModelState, before: &PlacedBodies, renamed: Option<(&str, &str)>) {
@@ -998,8 +998,9 @@ fn apply_placed_rename_map(doc: &mut Document, renames: &std::collections::HashM
                     }
                 }
             }
-            // So do a combine's tools (#20040), and a Split Body's other surface bodies.
-            FeatureKind::Combine { tools, .. } | FeatureKind::Split { tool_bodies: tools, .. } => {
+            // So do a combine's tools (#20040), a Split Body's other surface bodies and the bodies
+            // a Bounding Solid is around (#44514).
+            FeatureKind::Combine { tools, .. } | FeatureKind::Split { tool_bodies: tools, .. } | FeatureKind::BoundingSolid { bodies: tools, .. } => {
                 for tool in tools {
                     if let Some(new) = renames.get(tool.0.as_str()) {
                         tool.0.clone_from(new);
@@ -1708,13 +1709,15 @@ fn project_operands_with(s: &mut Session, p: &Value, cmd: &str, keys: &[&str], e
 
 /// A model's or other sketch's reference among a command's operands (#6348, #25898): an
 /// `{edge: [x,y,z], body?}`, `{vertex: [x,y,z], body?}`, another sketch's `{sketch, curve}` or
-/// `{sketch, point}`, or an origin axis `{axis: X|Y|Z}`.
+/// `{sketch, point}`, an origin axis `{axis: X|Y|Z}`, or an origin or construction plane
+/// `{plane: name or id}`, which stands for the line where it cuts the sketch (#7705).
 pub(crate) fn model_ref(v: &Value) -> bool {
     // Either case, as `source` takes it.
     v.get("edge").is_some()
         || v.get("vertex").is_some()
         || (v.get("sketch").is_some() && (v.get("curve").is_some() || v.get("point").is_some()))
         || v.get("axis").and_then(Value::as_str).is_some_and(|a| matches!(a, "X" | "Y" | "Z"))
+        || v.get("plane").is_some_and(Value::is_string)
 }
 
 /// What takes a point picked in the world into the frame sketch `id` reads the model in: the
@@ -1747,7 +1750,7 @@ fn project_ref(s: &Session, doc: &Document, id: u64, sk: &mut Sketch, v: &Value,
     // An edge of another component's copy follows that copy, as Project does.
     let (src, placement) = pick(s, doc, id, sk, v, cmd, false, PickedIn::Sketch)?;
     let what = src.describe();
-    let wants_curve = v.get("edge").is_some() || v.get("axis").is_some() || v.get("curve").is_some();
+    let wants_curve = ["edge", "axis", "curve", "plane"].iter().any(|key| v.get(*key).is_some());
     let link = if kind == LinkKind::Include
         && let Some(existing) = sk.links.iter().find(|l| {
             l.kind == LinkKind::Include
@@ -1766,8 +1769,8 @@ fn project_ref(s: &Session, doc: &Document, id: u64, sk: &mut Sketch, v: &Value,
     {
         return Ok(wire.id.clone());
     }
-    // An edge, another sketch's curve, or an axis stands for its curve (a point when it is seen end
-    // on), a vertex or another sketch's point for its point.
+    // An edge, another sketch's curve, a plane or an axis stands for its curve (a point when it is
+    // seen end on), a vertex or another sketch's point for its point.
     let curve = if wants_curve { sk.link_curves(&link).first().and_then(|c| sk.curves.get(*c)).map(|c| c.id.clone()) } else { None };
     curve
         .or_else(|| sk.link_points(&link).first().and_then(|q| sk.points.get(*q)).map(|q| q.id.clone()))

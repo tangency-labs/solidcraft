@@ -4078,6 +4078,7 @@ fn parameters_named_after_units_are_renamed_as_an_older_build_read_them() {
         variable_unit: Default::default(),
         radians_trig: false,
         units: None,
+        coordinates: Default::default(),
     });
     let curve = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch }, None).unwrap();
     let names = ["mm".to_string(), "deg".into(), "mm".into(), "width".into()];
@@ -5852,6 +5853,7 @@ fn split_body_plane_trim_selects_one_of_two_disconnected_pieces_on_the_same_side
                 curves: Vec::new(),
                 extend: true,
                 whole_curves: false,
+                passed_by_once: true,
             },
             None,
         )
@@ -8080,6 +8082,7 @@ fn capture_position_walk_and_parameter_references_cover_moves_and_joints() {
         values: vec![0.0],
         limits: vec![None],
         dynamics: Vec::new(),
+        reverse: false,
         flip: false,
         offset: 0.0,
         offset_xy: [0.0; 2],
@@ -8463,6 +8466,7 @@ fn capture_position_world_space_nested_path_rotation_and_adjust_base() {
         values: vec![0.0],
         limits: vec![None],
         dynamics: Vec::new(),
+        reverse: false,
         flip: false,
         offset: 0.0,
         offset_xy: [0.0; 2],
@@ -8795,6 +8799,7 @@ fn capture_position_is_current_saved_adopt_and_adopt_solved_sketches() {
         values: vec![0.0],
         limits: vec![None],
         dynamics: Vec::new(),
+        reverse: false,
         flip: false,
         offset: 0.0,
         offset_xy: [0.0; 2],
@@ -9426,6 +9431,7 @@ fn capture_position_20644_isolation_for_to_object_mirror_pattern_plane_and_joint
         values: vec![20.0],
         limits: vec![None],
         dynamics: Vec::new(),
+        reverse: false,
         flip: false,
         offset: 0.0,
         offset_xy: [0.0; 2],
@@ -9515,6 +9521,7 @@ fn capture_position_hostile_format_decode_bounds_rejected() {
         values: vec![0.0],
         limits: vec![None],
         dynamics: Vec::new(),
+        reverse: false,
         flip: false,
         offset: 0.0,
         offset_xy: [0.0; 2],
