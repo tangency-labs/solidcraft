@@ -7244,7 +7244,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-host-memory"
-version = "0.77.0"
+version = "0.79.0"
 dependencies = [
  "sysinfo",
 ]
