@@ -272,6 +272,8 @@ pub enum Error {
         /// The middle of the end edge.
         at: Option<[f64; 3]>,
     },
+    /// The kept half-spaces of two chamfers have no common material in the solid.
+    ChamfersRemoveSolid,
     /// Chamfers of the two long edges of a narrow strip that would take away all the material a
     /// boss stands on.
     ChamferUnderBoss {
@@ -1022,6 +1024,7 @@ impl Error {
             Error::StripEdgeLeftSharp { .. } => "StripEdgeLeftSharp",
             Error::StripEndLeftOver { .. } => "StripEndLeftOver",
             Error::ChamferUnderBoss { .. } => "ChamferUnderBoss",
+            Error::ChamfersRemoveSolid => "ChamfersRemoveSolid",
             Error::TurnRefused { .. } => "TurnRefused",
             Error::CornerRefused { .. } => "CornerRefused",
             Error::RoundsCross { .. } => "RoundsCross",
@@ -1198,6 +1201,7 @@ impl Error {
             Error::StripEdgeLeftSharp { .. }
             | Error::StripEndLeftOver { .. }
             | Error::ChamferUnderBoss { .. }
+            | Error::ChamfersRemoveSolid
             | Error::WallLeavesNoRoom { .. }
             | Error::WallFolds { .. }
             | Error::DraftCutsThrough { .. }
@@ -2575,6 +2579,9 @@ impl std::fmt::Display for Error {
                     write!(f, " at ({x:.3}, {y:.3}, {z:.3})")?;
                 }
                 write!(f, " cannot be rounded together with the long edges of the narrow face it ends: their rounds take that face away and leave a piece of this edge sharp; leave this edge out, or use a smaller radius")
+            }
+            Error::ChamfersRemoveSolid => {
+                write!(f, "These chamfers would remove the entire solid. Use a smaller distance.")
             }
             Error::ChamferUnderBoss { at } => {
                 write!(f, "the chamfer would take away all the material under the boss")?;
@@ -4293,6 +4300,7 @@ mod remedy_tests {
             (Error::StripEdgeLeftSharp { at: Some(p) }, SOME_SIZE),
             (Error::StripEndLeftOver { at: Some(p) }, SOME_SIZE),
             (Error::ChamferUnderBoss { at: Some(p) }, SOME_SIZE),
+            (Error::ChamfersRemoveSolid, SOME_SIZE),
             (Error::Dome(DomeRefusal::ReverseNotSupported), UNSUPPORTED),
             (Error::Dome(DomeRefusal::NotStar), None),
             (

@@ -17,7 +17,7 @@
 use solidcore::blend::recess_rim::{plan, RecessRim, Side};
 use solidcore::{EdgeId, FaceId, Vec3};
 
-use super::taken_whole::{finished, mark_made};
+use super::taken_whole::{finished, mark_faces};
 use super::{
     blend_expect, blend_impl_in, Blend, BlendOptions, Corners, EdgeOverflow, InTurn, SplitEnds,
 };
@@ -103,7 +103,7 @@ pub(super) fn rounded_side_by_side(
     let Some(out) = crate::boolean::boolean(snapshot, taken, BooleanOp::Subtract)? else {
         return Ok(None);
     };
-    let Some(made) = finished(&out, expect, options.contract)? else {
+    let Some(made) = finished("taken_whole_at_limit", &out, expect, options.contract, None)? else {
         return Ok(None);
     };
     if !body.take_from_unchanged(&out, seen) {
@@ -186,7 +186,7 @@ fn rounded(
     });
     match made {
         Ok(made) => {
-            mark_made(cut, &made.made)?;
+            mark_faces("taken_whole_at_limit", cut, &made.made, 0)?;
             with_body("recess_rim", cut, |k, b| {
                 let faces: Vec<FaceId> = made
                     .made
