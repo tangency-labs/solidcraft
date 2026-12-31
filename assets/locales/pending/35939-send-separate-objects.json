@@ -1,0 +1,46 @@
+{
+  "en": {
+    "ui.send_separate_objects": "Each body as its own object",
+    "ui.send_separate_objects_help": "The slicer gets each body as an object of its own, to arrange apart. Off: the bodies of one component stay one object, where they are to each other."
+  },
+  "de": {
+    "ui.send_separate_objects": "Jeder Körper als eigenes Objekt",
+    "ui.send_separate_objects_help": "Der Slicer erhält jeden Körper als eigenes Objekt, um sie einzeln anzuordnen. Aus: Die Körper einer Komponente bleiben ein Objekt, an ihrem Platz zueinander."
+  },
+  "pl": {
+    "ui.send_separate_objects": "Każda bryła jako osobny obiekt",
+    "ui.send_separate_objects_help": "Slicer dostaje każdą bryłę jako osobny obiekt, do rozmieszczenia osobno. Wyłączone: bryły jednego komponentu pozostają jednym obiektem, w swoim wzajemnym położeniu."
+  },
+  "fr": {
+    "ui.send_separate_objects": "Chaque corps comme objet distinct",
+    "ui.send_separate_objects_help": "Le trancheur reçoit chaque corps comme un objet distinct, à disposer séparément. Désactivé : les corps d'un composant restent un seul objet, à leur place les uns par rapport aux autres."
+  },
+  "es": {
+    "ui.send_separate_objects": "Cada cuerpo como objeto propio",
+    "ui.send_separate_objects_help": "El laminador recibe cada cuerpo como un objeto propio, para colocarlos por separado. Desactivado: los cuerpos de un componente siguen siendo un solo objeto, en su posición relativa."
+  },
+  "ar": {
+    "ui.send_separate_objects": "كل جسم ككائن مستقل",
+    "ui.send_separate_objects_help": "يتلقى برنامج التقطيع كل جسم ككائن مستقل لترتيبه منفصلًا. عند الإيقاف: تبقى أجسام المكوّن الواحد كائنًا واحدًا، في مواضعها بعضها من بعض."
+  },
+  "he": {
+    "ui.send_separate_objects": "כל גוף כאובייקט נפרד",
+    "ui.send_separate_objects_help": "הסלייסר מקבל כל גוף כאובייקט נפרד, לסידור בנפרד. כבוי: הגופים של רכיב אחד נשארים אובייקט אחד, במקומם זה ביחס לזה."
+  },
+  "ja": {
+    "ui.send_separate_objects": "各ボディを個別のオブジェクトにする",
+    "ui.send_separate_objects_help": "スライサーは各ボディを個別のオブジェクトとして受け取り、別々に配置できます。オフ: 1つのコンポーネントのボディは、互いの位置を保ったまま1つのオブジェクトになります。"
+  },
+  "vi": {
+    "ui.send_separate_objects": "Mỗi thân khối là một đối tượng riêng",
+    "ui.send_separate_objects_help": "Phần mềm cắt lớp nhận mỗi thân khối là một đối tượng riêng, để sắp xếp riêng. Tắt: các thân khối của một thành phần vẫn là một đối tượng, giữ nguyên vị trí tương đối."
+  },
+  "zh": {
+    "ui.send_separate_objects": "每个实体作为单独的对象",
+    "ui.send_separate_objects_help": "切片软件将每个实体作为单独的对象接收，可分别摆放。关闭：一个组件的实体保持为一个对象，彼此位置不变。"
+  },
+  "ko": {
+    "ui.send_separate_objects": "각 바디를 개별 객체로",
+    "ui.send_separate_objects_help": "슬라이서가 각 바디를 개별 객체로 받아 따로 배치할 수 있습니다. 끄면: 한 구성 요소의 바디는 서로의 위치를 유지한 채 하나의 객체로 남습니다."
+  }
+}

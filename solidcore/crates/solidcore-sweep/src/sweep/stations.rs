@@ -99,6 +99,7 @@
 use crate::curve::curve::Curve;
 use crate::error::mass::MassFailure;
 use crate::error::{Result, SolidError};
+use crate::geom::extent1d::Extent1d;
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::{Point3, Vec3};
@@ -893,12 +894,15 @@ pub(crate) fn transpose_rotation(r: &Map) -> Map {
     ]
 }
 
-/// Where `rail` crosses the plane through `p` square to the unit `t`, and its parameter there:
-/// the root in its parameter of its signed distance from the plane, taken span by span in
-/// Bernstein form.
-/// Refused unless exactly one root, at which the distance changes sign over the rail (a touch
-/// is not a crossing), and refused where the roots could not be isolated.
-pub(crate) fn rail_crossing(k: &Kernel, rail: &Curve, p: Point3, t: Vec3) -> Result<(f64, Point3)> {
+/// The roots of a rail's signed distance from a plane ([`rail_plane_roots`]).
+struct RailPlaneRoots {
+    /// The rail's parameters there, each once.
+    roots: Vec<f64>,
+    /// The signed distances at the rail's two ends, 0 for an end in the plane.
+    ends: Option<(f64, f64)>,
+}
+
+fn rail_plane_roots(rail: &Curve, p: Point3, t: Vec3) -> Result<RailPlaneRoots> {
     let base = rail
         .b_spline_base()
         .ok_or_else(|| unsupported("a guide rail with no NURBS form"))?;
@@ -999,6 +1003,16 @@ pub(crate) fn rail_crossing(k: &Kernel, rail: &Curve, p: Point3, t: Vec3) -> Res
             }
         }
     }
+    Ok(RailPlaneRoots { roots, ends })
+}
+
+/// Where `rail` crosses the plane through `p` square to the unit `t`, and its parameter there:
+/// the root in its parameter of its signed distance from the plane, taken span by span in
+/// Bernstein form.
+/// Refused unless exactly one root, at which the distance changes sign over the rail (a touch
+/// is not a crossing), and refused where the roots could not be isolated.
+pub(crate) fn rail_crossing(k: &Kernel, rail: &Curve, p: Point3, t: Vec3) -> Result<(f64, Point3)> {
+    let RailPlaneRoots { roots, ends } = rail_plane_roots(rail, p, t)?;
     match roots.as_slice() {
         [x] => {
             // one root, but a crossing only where the distance changes sign over the rail: a
@@ -1013,6 +1027,105 @@ pub(crate) fn rail_crossing(k: &Kernel, rail: &Curve, p: Point3, t: Vec3) -> Res
         }
         [] => Err(invalid(
             "a guide rail that does not reach a station's plane: it must run the path's length",
+        )),
+        _ => Err(invalid(
+            "a guide rail that crosses a station's plane more than once",
+        )),
+    }
+}
+
+/// The parameters, ascending, where `rail` crosses the plane through `p` square to the unit `t`:
+/// the roots of its signed distance with the rail on different sides before and after. A root
+/// the rail comes back from to the side it came from is a touch and is left out; one at the
+/// rail's own end is kept.
+/// Refuses a rail that never reaches the plane, lies in it, only touches it, or runs too near
+/// it to isolate its roots.
+fn rail_crossing_parameters(k: &Kernel, rail: &Curve, p: Point3, t: Vec3) -> Result<Vec<f64>> {
+    let RailPlaneRoots { mut roots, ends } = rail_plane_roots(rail, p, t)?;
+    if roots.is_empty() {
+        return Err(invalid(
+            "a guide rail that does not reach a station's plane: it must run the path's length",
+        ));
+    }
+    roots.sort_by(f64::total_cmp);
+    // the rail's side of the plane before the first root, between each two and after the last
+    let (start, end) = ends.unwrap_or((0.0, 0.0));
+    let mut sides = vec![start];
+    for pair in roots.windows(2) {
+        if let [a, b] = *pair {
+            let between = rail.evaluate_point(k, a + 0.5 * (b - a))?;
+            sides.push((between - p).dot(t));
+        }
+    }
+    sides.push(end);
+    let crossings: Vec<f64> = roots
+        .into_iter()
+        .zip(sides.windows(2))
+        .filter(|(_, around)| {
+            !matches!(**around, [before, after]
+                if (before > 0.0 && after > 0.0) || (before < 0.0 && after < 0.0))
+        })
+        .map(|(x, _)| x)
+        .collect();
+    if crossings.is_empty() {
+        return Err(invalid(
+            "a guide rail touching a station's plane without crossing it",
+        ));
+    }
+    Ok(crossings)
+}
+
+/// Every crossing of `rail` with the plane through `p` square to the unit `t`, touches left out
+/// ([`rail_crossing_parameters`], whose refusals it has).
+pub(crate) fn rail_crossings_all(
+    k: &Kernel,
+    rail: &Curve,
+    p: Point3,
+    t: Vec3,
+) -> Result<Vec<(f64, Point3)>> {
+    rail_crossing_parameters(k, rail, p, t)?
+        .into_iter()
+        .map(|x| Ok((x, rail.evaluate_point(k, x)?)))
+        .collect()
+}
+
+/// The one crossing of `rail` with the plane through `p` square to the unit `t` inside the
+/// parameter interval `bracket` (unordered endpoints). With none inside, the one the rail runs
+/// on to from an end of the interval within a length of `reach`, proved: a rail meets its
+/// sections within the loft's tolerance, so a station beside a section may cross it a hair past
+/// there. A crossing near that end where the rail comes back after going away is not it.
+pub(crate) fn rail_crossing_in(
+    k: &Kernel,
+    rail: &Curve,
+    p: Point3,
+    t: Vec3,
+    bracket: (f64, f64),
+    reach: f64,
+) -> Result<(f64, Point3)> {
+    /// The most pieces the rail is halved into to prove its length past the interval.
+    const MOST_PIECES: usize = 1 << 10;
+    let (lo, hi) = (bracket.0.min(bracket.1), bracket.0.max(bracket.1));
+    let mut inside = Vec::new();
+    let mut beside = Vec::new();
+    for (x, hit) in rail_crossings_all(k, rail, p, t)? {
+        if lo <= x && x <= hi {
+            inside.push((x, hit));
+            continue;
+        }
+        let past = if x < lo {
+            Extent1d::from_min_max(x, lo)
+        } else {
+            Extent1d::from_min_max(hi, x)
+        };
+        if rail.proved_length_at_most(k, &past, reach, MOST_PIECES)? == Some(true) {
+            beside.push((x, hit));
+        }
+    }
+    let found = if inside.is_empty() { beside } else { inside };
+    match found.as_slice() {
+        [one] => Ok(*one),
+        [] => Err(invalid(
+            "a guide rail that does not cross a station's plane between the sections beside it",
         )),
         _ => Err(invalid(
             "a guide rail that crosses a station's plane more than once",
@@ -1193,6 +1306,24 @@ const SPLINE_ACCURACY: f64 = G1_TANGENTS / (16.0 * MAX_PIECES as f64);
 /// The accuracy (radians) of a spline's total turn where its curvature has a zero: far below
 /// the degree a station is given for.
 const TURN_ACCURACY: f64 = 1e-6;
+
+/// The accuracy of a spline's frame at a bend too sharp for [`SPLINE_ACCURACY`]: a hundredth of
+/// what two tangents may differ by and still meet.
+const BENT_FRAME_ACCURACY: f64 = G1_TANGENTS / 100.0;
+
+/// The rotation-minimizing transport from the start of `span` to its parameter `u`, where `span`
+/// is flat within `tol` (`None` where it is not, or is straight): in a plane that is the turn
+/// about the plane's normal from the one tangent to the other, however the curve bends between.
+fn flat_transport(span: &NurbCurve, u: f64, tol: f64) -> Result<Option<Map>> {
+    let flat = span.is_planar(tol)?;
+    let (true, Some((_, normal))) = (flat.flat, flat.plane) else {
+        return Ok(None);
+    };
+    let (from, _) = spline_derivatives(span, span.param_bounds().0)?;
+    let (to, _) = spline_derivatives(span, u)?;
+    let angle = det::atan2(normal.dot(from.cross(to)), from.dot(to));
+    Ok(Some(rotation(normal, angle)))
+}
 
 fn spline_derivatives(c: &NurbCurve, u: f64) -> Result<(Vec3, Vec3)> {
     use crate::nurbs::knots::Side;
@@ -1433,39 +1564,70 @@ fn spline_at(c: &NurbCurve, f: f64) -> Result<(Point3, Vec3, Map)> {
         }
         let width = to - from;
         let initial = delta;
-        let mut step = [0.0; 9];
-        OdeIntegrator::default().integrate(
-            &mut step,
-            0.0,
-            1.0,
-            OdeOptions {
-                accuracy: SPLINE_ACCURACY,
-                initial_step: 1.0,
-                minimum_step: 0.0,
-                scale: Some(&[1.0; 9]),
-                quadrature: false,
-                rounding: None,
-                rate: None,
-            },
-            |s, y, dy| {
-                let (v, d) = spline_derivatives(&span, from + width * s)?;
-                let omega = v.cross(d) / v.length_squared() * width;
-                for (j, (values, out)) in y.chunks_exact(3).zip(dy.chunks_exact_mut(3)).enumerate()
-                {
-                    let offset = j * 3;
-                    let get = |k| {
-                        values.get(k).copied().unwrap_or(0.0)
-                            + initial.get(offset + k).copied().unwrap_or(0.0)
-                            + if j == k { 1.0 } else { 0.0 }
-                    };
-                    let rate = omega.cross(Vec3::new(get(0), get(1), get(2)));
-                    for (dst, src) in out.iter_mut().zip([rate.x, rate.y, rate.z]) {
-                        *dst = src;
+        let transport = |accuracy: f64| -> Result<[f64; 9]> {
+            let mut step = [0.0; 9];
+            OdeIntegrator::default().integrate(
+                &mut step,
+                0.0,
+                1.0,
+                OdeOptions {
+                    accuracy,
+                    initial_step: 1.0,
+                    minimum_step: 0.0,
+                    scale: Some(&[1.0; 9]),
+                    quadrature: false,
+                    rounding: None,
+                    rate: None,
+                },
+                |s, y, dy| {
+                    let (v, d) = spline_derivatives(&span, from + width * s)?;
+                    let omega = v.cross(d) / v.length_squared() * width;
+                    for (j, (values, out)) in
+                        y.chunks_exact(3).zip(dy.chunks_exact_mut(3)).enumerate()
+                    {
+                        let offset = j * 3;
+                        let get = |k| {
+                            values.get(k).copied().unwrap_or(0.0)
+                                + initial.get(offset + k).copied().unwrap_or(0.0)
+                                + if j == k { 1.0 } else { 0.0 }
+                        };
+                        let rate = omega.cross(Vec3::new(get(0), get(1), get(2)));
+                        for (dst, src) in out.iter_mut().zip([rate.x, rate.y, rate.z]) {
+                            *dst = src;
+                        }
                     }
+                    Ok(())
+                },
+            )?;
+            Ok(step)
+        };
+        // At a sharp bend [`SPLINE_ACCURACY`] is below what the samples' rounding leaves, and the
+        // integration gives up. A flat span needs none.
+        let step = match transport(SPLINE_ACCURACY) {
+            Err(e) if matches!(e.mass_failure(), Some(MassFailure::StepControl)) => {
+                match flat_transport(&span, to, SPLINE_ACCURACY * total)? {
+                    Some(m) => {
+                        let mut step = [0.0; 9];
+                        for ((out, start), e) in step
+                            .chunks_exact_mut(3)
+                            .zip(initial.chunks_exact(3))
+                            .zip(IDENTITY)
+                        {
+                            if let [x, y, z] = start {
+                                let v = e + Vec3::new(*x, *y, *z);
+                                let d = apply(&m, v) - v;
+                                for (dst, src) in out.iter_mut().zip([d.x, d.y, d.z]) {
+                                    *dst = src;
+                                }
+                            }
+                        }
+                        step
+                    }
+                    None => transport(BENT_FRAME_ACCURACY)?,
                 }
-                Ok(())
-            },
-        )?;
+            }
+            step => step?,
+        };
         for (value, increment) in delta.iter_mut().zip(step) {
             *value += increment;
         }
@@ -1504,6 +1666,66 @@ mod tests {
         let want = 2.0 * (det::atan(1.0) + det::atan(0.5));
         let turn = piece.tangent_turn().unwrap();
         assert!((turn - want).abs() < 2e-6, "{turn} vs {want}");
+    }
+
+    /// A flat cubic in a tilted plane, bending both ways, whose last tangent is square to its first:
+    /// turning its frame in the plane gives the frame the integration gives, and carries the first
+    /// tangent to the last. One that leaves its plane has no such turn.
+    #[test]
+    fn a_flat_spline_s_frame_is_turned_in_its_plane() {
+        let (x, y) = (Vec3::new(0.6, 0.0, 0.8), Vec3::new(0.0, 1.0, 0.0));
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let flat = [(0.0, 0.0), (1.0, 1.0), (2.0, -1.0), (3.0, -2.0)];
+        let curve = |lift: f64| {
+            let mut net = flat.map(|(a, b)| x * a + y * b);
+            net[3] += x.cross(y) * lift;
+            NurbCurve::new(net.map(CPoint::from_point).to_vec(), 3, knots.clone()).unwrap()
+        };
+        let c = curve(0.0);
+        let turned = flat_transport(&c, 1.0, 1e-12).unwrap().unwrap();
+        let (_, last, integrated) = spline_at(&c, 1.0).unwrap();
+        for (a, b) in turned.iter().zip(integrated) {
+            assert!((*a - b).length() < 1e-10, "{turned:?} != {integrated:?}");
+        }
+        let first = spline_derivatives(&c, 0.0).unwrap().0.unitize().unwrap();
+        assert!(first.dot(last).abs() < 1e-14);
+        assert!((apply(&turned, first) - last).length() < 1e-14);
+        assert!(flat_transport(&curve(0.1), 1.0, 1e-12).unwrap().is_none());
+    }
+
+    /// Two cubics in space whose frames the integration cannot take to [`SPLINE_ACCURACY`]: each
+    /// arrives as a rotation that carries the first tangent to the last.
+    #[test]
+    fn a_spline_s_frame_passes_a_sharp_bend_in_space() {
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        for net in [
+            [
+                [4.86, 2.14, 1.84],
+                [0.69, 8.41, 2.91],
+                [1.64, 0.56, 7.99],
+                [3.24, 8.52, 0.11],
+            ],
+            [
+                [2.07, 5.49, 3.88],
+                [1.46, 9.7, 3.0],
+                [5.48, 1.33, 6.04],
+                [3.65, 1.96, 4.33],
+            ],
+        ] {
+            let points = net.map(|[x, y, z]| CPoint::from_point(Vec3::new(x, y, z)));
+            let c = NurbCurve::new(points.to_vec(), 3, knots.clone()).unwrap();
+            let (_, last, m) = spline_at(&c, 1.0).unwrap();
+            let first = spline_derivatives(&c, 0.0).unwrap().0.unitize().unwrap();
+            assert!((apply(&m, first) - last).length() < 1e-8, "{net:?}: {m:?}");
+            let [x, y, z] = m;
+            assert!((x.cross(y) - z).length() < 1e-8, "{net:?}: {m:?}");
+            for (a, b) in [(x, y), (y, z), (z, x)] {
+                assert!(
+                    a.dot(b).abs() < 1e-8 && (a.length() - 1.0).abs() < 1e-8,
+                    "{net:?}: {m:?}"
+                );
+            }
+        }
     }
 
     #[test]

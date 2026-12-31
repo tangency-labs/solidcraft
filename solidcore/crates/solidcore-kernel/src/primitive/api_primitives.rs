@@ -24,6 +24,7 @@
 //! | [`create_torus_surface`]           | `SmApiCreateTorus` (`SmSurface*&` overload)           |
 //! | [`create_pyramid`]                 | `SmApiCreatePyramid`                                  |
 //! | [`create_wedge`]                   | (none: ACIS `api_wedge`, OCCT `BRepPrimAPI_MakeWedge`) |
+//! | [`create_tetrahedron`]             | (none)                                                |
 //! | [`create_cylindrical_box`]         | `SmApiCreateCylindricalBox`                           |
 //! | [`create_partial_sphere`]          | `SmApiCreatePartialSphere`                            |
 //! | [`create_sphere_no_pole`]          | `SmApiCreateSphereNoPole`                             |
@@ -106,6 +107,7 @@ const OP_CONE: &str = "primitive::api_primitives::create_cone";
 const OP_CONE_SURFACE: &str = "primitive::api_primitives::create_cone_surface";
 const OP_PYRAMID: &str = "primitive::api_primitives::create_pyramid";
 const OP_WEDGE: &str = "primitive::api_primitives::create_wedge";
+const OP_TETRAHEDRON: &str = "primitive::api_primitives::create_tetrahedron";
 const OP_CYLINDRICAL_BOX: &str = "primitive::api_primitives::create_cylindrical_box";
 const OP_SPHERE_NO_POLE: &str = "primitive::api_primitives::create_sphere_no_pole";
 const OP_PARTIAL_SPHERE: &str = "primitive::api_primitives::create_partial_sphere";
@@ -586,6 +588,30 @@ pub fn create_wedge(
         }
     }
     planar_polyhedron(k, &faces)
+}
+
+/// The solid tetrahedron with its corners at `corners`, in either order round (no upstream
+/// symbol): four exact planes.
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for a corner that is not finite and for corners in one plane
+/// (no volume); then those of [`planar_polyhedron`].
+pub fn create_tetrahedron(k: &mut Kernel, corners: [Point3; 4]) -> Result<Brep> {
+    let [p, q, r, s] = corners;
+    let volume = (q - p).cross(r - p).dot(s - p);
+    if !volume.is_finite() || volume == 0.0 {
+        return Err(SolidError::invalid_input(
+            OP_TETRAHEDRON,
+            "corners not finite or in one plane",
+        ));
+    }
+    // seen from outside, a face goes round counter-clockwise: `p q r` does where `s` lies
+    // under it
+    let (q, r) = if volume > 0.0 { (r, q) } else { (q, r) };
+    planar_polyhedron(
+        k,
+        &[vec![p, q, r], vec![p, s, q], vec![q, s, r], vec![r, s, p]],
+    )
 }
 
 /// The closed solid of planar faces, each the polygon of its corners in order (its edges are the
@@ -1668,6 +1694,49 @@ mod tests {
                 .unwrap();
             let after = after.curve.as_ref().unwrap().evaluate_point(&k, t).unwrap();
             assert!(after.distance(before + center) < 1e-12);
+        }
+    }
+
+    /// Pyramids 10 high of four and six sides at 45 degrees, their edges' tolerance 2e-4 and their
+    /// vertices' 1e-5. A ray from outside, up a side at 15 degrees to it, meets that side alone
+    /// 1e-4 below the apex: nearer an edge's end than the edge's tolerance, 2.6e-5 from the vertex.
+    /// Only the two edges of that side see the start outside; the other two or four, each run on
+    /// for ever, would have it inside. The start is outside.
+    #[test]
+    fn a_ray_beside_an_apex_is_classed_by_the_face_it_meets_k360() {
+        for sides in [4, 6] {
+            let half_turn = crate::math::PI / f64::from(sides);
+            let around = |half_turns: i32| {
+                let (sin, cos) = det::sin_cos(half_turn * f64::from(half_turns));
+                Vec3::new(cos, sin, 0.0)
+            };
+            let apex = Vec3::new(0.0, 0.0, 10.0);
+            // the middle of a base edge is 10 from the axis, as the apex is high
+            let radius = 10.0 / around(1).x;
+            let base: Vec<Point3> = (0..sides).map(|i| radius * around(2 * i)).collect();
+            let mut faces = vec![base.clone()];
+            for (i, &corner) in base.iter().enumerate() {
+                faces.push(vec![corner, base[(i + 1) % base.len()], apex]);
+            }
+            let mut k = Kernel::default();
+            let mut b = planar_polyhedron(&mut k, &faces).unwrap();
+            for e in crate::topology::brep::p1::edges(&b, None).unwrap() {
+                b.edge_mut(e).unwrap().tolerance = 2e-4;
+            }
+            for v in crate::topology::brep::p1::vertices(&b, None).unwrap() {
+                b.vertex_mut(v).unwrap().tolerance = 1e-5;
+            }
+            let normal = (around(1) + Vec3::Z).unitize().unwrap();
+            let down = (around(1) - Vec3::Z).unitize().unwrap();
+            let (sin, cos) = det::sin_cos(crate::math::PI / 12.0);
+            let back = sin * normal + cos * down;
+            let start = apex + 1e-4 * down + 5.0 * back;
+            let query = crate::query::brep::BrepQuery::of_brep(&b);
+            let hit = query
+                .ray_fire_live(&k, &mut b, start, -back, EFF_ZERO, None)
+                .unwrap();
+            let seen = &hit.intersection;
+            assert_eq!(hit.region, b.infinite_region(), "{sides} sides: {seen:?}");
         }
     }
 

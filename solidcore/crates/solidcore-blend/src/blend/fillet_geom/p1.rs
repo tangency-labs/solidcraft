@@ -268,7 +268,7 @@ use crate::topology::face::p2 as face2;
 use crate::topology::vertex::vertexuses;
 use crate::topology::vertexuse as vertexuse_unit;
 use crate::topology::{
-    Brep, EdgeId, Edgeuse, EdgeuseId, EdgeuseOwner, FaceId, RegionId, ShellId, VertexId,
+    Brep, Edge, EdgeId, Edgeuse, EdgeuseId, EdgeuseOwner, FaceId, RegionId, ShellId, VertexId,
     VertexuseId, VertexuseOwner,
 };
 
@@ -615,6 +615,11 @@ pub struct FilletVertexuse {
     pub uv_point: Point2,
     /// `m_vTsectPnt`: the computed result of the fillet solver.
     pub tsect_pnt: TsectPnt,
+    /// Not upstream (#36241): on a `RailXEdgeuse` vertex with two rails where the side
+    /// edge is split by a seam's vertex (`side_edgeuse_across_seam_vertex`), the side
+    /// edge use (and chain step from the corner's vertex) that this rail's
+    /// `tsect_pnt.curve_parameter` lies on; `None` otherwise.
+    pub side_edgeuse: Option<(EdgeuseId, usize)>,
 }
 
 impl Default for FilletVertexuse {
@@ -637,6 +642,7 @@ impl FilletVertexuse {
         Self {
             uv_point: Point2::UNDEF,
             tsect_pnt,
+            side_edgeuse: None,
         }
     }
 
@@ -666,6 +672,19 @@ impl FilletVertexuse {
     pub fn set_tsect_pnt(&mut self, tsect_pnt: &TsectPnt) {
         self.tsect_pnt = tsect_pnt.clone();
     }
+
+    /// Not upstream (#36241): the side edge use (and seam-chain step from the corner's
+    /// vertex) this rail's `tsect_pnt.curve_parameter` was solved on, if recorded.
+    #[must_use]
+    pub const fn side_edgeuse(&self) -> Option<(EdgeuseId, usize)> {
+        self.side_edgeuse
+    }
+
+    /// Not upstream (#36241): records the side edge use (and seam-chain step) this
+    /// rail's `tsect_pnt.curve_parameter` was solved on.
+    pub fn set_side_edgeuse(&mut self, side_edgeuse: Option<(EdgeuseId, usize)>) {
+        self.side_edgeuse = side_edgeuse;
+    }
 }
 
 /// The fillet members of a pseudo-B-rep vertex (`SmFilletVertex`).
@@ -693,6 +712,9 @@ pub struct FilletVertex {
     /// pieces, split by seams) the rail's search found no meeting on, where another End of the
     /// blend stands: the two Ends face each other along that edge. `None` otherwise.
     pub facing_end: Option<VertexId>,
+    /// Not upstream: the point is a rail's traced end standing in until the rails' rollover
+    /// solves this end. Every [`FilletVertex::set_status`] clears it.
+    pub stands_in: bool,
 }
 
 impl FilletVertex {
@@ -710,6 +732,7 @@ impl FilletVertex {
             tangent_end: false,
             end_face_run_on: None,
             facing_end: None,
+            stands_in: false,
         }
     }
 
@@ -819,6 +842,12 @@ impl FilletVertex {
     /// `SetStatus`.
     pub fn set_status(&mut self, status: FilStatus) {
         self.status = status;
+        self.stands_in = false;
+    }
+
+    /// Not upstream: marks the point as a stand-in ([`FilletVertex::stands_in`]).
+    pub fn set_stands_in(&mut self) {
+        self.stands_in = true;
     }
 
     /// `SetFilletCorner`.
@@ -886,6 +915,10 @@ pub struct FilletEdge {
     pub fillet_brep_edge1: Option<EdgeId>,
     /// `m_pFilletBrepEdge2`: a second fillet B-rep edge, when this edge was split.
     pub fillet_brep_edge2: Option<EdgeId>,
+    /// Not upstream: a rail link that lies on its original face's surface continued, off
+    /// the face (a planned End's rail on its fixed face, beyond the edge it ends on). It
+    /// bounds the round's sheet and is never put on the body.
+    pub off_face: bool,
 }
 
 impl FilletEdge {
@@ -905,6 +938,7 @@ impl FilletEdge {
             status: FilStatus::Unprocessed,
             fillet_brep_edge1: None,
             fillet_brep_edge2: None,
+            off_face: false,
         }
     }
 
@@ -1128,6 +1162,9 @@ pub struct FilletGeom {
     pub deviations: [f64; 2],
     /// `m_bCapped[2]`: whether each end required capping.
     pub capped: [bool; 2],
+    /// Not upstream: the face of the body that cuts this geometry in the merge, where it is
+    /// a piece of a planned End that the end face crosses before the last piece.
+    pub end_cut: Option<FaceId>,
     /// `m_bNeedSplit`.
     pub need_split: bool,
     /// `m_eStatus`.
@@ -1189,6 +1226,7 @@ impl FilletGeom {
             orientations: [0.0, 0.0],
             deviations: [0.0, 0.0],
             capped: [false, false],
+            end_cut: None,
             need_split: false,
             status: FilStatus::Unprocessed,
             edges: Vec::new(),
@@ -1465,6 +1503,58 @@ pub struct FilletBrep {
     end_rib_knees: Vec<EndRibKnee>,
 }
 
+/// Not upstream: the middle point of each of a list of B-rep edges, found at the first ask.
+/// Every fillet edge is matched against every edge of the fillet B-rep by its middle, so
+/// without them each middle is evaluated once a fillet edge. Good for one list of edges, by
+/// place in it, while their body does not change.
+#[derive(Debug, Default)]
+pub struct EdgeMiddles(Vec<Option<Point3>>);
+
+impl EdgeMiddles {
+    /// The middle of `edge`, the list's edge at place `at`; `None` for one without a curve.
+    ///
+    /// # Errors
+    /// The curve evaluation's, each time it is asked.
+    fn middle(&mut self, k: &Kernel, at: usize, edge: &Edge) -> Result<Option<Point3>> {
+        if let Some(&Some(known)) = self.0.get(at) {
+            return Ok(Some(known));
+        }
+        let Some(curve) = edge.curve.as_ref() else {
+            return Ok(None);
+        };
+        let middle = curve.evaluate_point(k, edge.interval.evaluate(0.5))?;
+        if self.0.len() <= at {
+            self.0.resize(at + 1, None);
+        }
+        if let Some(slot) = self.0.get_mut(at) {
+            *slot = Some(middle);
+        }
+        Ok(Some(middle))
+    }
+}
+
+/// Not upstream: the fillet's edges and vertices on one target face
+/// ([`FilletBrep::members_on`]): all that a split of that face can move to its new half.
+#[derive(Debug, Default)]
+pub(crate) struct FaceMembers {
+    /// The edges whose original face it is, in id order.
+    edges: Vec<EdgeId>,
+    /// The vertices classified to it, in id order.
+    vertices: Vec<VertexId>,
+}
+
+impl FaceMembers {
+    /// Whether the fillet edge `e` is on the face.
+    pub(crate) fn has_edge(&self, e: EdgeId) -> bool {
+        self.edges.binary_search(&e).is_ok()
+    }
+
+    /// Whether the fillet vertex `v` is on the face.
+    pub(crate) fn has_vertex(&self, v: VertexId) -> bool {
+        self.vertices.binary_search(&v).is_ok()
+    }
+}
+
 /// Not upstream: the knee of a round's end rib at a tangent end its end surface crosses at
 /// a small angle (`tangent_end_rib::TangentEndRib::knee`), as points of the rib, which the
 /// result's edge along the rib is found by once the fillet faces are in the target.
@@ -1650,6 +1740,28 @@ impl FilletBrep {
         self.edge_list.retain(|&x| x != e);
     }
 
+    /// Not upstream: what lies on the target face `face` ([`FaceMembers`]), read off the
+    /// records in one pass.
+    pub(crate) fn members_on(&self, face: FaceId) -> FaceMembers {
+        let target = Some(EntityRef::Face(face));
+        FaceMembers {
+            edges: self
+                .edges
+                .iter()
+                .filter(|(_, edge)| edge.original_face() == Some(face))
+                .map(|(&e, _)| e)
+                .collect(),
+            vertices: self
+                .vertices
+                .iter()
+                .filter(|(_, v)| {
+                    v.point_class.face_object() == target || v.point_class.face() == target
+                })
+                .map(|(&v, _)| v)
+                .collect(),
+        }
+    }
+
     /// The fillet members of vertex `v`.
     ///
     /// # Errors
@@ -1767,6 +1879,31 @@ impl FilletBrep {
         self.geoms
             .get(g.0 as usize)
             .ok_or_else(|| SolidError::invalid_input(OP_GEOM, "unknown fillet geometry"))
+    }
+
+    /// Not upstream: the rail of geometry `g`'s side `side` that lies on the face it rolls
+    /// on: its main rail, or where that one is a link off the face
+    /// ([`FilletEdge::off_face`]), the first of the side's other links that is not. `None`
+    /// where the side has no rail, or none on its face, and for a `side` that is neither 0
+    /// nor 1, as [`FilletGeom::rail`].
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::InvalidInput`] for an unknown id; [`SolidError::NotFound`] for a rail
+    /// that is not a fillet edge.
+    pub fn rail_on_face(&self, g: FilletGeomId, side: usize) -> Result<Option<EdgeId>> {
+        let geom = self.geom(g)?;
+        let others = match side {
+            0 => &geom.other_rails1,
+            1 => &geom.other_rails2,
+            _ => return Ok(None),
+        };
+        for rail in geom.rail(side).into_iter().chain(others.iter().copied()) {
+            if !self.fillet_edge(rail)?.off_face {
+                return Ok(Some(rail));
+            }
+        }
+        Ok(None)
     }
 
     /// The fillet geometry `g`, for writing.
@@ -2295,6 +2432,24 @@ impl FilletBrep {
         edges: &[EdgeId],
         find_multiple_edges: bool,
     ) -> Result<()> {
+        let middles = &mut EdgeMiddles::default();
+        self.find_fillet_brep_edge_with(k, e, fillet_brep, edges, middles, find_multiple_edges)
+    }
+
+    /// [`Self::find_fillet_brep_edge`], with the middles of `edges` found so far. One set of
+    /// them serves every fillet edge matched to the same, unchanged `edges` of `fillet_brep`.
+    ///
+    /// # Errors
+    /// As [`Self::find_fillet_brep_edge`].
+    pub fn find_fillet_brep_edge_with(
+        &mut self,
+        k: &Kernel,
+        e: EdgeId,
+        fillet_brep: &Brep,
+        edges: &[EdgeId],
+        middles: &mut EdgeMiddles,
+        find_multiple_edges: bool,
+    ) -> Result<()> {
         self.fillet_edge(e)?;
 
         // get this Fillet Edge's curve
@@ -2325,15 +2480,13 @@ impl FilletBrep {
         })?;
 
         // First just look for a matching midpoint.
-        for &pe in edges {
+        for (at, &pe) in edges.iter().enumerate() {
             let edge = fillet_brep.edge(pe)?;
-            let edge_curve = edge
-                .curve
-                .as_ref()
-                .ok_or_else(|| broken_link(OP_FIND_EDGE, BREP_EDGE_NO_CURVE))?;
 
             // let sEdgePnt = edge midPoint
-            let edge_pnt = edge_curve.evaluate_point(k, edge.interval.evaluate(0.5))?;
+            let edge_pnt = middles
+                .middle(k, at, edge)?
+                .ok_or_else(|| broken_link(OP_FIND_EDGE, BREP_EDGE_NO_CURVE))?;
 
             if find_multiple_edges {
                 // Drop the point onto p3DCurve
@@ -2458,10 +2611,9 @@ impl FilletBrep {
         // more than the zone tolerance apart, the ones the face builder makes edges of their
         // own (`make_face_with_curves`); a shorter one, such as a chamfer's rail collapsed onto
         // an axis, still matches none and is refused as before.
-        let ends_apart = curve_3d
-            .evaluate_point(k, ivl.min())?
-            .distance(curve_3d.evaluate_point(k, ivl.max())?);
-        if ends_apart > fillet_brep.tolerance() {
+        let from = curve_3d.evaluate_point(k, ivl.min())?;
+        let to = curve_3d.evaluate_point(k, ivl.max())?;
+        if from.distance(to) > fillet_brep.tolerance() {
             if let Some(hull) = curve_3d.piece_hull_points(&ivl) {
                 for &v in fillet_brep.vertex_list() {
                     let vertex = fillet_brep.vertex(v)?;
@@ -2473,6 +2625,35 @@ impl FilletBrep {
                     }
                 }
             }
+        }
+
+        // (not upstream; #36152) no edge has this curve's midpoint. Where two rails coincide
+        // the stitch glues them into one edge that carries the other rail's curve, whose
+        // middle parameter can be another point of the same shape. The one edge with this
+        // curve's ends that is proved to follow the whole of it, both ways, within the
+        // edge's tolerance is it. Two such edges are not chosen between. Which way the edge
+        // runs is not asked here, as for a match by midpoint.
+        let mut followers = Vec::new();
+        for &pe in edges {
+            let edge = fillet_brep.edge(pe)?;
+            let Some(edge_curve) = edge.curve.as_ref() else {
+                continue;
+            };
+            let tol = edge.tolerance;
+            let a = edge_curve.evaluate_point(k, edge.interval.min())?;
+            let b = edge_curve.evaluate_point(k, edge.interval.max())?;
+            let same_ends = (a.distance(from) <= tol && b.distance(to) <= tol)
+                || (a.distance(to) <= tol && b.distance(from) <= tol);
+            if same_ends
+                && tol > 0.0
+                && curve_3d.proved_together(k, &ivl, edge_curve, &edge.interval, tol, &[])?
+            {
+                followers.push(pe);
+            }
+        }
+        if let [only] = followers.as_slice() {
+            record.fillet_brep_edge1 = Some(*only);
+            return Ok(());
         }
 
         Err(SolidError::blend(
@@ -2506,6 +2687,7 @@ impl FilletBrep {
         e: EdgeId,
         fillet_brep: &Brep,
         edges: &[EdgeId],
+        middles: &mut EdgeMiddles,
     ) -> Result<Option<Vec<Extent1d>>> {
         self.fillet_edge(e)?;
         let Some(curve_3d) = self.brep.edge(e)?.curve.as_ref() else {
@@ -2539,13 +2721,13 @@ impl FilletBrep {
         // the rail running on past both its ends (a plate at each end of a wall). A rail
         // is split only where two or more edges cover it end to end, so one matched by its
         // midpoint with ends a little off it maps as before.
-        for &pe in edges {
+        for (at, &pe) in edges.iter().enumerate() {
             let edge = fillet_brep.edge(pe)?;
-            let Some(edge_curve) = edge.curve.as_ref() else {
+            let (Some(edge_curve), Some(mid)) = (edge.curve.as_ref(), middles.middle(k, at, edge)?)
+            else {
                 continue;
             };
             let tol = edge.tolerance;
-            let mid = edge_curve.evaluate_point(k, edge.interval.evaluate(0.5))?;
             if mid.distance(pnt) >= tol {
                 continue;
             }
@@ -3099,8 +3281,24 @@ pub fn two_pnts_intersection(
         let uv22 = solution_uv(&solutions, index22);
 
         // add dropped endPoints to SurfacePoint arrays
-        surface1_points.push(uv12);
-        surface2_points.push(uv22);
+        surface1_points = ends_on_one_pass(
+            k,
+            surf1,
+            &domain1,
+            [start_pnt, end_pnt],
+            [uv11, uv12],
+            tol_3d,
+        )?
+        .to_vec();
+        surface2_points = ends_on_one_pass(
+            k,
+            surf2,
+            &domain2,
+            [start_pnt, end_pnt],
+            [uv21, uv22],
+            tol_3d,
+        )?
+        .to_vec();
     }
 
     // SER(pDirection->Unitize()): a zero direction is stored as (0,0,1) before the
@@ -3127,6 +3325,79 @@ pub fn two_pnts_intersection(
             Some(angle_tol),
         )
         .map(Some)
+}
+
+/// Not upstream (solidcraft#41697): the UV points on `surface` of a trace's start and end
+/// (`points`), found as `picked`, on one pass of the surface where it passes a point more than
+/// once without being closed. A round is built on past both ends of its edge, and along the edge
+/// of a face that closes on itself it runs round again. Where that face closes in a sharp corner
+/// the round ends there, and it passes the corner's point a second time, a whole turn along
+/// itself and equally near: which of the two a search by the point alone returns is its
+/// rounding's, so it changed with the part's place. The two ends of one trace lie on one pass.
+///
+/// Each point is searched for again beside the other's place, in each direction of the surface,
+/// where the surface there is nearer the point than the other point is. A place found within
+/// `tol` of the point is taken where it is less than half as far from the other's in that
+/// direction, and no farther in the other one. `picked` stands otherwise, and on a surface
+/// closed over `domain`, whose two places of a point are its seam's (the trace's direction
+/// chooses there).
+///
+/// # Errors
+/// Those of the closure tests, the drops and the evaluations.
+fn ends_on_one_pass(
+    k: &Kernel,
+    surface: &Surface,
+    domain: &Extent2d,
+    points: [Point3; 2],
+    picked: [Point2; 2],
+    tol: f64,
+) -> Result<[Point2; 2]> {
+    if is_closed(k, surface, domain, SurfParamType::U)?
+        || is_closed(k, surface, domain, SurfParamType::V)?
+    {
+        return Ok(picked);
+    }
+    let [start, end] = points;
+    let [start_uv, end_uv] = picked;
+    let between = start.distance(end);
+    // the place of `p` beside `to`, where `from` is on another pass than `to`
+    let beside = |p: Point3, from: Point2, to: Point2| -> Result<Option<Point2>> {
+        for along_u in [true, false] {
+            let guess = if along_u {
+                Point2::new(to.x, from.y)
+            } else {
+                Point2::new(from.x, to.y)
+            };
+            if guess == from || surface.evaluate_point(k, guess)?.distance(p) > between {
+                continue;
+            }
+            let options = DropPointOptions {
+                guess_uv: Some(guess),
+                ..DropPointOptions::default()
+            };
+            let found = surface.drop_point::<NoObject>(k, p, domain, &options)?;
+            if !found.success || found.gap > tol {
+                continue;
+            }
+            let (was, now) = (from - to, found.result_uv - to);
+            let (along, across) = if along_u {
+                ((was.x, now.x), (was.y, now.y))
+            } else {
+                ((was.y, now.y), (was.x, now.x))
+            };
+            if along.1.abs() < 0.5 * along.0.abs() && across.1.abs() <= across.0.abs() + EFF_ZERO {
+                return Ok(Some(found.result_uv));
+            }
+        }
+        Ok(None)
+    };
+    if let Some(start_uv) = beside(start, start_uv, end_uv)? {
+        return Ok([start_uv, end_uv]);
+    }
+    if let Some(end_uv) = beside(end, end_uv, start_uv)? {
+        return Ok([start_uv, end_uv]);
+    }
+    Ok(picked)
 }
 
 /// `DropVectors(uv, TRUE, TRUE, 1, &direction, &uv_dir)`.
@@ -3831,7 +4102,7 @@ pub fn cleanup_noise(uv: Point2) -> Point2 {
 /// surface (upstream dereferences them); [`BlendFailure::FilletSetUpInvalid`]
 /// ([`FilletSetUp::RailOffsetSurface`], `SM_ERR_NULL_POINTER`) when the adjusting path
 /// needs a solver the caller did not pass in `solvers`; `SM_ERR` when both surfaces
-/// need adjusting; those of the rail drop onto the solver's offset surface
+/// need adjusting and one does not hold both vertices; those of the rail drop onto the solver's offset surface
 /// (`SmSurface::DropCurve`, unit `intersect.surface_drop_lib_p3`; a failed drop only
 /// skips the rail, [`SolidError::Unported`] propagates).
 pub fn examine_n_fix_fillet_geoms(
@@ -3921,13 +4192,16 @@ pub fn examine_n_fix_fillet_geoms_with_solvers(
     // Determine which fillet surface need be adjusted
     let mut adjust_surf = [true, true];
     let mut orient = [OrientType::Same, OrientType::Same];
+    // the corners of each surface's end row the two vertices are matched with
+    let mut matched = [[Point2::new(0.0, 0.0); 2]; 2];
 
     // iter each Surface
-    for (((&geom, &at_start), adjust), orient_i) in geoms
+    for ((((&geom, &at_start), adjust), orient_i), matched_i) in geoms
         .iter()
         .zip(&at_start_of_geom)
         .zip(adjust_surf.iter_mut())
         .zip(orient.iter_mut())
+        .zip(matched.iter_mut())
     {
         let surface = fb
             .geom(geom)?
@@ -3956,6 +4230,7 @@ pub fn examine_n_fix_fillet_geoms_with_solvers(
             *orient_i = OrientType::Opposite;
             (start_uv, end_uv) = (uv2, uv1);
         }
+        *matched_i = [start_uv, end_uv];
 
         if start_dist < dist_tol && end_dist < dist_tol {
             *adjust = false;
@@ -3969,20 +4244,12 @@ pub fn examine_n_fix_fillet_geoms_with_solvers(
             // onto it and proved against the edge by the cross section's step; moving the
             // end row onto it would move the round off its definition by the first-order
             // distance.
-            let mut held = true;
-            for (pnt, uv, dist) in [
-                (start_pnt, start_uv, start_dist),
-                (end_pnt, end_uv, end_dist),
-            ] {
-                held = held
-                    && (dist < dist_tol
-                        || crate::blend::blend_corner::foot_on_surface(k, surface, pnt, uv)?
-                            .filter(|&foot| domain.contains_point(foot, 0.0))
-                            .map(|foot| surface.evaluate_point(k, foot))
-                            .transpose()?
-                            .is_some_and(|on| pnt.distance(on) < dist_tol));
-            }
-            if held {
+            if holds_both(
+                k,
+                surface,
+                [(start_pnt, start_uv), (end_pnt, end_uv)],
+                dist_tol,
+            )? {
                 *adjust = false;
                 crossed = Some(geom);
             }
@@ -3990,6 +4257,31 @@ pub fn examine_n_fix_fillet_geoms_with_solvers(
     }
 
     let [adjust0, adjust1] = adjust_surf;
+    if (crossed.is_some() && (adjust0 || adjust1)) || (adjust0 && adjust1) {
+        // Not upstream (solidcraft#36730): where both surfaces hold both vertices, the section
+        // runs across both, short of either's end row: two rounds meeting at a slight angle,
+        // each with a vertex at its own end (a small round along a chamfer that turns by a
+        // fraction of a degree where its edge runs on into an arc). Neither end row moves. The
+        // section is drawn on one and lifted onto the other, proved within the tolerance.
+        let mut both = geom1 != geom2;
+        for (&geom, uv) in geoms.iter().zip(matched) {
+            let surface = fb
+                .geom(geom)?
+                .fillet_surface(None)?
+                .ok_or_else(|| broken_link(OP_EXAMINE, GEOM_NO_SURFACE))?;
+            let [start_uv, end_uv] = uv;
+            both = both
+                && holds_both(
+                    k,
+                    surface,
+                    [(start_pnt, start_uv), (end_pnt, end_uv)],
+                    dist_tol,
+                )?;
+        }
+        if both {
+            return Ok(crossed.or(Some(geom2)));
+        }
+    }
     if crossed.is_some() && (adjust0 || adjust1) {
         // the section is the end row of neither round: there is no row to share
         return Err(SolidError::Unsupported {
@@ -4053,6 +4345,7 @@ pub fn examine_n_fix_fillet_geoms_with_solvers(
                 });
             };
             edited.def.bound = bound.max(proved);
+            edited.def.proved_with_room = false;
             **pb = edited;
         } else {
             let Some(bs) = b_spline_net_mut(to_surface) else {
@@ -4107,6 +4400,30 @@ pub fn examine_n_fix_fillet_geoms_with_solvers(
     }
 
     Ok(crossed)
+}
+
+/// Whether `surface` holds each of `points` within `tol`, inside its domain: at the parameters
+/// given with it, or at its foot on the surface sought from there.
+fn holds_both(
+    k: &Kernel,
+    surface: &Surface,
+    points: [(Point3, Point2); 2],
+    tol: f64,
+) -> Result<bool> {
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    for (pnt, uv) in points {
+        if surface.evaluate_point(k, uv)?.distance(pnt) < tol {
+            continue;
+        }
+        let on = crate::blend::blend_corner::foot_on_surface(k, surface, pnt, uv)?
+            .filter(|&foot| domain.contains_point(foot, 0.0))
+            .map(|foot| surface.evaluate_point(k, foot))
+            .transpose()?;
+        if !on.is_some_and(|on| pnt.distance(on) < tol) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// `sm_ExamineNFixFilletGeoms`'s copy of the good fillet's end row (`from_row`) into the
@@ -4761,6 +5078,25 @@ mod tests {
         geom.other_rails2.push(rails[3]);
         let g = fb.add_geom(geom);
         (fb, g, rails)
+    }
+
+    /// A side's rail on its face is its main rail, or the first of its other links where the
+    /// main rail is off the face; a side that is neither 0 nor 1 has none, as
+    /// [`FilletGeom::rail`] has none: side 1's other links are not its rails.
+    #[test]
+    fn rail_on_face_is_of_side_0_or_1_and_no_other() {
+        let (mut fb, g, rails) = trim_test_geom();
+        assert_eq!(fb.rail_on_face(g, 0).unwrap(), Some(rails[0]));
+        assert_eq!(fb.rail_on_face(g, 1).unwrap(), Some(rails[1]));
+        for main in [rails[0], rails[1]] {
+            fb.fillet_edge_mut(main).unwrap().off_face = true;
+        }
+        assert_eq!(fb.rail_on_face(g, 0).unwrap(), Some(rails[2]));
+        assert_eq!(fb.rail_on_face(g, 1).unwrap(), Some(rails[3]));
+        for side in [2, 3, usize::MAX] {
+            assert_eq!(fb.geom(g).unwrap().rail(side), None);
+            assert_eq!(fb.rail_on_face(g, side).unwrap(), None, "side {side}");
+        }
     }
 
     #[test]

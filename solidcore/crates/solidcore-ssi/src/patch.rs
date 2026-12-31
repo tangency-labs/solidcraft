@@ -914,3 +914,5 @@ mod tests {
         }
     }
 }
+
+pub(crate) mod equator_strip;
