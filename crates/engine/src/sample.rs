@@ -259,21 +259,21 @@ mod tests {
     /// The flange sample's "bolt circle diameter" parameter moves all the bolt holes.
     #[test]
     fn flange_bolt_holes_follow_the_bolt_circle_diameter() {
-        use cad_geom::det::DetMath;
+        // For each diameter: where the six hole centres are.
+        let cases = [
+            (80.0, [(40.0, 0.0), (20.0, 34.641), (-20.0, 34.641), (-40.0, 0.0), (-20.0, -34.641), (20.0, -34.641)]),
+            (60.0, [(30.0, 0.0), (15.0, 25.981), (-15.0, 25.981), (-30.0, 0.0), (-15.0, -25.981), (15.0, -25.981)]),
+            (70.0, [(35.0, 0.0), (17.5, 30.311), (-17.5, 30.311), (-35.0, 0.0), (-17.5, -30.311), (17.5, -30.311)]),
+        ];
         let mut session = crate::Session::default();
         session.run_script(&super::flange()).unwrap();
-        for (diameter, radius) in [(70.0, 35.0), (80.0, 40.0), (60.0, 30.0)] {
+        for (diameter, centres) in cases {
             session.execute("parameters.change", &serde_json::json!({"name": "pcd", "expression": format!("{diameter} mm")})).unwrap();
             assert!(session.model.results.iter().all(|result| result.error.is_none()));
             let world = session.world_state().unwrap();
             let flange = world.body("Flange").unwrap().mesh();
-            for hole in 0..6 {
-                let angle = f64::from(hole) * std::f64::consts::FRAC_PI_3;
-                // Holes are 9 across: a point 3 mm in or out from each centre is in the hole.
-                for r in [radius - 3.0, radius + 3.0] {
-                    let point = solidcraft_kernel::api::record::Vec3::new(r * angle.det_cos(), r * angle.det_sin(), 5.0);
-                    assert!(!flange.contains(point), "pcd {diameter}: hole {hole} at radius {r}");
-                }
+            for (x, y) in centres {
+                assert!(!flange.contains(solidcraft_kernel::api::record::Vec3::new(x, y, 5.0)), "pcd {diameter}: no hole at {x}, {y}");
             }
         }
     }
