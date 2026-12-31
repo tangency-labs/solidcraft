@@ -65,7 +65,8 @@ fn face_points_and_saved_picks_do_not_need_display_triangles() {
 /// The point a face is listed with lies on the exact face and inside its outline, and the exact body
 /// finds that face there: whatever mesh the body shows, or none, and asked for one face or for all
 /// (#45508). The oval's wall is no plane, cylinder, cone, sphere or torus: x²/40² + y²/20² = 1. The
-/// plate's sides are 0.02 mm wide, and the ball's one face ends only at its own seam.
+/// plate's sides are 0.02 mm wide, the leaf's 0.00002 mm, twice the kernel's tolerance, and the ball's
+/// one face ends only at its own seam.
 #[test]
 fn a_face_point_lies_on_the_exact_face_whatever_the_mesh() {
     use cad_values::{Loop2, Region2, Seg2};
@@ -75,8 +76,9 @@ fn a_face_point_lies_on_the_exact_face_whatever_the_mesh() {
     let oval =
         solidcraft_kernel::extrude_whole_sides(&Plane::XY, &[Region2 { outer, holes: Vec::new() }], 0.0, 10.0, &|_, _| true).unwrap().remove(0);
     let plate = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 0.02)).unwrap();
+    let leaf = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 0.00002)).unwrap();
     let ball = solidcraft_kernel::sphere(Vec3::new(5.0, 0.0, 0.0), 8.0).unwrap();
-    for (what, body, faces) in [("oval", oval, 3), ("plate", plate, 6), ("ball", ball, 1)] {
+    for (what, body, faces) in [("oval", oval, 3), ("plate", plate, 6), ("leaf", leaf, 6), ("ball", ball, 1)] {
         assert_eq!(body.face_count(), faces, "{what}");
         let shown = ModelBody::new("Part".into(), body.clone(), 1);
         let rough = body.mesh(&solidcraft_kernel::MeshTolerance::chord(1.0)).unwrap();
