@@ -1087,8 +1087,9 @@ impl Trim {
 
     /// Whether chart point `uv` lies inside the face; `None` when the trim is unsupported.
     /// Parity of boundary crossings on the path q -> (r.u, q.v) -> r to the inside point r. Where
-    /// that turns on the boundary, on one that turns elsewhere ([`Trim::detour`]), unless that does
-    /// too: then q is on the boundary itself, on a rim as high all along.
+    /// that turns on the boundary, on one that turns elsewhere ([`Trim::detour`]). On a chart that
+    /// closes on itself that may turn on the boundary too, where a rim runs as high as q all along or
+    /// a good part of the way: the first path's count is kept.
     pub fn contains(&self, uv: [f64; 2]) -> Option<bool> {
         if self.unsupported.is_some() {
             return None;
@@ -1154,26 +1155,35 @@ impl Trim {
         (crossings + last.saturating_sub(first), clear)
     }
 
-    /// Another line u = const for the path to the inside point `r` to turn on, away from the middle
-    /// of the face, where its holes are likely to be: where it is, the boundary's crossings with it
-    /// in order, and how often the boundary is crossed from it to `r` along v = r.v.
+    /// Another line u = const for the path to the inside point `r` to turn on: where it is, the
+    /// boundary's crossings with it in order, and how often the boundary is crossed from it to `r`
+    /// along v = r.v. It lies beside the whole boundary, where nothing can touch it. A chart that
+    /// closes on itself has no such place: there it is one that turns clear of the boundary at r.v,
+    /// away from the middle of the face, where its holes are likely to be.
     fn detour(&self, ix: &Index, r: [f64; 2]) -> (f64, Vec<f64>, usize) {
         let (lo, hi) = self.uv_bounds().unwrap_or((r, r));
-        let u = lift(lo[0] + 0.381_966 * (hi[0] - lo[0]), r[0], self.period[0]);
-        let mut vcross: Vec<f64> = self
-            .copies(ix)
-            .filter(|(a, b)| spans(u, a[0], b[0]))
-            .map(|(a, b)| a[1] + (b[1] - a[1]) * (u - a[0]) / (b[0] - a[0]))
-            .collect();
-        vcross.sort_by(f64::total_cmp);
-        let (from, to) = (u.min(r[0]), u.max(r[0]));
-        let more = self
-            .copies(ix)
-            .filter(|(a, b)| spans(r[1], a[1], b[1]))
-            .map(|(a, b)| a[0] + (b[0] - a[0]) * (r[1] - a[1]) / (b[1] - a[1]))
-            .filter(|x| *x > from && *x <= to)
-            .count();
-        (u, vcross, more)
+        let at = |part: f64| {
+            let u = lift(lo[0] + part * (hi[0] - lo[0]), r[0], self.period[0]);
+            let mut vcross: Vec<f64> = self
+                .copies(ix)
+                .filter(|(a, b)| spans(u, a[0], b[0]))
+                .map(|(a, b)| a[1] + (b[1] - a[1]) * (u - a[0]) / (b[0] - a[0]))
+                .collect();
+            vcross.sort_by(f64::total_cmp);
+            (u, vcross)
+        };
+        let clear = |(u, vcross): &(f64, Vec<f64>)| self.crossings(ix, r, [*u, r[1]], vcross);
+        let line = if self.period[0].is_none() {
+            at(-0.1)
+        } else {
+            [0.381_966, 0.763_932, 0.145_898]
+                .into_iter()
+                .map(at)
+                .find(|line| clear(line).1)
+                .unwrap_or_else(|| at(0.381_966))
+        };
+        let more = clear(&line).0;
+        (line.0, line.1, more)
     }
 
     /// The boundary's segments under every shift.
@@ -1335,24 +1345,27 @@ mod tests {
         let ring = |p: [[f64; 2]; 4]| [0, 1, 2, 3].map(|i| (p[i], p[(i + 1) % 4]));
         let plate = ring([[0., 0.], [long, 0.], [long, wide], [0., wide]]);
         let hole = ring([[x - half, y], [x, y + half], [x + half, y], [x, y - half]]);
-        let uv = runs(&[plate, hole].concat());
-        let period = [None, None];
         let inside = [x, 0.9 * wide];
-        let far = Vec3::new(f64::MAX, f64::MAX, f64::MAX);
-        let trim = Trim {
-            index: index(&uv, period, inside),
-            uv,
-            period,
-            inside: Some(inside),
-            chords: Vec::new(),
-            exact: Vec::new(),
-            pieces: Vec::new(),
-            chord_error: 0.,
-            lo: far,
-            hi: -far,
-            unsupported: None,
-            grid: None,
+        let made = |segs: &[([f64; 2], [f64; 2])], inside: [f64; 2]| {
+            let uv = runs(segs);
+            let period = [None, None];
+            let far = Vec3::new(f64::MAX, f64::MAX, f64::MAX);
+            Trim {
+                index: index(&uv, period, inside),
+                uv,
+                period,
+                inside: Some(inside),
+                chords: Vec::new(),
+                exact: Vec::new(),
+                pieces: Vec::new(),
+                chord_error: 0.,
+                lo: far,
+                hi: -far,
+                unsupported: None,
+                grid: None,
+            }
         };
+        let trim = made(&[plate, hole].concat(), inside);
         for v in [y - half, y + half, y, 0.31 * wide] {
             for (u, want) in [
                 (3.7, true),
@@ -1364,6 +1377,20 @@ mod tests {
             }
         }
         assert_eq!(trim.contains([x, y]), Some(false));
+        // A wide window whose top is level but for rounding, level with the point beside it.
+        let top = f64::from_bits(y.to_bits() + 1);
+        let window = ring([[9.1, 5.3], [9.1, y], [long - 9.1, top], [long - 9.1, 5.3]]);
+        let trim = made(&[plate, window].concat(), inside);
+        assert_eq!(trim.contains([3.7, y]), Some(true));
+        assert_eq!(trim.contains([long - 3.7, y]), Some(true));
+        // A second hole with a corner on the line the inside point is level with, wherever along it.
+        for part in [0.05, 0.146, 0.382, 0.7] {
+            let (u, v) = (part * long, inside[1]);
+            let corner = ring([[u, v], [u - 0.7, v + 0.9], [u, v + 1.3], [u + 0.7, v + 0.9]]);
+            let trim = made(&[plate, hole, corner].concat(), inside);
+            assert_eq!(trim.contains([1.3, y + half]), Some(true), "{part}");
+            assert_eq!(trim.contains([1.3, y - half]), Some(true), "{part}");
+        }
     }
 
     /// A segment shifted across periods is named, not copied: each bucket lists the segment and
