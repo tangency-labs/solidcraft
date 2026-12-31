@@ -2385,6 +2385,27 @@ fn holes_at_points_on_and_a_hair_under_the_face_of_a_leaning_sketch_are_all_dril
     }
 }
 
+/// The plate and leaning sketch above with t = 1e-3, and a hole made now with Flip on: only a hole
+/// an older build saved with Flip on keeps the older choice of side (#42629). The side chosen now
+/// is into the plate, along the normal (t, 0, -1), and Flip turns it up. The point 0.064 under the
+/// face is drilled up right through the plate, pi 4² 10 sqrt(1 + t²). The point on the face drills
+/// into the air: its drill starts there, its end square to the axis, which leans by t from the
+/// face's normal. A point of the end x from the axis on the side that dips is x t under the face,
+/// so the plate loses t times the integral of x over half a disc of radius 4, 2 4³ t / 3.
+#[test]
+fn a_hole_made_now_with_flip_on_turns_away_from_the_side_chosen_now() {
+    let t = 1e-3_f64;
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 30, "height": 10, "corner": [-40, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [32, 15, 10], "x_dir": [0, 1, 0], "y_dir": [1, 0, t]}, "name": "Points"}));
+    run(&mut s, "sketch.point", json!({"point": [0, 0], "id": "p1"}));
+    run(&mut s, "sketch.point", json!({"point": [0, -64], "id": "p2"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.hole", json!({"sketch": "Points", "points": ["p1", "p2"], "diameter": 8, "flip": true, "name": "H"}));
+    exactly(volume(&mut s), 24_000.0 - pi() * 160.0 * (1.0 + t * t).sqrt() - 2.0 * 64.0 * t / 3.0);
+    assert!(solid_at(&s, 32.0, 15.0, 5.0) && !solid_at(&s, -32.0, 15.0, 5.0));
+}
+
 /// Two bodies that overlap: Big, 40 x 40 x 20, and Over, 20 x 20 x 10 at x 10…30, y 10…30, z 10…20,
 /// inside Big's upper half. A sketch on the plane z = 10, normal +z, has one point at (20, 20):
 /// inside Big, and on Over's bottom face, whose material lies on the `+n` side only. A point inside

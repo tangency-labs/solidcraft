@@ -7184,6 +7184,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let (FeatureKind::Hole { points: Some(before), .. }, FeatureKind::Hole { points: Some(after), .. }) = (&old.kind, &mut new.kind) {
         after.legacy_face_roles = before.legacy_face_roles && before.sketch == after.sketch && before.ids == after.ids;
+        // An older hole flipped at the same points keeps choosing its side as it did, so an edit of
+        // its size does not turn it into the air.
+        after.legacy_inside_points = before.legacy_inside_points && after.flip && before.sketch == after.sketch && before.ids == after.ids;
     }
     // A recess, near and far each, that comes back at the text it had under the same bolt and head
     // keeps whether the head sized it (#36051): the Hole window sends a recess sized to the head

@@ -6025,6 +6025,11 @@ pub struct SketchPoints {
     /// Once a point is gone, those names would refer to other holes, so use point names.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub legacy_face_roles: bool,
+    /// Choose the side as before a point inside a body stopped choosing it: a hole saved with Flip
+    /// on by an older build. Flip may have been the way round a point a hair under the face that
+    /// turned the holes away from it, and the side chosen now, flipped, would turn them into the air.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub legacy_inside_points: bool,
 }
 
 /// A component: a node of the design tree that owns sketches, features and bodies. The root
