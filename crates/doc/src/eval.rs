@@ -25990,9 +25990,11 @@ fn hole_last_exit(st: &ModelState, position: &Vec3, dir: Vec3, reach: f64, cut: 
         return FarExit::At(t);
     }
     // An axis on the seam of two bodies, or on an edge of the part, runs along their sides: it is
-    // inside none of them, and leaves the material where it leaves those sides.
+    // inside none of them, and leaves the material where it leaves those sides. Not where the hole
+    // goes on from there and ends in or beside more material: that hole is blind.
     let beside = |t: f64| classes(t).is_ok_and(|c| c.contains(&kernel::PointClass::OnBoundary));
-    if let Some(t) = candidates.iter().copied().find(|t| beside(t - probe) && outside(t + probe)) {
+    let comes_out = |t: f64| outside(t + probe) && (t + probe >= reach || outside(reach));
+    if let Some(t) = candidates.iter().copied().find(|t| beside(t - probe) && comes_out(*t)) {
         return FarExit::At(t);
     }
     if candidates.is_empty() && !inside(probe) { FarExit::NoMaterial } else { FarExit::Blind }
@@ -26171,15 +26173,18 @@ fn hole_tools_reaching(
                 // Through all, `bottom` is the tool's reach, not the material's: the second layer
                 // must end inside a body (exact classification), short of the exit face.
                 if depth.is_none() {
-                    let end = dc + 2.0 * layer + size * 1e-6;
-                    let classes = hole_point_classes(st, *position + dir * end, &[]).collect::<std::result::Result<Vec<_>, _>>()?;
+                    let past = size * 1e-6;
+                    let end = dc + 2.0 * layer + past;
+                    let classes = |t: f64| hole_point_classes(st, *position + dir * t, &[]).collect::<std::result::Result<Vec<_>, _>>();
                     // On the seam of two bodies, or on an edge of the part, the axis is inside
-                    // neither: the layers fit where the hole comes out past them.
+                    // neither: the layers fit where they have material beside them from the
+                    // counterbore's floor on, and the hole comes out past them.
+                    let held = |t: f64| classes(t).is_ok_and(|c| c.iter().any(|c| *c != kernel::PointClass::Outside));
                     let beside = || {
-                        classes.contains(&kernel::PointClass::OnBoundary)
+                        [dc + past, dc + layer, end].into_iter().all(held)
                             && matches!(hole_last_exit(st, position, dir, -bottom, &[]), FarExit::At(exit) if exit > end)
                     };
-                    if !classes.contains(&kernel::PointClass::Inside) && !beside() {
+                    if !classes(end)?.contains(&kernel::PointClass::Inside) && !beside() {
                         return Err(bridge_too_deep(layer, "make the counterbore shallower or the bridge thinner"));
                     }
                 }
