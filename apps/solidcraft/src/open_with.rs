@@ -59,7 +59,7 @@ fn opener(path: &str) -> Result<std::process::Command, String> {
 
 /// Opens the folder of `path` in the system's file manager, with the file selected on macOS and
 /// Windows. A relative path is taken from the working directory; a file that is gone still opens
-/// its folder.
+/// its folder. A folder is opened itself.
 pub fn show_in_folder(path: &str) {
     let path = path.to_string();
     // On a thread: looking for the file can wait on a slow drive, and the file manager's opener is
@@ -100,10 +100,14 @@ fn folder_command(path: &str) -> std::process::Command {
 
 /// What the file manager is given for `path`, in full, and whether it selects it: the file itself
 /// where the file manager can select one that is there, else its folder. `xdg-open` can't select.
+/// A folder is given as it is.
 fn shown_in_folder(path: &str) -> (std::path::PathBuf, bool) {
     let file = std::path::absolute(path).unwrap_or_else(|_| path.into());
     if cfg!(any(target_os = "windows", target_os = "macos")) && file.is_file() {
         return (file, true);
+    }
+    if file.is_dir() {
+        return (file, false);
     }
     (file.parent().map(std::path::Path::to_path_buf).unwrap_or(file), false)
 }
@@ -139,6 +143,16 @@ mod tests {
         };
         assert_eq!(there, selected);
         assert_eq!(gone, opens_folder(&folder));
+    }
+
+    /// #44883: a folder is opened itself, not the one it is in.
+    #[test]
+    fn show_in_folder_opens_a_folder_itself() {
+        let folder = std::env::temp_dir().join(format!("solidcraft open, a=folder {}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let there = arguments(&folder.to_string_lossy());
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(there, opens_folder(&folder));
     }
 
     #[test]
