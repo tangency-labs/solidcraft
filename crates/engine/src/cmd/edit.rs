@@ -6732,25 +6732,25 @@ fn fresh_body_names(s: &Session, before: &solidcraft_doc::ModelState, id: u64, b
 /// picks nor the same with other picks, and a profile can give several pieces or share one with its
 /// neighbour. So a piece is known by its material: the one that holds some of what a piece held before is
 /// that piece and keeps its name, with all that goes by it. A piece of other material gets a name no body
-/// has or had. `now` are the pieces of the cut as edited to `new`, `None` where it isn't built, and `before`
-/// is the model it is made in. The names an edit gives (`names_given`) stay as given: then this only says
-/// whether they leave something behind.
+/// has or had. `trial` holds the edited cut, built up to it, and `now` its pieces, `None` where it fails;
+/// `before` is the model it is made in. The names an edit gives (`names_given`) stay as given: then this only
+/// says whether they leave something behind.
 fn kept_names_by_material(
     s: &Session,
+    trial: &Session,
     before: &solidcraft_doc::ModelState,
     old: &Feature,
-    new: &FeatureKind,
     now: Option<Vec<solidcraft_doc::ModelBody>>,
     names_given: bool,
 ) -> NamesByProfile {
     let was = kept_pieces(s, old.id).or_else(|| {
-        // The history is rolled back to before the cut, as for an edit in its window.
+        // The history is rolled back to before the cut, as for an edit in its window, or it is suppressed.
         let mut built = s.scratch();
         build_past(&mut built, old.id);
         kept_pieces(&built, old.id)
     });
     let (Some(was), Some(now)) = (was.filter(|p| !p.is_empty()), now.filter(|p| !p.is_empty())) else {
-        // Suppressed, failing or clear of every body: there is nothing to compare.
+        // Failing or clear of every body: there is nothing to compare.
         let stored: Vec<String> = old.kept_names.iter().filter(|n| !n.trim().is_empty()).cloned().collect();
         return if stored.len() > 1 { NamesByProfile::Unknown(stored) } else { NamesByProfile::Stay };
     };
@@ -6760,7 +6760,8 @@ fn kept_names_by_material(
     }
     // Without a profile in common every piece is new. Else none found again says that the cut moved off
     // its old material, not that the pieces are others.
-    let all_others = || picked_profiles(before, &old.kind, new).is_some_and(|(was, now)| !now.iter().any(|profile| was.contains(profile)));
+    let picked = || picked_profiles(before, &old.kind, &trial.doc.feature(old.id)?.kind);
+    let all_others = || picked().is_some_and(|(was, now)| !now.iter().any(|profile| was.contains(profile)));
     let places = same_material(&was, &now).filter(|places| places.iter().any(Option::is_some) || all_others());
     let names = || was.iter().map(|piece| piece.name.clone());
     let Some(places) = places else { return NamesByProfile::Unknown(names().collect()) };
@@ -6775,7 +6776,13 @@ fn kept_names_by_material(
     let first = was.first().map(|piece| piece.name.trim()).unwrap_or_default();
     let numbered = first.strip_suffix(')').and_then(|name| name.rsplit_once(" ("));
     let base = numbered.filter(|(base, number)| !base.trim().is_empty() && number.parse::<usize>().is_ok()).map_or(first, |(base, _)| base);
-    let mut fresh = fresh_body_names(s, before, old.id, base);
+    let mut free = fresh_body_names(s, before, old.id, base);
+    // Nor a name the edited cut gives a piece it leaves of its target: that one takes the target's material.
+    let state = trial.model.state();
+    let mut others = trial.doc.recorded_body_names();
+    others.extend(state.bodies.iter().filter(|b| b.feature != old.id || !b.kept_removed).map(|b| b.name.as_str()));
+    let tries = others.len().saturating_add(1);
+    let mut fresh = || std::iter::repeat_with(&mut free).take(tries).find(|name| !others.contains(name.as_str())).unwrap_or_default();
     let kept = places.iter().map(|place| place.and_then(|at| was.get(at)).map_or_else(&mut fresh, |piece| piece.name.clone())).collect();
     let asked: Vec<String> = places.iter().map(|place| place.and_then(|at| old.requested_kept_names.get(at)).cloned().unwrap_or_default()).collect();
     // Also those stored for pieces an earlier edit took away: the list no longer has a place for them.
@@ -6784,10 +6791,14 @@ fn kept_names_by_material(
     NamesByProfile::Move { names: kept, requests: Feature::requests(&asked), gone }
 }
 
-/// Build `s` with the history marker just past feature `id`.
+/// Build `s` with the history marker just past feature `id`, and that feature on.
 fn build_past(s: &mut Session, id: u64) {
     let past = s.doc.feature_index(id).map(|at| at.saturating_add(1));
-    s.doc_mut().marker = past;
+    let doc = s.doc_mut();
+    doc.marker = past;
+    if let Some(f) = doc.feature_mut(id) {
+        f.suppressed = false;
+    }
     s.refresh();
 }
 
@@ -6801,35 +6812,46 @@ fn kept_pieces(s: &Session, id: u64) -> Option<Vec<solidcraft_doc::ModelBody>> {
 /// For each piece of `now` the place in `was` of the one it holds material of, `None` for a piece of other
 /// material. `None` for all of them when two became one, one became two, or the kernel can't tell.
 fn same_material(was: &[solidcraft_doc::ModelBody], now: &[solidcraft_doc::ModelBody]) -> Option<Vec<Option<usize>>> {
-    let mut places = Vec::with_capacity(now.len());
-    for piece in now {
-        let mut place = None;
-        for (at, old) in was.iter().enumerate() {
+    // Those the edit left as they were first: where two bodies that overlap are cut, a piece of one holds
+    // material of a piece of the other.
+    let unchanged = |piece: &solidcraft_doc::ModelBody| {
+        let same = |old: &solidcraft_doc::ModelBody| in_one_frame(old, piece) && super::open_saved_model::difference(old, Some(piece)).is_none();
+        let mut found = was.iter().enumerate().filter(|(_, old)| same(old)).map(|(at, _)| at);
+        found.next().filter(|_| found.next().is_none())
+    };
+    let mut places: Vec<Option<usize>> = now.iter().map(unchanged).collect();
+    let found: Vec<usize> = places.iter().flatten().copied().collect();
+    for (piece, place) in now.iter().zip(&mut places).filter(|(_, place)| place.is_none()) {
+        for (at, old) in was.iter().enumerate().filter(|(at, _)| !found.contains(at)) {
             if holds_material_of(piece, old)? && place.replace(at).is_some() {
                 return None;
             }
         }
-        if place.is_some() && places.contains(&place) {
-            return None;
-        }
-        places.push(place);
     }
-    Some(places)
+    let mut used = std::collections::BTreeSet::new();
+    let one_each = places.iter().flatten().all(|at| used.insert(*at));
+    one_each.then_some(places)
+}
+
+/// Whether the coordinates of `a` and `b` are of one frame: those of bodies of two components, or of one
+/// kept in two frames, don't say where they lie.
+fn in_one_frame(a: &solidcraft_doc::ModelBody, b: &solidcraft_doc::ModelBody) -> bool {
+    a.component == b.component && a.support_frame() == b.support_frame()
 }
 
 /// Whether bodies `a` and `b` have some of their material in common. `None`: the kernel can't tell.
 fn holds_material_of(a: &solidcraft_doc::ModelBody, b: &solidcraft_doc::ModelBody) -> Option<bool> {
     use super::open_saved_model::lies_in;
-    // Bodies of two components, or of one kept in two frames, don't lie where their coordinates say.
-    if a.component != b.component || a.support_frame() != b.support_frame() {
+    if !in_one_frame(a, b) {
         return Some(false);
     }
     let (a, b) = (&a.body, &b.body);
     if solidcraft_kernel::apart(a, b).ok()? {
         return Some(false);
     }
-    // The same piece, or one cut deeper: only pieces that cross need their common part made.
-    if a.same_content(b) || lies_in(a, b) || lies_in(b, a) {
+    // One cut deeper holds the other; only pieces that cross need their common part made. A body that fills
+    // a hollow of the other lies in it too, by its boundary alone.
+    if (lies_in(a, b) || lies_in(b, a)) && solidcraft_kernel::interiors_disjoint(a, b) != Some(true) {
         return Some(true);
     }
     super::sweep_clearance::shares_volume(a, b).ok()
@@ -8354,25 +8376,29 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let mut kept_by_material = NamesByProfile::Stay;
-    let edited = trial.doc.feature(id).map(|f| f.kind.clone());
-    if let Some(edited) = edited.filter(|kind| keep_removed && old.keep_removed && kind.profile_sels() != old.kind.profile_sels()) {
+    let repicked = trial.doc.feature(id).is_some_and(|f| f.kind.profile_sels() != old.kind.profile_sels());
+    if keep_removed && old.keep_removed && repicked {
         // The cut first, alone, as a blend above: only its pieces tell which name each of them keeps.
         let marker = trial.doc.marker;
         build_past(&mut trial, id);
         let alone = trial.model.last_recomputed;
         let now = kept_pieces(&trial, id);
-        trial.doc_mut().marker = marker;
-        kept_by_material = kept_names_by_material(s, &model_before, &old, &edited, now, names_given);
-        if let NamesByProfile::Move { names, requests, gone } = &kept_by_material {
-            let doc = trial.doc_mut();
-            // As for the bodies of profiles above.
-            doc.reserved_body_names.extend(gone.iter().cloned());
-            if let Some(slot) = doc.feature_mut(id) {
+        kept_by_material = kept_names_by_material(s, &trial, &model_before, &old, now, names_given);
+        let shown = !old.suppressed && marker.is_none_or(|marker| trial.doc.marker.is_some_and(|past| marker >= past));
+        let doc = trial.doc_mut();
+        doc.marker = marker;
+        if let Some(slot) = doc.feature_mut(id) {
+            slot.suppressed = old.suppressed;
+            if let NamesByProfile::Move { names, requests, .. } = &kept_by_material {
                 slot.kept_names.clone_from(names);
                 slot.requested_kept_names.clone_from(requests);
             }
-        } else {
-            // Its names stay, so the evaluation below takes this result.
+        }
+        if let NamesByProfile::Move { gone, .. } = &kept_by_material {
+            // As for the bodies of profiles above.
+            doc.reserved_body_names.extend(gone.iter().cloned());
+        } else if shown {
+            // Its names stay, so the evaluation below takes this result instead of building it.
             built_alone += alone;
         }
     }
