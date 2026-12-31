@@ -14249,6 +14249,8 @@ pub fn open_holes_ordered(
 
 /// What stands up on `body`'s face `c` (the kernel's [`solidcore::blend::carried_face::raised`]),
 /// but not what the edge `picked` runs round: the faces and edges indexed by `order`.
+/// `down_to_the_face`: whether a bore that ends on the face or just below it is among the bores too, for
+/// a chamfer; a round's finished body is read for those instead ([`lost_beside`]).
 ///
 /// # Errors
 /// [`Error::Argument`] for an index past the faces or the edges; the kernel's refusals; those of
@@ -14258,6 +14260,7 @@ pub fn raised_ordered(
     order: &crate::Order,
     c: &CarriedFace,
     picked: usize,
+    down_to_the_face: bool,
 ) -> Result<Raised> {
     let (copy, mapped) = body.copy_with_order(order)?;
     with_body("raised", &copy, |k, b| {
@@ -14265,7 +14268,7 @@ pub fn raised_ordered(
             return Ok(Err(Error::Argument));
         };
         let carried = kernel_carried_face(c, face);
-        let raised = solidcore::blend::carried_face::raised(k, b, &carried, e)?;
+        let raised = solidcore::blend::carried_face::raised(k, b, &carried, e, down_to_the_face)?;
         let faces: Option<Vec<usize>> = raised
             .faces
             .iter()

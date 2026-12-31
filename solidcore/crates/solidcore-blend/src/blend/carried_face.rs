@@ -20,6 +20,7 @@
 //! square to the edge ([`squared`]). The directions are evaluated at the edge's middle ([`outward`]); the
 //! squareness is compared at [`SQUARE`].
 
+use crate::blend::band_islands::in_closed_space;
 use crate::blend::chamfer_side::outward;
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::eval::Frame;
@@ -919,7 +920,8 @@ struct Mouth {
 }
 
 /// How far below the face, as a share of the round's reach, a bore must run to count as one of the
-/// part's holes there and not as a pocket in what stands on the face.
+/// part's holes there whatever the blend. One in what stands on the face that ends higher is looked for
+/// above the face ([`first_end`]).
 const BORE_BELOW: f64 = 1e-3;
 
 /// How far aside, as a share of that depth, a hole's middle may move over the lower half of it and
@@ -1175,13 +1177,30 @@ pub fn run_on_in_plane(k: &Kernel, b: &mut Brep, c: &CarriedFace) -> Result<Vec<
 /// that covers a pin fills the space above it too: the material kept over the face's outline is
 /// kept over the pin's foot as well. Not over a bore that runs down through the pin past the face
 /// ([`BORE_BELOW`]): that is a hole in the face as any other, and stays open. One that ends higher
-/// is a pocket in the pin, covered where the round covers its mouth. Nothing where a hole in the face
-/// runs at an angle to it ([`BORE_ASIDE`]): the opening straight over it would leave out some of
-/// the round. And the bores that open on the face itself, those at an angle left out.
+/// is a pocket in the pin, covered where the round covers its mouth.
+///
+/// With `down_to_the_face`, for a blend that no other step keeps a pin's bores open in (a chamfer),
+/// a bore that reaches the face is open however little of it lies below: covered, that would be a
+/// closed space in the part (solidcraft#39830). The bores are then read just above the face, each as wide
+/// as it leaves it. A space closed inside the pin (a hollow boss with a lid) is no bore: it stays closed
+/// under the blend. Without, for a round, the finished body is read for the bores it lost, and the round
+/// made again with them kept (solidcraft#38840).
+///
+/// Nothing where a hole beside the pins runs at an angle to the face ([`BORE_ASIDE`]), or one in a pin
+/// does both below the face and above it: the opening straight over it would leave out some of the
+/// round. One that only steps aside below the face runs square where the round covers it. A bore at an
+/// angle that ends above [`BORE_BELOW`] is covered, and its end below the face stays as a closed space.
+/// And the bores that open on the face itself, those at an angle left out.
 ///
 /// # Errors
 /// Those of [`face_get_boundary_loops`], [`is_concave_edge`] and [`plane_section_regions`].
-pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Result<Raised> {
+pub fn raised(
+    k: &Kernel,
+    b: &mut Brep,
+    c: &CarriedFace,
+    picked: EdgeId,
+    down_to_the_face: bool,
+) -> Result<Raised> {
     let up = c.along.cross(c.across);
     let faces = run_on_in_plane(k, b, c)?;
     let mut out = Raised {
@@ -1290,8 +1309,25 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
         let regions = section_at(depth)?;
         Ok(regions.into_iter().flat_map(|r| r.holes).collect())
     };
+    // A hole at an angle to the face, in a foot or beside it, moves aside on its way: each hole
+    // `depth` below the face (above it where that is negative), and whether it runs square to the
+    // face over the further half of that.
+    let holes_down_to = |depth: f64| -> Result<Vec<(Loop2, bool)>> {
+        let (deep, half) = (holes_at(depth)?, holes_at(0.5 * depth)?);
+        let still = |a: &Loop2, b: &Loop2| {
+            let (a, b) = (middle(a), middle(b));
+            crate::math::det::hypot(a.x - b.x, a.y - b.y) <= BORE_ASIDE * depth.abs()
+        };
+        Ok(deep
+            .into_iter()
+            .map(|hole| {
+                let square = half.iter().any(|o| still(&hole, o));
+                (hole, square)
+            })
+            .collect())
+    };
     let depth = c.reach * BORE_BELOW;
-    let (deep, half) = (holes_at(depth)?, holes_at(0.5 * depth)?);
+    let deep = holes_down_to(depth)?;
     // most of its corners: one may lie within a sampled outline's own error of the foot
     let in_a_foot = |hole: &Loop2| {
         feet.iter().any(|foot| {
@@ -1303,14 +1339,30 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
             2 * held > hole.segs.len()
         })
     };
-    // A hole at an angle to the face, in a foot or beside it, moves aside on its way down. The
-    // opening straight over it is not the hole's, so nothing here is taken as standing on the face.
-    let still = |a: &Loop2, b: &Loop2, depth: f64| {
-        let (a, b) = (middle(a), middle(b));
-        crate::math::det::hypot(a.x - b.x, a.y - b.y) <= BORE_ASIDE * depth
+    // What stands on the face, halfway up to the first end or change of anything in it: there each
+    // bore that reaches the face is as it leaves it. Where that cannot be read, the holes below.
+    let slanted_below = deep.iter().any(|(hole, square)| !square && in_a_foot(hole));
+    let above = if !feet.is_empty() && (down_to_the_face || slanted_below) {
+        let read = first_end(k, b, c, &feet, [4.0 * tol, depth]).and_then(|end| {
+            let high = 0.5 * end.unwrap_or(depth);
+            Ok((high, holes_down_to(-high)?))
+        });
+        crate::error::ignored(read)?
+    } else {
+        None
     };
-    let square = |hole: &Loop2| half.iter().any(|o| still(hole, o, depth));
-    if !feet.is_empty() && !deep.iter().all(square) {
+    let (high, above) = above
+        .as_ref()
+        .map_or((-depth, &deep), |(high, holes)| (*high, holes));
+    // The opening straight over a hole at an angle is not the hole's, so nothing here is taken as
+    // standing on the face.
+    let slanted_beside = deep
+        .iter()
+        .any(|(hole, square)| !square && !in_a_foot(hole));
+    let slanted_above = above
+        .iter()
+        .any(|(hole, square)| !square && in_a_foot(hole));
+    if !feet.is_empty() && (slanted_beside || (slanted_below && slanted_above)) {
         return Ok(Raised {
             faces,
             unopened: !out.lids.is_empty(),
@@ -1325,10 +1377,10 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
     // Under the mouths the holes are read less far down, by their own size: they may be shallow, or
     // run through a thin lip, however large the part is.
     let shallow = mouth_depth(&mouths, contact, tol).min(depth);
-    let (under_mouths, halfway) = if mouths.is_empty() || shallow >= depth {
-        (deep.clone(), half.clone())
+    let under_mouths = if mouths.is_empty() || shallow >= depth {
+        deep.clone()
     } else {
-        (holes_at(shallow)?, holes_at(0.5 * shallow)?)
+        holes_down_to(shallow)?
     };
     let mut leaning_lids: BTreeMap<usize, Vec<Region2>> = BTreeMap::new();
     for (at, beside) in mouths.iter().enumerate() {
@@ -1340,6 +1392,7 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
         } = beside;
         if falls.len() < rim.len() {
             // what can't be read of the part above the face is not known to cover the hole
+            let under: Vec<Loop2> = under_mouths.iter().map(|(hole, _)| hole.clone()).collect();
             let above = section_at(-shallow).ok();
             let open = match above {
                 Some(above) => {
@@ -1348,7 +1401,7 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
                         // its rim is a circle only within `oval`
                         Some(hole) => {
                             let near = tol + hole.oval;
-                            beside_a_foot(k, b, beside, &under_mouths, &above, near)?
+                            beside_a_foot(k, b, beside, &under, &above, near)?
                         }
                         None => None,
                     };
@@ -1373,7 +1426,7 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
                         out.aside_feet.extend(feet);
                         continue;
                     }
-                    open_beside_a_foot(k, b, beside, &under_mouths, &above, tol)?
+                    open_beside_a_foot(k, b, beside, &under, &above, tol)?
                 }
                 None => None,
             };
@@ -1381,9 +1434,9 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
             out.open.extend(open.into_iter().flatten());
             continue;
         }
-        let mut under = under_mouths.iter().filter(|h| {
-            halfway.iter().any(|o| still(h, o, shallow)) && mouth.holds(middle(h)) == Some(true)
-        });
+        let mut under = under_mouths
+            .iter()
+            .filter(|(h, square)| *square && mouth.holds(middle(h)) == Some(true));
         // the axis tells a small lean however shallow the hole is, up to the angle `still` lets by
         // over half the depth
         let leans = hole_axis(k, b, piece, rim)?.filter(|a| {
@@ -1400,7 +1453,7 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
         }
         let column = match (under.next(), under.next()) {
             (None, _) => None,
-            (Some(hole), None) if same_outline(mouth, hole, tol) => Some(hole.reversed()),
+            (Some((hole, _)), None) if same_outline(mouth, hole, tol) => Some(hole.reversed()),
             // wider or narrower at its mouth than further down, or more than one hole under it
             _ => mouth_outline(k, b, piece, rim, tol)?,
         };
@@ -1410,16 +1463,25 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
             holes: Vec::new(),
         }));
     }
-    for hole in deep {
-        if in_a_foot(&hole) {
+    for (hole, square) in if down_to_the_face { above } else { &deep } {
+        if *square && in_a_foot(hole) {
+            let at = middle(hole);
+            let at = c.origin + c.along * at.x + c.across * at.y + up * high;
+            if down_to_the_face && in_closed_space(k, b, at)? {
+                continue;
+            }
             out.bores.push(Region2 {
                 outer: hole.reversed(),
                 holes: Vec::new(),
             });
+        }
+    }
+    for (hole, square) in deep {
+        if in_a_foot(&hole) {
             continue;
         }
         let at = middle(&hole);
-        if square(&hole) && mouths.iter().any(|m| m.outline.holds(at) == Some(true)) {
+        if square && mouths.iter().any(|m| m.outline.holds(at) == Some(true)) {
             out.open_wider.push(Region2 {
                 outer: widened(&hole.reversed(), FOOT_SAMPLES),
                 holes: Vec::new(),
@@ -1449,6 +1511,74 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
         });
     }
     Ok(out)
+}
+
+/// How far above the face of `c`, over one of its `feet`, the first place lies where what stands there
+/// or a bore in it ends or changes: the lowest of the body's vertices there and of its edges that lie
+/// wholly above the face, each read at [`FOOT_SAMPLES`] steps (a slanted top's edge has its vertex
+/// anywhere along it). Only one higher than `within[0]` and no higher than `within[1]`; `None`
+/// without one. Sections at half and at a quarter of that height cross each bore that reaches the
+/// face; they lie clear of the face itself where `within[0]` is four times the tolerance they are
+/// taken with.
+///
+/// # Errors
+/// A vertex or an edge the body does not have.
+fn first_end(
+    k: &Kernel,
+    b: &Brep,
+    c: &CarriedFace,
+    feet: &[Loop2],
+    within: [f64; 2],
+) -> Result<Option<f64>> {
+    if feet.is_empty() {
+        return Ok(None);
+    }
+    let up = c.along.cross(c.across);
+    let height = |p: Point3| (p - c.origin).dot(up);
+    // the nearer to the face of `first` and `p`, where `p` counts
+    let nearer = |first: Option<f64>, p: Point3| -> Option<f64> {
+        let high = height(p);
+        let looked_for = high > within[0] && high <= within[1];
+        if !looked_for || first.is_some_and(|f| f <= high) {
+            return first;
+        }
+        let d = p - c.origin;
+        let at = Point2::new(d.dot(c.along), d.dot(c.across));
+        if feet.iter().any(|foot| foot.holds(at) == Some(true)) {
+            Some(high)
+        } else {
+            first
+        }
+    };
+    let mut first: Option<f64> = None;
+    for &v in b.vertex_list() {
+        first = nearer(first, vertex::point(b, v)?);
+    }
+    for &e in b.edge_list() {
+        let Some(curve) = edge::curve(b, e)? else {
+            continue;
+        };
+        let span = edge::interval(b, e)?;
+        let mut on_edge = first;
+        let mut wholly_above = true;
+        for i in 0..=FOOT_SAMPLES {
+            #[allow(clippy::cast_precision_loss)]
+            let t = i as f64 / FOOT_SAMPLES as f64;
+            // A bore's own seam runs up through the face and ends nowhere on the way. An edge that
+            // cannot be evaluated is left out.
+            match curve.evaluate_point(k, span.evaluate(t)) {
+                Ok(p) if height(p) > within[0] => on_edge = nearer(on_edge, p),
+                _ => {
+                    wholly_above = false;
+                    break;
+                }
+            }
+        }
+        if wholly_above {
+            first = on_edge;
+        }
+    }
+    Ok(first)
 }
 
 /// The openings over `mouth`, a hole whose mouth what stands beside it covers in part: the holes
