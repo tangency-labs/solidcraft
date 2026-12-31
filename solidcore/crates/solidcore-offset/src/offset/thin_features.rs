@@ -62,7 +62,7 @@ use std::collections::BTreeSet;
 use crate::blend::feature_executive::{defeature_and_rebuild, remove_patch_rims, RebuildBrepType};
 use crate::boolean::api_brep::{boolean_difference, boolean_union};
 use crate::error::offset::OffsetFailure;
-use crate::error::{ignored, Reason, Result, SolidError};
+use crate::error::{Reason, Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
@@ -1584,14 +1584,15 @@ pub fn shell_brep_noted(
         return first;
     }
     // (a sheet given a wall is no shell: its caller has its own ways where this one is refused)
-    if !is_closed_manifold(b)? {
+    if asked(is_closed_manifold(b))? != Some(true) {
         return first;
     }
-    let Some(finer) = ignored(finer_tangency(b))?.flatten() else {
+    let Some(finer) = asked(finer_tangency(b))?.flatten() else {
         return first;
     };
     if let Ok((made, _)) = &first {
-        if stands(k, made)? {
+        // (where the check can't be made, the shell stays as it is)
+        if stands(k, made)? != Some(false) {
             return first;
         }
     }
@@ -1600,20 +1601,36 @@ pub fn shell_brep_noted(
     k.smooth_angle.set(before);
     match again {
         Err(e) if e.is_cancelled() => Err(e),
-        Ok(made) if stands(k, &made.0)? => Ok(made),
+        Ok(made) if stands(k, &made.0)? == Some(true) => Ok(made),
         _ => first,
     }
 }
 
-/// Whether `made` passes the validity check.
+/// Whether `made` passes the validity check; `None` where the check can't be made.
 ///
 /// # Errors
 ///
-/// A cancellation, or an unported step, of the copy and the check.
-fn stands(k: &mut Kernel, made: &Brep) -> Result<bool> {
-    let mut copy = made.clone_standing_for_self()?;
-    let checked = ignored(standing(k, &mut copy))?;
-    Ok(checked.is_some_and(|s| s.check.failures().next().is_none()))
+/// A cancellation.
+fn stands(k: &mut Kernel, made: &Brep) -> Result<Option<bool>> {
+    let Some(mut copy) = asked(made.clone_standing_for_self())? else {
+        return Ok(None);
+    };
+    let checked = asked(standing(k, &mut copy))?;
+    Ok(checked.map(|s| s.check.failures().next().is_none()))
+}
+
+/// The answer to a question about a shell whose result stands without it: `None` where it can't be
+/// answered, for a step not ported too.
+///
+/// # Errors
+///
+/// A cancellation, and a preparation request.
+fn asked<T>(answer: Result<T>) -> Result<Option<T>> {
+    match answer {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if e.is_cancelled() || matches!(e, SolidError::PreparationRequired { .. }) => Err(e),
+        Err(_) => Ok(None),
+    }
 }
 
 /// [`shell_brep_noted`]'s one try, with faces counted as smooth as the kernel says.
