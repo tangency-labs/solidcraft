@@ -1825,6 +1825,7 @@ impl SavedModel {
                 },
                 first_box_pick: false,
                 exact_box_pick: false,
+                building: None,
                 frame_bodies: Default::default(),
                 fingerprint_texts: Default::default(),
                 dogbones: Default::default(),
