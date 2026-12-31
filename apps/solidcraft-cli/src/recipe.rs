@@ -6,12 +6,16 @@
 use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 
-fn plane_param(pl: &Value) -> Value {
+/// The plane of feature `f`. Its origin's parts may be expressions, so only their count is checked here.
+fn plane_param(f: &Value) -> Result<Value, String> {
+    let pl = f.get("plane").unwrap_or(&Value::Null);
     let r = pl.get("ref").and_then(Value::as_str).unwrap_or("");
-    let origin_zero = match pl.get("origin") {
-        None | Some(Value::Null) => true,
-        Some(origin) => origin.as_array().is_some_and(|o| o.iter().all(|x| x.as_f64().is_some_and(|x| x.abs() < 1e-12))),
+    let origin = match pl.get("origin") {
+        None | Some(Value::Null) => json!([0, 0, 0]),
+        Some(origin) if origin.as_array().is_some_and(|o| o.len() == 3) => origin.clone(),
+        Some(_) => return Err(bad(f, "origin", "three values")),
     };
+    let origin_zero = origin.as_array().is_some_and(|o| o.iter().all(|x| x.as_f64().is_some_and(|x| x.abs() < 1e-12)));
     let std = match r.to_ascii_uppercase().as_str() {
         "XY" => Some(([1.0, 0.0, 0.0], [0.0, 1.0, 0.0])),
         "XZ" => Some(([1.0, 0.0, 0.0], [0.0, 0.0, -1.0])),
@@ -21,10 +25,10 @@ fn plane_param(pl: &Value) -> Value {
     let axes_match = |k: &str, want: [f64; 3]| {
         pl.get(k).and_then(Value::as_array).is_some_and(|a| a.iter().zip(want).all(|(x, w)| (x.as_f64().unwrap_or(f64::NAN) - w).abs() < 1e-9))
     };
-    match std {
+    Ok(match std {
         Some((x, y)) if origin_zero && axes_match("x_dir", x) && axes_match("y_dir", y) => json!(r.to_ascii_uppercase()),
-        _ => json!({"origin": pl.get("origin").cloned().unwrap_or(json!([0, 0, 0])), "x_dir": pl.get("x_dir"), "y_dir": pl.get("y_dir")}),
-    }
+        _ => json!({"origin": origin, "x_dir": pl.get("x_dir"), "y_dir": pl.get("y_dir")}),
+    })
 }
 
 /// A point argument: the shared reference if any, else the coordinates.
@@ -63,7 +67,7 @@ fn op(f: &Value) -> Value {
 }
 
 fn sketch_cmds(f: &Value, out: &mut Vec<Value>) -> Result<(), String> {
-    let mut p = json!({"plane": plane_param(f.get("plane").unwrap_or(&Value::Null))});
+    let mut p = json!({"plane": plane_param(f)?});
     if let Some(n) = f.get("name") {
         p["name"] = n.clone();
     }

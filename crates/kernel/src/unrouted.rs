@@ -1267,7 +1267,8 @@ mod tests {
     }
 
     /// The operations made of routed ones refuse the same on another kernel's bodies as on
-    /// solidcore's, in the same words; where the kernel itself fails, its name is put before them.
+    /// solidcore's, in the same words, also where the kernel itself fails: a design's own kernel is
+    /// not named before each of them. The log names it, and so do a problem report and a crash report.
     #[cfg(feature = "backend-loopback")]
     #[test]
     fn operations_made_of_routed_ones_refuse_the_same_on_another_kernel() {
@@ -1276,14 +1277,7 @@ mod tests {
         assert!(want.iter().all(|w| w != "made"), "{want:?}");
         let work = crate::held_kernel::WorkKernel::only(std::sync::Arc::new(LoopbackKernel));
         let got = work.run(|| refused_of_routed(hold));
-        assert_eq!(got.len(), want.len());
-        for (got, want) in got.iter().zip(&want) {
-            if want.starts_with("invalid input") {
-                assert_eq!(got, want);
-            } else {
-                assert!(got.contains("the kernel loopback failed") && got.contains(want.as_str()), "{got:?}, not {want:?}");
-            }
-        }
+        assert_eq!(got, want);
     }
 
     /// Outside work on one kernel a mesh body can stand beside a body another kernel holds: the

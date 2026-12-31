@@ -2229,6 +2229,9 @@ pub enum RoomReason {
     BallDoesNotFit,
     /// The requested chamfer has both feet but cannot be expressed by the two offsets.
     ChamferOffsetsUnavailable,
+    /// No offset from the round face beside its edge holds the chamfer, though each face, carried on,
+    /// is far enough across for it: a larger one can have offsets again, past that face.
+    TooLargeForRoundFace,
     /// A contact line leaves the face it rolls on.
     RailLeavesFace,
     /// The blends take the whole of a face they roll on.
@@ -2303,6 +2306,9 @@ impl RoomReason {
         match self {
             RoomReason::BallDoesNotFit => "the rolling ball does not fit a face it rolls on",
             RoomReason::ChamferOffsetsUnavailable => "the offsets cannot hold the requested chamfer",
+            RoomReason::TooLargeForRoundFace => {
+                "it is too large for the round face beside the edge"
+            }
             RoomReason::RailLeavesFace => "a contact line leaves the face it rolls on",
             RoomReason::FaceConsumed => "the blends take the whole of a face they roll on",
             RoomReason::BandsOverlap => {
