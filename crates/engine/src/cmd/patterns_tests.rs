@@ -395,6 +395,19 @@ fn mirror_preview_distinguishes_a_touch_from_a_crossing_in_either_pick_order() {
     assert_eq!(contact(&["Whole", "Half"]), Some(MirrorContact::Crossing));
 }
 
+/// The plane touches only the vertical edge through the box's corner. Translating
+/// them together must not turn the small Y component into a millimetre of overlap.
+#[test]
+fn mirror_tilted_plane_touches_the_same_edge_far_from_the_origin() {
+    for y in [0, 1_000_000] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"corner":[0,y,0],"body_name":"Block"}));
+        let plane = json!({"origin":[0,y,0],"normal":[1,0.000001,0]});
+        let contact = s.mirror_contact(&json!({"bodies":["Block"],"plane":plane})).unwrap();
+        assert_eq!(contact, Some(super::MirrorContact::Touching), "box and plane at y = {y}");
+    }
+}
+
 /// #31221: the Mirror dialog's Join or New Body guess reads the plane as the Mirror builds it. In
 /// an inch design with `w` at 0.2 in, a plane at z `1 - w` is at 20.32 mm, through a block 25 mm
 /// tall: the copy meets it. Read in millimetres it was at -4.08 mm, below the block, apart.
@@ -15495,6 +15508,36 @@ fn a_pattern_of_a_component_pattern_refuses_skips_for_what_they_are() {
     assert_eq!(placed["occurrences"].as_array().map(Vec::len), Some(6), "two pins turned three times: {placed}");
 }
 
+/// Editing a pattern of components, or of a component pattern, refuses copies to leave out as
+/// making one does. It answered ok, kept the numbers and still placed every copy.
+#[test]
+fn an_edit_refuses_skips_in_a_pattern_of_components() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Pin"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 10, "center": [10, 0, 5], "body_name": "PinBody"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"components": ["Pin"], "dir1": [1, 0, 0], "count1": 4, "spacing1": 10, "name": "Row"}));
+    run(&mut s, "solid.pattern.circular", json!({"features": ["Row"], "axis": "Z", "count": 3, "name": "Ring"}));
+    for (feature, pattern) in [("Row", json!({"skip": [3]})), ("Row", json!({"count1": 5, "skip": [2]})), ("Ring", json!({"skip": [2]}))] {
+        let error =
+            reject_pattern_without_changing_design(&mut s, "timeline.edit", &json!({"feature": feature, "set": {"pattern": pattern.clone()}}));
+        assert!(error.contains("skipping instances is available for features and bodies"), "{feature} {pattern}: {error}");
+    }
+    // Other edits go through, an empty list too.
+    run(&mut s, "timeline.edit", json!({"feature": "Row", "set": {"pattern": {"skip": [], "count1": 3}}}));
+    assert_eq!(s.doc.occurrences.len(), 9, "three pins turned twice");
+
+    // A design saved with such numbers: they do nothing, and what else it holds can be edited.
+    let row = s.doc.features.iter().position(|f| f.name == "Row").unwrap();
+    let mut kind = serde_json::to_value(&s.doc.features[row].kind).unwrap();
+    kind["pattern"]["skip"] = json!([3]);
+    s.doc_mut().features[row].kind = serde_json::from_value(kind).unwrap();
+    run(&mut s, "timeline.edit", json!({"feature": "Row", "set": {"pattern": {"spacing1": 12}}}));
+    let pattern = json!({"skip": [2]});
+    reject_pattern_without_changing_design(&mut s, "timeline.edit", &json!({"feature": "Row", "set": {"pattern": pattern}}));
+    run(&mut s, "timeline.edit", json!({"feature": "Row", "set": {"pattern": {"skip": []}}}));
+}
+
 #[test]
 fn chained_component_pattern_validates_inputs_and_cross_component_frames() {
     let mut s = Session::default();
@@ -16092,7 +16135,16 @@ mod combine_placement_reads {
                 "`{from}` was one of several placements of a part. Combining it made it independent: a copy at its placement, `{to}`, unlinked from the part. The other placements keep their link and places."
             );
             let id = s.doc_mut().new_object_id()?;
-            s.doc_mut().notes.push(solidcraft_doc::notes::Note { id, anchor: *anchor, text, hidden: false, component: 0, plane: None, color: None });
+            s.doc_mut().notes.push(solidcraft_doc::notes::Note {
+                id,
+                anchor: *anchor,
+                text,
+                hidden: false,
+                component: 0,
+                plane: None,
+                color: None,
+                requirement: false,
+            });
         }
         Ok((target, tools, done))
     }

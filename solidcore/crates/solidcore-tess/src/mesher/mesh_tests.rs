@@ -1879,6 +1879,65 @@ fn a_slit_inside_a_face_needs_its_triangles() {
     }
 }
 
+/// The straight generators add no sag. Each pair of matching rim segments bounds
+/// one quadrilateral, hence two wall triangles regardless of the pin's length.
+#[test]
+fn chord_only_cylinder_joins_matching_rims_without_axial_rows() {
+    let faces = FaceModes { planar: PlanarFaces::Compact, curved: CurvedFaces::Chord };
+    let spec = MeshSpec::chord(0.01);
+    let radius = 2.2;
+    for height in [5.0_f64, 20.0, 50.0, 100.0] {
+        let b = record(&make_cylinder([0.0; 3], radius, height).expect("pin"));
+        let size = (height * height + 8.0 * radius * radius).sqrt();
+        let (plan, _) = crate::mesh_with_planar(&b, &spec, faces, size, None).expect("chord");
+        let (w, refused) = plan.welded().expect("welded");
+        assert!(refused.is_empty(), "{refused:?}");
+        assert_closed(&w, "pin");
+        let rim = w.positions.iter().filter(|p| p.z == 0.0).count();
+        let mut walls = 0;
+        for (t, &f) in w.triangles.iter().zip(&w.tri_face) {
+            if !matches!(b.faces[f as usize].surface, brep::Surface::Cylinder { .. }) {
+                continue;
+            }
+            walls += 1;
+            let [a, b, c] = t.map(|i| {
+                let p = w.positions[i as usize];
+                [p.x, p.y, 0.0]
+            });
+            // A strip projects onto its rim chord. Its nearest point to the axis
+            // sets the largest inward deviation, and its farthest is a corner.
+            let nearest = segment_distance(a, b).min(segment_distance(b, c)).min(segment_distance(c, a));
+            assert!(radius - nearest <= spec.chord);
+            assert!(norm(a).max(norm(b)).max(norm(c)) - radius <= spec.chord);
+        }
+        assert_eq!(walls, 2 * rim, "pin height {height}");
+    }
+}
+
+#[test]
+fn chord_only_cylinder_respects_requested_side_lengths() {
+    let b = record(&make_cylinder([0.0; 3], 2.2, 5.0).expect("pin"));
+    let faces = FaceModes { planar: PlanarFaces::Compact, curved: CurvedFaces::Chord };
+    let size = (5.0_f64 * 5.0 + 2.0 * 4.4 * 4.4).sqrt();
+    let limit = 0.5;
+    let field = |_: P| limit;
+    let spec = MeshSpec::chord(0.01);
+    for (spec, local) in [(MeshSpec { size: Some(limit), ..spec }, false), (spec, true)] {
+        let (plan, _) = crate::mesh_with_planar(&b, &spec, faces, size, if local { Some(&field) } else { None }).expect("sized");
+        let (w, refused) = plan.welded().expect("welded");
+        assert!(refused.is_empty());
+        assert_closed(&w, "sized pin");
+        for (t, &f) in w.triangles.iter().zip(&w.tri_face) {
+            if matches!(b.faces[f as usize].surface, brep::Surface::Cylinder { .. }) {
+                let [a, b, c] = t.map(|i| w.positions[i as usize]);
+                for (p, q) in [(a, b), (b, c), (c, a)] {
+                    assert!(length(sub(p, q)) <= 1.5 * limit);
+                }
+            }
+        }
+    }
+}
+
 /// #25950: `CurvedFaces::Chord` meshes a curved face to the chord alone. A sheet 0.75 mm thick
 /// bent about 10 degrees at radius 600, 90 long (the reporter's roof sheet, smaller): its long
 /// planar sides are strips 0.75 wide, sharp triangles on boundary nodes alone, which make the
