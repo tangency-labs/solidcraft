@@ -41,8 +41,7 @@ const SHADER: &str = concat!(
     include_str!("hdr_stub.wgsl")
 );
 pub(super) const LIGHT_CAP: usize = 16;
-pub(super) const TRIANGLE_BYTES: u64 = 144;
-pub(super) const NODE_BYTES: u64 = 32;
+use super::geometry_admission::{NODE_BYTES, TRIANGLE_BYTES};
 
 #[derive(Clone, Copy)]
 pub(super) enum Light {
@@ -390,12 +389,15 @@ impl Device {
         let mut limits = wgpu::Limits::downlevel_defaults();
         limits.max_storage_buffers_per_shader_stage = preferred.min(adapter.limits().max_storage_buffers_per_shader_stage).max(minimum);
         if tiled_final {
-            // Request a larger binding envelope only on the experimental Final
-            // device; this request does not allocate or relax job admission.
+            // Request only what can be used within the existing work lease.
             let supported = adapter.limits();
-            let binding = supported.max_storage_buffer_binding_size.min(supported.max_buffer_size).min(256 << 20);
-            limits.max_storage_buffer_binding_size = limits.max_storage_buffer_binding_size.max(binding);
-            limits.max_buffer_size = limits.max_buffer_size.max(binding);
+            let (buffer, storage) = super::geometry_admission::final_device_limits(
+                limits.max_buffer_size,
+                supported.max_buffer_size,
+                supported.max_storage_buffer_binding_size.min(super::film::TILED_WORK_LIMIT),
+            );
+            limits.max_buffer_size = buffer;
+            limits.max_storage_buffer_binding_size = storage;
         }
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("SolidCraft experimental wavefront"),
@@ -424,6 +426,10 @@ impl Device {
     pub(super) fn geometry_binding_limit(&self) -> u64 {
         let limits = self.device.limits();
         limits.max_buffer_size.min(limits.max_storage_buffer_binding_size)
+    }
+    // Geometry negotiation must not expand the qualified texture or HDR domains.
+    pub(super) fn map_binding_limit(&self) -> u64 {
+        self.geometry_binding_limit().min(256 << 20)
     }
     // Diagnostic-only dispatch through the same packed geometry, BVH and trace
     // function as the image executor. Does not dispatch shade or make a film.
@@ -670,6 +676,17 @@ fn tiled_failure_pixel(index: usize, region: [u32; 4]) -> String {
     )
 }
 
+// A driver call is synchronous. Stop before starting the next one.
+fn compile_stages<T>(cancel: &super::CancelToken, mut compile: impl FnMut(&'static str) -> T) -> Result<[T; 5]> {
+    let mut pipe = |name| -> Result<T> {
+        cancel.check()?;
+        Ok(compile(name))
+    };
+    let stages = [pipe("primary")?, pipe("intersect")?, pipe("shade")?, pipe("shadow")?, pipe("accumulate")?];
+    cancel.check()?;
+    Ok(stages)
+}
+
 impl Run {
     pub(super) fn new(
         gpu: Arc<Device>,
@@ -684,6 +701,7 @@ impl Run {
         adaptive: Option<Arc<[u8]>>,
         aging: bool,
         hdr_data: Option<Vec<u8>>,
+        cancel: &super::CancelToken,
     ) -> Result<Self> {
         gpu.ensure_available()?;
         let device = &gpu.device;
@@ -794,6 +812,7 @@ impl Run {
             inactive.push_str(include_str!("aging_wavefront.wgsl"));
             std::borrow::Cow::Owned(inactive)
         };
+        cancel.check()?;
         let allocation = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module =
@@ -856,12 +875,10 @@ impl Run {
                 cache: None,
             })
         };
-        let primary = pipe("primary");
-        let intersect = pipe("intersect");
-        let shade = pipe("shade");
-        let shadow = pipe("shadow");
-        let sum = pipe("accumulate");
+        let stages = compile_stages(cancel, pipe);
+        // Always drain both scopes. Preserve allocation errors even on cancellation.
         finish_setup_scopes(validation, allocation)?;
+        let [primary, intersect, shade, shadow, sum] = stages?;
         Ok(Self {
             gpu,
             params,
@@ -999,6 +1016,29 @@ impl Run {
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    #[test]
+    fn pipeline_cancellation_stops_before_the_next_stage() {
+        for stop in 0..=5 {
+            let cancel = super::super::CancelToken::default();
+            let mut calls = 0;
+            if stop == 0 {
+                cancel.cancel();
+            }
+            let err = compile_stages(&cancel, |_| {
+                calls += 1;
+                if calls == stop {
+                    cancel.cancel();
+                }
+            })
+            .unwrap_err();
+            assert_eq!(calls, stop);
+            assert_eq!(super::super::core_setup_error(err).code, solidcraft_render::job::ErrorCode::Cancelled);
+        }
+        let stages = compile_stages(&super::super::CancelToken::default(), |entry| entry).unwrap();
+        assert_eq!(stages, ["primary", "intersect", "shade", "shadow", "accumulate"]);
+    }
+
     fn tri(i: u32) -> Triangle {
         let x = (i / 3) as f32;
         Triangle {

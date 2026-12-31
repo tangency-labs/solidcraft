@@ -217,3 +217,40 @@ restarts. Nothing is drawn halfway.
 
 `shaders@0.2` is a superset of `shaders@0.1`: backgrounds work the same under it, and 0.1
 plugins keep working unchanged. While it is 0.x, a later minor version may change it, and SolidCraft then asks you to update the plugin rather than drawing it wrongly.
+
+### Initial panel data
+
+A manifest panel may declare `"on_show": "refresh"` with the required
+`panel-on-show@0.1` capability (shown during installation). The entry must exist
+and be a read-only command. Hosts without this capability refuse the package
+before running code.
+
+The host invokes the entry when the panel first opens, and again after it has
+been closed and reopened. No button press is needed. It runs only for a plugin
+the user has approved. If something else changes while it runs, its answer is
+dropped and it runs again. The input is
+`{"panel":"<panel id>"}`. The entry follows panel listener restrictions: it may
+run permitted read commands and call `ui.set-data` for that panel only. It cannot
+edit the design, clear data, or change panel visibility. Each invocation has its
+own bounded listener budget. An error appears in the panel and leaves it open.
+Existing panels without `on_show` retain their behaviour.
+
+## Reading the view
+
+`view.camera {}` is a read command available to MCP and plugin entries. It returns
+`camera` (the complete existing camera state), `eye`, `target`, and `up` as world-space
+three-number arrays, and `projection` (`orthographic` or `perspective`). The camera
+contains distance, field of view in radians, yaw, pitch, roll, the world up axis,
+and any design view frame. In a headless session without a camera, it reports the home view.
+
+A panel can request `view@0.1` and declare
+`"listeners": [{"entry": "refresh", "on": ["view.changed"]}]` in `runtime`.
+The capability appears in installation review. Older hosts refuse it through the
+usual unsupported-capability message. The listener entry must have `effect: "read"`;
+it can query `view.camera` and update its own panel data, but cannot edit or write files.
+View changes settle for 100 ms before delivery. Only open panels or workspaces
+receive these events. One worker runs at a time, with changes during that call
+folded into one pending notification. A listener failure stays in its own diagnostics
+and never cancels camera navigation. Existing design listeners keep their subscriptions.
+Design and linked-file notifications keep their own delivery deadline and publish
+independently of camera movement. Settled view notifications run in a separate call.
