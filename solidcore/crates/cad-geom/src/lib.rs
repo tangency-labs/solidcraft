@@ -124,6 +124,7 @@ pub mod moved_end;
 pub mod moved_profile;
 pub mod narrow_bump;
 pub mod near_points;
+pub mod normal_frames;
 pub mod normal_tail;
 pub mod numbered;
 pub mod offset_ends;

@@ -1030,7 +1030,12 @@ fn pick_boxes_open_under_the_control_that_shows_them() {
         d.op_auto.manual = true;
         super::targets::set_input(&mut d.inputs, &mut d.active, &mut d.extra, 1);
     };
-    let cases: [(&str, &str, &str, Set); 17] = [
+    let square_to_faces: Set = |d| {
+        if let Kind::Sweep { opts, .. } | Kind::Surface(Surf::Sweep(opts)) = &mut d.kind {
+            opts.orientation = crate::dialogs_sweep::SQUARE_TO_FACES;
+        }
+    };
+    let cases: [(&str, &str, &str, Set); 19] = [
         ("solid.extrude", "dialog:row:Extent Type", TO_OBJECT, to_object),
         ("solid.extrude", "dialog:row:ui.extrude_extent_type_2", TO_OBJECT2, |d| {
             if let Kind::Extrude { direction, .. } = &mut d.kind {
@@ -1085,6 +1090,8 @@ fn pick_boxes_open_under_the_control_that_shows_them() {
             }
         }),
         ("solid.pattern.rectangular", "dialog:row:ui.pattern_distance_type", "ui.pattern_reference_1", |d| set_pattern_reference(d, 0, true)),
+        ("solid.sweep", "dialog:row:Orientation", crate::dialogs_sweep::PATH_FACES, square_to_faces),
+        ("surface.sweep", "dialog:row:Orientation", crate::dialogs_sweep::PATH_FACES, square_to_faces),
     ];
     for (command, control, pick, set) in cases {
         let mut h = fixture();

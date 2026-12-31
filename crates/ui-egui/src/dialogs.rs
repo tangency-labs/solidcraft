@@ -14046,7 +14046,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 p["path_sketch"] = json!(path_sketch);
                 p["path"] = json!(path);
             }
-            crate::dialogs_sweep::params(app, opts, sels(d, 2).first(), &[sels(d, 3), sels(d, 4)], &mut p)?;
+            crate::dialogs_sweep::params(app, opts, &d.inputs, &mut p)?;
             ("solid.sweep", p)
         }
         Kind::OffsetPlane { .. } => {
@@ -16274,6 +16274,29 @@ pub(crate) fn named_refill(s: &Session, body: Option<&str>, name: &str, point: V
 /// A saved face pick names its body independently; never fall back to another body.
 pub(crate) fn named_refill_on_body(s: &Session, body: &str, name: &str, point: Vec3) -> Option<Sel> {
     named_refill_in(s, Some(body), name, point, false, true)
+}
+
+/// The face named `name` on `body` only, as a feature that saved it there finds it: `shown` (the saved
+/// point, in the world) is kept while it is on the face, and otherwise becomes a point of the face
+/// clear of its edges, since the command finds the face again by that point.
+pub(crate) fn moved_face_refill(s: &Session, body: &str, name: &str, shown: Vec3) -> Option<Sel> {
+    use solidcraft_engine::doc::{apply_point, mat_inverse, naming};
+
+    if name.is_empty() {
+        return None;
+    }
+    let st = s.model.state();
+    let source = st.body(body)?;
+    let placed = s.doc.body_frames_with_source(&st).into_iter().find(|(_, definition, ..)| definition == source.definition_name());
+    let (own, frame) = match &placed {
+        Some((.., frame)) => (apply_point(&mat_inverse(frame)?, shown), Some(*frame)),
+        None => (shown, None),
+    };
+    let (index, found) = naming::face_pick_on_body(&st, body, name, own)?;
+    let point = if found == own { shown } else { frame.map_or(found, |frame| apply_point(&frame, found)) };
+    let body = placed.map_or_else(|| source.name.clone(), |(world, ..)| world);
+    crate::open_meshing::session_world(s).body(&body)?;
+    Some(Sel::Face { body, index, point })
 }
 
 /// The face named `name` that a feature takes as its tool (Surface Trim, Split Face, Surface Extend),
@@ -18730,7 +18753,8 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             ..
         } => {
             let mut d = start("solid.sweep")?;
-            let (opts, direction) = crate::dialogs_sweep::SweepOpts::of(orientation, twist, scale, *rail_fit, &feature_frame(s, f.component));
+            let frame = feature_frame(s, f.component);
+            let (opts, direction) = crate::dialogs_sweep::SweepOpts::of(orientation, twist, scale, *rail_fit, &frame);
             d.kind = Kind::Sweep { operation: op_index(operation), opts };
             if let Some(inp) = d.inputs.get_mut(2) {
                 inp.items = direction.into_iter().collect();
@@ -18738,6 +18762,11 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             let mut sweep_rails = crate::dialogs_sweep::rail_sels(rails, s.active_sketch).into_iter();
             for inp in d.inputs.iter_mut().skip(3) {
                 inp.items = sweep_rails.next().unwrap_or_default();
+            }
+            if orientation.faces().is_some() {
+                let mut faces = crate::dialogs_sweep::faces_input();
+                faces.items = crate::dialogs_sweep::face_sels(s, orientation, &frame, &f.face_names);
+                d.inputs.insert(targets::own_inputs_end(&d.inputs), faces);
             }
             let items = st.sketch(sketch.0).map(|ss| profile_indices(ss, profiles)).unwrap_or_default();
             if let Some(inp) = d.inputs.get_mut(0) {
