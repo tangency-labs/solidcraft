@@ -6554,6 +6554,22 @@ impl Body {
         body.edges_inward(order, pairs).map_err(|e| ops_failure("direction into a face", e))
     }
 
+    /// Points beside the rim of face `face`, on the face's side of it, each with its edge's band
+    /// (the edge's own tolerance, or `tolerance` where that is larger): `stations` along each rim
+    /// edge, `widths` bands in from it ([`solidcore_ops::Body::points_beside_rim`]). Near a sharp
+    /// corner one can lie off the face again.
+    ///
+    /// # Errors
+    /// [`KernelError::Invalid`] for an index past the faces or a tolerance that is not positive;
+    /// [`KernelError::Failed`] for a mesh body, a face with material on both sides and the
+    /// kernel's failure.
+    pub(crate) fn points_beside_rim(&self, face: usize, stations: u32, widths: f64, tolerance: f64) -> Result<Vec<(Vec3, f64)>> {
+        let form = self.exact_form("points beside a face's rim")?;
+        let (body, order) = &*form;
+        let points = body.points_beside_rim(order, face, stations, widths, tolerance).map_err(|e| ops_failure("points beside a face's rim", e))?;
+        Ok(points.into_iter().map(|(p, band)| (Vec3::from(p), band)).collect())
+    }
+
     /// The largest normal angle and curvature jump along each seam between two faces, at
     /// `stations` even steps of its curve's parameter, its ends included, as solidcore measures
     /// them ([`solidcore_ops::Body::continuity_report`] on every such edge, between the faces'

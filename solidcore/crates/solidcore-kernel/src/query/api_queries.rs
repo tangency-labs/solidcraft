@@ -4031,6 +4031,61 @@ pub fn face_normal_at_vertex(
 /// [`SolidError::InvalidInput`] for an edge that does not bound `f`, a seam of `f`, or an edge
 /// interval that is not finite; those of [`evaluate_binormal`].
 pub fn edge_inward(k: &Kernel, brep: &mut Brep, e: EdgeId, f: FaceId) -> Result<Vec3> {
+    let eu = one_sided_edgeuse(brep, e, f)?;
+    let ivl = brep.edge(e)?.interval;
+    // halves first: no overflow for a huge finite interval (brett19 on #22066)
+    let t = 0.5 * ivl.min() + 0.5 * ivl.max();
+    if !t.is_finite() {
+        return Err(SolidError::invalid_input(OP, "edge interval not finite"));
+    }
+    Ok(evaluate_binormal(k, brep, eu, t, true, &BinormalOptions::default())?.binormal)
+}
+
+/// Points beside edge `e` on the side of face `f` (not upstream: where to ask whether something
+/// lies on a face just inside its rim). At each of the `fractions` of the edge's interval: the
+/// edge's point there moved by `step` along the binormal of the face's use of the edge
+/// ([`evaluate_binormal`], as [`edge_inward`] reads it at the middle). The points lie in the
+/// face's tangent plane at the edge, so on a planar face's plane; near a sharp corner, or where
+/// the face is narrower than `step`, a point can lie past another edge of the face.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for an edge that does not bound `f`, a seam of `f`, a fraction
+/// or step that is not finite, or an edge interval that is not finite; those of
+/// [`evaluate_binormal`].
+pub fn points_beside_edge(
+    k: &Kernel,
+    brep: &mut Brep,
+    e: EdgeId,
+    f: FaceId,
+    fractions: &[f64],
+    step: f64,
+) -> Result<Vec<Point3>> {
+    let eu = one_sided_edgeuse(brep, e, f)?;
+    let ivl = brep.edge(e)?.interval;
+    fractions
+        .iter()
+        .map(|&fraction| {
+            // both ends apart: no overflow for a huge finite interval
+            let t = (1.0 - fraction) * ivl.min() + fraction * ivl.max();
+            if !(t.is_finite() && step.is_finite()) {
+                return Err(SolidError::invalid_input(
+                    OP,
+                    "edge interval, fraction or step not finite",
+                ));
+            }
+            let at = evaluate_binormal(k, brep, eu, t, true, &BinormalOptions::default())?;
+            Ok(at.point + step * at.binormal)
+        })
+        .collect()
+}
+
+/// The use of edge `e` by face `f`, which must lie on one side of it only.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for an edge that does not bound `f` or a seam of `f`.
+fn one_sided_edgeuse(brep: &Brep, e: EdgeId, f: FaceId) -> Result<EdgeuseId> {
     let eu = edge::edgeuse_of_face(brep, e, Some(f))?
         .ok_or_else(|| SolidError::invalid_input(OP, "the edge does not bound the face"))?;
     let mut uses: Vec<Option<FaceuseId>> = Vec::new();
@@ -4046,13 +4101,7 @@ pub fn edge_inward(k: &Kernel, brep: &mut Brep, e: EdgeId, f: FaceId) -> Result<
             uses.push(fu);
         }
     }
-    let ivl = brep.edge(e)?.interval;
-    // halves first: no overflow for a huge finite interval (brett19 on #22066)
-    let t = 0.5 * ivl.min() + 0.5 * ivl.max();
-    if !t.is_finite() {
-        return Err(SolidError::invalid_input(OP, "edge interval not finite"));
-    }
-    Ok(evaluate_binormal(k, brep, eu, t, true, &BinormalOptions::default())?.binormal)
+    Ok(eu)
 }
 
 /// Where a planar face lies along `direction` when it is square to it: the signed distance from

@@ -3999,6 +3999,49 @@ impl Body {
             .collect())
     }
 
+    /// Points beside the rim of record face `face` ([`Body::rim_edges`] of the face alone, so no
+    /// seam), on the face's side of it: at the middles of `stations` equal parts of each rim
+    /// edge's interval, `widths` times the edge's band in from the edge
+    /// ([`solidcore::query::api_queries::points_beside_edge`]). The band is the edge's own
+    /// tolerance, or `tolerance` where that is larger; it is given with each point. A point can
+    /// lie past another edge of the face, near a sharp corner or where the face is narrow:
+    /// [`Body::point_on_face`] tells.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for an index past the faces or a tolerance that is not finite and
+    /// positive; as [`Body::rim_edges`]; the kernel's error for an edge with no usable tangent or
+    /// binormal, a stop among them.
+    pub fn points_beside_rim(
+        &self,
+        order: &Order,
+        face: usize,
+        stations: u32,
+        widths: f64,
+        tolerance: f64,
+    ) -> Result<Vec<([f64; 3], f64)>> {
+        if !(tolerance.is_finite() && tolerance > 0.0) {
+            return Err(Error::Argument);
+        }
+        let f = order::face(order, face)?;
+        let fractions: Vec<f64> = (0..stations)
+            .map(|k| (f64::from(k) + 0.5) / f64::from(stations))
+            .collect();
+        with_body("points_beside_rim", self, |k, b| {
+            let rims = match rim_edges(b, &[f])? {
+                Ok(rims) => rims,
+                Err(e) => return Ok(Err(e)),
+            };
+            let mut out = Vec::with_capacity(rims.len() * fractions.len());
+            for e in rims {
+                k.check_cancelled("points_beside_rim")?;
+                let band = b.edge(e)?.tolerance.max(tolerance);
+                let points = q::points_beside_edge(k, b, e, f, &fractions, widths * band)?;
+                out.extend(points.into_iter().map(|p| (array(p), band)));
+            }
+            Ok(Ok(out))
+        })?
+    }
+
     /// Read a single record face's surface and trims under one lock of the B-rep. The callback
     /// must make its queries through the supplied face and must not reenter the kernel. Missing
     /// UV trims needed for the measure are made on the B-rep under the same lock.

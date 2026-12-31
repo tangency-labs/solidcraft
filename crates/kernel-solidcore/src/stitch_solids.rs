@@ -2,7 +2,10 @@
 //! other is taken away and the bodies are sewn along the rims left. [`crate::stitch`] keeps such
 //! solids apart, each with its own cap.
 
+use std::cell::OnceCell;
+
 use solidcore_ops::eval_curve::ExactCurve;
+use solidcore_ops::measure::directions_aligned;
 use solidcore_record::{Plane, Vec3};
 use solidcraft_geom::{Aabb3, PlaneGeom, Vec3Geom};
 
@@ -10,14 +13,18 @@ use crate::surfaces::{Sew, faces_taken_away, nearest_parameter, stitch_distance,
 use crate::{Body, KernelError, Result, boolean_record, record};
 
 /// Points along an edge at which two faces are compared.
-const STATIONS: usize = 16;
+const STATIONS: u32 = 16;
+
+/// How far inside an edge two faces are compared, in widths of the edge's band.
+const INSIDE: f64 = 4.0;
 
 /// Pieces of an edge boxed apart, so that only those near a point are searched.
-const CHORDS: usize = 64;
+const CHORDS: u32 = 64;
 
-/// How nearly two faces' planes must face each other. Their rims are compared point by point
+/// How nearly two faces' planes must face each other: the cosine between one normal and the
+/// other reversed. Their rims are compared point by point
 /// afterwards; this only keeps faces that cross out of that comparison.
-const OPPOSED: f64 = -0.999;
+const OPPOSED: f64 = 0.999;
 
 fn invalid(message: impl Into<String>) -> KernelError {
     KernelError::Invalid(message.into())
@@ -133,23 +140,38 @@ fn folded(sewn: &Body, bodies: &[&Body]) -> Result<()> {
             (solid_of(f)? != solid_of(g)?).then_some((edge, [f, g]))
         })
         .collect();
-    if sewn.edges_inward(&seams)?.into_iter().any(|[u, v]| Vec3::from(u).dot(Vec3::from(v)) > 1.0 - 1e-6) {
+    if sewn.edges_inward(&seams)?.into_iter().any(|[u, v]| directions_aligned(u, v, 1.0 - 1e-6, false)) {
         return Err(invalid("stitch: one solid stands inside a pocket of the other, with their sides on each other: use Combine with Join instead"));
     }
     Ok(())
 }
 
-/// A flat face of a solid: its index, its plane (its normal out of the material) and its box.
+/// A flat face of a solid: its index, its plane (its normal out of the material), its box and,
+/// once asked for, the points a little inside its edges, each with its edge's band.
 struct Flat {
     face: usize,
     plane: Plane,
     bounds: Aabb3,
+    inside: OnceCell<Vec<(Vec3, f64)>>,
 }
 
 impl Flat {
     fn of(body: &Body) -> Result<Vec<Flat>> {
         let boxes = body.face_boxes().ok_or_else(|| KernelError::Failed("stitch: a solid's faces could not be boxed".into()))?;
-        Ok(boxes.into_iter().enumerate().filter_map(|(face, bounds)| body.planar_face(face).map(|plane| Flat { face, plane, bounds })).collect())
+        Ok(boxes
+            .into_iter()
+            .enumerate()
+            .filter_map(|(face, bounds)| body.planar_face(face).map(|plane| Flat { face, plane, bounds, inside: OnceCell::new() }))
+            .collect())
+    }
+
+    /// The points a little inside the edges of this face of `body`, read once.
+    fn inside(&self, body: &Body, tol: f64) -> Result<&[(Vec3, f64)]> {
+        if let Some(points) = self.inside.get() {
+            return Ok(points);
+        }
+        let points = body.points_beside_rim(self.face, STATIONS, INSIDE, tol)?;
+        Ok(self.inside.get_or_init(|| points))
     }
 
     /// Whether this face and `other` could lie on each other within `tol`.
@@ -161,7 +183,7 @@ impl Flat {
             || b.min.y > a.max.y + tol
             || a.min.z > b.max.z + tol
             || b.min.z > a.max.z + tol;
-        !clear && self.plane.normal().dot(other.plane.normal()) < OPPOSED
+        !clear && directions_aligned((-self.plane.normal()).into(), other.plane.normal().into(), OPPOSED, false)
     }
 }
 
@@ -207,26 +229,13 @@ fn shared_faces(a: &Body, fa: &[Flat], b: &Body, fb: &[Flat], tol: f64) -> Resul
 /// Whether flat face `f` of `a` lies on flat face `g` of `b` anywhere along the edges of `f`: a
 /// little inside them, a few times `tol`, where a face that only shares the edge does not reach.
 fn covered(a: &Body, f: &Flat, b: &Body, g: &Flat, tol: f64) -> Result<bool> {
-    let (normal, facing) = (f.plane.normal(), g.plane.normal());
-    for edge in a.rim_edges(&[f.face])? {
-        let Some(edge_record) = a.record().edges.get(edge) else { continue };
-        let Ok(curve) = ExactCurve::read(edge_record.parameters()) else { continue };
-        let band = edge_record.tolerance.max(tol);
-        let across = |fraction: f64| curve.at(edge_record.interval, fraction).and_then(|(p, d)| Some((p, normal.cross(d).normalized()?)));
-        // The face lies on the same side of the edge all along it.
-        let Some((_, middle)) = across(0.5) else { continue };
-        let side = if middle.dot(Vec3::from(a.edge_inward(edge, f.face)?)) < 0.0 { -1.0 } else { 1.0 };
-        for k in 0..STATIONS {
-            let Some((p, across)) = across((k as f64 + 0.5) / STATIONS as f64) else { continue };
-            let inside = p + across * (side * 4.0 * band);
-            let off = (inside - g.plane.origin).dot(facing);
-            if off.abs() > tol || !near(&g.bounds, inside, tol) {
-                continue;
-            }
-            // Near a sharp corner the step can leave its own face again.
-            if b.point_lies_on_face(g.face, inside - facing * off, tol)?.is_some() && a.point_lies_on_face(f.face, inside, band)?.is_some() {
-                return Ok(true);
-            }
+    for &(inside, band) in f.inside(a, tol)? {
+        // Near a sharp corner the step in can leave its own face again.
+        if near(&g.bounds, inside, tol)
+            && b.point_lies_on_face(g.face, inside, tol)?.is_some()
+            && a.point_lies_on_face(f.face, inside, band)?.is_some()
+        {
+            return Ok(true);
         }
     }
     Ok(false)
@@ -258,7 +267,7 @@ impl Rim {
             let edge = body.record().edges.get(e)?;
             let curve = ExactCurve::read(edge.parameters()).ok()?;
             let [t0, t1] = edge.interval;
-            let points = (0..=CHORDS).map(|k| curve.point(t0 + (t1 - t0) * k as f64 / CHORDS as f64)).collect::<Option<Vec<_>>>()?;
+            let points = (0..=CHORDS).map(|k| curve.point(t0 + (t1 - t0) * f64::from(k) / f64::from(CHORDS))).collect::<Option<Vec<_>>>()?;
             let chord = points.windows(2).map(|w| if let [a, b] = w { a.dist(*b) } else { 0.0 }).fold(0.0, f64::max);
             let mut bounds = Aabb3::EMPTY;
             points.iter().for_each(|p| bounds.add(*p));
@@ -273,7 +282,7 @@ impl Rim {
 
     /// Whether every edge of this rim runs along `other` within `tol`.
     fn follows(&self, other: &Rim, tol: f64) -> bool {
-        self.0.iter().all(|edge| edge.points.iter().step_by(CHORDS / STATIONS).all(|p| other.reaches(*p, tol)))
+        self.0.iter().all(|edge| edge.points.iter().step_by((CHORDS / STATIONS) as usize).all(|p| other.reaches(*p, tol)))
     }
 
     fn reaches(&self, p: Vec3, tol: f64) -> bool {

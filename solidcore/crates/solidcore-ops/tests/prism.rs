@@ -3203,6 +3203,48 @@ fn the_direction_into_a_face_off_the_axes_and_at_a_hole_and_a_seam_refused() {
     assert!(c.edge_inward(&co, seam, round).is_err());
 }
 
+/// The points beside a face's rim lie the asked number of bands in from each edge, on the face's
+/// side: inward from a cap's circle, at the radius less the step, and off both circles of the
+/// round side but not off its seam, which is not on the rim. A box's face gives its four edges.
+#[test]
+fn points_beside_a_rim_are_a_step_inside_each_edge() {
+    all_fixes();
+    let step = 4.0 * 0.05;
+    let c = make_cylinder([0.0, 0.0, 0.0], 5.0, 20.0).unwrap();
+    let (_, co) = c.to_record().unwrap();
+    let cap = faces_facing(&c, &co, [0.0, 0.0, 1.0])[0];
+    let beside = c.points_beside_rim(&co, cap, 16, 4.0, 0.05).unwrap();
+    assert_eq!(beside.len(), 16);
+    for (p, band) in &beside {
+        assert_eq!(*band, 0.05);
+        assert!((p[0].hypot(p[1]) - (5.0 - step)).abs() < 1e-9, "{p:?}");
+        assert!((p[2] - 20.0).abs() < 1e-9, "{p:?}");
+        assert!(c.point_on_face(&co, cap, *p, 1e-6).unwrap().is_some());
+    }
+    let round = (0..co.faces.len())
+        .find(|&f| c.face_plane_normal(&co, f).unwrap().is_none())
+        .unwrap();
+    let beside = c.points_beside_rim(&co, round, 8, 4.0, 0.05).unwrap();
+    assert_eq!(beside.len(), 16);
+    for (p, _) in &beside {
+        assert!((p[0].hypot(p[1]) - 5.0).abs() < 1e-9, "{p:?}");
+        assert!((p[2].min(20.0 - p[2]) - step).abs() < 1e-9, "{p:?}");
+    }
+
+    let b = make_box([0.0, 0.0, 0.0], [10.0, 20.0, 30.0]).unwrap();
+    let (_, bo) = b.to_record().unwrap();
+    let top = faces_facing(&b, &bo, [0.0, 0.0, 1.0])[0];
+    let beside = b.points_beside_rim(&bo, top, 16, 4.0, 0.05).unwrap();
+    assert_eq!(beside.len(), 64);
+    for (p, _) in &beside {
+        let depth = p[0].min(10.0 - p[0]).min(p[1]).min(20.0 - p[1]);
+        assert!((depth - step).abs() < 1e-9, "{p:?}");
+        assert!((p[2] - 30.0).abs() < 1e-9, "{p:?}");
+    }
+    assert!(b.points_beside_rim(&bo, top, 16, 4.0, 0.0).is_err());
+    assert!(b.points_beside_rim(&bo, 6, 16, 4.0, 0.05).is_err());
+}
+
 /// brett19 on #22066: a direction on the edge of a face's band is one the face runs straight
 /// along within the zone: a cylinder's side leaned off its axis by exactly its band, and its cap
 /// leaned off square to its normal by exactly its band.
