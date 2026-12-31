@@ -1,1 +1,0 @@
-split: a split or trim of a sheet whose spline face is read as the cylinder its trims lie on, the spline running on past the face off the circle, is checked over its trims and taken where it was refused (a quarter cylinder run off flat, trimmed along the old edge) (#35351)

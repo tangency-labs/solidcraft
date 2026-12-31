@@ -1,4 +1,5 @@
-use std::io::Write;
+use std::cell::Cell;
+use std::io::{Cursor, SeekFrom, Write};
 use std::path::PathBuf;
 
 use zip::write::SimpleFileOptions;
@@ -119,4 +120,121 @@ fn a_picture_fits_its_box_with_its_proportions() {
     assert_eq!(picture.fit(0.0, 512.0), None);
     assert_eq!(picture.fit(f64::NAN, 512.0), None);
     assert_eq!(picture.fit(-5.0, 512.0), None);
+}
+
+/// A file in memory that counts the bytes read from it.
+struct Counted<'a>(Cursor<&'a [u8]>, &'a Cell<usize>);
+
+impl Read for Counted<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.0.read(buf)?;
+        self.1.set(self.1.get() + n);
+        Ok(n)
+    }
+}
+
+impl Seek for Counted<'_> {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        self.0.seek(to)
+    }
+}
+
+/// Whether `file` is taken as a container, and how many bytes were read to tell.
+fn read_from(file: &[u8]) -> (bool, usize) {
+    let read = Cell::new(0);
+    let taken = container(Counted(Cursor::new(file), &read)).is_some();
+    (taken, read.get())
+}
+
+/// A container with a picture and empty entries, `entries` in all.
+fn with_entries(entries: usize) -> Vec<u8> {
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, bytes) in [("container.json", CONTAINER), ("cache/thumbnail.png", &png(240, 150))] {
+        zip.start_file(name, SimpleFileOptions::default()).unwrap();
+        zip.write_all(bytes).unwrap();
+    }
+    for i in 2..entries {
+        zip.start_file(format!("e{i}"), SimpleFileOptions::default()).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+/// Where the last end record starts.
+fn end_record(file: &[u8]) -> usize {
+    file.windows(4).rposition(|v| v == b"PK\x05\x06").unwrap()
+}
+
+/// The list of entries is not read when the end record tells of more than a design has, whichever
+/// of its numbers says so: only the end of the file is looked at.
+#[test]
+fn a_list_of_too_many_entries_is_refused_before_it_is_read() {
+    let too_many = with_entries(70_000);
+    let at = end_record(&too_many);
+    assert_eq!(too_many[at + 10..at + 12], [0xff; 2], "a ZIP64 file says so in its end record");
+    // The same file with a count within the limit: its other numbers still lead to the ZIP64 list.
+    let mut small_count = too_many.clone();
+    for field in [8, 10] {
+        small_count[at + field..at + field + 2].copy_from_slice(&3_u16.to_le_bytes());
+    }
+    // A second end record, of one entry it doesn't have, after the real one.
+    let mut second_record = too_many.clone();
+    second_record.extend_from_slice(b"PK\x05\x06\0\0\0\0\x01\0\x01\0\0\0\0\0");
+    second_record.extend_from_slice(&u32::try_from(too_many.len()).unwrap().to_le_bytes());
+    second_record.extend_from_slice(&[0; 2]);
+    for (name, file) in [("too many", too_many), ("a small count", small_count), ("a second end record", second_record)] {
+        let (taken, read) = read_from(&file);
+        assert!(!taken, "{name}");
+        assert!(read < 100_000, "{name}: {read} of {} bytes read", file.len());
+    }
+}
+
+/// A design with as many entries as the app writes at most is read; one more is refused.
+#[test]
+fn a_list_of_the_most_entries_is_read() {
+    let most = with_entries(MAX_ENTRIES);
+    assert!(read_from(&most).0);
+    let mut archive = container(Cursor::new(most.as_slice())).unwrap();
+    assert_eq!(archive.len(), MAX_ENTRIES);
+    assert_eq!(part(&mut archive, "cache/thumbnail.png", MAX_PICTURE), Some(png(240, 150)));
+    let one_more = with_entries(MAX_ENTRIES + 1);
+    let (taken, read) = read_from(&one_more);
+    assert!(!taken && read < 100_000, "{read} bytes read");
+}
+
+/// Few entries can still make a long list, with long names: it is refused by its size.
+#[test]
+fn a_list_longer_than_any_designs_is_refused_before_it_is_read() {
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    zip.start_file("container.json", SimpleFileOptions::default()).unwrap();
+    zip.write_all(CONTAINER).unwrap();
+    for i in 0..300 {
+        zip.start_file(format!("{i:0>60000}"), SimpleFileOptions::default()).unwrap();
+    }
+    let file = zip.finish().unwrap().into_inner();
+    let (taken, read) = read_from(&file);
+    assert!(!taken && read < 100_000, "{read} of {} bytes read", file.len());
+}
+
+/// Every design kept from an earlier version is still read, and so is one with a comment.
+#[test]
+fn designs_of_earlier_versions_are_read() {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine/src/tests/fixtures");
+    let mut containers = 0;
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|e| e != "sc") {
+            continue;
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        if bytes.starts_with(b"PK") {
+            assert!(open(&path).is_some(), "{}", path.display());
+            containers += 1;
+        }
+    }
+    assert!(containers > 100, "{containers} designs");
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    zip.start_file("container.json", SimpleFileOptions::default()).unwrap();
+    zip.write_all(CONTAINER).unwrap();
+    zip.set_comment("a comment").unwrap();
+    assert!(read_from(&zip.finish().unwrap().into_inner()).0);
 }
