@@ -362,6 +362,33 @@ fn auto_constrain_refuses_parameter_exhaustion_without_changing_the_design() {
     assert_eq!(s.doc.params.len(), solidcraft_doc::MAX_PARAMS - 1);
 }
 
+/// Three loose lines, 12 degrees of freedom: out of solves, Auto Constrain says it stopped, and
+/// run again it goes on from there (#40053).
+#[test]
+fn auto_constrain_says_when_it_stops_early_and_goes_on_when_run_again() {
+    let mut s = new_sketch();
+    for (a, b) in [([5, 5], [30, 5]), ([40, 8], [40, 25]), ([10, 30], [25, 42])] {
+        run(&mut s, "sketch.line", json!({"points": [a, b]}));
+    }
+    let id = s.active_sketch.unwrap();
+    let mut sk = crate::cmd::sketch_store::read(&s.doc, id).unwrap().clone();
+    let mut doc = (*s.doc).clone();
+    // The first solve is for the horizontal line, the next run's for the vertical one.
+    for left in [11, 10] {
+        let solved = solidcraft_sketch::solve(&mut sk.clone());
+        let r = super::run_auto(&mut sk, &mut doc, &json!({}), 0, &solved, 1).unwrap();
+        assert_eq!((r.dof, r.stopped, r.added.len()), (left, true, 1));
+    }
+    // Three lengths in one solve, then seven more freedoms among the points' positions.
+    let solved = solidcraft_sketch::solve(&mut sk.clone());
+    let r = super::run_auto(&mut sk, &mut doc, &json!({}), 0, &solved, 100).unwrap();
+    assert_eq!((r.dof, r.stopped, r.added.len()), (0, false, 10));
+    // Relations alone leave freedom, but nothing untried.
+    let r = run(&mut s, "sketch.auto_constrain", json!({"dimensions": false}));
+    assert_eq!(r["dof"], 10);
+    assert!(r.get("stopped").is_none(), "{r}");
+}
+
 #[test]
 fn auto_constrain_fully_constrains_a_rough_sketch() {
     let mut s = new_sketch();
@@ -382,6 +409,83 @@ fn auto_constrain_fully_constrains_a_rough_sketch() {
     let r = run(&mut s, "sketch.finish_auto_constrain", json!({"datum": "d"}));
     assert!(s.active_sketch.is_none());
     assert!(r["added"].as_array().unwrap().len() >= 3, "{r}");
+}
+
+/// #43692: a line that ends on an arc it touches, both the same size from the centre, is held
+/// there only by the touch. Auto Constrain still makes the two tangent, so the corner stays on
+/// the axis when the size changes; it adds nothing once they are.
+#[test]
+fn auto_constrain_makes_a_line_tangent_to_the_arc_it_only_touches() {
+    let mut s = new_sketch();
+    run(&mut s, "parameters.add", json!({"name": "D", "expression": "0 mm"}));
+    run(&mut s, "sketch.line", json!({"points": [[25.8, 8], [26.101532522, 8]], "infer": false}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": "origin", "start": "l1.end", "end": [19.304015126, 19.304015126]}));
+    run(&mut s, "sketch.line", json!({"points": ["a1.end", [18.243354955, 18.243354955]], "infer": false}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": "origin", "start": "l2.end", "end": [25.8, 0], "clockwise": true}));
+    run(&mut s, "sketch.line", json!({"points": ["a2.end", "l1.start"], "infer": false}));
+    for (entities, kind, value) in [
+        (json!(["a1"]), "radius", "27.3 mm - D"),
+        (json!(["a2"]), "radius", "25.8 mm - D"),
+        (json!(["origin", "l3"]), "distance", "25.8 mm - D"),
+        (json!(["origin", "l1"]), "distance", "8 mm"),
+        (json!(["l2", "x"]), "angle", "45 deg"),
+    ] {
+        run(&mut s, "sketch.dimension", json!({"entities": entities, "type": kind, "value": value, "if_redundant": "driven", "scale_sketch": false}));
+    }
+    let r = run(&mut s, "sketch.auto_constrain_from_datum", json!({}));
+    assert_eq!(r["dof"], 0, "{r}");
+    let sk = sketch(&s);
+    let (arc, line) = (sk.curve_index("a2").unwrap(), sk.curve_index("l3").unwrap());
+    let tangent = |k: &ConstraintKind| matches!(k, ConstraintKind::Tangent { a, b } if [*a, *b] == [arc, line] || [*a, *b] == [line, arc]);
+    assert_eq!(sk.constraints.iter().filter(|c| tangent(&c.kind)).count(), 1, "{:?}", sk.constraints);
+    run(&mut s, "parameters.change", json!({"name": "D", "expression": "0.1 mm"}));
+    let sk = sketch(&s);
+    let Some(CurveKind::Line { a, .. }) = sk.curves.get(line).map(|c| &c.kind) else { panic!("a line") };
+    let corner = sk.point(*a).unwrap();
+    assert!((corner.x - 25.7).abs() < 1e-7 && corner.y.abs() < 1e-7, "{corner:?}");
+    let before = sk.constraints.len();
+    run(&mut s, "sketch.auto_constrain_from_datum", json!({}));
+    assert_eq!(sketch(&s).constraints.len(), before);
+}
+
+/// #43692: a freedom that only touching curves take away, and that Auto Constrain finds nothing
+/// for, is not one it reports: the reply's degrees of freedom are the sketch's.
+#[test]
+fn auto_constrain_reports_the_freedoms_the_sketch_shows() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5, "id": "c1"}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["c1"]}));
+    run(&mut s, "sketch.point", json!({"point": [5, 0], "id": "p1"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "p1", "b": "c1"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["origin", "p1"], "type": "distance_x", "value": 5}));
+    run(&mut s, "sketch.line", json!({"points": [[20, 10], [31, 17]], "infer": false}));
+    let r = run(&mut s, "sketch.auto_constrain", json!({"dimensions": false}));
+    assert_eq!((&r["dof"], &r["sketch"]["dof"]), (&json!(4), &json!(4)), "{r}");
+}
+
+/// #43833: a slot with one of its corners on the sketch origin, and the same slot beside it.
+#[test]
+fn auto_constrain_makes_a_corner_on_the_origin_tangent() {
+    for x in [0.0, 5.0] {
+        let mut s = new_sketch();
+        run(&mut s, "parameters.add", json!({"name": "width", "expression": "16 mm"}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [x + 24.0, -8], "start": [x + 24.0, -16], "end": [x + 24.0, 0], "clockwise": false}));
+        run(&mut s, "sketch.line", json!({"points": [[x + 24.0, 0], [x, 0]]}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [x, -8], "start": [x, 0], "end": [x, -16], "clockwise": false}));
+        run(&mut s, "sketch.line", json!({"points": [[x, -16], [x + 24.0, -16]]}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["a1"], "type": "diameter", "value": "width"}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "type": "length", "value": 24}));
+        let r = run(&mut s, "sketch.auto_constrain_from_datum", json!({}));
+        assert_eq!(r["dof"], 0, "{r}");
+        let tangents = sketch(&s).constraints.iter().filter(|c| matches!(c.kind, ConstraintKind::Tangent { .. })).count();
+        assert_eq!(tangents, 4, "at x = {x}");
+        run(&mut s, "parameters.change", json!({"name": "width", "expression": "20 mm"}));
+        let sk = sketch(&s);
+        for arc in ["a1", "a2"] {
+            let radius = sk.radius(sk.curve_index(arc).unwrap()).unwrap();
+            assert!((radius - 10.0).abs() < 1e-6, "{arc} at x = {x}: {radius}");
+        }
+    }
 }
 
 /// #40053: judged in groups, the lengths and radii kept are the ones that trying each by itself
@@ -536,12 +640,12 @@ fn internal_freedom_queries_skip_redundancy_and_keep_constraint_acceptance() {
     assert_eq!(profile.counters.redundancy_checks, 0);
 
     let (rejected, profile) = capture(|| super::solved_with(&sk, [&k]));
-    assert_eq!(rejected.unwrap().1, dof, "a duplicate is no DOF reduction");
+    assert_eq!(rejected.unwrap().1.dof, dof, "a duplicate is no DOF reduction");
     assert_eq!(profile.counters.redundancy_checks, 0);
 
     let (accepted, profile) = capture(|| super::solved_with(&sk, [&ConstraintKind::DistanceX { p: 0, q, value: 6.0 }]));
     let (solved, left) = accepted.unwrap();
-    assert_eq!(left, 0);
+    assert_eq!(left.dof, 0);
     assert_eq!(profile.counters.redundancy_checks, 0);
     sk = solved;
     let full = solidcraft_sketch::solve(&mut sk);
@@ -696,17 +800,20 @@ fn a_dimensioned_slot_moves_whole_onto_a_fixed_lines_midpoint() {
         run(&mut s, "sketch.constraint.fix", json!({"entities": ["l1"]}));
         run(&mut s, "sketch.slot.overall", json!({"p0": [20, 8], "p1": [20, 1], "width": 2.54}));
         run(&mut s, "sketch.dimension", json!({"entities": ["l4"], "value": "3.81"}));
+        // `l4` spans the outer ends of an Overall Slot, so its width must be dimensioned to hold
+        // the radius at 1.27 while the overall length moves from 7.0 to 3.81 (#35713).
+        run(&mut s, "sketch.dimension", json!({"entities": ["a1"], "type": "diameter", "value": "2.54"}));
         run(&mut s, "sketch.constraint.midpoint", json!({"a": a, "b": "l1"}));
         let sk = sketch(&s);
         let at = |id: &str| sk.resolve_point(id).and_then(|i| sk.point(i)).unwrap();
         assert!(at("p5").dist(Vec2::new(0.0, 6.0)) < 1e-6, "{a}: {:?}", at("p5"));
         assert!(line_midpoint(&sk, "l4").dist(Vec2::new(0.0, 6.0)) < 1e-6, "{a}");
         assert!((at("l4.start").dist(at("l4.end")) - 3.81).abs() < 1e-6, "{a}: the length holds");
-        // The fixed line stays, and the slot keeps its width (its sides 2.54 apart, as long as
-        // its centre line).
+        // The fixed line stays, and the slot keeps its width (2.54) and overall length (3.81), so
+        // each straight side is overall length minus width (3.81 - 2.54 = 1.27).
         assert!(at("l1.start").dist(Vec2::new(0.0, 0.0)) < 1e-9 && at("l1.end").dist(Vec2::new(0.0, 12.0)) < 1e-9, "{a}");
         for side in ["l2", "l3"] {
-            assert!((at(&format!("{side}.start")).dist(at(&format!("{side}.end"))) - 3.81).abs() < 1e-6, "{a}: {side}");
+            assert!((at(&format!("{side}.start")).dist(at(&format!("{side}.end"))) - (3.81 - 2.54)).abs() < 1e-6, "{a}: {side}");
         }
         let width = at("l2.start").dist(at("l3.end")).min(at("l2.start").dist(at("l3.start")));
         assert!((width - 2.54).abs() < 1e-6, "{a}: width {width}");
@@ -2685,6 +2792,63 @@ fn equal_over_a_list_refuses_bad_lists_and_conflicts_without_changing_the_sketch
     assert_eq!(s.doc.to_json(), before);
 }
 
+fn line_and_semicircle() -> Session {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [20, 0], "through": [25, 5], "end": [30, 0]}));
+    s
+}
+
+/// #37699: the R5 semicircle's length is 5π mm, while its chord is already 10 mm.
+#[test]
+fn equal_matches_a_line_to_the_length_along_an_arc_in_either_order() {
+    let equal = crate::find_command("sketch.constraint.equal").unwrap();
+    let curve = |id: &str| crate::Sel::SketchCurve { id: id.into(), sketch: None };
+    for (a, b, expected) in [("l1", "a1", 5.0 * std::f64::consts::PI), ("a1", "l1", 10.0)] {
+        let mut s = line_and_semicircle();
+        let sid = s.active_sketch.unwrap();
+        run(&mut s, "sketch.constraint.fix", json!({"entity": b}));
+        s.selection = vec![curve(a), curve(b)];
+        let params = equal.for_selection(&s).unwrap();
+        assert_eq!(params, json!({"a": a, "b": b}));
+        let before = s.doc.to_json();
+        let made = run(&mut s, equal.id, params);
+        assert!(made["constraint"].is_string());
+        assert!((line_length(&s, "l1") - expected).abs() < 1e-6);
+        assert!((evaluated_arc_length(&s, sid, "a1") - expected).abs() < 1e-6);
+
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        reopened.active_sketch = Some(sid);
+        run(&mut reopened, "sketch.constraint.fix", json!({"entity": b, "fixed": false}));
+        run(&mut reopened, "sketch.dimension", json!({"entities": ["l1"], "value": 12}));
+        assert!((evaluated_arc_length(&reopened, sid, "a1") - 12.0).abs() < 1e-6);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.to_json(), before);
+    }
+}
+
+#[test]
+fn equal_takes_a_line_and_an_arc_only_as_a_pair_and_keeps_round_radii_equal() {
+    let mut s = line_and_semicircle();
+    run(&mut s, "sketch.circle.center", json!({"center": [40, 0], "radius": 2}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "a1"}));
+    let equal = crate::find_command("sketch.constraint.equal").unwrap();
+    let before = s.doc.to_json();
+    for ids in [vec!["l1", "c1"], vec!["a1", "c1", "l1"]] {
+        s.selection = ids.iter().map(|id| crate::Sel::SketchCurve { id: id.to_string(), sketch: None }).collect();
+        assert_eq!(equal.for_selection(&s), None);
+        assert!(s.execute(equal.id, &json!({"curves": ids})).is_err());
+        assert_eq!(s.doc.to_json(), before);
+    }
+    let out = run(&mut s, equal.id, json!({"curves": ["a1", "l1"]}));
+    assert_eq!(ids(&out["constraints"]).len(), 1);
+    assert!((line_length(&s, "l1") - 5.0 * std::f64::consts::PI).abs() < 1e-6);
+    let again = run(&mut s, equal.id, json!({"curves": ["l1", "a1"]}));
+    assert_eq!(again["constraints"], json!([]));
+    run(&mut s, equal.id, json!({"a": "a1", "b": "c1"}));
+    assert!((radius_of(&s, "c1") - 5.0).abs() < 1e-6);
+}
+
 /// Two ellipses, a circle, a line and two fit-point splines, for Equal (#24228).
 fn equal_kinds_sketch() -> Session {
     let mut s = new_sketch();
@@ -3411,6 +3575,22 @@ fn midpoint_holds_a_point_halfway_along_an_arc() {
         assert!((radius - 20.0).abs() < 1e-6, "form {form}: radius {radius}");
         assert!(m.dist(arc_middles(&sk, &arc).0) < 1e-5, "form {form}: still halfway along the arc: {m:?} (centre {centre:?})");
     }
+}
+
+#[test]
+fn moving_a_mirrored_fillet_with_a_midpoint_reaches_the_cursor() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [44.75, 0], [17.576789335255352, 30.65]]}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "l1.start", "fixed": true}));
+    run(&mut s, "sketch.fillet", json!({"a": "l1", "b": "l2", "radius": 3.15}));
+    run(&mut s, "sketch.point", json!({"point": [41.6, 1.575], "id": "m", "connect": false}));
+    run(&mut s, "sketch.constraint.midpoint", json!({"point": "m", "line": "a1"}));
+    for (point, to) in [("l2.end", [-17.55, -28.16]), ("l2.end", [77.83, 18.1]), ("l1.end", [69.75, -6.72])] {
+        run(&mut s, "sketch.move_point", json!({"point": point, "to": to}));
+    }
+    let sk = sketch(&s);
+    let end = sk.point(sk.resolve_point("l1.end").unwrap()).unwrap();
+    assert!(end.dist(Vec2::new(69.75, -6.72)) < 1e-6, "{end:?}");
 }
 
 /// What MidPoint on an arc refuses: a circle, which has no middle, and one of the arc's own
@@ -5778,6 +5958,11 @@ fn constraints_project_preselected_external_edges_and_vertices() {
     }
 }
 
+/// A search that has used `trials` of its solves.
+fn search(trials: usize) -> super::Search {
+    super::Search { trials, max_trials: super::MAX_TRIALS, judged: 0, total: 0, stopped: false }
+}
+
 /// At the limit of solves a group's count is not handed to a half that nobody judged: it would
 /// keep both sizes of one circle and report the other's freedom as gone (#40053).
 #[test]
@@ -5794,7 +5979,7 @@ fn dimensions_left_unjudged_at_the_limit_of_solves_are_not_kept() {
     ];
     let dof = solidcraft_sketch::solve(&mut sk.clone()).dof;
     let kept = |trials: usize| {
-        let mut dims = super::MeasuredDims { sk: sk.clone(), dof, trials, kept: Vec::new() };
+        let mut dims = super::MeasuredDims { sk: sk.clone(), dof, search: search(trials), kept: Vec::new() };
         dims.keep(&group, None);
         (dims.kept.iter().map(|(at, _)| *at).collect::<Vec<_>>(), dims.dof)
     };
@@ -5828,11 +6013,11 @@ fn the_freedom_left_is_right_wherever_the_limit_of_solves_is_met() {
         .collect();
     let dof = solidcraft_sketch::solve(&mut sk.clone()).dof;
     let judge = |trials: usize| {
-        let mut dims = super::MeasuredDims { sk: sk.clone(), dof, trials, kept: Vec::new() };
+        let mut dims = super::MeasuredDims { sk: sk.clone(), dof, search: search(trials), kept: Vec::new() };
         dims.keep(&group, None);
         let (_, fresh) = super::solved_with(&sk, dims.kept.iter().map(|(_, k)| k)).unwrap();
-        assert_eq!(dims.dof, fresh, "{} solves", super::MAX_TRIALS - trials);
-        (dims.kept.len(), dims.trials - trials)
+        assert_eq!(dims.dof, fresh.dof, "{} solves", super::MAX_TRIALS - trials);
+        (dims.kept.len(), dims.search.trials - trials)
     };
     let (all, needed) = judge(0);
     assert!(all == 6 && needed > 2, "{all} {needed}");
@@ -5938,4 +6123,31 @@ fn tangent_on_line_ending_on_two_equal_circles_succeeds_for_vertical_horizontal_
     let dim = run(&mut s, "sketch.dimension", json!({"entities": ["origin", "p1"], "type": "distance_x", "value": 5}));
     assert_eq!(dim["sketch"]["solved"], true, "{dim}");
     assert_eq!(dim["sketch"]["dof"], 0, "{dim}");
+}
+
+/// #7705: a construction or origin plane among a constraint's operands stands for the line where
+/// it cuts the sketch. A plane parallel to the sketch has no such line and is refused, with
+/// nothing changed.
+#[test]
+fn a_plane_is_a_constraint_operand_for_the_line_where_it_cuts_the_sketch() {
+    let mut s = Session::default();
+    run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": 10, "name": "Side"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "Above"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[3, 4], [30, 9]], "infer": false, "ids": ["l"]}));
+    let at = |s: &Session, id: &str| {
+        let sk = sketch(s);
+        sk.point(sk.resolve_point(id).unwrap()).unwrap()
+    };
+    let before = s.doc.to_json();
+    let refused = s.execute("sketch.constraint.coincident", &json!({"a": "l.start", "b": {"plane": "Above"}})).unwrap_err().to_string();
+    assert!(refused.contains("Above") || refused.contains("parallel"), "{refused}");
+    assert_eq!(s.doc.to_json(), before, "a refusal changes nothing");
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "l.start", "b": {"plane": "Side"}}));
+    assert!((at(&s, "l.start").x - 10.0).abs() < 1e-9);
+    run(&mut s, "sketch.constraint.parallel", json!({"a": "l", "b": {"plane": "XZ"}}));
+    assert!((at(&s, "l.start").y - at(&s, "l.end").y).abs() < 1e-9);
+    // Either pick may be the plane, and moving it takes the held point along.
+    run(&mut s, "timeline.edit", json!({"feature": "Side", "set": {"plane.distance": "12"}}));
+    assert!((at(&s, "l.start").x - 12.0).abs() < 1e-9);
 }

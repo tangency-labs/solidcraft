@@ -47,6 +47,7 @@ fn source_label(app: &SolveApp, src: &LinkSource) -> String {
             }
         }
         LinkSource::Body { body } => name(body),
+        LinkSource::FeatureBodies { feature } => name(&app.session.doc.feature_label(*feature)),
         LinkSource::Vertex { body, .. } => {
             if body.is_empty() {
                 tr!(app, "ui.sketch_link_source.vertex_named").to_string()
