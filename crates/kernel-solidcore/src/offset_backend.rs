@@ -445,16 +445,24 @@ impl FirstCode {
         made
     }
 
-    /// `error`, the refusal shown, with its own code where it is the one noted; the defect a later try
-    /// met in its place. Pinned by `a_defect_of_a_later_try_goes_before_the_first_refusal`.
+    /// `error`, the refusal shown, with its own code where it is one noted; in the place of a refusal of
+    /// the wall, the defect a try met, the first one's too where a later refusal is shown. Pinned by
+    /// `a_defect_of_a_later_try_goes_before_the_first_refusal` and
+    /// `a_defect_of_any_drawing_is_the_answer_where_none_builds`.
     fn given_back(self, error: KernelError) -> KernelError {
-        if let Some((defect, code)) = self.defect {
-            return crate::failure::remember(defect, code);
+        let refusal = !is_the_answer(&error);
+        let mut noted = [self.defect, self.first].into_iter().flatten();
+        match noted.find(|(e, _)| *e == error || (refusal && is_the_answer(e))) {
+            Some((shown, code)) => crate::failure::remember(shown, code),
+            None => error,
         }
-        match self.first {
-            Some((first, code)) if first == error && crate::failure::code_for(&error) != code => crate::failure::remember(error, code),
-            _ => error,
-        }
+    }
+
+    /// [`FirstCode::given_back`] for a refused shell. What its later ways ask of the kernel's own
+    /// refusal, they still ask of the one shown before: a defect stops none of them.
+    fn given_back_to_shell(self, refusal: ShellRefusal) -> ShellRefusal {
+        let (error, failure) = *refusal;
+        Box::new((self.given_back(error), failure))
     }
 }
 
@@ -638,17 +646,25 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     };
     let once = |t: f64, rules: ShellRules| once_open_at(&opened, t, rules);
     // A refused wall whose intersections could be drawn otherwise where two faces touch is tried
-    // with that drawing (#36869); the refusal shown is the first ([`answers`]).
-    let settled = |t: f64, rules: ShellRules| {
+    // with that drawing (#36869); the refusal shown is the first ([`answers`]). A defect one of the
+    // drawings met is noted in `codes`, as none of them ends the search for it (#39522 review).
+    let drawn = |t: f64, rules: ShellRules, codes: &RefCell<FirstCode>| {
         let drawings = std::cell::Cell::new(0_u32);
         let draw = || {
             drawings.set(drawings.get() + 1);
-            once(t, rules)
+            let made = once(t, rules);
+            codes.borrow_mut().noting(made, |refusal| &refusal.0)
         };
         let stands = |done: &std::result::Result<_, ShellRefusal>| answers(done.as_ref().err().map(|refusal| &refusal.0), drawings.get() > 1);
         // Closing the narrow gaps in the offset faces' loops is a whole shell more, so it comes after
         // that (#37182).
         solidcore_ops::session::settling_narrow_gaps(|| solidcore_ops::session::settling_node_ends(draw, stands), stands)
+    };
+    // The same, with that defect as its answer where no drawing builds.
+    let settled = |t: f64, rules: ShellRules| {
+        let codes = RefCell::new(FirstCode::default());
+        let made = drawn(t, rules, &codes);
+        made.map_err(|refusal| codes.into_inner().given_back_to_shell(refusal))
     };
     // (#34749) A wall whose edges the stitch left wider than the B-rep allows (SMLib's tests #59
     // and #82), or whose offset walls do not close into a solid (copies parted too far for the
@@ -712,9 +728,9 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     let rest = std::sync::OnceLock::new();
     let rest_named = std::sync::atomic::AtomicBool::new(false);
     let is_final = || rest_named.load(std::sync::atomic::Ordering::Relaxed);
-    let tried = |t: f64, further: bool| {
+    let by_rules = |t: f64, further: bool, codes: &RefCell<FirstCode>| {
         let left = solidcore_ops::offset::shells_leaving_a_closing_hair();
-        let mut usual = settled(t, ShellRules::Usual);
+        let mut usual = drawn(t, ShellRules::Usual, codes);
         if let (true, Err(refusal)) = (further, &usual)
             && !ends_the_search(&refusal.0)
             && refusal.1.as_ref().is_some_and(room_was_left)
@@ -775,6 +791,13 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
         }
         retried(first, &|| settled(t, ShellRules::TouchingWalls))
     };
+    // Which of those ways is tried is told by the words of the first refusal, so a defect its other
+    // drawings met takes its place only once no way has built the wall.
+    let tried = |t: f64, further: bool| {
+        let codes = RefCell::new(FirstCode::default());
+        let made = by_rules(t, further, &codes);
+        made.map_err(|refusal| if is_final() { refusal } else { codes.into_inner().given_back_to_shell(refusal) })
+    };
     // The wall asked for, refused with an edge or a corner made by the rules of #34749 for them, is
     // made once more without those rules, as [`either_offset_edges`] does for the other offsets:
     // where the wall of a hole at the rim meets the wall of the side, the curve nearer to the edge's
@@ -799,10 +822,7 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
         let made = solidcore_ops::session::settling_offset_edges(noted, |done| {
             done.as_ref().err().is_none_or(|refusal| ends_the_search(&refusal.0) || crate::smlib_boolean::stopped(&refusal.0) || is_final())
         });
-        made.map_err(|refusal| {
-            let (error, failure) = *refusal;
-            Box::new((codes.into_inner().given_back(error), failure))
-        })
+        made.map_err(|refusal| codes.into_inner().given_back_to_shell(refusal))
     };
     // Last, where a march along a crossing curve turned aside at a point where two branches meet, the
     // shell is made once more by the usual rules with the marches going on there (#41868): neither
@@ -927,14 +947,17 @@ pub(crate) fn shell_outward(b: &Body, open: &[Vec3], thickness: f64) -> Result<(
     let tagged = sb.tagged(0).map_err(|e| failed("shell", "tag", e))?;
     let attempt = || {
         crate::validation::validating(crate::Validation::EachStep, || {
+            // (a defect one of the drawings met is the answer where none builds, as in [`shell_with_walls`])
+            let drawn = RefCell::new(FirstCode::default());
+            let once = || {
+                let made = tagged.shell_faces_with_walls(&opened.smlib, thickness, ShellRules::Usual);
+                drawn.borrow_mut().noting(made.map_err(|e| refused("shell", Some(thickness), e)), |e| e)
+            };
             let made = solidcore_ops::session::settling_narrow_gaps(
-                || {
-                    let once = || tagged.shell_faces_with_walls(&opened.smlib, thickness, ShellRules::Usual);
-                    solidcore_ops::session::settling_node_ends(once, std::result::Result::is_ok)
-                },
+                || solidcore_ops::session::settling_node_ends(once, std::result::Result::is_ok),
                 std::result::Result::is_ok,
             );
-            let (result, walls) = made.map_err(|e| refused("shell", Some(thickness), e))?;
+            let (result, walls) = made.map_err(|e| drawn.into_inner().given_back(e))?;
             finish_run("shell", b, &sb, order.clone(), result).map(|finished| (finished, walls))
         })
         .0
@@ -2033,6 +2056,47 @@ mod tests {
             assert_eq!(is_the_answer(&error), first || second, "{first} {second}");
             assert_eq!(code_for(&error).map(|c| c.kind), Some(shown), "{first} {second}");
         }
+    }
+
+    /// (#39522 review) The drawings of one wall, of which the settlement shows the first refusal or a
+    /// later one: a defect that any of them met is the answer where none builds, with its own code. A
+    /// stop stays the answer over a defect met before it, and a refusal alone stays the refusal shown.
+    #[test]
+    fn a_defect_of_any_drawing_is_the_answer_where_none_builds() {
+        use crate::failure::{ErrorCode, code_for, remember};
+        use solidcore_ops::{Error, ErrorKind, OffsetRefusal};
+        let error = |defect, kind: u16| {
+            let phrase = format!("a gap's ends, drawing {kind}");
+            let why = OffsetRefusal::Phrase { class: ErrorKind::StageFailed, defect, phrase };
+            crate::smlib_error("shell", solidcraft_smlib::Error::Refused(Error::OffsetRefused { face: None, why }))
+        };
+        // (which of the three drawings met a defect, the one the settlement shows, the one told)
+        for (met, shown, told) in [
+            ([false, true, false], 0, 1),
+            ([false, true, false], 2, 1),
+            ([true, false, false], 2, 0),
+            ([false, false, true], 0, 2),
+            ([false, false, false], 0, 0),
+        ] {
+            let mut codes = FirstCode::default();
+            let made: Vec<KernelError> = (0_u16..)
+                .zip(met)
+                .map(|(kind, defect)| {
+                    let code = ErrorCode { call: "offset".into(), kind, operation: "offset".into(), class: "refusal".into() };
+                    codes.noting(Err::<(), _>(remember(error(defect, kind), Some(code))), |e| e).unwrap_err()
+                })
+                .collect();
+            let answer = codes.given_back(made[shown].clone());
+            assert_eq!(answer, made[told], "{met:?}, {shown} shown");
+            assert_eq!(code_for(&answer).map(|c| c.kind), u16::try_from(told).ok(), "{met:?}, {shown} shown");
+        }
+
+        let mut codes = FirstCode::default();
+        for defect in [false, true] {
+            codes.noting(Err::<(), _>(error(defect, 1)), |e| e).unwrap_err();
+        }
+        let stopped = KernelError::Stopped("shell".into());
+        assert_eq!(codes.given_back(stopped.clone()), stopped);
     }
 
     /// [`require_volume`] refuses a body that encloses nothing (#38961), here a flat 10 × 10
