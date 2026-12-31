@@ -38,8 +38,9 @@ pub struct FramesRefused(pub String);
 /// The blend sections of one kernel ([`crate::OpKind::Sections`]).
 pub trait Sections: Backend {
     /// The frames of a cross-section given by its points in order (the polyline through them),
-    /// at `stations` stations of even arc length, leaving along `leave` with no bend.
-    fn point_frames(&self, points: &[[f64; 3]], leave: [f64; 3], stations: usize) -> Result<Vec<BlendFrame>, FramesRefused>;
+    /// at `stations` stations of even arc length on the part `between` two shares of its length
+    /// (0 to 1 for all of it), leaving along `leave` with no bend.
+    fn point_frames(&self, points: &[[f64; 3]], leave: [f64; 3], stations: usize, between: [f64; 2]) -> Result<Vec<BlendFrame>, FramesRefused>;
     /// For each open section, given its first and last point in the blend's order, whether to
     /// turn it round so that it runs the way the one before it does.
     fn open_section_turns(&self, ends: &[[[f64; 3]; 2]]) -> Result<Vec<bool>, TurnRefusal>;

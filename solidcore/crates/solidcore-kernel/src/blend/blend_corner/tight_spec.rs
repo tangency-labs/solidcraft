@@ -14,7 +14,11 @@ use crate::nurbs::b_spline_curve::p1::{BSplineCurveForm, KnotType};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::p1::{BSplineSurfaceForm, CanonicalSurfaceData};
 use crate::nurbs::b_spline_surface::{BSplineSurface, SurfParamType};
-use crate::surface::implicit::{lies_on, AnalyticSupport};
+use crate::nurbs::math::NOW;
+use crate::nurbs::srf_basic::{WEIGHT_MAX, WEIGHT_MIN};
+use crate::query::curve_folds::bernstein_product;
+use crate::surface::implicit::{lies_on, AnalyticSupport, Implicit};
+use crate::surface::surface::assert_valid::fails_net_fold_test;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::Surface;
 use core::f64::consts::FRAC_1_SQRT_2;
@@ -34,10 +38,35 @@ const MIN_TURN_DROP: f64 = 1.0e-10;
 /// Relative tolerance for certifying the lifted rational cubic UV curve on a flanking cylinder.
 const UV_LIFT_REL_TOL: f64 = 1.0e-12;
 
-/// The exact geometric specification of a tight-corner corner patch where a floor round of
-/// radius `round_radius` (`R >= r`) crosses a concave vertical cylinder of radius
-/// `corner_radius` (`r`) between two planar walls square to the floor plane; a chamfer of
-/// distance `R` there (#12127) takes the same spec, its corner the patch's chord surface
+/// How far, relative to the corner's own size, a net may lie from the one
+/// [`TightCornerSpec::ball_patch_from_points`] makes and still be that surface: the rounding of
+/// scaling a body, storing it and reading it back.
+const SAME_NET_REL_TOL: f64 = 1.0e-10;
+
+/// `cos(76 degrees)`: half the turn between walls 28 degrees apart
+/// ([`TightCornerSpec::keeps_biquadratic_patch`]).
+const SHARP_CORNER_HALF_TURN_COS: f64 = 0.241_921_895_599_667_7;
+
+/// `cos(0.625 degrees)`: half the turn between walls 178.75 degrees apart
+/// ([`TightCornerSpec::keeps_biquadratic_patch`]).
+const FLAT_CORNER_HALF_TURN_COS: f64 = 0.999_940_505_000_149_7;
+
+/// The rounding of a net's coordinates, relative to their distance from the origin, that
+/// [`corner_of_ball_patch`] allows on top of [`SAME_NET_REL_TOL`]: some roundings of moving and
+/// turning the body and of reading the corner off its points. It is no allowance for another
+/// surface: 6e-8 a million away.
+const SAME_NET_ROUNDOFF: f64 = 256.0 * f64::EPSILON;
+
+/// Rounding allowance for recognizing the exact parallel-axis class of the curved
+/// construction. A geometric tilt within `ORTHO_TOL` is not this class: projecting
+/// such a cylinder into the base would replace its elliptic section by a circle.
+const OFFSET_FRAME_ROUNDOFF: f64 = 64.0 * f64::EPSILON;
+
+/// The exact frame of a tight-corner patch where a floor round of radius `round_radius`
+/// (`R >= r`) crosses a vertical cylinder of radius `corner_radius` (`r`). Two planar walls
+/// square to the floor determine the original fan directly from this frame. A cylindrical
+/// wall retains its exact offsets in [`CylindricalCornerOffsets`]. A chamfer of distance `R`
+/// between planes takes the same spec, its corner the patch's chord surface
 /// ([`Self::chord_patch_for_rails`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TightCornerSpec {
@@ -45,13 +74,273 @@ pub struct TightCornerSpec {
     pub axis_origin: Point3,
     /// Unit outward normal `n_F` of the floor plane `F` (pointing into air / toward the ball).
     pub base_normal: Vec3,
-    /// Unit outward normals `[n_1, n_2]` of the two flanking planar walls (pointing into air /
-    /// toward `O_r`), ordered from the start (`u = 0`) to the end (`u = 1`) of the arc edge.
+    /// Unit ball-side normals `[n_1, n_2]` at the original wall tangencies, pointing toward
+    /// `O_r`, ordered from the start (`u = 0`) to the end (`u = 1`) of the arc edge.
+    /// For a curved wall its own offsets retain the changing normal beyond that tangency.
     pub wall_normals: [Vec3; 2],
     /// Radius `r > 0` of the vertical concave cylinder `Cr`.
     pub corner_radius: f64,
     /// Radius `R >= r` of the floor round.
     pub round_radius: f64,
+}
+
+/// Actual wall offsets, before constructing a corner surface. A cylindrical offset
+/// is not the existing planar fan with a different apex.
+#[derive(Debug, Clone, Copy)]
+pub enum TightCornerSupports {
+    /// The existing two-plane construction, with unchanged intersection arithmetic.
+    Planar {
+        /// The planar fan's specification.
+        spec: TightCornerSpec,
+        /// Intersection of the unoffset walls and the base.
+        sharp_corner: Point3,
+        /// Intersection of the walls offset by R and the base.
+        apex: Point3,
+    },
+    /// Contacts for one plane and one cylinder square to the base. This
+    /// is not a certified corner patch or a proof of room within trimmed faces.
+    Cylindrical(CylindricalCornerOffsets),
+}
+
+/// Exact offsets of one planar wall and one cylindrical wall. For plane normal n,
+/// axis projection C, cylinder radius B and ball side s = +/-1, the section join
+/// P(q) solves n.(P-W) = q and |P-C| = B+s*q. Its branch follows the original
+/// corner centre O, never a tangent plane to the cylindrical wall.
+#[derive(Debug, Clone, Copy)]
+pub struct CylindricalCornerOffsets {
+    frame: TightCornerSpec,
+    plane_side: usize,
+    cylinder_origin: Point3,
+    cylinder_radius: f64,
+    cylinder_side: f64,
+    plane_normal: Vec3,
+    branch: Vec3,
+    tol: f64,
+}
+
+impl CylindricalCornerOffsets {
+    /// The same offsets with the two walls exchanged, for the opposite direction
+    /// of the pseudo-B-rep's tip rail. The geometric branch itself does not move.
+    #[must_use]
+    pub fn reversed_walls(self) -> Self {
+        let [n0, n1] = self.frame.wall_normals;
+        Self {
+            frame: TightCornerSpec {
+                wall_normals: [n1, n0],
+                ..self.frame
+            },
+            plane_side: 1 - self.plane_side,
+            ..self
+        }
+    }
+
+    /// The original tip cylinder's frame, in the input walls' order.
+    #[must_use]
+    pub const fn frame(&self) -> TightCornerSpec {
+        self.frame
+    }
+
+    /// Signed distance along the selected branch of the offset intersection.
+    /// A positive value identifies the same branch as the original tip cylinder.
+    #[must_use]
+    pub fn branch_coordinate(&self, point: Point3) -> f64 {
+        (point - self.cylinder_origin).dot(self.branch)
+    }
+
+    /// The cylindrical wall's axis projection into the base, radius and offset side.
+    /// Side +1 offsets away from the cylinder axis; side -1 offsets towards it.
+    #[must_use]
+    pub const fn cylindrical_wall(&self) -> (Point3, f64, f64) {
+        (
+            self.cylinder_origin,
+            self.cylinder_radius,
+            self.cylinder_side,
+        )
+    }
+
+    /// The planar wall's unit normal towards the ball.
+    #[must_use]
+    pub const fn plane_normal(&self) -> Vec3 {
+        self.plane_normal
+    }
+
+    /// The planar wall's side in the original pair.
+    #[must_use]
+    pub const fn plane_side(&self) -> usize {
+        self.plane_side
+    }
+
+    /// The tolerance used to certify the actual supports.
+    #[must_use]
+    pub const fn tolerance(&self) -> f64 {
+        self.tol
+    }
+
+    /// Rounding enclosure for the subtraction and dot product in
+    /// [`Self::branch_coordinate`], including coordinates of the cylinder's own axis.
+    #[must_use]
+    pub fn branch_roundoff(&self, point: Point3) -> f64 {
+        crate::nurbs::math::gamma(64)
+            * (1.0 + self.cylinder_origin.max_dimension() + point.max_dimension())
+    }
+
+    /// The caller has already checked the base and corner cylinder. Certify the
+    /// curved wall on its own cylinder, including tangency and the ball's side.
+    fn derive(
+        k: &Kernel,
+        frame: TightCornerSpec,
+        plane_side: usize,
+        wall: &Surface,
+        tol: f64,
+    ) -> Result<Self> {
+        let (point, axis, radius) = certified_cylinder(k, wall, tol)?;
+        if !(is_finite_point(point)
+            && is_finite_point(axis)
+            && radius.is_finite()
+            && radius > EFF_ZERO
+            && axis.cross(frame.base_normal).length() <= OFFSET_FRAME_ROUNDOFF)
+        {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "tight-corner wall cylinder is not perpendicular to the base",
+            ));
+        }
+        let cylinder_origin =
+            point - frame.base_normal * (point - frame.axis_origin).dot(frame.base_normal);
+        let (plane_normal, curved_normal) = match (plane_side, frame.wall_normals) {
+            (0, [n0, n1]) => (n0, n1),
+            (1, [n0, n1]) => (n1, n0),
+            _ => {
+                return Err(SolidError::invalid_input(
+                    OP_CREATE,
+                    "invalid planar wall side",
+                ))
+            }
+        };
+        let contact = frame.axis_origin - curved_normal * frame.corner_radius;
+        let radial = contact - cylinder_origin;
+        let outward = radial.unitize()?;
+        let cylinder_side = if outward.dot(curved_normal) > 0.0 {
+            1.0
+        } else {
+            -1.0
+        };
+        let sin_tol = (tol / frame.corner_radius).clamp(1.0e-9, 1.0e-3);
+        if (radial.length() - radius).abs() > tol || outward.cross(curved_normal).length() > sin_tol
+        {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "tight-corner wall cylinder is not tangent on the ball side",
+            ));
+        }
+        let tangent = frame.base_normal.cross(plane_normal).unitize()?;
+        let branch = if (frame.axis_origin - cylinder_origin).dot(tangent) > 0.0 {
+            tangent
+        } else {
+            -tangent
+        };
+        let offsets = Self {
+            frame,
+            plane_side,
+            cylinder_origin,
+            cylinder_radius: radius,
+            cylinder_side,
+            plane_normal,
+            branch,
+            tol,
+        };
+        // rho(q)^2-a(q)^2 is affine in q (the quadratic terms cancel), as is rho.
+        // Positive endpoints prove a regular intersection over all of [0,R].
+        // A negative radicand is never clamped to make a ball fit.
+        offsets.join_at_offset(0.0)?;
+        offsets.join_at_offset(frame.round_radius)?;
+        offsets.ball_center()?;
+        offsets.wall_contacts()?;
+        if offsets
+            .join_at_offset(frame.corner_radius)?
+            .distance(frame.axis_origin)
+            > tol
+        {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "tight-corner wall offsets do not meet at the corner cylinder's axis",
+            ));
+        }
+        Ok(offsets)
+    }
+
+    /// Intersection in the base plane of the real walls offset by q towards the ball.
+    /// At q=r this is O; at q=R it is the floor contact of the ball touching both walls.
+    ///
+    /// # Errors
+    /// Non-finite/out-of-range q, a collapsed cylinder offset, or no regular intersection.
+    pub fn join_at_offset(&self, q: f64) -> Result<Point3> {
+        if !(q.is_finite() && q >= 0.0 && q <= self.frame.round_radius) {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "wall offset must lie in [0,R]",
+            ));
+        }
+        let along = (self.frame.axis_origin - self.cylinder_origin).dot(self.plane_normal)
+            + (q - self.frame.corner_radius);
+        let rho = self.cylinder_radius + self.cylinder_side * q;
+        let transverse2 = (rho - along) * (rho + along);
+        if !(rho.is_finite() && rho > EFF_ZERO && transverse2.is_finite() && transverse2 > 0.0) {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "the ball does not fit the plane and cylindrical wall offsets",
+            ));
+        }
+        let join =
+            self.cylinder_origin + self.plane_normal * along + self.branch * transverse2.sqrt();
+        if !is_finite_point(join) {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "non-finite wall offset intersection",
+            ));
+        }
+        Ok(join)
+    }
+
+    /// Centre of the radius-R ball touching the base and both real walls.
+    ///
+    /// # Errors
+    /// Those of [`Self::join_at_offset`], or a non-finite centre.
+    pub fn ball_center(&self) -> Result<Point3> {
+        let center = self.join_at_offset(self.frame.round_radius)?
+            + self.frame.base_normal * self.frame.round_radius;
+        if !is_finite_point(center) {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "non-finite ball centre",
+            ));
+        }
+        Ok(center)
+    }
+
+    /// Ball contacts on the real walls, in the original support order. The curved
+    /// foot uses its radial normal at the new centre, not at the old corner tangency.
+    ///
+    /// # Errors
+    /// Those of [`Self::ball_center`] and radial normalization.
+    pub fn wall_contacts(&self) -> Result<[Point3; 2]> {
+        let center = self.ball_center()?;
+        let up = self.frame.base_normal * self.frame.round_radius;
+        let radial = (center - up - self.cylinder_origin).unitize()?;
+        let planar = center - self.plane_normal * self.frame.round_radius;
+        let curved = self.cylinder_origin + radial * self.cylinder_radius + up;
+        if !is_finite_point(planar) || !is_finite_point(curved) {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "non-finite wall contact",
+            ));
+        }
+        Ok(if self.plane_side == 0 {
+            [planar, curved]
+        } else {
+            [curved, planar]
+        })
+    }
 }
 
 fn is_finite_point(p: Point3) -> bool {
@@ -133,6 +422,46 @@ impl TightCornerSpec {
         ball_wall_hints: [Vec3; 2],
         tol: f64,
     ) -> Result<(Self, Point3, Point3)> {
+        match Self::derive_support_geometry(
+            k,
+            base,
+            cylinder,
+            walls,
+            round_radius,
+            ball_base_hint,
+            ball_wall_hints,
+            tol,
+        )? {
+            TightCornerSupports::Planar {
+                spec,
+                sharp_corner,
+                apex,
+            } => Ok((spec, sharp_corner, apex)),
+            TightCornerSupports::Cylindrical(_) => Err(SolidError::invalid_input(
+                OP_CREATE,
+                "a cylindrical-wall corner needs its smooth fan, not the planar bridge patch",
+            )),
+        }
+    }
+
+    /// Derives real support offsets. Two planes retain the existing fan specification;
+    /// one plane and one cylinder give exact offset contacts for the smooth fan.
+    /// This does not authorize a planar fan or bypass the ball/trimmed-face room checks.
+    ///
+    /// # Errors
+    /// Invalid support geometry, walls other than planes/cylinders, or no regular
+    /// intersection of the offset walls. Room within trimming loops is a separate check.
+    #[allow(clippy::too_many_arguments)]
+    pub fn derive_support_geometry(
+        k: &Kernel,
+        base: &Surface,
+        cylinder: &Surface,
+        walls: [&Surface; 2],
+        round_radius: f64,
+        ball_base_hint: Vec3,
+        ball_wall_hints: [Vec3; 2],
+        tol: f64,
+    ) -> Result<TightCornerSupports> {
         if !(round_radius.is_finite() && round_radius > EFF_ZERO && tol.is_finite() && tol > 0.0) {
             return Err(SolidError::invalid_input(
                 OP_CREATE,
@@ -180,12 +509,86 @@ impl TightCornerSpec {
         let axis_origin = cyl_point - n_f * (cyl_point - bp.point).dot(n_f);
 
         let [w0, w1] = walls;
-        let wp0 = w0.is_planar(k, tol)?;
-        let wp1 = w1.is_planar(k, tol)?;
+        let mut wp0 = w0.is_planar(k, tol)?;
+        let mut wp1 = w1.is_planar(k, tol)?;
+        // An actual cylinder remains curved, even when its finite patch happens
+        // to lie within the planarity tolerance. Keep the two-plane arithmetic.
+        if matches!(
+            AnalyticSupport::of(w0),
+            Some(AnalyticSupport::Cylinder { .. })
+        ) {
+            wp0.is_planar = false;
+        }
+        if matches!(
+            AnalyticSupport::of(w1),
+            Some(AnalyticSupport::Cylinder { .. })
+        ) {
+            wp1.is_planar = false;
+        }
         if !wp0.is_planar || !wp1.is_planar {
-            return Err(SolidError::invalid_input(
-                OP_CREATE,
-                "tight-corner flanking wall supports must be planar",
+            let (plane_side, plane, plane_hint, curved, curved_hint) =
+                match (wp0.is_planar, wp1.is_planar) {
+                    (true, false) => (0, wp0, hint_w0, w1, hint_w1),
+                    (false, true) => (1, wp1, hint_w1, w0, hint_w0),
+                    _ => {
+                        return Err(SolidError::invalid_input(
+                            OP_CREATE,
+                            "a tight corner needs at least one planar wall",
+                        ))
+                    }
+                };
+            let plane_normal = if plane.normal.dot(plane_hint) >= 0.0 {
+                plane.normal
+            } else {
+                -plane.normal
+            }
+            .unitize()?;
+            if cyl_axis.cross(n_f).length() > OFFSET_FRAME_ROUNDOFF
+                || plane_normal.dot(n_f).abs() > OFFSET_FRAME_ROUNDOFF
+                || curved_hint.dot(n_f).abs() > OFFSET_FRAME_ROUNDOFF
+            {
+                return Err(SolidError::invalid_input(
+                    OP_CREATE,
+                    "cylindrical-wall offsets require parallel cylinder axes square to the base",
+                ));
+            }
+            if plane_normal.cross(plane_hint).length() > sin_tol
+                || ((axis_origin - plane.point).dot(plane_normal) - r).abs() > tol
+            {
+                return Err(SolidError::invalid_input(
+                    OP_CREATE,
+                    "tight-corner wall plane is not tangent on the ball side",
+                ));
+            }
+            // The curved fan's tangent-plane proof needs actual planes, not
+            // surfaces whose sampled deviation merely fits the planarity budget.
+            // Keep this identity check out of the unchanged two-plane branch.
+            let planar_wall = if plane_side == 0 { w0 } else { w1 };
+            for (support, origin, normal) in [
+                (base, bp.point, n_f),
+                (planar_wall, plane.point, plane_normal),
+            ] {
+                let Some(form) = as_b_spline(k, support)? else {
+                    return Err(SolidError::invalid_input(
+                        OP_CREATE,
+                        "smooth corner plane support has no NURBS form",
+                    ));
+                };
+                if !lies_on(&form, &Implicit::Plane { origin, normal })? {
+                    return Err(SolidError::invalid_input(
+                        OP_CREATE,
+                        "smooth corner support is not an exact plane",
+                    ));
+                }
+            }
+            let normals = if plane_side == 0 {
+                [plane_normal, curved_hint]
+            } else {
+                [curved_hint, plane_normal]
+            };
+            let frame = Self::new(axis_origin, n_f, normals, r, round_radius)?;
+            return Ok(TightCornerSupports::Cylindrical(
+                CylindricalCornerOffsets::derive(k, frame, plane_side, curved, tol)?,
             ));
         }
         let orient_wall = |n: Vec3, hint: Vec3| -> Result<Vec3> {
@@ -237,7 +640,11 @@ impl TightCornerSpec {
             + (u1 * (d0_sharp + round_radius) + u2 * (d1_sharp + round_radius)) * inv_det;
 
         let spec = Self::new(axis_origin, n_f, [n0_h, n1_h], r, round_radius)?;
-        Ok((spec, v_sharp, p_apex))
+        Ok(TightCornerSupports::Planar {
+            spec,
+            sharp_corner: v_sharp,
+            apex: p_apex,
+        })
     }
     /// Validates and constructs a [`TightCornerSpec`].
     ///
@@ -466,8 +873,8 @@ impl TightCornerSpec {
         Ok((self.round_radius - self.corner_radius) * (sh / ch))
     }
 
-    /// Builds the canonical exact `3 x 3` rational biquadratic Bézier surface (`u` from `V_1` to
-    /// `V_2`, `v = 0` at top arc `U_1 -> U_2`, `v = 1` at degenerate floor pole `P`).
+    /// Builds the canonical `3 x 3` rational biquadratic Bézier surface tight corners were built
+    /// with before #42251 (`u` from `V_1` to `V_2`, `v = 0` at top arc `U_1 -> U_2`, `v = 1` at degenerate floor pole `P`).
     ///
     /// # Errors
     ///
@@ -490,9 +897,14 @@ impl TightCornerSpec {
         self.patch_from_points(base_is_rail0, v_sharp, p_apex)
     }
 
-    /// Builds the exact `3 x 3` rational biquadratic Bézier surface from explicit virtual sharp
+    /// Builds the `3 x 3` rational biquadratic Bézier surface from explicit virtual sharp
     /// corner `v_sharp` (`F ∩ W1 ∩ W2`) and floor apex `p_apex` (`F ∩ (W1 + R n1) ∩ (W2 + R n2)`),
     /// derived directly from the actual support faces.
+    ///
+    /// Bodies saved before #42251 hold this patch. It has the sides and the tangent planes along
+    /// them of [`Self::ball_patch_from_points`], but between them it leaves the ball's surface
+    /// and bends tighter than `r`, so new corners are built with it only where the ball's net
+    /// would not do ([`Self::build_fillet_geom_parts`]).
     ///
     /// # Errors
     ///
@@ -549,6 +961,181 @@ impl TightCornerSpec {
         })
     }
 
+    /// Builds the surface the ball rolls out in the corner (#42251), exactly, as a rational Bézier
+    /// patch of degree `(2, 8)`, from the same points as [`Self::patch_from_points`]: `u` runs
+    /// from `V_1` to `V_2` and `v` between the arc on `Cr` and the apex `P`.
+    ///
+    /// The flanking rounds' axes lie `R` off the base and `R` off their walls. The ball of radius
+    /// `r` that touches both rounds from inside has its centre `R - r` from both axes, on the
+    /// quarter ellipse `C = O + (P - O) (1 - c) + n_F (R - (R - r) s)`, with `(c, s)` the cosine
+    /// and sine of an angle from 0 (the ball in `Cr`) to 90 degrees (the ball on the base at
+    /// `P`). It touches round `i` at `C - r m_i`, `m_i = c n_i + s n_F`, and the patch's section
+    /// there is the ball's arc between the two contacts. Every principal radius of such a canal
+    /// surface is at least `r`, so an offset by less than `r` never folds.
+    ///
+    /// With `w = [1, 1/sqrt 2, 1]` the seams' weights, `c = c_w / w` and `s = s_w / w` are
+    /// quadratics over `w`. The half angle `a` of a section has `cos^2 a = (1 + m_1 . m_2) / 2 =
+    /// 1 - (c s_h)^2`, `s_h = sin(theta_0 / 2)`, which is `f g / w^2` with `f = w - s_h c_w` and
+    /// `g = w + s_h c_w`. So the arc is the conic of weights `f w^2, f g t, g t^2`, polynomial in
+    /// `v` with no square root, for any quadratic `t`, which only moves the points of a section
+    /// along it. `t / w` runs from `c_h / (1 + s_h)`, level there, to 1: both ends' weights are
+    /// equal at `v = 0` (the arc on `Cr` keeps its weights `[1, c_h, 1]`) and at the apex and
+    /// nearly so between, so a section's points are spread evenly, and the lines of constant `u`
+    /// leave the arc along `Cr`'s rulings. The sides `u = 0` and `u = 1` are the seams'
+    /// quadratics times a common factor, so [`Self::patch_seam_uv_curve`] holds pointwise.
+    ///
+    /// The apex weighs `1 / (1 - s_h)`, which grows as the walls close in on each other. Past
+    /// about 163 degrees of turn all weights are halved until they are within what a net holds;
+    /// past about 176 degrees none of that is enough, and there is no such patch: `None`.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` if `half_turn_cos` is degenerate; those of
+    /// [`BSplineSurface::create_canonical`].
+    pub fn ball_patch_from_points(
+        &self,
+        base_is_rail0: bool,
+        v_sharp: Point3,
+        p_apex: Point3,
+    ) -> Result<Option<BSplineSurface>> {
+        let ch = self.half_turn_cos();
+        if ch <= MIN_HALF_TURN_COS {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "degenerate half-turn cosine",
+            ));
+        }
+        let sh = (1.0 - ch * ch).max(0.0).sqrt();
+        let [v0, v1] = self.wall_contacts();
+        let up = self.base_normal * self.round_radius;
+        let h = FRAC_1_SQRT_2;
+        let w = [1.0, h, 1.0];
+        let c_w = [1.0, h, 0.0];
+        let s_w = [0.0, h, 1.0];
+        // `f = w - s_h c_w`, its `1 - s_h` without cancellation
+        let drop = ch * ch / (1.0 + sh);
+        let f = [drop, h * drop, 1.0];
+        let g = [1.0 + sh, h * (1.0 + sh), 1.0];
+        let even = ch / (1.0 + sh);
+        let t = [even, h * even, 1.0];
+        // each section's weights, one common factor `1 / (1 - s_h)` bringing the arc's to
+        // `[1, c_h, 1]`
+        let over = |q: [f64; 3]| q.map(|x| x / drop);
+        let ww = bernstein_product(&w, &w);
+        let side0 = bernstein_product(&ww, &over(f));
+        let side1 = bernstein_product(&bernstein_product(&t, &t), &over(g));
+        let fgt = bernstein_product(&bernstein_product(&f, &over(g)), &t);
+
+        // the sides' rows: a seam's homogeneous quadratic times that side's factor. The middle
+        // row: `(f g C + r w^2 (m_1 + m_2) / 2) t`, homogeneous
+        let (n_f, radius) = (self.base_normal, self.corner_radius);
+        let [n0, n1] = self.wall_normals;
+        let axis = self.axis_origin;
+        let along = p_apex - axis;
+        let lift = self.round_radius - radius;
+        let half = (n0 + n1) * (0.5 * radius / drop);
+        let wwt = bernstein_product(&ww, &t);
+        let mut rows: [[Vec<f64>; 4]; 3] = Default::default();
+        let [row0, row1, row2] = &mut rows;
+        for (dir, unit) in [
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // relative to the ball's first centre's foot, so far from the origin nothing is lost
+            let at = |p: Point3| (p - axis).dot(unit);
+            let seam = |v: Point3| [at(v + up), h * at(v), at(p_apex)];
+            let mut centre = [0.0; 3];
+            let mut touch = [0.0; 3];
+            for (((c_slot, t_slot), &wk), (&ck, &sk)) in centre
+                .iter_mut()
+                .zip(&mut touch)
+                .zip(&w)
+                .zip(c_w.iter().zip(&s_w))
+            {
+                *c_slot =
+                    (along * (wk - ck) + n_f * (self.round_radius * wk - lift * sk)).dot(unit);
+                *t_slot = -(half * ck + n_f * (radius / drop * sk)).dot(unit);
+            }
+            let middle = bernstein_product(&fgt, &centre)
+                .iter()
+                .zip(&bernstein_product(&wwt, &touch))
+                .map(|(x, y)| x + y)
+                .collect();
+            for (row, value) in [
+                (&mut *row0, bernstein_product(&side0, &seam(v0))),
+                (&mut *row1, middle),
+                (&mut *row2, bernstein_product(&side1, &seam(v1))),
+            ] {
+                if let Some(slot) = row.get_mut(dir) {
+                    *slot = value;
+                }
+            }
+        }
+        for (row, factor) in [(row0, &side0), (row1, &fgt), (row2, &side1)] {
+            row[3] = bernstein_product(factor, &w);
+        }
+        let (lightest, heaviest) = rows
+            .iter()
+            .flat_map(|[_, _, _, wts]| wts)
+            .fold((ch, 1.0_f64), |(least, most), &wt| {
+                (least.min(wt), most.max(wt))
+            });
+        let mut fit = 1.0;
+        while heaviest * fit > WEIGHT_MAX {
+            fit *= 0.5;
+        }
+        if lightest * fit < WEIGHT_MIN {
+            return Ok(None);
+        }
+
+        // Control points in u-major order: index = i * 9 + j. The ends of the rows, the arc on
+        // `Cr` and the apex, are the given points themselves.
+        let tops = [v0 + up, v_sharp + up, v1 + up];
+        let mut points = Vec::with_capacity(27);
+        let mut weights = Vec::with_capacity(27);
+        for (([xs, ys, zs, wts], top), top_w) in rows.iter().zip(tops).zip([1.0, ch, 1.0]) {
+            let last = wts.len().saturating_sub(1);
+            let mut row: Vec<(Point3, f64)> = xs
+                .iter()
+                .zip(ys)
+                .zip(zs)
+                .zip(wts)
+                .enumerate()
+                .map(|(j, (((x, y), z), wt))| match j {
+                    0 => (top, top_w),
+                    _ if j == last => (p_apex, *wt),
+                    _ => (axis + Vec3::new(x / wt, y / wt, z / wt), *wt),
+                })
+                .collect();
+            if base_is_rail0 {
+                row.reverse();
+            }
+            for (point, weight) in row {
+                points.push(point);
+                weights.push(weight * fit);
+            }
+        }
+        let knots = [0.0, 1.0];
+        BSplineSurface::create_canonical(&CanonicalSurfaceData {
+            u_degree: 2,
+            v_degree: 8,
+            control_points: &points,
+            form: BSplineSurfaceForm::Unspecified,
+            u_multiplicities: &[3, 3],
+            v_multiplicities: &[9, 9],
+            u_knots: &knots,
+            v_knots: &knots,
+            knot_type: KnotType::PiecewiseBezierKnots,
+            weights: Some(&weights),
+            uv_domain: None,
+        })
+        .map(Some)
+    }
+
     /// Exact 3D rational quadratic elliptical seam curve along `side` (`0` = `V_1`, `1` = `V_2`)
     /// over `[0, 1]`.
     ///
@@ -589,7 +1176,7 @@ impl TightCornerSpec {
     }
 
     /// Exact 2D UV trim curve of the seam along `side` (`0` -> `u = 0`, `1` -> `u = 1`) on
-    /// [`Self::patch_for_rails`], parameterized on `[0, 1]` to match [`Self::seam_curve`]
+    /// [`Self::ball_patch_from_points`] and [`Self::patch_for_rails`], parameterized on `[0, 1]` to match [`Self::seam_curve`]
     /// pointwise identically (`S(uv(s)) == C(s)` for all `s in [0, 1]`).
     ///
     /// # Errors
@@ -740,6 +1327,22 @@ impl TightCornerSpec {
         Ok(None)
     }
 
+    /// Whether the corner keeps the patch of [`Self::patch_from_points`] for the angle between its
+    /// walls, as before #42251:
+    ///
+    /// * under 28 degrees, where the control points of the ball's surface can turn back on
+    ///   themselves by more than the 170 degrees the validity check allows, though the surface
+    ///   does not fold. From 28 degrees up they stay under it as the round comes down to the
+    ///   upright one's size, so the corner's outward offsets, which tend there, pass too;
+    /// * over 178.75 degrees, where the patch is a sliver some hundredths of `r` wide and the two
+    ///   surfaces are one: the bend is that of `r` within 1 part in 10000 and the volume
+    ///   within 1 in 10^9. With fewer control points to crowd, the patch is refused less often
+    ///   when it is offset and extended.
+    fn keeps_biquadratic_patch(&self) -> bool {
+        let ch = self.half_turn_cos();
+        ch < SHARP_CORNER_HALF_TURN_COS || ch > FLAT_CORNER_HALF_TURN_COS
+    }
+
     /// Builds [`FilletGeomParts`] for the tight-corner patch derived directly from its four
     /// actual support surfaces (`base`, `cylinder`, `walls`), attaching its certified
     /// [`crate::surface::procedural_blend::corner::CornerDefinition`] (`TightCorner`, bound `0`).
@@ -769,8 +1372,19 @@ impl TightCornerSpec {
             self.wall_normals,
             tol,
         )?;
-        let net = derived.patch_from_points(base_is_rail0, v_sharp, p_apex)?;
-        let mut surface = Surface::from(net);
+        let ball = if derived.keeps_biquadratic_patch() {
+            None
+        } else {
+            derived
+                .ball_patch_from_points(base_is_rail0, v_sharp, p_apex)?
+                .map(Surface::from)
+        };
+        // A round some hundred times the upright one crowds the control points of the ball's
+        // surface too, until they turn back on themselves at any angle
+        let mut surface = match ball {
+            Some(ball) if !fails_net_fold_test(k, &ball)? => ball,
+            _ => Surface::from(derived.patch_from_points(base_is_rail0, v_sharp, p_apex)?),
+        };
         let definition = CornerDefinition::tight_corner(k, base, cylinder, walls, derived, tol)?;
         surface.set_corner_definition(definition);
 
@@ -1004,7 +1618,7 @@ impl TightCornerSpec {
         })
     }
 
-    /// Exact closed-form solid volume directly under this corner patch (bounded laterally by the
+    /// Exact closed-form solid volume directly under [`Self::patch`] (bounded laterally by the
     /// vertical planes through `(P, V_1)` and `(P, V_2)` and the cylinder `Cr`):
     /// `(1 / 3) R (r (R - r) tan(theta_0 / 2) + (1 / 2) r^2 theta_0)`.
     ///
@@ -1048,4 +1662,199 @@ impl TightCornerSpec {
         let big_r = self.round_radius;
         Ok(big_r * ((big_r * big_r - r * r) * (sh / ch) + 0.5 * r * r * theta_0) / 3.0)
     }
+}
+
+/// A rational Bezier patch's control points and weights, `[iu][iv]`.
+type Net = Vec<Vec<(Point3, f64)>>;
+
+/// The control points and weights of `s` over its one span on `[0, 1] x [0, 1]`; `None` for any
+/// other surface.
+fn unit_net(s: &BSplineSurface) -> Option<Net> {
+    let form = s.gw_nurb()?;
+    let one_span = |knots: &[f64], degree: usize| {
+        knots.len() == 2 * (degree + 1)
+            && knots.iter().take(degree + 1).all(|&t| t == 0.0)
+            && knots.iter().skip(degree + 1).all(|&t| t == 1.0)
+    };
+    if !one_span(form.u_knots(), form.p()) || !one_span(form.v_knots(), form.q()) {
+        return None;
+    }
+    form.rows()
+        .map(|row| {
+            row.iter()
+                .map(|c| {
+                    let w = if c.w == NOW { 1.0 } else { c.w };
+                    (w.is_finite() && w > 0.0).then(|| (Point3::new(c.x / w, c.y / w, c.z / w), w))
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// `net` with `u` and `v` swapped, then `u` reversed, then `v` reversed, each where asked.
+fn turned(net: &Net, [swap, reverse_u, reverse_v]: [bool; 3]) -> Net {
+    let mut rows = net.clone();
+    if swap {
+        let columns = net.first().map_or(0, Vec::len);
+        rows = (0..columns)
+            .map(|j| net.iter().filter_map(|row| row.get(j).copied()).collect())
+            .collect();
+    }
+    if reverse_u {
+        rows.reverse();
+    }
+    if reverse_v {
+        for row in &mut rows {
+            row.reverse();
+        }
+    }
+    rows
+}
+
+/// The corner whose ball's surface ([`TightCornerSpec::ball_patch_from_points`], `v = 0` on the
+/// arc) has the net `net`, read off the arc's three points and the apex and then proved: the net
+/// made again from it agrees in every point and weight, to the rounding of its coordinates where
+/// it lies and [`SAME_NET_REL_TOL`] of the corner's size. `None` for any other net.
+fn corner_of_ball_patch(net: &Net) -> Option<TightCornerSpec> {
+    let [first, middle, last] = net.as_slice() else {
+        return None;
+    };
+    if net.iter().any(|row| row.len() != 9) {
+        return None;
+    }
+    let (&(from, scale), &(sharp, middle_w), &(to, _)) =
+        (first.first()?, middle.first()?, last.first()?);
+    let &(apex, _) = first.last()?;
+    // the arc of weights `[1, c_h, 1]`: its tangents' length is `r s_h / c_h`
+    let ch = middle_w / scale;
+    if ch.is_nan() || ch <= MIN_HALF_TURN_COS || ch >= 1.0 - MIN_TURN_DROP {
+        return None;
+    }
+    let sh = (1.0 - ch * ch).sqrt();
+    let radius = (from - sharp).length() * ch / sh;
+    let inward = ((from - sharp) + (to - sharp)).unitize().ok()?;
+    let centre = sharp + inward * (radius / ch);
+    let axis = (from - sharp).cross(to - sharp).unitize().ok()?;
+    // the base's normal points from the apex's side to the arc's, `R` up the axis
+    let rise = (centre - apex).dot(axis);
+    let (normal, round_radius) = if rise > 0.0 {
+        (axis, rise)
+    } else {
+        (-axis, -rise)
+    };
+    let walls = [
+        (centre - from).unitize().ok()?,
+        (centre - to).unitize().ok()?,
+    ];
+    let spec = TightCornerSpec::new(
+        centre - normal * round_radius,
+        normal,
+        walls,
+        radius,
+        round_radius,
+    )
+    .ok()?;
+    let made = spec
+        .ball_patch_from_points(false, spec.sharp_corner().ok()?, spec.base_apex().ok()?)
+        .ok()??;
+    // a rounding of the points it is read from grows by up to `1 / (s_h c_h)` in the corner's
+    // centre and radii
+    let away = net
+        .iter()
+        .flatten()
+        .fold(0.0_f64, |m, (p, _)| m.max(p.max_dimension()));
+    let allowed = SAME_NET_REL_TOL * (round_radius / ch) + SAME_NET_ROUNDOFF * away / (sh * ch);
+    let made = unit_net(&made)?;
+    let &(_, made_scale) = made.first()?.first()?;
+    let same = made
+        .iter()
+        .flatten()
+        .zip(net.iter().flatten())
+        .all(|((p, w), (q, v))| {
+            (v / scale - w / made_scale).abs() <= SAME_NET_REL_TOL * (w / made_scale)
+                && p.distance(*q) <= allowed
+        });
+    same.then_some(spec)
+}
+
+/// The offset by `distance` along its normal `S_u x S_v` of `surface`, where that is the surface
+/// a ball of radius `r` rolls out at a tight corner ([`TightCornerSpec::ball_patch_from_points`],
+/// in any of the parameter square's turns; #42251): the surface of the ball of radius `r'` that
+/// keeps the same centres, exactly, in the same parameters. The rounds beside it and the base
+/// offset with it, so it is the ball's surface for the corner of radii `r'` and `R + r' - r` on
+/// the base moved as far. It is read off the net, since a body made from its record holds no
+/// more. `None` for any other surface, and where the ball shrinks to `tol` or under: such an
+/// offset folds or collapses, which the face's own offset names.
+///
+/// # Errors
+///
+/// Those of making the patch.
+pub fn offset_ball_patch(
+    surface: &BSplineSurface,
+    distance: f64,
+    tol: f64,
+) -> Result<Option<BSplineSurface>> {
+    let degrees = surface.gw_nurb().map(|form| (form.p(), form.q()));
+    if !matches!(degrees, Some((2, 8) | (8, 2))) {
+        return Ok(None);
+    }
+    let Some(net) = unit_net(surface) else {
+        return Ok(None);
+    };
+    let swap = degrees == Some((8, 2));
+    let found = [[false, false], [true, false], [false, true], [true, true]]
+        .into_iter()
+        .map(|[u, v]| [swap, u, v])
+        .find_map(|turn| corner_of_ball_patch(&turned(&net, turn)).map(|spec| (turn, spec)));
+    let Some((turn, spec)) = found else {
+        return Ok(None);
+    };
+    // The patch's own normal along its arc: `S_u` runs from wall 0 to wall 1 and `S_v` down to
+    // the base, and the ball lies on the walls' side. Each swap and each reversal turns it over
+    let [n0, n1] = spec.wall_normals;
+    let inward = n0 + n1;
+    let normal = (n0 - n1).cross(-spec.base_normal);
+    let turned_over = turn.iter().filter(|&&t| t).count() % 2 == 1;
+    let towards_ball = (normal.dot(inward) > 0.0) != turned_over;
+    let towards = if towards_ball { distance } else { -distance };
+    let radius = spec.corner_radius - towards;
+    if radius.is_nan() || radius <= tol {
+        return Ok(None);
+    }
+    let moved = TightCornerSpec::new(
+        spec.axis_origin + spec.base_normal * towards,
+        spec.base_normal,
+        spec.wall_normals,
+        radius,
+        spec.round_radius - towards,
+    )?;
+    let made = moved.ball_patch_from_points(false, moved.sharp_corner()?, moved.base_apex()?)?;
+    let Some(net) = made.as_ref().and_then(unit_net) else {
+        return Ok(None);
+    };
+    // the turn back: the reversals first, then the swap, which hands each to the other parameter
+    let [_, reverse_u, reverse_v] = turn;
+    let back = if swap {
+        [swap, reverse_v, reverse_u]
+    } else {
+        turn
+    };
+    let net = turned(&net, back);
+    let (points, weights): (Vec<_>, Vec<_>) = net.iter().flatten().copied().unzip();
+    let (u_degree, v_degree) = if swap { (8, 2) } else { (2, 8) };
+    let knots = [0.0, 1.0];
+    BSplineSurface::create_canonical(&CanonicalSurfaceData {
+        u_degree,
+        v_degree,
+        control_points: &points,
+        form: BSplineSurfaceForm::Unspecified,
+        u_multiplicities: &[u_degree + 1, u_degree + 1],
+        v_multiplicities: &[v_degree + 1, v_degree + 1],
+        u_knots: &knots,
+        v_knots: &knots,
+        knot_type: KnotType::PiecewiseBezierKnots,
+        weights: Some(&weights),
+        uv_domain: None,
+    })
+    .map(Some)
 }
