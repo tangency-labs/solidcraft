@@ -356,8 +356,9 @@ impl SlicedShaft {
         let before = volume(&part);
         blend(&part, Blend::Chamfer, &edges, &[d], &[], Corners::Filled).unwrap();
         assert!(part.check(CheckLevel::All).unwrap().is_valid());
-        // the base, the slice's cut, the slanted end, the shaft's wall in two halves and the
-        // chamfer in two; where the cylinder's seam is cut away, the wall has one edge less
+        // the base, the slice's cut, the slanted end, the shaft's wall and the chamfer in two. The
+        // cylinder's seam, where the slice leaves it, splits the wall in two and the wall's edges
+        // on the base and on the chamfer too: a face, three edges and two vertices more
         let (_, brep) = kernel_copy(&part);
         let bands = brep.face_list().iter().filter(|&&f| {
             let surface = brep.face(f).unwrap().surface.as_ref().unwrap();
@@ -370,8 +371,13 @@ impl SlicedShaft {
             brep.vertex_list().len(),
             part.to_record().unwrap().0.shells.len(),
         ];
-        let edges = if self.seam == 0.0 { 15 } else { counts[1] };
-        assert_eq!(counts, [7, edges, edges - 5, 1]);
+        let seam_left = self.radius * self.seam.to_radians().sin() > -self.off;
+        let want = if seam_left {
+            [7, 15, 10, 1]
+        } else {
+            [6, 12, 8, 1]
+        };
+        assert_eq!(counts, want);
         before - volume(&part)
     }
 }
