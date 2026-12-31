@@ -13,6 +13,7 @@ with other workbenches or of general downstream kernel robustness.
 
 In the **Surface** tab, choose **Forms** to create a primitive, **Form Pipe**
 for a sketch/edge path, **Form Extrude** for a closed sketch or edge profile,
+**Form Revolve** for a sketch or edge profile turned about an axis,
 or **Form Surface** for an existing CAD face. The
 primitive selector offers Box, Cylinder, Quadball, Sphere, Pipe, Plane, Torus
 and Tube.
@@ -172,6 +173,15 @@ and segments, or **CAD diagnostics** to run a CAD check or the cage check.
    ring keeps at least three loops; otherwise the tool says why and changes nothing.
    With symmetry on, the mirrored edges and points go too. The surface changes where points are
    removed; Dissolve edge only hides a seam and keeps every point.
+   On a refined Form without dissolved seams, Delete edges and Delete points take out seams that
+   Refine Selected Faces or Insert Edge added inside a face: the faces beside them merge back into
+   one face, which must be a rectangle. A point that no face keeps as a corner goes, and a selected
+   point must go. Unlike Dissolve edge, this gives back an ordinary face, which can be refined, cut
+   with Insert Edge and extruded again. The surface keeps its exact shape: a point that was moved
+   stays moved, and a crease on a deleted seam stays, but neither can be picked any more; refining
+   the face the same way again gives them back. The Form still counts as refined afterwards; only
+   Undo gives back the unrefined cage. Edges of the base cage, edges between extruded faces, edges
+   beside a cap and Forms with an extruded trim wall are refused with the reason.
    With Insert Edge active, **Whole edge loop** previews a midpoint cut on the
    hovered face. Press **M** to switch between the face's U and V axes. On refined
    forms the loop can continue through aligned T-junctions and existing fine
@@ -577,6 +587,108 @@ box with one face a side, a single corner moved by d already has an eighth of
 d in that pattern, so Interpolate without a selection is refused there: select
 the points to move, or add an edge loop.
 
+**Edit by Curve** in the same section shapes a chain of cage edges with a
+curve: a sheer line, the outline of a canopy, a ring around a fuselage. Select
+edges that join end to end without branching, an open run or a closed ring (a
+double click on an edge selects its loop), and open **Edit by Curve…**. A
+smooth curve appears through the chain with a few handles on it: 5 on an open
+chain and 6 on a closed one, or one on each point where the chain has fewer.
+Drag a handle in the view. It moves in the plane that faces the view through
+the place it started from, so turn the view to choose the direction. The curve
+follows, the preview moves each point of the chain by as much as the curve
+moves at that point's place along it, and Apply is one Undo step. Nothing
+moves before a handle is dragged: opening the tool and applying it leaves the
+Form as it is. **Handles** takes 2 to 16 on an open chain and 3 to 16 on a
+closed one, at most one for each point. Another count, **Move control points**
+or **Reset curve** starts again from the fitted curve.
+
+The curve passes through its handles. On an open chain it is the natural
+cubic spline, which has no curvature at its two ends and bends as little as a
+curve through the handles can (a straight line through 2 handles); on a
+closed chain it is the closed cubic spline. Each point of the chain has its
+place on the curve, which is its share of the chain's length along the
+straight edges between the points as they are when the tool opens. The
+handles start on points of the chain spread evenly by count, on an open chain
+the two ends among them and the others alike from both ends (a lone middle
+handle between two points takes the earlier one), and are placed so that the
+curve comes as close to all points of the chain as it can. With one handle on
+each point the curve passes through every point. With fewer it passes beside
+some of them, and each point keeps its offset from the curve: it moves by as
+much as the curve has moved at its place since the curve was fitted. A dragged
+handle takes its own point with it all the way, the points up to the next
+handles by less, and the points beyond those a little the other way, as a
+spline does. In a row of five evenly spaced points under four handles, lifting
+the second handle by 16 mm lifts the middle point by 11 mm. In a row of nine
+under five handles, lifting the middle handle by 56 mm lifts the points beside
+it by 34 mm and lowers the points in the two outer spans by 9 mm.
+
+**Put the points on the curve** (off when the tool opens) moves each point
+onto the curve at its place along it, and so evens the chain out, before any
+handle is dragged too. A straight chain keeps its line and its spacing. A row
+that zigzags between 0 and 1 mm under 2 handles becomes level at 0.4 mm, and
+16 points on a circle of radius 20 mm under 8 handles move by 0.012 mm at
+most. With one handle on each point the two ways are the same. Points that
+were put on a curve lie otherwise along the chain than before, and the handles
+are fitted anew each time the tool opens: putting the points on the curve once
+more fits another curve to them and can move them a little further. Where the
+handles are spread evenly along an evenly spaced chain (4 handles on a square
+ring of 8 points), for example, it is the same curve again, which moves
+nothing.
+
+Frozen points and the rim of a Form Surface stay where they are, the panel
+says how many, and a chain of nothing but such points is refused. So is a
+chain over the upper rim of a trim wall, which moves only as a whole. Soft
+selection takes no part. Freezing holds the control point: the surface through
+a frozen point still follows the points moved beside it, and the panel says
+so. In a row of five points of a flat sheet with the middle one frozen, lifting
+the surface point beside it by 3.2 mm lifts the surface at the frozen point by
+0.8 mm.
+
+With symmetry on, the mirror image of each moved point follows it, so a chain
+on one side of the plane shapes both sides, and a handle whose point lies on
+the plane stays on the plane. Points of the chain on the plane stay on it,
+also where the curve leaves it. A chain that is its own mirror image, a ring
+around a fuselage or a run across the plane, has handles that lie alike on
+both sides and are mirror images of each other: drag one and its mirror image
+goes with it, the curve stays its own mirror image, and the points follow it
+or go onto it exactly. For that the handles sit on mirrored points, on a ring
+at its points on the plane where the usual places do not mirror, and two edges
+of the chain that are mirror images of each other count with the same length,
+their mean, so that mirrored points have mirrored places along the curve also
+where they are mirror images only nearly. Where such a
+chain has no point on the plane it takes an even number of handles: the tool
+starts with 4 on an open one, and an odd count is refused in words. A chain
+that holds partners of its own points without being its own mirror image (a
+run across the plane that ends at different places on the two sides) is
+refused: select the edges of one side, and the other side follows. A Form with
+circular symmetry works alike. A ring around its axis takes the same handles
+in every sector, as many as there are sectors or a multiple (it starts with 4
+on four sectors, and a ring around more than 16 sectors is edited through the
+edges of one), and the turned copies of a dragged handle go with it. A script
+that gives mirrored handles places that are not mirror images gets them at
+their mean.
+
+With **Move control points** off, the section's setting when the tool opens,
+the curve carries the surface points of the chain and SolidCraft solves for
+the control points that put them there: 256 points at once at most, mirror
+images included, fewer at a high display level, and likewise for every edit of
+a refined Form. The refusal says how many points the chain has to move, and
+how many with their symmetry partners. The curve is drawn through the points
+it carries, so with control points it runs along the cage, not on the surface.
+
+Scripts use `form.prototype.edit_curve` with `edges`, `points`, `on_curve`
+(put the points on the curve; false when left out) and either `handles` (a
+count: the fitted curve) or `positions` (a place for each handle). The
+result's `edit_curve` lists the chain's `vertices` in order,
+`closed`, the `handles`, the `stations` (which point of the chain each handle
+started on), the drawn `curve` and the `held` points (the frozen and rim
+points that the curve does not move; of a frozen point the control point
+stays). The command changes
+nothing, and makes no Undo step, when no point would move by more than
+1e-9 mm. The places along the curve come from the chain as it is, so the tool
+opened again on an edited chain fits a new curve to the new shape; it does not
+bring the old handles back.
+
 Crease edits on refined forms follow the selected logical edge or point into
 the active refinement. The operation is available on forms without Match or a
 derived trim wall.
@@ -972,6 +1084,89 @@ sides whose corners cannot all be corners of the grid, such as a triangle, one
 lies on a side; Finish is then slower and can ask for a larger CAD fit
 tolerance.
 
+Form Revolve starts a Form from one profile of sketch curves or CAD edges and
+turns it about an axis. The profile is one chain of curves, open or closed, in
+a plane through the axis and on one side of it. The **Axis** is a straight
+line of the profile's sketch, a centerline or another construction line first,
+or the X, Y or Z axis; the command takes every axis a Revolve takes, and saves
+it the same way: also a line of another sketch, the sketch's own x or y axis,
+a construction axis, a component's origin axis, a straight CAD edge or the
+axis of a round face, and a point with a direction, whose point may follow
+parameters. The axis of a profile drawn in a sketch lies in the plane of that
+sketch, as a Revolve's does. A positive **Angle** turns such a profile towards
+the side the sketch normal points to, whichever way the axis points, exactly
+as a Revolve turns it. A profile of CAD edges or of curves of a 3D sketch has
+no such plane and turns right-handed about its axis: a stated direction as
+given, an edge as a Revolve reads it. 360 degrees closes the turn on itself.
+**Symmetric** splits the angle to both sides of the profile. **Along profile**
+sets the segments along the profile and **Around axis** those around the axis;
+the points are set on the profile as for Form Extrude and turned about the
+axis, and the cage is solved so that the Form's surface passes through them. A
+corner that turns by more than the **Corner angle** takes a point of its own
+and stays a sharp circle around the axis.
+
+A profile may meet the axis at its ends. Each such end is a pole: the rings
+of quads stop short of it, and a grid of quads closes the Form over it, of
+four quarters for a full turn and one for each started quarter of a part of a
+turn. The segments around the axis are then raised to a multiple of 8 for a
+full turn, and of two for each started quarter of a part of one. Where the profile
+leaves the axis at more than half the corner angle from square to it, so that it
+turns into its mirror image across the axis by more than the corner angle, the
+pole is a sharp tip, as on a cone; otherwise the surface is round there, as on
+a ball. Beside a sharp tip the cage takes a few short rings of quads, which
+count toward its faces: they keep the surface close to the cone, by about
+0.005 mm at most on the cones this was measured on, which is no guarantee for
+every profile. A tip so
+blunt that it stays round can fail to finish; see the limits below. A
+closed profile may lie along the axis with one whole side, which is then left
+out: a half disc on its diameter turns into a ball. The lines with which an
+open profile starts or ends on the axis are left out in the same way, and so
+is a line drawn on the axis apart from the profile, so the centerline of a
+sketch may be part of the selection. A closed profile off the axis makes a ring, and for a
+part of a turn **Close ends** fills both ends as Form Extrude does, so that
+the Form finishes to a solid. A full turn keeps to its circles within 0.007 %
+of their radius with 16 segments around the axis. A part of a turn runs out
+straight at its two ends, as every open edge of a Form does, and lies inside
+the circle beside them: by 0.05 % of the radius with 16 segments in 90
+degrees and by 0.19 % with 16 in 180 degrees; more segments around the axis
+bring it closer. Like a pipe, the cage follows the sketch of its profile and
+what gives its axis until it is sculpted: a line of another sketch, also one in
+another component when either component moves, a construction axis, a CAD
+edge, the origin axis of a component where that component is placed, and the
+parameters of a stated point. Regenerating replaces the sculpted cage.
+
+Form Revolve refuses an axis that is not straight, a profile that branches or
+makes more than one run beside the axis, one that crosses the axis, lies out
+of a plane through it, or touches it anywhere but at its ends or along one
+whole side, and one that crosses or touches itself, open or closed, as Form
+Extrude refuses it. The two ends of an open profile that come as close as that
+to each other touch as well: close the profile. An end or a closed profile
+that lies just off the axis, nearer than a thousandth of the profile's widest
+radius, is refused as well: put it on the axis or move it clearly away. So is
+a turn whose rings of controls would lie closer together than two points of a
+Form may, as with many segments around a small angle close to the axis: take
+fewer segments around the axis or a larger angle. So is a profile whose curve
+through its stations swings onto or across the axis between them, as one close
+to the axis with few segments can: use more segments along the profile. A profile
+that meets the axis at both ends takes at least 3 segments, a closed one at
+least 3, and a full turn at least 3 around the axis. Each segment around the
+axis spans less than a half turn, so a part of a turn of 180 degrees or more
+takes at least 2: between two rings a half turn apart the cage would pass
+through the axis, and further apart it would run the short way round, against
+the turn, with its faces inward. A profile that meets the axis has enough
+segments from its poles. Closed ends are refused
+for a part of a turn of a closed profile that lies along the axis with one
+side; make a full turn, or clear **Close ends**. An open profile takes no
+closed ends, so the setting does not matter for it.
+The limits on the source and the cage's 1875 faces are Form Extrude's.
+Form Revolve does not refuse a round tip that Finish cannot build, as no simple
+rule tells it in advance: the CAD kernel's own check refused the round tip of
+a cone of 76 degrees half angle, at a corner angle of 30 with 8 segments along
+the profile, with 48 and with 64 segments around the axis, and passed it with
+56. A corner angle below twice the angle at which the profile leaves square to
+the axis makes the tip sharp, which finishes: for that cone, whose side leaves
+at 14 degrees, below 28; 13 and 10 finished with 64 segments around.
+
 Preferences on the Design page control greedy selection, mesh feedback while
 dragging, the interactive fit tolerance, adjacent-face matching and the
 editable Surface face grid. Saved features retain their own source data.
@@ -1005,9 +1200,10 @@ file pickers; their host UI supplies file paths. Useful entry points are:
 | `form.prototype.make_circular` | Repeat a cage around an axis and keep circular symmetry |
 | `form.prototype.pull` | Move Form points onto a CAD body, optionally an offset off it |
 | `form.prototype.interpolate` | Move Form points until the surface passes through where they are |
+| `form.prototype.edit_curve` | Move a chain of points with a curve through a few handles |
 | `form.prototype.freeze` | Freeze or unfreeze points so that edits leave them where they are |
 | `form.edit_face.move` | Move points of an open Edit Face by expressions that the feature keeps |
-| `form.surface`, `form.pipe`, `form.extrude` | Start source-driven Forms |
+| `form.surface`, `form.pipe`, `form.extrude`, `form.revolve` | Start source-driven Forms |
 | `form.prototype.commit`, `form.prototype.close` | Finish or discard editing |
 | `form.prototype.finish_options` | Stage the CAD tolerance and output operation |
 | `form.edit` | Reopen a saved Form feature |

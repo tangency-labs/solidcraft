@@ -387,6 +387,8 @@ pub struct PickList<'a> {
     /// A row's own turn in degrees, for a row that has one (a Frame Member's path line): shown in an angle box with
     /// a button that turns it another 90°.
     pub turn: Option<&'a dyn Fn(usize) -> Option<f64>>,
+    /// The turn's button flips the row's item half a turn (⇅: an Endplate Connector's plate), not a quarter.
+    pub flip: bool,
     /// How many rows show before the list scrolls; None: ten.
     pub rows: Option<u8>,
 }
@@ -471,6 +473,8 @@ pub enum Accessory<'a> {
         rows: Vec<Readout>,
         chosen: &'a mut Option<usize>,
         hovered: &'a mut Option<usize>,
+        /// The row whose [`Readout::action`] was pressed.
+        acted: &'a mut Option<usize>,
     },
     ValidatedExpression {
         label: &'a str,
@@ -516,6 +520,8 @@ pub enum Accessory<'a> {
         items: Vec<CatalogItem>,
         selected: Option<&'a str>,
         chosen: &'a mut Option<String>,
+        /// Set when the row was chosen by a double-click.
+        activated: &'a mut bool,
         visible_rows: usize,
     },
     /// A named preset can be recalled, or the edited parameters saved over the selected entry.
@@ -696,6 +702,7 @@ impl Report {
 }
 
 /// A named value that can be copied, selected or linked to an object under the pointer.
+#[derive(Default)]
 pub struct Readout {
     pub key: String,
     pub name: String,
@@ -707,6 +714,22 @@ pub struct Readout {
     /// Drawn in the error colour: a row standing for something refused (a face the view rings
     /// in that colour while the row is under the pointer).
     pub flagged: bool,
+    /// The row's own button at its end, such as Keep.
+    pub action: Option<ReadoutAction>,
+    /// A line under the row, such as why it has no value: in the error colour when `flagged`.
+    pub note: Option<String>,
+}
+
+/// A button at the end of a [`Readout`]'s row. `{namespace}:{key}:{row key}` names it for
+/// automation.
+pub struct ReadoutAction {
+    pub key: &'static str,
+    pub label: String,
+    /// Drawn in place of the label.
+    pub icon: Option<&'static str>,
+    /// What it does, or why it is off.
+    pub help: String,
+    pub enabled: bool,
 }
 
 /// Compound controls for selection, value groups, text formatting and tool options.
@@ -855,8 +878,7 @@ pub enum Control<'a> {
         label: &'a str,
         bold: &'a mut bool,
         italic: &'a mut bool,
-        bold_enabled: bool,
-        names: [&'a str; 3],
+        names: [&'a str; 2],
     },
     TextAlignment {
         label: &'a str,
@@ -907,6 +929,13 @@ pub enum Control<'a> {
     Toggles {
         label: &'a str,
         items: Vec<(&'a str, &'a str, &'a mut bool)>,
+    },
+    /// Unlabelled segmented selector that spans the full form width (opt-in so existing
+    /// labelled/unlabelled `Field::segments` rows keep their standard control-column layout).
+    FullWidthSegments {
+        selected: &'a mut usize,
+        options: &'a [&'a str],
+        targets: &'a [&'a str],
     },
 }
 
@@ -983,6 +1012,10 @@ pub fn validate(fields: &[Field<'_>]) -> Result<(), String> {
                 }
                 Element::Control(Control::MixedIcons { options, states, .. }) => same_length(field.id, options.len(), states.len(), "states")?,
                 Element::Control(Control::Actions { buttons }) => unique(buttons.iter().map(|button| button.0), field.id)?,
+                Element::Control(Control::FullWidthSegments { options, targets, .. }) if !targets.is_empty() => {
+                    same_length(field.id, options.len(), targets.len(), "targets")?;
+                    unique(targets.iter().copied(), field.id)?;
+                }
                 _ => {}
             }
             if !field.children().is_empty() {

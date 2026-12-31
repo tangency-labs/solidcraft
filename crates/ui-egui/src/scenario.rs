@@ -450,6 +450,7 @@ impl Harness {
             || crate::open_meshing::active(&self.app)
             || self.app.stand_up_later.is_some()
             || self.app.op_check.busy()
+            || self.app.cut_check.busy()
             || crate::pattern_skip::busy(&self.app)
             // The face names the pointer's or a pick's light waits for.
             || crate::timeline::naming_at_work()

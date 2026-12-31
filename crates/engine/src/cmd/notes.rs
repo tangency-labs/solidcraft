@@ -22,7 +22,7 @@ const DELETE: TypedContract<NoteDeleteParams> = TypedContract::new();
 const LIST: TypedContract<NoteListParams> = TypedContract::new();
 
 /// Notes a design may hold.
-const MAX_NOTES: usize = 1000;
+pub(super) const MAX_NOTES: usize = 1000;
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("note.add", "Add Note", crate::checked!("note.add", note_add)).begins_edit()
