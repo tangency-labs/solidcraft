@@ -1027,6 +1027,12 @@ to X). `bodies` names the bodies to measure; without it, every visible
 body the plane cuts is measured. Mesh bodies, open bodies and sections that can't be read exactly
 are listed in `unmeasured` with the reason, and are not part of the total.
 
+`inspect.section.curves` gives the outline of the cut instead, as exact curves, without a sketch.
+It takes `bodies` and `planes` (each a `plane`, with `offset` or `at` as above). For each body and
+plane it lists the regions, with the lines, arcs and other curves of their outer loop and holes, in
+the plane's own coordinates. A cut that can't be read exactly is listed in `unmeasured` with the
+reason, and the others are still given.
+
 To keep two cuts together, pick the first plane in **Section Analysis** and press **Apply**.
 Pick the second plane and press **Apply** again. Under **Saved sections**, enter a name and
 press **Save as…**. Save the design to keep the named section for the next time you open it.

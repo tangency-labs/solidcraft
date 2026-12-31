@@ -257,6 +257,8 @@ const READ_ON_A_COPY: &[&str] = &[
     // The closest point on the body's exact faces, then the class, of each scanned point: up to
     // two million.
     "pointcloud.deviation",
+    // The exact cut of bodies by planes, read from the session and the kernel only.
+    "inspect.section.curves",
     // Meshes two bodies finely and cuts one from the other for each region that differs. Asked
     // to colour the faces it changes the design, and runs here ([`copy_read_for`]).
     "inspect.compare",
@@ -535,6 +537,7 @@ pub(crate) fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'
             | "inspect.fastener_rationalize"
             | "inspect.minimum_radius"
             | "inspect.silhouette"
+            | "inspect.section.curves"
             | "inspect.section.measure"
             | "pointcloud.deviation"
             | "measurement.list"
@@ -4218,6 +4221,7 @@ mod tests {
             "inspect.value_at",
             "assembly.mass_properties",
             "measurement.list",
+            "inspect.section.curves",
         ] {
             assert_eq!(placed(&copy_session_for_read(&s, read, &json!({}))), placed(&s), "{read}");
         }

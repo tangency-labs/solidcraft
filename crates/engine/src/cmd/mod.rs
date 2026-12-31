@@ -448,6 +448,7 @@ pub mod scale_size;
 pub(crate) mod scan_align;
 mod script;
 mod section;
+mod section_curves;
 mod selection;
 pub mod settings;
 mod shaft_spline;
@@ -1140,6 +1141,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(weld_import::COMMANDS.iter());
     v.extend(component::COMMANDS.iter());
     v.extend(component_link::COMMANDS.iter());
+    v.extend(section_curves::COMMANDS.iter());
     v.extend(where_used::COMMANDS.iter());
     v.extend(joints::COMMANDS.iter());
     v.extend(joints::constraint::COMMANDS.iter());
