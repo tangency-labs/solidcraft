@@ -77,6 +77,7 @@ use crate::math::det;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 use super::p1::{self, MergeOptions};
+use crate::boolean::band_pieces::{piece_region, Operand};
 use crate::boolean::wall_strips::{
     is_cylinder_wall, outside_sliver, strip_witness, touching_strip,
 };
@@ -2047,6 +2048,7 @@ fn classify_edge_faces(
                 other,
                 source_face,
                 primary,
+                [&state.other_edges, &state.edges],
             )?
         } else {
             strip_region(
@@ -2055,6 +2057,7 @@ fn classify_edge_faces(
                 primary,
                 source_face,
                 other,
+                [&state.edges, &state.other_edges],
             )?
         };
         if let Some(r) = strip {
@@ -3340,7 +3343,7 @@ fn witness(
         let Some(q) = on_face? else {
             continue;
         };
-        let Some(located) = ignored(p1::classify_point_editing_disabled(
+        let Some(located) = ignored(p1::classify_point_unedited(
             opposite_k,
             &query,
             opposite,
@@ -3373,26 +3376,39 @@ fn witness(
 /// the region of the point just inside that wall, read from the wall's face where the proof names
 /// it, else classified with the boundary solve. `None`
 /// where `f` is no such strip, or the point finds no region. A band between the two circles two
-/// coaxial surfaces of revolution cross in is read the same way (#29896, #34750).
+/// coaxial surfaces of revolution cross in is read the same way (#29896, #34750), and so is
+/// a piece of one, split by a wall's own seam circle or by the walls' seams ([`piece_region`],
+/// #31836); `common` is the common edges of `source` and of `opposite`.
 ///
 /// # Errors
 ///
-/// Those of [`strip_witness`]; a cancellation or an unported step of the classification.
+/// Those of [`strip_witness`] and [`piece_region`]; a cancellation or an unported step of the
+/// classification.
 fn strip_region(
     source_k: &Kernel,
     opposite_k: &Kernel,
     source: &Brep,
     f: FaceId,
     opposite: &mut Brep,
+    common: [&[EdgeId]; 2],
 ) -> Result<Option<RegionId>> {
     let Some(witness) = strip_witness(source_k, source, f, opposite)? else {
-        return Ok(None);
+        let [own, others] = common;
+        let source = Operand {
+            brep: source,
+            common: own,
+        };
+        let opposite = Operand {
+            brep: opposite,
+            common: others,
+        };
+        return piece_region(source_k, source, f, opposite);
     };
     if witness.region.is_some() {
         return Ok(witness.region);
     }
     let query = BrepQuery::of_brep(opposite);
-    let located = ignored(p1::classify_point_editing_disabled(
+    let located = ignored(p1::classify_point_unedited(
         opposite_k,
         &query,
         opposite,
@@ -3817,7 +3833,7 @@ fn classify_remaining(
 ) -> Result<[Vec<FaceId>; 2]> {
     let mut candidates: [Vec<FaceId>; 2] = Default::default();
     for (pending, reverse) in candidates.iter_mut().zip([false, true]) {
-        let (source, opposite, source_marks, source_k, opposite_k, mark) = if reverse {
+        let (source, opposite, source_marks, source_k, opposite_k, mark, common) = if reverse {
             (
                 &*other,
                 &mut *primary,
@@ -3825,6 +3841,7 @@ fn classify_remaining(
                 kernels.other(),
                 &*kernels.primary,
                 marks.1,
+                [&state.other_edges[..], &state.edges[..]],
             )
         } else {
             (
@@ -3834,6 +3851,7 @@ fn classify_remaining(
                 &*kernels.primary,
                 kernels.other(),
                 marks.0,
+                [&state.edges[..], &state.other_edges[..]],
             )
         };
         // The pass only reads `opposite`, so one query (and its cache) serves every face;
@@ -3887,7 +3905,7 @@ fn classify_remaining(
             // `opposite`'s boundary, which says nothing of its side; where its distance from
             // that wall is proved within the tolerance it takes the class of the material just
             // inside the wall (`strip_region`), before any edge point is tried.
-            let mut region = strip_region(source_k, opposite_k, source, f, opposite)?;
+            let mut region = strip_region(source_k, opposite_k, source, f, opposite, common)?;
             for &edge_id in &edges {
                 if region.is_some() {
                     break;
@@ -3909,7 +3927,7 @@ fn classify_remaining(
                 // says nothing about the side the face lies on, and a ray fired from it
                 // along an edge of that boundary (lying in its coplanar faces) can miss its
                 // start and report the region beyond.
-                let located = ignored(p1::classify_point_editing_disabled(
+                let located = ignored(p1::classify_point_unedited(
                     opposite_k,
                     &query,
                     opposite,
@@ -5755,6 +5773,13 @@ fn manifold_boolean_transformed(
                 .other
                 .as_deref()
                 .map(|k| k.caches.origin_shift_scale.replace(shift_scale));
+            // (#40674) and where that frame's origin lies in the model
+            let back = inverse_shift.map_or([0.0; 3], |xfm| xfm.origin().to_array());
+            let back_primary = kernels.primary.caches.origin_shift_back.replace(back);
+            let back_other = kernels
+                .other
+                .as_deref()
+                .map(|k| k.caches.origin_shift_back.replace(back));
             let out = manifold_boolean_translated(
                 kernels,
                 primary,
@@ -5770,6 +5795,10 @@ fn manifold_boolean_transformed(
             kernels.primary.caches.origin_shift_scale.set(prev_primary);
             if let (Some(k), Some(prev)) = (kernels.other.as_deref(), prev_other) {
                 k.caches.origin_shift_scale.set(prev);
+            }
+            kernels.primary.caches.origin_shift_back.set(back_primary);
+            if let (Some(k), Some(back)) = (kernels.other.as_deref(), back_other) {
+                k.caches.origin_shift_back.set(back);
             }
             out
         },

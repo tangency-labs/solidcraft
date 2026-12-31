@@ -135,7 +135,7 @@ pub(super) fn parameter_rows(doc: &solidcraft_engine::doc::Document, own: &str, 
 /// A row's typed value as its parameter keeps it: a bare number (`8`) in the parameter's own unit
 /// (`8 mm`, `30 deg`), since `parameters.change` stores a user parameter's expression as given;
 /// a unitless parameter's number, an explicit unit and an expression as typed.
-fn in_unit(text: &str, unit: &str) -> String {
+pub(crate) fn in_unit(text: &str, unit: &str) -> String {
     let unit = unit.trim();
     if solidcraft_engine::doc::expr::is_bare_number(text) && unit_info(unit).is_some_and(|(kind, _)| kind != Kind::Unitless) {
         format!("{text} {unit}")
@@ -418,23 +418,28 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                         crate::scenario::publish_target("dimwin:up", up.rect);
                         let down = crate::ui_kit::compact_button(ui, crate::ui_kit::MOVE_DOWN, &tip("dialog.dimension_step_down"), can_step, false);
                         crate::scenario::publish_target("dimwin:down", down.rect);
+                        crate::value_step::note_step_button(ctx, up.rect);
+                        crate::value_step::note_step_button(ctx, down.rect);
                         (r, up.clicked(), down.clicked())
                     })
                     .inner;
                 // A press into the field puts the caret where it landed, so typing goes there.
                 e.owned |= r.hovered() && ui.input(|i| i.pointer.any_pressed());
+                // A click steps as Up or Down with the same keys held does.
+                let click = crate::value_step::click_tenths(ui.ctx()).unwrap_or(0) as f64 / 10.0;
                 if up {
-                    by += 1.0;
+                    by += click;
                 }
                 if down {
-                    by -= 1.0;
+                    by -= click;
                 }
                 // Up/Down in the field and the wheel over it or its arrows step too.
                 if r.has_focus() {
-                    by += ui.input(crate::value_step::key_tenths) as f64 / 10.0;
+                    let fine = crate::value_step::fine_key(ctx);
+                    by += ui.input(|i| crate::value_step::key_tenths(i, fine)) as f64 / 10.0;
                 }
                 let wheel = id.with("dimwin_wheel");
-                // The dimension window also steps independently of the general stepping switch.
+                // The dimension window also steps while the wheel setting is off.
                 let wheel_over = if crate::value_step::focused_only(ctx) {
                     crate::value_step::note_wheel_target(ctx, r.id, r.rect);
                     r.has_focus() && r.hovered()

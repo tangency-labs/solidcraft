@@ -137,7 +137,26 @@ fn distance_stream_keeps_feature_selection_and_extent_context() {
     assert_eq!(stream_key(&fillet(1), 7, colors()), stream_key(&fillet(2), 7, colors()));
     let other_edge = vec![("solid.fillet".into(), json!({"edges":[[0,5,10]],"radius":1}))];
     assert_ne!(stream_key(&fillet(1), 7, colors()), stream_key(&other_edge, 7, colors()), "other edges are another setup");
-    assert!(stream_key(&[("solid.shell".into(), json!({"thickness":1}))], 7, colors()).is_none());
+    assert!(stream_key(&[("solid.combine".into(), json!({"target":"A","tools":["B"]}))], 7, colors()).is_none());
+    // The one size of a Shell, a Dome and a Bounding Solid streams while its arrow is pulled, in
+    // Edit Feature too, and with the parameter it names set first; what they are made of does not.
+    let wall = |thickness, direction| vec![("solid.shell".into(), json!({"faces":[[5,5,10]],"thickness":thickness,"direction":direction}))];
+    assert!(stream_key(&wall(1, "inside"), 7, colors()).is_some());
+    assert_eq!(stream_key(&wall(1, "inside"), 7, colors()), stream_key(&wall(2, "inside"), 7, colors()));
+    assert_ne!(stream_key(&wall(1, "inside"), 7, colors()), stream_key(&wall(1, "both"), 7, colors()));
+    for (command, size) in [("solid.dome", "height"), ("solid.bounding_solid", "margin")] {
+        let edit = |v| vec![("timeline.redefine".into(), json!({"feature": 4, "command": command, "params": {size: v}}))];
+        assert!(stream_key(&edit(1), 7, colors()).is_some(), "{command}");
+        assert_eq!(stream_key(&edit(1), 7, colors()), stream_key(&edit(2), 7, colors()), "{command}");
+    }
+    let named = |value| {
+        let mut cmds = wall(1, "inside");
+        cmds.insert(0, ("parameters.change".into(), json!({"name": "wall", "expression": value})));
+        cmds
+    };
+    assert!(stream_key(&named("1 mm"), 7, colors()).is_some());
+    assert_eq!(stream_key(&named("1 mm"), 7, colors()), stream_key(&named("2 mm"), 7, colors()));
+    assert!(stream_key(&named("1 mm")[..1], 7, colors()).is_none(), "a parameter on its own doesn't stream");
     let draft = |angle| vec![("solid.draft".into(), json!({"faces":[[5,0,5]],"neutral":"XY","angle":angle}))];
     assert!(stream_key(&draft(1), 7, colors()).is_some(), "a Draft angle streams");
     assert_eq!(stream_key(&draft(1), 7, colors()), stream_key(&draft(15), 7, colors()), "a typed-over angle is dropped, not waited for");
