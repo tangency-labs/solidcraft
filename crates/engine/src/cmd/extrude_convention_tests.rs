@@ -719,6 +719,31 @@ fn extrude_to_next_ends_at_the_first_face_in_its_way() {
     assert!(e.contains("does not go with `to_next`"), "{e}");
 }
 
+/// A Cut To Next whose profile runs past the edge of the body cuts the part that starts inside it
+/// and nothing with the rest (#42468). A channel with 2 mm walls 40 mm high, 7040 mm3, and a
+/// 20 mm wide notch from z = 20 up, sketched on the front wall's outer face: 20 x 20 x 2 = 800 mm3
+/// come off the front wall alone, wherever the profile ends above it.
+#[test]
+fn a_cut_to_next_past_the_edge_of_the_body_cuts_what_starts_inside() {
+    for top in [35, 40, 45] {
+        let mut s = Session::default();
+        let block = |s: &mut Session, corner: [f64; 3], size: [f64; 3], operation: &str| {
+            run(s, "solid.box", json!({"corner":corner,"length":size[0],"width":size[1],"height":size[2],"body_name":"Part","operation":operation}));
+        };
+        block(&mut s, [0.0, 0.0, 0.0], [2.0, 40.0, 40.0], "new");
+        block(&mut s, [0.0, 0.0, 0.0], [12.0, 40.0, 2.0], "join");
+        block(&mut s, [10.0, 0.0, 0.0], [2.0, 40.0, 40.0], "join");
+        run(&mut s, "sketch.create", json!({"name":"S","plane":{"origin":[0,0,0],"x_dir":[0,1,0],"y_dir":[0,0,1]}}));
+        run(&mut s, "sketch.line", json!({"points":[[10,20],[30,20],[30,top],[10,top]],"closed":true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch":"S","operation":"cut","to_next":true}));
+        let want = 7040.0 - 40.0 * f64::from(top.min(40) - 20);
+        let got = volume_of(&s, "Part");
+        assert!((got - want).abs() < 1e-6, "top {top}: {got}, want {want}");
+        assert_eq!(s.model.state().bodies.len(), 1);
+    }
+}
+
 /// A post up to the next body, and its copy, follow that body when it moves: their results are not
 /// taken from the cache, though the slab is none of the bodies they operate on.
 #[test]
@@ -744,6 +769,52 @@ fn extrude_to_next_follows_the_body_it_ends_on() {
         assert!((volume_of(&s, "Post") - 100.0 * z).abs() < 1e-6, "slab at {z}: {now:?}");
         assert!(now.len() == 2 && now.iter().zip(&afresh).all(|(a, b)| (a - b).abs() < 1e-6), "slab at {z}: {now:?}, built afresh {afresh:?}");
     }
+}
+
+/// Extrude To Next stops on a vase, a spline revolved about its axis. Its wall is the quadratic
+/// with control points (10, 0), (14, 10) and (10, 20): at height `z = 20 t` its radius is
+/// `r = 10 + 8 t (1 - t)`, so the vase holds `20 pi (100 + 80/3 + 32/15)`. A circle of radius 4 at
+/// height 10 runs from x = -20 to the wall at `x = -sqrt(r^2 - y^2)`: `20 - sqrt(r^2 - y^2)`
+/// integrated over the circle is 414.682135.
+#[test]
+fn extrude_to_next_stops_on_a_revolved_spline() {
+    use std::f64::consts::PI;
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":{"origin":[0,0,0],"x_dir":[1,0,0],"y_dir":[0,0,1]},"name":"VaseProfile"}));
+    run(&mut s, "sketch.line", json!({"points":[[0,20],[0,0],[10,0]]}));
+    run(&mut s, "sketch.spline.control_point", json!({"points":[[10,0],[14,10],[10,20]],"degree":2}));
+    run(&mut s, "sketch.line", json!({"points":[[10,20],[0,20]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch":"VaseProfile","axis":"y","angle":"360 deg","operation":"new","body_name":"Vase"}));
+    let vase = 20.0 * PI * (100.0 + 80.0 / 3.0 + 32.0 / 15.0);
+    assert!((volume_of(&s, "Vase") - vase).abs() < 1e-6 * vase, "{} vs {vase}", volume_of(&s, "Vase"));
+
+    run(&mut s, "sketch.create", json!({"plane":{"origin":[-20,0,0],"x_dir":[0,1,0],"y_dir":[0,0,1]},"name":"SideSketch"}));
+    run(&mut s, "sketch.circle.center", json!({"center":[0,10],"radius":4}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"SideSketch","to_next":true,"direction":"positive","operation":"new","body_name":"Boss"}));
+    let boss = 414.682_134_6;
+    assert!((volume_of(&s, "Boss") - boss).abs() < 1e-6 * boss, "{} vs {boss}", volume_of(&s, "Boss"));
+}
+
+/// A narrow rectangle over the top of a ball runs down onto it (#40855): the ball lies under all of
+/// it, so the extrude holds the distance from the sketch to the ball over the rectangle, 6.551 +
+/// 15.093 - sqrt(15.093^2 - x^2 - y^2) integrated over it, 229.694696.
+#[test]
+fn extrude_to_next_stops_on_a_ball_under_the_whole_profile() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"center":[0,0,-15.093],"radius":15.093,"operation":"new","body_name":"Ball"}));
+    let (from, to) = ([-3.427_f64, 0.286], [8.757, 3.228]);
+    let along = [to[0] - from[0], to[1] - from[1]];
+    let half = 1.24 / (along[0] * along[0] + along[1] * along[1]).sqrt();
+    let corner = |p: [f64; 2], side: f64| [p[0] - side * half * along[1], p[1] + side * half * along[0]];
+    let corners = [corner(from, -1.0), corner(to, -1.0), corner(to, 1.0), corner(from, 1.0), corner(from, -1.0)];
+    run(&mut s, "sketch.create", json!({"plane":{"origin":[0,0,6.551],"x_dir":[1,0,0],"y_dir":[0,1,0]},"name":"Rib"}));
+    run(&mut s, "sketch.line", json!({"points":corners}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"Rib","to_next":true,"direction":"negative","operation":"new","body_name":"Wall"}));
+    let wall = 229.694_696_5;
+    assert!((volume_of(&s, "Wall") - wall).abs() < 1e-6 * wall, "{} against {wall}", volume_of(&s, "Wall"));
 }
 
 /// A boss from the top of the body its sketch lies on runs up to the first lid over it: the body
