@@ -8489,10 +8489,10 @@ fn construct_digest(
         });
         // A sketch's links to construction geometry carry plain feature ids (#28953).
         json_construction_ids(&json, &mut ids);
-        for c in constructions
+        for (idx, c) in constructions
             .iter()
-            .filter_map(|&idx| doc.features.get(idx))
-            .filter(|c| c.id != g.id && (ids.contains(&c.id) || names.contains(c.name.as_str())))
+            .filter_map(|&idx| Some((idx, doc.features.get(idx)?)))
+            .filter(|(_, c)| c.id != g.id && (ids.contains(&c.id) || names.contains(c.name.as_str())))
         {
             if !seen.insert(c.id) {
                 continue;
@@ -8503,6 +8503,14 @@ fn construct_digest(
                 // Evaluated already: as it came out (it may stand on faces and edges).
                 Some(done) => serde_json::to_string(&done).unwrap_or_default().hash(&mut h),
                 None => {
+                    // One on a face fails `f` when it had its turn, and is used where it was saved
+                    // when it comes after `f`.
+                    if st.is_some()
+                        && matches!(&c.kind, FeatureKind::ConstructionPlane { plane } if crate::face_anchor::plane_face_anchor(plane).is_some())
+                        && doc.feature_index(f.id).is_some_and(|at| idx < at)
+                    {
+                        "not built".hash(&mut h);
+                    }
                     fingerprint(doc, 0, c, vals, false, &digests.texts_only()).hash(&mut h);
                     todo.push(c);
                 }
@@ -14051,6 +14059,7 @@ impl Model {
         let f = doc.feature(id)?;
         let FeatureKind::Sketch { plane, sketch } = &f.kind else { return None };
         let mut next = (*self.state_before(id)).clone();
+        next.building = Some(id);
         let vals = evaluation_values(doc).0;
         let mut stepper = CaptureStepper::new(doc, &vals);
         if let Some(stepper) = stepper.as_mut() {
@@ -36102,7 +36111,7 @@ fn own_copies_noting(
             let sources = PatternSources { features, bodies, placements, seed, path_names, copier, closed_path };
             source_pattern_transforms(doc, vals, st, f.component, pattern, sources)
         }
-        FeatureKind::Mirror { plane, .. } => Ok(vec![mirror_copy(doc, vals, st, f, plane)?]),
+        FeatureKind::Mirror { plane, .. } => Ok(vec![mirror_copy(doc, vals, &doc.state_to_build(st, f), f, plane)?]),
         _ => Ok(Vec::new()),
     }
 }
@@ -49261,6 +49270,7 @@ fn world_state_placed(
     }
     let mut first_paths: std::collections::HashMap<u64, Vec<u64>> = std::collections::HashMap::new();
     let mut out = ModelState {
+        building: st.building,
         body_counter: st.body_counter,
         feature_bodies: st.feature_bodies.clone(),
         plane_trim_pieces: st.plane_trim_pieces.clone(),

@@ -11683,6 +11683,36 @@ impl Document {
         Ok(crate::json_layout::pretty(&compact))
     }
 
+    /// The name of a construction plane on a body's face that comes after feature `id` in the
+    /// timeline, among the features `used` and the planes those are built on. Feature `id` finds
+    /// such a plane where it was saved, not where its face is.
+    pub fn later_face_plane(&self, mut used: Vec<u64>, id: u64) -> Option<&str> {
+        let at = self.feature_index(id)?;
+        let mut seen = std::collections::BTreeSet::new();
+        while let Some(next) = used.pop() {
+            if seen.insert(next)
+                && let Some(Feature { kind: kind @ FeatureKind::ConstructionPlane { plane }, name, .. }) = self.feature(next)
+            {
+                if crate::face_anchor::plane_face_anchor(plane).is_some() && self.feature_index(next).is_some_and(|i| i > at) {
+                    return Some(name);
+                }
+                used.extend(kind.referenced_features());
+            }
+        }
+        None
+    }
+
+    /// `st`, the model before feature `f`, for working out something of `f` outside its build: with
+    /// a plane on a face that comes after `f` used as the build uses it ([`Self::later_face_plane`]).
+    pub fn state_to_build<'a>(&self, st: &'a crate::ModelState, f: &Feature) -> std::borrow::Cow<'a, crate::ModelState> {
+        if st.building.is_some() || self.later_face_plane(f.kind.referenced_features(), f.id).is_none() {
+            return std::borrow::Cow::Borrowed(st);
+        }
+        let mut st = st.clone();
+        st.building = Some(f.id);
+        std::borrow::Cow::Owned(st)
+    }
+
     /// Whether feature `id` comes after the one being built on `st`, so `st` can't hold what it
     /// makes. `false` when nothing is being built, as when a command asks.
     fn still_to_come(&self, id: u64, st: &crate::ModelState) -> bool {

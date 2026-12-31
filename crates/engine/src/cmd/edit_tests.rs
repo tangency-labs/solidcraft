@@ -9346,43 +9346,96 @@ fn what_uses_an_unbuilt_plane_on_a_face_fails_instead_of_going_back_to_where_the
     }
 }
 
-/// A design can hold a sketch on a plane on a face that comes after it in the timeline. The plane
-/// has not failed there: the sketch builds where the plane was saved, and so does what follows it.
-#[test]
-fn a_sketch_on_a_plane_on_a_face_that_comes_later_still_builds() {
+/// A box, plane `P` 5 mm above its top, and a pin on a circle sketch `S` on `P`, with `P` moved
+/// behind them, as designs saved before 0.78.0 can hold it.
+fn pin_on_a_later_plane() -> Session {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Base"}));
-    let plane = run(&mut s, "construct.plane.offset", json!({"base": {"face": [30, 10, 10]}, "offset": 5, "name": "P"}))["feature"].clone();
+    run(&mut s, "construct.plane.offset", json!({"base": {"face": [30, 10, 10]}, "offset": 5, "name": "P"}));
     run(&mut s, "sketch.create", json!({"plane": "P", "name": "S"}));
     run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 2}));
     run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 3, "operation": "new", "body_name": "Pin"}));
-    let pin = |s: &Session| {
-        let bounds = s.model.state().body("Pin")?.body.exact_bounds().ok()?;
-        Some([bounds.min.z, bounds.max.z].map(|z| (z * 1e6).round() / 1e6))
-    };
-    assert_eq!(pin(&s), Some([15.0, 18.0]));
-    run(&mut s, "timeline.reorder", json!({"feature": plane, "position": 3, "allow_errors": true}));
-    let order: Vec<&str> = s.doc.features.iter().map(|f| f.name.as_str()).collect();
-    assert_eq!((order[1], order[3]), ("S", "P"), "{order:?}");
-    let errors: Vec<_> = s.doc.features.iter().filter_map(|f| s.model.result(f.id)?.error.clone()).collect();
-    assert_eq!(errors, Vec::<String>::new());
-    assert_eq!(pin(&s), Some([15.0, 18.0]));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 3, "operation": "new", "body_name": "Pin", "name": "Raise"}));
+    assert_eq!(pin_height(&s), Some([15.0, 18.0]));
+    run(&mut s, "timeline.reorder", json!({"feature": "P", "position": 3, "allow_errors": true}));
+    assert_eq!(names_in_order(&s), ["Box1", "S", "Raise", "P"]);
+    s
 }
 
-/// Redefine Sketch Plane onto a plane on a face that comes later moves the sketch after the plane,
-/// so it follows the plane, instead of leaving it where the plane was saved.
+fn names_in_order(s: &Session) -> Vec<&str> {
+    s.doc.features.iter().map(|f| f.name.as_str()).collect()
+}
+
+/// The bottom and top of the body `Pin`, when it is there.
+fn pin_height(s: &Session) -> Option<[f64; 2]> {
+    let bounds = s.model.state().body("Pin")?.body.exact_bounds().ok()?;
+    Some([bounds.min.z, bounds.max.z].map(|z| (z * 1e6).round() / 1e6))
+}
+
+fn failed_features(s: &Session) -> Vec<&str> {
+    s.doc.features.iter().filter(|f| s.model.result(f.id).is_some_and(|r| r.error.is_some())).map(|f| f.name.as_str()).collect()
+}
+
+/// #45535: a plane on a face that comes after its sketch has not failed. The sketch builds where the
+/// plane was saved, and so does what follows it; its plane can be asked for too, as Project does.
 #[test]
-fn a_sketch_redefined_onto_a_later_plane_on_a_face_moves_after_it() {
+fn a_sketch_on_a_plane_on_a_face_that_comes_later_still_builds() {
+    let mut s = pin_on_a_later_plane();
+    assert_eq!(failed_features(&s), Vec::<&str>::new());
+    assert_eq!(pin_height(&s), Some([15.0, 18.0]));
+    run(&mut s, "sketch.edit", json!({"sketch": "S"}));
+    run(&mut s, "sketch.project", json!({"refs": [{"body": "Base"}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert!(!failed_features(&s).contains(&"S"));
+}
+
+/// Whether the plane is not built or not built yet is told apart also when the model before the
+/// sketch is the same in both orders and the evaluation is kept.
+#[test]
+fn a_suppressed_plane_on_a_face_fails_its_sketch_only_when_it_comes_first() {
+    let mut s = pin_on_a_later_plane();
+    let to = |s: &mut Session, position: usize| run(s, "timeline.reorder", json!({"feature": "P", "position": position, "allow_errors": true}));
+    run(&mut s, "timeline.suppress", json!({"feature": "P"}));
+    assert_eq!(pin_height(&s), Some([15.0, 18.0]), "nothing after the sketch matters to it");
+    for _ in 0..2 {
+        to(&mut s, 1);
+        assert_eq!(names_in_order(&s), ["Box1", "P", "S", "Raise"]);
+        assert_eq!(failed_features(&s), ["S", "Raise"]);
+        to(&mut s, 3);
+        assert_eq!(names_in_order(&s), ["Box1", "S", "Raise", "P"]);
+        assert_eq!(failed_features(&s), Vec::<&str>::new());
+    }
+}
+
+/// The same for a plane built on such a plane, in a design with a component.
+#[test]
+fn a_plane_built_on_a_later_plane_on_a_face_still_builds_beside_a_component() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "corner": [0, 0, 0]}));
+    run(&mut s, "construct.plane.offset", json!({"base": {"face": [30, 10, 10]}, "offset": 5, "name": "P"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "P", "offset": 2, "name": "Q"}));
+    run(&mut s, "component.create", json!({"name": "Part"}));
+    run(&mut s, "timeline.reorder", json!({"feature": "P", "position": 2, "allow_errors": true}));
+    assert_eq!(names_in_order(&s)[1..], ["Q", "P"]);
+    assert_eq!(failed_features(&s), Vec::<&str>::new());
+}
+
+/// An edit does not put a feature on a plane on a face that comes after it: Redefine Sketch Plane
+/// moves the sketch after the plane, so it follows the plane, and Edit Feature says to.
+#[test]
+fn an_edit_onto_a_later_plane_on_a_face_does_not_freeze_the_feature_there() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Base"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
     run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 2}));
     run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.mirror", json!({"bodies": ["Base"], "plane": "XZ", "name": "M"}));
     run(&mut s, "construct.plane.offset", json!({"base": {"face": [30, 10, 10]}, "offset": 5, "name": "P"}));
+    let params = json!({"bodies": ["Base"], "plane": "P"});
+    let refused = s.execute("timeline.redefine", &json!({"feature": "M", "command": "solid.mirror", "params": params})).unwrap_err().to_string();
+    assert!(refused.contains("P comes after M in the timeline") || refused.contains("`P` is on a face and is not built"), "{refused}");
     let reply = run(&mut s, "sketch.redefine", json!({"sketch": "S", "plane": "P"}));
-    let order: Vec<&str> = s.doc.features.iter().map(|f| f.name.as_str()).collect();
-    assert_eq!(order[1..], ["P", "S"], "{reply}");
+    assert_eq!(names_in_order(&s)[1..], ["M", "P", "S"], "{reply}");
 }
 
 /// Two input names swapped by a feature edit: the rule that limited the length goes on limiting

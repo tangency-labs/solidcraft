@@ -812,10 +812,10 @@ fn sketch_plane_with(
     id: u64,
     st: &solidcraft_doc::ModelState,
 ) -> Result<Plane> {
-    match doc.feature(id).map(|f| &f.kind) {
-        Some(FeatureKind::Sketch { plane, sketch }) => {
+    match doc.feature(id).map(|f| (f, &f.kind)) {
+        Some((f, FeatureKind::Sketch { plane, sketch })) => {
             let component = doc.sketch_component(id);
-            Ok(doc.resolve_sketch_plane_in(vals, plane, sketch, component, Some(st))?)
+            Ok(doc.resolve_sketch_plane_in(vals, plane, sketch, component, Some(&doc.state_to_build(st, f)))?)
         }
         _ => match doc.annotations.plane(id) {
             // An annotation plane is evaluated after the timeline: `st` is the whole model.
