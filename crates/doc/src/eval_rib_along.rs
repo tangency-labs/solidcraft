@@ -35,7 +35,7 @@ pub(super) fn followed(doc: &Document, vals: &BTreeMap<String, Value>, st: &Mode
         CurvesPlane::In(plane) => plane,
         CurvesPlane::AlongOneLine => {
             return Err(DocError::Invalid(
-                "the picked curves run along one line, which lies in many planes: pick the plane the walls grow in too".into(),
+                "pick the plane the walls grow in: the picked curves run along one line, which lies in many planes".into(),
             ));
         }
         CurvesPlane::Apart => {

@@ -2022,7 +2022,8 @@ fn rib_and_web_take_model_edges_and_keep_their_references() {
 fn an_edited_rib_lists_its_missing_edge() {
     let mut h = Harness::new();
     h.app.run("solid.box", json!({"corner":[0,0,0],"length":30,"width":4,"height":10})).unwrap();
-    let curves = json!([{"edge":[15,0,10]},{"edge":[30,2,10]}]);
+    // The two edges that stay bend, so they still name the plane.
+    let curves = json!([{"edge":[15,0,10]},{"edge":[30,2,10]},{"edge":[15,4,10]}]);
     let made = h.app.run("solid.rib", json!({"curves":curves,"direction":"normal","thickness":2,"depth":5})).unwrap()["feature"].as_u64().unwrap();
     h.app.run("timeline.rollback", json!({"position":1})).unwrap();
     h.app.run("solid.chamfer", json!({"edges":[[15,0,10]],"distance":1})).unwrap();
@@ -2031,7 +2032,7 @@ fn an_edited_rib_lists_its_missing_edge() {
     h.frames(4);
     let d = h.app.dialog.as_ref().unwrap();
     assert_eq!((d.missing_edges.as_slice(), d.listed), (&[Vec3::new(15.0, 0.0, 10.0)][..], Some(0)));
-    assert_eq!(d.inputs[0].items.len(), 1);
+    assert_eq!(d.inputs[0].items.len(), 2);
     h.step(&json!({"widget":"OK"})).unwrap();
     h.frames(3);
     assert_eq!(h.app.dialog.as_ref().expect("the dialog stays open").error.as_deref(), Some(MISSING_EDGES));

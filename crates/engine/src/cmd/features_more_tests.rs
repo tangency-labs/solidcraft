@@ -888,7 +888,7 @@ fn a_rib_on_a_model_edge_follows_the_edge_with_no_sketch() {
     // Without a plane one straight edge does not say which way the wall stands.
     let mut s = divider();
     let e = s.execute("solid.rib", &json!({"curves":[{"edge":[15,0,10]}],"thickness":2,"depth":5})).unwrap_err().to_string();
-    assert!(e.contains("run along one line") && e.contains("pick the plane"), "{e}");
+    assert!(e.starts_with("pick the plane") && e.contains("run along one line"), "{e}");
     // Nor does a plane the edge crosses: X stands square to the YZ plane.
     let mut crossed = edge;
     crossed["plane"] = json!("YZ");

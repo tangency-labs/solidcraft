@@ -1,42 +1,58 @@
 {
   "en": {
     "ui.rib_curve_pick": "Pick edges of a solid or surface, or sketch curves.",
+    "ui.rib_curves_apart": "the picked curves do not lie in one plane: pick curves that do, or make a rib for each part",
     "ui.rib_missing_edges": "Saved edges that no longer exist: {count}. They are in red at the top of Curves. Remove them there, or drop them all and apply.",
+    "ui.rib_pick_plane": "pick the plane the walls grow in: the picked curves run along one line, which lies in many planes",
     "ui.rib_plane_tip": "Optional. The walls grow in a plane parallel to this plane or flat face. Needed when the picked curves run along one line."
   },
   "ar": {
     "ui.rib_curve_pick": "اختر حواف مجسم أو سطح، أو منحنيات رسم تخطيطي.",
+    "ui.rib_curves_apart": "المنحنيات المختارة لا تقع في مستوٍ واحد: اختر منحنيات في مستوٍ واحد، أو أنشئ ضلعًا لكل جزء",
     "ui.rib_missing_edges": "حواف محفوظة لم تعد موجودة: {count}. تظهر باللون الأحمر في أعلى المنحنيات. أزلها من هناك، أو أسقطها كلها وطبّق.",
+    "ui.rib_pick_plane": "اختر المستوى الذي تنمو فيه الجدران: المنحنيات المختارة تقع على خط واحد، وهو يقع في مستويات كثيرة",
     "ui.rib_plane_tip": "اختياري. تنمو الجدران في مستوٍ موازٍ لهذا المستوى أو الوجه المستوي. مطلوب عندما تقع المنحنيات المختارة على خط واحد."
   },
   "de": {
     "ui.rib_curve_pick": "Wählen Sie Kanten eines Volumen- oder Flächenkörpers oder Skizzenkurven aus.",
+    "ui.rib_curves_apart": "Die gewählten Kurven liegen nicht in einer Ebene: Wählen Sie Kurven in einer Ebene, oder erstellen Sie für jeden Teil eine eigene Rippe",
     "ui.rib_missing_edges": "Gespeicherte Kanten, die nicht mehr existieren: {count}. Sie stehen rot oben unter Kurven. Entfernen Sie sie dort, oder verwerfen Sie alle und wenden Sie an.",
+    "ui.rib_pick_plane": "Wählen Sie die Ebene, in der die Wände wachsen: Die gewählten Kurven liegen auf einer Geraden, und diese liegt in vielen Ebenen",
     "ui.rib_plane_tip": "Optional. Die Wände wachsen in einer Ebene parallel zu dieser Ebene oder ebenen Fläche. Nötig, wenn die gewählten Kurven auf einer Geraden liegen."
   },
   "he": {
     "ui.rib_curve_pick": "יש לבחור קצוות של גוף מוצק או משטח, או עקומות סקיצה.",
+    "ui.rib_curves_apart": "העקומות שנבחרו אינן במישור אחד: יש לבחור עקומות במישור אחד, או ליצור צלע לכל חלק",
     "ui.rib_missing_edges": "מקצועות שמורים שכבר לא קיימים: {count}. הם מופיעים באדום בראש העקומות. אפשר להסיר אותם שם, או להשמיט את כולם ולהחיל.",
+    "ui.rib_pick_plane": "יש לבחור את המישור שבו הדפנות גדלות: העקומות שנבחרו נמצאות על קו אחד, והוא נמצא במישורים רבים",
     "ui.rib_plane_tip": "לא חובה. הדפנות גדלות במישור המקביל למישור או לפאה השטוחה הזו. נדרש כאשר העקומות שנבחרו נמצאות על קו אחד."
   },
   "ja": {
     "ui.rib_curve_pick": "ソリッドまたはサーフェスのエッジ、またはスケッチ曲線を選択してください。",
+    "ui.rib_curves_apart": "選択した曲線が同一平面上にありません。同一平面上の曲線を選択するか、部分ごとにリブを作成してください",
     "ui.rib_missing_edges": "存在しなくなった保存済みエッジ: {count}。曲線の一覧の先頭に赤で表示されています。そこで削除するか、すべて外して適用してください。",
+    "ui.rib_pick_plane": "壁が伸びる平面を選択してください。選択した曲線は一直線上にあり、その直線は多くの平面に含まれます",
     "ui.rib_plane_tip": "任意。壁はこの平面または平らな面に平行な平面内で伸びます。選択した曲線が一直線上にある場合に必要です。"
   },
   "ko": {
     "ui.rib_curve_pick": "솔리드 또는 곡면의 모서리나 스케치 곡선을 선택하세요.",
+    "ui.rib_curves_apart": "선택한 곡선이 한 평면에 있지 않습니다. 한 평면에 있는 곡선을 선택하거나 부분마다 리브를 만드세요",
     "ui.rib_missing_edges": "더 이상 존재하지 않는 저장된 모서리: {count}. 곡선 목록 맨 위에 빨간색으로 표시됩니다. 거기서 제거하거나, 모두 빼고 적용하세요.",
+    "ui.rib_pick_plane": "벽이 자랄 평면을 선택하세요. 선택한 곡선이 한 직선 위에 있고, 그 직선은 여러 평면에 놓입니다",
     "ui.rib_plane_tip": "선택 사항입니다. 벽은 이 평면 또는 평평한 면에 평행한 평면에서 자랍니다. 선택한 곡선이 한 직선 위에 있으면 필요합니다."
   },
   "vi": {
     "ui.rib_curve_pick": "Chọn các cạnh của khối đặc hoặc bề mặt, hoặc đường cong phác thảo.",
+    "ui.rib_curves_apart": "Các đường cong đã chọn không nằm trong một mặt phẳng: hãy chọn các đường cong đồng phẳng hoặc tạo một gân cho mỗi phần",
     "ui.rib_missing_edges": "Các cạnh đã lưu không còn tồn tại: {count}. Chúng hiện màu đỏ ở đầu danh sách Đường cong. Hãy xóa chúng ở đó, hoặc bỏ tất cả và áp dụng.",
+    "ui.rib_pick_plane": "Hãy chọn mặt phẳng mà các thành mọc trong đó: các đường cong đã chọn nằm trên một đường thẳng, và đường thẳng đó nằm trong nhiều mặt phẳng",
     "ui.rib_plane_tip": "Không bắt buộc. Các thành mọc trong một mặt phẳng song song với mặt phẳng hoặc mặt phẳng của khối được chọn này. Cần thiết khi các đường cong đã chọn nằm trên một đường thẳng."
   },
   "zh": {
     "ui.rib_curve_pick": "请选择实体或曲面的边，或草图曲线。",
+    "ui.rib_curves_apart": "所选曲线不在同一平面内：请选择共面的曲线，或为每个部分创建一个筋",
     "ui.rib_missing_edges": "已不存在的已保存边：{count}。它们以红色显示在曲线列表顶部。可在那里移除，或全部去掉后应用。",
+    "ui.rib_pick_plane": "请选择壁生长所在的平面：所选曲线位于同一直线上，而该直线位于许多平面内",
     "ui.rib_plane_tip": "可选。壁在与此平面或平坦面平行的平面内生长。所选曲线位于同一直线上时必须选择。"
   }
 }

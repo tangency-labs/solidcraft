@@ -7982,7 +7982,9 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
         // into view once: on OK at once, a preview's once no field is being typed in (so the
         // field never moves away while it is typed in).
         let typing = ui.ctx().memory(|m| m.focused().is_some());
-        if reveal_refusal(d.error.as_ref() == Some(&error), typing, ui.data(|m| m.get_temp::<String>(shown_id)).as_deref(), &error) {
+        // The first straight edge of a Rib asks for its plane, which is picked above: the form stays.
+        let asks_plane = d.error.is_none() && matches!(d.kind, Kind::Rib { .. }) && missing_pick(&error);
+        if !asks_plane && reveal_refusal(d.error.as_ref() == Some(&error), typing, ui.data(|m| m.get_temp::<String>(shown_id)).as_deref(), &error) {
             // The remedy for an unknown name sits by its editor. Scrolling to the
             // bottom error instead can hide both the editor and its action on Enter. Edit Joint
             // says what to pick again beside its picks: that line is brought into view instead,
