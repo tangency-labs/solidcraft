@@ -33,6 +33,7 @@ pub(crate) fn records_of(
 ) -> Result<Read, ExchangeError> {
     decode::hide_binders(&mut ir);
     decode::fold_freecad_bodies(&mut ir);
+    crate::freecad_storeys::hide_storey_copies(&mut ir);
     // A Creo assembly holds no geometry of its own: its parts are in the files it places.
     let placed_files = externals.is_some() && crate::creo::places_files(&ir);
     if !report.geometry_transferred() && !placed_files {
@@ -148,6 +149,7 @@ pub(crate) fn traced_records_with(
             copy_of: None,
             mesh: None,
             unchecked_faces: Vec::new(),
+            own_form: None,
         };
         unplaced.push(assembly::Unplaced { body: r.body, record });
     }
@@ -228,6 +230,7 @@ pub(crate) fn traced_records_with(
                 triangles: t.triangles(),
             }),
             unchecked_faces: Vec::new(),
+            own_form: None,
         };
         unplaced.push(assembly::Unplaced { body: id.to_string(), record });
     }
