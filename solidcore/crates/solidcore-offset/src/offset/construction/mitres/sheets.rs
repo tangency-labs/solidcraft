@@ -192,7 +192,7 @@ fn face_displacements(
                     super::invalid_input(OffsetFailure::SheetFaceWithoutDistance { face: f })
                 })?;
                 if !d.is_finite() {
-                    return Err(failed(OffsetFailure::DistanceUnresolved {
+                    return Err(super::invalid_input(OffsetFailure::DistanceUnresolved {
                         distance: d,
                         resolution: 0.0,
                     }));

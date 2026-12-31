@@ -1265,6 +1265,54 @@ mod tests {
         assert_eq!(error.sm_status(), Some(SM_ERR_INVALID_INPUT));
     }
 
+    /// A distance that is not finite is the caller's input too for those who come past
+    /// [`construct_offset_sheet`]: [`SheetDistances::of`] and `sheet_meets_sharply`, with one
+    /// distance or one per face, and a per-face thicken refuse it with the reason's own status.
+    #[test]
+    fn a_distance_that_is_not_finite_is_invalid_input_to_every_caller() {
+        use solidcore_kernel::error::SM_ERR_INVALID_INPUT;
+
+        use super::super::mitres::sheets::build_offset_sheets;
+        use super::super::mitres::{sheet_meets_sharply, MitreOptions, OffsetSpec};
+        use crate::primitive::api_primitives::create_box;
+
+        let mut k = Kernel::default();
+        let mut block = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 10.0, 10.0).unwrap();
+        let faces = bp1::faces(&block, None).unwrap();
+        let options = MitreOptions::default();
+        let refused = |e: Option<SolidError>, what: &str| {
+            let e = e.expect(what);
+            assert!(
+                matches!(
+                    e.offset_failure(),
+                    Some(OffsetFailure::DistanceUnresolved { .. })
+                ),
+                "{what}: {e}"
+            );
+            assert_eq!(e.sm_status(), Some(SM_ERR_INVALID_INPUT), "{what}");
+        };
+        for d in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut each = vec![1.0; faces.len()];
+            each[1] = d;
+            for given in [&[d][..], &each[..]] {
+                refused(
+                    SheetDistances::of(&block, given).err(),
+                    &format!("the distances {given:?}"),
+                );
+                refused(
+                    sheet_meets_sharply(&k, &mut block, given, &options).err(),
+                    &format!("the turn at {given:?}"),
+                );
+            }
+            let to = faces.iter().copied().zip(each).collect();
+            refused(
+                build_offset_sheets(&k, &mut block, &OffsetSpec::ThickenEach { to }, &options)
+                    .err(),
+                &format!("the sheets at {d}"),
+            );
+        }
+    }
+
     /// The scans of the input before S2 (an edge three faces share, a closed set beside an
     /// open sheet) and of S2's sheets (an edge turned over) poll cancellation as they walk:
     /// uncancelled, a block has neither and its plain sheet nothing turned over; with the

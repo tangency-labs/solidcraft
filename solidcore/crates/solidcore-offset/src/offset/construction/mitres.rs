@@ -152,7 +152,7 @@ impl SheetDistances {
     ///
     /// # Errors
     ///
-    /// [`OffsetFailure::DistanceUnresolved`] for a distance not finite;
+    /// [`OffsetFailure::DistanceUnresolved`] (invalid input) for a distance not finite;
     /// [`OffsetFailure::SheetDistancesUnfit`] (invalid input) for a list neither one long nor
     /// one per face, or for distances not all non-zero and of one sign (the caller's
     /// precondition: such faces are not joined as one sheet);
@@ -172,7 +172,7 @@ impl SheetDistances {
         for (i, f) in faces.iter().enumerate() {
             let d = each(i).ok_or_else(|| unfit(faces.len(), distances.len()))?;
             if !d.is_finite() {
-                return Err(failed(OffsetFailure::DistanceUnresolved {
+                return Err(invalid_input(OffsetFailure::DistanceUnresolved {
                     distance: d,
                     resolution: 0.0,
                 }));
