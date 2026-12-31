@@ -9187,7 +9187,13 @@ fn edges_written_off_their_spline_face_carry_their_gap_as_their_tolerance() {
 /// it: 0.00825 at 0.0055, which the check takes, and 0.01005 at 0.0067, which it does not. The
 /// check's own trim raised the first to twice the gap, 0.011, and the part was refused with no
 /// advice. Now the reader gives that part the tolerance its edges need, 1.02 x 0.011 / 1000 =
-/// 1.122e-5, and it is joined; the part 0.0067 off is refused and says what to do.
+/// 1.122e-5, and it is joined. The part 0.0067 off keeps its 1e-5, fails its own check and says
+/// what to do.
+///
+/// #38224: a boolean allows its result the edges a part brought, up to twice as wide as they came,
+/// where the part's edge is under twice the check's limit, 0.02. At 0.0067 it is 0.01005, or
+/// 0.0134 with its trims built, so that part is joined too. At 0.02 it is 0.03, past 0.02 either
+/// way, and the join is refused.
 ///
 /// By hand: `20 x 20 x 10 + 5 x 5 x (20 - 10) = 4250`. The top plane moves the volume by at most
 /// its area times the gap, `400 x gap`.
@@ -9196,7 +9202,12 @@ fn a_box_with_its_top_face_above_its_edges_joins_or_says_that_it_cannot() {
     let text = include_str!("../../../../tests/step-regressions/box_top_face_above_its_edges.step");
     assert_eq!(text.matches("10.0055000000").count(), 1, "the top plane's height");
     let post = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(5.0, 5.0, 20.0)).unwrap();
-    for (height, gap, sound) in [("10.0000000000", 0.0, true), ("10.0055000000", 0.0055, true), ("10.0067000000", 0.0067, false)] {
+    for (height, gap, sound, joins) in [
+        ("10.0000000000", 0.0, true, true),
+        ("10.0055000000", 0.0055, true, true),
+        ("10.0067000000", 0.0067, false, true),
+        ("10.0200000000", 0.02, false, false),
+    ] {
         let imp = step_import(&text.replace("10.0055000000", height)).unwrap();
         assert_eq!(imp.bodies.len(), 1, "{height}: {:?}", imp.warnings);
         let part = &imp.bodies[0].body;
@@ -9209,7 +9220,7 @@ fn a_box_with_its_top_face_above_its_edges_joins_or_says_that_it_cannot() {
             let made = made.expect("two solids that overlap");
             crate::validation::check_kept(&made).map(|()| made)
         });
-        if !sound {
+        if !joins {
             let why = joined.err().map(|e| e.to_string()).unwrap_or_default();
             assert!(why.contains("SMLib's check refuses the result"), "{height}: {why}");
             continue;
