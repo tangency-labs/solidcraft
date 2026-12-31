@@ -147,6 +147,7 @@ const MOVES: &[&str] = &[
     "assembly.constraint.create",
     "assembly.constraint.edit",
     "occurrence.align",
+    "occurrence.move",
     "scan.align",
     "parts.insert",
     "parts.fastener",
@@ -1109,7 +1110,7 @@ fn face_dist(m: &Mesh, f: usize, p: Vec3) -> Option<f64> {
         .zip(&m.tri_face)
         .filter(|(_, tf)| **tf as usize == f)
         .filter_map(|(t, _)| m.tri(t))
-        .map(|[a, c, e]| crate::preview::point_triangle_dist(p, a, c, e))
+        .map(|[a, c, e]| cad_geom::simplify::closest_on_triangle(p, a, c, e).dist(p))
         .reduce(f64::min)
 }
 
@@ -1161,7 +1162,7 @@ fn nearest_pick(own: &[&solidcraft_engine::doc::ModelBody], p: Vec3, edges: bool
         } else {
             for (t, f) in m.triangles.iter().zip(&m.tri_face) {
                 let Some([a, c, e]) = m.tri(t) else { continue };
-                let d = crate::preview::point_triangle_dist(p, a, c, e);
+                let d = cad_geom::simplify::closest_on_triangle(p, a, c, e).dist(p);
                 if best.as_ref().is_none_or(|(bd, _)| d < *bd) {
                     best = Some((d, Sel::Face { body: b.name.clone(), index: *f as usize, point: p }));
                 }
@@ -1947,6 +1948,11 @@ pub(crate) fn woken_pick(app: &SolveApp, snaps: bool, sel: Sel) -> Sel {
     if !woken.points.iter().any(|p| p.at.dist(*point) <= tol) {
         return sel;
     }
+    // A picked axis midpoint is never the near end. In a far-from-origin
+    // assembly the ordinary pick tolerance can span the whole cylinder.
+    if woken.points.iter().any(|p| p.kind == Kind::AxisMiddle && p.at == *point && &p.body == body) {
+        return sel;
+    }
     // The rim's item, or a face of its body crossed on the way to its centre.
     [&woken.item, &woken.face]
         .into_iter()
@@ -2016,9 +2022,9 @@ pub(crate) fn picked_snap(app: &SolveApp, sel: &Sel) -> Option<SnapPt> {
     snap
 }
 
-/// Where a woken point picked in a joint origin input came from, when a hovered flat face
-/// offered it (#11476): one of the face's corners, edge middles or hole centres, with the face,
-/// its outward normal and the edge. `None` for anything else, the face's own centre included
+/// Where a woken point picked in a joint origin input came from: a corner, edge
+/// middle or hole centre on a flat face (#11476), or a point halfway along a
+/// cylinder and the direction of its axis. `None` for the flat face's own centre
 /// (that one is picked as the face, [`woken_pick`]). `snaps`: the active input takes joint
 /// origins (the caller knows: the overlay holds the dialog apart from `app`).
 pub(crate) fn face_point_source(
@@ -2027,16 +2033,22 @@ pub(crate) fn face_point_source(
     sel: &Sel,
 ) -> Option<(solidcraft_engine::snap::SnapKind, solidcraft_engine::snap::SnapSource)> {
     use solidcraft_engine::snap::SnapKind as Kind;
-    let Sel::Vertex { point, .. } = sel else { return None };
-    if snaps && let Some(slot) = app.viewport.woken.slot(sel) {
+    let Sel::Vertex { body, point } = sel else { return None };
+    let woken = &app.viewport.woken;
+    if snaps && let Some(slot) = woken.slot(sel) {
         return Some((Kind::Middle, slot.source.clone()));
     }
-    let item = app.viewport.woken.item.as_ref().filter(|i| snaps && matches!(i, Sel::Face { .. }))?;
+    let middle = woken.points.iter().any(|p| p.kind == Kind::AxisMiddle && p.at == *point && &p.body == body);
+    let source = if middle { woken.face.as_ref().or(woken.item.as_ref()) } else { woken.item.as_ref() };
+    let item = source.filter(|i| snaps && matches!(i, Sel::Face { body: owner, .. } if owner == body))?;
     let tol = 1e-4 * (1.0 + point.len());
     let scratch = crate::viewport::interaction_session(app);
-    solidcraft_engine::snap::snap_points_from(scratch.as_ref().unwrap_or(&app.session), item)
+    solidcraft_engine::snap::placement_points_from(scratch.as_ref().unwrap_or(&app.session), item)
         .into_iter()
-        .find(|(p, from)| p.at.dist(*point) <= tol && matches!(p.kind, Kind::End | Kind::Middle | Kind::Centre) && from.normal.is_some())
+        .find(|(p, from)| {
+            let eligible = if middle { p.kind == Kind::AxisMiddle } else { matches!(p.kind, Kind::End | Kind::Middle | Kind::Centre) };
+            eligible && from.normal.is_some() && p.at.dist(*point) <= tol
+        })
         .map(|(p, from)| (p.kind, from))
 }
 
@@ -2058,6 +2070,9 @@ fn face_tied(s: &Session, sel: &Sel, kind: solidcraft_engine::snap::SnapKind, fr
             (SnapKind::Vertex, param)
         }
         Kind::Middle => (SnapKind::EdgeMid, json!({"edge": pt(from.edge?), "on": pt(face)})),
+        // No physical edge or rim through the middle. Preserve the point and the cylinder
+        // direction in this placement, without retargeting the joint to an end.
+        Kind::AxisMiddle => (SnapKind::Vertex, json!({"point": pt(*point), "z": pt(normal)})),
         Kind::Centre => (SnapKind::CircleCenter, json!({"circle": pt(*point), "z": pt(normal)})),
         _ => return None,
     };
@@ -2254,6 +2269,17 @@ fn shown_offsets(app: &SolveApp, j: &solidcraft_engine::doc::joints::Joint) -> O
 
 // ---- rows ----
 
+/// Keep the repair message beside the picks. Changing from a component to an
+/// alignment hides the snap controls and must not scroll the message out of view.
+pub(crate) fn joint_error_rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
+    let Kind::Assembly(Asm::Joint(f)) = &mut d.kind else { return };
+    refresh_lost_sides(&app.session, f, &d.inputs);
+    for (i, line) in joint_error_lines(app, f).iter().enumerate() {
+        let target = format!("dialog:joint_error_{i}");
+        host.show([Field::error_status(&format!("joint_error_{i}"), line).target(&target)]);
+    }
+}
+
 /// The dialog's own rows (after the selection inputs); true when Enter was pressed in a value.
 pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &mut Vec<SelInput>, active: &mut usize) -> bool {
     let mut enter = false;
@@ -2311,11 +2337,6 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                 if unground {
                     let _ = app.run("occurrence.ground", json!({ "occurrence":held.occurrence,"grounded":false }));
                 }
-            }
-            refresh_lost_sides(&app.session, f, inputs);
-            for (i, line) in joint_error_lines(app, f).iter().enumerate() {
-                let target = format!("dialog:joint_error_{i}");
-                host.show([Field::error_status(&format!("joint_error_{i}"), line).target(&target)]);
             }
             let mut selected = f.kind;
             host.show([Field::choice("jt_type", "Type", &mut selected, &TYPE_LABELS)]);
@@ -4525,6 +4546,7 @@ pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> O
     // creates a line-on-plane joint rather than a planar constraint.
     let placed =
         cmds.iter().zip(&preview.replies).find(|((c, _), _)| c.starts_with("assembly.constraint.") || c == "joint.create").map(|(_, r)| r.clone());
+    let contact = crate::dialogs_move::contact::Previewed::of_preview(s, cmds, &preview.replies);
     let plugin_view = cmds.iter().zip(&preview.replies).rev().find(|((c, _), _)| c == "plugin.run").and_then(|(_, reply)| reply.get("view")).cloned();
     let before = preview.before.clone();
     let shown_after: Vec<_> = preview.after.sketches.iter().filter(|sketch| preview.shown_sketches.contains(&sketch.feature)).cloned().collect();
@@ -4545,6 +4567,8 @@ pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> O
         // A plugin run's new bodies as Run leaves them: in their colours (#19707), and
         // see-through where they are, so a part shows through the stock around it (#33150).
         WorldScene::PluginRun
+    } else if let Some(body) = contact.as_ref().and_then(|stop| stop.limiting_body()) {
+        WorldScene::Lit(body)
     } else {
         WorldScene::Feature
     };
@@ -4581,6 +4605,7 @@ pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> O
         }
         built.stopped = stopped;
         built.placed = placed;
+        built.report = contact.and_then(|stop| serde_json::to_value(stop).ok());
         built.plugin_view = plugin_view;
         if plugin {
             // Match committed Fit with every sketch shown after the run, even unchanged ones.
@@ -4604,21 +4629,24 @@ pub(crate) fn build_world_preview(mut preview: solidcraft_engine::Preview, color
 
 /// What [`build_world_scene`] draws the placed model's change as.
 #[derive(Clone, Copy)]
-enum WorldScene {
+enum WorldScene<'a> {
     /// A feature: its new and changed bodies, in the preview's colours.
     Feature,
     /// Joints posed: the parts where they go, with nothing tinted as new or cut.
     JointMotion,
     /// A plugin's run: as [`WorldScene::Feature`], with its new bodies as Run leaves them.
     PluginRun,
+    /// As [`WorldScene::Feature`], with this body in the selected colour.
+    Lit(&'a str),
 }
 
-fn build_world_scene(preview: &mut solidcraft_engine::Preview, colors: Colors, scene: WorldScene) -> Result<Built, String> {
+fn build_world_scene(preview: &mut solidcraft_engine::Preview, colors: Colors, scene: WorldScene<'_>) -> Result<Built, String> {
     let (before, after) = (&preview.before, &preview.after);
     let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match scene {
         WorldScene::Feature => crate::preview::build(before, after, colors),
         WorldScene::JointMotion => crate::preview::build_motion(before, after, colors),
         WorldScene::PluginRun => crate::preview::build_plugin_run(preview, colors),
+        WorldScene::Lit(body) => crate::preview::build_lit(before, after, colors, body),
     }));
     match built {
         Ok(mut b) => {
