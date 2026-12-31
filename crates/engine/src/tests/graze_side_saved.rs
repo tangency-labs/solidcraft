@@ -63,7 +63,8 @@ fn combines_touching_a_side_from_outside_saved_by_0_69_0_reopen_as_saved() {
 /// `a = 27.528 - 23.68`. With `x = m + w sin p` over that range the integrand is smooth and periodic
 /// and the midpoint rule sums it to rounding. The sliver above the top face is under 1e-6 mm³.
 ///
-/// The design opens as saved, the note says it came out differently, and Undo shows the groove.
+/// The design opens as saved, the rebuild shows it with the groove and says so, and Undo shows it as
+/// it was saved.
 #[test]
 fn a_groove_a_hair_past_the_top_refused_by_0_70_0_builds_when_opened() {
     use cad_geom::det::DetMath;
@@ -86,11 +87,11 @@ fn a_groove_a_hair_past_the_top_refused_by_0_70_0_builds_when_opened() {
     assert!(rel(shown.0, saved) < 1e-9 && shown.1 == 7, "shown as saved: {shown:?} against {saved}");
     assert_eq!(s.model.results.iter().filter(|r| r.error.is_some()).count(), 1, "0.70.0 refused the groove: {:?}", s.model.results);
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently"), "{said}");
-    let kept = measured(&mut s);
-    assert!(rel(kept.0, saved) < 1e-9, "kept as saved: {kept:?} against {saved}");
-    run(&mut s, "edit.undo", json!({}));
+    assert!(said.contains(" failed when this design was saved") && said.contains(" is shown as rebuilt"), "{said}");
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     let now = measured(&mut s);
     assert!(rel(now.0, rebuilt) < 1e-9 && now.1 == 9, "rebuilt: {now:?} against {rebuilt}");
+    run(&mut s, "edit.undo", json!({}));
+    let kept = measured(&mut s);
+    assert!(rel(kept.0, saved) < 1e-9, "as it was saved: {kept:?} against {saved}");
 }
