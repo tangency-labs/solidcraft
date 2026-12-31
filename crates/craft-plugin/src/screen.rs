@@ -143,7 +143,7 @@ impl Frame {
         if self.width == 0 || self.height == 0 || self.width > spec.width || self.height > spec.height {
             return Err(crate::HostError::InvalidInput {
                 field: "frame".into(),
-                reason: format!("a {}x{} frame; this screen is at most {}x{}", self.width, self.height, spec.width, spec.height),
+                reason: format!("a {} × {} frame; this screen is at most {} × {}", self.width, self.height, spec.width, spec.height),
             });
         }
         if self.rgba.len() != self.width as usize * self.height as usize * 4 {

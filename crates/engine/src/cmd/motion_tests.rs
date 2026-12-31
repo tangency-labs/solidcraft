@@ -8719,7 +8719,7 @@ fn contact_sweep_too_many_bodies_truncates_many_members_and_accepts_within_limit
 
     let err = s.execute("joint.sweep", &json!({"joint": "Slide", "from": 0, "to": 10, "step": 5})).unwrap_err().to_string();
     assert!(
-        err.contains("too many bodies for a contact sweep: 280 (P6:1: 60, P2:1: 50, P5:1: 45, P3:1: 40, P4:1: 35, ... (+2 more)), at most 256"),
+        err.contains("too many bodies for a contact sweep: 280 (P6:1: 60, P2:1: 50, P5:1: 45, P3:1: 40, P4:1: 35, … (+2 more)), at most 256"),
         "{err}"
     );
     assert!(err.contains("(check fewer parts: list the `occurrences`)"), "{err}");
@@ -8740,7 +8740,7 @@ fn contact_sweep_too_many_bodies_truncates_many_members_and_accepts_within_limit
         .unwrap_err()
         .to_string();
     assert!(
-        route_err.contains("too many bodies for a route check: 280 (P6:1: 60, P2:1: 50, P5:1: 45, P3:1: 40, P4:1: 35, ... (+2 more)), at most 256"),
+        route_err.contains("too many bodies for a route check: 280 (P6:1: 60, P2:1: 50, P5:1: 45, P3:1: 40, P4:1: 35, … (+2 more)), at most 256"),
         "{route_err}"
     );
 

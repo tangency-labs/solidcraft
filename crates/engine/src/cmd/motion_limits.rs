@@ -109,8 +109,9 @@ fn scaled(value: f64, angle: bool, field: &str, what: &str) -> Result<f64> {
     if v.is_finite() && v.abs() < 1e12 { Ok(v) } else { Err(bad(CMD, format!("{what}: `{field}` is too large"))) }
 }
 
+/// The unit of a joint value as it follows a number in a message.
 fn unit(angle: bool) -> &'static str {
-    if angle { "deg" } else { "mm" }
+    if angle { "°" } else { " mm" }
 }
 
 fn name_of(map: &Mapping, id: u64) -> String {
@@ -258,7 +259,7 @@ pub(super) fn apply(s: &Session, params: &SimulateParams, map: &Mapping, model: 
                     if let Some(p) = past(bound).filter(|p| *p > START_TOLERANCE) {
                         let limit = if bound == LimitBound::Min { lo } else { hi };
                         out.warnings.push(format!(
-                            "{what} starts {:.6} {} past its {} limit of {:.6} {}: the run starts on the limit",
+                            "{what} starts {:.6}{} past its {} limit of {:.6}{}: the run starts on the limit",
                             shown(p),
                             unit(angle),
                             side(bound),
@@ -284,7 +285,7 @@ pub(super) fn apply(s: &Session, params: &SimulateParams, map: &Mapping, model: 
                 let position = if bound == LimitBound::Min { lo } else { hi };
                 if let Some(p) = past(bound).filter(|p| *p > START_TOLERANCE) {
                     out.warnings.push(format!(
-                        "{what} starts {:.6} {} past its {} limit of {:.6} {}: the compliant end-stop pushes it back from the start",
+                        "{what} starts {:.6}{} past its {} limit of {:.6}{}: the compliant end-stop pushes it back from the start",
                         shown(p),
                         unit(angle),
                         side(bound),
@@ -397,7 +398,7 @@ fn dampers(s: &Session, params: &SimulateParams, map: &Mapping, model: &mut Mode
             return Err(bad(CMD, format!("{what}: value {index} of joint `{name}` already has a damper at its {} limit", side(d.bound))));
         }
         if !(d.stroke.is_finite() && d.stroke > 0.0) {
-            return Err(bad(CMD, format!("{what}: `stroke` must be a number above 0 ({})", unit(angle))));
+            return Err(bad(CMD, format!("{what}: `stroke` must be a number above 0 ({})", unit(angle).trim_start())));
         }
         let stroke = d.stroke * value_factor(angle);
         let width = hi - lo;
@@ -405,12 +406,7 @@ fn dampers(s: &Session, params: &SimulateParams, map: &Mapping, model: &mut Mode
         if stroke > width * (1.0 + 1e-9) {
             return Err(bad(
                 CMD,
-                format!(
-                    "{what}: `stroke` {} {} is longer than the travel between the limits, {shown_width:.6} {}",
-                    d.stroke,
-                    unit(angle),
-                    unit(angle)
-                ),
+                format!("{what}: `stroke` {}{} is longer than the travel between the limits, {shown_width:.6}{}", d.stroke, unit(angle), unit(angle)),
             ));
         }
         if let Some((_, _, other)) = strokes.iter().find(|(j, i, _)| *j == id && *i == index)
@@ -419,7 +415,7 @@ fn dampers(s: &Session, params: &SimulateParams, map: &Mapping, model: &mut Mode
             return Err(bad(
                 CMD,
                 format!(
-                    "{what}: the strokes of the two dampers of value {index} of joint `{name}` overlap (together longer than {shown_width:.6} {})",
+                    "{what}: the strokes of the two dampers of value {index} of joint `{name}` overlap (together longer than {shown_width:.6}{})",
                     unit(angle)
                 ),
             ));

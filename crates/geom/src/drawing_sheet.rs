@@ -404,7 +404,7 @@ impl PaperSize {
 
 impl Sheet {
     /// The size's label: its standard name, or the two sides of a custom one, short side first
-    /// (`210 x 297 mm`, to a tenth of a millimetre when it isn't whole).
+    /// (`210 × 297 mm`, to a tenth of a millimetre when it isn't whole).
     pub fn size_label(&self) -> String {
         match self.size {
             SheetSize::Standard(size) => size.label().to_string(),
@@ -413,7 +413,7 @@ impl Sheet {
                     let v = (v * 10.0).round() / 10.0;
                     if v.fract() == 0.0 { format!("{v:.0}") } else { format!("{v:.1}") }
                 };
-                format!("{} x {} mm", side(a.min(b)), side(a.max(b)))
+                format!("{} × {} mm", side(a.min(b)), side(a.max(b)))
             }
         }
     }

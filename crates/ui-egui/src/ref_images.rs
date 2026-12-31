@@ -80,10 +80,10 @@ fn bounded_decoder<'a>(bytes: &'a [u8], allowed: &[image::ImageFormat]) -> Resul
     let decoder = reader.into_decoder().map_err(|e| e.to_string())?;
     let (w, h) = decoder.dimensions();
     if w == 0 || h == 0 {
-        return Err(format!("the picture has no pixels ({w} x {h})"));
+        return Err(format!("the picture has no pixels ({w} × {h})"));
     }
     if decoder.total_bytes() > MAX_IMAGE_ALLOC {
-        return Err(format!("the picture is too large ({w} x {h} pixels)"));
+        return Err(format!("the picture is too large ({w} × {h} pixels)"));
     }
     Ok(decoder)
 }
@@ -1037,7 +1037,7 @@ mod codec_tests {
         let bomb_dim = png_with_header(20_000, 20_000, 8, 6);
 
         // 20,000 x 20,000 RGBA (~1.6 GB) hits the 512 MiB allocation limit (not CRC errors), and HDR hits format allowlist.
-        for (bad, must_contain) in [(&bomb_dim[..], "the picture is too large (20000 x 20000 pixels)"), (&hdr[..], "unsupported image format")] {
+        for (bad, must_contain) in [(&bomb_dim[..], "the picture is too large (20000 × 20000 pixels)"), (&hdr[..], "unsupported image format")] {
             let ref_err = super::decode_reference_checked(bad).unwrap_err();
             let thumb_err = crate::review_pins::decode_review_thumb_checked(bad).unwrap_err();
             let mips_err = crate::plugin_shaders::mips(bad, 64).unwrap_err();
@@ -1065,7 +1065,7 @@ mod codec_tests {
         super::report_decode_errors(&mut h.app);
         let reported: Vec<_> = h.app.messages.iter().filter(|m| m.error && m.text.contains("Front")).collect();
         assert_eq!(reported.len(), 1, "decode error must be surfaced once: {reported:?}");
-        assert_eq!(reported[0].text, "Canvas 'Front' can't be shown: the picture is too large (20000 x 20000 pixels)");
+        assert_eq!(reported[0].text, "Canvas 'Front' can't be shown: the picture is too large (20000 × 20000 pixels)");
 
         // Valid 2x2 PNG succeeds on all 4 decoders.
         assert_eq!(super::decode_reference(&png).unwrap().width(), 2);

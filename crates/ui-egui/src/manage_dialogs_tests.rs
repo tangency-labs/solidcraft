@@ -262,8 +262,8 @@ fn physical_material_panel_reviews_saved_si_card_without_changing_the_design() {
     h.step(&json!({"click":{"handle":"dialog:section:Properties"}})).unwrap();
     h.frames(2);
     assert!(h.widget("Original saved candidate").is_some());
-    assert!(h.widget("density: 7e2 kg/m³").is_some());
-    assert!(h.widget("E: 1.2e10 Pa").is_some());
+    assert!(h.widget("density: 7 × 10² kg/m³").is_some());
+    assert!(h.widget("E: 1.2 × 10¹⁰ Pa").is_some());
     assert!(h.widget("Original illustrative source").is_some());
     assert!(h.app.material_card_review.is_none(), "saved properties share the existing physical-material panel");
     h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();

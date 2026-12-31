@@ -136,7 +136,7 @@ pub enum CamRefusal {
         sweep_deg: f64,
     },
     /// A stage has non-finite or out-of-range lifts.
-    #[error("stage {stage}: start_lift ({start_lift}) and end_lift ({end_lift}) must be finite and within +/-{MAX_RADIUS} mm")]
+    #[error("stage {stage}: start_lift ({start_lift}) and end_lift ({end_lift}) must be finite and within ±{MAX_RADIUS} mm")]
     InvalidStageLift {
         /// Zero-based stage index.
         stage: usize,
@@ -146,7 +146,7 @@ pub enum CamRefusal {
         end_lift: f64,
     },
     /// A dwell stage changed lift between start and end.
-    #[error("stage {stage}: dwell stage must keep constant lift (start {start_lift} mm != end {end_lift} mm)")]
+    #[error("stage {stage}: dwell stage must keep constant lift (start {start_lift} mm ≠ end {end_lift} mm)")]
     DwellLiftChanged {
         /// Zero-based stage index.
         stage: usize,
@@ -156,7 +156,7 @@ pub enum CamRefusal {
         end_lift: f64,
     },
     /// The stage sweeps did not sum to 360 degrees.
-    #[error("stage sweeps must sum to 360 deg (got {total_sweep_deg:.6} deg)")]
+    #[error("stage sweeps must sum to 360° (got {total_sweep_deg:.6}°)")]
     TotalSweepNotFullCircle {
         /// Sum of all stage sweeps in degrees.
         total_sweep_deg: f64,
@@ -172,7 +172,7 @@ pub enum CamRefusal {
         next_start_lift: f64,
     },
     /// The last stage end lift does not close back to the first stage start lift.
-    #[error("cam profile is not closed: last stage end_lift ({last_end_lift} mm) != first stage start_lift ({first_start_lift} mm)")]
+    #[error("cam profile is not closed: last stage end_lift ({last_end_lift} mm) ≠ first stage start_lift ({first_start_lift} mm)")]
     ClosureGap {
         /// First stage start lift (mm).
         first_start_lift: f64,
@@ -180,7 +180,7 @@ pub enum CamRefusal {
         last_end_lift: f64,
     },
     /// Cam surface radius `base_radius + lift` fell to or below zero.
-    #[error("stage {stage} at {angle_deg:.2} deg: cam surface radius ({cam_radius:.4} mm) must stay positive")]
+    #[error("stage {stage} at {angle_deg:.2}°: cam surface radius ({cam_radius:.4} mm) must stay positive")]
     NonPositiveRadius {
         /// Zero-based stage index.
         stage: usize,
@@ -191,7 +191,7 @@ pub enum CamRefusal {
     },
     /// Roller follower undercuts the cam surface (convex pitch curvature radius `<= roller_radius`).
     #[error(
-        "stage {stage} at {angle_deg:.2} deg: roller radius ({roller_radius:.4} mm) undercuts cam \
+        "stage {stage} at {angle_deg:.2}°: roller radius ({roller_radius:.4} mm) undercuts cam \
          (minimum convex pitch-curve radius of curvature is {min_curvature_radius:.4} mm)"
     )]
     Undercut {
@@ -207,7 +207,7 @@ pub enum CamRefusal {
     /// The roller, riding one part of the profile, cuts into another part of it: a lobe narrower
     /// than the roller, which the point-by-point curvature check cannot see.
     #[error(
-        "stage {stage} at {angle_deg:.2} deg: the roller cuts into the part of the cam's profile it touches at \
+        "stage {stage} at {angle_deg:.2}°: the roller cuts into the part of the cam's profile it touches at \
          {profile_angle_deg:.2} deg, which lies {clearance:.4} mm from the roller's centre, inside its {roller_radius:.4} mm \
          radius: the lobe is too narrow for this roller; use a smaller roller or spread the lift over a wider sweep"
     )]

@@ -10,7 +10,7 @@ fn mm(value: &serde_json::Value) -> String {
     match value.as_f64() {
         None => "?".to_owned(),
         Some(0.0) => "0".to_owned(),
-        Some(v) if v.abs() < 0.0005 => format!("{v:.1e}"),
+        Some(v) if v.abs() < 0.0005 => solidcraft_engine::doc::display_units::power_of_ten(&format!("{v:.1e}")),
         Some(v) => format!("{v:.3}"),
     }
 }
@@ -98,7 +98,7 @@ mod tests {
         assert_eq!(told[0].0, "Points the surface now passes through: 8");
         assert_eq!(told[2].0, "Control points moved: 8, the farthest by 10.392 mm. Before, the surface was up to 5.196 mm off.");
         // A deviation too small for three decimals is told as a power of ten, none as 0.
-        assert_eq!([mm(&json!(0.0)), mm(&json!(2.5e-10)), mm(&json!(0.0125)), mm(&json!(null))], ["0", "2.5e-10", "0.013", "?"]);
+        assert_eq!([mm(&json!(0.0)), mm(&json!(2.5e-10)), mm(&json!(0.0125)), mm(&json!(null))], ["0", "2.5 × 10⁻¹⁰", "0.013", "?"]);
         app.forms_prototype.tool_panel = Some(state);
         assert!(run(&mut app, "form.prototype.tool.apply", json!({})));
         assert_eq!(app.session.forms_prototype.as_ref().unwrap().inspect()["undo"], 1);

@@ -5444,7 +5444,7 @@ fn a_plain_number_angle_is_named_as_radians_in_the_move_reply() {
     let (_, occurrence) = created(&mut s, "Part");
     let turned = run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "axis": [0, 0, 1], "angle": 90}));
     let note = turned["angle_note"].as_str().unwrap();
-    assert!(note.contains("angle 90 was read as radians (5156.6202 deg)") && note.contains("\"90 deg\""), "{note}");
+    assert!(note.contains("angle 90 was read as radians (5156.6202°)") && note.contains("\"90 deg\""), "{note}");
     let pending = run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "axis": [0, 0, 1], "angle": 0.5, "capture": false}));
     assert!(pending["angle_note"].as_str().unwrap().starts_with("angle 0.5 was read as radians"), "{pending}");
     let placed = run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "to": {"position": [0, 0, 0], "axis": [0, 0, 1], "angle": 1.5}}));

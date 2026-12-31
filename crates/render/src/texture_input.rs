@@ -129,7 +129,7 @@ impl TextureSource {
             Ok(decoder.dimensions())
         })?;
         if width == 0 || height == 0 || width > MAX_TEXTURE_EDGE || height > MAX_TEXTURE_EDGE {
-            return Err(invalid("texture dimensions exceed 2048x2048"));
+            return Err(invalid("texture dimensions exceed 2048 × 2048"));
         }
         let rgba_bytes = u64::from(width) * u64::from(height) * 4;
         let info = TextureInfo { width, height, encoded_bytes: bytes.len(), rgba_bytes, role, interpretation: role.interpretation() };

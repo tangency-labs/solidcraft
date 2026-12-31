@@ -69,7 +69,7 @@ impl HdrSource {
             || metadata.height > MAX_HDR_HEIGHT
             || pixels > MAX_HDR_PIXELS
         {
-            return Err(limit("HDR preview input exceeds 2048x1024 / 2 million pixels"));
+            return Err(limit("HDR preview input exceeds 2048 × 1024 / 2 million pixels"));
         }
         if metadata.width != metadata.height.saturating_mul(2) || metadata.orientation != ((1, 0), (0, 1)) {
             return Err(invalid("HDR preview requires a 2:1 equirectangular image with standard -Y +X orientation"));

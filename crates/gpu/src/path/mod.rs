@@ -1128,7 +1128,7 @@ fn admission_with_device_limits(
     {
         return Err(JobError::new(
             ErrorCode::InvalidRequest,
-            "thin-lens depth of field requires a bounded perspective camera (distance >= 0.000001 mm and tan(fov/2) in 0.000001..1000000)",
+            "thin-lens depth of field requires a bounded perspective camera (distance ≥ 0.000001 mm and tan(fov/2) in 0.000001..1000000)",
         ));
     }
     if !camera.fov.is_finite()
@@ -1305,7 +1305,7 @@ fn admit_device_resources(
             return Err(JobError::new(
                 ErrorCode::LimitExceeded,
                 format!(
-                    "gpu-path {name} storage buffer requires {bytes} bytes for the {} x {} internal trace grid; selected GPU binding/buffer limits are {}/{} bytes",
+                    "gpu-path {name} storage buffer requires {bytes} bytes for the {} × {} internal trace grid; selected GPU binding/buffer limits are {}/{} bytes",
                     request.width, request.height, limit, device_limits.max_buffer_size,
                 ),
             ));

@@ -2056,7 +2056,7 @@ fn keep_joints(s: &mut Session, p: &Value, id: u64, next: &Mat, cmd: &str) -> Re
 /// A move's `base_transform`: a 4×4 matrix that is finite, affine and invertible, or what is
 /// wrong with it. The parameters contract reads it the same way.
 pub(crate) fn base_transform(value: &Value) -> std::result::Result<Mat, &'static str> {
-    let base: Mat = serde_json::from_value(value.clone()).map_err(|_| "base_transform must be a 4x4 affine matrix")?;
+    let base: Mat = serde_json::from_value(value.clone()).map_err(|_| "base_transform must be a 4 × 4 affine matrix")?;
     if !valid_position(&base)
         || base[0][3].abs() > 1e-12
         || base[1][3].abs() > 1e-12
@@ -2182,7 +2182,7 @@ fn radians_note(p: &Value) -> Option<String> {
         return None;
     }
     let degrees = (value.to_degrees() * 1e4).round() / 1e4;
-    Some(format!("{key} {value} was read as radians ({degrees} deg): write \"{value} deg\" for degrees"))
+    Some(format!("{key} {value} was read as radians ({degrees}°): write \"{value} deg\" for degrees"))
 }
 
 /// `occurrence.ground`: grounds or ungrounds an occurrence as `grounded` says, or the other way

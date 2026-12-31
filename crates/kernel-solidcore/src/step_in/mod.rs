@@ -207,7 +207,7 @@ fn too_large_to_measure(body: &Body) -> Option<String> {
     let refusal = crate::measure_mass(body).err()?;
     let size = bounds.size();
     Some(format!(
-        "its box is {:.3e} x {:.3e} x {:.3e} mm, too large to measure ({refusal}), so its volume, mass and checks that need them will fail; \
+        "its box is {:.3e} × {:.3e} × {:.3e} mm, too large to measure ({refusal}), so its volume, mass and checks that need them will fail; \
          the file's length unit may be larger than the part (kilometres or miles for a part drawn in millimetres)",
         size.x, size.y, size.z
     ))

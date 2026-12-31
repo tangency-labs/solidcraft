@@ -31,7 +31,7 @@ fn profiles_named(ss: &SolvedSketch, drawn: &[Region2], placed: &[Region2], off:
             solidcraft_sketch::LinkSource::Text { text, at, .. } => {
                 let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
                 let short: String = line.chars().take(LETTERS).collect();
-                let more = if short.len() < line.len() { "..." } else { "" };
+                let more = if short.len() < line.len() { "…" } else { "" };
                 Some(format!("text \"{short}{more}\" at {}", point(*at)))
             }
             _ => None,
@@ -4531,7 +4531,7 @@ fn sheet_eval_ending(
             };
             if !(d > 0.0 && pitch > d && margin >= 0.0) {
                 return Err(DocError::Invalid(format!(
-                    "perforation needs diameter > 0, pitch > diameter and margin >= 0 (diameter {d}, pitch {pitch}, margin {margin})"
+                    "perforation needs diameter > 0, pitch > diameter and margin ≥ 0 (diameter {d}, pitch {pitch}, margin {margin})"
                 )));
             }
             // Cut into the solid (#732): no hole may touch an edge, a cut-out or a bend there.

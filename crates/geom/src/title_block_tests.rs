@@ -496,7 +496,7 @@ fn hostile_definitions_are_refused() {
     // the projection cell is 14.65 mm high inside its lines (a cell line above it, no longer the outline), so a label of
     // 11.65 leaves no room. Above a 5.4 mm label its value box is less than the smallest symbol's 6.25 mm, and the cell
     // 16.275 mm wide holds a box less than its 13.75 mm.
-    let symbol = "a projection symbol's cell has room for its smallest size, 13.75 x 6.25 mm";
+    let symbol = "a projection symbol's cell has room for its smallest size, 13.75 × 6.25 mm";
     cases.push((
         with(&|b| b.cells[11].label = Some(Label { text: PaperText::typed("Projection"), cap_mm: 5.4 + 1e-9, align: CellAlign::Left })),
         symbol,

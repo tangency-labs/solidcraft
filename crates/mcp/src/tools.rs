@@ -2315,7 +2315,7 @@ pub(crate) fn enrich_command_error(command: &str, params: &Value, error: String)
             let shown: Vec<&str> = keys.iter().take(20).map(String::as_str).collect();
             let extra = keys.len().saturating_sub(shown.len());
             return if extra > 0 {
-                format!("{error}; valid keys: {}, ... (+{extra} more)", shown.join(", "))
+                format!("{error}; valid keys: {}, … (+{extra} more)", shown.join(", "))
             } else {
                 format!("{error}; valid keys: {}", shown.join(", "))
             };

@@ -29,10 +29,11 @@ fn nearest<'a>(p: Vec2, loops: impl Iterator<Item = &'a Loop2>) -> (f64, bool) {
     (least, skipped)
 }
 
-/// A length for a message: millimetres to two places.
+/// A length for a message: millimetres to two places, and never "-0".
 fn mm(v: f64) -> String {
     let t = format!("{v:.2}");
-    t.trim_end_matches('0').trim_end_matches('.').to_string()
+    let t = t.trim_end_matches('0').trim_end_matches('.');
+    if t == "-0" { "0".into() } else { t.into() }
 }
 
 /// What `after`, the sheet a Hole with `hardware` was cut from, lacks for that hardware: one

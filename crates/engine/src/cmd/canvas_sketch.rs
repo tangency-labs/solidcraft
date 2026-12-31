@@ -61,7 +61,7 @@ fn to_sketch(s: &mut Session, p: &Value) -> Result<Value> {
     if u64::from(iw) * u64::from(ih) > MAX_PIXELS {
         return Err(bad(
             cmd,
-            format!("the canvas image is {iw} x {ih} pixels; tracing reads at most 40 megapixels, so scale the picture down first"),
+            format!("the canvas image is {iw} × {ih} pixels; tracing reads at most 40 megapixels, so scale the picture down first"),
         ));
     }
     let region = region_params(p, cmd)?;

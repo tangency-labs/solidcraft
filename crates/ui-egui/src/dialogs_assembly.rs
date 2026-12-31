@@ -2455,7 +2455,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                     let mut fields = Vec::new();
                     for (i, (row, (name, ids))) in f.dynamics.iter_mut().zip(&keys).enumerate() {
                         fields.push(Field::hint(name, name));
-                        let units = if kind.is_angle(i) { ["N m", "rad/s", "N m s/rad", "N m"] } else { ["N", "m/s", "N s/m", "N"] };
+                        let units = if kind.is_angle(i) { ["N·m", "rad/s", "N·m·s/rad", "N·m"] } else { ["N", "m/s", "N·s/m", "N"] };
                         for (((id, label), value), unit) in ids.iter().zip(labels).zip(row.iter_mut()).zip(units) {
                             fields.push(Field::text(id, label, value, unit));
                         }
@@ -4648,7 +4648,13 @@ pub fn drive_stop(reply: &Value) -> Option<String> {
         .into_iter()
         .flatten()
         .filter_map(|v| Some((v.get("value")?.as_f64()?, v.get("unit")?.as_str()?)))
-        .map(|(v, unit)| if unit == "deg" { num((v * 10.0).round() / 10.0, "deg") } else { num((v * 100.0).round() / 100.0, "mm") })
+        .map(|(v, unit)| {
+            if unit == "deg" {
+                format!("{}°", crate::dialogs_coupling::trim((v * 10.0).round() / 10.0))
+            } else {
+                num((v * 100.0).round() / 100.0, "mm")
+            }
+        })
         .collect();
     let at = at.join(", ");
     let name = |v: &Value| v.as_str().unwrap_or_default().to_string();
@@ -5803,7 +5809,7 @@ fn link_tip(s: &Session, l: &solidcraft_engine::doc::joints::MotionLink) -> Opti
         return None;
     }
     let angle = joint(l.b).is_some_and(|j| j.kind.is_angle(l.ib));
-    let unit = if angle { "deg" } else { "mm" };
+    let unit = if angle { "°" } else { " mm" };
     let show = |v: f64| if angle { v.to_degrees() } else { v };
     let (mut min, mut max) = (f64::NAN, f64::NAN);
     for v in &l.lift {
@@ -5821,7 +5827,7 @@ fn link_tip(s: &Session, l: &solidcraft_engine::doc::joints::MotionLink) -> Opti
     }
     let (min, max) = (show(min), show(max));
     Some(format!(
-        "{} {}…{} {unit} ({} {})",
+        "{} {}…{}{unit} ({} {})",
         tr!("browser.link.lift"),
         crate::dialogs_coupling::trim(min),
         crate::dialogs_coupling::trim(max),

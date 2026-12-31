@@ -144,7 +144,7 @@ fn describe_face_appearance(face: &Value) -> String {
     fn short(text: &str, limit: usize) -> String {
         let mut cut: String = text.chars().take(limit).collect();
         if text.chars().nth(limit).is_some() {
-            cut.push_str("...");
+            cut.push('…');
         }
         cut
     }

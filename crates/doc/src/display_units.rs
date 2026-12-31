@@ -58,6 +58,22 @@ pub fn format_length(mm: f64, units: &str, decimals: u8) -> String {
     format!("{} {u}", length_number(mm, units, decimals))
 }
 
+/// `number`, written with an exponent as Rust writes it (`1.17e-5`), as a person writes it:
+/// `1.17 × 10⁻⁵`. A power of zero, and text that is no such number, stays without one.
+pub fn power_of_ten(number: &str) -> String {
+    let Some((digits, power)) = number.split_once('e') else { return number.to_owned() };
+    match power {
+        "0" => return digits.to_owned(),
+        _ if power.parse::<i32>().is_err() => return number.to_owned(),
+        _ => {}
+    }
+    let raised = power.chars().filter_map(|c| match c {
+        '-' => Some('⁻'),
+        _ => "⁰¹²³⁴⁵⁶⁷⁸⁹".chars().nth(c.to_digit(10)? as usize),
+    });
+    format!("{digits} × 10{}", raised.collect::<String>())
+}
+
 /// The decimal separator of a number, independent of UI language.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -843,8 +859,26 @@ pub fn format_angle_dimension_runs(value: &DimensionValue, style: &DimensionStyl
 
 #[cfg(test)]
 mod tests {
-    use super::{format_length, length_number, length_precision, unit_scale};
+    use super::{format_length, length_number, length_precision, power_of_ten, unit_scale};
     use crate::expr::{Kind, UNITS};
+
+    #[test]
+    fn a_power_of_ten_is_written_with_raised_digits() {
+        for (number, shown) in [
+            ("1.17e-5", "1.17 × 10⁻⁵"),
+            ("-2.5e-10", "-2.5 × 10⁻¹⁰"),
+            ("1e8", "1 × 10⁸"),
+            ("6.023e234", "6.023 × 10²³⁴"),
+            ("0e0", "0"),
+            ("2.5e0", "2.5"),
+            ("12.5", "12.5"),
+            ("NaN", "NaN"),
+            ("inf", "inf"),
+            ("one", "one"),
+        ] {
+            assert_eq!(power_of_ten(number), shown);
+        }
+    }
 
     #[test]
     fn all_design_units_keep_bare_and_suffixed_labels() {

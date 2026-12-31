@@ -10,7 +10,7 @@ The catalog has its own version; no additional design-format change is needed.
 
 1. Apply a named colour/opacity look using **Appearance**, or define a physical material
    using **Physical Material → New / Edit** or the material commands. An appearance does not change physical density.
-2. In Appearance → **Local library**, choose **Export design library...**. The snapshot
+2. In Appearance → **Local library**, choose **Export design library…**. The snapshot
    contains explicit body/face/component appearance overrides and design-local physical
    materials, including their default looks. It does not export imported kernel paint,
    unassigned built-in catalog entries or an unapplied colour-picker draft.

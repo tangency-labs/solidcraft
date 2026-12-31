@@ -418,8 +418,8 @@ fn the_feature_saves_and_reads_back() {
 #[test]
 fn bad_parameters_are_refused() {
     for (p, want) in [
-        (json!({"plane": "XY", "angle": 0}), "more than 0 deg"),
-        (json!({"plane": "XY", "angle": 50}), "less than 45 deg"),
+        (json!({"plane": "XY", "angle": 0}), "more than 0°"),
+        (json!({"plane": "XY", "angle": 50}), "less than 45°"),
         (json!({"plane": "XY", "angle": 3, "method": "middle"}), "unknown method"),
         (json!({"plane": "XY", "angle": 3, "body": "Nope"}), "no body"),
     ] {

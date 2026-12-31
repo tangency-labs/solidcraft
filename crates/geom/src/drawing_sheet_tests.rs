@@ -857,8 +857,8 @@ fn the_frame_writes_the_sheets_size_below_its_grid_reference_border() {
         let sheet = Sheet { size: SheetSize::Custom { sides_mm: [a, b] }, orientation: Orientation::Landscape };
         DrawingBorderProfile::iso().layout(&sheet).unwrap().size_label
     };
-    assert_eq!(custom(300.0, 200.0), "200 x 300 mm");
-    assert_eq!(custom(200.04, 300.25), "200 x 300.3 mm");
+    assert_eq!(custom(300.0, 200.0), "200 × 300 mm");
+    assert_eq!(custom(200.04, 300.25), "200 × 300.3 mm");
     assert_eq!(Sheet::standard(PaperSize::AnsiB, Orientation::Landscape).size_label(), "ANSI B");
     for size in PaperSize::ALL {
         assert!(!size.label().is_empty() && size.label().len() <= 7, "{size:?}");

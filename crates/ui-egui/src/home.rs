@@ -718,7 +718,7 @@ fn checked_thumbnail(bytes: Vec<u8>) -> Result<PreviewImage, String> {
     let png = || image::ImageReader::with_format(std::io::Cursor::new(&bytes), image::ImageFormat::Png);
     let (width, height) = png().into_dimensions().map_err(|_| "not a readable PNG".to_string())?;
     if [width as usize, height as usize] != THUMB {
-        return Err(format!("{width} x {height} pixels, not {} x {}", THUMB[0], THUMB[1]));
+        return Err(format!("{width} × {height} pixels, not {} × {}", THUMB[0], THUMB[1]));
     }
     let mut reader = png();
     let mut limits = image::Limits::default();
@@ -2341,7 +2341,7 @@ mod tests {
         image::RgbaImage::from_pixel(640, 400, image::Rgba([90, 90, 90, 255]))
             .write_to(&mut std::io::Cursor::new(&mut wide), image::ImageFormat::Png)
             .unwrap();
-        assert_eq!(checked_thumbnail(wide).err().unwrap(), "640 x 400 pixels, not 512 x 384");
+        assert_eq!(checked_thumbnail(wide).err().unwrap(), "640 × 400 pixels, not 512 × 384");
         assert_eq!(checked_thumbnail(vec![0; 600_000]).err().unwrap(), "586 KiB, over the 512 KiB limit");
         assert_eq!(checked_thumbnail(vec![0; 24]).err().unwrap(), "not a readable PNG");
         let mut clear = Vec::new();

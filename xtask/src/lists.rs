@@ -126,13 +126,6 @@ pub fn canonical(text: &str) -> Result<String, String> {
     Ok(serde_json::to_string_pretty(&Value::Object(map)).map_err(|e| e.to_string())? + "\n")
 }
 
-/// Messages that keep a stand-in, as (locale, id), each with its reason. The list only shrinks: an
-/// entry whose message has no stand-in left fails the check.
-const KEPT_STAND_INS: &[(&str, &str)] = &[
-    ("en", "cmd.ui.appBarCustomize"), // The label in crates/engine/src/cmd/edit.rs finds its translations by this text: change both together.
-    ("en", "ui.trace_region_item"),   // The same for the label in crates/ui-egui/src/browser.rs.
-];
-
 /// The typed stand-ins in a message, each with the sign to write. Text in backticks is code and
 /// passes, and so does a hyphen that joins: a thread (`1/4-20`), a standard (`ISO 7380-1`), a
 /// range (`0-255`), a word and its number (`ל-256`).
@@ -199,26 +192,15 @@ fn check_signs(root: &Path, files: &[PathBuf]) -> Result<(), String> {
         for (locale, messages) in catalogs {
             for (id, message) in messages {
                 for (typed, sign) in stand_ins(&message) {
-                    found.push((locale.clone(), id.clone(), format!("{name}: `{id}` ({locale}) has {typed}, write {sign}")));
+                    found.push(format!("{name}: `{id}` ({locale}) has {typed}, write {sign}"));
                 }
             }
         }
         Ok::<_, String>(found)
     })?;
     let mut problems = Vec::new();
-    let mut kept = Vec::new();
     for found in found {
-        for (locale, id, problem) in found? {
-            match KEPT_STAND_INS.iter().find(|(l, i)| *l == locale && *i == id) {
-                Some(entry) => kept.push(entry),
-                None => problems.push(problem),
-            }
-        }
-    }
-    for entry @ (locale, id) in KEPT_STAND_INS {
-        if !kept.contains(&entry) {
-            problems.push(format!("`{id}` ({locale}) has no typed stand-in any more: remove it from KEPT_STAND_INS in xtask/src/lists.rs"));
-        }
+        problems.extend(found?);
     }
     if problems.is_empty() {
         Ok(())

@@ -165,7 +165,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Pl, inputs: &[
         Pl::Boss { diameter, height, hole_diameter, hole_depth, draft, fillet, ribs, rib_thickness, rib_length, rib_offset } => {
             let hole_hint = inherited(unit, "no hole");
             let depth_hint = inherited(unit, "to the face");
-            let draft_hint = inherited("deg", "from the rule");
+            let draft_hint = inherited("°", "from the rule");
             let fillet_hint = inherited(unit, "none");
             let has_ribs = app.session.doc.eval(ribs, ValueKind::Unitless).is_ok_and(|n| n >= 1.0);
             let mut advanced = vec![
@@ -246,7 +246,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Pl, inputs: &[
             } else {
                 vec![Field::expr("width", "Width", width, unit), Field::expr("length", "Length", length, unit)]
             };
-            let draft_hint = inherited("deg", "from the rule");
+            let draft_hint = inherited("°", "from the rule");
             let wall_hint = inherited(unit, "solid");
             fields.extend([
                 Field::expr("height", "Height", height, unit),

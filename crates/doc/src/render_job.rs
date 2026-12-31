@@ -422,7 +422,7 @@ impl SkyEnvironment {
         let Self::Sky { gradient, rotation_rad, intensity } = self;
         gradient.validate().map_err(|e| DocError::Invalid(e.to_string()))?;
         if !rotation_rad.is_finite() || rotation_rad.abs() > 1e6 || !intensity.is_finite() || !(0.0..=100.0).contains(intensity) {
-            return Err(DocError::Invalid("saved sky rotation must be finite within +/-1000000 radians and intensity 0..100".into()));
+            return Err(DocError::Invalid("saved sky rotation must be finite within ±1000000 radians and intensity 0..100".into()));
         }
         Ok(())
     }

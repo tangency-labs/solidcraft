@@ -109,14 +109,15 @@ fn nums(v: &Value) -> Vec<f64> {
     v.as_array().into_iter().flatten().map(|x| x.as_f64().unwrap_or(f64::NAN)).collect()
 }
 
-/// The chart's line from `motion.plot`'s answer: (study steps, values, unit).
+/// The chart's line from `motion.plot`'s answer: (study steps, values, unit as the chart
+/// shows it).
 pub fn line(v: &Value, what: Plotted, quantity: usize) -> Option<(Vec<f64>, Vec<f64>, String)> {
     let series = match what {
         Plotted::Nothing => return None,
         Plotted::Joint(_, i) => v["joints"].as_array()?.iter().find(|j| j["index"] == i)?,
         Plotted::Point => &v["point"],
     };
-    let unit = series[["unit", "velocity_unit", "acceleration_unit"].get(quantity)?].as_str()?.to_string();
+    let unit = series[["unit", "velocity_unit", "acceleration_unit"].get(quantity)?].as_str()?.replace("deg", "°");
     let ys = match (what, quantity) {
         (Plotted::Point, 0) => {
             let at = |p: &Value| [0, 1, 2].map(|c| p[c].as_f64().unwrap_or(f64::NAN));
@@ -430,7 +431,7 @@ mod tests {
                 "value": [0, 10, 30], "velocity": [5, 15, 25], "acceleration": [10, 10, 10]}],
             "point": {"unit": "mm", "velocity_unit": "mm/step", "acceleration_unit": "mm/step²",
                 "position": [[0, 0, 0], [3, 4, 0], [6, 8, 0]], "speed": [5, 5, 5], "acceleration_norm": [0, 0, 0]}});
-        assert_eq!(line(&v, Plotted::Joint(7, 0), 1), Some((vec![0.0, 1.0, 2.0], vec![5.0, 15.0, 25.0], "deg/s".into())));
+        assert_eq!(line(&v, Plotted::Joint(7, 0), 1), Some((vec![0.0, 1.0, 2.0], vec![5.0, 15.0, 25.0], "°/s".into())));
         assert_eq!(line(&v, Plotted::Point, 0).map(|l| l.1), Some(vec![0.0, 5.0, 10.0]));
         assert_eq!(line(&v, Plotted::Point, 2).map(|l| l.2), Some("mm/step²".into()));
         assert_eq!(line(&v, Plotted::Joint(7, 1), 0), None);

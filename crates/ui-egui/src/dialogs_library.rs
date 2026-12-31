@@ -178,7 +178,7 @@ fn load(app: &mut SolveApp, library: &mut LocalLibrary) -> Result<String, String
 fn export_fields<'a>(overwrite: &'a mut bool, save: &'a mut bool) -> Vec<Field<'a>> {
     vec![
         Field::toggle("library_overwrite", "Replace existing library file", overwrite),
-        Field::action("library_export", "Export design library...", true, save).target("library:export"),
+        Field::action("library_export", "Export design library…", true, save).target("library:export"),
         Field::hint(
             "library_export_hint",
             solidcraft_ui_text::tr_label("Apply your appearance first. Exports assigned appearances and materials created in this design."),
@@ -235,7 +235,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, inputs: &[
     let can_import = entry.is_some() && !local.material_name.trim().is_empty();
     let mut fields = vec![
         Field::text("library_path", "Library file", &mut k.local.path, "Library file").target("library:path"),
-        Field::action("library_open", "Open library...", true, &mut open),
+        Field::action("library_open", "Open library…", true, &mut open),
         Field::action("library_load", "Load library", !path.is_empty(), &mut load_selected).target("library:load"),
         Field::toggle("library_keep", tr!(app, "appearance.keep_library"), &mut keep)
             .enabled(k.local.catalog.is_some() || kept)

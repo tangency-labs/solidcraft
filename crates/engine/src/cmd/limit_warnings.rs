@@ -14,15 +14,15 @@ pub(crate) struct Beyond {
     pub(crate) limit: f64,
     /// Which limit: "min" or "max".
     pub(crate) end: &'static str,
-    /// "deg" or "mm".
+    /// "°" or " mm", as it follows a number.
     pub(crate) unit: &'static str,
 }
 
 impl Beyond {
-    /// "120 deg, above its max limit of 90 deg".
+    /// "120°, above its max limit of 90°".
     pub(crate) fn phrase(&self) -> String {
         let way = if self.end == "max" { "above" } else { "below" };
-        format!("{} {}, {way} its {} limit of {} {}", self.requested, self.unit, self.end, self.limit, self.unit)
+        format!("{}{}, {way} its {} limit of {}{}", self.requested, self.unit, self.end, self.limit, self.unit)
     }
 }
 
@@ -53,6 +53,6 @@ pub(crate) fn beyond(joint: &Joint, index: usize, requested: f64) -> Option<Beyo
         requested: degrees(requested),
         limit: degrees(limit),
         end,
-        unit: if angle { "deg" } else { "mm" },
+        unit: if angle { "°" } else { " mm" },
     })
 }

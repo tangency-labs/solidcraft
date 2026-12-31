@@ -3077,12 +3077,12 @@ fn add_joint(s: &mut Session, mut j: Joint, p: &Value, picked: Vec<String>, cmd:
         .filter(|(now, was)| !same(now.value, was.value))
         .map(|(now, was)| {
             let unit = match now.unit {
-                ValueUnit::Deg => "deg",
-                ValueUnit::Mm => "mm",
+                ValueUnit::Deg => "°",
+                ValueUnit::Mm => " mm",
             };
             let [lo, hi] = now.limits.unwrap_or([f64::NAN; 2]);
             format!(
-                "{} {} starts at {} {unit}, inside its limits [{}, {}], not at {} {unit}: the part moved there as it was joined",
+                "{} {} starts at {}{unit}, inside its limits [{}, {}], not at {}{unit}: the part moved there as it was joined",
                 j.name,
                 now.name,
                 round(now.value),
@@ -4078,7 +4078,7 @@ fn held_values(s: &Session, j: &Joint, requested: &[f64], driven: &[usize], r: &
         } else if let Some(Some((lo, hi))) = j.limits.get(i)
             && (want < lo.min(*hi) || want > hi.max(*lo))
         {
-            format!("{name} is held to its limits, {} to {} {}", shown(lo.min(*hi)), shown(hi.max(*lo)), if angle { "deg" } else { "mm" })
+            format!("{name} is held to its limits, {} to {}{}", shown(lo.min(*hi)), shown(hi.max(*lo)), if angle { "°" } else { " mm" })
         } else if r["stopped_by_contact"].is_object() {
             format!("{name} stopped at contact")
         } else if r["stopped_by_loop"].is_object() {

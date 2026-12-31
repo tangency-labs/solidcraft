@@ -26,7 +26,7 @@ impl ThinLens {
         {
             return Err(JobError::new(
                 ErrorCode::InvalidRequest,
-                "thin-lens depth of field requires a bounded perspective camera (distance >= 0.000001 mm and tan(fov/2) in 0.000001..1000000)",
+                "thin-lens depth of field requires a bounded perspective camera (distance ≥ 0.000001 mm and tan(fov/2) in 0.000001..1000000)",
             ));
         }
         Ok(())

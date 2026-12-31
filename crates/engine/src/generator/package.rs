@@ -292,7 +292,7 @@ fn decl(name: &str, d: &ParamDef) -> Result<Decl, GeneratorError> {
             let (Some(min), Some(max)) = (d.min, d.max) else { return pkg(format!("parameter `{name}`: an int needs `min` and `max`")) };
             let step = d.step.unwrap_or(1.0);
             if !(min.fract() == 0.0 && max.fract() == 0.0 && step.fract() == 0.0) || min > max || step < 1.0 || min.abs() > 1e12 || max.abs() > 1e12 {
-                return pkg(format!("parameter `{name}`: an int needs whole `min` <= `max` (within 10^12) and a whole `step` of 1 or more"));
+                return pkg(format!("parameter `{name}`: an int needs whole `min` ≤ `max` (within 10¹²) and a whole `step` of 1 or more"));
             }
             FieldKind::Int { min: min as i64, max: max as i64, step: step as i64 }
         }
@@ -301,14 +301,14 @@ fn decl(name: &str, d: &ParamDef) -> Result<Decl, GeneratorError> {
             let step = d.step.unwrap_or(0.0);
             let digits = d.digits.unwrap_or(3);
             if !(min.is_finite() && max.is_finite() && step.is_finite()) || min > max || step < 0.0 || digits > 9 {
-                return pkg(format!("parameter `{name}`: a decimal needs finite `min` <= `max`, a `step` of 0 or more and at most 9 `digits`"));
+                return pkg(format!("parameter `{name}`: a decimal needs finite `min` ≤ `max`, a `step` of 0 or more and at most 9 `digits`"));
             }
             FieldKind::Decimal { min, max, step, digits }
         }
         "text" => {
             let (min, max) = (d.min.unwrap_or(1.0), d.max.unwrap_or(32.0));
             if min < 1.0 || min > max || max > MAX_CODE_CHARS as f64 {
-                return pkg(format!("parameter `{name}`: text needs 1 <= `min` <= `max` <= {MAX_CODE_CHARS}"));
+                return pkg(format!("parameter `{name}`: text needs 1 ≤ `min` ≤ `max` ≤ {MAX_CODE_CHARS}"));
             }
             let extra = match &d.escape {
                 Some(e) => CharSet::parse(e).map_err(|e| GeneratorError::Package(format!("parameter `{name}`: {e}")))?,

@@ -1173,7 +1173,7 @@ pub(crate) fn evaluate(
     let read_angle = |expr: &str, name: &str| {
         let a = crate::eval::val(vals, expr, Kind::Angle)?;
         if !(a > 0.0 && a < std::f64::consts::FRAC_PI_4) {
-            return Err(DocError::Invalid(format!("the {name} must be more than 0 deg and less than 45 deg")));
+            return Err(DocError::Invalid(format!("the {name} must be more than 0° and less than 45°")));
         }
         Ok(a)
     };

@@ -167,7 +167,7 @@ fn decode(bytes: &[u8]) -> Result<image::RgbaImage> {
     }
     let (w, h) = guess.into_dimensions().map_err(|e| bad(CMD, format!("cannot read the picture: {e}")))?;
     if w as u64 * h as u64 > MAX_DECODED_PIXELS {
-        return Err(bad(CMD, format!("the picture is {w}x{h}: over the {} megapixel limit", MAX_DECODED_PIXELS >> 20)));
+        return Err(bad(CMD, format!("the picture is {w} × {h}: over the {} megapixel limit", MAX_DECODED_PIXELS >> 20)));
     }
     let reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().map_err(|e| bad(CMD, format!("cannot read the picture: {e}")))?;
     // Upright, as every viewer shows it: a phone photo stored turned would otherwise be measured on its side (#19138).
@@ -239,7 +239,7 @@ fn crop_to(img: image::RgbaImage, x: usize, y: usize, cw: usize, ch: usize, w: u
 fn find_part(img: &image::RgbaImage) -> std::result::Result<Part, String> {
     let (w, h) = (img.width() as usize, img.height() as usize);
     if w < 2 || h < 2 {
-        return Err("the picture is smaller than 2 x 2 pixels".to_string());
+        return Err("the picture is smaller than 2 × 2 pixels".to_string());
     }
     let px = |x: usize, y: usize| -> [u16; 3] {
         let p = img.get_pixel(x as u32, y as u32).0;
@@ -317,7 +317,7 @@ fn find_part(img: &image::RgbaImage) -> std::result::Result<Part, String> {
 fn part_from_box(img: &image::RgbaImage) -> std::result::Result<Part, String> {
     let (w, h) = (img.width() as usize, img.height() as usize);
     if w < 2 || h < 2 {
-        return Err("the crop is smaller than 2 x 2 pixels".to_string());
+        return Err("the crop is smaller than 2 × 2 pixels".to_string());
     }
     let (dw, dh) = fit_grid(w, h);
     Ok(Part { width: dw, height: dh, mask: vec![vec![true; dw]; dh] })

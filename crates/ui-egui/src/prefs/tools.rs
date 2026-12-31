@@ -104,7 +104,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                         });
                         crate::scenario::publish_target("prefs:joint_rotation_coarse", response.rect);
                         crate::scenario::publish_target("dialog:Near-axis rotation step (°)", response.rect);
-                        ui_kit::text(ui, "deg", ui_kit::Text::Inline);
+                        ui_kit::text(ui, "°", ui_kit::Text::Inline);
                     });
                     ui_kit::row(ui, tr!(app, "joint_move.fine"), |ui| {
                         let response = ui_kit::named_control(ui, tr!(app, "prefs.design_tools.degrees"), |ui| {
@@ -112,7 +112,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                         });
                         crate::scenario::publish_target("prefs:joint_rotation_fine", response.rect);
                         crate::scenario::publish_target("dialog:Far-axis rotation step (°)", response.rect);
-                        ui_kit::text(ui, "deg", ui_kit::Text::Inline);
+                        ui_kit::text(ui, "°", ui_kit::Text::Inline);
                     });
                 });
             });

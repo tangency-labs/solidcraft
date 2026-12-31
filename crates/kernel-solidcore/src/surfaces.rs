@@ -651,7 +651,7 @@ pub(crate) fn uv_line(a: [f64; 2], z: [f64; 2], [t0, t1]: [f64; 2]) -> Curve2 {
 pub(crate) fn tensor_sheet(n: &NurbsSurface) -> Result<Body> {
     let [nu, nv] = n.count();
     if nu < 2 || nv < 2 {
-        return Err(invalid("a face needs at least 2 x 2 control points"));
+        return Err(invalid("a face needs at least 2 × 2 control points"));
     }
     let [ku, kv] = n.knots().clone();
     let [[u0, u1], [v0, v1]] = n.domain();

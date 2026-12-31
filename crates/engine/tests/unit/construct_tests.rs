@@ -2964,11 +2964,11 @@ fn plane_at_angle_too_large_to_be_exact_builds_as_before_and_warns() {
         (Vec3::ZERO, Vec3::new(a.det_cos(), 0.0, -a.det_sin()), Vec3::Y)
     };
     let cases = [
-        ("1e308 deg", "1.000e308 deg"),
-        ("-1e308 deg", "-1.000e308 deg"),
-        ("1e308 rad", "1.000e308 rad"),
-        ("1e9 deg", "1.000e9 deg"),
-        ("1.721e8 deg", "1.721e8 deg"),
+        ("1e308 deg", "1.000 × 10³⁰⁸°"),
+        ("-1e308 deg", "-1.000 × 10³⁰⁸°"),
+        ("1e308 rad", "1.000 × 10³⁰⁸ rad"),
+        ("1e9 deg", "1.000 × 10⁹°"),
+        ("1.721e8 deg", "1.721 × 10⁸°"),
     ];
     for (idx, (angle, shown)) in cases.into_iter().enumerate() {
         for direction_only in [false, true] {
@@ -3009,7 +3009,7 @@ fn plane_at_angle_too_large_to_be_exact_builds_as_before_and_warns() {
     run(&mut s, "parameters.change", json!({"name": "tilt", "expression": "1e308 deg"}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     let warning = feature_notes(&s, tilt).0.unwrap_or_else(|| panic!("Tilt: no warning"));
-    assert!(warning.contains("1.000e308 deg") && warning.contains("past 1.720e8 deg") && warning.contains("1e-9 rad"), "{warning}");
+    assert!(warning.contains("1.000 × 10³⁰⁸°") && warning.contains("past 1.720 × 10⁸°") && warning.contains(" 1 × 10⁻⁹ rad"), "{warning}");
 
     // Not a finite number: refused, the design unchanged.
     for angle in ["1e308 rad * 10", "-1e308 rad * 10"] {

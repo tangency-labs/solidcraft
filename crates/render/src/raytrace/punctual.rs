@@ -23,7 +23,7 @@ impl SpotCone {
     pub fn new(axis: Vec3, inner: f64, outer: f64) -> Result<Self> {
         let axis = unit(axis).ok_or(TraceError::InvalidInput("spot emitted axis"))?;
         if !inner.is_finite() || !outer.is_finite() || inner < 0.0 || inner >= outer || outer > std::f64::consts::FRAC_PI_2 {
-            return Err(TraceError::InvalidInput("spot half-cones require 0 <= inner < outer <= pi/2"));
+            return Err(TraceError::InvalidInput("spot half-cones require 0 ≤ inner < outer ≤ π/2"));
         }
         let inner_cos = inner.cos();
         let outer_cos = outer.cos();

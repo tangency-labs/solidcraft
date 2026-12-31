@@ -1515,7 +1515,7 @@ fn refuse_zero_spacing(s: &Session, cmd: &str, count: &str, spacing: &str, what:
 fn refuse_stacking_angle(s: &Session, cmd: &str, count: &str, angle: &str) -> Result<()> {
     match solidcraft_doc::circular_pattern_places(&s.doc.evaluation_values(), count, angle) {
         Some((instances, 1)) if instances > 1 => {
-            Err(bad(cmd, "`angle` puts every copy on the original: 360 deg spaces them evenly round the axis (a negative angle runs the other way)"))
+            Err(bad(cmd, "`angle` puts every copy on the original: 360° spaces them evenly round the axis (a negative angle runs the other way)"))
         }
         _ => Ok(()),
     }
@@ -7068,7 +7068,7 @@ fn finish_pattern(
     }
     let body_name_start = match p.get("body_name_start") {
         None | Some(Value::Null) => None,
-        Some(v) => Some(v.as_u64().ok_or_else(|| bad("pattern", "body_name_start must be an integer >= 0 within the u64 range"))?),
+        Some(v) => Some(v.as_u64().ok_or_else(|| bad("pattern", "body_name_start must be an integer ≥ 0 within the u64 range"))?),
     };
     if body_name_template.is_some() && p.get("body_names").is_some_and(|v| !v.is_null()) {
         return Err(bad("pattern", "give either body_names or body_name_template, not both"));
@@ -8192,7 +8192,7 @@ pub(super) fn append_circular_pattern_advice(s: &Session, p: &Value, reply: &mut
         && places < instances
     {
         let note = format!(
-            "{} of {} copies land on the original or on another copy: `angle` goes past a full turn (360 deg spaces them evenly round the axis)",
+            "{} of {} copies land on the original or on another copy: `angle` goes past a full turn (360° spaces them evenly round the axis)",
             instances - places,
             instances - 1
         );
@@ -11216,7 +11216,7 @@ pub(super) fn sweep_options(s: &Session, p: &Value, cmd: &str) -> Result<(SweepO
         if let Some(angle) = &on.angle {
             let v = typed_value(&s.doc, angle, Kind::Angle).map_err(|e| bad(cmd, format!("the `orientation`'s angle: {e}")))?;
             if !(v.is_finite() && v.abs() <= solidcraft_kernel::SweepOptions::MAX_LEAN) {
-                return Err(bad(cmd, "the `orientation`'s `angle` must be within one turn (360 deg)"));
+                return Err(bad(cmd, "the `orientation`'s `angle` must be within one turn (360°)"));
             }
         }
     }
@@ -11226,7 +11226,7 @@ pub(super) fn sweep_options(s: &Session, p: &Value, cmd: &str) -> Result<(SweepO
             let t = expr(p, "twist").ok_or_else(|| bad(cmd, "`twist` must be an angle or an expression"))?;
             let v = typed_value(&s.doc, &t, Kind::Angle).map_err(|e| bad(cmd, format!("twist: {e}")))?;
             if !(v.is_finite() && v.abs() <= solidcraft_kernel::SweepOptions::MAX_TWIST) {
-                return Err(bad(cmd, "`twist` must be within four turns (1440 deg)"));
+                return Err(bad(cmd, "`twist` must be within four turns (1440°)"));
             }
             Some(t)
         }

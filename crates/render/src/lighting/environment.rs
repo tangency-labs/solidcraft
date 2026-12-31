@@ -148,7 +148,7 @@ impl EnvironmentSource {
             || !self.info.intensity.is_finite()
             || !(0.0..=100.0).contains(&self.info.intensity)
         {
-            return Err(invalid("environment rotation must be finite within +/-1000000 radians and intensity 0..100"));
+            return Err(invalid("environment rotation must be finite within ±1000000 radians and intensity 0..100"));
         }
         Ok(())
     }

@@ -1287,7 +1287,7 @@ fn check_range(mm: f64) -> Result<()> {
 fn quote(s: &str) -> String {
     let mut out: String = s.chars().filter(|c| !c.is_control()).take(MAX_QUOTE).collect();
     if s.chars().count() > MAX_QUOTE {
-        out.push_str("...");
+        out.push('…');
     }
     out
 }

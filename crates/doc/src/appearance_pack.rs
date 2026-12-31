@@ -85,7 +85,7 @@ impl GlassRecipe {
             || matches!(self.boundary,GlassBoundary::Thin {thickness_mm} if !thickness_mm.is_finite() || thickness_mm<=0.0 || thickness_mm>10000.0)
         {
             return Err(DocError::Invalid(
-                "invalid illustrative glass recipe: finite IOR1..3, linear transmission0<T<=1, bounded positive reference path/thickness required"
+                "invalid illustrative glass recipe: finite IOR1..3, linear transmission 0 < T ≤ 1, bounded positive reference path/thickness required"
                     .into(),
             ));
         }

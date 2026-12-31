@@ -76,7 +76,7 @@ pub enum BoundedShape {
 pub enum ProcessRefusal {
     #[error("`mean_offset` must be finite")]
     Offset,
-    #[error("`std_dev` must be finite and >= 0")]
+    #[error("`std_dev` must be finite and ≥ 0")]
     StdDev,
     #[error("`cp` must be finite and > 0")]
     Cp,
@@ -84,7 +84,7 @@ pub enum ProcessRefusal {
     CpWithoutLimits,
     #[error("`sigma_level` must be above 0 and at most {MAX_LEVEL}")]
     Level,
-    #[error("`drift` must be finite and >= 0")]
+    #[error("`drift` must be finite and ≥ 0")]
     Drift,
     #[error("`shift_share` must be from 0 to 1")]
     ShiftShare,
@@ -94,7 +94,7 @@ pub enum ProcessRefusal {
     DriftWithoutNormal,
     #[error("`lower` and `upper` must be finite")]
     Ends,
-    #[error("`lower` ({lower}) must be <= `upper` ({upper})")]
+    #[error("`lower` ({lower}) must be ≤ `upper` ({upper})")]
     EndsCrossed { lower: f64, upper: f64 },
     #[error("the values overflowed finite double precision")]
     Overflow,

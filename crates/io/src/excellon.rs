@@ -891,7 +891,7 @@ impl Reader {
         }
         if self.dropped_warnings > 0 {
             let n = self.dropped_warnings;
-            self.out.warnings.push(format!("... and {n} more warning(s)"));
+            self.out.warnings.push(format!("… and {n} more warning(s)"));
         }
         if self.out.hits.is_empty() && self.out.slots.is_empty() && self.out.arcs.is_empty() {
             if !self.looks_like_drill {
@@ -1038,7 +1038,7 @@ fn digit_pattern(p: &str) -> Option<(usize, usize)> {
 fn clip(s: &str) -> String {
     let mut out: String = s.chars().take(24).collect();
     if s.chars().nth(24).is_some() {
-        out.push_str("...");
+        out.push('…');
     }
     out
 }

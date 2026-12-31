@@ -1276,6 +1276,7 @@ mod tests {
                 "name": "Hinge",
                 "a": {"occurrence": "A:1", "face": [10, 10, 10]},
                 "b": {"occurrence": "B:1", "face": [40, 10, 0]},
+                "limits": [[0, 90]],
             }),
         );
         assert!(res.is_ok(), "{:?}", res.err());
@@ -1289,6 +1290,7 @@ mod tests {
         assert_eq!(j.name, "Hinge");
         assert_eq!(j.step_label, "J01");
         assert_eq!(j.kind, solidcraft_engine::doc::joints::JointKind::Revolute);
+        assert_eq!(j.limits.as_deref(), Some("[0.0°, 90.0°]"));
 
         // 3. Render in split view (both open)
         h.frames(3);

@@ -85,7 +85,7 @@ fn a_refusal_names_the_row() {
     s.variables[1] = Variable::new("Insert", f64::NAN, Limits::default());
     assert_eq!(said(&s), "row 2 `Insert`: `nominal` must be finite");
     s.variables[1] = Variable::new("Insert", 1.0, Limits { lower: 0.2, upper: 0.1 });
-    assert_eq!(said(&s), "row 2 `Insert`: the lower limit (0.2) must be <= the upper limit (0.1)");
+    assert_eq!(said(&s), "row 2 `Insert`: the lower limit (0.2) must be ≤ the upper limit (0.1)");
     s.variables[1] = Variable::new("Insert", 1.0, Limits { lower: 0.0, upper: f64::INFINITY });
     assert_eq!(said(&s), "row 2 `Insert`: the limits must be finite");
     s.variables[1] = Variable::new("ä".repeat(MAX_NAME + 1), 1.0, Limits::default());
@@ -96,10 +96,7 @@ fn a_refusal_names_the_row() {
     assert_eq!(said(&study(variables(), &[1.0, 1.0, 1.0], None)), "measure `Gap`: row 3: the variable is not defined in this study");
     assert_eq!(said(&study(variables(), &[1e308, 1e308], None)), "measure `Gap`: the values overflowed finite double precision");
     let crossed = Requirement { min: Some(1.0), max: Some(0.5) };
-    assert_eq!(
-        said(&study(variables(), &[1.0], Some(crossed))),
-        "measure `Gap`: `requirement`: the lower limit (1) must be <= the upper limit (0.5)"
-    );
+    assert_eq!(said(&study(variables(), &[1.0], Some(crossed))), "measure `Gap`: `requirement`: the lower limit (1) must be ≤ the upper limit (0.5)");
     assert_eq!(
         said(&study(variables(), &[1.0], Some(Requirement::default()))),
         "measure `Gap`: `requirement`: give a lower limit, an upper limit or both"
@@ -420,7 +417,7 @@ fn a_refused_process_names_its_row() {
     let said = |process| said_at(0.4, process);
     assert_eq!(said(cp(f64::NAN, 1.0)), "`mean_offset` must be finite");
     for std_dev in [-0.1, f64::NAN, f64::INFINITY] {
-        assert_eq!(said(Process::Normal { mean_offset: 0.0, width: NormalWidth::StdDev(std_dev) }), "`std_dev` must be finite and >= 0");
+        assert_eq!(said(Process::Normal { mean_offset: 0.0, width: NormalWidth::StdDev(std_dev) }), "`std_dev` must be finite and ≥ 0");
     }
     for value in [0.0, -1.0, f64::NAN, f64::INFINITY] {
         assert_eq!(said(cp(0.0, value)), "`cp` must be finite and > 0");
@@ -430,7 +427,7 @@ fn a_refused_process_names_its_row() {
         assert_eq!(said(Process::FromLimits { shape: Shape::Normal, sigma_level }), "`sigma_level` must be above 0 and at most 12");
     }
     let bounded = |lower, upper| said(Process::Bounded { shape: BoundedShape::Uniform, lower, upper });
-    assert_eq!(bounded(2.0, 1.0), "`lower` (2) must be <= `upper` (1)");
+    assert_eq!(bounded(2.0, 1.0), "`lower` (2) must be ≤ `upper` (1)");
     assert_eq!(bounded(f64::NEG_INFINITY, 1.0), "`lower` and `upper` must be finite");
     assert_eq!(bounded(-1.7e308, 1.7e308), "the values overflowed finite double precision");
 }

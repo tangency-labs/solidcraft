@@ -93,7 +93,7 @@ pub(super) fn admit(bytes: &[u8]) -> Result<()> {
             admit_curve(data)?;
         }
         if &signature == b"chad" && (size != 44 || data.get(..4) != Some(b"sf32")) {
-            return Err(invalid("ICC chromatic adaptation must be one 3x3 matrix"));
+            return Err(invalid("ICC chromatic adaptation must be one 3 × 3 matrix"));
         }
         if &signature == b"chrm" {
             // Informational device chromaticities, not a replacement for PCS colorants.

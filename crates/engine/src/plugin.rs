@@ -653,10 +653,10 @@ pub struct Package {
 pub(crate) fn declared_entry<'a>(runtime: &'a RuntimeManifest, name: &str) -> Result<&'a Entry> {
     runtime.entries.iter().find(|e| e.name == name).ok_or_else(|| {
         let shown: String = name.chars().take(64).collect();
-        let cut = if shown.len() < name.len() { "..." } else { "" };
+        let cut = if shown.len() < name.len() { "…" } else { "" };
         let mut has: Vec<&str> = runtime.entries.iter().map(|e| e.name.as_str()).take(20).collect();
         if runtime.entries.len() > has.len() {
-            has.push("...");
+            has.push("…");
         }
         let has = if has.is_empty() { "no entries".to_string() } else { has.join(", ") };
         error(format!("no entry `{shown}{cut}`; the plugin has {has}"))

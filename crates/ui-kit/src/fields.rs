@@ -2913,11 +2913,24 @@ fn format_suffix(format: fn(f64) -> String) -> Option<(f64, String)> {
 
 /// A number typed into a slider's value box, read as egui's own parser reads it: spaces are
 /// ignored, "−" is a minus, and a display suffix (such as `"×"` or `"pt"`) is stripped. A value
-/// shown in percent is typed in percent, with or without the `%`: `150` is 1.5.
+/// shown in percent is typed in percent, with or without the `%`: `150` is 1.5. A power of ten is
+/// read as typed (`1.5e-5`) and as shown (`1.5 × 10⁻⁵`).
 fn typed_number(text: &str, suffix: Option<&(f64, String)>) -> Option<f64> {
     let text: String = text.chars().filter(|c| !c.is_whitespace()).map(|c| if c == '\u{2212}' { '-' } else { c }).collect();
     let trimmed = suffix.and_then(|(_, s)| text.strip_suffix(s.as_str())).unwrap_or(&text);
-    let typed: f64 = trimmed.parse().ok()?;
+    let typed: f64 = match trimmed.split_once("×10") {
+        Some((digits, power)) => {
+            let plain = |c: char| {
+                if c == '⁻' {
+                    Some('-')
+                } else {
+                    "⁰¹²³⁴⁵⁶⁷⁸⁹".chars().zip('0'..='9').find(|(raised, _)| *raised == c).map(|(_, digit)| digit)
+                }
+            };
+            format!("{digits}e{}", power.chars().map(plain).collect::<Option<String>>()?).parse().ok()?
+        }
+        None => trimmed.parse().ok()?,
+    };
     Some(typed / suffix.map_or(1.0, |(scale, _)| *scale))
 }
 

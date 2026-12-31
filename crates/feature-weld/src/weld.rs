@@ -1152,7 +1152,7 @@ impl WeldSettings {
             spans.validate()?;
         }
         if self.stretch.is_some_and(|[a, b]| !(a.is_finite() && b.is_finite() && 0.0 <= a && a < b && b <= 1.0)) {
-            return Err("a stretch is a start and an end, 0 <= start < end <= 1".into());
+            return Err("a stretch is a start and an end, 0 ≤ start < end ≤ 1".into());
         }
         if let Some(f) = self.nugget_depth
             && (self.weld_type != "seam" || !(f.is_finite() && f > 0. && f < 1.))

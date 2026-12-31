@@ -477,7 +477,8 @@ const MIN_SHRINK: f64 = 0.4;
 /// title block's entries (ASME Y14.2, ISO 3098-0). A cell whose own size is smaller isn't shrunk.
 const MIN_CAP_MM: f64 = 2.5;
 
-/// What stands for the characters a clipped value leaves off.
+/// What stands for the characters a clipped value leaves off. Three full stops, not `…`: only a drawing
+/// that prints as it was saved clips a value, and its sheet must not change.
 pub(crate) const ELLIPSIS: &str = "...";
 
 /// The least cap height a value set at `cap_mm` is shrunk to: [`MIN_CAP_MM`], or `cap_mm` when

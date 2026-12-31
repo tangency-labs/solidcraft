@@ -589,7 +589,7 @@ impl GpuHdrEnvironment {
 
 fn validate_controls(rotation: f64, intensity: f64, maximum: f64) -> Result<()> {
     if !rotation.is_finite() || rotation.abs() > 1e6 || !intensity.is_finite() || !(0.0..=maximum).contains(&intensity) {
-        return Err(invalid(format!("saved HDR requires finite rotation within +/-1000000 radians and intensity 0..{maximum}")));
+        return Err(invalid(format!("saved HDR requires finite rotation within ±1000000 radians and intensity 0..{maximum}")));
     }
     Ok(())
 }

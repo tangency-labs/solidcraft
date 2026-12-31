@@ -242,7 +242,13 @@ pub(crate) fn describe(v: &Value) -> Lines {
         rows.push(tr!("ui.surface_types_area", area = &format!("{} mm²", short(a))).to_string());
     }
     if let Some(tol) = v["tolerance"].as_f64() {
-        rows.push(tr!("ui.surface_types_tolerance", tolerance = &format!("{tol:.1e} mm")).to_string());
+        rows.push(
+            tr!(
+                "ui.surface_types_tolerance",
+                tolerance = &format!("{} mm", solidcraft_engine::doc::display_units::power_of_ten(&format!("{tol:.1e}")))
+            )
+            .to_string(),
+        );
     }
     if let Some(d) = v["domain"].as_array() {
         let at = |i: usize, j: usize| d.get(i).and_then(|r| r[j].as_f64()).map(short).unwrap_or_default();

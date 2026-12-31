@@ -418,7 +418,7 @@ fn off_paper(d: &solidcraft_doc::drawing::Drawing, note: &Note, text: &str, at: 
     };
     (!on).then(|| {
         format!(
-            "its text runs off the paper: it spans {:.1} to {:.1} mm across and {:.1} to {:.1} mm up a {:.0} x {:.0} mm sheet, {stands} its place (move it with drawing.note.edit)",
+            "its text runs off the paper: it spans {:.1} to {:.1} mm across and {:.1} to {:.1} mm up a {:.0} × {:.0} mm sheet, {stands} its place (move it with drawing.note.edit)",
             min.x, max.x, min.y, max.y, size.x, size.y
         )
     })
