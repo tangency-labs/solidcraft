@@ -7478,7 +7478,8 @@ fn copies_of_a_chamfer_draw_the_bodys_edges_once_per_copy() {
     let one_by_one = samplings(Some(false));
     assert!(one_by_one >= 3, "one for each of the three further copies: {one_by_one}");
     assert_eq!(samplings(None), one_by_one, "the field left out");
-    assert!(samplings(Some(true)) <= one_by_one, "together");
+    let together = samplings(Some(true));
+    assert!(together < one_by_one, "together: {together} against {one_by_one}");
 }
 
 /// A hole as deep as its plate, after `others` boxes 300 mm and more away and, with `under`, a
