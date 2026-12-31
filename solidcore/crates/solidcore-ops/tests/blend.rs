@@ -53676,6 +53676,78 @@ fn a_setback_at_the_crossing_of_two_crossed_cylinders_is_built_or_refused_plainl
     }
 }
 
+/// #38798: curvature-continuous rounds of the creases of [`crossed_cylinders`] are refused at the
+/// crossing, with the reason: each narrows to nothing there, where both cylinders have one normal
+/// and the kernel finds no section. One piece and one diagonal failed with "Fillet Surface
+/// Computation Failure" and no reason. All four pieces were set back from the crossing, as the
+/// app asks of a corner where every edge is rounded, and searched for a fill for minutes. Once the
+/// kernel builds these rounds, this test should measure them instead.
+#[test]
+fn curvature_rounds_at_the_crossing_of_two_crossed_cylinders_are_refused_in_words() {
+    all_fixes();
+    let (body, creases) = crossed_cylinders();
+    let before = volume(&body);
+    let crossing = vertex_at(&body, [0.0, 18.0, 0.0]);
+    for size in [0.5, 1.0, 3.0] {
+        let back = [SetBack {
+            vertex: crossing,
+            distance: 1.5 * size,
+        }];
+        // one piece, one diagonal's two, all four, and all four set back, filled and open
+        for (pieces, setbacks, corners) in [
+            (1, &[][..], Corners::Filled),
+            (2, &[], Corners::Filled),
+            (4, &[], Corners::Filled),
+            (4, &back, Corners::Filled),
+            (4, &back, Corners::Open),
+        ] {
+            let tag = format!("{size}, {pieces} pieces, {setbacks:?}, {corners:?}");
+            let error = blend(
+                &body,
+                Blend::Curvature,
+                &creases[..pieces],
+                &[size],
+                setbacks,
+                corners,
+            )
+            .expect_err(&tag);
+            let Error::CornerUnsupported {
+                why: Some(why),
+                at: Some(at),
+            } = &error
+            else {
+                panic!("{tag}: {error:?}");
+            };
+            assert!(
+                why.contains("narrows to nothing at this point"),
+                "{tag}: {why}"
+            );
+            for (got, want) in at.iter().zip([0.0, 18.0, 0.0]) {
+                assert!((got - want).abs() < 1e-5, "{tag}: {at:?}");
+            }
+            assert_eq!(volume(&body), before, "{tag}");
+        }
+    }
+    // a box corner's edges have no such end: it is set back and filled as before
+    let cube = make_box([0.0; 3], [20.0; 3]).unwrap();
+    let edges = [[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 10.0]].map(|p| edge_at(&cube, p));
+    let corner = vertex_at(&cube, [0.0; 3]);
+    let back = [SetBack {
+        vertex: corner,
+        distance: 6.0,
+    }];
+    blend(
+        &cube,
+        Blend::Curvature,
+        &edges,
+        &[2.0],
+        &back,
+        Corners::Filled,
+    )
+    .unwrap();
+    assert!(cube.check(CheckLevel::All).unwrap().is_valid());
+}
+
 /// #37786: chord rounds of the creases of [`crossed_cylinders`] are refused at the crossing, with
 /// the reason: the kernel cannot build a round that flattens out. A ball of radius R on both
 /// cylinders (radius r = 18) has its centre at x = z = c and touches them at (c r / (r + R), c)

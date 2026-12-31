@@ -2,7 +2,7 @@
 //! [`crate::SolidError::BlendRefused`]), and the queries the refusals rest on: the tangent
 //! chain of edges ([`tangent_chain`], [`chains_among`]), the edge a blended edge runs on into
 //! ([`continuation`]), a round too small to change the part or to build ([`round_too_small`]),
-//! an end where a chord round flattens out ([`chord_round_at_tangent_end`]),
+//! an end where the edge's faces turn tangent ([`faces_turn_tangent_at_end`]),
 //! a variable round of a closed edge whose law ends at another radius ([`law_ends_apart`])
 //! or has a corner where the edge closes ([`law_corner_where_it_closes`])
 //! and a chamfer's or weld bead's setback below the body's resolution
@@ -854,19 +854,27 @@ pub fn round_too_small(
 }
 
 /// The first end of `edges` where the edge's two faces turn tangent (within
-/// [`edge::blend_edgeuse`]'s tangency angle), or `None` (#37786). A chord round keeps its width
-/// w, so where the faces' normals turn by a its ball's radius is w / (2 sin(a / 2)): towards
-/// such an end the round flattens out and the radius grows without bound. The round can still
-/// be a sound shape there, but the trace follows the ball's centre, to a radius of ten widths
-/// ([`crate::blend::fillet_standard_solver::p1::ConstantDistanceFs`]), and does not reach it.
+/// [`edge::blend_edgeuse`]'s tangency angle), or `None` (#37786). With `corners`, only an end at
+/// one of those vertices.
+///
+/// - A chord round keeps its width w, so where the faces' normals turn by a its ball's radius is
+///   w / (2 sin(a / 2)): towards such an end the round flattens out and the radius grows without
+///   bound. The round can still be a sound shape there, but the trace follows the ball's centre,
+///   to a radius of ten widths ([`crate::blend::fillet_standard_solver::p1::ConstantDistanceFs`]),
+///   and does not reach it.
+/// - A curvature-continuous round narrows to the point itself, as a rolling ball's does. The
+///   system that finds its two feet is singular there, the faces' normals being one
+///   ([`crate::error::blend::SectionDegeneracy::NormalsAgree`]), so it has no section there (#38798).
+///
 /// Edges without a blend edge use are passed over.
 ///
 /// # Errors
-/// Those of [`edge::blend_edgeuse`], the binormal evaluations and the edge's curve.
-pub fn chord_round_at_tangent_end(
+/// Those of [`edge::blend_edgeuse`], the binormal evaluations and the edge's vertices and curve.
+pub fn faces_turn_tangent_at_end(
     k: &Kernel,
     b: &mut Brep,
     edges: &[EdgeId],
+    corners: Option<&[VertexId]>,
 ) -> Result<Option<Point3>> {
     let tangent = PI / 180.0 * (90.0 - edge::CREASE_ANGLE);
     let options = BinormalOptions::default();
@@ -878,7 +886,14 @@ pub fn chord_round_at_tangent_end(
             continue;
         };
         let interval = b.edge(e)?.interval;
-        for t in [interval.min(), interval.max()] {
+        let ends = [
+            (interval.min(), edge::start_vertex(b, e)?),
+            (interval.max(), edge::end_vertex(b, e)?),
+        ];
+        for (t, vertex) in ends {
+            if corners.is_some_and(|c| !vertex.is_some_and(|v| c.contains(&v))) {
+                continue;
+            }
             let n0 = evaluate_binormal(k, b, eu, t, false, &options)?.face_normal;
             let n1 = evaluate_binormal(k, b, other, t, false, &options)?.face_normal;
             if n0.angle_between(n1)? > tangent {
