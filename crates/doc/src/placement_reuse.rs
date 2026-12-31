@@ -1451,7 +1451,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
     } = a;
     (Arc::ptr_eq(render, &b.render) || *render == b.render)
         && a.same_measured_inputs(b)
-        && !a.weighs_otherwise(b)
+        && !a.measures_otherwise(b)
         && *format == b.format
         && *format_pending == b.format_pending
         && *name == b.name

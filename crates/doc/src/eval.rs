@@ -14348,10 +14348,10 @@ impl Model {
         let known: Vec<Option<Vec<f64>>> = kept.iter().map(|m| same(m)).collect();
         let rest: Vec<_> = kept.iter().zip(&known).filter(|(_, n)| n.is_none()).map(|(m, _)| *m).collect();
         let mut found = if rest.is_empty() { Vec::new() } else { crate::measured_at::gauge(doc, &rest, &steps) }.into_iter();
-        let mut weights = None;
+        let mut beside = crate::measurements::Beside::default();
         for (m, n) in rest.iter().zip(found.as_slice()) {
             match n {
-                Ok(n) => self.gauged.insert(m.id, (crate::measurements::MeasuredAs::of(doc, m, &mut weights), Arc::downgrade(&state), n.clone())),
+                Ok(n) => self.gauged.insert(m.id, (crate::measurements::MeasuredAs::of(doc, m, &mut beside), Arc::downgrade(&state), n.clone())),
                 Err(_) => self.gauged.remove(&m.id),
             };
         }
@@ -14360,7 +14360,7 @@ impl Model {
 
     /// Let `doc` answer with what this evaluation of it measured.
     fn note_measured(&mut self, doc: &Document, metas: &[crate::DrivenParam]) {
-        let mut weights = None;
+        let mut beside = crate::measurements::Beside::default();
         let mut found = BTreeMap::new();
         for m in &doc.measurements {
             // (its numbers are in the order of its parts)
@@ -14373,7 +14373,7 @@ impl Model {
                 (why, _) => Err(why.clone().unwrap_or_else(|| "it was not measured".into())),
             };
             let n: crate::measurements::Gauged = numbers.iter().map(number).collect();
-            found.insert(m.id, (crate::measurements::MeasuredAs::of(doc, m, &mut weights), n));
+            found.insert(m.id, (crate::measurements::MeasuredAs::of(doc, m, &mut beside), n));
         }
         doc.measured_now.set(found);
         self.gauged.retain(|id, _| doc.measurements.iter().any(|m| m.id == *id));
@@ -14384,10 +14384,10 @@ impl Model {
     pub fn measure_wanted(&mut self, doc: &Document, wanted: &dyn Fn(&str) -> bool) {
         let missing =
             doc.measurements.iter().filter(|m| m.param.as_deref().is_some_and(wanted) && doc.measured_now.of(doc, m).is_none()).collect::<Vec<_>>();
-        let mut weights = None;
+        let mut beside = crate::measurements::Beside::default();
         let mut found = Vec::with_capacity(missing.len());
         for m in missing {
-            found.push((crate::measurements::MeasuredAs::of(doc, m, &mut weights), self.measure_at_step(doc, m)));
+            found.push((crate::measurements::MeasuredAs::of(doc, m, &mut beside), self.measure_at_step(doc, m)));
         }
         if !found.is_empty() {
             doc.measured_now.add(found);
@@ -48492,6 +48492,11 @@ pub fn world_state(doc: &Document, st: &ModelState) -> Result<ModelState> {
 #[derive(Debug, Default)]
 pub struct PlacedBodies {
     by_source: std::collections::HashMap<(usize, [u64; 16]), (ModelBody, ModelBody)>,
+}
+
+/// The body `b` where `m` puts it.
+pub(crate) fn placed_body(b: &ModelBody, m: &crate::Mat) -> Result<ModelBody> {
+    PlacedBodies::default().placed(b, m, b.name.clone())
 }
 
 impl PlacedBodies {

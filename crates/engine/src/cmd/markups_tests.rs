@@ -2638,3 +2638,78 @@ fn a_kept_mass_in_use_follows_the_placements_a_configuration_leaves_out() {
     run(&mut s, "config.activate", json!({"row": all}));
     assert_total(&mut s, 125.6);
 }
+
+/// Two blocks of one component, one of them moved and turned in it, as an import or an older design
+/// has them: 10 mm apart where the design shows them, and so they are for a parameter. As they were
+/// made the two faces meet.
+#[test]
+fn a_parameter_measures_bodies_where_their_component_has_them() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    let block = |name: &str| json!({"length": 10, "width": 10, "height": 10, "operation": "new_body", "body_name": name, "name": name});
+    run(&mut s, "solid.box", block("Left"));
+    run(&mut s, "solid.box", block("Right"));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": part["occurrence"], "translate": [100, 0, 0], "capture": true}));
+    let put = |s: &mut Session, x: f64| {
+        let offset =
+            solidcraft_doc::rigid(cad_values::Vec3::new(x, 0.0, 0.0), cad_values::Vec3::ZERO, cad_values::Vec3::Z, std::f64::consts::FRAC_PI_2);
+        s.doc_mut().body_offsets.insert("Right".into(), offset);
+        s.refresh();
+    };
+    // Turned, it lies from -10 to 0 along X, and 30 further on from 20 to 30.
+    put(&mut s, 30.0);
+    let face = |body: &str, x: f64| json!({"type": "face", "body": body, "at": [x, 5, 5]});
+    let gap = json!({"name": "Gap", "value": "distance", "items": [face("Left", 110.0), face("Right", 120.0)]});
+    run(&mut s, "measurement.add", gap);
+    run(&mut s, "measurement.add", json!({"name": "Turn", "value": "angle", "items": [face("Left", 110.0), face("Right", 120.0)]}));
+    let gauge =
+        json!({"length": "Gap", "width": 5, "height": 5, "corner": [0, -20, 0], "operation": "new_body", "body_name": "Gauge", "name": "Gauge"});
+    run(&mut s, "solid.box", gauge);
+    let check = |s: &mut Session, want: f64| {
+        let row = kept(s)[0].clone();
+        assert!((row["mm"].as_f64().unwrap() - want).abs() < 1e-9, "{row}");
+        let read = read_as_parameter(s, "Gap");
+        assert!(read.as_ref().is_ok_and(|v| (v[0] - want).abs() < 1e-9), "the parameter is {read:?}, not {want}");
+        let long = s.model.state().body("Gauge").unwrap().body.exact_bounds().unwrap().size().x;
+        assert!((long - want).abs() < 1e-9, "{long} is in use, not {want}");
+        let shown = kept(s)[1]["deg"].as_f64().unwrap();
+        assert!((read_as_parameter(s, "Turn").unwrap()[0] - shown).abs() < 1e-9, "{:?}, not {shown}", read_as_parameter(s, "Turn"));
+    };
+    check(&mut s, 10.0);
+    // Moved on, with every body as it was: the number in use follows.
+    put(&mut s, 45.0);
+    check(&mut s, 25.0);
+}
+
+/// So does the axis beside a body that was moved in its component, when a step takes the body to
+/// another component: before that step it is as the first component has it, after it as the other.
+#[test]
+fn a_kept_inertia_goes_with_a_body_that_was_moved_in_its_component() {
+    let mut s = Session::default();
+    run(&mut s, "material.create", json!({"name": "Heavy", "density_g_cm3": 7.85}));
+    let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "body_name": "Slab", "name": "Slab"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Slab"], "material": "Heavy"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": part["occurrence"], "translate": [100, 0, 0], "capture": true}));
+    let offset =
+        solidcraft_doc::rigid(cad_values::Vec3::new(0.0, 30.0, 0.0), cad_values::Vec3::ZERO, cad_values::Vec3::Z, std::f64::consts::FRAC_PI_2);
+    s.doc_mut().body_offsets.insert("Slab".into(), offset);
+    s.refresh();
+    // Turned, its 40 mm go along Y from (100, 30, 0).
+    let about = json!({"axis": {"origin": [100, 30, 0], "dir": [0, 1, 0]}});
+    run(&mut s, "measurement.add", json!({"name": "Edge", "value": "inertia", "items": [{"type": "body", "body": "Slab"}], "about": about}));
+    let want = 62.8 * (20.0 * 20.0 + 10.0 * 10.0) / 3.0;
+    let check = |s: &mut Session, when: &str| {
+        for got in [figures(s, "Edge"), read_as_parameter(s, "Edge").unwrap()] {
+            assert!((got[0] - want).abs() < 1e-6 * want, "{when}: {got:?} is not {want}");
+        }
+    };
+    check(&mut s, "in the part");
+    run(&mut s, "component.move_bodies", json!({"component": 0, "bodies": ["Slab"]}));
+    check(&mut s, "moved out of it");
+    let step = s.doc.features.last().unwrap().id;
+    run(&mut s, "timeline.suppress", json!({"features": [step], "suppressed": true}));
+    check(&mut s, "that step suppressed");
+}

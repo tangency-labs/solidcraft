@@ -294,10 +294,18 @@ pub(crate) fn part_name(param: &str, part: &str) -> String {
 pub type Gauged = std::result::Result<Vec<f64>, String>;
 
 /// What a kept measurement was measured of, beside the model: the numbers stand while it measures
-/// the same thing and nothing weighs otherwise.
+/// the same thing, its bodies are where their components had them and nothing weighs otherwise.
 #[derive(Clone)]
 pub(crate) struct MeasuredAs {
     kept: KeptMeasurement,
+    bodies: Arc<BodyPlaces>,
+    weights: Option<Arc<Weights>>,
+}
+
+/// What of one design the measurements of it follow beside the model, once something asked for it.
+#[derive(Default)]
+pub(crate) struct Beside {
+    bodies: Option<Arc<BodyPlaces>>,
     weights: Option<Arc<Weights>>,
 }
 
@@ -308,27 +316,43 @@ impl std::fmt::Debug for MeasuredAs {
 }
 
 impl MeasuredAs {
-    /// `kept` in `doc`. `weights` holds those of `doc` once something asked for them.
-    pub(crate) fn of(doc: &Document, kept: &KeptMeasurement, weights: &mut Option<Arc<Weights>>) -> MeasuredAs {
-        let weights = kept.weighs().then(|| weights.get_or_insert_with(|| Arc::new(Weights::of(doc))).clone());
-        MeasuredAs { kept: kept.clone(), weights }
+    /// `kept` in `doc`, whose `beside` is.
+    pub(crate) fn of(doc: &Document, kept: &KeptMeasurement, beside: &mut Beside) -> MeasuredAs {
+        let bodies = beside.bodies.get_or_insert_with(|| Arc::new(BodyPlaces::of(doc))).clone();
+        let weights = kept.weighs().then(|| beside.weights.get_or_insert_with(|| Arc::new(Weights::of(doc))).clone());
+        MeasuredAs { kept: kept.clone(), bodies, weights }
     }
 
     pub(crate) fn holds(&self, doc: &Document, kept: &KeptMeasurement) -> bool {
-        self.kept.measures_as(kept) && self.weights.as_ref().is_none_or(|w| w.hold(doc))
+        self.kept.measures_as(kept) && self.bodies.hold(doc) && self.weights.as_ref().is_none_or(|w| w.hold(doc))
+    }
+}
+
+/// The component of each body and where that has it, as the design keeps them beside the model: a
+/// link read again can change them and no body.
+struct BodyPlaces {
+    components: BTreeMap<String, u64>,
+    offsets: BTreeMap<String, crate::Mat>,
+}
+
+impl BodyPlaces {
+    fn of(doc: &Document) -> BodyPlaces {
+        BodyPlaces { components: doc.body_components.clone(), offsets: doc.body_offsets.clone() }
+    }
+
+    fn hold(&self, doc: &Document) -> bool {
+        self.components == doc.body_components && self.offsets == doc.body_offsets
     }
 }
 
 /// What a kept mass follows and the shape of the model does not show: what the bodies weigh, and
-/// which components are placed where.
+/// which components are placed where. With [`BodyPlaces`].
 pub(crate) struct Weights {
     materials: BTreeMap<String, String>,
     file_materials: BTreeMap<String, String>,
     user_materials: Vec<crate::UserMaterial>,
     massless_bodies: std::collections::BTreeSet<String>,
     body_masses: BTreeMap<String, f64>,
-    body_components: BTreeMap<String, u64>,
-    body_offsets: BTreeMap<String, crate::Mat>,
     components: crate::Components,
     occurrences: Vec<crate::Occurrence>,
     /// The ones that place nothing: a configuration or a suppressed pattern leaves them out.
@@ -343,8 +367,6 @@ impl Weights {
             user_materials: doc.user_materials.clone(),
             massless_bodies: doc.massless_bodies.clone(),
             body_masses: doc.body_masses.clone(),
-            body_components: doc.body_components.clone(),
-            body_offsets: doc.body_offsets.clone(),
             components: doc.components.clone(),
             occurrences: doc.occurrences.clone(),
             left_out: doc.inactive_pattern_occurrences(),
@@ -357,8 +379,6 @@ impl Weights {
             && self.user_materials == doc.user_materials
             && self.massless_bodies == doc.massless_bodies
             && self.body_masses == doc.body_masses
-            && self.body_components == doc.body_components
-            && self.body_offsets == doc.body_offsets
             && (self.components.shared_with(&doc.components) || self.components == doc.components)
             && self.occurrences == doc.occurrences
             && self.left_out == doc.inactive_pattern_occurrences()
@@ -467,12 +487,15 @@ impl Document {
         }
     }
 
-    /// Whether what the design uses of its kept masses follows a weight that is another one in
-    /// `other`.
-    pub(crate) fn weighs_otherwise(&self, other: &Document) -> bool {
-        self.measurements.iter().any(|m| m.param.is_some() && m.weighs())
-            && self.measured_in_use().iter().any(|m| m.weighs())
-            && !Weights::of(self).hold(other)
+    /// Whether what the design uses of its kept measurements follows something beside the model
+    /// that is another one in `other`: a weight, or where a component has a body.
+    pub(crate) fn measures_otherwise(&self, other: &Document) -> bool {
+        if self.measurements.iter().all(|m| m.param.is_none()) {
+            return false;
+        }
+        let used = self.measured_in_use();
+        let elsewhere = self.body_components != other.body_components || self.body_offsets != other.body_offsets;
+        (elsewhere && !used.is_empty()) || (used.iter().any(|m| m.weighs()) && !Weights::of(self).hold(other))
     }
 
     /// A deleted step takes no measurement with it: one measured after it is measured after the

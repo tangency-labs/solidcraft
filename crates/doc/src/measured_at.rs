@@ -45,8 +45,8 @@ pub struct Scene {
     of_body: HashMap<String, Vec<usize>>,
     /// What became of each body since the feature that made it.
     pub timeline: Timeline,
-    /// The model after one step of the timeline, where a parameter is measured: bodies are as
-    /// their components have them, and no placement of them is picked.
+    /// The model after one step of the timeline, where a parameter is measured: bodies are where
+    /// their components have them ([`Placed::frame`]), and no placement of them is picked.
     pub(crate) step: bool,
     /// The design as it is shown, or as it is after that step, and where its components are placed.
     design: Arc<Document>,
@@ -62,7 +62,7 @@ pub struct Placed {
     pub body: String,
     pub component: u64,
     pub path: Vec<u64>,
-    /// The body's own coordinates to the world's.
+    /// The body's own coordinates to the world's, or after a step to its component's.
     pub frame: Mat,
 }
 
@@ -94,7 +94,7 @@ impl Scene {
                 body: b.definition_name().to_string(),
                 component,
                 path: Vec::new(),
-                frame: IDENTITY,
+                frame: doc.model_body_offset(b).copied().unwrap_or(IDENTITY),
             })
             .collect();
         let timeline = Timeline::through(doc, steps.iter().map(|(id, state)| (*id, state)));
@@ -143,8 +143,8 @@ impl Scene {
         let line =
             if item.kind == "edge" { crate::construct::line_of_edge(spot.body, index) } else { crate::construct::line_of_face(spot.body, index) };
         let (origin, along) = line.map_err(|e| e.to_string())?;
-        let frame = if self.step { self.design.model_body_offset(spot.body).copied().unwrap_or(IDENTITY) } else { spot.placed.frame };
-        Ok((crate::apply_point(&frame, origin), crate::apply_vector(&frame, along)))
+        let frame = &spot.placed.frame;
+        Ok((crate::apply_point(frame, origin), crate::apply_vector(frame, along)))
     }
 
     /// The coordinates of the component of the feature `feature` to the ones measured in, for what
@@ -174,6 +174,23 @@ impl Scene {
     /// Each placement in the design as it is shown.
     fn places(&self) -> &[(u64, Vec<u64>, Mat)] {
         self.places.get_or_init(|| self.design.placements())
+    }
+
+    /// The model measured in, with the bodies of `items` where their component has them. After a
+    /// step they are as they were made, and one can have been moved in its component since (an
+    /// import, [`Document::body_offsets`]).
+    fn model_for(&self, items: &[Stand]) -> std::result::Result<Arc<ModelState>, MeasureError> {
+        if !self.step || self.design.occurrences.is_empty() {
+            return Ok(self.world.clone());
+        }
+        let picked = |p: &&Placed| !crate::is_identity(&p.frame) && items.iter().any(|i| i.body == p.world);
+        let mut model = self.world.clone();
+        for moved in self.placed.iter().filter(picked) {
+            if let Some(body) = Arc::make_mut(&mut model).bodies.iter_mut().find(|b| b.name == moved.world) {
+                *body = crate::eval::placed_body(body, &moved.frame).map_err(|e| MeasureError::Failed(e.to_string()))?;
+            }
+        }
+        Ok(model)
     }
 
     /// The placement of `body` that `item` was picked in, or where that stands now.
@@ -434,6 +451,8 @@ struct MeasuredPick {
     at: Option<[u64; 3]>,
     index: Option<usize>,
     geometry: u64,
+    /// Where its component has the body, when that is no part of the geometry ([`Scene::model_for`]).
+    frame: Option<[[u64; 4]; 4]>,
 }
 
 /// What `kept` found at `items` is remembered by (`None`: it is measured each time). A volume is,
@@ -447,7 +466,10 @@ fn measured_key(scene: &Scene, kept: &KeptMeasurement, items: &[Stand]) -> Optio
     let of = |(item, found): (&MeasuredItem, &Stand)| {
         let geometry = scene.world.body(&found.body)?.geometry_key()?;
         let at = item.at.map(|p| p.map(f64::to_bits));
-        Some(MeasuredPick { body: found.body.clone(), kind: item.kind.clone(), at, index: found.index, geometry })
+        let placed = scene.of_body.get(&found.body).into_iter().flatten().find_map(|i| scene.placed.get(*i));
+        let moved = placed.filter(|p| scene.step && !crate::is_identity(&p.frame));
+        let frame = moved.map(|p| p.frame.map(|column| column.map(f64::to_bits)));
+        Some(MeasuredPick { body: found.body.clone(), kind: item.kind.clone(), at, index: found.index, geometry, frame })
     };
     Some(MeasuredKey { value: kept.value.clone(), items: kept.items.iter().zip(items).map(of).collect::<Option<_>>()? })
 }
@@ -522,7 +544,7 @@ fn measure(scene: &Scene, kept: &KeptMeasurement, items: &[Stand]) -> std::resul
     };
     #[cfg(any(test, feature = "test-support"))]
     TIMES_MEASURED.with(|c| c.set(c.get() + 1));
-    let st = &scene.world;
+    let st = &*scene.model_for(items)?;
     let mut picks: Vec<Pick<'_>> = Vec::new();
     for (item, stand) in kept.items.iter().zip(items) {
         let body = stand.body.as_str();
