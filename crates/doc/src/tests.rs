@@ -63,6 +63,45 @@ fn face_points_and_saved_picks_do_not_need_display_triangles() {
     }
 }
 
+/// The point a face is listed with lies on the exact face and inside its outline, and the exact body
+/// finds that face there: whatever mesh the body shows, or none, and asked for one face or for all
+/// (#45508). The oval's wall is no plane, cylinder, cone, sphere or torus: x²/40² + y²/20² = 1. The
+/// plate's sides are 0.02 mm wide, and the ball's one face ends only at its own seam.
+#[test]
+fn a_face_point_lies_on_the_exact_face_whatever_the_mesh() {
+    use cad_values::{Loop2, Region2, Seg2};
+    let corners = [Vec2::new(40.0, 0.0), Vec2::new(0.0, 20.0), Vec2::new(-40.0, 0.0), Vec2::new(0.0, -20.0)];
+    let quarter = |(a, b): (Vec2, Vec2)| Seg2::Conic { a, apex: a + b, b, w: std::f64::consts::FRAC_1_SQRT_2 };
+    let outer = Loop2 { segs: corners.into_iter().zip(corners.into_iter().cycle().skip(1)).map(quarter).collect() };
+    let oval =
+        solidcraft_kernel::extrude_whole_sides(&Plane::XY, &[Region2 { outer, holes: Vec::new() }], 0.0, 10.0, &|_, _| true).unwrap().remove(0);
+    let plate = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 0.02)).unwrap();
+    let ball = solidcraft_kernel::sphere(Vec3::new(5.0, 0.0, 0.0), 8.0).unwrap();
+    for (what, body, faces) in [("oval", oval, 3), ("plate", plate, 6), ("ball", ball, 1)] {
+        assert_eq!(body.face_count(), faces, "{what}");
+        let shown = ModelBody::new("Part".into(), body.clone(), 1);
+        let rough = body.mesh(&solidcraft_kernel::MeshTolerance::chord(1.0)).unwrap();
+        let others = [("rough mesh", rough), ("no mesh", Default::default())].map(|(mesh, m)| (mesh, shown.clone().with_reference_mesh_for_test(m)));
+        let points: Vec<Vec3> = crate::naming::face_spots(&shown).into_iter().map(|spot| spot.unwrap().point).collect();
+        assert_eq!(points.len(), faces, "{what}");
+        for (face, &p) in points.iter().enumerate() {
+            assert!(body.point_lies_on_face(face, p, 1e-9).unwrap().is_some(), "{what}: {p} is off face {face}");
+            assert_eq!(body.face_at_point(p).unwrap(), Some(face), "{what}: {p} finds another face than {face}");
+            assert_eq!(crate::naming::face_spot(&shown, face).unwrap().point, p, "{what}: face {face} asked for alone");
+            for (mesh, other) in &others {
+                assert_eq!(crate::naming::face_spots(other)[face].unwrap().point, p, "{what}: face {face} with {mesh}");
+            }
+        }
+        if what == "oval" {
+            assert_ne!(others[0].1.mesh().triangles.len(), shown.mesh().triangles.len(), "the two meshes are alike");
+            let walls: Vec<Vec3> = points.into_iter().filter(|p| p.z > 0.0 && p.z < 10.0).collect();
+            let [wall] = walls[..] else { panic!("one wall: {walls:?}") };
+            let on = (wall.x / 40.0).powi(2) + (wall.y / 20.0).powi(2);
+            assert!((on - 1.0).abs() < 1e-12, "{wall} is off the ellipse: {on}");
+        }
+    }
+}
+
 /// A click's point lies on a display triangle. On a 0.2 mm wall of radius 200 mm the triangles of
 /// the outside lie nearer the exact inside than the outside, and still name the side clicked.
 #[test]
