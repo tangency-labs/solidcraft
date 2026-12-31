@@ -1553,16 +1553,19 @@ impl Document {
         if self.occurrences.is_empty() {
             return std::collections::BTreeMap::new();
         }
+        // Asked first: every solve comes here, and most designs have no such copy.
+        let owners = self.pattern_copy_owners();
+        if owners.is_empty() {
+            return std::collections::BTreeMap::new();
+        }
         let marker = self.marker.unwrap_or(self.features.len());
         let mut by_id = std::collections::HashMap::with_capacity(self.occurrences.len());
         let mut first_of = std::collections::HashMap::new();
         for o in &self.occurrences {
+            #[cfg(test)]
+            VISITED.with(|v| v.set(v.get() + 1));
             by_id.insert(o.id, o.component);
             first_of.entry(o.component).or_insert(o.id);
-        }
-        let owners = self.pattern_copy_owners();
-        if owners.is_empty() {
-            return std::collections::BTreeMap::new();
         }
         // The patterns that lost a seed, and the ones that copy them.
         let mut stopped = std::collections::HashSet::new();

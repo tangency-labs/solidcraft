@@ -785,15 +785,9 @@ fn bench_three_levels() {
     }
 }
 
-/// A solve places the grounded parts, and holds one part of each group of joined parts nothing
-/// grounded reaches, where the design has them: each was found by a search of the design, so a
-/// solve of 100,000 placements, 80,000 of them grounded and the rest joined in pairs, took
-/// seconds on every change to the design.
-/// The time is the thread's CPU time: beside 80 busy processes the solve's wall-clock time passed
-/// the bound in 2 runs of 3, with the work unchanged.
-#[test]
-fn a_solve_of_the_most_placements_finds_its_grounded_and_held_parts_in_one_look() {
-    let pair = |id: u64, a: u64, b: u64| Joint {
+/// A revolute joint about Z at the origins of occurrences `a` and `b`.
+fn revolute(id: u64, a: u64, b: u64) -> Joint {
+    Joint {
         id,
         name: format!("J{id}"),
         kind: crate::joints::JointKind::Revolute,
@@ -815,7 +809,17 @@ fn a_solve_of_the_most_placements_finds_its_grounded_and_held_parts_in_one_look(
         center_faces: false,
         dynamics: Vec::new(),
         reverse: false,
-    };
+    }
+}
+
+/// A solve places the grounded parts, and holds one part of each group of joined parts nothing
+/// grounded reaches, where the design has them: each was found by a search of the design, so a
+/// solve of 100,000 placements, 80,000 of them grounded and the rest joined in pairs, took
+/// seconds on every change to the design.
+/// The time is the thread's CPU time: beside 80 busy processes the solve's wall-clock time passed
+/// the bound in 2 runs of 3, with the work unchanged.
+#[test]
+fn a_solve_of_the_most_placements_finds_its_grounded_and_held_parts_in_one_look() {
     let n = crate::assembly::MAX_OCCURRENCES as u64;
     let pairs = crate::joints::MAX_JOINTS as u64;
     // The pairs are the last placements, so a search for one goes through the whole design.
@@ -823,7 +827,7 @@ fn a_solve_of_the_most_placements_finds_its_grounded_and_held_parts_in_one_look(
         occurrences: (1..=n).map(|id| Occurrence { grounded: id <= n - 2 * pairs, ..occurrence(id, 1, 0, id as f64) }).collect(),
         ..Document::default()
     };
-    doc.assembly.joints = (0..pairs).map(|k| pair(n + 1 + k, n - 2 * k, n - 2 * k - 1)).collect();
+    doc.assembly.joints = (0..pairs).map(|k| revolute(n + 1 + k, n - 2 * k, n - 2 * k - 1)).collect();
     let started = solidcraft_testkit::CpuClock::start();
     let sol = crate::joints::solve_holding_with_analysis(&doc, &ModelState::default(), &BTreeMap::new(), crate::joints::Analysis::Placement);
     let took = started.elapsed();
@@ -871,4 +875,36 @@ fn sides_as_solved_with_reason_separates_elsewhere_from_not_found() {
     assert!(matches!(got[0], SolvedSide::Resolved(ref o) if o.occurrence == 10 && o.inside.is_empty()), "{got:?}");
     assert_eq!(got[1], SolvedSide::Elsewhere);
     assert_eq!(got[2], SolvedSide::NotFound);
+}
+
+/// A bar (2) hinged on a grounded base (1), beside `idle` parts that nothing joins or moves.
+fn hinge_beside(idle: u64) -> Document {
+    let mut doc = Document { occurrences: (1..=2 + idle).map(|id| occurrence(id, id, 0, id as f64)).collect(), ..Document::default() };
+    doc.occurrences[0].grounded = true;
+    doc.assembly.joints = vec![revolute(1, 1, 2)];
+    doc
+}
+
+/// One step of a drag of the hinge of [`hinge_beside`]: the solve with the hinge held at `angle`.
+fn drive_step(doc: &mut Document, angle: f64) -> Solution {
+    let from = std::mem::replace(&mut doc.assembly.joints[0].values, vec![angle])[0];
+    let held = crate::joints::Held::from([((1, 0), from)]);
+    let sol = crate::joints::solve_holding_with_analysis(doc, &ModelState::default(), &held, crate::joints::Analysis::Placement);
+    assert!(sol.errors.is_empty(), "{:?}", sol.errors);
+    assert!((sol.world[&2][0][0] - cad_geom::det::cos(angle)).abs() < 1e-12, "the bar turned to {angle}");
+    sol
+}
+
+/// The sources of pattern copies are asked at every solve: in a design where no pattern placed a
+/// copy, no occurrence is looked at for them, however many parts stand beside the moving ones.
+#[test]
+fn a_drive_step_without_pattern_copies_looks_at_no_occurrence_for_their_sources() {
+    use crate::assembly::VISITED;
+    let looked = |idle: u64| {
+        let mut doc = hinge_beside(idle);
+        VISITED.with(|v| v.set(0));
+        drive_step(&mut doc, 0.25);
+        VISITED.with(Cell::get)
+    };
+    assert_eq!([10, 1000].map(looked), [0, 0]);
 }
