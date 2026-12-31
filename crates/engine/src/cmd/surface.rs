@@ -8491,7 +8491,6 @@ mod tests {
         assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
         as_saved(&s, "edited");
 
-        run(&mut s, "edit.undo", json!({}));
         params["faces_one_way"] = json!(true);
         s.execute("timeline.redefine", &json!({"feature": step, "command": "surface.stitch", "params": params})).unwrap();
         let refused: Vec<&str> = s.model.results.iter().filter_map(|r| r.error.as_deref()).collect();
@@ -12629,8 +12628,7 @@ mod tests {
         assert!(wall.min.y.abs() < 1e-9 && (wall.max.y - 20.0).abs() < 1e-9, "{wall:?}");
         let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
         assert!((area(&cold, "Wall") - 80.0).abs() < 1e-6 && (area(&cold, "Sheet") - 600.0).abs() < 1e-6);
-        // Without it the wall stays as it was: undo the edit, then Grow.
-        run(&mut s, "edit.undo", json!({}));
+        // The edit kept the same definition, so Undo takes back Grow.
         run(&mut s, "edit.undo", json!({}));
         assert!((area(&s, "Wall") - 24.0).abs() < 1e-6 && (area(&s, "Sheet") - 400.0).abs() < 1e-6, "{}", area(&s, "Wall"));
         run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [edge], "up_to": {"body": "Wall"}}));

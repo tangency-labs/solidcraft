@@ -2526,7 +2526,9 @@ fn editing_extrude_cut_restores_targets_and_clearing_them_takes_every_body() {
         assert_eq!(target_bodies(&h), Some(vec!["Right".into()]));
         h.step(&json!({"widget":"OK"})).unwrap();
         assert!(h.app.dialog.is_none());
-        assert_eq!(h.app.session.undo.len(), undo);
+        // Keeping Right as the target drops any stored participants.
+        let after_ok = undo + usize::from(!participants.is_empty());
+        assert_eq!(h.app.session.undo.len(), after_ok);
         assert!((volume(&h, "Left") - 8000.0).abs() < 1e-6);
         assert!((volume(&h, "Right") - 7400.0).abs() < 1e-6);
         open(&mut h);
@@ -2534,7 +2536,7 @@ fn editing_extrude_cut_restores_targets_and_clearing_them_takes_every_body() {
         h.frames(2);
         h.step(&json!({"widget":"OK"})).unwrap();
         assert!(h.app.dialog.is_none());
-        assert_eq!(h.app.session.undo.len(), undo + 1);
+        assert_eq!(h.app.session.undo.len(), after_ok + 1);
         let feature = h.app.session.doc.find_feature("Depth").unwrap();
         let FeatureKind::Extrude { targets, .. } = &feature.kind else { panic!("extrude") };
         assert!(targets.is_empty(), "clearing the input must remove the stored targets");
