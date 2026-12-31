@@ -258,22 +258,40 @@ fn says_hidden(property: &NativeRecord) -> bool {
 }
 
 /// Whether an object of FreeCAD type `kind` is built from the sketches its `property` names, as a
-/// pad is from its profile. A sketch that another is attached to, measured from or copied by is not
-/// used up by it.
+/// pad is from its profile. A sketch that another object is attached to, measured from, offset from
+/// or copied by is not used up by it, nor is one that some other type of object names.
 fn builds_from(kind: &str, property: &str) -> bool {
-    match property {
-        "Profile" => kind.starts_with("PartDesign::"),
-        "Sections" | "Spine" => kind.starts_with("PartDesign::") || kind.starts_with("Part::"),
-        "Base" | "Tool" | "Shapes" | "Links" => kind.starts_with("Part::") && !kind.starts_with("Part::Part2D"),
-        "Source" => kind == "Part::Revolution",
+    match kind {
+        "PartDesign::Pad"
+        | "PartDesign::Pocket"
+        | "PartDesign::Revolution"
+        | "PartDesign::Groove"
+        | "PartDesign::Hole"
+        | "PartDesign::AdditiveHelix"
+        | "PartDesign::SubtractiveHelix" => property == "Profile",
+        "PartDesign::AdditiveLoft" | "PartDesign::SubtractiveLoft" => matches!(property, "Profile" | "Sections"),
+        "PartDesign::AdditivePipe" | "PartDesign::SubtractivePipe" => {
+            matches!(property, "Profile" | "Sections" | "Spine" | "Path" | "AuxiliarySpine")
+        }
+        "Part::Extrusion" => property == "Base",
+        "Part::Revolution" => property == "Source",
+        "Part::Loft" => property == "Sections",
+        "Part::Sweep" => matches!(property, "Sections" | "Spine" | "Path"),
+        "Part::Cut" | "Part::Fuse" | "Part::Common" => matches!(property, "Base" | "Tool"),
+        "Part::MultiFuse" | "Part::MultiCommon" => property == "Shapes",
+        "Part::Compound" | "Part::Compound2" => property == "Links",
         _ => false,
     }
 }
 
-/// Whether hiding an object of FreeCAD type `kind` hides what its `Group` lists. Hiding a plain
+/// Whether hiding an object of FreeCAD type `kind` hides what its `property` lists. Hiding a plain
 /// folder does not.
-fn hides_its_group(kind: &str) -> bool {
-    matches!(kind, "PartDesign::Body" | "App::Part" | "Assembly::AssemblyObject" | "Assembly::AssemblyLink")
+fn hides_what_it_holds(kind: &str, property: &str) -> bool {
+    match kind {
+        "PartDesign::Body" => matches!(property, "Group" | "Model"),
+        "App::Part" | "Assembly::AssemblyObject" | "Assembly::AssemblyLink" => property == "Group",
+        _ => false,
+    }
 }
 
 /// The sketches among `features` that FreeCAD does not show ([`Arenas::hidden_sketches`]).
@@ -285,46 +303,42 @@ fn hidden_sketches(ir: &CadIr, features: &[Value]) -> HashSet<String> {
     let views: HashMap<String, String> = records("gui_view_providers").filter_map(|r| Some((r.id().to_string(), text(r, "object")?))).collect();
     let window = !views.is_empty();
     let stated = records(if window { "gui_properties" } else { "properties" }).filter(|p| says_hidden(p)).filter_map(|p| text(p, "owner"));
-    let hidden: HashSet<String> = if window { stated.filter_map(|view| views.get(&view).cloned()).collect() } else { stated.collect() };
+    let mut hidden: HashSet<String> = if window { stated.filter_map(|view| views.get(&view).cloned()).collect() } else { stated.collect() };
     if hidden.is_empty() {
         return HashSet::new();
     }
     let kinds: HashMap<String, String> = records("objects").filter_map(|r| Some((r.id().to_string(), text(r, "type_name")?))).collect();
-    // By object, those that hold it (with a window) or are built from it (without one).
-    let mut by: HashMap<String, Vec<String>> = HashMap::new();
+    // What each object holds (with a window) or is built from (without one).
+    let mut named: HashMap<String, Vec<String>> = HashMap::new();
     for property in records("properties") {
         let (Some(name), Some(owner)) = (text(property, "name"), text(property, "owner")) else { continue };
         let kind = kinds.get(&owner).map_or("", String::as_str);
-        let follows = if window { name == "Group" && hides_its_group(kind) } else { builds_from(kind, &name) };
+        let follows = if window { hides_what_it_holds(kind, &name) } else { builds_from(kind, &name) };
         if !follows {
             continue;
         }
         let links = property.field("links").and_then(|l| l.as_array().cloned()).unwrap_or_default();
         // Not an object of another file.
-        for link in links.iter().filter(|l| l.get("document").is_none_or(Value::is_null)) {
-            if let Some(object) = link.get("object").and_then(Value::as_str) {
-                by.entry(object.to_string()).or_default().push(owner.clone());
-            }
-        }
+        let here = links.iter().filter(|l| l.get("document").is_none_or(Value::is_null));
+        named.entry(owner).or_default().extend(here.filter_map(|l| l.get("object")?.as_str().map(str::to_string)));
     }
-    let unseen = |sketch: &str| {
-        if !window {
-            return hidden.contains(sketch) && by.contains_key(sketch);
-        }
-        let (mut next, mut seen) = (vec![sketch], HashSet::new());
+    if window {
+        // What a hidden object holds is out of sight too, and what that holds; each is followed once.
+        let mut next: Vec<String> = hidden.iter().cloned().collect();
         while let Some(object) = next.pop() {
-            if hidden.contains(object) {
-                return true;
-            }
-            if seen.insert(object) {
-                next.extend(by.get(object).into_iter().flatten().map(String::as_str));
+            for held in named.remove(&object).into_iter().flatten() {
+                if hidden.insert(held.clone()) {
+                    next.push(held);
+                }
             }
         }
-        false
-    };
+    } else {
+        let used: HashSet<&String> = named.values().flatten().collect();
+        hidden.retain(|object| used.contains(object));
+    }
     let sketches = features.iter().filter(|f| f.pointer("/definition/operation/kind").is_some_and(|kind| kind == "sketch"));
     sketches
-        .filter(|f| f.get("native_ref").and_then(Value::as_str).is_some_and(unseen))
+        .filter(|f| f.get("native_ref").and_then(Value::as_str).is_some_and(|object| hidden.contains(object)))
         .filter_map(|f| f.get("id").and_then(Value::as_str).map(str::to_string))
         .collect()
 }

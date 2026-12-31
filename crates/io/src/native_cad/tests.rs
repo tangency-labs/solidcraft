@@ -1915,6 +1915,8 @@ fn a_freecad_file_says_which_sketches_it_hides() {
     }
     // Saved without one.
     assert_eq!(hidden(&crate::with_visibility(SHELLED_FCSTD, &set(false), &[])), ["BaseSketch", "HoleSketch"]);
+    let referred = crate::with_objects(SHELLED_FCSTD, &[("Part::FeaturePython", "Note")], "Base", "Reference");
+    assert_eq!(hidden(&crate::with_visibility(&referred, &set(false), &[])), ["BaseSketch", "HoleSketch"], "naming a sketch is not using it");
     // A rebuilt history says it too.
     let design = native_cad_design(BRACKET_FCSTD, "bracket.FCStd").unwrap();
     let named: Vec<&str> = design.hidden_sketches.iter().map(|id| design.doc.feature(*id).unwrap().name.as_str()).collect();
