@@ -644,6 +644,8 @@ fn blend_preview(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     // Drawn straight onto the view: its side's colours (#4146).
     let tk = Tokens::view();
     let stroke = Stroke::new(1.5, tk.sketch_accent);
+    // What is being drawn is as thick as the sketch's curves (#12374).
+    let drawn = Stroke::new(crate::prefs::sketch_line_width(&app.preferences, 1.5), tk.sketch_accent);
     let first = first_end(app);
     let hover = BLEND_HOVER.with(|h| h.borrow().clone());
     for end in first.iter().chain(&hover) {
@@ -654,7 +656,7 @@ fn blend_preview(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     if let (Some(a), Some(b)) = (&first, &hover) {
         let curve: Vec<Pos2> = blend_polyline(app, a, b).into_iter().filter_map(|p| proj.to_screen(p)).collect();
         if curve.len() >= 2 {
-            painter.add(Shape::line(curve, stroke));
+            painter.add(Shape::line(curve, drawn));
         }
     }
 }
@@ -928,6 +930,8 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) -
     // Drawn straight onto the view: its side's colours (#4146).
     let tk = Tokens::view();
     let stroke = Stroke::new(1.5, tk.sketch_accent);
+    // What is being drawn is as thick as the sketch's curves (#12374).
+    let drawn = Stroke::new(crate::prefs::sketch_line_width(&app.preferences, 1.5), tk.sketch_accent);
     let pts = if lifts(t.cmd) && !lifted(t.cmd) {
         plane_points(app, t)
     } else if CHAIN.with(|c| c.borrow().0) == Some(t.cmd) {
@@ -980,7 +984,7 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) -
             None => vec![pts[0], pts[1]],
         };
         let screen: Vec<Pos2> = poly.into_iter().filter_map(|p| proj.to_screen(p)).collect();
-        painter.add(Shape::line(screen, stroke));
+        painter.add(Shape::line(screen, drawn));
     } else if control_tool(t.cmd) && all.len() >= 2 {
         // The control polygon through the points clicked and the cursor, dashed, and the curve
         // they shape (two points: the polygon's one leg is the curve).
@@ -991,9 +995,9 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) -
         let poly: Vec<Pos2> = solidcraft_engine::sketch::control_polyline(&w, CONTROL_DEGREE).into_iter().filter_map(|p| proj.to_screen(p)).collect();
         if poly.len() >= 2 && w.len() >= 3 {
             painter.extend(crate::ui_kit::dashed_line(&all, painter.clip_rect(), Stroke::new(1.0, tk.rubber_band), 4.0, 3.0));
-            painter.add(Shape::line(poly, stroke));
+            painter.add(Shape::line(poly, drawn));
         } else {
-            painter.add(Shape::line(all, stroke));
+            painter.add(Shape::line(all, drawn));
         }
     } else if matches!(t.cmd, "sketch.spline.fit_point" | "sketch.spline3d") && all.len() >= 2 {
         let mut w: Vec<Vec3> = pts.clone();
@@ -1001,9 +1005,9 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) -
             w.push(h);
         }
         let poly: Vec<Pos2> = solidcraft_engine::sketch::fit_polyline(&w).into_iter().filter_map(|p| proj.to_screen(p)).collect();
-        painter.add(Shape::line(poly, stroke));
+        painter.add(Shape::line(poly, drawn));
     } else {
-        painter.add(Shape::line(all, stroke));
+        painter.add(Shape::line(all, drawn));
     }
     true
 }

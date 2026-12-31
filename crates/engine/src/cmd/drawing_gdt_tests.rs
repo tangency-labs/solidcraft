@@ -6328,21 +6328,21 @@ fn a_plane_is_put_on_a_part_whose_placements_are_rounded() {
     assert_eq!(plane_texts(&mut s, top), ["40"]);
 }
 
-/// The plane that 0.76.0 saved on the turned plate, copied: a dimension put on the copy's plane measures the copy.
+/// The planes that 0.76.0 saved on the plate, before and after it was turned, copied: the copy's dimensions measure the
+/// copy, and the reply says that the original's on the second plane can read otherwise.
 #[test]
 fn a_copied_plane_of_0_76_0_on_a_turned_part_knows_where_the_copy_stands() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/annotation-plane-on-turned-part-0.76.0.sc");
     let mut s = Session::default();
     run(&mut s, "doc.open", json!({"path": path}));
     let part = s.doc.annotations.planes[1].component;
-    let new = run(&mut s, "component.paste_new", json!({"component": part, "translate": [0, 0, 60]}))["component"].as_u64().unwrap();
+    let reply = run(&mut s, "component.paste_new", json!({"component": part, "translate": [0, 0, 60]}));
+    let new = reply["component"].as_u64().unwrap();
     let copied: Vec<u64> = s.doc.annotations.planes.iter().filter(|p| p.component == new).map(|p| p.id).collect();
-    let on_copy = json!([{"vertex": [0, -8, 60], "body": "P (2)"}, {"vertex": [0, -8, 100], "body": "P (2)"}]);
-    for plane in copied.iter().copied() {
-        run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": on_copy, "type": "aligned", "text_at": [10, 10]}));
-        assert_eq!(plane_texts(&mut s, plane), ["40"]);
-    }
+    let said = "the dimensions on After can read other lengths on the original: an older version put that plane on it when it stood turned";
+    assert_eq!(reply["notices"], json!([said]), "{reply}");
     assert_eq!(copied.len(), 2);
+    assert_eq!((plane_texts(&mut s, copied[0]), plane_texts(&mut s, copied[1])), (vec!["40".to_string()], vec!["40".into(), "72.111".into()]));
     ends_at(&s, copied[1], [[0.0, -8.0, 60.0], [0.0, -8.0, 100.0]]);
 }
 
