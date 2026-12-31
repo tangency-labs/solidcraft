@@ -31,6 +31,16 @@ impl Placement {
         p.validate()?;
         Ok(p)
     }
+    /// The placement of the copy of a Form that is moved by `m`, where the copy is rebuilt from
+    /// its source moved by `rebuilt` already: the rest of the move, so the cage is not moved
+    /// twice. One that places nothing stays so when the rebuild carries the whole move.
+    pub fn moved_after_rebuild(&self, m: &Mat, rebuilt: &Mat) -> Result<Self> {
+        if self.is_identity() && m == rebuilt {
+            return Ok(self.clone());
+        }
+        let back = crate::mat_inverse(rebuilt).ok_or_else(|| DocError::Invalid("the Form's move cannot be inverted".into()))?;
+        Self::from_matrix(&crate::mat_mul(&crate::mat_mul(m, &self.matrix()), &back))
+    }
     pub fn validate(&self) -> Result<()> {
         if !self.origin.is_finite()
             || self.origin.x.abs().max(self.origin.y.abs()).max(self.origin.z.abs()) > 100_000.0

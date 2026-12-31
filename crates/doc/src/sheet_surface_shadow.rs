@@ -43,7 +43,6 @@ use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
 use solidcraft_feature_sheet_metal::{Bent, Fold, Query, Rigid2, Rigid3, Surface, curve_through};
 use solidcraft_kernel::FaceExact;
 use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _, SurfaceEval as _};
-use solidcraft_kernel::api::record::brep::Face as RecordFace;
 use solidcraft_kernel::api::topology::{TopoLoop, TopoShell};
 use solidcraft_kernel::{Body, BoolOp, FaceSurface, RecordCurve, RecordEvaluator, RecordSurface, face_surface, planar_regions_boolean};
 
@@ -393,24 +392,6 @@ pub(crate) fn reached(q: &Query, folded: &Folded, walls: &[usize], sag: f64) -> 
         }
     }
     Ok(out)
-}
-
-/// Whether faces `a` and `b` lie on one surface within `tol` inside `region`
-/// ([`solidcraft_kernel::same_surface`] for analytic surfaces,
-/// [`solidcraft_kernel::same_face_record_surface`] for spline and blend surfaces): a cut leaves
-/// the faces it didn't make on the surfaces they had, even when a boolean shifts operands far from
-/// the origin and back to the last few units of floating-point rounding.
-pub(crate) fn same_surface(
-    a: (Option<FaceSurface>, &RecordFace),
-    b: (Option<FaceSurface>, &RecordFace),
-    tol: f64,
-    region: &solidcraft_geom::Aabb3,
-) -> bool {
-    match (a.0, b.0) {
-        (Some(x), Some(y)) => solidcraft_kernel::same_surface(&x, &y, tol, region),
-        (None, None) => solidcraft_kernel::same_face_record_surface(a.1, b.1, tol),
-        _ => false,
-    }
 }
 
 #[cfg(test)]
@@ -1734,7 +1715,7 @@ fn nest(loops: Vec<Loop2>) -> Result<Vec<Region2>, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use cad_values::{Loop2, Region2, Vec2, Vec3};
     use solidcraft_feature_sheet_metal::{Query, Rigid3, Surface};
     use solidcraft_kernel::api::eval::RecordEval as _;
@@ -1803,17 +1784,21 @@ mod tests {
     /// The walls a cut leaves, each outline edge sampled once per face, not once per edge of the
     /// face measured from it (#28830).
     #[cfg(feature = "solidcore")]
-    mod sampled_once {
+    pub(crate) mod sampled_once {
         use super::super::{Reader, SAMPLED, Slab, shadow, used_forward, walls};
         use cad_values::{Loop2, Plane, Region2, Vec2, Vec3};
         use solidcraft_feature_sheet_metal::{Query, Rigid3, Surface as PanelSurface};
         use solidcraft_geom::prelude::*;
         use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
         use solidcraft_kernel::api::query::{AxialExtent, OutlineStretch, QueryRefused};
-        use solidcraft_kernel::api::record::brep::{Brep, Shell, Surface};
+        use solidcraft_kernel::api::record::brep::{Brep, Curve, Shell, Surface};
         use solidcraft_kernel::api::topology::TopoLoop;
-        use solidcraft_kernel::api::{BackendError, BackendId, EdgeExact, Exported, HeldBody, HeldCurve, HeldQueries, HeldTopology};
-        use solidcraft_kernel::{Body, BoolOp, FaceExact, FaceSurface, RecordEvaluator, boolean, box_solid, cylinder, extrude, face_surface};
+        use solidcraft_kernel::api::{
+            BackendError, BackendId, EdgeExact, Exported, HeldBody, HeldCurve, HeldCurveKind, HeldQueries, HeldSurface, HeldTopology,
+        };
+        use solidcraft_kernel::{
+            Body, BoolOp, EdgeCurveKind, FaceExact, FaceSurface, RecordEvaluator, boolean, box_solid, cylinder, extrude, face_surface,
+        };
 
         /// [`walls`] before #28830, every distance sampling its outline edge again; with how many
         /// edges it sampled.
@@ -1869,16 +1854,42 @@ mod tests {
         }
 
         /// A body another kernel holds, in the record's own indices, answering each query, exact
-        /// surface and exact curve as the record does; with `points` false, it gives no edge points.
+        /// surface and exact curve as the record does, but for what `gives` leaves out.
         #[derive(Debug)]
         struct Held {
+            body: Body,
             record: Brep,
-            points: bool,
+            gives: Gives,
+        }
+
+        /// What the kernel holding a [`Held`] gives of it.
+        #[derive(Clone, Copy, Debug)]
+        pub(crate) struct Gives {
+            /// Points along its edges.
+            pub points: bool,
+            /// Its queries. Without them the record answers those, and the kernel's circles run by their
+            /// angle, a parameter of its own, not by the record's.
+            pub queries: bool,
+            /// The exact curves of its edges.
+            pub curves: bool,
+            /// Where its vertices are.
+            pub vertices: bool,
+            /// Its record.
+            pub record: bool,
+        }
+
+        impl Gives {
+            pub(crate) const ALL: Gives = Gives { points: true, queries: true, curves: true, vertices: true, record: true };
         }
 
         /// `b` held by [`Held`]: the router asks its queries, not its record.
-        fn hold(b: &Body, points: bool) -> Body {
-            Body::held(std::sync::Arc::new(Held { record: b.record().clone(), points }))
+        pub(crate) fn hold(b: &Body, points: bool) -> Body {
+            hold_giving(b, Gives { points, ..Gives::ALL })
+        }
+
+        /// `b` held by a kernel that gives only this of it.
+        pub(crate) fn hold_giving(b: &Body, gives: Gives) -> Body {
+            Body::held(std::sync::Arc::new(Held { body: b.clone(), record: b.record().clone(), gives }))
         }
 
         impl HeldBody for Held {
@@ -1886,6 +1897,9 @@ mod tests {
                 BackendId("held")
             }
             fn export(&self) -> Result<Exported, BackendError> {
+                if !self.gives.record {
+                    return Err(BackendError::Failed("this kernel gives no record".into()));
+                }
                 Ok(Exported { record: self.record.clone(), history: None })
             }
             fn as_any(&self) -> &dyn std::any::Any {
@@ -1898,38 +1912,82 @@ mod tests {
                 Some(self.record.tolerance)
             }
             fn queries(&self) -> Option<Result<Box<dyn HeldQueries + '_>, BackendError>> {
-                Some(Ok(Box::new(Asked(Query::new(&self.record), self.points))))
+                self.gives.queries.then(|| Ok(Box::new(Asked(Query::new(&self.record), self.gives.points)) as Box<dyn HeldQueries + '_>))
             }
             // With the edges' curves, what the body's size is measured from.
             fn vertex_point(&self, vertex: u64) -> Option<Result<[f64; 3], BackendError>> {
-                Some(Ok(self.record.vertices.get(ix(vertex)?)?.point))
+                Some(Ok(self.record.vertices.get(ix(vertex)?).filter(|_| self.gives.vertices)?.point))
             }
             fn face_exact(&self, face: u64) -> Option<Result<FaceExact, BackendError>> {
                 let face = self.record.faces.get(ix(face)?)?;
                 Some(Ok(FaceExact { surface: face.surface.clone(), form: face.nurbs.as_deref().cloned() }))
             }
+            fn face_surface(&self, face: u64) -> Option<Result<HeldSurface, BackendError>> {
+                let axis = |a: solidcraft_geom::UnitVec3| arr(Vec3::from(a));
+                let f = ix(face).filter(|f| *f < self.record.faces.len())?;
+                Some(Ok(match face_surface(&self.body, f) {
+                    Some(FaceSurface::Plane { normal, point }) => HeldSurface::Plane { point: arr(point), normal: axis(normal) },
+                    Some(FaceSurface::Cylinder { origin, axis: a, radius }) => HeldSurface::Cylinder { origin: arr(origin), axis: axis(a), radius },
+                    Some(FaceSurface::Cone { apex, axis: a, half_angle }) => HeldSurface::Cone { apex: arr(apex), axis: axis(a), half_angle },
+                    Some(FaceSurface::Sphere { center, radius }) => HeldSurface::Sphere { center: arr(center), radius },
+                    Some(FaceSurface::Torus { center, axis: a, major, minor }) => {
+                        HeldSurface::Torus { center: arr(center), axis: axis(a), major, minor }
+                    }
+                    None => HeldSurface::Spline,
+                }))
+            }
             fn edge_curve(&self, edge: u64) -> Option<Result<Box<dyn HeldCurve>, BackendError>> {
-                let of = self.record.edges.get(ix(edge)?)?;
-                Some(Ok(Box::new(Along(EdgeExact { curve: of.curve.clone(), form: of.nurbs.as_deref().cloned(), interval: of.interval }))))
+                let e = ix(edge)?;
+                let of = self.record.edges.get(e)?;
+                let exact = match solidcraft_kernel::curves::edge_curve_interval(of) {
+                    Some(interval) if !self.gives.queries && matches!(of.curve, Curve::Circle { .. }) => {
+                        EdgeExact { curve: of.curve.clone(), form: None, interval }
+                    }
+                    _ => EdgeExact { curve: of.curve.clone(), form: of.nurbs.as_deref().cloned(), interval: of.interval },
+                };
+                let kind = match self.body.edge_curve(e)?.kind() {
+                    EdgeCurveKind::Line => HeldCurveKind::Line,
+                    EdgeCurveKind::Polyline => HeldCurveKind::Polyline,
+                    EdgeCurveKind::Circle { center, axis, radius, span } => {
+                        HeldCurveKind::Circle { center: arr(center), axis: arr(Vec3::from(axis)), radius, span }
+                    }
+                    EdgeCurveKind::Ellipse => HeldCurveKind::Ellipse,
+                    EdgeCurveKind::Spline => HeldCurveKind::Spline,
+                    EdgeCurveKind::Other => HeldCurveKind::Other,
+                };
+                Some(Ok(Box::new(Along { edge: exact, kind, gives_exact: self.gives.curves })))
+            }
+            fn edge_tolerance(&self, edge: u64) -> Option<Result<f64, BackendError>> {
+                Some(Ok(self.record.edges.get(ix(edge)?)?.tolerance))
+            }
+            fn vertex_tolerance(&self, vertex: u64) -> Option<Result<f64, BackendError>> {
+                Some(Ok(self.record.vertices.get(ix(vertex)?)?.tolerance))
             }
         }
 
         /// [`Held`]'s curve of one edge: the record's.
         #[derive(Debug)]
-        struct Along(EdgeExact);
+        struct Along {
+            edge: EdgeExact,
+            kind: HeldCurveKind,
+            gives_exact: bool,
+        }
 
         impl HeldCurve for Along {
             fn interval(&self) -> [f64; 2] {
-                self.0.interval
+                self.edge.interval
             }
             fn point(&self, t: f64) -> Option<[f64; 3]> {
-                RecordEvaluator::default().curve(self.0.parameters()).ok()?.point(t).map(arr)
+                RecordEvaluator::default().curve(self.edge.parameters()).ok()?.point(t).map(arr)
             }
             fn tangent(&self, _: f64) -> Option<[f64; 3]> {
                 None
             }
+            fn kind(&self) -> HeldCurveKind {
+                self.kind
+            }
             fn exact(&self) -> Option<EdgeExact> {
-                Some(self.0.clone())
+                self.gives_exact.then(|| self.edge.clone())
             }
         }
 

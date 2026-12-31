@@ -581,6 +581,38 @@ pub(super) fn heal(part: &Part, item: u64, own: Option<&crate::CheckFailure>, ah
         }
     }
 
+    // Or a short edge the first heal left, an edge beside it holding too little for its end to move.
+    if let Some(own) = &latest_check {
+        match crate::tolerance_heal::heal_short_edges(&current_body, own) {
+            Ok(Some((body, short))) => {
+                let of = |faces: &[usize]| -> Option<(Vec<u64>, Vec<usize>)> {
+                    faces.iter().map(|&f| Some((*current_origin.get(f)?, *current_source.get(f)?))).collect()
+                };
+                let Some((origin, mapped_source)) = of(&short.face_source) else {
+                    return Healed::CouldNotRun(KernelError::Heal(crate::HealFailure::CouldNotRun(format!(
+                        "the short edge heal of item #{item} named a face the part does not have"
+                    ))));
+                };
+                summaries.push(short.summary());
+                current_body = body;
+                current_origin = origin;
+                current_source = mapped_source;
+                latest_check = short.check;
+                any_kept = true;
+            }
+            Ok(None) => {}
+            Err(KernelError::Heal(crate::HealFailure::Stopped)) => return Healed::Stopped,
+            Err(e @ KernelError::Internal(_)) => {
+                if !any_kept {
+                    return Healed::CouldNotRun(e);
+                }
+                log::warn!(target: "step", "the short edge heal of item #{item} failed after earlier heal: {e}");
+            }
+            // the part stands as the heals before left it
+            Err(e) => log::debug!(target: "step", "the short edge heal of item #{item} could not run: {e}"),
+        }
+    }
+
     if !any_kept {
         return Healed::NotKept;
     }
@@ -602,7 +634,11 @@ pub(super) fn placed(body: &Body, m: &M4) -> crate::Result<Body> {
     if *m == IDENTITY {
         return Ok(body.clone());
     }
-    let moved = crate::ops::transform_matrix(body, *m)?.without_history();
+    let mut moved = crate::ops::transform_matrix(body, *m)?.without_history();
+    // A scaled copy is a new body, with no note of what the read left out.
+    if let Some(note) = body.import_note.as_deref() {
+        moved = moved.with_import_note(note.to_owned());
+    }
     // A move keeps which shell encloses the others: a part whose SMLib form has that order proven
     // gives its copy the form at once, on this worker, rather than have it proven again by casting
     // rays when the copy is first sent to SMLib.
@@ -700,7 +736,15 @@ pub(super) fn smlib_part_mode(
 /// normal, so a sheet whose file uses some faces the other way is given to SMLib with those faces
 /// turned over (exactly, on the record) and they are turned back on SMLib's body: the body faces
 /// as the file does, and each of its faces is known to be the record's face it was.
+///
+/// Flat faces written as B-splines are made planes first ([`super::flat::with_planes`]); a solid
+/// SMLib does not take with them is made as the file has it.
 pub(super) fn solid_part(solid: &solidcore_step::topology::Solid) -> std::result::Result<Part, Failure> {
+    if let Some(flat) = super::flat::with_planes(&solid.brep)
+        && let Ok(part) = record_part_with(&flat, &solid.face_origin, solid.sheet, solid.enclosing_shell_first, &solid.shell_as_listed)
+    {
+        return Ok(part);
+    }
     record_part_with(&solid.brep, &solid.face_origin, solid.sheet, solid.enclosing_shell_first, &solid.shell_as_listed)
 }
 
@@ -988,10 +1032,20 @@ fn surface_part(ex: &Exchange, item: u64, units: Units, refused: Failure) -> std
         // (Not where it has perforated faces: sewing so many faces takes minutes.)
         if open_shell
             && perforated.is_empty()
-            && let Ok((part, None)) = stitched_part(&pieces, faces.len(), &refused.msg)
+            && let Ok((mut part, None)) = stitched_part(&pieces, faces.len(), &refused.msg)
             && part.closed
         {
-            notes.extend(not_sewn(&pieces, &part));
+            let apart: Vec<Note> = not_sewn(&pieces, &part).collect();
+            // All its faces, sewn into a solid the check passes: the part itself, not surfaces of
+            // it (#17730).
+            if apart.is_empty() && pieces.len() == faces.len() {
+                part.refused = None;
+                notes.push(Note::Repaired(format!(
+                    "its {} faces sewn into a closed solid: they meet, but the file writes an edge where two of them meet once for each",
+                    faces.len()
+                )));
+            }
+            notes.extend(apart);
             notes.extend(repaired_alone(&faces, &part.face_origin));
             return Ok((part, notes));
         }
