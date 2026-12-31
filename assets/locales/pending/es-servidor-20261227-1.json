@@ -1,0 +1,26 @@
+{
+  "es": {
+    "ai.prefs.permission_override_tip": "Elige qué puede hacer este agente con las herramientas de SolidCraft sin preguntar. «{global}» usa los permisos definidos para todos los agentes.",
+    "cmd.design_notes.add": "Añadir nota de diseño",
+    "cmd.design_notes.delete": "Eliminar nota de diseño",
+    "cmd.design_notes.update": "Editar nota de diseño",
+    "cmd.inspect.check_body": "Comprobar cuerpo",
+    "diagnostic.delete_face_grew_continued": "Eliminar cara: también se quitaron {count} caras (el resto de la misma cara curva)",
+    "diagnostic.delete_face_grew_continued_one": "Eliminar cara: también se quitó 1 cara (el resto de la misma cara curva)",
+    "revision.date_unread": "«{date}» se conserva tal como se escribió: no se puede leer como un solo día en este dibujo. {format} es inequívoco.",
+    "ui.drawing_panel.as_drawing": "Como dibujo",
+    "ui.drawing_panel.block_180x49": "SolidCraft · 180 × 49 mm",
+    "ui.drawing_panel.iso_7200": "SolidCraft · ISO 7200",
+    "ui.drawing_panel.second_unit": "Segunda unidad",
+    "ui.drawing_panel.second_unit_after": "Después",
+    "ui.drawing_panel.second_unit_below": "Debajo",
+    "ui.drawing_panel.second_unit_place": "Posición",
+    "ui.drawing_settings.dates": "Fechas como",
+    "ui.drawing_settings.dates_computer": "Como este equipo",
+    "ui.drawing_settings.dates_computer_help": "Una fecha nueva se escribe en el orden que usa este equipo y se guarda como texto, sin imprimir ningún formato a su lado. Elige un formato para guardar las fechas nuevas como días; las fechas que ya hay se quedan como están.",
+    "ui.drawing_settings.dates_help": "Cómo se muestra la fecha de una revisión en el cajetín y en la tabla de revisiones. Una fecha escrita en este formato se guarda como AAAA-MM-DD, así que al cambiar el formato se vuelven a mostrar todas las fechas; otro texto, como TBC, se muestra tal como se escribió. Un cajetín nuevo muestra el formato, pequeño, junto a la etiqueta de la fecha, donde haya sitio.",
+    "ui.drawing_settings.second_unit_help": "El segundo valor se convierte a partir de la longitud medida, no del primer valor redondeado. Los ángulos no muestran ninguno.",
+    "ui.joint_drag_kept_by_expression": "{joint} está definida por la expresión {expression}, así que arrastrarla no la mueve. Cambia el parámetro o acciona la unión.",
+    "ui.rib_root_fillet": "Redondeo de la raíz"
+  }
+}

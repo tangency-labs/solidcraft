@@ -348,7 +348,7 @@ fn a_tube_meeting_the_body_only_along_its_seam_is_as_it_is() {
     };
     let (b, o) = cube();
     assert_eq!(
-        face_tool(&tube, &b, &o, &[], true).unwrap(),
+        face_tool(&tube, &b, &o, &[], true, None).unwrap(),
         Reached::AsItIs
     );
 }
@@ -1365,6 +1365,108 @@ fn a_cylinder_tangent_to_a_box_top_splits_it_into_closed_solids() {
     );
 }
 
+/// tangency-labs/solidcraft#41061: a round cut that touches a hole from outside leaves the block
+/// touching itself along the line where they meet, and the record writes that line as two edges,
+/// each with one round wall on both of its sides. A line that touches the same hole and crosses
+/// the round cut then parts a wedge from the block, which meets the rest along the two lines
+/// only: two solids, in whichever order the cuts are made. The slice took the two edges as they
+/// were, so the walls held the wedge to the block and both came back as one solid.
+///
+/// The hole (r 2.5) stands at the origin and the round cut (r 3) touches it at `contact`; the
+/// line touches it a quarter turn on. The wedge's section is the trapezoid of the hole's centre,
+/// its foot on the line, the round cut's crossing of the line and its centre, less a quarter of
+/// the hole and the round cut's sector between the two. The kernel's own cylinders have their
+/// seam at angle 0, so the hole's seam lies on the first contact and on none of the others, and
+/// the round cut's on every contact where `seam` is 0.
+#[test]
+fn a_round_cut_and_a_line_that_touch_one_hole_part_the_wedge_between_them() {
+    rig_fixes();
+    let (a, b, h) = (2.5_f64, 3.0_f64, 20.0_f64);
+    let again = |b: &Body| {
+        Body::from_record(&b.to_record().unwrap().0, true)
+            .unwrap()
+            .0
+    };
+    let lumps = |b: &Body| -> Vec<f64> {
+        let (rec, _) = b.to_record().unwrap();
+        let mut out: Vec<f64> = rec
+            .material_regions()
+            .iter()
+            .map(|&reg| {
+                let (lump, _) = Body::from_record(&rec.part(&[reg]).unwrap().brep, true).unwrap();
+                valid("lump", &lump);
+                volume(&lump)
+            })
+            .collect();
+        out.sort_by(f64::total_cmp);
+        out
+    };
+    let pi = std::f64::consts::PI;
+    // the round cut's centre is `a` from the line, on the hole's side; it crosses at `half`
+    let half = (b * b - a * a).sqrt();
+    let sector = (a / b).asin();
+    let wedge = h * (a * (2.0 * (a + b) - half) / 2.0 - pi * a * a / 4.0 - b * b * sector / 2.0);
+    // the block's part on the hole's side of the line, less the hole and the round cut there
+    let cut_there = pi * b * b - (b * b * (a / b).acos() - a * half);
+    let rest = h * (60.0 * (30.0 + a) - pi * a * a - cut_there) - wedge;
+    for (contact, seam) in [([1.0, 0.0], 0.0), ([0.0, 1.0], 0.0), ([-1.0, 0.0], 50.0)] {
+        let label = format!("contact {contact:?} seam {seam}");
+        let [x, y]: [f64; 2] = contact;
+        // a quarter turn on: the line's touching point, and its normal away from the hole
+        let foot = [-y, x];
+        let block = make_box([-30.0, -30.0, 0.0], [60.0, 60.0, h]).unwrap();
+        let hole = crate::make_cylinder([0.0, 0.0, -5.0], a, 30.0).unwrap();
+        let part = crate::boolean::boolean(block, hole, crate::boolean::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let (s, c) = f64::to_radians(seam).sin_cos();
+        let axis = [-x * c + y * s, -y * c - x * s, 0.0];
+        let ring = cylinder(
+            [x * (a + b), y * (a + b), 0.0],
+            axis,
+            [-axis[1], axis[0], 0.0],
+            b,
+            [0.0, 360.0],
+            [-5.0, 25.0],
+        );
+        let line = plane(
+            [foot[0] * a, foot[1] * a, 0.0],
+            [-foot[1], foot[0], 0.0],
+            Z,
+            [-90.0, 90.0],
+            [-90.0, 90.0],
+        );
+        let check = |order: &str, got: &Body| {
+            valid(&format!("{label} {order}"), got);
+            let got = lumps(got);
+            assert_eq!(got.len(), 2, "{label} {order}: {got:?}");
+            for (got, want) in got.iter().zip([wedge, rest]) {
+                assert!(rel(*got, want) < 1e-8, "{label} {order}: {got} vs {want}");
+            }
+        };
+        let (_, outside) = split_body(&part, &ring).unwrap().unwrap();
+        let outside = again(&outside);
+        let (above, _) = split_body(&outside, &line).unwrap().unwrap();
+        check("round cut, then line", &above);
+        let (above, _) = split_body(&part, &line).unwrap().unwrap();
+        let (_, above) = split_body(&again(&above), &ring).unwrap().unwrap();
+        check("line, then round cut", &above);
+        // a cut and an intersect with a block on one side of the line part it the same
+        let big = make_box([-40.0, -40.0, -5.0], [80.0, 80.0, 30.0]).unwrap();
+        let (keep, drop) = split_body(&big, &line).unwrap().unwrap();
+        let cut = |tool: Body, op| {
+            crate::boolean::boolean(again(&outside), tool, op)
+                .unwrap()
+                .unwrap()
+        };
+        check("cut", &cut(drop, crate::boolean::BooleanOp::Subtract));
+        check(
+            "intersect",
+            &cut(keep, crate::boolean::BooleanOp::Intersect),
+        );
+    }
+}
+
 /// A 40 x 30 x 20 block whose four corners are cubic splines 2 wide and 1.2 deep (each with
 /// its handles 0.6 of the way to the corner), placed ten metres from the origin along each
 /// axis and turned, then written to the record and read back as the app hands a body over.
@@ -1443,4 +1545,171 @@ fn a_block_with_spline_corners_splits_far_from_the_origin() {
             );
         }
     }
+}
+
+/// tangency-labs/solidcraft#40941: the side of a post r 20 x 40 with a bar r 5 along x at
+/// mid-height joined to it, or a hole of that size through it, split by a level plane. Where the
+/// plane only touches the bar's or the hole's rim (z = 25 above it, 15 below) the side parts into
+/// two as it does a hair higher or lower. The body's area stays.
+#[test]
+fn a_posts_side_splits_where_the_plane_touches_the_rim_of_a_bar_or_a_hole() {
+    rig_fixes();
+    let mut wrong = Vec::new();
+    let angles = [0.0_f64, 0.6131, std::f64::consts::FRAC_PI_2, 2.5];
+    let mut rows = Vec::new();
+    for hole in [false, true] {
+        for z in [15.0, 25.0] {
+            for seam in angles {
+                rows.extend(angles.map(|turned| (hole, z, seam, turned, 1.0, 0.0)));
+            }
+            // far from the origin, larger and smaller
+            for (scale, far) in [(1.0, 1000.0), (10.0, 0.0), (0.1, 0.0)] {
+                rows.push((hole, z, 0.6131, 0.6131, scale, far));
+            }
+        }
+    }
+    for (hole, z, seam, turned, scale, far) in rows {
+        let row = format!("hole {hole} z {z} seam {seam} turned {turned} x{scale} at {far}");
+        match post_side_split(hole, [20.0, 5.0], 0.0, z, [seam, turned], scale, far) {
+            Ok((1, rel)) if rel < 1e-9 => {}
+            other => wrong.push(format!("{row}: {other:?}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Splits the side of a post of radius `radii[0]` and height 40, its axis at (`far`, `far`),
+/// with a bar of radius `radii[1]` along x at (`y`, 20) joined to it, or a hole there, by the
+/// plane at height `z`: the faces gained and the area's relative change, or the refusal. The
+/// seams lie at `seams` from y (the bar's) and from x (the post's); all is `scale` times as large.
+fn post_side_split(
+    hole: bool,
+    radii: [f64; 2],
+    y: f64,
+    z: f64,
+    seams: [f64; 2],
+    scale: f64,
+    far: f64,
+) -> std::result::Result<(usize, f64), String> {
+    let post = crate::make_cylinder([0.0; 3], radii[0] * scale, 40.0 * scale).unwrap();
+    let (s, c) = seams[1].sin_cos();
+    let at = far * scale;
+    let turn = [
+        [c, s, 0.0, 0.0],
+        [-s, c, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [at, at, 0.0, 1.0],
+    ];
+    post.transform(&turn).unwrap();
+    let reach = 1.5 * radii[0];
+    let (from, length) = if hole {
+        (-reach, 2.0 * reach)
+    } else {
+        (0.0, reach)
+    };
+    let bar = crate::make_cylinder([0.0; 3], radii[1] * scale, length * scale).unwrap();
+    let (s, c) = seams[0].sin_cos();
+    let along_x = [
+        [0.0, c, s, 0.0],
+        [0.0, -s, c, 0.0],
+        [1.0, 0.0, 0.0, 0.0],
+        [at + from * scale, at + y * scale, 20.0 * scale, 1.0],
+    ];
+    bar.transform(&along_x).unwrap();
+    let op = if hole {
+        crate::BooleanOp::Subtract
+    } else {
+        crate::BooleanOp::Union
+    };
+    let b = crate::boolean::boolean(post, bar, op)
+        .map_err(|e| format!("part: {e}"))?
+        .ok_or("no part")?;
+    let o = kernel_order(&b);
+    let faces = o.faces.len();
+    let whole = area(&b);
+    let reach = [-2.0 * radii[0] * scale, 2.0 * radii[0] * scale];
+    let level = |z: f64| plane([at, at, z * scale], X, Y, reach, reach);
+    // the side is the one face a plane near the foot parts
+    let side = (0..faces)
+        .find(|&f| {
+            matches!(split_faces(&b, &o, &[f], &[level(2.0)]),
+                Ok(Some((r, _))) if kernel_order(&r).faces.len() > faces)
+        })
+        .ok_or("no side")?;
+    let (r, _) = split_faces(&b, &o, &[side], &[level(z)])
+        .map_err(|e| e.to_string())?
+        .ok_or("not cut")?;
+    let report = r.check(crate::CheckLevel::All).unwrap();
+    if !report.is_valid() {
+        return Err(report.text);
+    }
+    Ok((kernel_order(&r).faces.len() - faces, rel(area(&r), whole)))
+}
+
+/// A cubic spline sheet over `[0, 1]^2`, its rows of control points at (x, z), straight along y
+/// from 0 to 10, the first row's inner points `waver` to both sides along x.
+fn cubic_sheet(rows: [[f64; 2]; 4], waver: f64) -> Tool {
+    let bezier = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    let mut points: Vec<Vec<[f64; 3]>> = rows
+        .iter()
+        .map(|[x, z]| {
+            (0..4)
+                .map(|j| [*x, f64::from(j) * 10.0 / 3.0, *z])
+                .collect()
+        })
+        .collect();
+    points[0][1][0] += waver;
+    points[0][2][0] -= waver;
+    Tool {
+        surface: RecordSurface::Spline {
+            u_knots: bezier.clone(),
+            v_knots: bezier,
+            points,
+        },
+        domain: [[0.0, 1.0]; 2],
+    }
+}
+
+/// A sheet from one edge of the cube to the edge across from it, a fit's error off the first,
+/// is put on it; over a part of its box it is left alone, as what came back would cover it all
+/// (solidcraft#41734).
+#[test]
+fn a_tool_is_fitted_over_its_whole_box_only() {
+    let (c, _) = cube();
+    let mut tool = cubic_sheet([[0.0, 10.0], [3.0, 7.0], [6.0, 4.0], [10.0, 0.0]], 1e-3);
+    let made = fitted_tool(&tool, &c, 5e-3).unwrap().expect("a hair off");
+    let RecordSurface::Spline { points, .. } = &made.surface else {
+        panic!("a spline")
+    };
+    let side: Vec<_> = points[0].iter().collect();
+    assert!(
+        side.iter()
+            .all(|p| p[0].abs() < 1e-6 && (p[2] - 10.0).abs() < 1e-6),
+        "{side:?}"
+    );
+    for part in [[[0.25, 0.75], [0.0, 1.0]], [[0.0, 1.0], [0.0, 0.5]]] {
+        tool.domain = part;
+        assert!(fitted_tool(&tool, &c, 5e-3).unwrap().is_none(), "{part:?}");
+    }
+}
+
+/// A sheet that starts at a sharp edge and first runs a hair out of it is past both walls there:
+/// put behind one it is past the other again, so it is left alone (solidcraft#41734). At one
+/// wall only it is kept behind it.
+#[test]
+fn a_tool_past_both_walls_of_a_sharp_edge_is_not_fitted() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    let tip = [[0.0, 0.0, 0.0], [20.0, 0.0, 3.5], [20.0, 0.0, -3.5]];
+    let lines: Vec<Curve> = (0..3)
+        .map(|i| Curve::Line {
+            start: tip[i],
+            end: tip[(i + 1) % 3],
+        })
+        .collect();
+    let up = [0.0, 1.0, 0.0];
+    let wedge = extrude(&lines, up, 10.0, 0.0, DraftCorner::Curvature, true).unwrap();
+    let out = cubic_sheet([[0.0, 0.0], [-1e-3, 0.0], [5.0, 0.0], [12.0, 0.0]], 0.0);
+    assert!(fitted_tool(&out, &wedge, 1e-3).unwrap().is_none());
+    let one = cubic_sheet([[0.0, 0.0], [1e-3, 4e-4], [5.0, 0.0], [12.0, 0.0]], 0.0);
+    assert!(fitted_tool(&one, &wedge, 1e-3).unwrap().is_some());
 }

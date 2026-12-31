@@ -203,7 +203,6 @@
     "view_gizmo.home": "Hasiera botoia",
     "view_gizmo.no_such_body": "Diseinu honek ez du izen horretako gorputzik.",
     "view_gizmo.note": "Hautatu gorputz bat ikuspegian. Zure hobespenekin eta ezarpen-profilekin gordetzen da, eta diseinu guztietan erakusten da. Egin klik bere aurpegi batean zuzenean hari begiratzeko.",
-    "view_gizmo.pick_body_hint": "Itxi hobespenak, egin eskuineko klika nabigatzailean eta aukeratu pertsonalizatua. Hautatu gorputz bat ikuspegian nabigatzaile gisa erabiltzeko.",
     "view_gizmo.texture": "Testura",
     "view_gizmo.themed": "Gaiaren araberakoa",
     "view_gizmo.too_detailed": "Xehetasun gehiegi ikuspegi-nabigatzailerako (10 000 triangelu baino gehiago)",
