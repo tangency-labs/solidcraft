@@ -1059,6 +1059,10 @@ lines then also carries `changes`:
   feature stores none of that kind, and `pick_names` is left out when the feature stores none.
   Its `design_units` is the unit in which a length typed as arithmetic without a unit, such as
   `1/4`, is read.
+- `timeline.inspect` also gives `created_bodies`, `changed_bodies` and `removed_bodies`: the
+  bodies the feature made, changed and removed. They come from the model just before the
+  feature and just after it, so a join with no `targets` names the one body it joined. They are
+  left out when the feature is rolled back, suppressed or fails.
 - To read several features in one call, give `timeline.inspect` a list of feature ids as
   `features`, or `"all"` for every feature in timeline order. The reply is
   `{document_id, revision, features, missing}`. `document_id` and `revision` are the ones
@@ -1695,6 +1699,7 @@ One setting per line, sorted by name. A change that adds a setting adds its own 
 - `trusted_signing_keys` (string, default empty: fingerprints of signing keys whose signatures the app shows as verified, separated by commas; spaces inside a fingerprint, as `gpg --fingerprint` prints them, are ignored; any other valid signature is shown in grey with its fingerprint and names no user id; a user id inside a file is not proof)
 - `ui_font` (an installed font family or a font file for the interface; empty for the built-in font; a `Family-Weight.ttf` file also takes its heavier sibling files for bold text, see [interface fonts](fonts.md))
 - `ui_scale`
+- `unlock_opened_assemblies` (Design, default false: a STEP, IGES or other CAD assembly opened from the window has its parts locked together until Unlock Contents. True: they are free and the design starts in Assemble mode, so each can be dragged at once, #25335). `doc.open` over the control channel takes its own `unlocked`, whatever this says.
 - `up_axis` (`z`, `y`)
 - `verify_opened_designs` (default false: opening a design verifies its signature and reports it, `doc.open {verify: true}`; off: opening does not read every payload again, and `file.verify` checks on request)
 - `view_confirm_corner` (default false: while a dialog or a sketch is open, a check and a cross at the view's top right, handles `view:confirm:ok` and `view:confirm:cancel`, do what the dialog's OK and Cancel do, or Finish Sketch and Cancel Sketch; the axis view or cube moves down below them, #6709)
