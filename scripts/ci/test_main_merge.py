@@ -339,7 +339,7 @@ impl View {
         self.assertEqual(kind, (None, False))
 
     A, Z = "fn a() {\n    one();\n}\n\n", "fn z() {\n    nine();\n}\n"
-    NEW, TEST = "fn n() {\n    three();\n}\n\n", "fn t() {\n    two();\n}\n\n"
+    FUNCTION, TEST = "fn n() {\n    three();\n}\n\n", "fn t() {\n    two();\n}\n\n"
 
     def between(self, new, main, joined):
         """Whether it carries by its own lines when the change adds `new` and main adds `main` at the same place, joined by hand to `joined`."""
@@ -348,10 +348,10 @@ impl View {
         return kind[1]
 
     def test_a_function_beside_main_s_new_test_is_carried(self):
-        self.assertTrue(self.between(self.NEW, "#[test]\n" + self.TEST, self.NEW + "#[test]\n" + self.TEST))
+        self.assertTrue(self.between(self.FUNCTION, "#[test]\n" + self.TEST, self.FUNCTION + "#[test]\n" + self.TEST))
 
     def test_a_function_put_under_main_s_new_attribute_in_a_conflict_is_not_carried(self):
-        self.assertFalse(self.between(self.NEW, "#[test]\n" + self.TEST, "#[test]\n" + self.NEW + self.TEST))
+        self.assertFalse(self.between(self.FUNCTION, "#[test]\n" + self.TEST, "#[test]\n" + self.FUNCTION + self.TEST))
 
     def test_nor_under_an_attribute_over_several_lines_or_a_comment(self):
         for end in ("))]\n// Main says why.\n", "))] // Main says why.\n", "))] /* why */\n", '), reason = "a // b")]\n', '), reason = "see # 4")]\n'):
@@ -359,13 +359,13 @@ impl View {
                 self.tearDown()
                 self.setUp()
                 attribute = '#[cfg(any(\n    unix,\n    feature = "a"\n' + end
-                self.assertFalse(self.between(self.NEW, attribute + self.TEST, attribute + self.NEW + self.TEST))
+                self.assertFalse(self.between(self.FUNCTION, attribute + self.TEST, attribute + self.FUNCTION + self.TEST))
 
-    def renamed(self, heading):
-        """The change edits a line of a method, main the line under it and the `impl` around: does the join carry?"""
+    def renamed(self, heading, other="Other"):
+        """The change edits a line of a method, main the line under it and the name (View) of the `impl` around: does the join carry?"""
         def text(name, own, main):
             return heading.replace("View", name) + f"    fn go(&self) {{\n        a();\n        {own}();\n        {main}();\n        z();\n    }}\n}}\n"
-        kind, change = self.by_hand(text("View", "own_old", "call"), text("View", "own_new", "call"), text("Other", "own_old", "call2"), text("Other", "own_new", "call2"))
+        kind, change = self.by_hand(text("View", "own_old", "call"), text("View", "own_new", "call"), text(other, "own_old", "call2"), text(other, "own_new", "call2"))
         self.assertIn(kind, ((change, True), (None, False)))
         return kind[1]
 
@@ -376,6 +376,19 @@ impl View {
                 self.tearDown()
                 self.setUp()
                 self.assertFalse(self.renamed(heading))
+
+    def test_a_macro_main_renamed_is_not_carried(self):
+        self.assertFalse(self.renamed("macro_rules! View {\n"))
+
+    def test_a_macro_of_the_same_name_is_carried(self):
+        self.assertTrue(self.renamed("macro_rules! View {\n", other="View"))
+
+    def test_text_at_the_margin_inside_the_impl_is_not_carried(self):
+        for text in ("// old code\n", '    const S: &str = r#"\nSOLID a\n"#;\n'):
+            with self.subTest(text):
+                self.tearDown()
+                self.setUp()
+                self.assertFalse(self.renamed("impl View {\n" + text))
 
     def test_a_heading_over_several_lines_that_is_the_same_is_carried(self):
         heading = "impl<T> View<T>\nwhere\n    T: Copy,\n{\n"

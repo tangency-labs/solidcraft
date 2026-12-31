@@ -85,7 +85,7 @@ def automatic_merge(change, merged, head):
 STRICT = re.compile(r"^(solidcore|crates/(kernel[^/]*|smlib)|vendor|scripts|xtask|\.github|\.cargo|\.config)/|(^|/)(Cargo\.(lock|toml)|build\.rs)$|^rust-toolchain")
 # git's own function patterns for the languages it knows; without them a method's heading is only its `impl`.
 ATTRIBUTES = "*.rs diff=rust\n*.py diff=python\n"
-ITEM = re.compile(r"((pub(\([^)]*\))?|async|const|unsafe|default|extern( \"[^\"]*\")?)\s+)*(fn|impl|mod|trait|struct|enum|union|class|def|macro_rules!)\b")
+ITEM = re.compile(r"((pub(\([^)]*\))?|async|const|unsafe|default|extern( \"[^\"]*\")?)\s+)*(fn|impl|mod|trait|struct|enum|union|class|def)\b|macro_rules!")
 MAX_FILES = 300
 # More separate edits than this in one file are not compared: `enclosing` walks up the file for each.
 MAX_BLOCKS = 500
@@ -98,7 +98,8 @@ BEHIND = re.compile(r"\s+(//.*|/\*.*\*/|#\s.*)$")
 
 def enclosing(lines, at, first):
     """The headings of the functions and items around line number `at` (0-based), innermost first, by their indentation, each down
-    to its `{`. git's heading names only the nearest one: `fn new` may be in another `impl` of the file."""
+    to its `{`. git's heading names only the nearest one: `fn new` may be in another `impl` of the file. Raises ValueError when the
+    outermost line is no heading: a comment or the text of a string at the margin hides the item around it."""
     indent = len(first) - len(first.lstrip())
     out = []
     for number in range(at - 1, -1, -1):
@@ -113,6 +114,8 @@ def enclosing(lines, at, first):
             if ITEM.match(text):
                 end = next((i for i in range(number, at) if BEHIND.sub("", lines[i].rstrip()).endswith(("{", ";", ":", "}"))), number)
                 out.append("\n".join(lines[number:end + 1]))
+            elif indent == 0:
+                raise ValueError(f"no function or item: {text[:60]!r}")
     return out
 
 
