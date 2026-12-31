@@ -6,7 +6,7 @@ use solidcore_ops::mesh_fit;
 use solidcore_record::Vec3;
 use solidcraft_kernel_api::MeshFit;
 use solidcraft_kernel_api::mesh_fit::{
-    ConvertedMesh, MeshFitError, MeshReconstruction, MeshRepair, MeshRepairReport, Overlaps, ReconstructionKind, SourceMesh,
+    ConvertedMesh, MeshFitError, MeshPart, MeshReconstruction, MeshRepair, MeshRepairReport, Overlaps, ReconstructionKind, SourceMesh,
 };
 
 use super::Solidcore;
@@ -65,6 +65,11 @@ impl MeshFit for Solidcore {
         Ok((fitted(solid), converted))
     }
 
+    fn separate_mesh_parts(&self, positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<Vec<MeshPart>, MeshFitError> {
+        let parts = crate::watch::under_stop(|| mesh_fit::separate_mesh_parts(positions, triangles)).map_err(failed)?;
+        Ok(parts.into_iter().map(|part| MeshPart { positions: part.positions, shells: part.shells }).collect())
+    }
+
     fn repair_closes(&self, positions: &[Vec3], triangles: &[[u32; 3]], stop: &dyn Fn() -> bool) -> Result<Option<bool>, MeshFitError> {
         mesh_fit::repair_closes(positions, triangles, stop).map_err(failed)
     }
@@ -92,5 +97,22 @@ impl MeshFit for Solidcore {
             first_pinched_edge: r.first_pinched_edge.map(|ends| ends.map(|[x, y, z]| Vec3::new(x, y, z))),
         };
         Ok(MeshRepair { positions, triangles, report })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #38132 review: a stopped job stops the separation of a mesh into parts too, as cancelled work.
+    #[test]
+    fn a_stopped_job_stops_the_separation_of_a_mesh() {
+        let corners = [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]].map(|[x, y, z]| Vec3::new(x, y, z));
+        let triangles = [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]];
+        assert!(Solidcore.separate_mesh_parts(&corners, &triangles).is_ok());
+        let stop = solidcraft_smlib::stop::Stop::new();
+        stop.stop();
+        let answer = stop.within(|| Solidcore.separate_mesh_parts(&corners, &triangles));
+        assert!(matches!(answer, Err(MeshFitError::Cancelled(_))), "{:?}", answer.map(|parts| parts.len()));
     }
 }

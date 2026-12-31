@@ -16,7 +16,8 @@ pub enum MeshConvertMethodParam {
     Standard,
     /// Paint the mesh into face groups, fit each a plane, cylinder, cone, sphere or torus within
     /// `tolerance` (kept between 1e-5 and 1e-2 of the mesh's diagonal), and rebuild the solid on
-    /// those surfaces; a face no primitive holds stays planar facets. One closed body only.
+    /// those surfaces; a face no primitive holds stays planar facets. A mesh of several
+    /// separate parts becomes a body for each.
     Reconstruct,
 }
 
@@ -49,7 +50,8 @@ pub struct MeshConvertParams {
     #[serde(default)]
     pub repair: Option<bool>,
     /// The solid takes the mesh body's place and name. False keeps the mesh and adds the solid
-    /// beside it, as `<mesh> Solid`. Default: true.
+    /// beside it, as `<mesh> Solid`, and those of further separate parts as `<mesh> Solid (2)` and
+    /// so on. Default: true.
     #[serde(default)]
     pub replace_source: Option<bool>,
     // Not `FeatureCommon`: the solid keeps the mesh body's name, so `body_name` and `body_names`

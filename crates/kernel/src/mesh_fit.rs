@@ -11,7 +11,8 @@ use solidcraft_kernel_api::OpKind;
 use solidcraft_kernel_api::record::Vec3;
 
 pub use solidcraft_kernel_api::mesh_fit::{
-    ConvertedMesh, FACE_ORDER_VERSION, MeshFitError, MeshReconstruction, MeshRepair, MeshRepairReport, Overlaps, ReconstructionKind, SourceMesh,
+    ConvertedMesh, FACE_ORDER_VERSION, MeshFitError, MeshPart, MeshReconstruction, MeshRepair, MeshRepairReport, Overlaps, ReconstructionKind,
+    SourceMesh,
 };
 
 #[cfg(not(feature = "solidcore"))]
@@ -33,6 +34,23 @@ pub fn reconstruct_mesh(positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f
         Which::Solidcore => Solidcore.reconstruct_mesh(positions, triangles, tolerance, overlaps),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(MeshFitError::Failed(format!("fitting a mesh: {NO_KERNEL}").into())),
+    }
+}
+
+/// The separate parts of the closed source mesh `triangles` over `positions`, each with the
+/// hollows in it, in the order of their first facets, for a fitter that takes one part at a time
+/// (Convert Mesh's Reconstruct method). Empty for a mesh that is one closed surface, or whose
+/// surfaces are not all closed: it stays whole.
+///
+/// # Errors
+/// [`MeshFitError`]: a hollow that crosses the outside of a part, a shell wound as a hollow that
+/// lies in no part, and cancellation. The stub build tells no parts apart: the mesh stays whole.
+pub fn separate_mesh_parts(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<Vec<MeshPart>, MeshFitError> {
+    match which(OpKind::MeshFit) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.separate_mesh_parts(positions, triangles),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Ok(Vec::new()),
     }
 }
 

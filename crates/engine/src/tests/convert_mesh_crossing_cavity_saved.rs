@@ -166,3 +166,93 @@ fn an_older_converted_mesh_saved_over_in_0_72_0_opens_as_it_was_left() {
         assert!(rel(volume, 2.0) < 1e-9 && at.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6), "{name}: {volume}, {at:?}");
     }
 }
+
+/// The mesh of the design `name` as it was inserted: a plate of 800 mm3 and two boxes of 180 and
+/// 162 mm3 sunk into it, in `mesh-parts-on-an-edge-0.71.0.sc`.
+#[cfg(feature = "mesh-convert")]
+fn mesh_in(name: &str) -> solidcraft_doc::MeshData {
+    let (s, _) = opened(name);
+    let mesh = s.doc.features.iter().find_map(|f| match &f.kind {
+        solidcraft_doc::FeatureKind::MeshImport { meshes, .. } => meshes.first().cloned(),
+        _ => None,
+    });
+    mesh.unwrap_or_else(|| panic!("no mesh in {name}"))
+}
+
+/// The volume of every body, by name.
+#[cfg(feature = "mesh-convert")]
+fn volumes(s: &mut Session) -> Vec<(String, f64)> {
+    let m = run(s, "inspect.measure", json!({}));
+    m["bodies"].as_array().unwrap().iter().map(|b| (b["name"].as_str().unwrap().to_string(), b["volume_mm3"].as_f64().unwrap())).collect()
+}
+
+#[cfg(feature = "mesh-convert")]
+#[track_caller]
+fn volumes_are(s: &mut Session, want: &[(&str, f64)], what: &str) {
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{what}: {:?}", s.model.results);
+    let got = volumes(s);
+    let same = got.len() == want.len() && got.iter().zip(want).all(|(g, w)| g.0 == w.0 && rel(g.1, w.1) < 1e-6);
+    assert!(same, "{what}: {got:?}, not {want:?}");
+}
+
+/// #36008 beside #40036: a design of 0.71.0 whose solid counts what its parts share twice gets a
+/// second mesh, of three parts that run through each other, made into bodies by Reconstruct. The
+/// older solid stays one body, warned of, and the two blocks stay on its faces and follow an edit;
+/// the new mesh gives three bodies with their own volumes and no such warning, after every body made
+/// before them. All of it holds in the design as saved again.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn an_older_converted_mesh_keeps_its_body_beside_a_mesh_made_into_several() {
+    let mut print = mesh_in("mesh-parts-on-an-edge-0.71.0.sc");
+    print.name = "Print".into();
+    let (mut s, _) = opened("convert-mesh-post-through-plate-0.71.0.sc");
+    s.doc_mut().add_feature(solidcraft_doc::FeatureKind::MeshImport { file: "print.stl".into(), meshes: vec![print] }, Some("Print")).unwrap();
+    s.refresh();
+    run(&mut s, "mesh.convert", json!({"body":"Print","tolerance":"0.05 mm","method":"reconstruct"}));
+    let saved_again = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    for (what, mut s) in [("converted", s), ("saved again", saved_again)] {
+        for depth in [2.0, 3.0] {
+            for feature in ["Extrude1", "Extrude2"] {
+                run(&mut s, "timeline.edit", json!({"feature": feature, "set": {"extent.distance": format!("{depth} mm")}}));
+            }
+            // Measured as placed: the bodies of the design itself, then those of the component the
+            // older mesh was inserted into.
+            let want = [
+                ("Side", depth),
+                ("Post", depth),
+                ("Print", 800.0),
+                ("Print (2)", 180.0),
+                ("Print (3)", 162.0),
+                ("Mesh", 800.0 + 8.0 * 108.000_988_88),
+            ];
+            volumes_are(&mut s, &want, what);
+            let state = s.model.state();
+            let made: Vec<&str> = state.bodies.iter().map(|b| b.name.as_str()).collect();
+            assert_eq!(made, ["Mesh", "Side", "Post", "Print", "Print (2)", "Print (3)"], "{what}: each body keeps its place as it was made");
+            let warned: Vec<&str> = s.model.results.iter().filter(|r| r.warning.is_some()).map(|r| r.name.as_str()).collect();
+            assert!(warned == ["Solid"] && warns_of_parts_kept_apart(&s), "{what}: {:?}", s.model.results);
+        }
+    }
+}
+
+/// #36008 beside #40036: the older conversion itself changed to Reconstruct gives a body for each of
+/// the plate and the two boxes, each volume counted once in its own body, so nothing is warned of.
+/// Changed back, and also in the design as saved in between, it is the one body it was saved as, not
+/// the united one of a new conversion (1052 mm3).
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn an_older_converted_mesh_changed_to_reconstruct_and_back_is_the_body_it_was() {
+    let (mut s, _) = opened("mesh-parts-on-an-edge-0.71.0.sc");
+    let one = [("parts", 1142.0)];
+    volumes_are(&mut s, &one, "opened");
+    let set = |s: &mut Session, method: &str| run(s, "timeline.edit", json!({"feature":"ConvertMesh1","set":{"method":method}}));
+    set(&mut s, "reconstruct");
+    let saved = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    for (what, mut s) in [("edited", s), ("saved in between", saved)] {
+        volumes_are(&mut s, &[("parts", 800.0), ("parts (2)", 180.0), ("parts (3)", 162.0)], what);
+        assert!(!warns_of_parts_kept_apart(&s), "{what}: {:?}", s.model.results);
+        set(&mut s, "standard");
+        volumes_are(&mut s, &one, what);
+        assert!(warns_of_parts_kept_apart(&s), "{what}: {:?}", s.model.results);
+    }
+}

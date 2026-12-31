@@ -443,7 +443,7 @@ pub use eval::{PatternArc, PatternGuide, PatternRun, PatternTurn, pattern_guide_
 #[doc(hidden)]
 pub use eval::{SpoiledImports, with_spoiled_imports};
 pub use eval::{ThreadStartAsk, thread_start_in};
-pub use eval::{cable_centreline_now, installation_now, part_frame, solved_shape};
+pub use eval::{cable_centreline_now, installation_now, part_frame, part_name_start, solved_shape};
 #[doc(hidden)]
 pub use eval::{cable_part_frame_salt, edge_flange_cut_salt, mirror_torus_salt, refold_cut_salt};
 pub use eval::{feature_operation, keeps_removed_material, names_pieces_by_size, records_kept_piece};

@@ -1447,6 +1447,1373 @@ fn a_reconstruct_0_73_0_saved_with_the_edge_on_the_smaller_circle_says_so_when_o
     assert!((got - 11035.131).abs() < 0.01, "rebuilt: {got}");
 }
 
+/// The mesh body "Mesh" of `parts`, each a body's mesh or, where `true`, that mesh turned round: a
+/// hollow of its shape. The parts are written one after another, as an STL of a whole plate is.
+#[cfg(feature = "mesh-convert")]
+fn mesh_of_parts(parts: &[(solidcraft_kernel::Body, bool)]) -> Session {
+    let (mut positions, mut triangles) = (Vec::new(), Vec::new());
+    for (body, hollow) in parts {
+        let mesh = body.mesh(&solidcraft_kernel::MeshTolerance::chord(0.002)).unwrap();
+        let from = (positions.len() / 3) as u32;
+        positions.extend(mesh.positions.iter().flat_map(|p| [p.x, p.y, p.z]));
+        triangles.extend(mesh.triangles.iter().flat_map(|&[a, b, c]| if *hollow { [a, c, b] } else { [a, b, c] }).map(|i| i + from));
+    }
+    mesh_named("Mesh", positions, triangles)
+}
+
+/// The mesh body "Mesh" of `count` blocks of 10 mm, 20 mm apart along x from the origin.
+#[cfg(feature = "mesh-convert")]
+fn mesh_of_blocks(count: u32) -> Session {
+    let from = |k: u32| Vec3::new(30. * f64::from(k), 0., 0.);
+    let blocks: Vec<_> = (0..count).map(|k| (solidcraft_kernel::box_solid(from(k), from(k) + Vec3::new(10., 10., 10.)).unwrap(), false)).collect();
+    mesh_of_parts(&blocks)
+}
+
+/// A design with one mesh body `name` of `triangles` over `positions`.
+#[cfg(feature = "mesh-convert")]
+fn mesh_named(name: &str, positions: Vec<f64>, triangles: Vec<u32>) -> Session {
+    let mesh = MeshData {
+        name: name.into(),
+        positions: positions.into(),
+        triangles: triangles.into(),
+        color: Some([0.2, 0.5, 0.8]),
+        corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
+    };
+    let mut doc = Document::default();
+    doc.add_feature(FeatureKind::MeshImport { file: "public-safe-plate.stl".into(), meshes: vec![mesh] }, Some("Imported mesh")).unwrap();
+    Session::new(doc)
+}
+
+/// #36008: Reconstruct makes a body of every separate part of a mesh, each on its own fitted
+/// surfaces, where it refused the mesh before. The plate holds a block with a closed cylindrical
+/// hollow, a block standing loose in that hollow, a leaning cone, a box that touches the first
+/// block along a whole edge, and a rod through that box's wall, which stay five bodies: nothing
+/// is joined, filled or left out. The bodies keep the mesh's name and colour, undo gives the mesh
+/// back, and a new name of a part past the first survives a cold reopen.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn reconstruct_makes_a_body_of_every_separate_part_of_a_mesh() {
+    use std::f64::consts::PI;
+    let block = |lo: [f64; 3], hi: [f64; 3]| solidcraft_kernel::box_solid(Vec3::from(lo), Vec3::from(hi)).unwrap();
+    let rod = |base: [f64; 3], axis: Vec3, r, h| solidcraft_kernel::cylinder(Vec3::from(base), axis, r, h).unwrap();
+    let mut cone = Session::default();
+    run(&mut cone, "solid.cone", json!({"base":[80,0,0],"axis":[1,2,3],"radius":10,"top_radius":5,"height":12,"operation":"new"}));
+    let cone = cone.model.state().bodies[0].body.clone();
+    let mut s = mesh_of_parts(&[
+        (block([0., 0., 0.], [40., 30., 20.]), false),
+        (rod([12., 15., 6.], Vec3::Z, 5., 8.), true),
+        (block([11., 14., 9.], [13., 16., 11.]), false),
+        (cone, false),
+        (block([40., 30., 0.], [50., 40., 20.]), false),
+        (rod([45., 35., 10.], Vec3::X, 3., 25.), false),
+    ]);
+    let tolerance = json!({"body":"Mesh","tolerance":"0.01 mm","method":"reconstruct"});
+    run(&mut s, "mesh.convert", tolerance);
+    // Name, volume, faces by kind: worked out from the shapes above.
+    let expected = [
+        ("Mesh", 40. * 30. * 20. - PI * 25. * 8., vec![("cylinder", 1), ("plane", 8)]),
+        ("Mesh (2)", 8., vec![("plane", 6)]),
+        ("Mesh (3)", PI * 12. / 3. * (100. + 50. + 25.), vec![("cone", 1), ("plane", 2)]),
+        ("Mesh (4)", 2000., vec![("plane", 6)]),
+        ("Mesh (5)", PI * 9. * 25., vec![("cylinder", 1), ("plane", 2)]),
+    ];
+    let check = |s: &Session, names: &[&str]| {
+        assert_no_errors(s);
+        assert_eq!(body_names(s), names);
+        for (body, (_, exact, kinds)) in s.model.state().bodies.iter().zip(&expected) {
+            assert!(!body.body.is_mesh());
+            assert!(body.body.validity().is_empty(), "{}", body.name);
+            assert_eq!(body.body.color(), Some([0.2, 0.5, 0.8]));
+            let m = solidcraft_kernel::measure(&body.body).unwrap();
+            let found: Vec<(&str, usize)> = m.merged.face_types.iter().map(|(kind, n)| (kind.as_str(), *n)).collect();
+            assert_eq!(&found, kinds, "{}", body.name);
+            assert!((m.volume - exact).abs() < 1e-3 * exact, "{}: volume {}, exactly {exact}", body.name, m.volume);
+        }
+    };
+    let names = expected.each_ref().map(|e| e.0);
+    check(&s, &names);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(body_names(&s), ["Mesh"]);
+    assert!(s.model.state().bodies[0].body.is_mesh());
+    run(&mut s, "edit.redo", json!({}));
+    check(&s, &names);
+    run(&mut s, "body.rename", json!({"body":"Mesh (3)","name":"Funnel"}));
+    let names = ["Mesh", "Mesh (2)", "Funnel", "Mesh (4)", "Mesh (5)"];
+    check(&s, &names);
+    let mut cold = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+    check(&cold, &names);
+    // A part past the first is a body like any other: a later feature finds its edges.
+    run(&mut cold, "solid.fillet", json!({"body":"Mesh (4)","edges":[[50,40,10]],"radius":2}));
+    assert_no_errors(&cold);
+}
+
+/// Two blocks converted beside their kept mesh: the mesh stays, and both solids are new bodies
+/// that stand where the mesh shows them, also after the mesh is moved and the design reopened.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn reconstruct_beside_a_kept_mesh_adds_a_body_for_every_part() {
+    let mut s = mesh_of_blocks(2);
+    let place = |s: &mut Session, x: f64| {
+        s.doc_mut().body_offsets.insert("Mesh".into(), solidcraft_doc::rigid(Vec3::new(x, 3., 0.), Vec3::ZERO, Vec3::Z, 0.));
+        s.refresh();
+    };
+    place(&mut s, 7.);
+    let convert = json!({"body":"Mesh","tolerance":"0.01 mm","method":"reconstruct","replace_source":false});
+    let made = run(&mut s, "mesh.convert", convert);
+    assert_eq!(made["created_bodies"], json!(["Mesh Solid", "Mesh Solid (2)"]));
+    let check = |s: &Session, x: f64| {
+        assert_no_errors(s);
+        assert_eq!(body_names(s), ["Mesh", "Mesh Solid", "Mesh Solid (2)"]);
+        assert!(s.model.state().body("Mesh").unwrap().body.is_mesh());
+        let world = s.world_state().unwrap();
+        for (name, from) in [("Mesh Solid", x), ("Mesh Solid (2)", x + 30.)] {
+            let body = world.bodies.iter().find(|b| b.definition_name() == name).unwrap();
+            let b = body.mesh().bounds();
+            for (found, exact) in [(b.min.x, from), (b.max.x, from + 10.), (b.min.y, 3.), (b.max.y, 13.), (b.min.z, 0.), (b.max.z, 10.)] {
+                assert!((found - exact).abs() < 1e-6, "{name}: {b:?}, from {from}");
+            }
+            let volume = solidcraft_kernel::measure(&body.body).unwrap().volume;
+            assert!((volume - 1000.).abs() < 1e-6, "{name}: volume {volume}");
+        }
+    };
+    check(&s, 7.);
+    place(&mut s, 19.);
+    check(&s, 19.);
+    check(&Session::new(Document::from_json(&s.doc.to_json()).unwrap()), 19.);
+
+    // A placement stored for a later part places it, and the mesh's is not added to it. Stored ones
+    // place bodies in a design with components.
+    run(&mut s, "component.create", json!({"name":"Beside"}));
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    s.doc_mut().body_offsets.insert("Mesh Solid (2)".into(), solidcraft_doc::rigid(Vec3::new(100., 0., 0.), Vec3::ZERO, Vec3::Z, 0.));
+    s.refresh();
+    assert_no_errors(&s);
+    let world = s.world_state().unwrap();
+    for (name, at) in [("Mesh Solid", [19., 3.]), ("Mesh Solid (2)", [130., 0.])] {
+        let b = world.bodies.iter().find(|b| b.definition_name() == name).unwrap().mesh().bounds();
+        assert!((b.min.x - at[0]).abs() < 1e-6 && (b.min.y - at[1]).abs() < 1e-6, "{name}: {b:?}");
+    }
+}
+
+/// #38132 review: in place of the mesh too, a placement stored for a later part places it alone. The
+/// mesh's was added to it, so the part stood 7 mm too far. The other parts lie where the mesh does.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn a_later_part_with_a_place_of_its_own_is_not_moved_by_the_meshs_too() {
+    let mut s = mesh_of_blocks(3);
+    // Stored placements place bodies in a design with components.
+    run(&mut s, "component.create", json!({"name":"Beside"}));
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    let at = |x: f64| solidcraft_doc::rigid(Vec3::new(x, 3., 0.), Vec3::ZERO, Vec3::Z, 0.);
+    s.doc_mut().body_offsets.insert("Mesh".into(), at(7.));
+    s.refresh();
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+    s.doc_mut().body_offsets.insert("Mesh (2)".into(), at(100.));
+    s.refresh();
+    for s in [&s, &Session::new(Document::from_json(&s.doc.to_json()).unwrap())] {
+        assert_no_errors(s);
+        let world = s.world_state().unwrap();
+        for (name, x) in [("Mesh", 7.), ("Mesh (2)", 130.), ("Mesh (3)", 67.)] {
+            let b = world.bodies.iter().find(|b| b.definition_name() == name).unwrap().mesh().bounds();
+            assert!((b.min.x - x).abs() < 1e-6 && (b.min.y - 3.).abs() < 1e-6, "{name}: {b:?}");
+        }
+    }
+}
+
+/// #38132 review: a solid of the Standard method that has a name of its own takes the mesh's
+/// placement into its geometry, until one is stored under that name. The solid was not built again
+/// for it, so both moved it: 27 mm instead of 20, until the design was opened again.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn a_standard_solid_follows_a_place_stored_for_it_later() {
+    let mut s = mesh_of_blocks(1);
+    run(&mut s, "component.create", json!({"name":"Beside"}));
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    let at = |x: f64| solidcraft_doc::rigid(Vec3::new(x, 3., 0.), Vec3::ZERO, Vec3::Z, 0.);
+    s.doc_mut().body_offsets.insert("Mesh".into(), at(7.));
+    s.refresh();
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"standard"}));
+    let id = s.doc.features.last().unwrap().id;
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names":["Lid"]}}));
+    let stands = |s: &Session, x: f64| {
+        for s in [s, &Session::new(Document::from_json(&s.doc.to_json()).unwrap())] {
+            assert_no_errors(s);
+            let world = s.world_state().unwrap();
+            let b = world.bodies.iter().find(|b| b.definition_name() == "Lid").unwrap().mesh().bounds();
+            assert!((b.min.x - x).abs() < 1e-6 && (b.min.y - 3.).abs() < 1e-6, "at {x}: {b:?}");
+        }
+    };
+    s.doc_mut().body_offsets.remove("Lid");
+    s.refresh();
+    stands(&s, 7.);
+    s.doc_mut().body_offsets.insert("Lid".into(), at(20.));
+    s.refresh();
+    stands(&s, 20.);
+}
+
+/// #38132 review: a part asks for a name another body has and gets a numbered one. The place it was
+/// moved to goes along under that name, and the other body keeps its own: the part stood at the mesh.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn a_part_that_asks_for_a_taken_name_stays_where_it_was_moved_to() {
+    let mut s = mesh_of_blocks(2);
+    run(&mut s, "component.create", json!({"name":"Beside"}));
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    run(&mut s, "solid.box", json!({"corner":[0,200,0],"length":10,"width":10,"height":10,"operation":"new_body","body_name":"X"}));
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+    let id = s.doc.features.last().unwrap().id;
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names":["A","B"]}}));
+    let at = |x: f64| solidcraft_doc::rigid(Vec3::new(x, 0., 0.), Vec3::ZERO, Vec3::Z, 0.);
+    s.doc_mut().body_offsets.insert("B".into(), at(500.));
+    s.doc_mut().body_offsets.insert("X".into(), at(-40.));
+    s.refresh();
+    let boxes = |s: &Session| -> Vec<_> {
+        let world = s.world_state().unwrap();
+        world.bodies.iter().map(|b| b.mesh().bounds()).map(|b| [b.min.x, b.min.y, b.max.x, b.max.y].map(|c| c.round())).collect()
+    };
+    let before = boxes(&s);
+    assert!(before.iter().any(|b| b[0] >= 500.) && before.iter().any(|b| b[0] == -40.), "{before:?}");
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names":["A","X"]}}));
+    assert_no_errors(&s);
+    let mut names = body_names(&s);
+    names.sort();
+    assert_eq!(names, ["A", "X", "X (2)"]);
+    assert_eq!(boxes(&s), before);
+    assert!(!s.doc.body_offsets.contains_key("B"), "the name given up keeps no place");
+}
+
+/// #38132 review: each part stands where it did whatever name an edit gives it, or gives another part.
+/// The first part's new name took the mesh's place along, which the parts with none of their own lie at;
+/// one asked for a name twice lost the second part's; a cleared name lost its own.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn parts_stand_where_they_did_whatever_names_an_edit_gives_them() {
+    let at = |x: f64| solidcraft_doc::rigid(Vec3::new(x, 3., 0.), Vec3::ZERO, Vec3::Z, 0.);
+    let edits = [
+        json!(["A", "Mesh (2)", "Mesh (3)"]),
+        json!(["Mesh (2)", "Mesh (2)", "Mesh (3)"]),
+        json!(["Mesh (3)", "Mesh (2)", "Mesh"]),
+        json!(["Mesh (2)", "Mesh", ""]),
+        json!(["A", "", "Mesh"]),
+    ];
+    for names in edits {
+        for suppressed in [false, true] {
+            let mut s = mesh_of_blocks(3);
+            run(&mut s, "component.create", json!({"name":"Beside"}));
+            run(&mut s, "component.activate", json!({"component":"root"}));
+            s.doc_mut().body_offsets.insert("Mesh".into(), at(7.));
+            s.refresh();
+            run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+            let id = s.doc.features.last().unwrap().id;
+            run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names":["Mesh","Mesh (2)","Mesh (3)"]}}));
+            s.doc_mut().body_offsets.insert("Mesh (2)".into(), at(100.));
+            s.refresh();
+            if suppressed {
+                run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": true}));
+            }
+            run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names": names}}));
+            if suppressed {
+                run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": false}));
+            }
+            for s in [&s, &Session::new(Document::from_json(&s.doc.to_json()).unwrap())] {
+                assert_no_errors(s);
+                let world = s.world_state().unwrap();
+                let state = s.model.state();
+                let parts = state.bodies.iter().filter(|b| b.feature == id).map(|b| &b.name);
+                let low = |name: &String| world.bodies.iter().find(|b| b.definition_name() == *name).unwrap().mesh().bounds().min.x.round();
+                assert_eq!(parts.map(low).collect::<Vec<_>>(), [7., 130., 67.], "{names}, suppressed {suppressed}: {:?}", body_names(s));
+            }
+        }
+    }
+}
+
+/// #38132 review: the file a mesh came from is called as one of its parts. That names no body, so the
+/// mesh renamed while the conversion is not built still takes its part along.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn a_file_called_as_a_part_does_not_keep_the_part_from_its_new_name() {
+    let mut s = mesh_of_blocks(2);
+    let import = s.doc.features.iter().find(|f| matches!(f.kind, FeatureKind::MeshImport { .. })).unwrap().id;
+    let Some(FeatureKind::MeshImport { file, .. }) = s.doc_mut().feature_mut(import).map(|f| &mut f.kind) else { panic!("the import") };
+    *file = "Mesh (2).stl".into();
+    s.refresh();
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+    let id = s.doc.features.last().unwrap().id;
+    for (part, material) in [("Mesh", "Steel"), ("Mesh (2)", "Aluminum")] {
+        run(&mut s, "material.assign", json!({"bodies":[part],"material":material}));
+    }
+    run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": true}));
+    run(&mut s, "body.rename", json!({"body":"Mesh","name":"Mesh (2)"}));
+    run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": false}));
+    assert_no_errors(&s);
+    let state = s.model.state();
+    let parts: Vec<&String> = state.bodies.iter().filter(|b| b.feature == id).map(|b| &b.name).collect();
+    let of = |part: &&String| s.doc.materials.get(*part).map(String::as_str);
+    assert_eq!(parts.iter().map(of).collect::<Vec<_>>(), [Some("Steel"), Some("Aluminum")], "{parts:?}");
+}
+
+/// #38132 review: the edit that adds a part is left to be evaluated later, and the command that
+/// evaluates it fails. The added part stays, with the first one's looks: it had none.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn a_part_added_by_a_deferred_edit_takes_its_looks_also_when_the_next_edit_fails() {
+    let mut s = mesh_of_blocks(2);
+    let three = mesh_of_blocks(3);
+    let import = |s: &Session| s.doc.features.iter().find(|f| matches!(f.kind, FeatureKind::MeshImport { .. })).cloned().unwrap();
+    run(&mut s, "solid.box", json!({"corner":[0,200,0],"length":10,"width":10,"height":10,"operation":"new_body","body_name":"X"}));
+    let other = s.doc.features.last().unwrap().id;
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+    run(&mut s, "material.assign", json!({"bodies":["Mesh"],"material":"Steel"}));
+    let FeatureKind::MeshImport { meshes, .. } = import(&three).kind else { panic!("the import of the mesh") };
+    let id = import(&s).id;
+    s.set_defer_edit_refreshes(true);
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"meshes": serde_json::to_value(&meshes).unwrap()}}));
+    s.set_defer_edit_refreshes(false);
+    assert!(s.execute("timeline.edit", &json!({"feature": other, "set": {"height": "0"}})).is_err());
+    assert!(body_names(&s).contains(&"Mesh (3)".to_string()), "{:?}", body_names(&s));
+    assert_eq!(s.doc.materials.get("Mesh (3)").map(String::as_str), Some("Steel"));
+}
+
+/// #38132 review: the name of a part is cleared while the conversion is not built. The part comes back
+/// under a name made for it, with the material and appearance it had: it took the first one's.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn a_part_whose_name_is_cleared_while_it_is_not_built_keeps_its_looks() {
+    let mut s = mesh_of_blocks(3);
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+    let id = s.doc.features.last().unwrap().id;
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names":["A","B","C"]}}));
+    for (part, material) in [("A", "Aluminum"), ("B", "Brass"), ("C", "Steel")] {
+        run(&mut s, "material.assign", json!({"bodies":[part],"material":material}));
+    }
+    run(&mut s, "appearance.assign", json!({"bodies":["B"],"color":"#ff0000","name":"red"}));
+    run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": true}));
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names":["A","",""]}}));
+    run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": false}));
+    assert_no_errors(&s);
+    let parts = body_names(&s);
+    assert_eq!(parts, ["A", "Mesh (2)", "Mesh (3)"]);
+    let of = |part: &String| s.doc.materials.get(part).map(String::as_str);
+    assert_eq!(parts.iter().map(of).collect::<Vec<_>>(), [Some("Aluminum"), Some("Brass"), Some("Steel")]);
+    assert_eq!(s.doc.appearances.bodies.get("Mesh (2)").map(|l| l.name.as_str()), Some("red"));
+    assert!(!s.doc.materials.contains_key("B") && !s.doc.materials.contains_key("C"), "the names given up keep nothing");
+}
+
+/// #38132 review: the mesh takes the name kept for its own second part while the conversion is not
+/// built. Each has what it had, under its new name: both lost it.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn a_mesh_renamed_to_the_name_of_its_own_part_leaves_both_their_looks() {
+    let mut s = mesh_of_blocks(2);
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+    let id = s.doc.features.last().unwrap().id;
+    let looks = [("Mesh", "Steel", "#ffffff", "white"), ("Mesh (2)", "Aluminum", "#ff0000", "red")];
+    for (part, material, color, look) in looks {
+        run(&mut s, "material.assign", json!({"bodies":[part],"material":material}));
+        run(&mut s, "appearance.assign", json!({"bodies":[part],"color":color,"name":look}));
+    }
+    let of = |s: &Session, part: &str| (s.doc.materials.get(part).cloned(), s.doc.appearances.bodies.get(part).map(|l| l.name.clone()));
+    let before = ["Mesh", "Mesh (2)"].map(|part| of(&s, part));
+    run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": true}));
+    run(&mut s, "body.rename", json!({"body":"Mesh","name":"Mesh (2)"}));
+    assert_eq!(of(&s, "Mesh (2)"), before[0], "the mesh's own");
+    run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": false}));
+    assert_no_errors(&s);
+    let parts: Vec<String> = s.model.state().bodies.iter().filter(|b| b.feature == id).map(|b| b.name.clone()).collect();
+    assert_eq!(parts.iter().map(|part| of(&s, part)).collect::<Vec<_>>(), before, "{parts:?}");
+}
+
+/// #38132 review: a configuration that builds the conversion decides what its parts are made of and
+/// look like where it has a column for them, also where its cell is the default: such a part takes
+/// nothing from the first one, and a part without a column does.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn a_configuration_that_builds_the_conversion_keeps_its_parts_default_looks() {
+    let mut s = mesh_of_blocks(3);
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+    let feature = s.doc.features.last().unwrap().clone();
+    let part = "Mesh (2)";
+    run(&mut s, "config.configure", json!({"features":[feature.name.clone()],"materials":[part],"appearances":[part]}));
+    let suppress = format!("suppress:{}", feature.name);
+    let (material, look) = (format!("material:{part}"), format!("appearance:{part}"));
+    let default = s.doc.config_current(&solidcraft_doc::config::Column::Material(part.into())).unwrap();
+    for (row, off) in [("Without", true), ("With", false)] {
+        run(&mut s, "config.row", json!({"name":row,"values":{suppress.clone():off,material.clone():default,look.clone():""}}));
+    }
+    run(&mut s, "config.activate", json!({"row":"Without"}));
+    assert_eq!(body_names(&s), ["Mesh"]);
+    // Without their names the parts are new ones when they are built, not those made before.
+    s.doc_mut().feature_mut(feature.id).unwrap().body_names = vec!["Mesh".into(), String::new(), String::new()];
+    s.refresh();
+    run(&mut s, "material.assign", json!({"bodies":["Mesh"],"material":"Steel"}));
+    run(&mut s, "appearance.assign", json!({"bodies":["Mesh"],"color":"#ffffff","name":"white"}));
+    run(&mut s, "config.activate", json!({"row":"With"}));
+    assert_no_errors(&s);
+    assert_eq!(body_names(&s), ["Mesh", "Mesh (2)", "Mesh (3)"]);
+    let found: Vec<_> =
+        ["Mesh (2)", "Mesh (3)"].map(|b| (s.doc.materials.get(b).cloned(), s.doc.appearances.bodies.get(b).map(|l| l.name.clone()))).into();
+    assert_eq!(found, [(None, None), (Some("Steel".into()), Some("white".into()))]);
+}
+
+/// #36008: a part that cannot be rebuilt refuses the whole conversion, naming the part and where
+/// it stands, and the design stays as it was: a part left out would be lost without a word. The
+/// second part here is two blocks made one surface by a tunnel between them, turned into each
+/// other round the edge they share.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn reconstruct_names_the_part_it_cannot_rebuild_and_changes_nothing() {
+    let good = mesh_of_parts(&[(solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 10., 10.)).unwrap(), false)]);
+    let FeatureKind::MeshImport { meshes, .. } = &good.doc.features[0].kind else { panic!("mesh") };
+    let (mut positions, mut triangles) = (meshes[0].positions.to_vec(), meshes[0].triangles.to_vec());
+    // Two upright blocks on the outlines `a` and `b`, which share their first corner.
+    let (a, b) = ([[0., 0.], [10., 0.], [10., 10.], [0., 10.]], [[0., 0.], [7., 7.], [0., 14.], [-7., 7.]]);
+    let mut walls = Vec::new();
+    for outline in [a, b] {
+        let from = (positions.len() / 3) as u32;
+        for z in [0., 10.] {
+            positions.extend(outline.iter().flat_map(|[x, y]| [x + 100., *y, z]));
+        }
+        let v = |k: u32, top: u32| from + k % 4 + 4 * top;
+        triangles.extend([v(0, 0), v(2, 0), v(1, 0), v(0, 0), v(3, 0), v(2, 0), v(0, 1), v(1, 1), v(2, 1), v(0, 1), v(2, 1), v(3, 1)]);
+        for k in 0..4 {
+            let lower = [v(k, 0), v(k + 1, 0), v(k + 1, 1)];
+            // The wall away from the shared edge opens into the tunnel.
+            if k == 1 {
+                walls.push(lower)
+            } else {
+                triangles.extend(lower)
+            }
+            triangles.extend([v(k, 0), v(k + 1, 1), v(k, 1)]);
+        }
+    }
+    // The tunnel's three sides, from the first opening round to the second.
+    let [[a0, a1, a2], [b0, b1, b2]] = walls[..] else { panic!("two openings") };
+    let (from, to) = ([a0, a1, a2], [b0, b2, b1]);
+    for k in 0..3 {
+        let next = (k + 1) % 3;
+        triangles.extend([from[k], from[next], to[next], from[k], to[next], to[k]]);
+    }
+    let mut s = mesh_named("Mesh", positions, triangles);
+    let before = s.doc.to_json();
+    let error = s.execute("mesh.convert", &json!({"body":"Mesh","method":"reconstruct"})).unwrap_err().to_string();
+    assert!(error.contains("part 2 of 2, around (101.5, 7.0, 5.0) mm: "), "{error}");
+    assert_eq!(s.doc.to_json(), before);
+    assert!(s.model.state().body("Mesh").unwrap().body.is_mesh());
+}
+
+/// #36008: every part stands where the mesh showed it. A mesh moved into its component the older
+/// way is shown through an offset saved under its name: the first part keeps that name and its
+/// offset, the others take the offset into their shape, and moving the offset moves them all.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn the_parts_of_a_moved_mesh_stand_where_the_mesh_was_shown() {
+    let mut s = mesh_of_blocks(2);
+    for by in [5., 9.] {
+        s.doc_mut().body_offsets.insert("Mesh".into(), solidcraft_doc::rigid(Vec3::new(0., 0., by), Vec3::ZERO, Vec3::Z, 0.));
+        s.refresh();
+        if by == 5. {
+            run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+        }
+        assert_no_errors(&s);
+        let state = s.model.state();
+        let lowest: Vec<_> = state
+            .bodies
+            .iter()
+            .map(|b| {
+                let min = solidcraft_kernel::measure(&b.body).unwrap().bbox.min;
+                let shown = s.doc.model_body_offset(b).map_or(0., |m| m[3][2]);
+                (b.name.as_str(), (min.x * 1e6).round() / 1e6, ((min.z + shown) * 1e6).round() / 1e6)
+            })
+            .collect();
+        assert_eq!(lowest, [("Mesh", 0., by), ("Mesh (2)", 30., by)]);
+    }
+}
+
+/// #36008: blocks that stand wall to wall, each side of the shared wall written for both, are bodies of
+/// their own. Such a mesh was refused as "2 separate bodies", which says nothing of what is wrong with it.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn the_parts_of_a_mesh_that_share_a_whole_wall_are_a_body_each() {
+    let block = |x: f64, length: f64| (solidcraft_kernel::box_solid(Vec3::new(x, 0., 0.), Vec3::new(x + length, 30., 20.)).unwrap(), false);
+    let mut s = mesh_of_parts(&[block(0., 40.), block(40., 25.), block(65., 10.)]);
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","tolerance":"0.01 mm","method":"reconstruct"}));
+    assert_no_errors(&s);
+    let state = s.model.state();
+    let made = state.bodies.iter().map(|b| {
+        let of = solidcraft_kernel::measure(&b.body).unwrap();
+        assert!(!b.body.is_mesh() && b.body.validity().is_empty(), "{}", b.name);
+        (b.name.as_str(), of.volume.round(), of.merged.face_types.get("plane").copied())
+    });
+    assert_eq!(made.collect::<Vec<_>>(), [("Mesh", 24_000., Some(6)), ("Mesh (2)", 15_000., Some(6)), ("Mesh (3)", 6_000., Some(6))]);
+}
+
+/// #36008: every part is made of what the mesh was, as the pieces of a split body are (#30359):
+/// the physical material and the appearance given to the mesh go to each of them. Left with the
+/// first alone, the others would be weighed as the default material. Undo takes them back.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn the_parts_of_a_mesh_take_its_material_and_appearance() {
+    let mut s = mesh_of_blocks(3);
+    run(&mut s, "material.assign", json!({"bodies":["Mesh"],"material":"Steel"}));
+    run(&mut s, "appearance.assign", json!({"bodies":["Mesh"],"color":"#ffffff","name":"white"}));
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+    assert_no_errors(&s);
+    let look = s.doc.appearances.bodies.get("Mesh").cloned();
+    assert_eq!(look.as_ref().map(|l| l.name.as_str()), Some("white"));
+    let parts = body_names(&s);
+    assert_eq!(parts, ["Mesh", "Mesh (2)", "Mesh (3)"]);
+    for part in &parts {
+        assert_eq!(s.doc.materials.get(part).map(String::as_str), Some("Steel"), "{part}");
+        assert_eq!(s.doc.appearances.bodies.get(part), look.as_ref(), "{part}");
+    }
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.materials.keys().collect::<Vec<_>>(), ["Mesh"]);
+    assert_eq!(s.doc.appearances.bodies.keys().collect::<Vec<_>>(), ["Mesh"]);
+}
+
+/// #36008: a conversion changed to Reconstruct by an edit tells the parts apart only then, and the
+/// new bodies take the material and the appearance the one body had, as they do in a first
+/// conversion. A look given to one of the parts afterwards stays through a later edit.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn the_parts_an_edit_tells_apart_take_the_bodys_material_and_appearance() {
+    let mut s = mesh_of_blocks(3);
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"standard"}));
+    let id = s.doc.features.last().unwrap().id;
+    run(&mut s, "material.assign", json!({"bodies":["Mesh"],"material":"Steel"}));
+    run(&mut s, "appearance.assign", json!({"bodies":["Mesh"],"color":"#ffffff","name":"white"}));
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"method":"reconstruct"}}));
+    assert_no_errors(&s);
+    let parts = body_names(&s);
+    assert_eq!(parts, ["Mesh", "Mesh (2)", "Mesh (3)"]);
+    let names = |s: &Session| -> Vec<_> { parts.iter().map(|p| s.doc.appearances.bodies.get(p).map(|l| l.name.clone())).collect() };
+    assert_eq!(names(&s), vec![Some("white".to_string()); 3]);
+    for part in &parts {
+        assert_eq!(s.doc.materials.get(part).map(String::as_str), Some("Steel"), "{part}");
+    }
+    run(&mut s, "appearance.assign", json!({"bodies":["Mesh (2)"],"color":"#ff0000","name":"red"}));
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"tolerance":"0.02 mm"}}));
+    assert_no_errors(&s);
+    assert_eq!(names(&s), ["white", "red", "white"].map(|n| Some(n.to_string())));
+}
+
+/// #38132 review: a conversion changed to Reconstruct while it is suppressed makes its parts only when
+/// it is built again, and they take the material and the appearance then, whether it was suppressed
+/// or the history was rolled back before it. A material a part has of its own stays when the
+/// conversion is suppressed and built again.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn the_parts_a_suppressed_conversion_makes_later_take_the_bodys_material() {
+    for rolled_back in [false, true] {
+        let mut s = mesh_of_blocks(3);
+        run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"standard"}));
+        let id = s.doc.features.last().unwrap().id;
+        run(&mut s, "material.assign", json!({"bodies":["Mesh"],"material":"Steel"}));
+        run(&mut s, "appearance.assign", json!({"bodies":["Mesh"],"color":"#ffffff","name":"white"}));
+        let build = |s: &mut Session, on: bool| {
+            if rolled_back {
+                let at = if on { json!("end") } else { json!(s.doc.features.len() - 1) };
+                run(s, "timeline.rollback", json!({"position": at}));
+            } else {
+                run(s, "timeline.suppress", json!({"feature": id, "suppressed": !on}));
+            }
+        };
+        build(&mut s, false);
+        run(&mut s, "timeline.edit", json!({"feature": id, "set": {"method":"reconstruct"}}));
+        build(&mut s, true);
+        assert_no_errors(&s);
+        let parts = body_names(&s);
+        assert_eq!(parts, ["Mesh", "Mesh (2)", "Mesh (3)"]);
+        for part in &parts {
+            assert_eq!(s.doc.materials.get(part).map(String::as_str), Some("Steel"), "{part}, rolled back: {rolled_back}");
+            assert_eq!(s.doc.appearances.bodies.get(part).map(|l| l.name.as_str()), Some("white"), "{part}");
+        }
+        run(&mut s, "material.assign", json!({"bodies":["Mesh (2)"],"material":"Aluminum"}));
+        let own = s.doc.materials.get("Mesh (2)").cloned();
+        assert!(own.is_some() && own.as_deref() != Some("Steel"));
+        build(&mut s, false);
+        build(&mut s, true);
+        assert_eq!(s.doc.materials.get("Mesh (2)"), own.as_ref(), "rolled back: {rolled_back}");
+        assert_eq!(s.doc.materials.get("Mesh (3)").map(String::as_str), Some("Steel"));
+    }
+}
+
+/// #38132 review: names given to a suppressed conversion for parts it never made are no sign that it
+/// made them: the parts take the mesh's material and appearance.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn the_parts_named_while_the_conversion_is_suppressed_take_the_bodys_material() {
+    let mut s = mesh_of_blocks(3);
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"standard"}));
+    let id = s.doc.features.last().unwrap().id;
+    run(&mut s, "material.assign", json!({"bodies":["Mesh"],"material":"Steel"}));
+    run(&mut s, "appearance.assign", json!({"bodies":["Mesh"],"color":"#ffffff","name":"white"}));
+    run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": true}));
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"method":"reconstruct","body_names":["Mesh","B","C"]}}));
+    run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": false}));
+    assert_no_errors(&s);
+    assert_eq!(body_names(&s), ["Mesh", "B", "C"]);
+    for part in ["Mesh", "B", "C"] {
+        assert_eq!(s.doc.materials.get(part).map(String::as_str), Some("Steel"), "{part}");
+        assert_eq!(s.doc.appearances.bodies.get(part).map(|l| l.name.as_str()), Some("white"), "{part}");
+    }
+}
+
+/// #38132 review: a name given to a suppressed conversion that another body already has gives that
+/// body neither the mesh's material nor its appearance.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn a_part_named_as_another_body_while_suppressed_leaves_that_body_alone() {
+    let mut s = mesh_of_blocks(2);
+    run(&mut s, "solid.box", json!({"length":5,"width":5,"height":5,"corner":[0,50,0],"body_name":"B","operation":"new"}));
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+    let id = s.doc.features.last().unwrap().id;
+    run(&mut s, "material.assign", json!({"bodies":["Mesh"],"material":"Steel"}));
+    run(&mut s, "appearance.assign", json!({"bodies":["Mesh"],"color":"#ffffff","name":"white"}));
+    run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": true}));
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names":["Mesh","B"]}}));
+    assert_eq!((s.doc.materials.get("B"), s.doc.appearances.bodies.get("B").map(|l| &l.name)), (None, None));
+    assert_eq!(s.doc.materials.get("Mesh").map(String::as_str), Some("Steel"));
+}
+
+/// #38132 review: a part of a suppressed conversion takes nothing from another body whose name it was
+/// first given, and a name it gives up keeps nothing for a body renamed to it later.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn a_part_renamed_while_suppressed_takes_and_leaves_no_looks() {
+    let mut s = mesh_of_blocks(2);
+    for (name, y) in [("B", 50), ("D", 80)] {
+        run(&mut s, "solid.box", json!({"length":5,"width":5,"height":5,"corner":[0,y,0],"body_name":name,"operation":"new"}));
+    }
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+    let id = s.doc.features.last().unwrap().id;
+    for (body, material, color, look) in [("Mesh", "Steel", "#ffffff", "white"), ("B", "Aluminum", "#ff0000", "red")] {
+        run(&mut s, "material.assign", json!({"bodies":[body],"material":material}));
+        run(&mut s, "appearance.assign", json!({"bodies":[body],"color":color,"name":look}));
+    }
+    run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": true}));
+    let of = |s: &Session, part: &str| (s.doc.materials.get(part).cloned(), s.doc.appearances.bodies.get(part).map(|l| l.name.clone()));
+    let mesh = of(&s, "Mesh");
+    assert_eq!(mesh, (Some("Steel".to_string()), Some("white".to_string())));
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names":["Mesh","B"]}}));
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names":["Mesh","C"]}}));
+    assert_eq!(of(&s, "C"), mesh, "the mesh's, not B's");
+    assert_eq!(of(&s, "B"), (Some("Aluminum".to_string()), Some("red".to_string())), "B keeps its own");
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names":["Mesh","E"]}}));
+    assert_eq!(of(&s, "E"), mesh);
+    run(&mut s, "body.rename", json!({"body":"D","name":"C"}));
+    assert_eq!(of(&s, "C"), (None, None), "D was never of the mesh");
+}
+
+/// #38132 review: one edit that mends a conversion that failed and gives its parts new names leaves
+/// each part what it had under its old name, and a name given up keeps nothing.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn the_parts_renamed_by_the_edit_that_mends_the_conversion_keep_their_looks() {
+    let mut s = mesh_of_blocks(3);
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+    let id = s.doc.features.last().unwrap().id;
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names":["A","B","E"]}}));
+    for (part, material, color, name) in [("A", "Steel", "#ffffff", "white"), ("B", "Aluminum", "#ff0000", "red")] {
+        run(&mut s, "material.assign", json!({"bodies":[part],"material":material}));
+        run(&mut s, "appearance.assign", json!({"bodies":[part],"color":color,"name":name}));
+    }
+    let of = |s: &Session, part: &str| (s.doc.materials.get(part).cloned(), s.doc.appearances.bodies.get(part).map(|l| l.name.clone()));
+    let before = ["A", "B", "E"].map(|part| of(&s, part));
+    assert!(before[0] != before[1] && before[1] != before[2]);
+    let Some(solidcraft_doc::FeatureKind::MeshConvert { tolerance, .. }) = s.doc_mut().feature_mut(id).map(|f| &mut f.kind) else { panic!() };
+    *tolerance = "0 mm".into();
+    s.refresh();
+    assert!(s.model.result(id).unwrap().error.is_some(), "no tolerance, no conversion");
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"tolerance":"0.01 mm","body_names":["C","D","F"]}}));
+    assert_no_errors(&s);
+    assert_eq!(body_names(&s), ["C", "D", "F"]);
+    assert_eq!(["C", "D", "F"].map(|part| of(&s, part)), before, "F had none as E and has none");
+    assert_eq!((of(&s, "A"), of(&s, "B")), ((None, None), (None, None)));
+}
+
+/// #38132 review: an edit that only mends a conversion gives its parts nothing: one that had neither a
+/// material nor an appearance before has none after.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn a_conversion_mended_under_its_names_leaves_a_bare_part_bare() {
+    let mut s = mesh_of_blocks(2);
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+    let id = s.doc.features.last().unwrap().id;
+    run(&mut s, "material.assign", json!({"bodies":["Mesh"],"material":"Steel"}));
+    let Some(solidcraft_doc::FeatureKind::MeshConvert { tolerance, .. }) = s.doc_mut().feature_mut(id).map(|f| &mut f.kind) else { panic!() };
+    *tolerance = "0 mm".into();
+    s.refresh();
+    assert!(s.model.result(id).unwrap().error.is_some(), "no tolerance, no conversion");
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"tolerance":"0.01 mm"}}));
+    assert_no_errors(&s);
+    assert_eq!(body_names(&s), ["Mesh", "Mesh (2)"]);
+    assert_eq!(s.doc.materials.get("Mesh").map(String::as_str), Some("Steel"));
+    assert_eq!(s.doc.materials.get("Mesh (2)"), None);
+}
+
+/// #38132 review: a part that had the converted mesh's own name keeps what it has when the edit that
+/// mends the conversion renames it. The import keeps that name too, but no other body has it.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn a_part_with_the_meshs_name_keeps_its_material_when_mended_and_renamed() {
+    let mut s = mesh_of_blocks(2);
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+    let id = s.doc.features.last().unwrap().id;
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names":["A","Mesh"]}}));
+    for (part, material) in [("A", "Steel"), ("Mesh", "Aluminum")] {
+        run(&mut s, "material.assign", json!({"bodies":[part],"material":material}));
+    }
+    let Some(solidcraft_doc::FeatureKind::MeshConvert { tolerance, .. }) = s.doc_mut().feature_mut(id).map(|f| &mut f.kind) else { panic!() };
+    *tolerance = "0 mm".into();
+    s.refresh();
+    assert!(s.model.result(id).unwrap().error.is_some(), "no tolerance, no conversion");
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"tolerance":"0.01 mm","body_names":["C","D"]}}));
+    assert_no_errors(&s);
+    assert_eq!(body_names(&s), ["C", "D"]);
+    assert_eq!(["C", "D"].map(|part| s.doc.materials.get(part).map(String::as_str)), [Some("Steel"), Some("Aluminum")]);
+}
+
+/// #38132 review: where an edit moves the first part's name to another and tells one more part apart,
+/// the added part takes what the first one has after the edit, not what its new name stood for before.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn an_added_part_takes_what_the_renamed_first_part_keeps() {
+    let mut s = mesh_of_blocks(2);
+    let mut grown = mesh_of_blocks(3).doc.features[0].kind.clone();
+    let FeatureKind::MeshImport { meshes, .. } = &mut grown else { panic!() };
+    meshes[0].name = "Grown".into();
+    s.doc_mut().add_feature(grown, None).unwrap();
+    s.refresh();
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+    let id = s.doc.features.last().unwrap().id;
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names":["A","B"]}}));
+    for (part, material) in [("A", "Steel"), ("B", "Aluminum")] {
+        run(&mut s, "material.assign", json!({"bodies":[part],"material":material}));
+    }
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body":"Grown","body_names":["B","C","D"]}}));
+    assert_no_errors(&s);
+    let of = |part: &str| s.doc.materials.get(part).map(String::as_str);
+    assert_eq!(["B", "C", "D"].map(of), [Some("Steel"), Some("Aluminum"), Some("Steel")]);
+}
+
+/// #38132 review: a part an edit adds is new also where it gets the name another one had: that one
+/// takes its material along, and the added part takes the first one's.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn a_part_added_under_the_name_of_another_takes_the_first_ones_material() {
+    let mut s = mesh_of_blocks(2);
+    let mut grown = mesh_of_blocks(3).doc.features[0].kind.clone();
+    let FeatureKind::MeshImport { meshes, .. } = &mut grown else { panic!() };
+    meshes[0].name = "Grown".into();
+    s.doc_mut().add_feature(grown, None).unwrap();
+    s.refresh();
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+    let id = s.doc.features.last().unwrap().id;
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names":["A","B"]}}));
+    for (part, material) in [("A", "Steel"), ("B", "Aluminum")] {
+        run(&mut s, "material.assign", json!({"bodies":[part],"material":material}));
+    }
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body":"Grown","body_names":["C","A","B"]}}));
+    assert_no_errors(&s);
+    let of = |part: &str| s.doc.materials.get(part).map(String::as_str);
+    assert_eq!(["C", "A", "B"].map(of), [Some("Steel"), Some("Aluminum"), Some("Steel")]);
+}
+
+/// #38132 review: an added part that gets the converted mesh's own name takes the first one's material,
+/// not the mesh's that is still kept under the name.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn a_part_added_under_the_meshs_name_takes_the_first_ones_material() {
+    let mut s = mesh_of_blocks(2);
+    run(&mut s, "material.assign", json!({"bodies":["Mesh"],"material":"Steel"}));
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"standard"}));
+    let id = s.doc.features.last().unwrap().id;
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names":["A"]}}));
+    run(&mut s, "material.assign", json!({"bodies":["A"],"material":"Aluminum"}));
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"method":"reconstruct","body_names":["A","Mesh"]}}));
+    assert_no_errors(&s);
+    let of = |part: &str| s.doc.materials.get(part).map(String::as_str);
+    assert_eq!(["A", "Mesh"].map(of), [Some("Aluminum"), Some("Aluminum")], "{:?}", body_names(&s));
+}
+
+/// #38132 review: a name asked for twice while the conversion is suppressed stays the first part's, with
+/// its material; two names exchanged still take theirs along.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn a_name_given_twice_while_suppressed_keeps_the_first_parts_material() {
+    for (names, want) in
+        [(["A", "B", "B"], [Some("Steel"), Some("Aluminum"), None]), (["A", "C", "B"], [Some("Steel"), Some("Aluminum"), Some("Brass")])]
+    {
+        let mut s = mesh_of_blocks(3);
+        run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+        let id = s.doc.features.last().unwrap().id;
+        run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names":["A","B","C"]}}));
+        for (part, material) in [("A", "Steel"), ("B", "Aluminum"), ("C", "Brass")] {
+            run(&mut s, "material.assign", json!({"bodies":[part],"material":material}));
+        }
+        run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": true}));
+        run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names": names}}));
+        for (name, want) in names.iter().zip(want).filter(|(_, want)| want.is_some()) {
+            assert_eq!(s.doc.materials.get(*name).map(String::as_str), want, "{names:?}: {name}");
+        }
+    }
+}
+
+/// #38132 review: a body that takes the name of a part whose conversion is suppressed stays where it is:
+/// the place that part was moved to is not the body's.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn a_body_named_as_a_moved_part_while_suppressed_stays_where_it_is() {
+    let mut s = mesh_of_blocks(2);
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [50, 0, 0], "body_name": "Block"}));
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+    let id = s.doc.features.last().unwrap().id;
+    let away = solidcraft_doc::rigid(Vec3::new(0.0, 30.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0);
+    s.doc_mut().body_offsets.insert("Mesh (2)".into(), away);
+    s.refresh();
+    run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": true}));
+    let place = |s: &Session, name: &str| s.world_state().unwrap().body(name).unwrap().mesh().bounds();
+    let before = place(&s, "Block");
+    run(&mut s, "body.rename", json!({"body":"Block","name":"Mesh (2)"}));
+    assert!(!s.doc.body_offsets.contains_key("Mesh (2)"), "the part's place is left to the body");
+    assert_eq!(format!("{:?}", place(&s, "Mesh (2)")), format!("{before:?}"));
+}
+
+/// #38132 review: two parts that exchange names in the History stay where they are, one of them
+/// moved away in a design of an earlier version.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn parts_that_exchange_names_stay_where_they_are() {
+    let mut s = mesh_of_blocks(2);
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct","replace_source":false}));
+    let id = s.doc.features.last().unwrap().id;
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names":["A","B"]}}));
+    let away = solidcraft_doc::rigid(Vec3::new(0.0, 30.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0);
+    s.doc_mut().body_offsets.insert("B".into(), away);
+    s.refresh();
+    let place = |s: &Session, name: &str| format!("{:?}", s.world_state().unwrap().body(name).unwrap().mesh().bounds());
+    let before = [place(&s, "A"), place(&s, "B")];
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names":["B","A"]}}));
+    assert_no_errors(&s);
+    assert_eq!([place(&s, "B"), place(&s, "A")], before);
+}
+
+/// #38132 review: a suppressed conversion beside its kept mesh is given a name for its second part
+/// that the first one's default takes. Built again, the part gets another name, and its material
+/// with it; nothing stays under the name it asked for.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn a_part_built_under_another_name_than_it_asked_for_keeps_its_material() {
+    let mut s = mesh_of_blocks(2);
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct","replace_source":false}));
+    let id = s.doc.features.last().unwrap().id;
+    let made = |s: &Session| -> Vec<String> { s.model.state().bodies.iter().filter(|b| b.feature == id).map(|b| b.name.clone()).collect() };
+    let parts = made(&s);
+    assert_eq!(parts, ["Mesh Solid", "Mesh Solid (2)"]);
+    for (part, material) in parts.iter().zip(["Steel", "Aluminum"]) {
+        run(&mut s, "material.assign", json!({"bodies":[part],"material":material}));
+    }
+    run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": true}));
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names":["A","Mesh Solid"]}}));
+    run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": false}));
+    assert_no_errors(&s);
+    let parts = made(&s);
+    let of = |part: &String| s.doc.materials.get(part).map(String::as_str);
+    assert_eq!(parts.iter().map(of).collect::<Vec<_>>(), [Some("Steel"), Some("Aluminum")], "{parts:?}: {:?}", s.doc.materials);
+    let kept: Vec<&String> = s.doc.materials.keys().filter(|name| !parts.contains(name) && *name != "Mesh").collect();
+    assert!(kept.is_empty(), "a material is left under {kept:?}");
+}
+
+/// #38132 review: an edit that gives the parts other names moves nothing between them: each keeps
+/// the material and appearance it had under the name before.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn the_parts_an_edit_renames_keep_their_own_material_and_appearance() {
+    let mut s = mesh_of_blocks(3);
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+    let id = s.doc.features.last().unwrap().id;
+    for (part, material, color, name) in [("Mesh", "Steel", "#ffffff", "white"), ("Mesh (2)", "Aluminum", "#ff0000", "red")] {
+        run(&mut s, "material.assign", json!({"bodies":[part],"material":material}));
+        run(&mut s, "appearance.assign", json!({"bodies":[part],"color":color,"name":name}));
+    }
+    let of = |s: &Session, part: &str| (s.doc.materials.get(part).cloned(), s.doc.appearances.bodies.get(part).map(|l| l.name.clone()));
+    let before = ["Mesh", "Mesh (2)", "Mesh (3)"].map(|part| of(&s, part));
+    assert_ne!(before[0], before[1]);
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names":["A","B","C"]}}));
+    assert_no_errors(&s);
+    assert_eq!(body_names(&s), ["A", "B", "C"]);
+    assert_eq!(["A", "B", "C"].map(|part| of(&s, part)), before);
+}
+
+/// #38132 review: a part keeps the material it has now when it gets a former name back. What was kept
+/// under that name is gone with it.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn a_part_that_gets_a_former_name_back_keeps_what_it_has_now() {
+    let mut s = mesh_of_blocks(2);
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+    let id = s.doc.features.last().unwrap().id;
+    let named = |s: &mut Session, name: &str| run(s, "timeline.edit", json!({"feature": id, "set": {"body_names":["Mesh",name]}}));
+    let of = |s: &Session, part: &str| (s.doc.materials.get(part).cloned(), s.doc.appearances.bodies.get(part).map(|l| l.name.clone()));
+    let looks = |s: &mut Session, part: &str, material: &str, color: &str, look: &str| {
+        run(s, "material.assign", json!({"bodies":[part],"material":material}));
+        run(s, "appearance.assign", json!({"bodies":[part],"color":color,"name":look}));
+        (Some(material.to_string()), Some(look.to_string()))
+    };
+    named(&mut s, "B");
+    let first = looks(&mut s, "B", "Steel", "#ffffff", "white");
+    named(&mut s, "C");
+    assert_eq!((of(&s, "C"), of(&s, "B")), (first, (None, None)), "the look goes with the part");
+    let second = looks(&mut s, "C", "Aluminum", "#ff0000", "red");
+    named(&mut s, "B");
+    assert_no_errors(&s);
+    assert_eq!((of(&s, "B"), of(&s, "C")), (second, (None, None)));
+}
+
+/// #38132 review: a part that gets the mesh's name back, the first one or another, keeps what it has
+/// now. Steel and white, kept under that name since it was the first part's, came back with it.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn a_part_that_gets_the_name_of_the_mesh_back_keeps_what_it_has_now() {
+    for names in [["Mesh", "B"], ["A", "Mesh"]] {
+        let mut s = mesh_of_blocks(2);
+        run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+        let id = s.doc.features.last().unwrap().id;
+        let of = |s: &Session, part: &str| (s.doc.materials.get(part).cloned(), s.doc.appearances.bodies.get(part).map(|l| l.name.clone()));
+        let looks = |s: &mut Session, part: &str, material: &str, color: &str, look: &str| {
+            run(s, "material.assign", json!({"bodies":[part],"material":material}));
+            run(s, "appearance.assign", json!({"bodies":[part],"color":color,"name":look}));
+        };
+        looks(&mut s, "Mesh", "Steel", "#ffffff", "white");
+        run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names":["A","B"]}}));
+        looks(&mut s, "A", "Aluminum", "#ff0000", "red");
+        looks(&mut s, "B", "Brass", "#00ff00", "green");
+        let before = ["A", "B"].map(|part| of(&s, part));
+        assert_ne!(before[0], before[1]);
+        run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names": names}}));
+        assert_no_errors(&s);
+        assert_eq!(body_names(&s), names);
+        assert_eq!(names.map(|part| of(&s, part)), before, "{names:?}");
+    }
+}
+
+/// #38132 review: the mesh goes when it is converted, so a part past the first can have its name, where
+/// it lies as before also on a moved mesh. The parts without a name of their own are numbered after it.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn a_part_past_the_first_can_have_the_name_of_the_mesh() {
+    let mut s = mesh_of_blocks(3);
+    // Stored placements place bodies in a design with components.
+    run(&mut s, "component.create", json!({"name":"Beside"}));
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    s.doc_mut().body_offsets.insert("Mesh".into(), solidcraft_doc::rigid(Vec3::new(7., 3., 0.), Vec3::ZERO, Vec3::Z, 0.));
+    s.refresh();
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+    let id = s.doc.features.last().unwrap().id;
+    let boxes = |s: &Session| -> Vec<[f64; 6]> {
+        let bounds = |b: &solidcraft_doc::ModelBody| b.mesh().bounds();
+        let world = s.world_state().unwrap();
+        world.bodies.iter().map(bounds).map(|b| [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z].map(f64::round)).collect()
+    };
+    let before = boxes(&s);
+    assert_eq!(before, [0., 30., 60.].map(|x| [7. + x, 3., 0., 17. + x, 13., 10.]));
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names":["Lid","","Mesh"]}}));
+    assert_no_errors(&s);
+    assert_eq!(body_names(&s), ["Lid", "Mesh (2)", "Mesh"]);
+    assert_eq!(boxes(&s), before, "every part stays where the mesh is");
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names":["Mesh","","Mesh"]}}));
+    assert_eq!(body_names(&s), ["Mesh", "Mesh (2)", "Mesh (3)"], "the first part has it here");
+}
+
+/// #38132 review: a body that takes the name of a part that is not built now has its own looks, and
+/// keeps them as the mesh gets a new name. The part, built again, is made of what the mesh is.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn a_body_with_the_name_of_a_part_not_built_keeps_its_own_looks() {
+    for own in [true, false] {
+        let mut s = mesh_of_blocks(2);
+        run(&mut s, "solid.box", json!({"length":5,"width":5,"height":5,"corner":[0,50,0],"body_name":"Box","operation":"new"}));
+        run(&mut s, "material.assign", json!({"bodies":["Mesh"],"material":"Steel"}));
+        run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+        let id = s.doc.features.last().unwrap().id;
+        assert_eq!(s.doc.materials.get("Mesh (2)").map(String::as_str), Some("Steel"));
+        run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": true}));
+        run(&mut s, "body.rename", json!({"body":"Box","name":"Mesh (2)"}));
+        assert_eq!(s.doc.materials.get("Mesh (2)"), None, "the box was never of the mesh");
+        if own {
+            run(&mut s, "material.assign", json!({"bodies":["Mesh (2)"],"material":"Aluminum"}));
+        }
+        let box_has = s.doc.materials.get("Mesh (2)").cloned();
+        assert_eq!(box_has.as_deref(), own.then_some("Aluminum"));
+        run(&mut s, "body.rename", json!({"body":"Mesh","name":"Stand"}));
+        assert_eq!(s.doc.materials.get("Mesh (2)").cloned(), box_has, "renaming the mesh leaves the box alone");
+        run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": false}));
+        assert_no_errors(&s);
+        let parts = body_names(&s);
+        assert_eq!(parts.len(), 3, "{parts:?}");
+        for part in &parts {
+            let expected = if part == "Mesh (2)" { box_has.as_deref() } else { Some("Steel") };
+            assert_eq!(s.doc.materials.get(part).map(String::as_str), expected, "{part} of {parts:?}");
+        }
+    }
+}
+
+/// #38132 review: the mesh and another body get one name in one command, while the conversion is not
+/// built. The part waiting under `Mesh (2)` takes none of the names the command gives, so what is kept
+/// for it is not lost to the other body, and it comes back with it.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn a_part_not_built_takes_no_name_the_same_rename_gives_to_a_body() {
+    let mut s = mesh_of_blocks(2);
+    run(&mut s, "solid.box", json!({"length":5,"width":5,"height":5,"corner":[0,50,0],"body_name":"Box","operation":"new"}));
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+    let id = s.doc.features.last().unwrap().id;
+    run(&mut s, "material.assign", json!({"bodies":["Mesh (2)"],"material":"Aluminum"}));
+    run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": true}));
+    run(&mut s, "body.rename", json!({"bodies":["Mesh","Box"],"name":"Stand"}));
+    let has = |s: &Session, part: &str| s.doc.materials.get(part).cloned();
+    assert_eq!(body_names(&s).iter().filter(|n| n.starts_with("Stand")).count(), 2);
+    assert_eq!(has(&s, "Stand (2)"), None, "the box was never of the mesh");
+    run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": false}));
+    assert_no_errors(&s);
+    let parts: Vec<String> = s.model.state().bodies.iter().filter(|b| b.feature == id).map(|b| b.name.clone()).collect();
+    assert_eq!(parts.len(), 2, "{parts:?}");
+    assert_eq!(has(&s, &parts[1]).as_deref(), Some("Aluminum"), "{parts:?}");
+}
+
+/// #38132 review: an edit of the import adds a block to the mesh. The conversion, built all along,
+/// makes one part more, of what the first is made of. A part with a material of its own keeps it.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn a_part_that_an_edit_of_the_import_adds_takes_the_first_ones_looks() {
+    let mut s = mesh_of_blocks(2);
+    let three = mesh_of_blocks(3);
+    let import =
+        |s: &Session| s.doc.features.iter().find(|f| matches!(f.kind, FeatureKind::MeshImport { .. })).map(|f| (f.id, f.kind.clone())).unwrap();
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+    run(&mut s, "material.assign", json!({"bodies":["Mesh"],"material":"Steel"}));
+    run(&mut s, "appearance.assign", json!({"bodies":["Mesh"],"color":"#ffffff","name":"white"}));
+    run(&mut s, "material.assign", json!({"bodies":["Mesh (2)"],"material":"Aluminum"}));
+    let (FeatureKind::MeshImport { meshes, .. }, id) = (import(&three).1, import(&s).0) else { panic!("the import of the mesh") };
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"meshes": serde_json::to_value(&meshes).unwrap()}}));
+    assert_no_errors(&s);
+    assert_eq!(body_names(&s), ["Mesh", "Mesh (2)", "Mesh (3)"]);
+    let has = |part: &str| s.doc.materials.get(part).map(String::as_str);
+    assert_eq!(["Mesh", "Mesh (2)", "Mesh (3)"].map(has), [Some("Steel"), Some("Aluminum"), Some("Steel")]);
+    assert_eq!(s.doc.appearances.bodies.get("Mesh (3)").map(|l| l.name.as_str()), Some("white"));
+}
+
+/// #38132 review: the edit that adds the part is left to be evaluated later, and another command
+/// evaluates it. The part takes the first one's looks all the same, and undo takes both back.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn a_part_that_a_deferred_edit_adds_takes_the_first_ones_looks() {
+    let mut s = mesh_of_blocks(2);
+    let three = mesh_of_blocks(3);
+    let import = |s: &Session| s.doc.features.iter().find(|f| matches!(f.kind, FeatureKind::MeshImport { .. })).cloned().unwrap();
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+    run(&mut s, "material.assign", json!({"bodies":["Mesh"],"material":"Steel"}));
+    run(&mut s, "appearance.assign", json!({"bodies":["Mesh"],"color":"#ffffff","name":"white"}));
+    let FeatureKind::MeshImport { meshes, .. } = import(&three).kind else { panic!("the import of the mesh") };
+    let id = import(&s).id;
+    s.set_defer_edit_refreshes(true);
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"meshes": serde_json::to_value(&meshes).unwrap()}}));
+    s.set_defer_edit_refreshes(false);
+    assert_eq!(body_names(&s).len(), 2, "not evaluated yet");
+    run(&mut s, "select.clear", json!({}));
+    assert_no_errors(&s);
+    assert_eq!(body_names(&s), ["Mesh", "Mesh (2)", "Mesh (3)"]);
+    assert_eq!(s.doc.materials.get("Mesh (3)").map(String::as_str), Some("Steel"));
+    assert_eq!(s.doc.appearances.bodies.get("Mesh (3)").map(|l| l.name.as_str()), Some("white"));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(body_names(&s).len(), 2);
+    assert_eq!(s.doc.materials.get("Mesh (3)"), None);
+}
+
+/// #38132 review: a run of deferred edits whose last one changes nothing evaluates the ones before it,
+/// and the part they add has the first one's looks. So it has after an undo that goes back only part
+/// of the run, to a design stored before the part was built.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn a_part_of_a_deferred_run_has_its_looks_at_every_step_of_the_run() {
+    for unchanged in [true, false] {
+        let mut s = mesh_of_blocks(2);
+        let three = mesh_of_blocks(3);
+        let import = |s: &Session| s.doc.features.iter().find(|f| matches!(f.kind, FeatureKind::MeshImport { .. })).cloned().unwrap();
+        run(&mut s, "solid.box", json!({"corner":[0,200,0],"length":10,"width":10,"height":10,"operation":"new_body","body_name":"X"}));
+        let other = s.doc.features.last().unwrap().id;
+        run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+        run(&mut s, "material.assign", json!({"bodies":["Mesh"],"material":"Steel"}));
+        run(&mut s, "appearance.assign", json!({"bodies":["Mesh"],"color":"#ffffff","name":"white"}));
+        let FeatureKind::MeshImport { meshes, .. } = import(&three).kind else { panic!("the import of the mesh") };
+        let id = import(&s).id;
+        let steps = s.undo.len();
+        s.set_defer_edit_refreshes(true);
+        run(&mut s, "timeline.edit", json!({"feature": id, "set": {"meshes": serde_json::to_value(&meshes).unwrap()}}));
+        s.set_defer_edit_refreshes(false);
+        run(&mut s, "timeline.edit", json!({"feature": other, "set": {"height": if unchanged { 10 } else { 12 }}}));
+        assert_no_errors(&s);
+        let has = |s: &Session| {
+            let look = s.doc.appearances.bodies.get("Mesh (3)").map(|l| l.name.clone());
+            (body_names(s).contains(&"Mesh (3)".to_string()), s.doc.materials.get("Mesh (3)").cloned(), look)
+        };
+        let built = (true, Some("Steel".to_string()), Some("white".to_string()));
+        assert_eq!(has(&s), built, "unchanged {unchanged}");
+        assert_eq!(s.undo.len(), steps + if unchanged { 1 } else { 2 });
+        if !unchanged {
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(has(&s), built, "between the two edits");
+            run(&mut s, "edit.redo", json!({}));
+            assert_eq!(has(&s), built, "the whole run again");
+            run(&mut s, "edit.undo", json!({}));
+        }
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(has(&s), (false, None, None), "before the run");
+    }
+}
+
+/// #38132 review: a body that takes the name of a part that is not built now keeps its own place in the
+/// mass, collision shape and edges: the part was left out of the mass, or had one given, and was without
+/// a collision shape or edges.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn a_body_that_takes_a_waiting_parts_name_keeps_its_own_settings() {
+    for given in [None, Some(2.5)] {
+        let mut s = mesh_of_blocks(2);
+        run(&mut s, "solid.box", json!({"corner":[0,200,0],"length":10,"width":10,"height":10,"operation":"new_body","body_name":"Block"}));
+        run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+        let id = s.doc.features.last().unwrap().id;
+        match given {
+            None => drop(s.doc_mut().massless_bodies.insert("Mesh (2)".into())),
+            Some(kg) => drop(s.doc_mut().body_masses.insert("Mesh (2)".into(), kg)),
+        }
+        s.doc_mut().collision_shapes.insert("Mesh (2)".into(), solidcraft_doc::CollisionShape::Box);
+        s.doc_mut().edgeless_bodies.insert("Mesh (2)".into());
+        run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": true}));
+        run(&mut s, "body.rename", json!({"body":"Block","name":"Mesh (2)"}));
+        assert!(body_names(&s).contains(&"Mesh (2)".to_string()));
+        assert!(!s.doc.massless_bodies.contains("Mesh (2)"), "in the mass as before");
+        assert_eq!(s.doc.body_masses.get("Mesh (2)"), None);
+        assert!(!s.doc.collision_shapes.contains_key("Mesh (2)") && !s.doc.edgeless_bodies.contains("Mesh (2)"));
+    }
+}
+
+/// #38132 review: a part without a name is not given the one a part after it asks for, built or not.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn a_part_without_a_name_leaves_the_names_that_later_parts_ask_for() {
+    for suppressed in [false, true] {
+        let mut s = mesh_of_blocks(3);
+        run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+        let id = s.doc.features.last().unwrap().id;
+        run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names":["Mesh","B","C"]}}));
+        run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": suppressed}));
+        run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names":["Mesh","","Mesh (2)"]}}));
+        run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": false}));
+        assert_no_errors(&s);
+        assert_eq!(body_names(&s), ["Mesh", "Mesh (3)", "Mesh (2)"], "suppressed {suppressed}");
+    }
+}
+
+/// #38132 review: the first part asks for a taken name of 121 characters and gets its number after the
+/// whole of it. A new place stored under that name moves the part at once, as in the design opened anew.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn a_place_stored_under_a_long_numbered_name_moves_the_part() {
+    let mut s = mesh_of_blocks(2);
+    run(&mut s, "component.create", json!({"name":"Beside"}));
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    let long = "L".repeat(121);
+    run(&mut s, "solid.box", json!({"corner":[0,200,0],"length":10,"width":10,"height":10,"operation":"new_body","body_name":long}));
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+    let id = s.doc.features.last().unwrap().id;
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names":[long]}}));
+    let part = format!("{long} (2)");
+    assert!(body_names(&s).contains(&part), "{:?}", body_names(&s));
+    let left = |s: &Session| {
+        let world = s.world_state().unwrap();
+        world.bodies.iter().find(|b| b.definition_name() == part).unwrap().mesh().bounds().min.x.round()
+    };
+    for x in [50., 90.] {
+        s.doc_mut().body_offsets.insert(part.clone(), solidcraft_doc::rigid(Vec3::new(x, 0., 0.), Vec3::ZERO, Vec3::Z, 0.));
+        s.refresh();
+        assert_no_errors(&s);
+        assert_eq!(left(&s), left(&Session::new(Document::from_json(&s.doc.to_json()).unwrap())), "{x}");
+        assert_eq!(left(&s), x);
+    }
+}
+
+/// #38132 review: names exchanged between parts, in one edit, take nothing along: the material and
+/// appearance stay with the geometry, also where one name goes to a part after it and one is new, and
+/// where the conversion is suppressed as the names change.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn parts_that_exchange_names_keep_their_own_material_and_appearance() {
+    for suppressed in [false, true] {
+        let mut s = mesh_of_blocks(3);
+        run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+        let id = s.doc.features.last().unwrap().id;
+        run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names":["A","B","C"]}}));
+        for (part, material, color, name) in [("A", "Steel", "#ffffff", "white"), ("B", "Aluminum", "#ff0000", "red")] {
+            run(&mut s, "material.assign", json!({"bodies":[part],"material":material}));
+            run(&mut s, "appearance.assign", json!({"bodies":[part],"color":color,"name":name}));
+        }
+        let of = |s: &Session, part: &str| (s.doc.materials.get(part).cloned(), s.doc.appearances.bodies.get(part).map(|l| l.name.clone()));
+        let before = ["A", "B", "C"].map(|part| of(&s, part));
+        assert!(before[0] != before[1] && before[1] != before[2] && before[0] != before[2], "{before:?}");
+        if suppressed {
+            run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": true}));
+        }
+        for names in [["C", "A", "B"], ["A", "C", "B"], ["C", "D", "A"]] {
+            run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names": names}}));
+            assert_eq!(names.map(|part| of(&s, part)), before, "{names:?}, suppressed {suppressed}");
+        }
+        if suppressed {
+            run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": false}));
+        }
+        assert_no_errors(&s);
+        assert_eq!(body_names(&s), ["C", "D", "A"]);
+        assert_eq!(["C", "D", "A"].map(|part| of(&s, part)), before, "suppressed {suppressed}");
+    }
+}
+
+/// #38132 review: an edit that keeps the mesh beside its solids gives the first solid a new name. It
+/// takes the mesh's material and appearance with the others.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn the_parts_beside_a_mesh_an_edit_keeps_take_its_material() {
+    let mut s = mesh_of_blocks(3);
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"standard"}));
+    let id = s.doc.features.last().unwrap().id;
+    run(&mut s, "material.assign", json!({"bodies":["Mesh"],"material":"Steel"}));
+    run(&mut s, "appearance.assign", json!({"bodies":["Mesh"],"color":"#ffffff","name":"white"}));
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"method":"reconstruct","keep_mesh":true}}));
+    assert_no_errors(&s);
+    let parts = body_names(&s);
+    assert_eq!(parts.len(), 4, "{parts:?}");
+    for part in &parts {
+        assert_eq!(s.doc.materials.get(part).map(String::as_str), Some("Steel"), "{part} of {parts:?}");
+        assert_eq!(s.doc.appearances.bodies.get(part).map(|l| l.name.as_str()), Some("white"), "{part} of {parts:?}");
+    }
+}
+
+/// #38132 review: opening a design while a conversion of the last one is suppressed changes nothing in
+/// the opened design: its conversion has the same id, and its parts keep having no material.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn a_design_opened_over_a_suppressed_conversion_keeps_its_parts_without_a_material() {
+    let path = std::env::temp_dir().join(format!("solidcraft-parts-{}.sc", std::process::id()));
+    let mut saved = mesh_of_blocks(3);
+    run(&mut saved, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+    let id = saved.doc.features.last().unwrap().id;
+    run(&mut saved, "material.assign", json!({"bodies":["Mesh"],"material":"Steel"}));
+    run(&mut saved, "file.save", json!({"path": path}));
+
+    let mut s = mesh_of_blocks(3);
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"standard"}));
+    assert_eq!(s.doc.features.last().unwrap().id, id);
+    run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": true}));
+    run(&mut s, "doc.open", json!({"path": path}));
+    let _ = std::fs::remove_file(&path);
+    assert_no_errors(&s);
+    assert_eq!(body_names(&s), ["Mesh", "Mesh (2)", "Mesh (3)"]);
+    assert_eq!(s.doc.materials, saved.doc.materials);
+}
+
+/// #38132 review: the parts of a mesh whose name leaves no room for a number are numbered after its
+/// start, and follow the mesh's new name as those of a short name do.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn the_parts_of_a_mesh_with_a_long_name_follow_its_new_name() {
+    let mut s = mesh_of_blocks(3);
+    let long = "L".repeat(124);
+    run(&mut s, "body.rename", json!({"body":"Mesh","name":long}));
+    run(&mut s, "mesh.convert", json!({"body":long,"method":"reconstruct"}));
+    let start = "L".repeat(120);
+    assert_eq!(body_names(&s), [long.clone(), format!("{start} (2)"), format!("{start} (3)")]);
+    run(&mut s, "timeline.rollback", json!({"position":1}));
+    run(&mut s, "body.rename", json!({"body":long,"name":"Stand"}));
+    run(&mut s, "timeline.roll_to_end", json!({}));
+    assert_no_errors(&s);
+    assert_eq!(body_names(&s), ["Stand", "Stand (2)", "Stand (3)"]);
+}
+
+/// #38132 review: the parts of a suppressed conversion follow the mesh's new name as those of one
+/// behind the history marker do; the one with a name of its own keeps it.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn the_parts_of_a_suppressed_conversion_follow_its_meshs_new_name() {
+    let mut s = mesh_of_blocks(4);
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+    let id = s.doc.features.last().unwrap().id;
+    run(&mut s, "body.rename", json!({"body":"Mesh (3)","name":"Foot"}));
+    run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": true}));
+    run(&mut s, "body.rename", json!({"body":"Mesh","name":"Stand"}));
+    run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": false}));
+    assert_no_errors(&s);
+    assert_eq!(body_names(&s), ["Stand", "Stand (2)", "Foot", "Stand (4)"]);
+}
+
+/// #36008: a part named by hand as a numbered one (`Mesh (9)`) keeps that name when the mesh gets
+/// another, while the one beside it, still named after the mesh, follows.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn a_part_named_by_hand_with_a_number_keeps_its_name() {
+    let mut s = mesh_of_blocks(3);
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+    run(&mut s, "body.rename", json!({"body":"Mesh (2)","name":"Mesh (9)"}));
+    run(&mut s, "timeline.rollback", json!({"position":1}));
+    run(&mut s, "body.rename", json!({"body":"Mesh","name":"Stand"}));
+    run(&mut s, "timeline.roll_to_end", json!({}));
+    assert_no_errors(&s);
+    assert_eq!(body_names(&s), ["Stand", "Mesh (9)", "Stand (3)"]);
+}
+
+/// #36008: with the history rolled back to the mesh, its new name reaches every solid still named
+/// after it, not the first alone (#31973). A part with a name of its own keeps it, and so do those
+/// named after the mesh once a later feature names one, which would lose its body.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn the_parts_of_a_mesh_follow_its_new_name_until_they_have_their_own() {
+    for used in [false, true] {
+        let mut s = mesh_of_blocks(4);
+        run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+        run(&mut s, "body.rename", json!({"body":"Mesh (3)","name":"Foot"}));
+        if used {
+            run(&mut s, "solid.fillet", json!({"body":"Mesh (2)","edges":[[30,0,5]],"radius":1}));
+        }
+        run(&mut s, "timeline.rollback", json!({"position":1}));
+        assert!(s.model.state().body("Mesh").unwrap().body.is_mesh());
+        run(&mut s, "body.rename", json!({"body":"Mesh","name":"Stand"}));
+        run(&mut s, "timeline.roll_to_end", json!({}));
+        assert_no_errors(&s);
+        let expected = if used { ["Stand", "Mesh (2)", "Foot", "Mesh (4)"] } else { ["Stand", "Stand (2)", "Foot", "Stand (4)"] };
+        assert_eq!(body_names(&s), expected, "a later feature names one: {used}");
+        assert_eq!(body_names(&Session::new(Document::from_json(&s.doc.to_json()).unwrap())), expected);
+    }
+}
+
+/// #38132 review: a mesh renamed to a name of 126 characters gives it to its first solid alone. The
+/// others would be named 130 characters long, more than a name may have, so they keep theirs. One of
+/// 124 leaves room for the number.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn the_parts_of_a_mesh_take_no_name_longer_than_one_may_be() {
+    for (long, room) in [(124, true), (126, false)] {
+        let mut s = mesh_of_blocks(3);
+        run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+        run(&mut s, "timeline.rollback", json!({"position":1}));
+        let name = "S".repeat(long);
+        run(&mut s, "body.rename", json!({"body":"Mesh","name":name}));
+        run(&mut s, "timeline.roll_to_end", json!({}));
+        assert_no_errors(&s);
+        let rest = if room { name.as_str() } else { "Mesh" };
+        assert_eq!(body_names(&s), [name.clone(), format!("{rest} (2)"), format!("{rest} (3)")], "{long}");
+    }
+}
+
 /// #784: STL is closed as written where faces meet (a fillet, a bored hole): every edge of the
 /// file, keyed by its exact f32 ends, is shared by exactly two triangles, as in 3MF.
 #[test]
@@ -3343,6 +4710,41 @@ fn reconstruct_converts_a_shaft_whose_round_the_check_refuses() {
         }
         let got = volume(&mut s);
         assert!((got - exact).abs() < 99.0, "upside down {upside_down}: {got} against {exact}");
+    }
+}
+
+/// #36008: the same shaft, whose first reading the check refuses, as a part of its own beside a block and as a hollow
+/// in it. Each is read another way for itself, whichever way up it stands, and the block stays one of six flat faces
+/// outside: a mesh of several parts converts wherever each of them does alone.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn reconstruct_reads_each_part_and_hollow_the_check_refuses_another_way() {
+    let rings = [(0.0, 6.0), (0.586, 7.414), (2.0, 8.0), (32.0, 8.0)];
+    let shaft = PI * 64.0 * 30.0 + quarter_round(6.0, 2.0);
+    let block = solidcraft_kernel::box_solid(Vec3::new(-15., -15., -5.), Vec3::new(15., 15., 40.)).unwrap();
+    let block = block.mesh(&solidcraft_kernel::MeshTolerance::chord(0.05)).unwrap();
+    for upside_down in [false, true] {
+        let turned = turned_part(&rings, 36, upside_down);
+        let mut positions: Vec<f64> = block.positions.iter().flat_map(|p| [p.x, p.y, p.z]).collect();
+        let mut triangles: Vec<u32> = block.triangles.iter().flatten().copied().collect();
+        // the hollow faces the other way round; the shaft beside the block stands 50 mm along x
+        for (hollow, along) in [(true, 0.0), (false, 50.0)] {
+            let from = (positions.len() / 3) as u32;
+            positions.extend(turned.positions.as_chunks::<3>().0.iter().flat_map(|&[x, y, z]| [x + along, y, z]));
+            triangles.extend(
+                turned.triangles.as_chunks::<3>().0.iter().flat_map(|&[a, b, c]| if hollow { [a, c, b] } else { [a, b, c] }).map(|i| i + from),
+            );
+        }
+        let mut s = mesh_named("Mesh", positions, triangles);
+        run(&mut s, "mesh.convert", json!({"body": "Mesh", "method": "reconstruct", "tolerance": "0.05 mm"}));
+        assert_no_errors(&s);
+        assert_eq!(body_names(&s), ["Mesh", "Mesh (2)"], "upside down {upside_down}");
+        for (body, exact) in s.model.state().bodies.iter().zip([30. * 30. * 45. - shaft, shaft]) {
+            assert!(!body.body.is_mesh() && body.body.validity().is_empty(), "upside down {upside_down}: {:?}", body.body.validity());
+            let m = solidcraft_kernel::measure(&body.body).unwrap();
+            // 0.05 mm over the shaft's faces, as in the test above
+            assert!((m.volume - exact).abs() < 99.0, "upside down {upside_down}, {}: {} against {exact}", body.name, m.volume);
+        }
     }
 }
 

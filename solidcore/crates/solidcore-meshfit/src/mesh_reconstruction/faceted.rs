@@ -7,7 +7,7 @@ use solidcore_kernel::math::det;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 
-use solidcore_faceted::mesh_reduce::nesting::met_shells;
+use solidcore_faceted::mesh_reduce::nesting::{Facets, met_shells_of};
 use solidcore_kernel::curve::curve::Curve;
 use solidcore_kernel::curve::line::Line;
 use solidcore_kernel::geom::assert_array::labels;
@@ -170,7 +170,7 @@ pub(super) fn build(
         .enumerate()
         .filter_map(|(i, &v)| (v > 0.).then_some(i))
         .collect();
-    let holders = check_crossings(k, mesh, &outer, &volumes, &triangles)?;
+    let holders = check_crossings(k, mesh, &mesh.triangles, &outer, &volumes, &triangles)?;
     let cavities = assign_cavities(k, mesh, &outer, &volumes, &triangles, &holders)?;
     let mut regions = vec![Region {
         void: true,
@@ -211,20 +211,22 @@ pub(super) fn build(
 
 /// How far a text file with three decimals (in millimetres) moves a coordinate: half a unit in
 /// its last place.
-const TEXT_DECIMALS_ROUNDING: f64 = 5e-4;
+pub(super) const TEXT_DECIMALS_ROUNDING: f64 = 5e-4;
 
 /// How far a text file with six significant digits (`%.6g`, an ASCII STL) moves a coordinate, as
 /// a share of the coordinate: half a unit in the sixth digit.
-const TEXT_DIGITS_ROUNDING: f64 = 5e-6;
+pub(super) const TEXT_DIGITS_ROUNDING: f64 = 5e-6;
 
 /// Refuse a cavity that crosses an outer shell and lies in no other, whatever the order of the
 /// facets. One point of a cavity finds the solid that holds it ([`assign_cavities`]), and one ray
 /// from it proves it inside in the body check ([`validate`]): either speaks for the whole cavity
 /// only when that solid's shell does not cross it. Returns, for each cavity that some outer shell
-/// crosses, the outer shells that hold it whole.
-fn check_crossings(
+/// crosses, the outer shells that hold it whole. `joined`: the facets over the corners that close
+/// their shells, the mesh's own but where near corners had to be joined ([`Facets::joined`]).
+pub(super) fn check_crossings(
     k: &Kernel,
     mesh: &TriMesh,
+    joined: &[[u32; 3]],
     outer: &[usize],
     volumes: &[f64],
     triangles: &[Vec<usize>],
@@ -249,22 +251,28 @@ fn check_crossings(
             .fold(0f64, |m, c| m.max(c.abs()));
         2. * 3f64.sqrt() * TEXT_DECIMALS_ROUNDING.max(TEXT_DIGITS_ROUNDING * largest)
     };
-    let met = met_shells(
-        &mesh.positions,
-        &mesh.triangles,
-        triangles,
-        &cavities,
-        outer,
-        rounding,
-        || k.check_cancelled("reconstruct mesh").is_err(),
-    )?;
+    let facets = Facets {
+        positions: &mesh.positions,
+        triangles: &mesh.triangles,
+        joined,
+    };
+    let met = met_shells_of(facets, triangles, &cavities, outer, rounding, || {
+        k.check_cancelled("reconstruct mesh").is_err()
+    })?;
     let mut holders = BTreeMap::new();
     for (&cavity, met) in cavities.iter().zip(&met) {
         if !met.values().any(|beside| beside.crosses()) {
             continue;
         }
         // Whether another solid holds it: the side it is on where the two meet says so, or else
-        // the side of its first corner.
+        // the side of a point inside it, of a solid larger than it. A corner of it would not do: it
+        // can be the one point where the two touch, on that solid's surface (#38132 review).
+        let own = triangles.get(cavity).map_or(&[][..], Vec::as_slice);
+        let place = match super::shells::middle(k, mesh, own)? {
+            Some(place) => place,
+            None => first_corner(mesh, triangles, cavity)?,
+        };
+        let size = |shell: usize| volumes.get(shell).map_or(0., |v| v.abs());
         let mut holding = BTreeSet::new();
         for &o in outer {
             k.check_cancelled("reconstruct mesh")?;
@@ -272,7 +280,7 @@ fn check_crossings(
                 !beside.outside
             } else {
                 let shell = triangles.get(o).map_or(&[][..], Vec::as_slice);
-                winding(mesh, shell, first_corner(mesh, triangles, cavity)?)?.abs() > 0.5
+                size(o) > size(cavity) && winding(mesh, shell, place)?.abs() > 0.5
             };
             if holds {
                 holding.insert(o);
@@ -285,12 +293,42 @@ fn check_crossings(
             let message = label.message.unwrap_or_default();
             return Err(ReconstructionError::FacetedValidity {
                 check: INVALID_GEOMETRY,
-                detail: Some(format!("{}: {message}: the two shells cross", label.name)),
+                detail: Some(format!(
+                    "{}: {message}: the two shells cross: {}",
+                    label.name,
+                    placed(mesh, triangles, cavity)
+                )),
             });
         }
         holders.insert(cavity, holding);
     }
     Ok(holders)
+}
+
+/// Which shell of the mesh a refusal is about, and where it is: its number in the order of the
+/// shells' first facets, and the middle of its box.
+pub(super) fn placed(mesh: &TriMesh, shells: &[Vec<usize>], shell: usize) -> String {
+    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    let facets = shells.get(shell).map_or(&[][..], Vec::as_slice);
+    let corners = facets
+        .iter()
+        .filter_map(|&i| mesh.triangles.get(i))
+        .flatten();
+    for p in corners.filter_map(|&v| mesh.positions.get(v as usize)) {
+        for ((lo, hi), c) in lo.iter_mut().zip(&mut hi).zip(p.to_array()) {
+            *lo = lo.min(c);
+            *hi = hi.max(c);
+        }
+    }
+    let [x, y, z] = [0, 1, 2].map(|i: usize| match (lo.get(i), hi.get(i)) {
+        (Some(lo), Some(hi)) => (lo + hi) * 0.5,
+        _ => 0.,
+    });
+    format!(
+        "shell {} of {}, around ({x:.1}, {y:.1}, {z:.1}) mm",
+        shell + 1,
+        shells.len()
+    )
 }
 
 /// The point that speaks for a shell: the first corner of its first triangle.
@@ -436,7 +474,7 @@ fn shells(
 }
 
 /// Axis-aligned box of a closed shell, with a margin far above the winding sum's rounding noise.
-struct ShellBox {
+pub(super) struct ShellBox {
     lo: [f64; 3],
     hi: [f64; 3],
     margin: f64,
@@ -446,7 +484,7 @@ impl ShellBox {
     /// `None` unless the shell is a closed cycle (every directed edge is matched by its reverse), has
     /// finite, moderate coordinates and resolves every vertex: only then is its winding number zero
     /// away from its box, so the filter is certain. Anything else keeps the full winding scan.
-    fn of(mesh: &TriMesh, triangles: &[usize]) -> Option<Self> {
+    pub(super) fn of(mesh: &TriMesh, triangles: &[usize]) -> Option<Self> {
         let mut forward = Vec::new();
         let mut backward = Vec::new();
         let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
@@ -484,8 +522,58 @@ impl ShellBox {
         })
     }
 
+    /// The box of a shell that is closed only once near corners are joined: `near` has its facets over
+    /// the joined corners, `written` the same facets over their own, and after them the ones that
+    /// joining folds away.
+    ///
+    /// Over the joined corners the shell winds round nothing beyond its box. Moving a facet's corners
+    /// to where they were written sweeps a strip along each of its sides, so beyond the box the shell
+    /// as written winds round a point by at most the solid angle of all strips and folded facets. A
+    /// surface of the area `A`, no nearer than `m`, takes at most `A / (4 pi m^2)` of the full sphere,
+    /// which a margin of `sqrt(A / pi)` keeps to a quarter, half of what counts as inside.
+    pub(super) fn rounded_apart(
+        near: &TriMesh,
+        written: &TriMesh,
+        shell: &[usize],
+    ) -> Option<Self> {
+        let place = |mesh: &TriMesh, i: usize| -> Option<[Vec3; 3]> {
+            let t = mesh.triangles.get(i)?;
+            let [a, b, c] = t.map(|v| mesh.positions.get(v as usize).copied());
+            Some([a?, b?, c?])
+        };
+        let joined = |i: &usize| *i < near.triangles.len();
+        let own: Vec<usize> = shell.iter().copied().filter(joined).collect();
+        let mut bounds = Self::of(near, &own)?;
+        let mut area = 0.;
+        for i in shell {
+            let now = place(written, *i)?;
+            let [a, b, c] = now;
+            if joined(i) {
+                let [p, q, r] = place(near, *i)?;
+                let moved = [a - p, b - q, c - r]
+                    .iter()
+                    .fold(0f64, |most, by| most.max(by.length()));
+                let round = (q - p).length() + (r - q).length() + (p - r).length();
+                area += moved * (round + 1.5 * moved);
+            } else {
+                area += (b - a).cross(c - a).length() / 2.;
+            }
+            for p in now {
+                for (axis, c) in p.to_array().into_iter().enumerate() {
+                    *bounds.lo.get_mut(axis)? = bounds.lo.get(axis)?.min(c);
+                    *bounds.hi.get_mut(axis)? = bounds.hi.get(axis)?.max(c);
+                }
+            }
+        }
+        if !area.is_finite() {
+            return None;
+        }
+        bounds.margin = bounds.margin.max((area / std::f64::consts::PI).sqrt());
+        Some(bounds)
+    }
+
     /// True only when `q` is certainly outside the shell's box, inflated by the margin.
-    fn excludes(&self, q: Vec3) -> bool {
+    pub(super) fn excludes(&self, q: Vec3) -> bool {
         let c = [q.x, q.y, q.z];
         c.iter()
             .zip(self.lo.iter().zip(&self.hi))
@@ -610,7 +698,7 @@ fn format_validity_failure(
 #[cfg(test)]
 thread_local! {
     /// (calls, triangles walked) of `winding` on this thread, for the parity and count tests.
-    static WINDING_COUNTS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    pub(super) static WINDING_COUNTS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 #[cfg(test)]
@@ -619,7 +707,7 @@ mod cavities_tests;
 
 /// The exact solid-angle integral of each planar source triangle, divided by a full sphere.
 /// Only shell nesting reads it; the reconstructed faces remain the source's own facets.
-fn winding(mesh: &TriMesh, triangles: &[usize], q: Vec3) -> Result<f64> {
+pub(super) fn winding(mesh: &TriMesh, triangles: &[usize], q: Vec3) -> Result<f64> {
     #[cfg(test)]
     WINDING_COUNTS.with(|c| c.set((c.get().0 + 1, c.get().1 + triangles.len())));
     let mut corners = Vec::new();

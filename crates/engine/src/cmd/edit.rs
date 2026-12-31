@@ -3856,6 +3856,8 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         }
         solidcraft_doc::keep_ruled_chain_side(&s.doc, &s.model.state_before(id), &f, &mut nf);
     }
+    let converts = matches!(nf.kind, FeatureKind::MeshConvert { .. });
+    let converted_before = super::features::converted_parts(s, id);
     let mut copy_sources = super::features::copy_sources_of(s, Some(id), &nf.kind);
     if copy_sources.is_some() {
         s.flush_deferred_edits_checked()?;
@@ -4011,7 +4013,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         let note = note.or_else(|| moved_onto_its_rails(s, id, on_its_rails));
         note.into_iter().chain(table).reduce(|a, b| format!("{a}. {b}"))
     };
-    if defer && copy_sources.is_none() && set.get("body_names").is_none() {
+    if defer && copy_sources.is_none() && !converts && set.get("body_names").is_none() {
         // Evaluated with the rest of the run; its error, if any, is the batch's then.
         s.defer_edit(id);
         let note = note(s);
@@ -4029,15 +4031,39 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             },
         );
     }
-    s.finish_deferred_edits(None)?;
+    let mut places = Vec::new();
+    if converts && set.get("body_names").is_some() {
+        if converted_before.is_empty() {
+            super::features::name_cleared_parts(s, id, &f.body_names);
+        }
+        // Before it is built: where a part stands is read by its name.
+        let before = if converted_before.is_empty() { &f.body_names } else { &converted_before };
+        places = super::features::carry_places_to_renamed_parts(s, id, before);
+    }
+    s.refresh();
+    super::features::place_parts_as_before(s, id, &places);
+    // The edits of its run before it are evaluated with it: one of them failing fails the run.
+    if let Some(e) = s.take_deferred_edit_error() {
+        return Err(EngineError::Other(e));
+    }
     if let Some(e) = s.model.result(id).and_then(|r| r.error.clone()) {
         return Err(EngineError::Other(e));
     }
     if matches!(f.kind, FeatureKind::Emboss { .. }) {
-        super::features_more::refuse_emboss_apart(s, id, Some(f))?;
+        super::features_more::refuse_emboss_apart(s, id, Some(f.clone()))?;
     }
     if let Some(sources) = copy_sources {
         let _ = super::features::copy_keeps_appearance_for(s, id, &sources, Some(&previous_copy_sources), cmd);
+    }
+    if converts {
+        let renamed = set.get("body_names").is_some();
+        if renamed && converted_before.is_empty() {
+            super::features::carry_looks_to_named_parts(s, id, &f.body_names);
+        } else {
+            // One that made none until now made those it has names for.
+            let before = if converted_before.is_empty() { &f.body_names } else { &converted_before };
+            super::features::carry_looks_to_new_parts(s, id, before, renamed);
+        }
     }
     reply(
         cmd,

@@ -2427,8 +2427,29 @@ pub(crate) fn carry_looks_to_late_pieces(s: &mut Session, before: &solidcraft_do
     !std::sync::Arc::ptr_eq(&design, &s.doc)
 }
 
+/// The bodies whose material, and those whose appearance, is a column of the active configuration.
+fn looks_set_by_row(doc: &solidcraft_doc::Document) -> (std::collections::BTreeSet<String>, std::collections::BTreeSet<String>) {
+    use solidcraft_doc::config::Column;
+    let (mut materials, mut looks) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
+    if doc.configs.active.is_some() {
+        for column in &doc.configs.columns {
+            match column {
+                Column::Material(name) => {
+                    materials.insert(name.clone());
+                }
+                Column::Appearance(name) => {
+                    looks.insert(name.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+    (materials, looks)
+}
+
 /// The bodies `reply` says a step made out of `body` take its physical material and appearance, as
-/// the pieces a cut leaves do; the pieces, each with `body`.
+/// the pieces a cut leaves do: also the solids of a mesh's other parts (#36008). Returns the pieces,
+/// each with `body`.
 pub(super) fn carry_looks_to_created(s: &mut Session, reply: &Value, body: &str) -> Vec<(String, String)> {
     let pieces: Vec<(String, String)> = reply
         .get("created_bodies")
@@ -2446,24 +2467,19 @@ pub(super) fn carry_looks_to_created(s: &mut Session, reply: &Value, body: &str)
 /// Give each new piece a cut or intersect split off a body (`(piece, body)`) that body's
 /// physical material and appearance, so it is still made of what the body was, and whether it adds
 /// mass, its edge lines, triangle edges and collision shape, as a copy takes them (#41593). A piece
-/// that already has its own (kept under its name from before) keeps it.
+/// that already has its own (kept under its name from before) keeps it, and so does one whose
+/// material or appearance is a column of the active configuration: the row says what it has, also
+/// where that is the default ([`Session::inherit_new_copy_appearances`] does the same).
 pub(super) fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
     let inherited_material = |doc: &solidcraft_doc::Document, from: &str| {
         doc.resolved_body_material(from).filter(|m| *m != solidcraft_doc::DEFAULT_MATERIAL).map(str::to_string)
     };
-    // A cell of the active configuration says what the piece is made of, Default and none included.
-    let configured = |doc: &solidcraft_doc::Document, column: solidcraft_doc::config::Column| {
-        doc.configs.active.is_some() && doc.configs.columns.contains(&column)
-    };
-    let takes_material = |doc: &solidcraft_doc::Document, piece: &str| {
-        !doc.materials.contains_key(piece) && !configured(doc, solidcraft_doc::config::Column::Material(piece.to_string()))
-    };
-    let takes_look = |doc: &solidcraft_doc::Document, piece: &str| {
-        !doc.appearances.bodies.contains_key(piece) && !configured(doc, solidcraft_doc::config::Column::Appearance(piece.to_string()))
-    };
+    let (material_set, look_set) = looks_set_by_row(&s.doc);
+    let own_material = |doc: &solidcraft_doc::Document, piece: &str| doc.materials.contains_key(piece) || material_set.contains(piece);
+    let own_look = |doc: &solidcraft_doc::Document, piece: &str| doc.appearances.bodies.contains_key(piece) || look_set.contains(piece);
     let needs = |piece: &str, from: &str| {
-        (takes_material(&s.doc, piece) && inherited_material(&s.doc, from).is_some())
-            || (takes_look(&s.doc, piece) && s.doc.appearances.bodies.contains_key(from))
+        (!own_material(&s.doc, piece) && inherited_material(&s.doc, from).is_some())
+            || (!own_look(&s.doc, piece) && s.doc.appearances.bodies.contains_key(from))
             || (s.doc.identification_body(piece).is_none() && s.doc.identification_body(from).is_some())
             || [&s.doc.massless_bodies, &s.doc.edgeless_bodies, &s.doc.triangle_edge_bodies]
                 .into_iter()
@@ -2475,7 +2491,7 @@ pub(super) fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
     }
     let doc = s.doc_mut();
     for (piece, from) in pieces {
-        if takes_material(doc, piece)
+        if !own_material(doc, piece)
             && let Some(material) = inherited_material(doc, from)
         {
             doc.materials.insert(piece.clone(), material);
@@ -2483,7 +2499,7 @@ pub(super) fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
         if let Some(tint) = doc.identification_body(from) {
             doc.identification.bodies.entry(piece.clone()).or_insert(tint);
         }
-        if takes_look(doc, piece)
+        if !own_look(doc, piece)
             && let Some(look) = doc.appearances.bodies.get(from).cloned()
         {
             doc.appearances.bodies.insert(piece.clone(), look);
@@ -9445,6 +9461,383 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
     match picked {
         Some(picked) => add_face_feature(&picked, s, p, kind),
         None => add_feature(s, p, kind),
+    }
+}
+
+/// The bodies the mesh conversion `id` makes, in its parts' order; none for another feature.
+pub(super) fn converted_parts(s: &Session, id: u64) -> Vec<String> {
+    let converts = s.doc.feature(id).is_some_and(|f| matches!(f.kind, FeatureKind::MeshConvert { .. }));
+    let state = s.model.result(id).filter(|r| converts && r.error.is_none() && !r.skipped).map(|r| &r.state);
+    state.into_iter().flat_map(|state| state.bodies.iter()).filter(|b| b.feature == id).map(|b| b.name.clone()).collect()
+}
+
+/// The mesh conversions that make no bodies now (suppressed, behind the history marker, or failed),
+/// each with the names it keeps for the parts it made before.
+pub(crate) fn unbuilt_conversions(s: &Session) -> Vec<(u64, Vec<String>)> {
+    let converts = s.doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::MeshConvert { .. }));
+    converts.filter(|f| converted_parts(s, f.id).is_empty()).map(|f| (f.id, f.body_names.clone())).collect()
+}
+
+/// The conversions of `unbuilt` that make bodies now: the parts none of them made before take the
+/// first one's material and appearance, as an edit's new parts do. A conversion can be changed to tell
+/// parts apart while it is suppressed, and its bodies come only later (#38132 review).
+pub(crate) fn carry_looks_to_built(s: &mut Session, unbuilt: &[(u64, Vec<String>)]) {
+    for (id, before) in unbuilt {
+        let Some(FeatureKind::MeshConvert { body, .. }) = s.doc.feature(*id).map(|f| &f.kind) else { continue };
+        // A part whose place had a name of its own was made before, also where the edit that mended the
+        // conversion renamed it: that edit gave it what it has, or left it with none.
+        let parts = converted_parts(s, *id);
+        let own: Vec<(String, String)> = parts
+            .iter()
+            .zip(before)
+            .filter(|(_, old)| !old.is_empty() && !named_elsewhere(s, *id, &body.0, old))
+            .map(|(part, old)| (part.clone(), old.clone()))
+            .collect();
+        let made: Vec<String> = before.iter().cloned().chain(own.iter().map(|(part, _)| part.clone())).collect();
+        // A name the part asked for and could not have, as the first one's own default, kept what the
+        // part has until it was built (#38132 review).
+        let (moved, asked): (Vec<_>, Vec<_>) =
+            own.into_iter().filter(|(part, old)| part != old && *old != body.0 && !parts.contains(old)).map(|pair| (pair.clone(), pair.1)).unzip();
+        carry_looks(s, &moved);
+        if !asked.is_empty() {
+            drop_looks(s.doc_mut(), &asked);
+        }
+        carry_looks_to_new_parts(s, *id, &made, false);
+    }
+}
+
+/// The mesh conversions that make bodies now, each with how many.
+pub(crate) fn built_conversions(s: &Session) -> Vec<(u64, usize)> {
+    let converts = s.doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::MeshConvert { .. }));
+    converts.map(|f| (f.id, converted_parts(s, f.id).len())).filter(|(_, made)| *made > 0).collect()
+}
+
+/// The conversions of `built` that make more bodies now, as after an edit of the import their mesh
+/// comes from: the added ones take the first one's material and appearance, where they have none of
+/// their own (#38132 review).
+pub(crate) fn carry_looks_to_added(s: &mut Session, built: &[(u64, usize)]) {
+    for (id, made) in built {
+        let parts = converted_parts(s, *id);
+        let Some(first) = parts.first() else { continue };
+        let added: Vec<(String, String)> = parts.iter().skip(*made).map(|part| (part.clone(), first.clone())).collect();
+        carry_looks(s, &added);
+    }
+}
+
+/// An edit of the mesh conversion `id` can tell more parts apart than it did as `before`: the new
+/// ones take the first one's material and appearance, as they do when a mesh is first converted. So
+/// does a first one with a new name, from the mesh it is made of, which an edit can keep beside it.
+/// Where the edit `renamed` the parts, a new name in the place of another takes that one's.
+pub(super) fn carry_looks_to_new_parts(s: &mut Session, id: u64, before: &[String], renamed: bool) {
+    let Some(FeatureKind::MeshConvert { body, .. }) = s.doc.feature(id).map(|f| &f.kind) else { return };
+    let mesh = body.0.clone();
+    let parts = converted_parts(s, id);
+    let Some(first) = parts.first() else { return };
+    let mut in_place: Vec<(String, String)> = Vec::new();
+    let mut added: Vec<(String, String)> = Vec::new();
+    for (i, part) in parts.iter().enumerate().filter(|(i, part)| !before.contains(part) && (*i > 0 || **part != mesh)) {
+        match before.get(i).filter(|old| renamed && !old.is_empty()) {
+            Some(replaced) => in_place.push((part.clone(), replaced.clone())),
+            None if i == 0 => in_place.push((part.clone(), mesh.clone())),
+            None => added.push((part.clone(), first.clone())),
+        }
+    }
+    carry_looks(s, &in_place);
+    if renamed {
+        carry_exchanged_looks(s, before, &parts, Some(&mesh));
+        // A part added under the name another one had is new all the same: what is kept there went
+        // along with that other one. So is one that gets the name of the converted mesh: what is kept
+        // there is the mesh's (#38132 review).
+        let reused: Vec<String> = parts.iter().skip(before.len()).filter(|part| before.contains(part) || **part == mesh).cloned().collect();
+        if !reused.is_empty() {
+            drop_looks(s.doc_mut(), &reused);
+        }
+        added.extend(reused.into_iter().map(|part| (part, first.clone())));
+    }
+    // Only now has the first part what it keeps: its name can be one that another part had.
+    carry_looks(s, &added);
+    if renamed {
+        // A name given up keeps nothing, or the part would get that back with the name (#38132 review).
+        let given_up = names_given_up(s, id, &mesh, before);
+        if !given_up.is_empty() {
+            drop_looks(s.doc_mut(), &given_up);
+        }
+    }
+}
+
+/// Whether a body, or a feature besides the mesh conversion `id`, has the name `name`. The converted
+/// `mesh` has its own.
+fn named_elsewhere(s: &Session, id: u64, mesh: &str, name: &String) -> bool {
+    *name != mesh
+        && (s.model.state().bodies.iter().any(|b| b.name == *name) || s.doc.features.iter().any(|f| f.id != id && f.body_names.contains(name)))
+}
+
+/// The names of `before` that no part of the mesh conversion `id` has any more, nor anything else, and
+/// under which a look is still kept.
+fn names_given_up(s: &Session, id: u64, mesh: &str, before: &[String]) -> Vec<String> {
+    let now = s.doc.feature(id).map_or(&[][..], |f| &f.body_names);
+    let given_up = |name: &&String| !name.is_empty() && **name != mesh && !now.contains(name) && !named_elsewhere(s, id, mesh, name);
+    let kept = |name: &String| {
+        s.doc.materials.contains_key(name) || s.doc.appearances.bodies.contains_key(name) || s.doc.identification.bodies.contains_key(name)
+    };
+    before.iter().filter(given_up).filter(|name| kept(name)).cloned().collect()
+}
+
+/// Take away the material, the appearance and the identification colour kept under `names`. A column of
+/// the active configuration keeps its own: its row says what that name has.
+pub(super) fn drop_looks(doc: &mut solidcraft_doc::Document, names: &[String]) {
+    if names.is_empty() {
+        return;
+    }
+    let (material_set, look_set) = looks_set_by_row(doc);
+    for name in names {
+        if !material_set.contains(name) {
+            doc.materials.remove(name);
+        }
+        if !look_set.contains(name) {
+            doc.appearances.bodies.remove(name);
+        }
+        doc.identification.bodies.remove(name);
+    }
+}
+
+/// The parts of the mesh conversion `id`, which makes no bodies now, whose names of `before` an edit
+/// cleared get the names they would be given once built. What is kept for such a part goes there as
+/// with any new name: under no name it would be lost before the part is there to take it (#38132
+/// review). A first part in the mesh's place takes the mesh's name, which keeps its own.
+pub(super) fn name_cleared_parts(s: &mut Session, id: u64, before: &[String]) {
+    let Some(f) = s.doc.feature(id) else { return };
+    let FeatureKind::MeshConvert { body, keep_mesh, .. } = &f.kind else { return };
+    let base = if *keep_mesh { format!("{body} Solid") } else { body.0.clone() };
+    let mut names = f.body_names.clone();
+    names.resize(names.len().max(before.len()), String::new());
+    for (i, old) in before.iter().enumerate() {
+        let cleared = names.get(i).is_some_and(|name| name.trim().is_empty()) && !old.trim().is_empty();
+        if !cleared || (i == 0 && !*keep_mesh) {
+            continue;
+        }
+        let start = solidcraft_doc::part_name_start(&base);
+        let numbered = (2_u32..).map(|n| format!("{start} ({n})"));
+        let own = (i == 0).then(|| base.clone()).into_iter().chain(numbered);
+        let free = |name: &String| !names.contains(name) && !named_elsewhere(s, id, &body.0, name);
+        let Some(name) = own.into_iter().find(free) else { continue };
+        if let Some(slot) = names.get_mut(i) {
+            *slot = name;
+        }
+    }
+    if names.iter().any(|name| !name.is_empty())
+        && names != f.body_names
+        && let Some(f) = s.doc_mut().feature_mut(id)
+    {
+        f.body_names = names;
+    }
+}
+
+/// Where a part of a mesh conversion stood before an edit of the names: its number, the name it had, and
+/// the place kept for it, its own or that of the mesh it replaces.
+pub(super) struct PartPlace {
+    part: usize,
+    name: String,
+    place: Option<solidcraft_doc::Mat>,
+}
+
+/// The parts of the mesh conversion `id` that an edit gives other names than they had as `before`
+/// stay where they were moved to: a design of an earlier version keeps that by the body's name. All
+/// are read before any is written, as two names can be exchanged, and are returned for
+/// [`place_parts_as_before`]: a part that asked for a name another has gets its own once it is built. A
+/// name another body has is left alone.
+///
+/// The place of the mesh a conversion replaces stays kept under the mesh's name, unless a part takes
+/// that name: the parts with no place of their own lie there (#38132 review).
+pub(super) fn carry_places_to_renamed_parts(s: &mut Session, id: u64, before: &[String]) -> Vec<PartPlace> {
+    if s.doc.body_offsets.is_empty() {
+        return Vec::new();
+    }
+    let Some(f) = s.doc.feature(id) else { return Vec::new() };
+    let FeatureKind::MeshConvert { body, keep_mesh, .. } = &f.kind else { return Vec::new() };
+    let names = f.body_names.clone();
+    let first = |i: usize, name: &String| names.iter().position(|other| other == name) == Some(i);
+    let elsewhere = |name: &String| {
+        s.model.state().bodies.iter().any(|b| b.feature != id && b.name == *name && (*keep_mesh || b.name != body.0))
+            || (*name != body.0 && s.doc.features.iter().any(|f| f.id != id && f.body_names.contains(name)))
+    };
+    let offsets = &s.doc.body_offsets;
+    let mesh = (!*keep_mesh).then(|| body.0.clone());
+    let mesh_place = mesh.as_ref().and_then(|mesh| offsets.get(mesh)).copied();
+    let asked = before.iter().enumerate().filter(|(_, old)| !old.is_empty() && !elsewhere(old));
+    let places: Vec<PartPlace> =
+        asked.map(|(part, old)| PartPlace { part, name: old.clone(), place: offsets.get(old).copied().or(mesh_place) }).collect();
+    let asks = |p: &PartPlace| names.get(p.part).filter(|new| !new.is_empty()).cloned();
+    let mut goes: Vec<(String, String, Option<solidcraft_doc::Mat>)> = Vec::new();
+    for p in &places {
+        if let Some(new) = asks(p).filter(|new| first(p.part, new) && !elsewhere(new)) {
+            goes.push((p.name.clone(), new, p.place));
+        }
+    }
+    if goes.iter().all(|(old, new, _)| old == new) {
+        return places;
+    }
+    // A part that is not built and asks for an earlier one's name comes back with a number after it, and
+    // its place would be lost by then.
+    if converted_parts(s, id).is_empty() {
+        for p in &places {
+            let Some(asked) = asks(p).filter(|new| !first(p.part, new)) else { continue };
+            let start = solidcraft_doc::part_name_start(&asked);
+            let free =
+                |name: &String| !names.contains(name) && !goes.iter().any(|(_, taken, _)| taken == name) && !named_elsewhere(s, id, &body.0, name);
+            if let Some(name) = (2_u32..).map(|n| format!("{start} ({n})")).find(free) {
+                goes.push((p.name.clone(), name, p.place));
+            }
+        }
+    }
+    let offsets = &mut s.doc_mut().body_offsets;
+    for (old, _, _) in goes.iter().filter(|(old, ..)| mesh.as_ref() != Some(old)) {
+        offsets.remove(old);
+    }
+    for (_, new, place) in goes {
+        match place {
+            Some(place) => offsets.insert(new, place),
+            None => offsets.remove(&new),
+        };
+    }
+    places
+}
+
+/// The parts of the built mesh conversion `id` stand where they did before an edit of the names
+/// (`places`), whatever name each was given: one that asked for a name another part or another body has
+/// gets a numbered one, and one whose name was cleared gets the default. A name given up keeps no place.
+/// The design is evaluated again only where a part would stand elsewhere.
+pub(super) fn place_parts_as_before(s: &mut Session, id: u64, places: &[PartPlace]) {
+    let parts = converted_parts(s, id);
+    if places.is_empty() || parts.is_empty() {
+        return;
+    }
+    let mesh = s.doc.feature(id).and_then(|f| match &f.kind {
+        FeatureKind::MeshConvert { body, keep_mesh: false, .. } => Some(body.0.clone()),
+        _ => None,
+    });
+    let mut offsets = s.doc.body_offsets.clone();
+    let of_mesh = mesh.as_ref().and_then(|mesh| offsets.get(mesh)).copied();
+    let built: Vec<(&PartPlace, &String)> = places.iter().filter_map(|p| Some((p, parts.get(p.part)?))).collect();
+    // Where the place kept under the mesh's name changes, no part may be left to lie by it.
+    let mesh_moves = built.iter().any(|(p, new)| mesh.as_ref() == Some(new) && of_mesh != p.place);
+    let mut moved = false;
+    for (p, new) in &built {
+        let own = offsets.get(*new).copied();
+        if own.or(of_mesh) == p.place && !(mesh_moves && own.is_none()) {
+            continue;
+        }
+        moved = true;
+        match p.place {
+            Some(place) => offsets.insert((*new).clone(), place),
+            None if of_mesh.is_some() => offsets.insert((*new).clone(), solidcraft_doc::IDENTITY),
+            None => offsets.remove(*new),
+        };
+    }
+    for (p, _) in &built {
+        if !parts.contains(&p.name) && mesh.as_ref() != Some(&p.name) {
+            offsets.remove(&p.name);
+        }
+    }
+    if offsets != s.doc.body_offsets {
+        s.doc_mut().body_offsets = offsets;
+    }
+    if moved {
+        s.refresh();
+    }
+}
+
+/// Names that an edit gave to other parts than before (two exchanged, or each moved on by one) take
+/// the looks along: each part keeps its material, appearance and identification colour, whatever its
+/// name is now. All are read before any is written. A column of the active configuration goes by the
+/// name, and its row says what that name has.
+///
+/// The name of the converted `mesh`, given for one that is not there now, counts as one of them: what
+/// is kept under it is the mesh's, or an earlier part's, and not that of the part that gets the name
+/// back (#38132 review). A name given twice is the first one's: the other part gets another one once it
+/// is built.
+fn carry_exchanged_looks(s: &mut Session, before: &[String], after: &[String], mesh: Option<&str>) {
+    let (material_set, look_set) = looks_set_by_row(&s.doc);
+    let held = |name: &String| before.contains(name) || mesh == Some(name.as_str());
+    let first = |i: usize, name: &String| after.iter().position(|other| other == name) == Some(i);
+    let moved: Vec<(&String, &String)> = before
+        .iter()
+        .zip(after)
+        .enumerate()
+        .filter(|(i, (old, new))| old != new && !old.is_empty() && !new.is_empty() && held(new) && first(*i, new))
+        .map(|(_, pair)| pair)
+        .collect();
+    let looks: Vec<_> = moved
+        .iter()
+        .map(|(old, _)| {
+            (s.doc.materials.get(*old).cloned(), s.doc.appearances.bodies.get(*old).cloned(), s.doc.identification.bodies.get(*old).cloned())
+        })
+        .collect();
+    let same = moved.iter().zip(&looks).all(|((_, new), (material, look, tint))| {
+        s.doc.materials.get(*new) == material.as_ref()
+            && s.doc.appearances.bodies.get(*new) == look.as_ref()
+            && s.doc.identification.bodies.get(*new) == tint.as_ref()
+    });
+    if same {
+        return;
+    }
+    let doc = s.doc_mut();
+    for ((_, new), (material, look, tint)) in moved.into_iter().zip(looks) {
+        if !material_set.contains(new) {
+            match material {
+                Some(material) => doc.materials.insert(new.clone(), material),
+                None => doc.materials.remove(new),
+            };
+        }
+        if !look_set.contains(new) {
+            match look {
+                Some(look) => doc.appearances.bodies.insert(new.clone(), look),
+                None => doc.appearances.bodies.remove(new),
+            };
+        }
+        match tint {
+            Some(tint) => doc.identification.bodies.insert(new.clone(), tint),
+            None => doc.identification.bodies.remove(new),
+        };
+    }
+}
+
+/// An edit gave the mesh conversion `id`, which made no bodies until now, names for its parts in place
+/// of `before`. Where the same edit mends it, its parts are there under the new names, and each takes
+/// what was kept under its old one, but for a name another body has by now. The converted mesh's own is
+/// kept by its import too, which makes it no other body's once the parts are in its place. Else a part it had no name for was never made, so its name takes the mesh's material and
+/// appearance now: once it is built, a kept name says it was made before ([`carry_looks_to_built`]).
+/// A new name in place of another takes that one's, and the name given up keeps nothing: a body that
+/// gets it later is not of the mesh. A name another body has is left alone, and nothing is taken from
+/// it: it is not the part's, which gets another one once it is built.
+pub(super) fn carry_looks_to_named_parts(s: &mut Session, id: u64, before: &[String]) {
+    let Some(f) = s.doc.feature(id) else { return };
+    let FeatureKind::MeshConvert { body, .. } = &f.kind else { return };
+    if !converted_parts(s, id).is_empty() {
+        let others = |name: &String| {
+            s.model.state().bodies.iter().any(|b| b.feature != id && b.name == *name)
+                || (*name != body.0 && s.doc.features.iter().any(|f| f.id != id && f.body_names.contains(name)))
+        };
+        let own: Vec<String> = before.iter().map(|name| if others(name) { String::new() } else { name.clone() }).collect();
+        return carry_looks_to_new_parts(s, id, &own, true);
+    }
+    let elsewhere = |name: &String| named_elsewhere(s, id, &body.0, name);
+    let new: Vec<(String, String)> = f
+        .body_names
+        .iter()
+        .enumerate()
+        .filter(|(_, name)| !name.is_empty() && !before.contains(name) && !elsewhere(name))
+        .map(|(i, name)| (name.clone(), before.get(i).filter(|old| !old.is_empty() && !elsewhere(old)).unwrap_or(&body.0).clone()))
+        .collect();
+    let ours = |names: &[String]| -> Vec<String> { names.iter().map(|name| if elsewhere(name) { String::new() } else { name.clone() }).collect() };
+    let (old_names, names) = (ours(before), ours(&f.body_names));
+    let mesh = body.0.clone();
+    carry_looks(s, &new);
+    // (the mesh is there while its conversion is not built, and its name keeps its own)
+    carry_exchanged_looks(s, &old_names, &names, None);
+    let given_up = names_given_up(s, id, &mesh, before);
+    if !given_up.is_empty() {
+        drop_looks(s.doc_mut(), &given_up);
     }
 }
 

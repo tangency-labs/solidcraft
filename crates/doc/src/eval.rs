@@ -11482,6 +11482,22 @@ fn mirror_placements_digest(
     h.finish()
 }
 
+/// Hashes the placements stored under the names the parts of the mesh conversion `f` can get: its stored
+/// names and `source`, each also with a number after it. A body `st` has is none of the parts.
+fn hash_part_offsets(doc: &Document, st: &ModelState, f: &Feature, source: &str, h: &mut impl Hasher) {
+    let named = |name: &str, base: &str| {
+        let base = base.trim();
+        let numbered = |start: &str| name.strip_prefix(start).is_some_and(|rest| rest.is_empty() || rest.starts_with(" ("));
+        // (the first part's number stands after the whole name, the others' after its start)
+        !base.is_empty() && (numbered(base) || numbered(part_name_start(base)))
+    };
+    doc.body_offsets
+        .iter()
+        .filter(|(name, _)| std::iter::once(source).chain(f.body_names.iter().map(String::as_str)).any(|base| named(name, base)))
+        .filter(|(name, _)| st.body(name).is_none())
+        .for_each(|entry| serde_json::to_string(&entry).unwrap_or_default().hash(h));
+}
+
 /// What a body pattern's picked placements read: each placement's frame and the component its
 /// copies join, both in the feature's component, and each body's offset.
 fn pattern_placements_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, placements: &[Vec<u64>], bodies: &[crate::BodyName]) -> u64 {
@@ -12366,13 +12382,30 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         }
         // A solid added beside a kept mesh carries the mesh's placement, unless it has its own,
         // as a reduced copy does: both are read.
-        FeatureKind::MeshConvert { body, keep_mesh: true, .. } => {
+        FeatureKind::MeshConvert { body, method, keep_mesh: true, .. } => {
             reads.placed_body(st, body);
             if let Some(st) = st {
                 let name = mesh_convert_copy_name(st, f, body);
                 serde_json::to_string(&doc.body_offsets.get(&name)).unwrap_or_default().hash(&mut h);
+                if *method == crate::MeshConvertMethod::Reconstruct {
+                    hash_part_offsets(doc, st, f, &format!("{body} Solid"), &mut h);
+                }
             } else {
                 reads.all = true;
+            }
+        }
+        // A solid in the mesh's place under another name, by either method, takes the mesh's saved
+        // offset into its geometry, as Split Body's pieces do (`apply_piece_offset`), unless a
+        // placement is stored under that name.
+        FeatureKind::MeshConvert { body, .. } => {
+            let offset = st.and_then(|st| st.body(body)).and_then(|body| doc.model_body_offset(body)).filter(|m| !crate::is_identity(m));
+            if let Some(offset) = offset {
+                hash_placement(offset, &mut h);
+                reads.placed_body(st, body);
+                // A first part with a name of its own takes the placement stored under that.
+                if let Some(st) = st {
+                    hash_part_offsets(doc, st, f, body, &mut h);
+                }
             }
         }
         // A Midsurface carries its source's offset into the sheets it builds, unless a sheet has
@@ -21116,14 +21149,20 @@ fn newly_separated_pieces(
 fn apply_piece_offset(pieces: &mut [ModelBody], offset: Option<&Mat>) -> Result<()> {
     if let Some(m) = offset.filter(|m| !crate::is_identity(m)) {
         for piece in pieces.iter_mut().skip(1) {
-            let traced = piece.traced();
-            let split_from = piece.split_from.clone();
-            *piece = piece.remade(traced.moved(m)?);
-            piece.split_from = split_from;
-            piece.source_transform = crate::mat_mul(m, &piece.source_transform).into();
-            piece.support_frame = piece.support_frame.as_ref().map(|frame| std::sync::Arc::new(crate::mat_mul(m, frame)));
+            offset_piece(piece, m)?;
         }
     }
+    Ok(())
+}
+
+/// Take the offset `m` into the geometry of `piece`.
+fn offset_piece(piece: &mut ModelBody, m: &Mat) -> Result<()> {
+    let traced = piece.traced();
+    let split_from = piece.split_from.clone();
+    *piece = piece.remade(traced.moved(m)?);
+    piece.split_from = split_from;
+    piece.source_transform = crate::mat_mul(m, &piece.source_transform).into();
+    piece.support_frame = piece.support_frame.as_ref().map(|frame| std::sync::Arc::new(crate::mat_mul(m, frame)));
     Ok(())
 }
 
@@ -38143,7 +38182,7 @@ fn keep_stored_copy_names(st: &mut ModelState, f: &Feature) {
     if as_stored || made.iter().all(|(_, from)| from.is_none()) || !names_stored_after_split(f, &made, &outside) {
         return;
     }
-    let mut names = BodyNames { taken: outside.iter().map(|n| n.to_string()).collect(), next: std::collections::HashMap::new() };
+    let mut names = BodyNames { taken: outside.iter().map(|n| n.to_string()).collect(), next: Default::default(), asked: Default::default() };
     let given: Vec<Option<String>> = (0..made.len()).map(|k| stored(k).filter(|n| names.taken.insert(n.to_string())).map(str::to_string)).collect();
     // A body with no stored name, or whose stored name another feature's body has, keeps the name
     // it has. One that lost it to the body it is stored for is numbered as a new one is.
@@ -47175,14 +47214,16 @@ fn eval_feature_kind(
                         });
                     }
                     let converted = converted.with_color(source.body.color());
-                    crate::lineage::reconstructed_tool(converted, positions, triangles, tolerance, kind)
+                    vec![crate::lineage::reconstructed_tool(converted, positions, triangles, tolerance, kind)]
                 }
                 crate::MeshConvertMethod::Reconstruct => {
-                    let made = crate::mesh_reconstruct::reconstruct(positions, triangles, tolerance).map_err(DocError::from).map_err(open_hint)?;
-                    if made.facet_faces > 0 {
+                    let parts = crate::mesh_reconstruct::reconstruct(positions, triangles, tolerance).map_err(DocError::from).map_err(open_hint)?;
+                    let facet_faces: usize = parts.iter().map(|p| p.facet_faces).sum();
+                    if facet_faces > 0 {
+                        let surface_faces: usize = parts.iter().map(|p| p.surface_faces).sum();
+                        let within = parts.iter().filter(|p| p.facet_faces > 0).map(|p| p.tolerance).fold(0.0, f64::max);
                         *warning = Some(format!(
-                            "{} faces on planes, cylinders, cones, spheres or tori; {} faces left as the mesh's facets, which no primitive holds within {} mm",
-                            made.surface_faces, made.facet_faces, made.tolerance
+                            "{surface_faces} faces on planes, cylinders, cones, spheres or tori; {facet_faces} faces left as the mesh's facets, which no primitive holds within {within} mm"
                         ));
                     }
                     let mut also = |note: String| {
@@ -47191,43 +47232,85 @@ fn eval_feature_kind(
                             None => note,
                         });
                     };
-                    if made.also_round > 0 {
+                    let also_round: usize = parts.iter().map(|p| p.also_round).sum();
+                    if also_round > 0 {
                         also(format!(
-                            "bands read as cylinders or cones in {} place(s) could also be one round face of a ball or ring, as the mesh's corners fit both",
-                            made.also_round
+                            "bands read as cylinders or cones in {also_round} place(s) could also be one round face of a ball or ring, as the mesh's corners fit both"
                         ));
                     }
-                    if made.also_bands > 0 {
+                    let also_bands: usize = parts.iter().map(|p| p.also_bands).sum();
+                    if also_bands > 0 {
+                        let off = parts.iter().map(|p| p.also_bands_off).fold(0.0, f64::max);
                         also(format!(
-                            "{} round face(s) of a ball or ring could also be two bands of cylinders or cones, as the mesh's corners fit both; the middles of the sides of the mesh's facets are up to {:.3} mm from the round face",
-                            made.also_bands, made.also_bands_off
+                            "{also_bands} round face(s) of a ball or ring could also be two bands of cylinders or cones, as the mesh's corners fit both; the middles of the sides of the mesh's facets are up to {off:.3} mm from the round face"
                         ));
                     }
-                    let converted = made.body.with_color(source.body.color());
-                    crate::lineage::reconstructed_primitives_tool(converted, positions, triangles, tolerance)
+                    let color = source.body.color();
+                    let named = |part: crate::mesh_reconstruct::Reconstructed| {
+                        let crate::mesh_reconstruct::Reconstructed { body, positions, triangles, .. } = part;
+                        crate::lineage::reconstructed_primitives_tool(body.with_color(color), &positions, &triangles, tolerance)
+                    };
+                    parts.into_iter().map(named).collect()
                 }
             };
             let stored = f.body_names.first().map(|n| n.trim()).filter(|n| !n.is_empty() && *n != source.name);
-            if *keep_mesh {
-                // The mesh stays, so the solid is a new body beside it. As Reduce Mesh's copy
-                // does, a stored placement for the new body wins; otherwise the mesh's placement
-                // is materialized in the solid's geometry, so the solid shows where the mesh does.
-                let name = mesh_convert_copy_name(st, f, body);
-                let converted = match doc.model_body_offset(source).copied().filter(|_| !doc.body_offsets.contains_key(&name)) {
-                    Some(offset) => crate::lineage::Traced { body: kernel::transform_matrix(&converted.body, offset)?, ..converted },
-                    None => converted,
+            let offset = doc.model_body_offset(source).copied();
+            // The solids of a mesh's other parts are new bodies beside the first, shown where the
+            // mesh is. They are named after the mesh (`Mesh (2)`), or beside a kept one after the
+            // first solid's own default (`Mesh Solid (2)`), whatever the first one is called.
+            let (name, others) = match stored {
+                _ if *keep_mesh => (mesh_convert_copy_name(st, f, body), format!("{body} Solid")),
+                // The solid takes the mesh's place, so the mesh's own name is free for it.
+                Some(stored) => (unique_body_name(st, stored), source.name.clone()),
+                None => (source.name.clone(), source.name.clone()),
+            };
+            let mut names = BodyNames::new(st);
+            names.taken.extend([name.clone(), others.clone()]);
+            names.asked.extend(f.body_names.iter().skip(1).map(|n| n.trim()).filter(|n| !n.is_empty()).map(String::from));
+            // The mesh goes, so where the first part has a name of its own, another can ask for the
+            // mesh's. The parts without a name are still numbered after it (#38132 review).
+            let mut free = !*keep_mesh && name != source.name;
+            let mut made: Vec<ModelBody> = Vec::with_capacity(converted.len());
+            let converted = converted.into_iter().map(|solid| solid.with_mesh_inputs(inputs.as_deref(), *named_by_inputs));
+            for (k, solid) in converted.enumerate() {
+                if k > 0 {
+                    let asked = free && f.body_names.get(k).is_some_and(|n| n.trim() == source.name);
+                    free &= !asked;
+                    let name = if asked { source.name.clone() } else { names.part_name(&f.body_names, k, &others) };
+                    made.push(ModelBody::traced_new(name, solid, f.id));
+                    continue;
+                }
+                // Beside a kept mesh the first solid is a new body too. As Reduce Mesh's copy does,
+                // a stored placement for it wins; otherwise the mesh's placement is materialized in
+                // the solid's geometry, so the solid shows where the mesh does.
+                let solid = match offset.filter(|_| *keep_mesh && !doc.body_offsets.contains_key(&name)) {
+                    Some(offset) => crate::lineage::Traced { body: kernel::transform_matrix(&solid.body, offset)?, ..solid },
+                    None => solid,
                 };
-                st.bodies.push(ModelBody::traced_new(name, converted, f.id));
+                made.push(ModelBody::traced_new(name.clone(), solid, f.id));
+            }
+            if *keep_mesh {
+                // So are the other parts' solids: one with a stored placement of its own is placed by
+                // that alone, the rest take the mesh's.
+                if let Some(offset) = offset.as_ref().filter(|m| !crate::is_identity(m)) {
+                    for part in made.iter_mut().skip(1).filter(|part| !doc.body_offsets.contains_key(&part.name)) {
+                        offset_piece(part, offset)?;
+                    }
+                }
+                st.bodies.extend(made);
                 return Ok(());
             }
-            // The solid takes the mesh's place, so the mesh's own name is free for it.
-            let name = match stored {
-                Some(stored) => unique_body_name(st, stored),
-                None => source.name.clone(),
-            };
-            let result = ModelBody::traced_new(name, converted.with_mesh_inputs(inputs.as_deref(), *named_by_inputs), f.id);
+            // A part is placed by what is stored under its name, as beside a kept mesh: the mesh's name
+            // has the mesh's placement. The rest lie where the mesh does.
+            if let Some(offset) = offset.as_ref().filter(|m| !crate::is_identity(m)) {
+                for part in made.iter_mut().filter(|part| !doc.body_offsets.contains_key(&part.name)) {
+                    offset_piece(part, offset)?;
+                }
+            }
+            let mut made = made.into_iter();
             let target = st.bodies.get_mut(index).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
-            *target = result;
+            *target = made.next().ok_or_else(|| DocError::Invalid("the mesh has no part to convert".into()))?;
+            st.bodies.extend(made);
             Ok(())
         }
         FeatureKind::MeshReduce { body, triangle_count, percentage, replace_source } => {
@@ -48114,16 +48197,55 @@ struct BodyNames {
     taken: std::collections::HashSet<String>,
     /// The next suffix worth trying for each base (smaller ones are all taken).
     next: std::collections::HashMap<String, usize>,
+    /// The names parts further on ask for, which [`Self::part_name`] numbers past.
+    asked: std::collections::HashSet<String>,
+}
+
+/// What stands before the number in the names of a mesh's parts past the first, when the mesh is
+/// called `source`: the name itself, or its start where a name with a number would be longer than one
+/// may be ([`MAX_BODY_NAME`](crate::drawing::view::MAX_BODY_NAME)).
+pub fn part_name_start(source: &str) -> &str {
+    // Room for " (99999)": the same start for every part, so their numbers count on.
+    const ROOM: usize = 8;
+    let source = source.trim();
+    let most = crate::drawing::view::MAX_BODY_NAME - ROOM;
+    source.char_indices().nth(most).and_then(|(end, _)| source.get(..end)).map_or(source, str::trim_end)
 }
 
 impl BodyNames {
     fn new(st: &ModelState) -> Self {
-        BodyNames { taken: st.bodies.iter().map(|b| b.name.clone()).collect(), next: std::collections::HashMap::new() }
+        BodyNames { taken: st.bodies.iter().map(|b| b.name.clone()).collect(), next: Default::default(), asked: Default::default() }
     }
     /// A mesh import honours the stored names in the same order as copy_body_name.
     fn import_copy(&mut self, stored: &[String], index: usize, source: &str) -> String {
         let base = stored.get(index).filter(|name| !name.trim().is_empty()).map(String::as_str).unwrap_or(source);
         self.unique(base)
+    }
+
+    /// The name of a mesh's part past the first: [`Self::import_copy`]'s, but no longer than a body's
+    /// name may be ([`MAX_BODY_NAME`](crate::drawing::view::MAX_BODY_NAME)), so commands that name the
+    /// body take it. Of a mesh whose name leaves no room for the number, the end is left out. A number
+    /// that a part further on has as its own name is passed over, so that part gets the name whether or
+    /// not the parts were there when it was given (#38132 review).
+    fn part_name(&mut self, stored: &[String], index: usize, source: &str) -> String {
+        const MOST: usize = crate::drawing::view::MAX_BODY_NAME;
+        let given = stored.get(index).map_or("", |name| name.trim());
+        self.asked.remove(given);
+        if !given.is_empty() && given.chars().count() <= MOST && self.taken.insert(given.to_string()) {
+            return given.to_string();
+        }
+        let base = if given.is_empty() { source.trim() } else { given };
+        let start = part_name_start(base);
+        if start != base {
+            self.taken.insert(start.to_string());
+        }
+        loop {
+            let name = self.unique(start);
+            if name == start || !self.asked.contains(&name) {
+                return name;
+            }
+            self.taken.remove(&name);
+        }
     }
 
     fn unique(&mut self, base: &str) -> String {
@@ -50981,6 +51103,29 @@ mod body_name_tests {
             assert_eq!(names.import_copy(&[], i, "Part"), expected);
         }
         assert_eq!(names.next.get("Part"), Some(&50_001));
+    }
+
+    /// #38132 review: the parts of a mesh whose name is as long as a body's name may be get names no
+    /// longer than that, all different; ` (2)` after the whole name made one that no command took. A
+    /// shorter name keeps every letter, and a stored name stays.
+    #[test]
+    fn the_parts_of_a_mesh_with_the_longest_name_have_names_a_command_takes() {
+        let most = crate::drawing::view::MAX_BODY_NAME;
+        for long in ["m".repeat(most), "\u{142}".repeat(most), "m".repeat(most - 7), format!("{} end", "m".repeat(most - 9))] {
+            let mut names = BodyNames::new(&ModelState::default());
+            names.taken.insert(long.clone());
+            let made: Vec<String> = (1..=120).map(|k| names.part_name(&[], k, &long)).collect();
+            assert!(made.iter().all(|n| n.chars().count() <= most && n.trim() == n), "{made:?}");
+            assert_eq!(made.iter().collect::<std::collections::HashSet<_>>().len(), 120);
+            assert!(made[0].ends_with(" (2)") && made[119].ends_with(" (121)"), "{made:?}");
+        }
+        let short = "m".repeat(most - 8);
+        let mut names = BodyNames::new(&ModelState::default());
+        names.taken.insert(short.clone());
+        let stored = ["".to_string(), "".to_string(), " Lid ".to_string()];
+        assert_eq!(names.part_name(&stored, 1, &short), format!("{short} (2)"));
+        assert_eq!(names.part_name(&stored, 2, &short), "Lid");
+        assert_eq!(names.part_name(&stored, 2, &short), "Lid (2)");
     }
 
     /// Copies of a renamed pattern numbered after its highest stored name (#372) take the first

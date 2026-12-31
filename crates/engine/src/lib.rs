@@ -1864,6 +1864,10 @@ impl ComputedCommands {
     }
 }
 
+/// The mesh conversions that made no bodies, with the names they keep, and those that made some, with
+/// how many.
+type DeferredConversions = (Vec<(u64, Vec<String>)>, Vec<(u64, usize)>);
+
 /// A check an app that embeds the engine runs before every command ([`Session::set_command_check`]):
 /// it is shown the command's id, its parameters and the session (read only), and returns `Ok` to
 /// let the command run or `Err(reason)` to refuse it.
@@ -2277,6 +2281,12 @@ pub struct Session {
     deferred_dirty: bool,
     /// With `deferred_dirty`: a run of moves of sketch points left it, not the other edits.
     deferred_moves: bool,
+    /// The mesh conversions as they were before the first of those edits, unbuilt and built
+    /// ([`cmd::unbuilt_conversions`], [`cmd::built_conversions`]): what they make once the design is
+    /// evaluated takes its looks by it.
+    deferred_conversions: DeferredConversions,
+    /// The designs the later edits of that run were made on, as the undo steps hold them.
+    deferred_docs: Vec<Arc<Document>>,
     world_cache: std::sync::Mutex<Option<WorldCache>>,
     /// The welds' beads in the view (display only), shared with this session's copies.
     weld_beads: Arc<std::sync::Mutex<weld_beads::WeldBeads>>,
@@ -3619,6 +3629,8 @@ impl Session {
             deferred_edits: Vec::new(),
             deferred_dirty: false,
             deferred_moves: false,
+            deferred_conversions: Default::default(),
+            deferred_docs: Vec::new(),
             saved: doc.clone(),
             forms_prototype: None,
             doc,
@@ -5214,8 +5226,17 @@ impl Session {
         self.defer_edit_refresh
     }
 
+    /// The first change of a run left to be evaluated later: the mesh conversions as they are now.
+    fn note_deferred_conversions(&mut self) {
+        if !self.deferred_dirty {
+            self.deferred_conversions = (cmd::unbuilt_conversions(self), cmd::built_conversions(self));
+            self.deferred_docs.clear();
+        }
+    }
+
     /// An edit changed feature `id` and left the design to be evaluated later.
     pub(crate) fn defer_edit(&mut self, id: u64) {
+        self.note_deferred_conversions();
         if !self.deferred_edits.contains(&id) {
             self.deferred_edits.push(id);
         }
@@ -5226,6 +5247,7 @@ impl Session {
     /// A plain `parameters.change` changed parameters (with nothing to settle) and left
     /// evaluation to a later step in the run.
     pub(crate) fn defer_param_edit(&mut self) {
+        self.note_deferred_conversions();
         self.deferred_dirty = true;
         self.deferred_moves = false;
     }
@@ -5234,6 +5256,7 @@ impl Session {
     /// where no body it removed has a shown state of its own to forget
     /// ([`Session::has_display_of`]).
     pub(crate) fn defer_delete(&mut self) {
+        self.note_deferred_conversions();
         self.deferred_dirty = true;
         self.deferred_moves = false;
     }
@@ -5253,6 +5276,7 @@ impl Session {
     /// the design whatever fails after it, so it leaves no feature to check
     /// ([`Session::take_deferred_edit_error`]).
     pub(crate) fn defer_sketch_move(&mut self) {
+        self.note_deferred_conversions();
         self.deferred_dirty = true;
         self.deferred_moves = true;
     }
@@ -5260,7 +5284,48 @@ impl Session {
     /// Evaluate the design deferred edits left, before something reads the model.
     pub(crate) fn flush_deferred_edits(&mut self) {
         if self.deferred_dirty {
+            let conversions = std::mem::take(&mut self.deferred_conversions);
             self.refresh();
+            // As after a command that evaluates at once. The next one finds the added parts there.
+            self.carry_deferred_looks(&conversions);
+        }
+    }
+
+    /// The parts of mesh conversions that deferred edits added, now that they are built, take the
+    /// first one's material and appearance: in the design, and in the undo steps between those edits,
+    /// which were stored before the parts were there (#38132 review).
+    fn carry_deferred_looks(&mut self, (unbuilt, built): &DeferredConversions) {
+        let was = self.doc.clone();
+        cmd::carry_looks_to_built(self, unbuilt);
+        cmd::carry_looks_to_added(self, built);
+        self.carry_looks_to_deferred_steps(&was);
+    }
+
+    /// The looks parts got since the design was `was`, for the undo steps between the deferred edits
+    /// just evaluated ([`Session::carry_deferred_looks`]).
+    fn carry_looks_to_deferred_steps(&mut self, was: &Document) {
+        let between = std::mem::take(&mut self.deferred_docs);
+        if between.is_empty() {
+            return;
+        }
+        let new = self.doc.clone();
+        let materials: Vec<_> = new.materials.iter().filter(|(part, _)| !was.materials.contains_key(*part)).collect();
+        let looks: Vec<_> = new.appearances.bodies.iter().filter(|(part, _)| !was.appearances.bodies.contains_key(*part)).collect();
+        let tints: Vec<_> = new.identification.bodies.iter().filter(|(part, _)| !was.identification.bodies.contains_key(*part)).collect();
+        if materials.is_empty() && looks.is_empty() && tints.is_empty() {
+            return;
+        }
+        for step in self.undo.iter_mut().filter(|step| between.iter().any(|doc| Arc::ptr_eq(doc, &step.doc))) {
+            let doc = Arc::make_mut(&mut step.doc);
+            for (part, material) in &materials {
+                doc.materials.entry((*part).clone()).or_insert_with(|| (*material).clone());
+            }
+            for (part, look) in &looks {
+                doc.appearances.bodies.entry((*part).clone()).or_insert_with(|| (*look).clone());
+            }
+            for (part, tint) in &tints {
+                doc.identification.bodies.entry((*part).clone()).or_insert(**tint);
+            }
         }
     }
 
@@ -5268,7 +5333,7 @@ impl Session {
     /// feature failure so a batch can restore its run checkpoint and replay step by step.
     pub(crate) fn flush_deferred_edits_checked(&mut self) -> Result<()> {
         if self.deferred_dirty {
-            self.refresh();
+            self.flush_deferred_edits();
             if let Some(e) = self.take_deferred_edit_error() {
                 return Err(EngineError::Other(e));
             }
@@ -7763,6 +7828,13 @@ impl Session {
             && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint" | "file.save" | "file.save_as")
             && cmd::piece_names::may_split_first(&self.doc))
         .then(|| self.model.state());
+        let unbuilt_conversions = if track_copy_appearances { cmd::unbuilt_conversions(self) } else { Vec::new() };
+        let built_conversions = if track_copy_appearances { cmd::built_conversions(self) } else { Vec::new() };
+        // Deferred edits this command evaluates stay in the design when it fails.
+        let deferred_conversions = self.deferred_dirty.then(|| self.deferred_conversions.clone());
+        if self.deferred_dirty {
+            self.deferred_docs.push(before.doc.clone());
+        }
         let previous_copies = if track_copy_appearances { self.snapshot_copy_bodies() } else { std::collections::HashMap::new() };
         // Undo, redo, a rolled-back batch or a cancelled sketch may have put back a design with an
         // older id counter: an edit starts past every id the session gave out (#28014), as part of
@@ -8054,6 +8126,18 @@ impl Session {
                         cmd::kept_body::drop_mended_errors(&mut v, &self.doc, &self.model);
                     }
                     if pin {
+                        let was = self.doc.clone();
+                        // Another design's conversions are not the ones listed (#38132 review).
+                        if !unbuilt_conversions.is_empty() && self.replacements == replacements {
+                            cmd::carry_looks_to_built(self, &unbuilt_conversions);
+                        }
+                        if !built_conversions.is_empty() && self.replacements == replacements {
+                            cmd::carry_looks_to_added(self, &built_conversions);
+                        }
+                        if deferred_conversions.is_some() && self.replacements == replacements {
+                            self.carry_looks_to_deferred_steps(&was);
+                        }
+                        drop(was);
                         if let Some(was) = unsplit {
                             cmd::piece_names::evaluate_first_splits(self, &was);
                         }
@@ -8097,6 +8181,13 @@ impl Session {
                     self.settle_pattern_names();
                     self.pin_body_names();
                     self.pin_dropped_link_names();
+                }
+                // An edit that changes nothing evaluates the deferred ones before it all the same
+                // (#38132 review).
+                if let Some(conversions) = deferred_conversions.as_ref().filter(|_| !changed && !self.deferred_dirty)
+                    && self.replacements == replacements
+                {
+                    self.carry_deferred_looks(conversions);
                 }
                 if let Some((before_doc, before)) = &rolled_back_before {
                     let failing = cmd::newly_failing_in_history(self, before_doc, before);
@@ -8210,6 +8301,10 @@ impl Session {
                         self.refresh_render(&previous_doc);
                     } else {
                         self.refresh();
+                        // As where the edits are evaluated by themselves (#38132 review).
+                        if let Some(conversions) = deferred_conversions.filter(|_| self.replacements == replacements) {
+                            self.carry_deferred_looks(&conversions);
+                        }
                     }
                 }
                 if let Some((nets, comb)) = before_inspection_picks
@@ -8658,6 +8753,8 @@ impl Session {
             deferred_edits: Vec::new(),
             deferred_dirty: false,
             deferred_moves: false,
+            deferred_conversions: Default::default(),
+            deferred_docs: Vec::new(),
             doc: self.doc.clone(),
             model: self.model.clone(),
             undo: Vec::new(),
@@ -8982,6 +9079,8 @@ impl Session {
             deferred_edits: Vec::new(),
             deferred_dirty: false,
             deferred_moves: false,
+            deferred_conversions: Default::default(),
+            deferred_docs: Vec::new(),
             doc: Arc::clone(&self.doc),
             model: Model::default(),
             undo: Vec::new(),

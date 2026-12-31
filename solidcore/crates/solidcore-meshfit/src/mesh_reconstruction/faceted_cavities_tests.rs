@@ -403,12 +403,18 @@ fn a_cavity_that_crosses_its_solid_is_refused_in_every_facet_order() {
     for (name, mesh) in [("notch", notch), ("two solids", beside), ("far", far)] {
         for (start, mesh) in facet_orders(&mesh, 12).iter().enumerate() {
             let refusal = converted(mesh).expect_err(&format!("{name}, start {start}"));
+            let (what, place) = refusal.split_once(": shell ").unwrap_or((&refusal, ""));
             assert_eq!(
-                refusal,
+                what,
                 "faceted solid failed geometry validation: Bad Inner shells: NonInfiniteRegion \
                  Inner shell is not geometrically inside its containing outerShell: the two \
                  shells cross",
                 "{name}, start {start}"
+            );
+            // The cavity is named by where it is, whichever facet comes first.
+            assert!(
+                place.ends_with("around (4.0, 4.0, 5.0) mm"),
+                "{name}, start {start}: {refusal}"
             );
         }
     }

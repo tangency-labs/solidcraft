@@ -3800,7 +3800,7 @@ fn rename_body(s: &mut Session, p: &Value) -> Result<Value> {
             s.finish_renames(&mut owed);
         }
         let before = s.doc.clone();
-        let one = match rename_one(s, cmd, old, target, true) {
+        let one = match rename_one_of(s, cmd, old, target, true, &targets) {
             Ok(one) => one,
             Err(e) => {
                 // The session puts the design and the visibility back; the selection is this
@@ -4396,6 +4396,19 @@ fn copy_number(stored: &str, derived: &str) -> Option<String> {
     (!number.is_empty() && number.bytes().all(|c| c.is_ascii_digit())).then(|| number.to_string())
 }
 
+/// Whether feature `f` numbers bodies it makes after the body `source` (`Block (2)`): a body
+/// Pattern its copies, unless a template names them (#23605), and Convert Mesh the solids of the
+/// mesh's parts past the first (#36008).
+fn numbers_after(f: &solidcraft_doc::Feature, source: &str) -> bool {
+    match &f.kind {
+        FeatureKind::Pattern { bodies, body_name_template: None, .. } => {
+            bodies.iter().any(|b| b.0 == source) || f.inactive_pattern_pieces.as_ref().is_some_and(|p| p.source() == source)
+        }
+        FeatureKind::MeshConvert { body, .. } => body.0 == source,
+        _ => false,
+    }
+}
+
 /// The join that split body `name` off one of its targets, where its name is kept (#30840): the
 /// last one whose pieces include it ([`split_pieces`]). `None` for a body that is no such piece.
 /// A piece is known by its name and the feature that made it, which it keeps through later changes:
@@ -4473,6 +4486,20 @@ fn apply_feature_body_renames(
     renames: &BTreeMap<String, String>,
     st: &solidcraft_doc::ModelState,
 ) -> Result<()> {
+    apply_body_renames(s, cmd, fid, pairs, renames, st, &[])
+}
+
+/// [`apply_feature_body_renames`], where the command still gives bodies the names `promised`: a copy or
+/// part that follows a renamed body takes none of them.
+fn apply_body_renames(
+    s: &mut Session,
+    cmd: &str,
+    fid: u64,
+    pairs: &[(String, String)],
+    renames: &BTreeMap<String, String>,
+    st: &solidcraft_doc::ModelState,
+    promised: &[String],
+) -> Result<()> {
     // Each body is the k-th new body of its feature; its siblings keep the names they have now
     // (unpinned pattern copies would otherwise be renumbered into the freed name, #265). That
     // includes siblings whose stored name is shared: the solids of a STEP file with one label
@@ -4546,40 +4573,59 @@ fn apply_feature_body_renames(
     let max_k = indexed.iter().map(|(_, k, _)| *k).max().unwrap_or(0);
     let has_chain = renames.values().any(|target| renames.contains_key(target));
     // A pattern's copies named after a source (`Block (2)`) take the source's new name while the
-    // pattern is not built yet (#22761). A template names its copies itself (#23605), and a copy
-    // another feature already names keeps its name.
+    // pattern is not built yet (#22761), and so do the solids of a mesh's other parts. A template
+    // names its copies itself (#23605), and a copy another feature already names keeps its name.
     let marker = s.doc.marker.unwrap_or(usize::MAX);
-    let unbuilt: HashSet<u64> = s.doc.features.iter().enumerate().filter(|(i, _)| *i >= marker).map(|(_, f)| f.id).collect();
+    let mut unbuilt: HashSet<u64> = s.doc.features.iter().enumerate().filter(|(i, _)| *i >= marker).map(|(_, f)| f.id).collect();
+    // A mesh conversion that is suppressed or failed makes no solids to rename either.
+    let conversions = super::unbuilt_conversions(s);
+    // What is kept under the name of a part that is not built waits for that part. A body that takes
+    // the name now is not of the mesh, and has only what it had (#38132 review).
+    let mut waiting: Vec<String> = pairs
+        .iter()
+        .map(|(_, target)| target)
+        .filter(|target| st.body(target).is_none() && conversions.iter().any(|(_, names)| names.contains(target)))
+        .cloned()
+        .collect();
+    unbuilt.extend(conversions.into_iter().map(|(id, _)| id));
     let follows: Vec<(String, String, String)> = pairs
         .iter()
-        .filter_map(|(old, target)| {
-            let derived = format!("{old} (");
-            let any = s.doc.features.iter().any(|f| {
-                unbuilt.contains(&f.id)
-                    && matches!(&f.kind, FeatureKind::Pattern { bodies, body_name_template: None, .. }
-                        if bodies.iter().any(|b| b.0 == *old) || f.inactive_pattern_pieces.as_ref().is_some_and(|p| p.source() == *old))
-                    && f.body_names.iter().chain(f.inactive_pattern_pieces.iter().flat_map(|p| p.names())).any(|n| n.starts_with(&derived))
-            });
-            any.then(|| (old.clone(), target.clone(), derived))
+        .flat_map(|(old, target)| {
+            let (features, unbuilt) = (&s.doc.features, &unbuilt);
+            // A long name is shortened before its parts are numbered (#38132 review).
+            let start = solidcraft_doc::part_name_start(old);
+            let short = (start != old.trim()).then(|| format!("{start} ("));
+            [Some(format!("{old} (")), short].into_iter().flatten().filter_map(move |derived| {
+                let any = features.iter().any(|f| {
+                    let mut names = f.body_names.iter().chain(f.inactive_pattern_pieces.iter().flat_map(|p| p.names()));
+                    unbuilt.contains(&f.id) && numbers_after(f, old) && names.any(|n| n.starts_with(&derived))
+                });
+                any.then(|| (old.clone(), target.clone(), derived))
+            })
         })
         .collect();
     let mut taken: HashSet<String> = HashSet::new();
+    // The names bodies have now: a part that is not built yet may be stored under one of them, and the
+    // look kept under it is that body's (#38132 review).
+    let live: HashSet<String> = if follows.is_empty() { HashSet::new() } else { st.bodies.iter().map(|b| b.name.clone()).collect() };
     let mut copies_named_elsewhere: Vec<bool> = Vec::new();
     if !follows.is_empty() {
         taken.extend(st.bodies.iter().map(|b| b.name.clone()));
+        taken.extend(pairs.iter().map(|(_, target)| target).chain(promised).cloned());
         for f in &s.doc.features {
             taken.extend(f.body_names.iter().cloned());
             if let FeatureKind::Remove { bodies, .. } = &f.kind {
                 taken.extend(bodies.iter().map(|b| b.0.clone()));
             }
         }
-        // As the feature's JSON writes the name: a quote or a backslash in it is escaped there.
+        // As the feature's JSON writes the name: a quote or a backslash in it is escaped there. An import
+        // names no body of the design, but its file can be called as one (#38132 review).
         copies_named_elsewhere = follows
             .iter()
             .map(|(old, _, derived)| {
                 let quoted =
                     serde_json::to_string(derived).map(|json| json.trim_end_matches('"').to_string()).unwrap_or_else(|_| format!("\"{derived}"));
-                s.doc.features.iter().any(|f| {
+                s.doc.features.iter().filter(|f| !matches!(f.kind, FeatureKind::MeshImport { .. } | FeatureKind::Import { .. })).any(|f| {
                     !matches!(&f.kind, FeatureKind::Pattern { bodies, .. } if !bodies.is_empty() && bodies.iter().all(|b| b.0 == *old))
                         && (f.participants.iter().any(|b| b.starts_with(derived.as_str()))
                             || serde_json::to_string(&f.kind).is_ok_and(|json| json.contains(&quoted)))
@@ -4685,20 +4731,25 @@ fn apply_feature_body_renames(
         let mut piece_renames: BTreeMap<String, String> = BTreeMap::new();
         // An unbuilt pattern's copies named after a renamed source take the new name (#22761),
         // unless a template names them itself (#23605) or another feature already names a copy.
-        if !follows.is_empty() && unbuilt.contains(&f.id) && matches!(&f.kind, FeatureKind::Pattern { body_name_template: None, .. }) {
+        // So do the solids of a mesh's parts past the first ([`numbers_after`]). A name asked for
+        // by hand stays, also where it reads as a numbered one (`Block (9)`).
+        if !follows.is_empty() && unbuilt.contains(&f.id) {
             // The renames of one call are simultaneous (A -> B with B -> C): each copy follows its
             // own source once, from the name it had before, so a copy of A ends as B's, not C's.
             let before = f.body_names.clone();
             let before_pieces: Vec<String> = f.inactive_pattern_pieces.as_ref().map(|p| p.names().to_vec()).unwrap_or_default();
+            let asked = f.requested_body_names.clone();
+            let by_hand = |i: usize, stored: &String| asked.get(i).is_some_and(|name| name == stored);
+            let converts = matches!(f.kind, FeatureKind::MeshConvert { .. });
             for ((old, target, derived), named_elsewhere) in follows.iter().zip(&copies_named_elsewhere) {
-                if !*named_elsewhere
-                    && matches!(&f.kind, FeatureKind::Pattern { bodies, body_name_template: None, .. }
-                        if bodies.iter().any(|b| b.0 == *old) || f.inactive_pattern_pieces.as_ref().is_some_and(|p| p.source() == *old))
-                {
+                if !*named_elsewhere && numbers_after(f, old) {
                     let renamed: Vec<(usize, String)> = before
                         .iter()
                         .enumerate()
+                        .filter(|(i, stored)| !by_hand(*i, stored) && !(converts && live.contains(*stored)))
                         .filter_map(|(i, stored)| copy_number(stored, derived).map(|number| (i, format!("{target} ({number})"))))
+                        // One that would be longer than a name may be keeps the name it has.
+                        .filter(|(_, new)| new.chars().count() <= MAX_BODY_NAME)
                         .collect();
                     if renamed.iter().all(|(i, new)| before.get(*i) == Some(new) || !taken.contains(new)) {
                         for (i, new) in renamed {
@@ -4765,16 +4816,33 @@ fn apply_feature_body_renames(
             remapped_inactive.push(f.id);
         }
     }
-    d.rename_body_keys_batch(pairs);
-    d.rename_body_keys_batch(&renamed_copies);
+    // A part whose name a body takes here, and that gets another one by it, takes what is kept for it
+    // along: all of these renames are one step (#38132 review).
+    waiting.retain(|name| !renamed_copies.iter().any(|(old, _)| old == name));
+    super::features::drop_looks(d, &waiting);
+    // Nor does the body go where that part was moved to: its own place comes along below.
+    for name in &waiting {
+        d.body_offsets.remove(name);
+        // Nor is it in that part's component, out of the mass, without edges, or anything else that
+        // was set for the part: what is kept by a body's name, as `rename_body_keys_batch` lists it.
+        d.body_components.remove(name);
+        d.file_materials.remove(name);
+        d.collision_shapes.remove(name);
+        d.body_visual_styles.remove(name);
+        d.edgeless_bodies.remove(name);
+        d.triangle_edge_bodies.remove(name);
+        d.massless_bodies.remove(name);
+        d.body_masses.remove(name);
+        d.print_faces.remove(name);
+        d.plastic.assigned.remove(name);
+    }
+    let moved: Vec<(String, String)> = pairs.iter().chain(&renamed_copies).cloned().collect();
+    d.rename_body_keys_batch(&moved);
     d.rename_measured_bodies(&measured);
     if !d.canvases.is_empty() {
         d.rename_canvas_bodies_batch(pairs, st);
     }
-    let mut logged: Vec<(String, String)> = Vec::with_capacity(pairs.len() + renamed_copies.len());
-    logged.extend(pairs.iter().cloned());
-    logged.extend(renamed_copies);
-    d.note_body_renames(logged);
+    d.note_body_renames(moved);
     for id in remapped_inactive {
         s.forget_noted_pattern(id);
     }
@@ -4788,6 +4856,12 @@ fn apply_feature_body_renames(
 /// Without `move_removed`, the name of a removed body is refused, and that of a used-up body or one that
 /// isn't in the model is not looked at.
 pub(super) fn rename_one(s: &mut Session, cmd: &str, given: &str, name: &str, move_removed: bool) -> Result<BodyRenamed> {
+    rename_one_of(s, cmd, given, name, move_removed, &[])
+}
+
+/// [`rename_one`] as one of several renames in a command: a copy or part that follows the body's new
+/// name takes none of `promised`, the names the command gives to bodies (#38132 review).
+fn rename_one_of(s: &mut Session, cmd: &str, given: &str, name: &str, move_removed: bool, promised: &[String]) -> Result<BodyRenamed> {
     // A placed copy's name (`KB (K:2)`, the name the browser lists a pasted placement's body by)
     // means the body it shows, as appearance.assign takes it (#9740): renaming it renames that body,
     // in every placement of its component (#10017).
@@ -4842,7 +4916,7 @@ pub(super) fn rename_one(s: &mut Session, cmd: &str, given: &str, name: &str, mo
     let fid = join_piece_owner(s, &st, &old).unwrap_or(maker);
     let pairs = vec![(old.clone(), name.to_string())];
     let renames = BTreeMap::from([(old.clone(), name.to_string())]);
-    apply_feature_body_renames(s, cmd, fid, &pairs, &renames, &st)?;
+    apply_body_renames(s, cmd, fid, &pairs, &renames, &st, promised)?;
     // A sketch projecting the body in another placement of its component keeps it.
     super::sketch_project::follow_placed_renames(s.doc_mut(), &st, &placed, Some((&old, name)));
     s.remember_body_rename(&previous, &old, name);

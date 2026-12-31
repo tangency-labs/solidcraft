@@ -5,7 +5,8 @@
 //! kernel's.
 
 use solidcore::mesh_reconstruction::{
-    convert, MeshReconstruction as KernelReconstruction, ReconstructionError, Strips, MAX_TRIANGLES,
+    convert, separate_parts, MeshReconstruction as KernelReconstruction, ReconstructionError,
+    Strips, MAX_TRIANGLES,
 };
 pub use solidcore::mesh_reconstruction::{Overlaps, ReconstructionKind, FACE_ORDER_VERSION};
 use solidcore::SolidError;
@@ -175,9 +176,9 @@ fn native_points(positions: &[Vec3]) -> Vec<solidcore::Vec3> {
 
 /// The kernel's answer as a kernel call's ([`run`]): a refusal of the mesh in its own words, any
 /// other failure as the kernel's error.
-fn answered(
-    answer: std::result::Result<KernelReconstruction, ReconstructionError>,
-) -> solidcore::Result<Result<KernelReconstruction>> {
+fn answered<T>(
+    answer: std::result::Result<T, ReconstructionError>,
+) -> solidcore::Result<Result<T>> {
     match answer {
         Err(ReconstructionError::FacetedValidity { check, detail }) => {
             let reason = detail.map_or_else(
@@ -191,7 +192,7 @@ fn answered(
             reason,
         })) => Ok(Err(Error::Mesh(reason.into()))),
         Err(ReconstructionError::Kernel(error)) => Err(error),
-        Ok(fitted) => Ok(Ok(fitted)),
+        Ok(made) => Ok(Ok(made)),
     }
 }
 
@@ -204,6 +205,40 @@ fn exported(fitted: KernelReconstruction) -> Result<MeshReconstruction> {
         kind,
         overlapping,
     })
+}
+
+/// A separate part of a mesh, over corners of its own ([`separate_mesh_parts`]).
+#[derive(Clone, Debug)]
+pub struct MeshPart {
+    /// The corners the part's shells use, in the mesh's order (mm).
+    pub positions: Vec<Vec3>,
+    /// The part's outside first, wound outward, then each hollow in it, wound into the hollow.
+    pub shells: Vec<Vec<[u32; 3]>>,
+}
+
+/// The separate parts of a closed mesh, each with the hollows in it, in the order of their first
+/// facets: [`separate_parts`]. Empty for a mesh that is one closed surface, or whose surfaces are
+/// not all closed.
+///
+/// # Errors
+/// A hollow that crosses the outside of a part, a shell wound as a hollow that lies in no part,
+/// and cancellation.
+pub fn separate_mesh_parts(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<Vec<MeshPart>> {
+    let native = native_points(positions);
+    let parts = run("reconstruct mesh", |k| {
+        answered(separate_parts(k, &native, triangles))
+    })??;
+    Ok(parts
+        .into_iter()
+        .map(|part| MeshPart {
+            positions: part
+                .positions
+                .iter()
+                .map(|p| Vec3::new(p.x, p.y, p.z))
+                .collect(),
+            shells: part.shells,
+        })
+        .collect())
 }
 
 /// A source mesh repaired toward the closed boundary of a solid, with what was done to it.

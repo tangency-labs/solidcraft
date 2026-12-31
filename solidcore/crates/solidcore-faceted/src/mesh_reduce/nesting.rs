@@ -81,8 +81,47 @@ pub fn met_shells(
     from: &[usize],
     others: &[usize],
     rounding: impl Fn(&Triangle, &Triangle) -> f64,
+    cancel: impl FnMut() -> bool,
+) -> Result<Vec<BTreeMap<usize, Beside>>> {
+    let facets = Facets {
+        positions,
+        triangles,
+        joined: triangles,
+    };
+    met_shells_of(facets, shells, from, others, rounding, cancel)
+}
+
+/// The facets of shells whose corners may have been joined to close them.
+#[derive(Clone, Copy)]
+pub struct Facets<'a> {
+    /// The corners.
+    pub positions: &'a [Vec3],
+    /// Each facet where it is.
+    pub triangles: &'a [[u32; 3]],
+    /// The same facets over their joined corners, which say what facet is across a side. Facets
+    /// past its end were folded away by the joining and are across none.
+    pub joined: &'a [[u32; 3]],
+}
+
+/// [`met_shells`] of facets that close their shells over joined corners only, and are where their own
+/// corners are (#38132 review): without the facet across a side, a wall met along that side would say
+/// nothing.
+///
+/// # Errors
+/// Those of [`met_shells`].
+pub fn met_shells_of(
+    facets: Facets<'_>,
+    shells: &[Vec<usize>],
+    from: &[usize],
+    others: &[usize],
+    rounding: impl Fn(&Triangle, &Triangle) -> f64,
     mut cancel: impl FnMut() -> bool,
 ) -> Result<Vec<BTreeMap<usize, Beside>>> {
+    let Facets {
+        positions,
+        triangles,
+        joined,
+    } = facets;
     if from.is_empty() || others.is_empty() {
         return Ok(vec![BTreeMap::new(); from.len()]);
     }
@@ -92,21 +131,28 @@ pub fn met_shells(
         let [a, b, c] = triangles.get(id)?.map(corner);
         Some([a?, b?, c?])
     };
-    // The facets in the index, with their shells, and their directed sides with the third corner:
-    // the facet across a side runs it backwards.
+    // The facets in the index, with their shells, and their shells' directed sides with the third
+    // corner: the facet across a side runs it backwards.
     let (mut walls, mut sides) = (Vec::new(), Vec::new());
     for &shell in others {
         for &id in shells.get(shell).ok_or_else(missing)? {
-            let &[a, b, c] = triangles.get(id).ok_or_else(missing)?;
+            let &[far_a, far_b, far_c] = triangles.get(id).ok_or_else(missing)?;
             // A facet without its corners would have no box in the index and never be met.
             corners(id).ok_or_else(missing)?;
             walls.push((id, shell));
-            sides.extend([((a, b), c), ((b, c), a), ((c, a), b)]);
+            if let Some(&[a, b, c]) = joined.get(id) {
+                sides.extend([
+                    ((shell, a, b), far_c),
+                    ((shell, b, c), far_a),
+                    ((shell, c, a), far_b),
+                ]);
+            }
         }
     }
     sides.sort_unstable();
-    let across = |a: u32, b: u32| -> Option<Point> {
-        let at = sides.binary_search_by_key(&(b, a), |side| side.0).ok()?;
+    let across = |shell: usize, a: u32, b: u32| -> Option<Point> {
+        let key = (shell, b, a);
+        let at = sides.binary_search_by_key(&key, |side| side.0).ok()?;
         sides.get(at).and_then(|&(_, far)| corner(far))
     };
     check_cancel(&mut cancel)?;
@@ -124,10 +170,15 @@ pub fn met_shells(
                     let &(id, other) = walls.get(at).ok_or_else(missing)?;
                     let seen = met.entry(other).or_default();
                     if other != shell && !seen.crosses() {
-                        let &[a, b, c] = triangles.get(id).ok_or_else(missing)?;
                         let wall = Facet {
                             corners: corners(id).ok_or_else(missing)?,
-                            across: [across(a, b), across(b, c), across(c, a)],
+                            across: joined.get(id).map_or([None; 3], |&[a, b, c]| {
+                                [
+                                    across(other, a, b),
+                                    across(other, b, c),
+                                    across(other, c, a),
+                                ]
+                            }),
                         };
                         let rounding = rounding(&wall.corners, &facet);
                         seen.add(beside(&wall, facet, rounding).unwrap_or_default());
