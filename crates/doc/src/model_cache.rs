@@ -698,6 +698,12 @@ impl Writer {
         if !parted.is_empty() {
             record["parted"] = json!(parted);
         }
+        // The names faces had before a projected curve was laid out anew, beside `info` as well.
+        let earlier: Vec<(usize, &std::collections::BTreeMap<String, bool>)> =
+            names.info.iter().enumerate().filter(|(_, i)| !i.earlier.is_empty()).map(|(face, i)| (face, &i.earlier)).collect();
+        if !earlier.is_empty() {
+            record["earlier"] = json!(earlier);
+        }
         self.names.push(record);
         self.names_index.insert(id, self.names.len() - 1);
         self.names.len() - 1
@@ -1440,6 +1446,12 @@ impl SavedModel {
                     info.get_mut(face).ok_or_else(|| bad("saved model: names"))?.parted = roles;
                 }
             }
+            if let Some(earlier) = n.get("earlier") {
+                let earlier: Vec<(usize, std::collections::BTreeMap<String, bool>)> = decode(earlier).map_err(|_| bad("saved model: names"))?;
+                for (face, had) in earlier {
+                    info.get_mut(face).ok_or_else(|| bad("saved model: names"))?.earlier = had;
+                }
+            }
             names.push(Arc::new(Names::new(faces, info)));
         }
         let sketches: Vec<Arc<SolvedSketch>> = kernel::map_on_threads(list("sketches")?, 16, |s: &Json| -> Result<Arc<SolvedSketch>> {
@@ -2134,6 +2146,18 @@ impl SavedModel {
         let ran = |f: &Json| f.get("skipped").and_then(Json::as_bool) == Some(false) && f.get("errored").and_then(Json::as_bool) != Some(true);
         let state = |f: &Json| f.get("state").and_then(Json::as_u64).and_then(|i| states.get(usize::try_from(i).ok()?)).cloned();
         Ok(features.iter().map(|f| state(f).filter(|_| ran(f))).collect())
+    }
+
+    /// The features whose saved result the kernel's making of bodies (`make`) has changed since: their
+    /// record's tag has a lower number for that family than this build. A feature without a tag, or
+    /// that made nothing, is not among them.
+    #[must_use]
+    pub fn made_by_older_kernel(&self) -> std::collections::BTreeSet<u64> {
+        use kernel::result_versions::{Family, version};
+        let own = u64::from(version(Family::Make));
+        let made = |f: &Json| f.get("results").and_then(|tag| tag.get(Family::Make.name())).and_then(Json::as_u64);
+        let features = self.records.get("features").and_then(Json::as_array).map(Vec::as_slice).unwrap_or_default();
+        features.iter().filter(|f| made(f).is_some_and(|n| n < own)).filter_map(|f| f.get("id").and_then(Json::as_u64)).collect()
     }
 
     /// The features of `doc` that this model has built and that fail in `model`, the same design
