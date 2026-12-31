@@ -502,3 +502,52 @@ fn a_hand_over_stopped_at_the_topology_is_tried_again() {
         assert!(adopt::kept_import(body, NAME).is_some(), "{what}: kept");
     }
 }
+
+/// Legs 6 and 6 from the path, along a line of 50, a quarter turn of radius 50 toward the first leg
+/// and a line of 50.
+fn bead() -> (solidcraft_kernel_api::Plane, solidcraft_kernel_api::Region2, [crate::PathSeg; 3]) {
+    use solidcraft_kernel_api::{Loop2, Plane, Region2, Seg2, Vec2};
+    let v = Vec3::new;
+    let [a, b, c] = [Vec2::new(0.0, 0.0), Vec2::new(6.0, 0.0), Vec2::new(0.0, 6.0)];
+    let segs = vec![Seg2::Line { a, b }, Seg2::Line { a: b, b: c }, Seg2::Line { a: c, b: a }];
+    let path = [
+        crate::PathSeg::Line { a: v(0.0, 0.0, 0.0), b: v(50.0, 0.0, 0.0) },
+        crate::PathSeg::Arc { a: v(50.0, 0.0, 0.0), center: v(50.0, 50.0, 0.0), axis: v(0.0, 0.0, 1.0), angle: std::f64::consts::FRAC_PI_2 },
+        crate::PathSeg::Line { a: v(100.0, 50.0, 0.0), b: v(100.0, 100.0, 0.0) },
+    ];
+    let start = Plane { origin: v(0.0, 0.0, 0.0), x: v(0.0, 1.0, 0.0), y: v(0.0, 0.0, 1.0) };
+    (start, Region2 { outer: Loop2 { segs }, holes: Vec::new() }, path)
+}
+
+/// The smooth sweep in a design that runs on another kernel is that kernel's body, with the same few
+/// faces: three walls and two ends, three more walls where a tapered end's crease parts them. Its
+/// volume is the area of 18 along the path its centroid draws, 2 mm toward the bend's centre
+/// (100 + 48 π/2), less what the ends lose: a taper over 6 keeps a third of that length and a
+/// rounded end two thirds, but for the tip.
+#[test]
+fn a_smooth_sweep_is_held_by_the_design_s_own_kernel() {
+    use crate::held_kernel::WorkKernel;
+    use crate::{PathEnd, sweep_smooth};
+    let (start, region, path) = bead();
+    let long = 100.0 + 48.0 * std::f64::consts::FRAC_PI_2;
+    let square = [PathEnd::Square; 2];
+    let kernel = reader(|_, read| Ok(read));
+    let work = WorkKernel::only(kernel.clone());
+    for (ends, faces, along, near) in [(square, 5, long, 1e-3), ([PathEnd::Taper(6.0), PathEnd::Round(6.0)], 8, long - 4.0 - 2.0, 5e-3)] {
+        let sweep = || sweep_smooth(&start, &region, &path, 5e-3, ends).unwrap().expect("a smooth path");
+        let (own, given) = (sweep(), work.run(sweep));
+        assert!(held(&given) && !held(&own), "{ends:?}: the design's kernel holds it");
+        let [a, b] = [&own, &given].map(|body| crate::measure::measure_mass(body).unwrap().volume);
+        assert!((b - 18.0 * along).abs() < near * 18.0 * along, "{ends:?}: {b} for {}", 18.0 * along);
+        assert!((a - b).abs() < 1e-9 * a, "{ends:?}: {b}, solidcore's {a}");
+        assert_eq!([own.face_count(), given.face_count()], [faces; 2], "{ends:?}");
+    }
+    assert_eq!(kernel.asked.load(Ordering::Relaxed), 2, "each handed over once");
+    // A corner is for the exact sweep, whoever holds the bodies.
+    let aside = crate::PathSeg::Line { a: Vec3::new(50.0, 0.0, 0.0), b: Vec3::new(50.0, 50.0, 0.0) };
+    assert!(work.run(|| sweep_smooth(&start, &region, &[path[0], aside], 5e-3, square)).unwrap().is_none());
+    // A kernel that does not read the model has no solidcore body put in its design.
+    let probe = WorkKernel::only(Arc::new(solidcraft_kernel_probe::ProbeKernel));
+    let refused = probe.run(|| sweep_smooth(&start, &region, &path, 5e-3, square)).unwrap_err();
+    assert!(matches!(refused, crate::KernelError::Refused { .. }), "{refused}");
+}
