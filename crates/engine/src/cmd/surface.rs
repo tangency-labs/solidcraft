@@ -13097,7 +13097,9 @@ mod tests {
     /// edit puts another pick first (#34044). `L` (20 along y = 0, 20 along x = 20, 10 high) by 2, named
     /// `overall`, and by `overall * 2`: 10 · (40 + 2 + 4) = 460, face 2 out at x = 24. With the picks the
     /// other way round face 2 comes first and still moves 4, and by 3 for face 1 afterwards it moves 6:
-    /// 10 · (40 + 3 + 6) = 490. With face 1's pick taken away, face 2 alone, 20 by 10, stays at 4.
+    /// 10 · (40 + 3 + 6) = 490. With face 1's pick taken away, face 2 alone, 20 by 10, stays at 4. So it
+    /// does at `overall ^ 2 / (1 mm)`, 36 with face 1 by 6 (10 · (40 + 6 + 36) = 820, x = 56), also where
+    /// the 6 is written `2 * 3`, which has no unit of its own (#35565 review).
     #[cfg(feature = "solidcore")]
     #[test]
     fn offset_distance_that_reads_the_first_picks_follows_it_through_a_reorder() {
@@ -13133,6 +13135,17 @@ mod tests {
         at(&s, 460.0, 24.0, "undone");
         redefine(&mut s, json!([two]));
         at(&s, 200.0, 24.0, "face 2 alone");
+        run(&mut s, "edit.undo", json!({}));
+
+        run(&mut s, "parameters.change", json!({"name": made[2], "expression": "overall ^ 2 / (1 mm)"}));
+        for six in ["2 * 3", "6"] {
+            run(&mut s, "parameters.change", json!({"name": "overall", "expression": six}));
+            at(&s, 820.0, 56.0, six);
+            let params = json!({"body": "L", "faces": [two], "distance": six, "body_name": "O"});
+            run(&mut s, "timeline.redefine", json!({"feature": "Off", "command": "surface.offset", "params": params}));
+            at(&s, 200.0, 56.0, &format!("{six}, face 2 alone"));
+            run(&mut s, "edit.undo", json!({}));
+        }
     }
 
     /// Two edits, one after the other: `L` of [`offset_distance_that_reads_the_first_picks_follows_it_through_a_reorder`],

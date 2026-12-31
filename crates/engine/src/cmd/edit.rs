@@ -5892,11 +5892,28 @@ fn picked_on_another_sheet(s: &Session, feature: &Feature, was: &str, now: &str)
 ///   distance. A distance reading it would change, or read itself. It reads the pick that was first by
 ///   that one's own name, or where that pick is taken away too, has its distance written out;
 /// - the own distance of a pick taken away, written out: its name goes with it.
-fn distances_read_anew(old: &Feature, kept: &[Option<usize>]) -> HashMap<String, String> {
+///
+/// A distance written out stays the length its name was: one of numbers alone (`2 * 3`), which the
+/// design `doc` reads in its units, gets that unit.
+fn distances_read_anew(doc: &Document, old: &Feature, kept: &[Option<usize>]) -> HashMap<String, String> {
+    use solidcraft_doc::expr;
+
     let mut anew = HashMap::new();
     let FeatureKind::SurfaceOffset { distance, face_distances, .. } = &old.kind else { return anew };
     let left: HashSet<usize> = kept.iter().flatten().copied().collect();
-    let written = |e: &solidcraft_doc::Expr| format!("({})", shown_length(e));
+    let values = std::cell::OnceCell::new();
+    let written = |e: &solidcraft_doc::Expr| {
+        let shown = shown_length(e);
+        let shown = expr::without_formula_marker(&shown).trim();
+        let value = |name: &str| {
+            let values = values.get_or_init(|| doc.param_values().0);
+            values.get(name).copied().ok_or_else(|| solidcraft_doc::DocError::Unknown(format!("parameter `{name}`")))
+        };
+        match expr::eval_with(shown, &value) {
+            Ok(number) if number.unitless() => format!("(({shown}) * 1 {})", expr::length_unit_or_mm(&doc.units)),
+            _ => format!("({shown})"),
+        }
+    };
     let inputs = old.kind.inputs();
     let named = |label: &'static str| {
         let of_label = inputs.iter().zip(&old.param_names).filter(move |((l, _, _), _)| *l == label);
@@ -7186,7 +7203,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         offset_list_given = parameters.get("distance").is_some_and(Value::is_array);
         // (an edit with no picks is `surface.offset`'s to refuse)
         if offset_box_kept && !given.is_empty() {
-            let anew = distances_read_anew(&old, &kept.from);
+            let anew = distances_read_anew(&s.doc, &old, &kept.from);
             let own = |from: &Option<usize>| stored_length(&read_anew(from.and_then(|i| face_distances.get(i)).unwrap_or(distance), &anew));
             parameters.insert("distance".into(), Value::Array(kept.from.iter().map(own).collect()));
         }
