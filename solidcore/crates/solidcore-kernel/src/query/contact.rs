@@ -91,6 +91,12 @@ const SOLID_GAP: &str = "query::contact::solid_gap";
 /// The most piece pairs made for a distance-reporting answer.
 pub const MAX_PAIRS: usize = 1 << 16;
 
+/// The most piece pairs [`solid_gap`] and [`placed_gap`] make. Two surfaces that run side by side and
+/// have no closed form for their distance ([`round_gap`]) are parted only by pieces whose bulge is less
+/// than the gap, so the pairs needed grow as the gap gets smaller. An oval pin of half axes 14 and
+/// 10 mm takes 73 499 pairs at 0.005 mm from its hole and 192 499 at 0.002 mm.
+const MAX_GAP_PAIRS: usize = 1 << 21;
+
 /// The most piece pairs made for one contact answer: more than a distance gets, as faces
 /// close beside each other need finer pieces before the clearance is decided.
 pub const MAX_CONTACT_PAIRS: usize = 1 << 18;
@@ -2149,7 +2155,7 @@ fn solid_gap_unlocked(
         });
     }
     let (mut a, mut b) = (Side::still(k, a, &pa)?, Side::still(k, b, &pb)?);
-    let pairs = [PAIRS_BEFORE_A_LOOK_INSIDE, MAX_PAIRS];
+    let pairs = [PAIRS_BEFORE_A_LOOK_INSIDE, MAX_GAP_PAIRS];
     settle_gap(k, &mut a, &mut b, placement, limit, analytic, pairs)
 }
 
@@ -2346,7 +2352,7 @@ pub fn placed_gap(
         witness: None,
     };
     let pairs = if placement.settles_at_once() {
-        [PAIRS_BEFORE_A_LOOK_INSIDE, MAX_PAIRS]
+        [PAIRS_BEFORE_A_LOOK_INSIDE, MAX_GAP_PAIRS]
     } else {
         [0, 0]
     };
