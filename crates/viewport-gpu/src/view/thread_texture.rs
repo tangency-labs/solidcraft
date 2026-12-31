@@ -75,14 +75,9 @@ mod tests {
             assert_eq!(shade(plain)[3], 0);
         }
         let grey = 0.42;
-        let over: f32 = PICTURE
-            .chunks_exact(4)
-            .map(|p| {
-                let cover = f32::from(p[3]) / 255.0;
-                (f32::from(p[0]) / 255.0 - grey) * cover
-            })
-            .sum::<f32>()
-            / PIXELS as f32;
+        let over: f32 =
+            PICTURE.as_chunks::<4>().0.iter().map(|[ink, _, _, alpha]| (f32::from(*ink) / 255.0 - grey) * f32::from(*alpha) / 255.0).sum::<f32>()
+                / PIXELS as f32;
         assert!(over.abs() < 0.02, "{over}");
     }
 
