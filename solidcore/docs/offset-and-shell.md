@@ -1343,14 +1343,16 @@ move is refused and the part stays as it was. Two cases still leave the round wh
 that is no round hole, and a hole that leaves a strip of the moved side beside the round, which is
 then a face of its own.
 
-**A moved edge that passes a hole** (tangency-labs/solidcraft#43401). A block's top beside a slope,
+**A moved edge that passes a hole.** A block's top beside a slope,
 moved until the slope's upper edge has passed a hole that opened in both, meets the slope in one line
 again. The local operation keeps the two pieces the hole cut that line in. It is refused, or it
 leaves the corners between them and the hole where they were, with a fin of the old slope between
 them. Such a corner is on three faces, none smooth with the moved one, so after a right move no vertex
 is there. That is looked for (`offset_faces/cut_edges.rs`), and only then, or after a refusal, is the
 move made with the hole filled and drilled again, as above. A round boss across the edge is taken
-off and put back the same way. A hole or boss of another shape is refused.
+off and put back the same way. A hole or boss of another shape is refused
+(`a_top_moved_past_a_hole_or_a_pin_that_cuts_its_edge_is_the_block_made_there`,
+`solidcore-ops/tests/offset_over_features.rs`).
 
 **A round that rests on an edge** (tangency-labs/solidcraft#42589). At a wall's foot, on a ledge
 narrower than the ball, the round is tangent to the wall alone and ends on the ledge's edge
