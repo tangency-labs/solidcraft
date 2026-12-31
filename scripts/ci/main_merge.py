@@ -18,7 +18,11 @@ passed already when any of these holds:
   - the pull request's own change is the same before and after the merge (equal `git patch-id
     --verbatim`, whitespace included), or the merge is exactly the one git makes by itself (`git
     merge-tree` of its two parents, without a conflict, gives HEAD's tree: main changed lines near
-    the change's own). Either way nobody resolved a conflict or added anything in the merge;
+    the change's own). Either way nobody resolved a conflict or added anything in the merge.
+    Or, for a change to the app only, its own lines are the same: per file the same added and
+    removed lines in the same order, each block in the same function or item (see own_lines); only
+    the lines of main beside them differ. That one also prints `joined=<the change>`: such a head
+    still gets the quick compile;
   - a ci.yml run of this pull request (by number, or for a fork, where GitHub lists no pull
     request on the run, by head repository and branch) for the change before the merge passed
     with the test shards. When that change was
@@ -37,8 +41,10 @@ prints `again=<url>`, the pass not used. Reads GH_TOKEN from the environment for
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
+import tempfile
 import urllib.parse
 import urllib.request
 
@@ -70,19 +76,100 @@ def automatic_merge(change, merged, head):
     return p.returncode == 0 and p.stdout.split("\n")[0].strip() == git("rev-parse", f"{head}^{{tree}}").strip()
 
 
+# A change that touches any of these carries only with an equal patch id: the kernel, the dependencies, CI itself.
+STRICT = re.compile(r"^(solidcore|scripts|xtask|\.github|\.cargo|\.config)/|(^|/)Cargo\.lock$|^rust-toolchain")
+# git's own function patterns for the languages it knows; without them a method's heading is only its `impl`.
+ATTRIBUTES = "*.rs diff=rust\n*.py diff=python\n"
+ITEM = re.compile(r"((pub(\([^)]*\))?|async|const|unsafe|default|extern( \"[^\"]*\")?)\s+)*(fn|impl|mod|trait|struct|enum|union|class|def|macro_rules!)\b")
+MAX_FILES = 300
+
+
+def enclosing(lines, at, first):
+    """The functions and items around line number `at` (0-based), innermost first, by their indentation. git's heading names only
+    the nearest one: `fn new` may be in another `impl` of the file."""
+    indent = len(first) - len(first.lstrip())
+    out = []
+    for line in reversed(lines[:at]):
+        if indent == 0:
+            break
+        text = line.lstrip()
+        # The end of a signature over several lines stands as far left as its `fn`.
+        if text.strip() and text[0] not in ")]}" and len(line) - len(text) < indent:
+            indent = len(line) - len(text)
+            if ITEM.match(text):
+                out.append(line)
+    return out
+
+
+def own_lines(a, b, attributes):
+    """What `git diff a b` adds and removes, without main's lines beside it: {path: (modes, status, blobs of a binary file, blocks)}. A block is a run of
+    removed and added lines with git's heading for it (the function or item) and the items around that. None when the
+    change is not one to the app alone."""
+    def run(*args):
+        out = subprocess.run(["git", "-c", f"core.attributesFile={attributes}", *args], capture_output=True, check=True).stdout
+        return out.decode("utf-8", "surrogateescape")
+
+    raw = run("diff", "--raw", "-z", "--no-abbrev", "--no-renames", a, b).split("\0")
+    entries = list(zip(raw[0::2], raw[1::2]))
+    if len(entries) > MAX_FILES or any(STRICT.search(path) for _, path in entries):
+        return None
+    files = {}
+    for info, path in entries:
+        old_mode, new_mode, old_blob, new_blob, status = info.lstrip(":").split(" ")
+        patch = run("diff", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv", "-U0", a, b, "--", f":(literal){path}").split("\n")
+        starts = [i for i, line in enumerate(patch) if line.startswith("@@ ")]
+        # No text to compare: the very same file before and after.
+        whole = (old_blob, new_blob) if any(line.startswith("Binary files ") for line in patch[:starts[0] if starts else None]) else ()
+        sides = {"-": run("show", f"{a}:{path}").split("\n") if starts and status != "A" else [],
+                 "+": run("show", f"{b}:{path}").split("\n") if starts and status != "D" else []}
+        blocks = []
+        for start, end in zip(starts, [*starts[1:], len(patch)]):
+            m = re.match(r"@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@ ?(.*)", patch[start], re.S)
+            body = [line for line in patch[start + 1:end] if line]
+            around = []
+            for sign, number in (("-", m[1]), ("+", m[2])):
+                first = next((line[1:] for line in body if line[0] == sign and line[1:].strip()), None)
+                if first is not None:
+                    around.append((sign, enclosing(sides[sign], int(number) - 1, first)))
+            # `mod x;` above the block is a neighbour, not where the block is.
+            blocks.append(("" if m[3].endswith(";") else m[3], around, body))
+        files[path] = (old_mode, new_mode, status, whole, blocks)
+    return files
+
+
+def same_own_lines(fork_point, change, merged, head):
+    """Whether the change's own lines are the same before (fork_point..change) and after the merge (merged..head)."""
+    try:
+        with tempfile.NamedTemporaryFile("w", suffix=".gitattributes") as f:
+            f.write(ATTRIBUTES)
+            f.flush()
+            before = own_lines(fork_point, change, f.name)
+            return bool(before) and before == own_lines(merged, head, f.name)
+    except (subprocess.CalledProcessError, OSError, ValueError, TypeError, IndexError) as e:
+        print(f"own lines not compared ({e})", file=sys.stderr)
+        return False
+
+
 def merge_of_main(base, head):
     """The first parent of HEAD when HEAD only merges main into an unchanged change, else None."""
+    return merge_kind(base, head)[0]
+
+
+def merge_kind(base, head):
+    """(merge_of_main, whether only the change's own lines are the same, not the lines of main beside them)."""
     parents = git("rev-list", "--parents", "-n", "1", head).split()[1:]
     if len(parents) != 2:
-        return None
+        return None, False
     change, merged = parents
     if subprocess.run(["git", "merge-base", "--is-ancestor", merged, base]).returncode != 0:
-        return None
+        return None, False
     fork_point = git("merge-base", change, merged).strip()
     before, after = patch_id(fork_point, change), patch_id(merged, head)
     if not before:
-        return None
-    return change if before == after or automatic_merge(change, merged, head) else None
+        return None, False
+    if before == after or automatic_merge(change, merged, head):
+        return change, False
+    return (change, True) if same_own_lines(fork_point, change, merged, head) else (None, False)
 
 
 def merge_chain(base, head):
@@ -184,7 +271,7 @@ def main():
     ap.add_argument("--attempt", type=int, default=1)
     ap.add_argument("--full-ci", action="store_true")
     a = ap.parse_args()
-    carried = ""
+    carried = joined = ""
     try:
         token = os.environ.get("GH_TOKEN", "")
         if token and a.run_id:
@@ -199,7 +286,11 @@ def main():
             sha, carried = same_tree_run(a.repo, a.head, token, a.pr, a.head_repo, a.head_ref)
             if carried:
                 print(f"{a.head} has the tree of {sha}, which passed: {carried}", file=sys.stderr)
+        above = a.head
         for change in merge_chain(a.base, a.head) if token and not carried else []:
+            if merge_kind(a.base, above)[1]:
+                joined = change
+            above = change
             carried = passing_run(a.repo, change, token, a.pr, a.head_repo, a.head_ref)
             if carried:
                 print(f"{a.head} merges main into {change}, which passed: {carried}", file=sys.stderr)
@@ -207,6 +298,9 @@ def main():
                     print(f"again={carried}")
                     carried = ""
                 break
+        if joined and carried:
+            print(f"joined={joined}")
+            print(f"only the change's own lines are the same as in {joined}: main changed lines beside them", file=sys.stderr)
     except (subprocess.CalledProcessError, OSError, ValueError, KeyError) as e:
         print(f"not carried ({e})", file=sys.stderr)
         carried = ""

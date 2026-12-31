@@ -158,6 +158,126 @@ class MergeOfMain(unittest.TestCase):
         self.assertIsNone(main_merge.merge_of_main(base, head))
 
 
+class OwnLines(unittest.TestCase):
+    """A join that git could not make by itself carries for an app change whose own lines are the same."""
+
+    # The conflict of a real join (#45182 at 9bbe7851a0, 2026-12-31): the pull request changes one line, main the lines under it.
+    BEFORE = """\
+impl Other {
+    fn turn(app: &mut App) {
+        spin(app);
+    }
+}
+
+impl View {
+    fn turn(app: &mut App) {
+        if let Some(queued) = app.viewport.device_motion.take() {
+            let before = app.cam;
+            let lock = app.preferences.space_mouse_horizon_lock;
+            let (free, fov) = (app.preferences.navigation.free_orbit, app.view_fov());
+            with_fov(&mut app.cam, fov, |cam| device_camera(cam, queued.motion, height, turn, free, lock, anchor, pivot));
+            app.cam = crate::view_angles::keep_locked(app, before, app.cam);
+        }
+    }
+
+    fn rest(app: &mut App) {
+        app.viewport.device_turning = false;
+    }
+}
+"""
+    OLD = "(app.preferences.navigation.free_orbit, app.view_fov())"
+    NEW = "(device_free_orbit(&app.preferences), app.view_fov())"
+    MAIN = ("            with_fov(&mut app.cam, fov, |cam| device_camera(cam, queued.motion, height, turn, free, lock, anchor, pivot));\n",
+            "            let held = AXES.into_iter().any(|axis| crate::view_angles::locked_angle(app, axis));\n"
+            "            with_fov(&mut app.cam, fov, |cam| device_camera_held(cam, queued.motion, height, turn, free, lock, held, anchor, pivot));\n")
+    REST = "        app.viewport.device_turning = false;\n"
+    ADDED = "        app.viewport.device_seen = true;\n"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.r = Repo(self.tmp.name)
+        self.cwd = os.getcwd()
+        os.chdir(self.tmp.name)
+
+    def tearDown(self):
+        os.chdir(self.cwd)
+        self.tmp.cleanup()
+
+    def join(self, resolve=lambda text: text, path="view.rs", own=lambda text: text, **extra):
+        """(base, change, head): the pull request changes OLD to NEW and adds ADDED, main changes MAIN, and the join by hand is
+        `resolve` of both together; `own` cuts the change down, `extra` are files the join writes besides."""
+        self.r.commit("base", **{path: self.BEFORE, "b.txt": LINES})
+        self.r.git("checkout", "-q", "-b", "pr")
+        both = self.BEFORE.replace(self.OLD, self.NEW).replace(self.REST, self.REST + self.ADDED)
+        change = self.r.commit("pr change", **{path: own(both)})
+        self.r.git("checkout", "-q", "main")
+        base = self.r.commit("main moves", **{path: self.BEFORE.replace(*self.MAIN)})
+        self.r.git("checkout", "-q", "pr")
+        merge = subprocess.run(["git", "merge", "-q", "main"], cwd=self.tmp.name, capture_output=True)
+        self.assertNotEqual(merge.returncode, 0, "the join must be one git can't make by itself")
+        head = self.r.commit("join", **{path: resolve(both.replace(*self.MAIN)), **extra})
+        return base, change, head
+
+    def test_a_real_join_with_the_same_own_lines_is_carried_and_said(self):
+        base, change, head = self.join()
+        self.assertEqual(main_merge.merge_kind(base, head), (change, True))
+        self.assertEqual(main_merge.merge_chain(base, head), [change])
+
+    def test_a_line_moved_to_another_function_is_not_carried(self):
+        base, _, head = self.join(lambda t: t.replace(self.ADDED, "").replace("        spin(app);\n", "        spin(app);\n" + self.ADDED))
+        self.assertEqual(main_merge.merge_kind(base, head), (None, False))
+
+    def test_a_line_moved_to_a_function_of_the_same_name_is_not_carried(self):
+        # git's heading is `fn turn(app: &mut App) {` in both places, the `impl` around it is not the same.
+        self.REST = "        if let Some(queued) = app.viewport.device_motion.take() {\n"
+        self.BEFORE = self.BEFORE.replace("        spin(app);\n", "        spin(app);\n" + self.REST + "        }\n")
+        moved = self.REST + self.ADDED
+        def resolve(text):
+            first, second = text.index(moved), text.rindex(moved)
+            self.assertNotEqual(first, second)
+            return text[:second] + self.REST + text[second + len(moved):]
+        def own(text):
+            return text[:text.index(moved)] + self.REST + text[text.index(moved) + len(moved):]
+        base, change, head = self.join(resolve, own=own)
+        self.assertEqual(self.r.git("diff", "--name-only", change, head), "view.rs")
+        self.assertEqual(main_merge.merge_kind(base, head), (None, False))
+
+    def test_a_dropped_line_is_not_carried(self):
+        base, _, head = self.join(lambda t: t.replace(self.ADDED, ""))
+        self.assertEqual(main_merge.merge_kind(base, head), (None, False))
+
+    def test_a_line_added_by_hand_is_not_carried(self):
+        base, _, head = self.join(lambda t: t.replace("        spin(app);\n", "        spin(app);\n        spin(app);\n"))
+        self.assertEqual(main_merge.merge_kind(base, head), (None, False))
+
+    def test_a_line_added_by_hand_in_another_file_is_not_carried(self):
+        base, _, head = self.join(**{"b.txt": LINES + "added in the join\n"})
+        self.assertEqual(main_merge.merge_kind(base, head), (None, False))
+
+    def test_main_s_line_undone_in_the_join_is_not_carried(self):
+        base, _, head = self.join(lambda t: t.replace("            let held = AXES.into_iter().any(|axis| crate::view_angles::locked_angle(app, axis));\n", ""))
+        self.assertEqual(main_merge.merge_kind(base, head), (None, False))
+
+    def test_the_change_s_lines_in_another_order_are_not_carried(self):
+        two = "        app.viewport.device_seen = true;\n        app.viewport.device_left = false;\n"
+        self.ADDED = two
+        base, _, head = self.join(lambda t: t.replace(two, "".join(reversed(two.splitlines(True)))))
+        self.assertEqual(main_merge.merge_kind(base, head), (None, False))
+
+    def test_kernel_dependencies_and_ci_keep_the_strict_rule(self):
+        for path in ("solidcore/crates/a/src/lib.rs", "Cargo.lock", "solidcore/Cargo.lock", ".github/workflows/ci.yml", "scripts/ci/x.py", "xtask/src/main.rs",
+                     ".config/nextest.toml", ".cargo/config.toml", "rust-toolchain.toml"):
+            self.assertTrue(main_merge.STRICT.search(path), path)
+        for path in ("crates/kernel-solidcore/src/body.rs", "crates/ui-egui/src/navigation.rs", "docs/control-protocol.md", "crates/engine/Cargo.toml"):
+            self.assertFalse(main_merge.STRICT.search(path), path)
+        os.makedirs("scripts/ci")
+        base, _, head = self.join(path="scripts/ci/view.rs")
+        self.assertEqual(main_merge.merge_kind(base, head), (None, False))
+
+    def test_a_merge_of_another_branch_is_not_carried(self):
+        base, change, head = self.join()
+        self.assertEqual(main_merge.merge_kind(self.r.git("merge-base", base, change), head), (None, False))
+
 
 class Reuse(unittest.TestCase):
     """The same commit, the same tree or this run's previous attempt that passed is carried."""
@@ -277,6 +397,25 @@ class Reuse(unittest.TestCase):
         # no earlier pass: an ordinary first full run, nothing to count
         self.chain = []
         self.assertEqual(self.carried("--full-ci"), "carried=")
+
+    def test_a_join_carried_by_its_own_lines_is_told_apart(self):
+        self.merged_head(clippy="skipped")
+        real = main_merge.merge_kind
+        try:
+            main_merge.merge_kind = lambda base, head: ("old", True)
+            self.assertEqual(self.carried(), "joined=old\ncarried=u5")
+            self.assertEqual(self.carried("--full-ci"), "joined=old\ncarried=u5")
+            # checks of its own on the join: the tests are due, as after any other merge
+            self.merged_head(clippy="success")
+            self.assertEqual(self.carried("--full-ci"), "again=u5\ncarried=")
+            # nothing passed before it
+            self.fake({})
+            self.assertEqual(self.carried(), "carried=")
+            main_merge.merge_kind = lambda base, head: ("old", False)
+            self.merged_head(clippy="skipped")
+            self.assertEqual(self.carried(), "carried=u5")
+        finally:
+            main_merge.merge_kind = real
 
     def test_an_api_error_carries_nothing(self):
         self.chain = ["old"]
