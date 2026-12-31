@@ -207,13 +207,12 @@ fn posts(stuck: usize) -> Body {
 
 /// The work with 1, 5 and 20 refused rounds among 25 that come off, counted, so it cannot grow back
 /// (a pick in several pieces had the body copied for every try). Halving asks at most two picks a
-/// level for each refused set, and one for all at first. Only a set asked on its own has its gap
-/// tried, once, by its neighbours: its edges are not proved smooth, so it is not tried as a ring.
-/// What giving up that proof costs is counted in solidcore-ops' tests
+/// level for each refused set, and one for all at first; an ask has its gap tried once at most.
+/// What giving up an edge that is not proved smooth costs is counted in solidcore-ops' tests
 /// (`an_unproved_edge_is_given_up_at_once`). Each foot's round holds `2 pi (7 (1 - pi/4) - 1/6)`:
 /// the corner `1 - sqrt(1 - u^2)` high at `7 - u` from the axis, for `u` from 0 to 1.
 #[test]
-fn refused_rounds_cost_a_few_asks_and_one_try_each() {
+fn refused_rounds_cost_a_few_asks_and_a_try_an_ask() {
     let foot = 2.0 * PI * (7.0 * (1.0 - PI / 4.0) - 1.0 / 6.0);
     for stuck in [1_usize, 5, 20] {
         let b = posts(stuck);
@@ -227,7 +226,7 @@ fn refused_rounds_cost_a_few_asks_and_one_try_each() {
         near(off.steps.last().unwrap(), before - 25.0 * foot);
         let levels = (25 + stuck).next_power_of_two().ilog2() as usize;
         assert!(asked <= 1 + 2 * levels * stuck, "{stuck} refused: {asked} asks");
-        assert_eq!(tried, stuck, "{stuck} refused");
+        assert!((stuck..=asked).contains(&tried), "{stuck} refused: {tried} tries in {asked} asks");
         // each is told the reason it is refused for when it is picked by itself
         for kept in off.kept.iter().take(1) {
             assert_eq!(kept.why, delete_faces(&b, &kept.set.faces).unwrap_err().to_string());
