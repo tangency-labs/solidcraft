@@ -137,7 +137,7 @@ impl Rng {
 }
 
 fn joint(id: u64, a: u64, b: u64, suppressed: bool) -> Joint {
-    let at = |o| JointOrigin::new(o, Snap::Point { point: Vec3::ZERO, z: None, x: None });
+    let at = |o| JointOrigin::new(o, Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None });
     Joint {
         id,
         name: format!("J{id}"),
@@ -159,6 +159,7 @@ fn joint(id: u64, a: u64, b: u64, suppressed: bool) -> Joint {
         constraint: None,
         center_faces: false,
         dynamics: Vec::new(),
+        reverse: false,
     }
 }
 
@@ -183,7 +184,7 @@ fn component(id: u64, parent: u64) -> Component {
 fn session(components: Vec<Component>, occurrences: Vec<Occurrence>, joints: Vec<Joint>) -> Session {
     let mut s = Session::default();
     let doc = s.doc_mut();
-    doc.components = components;
+    doc.components = components.into();
     doc.occurrences = occurrences;
     doc.assembly.joints = joints;
     s
@@ -384,4 +385,327 @@ fn bench_five_thousand_placements_a_thousand_joints() {
     println!("|---|---|---|---|");
     println!("| drag_group, N=5000, J=1000 (elements visited) | {before} | {after} | {:.0}x |", before as f64 / after as f64);
     assert!(after * 1000 < before);
+}
+
+fn free_drag_scene() -> Session {
+    let mut fixed = joint(5, 2, 3, false);
+    fixed.flip = true;
+    let mut s = session(vec![component(1, 0)], vec![occurrence(2, 1, 0, true), occurrence(3, 1, 0, false), occurrence(4, 1, 0, false)], vec![fixed]);
+    s.doc_mut().next_id = 6;
+    s.refresh();
+    s
+}
+
+fn drag_and_count(s: &mut Session) -> usize {
+    use crate::cmd::joints::solve_counts;
+    solve_counts::take();
+    let reply = s.execute("occurrence.drag", &serde_json::json!({"path":[4], "at":[0,0,0], "point":[0,1,0]})).unwrap();
+    assert_eq!(reply["moved"], serde_json::json!([4]));
+    solve_counts::take().0
+}
+
+#[test]
+fn dragging_a_free_copy_keeps_the_solution_of_other_copies() {
+    for capture in [false, true] {
+        let (mut s, mut full) = (free_drag_scene(), free_drag_scene());
+        if capture {
+            for session in [&mut s, &mut full] {
+                session.execute("assemble.begin", &serde_json::json!({})).unwrap();
+            }
+        }
+        for step in 1..=3 {
+            full.joints_settled = None;
+            assert_eq!(drag_and_count(&mut full), 1);
+            let solves = drag_and_count(&mut s);
+            if step > 1 {
+                assert_eq!(solves, 0, "step {step}, capture {capture}");
+            }
+            assert_eq!(s.doc.occurrences, full.doc.occurrences);
+            assert_eq!(s.doc.assembly, full.doc.assembly);
+            assert_eq!(s.joint_issues(), full.joint_issues());
+            assert_eq!(s.model.resolved_occurrences(), full.model.resolved_occurrences());
+            assert_eq!(s.model.resolved_joints(), full.model.resolved_joints());
+            assert_eq!(s.model.param_errors, full.model.param_errors);
+            if capture {
+                assert!(s.model.is_current(&s.doc));
+                assert!(s.model.fingerprinted_for(&s.doc));
+            }
+            assert_eq!(s.doc.features.len(), usize::from(capture));
+            assert_eq!(s.occurrence_placement(&[4]).unwrap().local[3][1], f64::from(step));
+            assert_eq!(s.occurrence_placement(&[2]).unwrap().local, IDENTITY);
+        }
+    }
+}
+
+#[test]
+fn a_free_drag_requires_a_clean_ordinary_solve() {
+    let mut s = free_drag_scene();
+    drag_and_count(&mut s);
+    s.joints_placed();
+    assert_eq!(drag_and_count(&mut s), 1, "a drive can hold values");
+    s.doc_mut().assembly.joints[0].offset = 3.0;
+    assert_eq!(drag_and_count(&mut s), 1, "a placement input changed");
+    assert_eq!(s.occurrence_placement(&[3]).unwrap().local[3][2].abs(), 3.0);
+    assert_eq!(drag_and_count(&mut s), 1, "the previous solve moved a part");
+    assert_eq!(drag_and_count(&mut s), 0);
+    s.doc_mut().assembly.contact_all = true;
+    s.refresh();
+    assert_eq!(drag_and_count(&mut s), 1, "contact is outside this proof");
+
+    let mut s = free_drag_scene();
+    s.doc_mut().occurrences.push(occurrence(6, 1, 0, false));
+    s.doc_mut().next_id = 7;
+    s.doc_mut().configs.columns.push(solidcraft_doc::config::Column::SuppressOccurrence(6));
+    s.doc_mut().configs.suppressed_occurrences.insert(6);
+    s.refresh();
+    assert!(s.doc.inactive_pattern_occurrences().contains(&6));
+    drag_and_count(&mut s);
+    assert_eq!(drag_and_count(&mut s), 1, "a configuration suppresses another copy");
+}
+
+#[test]
+fn a_captured_drag_requires_stationary_joint_endpoints() {
+    let mut s = free_drag_scene();
+    s.execute("assemble.begin", &serde_json::json!({})).unwrap();
+    drag_and_count(&mut s);
+    s.remember_placement(crate::DragProof::Captured);
+    let input = s.captured_drag_inputs().unwrap();
+    assert!(input.assembly.joints.is_empty());
+    assert_eq!(s.doc.assembly.joints.len(), 1);
+    s.doc_mut().occurrences[1].base_transform = Some(IDENTITY);
+    s.remember_placement(crate::DragProof::Captured);
+    assert!(s.captured_drag_inputs().is_none());
+    s.doc_mut().occurrences[1].base_transform = None;
+    s.doc_mut().assembly.joints[0].b.occurrence = 4;
+    s.remember_placement(crate::DragProof::Captured);
+    assert!(s.captured_drag_inputs().is_none());
+}
+
+fn picked_scene(snap: &serde_json::Value) -> Session {
+    use serde_json::json;
+    let mut s = free_drag_scene();
+    let d = s.doc_mut();
+    let solid = if snap["type"] == "circle_center" {
+        json!({"type":"cylinder","base":[0,0,0],"axis":[0,0,1],"radius":"5","height":"10","operation":"new_body"})
+    } else {
+        json!({"type":"box","corner":[-5,-5,0],"length":"10","width":"10","height":"10","operation":"new_body"})
+    };
+    let sketch = json!({"type":"sketch","plane":{"name":"XY","type":"origin"},"sketch":{
+        "constraints":[],"curves":[],"counters":{"p":1},"points":[{"id":"origin","fixed":true,"pos":[0,0]},{"id":"p1","fixed":false,"pos":[2,3]}]}});
+    for kind in [solid, sketch] {
+        d.add_feature_in(serde_json::from_value(kind).unwrap(), None, 1).unwrap();
+    }
+    let j = &mut d.assembly.joints[0];
+    j.a.snap = serde_json::from_value(snap.clone()).unwrap();
+    j.b.snap = j.a.snap.clone();
+    s.refresh();
+    assert!(s.joint_issues().is_empty());
+    assert!(!s.model.is_stale());
+    s
+}
+
+fn picked_frames() -> [serde_json::Value; 5] {
+    use serde_json::json;
+    [
+        json!({"type":"face_center","pick":[0,0,10],"face":"F6:+z","x":{"face":"F6:+x","pick":[5,0,5]}}),
+        json!({"type":"edge","pick":[0,-5,10],"edge":"F6:+z|F6:-y","face":"F6:+z"}),
+        json!({"type":"circle_center","pick":[5,0,10],"face":"F6:side","end":"F6:top","x":[1,0,0]}),
+        json!({"type":"sketch_point","sketch":7,"point":"p1","x":[1,0,0]}),
+        json!({"type":"point","point":[0,0,0]}),
+    ]
+}
+
+#[test]
+fn picked_joint_frames_survive_direct_and_captured_free_drags() {
+    use serde_json::json;
+    use solidcraft_doc::FeatureKind;
+    for snap in picked_frames() {
+        let (mut fast, mut full) = (picked_scene(&snap), picked_scene(&snap));
+        for phase in 0..4 {
+            for s in [&mut fast, &mut full] {
+                if phase == 1 {
+                    s.execute("assemble.begin", &json!({})).unwrap();
+                } else if phase >= 2 {
+                    // First an independent sketch, then a new solid on the root.
+                    let kind = if phase == 2 { &s.doc.features[1] } else { &s.doc.features[0] }.kind.clone();
+                    s.doc_mut().add_feature(kind, None).unwrap();
+                    s.refresh();
+                }
+            }
+            // A newly built solid can still invalidate the first drag's proof.
+            // Compare every move and require three consecutive skips once settled.
+            for step in 0..5 {
+                full.joints_settled = None;
+                assert_eq!(drag_and_count(&mut full), 1);
+                let solves = drag_and_count(&mut fast);
+                if step >= 2 {
+                    assert_eq!(solves, 0, "{snap}, phase {phase}, step {step}");
+                }
+                assert_eq!(fast.doc.occurrences, full.doc.occurrences);
+                assert_eq!(fast.doc.assembly, full.doc.assembly);
+                assert_eq!(fast.doc.features, full.doc.features);
+                assert_eq!(fast.model.resolved_occurrences(), full.model.resolved_occurrences());
+                assert_eq!(fast.model.resolved_joints(), full.model.resolved_joints());
+                assert_eq!(fast.joint_issues(), full.joint_issues());
+                assert_eq!(fast.model.param_errors, full.model.param_errors);
+                assert!(fast.model.is_current(&fast.doc));
+                assert_eq!(fast.doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::CapturePosition { .. })).count(), phase);
+            }
+        }
+        let final_pose = fast.doc.occurrences.clone();
+        for command in ["edit.undo", "edit.redo"] {
+            fast.execute(command, &json!({})).unwrap();
+            full.execute(command, &json!({})).unwrap();
+            assert_eq!(fast.doc.occurrences, full.doc.occurrences);
+            assert_eq!(fast.doc.features, full.doc.features);
+        }
+        assert_eq!(fast.doc.occurrences, final_pose);
+        let reopened = Session::new(Document::from_json(&fast.doc.to_json_checked().unwrap()).unwrap());
+        assert_eq!(reopened.doc.occurrences, final_pose);
+        assert_eq!(reopened.model.resolved_occurrences(), fast.model.resolved_occurrences());
+        assert!(reopened.joint_issues().is_empty());
+    }
+}
+
+#[test]
+#[ignore = "reports free drag times with 512 jointed parts, with and without a forced solve"]
+fn bench_picked_joint_drags() {
+    use serde_json::json;
+    use std::time::Instant;
+    for snap in picked_frames() {
+        let scene = || {
+            let mut s = picked_scene(&snap);
+            let d = s.doc_mut();
+            for i in 1..256 {
+                let id = 10 + 3 * i;
+                let mut j = d.assembly.joints[0].clone();
+                (j.id, j.a.occurrence, j.b.occurrence) = (id, id + 1, id + 2);
+                for o in [j.a.occurrence, j.b.occurrence] {
+                    let mut copy = occurrence(o, 1, 0, o == j.a.occurrence);
+                    copy.transform[3][0] = 20.0 * i as f64;
+                    d.occurrences.push(copy);
+                }
+                d.assembly.joints.push(j);
+            }
+            d.next_id = 1000;
+            s.refresh();
+            s
+        };
+        let (mut fast, mut full) = (scene(), scene());
+        for capture in [false, true] {
+            for s in [&mut fast, &mut full] {
+                if capture {
+                    s.execute("assemble.begin", &json!({})).unwrap();
+                    drag_and_count(s);
+                    let sketch = s.doc.features[1].kind.clone();
+                    s.doc_mut().add_feature(sketch, None).unwrap();
+                    s.refresh();
+                }
+                // Warm both sessions through the first two moves after a build.
+                for _ in 0..2 {
+                    drag_and_count(s);
+                }
+            }
+            for step in 0..6 {
+                full.joints_settled = None;
+                for ordinary in [step % 2 == 0, step % 2 != 0] {
+                    let start = Instant::now();
+                    let solves = drag_and_count(if ordinary { &mut full } else { &mut fast });
+                    let ms = start.elapsed().as_secs_f64() * 1000.0;
+                    assert_eq!(solves, usize::from(ordinary));
+                    println!("{} capture={capture} full={ordinary} step={step} ms={ms:.3}", snap["type"]);
+                }
+                assert_eq!(fast.doc.occurrences, full.doc.occurrences);
+                assert_eq!(fast.doc.assembly, full.doc.assembly);
+                assert_eq!(fast.model.resolved_occurrences(), full.model.resolved_occurrences());
+                assert_eq!(fast.joint_issues(), full.joint_issues());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_face_found_on_another_component_is_not_a_local_frame() {
+    let mut s = picked_scene(&serde_json::json!({"type":"face_center","pick":[0,0,10],"face":"F6:+z"}));
+    assert!(s.doc.joint_origins_are_local(&s.model.state()));
+    // The root has no bodies of its own. This same face is still found by name.
+    s.doc_mut().assembly.joints[0].a.occurrence = 0;
+    s.refresh();
+    assert!(s.joint_issues().is_empty());
+    assert!(!s.doc.joint_origins_are_local(&s.model.state()));
+    drag_and_count(&mut s);
+    assert_eq!(drag_and_count(&mut s), 1);
+}
+
+#[test]
+fn a_capture_dimension_driving_an_earlier_face_invalidates_the_solution() {
+    use serde_json::json;
+    use solidcraft_doc::FeatureKind;
+    let scene = || {
+        let mut s = picked_scene(&json!({"type":"face_center","pick":[0,0,10],"face":"F6:+z"}));
+        s.doc_mut().assembly.joints[0].b.snap = Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None };
+        s.refresh();
+        s.execute("assemble.begin", &json!({})).unwrap();
+        drag_and_count(&mut s);
+        let dy = s.doc.features[2].param_names[1].clone();
+        if let FeatureKind::Box { height, .. } = &mut s.doc_mut().features[0].kind {
+            *height = format!("10 mm + {dy}").into();
+        }
+        s.refresh();
+        s
+    };
+    let (mut fast, mut full) = (scene(), scene());
+    for step in 2..=4 {
+        full.joints_settled = None;
+        assert_eq!(drag_and_count(&mut full), 1);
+        assert_eq!(drag_and_count(&mut fast), 1);
+        assert!(fast.model.param_errors.is_empty());
+        assert!(fast.joint_issues().is_empty());
+        assert_eq!(fast.doc.occurrences, full.doc.occurrences);
+        assert_eq!(fast.model.resolved_occurrences(), full.model.resolved_occurrences());
+        assert_eq!(fast.occurrence_placement(&[3]).unwrap().local[3][2], 10.0 + f64::from(step));
+    }
+}
+
+#[test]
+fn an_earlier_marker_can_require_the_ordinary_solve() {
+    use serde_json::json;
+    use solidcraft_doc::FeatureKind;
+    let mut s = picked_scene(&json!({"type":"face_center","pick":[0,0,10],"face":"F6:+z"}));
+    s.doc_mut().occurrences.push(occurrence(8, 1, 0, false));
+    s.doc_mut().next_id = 9;
+    s.refresh();
+    s.execute("assemble.begin", &json!({})).unwrap();
+    s.execute("occurrence.drag", &json!({"path":[8],"at":[0,0,0],"point":[1,0,0]})).unwrap();
+    let sketch = s.doc.features[1].kind.clone();
+    s.doc_mut().add_feature(sketch, None).unwrap();
+    s.refresh();
+    drag_and_count(&mut s);
+    s.remember_placement(crate::DragProof::Captured);
+    assert!(s.captured_drag_inputs().is_some());
+    assert!(s.model.capture_joint_geometry(&s.doc).is_some());
+    let mut changed = (*s.doc).clone();
+    changed.features[3].kind = changed.features[0].kind.clone();
+    changed.features[3].component = 1;
+    assert!(s.model.capture_joint_geometry(&changed).is_none(), "a jointed part gains a body after marker one");
+    let mut closed = (*s.doc).clone();
+    let mut parallel = closed.assembly.joints[0].clone();
+    parallel.id = closed.next_id;
+    closed.assembly.joints.push(parallel);
+    assert!(s.model.capture_joint_geometry(&closed).is_none(), "a joint loop can solve before the body exists");
+    s.doc_mut().features[2].suppressed = true;
+    s.remember_placement(crate::DragProof::Captured);
+    assert!(s.captured_drag_inputs().is_none());
+    s.doc_mut().features[2].suppressed = false;
+    if let FeatureKind::CapturePosition { moves, .. } = &mut s.doc_mut().features[2].kind {
+        moves[0].occurrence = 3;
+    }
+    s.remember_placement(crate::DragProof::Captured);
+    assert!(s.captured_drag_inputs().is_none());
+    if let FeatureKind::CapturePosition { moves, joints } = &mut s.doc_mut().features[2].kind {
+        moves[0].occurrence = 8;
+        joints.push(solidcraft_doc::CapturedJoint { joint: 5, values: vec![], exprs: vec![] });
+    }
+    s.remember_placement(crate::DragProof::Captured);
+    assert!(s.captured_drag_inputs().is_none());
 }

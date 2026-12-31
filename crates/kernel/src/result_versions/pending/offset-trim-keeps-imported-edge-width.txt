@@ -1,1 +1,0 @@
-offset: an edge that lies off its face by half its tolerance keeps that tolerance when its trim is made, where it was doubled (#38238)

@@ -147,6 +147,8 @@ relations:
   have an amber outline. The feature cannot move before the last of them.
 - **Dependents**: The steps that depend on the selected feature have a blue outline. The feature
   cannot move after the first of them.
+  With either timeline, the **Dependents** button (Inspect tab, History) names these steps in the
+  status line.
 - **Movable corridor (`[ ... ]`)**: Green brackets in the group row and across the grid show the
   steps the selected feature can move to without breaking the design.
 - **Checking the corridor**: A move can also break a feature through its shape alone, for example
@@ -176,7 +178,7 @@ You can put features in named groups:
    - `Shift + Click` selects a range of features.
    - `Cmd + Click` (macOS) or `Ctrl + Click` (Windows, Linux) adds a feature to the selection or
      takes it out.
-2. **Make a group**: Right-click a selection of neighbouring features and choose **Group
+2. **Make a group**: Right-click neighbouring features and choose **New Folder**, which earlier versions call **Group
    Selection**.
 3. **Fold and open**:
    - An open group shows a bracket with its name over its steps in the group row. When the name is
@@ -198,7 +200,7 @@ You can put features in named groups:
 A suppressed feature stays in the timeline, but SolidCraft does not compute it.
 
 - **How it looks**: A suppressed chip has a dashed outline and a crossed-out eye
-  (`assets/icons/ui/design/svg/flat/suppress.svg`) at 50% opacity over its icon, so you can still
+  (`crates/look/icons/design/svg/flat/suppress.svg`) at 50% opacity over its icon, so you can still
   see which feature it is.
 - **Dependents follow**: When you suppress a feature, the features that depend on it are suppressed
   too, because they need its geometry.
