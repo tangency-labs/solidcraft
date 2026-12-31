@@ -14,7 +14,9 @@ use crate::error::{Result, SolidError};
 use crate::geom::certified::{dot, unit, unit_error, Bounded};
 use crate::geom::vector3d::Vec3;
 use crate::kernel::Kernel;
-use crate::sweep::api_brep::{create_linear_sweep, create_taper_extrude_along, TaperExtrude};
+use crate::sweep::api_brep::{
+    create_linear_sweep, create_taper_extrude_matching, EdgeMatching, TaperExtrude,
+};
 
 /// The operation name of every refusal of [`extrude`]'s own checks.
 pub const OP: &str = "sweep::extrude::extrude";
@@ -54,7 +56,7 @@ pub struct ExtrudeTolerances {
 /// `InvalidInput` (operation [`OP`]) for a direction without a usable length, a
 /// distance not finite and positive, a drafted profile not proved one closed loop in
 /// the plane square to the direction, or one whose normal is not proved along it; those of [`create_linear_sweep`],
-/// [`compute_crvs_normal`] and [`create_taper_extrude_along`].
+/// [`compute_crvs_normal`] and [`create_taper_extrude_matching`].
 pub fn extrude(
     k: &mut Kernel,
     curves: &[Curve],
@@ -63,6 +65,34 @@ pub fn extrude(
     draft: Option<Draft>,
     cap: bool,
     tol: &ExtrudeTolerances,
+) -> Result<TaperExtrude> {
+    extrude_matching(
+        k,
+        curves,
+        direction,
+        distance,
+        draft,
+        cap,
+        tol,
+        EdgeMatching::Wide,
+    )
+}
+
+/// [`extrude`] with the way a draft's exact walls are matched as an argument (#32256;
+/// [`EdgeMatching`]). A straight extrusion has none.
+///
+/// # Errors
+///
+/// As [`extrude`].
+pub fn extrude_matching(
+    k: &mut Kernel,
+    curves: &[Curve],
+    direction: Vec3,
+    distance: f64,
+    draft: Option<Draft>,
+    cap: bool,
+    tol: &ExtrudeTolerances,
+    matching: EdgeMatching,
 ) -> Result<TaperExtrude> {
     let Some(dir) = unit(direction) else {
         return Err(SolidError::invalid_input(
@@ -116,7 +146,7 @@ pub fn extrude(
     };
     // The direction is the extrusion's normal, given (#29562): worked out from the curves,
     // upstream's snaps one within about 11.5° of ±Z to ±Z.
-    create_taper_extrude_along(
+    create_taper_extrude_matching(
         k,
         &refs,
         side,
@@ -124,7 +154,60 @@ pub fn extrude(
         draft.angle_deg,
         if cap { 3 } else { 0 },
         draft.corner,
+        matching,
     )
+}
+
+/// Whether a face of `b` with four sides or more lies within twice the B-rep's tolerance of a
+/// point: none of its edges is longer than that and no two of its vertices are farther apart.
+/// Points that near are matched as one when faces are stitched and when they are drawn, so such a
+/// face passes the check but has no triangles (a square cap 0.000014 across; #32256). A face of
+/// three sides is drawn as its one triangle.
+///
+/// # Errors
+///
+/// Those of the topology walks and of the edges' lengths.
+pub fn has_point_face(k: &mut Kernel, b: &crate::topology::Brep) -> Result<bool> {
+    let reach = 2.0 * b.tolerance();
+    for &f in b.face_list() {
+        if within_a_point(k, b, f, reach)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// [`has_point_face`] of face `f`, `reach` being twice the tolerance.
+fn within_a_point(
+    k: &Kernel,
+    b: &crate::topology::Brep,
+    f: crate::topology::FaceId,
+    reach: f64,
+) -> Result<bool> {
+    use crate::topology::face;
+    let edges = face::edges(b, f, None, false, None)?;
+    if edges.len() < 4 {
+        return Ok(false);
+    }
+    for &e in &edges {
+        let edge = b.edge(e)?;
+        let Some(curve) = edge.curve.as_ref() else {
+            return Ok(false);
+        };
+        if curve.approximate_length(k, &edge.interval, 5, false)?.0 > reach {
+            return Ok(false);
+        }
+    }
+    let vertices = face::p4::vertices(b, f, None, false, None)?;
+    for (i, &v) in vertices.iter().enumerate() {
+        let at = b.vertex(v)?.point;
+        for &w in vertices.iter().skip(i + 1) {
+            if at.distance(b.vertex(w)?.point) > reach {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -133,6 +216,7 @@ mod tests {
     use crate::curve::line::Line;
     use crate::geom::vector3d::Point3;
     use crate::math::det;
+    use crate::sweep::api_brep::create_taper_extrude_along;
     use crate::topology::brep::p2::is_manifold_solid;
 
     const TOL: ExtrudeTolerances = ExtrudeTolerances {
@@ -662,6 +746,120 @@ mod tests {
                     let along = (p - o).dot(n);
                     if !(along.abs() < 1e-6 || (along - h).abs() < 1e-6) {
                         wrong.push(format!("{what}: a vertex {along} along the normal"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// #32256: a draft that leaves a far cap as narrow as twice the tolerance keeps that cap,
+    /// its walls' edges matched within the tolerance itself ([`EdgeMatching::Exact`]).
+    /// The walls' vertices, the cap's sides and the stitches were matched within twice the
+    /// tolerance or more, so the sides of a cap 0.00002 across were taken for one another and
+    /// the result was not a closed solid. A square and a rectangle lean in by 0.75 per unit of
+    /// height until `top` is left across them; the volumes are the frustum's and the
+    /// prismatoid's. The tops go from just over the tolerance to past the diagonal of a square
+    /// cap of twice the tolerance.
+    #[test]
+    fn a_draft_keeps_a_far_cap_as_narrow_as_the_tolerance() {
+        use crate::mass::integrator::properties::brep_volume_default;
+        use crate::topology::brep::validation::{check_brep, CheckLevel};
+        let far = Point3::new(100_000.0, -200_000.0, 50_000.0);
+        // x and y turned 0.7 about (1, 2, 3) (Rodrigues)
+        let axis = Vec3::new(1.0, 2.0, 3.0);
+        let axis = axis / axis.length();
+        let (s, c) = (det::sin(0.7), det::cos(0.7));
+        let turn = |p: Vec3| p * c + axis.cross(p) * s + axis * (axis.dot(p) * (1.0 - c));
+        let (tx, ty) = (turn(Vec3::X), turn(Vec3::Y));
+        let poses = [
+            ("origin", Point3::ZERO, Vec3::X, Vec3::Y),
+            ("far", far, Vec3::X, Vec3::Y),
+            ("turned", Point3::ZERO, tx, ty),
+            ("turned and far", far, tx, ty),
+        ];
+        let corners = [
+            OffsetCornerType::CurveExtension,
+            OffsetCornerType::LinearExtension,
+        ];
+        let mut wrong = Vec::new();
+        let tops = [1.1e-5, 1.5e-5, 2e-5, 2.1e-5, 2.5e-5, 2.9e-5, 3e-5, 1e-4];
+        let sizes = [0.01, 1.0, 1000.0].into_iter().flat_map(|scale| {
+            [0.0, 20.0]
+                .into_iter()
+                .flat_map(move |longer| tops.map(|top| (scale, longer, top)))
+        });
+        for (scale, longer, top) in sizes {
+            let (l, h) = (longer * scale, 20.0 * scale);
+            let a = 30.0 * scale + top;
+            // (areas of the base, half way up and the cap, by Simpson's rule: exact here)
+            let area = |across: f64| across * (across + l);
+            let exact = h / 6.0 * (area(a) + 4.0 * area((a + top) / 2.0) + area(top));
+            for (pose, o, u, v) in poses {
+                for corner in corners {
+                    let what =
+                        format!("scale {scale}, {longer} longer, top {top:e}, {pose}, {corner:?}");
+                    let mut k = Kernel::default();
+                    let at = |x: f64, y: f64| o + u * x + v * y;
+                    let p = [at(0.0, 0.0), at(a, 0.0), at(a, a + l), at(0.0, a + l)];
+                    let curves: Vec<Curve> = (0..4)
+                        .map(|i| {
+                            Line::create_line_segment(3, p[i], p[(i + 1) % 4], None)
+                                .unwrap()
+                                .into()
+                        })
+                        .collect();
+                    let draft = Draft {
+                        angle_deg: det::atan(0.75).to_degrees(),
+                        corner,
+                    };
+                    let mut body = match extrude_matching(
+                        &mut k,
+                        &curves,
+                        u.cross(v),
+                        h,
+                        Some(draft),
+                        true,
+                        &TOL,
+                        EdgeMatching::Exact,
+                    ) {
+                        Ok(TaperExtrude::Solid(body)) => body,
+                        other => {
+                            wrong.push(format!("{what}: {:?}", other.map(|_| ())));
+                            continue;
+                        }
+                    };
+                    let counts = (
+                        body.face_list().len(),
+                        body.edge_list().len(),
+                        body.vertex_list().len(),
+                    );
+                    if !is_manifold_solid(&body).unwrap() || counts != (6, 12, 8) {
+                        wrong.push(format!("{what}: not a closed box, {counts:?}"));
+                        continue;
+                    }
+                    // (only the square caps 0.000011 across have their corners that near)
+                    let point = has_point_face(&mut k, &body).unwrap();
+                    if point != (top < 1.4e-5 && l == 0.0) {
+                        wrong.push(format!("{what}: a point face: {point}"));
+                    }
+                    let got = brep_volume_default(&k, &mut body, 1e-9).unwrap();
+                    // (every point rounded where it stands, over a surface under six of the
+                    // longest side's squares)
+                    let rounding = f64::EPSILON * (o.length() + a + l);
+                    if (got - exact).abs() > 1e-12 * exact + 6.0 * (a + l) * (a + l) * rounding {
+                        wrong.push(format!("{what}: volume {got} against {exact}"));
+                    }
+                    // The deep check still finds fault with two kinds of plane: a square cap
+                    // whose opposite sides are all but within the tolerance of each other
+                    // (partly coincident), and that of an unturned rectangle 30000 across at
+                    // wider caps too (its two domains are held to 1e-12).
+                    if top < 1.5e-5 || (scale > 1.0 && l > 0.0 && u == Vec3::X) {
+                        continue;
+                    }
+                    let check = check_brep(&mut k, &mut body, CheckLevel::Level2).unwrap();
+                    if !check.is_valid() {
+                        wrong.push(format!("{what}: {:?}", check.lines()));
                     }
                 }
             }

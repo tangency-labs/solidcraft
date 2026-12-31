@@ -178,6 +178,18 @@ fn extend_sheet_inner(
     })
 }
 
+/// The edge of `sheet`, in its own order, that [`extend_sheet_measured`] picks at `point` within
+/// `tol`; `None` where it is near none.
+pub(crate) fn extend_pick(sheet: &Body, point: [f64; 3], tol: f64) -> Result<Option<usize>> {
+    const CALL: &str = "smlib_extend_pick";
+    if !point.iter().all(|x| x.is_finite()) || !tol.is_finite() || !(tol > 0.0) {
+        return Err(Error::Argument);
+    }
+    let order = sheet.own_order();
+    let candidates = candidates(CALL, sheet, &order, extend_error)?;
+    nearest_edge(CALL, sheet, &order, &candidates, point, tol, extend_error)
+}
+
 /// How a call words a failure of solidcore-ops.
 type Worded = fn(&'static str, solidcore_ops::Error, Option<String>) -> Error;
 
@@ -314,16 +326,15 @@ pub(crate) fn face_points(body: &Body) -> Result<Vec<[f64; 3]>> {
     points_inside(body, &body.own_order())
 }
 
-/// A point inside face `face` (SMLib's face order) alone: `SmFace::CalculateAnInternalPoint` on
-/// that one face, as [`face_points`] gives it, without solving every other face.
-pub(crate) fn face_point(body: &Body, face: usize) -> Result<[f64; 3]> {
+/// [`face_points`]' point of face `face` alone ([`Body::face_internal_point`]). `None` past the
+/// body's last face.
+pub(crate) fn face_point(body: &Body, face: usize) -> Result<Option<[f64; 3]>> {
     finished(body)?;
-    let mut order = body.own_order();
-    let Some(&id) = order.faces.get(face) else {
-        return Err(Error::Argument);
-    };
-    order.faces = vec![id];
-    points_inside(body, &order)?.into_iter().next().ok_or(Error::Argument)
+    let order = body.own_order();
+    if face >= order.faces.len() {
+        return Ok(None);
+    }
+    crate::stop::unstoppable(|| ops_on("smlib_brep_face_point", &[("brep", body)], || body.face_internal_point(&order, face))).map(Some)
 }
 
 fn finished(body: &Body) -> Result<()> {

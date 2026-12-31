@@ -121,8 +121,10 @@ pub(crate) fn face_point(body: &Body, face: usize) -> Result<Vec3> {
         Some(order) if !order.faces.is_empty() => order.faces.iter().position(|&f| f == face).unwrap_or(face),
         _ => face,
     };
-    // Only this face's point: the whole body's points cost one solve per face (#33070).
-    let p = sb.face_point(smlib_face).map_err(|e| failed("face_point", e))?;
+    let p = sb
+        .face_point(smlib_face)
+        .map_err(|e| failed("face_point", e))?
+        .ok_or_else(|| KernelError::Failed(format!("untrim: face {face} has no internal point")))?;
     Ok(Vec3::new(p[0], p[1], p[2]))
 }
 
