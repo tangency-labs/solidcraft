@@ -2280,9 +2280,9 @@ fn one_curve(ss: &SolvedSketch) -> OneCurve<'_> {
 struct OneCurve<'a>(crate::config::ExactSketchCurves<'a>);
 
 impl OneCurve<'_> {
-    /// `s` and `t` are spans of the same spline or ellipse.
+    /// `s` and `t` are spans of the same spline or ellipse, for one wall.
     fn joins(&self, s: &Seg2, t: &Seg2) -> bool {
-        self.0.find_free_form(s).is_some_and(|id| self.0.find_free_form(t).is_some_and(|other| other == id))
+        self.0.one_wall(s, t)
     }
 }
 

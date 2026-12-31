@@ -1,0 +1,1 @@
+sketch: a loop one piece of a spline makes, from a corner back to it, is two pieces, so that two walls meet at the corner (#45052)
