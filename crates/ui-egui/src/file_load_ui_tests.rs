@@ -496,7 +496,12 @@ fn scoped_update_links_asks_only_for_its_components_host() {
     crate::network_prompt::update_links_for(&mut h.app, Some(vec![ids[0]]));
     assert_eq!(
         h.app.network_prompt,
-        Some(NetworkPrompt { hosts: vec!["selected.example".into()], then: Then::UpdateLinks(Some(vec![ids[0]])), design: h.app.session.uid })
+        Some(NetworkPrompt {
+            hosts: vec!["selected.example".into()],
+            then: Then::UpdateLinks(Some(vec![ids[0]])),
+            design: h.app.session.uid,
+            scope: None
+        })
     );
     assert!(h.app.file_load.idle());
     answer(&mut h.app, Answer::Once);
@@ -515,7 +520,8 @@ fn a_pending_network_question_does_nothing_after_its_design_is_replaced() {
     use crate::network_prompt::{Answer, NetworkPrompt, Then, answer};
     let mut h = crate::scenario::Harness::new();
     let asked_for = h.app.session.uid;
-    h.app.network_prompt = Some(NetworkPrompt { hosts: vec!["selected.example".into()], then: Then::UpdateLinks(Some(vec![1])), design: asked_for });
+    h.app.network_prompt =
+        Some(NetworkPrompt { hosts: vec!["selected.example".into()], then: Then::UpdateLinks(Some(vec![1])), design: asked_for, scope: None });
     let active = h.app.docs.active;
     crate::documents::close(&mut h.app, active, true);
     h.settle();
@@ -523,7 +529,8 @@ fn a_pending_network_question_does_nothing_after_its_design_is_replaced() {
     answer(&mut h.app, Answer::Once);
     assert!(h.app.file_load.idle(), "nothing runs for the replaced design");
     assert_eq!(h.app.network_prompt, None);
-    h.app.network_prompt = Some(NetworkPrompt { hosts: vec!["selected.example".into()], then: Then::UpdateLinks(None), design: asked_for });
+    h.app.network_prompt =
+        Some(NetworkPrompt { hosts: vec!["selected.example".into()], then: Then::UpdateLinks(None), design: asked_for, scope: None });
     h.frames(2);
     assert_eq!(h.app.network_prompt, None, "the window drops a question for another design");
 }
@@ -570,7 +577,7 @@ fn update_links_and_open_linked_design_ask_before_a_network_location() {
     // Update Links asks, naming the server, and Cancel reads nothing.
     let assembly = h.app.session.doc.clone();
     h.app.start("component.update_links");
-    let asked = Some(NetworkPrompt { hosts: vec!["evil.example".into()], then: Then::UpdateLinks(None), design: h.app.session.uid });
+    let asked = Some(NetworkPrompt { hosts: vec!["evil.example".into()], then: Then::UpdateLinks(None), design: h.app.session.uid, scope: None });
     assert_eq!(h.app.network_prompt, asked);
     assert!(h.app.file_load.idle(), "nothing is read while it asks");
     h.frames(2);
@@ -605,6 +612,62 @@ fn update_links_and_open_linked_design_ask_before_a_network_location() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Open This Component's Design on a plate that a linked unit links in its turn opens the plate's
+/// own file in a tab, asks first when the unit names it on another computer, and says so when it
+/// is gone (#26482, #33740).
+#[cfg(unix)]
+#[test]
+fn a_part_of_a_linked_design_opens_from_its_own_file() {
+    use crate::network_prompt::{Answer, answer};
+    let dir = scratch("nested-part");
+    let (plate, unit, case) = (dir.join("plate.sc"), dir.join("unit.sc"), dir.join("case.sc"));
+    let save_unit = |link: Option<&str>| {
+        let mut s = solidcraft_engine_app::session();
+        let part = s.execute("component.insert_design", &json!({"path": plate})).unwrap()["component"].as_u64().unwrap();
+        s.execute("file.save", &json!({"path": unit})).unwrap();
+        if let Some(link) = link {
+            s.doc_mut().links.get_mut(&part).unwrap().path = link.into();
+            s.execute("file.save", &json!({"path": unit})).unwrap();
+        }
+    };
+    let mut s = solidcraft_engine_app::session();
+    s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 5})).unwrap();
+    s.execute("file.save", &json!({"path": plate})).unwrap();
+    save_unit(None);
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("component.insert_design", json!({"path": unit, "structure": true})).unwrap();
+    h.app.run("file.save", json!({"path": case})).unwrap();
+    let doc = &h.app.session.doc;
+    let kept = doc.components.iter().find(|c| doc.link_keeping_component(c.id).is_some()).map(|c| c.id).unwrap();
+    let target = crate::context_menu::Target::Component { id: kept };
+    let row = crate::context_menu::entries(&h.app, &target).into_iter().find(|i| i.id == "ui.openComponentDesign").unwrap();
+    let pick = |h: &mut crate::scenario::Harness| crate::context_menu::run_item(&mut h.app, &row, egui::Pos2::ZERO);
+
+    // On another computer: it asks, and nothing is read until it is allowed.
+    save_unit(Some(r"\\evil.example\share\plate.sc"));
+    pick(&mut h);
+    assert_eq!(h.app.network_prompt.as_ref().map(|p| p.hosts.clone()), Some(vec!["evil.example".to_string()]));
+    assert!(h.app.file_load.idle(), "nothing is opened while it asks");
+    answer(&mut h.app, Answer::Cancel);
+    // Gone.
+    save_unit(Some("gone.sc"));
+    pick(&mut h);
+    assert!(h.app.file_load.idle() && h.app.status.as_ref().is_some_and(|s| s.0.contains("gone.sc")), "{:?}", h.app.status);
+    // There: it opens, and the assembly keeps its tab.
+    save_unit(None);
+    pick(&mut h);
+    let began = std::time::Instant::now();
+    while !h.app.file_load.idle() {
+        assert!(began.elapsed() < std::time::Duration::from_secs(120), "opening went on");
+        h.frames(1);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    h.frames(3);
+    assert_eq!(h.app.session.path.as_deref().map(std::path::Path::new), Some(plate.as_path()), "{:?}", h.app.status);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A pending network question belongs to the design it was asked for: switching designs drops it,
 /// so its component ids are never applied to another design.
 #[test]
@@ -614,8 +677,12 @@ fn switching_designs_drops_a_pending_network_question() {
     crate::documents::new_tab(&mut h.app);
     h.settle();
     assert_eq!(h.app.docs.active, 1, "a second design is open");
-    h.app.network_prompt =
-        Some(NetworkPrompt { hosts: vec!["selected.example".into()], then: Then::UpdateLinks(Some(vec![1])), design: h.app.session.uid });
+    h.app.network_prompt = Some(NetworkPrompt {
+        hosts: vec!["selected.example".into()],
+        then: Then::UpdateLinks(Some(vec![1])),
+        design: h.app.session.uid,
+        scope: None,
+    });
     crate::documents::switch(&mut h.app, 0);
     assert_eq!(h.app.docs.active, 0);
     assert_eq!(h.app.network_prompt, None);
@@ -650,7 +717,7 @@ fn reloading_a_point_cloud_on_a_network_location_asks_first() {
     reload_cloud(&mut h.app, id, crafted);
     assert_eq!(
         h.app.network_prompt,
-        Some(NetworkPrompt { hosts: vec!["evil.example".into()], then: Then::ReloadCloud(id), design: h.app.session.uid })
+        Some(NetworkPrompt { hosts: vec!["evil.example".into()], then: Then::ReloadCloud(id), design: h.app.session.uid, scope: None })
     );
     assert!(h.app.file_load.idle(), "nothing is read while it asks");
     answer(&mut h.app, Answer::Cancel);
@@ -1184,6 +1251,59 @@ fn open_timed(path: &str) -> (Win, (f64, &'static str)) {
     let slowest = w.app.frame_watch.slowest;
     eprintln!("{path}: slowest frame {:.1} ms while {}, {} bodies", slowest.0, slowest.1, w.app.session.world_state().unwrap().bodies.len());
     (w, slowest)
+}
+
+/// An assembly a person opens has its parts locked together, as before; with Preferences > Design >
+/// "Open assemblies with their parts unlocked" on they are free and the design starts in Assemble
+/// mode, so a drag moves one at once. An insert stays locked, and a program that opens the file gets what it asked for (#25335).
+#[test]
+fn a_person_opens_an_assembly_with_its_parts_unlocked_when_the_preference_says_so() {
+    let dir = scratch("open-unlocked");
+    let path = {
+        let mut s = solidcraft_engine_app::session();
+        for (name, corner) in [("Base", [0, 0, 0]), ("Cover", [0, 0, 20])] {
+            s.execute("component.create", &json!({"name": name})).unwrap();
+            s.execute("solid.box", &json!({"length": 30, "width": 20, "height": 8, "corner": corner, "operation": "new"})).unwrap();
+            s.execute("component.activate", &json!({"component": 0})).unwrap();
+        }
+        let path = dir.join("two-parts.step").to_string_lossy().to_string();
+        s.execute("file.export", &json!({"path": path})).unwrap();
+        path
+    };
+    assert!(!crate::prefs::Prefs::default().unlock_opened_assemblies, "off by default");
+    for (on, insert, program, locked) in
+        [(false, false, false, true), (true, false, false, false), (true, true, false, true), (true, false, true, true)]
+    {
+        let mut w = Win::new();
+        w.app.preferences.ask_import_options = false;
+        w.app.preferences.unlock_opened_assemblies = on;
+        w.app.home.open = false;
+        if program {
+            w.app.run("doc.open", json!({"path": path})).unwrap();
+        } else {
+            crate::file_load::begin(&mut w.app, &path, insert);
+        }
+        frames_until(&mut w, "the assembly is in", |app| app.file_load.idle() && bodies(app) == 2);
+        let s = &w.app.session;
+        assert_eq!(s.doc.assembly.rigid_groups.len(), usize::from(locked), "preference {on}, insert {insert}, program {program}");
+        let cover = s.doc.occurrences.iter().find(|o| o.name.starts_with("Cover")).unwrap().id;
+        assert_eq!(s.held_by_rigid_group(cover).is_some(), locked);
+        assert_eq!(s.assembling(), !locked, "a drag moves a part in Assemble mode only");
+        assert_eq!(w.app.ui.tab == crate::workspace::ASSEMBLE_MODE_TAB, !locked);
+    }
+    // A file of a single part starts as it does without the preference.
+    let single = dir.join("single.step").to_string_lossy().to_string();
+    let mut s = solidcraft_engine_app::session();
+    s.execute("solid.box", &json!({"length": 30, "width": 20, "height": 8})).unwrap();
+    s.execute("file.export", &json!({"path": single})).unwrap();
+    let mut w = Win::new();
+    w.app.preferences.ask_import_options = false;
+    w.app.preferences.unlock_opened_assemblies = true;
+    w.app.home.open = false;
+    crate::file_load::begin(&mut w.app, &single, false);
+    frames_until(&mut w, "the part is in", |app| app.file_load.idle() && bodies(app) == 1);
+    assert!(!w.app.session.assembling(), "one part has nothing to pull aside");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The window stays responsive through every phase of opening a design: a STEP assembly imported,
@@ -1846,6 +1966,176 @@ fn an_insert_waits_for_its_designs_tab() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A control-channel insert stuck in `Land::Wait` times out with the blocking cause instead of
+/// hanging indefinitely, while a user-initiated insert keeps waiting past the timeout (#35921).
+#[test]
+fn control_insert_waiting_times_out_with_cause_while_ui_insert_keeps_waiting() {
+    let dir = scratch("waiting-timeout");
+    let step = step_box(&dir);
+    let mut w = Win::new();
+    w.app.preferences.ask_import_options = false;
+    w.app.preferences.file_operations_wait = false;
+    w.app.file_load.waiting_timeout = std::time::Duration::from_millis(20);
+    w.app.home.open = false;
+    w.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    w.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})).unwrap();
+    w.app.finish_sketch();
+
+    // 1. Control insert waiting because its target tab is not active.
+    let (started, release) = hold_next(&mut w);
+    let (req, reply_rx) = crate::control::ControlRequest::new("engine.execute", json!({"command": "file.insert_step", "params": {"path": step}}));
+    assert!(crate::file_load::control(&mut w.app, req).is_none());
+    started.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+    crate::documents::open_tab(&mut w.app, solidcraft_engine_app::session()).unwrap();
+    release.send(()).unwrap();
+    frames_until(&mut w, "the control insert waits for tab 0", |app| crate::operations::current(app).iter().any(|r| r.waiting));
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let reply = loop {
+        w.frame(vec![]);
+        if let Ok(reply) = reply_rx.try_recv() {
+            break reply;
+        }
+        assert!(std::time::Instant::now() < deadline, "the waiting control insert timed out");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    assert_eq!(reply["ok"], false, "{reply}");
+    let err = reply["error"].as_str().unwrap_or_default();
+    assert!(err.contains("timed out waiting to apply file.insert_step"), "{err}");
+    assert!(err.contains("target design tab is not active"), "{err}");
+    assert!(w.app.file_load.idle(), "timed out insert leaves waiting");
+    assert!(w.app.status.as_ref().is_some_and(|(s, _, is_err)| *is_err && s.contains("target design tab is not active")), "{:?}", w.app.status);
+
+    // 2. Control insert on the active tab waiting because a modal dialog is open.
+    crate::documents::switch(&mut w.app, 0);
+    let (started, release) = hold_next(&mut w);
+    let (req, reply_rx) = crate::control::ControlRequest::new("engine.execute", json!({"command": "file.insert_step", "params": {"path": step}}));
+    assert!(crate::file_load::control(&mut w.app, req).is_none());
+    started.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+    w.app.start("solid.extrude");
+    for _ in 0..2 {
+        w.frame(vec![]);
+    }
+    assert!(w.app.dialog.is_some(), "Extrude dialog opened while the insert runs");
+    release.send(()).unwrap();
+    frames_until(&mut w, "the control insert waits for the dialog", |app| crate::operations::current(app).iter().any(|r| r.waiting));
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let reply = loop {
+        w.frame(vec![]);
+        if let Ok(reply) = reply_rx.try_recv() {
+            break reply;
+        }
+        assert!(std::time::Instant::now() < deadline, "the dialog-blocked control insert timed out");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    assert_eq!(reply["ok"], false, "{reply}");
+    let err = reply["error"].as_str().unwrap_or_default();
+    assert!(err.contains("timed out waiting to apply file.insert_step"), "{err}");
+    assert!(err.contains("modal dialog open"), "{err}");
+    assert!(!err.contains("target design tab is not active"), "{err}");
+    assert!(w.app.dialog.is_some(), "timing out the insert does not close the user's dialog");
+    assert!(w.app.file_load.idle());
+
+    // 3. User-initiated insert (reply.is_none()) keeps waiting past the timeout.
+    crate::dialogs::cancel(&mut w.app);
+    w.frame(vec![]);
+    let (started, release) = hold_next(&mut w);
+    crate::file_load::begin(&mut w.app, &step, true);
+    started.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+    w.app.start("solid.extrude");
+    for _ in 0..2 {
+        w.frame(vec![]);
+    }
+    assert!(w.app.dialog.is_some(), "Extrude dialog opened while the UI insert runs");
+    release.send(()).unwrap();
+    frames_until(&mut w, "the UI insert waits for the dialog", |app| crate::operations::current(app).iter().any(|r| r.waiting));
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    for _ in 0..5 {
+        w.frame(vec![]);
+    }
+    assert!(crate::operations::current(&w.app).iter().any(|r| r.waiting), "a UI insert keeps waiting past the timeout");
+    assert!(!w.app.file_load.idle());
+    crate::dialogs::cancel(&mut w.app);
+    frames_until(&mut w, "the UI insert lands once the dialog closes", |app| app.file_load.idle());
+    assert!(bodies(&w.app) >= 1, "{:?}", w.app.status);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A control-channel `drawing.export` writing a file (`Kind::ExportSheet` with a non-empty `path`)
+/// lands immediately (`Land::Now`) instead of entering `waiting` and risking a false timeout after
+/// the file is already written.
+#[test]
+fn control_sheet_export_to_file_lands_immediately_without_waiting() {
+    let dir = scratch("sheet-export-now");
+    let mut w = Win::new();
+    w.app.preferences.file_operations_wait = false;
+    w.app.home.open = false;
+    w.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    w.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    w.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})).unwrap();
+    w.app.finish_sketch();
+    w.app.run("drawing.create", json!({})).unwrap();
+    w.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:2", "position_mm": [150, 150]})).unwrap();
+    // 1. Worker finishes while another tab is active.
+    let svg_tab = dir.join("other-tab.svg").to_string_lossy().into_owned();
+    let (started, release) = hold_next(&mut w);
+    let (req, reply_rx) = crate::control::ControlRequest::new(
+        "engine.execute",
+        json!({"command": "drawing.export", "params": {"sheet": "Sheet 1", "format": "svg", "path": svg_tab}}),
+    );
+    assert!(crate::file_load::control(&mut w.app, req).is_none());
+    started.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+    crate::documents::open_tab(&mut w.app, solidcraft_engine_app::session()).unwrap();
+    release.send(()).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let reply = loop {
+        w.frame(vec![]);
+        assert!(!crate::operations::current(&w.app).iter().any(|r| r.waiting), "file-writing drawing.export must never enter waiting");
+        if let Ok(reply) = reply_rx.try_recv() {
+            break reply;
+        }
+        assert!(std::time::Instant::now() < deadline, "sheet export finished on inactive tab");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert!(std::path::Path::new(&svg_tab).exists());
+    assert!(w.app.file_load.idle());
+
+    // 2. Worker finishes while a modal dialog is open on the active tab.
+    crate::documents::switch(&mut w.app, 0);
+    let svg_dialog = dir.join("dialog.svg").to_string_lossy().into_owned();
+    let (started, release) = hold_next(&mut w);
+    let (req, reply_rx) = crate::control::ControlRequest::new(
+        "engine.execute",
+        json!({"command": "drawing.export", "params": {"sheet": "Sheet 1", "format": "svg", "path": svg_dialog}}),
+    );
+    assert!(crate::file_load::control(&mut w.app, req).is_none());
+    started.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+    w.app.start("solid.extrude");
+    for _ in 0..2 {
+        w.frame(vec![]);
+    }
+    assert!(w.app.dialog.is_some(), "Extrude dialog opened while the sheet exports");
+    release.send(()).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let reply = loop {
+        w.frame(vec![]);
+        assert!(!crate::operations::current(&w.app).iter().any(|r| r.waiting), "file-writing drawing.export must never enter waiting");
+        if let Ok(reply) = reply_rx.try_recv() {
+            break reply;
+        }
+        assert!(std::time::Instant::now() < deadline, "sheet export finished behind modal dialog");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert!(std::path::Path::new(&svg_dialog).exists());
+    assert!(w.app.dialog.is_some(), "landing the export does not close the user's dialog");
+    assert!(w.app.file_load.idle());
+    crate::dialogs::cancel(&mut w.app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The offer to stand a just-opened part up weighs how its bodies rest, which meshes them. While
 /// an open meshes the bodies beside the window, meshing them for the offer waited for that work:
 /// the window stood still for over a second on a large assembly. The offer is now worked out
@@ -1973,6 +2263,25 @@ fn settle_waits_for_the_stand_up_estimate_after_the_bodies_are_meshed() {
     assert!(h.app.stand_up_later.is_none(), "settled with the estimate still being made");
     assert!(h.app.stand_up.is_some() && h.app.stand_up_note, "the note is offered once settled");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A design 0.40.0 saved, with many areas picked by a number that may mean another one now: the status line
+/// names three of the steps and counts the rest, and Messages has one message with all of them.
+#[test]
+fn an_older_design_with_many_areas_to_check_says_so_once() {
+    use solidcraft_engine::doc::old_profile_places::PicksToCheck;
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine/src/tests/fixtures/equal-areas-0.40.0.sc");
+    let mut window = Win::new();
+    window.app.open_path_with(&path.to_string_lossy(), &serde_json::Map::new()).unwrap();
+    let messages: Vec<&str> = window.app.messages.iter().map(|m| m.text.as_str()).collect();
+    let all: Vec<_> = messages.iter().filter_map(|text| PicksToCheck::read(text)).collect();
+    let [all] = &all[..] else { panic!("{messages:?}") };
+    assert!(all.more == 0 && all.steps.len() > 50, "{all:?}");
+    let status = &window.app.status.as_ref().unwrap().0;
+    let named = format!("`{}` and {} more: check which areas", all.steps[..3].join("`, `"), all.steps.len() - 3);
+    assert!(status.contains(&named), "{status}");
+    assert!(!status.contains(&format!("`{}`", all.steps[3])), "{status}");
 }
 
 /// An OBJ file with a line that can't be read opens with a warning. The web's open
@@ -2850,7 +3159,7 @@ fn german_open_linked_design_statuses_keep_a_stitch_diagnostic_file_name() {
     let file = format!("{sentence}sc");
     let said = |app: &SolveApp| app.status.as_ref().map(|status| status.0.clone()).unwrap_or_default();
     crate::network_prompt::open_linked(&mut app, &json!({"file": file, "found": false}));
-    assert_eq!(said(&app), format!("Linked design not found: {file}"));
+    assert_eq!(said(&app), format!("Verknüpftes Design nicht gefunden: {file}"));
     assert!(!said(&app).contains(&stitch), "{}", said(&app));
     crate::network_prompt::open_linked(&mut app, &json!({"file": file, "found": null, "reason": "not allowed"}));
     assert_eq!(said(&app), format!("{file}: {}", crate::i18n::tr_diagnostic("not allowed")));

@@ -1,1 +1,0 @@
-offset: Transform Face takes the whole fillet at a boss along where a slot beside the seam parts it (#41765)

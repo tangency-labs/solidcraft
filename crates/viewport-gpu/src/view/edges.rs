@@ -32,12 +32,30 @@ fn edge_moved(r0: vec4<f32>, r1: vec4<f32>, r2: vec4<f32>, p: vec3<f32>) -> vec3
     return vec3<f32>(dot(r0.xyz, p) + r0.w, dot(r1.xyz, p) + r1.w, dot(r2.xyz, p) + r2.w);
 }
 
+/// The outward normal `n` of a part's face where the placement puts it, also one that scales or
+/// mirrors; zero stays zero.
+fn normal_placed(r0: vec3<f32>, r1: vec3<f32>, r2: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    let c = cross(r1, r2);
+    let q = vec3<f32>(dot(c, n), dot(cross(r2, r0), n), dot(cross(r0, r1), n));
+    let l = length(q);
+    if (l < 1e-12) { return vec3<f32>(0.0); }
+    return q * (select(-1.0, 1.0, dot(r0, c) > 0.0) / l);
+}
+
 /// Segment `vertex_index / 6` of the part's shared edges at the instance's placement, in its
 /// edge colour (`EDGE_WIDTH` pixels wide).
 @vertex
 fn vs_edge_inst(@builtin(vertex_index) vi: u32, @location(3) r0: vec4<f32>, @location(4) r1: vec4<f32>, @location(5) r2: vec4<f32>, @location(7) edge: u32, @location(8) hidden: u32, @location(9) slot: u32) -> LOut {
     let s = edge_segs[vi / 6u];
-    return line_vertex(vi % 6u, edge_moved(r0, r1, r2, s.a), edge_moved(r0, r1, r2, s.b), edge, bitcast<u32>(1.3), edge_motion(slot, edge));
+    let a = edge_moved(r0, r1, r2, s.a);
+    let b = edge_moved(r0, r1, r2, s.b);
+    let m = edge_motion(slot, edge);
+    if (is_sided(s.flags)) {
+        let na = turned_by(m, normal_placed(r0.xyz, r1.xyz, r2.xyz, octahedral(s.flags & 4095u)));
+        let nb = turned_by(m, normal_placed(r0.xyz, r1.xyz, r2.xyz, octahedral((s.flags >> 12u) & 4095u)));
+        if (edge_behind((s.flags & 0x01000000u) != 0u, na, nb, placed_by(m, a), placed_by(m, b), edge)) { return no_line(); }
+    }
+    return line_vertex(vi % 6u, a, b, edge, bitcast<u32>(1.3), m);
 }
 
 /// The motion an instance's edges are drawn moved by: its own slot, else the one the palette entry
