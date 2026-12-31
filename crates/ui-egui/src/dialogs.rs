@@ -4128,7 +4128,10 @@ impl Dialog {
         {
             corners
         } else if chain {
-            fillet_edges(s, &sel, true)
+            let edges = fillet_edges(s, &sel, true);
+            // An edited feature lists its saved edges without their chains: one picked again goes.
+            let listed = |x: &Sel| self.inputs.get(self.active).is_some_and(|inp| inp.items.iter().any(|y| selection::same_item(x, y)));
+            if single.iter().all(listed) && !edges.iter().all(listed) { single.clone() } else { edges }
         } else {
             single.clone()
         };
@@ -17320,12 +17323,13 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 d.kind = fillet_kind(&shown_expr(radius, ValueKind::Length), chamfer);
             }
             // The saved edges are the picks alone; whether their chains were rounded with them is
-            // kept as saved (#15939).
+            // kept as saved (#15939), and Tangent Chain shows it (#35655).
             if let FeatureKind::Fillet { tangent_chain, .. } | FeatureKind::Chamfer { tangent_chain, .. } = &f.kind {
                 d.extra.insert("tangent_chain".into(), json!(tangent_chain));
+                d.chain_applied = *tangent_chain;
             }
             if let Kind::Fillet { chain, ctype, distance2, angle, flip, .. } = &mut d.kind {
-                *chain = false;
+                *chain = d.chain_applied;
                 // An unequal chamfer: two distances, or a distance and an angle.
                 if let FeatureKind::Chamfer { distance2: d2, angle: a, flip: f, .. } = &f.kind {
                     if let Some(v) = d2 {
@@ -17522,7 +17526,6 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     d.extra.insert(KEPT_START.into(), json!({"start": pt3(shown), "picks": kept_start_picks(&d.picked_edges)}));
                 }
             }
-            d.chain_applied = false;
             d
         }
         FeatureKind::Shell { faces, direction, tangent_chain, body, .. } => {
