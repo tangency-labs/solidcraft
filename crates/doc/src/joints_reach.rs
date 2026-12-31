@@ -838,7 +838,7 @@ fn approach(
     let mut loop_tol = tol * LOOP_WEIGHT;
     if loops {
         let mut gaps = |y: &[f64], jac: Option<&mut [f64]>| loop_rows(f, y, jac);
-        loop_tol = super::close_at_start(&mut gaps, x, bounds, loop_tol, loose * LOOP_WEIGHT, sloped, pin)?;
+        loop_tol = super::close_at_start(&mut gaps, x, bounds, loop_tol, loose * LOOP_WEIGHT, sloped, pin, None)?;
     }
     let close = |f: &mut Sloped, x: &mut Vec<f64>| {
         close_within_by(&mut |y, jac| loop_rows(f, y, jac), x, bounds, loop_tol, loose * LOOP_WEIGHT, sloped).is_some()

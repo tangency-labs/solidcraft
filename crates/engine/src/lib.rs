@@ -2236,6 +2236,9 @@ pub struct Session {
     deferred_edits: Vec<u64>,
     deferred_dirty: bool,
     world_cache: std::sync::Mutex<Option<WorldCache>>,
+    /// The last eligible update, dropped on close. Never copied into a
+    /// preview, serialized, or used as an authority to open another file.
+    link_snapshot: Option<Box<cmd::CheckedSources>>,
     /// The welds' beads in the view (display only), shared with this session's copies.
     weld_beads: Arc<std::sync::Mutex<weld_beads::WeldBeads>>,
     overhang_plate: std::sync::Mutex<Option<view::OverhangPlate>>,
@@ -3662,6 +3665,7 @@ impl Session {
             kept_sketches: Vec::new(),
             drag_preview: None,
             play_preview: None,
+            link_snapshot: None,
             world_cache: Default::default(),
             weld_beads: Default::default(),
             overhang_plate: Default::default(),
@@ -5049,15 +5053,22 @@ impl Session {
     }
 
     pub fn refresh(&mut self) {
+        self.refresh_checking_links(false);
+    }
+
+    // Evidence belongs to this command only. Returning a clean solve is safe only if
+    // the subsequent warning check still sees the very same design and model.
+    pub(crate) fn refresh_checking_links(&mut self, check: bool) -> Option<(Arc<Document>, Arc<solidcraft_doc::ModelState>)> {
         let token_current = self.design_token_is_current();
         // Edits left to be evaluated later may be evaluated by a command that edits nothing.
         if (self.editing && !token_current) || self.deferred_dirty {
             self.hold_sheet_sketches();
         }
-        self.refresh_as_designed();
+        let evidence = self.refresh_as_designed_checking(check);
         if token_current {
             self.follow_design_token();
         }
+        evidence
     }
 
     /// Before an edit is evaluated: the sketches an older design keeps on sheet metal panels are
@@ -5086,13 +5097,19 @@ impl Session {
 
     /// [`Session::refresh`] of the design exactly as it is, as undo and redo bring it back.
     fn refresh_as_designed(&mut self) {
+        self.refresh_as_designed_checking(false);
+    }
+
+    fn refresh_as_designed_checking(&mut self, check: bool) -> Option<(Arc<Document>, Arc<solidcraft_doc::ModelState>)> {
+        let mut evidence = None;
         self.sketch_finish_pending = false;
         self.deferred_dirty = false;
         let token_current = self.design_token_is_current();
-        let _ = self.refresh_with_joint_report(false);
+        let _ = self.refresh_record_placement(false, check.then_some(&mut evidence));
         if token_current {
             self.follow_design_token();
         }
+        evidence
     }
 
     /// Let this design's refreshes show their results without waiting for the SMLib checks of
@@ -5479,6 +5496,14 @@ impl Session {
 
     /// Refresh normally, retaining the last joint solve for commands that report its outcome.
     fn refresh_with_joint_report(&mut self, want_joint_report: bool) -> Option<solidcraft_doc::joints::Solution> {
+        self.refresh_record_placement(want_joint_report, None)
+    }
+
+    fn refresh_record_placement(
+        &mut self,
+        want_joint_report: bool,
+        mut evidence: Option<&mut Option<(Arc<Document>, Arc<solidcraft_doc::ModelState>)>>,
+    ) -> Option<solidcraft_doc::joints::Solution> {
         let mut solved = None;
         // A part whose joint was deleted, or that was grounded, stays where it is shown.
         let done = self.doc.starts_no_longer_needed();
@@ -5542,7 +5567,18 @@ impl Session {
             let mut evaluated_after_solve = false;
             for _ in 0..3 {
                 let before = self.doc.clone();
+                let initial_state = evidence.as_ref().map(|_| self.model.state());
                 if let Some(solution) = self.solve_joints() {
+                    if let (Some(out), Some(state)) = (evidence.as_deref_mut(), initial_state) {
+                        *out = (Arc::ptr_eq(&before, &self.doc)
+                            && Arc::ptr_eq(&state, &self.model.state())
+                            && solution.errors.is_empty()
+                            && solution.conflicts.is_empty()
+                            && solution.placed.is_empty()
+                            && !solution.loop_work_ran_out
+                            && !solidcraft_doc::progress::cancelled())
+                        .then(|| (before.clone(), state));
+                    }
                     jointed_copies = solution.jointed_copies.clone();
                     solved = Some(solution);
                 }
@@ -8560,6 +8596,7 @@ impl Session {
             kept_sketches: self.kept_sketches.clone(),
             drag_preview: None,
             play_preview: None,
+            link_snapshot: None,
             world_cache: std::sync::Mutex::new(self.world_cache.lock().ok().and_then(|cache| cache.clone())),
             weld_beads: self.weld_beads.clone(),
             overhang_plate: Default::default(),
@@ -8876,6 +8913,7 @@ impl Session {
             kept_sketches: Vec::new(),
             drag_preview: None,
             play_preview: None,
+            link_snapshot: None,
             world_cache: Default::default(),
             overhang_plate: Default::default(),
             joints_settled: None,
