@@ -12962,7 +12962,8 @@ impl DraggedBesideLoop {
         fresh.evaluate(&self.doc);
         let errors = |m: &Model| m.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>();
         assert!(errors(&self.model).is_empty() && errors(&fresh).is_empty(), "{what}: {:?}", errors(&self.model));
-        assert_eq!(self.model.resolved_occurrences(), fresh.resolved_occurrences(), "{what}");
+        // Written out, -0.0 is not 0.0.
+        assert_eq!(format!("{:?}", self.model.resolved_occurrences()), format!("{:?}", fresh.resolved_occurrences()), "{what}");
         solves
     }
 
@@ -13037,6 +13038,36 @@ fn a_change_the_joints_read_solves_along_the_timeline_again() {
         s.drag_to(3);
         assert!(s.solves(what) <= 2, "{what}: the drag after it");
     }
+}
+
+/// A zero that only changes its sign is a change too: a solve can carry the sign on.
+#[test]
+fn a_zero_of_the_other_sign_solves_along_the_timeline_again() {
+    let mut s = DraggedBesideLoop::new();
+    s.solves("first");
+    for zero in [-0.0, 0.0] {
+        let crate::joints::Snap::Frame { origin, .. } = &mut s.doc.assembly.joints[2].a.snap else { panic!("the slider is on a frame") };
+        origin.x = zero;
+        let solves = s.solves("the sign changed");
+        assert!(solves >= LOOPED_BLOCKS, "{zero:?}: {solves} solves");
+        assert_eq!(s.solves("the same design again"), 0);
+    }
+}
+
+/// Joints solved while the kernel was told to stop may lack a face that was not found for that
+/// reason only, so none of those solves is kept.
+#[test]
+fn joints_solved_while_the_kernel_was_stopped_are_solved_again() {
+    let mut s = DraggedBesideLoop::new();
+    s.solves("first");
+    s.doc.assembly.joints[2].values = vec![20.0];
+    let stop = kernel::Stop::new();
+    stop.stop();
+    let stopped = counted(|| stop.within(|| s.model.evaluate(&s.doc))).step_joint_solves;
+    assert!(stopped >= LOOPED_BLOCKS, "{stopped} solves under the stop");
+    let solves = s.solves("after the stop");
+    assert!(solves >= LOOPED_BLOCKS, "{solves} solves after the stop");
+    assert_eq!(s.solves("the same design again"), 0);
 }
 
 /// A joint that holds from the drag's marker on is left out of the solves before it, as a suppressed

@@ -16111,7 +16111,7 @@ fn solve_step_joints_with(d: &mut Document, state: &ModelState, has_base_joints:
     let _failures = crate::joints::keep_failures();
     let mut sol = crate::joints::solve_holding_with_analysis(d, state, &BTreeMap::new(), crate::joints::Analysis::Placement);
     let all_resolved = sol.errors.is_empty();
-    let repeatable = sol.placed.is_empty() && !sol.loop_work_ran_out && !crate::progress::cancelled();
+    let repeatable = sol.placed.is_empty() && !sol.loop_work_ran_out && !crate::name_lookup::lookup_stopped();
     if !has_base_joints {
         // A captured move keeps a part where it was moved to, unless its joints tie it to a fixed
         // part: then the joints place it, as the session shows it after the capture (#29883).

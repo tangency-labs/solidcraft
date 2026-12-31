@@ -18,6 +18,8 @@ use crate::Mat;
 #[derive(Clone, Debug)]
 pub(super) struct StepSolves {
     start: Document,
+    /// The assembly of `start` written out: unlike `==`, that tells -0.0 from 0.0 in all it holds.
+    assembly: String,
     /// The occurrences the markers move, which a solve may leave where they are.
     moved: BTreeSet<u64>,
     /// The joints that hold from a marker on, as [`super::late_joints`] lists them. `start` has them
@@ -135,14 +137,14 @@ fn same_step(a: &Feature, b: &Feature) -> Option<Same> {
     (marker(a) && marker(b) && a.id == b.id && a.suppressed == b.suppressed && a.component == b.component).then_some(Same::ButCaptured)
 }
 
-/// Whether the solves of the timeline start from the same in `a` and `b`; `None` when they don't.
-fn same_inputs(a: &Document, b: &Document) -> Option<Same> {
+/// Whether the solves of the timeline start from the same in `b`, its assembly written out as
+/// `assembly`, as in the `last` evaluation; `None` when they don't.
+fn same_inputs(last: &StepSolves, b: &Document, assembly: &str) -> Option<Same> {
+    let a = &last.start;
     let placed = a.occurrences.iter().zip(&b.occurrences).all(|(a, b)| same_matrix(&a.transform, &b.transform));
-    let joints = a.assembly.joints.iter().zip(&b.assembly.joints).all(|(a, b)| {
-        let stored = |j: &crate::joints::Joint| [j.offset, j.offset_xy[0], j.offset_xy[1], j.angle];
-        same_values(&a.values, &b.values) && same_values(&stored(a), &stored(b))
-    });
-    if !placed || !joints || a.occurrences != b.occurrences || a.assembly != b.assembly || !same_beside_features(a, b) {
+    let offsets = a.body_offsets.values().zip(b.body_offsets.values()).all(|(a, b)| same_matrix(a, b));
+    let assemblies = a.assembly == b.assembly && last.assembly == assembly;
+    if !placed || !offsets || !assemblies || a.occurrences != b.occurrences || !same_beside_features(a, b) {
         return None;
     }
     if a.features.shared_with(&b.features) {
@@ -190,13 +192,14 @@ impl Follower {
         if !start.welds.is_empty() {
             return None;
         }
-        let same = last.as_ref().filter(|last| last.moved == *moved && last.late == *late).and_then(|last| same_inputs(&last.start, start));
+        let assembly = format!("{:?}", start.assembly);
+        let same = last.as_ref().filter(|last| last.moved == *moved && last.late == *late).and_then(|last| same_inputs(last, start, &assembly));
         let steps = match last {
             Some(last) if same.is_some() => Arc::try_unwrap(last).map_or_else(|last| last.steps.clone(), |last| last.steps),
             _ => Vec::new(),
         };
         Some(Follower {
-            solves: StepSolves { start: start.clone(), moved: moved.clone(), late: late.to_vec(), steps },
+            solves: StepSolves { start: start.clone(), assembly, moved: moved.clone(), late: late.to_vec(), steps },
             done: 0,
             following: same.is_some(),
             same_parameters: same == Some(Same::All),
