@@ -484,6 +484,22 @@ fn remap(c: &mut Curve2, f: impl Fn([f64; 2]) -> [f64; 2], t: impl Fn(f64) -> f6
     }
 }
 
+/// The deviation bound that `face`'s definition states for its net, as a blend's and a screw
+/// sweep's do: CADIR has no form for the definition, so its bound is the face's tolerance there.
+fn stated_bound(face: &solidcore_record::brep::Face) -> Option<f64> {
+    use solidcore_record::brep::Surface as S;
+    use solidcore_record::brep::blend::BlendDefinition;
+    match &face.surface {
+        S::Blend { definition } => match definition.as_ref() {
+            BlendDefinition::Procedural(d) => Some(d.bound),
+            BlendDefinition::Offset(o) => Some(o.bound),
+            BlendDefinition::ExactRound(_) | BlendDefinition::BlendOffset(_) => None,
+        },
+        S::Sweep { definition } => Some(definition.bound),
+        _ => None,
+    }
+}
+
 /// `record` as CADIR holds it, by CADIR's conventions (cadmpeg-ir's carriers), where they differ
 /// from the record's:
 /// - a line is `origin + t direction`, the direction a unit vector: a record line on no NURBS
@@ -498,7 +514,9 @@ fn remap(c: &mut Curve2, f: impl Fn([f64; 2]) -> [f64; 2], t: impl Fn(f64) -> f6
 /// - a cone of no angle is the cylinder of its radius (the reader reads it so);
 /// - a face or edge named by a carrier CADIR has no form for, or one whose side its NURBS form
 ///   cannot be measured against, or a face the STEP writer keeps on its form (`as_form`), is its
-///   NURBS form.
+///   NURBS form;
+/// - a body has the largest tolerance of its faces, and a face written as a net whose definition
+///   states a larger bound has that bound ([`stated_bound`]).
 fn as_cadir_holds_it(record: &Brep) -> Brep {
     use solidcore_record::brep::Surface as S;
     let mut out = record.clone();
@@ -641,6 +659,11 @@ fn as_cadir_holds_it(record: &Brep) -> Brep {
             }
         }
     }
+    out.tolerance = record
+        .faces
+        .iter()
+        .filter_map(stated_bound)
+        .fold(tolerance, f64::max);
     out
 }
 
@@ -2225,8 +2248,6 @@ fn a_general_region_of_a_box_and_a_sheet_missing_a_face_keeps_the_box_material()
 /// a variable round of a box's edge, whose ordinary faces carry the body tolerance.
 #[test]
 fn a_procedural_blends_net_is_written_with_its_bound_as_its_tolerance() {
-    use solidcore_record::brep::Surface as S;
-    use solidcore_record::brep::blend::BlendDefinition;
     solidcore_ops::session::set_thread_fixes(
         solidcore::kernel::UpstreamFixes::NAMES.iter().copied(),
     )
@@ -2252,16 +2273,8 @@ fn a_procedural_blends_net_is_written_with_its_bound_as_its_tolerance() {
         }
     }
     let r = record(Ok(rounded.unwrap()));
-    let bound = |f: &solidcore_record::brep::Face| match &f.surface {
-        S::Blend { definition } => match definition.as_ref() {
-            BlendDefinition::Procedural(d) => Some(d.bound),
-            BlendDefinition::Offset(o) => Some(o.bound),
-            BlendDefinition::ExactRound(_) | BlendDefinition::BlendOffset(_) => None,
-        },
-        _ => None,
-    };
     assert!(
-        r.faces.iter().filter_map(bound).any(|b| b > 0.0),
+        r.faces.iter().filter_map(stated_bound).any(|b| b > 0.0),
         "a procedural round with a bound"
     );
     let (ir, w) = document(&r);
@@ -2271,7 +2284,7 @@ fn a_procedural_blends_net_is_written_with_its_bound_as_its_tolerance() {
         let written = ir.geometry.faces.iter().find(|f| f.id == *id).unwrap();
         assert_eq!(
             written.tolerance.map(|t| t.get()),
-            Some(r.tolerance.max(bound(face).unwrap_or(0.0))),
+            Some(r.tolerance.max(stated_bound(face).unwrap_or(0.0))),
             "face {k}"
         );
     }

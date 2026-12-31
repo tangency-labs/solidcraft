@@ -165,6 +165,18 @@ struct Frame {
     quarter: f64,
     /// The turn a torus's tube leaves open, radians (0 for the other kinds).
     tube_left: f64,
+    /// Whether u runs round the axis, for a form with no label that says so ([`ConeForm`]).
+    u_round: Option<bool>,
+}
+
+impl Frame {
+    /// Whether `side` of `carrier` runs on round the axis.
+    fn round_the_axis(&self, carrier: &Surface, side: BoxSide) -> bool {
+        self.u_round.map_or_else(
+            || round_the_axis(carrier, side) == Some(true),
+            |u_round| side.is_u() == u_round,
+        )
+    }
 }
 
 /// `s`, an analytic kind (cone, sphere, or a `Natural` torus; a plane with `planes`) or an
@@ -190,32 +202,6 @@ pub(super) fn analytic_extended_sides(
     let plane = matches!(carrier.kind(), SurfaceKind::Plane(_));
     let torus_natural =
         how == Continuity::Natural && matches!(carrier.kind(), SurfaceKind::Torus(_));
-    if matches!(carrier.kind(), SurfaceKind::BSpline(_)) {
-        if !(distance.is_finite() && distance > 0.0) {
-            return Err(SolidError::invalid_input(
-                OP,
-                "the distance is not finite and positive",
-            ));
-        }
-        let Some(cone) = cone_form(k, carrier)? else {
-            return Ok(None);
-        };
-        return extended_on(
-            k,
-            s,
-            (carrier, &offsets),
-            cone.form,
-            (
-                cone.implicit,
-                cone.frame,
-                Some(Iso::Ruling),
-                Some(cone.round_param),
-            ),
-            (cone.open, runs),
-            (asked, distance),
-        )
-        .map(Some);
-    }
     if !(plane && planes
         || torus_natural
         || matches!(
@@ -260,6 +246,7 @@ pub(super) fn analytic_extended_sides(
                 size: 0.0,
                 quarter: 0.25 * open,
                 tube_left: 0.0,
+                u_round: None,
             },
             Iso::Ruling,
         ),
@@ -280,6 +267,7 @@ pub(super) fn analytic_extended_sides(
                     size: radius,
                     quarter: 0.25 * open,
                     tube_left: 0.0,
+                    u_round: None,
                 },
                 Iso::Meridian { radius },
             )
@@ -297,6 +285,7 @@ pub(super) fn analytic_extended_sides(
                 size: major + minor,
                 quarter: 0.25 * open,
                 tube_left: TURN - step.v_interval().length().to_radians(),
+                u_round: None,
             },
             Iso::Tube { major, minor },
         ),
@@ -309,6 +298,7 @@ pub(super) fn analytic_extended_sides(
                 size: 0.0,
                 quarter: 0.0,
                 tube_left: 0.0,
+                u_round: None,
             },
             Iso::Ruling,
         ),
@@ -318,7 +308,7 @@ pub(super) fn analytic_extended_sides(
         s,
         (carrier, &offsets),
         form,
-        (implicit, frame, Some(along), None),
+        (implicit, frame, Some(along)),
         (open, runs),
         (asked, distance),
     )
@@ -393,13 +383,14 @@ pub(super) fn revolution_turned_on(
             size: major + minor,
             quarter: 0.25 * open,
             tube_left: 0.0,
+            u_round: None,
         };
         return extended_on(
             k,
             s,
             (carrier, &offsets),
             form,
-            (implicit, frame, None, None),
+            (implicit, frame, None),
             (open, runs),
             (asked, distance),
         )
@@ -462,13 +453,14 @@ pub(super) fn revolution_turned_on(
         size: major + minor,
         quarter: 0.25 * open,
         tube_left: 0.0,
+        u_round: None,
     };
     extended_on(
         k,
         s,
         (carrier, &offsets),
         form,
-        (implicit, frame, None, None),
+        (implicit, frame, None),
         (open, runs),
         (asked, distance),
     )
@@ -476,10 +468,10 @@ pub(super) fn revolution_turned_on(
 }
 
 /// How far (mm) a form may be from the torus fitted to it for its spans to be read
-/// ([`torus_of_a_span`]): the torus taken is one the whole form is proved on ([`lies_on`]).
+/// ([`kind_of_a_span`]): the torus taken is one the whole form is proved on ([`lies_on`]).
 const FITTED: f64 = 1e-6;
 
-/// The torus that one of `form`'s spans holds in its control circles
+/// The surface of one of `kinds` that one of `form`'s spans holds in its control circles
 /// ([`AnalyticSupport::derive`]) and that all of `form` is proved to lie on ([`lies_on`]). A form
 /// carried on keeps the spans it had, each an arc of equal end weights, and gets new ones of
 /// unequal end weights beside them, so that it is no longer read as a whole.
@@ -487,7 +479,11 @@ const FITTED: f64 = 1e-6;
 /// # Errors
 ///
 /// Those of the Bezier decomposition and of the proof; a cancellation.
-fn torus_of_a_span(k: &Kernel, form: &BSplineSurface) -> Result<Option<Implicit>> {
+fn kind_of_a_span(
+    k: &Kernel,
+    kinds: &[SupportKind],
+    form: &BSplineSurface,
+) -> Result<Option<Implicit>> {
     let Some(net) = form.gw_nurb() else {
         return Ok(None);
     };
@@ -509,13 +505,15 @@ fn torus_of_a_span(k: &Kernel, form: &BSplineSurface) -> Result<Option<Implicit>
     spans.sort_by(|a, b| short(a).total_cmp(&short(b)));
     for span in &spans {
         let span = BSplineSurface::from_gw_nurb(span);
-        let implicit = match AnalyticSupport::derive(k, SupportKind::Torus, &span) {
-            Ok(support) => support.implicit(),
-            Err(e) if e.is_cancelled() => return Err(e),
-            Err(_) => continue,
-        };
-        if lies_on(form, &implicit)? {
-            return Ok(Some(implicit));
+        for &kind in kinds {
+            let implicit = match AnalyticSupport::derive(k, kind, &span) {
+                Ok(support) => support.implicit(),
+                Err(e) if e.is_cancelled() => return Err(e),
+                Err(_) => continue,
+            };
+            if lies_on(form, &implicit)? {
+                return Ok(Some(implicit));
+            }
         }
     }
     Ok(None)
@@ -546,7 +544,7 @@ pub struct TorusForm {
 impl TorusForm {
     /// The torus `s` is, where it is held as a B-spline (or is an offset surface of one) of
     /// rational quadratic spans of positive weights proved to be one ([`analytic_of`], exact, or by
-    /// the numbers of one of its spans, [`torus_of_a_span`]).
+    /// the numbers of one of its spans, [`kind_of_a_span`]).
     /// `None` for any other surface, a labelled torus too, and for a torus that meets its axis
     /// (its tube's circle passes over the axis there, and its turn is not read off the points'
     /// distance from it).
@@ -591,7 +589,7 @@ impl TorusForm {
             let near = within(FITTED)?
                 .is_some_and(|found| matches!(found.implicit, Implicit::Torus { .. }));
             let read = if near {
-                torus_of_a_span(k, &form)?
+                kind_of_a_span(k, &[SupportKind::Torus], &form)?
             } else {
                 None
             };
@@ -679,6 +677,7 @@ impl TorusForm {
             size: self.major + self.minor,
             quarter: 0.25 * self.open,
             tube_left: self.tube_left,
+            u_round: None,
         }
     }
 
@@ -759,7 +758,7 @@ impl TorusForm {
                 &grown,
                 (carrier, &offsets),
                 form,
-                (self.implicit, self.frame(), Some(along), None),
+                (self.implicit, self.frame(), Some(along)),
                 (self.open, &[]),
                 (&sides, distance),
             )?
@@ -769,101 +768,165 @@ impl TorusForm {
     }
 }
 
-fn side_round_the_axis(
-    carrier: &Surface,
-    round_param: Option<SurfParamType>,
-    side: BoxSide,
-) -> bool {
-    match round_param {
-        Some(param) => side.is_u() == (param == SurfParamType::U),
-        None => round_the_axis(carrier, side) == Some(true),
-    }
-}
-
-/// An unlabelled B-spline proved to lie on a cylinder or cone.
-struct ConeForm {
-    form: BSplineSurface,
+/// A cylinder or cone held as a B-spline without its label, or an offset surface of one, read off
+/// its form ([`ConeForm::read`]): what one is once it was carried on by its own net, as a
+/// [`TorusForm`] is a torus. Carried on again as any B-spline it would run on straight round its
+/// axis (solidcraft#41831); it is extended from its definition instead ([`ConeForm::extended`]).
+#[derive(Debug, Clone, Copy)]
+pub struct ConeForm {
+    /// The cylinder or cone the form is, proved on its net ([`lies_on`]).
     implicit: Implicit,
-    frame: Frame,
+    origin: Vec3,
+    axis: Vec3,
+    apex: Option<Vec3>,
+    /// Whether the form's u runs round the axis, and its v along the rulings.
+    u_round: bool,
+    /// The turn the form leaves open round the axis, radians.
     open: f64,
-    round_param: SurfParamType,
 }
 
-/// If `carrier` is an unlabelled B-spline whose rational quadratic arcs and degree-1 rulings
-/// are proved to lie on a cylinder or cone (so `extended_sides` carries it around that surface
-/// rather than along ruled tangent lines), returns its implicit [`Implicit::Cone`] equation.
-///
-/// # Errors
-///
-/// Propagates surface recognition and evaluation failures.
-pub fn unlabelled_cone_implicit(k: &Kernel, carrier: &Surface) -> Result<Option<Implicit>> {
-    Ok(cone_form(k, carrier)?.map(|c| c.implicit))
-}
-
-/// If `carrier` is an unlabelled B-spline whose rational quadratic arcs and degree-1 rulings
-/// are proved to lie on a cylinder or cone, returns its [`ConeForm`].
-fn cone_form(k: &Kernel, carrier: &Surface) -> Result<Option<ConeForm>> {
-    if !matches!(carrier.kind(), SurfaceKind::BSpline(_)) {
-        return Ok(None);
-    }
-    let Some(form) = crate::blend::fillet_section::station::as_b_spline(k, carrier)? else {
-        return Ok(None);
-    };
-    let form = form.into_owned();
-    let Some(net) = form.gw_nurb() else {
-        return Ok(None);
-    };
-    let round_param = match net.degrees() {
-        (2, 1) => SurfParamType::U,
-        (1, 2) => SurfParamType::V,
-        _ => return Ok(None),
-    };
-    if !net.is_rational() || !net.cpts().iter().flatten().all(|c| c.w > 0.0) {
-        return Ok(None);
-    }
-    let Some(found) = crate::surface::recognise::analytic_of_form(k, &form, 0.0)? else {
-        return Ok(None);
-    };
-    let implicit @ Implicit::Cone {
-        origin,
-        axis,
-        radius,
-        tan_angle,
-    } = found.implicit
-    else {
-        return Ok(None);
-    };
-    let mut frame = Frame {
-        origin,
-        axis,
-        apex: (tan_angle != 0.0).then(|| origin + axis * (-radius / tan_angle)),
-        size: 0.0,
-        quarter: 0.0,
-        tube_left: 0.0,
-    };
-    let middle = knot_box(&form)?.evaluate(0.5, 0.5);
-    let mut about = 0.0_f64;
-    let mut before: Option<Vec3> = None;
-    for t in form.knots(round_param, None)?.0 {
-        let x = form.evaluate_point(if round_param == SurfParamType::U {
-            Point2::new(t, middle.y)
-        } else {
-            Point2::new(middle.x, t)
-        })?;
-        if let Some(from) = before {
-            about += turn_about_axis(&frame, from, x);
+impl ConeForm {
+    /// The cylinder or cone `s` is, where it is held as a B-spline (or is an offset surface of one)
+    /// of rational quadratic spans of positive weights round it and straight ones along it, proved
+    /// to be one ([`analytic_of`], exact, or by the numbers of one of its spans,
+    /// [`kind_of_a_span`]). `None` for any other surface, one with its label too.
+    ///
+    /// # Errors
+    ///
+    /// Those of making the form, of [`analytic_of`] and of the evaluations.
+    ///
+    /// [`analytic_of`]: crate::surface::recognise::analytic_of
+    pub fn read(k: &Kernel, s: &Surface) -> Result<Option<Self>> {
+        let mut carrier = s;
+        while let SurfaceKind::OffsetSurface(o) = carrier.kind() {
+            carrier = o.base_surface();
         }
-        before = Some(x);
+        if !matches!(carrier.kind(), SurfaceKind::BSpline(_)) {
+            return Ok(None);
+        }
+        let Some(form) = crate::blend::fillet_section::station::as_b_spline(k, carrier)? else {
+            return Ok(None);
+        };
+        let Some(net) = form.gw_nurb() else {
+            return Ok(None);
+        };
+        let u_round = match net.degrees() {
+            (2, 1) => true,
+            (1, 2) => false,
+            _ => return Ok(None),
+        };
+        if !(net.is_rational() && net.cpts().iter().flatten().all(|c| c.w > 0.0)) {
+            return Ok(None);
+        }
+        let found =
+            crate::surface::recognise::analytic_of_form(k, &form, 0.0)?.map(|found| found.implicit);
+        let found = match found {
+            Some(found) => Some(found),
+            None => kind_of_a_span(k, &[SupportKind::Cylinder, SupportKind::Cone], &form)?,
+        };
+        let Some(
+            implicit @ Implicit::Cone {
+                origin,
+                axis,
+                radius,
+                tan_angle,
+            },
+        ) = found
+        else {
+            return Ok(None);
+        };
+        let mut read = Self {
+            implicit,
+            origin,
+            axis,
+            apex: (tan_angle != 0.0).then(|| origin + axis * (-radius / tan_angle)),
+            u_round,
+            open: 0.0,
+        };
+        // each span is an arc of less than half a turn, so the turn between two knots is the one
+        // its ends show
+        let (frame, middle) = (read.frame(), knot_box(&form)?.evaluate(0.5, 0.5));
+        let param = if u_round {
+            SurfParamType::U
+        } else {
+            SurfParamType::V
+        };
+        let mut about = 0.0_f64;
+        let mut before: Option<Vec3> = None;
+        for t in form.knots(param, None)?.0 {
+            let x = form.evaluate_point(if u_round {
+                Point2::new(t, middle.y)
+            } else {
+                Point2::new(middle.x, t)
+            })?;
+            if let Some(from) = before.replace(x) {
+                about += turn_about_axis(&frame, from, x);
+            }
+        }
+        read.open = (TURN - about.abs()).max(0.0);
+        Ok(Some(read))
     }
-    let open = (TURN - about.abs()).max(0.0);
-    frame.quarter = 0.25 * open;
-    Ok(Some(ConeForm {
-        form,
-        implicit,
-        frame,
-        open,
-        round_param,
-    }))
+
+    /// The axis and what the form leaves open round it.
+    fn frame(&self) -> Frame {
+        Frame {
+            origin: self.origin,
+            axis: self.axis,
+            apex: self.apex,
+            size: 0.0,
+            quarter: 0.25 * self.open,
+            tube_left: 0.0,
+            u_round: Some(self.u_round),
+        }
+    }
+
+    /// The cylinder or cone.
+    #[must_use]
+    pub fn implicit(&self) -> Implicit {
+        self.implicit
+    }
+
+    /// `s`, the surface this was read off, with its sides `asked` extended `distance` as a labelled
+    /// cylinder's or cone's are, keeping its parameters, and round its axis far enough to hold
+    /// `runs` ([`Surface::extended_sides_to_hold`]): the new points are the cone's own.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` for a distance not finite and positive or a surface with no B-spline form;
+    /// [`SolidError::ExtendRefused`] as for a labelled one.
+    pub fn extended(
+        &self,
+        k: &Kernel,
+        s: &Surface,
+        asked: &[BoxSide],
+        distance: f64,
+        runs: &[AxisRun],
+    ) -> Result<ExtendedSides> {
+        if !(distance.is_finite() && distance > 0.0) {
+            return Err(SolidError::invalid_input(
+                OP,
+                "the distance is not finite and positive",
+            ));
+        }
+        let mut offsets = Vec::new();
+        let mut carrier = s;
+        while let SurfaceKind::OffsetSurface(o) = carrier.kind() {
+            offsets.push(o.offset_distance());
+            carrier = o.base_surface();
+        }
+        let form = crate::blend::fillet_section::station::as_b_spline(k, carrier)?
+            .ok_or_else(|| SolidError::invalid_input(OP, "the surface has no B-spline form"))?
+            .into_owned();
+        extended_on(
+            k,
+            s,
+            (carrier, &offsets),
+            form,
+            (self.implicit, self.frame(), Some(Iso::Ruling)),
+            (self.open, runs),
+            (asked, distance),
+        )
+    }
 }
 
 /// `s` with its carrier's `form` (the carrier `s` is under its `offsets`, outermost first)
@@ -876,7 +939,7 @@ fn extended_on(
     s: &Surface,
     (carrier, offsets): (&Surface, &[f64]),
     form: BSplineSurface,
-    (implicit, frame, along, round_param): (Implicit, Frame, Option<Iso>, Option<SurfParamType>),
+    (implicit, frame, along): (Implicit, Frame, Option<Iso>),
     (open, runs): (f64, &[AxisRun]),
     (asked, distance): (&[BoxSide], f64),
 ) -> Result<ExtendedSides> {
@@ -900,12 +963,12 @@ fn extended_on(
         ..frame
     };
     let dom_src = carrier.natural_uv_domain_with_nurb(k)?;
-    let turns = turn_reaches(&form, carrier, round_param, &frame, open, distance, runs)?;
+    let turns = turn_reaches(&form, carrier, &frame, open, distance, runs)?;
     let mut cur = form;
     let mut sides = [SideExtension::NotAsked; 4];
     let mut extension = 0.0_f64;
     for ((&side, done), turn) in BoxSide::ALL.iter().zip(sides.iter_mut()).zip(turns) {
-        let round = side_round_the_axis(carrier, round_param, side);
+        let round = frame.round_the_axis(carrier, side);
         if !asked.contains(&side) || along.is_none() && !round {
             continue;
         }
@@ -1196,7 +1259,6 @@ fn turn_about_axis(f: &Frame, a: Vec3, b: Vec3) -> f64 {
 fn turn_reaches(
     form: &BSplineSurface,
     carrier: &Surface,
-    round_param: Option<SurfParamType>,
     f: &Frame,
     open: f64,
     distance: f64,
@@ -1211,7 +1273,7 @@ fn turn_reaches(
     let mut taken = [0.0_f64; 4];
     let (mut past, mut radius) = (false, 0.0_f64);
     for (&side, taken) in BoxSide::ALL.iter().zip(&mut taken) {
-        if !side_round_the_axis(carrier, round_param, side) {
+        if !f.round_the_axis(carrier, side) {
             continue;
         }
         let (at, out) = side_outward(form, &dom, side, f)?;
@@ -2285,6 +2347,7 @@ mod tests {
             size: 1.0,
             quarter: 0.0,
             tube_left: 0.0,
+            u_round: None,
         };
         let dom = knot_box(&form).unwrap();
         let mut tested = 0;
@@ -2337,6 +2400,7 @@ mod tests {
             size: 1.0,
             quarter: 0.0,
             tube_left: 0.0,
+            u_round: None,
         };
         let dom = knot_box(&form).unwrap();
         let mut tested = 0;
