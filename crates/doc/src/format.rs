@@ -648,6 +648,12 @@ fn parse_raw_drawings(raw: &serde_json::value::RawValue) -> RawDrawings<'_> {
 /// written back out as text and validated by the same streaming validator as a current one
 /// (`decode`), so every design rule exists once.
 pub fn read(s: &str) -> Result<Document> {
+    read_within(s, crate::json_budget::MAX_SHARED_VALUE_BYTES)
+}
+
+/// [`read`], where everything opaque the design keeps may take `shared` bytes of memory together
+/// ([`crate::json_budget::share_budget`]).
+fn read_within(s: &str, shared: usize) -> Result<Document> {
     let header = crate::json_budget::peek_header(&DESIGN, s, true, true)?;
     if header.too_large {
         return Err(match DESIGN.newer(header.version, header.applied.as_deref()) {
@@ -674,6 +680,8 @@ pub fn read(s: &str) -> Result<Document> {
         // The file's own fields of these names, if it has them, say nothing.
         let own = marked(s);
         let s = &*upgrade_features(s, &steps, header.applied.as_deref())?;
+        // The drawings and the design come out of one budget: they are one file.
+        let _shared = crate::json_budget::share_budget(shared);
         let drawings = match &parsed_drawings {
             None => Vec::new(),
             Some(RawDrawings::NotAList) => return Err(DocError::Invalid("damaged design: `drawings` is not a list".into())),
@@ -699,6 +707,8 @@ pub fn read(s: &str) -> Result<Document> {
         keep_mesh_centres(&mut d, header.version, header.applied.as_deref());
         mark_sampled_sections(&mut d, header.version, header.applied.as_deref());
         keep_numbered_pieces(&mut d, header.version, header.applied.as_deref());
+        renumber_profiles(&mut d, header.version, header.applied.as_deref());
+        keep_stitched_geometry_names(&mut d, header.version);
         if DESIGN.predates_change(header.version, header.applied.as_deref(), CAPS_NAMED_BY_END) {
             crate::old_cap_names::mark(&mut d);
         }
@@ -721,6 +731,8 @@ pub fn read(s: &str) -> Result<Document> {
     keep_mesh_centres(&mut d, version, applied.as_deref());
     mark_sampled_sections(&mut d, version, applied.as_deref());
     keep_numbered_pieces(&mut d, version, applied.as_deref());
+    renumber_profiles(&mut d, version, applied.as_deref());
+    keep_stitched_geometry_names(&mut d, version);
     if DESIGN.predates_change(version, applied.as_deref(), CAPS_NAMED_BY_END) {
         crate::old_cap_names::mark(&mut d);
     }
@@ -1275,6 +1287,19 @@ fn keep_numbered_pieces(d: &mut Document, version: u32, applied: Option<&[String
     }
 }
 
+/// Mark every Stitch of `d`, just read from a design saved before #40540 (format 105 or older),
+/// so its stitched body keeps naming its faces from geometry ([`crate::Feature::geometry_face_names`],
+/// #44858). Designs saved by 0.77.0 (107) and later already hold history names and stay unmarked.
+fn keep_stitched_geometry_names(d: &mut Document, version: u32) {
+    if version <= 105 {
+        for f in &mut d.features {
+            if matches!(f.kind, crate::FeatureKind::Stitch { form_seam: None, .. }) {
+                f.geometry_face_names = true;
+            }
+        }
+    }
+}
+
 /// The change since which a section link says how it is read.
 const SECTIONS_READ_AS_MADE: &str = "sections-read-as-made";
 
@@ -1284,6 +1309,73 @@ fn mark_sampled_sections(d: &mut Document, version: u32, applied: Option<&[Strin
     if DESIGN.predates_change(version, applied, SECTIONS_READ_AS_MADE) {
         crate::project::mark_sampled_sections(d, version);
     }
+}
+
+/// The first change of 0.62.0 made after the areas of profiles were summed about a point of their
+/// loop (#29898), which saved nothing and has no change of its own.
+const PROFILES_LISTED_AS_NOW: &str = "extrude-to-sketch-point";
+
+/// Give each profile that a feature of `d` picks by its number the number it has today, for a design
+/// just read from before then: profiles of equal size could stand in another order in the list
+/// ([`solidcraft_sketch::profile_numbers_up_to_0_61`]), and the feature took the other one (#16276).
+fn renumber_profiles(d: &mut Document, version: u32, applied: Option<&[String]>) {
+    if !DESIGN.predates_change(version, applied, PROFILES_LISTED_AS_NOW) {
+        return;
+    }
+    fn by_number(pick: &crate::ProfileSel) -> bool {
+        match pick {
+            crate::ProfileSel::Indices { indices } => !indices.is_empty(),
+            crate::ProfileSel::Mixed { picks } => picks.iter().any(by_number),
+            _ => false,
+        }
+    }
+    fn renumber(pick: &mut crate::ProfileSel, now: &[usize]) {
+        match pick {
+            crate::ProfileSel::Indices { indices } => indices.iter_mut().for_each(|n| *n = now.get(*n).copied().unwrap_or(*n)),
+            crate::ProfileSel::Mixed { picks } => picks.iter_mut().for_each(|pick| renumber(pick, now)),
+            _ => {}
+        }
+    }
+    // `profile_sels_mut` leaves out thin extrudes, whose wall can follow the picked profiles' outline.
+    fn picks(kind: &mut crate::FeatureKind) -> Vec<(u64, &mut crate::ProfileSel)> {
+        match kind {
+            crate::FeatureKind::Extrude { sketch, profiles, thin: Some(_), .. } => vec![(sketch.0, profiles)],
+            kind => kind.profile_sels_mut(),
+        }
+    }
+    let mut picked = std::collections::BTreeSet::new();
+    for f in &mut d.features {
+        picked.extend(picks(&mut f.kind).into_iter().filter(|(_, pick)| by_number(pick)).map(|(sketch, _)| sketch));
+    }
+    let numbers: std::collections::BTreeMap<u64, Vec<usize>> = d
+        .features
+        .iter()
+        .filter(|f| picked.contains(&f.id))
+        .filter_map(|f| match &f.kind {
+            crate::FeatureKind::Sketch { sketch, .. } => Some((f.id, solidcraft_sketch::profile_numbers_up_to_0_61(sketch))),
+            _ => None,
+        })
+        .collect();
+    for (sketch, pick) in d.features.iter_mut().flat_map(|f| picks(&mut f.kind)) {
+        if let Some(now) = numbers.get(&sketch) {
+            renumber(pick, now);
+        }
+    }
+    let runs = d
+        .features
+        .iter()
+        .filter(|f| picked.contains(&f.id))
+        .filter_map(|f| match &f.kind {
+            crate::FeatureKind::Sketch { sketch, .. } => Some((f.id, crate::old_profile_places::unsure_runs(sketch, version))),
+            _ => None,
+        })
+        .collect();
+    let mut unsure = Vec::new();
+    for f in &mut d.features {
+        let id = f.id;
+        unsure.extend(crate::old_profile_places::unsure_picks(picks(&mut f.kind).into_iter().map(|(sketch, pick)| (id, sketch, &*pick)), &runs));
+    }
+    d.unsure_picks = unsure;
 }
 
 /// The change since which a two-sided extrude's caps are named by the end they close: see
@@ -3553,6 +3645,7 @@ mod tests {
             constraint: None,
             center_faces: false,
             dynamics: Vec::new(),
+            reverse: false,
         });
         d.configs.columns = vec![Column::SuppressJoint(joint_id)];
         d.configs.rows = vec![
@@ -4659,6 +4752,23 @@ mod tests {
         assert_eq!(serde_json::to_value(&k).unwrap(), new);
         let parallel: SweepOrientation = serde_json::from_value(serde_json::json!("parallel")).unwrap();
         assert_eq!(parallel, SweepOrientation::Parallel);
+        // Square to faces (#40204), with and without an angle.
+        for angle in [Some("30 deg"), None] {
+            let mut faces = serde_json::json!({"body": "Drum", "faces": [[10.0, 0.0, 5.0]]});
+            if let Some(a) = angle {
+                faces["angle"] = a.into();
+            }
+            for mut v in [
+                old.clone(),
+                serde_json::json!({"type": "sweep", "sketch": 1, "profiles": {"type": "all"}, "path_sketch": 2, "path": ["l1"], "operation": "new_body"}),
+            ] {
+                v["orientation"] = serde_json::json!({"faces": faces});
+                let k: FeatureKind = serde_json::from_value(v.clone()).unwrap();
+                let f = k.sweep_faces().unwrap();
+                assert_eq!((f.body.0.as_str(), f.angle.as_ref().map(|a| a.as_str())), ("Drum", angle));
+                assert_eq!(serde_json::to_value(&k).unwrap()["orientation"], v["orientation"]);
+            }
+        }
     }
 
     /// #37253: the open finds the pieces' names in the saved bodies of a design from before joins
@@ -5046,6 +5156,21 @@ mod tests {
         }]);
         let err_param = read(&bad_param.to_string()).unwrap_err().to_string();
         assert!(err_param.contains("out-of-order parameter keys"), "{err_param}");
+    }
+
+    /// A design file whose components each keep less than one `metadata` may take is refused when
+    /// together they take more than a design may (#43879).
+    #[test]
+    fn metadata_of_many_components_is_refused_past_one_budget() {
+        let metadata = format!(r#"{{"a.b":[{}]}}"#, vec![r#"{"a":1}"#; 100].join(","));
+        let design = |count: usize| {
+            let components: Vec<String> = (1..=count).map(|id| format!(r#"{{"id":{id},"name":"c{id}","metadata":{metadata}}}"#)).collect();
+            format!(r#"{{"format":"solidcraft/100","params":[],"features":[],"name":"m","components":[{}]}}"#, components.join(","))
+        };
+        assert_eq!(read_within(&design(10), 1 << 20).unwrap().components.len(), 10);
+        assert_eq!(read(&design(50)).unwrap().components.len(), 50);
+        let refused = read_within(&design(50), 1 << 20).unwrap_err().to_string();
+        assert!(refused.contains("memory budget"), "{refused}");
     }
 
     /// Component `metadata` and `links.<id>.inherited_metadata` follow the same rules as top-level
