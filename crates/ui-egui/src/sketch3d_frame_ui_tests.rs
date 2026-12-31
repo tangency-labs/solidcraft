@@ -1101,6 +1101,39 @@ fn a_3d_line_end_held_on_an_edge_slides_along_it_when_dragged() {
     assert_eq!(h.app.session.undo.len(), history + 1, "the drag is one undo step");
 }
 
+/// #45716: a point held on the sketch plane ends under the pointer in a view only 20 degrees above
+/// that plane too, where one reading of the pointer brings it just a part of the way.
+#[test]
+fn a_3d_line_end_held_on_a_plane_keeps_up_with_the_pointer_in_a_shallow_view() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length":60,"width":60,"height":10,"corner":[-20,-20,-12],"body_name":"Slab"})).unwrap();
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.options", json!({"sketch_3d":true})).unwrap();
+    h.app.set_origin_shown(false);
+    let line = h.app.run("sketch.line3d", json!({"points":[[5,4,3],[-8,-12,9]]})).unwrap()["curves"][0].as_str().unwrap().to_string();
+    h.app.run("sketch.constraint.on_plane", json!({"point":format!("{line}.start"),"plane":"xy"})).unwrap();
+    let start = |h: &crate::scenario::Harness| {
+        let state = h.app.session.model.state();
+        let sk = &state.sketch(sketch).unwrap().sketch;
+        sk.wires[sk.wire_index(&line).unwrap()].fit[0]
+    };
+    h.call("ui.view", json!({"view":"home"}));
+    h.app.cam.pitch = 20.0_f64.to_radians();
+    h.call("ui.view", json!({"view":"fit"}));
+    h.frames(3);
+    assert!((h.app.cam.pitch - 20.0_f64.to_radians()).abs() < 1e-6, "the view stays shallow: {}", h.app.cam.pitch);
+    let from = start(&h);
+    assert!(from.z.abs() < 1e-6, "on the plane: {from:?}");
+    let goal = Vec3::new(from.x + 5.0, from.y + 19.0, 0.0);
+    let before = h.at(&json!({"world":[from.x, from.y, from.z]})).unwrap();
+    let after = h.at(&json!({"world":[goal.x, goal.y, goal.z]})).unwrap();
+    let history = h.app.session.undo.len();
+    h.call("ui.drag", json!({"x0":before[0],"y0":before[1],"x1":after[0],"y1":after[1],"steps":8}));
+    let now = start(&h);
+    assert!(now.dist(goal) < 0.5 && now.z.abs() < 1e-6, "{from:?} to {now:?}, not {goal:?}");
+    assert_eq!(h.app.session.undo.len(), history + 1, "the drag is one undo step");
+}
+
 /// #27651: the end of a 3D line follows the pointer from every view direction. From the front and
 /// from the right the XY sketch plane is edge-on and the end moves up and down; from the top it
 /// moves in X and Y and keeps its height. Every target is inside the framed model, so the pointer
