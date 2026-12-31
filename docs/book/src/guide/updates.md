@@ -177,16 +177,21 @@ notices this in two ways:
 
 - the environment variable `SOLIDCRAFT_MANAGED_BY` is set; its value is the launcher's name, for
   example `ArtCraft Launcher`, and
-- the ArtCraft Launcher's `installed.json` (in its per-user data folder, read-only) lists this
+- the ArtCraft Launcher's `installed.json` (in its per-user data folder) lists this
   SolidCraft: its recorded path is this executable, this AppImage or `.app`, or the folder this
   executable was unpacked into.
 
-SolidCraft then still checks for a newer release, and the pill and **Check now** work as before, but
-the window says **Update available: update SolidCraft in ArtCraft Launcher** and offers only
-**Skip this version** and **Remind me later**. There is no **Update now**, **Download** or
-AppImage replacement, so the launcher's record of what is installed stays right. Without the
-variable or a record, nothing changes. Setting `SOLIDCRAFT_UPDATE_CHECK=0` still turns the checks
-off.
+SolidCraft then still checks for a newer release, and the pill and **Check now** work as before.
+For a copy the launcher installed as a Windows installer, a `.app`, or an unpacked tarball, the
+window says **Update available: update SolidCraft in ArtCraft Launcher** and offers only
+**Skip this version** and **Remind me later**: the launcher does the update.
+
+An AppImage the launcher installed is updated from the window like any other AppImage
+(**Update now**). The launcher's record follows the update: SolidCraft's entry takes the new
+version and the new file name, and the desktop entry's `Exec=` line is pointed at the new file. Only
+SolidCraft's entry and those lines change; the rest of the record is kept. The launcher can still
+update SolidCraft too. Without the variable or a record, nothing changes. Setting
+`SOLIDCRAFT_UPDATE_CHECK=0` still turns the checks off.
 
 ## Which file Download gets
 
@@ -195,7 +200,7 @@ and SolidCraft picks the one matching how it was installed:
 
 | Installed as | Detected by | Download | How to update |
 |---|---|---|---|
-| AppImage | `APPIMAGE` is set | `solidcraft-linux-<arch>.AppImage` | Replace the old AppImage with the new one |
+| AppImage | `APPIMAGE` is set | `solidcraft-linux-<arch>.AppImage` | Replace the old AppImage with the new one (**Update now**) |
 | Flatpak | `FLATPAK_ID` is set | doesn't check (see below) | `flatpak update io.tangencylabs.solidcraft` |
 | Snap from the Snap Store | `SNAP` is set | release page | `sudo snap refresh solidcraft` (snapd also refreshes by itself) |
 | Snap from a downloaded file | `SNAP_REVISION` starts with `x` | `solidcraft-linux-<arch>.snap` | `sudo snap install --dangerous ./solidcraft-linux-<arch>.snap` |

@@ -854,7 +854,7 @@ fn the_updater_lets_the_window_rest() {
 
 #[test]
 fn help_check_keeps_an_active_installation_on_screen() {
-    let (mut h, dir) = open_update_window(None);
+    let (mut h, dir) = open_update_window(None, InstallKind::AppImage("/home/me/SolidCraft.AppImage".into()));
     let (_tx, rx) = std::sync::mpsc::channel();
     h.app.updater.job = Some((rx, Arc::new(install::Progress::default())));
     h.app.updater.open = false;
@@ -1435,7 +1435,7 @@ fn the_record_matches_folders_bundles_and_windows_paths() {
 
 /// A harness with a newer release found and the Update window open, on an AppImage that a
 /// launcher may manage. The host can download, so the one-click update is on offer unless managed.
-fn open_update_window(managed: Option<&str>) -> (crate::scenario::Harness, Scratch) {
+fn open_update_window(managed: Option<&str>, kind: InstallKind) -> (crate::scenario::Harness, Scratch) {
     let dir = scratch();
     let (feed, _) = next_release_feed(&dir.0);
     let mut h = crate::scenario::Harness::new();
@@ -1443,7 +1443,7 @@ fn open_update_window(managed: Option<&str>) -> (crate::scenario::Harness, Scrat
     let download: install::HttpDownload = Arc::new(|_, _, _| Err(FetchError::Failed("offline".into())));
     h.app.services.http_get = Some(get);
     h.app.services.http_download = Some(download);
-    h.app.updater.kind = Some(InstallKind::AppImage("/home/me/SolidCraft.AppImage".into()));
+    h.app.updater.kind = Some(kind);
     h.app.updater.managed = Some(managed.map(str::to_string));
     h.app.updater.feed = Some(feed);
     h.frame();
@@ -1456,8 +1456,9 @@ fn open_update_window(managed: Option<&str>) -> (crate::scenario::Harness, Scrat
 
 #[test]
 fn a_managed_install_points_to_its_manager_instead_of_updating_itself() {
-    let (mut h, _dir) = open_update_window(Some("ArtCraft Launcher"));
-    assert_eq!(install_method(&mut h.app), None, "no AppImage self-replace");
+    // Only the copies the launcher unpacks or installs in another way are its business.
+    let (mut h, _dir) = open_update_window(Some("ArtCraft Launcher"), InstallKind::LinuxTarball);
+    assert_eq!(install_method(&mut h.app), None, "no self-replace");
     assert!(h.widget("Update available: update SolidCraft in ArtCraft Launcher").is_some());
     for gone in ["Update now", "Download in web browser", "Open release page"] {
         assert!(h.widget(gone).is_none(), "{gone} is not offered");
@@ -1469,8 +1470,53 @@ fn a_managed_install_points_to_its_manager_instead_of_updating_itself() {
 }
 
 #[test]
+fn a_launcher_managed_appimage_updates_itself_and_the_launchers_record_follows() {
+    let (mut h, _dir) = open_update_window(Some("ArtCraft Launcher"), InstallKind::AppImage("/home/me/SolidCraft.AppImage".into()));
+    assert_eq!(install_method(&mut h.app), Some(install::Method::AppImage("/home/me/SolidCraft.AppImage".into())));
+    assert!(h.widget("Update now").is_some());
+    assert!(h.widget("Update available: update SolidCraft in ArtCraft Launcher").is_none());
+}
+
+#[test]
+fn the_launchers_record_follows_an_appimage_update_and_nothing_else() {
+    use super::launcher_record::after_update;
+    let old = "/home/me/Apps/solidcraft-0.76.0-linux-x86_64.AppImage";
+    let new = "/home/me/Apps/solidcraft-0.77.0-linux-x86_64.AppImage";
+    let before = json!({
+        "apps": {
+            "pdfcraft": {"version": "0.23.2", "kind": "AppImage", "path": "/home/me/Apps/pdfcraft.AppImage", "installed_at": 2, "files": [], "needs_root": false},
+            "solidcraft": {
+                "version": "0.76.0", "kind": "AppImage", "path": old, "installed_at": 1,
+                "files": ["/home/me/.local/share/applications/io.tangencylabs.solidcraft.desktop"], "needs_root": false
+            }
+        }
+    });
+    let after = after_update(before.to_string().as_bytes(), old, new, "0.77.0").expect("the record names this AppImage");
+    assert_eq!(after["apps"]["solidcraft"]["path"], new);
+    assert_eq!(after["apps"]["solidcraft"]["version"], "0.77.0");
+    assert_eq!(after["apps"]["solidcraft"]["installed_at"], 1);
+    assert_eq!(after["apps"]["solidcraft"]["files"], before["apps"]["solidcraft"]["files"]);
+    assert_eq!(after["apps"]["pdfcraft"], before["apps"]["pdfcraft"]);
+    // Another copy, a damaged record and a record of another shape are left alone.
+    assert_eq!(after_update(before.to_string().as_bytes(), "/home/me/Apps/other.AppImage", new, "0.77.0"), None);
+    assert_eq!(after_update(b"{not json", old, new, "0.77.0"), None);
+    assert_eq!(after_update(br#"{"apps": {"solidcraft": {"path": 7}}}"#, old, new, "0.77.0"), None);
+}
+
+#[test]
+fn only_the_exec_lines_of_the_desktop_entry_name_the_new_appimage() {
+    use super::launcher_record::retarget_exec;
+    let old = "/home/me/Apps/solidcraft-0.76.0-linux-x86_64.AppImage";
+    let new = "/home/me/Apps/solidcraft-0.77.0-linux-x86_64.AppImage";
+    let entry = format!("[Desktop Entry]\nName=SolidCraft\nExec=\"{old}\" %F\nIcon=solidcraft\nComment=Run {old}\n");
+    let updated = retarget_exec(&entry, old, new).expect("the Exec line names the old AppImage");
+    assert_eq!(updated, format!("[Desktop Entry]\nName=SolidCraft\nExec=\"{new}\" %F\nIcon=solidcraft\nComment=Run {old}\n"));
+    assert_eq!(retarget_exec("[Desktop Entry]\nExec=/usr/bin/solidcraft\n", old, new), None);
+}
+
+#[test]
 fn an_unmanaged_install_updates_itself_as_before() {
-    let (mut h, _dir) = open_update_window(None);
+    let (mut h, _dir) = open_update_window(None, InstallKind::AppImage("/home/me/SolidCraft.AppImage".into()));
     assert_eq!(install_method(&mut h.app), Some(install::Method::AppImage("/home/me/SolidCraft.AppImage".into())));
     assert!(h.widget("Update now").is_some());
     // Next to the one-click update, the other button only opens the file's link in the web browser,
