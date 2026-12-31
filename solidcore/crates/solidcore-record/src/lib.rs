@@ -3,9 +3,9 @@
 //! file ([`native`]), and the plain data of vectors ([`Vec2`], [`Vec3`]), sketch planes
 //! ([`Plane`]) and planar profiles ([`Seg2`], [`Loop2`], [`Region2`]), and STEP's Part 21
 //! exchange structure as parsed from a file with the units of its representation contexts and
-//! its Part 42 curves and surfaces ([`step`]), curve queries' answers ([`curve_query`]), planar
-//! projections and outlines ([`projection`]), and how exactly a drawn curve stands for its source
-//! ([`CurveAccuracy`]).
+//! its Part 42 curves and surfaces ([`step`]), curve queries' answers ([`curve_query`]), the
+//! curves an export writes beside its bodies ([`curve_set`]), planar projections and outlines
+//! ([`projection`]), and how exactly a drawn curve stands for its source ([`CurveAccuracy`]).
 //!
 //! The record computes no geometric quantity: no square roots, trigonometry, dot or cross
 //! products, normalising or solves (clippy `disallowed-methods`, this crate's `clippy.toml`). It
@@ -30,6 +30,7 @@ pub mod brep {
 }
 /// Curve queries' answers: plain data in `cad-values`, under the record's path.
 pub use cad_values::curve_query;
+pub mod curve_set;
 // A sheet metal part's surfaces are SolidCraft's saved-model wire format, carried over as it is:
 // each type says what it is, and its fields are the names it says.
 #[allow(missing_docs)]

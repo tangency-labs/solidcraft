@@ -445,7 +445,7 @@ struct Mask { u: vec4<f32>, v: vec4<f32>, clip: array<vec4<f32>, CLIP_PLANES>, m
 struct M { @builtin(position) pos: vec4<f32>, @location(0) wp: vec3<f32>, @location(1) a:f32, @location(2) @interpolate(flat) skip:u32 };
 fn projected(p: vec3<f32>, c: u32, placement: u32) -> M {
     let entry = textureLoad(pal, vec2<i32>(i32(c & 2047u), i32(c >> 11u)), 0).xy;
-    let slot = select((entry.y >> 8u) & 65535u, placement, placement != 0u);
+    let slot = select((entry.y >> 8u) & 0xffffu, placement, placement != 0u);
     var moved = p;
     if (f32(slot) >= mask.motion_range.x && f32(slot) < mask.motion_range.y) {
         let at = vec2<i32>(i32(slot & 511u) * 3, i32(slot >> 9u));
@@ -457,7 +457,7 @@ fn projected(p: vec3<f32>, c: u32, placement: u32) -> M {
     let q = mask.model * vec4<f32>(moved,1.0); var o: M;
     let color = entry.x;
     o.pos = vec4<f32>(dot(mask.u,q)*2.0-1.0, dot(mask.v,q)*2.0-1.0, 0.0, 1.0);
-    o.wp=q.xyz; o.a=f32((color >> 24u) & 255u) / 255.0; o.skip=entry.y >> 24u; return o;
+    o.wp=q.xyz; o.a=f32((color >> 24u) & 255u) / 255.0; o.skip=(entry.y >> 24u) & 63u; return o;
 }
 @vertex fn vs_mask(@location(0) p: vec3<f32>, @location(2) c:u32) -> M {
     return projected(p, c, 0u);
@@ -536,6 +536,8 @@ mod tests {
             slot: Arc::new(Mutex::new(Some(scene))),
             sketch_key: 0,
             sketch_slot: empty(),
+            grid_key: 0,
+            grid_slot: Default::default(),
             hl_key: 0,
             hl_slot: empty(),
             pv_key: 0,

@@ -49,5 +49,11 @@
     "ui.drawing_centre_mark_tool.align_to_edge": "与边对齐",
     "ui.drawing_centre_mark_tool.align_to_sheet": "与图纸对齐",
     "ui.drawing_centre_mark_tool.align_pick": "单击视图中的直边，使标记与其对齐。"
+  },
+  "hi": {
+    "cmd.drawing.center_mark.align": "केंद्र चिह्नों को किनारे से संरेखित करें",
+    "ui.drawing_centre_mark_tool.align_pick": "चिह्नों को संरेखित करने के लिए दृश्य में किसी सीधे किनारे पर क्लिक करें।",
+    "ui.drawing_centre_mark_tool.align_to_edge": "किनारे से संरेखित करें",
+    "ui.drawing_centre_mark_tool.align_to_sheet": "शीट से संरेखित करें"
   }
 }

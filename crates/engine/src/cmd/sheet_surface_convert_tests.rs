@@ -740,6 +740,7 @@ fn ends(e: &solidcraft_kernel::EdgeSpec) -> (Vec3, Vec3) {
     match e {
         solidcraft_kernel::EdgeSpec::Line { a, b } | solidcraft_kernel::EdgeSpec::Arc { a, b, .. } => (*a, *b),
         solidcraft_kernel::EdgeSpec::Chain { ctrl, .. } => (ctrl.first().copied().unwrap_or_default(), ctrl.last().copied().unwrap_or_default()),
+        solidcraft_kernel::EdgeSpec::Rational(s) => (s.start(), s.end()),
     }
 }
 
