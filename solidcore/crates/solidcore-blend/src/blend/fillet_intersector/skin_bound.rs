@@ -1096,6 +1096,7 @@ fn halves_in_u(piece: &Piece) -> [Piece; 2] {
         lower: 0.0,
         depth: piece.depth + 1,
         uv,
+        off: piece.off_cut([true, false]),
     };
     [
         half([xl, yl, zl, wl], [u0, um, v0, v1]),

@@ -629,6 +629,9 @@ the sliver stays on it, as follows.
 The piece before must run smoothly into the same two walls (`smooth_at`). The rounded side of a tube
 that ends flat just outside another tube leaves a strip with all the other marks, and a frame of
 lofted tubes was refused for it (`a_frame_of_lofted_tubes_is_hollowed_open_at_its_head`).
+A foot parted in two or more faces under one wall that leans out meets that wall at a crease all
+round, so there the parts go together or not at all (`whole_feet`,
+`a_parted_foot_under_a_wall_that_leans_out_keeps_its_inset`).
 
 Where such a corner stands exactly on E', the hollow keeps a sliver: two faces with the same two
 corners, 0.02 µm apart and crossed over each other. A ray that starts on one of them leaves the

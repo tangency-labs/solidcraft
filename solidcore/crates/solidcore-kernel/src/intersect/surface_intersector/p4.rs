@@ -1502,7 +1502,7 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
         {
             let p = v.intersector_mut().point_mut(start)?;
             p.curve_parameter = 0.0;
-            p.deviation = 0.0;
+            p.deviation = p.start_gap;
         }
         v.intersector_mut().add_point_to_curve(start)?;
 

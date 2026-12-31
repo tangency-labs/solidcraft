@@ -426,6 +426,7 @@ fn interval_bound(
         lower: 0.0,
         depth: 0,
         uv: [t0, t1, 0.0, 1.0],
+        off: [0.0; 2],
     };
     let (lo, hi) = lifted.widened_box()?;
     let mut sum = 0.0_f64;

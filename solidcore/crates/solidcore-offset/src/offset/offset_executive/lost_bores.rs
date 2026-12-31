@@ -39,6 +39,7 @@
 
 use super::cancel::privately;
 use super::clip::{edge_hull, face_hull, projection};
+use super::closing_strips::Splits;
 use super::consumed::{plane, Plane};
 use super::isolated;
 use super::p2::ShellOptions;
@@ -388,7 +389,7 @@ fn cut_bore(
 ///
 /// # Errors
 ///
-/// A cancellation of any call made.
+/// A cancellation of any call made, or a defect of the kernel met there (#39522 review).
 pub(super) fn cavity(
     k: &mut Kernel,
     source: &Brep,
@@ -399,7 +400,7 @@ pub(super) fn cavity(
 ) -> Result<Option<Brep>> {
     match put_back(k, source, open, options, recharted_shell_triangles, gaps) {
         // what one step cannot answer, the ordinary offset is asked
-        Err(e) if !e.is_cancelled() => Ok(None),
+        Err(e) if !(e.is_cancelled() || e.is_defect()) => Ok(None),
         made => made,
     }
 }
@@ -420,7 +421,10 @@ fn put_back(
     let mut apart = source.clone_standing_for_self_keeping_definitions()?;
     let mut made = as_it_came(k, |k| {
         let triangles = recharted_shell_triangles;
-        isolated::private_cavity(k, &mut apart, options, open, triangles, gaps)
+        let whole = Splits::default();
+        isolated::private_cavity(
+            k, &mut apart, options, open, triangles, &whole, gaps, &mut false,
+        )
     })?;
     made.refresh_cached_topology();
     if !is_manifold_solid(&made)? {

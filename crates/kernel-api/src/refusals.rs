@@ -178,6 +178,8 @@ pub enum OffsetCause {
     FailsCheck,
     /// The body built is not a manifold solid, as its input was.
     NotManifold,
+    /// The kernel broke a statement of its own: no fact of the input, and to be reported.
+    Defect,
 }
 
 impl std::fmt::Display for CallError {

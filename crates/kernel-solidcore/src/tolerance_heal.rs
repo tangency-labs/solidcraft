@@ -500,6 +500,22 @@ pub(crate) fn heal_curve_cusps_given_check_ahead(
     healed
 }
 
+/// Whether `e` is a failure of the kernel itself, caught or named by it, and no refusal of the heal.
+fn is_kernels_own(e: &solidcore_ops::Error) -> bool {
+    matches!(e, solidcore_ops::Error::Internal(_)) || e.is_own_defect()
+}
+
+/// The failure of a curve-cusp heal that did not stop: a defect of the kernel is no heal that could
+/// not run, which a shell's caller passes over (`offset_backend::cusps_healed`), so it goes out as one
+/// (#39522 review). Pinned by `a_defect_of_the_cusp_heal_is_no_heal_that_could_not_run`.
+fn cusp_heal_failed(e: solidcore_ops::Error) -> KernelError {
+    match e {
+        solidcore_ops::Error::Internal(m) => KernelError::Internal(format!("curve cusp heal: {m}")),
+        e if e.is_own_defect() => KernelError::Internal(format!("curve cusp heal: {e}")),
+        e => KernelError::Heal(HealFailure::CouldNotRun(e.to_string())),
+    }
+}
+
 /// [`heal_curve_cusps_given_check`], run.
 fn curve_cusp_heal_of(body: &Body, own: Option<&CheckFailure>, ahead: Option<OpsCusps>) -> Result<Option<(Body, CurveCuspHeal)>> {
     let Some(form) = body.ops_body() else {
@@ -510,10 +526,9 @@ fn curve_cusp_heal_of(body: &Body, own: Option<&CheckFailure>, ahead: Option<Ops
         _ => cusps_of(&form, None),
     };
     let (healed, report) = healed.map_err(|e| match e {
-        solidcore_ops::Error::Cancelled => KernelError::Heal(HealFailure::Stopped),
-        solidcore_ops::Error::Internal(m) => KernelError::Internal(format!("curve cusp heal: {m}")),
-        _ if stopped() => KernelError::Heal(HealFailure::Stopped),
-        e => KernelError::Heal(HealFailure::CouldNotRun(e.to_string())),
+        e if crate::body::ops_stopped(&e) => KernelError::Heal(HealFailure::Stopped),
+        _ if stopped() && !is_kernels_own(&e) => KernelError::Heal(HealFailure::Stopped),
+        e => cusp_heal_failed(e),
     })?;
     let Some(healed) = healed else {
         log::debug!(target: "repair", "curve cusp heal not kept: {:?}", report.why_not);
@@ -523,7 +538,10 @@ fn curve_cusp_heal_of(body: &Body, own: Option<&CheckFailure>, ahead: Option<Ops
         log::debug!(target: "repair", "curve cusp heal not kept: no check decided it");
         return Ok(None);
     };
-    let out = Body::from_record(healed.record)?.with_color(body.color()).inherit_regularization_protection(body);
+    // The heal only removes faces: one that was not proved is no more proved now (#38550, #40645 review).
+    let was = body.unchecked_faces();
+    let unchecked = healed.face_source.iter().enumerate().filter(|(_, source)| was.contains(source)).map(|(face, _)| face).collect();
+    let out = Body::from_smlib_record_unchecked(healed.record, unchecked)?.with_color(body.color()).inherit_regularization_protection(body);
     if let Some(refused) = out.smlib_refusal() {
         log::debug!(target: "repair", "curve cusp heal not kept: SMLib refuses the healed body: {}", refused.why);
         return Ok(None);
@@ -1062,6 +1080,21 @@ fn kind(line: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::validation::FailedTest;
+
+    /// #39522 review: an invariant of the kernel that did not hold in the heal, its own fault, goes out
+    /// as one, so that a shell stops there; it was a heal that could not run, passed over for the
+    /// shell's next way. The same statement about the input still is.
+    #[test]
+    fn a_defect_of_the_cusp_heal_is_no_heal_that_could_not_run() {
+        let failed = |defect| {
+            // (a refusal that carries the kernel's word on it, as `Error::Invariant` does, which only ops makes)
+            let class = solidcore_ops::ErrorKind::PortInvariant;
+            let why = solidcore_ops::OffsetRefusal::Phrase { class, defect, phrase: "a trim lost its edge".into() };
+            cusp_heal_failed(solidcore_ops::Error::OffsetRefused { face: None, why })
+        };
+        assert!(matches!(failed(true), KernelError::Internal(why) if why.contains("a trim lost its edge")));
+        assert!(matches!(failed(false), KernelError::Heal(HealFailure::CouldNotRun(_))));
+    }
 
     /// Only a heal run ahead, under its caller's `unneeded`, starts a thread for its check and
     /// proof: any other heal starts none.
