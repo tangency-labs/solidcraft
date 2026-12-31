@@ -478,6 +478,12 @@ fn remap_plane(
         PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } => {
             remap_plane(base, ids, bodies, depth + 1, placements, frozen_body_imports, frozen_faces)?
         }
+        PlaneRef::Attached { base, attachment } => {
+            remap_plane(base, ids, bodies, depth + 1, placements, frozen_body_imports, frozen_faces)?;
+            for point in attachment.refs_mut() {
+                remap_geo(point, ids, bodies, depth + 1, placements, frozen_body_imports, frozen_faces)?;
+            }
+        }
         PlaneRef::ThroughPoint { base, point } => {
             remap_plane(base, ids, bodies, depth + 1, placements, frozen_body_imports, frozen_faces)?;
             remap_geo(point, ids, bodies, depth + 1, placements, frozen_body_imports, frozen_faces)?;
@@ -565,6 +571,13 @@ fn check_plane_copied(plane: &PlaneRef, ids: &BTreeMap<u64, u64>, bodies: &BTree
         PlaneRef::Face { anchor: Some(anchor), .. } if !bodies.contains_key(&anchor.target.body) => Err(outside_copy()),
         PlaneRef::Face { anchor: None, name: Some(name), .. } => check_name_copied(name, ids, bodies),
         PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } => check_plane_copied(base, ids, bodies, depth + 1),
+        PlaneRef::Attached { base, attachment } => {
+            check_plane_copied(base, ids, bodies, depth + 1)?;
+            for point in attachment.refs() {
+                check_geo_copied(point, ids, bodies, depth + 1)?;
+            }
+            Ok(())
+        }
         PlaneRef::ThroughPoint { base, point } => {
             check_plane_copied(base, ids, bodies, depth + 1)?;
             check_geo_copied(point, ids, bodies, depth + 1)
@@ -667,6 +680,100 @@ fn remap_occurrence_path(path: &mut Vec<u64>, placements: Option<&ClonePlacement
     Ok(())
 }
 
+/// Point `link` of a sketch at the copies of what it reads.
+fn remap_sketch_link(
+    link: &mut solidcraft_sketch::Link,
+    ids: &BTreeMap<u64, u64>,
+    bodies: &BTreeMap<String, String>,
+    frozen_faces: FrozenFaces<'_>,
+) -> crate::Result<()> {
+    let faces = frozen_faces.linked(&link.source);
+    remap_link(&mut link.source, ids, bodies, 0);
+    for pin in &mut link.sketch_placements {
+        if let Some(id) = ids.get(&pin.sketch) {
+            pin.sketch = *id;
+        }
+    }
+    if link.auto_face {
+        if let Some(n) = link.face_name.as_mut() {
+            *n = remap_topology(n, ids, bodies);
+        }
+    } else if let Some(n) = link.face_name.as_mut() {
+        *n = remap_frozen_faces(n, ids, bodies, faces)?;
+    }
+    for n in link.edge_name.iter_mut().chain(&mut link.vertex_name).chain(&mut link.omit_edges) {
+        *n = remap_frozen_faces(n, ids, bodies, faces)?;
+    }
+    for n in &mut link.curve_edges {
+        if !n.is_empty() {
+            *n = remap_frozen_faces(n, ids, bodies, faces).unwrap_or_default();
+        }
+    }
+    Ok(())
+}
+
+/// A link of a copied component's annotation plane, moved onto the copies of what it reads: `ids` maps the feature
+/// ids and `bodies` the body names to the copy's, and `faces` the faces of each body that an import stands in for. One
+/// that reads anything that was not copied is refused, and left as it was. Its placement is the caller's to move.
+pub fn remap_link_clone(
+    link: &mut solidcraft_sketch::Link,
+    ids: &BTreeMap<u64, u64>,
+    bodies: &BTreeMap<String, String>,
+    faces: &BTreeMap<&str, &FaceMap>,
+) -> crate::Result<()> {
+    static NONE: FaceMap = BTreeMap::new();
+    check_link_copied(&link.source, ids, bodies, 0)?;
+    let mut copy = link.clone();
+    remap_sketch_link(&mut copy, ids, bodies, FrozenFaces::of_bodies(&NONE, faces))?;
+    *link = copy;
+    Ok(())
+}
+
+/// Refuse a link that reads a body, sketch or construction feature the copy does not have, or another component's origin.
+fn check_link_copied(
+    source: &solidcraft_sketch::LinkSource,
+    ids: &BTreeMap<u64, u64>,
+    bodies: &BTreeMap<String, String>,
+    depth: usize,
+) -> crate::Result<()> {
+    use solidcraft_sketch::LinkSource as L;
+    checked_link(source, depth)?;
+    let features_copied = match source {
+        L::SketchCurve { sketch: id, .. }
+        | L::SketchPoint { sketch: id, .. }
+        | L::OnSurface { sketch: id, .. }
+        | L::ConstructionPoint { feature: id }
+        | L::ConstructionAxis { feature: id }
+        | L::ConstructionPlane { feature: id }
+        | L::FeatureBodies { feature: id } => ids.contains_key(id),
+        // In any case, and an origin plane by any of its names, as they can be typed (`xz`, `front`).
+        L::Axis { name } => matches!(name.to_ascii_uppercase().as_str(), "X" | "Y" | "Z"),
+        L::Plane { name } => cad_values::Plane::named(name).is_some(),
+        L::Intersection { a, b } => {
+            check_link_copied(a, ids, bodies, depth + 1)?;
+            check_link_copied(b, ids, bodies, depth + 1)?;
+            true
+        }
+        L::FaceOffset { from, .. } => {
+            check_link_copied(from, ids, bodies, depth + 1)?;
+            true
+        }
+        L::Edge { .. }
+        | L::Face { .. }
+        | L::Body { .. }
+        | L::Vertex { .. }
+        | L::Iso { .. }
+        | L::Helix { .. }
+        | L::Spun { .. }
+        | L::Origin
+        | L::SketchAxis { .. }
+        | L::Text { .. } => true,
+        // A drawing view's edge is no annotation plane's.
+        L::ViewEdge { .. } => false,
+    };
+    if features_copied && source.bodies().iter().all(|body| bodies.contains_key(*body)) { Ok(()) } else { Err(outside_copy()) }
+}
+
 pub(crate) fn remap_link(source: &mut solidcraft_sketch::LinkSource, ids: &BTreeMap<u64, u64>, bodies: &BTreeMap<String, String>, depth: usize) {
     use solidcraft_sketch::LinkSource;
     if depth > 64 {
@@ -729,8 +836,9 @@ impl crate::AxisRef {
 
     /// A fixed X, Y or Z axis, or a stated line, carried by `moved` and then seen from the frame
     /// `into` leads to. A fixed axis becomes the line it lands on, or stays the fixed axis when it
-    /// is only slid along. `None` for any other axis: it is found again on what it lies on.
-    fn carried(&self, moved: &crate::Mat, into: &crate::Mat) -> Option<Self> {
+    /// is only slid along and `slides`. `None` for any other axis: it is found again on what it
+    /// lies on.
+    fn carried(&self, moved: &crate::Mat, into: &crate::Mat, slides: bool) -> Option<Self> {
         if matches!(self, Self::World { .. } | Self::Line { .. }) && crate::is_identity(moved) {
             return Some(self.clone());
         }
@@ -744,7 +852,7 @@ impl crate::AxisRef {
                     _ => return None,
                 };
                 let turned = crate::apply_vector(moved, dir);
-                if turned == dir && beside == [0.0; 2] {
+                if slides && turned == dir && beside == [0.0; 2] {
                     return Some(self.clone());
                 }
                 Some(Self::Line { origin: crate::point_expr(crate::apply_point(into, at)), dir: crate::Dir(crate::apply_vector(into, turned)) })
@@ -834,6 +942,13 @@ impl crate::Feature {
         bodies: &BTreeMap<String, String>,
     ) -> crate::Result<()> {
         self.remap_references(ids, names, bodies, &BTreeMap::new(), PlacementRemap::InPlace, &BTreeMap::new(), FrozenFaces::none())
+    }
+
+    /// [`Feature::remap_references_in_place`] of the faces `faces` gives other names alone: every
+    /// face and edge name the feature holds that names one of them, and nothing else.
+    pub(crate) fn remap_faces_in_place(&mut self, faces: &FaceMap) -> crate::Result<()> {
+        let none = BTreeMap::new();
+        self.remap_references(&BTreeMap::new(), &none, &none, &none, PlacementRemap::InPlace, &BTreeMap::new(), FrozenFaces::shared(faces))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -978,6 +1093,9 @@ impl crate::Feature {
         for n in &mut self.face_names {
             *n = remap_frozen_faces(n, ids, bodies, frozen_faces)?;
         }
+        for kept in &mut self.piece_axes {
+            kept.remap(ids, bodies);
+        }
         for n in self.sheet_walls.iter_mut().flat_map(|w| w.walls.iter_mut().chain([&mut w.face])) {
             *n = remap_frozen_faces(n, ids, bodies, frozen_faces)?;
         }
@@ -1031,28 +1149,7 @@ impl crate::Feature {
                     }
                 }
                 for link in &mut sketch.links {
-                    let faces = frozen_faces.linked(&link.source);
-                    remap_link(&mut link.source, ids, bodies, 0);
-                    for pin in &mut link.sketch_placements {
-                        if let Some(id) = ids.get(&pin.sketch) {
-                            pin.sketch = *id;
-                        }
-                    }
-                    if link.auto_face {
-                        if let Some(n) = link.face_name.as_mut() {
-                            *n = remap_topology(n, ids, bodies);
-                        }
-                    } else if let Some(n) = link.face_name.as_mut() {
-                        *n = remap_frozen_faces(n, ids, bodies, faces)?;
-                    }
-                    for n in link.edge_name.iter_mut().chain(&mut link.vertex_name).chain(&mut link.omit_edges) {
-                        *n = remap_frozen_faces(n, ids, bodies, faces)?;
-                    }
-                    for n in &mut link.curve_edges {
-                        if !n.is_empty() {
-                            *n = remap_frozen_faces(n, ids, bodies, faces).unwrap_or_default();
-                        }
-                    }
+                    remap_sketch_link(link, ids, bodies, frozen_faces)?;
                 }
             }
             K::FrameEndCap { ends, .. } => {
@@ -1195,18 +1292,57 @@ impl crate::Feature {
 }
 
 impl crate::FeatureKind {
-    /// The axis a revolve or coil turns its profile about.
+    /// The axis a revolve or coil turns its profile about, and a Form Revolve that follows its
+    /// profile.
     pub fn turning_axis(&self) -> Option<&crate::AxisRef> {
         match self {
             Self::Revolve { axis, .. } | Self::SurfaceRevolve { axis, .. } | Self::Coil { axis_ref: Some(axis), .. } => Some(axis),
+            Self::Form { definition, .. } => definition.pipe.as_deref().filter(|pipe| pipe.follow_path)?.axis(),
+            _ => None,
+        }
+    }
+
+    /// The axis of a revolve or coil, to change: also of a Form Revolve that no longer follows its
+    /// profile.
+    pub(crate) fn turning_axis_mut(&mut self) -> Option<&mut crate::AxisRef> {
+        match self {
+            Self::Revolve { axis, .. } | Self::SurfaceRevolve { axis, .. } | Self::Coil { axis_ref: Some(axis), .. } => Some(axis),
+            Self::Form { definition, .. } => definition.pipe.as_mut()?.axis_mut(),
             _ => None,
         }
     }
 
     /// Give a revolve or coil another axis to turn about. Any other feature has none.
     pub fn set_turning_axis(&mut self, new: crate::AxisRef) {
-        if let Self::Revolve { axis, .. } | Self::SurfaceRevolve { axis, .. } | Self::Coil { axis_ref: Some(axis), .. } = self {
+        if let Some(axis) = self.turning_axis_mut() {
             *axis = new;
+        }
+    }
+
+    /// The axis and settings of a Form Revolve.
+    pub fn form_revolve(&self) -> Option<&crate::forms::Revolve> {
+        let Self::Form { definition, .. } = self else { return None };
+        let crate::forms::Generator::Revolve(revolve) = definition.pipe.as_deref()?.generator.as_ref()? else { return None };
+        Some(revolve)
+    }
+
+    /// [`Self::form_revolve`], to change.
+    pub fn form_revolve_mut(&mut self) -> Option<&mut crate::forms::Revolve> {
+        let Self::Form { definition, .. } = self else { return None };
+        let crate::forms::Generator::Revolve(revolve) = definition.pipe.as_deref_mut()?.generator.as_mut()? else { return None };
+        Some(revolve)
+    }
+
+    /// The sketch a revolve or coil turns. `None` for a coil without one, and for a Form Revolve
+    /// of the edges of a body.
+    pub fn turned_sketch(&self) -> Option<crate::SketchId> {
+        match self {
+            Self::Revolve { sketch, .. } | Self::SurfaceRevolve { sketch, .. } | Self::Coil { sketch: Some(sketch), .. } => Some(*sketch),
+            Self::Form { definition, .. } => match definition.pipe.as_deref()?.source {
+                crate::forms::PipeSource::Sketch { sketch, .. } => Some(sketch),
+                crate::forms::PipeSource::Edges { .. } => None,
+            },
+            _ => None,
         }
     }
 
@@ -1216,12 +1352,13 @@ impl crate::FeatureKind {
     /// an axis that follows what it lies on.
     pub fn axis_with_profile(&self, motion: &crate::Mat, from: &crate::Mat, to: &crate::Mat) -> Option<crate::AxisRef> {
         let axis = self.turning_axis()?;
-        if let (Self::Coil { .. }, crate::AxisRef::World { .. }) = (self, axis) {
-            // A coil's fixed axis is the design's, not its component's.
+        if let (Self::Coil { sketch, .. }, crate::AxisRef::World { .. }) = (self, axis) {
+            // A coil's fixed axis is the design's, not its component's. It is all that places a coil
+            // without a sketch, along itself too.
             let world = crate::mat_mul(to, &crate::mat_mul(motion, &crate::mat_inverse(from)?));
-            return axis.carried(&world, &crate::mat_inverse(to)?);
+            return axis.carried(&world, &crate::mat_inverse(to)?, sketch.is_some());
         }
-        axis.carried(motion, &crate::IDENTITY)
+        axis.carried(motion, &crate::IDENTITY, true)
     }
 
     /// Rename the parameters its expressions name (`parameters`, old to new, all at once): its
@@ -1357,6 +1494,12 @@ fn checked_plane(p: &PlaneRef, depth: usize) -> crate::Result<()> {
             checked_geo(plane, depth + 1)?;
             checked_geo(line, depth + 1)?;
         }
+        PlaneRef::Attached { base, attachment } => {
+            checked_plane(base, depth + 1)?;
+            for point in attachment.refs() {
+                checked_geo(point, depth + 1)?;
+            }
+        }
         PlaneRef::ThroughPoint { base, point } => {
             checked_plane(base, depth + 1)?;
             checked_geo(point, depth + 1)?;
@@ -1395,6 +1538,28 @@ fn checked_link(source: &solidcraft_sketch::LinkSource, depth: usize) -> crate::
 #[cfg(test)]
 mod clone_tests {
     use super::*;
+
+    #[test]
+    fn the_way_pieces_are_counted_is_remapped_as_the_names_picked_on_them() {
+        let mut doc = crate::Document::new("Copy");
+        let plane = PlaneRef::Origin { name: "XY".into() };
+        let mirror = FeatureKind::Mirror { features: vec![], plane, bodies: vec![], combine: false, placements: vec![] };
+        let id = doc.add_feature(mirror, None).unwrap();
+        let feature = doc.feature_mut(id).unwrap();
+        let pieces = "F8:blend(F6:side:l4|F6:top)#[F6:top]";
+        feature.piece_axes = vec![crate::PieceAxis {
+            pieces: pieces.into(),
+            along: [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            faces: vec![("F6:side:l1".into(), [0.0, -1.0, 0.0]), ("F6:side:l2".into(), [1.0, 0.0, 0.0])],
+        }];
+        feature.face_names = vec![format!("{pieces}#2")];
+        let ids = BTreeMap::from([(6, 16), (8, 18)]);
+        feature.remap_references_in_place(&ids, &BTreeMap::new(), &BTreeMap::new()).unwrap();
+        let [kept] = feature.piece_axes.as_slice() else { panic!("{:?}", feature.piece_axes) };
+        assert_eq!(kept.pieces, "F18:blend(F16:side:l4|F16:top)#[F16:top]");
+        assert_eq!(kept.faces.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["F16:side:l1", "F16:side:l2"]);
+        assert_eq!(feature.face_names, [format!("{}#2", kept.pieces)]);
+    }
 
     #[test]
     fn remapping_in_place_keeps_mirror_datum_and_distinguishes_body_and_feature_sources() {
