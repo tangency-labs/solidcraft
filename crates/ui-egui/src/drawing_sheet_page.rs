@@ -42,7 +42,7 @@ mod view_tools;
 pub(crate) use view_tools::table_snap_lines;
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1206,10 +1206,18 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         None => {}
     }
     lit.retain(|object| !live.contains(object));
-    if !lit.is_empty()
-        && let Some(marks) = &app.drawing_workspace.page.marks
-    {
-        marks.paint_lit(&painter, &at, visible, ppp as f32, &app.drawing_workspace.page.pictures, &view.objects, &lit, t.accent);
+    if let Some(marks) = &app.drawing_workspace.page.marks {
+        marks.paint_highlight(
+            &painter,
+            &at,
+            visible,
+            ppp as f32,
+            &app.drawing_workspace.page.pictures,
+            &view.objects,
+            &lit,
+            t.accent,
+            app.mesh_pictures.as_ref(),
+        );
     }
     match &listed {
         Some(Under::Object(_)) => {}
@@ -1623,6 +1631,10 @@ pub(crate) struct Marks {
     /// all at its zoom, colours and pixels a point: a hover crossing an object during a drag and
     /// back shows the selection's kept ink again instead of stroking it again (#30733).
     lit_before: std::sync::Mutex<Vec<KeptInk>>,
+    /// Views with at least a run's worth of marks and no picture in any of their groups.
+    dense_views: HashSet<u64>,
+    /// Only the current view's highlight keeps a GPU picture. Its meshes stay out of `lit_before`.
+    lit_view: std::sync::Mutex<Option<KeptInk>>,
 }
 
 /// The most highlights kept, the one shown included. While something is selected the lit objects
@@ -1888,6 +1900,22 @@ struct GroupMarks {
     points: usize,
 }
 
+/// Check once when the scene changes. A view's label and callout are lit with it, so a picture
+/// in any group of the same owner rules out drawing its highlight as a single mesh.
+fn dense_views(groups: &[GroupMarks]) -> HashSet<u64> {
+    let dense = groups.iter().filter(|g| g.kind == ObjectKind::View && g.marks.len() >= RUN_MARKS);
+    let mut views: HashSet<_> = dense.map(|g| g.owner).collect();
+    for group in groups {
+        if views.is_empty() {
+            break;
+        }
+        if views.contains(&group.owner) && group.marks.iter().any(|m| matches!(m, Mark::Picture { .. })) {
+            views.remove(&group.owner);
+        }
+    }
+    views
+}
+
 impl GroupMarks {
     /// Each mark with its colour of `colours` (ink, hidden, centre, line, text), by its role (#18989).
     fn inked(&self, colours: [Color32; 5]) -> impl Iterator<Item = (&Mark, Color32)> {
@@ -2047,11 +2075,14 @@ impl Marks {
             dragged_more: Default::default(),
             lit: Default::default(),
             lit_before: Default::default(),
+            dense_views: HashSet::new(),
+            lit_view: Default::default(),
         };
         let mut tol = tolerance;
         for _ in 0..8 {
             match mark_groups(scene, tol, detail, reuse.take().map(|groups| (groups, &same[..]))) {
                 Ok(groups) => {
+                    marks.dense_views = dense_views(&groups);
                     marks.groups = groups;
                     marks.error = (tol != tolerance).then(|| tr!("ui.sheet_page.coarse").to_owned());
                     // The runs of unchanged groups keep their meshes: an edit makes again only the runs it
@@ -2576,6 +2607,44 @@ impl Marks {
         let (mut shapes, mut mesh) = self.shapes_of(&marks, at, visible, colours, 1.0 / ppp.max(0.1), &mut dash_budget);
         flush(&mut shapes, &mut mesh);
         shapes
+    }
+
+    /// Keep one dense view's highlight on the GPU as long as it stays lit. Each frame then sends
+    /// one rectangle over the sheet. The same view may be both selected and under the pointer.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_highlight(
+        &self,
+        painter: &egui::Painter,
+        at: &OnScreen,
+        visible: Aabb2,
+        ppp: f32,
+        pictures: &PictureTextures,
+        objects: &[SheetObject],
+        lit: &[u64],
+        accent: Color32,
+        gpu: Option<&crate::gpu::mesh_picture::MeshPictures>,
+    ) {
+        if !self.dense_views.is_empty()
+            && let Ok(mut kept) = self.lit_view.lock()
+        {
+            if let Some(gpu) = gpu
+                && let [owner, rest @ ..] = lit
+                && self.dense_views.contains(owner)
+                && rest.iter().all(|id| id == owner)
+            {
+                let only = Only { owners: std::slice::from_ref(owner), labels: &[] };
+                let colours = [accent; 5];
+                let key = InkKey::new(painter, at, colours, ppp, Some(only), &[], KeptAs::Meshes);
+                if !self.paint_stretched(&mut kept, painter, at, &key, ppp, gpu) {
+                    self.paint_kept(&mut kept, painter, at, visible, colours, ppp, Some(only), &[], false, KeptAs::Meshes, Some(gpu));
+                }
+                return;
+            }
+            *kept = None;
+        }
+        if !lit.is_empty() {
+            self.paint_lit(painter, at, visible, ppp, pictures, objects, lit, accent);
+        }
     }
 
     /// The marks of the objects in `lit` again, over the sheet, in `accent`: a hovered or selected

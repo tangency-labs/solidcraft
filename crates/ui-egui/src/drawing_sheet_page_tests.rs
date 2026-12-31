@@ -9107,6 +9107,109 @@ mod still_sheet_on_the_gpu {
         }
     }
 
+    /// One view with a run's worth of short lines and a second, small view.
+    fn dense_sheet() -> Scene {
+        let line = |i: usize| {
+            let x = 2.0 + (i % 32) as f64 * 2.0;
+            let y = 2.0 + (i / 32) as f64 * 2.0;
+            let path = vec![Seg2::Line { a: Vec2::new(x, y), b: Vec2::new(x + 1.0, y) }];
+            Item::Stroke { path, closed: false, width_mm: 0.5, pattern: None }
+        };
+        let large = Group { object: 1, kind: ObjectKind::View, items: (0..RUN_MARKS).map(line).collect() };
+        let small = Group { object: 2, kind: ObjectKind::View, items: vec![line(RUN_MARKS)] };
+        Scene::new(Vec2::new(100.0, 60.0), vec![large, small])
+    }
+
+    #[test]
+    fn only_a_dense_view_without_pictures_in_any_of_its_groups_can_keep_its_highlight() {
+        let mut scene = dense_sheet();
+        let marks = Marks::of(&scene, 1, 0.01);
+        assert!(marks.error.is_none());
+        assert!(marks.dense_views.contains(&1));
+        assert!(!marks.dense_views.contains(&2));
+        let ctx = egui::Context::default();
+        let pictures = PictureTextures::default();
+        let out = frame_on(&ctx, egui::RawInput::default(), |ui| {
+            marks.paint_highlight(ui.painter(), &at(), visible(), 1.0, &pictures, &[], &[1, 1], Color32::RED, None);
+        });
+        assert_eq!(paths(&out.shapes).len(), RUN_MARKS, "without a GPU the original paths still show once");
+        assert!(marks.lit_view.lock().unwrap().is_none());
+
+        let rect = Aabb2 { min: Vec2::ZERO, max: Vec2::new(10.0, 10.0) };
+        let mut picture = picture_scene(7, rect, 1.0, None);
+        picture.groups[0].kind = ObjectKind::ViewLabel;
+        scene.groups.extend(picture.groups);
+        let marked = Marks::of(&scene, 2, 0.01);
+        assert!(marked.error.is_none());
+        assert!(marked.pictured(Some(Only { owners: &[1], labels: &[] })));
+        assert!(marked.dense_views.is_empty(), "the picture belongs to the same view");
+    }
+
+    #[test]
+    fn a_dense_view_keeps_one_highlight_until_its_colour_or_selection_changes() {
+        let Some(window) = Window::new() else { return };
+        let maker = window.pictures().unwrap();
+        let (marks, ctx, pictures) = (Marks::of(&dense_sheet(), 1, 0.01), egui::Context::default(), PictureTextures::default());
+        // This window has a white texel in place of the font atlas. Tessellate round caps on both paths.
+        ctx.tessellation_options_mut(|options| options.prerasterized_discs = false);
+        let (_, reference) = frame(&ctx, &window, SCREEN, |p| marks.paint_lit(p, &at(), visible(), 1.0, &pictures, &[], &[1], Color32::RED));
+        assert!(reference.as_chunks::<4>().0.iter().any(|p| p[0] > 0), "the reference contains red lines");
+        let paint = |pos: OnScreen, owners: &[u64], colour| {
+            frame(&ctx, &window, SCREEN, |p| marks.paint_highlight(p, &pos, visible(), 1.0, &pictures, &[], owners, colour, Some(&maker)))
+        };
+        for ids in [&[1][..], &[1, 1], &[1]] {
+            let (shapes, pixels) = paint(at(), ids, Color32::RED);
+            assert!(one_gpu_picture(&shapes));
+            assert!(largest_difference(&reference, &pixels) <= 1);
+        }
+        assert!(one_gpu_picture(&paint(panned(&at(), 1.0), &[1], Color32::RED).0));
+        assert_eq!(maker.asks(), 1, "hover, selection and a whole pixel pan keep the picture");
+        let (shapes, green) = paint(at(), &[1], Color32::GREEN);
+        assert!(one_gpu_picture(&shapes));
+        assert_ne!(green, reference);
+        assert_eq!(maker.asks(), 2);
+        assert!(marks.ink.lock().unwrap().is_none(), "the sheet's own ink is untouched");
+        assert_eq!(paths(&paint(at(), &[1, 2], Color32::RED).0).len(), RUN_MARKS + 1);
+        assert!(marks.lit_view.lock().unwrap().is_none());
+        assert_eq!(paths(&paint(at(), &[2], Color32::RED).0).len(), 1);
+        assert!(one_gpu_picture(&paint(at(), &[1], Color32::RED).0));
+        let (cleared, _) = paint(at(), &[], Color32::RED);
+        assert!(mesh_textures(&cleared).is_empty() && paths(&cleared).is_empty());
+        assert!(marks.lit_view.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_dense_highlight_settles_after_panning_and_zooming_and_survives_a_refused_draw() {
+        let Some(window) = Window::new() else { return };
+        let maker = window.pictures().unwrap();
+        let (marks, ctx, pictures) = (Marks::of(&dense_sheet(), 1, 0.01), egui::Context::default(), PictureTextures::default());
+        let paint = |pos: OnScreen| {
+            frame(&ctx, &window, SCREEN, |p| {
+                marks.paint_highlight(p, &pos, visible(), 1.0, &pictures, &[], &[1], Color32::RED, Some(&maker));
+            })
+            .0
+        };
+        let shifted = panned(&at(), 0.37);
+        let zoomed = OnScreen { scale: 4.5, ..shifted };
+        assert!(one_gpu_picture(&paint(at())));
+        for (pos, asks) in [(shifted, 1), (zoomed, 2)] {
+            assert!(one_gpu_picture(&paint(pos)));
+            assert_eq!(maker.asks(), asks, "the picture moves while the sheet moves");
+            for _ in 0..20 {
+                paint(pos);
+            }
+            assert_eq!(maker.asks(), asks + 1, "drawn sharp once at rest");
+        }
+        maker.refuse_draws();
+        let changed = OnScreen { scale: 5.0, ..zoomed };
+        for _ in 0..10 {
+            paint(changed);
+        }
+        let textures = mesh_textures(&paint(changed));
+        assert!(!textures.is_empty() && textures.iter().all(|id| *id == egui::TextureId::default()));
+        assert_eq!(maker.asks(), 4, "a refused draw falls back to the meshes");
+    }
+
     /// Held still or panned within its margin, the sheet asks the GPU for its picture once (on the
     /// first frame): each frame after that sends the picture's one mesh and none of the runs'.
     #[test]
