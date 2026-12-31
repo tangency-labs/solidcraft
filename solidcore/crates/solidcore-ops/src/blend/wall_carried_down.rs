@@ -118,7 +118,12 @@ fn place_between(body: &Body, ends: [Vec3; 2], tol: f64) -> Result<Option<usize>
 }
 
 /// The boolean `op` of `a` and `b` under `options`' contract; `None` where it leaves nothing.
-fn bool_op(a: Body, b: Body, op: BooleanOp, options: BlendOptions) -> Result<Option<Body>> {
+pub(super) fn bool_op(
+    a: Body,
+    b: Body,
+    op: BooleanOp,
+    options: BlendOptions,
+) -> Result<Option<Body>> {
     boolean_with(a, b, op, options.contract)
 }
 
@@ -200,7 +205,7 @@ fn no_new_failure(before: &[u32], after: &[u32]) -> bool {
 }
 
 /// Whether `e` stops the call: a cancellation, fuel run out, or `body` changed meanwhile.
-fn stops(e: &Error) -> bool {
+pub(super) fn stops(e: &Error) -> bool {
     matches!(
         e,
         Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
