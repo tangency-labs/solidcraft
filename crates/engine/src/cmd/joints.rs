@@ -262,10 +262,22 @@ pub fn resolve(s: &mut Session) -> joints::Solution {
 
 /// Update placements after an edit without computing a DOF report that the caller discards.
 /// Expressions and geometry-dependent couplings are refreshed just as in [`resolve`].
-pub fn place(s: &mut Session) -> joints::Solution {
+/// `stood`: where the parts were before the edit moved some of them
+/// ([`joints::solve_after_moves`]), `None` where it moved none.
+pub(crate) fn place(s: &mut Session, mut stood: Option<BTreeMap<u64, solidcraft_doc::Mat>>) -> joints::Solution {
     reexpress(s);
     recouple(s);
-    settle_cams(s, |s| place_holding(s, &BTreeMap::new()))
+    // A later round starts from where the first left the parts, which no move has changed since.
+    settle_cams(s, |s| match stood.take() {
+        Some(stood) => {
+            #[cfg(test)]
+            solve_counts::record(joints::Analysis::Placement);
+            let sol = joints::solve_after_moves(&s.doc, &stood, &s.model.state(), &BTreeMap::new(), joints::Analysis::Placement);
+            apply_solution(s, &sol, false);
+            sol
+        }
+        None => place_holding(s, &BTreeMap::new()),
+    })
 }
 
 /// After a Move/Copy moved bodies inside `components` (#26624): the joints with a side on one of

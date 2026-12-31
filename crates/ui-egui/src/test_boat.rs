@@ -91,9 +91,22 @@ pub(crate) fn model() -> Option<&'static Model> {
 
 /// Vertical field of view of the boat's camera.
 const FOV: f64 = 0.6;
-/// How near and far the boat's camera may be: nearest still shows the whole boat in the box.
-const NEAREST: f64 = 3.0;
+/// How far the boat's camera may be, in radii of the boat, in a box where that shows it whole.
 const FARTHEST: f64 = 12.0;
+
+/// The sine of half the angle the shorter side of a box spans, `aspect` wide for its height. A side
+/// of the view is a plane through the eye, so a sphere of radius `r` at `d` straight ahead is inside
+/// it where `d` times this sine is at least `r`, and moved by `m` in any direction where it is at
+/// least `r + m`.
+fn shorter_side(aspect: f64) -> f64 {
+    let shorter = if aspect.is_finite() { aspect.clamp(0.2, 1.0) } else { 1.0 };
+    ((FOV / 2.0).det_tan() * shorter).det_atan().det_sin()
+}
+
+/// How near the boat's camera may be: the whole boat still shows, however it is turned.
+fn nearest(radius: f64, aspect: f64) -> f64 {
+    radius / shorter_side(aspect)
+}
 
 /// The boat's view: a camera on the boat and when it was last drawn, so a page opened again starts
 /// afresh.
@@ -124,11 +137,11 @@ pub(crate) fn step(
     crate::navigation::device_camera(cam, motion, seconds, height, true, free_orbit, horizon_lock, None, None);
     cam.fov = FOV;
     // Zoom within limits: the nearest still shows the whole boat in the shorter side of the box.
-    let shorter = aspect.min(1.0);
-    cam.distance = cam.distance.clamp(radius * NEAREST / shorter.max(0.2), radius * FARTHEST);
-    // Pan so the boat's centre stays where the whole boat is still inside: within the box less its radius.
-    let half = cam.distance * (FOV / 2.0).det_tan();
-    let room = (half * aspect.min(1.0) - radius).max(0.0);
+    let nearest = nearest(radius, aspect);
+    cam.distance = cam.distance.clamp(nearest, (radius * FARTHEST).max(nearest));
+    // Pan so the boat's centre stays where the whole boat is still inside. The view may turn after a
+    // pan, so the room is the same in every direction, towards the eye as well.
+    let room = (cam.distance * shorter_side(aspect) - radius).max(0.0);
     let off = cam.target.len();
     if off > room && off > 0.0 {
         cam.target = cam.target * (room / off);

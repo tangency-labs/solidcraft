@@ -77,10 +77,11 @@
 //!   gone (no flag). Where the lifted curve passes the image more than once (an arc's UV
 //!   curve continued ten lengths each way runs round its circle several times), an open
 //!   edge takes it on one turn at both its ends: of the parameters of that one point, the
-//!   one nearest where the edge's middle drops onto the curve (`passages_on_one_turn`;
+//!   one nearest the original end parameter for a continued rim, otherwise the one
+//!   nearest where the edge's middle drops onto the curve (`passages_on_one_turn`;
 //!   of that drop's own passages the one farthest from the curve's ends, `middle_passage`),
 //!   not whichever rounding leaves nearest the base vertex. `extend_trim_edges` knows where
-//!   the edge itself runs on the curve it continued, and that span's middle is taken, not a
+//!   the edge runs on the continuation and uses its own span for these anchors, avoiding a
 //!   drop, whose solve can give a point of another turn only (#38395). In a local operation `d` is
 //!   no face's own move, and the vertex itself is dropped onto the curve (solidcraft#38616).
 //!   Solidcore-native, no fork commit.
@@ -2576,10 +2577,10 @@ fn seam_twin(k: &Kernel, curve: &Curve, t: f64, tol: f64) -> Result<Option<f64>>
 /// rounding, which then decided the one the search took; and an end taken on another
 /// turn than the edge's other end gives the edge the rest of the circle, or the circle
 /// several times over. Where the solution nearest the base vertex (the search's choice)
-/// is a passage of the image, only the passage nearest `middle` along the curve stays:
-/// `middle` is where the edge's middle drops onto the curve ([`middle_passage`]), and an
-/// open edge's end is nearer its own middle than the same end a turn on. Both ends are
-/// then taken on the middle's turn. Solutions that are no passage of the image (the
+/// is a passage of the image, only the passage nearest `anchor` along the curve stays.
+/// For a continued rim this is the original end parameter. Otherwise it is the
+/// edge's middle ([`middle_passage`]): an open edge's end is nearer its own middle
+/// than the same end a turn on. Solutions that are no passage of the image (the
 /// nearest points of a curve that misses it) stay as they are, and so do all of them
 /// where the nearest the base vertex is one of those.
 ///
@@ -2594,11 +2595,11 @@ fn passages_on_one_turn(
     passages: &[f64],
     image: Point3,
     base_point: Point3,
-    middle: f64,
+    anchor: f64,
     same_tol: f64,
 ) -> Result<Vec<usize>> {
     // which solutions are passages of the image, the one nearest the base vertex, and of
-    // the passages the one nearest the edge's middle along the curve
+    // the passages the one nearest the anchor along the curve
     let mut at_image = Vec::new();
     let mut nearest: Option<(f64, bool)> = None;
     let mut on_turn: Option<(f64, usize)> = None;
@@ -2610,7 +2611,7 @@ fn passages_on_one_turn(
         if nearest.is_none_or(|(least, _)| off < least) {
             nearest = Some((off, passes));
         }
-        let away = (t - middle).abs();
+        let away = (t - anchor).abs();
         if passes && on_turn.is_none_or(|(least, _)| away < least) {
             on_turn = Some((away, index));
         }
@@ -7761,8 +7762,27 @@ impl OffsetGeometryCreation {
         // (not upstream, #39008) every place of the curve where it passes through a neighbour's
         // extended surface at either end
         let mut passes: Vec<f64> = Vec::new();
+        // An open lamina edge keeps its UV parameters on the lifted curve.
+        // Each end may move past half the gap to the other. Locate its cuts
+        // from that end's original parameter, allowing either a trim or an
+        // extension, even when the continuation passes the same point again.
+        // (A local operation on an open sheet has its own way to an end: `own_end` below.)
+        let rim_ends = match own_span {
+            Some(span)
+                if !executive.moves_open_sheet()
+                    && brep.edge_is_lamina(base_edge)?
+                    && !brep.edge_is_closed(base_edge)? =>
+            {
+                let mut ends = [Some(span.min()), Some(span.max())];
+                if brep.edgeuse_orientation(base_edgeuse)? == OrientType::Opposite {
+                    ends.reverse();
+                }
+                ends
+            }
+            _ => [None, None],
+        };
         // for two iterations - find a one 3DCurve trim point
-        for i in 0..2 {
+        for (i, rim_end) in rim_ends.into_iter().enumerate() {
             let mut solutions: SolutionArray<O> = SolutionArray::with_capacity(16);
 
             // Let's first try to take care of start vertex of pBaseEdgeuse
@@ -8243,7 +8263,7 @@ impl OffsetGeometryCreation {
                             &passages,
                             image,
                             brep.vertex_point(base_vertex)?,
-                            middle,
+                            rim_end.unwrap_or(middle),
                             same_tol,
                         )?;
                         for index in kept {
@@ -9067,7 +9087,8 @@ impl OffsetGeometryCreation {
                 }
             }
 
-            // search every solution for the one closest to the BaseVertex to use as the trimPoint
+            // Find the nearest cut along a continued rim, or the solution nearest
+            // the base vertex in space when there is no original rim parameter.
             let base_point = brep.vertex_point(base_vertex)?;
             // Not upstream (solidcraft#38616): for a free edge in a local operation the closest is
             // the one nearest the edge's own end along the curve. An ellipse cut off its axes
@@ -9078,9 +9099,10 @@ impl OffsetGeometryCreation {
             // other edge keeps the distance: two faces say where it ends, or its vertex moves too.)
             let from_own_end = own_end.filter(|_| lamina);
             let moved = |t: f64, point: Point3| -> Result<f64> {
-                match from_own_end {
-                    Some(own_end) => way_along(k, curve_of(brep, curve_3d)?, own_end, t),
-                    None => Ok(distance(point, base_point)),
+                match (from_own_end, rim_end) {
+                    (Some(own_end), _) => way_along(k, curve_of(brep, curve_3d)?, own_end, t),
+                    (None, Some(end)) => Ok((t - end).abs()),
+                    (None, None) => Ok(distance(point, base_point)),
                 }
             };
             // Not upstream (WR-673, #2174; the fork's
@@ -9421,8 +9443,11 @@ impl OffsetGeometryCreation {
         // parameters at one point, so which of them the search above found is a matter of
         // rounding: without this the edge can take the whole other arc. A closed base edge
         // runs all the way round, so it has no arc to choose.
+        // An extended rim can also close after several turns. Its original
+        // parameters already identify its arc. The complement across that
+        // artificial seam may contain many extra turns.
         let mut across_seam = false;
-        if !brep.edge_is_closed(base_edge)? {
+        if rim_ends == [None, None] && !brep.edge_is_closed(base_edge)? {
             let nat_ivl = curve_of(brep, curve_3d)?.natural_interval();
             let seam_tol = EFF_ZERO * (1.0 + nat_ivl.max_dimension());
             let tol = self.this_approx_tol_3d;
@@ -11875,6 +11900,19 @@ impl OffsetGeometryCreation {
         // starts and where an edge that ends on its face's side runs onto the surface's
         // extension: a span across either was fitted only to the fit's shortest span, up to
         // 1.2e-4 mm off there, and its end missed the vertex's offset.
+        // Keep each span of a curved rim separate in the lift. Fitting across
+        // its knots can shift a cut relative to the next span. A second offset
+        // (symmetric thicken) then joins two differently fitted copies of the
+        // same boundary and can split the wall along their tiny overlap.
+        // (A local operation on an open sheet offsets it once, so its lift stays whole.)
+        let mut breaks = vec![ivl.min(), ivl.max()];
+        if !executive.moves_open_sheet()
+            && brep.edge_is_lamina(edge)?
+            && !brep.edge_is_closed(edge)?
+            && uv_bs.degree()? > 1
+        {
+            breaks.extend(uv_curve_extended.knots(None)?.0);
+        }
         let lifted = ext_surface
             .lift_curve_matching_parameterization_breaking_at(
                 k,
@@ -11883,7 +11921,7 @@ impl OffsetGeometryCreation {
                 &ext_ivl,
                 thread_corner::rail_lift_tolerance(edge_tol, shifted_rail_tolerance),
                 false,
-                &[ivl.min(), ivl.max()],
+                &breaks,
             )?
             .curve;
         let lifted_curve = lifted;

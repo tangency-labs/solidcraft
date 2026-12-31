@@ -92,6 +92,23 @@ or a law r(t).
   the distance's is 0; past it that offset is negative (the normals at the two feet meet behind the
   distance's face). The solver's radius is therefore the other offset, positive wherever the angle
   fits, and each rail's offset is a signed multiple of it (`StationSize::scale`).
+  They are held on an open edge and round a closed rim alike, wherever the faces' wedge changes
+  along it (a slanted cut through a cylinder or a cone, a cross hole), as equal distances are
+  (`prepare_sized_offsets`). Where a closed rim was held and can't be built so, it takes the offsets
+  of its sharpest wedge, and is noted as narrower than asked if a setback then falls under nine
+  tenths of its size there (`take_narrow_rim_chamfer`). A closed rim of one edge, or of edges with
+  one narrowest wedge, whose widest wedge the angle closes no triangle at is not held in the first
+  place: it takes the offsets of its sharpest wedge with no note. So does an open edge, wherever it
+  can't be held.
+  A rim that is one section all round isn't held: a ball cut by a plane is a circle, and where the
+  ball's seams split it, its pieces' wedges differ only by the rounding of their ends. It is measured
+  on that section, as a rim in one piece is (`one_exact_section`). Held, its sizes would be read on
+  the tangent planes at the chamfer's edges, up to 28% off there.
+  The proof of a held band can take a minute, and a later step may still refuse the chamfer. So a
+  chamfer by an angle is tried with its held bands sampled first (`Kernel::trying_size`), and
+  built with them proved only where that builds (`tried_first`).
+  Beside a curved face the held chamfer is stored as its certified net: the record has no form for a
+  held angle (`blend_definition_ledger/chamfer.md`).
   A second chamfer kind, setbacks held at every station (each foot a straight line of its size
   from the edge, in the plane square to it), is defined but not built: its record
   (`ChamferKindRecord::Setbacks`, its radius `RadiusRecord::Edge`, the edge as its leader) is
@@ -743,6 +760,22 @@ never returns "no kind": a configuration the table does not name is a Setback.
 | **Chamfer** | every edge at the vertex chamfered, each chamfer a plane between two planes, the chamfers of one convexity, or three of both convexities (Mitre only) | **Mitre** (default): the chamfer planes run on to their common point; or **Facet** (option): one plane through the rails' crossings |
 | **Roll-over** | a convex round and a concave round sharing a face at the vertex, with no crossing to mitre on, every other edge at the vertex unblended | one Roll-over event runs the convex pass, then the concave pass: the convex round ends as it would alone; the concave round rolls over the convex round's surface and end face, and any overflow is trimmed at the crease (§3.4). The order is fixed by convexity, convex first, so the result does not depend on the order of selection. Every face is exact: the corner is a `Circle`-class torus where the convex round is a cylinder square to the end face, otherwise a procedural blend; the crease is certified with its pcurve (`crease.rs` of the Roll-over build). Until that build lands, this corner is refused with `CornerUnsupported` (`FilletErrorType`, from `session/trim_at_creases.rs`: "a corner's face between blends that add and blends that take off material"; `tests/fork_smlib125_open_setbacks.rs`) The notch (#23148) is a Roll-over too: the seam between the convex round's face and the face beyond it sharp and concave, and that face's edge with the end face sharp and convex (a rib whose slope starts at a block's front edge, or a wall flush with a plate's notch); there is no cliff, and the second pass is a plain pass of the chain, handed the first pass's faces. Where B1 and B2 continue each other G1 across V they meet end to end on F3; where they meet at a sharp angle, the second pass runs only where B1 left an end arc on E continuing B2 G1 whose free end meets a smooth seam on B1's face (`notch_chain_rolls_over`), its ball rolling over the convex round down to the seam. The second pass asked on its own also takes a concave round along the foot of a cylinder that stands through its end face (a tube above a fin's top whose root is rounded tangent into the tube): the cylinder is in B1's place, and the round has a cliff at each end (#19476). A seam of that cylinder is no event: where its vertex lies on the chain and the round has no whole section there (its rail leaves the end face at the seam's section), the pass turns the cylinder's face about its axis in its own copy, so the seam misses the chain, and gives the face its surface back afterwards, so the result's seam is on the input's ruling (#19505). |
 | **Setback** | every corner not named above: unequal radii, mixed convexity with every edge rounded, any corner where G2 is selected, and three equal constant rounds of one convexity between planes at a vertex set back by a given distance (marked set back with no distance, such a vertex stays the N x N corner; a marked corner of rounds the Setback does not take, such as variable rounds or G1 rounds of mixed convexity, keeps the N x N corner's uncertified patch. A marked corner beside a curved face keeps that patch too until the curved Setback is the default; the design makes it a Setback, and the curved Setback of `blend_setback/curved.rs` is that step) | the setback hole and its certified fill: convex at a corner of one convexity, a saddle with a certified normal at a mixed one |
+
+**An End on a ridge.** Where four edges meet at the vertex, the blend's two side edges can lie on
+two end faces that meet along the fourth edge (a corner guard's inner edge between two walls whose
+ends are both chamfered). Each rail ends on its own end face. In the section square to the blended
+edge, with the vertex the origin and u the edge's direction out of the part it runs along, the plane
+of end face i stands at h_i(w) = −(n_i · w) / (n_i · u) over the point w. With b_0 and b_1 the unit
+rays the two side faces leave the edge along, neither plane alone ends both rails where
+h_0(b_0) < h_1(b_0) and h_1(b_1) < h_0(b_1): continued to the other rail, each stands past that
+rail's face. The end is then the lower of the two planes. The end rib is two pieces, one on each end
+face, joined at S, where the fourth edge's line continued past the vertex meets the blend: the ray
+w* = g_1 b_0 − g_0 b_1, g_i = h_0(b_i) − h_1(b_i), against the ball's circle or the chamfer's chord.
+The cap is two faces cut along the line from S to the vertex
+(`fillet_corner/topology/nx1_end/ridge.rs`). Built between planes, for a round of one radius and a
+chamfer; the same construction serves a blend that adds material and one that takes it away. Where
+one of the planes does end both rails (a valley, or a side edge in the other end face's plane), the
+End stays on that face.
 
 **An End past a smooth edge.** Where a rail of the round crosses a smooth edge onto another
 surface before the End, the end is planned before the round is traced: every crossing and both
