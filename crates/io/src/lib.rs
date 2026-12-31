@@ -380,7 +380,7 @@ use cad_values::Vec3;
 use solidcraft_doc::{Document, Metadata, ModelState};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{MassProperties, Mesh, weld_distance};
-use solidcraft_kernel::{Ap242Edition, CurveSet, StepReadMode};
+use solidcraft_kernel::{Ap242Edition, CurveSet, LengthUnit, StepReadMode};
 
 static SOURCE_COMMIT: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 
@@ -2248,6 +2248,15 @@ fn exact_bodies_named<'a>(
     Ok((exact, notes))
 }
 
+/// What a STEP file says of itself, with the same model in each.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StepForm {
+    /// The AP242 edition the file declares.
+    pub edition: Ap242Edition,
+    /// The unit the file states its lengths in.
+    pub length_unit: LengthUnit,
+}
+
 /// An edge shorter than this (mm) gets a warning in a STEP export ([`tiny_edges_note`]).
 /// Bodies whose edges went down to 0.0002 mm came out of OpenCascade's mesher with open edges
 /// where the same bodies' 3MF was closed (#37033). A thousandth of a millimetre leaves a margin
@@ -2300,14 +2309,8 @@ fn tiny_edges_in_products(products: &[solidcraft_kernel::ExportProduct], start: 
 /// Write each selected body (all when `bodies` is empty) as its own STEP product under one
 /// assembly. Unlike [`step_assembly`], this takes placed bodies, so the occurrences need no
 /// further transform. Mesh bodies are skipped with a note as for a flat STEP export.
-pub fn export_step_products(
-    state: &ModelState,
-    bodies: &[String],
-    name: &str,
-    meta: &Metadata,
-    edition: Ap242Edition,
-) -> Result<(Vec<u8>, Vec<String>)> {
-    export_step_products_with_curves(state, bodies, &[], name, meta, edition)
+pub fn export_step_products(state: &ModelState, bodies: &[String], name: &str, meta: &Metadata, form: StepForm) -> Result<(Vec<u8>, Vec<String>)> {
+    export_step_products_with_curves(state, bodies, &[], name, meta, form)
 }
 
 /// [`export_step_products`] with the curves of sketches, placed as the bodies are, in the top
@@ -2318,7 +2321,7 @@ pub fn export_step_products_with_curves(
     curves: &[CurveSet],
     name: &str,
     meta: &Metadata,
-    edition: Ap242Edition,
+    form: StepForm,
 ) -> Result<(Vec<u8>, Vec<String>)> {
     use solidcraft_kernel::{ExportBody, ExportProduct};
     let (bodies, mut notes) = exact_bodies(&selected_beside(state, bodies, curves)?, "STEP", !curves.is_empty())?;
@@ -2339,7 +2342,7 @@ pub fn export_step_products_with_curves(
         bodies: vec![ExportBody { name: b.name.clone(), body: body.as_ref(), color: b.body.color() }],
         children: Vec::new(),
     }));
-    let header = solidcraft_kernel::StepHeader { edition, ..step_header(format!("{name}.step"), meta) };
+    let header = solidcraft_kernel::StepHeader { edition: form.edition, length_unit: form.length_unit, ..step_header(format!("{name}.step"), meta) };
     Ok((solidcraft_kernel::step_export_products_with_curves(&products, &[curves.to_vec()], 0, &header)?.into_bytes(), notes))
 }
 
@@ -2349,7 +2352,7 @@ pub type StepFaceNames = std::collections::BTreeMap<String, std::collections::BT
 /// Resolve face references on the exported bodies before writing anything. With `persistent`,
 /// every face that `names` leaves out is named by its persistent name
 /// ([`solidcraft_doc::naming::face_names`], what `model.faces` lists); `names` wins where it
-/// names a face. With neither, the faces are unnamed. The file declares `edition`.
+/// names a face. With neither, the faces are unnamed. The file is written as `form` says.
 pub fn export_named_step(
     state: &ModelState,
     bodies: &[String],
@@ -2357,9 +2360,9 @@ pub fn export_named_step(
     persistent: bool,
     name: &str,
     meta: &Metadata,
-    edition: Ap242Edition,
+    form: StepForm,
 ) -> Result<(Vec<u8>, Vec<String>)> {
-    export_named_step_with_curves(state, bodies, &[], names, persistent, name, meta, edition)
+    export_named_step_with_curves(state, bodies, &[], names, persistent, name, meta, form)
 }
 
 /// [`export_named_step`] with the curves of sketches beside the bodies, placed as they are.
@@ -2372,11 +2375,11 @@ pub fn export_named_step_with_curves(
     persistent: bool,
     name: &str,
     meta: &Metadata,
-    edition: Ap242Edition,
+    form: StepForm,
 ) -> Result<(Vec<u8>, Vec<String>)> {
     let names = (persistent || !names.is_empty()).then_some((names, persistent));
     let bodies = selected_beside(state, bodies, curves)?;
-    export_step_bodies(&bodies, curves, name, meta, edition, names, None).map(|(bytes, notes, _)| (bytes, notes))
+    export_step_bodies(&bodies, curves, name, meta, form, names, None).map(|(bytes, notes, _)| (bytes, notes))
 }
 
 /// A flat STEP export of the given bodies (all when `bodies` is empty) with the model annotations'
@@ -2393,7 +2396,7 @@ pub fn export_step_with_pmi(
     persistent: bool,
     name: &str,
     meta: &Metadata,
-    edition: Ap242Edition,
+    form: StepForm,
     annotations: &solidcraft_doc::annotations::Annotations,
     sketches: &[solidcraft_doc::sketch_pmi::SketchPmi],
     units: &str,
@@ -2404,7 +2407,7 @@ pub fn export_step_with_pmi(
         None => persistent.then_some((&none, true)),
     };
     let bodies = selected_beside(state, bodies, curves)?;
-    let (bytes, notes, report) = export_step_bodies(&bodies, curves, name, meta, edition, names, Some((annotations, sketches, units)))?;
+    let (bytes, notes, report) = export_step_bodies(&bodies, curves, name, meta, form, names, Some((annotations, sketches, units)))?;
     Ok((bytes, notes, report.unwrap_or_default()))
 }
 
@@ -2454,12 +2457,12 @@ fn export_step_bodies(
     curves: &[CurveSet],
     name: &str,
     meta: &Metadata,
-    edition: Ap242Edition,
+    form: StepForm,
     names: Option<(&StepFaceNames, bool)>,
     pmi: Option<(&solidcraft_doc::annotations::Annotations, &[solidcraft_doc::sketch_pmi::SketchPmi], &str)>,
 ) -> Result<(Vec<u8>, Vec<String>, Option<PmiReport>)> {
     let (bodies, mut notes) = exact_bodies(selected, "STEP", !curves.is_empty())?;
-    let header = solidcraft_kernel::StepHeader { edition, ..step_header(format!("{name}.step"), meta) };
+    let header = solidcraft_kernel::StepHeader { edition: form.edition, length_unit: form.length_unit, ..step_header(format!("{name}.step"), meta) };
     let exchange: Vec<std::borrow::Cow<'_, solidcraft_kernel::Body>> =
         bodies.iter().map(|b| b.exchange_body()).collect::<std::result::Result<_, _>>()?;
     notes.extend(bodies.iter().zip(&exchange).filter_map(|(b, body)| tiny_edges_note(&b.name, body)));
@@ -3330,13 +3333,13 @@ pub struct StepAssemblyOptions {
     /// (default: `true`). `false` strips the trailing `:<n>` instance suffix to preserve clean base
     /// names for downstream CAE/EM tools (#31153).
     pub instance_suffix: bool,
-    /// The AP242 edition the file declares.
-    pub edition: Ap242Edition,
+    /// The edition and the length unit the file is written in.
+    pub form: StepForm,
 }
 
 impl Default for StepAssemblyOptions {
     fn default() -> Self {
-        Self { instance_suffix: true, edition: Ap242Edition::default() }
+        Self { instance_suffix: true, form: StepForm::default() }
     }
 }
 
@@ -3464,7 +3467,11 @@ pub fn step_assembly_from(
         }
     };
     notes.extend(tiny_edges_in_products(&products, start));
-    let mut header = solidcraft_kernel::StepHeader { edition: options.edition, ..step_header(format!("{name}.step"), &doc.metadata) };
+    let mut header = solidcraft_kernel::StepHeader {
+        edition: options.form.edition,
+        length_unit: options.form.length_unit,
+        ..step_header(format!("{name}.step"), &doc.metadata)
+    };
     // A part's file says which part it is, and has the design's author.
     if let StepAssemblyRoot::Part { component, .. } = root
         && let Some(part) = doc.components.iter().find(|c| c.id == component)
@@ -3472,7 +3479,8 @@ pub fn step_assembly_from(
         header = solidcraft_kernel::StepHeader {
             author: header.author,
             organization: header.organization,
-            edition: options.edition,
+            edition: options.form.edition,
+            length_unit: options.form.length_unit,
             ..step_header(header.file_name, &part.metadata)
         };
     }
@@ -3611,7 +3619,11 @@ pub fn step_assembly_of(
         root.children = content.children;
         *set = own;
     }
-    let header = solidcraft_kernel::StepHeader { edition: options.edition, ..step_header(format!("{name}.step"), &doc.metadata) };
+    let header = solidcraft_kernel::StepHeader {
+        edition: options.form.edition,
+        length_unit: options.form.length_unit,
+        ..step_header(format!("{name}.step"), &doc.metadata)
+    };
     Ok((solidcraft_kernel::step_export_products_with_curves(&products, &sets, 0, &header)?.into_bytes(), notes))
 }
 
@@ -5032,11 +5044,11 @@ mod tests {
         let solid_body = st.bodies.iter().find(|b| b.name == solid).unwrap();
         let face = solidcraft_doc::naming::face_names(solid_body)[0].clone();
         let names = [(solid.clone(), [(face.clone(), "outer".to_string())].into())].into();
-        let (bytes, notes) = export_named_step(&st, &[], &names, false, "t", &Metadata::default(), Ap242Edition::default()).unwrap();
+        let (bytes, notes) = export_named_step(&st, &[], &names, false, "t", &Metadata::default(), StepForm::default()).unwrap();
         assert_eq!(String::from_utf8(bytes).unwrap().matches("ADVANCED_FACE('outer',").count(), 1);
         assert!(matches!(notes.as_slice(), [note] if note.starts_with(&format!("{mesh}: skipped: "))));
         let names = [(mesh, [(face, "outer".to_string())].into())].into();
-        assert!(export_named_step(&st, &[], &names, false, "t", &Metadata::default(), Ap242Edition::default()).is_err());
+        assert!(export_named_step(&st, &[], &names, false, "t", &Metadata::default(), StepForm::default()).is_err());
     }
 
     /// A body with edges of 0.0002 mm gets one warning from every STEP export, which names it,
@@ -5048,8 +5060,8 @@ mod tests {
         let every_step = |doc: &Document, st: &ModelState| {
             let meta = Metadata::default();
             let flat = export_with_parts_noted(st, &[], &[], Format::STEP, "t", &meta, MeshQuality::Standard, None).unwrap().1;
-            let named = export_named_step(st, &[], &StepFaceNames::new(), true, "t", &meta, Ap242Edition::default()).unwrap().1;
-            let products = export_step_products(st, &[], "t", &meta, Ap242Edition::default()).unwrap().1;
+            let named = export_named_step(st, &[], &StepFaceNames::new(), true, "t", &meta, StepForm::default()).unwrap().1;
+            let products = export_step_products(st, &[], "t", &meta, StepForm::default()).unwrap().1;
             let assembly = step_assembly(doc, st, "t").unwrap().1;
             [flat, named, products, assembly]
         };
@@ -5378,7 +5390,7 @@ mod tests {
 
         let flat = export(&st, &[], Format::STEP, "ball").unwrap();
         check_step("flat", &flat);
-        let (prods, _) = export_step_products(&st, &[], "ball", &doc.metadata, Ap242Edition::default()).unwrap();
+        let (prods, _) = export_step_products(&st, &[], "ball", &doc.metadata, StepForm::default()).unwrap();
         check_step("products", &prods);
         let (asm, _) = step_assembly_with_options(&doc, &st, "ball", StepAssemblyOptions::default()).unwrap();
         check_step("assembly", &asm);

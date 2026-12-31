@@ -163,6 +163,9 @@ fn a_picked_radius_reads_in_the_designs_unit() {
     let out = frame(&mut app);
     let shown: Vec<_> = crate::test_support::text_shapes(&out).map(|t| t.galley.text().to_string()).collect();
     assert!(shown.iter().any(|t| t.starts_with("0.787402 in")), "{shown:?}");
+    // Rounded once, in the design's unit: a radius of 0.1251 in does not read 0.125098 in.
+    let row = crate::dialogs_coupling::picked_text(&app.session, 0.1251 * 25.4);
+    assert!(row.starts_with("0.1251 in"), "{row}");
 }
 
 /// Two instances of one gear (a copied component) are two occurrences, each on its own joint:

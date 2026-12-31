@@ -20,6 +20,7 @@ pub(in crate::offset) mod clip;
 mod closed_short;
 pub mod closed_thicken;
 pub(in crate::offset) mod consumed;
+mod consumed_thread;
 mod covered_opening;
 mod covered_recess;
 mod crossing_loops;

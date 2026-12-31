@@ -154,6 +154,9 @@ const ANSWERED_ON_A_COPY: &[&str] = &[
     // Opens, updates and saves the designs above a design, each in a session of its own, never
     // this one (a dry run, the default, saves none).
     "assembly.propagate",
+    // Reads and writes files only. To another folder, it writes the design again with its links
+    // changed, saved model included: seconds for a file of a few hundred megabytes.
+    "file.copy",
     "file.export",
     "file.export_3mf",
     "file.export_mjcf",
@@ -510,6 +513,35 @@ fn exporting(req: &ControlRequest) -> Option<(&'static str, Value)> {
     spec_id(command).filter(|id| writes_on_a_copy(id, &params)).map(|id| (id, params))
 }
 
+/// The session `uid` of a running `file.copy` job, if `job` is one.
+pub(crate) fn file_copy_uid(job: &ControlJob) -> Option<u64> {
+    match job.work {
+        Work::Answer { file_copy_uid, .. } => file_copy_uid,
+        _ => None,
+    }
+}
+
+/// Whether `req` waits for a `file.copy` sent before it to the design `uid`, whose running copy
+/// uids are `copy_uids`: it may write, move or remove a design file, or is a copy itself. A design
+/// copied and then saved is copied as it was before that save, even after a tab switch.
+pub(crate) fn waits_for_a_file_copy(req: &ControlRequest, uid: u64, copy_uids: impl IntoIterator<Item = u64>) -> bool {
+    if !copy_uids.into_iter().any(|u| u == uid) {
+        return false;
+    }
+    let writes = |command: &str, params: &Value| {
+        let Some(id) = spec_id(command) else { return false };
+        matches!(id, "assembly.propagate" | "component.extract" | "component.finish_edit" | "file.copy" | "file.move" | "file.trash")
+            || id.starts_with("component.save")
+            || (!ANSWERED_ON_A_COPY.contains(&id)
+                && solidcraft_engine::control_pending::command_effect(id, params) == solidcraft_control::Effect::WritesFile)
+    };
+    match req.method.as_str() {
+        "engine.execute" | "command" => executed(&req.params).is_some_and(|(command, params)| writes(command, &params)),
+        "engine.batch" | "engine.script" => batch_runs(&req.params).iter().flatten().any(|(command, params)| writes(command, params)),
+        _ => false,
+    }
+}
+
 /// Whether `req` runs on a copy of `session` when an answering place is free: a reading, or an
 /// export when `exports` (the `agent_off_thread` preference).
 fn answered_on_a_copy(session: &solidcraft_engine::Session, req: &ControlRequest, exports: bool) -> bool {
@@ -619,8 +651,8 @@ fn discarded_batch(session: &solidcraft_engine::Session, req: &ControlRequest) -
         return None;
     }
     let q: crate::control_params::Batch = crate::control_params::parse(&req.params).ok()?;
-    let defers_edits =
-        q.rollback && crate::control::defer_edit_runs() && (0..q.commands.len()).any(|i| crate::control::defers_to_next_edit(&q.commands, i));
+    let defers_edits = (q.coalesce_edits || (q.rollback && crate::control::defer_edit_runs()))
+        && (0..q.commands.len()).any(|i| crate::control::defers_to_next_edit(&q.commands, i, q.coalesce_edits));
     let copied = !defers_edits
         && q.commands.len() <= crate::control::MAX_BATCH
         && crate::control::batch_refusal(&q.commands).is_none()
@@ -791,8 +823,9 @@ enum Work {
         answers: Option<Arc<ReadAnswers>>,
         together: bool,
     },
-    /// Run on a copy; the reply comes from there.
-    Answer { inspection: Option<(u64, usize)>, writes_file: bool },
+    /// Run on a copy; the reply comes from there. `file_copy_uid` keeps the originating design's
+    /// `Session::uid` for `file.copy` so its ordering barrier follows the design across tab switches.
+    Answer { inspection: Option<(u64, usize)>, writes_file: bool, file_copy_uid: Option<u64> },
     /// Read an immutable Form input. A cancelled read keeps its slot until the worker drains.
     #[cfg(not(target_arch = "wasm32"))]
     FormValidation { replied: bool },
@@ -1127,9 +1160,8 @@ fn evaluate_ahead_for(
     let ahead = if commands.is_empty() {
         session.ahead()
     } else {
-        session
-            .ahead_for_batch(&commands, rolls_back(method, request), checkpoints_before(request, &commands))
-            .with_moves_together(leaves_moves_together(method, request, shown))
+        let deferred = deferred_ahead_steps(method, request, &commands, reads.len(), shown);
+        session.ahead_for_batch(&commands, rolls_back(method, request), checkpoints_before(request, &commands)).with_deferred_steps(deferred)
     };
     let kept = ahead.kept();
     let steps = Steps::new_for(language, request, &commands, reads.len());
@@ -1820,8 +1852,42 @@ fn rolls_back(method: &str, request: &Value) -> bool {
     method == "engine.batch" && request.get("rollback").and_then(Value::as_bool) != Some(false)
 }
 
+/// Whether `request` is a batch with `coalesce_edits`: every host runs its runs of edits, moves of
+/// sketch points among them, evaluating the design once.
+fn coalesces_edits(method: &str, request: &Value) -> bool {
+    method == "engine.batch" && request.get("coalesce_edits").and_then(Value::as_bool) == Some(true)
+}
+
+/// Whether each step in `commands` (the design-changing tail of `batch_ahead`) defers its
+/// rebuild to the next step on the copy, matching the host that runs the batch
+/// (`control::batch_steps`, or `control::batch_on` where it is not `shown`): two steps defer only
+/// when the first leaves the design to the second there AND their indices in the batch plan are
+/// consecutive (never coalescing across a skipped read-only step such as `parameters.list` or
+/// `select.clear`).
+fn deferred_ahead_steps(method: &str, request: &Value, commands: &[(String, Value)], reads: usize, shown: bool) -> Vec<bool> {
+    let coalesce_edits = coalesces_edits(method, request);
+    let edits = coalesce_edits || (rolls_back(method, request) && crate::control::defer_edit_runs());
+    let moves = coalesce_edits || leaves_moves_together(method, request, shown);
+    let none = vec![false; commands.len()];
+    if commands.len() <= 1 || !(edits || moves) {
+        return none;
+    }
+    let indices: Vec<usize> = batch_ahead(request).into_iter().map(|(i, _)| i).filter(|i| *i >= reads).take(commands.len()).collect();
+    if indices.len() != commands.len() {
+        return none;
+    }
+    let step = |k: usize| commands.get(k).map(|(command, params)| (command.as_str(), params));
+    let deferred = |k: usize| {
+        let (this, next) = step(k).zip(step(k + 1))?;
+        let adjacent = indices.get(k + 1) == Some(&(indices.get(k)? + 1));
+        let here = if solidcraft_engine::batch_params::moves_together(this, next) { moves } else { edits };
+        Some(adjacent && here && solidcraft_engine::batch_params::defers_to_next(this, next, coalesce_edits))
+    };
+    (0..commands.len()).map(|k| deferred(k).unwrap_or(false)).collect()
+}
+
 /// Whether the window runs each run of sketch moves of `request` evaluating the design once, as the
-/// copy it is computed on may then too (`Ahead::with_moves_together`): a batch of the shown design
+/// copy it is computed on may then too ([`deferred_ahead_steps`]): a batch of the shown design
 /// that goes back to a checkpoint (`control::batch_steps`), with no step the copy passes over
 /// ([`batch_ahead`]) between two moves. Else the window needs the design after each move.
 fn leaves_moves_together(method: &str, request: &Value, shown: bool) -> bool {
@@ -1835,9 +1901,10 @@ fn leaves_moves_together(method: &str, request: &Value, shown: bool) -> bool {
 }
 
 /// Whether what is computed for `request` lacks the designs between the moves of a run: it leaves
-/// them together ([`leaves_moves_together`]) and there is a run to leave.
+/// them together ([`leaves_moves_together`]) and there is a run to leave. Not with `coalesce_edits`:
+/// no host runs its moves one by one.
 fn skips_moves(method: &str, request: &Value, shown: bool) -> bool {
-    let ahead = if leaves_moves_together(method, request, shown) { batch_ahead(request) } else { Vec::new() };
+    let ahead = if !coalesces_edits(method, request) && leaves_moves_together(method, request, shown) { batch_ahead(request) } else { Vec::new() };
     ahead.iter().zip(ahead.iter().skip(1)).any(|((_, (step, params)), (_, (next, next_params)))| {
         solidcraft_engine::batch_params::moves_together((step.as_str(), params), (next.as_str(), next_params))
     })
@@ -2186,7 +2253,7 @@ impl SolveApp {
             let job = ControlJob {
                 label: label(self, "ui.render"),
                 req,
-                work: Work::Answer { inspection: None, writes_file },
+                work: Work::Answer { inspection: None, writes_file, file_copy_uid: None },
                 done,
                 started: crate::now_ms(),
                 steps: None,
@@ -2316,7 +2383,7 @@ impl SolveApp {
         let own = (id == "document.inspect").then(|| (s.undo.len(), s.redo.len(), s.path.clone()));
         let inspection = (id == "plugin.inspect").then(|| (self.session.uid, next_plugin_inspection()));
         #[cfg(test)]
-        let gate = inspection.and(self.apply_gate.clone());
+        let gate = self.apply_gate.clone().filter(|_| inspection.is_some() || id == "file.copy");
         let rx = spawn(scope, progress_of(&req.ticket), move || {
             #[cfg(test)]
             if let Some(gate) = gate {
@@ -2339,10 +2406,11 @@ impl SolveApp {
             Some(reply)
         });
         let Some(rx) = rx else { return Some(req) };
+        let file_copy_uid = (id == "file.copy").then_some(self.session.uid);
         let job = ControlJob {
             label: label(self, id),
             req,
-            work: Work::Answer { inspection, writes_file },
+            work: Work::Answer { inspection, writes_file, file_copy_uid },
             done: rx,
             started: crate::now_ms(),
             steps: None,
@@ -2379,7 +2447,7 @@ impl SolveApp {
         let job = ControlJob {
             label: label(self, &first),
             req,
-            work: Work::Answer { inspection: None, writes_file: false },
+            work: Work::Answer { inspection: None, writes_file: false, file_copy_uid: None },
             done: rx,
             started: crate::now_ms(),
             steps: None,
@@ -3141,6 +3209,7 @@ impl SolveApp {
                 }
             }
         }
+        let control_copy_uids: Vec<u64> = self.control_answering.iter().filter_map(file_copy_uid).collect();
         let (open_documents, shown_document_id, open_paths) = self.snapshot_background_docs();
         let viewport_dark = self.viewport_dark();
         let show_grid = self.ui.show_grid;
@@ -3200,6 +3269,15 @@ impl SolveApp {
                     // A request cancelled while it waited is answered now: it does not wait for an
                     // answering place or for the checks.
                     check_idle_release |= answer_cancelled_fronts(&mut slot.jobs.chat_jobs.held);
+                    if slot.jobs.chat_jobs.held.front().is_some_and(|r| {
+                        waits_for_a_file_copy(
+                            r,
+                            slot.session.uid,
+                            control_copy_uids.iter().copied().chain(slot.jobs.chat_jobs.answering.iter().filter_map(file_copy_uid)),
+                        )
+                    }) {
+                        break;
+                    }
                     if apply_off_thread.is_some()
                         && slot.jobs.chat_jobs.answering.len() >= MAX_ANSWERING
                         && slot.jobs.chat_jobs.held.front().is_some_and(|r| {
@@ -3552,7 +3630,7 @@ fn answer_on_a_copy_for(
     let own = (id == "document.inspect").then(|| (s.undo.len(), s.redo.len(), s.path.clone()));
     let inspection = (id == "plugin.inspect").then(|| (slot.session.uid, next_plugin_inspection()));
     #[cfg(test)]
-    let gate = inspection.and(apply_gate.clone());
+    let gate = apply_gate.clone().filter(|_| inspection.is_some() || id == "file.copy");
     let rx = spawn(scope, progress_of(&req.ticket), move || {
         #[cfg(test)]
         if let Some(gate) = gate {
@@ -3575,10 +3653,11 @@ fn answer_on_a_copy_for(
         Some(reply)
     });
     let Some(rx) = rx else { return Some(req) };
+    let file_copy_uid = (id == "file.copy").then_some(slot.session.uid);
     let job = ControlJob {
         label: label_for(&bg.preferences.language, id),
         req,
-        work: Work::Answer { inspection, writes_file },
+        work: Work::Answer { inspection, writes_file, file_copy_uid },
         done: rx,
         started: crate::now_ms(),
         steps: None,
@@ -3650,7 +3729,7 @@ fn answer_batch_on_a_copy_for(
     let job = ControlJob {
         label: label_for(&bg.preferences.language, &first),
         req,
-        work: Work::Answer { inspection: None, writes_file: false },
+        work: Work::Answer { inspection: None, writes_file: false, file_copy_uid: None },
         done,
         started: crate::now_ms(),
         steps: None,
@@ -3893,7 +3972,14 @@ fn offload_background_chat_control(
             return Some(req);
         };
         let label = label_for(&bg.preferences.language, "ui.render");
-        let job = ControlJob { label, req, work: Work::Answer { inspection: None, writes_file }, done, started: crate::now_ms(), steps: None };
+        let job = ControlJob {
+            label,
+            req,
+            work: Work::Answer { inspection: None, writes_file, file_copy_uid: None },
+            done,
+            started: crate::now_ms(),
+            steps: None,
+        };
         match within_wait_duration(apply_off_thread, &job.done) {
             Some(reply) => answered_on(&mut slot.session, bg.inspection_versions, bg.preferences, job, reply),
             None => {
@@ -4145,7 +4231,7 @@ mod tests {
         let (_worker, done) = std::sync::mpsc::channel();
         h.app.control_job = Some(ControlJob {
             req,
-            work: Work::Answer { inspection: None, writes_file: false },
+            work: Work::Answer { inspection: None, writes_file: false, file_copy_uid: None },
             done,
             started: 0.0,
             label: String::new(),
@@ -4177,7 +4263,7 @@ mod tests {
         let (_worker, done) = std::sync::mpsc::channel();
         h.app.control_job = Some(ControlJob {
             req,
-            work: Work::Answer { inspection: None, writes_file: false },
+            work: Work::Answer { inspection: None, writes_file: false, file_copy_uid: None },
             done,
             started: 0.0,
             label: String::new(),
@@ -4549,7 +4635,7 @@ mod tests {
             h.app.control_answering.push(ControlJob {
                 label: String::new(),
                 req: dummy_req,
-                work: Work::Answer { inspection: None, writes_file: false },
+                work: Work::Answer { inspection: None, writes_file: false, file_copy_uid: None },
                 done,
                 started: 0.0,
                 steps: None,
@@ -4613,7 +4699,7 @@ mod tests {
             h.app.control_answering.push(ControlJob {
                 label: String::new(),
                 req: dummy_req,
-                work: Work::Answer { inspection: None, writes_file: false },
+                work: Work::Answer { inspection: None, writes_file: false, file_copy_uid: None },
                 done,
                 started: 0.0,
                 steps: None,
@@ -5863,6 +5949,95 @@ mod tests {
         let error = plugin_run_error(stale.into());
         assert_eq!(error.stale, Some((token.clone(), token)));
         assert!(plugin_run_error(solidcraft_engine::EngineError::Other("trap".into())).stale.is_none());
+    }
+
+    /// #33320: `discarded_batch` stays coherent with `coalesce_edits`: a dry-run batch with
+    /// `coalesce_edits: true` and a mixed deferrable run (`parameters.change` + `timeline.edit` /
+    /// `timeline.delete`) stays on the window path (`None`), while without `coalesce_edits` a
+    /// non-consecutive edit pair still runs on a copy (`Some`).
+    #[test]
+    fn discarded_batch_stays_on_window_when_coalesce_edits_defers_mixed_run() {
+        let mut h = crate::scenario::Harness::new();
+        h.call("engine.execute", json!({"command": "parameters.add", "params": {"name": "w", "expression": "10 mm"}}));
+        let box_id =
+            h.call("engine.execute", json!({"command": "solid.box", "params": {"length": "w", "width": 10, "height": 10}}))["result"]["feature"]
+                .as_u64()
+                .unwrap();
+        let mixed = json!([
+            {"command": "parameters.change", "params": {"name": "w", "expression": "20 mm"}},
+            {"command": "timeline.edit", "params": {"feature": box_id, "set": {"height": "15"}}},
+        ]);
+        let (req_coalesced, _) = ControlRequest::new("engine.batch", json!({"commands": mixed, "discard": true, "coalesce_edits": true}));
+        assert!(discarded_batch(&h.app.session, &req_coalesced).is_none(), "mixed run deferred by coalesce_edits:true must stay on the window path");
+        let (req_default, _) = ControlRequest::new("engine.batch", json!({"commands": mixed, "discard": true}));
+        assert!(
+            discarded_batch(&h.app.session, &req_default).is_some(),
+            "default (coalesce_edits:false) does not defer param+edit and still runs on a copy"
+        );
+        let no_run = json!([
+            {"command": "parameters.change", "params": {"name": "w", "expression": "20 mm"}},
+            {"command": "inspect.measure", "params": {}},
+        ]);
+        let (req_no_run, _) = ControlRequest::new("engine.batch", json!({"commands": no_run, "discard": true, "coalesce_edits": true}));
+        assert!(
+            discarded_batch(&h.app.session, &req_no_run).is_some(),
+            "coalesce_edits:true with no consecutive deferrable edits still runs on a copy"
+        );
+    }
+
+    /// #33320 (4946634048): `Ahead` keeps each step's original position from `batch_ahead` so
+    /// skipping a read-only step (`parameters.list` or `select.clear`) never coalesces edits
+    /// across it; when the window runs the batch it reuses every intermediate state (`recomputed: 0`).
+    #[test]
+    fn ahead_evaluation_does_not_coalesce_across_skipped_steps() {
+        for use_coalesce_edits in [true, false] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+            h.app.preferences.agent_off_thread = true;
+            h.app.run("parameters.add", json!({"name": "w", "expression": "10 mm"})).unwrap();
+            h.app.run("solid.box", json!({"length": "w", "width": 10, "height": 10, "body_name": "B1"})).unwrap();
+            // Both edits are on the same box: the state between them is only in the cache when the
+            // copy evaluated it.
+            let b1 = h.app.session.doc.features[0].id;
+
+            let request = if use_coalesce_edits {
+                json!({
+                    "coalesce_edits": true,
+                    "commands": [
+                        {"command": "parameters.change", "params": {"name": "w", "expression": "24 mm"}},
+                        {"command": "parameters.list", "params": {}},
+                        {"command": "timeline.edit", "params": {"feature": b1, "set": {"height": "14"}}},
+                    ]
+                })
+            } else {
+                json!({
+                    "commands": [
+                        {"command": "timeline.edit", "params": {"feature": b1, "set": {"height": "14"}}},
+                        {"command": "select.clear", "params": {}},
+                        {"command": "timeline.edit", "params": {"feature": b1, "set": {"height": "20"}}},
+                    ]
+                })
+            };
+
+            let (left, reply) = offload(&mut h, &request);
+            assert!(left.is_none(), "coalesce_edits={use_coalesce_edits}: batch leaves the window thread");
+            worker_done(&mut h.app);
+            h.app.poll_control_jobs(&h.ctx);
+            let beside = reply.try_recv().expect("answered once evaluation ahead finishes");
+            assert_eq!(beside["result"]["completed"], 3, "coalesce_edits={use_coalesce_edits}: {beside}");
+            for idx in [0usize, 2usize] {
+                let res = &beside["result"]["results"][idx];
+                assert_eq!(
+                    res["recomputed"], 0,
+                    "coalesce_edits={use_coalesce_edits}: step {idx} must be satisfied from Ahead cache without recomputing on window: {res}"
+                );
+                assert!(
+                    res["restored"].as_u64().unwrap_or(0) >= 1,
+                    "coalesce_edits={use_coalesce_edits}: step {idx} must restore cached features: {res}"
+                );
+            }
+        }
     }
 
     /// Kept measurements (#39287) a batch lists are measured on the copy that answers it ahead, not
