@@ -2434,13 +2434,15 @@ impl OffsetExecutive {
     pub(super) fn split_edges_at_step_corners(
         &mut self,
         kernel: &mut Kernel,
+        original: &Brep,
         gap_ends: &[Point3],
         notifications: &mut OffsetNotifications<'_>,
     ) -> Result<()> {
         let mut b = self
             .take_offset_brep()
             .ok_or_else(|| null("no offset B-rep"))?;
-        let r = self.split_edges_at_step_corners_in(kernel, &mut b, gap_ends, notifications);
+        let r =
+            self.split_edges_at_step_corners_in(kernel, original, &mut b, gap_ends, notifications);
         self.set_offset_brep(b);
         r
     }
@@ -2448,6 +2450,7 @@ impl OffsetExecutive {
     fn split_edges_at_step_corners_in(
         &mut self,
         kernel: &mut Kernel,
+        original: &Brep,
         b: &mut Brep,
         gap_ends: &[Point3],
         notifications: &mut OffsetNotifications<'_>,
@@ -2518,6 +2521,15 @@ impl OffsetExecutive {
                         },
                         Site::point(p),
                     ));
+                }
+                // The old uses now belong to just one piece. Restoring their
+                // source would give that piece the whole edge's interval again.
+                for &u in &b.edge(e)?.edgeuses {
+                    for source in self.edgeuse_to_edgeuses.firsts(u) {
+                        if let Some(orig_e) = eu::edge(original, source)? {
+                            self.unkeep_original_edge(original, orig_e)?;
+                        }
+                    }
                 }
             }
         }
@@ -5570,13 +5582,39 @@ mod tests {
             merge_identities: None,
         };
         let mut exec = OffsetExecutive::new(OffsetOperation::LocalOperation, -0.2, b.tolerance());
+        // Only one use on the copy needs to identify the stationary source.
+        // A skipped split keeps it whole. An interior split disqualifies every use.
+        let original = b.clone_for_trial().unwrap();
+        let uses = edge::edgeuses(&original, e, None, None).unwrap();
+        exec.kept_edges.insert(e);
+        exec.kept_edgeuses.extend(uses.iter().copied());
+        exec.relate_edgeuses(uses[1], uses[1]);
         exec.split_edges_at_step_corners_in(
             &mut kernel,
+            &original,
             &mut b,
-            &[near_end, inner],
+            &[near_end],
             &mut notifications,
         )
         .unwrap();
+        assert!(exec.kept_edges.contains(&e));
+        assert!(uses.iter().all(|&u| exec.keeps_edgeuse(u)));
+
+        exec.split_edges_at_step_corners_in(
+            &mut kernel,
+            &original,
+            &mut b,
+            &[inner],
+            &mut notifications,
+        )
+        .unwrap();
+        assert!(!exec.kept_edges.contains(&e));
+        assert!(uses.iter().all(|&u| !exec.keeps_edgeuse(u)));
+        let piece = edge::interval(&b, e).unwrap();
+        assert_ne!(piece, edge::interval(&original, e).unwrap());
+        exec.restore_kept_edges_in(&mut kernel, &original, &mut b, &mut notifications)
+            .unwrap();
+        assert_eq!(edge::interval(&b, e).unwrap(), piece);
         assert_eq!(bp1::edges(&b, None).unwrap().len(), edges.len() + 1);
         assert!(bp1::vertices(&b, None)
             .unwrap()
