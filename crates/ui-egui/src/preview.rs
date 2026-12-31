@@ -1242,6 +1242,9 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
             "solid.extrude" => &["distance", "distance2", "to_offset", "to_offset2"],
             "solid.offset_face" => &["distance"],
             "solid.transform_face" => &["translate", "angle"],
+            // A component moved until contact: a drag shows each stop found while the next is
+            // looked for, and a distance typed over stops the search for the one before.
+            "occurrence.move" => &["translate"],
             // Each size change can show its result while the next computes. A side
             // swap has its own setup, so the previous side's result is discarded.
             "solid.fillet" => &["radius", "radius2", "mid", "distance", "distance2"],
@@ -2649,6 +2652,12 @@ pub(crate) fn build_plugin_run(p: &solidcraft_engine::Preview, c: Colors) -> Bui
     build_as(&p.before, &p.after, c, None, &new_body_looks(p))
 }
 
+/// [`build`], with the body `lit` in the selected colour: the part of a moved component that
+/// limits the move, beside the body that stops it, which the view lights where it stands.
+pub(crate) fn build_lit(before: &ModelState, after: &ModelState, c: Colors, lit: &str) -> Built {
+    build_as(before, after, c, None, &HashMap::from([(lit.to_string(), c.selected)]))
+}
+
 /// [`build`], or as a combine shows its result: in the selected colour (with any piece a cut or
 /// intersect splits off its target), never tinted, and nothing drawn through the bodies. A join
 /// shows the joined body alone; a cut, its tools whole as red ghosts (a kept tool too, the
@@ -3296,18 +3305,9 @@ impl SurfaceIndex {
         cell.iter().filter_map(|i| self.tris.get(*i as usize)).any(|[a, b, c]| {
             #[cfg(test)]
             TRIANGLES_MEASURED.with(|n| n.set(n.get() + 1));
-            point_triangle_dist(p, *a, *b, *c) < self.tol
+            cad_geom::simplify::closest_on_triangle(p, *a, *b, *c).dist(p) < self.tol
         })
     }
-}
-
-pub fn point_triangle_dist(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> f64 {
-    let n = (b - a).cross(c - a);
-    let Some(nn) = n.normalized() else { return f64::INFINITY };
-    let h = (p - a).dot(nn);
-    let q = p - nn * h;
-    let inside = [(a, b), (b, c), (c, a)].iter().all(|(u, v)| (*v - *u).cross(q - *u).dot(n) >= -1e-12);
-    if inside { h.abs() } else { [(a, b), (b, c), (c, a)].iter().map(|(u, v)| p.dist_to_segment(*u, *v)).fold(f64::INFINITY, f64::min) }
 }
 
 /// The same computed sketch preview is drawn over both native GPU and CPU viewports.
@@ -5022,7 +5022,7 @@ mod tests {
     fn brute_force_on_surface(m: &Mesh, p: Vec3) -> bool {
         let bb = m.bounds();
         let tol = (bb.diagonal() * 2e-3).max(1e-4);
-        m.triangles.iter().filter_map(|t| m.tri(t)).any(|[a, b, c]| point_triangle_dist(p, a, b, c) < tol)
+        m.triangles.iter().filter_map(|t| m.tri(t)).any(|[a, b, c]| cad_geom::simplify::closest_on_triangle(p, a, b, c).dist(p) < tol)
     }
 
     /// A flat sheet of `n × n` squares, two triangles and one face each, lifted by `z`.
