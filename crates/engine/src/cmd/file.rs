@@ -2002,7 +2002,7 @@ fn add_feature_check_warnings(
 /// kept for that file (#38967), and what follows the healed parts (joints, mirrored occurrences)
 /// is placed by the refresh that ends the open. A check that evaluation starts is waited for too, as
 /// [`add_import_check_warnings`] does.
-fn settle_opened_imports(opened: &mut Session, stop: &solidcraft_kernel::Stop) -> bool {
+pub(super) fn settle_opened_imports(opened: &mut Session, stop: &solidcraft_kernel::Stop) -> bool {
     loop {
         let running: Vec<_> = opened.model.running_import_checks().map(|(_, checks)| checks).collect();
         let ended = running.iter().all(|checks| {
