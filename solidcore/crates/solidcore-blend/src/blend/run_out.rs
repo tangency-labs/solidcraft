@@ -1434,7 +1434,8 @@ fn whole_face_picked(b: &Brep, wedges: &[StraightWedge], edges: &[EdgeId]) -> Re
 }
 
 /// A round of [`plan_overlapping_rounds`]: its edge's length and ends, how
-/// far its rails lie from the edge, and whether it runs off an end face.
+/// far its rails lie from the edge, and whether it runs off an end face by
+/// more than a taken-up edge's length may be off.
 struct CornerRound {
     length: f64,
     vertices: [VertexId; 2],
@@ -1537,7 +1538,7 @@ pub fn plan_overlapping_rounds(
         for v in w.vertices {
             ends.entry(v).or_default().push(idx);
         }
-        let Some(missed) = ends_square(k, b, w, p.reach, [tolerance, zone])? else {
+        let Some(missed) = ends_square(k, b, w, p.reach, [tolerance, zone, within])? else {
             return Ok(None);
         };
         rounds.push((w, p.reach, missed, r));
@@ -1548,7 +1549,7 @@ pub fn plan_overlapping_rounds(
             length: (w.end - w.start).length(),
             vertices: w.vertices,
             reach,
-            missed,
+            missed: missed == EndMiss::Off,
             radius,
         })
         .collect();
@@ -1560,6 +1561,18 @@ pub fn plan_overlapping_rounds(
             })
         })
         .map(|(&v, _)| v)
+        .collect();
+    // A round that ends on a pick it takes up does not run off the face there.
+    let rounds: Vec<_> = rounds
+        .into_iter()
+        .map(|(w, reach, missed, r)| {
+            let missed = match missed {
+                EndMiss::Held => false,
+                EndMiss::Barely => !w.vertices.iter().any(|v| smooth.contains(v)),
+                EndMiss::Off => true,
+            };
+            (w, reach, missed, r)
+        })
         .collect();
     // A common ball must be clipped as a sphere, even when it extends
     // beyond an end face. Intersecting cylinders would leave a sharp tip.
@@ -4843,8 +4856,8 @@ fn between_square_ends(
         if depth.is_nan() || depth <= zone || p.reach <= zone {
             return Ok(None);
         }
-        match ends_square(k, b, &w, p.reach, [tolerance, zone])? {
-            Some(misses) => missed |= misses,
+        match ends_square(k, b, &w, p.reach, [tolerance, zone, zone])? {
+            Some(misses) => missed |= misses != EndMiss::Held,
             None => return Ok(None),
         }
         if !band_on_its_faces(k, b, &w, p.reach, tolerance, &[])? {
@@ -4865,9 +4878,20 @@ fn between_square_ends(
     Ok(Some((plans, missed)))
 }
 
+/// Whether the faces at an edge's ends hold the contact points of its blend ([`ends_square`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EndMiss {
+    /// They hold each of them.
+    Held,
+    /// They miss one, each by less than `within`.
+    Barely,
+    /// They miss one by more.
+    Off,
+}
+
 /// Whether every face at `w`'s ends but its own two is flat and square to it, to the tolerance
 /// over the blend's `reach`, and then whether at either end such faces miss a contact point,
-/// `reach` in from the edge along one of its faces. `None` where a face there is not so, or where
+/// `reach` in from the edge along one of its faces, and if so by more than `within`. `None` where a face there is not so, or where
 /// such a point lies off those faces by less than `zone`: the face's side then runs a hair from
 /// the round's, and the strip between them is too thin to hold. `None` too where a face that turns
 /// towards a concave edge, a wall across its end, misses such a point: the blend goes on past it.
@@ -4879,9 +4903,9 @@ fn ends_square(
     b: &mut Brep,
     w: &StraightWedge,
     reach: f64,
-    [tolerance, zone]: [f64; 2],
-) -> Result<Option<bool>> {
-    let mut missed = false;
+    [tolerance, zone, within]: [f64; 3],
+) -> Result<Option<EndMiss>> {
+    let mut missed = EndMiss::Held;
     let ways_out = [w.along * -1.0, w.along];
     for ((v, at), way_out) in w.vertices.into_iter().zip([w.start, w.end]).zip(ways_out) {
         let mut ends = vertex::faces(b, v)?;
@@ -4902,16 +4926,23 @@ fn ends_square(
             }
         }
         for into in w.into {
-            let (mut held, mut near) = (false, false);
+            let (mut held, mut near, mut barely) = (false, false, false);
             for &f in &ends {
                 let contact = at + into * reach;
                 held = held || point_on_face(k, b, f, contact, tolerance)?.is_some();
                 near = near || point_on_face(k, b, f, contact, zone)?.is_some();
+                barely = barely || point_on_face(k, b, f, contact, within)?.is_some();
             }
             if (near || walled) && !held {
                 return Ok(None);
             }
-            missed |= !held;
+            if !held && missed != EndMiss::Off {
+                missed = if barely {
+                    EndMiss::Barely
+                } else {
+                    EndMiss::Off
+                };
+            }
         }
     }
     Ok(Some(missed))
