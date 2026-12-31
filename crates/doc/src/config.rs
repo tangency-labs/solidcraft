@@ -44,6 +44,8 @@ pub enum Column {
     FaceAppearance(ConfigFaceTarget),
     /// Every feature and joint in a timeline folder and its nested folders (by folder id).
     SuppressFolder(ObjectId),
+    /// A weld's suppression (by weld id, #24180 W36): whether the row builds its bead.
+    SuppressWeld(u64),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -214,12 +216,55 @@ impl Document {
         self.assembly.joints.iter_mut().find(|joint| joint.id == id)
     }
 
+    /// Maintain columns and row cell alignment when welds are deleted (#24180 W36).
+    pub fn remove_configuration_welds(&mut self, ids: &[u64]) {
+        self.remove_configuration_columns(|c| matches!(c, Column::SuppressWeld(id) if ids.contains(id)));
+    }
+
     /// Maintain columns and row cell alignment when joints are deleted.
     pub fn remove_configuration_joints(&mut self, ids: &[u64]) {
-        if ids.is_empty() {
-            return;
+        self.remove_configuration_columns(|c| matches!(c, Column::SuppressJoint(id) if ids.contains(id)));
+    }
+
+    /// Takes out what the table keeps for `inputs`, the names of feature inputs an edit took away, as deleting
+    /// their feature does: their columns, and the rules that name one. Says what went, and which cells still read
+    /// one; `None` when the table has nothing to do with them.
+    pub fn remove_configuration_inputs(&mut self, inputs: &[String]) -> Option<String> {
+        let rule_reads = |rule: &ConfigRule| rule.parameter_references().iter().any(|name| inputs.contains(name));
+        let mut went = Vec::new();
+        let mut readers = Vec::new();
+        for (i, column) in self.configs.columns.iter().enumerate() {
+            let Column::Param(target) = column else { continue };
+            let key = self.config_key(column);
+            if inputs.contains(target) {
+                went.push(format!("the column `{key}`"));
+                continue;
+            }
+            for row in &self.configs.rows {
+                let reads = match row.cells.get(i) {
+                    Some(cell) if self.text_param(target).is_none() => crate::expr::references(cell),
+                    Some(cell) if self.builds_text(cell) => crate::text_params::references(cell),
+                    _ => Vec::new(),
+                };
+                if reads.iter().any(|name| inputs.contains(name)) {
+                    readers.push(format!("`{key}` of `{}`", row.name));
+                }
+            }
         }
-        let keep: Vec<bool> = self.configs.columns.iter().map(|c| !matches!(c, Column::SuppressJoint(id) if ids.contains(id))).collect();
+        went.extend(self.configs.rules.iter().filter(|rule| rule_reads(rule)).map(|rule| format!("the rule `{}`", rule.name)));
+        self.configs.rules.retain(|rule| !rule_reads(rule));
+        self.remove_configuration_columns(|c| matches!(c, Column::Param(name) if inputs.contains(name)));
+        let went = (!went.is_empty())
+            .then(|| format!("this edit takes an input away, so the configuration table no longer has {} (Undo brings it back)", went.join(", ")));
+        let readers = (!readers.is_empty()).then(|| {
+            format!("a cell of the configuration table still reads an input that is gone, so its row can't be activated: {}", readers.join(", "))
+        });
+        went.into_iter().chain(readers).reduce(|a, b| format!("{a}. {b}"))
+    }
+
+    /// Removes the columns `gone` picks and their cells from every row.
+    fn remove_configuration_columns(&mut self, gone: impl Fn(&Column) -> bool) {
+        let keep: Vec<bool> = self.configs.columns.iter().map(|c| !gone(c)).collect();
         if !keep.contains(&false) {
             return;
         }
@@ -325,9 +370,17 @@ impl Document {
         Ok((name != DEFAULT_MATERIAL).then_some(name))
     }
 
-    /// Freeze design-unit-sensitive configuration literals when changing display units.
-    /// Explicit units and nonliteral expressions retain their source text.
-    pub fn preserve_configuration_units(&mut self, previous_unit: &str, kept_parameters: &[String]) {
+    /// Freeze design-unit-sensitive configuration lengths when changing display units: a bare
+    /// number names `previous_unit`, and `with_unit` writes it into a sum (`100/2`, `w + 1`). Where
+    /// it gives `None` the text stays: it reads the same in every unit, or has no place for the
+    /// unit (`max(w, 1)`). It is given the parameter values of the cell's own row, its rules
+    /// applied, not those the design has now; a row that can't be applied gives none.
+    pub fn preserve_configuration_units(
+        &mut self,
+        previous_unit: &str,
+        kept_parameters: &[String],
+        with_unit: &dyn Fn(&str, &BTreeMap<String, crate::expr::Value>) -> Option<String>,
+    ) {
         let feature_lengths: std::collections::BTreeSet<String> = self
             .features
             .iter()
@@ -342,11 +395,44 @@ impl Document {
             .collect();
         let kept: std::collections::BTreeSet<String> = kept_parameters.iter().cloned().collect();
         let lengths: std::collections::BTreeSet<&String> = feature_lengths.iter().chain(&kept).collect();
-        for row in &mut self.configs.rows {
+        let mut sums: Vec<(usize, usize)> = Vec::new();
+        for (r, row) in self.configs.rows.iter_mut().enumerate() {
             let row = std::sync::Arc::make_mut(row);
-            for (column, cell) in self.configs.columns.iter().zip(&mut row.cells) {
-                if matches!(column,Column::Param(name) if lengths.contains(name)) && crate::expr::is_bare_number(cell) {
+            for (c, (column, cell)) in self.configs.columns.iter().zip(&mut row.cells).enumerate() {
+                if !matches!(column,Column::Param(name) if lengths.contains(name)) {
+                    continue;
+                }
+                if crate::expr::is_bare_number(cell) {
                     *cell = format!("{} {previous_unit}", cell.trim());
+                } else if !crate::expr::is_literal(cell) {
+                    sums.push((r, c));
+                }
+            }
+        }
+        if !sums.is_empty() {
+            // Each row as it reads before the change of units.
+            let mut before = self.clone();
+            before.units = previous_unit.to_string();
+            let mut values: Option<(usize, BTreeMap<String, crate::expr::Value>)> = None;
+            for (r, c) in sums {
+                let Some(row) = before.configs.rows.get(r) else { continue };
+                let Some(cell) = row.cells.get(c) else { continue };
+                // A cell that names no parameter (`100/2`) needs no values.
+                let none = BTreeMap::new();
+                let read = if crate::expr::references(cell).is_empty() {
+                    &none
+                } else {
+                    if values.as_ref().is_none_or(|(of, _)| *of != r) {
+                        let mut applied = before.clone();
+                        let read = applied.apply_configuration(row.id).map(|()| applied.param_values().0);
+                        values = Some((r, read.unwrap_or_default()));
+                    }
+                    values.as_ref().map_or(&none, |(_, values)| values)
+                };
+                if let Some(written) = with_unit(cell, read)
+                    && let Some(target) = self.configs.rows.get_mut(r).and_then(|row| std::sync::Arc::make_mut(row).cells.get_mut(c))
+                {
+                    *target = written;
                 }
             }
         }
@@ -374,6 +460,7 @@ impl Document {
                 self.occurrences.iter().find(|o| o.id == *id).map(|_| self.configs.suppressed_occurrences.contains(id).to_string())
             }
             Column::SuppressJoint(id) => self.joint(*id).map(|j| j.suppressed.to_string()),
+            Column::SuppressWeld(id) => self.welds.iter().find(|w| w.id == *id).map(|w| w.suppressed.to_string()),
             Column::Material(body) => Some(self.materials.get(body).cloned().unwrap_or_else(|| DEFAULT_MATERIAL.into())),
             Column::Appearance(body) => Some(self.appearances.bodies.get(body).and_then(|look| serde_json::to_string(look).ok()).unwrap_or_default()),
             Column::ComponentAppearance(id) => {
@@ -412,6 +499,14 @@ impl Document {
                     .map_or_else(|| id.to_string(), |j| j.name.clone());
                 format!("suppress_joint:{key}")
             }
+            // A weld by its label, else W<number>: both are unique among the design's welds.
+            Column::SuppressWeld(id) => format!(
+                "suppress_weld:{}",
+                self.welds
+                    .iter()
+                    .find(|w| w.id == *id)
+                    .map_or_else(|| id.to_string(), |w| w.label.clone().unwrap_or_else(|| format!("W{}", w.number)))
+            ),
             Column::Material(body) => format!("material:{body}"),
             Column::Appearance(body) => format!("appearance:{body}"),
             Column::ComponentAppearance(id) => format!("component_appearance:{id}"),
@@ -478,6 +573,11 @@ impl Document {
                 _ => None,
             })
             .collect();
+        if let Some((name, _)) = changes.iter().find(|(name, _)| !next.has_parameter(name)) {
+            return Err(DocError::Invalid(format!(
+                "configuration `{row}`: the column `param:{name}` sets `{name}`, which the design has no more: delete that column"
+            )));
+        }
         next.change_params_atomic(&changes).map_err(|e| DocError::Invalid(format!("configuration `{row}`: {e}")))?;
         for (c, v) in self.configs.columns.iter().zip(&r.cells) {
             if v.len() > 4096 {
@@ -504,6 +604,11 @@ impl Document {
                     let on = suppression_cell(v)?;
                     let j = next.joint_mut(*id).ok_or_else(|| DocError::Unknown(format!("configuration `{row}`: joint {id} is gone")))?;
                     j.suppressed = on;
+                }
+                Column::SuppressWeld(id) => {
+                    let on = suppression_cell(v)?;
+                    let weld = next.welds.iter_mut().find(|w| w.id == *id);
+                    weld.ok_or_else(|| DocError::Unknown(format!("configuration `{row}`: weld {id} is gone")))?.suppressed = on;
                 }
                 Column::Material(body) => match self.material_cell(v)? {
                     Some(material) => {
@@ -831,6 +936,13 @@ impl Document {
                 Some(expected) => self.joint(*id).is_some_and(|j| expected.joint(*id).is_some_and(|exp| j.suppressed == exp.suppressed)),
                 None => suppression_cell(v).is_ok_and(|on| self.joint(*id).is_some_and(|j| j.suppressed == on)),
             },
+            Column::SuppressWeld(id) => {
+                let weld = |d: &Document| d.welds.iter().find(|w| w.id == *id).map(|w| w.suppressed);
+                match expected.as_ref() {
+                    Some(expected) => weld(self).is_some_and(|on| weld(expected) == Some(on)),
+                    None => suppression_cell(v).is_ok_and(|on| weld(self) == Some(on)),
+                }
+            }
             Column::SuppressFolder(id) => expected.as_ref().is_some_and(|expected| self.folder_matches(expected, *id)),
             Column::Param(name) if self.text_param(name).is_some() => self.text_param(name).is_some_and(|p| {
                 // Read as applying the row reads it: a text built from parameters, or a text as typed.
@@ -1060,7 +1172,9 @@ mod tests {
             base_exprs: Vec::new(),
             starts_at: None,
             constraint: None,
+            center_faces: false,
             dynamics: Vec::new(),
+            reverse: false,
         }
     }
 

@@ -65,7 +65,9 @@ use crate::nurbs::srf_basic::{Direction, Surface, WEIGHT_TOL};
 use crate::nurbs::srf_fit::interp_params;
 use crate::nurbs::srf_tool::p4::remove_knots_constrained;
 
-use super::p4::{adjust_deriv_srf, adjust_weight_scale, merge_knot_vectors, skin_sample_grid};
+use super::p4::{
+    adjust_deriv_srf, adjust_weight_scale, homogeneous_params, merge_knot_vectors, skin_sample_grid,
+};
 
 const OP: &str = "nurbs::srf_adv::p5::create_skin_srf_boundary_continuity";
 
@@ -138,6 +140,9 @@ pub struct SkinBoundaryOptions {
     pub ts: Option<Vec<f64>>,
     /// Knot vector of the skinning direction (upstream `kns`); computed when `None`.
     pub kns: Option<Vec<f64>>,
+    /// Not upstream: parameters computed as before #33625, from the distances between the
+    /// sections' homogeneous control points (no effect with `ts`).
+    pub homogeneous_spacing: bool,
 }
 
 impl Default for SkinBoundaryOptions {
@@ -153,6 +158,7 @@ impl Default for SkinBoundaryOptions {
             dir: Direction::U,
             ts: None,
             kns: None,
+            homogeneous_spacing: false,
         }
     }
 }
@@ -1264,12 +1270,14 @@ fn skin_boundary_fit(
     // Get parameters.
     let mut tl = vec![0.0; k + 1];
     if !has_rail && ts.is_none() {
-        let sampled = if input == SkinInput::Sections {
+        let sampled = if input == SkinInput::Sections && !opt.homogeneous_spacing {
             skin_sample_grid(cur)?
         } else {
             None
         };
-        if let Some(pts) = sampled {
+        if opt.homogeneous_spacing {
+            tl = homogeneous_params(cur)?;
+        } else if let Some(pts) = sampled {
             tl = interp_params(&pts, ParamMethod::ChordLength, DataDir::U)?;
         } else {
             let mut rw: Net = net(k, nc);

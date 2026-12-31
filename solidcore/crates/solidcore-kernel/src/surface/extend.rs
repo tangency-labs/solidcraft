@@ -54,7 +54,9 @@
 //!   extension is the ruled surface `S + s S_u` itself, in the homogeneous form `(H W + s
 //!   (H_u W - H W_u), W^2)` (`H`, `W` the side's homogeneous points and weight along it,
 //!   `H_u`, `W_u` their derivatives along the rows): its weight does not change along `s`,
-//!   so every row is straight and reaches any distance, C1 at the joint. It is of degree
+//!   so every row is straight and reaches any distance, C1 at the joint. Where `W` divides
+//!   `H_u W - H W_u` (the surface a ball rolls out at a corner, #42251) that is `(H + s D,
+//!   W)` with `D` the quotient, on the source's own net and of its degree. Elsewhere it is of degree
 //!   `2q` along the side, so the source is written in that form too, its homogeneous points
 //!   times `W`: the same surface and parameters, with [`Extended::source`] the rounding of
 //!   that product, not 0. Where that form has no B-spline (not clamped across the side, a
@@ -393,13 +395,8 @@ impl Surface {
             _ => how,
         };
         let fixed = side.at(dom);
-        let made = |source: &Local, product: bool, e: f64| -> Result<Option<Made>> {
-            let grown = if product {
-                Some(source.ruled_product(e)?).filter(Local::is_positive)
-            } else {
-                source.extended(how, e)?
-            };
-            let Some(grown) = grown else {
+        let measured = |grown: Option<Local>| -> Result<Option<Made>> {
+            let Some(grown) = grown.filter(Local::is_positive) else {
                 return Ok(None);
             };
             // a net that overflowed is no extension to measure: unproved, not refused
@@ -408,14 +405,12 @@ impl Surface {
             }
             let bound = grown.bound();
             let out = grown.surface(side)?;
-            if !knot_fixup_preserves(out.u_knots()) || !knot_fixup_preserves(out.v_knots()) {
+            let Some(made) = extension_surface(net, &out) else {
                 return Ok(Some((None, f64::INFINITY)));
-            }
-            Ok(Some((
-                Some(Surface::from(BSplineSurface::from_gw_nurb(&out))),
-                bound,
-            )))
+            };
+            Ok(Some((Some(Surface::from(made)), bound)))
         };
+        let made = |source: &Local, e: f64| measured(source.extended(how, e)?);
         // a length past the measure's leaf budget is no measurement, as a leaf not converged
         let across = |m: &Option<Surface>| match m
             .as_ref()
@@ -439,7 +434,7 @@ impl Surface {
                     -source.end()?
                 };
                 if fixed == end
-                    && below_least_step(&|e| made(source, false, e), &across, source, distance)?
+                    && below_least_step(&|e| made(source, e), &across, source, distance)?
                 {
                     return Ok(None);
                 }
@@ -468,13 +463,13 @@ impl Surface {
         // length across at the turn; where that is not proved, the ask goes on as before. A
         // distance below the side's resolution is no extension, as on every path.
         if how == Continuity::Natural {
-            let named = match turn_across(k, &source, at, side)? {
+            let named = match turn_across(k, net, &source, at, side)? {
                 Some(Turn::Closed) => Some(None),
                 Some(Turn::Across(lower, upper)) if distance > upper => Some(Some(lower)),
                 _ => None,
             };
             if let Some(named) = named {
-                if below_least_step(&|e| made(&source, false, e), &across, &source, distance)? {
+                if below_least_step(&|e| made(&source, e), &across, &source, distance)? {
                     return Ok(None);
                 }
                 return Err(SolidError::ExtendRefused {
@@ -484,15 +479,27 @@ impl Surface {
                 });
             }
         }
-        let solved = match solve(&|e| made(&source, false, e), &across, &source, distance) {
+        let solved = match solve(&|e| made(&source, e), &across, &source, distance, None) {
             // past the rows' reach: the ruled surface itself (#2878), or the refusal naming
             // the longer of the two forms' distances
             Err(SolidError::ExtendRefused {
                 refusal: ExtendRefusal::NotExact,
                 distance: named,
                 ..
-            }) if how == Continuity::Ruled && source.has_product_form() => {
-                match solve(&|e| made(&source, true, e), &across, &source, distance) {
+            }) if how == Continuity::Ruled => {
+                // on the source's own net where its weights divide out (#42251), else in the
+                // product form
+                let leg = source.ruled_leg()?;
+                if leg.is_none() && !source.has_product_form() {
+                    return Err(not_exact(named));
+                }
+                let ruled = |e: f64| {
+                    measured(Some(match &leg {
+                        Some(leg) => source.ruled_divided(leg, e)?,
+                        None => source.ruled_product(e)?,
+                    }))
+                };
+                match solve(&ruled, &across, &source, distance, None) {
                     Err(SolidError::ExtendRefused {
                         refusal: ExtendRefusal::NotExact,
                         distance: reached,
@@ -606,7 +613,10 @@ impl Surface {
         let SurfaceKind::BSpline(b) = self.kind() else {
             return Ok(None);
         };
-        let Some(Ok(source)) = b.gw_nurb().map(|net| Local::of(net, side)) else {
+        let Some(net) = b.gw_nurb() else {
+            return Ok(None);
+        };
+        let Ok(source) = Local::of(net, side) else {
             return Ok(None);
         };
         let end = if side.is_high() {
@@ -617,7 +627,7 @@ impl Surface {
         if side.at(dom) != end {
             return Ok(None);
         }
-        turn_across(k, &source, at, side)
+        turn_across(k, net, &source, at, side)
     }
 }
 
@@ -627,7 +637,13 @@ impl Surface {
 /// the extension there is not made or its length not measured to a converged enclosure. The
 /// probe's own failures are that too (it decides nothing the ask did not), but for a
 /// cancellation or an unported path.
-fn turn_across(k: &Kernel, source: &Local, at: &Extent2d, side: BoxSide) -> Result<Option<Turn>> {
+fn turn_across(
+    k: &Kernel,
+    net: &Net,
+    source: &Local,
+    at: &Extent2d,
+    side: BoxSide,
+) -> Result<Option<Turn>> {
     let probe = || -> Result<Option<Turn>> {
         let Some(e) = source.natural_turn()? else {
             return Ok(None);
@@ -642,11 +658,10 @@ fn turn_across(k: &Kernel, source: &Local, at: &Extent2d, side: BoxSide) -> Resu
             return Ok(None);
         }
         let out = grown.surface(side)?;
-        if !knot_fixup_preserves(out.u_knots()) || !knot_fixup_preserves(out.v_knots()) {
+        let Some(made) = extension_surface(net, &out) else {
             return Ok(None);
-        }
-        let a = Surface::from(BSplineSurface::from_gw_nurb(&out))
-            .length_across_side(k, at, side, REL)?;
+        };
+        let a = Surface::from(made).length_across_side(k, at, side, REL)?;
         let (lower, upper) = (a.enclosure.lower, a.enclosure.upper);
         Ok((a.converged && lower > 0.0 && upper.is_finite()).then_some(Turn::Across(lower, upper)))
     };
@@ -869,11 +884,15 @@ fn not_exact(distance: Option<f64>) -> SolidError {
 /// scaling stops there. A `d` that step is proved past is below the side's resolution
 /// ([`below_resolution`]): `None`, no extension. At that step a length not proved short of
 /// `d` otherwise meets it, with its own measured enclosure and bound.
+///
+/// `first` is the first ask, where the caller knows one near the answer; else the source's whole
+/// parameter range is made and measured for it.
 fn solve(
     made: &dyn Fn(f64) -> Result<Option<Made>>,
     across: &dyn Fn(&Option<Surface>) -> Result<Option<Across>>,
     source: &Local,
     d: f64,
+    first: Option<f64>,
 ) -> Result<Option<(Made, Across)>> {
     if below_least_step(made, across, source, d)? {
         return Ok(None);
@@ -881,17 +900,19 @@ fn solve(
     let least = source.least_step()?;
     // the first ask: the parameter range times d over the source's length across it
     let range = source.range()?;
-    let whole = made(range)?;
-    let mut ask = match &whole {
-        Some(s) => {
-            let l = across(&s.0)?.map_or(0.0, |b| b.enclosure.mid());
-            if l > 0.0 && l.is_finite() {
-                (range * d / l).max(least)
-            } else {
-                range
+    let mut ask = match first {
+        Some(e) => e.min(range).max(least),
+        None => match &made(range)? {
+            Some(s) => {
+                let l = across(&s.0)?.map_or(0.0, |b| b.enclosure.mid());
+                if l > 0.0 && l.is_finite() {
+                    (range * d / l).max(least)
+                } else {
+                    range
+                }
             }
-        }
-        None => range,
+            None => range,
+        },
     };
     // the longest ask below `e` found measured to the stop at its own length, by halving
     // (`made` and the measure at each), stopping early at one that reaches d: its ask, its
@@ -1280,6 +1301,43 @@ pub struct Local {
     across: Vec<f64>,
 }
 
+/// How much of `H_u W - H W_u`'s terms may be left once `W` is divided out of it and `W` still
+/// be taken to divide it ([`Local::ruled_leg`]): the rounding of a net made to a few ulps.
+const DIVIDES: f64 = 1.0e-11;
+
+/// The direction in which a side is continued by straight lines on its own net
+/// ([`Local::ruled_leg`]).
+struct RuledLeg {
+    /// The direction's homogeneous points, one a row, each of weight 0.
+    rows: Vec<[f64; 3]>,
+    /// A bound on how far each coordinate of the direction is from the exact one's, anywhere
+    /// along the side.
+    off: f64,
+}
+
+/// One row's end for [`Local::ruled_leg`], about a point of the side.
+struct End {
+    /// The row's last point.
+    at: H,
+    /// The derivative along the row there, and the size of the terms it is the difference of.
+    along: H,
+    along_size: H,
+    /// Bounds on how far the coordinates of `at` and `along` are from the exact ones for having
+    /// been moved to that point.
+    lost: H,
+    along_lost: H,
+}
+
+/// `h` about the point `centre` (whose weight is 0, so that `h` keeps its own): `H - c W`, and a
+/// bound on the rounding of each coordinate, half an ulp of the product and of the difference.
+fn about(h: &H, centre: &H) -> (H, H) {
+    let from = centre.map(|c| c * h[3]);
+    let moved = lin(1.0, *h, -1.0, from);
+    let lost = lin(1.0, moved.map(f64::abs), 1.0, from.map(f64::abs))
+        .map(|size| gamma(1) * size * (1.0 + gamma(4)));
+    (moved, [lost[0], lost[1], lost[2], 0.0])
+}
+
 fn op_err() -> SolidError {
     SolidError::port_invariant(OP, "an index past the net")
 }
@@ -1360,6 +1418,20 @@ impl Local {
 
     fn range(&self) -> Result<f64> {
         Ok(self.end()? - self.start()?)
+    }
+
+    /// The ask that goes `d` past the side at the speed the source's middle row leaves it with;
+    /// `None` where that row stands still there or the speed is no number.
+    fn ask_at_speed(&self, d: f64) -> Option<f64> {
+        let row = self.rows.get(self.rows.len() / 2)?;
+        let [.., before, end] = row.as_slice() else {
+            return None;
+        };
+        let at = |x: &H| Vec3::new(x[0] / x[3], x[1] / x[3], x[2] / x[3]);
+        let span = self.end().ok()? - self.before_end(0).ok()?;
+        let speed = self.p as f64 / span * (before[3] / end[3]) * at(end).distance(at(before));
+        let ask = d / speed;
+        (ask.is_finite() && ask > 0.0).then_some(ask)
     }
 
     /// The shortest extension the side's end knot `b` can carry (its last span `[c, b]`).
@@ -2132,6 +2204,157 @@ impl Local {
         Ok(out)
     }
 
+    /// Ruled past the rows' reach on the source's own net (#42251): the direction `D = (H_u W -
+    /// H W_u) / W` of the ruled surface `(H + s D, W)`, where the side's weight `W` divides that
+    /// product. `None` where it does not, or the curves across are not already in Bezier pieces
+    /// (then their quotients would not join on the source's knots).
+    ///
+    /// Each piece is a long division in Bernstein form, from both ends to the middle (`W > 0`,
+    /// so its end coefficients divide) and once more on what is left. What is left then, with
+    /// the rounding of finding it, bounds how far `W D` is from the product, so `D` from the
+    /// quotient by that over `W`'s least coefficient ([`RuledLeg::off`]).
+    ///
+    /// The product is the same about any point `c`, its points `H - c W`, so it is worked out
+    /// about a point of the side: far from the origin the terms of the derivative would cancel
+    /// and lose of the distance's size at each step. The one rounding of moving the points there
+    /// is carried through apart.
+    fn ruled_leg(&self) -> Result<Option<RuledLeg>> {
+        let q = self.q;
+        if !self.rational || q == 0 || 2 * q > MAX_DEGREE || !self.is_positive() {
+            return Ok(None);
+        }
+        let Ok(joints) = interior_knots(&self.across, q) else {
+            return Ok(None);
+        };
+        if joints.iter().any(|&(_, mult)| mult != q) {
+            return Ok(None);
+        }
+        let h = self.end()? - self.before_end(0)?;
+        #[allow(clippy::cast_precision_loss)]
+        let speed = self.p as f64 / h;
+        let &[x, y, z, w] = self
+            .rows
+            .get(self.rows.len() / 2)
+            .and_then(|row| row.last())
+            .ok_or_else(op_err)?;
+        let centre = [x / w, y / w, z / w, 0.0];
+        let mut ends = Vec::new();
+        for row in &self.rows {
+            let mut back = row.iter().rev();
+            let (Some(pn), Some(pn1)) = (back.next(), back.next()) else {
+                return Err(op_err());
+            };
+            let (pn, lost) = about(pn, &centre);
+            let (pn1, lost1) = about(pn1, &centre);
+            // the derivative, with the size of the terms it is the difference of
+            ends.push(End {
+                at: pn,
+                along: lin(speed, pn, -speed, pn1),
+                along_size: lin(speed, pn.map(f64::abs), speed, pn1.map(f64::abs)),
+                lost,
+                along_lost: lin(speed, lost, speed, lost1),
+            });
+        }
+        let pm = product_matrix(q, q)?;
+        // what is left of a coefficient: at most `q + 1` pairs of terms and two steps' `q + 1`
+        // more, each term of three roundings, and the derivative's four (its speed's two, a
+        // product and a difference)
+        let unit = gamma(4 * q + 12);
+        let mut leg = RuledLeg {
+            rows: vec![[0.0; 3]; ends.len()],
+            off: 0.0,
+        };
+        for (piece, first) in ends
+            .windows(q + 1)
+            .step_by(q)
+            .zip((0..ends.len()).step_by(q))
+        {
+            let least = piece.iter().fold(f64::INFINITY, |m, end| m.min(end.at[3]));
+            for axis in 0..3 {
+                // the product's coefficients, each with the size of its terms
+                let mut rest = Vec::new();
+                let mut moved = 0.0_f64;
+                for k in 0..=2 * q {
+                    let (mut sum, mut size, mut lost) = (0.0_f64, 0.0_f64, 0.0_f64);
+                    for i in k.saturating_sub(q)..=k.min(q) {
+                        let c = pm.get(k, i)?;
+                        let (Some(a), Some(b)) = (piece.get(i), piece.get(k - i)) else {
+                            return Err(op_err());
+                        };
+                        let of = |h: &H| h.get(axis).copied().ok_or_else(op_err);
+                        sum += c * of(&a.along)? * b.at[3] - c * of(&a.at)? * b.along[3];
+                        size += c.abs()
+                            * (of(&a.along_size)? * b.at[3] + of(&a.at)?.abs() * b.along_size[3]);
+                        lost += c.abs()
+                            * (of(&a.along_lost)? * b.at[3] + of(&a.lost)? * b.along_size[3]);
+                    }
+                    moved = moved.max(lost * (1.0 + unit));
+                    rest.push((sum, size));
+                }
+                let largest = rest.iter().fold(0.0_f64, |m, (_, size)| m.max(*size));
+                let mut quotient = vec![0.0_f64; q + 1];
+                for _ in 0..2 {
+                    let step = divided(&rest, piece, &pm, q)?;
+                    for (k, (left, size)) in rest.iter_mut().enumerate() {
+                        for i in k.saturating_sub(q)..=k.min(q) {
+                            let (Some(d), Some(end)) = (step.get(i), piece.get(k - i)) else {
+                                return Err(op_err());
+                            };
+                            let term = pm.get(k, i)? * d * end.at[3];
+                            *left -= term;
+                            *size += term.abs();
+                        }
+                    }
+                    for (total, d) in quotient.iter_mut().zip(step) {
+                        *total += d;
+                    }
+                }
+                // (the two steps' sum rounds once more, of the terms' size)
+                let off = rest
+                    .iter()
+                    .fold(0.0_f64, |m, (left, size)| m.max(left.abs() + unit * size));
+                if !(off + moved).is_finite() || off > DIVIDES * largest + moved {
+                    return Ok(None);
+                }
+                leg.off = leg.off.max((off + moved) / least * (1.0 + gamma(4)));
+                for (row, d) in leg.rows.iter_mut().skip(first).zip(quotient) {
+                    *row.get_mut(axis).ok_or_else(op_err)? = d;
+                }
+            }
+        }
+        Ok(Some(leg))
+    }
+
+    /// The source continued by the parameter `e` along `leg` ([`Self::ruled_leg`]): the points
+    /// `H_n + (i e / p) D`, every weight the row's end weight bit for bit. Its bound: `leg`'s,
+    /// carried out to `e`, and the points' rounding (`t`, a product and a sum).
+    fn ruled_divided(&self, leg: &RuledLeg, e: f64) -> Result<Self> {
+        let b = self.end()?;
+        #[allow(clippy::cast_precision_loss)]
+        let pf = self.p as f64;
+        let mut err = 0.0_f64;
+        let mut ext = Vec::new();
+        for (row, d) in self.rows.iter().zip(&leg.rows) {
+            let pn = *row.last().ok_or_else(op_err)?;
+            for (x, d) in pn.iter().zip(d) {
+                err = err.max(gamma(6) * (x.abs() + e * d.abs()));
+            }
+            let along = [d[0], d[1], d[2], 0.0];
+            ext.push(
+                (1..=self.p)
+                    .map(|i| {
+                        #[allow(clippy::cast_precision_loss)]
+                        let t = e * i as f64 / pf;
+                        lin(1.0, pn, t, along)
+                    })
+                    .collect(),
+            );
+        }
+        let mut out = self.joined(ext, &vec![b + e; self.p + 1])?;
+        out.err = self.err.max((err + e * leg.off) * (1.0 + gamma(4)));
+        Ok(out)
+    }
+
     /// Ruled past the reach of rows whose end weight ratios differ (#2878): the ruled surface
     /// `S + s S_u` past the joint, in the homogeneous form `(H W + s (H_u W - H W_u), W^2)`
     /// (module docs), and the source written in that form, its homogeneous points times `W`.
@@ -2407,6 +2630,50 @@ fn merge_scale(a: f64, end: f64) -> f64 {
     EFF_ZERO_PARAM.max(scaled_zero2(&a, &end))
 }
 
+/// The surface of `out`, an extension of `net`: `None` where one of its spans is one the knot
+/// fixup would merge or spread, unless `net` already carries so short a span of its own. A
+/// spline keeps such breaks as it was built with them, and its extension keeps them too, on
+/// its own knots (moving a knot without the control points makes another surface).
+fn extension_surface(net: &Net, out: &Net) -> Option<BSplineSurface> {
+    if knot_fixup_preserves(out.u_knots()) && knot_fixup_preserves(out.v_knots()) {
+        return Some(BSplineSurface::from_gw_nurb(out));
+    }
+    (knots_carried(net.u_knots(), out.u_knots()) && knots_carried(net.v_knots(), out.v_knots()))
+        .then(|| BSplineSurface::keeping_knots(out))
+}
+
+/// Whether the knots `out` of an extension can stand as they are: the fixup leaves them
+/// ([`knot_fixup_preserves`]), or `source` has a distinct span shorter than the fixup's scale
+/// and none of `out`'s is shorter than the shortest of those (a span of the source, or its
+/// mirror image, each within the rounding of its two ends).
+fn knots_carried(source: &[f64], out: &[f64]) -> bool {
+    if knot_fixup_preserves(out) {
+        return true;
+    }
+    let (Some((&a, &b)), Some((&first, &last))) = (
+        source.first().zip(source.last()),
+        out.first().zip(out.last()),
+    ) else {
+        return false;
+    };
+    let own = source
+        .windows(2)
+        .filter_map(|pair| match pair {
+            [x, y] if y > x => Some(y - x),
+            _ => None,
+        })
+        .fold(f64::INFINITY, f64::min);
+    if own >= merge_scale(a, b) {
+        return false;
+    }
+    let floor = own - 4.0 * f64::EPSILON * first.abs().max(last.abs());
+    out.iter().all(|knot| knot.is_finite())
+        && out.windows(2).all(|pair| match pair {
+            [x, y] => x.to_bits() == y.to_bits() || (y > x && y - x >= floor),
+            _ => false,
+        })
+}
+
 /// Every distinct span must survive both knot fixup passes at the scale of the final ends.
 /// The two tests use the same floating-point subtraction and scale as the fixup. Check the
 /// actual result knots, including any interior spans made by the extension.
@@ -2630,6 +2897,35 @@ fn times(a: &[H], w: &[f64], pm: &RealMatrix, q: usize) -> Result<Vec<H>> {
     Ok(out)
 }
 
+/// (#42251) The Bernstein coefficients of degree `q` that times the weights of `piece` give the
+/// first and the last coefficients of `rest` (of degree `2 q`, the sums; their sizes are not
+/// read): long division from each end to the middle; `pm` is the Bernstein [`product_matrix`] of
+/// `q` and `q`.
+fn divided(rest: &[(f64, f64)], piece: &[End], pm: &RealMatrix, q: usize) -> Result<Vec<f64>> {
+    let mut out = vec![0.0_f64; q + 1];
+    let low = q / 2;
+    // each coefficient with the one of `rest` it leads: `k` from the low end, `q + k` from the
+    // high end
+    let order = (0..=low)
+        .map(|k| (k, k, 0))
+        .chain((low + 1..=q).rev().map(|k| (k, q + k, q)));
+    for (k, at, end) in order {
+        let (Some(&(mut left, _)), Some(lead)) = (rest.get(at), piece.get(end)) else {
+            return Err(op_err());
+        };
+        let known = if end == 0 { 0..k } else { k + 1..q + 1 };
+        for i in known {
+            let (Some(d), Some(end)) = (out.get(i), piece.get(at - i)) else {
+                return Err(op_err());
+            };
+            left -= pm.get(at, i)? * d * end.at[3];
+        }
+        let slot = out.get_mut(k).ok_or_else(op_err)?;
+        *slot = left / (pm.get(at, k)? * lead.at[3]);
+    }
+    Ok(out)
+}
+
 /// (#2878) The knots across of [`times`]' result: the ends `2 q + 1` times, each interior
 /// knot `joints` gives `2 q` times, from the clamped `knots`.
 fn product_knots(knots: &[f64], joints: &[(f64, usize)], q: usize) -> Result<Vec<f64>> {
@@ -2691,8 +2987,10 @@ pub mod local_iso;
 mod measure;
 mod sides;
 mod uniform;
+mod zone;
+pub use analytic::{ConeForm, TorusForm};
 pub use sides::round_the_axis;
-pub use sides::{ExtendedSides, SideExtension};
+pub use sides::{AxisRun, ExtendedSides, SideExtension};
 
 #[cfg(any(test, feature = "test-support"))]
 #[allow(

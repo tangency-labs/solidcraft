@@ -10,6 +10,10 @@ pub enum AnalysisMode {
     /// `direction` (world; +Z stands them upright around the viewer), each white for `width` of
     /// its period (0.05 to 0.95; 0.5 is half white, half black).
     Zebra { stripes: f64, direction: Vec3, width: f64 },
+    /// Isophotes: `stripes` bands of equal angle between the surface and `light` (world, unit
+    /// length), half white and half black. They follow the normal alone, so they stay where they
+    /// are on the model as the view turns.
+    Isophotes { stripes: f64, light: Vec3 },
     /// Faces by draft angle (degrees) to `pull`.
     Draft { pull: Vec3, angle: f64 },
     /// Downward-facing surfaces steeper than `angle` from vertical, in degrees.

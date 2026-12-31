@@ -133,6 +133,8 @@ pub struct SizeValues {
     pub e: String,
     pub t: String,
     pub w: String,
+    /// How far in from its edge a row of spots lies ([`WeldPanelState::spot_row`]).
+    pub o: String,
 }
 impl Default for SizeValues {
     fn default() -> Self {
@@ -151,6 +153,7 @@ impl Default for SizeValues {
             e: String::new(),
             t: "2.0".into(),
             w: "6.0".into(),
+            o: String::new(),
         }
     }
 }
@@ -216,6 +219,7 @@ pub struct WeldTypeDraft {
     blend_toes: bool,
     process: String,
     overlap: String,
+    spot_look: usize,
 }
 
 /// A length of an intermittent row on its run (6d): `start` mm from the run's first end and
@@ -228,6 +232,15 @@ pub struct SectionSpan {
     pub length: f64,
     pub room: [f64; 2],
     pub of: usize,
+}
+
+/// How a spot weld's row along an edge is laid out (#24180 W48).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpotRow {
+    /// One spot every `e`.
+    Pitch,
+    /// `n` spots spread evenly.
+    Count,
 }
 
 /// The command adapter consumes the active draft.
@@ -283,6 +296,9 @@ pub struct WeldPanelState {
     /// The length of the weld's path (mm), as its preview's builder tells it; none before a
     /// preview, or where the builder does not tell it.
     pub path_length: Option<f64>,
+    /// The weld previewed runs along no path (a relief filled): From/To and Intermittent mean
+    /// nothing on it and are not shown (W126).
+    pub no_path: bool,
     /// The straight run From/To is laid along, from the end its start is measured from, as the
     /// preview's builder tells it: the drag arrows for the start and the length stand on it.
     pub path_run: Option<[[f64; 3]; 2]>,
@@ -318,9 +334,12 @@ pub struct WeldPanelState {
     /// saved with the weld.
     pub corners_at: Vec<solidcraft_engine::doc::weld::CornerAt>,
     /// The path's corners as the preview's builder tells them: each one's point, how it turns
-    /// (mitred, rounded or wrapped), and whether it can turn another way. Drawn in the view to be
-    /// clicked.
-    pub preview_corners: Vec<([f64; 3], &'static str, bool)>,
+    /// (mitred, rounded or wrapped), whether it can turn another way, and whether rounded is one
+    /// of its ways. Drawn in the view to be clicked.
+    pub preview_corners: Vec<([f64; 3], &'static str, bool, bool)>,
+    /// The bead previewed turns no corner (a straight run, a pipe, a box section's rounded
+    /// corners): Corners is not offered (W116).
+    pub no_corners: bool,
     pub merge_crossing: bool,
     pub different_halves: bool,
     pub field_weld: bool,
@@ -335,8 +354,11 @@ pub struct WeldPanelState {
     /// carries (ISO 2553:2019 5.13). None for any other weld, or no width yet.
     pub stake_size: Option<f64>,
     /// Why the parts give this weld no other side, as read from them (a fillet with no corner
-    /// behind its standing part, an edge weld all around): Other side and Both are greyed with it.
+    /// behind its standing part, an edge weld all around): the side is not offered then (W116).
     pub no_other_side: Option<&'static str>,
+    /// All around would lay nothing past the joint picked, as read from the parts: not offered
+    /// (W116) unless it is on.
+    pub no_way_around: bool,
     /// A butt weld joins a T whose stem is cut from one face only, as read from the parts: its
     /// side is offered (the bead stays in the cut, the other side is where the arrow points), and
     /// Both is greyed (that is a K).
@@ -348,6 +370,9 @@ pub struct WeldPanelState {
     pub spot_look: usize,
     /// The spots labelled once, d ○ n (e), where they lie evenly in a row; else one symbol each.
     pub spots_grouped: bool,
+    /// The edited spot weld is a row along a picked edge, with its inset `o` and its pitch or count.
+    /// None: a spot at each click, as every spot weld made in the panel.
+    pub spot_row: Option<SpotRow>,
     /// Where the picked spots are, in pick order (set with the picks), for the symbol of a row.
     pub spot_points: Vec<[f64; 3]>,
     /// The 3D symbol's own font, size and line width (W79); unset parts take the design's.
@@ -477,6 +502,7 @@ impl Default for WeldPanelState {
             extent_start: "0".into(),
             extent_length: "100".into(),
             path_length: None,
+            no_path: false,
             path_run: None,
             path_course: Vec::new(),
             section_runs: Vec::new(),
@@ -493,6 +519,7 @@ impl Default for WeldPanelState {
             fillet_corners: 0,
             corners_at: Vec::new(),
             preview_corners: Vec::new(),
+            no_corners: false,
             merge_crossing: true,
             different_halves: false,
             field_weld: false,
@@ -501,12 +528,14 @@ impl Default for WeldPanelState {
             stake: false,
             stake_size: None,
             no_other_side: None,
+            no_way_around: false,
             t_one_face: false,
             sketch_points: false,
             process: "135".into(),
             process_search: String::new(),
             spot_look: 0,
             spots_grouped: false,
+            spot_row: None,
             spot_points: Vec::new(),
             symbol_look: Default::default(),
             symbol_colour: String::new(),
@@ -672,10 +701,10 @@ impl WeldPanelState {
         if self.weld_type == WeldType::Tack && self.tack_mode == 2 { WhereKind::Point } else { self.weld_type.info().kind }
     }
 
-    /// The weld types whose bead From/To cuts (6a); a fillet closed round its joint too, laid
+    /// The weld types whose bead From/To cuts (6a), but for a weld along no path; a fillet closed round its joint too, laid
     /// from where its ring starts (#24180 W10).
     pub fn extent_built(&self) -> bool {
-        matches!(self.weld_type, WeldType::Fillet | WeldType::Butt | WeldType::Edge | WeldType::Seam)
+        !self.no_path && matches!(self.weld_type, WeldType::Fillet | WeldType::Butt | WeldType::Edge | WeldType::Seam)
     }
 
     /// The weld types whose tacks or spots are numbered for Instances to skip, with no row of
@@ -709,10 +738,10 @@ impl WeldPanelState {
     }
 
     /// How a click turns a corner that turns `now` (pg2 W2): a fillet's swaps between mitred and
-    /// wrapped, an edge weld's goes on through mitred, rounded and wrapped.
-    pub fn corner_next(&self, now: &str) -> &'static str {
+    /// wrapped, an edge weld's goes on through mitred, rounded (where it `rounds`) and wrapped.
+    pub fn corner_next(&self, now: &str, rounds: bool) -> &'static str {
         let shapes = solidcraft_engine::doc::weld::CORNERS;
-        if self.weld_type == WeldType::Edge {
+        if self.weld_type == WeldType::Edge && rounds {
             let k = shapes.iter().position(|c| *c == now).unwrap_or(0);
             shapes.get((k + 1) % shapes.len()).copied().unwrap_or("mitred")
         } else if now == "mitred" {
@@ -724,11 +753,11 @@ impl WeldPanelState {
 
     /// A click on the corner at `at`, which turns `now`: it turns the next way from then on. A
     /// corner turned back to the Corners choice is no longer kept on its own.
-    pub fn turn_corner(&mut self, at: [f64; 3], now: &str) {
+    pub fn turn_corner(&mut self, at: [f64; 3], now: &str, rounds: bool) {
         let same = |c: &solidcraft_engine::doc::weld::CornerAt| {
             (0..3).all(|k| (c.at[k] - at[k]).abs() <= solidcraft_engine::doc::weld_build::CORNER_SAME_MM)
         };
-        let next = self.corner_next(now);
+        let next = self.corner_next(now, rounds);
         self.corners_at.retain(|c| !same(c));
         if next != self.corner_default() {
             self.corners_at.push(solidcraft_engine::doc::weld::CornerAt { at, corners: next.to_owned() });
@@ -797,6 +826,18 @@ impl WeldPanelState {
         self.extent |= length < path - 1e-9;
         if self.extent {
             (self.extent_start, self.extent_length) = (self.shown(from), self.shown(length));
+        }
+    }
+
+    /// The preview's path is `path` mm long. A From/To still as ticking it filled it in, 0 and the
+    /// whole path, covers all of a path that has another length now: ticked before the edges a
+    /// Tangent Chain brought were built, it kept the first edge's length (B9-U3).
+    pub fn path_told(&mut self, path: Option<f64>) {
+        let whole = |old: f64| self.extent && self.extent_from() <= 0.0 && self.extent_length == self.shown(old);
+        let follows = self.path_length.is_some_and(whole);
+        self.path_length = path;
+        if let Some(path) = path.filter(|_| follows) {
+            self.cover_length(path, path);
         }
     }
 
@@ -1037,6 +1078,7 @@ impl WeldPanelState {
             blend_toes: std::mem::take(&mut self.blend_toes),
             process: std::mem::take(&mut self.process),
             overlap: std::mem::take(&mut self.overlap),
+            spot_look: std::mem::take(&mut self.spot_look),
         });
         // tacks and spots are numbered on their own, not as a row's lengths: no skip carries
         // over to or from them (pg2-4)
@@ -1054,6 +1096,7 @@ impl WeldPanelState {
             self.blend_toes = draft.blend_toes;
             self.process = draft.process;
             self.overlap = draft.overlap;
+            self.spot_look = draft.spot_look;
             return;
         }
         // An edge weld's width is asked only when typed: left empty, the cap spans the stack.

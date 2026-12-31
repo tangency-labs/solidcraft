@@ -98,7 +98,9 @@ export function verifyFrameReceipts(plan, receipts, observedDigests) {
   if (!Array.isArray(receipts) || receipts.length !== plan.frames ||
       !Array.isArray(observedDigests) || observedDigests.length !== plan.frames)
     fail("Missing or duplicate frames or missing readback hashes");
-  for (let i = 0; i < receipts.length; i++) {
+  for (let i = 0; i < plan.frames; i++) {
+    if (!Object.hasOwn(receipts, i) || !Object.hasOwn(observedDigests, i))
+      fail(`Frame ${i} is missing its receipt or readback hash`);
     const row = receipts[i];
     if (!row || row.index !== i || row.clip !== plan.clip || row.generation !== plan.generation ||
         row.width !== plan.width || row.height !== plan.height || row.format !== plan.format ||

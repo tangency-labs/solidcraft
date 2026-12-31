@@ -228,6 +228,7 @@ pub const CAPABILITIES: &[(&str, (u32, u32))] = &[
     ("formats", (0, 2)),
     ("forms", (0, 1)),
     ("host", (0, 1)),
+    ("panel-on-show", (0, 1)),
     ("screen", (0, 1)),
     ("shaders", (0, 2)),
     ("storage", (0, 1)),
@@ -460,6 +461,13 @@ pub trait PluginHost {
     /// Ask the trusted interactive host for this import's neighboring files. Headless hosts refuse.
     fn request_import_folder(&mut self) -> Result<bool> {
         Ok(false)
+    }
+    /// Whether `relative`, a path inside `folder` (the folder of the file being imported), passes
+    /// through a name the host keeps out of a plugin's reach. Names starting with a dot by default. Asked
+    /// only once no part of `relative` is a link, so a host may resolve the path.
+    fn hidden_beside_import(&self, folder: &Path, relative: &Path) -> bool {
+        let _ = folder;
+        relative.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
     }
     fn granted_input_folders(&self) -> Vec<FileGrant> {
         Vec::new()
@@ -1624,6 +1632,12 @@ pub fn parse_manifest_for_version(text: &[u8], folder: &str, app: &str, host_ver
     parse_manifest_with_layouts(text, folder, app, host_version, |file| Err(invalid(format!("layout {file}"), "a package file reader is required")))
 }
 
+/// A package's JSON file without the UTF-8 byte order mark an editor may have put in front.
+/// Parse the result; approval hashes are still taken over the file as it is.
+pub fn without_byte_order_mark(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes)
+}
+
 /// Parse a package manifest, resolving panel layout files before validation. The reader must
 /// refuse links and paths outside the package and bound its read to `ui::MAX_LAYOUT_FILE_BYTES`.
 pub fn parse_manifest_with_layouts(
@@ -1636,6 +1650,7 @@ pub fn parse_manifest_with_layouts(
     if text.len() > MAX_MANIFEST_BYTES {
         return Err(HostError::LimitExceeded { limit: "manifest size exceeds 128 KiB".into() });
     }
+    let text = without_byte_order_mark(text);
     // A plugin from before capabilities names its API in `runtime.api`: say so plainly.
     // Read with each schema's declared property order stored beside it: expansion below works on
     // a sorted JSON value, and a schema's order would be alphabetical by then.
@@ -1747,6 +1762,13 @@ pub fn parse_manifest_with_layouts(
         && !granted.iter().any(|capability| capability.starts_with("design@"))
     {
         return Err(invalid("runtime.listeners", "design listeners require capability design@0.1"));
+    }
+    if manifest.runtime.as_ref().and_then(|runtime| runtime.ui.as_ref()).is_some_and(|ui| ui.panels.iter().any(|panel| panel.on_show.is_some()))
+        && !granted
+            .iter()
+            .any(|capability| parse_capability(capability, "capabilities").is_ok_and(|(name, version)| name == "panel-on-show" && version == (0, 1)))
+    {
+        return Err(invalid("runtime.ui.panels.on_show", "on_show requires capability panel-on-show@0.1"));
     }
     check_storage(&manifest)?;
     check_screens(&manifest)?;

@@ -166,6 +166,27 @@ fn a_bad_entry_stays_listed_as_refused_and_the_rest_of_the_library_reads() {
     assert_eq!(set.entries().filter(|(_, l)| l.entry().is_ok()).count(), 3);
 }
 
+/// An editor that saves UTF-8 with a byte order mark (Windows Notepad) does not spoil a library's
+/// manifest or an entry.
+#[test]
+fn a_manifest_and_an_entry_with_a_byte_order_mark_read() {
+    let dir = tempfile::tempdir().unwrap();
+    shop(dir.path(), ID);
+    for name in ["Shop.sclibrary.json", "materials/PLA.json", "appearances/Blue.json"] {
+        let file = dir.path().join(name);
+        let marked = [b"\xEF\xBB\xBF".as_slice(), &std::fs::read(&file).unwrap()].concat();
+        put(&file, marked);
+    }
+    // A refused entry that has the mark is still known by its id.
+    put(&dir.path().join("materials/newer.json"), "\u{feff}{\"id\":\"user.shop/newer\",\"added_later\":1}");
+    let library = library_at(dir.path());
+    assert_eq!(library.status(), &Status::Available);
+    assert_eq!(library.entries().iter().filter(|l| l.entry().is_ok()).count(), 3);
+    assert_eq!(refused(&library, "newer.json"), &Reason::NewerFormat);
+    let newer = library.entries().iter().find(|l| l.label() == "newer.json").unwrap();
+    assert_eq!(newer.named.as_deref(), Some("user.shop/newer"));
+}
+
 /// A field a newer SolidCraft added deep inside an entry (here in a material card, whose reader
 /// puts its own words before serde's) still reads as newer, not as damage.
 #[test]
@@ -637,6 +658,11 @@ const CURATED_IDS: &[&str] = &[
     "material-fkm-75-shore-a",
     "material-hdpe",
     "material-mdf",
+    "material-mil-hdbk-5j-2024-t3-sheet",
+    "material-mil-hdbk-5j-6061-t6-sheet",
+    "material-mil-hdbk-5j-7075-t6-sheet",
+    "material-mil-hdbk-5j-aisi-4130-sheet",
+    "material-mil-hdbk-5j-ti-6al-4v-annealed-sheet",
     "material-nbr-70-shore-a",
     "material-nr-60-shore-a",
     "material-pa11-cf-printed",
@@ -805,7 +831,8 @@ fn every_curated_card_is_complete_and_cites_a_usable_public_source() {
     let library = built_in_library();
     for (id, material, card) in curated_cards(&library) {
         let validation = card.validate().unwrap_or_else(|e| panic!("{id}: {e}"));
-        assert_eq!(card.schema_version, 2, "{id}");
+        // Schema 2, or the newer schema a card needs, such as 3 for the handbook design values (#27576).
+        assert_eq!(card.schema_version, card.needed_version().max(2), "{id}");
         for property in &card.properties {
             let label = property.label();
             // A temperature only where the page prints one: the card reports a missing one
@@ -950,6 +977,99 @@ fn values_printed_in_us_units_convert_back_to_the_printed_number() {
         let back = value / factor;
         assert!((back - printed).abs() <= 1e-12 * printed, "{id}: {back} is not the printed {printed}");
     }
+}
+
+/// The MIL-HDBK-5J cards (#27576) keep the handbook's own rules. Each value cites its table and
+/// page, holds for one product form and thickness range, and converts back to the number the table
+/// prints. Within a card, an A-basis value is at most the B-basis value of the same row, a yield
+/// value is at most its ultimate, and the values the handbook prints are pinned at a few places.
+#[test]
+fn the_mil_hdbk_5j_cards_keep_the_handbooks_rules() {
+    use solidcraft_doc::physical_material::{Basis, Elasticity, ProductForm, PropertyData};
+    /// Pa per ksi and kg/m³ per lb/in³, both exact by definition.
+    const KSI: f64 = 1000.0 * 0.453_592_37 * 9.806_65 / (0.0254 * 0.0254);
+    const LB_IN3: f64 = 0.453_592_37 / (0.0254 * 0.0254 * 0.0254);
+    let close = |a: f64, b: f64| (a - b).abs() <= 1e-12 * b.abs();
+    let library = built_in_library();
+    let cards: Vec<_> = curated_cards(&library).into_iter().filter(|(id, ..)| id.starts_with("material-mil-hdbk-5j-")).collect();
+    assert_eq!(cards.len(), 5);
+    // (kind, direction, edge distance, basis) -> value in ksi
+    let ksi = |card: &solidcraft_doc::physical_material::MaterialCard, kind: &str, label: &str| -> Option<f64> {
+        card.properties.iter().find(|p| p.data.kind() == kind && p.label() == label).and_then(|p| match p.data {
+            PropertyData::TensileStrength { pa }
+            | PropertyData::YieldStrength { pa }
+            | PropertyData::CompressiveYieldStrength { pa }
+            | PropertyData::ShearStrength { pa }
+            | PropertyData::BearingUltimateStrength { pa, .. }
+            | PropertyData::BearingYieldStrength { pa, .. } => Some(pa / KSI),
+            _ => None,
+        })
+    };
+    for (id, _, card) in &cards {
+        assert_eq!(card.schema_version, 3, "{id}");
+        assert!(
+            card.sources.len() == 1 && card.sources[0].id == "MIL-HDBK-5J" && card.sources[0].license.as_deref() == Some(US_FEDERAL_WORK),
+            "{id}"
+        );
+        assert!(card.designation.ends_with("(MIL-HDBK-5J)"), "{id}");
+        for p in &card.properties {
+            let label = p.label();
+            let c = &p.conditions;
+            let state = c.state.as_deref().unwrap_or_default();
+            assert!(state.starts_with("Table ") && state.contains(", page "), "{id}: {label} cites no table and page: {state}");
+            // The state is the citation and the printed number only: the form, thickness and
+            // basis it holds for are in their own fields, never repeated as text.
+            let (cite, printed) = state.split_once("; ").unwrap_or_else(|| panic!("{id}: {label}: {state}"));
+            assert!(printed.starts_with("printed ") && !printed.contains(';'), "{id}: {label}: {state}");
+            assert!(
+                cite.contains(" row") && !cite.contains(" in.") && !cite.contains("sheet"),
+                "{id}: {label} repeats its form or thickness: {state}"
+            );
+            assert_eq!(c.product_form, Some(ProductForm::Sheet), "{id}: {label}");
+            assert!(c.thickness_max_m.is_some(), "{id}: {label} has no thickness range");
+            // Every strength the handbook prints is a whole number of ksi.
+            if let Some(value) = ksi(card, p.data.kind(), &label) {
+                assert!(close(value, value.round()) && value.round() > 0.0, "{id}: {label} is {value} ksi");
+            }
+        }
+        for p in card.properties.iter().filter(|p| p.basis == Some(Basis::ABasis)) {
+            let a = p.label();
+            let b = a.replace(":a_basis", ":b_basis");
+            if let (Some(a_value), Some(b_value)) = (ksi(card, p.data.kind(), &a), ksi(card, p.data.kind(), &b)) {
+                assert!(a_value <= b_value, "{id}: {a} {a_value} is above {b} {b_value}");
+            }
+        }
+        for (yield_kind, ultimate_kind) in [("yield_strength", "tensile_strength"), ("bearing_yield_strength", "bearing_ultimate_strength")] {
+            for p in card.properties.iter().filter(|p| p.data.kind() == yield_kind) {
+                let y = p.label();
+                let u = y.replacen(yield_kind, ultimate_kind, 1);
+                let (y_value, u_value) = (ksi(card, yield_kind, &y).unwrap(), ksi(card, ultimate_kind, &u).unwrap_or(f64::INFINITY));
+                assert!(y_value <= u_value, "{id}: {y} {y_value} is above {u} {u_value}");
+            }
+        }
+    }
+    let card = |id: &str| cards.iter().find(|(found, ..)| *found == id).map(|(.., card)| *card).unwrap_or_else(|| panic!("{id} is missing"));
+    // Printed values, read from the tables: Table 3.6.2.0(b1), 5.4.1.0(b) and 2.3.1.0(c1).
+    let al = card("material-mil-hdbk-5j-6061-t6-sheet");
+    assert_eq!(ksi(al, "tensile_strength", "tensile_strength:long_transverse:a_basis").map(f64::round), Some(42.0));
+    assert_eq!(ksi(al, "compressive_yield_strength", "compressive_yield_strength:longitudinal:b_basis").map(f64::round), Some(37.0));
+    assert_eq!(ksi(al, "bearing_ultimate_strength", "bearing_ultimate_strength:e_d_2:b_basis").map(f64::round), Some(90.0));
+    let ti = card("material-mil-hdbk-5j-ti-6al-4v-annealed-sheet");
+    let e = ti.properties.iter().find_map(|p| match &p.data {
+        PropertyData::Elasticity { model: Elasticity::Isotropic { young_modulus_pa, poisson_ratio } } => Some((*young_modulus_pa, *poisson_ratio)),
+        _ => None,
+    });
+    assert!(e.is_some_and(|(e, nu)| close(e, 16.0e3 * KSI) && nu == 0.31), "{e:?}");
+    // Table 5.4.1.0(b) prints G beside E and Poisson's ratio, which imply 6.11 x 10^3 ksi.
+    let g = ti.properties.iter().find_map(|p| if let PropertyData::ShearModulus { pa } = p.data { Some(pa) } else { None });
+    assert!(g.is_some_and(|g| close(g, 6.2e3 * KSI)), "{g:?}");
+    // The elongation holds for the thinner sheet only: the handbook gives 10 % from 0.063 in.
+    let elongation = ti.properties.iter().find(|p| matches!(p.data, PropertyData::ElongationBreak { .. })).unwrap();
+    assert!(close(elongation.conditions.thickness_max_m.unwrap(), 0.062 * 0.0254));
+    let steel = card("material-mil-hdbk-5j-aisi-4130-sheet");
+    let density = steel.properties.iter().find_map(|p| if let PropertyData::Density { kg_m3 } = p.data { Some(kg_m3) } else { None });
+    assert!(density.is_some_and(|d| close(d, 0.283 * LB_IN3)), "{density:?}");
+    assert_eq!(ksi(steel, "tensile_strength", "tensile_strength:minimum").map(f64::round), Some(95.0));
 }
 
 /// A card quotes its source only in short passages, such as a label or a column heading. Anything
@@ -1337,6 +1457,199 @@ fn entries_are_added_changed_copied_and_moved_to_the_bin_by_the_revision_read() 
     // The bin is not a library's: a fresh scan lists only the kind folders.
     let fresh = library_at(dir.path());
     assert_eq!(fresh.entries().len(), library_in(&libraries, ID).unwrap().entries().len());
+}
+
+/// A material card file as a pack holds it: the id within its library, a look and the card.
+fn card_file(local: &str, look: Option<&str>) -> Value {
+    json!({"id": local, "look": look, "card": {
+        "schema_version": 2, "designation": "2024-T3 sheet", "family": "metal", "description": "Bare sheet.",
+        "sources": [{"id": "s", "title": "Handbook", "kind": "public_reference", "license": null, "reference": null}],
+        "properties": [
+            {"data": {"kind": "tensile_strength", "pa": 4.4e8}, "source_id": "s", "conditions": {"state": "printed 64 ksi"}, "basis": "a_basis"},
+            {"data": {"kind": "density", "kg_m3": 2768.0}, "source_id": "s", "conditions": {"state": "printed 0.100 lb/in.^3"}, "basis": "typical"},
+        ],
+    }})
+}
+
+/// A file in `materials/` may hold a card alone, the shape the built-in cards have: the entry's name
+/// and density are the card's, its provenance the library's, and its revision is made when it is read.
+#[test]
+fn a_card_file_in_a_library_folder_is_an_entry_like_any_other() {
+    let dir = tempfile::tempdir().unwrap();
+    shop(dir.path(), ID);
+    put_json(&dir.path().join("materials/2024.json"), &card_file("al-2024-t3", Some("appearance-aluminum-satin")));
+    put_json(&dir.path().join("materials/Plain.json"), &card_file("plain", None));
+    let library = library_at(dir.path());
+    assert!(library.entries().iter().all(|l| l.entry().is_ok()), "{:?}", library.entries());
+    let entry = library.entries().iter().find(|l| l.label() == "2024.json").unwrap().entry().unwrap();
+    assert_eq!((entry.id.as_str(), &entry.provenance), ("user.shop/al-2024-t3", &library.header().unwrap().provenance));
+    let Definition::Material(material) = &entry.definition else { panic!("a material") };
+    assert_eq!((material.name.as_str(), material.density_g_cm3), ("2024-T3 sheet", 2.768));
+    assert_eq!(material.physical_card.as_ref().unwrap().card().properties.len(), 2);
+    let built_in = built_in_library();
+    let satin = built_in.entries().iter().filter_map(|l| l.entry().ok()).find(|e| e.id == "solidcraft.builtin/appearance-aluminum-satin").unwrap();
+    assert_eq!(material.appearance.clone().map(Definition::Appearance), Some(satin.definition.clone()));
+
+    // The same content in the catalog's shape is the same entry, revision included.
+    let twin = tempfile::tempdir().unwrap();
+    shop(twin.path(), ID);
+    put_json(&twin.path().join("materials/2024.json"), entry);
+    let read = library_at(twin.path());
+    assert_eq!(read.entries().iter().find(|l| l.label() == "2024.json").unwrap().entry().unwrap(), entry);
+}
+
+/// A card file saved with a byte order mark is the entry it is without one, revision included.
+#[test]
+fn a_card_file_with_a_byte_order_mark_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    shop(dir.path(), ID);
+    let file = dir.path().join("materials/Card.json");
+    let read = || library_at(dir.path()).entries().iter().find(|l| l.label() == "Card.json").unwrap().entry().cloned().map_err(Reason::clone);
+    put_json(&file, &card_file("card", None));
+    let plain = read().unwrap();
+    let marked = [b"\xEF\xBB\xBF".as_slice(), &std::fs::read(&file).unwrap()].concat();
+    put(&file, marked);
+    assert_eq!(read(), Ok(plain));
+}
+
+/// A card names an appearance of its own library first, then a built-in one.
+#[test]
+fn a_card_file_looks_like_its_librarys_own_appearance_before_a_built_in_one() {
+    let dir = tempfile::tempdir().unwrap();
+    shop(dir.path(), ID);
+    put_json(&dir.path().join("materials/Own.json"), &card_file("own", Some("blue")));
+    put_json(&dir.path().join("appearances/Satin.json"), &look(ID, "appearance-aluminum-satin", "Shop satin"));
+    put_json(&dir.path().join("materials/Shadow.json"), &card_file("shadow", Some("appearance-aluminum-satin")));
+    put_json(&dir.path().join("materials/None.json"), &card_file("none", Some("no-such-look")));
+    let library = library_at(dir.path());
+    let name = |label: &str| match &library.entries().iter().find(|l| l.label() == label).unwrap().entry().unwrap().definition {
+        Definition::Material(m) => m.appearance.as_ref().unwrap().name.clone(),
+        Definition::Appearance(_) => panic!("a material"),
+    };
+    assert_eq!((name("Own.json").as_str(), name("Shadow.json").as_str()), ("Blue", "Shop satin"));
+    assert!(matches!(refused(&library, "None.json"), Reason::Invalid(why) if why.contains("no-such-look")));
+    // Two appearances with one id: neither is used, so neither is the card that names it.
+    put_json(&dir.path().join("appearances/Blue 2.json"), &look(ID, "blue", "Blue 2"));
+    assert!(matches!(refused(&library_at(dir.path()), "Own.json"), Reason::Invalid(why) if why.contains("blue")));
+}
+
+/// A card is refused with the appearance of its own library that it names, whatever is wrong with that
+/// appearance: it never gets the built-in one of the same id instead.
+#[test]
+fn a_card_file_is_refused_with_its_librarys_own_appearance() {
+    let reason = |satin: Value, extra: Option<Entry>| {
+        let dir = tempfile::tempdir().unwrap();
+        shop(dir.path(), ID);
+        put_json(&dir.path().join("appearances/Satin.json"), &satin);
+        put_json(&dir.path().join("materials/Card.json"), &card_file("card", Some("appearance-aluminum-satin")));
+        if let Some(extra) = extra {
+            put_json(&dir.path().join("materials/Extra.json"), &extra);
+        }
+        let library = library_at(dir.path());
+        assert!(library.entries().iter().any(|l| l.label() == "Steel S275.json" && l.entry().is_ok()));
+        refused(&library, "Card.json").clone()
+    };
+    let satin = serde_json::to_value(look(ID, "appearance-aluminum-satin", "Shop satin")).unwrap();
+    let unusable = Reason::Invalid("this library's appearance appearance-aluminum-satin can't be used".into());
+    // Damaged by hand, made by a newer SolidCraft, and refused because a material has its id.
+    let mut stale = satin.clone();
+    stale["definition"]["value"]["opacity"] = json!(0.5);
+    assert_eq!(reason(stale, None), unusable);
+    let mut newer = satin.clone();
+    newer["definition"]["value"]["finish"] = json!("anodised");
+    assert_eq!(reason(newer, None), unusable);
+    assert_eq!(reason(satin, Some(material(ID, "appearance-aluminum-satin", "Not a look", 1.0))), unusable);
+}
+
+/// A card file that can't be used stays listed with its reason, and the rest of the library reads.
+#[test]
+fn a_bad_card_file_is_refused_with_its_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    shop(dir.path(), ID);
+    let with = |change: &dyn Fn(&mut Value)| {
+        let mut file = card_file("card", None);
+        change(&mut file);
+        file
+    };
+    for (label, file) in [
+        ("density.json", with(&|f| drop(f["card"]["properties"].as_array_mut().unwrap().pop()))),
+        ("id.json", with(&|f| f["id"] = json!("other.library/card"))),
+        ("version.json", with(&|f| f["card"]["schema_version"] = json!(1))),
+    ] {
+        put_json(&dir.path().join("materials").join(label), &file);
+    }
+    put_json(&dir.path().join("materials/newer.json"), &with(&|f| f["finish"] = json!("anodised")));
+    put_json(&dir.path().join("materials/newer kind.json"), &with(&|f| f["card"]["properties"][0]["data"]["kind"] = json!("later_kind")));
+    put_json(&dir.path().join("appearances/card.json"), &card_file("elsewhere", None));
+    // The same id as the shop's own PLA entry, in the other shape.
+    put_json(&dir.path().join("materials/twin.json"), &card_file("pla", None));
+    let library = library_at(dir.path());
+    assert!(matches!(refused(&library, "density.json"), Reason::Invalid(why) if why.contains("needs a density")));
+    assert!(matches!(refused(&library, "id.json"), Reason::Invalid(why) if why.contains("identifier")));
+    assert!(matches!(refused(&library, "version.json"), Reason::Invalid(why) if why.contains("schema_version")));
+    assert_eq!(refused(&library, "newer.json"), &Reason::NewerFormat);
+    assert_eq!(refused(&library, "newer kind.json"), &Reason::NewerFormat);
+    assert_eq!(refused(&library, "card.json"), &Reason::WrongKind);
+    assert_eq!(refused(&library, "twin.json"), &Reason::DuplicateId { other: "materials/PLA.json".into() });
+    assert!(library.entries().iter().any(|l| l.label() == "Steel S275.json" && l.entry().is_ok()));
+}
+
+/// A card file's entry is changed, copied and removed like any other, from the revision the caller
+/// read; that revision also covers the library's appearance the card names.
+#[test]
+fn a_card_files_entry_is_edited_copied_and_removed_by_its_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+    shop(&from, ID);
+    shop(&to, "user.other");
+    for local in ["edited", "removed", "stale"] {
+        put_json(&from.join(format!("materials/{local}.json")), &card_file(local, Some("blue")));
+    }
+    let libraries = libraries_of(vec![row(Place::Library(path(&from))), row(Place::Library(path(&to)))]);
+    let revision = |id: &str| libraries.set().get(id).unwrap().revision.clone();
+    let stale = revision("user.shop/stale");
+
+    let (after, copied) = libraries.copy_entry("user.shop/edited", "user.other").unwrap();
+    let copy = after.set().get(copied.entry.as_deref().unwrap()).unwrap();
+    assert_eq!(copy.definition, libraries.set().get("user.shop/edited").unwrap().definition);
+
+    let (after, edited) = libraries.edit_entry("user.shop/edited", &revision("user.shop/edited"), steel(7.9), None).unwrap();
+    assert_eq!((edited.entry.as_deref(), edited.file.as_str()), (Some("user.shop/edited"), "materials/edited.json"));
+    assert_eq!(after.set().get("user.shop/edited").unwrap().definition, steel(7.9));
+
+    let (after, _) = libraries.remove_entry("user.shop/removed", &revision("user.shop/removed")).unwrap();
+    assert!(after.set().get("user.shop/removed").is_none() && !from.join("materials/removed.json").exists());
+
+    // Another program gave the file another id, its content the same: not the entry read either.
+    let mut renamed = card_file("stale", Some("blue"));
+    renamed["id"] = json!("renamed");
+    put_json(&from.join("materials/stale.json"), &renamed);
+    let err = libraries.remove_entry("user.shop/stale", &stale).unwrap_err();
+    assert!(err.contains("changed since it was read"), "{err}");
+    put_json(&from.join("materials/stale.json"), &card_file("stale", Some("blue")));
+
+    // The appearance it names changed behind the session's back: the entry isn't the one read.
+    put_json(&from.join("appearances/Blue.json"), &look(ID, "blue", "Navy"));
+    let err = libraries.remove_entry("user.shop/stale", &stale).unwrap_err();
+    assert!(err.contains("changed since it was read"), "{err}");
+    assert!(from.join("materials/stale.json").exists());
+}
+
+/// A library with the most materials it can hold still lets one be edited: the new file waiting beside
+/// the old one isn't counted as one material too many.
+#[test]
+fn a_card_files_entry_is_edited_in_a_full_library() {
+    let dir = tempfile::tempdir().unwrap();
+    put_json(&dir.path().join("Shop.sclibrary.json"), &header(ID));
+    put_json(&dir.path().join("materials/card.json"), &card_file("card", None));
+    for i in 1..LIMITS.entries_per_kind {
+        put_json(&dir.path().join(format!("materials/m{i}.json")), &material(ID, &format!("m{i}"), &format!("M{i}"), 1.0));
+    }
+    let libraries = libraries_of(vec![row(Place::Library(path(dir.path())))]);
+    let revision = libraries.set().get("user.shop/card").unwrap().revision.clone();
+    let (after, _) = libraries.edit_entry("user.shop/card", &revision, steel(7.9), None).unwrap();
+    assert_eq!(after.set().get("user.shop/card").unwrap().definition, steel(7.9));
+    assert_eq!(library_in(&after, ID).unwrap().entries().len(), LIMITS.entries_per_kind);
 }
 
 /// Writes go only where they may, and only over the file a scan read: never the built-in library,

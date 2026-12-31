@@ -12,6 +12,10 @@ mod raster;
 
 use solidcraft_ui_egui::scenario::Harness;
 
+// Links engine-app into this binary whatever its modules name, so that its `test-support` feature
+// installs every command family when the binary loads, before any module's first command lookup.
+use solidcraft_engine_app as _;
+
 #[path = "assistant_render.rs"]
 mod assistant_render;
 #[path = "browser_search.rs"]
@@ -50,6 +54,8 @@ mod popup_owner_capture;
 mod popup_regressions;
 #[path = "projection_preselection.rs"]
 mod projection_preselection;
+#[path = "snap_cycling.rs"]
+mod snap_cycling;
 #[path = "stand_up_offer.rs"]
 mod stand_up_offer;
 #[path = "ui_layout.rs"]
