@@ -33,6 +33,9 @@ const AXIS_HALF: f64 = 100.0;
 const MAX_CHAIN: usize = 4000;
 pub(crate) const MAX_SKETCH_PLACEMENTS: usize = 1_000;
 
+#[path = "project_merged_face.rs"]
+mod merged_face;
+
 #[path = "project_order.rs"]
 mod order;
 // Pierce constraints read their curve again with the links.
@@ -2977,6 +2980,36 @@ fn saved_spline_pieces(sk: &Sketch, id: &str, geom: Vec<LinkGeom>, names: &[Stri
     (out, out_names, pieces_of)
 }
 
+/// The curves a link to `source` `held`, each with the name of its edge ([`Sketch::curves_by_edge`]),
+/// with the names those edges have on the model now, `names` being the ones just read: an edge beside
+/// a round is named after the side it rounds, which can be drawn on other curves since (#26530).
+/// `None` when no edge was renamed.
+fn held_edges_now(st: &ModelState, source: &LinkSource, held: Vec<(String, String)>, names: &[String]) -> Option<Vec<(String, String)>> {
+    use std::collections::BTreeSet;
+    let read: BTreeSet<&str> = names.iter().map(String::as_str).collect();
+    let gone: BTreeSet<String> =
+        held.iter().filter(|(_, edge)| !edge.is_empty() && !read.contains(edge.as_str())).map(|(_, edge)| edge.clone()).collect();
+    if gone.is_empty() {
+        return None;
+    }
+    let mut now: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for body in source.bodies().into_iter().filter_map(|body| st.body(body)) {
+        for (edge, name) in crate::name_lookup::edges_renamed(body, &gone) {
+            if read.contains(name.as_str()) {
+                now.entry(edge).or_default().insert(name);
+            }
+        }
+    }
+    if now.is_empty() {
+        return None;
+    }
+    let renamed = held.into_iter().flat_map(|(curve, edge)| match now.get(&edge) {
+        Some(named) => named.iter().map(|n| (curve.clone(), n.clone())).collect(),
+        None => vec![(curve, edge)],
+    });
+    Some(renamed.collect())
+}
+
 /// Store the modelling operation's geometric images as document link state.
 fn projection_links(geometry: Vec<solidcraft_kernel::projection::Projection>) -> Result<Vec<LinkGeom>> {
     use solidcraft_kernel::projection::Projection;
@@ -4688,6 +4721,19 @@ pub(crate) fn refresh_sketch_links_with(
         };
         match resolved {
             Ok(mut r) => {
+                // A face of the old kernel that is part of a wider one now is read as that part.
+                if l.auto_face
+                    && let Some(anchor) = anchor
+                {
+                    match merged_face::sketched_part(doc, st, plane, l.kind, anchor, &r) {
+                        merged_face::Part::Whole => {}
+                        merged_face::Part::Own(geom, edge_names) => (r.geom, r.edge_names) = (geom, edge_names),
+                        merged_face::Part::Unknown => warn.push(format!(
+                            "the face this sketch was made on, `{}`, is one face with its neighbour now and the sketch takes all of it; check what is built from it",
+                            anchor.target.name
+                        )),
+                    }
+                }
                 // A section link made before sections were exact keeps its curves (#40999).
                 let (reading, section) = sampled::read(doc, sketch_id, st, plane, sk, l, &r, by_name);
                 let sampled_now = section.is_some();
@@ -4751,13 +4797,20 @@ pub(crate) fn refresh_sketch_links_with(
                     let (geom, edge_names, pieces) = saved_spline_pieces(sk, &l.id, geom, &r.edge_names);
                     // Match a face by its saved model-edge names while retaining the occurrence
                     // motion and the exact list of constraints a rebuild removed.
-                    if renew {
+                    let held = sk.curves_by_edge(&l.id);
+                    let update = if renew {
                         sk.renew_unheld_link(&l.id, &geom, &edge_names)
                     } else if matches!(l.kind, LinkKind::Project | LinkKind::Intersect) {
                         sk.update_link_named_pieces(&l.id, &geom, &edge_names, &pieces)
                     } else {
                         sk.update_link_detail(&l.id, &geom)
+                    };
+                    if update.as_ref().is_ok_and(|update| update.rebuilt)
+                        && let Some(held) = held_edges_now(st, &r.source, held, &edge_names)
+                    {
+                        sk.note_earlier_curves(&l.id, &held);
                     }
+                    update
                 };
                 // An attached face whose fresh outline cannot be matched to the link's (#9001's checks
                 // find its loops too changed to tell apart) is still the face its anchor finds.
