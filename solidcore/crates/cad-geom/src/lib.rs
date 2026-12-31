@@ -44,6 +44,7 @@ pub mod chain;
 pub mod channel_walls;
 pub mod chord_step;
 pub mod circle_points;
+pub mod cleat_layout;
 pub mod close_points;
 pub mod conic_segment;
 pub mod constraint;
@@ -188,6 +189,8 @@ pub mod view_orientation;
 pub mod view_part;
 pub mod wide_ring;
 
+#[cfg(test)]
+mod cleat_layout_tests;
 #[cfg(test)]
 mod plate_layout_tests;
 #[cfg(test)]
