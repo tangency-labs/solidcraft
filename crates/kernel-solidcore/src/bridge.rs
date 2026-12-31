@@ -13,14 +13,15 @@
 //!
 //! The support surface's parameter line leaves each station at unit speed in the leave
 //! direction. Its derivatives give the curvature vector and the arc-length derivative of
-//! curvature. Open spline spans supply these derivatives directly, including at corners.
+//! curvature. Open spline spans supply these derivatives directly, including at corners. Where a
+//! face's boundary runs along a knot of its spline, the span on the face's side of it does.
 //! Other supports and interior knots use the five-point stencils on the support.
 
 use cad_geom::det::DetMath;
 use solidcore_ops::eval_curve::ExactCurve;
-use solidcore_ops::eval_surface::ExactSurface;
+use solidcore_ops::eval_surface::{ExactSurface, line_derivatives};
 use solidcore_record::Vec3;
-use solidcore_record::brep::Brep;
+use solidcore_record::brep::{Brep, Loop};
 use solidcraft_geom::bspline::{CurveN, HPoint, NurbsSurface};
 use solidcraft_geom::prelude::*;
 
@@ -36,18 +37,32 @@ pub use solidcraft_kernel_api::op_values::Frame;
 /// chain may close. Each is an edge of the body's record (its index) with whether the chain runs
 /// along it. Used with [`frames`], whose chain must be a chain of one face's own edges.
 pub fn chain(body: &Body, at: &[Vec3]) -> Result<Chain> {
+    chain_picked(body, at).map(|(chain, _)| chain)
+}
+
+/// [`chain`], with the edge each point picked (its index in the body's edge order), one per point
+/// in `at`: what a caller that names an edge by its pick finds in the chain.
+pub fn chain_picked(body: &Body, at: &[Vec3]) -> Result<(Chain, Vec<usize>)> {
     body.require_brep("blend")?;
     if at.is_empty() || at.len() > 10_000 || at.iter().any(|p| !p.is_finite()) {
         return Err(KernelError::Invalid("pick 1 to 10000 points on the edges of a chain".into()));
     }
     let r = body.record();
+    let mut picked: Vec<usize> = Vec::with_capacity(at.len());
     let mut pool: Vec<usize> = Vec::new();
-    for p in at {
-        let e = crate::surfaces::edge_near(body, *p).ok_or_else(|| KernelError::Invalid("no edge near a picked point".to_string()))?;
+    // Each picked edge's number in the pick (from 1, its first pick), for a refusal to name it.
+    let mut number: Vec<usize> = Vec::new();
+    for (k, e) in crate::surfaces::edges_picked(body, at).into_iter().enumerate() {
+        let e = e.ok_or_else(|| KernelError::Invalid("no edge near a picked point".to_string()))?;
+        picked.push(e);
         if !pool.contains(&e) {
             pool.push(e);
+            number.push(k + 1);
         }
     }
+    // Each edge once, as the chain is made of them; `picked` stays one per point.
+    let distinct = pool.clone();
+    let numbered = |e: usize| distinct.iter().position(|x| *x == e).and_then(|i| number.get(i).copied()).unwrap_or(0);
     let ends = |e: usize| r.edges.get(e).map(|x| x.vertices).ok_or_else(|| KernelError::Invalid("an edge reference".into()));
     let first = pool.remove(0);
     let mut chain = vec![(first, true)];
@@ -69,9 +84,92 @@ pub fn chain(body: &Body, at: &[Vec3]) -> Result<Chain> {
         chain.insert(0, (e, forward));
     }
     if !pool.is_empty() {
-        return Err(KernelError::Invalid("the picked edges do not run on from one another".into()));
+        return Err(KernelError::Invalid(not_running_on(r, &chain, [start, end], &pool, &distinct, numbered)));
     }
-    Ok(chain)
+    Ok((chain, picked))
+}
+
+/// The open loop edge `edge` of `body` (the record's edge index, which is the display's) lies on
+/// (the open-loop pick): when `edge` bounds one face (an edge
+/// of a sheet's boundary, or of a hole in it), every edge that bounds one face and runs on from it,
+/// vertex by vertex, round to it again, `edge` first and then in order round the loop. `None` when
+/// `edge` bounds two faces or none, when the open edges at a vertex on the way branch (more than
+/// two meet) or end (the loop does not close), and for a mesh body: the pick is then the edge
+/// alone. Read from the record's topology alone (each edge's uses and end vertices).
+pub fn open_loop_of_edge(body: &Body, edge: usize) -> Option<Vec<usize>> {
+    if body.is_mesh() {
+        return None;
+    }
+    let r = body.record();
+    if r.edges.get(edge).is_none_or(|x| x.uses.len() != 1) {
+        return None;
+    }
+    // Each vertex's open edges: an edge closed on one vertex is listed there twice.
+    let mut at: std::collections::BTreeMap<u32, Vec<usize>> = std::collections::BTreeMap::new();
+    for (e, x) in r.edges.iter().enumerate().filter(|(_, x)| x.uses.len() == 1) {
+        for v in x.vertices {
+            at.entry(v).or_default().push(e);
+        }
+    }
+    let [start, mut v] = r.edges.get(edge)?.vertices;
+    // The walk checks each vertex it passes; the one it starts and ends at is checked here.
+    if at.get(&start).is_none_or(|x| x.len() != 2) {
+        return None;
+    }
+    let mut out = vec![edge];
+    let mut prev = edge;
+    // Each step takes a new edge, so the walk ends within the edge count.
+    while v != start {
+        let next = match at.get(&v).map(Vec::as_slice) {
+            Some(&[a, b]) if a == prev => b,
+            Some(&[a, b]) if b == prev => a,
+            _ => return None,
+        };
+        if out.contains(&next) || out.len() >= r.edges.len() {
+            return None;
+        }
+        out.push(next);
+        let [p, q] = r.edges.get(next)?.vertices;
+        v = if p == v { q } else { p };
+        prev = next;
+    }
+    Some(out)
+}
+
+/// The refusal of picked edges that do not run on from one another (#35276): which two picked
+/// edges (numbered from 1 in the order picked) stop short of each other, how far apart their ends
+/// are, and, when unpicked edges of the body join them across that gap, that picking those joins
+/// them. A left-over edge that meets the run at one of its corners is named as a fork instead.
+fn not_running_on(r: &Brep, chain: &Chain, ends: [u32; 2], rest: &[usize], picked: &[usize], numbered: impl Fn(usize) -> usize) -> String {
+    const PLAIN: &str = "the picked edges do not run on from one another";
+    // A left-over edge that starts at a corner the run already passes through is a fork, not a
+    // gap: the nearest run end is then a whole edge away, and no edge between them is missing.
+    let on_run = |v: u32| chain.iter().any(|(e, _)| r.edges.get(*e).is_some_and(|x| x.vertices.contains(&v)));
+    if let Some(&fork) = rest.iter().find(|e| r.edges.get(**e).is_some_and(|x| x.vertices.iter().any(|v| on_run(*v)))) {
+        return format!(
+            "{PLAIN}: picked edge {} (numbered from 1 in the order picked) forks off at a corner where two of the others already meet",
+            numbered(fork)
+        );
+    }
+    let Ok(Some(gap)) = solidcore_ops::pick::chain_gap(r, ends, rest, picked) else { return PLAIN.into() };
+    let run_end = if gap.end == 0 { chain.first() } else { chain.last() };
+    let Some(&(near, _)) = run_end else { return PLAIN.into() };
+    let (mut a, mut b) = (numbered(near), numbered(gap.edge));
+    if a > b {
+        std::mem::swap(&mut a, &mut b);
+    }
+    let mut text = format!("{PLAIN}: picked edges {a} and {b} (numbered from 1 in the order picked) end {} mm apart", mm(gap.distance));
+    match gap.between.len() {
+        0 => {}
+        1 => text.push_str("; the body's edge between them is not picked: pick it too to join them"),
+        n => text.push_str(&format!("; the body's {n} edges between them are not picked: pick them too to join them")),
+    }
+    text
+}
+
+/// A length in mm for a message: to the thousandth, or in two significant figures below that.
+fn mm(v: f64) -> String {
+    if v >= 0.001 { format!("{v:.3}") } else { format!("{v:.1e}") }
 }
 
 /// The edges of `body` a path, rail or boundary pick of edges `edges` (the record's edge indices,
@@ -176,8 +274,8 @@ impl ChainLine {
             curves.push((c, [a, z]));
         }
         let closed = closes(r, chain);
-        if closed && let Some(first) = samples.first().copied() {
-            push(&mut samples, first.p, chain.len().saturating_sub(1), first.t);
+        if closed && let (Some(first), Some(last)) = (samples.first().copied(), samples.last().copied()) {
+            push(&mut samples, first.p, last.edge, last.t);
         }
         let line = ChainLine { curves, samples, closed };
         let total = line.length();
@@ -204,7 +302,7 @@ impl ChainLine {
         let (lo, hi) = (self.samples.get(hi - 1).ok_or_else(fail)?, self.samples.get(hi).ok_or_else(fail)?);
         let span = hi.s - lo.s;
         // The zero-length join between two edges: the end of the edge it belongs to.
-        let t = if span > 1e-12 { lo.t + (hi.t - lo.t) * ((s - lo.s) / span).clamp(0.0, 1.0) } else { lo.t };
+        let t = if span > 1e-12 && lo.edge == hi.edge { lo.t + (hi.t - lo.t) * ((s - lo.s) / span).clamp(0.0, 1.0) } else { lo.t };
         Ok(Station { p: self.point(lo.edge, t)?, edge: lo.edge, t })
     }
 
@@ -222,6 +320,16 @@ impl ChainLine {
         };
         let sign = if backwards { -1.0 } else { 1.0 };
         (0..count).map(|i| self.at(start + sign * total * i as f64 / (count.max(2) - 1) as f64)).collect()
+    }
+
+    /// The arclength of the one vertex of a closed chain of a single edge (a circle's rim), when
+    /// arclength `s` lies within `reach` of it round the chain. `None` for a chain of several edges.
+    fn only_vertex_near(&self, s: f64, reach: f64) -> Option<f64> {
+        // the edge's first sample is the vertex it starts at
+        let first = self.samples.first().filter(|_| self.curves.len() == 1)?;
+        let total = self.length();
+        let round = (s - first.s).rem_euclid(total);
+        (round.min(total - round) <= reach).then_some(first.s)
     }
 
     /// The chain edges `p` (a station on chain edge `edge`) lies on: that edge, and the edge before
@@ -247,17 +355,18 @@ impl ChainLine {
     /// nearest point of the fine polyline, then refined on that edge's own curve between the
     /// samples either side (golden-section search).
     fn nearest_with_distance(&self, p: Vec3) -> (f64, Option<f64>) {
-        let mut best = (f64::INFINITY, 0.0, 0usize, 0.0, 0.0);
-        for w in self.samples.windows(2) {
+        let closing_idx = self.closed.then(|| self.samples.len().saturating_sub(2));
+        let mut best = (f64::INFINITY, 0.0, 0usize, 0.0, 0.0, false);
+        for (idx, w) in self.samples.windows(2).enumerate() {
             let (Some(a), Some(b)) = (w.first(), w.get(1)) else { continue };
             let len = a.p.dist(b.p);
             let f = if len > 1e-12 { ((p - a.p).dot(b.p - a.p) / (len * len)).clamp(0.0, 1.0) } else { 0.0 };
             let d = p.dist(a.p + (b.p - a.p) * f);
             if d < best.0 && a.edge == b.edge {
-                best = (d, a.s + len * f, a.edge, a.t, b.t);
+                best = (d, a.s + len * f, a.edge, a.t, b.t, closing_idx == Some(idx));
             }
         }
-        let (chord, s, edge, ta, tb) = best;
+        let (chord, s, edge, ta, tb, at_closing) = best;
         if !chord.is_finite() {
             return (s, None);
         }
@@ -279,6 +388,15 @@ impl ChainLine {
             }
             Some(ends.min(d(0.5 * (lo + hi)))).filter(|x| x.is_finite())
         });
+        let on_curve = if at_closing {
+            let seam_start = self.samples.first().and_then(|first| self.point(first.edge, first.t).ok()).map(|q| q.dist(p)).filter(|x| x.is_finite());
+            match (on_curve, seam_start) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            }
+        } else {
+            on_curve
+        };
         // The chord locates a candidate interval. Only a point on the trimmed curve measures the gap.
         (s, on_curve)
     }
@@ -305,8 +423,8 @@ impl ChainLine {
         Ok(sum * (1.0 / weight.max(1e-300)))
     }
 
-    /// The line the chain runs along at `station`: its edge curve's first derivative there, either
-    /// way round and of any length.
+    /// The way the edge `station` is on runs there, of any length: its curve's first derivative,
+    /// from the edge's start to its end whichever way the chain runs along it.
     fn tangent(&self, station: &Station) -> Result<Vec3> {
         self.curves
             .get(station.edge)
@@ -314,20 +432,54 @@ impl ChainLine {
             .map(|(_, d1)| d1)
             .ok_or_else(|| KernelError::Failed("bridge: the chain has no direction at a station".into()))
     }
+
+    /// `station` as a point of chain edge `edge`: itself on its own edge, on another edge the end
+    /// of that edge it is at ([`ChainLine::edges_at`]).
+    fn on_edge(&self, station: &Station, edge: usize) -> Option<Station> {
+        if edge == station.edge {
+            return Some(*station);
+        }
+        let (curve, ends) = self.curves.get(edge)?;
+        let off = |t: f64| curve.point(t).map_or(f64::INFINITY, |q| q.dist(station.p));
+        let t = ends.iter().copied().min_by(|a, b| off(*a).total_cmp(&off(*b)))?;
+        Some(Station { p: station.p, edge, t })
+    }
+}
+
+/// Whether the boundary of face `face` runs along its edge `edge` (`Some(true)`) or against it.
+/// `None` unless the face uses the edge just once: a seam has the face on both sides.
+pub(crate) fn boundary_runs_along(r: &Brep, face: usize, edge: usize) -> Option<bool> {
+    let mut uses = r
+        .faces
+        .get(face)?
+        .loops
+        .iter()
+        .filter_map(|l| match l {
+            Loop::Edges { edges } => Some(edges),
+            Loop::Vertex { .. } => None,
+        })
+        .flatten()
+        .filter(|u| u.edge as usize == edge);
+    let first = uses.next()?;
+    uses.next().is_none().then_some(first.forward)
 }
 
 /// How a side of a bridge leaves its chain at each station.
 #[derive(Clone, Copy, Debug)]
-enum Leave {
+enum Leave<'a> {
     /// Along the direction, projected into the tangent plane.
     Along(Vec3),
     /// Square to the chain in the tangent plane, on the side the direction points to: the face
     /// carried on past its edge.
     Across(Vec3),
+    /// Along each station's own direction, projected as [`Leave::Along`]'s.
+    Each(&'a [Vec3]),
 }
 
 /// The support surface's frames along `chain` (a chain of edges of `body`'s face `face`), for a
 /// bridge that leaves in direction `leave` (projected into the tangent plane at each station).
+/// Along an edge only this face uses, a knot is read on the side the face keeps. Along an edge it
+/// shares, both faces read a knot alike, so two pieces of one surface agree there.
 pub fn frames(body: &Body, face: usize, chain: &Chain, leave: Vec3, count: usize) -> Result<Vec<Frame>> {
     if !(2..=4097).contains(&count) {
         return Err(KernelError::Invalid("a bridge needs 2 to 4097 stations".into()));
@@ -335,19 +487,34 @@ pub fn frames(body: &Body, face: usize, chain: &Chain, leave: Vec3, count: usize
     let line = ChainLine::of(body, chain)?;
     let stations = line.stations(count, 0.0, false)?;
     let r = body.record();
-    frames_on(r, &vec![face; chain.len()], &stations, &line, Leave::Along(leave))
+    frames_on(r, &vec![face; chain.len()], &free_runs(r, face, chain), &stations, &line, Leave::Along(leave))
 }
 
-/// The frames at `stations` (on `line`), each read on the support face of its own edge (`faces`, faces of `r`, one per chain edge): a
-/// chain may run along the boundaries of several faces, a tube's rim along the halves of its wall.
+/// For each edge of `chain`, how the boundary of face `face` runs along it
+/// ([`boundary_runs_along`]) where only this face uses it, so a knot there is read on the side the
+/// face keeps; `None` along an edge it shares.
+fn free_runs(r: &Brep, face: usize, chain: &Chain) -> Vec<Option<bool>> {
+    let free = |e: usize| r.edges.get(e).is_some_and(|x| x.uses.len() == 1);
+    chain.iter().map(|&(e, _)| boundary_runs_along(r, face, e).filter(|_| free(e))).collect()
+}
+
+/// The frames at `stations` (on `line`), each read on the support face of its own edge (`faces`,
+/// faces of `r`, one per chain edge), at a knot on the side that edge's `runs` tells
+/// ([`boundary_runs_along`]): a chain may run along the boundaries of several faces, a tube's rim
+/// along the halves of its wall.
 /// A station on the vertex where two of those faces meet sits at a corner of one face's
 /// parameters, where the shape may not be readable along the leave direction; it is then read on
 /// the other face, which holds the same point.
-fn frames_on(r: &Brep, faces: &[usize], stations: &[Station], line: &ChainLine, leave: Leave) -> Result<Vec<Frame>> {
-    let (Leave::Along(direction) | Leave::Across(direction)) = leave;
-    let direction =
-        direction.normalized().filter(|l| l.is_finite()).ok_or_else(|| KernelError::Invalid("the leave direction must be a finite vector".into()))?;
-    let projected = |n: Vec3| -> Result<Vec3> {
+fn frames_on(r: &Brep, faces: &[usize], runs: &[Option<bool>], stations: &[Station], line: &ChainLine, leave: Leave<'_>) -> Result<Vec<Frame>> {
+    let unit = |direction: Vec3| {
+        direction.normalized().filter(|l| l.is_finite()).ok_or_else(|| KernelError::Invalid("the leave direction must be a finite vector".into()))
+    };
+    let directions = match leave {
+        Leave::Along(direction) | Leave::Across(direction) => vec![unit(direction)?; stations.len()],
+        Leave::Each(directions) if directions.len() == stations.len() => directions.iter().copied().map(unit).collect::<Result<_>>()?,
+        Leave::Each(_) => return Err(KernelError::Failed("bridge: a station has no leave direction".into())),
+    };
+    let projected = |direction: Vec3, n: Vec3| -> Result<Vec3> {
         (direction - n * direction.dot(n))
             .normalized()
             .ok_or_else(|| KernelError::Invalid("the leave direction is normal to the support surface: it has no tangent plane there".to_string()))
@@ -357,14 +524,14 @@ fn frames_on(r: &Brep, faces: &[usize], stations: &[Station], line: &ChainLine, 
     // another surface).
     let mut supports: Vec<(usize, Support, Walk)> = Vec::new();
     let mut out = Vec::with_capacity(stations.len());
-    'stations: for station in stations {
+    'stations: for (station, &direction) in stations.iter().zip(&directions) {
         let Station { p, edge, .. } = station;
         let tangent = match leave {
-            Leave::Along(_) => None,
+            Leave::Along(_) | Leave::Each(_) => None,
             Leave::Across(_) => Some(line.tangent(station)?),
         };
         let along = |n: Vec3| -> Result<Vec3> {
-            let towards = projected(n)?;
+            let towards = projected(direction, n)?;
             let Some(t) = tangent else { return Ok(towards) };
             let across = n
                 .cross(t)
@@ -388,7 +555,11 @@ fn frames_on(r: &Brep, faces: &[usize], stations: &[Station], line: &ChainLine, 
                 }
             };
             let Some((_, support, walk)) = supports.get_mut(k) else { continue };
-            match support.station(*p, &along, walk, true) {
+            let run = runs.get(e).copied().flatten().and_then(|forward| {
+                let tangent = line.tangent(&line.on_edge(station, e)?).ok()?;
+                Some(if forward { tangent } else { -tangent })
+            });
+            match support.station(*p, &along, run, walk, true) {
                 Ok((frame, _)) => {
                     out.push(frame);
                     continue 'stations;
@@ -430,10 +601,61 @@ pub fn frames_across(body: &Body, face: usize, stations: &[(Vec3, Vec3)], length
         let away = |n: Vec3| -> Result<Vec3> {
             tangent.cross(n * outward).normalized().ok_or_else(|| KernelError::Invalid("the boundary runs along the face's normal".to_string()))
         };
-        let (frame, normal) = support.station(*p, &away, &mut walk, shape)?;
+        let (frame, normal) = support.station(*p, &away, Some(*tangent * outward), &mut walk, shape)?;
         out.push((frame, normal * outward));
     }
     Ok(out)
+}
+
+/// How much of a unit direction a tangent plane must hold for its projection to be a direction
+/// there and not the rounding of the points it was read from ([`frames_round`]).
+const SQUARE: f64 = 1e-3;
+
+/// The frames of two closed chains that a surface is built between station by station, `a`'s and
+/// `b`'s (each a body, its face and a chain of that face's edges). Two rims start wherever their
+/// edges do, so neither start decides anything here: `b`'s stations run from its own, `a`'s from
+/// where they pair best with them, the same way round ([`pair_with`]) (at `a`'s own start where
+/// that pairs as closely), and each frame leaves towards its partner, projected into its face's
+/// tangent plane. `None` where that says nothing: either chain is open, or a frame's partner
+/// stands square to its face (within [`SQUARE`]), or beside the face, so no direction in the
+/// tangent plane leads there.
+pub fn frames_round(a: (&Body, usize, &Chain), b: (&Body, usize, &Chain), count: usize) -> Result<Option<[Vec<Frame>; 2]>> {
+    if !(2..=4097).contains(&count) {
+        return Err(KernelError::Invalid("a bridge needs 2 to 4097 stations".into()));
+    }
+    if !(chain_closes(a.0, a.2) && chain_closes(b.0, b.2)) {
+        return Ok(None);
+    }
+    let (line_a, line_b) = (ChainLine::of(a.0, a.2)?, ChainLine::of(b.0, b.2)?);
+    let stations_b = line_b.stations(count, 0.0, false)?;
+    let cost = |stations: &[Station]| -> f64 { stations.iter().zip(&stations_b).map(|(p, q)| p.p.dist(q.p)).sum() };
+    let mut stations_a = pair_with(&stations_b, &line_a, None)?;
+    let least = cost(&stations_a);
+    // The search for the start ends a hair beside a vertex the least lies on: where the chain's
+    // own start pairs as closely, to the rounding of the cost, it is the start (see `pair_with`).
+    let sizes: f64 = stations_a.iter().zip(&stations_b).map(|(p, q)| p.p.len() + q.p.len()).sum();
+    for backwards in [false, true] {
+        let own = line_a.stations(count, 0.0, backwards)?;
+        let c = cost(&own);
+        if c - least <= 8.0 * f64::EPSILON * (c + sizes) {
+            stations_a = own;
+            break;
+        }
+    }
+    let read =
+        |(body, face, chain): (&Body, usize, &Chain), line: &ChainLine, stations: &[Station], partners: &[Station]| -> Result<Option<Vec<Frame>>> {
+            let towards: Vec<Vec3> = stations.iter().zip(partners).map(|(p, q)| q.p - p.p).collect();
+            let r = body.record();
+            let frames = match frames_on(r, &vec![face; chain.len()], &free_runs(r, face, chain), stations, line, Leave::Each(&towards)) {
+                Err(e) if crate::surface_extend::halts(&e) || matches!(e, KernelError::Stopped(_)) => return Err(e),
+                Err(_) => return Ok(None),
+                Ok(frames) => frames,
+            };
+            let square = towards.iter().zip(&frames).any(|(&t, f)| cad_geom::axis_geom::is_square_to(t, f.leave, SQUARE * t.len()));
+            Ok((!square).then_some(frames))
+        };
+    let Some(from_a) = read(a, &line_a, &stations_a, &stations_b)? else { return Ok(None) };
+    Ok(read(b, &line_b, &stations_b, &stations_a)?.map(|from_b| [from_a, from_b]))
 }
 
 /// A support surface read at stations: the surface, where its parameters run (a periodic
@@ -448,7 +670,7 @@ struct Support {
 
 /// What reading one station hands on to the next: the station's parameters (the hint for the
 /// next projection, which keeps the search on the same side of a periodic or split surface) and
-/// the finite-difference step that worked.
+/// the initial finite-difference step.
 struct Walk {
     hint: Option<[f64; 2]>,
     step: f64,
@@ -486,8 +708,11 @@ impl Support {
     }
 
     /// The frame at `p`, leaving in `leave(n)` (`n` the surface's natural unit normal there), and
-    /// that normal. Without `read_shape`, the frame's shape is left at zero.
-    fn station(&self, p: Vec3, leave: &dyn Fn(Vec3) -> Result<Vec3>, walk: &mut Walk, read_shape: bool) -> Result<(Frame, Vec3)> {
+    /// that normal. `run` is the way the face's boundary runs through `p`, the face on its left
+    /// seen from `n`: where it runs along a knot, the surface is read on the face's side only.
+    /// `None` where the face is not on one side of `p`. Without `read_shape`, the frame's shape is
+    /// left at zero.
+    fn station(&self, p: Vec3, leave: &dyn Fn(Vec3) -> Result<Vec3>, run: Option<Vec3>, walk: &mut Walk, read_shape: bool) -> Result<(Frame, Vec3)> {
         let (surf, [range_u, range_v], tol) = (&self.surf, self.range, self.tol);
         // The station before this one is the hint where it lands close; a chain that wraps the
         // surface (or a periodic one) falls back to a free search.
@@ -497,8 +722,17 @@ impl Support {
         walk.hint = Some([u, v]);
         let fail = || KernelError::Failed("bridge: the support surface has no point there".into());
         let (_, su, sv) = surf.derivs(u, v).ok_or_else(fail)?;
-        let n = su.cross(sv).normalized().ok_or_else(|| KernelError::Failed("bridge: the support surface has no normal".into()))?;
+        let normal =
+            |su: Vec3, sv: Vec3| su.cross(sv).normalized().ok_or_else(|| KernelError::Failed("bridge: the support surface has no normal".into()));
+        let n = normal(su, sv)?;
         let w = leave(n)?;
+        // At a knot along the boundary, the span the face kept, where it has a frame of its own.
+        let kept = run.and_then(|run| surf.partials_kept([u, v], run, w)).and_then(|d| {
+            let (su, sv) = (d[1][0], d[0][1]);
+            let n = normal(su, sv).ok()?;
+            Some((d, (su, sv, n, leave(n).ok()?)))
+        });
+        let (su, sv, n, w) = kept.as_ref().map_or((su, sv, n, w), |(_, own)| *own);
         if !read_shape {
             return Ok((Frame { p, leave: w, bend: Vec3::ZERO, bend_change: Vec3::ZERO }, n));
         }
@@ -513,7 +747,12 @@ impl Support {
         let dv = (a * w.dot(sv) - b * w.dot(su)) / det;
         // At a spline corner the parameter line can run outside the box in both directions.
         // Derivatives of the boundary span still give the shape at exactly the projected UV.
-        if let Some([d1, d2, d3]) = surf.spline_line_derivatives([u, v], [du, dv]) {
+        // At a knot along the boundary they are those of the span the face kept.
+        let line = match &kept {
+            Some((d, _)) => line_derivatives(d, [du, dv]),
+            None => surf.spline_line_derivatives([u, v], [du, dv]),
+        };
+        if let Some([d1, d2, d3]) = line {
             let (_, bend, bend_change) = shape(d1, d2, d3)?;
             return Ok((Frame { p, leave: w, bend, bend_change }, n));
         }
@@ -580,7 +819,6 @@ impl Support {
         // against the leave direction: the curvature vector is the same either way, the change of
         // curvature turns round with the direction of travel.
         let bend_change = if t.dot(w) < 0.0 { -bend_change } else { bend_change };
-        walk.step = h;
         Ok((Frame { p, leave: w, bend, bend_change }, n))
     }
 }
@@ -811,12 +1049,25 @@ pub fn sample_grid(body: &Body, along: usize, across: usize) -> Result<Vec<Vec<V
 /// The largest sampled distance from the bridge boundary to the chain it was built on.
 /// The first boundary runs at `v0`, the second at `v1`. Excursions between stations can be missed.
 fn boundary_gap(made: &Body, line: &ChainLine, at_end: bool) -> Result<f64> {
+    boundary_gap_at(made, line, at_end, 256)
+}
+
+/// How far the second boundary of `made` (a [`bridge`] through `stations` frames) runs from the
+/// chain of `body` its frames were read on: the largest distance at eight samples to each span
+/// between stations, since at the stations themselves there is none.
+pub(crate) fn far_gap(made: &Body, body: &Body, chain: &Chain, stations: usize) -> Result<f64> {
+    boundary_gap_at(made, &ChainLine::of(body, chain)?, true, stations.saturating_sub(1).max(1).saturating_mul(8))
+}
+
+/// [`boundary_gap`] at `spans` + 1 even samples.
+fn boundary_gap_at(made: &Body, line: &ChainLine, at_end: bool, spans: usize) -> Result<f64> {
     let (surf, [[u0, u1], [v0, v1]]) = the_face(made)?;
     let v = if at_end { v1 } else { v0 };
     let mut worst: f64 = 0.0;
-    for i in 0..=256 {
-        let q =
-            surf.point([u0 + (u1 - u0) * i as f64 / 256.0, v]).ok_or_else(|| KernelError::Failed("bridge: the surface has no point there".into()))?;
+    for i in 0..=spans {
+        let q = surf
+            .point([u0 + (u1 - u0) * i as f64 / spans as f64, v])
+            .ok_or_else(|| KernelError::Failed("bridge: the surface has no point there".into()))?;
         let distance =
             line.nearest_with_distance(q).1.ok_or_else(|| KernelError::Failed("bridge: no curve point for a boundary gap sample".into()))?;
         worst = worst.max(distance);
@@ -929,6 +1180,24 @@ fn pair_with(a: &[Station], line: &ChainLine, seam: Option<Vec3>) -> Result<Vec<
         }
         start = 0.5 * (lo + hi);
     }
+    // Where the least lies on a vertex of the chain, the search still ends beside it, on either
+    // side: near its least the cost is flat to rounding (over 6e-7 mm either way round a
+    // radius-18 rim paired with a radius-4 one). The blend's seam then runs a hair off the rim's
+    // vertex, too near for the stitch to split the rim there, and the rim laid on the closed
+    // blend crosses its seam by that hair at one end, or not, as the size has it (#38505). A
+    // vertex that pairs as closely, to the rounding of the cost, is the start itself. That holds
+    // for a rim of one closed edge, whose vertex is its seam. A rim of several edges, a square's,
+    // has corners all round: its start stays where the search ended.
+    if let Some(vertex) = line.only_vertex_near(start, spacing / 4.0) {
+        let stations = line.stations(count, vertex, backwards)?;
+        let at_vertex: f64 = stations.iter().zip(a).map(|(q, p)| p.p.dist(q.p)).sum();
+        // Each distance is out by a few rounding units of its two points' coordinates and its own
+        // length (evaluating the two points, the difference, the root): eight cover them.
+        let sizes: f64 = stations.iter().zip(a).map(|(q, p)| p.p.len() + q.p.len()).sum();
+        if at_vertex - cost(start, backwards)? <= 8.0 * f64::EPSILON * (at_vertex + sizes) {
+            return Ok(stations);
+        }
+    }
     line.stations(count, start, backwards)
 }
 
@@ -983,8 +1252,11 @@ pub fn blend_between(
     let stations_a = line_a.stations(samples, start_a, backwards_a)?;
     let stations_b = pair_with(&stations_a, &line_b, seam.map(|[_, q]| q))?;
     let leave = |direction: Vec3| if align.is_some() { Leave::Along(direction) } else { Leave::Across(direction) };
-    let frames_a = frames_on(record_a, &faces_a, &stations_a, &line_a, leave(leave_a))?;
-    let frames_b = frames_on(record_b, &faces_b, &stations_b, &line_b, leave(leave_b))?;
+    let runs = |r: &Brep, faces: &[usize], chain: &Chain| -> Vec<Option<bool>> {
+        chain.iter().zip(faces).map(|(&(e, _), &face)| boundary_runs_along(r, face, e)).collect()
+    };
+    let frames_a = frames_on(record_a, &faces_a, &runs(record_a, &faces_a, &chain_a), &stations_a, &line_a, leave(leave_a))?;
+    let frames_b = frames_on(record_b, &faces_b, &runs(record_b, &faces_b, &chain_b), &stations_b, &line_b, leave(leave_b))?;
     let made = bridge_round(&frames_a, &frames_b, orders, crown, line_a.closed)?;
     let gap = boundary_gap(&made, &line_a, false)?.max(boundary_gap(&made, &line_b, true)?);
     // The blend's face is new to the operation over `[a, b]`.

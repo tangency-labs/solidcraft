@@ -1,0 +1,86 @@
+{
+  "id": "material-1050a-h14",
+  "look": "appearance-aluminum-satin",
+  "card": {
+    "schema_version": 2,
+    "designation": "1050A-H14",
+    "family": "metal",
+    "description": "Commercially pure aluminium EN AW-1050A (Al 99.5) in temper H14 (strain hardened, half hard).\nThe card holds the alloy's physical values only. Hydro's physical table leaves the temper column blank, so the values are for the alloy, which strain hardening barely changes. No maker page found prints strengths for H14, so the card has none. Thermal conductivity is left off: cold work changes it, and the page does not tie it to a temper.\nHydro's note 5: typical values at room temperature, 20 °C.",
+    "designations": [
+      "EN AW-1050A",
+      "Al99.5"
+    ],
+    "sources": [
+      {
+        "id": "HY-1050A",
+        "title": "Hydro, \"Technical datasheet - Extruded products, Alloy EN AW-1050A [Al99.5]\", Hydro 1050A – 10/2018",
+        "kind": "public_reference",
+        "license": "Facts cited from Hydro's public page; the page is not copied or redistributed.",
+        "reference": "https://hydro.com/globalassets/08-about-hydro/hydro-worldwide/austria/nenzing/alloy-data-sheets/hydro-en-aw-1050a.pdf"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 2700
+        },
+        "source_id": "HY-1050A",
+        "conditions": {
+          "temperature_k": 293.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "note 5, room temperature 20°C; \"Density [g/cm3]\" 2.70; temper column blank"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "tensile_modulus",
+          "pa": 69000000000.0
+        },
+        "source_id": "HY-1050A",
+        "conditions": {
+          "temperature_k": 293.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "note 5, room temperature 20°C; \"Modulus of Elasticity [GPa]\" 69; temper column blank"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "thermal_expansion",
+          "per_k": [
+            2.35e-05,
+            2.35e-05,
+            2.35e-05
+          ],
+          "axes": "material123"
+        },
+        "source_id": "HY-1050A",
+        "conditions": {
+          "temperature_k": 293.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "note 5, room temperature 20°C; printed 23.5 10-6K-1; no range printed"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "specific_heat",
+          "j_kg_k": 901
+        },
+        "source_id": "HY-1050A",
+        "conditions": {
+          "temperature_k": 293.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "note 5, room temperature 20°C; printed 901 J/kg·K"
+        },
+        "basis": "typical"
+      }
+    ]
+  }
+}

@@ -30,6 +30,12 @@ pub fn model_point(frame: &ViewFrame, map: Option<&BreakMap>, paper: Vec2) -> Re
     placed::model_point(&placement(frame)?, map.map(BreakMap::geometry), paper).map_err(invalid)
 }
 
+/// Whether the straight line through unbroken paper points `a` and `b` keeps its direction on the
+/// broken view: an angle laid out on it shows as it measures.
+pub fn keeps_direction(frame: &ViewFrame, map: &BreakMap, a: Vec2, b: Vec2) -> Result<bool> {
+    placed::keeps_direction(&placement(frame)?, map.geometry(), a, b).map_err(invalid)
+}
+
 /// Retained pieces of an unbroken straight paper segment, in displayed paper coordinates.
 pub fn line(frame: &ViewFrame, map: &BreakMap, a: Vec2, b: Vec2) -> Result<Vec<[Vec2; 2]>> {
     placed::line(&placement(frame)?, map.geometry(), a, b).map_err(invalid)

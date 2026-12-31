@@ -148,6 +148,11 @@ fn analysis_colours_reach_the_shader_in_its_order() {
 /// hold none at all.
 const ALLOWED_LITERALS: &[(&str, usize, &str)] = &[
     ("gpu.rs", 1, "the white tint that shows the background picture as it is"),
+    (
+        "gpu/mesh_picture.rs",
+        1,
+        "the offscreen renderer's 1x1 white texel: the only texel a pictured mesh samples, as egui's font atlas holds it, so the picture is drawn as the window draws the meshes",
+    ),
     ("plugin_shaders.rs", 1, "the white tint that shows a plugin's background as its shader drew it"),
     ("plugin_tint.rs", 1, "the white tint that shows a plugin's panel tint as its shader answered it"),
     ("navigation.rs", 1, "the navigator's face shading, made from a token"),
@@ -192,6 +197,7 @@ const ALLOWED_LITERALS: &[(&str, usize, &str)] = &[
     ("ui_kit/icons/mod.rs", 3, "the white tint carrying an icon's opacity, greyscale, and a pixel's brightness for a plugin tint"),
     ("ui_kit/icons/svg.rs", 1, "an icon colour role's value: the installed set's own palette data"),
     ("ui_kit/menu.rs", 1, "a menu entry's swatch: the colour is document data"),
+    ("model_notes.rs", 1, "a note's fill in the colour its author chose: the colour is document data"),
     // Hidden below a mid-file test helper until #13497.
     ("blur_native.rs", 1, "a panel fill given the platform blur's alpha: the fill is the theme's"),
     ("file_load.rs", 1, "the black dimming behind the file-loading card"),

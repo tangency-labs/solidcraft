@@ -257,6 +257,76 @@ fn two_components_with_the_same_mesh_share_one_file() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Simple collision shapes (#35273): a rod of radius 5 and 40 mm along x, its collision shape left
+/// Automatic, collides as a cylinder of its radius and length centred 20 mm along it; a plate given
+/// a sphere by hand keeps its sphere. Left off, the default, the rod collides as its mesh. No
+/// collision mesh is written beside the links' meshes.
+#[test]
+fn simple_collision_shapes_fit_each_automatic_body() {
+    let mut s = Session::default();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Rod"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [1, 0, 0], "radius": 5, "height": 40, "body_name": "Rod"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 4, "corner": [0, 20, 0], "body_name": "Plate"}));
+    run(&mut s, "body.collision", json!({"body": "Plate", "shape": "sphere"}));
+    let d = temp("simple-collisions");
+    let folder = d.join("Pair");
+    let export = |s: &mut Session, simple: bool| -> String {
+        run(s, "file.export_sdf", json!({"path": folder.to_string_lossy(), "kinematics": true, "simple_collisions": simple}));
+        std::fs::read_to_string(folder.join("model.sdf")).unwrap()
+    };
+    // A link's visual or collision element, and the numbers of an element in it.
+    let part = |sdf: &str, link: &str, kind: &str| -> String {
+        let link = sdf.split(&format!("<link name=\"{link}\">")).nth(1).and_then(|l| l.split("</link>").next()).unwrap_or_default();
+        let open = link.split(&format!("<{kind} ")).nth(1).unwrap_or_else(|| panic!("no {kind}: {sdf}"));
+        open.split(&format!("</{kind}>")).next().unwrap_or_default().to_string()
+    };
+    let numbers = |text: &str, tag: &str| -> Vec<f64> {
+        let inner = text.split(&format!("<{tag}>")).nth(1).and_then(|x| x.split('<').next()).unwrap_or_default();
+        inner.split_whitespace().filter_map(|v| v.parse().ok()).collect()
+    };
+
+    let sdf = export(&mut s, false);
+    assert!(part(&sdf, "Rod", "collision").contains("<mesh>"), "off, the default: the rod collides as its mesh: {sdf}");
+
+    let sdf = export(&mut s, true);
+    let rod = part(&sdf, "Rod", "collision");
+    assert!(rod.contains("<cylinder>") && !rod.contains("<mesh>"), "{sdf}");
+    assert_eq!(numbers(&rod, "radius").len(), 1, "{rod}");
+    assert!((numbers(&rod, "radius")[0] - 0.005).abs() < 1e-6 && (numbers(&rod, "length")[0] - 0.04).abs() < 1e-6, "{rod}");
+    // Its centre is 20 mm along the rod from the component's origin, where the visual's mesh is.
+    let (at, origin) = (numbers(&rod, "pose"), numbers(&part(&sdf, "Rod", "visual"), "pose"));
+    let apart: f64 = at.iter().zip(&origin).take(3).map(|(a, b)| (a - b) * (a - b)).sum();
+    assert!((apart.sqrt() - 0.02).abs() < 1e-6, "{at:?} {origin:?}");
+    // Given a sphere by hand: the sphere round its exact box, 15 mm, not a fitted shape.
+    let plate = part(&sdf, "Plate", "collision");
+    assert!(plate.contains("<sphere>") && (numbers(&plate, "radius")[0] - 0.015).abs() < 1e-9, "{plate}");
+    let meshes = files_in(&folder.join("meshes"));
+    assert!(meshes.iter().all(|f| !f.contains("collision")), "{meshes:?}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// `mesh_uris: file` names the model folder the files reach (#35273): a `..` after a link goes up
+/// from where the link points, also after a folder the export makes, as making the folders does.
+#[cfg(unix)]
+#[test]
+fn a_file_uri_names_the_folder_the_files_reach_through_a_link() {
+    let d = temp("file-uris-link");
+    std::fs::create_dir_all(d.join("actual").join("child")).unwrap();
+    std::os::unix::fs::symlink(d.join("actual").join("child"), d.join("alias")).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cube"}));
+    // alias/.. is actual, and missing/.. is actual again once missing is made.
+    let path = d.join("alias/../missing/../Model");
+    run(&mut s, "file.export_sdf", json!({"path": path.to_string_lossy(), "mesh_uris": "file"}));
+    let reached = d.join("actual").join("Model").canonicalize().unwrap();
+    let sdf = std::fs::read_to_string(reached.join("model.sdf")).unwrap();
+    assert!(sdf.contains(&format!("<uri>file://{}/meshes/", reached.display())), "{sdf}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A linked subassembly (#5526) placed twice, each placement rigid or flexible on its own: the
 /// model moves as the design does, every link where the design has its placement. A rigid copy
 /// is fixed at its own pose, even though the first placement is turned; a flexible copy turns on

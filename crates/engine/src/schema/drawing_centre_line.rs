@@ -1,6 +1,6 @@
 //! Command contracts for manual centre lines.
 
-use super::drawing_dimension::{CandidateResult, CornerParam};
+use super::drawing_dimension::{CandidateResult, CornerParam, EdgeParam};
 use super::drawing_view::ViewIdParam;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
@@ -34,9 +34,24 @@ impl JsonSchema for LineId {
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct AddParams {
+    /// An existing view id (priority), saved Browser name, printed label text, or structural label in the open drawing; text is trimmed, case-sensitive, and must identify exactly one view across all forms.
     pub view: ViewIdParam,
     pub a: CornerParam,
     pub b: CornerParam,
+    pub overshoot_mm: f64,
+}
+
+/// A centre line between two straight edges of one view: midway between them when they are
+/// parallel, otherwise halving the angle between them.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct BetweenParams {
+    pub view: ViewIdParam,
+    /// The first straight edge.
+    pub a: EdgeParam,
+    /// The second straight edge.
+    pub b: EdgeParam,
     pub overshoot_mm: f64,
 }
 

@@ -18,6 +18,7 @@ mod bvh;
 pub mod catmull_rom;
 pub mod cell;
 pub mod compare;
+pub mod date;
 pub mod dimension_gap;
 pub mod drawing_arrange;
 pub mod drawing_break;
@@ -25,8 +26,16 @@ pub mod drawing_detail;
 pub mod drawing_sheet;
 pub mod drawing_view;
 pub mod env;
-pub mod fill;
-pub mod fill_general;
+/// The one-surface fill of a closed loop: `solidcore_nurbs::fill`, moved there from here, under its
+/// old path while callers move.
+pub mod fill {
+    pub use solidcore_nurbs::fill::*;
+}
+/// The fill of a general loop: `solidcore_nurbs::fill_general`, moved there from here, under its
+/// old path while callers move.
+pub mod fill_general {
+    pub use solidcore_nurbs::fill_general::*;
+}
 pub mod fill_iso;
 pub mod fill_matched;
 mod fill_solve;
@@ -79,6 +88,7 @@ pub use mesh::Mesh;
 pub use mesh::MeshBufferLimits;
 pub use mesh::MeshGeom;
 pub use mesh::MeshMeasure;
+pub use mesh::SurfacePatches;
 pub use mesh::TANGENT_CHAIN;
 pub use mesh::find_close_pair;
 pub use mesh::weld_distance;
@@ -98,12 +108,17 @@ pub use solidcraft_math::Region2Geom;
 pub use solidcraft_math::Ring;
 pub use solidcraft_math::Seg2Geom;
 pub use solidcraft_math::Similarity2;
+pub use solidcraft_math::TextCorner;
 pub use solidcraft_math::UnitVec3;
 pub use solidcraft_math::Vec2Geom;
 pub use solidcraft_math::Vec3Geom;
 pub use solidcraft_math::bezier;
 pub use solidcraft_math::chord_step;
 pub use solidcraft_math::cubic_cleanup_chord;
+pub use solidcraft_math::cubic_cleanup_corners;
+pub use solidcraft_math::cubic_cleanup_corners_for_diagonal;
+pub use solidcraft_math::cubic_widest_placement;
+pub use solidcraft_math::quadratic_cleanup_chord;
 pub use solidcraft_math::regions_apart;
 
 /// The geometry traits of the record's plain data ([`cad_values::Vec3`],
