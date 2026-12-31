@@ -201,8 +201,8 @@ fn a_loft_through_four_irregular_sections_close_together_builds() {
 /// under z = 0, inside the first section of [`IRREGULAR`], and the loft through the four sections
 /// joined to it, built 4 mm apart and the spacing then set to 2 mm. 0.69.1 refused that loft, so
 /// the block was saved alone. This build makes it (`make-loft-edge-on-a-shallow-wall.txt`).
-/// Opened, the block is shown as saved, the rebuild says it came out differently and keeps it,
-/// and Undo shows it with the loft on it: they share only the block's top.
+/// Opened, the block is shown as saved until the rebuild, which shows it with the loft on it and
+/// says so (#37848): they share only the block's top. Undo shows the block as it was saved.
 #[test]
 fn a_loft_refused_by_0_69_1_builds_when_opened() {
     let block = 100.0 * 40.0 * 5.0;
@@ -211,12 +211,12 @@ fn a_loft_refused_by_0_69_1_builds_when_opened() {
     run(&mut opened, "doc.open", json!({"path": path}));
     assert!((volume(&mut opened) - block).abs() < 1e-7, "as 0.69.1 saved it: {}", volume(&mut opened));
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Base came out differently") && said.contains("Undo"), "{said}");
-    assert!((volume(&mut opened) - block).abs() < 1e-7, "kept as saved: {}", volume(&mut opened));
-    run(&mut opened, "edit.undo", json!({}));
+    assert!(said.contains("Loft1 failed when this design was saved") && said.contains("Base is shown as rebuilt"), "{said}");
     let want = block + IRREGULAR_VOLUME;
     assert!(rel(volume(&mut opened), want) < 1e-9, "with the loft: {} against {want}", volume(&mut opened));
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    run(&mut opened, "edit.undo", json!({}));
+    assert!((volume(&mut opened) - block).abs() < 1e-7, "as it was saved: {}", volume(&mut opened));
 }
 
 /// Six elliptic spline sections on parallel planes, the first a small loop only 0.5 mm before the
