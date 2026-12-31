@@ -1,1 +1,0 @@
-offset: a constant-radius round of circular section whose rail ends are one vertex at the part's tolerance is built with that rail closed to a point on its axis, instead of refused as larger than the faces allow (#31946)

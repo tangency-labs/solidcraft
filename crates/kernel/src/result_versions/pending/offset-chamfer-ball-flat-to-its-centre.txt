@@ -1,1 +1,0 @@
-offset: no put-back result moves; this file follows the blend family's coupling (a ball's flat face chamfered to its centre builds the cone to its apex only through solidcore-ops' chamfers, which solidcore-offset's put-back does not call)

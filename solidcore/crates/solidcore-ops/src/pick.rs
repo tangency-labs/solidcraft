@@ -10,6 +10,10 @@
 //!   surface continues.
 //! - [`stored_face`] and [`stored_edge`]: whether a saved record index and approximate hit
 //!   still name that exact face or edge, without choosing a replacement entity.
+//! - [`circle_centres_may_reach`]: whether a record's edge can have its circle's centre by a point,
+//!   before its kernel body is made.
+//! - [`chain_gap`]: where picked edges stop running on from one another, and the unpicked edges
+//!   that join them across the gap.
 //!
 //! The rule is one for both. A point picks the entity nearest it. It picks none
 //! ([`Miss::None`]) when that entity is farther than the tolerance asked. It is ambiguous
@@ -34,7 +38,7 @@ use solidcore::query::brep::{BrepClassifier, BrepQuery, LiveBrepObjects};
 use solidcore::query::faces_continue::{faces_continue, Continues};
 use solidcore::topology::{edge, face, BrepId, EdgeId, FaceId};
 use solidcore::{Brep, Kernel, Point3};
-use solidcore_record::brep::Brep as Record;
+use solidcore_record::brep::{Brep as Record, Curve};
 
 use crate::body::Body;
 use crate::measure::box_max_distance_to_point;
@@ -318,6 +322,43 @@ fn stored_tolerance(body: &Body, record_tolerance: f64) -> Result<f64> {
     stored_allowance(lo, hi, record_tolerance)
 }
 
+/// Whether the centre of a circular edge of `record`, as [`Body::circle_edge_at`] reads it, may lie
+/// within `reach` of one of `picks`: `false` only when none does. Read from the record, so asking
+/// makes no kernel body. An edge labelled a circle is asked by its label's centre, whatever its
+/// NURBS form is; and one on a rational spline by the kernel's
+/// [`spline_circle_centre_may_reach`](solidcore::eval::circle::spline_circle_centre_may_reach),
+/// a label its form does not prove being dropped when the body is made.
+///
+/// For a record placed by a rigid move not made yet, the picks are the point where the record is
+/// (moved back) and the point itself.
+#[must_use]
+pub fn circle_centres_may_reach(record: &Record, picks: &[[f64; 3]], reach: f64) -> bool {
+    let points: Vec<Point3> = picks
+        .iter()
+        .map(|&[x, y, z]| Point3::new(x, y, z))
+        .collect();
+    record.edges.iter().any(|e| {
+        let labelled = match &e.curve {
+            Curve::Circle { frame, .. } => picks
+                .iter()
+                .any(|&p| crate::affine::point_may_reach_box(frame.origin, frame.origin, p, reach)),
+            _ => false,
+        };
+        labelled
+            || match e.parameters() {
+                Curve::RationalSpline { knots, homogeneous } => {
+                    solidcore::eval::circle::spline_circle_centre_may_reach(
+                        knots,
+                        homogeneous,
+                        &points,
+                        reach,
+                    )
+                }
+                _ => false,
+            }
+    })
+}
+
 /// The allowance of an approximate stored hit (a stored face or edge pick) on a body boxed
 /// from `lo` to `hi` with tolerance `record_tolerance`: a thousandth of the box diagonal, at
 /// least a thousandth of a unit and the tolerance. Measuring the farthest box corner from its
@@ -564,6 +605,111 @@ pub fn edge_end(
     } else {
         EdgeEnd::Both
     })
+}
+
+/// Where a pick of edges that do not run on from one another breaks ([`chain_gap`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChainGap {
+    /// Which of the run's two ends the gap is at: 0 its start, 1 its end.
+    pub end: usize,
+    /// The left-over picked edge (its record index) whose vertex is nearest that end.
+    pub edge: usize,
+    /// How far apart the two vertices are, in mm.
+    pub distance: f64,
+    /// Unpicked edges of the record that join the two vertices without leaving the gap (every
+    /// vertex on the way within `distance` of one of them), fewest first, in order from the run's
+    /// end; empty when none does.
+    pub between: Vec<usize>,
+}
+
+/// Where a pick of `record`'s edges stops running on: of a run of picked edges that do run on
+/// from one another, ending at vertices `ends` (its start and its end), and the picked edges
+/// `rest` it does not reach, the run end and left-over edge whose vertices are nearest, and the
+/// edges of the record not in `picked` that join those two vertices inside the gap
+/// ([`ChainGap::between`]): the edges a pick has to add to run on. `None` when `rest` is empty.
+///
+/// # Errors
+/// [`Error::Argument`] for a vertex or edge index outside the record or a coordinate that is
+/// not finite; the kernel's refusal of a distance.
+pub fn chain_gap(
+    record: &Record,
+    ends: [u32; 2],
+    rest: &[usize],
+    picked: &[usize],
+) -> Result<Option<ChainGap>> {
+    let point = |v: u32| -> Result<[f64; 3]> {
+        record
+            .vertices
+            .get(v as usize)
+            .map(|x| x.point)
+            .ok_or(Error::Argument)
+    };
+    let mut best: Option<(usize, usize, u32, f64)> = None;
+    for (end, &from) in ends.iter().enumerate() {
+        for &edge in rest {
+            let e = record.edges.get(edge).ok_or(Error::Argument)?;
+            for &to in &e.vertices {
+                let d = crate::measure::point_distance(point(from)?, point(to)?)?.value;
+                if best.is_none_or(|b| d < b.3) {
+                    best = Some((end, edge, to, d));
+                }
+            }
+        }
+    }
+    let Some((end, edge, to, distance)) = best else {
+        return Ok(None);
+    };
+    let from = ends.get(end).copied().ok_or(Error::Argument)?;
+    let (a, b) = (point(from)?, point(to)?);
+    let inside = |v: u32| -> Result<bool> {
+        let p = point(v)?;
+        Ok(crate::measure::point_distance(a, p)?.value <= distance
+            || crate::measure::point_distance(b, p)?.value <= distance)
+    };
+    // Fewest edges first: a breadth-first walk from the run's end over unpicked edges, through
+    // vertices inside the gap, to the left-over edge's vertex. The unpicked edges at each vertex
+    // are listed once, so the walk reads each edge at most twice however many vertices the gap
+    // holds.
+    let picked: std::collections::BTreeSet<usize> = picked.iter().copied().collect();
+    let mut at_vertex: BTreeMap<u32, Vec<(usize, u32)>> = BTreeMap::new();
+    for (k, e) in record.edges.iter().enumerate() {
+        let [p, q] = e.vertices;
+        if p == q || picked.contains(&k) {
+            continue;
+        }
+        at_vertex.entry(p).or_default().push((k, q));
+        at_vertex.entry(q).or_default().push((k, p));
+    }
+    let mut came: BTreeMap<u32, Option<(u32, usize)>> = BTreeMap::new();
+    came.insert(from, None);
+    let mut front = vec![from];
+    while !front.is_empty() && !came.contains_key(&to) {
+        let mut next = Vec::new();
+        for &v in &front {
+            for &(k, w) in at_vertex.get(&v).map_or(&[][..], Vec::as_slice) {
+                if came.contains_key(&w) || !inside(w)? {
+                    continue;
+                }
+                came.insert(w, Some((v, k)));
+                next.push(w);
+            }
+        }
+        front = next;
+    }
+    let mut between = Vec::new();
+    if came.contains_key(&to) {
+        let mut at = to;
+        while let Some(Some((v, k))) = came.get(&at) {
+            between.insert(0, *k);
+            at = *v;
+        }
+    }
+    Ok(Some(ChainGap {
+        end,
+        edge,
+        distance,
+        between,
+    }))
 }
 
 #[cfg(test)]

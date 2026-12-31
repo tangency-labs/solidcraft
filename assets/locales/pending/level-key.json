@@ -1,0 +1,74 @@
+{
+  "ar": {
+    "nav.level_key.help": "استمر بالضغط على هذا المفتاح أثناء التدوير ليبقى العرض مستويًا. الحركة الجانبية تدير النموذج حول المحور الرأسي. الحركة لأعلى ولأسفل ما زالت تمر من فوق القمة. اترك المفتاح لتعود إلى التدوير الحر. لا يمكن أن يكون مفتاحًا تستخدمه إعدادات الفأرة أو اختصار أو إعداد آخر للضغط المستمر.",
+    "nav.level_key.label": "إبقاء العرض مستويًا أثناء الضغط",
+    "nav.level_key.press": "اضغط مفتاحًا…",
+    "nav.level_key.taken_holding": "{key} مستخدم بالفعل في «{setting}».",
+    "nav.level_key.taken_mouse": "{key} مستخدم بالفعل في إعدادات الفأرة: {action}.",
+    "nav.level_key.taken_shortcut": "{key} هو بالفعل اختصار {command}.",
+    "nav.level_key.unusable": "لا يمكن استخدام {key} هنا لأن SolidCraft يستخدمه. اضغط مفتاحًا آخر."
+  },
+  "de": {
+    "nav.level_key.help": "Halten Sie diese Taste beim Drehen gedrückt, damit die Ansicht waagerecht bleibt. Seitwärtsbewegungen drehen das Modell um die senkrechte Achse. Auf- und Abbewegungen gehen weiter über den Pol. Lassen Sie die Taste los, um wieder frei zu drehen. Die Taste darf nicht schon von den Mauseinstellungen, einem Tastenkürzel oder einer anderen Taste zum Gedrückthalten belegt sein.",
+    "nav.level_key.label": "Waagerecht halten mit gehaltener Taste",
+    "nav.level_key.press": "Taste drücken …",
+    "nav.level_key.taken_holding": "{key} wird schon von „{setting}“ verwendet.",
+    "nav.level_key.taken_mouse": "{key} wird schon von den Mauseinstellungen verwendet: {action}.",
+    "nav.level_key.taken_shortcut": "{key} ist schon das Tastenkürzel für {command}.",
+    "nav.level_key.unusable": "{key} kann hier nicht verwendet werden, weil SolidCraft die Taste selbst braucht. Drücken Sie eine andere Taste."
+  },
+  "en": {
+    "nav.level_key.help": "Hold this key while you orbit to keep the view level. Moving sideways turns the model around the vertical axis. Moving up and down still goes over the top. Let go of the key to orbit freely again. This key can't be one your mouse settings or a shortcut already use, or the same as another “while holding” key.",
+    "nav.level_key.label": "Keep level while holding",
+    "nav.level_key.press": "Press a key…",
+    "nav.level_key.taken_holding": "{key} is already used by “{setting}”.",
+    "nav.level_key.taken_mouse": "{key} is already used by your mouse settings for {action}.",
+    "nav.level_key.taken_shortcut": "{key} is already the shortcut for {command}.",
+    "nav.level_key.unusable": "{key} can't be used here because SolidCraft itself uses it. Press another key."
+  },
+  "he": {
+    "nav.level_key.help": "החזיקו מקש זה בזמן הסיבוב כדי שהמבט יישאר ישר. תנועה הצידה מסובבת את הדגם סביב הציר האנכי. תנועה למעלה ולמטה עדיין ממשיכה מעבר לקודקוד. שחררו את המקש כדי לחזור לסיבוב חופשי. המקש לא יכול להיות מקש שהגדרות העכבר, קיצור מקשים או הגדרת החזקה אחרת כבר משתמשים בו.",
+    "nav.level_key.label": "שמירת המבט ישר בעת לחיצה",
+    "nav.level_key.press": "הקישו על מקש…",
+    "nav.level_key.taken_holding": "{key} כבר בשימוש של \"{setting}\".",
+    "nav.level_key.taken_mouse": "{key} כבר בשימוש בהגדרות העכבר: {action}.",
+    "nav.level_key.taken_shortcut": "{key} הוא כבר קיצור המקשים של {command}.",
+    "nav.level_key.unusable": "אי אפשר להשתמש כאן ב-{key} כי SolidCraft עצמה משתמשת בו. הקישו על מקש אחר."
+  },
+  "ja": {
+    "nav.level_key.help": "回転中にこのキーを押していると、ビューが水平に保たれます。横に動かすとモデルは垂直軸を中心に回ります。上下の動きは頂点を越えて続きます。キーを離すと自由回転に戻ります。マウス設定やショートカット、ほかの「押している間」のキーがすでに使っているキーは選べません。",
+    "nav.level_key.label": "キーを押している間は水平を保つ",
+    "nav.level_key.press": "キーを押してください…",
+    "nav.level_key.taken_holding": "{key} はすでに「{setting}」で使われています。",
+    "nav.level_key.taken_mouse": "{key} はすでにマウス設定で使われています: {action}。",
+    "nav.level_key.taken_shortcut": "{key} はすでに {command} のショートカットです。",
+    "nav.level_key.unusable": "{key} は SolidCraft 自体が使うため、ここでは使えません。別のキーを押してください。"
+  },
+  "ko": {
+    "nav.level_key.help": "회전하는 동안 이 키를 누르고 있으면 뷰가 수평으로 유지됩니다. 옆으로 움직이면 모델이 수직축을 중심으로 돕니다. 위아래 움직임은 꼭대기를 넘어 계속됩니다. 키를 놓으면 다시 자유롭게 회전합니다. 마우스 설정, 단축키 또는 다른 \"누르는 동안\" 키가 이미 쓰는 키는 고를 수 없습니다.",
+    "nav.level_key.label": "키를 누르는 동안 수평 유지",
+    "nav.level_key.press": "키를 누르세요…",
+    "nav.level_key.taken_holding": "{key} 키는 이미 \"{setting}\"에서 사용 중입니다.",
+    "nav.level_key.taken_mouse": "{key} 키는 이미 마우스 설정에서 사용 중입니다: {action}.",
+    "nav.level_key.taken_shortcut": "{key} 키는 이미 {command}의 단축키입니다.",
+    "nav.level_key.unusable": "{key} 키는 SolidCraft가 직접 사용하므로 여기서 쓸 수 없습니다. 다른 키를 누르세요."
+  },
+  "vi": {
+    "nav.level_key.help": "Giữ phím này khi xoay để khung nhìn luôn cân bằng. Di chuyển sang ngang xoay mô hình quanh trục thẳng đứng. Di chuyển lên và xuống vẫn đi qua đỉnh. Thả phím để xoay tự do trở lại. Không thể chọn phím mà cài đặt chuột, một phím tắt hoặc phím giữ khác đã dùng.",
+    "nav.level_key.label": "Giữ cân bằng khi giữ phím",
+    "nav.level_key.press": "Nhấn một phím…",
+    "nav.level_key.taken_holding": "{key} đã được \"{setting}\" sử dụng.",
+    "nav.level_key.taken_mouse": "{key} đã được cài đặt chuột sử dụng: {action}.",
+    "nav.level_key.taken_shortcut": "{key} đã là phím tắt của {command}.",
+    "nav.level_key.unusable": "Không thể dùng {key} ở đây vì chính SolidCraft dùng phím này. Nhấn một phím khác."
+  },
+  "zh": {
+    "nav.level_key.help": "旋转时按住此键，视图保持水平。左右移动使模型绕垂直轴旋转。上下移动仍会越过顶部。松开此键即可恢复自由旋转。不能使用鼠标设置、快捷键或其他“按住按键时”设置已占用的键。",
+    "nav.level_key.label": "按住按键时保持水平",
+    "nav.level_key.press": "请按一个键…",
+    "nav.level_key.taken_holding": "{key} 已被“{setting}”使用。",
+    "nav.level_key.taken_mouse": "{key} 已被鼠标设置使用：{action}。",
+    "nav.level_key.taken_shortcut": "{key} 已是 {command} 的快捷键。",
+    "nav.level_key.unusable": "{key} 由 SolidCraft 自身使用，此处不能使用。请按其他键。"
+  }
+}

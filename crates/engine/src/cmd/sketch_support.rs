@@ -3,8 +3,9 @@
 use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::{Seg2, Vec2};
-use solidcraft_sketch::{Shape, intersections};
+use solidcraft_sketch::{Shape, intersections_within};
 
+use super::TOL;
 use crate::{Result, params::bad};
 
 /// A round support squares the piece in homogeneous form.
@@ -46,6 +47,11 @@ fn roots(c: &[f64], budget: &mut usize, cmd: &str) -> Result<Vec<f64>> {
     if c.len() == 1 {
         return Ok(Vec::new());
     }
+    // Each value on 0..1 is a weighted mean of the coefficients: all well clear of zero on one
+    // side, it has no root there, tangent or not, and spends no work looking (#34203).
+    if c.iter().all(|v| *v > 2.0 * eps) || c.iter().all(|v| *v < -2.0 * eps) {
+        return Ok(Vec::new());
+    }
     let d: Vec<f64> = c.windows(2).map(|w| (w[1] - w[0]) * (c.len() - 1) as f64).collect();
     let mut knots = roots(&d, budget, cmd)?;
     knots.extend([0.0, 1.0]);
@@ -83,10 +89,19 @@ fn roots(c: &[f64], budget: &mut usize, cmd: &str) -> Result<Vec<f64>> {
 }
 
 pub(super) fn hits(support: &Shape, seg: &Seg2, budget: &mut usize) -> Result<Vec<Vec2>> {
-    hits_for("sketch.extend", support, seg, budget)
+    // A line or arc that touches the support to within rounding stops the extension there, as it
+    // cuts in Trim: the exact crossings miss it whenever the rounding falls outside.
+    hits_for("sketch.extend", support, seg, budget, |x, y| intersections_within(x, y, TOL * 10.0))
 }
 
-pub(in crate::cmd) fn hits_for(cmd: &str, support: &Shape, seg: &Seg2, budget: &mut usize) -> Result<Vec<Vec2>> {
+/// The hits of `seg` on `support`; `meet` finds where two lines or circles cross.
+pub(in crate::cmd) fn hits_for(
+    cmd: &str,
+    support: &Shape,
+    seg: &Seg2,
+    budget: &mut usize,
+    meet: fn(&Shape, &Shape) -> Vec<Vec2>,
+) -> Result<Vec<Vec2>> {
     if let Seg2::Line { a, b } = *seg {
         let other = Shape::Line { a, b };
         if let Shape::Line { a: pa, b: pb } = *support
@@ -96,7 +111,7 @@ pub(in crate::cmd) fn hits_for(cmd: &str, support: &Shape, seg: &Seg2, budget: &
             // its way instead of failing.
             return Ok(Vec::new());
         }
-        return Ok(intersections(support, &other)
+        return Ok(meet(support, &other)
             .into_iter()
             .filter(|p| {
                 let d = b - a;
@@ -114,7 +129,7 @@ pub(in crate::cmd) fn hits_for(cmd: &str, support: &Shape, seg: &Seg2, budget: &
             // The same circle is passed over, so extend can find the next target.
             return Ok(Vec::new());
         }
-        return Ok(intersections(support, &other)
+        return Ok(meet(support, &other)
             .into_iter()
             .filter(|p| {
                 let t = (((*p - center).angle() - start) * sweep.signum()).rem_euclid(std::f64::consts::TAU);
@@ -230,6 +245,18 @@ mod tests {
         let found = hits(&circle, &target, &mut 10000).unwrap();
         assert_eq!(found.len(), 1, "degree fourteen tangent {found:?}");
         assert!(found[0].dist(Vec2::new(20.0, 0.0)) < 1e-7);
+    }
+
+    /// #34203: a zigzag span wholly below the line y = 100 has no root and spends no work, though
+    /// its height turns twice; one that crosses still needs the work.
+    #[test]
+    fn a_piece_clear_of_the_line_spends_no_work() {
+        let target = Seg2::Cubic { p0: Vec2::new(0.0, -10.0), p1: Vec2::new(3.0, 30.0), p2: Vec2::new(7.0, -30.0), p3: Vec2::new(10.0, 10.0) };
+        let above = Shape::Line { a: Vec2::new(1000.0, 100.0), b: Vec2::new(1002.0, 100.0) };
+        assert_eq!(hits(&above, &target, &mut 0).unwrap(), Vec::new());
+        let across = Shape::Line { a: Vec2::new(1000.0, 0.0), b: Vec2::new(1002.0, 0.0) };
+        assert!(hits(&across, &target, &mut 0).is_err());
+        assert_eq!(hits(&across, &target, &mut 10000).unwrap().len(), 3);
     }
 
     #[test]

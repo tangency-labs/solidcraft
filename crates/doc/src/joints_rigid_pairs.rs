@@ -56,8 +56,11 @@ pub(super) fn collapse(doc: &Document, asm: &Assembly, st: &ModelState, held: &H
     if by_pair.is_empty() {
         return None;
     }
-    // A component-pattern copy is placed from its seed, not by its joints.
-    let copies = doc.pattern_occurrence_seeds();
+    // A component-pattern copy or associative mirror image is placed from its source, not by its joints.
+    let mut copies = doc.pattern_occurrence_seeds();
+    for (image, source) in doc.mirror_occurrence_sources() {
+        copies.entry(image).or_insert(source);
+    }
     let linked: BTreeSet<u64> = asm.links.iter().flat_map(|l| [l.a, l.b]).collect();
     let driven: BTreeSet<u64> = held.keys().map(|(id, _)| *id).collect();
     let params = Params::new(doc);
@@ -154,10 +157,11 @@ fn solve_pair<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
     let (first, rest) = joints.split_first()?;
     let tree = Tree {
         joints: joints.iter().map(|j| (j.id, *j)).collect(),
-        frames,
-        fixed: BTreeMap::from([(a, IDENTITY)]),
-        parent: BTreeMap::from([(b, (a, first.id, first.a.occurrence == a))]),
-        order: vec![b],
+        frames: std::sync::Arc::new(frames),
+        fixed: std::sync::Arc::new(BTreeMap::from([(a, IDENTITY)])),
+        parent: std::sync::Arc::new(BTreeMap::from([(b, (a, first.id, first.a.occurrence == a))])),
+        order: std::sync::Arc::new(vec![b]),
+        stored: Values::new(),
     };
     let closing: Vec<u64> = rest.iter().map(|j| j.id).collect();
     let asm = Assembly { joints: joints.iter().map(|j| (*j).clone()).collect(), ..Assembly::default() };
@@ -182,7 +186,7 @@ fn solve_pair<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
             return free == 0;
         }
         let mut dof = BTreeMap::from([(a, 0), (b, first.kind.dofs().len())]);
-        loop_dof(&tree, &closing, &asm, vals, &mut dof);
+        loop_dof(&tree, &closing, &asm, vals, &mut dof, None);
         dof.get(&b) == Some(&0)
     };
     // Joints with no values (rigid ones) have nothing to move or count: the first places B and
@@ -195,7 +199,7 @@ fn solve_pair<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
     if let Some(relative) = met(&vals) {
         return locked(&vals).then_some(Pair { relative, moved: Values::new() });
     }
-    let (moved, stuck, _) = close_loops(&tree, &closing, &asm, &Held::new(), &mut vals);
+    let (moved, stuck, _) = close_loops(&tree, &closing, &asm, &Held::new(), &mut vals, None);
     if !stuck.is_empty() {
         return None;
     }
@@ -319,6 +323,7 @@ fn rigid(id: u64, (a, b): (u64, u64), relative: &Mat, joints: &[&Joint]) -> Join
         values: Vec::new(),
         limits: Vec::new(),
         dynamics: Vec::new(),
+        reverse: false,
         flip: true,
         offset: 0.0,
         angle: 0.0,
@@ -330,6 +335,7 @@ fn rigid(id: u64, (a, b): (u64, u64), relative: &Mat, joints: &[&Joint]) -> Join
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
     }
 }
 

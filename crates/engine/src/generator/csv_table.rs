@@ -19,7 +19,8 @@ pub struct Table {
     index: BTreeMap<String, usize>,
 }
 
-/// Split CSV text into records. A cell may be quoted with `"` (`""` is a quote).
+/// Split CSV text into records. A cell may be quoted with `"` (`""` is a quote). A line ends with
+/// a line feed, a carriage return before it, or a carriage return alone ("CSV (Macintosh)").
 fn records(csv: &str) -> Result<Vec<Vec<String>>, String> {
     let mut out: Vec<Vec<String>> = Vec::new();
     let mut row: Vec<String> = Vec::new();
@@ -46,8 +47,8 @@ fn records(csv: &str) -> Result<Vec<Vec<String>>, String> {
         match c {
             '"' if cell.is_empty() => quoted = true,
             ',' => row.push(std::mem::take(&mut cell)),
-            '\r' => {}
-            '\n' => {
+            '\r' if chars.peek() == Some(&'\n') => {}
+            '\r' | '\n' => {
                 row.push(std::mem::take(&mut cell));
                 if row.len() > MAX_TABLE_COLUMNS {
                     return Err(format!("more than {MAX_TABLE_COLUMNS} columns"));
@@ -115,7 +116,8 @@ impl Table {
         if csv.len() > MAX_TABLE_BYTES {
             return Err(format!("larger than {} KiB", MAX_TABLE_BYTES / 1024));
         }
-        let mut recs = records(csv)?.into_iter();
+        // Spreadsheets saving "CSV UTF-8" start the file with a byte-order mark.
+        let mut recs = records(csv.strip_prefix('\u{feff}').unwrap_or(csv))?.into_iter();
         let Some(header) = recs.next() else { return Err("it has no header row".into()) };
         let columns: Vec<String> = header.iter().map(|h| h.trim().to_string()).collect();
         for (i, c) in columns.iter().enumerate() {

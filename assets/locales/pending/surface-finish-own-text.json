@@ -1,0 +1,44 @@
+{
+  "bg": {
+    "ui.design_properties.finish": "Повърхностна обработка"
+  },
+  "bs": {
+    "ui.design_properties.finish": "Površinska obrada"
+  },
+  "gl": {
+    "ui.design_properties.finish": "Acabado"
+  },
+  "hr": {
+    "ui.design_properties.finish": "Površinska obrada"
+  },
+  "hu": {
+    "ui.design_properties.finish": "Felületkezelés"
+  },
+  "id": {
+    "ui.design_properties.finish": "Hasil akhir"
+  },
+  "lo": {
+    "ui.design_properties.finish": "ການຕົບແຕ່ງພື້ນຜິວ"
+  },
+  "ms": {
+    "ui.design_properties.finish": "Kemasan permukaan"
+  },
+  "nb": {
+    "ui.design_properties.finish": "Overflatebehandling"
+  },
+  "nl": {
+    "ui.design_properties.finish": "Afwerking"
+  },
+  "pt-PT": {
+    "ui.design_properties.finish": "Acabamento"
+  },
+  "ro": {
+    "ui.design_properties.finish": "Finisaj"
+  },
+  "sr": {
+    "ui.design_properties.finish": "Површинска обрада"
+  },
+  "zh-TW": {
+    "ui.design_properties.finish": "表面處理"
+  }
+}
