@@ -160,13 +160,19 @@ struct Flat {
 }
 
 impl Flat {
-    /// Whether the surface from `a` past `middle` to `b` is flat enough.
-    fn along(&self, a: &Corner, middle: &Corner, b: &Corner) -> bool {
+    /// Whether the surface is flat enough from the first of a run of corners to the last, as told
+    /// by all those between, which divide it evenly.
+    fn along(&self, run: &[Corner]) -> bool {
+        let [a, inside @ .., b] = run else {
+            return true;
+        };
         let near = |p: &Corner, q: &Corner| p.normal.dot(q.normal) >= self.cos;
-        middle.at.dist((a.at + b.at) * 0.5) <= self.chord
-            && near(a, b)
-            && near(a, middle)
-            && near(middle, b)
+        let parts = inside.len() as f64 + 1.0;
+        near(a, b)
+            && (1..).zip(inside).all(|(i, corner)| {
+                let straight = a.at.lerp(b.at, f64::from(i) / parts);
+                corner.at.dist(straight) <= self.chord && near(a, corner) && near(corner, b)
+            })
     }
 
     /// Whether four corners lie nearly in one plane. On a twisted surface every line may be
@@ -427,14 +433,12 @@ impl<'a> Surface<'a> {
             }
             let stride = stored / steps;
             let mut rows = lines.iter().flat_map(|line| &line.spans);
+            // Every corner that was read is an end of a step or lies inside one.
             let along = rows.all(|span| {
-                let corner = |at: usize| span.row.get(at);
                 (0..steps).all(|step| {
                     let from = step * stride;
-                    match [from, from + stride / 2, from + stride].map(corner) {
-                        [Some(a), Some(middle), Some(b)] => flat.along(a, middle, b),
-                        _ => true,
-                    }
+                    let run = span.row.get(from..=from + stride);
+                    run.is_none_or(|run| flat.along(run))
                 })
             });
             let across = || {
@@ -493,7 +497,7 @@ fn between(left: &Line, middle: &Line, right: &Line, flat: &Flat) -> bool {
             .zip(&right.spans)
             .all(|((a, m), b)| {
                 let mut places = a.row.iter().zip(&m.row).zip(&b.row);
-                places.all(|((a, m), b)| flat.along(a, m, b))
+                places.all(|((a, m), b)| flat.along(&[*a, *m, *b]))
             })
 }
 
@@ -933,6 +937,27 @@ mod tests {
                 let middle = (p.at + q.at) * 0.5;
                 near(middle.z, middle.x * middle.y * 1e-3, CHORD);
             }
+        }
+    }
+
+    /// Read in four steps along v, its ridge shows at the first of them only, and what is on either
+    /// side of it and half way along is flat.
+    #[test]
+    fn a_ridge_at_a_quarter_of_the_way_is_not_cut_off() {
+        // 0.3 high at y = 2.5 and 0.5 wide.
+        let height = |y: f64| 0.3 * det::exp(-((y - 2.5) / 0.5) * ((y - 2.5) / 0.5));
+        let mut face = square(|_| Some(vec![[0.0, 10.0]]));
+        face.surface = Box::new(move |x, y| {
+            let out = v(0.0, height(y) * (y - 2.5) / 0.125, 1.0);
+            (v(x, y, height(y)), out / out.len(), out.len())
+        });
+        let got = read(face).unwrap();
+        assert!(got.len() > 16);
+        let highest = got.iter().flatten().map(|c| c.at.z).fold(0.0, f64::max);
+        near(highest, 0.3, 1e-9);
+        for (p, q) in got.iter().flat_map(|[a, b, c]| [(a, b), (b, c), (c, a)]) {
+            let middle = (p.at + q.at) * 0.5;
+            near(middle.z, height(middle.y), CHORD);
         }
     }
 
