@@ -413,7 +413,7 @@ fn folder_menu(app: &mut SolveApp, response: &egui::Response, folder: &Folder, v
         menu_items(app, &[], &[folder.id])
     });
     let mut ungroup = Item::action("ungroup", "Ungroup", "feature_group");
-    ungroup.tip = Some("Keep its features and folders in the history".into());
+    ungroup.tip = Some(tr!(app, "timeline.ungroup_tip").into());
     items.extend([
         ungroup,
         Item::sep(),

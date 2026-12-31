@@ -313,6 +313,60 @@ fn a_component_renamed_to_a_taken_name_takes_the_next_number() {
     assert_eq!(name_of(&h, a), "Base");
 }
 
+/// A placement with a name of its own, as an import gives it, shows that name in its row: F2, a
+/// slow second click and the menu's Rename edit it, and the menu's Rename Component the part's.
+/// A placement named after its component still renames the component (#33891).
+#[test]
+fn renaming_a_placement_edits_the_name_its_row_shows() {
+    use crate::context_menu::{RenameWhat, Target};
+    let mut h = Harness::new();
+    let made = h.app.run("component.create", json!({"name": "Plate"})).unwrap();
+    let component = made["component"].as_u64().unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    let first = h.app.session.doc.occurrences.iter().find(|o| o.component == component).map(|o| o.id).unwrap();
+    let second = h.app.run("occurrence.copy", json!({"component": component, "translate": [20,0,0]})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("occurrence.rename", json!({"occurrence": second, "name": "Left plate"})).unwrap();
+    let names = |h: &Harness| {
+        let doc = &h.app.session.doc;
+        let of = |id: u64| doc.occurrences.iter().find(|o| o.id == id).map(|o| o.name.clone()).unwrap();
+        (doc.components.iter().find(|c| c.id == component).map(|c| c.name.clone()).unwrap(), of(first), of(second))
+    };
+    let select = |h: &mut Harness, id: u64| {
+        h.app.run("select.set", json!({"items": [Sel::Occurrence { path: vec![id] }]})).unwrap();
+        h.settle();
+    };
+    select(&mut h, second);
+    h.step(&json!({"key": "F2"})).unwrap();
+    let begun = h.app.menu.rename.clone().expect("F2 begins a rename");
+    assert_eq!((begun.what, begun.text.as_str()), (RenameWhat::Occurrence(second), "Left plate"));
+    h.step(&json!({"text": "Right plate"})).unwrap();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert_eq!(names(&h), ("Plate".into(), "Plate:1".into(), "Right plate".into()));
+
+    select(&mut h, first);
+    h.step(&json!({"key": "F2"})).unwrap();
+    assert_eq!(h.app.menu.rename.as_ref().map(|r| r.what.clone()), Some(RenameWhat::Component(component)));
+    h.step(&json!({"key": "Escape"})).unwrap();
+
+    h.app.run("select.set", json!({"items": []})).unwrap();
+    h.settle();
+    let row = format!("row:occurrence:{second}");
+    h.step(&json!({"click": {"handle": row}})).unwrap();
+    h.frames(30);
+    h.step(&json!({"click": {"handle": row}})).unwrap();
+    h.frames(30);
+    let inline = h.app.menu.rename.clone().expect("a slow second click begins a rename");
+    assert!(inline.inline && inline.what == RenameWhat::Occurrence(second), "{inline:?}");
+    h.step(&json!({"key": "Escape"})).unwrap();
+
+    for (id, want) in [(first, vec![json!({"component": component})]), (second, vec![json!({"occurrence": second}), json!({"component": component})])]
+    {
+        let menu = crate::context_menu::entries(&h.app, &Target::Occurrence { path: vec![id] });
+        let found: Vec<Value> = menu.into_iter().filter(|item| item.id == "ui.rename").filter_map(|item| item.params).collect();
+        assert_eq!(found, want);
+    }
+}
+
 #[test]
 fn folder_visibility_target_clears_when_the_user_moves_on() {
     for action in
@@ -1132,6 +1186,46 @@ fn ctrl_click_body_eye_isolates_while_plain_click_toggles() {
     h.step(&json!({"click":{"handle":"eye:Two"}})).unwrap();
     h.settle();
     assert!(body_hidden(&h, "Two") && !body_hidden(&h, "One") && !body_hidden(&h, "Three"), "plain click toggles only Two");
+}
+
+/// Ctrl-clicking the eye of a sketch or a construction item hides the others of its folder and
+/// nothing else, in one undo step (#17864).
+#[test]
+fn ctrl_click_isolates_a_sketch_and_a_construction_item_in_their_folders() {
+    let mut h = Harness::new();
+    three_bodies(&mut h);
+    for name in ["Low", "Mid", "High"] {
+        h.app.run("sketch.create", json!({"plane":"XY","name":name})).unwrap();
+        h.app.run("sketch.circle.center", json!({"center":[0,0],"radius":5})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("construct.plane.offset", json!({"base":"XY","offset":10,"name":format!("Plane {name}")})).unwrap();
+    }
+    h.app.tree.expanded.extend(["c0/sketches".to_string(), "c0/construction".to_string()]);
+    h.settle();
+    let shown = |h: &Harness| -> Vec<&str> {
+        let s = &h.app.session;
+        let sketch = |name: &str| solidcraft_engine::view::sketch_shown(s, s.doc.find_feature(name).unwrap().id);
+        let planes = ["Plane Low", "Plane Mid", "Plane High"].into_iter().filter(|name| s.construction_visible(name));
+        ["Low", "Mid", "High"].into_iter().filter(|name| sketch(name)).chain(planes).collect()
+    };
+    let all = shown(&h);
+    assert_eq!(all.len(), 6);
+    for (eye, left) in [("Mid", ["Mid", "Plane Low", "Plane Mid", "Plane High"]), ("Plane Mid", ["Low", "Mid", "High", "Plane Mid"])] {
+        let undo = h.app.session.undo.len();
+        h.step(&json!({"click":{"handle":format!("eye:{eye}")},"ctrl":true})).unwrap();
+        h.settle();
+        assert_eq!(shown(&h), left);
+        assert!(!["One", "Two", "Three"].iter().any(|body| body_hidden(&h, body)), "the bodies stay");
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.settle();
+        assert_eq!(shown(&h), all);
+        h.step(&json!({"click":{"handle":format!("eye:{eye}")}})).unwrap();
+        h.settle();
+        assert_eq!(shown(&h).len(), 5, "a plain click hides {eye} alone");
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.settle();
+    }
 }
 
 /// Ctrl-clicking a placement eye isolates that occurrence without hiding its own bodies.
@@ -3556,6 +3650,29 @@ fn origin_rows_pick_hidden_planes_for_create_sketch() {
             support => support,
         };
         assert_eq!(support, &PlaneRef::Origin { name: plane.into() }, "{plane}: uses its origin plane");
+    }
+}
+
+/// A double-click on an origin plane's Browser row starts the first sketch of an empty design on
+/// it, also while the Origin is hidden. In a design with a body it selects the plane (#37113).
+#[test]
+fn double_clicking_an_origin_plane_row_starts_the_first_sketch() {
+    for empty in [true, false] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        if !empty {
+            h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+        }
+        h.app.set_origin_shown(false);
+        h.app.tree.expanded.insert("origin".into());
+        h.frames(4);
+        h.step(&json!({"click":{"handle":"row:XZ"},"double":true})).unwrap();
+        h.settle();
+        assert_eq!(h.app.session.active_sketch.is_some(), empty);
+        assert!(h.app.dialog.is_none());
+        if !empty {
+            assert_eq!(h.app.session.selection, [solidcraft_engine::Sel::Plane { name: "XZ".into(), feature: None }]);
+        }
     }
 }
 
