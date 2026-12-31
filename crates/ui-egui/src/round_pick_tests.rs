@@ -262,7 +262,7 @@ fn point_inputs_take_a_circles_centre() {
     h.app.start("solid.hole");
     let d = h.app.dialog.clone().unwrap();
     let hits = [hit(&rim), hit(&cap)];
-    let snap = d.face_snap(&h.app.session, &hits);
+    let snap = d.face_snap(&h.app.session, &hits, true);
     let Some(Sel::Face { point, .. }) = d.candidate_on(&h.app.session, &hit(&rim), snap.as_ref()) else { panic!("no place") };
     assert!(point.dist(Vec3::new(40.0, 0.0, 10.0)) < 1e-6, "{point:?}");
 }
@@ -370,8 +370,12 @@ fn every_point_field_takes_every_kind_of_model_point() {
         Value::String(kind) => reference["type"] == "snap" && reference["kind"] == json!(kind),
         whole => reference == whole,
     };
+    // Offset Plane keeps the round edge that was picked, which stands for its centre (#40242).
+    let Sel::Edge { point: on_rim, .. } = &rim else { panic!("{rim:?}") };
+    let rim_kept = json!({"edge": [on_rim.x, on_rim.y, on_rim.z]});
     for (cmd, label, key) in [("construct.plane.offset", "Through point", "through"), ("construct.plane.at_angle", "Pivot", "pivot")] {
         for (kind, over, hit, at, want) in &kinds {
+            let want = if (key, *kind) == ("through", "circle centre") { &rim_kept } else { want };
             let input = point_field(&mut h, cmd, label);
             let sel = point_pick(&mut h, *over, hit).unwrap_or_else(|| panic!("{cmd}, {label}: no {kind}"));
             let d = h.app.dialog.as_mut().unwrap();
@@ -449,6 +453,49 @@ fn a_point_field_leaves_a_sketch_point_on_another_copy() {
         assert!(!d.inputs.iter().any(|i| i.items.contains(&placed)), "{cmd}: {:?}", d.inputs);
         h.app.session.selection.clear();
     }
+}
+
+/// A Pivot picked in the middle of an edge is still sent as that middle after the pointer has woken
+/// more points than the dialog remembers. As a bare vertex it would be the nearest corner.
+#[test]
+fn a_picked_middle_outlasts_the_points_woken_after_it() {
+    use solidcraft_engine::snap::{SnapKind, SnapPoint, snap_points};
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Box"})).unwrap();
+    h.frames(2);
+    let edge = |h: &Harness, at: Vec3| crate::dialogs::edge_sel(&h.app.session, at).unwrap();
+    let pivot = point_field(&mut h, "construct.plane.at_angle", "Pivot");
+    let front = edge(&h, Vec3::new(10.0, 0.0, 20.0));
+    let woken = snap_points(&h.app.session, &front);
+    let middle = woken.iter().find(|p| p.kind == SnapKind::Middle).unwrap().at;
+    assert!(middle.dist(Vec3::new(20.0, 0.0, 20.0)) < 1e-9, "{middle:?}");
+    h.app.viewport.snapped = woken.into_iter().map(|p| (front.clone(), p)).collect();
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![Sel::Plane { name: "XY".into(), feature: None }];
+    d.inputs[1].items = vec![Sel::Axis { name: "Y".into(), feature: None }];
+    d.inputs[pivot].items = vec![Sel::Vertex { body: "Box".into(), point: middle }];
+    let sent = |h: &Harness| crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1["pivot"].clone();
+    let picked = sent(&h);
+    assert_eq!((&picked["type"], &picked["kind"]), (&json!("snap"), &json!("middle")), "{picked}");
+    // Many other points woken since, then one more edge under the pointer.
+    let others =
+        (0..300).map(|i| (front.clone(), SnapPoint { at: Vec3::new(1000.0 + f64::from(i), 0.0, 0.0), kind: SnapKind::End, body: "Box".into() }));
+    h.app.viewport.snapped.extend(others);
+    let hover = |h: &mut Harness, at: Vec3| {
+        let Sel::Edge { body, index, point } = edge(h, at) else { panic!("an edge") };
+        h.app.viewport.hover = Some(Hit::Edge { body, index, mid: point, point });
+        crate::snap_wake::update(&mut h.app, &[], false, None);
+    };
+    hover(&mut h, Vec3::new(10.0, 30.0, 0.0));
+    assert_eq!(h.app.viewport.snapped.len(), 257, "the pick and 256 others: the oldest are forgotten");
+    assert_eq!(sent(&h), picked);
+    // A field holding more picks than that still remembers the middle woken next.
+    let picks = h.app.viewport.snapped.iter().map(|(_, p)| Sel::Vertex { body: "Box".into(), point: p.at }).collect();
+    h.app.dialog.as_mut().unwrap().inputs[pivot].items = picks;
+    hover(&mut h, Vec3::new(10.0, 30.0, 20.0));
+    let next = h.app.viewport.woken.points.iter().find(|p| p.kind == SnapKind::Middle).unwrap().at;
+    assert!(next.dist(Vec3::new(20.0, 30.0, 20.0)) < 1e-9, "{next:?}");
+    assert!(crate::snap_wake::snapped(&h.app, next).is_some() && crate::snap_wake::snapped(&h.app, middle).is_some());
 }
 
 /// #39319: a Pivot picked in the middle of an edge stays the middle. The plane follows it, an
@@ -548,4 +595,46 @@ fn an_edited_plane_about_a_sketch_line_keeps_its_side_and_its_pivot() {
     d.pick(&h.app.session, Sel::Vertex { body: String::new(), point: Vec3::ZERO });
     redefine(&mut h, &d);
     check(&h, 136.0, Vec3::ZERO, "edited with the origin as the pivot");
+}
+
+/// Offset Plane's Through point, a round edge with no snap woken: the plane goes through its
+/// centre, not the vertex on the edge (#40242).
+#[test]
+fn offset_plane_through_a_round_edge_goes_through_its_centre() {
+    let mut h = Harness::new();
+    h.app.run("solid.cylinder", json!({"base": [0, 0, 20], "axis": [1, 0, 0], "radius": 10, "height": 40, "body_name": "Rod"})).unwrap();
+    h.frames(2);
+    let rim = {
+        let st = h.app.session.world_state().unwrap();
+        let b = st.body("Rod").unwrap();
+        let mesh = b.mesh();
+        let (index, e) = mesh
+            .edges
+            .iter()
+            .enumerate()
+            .find(|(index, _)| solidcraft_engine::kernel::edge_circle(&b.body, *index).is_some_and(|c| c.center.x > 39.0))
+            .unwrap();
+        // A point on the edge off the height of its centre.
+        let point = *e.iter().max_by(|a, b| a.z.total_cmp(&b.z)).unwrap();
+        Sel::Edge { body: "Rod".into(), index, point }
+    };
+    h.app.start("construct.plane.offset");
+    let mut d = h.app.dialog.clone().unwrap();
+    d.active = 1;
+    d.inputs[0].items = vec![Sel::Plane { name: "XY".into(), feature: None }];
+    let picked = d.candidate(&h.app.session, &hit(&rim)).unwrap();
+    // The preview is drawn there too.
+    let shown = crate::dialogs_cell_grid::anchor_point(&h.app, &picked).unwrap();
+    assert!((shown.z - 20.0).abs() < 1e-6, "{shown:?}");
+    d.inputs[1].items = vec![picked];
+    let cmds = crate::dialogs::apply_commands(&h.app, &d).unwrap();
+    h.app.dialog = None;
+    let (_, p) = cmds.into_iter().find(|(c, _)| c == "construct.plane.offset").unwrap();
+    let made = h.app.run("construct.plane.offset", p.clone()).unwrap();
+    h.frames(2);
+    let st = h.app.session.world_state().unwrap();
+    let id = made["feature"].as_u64().unwrap();
+    let built = &st.construct.iter().find(|c| c.feature == id).unwrap().geom;
+    let solidcraft_engine::doc::construct::ConstructGeom::Plane(plane) = built else { panic!("{built:?}") };
+    assert!((plane.origin.z - 20.0).abs() < 1e-6, "{p}: {:?}", plane.origin);
 }

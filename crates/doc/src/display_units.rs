@@ -44,6 +44,14 @@ pub fn length_number(mm: f64, units: &str, decimals: u8) -> String {
     format!("{:.*}", length_precision(value, units, decimals), value)
 }
 
+/// The decimals that show the first significant digit of `value`, already in the unit shown: at least
+/// `decimals`, and `None` when it needs more than `most`. For a length that `decimals` would show as 0.
+pub(crate) fn first_digit_decimals(value: f64, decimals: u8, most: u8) -> Option<u8> {
+    // A conversion can leave 0.001 a hair under it.
+    const ONE: f64 = 1.0 - 1e-9;
+    (decimals..=most).find(|places| value.abs() * 10_f64.det_powi(i32::from(*places)) >= ONE)
+}
+
 /// A length in millimetres in `units`, with `decimals` (for display).
 pub fn format_length(mm: f64, units: &str, decimals: u8) -> String {
     let (_, u) = unit_scale(units);
@@ -203,6 +211,15 @@ pub fn mass_number(grams: f64, unit: &str, decimals: u8) -> Result<String> {
 /// A mass in grams with its unit's name ([`mass_number`]): 9420 g in kilograms reads "9.42 kg".
 pub fn format_mass(grams: f64, unit: &str, decimals: u8) -> Result<String> {
     Ok(format!("{} {}", mass_number(grams, unit, decimals)?, unit.trim()))
+}
+
+/// `shown`, a mass as a drawing prints it: where that reads as zero and the mass isn't zero, the mass in `unit` to
+/// two significant digits instead ([`mass_number`]), so a small part isn't printed as having no mass.
+pub fn legible_mass(shown: String, grams: f64, unit: &str, decimals: u8) -> String {
+    if grams > 0.0 && shown.chars().all(|c| matches!(c, '0' | '.')) {
+        return mass_number(grams, unit, decimals).unwrap_or(shown);
+    }
+    shown
 }
 
 /// Select a dimension's separate unit mark using the drawing's resolved length unit.

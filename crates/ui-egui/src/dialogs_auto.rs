@@ -11,8 +11,8 @@
 //! for Automatic, which hands the choice back to the picks.
 
 use super::{
-    AXES, Accept, CURVES, Dialog, EDGES, FACES, Kind, PLANES, SelInput, apply_commands, fits, one_line_angle_plane, planar_face, selection,
-    takes_as_axis,
+    AXES, Accept, CURVES, Dialog, EDGES, FACES, Kind, PLANES, SelInput, apply_commands, axis_input_takes, finished_sketch_pick, fits,
+    one_line_angle_plane, planar_face, selection,
 };
 use crate::SolveApp;
 use crate::dialogs::tool_body::{ToolBody, render};
@@ -178,7 +178,14 @@ pub(super) fn candidate(s: &Session, h: &Hit) -> Option<Sel> {
 /// The tool's window, with the selection as its first picks.
 pub(super) fn start(app: &SolveApp, tool: &str) -> Option<Dialog> {
     let tool = solidcraft_engine::find_command(tool)?.id;
-    let picks: Vec<Sel> = app.session.selected_items().unwrap_or_default().into_iter().filter(|sel| fits(PICKS, sel)).take(MAX).collect();
+    // No method of Axis takes a curve that isn't straight, so a selected circle is no pick for it.
+    let sketch_picks = if tool == "construct.axis" { PICKS & !CURVES } else { PICKS };
+    let selected = app.session.selected_items().unwrap_or_default();
+    let picks: Vec<Sel> = selected
+        .into_iter()
+        .filter_map(|sel| if fits(PICKS, &sel) { Some(sel) } else { finished_sketch_pick(&app.session, sketch_picks, &sel) })
+        .take(MAX)
+        .collect();
     Some(choose(app, tool, picks, None))
 }
 
@@ -203,7 +210,7 @@ pub(super) fn for_edit(d: &mut Dialog) {
 fn carried(d: &Dialog) -> (Vec<Sel>, Vec<(Sel, Value)>) {
     let mut picks = Vec::new();
     let mut saved = Vec::new();
-    for (i, input) in d.inputs.iter().enumerate() {
+    for (i, input) in d.inputs.iter().take(d.support_count()).enumerate() {
         let key = super::stored_input_reference_key(d, i);
         let mut rows = match key {
             Some(key) if input.multi => super::saved_rows(d, key),
@@ -272,7 +279,8 @@ pub(super) fn sync(app: &SolveApp, d: &mut Dialog) {
     if d.editing.is_some() && a.asked.is_some() && !a.dirty {
         return;
     }
-    let items = d.items();
+    // Local frame references never choose the plane construction method.
+    let items: Vec<_> = d.inputs.iter().take(d.support_count()).flat_map(|i| i.items.iter().cloned()).collect();
     if !a.dirty && items == a.placed {
         return;
     }
@@ -289,6 +297,11 @@ pub(super) fn sync(app: &SolveApp, d: &mut Dialog) {
     let mut was = std::mem::replace(d, Dialog::new(Kind::ConstructAuto { command: tool }, Vec::new()));
     let undo = std::mem::take(&mut was.drag_undo);
     *d = choose(app, tool, picks, Some(&was));
+    let support = was.support_count();
+    if let Some(form) = was.attachment {
+        d.attachment = Some(form);
+        d.inputs.extend(was.inputs.into_iter().skip(support));
+    }
     // The same window, chosen again: its drags and picks still go back with Undo.
     d.drag_undo = undo;
 }
@@ -299,7 +312,11 @@ fn takes(s: &Session, inp: &SelInput, sel: &Sel) -> bool {
         Sel::Face { body, index, .. } => inp.accept & FACES != 0 || planar_face(s, body, *index).is_some(),
         _ => true,
     };
-    (inp.multi || inp.items.is_empty()) && fits(inp.accept, sel) && !inp.rejects(sel) && planar_ok && (!inp.is_axis() || takes_as_axis(s, sel))
+    (inp.multi || inp.items.is_empty())
+        && fits(inp.accept, sel)
+        && !inp.rejects(sel)
+        && planar_ok
+        && (!inp.is_axis() || axis_input_takes(s, inp, sel))
 }
 
 /// Put every one of `picks` in an input of `d` that takes it, the first way `good` accepts.
