@@ -741,6 +741,7 @@ as installed when its configuration folder exists, and no client program is star
 | `vscode` | VS Code's user `mcp.json` |
 | `muse` | `$XDG_CONFIG_HOME/muse/settings.json` or `~/.config/muse/settings.json` (Muse Code; a new file gets `"schema_version": 1`) |
 | `atomcode` | `$ATOMCODE_HOME` or `~/.atomcode`, `mcp.json` ([AtomCode](https://github.com/atomgit-atomcode/atomcode)) |
+| `antigravity` | `~/.gemini/config/mcp_config.json` (or legacy `~/.gemini/antigravity/mcp_config.json`, Google Antigravity) |
 
 Only the `solidcraft` entries change; everything else in the file (other servers, comments, order)
 stays as it was. Updates replace the file atomically and keep the previous version as `<name>.bak`.
