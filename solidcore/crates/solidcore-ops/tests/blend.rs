@@ -7181,21 +7181,6 @@ fn smooth_radius(points: &[(f64, f64)], radii: &[f64], u: f64) -> f64 {
     c[0] * y * y * y + 3.0 * c[1] * x * y * y + 3.0 * c[2] * x * x * y + c[3] * x * x * x
 }
 
-/// The parameter of a whole circle (as a share, 0 to 1) at the share `s` of its length: the
-/// inverse of [`share_of_the_rim`], by bisection.
-fn parameter_of_the_rim(s: f64) -> f64 {
-    let (mut lo, mut hi) = (0.0, 1.0);
-    for _ in 0..60 {
-        let mid = 0.5 * (lo + hi);
-        if share_of_the_rim(mid) < s {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    0.5 * (lo + hi)
-}
-
 /// What a rolling-ball round of a circular rim of radius `rim` takes off, between a flat face and
 /// a straight wall square to it, the material inside the rim's circle (a cylinder's top) or
 /// `outside` it (a hole's rim), its radius `law(s)` at the share `s` of the rim's length from its
@@ -7350,7 +7335,7 @@ fn off_its_law(
 /// starts round the rim), within the kernel's tolerance over the round's area: the rim's length
 /// times a quarter turn of its widest section, 1e-5 pi^2 20 4 = 0.0079. The law lies where it is
 /// laid, from the rim's vertex, where each round is started ([`off_its_law`]: this law is the same
-/// both ways round; the hole's below and those read in the rim's parameter are not).
+/// both ways round; the hole's below and those of the test after this one are not).
 #[test]
 fn a_smooth_variable_round_of_a_rim_builds_wherever_its_seam_lies() {
     all_fixes();
@@ -7389,18 +7374,21 @@ fn bezier(c: [f64; 4], u: f64) -> f64 {
     c[0] * v * v * v + 3.0 * c[1] * u * v * v + 3.0 * c[2] * u * u * v + c[3] * u * u * u
 }
 
-/// [`a_smooth_variable_round_of_a_rim_builds_wherever_its_seam_lies`] with a law the round does
-/// not take along the rim's length: 4, 2.5 at 0.3 and 4 back, and 4, 3 at 0.25, 2 at 0.6 and 4
-/// back. Its knot at 0.3 (or 0.6) lies inside a piece of the rim's length the fit holds the law
-/// to, where the law's curvature jumps, so the fit is refused and the law runs in the rim's
-/// parameter, as it did where the round built as it closes. The volume is the cylinder's less
-/// [`balls_take_off`]'s for that law: the radius at the share of the rim's parameter at each
-/// point ([`parameter_of_the_rim`]). Read along the length, the first law would take 0.149 more.
+/// [`a_smooth_variable_round_of_a_rim_builds_wherever_its_seam_lies`] with given radii that are
+/// not evenly round the rim: 4, 2.5 at 0.3 and 4 back, and 4, 3 at 0.25, 2 at 0.6 and 4 back. The
+/// law's curvature jumps at 0.3 and at 0.6, inside a piece of the rim's length. The law is fitted
+/// from given radius to given radius there, so it runs along the rim's length as any other: 2.5
+/// lies at 0.3 of the length.
+///
+/// The volume is the cylinder's, pi 20^2 24 = 30159.2895, less [`balls_take_off`]'s for the law at
+/// each share of the length, integrated between the given shares: 29899.6527 for the first law and
+/// 29937.6044 for the second, worked out apart from the kernel. Read in the rim's own parameter
+/// (four rational quarter arcs), as these laws were while the fit gave up at such a jump, they
+/// would leave 29899.8018 and 29937.8201, 0.149 and 0.216 more, against a tolerance of 0.0079.
 /// Neither law is the same both ways round, and each lies where it is laid, from the rim's vertex
-/// in the rim's direction ([`off_its_law`]): 2.5 at 0.3 of the rim's parameter, and about 3.2,
-/// not 2.5, at 0.7.
+/// in the rim's direction ([`off_its_law`]).
 #[test]
-fn a_smooth_variable_round_in_the_rim_s_parameter_builds_wherever_its_seam_lies() {
+fn a_smooth_variable_round_of_a_rim_with_uneven_radii_builds_wherever_its_seam_lies() {
     all_fixes();
     let near = 1e-5 * PI * PI * 20.0 * 4.0;
     let mut failures = Vec::new();
@@ -7409,12 +7397,9 @@ fn a_smooth_variable_round_in_the_rim_s_parameter_builds_wherever_its_seam_lies(
         vec![(0.0, 4.0), (0.25, 3.0), (0.6, 2.0), (1.0, 4.0)],
     ] {
         let (knots, radii) = smooth_law(&points);
-        let law = |s: f64| smooth_radius(&points, &radii, parameter_of_the_rim(s));
-        // (the law's knots, at the shares of the length their parameters have, and the quarters)
-        let mut cuts = vec![0.0, 0.25, 0.5, 0.75, 1.0];
-        cuts.extend(points.iter().map(|p| share_of_the_rim(p.0)));
-        cuts.sort_by(f64::total_cmp);
-        let want = PI * 400.0 * 24.0 - balls_take_off(20.0, false, &law, &cuts);
+        let law = |s: f64| smooth_radius(&points, &radii, s);
+        let shares: Vec<f64> = points.iter().map(|p| p.0).collect();
+        let want = PI * 400.0 * 24.0 - balls_take_off(20.0, false, &law, &shares);
         for seam in [0.0, 1e-4, 1.0, 45.0, 90.0, 200.0] {
             let what = format!("{points:?}, seam at {seam}");
             let b = circle_drawn_at(seam);
