@@ -207,6 +207,86 @@ fn a_limit_that_changes_unit_with_the_joint_type_goes() {
     assert!(r["values"][0]["value"].as_f64().is_some_and(|v| (v - 10.0).abs() < 1e-9), "{r}");
 }
 
+/// A value goes back to 0 with a type change that changes its unit, wherever the joint keeps it:
+/// the current value, the captured position and the timeline's Capture Position record. A hinge
+/// captured at 90 degrees, driven to 30 and made a slider slid 0.524 mm, and Revert Position then
+/// slid it 1.571 mm.
+#[test]
+fn a_value_that_changes_unit_with_the_joint_type_starts_again_at_zero() {
+    let mut s = cubes();
+    run(&mut s, "joint.create", json!({"type": "revolute", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}, "name": "Hinge"}));
+    let joint = |s: &Session| s.doc.assembly.joints.first().cloned().unwrap_or_else(|| panic!("no joint"));
+    let at = |s: &Session| place(s, "B", Vec3::new(25.0, 5.0, 0.0));
+    let records = |s: &Session| -> Vec<Vec<f64>> {
+        s.doc
+            .features
+            .iter()
+            .filter_map(|f| match &f.kind {
+                solidcraft_doc::FeatureKind::CapturePosition { joints, .. } => Some(joints.iter().map(|c| c.values.clone())),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    };
+    let seated = at(&s);
+    run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 90}));
+    run(&mut s, "component.capture_position", json!({}));
+    run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 30}));
+    assert!(records(&s).iter().any(|v| v.first().is_some_and(|v| *v > 1.0)), "{:?}", records(&s));
+    // A cylindrical joint's first value is an angle too: the turn and the capture stay.
+    run(&mut s, "joint.edit", json!({"joint": "Hinge", "type": "cylindrical"}));
+    assert!((joint(&s).values[0] - 30f64.to_radians()).abs() < 1e-9, "{:?}", joint(&s).values);
+    assert!(joint(&s).captured.is_some_and(|c| (c[0] - 90f64.to_radians()).abs() < 1e-9));
+    run(&mut s, "joint.edit", json!({"joint": "Hinge", "type": "slider"}));
+    assert_eq!(joint(&s).values, vec![0.0]);
+    assert!(near(at(&s), seated), "{:?} {seated:?}", at(&s));
+    assert_eq!(joint(&s).captured, Some(vec![0.0]));
+    assert!(records(&s).iter().all(|v| v == &[0.0]), "{:?}", records(&s));
+    run(&mut s, "component.revert_position", json!({}));
+    assert!(near(at(&s), seated), "{:?} {seated:?}", at(&s));
+}
+
+/// Rewriting the timeline's record is not a new capture: a value that keeps its unit stays where
+/// it was driven, and its captured position stays for Revert Position.
+#[test]
+fn a_value_that_keeps_its_unit_stays_when_the_record_is_rewritten() {
+    for keep_in_place in [false, true] {
+        let mut s = cubes();
+        run(&mut s, "joint.create", json!({"type": "cylindrical", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}, "name": "Sleeve"}));
+        let joint = |s: &Session| s.doc.assembly.joints.first().cloned().unwrap_or_else(|| panic!("no joint"));
+        let corner = |s: &Session| [b_corner(s), place(s, "B", Vec3::new(25.0, 5.0, 0.0))];
+        run(&mut s, "joint.drive", json!({"joint": "Sleeve", "values": [90, 10]}));
+        run(&mut s, "component.capture_position", json!({}));
+        run(&mut s, "joint.drive", json!({"joint": "Sleeve", "values": [30, 20]}));
+        let before = corner(&s);
+        // A ball's first value is an angle as the sleeve's is; its second was a distance.
+        run(&mut s, "joint.edit", json!({"joint": "Sleeve", "type": "ball", "keep_in_place": keep_in_place}));
+        assert_eq!(joint(&s).captured.map(|c| (c[0].to_degrees().round(), c[1])), Some((90.0, 0.0)), "{keep_in_place}");
+        if keep_in_place {
+            let after = corner(&s);
+            assert!(near(before[0], after[0]) && near(before[1], after[1]), "{before:?} {after:?}");
+        } else {
+            assert!((joint(&s).values[0] - 30f64.to_radians()).abs() < 1e-9, "{:?}", joint(&s).values);
+            run(&mut s, "component.revert_position", json!({}));
+            assert!((joint(&s).values[0] - 90f64.to_radians()).abs() < 1e-9, "{:?}", joint(&s).values);
+        }
+    }
+}
+
+/// keep_in_place still holds the part where it is when the value restarts at 0: the offset
+/// takes up the slide.
+#[test]
+fn a_type_change_that_keeps_the_part_in_place_restarts_the_value_too() {
+    let mut s = cubes();
+    run(&mut s, "joint.create", json!({"type": "revolute", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}, "name": "Hinge"}));
+    run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 90}));
+    let before = [b_corner(&s), place(&s, "B", Vec3::new(25.0, 5.0, 0.0))];
+    run(&mut s, "joint.edit", json!({"joint": "Hinge", "type": "slider", "keep_in_place": true}));
+    let after = [b_corner(&s), place(&s, "B", Vec3::new(25.0, 5.0, 0.0))];
+    assert!(near(before[0], after[0]) && near(before[1], after[1]), "{before:?} {after:?}");
+    assert!(s.doc.assembly.joints.first().is_some_and(|j| j.values == [0.0]));
+}
+
 #[test]
 fn text_that_names_no_parameter_is_kept_as_a_number() {
     let mut s = cubes();

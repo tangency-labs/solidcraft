@@ -577,6 +577,7 @@ mod tests {
             domain,
             counts: vec![n],
             curves,
+            run_on: Vec::new(),
             tol: TOL,
         };
         build_into(k, nb, g).unwrap();
@@ -842,6 +843,7 @@ mod tests {
             domain,
             counts: vec![2],
             curves: vec![half(0.0, 180.0), half(180.0, 360.0)],
+            run_on: Vec::new(),
             tol: TOL,
         };
         build_into(&mut k, &mut nb, g).unwrap();
@@ -967,6 +969,7 @@ mod tests {
             domain,
             counts: vec![4, 4],
             curves,
+            run_on: Vec::new(),
             tol: TOL,
         };
         build_into(&mut k, &mut nb, g).unwrap();
@@ -1061,6 +1064,7 @@ mod tests {
                     OrientType::Same,
                 ),
             ],
+            run_on: Vec::new(),
             tol: TOL,
         };
         build_into(k, &mut nb, g).unwrap();
