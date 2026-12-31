@@ -539,6 +539,8 @@ fn a_weld_lost_on_a_gone_part_before_its_suppressed_one_is_lost() {
     if let Some(line) = s.picks.get_mut("line") {
         line.swap(0, 1);
         line[0].body = Some("Gone".into());
+        // (a face the plate has would be found on the plate, as one that `Gone` was joined into)
+        line[0].name = Some("F9:+z".into());
     }
     let s = saved(s);
     let mut features = tee(-4.0, 60.0);

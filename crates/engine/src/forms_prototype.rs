@@ -228,10 +228,10 @@ impl Form {
         mut evaluate: impl FnMut(&crate::doc::forms::Definition) -> Result<DimensionShape>,
     ) -> Result<()> {
         if let Some(pipe) = &self.pipe {
-            let settings = if pipe.generator.is_some() {
-                "use Extrude settings to regenerate from its source profile"
-            } else {
-                "use Pipe settings to regenerate its source path"
+            let settings = match pipe.generator {
+                Some(crate::doc::forms::Generator::Extrude(_)) => "use Extrude settings to regenerate from its source profile",
+                Some(crate::doc::forms::Generator::Revolve(_)) => "use Revolve settings to regenerate from its source profile",
+                None => "use Pipe settings to regenerate its source path",
             };
             return Err(error(settings));
         }
@@ -1050,6 +1050,11 @@ impl Form {
         }
         let next = candidate.hierarchy.take().ok_or_else(|| error("missing uncapped Form source"))?;
         self.adopt_hierarchy(next, true)
+    }
+    /// Delete Edges on a refined Form, with the rules of `Hierarchy::delete_edges`.
+    pub fn delete_logical_edges(&mut self, edges: &[[usize; 2]], points: &[usize]) -> Result<()> {
+        let h = self.hierarchy.as_ref().ok_or_else(|| error("missing refined Form"))?;
+        self.adopt_hierarchy(h.delete_edges(edges, points).map_err(error)?, true)
     }
     pub fn dissolve_logical_edges(&mut self, edges: &[[usize; 2]]) -> Result<()> {
         let h = self.hierarchy.clone().map_or_else(|| solidcraft_feature_forms::hierarchy::Hierarchy::new(self.cage.clone()), Ok).map_err(error)?;

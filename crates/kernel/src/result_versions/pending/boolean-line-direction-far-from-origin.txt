@@ -1,1 +1,0 @@
-boolean: a straight edge several metres long and as far from the origin keeps its direction to a rounding, where its far end could come out 1e-7 mm to the side; an edge whose end that rounding moves by no more than 1e-9 mm is written as before
