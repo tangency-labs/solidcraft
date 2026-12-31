@@ -518,7 +518,8 @@ impl Choice {
         for f in &self.unread {
             let _ = writeln!(s, "ci: --affected: no package was found for {f}: only the merge batch tests it");
         }
-        // CI's times hold the heavy tests too, which the profile's own filter leaves out: hence "at most".
+        // About: CI's report holds the heavy tests too, which the profile's own filter leaves out, and
+        // lacks the newest ones and the ones for other systems, which run.
         let (mut run, mut run_time, mut left, mut left_time) = (0usize, 0.0, 0usize, 0.0);
         for (binary, tests) in times.0.iter().filter(|(b, _)| self.reached.contains(package_of(b))) {
             for (test, time) in tests {
@@ -531,7 +532,7 @@ impl Choice {
         }
         let minutes = |t: f64| (t / 60.0 / cpus.max(1) as f64).ceil();
         if run + left > 0 {
-            let _ = write!(s, "ci: --affected: at most {run} tests, about {} min at CI's speed on {cpus} CPUs", minutes(run_time));
+            let _ = write!(s, "ci: --affected: about {run} tests and {} min at CI's speed on {cpus} CPUs", minutes(run_time));
             if left > 0 {
                 let _ = write!(s, "; {left} slower ones (about {} min) are left to the merge batch and the nightly run", minutes(left_time));
             }
@@ -626,13 +627,13 @@ mod tests {
         let r = c.report(&t, 1);
         assert!(r.contains("engine changed: the tests of cmd::a\n"), "{r}");
         assert!(r.contains("io changed: all its tests\n"), "{r}");
-        assert!(r.contains("at most 3 tests, about 1 min at CI's speed on 1 CPUs; 2 slower ones"), "{r}");
+        assert!(r.contains("about 3 tests and 1 min at CI's speed on 1 CPUs; 2 slower ones"), "{r}");
         assert!(r.contains("(3 in all), the tests that take CI under 1.5 s"), "{r}");
         let r = c.report(&Times::default(), 1);
         assert!(r.contains("without CI's test times, all the tests of the packages that depend on them (3 in all)"), "{r}");
         assert!(!r.contains("under") && !r.contains(" min "), "{r}");
         let whole = choice(&[("ui", Part::Whole)], &["ui"]).report(&t, 1);
-        assert_eq!(whole, "ci: --affected: ui changed: all its tests\nci: --affected: at most 1 tests, about 1 min at CI's speed on 1 CPUs\n");
+        assert_eq!(whole, "ci: --affected: ui changed: all its tests\nci: --affected: about 1 tests and 1 min at CI's speed on 1 CPUs\n");
     }
 
     /// A changed test file runs its own slow tests: the program is named, as no test's name holds it.
@@ -646,7 +647,7 @@ mod tests {
         assert!(!c.by_change("engine::other", "slow") && !c.by_change("engine", "slow"));
         let r = c.report(&t, 1);
         assert!(r.contains("engine changed: the tests of cmd::a, tests/step_export.rs\n"), "{r}");
-        assert!(r.contains("at most 1 tests") && r.contains("; 2 slower ones"), "{r}");
+        assert!(r.contains("about 1 tests") && r.contains("; 2 slower ones"), "{r}");
     }
 
     /// A change in solidcore/ alone still says that ci does not test it.
