@@ -26,7 +26,7 @@ const TOP: Blocks = &[
 const END: Blocks = &[&["ui.show", "ui.hide", "body.visual_style", "ui.delete"]];
 
 const SELECT: Blocks = &[
-    &["select.set", "select.same_look", "select.same_surface"],
+    &["select.set", "select.same_look", "select.same_surface", "select.components"],
     &["select.boundary", "ui.tangentChain", "select.edge_loop", "select.parallel_edges"],
     &["select.invert", "ui.clear"],
     &["named_selection.save"],
@@ -73,6 +73,11 @@ fn append(list: &mut Vec<Item>, block: Vec<Item>) {
         list.push(Item::sep());
     }
     list.extend(block);
+}
+
+/// The Select submenu of a placement's menu, which keeps its other rows in its own groups.
+pub(super) fn select(children: Vec<Item>) -> Item {
+    Item::submenu("ui.menu.select", tr!("ui.select"), "select", children)
 }
 
 /// `rows`, a face's, an edge's or a body's, with the submenus.

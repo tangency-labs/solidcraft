@@ -31,6 +31,7 @@ fn schemas_and_the_key_check_agree() {
             "sketch_curves",
             "stamp",
             "structure",
+            "units",
             "visible_only",
         ],
     );
@@ -185,6 +186,17 @@ fn the_step_edition_schema_lists_what_the_type_reads() {
     ] {
         let read = serde_json::from_value::<ExportStepParams>(json!({"path": "a.step", "ap242_edition": edition}));
         assert_eq!(read.is_ok(), reads, "{edition}");
+    }
+}
+
+/// The schema lists the STEP length units the type reads, and nothing else.
+#[test]
+fn the_step_unit_schema_lists_what_the_type_reads() {
+    let schema = input_schema_for::<ExportStepParams>();
+    assert_eq!(schema.as_value()["$defs"]["StepUnitParam"]["enum"], json!(["mm", "cm", "m", "in", "ft"]));
+    for (units, reads) in [(json!("mm"), true), (json!("ft"), true), (json!(null), true), (json!("inch"), false), (json!(1), false)] {
+        let read = serde_json::from_value::<ExportStepParams>(json!({"path": "a.step", "units": units}));
+        assert_eq!(read.is_ok(), reads, "{units}");
     }
 }
 

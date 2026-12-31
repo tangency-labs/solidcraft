@@ -582,7 +582,7 @@ fn overfull(d: &Drawing, sheet: &Sheet, cells: &[CellText]) -> BTreeSet<String> 
 }
 
 /// Why a mass is empty, by the bodies that have no material to weigh them by: nothing when each has one.
-fn no_material(unmade: &Unmade) -> Option<String> {
+pub(super) fn no_material(unmade: &Unmade) -> Option<String> {
     let body = |(body, material): &(String, Option<String>)| match material {
         Some(material) => format!("{body} (its {material} isn't in the design or has no density)"),
         None => body.clone(),
