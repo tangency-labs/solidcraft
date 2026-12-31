@@ -3164,6 +3164,9 @@ pub fn thicken_opposite_sides_with(
 /// faces fails, the picked faces in two or more such components are offset component by
 /// component and put side by side unsewn (`components_apart`): a block's top and bottom moved
 /// in by half its height land exactly on each other, which the stitch refuses (#34218).
+///
+/// One face without a seam has no edge to be sewn to. With an edge shorter than `tolerance` it is
+/// stitched at its own tolerance ([`has_a_short_edge`]).
 pub fn offset_faces(body: &Body, picked: &[usize], distance: f64, tolerance: f64) -> Result<Body> {
     offset_faces_sewn(body, picked, distance, tolerance, true, true)
 }
@@ -3189,6 +3192,8 @@ fn offset_faces_sewn(body: &Body, picked: &[usize], distance: f64, tolerance: f6
     let (parts, offsets) = Parts::joined(&moved.iter().collect::<Vec<_>>())?;
     let c = parts.with_unchecked(&offsets, &unchecked).canonical()?;
     let tol = tolerance.max(c.brep.tolerance);
+    let alone = picked.len() == 1 && !closes_on_itself(r, picked);
+    let tol = if alone && has_a_short_edge(&c.brep, tol) { c.brep.tolerance } else { tol };
     let (result, h) = match imp::stitched_offsets(&c, tol) {
         Ok(stitched) => stitched,
         Err(e) if apart_on_refusal => return components_apart(e, body, picked, distance, tolerance),
@@ -3215,6 +3220,27 @@ fn offset_faces_sewn(body: &Body, picked: &[usize], distance: f64, tolerance: f6
     let rec = result.record();
     let h = faces.map(|faces| record_history(rec, 1, faces, |_, between, faces| record::meeting(between, faces)));
     Ok(result.with_checked_history(h, &record::counts(&[body])))
+}
+
+/// Whether one of the faces `picked` of `r` meets itself along an edge, as a full cylinder's side does
+/// along its seam: its offset is sewn there.
+fn closes_on_itself(r: &Brep, picked: &[usize]) -> bool {
+    picked.iter().any(|f| r.edges.iter().any(|e| e.uses.iter().filter(|u| u.face as usize == *f).count() > 1))
+}
+
+/// Whether an edge of the moved face `r` has its two ends apart, by more than the tolerance the face
+/// was made with, and by no more than `tol`. `tol` says how far apart the edges of two faces may lie
+/// and still be one edge; within one face such an edge is no gap to close, and a stitch at `tol` would
+/// make one vertex of its ends. The point of a flat cone turned part of the way opens into such an edge
+/// when it moves outward: by 0.1 at a half angle of 89° into an arc of radius 0.0017. An arc within the
+/// face's own tolerance is still a point.
+fn has_a_short_edge(r: &Brep, tol: f64) -> bool {
+    let end = |v: u32| r.vertices.get(v as usize).map(|v| Vec3::from(v.point));
+    let ends = r.edges.iter().filter_map(|e| {
+        let [a, b] = e.vertices;
+        Some([end(a)?, end(b)?])
+    });
+    cad_geom::close_points::joined_within(ends, r.tolerance, tol)
 }
 
 /// [`offset_faces`] after the stitch of all the moved faces failed on `e`: the picked faces in
@@ -9804,6 +9830,35 @@ mod tests {
                     assert!(rel(m.volume, t.abs() * area) < 1e-9, "{what}: volume {} vs {}", m.volume, t.abs() * area);
                 }
             }
+        }
+    }
+
+    // y = 5 - x²/20, extruded along z. The underlying surface has a knot at z = 5,
+    // just inside the trim. The two upright edges themselves are straight.
+    #[test]
+    fn thicken_a_sheet_trimmed_just_past_a_surface_knot() {
+        let section = [(-10.0, 0.0), (-5.0, 5.0), (0.0, 5.0), (5.0, 5.0), (10.0, 0.0)];
+        let u = vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0];
+        let bottom = 5.0 - 1e-7;
+        let row = |z| section.map(|(x, y)| Vec3::new(x, y, z));
+        let points = [row(bottom), row(10.0)].concat();
+        let v = vec![bottom / 10.0, bottom / 10.0, 1.0, 1.0];
+        let sheet = tensor_sheet(&NurbsSurface::new([2, 1], [u.clone(), v], &points, &[1.0; 10]).unwrap()).unwrap();
+        let mut record = sheet.record().clone();
+        record.faces[0].surface = b::Surface::Spline {
+            u_knots: u,
+            v_knots: vec![0.0, 0.0, 0.5, 1.0, 1.0],
+            points: section.map(|(x, y)| vec![[x, y, 0.0], [x, y, 5.0], [x, y, 10.0]]).to_vec(),
+        };
+        let sheet = surface_body(&record).unwrap();
+        // The cross section turns through π/2 and has length 10(√2 + asinh(1)).
+        let length = 10.0 * (2f64.sqrt() + 1f64.det_asinh());
+        for t in [1.0, -1.0] {
+            let wall = crate::validating(crate::Validation::EachStep, || thicken(&sheet, t, false)).0.unwrap();
+            let expected = (10.0 - bottom) * (length - t * std::f64::consts::FRAC_PI_4);
+            let m = measure(&wall).unwrap();
+            assert_eq!((m.faces, m.edges), (6, 12));
+            assert!((m.volume - expected).abs() < 1e-4, "{} vs {expected}", m.volume);
         }
     }
 
