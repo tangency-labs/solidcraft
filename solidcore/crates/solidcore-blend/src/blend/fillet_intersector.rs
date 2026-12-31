@@ -596,11 +596,6 @@ pub trait FilletSolverOps {
         false
     }
 
-    /// Not upstream: the station on the filleted edge the next points are solved near, `None`
-    /// for the whole edge (`FilletSolver::near_station`). Only a solver whose radius follows a
-    /// law along the edge reads it.
-    fn follow_station(&mut self, _near: Option<f64>) {}
-
     /// `IsAtRadiusCorner(crTsectPnt)` (virtual, the fork's 6eecf04): whether the point lies
     /// where the radius has a corner. `false` by default.
     fn is_at_radius_corner(&mut self, _point: &TsectPnt) -> bool {
@@ -3169,9 +3164,6 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
 
         // find filletPoint on given plane satisfying geometry
         //   requirements implemented in derived SmFilletSolver class
-        // (not upstream: a variable radius's station follows on from its neighbours')
-        let [a, b] = [pj, pj1].map(|p| p.user_doubles[0]);
-        solver.follow_station(Some((1.0 - frac) * a + frac * b));
         let found_solution = solver.point_on_plane_solve(
             k,
             plane_orig,
@@ -3181,9 +3173,8 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
             uv1,
             uv2,
             &mut mid_pnt,
-        );
-        solver.follow_station(None);
-        if !found_solution? {
+        )?;
+        if !found_solution {
             return Ok(None);
         }
 

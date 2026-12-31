@@ -30,10 +30,6 @@
 //!   station's own ball ([`clipped_station`]), as the constant-distance branch solves for its
 //!   radius. The solve starts at the trace's own station, or at the foot that
 //!   follows on from it where that is the closer guess, and runs on past the curve's ends.
-//! - **A trace's own station** (not upstream). A trace's next point, and a point put in between two
-//!   of its points, take their first guess of the station from the trace
-//!   (`FilletSolver::near_station`) where it runs past the edge's end; the foot on the whole
-//!   curve could be another part of the edge.
 //! - **Offset surface copies.** As in `blend.fillet_solver_p1`, the iso curve and its
 //!   `LocalCurveIntersect` run on copies of the solver's offset surfaces;
 //!   `LoadInitialValues` receives a copy of the first one (upstream passes
@@ -77,6 +73,7 @@ use crate::blend::fillet_geom::p1::{
     BoundaryTrimmingType, FilStatus, FilletBrep, FilletCornerId, FilletEdgeType, FilletGeomId,
     FilletGeomType, FilletVertex, FilletVertexType,
 };
+use crate::blend::round_room::RoundRefusal;
 use crate::curve::curve::p1::GlobalPointSolveOptions;
 use crate::curve::curve::p3::PointSolveOptions;
 use crate::curve::curve::Curve;
@@ -543,17 +540,27 @@ impl FilletSolver {
                             .surface
                             .surface
                             .evaluate_point(k, get2(&uv, si))?;
-                        let near = current.user_doubles[0];
-                        let foot = station_foot(k, ops, srf_pt, near)?;
-                        let border = BorderCrossing {
-                            si,
-                            surf_param,
-                            iso_param,
-                            other_domain: get2(&uv_domains, oi),
-                            other_uv: get2(&uv, oi),
-                            guess,
+                        // (an edge whose extension comes round to its other end keeps
+                        // upstream's foot: what follows on from its end is its start)
+                        let comes_round = ops
+                            .variable_radius_mut()
+                            .is_some_and(|law| law.law.comes_round);
+                        let found = if comes_round {
+                            Some(whole_edge_station(k, ops, srf_pt)?)
+                        } else {
+                            let near = current.user_doubles[0];
+                            let foot = station_foot(k, ops, srf_pt, near)?;
+                            let border = BorderCrossing {
+                                si,
+                                surf_param,
+                                iso_param,
+                                other_domain: get2(&uv_domains, oi),
+                                other_uv: get2(&uv, oi),
+                                guess,
+                            };
+                            clipped_station(k, ops, border, near, foot)?
                         };
-                        let Some(station) = clipped_station(k, ops, border, near, foot)? else {
+                        let Some(station) = found else {
                             // the general solve below starts from the current point's offsets
                             ops.setup_offset_values(current, Some(&mut radius))?;
                             break None;
@@ -719,9 +726,6 @@ impl FilletSolver {
         let rail_index = 0;
 
         // given current inputs - place a good guess for upcoming solve in sGuessT
-        if ops.solver_type()? == FilletSolverType::VariableRadius {
-            ops.solver_mut().near_station = Some(current.user_doubles[0]);
-        }
         let initial = ops.load_initial_values(
             k,
             brep,
@@ -733,7 +737,6 @@ impl FilletSolver {
             &mut periodicities,
             &mut guess_t,
         );
-        ops.solver_mut().near_station = None;
         // upstream passes the solver's own surface: it keeps the extensions the
         // evaluations made (also on a failure)
         ops.solver_mut()
@@ -939,21 +942,32 @@ struct ClippedStationFn<'e> {
     k: &'e Kernel,
     ops: &'e mut dyn FilletSolverOps,
     border: BorderCrossing,
+    /// The radius the last trial's law gave.
+    radius: f64,
+    /// The first trial that failed for another reason than having no crossing: the solver takes
+    /// either for a trial without a value, and wraps or drops its error.
+    failed: Option<SolidError>,
 }
 
 impl ClippedStationFn<'_> {
-    /// `F(t)`, and the crossing it was read at.
-    fn miss(&mut self, t: f64) -> Result<(f64, CurveIntersection)> {
-        let mut radius = 0.0;
+    /// `F(t)`, and the crossing it was read at; `None` where the side does not cross the other
+    /// surface, or the law, continued past its curve, has no radius the offsets can take.
+    fn miss(&mut self, t: f64) -> Result<Option<(f64, CurveIntersection)>> {
         let mut point = TsectPnt::new();
         point.user_doubles[0] = t;
-        self.ops.setup_offset_values(&point, Some(&mut radius))?;
+        match self.ops.setup_offset_values(&point, Some(&mut self.radius)) {
+            Err(SolidError::RoundRefused {
+                refusal: RoundRefusal::LawRadiusUnusable { radius, .. },
+                ..
+            }) => {
+                self.radius = radius;
+                return Ok(None);
+            }
+            set => set?,
+        }
         let solver = self.ops.solver_mut();
         let Some(crossing) = self.border.solve(self.k, solver)? else {
-            return Err(SolidError::blend_solver(
-                OP,
-                SolverFailure::ClippedIsoMissesSurface { radius },
-            ));
+            return Ok(None);
         };
         let uv = match self.border.surf_param {
             SurfParamType::U => Point2::new(self.border.iso_param, crossing.t),
@@ -973,7 +987,24 @@ impl ClippedStationFn<'_> {
         let (Some(&at), Some(&along)) = (pv.first(), pv.get(1)) else {
             return Err(invalid("an edge curve evaluation without its tangent"));
         };
-        Ok((along.dot(at - centre), crossing))
+        Ok(Some((along.dot(at - centre), crossing)))
+    }
+
+    /// [`Self::miss`] for the solver, which takes one kind of error: `failed` keeps the other.
+    fn trial(&mut self, t: f64) -> Result<(f64, CurveIntersection)> {
+        match self.miss(t) {
+            Ok(Some(trial)) => Ok(trial),
+            Ok(None) => Err(SolidError::blend_solver(
+                OP,
+                SolverFailure::ClippedIsoMissesSurface {
+                    radius: self.radius,
+                },
+            )),
+            Err(e) => {
+                self.failed.get_or_insert_with(|| e.clone());
+                Err(e)
+            }
+        }
     }
 }
 
@@ -981,13 +1012,55 @@ impl EvalFunction for ClippedStationFn<'_> {
     /// `F`, and `F'` as its forward difference over `ZONE_TOL_3D`, as
     /// [`FindClippedRadiusEfo::evaluate`] takes it.
     fn evaluate(&mut self, t: f64, out: &mut FunctionValue, _signal_errors: bool) -> Result<()> {
-        let (f, crossing) = self.miss(t)?;
+        let (f, crossing) = self.trial(t)?;
         (self.border.other_uv, self.border.guess) = (crossing.uv, crossing.t);
         out.f = f;
-        out.f_prime = (self.miss(t + tol::ZONE_TOL_3D)?.0 - f) / tol::ZONE_TOL_3D;
+        out.f_prime = (self.trial(t + tol::ZONE_TOL_3D)?.0 - f) / tol::ZONE_TOL_3D;
         out.found_answer = false;
         Ok(())
     }
+}
+
+/// The station of the foot of `pnt` on the round's whole edge and on past its ends by its length,
+/// as upstream's `StepSolve` takes it for the point a clipped step ends near.
+///
+/// # Errors
+///
+/// `SM_ERR` when the solve finds no single foot; those of the solve; a kernel defect for a solver
+/// without its law or its edge.
+fn whole_edge_station(k: &Kernel, ops: &mut dyn FilletSolverOps, pnt: Point3) -> Result<f64> {
+    let approx_tol = ops.solver().approx_tol_3d;
+    let var_rad = ops
+        .variable_radius_mut()
+        .ok_or_else(|| invalid("variable-radius type without its solver"))?;
+    let curve = var_rad.curve_based.original_curve().ok_or_else(|| {
+        SolidError::blend_null_defect(
+            OP,
+            "the variable-radius solver has no edge curve, though its setup sets one before the \
+             trace steps",
+        )
+    })?;
+    let mut ivl = var_rad.fillet_law_interval();
+    // This will usually be outside of this domain, so:
+    ivl.expand_relative(2.0);
+    let solutions = curve.global_point_solve::<NoObject>(
+        k,
+        &ivl,
+        SolverOperation::Minimize,
+        pnt,
+        approx_tol,
+        SolutionRequested::Single,
+        &GlobalPointSolveOptions::default(),
+    )?;
+    let [foot] = solutions.as_slice() else {
+        return Err(SolidError::blend_solver(
+            OP,
+            SolverFailure::NoSingleCurveFoot {
+                count: solutions.len(),
+            },
+        ));
+    };
+    law_station(k, curve, foot.start.param(0)?, pnt)
 }
 
 /// The foot of `pnt` on the round's edge that follows on from the station `near`, read past the
@@ -1023,7 +1096,8 @@ fn station_foot(
         });
     match foot {
         Ok(t) => Ok(t),
-        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        // the kernel's own failure is no curve without a foot
+        Err(e) if e.is_unported_or_cancelled() || e.is_port_failure() || e.is_defect() => Err(e),
         Err(_) => Ok(None),
     }
 }
@@ -1032,9 +1106,10 @@ fn station_foot(
 /// ball does not reach that side of the domain there. The law's interval does not bound the search:
 /// on a nearly flat pair of faces the trace runs on past the edge's ends by several times the
 /// edge's length. The root is accepted within the solver's distance tolerance; Newton's steps
-/// mostly end far closer. A trial that fails is no crossing either: it can lie where the continued
-/// law has no radius left. The step then goes to the general solve, which reports what is wrong
-/// with the trace itself. The solve starts at `near`, the station the trace stands at, or at `foot`
+/// mostly end far closer. There is none either where a trial finds no crossing, or lies where the
+/// continued law has no radius left. The step then goes to the general solve, which reports what is
+/// wrong with the trace itself. A trial that fails in any other way is an error, unless the solve
+/// finds the root without it. The solve starts at `near`, the station the trace stands at, or at `foot`
 /// ([`station_foot`]) where that misses the equation by less.
 fn clipped_station(
     k: &Kernel,
@@ -1055,22 +1130,26 @@ fn clipped_station(
         ));
     }
     let accuracy = ops.solver().this_approx_tol_3d();
-    let mut miss = ClippedStationFn { k, ops, border };
+    let mut miss = ClippedStationFn {
+        k,
+        ops,
+        border,
+        radius: 0.0,
+        failed: None,
+    };
     let mut start = near;
     if let Some(foot) = foot {
-        let mut miss_at = |t: f64| match miss.miss(t) {
-            Ok((f, _)) => Ok(f.abs()),
-            Err(e) if e.is_unported_or_cancelled() => Err(e),
-            Err(_) => Ok(f64::INFINITY),
-        };
+        let mut miss_at =
+            |t: f64| -> Result<f64> { Ok(miss.miss(t)?.map_or(f64::INFINITY, |(f, _)| f.abs())) };
         if miss_at(foot)? < miss_at(near)? {
             start = foot;
         }
     }
-    match LocalSolve1d::new().solve_it(&mut miss, start, accuracy) {
-        Ok(o) => Ok(o.found.then_some(o.t)),
-        Err(e) if e.is_unported_or_cancelled() => Err(e),
-        Err(_) => Ok(None),
+    let solved = LocalSolve1d::new().solve_it(&mut miss, start, accuracy);
+    match (solved, miss.failed) {
+        (Ok(o), _) if o.found => Ok(Some(o.t)),
+        (_, Some(e)) => Err(e),
+        _ => Ok(None),
     }
 }
 
@@ -2190,12 +2269,20 @@ mod tests {
         )
     }
 
+    /// What the harness solver's `SetupOffsetValues` does; where it fails, it has set nothing.
+    enum Setup {
+        Works,
+        /// The law cannot be evaluated.
+        Fails,
+        /// The law's radius is refused, as past the end of a law that runs to zero.
+        RadiusRunsOut,
+    }
+
     /// The runner's harness solver: offsets `R`, the offset/offset intersection.
     struct TestSolver {
         base: FilletSolver,
         ty: FilletSolverType,
-        /// `SetupOffsetValues` fails (a law that cannot be evaluated), before it sets anything.
-        setup_fails: bool,
+        setup: Setup,
         /// `PointOnPlaneSolve` fails after the assisted path clears the surface offsets.
         plane_solve_fails: bool,
         plane_solve_called: bool,
@@ -2221,7 +2308,7 @@ mod tests {
             Self {
                 base,
                 ty,
-                setup_fails: false,
+                setup: Setup::Works,
                 plane_solve_fails: false,
                 plane_solve_called: false,
             }
@@ -2245,10 +2332,22 @@ mod tests {
             Ok(4)
         }
         fn setup_offset_values(&mut self, _t: &TsectPnt, d: Option<&mut f64>) -> Result<()> {
-            if self.setup_fails {
-                return Err(SolidError::sm_err(
-                    "test: the radius law cannot be evaluated",
-                ));
+            match self.setup {
+                Setup::Works => {}
+                Setup::Fails => {
+                    return Err(SolidError::sm_err(
+                        "test: the radius law cannot be evaluated",
+                    ));
+                }
+                Setup::RadiusRunsOut => {
+                    return Err(crate::blend::round_room::refused(
+                        "test",
+                        RoundRefusal::LawRadiusUnusable {
+                            at: 1.5,
+                            radius: -0.25,
+                        },
+                    ));
+                }
             }
             for s in self.base.surfaces.iter_mut().flatten() {
                 s.surface.set_offset_distance(R);
@@ -2506,7 +2605,7 @@ mod tests {
             FilletSolverType::VariableRadius,
         ] {
             let mut fs = TestSolver::new(ty);
-            fs.setup_fails = true;
+            fs.setup = Setup::Fails;
             let (r, out, _, next) = step_with(fs, 1.8, 0.5);
             let e = r.expect_err(&format!("{ty:?}: a failed setup is a failed step"));
             assert!(
@@ -2522,6 +2621,45 @@ mod tests {
                 TsectPnt::new().uv_pos(SrfIndex::First),
                 "{ty:?}: no point stored"
             );
+        }
+    }
+
+    /// A trial station where the law has no radius left has no crossing. One whose setup fails is an
+    /// error, which the solver would drop or wrap: it is kept for [`clipped_station`] to return.
+    #[test]
+    fn a_failed_trial_station_is_no_missing_crossing() {
+        let k = Kernel::default();
+        for fails in [false, true] {
+            let mut fs = TestSolver::new(FilletSolverType::VariableRadius);
+            fs.setup = if fails {
+                Setup::Fails
+            } else {
+                Setup::RadiusRunsOut
+            };
+            let mut miss = ClippedStationFn {
+                k: &k,
+                ops: &mut fs,
+                border: BorderCrossing {
+                    si: 0,
+                    surf_param: SurfParamType::U,
+                    iso_param: 0.5,
+                    other_domain: Extent2d::from_points(
+                        Point2::new(0.0, 0.0),
+                        Point2::new(1.0, 1.0),
+                    ),
+                    other_uv: Point2::new(0.5, 0.5),
+                    guess: 0.5,
+                },
+                radius: 0.0,
+                failed: None,
+            };
+            let read = miss.miss(1.5);
+            assert_eq!(read.is_err(), fails, "{read:?}");
+            assert!(matches!(read, Err(_) | Ok(None)), "{read:?}");
+            // to the solver both are trials without a value
+            assert!(miss.trial(1.5).is_err());
+            assert_eq!(miss.failed.is_some(), fails, "{:?}", miss.failed);
+            assert_eq!(miss.failed, read.err());
         }
     }
 

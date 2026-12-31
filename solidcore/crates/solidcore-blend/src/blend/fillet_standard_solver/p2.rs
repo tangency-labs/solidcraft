@@ -136,7 +136,6 @@ use crate::blend::fillet_standard_solver::p1::{
 };
 use crate::blend::law_corners::{ArcApproximation, LawCornerPieces};
 use crate::curve::curve::p1::GlobalPointSolveOptions;
-use crate::curve::curve::p3::PointSolveOptions;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::blend::trace::defect;
 use crate::error::blend::{BlendFailure, FilletSetUp, SolverFailure, TraceFailure};
@@ -2917,83 +2916,6 @@ impl VariableRadiusFs {
         Ok(None)
     }
 
-    /// The station the trace stands at (`FilletSolver::near_station`) where it has run on past an
-    /// end of the edge. The round follows the edge's extension there, so its next station follows
-    /// on from this one, while the nearest foot on the whole edge can be the edge's other end. On
-    /// the edge itself, and on a closed edge, which runs on into itself, there is none.
-    ///
-    /// # Errors
-    ///
-    /// Those of the curve's closed check.
-    fn station_past_an_end(&self, k: &Kernel) -> Result<Option<f64>> {
-        let (Some(near), Some(edge)) = (
-            self.curve_based.solver.near_station,
-            &self.curve_based.original,
-        ) else {
-            return Ok(None);
-        };
-        let own = edge.natural_interval();
-        if own.contains_value(near, 0.0) || edge.is_closed(k, &own, 0.0)? {
-            return Ok(None);
-        }
-        Ok(Some(near))
-    }
-
-    /// The foot of `pnt` on the whole of `curve`, over `ivl`; of two feet the one nearer the law's
-    /// interval, else the nearer one (`LoadInitialValues`'s curve drop).
-    ///
-    /// # Errors
-    ///
-    /// `SM_ERR` when the drop finds no single solution; those of the solve.
-    fn whole_edge_foot(
-        &self,
-        k: &Kernel,
-        curve: &Curve,
-        ivl: &Extent1d,
-        pnt: Point3,
-    ) -> Result<f64> {
-        let mut sols = curve.global_point_solve(
-            k,
-            ivl,
-            SolverOperation::Minimize,
-            pnt,
-            self.curve_based.solver.approx_tol_3d,
-            SolutionRequested::All,
-            &GlobalPointSolveOptions::<ObjectHandle>::default(),
-        )?;
-        if let [sol0, sol1] = sols.as_slice() {
-            // [B391]
-            let t0 = sol0.start.param(0)?;
-            let t1 = sol1.start.param(0)?;
-            let dist0 = self.law_interval.distance_from(t0);
-            let dist1 = self.law_interval.distance_from(t1);
-            if dist0 < dist1 / 2.0 {
-                sols.remove_at(1, 1);
-            } else if dist1 < dist0 / 2.0 {
-                sols.remove_at(0, 1);
-            } else {
-                let val0 = sol0.start.solution_value;
-                let val1 = sol1.start.solution_value;
-                if val0 < val1 * 0.9 {
-                    sols.remove_at(1, 1);
-                } else if val1 < val0 * 0.9 {
-                    sols.remove_at(0, 1);
-                } else {
-                    // (SE_MSG(SM_ERR, ..): only signalled) This preserves previous
-                    // behavior.
-                    sols.remove_at(1, 1);
-                }
-            }
-        }
-        let [sol] = sols.as_slice() else {
-            return Err(SolidError::blend_solver(
-                OP_VR_INIT,
-                SolverFailure::NoSingleCurveFoot { count: sols.len() },
-            ));
-        };
-        sol.start.param(0)
-    }
-
     /// `SmVariableRadiusFS::LoadInitialValues(rbDoSurf2Calcs, lRailIndex, crSurface1,
     /// lSurface1Index, pSurface2, rlSurface2Index, rIntervals, rPeriodicities, rGuessT)`:
     /// the point of `surface1` (`None`: the solver's `GetSurface(lRailIndex)`) at the
@@ -3041,7 +2963,7 @@ impl VariableRadiusFs {
         };
 
         let curve: Curve = match &self.curve_based.extended {
-            Some(e) => Curve::from(e.clone()),
+            Some(e) => e.clone(),
             None => self
                 .curve_based
                 .original
@@ -3049,29 +2971,48 @@ impl VariableRadiusFs {
                 .ok_or_else(|| SolidError::invalid_input(OP, "no original curve"))?,
         };
         let ivl = curve.natural_interval();
-        let drop_t = match self.station_past_an_end(k)? {
-            // Not upstream: a step's station follows on from the one the trace stands at.
-            Some(near) => {
-                let (found, foot) = curve.local_point_solve::<ObjectHandle>(
-                    k,
-                    &ivl,
-                    SolverOperation::Minimize,
-                    pnt,
-                    &PointSolveOptions::default(),
-                    near,
-                )?;
-                if !found {
-                    return Err(SolidError::blend_solver(
-                        OP,
-                        SolverFailure::NoSingleCurveFoot { count: 0 },
-                    ));
+        let mut sols = curve.global_point_solve(
+            k,
+            &ivl,
+            SolverOperation::Minimize,
+            pnt,
+            self.curve_based.solver.approx_tol_3d,
+            SolutionRequested::All,
+            &GlobalPointSolveOptions::<ObjectHandle>::default(),
+        )?;
+        if let [sol0, sol1] = sols.as_slice() {
+            // [B391]
+            let t0 = sol0.start.param(0)?;
+            let t1 = sol1.start.param(0)?;
+            let dist0 = self.law_interval.distance_from(t0);
+            let dist1 = self.law_interval.distance_from(t1);
+            if dist0 < dist1 / 2.0 {
+                sols.remove_at(1, 1);
+            } else if dist1 < dist0 / 2.0 {
+                sols.remove_at(0, 1);
+            } else {
+                let val0 = sol0.start.solution_value;
+                let val1 = sol1.start.solution_value;
+                if val0 < val1 * 0.9 {
+                    sols.remove_at(1, 1);
+                } else if val1 < val0 * 0.9 {
+                    sols.remove_at(0, 1);
+                } else {
+                    // (SE_MSG(SM_ERR, ..): only signalled) This preserves previous
+                    // behavior.
+                    sols.remove_at(1, 1);
                 }
-                foot.start.param(0)?
             }
-            None => self.whole_edge_foot(k, &curve, &ivl, pnt)?,
+        }
+        let [sol] = sols.as_slice() else {
+            return Err(SolidError::blend_solver(
+                OP,
+                SolverFailure::NoSingleCurveFoot { count: sols.len() },
+            ));
         };
         // A foot on or past the curve's end moves along the tangent there (upstream's
         // `!ivl.contains_value(fillet_edge_t, -EFF_ZERO)` block, shared with `StepSolve`).
+        let drop_t = sol.start.param(0)?;
         let (fillet_edge_t, seed_t) = match self.nearer_other_end(k, drop_t, pnt)? {
             Some(other) => (other, other),
             None => (law_station(k, &curve, drop_t, pnt)?, drop_t),
@@ -4355,7 +4296,9 @@ impl CircularCrossSectionFsg {
                     None
                 };
                 let points = own_end.as_deref().unwrap_or(points);
-                let onward = if unwrapped.is_none() {
+                // (on an edge whose extension comes round to its other end a foot can be read at
+                // either of two places, so feet that turn back are no turn of the ball)
+                let onward = if unwrapped.is_none() && !lb.law.comes_round {
                     stations_running_on(&lb.interval, points)
                 } else {
                     None

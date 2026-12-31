@@ -154,6 +154,10 @@ pub struct FilletLaw {
     pub edge_arc_length: f64,
     /// `m_pExtended`: the extended edge curve.
     pub extended: Option<BSplineCurve>,
+    /// Not upstream: the extended edge curve comes round to the edge's other end, as that of a
+    /// hole's rim cut by a notch does across the notch. A place past an end is then on the edge
+    /// too, and a round that runs on there is over its own start.
+    pub comes_round: bool,
     /// Not upstream: the round the law builds ([`RoundSection::RollingBall`] by default).
     pub section: RoundSection,
     /// Not upstream: the law was read off its edge, each radius at the edge's own parameter
@@ -202,6 +206,7 @@ impl FilletLaw {
             edge_map: Extent1d::from_raw(0.0, 1.0),
             edge_arc_length: 0.0,
             extended: None,
+            comes_round: false,
             section: RoundSection::RollingBall,
             measured: false,
             run_on: RunOn::Held,

@@ -144,6 +144,101 @@ fn a_variable_round_of_a_cut_rim_is_whole_without_proofs_too() {
     });
 }
 
+/// Variable rounds of a rim with a wedge-shaped notch cut out of it, along the whole rim. The rim
+/// is most of a circle, so where its round runs on past one end of the edge it comes round to the
+/// other: its places there are read on the whole edge, not on from the last one, which left a
+/// piece sharp or refused the round. Each volume is the one built before a round's step onto a
+/// border solved for its own place along the edge.
+#[test]
+fn a_variable_round_of_a_notched_rim_comes_round_to_its_other_end() {
+    // the disc's bottom and top radius, the notch's tip, half angle and turn, the radii, the volume
+    for (bottom, top, tip, half, turn, [first, last], want) in [
+        (12.4, 12.4, 4.3, 0.2, 0.0, [3.1, 0.7], 4166.196742553245),
+        (19.7, 19.7, 4.3, 0.2, 0.5, [1.7, 0.0], 10497.32096646034),
+        (12.4, 8.6, 4.3, 0.2, 0.0, [3.6, 3.3], 3032.8195593025634),
+        (20.98, 20.98, -0.06, 0.593, 0.0, [1.75, 4.6], 9846.11053575089),
+    ] {
+        let far = |angle: f64| [tip + 3.0 * bottom * cad_geom::det::cos(angle), 3.0 * bottom * cad_geom::det::sin(angle)];
+        let at = json!([-top * 0.6, top * 0.8, 9]);
+        let mut s = Session::default();
+        let mut disc = json!({"base": [0, 0, 0], "height": 9, "radius": bottom, "operation": "new", "body_name": "P"});
+        if bottom == top {
+            run(&mut s, "solid.cylinder", disc);
+        } else {
+            disc["top_radius"] = json!(top);
+            run(&mut s, "solid.cone", disc);
+        }
+        let notch = json!([[tip, 0], far(-half - turn), far(half - turn), [tip, 0]]);
+        for (name, params) in extruded(notch, json!({"distance": 11, "operation": "cut", "targets": ["P"]})) {
+            run(&mut s, name, params);
+        }
+        let round = json!({"edges": [at], "type": "variable", "radius": first, "radius2": last, "start": at, "tangent_chain": true});
+        run(&mut s, "solid.fillet", round);
+        let v = volume(&mut s);
+        assert!(s.model.results.iter().all(|r| r.warning.is_none()), "{first} to {last}: {:?}", s.model.results);
+        assert!(rel(v, want) < 1e-9, "{first} to {last}: {v} against {want}");
+    }
+}
+
+/// The knife edge where two crossing cylinders of radius `r` meet, next to a rounded rim, rounded
+/// along its tangent chain with "Certify geometry" off. The run without proofs refuses the chain, and
+/// the certified one rounds it whole. OK takes what the live preview built, so the preview may not
+/// settle for the picked edge alone: the preview, OK, a design made without one and the design saved
+/// and opened again all have the same round.
+#[test]
+fn ok_after_a_preview_rounds_the_whole_chain_a_recompute_does() {
+    solidcraft_kernel::rigor::following_designs(|| {
+        for (r, rim, radius) in [(17.0_f64, 0.5, 0.1), (19.0, 0.45, 0.09)] {
+            let y = |x: f64| (r * r - x * x).sqrt();
+            let part = || {
+                let mut s = Session::default();
+                run(&mut s, "document.certify_geometry", json!({"on": false}));
+                run(&mut s, "solid.box", json!({"length": 8, "width": 10, "height": 8, "corner": [2, r - 8.0, 2], "body_name": "P"}));
+                run(&mut s, "solid.cylinder", json!({"radius": r, "height": 20, "base": [0, 0, 0], "axis": "Z", "operation": "intersect"}));
+                run(&mut s, "solid.cylinder", json!({"radius": r, "height": 20, "base": [0, 0, 0], "axis": "X", "operation": "cut"}));
+                run(&mut s, "solid.fillet", json!({"edges": [[6, y(10.0), 10]], "radius": rim}));
+                s
+            };
+            let round = json!({"edges": [[6, y(6.0), 6]], "type": "variable", "radius": radius, "radius2": radius, "start": [10, y(10.0), 10]});
+            let commands = vec![("solid.fillet".to_string(), round.clone())];
+            let mut fresh = part();
+            run(&mut fresh, "solid.fillet", round.clone());
+            let whole = volume(&mut fresh);
+
+            // as the window shows it: certified where the fast preview leaves the round to the proofs
+            let mut s = part();
+            let (preview, shown) = s
+                .preview_world_evaluated(&commands)
+                .or_else(|e| {
+                    assert!(e.is_unretried(), "{r}: {e}");
+                    let mut scratch = s.scratch();
+                    scratch.model.set_preview_certified(true);
+                    scratch.preview_world_evaluated(&commands)
+                })
+                .unwrap();
+            let preview = solidcraft_kernel::measure(&preview.after.body("P").unwrap().body).unwrap().volume;
+            s.prime_also(&shown);
+            run(&mut s, "solid.fillet", round);
+            let ok = volume(&mut s);
+
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("knife.sc");
+            run(&mut s, "file.save", json!({ "path": path }));
+            let mut opened = Session::default();
+            run(&mut opened, "doc.open", json!({ "path": path }));
+            let said = opened.settle_recheck(true);
+            let reopened = volume(&mut opened);
+            for (made, v) in [("preview", preview), ("OK", ok), ("reopened", reopened)] {
+                assert!(rel(v, whole) < 1e-9, "{r}, {made}: {v} against {whole}");
+            }
+            assert!(said.is_empty(), "{r}: {said:?}");
+            for m in [&s.model, &fresh.model] {
+                assert!(m.results.iter().all(|x| x.warning.is_none()), "{r}: {:?}", m.results);
+            }
+        }
+    });
+}
+
 /// `fillet-variable-two-notches-0.69.0.sc`, saved by the 0.69.0 release CLI: a cylinder of radius 22,
 /// 10 tall, with a round notch of radius 2 at each side, and both halves of its rim rounded by a
 /// variable fillet of 0.3 all along (`Fillet1`). 0.69.0 could not run the second half's round along its

@@ -163,6 +163,7 @@ use crate::geom::extent2d::Extent2d;
 use crate::geom::geom_utility::p2::ContinuityType;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::matrix::Matrix;
+use crate::geom::solution_array::SolutionArray;
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::intersect::surface_intersector::p1::TsectPnt;
 use crate::kernel::Kernel;
@@ -181,6 +182,7 @@ use crate::surface::offset_surface::SS_UNKNOWN;
 use crate::surface::procedural_blend::chamfer::StationSize;
 use crate::surface::surface::p1::zone_tol_3d;
 use crate::surface::surface::p3::{out_of_bounds_enabled, set_out_of_bounds_enabled};
+use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::{SS_UMAX, SS_UMIN};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edgeuse::p1 as edgeuse;
@@ -1954,8 +1956,10 @@ pub struct CurveBasedFs {
     pub solver: FilletSolver,
     /// `m_pOriginal`: the curve of the edge being filleted.
     pub original: Option<Curve>,
-    /// `m_pExtended`: the extended edge curve, when one was made.
-    pub extended: Option<BSplineCurve>,
+    /// `m_pExtended`: the extended edge curve (a B-spline curve), when one was made. Held as a
+    /// [`Curve`], whose clones share its memo: each trace step drops a point on this curve, and
+    /// a curve wrapped anew for the step would be tessellated anew.
+    pub extended: Option<Curve>,
     /// Not upstream (#29650): the law's run-on of the round this solver is part of.
     pub run_on: RunOn,
 }
@@ -2037,10 +2041,7 @@ impl CurveBasedFs {
     ///
     /// Those of a line's NURB.
     pub fn base_b_spline_curve(&self) -> Result<Option<BSplineCurve>> {
-        if let Some(e) = &self.extended {
-            return Ok(Some(e.clone()));
-        }
-        match &self.original {
+        match self.extended.as_ref().or(self.original.as_ref()) {
             Some(c) => Ok(bspline_part(c)?.map(std::borrow::Cow::into_owned)),
             None => Ok(None),
         }
@@ -2194,14 +2195,14 @@ impl CurveBasedFs {
                 let extended = extended.ok_or_else(|| {
                     SolidError::invalid_input(OP, "extension parameter inside the interval")
                 })?;
-                self.extended = Some(extended);
+                self.extended = Some(Curve::from(extended));
                 use_extended = true;
             }
         }
 
         // evaluate the curve (`SmCurve::Evaluate`'s default `bNonZeroTangents = TRUE`)
         match (&self.extended, use_extended) {
-            (Some(e), true) => e.evaluate(parameter, num_derivs, true, true),
+            (Some(e), true) => e.evaluate(k, parameter, num_derivs, true, true),
             _ => self
                 .original
                 .as_ref()
@@ -2242,6 +2243,43 @@ pub struct OffsetRatio {
     pub second: bool,
     /// The multiple along the edge.
     pub law: FilletLaw,
+}
+
+/// Whether `run_on`, an open `edge` extended past both ends, passes through the edge's one end past
+/// its other one, within `tol` ([`FilletLaw::comes_round`]). A closed edge has no other end.
+///
+/// # Errors
+///
+/// Those of the end points, and [`ignored`]'s of the solves: one that fails finds no such place.
+fn comes_round(k: &Kernel, edge: &Curve, run_on: &BSplineCurve, tol: f64) -> Result<bool> {
+    let (own, all) = (edge.natural_interval(), run_on.natural_interval());
+    let start = edge.evaluate_point(k, own.min())?;
+    let end = edge.evaluate_point(k, own.max())?;
+    if start.distance(end) <= tol {
+        return Ok(false);
+    }
+    let curve = Curve::from(run_on.clone());
+    for (other, past) in [
+        (start, Extent1d::from_min_max(own.max(), all.max())),
+        (end, Extent1d::from_min_max(all.min(), own.min())),
+    ] {
+        let nearest = ignored(curve.global_point_solve::<NoObject>(
+            k,
+            &past,
+            SolverOperation::Minimize,
+            other,
+            tol,
+            SolutionRequested::Single,
+            &GlobalPointSolveOptions::default(),
+        ))?;
+        if let Some([foot]) = nearest.as_ref().map(SolutionArray::as_slice) {
+            let place = curve.evaluate_point(k, foot.start.param(0)?)?;
+            if place.distance(other) <= tol {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 impl VariableRadiusFs {
@@ -2438,6 +2476,12 @@ impl VariableRadiusFs {
                 precise_extension,
             ))?
             .flatten();
+            self.law.comes_round = match &second {
+                Some(run_on) => {
+                    comes_round(k, original, run_on, self.curve_based.solver.approx_tol_3d)?
+                }
+                None => false,
+            };
             self.law.set_extended_edge_curve(second);
         }
         Ok(())
@@ -4252,6 +4296,60 @@ mod tests {
             insert_end_span_knots(&mut r1, &mut r2, "test").unwrap_err(),
             expected
         );
+    }
+
+    /// An edge extended past both ends by its own length comes round to its other end when it is a
+    /// ring with a notch cut out of it. That of a C or a short arc stops before it gets there, and
+    /// a wave's runs away from it. A whole ring has no other end.
+    #[test]
+    fn only_a_notched_ring_comes_round_to_its_other_end() {
+        use crate::primitive::api_curves::create_arc;
+
+        let k = Kernel::default();
+        let extended = |edge: BSplineCurve| {
+            let ivl = edge.natural_interval();
+            let mut run_on = edge.clone();
+            for t in [ivl.min() - ivl.length(), ivl.max() + ivl.length()] {
+                run_on = run_on
+                    .create_extended_curve(t, ContinuityType::CInfinity, true)
+                    .unwrap()
+                    .unwrap();
+            }
+            (Curve::from(edge), run_on)
+        };
+        let arc = |from, to| create_arc(Point3::new(2.0, -3.0, 5.0), 11.0, from, to).unwrap();
+        let wave = BSplineCurve::create_canonical(&crate::nurbs::b_spline_curve::CanonicalData {
+            dim: 3,
+            degree: 3,
+            control_points: &[
+                Vec3::ZERO,
+                Vec3::new(4.0, 3.0, 0.0),
+                Vec3::new(9.0, -3.0, 1.0),
+                Vec3::new(13.0, 0.0, 2.0),
+            ],
+            form: crate::nurbs::b_spline_curve::BSplineCurveForm::Unspecified,
+            knot_multiplicities: &[4, 4],
+            knots: &[0.0, 1.0],
+            knot_type: crate::nurbs::b_spline_curve::KnotType::Unspecified,
+            weights: None,
+            trim: None,
+        })
+        .unwrap();
+        for (name, edge, round) in [
+            ("a narrow notch", arc(12.0, 341.0), true),
+            ("a wide notch", arc(-20.0, 260.0), true),
+            ("a C", arc(-20.0, 210.0), false),
+            ("a short arc", arc(10.0, 55.0), false),
+            ("a whole ring", arc(0.0, 360.0), false),
+            ("a wave", wave, false),
+        ] {
+            let (edge, run_on) = extended(edge);
+            assert_eq!(
+                comes_round(&k, &edge, &run_on, 1e-3).unwrap(),
+                round,
+                "{name}"
+            );
+        }
     }
 
     #[test]

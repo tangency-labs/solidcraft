@@ -2127,11 +2127,11 @@ fn law_in_one_blend(body: &Body, edges: &[Vec3], start: Vec3, law: &kernel::Radi
 /// (SMLib refuses some laws that vary along a chain through a curved edge) falls back to the
 /// picked edge alone, as before chains were followed, with `warning` noting the reason; if that
 /// single-edge fallback also fails (other than an internal error), the chain's own error is
-/// returned rather than a single-edge fallback message. In a run without proofs that a certified
-/// one follows ([`kernel::rigor::certified_retry_follows`]) the picked edge is not taken alone: the
-/// chain's error lets the feature run again certified, which can round the whole chain. In one that
-/// none follows (a preview) it is not taken alone where only a shorter way past its ends builds it
-/// ([`kernel::no_other_run_ons`]).
+/// returned rather than a single-edge fallback message. A run without proofs never takes the picked
+/// edge alone: the certified one can round the whole chain, so the chain's error leaves the round
+/// to it ([`kernel::rigor::worded_by_rigor`]). In a preview, which none follows by itself, that
+/// error asks for the certified preview, so what is shown, and what OK takes from it, is the round
+/// a recompute makes.
 fn law_in_turns(
     input: Traced,
     edges: &[Vec3],
@@ -2168,16 +2168,11 @@ fn law_in_turns(
             Some(Err(e @ kernel::KernelError::Internal(_))) => return Err(e.into()),
             Some(Err(e)) => {
                 // (the proofs may round the whole chain, so the edge alone isn't settled for before them)
-                if kernel::rigor::certified_retry_follows() {
+                if kernel::rigor::rigor() == kernel::rigor::Rigor::Fast {
                     kernel::rigor::worded_by_rigor();
                     return Err(e.into());
                 }
-                let alone = {
-                    let fast = kernel::rigor::rigor() == kernel::rigor::Rigor::Fast;
-                    let _held = fast.then(kernel::no_other_run_ons);
-                    kernel::fillet_variable_spline(&b.body, p, start, law)
-                };
-                let made = match alone {
+                let made = match kernel::fillet_variable_spline(&b.body, p, start, law) {
                     Ok(made) => made,
                     Err(f @ kernel::KernelError::Internal(_)) => return Err(f.into()),
                     Err(_) => return Err(e.into()),

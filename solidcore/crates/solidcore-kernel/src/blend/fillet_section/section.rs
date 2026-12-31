@@ -185,10 +185,10 @@ impl UnprovedRounds {
     }
 }
 
-/// The spans between the stations `at` that a round is kept over where its proof does not close in: the run of them
-/// about `needed` that ends, on each side, at the first span lying wholly past `needed` whose
-/// bound (`bounds`, one for each two stations) is over `target`. `None` where a span left without a
-/// finite bound reaches into `needed`, or where no span is left out. Not upstream.
+/// The spans between the stations `at` that a round is kept over where its proof does not close in:
+/// the run of them about `needed` that ends, on each side, at the first span lying wholly past
+/// `needed` whose bound (`bounds`, one for each two stations) is over `target`. `None` where a span
+/// left without a finite bound reaches into `needed`, or where no span is left out. Not upstream.
 fn proved_about(
     at: &[f64],
     bounds: &[f64],
