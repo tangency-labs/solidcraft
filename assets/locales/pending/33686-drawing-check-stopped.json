@@ -3,7 +3,7 @@
     "ui.drawing_check.stopped": "The drawing could not be checked"
   },
   "ar": {
-    "ui.drawing_check.stopped": "تعذّر فحص الرسم"
+    "ui.drawing_check.stopped": "تعذّر فحص اللوحة"
   },
   "de": {
     "ui.drawing_check.stopped": "Die Zeichnung konnte nicht geprüft werden"

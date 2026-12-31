@@ -16,6 +16,7 @@
 //! names come from `parameters.complete`, cached per document revision by [`publish`].
 
 use crate::ui_kit::BackingTooltipExt as _;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -26,6 +27,7 @@ use crate::ui_kit;
 
 #[path = "params_named.rs"]
 mod redesign;
+pub(crate) use redesign::auto_name;
 
 /// What Import reads. The picker must list them: on macOS, files of a type no filter names
 /// can't be picked (#3216).
@@ -210,13 +212,12 @@ fn rows(app: &mut SolveApp) -> Vec<Row> {
     read_rows(app, false).0
 }
 
-fn read_rows(app: &mut SolveApp, include_groups: bool) -> (Vec<Row>, Vec<solidcraft_engine::doc::UserParameterGroup>) {
-    let mut list = app.session.execute("parameters.list", &json!({"include_user_groups": include_groups})).unwrap_or_default();
-    let groups = list.get_mut("user_groups").and_then(|value| serde_json::from_value(value.take()).ok()).unwrap_or_default();
-    // Sketch dimension parameters: the sketch that owns each.
-    let mut owner: std::collections::BTreeMap<String, String> = Default::default();
-    let mut measures = std::collections::BTreeMap::new();
-    for f in &app.session.doc.features {
+/// By parameter name: the sketch that owns each sketch dimension parameter, and what each dimension
+/// with a parameter measures.
+fn sketch_origins(doc: &solidcraft_engine::doc::Document) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+    let mut owner = BTreeMap::new();
+    let mut measures = BTreeMap::new();
+    for f in &doc.features {
         if let solidcraft_engine::doc::FeatureKind::Sketch { sketch, .. } = &f.kind {
             for c in &sketch.constraints {
                 if let Some(p) = &c.param {
@@ -231,6 +232,39 @@ fn read_rows(app: &mut SolveApp, include_groups: bool) -> (Vec<Row>, Vec<solidcr
             }
         }
     }
+    (owner, measures)
+}
+
+/// Where each parameter a feature or a sketch dimension made comes from, by parameter name: the
+/// feature or sketch, and the input or measure as the Parameters window shows it. A user parameter
+/// has none.
+pub(crate) fn parameter_origins(doc: &solidcraft_engine::doc::Document) -> BTreeMap<String, (String, String)> {
+    let (owner, mut measures) = sketch_origins(doc);
+    let mut origins: BTreeMap<String, (String, String)> = owner
+        .into_iter()
+        .map(|(name, sketch)| {
+            let measure = measures.remove(&name).unwrap_or_default();
+            (name, (sketch, measure))
+        })
+        .collect();
+    for f in &doc.features {
+        if let solidcraft_engine::doc::FeatureKind::Sketch { sketch, .. } = &f.kind {
+            // A dimension on a 3D curve is described only as a dimension.
+            for name in sketch.wire_constraints.iter().filter_map(|c| c.param.as_ref()) {
+                origins.insert(name.clone(), (f.name.clone(), tr!("parameters.redesign.dimension").to_owned()));
+            }
+        }
+        for (name, (input, ..)) in f.param_names.iter().zip(f.kind.inputs()).filter(|(name, _)| !name.is_empty()) {
+            origins.insert(name.clone(), (f.name.clone(), solidcraft_ui_text::tr_label(input).to_owned()));
+        }
+    }
+    origins
+}
+
+fn read_rows(app: &mut SolveApp, include_groups: bool) -> (Vec<Row>, Vec<solidcraft_engine::doc::UserParameterGroup>) {
+    let mut list = app.session.execute("parameters.list", &json!({"include_user_groups": include_groups})).unwrap_or_default();
+    let groups = list.get_mut("user_groups").and_then(|value| serde_json::from_value(value.take()).ok()).unwrap_or_default();
+    let (owner, mut measures) = sketch_origins(&app.session.doc);
     // The component each sketch or feature belongs to, as the design records it.
     let doc = &app.session.doc;
     let mut component_of: std::collections::HashMap<&str, u64> = Default::default();
@@ -730,7 +764,7 @@ fn sections<'a>(visible: &[&'a Row], sort: ui_kit::Sort) -> Sections<'a> {
     // every frame (#2733).
     let mut groups: Vec<(&str, Vec<&Row>)> = Vec::new();
     let mut indices = std::collections::HashMap::new();
-    for r in visible.iter().copied().filter(|r| !redesign::named(r)) {
+    for r in visible.iter().copied().filter(|r| redesign::in_dimensions(r)) {
         let index = *indices.entry(r.group.as_str()).or_insert_with(|| {
             groups.push((&r.group, Vec::new()));
             groups.len() - 1
@@ -1108,6 +1142,10 @@ impl ui_kit::GridSource for ParamGrid<'_> {
                 crate::scenario::publish_target_as(&format!("param:{}", r.name), &format!("param:{}", r.name), response.rect);
                 if self.salt == "fav" {
                     crate::scenario::publish_handle(&format!("param:favorite:{}", r.name), response.rect.center());
+                }
+                // The open box shows it through `complete`.
+                if !editing {
+                    crate::parameter_hover::show(ui, response, self.expression(r), is_text_param(r));
                 }
             }
             COMMENT => crate::scenario::publish_handle(&format!("param:comment:{}", r.name), response.rect.center()),
@@ -2064,6 +2102,8 @@ struct Cache {
     doc_revision: u64,
     state: std::sync::Weak<solidcraft_engine::doc::ModelState>,
     all: Arc<Vec<Suggestion>>,
+    /// The parameters in `all`, for the value of one ([`with_parameter`]).
+    rows: Arc<Vec<solidcraft_engine::doc::ParamRow>>,
     /// How many parameters Down arrow lists (`Prefs::parameter_list_rows`).
     every: usize,
 }
@@ -2181,7 +2221,8 @@ pub fn publish(app: &mut SolveApp, ctx: &egui::Context) {
     publish_count::record();
     use solidcraft_engine::schema::parameters::CompletionKind;
     let mut seen = std::collections::HashSet::new();
-    let all = solidcraft_engine::cmd::completion_catalog(&app.session)
+    let (catalog, rows) = solidcraft_engine::cmd::completion_catalog(&app.session);
+    let all = catalog
         .into_iter()
         .filter(|s| seen.insert(s.text.clone()))
         .map(|s| {
@@ -2196,7 +2237,7 @@ pub fn publish(app: &mut SolveApp, ctx: &egui::Context) {
         })
         .collect();
     ctx.data_mut(|d| {
-        d.insert_temp(cache_id(), Cache { doc: doc_weak, doc_revision, state: state_weak, all: Arc::new(all), every });
+        d.insert_temp(cache_id(), Cache { doc: doc_weak, doc_revision, state: state_weak, all: Arc::new(all), rows: Arc::new(rows), every });
     });
 }
 
@@ -2255,6 +2296,13 @@ pub(crate) fn every_parameter(ctx: &egui::Context) -> Vec<Suggestion> {
     cache.all.iter().filter(|s| matches!(s.kind.as_str(), "parameter" | "group")).take(cache.every).cloned().collect()
 }
 
+/// What `read` makes of the parameter called `name`; nothing while there is none, or the list is
+/// not made yet (see [`request_completions`]).
+pub(crate) fn with_parameter<R>(ctx: &egui::Context, name: &str, read: impl FnOnce(&solidcraft_engine::doc::ParamRow) -> R) -> Option<R> {
+    let rows = ctx.data(|d| d.get_temp::<Cache>(cache_id())).map(|c| c.rows)?;
+    rows.iter().find(|r| r.name == name).map(read)
+}
+
 /// Is `word` itself one of the known tokens (a parameter or dimension name, a constant or a
 /// unit)? Such a word is ready to submit as typed; the popup then only offers longer names.
 pub(crate) fn exact_token(ctx: &egui::Context, word: &str) -> bool {
@@ -2273,6 +2321,10 @@ pub(crate) fn unit_token(_ctx: &egui::Context, word: &str) -> bool {
 /// Returns true when either changed the text; callers must not submit that frame.
 pub fn complete(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String) -> bool {
     let changed = crate::expression_complete::complete(ui, resp, text) || crate::value_step::step(ui, resp, text);
+    // The arrows are drawn and answer every frame, also one where the keys or the completion
+    // list changed the text, so a click right after another step is not lost (#6477).
+    let clicked = crate::value_step::arrows(ui, resp, text);
+    let changed = changed || clicked;
     ui_kit::note_numeric_edit(ui, resp, Some(text), resp.changed(), changed);
     changed
 }
@@ -2302,6 +2354,10 @@ impl ui_kit::Expressions for DocExpressions {
 
     fn complete(&self, ui: &mut egui::Ui, response: &egui::Response, text: &mut String) -> bool {
         complete(ui, response, text)
+    }
+
+    fn step_column(&self, ctx: &egui::Context) -> f32 {
+        if crate::value_step::enabled(ctx) { crate::value_step::column_width() } else { 0.0 }
     }
 
     fn numeric_step_delta(&self, ui: &egui::Ui, id: egui::Id, hovered: bool) -> f64 {
@@ -2803,6 +2859,66 @@ mod tests {
     }
 
     #[test]
+    fn naming_a_sketch_dimension_keeps_it_in_its_sketch() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width": 1280, "height": 720}));
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [50, 30]})).unwrap();
+        h.app.run("sketch.dimension", json!({"entities": ["l1"], "value": 50})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.start("parameters.change");
+        h.frames(4);
+        h.step(&json!({"click":{"handle":"params:view:dimensions"}})).unwrap();
+        h.frames(3);
+        if crate::scenario::handle_at("param:name_it:d1").is_none() {
+            h.step(&json!({"click":{"handle":"dialog:table:parameters:group:model:Sketch1"}})).unwrap();
+            h.frames(3);
+        }
+        h.step(&json!({"click":{"handle":"param:name_it:d1"}})).unwrap();
+        h.frames(3);
+        h.run(&json!([{"key":"A","cmd":true},{"text":"width"},{"key":"Enter"}])).unwrap();
+        h.frames(3);
+        assert!(h.app.params.as_ref().unwrap().redesign.view == redesign::View::Named);
+        assert!(crate::scenario::handle_at("param:width").is_some());
+        h.step(&json!({"click":{"handle":"params:view:dimensions"}})).unwrap();
+        h.frames(3);
+        assert!(crate::scenario::handle_at("param:width").is_some());
+        assert!(crate::scenario::handle_at("param:d1").is_none());
+    }
+
+    /// #42085: the line a rename leaves under the table, with its Undo button, fits the window:
+    /// the window keeps its width, Undo shows its whole label and OK stays on a 1280x720 screen.
+    /// On a larger screen the line stays one row high instead of taking the height left below.
+    #[test]
+    fn a_rename_keeps_the_window_width_and_ok_on_a_small_screen() {
+        for (width, height) in [(1280.0_f32, 720.0_f32), (1920.0, 1080.0)] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.call("ui.resize", json!({"width": width, "height": height}));
+            h.app.run("parameters.add", json!({"name": "Depth", "expression": "10 mm"})).unwrap();
+            h.app.start("parameters.change");
+            h.frames(30);
+            let bounds = || crate::scenario::rect_of("dialog:header").unwrap().union(crate::scenario::rect_of("dialog:footer").unwrap());
+            let before = bounds();
+            h.run(&json!([{"click":{"handle":"param:name:Depth"},"double":true}, {"key":"A","cmd":true}, {"text":"y"}, {"key":"Enter"}])).unwrap();
+            h.frames(6);
+            assert!(h.app.session.doc.param("y").is_some(), "the rename ran at {width}x{height}");
+            let after = bounds();
+            assert!((after.width() - before.width()).abs() < 1.0, "the window keeps its width at {width}x{height}: {before:?} -> {after:?}");
+            assert!(after.right() <= width, "the window stays on screen: {after:?}");
+            let ok = crate::scenario::rect_of("dialog:ok").unwrap();
+            assert!(ok.right() <= width, "OK stays on screen: {ok:?}");
+            let undo = crate::scenario::rect_of("params:named_toast:undo").unwrap();
+            assert!(undo.right() <= after.right(), "Undo stays inside the window: {undo:?} in {after:?}");
+            let label = h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == "Undo" && !t.galley.elided));
+            assert!(label, "Undo shows its whole label at {width}x{height}");
+            let key = crate::scenario::rect_of("params:key:toggle").unwrap();
+            assert!(key.top() - undo.bottom() < 24.0, "the line is one row high at {width}x{height}: {undo:?}, {key:?}");
+        }
+    }
+
+    #[test]
     fn params_redesign_star_asks_for_a_name_and_escape_cancels_both() {
         let mut h = redesign_model();
         let row = rows(&mut h.app).into_iter().find(|r| r.source == "feature").unwrap();
@@ -2906,7 +3022,7 @@ mod tests {
         let shown = sections(&visible, ui_kit::Sort::Listed);
         assert_eq!(shown.favorites.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["width"]);
         assert_eq!(shown.users.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["hole_radius"]);
-        assert_eq!(shown.groups[0].1.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["d1"]);
+        assert_eq!(shown.groups[0].1.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["d1", "hole_radius"]);
     }
 
     #[test]
@@ -4245,15 +4361,15 @@ mod tests {
             (vec!["d10", "Alpha", "s_d1"], vec!["width", "d2", "d1", "s_d3", "b_len", "b_h", "s_d2"]),
             "unsorted: the listed order"
         );
-        assert!(groups.is_empty(), "renamed model dimensions belong in Named");
+        assert_eq!(groups, [("Sketch1".to_owned(), vec!["s_d3", "s_d1", "s_d2"])]);
         let (fav, users, groups) = shown(ui_kit::Sort::Ascending);
         assert_eq!(fav, ["Alpha", "d10", "s_d1"]);
         assert_eq!(users, ["b_h", "b_len", "d1", "d2", "s_d2", "s_d3", "width"]);
-        assert!(groups.is_empty());
+        assert_eq!(groups, [("Sketch1".to_owned(), vec!["s_d1", "s_d2", "s_d3"])]);
         let (fav, users, groups) = shown(ui_kit::Sort::Descending);
         assert_eq!(fav, ["s_d1", "d10", "Alpha"]);
         assert_eq!(users, ["width", "s_d3", "s_d2", "d2", "d1", "b_len", "b_h"]);
-        assert!(groups.is_empty());
+        assert_eq!(groups, [("Sketch1".to_owned(), vec!["s_d3", "s_d2", "s_d1"])]);
     }
 
     /// #9706: the Filter box reads expressions too, so a parameter's name lists every parameter
@@ -6063,5 +6179,32 @@ mod tests {
         assert_eq!(d.applying.get("c.note").map(String::as_str), Some("'Val ' + number(c.n, 0)"), "built applying draft must rewrite");
         assert_eq!(d.applying.get("span").map(String::as_str), Some("c.n * 3"), "numeric applying draft must rewrite");
         h.app.params = Some(d);
+    }
+
+    /// An expression typed and not yet applied names its parameter only. A program that opens another
+    /// design in the tab closes the window, so the text cannot go into that design's parameter.
+    #[test]
+    fn a_held_expression_does_not_reach_a_design_opened_in_the_tab() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.parameters_apply_live = false;
+        h.app.run("parameters.add", json!({"name": "width", "expression": "99 mm"})).unwrap();
+        let other = h.dir.join("other.sc").to_string_lossy().into_owned();
+        h.app.run("file.save_as", json!({"path": other})).unwrap();
+        h.app.run("file.new", json!({})).unwrap();
+        h.app.run("parameters.add", json!({"name": "width", "expression": "10 mm"})).unwrap();
+        h.app.start("parameters.change");
+        h.frames(3);
+        h.app.params.as_mut().unwrap().editing.insert("width".into(), "50 mm".into());
+        h.frames(1);
+        assert_eq!(h.call("engine.execute", json!({"command": "doc.open", "params": {"path": other}}))["ok"], true);
+        h.frames(3);
+        // Press Apply, as the person would if the window had stayed.
+        let _ = h.step(&json!({"widget": "Apply"}));
+        h.frames(3);
+        h.settle();
+        let listed = h.app.run("parameters.list", json!({})).unwrap();
+        assert_eq!(listed["parameters"][0]["expression"], "99 mm", "the text typed for the design before");
+        assert!(h.app.params.is_none(), "the window went with its design");
     }
 }

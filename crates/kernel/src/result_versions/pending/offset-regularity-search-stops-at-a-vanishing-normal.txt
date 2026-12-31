@@ -1,1 +1,0 @@
-offset: a face whose normal vanishes at a point is refused as not proved regular once the regularity search stops making progress there, not after its whole budget, so a fold elsewhere on such a face may go unnamed (solidcore#3767)

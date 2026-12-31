@@ -452,7 +452,7 @@ fn extruded_net(
     )?;
     let natural = Extent2d::from_bounds(n.min(), 0.0, n.max(), 1.0);
     let domain = Extent2d::from_bounds(d.min(), 0.0, d.max(), 1.0);
-    net_certificate(k, &surface, &natural, &domain, extra, false)
+    net_certificate(k, &surface, &natural, &domain, extra, Turns::InU)
 }
 
 /// A polynomial with its two magnitude twins (see the module header).
@@ -635,6 +635,29 @@ struct Patch {
     v: [f64; 2],
 }
 
+/// The parameters a net's normal turns with, so those its pieces are split in: a piece
+/// halved in a parameter its normal does not depend on gives two pieces of the same normals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Turns {
+    /// `u` only: an extrusion's net, or a cylinder's, whose generator runs along `v`.
+    InU,
+    /// `v` only: the same with `u` and `v` swapped.
+    InV,
+    /// Both.
+    InBoth,
+}
+
+impl Turns {
+    /// Those of a net straight along one parameter: `u` where it is `swapped`, else `v`.
+    pub(crate) fn across_lines(swapped: bool) -> Self {
+        if swapped {
+            Self::InV
+        } else {
+            Self::InU
+        }
+    }
+}
+
 /// The polynomial pieces' common data.
 struct Form {
     /// `patches[i][j]`: u index `i`, v index `j`.
@@ -650,9 +673,9 @@ struct Form {
     /// The `u` and `v` knots of multiplicity at least the degree (`C0` lines where they
     /// fall between two spans).
     c0_lines: (Vec<f64>, Vec<f64>),
-    /// Whether the normal depends on `v`: if not (an extrusion's net), the pieces span
-    /// the merge domain in `v` and are split in `u` only.
-    split_v: bool,
+    /// The parameters the normal turns with: the pieces span the domain in the other, and are
+    /// split in these only.
+    turns: Turns,
 }
 
 /// The certificate of a B-spline net's continuation.
@@ -670,23 +693,23 @@ fn polynomial(
     let Some(nurb) = b.gw_nurb() else {
         return Ok(not(NotProvedReason::NetForm));
     };
-    net_certificate(k, nurb, natural, domain, 0.0, true)
+    net_certificate(k, nurb, natural, domain, 0.0, Turns::InBoth)
 }
 
 /// The certificate of the NURBS net `nurb`'s continuation; `extra` bounds, per
 /// coefficient, how far the net may be from the exact net of the surface certified
 /// (added to the extraction's error `e0`: knot insertion takes convex combinations, so
-/// it moves no coefficient by more than the largest input error). `split_v`: whether
-/// the normal depends on `v` ([`Form::split_v`]).
+/// it moves no coefficient by more than the largest input error). `turns`: the
+/// parameters the normal turns with ([`Form::turns`]).
 fn net_certificate(
     k: &Kernel,
     nurb: &NlSurface,
     natural: &Extent2d,
     domain: &Extent2d,
     extra: f64,
-    split_v: bool,
+    turns: Turns,
 ) -> Result<FoldCertificate> {
-    match form_of(nurb, extra, split_v)? {
+    match form_of(nurb, extra, turns)? {
         Ok(form) => certify_pieces(k, &form, natural, domain),
         Err(reason) => Ok(FoldCertificate::NotProved {
             uv: domain.evaluate(0.5, 0.5),
@@ -695,12 +718,12 @@ fn net_certificate(
     }
 }
 
-/// The polynomial pieces' data ([`Form`]) of the NURBS net `nurb`, `extra` and `split_v` as
+/// The polynomial pieces' data ([`Form`]) of the NURBS net `nurb`, `extra` and `turns` as
 /// in [`net_certificate`]; why not, where the net has none here.
 fn form_of(
     nurb: &NlSurface,
     extra: f64,
-    split_v: bool,
+    turns: Turns,
 ) -> Result<core::result::Result<Form, NotProvedReason>> {
     let not = Err;
     let (p, q) = (nurb.p(), nurb.q());
@@ -866,7 +889,7 @@ fn form_of(
             .checked_div(cost)
             .unwrap_or(0),
         c0_lines,
-        split_v,
+        turns,
     };
     Ok(Ok(form))
 }
@@ -889,20 +912,35 @@ impl Rect {
         self.x[0] <= hi.x && self.x[1] >= lo.x && self.y[0] <= hi.y && self.y[1] >= lo.y
     }
 
-    /// Its quarters, or (without `split_v`) its halves in `x`.
-    fn splits(&self, split_v: bool) -> Vec<Self> {
+    /// Its quarters, or its halves in the one parameter the normal turns with.
+    fn splits(&self, turns: Turns) -> Vec<Self> {
         let (xm, ym) = (0.5 * (self.x[0] + self.x[1]), 0.5 * (self.y[0] + self.y[1]));
-        if !split_v {
-            return vec![
-                Self {
-                    x: [self.x[0], xm],
-                    y: self.y,
-                },
-                Self {
-                    x: [xm, self.x[1]],
-                    y: self.y,
-                },
-            ];
+        match turns {
+            Turns::InU => {
+                return vec![
+                    Self {
+                        x: [self.x[0], xm],
+                        y: self.y,
+                    },
+                    Self {
+                        x: [xm, self.x[1]],
+                        y: self.y,
+                    },
+                ];
+            }
+            Turns::InV => {
+                return vec![
+                    Self {
+                        x: self.x,
+                        y: [self.y[0], ym],
+                    },
+                    Self {
+                        x: self.x,
+                        y: [ym, self.y[1]],
+                    },
+                ];
+            }
+            Turns::InBoth => {}
         }
         vec![
             Self {
@@ -1098,7 +1136,7 @@ fn certify_pieces(
     vbreaks.extend([nlo.y, nhi.y]);
     let (lo, hi) = (domain.min(), domain.max());
     // (one cell in `v` when the normal does not depend on `v`)
-    let vcells = if form.split_v { GRID } else { 1 };
+    let vcells = if form.turns == Turns::InU { 1 } else { GRID };
     let at = |a: f64, b: f64, i: usize, cells: usize| {
         if i == cells {
             b
@@ -1300,7 +1338,7 @@ fn certify_pieces(
                 reason: why,
             });
         }
-        for q in r.splits(form.split_v) {
+        for q in r.splits(form.turns) {
             stack.push((q, depth + 1));
         }
     }
@@ -1389,6 +1427,15 @@ impl Spans {
     /// The cone of the normals on the piece `r` ([`piece_cone`]); `None` where none is
     /// proved (no patch, a weight not proved positive, a normal not proved away from 0).
     fn cone(&self, form: &Form, r: &Rect, b: &Binomials) -> Result<Option<(Vec3, f64)>> {
+        let Some(n) = self.normal(form, r, b)? else {
+            return Ok(None);
+        };
+        piece_cone(form, &n, b)
+    }
+
+    /// The normal's polynomials on the piece `r` ([`normal_on`]), in the patch that holds its
+    /// centre; `None` where there is none (no patch, a weight not proved positive).
+    fn normal(&self, form: &Form, r: &Rect, b: &Binomials) -> Result<Option<[Net; 3]>> {
         let m = r.centre();
         let Some(patch) = form
             .patches
@@ -1397,10 +1444,77 @@ impl Spans {
         else {
             return Ok(None);
         };
-        let Some(n) = normal_on(form, patch, r, b)? else {
+        normal_on(form, patch, r, b)
+    }
+
+    /// How the normals on the piece `r` stand against the angle whose cosine lies in
+    /// `cos` (lower and upper bounds) from the direction `d`, whose length lies in `len`
+    /// ([`NetNormals::past`]); `None` where no [`PieceFrame`] is proved.
+    fn side(
+        &self,
+        form: &Form,
+        r: &Rect,
+        b: &Binomials,
+        d: Vec3,
+        cos: [f64; 2],
+        len: [f64; 2],
+    ) -> Result<Option<Side>> {
+        let Some(n) = self.normal(form, r, b)? else {
             return Ok(None);
         };
-        piece_cone(form, &n, b)
+        let Some(frame) = piece_frame(form, &n, b)? else {
+            return Ok(None);
+        };
+        // a value at or past the exact result of the one or two roundings that made `x`
+        let up = |x: f64| x + x.abs() * gamma(2);
+        let down = |x: f64| x - x.abs() * gamma(2);
+        // `|N|` between `N . a / |a|` and `sqrt((N . a)^2 + |N x a|^2) / |a|`, `a` unit up
+        // to its rounding
+        let alen = frame.a.length();
+        let big = frame.most.max(frame.across);
+        if !(alen.is_finite() && above(alen, 0.0) && big.is_finite() && above(big, 0.0)) {
+            return Ok(None);
+        }
+        let (p, q) = (frame.most / big, frame.across / big);
+        let hypot = big * (p * p + q * q).sqrt() * (1.0 + gamma(8));
+        let nlo = down(frame.least / (alen * (1.0 + gamma(4))));
+        let nhi = up(hypot / (alen * (1.0 - gamma(4))));
+        // `|N| |d|`
+        let (klo, khi) = (down(nlo * len[0]), up(nhi * len[1]));
+        // the exact `N . d` on the piece, from its coefficients and their bounds
+        let dot = Net::combine(&n, d, b)?;
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for (&x, &e) in dot.v.coefficients().iter().zip(&dot.bounds(form.levels)) {
+            if !(x.is_finite() && e.is_finite()) {
+                return Ok(None);
+            }
+            lo = lo.min((x - e) - gamma(2) * (x.abs() + e));
+            hi = hi.max((x + e) + gamma(2) * (x.abs() + e));
+        }
+        if !(lo.is_finite() && hi.is_finite() && klo.is_finite() && khi.is_finite()) {
+            return Ok(None);
+        }
+        // the angle between `N` and `d` is at most the angle where `N . d >= cos |N| |d|`
+        // and past it where `N . d < cos |N| |d|`: compared with the most and the least
+        // `cos |N| |d|` can be on the piece
+        let [c_lo, c_hi] = cos;
+        let most = if c_hi >= 0.0 {
+            up(c_hi * khi)
+        } else {
+            up(c_hi * klo)
+        };
+        let least = if c_lo >= 0.0 {
+            down(c_lo * klo)
+        } else {
+            down(c_lo * khi)
+        };
+        Ok(Some(if lo >= most {
+            Side::Within
+        } else if hi < least {
+            Side::Past
+        } else {
+            Side::Open
+        }))
     }
 }
 
@@ -1414,14 +1528,14 @@ impl Rect {
 impl NetNormals {
     /// The normals of the NURBS net `nurb` ([`NetNormals`]); `extra` bounds, per coefficient,
     /// how far the net may be from the exact net of the surface (as in [`net_certificate`]),
-    /// `split_v` whether the normal depends on `v` ([`Form::split_v`]). `None` where the net
+    /// `turns` the parameters the normal turns with ([`Form::turns`]). `None` where the net
     /// has no form here ([`form_of`]): a 2D net, a weight not positive, degrees too high, a
     /// coefficient not finite or of no size.
     ///
     /// # Errors
     ///
     /// Those of the scaled net's construction and the Bezier extraction.
-    pub(crate) fn of(nurb: &NlSurface, extra: f64, split_v: bool) -> Result<Option<Self>> {
+    pub(crate) fn of(nurb: &NlSurface, extra: f64, turns: Turns) -> Result<Option<Self>> {
         let mut size = 0.0_f64;
         for row in nurb.rows() {
             for c in row {
@@ -1458,7 +1572,7 @@ impl NetNormals {
         )?;
         // the scaling is exact but for a coefficient it takes below the normal range
         let extra = extra * scale + f64::MIN_POSITIVE;
-        Ok(form_of(&scaled, extra, split_v)?
+        Ok(form_of(&scaled, extra, turns)?
             .ok()
             .map(|form| Self { form }))
     }
@@ -1493,7 +1607,7 @@ impl NetNormals {
                     return Ok((along.is_finite() && along.abs() > 0.5).then_some(along < 0.0));
                 }
             }
-            let Some(next) = r.splits(true).into_iter().find(|q| q.holds(uv)) else {
+            let Some(next) = r.splits(Turns::InBoth).into_iter().find(|q| q.holds(uv)) else {
                 return Ok(None);
             };
             r = next;
@@ -1556,24 +1670,254 @@ impl NetNormals {
                         hi = hi.max(up);
                         lo = lo.min(down);
                     } else {
-                        stack.extend(r.splits(form.split_v).into_iter().map(|q| (q, depth + 1)));
+                        stack.extend(r.splits(form.turns).into_iter().map(|q| (q, depth + 1)));
                     }
                 }
                 None if last => return Ok(None),
                 None => {
-                    stack.extend(r.splits(form.split_v).into_iter().map(|q| (q, depth + 1)));
+                    stack.extend(r.splits(form.turns).into_iter().map(|q| (q, depth + 1)));
                 }
             }
         }
         Ok(Some([lo.max(0.0), hi.min(pi)]))
     }
+
+    /// Whether the normal `Du x Dv` (its opposite when `reversed`) turns more than `angle`
+    /// (radians, within `0..=pi`) from the direction `d` anywhere on `domain`
+    /// ([`NetPast`]). Unlike [`NetNormals::interval`], which bounds the normals in round
+    /// cones, a piece is judged by `N . d` itself against `cos(angle) |N| |d|`: `N . d` from
+    /// its coefficients and their bounds, `|N|` between `N . a` and the length of `(N . a,
+    /// |N x a|)` ([`PieceFrame`]). So normals that spread square to `d` (a wall along `d`)
+    /// cost nothing, where a cone would reach past a quarter turn by its half angle. A piece
+    /// neither within the angle nor past it everywhere is split (as in
+    /// [`NetNormals::interval`]), at most [`PAST_SPLITS`] times and [`PAST_PIECES`] pieces in
+    /// all. A piece past it everywhere gives a witness only at a point `on_face` takes (the
+    /// domain may be larger than the face): its centre and its quarters' centres, breadth first
+    /// ([`witness_in_box`]), at most [`PIECE_TRIES`] points for a piece and [`PAST_TRIES`] in
+    /// all. `d` need not be unit: it is scaled exactly ([`scaled_direction`]).
+    ///
+    /// # Errors
+    ///
+    /// Cancellation, those of the pieces' constructions, and those of `on_face`.
+    pub(crate) fn past(
+        &self,
+        k: &Kernel,
+        domain: &Extent2d,
+        reversed: bool,
+        d: Vec3,
+        angle: f64,
+        on_face: &mut dyn FnMut(Point2) -> Result<bool>,
+    ) -> Result<NetPast> {
+        let Some(d) = scaled_direction(d) else {
+            return Ok(NetPast::Unknown);
+        };
+        let len = d.length();
+        if !(len.is_finite()
+            && above(len, 0.0)
+            && angle.is_finite()
+            && (0.0..=core::f64::consts::PI).contains(&angle))
+        {
+            return Ok(NetPast::Unknown);
+        }
+        let form = &self.form;
+        let b = Binomials::new();
+        let spans = Spans::of(form);
+        // (rect, splits so far)
+        let mut stack: Vec<(Rect, usize)> =
+            spans.rects(domain).into_iter().map(|r| (r, 0)).collect();
+        if stack.is_empty() {
+            return Ok(NetPast::Unknown);
+        }
+        let d = if reversed { d * -1.0 } else { d };
+        let c = det::cos(angle);
+        let cos = [c - gamma(4), c + gamma(4)];
+        let len = [len * (1.0 - gamma(4)), len * (1.0 + gamma(4))];
+        let mut work = 0_usize;
+        let mut tries = 0_usize;
+        let mut open = false;
+        while let Some((r, depth)) = stack.pop() {
+            k.check_cancelled(OP_PAST)?;
+            work = work.saturating_add(1);
+            if work > form.max_pieces.min(PAST_PIECES) {
+                return Ok(NetPast::Unknown);
+            }
+            match spans.side(form, &r, &b, d, cos, len)? {
+                Some(Side::Within) => {}
+                Some(Side::Past) => {
+                    // its own share of the tries, so a piece mostly off the face (the box can
+                    // hold more of the surface than the face) leaves some for the others
+                    let share = PIECE_TRIES.min(PAST_TRIES.saturating_sub(tries));
+                    let (found, used) = witness_in(k, r, share, on_face)?;
+                    tries = tries.saturating_add(used);
+                    if let Some(uv) = found {
+                        return Ok(NetPast::Somewhere(uv));
+                    }
+                    open = true;
+                    // no more points to offer: neither answer can be proved now
+                    if tries >= PAST_TRIES {
+                        return Ok(NetPast::Unknown);
+                    }
+                }
+                Some(Side::Open) | None => {
+                    if depth >= PAST_SPLITS {
+                        open = true;
+                    } else {
+                        stack.extend(r.splits(form.turns).into_iter().map(|q| (q, depth + 1)));
+                    }
+                }
+            }
+        }
+        Ok(if open {
+            NetPast::Unknown
+        } else {
+            NetPast::Nowhere
+        })
+    }
 }
+
+/// `d` scaled by an exact power of two to its largest component in `[1, 2)`: the same direction
+/// and sense, with a length that rounds as a unit vector's does (a direction stored far below or
+/// above 1, whose squared components would underflow or overflow, included). `None` for a
+/// direction with a component not finite, or of no length.
+pub(crate) fn scaled_direction(d: Vec3) -> Option<Vec3> {
+    let largest = |v: Vec3| v.x.abs().max(v.y.abs()).max(v.z.abs());
+    let m = largest(d);
+    if !(m.is_finite() && m > 0.0) {
+        return None;
+    }
+    // a subnormal largest component first moved up by `2^600`, exactly; one in the top binade
+    // (`2^1023` up to `f64::MAX`), whose `2^-1023` has no normal form, first halved
+    let (d, m) = if m < f64::MIN_POSITIVE {
+        let up = d * f64::from_bits((1023 + 600) << 52);
+        (up, largest(up))
+    } else if m >= f64::from_bits(2046 << 52) {
+        let down = d * 0.5;
+        (down, largest(down))
+    } else {
+        (d, m)
+    };
+    // `2^-e` for `m` in `[2^e, 2^(e + 1))`, from the biased exponent
+    let biased = (m.to_bits() >> 52) & 0x7ff;
+    if !(1..=2045).contains(&biased) {
+        return None;
+    }
+    Some(d * f64::from_bits((2046 - biased) << 52))
+}
+
+/// A point of `domain` that `on_face` takes, offered breadth first: its centre, then its
+/// quarters' centres, then theirs, at most `budget` points in all (a trim depends on both
+/// parameters, so the pieces are always quartered, whatever the normal depends on). The point
+/// found, if any, and how many points were offered.
+///
+/// # Errors
+///
+/// Cancellation, and those of `on_face`.
+pub(crate) fn witness_in_box(
+    k: &Kernel,
+    domain: &Extent2d,
+    budget: usize,
+    on_face: &mut dyn FnMut(Point2) -> Result<bool>,
+) -> Result<(Option<Point2>, usize)> {
+    let (lo, hi) = (domain.min(), domain.max());
+    if !(lo.x.is_finite() && lo.y.is_finite() && hi.x.is_finite() && hi.y.is_finite()) {
+        return Ok((None, 0));
+    }
+    witness_in(
+        k,
+        Rect {
+            x: [lo.x, hi.x],
+            y: [lo.y, hi.y],
+        },
+        budget,
+        on_face,
+    )
+}
+
+/// [`witness_in_box`] over the piece `r`.
+fn witness_in(
+    k: &Kernel,
+    r: Rect,
+    budget: usize,
+    on_face: &mut dyn FnMut(Point2) -> Result<bool>,
+) -> Result<(Option<Point2>, usize)> {
+    let mut queue = std::collections::VecDeque::from([r]);
+    let mut used = 0_usize;
+    while used < budget {
+        let Some(r) = queue.pop_front() else { break };
+        k.check_cancelled(OP_PAST)?;
+        used += 1;
+        let uv = r.centre();
+        if on_face(uv)? {
+            return Ok((Some(uv), used));
+        }
+        queue.extend(r.splits(Turns::InBoth));
+    }
+    Ok((None, used))
+}
+
+/// What [`NetNormals::past`] finds over a domain.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum NetPast {
+    /// No normal of the domain turns more than the angle from the direction.
+    Nowhere,
+    /// Every normal of a piece about this point (one `on_face` took) does.
+    Somewhere(Point2),
+    /// Neither is proved: a piece of the last split undecided or without a normal's frame,
+    /// past the work bound, or a piece past the angle none of whose points offered `on_face`
+    /// took.
+    Unknown,
+}
+
+/// The most times a piece of [`NetNormals::past`] is split. Only pieces neither within the
+/// angle nor past it are split (a piece past it is searched for a point of the face instead), so
+/// the work grows with how close the normals come to the angle, not with the face.
+const PAST_SPLITS: usize = 16;
+
+/// The most pieces [`NetNormals::past`] judges (below the net's own work bound where that is
+/// lower). Normals that reach the angle exactly (a face drafted by the angle before, a tie)
+/// leave every piece undecided, so the search would otherwise quarter them up to the net's
+/// bound, about a million pieces for a flat net: past this, nothing is proved.
+const PAST_PIECES: usize = 1 << 13;
+
+/// The most points [`NetNormals::past`] offers `on_face` in all (each a classification
+/// against the face's trim).
+pub(crate) const PAST_TRIES: usize = 64;
+
+/// The most points [`NetNormals::past`] offers `on_face` for one piece past the angle: its share
+/// of [`PAST_TRIES`], so that one piece mostly off the face leaves tries for the others.
+pub(crate) const PIECE_TRIES: usize = 16;
+
+/// The operation path of [`NetNormals::past`]'s cancel polls.
+const OP_PAST: &str = "surface::fold_certificate::NetNormals::past";
 
 /// The cone about `a`, the unit direction of the computed normal `n` at the piece's
 /// centre, that holds every exact normal of the piece: `(a, h)`, its half angle `h` in
 /// radians below a quarter turn, rounding included ([`NetNormals`]); `None` where none is
 /// proved.
 fn piece_cone(form: &Form, n: &[Net; 3], b: &Binomials) -> Result<Option<(Vec3, f64)>> {
+    let Some(frame) = piece_frame(form, n, b)? else {
+        return Ok(None);
+    };
+    let h = det::atan(frame.across / frame.least) * (1.0 + gamma(8)) + gamma(8);
+    if !above(core::f64::consts::FRAC_PI_2, h) {
+        return Ok(None);
+    }
+    Ok(Some((frame.a, h)))
+}
+
+/// What every exact normal `N` of a piece holds to about `a`, the direction (unit, up to its
+/// rounding) of the computed normal at the piece's centre ([`NetNormals`]): `least <= N . a
+/// <= most` and `|N x a| <= across`, rounding included.
+struct PieceFrame {
+    a: Vec3,
+    least: f64,
+    most: f64,
+    across: f64,
+}
+
+/// The [`PieceFrame`] of the computed normal `n` on a piece; `None` where its bounds are not
+/// finite, or `N . a` is not proved above [`LEAST_ALONG`] (a normal that may vanish there).
+fn piece_frame(form: &Form, n: &[Net; 3], b: &Binomials) -> Result<Option<PieceFrame>> {
     let [nx, ny, nz] = n;
     let a = Vec3::new(
         nx.v.eval(0.5, 0.5),
@@ -1600,6 +1944,8 @@ fn piece_cone(form: &Form, n: &[Net; 3], b: &Binomials) -> Result<Option<(Vec3, 
     // subtraction's own rounding
     let along = Net::combine(n, a, b)?;
     let mut least = f64::INFINITY;
+    // and the largest, the same way rounded up
+    let mut most = f64::NEG_INFINITY;
     for (&x, &e) in along
         .v
         .coefficients()
@@ -1610,6 +1956,7 @@ fn piece_cone(form: &Form, n: &[Net; 3], b: &Binomials) -> Result<Option<(Vec3, 
             return Ok(None);
         }
         least = least.min((x - e) - gamma(2) * (x.abs() + e));
+        most = most.max((x + e) + gamma(2) * (x.abs() + e));
     }
     // the largest exact `|N x a|`: its components are `N` dotted with exact vectors of
     // `a`'s components (copies and negations)
@@ -1636,11 +1983,25 @@ fn piece_cone(form: &Form, n: &[Net; 3], b: &Binomials) -> Result<Option<(Vec3, 
     if !(least.is_finite() && across.is_finite() && above(least, LEAST_ALONG)) {
         return Ok(None);
     }
-    let h = det::atan(across / least) * (1.0 + gamma(8)) + gamma(8);
-    if !above(core::f64::consts::FRAC_PI_2, h) {
-        return Ok(None);
-    }
-    Ok(Some((a, h)))
+    // (`most` is not checked here, so the cone reads exactly what it read before it; a
+    // reader of `most` checks it)
+    Ok(Some(PieceFrame {
+        a,
+        least,
+        most,
+        across,
+    }))
+}
+
+/// How a piece's normals stand against an angle from a direction ([`NetNormals::past`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Side {
+    /// None turns more than the angle from it.
+    Within,
+    /// Every one does.
+    Past,
+    /// Neither is proved on the piece.
+    Open,
 }
 
 /// Closed-form certificates of the analytic kinds. In their STEP parameters (`u` the
@@ -1816,7 +2177,7 @@ mod tests {
     /// The normals of the NURBS net `rows` (homogeneous points), degrees `p`, `q`.
     fn normals(rows: Vec<Vec<CPoint>>, p: usize, q: usize, uk: &[f64], vk: &[f64]) -> NetNormals {
         let nurb = NlSurface::new(rows, p, q, uk.to_vec(), vk.to_vec()).unwrap();
-        NetNormals::of(&nurb, 0.0, true).unwrap().unwrap()
+        NetNormals::of(&nurb, 0.0, Turns::InBoth).unwrap().unwrap()
     }
 
     /// `rows` with every homogeneous coordinate times `s` (a non-rational net's points:
@@ -1970,5 +2331,57 @@ mod tests {
             rounded.interval(&k, &half, false, x).unwrap(),
             Some([0.0, pi])
         );
+    }
+
+    /// #41983: the same half cylinder with its parameters swapped, straight along `u` and
+    /// round along `v` (its `Du x Dv` inward): the pieces are halved across the lines, as
+    /// where the lines run along `v`, so the closed form is met within as few pieces. Halved
+    /// along the lines too, the pieces' number grew with the square of the sweep's.
+    #[test]
+    fn a_swapped_cylinder_is_split_across_its_lines_only() {
+        let k = |token: &crate::kernel::CancelToken| {
+            let mut k = Kernel::default();
+            k.set_cancel_token(token.clone());
+            k
+        };
+        let pi = core::f64::consts::PI;
+        let arc = [0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0];
+        let line = [0.0, 0.0, 1.0, 1.0];
+        let across = half_cylinder();
+        let along: Vec<Vec<CPoint>> = (0..2)
+            .map(|j| across.iter().map(|row| row[j]).collect())
+            .collect();
+        let net = |rows, p, q, uk: &[f64], vk: &[f64], turns| {
+            let nurb = NlSurface::new(rows, p, q, uk.to_vec(), vk.to_vec()).unwrap();
+            NetNormals::of(&nurb, 0.0, turns).unwrap().unwrap()
+        };
+        let plain = net(across, 2, 1, &arc, &line, Turns::across_lines(false));
+        let swapped = net(along, 1, 2, &line, &arc, Turns::across_lines(true));
+        let whole = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        // along the axis every normal is a quarter turn away
+        for (d, want) in [
+            (Vec3::new(0.0, 0.0, 1.0), [0.5 * pi, 0.5 * pi]),
+            (Vec3::new(1.0, 0.0, 0.0), [0.0, pi]),
+            (Vec3::new(0.0, 1.0, 0.0), [0.0, 0.5 * pi]),
+        ] {
+            let read = |net: &NetNormals, reversed| {
+                let token = crate::kernel::CancelToken::after_polls(u64::MAX);
+                let got = net.interval(&k(&token), &whole, reversed, d);
+                (got.unwrap().unwrap(), token.polls().unwrap())
+            };
+            let (a, pieces) = read(&plain, false);
+            let (b, swapped_pieces) = read(&swapped, true);
+            for got in [a, b] {
+                assert!(
+                    got[0] <= want[0] && want[0] - got[0] <= FINE_ANGLE + 1e-9,
+                    "{got:?} against {want:?}"
+                );
+                assert!(
+                    got[1] >= want[1] && got[1] - want[1] <= FINE_ANGLE + 1e-9,
+                    "{got:?} against {want:?}"
+                );
+            }
+            assert_eq!(swapped_pieces, pieces, "{d:?}");
+        }
     }
 }

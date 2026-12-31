@@ -50,11 +50,12 @@ fn turn(v: Vec2, degrees: f64) -> Vec2 {
 }
 
 /// Where the box's middle is from the point X and Y place, in the file's units before scaling and
-/// turning: nothing when the middle is placed, the middle itself when the file's origin is (#22057).
+/// turning: nothing when the middle is placed, the (optionally flipped) middle itself when the
+/// file's origin is (#22057).
 fn offset(p: &Place) -> Option<Vec2> {
     match p.align {
         Align::Middle => Some(Vec2::ZERO),
-        Align::Origin => p.middle.map(|(x, y)| Vec2::new(x, y)),
+        Align::Origin => p.middle.map(|(x, y)| Vec2::new(if p.flip_x { -x } else { x }, if p.flip_y { -y } else { y })),
     }
 }
 
@@ -211,8 +212,12 @@ mod tests {
             path: "a.svg".into(),
             x: 10.0,
             y: 5.0,
+            z: 0.0,
+            text_sketch: false,
             scale: 1.0,
             angle: 0.0,
+            flip_x: false,
+            flip_y: false,
             natural: Some((20.0, 10.0)),
             dpi: 96.0,
             measured_dpi: 96.0,
@@ -289,5 +294,18 @@ mod tests {
         apply(&mut q, &d, Vec2::new(0.0, 10.0), false);
         assert!((q.angle - 90.0).abs() < 1e-9, "{}", q.angle);
         assert_eq!((q.x, q.y), (0.0, 0.0), "the origin stays put");
+    }
+
+    #[test]
+    fn flipped_origin_alignment_mirrors_the_box_and_keeps_the_opposite_corner_fixed() {
+        let mut p = Place { align: Align::Origin, x: 0.0, y: 0.0, flip_x: true, flip_y: true, ..place() };
+        // Original middle is (40, 25), size (20, 10). Flipped on both axes -> middle (-40, -25).
+        assert!(spot(&p, 0.0, 0.0).unwrap().dist(Vec2::new(-40.0, -25.0)) < 1e-9);
+        let fixed = spot(&p, -1.0, -1.0).unwrap();
+        assert!(fixed.dist(Vec2::new(-50.0, -30.0)) < 1e-9);
+        let d = drag(Part::Corner(1.0, 1.0), spot(&p, 1.0, 1.0).unwrap(), &p);
+        apply(&mut p, &d, Vec2::new(-10.0, -10.0), false);
+        assert!((p.scale - 2.0).abs() < 1e-9, "{}", p.scale);
+        assert!(spot(&p, -1.0, -1.0).unwrap().dist(fixed) < 1e-9, "the opposite corner stayed");
     }
 }

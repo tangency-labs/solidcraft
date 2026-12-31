@@ -196,14 +196,38 @@ impl BoundaryBinding {
             }
         }
     }
-    pub(crate) fn capture(body: &ModelBody, support: &BoundarySupport) -> Result<Self> {
-        // Existing topological names are the same contract ordinary named edge references use.
-        // Curve positions never choose which source edge a persisted binding follows.
+    /// Whether `body` is small enough for its edges to be named: asked before they are.
+    fn check_identity_budget(body: &ModelBody) -> Result<()> {
         let topology = body.body.topology();
         if topology.vertex_count() > 100_000 || topology.edge_count() > 100_000 {
             return Err(invalid("support edge identity budget exceeded"));
         }
-        let names = crate::naming::edge_names(body);
+        Ok(())
+    }
+    pub(crate) fn capture(body: &ModelBody, support: &BoundarySupport) -> Result<Self> {
+        Self::check_identity_budget(body)?;
+        Self::capture_named(body, support, &crate::naming::edge_names(body), crate::naming::vertex_names)
+    }
+    /// The binding as [`Self::capture`] makes it, in the names `saved` is written in: the ones the
+    /// body's faces give today, or the ones their numbers gave where it was saved with those.
+    fn capture_as(saved: &Self, body: &ModelBody, support: &BoundarySupport) -> Result<Self> {
+        Self::check_identity_budget(body)?;
+        let names = crate::naming::edge_name_index(body);
+        let by_numbers = !names.by_numbers.is_empty() && saved.curves.iter().any(|c| names.by_numbers.contains(&c.edge.name));
+        if !by_numbers {
+            return Self::capture(body, support);
+        }
+        Self::capture_named(body, support, &names.by_numbers, |body| crate::naming::vertex_name_index(body).by_numbers.clone())
+    }
+    fn capture_named(
+        body: &ModelBody,
+        support: &BoundarySupport,
+        names: &[String],
+        named_vertices: impl Fn(&ModelBody) -> Vec<String>,
+    ) -> Result<Self> {
+        // Existing topological names are the same contract ordinary named edge references use.
+        // Curve positions never choose which source edge a persisted binding follows.
+        let topology = body.body.topology();
         if names.len() != topology.edge_count() {
             return Err(invalid("support names disagree with exact edge identities"));
         }
@@ -262,7 +286,7 @@ impl BoundaryBinding {
                         None => {
                             let inverse = crate::mat_inverse(&body.support_frame()).ok_or_else(|| invalid("support source transform is singular"))?;
                             let local = crate::ModelState::default().body_in_frame(body, &inverse)?;
-                            vertex_names.insert(crate::naming::vertex_names(&local))
+                            vertex_names.insert(named_vertices(&local))
                         }
                     };
                     Some([start, end].map(|id| names.get(id as usize).cloned().unwrap_or_default()))
@@ -360,10 +384,12 @@ impl SupportRef {
     ) -> Result<(BoundarySupport, BoundaryBinding)> {
         let support = self.resolve_with(state, adjacent_faces)?;
         let body = state.body(self.body()).ok_or_else(|| invalid("named support body is missing"))?;
-        let current = BoundaryBinding::capture(body, &support)?;
         match binding {
-            Some(binding) => Ok((binding.apply(&current, &support, body)?, binding.clone())),
-            None => Ok((support, current)),
+            Some(binding) => Ok((binding.apply(&BoundaryBinding::capture_as(binding, body, &support)?, &support, body)?, binding.clone())),
+            None => {
+                let current = BoundaryBinding::capture(body, &support)?;
+                Ok((support, current))
+            }
         }
     }
     pub(crate) fn bind_support(&self, state: &ModelState, support: &BoundarySupport) -> Result<BoundaryBinding> {
