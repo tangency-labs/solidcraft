@@ -16291,6 +16291,27 @@ pub(crate) fn moved_face_refill(s: &Session, body: &str, name: &str, shown: Vec3
     Some(Sel::Face { body, index, point })
 }
 
+/// Convert to Sheet Metal and Recognize find their saved faces by name, but their windows look them
+/// up by point: `kind` with each named face's point as it is now, which an earlier change may have
+/// moved.
+fn sheet_picks_now(s: &Session, kind: &FeatureKind, names: &[String]) -> FeatureKind {
+    let mut kind = kind.clone();
+    let (body, picks): (_, Vec<_>) = match &mut kind {
+        FeatureKind::SheetConvert { body, face, faces, engrave, .. } => (body, std::iter::once(face).chain(faces).chain(engrave).collect()),
+        FeatureKind::SheetRecognize { body, face, skip, .. } => (body, face.iter_mut().chain(skip).collect()),
+        _ => return kind,
+    };
+    let st = s.model.state();
+    for (pick, name) in picks.into_iter().zip(names) {
+        if !name.is_empty()
+            && let Some((_, found)) = solidcraft_engine::doc::naming::face_pick_on_body(&st, body.as_ref(), name, pick.0)
+        {
+            pick.0 = found;
+        }
+    }
+    kind
+}
+
 /// The face named `name` that a feature takes as its tool (Surface Trim, Split Face, Surface Extend),
 /// on the body it names only, found as the feature finds it and at a point clear of the face's edges:
 /// the command finds the face again by that point. `saved` places the stored `point` where it is shown;
@@ -19451,6 +19472,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             d
         }
         other => {
+            let other = &sheet_picks_now(s, other, &f.face_names);
             let (kind, inputs, extra) = crate::dialogs_sheet::for_feature(app, other)
                 .or_else(|| crate::dialogs_plastic::for_feature(app, other))
                 .or_else(|| crate::dialogs_frame::for_feature(app, &f))

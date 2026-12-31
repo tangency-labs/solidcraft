@@ -4455,3 +4455,33 @@ fn the_last_stretch_cannot_save_a_junction_relief() {
     assert!(edge.list[0].relief.is_some());
     assert!(edge.list.last().unwrap().relief.is_none());
 }
+
+/// Convert to Sheet Metal and Recognize keep their face by name when the body's thickness changes.
+/// Their edit windows showed Faces empty then, and OK did nothing.
+#[test]
+fn convert_and_recognize_edit_windows_keep_a_face_an_earlier_change_moved() {
+    for (command, faces_input) in [("sheet.convert", 3), ("sheet.recognize", 1)] {
+        for thickness in ["3.125 mm", "2 mm"] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.run("parameters.add", json!({"name":"t","expression":"2.5 mm"})).unwrap();
+            h.app.run("sketch.create", json!({"plane":"XY","name":"S"})).unwrap();
+            h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[80,50]})).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+            h.app.run("solid.extrude", json!({"sketch":"S","distance":"t","body_name":"Plate"})).unwrap();
+            h.app.run(command, json!({"body":"Plate","face":[40,25,2.5]})).unwrap();
+            h.app.run("parameters.change", json!({"changes":{"t":thickness}})).unwrap();
+            let id = h.app.session.doc.features.last().unwrap().id;
+            let volume = |h: &mut crate::scenario::Harness| h.app.run("inspect.measure", json!({})).unwrap()["bodies"][0]["volume_mm3"].clone();
+            let before = volume(&mut h);
+
+            h.app.edit_feature(id);
+            h.frames(5);
+            let shown = h.app.dialog.as_ref().expect("the window opens").inputs[faces_input].items.len();
+            assert_eq!(shown, 1, "{command} at {thickness}: the saved face is shown");
+            h.step(&json!({"widget":"OK"})).unwrap();
+            h.frames(5);
+            assert!(h.app.dialog.is_none(), "{command} at {thickness}: OK closes the window, {:?}", h.app.status);
+            assert_eq!(volume(&mut h), before, "{command} at {thickness}");
+        }
+    }
+}
