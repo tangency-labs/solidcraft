@@ -396,7 +396,8 @@ pub fn edge_called(b: &ModelBody, edge: &str, saved: &str) -> bool {
 
 /// Edge name `name` without the numbers that tell its faces apart from tied pieces of the same
 /// name (`F2:side:l1|F2:top#1` is `F2:side:l1|F2:top`): `None` when none of its faces has one, or
-/// it does not read as an edge name.
+/// it does not read as an edge name. A face can have several: builds about 0.21 numbered the pieces
+/// of a piece again (`F2:side:l3#1#2`), where one number tells them apart now (#6310).
 fn without_face_ties(name: &str) -> Option<crate::persistent_name::EdgeName> {
     use crate::persistent_name::{Base, EdgeName, FaceName, Suffix};
     fn untie(f: &mut FaceName) -> bool {
@@ -404,16 +405,13 @@ fn without_face_ties(name: &str) -> Option<crate::persistent_name::EdgeName> {
         if let Base::Inner { offsets, .. } = &mut f.base {
             tied |= untie(offsets);
         }
-        match f.suffixes.last_mut() {
-            Some(Suffix::Numbered(_)) => {
-                f.suffixes.pop();
-                tied = true;
-            }
-            Some(Suffix::Piece(q)) if q.tie.is_some() => {
-                q.tie = None;
-                tied = true;
-            }
-            _ => {}
+        while f.suffixes.pop_if(|s| matches!(s, Suffix::Numbered(_))).is_some() {
+            tied = true;
+        }
+        if let Some(Suffix::Piece(q)) = f.suffixes.last_mut()
+            && q.tie.take().is_some()
+        {
+            tied = true;
         }
         tied
     }
@@ -5109,6 +5107,14 @@ fn extend_opt(out: &mut Vec<usize>, slice: Option<&[usize]>) {
     }
 }
 
+/// The face and the instance in `root` (`F1:top@F9.1`), the name without its qualifier of a piece
+/// of a pattern copy's face that was split after it was copied (`F1:top@F9.1#[…]`, so `at`, the
+/// instance after the qualifier, is empty): the whole face of the copy is indexed by these (#41120).
+fn split_copy<'n>(root: &'n str, at: &str) -> Option<(&'n str, &'n str)> {
+    let (face, copy) = crate::history_names::instance_suffix(root);
+    (at.is_empty() && !copy.is_empty()).then_some((face, copy))
+}
+
 /// Per-body face name index built in one `O(F)` pass over `Names` to answer
 /// [`face_has_name`], [`is_split_piece_match`], and [`faces_with_stem`] without rescanning
 /// every face per appearance override.
@@ -5118,7 +5124,7 @@ pub(crate) struct FaceNameLookup<'a> {
     /// `former` name, and `synonyms`, in ascending face order.
     by_exact: HashMap<Cow<'a, str>, Vec<usize>>,
     /// Faces indexed by `(strip_piece(current_core), instance_suffix)` of `written_now(face)`,
-    /// in ascending face order.
+    /// in ascending face order; a piece of a copy's face split since also by [`split_copy`].
     by_core_stem: HashMap<OwnedStemKey<'a>, Vec<usize>>,
     /// Faces indexed by `(blend_beside_whole(current_core), instance_suffix)`: blends by the name
     /// they had before their edge's second side was split, in ascending face order.
@@ -5167,6 +5173,9 @@ impl<'a> FaceNameLookup<'a> {
                     let (current_core, here) = crate::history_names::instance_suffix(current);
                     let current_root = strip_piece(current_core);
                     push_unique(by_core_stem.entry(OwnedStemKey(Cow::Borrowed(current_root), Cow::Borrowed(here))).or_default(), i);
+                    if let Some((root, copy)) = split_copy(current_root, here) {
+                        push_unique(by_core_stem.entry(OwnedStemKey(Cow::Borrowed(root), Cow::Borrowed(copy))).or_default(), i);
+                    }
                     if (current_core.contains(":blend(") || current_core.contains(":blend:"))
                         && let Some(bs) = naming::blend_beside_whole(current_core)
                     {
@@ -5180,6 +5189,9 @@ impl<'a> FaceNameLookup<'a> {
                     let (current_core, here) = crate::history_names::instance_suffix(&current);
                     let current_root = strip_piece(current_core);
                     push_unique(by_core_stem.entry(OwnedStemKey(Cow::Owned(current_root.to_string()), Cow::Owned(here.to_string()))).or_default(), i);
+                    if let Some((root, copy)) = split_copy(current_root, here) {
+                        push_unique(by_core_stem.entry(OwnedStemKey(Cow::Owned(root.to_string()), Cow::Owned(copy.to_string()))).or_default(), i);
+                    }
                     if (current_core.contains(":blend(") || current_core.contains(":blend:"))
                         && let Some(bs) = naming::blend_beside_whole(current_core)
                     {
@@ -5267,6 +5279,9 @@ impl<'a> FaceNameLookup<'a> {
             }
         }
         extend_opt(&mut candidates, self.get_stem(root, at));
+        if let Some((root, copy)) = split_copy(root, at) {
+            extend_opt(&mut candidates, self.get_stem(root, copy));
+        }
         if !self.by_blend_stem.is_empty() {
             extend_opt(&mut candidates, self.get_blend_stem(name_core, at));
         }
@@ -6775,6 +6790,16 @@ mod tests {
         assert_eq!(without_face_ties("F5:inner:F4:bottom|F5:inner:F4:side:c1#1"), Some(whole));
         assert_ne!(without_face_ties(saved), without_face_ties("F5:inner:F4:top|F5:inner:F4:side:c1#2"));
         assert_ne!(without_face_ties(saved), without_face_ties("F5:inner:F4:bottom|F5:inner:F4:side:c1#2~1"));
+    }
+
+    /// #6310: a piece numbered twice is untied like one numbered once, and only from its numbers.
+    #[test]
+    fn a_face_piece_numbered_twice_is_normalized_like_one_numbered_once() {
+        let whole = crate::persistent_name::EdgeName::parse("F2:side:l3|F4:side:l1").unwrap();
+        for saved in ["F2:side:l3#1|F4:side:l1", "F2:side:l3#1#2|F4:side:l1"] {
+            assert_eq!(without_face_ties(saved), Some(whole.clone()), "{saved}");
+        }
+        assert_ne!(without_face_ties("F2:side:l3#1#2|F4:side:l5"), Some(whole));
     }
 
     #[test]
