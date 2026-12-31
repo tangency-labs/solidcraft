@@ -55,6 +55,20 @@ fn index(token: &str, len: usize) -> Option<u32> {
     (0..len).contains(&value).then(|| u32::try_from(value).ok()).flatten()
 }
 
+fn parse_vec3_coords(it: &mut std::str::SplitWhitespace<'_>) -> Option<[f64; 3]> {
+    let mut c = [0.0f64; 3];
+    let mut n = 0usize;
+    for tok in it.take(3) {
+        if let Ok(v) = tok.parse::<f64>()
+            && let Some(slot) = c.get_mut(n)
+        {
+            *slot = v;
+            n += 1;
+        }
+    }
+    (n == 3).then_some(c)
+}
+
 use crate::polygon::beyond_a_fan;
 use crate::threemf::MeshObject;
 use crate::{IoError, Result};
@@ -219,6 +233,10 @@ pub fn read_obj(bytes: &[u8], default_name: &str, load: crate::Loader<'_>) -> Re
     let mut materials = Materials::default();
     let mut normals = Vec::<Vec3>::new();
     let mut smoothing = 0u32;
+    let mut corners_buf: Vec<Corner> = Vec::new();
+    let mut poly_pts: Vec<Vec3> = Vec::new();
+    let mut places: Vec<[usize; 3]> = Vec::new();
+    let mut side: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
     let mut lines = crate::text_lines(&text);
     while let Some(first) = lines.next() {
         let joined;
@@ -232,9 +250,8 @@ pub fn read_obj(bytes: &[u8], default_name: &str, load: crate::Loader<'_>) -> Re
         let mut it = line.split_whitespace();
         match it.next() {
             Some("v") => {
-                let c: Vec<f64> = it.take(3).filter_map(|x| x.parse::<f64>().ok()).collect();
-                match c[..] {
-                    [x, y, z] if x.is_finite() && y.is_finite() && z.is_finite() => verts.push(Vec3::new(x, y, z)),
+                match parse_vec3_coords(&mut it) {
+                    Some([x, y, z]) if x.is_finite() && y.is_finite() && z.is_finite() => verts.push(Vec3::new(x, y, z)),
                     _ => {
                         // Keep the numbering: later faces count vertices by position.
                         verts.push(Vec3::new(f64::NAN, f64::NAN, f64::NAN));
@@ -246,11 +263,7 @@ pub fn read_obj(bytes: &[u8], default_name: &str, load: crate::Loader<'_>) -> Re
                 }
             }
             Some("vn") => {
-                let c: Vec<f64> = it.take(3).filter_map(|x| x.parse::<f64>().ok()).collect();
-                let normal = match c[..] {
-                    [x, y, z] => Vec3::new(x, y, z).normalized().filter(|n| n.is_finite()),
-                    _ => None,
-                };
+                let normal = parse_vec3_coords(&mut it).and_then(|[x, y, z]| Vec3::new(x, y, z).normalized().filter(|n| n.is_finite()));
                 normals.push(normal.unwrap_or(Vec3::new(f64::NAN, f64::NAN, f64::NAN)));
                 if normal.is_none() {
                     bad_lines += 1;
@@ -292,58 +305,78 @@ pub fn read_obj(bytes: &[u8], default_name: &str, load: crate::Loader<'_>) -> Re
             }
             Some("f") => {
                 face_lines += 1;
-                let corners: Option<Vec<Corner>> = it
-                    .map(|tok| {
-                        let mut fields = tok.split('/');
-                        let vertex = index(fields.next()?, verts.len())?;
-                        fields.next(); // UVs do not replace the saved procedural material mapping.
-                        let normal = fields.next().filter(|v| !v.is_empty()).and_then(|v| index(v, normals.len()));
-                        Some(Corner { vertex, normal })
-                    })
-                    .collect();
-                match corners {
-                    Some(p) if p.len() >= 3 && p.iter().all(|i| verts.get(i.vertex as usize).is_some_and(|v| v.is_finite())) => {
-                        let added = p.len() - 2;
-                        triangles = triangles.checked_add(added).ok_or_else(|| IoError::Invalid("OBJ triangle count overflow".into()))?;
-                        if triangles > MAX_TRIANGLES {
-                            return Err(IoError::Invalid(format!("OBJ with more than {MAX_TRIANGLES} triangles")));
-                        }
-                        materials.use_on(objects.len() - 1);
-                        if let Some((_, tris, diags)) = objects.last_mut() {
-                            let split = if p.len() > 3 {
-                                let corners: Vec<Vec3> = p.iter().filter_map(|c| verts.get(c.vertex as usize).copied()).collect();
-                                beyond_a_fan(&corners)
+                corners_buf.clear();
+                let mut valid_face = true;
+                for tok in it {
+                    let mut fields = tok.split('/');
+                    let Some(vertex) = fields.next().and_then(|v| index(v, verts.len())) else {
+                        valid_face = false;
+                        break;
+                    };
+                    fields.next(); // UVs do not replace the saved procedural material mapping.
+                    let normal = fields.next().filter(|v| !v.is_empty()).and_then(|v| index(v, normals.len()));
+                    corners_buf.push(Corner { vertex, normal });
+                }
+                if valid_face
+                    && corners_buf.len() >= 3
+                    && corners_buf.iter().all(|i| verts.get(i.vertex as usize).is_some_and(|v| v.is_finite()))
+                {
+                    let added = corners_buf.len() - 2;
+                    triangles = triangles.checked_add(added).ok_or_else(|| IoError::Invalid("OBJ triangle count overflow".into()))?;
+                    if triangles > MAX_TRIANGLES {
+                        return Err(IoError::Invalid(format!("OBJ with more than {MAX_TRIANGLES} triangles")));
+                    }
+                    materials.use_on(objects.len() - 1);
+                    if let Some((_, tris, diags)) = objects.last_mut() {
+                        if let [c0, c1, c2] = corners_buf.as_slice() {
+                            tris.push(Face { corners: [*c0, *c1, *c2], smoothing });
+                        } else {
+                            poly_pts.clear();
+                            poly_pts.extend(corners_buf.iter().filter_map(|c| verts.get(c.vertex as usize).copied()));
+                            places.clear();
+                            if let Some(split) = beyond_a_fan(&poly_pts) {
+                                places.extend(split);
                             } else {
-                                None
-                            };
-                            // Each triangle as places in `p`: the split's, else the fan's.
-                            let places: Vec<[usize; 3]> = split.unwrap_or_else(|| (1..p.len() - 1).map(|k| [0, k, k + 1]).collect());
-                            tris.extend(places.iter().map(|t| Face { corners: t.map(|i| p[i]), smoothing }));
+                                places.extend((1..corners_buf.len() - 1).map(|k| [0, k, k + 1]));
+                            }
+                            for &[i, j, k] in &places {
+                                if let (Some(&ci), Some(&cj), Some(&ck)) =
+                                    (corners_buf.get(i), corners_buf.get(j), corners_buf.get(k))
+                                {
+                                    tris.push(Face { corners: [ci, cj, ck], smoothing });
+                                }
+                            }
                             // The split's diagonals: the sides it adds inside the polygon.
                             // A triangle face adds none. A pair that is a side of the polygon's
                             // own perimeter is the outline, not a split's side (a face listing
                             // its first corner again, as `f 1 2 3 1` does), so it is left out:
                             // marking it would hide a boundary (#26924).
-                            let mut side = std::collections::HashSet::new();
-                            if p.len() > 3 {
-                                for i in 0..p.len() {
-                                    let (a, b) = (p[i].vertex, p[(i + 1) % p.len()].vertex);
+                            side.clear();
+                            let len = corners_buf.len();
+                            for i in 0..len {
+                                if let (Some(ca), Some(cb)) = (corners_buf.get(i), corners_buf.get((i + 1) % len)) {
+                                    let (a, b) = (ca.vertex, cb.vertex);
                                     if a != b {
                                         side.insert((a.min(b), a.max(b)));
                                     }
                                 }
                             }
                             // Two triangles share each diagonal: it is listed once.
-                            for &[i, j, k] in places.iter().filter(|_| p.len() > 3) {
-                                for (a, b) in [(p[i].vertex, p[j].vertex), (p[j].vertex, p[k].vertex), (p[k].vertex, p[i].vertex)] {
-                                    if a != b && side.insert((a.min(b), a.max(b))) {
-                                        diags.push([a.min(b), a.max(b)]);
+                            for &[i, j, k] in &places {
+                                if let (Some(ci), Some(cj), Some(ck)) =
+                                    (corners_buf.get(i), corners_buf.get(j), corners_buf.get(k))
+                                {
+                                    for (a, b) in [(ci.vertex, cj.vertex), (cj.vertex, ck.vertex), (ck.vertex, ci.vertex)] {
+                                        if a != b && side.insert((a.min(b), a.max(b))) {
+                                            diags.push([a.min(b), a.max(b)]);
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                    _ => bad_lines += 1,
+                } else {
+                    bad_lines += 1;
                 }
                 if triangles > MAX_TRIANGLES {
                     return Err(IoError::Invalid(format!("OBJ with more than {MAX_TRIANGLES} triangles")));
