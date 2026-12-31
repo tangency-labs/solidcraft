@@ -45,6 +45,7 @@ pub(super) static KIND: WriteKind = WriteKind {
         "physics",
         "physics_scene",
         "purpose",
+        "read_back",
         "render_setup",
         "self_collision",
         "visible_only",
