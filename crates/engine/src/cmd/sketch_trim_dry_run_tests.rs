@@ -16,7 +16,9 @@ use crate::params::{bad, bool_, vec2_list};
 use crate::schema::sketch_modify::{MAX_PATH_POINTS, TrimOutcome, TrimPathResult};
 
 /// `trim_path_reply` before #27954: a dry run trims on a scratch session, whose edit copies the
-/// design and prunes its model parameters. Counted as the command counts it.
+/// design and prunes its model parameters. Counted as the command counts it. The one change since:
+/// it prunes after the edit, as the command now does; inside it, a removed dimension's parameter
+/// still counted as used and stayed.
 fn old_trim_path_reply(s: &mut Session, p: &Value) -> Result<TrimPathResult> {
     let cmd = "sketch.trim.path";
     let path = vec2_list(cmd, p, "points", MAX_PATH_POINTS)?;
@@ -74,12 +76,12 @@ fn old_trim_path_reply(s: &mut Session, p: &Value) -> Result<TrimPathResult> {
         if trimmed.is_empty() {
             return Err(bad(cmd, skipped.first().cloned().unwrap_or_else(|| "the path crosses no curve that can be trimmed".into())));
         }
-        if model_edit {
-            trim_path_counts::prune();
-            doc.prune_model_params();
-        }
         Ok((trimmed, removed, skipped))
     })?;
+    if model_edit {
+        trim_path_counts::prune();
+        s.doc_mut().prune_model_params();
+    }
     let released_patterns = super::released_patterns(s, p, cmd, &patterns)?;
     Ok(TrimPathResult {
         trimmed,
