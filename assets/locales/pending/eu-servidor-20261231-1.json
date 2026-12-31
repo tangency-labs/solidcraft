@@ -1,0 +1,27 @@
+{
+  "eu": {
+    "browser.manual_order": "Eskuzko ordena",
+    "browser.name_asc": "Izena A-tik Z-ra",
+    "browser.name_desc": "Izena Z-tik A-ra",
+    "cmd.browser.name_order": "Ordenatu kokapenak izenaren arabera",
+    "nav.axis_orbit_keys.help": "Sakatu X, Y edo Z saguarekin orbitatzen duzun bitartean, eredua ardatz horren inguruan soilik biratzeko. Askatu tekla berriro ohiko moduan orbitatzeko.",
+    "nav.axis_orbit_keys.label": "Biratu X, Y edo Z ardatzaren inguruan tekla sakatuta dagoen bitartean",
+    "prefs.sketch_line_thickness": "Bozetoko lerroen lodiera",
+    "prefs.sketch_line_thickness_note": "Bozeto baten kurbak zer lodierarekin marrazten diren. %100 ohiko lodiera da; handitu bozetoko lerroak zure pantailan zailak badira ikusteko.",
+    "ui.boundary_curve_meets": "Alboko aurpegiarekin bat egiten du {gap} tarte, {angle} angelu eta {curvature} kurbadura-diferentziarekin.",
+    "ui.chamfer_keep_edges_not_yet": "Oraingoz, ertz baten distantzia berdineko alakatzerako soilik: beste alakatzeek ertza zeharkatzen dute.",
+    "ui.chamfer_keep_edges_tip": "Bere ertzaren ondoko aurpegia baino handiagoa den alakatzea aurpegi horren urruneko ertzean amaitzen da; beraz, ertza eta haren atzeko aurpegia dauden tokian geratzen dira. Desaktibatuta: alakatzeak ertza zeharkatzen du bere tamaina osoarekin.",
+    "ui.dependents_none": "Beste eginbiderik ez du {name} erabiltzen",
+    "ui.dependents_used_by": "{name} hauek erabiltzen dute: {list}",
+    "ui.drawing_panel.thread_symbols": "Modelatutako hariztadurak ikur gisa",
+    "ui.drawing_panel.thread_symbols_tip": "Ereduan moztutako hariztadurak hariztadura-ikur gisa marrazten ditu, hariztadura kosmetikoekin egiten duen bezala. Diseinuak modelatutako hariztadurak gordetzen ditu.",
+    "ui.extrude_close_ends": "Itxi muturrak",
+    "ui.extrude_close_ends_tip": "Itxitako horma baten barruko tartea horma bezain lodia den xafla batekin ixten du. Hasiera bozetoaren ondoko muturra da; bi aldetan, bigarren aldearen muturra; Simetrikoarekin, bozetoaren azpiko muturra. Urruneko muturra bestea da",
+    "ui.extrude_ends_both": "Biak",
+    "ui.extrude_ends_far": "Urruneko muturra",
+    "ui.extrude_ends_none": "Bat ere ez",
+    "ui.extrude_ends_start": "Hasiera",
+    "ui.palette_dimension_values_centred": "Balioak erdian",
+    "ui.palette_dimension_values_centred_tip": "Jarri kota berri bakoitzaren balioa bere kota-lerroaren muturren artean, erdian, erakusleak adierazten duen distantzian. Erradioa edo diametroa erakusleak dagoen lekuan geratzen da. Gero, arrastatu balio bat mugitzeko."
+  }
+}
