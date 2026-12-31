@@ -487,6 +487,58 @@ fn measuring_a_body_named_twice_measures_it_once() {
 }
 
 #[test]
+fn mass_frames_follow_the_joint_multiplication_order_with_pending_moves_and_poses() {
+    let mut s = Session::default();
+    let doc = s.doc_mut();
+    let top = doc.add_component(None, 0).unwrap();
+    let middle = doc.add_component(None, top).unwrap();
+    doc.add_component(None, middle).unwrap();
+    let [outer, parent, inner] = std::array::from_fn(|i| doc.occurrences[i].id);
+    doc.occurrences[0].transform[3][0] = 0.1;
+    doc.occurrences[2].transform[3][0] = 0.3;
+    let mut moved = solidcraft_doc::IDENTITY;
+    moved[3][0] = 0.2;
+    s.pending_moves.insert(parent, moved);
+    let origin = |s: &Session| {
+        let result = s.mass_properties().unwrap();
+        let row = result.occurrences.iter().find(|row| row.occurrence == inner).unwrap();
+        assert_eq!(row.path, [outer, parent, inner]);
+        row.frame.origin[0]
+    };
+    // Even translations give different low bits when composed in the opposite order.
+    assert_eq!(origin(&s).to_bits(), (0.1_f64 + (0.2 + 0.3)).to_bits());
+    let mut pose = solidcraft_doc::IDENTITY;
+    pose[3][0] = 0.3;
+    s.doc_mut().assembly.poses.push(solidcraft_doc::joints::PlacedPose { occurrence: outer, through: Vec::new(), inner, transform: pose });
+    assert_eq!(origin(&s).to_bits(), ((0.1_f64 + 0.2) + 0.3).to_bits());
+}
+
+#[test]
+fn mass_frames_keep_the_full_path_when_the_posed_chain_stops_at_its_depth_limit() {
+    use solidcraft_doc::{Document, IDENTITY, MAX_PLACEMENT_DEPTH, ModelState, joints};
+
+    let mut doc = Document::default();
+    let mut parent = 0;
+    for _ in 0..MAX_PLACEMENT_DEPTH + 2 {
+        parent = doc.add_component(None, parent).unwrap();
+        doc.occurrences.last_mut().unwrap().transform[3][0] = 1.0;
+    }
+    // The parent component identifies the correct occurrence even if an id was repeated.
+    let outer = doc.occurrences[1].id;
+    doc.occurrences[2].id = outer;
+    doc.occurrences[2].transform[3][1] = 7.0;
+    let inner = doc.occurrences.last().unwrap().id;
+    let mut pose = IDENTITY;
+    pose[3][2] = 11.0;
+    doc.assembly.poses.push(joints::PlacedPose { occurrence: outer, through: Vec::new(), inner, transform: pose });
+    let result = super::assembly(&doc, &ModelState::default(), false).unwrap();
+    let row = result.occurrences.iter().find(|row| row.occurrence == inner).unwrap();
+    assert_eq!(row.path, doc.occurrences.iter().map(|o| o.id).collect::<Vec<_>>());
+    assert_eq!(row.frame.origin, [MAX_PLACEMENT_DEPTH as f64, 7.0, 11.0]);
+    assert_eq!(row.frame, super::frame_of(&joints::occurrence_world(&doc, inner)));
+}
+
+#[test]
 fn nested_repeated_subassembly_reports_canonical_paths_warnings_and_mass() {
     let mut s = Session::default();
     let sub = run(&mut s, "component.create", json!({"name": "Sub", "grounded": false}));

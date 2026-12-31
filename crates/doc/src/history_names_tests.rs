@@ -302,6 +302,25 @@ fn two_rounds_of_one_fillet_made_one_face_are_named_the_same_in_either_order() {
     assert_eq!((m.name.as_str(), m.synonyms.len(), m.aliases.as_slice()), (other, 0, [a.to_string()].as_slice()));
 }
 
+/// A round keeps the names it had before its wall was laid out anew (#26530) when it is joined with
+/// its twin, as it keeps its own; where both took part of the place of one round, the joined one is
+/// still a part. A face joined that is no twin leaves its earlier names behind.
+#[test]
+fn two_rounds_made_one_face_keep_the_earlier_names_of_both() {
+    let (a, b, wall) = ("F3:blend(F2:side:s4|F2:top)", "F3:blend(F2:side:s5|F2:top)", "F8:side:s7");
+    let (was_a, was_b, shared) = ("F3:blend(F2:side:s1|F2:top)", "F3:blend(F2:side:s2|F2:top)", "F3:blend(F2:side:s3|F2:top)");
+    let mut faces = named(&[b, a, wall]);
+    faces[0].earlier = [(was_b.to_string(), true), (shared.to_string(), false)].into();
+    faces[1].earlier = [(was_a.to_string(), true), (shared.to_string(), false)].into();
+    faces[2].earlier = [("F8:side:s6".to_string(), true)].into();
+    let names = qualify(vec![merged(faces, 9).unwrap()], &[]);
+    assert_eq!(names.faces[0], a);
+    for (saved, level) in [(b, Match::Exact), (was_a, Match::Exact), (was_b, Match::Exact), (shared, Match::Piece), (wall, Match::Alias)] {
+        assert_eq!(matches(&names, 0, saved), Some(level), "{saved}");
+    }
+    assert_eq!(matches(&names, 0, "F8:side:s6"), None);
+}
+
 /// Two rounds joined into one face, named after the first and answering to the second.
 fn twin_round() -> (Named, &'static str, &'static str) {
     let (a, b) = ("F3:blend(F2:side:l2|F2:side:l3)", "F3:blend(F2:side:l3|F2:side:l4)");
