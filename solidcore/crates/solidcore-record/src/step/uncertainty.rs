@@ -59,27 +59,61 @@ pub struct Finding {
 /// An empty result only establishes WR1 for this exchange.
 #[must_use]
 pub fn check(ex: &Exchange) -> Vec<Finding> {
+    check_with(ex, || Ok::<_, std::convert::Infallible>(())).unwrap_or_else(|never| match never {})
+}
+
+/// Check the same names as [`check`], polling at entry, after each 1024 entries
+/// and before returning. Count duplicate ids, entities and individual SET members
+/// together, so even one large context can be cancelled.
+///
+/// # Errors
+/// A failed poll discards the partial findings and returns the caller's error.
+pub fn check_with<E>(
+    ex: &Exchange,
+    mut poll: impl FnMut() -> Result<(), E>,
+) -> Result<Vec<Finding>, E> {
+    const INTERVAL: usize = 1024;
+    poll()?;
+    let mut remaining = INTERVAL;
+    let findings = scan(ex, || {
+        remaining -= 1;
+        if remaining == 0 {
+            remaining = INTERVAL;
+            poll()?;
+        }
+        Ok::<_, E>(())
+    })?;
+    poll()?;
+    Ok(findings)
+}
+
+fn scan<E>(ex: &Exchange, mut tick: impl FnMut() -> Result<(), E>) -> Result<Vec<Finding>, E> {
     let schema = declared(&ex.schemas);
     if !matches!(schema.protocol, Protocol::Ap242(Some(_)))
         || schema.warning.is_some()
         || ex.schemas.len() != 1
     {
-        return vec![Finding {
+        return Ok(vec![Finding {
             context: None,
             detail: format!("{RULE} not checked: expected one known AP242 edition"),
-        }];
+        }]);
     }
     let label = format!("{} {RULE}", schema.protocol);
     let mut notes = Vec::new();
     let mut bytes = MAX_NAME_BYTES;
     if ex.duplicates.len() > MAX_MEMBERS {
-        return vec![Finding {
+        return Ok(vec![Finding {
             context: None,
             detail: format!("{label} not checked: too many duplicate entity ids"),
-        }];
+        }]);
     }
-    let duplicates: BTreeSet<_> = ex.duplicates.iter().copied().collect();
+    let mut duplicates = BTreeSet::new();
+    for &id in &ex.duplicates {
+        tick()?;
+        duplicates.insert(id);
+    }
     for (&id, entity) in &ex.entities {
+        tick()?;
         if notes.len() >= MAX_NOTES {
             break;
         }
@@ -115,6 +149,7 @@ pub fn check(ex: &Exchange) -> Vec<Finding> {
         let mut names = BTreeMap::new();
         let mut seen = BTreeSet::new();
         for member in members {
+            tick()?;
             if notes.len() >= MAX_NOTES {
                 break;
             }
@@ -134,7 +169,7 @@ pub fn check(ex: &Exchange) -> Vec<Finding> {
                 notes.push(here(format!(
                     "{label} incomplete: name comparison limit reached in context #{id} at #{uid}"
                 )));
-                return notes;
+                return Ok(notes);
             };
             bytes = left;
             let first = *names.entry(key).or_insert(uid);
@@ -149,5 +184,5 @@ pub fn check(ex: &Exchange) -> Vec<Finding> {
             detail: format!("{label} stopped after {MAX_NOTES} findings"),
         });
     }
-    notes
+    Ok(notes)
 }

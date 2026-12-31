@@ -46,24 +46,59 @@ pub fn parse(text: &str) -> Result<Exchange, String> {
 /// # Errors
 /// The exchange cannot be checked, declares another edition or fails WR1.
 pub fn check_uncertainty(text: &str, expected: crate::Ap242Edition) -> crate::Result<()> {
+    checked_export(text, expected, "STEP uncertainty check", uncertainty_names)
+}
+
+/// Check Edition 2 records after all PMI and header edits. When requested,
+/// check uncertainty names on that same population, with no second parse.
+///
+/// # Errors
+/// A failed or incomplete check must stop delivery.
+pub fn check_edition_two(text: &str, check_uncertainty: bool) -> crate::Result<()> {
+    checked_export(text, crate::Ap242Edition::Second, "STEP Edition 2 check", |ex, watch| {
+        solidcore_step::p21::check_edition_two_records(ex, watch).map_err(crate::KernelError::Failed)?;
+        if check_uncertainty {
+            uncertainty_names(ex, watch)?;
+        }
+        Ok(())
+    })
+}
+
+pub(super) fn uncertainty_findings(ex: &Exchange, cancelled: impl Fn() -> bool) -> crate::Result<Vec<solidcore_record::step::uncertainty::Finding>> {
+    solidcore_record::step::uncertainty::check_with(ex, || {
+        if cancelled() { Err(crate::watch::cancelled_error("STEP uncertainty check")) } else { Ok(()) }
+    })
+}
+
+fn uncertainty_names(ex: &Exchange, watch: Option<&dyn solidcore_step::p21::Progress>) -> crate::Result<()> {
+    let notes = uncertainty_findings(ex, || watch.is_some_and(|w| w.cancelled()))?;
+    if !notes.is_empty() {
+        return Err(crate::KernelError::Failed(notes.into_iter().map(|note| note.detail).collect::<Vec<_>>().join("\n")));
+    }
+    Ok(())
+}
+
+fn checked_export(
+    text: &str,
+    expected: crate::Ap242Edition,
+    what: &'static str,
+    check: impl FnOnce(&Exchange, Option<&dyn solidcore_step::p21::Progress>) -> crate::Result<()>,
+) -> crate::Result<()> {
     use crate::KernelError;
-    use solidcore_record::step::{protocol, uncertainty};
+    use solidcore_record::step::protocol;
 
     let watch = crate::watch::current().map(Watched);
     let watch = watch.as_ref().map(|w| w as &dyn solidcore_step::p21::Progress);
     let ex = solidcore_step::p21::parse_with_budget(text, watch, max_bytes(), memory_to_spare())
-        .map_err(|e| KernelError::Failed(format!("STEP uncertainty check: {}", String::from(e))))?;
+        .map_err(|e| KernelError::Failed(format!("{what}: {}", String::from(e))))?;
     let actual = protocol::declared(&ex.schemas).protocol;
     if actual != protocol::Protocol::Ap242(Some(expected)) {
-        return Err(KernelError::Failed(format!("STEP uncertainty check expected AP242 edition {}, found {actual}", expected.number())));
+        return Err(KernelError::Failed(format!("{what} expected AP242 edition {}, found {actual}", expected.number())));
     }
-    let notes = uncertainty::check(&ex);
-    if !notes.is_empty() {
-        return Err(KernelError::Failed(notes.into_iter().map(|note| note.detail).collect::<Vec<_>>().join("\n")));
-    }
+    check(&ex, watch)?;
     // The last reading callback can cancel after the parser's last poll.
     if watch.is_some_and(|w| w.cancelled()) {
-        return Err(crate::watch::cancelled_error("STEP uncertainty check"));
+        return Err(crate::watch::cancelled_error(what));
     }
     Ok(())
 }

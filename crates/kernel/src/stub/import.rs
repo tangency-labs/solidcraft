@@ -408,6 +408,14 @@ pub fn step_check_memory(len: usize) -> std::result::Result<(), solidcraft_kerne
     Ok(())
 }
 
+/// Check a completed AP242 Edition 2 export.
+///
+/// # Errors
+/// The stub has no STEP reader.
+pub fn step_check_edition_two(_text: &str, _check_uncertainty: bool) -> Result<()> {
+    unread("STEP Edition 2 check")
+}
+
 /// Check an emitted AP242 exchange for duplicate uncertainty names.
 ///
 /// # Errors
