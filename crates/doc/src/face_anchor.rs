@@ -307,7 +307,14 @@ fn joint_follows((old, name, point): (&ModelBody, &str, Vec3), (new, index): (&M
     if of_the_face {
         let names = crate::naming::face_names(new);
         let another = names.get(index).and_then(|now| piece_named(new, now).and(piece_named(old, now))).is_some_and(|before| before != was);
-        return (!another).then_some(Follows::Likely);
+        if another {
+            return None;
+        }
+        // A cut beside it that came, went or got shorter gives the piece other neighbours, and so another
+        // name. Where the rest of the face is accounted for, it is still that piece, grown or cut.
+        let in_place = lies_in_face((new, index), (old, was)) || lies_in_face((old, was), (new, index));
+        let sure = in_place && only_one_left((old, was), (new, index));
+        return Some(if sure { Follows::Surely } else { Follows::Likely });
     }
     only_one_left((old, was), (new, index)).then_some(Follows::Likely)
 }
@@ -315,7 +322,8 @@ fn joint_follows((old, name, point): (&ModelBody, &str, Vec3), (new, index): (&M
 /// How sure it is that a joint's face is the one found where it was picked ([`joint_follows`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Follows {
-    /// It has the name or the place and size the joint's face had.
+    /// It has the name or the place and size the joint's face had, or is the same piece of its face,
+    /// grown or cut where it was.
     Surely,
     /// It is not in the same place and of the same size, but is a piece of the same face, or no other
     /// face is left that could be it.

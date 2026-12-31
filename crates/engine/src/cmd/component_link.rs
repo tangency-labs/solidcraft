@@ -11883,6 +11883,67 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A joint on a piece of a linked plate's top whose corner notch comes, goes or changes: the piece
+    /// has other neighbours then, and another name, but it is still the same piece, and there is
+    /// nothing to say. Where the slot is made again too, nothing tells the two pieces apart any more
+    /// by name, and that is said (#44006).
+    #[test]
+    fn a_joint_on_a_piece_of_a_linked_face_that_only_grew_or_was_cut_has_nothing_to_say() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-link-joint-notch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let slot = |s: &mut Session, x: f64| {
+            run(s, "solid.box", json!({"length": 4, "width": 60, "height": 5, "corner": [x, -10, 6], "operation": "cut", "name": "Slot"}));
+        };
+        let notch = |s: &mut Session| {
+            run(s, "solid.box", json!({"length": 10, "width": 15, "height": 30, "corner": [-5, -5, -10], "operation": "cut", "name": "Notch"}));
+        };
+        // Whether the part has the notch at first and after, where the slot is made again, and whether
+        // the joint's face is said to be another.
+        let cases = [
+            ("the notch goes", true, false, None, false),
+            ("a notch comes", false, true, None, false),
+            ("the notch goes, the slot made again 2 mm aside", true, false, Some(28.0), true),
+        ];
+        for (case, first, after, again, told) in cases {
+            let path = dir.join(format!("{}.sc", case.replace([' ', ','], "-")));
+            let mut part = Session::default();
+            run(&mut part, "solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+            slot(&mut part, 30.0);
+            if first {
+                notch(&mut part);
+            }
+            run(&mut part, "file.save", json!({"path": path}));
+            let mut s = Session::default();
+            run(&mut s, "component.insert_design", json!({"path": path, "name": "Base"}));
+            run(&mut s, "component.create", json!({"name": "Peg", "parent": "root", "grounded": false}));
+            run(&mut s, "solid.cylinder", json!({"radius": 2, "height": 5, "base": [100, 0, 0], "operation": "new", "body_name": "Peg"}));
+            let sides = json!({"type": "rigid", "name": "Hold", "a": {"occurrence": "Base:1", "face": [15, 20, 10]}, "b": {"occurrence": "Peg:1", "face": [100, 0, 0]}});
+            run(&mut s, "joint.create", sides);
+            if first {
+                run(&mut part, "timeline.delete", json!({"feature": "Notch"}));
+            }
+            if let Some(x) = again {
+                run(&mut part, "timeline.delete", json!({"feature": "Slot"}));
+                slot(&mut part, x);
+            }
+            if after {
+                notch(&mut part);
+            }
+            run(&mut part, "file.save", json!({}));
+            let update = run(&mut s, "component.update_links", json!({}));
+            assert_eq!(update["updated"], json!(["Base"]), "{case}: {update}");
+            let list = run(&mut s, "joint.list", json!({}));
+            assert_eq!(list["errors"], json!([]), "{case}: {list}");
+            let at = list["joints"][0]["frame_a"]["origin"][0].as_f64().unwrap();
+            assert!(at > 0.0 && at < 30.0, "{case}: the joint left its piece, x = {at}: {update}");
+            let lines = update["warnings"].as_array().unwrap();
+            let said = lines.iter().any(|w| w.as_str().is_some_and(|w| w.starts_with("joint Hold is now on a face that is not in the same place")));
+            assert_eq!((said, lines.len()), (told, usize::from(told)), "{case}: {update}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A feature of a linked part deleted and made again as it was: after Update Links what this
     /// design put on its faces and edges finds them where they were, as its joints do (#43702): a
     /// fillet on the boss's rim, a sketch on its top, a hole in it and an extrude up to it, its rim
