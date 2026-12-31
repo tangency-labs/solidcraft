@@ -6287,6 +6287,172 @@ mod c7_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::blend::edge_support::FanParameter;
+    use crate::blend::fillet_custom_solver::SurfaceId;
+    use crate::blend::fillet_solver::p1::{OffsetSurfaceSlot, RolledEdge};
+    use crate::primitive::api_primitives::create_box;
+    use crate::topology::FaceId;
+
+    /// A solver whose `PointOnPlaneSolve` is scripted: the first call fails, with a
+    /// cancellation where `cancelled` and with an ordinary solver failure otherwise, and every
+    /// later call finds a section. `calls` counts them.
+    struct EndSeedOps {
+        solver: FilletSolver,
+        cancelled: bool,
+        calls: usize,
+    }
+
+    impl FilletSolverOps for EndSeedOps {
+        fn solver(&self) -> &FilletSolver {
+            &self.solver
+        }
+        fn solver_mut(&mut self) -> &mut FilletSolver {
+            &mut self.solver
+        }
+        fn point_on_plane_solve(
+            &mut self,
+            _k: &Kernel,
+            _brep: Option<&mut Brep>,
+            _plane_origin: Point3,
+            _plane_normal: Vec3,
+            _uv_domain1: &Extent2d,
+            _uv_domain2: &Extent2d,
+            _uv1: Point2,
+            _uv2: Point2,
+            _point: &mut TsectPnt,
+        ) -> Result<bool> {
+            self.calls += 1;
+            if self.calls > 1 {
+                return Ok(true);
+            }
+            if self.cancelled {
+                Err(SolidError::cancelled("end section"))
+            } else {
+                Err(fail(SolverFailure::NoSingleCurveFoot { count: 0 }))
+            }
+        }
+    }
+
+    /// The support of a rail that left `face` for an edge, as far as the end's seed reads it:
+    /// an offset surface (here over the face's own surface, not over an edge's pipe).
+    fn end_seed_support(k: &Kernel, target: &Brep, face: FaceId) -> Surface {
+        let own = target.face(face).unwrap().surface.clone().unwrap();
+        Surface::from(
+            crate::surface::offset_surface::OffsetSurface::new(k, 0.5, own, false, 0).unwrap(),
+        )
+    }
+
+    /// A box, a solver on its first edge marked as resting on two edges (both rails rolled,
+    /// both supports offset surfaces, both ends extended) and the setup state of that edge
+    /// with no trace point.
+    fn two_edge_end(k: &mut Kernel, cancelled: bool) -> (Brep, EndSeedOps, CalcState) {
+        let target = create_box(k, Point3::new(0.0, 0.0, 0.0), 10.0, 20.0, 30.0).unwrap();
+        let edge = *target.edge_list().first().unwrap();
+        // one use of the edge on each of its two faces
+        let mut sides: Vec<(EdgeuseId, FaceId)> = Vec::new();
+        for &edgeuse in &target.edge(edge).unwrap().edgeuses {
+            if let Some(face) = eu::face(&target, edgeuse).unwrap() {
+                if sides.iter().all(|&(_, other)| other != face) {
+                    sides.push((edgeuse, face));
+                }
+            }
+        }
+        let [(use0, face0), (use1, face1)] = <[(EdgeuseId, FaceId); 2]>::try_from(sides).unwrap();
+        let support0 = end_seed_support(k, &target, face0);
+        let support1 = end_seed_support(k, &target, face1);
+        let mut solver = FilletSolver::new(1.0e-5, 0.01, 0.01);
+        solver.edgeuses = [Some(use0), Some(use1)];
+        solver
+            .set_surface(
+                0,
+                Some(OffsetSurfaceSlot {
+                    key: 0,
+                    surface: OffsetSurface::new(k, 0.5, support0.clone(), SurfaceId::Free(0), 0)
+                        .unwrap(),
+                }),
+            )
+            .unwrap();
+        solver
+            .set_surface(
+                1,
+                Some(OffsetSurfaceSlot {
+                    key: 1,
+                    surface: OffsetSurface::new(k, 0.5, support1.clone(), SurfaceId::Free(1), 0)
+                        .unwrap(),
+                }),
+            )
+            .unwrap();
+        let rolled = RolledEdge {
+            edge,
+            fan: FanParameter::U,
+        };
+        solver.rolled_edges = [Some(rolled), Some(rolled)];
+        solver.extend_before = true;
+        solver.extend_after = true;
+        let curve = target.edge(edge).unwrap().curve.clone().unwrap();
+        let ivl = target.edge(edge).unwrap().interval;
+        let st = CalcState::new(
+            curve,
+            ivl,
+            [Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0)],
+            [Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0)],
+            [support0, support1],
+            FilletGeomId(0),
+            false,
+        );
+        let ops = EndSeedOps {
+            solver,
+            cancelled,
+            calls: 0,
+        };
+        (target, ops, st)
+    }
+
+    /// #44976: the two-edge seed's solve failing with an ordinary error at the edge's start is
+    /// no section there, and the trace still takes the section of the edge's end.
+    #[test]
+    fn an_ordinary_error_of_the_two_edge_end_seed_leaves_the_other_end_its_section() {
+        let mut k = Kernel::default();
+        let (mut target, mut ops, mut st) = two_edge_end(&mut k, false);
+        let mut fillets = FilletBrep::new();
+        let mut cx = Cx {
+            k: &k,
+            target: &mut target,
+            fillets: &mut fillets,
+            solvers: GeometrySolvers::Indexed(&[]),
+            error_info: None,
+        };
+        c2_trace_to_edge_ends(&mut ops, &mut cx, &mut st).unwrap();
+        // both ends reached the two-edge solve: the start's failed, the end's is the point
+        assert_eq!(ops.calls, 2);
+        assert_eq!(st.tsect_pnts.len(), 1);
+        // the same at the edge's end, asked for alone
+        ops.calls = 0;
+        let none = c2_edge_end_section(&mut ops, &mut cx, &mut st, 1, false).unwrap();
+        assert_eq!(none, None);
+        assert_eq!(ops.calls, 1);
+        assert_eq!(st.tsect_pnts.len(), 1);
+    }
+
+    /// #44976: a cancellation in the two-edge seed's solve leaves as it is, the other end not
+    /// tried.
+    #[test]
+    fn a_cancelled_two_edge_end_seed_is_passed_on() {
+        let mut k = Kernel::default();
+        let (mut target, mut ops, mut st) = two_edge_end(&mut k, true);
+        let mut fillets = FilletBrep::new();
+        let mut cx = Cx {
+            k: &k,
+            target: &mut target,
+            fillets: &mut fillets,
+            solvers: GeometrySolvers::Indexed(&[]),
+            error_info: None,
+        };
+        let err = c2_trace_to_edge_ends(&mut ops, &mut cx, &mut st).unwrap_err();
+        assert!(matches!(err, SolidError::Cancelled { .. }), "{err:?}");
+        assert_eq!(ops.calls, 1);
+        assert!(st.tsect_pnts.is_empty());
+    }
 
     #[test]
     fn seed_section_error_keeps_going_on_ordinary_errors_only() {
