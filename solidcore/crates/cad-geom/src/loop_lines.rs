@@ -179,6 +179,19 @@ pub fn foot(p: Vec2, line: [Vec2; 2]) -> Option<Vec2> {
     Some(line[0] + along * (p - line[0]).dot(along))
 }
 
+/// How far `p`'s [`foot`] is past an end of the piece from `line[0]` to `line[1]`: which end (0 or
+/// 1) and the distance from it along the line. `None` on the piece and when it has no length.
+#[must_use]
+pub fn past_end(p: Vec2, line: [Vec2; 2]) -> Option<(usize, f64)> {
+    let along = (line[1] - line[0]).normalized()?;
+    let [before, after] = [(line[0] - p).dot(along), (p - line[1]).dot(along)];
+    if before > 0.0 {
+        Some((0, before))
+    } else {
+        (after > 0.0).then_some((1, after))
+    }
+}
+
 /// `p` moved square to the line through `line[0]` and `line[1]`, as far and to the side that `by`
 /// stands off that line. `None` when the line has no length.
 #[must_use]
@@ -488,6 +501,26 @@ mod tests {
 
     /// The point (3, 4) stands on the x axis at (3, 0); lines along x either way are parallel, a
     /// slanted one isn't.
+    /// From X = 10 to 70 mm: X = -960 is 970 before the start, 1040 is 970 past the end (#44756).
+    #[test]
+    fn a_point_past_a_line_says_which_end_and_how_far() {
+        let line = [Vec2::new(10.0, 0.0), Vec2::new(70.0, 0.0)];
+        assert_eq!(past_end(Vec2::new(-960.0, 0.0), line), Some((0, 970.0)));
+        assert_eq!(past_end(Vec2::new(1040.0, 0.0), line), Some((1, 970.0)));
+        assert_eq!(
+            past_end(Vec2::new(1040.0, 5.0), [line[1], line[0]]),
+            Some((0, 970.0))
+        );
+        for on in [10.0, 40.0, 70.0] {
+            assert_eq!(past_end(Vec2::new(on, 3.0), line), None);
+        }
+        assert_eq!(
+            past_end(Vec2::new(3.0, 4.0), [Vec2::ZERO, Vec2::ZERO]),
+            None
+        );
+        assert_eq!(past_end(Vec2::new(f64::NAN, 4.0), line), None);
+    }
+
     #[test]
     fn a_foot_is_square_under_its_point() {
         let x_axis = [Vec2::ZERO, Vec2::new(10.0, 0.0)];

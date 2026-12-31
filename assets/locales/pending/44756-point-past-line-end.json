@@ -1,0 +1,50 @@
+{
+  "en": {
+    "sketch.point_past_line": "{distance} past the line's end",
+    "sketch.point_past_line.back": "Back",
+    "sketch.point_past_line.back_hint": "Show where the point was before the value changed.",
+    "sketch.point_past_line.show": "The value moved this point out of the view, onto the line's extension. Click to show it at the same zoom."
+  },
+  "de": {
+    "sketch.point_past_line": "{distance} hinter dem Linienende",
+    "sketch.point_past_line.back": "Zurück",
+    "sketch.point_past_line.back_hint": "Zeigt, wo der Punkt vor der Änderung des Werts war.",
+    "sketch.point_past_line.show": "Der Wert hat diesen Punkt aus der Ansicht auf die Verlängerung der Linie verschoben. Klicken zeigt ihn bei gleichem Zoom."
+  },
+  "ar": {
+    "sketch.point_past_line": "{distance} بعد نهاية الخط",
+    "sketch.point_past_line.back": "رجوع",
+    "sketch.point_past_line.back_hint": "إظهار موضع النقطة قبل تغيير القيمة.",
+    "sketch.point_past_line.show": "نقلت القيمة هذه النقطة خارج العرض إلى امتداد الخط. انقر لإظهارها بنفس التكبير."
+  },
+  "he": {
+    "sketch.point_past_line": "{distance} מעבר לקצה הקו",
+    "sketch.point_past_line.back": "חזרה",
+    "sketch.point_past_line.back_hint": "הצגת מיקום הנקודה לפני שינוי הערך.",
+    "sketch.point_past_line.show": "הערך הזיז את הנקודה אל מחוץ לתצוגה, להמשך הקו. לחצו כדי להציג אותה באותו זום."
+  },
+  "ja": {
+    "sketch.point_past_line": "線の端から {distance} 先",
+    "sketch.point_past_line.back": "戻る",
+    "sketch.point_past_line.back_hint": "値を変更する前の点の位置を表示します。",
+    "sketch.point_past_line.show": "この値により、点は表示範囲の外、線の延長上に移動しました。クリックすると同じ倍率で表示します。"
+  },
+  "vi": {
+    "sketch.point_past_line": "{distance} quá đầu đường thẳng",
+    "sketch.point_past_line.back": "Quay lại",
+    "sketch.point_past_line.back_hint": "Hiện vị trí của điểm trước khi đổi giá trị.",
+    "sketch.point_past_line.show": "Giá trị này đã đưa điểm ra ngoài khung nhìn, lên phần kéo dài của đường. Nhấp để hiện điểm ở cùng mức thu phóng."
+  },
+  "zh": {
+    "sketch.point_past_line": "超出直线端点 {distance}",
+    "sketch.point_past_line.back": "返回",
+    "sketch.point_past_line.back_hint": "显示更改数值之前该点的位置。",
+    "sketch.point_past_line.show": "该值使此点移出视图,落在直线的延长线上。单击可按相同缩放显示它。"
+  },
+  "ko": {
+    "sketch.point_past_line": "선 끝에서 {distance} 지난 위치",
+    "sketch.point_past_line.back": "뒤로",
+    "sketch.point_past_line.back_hint": "값을 바꾸기 전 점의 위치를 표시합니다.",
+    "sketch.point_past_line.show": "이 값으로 점이 보기 밖, 선의 연장선 위로 이동했습니다. 클릭하면 같은 배율로 표시합니다."
+  }
+}

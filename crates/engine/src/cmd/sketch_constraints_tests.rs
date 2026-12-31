@@ -2778,6 +2778,52 @@ fn offset_lines(vertical: bool) -> Session {
     s
 }
 
+/// Two lines from X = 10 to 70 mm, along Y = 0 and from Y = 1 to `end`, and a point on both, which
+/// is where they meet: X = 10 + 60 / (1 - end).
+fn meeting_lines() -> Session {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[10, 0], [70, 0]], "ids": ["level"], "infer": false, "connect": false}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 1], [70, -1]], "ids": ["slope"], "infer": false, "connect": false}));
+    run(&mut s, "sketch.point", json!({"point": [40, 0], "id": "meet", "infer": false, "connect": false}));
+    run(&mut s, "sketch.point", json!({"point": [70, -10], "id": "base", "infer": false, "connect": false}));
+    for held in ["level", "slope.start", "base"] {
+        run(&mut s, "sketch.constraint.fix", json!({"entity": held, "fixed": true}));
+    }
+    for line in ["level", "slope"] {
+        run(&mut s, "sketch.constraint.coincident", json!({"a": "meet", "b": line}));
+    }
+    run(&mut s, "sketch.dimension", json!({"entities": ["base", "slope.end"], "type": "distance_x", "value": 0}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["base", "slope.end"], "type": "distance_y", "value": 9}));
+    s
+}
+
+/// `sketch.inspect` says how far past a line's end the point is that is held on it (#44756).
+#[test]
+fn inspect_says_how_far_past_a_line_its_point_is() {
+    let mut s = meeting_lines();
+    let past = |s: &mut Session| -> Vec<Value> {
+        let v = run(s, "sketch.inspect", json!({}));
+        assert_eq!(v["dof"], 0, "{v}");
+        v["constraints"].as_array().unwrap().iter().filter(|c| c["type"] == "point_on_curve").map(|c| c["past_end"].clone()).collect()
+    };
+    assert_eq!(past(&mut s), [Value::Null, Value::Null], "at X = 40 it is on both");
+
+    // The end at Y = 0.94: they meet at X = 10 + 60 / 0.06 = 1010, 940 mm past X = 70.
+    let height = s.doc.params.last().unwrap().name.clone();
+    run(&mut s, "parameters.change", json!({"name": height, "expression": "10.94"}));
+    let found = past(&mut s);
+    assert_eq!([&found[0]["end"], &found[1]["end"]], ["level.end", "slope.end"]);
+    let level = found[0]["distance_mm"].as_f64().unwrap();
+    assert!((level - 940.0).abs() < 1e-3, "{level}");
+    // Along the slope 940 mm of X are 940 · √(60² + 0.06²) / 60 mm.
+    let slope = found[1]["distance_mm"].as_f64().unwrap();
+    assert!((slope - 940.0 * (60.0_f64 * 60.0 + 0.06 * 0.06).sqrt() / 60.0).abs() < 1e-3, "{slope}");
+
+    // Back again, it is on both.
+    run(&mut s, "parameters.change", json!({"name": height, "expression": "9"}));
+    assert_eq!(past(&mut s), [Value::Null, Value::Null]);
+}
+
 #[test]
 fn component_dimensions_beside_a_perpendicular_dimension_solve() {
     use solidcraft_sketch::ConstraintKind;

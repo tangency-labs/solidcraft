@@ -64,6 +64,7 @@ pub(crate) fn paint_model_value(painter: &egui::Painter, r: Rect, galley: Arc<eg
 
 mod auto_place;
 mod gap;
+pub(crate) mod moved_away;
 mod name_prompt;
 pub(crate) mod tap_size;
 pub(crate) mod window;
@@ -4013,6 +4014,7 @@ fn settle(app: &mut SolveApp, mut e: Edit, done: Option<bool>, escaped: bool) {
         Some(true) => {
             // Only confirming Create variable after a refusal substitutes a definition.
             let submitted = e.expr.clone();
+            moved_away::remember(app, e.sketch.or(app.session.active_sketch).filter(|_| e.sheet.is_none()));
             let result = if let Some(target) = e.sheet.clone() {
                 change_sheet_text(app, target, &e.expr)
             } else if let Some(draft) = &e.draft {
@@ -4193,6 +4195,7 @@ fn with_far(far: &[String], params: &mut serde_json::Value) {
 /// What the box does with the outcome of its value: refused, it opens again with the value and
 /// the error; applied, it says so (the Dimension tool asks for its next picks).
 fn answered(app: &mut SolveApp, mut e: Edit, result: Result<serde_json::Value, String>) {
+    moved_away::answered(app, result.is_ok());
     match result {
         Err(err) => {
             e.create_variable = variable_offer(app, &e, &err);

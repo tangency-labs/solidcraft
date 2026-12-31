@@ -143,6 +143,19 @@ impl Aabb2 {
         Vec2::new(dx, dy).len()
     }
 
+    /// Where the way from the box's centre towards `to` leaves the box, and its direction (length
+    /// 1). `None` for an empty box and where there is no way: `to` is the centre or not finite.
+    pub fn edge_towards(&self, to: Vec2) -> Option<(Vec2, Vec2)> {
+        if self.is_empty() || !to.is_finite() {
+            return None;
+        }
+        let centre = (self.min + self.max) * 0.5;
+        let half = (self.max - self.min) * 0.5;
+        let way = (to - centre).normalized()?;
+        let reach = (half.x / way.x.abs()).min(half.y / way.y.abs());
+        reach.is_finite().then(|| (centre + way * reach, way))
+    }
+
     /// The square of [`Aabb2::distance_to`], without its root.
     pub fn distance2_to(&self, p: Vec2) -> f64 {
         if self.is_empty() || !p.is_finite() {
@@ -509,6 +522,37 @@ mod tests {
         );
         assert_eq!(b.distance_to(Vec2::new(f64::NAN, 0.0)), f64::INFINITY);
         assert_eq!(b.distance_to(Vec2::new(f64::INFINITY, 0.0)), f64::INFINITY);
+    }
+
+    /// A box 8 by 6 about (4, 3): straight right it is left at (8, 3), and towards a point on its
+    /// diagonal, (4, 3) away for 5, through the corner.
+    #[test]
+    fn the_way_to_a_point_leaves_a_box_on_its_edge() {
+        let b = Aabb2 {
+            min: Vec2::new(0.0, 0.0),
+            max: Vec2::new(8.0, 6.0),
+        };
+        let near = |a: Vec2, b: Vec2| a.dist(b) < 1e-12;
+        for far in [5.0, 1e9] {
+            let (at, way) = b.edge_towards(Vec2::new(far, 3.0)).unwrap();
+            assert!(
+                near(at, Vec2::new(8.0, 3.0)) && near(way, Vec2::new(1.0, 0.0)),
+                "{far}: {at:?}"
+            );
+        }
+        let (at, way) = b.edge_towards(Vec2::new(44.0, 33.0)).unwrap();
+        assert!(
+            near(at, Vec2::new(8.0, 6.0)) && near(way, Vec2::new(0.8, 0.6)),
+            "{at:?}"
+        );
+        for none in [
+            Vec2::new(4.0, 3.0),
+            Vec2::new(f64::NAN, 0.0),
+            Vec2::new(f64::INFINITY, 0.0),
+        ] {
+            assert_eq!(b.edge_towards(none), None, "{none:?}");
+        }
+        assert_eq!(Aabb2::EMPTY.edge_towards(Vec2::new(1.0, 1.0)), None);
     }
 
     #[test]

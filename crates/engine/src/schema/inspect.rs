@@ -2390,8 +2390,20 @@ pub struct SketchConstraint {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<String>")]
     pub expression: Option<Option<String>>,
+    /// For a point on a line, when the point is on the line's extension, not on the piece drawn.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub past_end: Option<SketchPastEnd>,
     #[serde(flatten)]
     pub kind: Map<String, Value>,
+}
+
+/// How far past a line's end a point held on the line is.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SketchPastEnd {
+    /// The id of the end's point.
+    pub end: String,
+    /// The distance from that end along the line, in mm.
+    pub distance_mm: f64,
 }
 
 /// One trimmed boundary piece of a profile loop, in the loop's direction of travel.
