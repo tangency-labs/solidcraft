@@ -3183,6 +3183,13 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
                 add_seat(&mut seats, i, host, wall, origin);
                 continue;
             }
+            // Any other part on a countersink's or chamfer's cone sits on its outer rim, facing out of
+            // the hole, wherever on the cone the point is: the rim nearer the point turned it over
+            // into the hole below half way up (#45295). A countersunk head goes down into the cone.
+            if !countersunk && let Some((wall, host, out)) = countersink_mouth_in(scene.as_ref(), a) {
+                add_seat(&mut seats, i, host, wall, SeatOrigin::Rim(out));
+                continue;
+            }
             let in_countersink = if countersunk { countersink_wall_in(scene.as_ref(), a)? } else { None };
             let found = match in_countersink {
                 Some(found) => Some(found),
@@ -3310,6 +3317,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
                 let host = match seat_origin {
                     SeatOrigin::Named(origin) => origin,
                     SeatOrigin::At(flat) => wall.origin(&h, flat),
+                    SeatOrigin::Rim(out) => wall.rim_origin(&h, out),
                 };
                 // The joint reads its origins in the world, and the part stands wherever the component
                 // it is made in does: moved or turned, as an aligned sub-assembly is (#42887).
@@ -3785,6 +3793,16 @@ impl HoleWall {
         o
     }
 
+    /// The round end centred at `at` that faces `out` (world), as a joint origin: a `circle` at
+    /// that centre with its `z`, which the joint keeps by its face's and its end's names.
+    fn rim_origin(&self, path: &[u64], out: Vec3) -> Value {
+        let mut o = self.origin(path, None);
+        if let Some(m) = o.as_object_mut() {
+            m.insert("z".into(), json!(out));
+        }
+        o
+    }
+
     fn shank_offset(&self, diameter: Option<f64>) -> f64 {
         bore_offset(self.radius, diameter)
     }
@@ -3825,6 +3843,8 @@ enum SeatOrigin {
     Named(Value),
     /// World point on a cylinder wall (`None`) or flat face with outward normal (`Some`).
     At(Option<Vec3>),
+    /// The centre of a cone's outer rim (the wall's `at`) and the way out of the hole there (world).
+    Rim(Vec3),
 }
 
 /// Resolve a structured face or edge pick to a bore seat (binding directly to its named face when
@@ -4200,6 +4220,38 @@ fn countersink_wall_in(scene: Option<&HoleScene>, a: Vec3) -> Result<Option<(Hol
         return Ok(None);
     }
     nearest_hole(hits)
+}
+
+/// For a part that is not countersunk: the outer rim of the countersink or chamfer whose cone `a`
+/// lies on, over a bore (as [`countersink_bore`] finds it). The seat is that rim's centre, and the
+/// third value the way out of the hole there: the cone's axis, which runs from its narrow rim to its
+/// wide one. A part wide enough to rest on the face around the hole is seated there first
+/// ([`flat_seat_at`]); a narrower one still sits at the hole's mouth, facing out. `None` when `a`
+/// is on no such cone, when it is on the bore's wall as well (a point on the narrow rim picks the
+/// bore), or when it is as near to another hole: the caller then reads the point as before.
+fn countersink_mouth_in(scene: Option<&HoleScene>, a: Vec3) -> Option<(HoleWall, Vec<u64>, Vec3)> {
+    let (world, body_paths) = scene?;
+    let mut hits = Vec::new();
+    for b in world.bodies.iter().filter(|b| !b.body.is_mesh()) {
+        let tol = b.display_tol().max(1e-3);
+        if b.body.exact_bounds().is_ok_and(|bb| !bb.inflated(tol + 2.0 * b.body.tolerance()).contains(a)) {
+            continue;
+        }
+        let Ok(near_faces) = b.body.faces_within(a, tol) else { continue };
+        for &(face, dist) in &near_faces {
+            let Some((bore, ..)) = countersink_bore(&b.body, face) else { continue };
+            if near_faces.iter().any(|&(other, _)| other == bore) {
+                continue;
+            }
+            let Some((cone, _)) = solidcraft_kernel::cone_face(&b.body, face) else { continue };
+            let out = Vec3::from(cone.axis);
+            let centre = cone.axis_point + out * cone.end;
+            let wall = HoleWall { at: centre, seat: centre, axis: Some(out), ends: None, open: true, radius: 0.0, face: None, flat_support: None };
+            hits.push((dist, wall, body_paths.get(&b.name).cloned().unwrap_or_default()));
+        }
+    }
+    let (wall, path) = nearest_hole(hits).ok().flatten()?;
+    Some((wall, path, wall.axis?))
 }
 
 /// Keep the first pick's position in the batch. Prefer an open end over a blind floor.
