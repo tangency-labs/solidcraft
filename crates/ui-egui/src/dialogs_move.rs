@@ -202,7 +202,7 @@ fn switch_direction(app: &SolveApp, d: &mut Dialog, picked: bool) {
     }
     switch_type(app, d, TRANSLATE);
     if picked {
-        d.inputs.push(SelInput::direction("move.translate_along").tip("move.translate_direction_needed"));
+        d.inputs.push(SelInput::axis_or_face("move.translate_along").tip("move.translate_direction_needed"));
         d.active = usize::from(!bodies_empty(d));
         d.awaiting_pick = true;
     }
@@ -1750,7 +1750,7 @@ fn snap_candidates(app: &SolveApp, hit: &crate::viewport::Hit) -> Vec<(u8, Vec3)
         .map(|p| {
             let rank = match p.kind {
                 SnapKind::Vertex | SnapKind::End => 0,
-                SnapKind::Middle => 1,
+                SnapKind::Middle | SnapKind::AxisMiddle => 1,
                 SnapKind::Centre | SnapKind::FaceCentre => 2,
             };
             (rank, p.at)
