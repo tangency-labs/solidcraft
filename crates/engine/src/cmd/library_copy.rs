@@ -124,12 +124,12 @@ pub(super) fn material(s: &mut Session, cmd: &str, id: &str) -> Result<(String, 
 }
 
 /// The look keys of `appearance.assign`; `entry` gives the look in their place.
-const LOOK_KEYS: [&str; 5] = ["appearance", "color", "name", "opacity", "pbr"];
+const LOOK_KEYS: [&str; 6] = ["appearance", "color", "emissive", "name", "opacity", "pbr"];
 
 /// `appearance.assign`'s `entry`: the entry's look, with its receipt.
 pub(super) fn look(s: &Session, cmd: &str, id: &str, p: &Value) -> Result<Look> {
     if LOOK_KEYS.iter().any(|key| p.get(*key).is_some()) {
-        return Err(bad(cmd, "give `entry` or the look keys (appearance, color, name, opacity, pbr), not both"));
+        return Err(bad(cmd, "give `entry` or the look keys (appearance, color, emissive, name, opacity, pbr), not both"));
     }
     let entry = usable(s, cmd, id)?;
     let Definition::Appearance(look) = &entry.definition else {

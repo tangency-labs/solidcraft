@@ -464,7 +464,7 @@ pub(crate) fn open(app: &mut SolveApp, entity: &str) {
             app.dialog = Some(dialog(tx));
             app.tool = None;
         }
-        _ => app.set_status("Choose an outline belonging to sketch text", true),
+        _ => app.set_status(tr!(app, "sketch.text_choose_outline"), true),
     }
 }
 
@@ -512,7 +512,7 @@ pub(crate) fn place(app: &mut SolveApp, at: cad_values::Vec2, height: f64) {
         _ => {
             let forget = placed.is_err();
             let _ = app.session.execute("edit.restore_checkpoint", &json!({"checkpoint": checkpoint, "forget": forget}));
-            app.set_status(placed.err().unwrap_or_else(|| "the text could not be placed".into()), true);
+            app.set_status(placed.err().unwrap_or_else(|| tr!(app, "sketch.text_not_placed").into()), true);
             // Still waiting for a click that places it.
             app.dialog = open;
         }
@@ -702,13 +702,6 @@ pub(crate) fn refresh(app: &SolveApp, k: &mut Tx) -> bool {
     true
 }
 
-/// Whether the font (or built-in font when empty) has a bold face.
-fn font_has_bold_face(name: &str) -> bool {
-    let trimmed = name.trim();
-    let font = if trimmed.is_empty() { None } else { Some(trimmed) };
-    solidcraft_engine::sketch::font_data_styled(font, true, false).is_ok()
-}
-
 /// The dialog's rows; true when Enter was pressed in a value field or in the text (Shift+Enter
 /// starts a new line there). `inputs` and `active`: the dialog's Path input.
 pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Tx, doc: &Document, inputs: &mut [SelInput], active: &mut usize) -> bool {
@@ -737,11 +730,6 @@ pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Tx, doc: &Document, inputs:
     let parameter = Document::font_parameter(&k.font);
     let resolved = parameter.and_then(|name| doc.text_font(name, &doc.param_values().0).ok());
     let family = if parameter.is_some() { resolved.as_deref() } else { Some(k.font.trim()) };
-    // If the new family lacks bold, keep the style and let the user clear it after the command's refusal.
-    let bold_enabled = (parameter.is_some() && k.style.bold) || family.is_some_and(font_has_bold_face);
-    if !bold_enabled {
-        k.style.bold = false;
-    }
     let mut automatic = k.color.is_none();
     let mut rgb = k.color.unwrap_or_else(|| {
         let ink = crate::brush_3d::ink_color(None);
@@ -804,8 +792,7 @@ pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Tx, doc: &Document, inputs:
                 label: "Style",
                 bold: &mut k.style.bold,
                 italic: &mut k.style.italic,
-                bold_enabled,
-                names: [tr!("sketch_text.bold"), tr!("sketch_text.italic"), tr!("sketch_text.no_bold")],
+                names: [tr!("sketch_text.bold"), tr!("sketch_text.italic")],
             },
         ),
         Field::control(
@@ -894,7 +881,7 @@ pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Tx, doc: &Document, inputs:
 struct InstalledFontIndex {
     names: Arc<Vec<String>>,
     #[cfg(not(target_arch = "wasm32"))]
-    faces: std::collections::HashMap<String, (std::path::PathBuf, u32)>,
+    faces: std::collections::HashMap<String, solidcraft_engine::sketch::InstalledFamily>,
 }
 
 static INSTALLED_FONT_INDEX: OnceLock<InstalledFontIndex> = OnceLock::new();
@@ -910,12 +897,8 @@ fn start_family_scan(ctx: &egui::Context) {
             let ctx = ctx.clone();
             let spawned = std::thread::Builder::new().name("font list".into()).spawn(move || {
                 let entries = solidcraft_engine::sketch::installed_family_faces();
-                let mut names = Vec::with_capacity(entries.len());
-                let mut faces = std::collections::HashMap::with_capacity(entries.len());
-                for entry in entries {
-                    faces.insert(entry.name.clone(), (entry.path, entry.index));
-                    names.push(entry.name);
-                }
+                let names = entries.iter().map(|entry| entry.name.clone()).collect();
+                let faces = entries.into_iter().map(|entry| (entry.name.clone(), entry)).collect();
                 let _ = INSTALLED_FONT_INDEX.set(InstalledFontIndex { names: Arc::new(names), faces });
                 ctx.request_repaint();
             });
@@ -938,11 +921,22 @@ pub(crate) fn families(ctx: &egui::Context) -> Option<Arc<Vec<String>>> {
     INSTALLED_FONT_INDEX.get().map(|index| index.names.clone())
 }
 
-/// O(1) lookup of an installed family's preferred upright regular `(path, face_index)` captured
-/// during [`families`]'s single background scan.
+/// O(1) lookup of an installed family and its preferred upright regular face, captured during
+/// [`families`]'s single background scan.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn family_face(name: &str) -> Option<(std::path::PathBuf, u32)> {
-    INSTALLED_FONT_INDEX.get()?.faces.get(name).cloned()
+pub(crate) fn installed_family(name: &str) -> Option<&'static solidcraft_engine::sketch::InstalledFamily> {
+    INSTALLED_FONT_INDEX.get()?.faces.get(name)
+}
+
+/// How the font lists show `family`: by the font's own name in the app's language when it has one
+/// (`SimSun` is 宋体 in Chinese). Anything that isn't an installed family is shown as it is, and
+/// designs and settings always keep the name given here, so they read the same everywhere.
+pub(crate) fn shown_family(family: &str) -> &str {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(installed) = installed_family(family) {
+        return installed.name_in(solidcraft_ui_text::language());
+    }
+    family
 }
 
 /// Does the font search name a font file rather than filter the list?
@@ -1001,10 +995,9 @@ fn edit_params(app: &SolveApp, k: &Tx) -> Result<Value, String> {
         TextVerticalAlign::Middle => "middle",
         TextVerticalAlign::Bottom => "bottom",
     };
-    let bold = k.style.bold && (Document::font_parameter(&k.font).is_some() || font_has_bold_face(&k.font));
     let mut params = json!({
         "link": k.link, "at": [sent_x, sent_y], "height": sent_height,
-        "bold": bold, "italic": k.style.italic, "align": align,
+        "bold": k.style.bold, "italic": k.style.italic, "align": align,
         "vertical_align": vertical_align,
         "letter_spacing": letter_spacing, "line_spacing": line_spacing,
         "path": k.style.path.clone().unwrap_or_default(), "reverse": k.style.reverse,
@@ -2310,21 +2303,18 @@ mod tests {
         assert_eq!(tx(&h.app).values[5], "1.25");
     }
 
-    /// #9940: built-in font has no bold face; Bold toggle is disabled so clicking it
-    /// does not set bold or trigger errors, and alignment and other options succeed.
+    /// #5004: the built-in font has no bold face, and Bold makes its letters heavier.
     #[test]
-    fn bold_in_a_font_without_a_bold_face_is_disabled() {
+    fn bold_in_a_font_without_a_bold_face_is_drawn_heavier() {
         let (mut h, link, _) = setup();
         let before = (h.app.session.doc.to_json(), h.app.session.undo.len());
         h.app.start("sketch.edit_text");
         h.frames(3);
-        assert!(!font_has_bold_face(&tx(&h.app).font));
         assert!(!tx(&h.app).style.bold);
-        // Clicking disabled bold does not toggle it, preview stays clean without errors.
         h.step(&json!({"click":{"handle":"dialog:Bold"}})).unwrap();
         h.frames(2);
-        assert!(!tx(&h.app).style.bold);
-        assert!(!style_of(&h, &link).bold);
+        assert!(tx(&h.app).style.bold);
+        assert!(style_of(&h, &link).bold, "the preview is bold");
         assert!(h.app.dialog.as_ref().unwrap().error.is_none());
         // Changing alignment succeeds without error.
         h.step(&json!({"click":{"handle":"dialog:Align center"}})).unwrap();
@@ -2332,7 +2322,8 @@ mod tests {
         assert_eq!(tx(&h.app).style.align, TextAlign::Center);
         ok(&mut h);
         assert!(!editing(&h.app));
-        assert_eq!(style_of(&h, &link).align, TextAlign::Center);
+        let style = style_of(&h, &link);
+        assert!(style.bold && style.align == TextAlign::Center, "{style:?}");
         assert_eq!(h.app.session.undo.len(), before.1 + 1);
     }
 

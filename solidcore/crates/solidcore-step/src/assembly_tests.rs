@@ -1753,45 +1753,45 @@ fn dense_cubic_loop(n: usize, centre: [f64; 2], r: f64) -> (Vec<f64>, Vec<[f64; 
 }
 
 /// A loop of a dense polynomial pcurve far from the parameter origin (a trim of a modelled thread
-/// on a periodic face: 256 cubic spans of a circle of radius 0.01 at (1000, 1000)). The
-/// eight-point rule is exact on each span (the Green integrand has degree 5), so the loop takes
-/// one piece per span and one halving: three pieces each. Its evaluations round at 1e-13 of 1000,
-/// a millionth of the loop's own size, so halves that differ by rounding alone must not be
-/// halved again. The same curve with unit weights (a rational spline) is refined adaptively and
-/// encloses the same area.
+/// on a periodic face: 256 cubic spans of a circle of radius 0.01 at (1000, 1000)). Each span's
+/// part of the area is exact up to rounding, so the loop is settled by one cell per span: none is
+/// halved for the rounding, 1e-13 of 1000, a millionth of the loop's own size. The same curve with
+/// unit weights (a rational spline) is the same loop, and its area the same.
 #[test]
-fn a_dense_polynomial_loop_takes_three_pieces_per_span() {
+fn a_dense_polynomial_loop_takes_one_cell_per_span() {
     let (knots, points) = dense_cubic_loop(258, [1000.0, 1000.0], 0.01);
     let spans = points.len() - 3;
-    let scale = std::f64::consts::PI * 1e-4;
-    let uses = [(0_u32, true)];
-    let polynomial = [Curve2::Spline { knots: knots.clone(), points: points.clone() }];
-    let rational = [Curve2::RationalSpline { knots, homogeneous: points.iter().map(|&[x, y]| [x, y, 1.0]).collect() }];
-    let ((area, error), pieces) = loop_area_pieces(&uses, &polynomial, scale).unwrap();
-    let ((area_r, error_r), pieces_r) = loop_area_pieces(&uses, &rational, scale).unwrap();
-    assert!(area > 0.99 * scale && area < scale, "area {area}");
-    assert!((area - area_r).abs() <= error + error_r + 1e-9 * scale, "{area} against {area_r}");
-    assert_eq!(pieces, 3 * spans, "pieces of the polynomial loop (the rational one took {pieces_r})");
+    let circle = std::f64::consts::PI * 1e-4;
+    let uses = [vec![(0_u32, true)]];
+    let polynomial = [vec![Curve2::Spline { knots: knots.clone(), points: points.clone() }]];
+    let rational = [vec![Curve2::RationalSpline { knots, homogeneous: points.iter().map(|&[x, y]| [x, y, 1.0]).collect() }]];
+    let area = |pcs: &[Vec<Curve2>]| loop_areas(&uses, pcs, [false; 2], &[]).unwrap()[0].unwrap();
+    let (p, r) = (area(&polynomial), area(&rational));
+    assert!(p.lo > 0.99 * circle && p.hi < circle, "area {p:?} against the circle's {circle}");
+    assert!(p.lo <= r.hi && r.lo <= p.hi, "{p:?} against {r:?}");
+    assert!(p.hi - p.lo < 1e-3 * circle && r.hi - r.lo < 1e-3 * circle, "bounds {p:?} and {r:?}");
+    assert_eq!((p.cells, r.cells), (spans, spans), "cells of the polynomial and the rational loop");
 }
 
 /// #20514: of two nested loops of nearly one size, the larger is told whatever the loops'
 /// parameterisation: a ring 3.1 m across and 0.05 mm wide, its inner circle's arcs parameterised
-/// fifty times more unevenly than its outer circle's. Each area is the circle's to well within the
-/// ring's own area, with an error bound to match, so the outer loop is certainly the largest.
+/// fifty times more unevenly than its outer circle's. Each enclosure holds its circle's area (the
+/// arcs' control points are the circle's to rounding), and the outer loop is certainly the largest.
 #[test]
 fn nested_loops_of_nearly_one_size_are_told_apart_whatever_their_parameterisation() {
     let (ro, ri) = (1550.0_f64, 1549.95_f64);
     let uses: Vec<(u32, bool)> = (0..4).map(|e| (e, true)).collect();
-    let pi = std::f64::consts::PI;
-    let outer = loop_area_integrated(&uses, &rational_circle(ro, 1.0), pi * ro * ro).unwrap();
-    let inner = loop_area_integrated(&uses, &rational_circle(ri, 50.0), pi * ri * ri).unwrap();
-    let ring = pi * (ro * ro - ri * ri);
-    for ((area, error), r) in [(outer, ro), (inner, ri)] {
-        assert!((area - pi * r * r).abs() < 1e-3 * ring && error < 1e-3 * ring, "r {r}: area {area}, error {error}");
+    let areas = |a: Vec<Curve2>, b: Vec<Curve2>| loop_areas(&[uses.clone(), uses.clone()], &[a, b], [false; 2], &[]).unwrap();
+    let found = areas(rational_circle(ri, 50.0), rational_circle(ro, 1.0));
+    for (area, r) in found.iter().zip([ri, ro]) {
+        let (area, circle) = (area.unwrap(), std::f64::consts::PI * r * r);
+        let rounding = 1e-12 * circle;
+        assert!(area.lo <= circle + rounding && circle - rounding <= area.hi, "r {r}: {area:?} against {circle}");
+        assert_eq!(area.clockwise(), Some(false), "r {r}: {area:?}");
     }
-    assert_eq!(largest_loop(&[Some(inner), Some(outer)]), Some(1));
-    // Two loops the bounds can't tell apart leave the choice to the file.
-    assert_eq!(largest_loop(&[Some((100.0, 1.0)), Some((100.5, 1.0))]), None);
+    assert_eq!(largest_loop(&found), Some(1));
+    // Two loops of one size can't be told apart, which leaves the choice to the file.
+    assert_eq!(largest_loop(&areas(rational_circle(ri, 50.0), rational_circle(ri, 1.0))), None);
 }
 
 /// A flat C-shaped ring thinner than the sag of the chords that sample its long outer arc: arcs
@@ -1825,6 +1825,143 @@ fn a_thin_ring_with_one_long_outer_arc_is_not_turned_over() {
     let solid = asm.finish(0, "ring".into(), vec![vec![(face, true)]], Kind::Open { voids: false, outer: true }).unwrap();
     assert_eq!(solid.brep.faces.len(), 1);
     assert!(solid.turned.is_empty(), "the face keeps its side: {:?}", solid.turned);
+}
+
+/// A plane face, 100 mm square, with a slit as an inner bound: out along `curve` over `[t0, t1]` on
+/// one edge and back along it on two, which meet at `split`. With `outer` false the slit is the
+/// face's only bound. Returns the assembly and the face.
+fn plane_with_a_slit(curve: &BCurve, [t0, split, t1]: [f64; 3], outer: bool) -> (Assembly<'static>, usize) {
+    let mut asm = Assembly::new(1e-6, None);
+    let mut loops = Vec::new();
+    if outer {
+        let corners = [[-50.0, -50.0, 0.0], [50.0, -50.0, 0.0], [50.0, 50.0, 0.0], [-50.0, 50.0, 0.0]];
+        let v = corners.map(|p| asm.add_vertex(p).unwrap());
+        let side = |k: usize| {
+            let n = (k + 1) % 4;
+            asm.add_edge(10 + k as u64, BCurve::Line { start: corners[k], end: corners[n] }, [0.0, 1.0], [v[k], v[n]]).unwrap()
+        };
+        loops.push(Bound::Edges((0..4).map(side).collect()));
+    }
+    let eval = crate::kernel::CurveEval::new(curve).unwrap();
+    let [a, m, b] = [t0, split, t1].map(|t| {
+        let p = eval.point(t).unwrap();
+        asm.add_vertex([p.x, p.y, p.z]).unwrap()
+    });
+    let mut edge = |id: u64, on: [f64; 2], ends: [u32; 2]| {
+        // a circle on a plane has its pcurve from its rational form
+        let (curve, on) = match curve {
+            BCurve::Circle { .. } => crate::kernel::form::curve(curve, on).unwrap(),
+            _ => (curve.clone(), on),
+        };
+        asm.add_edge(id, curve, on, ends).unwrap()
+    };
+    let (out, near, far) = (edge(1, [t0, t1], [a, b]), edge(2, [t0, split], [a, m]), edge(3, [split, t1], [m, b]));
+    loops.push(Bound::Edges(vec![out, (far.0, !far.1), (near.0, !near.1)]));
+    let plane = BSurface::Plane { origin: [0.0; 3], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] };
+    let face = asm.add_face(1, plane, loops, Some(0), true).unwrap();
+    (asm, face as usize)
+}
+
+/// #17740: a loop is turned only where the sign of its area is proved. A slit, out along an arc or
+/// a line on one edge and back along it on two others, encloses nothing: its area comes out as
+/// rounding of either sign, which says nothing of the way it runs. Whichever way the slit lies,
+/// it is kept as written: as an inner bound (one run counter-clockwise is turned round) and as a
+/// face's only bound (one run clockwise turns the face over).
+#[test]
+fn a_loop_that_encloses_nothing_is_not_turned() {
+    let mut curves = Vec::new();
+    for k in 0..8 {
+        let (sin, cos) = det::sin_cos(0.1 + 0.77 * f64::from(k));
+        let [x, y] = [3.0 + 0.7 * f64::from(k), 1.0 - 0.9 * f64::from(k)];
+        curves.push((BCurve::Line { start: [x, y, 0.0], end: [x + 11.0 * cos, y + 11.0 * sin, 0.0] }, [0.0, 0.37, 1.0]));
+        let frame = Frame { origin: [x, y, 0.0], x_axis: [cos, sin, 0.0], y_axis: [-sin, cos, 0.0] };
+        curves.push((BCurve::Circle { frame, radius: 7.3 }, [0.2, 0.9, 1.9]));
+    }
+    let (mut inner_turned, mut faces_turned) = (Vec::new(), Vec::new());
+    for (i, (curve, stops)) in curves.iter().enumerate() {
+        let (mut asm, face) = plane_with_a_slit(curve, *stops, true);
+        let written = asm.faces[face].loops.clone();
+        let (.., turned, _) = asm.face_pcurves(face).unwrap();
+        assert!(!turned, "slit {i}: the square runs counter-clockwise");
+        if asm.inner_loops_turned != 0 || asm.faces[face].loops != written {
+            inner_turned.push(i);
+        }
+        let (mut asm, face) = plane_with_a_slit(curve, *stops, false);
+        let written = asm.faces[face].loops.clone();
+        let (.., turned, _) = asm.face_pcurves(face).unwrap();
+        if turned || asm.faces[face].loops != written {
+            faces_turned.push(i);
+        }
+    }
+    assert_eq!((inner_turned, faces_turned), (vec![], vec![]), "slits turned as inner bounds, and as a face's only bound");
+}
+
+/// A prism of height 10 over a circular segment (radius 7.3, 1.9 rad, its first corner at angle
+/// `turn` about the z axis through `(x, y)`), whose top rim is one arc on the top and two on the
+/// wall, a face of no area between them on the top's plane. Returns the assembly and its shell.
+fn segment_prism_with_an_empty_face(turn: f64, [x, y]: [f64; 2]) -> (Assembly<'static>, Vec<(u32, bool)>) {
+    let (r, h, sweep, split) = (7.3, 10.0, 1.9, 0.7);
+    let mut asm = Assembly::new(1e-6, None);
+    let (sin, cos) = det::sin_cos(turn);
+    let frame = |z: f64| Frame { origin: [x, y, z], x_axis: [cos, sin, 0.0], y_axis: [-sin, cos, 0.0] };
+    let at = |a: f64, z: f64| {
+        let (s, c) = det::sin_cos(turn + a);
+        [x + r * c, y + r * s, z]
+    };
+    let [b0, b1, t0, tm, t1] = [at(0.0, 0.0), at(sweep, 0.0), at(0.0, h), at(split, h), at(sweep, h)];
+    let [vb0, vb1, vt0, vtm, vt1] = [b0, b1, t0, tm, t1].map(|p| asm.add_vertex(p).unwrap());
+    let line = |asm: &mut Assembly<'static>, id: u64, from: ([f64; 3], u32), to: ([f64; 3], u32)| {
+        asm.add_edge(id, BCurve::Line { start: from.0, end: to.0 }, [0.0, 1.0], [from.1, to.1]).unwrap()
+    };
+    let arc = |asm: &mut Assembly<'static>, id: u64, z: f64, on: [f64; 2], ends: [u32; 2]| {
+        asm.add_edge(id, BCurve::Circle { frame: frame(z), radius: r }, on, ends).unwrap()
+    };
+    let bottom_arc = arc(&mut asm, 1, 0.0, [0.0, sweep], [vb0, vb1]);
+    let top_arc = arc(&mut asm, 2, h, [0.0, sweep], [vt0, vt1]);
+    let near = arc(&mut asm, 3, h, [0.0, split], [vt0, vtm]);
+    let far = arc(&mut asm, 4, h, [split, sweep], [vtm, vt1]);
+    let bottom_chord = line(&mut asm, 5, (b1, vb1), (b0, vb0));
+    let top_chord = line(&mut asm, 6, (t1, vt1), (t0, vt0));
+    let up0 = line(&mut asm, 7, (b0, vb0), (t0, vt0));
+    let up1 = line(&mut asm, 8, (b1, vb1), (t1, vt1));
+    let back = |(e, way): (u32, bool)| (e, !way);
+    let chord = Vec3::from(b0) - Vec3::from(b1);
+    let along = chord * (1.0 / chord.len());
+    let top = || BSurface::Plane { origin: [0.0, 0.0, h], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] };
+    let faces = [
+        (top(), vec![top_arc, top_chord]),
+        (BSurface::Plane { origin: [0.0; 3], u_axis: [0.0, 1.0, 0.0], v_axis: [1.0, 0.0, 0.0] }, vec![back(bottom_arc), back(bottom_chord)]),
+        (BSurface::Cylinder { frame: frame(0.0), radius: r }, vec![bottom_arc, up1, back(far), back(near), back(up0)]),
+        (
+            BSurface::Plane { origin: b1, u_axis: [along.x, along.y, along.z], v_axis: [0.0, 0.0, 1.0] },
+            vec![bottom_chord, up0, back(top_chord), back(up1)],
+        ),
+        (top(), vec![near, far, back(top_arc)]),
+    ];
+    let shell = faces
+        .into_iter()
+        .enumerate()
+        .map(|(i, (surface, uses))| (asm.add_face(i as u64, surface, vec![Bound::Edges(uses)], Some(0), true).unwrap(), true))
+        .collect();
+    (asm, shell)
+}
+
+/// #17740: a part reads the same wherever it lies. A face of no area, between an arc and the two
+/// halves of it its neighbour has, was turned over by the rounding of its area, in some places of
+/// the part and not in others, with a note that its loop disagrees with its sense. It is kept as
+/// written, and the body has its five faces, eight edges and five vertices in every place.
+#[test]
+fn a_face_of_no_area_reads_the_same_wherever_the_part_lies() {
+    let mut read = Vec::new();
+    for k in 0..12 {
+        let k = f64::from(k);
+        let (asm, shell) = segment_prism_with_an_empty_face(0.1 + 0.77 * k, [3.0 + 0.7 * k, 1.0 - 0.9 * k]);
+        let solid = asm.finish(0, "segment".into(), vec![shell], Kind::Solid).unwrap();
+        let brep = &solid.brep;
+        assert_eq!((brep.shells.len(), brep.faces.len(), brep.edges.len(), brep.vertices.len()), (1, 5, 8, 5), "place {k}");
+        read.push((solid.turned, solid.notes));
+    }
+    assert_eq!(read, vec![(Vec::new(), Vec::new()); 12], "the faces turned over and the notes, by place");
 }
 
 /// A ball of radius 10 about the origin cut flat at x = 6 (#25090), its flat face holed by a
@@ -3112,4 +3249,20 @@ fn whole_spline_requires_all_sides_to_be_accounted_for() {
     }
     assert!(asm.whole_spline(&surface(false, true, true), &[]).is_ok());
     assert_eq!((asm.edges.len(), asm.vertices.len()), (1, 2));
+}
+
+/// A wall is swept by its own coordinates' rounding (#8721): one row 0.001 mm off the other's
+/// vector is no swept wall, at the origin or 1e12 mm out along another axis, and a true one far out
+/// stays one.
+#[test]
+fn a_coordinate_far_out_along_one_axis_does_not_make_a_wall_swept() {
+    let wall = |x: f64, slant: f64| BSurface::RationalSpline {
+        u_knots: vec![0.0, 0.0, 1.0, 1.0],
+        v_knots: vec![0.0, 0.0, 1.0, 1.0],
+        homogeneous: vec![vec![[x, 0.0, 0.0, 1.0], [x, 0.0, 1.0, 1.0]], vec![[x + 1.0, 0.0, 0.0, 1.0], [x + 1.0, slant, 1.0, 1.0]]],
+    };
+    for x in [0.0, 1e12] {
+        assert!(is_swept_wall(&wall(x, 0.0)), "{x}");
+        assert!(!is_swept_wall(&wall(x, 1e-3)), "{x}");
+    }
 }
