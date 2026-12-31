@@ -619,8 +619,8 @@ fn discarded_batch(session: &solidcraft_engine::Session, req: &ControlRequest) -
         return None;
     }
     let q: crate::control_params::Batch = crate::control_params::parse(&req.params).ok()?;
-    let defers_edits =
-        q.rollback && crate::control::defer_edit_runs() && (0..q.commands.len()).any(|i| crate::control::defers_to_next_edit(&q.commands, i));
+    let defers_edits = (q.coalesce_edits || (q.rollback && crate::control::defer_edit_runs()))
+        && (0..q.commands.len()).any(|i| crate::control::defers_to_next_edit(&q.commands, i, q.coalesce_edits));
     let copied = !defers_edits
         && q.commands.len() <= crate::control::MAX_BATCH
         && crate::control::batch_refusal(&q.commands).is_none()
@@ -1127,9 +1127,8 @@ fn evaluate_ahead_for(
     let ahead = if commands.is_empty() {
         session.ahead()
     } else {
-        session
-            .ahead_for_batch(&commands, rolls_back(method, request), checkpoints_before(request, &commands))
-            .with_moves_together(leaves_moves_together(method, request, shown))
+        let deferred = deferred_ahead_steps(method, request, &commands, reads.len(), shown);
+        session.ahead_for_batch(&commands, rolls_back(method, request), checkpoints_before(request, &commands)).with_deferred_steps(deferred)
     };
     let kept = ahead.kept();
     let steps = Steps::new_for(language, request, &commands, reads.len());
@@ -1820,8 +1819,42 @@ fn rolls_back(method: &str, request: &Value) -> bool {
     method == "engine.batch" && request.get("rollback").and_then(Value::as_bool) != Some(false)
 }
 
+/// Whether `request` is a batch with `coalesce_edits`: every host runs its runs of edits, moves of
+/// sketch points among them, evaluating the design once.
+fn coalesces_edits(method: &str, request: &Value) -> bool {
+    method == "engine.batch" && request.get("coalesce_edits").and_then(Value::as_bool) == Some(true)
+}
+
+/// Whether each step in `commands` (the design-changing tail of `batch_ahead`) defers its
+/// rebuild to the next step on the copy, matching the host that runs the batch
+/// (`control::batch_steps`, or `control::batch_on` where it is not `shown`): two steps defer only
+/// when the first leaves the design to the second there AND their indices in the batch plan are
+/// consecutive (never coalescing across a skipped read-only step such as `parameters.list` or
+/// `select.clear`).
+fn deferred_ahead_steps(method: &str, request: &Value, commands: &[(String, Value)], reads: usize, shown: bool) -> Vec<bool> {
+    let coalesce_edits = coalesces_edits(method, request);
+    let edits = coalesce_edits || (rolls_back(method, request) && crate::control::defer_edit_runs());
+    let moves = coalesce_edits || leaves_moves_together(method, request, shown);
+    let none = vec![false; commands.len()];
+    if commands.len() <= 1 || !(edits || moves) {
+        return none;
+    }
+    let indices: Vec<usize> = batch_ahead(request).into_iter().map(|(i, _)| i).filter(|i| *i >= reads).take(commands.len()).collect();
+    if indices.len() != commands.len() {
+        return none;
+    }
+    let step = |k: usize| commands.get(k).map(|(command, params)| (command.as_str(), params));
+    let deferred = |k: usize| {
+        let (this, next) = step(k).zip(step(k + 1))?;
+        let adjacent = indices.get(k + 1) == Some(&(indices.get(k)? + 1));
+        let here = if solidcraft_engine::batch_params::moves_together(this, next) { moves } else { edits };
+        Some(adjacent && here && solidcraft_engine::batch_params::defers_to_next(this, next, coalesce_edits))
+    };
+    (0..commands.len()).map(|k| deferred(k).unwrap_or(false)).collect()
+}
+
 /// Whether the window runs each run of sketch moves of `request` evaluating the design once, as the
-/// copy it is computed on may then too (`Ahead::with_moves_together`): a batch of the shown design
+/// copy it is computed on may then too ([`deferred_ahead_steps`]): a batch of the shown design
 /// that goes back to a checkpoint (`control::batch_steps`), with no step the copy passes over
 /// ([`batch_ahead`]) between two moves. Else the window needs the design after each move.
 fn leaves_moves_together(method: &str, request: &Value, shown: bool) -> bool {
@@ -1835,9 +1868,10 @@ fn leaves_moves_together(method: &str, request: &Value, shown: bool) -> bool {
 }
 
 /// Whether what is computed for `request` lacks the designs between the moves of a run: it leaves
-/// them together ([`leaves_moves_together`]) and there is a run to leave.
+/// them together ([`leaves_moves_together`]) and there is a run to leave. Not with `coalesce_edits`:
+/// no host runs its moves one by one.
 fn skips_moves(method: &str, request: &Value, shown: bool) -> bool {
-    let ahead = if leaves_moves_together(method, request, shown) { batch_ahead(request) } else { Vec::new() };
+    let ahead = if !coalesces_edits(method, request) && leaves_moves_together(method, request, shown) { batch_ahead(request) } else { Vec::new() };
     ahead.iter().zip(ahead.iter().skip(1)).any(|((_, (step, params)), (_, (next, next_params)))| {
         solidcraft_engine::batch_params::moves_together((step.as_str(), params), (next.as_str(), next_params))
     })
@@ -5863,6 +5897,95 @@ mod tests {
         let error = plugin_run_error(stale.into());
         assert_eq!(error.stale, Some((token.clone(), token)));
         assert!(plugin_run_error(solidcraft_engine::EngineError::Other("trap".into())).stale.is_none());
+    }
+
+    /// #33320: `discarded_batch` stays coherent with `coalesce_edits`: a dry-run batch with
+    /// `coalesce_edits: true` and a mixed deferrable run (`parameters.change` + `timeline.edit` /
+    /// `timeline.delete`) stays on the window path (`None`), while without `coalesce_edits` a
+    /// non-consecutive edit pair still runs on a copy (`Some`).
+    #[test]
+    fn discarded_batch_stays_on_window_when_coalesce_edits_defers_mixed_run() {
+        let mut h = crate::scenario::Harness::new();
+        h.call("engine.execute", json!({"command": "parameters.add", "params": {"name": "w", "expression": "10 mm"}}));
+        let box_id =
+            h.call("engine.execute", json!({"command": "solid.box", "params": {"length": "w", "width": 10, "height": 10}}))["result"]["feature"]
+                .as_u64()
+                .unwrap();
+        let mixed = json!([
+            {"command": "parameters.change", "params": {"name": "w", "expression": "20 mm"}},
+            {"command": "timeline.edit", "params": {"feature": box_id, "set": {"height": "15"}}},
+        ]);
+        let (req_coalesced, _) = ControlRequest::new("engine.batch", json!({"commands": mixed, "discard": true, "coalesce_edits": true}));
+        assert!(discarded_batch(&h.app.session, &req_coalesced).is_none(), "mixed run deferred by coalesce_edits:true must stay on the window path");
+        let (req_default, _) = ControlRequest::new("engine.batch", json!({"commands": mixed, "discard": true}));
+        assert!(
+            discarded_batch(&h.app.session, &req_default).is_some(),
+            "default (coalesce_edits:false) does not defer param+edit and still runs on a copy"
+        );
+        let no_run = json!([
+            {"command": "parameters.change", "params": {"name": "w", "expression": "20 mm"}},
+            {"command": "inspect.measure", "params": {}},
+        ]);
+        let (req_no_run, _) = ControlRequest::new("engine.batch", json!({"commands": no_run, "discard": true, "coalesce_edits": true}));
+        assert!(
+            discarded_batch(&h.app.session, &req_no_run).is_some(),
+            "coalesce_edits:true with no consecutive deferrable edits still runs on a copy"
+        );
+    }
+
+    /// #33320 (4946634048): `Ahead` keeps each step's original position from `batch_ahead` so
+    /// skipping a read-only step (`parameters.list` or `select.clear`) never coalesces edits
+    /// across it; when the window runs the batch it reuses every intermediate state (`recomputed: 0`).
+    #[test]
+    fn ahead_evaluation_does_not_coalesce_across_skipped_steps() {
+        for use_coalesce_edits in [true, false] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+            h.app.preferences.agent_off_thread = true;
+            h.app.run("parameters.add", json!({"name": "w", "expression": "10 mm"})).unwrap();
+            h.app.run("solid.box", json!({"length": "w", "width": 10, "height": 10, "body_name": "B1"})).unwrap();
+            // Both edits are on the same box: the state between them is only in the cache when the
+            // copy evaluated it.
+            let b1 = h.app.session.doc.features[0].id;
+
+            let request = if use_coalesce_edits {
+                json!({
+                    "coalesce_edits": true,
+                    "commands": [
+                        {"command": "parameters.change", "params": {"name": "w", "expression": "24 mm"}},
+                        {"command": "parameters.list", "params": {}},
+                        {"command": "timeline.edit", "params": {"feature": b1, "set": {"height": "14"}}},
+                    ]
+                })
+            } else {
+                json!({
+                    "commands": [
+                        {"command": "timeline.edit", "params": {"feature": b1, "set": {"height": "14"}}},
+                        {"command": "select.clear", "params": {}},
+                        {"command": "timeline.edit", "params": {"feature": b1, "set": {"height": "20"}}},
+                    ]
+                })
+            };
+
+            let (left, reply) = offload(&mut h, &request);
+            assert!(left.is_none(), "coalesce_edits={use_coalesce_edits}: batch leaves the window thread");
+            worker_done(&mut h.app);
+            h.app.poll_control_jobs(&h.ctx);
+            let beside = reply.try_recv().expect("answered once evaluation ahead finishes");
+            assert_eq!(beside["result"]["completed"], 3, "coalesce_edits={use_coalesce_edits}: {beside}");
+            for idx in [0usize, 2usize] {
+                let res = &beside["result"]["results"][idx];
+                assert_eq!(
+                    res["recomputed"], 0,
+                    "coalesce_edits={use_coalesce_edits}: step {idx} must be satisfied from Ahead cache without recomputing on window: {res}"
+                );
+                assert!(
+                    res["restored"].as_u64().unwrap_or(0) >= 1,
+                    "coalesce_edits={use_coalesce_edits}: step {idx} must restore cached features: {res}"
+                );
+            }
+        }
     }
 
     /// Kept measurements (#39287) a batch lists are measured on the copy that answers it ahead, not
