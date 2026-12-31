@@ -30,6 +30,7 @@ pub mod arc_start;
 pub mod axis_geom;
 pub mod ball_touch;
 pub mod bands;
+pub mod bend_clearance;
 pub mod bend_side;
 pub mod bezier;
 pub mod blend_groups;
