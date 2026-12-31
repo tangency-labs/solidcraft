@@ -3,7 +3,7 @@
 
 use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
-use std::f64::consts::PI;
+use std::f64::consts::{PI, TAU};
 
 use cad_values::{Loop2, Region2, Seg2, Vec2};
 
@@ -610,6 +610,24 @@ fn a_circle_makes_an_exact_ring() {
     close(area(&[cw], 3.0, 0.0), PI * (100.0 - 49.0));
 }
 
+/// A wall that reaches the centre of a circle fills it, wherever the circle starts: the point its area is told by is
+/// the centre itself, which lies in no direction from it (#36512).
+#[test]
+fn a_wall_thicker_than_a_circle_fills_it() {
+    for (center, r, start) in
+        [(Vec2::ZERO, 1.0, 0.0), (Vec2::new(3.0, 5.0), 0.15, 0.0), (Vec2::new(-7.25, 5.0), 2.5, 1.0), (Vec2::new(0.0, 4.0), 0.4, -2.0)]
+    {
+        for sweep in [TAU, -TAU] {
+            let circle = [vec![Seg2::Arc { center, radius: r, start, sweep }]];
+            for inside in [1.05 * r, 1.5 * r, 4.0 * r] {
+                let regions = thin_wall_regions(&circle, inside, 0.0).unwrap_or_else(|e| panic!("{center:?} {r} {start} {sweep} {inside}: {e}"));
+                assert_eq!((regions.len(), regions[0].holes.len()), (1, 0));
+                close(area(&circle, inside, 0.0), PI * r * r);
+            }
+        }
+    }
+}
+
 #[test]
 fn walls_that_cross_or_meet_are_one_region() {
     // Two lines crossing, and four meeting at a point: a plus of four 10 mm arms either way.
@@ -1102,4 +1120,40 @@ fn only_a_closed_chain_alone_is_told_as_a_closed_wall() {
     for (a, (b, _)) in plain.iter().zip(&marked) {
         close(a.area(), b.area());
     }
+}
+
+/// #8649: the boxes a wall's regions close to. A ring in a ring closes the space between them and
+/// leaves its own open; a third ring in there is a box of its own; an open wall inside stands in
+/// the room, one beside goes round nothing.
+#[test]
+fn walls_close_to_boxes_by_what_stands_in_what() {
+    let ring = |r: f64| [0.0, PI].map(|start| vec![Seg2::Arc { center: Vec2::ZERO, radius: r, start, sweep: PI }]);
+    let disk = |r: f64| PI * r * r;
+    let boxes = |curves: &[Vec<Seg2>]| crate::closable_walls(&thin_wall_regions(curves, 1.0, 1.0).unwrap());
+    let areas = |curves: &[Vec<Seg2>]| {
+        let mut all: Vec<(f64, Vec<f64>)> = boxes(curves).iter().map(|w| (w.filled.area(), w.rooms.iter().map(|r| r.area()).collect())).collect();
+        all.sort_by(|a, b| b.0.total_cmp(&a.0));
+        all
+    };
+    let mut curves = ring(30.0).to_vec();
+    curves.extend(ring(20.0));
+    let two = areas(&curves);
+    assert_eq!(two.len(), 1);
+    close(two[0].0, disk(31.0) - disk(19.0));
+    assert_eq!(two[0].1.len(), 1);
+    close(two[0].1[0], disk(29.0) - disk(21.0));
+    curves.extend(ring(10.0));
+    let three = areas(&curves);
+    assert_eq!(three.len(), 2);
+    close(three[1].0, disk(11.0));
+    close(three[1].1[0], disk(9.0));
+    // Two rooms, a wall in one of them and a wall beside.
+    let mut rooms = rectangle();
+    rooms.extend([line([20.0, 0.0], [20.0, 20.0]), line([5.0, 10.0], [15.0, 10.0]), line([60.0, 0.0], [60.0, 20.0])]);
+    let walls = areas(&rooms);
+    assert_eq!(walls.len(), 2);
+    close(walls[0].0, 42.0 * 22.0);
+    close(walls[0].1.iter().sum(), 2.0 * 18.0 * 18.0 - 20.0);
+    close(walls[1].0, 40.0);
+    assert!(walls[1].1.is_empty());
 }

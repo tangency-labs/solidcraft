@@ -3790,7 +3790,6 @@
   "sketch_text.formula": "Börja med = för att bygga orden av parametrar: ='W' + number(Width)",
   "sketch_text.italic": "Kursiv",
   "sketch_text.loading_fonts": "Söker efter installerade teckensnitt…",
-  "sketch_text.no_bold": "Det inbyggda teckensnittet har ingen fet variant: välj ett installerat teckensnitt",
   "sketch_text.on_path": "Texten följer sin bana: kurvan placerar den",
   "sketch_text.path_clear": "Lossa texten från dess kurva",
   "sketch_text.path_hint": "En kurva i skissen som texten följer: klicka här och sedan på kurvan",

@@ -345,7 +345,11 @@ impl crate::Document {
             let owner = self.model_body_component(body);
             let path = if owner == author { author_path.clone() } else { self.first_path(owner) };
             for (face, _) in crate::naming::face_names(body).iter().enumerate().filter(|(_, n)| **n == name) {
-                let Ok(anchor) = self.capture_face_anchor(body, face, &picked, &path, author, &author_path) else { continue };
+                if crate::merged_side_names::target_on_a_line(self, state, body, face).is_err() {
+                    continue;
+                }
+                let Ok(mut anchor) = self.capture_face_anchor(body, face, &picked, &path, author, &author_path) else { continue };
+                Self::hold_to_bend(&mut anchor, state, body, face);
                 let at = anchor.source_to_author(self, author, body).ok().and_then(|m| crate::mat_inverse(&m)).map(|m| crate::apply_point(&m, on.at));
                 let holds = at.is_some_and(|at| body.body.point_lies_on_face(face, at, 1e-6).ok().flatten().is_some());
                 found.push((anchor, holds));
@@ -369,6 +373,13 @@ impl crate::Document {
     pub fn canvas_rolled_back(&self, c: &Canvas) -> bool {
         let (Some(anchor), Some(marker)) = (&c.anchor, self.marker) else { return false };
         self.feature_index(anchor.sketch).is_some_and(|i| i >= marker)
+    }
+
+    /// The names of the canvases that take their size and place from a sketch of this design that
+    /// `next`, the design after a change, no longer has (#24348).
+    pub fn canvases_losing_sketch(&self, next: &crate::Document) -> Vec<String> {
+        let follows_lost = |c: &&Canvas| c.anchor.as_ref().is_some_and(|a| self.feature(a.sketch).is_some() && next.feature(a.sketch).is_none());
+        next.canvases.iter().filter(follows_lost).map(|c| c.name.clone()).collect()
     }
 
     /// The face canvas `c` is placed on (its plane is the face, turned over or not), with the
