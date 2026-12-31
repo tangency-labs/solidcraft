@@ -722,16 +722,20 @@ impl Sloped {
         let Ok(got) = moved(self.with(tools), at, d) else {
             return Ok(false);
         };
-        let want = self.raised(d).with(tools);
-        let [got, want] = [got, want].map(|b| {
-            let faces = b.to_record().unwrap().0.faces.len();
-            (b.volume(1e-10).unwrap(), faces)
-        });
-        if (got.0 - want.0).abs() < 1e-6 * want.0 && got.1 == want.1 {
-            Ok(true)
-        } else {
-            Err(format!("{got:?} against {want:?}"))
-        }
+        same_part(&got, &self.raised(d).with(tools)).map(|()| true)
+    }
+}
+
+/// Whether `got` has the volume and the number of faces of `want`, else both of each.
+fn same_part(got: &Body, want: &Body) -> Result<(), String> {
+    let [got, want] = [got, want].map(|b| {
+        let faces = b.to_record().unwrap().0.faces.len();
+        (b.volume(1e-10).unwrap(), faces)
+    });
+    if (got.0 - want.0).abs() < 1e-6 * want.0 && got.1 == want.1 {
+        Ok(())
+    } else {
+        Err(format!("{got:?} against {want:?}"))
     }
 }
 
@@ -912,6 +916,25 @@ fn a_top_moved_with_the_end_of_a_pin_or_a_hole_takes_the_end_along() {
     }
 }
 
+/// The top moved up together with the side of a thin shelf that then hangs over the hole. The hole is
+/// drilled again after the move, and must not go through the shelf as well.
+#[test]
+fn a_top_moved_with_a_shelf_over_its_hole_does_not_drill_the_shelf() {
+    let (part, d) = (Sloped::PART, 3.0);
+    let (long, wide, top) = (part.long, part.wide, part.top);
+    let with_shelf = |block: Sloped, from: f64| {
+        let post = make_box([long - 2.0, 0.0, top - 1.0], [2.0, wide, 5.4]).unwrap();
+        let shelf = make_box([from, 0.0, top + 3.6], [long - from, wide, 0.8]).unwrap();
+        let b = joined(block.with(&[bore(HOLE, -1.0)]), post, BooleanOp::Union);
+        joined(b, shelf, BooleanOp::Union)
+    };
+    let side = HOLE[0] + HOLE[2] + 0.5;
+    let picks = [[30.0, wide - 0.6, top], [side, 5.0, top + 4.0]];
+    if let Ok(got) = moved_together(with_shelf(part, side), &picks, d) {
+        same_part(&got, &with_shelf(part.raised(d), side - d)).unwrap();
+    }
+}
+
 /// The top moved together with the wall of the pin: the pin gets thinner by as much, or the move is
 /// refused. It is never the pin as it was.
 #[test]
@@ -958,6 +981,201 @@ fn a_top_moved_past_a_hole_with_a_leaning_floor_keeps_the_floor() {
     if let Ok(got) = moved(b, top, -2.725_763) {
         assert_eq!(on_rim(&got), 1);
     }
+}
+
+/// A flight of steps along x, 50 wide.
+#[derive(Clone, Debug)]
+struct Steps {
+    /// Where each tread starts, and where the last one ends.
+    at: Vec<f64>,
+    /// How high each tread is.
+    treads: Vec<f64>,
+}
+
+impl Steps {
+    fn body(&self) -> Body {
+        let mut outline = vec![[0.0, 0.0], [*self.at.last().unwrap(), 0.0]];
+        for (ends, &z) in self.at.windows(2).zip(&self.treads).rev() {
+            // (two treads of one height are one face)
+            if outline.last().is_some_and(|at| (at[1] - z).abs() < 1e-9) {
+                outline.pop();
+            } else {
+                outline.push([ends[1], z]);
+            }
+            outline.push([ends[0], z]);
+        }
+        let side: Vec<Curve> = (0..outline.len())
+            .map(|i| {
+                let [from, to] = [outline[i], outline[(i + 1) % outline.len()]];
+                Curve::Line {
+                    start: [from[0], 0.0, from[1]],
+                    end: [to[0], 0.0, to[1]],
+                }
+            })
+            .collect();
+        let along = [0.0, 1.0, 0.0];
+        stored(&extrude(&side, along, 50.0, 0.0, DraftCorner::default(), true).unwrap())
+    }
+
+    fn with(&self, tool: &(BooleanOp, Body)) -> Body {
+        boolean(self.body(), stored(&tool.1), tool.0)
+            .unwrap()
+            .unwrap()
+    }
+
+    /// The treads `picked` moved by `d` in one go, against the steps made at the new heights, as
+    /// [`Sloped::moved_top`] says it.
+    fn moved(&self, tool: &(BooleanOp, Body), picked: &[usize], d: f64) -> Result<bool, String> {
+        let mut new = self.clone();
+        let mut picks = Vec::new();
+        for &i in picked {
+            picks.push([(self.at[i] + self.at[i + 1]) / 2.0, 0.4, self.treads[i]]);
+            new.treads[i] += d;
+        }
+        let Ok(got) = moved_together(self.with(tool), &picks, d) else {
+            return Ok(false);
+        };
+        same_part(&got, &new.with(tool)).map(|()| true)
+    }
+}
+
+/// A square slot, 12 along the steps and `2 r` across, a six-sided hole and a round one, each through
+/// the steps, and a rib as large as the slot up to z = 40: with its middle at (x, y).
+fn across_a_riser([x, y, r]: [f64; 3]) -> [(&'static str, (BooleanOp, Body)); 4] {
+    let post = |z: f64, h: f64| make_box([x - 6.0, y - r, z], [12.0, 2.0 * r, h]).unwrap();
+    let corner = |i: u32| {
+        let turn = f64::from(i) * PI / 3.0;
+        [x - r * det::sin(turn), y + r * det::cos(turn), -1.0]
+    };
+    let six: Vec<Curve> = (0..6)
+        .map(|i| Curve::Line {
+            start: corner(i),
+            end: corner((i + 1) % 6),
+        })
+        .collect();
+    let up = [0.0, 0.0, 1.0];
+    let six = extrude(&six, up, 90.0, 0.0, DraftCorner::default(), true).unwrap();
+    [
+        ("a slot", (BooleanOp::Subtract, post(-1.0, 90.0))),
+        ("a six-sided hole", (BooleanOp::Subtract, six)),
+        ("a round hole", bore([x, y, r], -1.0)),
+        ("a rib", (BooleanOp::Union, post(2.0, 38.0))),
+    ]
+}
+
+/// Treads moved together by the height of their step, with a hole or a rib across the riser: each
+/// corner of the lower tread lands where the upper tread's was. That is no corner left behind, and
+/// the move is not refused. The same a little short of it.
+#[test]
+fn treads_moved_by_the_height_of_their_step_keep_what_is_across_the_riser() {
+    let flights = [
+        (vec![0.0, 20.0, 40.0], vec![10.0, 15.0]),
+        (vec![0.0, 16.0, 30.0, 46.0], vec![10.0, 15.0, 20.0]),
+    ];
+    let mut failed = Vec::new();
+    for (at, treads) in flights {
+        let steps = Steps { at, treads };
+        let all: Vec<usize> = (0..steps.treads.len()).collect();
+        for (what, tool) in across_a_riser([steps.at[1], 20.0, 5.0]) {
+            for d in [5.0, -5.0, 4.9, -4.9] {
+                let what = format!("{what}, {} treads by {d}", all.len());
+                match steps.moved(&tool, &all, d) {
+                    Ok(true) => {}
+                    Ok(false) => failed.push(format!("{what}: refused")),
+                    Err(e) => failed.push(format!("{what}: {e}")),
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// One of two treads moved level with the other and past it, and a tread moved together with the
+/// floor of a notch across its riser, until the floor is where the tread was.
+#[test]
+fn a_tread_moved_level_with_the_other_or_with_a_notchs_floor_is_the_part_made_there() {
+    type Tool = fn(f64) -> (BooleanOp, Body);
+
+    let steps = Steps {
+        at: vec![0.0, 20.0, 40.0],
+        treads: vec![10.0, 15.0],
+    };
+    let [slot, _, round, _] = across_a_riser([20.0, 20.0, 5.0]);
+    for (what, tool) in [slot, round] {
+        for d in [4.9, 5.0, 6.0] {
+            assert_eq!(steps.moved(&tool, &[0], d), Ok(true), "{what} by {d}");
+        }
+    }
+    let tools: [(&str, Tool); 2] = [
+        ("a notch", |floor| {
+            let tool = make_box([14.0, 15.0, floor], [12.0, 10.0, 60.0]).unwrap();
+            (BooleanOp::Subtract, tool)
+        }),
+        ("a blind hole", |floor| bore([20.0, 20.0, 5.0], floor)),
+    ];
+    for (what, tool) in tools {
+        for d in [3.0, 2.9, -1.5] {
+            let picks = [[30.0, 0.4, 15.0], [21.0, 20.0, 12.0]];
+            let got = moved_together(steps.with(&tool(12.0)), &picks, d)
+                .unwrap_or_else(|e| panic!("{what} by {d}: {e}"));
+            let mut new = steps.clone();
+            new.treads[1] += d;
+            same_part(&got, &new.with(&tool(12.0 + d)))
+                .unwrap_or_else(|e| panic!("{what} by {d}: {e}"));
+        }
+    }
+}
+
+/// Steps of many sizes with a hole or a rib somewhere across the first riser, all their treads moved
+/// together, by the height of a step or less, or only the lowest or the highest one. None may come
+/// out as another part than the steps made at the new heights, and none of those moved together may
+/// be refused: before a corner left behind was looked for, all of them were right.
+#[test]
+fn treads_of_many_flights_moved_are_the_steps_made_there() {
+    // a fixed sequence of numbers in 0..1 (Lehmer's, modulus 2^31 - 1)
+    let mut state: u64 = 45_308;
+    let mut next = move |from: f64, to: f64| {
+        state = state * 48_271 % 2_147_483_647;
+        from + (to - from) * f64::from(u32::try_from(state).unwrap()) / 2_147_483_647.0
+    };
+    let mut failed = Vec::new();
+    for case in 0..36 {
+        let (step, low) = (next(3.0, 6.0), next(9.0, 14.0));
+        let steps = if case % 2 == 0 {
+            Steps {
+                at: vec![0.0, next(14.0, 30.0), 46.0],
+                treads: vec![low, low + step],
+            }
+        } else {
+            Steps {
+                at: vec![0.0, next(14.0, 18.0), next(30.0, 34.0), 46.0],
+                treads: vec![low, low + step, low + 2.0 * step],
+            }
+        };
+        let hole = [
+            steps.at[1] + next(-3.0, 3.0),
+            next(16.0, 34.0),
+            next(3.5, 6.0),
+        ];
+        let (what, tool) = across_a_riser(hole).into_iter().nth(case / 2 % 4).unwrap();
+        let d = match case % 3 {
+            0 => step,
+            1 => -step,
+            _ => next(-0.9, 0.9) * step,
+        };
+        let all: Vec<usize> = (0..steps.treads.len()).collect();
+        let last = all.len() - 1;
+        for picked in [all.as_slice(), &[0], &[last]] {
+            let what = format!("case {case}, {steps:?}, {what} at {hole:?}, {picked:?} by {d}");
+            match steps.moved(&tool, picked, d) {
+                Ok(true) => {}
+                Ok(false) if picked.len() == 1 => {}
+                Ok(false) => failed.push(format!("{what}: refused")),
+                Err(e) => failed.push(format!("{what}: {e}")),
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
 }
 
 /// How deep the plates below are.

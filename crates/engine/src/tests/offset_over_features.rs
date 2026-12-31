@@ -912,3 +912,27 @@ fn a_top_moved_down_past_a_hole_beside_a_slope_leaves_no_fin() {
     let faces = s.world_state().unwrap().body("P").unwrap().body.face_count();
     assert_eq!(faces, 8, "the fin's two walls are gone");
 }
+
+/// #43401: two treads moved up or down together by the height of their step, with a square slot
+/// across the riser. The corners of one tread land where the other's were: the part is right and the
+/// move is not refused.
+///
+/// By hand: 50 wide, 20 of it on each tread, less the slot, 10 by 6 on each tread.
+#[test]
+fn two_treads_moved_by_the_height_of_their_step_keep_the_slot_across_the_riser() {
+    for d in [5.0, -5.0] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"name": "A", "plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}}));
+        let outline = json!([[0, 0], [40, 0], [40, 15], [20, 15], [20, 10], [0, 10]]);
+        run(&mut s, "sketch.line", json!({"points": outline, "closed": true, "infer": false}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "A", "distance": 50, "operation": "new", "body_name": "P"}));
+        run(&mut s, "solid.box", json!({"corner": [15, 14, -1], "length": 10, "width": 12, "height": 80, "operation": "cut", "targets": ["P"]}));
+        run(&mut s, "solid.offset_face", json!({"faces": [[0.4, 10, 10], [0.4, 30, 15]], "distance": d}));
+        let want = (50.0 * 20.0 - 10.0 * 6.0) * ((10.0 + d) + (15.0 + d));
+        let got = volume_of(&mut s, "P");
+        assert!((got - want).abs() < 1e-3, "{got} for {want}");
+        let faces = s.world_state().unwrap().body("P").unwrap().body.face_count();
+        assert_eq!(faces, 13);
+    }
+}
