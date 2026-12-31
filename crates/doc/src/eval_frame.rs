@@ -1320,7 +1320,7 @@ fn ends_brought_back(corner: CornerType, (segments, _, planes, drawn, _): Lines,
     let mut bring = |m: usize, at_start: bool, point: Vec3| {
         let Some((_, a, b)) = segments.get(m) else { return };
         // On its own line exactly, so its direction stays.
-        let to = *a + (*b - *a) * ((point - *a).dot(*b - *a) / (*b - *a).dot(*b - *a));
+        let to = solidcraft_geom::mesh_distance::closest_on_segments(*a, *b, point, point).0;
         if let Some(s) = out.get_mut(m).filter(|_| to.is_finite()) {
             if at_start { s.1 = to } else { s.2 = to }
         }

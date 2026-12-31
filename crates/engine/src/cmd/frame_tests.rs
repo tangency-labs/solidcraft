@@ -2874,16 +2874,17 @@ fn a_tube_ending_inside_another_can_be_flipped_and_older_frames_keep_their_piece
     let f = s.doc.feature(fid).unwrap().clone();
     let found = solidcraft_doc::frame::members_of_bodies(&s.doc, &st, &f, &["S", "L"]).unwrap();
     assert_eq!(found, [Some("short".to_string()), Some("long".to_string())]);
-    // A copy has the same tubes, each found by its line.
-    run(&mut s, "timeline.copy", json!({"features": [fid]}));
-    let pasted = run(&mut s, "timeline.paste", json!({}))["pasted"].clone();
-    let frame = |id: &u64| s.doc.feature(*id).is_some_and(|f| matches!(f.kind, solidcraft_doc::FeatureKind::FrameMember { .. }));
+    // A copy has the same tubes, each found by its line. Without Fit Ends: with it, a copy pasted on its source is
+    // fitted to it, and nothing is left.
+    let (mut c, source) = two_tubes(lines.0, lines.1, true, json!({"corner": "butt", "fit_ends": false}));
+    run(&mut c, "timeline.copy", json!({"features": [source]}));
+    let pasted = run(&mut c, "timeline.paste", json!({}))["pasted"].clone();
+    let frame = |id: &u64| c.doc.feature(*id).is_some_and(|f| matches!(f.kind, solidcraft_doc::FeatureKind::FrameMember { .. }));
     let copy = pasted.as_array().unwrap().iter().filter_map(|p| p["id"].as_u64()).find(frame).unwrap();
-    let (st, f) = (s.model.state(), s.doc.feature(copy).unwrap().clone());
+    let (st, f) = (c.model.state(), c.doc.feature(copy).unwrap().clone());
     let copied: Vec<String> = st.bodies.iter().filter(|b| b.feature == copy).map(|b| b.name.to_string()).collect();
     let copied: Vec<&str> = copied.iter().map(String::as_str).collect();
-    assert_eq!(solidcraft_doc::frame::members_of_bodies(&s.doc, &st, &f, &copied).unwrap(), found);
-    run(&mut s, "timeline.delete", json!({"feature": copy}));
+    assert_eq!(solidcraft_doc::frame::members_of_bodies(&c.doc, &st, &f, &copied).unwrap(), found);
     // Saved and opened again.
     let opened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
     assert!(opened.feature(fid).unwrap().ends_inside_join);
