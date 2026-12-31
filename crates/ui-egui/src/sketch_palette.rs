@@ -487,14 +487,17 @@ fn section_alias(name: &str, title: &str) {
 /// Count the sketch's independent input coordinates and radii before constraints. The solver
 /// stores remaining DOF but no total: fixed/projected inputs are constants, not free variables.
 /// Arc endpoints already supply their radii through coordinates, as in the solver's layout.
-fn unconstrained_total(sketch: &solidcraft_engine::sketch::Sketch) -> usize {
-    let coordinates = sketch.points.iter().filter(|p| !p.fixed && p.link.is_none()).count().saturating_mul(2);
+/// `left_out`: construction geometry that isn't counted ([`crate::sketch_freedom::left_out`]).
+fn unconstrained_total(sketch: &solidcraft_engine::sketch::Sketch, left_out: &solidcraft_engine::sketch::ConstructionParts) -> usize {
+    let coordinates = sketch.points.iter().enumerate().filter(|(i, p)| !p.fixed && p.link.is_none() && !left_out.point(*i)).count().saturating_mul(2);
     let radii = sketch
         .curves
         .iter()
-        .filter(|c| {
+        .enumerate()
+        .filter(|(i, c)| {
             !c.fixed
                 && c.link.is_none()
+                && !left_out.curve(*i)
                 && matches!(c.kind, solidcraft_engine::sketch::CurveKind::Circle { .. } | solidcraft_engine::sketch::CurveKind::Ellipse { .. })
         })
         .count();
@@ -544,6 +547,7 @@ pub(crate) fn shared_presentation(app: &SolveApp) -> Option<crate::panel_runtime
     let world = crate::open_meshing::session_world(&app.session);
     let sketch = world.sketch(active)?;
     let solved = sketch.report.shown_ok();
+    let remaining = crate::sketch_freedom::shown(app, &world, active).unwrap_or_else(|| sketch.report.shown_dof());
     // A default name such as `Sketch1` reads as the browser shows it (`Esquisse1` in French); a
     // name the user gave stays as typed.
     let title = if sketch.name.trim().is_empty() || sketch.name.len() > 256 {
@@ -554,7 +558,7 @@ pub(crate) fn shared_presentation(app: &SolveApp) -> Option<crate::panel_runtime
     Some(crate::panel_runtime::PanelPresentation {
         title,
         icon: "sketch".into(),
-        status: Some(constraint_status(sketch.report.shown_dof(), solved, has_geometry(&sketch.sketch))),
+        status: Some(constraint_status(remaining, solved, has_geometry(&sketch.sketch))),
         attention: !solved,
         actions: Vec::new(),
         menu_heading: None,
@@ -638,9 +642,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         let Some(ss) = st.sketch(active) else { return };
         (
             ss.sketch.view.clone(),
-            ss.report.shown_dof(),
+            crate::sketch_freedom::shown(app, &st, active).unwrap_or_else(|| ss.report.shown_dof()),
             ss.report.shown_ok(),
-            unconstrained_total(&ss.sketch),
+            unconstrained_total(&ss.sketch, &crate::sketch_freedom::left_out(app, &ss.sketch)),
             has_geometry(&ss.sketch),
             ss.ends.open.len(),
             ss.ends.untied.len(),
@@ -686,6 +690,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     // Pick only this sketch (#29459): kept for the next sketch, like the snap modes above.
     let picks_inside = app.preferences.sketch_picks_inside_only;
     let mut picks_inside_clicked = false;
+    // Leave construction geometry out of the degrees of freedom (#28954): kept for the next sketch.
+    let without_construction = crate::sketch_freedom::without_construction(app);
+    let mut without_construction_clicked = false;
     let open_view = app.ui.sketch_open_view;
     let mut chosen_open_view = None;
     let mut linetype = None;
@@ -729,6 +736,8 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut naming_rows = None;
     // Project to Surface's direction (#6994): along this sketch's normal or along that of the
     // sketch each curve is drawn in. A mode of the tool, kept for the next time it runs.
+    // In a 3D sketch nobody chose a plane for, there is only the curves' own sketch to follow.
+    let no_plane = opts.three_d && opts.no_plane_chosen;
     let surface_along = app.tool.as_ref().filter(|t| t.cmd == "sketch.project_to_surface").map(|_| crate::sketch_tools::surface_along_curves());
     let mut chosen_surface_along = None;
     // Project to Surface's Past Edge (#34823): continue a curve that runs past the face's edge
@@ -761,13 +770,13 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut degree_text = app.ui.spline_degree.clone();
     let has_curves = !selected_curves(app).is_empty();
     let selected_types = if has_curves { selected_linetypes(app) } else { std::array::from_fn(|i| mode(app) == i as u8) };
-    // A construction line tool that takes a length has a line type of its own, which the Line
+    // A construction line tool that can draw a segment has a line type of its own, which the Line
     // Type icons show and set while it runs, in place of the drawing line type it does not use
     // (#15066).
     // With the Construction/Normal switch (`construction_line_classic`) they leave the tool alone.
     let tool_line_type = app.tool.as_ref().filter(|t| !has_curves && !t.classic).and_then(|t| {
         let mode = solidcraft_engine::cmd::construction_line_mode(t.cmd)?;
-        crate::sketch_construction::takes_length(mode).then(|| crate::sketch_construction::shown_line_type(t))
+        crate::sketch_construction::has_line_type(mode).then(|| crate::sketch_construction::shown_line_type(t))
     });
     let row_types: [bool; 4] = match tool_line_type {
         Some(kind) => std::array::from_fn(|i| i == usize::from(kind)),
@@ -831,7 +840,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             }
             ui.ctx().data_mut(|d| d.insert_temp(draft_id, draft));
         }
-        if let Some(feature) = app.session.active_sketch.and_then(|id| app.session.doc.feature(id))
+        // A 3D sketch nobody chose a plane for only rests on XY: that plane isn't named here.
+        if !no_plane
+            && let Some(feature) = app.session.active_sketch.and_then(|id| app.session.doc.feature(id))
             && let solidcraft_engine::doc::FeatureKind::Sketch { plane, .. } = &feature.kind
         {
             let value = crate::sketch_attachment_ui::plane_description(&app.session.doc, plane);
@@ -960,17 +971,20 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             crate::ui_kit::section(ui, "feature", "Feature Options", true, |ui| {
                 let options = [tr!(app, "ui.project_surface_along_sketch").to_string(), tr!(app, "ui.project_surface_along_curves").to_string()];
                 let options: Vec<&str> = options.iter().map(String::as_str).collect();
-                let mut selected = usize::from(along_curves);
+                let mut selected = usize::from(along_curves || no_plane);
                 crate::ui_kit::with_row_label_tooltip(ui, tr!(app, "ui.project_surface_direction_tip"), |ui| {
                     crate::ui_kit::row(ui, "ui.direction", |ui| {
                         let segments = crate::ui_kit::Segments {
                             targets: &["sketch_palette:project_surface:along_sketch", "sketch_palette:project_surface:along_curves"],
+                            // (only then: a list here keeps a narrow panel from showing the choice as a dropdown)
+                            enabled: if no_plane { &[false, true] } else { &[] },
                             small: true,
                             // Each label as wide as its text, so neither is cut short.
                             proportional: true,
                             ..Default::default()
                         };
-                        if crate::ui_kit::segmented(ui, &mut selected, &options, segments) {
+                        // A click where there is no choice leaves the one kept for other sketches.
+                        if crate::ui_kit::segmented(ui, &mut selected, &options, segments) && !no_plane {
                             chosen_surface_along = Some(selected == 1);
                         }
                     });
@@ -1090,6 +1104,13 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
                 tr!("ui.palette_picks_inside_sketch"),
                 picks_inside,
                 tr!("ui.palette_picks_inside_sketch_tip"),
+            );
+            without_construction_clicked = crate::ui_kit::checkbox_row_with_help(
+                ui,
+                "dof_without_construction",
+                tr!("ui.palette_dof_without_construction"),
+                without_construction,
+                tr!("ui.palette_dof_without_construction_tip"),
             );
             for &(key, label) in TOGGLES {
                 if !["show_constraints", "show_dimensions", "show_points", "snap"].contains(&key)
@@ -1281,6 +1302,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     if picks_inside_clicked {
         crate::prefs::remember_send_choice(app, |p| p.sketch_picks_inside_only = !picks_inside);
+    }
+    if without_construction_clicked {
+        app.preferences.sketch_dof_without_construction = !without_construction;
     }
     if listed_clicked {
         crate::prefs::remember_send_choice(app, |p| p.shortcut_starts_listed_tool = !listed);
@@ -1610,7 +1634,7 @@ mod tests {
         h.settle();
         let state = h.app.session.world_state().unwrap();
         let sketch = state.sketch(h.app.session.active_sketch.unwrap()).unwrap();
-        assert_eq!(unconstrained_total(&sketch.sketch), 3);
+        assert_eq!(unconstrained_total(&sketch.sketch, &Default::default()), 3);
         assert_eq!(sketch.report.dof, 3);
         assert_eq!(crate::scenario::count_of("sketch_palette:constrained_fraction"), Some(0.0));
         assert_eq!(constrained_fraction(2, 14, true), 1.0 - 2.0 / 14.0);
