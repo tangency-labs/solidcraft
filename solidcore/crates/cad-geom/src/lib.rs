@@ -82,6 +82,7 @@ pub mod helix_mesh;
 pub mod hermite;
 pub mod in_line;
 pub mod interval;
+pub mod isolated;
 pub mod junction;
 pub mod label_place;
 pub mod lay_against;

@@ -5950,11 +5950,11 @@ fn solve_inner(
         let near = Nearby { blocks: &reading, rest: &rest, col: &col };
         let mut nearby = near.determined(sk, &lay, pose, &j, &rest_det, rest_rank, false);
         let locks = if max_abs(&r) < ACCEPT && rest_rank < rest.len() && j.rows > rest_rank && vars.len() <= redundancy::MAX_REDUNDANCY_VARS {
-            Some(redundancy::second_order_locks(sk, &lay, &reading, &rest, &col, pose, &r_rest, &j, &owner_rest, &reduced, rest_rank))
+            Some(redundancy::second_order_locks(sk, &lay, &reading, &rest, &col, pose, &r_rest, &j, &owner_rest, &reduced))
         } else {
             None
         };
-        let locked_rank = locks.as_ref().map_or(0, |l| l.locked_rank);
+        let locked_rank = locks.as_ref().map_or(0, |l| l.rank);
         let comp_rank = pin_flags.iter().filter(|p| **p).count() + rest_rank;
         let effective_comp_rank = comp_rank + locked_rank;
         rank += effective_comp_rank;
@@ -6111,14 +6111,14 @@ fn solve_inner(
             }
         }
         // Upgrade variables locked at second order (never overwriting variables `Nearby` un-determined).
-        if let Some(locks) = locks.as_ref().filter(|l| l.locked_rank > 0) {
+        if let Some(locks) = locks.as_ref().filter(|l| l.rank > 0) {
             let moves = matches!(pin, Pin::Floating(_));
             for (c, &v) in rest.iter().enumerate() {
                 let near_ok = nearby.as_ref().is_none_or(|n| n.determined.get(c).copied().unwrap_or(true));
                 if !rest_det.get(c).copied().unwrap_or(false)
                     && near_ok
                     && !(moves && lay.is_point(v))
-                    && locks.remaining_null.iter().all(|nv| nv.get(c).copied().unwrap_or(0.0).abs() <= 1e-7)
+                    && locks.free.iter().all(|nv| nv.get(c).copied().unwrap_or(0.0).abs() <= 1e-7)
                     && let Some(slot) = det.get_mut(v)
                 {
                     *slot = true;
