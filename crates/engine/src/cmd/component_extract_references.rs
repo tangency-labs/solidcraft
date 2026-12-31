@@ -9,6 +9,7 @@ use serde_json::Value;
 use solidcraft_doc::annotations::{ModelControls, PlaneSource, annotated_face};
 use solidcraft_doc::{Document, Mat, ModelBody, ModelState};
 use solidcraft_sketch::{Link, LinkSource};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use super::{linked_rename, renamed_with};
@@ -39,6 +40,16 @@ pub(in crate::cmd) trait BuiltAnew {
     fn inside(&self, _doc: &Document, _body: &str, _path: &[u64], at: Vec3) -> Vec3 {
         at
     }
+
+    /// Where the body that has the place of `body`, under its name, really is.
+    fn place(&self, _body: &str) -> Option<&Place> {
+        None
+    }
+
+    /// What the world calls the body now that it called `shown`, if that is another name.
+    fn shown(&self, _shown: &str) -> Option<&str> {
+        None
+    }
 }
 
 /// Bodies built anew where they were, with the same shape: as they were, and as the model has them now.
@@ -47,6 +58,29 @@ pub(in crate::cmd) struct InPlace<'a> {
     was: Vec<ModelState>,
     world: &'a ModelState,
     now: Vec<&'a ModelBody>,
+    placed: Option<Placed<'a>>,
+}
+
+/// Where the bodies built anew really are: `now` has each in the place, and under the name, of the body it was.
+pub(in crate::cmd) struct Placed<'a> {
+    /// The design as it was.
+    pub doc: &'a Document,
+    /// By the names the bodies had.
+    pub at: BTreeMap<String, Place>,
+    /// What the world calls a body now, of those it called otherwise before.
+    pub shown: &'a BTreeMap<String, String>,
+}
+
+/// The place of one of them.
+pub(in crate::cmd) struct Place {
+    /// The body's name in the model.
+    pub name: String,
+    /// The placements from the part down to the one that shows it.
+    pub below: Vec<u64>,
+    /// That is the first placement of its component.
+    pub first: bool,
+    /// What takes a point in the frame of the body as it was to the body's own frame.
+    pub onto: Option<Mat>,
 }
 
 impl<'a> InPlace<'a> {
@@ -56,7 +90,12 @@ impl<'a> InPlace<'a> {
             state.bodies.push(b.clone());
             state
         };
-        InPlace { was: was.into_iter().map(alone).collect(), world, now }
+        InPlace { was: was.into_iter().map(alone).collect(), world, now, placed: None }
+    }
+
+    /// The same, with `now` in the places of the bodies as they were.
+    pub(in crate::cmd) fn placed(self, placed: Placed<'a>) -> Self {
+        InPlace { placed: Some(placed), ..self }
     }
 
     /// The body called `body` as it was, with a state that has it alone. A body of this name that another feature
@@ -116,8 +155,19 @@ impl BuiltAnew for InPlace<'_> {
     }
 
     fn inside(&self, doc: &Document, body: &str, path: &[u64], at: Vec3) -> Vec3 {
-        let frame = self.after(body).and_then(|b| doc.body_frame_at(b, path).ok());
+        let frame = match &self.placed {
+            Some(placed) => self.before(body, None).and_then(|(_, was)| placed.doc.body_frame_at(was, path).ok()),
+            None => self.after(body).and_then(|b| doc.body_frame_at(b, path).ok()),
+        };
         frame.map_or(at, |frame| inside(&frame, at))
+    }
+
+    fn place(&self, body: &str) -> Option<&Place> {
+        self.placed.as_ref().and_then(|placed| placed.at.get(body))
+    }
+
+    fn shown(&self, shown: &str) -> Option<&str> {
+        self.placed.as_ref().and_then(|placed| placed.shown.get(shown)).map(String::as_str)
     }
 }
 
@@ -128,13 +178,20 @@ fn inside(frame: &Mat, at: Vec3) -> Vec3 {
 
 /// The face or edge `name` of `body`, which feature `maker` made, placed through `path`: all three as they are now.
 /// `at` is a point of a face in the design; an edge has none.
-fn follow(doc: &Document, anew: &dyn BuiltAnew, (body, maker, name): (&mut String, &mut u64, &mut String), path: &[u64], at: Option<Vec3>) {
+fn follow(doc: &Document, anew: &dyn BuiltAnew, (body, maker, name): (&mut String, &mut u64, &mut String), path: &mut Vec<u64>, at: Option<Vec3>) {
     let renamed = match at {
         Some(at) => anew.face(body, Some(*maker), name, anew.inside(doc, body, path, at)),
         None => anew.edge(body, Some(*maker), name, None),
     };
     if let Some(((holder, made_by), new)) = renamed {
-        (*body, *maker, *name) = (holder, made_by, new);
+        (*maker, *name) = (made_by, new);
+        match anew.place(&holder) {
+            Some(place) => {
+                body.clone_from(&place.name);
+                path.extend(&place.below);
+            }
+            None => *body = holder,
+        }
     }
 }
 
@@ -170,6 +227,10 @@ fn follow_item(anew: &dyn BuiltAnew, item: &mut Value, world: &dyn Fn() -> Optio
         if let Some(o) = item.as_object_mut() {
             o.insert(key.into(), Value::String(alike));
         }
+    } else if let Some(now) = placed.and_then(|placed| anew.shown(&placed.name))
+        && let Some(o) = item.as_object_mut()
+    {
+        o.insert(key.into(), Value::String(now.to_string()));
     }
     let Some(o) = item.as_object_mut() else { return };
     if o.contains_key("made_by") {
@@ -200,6 +261,10 @@ fn placed_alike(world: &ModelState, shown: &str, was: Option<&str>, now: &str) -
 /// from can be on another body now, and its names and its body change together or not at all.
 fn follow_link(anew: &dyn BuiltAnew, link: &mut Link) {
     let (LinkSource::Edge { body, at } | LinkSource::Face { body, at } | LinkSource::Vertex { body, at }) = &mut link.source else { return };
+    // A projection has no placement: it shows the body where the first one does.
+    if anew.place(body).is_some_and(|place| !place.first) {
+        return;
+    }
     let near = *at;
     let face = link.face_name.as_ref().map(|name| anew.face(body, None, name, near));
     let edge = link.edge_name.as_ref().map(|name| anew.edge(body, None, name, Some(near)));
@@ -217,7 +282,11 @@ fn follow_link(anew: &dyn BuiltAnew, link: &mut Link) {
             *kept = Some(new);
         }
     }
-    *body = holder;
+    let place = anew.place(&holder);
+    if let Some(onto) = place.and_then(|place| place.onto.as_ref()) {
+        *at = solidcraft_doc::apply_point(onto, near);
+    }
+    *body = place.map_or(holder, |place| place.name.clone());
 }
 
 /// The named selections and annotations of the design on the faces and edges of the bodies `anew` name them as
@@ -230,16 +299,16 @@ pub(in crate::cmd) fn follow_faces(s: &mut Session, anew: &dyn BuiltAnew) {
     let mut annotations = s.doc.annotations.clone();
     for plane in &mut annotations.planes {
         if let PlaneSource::Face { face, plane, .. } = &mut plane.on {
-            follow(&s.doc, anew, (&mut face.body, &mut face.origin_feature, &mut face.name), &face.path, Some(plane.origin));
+            follow(&s.doc, anew, (&mut face.body, &mut face.origin_feature, &mut face.name), &mut face.path, Some(plane.origin));
         }
         let datums = plane.datums.iter_mut().map(|datum| &mut datum.controls);
         for controls in datums.chain(plane.frames.iter_mut().map(|frame| &mut frame.controls)) {
             match controls {
                 ModelControls::Face { face, at } => {
-                    follow(&s.doc, anew, (&mut face.body, &mut face.origin_feature, &mut face.name), &face.path, Some(*at));
+                    follow(&s.doc, anew, (&mut face.body, &mut face.origin_feature, &mut face.name), &mut face.path, Some(*at));
                 }
                 ModelControls::Edge { edge, .. } => {
-                    follow(&s.doc, anew, (&mut edge.body, &mut edge.origin_feature, &mut edge.name), &edge.path, None);
+                    follow(&s.doc, anew, (&mut edge.body, &mut edge.origin_feature, &mut edge.name), &mut edge.path, None);
                 }
                 ModelControls::Dimension { .. } => {}
             }

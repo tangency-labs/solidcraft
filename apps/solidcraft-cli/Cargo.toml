@@ -39,7 +39,7 @@ raytrace-cpu = ["solidcraft-engine/raytrace-cpu"]
 kernel-probe = ["dep:solidcraft-kernel-probe"]
 # The scx kernel (crates/kernel-scx) compiled in, chosen with SOLIDCRAFT_KERNEL=scx: work in
 # progress (#42580), never in a release build.
-kernel-scx = ["dep:solidcraft-kernel-scx"]
+kernel-scx = ["dep:solidcraft-kernel-scx", "solidcraft-kernel-scx/scx"]
 # The loopback kernel compiled in, chosen with SOLIDCRAFT_KERNEL=loopback (`cargo xtask
 # kernel-cases --kernel loopback --cli <a build with this>`, the naming corpus on the loopback):
 # for measurement only, never in a release build. `--features solidcraft-kernel/backend-loopback`

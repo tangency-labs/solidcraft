@@ -76,6 +76,11 @@ pub struct SphereRimPlan {
     pub rims: Vec<SphereRim>,
     /// Faces of `b` that must remain untouched (neither modified nor dropped) by the rim cuts.
     pub protected_faces: Vec<FaceId>,
+    /// Whether any picked rim actually touches another flat's rim (or was opened by an earlier
+    /// round on a touching rim), rather than only coming close enough for its round rail to
+    /// reach a separate flat. When `false`, the caller steps aside on refusal so the standard
+    /// fillet path handles unrelated features such as a hole in the flat.
+    pub rims_touch: bool,
 }
 
 /// Convex sphere extracted from a face: material lies inside `|p - center| <= radius`.
@@ -870,6 +875,7 @@ pub fn plan(
     //    face of `sphere`. Every picked rim must also never overlap another plane of `sphere`
     //    (intersecting planes) and any open rim must close across earlier round faces only.
     let mut activated = false;
+    let mut rims_touch = false;
     let mut allowed_faces: BTreeSet<FaceId> = BTreeSet::new();
     allowed_faces.extend(sphere_faces.iter().copied());
     allowed_faces.extend(round_faces.iter().copied());
@@ -924,6 +930,7 @@ pub fn plan(
             }
             if saw_round_gap {
                 activated = true;
+                rims_touch = true;
             }
         }
 
@@ -946,8 +953,11 @@ pub fn plan(
             if circle_max > other_pd.height + touch_tol {
                 return Ok(None);
             }
-            if circle_max >= other_pd.height - touch_tol || rail_max >= other_pd.height - touch_tol
-            {
+            if circle_max >= other_pd.height - touch_tol {
+                activated = true;
+                rims_touch = true;
+                allowed_faces.extend(other_faces.iter().copied());
+            } else if rail_max >= other_pd.height - touch_tol {
                 activated = true;
                 allowed_faces.extend(other_faces.iter().copied());
             }
@@ -1007,6 +1017,7 @@ pub fn plan(
     Ok(Some(SphereRimPlan {
         rims,
         protected_faces,
+        rims_touch,
     }))
 }
 

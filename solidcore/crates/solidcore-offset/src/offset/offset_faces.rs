@@ -147,6 +147,7 @@ use crate::blend::feature_executive::{
 };
 use crate::blend::fillet_executive::p1::is_radius_supported;
 use crate::blend::fillet_executive::session::FilletSession;
+use crate::blend::fillet_executive::supported::SUPPORTED_TOLERANCES;
 use crate::blend::fillet_geom::p1::FilletErrorType;
 use crate::blend::fillet_removal::ring::RingFilletRemoval;
 use crate::blend::fillet_removal::{CylinderEnd, FilletRemoval};
@@ -202,16 +203,19 @@ use crate::topology::brep::p5::{
 };
 use crate::topology::brep::seam_turn::{join_across_seam, seam_split};
 use crate::topology::brep::validation::assert_valid;
-use crate::topology::edgeuse::p1::primary_edgeuse;
+use crate::topology::edgeuse::p1::{edge_is_lamina, primary_edgeuse};
 use crate::topology::edgeuse::p3::normalized_evaluate;
 use crate::topology::proto_topology::p1::CopyBrepMap;
 use crate::topology::{edge, vertex, Brep, EdgeId, EdgeuseId, FaceId, FaceuseId, VertexId};
+
+use self::sheet_shape::SheetShape;
 
 mod cut_rounds;
 mod edge_rests;
 mod holes;
 pub mod lumps;
 mod pockets;
+pub mod sheet_shape;
 mod slide;
 mod split_rounds;
 mod through_holes;
@@ -503,6 +507,10 @@ fn face_across(b: &Brep, e: EdgeId, f: FaceId) -> Result<Option<FaceId>> {
         _ => None,
     })
 }
+
+/// Why [`OffsetFacesExecutive::take_off`] refuses a surface body's blend before the move.
+const BLEND_AT_FREE_EDGE: &str = "a round on a moved face ends at a free edge of the surface \
+                                  body; delete the round, move the face, then add the round again";
 
 /// `GetEdges` of a face.
 fn face_edges(b: &Brep, f: FaceId) -> Result<Vec<EdgeId>> {
@@ -1342,6 +1350,9 @@ pub struct OffsetFacesExecutive {
     /// (not in the fork, tangency-labs/solidcraft#37278) What becomes of the rounds only the trim
     /// tells of.
     trimmed: TrimmedRounds,
+    /// (not in the fork, tangency-labs/solidcraft#38616) Whether [`Self::offset_faces`] was given
+    /// a surface body: taking a blend off leaves no solid because there was none.
+    sheet: bool,
     /// (not in the fork, tangency-labs/solidcraft#39443) Whether a try at the move left a boss's
     /// foot hanging over an edge ([`hanging_feet`]).
     hung_over: bool,
@@ -4108,6 +4119,28 @@ fn rises_from(
     Ok((on - at).dot(out) > 0.0)
 }
 
+/// An outer round whose inside corner a shell left sharp: the wall takes all of its radius but
+/// a rest too small for a fillet ([`is_radius_supported`], solidcraft#30027).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SharpInside {
+    /// A point of the outer round, inside its face; `None` where none was found.
+    pub at: Option<crate::math::Point3>,
+    /// The radius left for the inside round: the outer round's less the wall.
+    pub radius: f64,
+    /// The least radius a fillet builds on the body.
+    pub least: f64,
+}
+
+/// What [`sharpen_inside_rounds`] did to the cavity's source.
+#[derive(Debug, Default)]
+pub(super) struct Sharpened {
+    /// Whether it took any round off, so that the source is not the body any more.
+    pub(super) changed: bool,
+    /// The rounds taken off though some radius was left for them inside. Not those the wall
+    /// takes whole: their inside corner is sharp in any shell.
+    pub(super) corners: Vec<SharpInside>,
+}
+
 /// On the private source of an open shell, take off convex rounds whose two walls
 /// move inward together and leave a positive radius too small for a fillet (#30027).
 /// Also remove an entire collapsed rim when it rides onto another collapsing round:
@@ -4118,9 +4151,9 @@ pub(super) fn sharpen_inside_rounds(
     b: &mut Brep,
     open: &[FaceId],
     wall: f64,
-) -> Result<bool> {
+) -> Result<Sharpened> {
     if open.is_empty() {
-        return Ok(false);
+        return Ok(Sharpened::default());
     }
     let faces = crate::topology::brep::p1::faces(b, None)?;
     let collapsed_rim = collapsed_round_rim(k, b, &faces, open, wall)?;
@@ -4141,15 +4174,24 @@ pub(super) fn sharpen_inside_rounds(
     } else {
         faces
     };
+    let only_rim = Sharpened {
+        changed: removed_rim,
+        corners: Vec::new(),
+    };
     let mut rounds = Vec::new();
+    let mut radii = Vec::new();
     for f in faces {
         k.check_cancelled(OP)?;
-        if !open.contains(&f) && inside_round_supports(k, b, f, open, wall, false)?.is_some() {
+        if open.contains(&f) {
+            continue;
+        }
+        if let Some(section) = inside_round_supports(k, b, f, open, wall, false)? {
             rounds.push(f);
+            radii.push((f, section.radius));
         }
     }
     if rounds.is_empty() {
-        return Ok(removed_rim);
+        return Ok(only_rim);
     }
     // Only the faces bordering the whole selection need to grow. A section at
     // the end of another section goes away with it.
@@ -4167,23 +4209,76 @@ pub(super) fn sharpen_inside_rounds(
                 continue;
             }
             let Some(s) = crate::topology::face::p2::surface(b, other)? else {
-                return Ok(removed_rim);
+                return Ok(only_rim);
             };
             if !grows_exactly(s)? {
-                return Ok(removed_rim);
+                return Ok(only_rim);
             }
         }
         // The chain edit joins opposite ends of four-sided sections. A lone
         // ring has no joins and uses the ordinary ring edit instead.
         if joins > 0 && (edges.len() != 4 || joins > 2) {
-            return Ok(removed_rim);
+            return Ok(only_rim);
         }
     }
 
+    // the points are read off the rounds before they go
+    let corners = sharp_corners(k, b, &radii, wall)?;
     // At a smooth corner all four edges of a section can be tangent. Remove
     // adjoining sections together so the chain identifies each section's ends.
     remove_cavity_rounds(k, b, open, &rounds)?;
-    Ok(true)
+    Ok(Sharpened {
+        changed: true,
+        corners,
+    })
+}
+
+/// The [`SharpInside`] of each of `rounds` (a face of `b` and its radius) under a wall of `wall`.
+/// A radius that differs from the wall by no more than the rounding of the two numbers
+/// ([`EFF_ZERO`](crate::math::EFF_ZERO) of it: 0.1 + 0.2 beside 0.3) is the wall's own, and leaves
+/// none.
+///
+/// The points only say where: finding them spends none of the shell's work budget, and one that
+/// is not found is left out. They are read off a copy, as the classifications may make UV trims
+/// on the body they read and the cavity is made from `b`.
+///
+/// # Errors
+/// A cancellation.
+fn sharp_corners(
+    k: &Kernel,
+    b: &Brep,
+    rounds: &[(FaceId, f64)],
+    wall: f64,
+) -> Result<Vec<SharpInside>> {
+    fn found<T>(r: Result<T>) -> Result<Option<T>> {
+        match r {
+            Err(e) if e.is_cancelled() => Err(e),
+            r => Ok(r.ok()),
+        }
+    }
+
+    let left: Vec<_> = rounds
+        .iter()
+        .map(|&(f, outer)| (f, outer, outer - wall))
+        .filter(|&(_, outer, radius)| radius > crate::math::EFF_ZERO * outer)
+        .collect();
+    if left.is_empty() {
+        return Ok(Vec::new());
+    }
+    let least = SUPPORTED_TOLERANCES * b.tolerance();
+    k.with_diagnostic_query(|k| {
+        let mut probe = found(b.clone_standing_for_self_keeping_definitions())?;
+        let mut corners = Vec::new();
+        for (f, _, radius) in left {
+            k.check_cancelled(OP)?;
+            let at = match &mut probe {
+                Some(probe) => found(super::wall_room::point_inside(k, probe, f))?.flatten(),
+                None => None,
+            };
+            corners.push(SharpInside { at, radius, least });
+        }
+        Ok(corners)
+    })
 }
 
 fn remove_cavity_rounds(
@@ -4313,6 +4408,8 @@ fn collapsed_round_rim(
 struct InsideRound {
     supports: [FaceId; 2],
     rails: [EdgeId; 2],
+    /// The outer round's radius.
+    radius: f64,
 }
 
 /// Recognition only nominates the rails. Prove the contacts on the actual
@@ -4518,6 +4615,7 @@ fn inside_round_supports(
     Ok(Some(InsideRound {
         supports: [a, z],
         rails: [*first, *last],
+        radius,
     }))
 }
 
@@ -5085,6 +5183,9 @@ impl OffsetFacesExecutive {
     /// `distance` in one local operation.
     fn move_by(&mut self, k: &mut Kernel, b: &mut Brep, distance: f64, tol: f64) -> Result<()> {
         let moved = marked_moved(b)?;
+        if local_operation::contract_offset_cone(k, b, &moved, distance)?.is_some() {
+            return Ok(());
+        }
         let make = OffsetGeometryCreation::new(distance.abs(), tol);
         if self.try_prepared_screw_offset(k, b, &moved, distance, tol)? {
             return Ok(());
@@ -6164,7 +6265,8 @@ impl OffsetFacesExecutive {
     /// [`OffsetFacesRefusal::Unsupported`] for a blend that could not be taken off (and
     /// for a mitred group that could not come off, that left no valid solid or that lost
     /// the edges it rounded); `SM_ERR` with
-    /// [`OffsetFacesRefusal::Unsupported`] when the removals leave no closed solid; those
+    /// [`OffsetFacesRefusal::Unsupported`] when the removals leave no closed solid, and, before
+    /// any comes off, for a blend with an edge that is free ([`BLEND_AT_FREE_EDGE`]); those
     /// of the topology queries and marks.
     #[allow(clippy::too_many_lines)] // one fork routine
     pub fn take_off(
@@ -6173,6 +6275,21 @@ impl OffsetFacesExecutive {
         b: &mut Brep,
         blends: &mut [Followed],
     ) -> Result<()> {
+        // (not in the fork, solidcraft#38616) both removals close the gap a blend leaves against
+        // the faces past its ends, and at a free edge there is none
+        if self.sheet {
+            for blend in blends.iter().filter_map(|x| x.blend) {
+                for e in face_edges(b, blend)? {
+                    if edge_is_lamina(b, e)? {
+                        return Err(self.refuse(
+                            OffsetFacesRefusal::Unsupported,
+                            BLEND_AT_FREE_EDGE,
+                            None,
+                        ));
+                    }
+                }
+            }
+        }
         // (not in the fork, tangency-labs/solidcraft#39065) where the cylinders they roll on end,
         // read first: a removal that fails can leave them wider
         let ends = blends
@@ -6489,7 +6606,7 @@ impl OffsetFacesExecutive {
                 };
                 assert_valid(k, b, None, 2, true, &keys)?
             };
-            if !valid || !crate::topology::brep::p2::is_manifold_solid(b)? {
+            if !valid || self.solid_lost(b)? {
                 return Err(self.refuse(
                     OffsetFacesRefusal::Unsupported,
                     &format!("{what} came off leaving no valid solid"),
@@ -6594,7 +6711,7 @@ impl OffsetFacesExecutive {
                 )
             });
         }
-        if !blends.is_empty() && !crate::topology::brep::p2::is_manifold_solid(b)? {
+        if !blends.is_empty() && self.solid_lost(b)? {
             return Err(self.refuse(
                 OffsetFacesRefusal::Unsupported,
                 "taking the blends off the moved faces left no closed solid",
@@ -6602,6 +6719,17 @@ impl OffsetFacesExecutive {
             ));
         }
         Ok(())
+    }
+
+    /// Not in the fork (solidcraft#38616): whether `b`, its blends taken off, is no solid though the
+    /// body given was one. A surface body is never one, and its caller holds what the move made to
+    /// the shape it had ([`SheetShape::kept_by`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology queries.
+    fn solid_lost(&self, b: &Brep) -> Result<bool> {
+        Ok(!self.sheet && !crate::topology::brep::p2::is_manifold_solid(b)?)
     }
 
     /// `OffsetFaces(crFaces, dDistance)`: moves `faces` of `b` `distance` along their
@@ -6632,6 +6760,8 @@ impl OffsetFacesExecutive {
                 distance,
             }));
         }
+        self.sheet =
+            !crate::topology::brep::p2::is_manifold_solid(b)? && SheetShape::of(b)?.is_open();
         // (SmTemporaryChangeValue on m_bEditingEnabled)
         let editing = b.editing_enabled();
         b.set_editing_enabled(true);
@@ -6688,6 +6818,7 @@ impl OffsetFacesExecutive {
         self.reason.clear();
         self.followed = 0;
         self.inward = false;
+        self.sheet = false;
         self.trimmed = TrimmedRounds::Follow;
         if faces.is_empty() || faces.len() != surfaces.len() {
             return Err(Failure::new(

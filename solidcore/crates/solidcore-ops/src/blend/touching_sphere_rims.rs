@@ -164,9 +164,14 @@ pub(super) fn round_touching_sphere_rims(
             .iter()
             .filter_map(|f| b.face_list().iter().position(|n| n == f))
             .collect();
-        Ok(Ok(Some((rim_plan.rims, protected_indices, expect))))
+        Ok(Ok(Some((
+            rim_plan.rims,
+            protected_indices,
+            rim_plan.rims_touch,
+            expect,
+        ))))
     });
-    let Some((rims, protected_indices, expect)) = planned?? else {
+    let Some((rims, protected_indices, rims_touch, expect)) = planned?? else {
         return Ok(None);
     };
 
@@ -215,6 +220,12 @@ pub(super) fn round_touching_sphere_rims(
             at: Some(xyz(rim.plane_contact)),
         }
     };
+    let refuse_or_yield = |rim: &SphereRim, reason: &str, cause: Option<&Error>| {
+        if !rims_touch {
+            return Ok(None);
+        }
+        Err(not_built(rim, reason, cause))
+    };
     let Some(first_rim) = rims.first() else {
         return Ok(None);
     };
@@ -224,43 +235,43 @@ pub(super) fn round_touching_sphere_rims(
             Ok(r) => r,
             Err(e) if stop(&e) => return Err(e),
             Err(e) => {
-                return Err(not_built(
+                return refuse_or_yield(
                     rim,
                     "a touching circular rim on the sphere could not be revolved",
                     Some(&e),
-                ));
+                );
             }
         };
         let next = match boolean(out, revolved, BooleanOp::Intersect) {
             Ok(Some(b)) => b,
             Ok(None) => {
-                return Err(not_built(
+                return refuse_or_yield(
                     rim,
                     "rounding a touching circular rim left no material on the sphere",
                     None,
-                ));
+                );
             }
             Err(e) if stop(&e) => return Err(e),
             Err(e) => {
-                return Err(not_built(
+                return refuse_or_yield(
                     rim,
                     "rounding a touching circular rim on the sphere failed to intersect",
                     Some(&e),
-                ));
+                );
             }
         };
         out = next;
     }
 
     if solids_and_shells(&out)? != before_topology {
-        return Err(not_built(
+        return refuse_or_yield(
             first_rim,
             "rounding the touching circular rims changed the body's shells",
             None,
-        ));
+        );
     }
 
-    let made = with_body("touching_sphere_rims", &out, |k, b| {
+    let made = match with_body("touching_sphere_rims", &out, |k, b| {
         let face_list = b.face_list().to_vec();
         let made_faces: BTreeSet<FaceId> = face_list
             .iter()
@@ -365,14 +376,19 @@ pub(super) fn round_touching_sphere_rims(
         }
         strip_marks(b)?;
         Ok(Ok::<_, Error>(made))
-    })??;
+    })? {
+        Ok(made) => made,
+        Err(e) if stop(&e) => return Err(e),
+        Err(_) if !rims_touch => return Ok(None),
+        Err(e) => return Err(e),
+    };
 
     if made.is_empty() {
-        return Err(not_built(
+        return refuse_or_yield(
             first_rim,
             "rounding the touching circular rims produced no fillet face",
             None,
-        ));
+        );
     }
 
     if !body.take_from_unchanged(&out, seen) {
