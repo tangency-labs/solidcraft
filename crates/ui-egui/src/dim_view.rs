@@ -253,6 +253,7 @@ enum Reference {
     Named(String),
     /// A driven dimension of the sketch being edited that has no name yet (its constraint id):
     /// a prompt asks for one, the dimension gets it (`sketch.toggle_driven`), then it goes in.
+    /// With the Dimension tool's Auto-name driven dimensions on, it gets one unasked.
     Unnamed(String),
 }
 
@@ -502,9 +503,14 @@ pub(crate) fn reversed_taper(k: &ConstraintKind, ratio: Option<&str>) -> Option<
 /// is drawn as a radius, as before, instead of to its minor axis end. `text` is the stored text
 /// position: an angle's arc goes in the sector of its value that the text sits in.
 pub(crate) fn shown_frame(half_axes: bool, sk: &solidcraft_engine::sketch::Sketch, k: &ConstraintKind, text: Option<Vec2>) -> Option<DimFrame> {
-    match dim_frame_at(sk, k, text)? {
-        DimFrame::HalfAxis { center, len, .. } if !half_axes => Some(DimFrame::Radial { center, radius: len, diameter: false, arc: None }),
-        frame => Some(frame),
+    dim_frame_at(sk, k, text).map(|frame| frame_as_drawn(half_axes, frame))
+}
+
+/// `frame` as [`shown_frame`] draws it.
+fn frame_as_drawn(half_axes: bool, frame: DimFrame) -> DimFrame {
+    match frame {
+        DimFrame::HalfAxis { center, len, .. } if !half_axes => DimFrame::Radial { center, radius: len, diameter: false, arc: None },
+        frame => frame,
     }
 }
 
@@ -561,6 +567,9 @@ pub fn begin_dimension(app: &mut SolveApp, entities: Vec<String>, at: Vec2, orie
                 clicked_on_the_previewed_side(&frame, clicked, pointer)
             }
         };
+        if let Some(kind) = draft.kind(&param) {
+            middle_spot_follows_click(app, &param, &draft, &kind, at);
+        }
         if draft.kind(&param).is_some_and(|kind| auto_spot_is_for(&param, &kind, |stored, pointer| in_clicked_sector(&kind, stored, pointer))) {
             apply_auto_spot(&param, &mut params, |k| unsolved_frame(app, k));
         }
@@ -573,19 +582,132 @@ pub fn begin_dimension(app: &mut SolveApp, entities: Vec<String>, at: Vec2, orie
         previous_axis(draft.sketch, &draft.entities, &mut params);
         ellipse_as_before(draft.half_axes, &mut params);
         with_far(&draft.far, &mut params);
+        if let Some(name) = name_prompt::automatic(app, draft.kind(&param).as_ref()) {
+            params["name"] = json!(name);
+        }
         AXIS.with(|axis| *axis.borrow_mut() = None);
         PICKED_AT.with(|picked| picked.borrow_mut().clear());
         let on_text = draft.entities.iter().any(|entity| is_text_entity(app, draft.sketch, entity));
-        app.run("sketch.dimension", params)?;
+        let added = app.run("sketch.dimension", params)?;
         if on_text {
             app.set_status(tr!("sketch.dimension_added_driven_text"), false);
         } else {
             app.set_status(tr!("sketch.dimension_added_driven"), false);
+            if let Some(id) = added["created"]["dimensions"].get(0).and_then(|id| id.as_str()) {
+                app.notice_frame.driving = DrivingOffer::for_placement(app, id.to_owned());
+            }
         }
         return Ok(());
     }
     open_draft(param, expr, draft);
     Ok(())
+}
+
+/// The new reference can take over from one dimension, while this placement notice
+/// and the sketch that produced it are still current.
+pub(crate) struct DrivingOffer {
+    status: u64,
+    session: u64,
+    revision: u64,
+    sketch: u64,
+    new: String,
+    old: String,
+    pub(crate) name: String,
+}
+
+impl DrivingOffer {
+    fn for_placement(app: &SolveApp, new: String) -> Option<Self> {
+        use solidcraft_engine::{
+            doc::{ParamUser, expr},
+            sketch::{CONSISTENT, determined_by},
+        };
+
+        let session = &app.session;
+        let sketch = crate::sketch_view::active_sketch(app)?;
+        let state = crate::open_meshing::session_world(session);
+        let mut sk = state.sketch(sketch)?.sketch.clone();
+        // The solver omits reference dimensions. Include just this one to ask which
+        // equations already hold it, without changing the design.
+        let index = sk.constraints.iter().position(|c| c.id == new && c.driven)?;
+        let placed = sk.constraints.get_mut(index)?;
+        placed.driven = false;
+        let measure = placed.kind.name();
+        let value = placed.kind.value()?;
+        let mut drivers = determined_by(&sk, index).into_iter().filter_map(|i| sk.constraints.get(i)).filter(|c| !c.driven && c.kind.is_dimension());
+        let old = drivers.next()?;
+        let difference = (old.kind.value()? - value).abs();
+        if drivers.next().is_some() || old.kind.name() != measure || !difference.is_finite() || difference > CONSISTENT {
+            return None;
+        }
+        // Turning a value into a measurement must not discard a formula or break
+        // another use of its parameter, including a configuration that sets it.
+        let name = old.param.as_ref()?;
+        let param = session.doc.param(name)?;
+        if !param.model
+            || !param.comment.is_empty()
+            || !expr::is_literal(&param.expr)
+            || session
+                .doc
+                .param_users(name)
+                .iter()
+                .any(|user| !matches!(user, ParamUser::Dimension { feature, constraint, .. } if *feature == sketch && constraint == &old.id))
+        {
+            return None;
+        }
+        let offer = Self {
+            status: app.notice_frame.status_revision,
+            session: session.uid,
+            revision: session.revision,
+            sketch,
+            new,
+            old: old.id.clone(),
+            name: name.clone(),
+        };
+        // Another constraint or a closed group may still hold the dimension.
+        let mut scratch = session.scratch();
+        for params in offer.toggles() {
+            scratch.execute("sketch.toggle_driven", &params).ok()?;
+        }
+        Some(offer)
+    }
+
+    fn toggles(&self) -> [serde_json::Value; 2] {
+        [json!({"constraint": self.old, "driven": true, "name": self.name}), json!({"constraint": self.new, "driven": false})]
+    }
+
+    pub(crate) fn current(app: &SolveApp) -> Option<&Self> {
+        app.notice_frame.driving.as_ref().filter(|o| {
+            app.status.is_some()
+                && app.notice_frame.status_revision == o.status
+                && app.session.uid == o.session
+                && app.session.revision == o.revision
+                && crate::sketch_view::active_sketch(app) == Some(o.sketch)
+                && app.session.history_part().is_none()
+                && app.tool.as_ref().map_or_else(|| !editing(), |tool| tool_reaches_existing(app, tool))
+        })
+    }
+
+    pub(crate) fn accept(app: &mut SolveApp) -> Result<(), String> {
+        let Some(offer) = Self::current(app) else { return Ok(()) };
+        let toggles = offer.toggles();
+        let new = offer.new.clone();
+        let sketch = offer.sketch;
+        app.status = None;
+        let start = crate::undo_merge::GestureStart::of(&app.session.undo);
+        let checkpoint = app.run("edit.checkpoint", json!({"internal":true}))?["checkpoint"].clone();
+        for params in toggles {
+            if let Err(error) = app.run("sketch.toggle_driven", params) {
+                app.run("edit.restore_checkpoint", json!({"checkpoint":checkpoint}))?;
+                return Err(error);
+            }
+        }
+        app.run("edit.restore_checkpoint", json!({"checkpoint":checkpoint, "forget":true}))?;
+        start.fold(&mut app.session.undo);
+        if let Some(param) = app.session.doc.sketch(sketch).ok().and_then(|sk| sk.constraints.iter().find(|c| c.id == new)?.param.as_deref()) {
+            edit_param(app, param);
+        }
+        Ok(())
+    }
 }
 
 fn open_draft(param: String, expr: String, draft: DimensionDraft) {
@@ -1275,7 +1397,7 @@ pub(crate) fn supports_orientation(app: &SolveApp, tool: &crate::tools::Tool) ->
     };
     let is_axis_or_model_edge = |pick: &str| {
         matches!(pick, "x" | "y")
-            || serde_json::from_str::<serde_json::Value>(pick).ok().is_some_and(|v| v.get("axis").is_some() || v.get("edge").is_some())
+            || serde_json::from_str::<serde_json::Value>(pick).ok().is_some_and(|v| ["axis", "edge", "plane"].iter().any(|key| v.get(*key).is_some()))
     };
     match tool.picks.as_slice() {
         [one] => is_point(one) || is_line(one) || is_axis_or_model_edge(one),
@@ -2046,6 +2168,36 @@ pub(crate) fn set_auto_place(on: bool) {
     if !on {
         AUTO_SPOT.with(|s| *s.borrow_mut() = None);
     }
+}
+
+/// Whether the Dimension tool chooses where the value being placed goes, rather than the pointer
+/// alone: Automatic placement (#29994), or the option that keeps new values in the middle (#26661).
+fn places_value(app: &SolveApp) -> bool {
+    (auto_place() || app.preferences.dimension_values_centred) && app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension)
+}
+
+/// Moves the spot kept for `key` to where a click at `at` puts it when only the middle is chosen
+/// for the dimension (#26661): at the click's distance, which the preview may not have caught up
+/// with. The middle is that of the dimension as `draft`'s preview draws it: an ellipse's radius
+/// has none with Draw ellipses with their axes off. One between midpoints, which the design does
+/// not hold yet, is read from the preview.
+fn middle_spot_follows_click(app: &SolveApp, key: &str, draft: &DimensionDraft, kind: &ConstraintKind, at: Vec2) {
+    if auto_place() || !app.preferences.dimension_values_centred {
+        return;
+    }
+    let previewed = || solidcraft_engine::sketch::dim_frame(&draft.preview.sketch(draft.sketch)?.sketch, kind);
+    let Some(frame) = unsolved_frame(app, kind).or_else(previewed) else { return };
+    let frame = frame_as_drawn(draft.half_axes, frame);
+    let clicked = solidcraft_engine::sketch::encode_text(&frame, at);
+    let frame = unsolved_sector(app, kind, clicked).unwrap_or(frame);
+    let spot = auto_place::in_the_middle(&frame, clicked);
+    AUTO_SPOT.with(|s| {
+        if let Some(kept) = s.borrow_mut().as_mut().filter(|(k, _, shown, ..)| k == key && shown == kind) {
+            kept.1 = spot;
+            kept.4 = solidcraft_engine::sketch::decode_text(&frame, spot);
+            kept.5 = clicked;
+        }
+    });
 }
 
 /// The sector an angle between two lines measures for the pointer's text spot `pointer`
@@ -2944,7 +3096,8 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
         // on the pointer's side, against everything drawn before it (it is drawn last), and
         // that spot is what Enter or the check adds.
         // Only the Dimension tool's draft: a quick-size tap's draft keeps its usual spot.
-        if is_draft && pointer_here && auto_place() && app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension) {
+        if is_draft && pointer_here && places_value(app) {
+            let centred = app.preferences.dimension_values_centred;
             let others: Vec<([Pos2; 2], bool)> = drawn
                 .iter()
                 .flat_map(|d: &Drawn| d.segs.iter().enumerate().map(|(i, s)| (*s, i < d.extension_segs)).chain(d.marks.iter().map(|s| (*s, false))))
@@ -2966,7 +3119,14 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
                     && keeps_half_axis_end(sk, &c.kind, solidcraft_engine::sketch::decode_text(&frame, s))
                     && keeps_sector(&c.kind, sector, s)
             };
-            let spot = auto_place::choose(&frame, pointer, px, half, reach, size, &to, &same, &scene);
+            let automatic = if auto_place() {
+                let same = |s: Vec2| (!centred || auto_place::is_in_the_middle(&frame, s)) && same(s);
+                auto_place::choose(&frame, pointer, px, half, reach, size, &to, &same, &scene)
+            } else {
+                None
+            };
+            // The middle at the pointer's distance (#26661), also when no automatic spot is clear.
+            let spot = automatic.or_else(|| centred.then(|| auto_place::in_the_middle(&frame, pointer)).filter(|s| same(*s)));
             if let Some(spot) = spot {
                 text = Some(spot);
             }
@@ -2980,7 +3140,7 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
                 *s.borrow_mut() =
                     key.zip(spot).map(|(k, spot)| (k, spot, c.kind.clone(), measured, solidcraft_engine::sketch::decode_text(&frame, spot), pointer))
             });
-        } else if is_draft && auto_place() && app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension) {
+        } else if is_draft && places_value(app) {
             // The pointer is over a panel or in another view: the spot chosen in the view the
             // pointer left is still what Enter adds, so it is what this draft shows (#29997
             // review).
@@ -3373,6 +3533,9 @@ fn flush_pending(app: &mut SolveApp, ctx: &egui::Context, edit: &mut Edit) {
     let name = match reference {
         Reference::Named(name) => name,
         Reference::Unnamed(constraint) => {
+            if name_prompt::name_at_once(app, ctx, edit, &constraint, selection) {
+                return;
+            }
             edit.naming = Some(name_prompt::Naming::new(app, constraint, selection, pos));
             return;
         }
@@ -3860,10 +4023,7 @@ fn settle(app: &mut SolveApp, mut e: Edit, done: Option<bool>, escaped: bool) {
                     // panel) changes it, and the preview then shows the manual spot (#29997 review).
                     // Only while Automatic placement is on for the Dimension tool, as when it
                     // was drawn: a preference turned off since shows the manual spot.
-                    if auto_place()
-                        && app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension)
-                        && draft.kind(&e.param).is_some_and(|kind| auto_spot_is_for(&e.param, &kind, |_, _| true))
-                    {
+                    if places_value(app) && draft.kind(&e.param).is_some_and(|kind| auto_spot_is_for(&e.param, &kind, |_, _| true)) {
                         apply_auto_spot(&e.param, &mut params, |k| unsolved_frame(app, k));
                     }
                     draft

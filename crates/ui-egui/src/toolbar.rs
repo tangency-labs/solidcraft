@@ -1350,6 +1350,54 @@ fn step_pmi_default(app: &SolveApp) -> bool {
 /// The AP242 editions STEP options offers, in its order: the first is what every other export writes.
 const STEP_EDITIONS: [u8; 4] = [1, 2, 3, 4];
 
+/// What STEP options asks of an export.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StepOptions {
+    named_selections: bool,
+    pmi: bool,
+    /// An index into [`STEP_EDITIONS`].
+    edition: usize,
+    /// File › Export › Visible bodies only (#26619).
+    visible_only: bool,
+    instance_suffix: bool,
+    sketch_curves: bool,
+}
+
+impl StepOptions {
+    /// The dialog's choices with the preferences every STEP export follows.
+    pub(crate) fn of(app: &SolveApp, named_selections: bool, pmi: bool, edition: usize, sketch_curves: bool) -> Self {
+        let (visible_only, instance_suffix) = (app.preferences.export_visible_only, app.preferences.step_export_instance_suffix);
+        Self { named_selections, pmi, edition, visible_only, instance_suffix, sketch_curves }
+    }
+
+    /// `file.export_step`'s parameters for the design of `session`, without the path.
+    pub(crate) fn params(self, session: &solidcraft_engine::Session) -> Value {
+        let mut params = json!({"instance_suffix": self.instance_suffix});
+        if let Some(edition) = STEP_EDITIONS.get(self.edition).filter(|_| self.edition > 0) {
+            params["ap242_edition"] = json!(edition);
+        }
+        if self.sketch_curves {
+            params["sketch_curves"] = json!(true);
+        }
+        if self.named_selections {
+            params["named_selections"] = json!(true);
+        }
+        if self.pmi {
+            params["pmi"] = json!(true);
+            // A flat file of a design with components names the placed bodies it holds.
+            if !self.named_selections && !self.visible_only && !session.doc.occurrences.is_empty() {
+                let world = crate::open_meshing::session_world(session);
+                params["bodies"] = json!(world.bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>());
+            }
+        }
+        // Named faces on hidden bodies are left out with their bodies.
+        if self.visible_only {
+            params["visible_only"] = json!(true);
+        }
+        params
+    }
+}
+
 /// Opens the options dialog `kind` of an export with extension `ext`, unless a file operation is in
 /// progress.
 fn export_options(app: &mut SolveApp, ext: &'static str, kind: crate::dialogs::Kind) {
@@ -1372,29 +1420,7 @@ pub(crate) fn export_step(app: &mut SolveApp, named_selections: bool, pmi: bool,
     let name = export_filename(app, "step");
     app.pick_save(&name, &["step"], move |app, path| {
         if let Some(path) = path {
-            let mut params = json!({"instance_suffix": app.preferences.step_export_instance_suffix});
-            if let Some(edition) = STEP_EDITIONS.get(edition).filter(|_| edition > 0) {
-                params["ap242_edition"] = json!(edition);
-            }
-            if sketch_curves {
-                params["sketch_curves"] = json!(true);
-            }
-            if named_selections {
-                params["named_selections"] = json!(true);
-            }
-            if pmi {
-                params["pmi"] = json!(true);
-                // A flat file of a design with components names the placed bodies it holds.
-                if !named_selections && !app.preferences.export_visible_only && !app.session.doc.occurrences.is_empty() {
-                    let world = crate::open_meshing::session_world(&app.session);
-                    params["bodies"] = json!(world.bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>());
-                }
-            }
-            // File › Export › Visible bodies only (#26619): named faces on hidden bodies are left
-            // out with their bodies.
-            if app.preferences.export_visible_only {
-                params["visible_only"] = json!(true);
-            }
+            let params = StepOptions::of(app, named_selections, pmi, edition, sketch_curves).params(&app.session);
             crate::file_load::export_command(app, &path, "file.export_step", params, true);
         }
     });
@@ -1971,20 +1997,35 @@ fn open_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, available: Rect, folded: R
 /// open, the one whose tap opened them included. `None` once a mouse has left the window.
 fn pointer_or_last_touch(ctx: &egui::Context) -> Option<egui::Pos2> {
     let id = egui::Id::unique("sc_ribbon_last_touch");
-    let (pointer, touch) = ctx.input(|i| {
-        let touch = i.events.iter().rev().find_map(|e| match e {
-            egui::Event::Touch { pos, .. } => Some(*pos),
-            _ => None,
-        });
-        (i.pointer.latest_pos(), touch)
+    let mut last_touch = ctx.data(|d| d.get_temp::<egui::Pos2>(id));
+    let pointer = ctx.input(|i| {
+        let pointer = i.pointer.latest_pos();
+        let mut finger_down = i.any_touches();
+        if pointer.is_some() && !finger_down {
+            // A mouse has taken over from the finger.
+            last_touch = None;
+        }
+        // In order, as a mouse can come and leave the window within one frame. A finger moves the
+        // pointer too, but only while it is down, or to the place where it was lifted.
+        for event in &i.events {
+            match event {
+                egui::Event::Touch { phase, pos, .. } => {
+                    finger_down = matches!(phase, egui::TouchPhase::Start | egui::TouchPhase::Move);
+                    last_touch = Some(*pos);
+                }
+                egui::Event::PointerMoved(to) if !finger_down && last_touch != Some(*to) => last_touch = None,
+                _ => {}
+            }
+        }
+        pointer
     });
-    if let Some(at) = touch {
-        ctx.data_mut(|d| d.insert_temp(id, at));
-    } else if pointer.is_some() && !ctx.input(|i| i.any_touches()) {
-        // A mouse has taken over from the finger.
-        ctx.data_mut(|d| d.remove::<egui::Pos2>(id));
-    }
-    pointer.or_else(|| ctx.data(|d| d.get_temp(id)))
+    ctx.data_mut(|d| match last_touch {
+        Some(at) => {
+            d.insert_temp(id, at);
+        }
+        None => d.remove::<egui::Pos2>(id),
+    });
+    pointer.or(last_touch)
 }
 
 /// One ribbon button as SolidCraft sees it: the command pinned there, the one a click runs (a
@@ -2213,10 +2254,8 @@ impl<'n> RibbonPanels<'n> {
             .last()
             .is_some_and(|p| children(p.section).iter().any(|s| matches!(s.kind, NodeKind::ActionSet { purpose: ActionSetPurpose::Exit, .. })));
         let all = if tab == "MODEL" { crate::plugin_menu::ribbon_buttons(app) } else { Vec::new() };
-        // Declared plugin group buttons remain as upstream; only individual commands
-        // use the personal unpinned list.
-        let buttons: Vec<_> =
-            all.iter().filter(|b| !b.id.starts_with(crate::plugin_menu::RIBBON_PREFIX) || app.toolbar_custom.plugin_pinned(&b.id)).cloned().collect();
+        // The personal unpinned list takes commands and declared groups off; a screen's button stays.
+        let buttons: Vec<_> = all.iter().filter(|b| b.pin.as_deref().is_none_or(|pin| app.toolbar_custom.plugin_pinned(pin))).cloned().collect();
         let plugins = (!all.is_empty()).then(|| PluginGroup {
             label: tr!(app, "ui.plugins").to_string(),
             tip: format!("{} ({})", tr!(app, "ui.plugins"), all.len()),
@@ -3879,10 +3918,12 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 let plain = key.trim_start_matches("Shift+");
                 let types = plain.len() == 1 || matches!(plain, "Period" | "Comma" | "Minus");
                 let commands = crate::keymap::commands_for(app, &key);
-                let here = ["sketch.line.segment_kind", "sketch.snap.next", "sketch.snap.previous"];
+                let here = ["sketch.line.segment_kind", "sketch.snap.next", "sketch.snap.previous", crate::snap_cycle::HOLD];
                 if let Some(id) = here.into_iter().find(|id| !types && commands.contains(id)) {
                     // Held down, the switch happens once; the snap steps on.
-                    if id != "sketch.line.segment_kind" || !press.repeat {
+                    if id == crate::snap_cycle::HOLD {
+                        crate::snap_cycle::press(app, &key, press.repeat);
+                    } else if id != "sketch.line.segment_kind" || !press.repeat {
                         drop(app.run(id, json!({})));
                     }
                     ran.push(index);
@@ -8227,6 +8268,12 @@ mod dropdown_toggle_tests {
                 h.frame_with(vec![egui::Event::PointerGone]);
                 h.frames(2);
                 assert!(!h.app.ui.ribbon_open, "{layout}, quick: {quick}: the mouse leaving the window closes the panels");
+
+                tap(&mut h, tab);
+                assert!(h.app.ui.ribbon_open, "{layout}, quick: {quick}: a finger opens them after a mouse");
+                h.frame_with(vec![egui::Event::PointerMoved(tab + egui::vec2(2.0, 0.0)), egui::Event::PointerGone]);
+                h.frames(2);
+                assert!(!h.app.ui.ribbon_open, "{layout}, quick: {quick}: a mouse that comes and leaves in one frame closes the panels");
             }
         }
     }
