@@ -10,7 +10,7 @@
   "nav.creo.help": "Træk med midterste museknap roterer visningen, Shift+midterste panorerer, Ctrl+træk lodret med midterste zoomer (ned for at zoome ind); rulning med hjulet zoomer",
   "nav.drag_keeps_mode.help": "Træk med midterste eller højre museknap fortsætter med samme rotation, panorering eller zoom, indtil du slipper knappen, uanset hvilke taster du trykker på eller slipper undervejs. Slået fra: De taster, du holder nede under trækket, bestemmer løbende navigationen.",
   "nav.drag_keeps_mode.label": "Behold navigationsformen under træk",
-  "nav.free_orbit.snap_help": "Musen og 3D-musen roterer gennem begge poler og bevarer rulning. Hold Shift nede under et rotationstræk for at snappe visningsretningen og rulningen.",
+  "nav.free_orbit.snap_help": "Musen roterer gennem begge poler og bevarer rulning. 3D-musen følger denne indstilling, medmindre du vælger en anden rotationsstil på dens egen side. Hold Shift nede under et rotationstræk for at snappe visningsretningen og rulningen.",
   "nav.free_orbit_key.help": "Hold denne tast nede, når et rotationstræk starter, for at rotere frit eller med drejeskive, hvis Fri er valgt ovenfor. Trækket beholder metoden, indtil knappen slippes, når Et træk beholder den navigation, det startede med er slået til. Ellers bestemmer den aktuelt nedtrykkede tast. En tast, som museopsætningen allerede kræver til rotationen, har ingen virkning.",
   "nav.free_orbit_key.label": "Fri rotation, mens tasten holdes nede",
   "nav.free_orbit_upright.help": "Sidelæns musetræk drejer modellen om verdens lodrette akse. Træk op og ned vipper modellen over toppen uden begrænsning.",

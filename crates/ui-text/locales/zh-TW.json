@@ -5,7 +5,7 @@
   "nav.creo.help": "中鍵拖動旋轉，Shift+中鍵平移，Ctrl+中鍵上下拖動縮放（向下放大）；滾動滾輪也可縮放",
   "nav.drag_keeps_mode.help": "中鍵或右鍵拖動會保持開始時的旋轉、平移或縮放，直到鬆開按鍵，期間按下或鬆開任何鍵都不會改變。關閉後：拖動的每一刻都由當時按住的鍵決定。",
   "nav.drag_keeps_mode.label": "拖動保持開始時的導航方式",
-  "nav.free_orbit.snap_help": "游標和3D游標可越過兩極旋轉，並保留畫面旋轉角度。在拖動環繞時按住Shift，可吸附視圖方向和畫面旋轉角度。",
+  "nav.free_orbit.snap_help": "游標可越過兩極旋轉，並保留畫面旋轉角度。3D游標會遵循此設定，除非您在其專屬頁面選擇其他旋轉方式。在拖動環繞時按住Shift，可吸附視圖方向和畫面旋轉角度。",
   "nav.free_orbit_upright.help": "左右拖動游標時模型繞世界豎直軸旋轉；上下拖動可不受限制地越過頂部傾斜。",
   "nav.free_orbit_upright.label": "繞豎直軸旋轉",
   "nav.mark_orbit_point.help": "圍繞原點或游標下的點旋轉時，用一個小圓點標出視圖所繞的點。關閉後不繪製任何內容。",

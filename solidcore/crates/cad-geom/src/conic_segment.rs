@@ -138,6 +138,38 @@ pub fn chain_area(arcs: &[([Vec2; 3], f64)]) -> f64 {
         .sum()
 }
 
+/// Whether the conic arc `next` (`[a, apex, b]` with its weight, end weights 1) is a further
+/// piece of the ellipse that `piece` is on, starting where that ends and over an equal step of its
+/// angle, as an ellipse cut into equal steps is. The two meet with one direction and one
+/// curvature there, and have one centre: a point, a tangent, a curvature and the centre leave one
+/// ellipse. Compared to 1e-9 of the pieces' size. `false` for a weight outside `(0, 1)`: those
+/// pieces are no ellipse's, or half of one and more.
+#[must_use]
+pub fn same_ellipse_runs_on(piece: ([Vec2; 3], f64), next: ([Vec2; 3], f64)) -> bool {
+    const SAME: f64 = 1e-9;
+    let ((first, w), (second, v)) = (piece, next);
+    // From the point where they meet, so a small ellipse far from the origin loses no digits.
+    let [_, _, at] = first;
+    let ([a, p, b], [c, q, d]) = (first.map(|x| x - at), second.map(|x| x - at));
+    if !(w > 0.0 && w < 1.0 && (w - v).abs() <= SAME) {
+        return false;
+    }
+    let (into, out) = (b - p, q - c);
+    let (l, m) = (into.len(), out.len());
+    let size = l.max(m).max(a.dist(b));
+    // At an end, a conic's curvature is `cross(leg, other leg) / (2 w² |leg|³)`.
+    let bend = |leg: f64, twice: f64| twice / (2.0 * w * w * leg * leg * leg);
+    let (before, after) = (bend(l, (p - a).cross(into)), bend(m, out.cross(d - q)));
+    // The centre is on the line from the middle of the chord away from the control point.
+    let centre =
+        |from: Vec2, apex: Vec2, to: Vec2| ((from + to) * 0.5 - apex * (w * w)) / (1.0 - w * w);
+    b.dist(c) <= SAME * size
+        && into.cross(out).abs() <= SAME * l * m
+        && into.dot(out) > 0.0
+        && (before - after).abs() <= SAME * before.abs().max(after.abs())
+        && centre(a, p, b).dist(centre(c, q, d)) <= SAME * size / (1.0 - w * w)
+}
+
 /// `q = (w - 1) / (w + 1)`: 0 for a parabola, below 0 for an ellipse, above 0 for a hyperbola.
 fn q_of(w: f64) -> f64 {
     (w - 1.0) / (w + 1.0)
@@ -235,6 +267,36 @@ mod tests {
             let bound = if e == 0.0 { k } else { e.abs() };
             assert!((g - e).abs() <= tol * bound, "{got:?} against {expected:?}");
         }
+    }
+
+    /// Quarters of the ellipse with half axes 5 and 3 run on in each other; the quarter of a
+    /// circle of radius 3, or of the ellipse 4 by 3, that starts at the same point in the same
+    /// direction doesn't, nor does a quarter after one that ends elsewhere, nor an eighth.
+    #[test]
+    fn quarters_of_one_ellipse_run_on() {
+        let quarter = |x: f64, y: f64| ([v(x, 0.0), v(x, y), v(0.0, y)], FRAC_1_SQRT_2);
+        let next = |x: f64, y: f64| ([v(0.0, y), v(-x, y), v(-x, 0.0)], FRAC_1_SQRT_2);
+        assert!(same_ellipse_runs_on(quarter(5.0, 3.0), next(5.0, 3.0)));
+        assert!(!same_ellipse_runs_on(quarter(5.0, 3.0), next(3.0, 3.0)));
+        assert!(!same_ellipse_runs_on(quarter(5.0, 3.0), next(4.0, 3.0)));
+        assert!(!same_ellipse_runs_on(quarter(5.0, 3.0), quarter(5.0, 3.0)));
+        let (points, _) = next(5.0, 3.0);
+        let eighth = det::cos(PI / 8.0);
+        assert!(!same_ellipse_runs_on(quarter(5.0, 3.0), (points, eighth)));
+        // Seen from the other side of the bend: the same start, direction and size of curvature.
+        let turned = ([v(0.0, 3.0), v(-5.0, 3.0), v(-5.0, 6.0)], FRAC_1_SQRT_2);
+        assert!(!same_ellipse_runs_on(quarter(5.0, 3.0), turned));
+        // A thousandth of the size, and a kilometre away.
+        let far =
+            |(points, w): ([Vec2; 3], f64)| (points.map(|p| p * 0.001 + Vec2::new(1e6, 1e6)), w);
+        assert!(same_ellipse_runs_on(
+            far(quarter(5.0, 3.0)),
+            far(next(5.0, 3.0))
+        ));
+        assert!(!same_ellipse_runs_on(
+            far(quarter(5.0, 3.0)),
+            far(next(4.0, 3.0))
+        ));
     }
 
     /// The parabola `v = (1 - u²) / 2` (weight 1) over its chord from `(-1, 0)` to `(1, 0)`:

@@ -166,11 +166,13 @@ fn orbit(app: &mut SolveApp, ui: &mut egui::Ui) {
         let label = tr!(app, "ui.3d_mouse_orbit");
         let help = tr!(app, "ui.3d_mouse_orbit_tip");
         let motion_label = tr!(app, "ui.3d_mouse_motion_model").to_owned();
-        let width = [label, motion_label.as_str()].into_iter().map(|l| ui_kit::ContentWidth::label(ui, l)).fold(0.0, f32::max)
+        let style_label = tr!(app, "prefs.navigation.orbit_style").to_owned();
+        let width = [label, motion_label.as_str(), style_label.as_str()].into_iter().map(|l| ui_kit::ContentWidth::label(ui, l)).fold(0.0, f32::max)
             + Tokens::get().space_16
             + Tokens::get().space_4;
         ui_kit::settings_form(ui, width, |ui| {
             motion(app, ui, &motion_label);
+            style(app, ui, &style_label);
             ui_kit::settings_row_help(ui, label, help, |ui| {
                 crate::ui_kit::settings_search::note_choices(ui, &orbits.each_ref().map(String::as_str));
                 let mut selected = usize::from(!app.preferences.space_mouse_model_pivot);
@@ -211,26 +213,43 @@ fn motion(app: &mut SolveApp, ui: &mut egui::Ui, label: &str) {
     use crate::prefs::SpaceMouseMotion;
     let models = [tr!(app, "ui.3d_mouse_motion_model_object").to_owned(), tr!(app, "ui.3d_mouse_motion_model_target_camera").to_owned()];
     let help = tr!(app, "ui.3d_mouse_motion_model_tip").to_owned();
-    ui_kit::settings_row_help(ui, label, &help, |ui| {
-        crate::ui_kit::settings_search::note_choices(ui, &models.each_ref().map(String::as_str));
-        let mut selected = SpaceMouseMotion::ALL.iter().position(|m| *m == app.preferences.space_mouse_motion).unwrap_or(0);
-        let response = ui.scope(|ui| {
-            ui_kit::segmented(
-                ui,
-                &mut selected,
-                &models.each_ref().map(String::as_str),
-                ui_kit::Segments {
-                    intrinsic: true,
-                    targets: &["prefs:3d_mouse_motion_model_object", "prefs:3d_mouse_motion_model_target_camera"],
-                    ..Default::default()
-                },
-            )
-        });
+    let targets = ["prefs:3d_mouse_motion_model_object", "prefs:3d_mouse_motion_model_target_camera"];
+    choice(ui, label, &help, &models.each_ref().map(String::as_str), &targets, &SpaceMouseMotion::ALL, &mut app.preferences.space_mouse_motion);
+}
+
+/// The Orbit style row: as the mouse does, or the 3D mouse's own.
+fn style(app: &mut SolveApp, ui: &mut egui::Ui, label: &str) {
+    use crate::prefs::SpaceMouseOrbit;
+    let styles = [
+        tr!(app, "ui.3d_mouse_orbit_same_as_mouse").to_owned(),
+        tr!(app, "prefs.navigation.free").to_owned(),
+        tr!(app, "prefs.navigation.turntable").to_owned(),
+    ];
+    let help = tr!(app, "ui.3d_mouse_orbit_style_tip").to_owned();
+    let targets = ["prefs:3d_mouse_orbit_style_same_as_mouse", "prefs:3d_mouse_orbit_style_free", "prefs:3d_mouse_orbit_style_turntable"];
+    choice(ui, label, &help, &styles.each_ref().map(String::as_str), &targets, &SpaceMouseOrbit::ALL, &mut app.preferences.space_mouse_orbit_style);
+}
+
+/// A row of segments that picks one of `values`, each named by the option at its place.
+fn choice<T: Copy + Default + PartialEq>(
+    ui: &mut egui::Ui,
+    label: &str,
+    help: &str,
+    options: &[&str],
+    targets: &[&str],
+    values: &[T],
+    value: &mut T,
+) {
+    ui_kit::settings_row_help(ui, label, help, |ui| {
+        crate::ui_kit::settings_search::note_choices(ui, options);
+        let mut selected = values.iter().position(|v| v == value).unwrap_or(0);
+        let response =
+            ui.scope(|ui| ui_kit::segmented(ui, &mut selected, options, ui_kit::Segments { intrinsic: true, targets, ..Default::default() }));
         if response.inner {
-            app.preferences.space_mouse_motion = SpaceMouseMotion::ALL.get(selected).copied().unwrap_or_default();
+            *value = values.get(selected).copied().unwrap_or_default();
         }
         if !crate::ui_kit::settings_search::texts_hit(ui, &[label]) {
-            for option in &models {
+            for option in options {
                 if let Some(rect) = crate::scenario::rect_of(&format!("dialog:{label}:{option}")) {
                     crate::ui_kit::settings_search::remember(ui, option, rect);
                     crate::ui_kit::settings_search::follow(ui, option, rect);
@@ -498,7 +517,8 @@ fn advanced(app: &mut SolveApp, ui: &mut egui::Ui) {
         // The calibrated device moving as it does, with the test model beside it, then its dead zones.
         let (device, raw) = (app.space_mouse.device.clone(), app.space_mouse.raw.into());
         let horizon_lock = app.preferences.space_mouse_horizon_lock;
-        let (boat, motion, free_orbit) = (&mut app.space_mouse.boat, app.space_mouse.motion, app.preferences.navigation.free_orbit);
+        let free_orbit = crate::navigation::device_free_orbit(&app.preferences);
+        let (boat, motion) = (&mut app.space_mouse.boat, app.space_mouse.motion);
         if let Some(calibration) = device.as_ref().and_then(|device| app.preferences.space_mouse_calibrations.get_mut(device)) {
             ui_kit::divider(ui, "space_mouse_picture");
             // Under each circle's axes, what the view does with them: the rows' own labels.
