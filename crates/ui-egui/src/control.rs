@@ -231,6 +231,7 @@ fn open_windows(app: &SolveApp) -> Vec<&'static str> {
         (app.design_properties.as_ref().is_some_and(|d| !d.edits_component()), "document.metadata"),
         (app.design_properties.as_ref().is_some_and(|d| d.edits_component()), "component.metadata"),
         (app.sketch_report.is_some(), "sketch.inspect"),
+        (app.design_notes_window.is_some(), "design_notes.list"),
         (app.design_report.is_some(), "document.inspect"),
         (app.bom.is_some(), "assembly.bom"),
         (app.material_card_review.is_some(), "material.properties.validate"),

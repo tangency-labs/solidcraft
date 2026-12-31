@@ -113,6 +113,7 @@ const OPEN_WINDOWS: &[OpenWindow] = &[
         close: |app| app.design_properties = None,
     },
     OpenWindow { commands: &["sketch.inspect"], open: |app| app.sketch_report.is_some(), close: |app| app.sketch_report = None },
+    OpenWindow { commands: &["design_notes.list"], open: |app| app.design_notes_window.is_some(), close: crate::design_notes_window::close },
     OpenWindow { commands: &["document.inspect"], open: |app| app.design_report.is_some(), close: |app| app.design_report = None },
     OpenWindow { commands: &["view.parts_library"], open: |app| app.preferences.library_open, close: |app| app.preferences.library_open = false },
     OpenWindow {

@@ -29,7 +29,7 @@ pub(crate) mod bridge;
 pub mod context;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod discover;
-mod entity_links;
+pub(crate) mod entity_links;
 #[cfg(not(target_arch = "wasm32"))]
 mod export;
 pub mod gate;
@@ -47,7 +47,7 @@ mod select_all;
 pub mod settings;
 pub mod summary;
 pub(crate) mod tab_status;
-mod times;
+pub(crate) mod times;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
