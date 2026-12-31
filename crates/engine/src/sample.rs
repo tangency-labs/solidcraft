@@ -117,7 +117,7 @@ fn flange() -> Value {
         {"command": "sketch.finish", "params": {}},
         {"command": "solid.extrude", "params": {"distance": 26, "operation": "cut", "name": "Bore"}},
         {"command": "sketch.create", "params": {"plane": "XY", "name": "Bolt"}},
-        {"command": "sketch.circle.center", "params": {"center": [35, 0], "diameter": 9}},
+        {"command": "sketch.circle.center", "params": {"center": ["pcd / 2", 0], "diameter": 9}},
         {"command": "sketch.finish", "params": {}},
         {"command": "solid.extrude", "params": {"distance": 10, "operation": "cut", "name": "BoltHole"}},
         {"command": "solid.pattern.circular", "params": {"features": ["BoltHole"], "axis": "Z", "count": "bolts"}},
@@ -252,6 +252,28 @@ mod tests {
                 assert_eq!(state.bodies.len(), 1);
                 let volume = solidcraft_kernel::measure(&state.bodies[0].body).unwrap().volume;
                 assert!((volume - expected).abs() < 0.01, "{feature}: {volume} vs {expected}");
+            }
+        }
+    }
+
+    /// The flange sample's "bolt circle diameter" parameter moves all the bolt holes.
+    #[test]
+    fn flange_bolt_holes_follow_the_bolt_circle_diameter() {
+        use cad_geom::det::DetMath;
+        let mut session = crate::Session::default();
+        session.run_script(&super::flange()).unwrap();
+        for (diameter, radius) in [(70.0, 35.0), (80.0, 40.0), (60.0, 30.0)] {
+            session.execute("parameters.change", &serde_json::json!({"name": "pcd", "expression": format!("{diameter} mm")})).unwrap();
+            assert!(session.model.results.iter().all(|result| result.error.is_none()));
+            let world = session.world_state().unwrap();
+            let flange = world.body("Flange").unwrap().mesh();
+            for hole in 0..6 {
+                let angle = f64::from(hole) * std::f64::consts::FRAC_PI_3;
+                // Holes are 9 across: a point 3 mm in or out from each centre is in the hole.
+                for r in [radius - 3.0, radius + 3.0] {
+                    let point = solidcraft_kernel::api::record::Vec3::new(r * angle.det_cos(), r * angle.det_sin(), 5.0);
+                    assert!(!flange.contains(point), "pcd {diameter}: hole {hole} at radius {r}");
+                }
             }
         }
     }
