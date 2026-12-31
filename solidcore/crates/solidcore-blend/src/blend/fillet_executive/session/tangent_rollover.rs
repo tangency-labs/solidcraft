@@ -56,7 +56,7 @@ use crate::blend::fillet_solver::p1::{
 use crate::blend::fillet_solver::p5::edge_ride::balls_held_by_edge;
 use crate::blend::fillet_solver::p5::{edge_bounds_material, is_concave_edge};
 use crate::blend::fillet_tangent_rollover::{
-    carried_flat_offsets, tangent_rollover_supports, CarriedFlat, Rollover,
+    carried_flat_offsets, flat_past_round_sides, tangent_rollover_supports, CarriedFlat, Rollover,
 };
 use crate::curve::curve::p9::CurveSolveOptions;
 use crate::curve::curve::Curve;
@@ -403,6 +403,32 @@ impl FilletSession<'_> {
                 })
             })
             .collect();
+        // a chamfer that no offsets from its round face hold keeps the flat between its two feet,
+        // run on over that face where it is the shorter, or isn't rolled over it at all
+        let mut flats: Vec<Option<CarriedFlat>> = vec![None; ids.len()];
+        for (((own, decision), flat), &id) in all_inputs
+            .iter()
+            .zip(&mut own_decisions)
+            .zip(&mut flats)
+            .zip(&ids)
+        {
+            let asked = self.objects.solver(id)?.base().chamfer_asked_feet;
+            let (Some(own), Some(asked), Some(Ok(Some(sides)))) = (own, asked, decision) else {
+                continue;
+            };
+            if !own.chamfer {
+                continue;
+            }
+            (*sides, *flat) = flat_past_round_sides(
+                k,
+                &mut *self.objects.target,
+                (own.edge, own.faces),
+                own.offsets,
+                asked,
+                *sides,
+                own.tangency,
+            )?;
+        }
         for decision in &mut own_decisions {
             // only a cancellation or an unported step stops here, as `ignored` lets through;
             // any other failure is the round's own to report where it is decided
@@ -484,6 +510,7 @@ impl FilletSession<'_> {
                 rollovers
             } else if let Some(rollovers) = closed.filter(|_| !sharp) {
                 if inputs.chamfer {
+                    flat = flats.get_mut(i).and_then(Option::take);
                     let mut creased = false;
                     for (rail, rollover) in rollovers.iter().enumerate() {
                         let Some(rollover) = rollover else {
@@ -492,7 +519,7 @@ impl FilletSession<'_> {
                         let on = tangency.concavity_copy(k, &*self.objects.target)?;
                         creased |= adds_past_crease(k, on, inputs, rail, rollover)?;
                     }
-                    if creased {
+                    if creased && flat.is_none() {
                         flat = ignored(carried_flat_offsets(
                             k,
                             &*self.objects.target,

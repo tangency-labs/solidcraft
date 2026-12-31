@@ -470,7 +470,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("offset_face")
         .contract(&OFFSET_FACE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("faces: [[x,y,z] points on faces (planar or curved), or face names from model.faces]; distance: expr (positive: outward); body?", feature_common_doc!())),
+        .params(concat!("faces: [[x,y,z] points on faces (planar or curved), or face names from model.faces]; distance: expr (positive: outward; on a surface body, the way the face's normal points); body?", feature_common_doc!())),
     CommandSpec::new("solid.transform_face", "Transform Face", crate::checked!("solid.transform_face", transform_face)).begins_edit()
         .at("SOLID", "MODIFY")
         .icon("move")
@@ -2444,7 +2444,7 @@ pub(super) fn carry_looks_to_created(s: &mut Session, reply: &Value, body: &str)
 /// Give each new piece a cut or intersect split off a body (`(piece, body)`) that body's
 /// physical material and appearance, so it is still made of what the body was. A piece that
 /// already has its own (kept under its name from before) keeps it.
-fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
+pub(super) fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
     let inherited_material = |doc: &solidcraft_doc::Document, from: &str| {
         doc.resolved_body_material(from).filter(|m| *m != solidcraft_doc::DEFAULT_MATERIAL).map(str::to_string)
     };
@@ -4853,9 +4853,13 @@ pub(crate) fn and_list(names: &[String], most: usize) -> String {
 /// The distance from `q` to edge `index` of `body` on its exact curve, and the point there:
 /// samples, then a golden-section search between the best one's neighbours.
 pub(crate) fn edge_foot(body: &solidcraft_kernel::Body, index: usize, q: Vec3) -> Option<(f64, Vec3)> {
+    curve_foot(&body.edge_curve(index)?, q).map(|(d, foot, _)| (d, foot))
+}
+
+/// [`edge_foot`] on an edge's curve `c`, with the parameter of the point.
+pub(super) fn curve_foot(c: &solidcraft_kernel::EdgeCurve, q: Vec3) -> Option<(f64, Vec3, f64)> {
     const SAMPLES: usize = 32;
     const STEPS: usize = 40;
-    let c = body.edge_curve(index)?;
     let [t0, t1] = c.interval();
     if !(t0.is_finite() && t1.is_finite()) {
         return None;
@@ -4873,9 +4877,10 @@ pub(crate) fn edge_foot(body: &solidcraft_kernel::Body, index: usize, q: Vec3) -
             lo = a;
         }
     }
-    let foot = c.point((lo + hi) / 2.0)?;
+    let t = (lo + hi) / 2.0;
+    let foot = c.point(t)?;
     let d = foot.dist(q);
-    d.is_finite().then_some((d, foot))
+    d.is_finite().then_some((d, foot, t))
 }
 
 /// What a pick is refused with when `chains` edges are as near to it as each other, `nearest` mm
@@ -7550,6 +7555,31 @@ fn pattern_rect(s: &mut Session, p: &Value) -> Result<Value> {
         append_reply_warning(&mut reply, "`count2` not used: it needs `dir2`, as [x, y, z], so the pattern repeats in one direction");
     }
     Ok(reply)
+}
+
+/// Refuse copies left out of a pattern of components, as making one does: it places every copy, so
+/// the edit would answer ok and leave nothing out. A design that already holds some can still have
+/// its other fields edited.
+pub(super) fn check_component_pattern_skips(s: &Session, id: u64, before: &FeatureKind, after: &FeatureKind, cmd: &str) -> Result<()> {
+    use solidcraft_doc::{PatternAddress, PatternKind, PatternMember};
+    fn exclusions(kind: &FeatureKind) -> Option<(&[PatternAddress], &[PatternMember])> {
+        let FeatureKind::Pattern { pattern, .. } = kind else { return None };
+        match pattern {
+            PatternKind::Rectangular { skip, skip_members, .. }
+            | PatternKind::Circular { skip, skip_members, .. }
+            | PatternKind::Path { skip, skip_members, .. } => Some((skip, skip_members)),
+        }
+    }
+    let (FeatureKind::Pattern { components, features, bodies, .. }, Some(new)) = (after, exclusions(after)) else { return Ok(()) };
+    if (new.0.is_empty() && new.1.is_empty()) || exclusions(before).is_some_and(|old| old == new) {
+        return Ok(());
+    }
+    let places_components = !components.is_empty()
+        || bodies.is_empty() && s.doc.classify_pattern_features(features, s.doc.feature_index(id)).map_err(|e| bad(cmd, e.to_string()))?;
+    if places_components {
+        return Err(bad(cmd, "skipping instances is available for features and bodies"));
+    }
+    Ok(())
 }
 
 const RECTANGULAR_PATTERN: &str = "solid.pattern.rectangular";

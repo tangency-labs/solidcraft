@@ -2165,6 +2165,7 @@ surface.stitch .tolerance LengthExpr
 surface.sweep .orientation<SweepOrientation>.faces.faces[] Point3
 surface.sweep .orientation<SweepOrientation>.faces[] Point3
 surface.sweep .path_edges<PathEdgePoints>[] Point3
+surface.sweep .profile_edges<PathEdgePoints>[] Point3
 surface.sweep .profiles<Profiles>[].point Point2
 surface.thicken .thickness LengthExpr
 surface.thicken .thickness.sizes[].at Point3

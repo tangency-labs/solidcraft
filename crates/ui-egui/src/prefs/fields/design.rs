@@ -27,6 +27,13 @@ macro_rules! design_preferences {
             /// of new designs (#43384). Off: in millimetres, as before. Files a program opens are always
             /// in millimetres unless it says `design_units`.
             default_units_for_imports: bool = false, PAGE_DESIGN => check_id("prefs.default_units_for_imports");
+            /// With the history rolled back, deleting checks only the features before the marker, and says
+            /// which later ones it left out (#6958). Off (the default): the whole history is built again to
+            /// check them all, as before.
+            delete_check_to_marker: bool = false, PAGE_DESIGN => check_id_help("prefs.delete_check_to_marker", "prefs.delete_check_to_marker_tip");
+            /// A delete checked only up to the marker names the features it left out and asks first. Off:
+            /// it asks only when something is known to go or fail with it ("Don't show this note again").
+            delete_names_unchecked: bool = true, PAGE_DESIGN => check_id_help("prefs.delete_names_unchecked", "prefs.delete_names_unchecked_tip");
             /// The folder Save and Save As open in for a design that has never been saved (#5522). Empty:
             /// the folder last used, as before. The desktop app reads it; the web app has no folders.
             designs_folder: String = String::new(), PAGE_DESIGN;
