@@ -527,8 +527,48 @@ fn names_of(f: &fs::File) -> std::io::Result<u64> {
 /// crash or a failed write.
 const TORN: [u8; 8] = [0; 8];
 
+/// The length of a zip file's closing record without its comment.
+const ZIP_END: usize = 22;
+
+/// Whether `file` can't be a whole design: it is empty, it starts with [`TORN`] (also what a drive
+/// that lost the content leaves), or it is a container that doesn't end with its closing record,
+/// which the reader refuses (`solidcraft_format`'s container). Only the ends are read.
+fn is_damaged(mut file: impl Read + Seek) -> std::io::Result<bool> {
+    let len = file.seek(std::io::SeekFrom::End(0))?;
+    file.rewind()?;
+    let mut head = Vec::new();
+    file.by_ref().take(TORN.len() as u64).read_to_end(&mut head)?;
+    if head.is_empty() || head == TORN {
+        return Ok(true);
+    }
+    if !head.starts_with(b"PK\x03\x04") {
+        return Ok(false);
+    }
+    // The record and the longest comment it takes.
+    let most = (ZIP_END + usize::from(u16::MAX)) as u64;
+    file.seek(std::io::SeekFrom::Start(len.saturating_sub(most)))?;
+    let mut tail = Vec::new();
+    file.take(most).read_to_end(&mut tail)?;
+    let end = tail.windows(4).rposition(|w| w == b"PK\x05\x06").and_then(|at| tail.get(at..)).unwrap_or_default();
+    let comment = end.get(20..ZIP_END).map(|n| n.iter().rev().fold(0, |sum, b| sum * 256 + usize::from(*b)));
+    Ok(comment.is_none_or(|comment| end.len() != ZIP_END + comment))
+}
+
+/// Whether a save over `path`, which holds `now`, leaves its backup as it is: the file is damaged
+/// and the backup is not, so the backup may be the only good version left. A file that can't be
+/// read isn't said to be damaged.
+fn keeps_backup(path: &Path, now: impl Read + Seek) -> bool {
+    let bak = backup_path(path);
+    let keeps = bak.is_file() && is_damaged(now).unwrap_or(false) && !fs::File::open(&bak).and_then(is_damaged).unwrap_or(false);
+    if keeps {
+        log::warn!("{} is damaged: saving over it leaves its backup {} as it is", path.display(), bak.display());
+    }
+    keeps
+}
+
 /// Save over a file that can be written but not deleted ([`delete_refused`]). The old version is
-/// whole and flushed in `<file>.bak` before the file changes, so a crash at any moment leaves one
+/// whole and flushed in `<file>.bak` before the file changes (or, if it is damaged, the backup
+/// there already is the good one, [`keeps_backup`]), so a crash at any moment leaves one
 /// of the two whole; a write that fails puts the old content back. The file is opened first, so a
 /// save it refuses leaves the backup as it was, and no temporary file is made, as that might not go
 /// again either.
@@ -545,7 +585,7 @@ fn replace_in_place(path: &Path, bytes: &[u8], stop: Option<Step>, expected: Opt
     // The last moment Cancel stops it: nothing has changed yet.
     begin_commit()?;
     // A torn file never replaces the backup: that holds the last whole version.
-    if !old.starts_with(&TORN) {
+    if !old.starts_with(&TORN) && !keeps_backup(path, std::io::Cursor::new(&old)) {
         back_up_in_place(path, &old)?;
     }
     if stop == Some(Step::BackupWritten) {
@@ -647,6 +687,8 @@ fn write_steps(
         let _ = fs::remove_file(&tmp);
         return Err(cancelled_error());
     }
+    // A damaged file never replaces a good backup.
+    let backup = backup && !(path.is_file() && fs::File::open(path).is_ok_and(|now| keeps_backup(path, now)));
     let linked = if backup && path.is_file() { link_backup(path, expected) } else { Ok(false) };
     let linked = match linked {
         Ok(linked) => linked,
@@ -769,7 +811,7 @@ fn explain_denied(error: std::io::Error, path: &Path) -> std::io::Error {
 }
 
 /// Write `bytes` to `path` atomically; with `backup`, the file being replaced is kept as
-/// `<path>.bak` first. A symbolic link at `path` is followed (the file it points to is replaced,
+/// `<path>.bak` first, unless it is damaged and the backup there isn't. A symbolic link at `path` is followed (the file it points to is replaced,
 /// the link stays), and the file keeps the permissions it had. The app's own folders (autosave,
 /// crash reports) write through this without a [`crate::vfs::PathScope`]; a command writing a
 /// path it was given calls [`crate::vfs::check`] first, which judges where the link leads.
@@ -2558,6 +2600,63 @@ mod tests {
             write_atomic(&p, b"and again", true).unwrap();
             assert_eq!((fs::read(&p).unwrap(), fs::read(backup_path(&p)).unwrap()), (b"and again".to_vec(), b"saved again".to_vec()));
         });
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    /// A design left empty, zeroed or cut short (a power cut, a network drive that lost it) never
+    /// replaces a whole backup, however the drive lets a save go through: that may be the only
+    /// good version left. The save after it refreshes the backup again.
+    #[test]
+    fn a_damaged_design_never_replaces_its_whole_backup() {
+        let whole = |text: &str| {
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            zip.start_file("document.json", zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(text.as_bytes()).unwrap();
+            zip.finish().unwrap().into_inner()
+        };
+        let good = whole("the last good version");
+        let (cut, cut_by_one) = (good[..good.len() / 2].to_vec(), good[..good.len() - 1].to_vec());
+        let zeros_after = [&good[..], &[0; 64]].concat();
+        for (links_refused, delete_refused) in [(false, false), (true, false), (false, true)] {
+            for (what, damaged) in [
+                ("empty", Vec::new()),
+                ("zeroed", vec![0; good.len()]),
+                ("cut", cut.clone()),
+                ("cut by one", cut_by_one.clone()),
+                ("zeros after", zeros_after.clone()),
+            ] {
+                let what = format!("{what}, links refused {links_refused}, deleting refused {delete_refused}");
+                let d = fresh_dir("damaged-design");
+                let p = d.join("plate.sc");
+                fs::write(&p, &damaged).unwrap();
+                fs::write(backup_path(&p), &good).unwrap();
+                LINKS_REFUSED.with(|r| r.set(links_refused));
+                DELETE_REFUSED.with(|r| r.set(delete_refused));
+                let saved = whole("saved over it");
+                write_atomic(&p, &saved, true).unwrap();
+                let first = (fs::read(&p).unwrap(), fs::read(backup_path(&p)).unwrap());
+                write_atomic(&p, b"{\"saved\": \"again\"}", true).unwrap();
+                let second = fs::read(backup_path(&p)).unwrap();
+                LINKS_REFUSED.with(|r| r.set(false));
+                DELETE_REFUSED.with(|r| r.set(false));
+                assert!(first.0 == saved, "{what}: the design is saved");
+                assert!(first.1 == good, "{what}: the backup stays");
+                assert!(second == saved, "{what}: the next save refreshes the backup");
+                assert!(stale_temps(&p).is_empty(), "{what}");
+                fs::remove_dir_all(d).unwrap();
+            }
+        }
+    }
+
+    /// A damaged backup is worth no more than the damaged design, and is replaced as before.
+    #[test]
+    fn a_damaged_backup_is_replaced() {
+        let d = fresh_dir("damaged-backup");
+        let p = d.join("plate.sc");
+        fs::write(&p, b"PK\x03\x04 cut short").unwrap();
+        fs::write(backup_path(&p), b"").unwrap();
+        write_atomic(&p, b"new", true).unwrap();
+        assert_eq!((fs::read(&p).unwrap(), fs::read(backup_path(&p)).unwrap()), (b"new".to_vec(), b"PK\x03\x04 cut short".to_vec()));
         fs::remove_dir_all(d).unwrap();
     }
 

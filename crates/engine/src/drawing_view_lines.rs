@@ -13,7 +13,7 @@ use cad_values::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_doc::Mat;
 use solidcraft_doc::drawing::thread_lines::ThreadStroke;
 use solidcraft_geom::drawing_view::ViewFrame;
-use solidcraft_geom::paper::line::{LineGroup, LineKind};
+use solidcraft_geom::paper::line::{LineGroup, LineKind, Pen, Pens};
 use solidcraft_geom::paper::{Dashes, Grid, Group, Item, MAX_COORDINATE_MM, MAX_RECORDS, MAX_SIDE_MM, ObjectKind};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::section::CurveAccuracy;
@@ -451,24 +451,32 @@ pub(super) fn within(a: Vec2, b: Vec2, area: &Aabb2) -> Option<(Vec2, Vec2)> {
     inside.then(|| (a + (b - a) * lo, a + (b - a) * hi))
 }
 
-/// `lines` as the paper scene group of the view `object`, in line `group` ([`paper_lines`]).
-pub fn paper_group(lines: &Lines, object: u64, group: LineGroup) -> Group {
-    paper_lines(lines, object, group).0
+/// `lines` as the paper scene group of the view `object`, drawn with `pens` ([`paper_lines`]).
+pub fn paper_group(lines: &Lines, object: u64, pens: impl Into<Pens>) -> Group {
+    paper_lines(lines, object, pens).0
 }
 
-/// `lines` as the paper scene group of the view `object`, in line `group`, and the index in `lines`
+/// `lines` as the paper scene group of the view `object`, drawn with `pens`, and the index in `lines`
 /// of the line each stroke draws (none for a thread's): each piece one stroke, closed when it ends
 /// where it starts. Painted from the bottom: hidden pieces, dashed hidden lines, then reference
-/// parts' visible ones as thin lines, then the model's as visible lines; each with its threads after
-/// it: root lines thin, limit lines as the part's edges.
-pub fn paper_lines(lines: &Lines, object: u64, group: LineGroup) -> (Group, Vec<Option<usize>>) {
+/// parts' visible ones as thin lines, then the model's as visible lines (its tangent edges on their
+/// own layer); each with its threads after it: root lines thin, limit lines as the part's edges.
+/// Widths come from the pens' layers; dash lengths from the line group alone.
+pub fn paper_lines(lines: &Lines, object: u64, pens: impl Into<Pens>) -> (Group, Vec<Option<usize>>) {
+    let pens = pens.into();
+    let group = pens.group;
     let drawn = |piece: &Piece, width_mm: f64| {
         let hidden = piece.visibility == Visibility::Hidden;
         stroke(piece, width_mm, hidden.then(|| LineKind::Hidden.dashes_mm(group)).flatten().map(|d| d.to_vec()))
     };
+    let visible_mm = pens.width_mm(Pen::Visible);
+    let tangent_mm = pens.width_mm(Pen::Tangent);
+    let is_tangent = |line: &ViewLine| matches!(line.source, Source::Edge { tangent: true, .. });
     let strokes = |reference: bool, visibility: Visibility, width_mm: f64| {
         let pieces = lines.lines.iter().enumerate().filter(move |(_, line)| line.reference == reference);
         pieces.flat_map(move |(at, line)| {
+            // A model's visible tangent edge is on its own layer; every other line keeps the width given.
+            let width_mm = if !reference && visibility == Visibility::Visible && is_tangent(line) { tangent_mm } else { width_mm };
             let mut phase = cad_geom::path::DashPhase::default();
             line.pieces.iter().filter_map(move |piece| {
                 if piece.visibility != visibility {
@@ -512,9 +520,9 @@ pub fn paper_lines(lines: &Lines, object: u64, group: LineGroup) -> (Group, Vec<
     let painted = |reference: bool, visibility: Visibility, width_mm: f64| {
         strokes(reference, visibility, width_mm).chain(threads(reference, visibility, width_mm))
     };
-    let hidden_mm = LineKind::Hidden.width_mm(group);
+    let hidden_mm = pens.width_mm(Pen::Hidden);
     let hidden = painted(true, Visibility::Hidden, hidden_mm).chain(painted(false, Visibility::Hidden, hidden_mm));
-    let visible = painted(true, Visibility::Visible, thin_mm).chain(painted(false, Visibility::Visible, LineKind::Visible.width_mm(group)));
+    let visible = painted(true, Visibility::Visible, thin_mm).chain(painted(false, Visibility::Visible, visible_mm));
     let (items, drew) = hidden.chain(visible).unzip();
     (Group { object, kind: ObjectKind::View, items }, drew)
 }
@@ -568,9 +576,11 @@ pub(crate) fn centred(lengths_mm: Vec<f64>, length_mm: f64) -> Dashes {
 /// `lines`' visible pieces as phantom lines in line `group` (#13048), as an overlay draws the parts its
 /// position moves: each piece one narrow stroke of ISO 128-20's long dash and two dots
 /// ([`chain_dashes_mm`]). No piece is hidden: an overlay draws none.
-pub fn phantom_items(lines: &Lines, group: LineGroup) -> Vec<Item> {
+pub fn phantom_items(lines: &Lines, pens: impl Into<Pens>) -> Vec<Item> {
+    let pens = pens.into();
     let pieces = lines.lines.iter().flat_map(|line| &line.pieces).filter(|piece| piece.visibility == Visibility::Visible);
-    pieces.filter_map(|piece| stroke(piece, LineKind::Thin.width_mm(group), Some(chain_dashes_mm(2, group)))).collect()
+    let width_mm = pens.width_mm(Pen::Centre);
+    pieces.filter_map(|piece| stroke(piece, width_mm, Some(chain_dashes_mm(2, pens.group)))).collect()
 }
 
 /// `piece` as one stroke `width_mm` wide, dashed `dashes` from its start: closed when it ends where
@@ -1313,6 +1323,7 @@ mod tests {
             state: both.state.clone(),
             bodies: both.bodies[1..].to_vec(),
             uncut: None,
+            uncut_placements: Vec::new(),
             closed: None,
             cut: Default::default(),
             section_edges: Default::default(),
