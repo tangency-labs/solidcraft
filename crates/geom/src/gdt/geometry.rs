@@ -99,6 +99,22 @@ pub fn sign(c: char, standard: Standard, style: Style) -> Result<Layout> {
     Ok(Layout { size_mm: square.max, compartments: vec![square], items: pen.items })
 }
 
+/// A dimension's words (`4× ⌀10 ±0.1`, `45°`, `⌀8 js6`) in one line with nothing round them, its
+/// baseline from the origin to the right: the lettering the frames have, for a dimension drawn
+/// beside them.
+pub fn words(text: &str, standard: Standard, style: Style) -> Result<Layout> {
+    style.validate()?;
+    require(!text.is_empty() && text.chars().count() <= MAX_WORDS, "a dimension's text is 1 to 80 characters")?;
+    let h = style.text_height_mm;
+    let mut pen = Pen { h, standard, items: Vec::new() };
+    let size_mm = Vec2::new(text_width(text, h, standard)?, h);
+    pen.text(text, Vec2::ZERO)?;
+    Ok(Layout { size_mm, compartments: vec![Aabb2 { min: Vec2::ZERO, max: size_mm }], items: pen.items })
+}
+
+/// The most characters [`words`] sets.
+const MAX_WORDS: usize = 80;
+
 // Clearance is between ink edges. A frame consumes d/2 and a glyph's miter can reach
 // 4*(d/2) from its centre line (the paper scene's miter limit), so reserve both first.
 fn inset(h: f64) -> f64 {

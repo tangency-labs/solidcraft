@@ -716,3 +716,26 @@ fn a_text_beside_the_tolerance_stands_after_its_value() {
         assert_eq!(Frame { tolerance_text: text.into(), ..plain.clone() }.validate(), Err(Invalid(TOLERANCE_TEXT_RULE)), "{text:?}");
     }
 }
+
+/// #36564: a dimension's words are drawn in the frames' own letters: every character a dimension's
+/// text can have but the space, on one line, as wide as its letters, or not at all.
+#[test]
+fn a_dimensions_words_are_drawn_in_the_frames_letters() {
+    let style = Style::default();
+    let of = |text: &str| words(text, Standard::Iso1101_2017Iso5459_2024, style);
+    let without = of("77").unwrap();
+    for c in "0123456789.⌀R±+-−×X°()HJSZEhjszeabcdfgkmnprtuvxy/ ".chars() {
+        let layout = of(&format!("7{c}7")).unwrap_or_else(|e| panic!("{c:?}: {e}"));
+        assert_eq!(layout.items.len() > without.items.len(), c != ' ', "{c:?}");
+        assert!(layout.size_mm.x > without.size_mm.x, "{c:?}");
+        assert_eq!(layout.size_mm.y, without.size_mm.y, "{c:?}: one line");
+        let group = Group { object: 1, kind: ObjectKind::FeatureFrame, items: layout.items };
+        assert!(Scene::new(Vec2::new(400.0, 50.0), vec![group]).validate().is_ok(), "{c:?}");
+    }
+    let twice = words("4× ⌀10 ±0.1", Standard::Iso1101_2017Iso5459_2024, Style { text_height_mm: 2.0 * style.text_height_mm }).unwrap();
+    let once = of("4× ⌀10 ±0.1").unwrap();
+    assert!((twice.size_mm.x - 2.0 * once.size_mm.x).abs() < 1e-9 && (twice.size_mm.y - 2.0 * once.size_mm.y).abs() < 1e-9);
+    for text in ["", "🦀", "1\n2", &"7".repeat(81)] {
+        assert!(of(text).is_err(), "{text:?}");
+    }
+}
