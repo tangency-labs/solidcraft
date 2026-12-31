@@ -6880,12 +6880,14 @@ mod tests {
         (s, at)
     }
 
+    /// The volumes are the area of the moved top and ends, integrated over the thickness, as in
+    /// [`thicken_ring_sector_with_both_ends`].
     #[test]
     fn thicken_open_ring_sector_keeps_the_inward_trim() {
         for (inner, outer, h, degrees, thickness, expected) in [
-            (150.0, 300.0, 60.0, 250.0, -1.0, 164_962.008_8),
-            (20.0, 80.0, 40.0, 240.0, -1.0, 17_246.216),
-            (30.0, 60.0, 30.0, 255.0, -1.2, 9_283.272),
+            (150.0, 300.0, 60.0, 250.0, -1.0, 164_962.155_359),
+            (20.0, 80.0, 40.0, 240.0, -1.0, 17_246.367_488),
+            (30.0, 60.0, 30.0, 255.0, -1.2, 9_283.552_259),
         ] {
             let (mut s, _) = ring_sector(inner, outer, h, degrees, 0.0, "top_and_ends");
             run(&mut s, "surface.thicken", json!({"bodies": ["A"], "thickness": thickness, "body_name": "T"}));
@@ -6899,14 +6901,18 @@ mod tests {
         }
     }
 
+    /// Refused until a ring sector's open rims were trimmed on their own turn (#42648). The volumes are
+    /// derived as in [`thicken_ring_sector_with_both_ends`].
     #[test]
     fn thicken_open_ring_sector_never_returns_a_short_wall() {
-        for thickness in [-2.0, -0.8] {
+        for (thickness, expected) in [(-2.0, 259_113.368_320), (-0.8, 103_894.948_873)] {
             let (mut s, _) = ring_sector(150.0, 280.0, 50.0, 240.0, 0.0, "top_and_ends");
-            let result = s.execute("surface.thicken", &json!({"bodies": ["A"], "thickness": thickness, "body_name": "T"}));
-            let error = result.unwrap_err().to_string();
-            assert!(error.contains("Thicken can't close the wall where the stitched faces meet."), "{thickness}: {error}");
-            assert!(s.world_state().unwrap().body("T").is_none());
+            run(&mut s, "surface.thicken", json!({"bodies": ["A"], "thickness": thickness, "body_name": "T"}));
+            let state = s.world_state().unwrap();
+            let solid = &state.body("T").unwrap().body;
+            assert!(!solid.is_surface() && solidcraft_kernel::validity(solid).ok(), "{thickness}");
+            let actual = volume(&s, "T");
+            assert!((actual - expected).abs() < 1e-6 * expected, "{thickness}: {actual} vs {expected}");
         }
     }
 
