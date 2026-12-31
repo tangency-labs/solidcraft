@@ -1,1 +1,0 @@
-offset: a shell, thicken or solid offset whose face's loops cross at under 0.5 degrees, as where a hole's wall runs a little into a side wall, cuts the crossing instead of refusing it as walls that touch (#32230)

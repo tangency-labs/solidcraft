@@ -1,1 +1,0 @@
-offset: a round that ends on a neighbouring cylindrical wall continues that wall as the same cylinder instead of a tangent extension of its net, in the rounds that Move and Offset Faces put back (#31632)

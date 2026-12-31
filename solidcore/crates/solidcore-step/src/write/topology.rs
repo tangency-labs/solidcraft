@@ -54,7 +54,7 @@ const SIMILAR: f64 = 1e-9;
 /// between the poles.
 const MERIDIAN_SAMPLES: usize = 8;
 
-fn unsupported(what: impl std::fmt::Display) -> String {
+pub(super) fn unsupported(what: impl std::fmt::Display) -> String {
     format!("not supported yet: STEP export of {what}")
 }
 
@@ -109,7 +109,7 @@ fn knots_of(full: &[f64]) -> (Vec<f64>, Vec<usize>) {
     (knots, mults)
 }
 
-fn degree(knots: &[f64], count: usize) -> R<usize> {
+pub(super) fn degree(knots: &[f64], count: usize) -> R<usize> {
     knots.len().checked_sub(count + 1).filter(|d| *d >= 1).ok_or_else(|| "a B-spline whose knots do not fit its points".to_string())
 }
 
@@ -145,7 +145,7 @@ fn rational(h: &[f64; 4]) -> R<(P3, f64)> {
 /// A record curve as the STEP curve, and the parameter shift `t_step - t_record` (non-zero only
 /// for an ellipse with `radii[0] < radii[1]`, which is turned a quarter turn about its normal so
 /// `semi_axis_1 >= semi_axis_2` while keeping its 3D points and direction).
-fn curve_with_shift(c: &BCurve, tolerance: f64) -> R<(Curve, f64)> {
+pub(super) fn curve_with_shift(c: &BCurve, tolerance: f64) -> R<(Curve, f64)> {
     Ok(match c {
         BCurve::Line { start, end } => {
             let d = sub(*end, *start);
@@ -371,12 +371,12 @@ fn singular_torus(surface: &BSurface, tolerance: f64) -> bool {
 }
 
 /// Whether a face keeps its NURBS parameters and pcurves: a procedural definition or a
-/// singular torus cannot be written as an ordinary analytic STEP surface. The CADIR writer makes
-/// the same choice, as its own policy: CADIR's torus takes equal radii, but the face is kept on
-/// its NURBS form there too.
+/// singular torus cannot be written as an ordinary analytic STEP surface. For a recognised
+/// revolution the original spline parameters need not be angles, and its normal need not
+/// point away from the axis. Keep its exact form and trims together.
 pub fn as_form(face: &Face, tolerance: f64) -> bool {
     face.nurbs.is_some()
-        && (matches!(face.surface, BSurface::BallPatch { .. } | BSurface::Blend { .. } | BSurface::Sweep { .. })
+        && (matches!(face.surface, BSurface::BallPatch { .. } | BSurface::Blend { .. } | BSurface::Sweep { .. } | BSurface::PlacedRevolution { .. })
             || singular_torus(&face.surface, tolerance))
 }
 
@@ -441,6 +441,9 @@ pub struct Written {
     pub solids: Vec<u64>,
     /// The SHELL_BASED_SURFACE_MODEL of the open shells, if there are any.
     pub sheets: Option<u64>,
+    /// The SHELL_BASED_SURFACE_MODEL of the standalone closed void shells, if there are any
+    /// (kept separate from open shells so readers never split mixed models into solids).
+    pub closed_sheets: Option<u64>,
     /// The ADVANCED_FACE of each record face, in the record's face order (0 for a face no shell
     /// lists, which a valid record has none of).
     pub faces: Vec<u64>,
@@ -460,12 +463,14 @@ pub struct SolidShells {
 }
 
 /// How a record's shells make up exchange items: a solid per material region, in region order,
-/// and the open shells (sheets), in shell order. Wire and vertex shells, and material regions
-/// that meet across a shell, have no exchange form here and are refused.
+/// the open shells (sheets), and the closed shells whose bounded region is void rather than
+/// solid (closed surface bodies, #35269), each in shell order. Wire and vertex shells, and
+/// material regions that meet across a shell, have no exchange form here and are refused.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Layout {
     pub solids: Vec<SolidShells>,
     pub sheets: Vec<u32>,
+    pub closed_sheets: Vec<u32>,
 }
 
 /// The record's [`Layout`].
@@ -478,12 +483,18 @@ pub fn layout(b: &Brep) -> R<Layout> {
         }
     }
     let mut out = Layout::default();
+    let mut void_used = vec![false; b.shells.len()];
     for region in b.regions.iter().skip(1).filter(|r| !r.void) {
         let (Some(&outer), inner) = (region.shells.first(), region.shells.get(1..).unwrap_or(&[])) else { continue };
         let mut voids = Vec::new();
         for &shell in inner {
             match outer_of.get(shell as usize).copied().flatten() {
-                Some(v) if b.regions.get(v).is_some_and(|r| r.void) => voids.push(shell),
+                Some(v) if b.regions.get(v).is_some_and(|r| r.void) => {
+                    if let Some(used) = void_used.get_mut(shell as usize) {
+                        *used = true;
+                    }
+                    voids.push(shell);
+                }
                 Some(_) => return Err(unsupported("material regions that meet across a shell")),
                 // An open shell inside the material: one of the sheets.
                 None => {}
@@ -493,8 +504,13 @@ pub fn layout(b: &Brep) -> R<Layout> {
     }
     for (si, shell) in b.shells.iter().enumerate() {
         match shell {
-            Shell::Faces { .. } if outer_of.get(si).copied().flatten().is_none() => out.sheets.push(index(si)?),
-            Shell::Faces { .. } => {}
+            Shell::Faces { .. } => match outer_of.get(si).copied().flatten() {
+                None => out.sheets.push(index(si)?),
+                Some(ri) if b.regions.get(ri).is_some_and(|r| r.void) && !void_used.get(si).copied().unwrap_or(false) => {
+                    out.closed_sheets.push(index(si)?);
+                }
+                Some(_) => {}
+            },
             Shell::Wire { .. } | Shell::Vertex { .. } => return Err(unsupported("wire and vertex shells")),
         }
     }
@@ -532,7 +548,7 @@ fn analytic_rounds(b: &Brep) -> R<Cow<'_, Brep>> {
     let mut out = b.clone();
     for face in out.faces.iter_mut().filter(|f| candidate(f)) {
         let invalid = |e: solidcore_record::brep::Invalid| format!("a round's analytic surface: {}", e.0);
-        let form = face.nurbs.as_ref().unwrap_or(&face.surface);
+        let form = face.nurbs.as_deref().unwrap_or(&face.surface);
         let net = solidcore_convert::surface(form).map_err(invalid)?;
         let proof = |e: solidcore::error::SolidError| format!("a round's analytic surface: {e}");
         let label = match analytic_label(&k, &net, face.domain).map_err(proof)? {
@@ -548,7 +564,7 @@ fn analytic_rounds(b: &Brep) -> R<Cow<'_, Brep>> {
             if singular_torus(&label, b.tolerance) {
                 continue;
             }
-            let form = face.nurbs.take().unwrap_or_else(|| face.surface.clone());
+            let form = face.nurbs.take().unwrap_or_else(|| face.surface.clone().into());
             face.surface = label;
             face.nurbs = Some(form);
         }
@@ -590,7 +606,7 @@ fn named_brep(
     let mut record = analytic_rounds(b)?;
     if record.faces.iter().any(|face| use_form(&face.surface)) {
         for face in record.to_mut().faces.iter_mut().filter(|face| use_form(&face.surface)) {
-            face.surface = face.nurbs.take().ok_or_else(|| unsupported("analytic face without its parameter surface"))?;
+            face.surface = face.nurbs.take().ok_or_else(|| unsupported("analytic face without its parameter surface"))?.into_inner();
         }
     }
     let b = record.as_ref();
@@ -622,12 +638,19 @@ fn named_brep(
             w.g.w.add_distinct("BREP_WITH_VOIDS", &[item_name.clone(), r(shell), list(voids)])
         });
     }
-    let mut sheets = Vec::with_capacity(layout.sheets.len());
+    let mut open_sheets = Vec::new();
     for &si in &layout.sheets {
-        sheets.push(r(w.shell(si, false)?));
+        open_sheets.push(r(w.shell(si, false)?));
     }
-    if !sheets.is_empty() {
-        out.sheets = Some(w.g.w.add_distinct("SHELL_BASED_SURFACE_MODEL", &[item_name, list(sheets)]));
+    if !open_sheets.is_empty() {
+        out.sheets = Some(w.g.w.add_distinct("SHELL_BASED_SURFACE_MODEL", &[item_name.clone(), list(open_sheets)]));
+    }
+    let mut closed_sheets = Vec::new();
+    for &si in &layout.closed_sheets {
+        closed_sheets.push(r(w.shell(si, true)?));
+    }
+    if !closed_sheets.is_empty() {
+        out.closed_sheets = Some(w.g.w.add_distinct("SHELL_BASED_SURFACE_MODEL", &[item_name, list(closed_sheets)]));
     }
     out.faces = w.faces.iter().map(|f| f.map_or(0, |(id, _)| id)).collect();
     out.edges = w.edges.iter().map(|e| e.unwrap_or(0)).collect();
@@ -715,7 +738,7 @@ impl BrepWriter<'_, '_, '_> {
         let (s, map) = surface(&face.surface, self.b.tolerance).map_err(|m| format!("face {f}: {m}"))?;
         // A face on its NURBS form is written as the analytic surface it is, with no pcurves
         // (STEP's are in the angle); only which way its normal points carries over.
-        let map = match &face.nurbs {
+        let map = match face.nurbs.as_deref() {
             Some(n) => form_map(&face.surface, n, face.domain, map).ok_or_else(|| format!("face {f}: its NURBS form has no normal"))?,
             // STEP's torus has no tube start: its pcurves would be off by it.
             None if matches!(face.surface, BSurface::Torus { tube_start, .. } if tube_start != 0.0) => {
@@ -803,7 +826,7 @@ impl BrepWriter<'_, '_, '_> {
             let surface = self.surface_id(*f)?;
             associated.push(r(self.g.pcurve(surface, in_uv)));
         }
-        Ok(self.g.surface_curve(kind, curve_3d, associated, PreferredRep::Curve3d))
+        Ok(self.g.surface_curve("", kind, curve_3d, associated, PreferredRep::Curve3d))
     }
 
     /// The vertex at a pole of the sphere `surface` when `loops`, all the loops of a face on it,

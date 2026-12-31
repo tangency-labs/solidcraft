@@ -30,7 +30,7 @@ fn matches(schema: schemars::Schema, id: &str, reply: &Value) {
 #[test]
 fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<SilhouetteParams>(), &["bodies", "camera", "rows", "view"]);
-    assert_keys(input_schema_for::<ExportViewDxfParams>(), &["camera", "curves", "hidden", "path", "section", "tolerance", "zero"]);
+    assert_keys(input_schema_for::<ExportViewDxfParams>(), &["camera", "curves", "hidden", "path", "section", "tangent_edges", "tolerance", "zero"]);
 }
 
 /// Strict gives the handlers' messages for the calls they refuse for a key (a missing `camera`
@@ -166,6 +166,10 @@ fn the_camera_and_body_types_read_like_the_handler() {
         assert!(camera(bad.clone()).is_err_and(|e| e.contains("bad camera: ")), "{bad}");
     }
     assert!(camera(json!({"target": [0, 0, 0], "yaw": 0, "pitch": 0, "distance": 0})).is_err_and(|e| e.contains("positive distance")));
+    for fov in [-1.0, 4.0] {
+        let e = camera(json!({"target": [0, 0, 0], "yaw": 0, "pitch": 0, "distance": 5, "fov": fov})).unwrap_err();
+        assert!(e.contains(&format!("`fov` is {fov}, but must be a number from 0 up to")) && !e.contains("positive distance"), "fov {fov}: {e}");
+    }
     let bodies = |v: Value| serde_json::from_value::<BodyNames>(v).ok().map(|b| b.0);
     assert_eq!(bodies(json!("A")), Some(vec!["A".to_string()]));
     assert_eq!(bodies(json!(["A", "B"])), Some(vec!["A".to_string(), "B".to_string()]));
@@ -214,6 +218,8 @@ fn the_schemas_take_what_the_handlers_read() {
             (json!({"camera": camera(), "zero": "corner"}), false),
             (json!({"camera": camera(), "curves": "arcs"}), true),
             (json!({"camera": camera(), "curves": "splines"}), false),
+            (json!({"camera": camera(), "tangent_edges": false}), true),
+            (json!({"camera": camera(), "tangent_edges": "omit"}), false),
             (json!({"camera": camera(), "section": [{"origin": [0, 0, 5], "normal": [0, 0, 1]}]}), true),
             (json!({"camera": camera(), "section": []}), true),
             (json!({"camera": camera(), "section": [{"origin": [0, 0, 5]}]}), false),

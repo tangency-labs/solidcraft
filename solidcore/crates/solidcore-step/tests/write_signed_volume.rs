@@ -1712,8 +1712,8 @@ fn equal_diameter_perpendicular_intersecting_holes_are_written_valid_and_right_s
 }
 
 /// STEP export and re-import of filleted solids containing `TightCorner` faces (#17346 concave
-/// pocket and convex rounded box): ISO 10303-42 signed volume matches closed form, and
-/// re-importing through `solidcore_step` preserves exact face count, manifoldness, and volume.
+/// pocket and convex rounded box): ISO 10303-42 signed volume matches the volume worked out by hand,
+/// and re-importing through `solidcore_step` preserves exact face count, manifoldness, and volume.
 #[test]
 fn tight_corner_concave_and_convex_step_export_and_reimport_match_faces_and_volume() {
     use solidcore::blend::fillet_executive::api::fillet_edges;
@@ -1758,8 +1758,10 @@ fn tight_corner_concave_and_convex_step_export_and_reimport_match_faces_and_volu
         pick(&k1, &concave, at(30.0 - d2, 10.0 - d2, 10.0)),
     ];
     fillet_edges(&mut k1, &mut concave, &f_edges, 5.0, 1, 1, 1.0).unwrap();
-    let concave_want =
-        14_000.0 + 2.0 * 10.0 * (1.0 - 0.25 * PI) * 4.0 + 20.0 * (1.0 - 0.25 * PI) * 25.0 + 2.0 * (5.0 / 3.0) * (25.0 - (1.0 - 0.25 * PI) * 4.0);
+    // what a corner's round adds or takes, by Simpson's rule over the ball's stations
+    // (`ball_corner` in solidcore-ops' tests/blend.rs)
+    let ball_corner = 40.141_618_558_653_96;
+    let concave_want = 14_000.0 + 2.0 * 10.0 * (1.0 - 0.25 * PI) * 4.0 + 20.0 * (1.0 - 0.25 * PI) * 25.0 + 2.0 * ball_corner;
 
     // 2. Convex rounded box (r = 2, R = 5): 18 faces.
     let mut k2 = Kernel::default();
@@ -1782,10 +1784,7 @@ fn tight_corner_concave_and_convex_step_export_and_reimport_match_faces_and_volu
         pick(&k2, &convex, at(d2, 20.0 - d2, 20.0)),
     ];
     fillet_edges(&mut k2, &mut convex, &t_edges, 5.0, 1, 1, 1.0).unwrap();
-    let convex_want = 16_000.0
-        - 4.0 * 20.0 * (1.0 - 0.25 * PI) * 4.0
-        - (120.0 - 40.0) * (1.0 - 0.25 * PI) * 25.0
-        - 4.0 * (5.0 / 3.0) * (25.0 - (1.0 - 0.25 * PI) * 4.0);
+    let convex_want = 16_000.0 - 4.0 * 20.0 * (1.0 - 0.25 * PI) * 4.0 - (120.0 - 40.0) * (1.0 - 0.25 * PI) * 25.0 - 4.0 * ball_corner;
 
     for (name, k, body, want_faces, want_vol) in [
         ("tight-corner concave #17346", &mut k1, &mut concave, 17usize, concave_want),
@@ -1834,4 +1833,36 @@ fn tight_corner_concave_and_convex_step_export_and_reimport_match_faces_and_volu
         let got_vol = brep_mass_properties_default(k, &mut back, 1e-8, 1.0, Point3::ZERO).unwrap().properties.volume;
         assert!((got_vol - want_vol).abs() <= 1e-8 * want_vol, "{name}: re-imported volume {got_vol} vs {want_vol}");
     }
+}
+
+#[test]
+fn cylinder_cross_hole_reads_back() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{Body, BooleanOp, CheckLevel, make_cylinder};
+    use solidcore_step::write::product::{ExportBody, Header, bodies};
+
+    let post = make_cylinder([0.0; 3], 15.0, 40.0).unwrap();
+    let drill = make_cylinder([0.0, 0.0, -20.0], 4.0, 40.0).unwrap();
+    drill.transform(&[[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, -1.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 20.0, 1.0]]).unwrap();
+    let part = boolean(post, drill, BooleanOp::Subtract).unwrap().unwrap();
+    assert!(part.check(CheckLevel::All).unwrap().is_valid());
+    // At x, the cylinders overlap in a rectangle with sides
+    // 2 sqrt(15^2 - x^2) and 2 sqrt(4^2 - x^2), for -4 <= x <= 4.
+    // Remaining volume = 9000 pi - integral[-4,4] 4 sqrt(225-x^2) sqrt(16-x^2) dx
+    // = 26779.895418 mm^3. One ppm allows the geometric integration's error.
+    let expected = 26_779.895_418;
+    let tolerance = expected * 1e-6;
+    assert!((part.volume(1e-9).unwrap() - expected).abs() < tolerance);
+    let (record, _) = part.to_record().unwrap();
+    let text = bodies(
+        vec![ExportBody { name: "cross hole".into(), record: &record, color: None, faces: Vec::new(), layer: String::new(), material: None }],
+        &Header::default(),
+    )
+    .unwrap();
+    let read = solidcore_step::topology::read_solids(&p21::parse(&text).unwrap());
+    assert!(read.failures.is_empty(), "{:?}", read.failures);
+    assert_eq!(read.solids.len(), 1);
+    let (body, _) = Body::from_record(&read.solids[0].brep, false).unwrap();
+    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+    assert!((body.volume(1e-9).unwrap() - expected).abs() < tolerance);
 }

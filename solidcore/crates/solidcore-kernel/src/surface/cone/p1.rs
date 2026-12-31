@@ -154,9 +154,10 @@ use crate::math::{
 };
 use crate::nurbs::b_spline_surface::p2::EditNotify;
 use crate::nurbs::b_spline_surface::{
-    BSplineSurfaceForm, IsoCurveOptions, LocationType, SurfParamType,
+    BSplineSurface, BSplineSurfaceForm, IsoCurveOptions, LocationType, SurfParamType,
 };
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
+use crate::nurbs::cone_section::ConeSection;
 use crate::surface::surf_of_revolution::p1::gen_max_analytic_domain;
 use crate::surface::surf_of_revolution::{RevolutionIsoCurve, SurfOfRevolution};
 use crate::surface::surface::p2::{scale_step_angular_derivatives, CONE_TYPE, CYLINDER_TYPE};
@@ -296,38 +297,45 @@ pub(crate) fn cone_convert_uv_from_nurbs_to_step_exact(
     k: &Kernel,
     nurbs_uv: Point2,
 ) -> Result<(Point2, bool)> {
-    // swap NurbPoint when needed
-    let step_ivl = rev.anal_uv_domain.v_interval();
-    let nurb_domain = rev.base.natural_uv_domain();
-    let (nurb_uv, nurb_ivl) = if rev.swap_uv {
-        (
-            Point2::new(nurbs_uv.y, nurbs_uv.x),
-            nurb_domain.u_interval(),
-        )
+    let (sweep, height) = if rev.swap_uv {
+        (nurbs_uv.y, nurbs_uv.x)
     } else {
-        (nurbs_uv, nurb_domain.v_interval())
+        (nurbs_uv.x, nurbs_uv.y)
     };
 
     // convert sweep coordinate
     let circle = rev
         .polar_curve()
         .ok_or_else(|| SolidError::surface(OP_TO_STEP, SurfaceFailure::NoPolarConverter))?;
-    let (x, exact) = rev.polar.convert_to_polar_parameter(k, circle, nurb_uv.x)?;
+    let (x, exact) = rev.polar.convert_to_polar_parameter(k, circle, sweep)?;
+    let y = cone_height_from_nurbs(rev, inside_out, height)?;
+    Ok((Point2::new(x, y), exact))
+}
 
-    // convert linear coordinate
-    // (WR-713: see `unbounded_maps_linearly`)
-    let y = if rev.is_bounded()? || unbounded_maps_linearly(inside_out, &step_ivl, &nurb_ivl) {
+/// The affine height map, shared by trimming and the generator check before a shrink.
+fn cone_height_from_nurbs(rev: &SurfOfRevolution, inside_out: bool, height: f64) -> Result<f64> {
+    let step_ivl = rev.anal_uv_domain.v_interval();
+    let nurb_domain = rev.base.natural_uv_domain();
+    let nurb_ivl = if rev.swap_uv {
+        nurb_domain.u_interval()
+    } else {
+        nurb_domain.v_interval()
+    };
+    // WR-713: see `unbounded_maps_linearly`.
+    let step_height = if rev.is_bounded()?
+        || unbounded_maps_linearly(inside_out, &step_ivl, &nurb_ivl)
+    {
         if inside_out {
-            step_ivl.min() + ((nurb_uv.y - nurb_ivl.max()) / -nurb_ivl.length() * step_ivl.length())
+            step_ivl.min() + ((height - nurb_ivl.max()) / -nurb_ivl.length() * step_ivl.length())
         } else {
-            step_ivl.min() + ((nurb_uv.y - nurb_ivl.min()) / nurb_ivl.length() * step_ivl.length())
+            step_ivl.min() + ((height - nurb_ivl.min()) / nurb_ivl.length() * step_ivl.length())
         }
     } else if inside_out {
-        -nurb_uv.y
+        -height
     } else {
-        nurb_uv.y
+        height
     };
-    Ok((Point2::new(x, y), exact))
+    Ok(step_height)
 }
 
 /// The cone's `CreateIsoParametricCurve` on its base parts (the virtual the
@@ -1351,16 +1359,18 @@ impl Cone {
             .is_some_and(|bound| bound > tolerance + 1.0e-9 * size)
     }
 
-    /// Where the line through `origin` along unit `direction` crosses this cylinder, in closed
-    /// form, as distances along it, nearest first: `Some(vec![])` when the line passes farther
-    /// than `reach` from the whole cylinder, `Some([s, t])` when it crosses its side at two clearly
-    /// apart points. `None` (decide by a solve) for a cone that is not a cylinder or has no
-    /// square axes, a line within about 3° of the axis, one passing within `reach` of tangency
-    /// (grazing the side), and anything not finite.
+    /// Where the line through `origin` along unit `direction` crosses this cylinder or cone, in
+    /// closed form, as distances along it, nearest first: `Some(vec![])` when the line passes
+    /// farther than `reach` from the whole side, carried on past its domain to a cone's apex,
+    /// `Some([s, t])` when it crosses it at two clearly apart points, and `Some([t])` when it is
+    /// steeper than a cone's side and so crosses it once. `None` (decide by a solve) for no square
+    /// axes, a line within about 3° of the side's own direction, one passing within `reach` of
+    /// tangency (grazing the side), a cone whose domain reaches past its apex, and anything not
+    /// finite.
     #[must_use]
     pub fn line_crossings(&self, origin: Point3, direction: Vec3, reach: f64) -> Option<Vec<f64>> {
         if !self.is_cylinder() {
-            return None;
+            return self.leaning_side_crossings(origin, direction, reach);
         }
         let (x, y, _) = self.orthonormal_axes()?;
         let r = self.radius(0.0).abs();
@@ -1386,6 +1396,94 @@ impl Cone {
         }
         let half = (r * r - nearest * nearest).sqrt() / a.sqrt();
         Some(vec![at - half, at + half])
+    }
+
+    /// [`Self::line_crossings`] of a cone that leans. With `ρ` the distance from the axis and `R`
+    /// the radius at the same height, `(ρ - R) cos α` is no more than the distance from the
+    /// side, and zero on it. Along a line `ρ` is convex and `R` linear, so it is convex too: it
+    /// is zero twice about a lowest value below zero, never where that is above, or once where
+    /// it only falls or only rises. The zeros are those of `ρ² = R²` with `R` not negative.
+    fn leaning_side_crossings(
+        &self,
+        origin: Point3,
+        direction: Vec3,
+        reach: f64,
+    ) -> Option<Vec<f64>> {
+        let (x, y, z) = self.orthonormal_axes()?;
+        // the side of the apex the domain is on: there the radius counts as positive
+        let (bottom, top) = (self.bot_radius(), self.top_radius());
+        let sign = if bottom >= 0.0 && top >= 0.0 {
+            1.0
+        } else if bottom <= 0.0 && top <= 0.0 {
+            -1.0
+        } else {
+            return None;
+        };
+        let slope = sign * self.tan_semi_angle();
+        let cosine = 1.0 / det::sqrt(1.0 + slope * slope);
+        // distances from the line's point nearest the frame's origin, for the rounding
+        let from = origin - self.rev.position.origin();
+        let start = -from.dot(direction);
+        let p = from + direction * start;
+        let (px, py, dx, dy) = (p.dot(x), p.dot(y), direction.dot(x), direction.dot(y));
+        let radius = sign * self.radius(p.dot(z));
+        // what the line gains along itself: across the axis, and in the radius
+        let (across, widening) = (det::hypot(dx, dy), slope * direction.dot(z));
+        let known = [start, px, py, radius, across, widening];
+        if !known.iter().all(|x| x.is_finite()) || (across - widening.abs()).abs() * cosine < 0.05 {
+            return None;
+        }
+        // `a t² + 2 b t + c = 0` where `ρ² = R²`
+        let a = (across - widening) * (across + widening);
+        let b = px * dx + py * dy - radius * widening;
+        let c = px * px + py * py - radius * radius;
+        if a > 0.0 {
+            // the lowest value of `ρ - R`
+            let nearest = (px * dy - py * dx).abs() / across;
+            let there = radius - widening * (px * dx + py * dy) / (across * across);
+            let lowest = (nearest * det::sqrt(a) / across - there) * cosine;
+            if lowest > reach {
+                return Some(Vec::new());
+            }
+            if lowest.is_nan() || lowest > -reach {
+                return None;
+            }
+        }
+        let root = det::sqrt((b * b - a * c).max(0.0));
+        let sum = if b > 0.0 { -b - root } else { -b + root };
+        if sum == 0.0 {
+            return None;
+        }
+        let (one, other) = (sum / a, c / sum);
+        let (first, last) = (one.min(other), one.max(other));
+        // Where the radius at a zero is far smaller than at `p`, as near the apex, `b² - a c`
+        // loses the digits the zero needs: Newton's steps on `ρ - R` itself bring them back. The
+        // slope tells the two zeros apart: `ρ - R` falls to the first and rises from the last.
+        let settled = |mut t: f64, rises: bool| {
+            for _ in 0..8 {
+                let (qx, qy) = (px + t * dx, py + t * dy);
+                let rho = det::hypot(qx, qy);
+                let past = rho - (radius + widening * t);
+                let slope = (qx * dx + qy * dy) / rho - widening;
+                if !slope.is_finite() || slope == 0.0 || (slope > 0.0) != rises {
+                    return None;
+                }
+                let step = past / slope;
+                if step.abs() <= 1.0e-14 * (radius.abs() + t.abs() + rho) {
+                    return Some(start + t);
+                }
+                t -= step;
+            }
+            None
+        };
+        Some(if a > 0.0 {
+            vec![settled(first, false)?, settled(last, true)?]
+        } else if widening > 0.0 {
+            // (the other zero is on the far side of the apex)
+            vec![settled(last, false)?]
+        } else {
+            vec![settled(first, true)?]
+        })
     }
 
     /// Not upstream: whether every point of the segment from `a` to `b` lies farther than
@@ -1457,6 +1555,34 @@ impl Cone {
             swap_uv: self.rev.swap_uv,
             inside_out: self.inside_out,
         }
+    }
+
+    /// Whether this is the cylinder of `placement`'s z axis and `radius` to `EFF_ZERO` as far as
+    /// `form` reaches: the radii's difference and the distance between the axes, at the height of
+    /// either end of the form, together. Which way an axis points does not count. `false` for a
+    /// cone, or where the form gives no point. Not upstream: a reader that works a cylinder back
+    /// out of its form asks it before it takes the written numbers instead (solidcraft#29904).
+    #[must_use]
+    pub fn is_cylinder_over(
+        &self,
+        placement: &Axis2Placement,
+        radius: f64,
+        form: &BSplineSurface,
+    ) -> bool {
+        if !self.cylinder {
+            return false;
+        }
+        let (o, z) = (placement.origin(), placement.z_axis());
+        let (own_o, own_z) = (self.rev.position.origin(), self.rev.position.z_axis());
+        let domain = form.natural_uv_domain();
+        [domain.min(), domain.max()].into_iter().all(|uv| {
+            form.evaluate_point(uv).is_ok_and(|p| {
+                // From the own origin: a world coordinate far out would round the distance away.
+                let on_axis = (o - own_o) + z * (p - o).dot(z);
+                let axes = on_axis.cross(own_z).length();
+                axes + (self.base_radius - radius).abs() <= EFF_ZERO
+            })
+        })
     }
 
     /// `SmCone_TYPE` or `SmCylinder_TYPE` (`GetType`).
@@ -1614,6 +1740,26 @@ impl Cone {
             point,
             param,
         })
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#32271): the conic in which the plane through
+    /// `point` square to the unit `normal` cuts this cone. `None` for a cylinder and for a plane
+    /// through the apex, whose section is no conic but lines.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::apex`].
+    pub fn section(&self, k: &Kernel, point: Point3, normal: Vec3) -> Result<Option<ConeSection>> {
+        let apex = self.apex(k)?;
+        if apex.is_cylinder {
+            return Ok(None);
+        }
+        let away = (apex.point - point).dot(normal).abs();
+        // (the difference rounds with the coordinates it is taken from)
+        let rounding = EFF_ZERO * (1.0 + apex.point.length() + point.length());
+        let tan = self.tan_semi_angle().abs();
+        Ok((away > rounding)
+            .then(|| ConeSection::new(apex.point, self.rev.position.z_axis(), tan, normal, away)))
     }
 
     /// The height (`GetHeight`): the STEP domain's height span without NURB, else the
@@ -1842,6 +1988,22 @@ impl Cone {
     /// `SM_ERR_NULL_POINTER` without polar curve; those of the polar conversion.
     pub fn convert_uv_from_nurbs_to_step(&self, k: &Kernel, nurbs_uv: Point2) -> Result<Point2> {
         cone_convert_uv_from_nurbs_to_step(&self.rev, self.inside_out, k, nurbs_uv)
+    }
+
+    /// The STEP interval covered by a proposed trim along the generator's NURB axis.
+    pub(crate) fn step_height_interval(&self, axial: &Extent1d) -> Result<Extent1d> {
+        let mut step = Extent1d::new();
+        step.add_value(cone_height_from_nurbs(
+            &self.rev,
+            self.inside_out,
+            axial.min(),
+        )?);
+        step.add_value(cone_height_from_nurbs(
+            &self.rev,
+            self.inside_out,
+            axial.max(),
+        )?);
+        Ok(step)
     }
 
     /// [`Self::convert_uv_from_nurbs_to_step`] with the polar converter's exactness.
@@ -2396,12 +2558,13 @@ impl Cone {
                     gen_line.set_analytic_domain(v_ivl);
                 }
             } else {
-                // (Not upstream, #3386: a rigid motion rebuilds the generator's step from
-                // its moved ends (`Line::transform`), which rounds by an ulp of the distance
-                // moved, so a cone moved 1e5 away kept a speed 1.8e-11 off 1/cos of its
-                // half angle and failed "Bad Cone Line Scale". A speed off by more than
-                // the check's own rounding term is the semi-angle's again; the domain
-                // already has the height domain's length.)
+                // (Not upstream, #3386: a rigid motion rebuilt the generator's step from
+                // its moved ends, which rounds by an ulp of the distance moved, so a cone
+                // moved 1e5 away kept a speed 1.8e-11 off 1/cos of its half angle and
+                // failed "Bad Cone Line Scale". `Line::transform` still does so for a line
+                // used only between its steps 0 and 1 (tangency-labs/solidcraft#34135). A
+                // speed off by more than the check's own rounding term is the semi-angle's
+                // again; the domain already has the height domain's length.)
                 let speed = 1.0 / det::cos(deg2rad(semi_angle_deg));
                 let line_scale = gen_line.line_scale();
                 if !are_same_to_tol(line_scale, speed, EFF_ZERO * (1.0 + line_scale)) {
@@ -2654,6 +2817,203 @@ mod tests {
 
     fn close(a: Vec3, b: Vec3) -> bool {
         a.distance(b) < 1e-12
+    }
+
+    /// A leaning side is crossed where its circles say. The cone of radii 6 at z = 0 and 2 at
+    /// z = 8 (radius `6 - z / 2`, its apex at z = 12): a level line at height z and `y` beside
+    /// the axis crosses at `±√(R² - y²)`, a line along the axis at `x` beside it once, at
+    /// `z = 12 - 2 |x|`, and one that passes over the apex or beside the side never. A line that
+    /// touches the side, or runs along it, is a solve's.
+    #[test]
+    fn a_line_crosses_a_cone_where_its_circles_say() {
+        let placement = Axis2Placement::new(Vec3::new(3.0, -2.0, 5.0), Vec3::X, Vec3::Y);
+        let half = det::atan(0.5).to_degrees();
+        let base = placement.origin();
+        let cone = crate::primitive::api_primitives::create_cone_surface(&k(), base, 6.0, 2.0, 8.0)
+            .unwrap();
+        assert!((cone.semi_angle_deg().abs() - half).abs() < 1e-9);
+        let near = |got: Option<Vec<f64>>, want: &[f64]| {
+            let got = got.unwrap();
+            assert_eq!(got.len(), want.len(), "{got:?} {want:?}");
+            for (g, w) in got.iter().zip(want) {
+                assert!((g - w).abs() < 1e-10, "{got:?} {want:?}");
+            }
+        };
+        let cross = |o: Vec3, d: Vec3| cone.line_crossings(base + o, d * (1.0 / d.length()), 1e-3);
+        for i in 0..=16 {
+            let z = 0.5 * f64::from(i);
+            let r = 6.0 - 0.5 * z;
+            for y in [0.0, -0.7, 1.9] {
+                let half = (r * r - y * y).sqrt();
+                let o = Vec3::new(-40.0, y, z);
+                near(cross(o, Vec3::X), &[40.0 - half, 40.0 + half]);
+            }
+            let up = Vec3::new(0.0, r, -30.0);
+            near(cross(up, Vec3::Z), &[30.0 + z]);
+            near(cross(up + Vec3::Z * 60.0, Vec3::Z * -1.0), &[30.0 - z]);
+        }
+        near(cross(Vec3::new(-40.0, 0.0, 12.1), Vec3::X), &[]);
+        near(cross(Vec3::new(-40.0, 5.1, 2.0), Vec3::X), &[]);
+        // past the apex only the mirrored side is there, which no face of this cone is on
+        near(cross(Vec3::new(-40.0, 0.0, 20.0), Vec3::X), &[]);
+        assert_eq!(cross(Vec3::new(-40.0, 5.0, 2.0), Vec3::X), None);
+        assert_eq!(cross(Vec3::new(-40.0, 0.0, 12.0), Vec3::X), None);
+        assert_eq!(
+            cross(Vec3::new(6.0, 0.0, 0.0), Vec3::new(-0.5, 0.0, 1.0)),
+            None
+        );
+        // beside the apex of a wide cone, where the radius is a hundred millionth of the base's
+        let wide =
+            crate::primitive::api_primitives::create_cone_surface(&k(), base, 5.0e4, 1.0, 99_998.0)
+                .unwrap();
+        let at = wide
+            .line_crossings(base + Vec3::new(0.0005, 0.0, -20.0), Vec3::Z, 1e-5)
+            .unwrap();
+        assert!(
+            at.len() == 1 && (at[0] - 100_019.999).abs() < 1e-8,
+            "{at:?}"
+        );
+        // slanted lines: on the side at every crossing, and the sign of `ρ - R` changes nowhere
+        // else
+        let mut counts = [0; 3];
+        for i in -12..=12 {
+            for j in -8..=8 {
+                let o = Vec3::new(-17.0, 4.0, 1.5 * f64::from(j));
+                let to = Vec3::new(1.0, 0.61 * f64::from(i), 4.0);
+                let d = (to - o) * (1.0 / (to - o).length());
+                let Some(at) = cross(o, d) else {
+                    continue;
+                };
+                let past = |t: f64| {
+                    let p = o + d * t;
+                    (p.x * p.x + p.y * p.y).sqrt() - (6.0 - 0.5 * p.z)
+                };
+                for &t in &at {
+                    assert!(past(t).abs() < 1e-10, "{o:?} {d:?}: {at:?}");
+                }
+                let changes = (-20_000..20_000)
+                    .map(|n| 0.01 * f64::from(n))
+                    .filter(|&t| (past(t) < 0.0) != (past(t + 0.01) < 0.0))
+                    .count();
+                let within = at.iter().filter(|t| t.abs() < 200.0).count();
+                assert_eq!(changes, within, "{o:?} {d:?}: {at:?}");
+                counts[at.len()] += 1;
+            }
+        }
+        assert!(counts[0] > 5 && counts[2] > 50, "{counts:?}");
+    }
+
+    /// The smallest radius of a cone's plane sections against each conic's own form, for a cone
+    /// of half angle 45 degrees with its apex at the origin (x² + y² = z²): square to the axis at
+    /// a height `c`, a circle of radius `c`; along the axis, `c` beside it, the hyperbola
+    /// z² = x² + c², of radius `c` at its vertex; along a generator, z = y + c, the parabola
+    /// x² = 2 c y + c², whose own plane stretches y by √2, so of radius c / √2; and leaning by 1
+    /// in 2, z = y / 2 + c, an ellipse of half axes (4 c / 3) √(5) / 2 and 2 c / √3, its square
+    /// over the other 2 c / √5. Through the apex there is no conic.
+    #[test]
+    fn a_plane_section_of_a_cone_turns_no_tighter_than_its_semi_latus_rectum() {
+        let k = k();
+        let cone = Cone::create_canonical(&k, &std_placement(), 1.0, 2.0, 1.0, false, false);
+        let cone = cone.unwrap();
+        assert!((cone.tan_semi_angle().abs() - 1.0).abs() < 1e-15);
+        let apex = cone.apex(&k).unwrap().point;
+        for c in [3e-5, 0.2, 40.0] {
+            let root = |x: f64| x.sqrt();
+            for (point, normal, radius) in [
+                (Vec3::Z * c, Vec3::Z, c),
+                (Vec3::X * c, Vec3::X, c),
+                (Vec3::Z * c, Vec3::new(0.0, -1.0, 1.0), c / root(2.0)),
+                (Vec3::Z * c, Vec3::new(0.0, -0.5, 1.0), 2.0 * c / root(5.0)),
+            ] {
+                let normal = normal / normal.length();
+                let conic = cone.section(&k, apex + point, normal).unwrap();
+                let got = conic.unwrap().least_radius();
+                assert!(
+                    (got - radius).abs() < 1e-11 * (1.0 + c),
+                    "{got} for {radius}"
+                );
+            }
+        }
+        for normal in [Vec3::X, Vec3::Z] {
+            assert_eq!(cone.section(&k, apex, normal).unwrap(), None);
+        }
+    }
+
+    /// The exact radius of the same sections away from their tips, `s` to one side: a circle's
+    /// own everywhere, and `r (1 + (s / r)²)^(3/2)` on a parabola of radius `r` at its vertex;
+    /// on the hyperbola z² = s² + c², `(z² + s²)^(3/2) / c²`.
+    #[test]
+    fn a_plane_section_of_a_cone_has_its_conics_radius_at_each_point() {
+        let k = k();
+        let cone = Cone::create_canonical(&k, &std_placement(), 1.0, 2.0, 1.0, false, false);
+        let cone = cone.unwrap();
+        let apex = cone.apex(&k).unwrap().point;
+        let to_three_halves = |x: f64| x * x.sqrt();
+        for (c, s) in [(3e-5, 1e-3), (0.2, 0.15), (40.0, 7.0)] {
+            let (r, z) = (c / 2.0_f64.sqrt(), (s * s + c * c).sqrt());
+            let y = (s * s - c * c) / (2.0 * c);
+            let half = Vec3::new(0.6 * c, 0.8 * c, c);
+            for (on, normal, radius) in [
+                (half, Vec3::Z, c),
+                (
+                    Vec3::new(c, s, z),
+                    Vec3::X,
+                    to_three_halves(z * z + s * s) / (c * c),
+                ),
+                (
+                    Vec3::new(s, y, y + c),
+                    Vec3::new(0.0, -1.0, 1.0),
+                    r * to_three_halves(1.0 + (s / r) * (s / r)),
+                ),
+            ] {
+                let normal = normal / normal.length();
+                let conic = cone.section(&k, apex + on, normal).unwrap().unwrap();
+                let got = conic.radius_at(apex + on);
+                assert!((got / radius - 1.0).abs() < 1e-7, "{got} for {radius}");
+            }
+        }
+    }
+
+    /// Cylinders of radius 3 about the z axis, their form 10 or 1000 high, against written ones
+    /// off by hand-picked amounts either side of 1e-12: an axis tilted by 5e-14 is 5e-13 away at
+    /// a height of 10 and 5e-11 at 1000. The same amounts count 100 m from the origin, where a
+    /// coordinate's last digit is 1.5e-11.
+    #[test]
+    fn a_cylinder_is_the_written_one_to_the_kernels_zero_over_its_form() {
+        let along = |origin: Vec3, z: Vec3| Axis2Placement::new(origin, Vec3::X, z.cross(Vec3::X));
+        let tilted_at = |origin: Vec3, by: f64| {
+            let x = Vec3::new(1.0, 0.0, -by);
+            Axis2Placement::new(origin, x, Vec3::Y)
+        };
+        let tilted = |by: f64| tilted_at(Vec3::ZERO, by);
+        let up = along(Vec3::ZERO, Vec3::Z);
+        let raised = along(Vec3::new(0.0, 0.0, 7.0), Vec3::Z);
+        let moved = along(Vec3::new(2e-12, 0.0, 0.0), Vec3::Z);
+        let far = Vec3::new(100_000.0, -200_000.0, 50_000.0);
+        let up_far = along(far, Vec3::Z);
+        for (height, own, written, radius, same) in [
+            (10.0, up, up, 3.0, true),
+            (10.0, up, along(Vec3::ZERO, -Vec3::Z), 3.0, true),
+            (10.0, up, raised, 3.0, true),
+            (10.0, up, up, 3.0 + 5e-13, true),
+            (10.0, up, up, 3.0 + 2e-12, false),
+            (10.0, up, moved, 3.0, false),
+            (10.0, up, tilted(5e-14), 3.0, true),
+            (1000.0, up, tilted(5e-14), 3.0, false),
+            (10.0, up_far, up_far, 3.0, true),
+            (10.0, up_far, tilted_at(far, 5e-14), 3.0, true),
+            (10.0, up_far, tilted_at(far, 2e-13), 3.0, false),
+        ] {
+            let made = Cone::create_canonical_bounded_cylinder(&k(), &own, 3.0, 0.0, 360.0, height)
+                .unwrap();
+            let form = made.rev().base();
+            let got = made.is_cylinder_over(&written, radius, form);
+            assert_eq!(
+                got, same,
+                "height {height}, radius {radius}, {own:?}, {written:?}"
+            );
+        }
+        assert!(!cone123().is_cylinder_over(&up, 1.0, cone123().rev().base()));
     }
 
     #[test]
@@ -2964,7 +3324,7 @@ mod tests {
         assert_eq!(e.operation(), OP_TO_STEP);
         // the degenerate sweep iso curve left no polar converter after a successful make
         assert_eq!(e.surface_failure(), Some(&SurfaceFailure::NoPolarConverter));
-        assert_eq!(e.kind(), crate::error::ErrorKind::Failed);
+        assert_eq!(e.kind(), crate::error::ErrorKind::Unsupported);
     }
 
     #[test]

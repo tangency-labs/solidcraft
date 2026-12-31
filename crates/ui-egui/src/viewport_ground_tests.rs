@@ -54,6 +54,7 @@ fn ground_ao_is_independent_of_the_ellipse_and_respects_visibility_and_view_styl
     let key = scene_key(&app);
     let ground = build_scene(&app).ground_ao;
     assert!(ground.is_some(), "cache receiver data independently of its frame visibility");
+    app.run("view.ambient_occlusion", json!({"enabled":false})).unwrap();
     assert_eq!(ao_radius(&app), 0.0);
     let revision = app.session.revision;
     app.run("view.ambient_occlusion", json!({"enabled":true})).unwrap();

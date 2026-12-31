@@ -1,6 +1,6 @@
 use cad_values::Vec3;
 use serde_json::json;
-use solidcraft_engine::geom::MeshGeom as _;
+use solidcraft_engine::geom::{MeshGeom as _, Vec3Geom as _};
 
 use super::*;
 use crate::dialogs::{Kind, apply_commands, edge_sel};
@@ -1263,6 +1263,22 @@ fn grouped_thread_dialog_preserves_coincident_body_identities_and_missing_slots(
     assert!(apply_commands(&app, &d).is_err());
 }
 
+/// End can be chosen with or without an offset, and stays End when both ends become free.
+#[test]
+fn thread_end_chamfer_is_available_with_and_without_offset() {
+    let mut h = shaft();
+    choose(&mut h, "Chamfer", "End");
+    assert_eq!(params(&h)["tip"], "end");
+    assert!(shown("Chamfer Angle") && shown("Chamfer Depth"));
+    choose(&mut h, "Chamfer", "None");
+    type_in(&mut h, "Offset", "2 mm");
+    choose(&mut h, "Chamfer", "End");
+    let p = params(&h);
+    assert_eq!((&p["tip"], &p["offset"]), (&json!("end"), &json!("2 mm")));
+    type_in(&mut h, "Offset", "0 mm");
+    assert_eq!(params(&h)["tip"], "end");
+}
+
 /// A stud is chamfered at both ends: the Chamfer row's Both sends the command's `tip: both`, and
 /// its Start goes back to the start alone (#20629). Both is a choice of the row, not a check box.
 #[test]
@@ -1307,8 +1323,8 @@ fn an_offset_is_sent_only_when_typed_and_asks_for_the_start_end() {
 }
 
 /// Review of #23145: with an offset the start lies inside the face, which no chamfer reaches, so
-/// the Chamfer row offers no Start, and its Both is the command's `tip: both`, the far end, as the
-/// refusal of `tip: start` advises. The stud it makes builds, the far end its free one. An offset
+/// the Chamfer row offers no Start. Both still sends `tip: both`, which chamfers the free
+/// far end on this stud. An offset
 /// of 0 is none: the start-end pick stays away and Start chamfers the start again.
 #[test]
 fn a_chamfer_with_an_offset_is_the_far_ends_and_a_zero_offset_is_none() {
@@ -1322,7 +1338,7 @@ fn a_chamfer_with_an_offset_is_the_far_ends_and_a_zero_offset_is_none() {
     type_in(&mut h, "Offset", "2 mm");
     assert_eq!(inputs(&h), ["Cylindrical face", START_END], "an offset starts at an end");
     click(&mut h, &["dialog:Chamfer"]);
-    for (choice, offered) in [("None", true), ("Start", false), ("Both", true)] {
+    for (choice, offered) in [("None", true), ("Start", false), ("End", true), ("Both", true)] {
         assert_eq!(scenario::handle_at(&format!("dialog:Chamfer:{choice}")).is_some(), offered, "{choice} with an offset");
     }
     click(&mut h, &["dialog:Chamfer:Both"]);
@@ -1490,6 +1506,29 @@ fn the_thread_dialog_offers_a_bsw_size_and_its_classes() {
     // The class goes with a size of another series that has no class of that name.
     choose_listed(&mut h, "thread.series", "thread.series.unc");
     assert!(params(&h).get("class").is_none());
+}
+
+/// A class chosen for a size is not sent when the size goes back to automatic: the command takes a
+/// class only with its designation. The Class row then shows none, and choosing one keeps the size
+/// (#35314).
+#[test]
+fn a_class_is_not_sent_once_the_size_is_automatic_again() {
+    let mut h = shaft();
+    choose_listed(&mut h, "thread.series", "thread.series.unc");
+    click(&mut h, &["dialog:Automatic size"]);
+    choose_listed(&mut h, "Size", "1/4-20 UNC");
+    click(&mut h, &["dialog:thread.class"]);
+    click(&mut h, &["dialog:thread.class:2A"]);
+    assert_eq!(params(&h)["class"], "2A");
+    click(&mut h, &["dialog:Automatic size"]);
+    let p = params(&h);
+    assert!(p.get("designation").is_none() && p.get("class").is_none(), "{p}");
+    assert!(options(&h).class.is_none(), "the Class row shows none with the size automatic");
+    click(&mut h, &["dialog:thread.class"]);
+    click(&mut h, &["dialog:thread.class:2A"]);
+    let p = params(&h);
+    assert_eq!(p["class"], "2A", "{p}");
+    assert!(p["designation"].is_string(), "choosing a class keeps the size: {p}");
 }
 
 /// The Hole dialog offers the Pg series for a tapped hole and its sizes: Pg 9 (DIN 40430, 15.2 mm,
@@ -2210,4 +2249,123 @@ fn a_collapsed_saved_sizes_section_still_takes_a_size_changed_elsewhere() {
     h.app.preferences.thread_sizes = serde_json::from_value(json!([{"name": "Ten", "designation": "Custom 12x1.75x60"}])).unwrap();
     h.frames(2);
     assert_eq!(params(&h)["thread"], "Custom 12x1.75x60");
+}
+
+/// #36317: the Series, Designation and Class rows of a thread had no tooltip, while the first rows
+/// of the hole dialog did. A host that records each row's help shows they all carry one now.
+#[test]
+fn the_thread_rows_of_the_hole_dialog_carry_a_tooltip() {
+    use crate::dialogs::tool_body::Picks;
+    use solidcraft_ui_intent::form::Field;
+
+    #[derive(Default)]
+    struct Host(Vec<(String, Option<String>)>);
+    impl ToolBody for Host {
+        fn picks(&mut self, _: Picks<'_>) {
+            panic!("these rows pick nothing")
+        }
+        fn fields(&mut self, fields: Vec<Field<'_>>) {
+            self.0.extend(fields.iter().map(|f| (f.id.to_string(), f.help.map(str::to_string))));
+        }
+    }
+
+    let mut host = Host::default();
+    let offered: Vec<ThreadItem> = catalogue().iter().map(|c| c.item).collect();
+    let mut series = offered[0];
+    series_row(&mut host, "thread_series", &offered, &mut series);
+    let mut designation = String::from("M8");
+    designation_text(&mut host, "thread_designation", &mut designation, "");
+    let mut class = None;
+    class_choice(&mut host, "thread_class", &["6H".to_string()], &mut class, false);
+    assert_eq!(host.0.len(), 3, "{:?}", host.0);
+    for (id, help) in &host.0 {
+        assert!(help.as_deref().is_some_and(|h| !h.is_empty()), "the {id} row has no tooltip");
+    }
+}
+
+/// #41268: with a typed length, the thread's Length is pulled at an arrow that starts where the
+/// thread does and runs the way it runs: from the end the pick lies near or the end picked to
+/// start from, moved in by the Offset, on a shaft and in a hole, for a new thread and in Edit
+/// Feature.
+#[test]
+fn a_threads_length_is_pulled_at_an_arrow_from_where_it_starts() {
+    // Internal, where along the face it is picked, an edge to start from, the Offset, and where
+    // the thread then starts and which way it runs.
+    let cases = [
+        (false, 27.0, None, "", 30.0, -1.0),
+        (false, 3.0, None, "5 mm", 5.0, 1.0),
+        (false, 27.0, Some(0.0), "", 0.0, 1.0),
+        (true, 27.0, None, "2 mm", 28.0, -1.0),
+    ];
+    for (internal, picked, from, offset, z, way) in cases {
+        let case = format!("internal {internal}, picked at {picked}, from {from:?}, offset {offset:?}");
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        if internal {
+            h.app.run("solid.box", json!({"corner":[-10,-10,0],"length":20,"width":20,"height":30})).unwrap();
+        }
+        let radius = if internal { 3.4 } else { 4.0 };
+        let operation = if internal { "cut" } else { "new" };
+        h.app.run("solid.cylinder", json!({"radius":radius,"height":30,"operation":operation})).unwrap();
+        h.call("ui.view", json!({"view":"iso"}));
+        h.call("ui.view", json!({"view":"fit"}));
+        let Sel::Face { body, index, .. } = thread_face(&h.app, "Body1") else { panic!("a face") };
+        h.app.session.selection = vec![Sel::Face { body, index, point: Vec3::new(radius, 0.0, picked) }];
+        h.step(&json!({"start":"solid.thread"})).unwrap();
+        h.frames(2);
+        assert!(h.app.dialog.as_mut().unwrap().primary().is_none(), "the whole face has no length to pull");
+        let Kind::Thread { options, length, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("Thread") };
+        options.extent = LENGTH;
+        options.offset = offset.into();
+        *length = "6 mm".into();
+        h.frames(2);
+        if let Some(end) = from {
+            let edge = edge_sel(&h.app.session, Vec3::new(radius, 0.0, end)).unwrap();
+            let d = h.app.dialog.as_mut().unwrap();
+            d.inputs.iter_mut().find(|i| i.label == START_END).unwrap().items = vec![edge];
+        }
+        let pull = |h: &mut Harness, mm: f64| {
+            h.frames(3);
+            let (at, dir) = crate::canvas::anchor(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+            let dir = dir.unwrap_or_else(|| panic!("{case}: a direction"));
+            // The pick lies on the displayed face, a hair inside the exact cylinder.
+            assert!((at.z - z).abs() < 1e-6 && (at - Vec3::new(radius, 0.0, z)).len() < 0.05 && (dir.z - way).abs() < 1e-9, "{case}: {at:?} {dir:?}");
+            let to = at + dir * mm;
+            h.step(&json!({"drag": [{"handle": "arrow"}, {"world": [to.x, to.y, to.z]}], "ctrl": true})).unwrap();
+            let doc = h.app.session.doc.clone();
+            let (label, kind, text) = h.app.dialog.as_mut().unwrap().primary().unwrap();
+            let pulled = crate::length_input::eval(&doc, text, kind).unwrap();
+            assert!(label == "Length" && (pulled - mm).abs() < 0.5, "{case}: {label} pulled to {mm} mm: {pulled}");
+            *text = format!("{mm} mm");
+            h.step(&json!({"widget": "OK"})).unwrap();
+            assert!(h.app.dialog.is_none(), "{case}: {:?}", h.app.dialog.as_ref().and_then(|d| d.error.as_ref()));
+            // The thread built runs from the arrow's start to its tip.
+            let state = h.app.session.model.state();
+            let t = state.threads.last().unwrap();
+            let ends = [t.start, t.end].map(|s| t.axis_point.z + t.axis.z * s);
+            for end in [z, z + way * mm] {
+                assert!(ends.iter().any(|e| (e - end).abs() < 1e-6), "{case}: {ends:?}, not to {end}");
+            }
+        };
+        pull(&mut h, 12.0);
+        let id = h.app.session.doc.features.last().unwrap().id;
+        h.app.edit_feature(id);
+        pull(&mut h, 20.0);
+    }
+}
+
+/// #41268: picked in the middle of a shaft with two free ends, a thread has no start until one is
+/// picked: its Length can be typed in the view, and there is nothing to pull.
+#[test]
+fn a_thread_with_no_start_yet_has_no_length_arrow() {
+    let mut h = shaft();
+    let Some(Sel::Face { point, .. }) = h.app.dialog.as_mut().unwrap().inputs[0].items.first_mut() else { panic!("a face") };
+    *point = Vec3::new(4.0, 0.0, 5.0);
+    let Kind::Thread { options, length, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("Thread") };
+    options.extent = LENGTH;
+    *length = "4 mm".into();
+    h.frames(3);
+    let (at, dir) = crate::canvas::anchor(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert!((at - Vec3::new(4.0, 0.0, 5.0)).len() < 1e-6 && dir.is_none(), "{at:?} {dir:?}");
+    assert!(h.app.dialog.as_mut().unwrap().primary().is_some());
 }

@@ -71,7 +71,7 @@ use crate::nurbs::bezier::{srf_extend_4d, ExtendAt};
 use crate::nurbs::crv_adv::p1::BARE_FLAG_REASON;
 use crate::nurbs::crv_adv::p2::SumDiff;
 use crate::nurbs::crv_basic::{curves_are_compatible, Boundary, Curve};
-use crate::nurbs::crv_fit::p1::approx_knots;
+use crate::nurbs::crv_fit::p1::{approx_knots, DataDir, Homogeneous, ParamMethod};
 use crate::nurbs::crv_tool::p2::make_compatible;
 use crate::nurbs::funcs_basic::CurveFunction;
 use crate::nurbs::geom::{
@@ -82,6 +82,7 @@ use crate::nurbs::knots::{KnotVector, Side};
 use crate::nurbs::math::{combine2_pts, float_op_is_bad, CPoint, FloatOp, MODEL_TOL};
 use crate::nurbs::srf_basic::{Direction, Surface, WEIGHT_TOL};
 use crate::nurbs::srf_common::{corner_pts, extrude_crv, ruled_srf};
+use crate::nurbs::srf_fit::interp_params;
 use crate::nurbs::srf_tool::p4::make_compatible_uv;
 
 const OP_BVEC: &str = "nurbs::srf_adv::p4::create_b_vectors";
@@ -760,7 +761,8 @@ pub fn sweep_cross_tangent_crv(
                 i_smp += 1;
                 if i_smp < sample_count {
                     let prev = at(&params, i_smp - 1, OP)?;
-                    put(&mut params, i_smp, prev + du, OP)?;
+                    // Not upstream: a step rounded past the span's end is that end.
+                    put(&mut params, i_smp, (prev + du).min(k1), OP)?;
                 }
             }
             i_seg += 1;
@@ -1417,6 +1419,16 @@ pub fn create_cross_boundary_deriv_crv(
     Ok(der)
 }
 
+/// The chord-length parameters of the compatible sections `cur` as they were before #33625: by
+/// the distances between their homogeneous control points.
+pub(crate) fn homogeneous_params(cur: &[Curve]) -> Result<Vec<f64>> {
+    let net: Vec<Vec<Homogeneous>> = cur
+        .iter()
+        .map(|c| c.cpts().iter().copied().map(Homogeneous).collect())
+        .collect();
+    interp_params(&net, ParamMethod::ChordLength, DataDir::U)
+}
+
 /// Evaluates each compatible rational cross-section curve at its Greville abscissae and
 /// midpoints between consecutive abscissae, producing a Euclidean point grid for skin
 /// parametrisation.
@@ -1626,6 +1638,34 @@ mod tests {
         }
     }
 
+    /// Stepped by thirds, the last span's end comes out a rounding past the knot; the section
+    /// still ends there with its own derivative, on a closed section the one it starts with.
+    #[test]
+    fn a_cross_tangent_curve_ends_with_the_sections_last_point() {
+        let corners = [Vec3::ZERO, Vec3::X * 7.0, Vec3::Y * 6.0, Vec3::ZERO];
+        let mut points = vec![CPoint::from_point(Vec3::ZERO)];
+        for side in corners.windows(2) {
+            let along = side[1] - side[0];
+            points.extend([1.0, 2.0, 3.0].map(|k| CPoint::from_point(side[0] + along * (k / 3.0))));
+        }
+        let mut knots = vec![0.0; 4];
+        knots.extend([1.0; 3]);
+        knots.extend([2.0; 3]);
+        knots.extend([3.0; 4]);
+        let section = Curve::new(points, 3, knots).unwrap();
+        let still = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let turning = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.2, 0.3, 0.0]];
+        let one = Vec3::new(1.0, 1.0, 1.0);
+        let rates =
+            sweep_cross_tangent_crv(Vec3::Z, one, Vec3::ZERO, &still, &turning, &section).unwrap();
+        for u in [0.0, 1.0, 2.0, 2.5, 3.0] {
+            let at = section.eval(u, Side::Left).unwrap();
+            let expected = Vec3::Z * (1.0 + 0.2 * at.x + 0.3 * at.y);
+            let rate = rates.eval(u, Side::Left).unwrap();
+            assert!((rate - expected).length() < 1e-12, "{u}: {rate:?}");
+        }
+    }
+
     /// The upright frame `[x | y | z]` of `traj` at `u` with the unit up direction `up`: `x` the
     /// unit tangent, `z` the up direction made square to it and unit, `y = z x x`.
     fn upright_frame(traj: &Curve, u: f64, up: Vec3) -> [Vec3; 3] {
@@ -1669,7 +1709,7 @@ mod tests {
             None,
             None,
             true,
-            crate::nurbs::crv_fit::p1::ParamMethod::ChordLength,
+            ParamMethod::ChordLength,
         )
         .unwrap()
         .nurb

@@ -77,6 +77,7 @@ mod sealed {
     pub trait Sealed {}
     impl Sealed for crate::math::Vec3 {}
     impl Sealed for crate::nurbs::math::CPoint {}
+    impl Sealed for super::Homogeneous {}
 }
 
 /// Data accepted by the fitting routines: Euclidean points (`Vec3`, upstream
@@ -152,6 +153,34 @@ impl FitPoint for CPoint {
     }
     fn for_back(cm: &RealMatrix, rhs: &[Self]) -> Result<Vec<CPoint>> {
         cm.for_back_cpoints(rhs)
+    }
+}
+
+/// A control point measured by the distance between its homogeneous coordinates, as every
+/// [`CPoint`] was before #33625: for the parameters of a loft that keeps the shape it was made
+/// with then ([`crate::sweep::skin_ends::SkinStarts::homogeneous_spacing`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Homogeneous(pub(crate) CPoint);
+
+impl FitPoint for Homogeneous {
+    const ZERO: Self = Self(CPoint::ZERO);
+    fn dist(self, other: Self) -> f64 {
+        dist_cpt_cpt_homo(self.0, other.0)
+    }
+    fn to_cpoint(self) -> CPoint {
+        self.0
+    }
+    fn scaled(self, alpha: f64) -> Self {
+        Self(self.0.scale(alpha))
+    }
+    fn translate_sum2(c: Self, alpha: f64, a: Self, beta: f64, b: Self) -> Self {
+        Self(CPoint::translate_sum2(c.0, alpha, a.0, beta, b.0))
+    }
+    fn blend(&mut self, alpha: f64, a: Self) {
+        CPoint::blend(&mut self.0, alpha, a.0);
+    }
+    fn for_back(cm: &RealMatrix, rhs: &[Self]) -> Result<Vec<CPoint>> {
+        cm.for_back_cpoints(&rhs.iter().map(|p| p.0).collect::<Vec<_>>())
     }
 }
 

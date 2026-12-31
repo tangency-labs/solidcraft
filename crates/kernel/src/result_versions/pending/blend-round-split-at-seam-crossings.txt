@@ -1,1 +1,0 @@
-blend: a round whose ball crosses a tangent seam along a sliver is split where it crosses and rolls over each piece whole

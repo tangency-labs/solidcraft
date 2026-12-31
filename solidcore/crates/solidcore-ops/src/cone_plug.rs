@@ -63,6 +63,9 @@ pub struct Plug {
     pub beyond: Vec<[f64; 3]>,
     /// Whether the points `beyond` are air.
     pub beyond_air: bool,
+    /// The cone past a deleted floor, down to its apex, as a profile like `profile`: material the
+    /// caller takes away once the plug is added. `None` where the cone needs none.
+    pub cut: Option<Vec<[f64; 2]>>,
 }
 
 fn v(p: [f64; 3]) -> Vec3 {
@@ -122,5 +125,6 @@ pub fn plug(
         middle: a(p.middle),
         beyond: p.beyond.into_iter().map(a).collect(),
         beyond_air: p.beyond_air,
+        cut: p.cut,
     })
 }
