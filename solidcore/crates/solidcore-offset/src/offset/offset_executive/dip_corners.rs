@@ -27,9 +27,10 @@
 //! vertex where it ends, so what lies between the crossings can then be more than one short edge, on
 //! any two of the three faces: every one of them goes ([`short_edges`]). The seam is a line of the
 //! cylinder, and with one end moved it would be none. So once the corner is at the touch the seam is
-//! turned to the far side of the post ([`turn_seam_away`]), which moves no point of the body. It is
-//! turned after the corner has moved, not before: a turn joins the two edges that are left where the
-//! old seam ended, and there has to be the one corner by then, with the ends of three edges or more,
+//! turned to the far side of the post ([`turn_seam_away`]), which moves no point of the body; where
+//! the post has such corners on more than one side, it goes to the middle of the widest gap between
+//! them ([`turned_from`]). It is turned after the corner has moved, not before: a turn joins the two
+//! edges that are left where the old seam ended, and there has to be the one corner by then, with the ends of three edges or more,
 //! and no vertex on its own beside it. The seam stays there: put back, it would meet the post's
 //! edge beside the corner and leave a piece of that edge as short as those taken out. A body where
 //! any other edge ends at such a corner is left alone.
@@ -52,7 +53,7 @@ use crate::offset::wall_room::post_wall_kept;
 use crate::topology::brep::p1 as bp1;
 use crate::topology::brep::p2::brep_ref;
 use crate::topology::brep::p3::{edit_brep, squeeze_edge};
-use crate::topology::brep::seam_turn::turn_seam_away;
+use crate::topology::brep::seam_turn::{angle_about, turn_seam_away, widest_gap};
 use crate::topology::face::p4 as face4;
 use crate::topology::trimming_tools::check_face;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
@@ -179,13 +180,19 @@ pub(super) fn at_touches(k: &mut Kernel, source: &Brep) -> Result<Option<AtTouch
             });
         }
     }
-    // the posts whose seam has to go, each with the touch it goes from
+    // the posts whose seam has to go, each with the point its seam is turned opposite to
     let mut turns: Vec<(FaceId, Point3)> = Vec::new();
     for corner in &corners {
         let post = corner.faces[1];
-        if !turns.iter().any(|&(f, _)| f == post) && seam_ends_beside(&body, corner)? {
-            turns.push((post, corner.touch));
+        if turns.iter().any(|&(f, _)| f == post) || !seam_ends_beside(&body, corner)? {
+            continue;
         }
+        let of_post = corners.iter().filter(|other| other.faces[1] == post);
+        let touches: Vec<Point3> = of_post.map(|other| other.touch).collect();
+        let Some(from) = turned_from(corner.post, corner.touch, &touches) else {
+            return Ok(None);
+        };
+        turns.push((post, from));
     }
     for (corner, short) in &moves {
         k.check_cancelled(OP)?;
@@ -193,8 +200,8 @@ pub(super) fn at_touches(k: &mut Kernel, source: &Brep) -> Result<Option<AtTouch
             return Ok(None);
         }
     }
-    for &(post, touch) in &turns {
-        if !turn_seam_away(k, &mut body, post, touch)? {
+    for &(post, from) in &turns {
+        if !turn_seam_away(k, &mut body, post, from)? {
             return Ok(None);
         }
     }
@@ -202,7 +209,7 @@ pub(super) fn at_touches(k: &mut Kernel, source: &Brep) -> Result<Option<AtTouch
         // the turn takes the old seam's ends out where they only cut an edge in two
         body.refresh_cached_topology();
         for corner in corners_of(k, &body)? {
-            // it was turned from one such corner to another, on the far side of the post
+            // it is still at such a corner
             if seam_ends_beside(&body, &corner)? {
                 return Ok(None);
             }
@@ -212,6 +219,10 @@ pub(super) fn at_touches(k: &mut Kernel, source: &Brep) -> Result<Option<AtTouch
         for f in corner.faces {
             check(k, &mut body, f)?;
         }
+    }
+    // a post may be turned at a corner that was at its touch already
+    for &(post, _) in &turns {
+        check(k, &mut body, post)?;
     }
     Ok(Some(AtTouches { body, posts }))
 }
@@ -250,9 +261,39 @@ fn beside(b: &Brep, corner: &Corner, v: VertexId) -> Result<bool> {
     let Some(flat) = b.face(side)?.surface.as_ref().and_then(plane_equation) else {
         return Ok(false);
     };
-    let at = vertex::point(b, v)?;
-    let touch = touch_beside(at, flat, corner.post, corner.across, b.tolerance());
-    Ok(touch.is_some_and(|touch| touch.distance(corner.touch) <= b.tolerance()))
+    Ok(lies_beside(
+        vertex::point(b, v)?,
+        flat,
+        corner.post,
+        corner.across,
+        b.tolerance(),
+    ))
+}
+
+/// Whether `at` lies on both planes `side` and `across` within `tolerance`, between the two places
+/// where the cylinder `post` crosses `side` there. The two planes and the cylinder have one touch, so
+/// all such points are at one corner. A point of the post's edge between the crossings is off `side`
+/// by as much as the post is proud.
+fn lies_beside(at: Point3, side: Flat, post: Round, across: Flat, tolerance: f64) -> bool {
+    let on = |(origin, normal): Flat| (at - origin).dot(normal).abs() <= tolerance;
+    on(side) && on(across) && touch_beside(at, side, post, across, tolerance).is_some()
+}
+
+/// The point of the cylinder `post` that a seam is to be turned opposite to, so that it lies in the
+/// middle of the widest gap that `touches` leave round the post: `touch` where that is the only one.
+/// `None` where a touch is on the axis.
+fn turned_from(post: Round, touch: Point3, touches: &[Point3]) -> Option<Point3> {
+    let out = touch - post.origin;
+    let x = (out - out.dot(post.axis) * post.axis).unitize().ok()?;
+    let y = post.axis.cross(x);
+    let placement = Axis2Placement::new(post.origin, x, y);
+    let mut at = Vec::new();
+    for &p in touches {
+        at.push((angle_about(&placement, p)?, 0.0));
+    }
+    let (start, width) = widest_gap(&mut at)?;
+    let (s, c) = det::sin_cos(start + 0.5 * width);
+    Some(post.origin - post.radius * (c * x + s * y))
 }
 
 /// Whether `a` and `b` are one cylinder within `tolerance`.
@@ -686,6 +727,47 @@ mod tests {
         for out in [0.0, -1e-6, 1.1e-5] {
             assert!(touch_beside(at(92.0), side, post(out), top, TOLERANCE).is_none());
         }
+    }
+
+    /// A steep plane that rises away from the side: at the touch the post's own edge on it is off the
+    /// line of the two planes by more than the post is proud, and still at the corner. A point at
+    /// another height, or on the post's far side, is not.
+    #[test]
+    fn a_point_of_the_posts_edge_between_the_crossings_is_at_the_corner() {
+        let out = 9e-6_f64;
+        let [side, _] = planes();
+        let up = Vec3::new(-4.0, 0.0, 1.0).unitize().unwrap();
+        let steep = (Vec3::new(0.0, 0.0, 190.0), up);
+        let beside = |p: Point3| lies_beside(p, side, post(out), steep, TOLERANCE);
+        let half = (out * (120.0 - out)).sqrt();
+        for y in [92.0 - half, 92.0, 92.0 + half] {
+            assert!(beside(Vec3::new(0.0, y, 190.0)), "{y}");
+        }
+        assert!(beside(Vec3::new(-out, 92.0, 190.0 - 4.0 * out)));
+        assert!(!beside(Vec3::new(0.0, 92.0 + 1.1 * half, 190.0)));
+        assert!(!beside(Vec3::new(0.0, 92.0, 190.1)));
+        let far = 120.0 - out;
+        assert!(!beside(Vec3::new(far, 92.0, 190.0 + 4.0 * far)));
+    }
+
+    /// A seam is turned opposite the one touch of its post, also where two corners share that at two
+    /// heights, and square to both where the post touches two opposite sides.
+    #[test]
+    fn a_seam_goes_to_the_widest_gap_between_the_touches() {
+        let post = post(0.0);
+        let near = Vec3::new(0.0, 92.0, 190.0);
+        let above = Vec3::new(0.0, 92.0, 300.0);
+        let far = Vec3::new(120.0, 92.0, 190.0);
+        for touches in [vec![near], vec![near, above]] {
+            let from = turned_from(post, near, &touches).unwrap();
+            let want = Vec3::new(0.0, 92.0, 0.0);
+            assert!(from.distance(want) <= 1e-9, "{from:?}");
+        }
+        let from = turned_from(post, near, &[near, far]).unwrap();
+        let off = from - post.origin;
+        assert!(off.x.abs() <= 1e-9, "{from:?}");
+        assert!((off.y.abs() - 60.0).abs() <= 1e-9, "{from:?}");
+        assert!(turned_from(post, post.origin, &[near]).is_none());
     }
 
     /// The corner of a post 2e-6 proud with the side x = 0 and a top that rises `tilt` along y.

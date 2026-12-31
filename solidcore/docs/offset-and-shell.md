@@ -766,7 +766,8 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   between the two crossings go, also where a vertex between them parts them, and the edges at the
   corner run on along the line or the conic they were pieces of; no surface moves. Where the
   post's seam ends at that corner, or between the two crossings, it is turned to the post's far
-  side once the corner is at the touch, and stays there in the shell
+  side once the corner is at the touch, and stays there in the shell; where the post has such corners
+  on more than one side, it goes to the middle of the widest gap between them
   (`the_reported_sloping_block_shells_with_its_posts_seam_at_the_corner`). No copy is made where
   any other edge ends at the corner. The shell without ended edges is kept where no hollow is lost
   and the wall is nowhere thinner than asked. The copy's is kept on the same terms, but where the
