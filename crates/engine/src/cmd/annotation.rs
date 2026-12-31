@@ -13,10 +13,11 @@
 //! lost reference reads lost.
 
 use std::cell::LazyCell;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 use solidcraft_doc::annotations::{
-    AnnotationPlane, FilterOwner, FlatnessFilter, ModelControls, ModelDatum, ModelFrame, PlaneSource, check_name, is_size_dimension,
+    AnnotationPlane, Annotations, FilterOwner, FlatnessFilter, ModelControls, ModelDatum, ModelFrame, PlaneSource, check_name, is_size_dimension,
 };
 use solidcraft_doc::drawing::dimension::{EdgePick, Status};
 use solidcraft_doc::drawing::gdt::{Attention, check_letters, choices};
@@ -892,9 +893,14 @@ impl PlaneNow {
 
 /// [`PlaneNow`] for `plane`.
 pub fn plane_now(s: &Session, plane: &AnnotationPlane) -> PlaneNow {
+    plane_reading(s, plane).0
+}
+
+/// Keep refresh diagnostics for callers that need positive evidence of a current measurement.
+pub(super) fn plane_reading(s: &Session, plane: &AnnotationPlane) -> (PlaneNow, Vec<String>) {
     let mut sketch = plane.sketch.clone();
     let mut lost = Vec::new();
-    let _ = super::sketch_project::refresh_detail(s, &s.doc, plane.id, &mut sketch, &mut lost);
+    let warnings = super::sketch_project::refresh_detail(s, &s.doc, plane.id, &mut sketch, &mut lost);
     // Every dimension on a plane is driven: each reads what it measures on the geometry as found
     // now, whether or not the refresh solved the sketch.
     let measured: Vec<(usize, f64)> = sketch
@@ -919,11 +925,54 @@ pub fn plane_now(s: &Session, plane: &AnnotationPlane) -> PlaneNow {
         None => true,
     };
     let lost = plane.sketch.constraints.iter().filter(|c| c.kind.is_dimension() && is_lost(c)).map(|c| c.id.clone()).collect();
-    PlaneNow { sketch, lost }
+    (PlaneNow { sketch, lost }, warnings)
+}
+
+/// The design's annotations as a STEP export writes them: every plane as the model is now
+/// ([`plane_now`]), so each dimension says what it measures on the geometry exported, and a line
+/// for each dimension left out because its geometry is gone. The export names a plane in what it
+/// leaves out, so planes of two components that share a name are told apart ([`name_components`]).
+pub(super) fn planes_to_export(s: &Session) -> Result<(Annotations, Vec<String>)> {
+    let mut now = s.doc.annotations.clone();
+    name_components(&s.doc, &mut now.planes);
+    let mut gone = Vec::new();
+    for plane in &mut now.planes {
+        if solidcraft_doc::progress::cancelled() {
+            return Err(EngineError::Cancelled("export".into()));
+        }
+        let fresh = plane_now(s, plane);
+        gone.extend(fresh.lost.iter().map(|id| format!("dimension {id} on {}: the model geometry it measures is gone", plane.name)));
+        plane.sketch = fresh.sketch;
+        plane.sketch.constraints.retain(|c| !fresh.lost.contains(&c.id));
+    }
+    Ok((now, gone))
+}
+
+/// Each component has a Top of its own: a plane whose name a plane of another component has too
+/// gets its component's name after it, and the component's id when that name is not its own either.
+fn name_components(doc: &Document, planes: &mut [AnnotationPlane]) {
+    let names: BTreeMap<u64, &str> = doc.components.iter().map(|c| (c.id, c.name.as_str())).collect();
+    let component =
+        |plane: &AnnotationPlane| if plane.component == 0 { doc.name.clone() } else { (*names.get(&plane.component).unwrap_or(&"")).to_owned() };
+    let mut sharing: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+    let mut namesakes: BTreeMap<(String, String), BTreeSet<u64>> = BTreeMap::new();
+    for plane in planes.iter() {
+        sharing.entry(plane.name.clone()).or_default().insert(plane.component);
+        namesakes.entry((plane.name.clone(), component(plane))).or_default().insert(plane.component);
+    }
+    for plane in planes.iter_mut().filter(|plane| sharing.get(&plane.name).is_some_and(|components| components.len() > 1)) {
+        let key = (plane.name.clone(), component(plane));
+        let id = if namesakes.get(&key).is_some_and(|components| components.len() > 1) {
+            format!(", component {}", plane.component)
+        } else {
+            String::new()
+        };
+        plane.name = format!("{} ({}{id})", key.0, key.1);
+    }
 }
 
 /// The links (projected model geometry) dimension `c` of `sketch` measures.
-fn dimension_links<'a>(sketch: &'a solidcraft_sketch::Sketch, c: &solidcraft_sketch::Constraint) -> Vec<&'a solidcraft_sketch::Link> {
+pub(super) fn dimension_links<'a>(sketch: &'a solidcraft_sketch::Sketch, c: &solidcraft_sketch::Constraint) -> Vec<&'a solidcraft_sketch::Link> {
     let (points, curves) = c.kind.indices();
     let mut ids: Vec<&str> = curves.iter().filter_map(|i| sketch.curves.get(*i).and_then(|cu| cu.link.as_deref())).collect();
     ids.extend(points.iter().chain(sketch.constraint_points(&c.kind).iter()).filter_map(|i| sketch.points.get(*i).and_then(|p| p.link.as_deref())));

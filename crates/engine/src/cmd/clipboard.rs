@@ -64,6 +64,51 @@ pub(crate) fn component_path_form(v: &Value) -> Option<Vec<u64>> {
     v.as_array().filter(|a| a.len() <= 64).and_then(|a| a.iter().map(Value::as_u64).collect::<Option<Vec<_>>>())
 }
 
+/// What `timeline.copy` kept of the features it copied, for a paste that computes beside the window
+/// while something else is copied (#43814).
+#[derive(Clone, Default)]
+pub struct CopiedFeatures {
+    features: Vec<solidcraft_doc::Feature>,
+    profiles: BTreeMap<u64, CopiedProfile>,
+    ups: BTreeMap<u64, (u64, solidcraft_doc::Mat)>,
+    picks: BTreeMap<u64, BTreeMap<String, MadeIn>>,
+    splits: BTreeMap<u64, Vec<(String, String)>>,
+    names: BTreeMap<u64, std::collections::BTreeSet<String>>,
+    splits_own: std::collections::BTreeSet<u64>,
+    doc: Option<std::sync::Arc<solidcraft_doc::Document>>,
+}
+
+impl Session {
+    /// The features copied last.
+    pub fn copied_features(&self) -> CopiedFeatures {
+        CopiedFeatures {
+            features: self.clipboard.clone(),
+            profiles: self.copied_profiles.clone(),
+            ups: self.clipboard_ups.clone(),
+            picks: self.clipboard_picks.clone(),
+            splits: self.clipboard_splits.clone(),
+            names: self.clipboard_names.clone(),
+            splits_own: self.clipboard_splits_own.clone(),
+            doc: self.clipboard_doc.clone(),
+        }
+    }
+
+    /// Make `copied` what `timeline.paste` pastes; what it was before comes back.
+    pub fn replace_copied_features(&mut self, copied: CopiedFeatures) -> CopiedFeatures {
+        let CopiedFeatures { features, profiles, ups, picks, splits, names, splits_own, doc } = copied;
+        CopiedFeatures {
+            features: std::mem::replace(&mut self.clipboard, features),
+            profiles: std::mem::replace(&mut self.copied_profiles, profiles),
+            ups: std::mem::replace(&mut self.clipboard_ups, ups),
+            picks: std::mem::replace(&mut self.clipboard_picks, picks),
+            splits: std::mem::replace(&mut self.clipboard_splits, splits),
+            names: std::mem::replace(&mut self.clipboard_names, names),
+            splits_own: std::mem::replace(&mut self.clipboard_splits_own, splits_own),
+            doc: std::mem::replace(&mut self.clipboard_doc, doc),
+        }
+    }
+}
+
 fn copy(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "timeline.copy";
     let keys = copy_keys(p)?;
@@ -1064,9 +1109,13 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             nf.plate_face_history = f.plate_face_history;
             // A copied Boundary Surface through a curve network names its face as its original does.
             nf.network_face_history = f.network_face_history;
+            // A copied Stitch keeps its original's face naming mode (#44858).
+            nf.geometry_face_names = f.geometry_face_names;
             // A copied Import of a linked design names its faces after that design's, as its original
             // does: the features pasted with it pick them by those names.
             nf.link_faces = f.link_faces.clone();
+            // And by the numbers an update of a linked file kept for them (#39268).
+            nf.link_face_numbers = f.link_face_numbers.clone();
             // A copied Import keeps its original's closed-surface-model reading (#35269).
             nf.closed_surface_models = f.closed_surface_models;
             // And its reading of units (#33773).
@@ -1077,6 +1126,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             // picked on the original's is found on the copy's.
             nf.section_face_order = f.section_face_order;
             nf.section_whole_sides = f.section_whole_sides;
+            nf.equal_piece_by_place = f.equal_piece_by_place;
             // It keeps the original's record of which piece keeps a body's name (a cut's, #29302, a
             // join's, #37253, a split's, #39553), or none if it has none, so its pieces are named as
             // the original's: a body pasted with it is made by the copy of its feature. A cut's
@@ -1117,6 +1167,11 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         // Moved away from the bodies it is held to, it may lie over others it leaves alone.
         if translate.is_some_and(|t| t != Vec3::ZERO) && !left.is_empty() {
             notices.push(format!("{new_name} changes only the bodies {} does: {}", f.name, short_list(&left)));
+        }
+        // Picks pasted with it keep their numbers, so the copy counts its pieces as it does (#38805).
+        if let Some(nf) = doc.feature_mut(id).filter(|_| !f.piece_axes.is_empty()) {
+            nf.piece_axes = f.piece_axes.clone();
+            nf.piece_axes.iter_mut().for_each(|kept| kept.remap(&sketches, &bodies));
         }
         // An import has no point or plane of its own for `translate` to move (#44028).
         if translate.is_some_and(|t| t != Vec3::ZERO) && matches!(f.kind, FeatureKind::Import { .. } | FeatureKind::MeshImport { .. }) {
