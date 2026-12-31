@@ -1269,6 +1269,70 @@ fn isolate_bodies_hides_other_components_as_components() {
     assert_eq!(s.visibility, before);
 }
 
+/// #17864: isolating a sketch or a construction item hides the others in that Browser folder of
+/// its component. Bodies, the other folder, other components and origin items stay as they are.
+#[test]
+fn isolate_keeps_to_the_folder_of_a_sketch_or_construction_item() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Block"}));
+    let draw = |s: &mut Session, part: &str| {
+        for i in 1..=3 {
+            run(s, "sketch.create", json!({"plane":"XY","name":format!("{part} sketch {i}")}));
+            run(s, "sketch.circle.center", json!({"center":[30 * i,0],"radius":5}));
+            run(s, "sketch.finish", json!({}));
+            run(s, "construct.plane.offset", json!({"base":"XY","offset":i,"name":format!("{part} plane {i}")}));
+        }
+    };
+    draw(&mut s, "Root");
+    let (_, _) = created(&mut s, "Part");
+    draw(&mut s, "Part");
+    run(&mut s, "component.activate", json!({"component":0}));
+    let id = |s: &Session, name: &str| s.doc.find_feature(name).unwrap().id;
+    let hidden = |s: &Session| -> Vec<String> {
+        let names = ["Root", "Part"]
+            .iter()
+            .flat_map(|part| ["sketch", "plane"].iter().flat_map(move |kind| (1..=3).map(move |i| format!("{part} {kind} {i}"))));
+        names.filter(|n| if n.contains("sketch") { !crate::view::sketch_shown(s, id(s, n)) } else { !s.construction_visible(n) }).collect()
+    };
+    assert!(hidden(&s).is_empty());
+    let start = s.visibility.clone();
+    for (kept, others) in [
+        ("Root sketch 2", ["Root sketch 1", "Root sketch 3"]),
+        ("Part sketch 1", ["Part sketch 2", "Part sketch 3"]),
+        ("Root plane 3", ["Root plane 1", "Root plane 2"]),
+        ("Part plane 2", ["Part plane 1", "Part plane 3"]),
+    ] {
+        for key in [json!(kept), json!(id(&s, kept))] {
+            run(&mut s, "browser.visibility", json!({"items":[key],"visible":true,"isolate":true}));
+            assert_eq!(hidden(&s), others, "{key}");
+            assert!(s.body_visible("Block") && s.visibility.hidden_occurrences.is_empty() && s.visibility.before_isolate.is_none());
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(s.visibility, start, "one step takes it back");
+        }
+    }
+
+    // Two are kept together, also when they were hidden, with the folder and the group round them.
+    let first = id(&s, "Root sketch 1").to_string();
+    let group = run(&mut s, "browser.group", json!({"folder":"sketches","items":[first],"name":"Held"}));
+    let group = group["group"].as_u64().unwrap();
+    run(&mut s, "browser.visibility", json!({"tree_folders":["c0/sketches",format!("c0/g{group}"),"c0/construction"],"visible":false}));
+    run(&mut s, "browser.visibility", json!({"items":["Root sketch 1"],"visible":false}));
+    run(&mut s, "browser.visibility", json!({"items":["Root sketch 1","Root sketch 3"],"visible":true,"isolate":true}));
+    assert_eq!(hidden(&s), ["Root sketch 2", "Root plane 1", "Root plane 2", "Root plane 3"]);
+
+    // A sketch an extrude uses is not drawn, and is not hidden by its own eye either.
+    run(&mut s, "solid.extrude", json!({"sketch":"Root sketch 1","distance":5,"operation":"new"}));
+    run(&mut s, "browser.visibility", json!({"items":["Root sketch 3"],"visible":true,"isolate":true}));
+    assert!(!s.visibility.hidden_sketches.contains(&id(&s, "Root sketch 1")));
+
+    let before = s.visibility.clone();
+    for items in [json!(["Root sketch 1", "Root plane 1"]), json!(["Root sketch 1", "Block"]), json!(["XY"]), json!([])] {
+        let p = json!({"visible":true,"items":items,"isolate":true});
+        assert!(s.execute("browser.visibility", &p).is_err(), "{p}");
+    }
+    assert_eq!(s.visibility, before);
+}
+
 #[test]
 fn context_new_child_uses_inactive_parent_placement() {
     let mut s = Session::default();

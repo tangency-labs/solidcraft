@@ -400,8 +400,11 @@ pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
         let wake = ctx.clone();
         match std::thread::Builder::new().name("form-context-preview".into()).spawn(move || {
             // A ghost that can't be built is left out: the context still shows.
-            let _ = ghost_tx.send(ghosts(&session).unwrap_or_default());
-            let _ = tx.send(build(session, other, tolerance, matching));
+            let runs_on = session.doc.runs_on.clone();
+            runs_on.run(|| {
+                let _ = ghost_tx.send(ghosts(&session).unwrap_or_default());
+                let _ = tx.send(build(session, other, tolerance, matching));
+            });
             wake.request_repaint();
         }) {
             Ok(_) => state.pending = Some(Pending { key: requested, done: rx }),
@@ -411,7 +414,8 @@ pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     #[cfg(target_arch = "wasm32")]
     {
         let _ = ctx;
-        match build(session, other, tolerance, matching) {
+        let runs_on = session.doc.runs_on.clone();
+        match runs_on.run(|| build(session, other, tolerance, matching)) {
             Ok(entries) => {
                 state.entries = entries;
                 state.ready = Some(requested);
