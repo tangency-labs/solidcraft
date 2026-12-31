@@ -11559,8 +11559,8 @@ fn usable_extrude_distance(app: &SolveApp, text: &str) -> Option<f64> {
     usable_custom_extrude_distance(app, text).filter(|v| v.abs() > 1e-9)
 }
 
-/// The distance a new (not edited) extrude was applied with, in mm, for `extrude_start`
-/// `last_used`; none where its extent isn't a plain distance (Through All, To Object).
+/// The distance a new (not edited) extrude was applied with, in the design's unit, for
+/// `extrude_start` `last_used`; none where its extent isn't a plain distance (Through All, To Object).
 pub(crate) fn remembered_extrude_distance(app: &SolveApp, d: &Dialog) -> Option<String> {
     let Kind::Extrude { distance, all, .. } = &d.kind else { return None };
     if d.editing.is_some() || *all || to_object_on(&d.inputs) {
@@ -11568,7 +11568,8 @@ pub(crate) fn remembered_extrude_distance(app: &SolveApp, d: &Dialog) -> Option<
     }
     // Read as the field reads it: a bare number is in the design's unit, not millimetres.
     let mm = crate::length_input::eval(&app.session.doc, distance, ValueKind::Length).ok()?;
-    (mm.is_finite() && mm.abs() > 1e-9).then(|| format!("{mm} mm"))
+    // In the design's unit: 0.3 in is 7.619999999999999 mm in binary.
+    (mm.is_finite() && mm.abs() > 1e-9).then(|| crate::length_input::model(&app.session.doc, mm))
 }
 
 /// A new Solid Fillet's radius: the last new Fillet applied this session, or the size the tool
