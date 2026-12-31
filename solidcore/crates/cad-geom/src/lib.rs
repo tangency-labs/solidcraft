@@ -88,6 +88,7 @@ pub mod helix_hatch;
 pub mod helix_mesh;
 pub mod hermite;
 pub mod in_line;
+pub mod ink_shape;
 pub mod interval;
 pub mod isolated;
 pub mod junction;
