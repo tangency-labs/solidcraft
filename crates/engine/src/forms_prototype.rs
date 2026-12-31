@@ -228,10 +228,10 @@ impl Form {
         mut evaluate: impl FnMut(&crate::doc::forms::Definition) -> Result<DimensionShape>,
     ) -> Result<()> {
         if let Some(pipe) = &self.pipe {
-            let settings = if pipe.generator.is_some() {
-                "use Extrude settings to regenerate from its source profile"
-            } else {
-                "use Pipe settings to regenerate its source path"
+            let settings = match pipe.generator {
+                Some(crate::doc::forms::Generator::Extrude(_)) => "use Extrude settings to regenerate from its source profile",
+                Some(crate::doc::forms::Generator::Revolve(_)) => "use Revolve settings to regenerate from its source profile",
+                None => "use Pipe settings to regenerate its source path",
             };
             return Err(error(settings));
         }
@@ -683,12 +683,37 @@ impl Form {
         if !(2..=32).contains(&records.len()) {
             return Err(error(format!("Insert Point needs 2..32 edge positions, not {}", records.len())));
         }
-        let Some(symmetry) = &self.symmetry else { return self.insert_source_points(records, state, tolerance, false) };
-        // Settling a mirror pair averages its fractions, so a position on an edge's end is refused before that.
+        // Before a mirror pair averages its fractions, which could move a position off an edge's end.
         inside_edges(records)?;
+        // Around a corner of a face, one edge and the next share that corner.
+        let turns = records.windows(2).any(|pair| pair[0].0.iter().filter(|id| pair[1].0.contains(id)).count() == 1);
+        let Some(symmetry) = &self.symmetry else {
+            return if turns { self.cut_corners(&[records]) } else { self.insert_source_points(records, state, tolerance, false) };
+        };
         // A chain that is its own mirror image names every face twice, which gives one seam.
         let [chain, mirrored] = topology::mirrored_chain(records, symmetry)?;
+        if turns {
+            return self.cut_corners(&[&chain, &mirrored]);
+        }
         self.insert_source_chains(&[&chain, &mirrored], state, tolerance, false)
+    }
+    /// Local refinement only halves faces and cannot turn a corner. So such a chain splits the cage itself,
+    /// which moves the surface slightly, as Insert Edge's whole loop does on an unrefined Form.
+    fn cut_corners(&mut self, chains: &[&[InsertRecord]]) -> Result<()> {
+        if self.hierarchy.is_some() {
+            return Err(error(
+                "Insert Point turns a corner only on a Form without local refinement or dissolved seams; here, pick opposite edges of each face",
+            ));
+        }
+        // The cut itself takes its edges in any order.
+        let has = |face: &[usize], edge: [usize; 2]| face.iter().zip(face.iter().cycle().skip(1)).any(|(&a, &b)| edge == [a, b] || edge == [b, a]);
+        let on_one_face = |pair: &[InsertRecord]| self.cage.faces.iter().any(|face| pair.iter().all(|&(edge, _)| has(face, edge)));
+        if !chains.iter().all(|chain| chain.windows(2).all(on_one_face)) {
+            return Err(error("each edge of a cut that turns a corner must lie on one face with the edge before it"));
+        }
+        let cage = self.cage.cut_along(&chains.concat(), self.symmetry.as_ref()).map_err(error)?;
+        // A cut only adds points, so the others keep their numbers.
+        self.replace_cage(cage, None)
     }
 
     // Independent mirror chains share one topology and Match transaction. The
@@ -730,7 +755,6 @@ impl Form {
         if self.cage.faces.iter().any(|face| face.len() != 4) {
             return Err(error("Insert Point requires a quad source cage"));
         }
-        inside_edges(&records)?;
         let mut source = self.definition();
         let mut candidate = self.clone();
         if let Some(matching) = &source.matching {
@@ -1050,6 +1074,11 @@ impl Form {
         }
         let next = candidate.hierarchy.take().ok_or_else(|| error("missing uncapped Form source"))?;
         self.adopt_hierarchy(next, true)
+    }
+    /// Delete Edges on a refined Form, with the rules of `Hierarchy::delete_edges`.
+    pub fn delete_logical_edges(&mut self, edges: &[[usize; 2]], points: &[usize]) -> Result<()> {
+        let h = self.hierarchy.as_ref().ok_or_else(|| error("missing refined Form"))?;
+        self.adopt_hierarchy(h.delete_edges(edges, points).map_err(error)?, true)
     }
     pub fn dissolve_logical_edges(&mut self, edges: &[[usize; 2]]) -> Result<()> {
         let h = self.hierarchy.clone().map_or_else(|| solidcraft_feature_forms::hierarchy::Hierarchy::new(self.cage.clone()), Ok).map_err(error)?;
@@ -1609,7 +1638,13 @@ pub(crate) fn checked_finish_options(
 
 /// Derived exact curves for an insertion marker, prepared on a worker. The
 /// original Match is recomputed before extracting its saved-basis curves.
+///
+/// Worked out on the design's own kernel, also on a thread of its own.
 pub fn insertion_curves(session: &crate::Session, tolerance: f64, edges: &[[usize; 2]]) -> Result<Vec<crate::doc::forms::EdgeCurve>> {
+    session.doc.runs_on.run(|| insertion_curves_on_its_kernel(session, tolerance, edges))
+}
+
+fn insertion_curves_on_its_kernel(session: &crate::Session, tolerance: f64, edges: &[[usize; 2]]) -> Result<Vec<crate::doc::forms::EdgeCurve>> {
     let form = session.forms_prototype.as_ref().ok_or_else(|| error("no Form is being edited"))?;
     let mut source = form.definition();
     if let Some(matching) = &source.matching {

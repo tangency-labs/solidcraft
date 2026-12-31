@@ -1,0 +1,30 @@
+{
+  "en": {
+    "network.look_failed": "Could not check where the files are. Try again.",
+    "network.looking": "Checking where the files are…"
+  },
+  "de": {
+    "network.look_failed": "Der Speicherort der Dateien konnte nicht geprüft werden. Versuchen Sie es erneut.",
+    "network.looking": "Speicherort der Dateien wird geprüft…"
+  },
+  "ar": {
+    "network.look_failed": "تعذّر التحقق من موقع الملفات. حاول مرة أخرى.",
+    "network.looking": "جارٍ التحقق من موقع الملفات…"
+  },
+  "he": {
+    "network.look_failed": "לא ניתן לבדוק היכן נמצאים הקבצים. יש לנסות שוב.",
+    "network.looking": "מיקום הקבצים נבדק…"
+  },
+  "ja": {
+    "network.look_failed": "ファイルの場所を確認できませんでした。もう一度お試しください。",
+    "network.looking": "ファイルの場所を確認しています…"
+  },
+  "vi": {
+    "network.look_failed": "Không kiểm tra được vị trí của các tệp. Hãy thử lại.",
+    "network.looking": "Đang kiểm tra vị trí của các tệp…"
+  },
+  "zh": {
+    "network.look_failed": "无法检查文件所在的位置。请重试。",
+    "network.looking": "正在检查文件所在的位置…"
+  }
+}

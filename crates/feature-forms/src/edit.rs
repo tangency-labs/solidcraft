@@ -241,11 +241,14 @@ impl Cage {
         out.finish_edit()
     }
     /// `edges`, and the edges whose two ends are both in `points`: the edges that Delete Points takes out.
-    pub fn with_edges_between(&self, edges: &[[usize; 2]], points: &[usize]) -> Result<Vec<[usize; 2]>> {
+    /// On a refined Form's logical cage these are its visible edges.
+    pub fn with_edges_between(&self, edges: &[[usize; 2]], points: &[usize]) -> Vec<[usize; 2]> {
         let points: BTreeSet<_> = points.iter().collect();
         let picked: BTreeSet<_> = edges.iter().map(|&[a, b]| key(a, b)).collect();
-        let between = self.edges()?.into_iter().filter(|e| e.iter().all(|v| points.contains(v)) && !picked.contains(&key(e[0], e[1])));
-        Ok(edges.iter().copied().chain(between).collect())
+        let mut seen = picked;
+        let sides = self.faces.iter().flat_map(|f| f.iter().zip(f.iter().cycle().skip(1)).map(|(&a, &b)| key(a, b)));
+        let between = sides.filter(|&(a, b)| points.contains(&a) && points.contains(&b) && seen.insert((a, b))).map(|(a, b)| [a, b]);
+        edges.iter().copied().chain(between).collect()
     }
     /// Delete edges, merging the faces on both sides. A point left with two edges goes, and its two edges
     /// become one with the larger crease of the two. Each of `points` must be left with no edge or two, and
@@ -271,7 +274,7 @@ impl Cage {
         for v in t.edges.iter().filter(|e| !deleted.contains(&(e.a, e.b))).flat_map(|e| [e.a, e.b]) {
             *kept.entry(v).or_default() += 1;
         }
-        self.without_edges(&t, edges, &deleted, &selected, &kept).map_err(|error| {
+        self.without_edges(edges, &deleted, &selected, &kept).map_err(|error| {
             // Points on every corner of a face take all its edges, also those between two neighbouring loops.
             let enclosed = self.faces.iter().find(|f| {
                 f.iter().all(|v| selected.contains(v))
@@ -289,7 +292,6 @@ impl Cage {
     /// The checks and the result of `delete_edges`, with the edges each point keeps counted in `kept`.
     fn without_edges(
         &self,
-        t: &super::Topology,
         edges: &[[usize; 2]],
         deleted: &BTreeSet<(usize, usize)>,
         selected: &BTreeSet<usize>,
@@ -303,15 +305,8 @@ impl Cage {
         })?;
         let owner: BTreeMap<usize, usize> =
             merge.groups.iter().flat_map(|group| group.iter().map(|&f| (f, group.first().copied().unwrap_or(f)))).collect();
-        if let Some(e) = t
-            .edges
-            .iter()
-            .find(|e| !deleted.contains(&(e.a, e.b)) && matches!(e.faces.as_slice(), [f, g] if owner.get(f).is_some_and(|o| owner.get(g) == Some(o))))
-        {
-            return Err(super::SubdivisionError(format!(
-                "edge {}-{} would be left inside the merged face; delete it as well, or fewer edges",
-                e.a, e.b
-            )));
+        if let Some((a, b)) = merge.left_inside(deleted) {
+            return Err(super::SubdivisionError(format!("edge {a}-{b} would be left inside the merged face; delete it as well, or fewer edges")));
         }
         let mut merged = BTreeMap::new();
         for group in &merge.groups {
@@ -2605,7 +2600,7 @@ mod tests {
     /// once, and a strand for every point of the smaller ring.
     #[test]
     fn bridge_rows_are_quads_for_every_pair_of_counts() {
-        use super::super::topology_tools::{bridge_cells, bridge_strands};
+        use super::super::topology_tools::{Sides, bridge_cells, bridge_strands};
         for first in 3..=48_usize {
             for second in (3..=48_usize).filter(|second| (first + second) % 2 == 0) {
                 let cells = bridge_cells(first, second);
@@ -2630,17 +2625,62 @@ mod tests {
                 if first.max(second) <= 3 * first.min(second) {
                     assert!(most.values().all(|&count| count == 1), "{first} {second}");
                 }
-                let strands = bridge_strands(first, second).unwrap();
+                let strands = bridge_strands(first, second, Sides::Rings).unwrap();
                 assert_eq!(strands.len(), first.min(second));
                 let (own, other): (Vec<usize>, Vec<usize>) = strands.iter().map(|&[i, j]| if first <= second { (i, j) } else { (j, i) }).unzip();
                 assert_eq!(own, (0..first.min(second)).collect::<Vec<_>>(), "{first} {second}");
                 assert!(other.windows(2).all(|pair| pair[0] < pair[1]) && other.iter().all(|&id| id < first.max(second)), "{first} {second}");
             }
         }
-        assert_eq!(bridge_strands(4, 4).unwrap(), [[0, 0], [1, 1], [2, 2], [3, 3]]);
-        assert_eq!(bridge_strands(4, 6).unwrap(), [[0, 0], [1, 1], [2, 3], [3, 5]]);
-        assert_eq!(bridge_strands(6, 4).unwrap(), [[0, 0], [2, 1], [4, 2], [5, 3]]);
-        assert_eq!(bridge_strands(8, 12).unwrap(), [[0, 0], [1, 1], [2, 3], [3, 5], [4, 6], [5, 7], [6, 9], [7, 11]]);
+        assert_eq!(bridge_strands(4, 4, Sides::Rings).unwrap(), [[0, 0], [1, 1], [2, 2], [3, 3]]);
+        assert_eq!(bridge_strands(4, 6, Sides::Rings).unwrap(), [[0, 0], [1, 1], [2, 3], [3, 5]]);
+        assert_eq!(bridge_strands(6, 4, Sides::Rings).unwrap(), [[0, 0], [2, 1], [4, 2], [5, 3]]);
+        assert_eq!(bridge_strands(8, 12, Sides::Rings).unwrap(), [[0, 0], [1, 1], [2, 3], [3, 5], [4, 6], [5, 7], [6, 9], [7, 11]]);
+    }
+
+    /// The same between two runs of edges, whose cells also lie the same from either end wherever
+    /// they can: one cell of three corners among an even number of cells has no middle to lie in.
+    #[test]
+    fn bridge_rows_between_runs_are_the_same_from_both_ends() {
+        use super::super::topology_tools::{Sides, bridge_rows, bridge_strands};
+        for first in 1..=40_usize {
+            for second in (1..=40_usize).filter(|second| (first + second) % 2 == 0) {
+                let (a, b): (Vec<_>, Vec<_>) = ((0..=first).collect(), (100..=100 + second).collect());
+                let (_, faces) = bridge_rows(&a, &b, Sides::Runs, 1, 0).unwrap();
+                assert_eq!(faces.len(), (first + second) / 2);
+                // Every edge of both runs is a side of one face, and so are the two at the ends.
+                let mut sides: Vec<_> = faces.iter().flat_map(|face| (0..4).map(|k| super::key(face[k], face[(k + 1) % 4]))).collect();
+                sides.sort_unstable();
+                let once: Vec<_> = sides.iter().copied().filter(|side| sides.iter().filter(|other| *other == side).count() == 1).collect();
+                let mut rim: Vec<_> =
+                    (0..first).map(|i| (i, i + 1)).chain((100..100 + second).map(|j| (j, j + 1))).chain([(0, 100), (first, 100 + second)]).collect();
+                rim.sort_unstable();
+                assert_eq!(once, rim, "{first} {second}");
+                let turned = |faces: &[Vec<usize>]| -> std::collections::BTreeSet<Vec<usize>> {
+                    faces
+                        .iter()
+                        .map(|face| {
+                            let mut face: Vec<_> = face.iter().map(|&id| if id < 100 { first - id } else { 200 + second - id }).collect();
+                            face.sort_unstable();
+                            face
+                        })
+                        .collect()
+                };
+                let sorted: std::collections::BTreeSet<Vec<usize>> = faces
+                    .iter()
+                    .map(|face| {
+                        let mut face = face.clone();
+                        face.sort_unstable();
+                        face
+                    })
+                    .collect();
+                let odd = (first.abs_diff(second) / 2) % 2 == 1 && faces.len() % 2 == 0;
+                assert_eq!(turned(&faces) == sorted, !odd, "{first} {second}");
+                let strands = bridge_strands(first + 1, second + 1, Sides::Runs).unwrap();
+                assert_eq!((strands.len(), strands[0], strands[strands.len() - 1]), (first.min(second) + 1, [0, 0], [first, second]));
+                assert!(strands.windows(2).all(|pair| pair[0][0] < pair[1][0] && pair[0][1] < pair[1][1]), "{first} {second} {strands:?}");
+            }
+        }
     }
 
     #[test]
@@ -2751,7 +2791,7 @@ mod tests {
     }
     /// Delete Points as the command runs it, with `edges` picked as well.
     fn delete_points(cage: &Cage, edges: &[[usize; 2]], points: &[usize]) -> Result<Cage> {
-        cage.delete_edges(&cage.with_edges_between(edges, points)?, points)
+        cage.delete_edges(&cage.with_edges_between(edges, points), points)
     }
 
     #[test]
@@ -2769,7 +2809,7 @@ mod tests {
         let one = Parameters { segments: [1, 1, 1], ..Default::default() }.build().unwrap();
         assert_eq!(face_cycles(&result), face_cycles(&one), "the same faces, with the same winding");
         let points: Vec<_> = (0..source.points.len()).filter(|&v| source.points[v].x == 0.0).collect();
-        assert_eq!(source.with_edges_between(&[], &points).unwrap(), middle);
+        assert_eq!(source.with_edges_between(&[], &points), middle);
         assert_eq!(delete_points(&source, &[], &points).unwrap(), result);
         assert_eq!(delete_points(&source, &middle, &points).unwrap(), result, "each edge goes once");
         // One end by its four points and the four edges that lead away from them: the box becomes shorter.

@@ -715,9 +715,22 @@ pub(crate) fn inner_knots(nf: &Nurbs, c: usize) -> Vec<f64> {
     inner
 }
 
+/// Rounds of the plain secant placing a station where a foot crosses a smooth knot line.
+const SECANT_ROUNDS: usize = 60;
+
+/// All rounds of that search: past [`SECANT_ROUNDS`] an end kept twice in a row counts half. Near
+/// the largest blend that fits a foot can run so unevenly over the line that the plain secant
+/// moves one end only, by a few percent a round.
+const CROSSING_ROUNDS: usize = 120;
+
+/// How far from the knot `dk` a foot's parameter still counts as on it.
+fn knot_margin(dk: f64) -> f64 {
+    1.0e-9 * (1.0 + dk.abs())
+}
+
 /// Whether a foot's parameter crosses the knot `dk` between two stations, `xa` to `xb`.
 pub(crate) fn crosses_knot(xa: f64, xb: f64, dk: f64) -> bool {
-    let margin = 1.0e-9 * (1.0 + dk.abs());
+    let margin = knot_margin(dk);
     (xa < dk - margin && xb > dk + margin) || (xa > dk + margin && xb < dk - margin)
 }
 
@@ -2495,8 +2508,16 @@ impl GnSectionFsg {
                             // or a net G1 across it, [`knot_line_turns`]): the pieces'
                             // feet are one, and the crossing is placed as before
                             let (mut s0, mut s1, mut x0, mut x1) = (a.s, b.s, xa - dk, xb - dk);
+                            // the end the last trial replaced: 1 the start, 2 the end, 0 none yet
+                            let mut replaced = 0_u8;
+                            // (sampled spans keep the station the secant alone reaches)
+                            let rounds = if uncertified {
+                                SECANT_ROUNDS
+                            } else {
+                                CROSSING_ROUNDS
+                            };
                             let mut at: Option<GnStation> = None;
-                            for _ in 0..60 {
+                            for round in 0..rounds {
                                 k.check_cancelled(OP_CERTIFY)?;
                                 let mut ds = s0 - x0 * (s1 - s0) / (x1 - x0);
                                 let inside = ds > s0 && ds < s1;
@@ -2517,7 +2538,7 @@ impl GnSectionFsg {
                                     };
                                 }
                                 let tol_ds = solve_tol(ds)?;
-                                let st = solve_top(
+                                let solved = solve_top(
                                     k,
                                     faces,
                                     center,
@@ -2531,18 +2552,43 @@ impl GnSectionFsg {
                                     Some(ai_before),
                                     false,
                                     law,
-                                )?;
+                                );
+                                let past = round >= SECANT_ROUNDS;
+                                let st = match solved {
+                                    Ok(st) => st,
+                                    Err(
+                                        e @ (SolidError::Cancelled { .. }
+                                        | SolidError::OutOfFuel { .. }),
+                                    ) => return Err(e),
+                                    Err(e) if !past => return Err(e),
+                                    // (the station the secant's rounds reached stands)
+                                    Err(_) => break,
+                                };
                                 let x = param(&st, q, 0, 0) - dk;
-                                at = Some(st);
+                                // past the secant's rounds only a station on the line counts.
+                                // A foot can also jump over its line (a ball of about the
+                                // largest radius that fits): a station beside the jump leaves
+                                // spans that are halved for long and never proved
+                                if !past || x.abs() <= knot_margin(dk) {
+                                    at = Some(st);
+                                }
                                 if x.abs() <= 1.0e-12 * (1.0 + dk.abs()) {
                                     break;
                                 }
                                 if (x < 0.0) == (x0 < 0.0) {
                                     s0 = ds;
                                     x0 = x;
+                                    if past && replaced == 1 {
+                                        x1 *= 0.5;
+                                    }
+                                    replaced = 1;
                                 } else {
                                     s1 = ds;
                                     x1 = x;
+                                    if past && replaced == 2 {
+                                        x0 *= 0.5;
+                                    }
+                                    replaced = 2;
                                 }
                             }
                             if let Some(st) = at {
@@ -3090,7 +3136,19 @@ impl GnSectionFsg {
         }
         // (the fork's SM_ERR_MESSAGE report of the spans and the bound is not logged)
         let spans = bounds.len();
-        Ok((stations, bound, spans, [certifications, halvings], room))
+        // a crossing the search left beside its line is inside a span, which a reader's proof can
+        // refuse: that is not proved with room, so the reader of its record proves it itself
+        let crossed = stations
+            .iter()
+            .zip(stations.iter().skip(1))
+            .any(|(a, b)| super::recertify::crosses_a_knot_line(face_n, a, b));
+        Ok((
+            stations,
+            bound,
+            spans,
+            [certifications, halvings],
+            room && !crossed,
+        ))
     }
 
     /// `ContactOrderAt`: the order of contact k of this section with face `rail` (0 or 1)

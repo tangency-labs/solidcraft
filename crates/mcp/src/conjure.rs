@@ -48,21 +48,26 @@ const ROUNDTRIP_BBOX_TOL_MM: f64 = 0.1;
 /// Default maximum STEP file size accepted by `finalize_part` (50 MB, matching CADGenBench's ceiling).
 pub(crate) const DEFAULT_MAX_STEP_BYTES: usize = 50_000_000;
 
-/// Per-session named checkpoint registry (`name -> (document_id, engine checkpoint id)`).
+/// Per-session named checkpoint registry (`(document_id, name) -> engine checkpoint id`): each
+/// design has its own names.
 #[derive(Clone, Debug, Default)]
 pub struct CheckpointStore {
-    inner: Arc<Mutex<BTreeMap<String, (Option<String>, u64)>>>,
+    inner: Arc<Mutex<BTreeMap<(Option<String>, String), u64>>>,
 }
 
 impl CheckpointStore {
     pub fn insert(&self, name: String, doc_id: Option<String>, id: u64) {
         if let Ok(mut map) = self.inner.lock() {
-            map.insert(name, (doc_id, id));
+            map.insert((doc_id, name), id);
         }
     }
 
-    pub fn get(&self, name: &str) -> Option<(Option<String>, u64)> {
-        self.inner.lock().ok().and_then(|map| map.get(name).cloned())
+    /// The checkpoint `name` of design `doc_id`, else one of that name from another design, with
+    /// the design it belongs to.
+    pub fn get(&self, name: &str, doc_id: Option<&str>) -> Option<(Option<String>, u64)> {
+        let map = self.inner.lock().ok()?;
+        let own = map.iter().find(|((d, n), _)| n == name && d.as_deref() == doc_id);
+        own.or_else(|| map.iter().find(|((_, n), _)| n == name)).map(|((d, _), id)| (d.clone(), *id))
     }
 
     pub fn list_for_doc(&self, doc_id: Option<&str>) -> Vec<(String, u64)> {
@@ -71,8 +76,8 @@ impl CheckpointStore {
             .ok()
             .map(|map| {
                 map.iter()
-                    .filter(|(_, (d, _))| d.as_deref() == doc_id || d.is_none() || doc_id.is_none())
-                    .map(|(k, (_, cid))| (k.clone(), *cid))
+                    .filter(|((d, _), _)| d.as_deref() == doc_id || d.is_none() || doc_id.is_none())
+                    .map(|((_, name), cid)| (name.clone(), *cid))
                     .collect()
             })
             .unwrap_or_default()
@@ -81,14 +86,14 @@ impl CheckpointStore {
     /// Drop any named checkpoint on `doc_id` with id >= `id` when a non-`keep` restore consumed them.
     pub fn prune_from(&self, doc_id: Option<&str>, id: u64) {
         if let Ok(mut map) = self.inner.lock() {
-            map.retain(|_, (d, cid)| d.as_deref() != doc_id || *cid < id);
+            map.retain(|(d, _), cid| d.as_deref() != doc_id || *cid < id);
         }
     }
 
     /// Remove a specific checkpoint id on `doc_id` if present.
     pub fn remove_id(&self, doc_id: Option<&str>, id: u64) {
         if let Ok(mut map) = self.inner.lock() {
-            map.retain(|_, (d, cid)| d.as_deref() != doc_id || *cid != id);
+            map.retain(|(d, _), cid| d.as_deref() != doc_id || *cid != id);
         }
     }
 }
@@ -463,9 +468,28 @@ pub(crate) fn error_with_suggestion(b: &mut dyn Backend, command: &str, error: &
     solidcraft_mcp_server::text_result(opts.json_text(&payload), true)
 }
 
+/// Optional per-shot label and visibility overrides forwarded to `capture_model_png`.
+#[derive(Default)]
+struct ViewOverrides<'a> {
+    labels: Option<&'a str>,
+    shown: Vec<(&'static str, &'a Value)>,
+}
+
 /// Render a clean model PNG from `view` (`source: "model"`, never window chrome) without writing
 /// any permanent file. Restores nothing by itself — caller handles view restoration if needed.
 fn render_view_png(b: &mut dyn Backend, view: &str, width: u64, height: u64, grid: bool, axes: bool) -> Result<(Vec<u8>, Value), String> {
+    render_view_png_with(b, view, width, height, grid, axes, &ViewOverrides::default())
+}
+
+fn render_view_png_with(
+    b: &mut dyn Backend,
+    view: &str,
+    width: u64,
+    height: u64,
+    grid: bool,
+    axes: bool,
+    overrides: &ViewOverrides<'_>,
+) -> Result<(Vec<u8>, Value), String> {
     let mut args = Map::new();
     args.insert("source".into(), json!("model"));
     args.insert("view".into(), json!(view));
@@ -473,6 +497,12 @@ fn render_view_png(b: &mut dyn Backend, view: &str, width: u64, height: u64, gri
     args.insert("height".into(), json!(height.clamp(16, 4096)));
     args.insert("grid".into(), json!(grid));
     args.insert("axes".into(), json!(axes));
+    if let Some(labels) = overrides.labels {
+        args.insert("labels".into(), json!(labels));
+    }
+    for (k, v) in &overrides.shown {
+        args.insert((*k).into(), (*v).clone());
+    }
     crate::tools::capture_model_png(b, &args)
 }
 
@@ -539,6 +569,14 @@ pub(crate) fn capture_views(b: &mut dyn Backend, a: &Map<String, Value>, opts: O
     let height = a.get("height").and_then(Value::as_u64).unwrap_or(DEFAULT_SHOT_HEIGHT).clamp(16, 4096);
     let grid = a.get("grid").and_then(Value::as_bool).unwrap_or(false);
     let axes = a.get("axes").and_then(Value::as_bool).unwrap_or(true);
+    let labels = match a.get("labels").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) if v.as_str() == Some("bodies") => Some("bodies"),
+        Some(_) => return solidcraft_mcp_server::text_result("capture_views: `labels` must be \"bodies\"", true),
+    };
+    let shown: Vec<(&'static str, &Value)> =
+        solidcraft_engine::view::PICTURE_SHOWN_KEYS.into_iter().filter_map(|k| a.get(k).filter(|v| !v.is_null()).map(|v| (k, v))).collect();
+    let overrides = ViewOverrides { labels, shown };
 
     let mut captured = Vec::new();
     let mut blocks: Vec<Value> = Vec::new();
@@ -547,12 +585,18 @@ pub(crate) fn capture_views(b: &mut dyn Backend, a: &Map<String, Value>, opts: O
 
     let saved_cam = b.save_camera();
     for view in &views {
-        match render_view_png(b, view, width, height, grid, axes) {
+        match render_view_png_with(b, view, width, height, grid, axes, &overrides) {
             Ok((png, info)) => {
                 if renderer.is_none() {
                     renderer = info.get("renderer").cloned();
                 }
-                captured.push(json!({"view": view, "width": width, "height": height, "bytes": png.len()}));
+                let mut entry = json!({"view": view, "width": width, "height": height, "bytes": png.len()});
+                for key in ["labelled", "unlabelled", "hidden"] {
+                    if let Some(val) = info.get(key) {
+                        entry[key] = val.clone();
+                    }
+                }
+                captured.push(entry);
                 blocks.push(json!({"type": "text", "text": format!("--- {view} ---")}));
                 blocks.push(json!({
                     "type": "image",
@@ -794,7 +838,7 @@ pub(crate) fn restore_checkpoint_tool(b: &mut dyn Backend, a: &Map<String, Value
             (Some(_), Some(_)) => {
                 return solidcraft_mcp_server::text_result("restore_checkpoint: give either `name` or `checkpoint`, not both", true);
             }
-            (Some(name), None) => match store.get(name) {
+            (Some(name), None) => match store.get(name, doc_id.as_deref()) {
                 Some((saved_doc, id)) => {
                     if let (Some(saved), Some(curr)) = (saved_doc.as_deref(), doc_id.as_deref())
                         && saved != curr

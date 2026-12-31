@@ -303,7 +303,10 @@ pub(crate) fn rows(app: &mut SolveApp, host: &mut impl ToolBody, d: &mut PipeRou
             })
             .collect();
         let mut chosen = None;
-        host.show([Field::accessory("route_list", Accessory::List { items, selected: d.picked.as_deref(), chosen: &mut chosen, visible_rows: 5 })]);
+        host.show([Field::accessory(
+            "route_list",
+            Accessory::List { items, selected: d.picked.as_deref(), chosen: &mut chosen, activated: &mut false, visible_rows: 5 },
+        )]);
         if let Some(name) = chosen {
             d.picked = if d.picked.as_deref() == Some(name.as_str()) { None } else { Some(name) };
             d.point = 0;
